@@ -1116,6 +1116,12 @@ variable "stockout_pubsub_sink" {
   default     = "gke-stockout-alerts-sink"
 }
 
+variable "stockout_pubsub_sink_test_log_only" {
+  description = "Narrow the stockout sink to the synthetic `test-stockout` log, so it exports no cluster-autoscaler entry. Only used when enable_stockout_investigator is true. Leave it false on an install that must investigate real stockouts: with true, a capacity failure of the cluster starts no investigation. For a deployment that exercises the alert path with synthetic alerts only."
+  type        = bool
+  default     = false
+}
+
 variable "stockout_pubsub_sink_writer_identity_override" {
   description = "The principal to grant roles/pubsub.publisher on the stockout topic, overriding the service-<project-number>@gcp-sa-logging.iam.gserviceaccount.com derived for the sink. Include the \"serviceAccount:\" prefix. Only used when enable_stockout_investigator is true. Because the publish grant precedes the sink, a project where Logging reports some other writer identity fails the sink's postcondition until this override moves the grant and check onto the identity Logging reported (data.google_project.stockout omits depends_on on required APIs so the derived identity stays known at plan time across API changes, and setting this override pins member statically too). Through the install.sh / upgrade.sh front doors, set it as TF_VAR_stockout_pubsub_sink_writer_identity_override in install.env rather than in terraform.tfvars (the front doors regenerate terraform.tfvars wholesale on every run). A hand-driven apply sets it in terraform.tfvars instead. Leave null unless an apply has told you to set it."
   type        = string

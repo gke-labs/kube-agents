@@ -10,7 +10,7 @@ case when one is not.
 **The role vocabulary is owned by `bench/tf/fleet/fixtures.json`**, which sits beside the
 Terraform that plants the fixtures and is what `hack/fleet-kubeconfigs.sh` resolves a role
 against at run time, the project-scoped `startup-fail-vm`, `rotated-console-vm`, `world-open-ingress`, `health-check-shadowed`, `health-check-shadowed-partial`, `health-check-shadowed-destination`, `orphaned-cluster-rule`, `service-owned-firewall-rules`, `declared-mtu-peering`,
-`psc-rejected-endpoint`, `billing-export-table`, `declared-orphan-snapshot` and `orphan-snapshot` included (`cluster_slot: null`). `docs/designs/fleet-fixtures.yaml` is the
+`psc-rejected-endpoint`, `billing-export-table`, `declared-orphan-snapshot` and `orphan-snapshot` included (`cluster_slot: null`). `bench/fleet-fixtures.yaml` is the
 machine-readable form of the rest of this document — the day-N gates below, and
 `orphan-disks`, the one project-scoped fixture the catalog does not probe — and it may not
 rename a role: `scripts/validate_bench_cases.py`
@@ -391,6 +391,17 @@ activated on an earlier project's date passes on the older projects and fails on
 newest, which reads as flake. Activate against the newest project's date, and recompute
 when a project joins the pool — `bench/tasks/DRAFTS.md`, activation blocker A3, has the
 command.
+
+The eval lanes hold the same arithmetic per lease. `hack/ci-eval-pr.sh` lists the leased
+project's seeded clusters' `createTime`, and `bench/kube_agents_bench/fixture_age.py` counts
+the fleet's age from the oldest. A case whose audit depends on a role whose
+`available_from_day` in `fleet-fixtures.yaml` is past that age is recorded as infrastructure
+under `fixture-age:<role>` without running, and the gate keeps it out of the coverage floor as
+it does a drifted fixture. No case declares such a dependency yet, so the lanes record the
+fleet's age and grade every case: a case that merely names a gated role (a probe reaching its
+cluster through one) is gradable at any age. The clock errs toward grading: a fixture planted
+or re-created after the first apply is younger than the oldest cluster, so its case runs as
+before.
 
 Recreating a fixture restarts its clock. `creationTimestamp` is server-set and immutable;
 backdating is impossible, and the README says plainly not to try. For the two node pools

@@ -64,9 +64,8 @@ const (
 // brokerExternalMCPServer is one server in the document the broker reads. The
 // JSON names are the broker's.
 type brokerExternalMCPServer struct {
-	Name           string `json:"name"`
-	Site           string `json:"site"`
-	CredentialFile string `json:"credentialFile"`
+	Name string `json:"name"`
+	Site string `json:"site"`
 }
 
 // brokerExternalMCPServers is the list the declaration hands the broker, or
@@ -79,11 +78,7 @@ type brokerExternalMCPServer struct {
 func brokerExternalMCPServers(agent *agentv1alpha1.PlatformAgent) []brokerExternalMCPServer {
 	var servers []brokerExternalMCPServer
 	for _, server := range agent.Spec.Integration.ValidExternalMCPServers() {
-		servers = append(servers, brokerExternalMCPServer{
-			Name:           server.Name,
-			Site:           server.Site,
-			CredentialFile: path.Join(externalMCPCredentialsDir, server.Name, externalMCPCredentialFileName),
-		})
+		servers = append(servers, brokerExternalMCPServer{Name: server.Name, Site: server.Site})
 	}
 	return servers
 }
