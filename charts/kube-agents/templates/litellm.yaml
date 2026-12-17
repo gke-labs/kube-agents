@@ -176,7 +176,7 @@
   path relative to the config directory, which is why its two files are
   mounted beside config.yaml below.
 */}}
-{{- $callbackList := ternary (list "otel" "prometheus") (list "prometheus") .Values.litellm.otel }}
+{{- $callbackList := ternary (list "otel" "prometheus") (list "prometheus") (.Values.litellm.otel | default false) }}
 {{- /*
   The thinking-replay hook runs on every install: it acts only on a request
   bound for a Gemini model, and leaves every other model's request as sent.

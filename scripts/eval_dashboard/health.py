@@ -800,6 +800,15 @@ ADVICE_FIXTURE_CAPACITY_MIXED = (
     " {roles} beside them reads capacity: seeded-a's default pool is below the headroom margin the scan keeps for the next fixtures,"
     " a re-apply changes nothing for it, and the pool's size in bench/tf/fleet/main.tf (seeded_a_default) is its fix."
 )
+# Appended to the re-apply advice when an offered-off-channel role reads a
+# master no route offers: the reconcile's pin step clears that only when
+# validMasterVersions lists a newer patch of the same minor within REGULAR's newest
+# of it, and nothing does until the provider ships one.
+ADVICE_FIXTURE_NO_ROUTE_APPENDED = (
+    " For {roles}, which reads seeded-b's master offered by no route, the re-apply clears it only when validMasterVersions lists a newer"
+    " patch of the same minor that REGULAR does not and that is not newer than REGULAR's newest patch of it (no upper limit when REGULAR"
+    " lists no patch of that minor); until the provider ships one, nothing clears it (bench/tf/fleet/README.md)."
+)
 # Drift no re-apply clears (fixture_state.no_reapply_op, #4005): when it is
 # every drift line on the incident, the advice names the real remedy per kind
 # instead of the re-apply. Beside an ordinary drift the re-apply advice stands.
@@ -2551,6 +2560,16 @@ def advice_for(
         )
         if capacity and len(capacity) < len(roles):
             advice += ADVICE_FIXTURE_CAPACITY_MIXED.format(roles=", ".join(capacity))
+        no_route = sorted(
+            {
+                role
+                for project_roles in (incident.get("drift") or {}).values()
+                for role, lines in project_roles.items()
+                if any(fixture_state.offered_by_no_route(line) for line in lines)
+            }
+        )
+        if no_route:
+            advice += ADVICE_FIXTURE_NO_ROUTE_APPENDED.format(roles=", ".join(no_route))
         return advice
     if condition == POOL_DRIFT:
         return _pool_drift_advice(incident or {})

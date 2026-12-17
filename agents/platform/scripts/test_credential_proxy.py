@@ -9247,6 +9247,66 @@ class MCPVcsVerbGateTest(unittest.TestCase):
             self.assertEqual(HTTPStatus.FORBIDDEN, refused.replies[0][0])
             self.assertEqual("CALLER_VERB_FORBIDDEN", refused.replies[0][1]["code"])
 
+    def test_curator_snapshot_keeps_its_two_refusals_word_for_word(self):
+        # The dispatch asks vcs_snapshot_is_managed_only for the curator's
+        # `snapshot`. Its two refusals are the ones the role had before that
+        # function: the same status, code and text.
+        body = {"repository": "acme/infra", "paths": ["knowledge"]}
+        route = mock.Mock(return_value={"archiveBase64": ""})
+
+        # A source outside the host table, read with no credential: refused
+        # before the registry and the managed list are asked.
+        outside = self._handler("snapshot", credential_proxy.CALLER_ROLE_CURATOR, body)
+        outside.vcs.snapshot_source.side_effect = lambda repository: (
+            repository,
+            ("git.example.com", "acme/infra", "https://git.example.com/acme/infra.git"),
+        )
+        with mock.patch.object(
+            credential_proxy.vcs_broker, "route_table", return_value={"snapshot": route}
+        ), mock.patch.object(
+            credential_proxy, "repository_is_managed", side_effect=AssertionError("managed list read")
+        ):
+            outside._handle_vcs_post()
+        self.assertEqual(
+            [
+                (
+                    HTTPStatus.FORBIDDEN,
+                    {
+                        "error": "the curator caller may snapshot only managed repositories",
+                        "code": "REPOSITORY_NOT_MANAGED",
+                    },
+                )
+            ],
+            outside.replies,
+        )
+        outside.vcs.registry.resolve.assert_not_called()
+
+        # A repository on a host of the table that is not on the managed list:
+        # the managed list's own refusal.
+        unmanaged = self._handler("snapshot", credential_proxy.CALLER_ROLE_CURATOR, body)
+        with mock.patch.object(
+            credential_proxy.vcs_broker, "route_table", return_value={"snapshot": route}
+        ), mock.patch.object(credential_proxy, "repository_is_managed", return_value=False), \
+                self.assertLogs(credential_proxy.LOGGER, level="WARNING"):
+            unmanaged._handle_vcs_post()
+        self.assertEqual(
+            [
+                (
+                    HTTPStatus.FORBIDDEN,
+                    {
+                        "error": (
+                            "this repository is not one the agent manages; register it "
+                            "in the gitops-state ConfigMap first"
+                        ),
+                        "code": "REPOSITORY_NOT_MANAGED",
+                    },
+                )
+            ],
+            unmanaged.replies,
+        )
+        unmanaged.vcs.registry.resolve.assert_called_once_with("acme/infra")
+        route.assert_not_called()
+
     def test_the_shell_and_the_roleless_principal_still_reach_every_verb(self):
         for role in (credential_proxy.CALLER_ROLE_SHELL, ""):
             for verb in sorted(vcs_broker.VCS_VERBS):
@@ -9270,6 +9330,66 @@ class MCPVcsVerbGateTest(unittest.TestCase):
                         handler._handle_vcs_post()
                     self.assertEqual(HTTPStatus.OK, handler.replies[0][0], handler.replies)
                     route.assert_called_once()
+
+
+class VcsCapabilitiesCountTest(unittest.TestCase):
+    """The labels of kubeagents_vcs_requests_total for one `capabilities` request, by caller."""
+
+    BODY = {"repository": "https://github.com/acme/infra"}
+
+    def _count(self, principal):
+        """The status of the answer and the counter after one request of `principal`."""
+        handler = CredentialProxyHandler.__new__(CredentialProxyHandler)
+        handler.path = "/v1/vcs/capabilities"
+        handler.principal = principal
+        handler.metrics = credential_proxy.ProxyMetrics()
+        handler.max_request_bytes = 1 << 20
+        handler.replies = []
+        handler._json = lambda status, payload: handler.replies.append((status, payload))
+        encoded = json.dumps(self.BODY).encode()
+        handler.headers = {"Content-Length": str(len(encoded))}
+        handler.rfile = io.BytesIO(encoded)
+        handler.vcs = mock.Mock()
+        forge = mock.Mock()
+        forge.name = "github"
+        handler.vcs.registry.resolve.return_value = (forge, "acme/infra")
+        with mock.patch.object(
+            credential_proxy.vcs_broker, "route_table", return_value={"capabilities": lambda payload: {"forge": "github"}}
+        ), mock.patch.object(credential_proxy, "repository_is_managed", return_value=True), mock.patch.object(
+            credential_proxy, "repository_is_project", return_value=False
+        ):
+            handler._handle_vcs_post()
+        return handler.replies[0][0], handler.metrics._vcs
+
+    def _profile(self):
+        task = types.SimpleNamespace(task="task-1", expires=4_000_000_000, permits=frozenset(), profile="cluster")
+        return credential_proxy.Principal(
+            workload="w", uid="u", role=credential_proxy.CALLER_ROLE_PROFILE, pod="p", pod_uid="u", task=task
+        )
+
+    def test_a_profile_caller_that_the_verb_set_refuses_counts_as_blocked_with_no_provider(self):
+        role = credential_proxy.CALLER_ROLE_PROFILE
+        without = {role: credential_proxy.ROLE_VCS_VERBS[role] - {"capabilities"}}
+        with mock.patch.dict(credential_proxy.ROLE_VCS_VERBS, without):
+            status, counted = self._count(self._profile())
+        self.assertEqual(HTTPStatus.FORBIDDEN, status)
+        self.assertEqual(
+            {("capabilities", credential_proxy.TOOL_STATUS_BLOCKED, credential_proxy.VCS_PROVIDER_NONE): 1}, counted
+        )
+
+    def test_the_shell_counts_as_success_with_no_provider(self):
+        shell = credential_proxy.Principal(workload="w", uid="u", role=credential_proxy.CALLER_ROLE_SHELL)
+        status, counted = self._count(shell)
+        self.assertEqual(HTTPStatus.OK, status)
+        self.assertEqual(
+            {("capabilities", credential_proxy.TOOL_STATUS_SUCCESS, credential_proxy.VCS_PROVIDER_NONE): 1}, counted
+        )
+
+    def test_a_profile_caller_with_the_verb_counts_as_success_with_the_forge(self):
+        self.assertIn("capabilities", credential_proxy.ROLE_VCS_VERBS[credential_proxy.CALLER_ROLE_PROFILE])
+        status, counted = self._count(self._profile())
+        self.assertEqual(HTTPStatus.OK, status)
+        self.assertEqual({("capabilities", credential_proxy.TOOL_STATUS_SUCCESS, "github"): 1}, counted)
 
 
 class ProposalClaimRouteTest(unittest.TestCase):

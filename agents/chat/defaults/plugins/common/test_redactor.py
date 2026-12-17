@@ -935,6 +935,10 @@ class TestLinearSecretKv(unittest.TestCase):
         "[REDACTED_SECRET]", "${PASS}", "é", "日本",
     )
     SIZE = 4 * 1024 * 1024
+    #: The bound on a scan of text packed with pairs: this many prose readings,
+    #: and never under the floor. Such a scan takes about six prose readings.
+    PAIRS_PROSE_MULTIPLE = 30
+    PAIRS_FLOOR_SECONDS = 8.0
 
     @staticmethod
     def _plain(text):
@@ -1018,10 +1022,15 @@ class TestLinearSecretKv(unittest.TestCase):
         # Text packed with real pairs costs one match each, and a pair whose
         # name prefix runs past the cap is no match but must not have its value
         # read again from each word inside it (that was quadratic): both
-        # bounded, so a regression to a rescan shows.
+        # bounded, so a regression to a rescan shows. The bound is a multiple
+        # of the prose reading with a floor in seconds, not seconds alone:
+        # the scan takes about 2 s on an idle machine, and a busy runner took
+        # more than the 8 s it had. A rescan is quadratic in the text, so at
+        # this size it is far past any multiple of a linear scan.
+        bound = max(self.PAIRS_FLOOR_SECONDS, self.PAIRS_PROSE_MULTIPLE * prose)
         for unit in ("a.token=v ", "a" * 65 + "token="):
             with self.subTest(unit=unit[:12]):
-                self.assertTrue(finishes_within(8.0, AuditRedactor._redact_kv_pairs, fill(unit)), "not linear")
+                self.assertTrue(finishes_within(bound, AuditRedactor._redact_kv_pairs, fill(unit)), "not linear")
 
 
 class TestValueGluedToTheNextKey(unittest.TestCase):

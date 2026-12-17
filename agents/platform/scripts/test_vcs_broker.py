@@ -29,12 +29,13 @@ import tempfile
 import shutil
 import time
 import unittest
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 import urllib.parse
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
+import automerge_eligibility
 import providers
 import repo_ref
 import forge_budget
@@ -1083,6 +1084,45 @@ class RepositoryVerbTest(unittest.TestCase):
                 "bundleBase64": self.bundle_of(work, "rolling", first),
             }
         )
+        self.assertEqual(self.remote_tip("rolling"), second)
+
+    def test_publish_to_an_existing_branch_passes_on_the_refusal_of_a_repository_with_another_name(self):
+        """Before the push, the broker lists the open proposals of the branch through the
+        forge. One refusal of that list is passed on, `RepositoryNameDiffers`, and the push
+        does not run. Each other failure of the list is logged, and the push runs."""
+
+        class FailingList(ProposingLocalForge):
+            labels = True
+
+            def __init__(self, root, failure):
+                super().__init__(root)
+                self.failure = failure
+
+            def proposal_list(self, api, repo, payload):
+                self.listed.append(dict(payload))
+                raise self.failure
+
+        work, answer = self.clone_locally()
+        git(work, "checkout", "--quiet", "-b", "rolling")
+        first = self.commit_in(work, "a.txt", "a\n", "a")
+        publish = {"repository": "local.test/acme/infra", "branch": "rolling", "target": "main"}
+        self.broker.publish({**publish, "baseRevision": answer["revision"], "bundleBase64": self.bundle_of(work, "rolling", answer["revision"])})
+        second = self.commit_in(work, "b.txt", "b\n", "b")
+        again = {**publish, "baseRevision": first, "bundleBase64": self.bundle_of(work, "rolling", first)}
+
+        refusing = FailingList(self.forges, providers.RepositoryNameDiffers())
+        self.broker.registry.hosts["local.test"] = refusing
+        with self.assertRaises(providers.RepositoryNameDiffers) as refused:
+            self.broker.publish(again)
+        self.assertEqual((502, "FORGE_REDIRECTED"), (refused.exception.status, refused.exception.fields.get("code")))
+        self.assertEqual([{"source": "rolling", "state": "open"}], refusing.listed)
+        self.assertEqual(self.remote_tip("rolling"), first)
+
+        failing = FailingList(self.forges, WorkspaceError("the forge call failed", status=500, code="FORGE_UNAVAILABLE"))
+        self.broker.registry.hosts["local.test"] = failing
+        with self.assertLogs(vcs_broker.LOGGER, level="WARNING"):
+            self.broker.publish(again)
+        self.assertEqual([{"source": "rolling", "state": "open"}], failing.listed)
         self.assertEqual(self.remote_tip("rolling"), second)
 
     def test_publish_refuses_a_bundle_carrying_more_than_the_named_branch(self):
@@ -3864,9 +3904,13 @@ class CollaborationTest(unittest.TestCase):
             broker.proposal_list({"repository": "acme/infra", "page": 0})
         self.assertEqual(recorder.calls, [])
 
+    # The answer of the read of the repository, which comes before a list by branch.
+    THE_REPOSITORY = {"full_name": "acme/infra"}
+
     def test_proposal_list_asks_for_one_branch_rather_than_filtering_a_page(self):
-        broker, recorder = self.broker([])
+        broker, recorder = self.broker(self.THE_REPOSITORY, [])
         broker.proposal_list({"repository": "acme/infra", "source": "platform-agent/fix"})
+        self.assertEqual(["repos/acme/infra"], [call[4] for call in recorder.calls[:-1]])
         asked = recorder.calls[-1][4]
         self.assertIn("repos/acme/infra/pulls", asked)
         # Owner-qualified, so a fork carrying the same branch name cannot
@@ -3931,7 +3975,7 @@ class CollaborationTest(unittest.TestCase):
             }
 
         broker, recorder = self.broker(
-            [pull(9, ["other"]), pull(3, ["Audit:A1", "audit:remediation"])]
+            self.THE_REPOSITORY, [pull(9, ["other"]), pull(3, ["Audit:A1", "audit:remediation"])]
         )
         answer = broker.proposal_list(
             {
@@ -3942,8 +3986,11 @@ class CollaborationTest(unittest.TestCase):
                 "limit": 1,
             }
         )
-        self.assertEqual(len(recorder.calls), 1)
-        asked = urllib.parse.unquote(recorder.calls[0][4])
+        # The read of the repository, then one list call. The name of the
+        # request differs from the name of the answer only by letter case.
+        self.assertEqual(len(recorder.calls), 2)
+        self.assertEqual("repos/Acme/infra", recorder.calls[0][4])
+        asked = urllib.parse.unquote(recorder.calls[1][4])
         self.assertTrue(asked.startswith("repos/Acme/infra/pulls?"), asked)
         self.assertIn("head=Acme:fix", asked)
         # A full page, cut to the limit after the labels are matched: a limit
@@ -3970,16 +4017,16 @@ class CollaborationTest(unittest.TestCase):
 
         nodes = [pull(n) for n in range(10, 0, -1)]
         query = {"repository": "acme/infra", "state": "all", "labels": ["audit:a1"], "source": "fix", "limit": 4}
-        first, recorder = self.broker(nodes)
+        first, recorder = self.broker(self.THE_REPOSITORY, nodes)
         answer = first.proposal_list(query)
         self.assertEqual([p["number"] for p in answer["proposals"]], [10, 9, 8, 7])
         self.assertTrue(answer["truncated"])
-        second, recorder = self.broker(nodes)
+        second, recorder = self.broker(self.THE_REPOSITORY, nodes)
         answer = second.proposal_list({**query, "page": 2})
-        self.assertNotRegex(urllib.parse.unquote(recorder.calls[0][4]), r"[?&]page=")
+        self.assertNotRegex(urllib.parse.unquote(recorder.calls[1][4]), r"[?&]page=")
         self.assertEqual([p["number"] for p in answer["proposals"]], [6, 5, 4, 3])
         self.assertTrue(answer["truncated"])
-        third, _ = self.broker(nodes)
+        third, _ = self.broker(self.THE_REPOSITORY, nodes)
         answer = third.proposal_list({**query, "page": 3})
         self.assertEqual([p["number"] for p in answer["proposals"]], [2, 1])
         self.assertFalse(answer["truncated"])
@@ -4002,12 +4049,12 @@ class CollaborationTest(unittest.TestCase):
         newest = [pull(n, ["audit:a1"] if n == 150 else []) for n in range(150, 50, -1)]
         older = [pull(n, ["audit:a1"]) for n in (40, 30)]
         query = {"repository": "acme/infra", "state": "all", "labels": ["audit:a1"], "source": "fix", "limit": 2}
-        broker, recorder = self.broker(newest, older)
+        broker, recorder = self.broker(self.THE_REPOSITORY, newest, older)
         answer = broker.proposal_list(query)
         self.assertEqual([p["number"] for p in answer["proposals"]], [150, 40])
         self.assertTrue(answer["truncated"])
-        self.assertRegex(urllib.parse.unquote(recorder.calls[1][4]), r"[?&]page=2(&|$)")
-        broker, _ = self.broker(newest, older)
+        self.assertRegex(urllib.parse.unquote(recorder.calls[2][4]), r"[?&]page=2(&|$)")
+        broker, _ = self.broker(self.THE_REPOSITORY, newest, older)
         answer = broker.proposal_list({**query, "page": 2})
         self.assertEqual([p["number"] for p in answer["proposals"]], [30])
         self.assertFalse(answer["truncated"])
@@ -5483,6 +5530,14 @@ class RouteTableTest(unittest.TestCase):
             sorted({*BROKER_VERBS, *COLLABORATION_VERBS}),
         )
 
+    def test_the_reads_of_a_proposals_states_have_no_route(self):
+        # Reads of an adapter for the rule of an unattended write, not verbs.
+        for read in ("branch_proposals", "proposal_armed_states"):
+            verb = read.replace("_", "-")
+            with self.subTest(read=read):
+                self.assertNotIn(verb, route_table(self.broker))
+                self.assertNotIn(verb, vcs_broker.VCS_VERBS)
+
     def test_every_route_is_bound_to_the_broker(self):
         for verb, handler in route_table(self.broker).items():
             with self.subTest(verb=verb):
@@ -6521,6 +6576,318 @@ class DeclaredIntentRecordTest(unittest.TestCase):
             with self.assertRaises(declared_intent_search.UnsafeArchive):
                 broker.declared_intent_record(self.REPOSITORY, "compliance-audit", "task-1")
         self.assertEqual([], list(self.scratch.iterdir()))
+
+
+class _ProposalReadsForge:
+    """A stand-in adapter for the two reads of the proposal rule.
+
+    `rows` is the answer of `branch_proposals` and `states` maps a number to
+    the answer of `proposal_armed_states`; an exception in either place is
+    raised by the read. `calls` is each read, in order.
+    """
+
+    name = "stand-in"
+
+    def __init__(self, rows=None, states=None):
+        self.rows, self.states, self.calls = rows, states or {}, []
+
+    def branch_proposals(self, api, repo, payload):
+        self.calls.append(("branch_proposals", repo, dict(payload)))
+        if isinstance(self.rows, Exception):
+            raise self.rows
+        return self.rows
+
+    def proposal_armed_states(self, api, repo, payload):
+        self.calls.append(("proposal_armed_states", repo, dict(payload)))
+        answer = self.states[payload["number"]]
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+
+def _proposal_rule(forge, verb, payload):
+    """The real `VcsBroker.require_unattended_proposal_states` on what it reads off self: `_bind`."""
+    bound = type("Bound", (), {"forge": forge, "repo": "acme/infra", "api": staticmethod(lambda *a, **k: None)})()
+    stand_in = type("ProposalRuleBroker", (), {"_bind": lambda self, payload: bound})()
+    return VcsBroker.require_unattended_proposal_states(stand_in, verb, payload)
+
+
+class UnattendedProposalRuleTest(unittest.TestCase):
+    """The proposal rule of an unattended write (docs/designs/unattended-write-permit.md, row 8)."""
+
+    UNARMED = {"labels": ["team:infra"], "approvingReview": False, "autoMerge": False, "mergeQueue": False}
+    BRANCH = "platform-agent/schedule/drift/2026-12-15"
+
+    def armed(self, **changed):
+        return {**self.UNARMED, **changed}
+
+    def refused(self, forge, verb, payload):
+        with self.assertRaises(vcs_broker.ProposalStateRefused) as caught:
+            _proposal_rule(forge, verb, payload)
+        self.assertEqual("PROPOSAL_STATE_REFUSED", caught.exception.fields["code"])
+        self.assertEqual(403, caught.exception.status)
+        return caught.exception
+
+    # ---- the function over the answer of the states read ----
+
+    def test_a_proposal_with_no_state_of_the_row_passes(self):
+        refusal = vcs_broker.unattended_write_proposal_refusal
+        self.assertIsNone(refusal(7, self.UNARMED))
+        self.assertIsNone(refusal(7, self.armed(labels=[])))
+        # A key that the contract does not name changes nothing.
+        self.assertIsNone(refusal(7, {**self.UNARMED, "draft": True}))
+
+    def test_each_state_of_the_row_refuses_with_its_own_text(self):
+        refusal = vcs_broker.unattended_write_proposal_refusal
+        texts = {
+            "approvingReview": vcs_broker.UNATTENDED_WRITE_PROPOSAL_APPROVED_REFUSAL,
+            "autoMerge": vcs_broker.UNATTENDED_WRITE_PROPOSAL_AUTO_MERGE_REFUSAL,
+            "mergeQueue": vcs_broker.UNATTENDED_WRITE_PROPOSAL_MERGE_QUEUE_REFUSAL,
+        }
+        for key, text in texts.items():
+            with self.subTest(state=key):
+                self.assertEqual(text.format(number=7), refusal(7, self.armed(**{key: True})))
+        labelled = vcs_broker.UNATTENDED_WRITE_PROPOSAL_LABELLED_REFUSAL
+        for label in automerge_eligibility.RESERVED_LABELS:
+            # Compared as the label rule of the broker compares: in any letter
+            # case, and with white space around the label taken off.
+            for spelled in (label, label.upper(), f" {label}", f"{label}\t", f"\n{label.title()} "):
+                with self.subTest(label=spelled):
+                    self.assertEqual(labelled.format(number=7, label=label), refusal(7, self.armed(labels=["team:infra", spelled])))
+        all_texts = [*texts.values(), labelled, vcs_broker.UNATTENDED_WRITE_PROPOSAL_UNREAD_REFUSAL]
+        self.assertEqual(len(all_texts), len(set(all_texts)))
+        # With more than one cause, the first one in the order of the row.
+        every = self.armed(labels=[automerge_eligibility.AUTOMERGE_LABEL], approvingReview=True, autoMerge=True, mergeQueue=True)
+        self.assertEqual(texts["approvingReview"].format(number=7), refusal(7, every))
+        self.assertEqual(labelled.format(number=7, label=automerge_eligibility.AUTOMERGE_LABEL), refusal(7, {**every, "approvingReview": False}))
+        self.assertEqual(texts["autoMerge"].format(number=7), refusal(7, self.armed(autoMerge=True, mergeQueue=True)))
+
+    def test_an_answer_of_another_form_is_not_read_and_refuses(self):
+        refusal = vcs_broker.unattended_write_proposal_refusal
+        unread = vcs_broker.UNATTENDED_WRITE_PROPOSAL_UNREAD_REFUSAL.format(number=7)
+        unarmed = self.UNARMED
+        without = lambda key: {k: v for k, v in unarmed.items() if k != key}  # noqa: E731
+        answers = {
+            "no answer": None,
+            "a list": [self.UNARMED],
+            "a text": "unarmed",
+            "an empty mapping": {},
+            # The contract's answer is a plain dict: a subclass can answer a
+            # key that it does not hold.
+            "a dict subclass that answers each key": type("Defaults", (dict,), {"get": lambda _self, key, default=None: unarmed.get(key)})(),
+            "a mapping that is no dict": MappingProxyType(self.UNARMED),
+            "labels as a list subclass": self.armed(labels=type("Labels", (list,), {})(["team:infra"])),
+            "a label that is a text subclass": self.armed(labels=[type("Label", (str,), {})("team:infra")]),
+            **{f"no key {key}": without(key) for key in self.UNARMED},
+            "labels that are no list": self.armed(labels=None),
+            "labels as a tuple": self.armed(labels=("team:infra",)),
+            "labels as one text": self.armed(labels="team:infra"),
+            "a label that is no text": self.armed(labels=["team:infra", {"name": "kube-agents:auto-merge"}]),
+            **{
+                f"{key} as {value!r}": self.armed(**{key: value})
+                for key in ("approvingReview", "autoMerge", "mergeQueue")
+                for value in (None, 0, 1, "false", "true", [], "")
+            },
+            # Not read wins over a state that refuses by itself.
+            "an approval beside a state that is not read": self.armed(approvingReview=True, mergeQueue=None),
+        }
+        for name, answer in answers.items():
+            with self.subTest(answer=name):
+                self.assertEqual(unread, refusal(7, answer))
+
+    # ---- the method: `publish` ----
+
+    def test_publish_reads_each_proposal_of_the_branch_open_or_closed(self):
+        rows = {"proposals": [{"number": 7, "state": "open"}, {"number": 3, "state": "closed"}, {"number": 9, "state": "closed"}]}
+        forge = _ProposalReadsForge(rows, {7: self.UNARMED, 3: self.UNARMED, 9: self.UNARMED})
+        self.assertIsNone(_proposal_rule(forge, "publish", {"repository": "acme/infra", "branch": self.BRANCH}))
+        self.assertEqual(
+            [
+                ("branch_proposals", "acme/infra", {"branch": self.BRANCH}),
+                ("proposal_armed_states", "acme/infra", {"number": 7}),
+                ("proposal_armed_states", "acme/infra", {"number": 3}),
+                ("proposal_armed_states", "acme/infra", {"number": 9}),
+            ],
+            forge.calls,
+        )
+
+    def test_publish_refuses_for_a_held_proposal_at_each_place_of_the_list(self):
+        rows = {"proposals": [{"number": 7, "state": "open"}, {"number": 3, "state": "closed"}, {"number": 9, "state": "closed"}]}
+        for held in (7, 3, 9):
+            for change in ({"approvingReview": True}, {"labels": [automerge_eligibility.PRACTICE_LABEL]}, {"autoMerge": True}, {"mergeQueue": True}):
+                with self.subTest(held=held, change=change):
+                    states = {7: self.UNARMED, 3: self.UNARMED, 9: self.UNARMED, held: self.armed(**change)}
+                    refusal = self.refused(_ProposalReadsForge(rows, states), "publish", {"branch": self.BRANCH})
+                    self.assertIn(f"proposal #{held} ", str(refusal))
+
+    def test_a_branch_with_no_proposal_passes_with_no_second_read(self):
+        forge = _ProposalReadsForge({"proposals": []})
+        self.assertIsNone(_proposal_rule(forge, "publish", {"branch": self.BRANCH}))
+        self.assertEqual(["branch_proposals"], [call[0] for call in forge.calls])
+
+    def test_a_number_that_two_rows_have_is_read_one_time(self):
+        rows = {"proposals": [{"number": 7, "state": "open"}, {"number": 7, "state": "closed"}]}
+        forge = _ProposalReadsForge(rows, {7: self.UNARMED})
+        self.assertIsNone(_proposal_rule(forge, "publish", {"branch": self.BRANCH}))
+        self.assertEqual(["branch_proposals", "proposal_armed_states"], [call[0] for call in forge.calls])
+
+    def test_publish_refuses_for_a_list_answer_of_another_form(self):
+        row = {"number": 7, "state": "open"}
+        answers = {
+            "no answer": None,
+            "an empty mapping": {},
+            "a bare list": [row],
+            "no list of rows": {"proposals": None},
+            "rows as a tuple": {"proposals": (row,)},
+            "rows as a mapping": {"proposals": {"7": row}},
+            "an answer that is a dict subclass": type("Answer", (dict,), {})({"proposals": [row]}),
+            "a row that is no mapping": {"proposals": [row, 7]},
+            "a row that is a dict subclass": {"proposals": [type("Row", (dict,), {})(row)]},
+            "a row with no number": {"proposals": [{"state": "open"}]},
+            "the number 0": {"proposals": [{"number": 0, "state": "open"}]},
+            "a number below 0": {"proposals": [{"number": -7, "state": "open"}]},
+            "a number as a text": {"proposals": [{"number": "7", "state": "open"}]},
+            "a number as True": {"proposals": [{"number": True, "state": "open"}]},
+            "a number with a fraction": {"proposals": [{"number": 7.0, "state": "open"}]},
+            "a row with no state": {"proposals": [{"number": 7}]},
+            "the state merged": {"proposals": [row, {"number": 3, "state": "merged"}]},
+            "a state in capitals": {"proposals": [{"number": 7, "state": "OPEN"}]},
+            "a state that is a list": {"proposals": [{"number": 7, "state": ["open"]}]},
+        }
+        unread = vcs_broker.UNATTENDED_WRITE_PROPOSALS_UNREAD_REFUSAL.format(branch=self.BRANCH)
+        for name, answer in answers.items():
+            with self.subTest(answer=name):
+                forge = _ProposalReadsForge(answer, {7: self.UNARMED, 3: self.UNARMED})
+                self.assertEqual(unread, str(self.refused(forge, "publish", {"branch": self.BRANCH})))
+                # No state of a part of the list is read.
+                self.assertEqual(["branch_proposals"], [call[0] for call in forge.calls])
+
+    def test_publish_refuses_a_branch_name_that_is_no_bare_branch_with_no_read(self):
+        for branch in (None, "", "refs/heads/" + self.BRANCH, "octo:" + self.BRANCH, 7):
+            with self.subTest(branch=branch):
+                forge = _ProposalReadsForge({"proposals": []})
+                with self.assertRaises(vcs_broker.ProposalNotOurs) as caught:
+                    _proposal_rule(forge, "publish", {"branch": branch})
+                # The refusal of the ownership bar for such a name, not the
+                # one of this rule.
+                self.assertEqual("PROPOSAL_NOT_OURS", caught.exception.fields["code"])
+                self.assertNotIsInstance(caught.exception, vcs_broker.ProposalStateRefused)
+                self.assertEqual([], forge.calls)
+
+    # ---- the method: `proposal-update` ----
+
+    def test_proposal_update_reads_the_proposal_of_the_number(self):
+        forge = _ProposalReadsForge(states={7: self.UNARMED})
+        self.assertIsNone(_proposal_rule(forge, "proposal-update", {"repository": "acme/infra", "number": 7, "title": "x"}))
+        self.assertEqual([("proposal_armed_states", "acme/infra", {"number": 7})], forge.calls)
+        for change in ({"approvingReview": True}, {"labels": [automerge_eligibility.AUTOMERGE_LABEL]}, {"autoMerge": True}, {"mergeQueue": True}):
+            with self.subTest(change=change):
+                refusal = self.refused(_ProposalReadsForge(states={7: self.armed(**change)}), "proposal-update", {"number": 7})
+                self.assertEqual(vcs_broker.unattended_write_proposal_refusal(7, self.armed(**change)), str(refusal))
+        self.assertEqual(
+            vcs_broker.UNATTENDED_WRITE_PROPOSAL_UNREAD_REFUSAL.format(number=7),
+            str(self.refused(_ProposalReadsForge(states={7: {}}), "proposal-update", {"number": 7})),
+        )
+
+    def test_proposal_update_refuses_a_request_with_no_number_with_no_read(self):
+        for number in (None, 0, -1, "seven", True):
+            with self.subTest(number=number):
+                forge = _ProposalReadsForge(states={7: self.UNARMED})
+                with self.assertRaises(WorkspaceError) as caught:
+                    _proposal_rule(forge, "proposal-update", {"number": number})
+                self.assertNotIsInstance(caught.exception, vcs_broker.ProposalStateRefused)
+                self.assertEqual([], forge.calls)
+
+    # ---- a read that fails ----
+
+    def test_an_adapter_that_cannot_read_a_state_is_a_refusal_of_the_rule(self):
+        unread = providers.ProposalStateUnread("stand-in", "the reviews of a proposal")
+        rows = {"proposals": [{"number": 7, "state": "open"}]}
+        cases = {
+            "the list read of a publish": (_ProposalReadsForge(unread), "publish", {"branch": self.BRANCH}),
+            "the states read of a publish": (_ProposalReadsForge(rows, {7: unread}), "publish", {"branch": self.BRANCH}),
+            "the states read of an update": (_ProposalReadsForge(states={7: unread}), "proposal-update", {"number": 7}),
+        }
+        for name, (forge, verb, payload) in cases.items():
+            with self.subTest(read=name):
+                refusal = self.refused(forge, verb, payload)
+                self.assertEqual(str(unread), str(refusal))
+                self.assertIs(unread, refusal.__cause__)
+
+    def test_a_forge_with_no_such_read_refuses(self):
+        stub = providers.base.StubForge("gitlab", ("gitlab.com",), "merge request", ["no token"])
+        for forge in (providers.Forge(), stub):
+            for verb, payload in (("publish", {"branch": self.BRANCH}), ("proposal-update", {"number": 7})):
+                with self.subTest(forge=forge.name, verb=verb):
+                    refusal = self.refused(forge, verb, payload)
+                    self.assertIn(forge.name, str(refusal))
+                    self.assertIsInstance(refusal.__cause__, providers.ProposalStateUnread)
+
+    def test_a_forge_call_that_failed_goes_up_with_its_own_status(self):
+        rows = {"proposals": [{"number": 7, "state": "open"}]}
+        failures = (
+            WorkspaceError("the forge answered 502", status=502, code="FORGE_CALL_FAILED"),
+            WorkspaceError("the forge answered 404", status=404),
+            ForgeUnsupported("stand-in: this forge does not serve the read"),
+            RuntimeError("the connection was reset"),
+        )
+        for failure in failures:
+            cases = {
+                "the list read of a publish": (_ProposalReadsForge(failure), "publish", {"branch": self.BRANCH}),
+                "the states read of a publish": (_ProposalReadsForge(rows, {7: failure}), "publish", {"branch": self.BRANCH}),
+                "the states read of an update": (_ProposalReadsForge(states={7: failure}), "proposal-update", {"number": 7}),
+            }
+            for name, (forge, verb, payload) in cases.items():
+                with self.subTest(read=name, failure=str(failure)):
+                    # The call does not return: no write follows a failed read.
+                    with self.assertRaises(type(failure)) as caught:
+                        _proposal_rule(forge, verb, payload)
+                    self.assertIs(failure, caught.exception)
+
+    def test_another_verb_is_refused_with_no_read(self):
+        for verb in ("proposal-create", "proposal-close", "branch-delete", "proposal_update", "", "PUBLISH"):
+            with self.subTest(verb=verb):
+                forge = _ProposalReadsForge({"proposals": []}, {7: self.UNARMED})
+                refusal = self.refused(forge, verb, {"branch": self.BRANCH, "number": 7})
+                self.assertEqual(vcs_broker.UNATTENDED_WRITE_PROPOSAL_VERB_REFUSAL.format(verb=verb), str(refusal))
+                self.assertEqual([], forge.calls)
+
+    def test_no_route_is_bound_to_the_rule(self):
+        # A helper ahead of the gate change: no verb of the route table is
+        # bound to it.
+        with tempfile.TemporaryDirectory() as scratch:
+            broker = VcsBroker(Path(scratch) / "scratch", git_runner=git_runner)
+            handlers = {getattr(handler, "__func__", handler) for handler in route_table(broker).values()}
+            self.assertNotIn(VcsBroker.require_unattended_proposal_states, handlers)
+
+
+class ProposalStateRefusedTest(unittest.TestCase):
+    """The class of a refusal of the proposal rule of an unattended write."""
+
+    def test_it_is_a_refusal_of_the_broker_with_a_code_of_its_own(self):
+        reason = "proposal 7 has an approving review"
+        refusal = vcs_broker.ProposalStateRefused(reason)
+        # The HTTP layer answers `ProposalNotOurs` 403 under its own rule.
+        self.assertIsInstance(refusal, vcs_broker.ProposalNotOurs)
+        # Not the class that a caller reads as "this forge has nowhere to ask".
+        self.assertNotIsInstance(refusal, providers.ForgeUnsupported)
+        self.assertEqual(403, refusal.status)
+        self.assertEqual("PROPOSAL_STATE_REFUSED", refusal.fields["code"])
+        self.assertIn(reason, str(refusal))
+
+    def test_each_refusal_of_the_broker_has_another_code(self):
+        classes, queue = [], [vcs_broker.ProposalNotOurs]
+        while queue:
+            cls = queue.pop()
+            classes.append(cls)
+            queue.extend(cls.__subclasses__())
+        self.assertIn(vcs_broker.ProposalStateRefused, classes)
+        codes = [cls.code for cls in classes]
+        self.assertEqual(len(codes), len(set(codes)), codes)
+        # An adapter that cannot read a state raises with a code that no
+        # refusal of the broker has.
+        self.assertNotIn(providers.base.PROPOSAL_STATE_UNREAD_CODE, codes)
+
 
 if __name__ == "__main__":
     unittest.main()

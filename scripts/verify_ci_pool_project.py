@@ -3187,7 +3187,7 @@ def _fleet_state_result(
             name,
             True,
             f"All {expected} fixture roles planted and reachable: {converged} in their designed state, "
-            f"{not_ready} planted and not yet ready (an age gate the clock clears)",
+            f"{not_ready} planted and not yet ready (an age gate the clock clears, or a channel roster the provider moves)",
         )
     return CheckResult(
         name, True, f"All {expected} fixture roles planted, reachable and in their designed state", warnings=unasserted

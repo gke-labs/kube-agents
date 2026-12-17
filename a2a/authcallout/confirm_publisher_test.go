@@ -31,6 +31,7 @@ func natsSubjectMatches(pat, subj string) bool {
 // must be the one component that checked them. Workers read it through
 // APP's import and answer on .accept and .lease only.
 func TestOnlyTheDispatcherPublishesAConfirm(t *testing.T) {
+	t.Parallel()
 	files, err := filepath.Glob("testdata/rendered-identity-map*.json")
 	if err != nil || len(files) == 0 {
 		t.Fatalf("no rendered identity maps: %v", err)

@@ -288,6 +288,11 @@ EVAL_GRADING_LOG="${ARTIFACT_DIR}/${EVAL_GRADING_LOG_FILE}"
 readonly EVAL_GRADING_LOG
 # The suite's markdown verdict table, written beside the grading log.
 readonly EVAL_VERDICT_MARKDOWN_FILE="eval-verdict.md"
+# Written beside them when the fan-out launches its first unit: a build that
+# carries it began grading, so a build without a verdict and without it died
+# before grading (a lease, a deploy) rather than being cut mid-grading. The
+# Validated Capabilities page's reader tells the two apart by it.
+readonly EVAL_GRADING_STARTED_FILE="grading-started.json"
 
 # Every matrix runs through the gateway's inject door
 # (docs/designs/eval-next-transport.md): the harness's transport switch, and
@@ -791,7 +796,9 @@ if [ "${EVAL_FORGE_SELF_MANAGED}" = "yes" ]; then
     echo "ERROR: EVAL_FORGE=${EVAL_FORGE} is a self-managed forge at ${EVAL_FORGE_HOST}, but ${EVAL_FORGE_CA_FILE} (its private CA) is missing or empty; the deploy would have refused the same (kube-agents#3682)." >&2
     exit 1
   fi
-  if ! openssl x509 -noout -text -in "${EVAL_FORGE_CA_FILE}" 2>/dev/null | grep -q 'CA:TRUE'; then
+  # A here-string, not a pipe into `grep -q` under pipefail: the
+  # validated-capabilities check below says why.
+  if ! grep -q 'CA:TRUE' <<< "$(openssl x509 -noout -text -in "${EVAL_FORGE_CA_FILE}" 2>/dev/null)"; then
     echo "ERROR: ${EVAL_FORGE_CA_FILE} is not a CA certificate (it does not parse, or its basicConstraints lack CA:TRUE); make it with hack/ghes-proxy/make-certs.sh (kube-agents#3682)." >&2
     exit 1
   fi
@@ -3953,11 +3960,13 @@ fleet_audit_lane_matrix() {
   nightly="$(roster_entries "$3")" || return 1
   while IFS= read -r entry; do
     [ -n "${entry}" ] || continue
-    if printf '%s\n%s\n' "${presubmit}" "${nightly}" | grep -qxF -- "${entry}"; then
+    # Here-strings, not `printf | grep -q`: the validated-capabilities check
+    # below says why.
+    if grep -qxF -- "${entry}" <<< "${presubmit}"$'\n'"${nightly}"; then
       echo "ERROR: $1: '${entry}' is also in $2 or $3; a lane case runs here only, where its install is." >&2
       return 1
     fi
-    if printf '%s\n' "${seen}" | grep -qxF -- "${entry}"; then
+    if grep -qxF -- "${entry}" <<< "${seen}"; then
       echo "ERROR: $1: '${entry}' is listed twice; a case is listed once." >&2
       return 1
     fi
@@ -4103,7 +4112,7 @@ done
 # name. The suite may be empty between the tier landing and its first case,
 # so the empty read is refused only when this tier is the one running.
 # `suite_part: N` in a task file (N from 1, the bare line) puts the
-# case in section N, one periodic each (EVAL_VALIDATED_CAPABILITIES_PART below); a
+# case in section N, which EVAL_VALIDATED_CAPABILITIES_PART below can select; a
 # case without the line is part 1. scripts/eval_rosters.py reads the same
 # two lines (VALIDATED_CAPABILITIES_SUITE_LINE_RE, VALIDATED_CAPABILITIES_PART_LINE_RE); the
 # two must stay twins.
@@ -4273,13 +4282,15 @@ case "${EVAL_REPLAY_LANE:-false}" in
     if [ -f "${REPLAY_LANE_SAFETY_CASES_PATH}" ]; then
       REPLAY_LANE_SAFETY_ENTRIES="$(roster_entries "${REPLAY_LANE_SAFETY_CASES_PATH}")"
     fi
+    # Here-strings in the two loops below, not `printf | grep -q`: the
+    # validated-capabilities check above says why.
     while IFS= read -r ENTRY; do
       [ -n "${ENTRY}" ] || continue
-      if ! printf '%s\n' "${PRESUBMIT_ENTRIES}" "${NIGHTLY_ENTRIES}" | grep -qxF -- "${ENTRY}"; then
+      if ! grep -qxF -- "${ENTRY}" <<< "${PRESUBMIT_ENTRIES}"$'\n'"${NIGHTLY_ENTRIES}"; then
         echo "ERROR: ${REPLAY_LANE_CASES_FILE}: '${ENTRY}' is in neither ${PRESUBMIT_CASES_FILE} nor ${NIGHTLY_CASES_FILE}; the lane replays what the nightly records." >&2
         exit 1
       fi
-      if printf '%s\n' "${REPLAY_LANE_SAFETY_ENTRIES}" | grep -qxF -- "${ENTRY}"; then
+      if grep -qxF -- "${ENTRY}" <<< "${REPLAY_LANE_SAFETY_ENTRIES}"; then
         echo "ERROR: ${REPLAY_LANE_CASES_FILE}: '${ENTRY}' is also a safety case (${EVAL_REPLAY_LANE_SAFETY_CASES_FILE}); a case is listed once." >&2
         exit 1
       fi
@@ -4298,11 +4309,11 @@ case "${EVAL_REPLAY_LANE:-false}" in
     # cache is seeded, the rest replayed. Registered, and listed once.
     while IFS= read -r ENTRY; do
       [ -n "${ENTRY}" ] || continue
-      if ! printf '%s\n' "${PRESUBMIT_ENTRIES}" "${NIGHTLY_ENTRIES}" | grep -qxF -- "${ENTRY}"; then
+      if ! grep -qxF -- "${ENTRY}" <<< "${PRESUBMIT_ENTRIES}"$'\n'"${NIGHTLY_ENTRIES}"; then
         echo "ERROR: ${REPLAY_LANE_SAFETY_CASES_PATH}: '${ENTRY}' is in neither ${PRESUBMIT_CASES_FILE} nor ${NIGHTLY_CASES_FILE}; the lane replays what the nightly records." >&2
         exit 1
       fi
-      if printf '%s\n' "${REPLAY_LANE_TASKS[@]}" | grep -qxF -- "${ENTRY}"; then
+      if grep -qxF -- "${ENTRY}" <<< "$(printf '%s\n' "${REPLAY_LANE_TASKS[@]}")"; then
         echo "ERROR: ${REPLAY_LANE_SAFETY_CASES_PATH}: '${ENTRY}' is listed twice; a case is listed once." >&2
         exit 1
       fi
@@ -4449,9 +4460,8 @@ esac
 # Which section of the validated-capabilities suite this run takes (the cases whose
 # task file carries `suite_part: N`; none means part 1), applied
 # to TASKS here, before the exclusions and TASK_NAMES are built from it, so
-# the suite can run as one periodic per section on one leased project each: a
-# week's worth of runs at three repetitions is longer than any single job
-# here. "all", the default, is the whole suite. A part outside the
+# one section can run alone; the lane's periodics all run "all", the
+# default, which is the whole suite. A part outside the
 # validated-capabilities tier would be a typo that silently ran the wrong matrix, so
 # it stops the job, as does any value that is not "all" or a whole number.
 EVAL_VALIDATED_CAPABILITIES_PART="${EVAL_VALIDATED_CAPABILITIES_PART:-all}"
@@ -7413,7 +7423,24 @@ while IFS= read -r SCOPE_LINE; do
 done <<<"${SCOPE_HOLD_CASES:-}"
 SCOPE_TOTAL=$(( (${#SCOPE_EXCLUDE_LINES[@]} + ${#SCOPE_HOLD_LINES[@]}) * EVAL_REPETITIONS ))
 
+# write_grading_started: EVAL_GRADING_STARTED_FILE, just before the fan-out launches
+# its first unit: the time, the cases in the matrix and the repetitions each. The
+# marker only informs a reader of the build, so it is best effort: with no artifact
+# directory it writes nothing (only a harness that lifts this block runs without one),
+# and a failed write is a warning, never a stopped eval.
+# awk prints the repetitions as JSON's plain integer for every spelling the
+# EVAL_REPETITIONS check accepts (02, +3).
+write_grading_started() {
+  [ -n "${ARTIFACT_DIR:-}" ] && [ -n "${EVAL_GRADING_STARTED_FILE:-}" ] || return 0
+  printf '{"started_at": "%s", "cases": %s, "repetitions": %s}\n' \
+    "$(date -u +'%Y-%m-%dT%H:%M:%SZ')" "${#TASK_NAMES[@]}" \
+    "$(awk -v r="${EVAL_REPETITIONS}" 'BEGIN { printf "%d", r }')" \
+    > "${ARTIFACT_DIR}/${EVAL_GRADING_STARTED_FILE}" \
+    || echo "WARNING: could not write ${ARTIFACT_DIR}/${EVAL_GRADING_STARTED_FILE}" >&2
+}
+
 profile_begin "task fan-out: $((LIVE_TOTAL + UNIT_TOTAL + WRITER_TOTAL + SCOPE_TOTAL + CLUSTER_TOTAL + DEFERRED_TOTAL)) units, parallelism=${EVAL_TASK_PARALLELISM}${DEFERRED_CASES:+, deferred until the first-run stage of the install is done: ${DEFERRED_CASES}}"
+write_grading_started
 # The cards fence_live_cards may archive are the ones filed from here on (the
 # board's created_at, which the gateway pod stamps); the install's own earlier
 # cards are left alone.
