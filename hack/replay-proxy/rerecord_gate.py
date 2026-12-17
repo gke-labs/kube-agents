@@ -46,7 +46,7 @@ root the recorder counts. A run shows a root when MIN_LINES_PER_RUN of its lines
 it. A root triggers when runs of MIN_PRS different pull requests show it: a
 pull request's own prompt change shows in its own runs alone. The newest
 builds are read first, from their earliest segments: each for its first
-FIRST_BYTES_PER_BUILD, and on to MAX_BYTES_PER_BUILD only once those show a
+FIRST_BYTES_PER_BUILD (at least the first segment), and on to MAX_BYTES_PER_BUILD only once those show a
 replaying run on the recording's model; at most MAX_BUILDS builds with lines to
 count, MAX_BUILDS_EXAMINED looked at and MAX_BYTES_PER_TICK in all. Reading
 stops once a root triggers.
@@ -131,7 +131,8 @@ TAG_PARTS = 3
 TAG_CASE_INDEX = 1
 # How much of the presubmit traffic a tick reads. A pull request can create
 # folders under its prefix, so each build is first read for its earliest
-# FIRST_BYTES_PER_BUILD only, and read on to MAX_BYTES_PER_BUILD only once that
+# FIRST_BYTES_PER_BUILD only (at least its first segment, which the collector
+# closes at up to spool.SEGMENT_MAX_BYTES), and read on to MAX_BYTES_PER_BUILD only once that
 # shows it is a replaying run on the recording's model (a line in replay mode
 # that model answered, for this build); a build that does not takes no slot.
 # Reading stops at MAX_BUILDS builds that had lines to count, at
@@ -154,7 +155,8 @@ FUTURE_SLACK_SECONDS = 10 * 60
 # pair answers is one no re-record can record. The recording's model is read
 # from its trusted lines under replay-shadow/nightly/, from the day its
 # collector can have started (RECORDING_COLLECTOR_LAG_HOURS before its first
-# record, at most) to the day of that record, RECORDING_SAMPLE_BYTES of them.
+# record, at most) to the day of that record, RECORDING_SAMPLE_BYTES of them
+# (at least the first segment).
 REPLAY_MODE = F.MODE_REPLAY
 RECORD_MODE = F.MODE_RECORD
 RECORDING_KIND = "nightly"
@@ -594,8 +596,8 @@ class Gate:
         days = sorted({time.strftime(DAY_FORMAT, time.gmtime(recordings.newest_started - lag))
                        for lag in (RECORDING_COLLECTOR_LAG_HOURS * SECONDS_PER_HOUR, 0)})
         for stamp in days:
-            urls = [url for url, _ in self.segments(stamp, recordings.newest_build, Evidence(), kind=RECORDING_KIND,
-                                                    budget=RECORDING_SAMPLE_BYTES)]
+            urls = [url for url, _ in within(self.segments(stamp, recordings.newest_build, Evidence(),
+                                                           kind=RECORDING_KIND), RECORDING_SAMPLE_BYTES)]
             model = recording_model(self.read_segments(urls)) if urls else ""
             if model:
                 return model
@@ -695,10 +697,14 @@ class Gate:
 
 
 def within(segments: Sequence[Tuple[str, int]], budget: int) -> List[Tuple[str, int]]:
-    """The leading segments whose sizes add up to no more than `budget`."""
+    """The leading segments whose sizes add up to no more than `budget`, and the first one whatever its size.
+
+    The collector closes a segment at spool.SEGMENT_MAX_BYTES, above `budget`,
+    so a busy run's first segment can be larger than the sample on its own.
+    """
     out, spent = [], 0
     for url, size in segments:
-        if spent + size > budget:
+        if out and spent + size > budget:
             break
         spent += size
         out.append((url, size))

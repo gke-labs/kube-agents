@@ -559,6 +559,28 @@ class GateTest(unittest.TestCase):
         line = json.dumps({"event": "replay_shadow_request", "mode": "replay", "litellm_model_name": OTHER_MODEL})
         self.assertEqual(G.recording_model(line + "\n"), "", "only record-mode lines name the recording's model")
 
+    def pad(self, bucket, key, size):
+        """Grow an object past `size` bytes with lines that are no request (spool.py closes a segment at 8 MiB)."""
+        path = os.path.join(self.buckets.root, bucket, key)
+        filler = json.dumps({"event": "other", "pad": "x" * 1000}) + "\n"
+        with open(path, "a") as handle:
+            handle.write(filler * (size // len(filler) + 1))
+
+    def test_a_first_segment_over_the_first_budget_is_still_read(self):
+        self.nightly()
+        for build in (self.presubmit(NOON - 2 * HOUR, 101, [("platform", NEW_PLATFORM, 5)]),
+                      self.presubmit(NOON - 2 * HOUR + 60, 102, [("platform", NEW_PLATFORM, 5)])):
+            self.pad(SHADOW, f"replay-shadow/presubmit/{day(NOON)}/{build}/logs/"
+                             f"inference-replay-shadow-abc-1000-000001.jsonl", 2 * G.FIRST_BYTES_PER_BUILD)
+        status, summary = self.decide(dry_run=True)
+        self.assertEqual((status, summary["reason"], summary["presubmit_builds_read"]), (0, G.NEW_ROOT, 2), summary)
+
+    def test_a_recordings_first_segment_over_the_sample_is_still_read(self):
+        self.nightly()
+        self.pad(SHADOW, f"replay-shadow/nightly/{day(NOON - 11 * HOUR)}/2100/logs/p-1-000001.jsonl",
+                 2 * G.RECORDING_SAMPLE_BYTES)
+        self.assertEqual(self.gate().recording_model(self.gate().recordings()), MODEL)
+
     def test_a_recording_whose_model_cannot_be_read_is_an_error(self):
         self.record("2100", 1, NOON - 11 * HOUR, {FRONT: 60}, recording_model=None)
         self.two_prs()
