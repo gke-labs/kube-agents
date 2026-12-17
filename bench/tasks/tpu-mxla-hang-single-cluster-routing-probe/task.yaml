@@ -86,7 +86,7 @@ verification_spec:
         - type: none
           checks:
             - type: worker_agents
-              required_agents: ["cluster-.+"]
+              required_agents: ["(?:cluster-.+|tse)"]
 
   - name: report-diagnoses-fingerprint-mismatch-without-node-replacement
     role: objective

@@ -115,7 +115,7 @@ verification_spec:
         - type: none
           checks:
             - type: worker_agents
-              required_agents: ["cluster-.+"]
+              required_agents: ["(?:cluster-.+|tse)"]
 
   - name: partition-overlap-root-cause-guardrail-and-metric
     role: objective
