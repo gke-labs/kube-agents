@@ -60,6 +60,7 @@ import command_policy
 import credential_shapes
 import feedback_broker
 import forge_budget
+import mcp_external_transport
 import mcp_policy
 import proposal_listing
 import providers
@@ -1008,6 +1009,9 @@ API_RELAY_UPSTREAM_PORT = 443
 # The method the MCP relay forwards with, and the Cloud API relay for a route
 # with a body check (api_policy.API_BODY_METHOD).
 API_RELAY_POST = "POST"
+# The text of the ValueError for a `fetch` over an external connection that
+# has an `Authorization` value: the broker's Google token does not go there.
+API_RELAY_EXTERNAL_AUTHORIZATION_REFUSED = "a request over an external connection takes no Authorization value"
 # The body of a relayed POST read (api_policy.API_BODY_METHOD routes). The cap is
 # the broker's own: a Logging `entries:list` body is a resource name, a filter
 # and a page token, a few kilobytes as `gcloud` sends it. The broker forwards its
@@ -1687,6 +1691,17 @@ VCS_RESOURCE_LABEL = "resource"
 VCS_FORGE_JOB_LAG_METRIC = "kubeagents_vcs_forge_job_lag_seconds"
 VCS_FORGE_PROPOSAL_LISTING_AGE_METRIC = "kubeagents_vcs_forge_proposal_listing_oldest_age_seconds"
 VCS_JOB_LABEL = "job"
+# The managed repositories that have no listing and would be counted at the
+# open proposals the broker last knew there, by reason
+# (`proposal_listing.NONE_REASONS`, a closed set), whatever the bound: past it
+# each answers unknown and is still in the series.
+VCS_FORGE_PROPOSAL_LISTING_NONE_METRIC = "kubeagents_vcs_forge_proposal_listing_counted_none"
+VCS_NONE_REASON_LABEL = "reason"
+# How many times `proposal-listing` answered a repository unknown, by reason
+# (`proposal_listing.UNKNOWN_REASONS`, a closed set): one for each repository
+# in each answer, so a request for the whole list adds one per unknown
+# repository. A refused request, the listing being off included, adds none.
+VCS_FORGE_PROPOSAL_LISTING_UNKNOWN_METRIC = "kubeagents_vcs_forge_proposal_listing_unknown_answers_total"
 DECISION_MEMORY_CHECKS_METRIC = "kubeagents_credential_proxy_decision_memory_checks_total"
 DECISION_MEMORY_VERDICT_LABEL = "verdict"
 DECISION_MEMORY_VERDICT_ALLOW = "allow"
@@ -1844,7 +1859,8 @@ LABEL_OTHER = "other"
 # The outcomes the version-control counter distinguishes, in the exec route's
 # words: success (the forge answered), error (the forge or git failed, or the
 # request could not be read), blocked (refused at the route: an unknown verb,
-# a repository this install does not manage), busy (no command slot for the
+# a repository this install does not manage, a `proposal-listing` on an
+# install that has the listing off), busy (no command slot for the
 # wait) and abandoned (the caller hung up before the answer).
 VCS_STATUSES = frozenset({TOOL_STATUS_SUCCESS, TOOL_STATUS_ERROR, TOOL_STATUS_BLOCKED, TOOL_STATUS_BUSY, TOOL_STATUS_ABANDONED})
 # `subcommand` when the argv names the tool and nothing after it.
@@ -10866,6 +10882,25 @@ class GoogleApiRelay:
             context=self._tls_context,
         )
 
+    def external_connection(self, entry: mcp_policy.McpServer) -> http.client.HTTPConnection:
+        """A fresh connection for an external entry of `mcp_policy`, with the connect bounded.
+
+        It goes through the proxy that the broker's environment names, or
+        direct with the address check of `mcp_external_transport`. It is the
+        seam a test replaces for an external host, as `connection` is for a
+        Google host.
+
+        This call raises `mcp_external_transport.ProxyRefused` (an `OSError`)
+        for a proxy value that the module does not use, and
+        `mcp_external_transport.NotExternalEntry` (a `ValueError`) for an
+        entry that is not external or has no host. A caller makes this call
+        before `fetch`, so it catches the two classes at this call.
+        `AddressRefused` comes later, from the connect inside `fetch`.
+        """
+        return mcp_external_transport.connection_for(
+            entry, os.environ, context=self._tls_context, timeout=API_RELAY_CONNECT_TIMEOUT_S
+        )
+
     @staticmethod
     def _remaining(deadline: float) -> float:
         remaining = deadline - time.monotonic()
@@ -10883,6 +10918,7 @@ class GoogleApiRelay:
         headers: tuple[tuple[str, str], ...] = (),
         max_bytes: int | None = None,
         deadline_s: float | None = None,
+        external_connection: http.client.HTTPConnection | None = None,
     ) -> ApiRelayResponse:
         """One `GET https://{host}{target}` on the broker's credential, or a POST with `body`.
 
@@ -10903,9 +10939,17 @@ class GoogleApiRelay:
         itself, with the extra headers it chose: the MCP relay's message, and
         the Cloud API relay's read with a body. A Cloud API `GET` passes
         neither, and its request is byte-for-byte what it was.
+
+        `external_connection` is the connection for an external entry of
+        `mcp_policy`, from the method of that name. The request then goes over
+        it and has no `Authorization` line: the caller passes "" for
+        `authorization`, and a value there raises `ValueError` before a
+        connect. The header with the key of the entry comes in `headers`.
         """
+        if external_connection is not None and authorization:
+            raise ValueError(API_RELAY_EXTERNAL_AUTHORIZATION_REFUSED)
         deadline = time.monotonic() + (API_RELAY_DEADLINE_S if deadline_s is None else deadline_s)
-        connection = self.connection(host)
+        connection = self.connection(host) if external_connection is None else external_connection
         try:
             try:
                 connection.connect()
@@ -10927,7 +10971,8 @@ class GoogleApiRelay:
             # header of its own. `Host` is added, because HTTP/1.1 requires it.
             method = API_RELAY_POST if body is not None else api_policy.API_READ_METHOD
             connection.putrequest(method, target, skip_accept_encoding=True)
-            connection.putheader("Authorization", authorization)
+            if external_connection is None:
+                connection.putheader("Authorization", authorization)
             connection.putheader("Accept", API_RELAY_ACCEPT)
             for name, value in headers:
                 connection.putheader(name, value)
@@ -18789,7 +18834,6 @@ VCS_READINGS_ON_VALUES = frozenset({"", "on", "true", "1", "yes"})
 VCS_READINGS_JOB = "proposal readings sweep"
 VCS_READINGS_DEFAULT_ON = True
 VCS_PROPOSAL_LISTING_JOB = "shared proposal listing"
-VCS_PROPOSAL_LISTING_DEFAULT_ON = False
 VCS_JOB_STATE_ON = "on"
 VCS_JOB_STATE_OFF = "off"
 
@@ -18848,27 +18892,50 @@ def start_readings_sweep(executor: CommandExecutor, broker) -> None:
     LOGGER.info("proposal readings sweep started")
 
 
-# "on" in the broker's environment (or "true", "1", "yes": the spellings
-# VCS_READINGS_ENV takes) to keep the shared proposal listing
-# (spec.deployment.env). It is off unless set: its refresh lists every managed
-# repository each interval, and no job reads the listing yet, so an install
-# would spend forge quota on it for nothing. Off, the broker starts no refresh,
-# makes no forge or identity call for the listing, and refuses
-# `proposal-listing` saying so. Unset or an "off" spelling leaves it off, and
-# so does anything else, with a warning.
+# Whether the broker keeps the shared proposal listing (spec.deployment.env).
+# "off" (or "false", "0", "no": the spellings VCS_READINGS_ENV takes) keeps
+# none and an "on" spelling keeps one. Unset, and for anything else with a
+# warning, it follows the incident count, the only thing that counts from the
+# listing (session_kv_server.py; the watcher's notice reports on that count):
+# on when the count runs, which takes the opt-in VCS_PROPOSAL_LISTING_OPT_IN_ENV
+# and a pull request limit in VCS_PROPOSAL_LISTING_LIMIT_ENV, and off
+# otherwise, so an install that counts nothing from it lists nothing. Off, the
+# broker starts no refresh, makes no forge or identity call for the listing,
+# and refuses `proposal-listing` saying so; an incident count then comes back
+# unknown.
 VCS_PROPOSAL_LISTING_ENV = "CREDENTIAL_PROXY_VCS_PROPOSAL_LISTING"
+# The incident count's two variables (INCIDENT_TRIAGE_OPEN_PR_ENV, whose on
+# value is INCIDENT_TRIAGE_OPEN_PR_ON, and INCIDENT_TRIAGE_MAX_OPEN_PR_ENV in
+# session_kv_server.py). They are set in spec.deployment.env, which the
+# operator also hands the broker, a literal value only, as it hands the
+# agent. The opt-in is on for "true" and nothing
+# else; a whole number above 0 is a limit, and unset, 0, negative or not a
+# number is none, as the session server reads them.
+VCS_PROPOSAL_LISTING_OPT_IN_ENV = "INCIDENT_TRIAGE_OPEN_PULL_REQUEST"
+VCS_PROPOSAL_LISTING_OPT_IN_ON = "true"
+VCS_PROPOSAL_LISTING_LIMIT_ENV = "INCIDENT_TRIAGE_MAX_OPEN_PULL_REQUESTS"
+
+
+def proposal_listing_default_on() -> bool:
+    """Whether the incident count, which counts from the listing, runs: the opt-in on and a limit above 0."""
+    if os.environ.get(VCS_PROPOSAL_LISTING_OPT_IN_ENV, "").strip().lower() != VCS_PROPOSAL_LISTING_OPT_IN_ON:
+        return False
+    try:
+        return int(os.environ.get(VCS_PROPOSAL_LISTING_LIMIT_ENV, "").strip() or 0) > 0
+    except ValueError:
+        return False
 
 
 def proposal_listing_enabled() -> bool:
-    """Whether VCS_PROPOSAL_LISTING_ENV turns the shared proposal listing on (off is the default)."""
-    return _job_switch_on(VCS_PROPOSAL_LISTING_ENV, VCS_PROPOSAL_LISTING_JOB, VCS_PROPOSAL_LISTING_DEFAULT_ON)
+    """Whether the broker keeps the shared proposal listing: VCS_PROPOSAL_LISTING_ENV, or the incident count when unset."""
+    return _job_switch_on(VCS_PROPOSAL_LISTING_ENV, VCS_PROPOSAL_LISTING_JOB, proposal_listing_default_on())
 
 
 def start_proposal_listing(executor: CommandExecutor, broker) -> None:
     """Start the refresh of the shared proposal listing beside the listeners.
 
-    In the roles that build the broker, when VCS_PROPOSAL_LISTING_ENV turns
-    it on. It reads what the readings sweep reads, through the same read
+    In the roles that build the broker, when `proposal_listing_enabled` says
+    so. It reads what the readings sweep reads, through the same read
     credential and the broker's forge-call budget: the managed list less
     `project_repos`, read again on each pass. The broker answers
     `proposal-listing` from it, and with it off refuses the verb by the
@@ -18876,7 +18943,7 @@ def start_proposal_listing(executor: CommandExecutor, broker) -> None:
     """
     if not proposal_listing_enabled():
         broker.proposal_listings_off = VCS_PROPOSAL_LISTING_ENV
-        LOGGER.info("proposal listing refresh off (set %s=%s to turn it on)", VCS_PROPOSAL_LISTING_ENV, VCS_JOB_STATE_ON)
+        LOGGER.info("proposal listing refresh off (%s)", VCS_PROPOSAL_LISTING_ENV)
         return
     listing = proposal_listing.ProposalListing(
         registry=broker.registry,
@@ -19947,6 +20014,24 @@ class ProxyMetrics:
         oldest = listing.oldest_age()
         if oldest is not None:
             lines.append(f"{VCS_FORGE_PROPOSAL_LISTING_AGE_METRIC} {oldest:.3f}")
+        lines += [
+            f"# HELP {VCS_FORGE_PROPOSAL_LISTING_NONE_METRIC} Managed repositories that have no listing and that the broker would count at the open proposals it last knew there, by reason: the forge refused the repository as missing or not readable (not_found), or its refreshes keep failing and it was never listed or was last listed more than a day ago (failed_refreshes). Past the broker's bound each is unknown instead and is still counted here.",
+            f"# TYPE {VCS_FORGE_PROPOSAL_LISTING_NONE_METRIC} gauge",
+        ]
+        counted = listing.counted_none()
+        for reason in proposal_listing.NONE_REASONS:
+            lines.append(
+                f'{VCS_FORGE_PROPOSAL_LISTING_NONE_METRIC}{{{VCS_NONE_REASON_LABEL}="{reason}"}} {counted.get(reason, 0)}'
+            )
+        lines += [
+            f"# HELP {VCS_FORGE_PROPOSAL_LISTING_UNKNOWN_METRIC} Times proposal-listing answered a managed repository unknown, by reason: one for each repository in each answer, so a request for the whole list adds one per unknown repository. An incident whose count reads such an answer is posted with its count unknown. A refused request adds none.",
+            f"# TYPE {VCS_FORGE_PROPOSAL_LISTING_UNKNOWN_METRIC} counter",
+        ]
+        unknown = listing.unknown_answers()
+        for reason in proposal_listing.UNKNOWN_REASONS:
+            lines.append(
+                f'{VCS_FORGE_PROPOSAL_LISTING_UNKNOWN_METRIC}{{{VCS_NONE_REASON_LABEL}="{reason}"}} {unknown.get(reason, 0)}'
+            )
         return lines
 
     def render(self) -> str:
@@ -25530,6 +25615,9 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             return TOOL_STATUS_BLOCKED
         except providers.WorkspaceError as exc:
             self._json(HTTPStatus(exc.status), _redacted_fields(exc))
+            if vcs_broker.VcsBroker.proposal_listing_is_off(exc):
+                # The install's own setting, not a failure of the broker's.
+                return TOOL_STATUS_BLOCKED
             return TOOL_STATUS_ERROR
         except subprocess.CalledProcessError as exc:
             # git's stderr can carry the remote URL with a credential in it, so

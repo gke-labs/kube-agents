@@ -1434,15 +1434,16 @@ line: the coverage-gap line already covers an uncovered domain. Locally,
 
 ## The Validated page
 
-The dashboard's Validated page (`validated.html`) shows the newest GA release
+The dashboard's Validated page (`validated.html`) shows the newest release
 the validated-capabilities lane has graded, not the newest release tag:
 releases ship daily and the lane runs weekly, so the newest tag usually has no
 build yet. The collect reads it with `--validated-capabilities`
 (`scripts/eval_dashboard/validated_capabilities.py`) into data.json's
 `validated_capabilities` ([SCHEMA.md](../scripts/eval_dashboard/SCHEMA.md)),
 and the render and publish ship it with the other pages. The release and its
-commit come from the highest GA release that each lane job's newest
-`release-under-test.json` names, and its builds
+commit come from the highest release that each lane job's newest
+`release-under-test.json` names, a release candidate (`1.0.0-rc.1`) ordering
+before its GA, and its builds
 are copied with `validated_capabilities_list`'s fetch, bounded below by the
 commit's time in the checkout. Per suite case, the page shows whether it is
 validated, whether it is a declared gap, and its scored runs, passes, fails,
@@ -1677,7 +1678,9 @@ slot), a rollout the next reconcile finishes; for one not ready (the orphaned-sn
 roles, which the GCE compute audit ignores for 91 days, and the finished-Job family, which the
 waste audit ignores for 7), the `ready_after_hours` line
 with the time the clock passes (`… 240.0 hours old; ready at 2027-02-15T…`), read and
-in shape, which no re-apply moves and the drift condition never counts; for one not checked, why (the reader
+in shape, or, for `version-offered-off-channel` on a `seeded-b` master REGULAR still lists, the
+`offered_off_channel` line with no time (`… on REGULAR's roster, so the route check is not
+exercised; ready once REGULAR drops it from its roster`), a state only the provider's roster changes, which no re-apply clears and the drift condition never counts; for one not checked, why (the reader
 could not be impersonated, the runner could not list or reach the cluster, its
 read failed). One assertion this job never makes: the `declared-*` roles
 assert the pool repository's declared-intent note, and the job holds no
@@ -1794,17 +1797,25 @@ reconcile resets the VM after each project; a `rotated-console-vm` line reading
 `serial_contains` drift a re-apply does not clear — the reconcile plans nothing for a VM
 that is already there and never resets this one — and the remedy is a one-off hand reset
 (`gcloud compute instances reset serial-flood-<prefix>`), which re-runs the startup script
-and whose flood pass restores the designed state within about five minutes; and when every drift line on the incident is one no re-apply clears,
+and whose flood pass restores the designed state within about five minutes; a
+`version-offered-off-channel` line reading `offered_off_channel` with "offered by no route" keeps
+the re-apply advice, and the health box (not the Chat message) adds a note that the re-apply
+clears it only when `validMasterVersions` lists a newer patch of the same minor that REGULAR does
+not and that is not newer than REGULAR's newest patch of it (no upper limit when REGULAR lists no
+patch of that minor), and that nothing clears it until the provider ships one (a master on
+REGULAR's roster is never a drift line: the scan reads that role not ready); and when every drift line on the incident is one no re-apply clears,
 keyed on its assertion rather than its role, the Chat message and the health box's advice say
 so and name the remedy instead: an `age_hours_ge` line, seeded-c's `createTime` under the
 24-hour age gate, clears itself at `createTime` plus 24 hours and the advice gives that time
-to retest after, and a `version-laggard` line reading `not_ahead_of_channel` with "newer than
-every", a master ahead of its channel, clears when REGULAR ships a newer patch of the minor `seeded_b_pin.py` holds, or sooner when seeded-b is
-re-created under a lease, and a `declared-*` line reading `as_seeded`, the pool repository's
+to retest after, and a `version-laggard` or `version-offered-off-channel` line reading
+`not_ahead_of_channel` with "newer than every", a master ahead of its channel, clears when REGULAR ships a newer patch of the minor `seeded_b_pin.py` holds, or sooner when seeded-b is
+re-created under a lease (a re-created seeded-b lands on a lag-minor patch `validMasterVersions`
+lists and REGULAR does not when there is one, and otherwise reads
+`version-offered-off-channel` not ready until REGULAR drops its patch), and a `declared-*` line reading `as_seeded`, the pool repository's
 declared-intent note not the one provisioning seeds (reachable from a hand-published document
 only, since this job reads no repository), clears when the pool owner runs the command the drift
 line names, which prints the replace command; one ordinary drift line beside them keeps the re-apply advice, the
-issue lists both as exceptions, and a hand run of `hack/fleet_reconcile.py --drifted` skips a
+issue lists the `age_hours_ge`, `not_ahead_of_channel` and `as_seeded` lines as exceptions, and a hand run of `hack/fleet_reconcile.py --drifted` skips a
 project whose only drift is these) — and the
 line "Filed automatically by the smoke health bot; the daily reconcile re-applies
 the stack in the projects named, and the bot comments here when a scan reads
@@ -1833,10 +1844,11 @@ first shows up as a 403 in an agent transcript on whichever pull request leased
 the project (#1927: a role missing on all 30 projects for two weeks). The
 `fixture-state-scan` job runs the verifier on a clock instead. After the fleet
 scan, every hour, `scripts/eval_dashboard/pool_state.py` runs
-`verify_ci_pool_project.py --checks project_and_apis,iam,artifact_registry,gke_and_state,forge_pieces,gitops_default_branch,gemini_api_key,token_minter_kms,drift_audit_ingress --report`
+`verify_ci_pool_project.py --checks project_and_apis,iam,artifact_registry,gke_and_state,forge_pieces,gitops_default_branch,gemini_api_key,token_minter_kms,drift_audit_ingress,pool_install_reconcile --report`
 against every pool project, ten at a time, and publishes
 `gs://kube-agents-dashboards/evals/pool-state.json` beside `fixture-state.json`.
 The verifier is the one implementation; the scan runs it and reads its report.
+`pool_install_reconcile` reads the pool install reconciler's roles (`docs/ci-pool-projects.md` 6.4). It never fails a project, so it sets no condition: a missing or extra role is a warning on the project's entry. The marker check, `pool_install_marker`, is not in the scan: its identity cannot read an object in the state bucket.
 `drift_audit_ingress` reads the drift detector's input (the topic, the subscription, the Log Router sink, and the runners', the detector's and the sink writer's grants on them; `docs/ci-pool-projects.md` section 3). Its findings pass every leased run, so the advice does not blame them, but like any finding they still count toward rule 3e: the same finding on three or more projects in one scan, or on one project in two scans in a row, sets DEGRADED / POOL_DRIFT and files the tracking issue. A missing topic, subscription, runner publish grant or detector grant still reds a nightly drift case on that project, and the advice says so; the sink's findings red no case. `forge_pieces` reads the once-per-project pieces a self-managed forge VM needs (the private zone, the two reserved addresses and their records, the 443 allow rule and the deny rule on the tag, each held to its shape, the VM identity; `docs/ci-pool-projects.md` 5.8); its findings pass every leased run on the public lanes, so the bot's pool-drift advice does not blame them. `gemini_api_key` reads the eval nightlies' Gemini Developer API key, its secret and the runners' grants on it (`docs/ci-pool-projects.md` section 3); its findings red the runs that lease the project with provider `gemini` in their eval-model pair (`docs/ci-pool-projects.md` 5.10); a lane whose pair names `vertex_ai` does not read the key. `gitops_default_branch` is the one GitHub read: the project's private `*-infra` repository must default to `main` (a default left on an agent branch makes every rca write a no-op; the finding is `gitops/default-branch`, the repair the `gh api -X PATCH` that moves it back, run by an owner of gke-agentic because the field needs repository admin), read with the credential the job's `GITOPS_METADATA_READ_TOKEN` secret puts in `GH_TOKEN` and "not checked" with that reason while the secret is unset.
 
 The secret is a fine-grained personal access token: resource owner `gke-agentic`, repository access the pool's `*-infra` repositories picked one by one (a fine-grained token has no wildcard, so a new pool project's repository is added to the token's list before the project is registered, as `docs/ci-pool-projects.md` 5.4 does for the ledger App's installation), permission Repository -> Metadata: read-only and nothing else, expiry one year at most. Whoever creates it records their name and the expiry date here: held by _(unset)_, expires _(unset)_. Its expiry is silent by design: the check goes "not checked" on every project and the hourly digest reads "35 checks not read in full", with no alert and no issue, so the owner puts the renewal on a calendar. The durable form is the one 5.4 chose for the ledger read, a third App holding Metadata: read-only on the selected repositories, its PEM as the repository secret and `actions/create-github-app-token` in the step exporting `GH_TOKEN`; the verifier reads only `GH_TOKEN`, so that swap is a workflow-step and docs change.

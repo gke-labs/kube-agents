@@ -3279,11 +3279,30 @@ func TestAPollOnCachedFinalTasksDoesNotReparseThem(t *testing.T) {
 // for good, as on any other pull: the poll closes the watch and records the
 // failure. The window here is over before the first pull of the child (a
 // 1 ns wait, on a watch opened ahead of the poll), so the too-large pull is
-// past it whatever the runner's speed. The mutant this kills: leaving that
-// error for the next poll, whose pull comes back empty with an event still
-// pending, so the watch is dropped as stalled and the child read again.
+// past it. The child's pulls wait for their messages (patientPull): with the
+// window over, a pull is given minFetchWait, which a loaded runner can spend
+// before the first 800 KiB message lands, and an empty pull is not the
+// too-large answer this test is about (#9665). The mutant this kills: leaving
+// that error for the next poll, whose pull comes back empty with an event
+// still pending, so the watch is dropped as stalled and the child read again.
 func TestATooLargeReadOnThePullAStreamedPollsWindowEndsOnIsKept(t *testing.T) {
-	// Serial: its poll has a window of one nanosecond and it reads what a large read left, so it depends on the speed of that read.
+	t.Parallel()
+	windowEndTooLargeRead(t, func(sub msgFetcher) msgFetcher { return sub })
+}
+
+// The same poll on a runner so loaded that each pull's messages land well
+// after minFetchWait (lateMessagesPull). The scenario's patientPull keeps the
+// child's pulls waiting for them, so the test above holds on that runner too
+// (#9665). Without patientPull each such pull comes back empty and this fails
+// as the issue reports.
+func TestATooLargeReadOnThePullAStreamedPollsWindowEndsOnIsKeptOnALoadedRunner(t *testing.T) {
+	t.Parallel()
+	windowEndTooLargeRead(t, func(sub msgFetcher) msgFetcher { return lateMessagesPull{sub} })
+}
+
+// windowEndTooLargeRead is the scenario of the two tests above. The child
+// watch's pull subscription is the real one under inner, under patientPull.
+func windowEndTooLargeRead(t *testing.T, inner func(msgFetcher) msgFetcher) {
 	url, js := bigBus(t)
 	b := dial(t, url)
 	convs := NewConversations().WithEvents(b.Events())
@@ -3316,6 +3335,7 @@ func TestATooLargeReadOnThePullAStreamedPollsWindowEndsOnIsKept(t *testing.T) {
 		tw, err = b.watchTask(t.Context(), child)
 	}
 	if err == nil {
+		tw.r.sub = patientPull{inner(tw.r.sub)}
 		st.taskWatches[child] = tw
 	}
 	st.mu.Unlock()
@@ -3355,6 +3375,43 @@ func TestATooLargeReadOnThePullAStreamedPollsWindowEndsOnIsKept(t *testing.T) {
 	if n := creates.count(t, child.TaskID); n != 1 {
 		t.Errorf("read the over-budget child task %d times across the polls; want once", n)
 	}
+}
+
+// patientPull is a real pull subscription whose every Fetch waits up to
+// patientPullWait for its messages, whatever wait the reader asked for: the
+// pull still happens where the reader makes it, but a loaded runner can't
+// turn a pull with messages waiting into an empty one.
+type patientPull struct{ msgFetcher }
+
+const patientPullWait = 30 * time.Second
+
+func (p patientPull) Fetch(batch int, opts ...nats.PullOpt) ([]*nats.Msg, error) {
+	return p.msgFetcher.Fetch(batch, append(opts, nats.MaxWait(patientPullWait))...)
+}
+
+// lateMessagesPull stands for a runner so loaded that a pull's messages land
+// lateMessagesAfter after it is made: a pull that waits less comes back empty
+// when its wait runs out, as a real one does; one that waits longer gets them
+// that late.
+type lateMessagesPull struct{ msgFetcher }
+
+// lateMessagesAfter is past minFetchWait, the wait a pull past the poll's
+// window is given.
+const lateMessagesAfter = 3 * minFetchWait
+
+func (p lateMessagesPull) Fetch(batch int, opts ...nats.PullOpt) ([]*nats.Msg, error) {
+	wait := time.Duration(0)
+	for _, opt := range opts {
+		if w, ok := opt.(nats.MaxWait); ok {
+			wait = time.Duration(w)
+		}
+	}
+	if wait < lateMessagesAfter {
+		time.Sleep(wait)
+		return nil, nats.ErrTimeout
+	}
+	time.Sleep(lateMessagesAfter)
+	return p.msgFetcher.Fetch(batch, opts...)
 }
 
 // windowEndSource is a read whose pull ends the poll's window (end) and

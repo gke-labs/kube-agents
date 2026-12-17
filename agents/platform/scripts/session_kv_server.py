@@ -466,12 +466,35 @@ INCIDENT_TRIAGE_OPEN_PR_ON = "true"
 # number is no limit. Read per call, so a test can change it.
 INCIDENT_TRIAGE_MAX_OPEN_PR_ENV = "INCIDENT_TRIAGE_MAX_OPEN_PULL_REQUESTS"
 # A triage pull request is one whose source branch starts with
-# INCIDENT_PR_BRANCH_PREFIX. Counted with the forge's open list, a page of
-# TRIAGE_PR_LIST_PAGE_SIZE at a time, up to TRIAGE_PR_LIST_MAX_PAGES pages per
-# managed repository, within TRIAGE_PR_COUNT_TIMEOUT_S for the whole count.
-TRIAGE_PR_LIST_PAGE_SIZE = 100
-TRIAGE_PR_LIST_MAX_PAGES = 10
+# INCIDENT_PR_BRANCH_PREFIX. Counted from the broker's shared listing of the
+# install's own open proposals (TRIAGE_PR_LISTING_VERB, proposal_listing.py):
+# one read of what the broker keeps, no forge call, answered within
+# TRIAGE_PR_COUNT_TIMEOUT_S.
+TRIAGE_PR_LISTING_VERB = "proposal-listing"
 TRIAGE_PR_COUNT_TIMEOUT_S = 10.0
+# The listing's answer: one entry per managed repository, with its state. A
+# listed repository gives its rows and the time they were read, one the broker
+# cannot list gives the rows the broker last knew of it (state
+# TRIAGE_PR_LISTING_NONE; never listed since the broker started, only those of
+# the proposals the broker opened in it), and any other state leaves the count unknown.
+TRIAGE_PR_LISTING_REPOSITORIES_FIELD = "repositories"
+TRIAGE_PR_LISTING_REPOSITORY_FIELD = "repository"
+# The repository's own name on its forge, casefolded, as the broker parsed its
+# key: what a row of the repository's own carries as its source repository.
+TRIAGE_PR_LISTING_PATH_FIELD = "path"
+TRIAGE_PR_LISTING_STATE_FIELD = "state"
+TRIAGE_PR_LISTING_REASON_FIELD = "reason"
+TRIAGE_PR_LISTING_READ_AT_FIELD = "readAt"
+TRIAGE_PR_LISTING_PROPOSALS_FIELD = "proposals"
+TRIAGE_PR_LISTING_FAILURES_FIELD = "failures"
+TRIAGE_PR_LISTING_SOURCE_FIELD = "source"
+TRIAGE_PR_LISTING_SOURCE_REPO_FIELD = "sourceRepo"
+TRIAGE_PR_LISTING_LISTED = "listed"
+TRIAGE_PR_LISTING_NONE = "none"
+# The reason beside a listed repository whose rows are kept from before it
+# grew past what a refresh reads: no refresh replaces them.
+TRIAGE_PR_LISTING_TOO_MANY_OPEN = "too_many_open"
+TRIAGE_PR_LISTING_STAMP_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 # A branch a triage was routed to open counts from the routing on, before its
 # pull request exists: a node failure breaks many pods at once, and their
 # diagnoses finish minutes later. One reservation per triage and branch. It
@@ -479,14 +502,28 @@ TRIAGE_PR_COUNT_TIMEOUT_S = 10.0
 # when the triage's pull-request card (title TRIAGE_PR_CARD_TITLE_PREFIX) is
 # done or archived, when the triage does not start, or after
 # TRIAGE_PR_RESERVATION_MAX_S: for a card never filed, and for a card blocked,
-# or held behind a blocked triage card, that long.
+# or held behind a blocked triage card, that long. The time limit applies only
+# once every repository that has a listing was listed after the reservation was
+# made: until then a pull request it opened may be in a listing not yet read.
+# A listing kept through failed refreshes, or from before its repository grew
+# past what a refresh reads, is left out: the broker adds each pull request it
+# opens there to the kept rows.
 TRIAGE_PR_RESERVATION_MAX_S = 86400
+# The oldest listing of a repository the count accepts, sent as the verb's
+# TRIAGE_PR_LISTING_MAX_AGE_FIELD. A repository listed longer ago is answered
+# unknown, so the count is unknown. Tied to the reservation's time limit: every
+# listing the count reads is then newer than a reservation that has reached
+# the limit, so a listing that stopped refreshing cannot keep reservations past
+# it, nor release one on a settled card whose pull request it never read.
+TRIAGE_PR_LISTING_MAX_AGE_S = TRIAGE_PR_RESERVATION_MAX_S
+TRIAGE_PR_LISTING_MAX_AGE_FIELD = "maxAge"
 TRIAGE_PR_CARD_TITLE_PREFIX = "Open GitOps PR for "
 TRIAGE_PR_CARD_SETTLED_STATUSES = ("done", "archived")
-# When the open list cannot be read (a forge error, the timeout, more pages
-# than TRIAGE_PR_LIST_MAX_PAGES), the count is unknown. True treats it as at
-# the limit: a limit a forge outage could lift does not hold in an outage, and
-# a human can still `apply`.
+# When the listing cannot be read (the broker does not answer, the listing is
+# switched off, a repository's listing is unknown or older than
+# TRIAGE_PR_LISTING_MAX_AGE_S), the count is unknown. True
+# treats it as at the limit: a limit an outage could lift does not hold in an
+# outage, and a human can still `apply`.
 TRIAGE_PR_UNCOUNTED_AT_LIMIT = True
 # Posted in the alert's thread when the limit holds a triage's pull request back.
 TRIAGE_PR_CAP_NOTE = (
@@ -4145,84 +4182,130 @@ def _incident_triage_pull_request_limit() -> int:
     return _alert_daily_limit(INCIDENT_TRIAGE_MAX_OPEN_PR_ENV, 0)
 
 
-# Held from the count to the reservation, so triages that start together
-# (TRIAGE_START_WORKERS) count each other.
+# Held from the read of the listing to the reservation, so triages that start
+# together (TRIAGE_START_WORKERS) count each other and act on the listing in
+# the order they read it.
 _TRIAGE_PR_CLAIM_LOCK = threading.Lock()
-# The forge count's thread, at most one at a time: a count abandoned at its
-# deadline keeps its thread until the forge answers, and a count that finds one
-# still running is uncounted rather than starting another.
-_TRIAGE_PR_COUNT_THREAD: Optional[threading.Thread] = None
-_TRIAGE_PR_COUNT_THREAD_LOCK = threading.Lock()
 
 
-def _open_triage_pull_request_branches(timeout: float) -> Optional[Set[str]]:
-    """The source branches of the open triage pull requests in the managed repositories, or None when unknown.
+class _TriageListing(NamedTuple):
+    """What the shared listing says of the open triage pull requests."""
 
-    Unknown is any forge error, no answer within ``timeout``, a repository
-    with more than TRIAGE_PR_LIST_MAX_PAGES pages of open proposals, or an
-    earlier count still waiting on the forge. Read on a daemon thread, so a
-    forge call past the timeout is abandoned rather than waited on, and only
-    one such thread runs at a time (_TRIAGE_PR_COUNT_THREAD).
+    # The source branches of the open triage pull requests.
+    branches: Set[str]
+    # When the oldest listing among the listed repositories was read, in epoch
+    # seconds, leaving out a listing kept through failed refreshes or from
+    # before its repository grew past what a refresh reads; None when no
+    # repository has a listing that counts here.
+    oldest_read_at: Optional[float]
+
+
+def _triage_listing_same_repository(source_repo: str, here: str) -> bool:
+    """Whether a proposal's ``sourceRepo`` names the repository whose path on its forge is ``here``.
+
+    ``here`` is the path the broker names beside the repository's key, the
+    forge's own name for it, casefolded: the two are equal whole, whatever
+    URL registered the repository. Empty is a fork the forge did not name.
     """
-    global _TRIAGE_PR_COUNT_THREAD
-    answer: queue.Queue[tuple[bool, Any]] = queue.Queue(maxsize=1)
+    return bool(source_repo) and source_repo.casefold() == here.casefold()
 
-    def _list() -> None:
-        try:
-            import forge
 
-            branches: Set[str] = set()
-            for repo in gitops_workspace.get_managed_repos():
-                # A fork's proposal names its own repository in `sourceRepo`;
-                # only a branch on this repository is the install's.
-                here = "/".join(repo.casefold().split("/")[-2:])
-                for page in range(1, TRIAGE_PR_LIST_MAX_PAGES + 1):
-                    listing = forge.call(
-                        "proposal-list",
-                        {"state": PROPOSAL_OPEN_STATE, "limit": TRIAGE_PR_LIST_PAGE_SIZE, "page": page},
-                        repo,
-                        retry_transient=True,
-                    )
-                    for proposal in listing.get("proposals") or []:
-                        if not isinstance(proposal, dict):
-                            continue
-                        source = proposal.get("source")
-                        source_repo = str(proposal.get("sourceRepo") or "").casefold()
-                        if source_repo and "/".join(source_repo.split("/")[-2:]) != here:
-                            continue
-                        if isinstance(source, str) and source.startswith(INCIDENT_PR_BRANCH_PREFIX):
-                            branches.add(source)
-                    if not listing.get("truncated"):
-                        break
-                else:
-                    raise RuntimeError(f"{repo} has more than {TRIAGE_PR_LIST_MAX_PAGES} pages of open proposals")
-            answer.put((True, branches))
-        except Exception as exc:
-            answer.put((False, exc))
+def _open_triage_pull_request_branches(timeout: float) -> Optional[_TriageListing]:
+    """The open triage pull requests in the managed repositories, or None when unknown.
 
-    with _TRIAGE_PR_COUNT_THREAD_LOCK:
-        if _TRIAGE_PR_COUNT_THREAD is not None and _TRIAGE_PR_COUNT_THREAD.is_alive():
-            logger.warning("Could not count the open triage pull requests: an earlier count is still waiting on the forge")
-            return None
-        _TRIAGE_PR_COUNT_THREAD = threading.Thread(target=_list, name="triage-pr-count", daemon=True)
-        _TRIAGE_PR_COUNT_THREAD.start()
+    One read of the broker's shared listing, accepting no repository's listing
+    older than TRIAGE_PR_LISTING_MAX_AGE_S; no forge call.
+    Unknown is a broker that does not answer or refuses (the listing switched
+    off included; ``timeout`` bounds the wait on the sandbox hop only, and
+    with no sandbox the agent pod has no broker address, so the call fails at
+    once), an answer that is not the listing's
+    shape (a listed repository whose proposals are not a list of objects, or
+    whose source branch is not text, included), and any repository whose
+    listing is neither kept, and that new, nor counted at the rows the broker
+    last knew of it (a repository the broker cannot list; its rows count as a
+    listed repository's do, and it has no read time). A proposal the forge
+    named no source branch for is passed over. An incident branch that names
+    its source repository, in a repository the answer gives no path for (a
+    broker older than the path), also leaves the count unknown: nothing then
+    says whether the row is the install's own or a fork's.
+    """
     try:
-        ok, result = answer.get(timeout=timeout)
-    except queue.Empty:
-        logger.warning(f"Could not count the open triage pull requests within {timeout:.1f}s")
+        import forge
+
+        answer = forge.call_install(
+            TRIAGE_PR_LISTING_VERB, {TRIAGE_PR_LISTING_MAX_AGE_FIELD: TRIAGE_PR_LISTING_MAX_AGE_S}, timeout_s=timeout
+        )
+        repositories = answer.get(TRIAGE_PR_LISTING_REPOSITORIES_FIELD)
+        if not isinstance(repositories, list):
+            raise ValueError("the answer names no repositories")
+        branches: Set[str] = set()
+        read_ats = []
+        for entry in repositories:
+            if not isinstance(entry, dict):
+                raise ValueError("a repository's answer is not an object")
+            repo = str(entry.get(TRIAGE_PR_LISTING_REPOSITORY_FIELD) or "")
+            state = entry.get(TRIAGE_PR_LISTING_STATE_FIELD)
+            proposals = entry.get(TRIAGE_PR_LISTING_PROPOSALS_FIELD)
+            if state == TRIAGE_PR_LISTING_NONE:
+                # No listing: the rows are the last the broker knew, and a
+                # broker that names none holds none.
+                if proposals is None:
+                    continue
+            elif state != TRIAGE_PR_LISTING_LISTED:
+                raise ValueError(f"{repo} is {state} ({entry.get(TRIAGE_PR_LISTING_REASON_FIELD)})")
+            else:
+                read_at = datetime.strptime(
+                    str(entry.get(TRIAGE_PR_LISTING_READ_AT_FIELD)), TRIAGE_PR_LISTING_STAMP_FORMAT
+                ).replace(tzinfo=timezone.utc)
+                failures = entry.get(TRIAGE_PR_LISTING_FAILURES_FIELD)
+                failing = isinstance(failures, int) and not isinstance(failures, bool) and failures > 0
+                too_many = entry.get(TRIAGE_PR_LISTING_REASON_FIELD) == TRIAGE_PR_LISTING_TOO_MANY_OPEN
+                # A listing kept through failed refreshes, or from before its
+                # repository grew past what a refresh reads, is old for a
+                # reason of its own, and the broker still adds to it each pull
+                # request it opens there: its read time holds no other
+                # repository's reservation. Anything but a count of failures
+                # or that reason leaves the read time in.
+                if not (failing or too_many):
+                    read_ats.append(read_at.timestamp())
+            # A fork's proposal names its own repository in `sourceRepo`;
+            # only a branch on this repository is the install's.
+            here = entry.get(TRIAGE_PR_LISTING_PATH_FIELD)
+            if not isinstance(proposals, list):
+                raise ValueError(f"{repo} is {state} without a list of proposals")
+            for proposal in proposals:
+                if not isinstance(proposal, dict):
+                    raise ValueError(f"{repo} lists a proposal that is not an object")
+                source = proposal.get(TRIAGE_PR_LISTING_SOURCE_FIELD)
+                if source is None:
+                    # The forge named no branch for it: not a triage branch.
+                    continue
+                if not isinstance(source, str):
+                    # A row this reader cannot read may be a triage pull request.
+                    raise ValueError(f"{repo} lists a proposal whose source branch is not text")
+                source_repo = str(proposal.get(TRIAGE_PR_LISTING_SOURCE_REPO_FIELD) or "")
+                if not source.startswith(INCIDENT_PR_BRANCH_PREFIX) or not source_repo:
+                    continue
+                if not isinstance(here, str) or not here:
+                    raise ValueError(f"{repo} is answered without its path")
+                if _triage_listing_same_repository(source_repo, here):
+                    branches.add(source)
+    except Exception as exc:
+        logger.warning(f"Could not count the open triage pull requests: {exc!r}")
         return None
-    if not ok:
-        logger.warning(f"Could not count the open triage pull requests: {result!r}")
-        return None
-    return result
+    return _TriageListing(branches, min(read_ats) if read_ats else None)
 
 
 def _settled_triage_pull_request_sessions(session_ids: Sequence[str], listed_at: float) -> Set[str]:
     """Those of ``session_ids`` whose pull-request card is done or archived, and
-    opened no pull request after ``listed_at``, when the forge list was read.
+    opened no pull request after ``listed_at``, when the oldest listing was read.
 
     A card that opened one after that read keeps its reservation: the read did
     not see the pull request, so the reservation is what still counts it.
+    A listing kept through failed refreshes, or from before its repository
+    grew past what a refresh reads, is not among those listings
+    (_open_triage_pull_request_branches): the broker adds each pull request it
+    opens there to the kept rows, so the branch shows in them.
     Best-effort: a board that cannot be read settles none, so their
     reservations hold until the backstop.
     """
@@ -4254,33 +4337,51 @@ def _settled_triage_pull_request_sessions(session_ids: Sequence[str], listed_at:
 def _claim_triage_pull_request(session_id: str, payload: Dict[str, Any], limit: int) -> Optional[str]:
     """Reserve the incident's branch against ``limit``; None when reserved, else the note for its thread.
 
-    The count is the branches with an open triage pull request plus the
-    branches reserved and not yet released (TRIAGE_PR_RESERVATION_MAX_S says
-    when a reservation ends). An incident whose branch is already among them
+    The count is the branches with an open triage pull request in the shared
+    listing plus the branches reserved and not yet released
+    (TRIAGE_PR_RESERVATION_MAX_S says when a reservation ends). An incident
+    whose branch is already among them
     adds nothing, because its card revises that pull request, so it is always
     reserved.
     """
     branch = _incident_branch(session_id, payload)
-    # Read before the lock, so a slow forge does not hold the other starts.
-    # A pull request that opens after this read is still counted, through
-    # the reservation that routed it (_settled_triage_pull_request_sessions).
-    listed_at = time.time()
-    open_branches = _open_triage_pull_request_branches(TRIAGE_PR_COUNT_TIMEOUT_S)
-    if open_branches is None and TRIAGE_PR_UNCOUNTED_AT_LIMIT:
-        logger.warning(f"Triage {session_id} files no pull-request card: the open triage pull requests could not be counted")
-        return TRIAGE_PR_UNCOUNTED_NOTE.format(limit=limit)
+    # One claim at a time reads the listing and acts on it, so no claim
+    # releases a reservation or counts on an answer older than one another
+    # claim already acted on: a claim that read before a pull request opened
+    # and acted after another had released that pull request's reservation
+    # would count neither. A broker that does not answer holds each waiting
+    # start for up to TRIAGE_PR_COUNT_TIMEOUT_S for each claim ahead of it.
     with _TRIAGE_PR_CLAIM_LOCK:
+        # A pull request that opened after the oldest listing was read is
+        # still counted, through the reservation that routed it
+        # (_settled_triage_pull_request_sessions).
+        asked_at = time.time()
+        listing = _open_triage_pull_request_branches(TRIAGE_PR_COUNT_TIMEOUT_S)
+        open_branches = None if listing is None else listing.branches
+        # With no listing to be older than, a reservation is judged as of this read.
+        listed_at = (
+            asked_at if listing is None or listing.oldest_read_at is None else min(asked_at, listing.oldest_read_at)
+        )
+        if open_branches is None and TRIAGE_PR_UNCOUNTED_AT_LIMIT:
+            logger.warning(
+                f"Triage {session_id} files no pull-request card: the open triage pull requests could not be counted"
+            )
+            return TRIAGE_PR_UNCOUNTED_NOTE.format(limit=limit)
         try:
             with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=LEDGER_WRITE_TIMEOUT_S)) as conn:
                 now = time.time()
                 rows = conn.execute("SELECT branch, session_id, reserved_at FROM triage_pr_reservations").fetchall()
+                # A settled card's reservation ends early because what the
+                # broker answers holds its pull request: a listing read since
+                # then, or, in a repository the broker cannot list, the row
+                # the broker kept when it opened the pull request.
                 settled = _settled_triage_pull_request_sessions([row[1] for row in rows], listed_at)
                 released = [
                     (row[0], row[1])
                     for row in rows
                     if (open_branches is not None and row[0] in open_branches)
                     or row[1] in settled
-                    or now - float(row[2]) >= TRIAGE_PR_RESERVATION_MAX_S
+                    or (now - float(row[2]) >= TRIAGE_PR_RESERVATION_MAX_S and float(row[2]) <= listed_at)
                 ]
                 conn.executemany("DELETE FROM triage_pr_reservations WHERE branch = ? AND session_id = ?", released)
                 counted = set(open_branches or ()) | {row[0] for row in rows if (row[0], row[1]) not in released}

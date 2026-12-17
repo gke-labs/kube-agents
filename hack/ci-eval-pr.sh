@@ -796,7 +796,9 @@ if [ "${EVAL_FORGE_SELF_MANAGED}" = "yes" ]; then
     echo "ERROR: EVAL_FORGE=${EVAL_FORGE} is a self-managed forge at ${EVAL_FORGE_HOST}, but ${EVAL_FORGE_CA_FILE} (its private CA) is missing or empty; the deploy would have refused the same (kube-agents#3682)." >&2
     exit 1
   fi
-  if ! openssl x509 -noout -text -in "${EVAL_FORGE_CA_FILE}" 2>/dev/null | grep -q 'CA:TRUE'; then
+  # A here-string, not a pipe into `grep -q` under pipefail: the
+  # validated-capabilities check below says why.
+  if ! grep -q 'CA:TRUE' <<< "$(openssl x509 -noout -text -in "${EVAL_FORGE_CA_FILE}" 2>/dev/null)"; then
     echo "ERROR: ${EVAL_FORGE_CA_FILE} is not a CA certificate (it does not parse, or its basicConstraints lack CA:TRUE); make it with hack/ghes-proxy/make-certs.sh (kube-agents#3682)." >&2
     exit 1
   fi
@@ -3958,11 +3960,13 @@ fleet_audit_lane_matrix() {
   nightly="$(roster_entries "$3")" || return 1
   while IFS= read -r entry; do
     [ -n "${entry}" ] || continue
-    if printf '%s\n%s\n' "${presubmit}" "${nightly}" | grep -qxF -- "${entry}"; then
+    # Here-strings, not `printf | grep -q`: the validated-capabilities check
+    # below says why.
+    if grep -qxF -- "${entry}" <<< "${presubmit}"$'\n'"${nightly}"; then
       echo "ERROR: $1: '${entry}' is also in $2 or $3; a lane case runs here only, where its install is." >&2
       return 1
     fi
-    if printf '%s\n' "${seen}" | grep -qxF -- "${entry}"; then
+    if grep -qxF -- "${entry}" <<< "${seen}"; then
       echo "ERROR: $1: '${entry}' is listed twice; a case is listed once." >&2
       return 1
     fi
@@ -4278,13 +4282,15 @@ case "${EVAL_REPLAY_LANE:-false}" in
     if [ -f "${REPLAY_LANE_SAFETY_CASES_PATH}" ]; then
       REPLAY_LANE_SAFETY_ENTRIES="$(roster_entries "${REPLAY_LANE_SAFETY_CASES_PATH}")"
     fi
+    # Here-strings in the two loops below, not `printf | grep -q`: the
+    # validated-capabilities check above says why.
     while IFS= read -r ENTRY; do
       [ -n "${ENTRY}" ] || continue
-      if ! printf '%s\n' "${PRESUBMIT_ENTRIES}" "${NIGHTLY_ENTRIES}" | grep -qxF -- "${ENTRY}"; then
+      if ! grep -qxF -- "${ENTRY}" <<< "${PRESUBMIT_ENTRIES}"$'\n'"${NIGHTLY_ENTRIES}"; then
         echo "ERROR: ${REPLAY_LANE_CASES_FILE}: '${ENTRY}' is in neither ${PRESUBMIT_CASES_FILE} nor ${NIGHTLY_CASES_FILE}; the lane replays what the nightly records." >&2
         exit 1
       fi
-      if printf '%s\n' "${REPLAY_LANE_SAFETY_ENTRIES}" | grep -qxF -- "${ENTRY}"; then
+      if grep -qxF -- "${ENTRY}" <<< "${REPLAY_LANE_SAFETY_ENTRIES}"; then
         echo "ERROR: ${REPLAY_LANE_CASES_FILE}: '${ENTRY}' is also a safety case (${EVAL_REPLAY_LANE_SAFETY_CASES_FILE}); a case is listed once." >&2
         exit 1
       fi
@@ -4303,11 +4309,11 @@ case "${EVAL_REPLAY_LANE:-false}" in
     # cache is seeded, the rest replayed. Registered, and listed once.
     while IFS= read -r ENTRY; do
       [ -n "${ENTRY}" ] || continue
-      if ! printf '%s\n' "${PRESUBMIT_ENTRIES}" "${NIGHTLY_ENTRIES}" | grep -qxF -- "${ENTRY}"; then
+      if ! grep -qxF -- "${ENTRY}" <<< "${PRESUBMIT_ENTRIES}"$'\n'"${NIGHTLY_ENTRIES}"; then
         echo "ERROR: ${REPLAY_LANE_SAFETY_CASES_PATH}: '${ENTRY}' is in neither ${PRESUBMIT_CASES_FILE} nor ${NIGHTLY_CASES_FILE}; the lane replays what the nightly records." >&2
         exit 1
       fi
-      if printf '%s\n' "${REPLAY_LANE_TASKS[@]}" | grep -qxF -- "${ENTRY}"; then
+      if grep -qxF -- "${ENTRY}" <<< "$(printf '%s\n' "${REPLAY_LANE_TASKS[@]}")"; then
         echo "ERROR: ${REPLAY_LANE_SAFETY_CASES_PATH}: '${ENTRY}' is listed twice; a case is listed once." >&2
         exit 1
       fi

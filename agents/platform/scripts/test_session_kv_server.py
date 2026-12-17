@@ -15757,8 +15757,9 @@ class TestIncidentTriagePullRequestLimit(unittest.TestCase):
 
     With the opt-in on and a limit set, a triage whose pull request would pass
     the limit gets the default query and a note in its thread. A branch counts
-    while its pull request is open on the forge, and from the routing on while
-    it is reserved, so a burst counts itself before any pull request exists.
+    while its pull request is open in the broker's shared listing, and from the
+    routing on while it is reserved, so a burst counts itself before any pull
+    request exists.
     """
 
     OPEN = "INCIDENT_TRIAGE_OPEN_PULL_REQUEST"
@@ -15775,32 +15776,40 @@ class TestIncidentTriagePullRequestLimit(unittest.TestCase):
         env = patch.dict(os.environ, {self.OPEN: "true", self.LIMIT: "2"}, clear=False)
         env.start()
         self.addCleanup(env.stop)
-        # The forge's open list: one page per entry of self.pages, or an exception.
+        # The shared listing's rows for acme/gitops (self.pages, flattened), or
+        # an exception; self.repositories, when set, is the whole answer's list.
         self.pages = [[]]
+        self.repositories = None
+        self.read_at = None
         self.forge_calls = []
 
-        def call(verb, payload, repo, retry_transient=False):
-            self.forge_calls.append((verb, payload, repo))
+        def call_install(verb, payload, timeout_s=None):
+            self.forge_calls.append((verb, payload, timeout_s))
             if isinstance(self.pages, Exception):
                 raise self.pages
-            page = payload["page"]
-            return {
-                "proposals": [p if isinstance(p, dict) else {"source": p} for p in self.pages[page - 1]],
-                "truncated": page < len(self.pages),
-            }
+            if self.repositories is not None:
+                return {"interval": 600.0, "repositories": [self.own_rows(entry) for entry in self.repositories]}
+            rows = [p if isinstance(p, dict) else {"source": p} for page in self.pages for p in page]
+            entry = self.own_rows(self.listed("github:github.com/acme/gitops", rows))
+            # As the broker does: a listing read longer ago than the caller
+            # accepts is answered unknown, with no rows.
+            max_age = payload.get("maxAge")
+            if self.read_at is not None and max_age is not None and time.time() - self.read_at > max_age:
+                entry = {
+                    "repository": entry["repository"], "state": "unknown", "reason": "too_old",
+                    "readAt": entry["readAt"], "age": int(time.time() - self.read_at),
+                }
+            return {"interval": 600.0, "repositories": [entry]}
+
+        def call(*_args, **_kwargs):
+            raise AssertionError("the count makes no forge call of its own")
 
         forge = types.ModuleType("forge")
+        forge.call_install = call_install
         forge.call = call
         modules = patch.dict(sys.modules, {"forge": forge})
         modules.start()
         self.addCleanup(modules.stop)
-        repos = patch.object(session_kv_server.gitops_workspace, "get_managed_repos", return_value=["acme/gitops"])
-        repos.start()
-        self.addCleanup(repos.stop)
-        # A count an earlier test abandoned may still be running; each test starts with none.
-        count_thread = patch.object(session_kv_server, "_TRIAGE_PR_COUNT_THREAD", None)
-        count_thread.start()
-        self.addCleanup(count_thread.stop)
         self.board = os.path.join(tempfile.mkdtemp(), "kanban.db")
         with sqlite3.connect(self.board) as conn:
             conn.execute("CREATE TABLE tasks (id TEXT, session_id TEXT, assignee TEXT, title TEXT, status TEXT)")
@@ -15808,6 +15817,29 @@ class TestIncidentTriagePullRequestLimit(unittest.TestCase):
         board = patch.object(session_kv_server, "KANBAN_DB_PATH", self.board)
         board.start()
         self.addCleanup(board.stop)
+
+    def listed(self, repository, rows=(), read_at=None):
+        """One listed repository of the shared listing's answer, read at ``read_at`` (now by default)."""
+        read_at = time.time() if read_at is None else read_at
+        if self.read_at is not None:
+            read_at = self.read_at
+        return {
+            "repository": repository, "state": "listed", "age": 0, "login": "the-install[bot]",
+            "readAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(read_at)), "proposals": list(rows),
+        }
+
+    @staticmethod
+    def own_rows(entry):
+        """``entry`` as the broker answers it: with the repository's ``path`` (what follows the host of
+        its key, unless the entry names one), and each row that names no ``sourceRepo`` given that path."""
+        if not isinstance(entry, dict) or not isinstance(entry.get("proposals"), list):
+            return entry
+        here = entry.get("path", str(entry.get("repository")).partition(":")[2].partition("/")[2])
+        rows = [
+            {"sourceRepo": here, **row} if isinstance(row, dict) and "sourceRepo" not in row else row
+            for row in entry["proposals"]
+        ]
+        return {"path": here, **entry, "proposals": rows}
 
     def payload(self, name, **extra):
         return {
@@ -15830,6 +15862,53 @@ class TestIncidentTriagePullRequestLimit(unittest.TestCase):
 
         with sqlite3.connect(temp_db_path) as conn:
             return set(conn.execute("SELECT branch, session_id FROM triage_pr_reservations").fetchall())
+
+    def test_a_claim_does_not_act_on_a_listing_older_than_one_another_claim_acted_on(self):
+        # w1 holds the one reservation and its pull request is not open yet.
+        # Claim B reads the listing; its answer is slow to come back. w1's
+        # pull request opens, and claim A starts. Were A to act first on its
+        # newer answer it would release w1's reservation, and B, with the
+        # older answer, would then see neither the reservation nor the branch
+        # and reserve past the limit.
+        import threading
+
+        limit = 1
+        w1 = self.branch("k8s-evt-w1", "api-1")
+        self.assertIsNone(session_kv_server._claim_triage_pull_request("k8s-evt-w1", self.payload("api-1"), limit))
+        forge = sys.modules["forge"]
+        answer, who = forge.call_install, threading.local()
+        b_read, b_back = threading.Event(), threading.Event()
+
+        def call_install(verb, payload, timeout_s=None):
+            listing = answer(verb, payload, timeout_s=timeout_s)
+            if getattr(who, "name", None) == "B":
+                b_read.set()
+                b_back.wait(10)
+            return listing
+
+        notes, done = {}, {"A": threading.Event(), "B": threading.Event()}
+
+        def claim(name, session_id, pod):
+            who.name = name
+            notes[name] = session_kv_server._claim_triage_pull_request(session_id, self.payload(pod), limit)
+            done[name].set()
+
+        with patch.object(forge, "call_install", call_install):
+            b = threading.Thread(target=claim, args=("B", "k8s-evt-wb", "api-b"))
+            b.start()
+            self.assertTrue(b_read.wait(10))
+            self.pages = [[w1]]
+            a = threading.Thread(target=claim, args=("A", "k8s-evt-wa", "api-a"))
+            a.start()
+            # A waits for B's claim to end; give an A that does not wait time to act first.
+            done["A"].wait(0.5)
+            b_back.set()
+            a.join(10)
+            b.join(10)
+        self.assertFalse(a.is_alive() or b.is_alive())
+        self.assertIsNotNone(notes["A"])
+        self.assertIsNotNone(notes["B"])
+        self.assertLessEqual({branch for branch, _session in self.reservations()}, {w1})
 
     def test_no_limit_unset_zero_negative_or_garbage_changes_nothing(self):
         for value in (None, "0", "-3", "many"):
@@ -15854,8 +15933,15 @@ class TestIncidentTriagePullRequestLimit(unittest.TestCase):
         self.pages = [[self.PREFIX + "other-0123abcd", "feature/unrelated"]]
         self.assertEqual(self.decide("k8s-evt-1", "api-0"), (True, None))
         self.assertEqual(self.reservations(), {(self.branch("k8s-evt-1", "api-0"), "k8s-evt-1")})
-        verb, payload, repo = self.forge_calls[0]
-        self.assertEqual((verb, payload["state"], repo), ("proposal-list", "open", "acme/gitops"))
+        # One read of the listing for the whole install, within the count's time.
+        self.assertEqual(
+            self.forge_calls,
+            [(
+                "proposal-listing",
+                {"maxAge": session_kv_server.TRIAGE_PR_LISTING_MAX_AGE_S},
+                session_kv_server.TRIAGE_PR_COUNT_TIMEOUT_S,
+            )],
+        )
 
     def test_a_forks_branch_with_the_prefix_is_not_counted(self):
         """Only a branch on the managed repository is the install's; a fork's
@@ -15930,7 +16016,7 @@ class TestIncidentTriagePullRequestLimit(unittest.TestCase):
                 "INSERT INTO task_events VALUES (?, 'pr_opened', '{}', ?)", (f"t-{session_id}", opened_at)
             )
 
-    def test_a_card_that_opened_its_pull_request_after_the_forge_read_keeps_its_reservation(self):
+    def test_a_card_that_opened_its_pull_request_after_the_listing_was_read_keeps_its_reservation(self):
         """The read did not see that pull request, so only the reservation counts it."""
         self.decide("k8s-evt-1", "api-0")
         real = session_kv_server._open_triage_pull_request_branches
@@ -15945,13 +16031,61 @@ class TestIncidentTriagePullRequestLimit(unittest.TestCase):
             self.assertIs(self.decide("k8s-evt-2", "web-2")[0], True)
             self.assertIs(self.decide("k8s-evt-3", "web-3")[0], False)
 
-    def test_a_card_whose_pull_request_opened_before_the_forge_read_is_released(self):
+    def test_a_card_whose_pull_request_opened_before_the_listing_was_read_is_released(self):
         """The read saw it: open, it counts there; merged or closed, nothing counts it."""
         self.decide("k8s-evt-1", "api-0")
         self.decide("k8s-evt-2", "web-2")
         self._settle_with_pull_request("k8s-evt-1", time.time() - 60)
         self.assertEqual(self.decide("k8s-evt-3", "web-3"), (True, None))
         self.assertNotIn("k8s-evt-1", {session for _, session in self.reservations()})
+
+    def test_a_listing_kept_through_failed_refreshes_does_not_hold_a_settled_card_s_reservation(self):
+        """Its age is its own: the broker adds what it opens there to the kept rows."""
+        hour_ago = time.time() - 3600
+        self.repositories = [
+            self.listed("github:github.com/acme/gitops"),
+            {**self.listed("github:github.com/acme/other", read_at=hour_ago), "failures": 6},
+        ]
+        self.assertGreater(session_kv_server._open_triage_pull_request_branches(1.0).oldest_read_at, hour_ago + 3000)
+        self.decide("k8s-evt-1", "api-0")
+        self.decide("k8s-evt-2", "web-2")
+        self._settle_with_pull_request("k8s-evt-1", time.time() - 60)
+        self.assertEqual(self.decide("k8s-evt-3", "web-3"), (True, None))
+        self.assertNotIn("k8s-evt-1", {session for _, session in self.reservations()})
+
+    def test_a_failures_field_that_is_no_count_leaves_a_listing_s_read_time_in(self):
+        """And the settled card's reservation with it."""
+        hour_ago = time.time() - 3600
+        for failures in (None, 0, True, "6", 2.5, -1):
+            with self.subTest(failures=failures):
+                old = self.listed("github:github.com/acme/other", read_at=hour_ago)
+                if failures is not None:
+                    old["failures"] = failures
+                self.repositories = [self.listed("github:github.com/acme/gitops"), old]
+                self.assertLess(session_kv_server._open_triage_pull_request_branches(1.0).oldest_read_at, hour_ago + 2)
+
+    def test_a_listing_kept_for_a_repository_with_too_many_open_does_not_hold_a_settled_card_s_reservation(self):
+        """No refresh replaces its rows, and the broker adds what it opens there to them."""
+        hour_ago = time.time() - 3600
+        self.repositories = [
+            self.listed("github:github.com/acme/gitops"),
+            {**self.listed("github:github.com/acme/other", read_at=hour_ago), "reason": "too_many_open", "limit": 1000},
+        ]
+        self.assertGreater(session_kv_server._open_triage_pull_request_branches(1.0).oldest_read_at, hour_ago + 3000)
+        self.decide("k8s-evt-1", "api-0")
+        self.decide("k8s-evt-2", "web-2")
+        self._settle_with_pull_request("k8s-evt-1", time.time() - 60)
+        self.assertEqual(self.decide("k8s-evt-3", "web-3"), (True, None))
+        self.assertNotIn("k8s-evt-1", {session for _, session in self.reservations()})
+
+    def test_only_the_too_many_open_reason_takes_a_listing_s_read_time_out(self):
+        """Any other reason leaves the old read time in, and the settled card's reservation with it."""
+        hour_ago = time.time() - 3600
+        for reason in ("", "too_old", "TOO_MANY_OPEN", True, 1, ["too_many_open"]):
+            with self.subTest(reason=reason):
+                old = {**self.listed("github:github.com/acme/other", read_at=hour_ago), "reason": reason}
+                self.repositories = [self.listed("github:github.com/acme/gitops"), old]
+                self.assertLess(session_kv_server._open_triage_pull_request_branches(1.0).oldest_read_at, hour_ago + 2)
 
     def test_a_restart_releases_the_reservations_whose_triage_never_started(self):
         """A process that died between the claim and the start leaves a row
@@ -15980,51 +16114,335 @@ class TestIncidentTriagePullRequestLimit(unittest.TestCase):
             )
         self.assertEqual(self.decide("k8s-evt-3", "web-3"), (True, None))
 
-    def test_an_uncounted_forge_reads_as_at_the_limit(self):
-        for pages in (RuntimeError("forge down"), [[]] * (session_kv_server.TRIAGE_PR_LIST_MAX_PAGES + 1)):
-            with self.subTest(pages=type(pages).__name__):
-                self.pages = pages
+    def test_a_card_whose_pull_request_opened_after_an_old_listing_keeps_its_reservation(self):
+        """The listing is as old as its last refresh: a pull request opened
+        since then is in no listing yet, so the reservation still counts it."""
+        self.decide("k8s-evt-1", "api-0")
+        self.decide("k8s-evt-2", "web-2")
+        self._settle_with_pull_request("k8s-evt-1", time.time() - 60)
+        self.read_at = time.time() - 300
+        self.assertIs(self.decide("k8s-evt-3", "web-3")[0], False)
+        self.assertIn("k8s-evt-1", {session for _, session in self.reservations()})
+
+    def test_a_reservation_past_the_backstop_is_held_until_every_listing_is_newer(self):
+        """A pull request it opened may be in a listing not yet read: the
+        time limit waits for the oldest listing to be newer than the reservation."""
+        import sqlite3
+
+        self.decide("k8s-evt-1", "api-0")
+        self.decide("k8s-evt-2", "web-2")
+        reserved_at = time.time() - session_kv_server.TRIAGE_PR_RESERVATION_MAX_S - 100
+        with sqlite3.connect(temp_db_path) as conn:
+            conn.execute(
+                "UPDATE triage_pr_reservations SET reserved_at = ? WHERE session_id = 'k8s-evt-1'", (reserved_at,)
+            )
+        self.repositories = [
+            self.listed("github:github.com/acme/gitops"),
+            self.listed("github:github.com/acme/apps", read_at=reserved_at - 50),
+        ]
+        self.assertIs(self.decide("k8s-evt-3", "web-3")[0], False)
+        self.repositories[1] = self.listed("github:github.com/acme/apps", read_at=reserved_at + 50)
+        self.assertEqual(self.decide("k8s-evt-3", "web-3"), (True, None))
+
+    def test_the_count_accepts_no_listing_older_than_the_reservation_limit(self):
+        self.assertEqual(session_kv_server.TRIAGE_PR_LISTING_MAX_AGE_S, session_kv_server.TRIAGE_PR_RESERVATION_MAX_S)
+        self.assertEqual(session_kv_server.TRIAGE_PR_LISTING_MAX_AGE_S, 86400)
+
+    def _age_reservation(self, session_id, reserved_at):
+        import sqlite3
+
+        with sqlite3.connect(temp_db_path) as conn:
+            conn.execute(
+                "UPDATE triage_pr_reservations SET reserved_at = ? WHERE session_id = ?", (reserved_at, session_id)
+            )
+
+    def test_a_listing_that_stopped_refreshing_leaves_the_count_unknown_and_releases_nothing_by_age(self):
+        """Its read time never moves, so no reservation would ever be older
+        than it: past a day the count is unknown, and the first refresh
+        releases the reservation that reached the time limit."""
+        self.decide("k8s-evt-1", "api-0")
+        self.decide("k8s-evt-2", "web-2")
+        day = session_kv_server.TRIAGE_PR_RESERVATION_MAX_S
+        self._age_reservation("k8s-evt-1", time.time() - day - 100)
+        # Read before the reservation and not since, more than a day ago.
+        self.read_at = time.time() - day - 300
+        open_pull_request, note = self.decide("k8s-evt-3", "web-3")
+        self.assertIs(open_pull_request, False)
+        self.assertEqual(note, session_kv_server.TRIAGE_PR_UNCOUNTED_NOTE.format(limit=2))
+        self.assertEqual({session for _, session in self.reservations()}, {"k8s-evt-1", "k8s-evt-2"})
+        # Refreshed: the reservation past the limit goes.
+        self.read_at = None
+        self.assertEqual(self.decide("k8s-evt-3", "web-3"), (True, None))
+        self.assertEqual({session for _, session in self.reservations()}, {"k8s-evt-2", "k8s-evt-3"})
+
+    def test_a_listing_that_stopped_refreshing_releases_no_settled_card(self):
+        """A card that settled after the last read keeps its reservation: once
+        that read is a day old the count is unknown, and a refresh that read
+        the card's pull request releases it."""
+        self.decide("k8s-evt-1", "api-0")
+        self.decide("k8s-evt-2", "web-2")
+        day = session_kv_server.TRIAGE_PR_RESERVATION_MAX_S
+        self._settle_with_pull_request("k8s-evt-1", time.time() - 60)
+        self.read_at = time.time() - day - 300
+        open_pull_request, note = self.decide("k8s-evt-3", "web-3")
+        self.assertIs(open_pull_request, False)
+        self.assertEqual(note, session_kv_server.TRIAGE_PR_UNCOUNTED_NOTE.format(limit=2))
+        self.assertIn("k8s-evt-1", {session for _, session in self.reservations()})
+        # A refresh after the card settled read its pull request: released.
+        self.read_at = None
+        self.assertEqual(self.decide("k8s-evt-3", "web-3"), (True, None))
+        self.assertNotIn("k8s-evt-1", {session for _, session in self.reservations()})
+
+    def test_every_listed_repository_is_counted(self):
+        """Each repository's own rows count. A fork's row does not: GitLab
+        names no repository for one (``""``), and a path that only ends as the
+        repository's does is another repository."""
+        self.repositories = [
+            self.listed("github:github.com/acme/gitops", [
+                {"source": self.PREFIX + "a-1111aaaa", "sourceRepo": "acme/gitops"},
+            ]),
+            self.listed("gitlab:gitlab.example/group/sub/apps", [
+                {"source": self.PREFIX + "b-2222bbbb", "sourceRepo": "group/sub/apps"},
+                {"source": self.PREFIX + "c-3333cccc", "sourceRepo": ""},
+                {"source": self.PREFIX + "d-4444dddd", "sourceRepo": "stranger/sub/apps"},
+            ]),
+        ]
+        open_pull_request, note = self.decide("k8s-evt-1", "api-0")
+        self.assertIs(open_pull_request, False)
+        self.assertEqual(note, session_kv_server.TRIAGE_PR_CAP_NOTE.format(count=2, limit=2))
+
+    def test_a_bitbucket_data_center_key_counts_its_own_rows_whichever_url_registered_it(self):
+        """A key made from a clone URL or from the page's URL is longer than
+        the ``KEY/slug`` its own rows carry: the broker names that path beside
+        the key. A fork names another project."""
+        for key in ("bb.example/scm/plat/apps", "bb.example/projects/plat/repos/apps", "bb.example/plat/apps"):
+            with self.subTest(key=key):
+                with sqlite3.connect(temp_db_path) as conn:
+                    conn.execute("DELETE FROM triage_pr_reservations")
+                self.repositories = [
+                    {**self.listed("bitbucket-datacenter:" + key, [
+                        {"source": self.PREFIX + "a-1111aaaa", "sourceRepo": "plat/apps"},
+                        {"source": self.PREFIX + "b-2222bbbb", "sourceRepo": "PLAT/apps"},
+                        {"source": self.PREFIX + "c-3333cccc", "sourceRepo": "other/apps"},
+                    ]), "path": "plat/apps"},
+                ]
+                open_pull_request, note = self.decide("k8s-evt-1", "api-0")
+                self.assertIs(open_pull_request, False)
+                self.assertEqual(note, session_kv_server.TRIAGE_PR_CAP_NOTE.format(count=2, limit=2))
+
+    def branches(self):
+        return session_kv_server._open_triage_pull_request_branches(1.0).branches
+
+    def test_a_row_is_the_install_s_own_when_its_source_repository_is_the_path_the_broker_names(self):
+        """The whole path, whatever its case, on every forge; never a part of
+        it, never the key's own spelling, and never a row that names none."""
+        own, fork, tail, nameless = (self.PREFIX + name for name in ("own-1111aaaa", "fork-2222bbbb", "tail-3333cccc", "none-4444dddd"))
+        for key, path, mine, other, part in (
+            ("github:github.com/acme/gitops", "acme/gitops", "ACME/GitOps", "stranger/gitops", "gitops"),
+            ("github:ghe.corp.example/acme/gitops", "acme/gitops", "acme/gitops", "acme/gitops-fork", "cme/gitops"),
+            ("gitlab:gitlab.example/group/sub/apps", "group/sub/apps", "Group/Sub/Apps", "stranger/sub/apps", "sub/apps"),
+            ("gitea:gitea/acme/apps", "acme/apps", "acme/apps", "gitea/acme/apps", "apps"),
+            ("bitbucket-datacenter:bb.example/projects/plat/repos/apps", "plat/apps", "PLAT/apps", "projects/plat/repos/apps", "repos/apps"),
+            ("bitbucket-datacenter:bb.example/scm/plat/apps", "plat/apps", "PLAT/apps", "scm/plat/apps", "/plat/apps"),
+        ):
+            with self.subTest(key=key):
+                self.repositories = [
+                    {**self.listed(key, [
+                        {"source": own, "sourceRepo": mine},
+                        {"source": fork, "sourceRepo": other},
+                        {"source": tail, "sourceRepo": part},
+                        {"source": nameless, "sourceRepo": ""},
+                    ]), "path": path},
+                ]
+                self.assertEqual(self.branches(), {own})
+
+    def test_a_repository_whose_path_the_broker_does_not_name_leaves_the_count_unknown(self):
+        """A broker that names no path cannot say whose a row is: an incident
+        branch there is not passed over as a fork's. Rows that are no incident
+        branch's, or that name no source repository, need no path."""
+        incident = {"source": self.PREFIX + "a-1111aaaa", "sourceRepo": "acme/gitops"}
+        for path in (None, "", 7, ["acme/gitops"]):
+            with self.subTest(path=path):
+                self.repositories = [{**self.listed("github:github.com/acme/gitops", [incident]), "path": path}]
+                self.assertIsNone(session_kv_server._open_triage_pull_request_branches(1.0))
+                self.repositories = [
+                    {"repository": "github:github.com/acme/gone", "state": "none", "reason": "not_found",
+                     "since": "2026-01-01T00:00:00Z", "proposals": [incident], "path": path},
+                ]
+                self.assertIsNone(session_kv_server._open_triage_pull_request_branches(1.0))
+                self.repositories = [
+                    {**self.listed("github:github.com/acme/gitops", [
+                        {"source": "feature/unrelated", "sourceRepo": "acme/gitops"},
+                        {"source": self.PREFIX + "b-2222bbbb", "sourceRepo": ""},
+                        {"source": None, "sourceRepo": "acme/gitops"},
+                    ]), "path": path},
+                ]
+                self.assertEqual(self.branches(), set())
+
+    def test_a_proposal_the_forge_named_no_branch_for_is_passed_over(self):
+        self.repositories = [
+            self.listed("github:github.com/acme/gitops", [{"source": None}, {"source": self.PREFIX + "a-1111aaaa"}]),
+        ]
+        self.assertEqual(self.decide("k8s-evt-1", "api-0"), (True, None))
+        self.assertIs(self.decide("k8s-evt-2", "web-2")[0], False)
+
+    def test_rows_kept_for_a_repository_with_too_many_open_are_counted(self):
+        """The broker keeps the last rows it read and answers `listed` with
+        the reason; the count reads those rows, at the age they have."""
+        kept = self.listed("github:github.com/acme/gitops", [
+            {"source": self.PREFIX + "a-1111aaaa"}, {"source": self.PREFIX + "b-2222bbbb"},
+        ])
+        self.repositories = [{**kept, "reason": "too_many_open", "limit": 1000}]
+        open_pull_request, note = self.decide("k8s-evt-1", "api-0")
+        self.assertIs(open_pull_request, False)
+        self.assertEqual(note, session_kv_server.TRIAGE_PR_CAP_NOTE.format(count=2, limit=2))
+
+    def test_a_repository_the_broker_cannot_list_counts_at_its_last_known_rows(self):
+        """The broker answers `none` for a repository the forge refuses, or one
+        whose refreshes keep failing, up to its bound, with the rows it last
+        knew there: they count as a listed repository's do, and a repository
+        with none of them adds nothing."""
+        self.repositories = [
+            self.listed("github:github.com/acme/gitops", []),
+            {"repository": "github:github.com/acme/gone", "state": "none", "reason": "not_found",
+             "since": "2026-01-01T00:00:00Z", "proposals": [{"source": self.PREFIX + "a-1111aaaa"}]},
+            {"repository": "github:github.com/acme/flaky", "state": "none", "reason": "failed_refreshes",
+             "since": "2026-01-01T00:00:00Z", "proposals": []},
+        ]
+        self.assertEqual(self.decide("k8s-evt-1", "api-0"), (True, None))
+        open_pull_request, note = self.decide("k8s-evt-2", "web-2")
+        self.assertIs(open_pull_request, False)
+        self.assertEqual(note, session_kv_server.TRIAGE_PR_CAP_NOTE.format(count=2, limit=2))
+
+    def test_pull_requests_listed_in_a_repository_still_count_once_the_broker_cannot_list_it(self):
+        """Two listed triage pull requests fill a limit of 2. The forge then
+        refuses the repository: the broker answers `none` with those two rows,
+        and the next incidents are still held."""
+        repo = "github:github.com/acme/a"
+        rows = [{"source": self.PREFIX + "a-1111aaaa"}, {"source": self.PREFIX + "b-2222bbbb"}]
+        self.repositories = [self.listed(repo, rows), self.listed("github:github.com/acme/b", [])]
+        self.assertIs(self.decide("k8s-evt-1", "api-0")[0], False)
+        self.repositories = [
+            {"repository": repo, "state": "none", "reason": "not_found", "since": "2026-12-01T00:00:00Z",
+             "proposals": rows},
+            self.listed("github:github.com/acme/b", []),
+        ]
+        for number in (2, 3):
+            open_pull_request, note = self.decide(f"k8s-evt-{number}", f"api-{number}")
+            self.assertIs(open_pull_request, False)
+            self.assertEqual(note, session_kv_server.TRIAGE_PR_CAP_NOTE.format(count=2, limit=2))
+        self.assertEqual(self.reservations(), set())
+
+    def test_a_repository_the_broker_cannot_list_that_names_no_rows_adds_nothing(self):
+        """An answer with no `proposals` beside `none` holds none."""
+        self.repositories = [
+            self.listed("github:github.com/acme/gitops", [{"source": self.PREFIX + "a-1111aaaa"}]),
+            {"repository": "github:github.com/acme/gone", "state": "none", "reason": "not_found"},
+        ]
+        self.assertEqual(self.decide("k8s-evt-1", "api-0"), (True, None))
+        self.assertIs(self.decide("k8s-evt-2", "web-2")[0], False)
+
+    def test_with_every_repository_answered_none_the_reservations_count(self):
+        self.repositories = [{"repository": "github:github.com/acme/gone", "state": "none", "reason": "not_found"}]
+        decisions = [self.decide(f"k8s-evt-{i}", f"web-{i}")[0] for i in range(3)]
+        self.assertEqual(decisions, [True, True, False])
+
+    def test_a_pull_request_opened_in_a_repository_the_broker_cannot_list_still_counts_once_its_card_settles(self):
+        """The broker keeps the row of a pull request it opens in a repository
+        it cannot list, and answers it beside `none`. So when the cards that
+        opened two such pull requests settle, the two still count: from the
+        broker's rows, in place of the reservations."""
+        listed, flaky = "github:github.com/acme/a", "github:github.com/acme/b"
+        none = {"repository": flaky, "state": "none", "reason": "failed_refreshes", "since": "2026-12-01T00:00:00Z"}
+        self.repositories = [self.listed(listed, [], read_at=time.time() - 5), {**none, "proposals": []}]
+        self.assertEqual(self.decide("k8s-evt-1", "api-0"), (True, None))
+        self.assertEqual(self.decide("k8s-evt-2", "api-1"), (True, None))
+        self.assertIs(self.decide("k8s-evt-3", "api-2")[0], False)
+        # Both cards open their pull request in the unlisted repository and finish.
+        opened = time.time()
+        for session_id in ("k8s-evt-1", "k8s-evt-2"):
+            self._settle_with_pull_request(session_id, opened)
+        both = [{"source": self.branch("k8s-evt-1", "api-0")}, {"source": self.branch("k8s-evt-2", "api-1")}]
+        # The listed repository is read again after that; the other is still not listed.
+        self.repositories = [self.listed(listed, [], read_at=opened + 2), {**none, "proposals": both}]
+        with patch.object(session_kv_server.time, "time", return_value=opened + 5):
+            for number in (3, 4):
+                open_pull_request, note = self.decide(f"k8s-evt-{number}", f"api-{number}")
+                self.assertIs(open_pull_request, False)
+                self.assertEqual(note, session_kv_server.TRIAGE_PR_CAP_NOTE.format(count=2, limit=2))
+        self.assertEqual(self.reservations(), set())
+        # Long past a reservation's time limit they still count.
+        late = opened + 3 * session_kv_server.TRIAGE_PR_RESERVATION_MAX_S
+        self.repositories = [self.listed(listed, [], read_at=late - 5), {**none, "proposals": both}]
+        with patch.object(session_kv_server.time, "time", return_value=late):
+            self.assertIs(self.decide("k8s-evt-5", "api-5")[0], False)
+
+    def test_a_settled_card_that_opened_no_pull_request_stops_counting_while_a_repository_is_not_listed(self):
+        """A repository the broker cannot list does not keep the reservations
+        of the install's other cards: one that settled with no pull request
+        frees its place."""
+        listed, flaky = "github:github.com/acme/a", "github:github.com/acme/b"
+        none = {"repository": flaky, "state": "none", "reason": "failed_refreshes", "since": "2026-12-01T00:00:00Z",
+                "proposals": []}
+        self.repositories = [self.listed(listed, [], read_at=time.time() - 5), none]
+        self.assertEqual(self.decide("k8s-evt-1", "api-0"), (True, None))
+        self.assertEqual(self.decide("k8s-evt-2", "api-1"), (True, None))
+        import sqlite3
+
+        with sqlite3.connect(self.board) as conn:
+            for number, session_id in enumerate(("k8s-evt-1", "k8s-evt-2")):
+                conn.execute(
+                    "INSERT INTO tasks VALUES (?,?,?,?,?)",
+                    (f"t{number}", session_id, session_kv_server.INCIDENT_PR_ASSIGNEE,
+                     session_kv_server.TRIAGE_PR_CARD_TITLE_PREFIX + "x", "done"),
+                )
+        self.assertEqual(self.decide("k8s-evt-3", "api-2"), (True, None))
+
+    def test_an_uncounted_listing_reads_as_at_the_limit(self):
+        unknown = {"repository": "github:github.com/acme/apps", "state": "unknown"}
+        listed = self.listed("github:github.com/acme/apps")
+        answers = {
+            "the broker refuses": RuntimeError("PROPOSAL_LISTING_UNAVAILABLE: the listing is off"),
+            "never listed": [self.listed("github:github.com/acme/gitops"), {**unknown, "reason": "never_listed"}],
+            "read failed": [{**unknown, "reason": "read_failed", "failures": 1}],
+            "past the none bound": [{**unknown, "reason": "not_found"}],
+            "too many open": [{**unknown, "reason": "too_many_open", "limit": 1000}],
+            "listed too long ago": [{**unknown, "reason": "too_old", "readAt": "2026-01-01T00:00:00Z", "age": 90000}],
+            "a state this reader does not know": [{"repository": "github:github.com/acme/apps", "state": "later"}],
+            "no read time": [{"repository": "github:github.com/acme/apps", "state": "listed", "proposals": []}],
+            "not an object": ["github:github.com/acme/apps"],
+            "listed with no proposals field": [{k: v for k, v in listed.items() if k != "proposals"}],
+            "listed with proposals that are text": [{**listed, "proposals": "none"}],
+            "listed with proposals that are an object": [{**listed, "proposals": {}}],
+            "listed with a row that is not an object": [{**listed, "proposals": ["incident/a"]}],
+            "listed with a source that is not text": [{**listed, "proposals": [{"source": 7}]}],
+            "not listed, with last known rows that are text": [
+                {"repository": "github:github.com/acme/apps", "state": "none", "reason": "not_found", "proposals": "x"}
+            ],
+            "not listed, with a last known row whose source is not text": [
+                {"repository": "github:github.com/acme/apps", "state": "none", "reason": "not_found",
+                 "proposals": [{"source": 7}]}
+            ],
+            "no repositories": "none",
+        }
+        for name, answer in answers.items():
+            with self.subTest(answer=name):
+                self.pages, self.repositories = (answer, None) if isinstance(answer, Exception) else ([[]], answer)
                 open_pull_request, note = self.decide("k8s-evt-1", "api-0")
                 self.assertIs(open_pull_request, False)
                 self.assertEqual(note, session_kv_server.TRIAGE_PR_UNCOUNTED_NOTE.format(limit=2))
         self.assertEqual(self.reservations(), set())
 
-    def test_with_the_uncounted_switch_off_an_uncounted_forge_counts_reservations_only(self):
-        self.pages = RuntimeError("forge down")
+    def test_an_install_with_no_managed_repository_counts_its_reservations(self):
+        self.repositories = []
+        decisions = [self.decide(f"k8s-evt-{i}", f"web-{i}")[0] for i in range(3)]
+        self.assertEqual(decisions, [True, True, False])
+
+    def test_with_the_uncounted_switch_off_an_uncounted_listing_counts_reservations_only(self):
+        self.pages = RuntimeError("broker down")
         with patch.object(session_kv_server, "TRIAGE_PR_UNCOUNTED_AT_LIMIT", False):
             decisions = [self.decide(f"k8s-evt-{i}", f"web-{i}")[0] for i in range(3)]
         self.assertEqual(decisions, [True, True, False])
-
-    def test_a_slow_forge_is_abandoned_at_the_timeout(self):
-        release = threading.Event()
-        self.addCleanup(release.set)
-
-        def slow(*_args, **_kwargs):
-            release.wait(5)
-            return {"proposals": [], "truncated": False}
-
-        sys.modules["forge"].call = slow
-        with patch.object(session_kv_server, "TRIAGE_PR_COUNT_TIMEOUT_S", 0.05):
-            self.assertEqual(self.decide("k8s-evt-1", "api-0")[0], False)
-
-    def test_a_count_still_waiting_on_the_forge_holds_the_next_one_uncounted(self):
-        """One count thread at a time: the next claim does not start a second."""
-        release = threading.Event()
-        self.addCleanup(release.set)
-        calls = []
-
-        def slow(*_args, **_kwargs):
-            calls.append(1)
-            release.wait(5)
-            return {"proposals": [], "truncated": False}
-
-        sys.modules["forge"].call = slow
-        with patch.object(session_kv_server, "TRIAGE_PR_COUNT_TIMEOUT_S", 0.05):
-            first = self.decide("k8s-evt-1", "api-0")
-            second = self.decide("k8s-evt-2", "web-2")
-        self.assertEqual(first, (False, session_kv_server.TRIAGE_PR_UNCOUNTED_NOTE.format(limit=2)))
-        self.assertEqual(second, (False, session_kv_server.TRIAGE_PR_UNCOUNTED_NOTE.format(limit=2)))
-        self.assertEqual(len(calls), 1)
 
     def test_the_query_follows_the_decision(self):
         payload = self.payload("api-0")
