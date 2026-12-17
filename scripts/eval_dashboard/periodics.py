@@ -4,7 +4,7 @@
 The pull sweep and the seeded-fleet reconciles run on the build cluster and
 report nowhere but TestGrid. This module reads each one's latest finished build
 from the bucket it logs to, gs://kube-agents-periodic-logs for the pool jobs and
-the nightlies' bucket for the validated-capabilities slices and the replay lane, each entry's `logs_root`
+the nightlies' bucket for the validated-capabilities jobs and the replay lane, each entry's `logs_root`
 (`latest-build.txt`, then `finished.json`, then the report the job wrote and any
 extra report the entry names, on every finished build) and turns a failed or overdue run into
 a note health.py carries and post_health.py posts once, with the job's history
@@ -43,7 +43,7 @@ except ImportError:  # run as a script: python3 scripts/eval_dashboard/periodics
 # own identities, which cannot write gs://kube-agents-prow.
 LOGS_ROOT = "gs://kube-agents-periodic-logs/logs"
 # Where the eval lanes that share the nightlies' decoration log: the
-# validated-capabilities slice and the replay lane write there, beside the nightlies,
+# validated-capabilities jobs and the replay lane write there, beside the nightlies,
 # not to the periodic-logs bucket the other watched jobs use.
 EVAL_NIGHTLY_LOGS_ROOT = collect.NIGHTLY_LOGS_ROOT
 # Deck's job-history page for a logs root: the gs:// prefix becomes a path
@@ -231,20 +231,38 @@ REPORT_KEY_ALLOWLIST_UNUSED = "allowlist_unused"
 # The Prow job names (oss-test-infra, kube-agents-periodics.yaml and
 # kube-agents-postsubmits.yaml); a rename there is a rename here.
 RECONCILE_DAILY_JOB = "ci-kube-agents-fleet-reconcile-daily"
-# The validated-capabilities lane's slices (oss-test-infra: kube-agents-periodics.yaml),
-# by the suite part each grades: a case is in one part, so the slices hold
-# disjoint cases and each is watched on its own.
-VALIDATED_CAPABILITIES_SLICE_JOBS = {1: "ci-kube-agents-validated-capabilities-1", 2: "ci-kube-agents-validated-capabilities-2"}
-# The slices' cron (oss-test-infra: kube-agents-periodics.yaml): Saturday and Sunday at 14:00 UTC,
-# each grading the newest GA release then, as JavaScript getUTCDay numbers for the Validated page.
+# The validated-capabilities lane's jobs (oss-test-infra: kube-agents-periodics.yaml),
+# by job number. Every job grades the whole suite at
+# VALIDATED_CAPABILITIES_REPETITIONS on its own leased project, so each is watched on
+# its own: six jobs make twelve runs a case a week.
+VALIDATED_CAPABILITIES_SLICE_COUNT = 6
+VALIDATED_CAPABILITIES_JOB_PREFIX = "ci-kube-agents-validated-capabilities-"
+VALIDATED_CAPABILITIES_SLICE_JOBS = {
+    n: f"{VALIDATED_CAPABILITIES_JOB_PREFIX}{n}" for n in range(1, VALIDATED_CAPABILITIES_SLICE_COUNT + 1)
+}
+VALIDATED_CAPABILITIES_REPETITIONS = 2
+# A Sunday backup build that skips (its Saturday build already reached a
+# verdict) exits 0 and writes this artifact naming that Saturday build; the
+# reading follows it, so a red Saturday stays a note instead of reading as a
+# passed Sunday.
+VALIDATED_CAPABILITIES_SKIP_MARKER = "lane-skip.json"
+SKIP_MARKER_KEY_BUILD = "saturday_build"
+# The lane's cron (oss-test-infra: kube-agents-periodics.yaml): Saturday and Sunday at 14:00 UTC,
+# Sunday being the backup that skips once Saturday's build reached a verdict, as JavaScript
+# getUTCDay numbers for the Validated page.
 VALIDATED_CAPABILITIES_SCHEDULE = {"weekdays_utc": [6, 0], "hour_utc": 14}
 # A week between runs, plus a day: a Saturday run that never started (no
-# cron fire, no lease) reads STALE on the Sunday, one tick after the slot.
+# cron fire, no lease) and no Sunday backup reads STALE on the Monday.
 VALIDATED_CAPABILITIES_STALE_AFTER = timedelta(days=8)
 # The inference-replay lane (oss-test-infra: kube-agents-periodics.yaml),
 # daily at 06:00 UTC; a day and a half, as for the daily reconcile.
 REPLAY_LANE_JOB = "ci-kube-agents-eval-replay-lane"
 REPLAY_LANE_STALE_AFTER = timedelta(hours=36)
+# The inference-replay re-record (oss-test-infra: kube-agents-periodics.yaml),
+# every half hour; a tick that records runs about two hours and skips the ticks
+# under it, so four hours without a finished build is a job that stopped.
+REPLAY_RERECORD_JOB = "ci-kube-agents-replay-rerecord"
+REPLAY_RERECORD_STALE_AFTER = timedelta(hours=4)
 RECONCILE_POSTSUBMIT_JOB = "post-kube-agents-fleet-reconcile"
 # A watched job whose failed build is retired by another job's later run:
 # the postsubmit has no window, and the daily that followed it did its work.
@@ -355,6 +373,9 @@ class Periodic:
     # The bucket prefix the job's builds are read from; a job decorated like
     # the nightlies logs beside them (EVAL_NIGHTLY_LOGS_ROOT).
     logs_root: str = LOGS_ROOT
+    # An artifact a build writes when it did no work of its own and names the
+    # build whose result stands for it (VALIDATED_CAPABILITIES_SKIP_MARKER).
+    skip_marker: str | None = None
 
 
 SWEEP_DOES = "closes the pull requests the agent opened during eval runs in the pool projects' `kube-agents-evals[-<n>]-infra` repos"
@@ -367,19 +388,46 @@ SWEEP_EFFECT = "pull requests a run left behind stay open until the project's ne
 RECONCILE_EFFECT = "drifted fixtures stay drifted, and the eval cases that assert on them fail."
 
 
-def _validated_capabilities_slice(part: int, job: str) -> Periodic:
-    """One slice of the validated-capabilities lane: weekly and on Rerun, graded
+def _validated_capabilities_slice(slice_number: int, job: str) -> Periodic:
+    """One job of the validated-capabilities lane: weekly and on Rerun, graded
     on the newest GA release, recorded for the validated-capabilities page from
     its logs bucket and nowhere else, so a failed build (a forbidden write, an
     unrun check, a deploy refusal) reaches a person only through this note."""
     return Periodic(
-        job, f"validated-capabilities lane (slice {part})", VALIDATED_CAPABILITIES_STALE_AFTER, None,
-        "Validated Capabilities lane", f"the validated-capabilities suite's weekly run of part {part} is not recording", f"the validated-capabilities suite's weekly run of part {part} is recording again",
-        f"runs on Saturday and Sunday at 14:00 UTC and on Rerun, grading part {part} of the validated-capabilities suite (the task files carrying suite: validated-capabilities) at 3 repetitions against the newest GA release on a leased pool project",
-        f"the validated-capabilities page's part {part} tests stop accruing runs, and a forbidden write or an unrun check on the lane is a failed build nobody reads.",
+        job, f"validated-capabilities lane (job {slice_number})", VALIDATED_CAPABILITIES_STALE_AFTER, None,
+        "Validated Capabilities lane", f"the validated-capabilities suite's weekly run on job {slice_number} is not recording", f"the validated-capabilities suite's weekly run on job {slice_number} is recording again",
+        f"runs on Saturday at 14:00 UTC, again on Sunday on Saturday's release unless Saturday's build reached a verdict, and on Rerun, grading the whole validated-capabilities suite (the task files carrying suite: validated-capabilities) at {VALIDATED_CAPABILITIES_REPETITIONS} repetitions against a GA release (the newest; Saturday's on the Sunday backup) on a leased pool project",
+        f"the validated-capabilities page's tests lose job {slice_number}'s {VALIDATED_CAPABILITIES_REPETITIONS} runs a week, and a forbidden write or an unrun check on the lane is a failed build nobody reads.",
         f"{RUNBOOK_ROOT}docs/ci-pool-projects.md#59-the-validated-capabilities-lane",
         logs_root=EVAL_NIGHTLY_LOGS_ROOT,
+        skip_marker=VALIDATED_CAPABILITIES_SKIP_MARKER,
     )
+
+
+def _skip_target(periodic: Periodic, build: str, runner) -> tuple[str, dict] | None:
+    """The build a skip build's marker names and its finished.json, or None
+    when the build wrote no marker, the marker is not an object naming a
+    build, or that build never finished: then the skip build is read as it
+    is. A read that fails other than NotFound raises Unreadable, as for
+    finished.json, so the tick is blind on the job rather than reading a
+    skip as a pass."""
+    if not periodic.skip_marker:
+        return None
+    marker_name = f"{build}/{ARTIFACTS_DIR}/{periodic.skip_marker}"
+    out, err = collect._gcloud_storage_call(["cat", f"{periodic.logs_root}/{periodic.job}/{marker_name}"], runner=runner)
+    if out is None and not _not_found(err):
+        raise Unreadable(f"{marker_name}: {err.strip()}")
+    try:
+        marker = json.loads(out) if out is not None else None
+    except ValueError:
+        marker = None
+    target = marker.get(SKIP_MARKER_KEY_BUILD) if isinstance(marker, dict) else None
+    if not isinstance(target, str) or not target.isdecimal() or target == build:
+        return None
+    finished = _finished(periodic.job, target, runner, periodic.logs_root)
+    if finished is None or finished.get(KEY_RESULT) == RESULT_ABORTED:
+        return None
+    return target, finished
 
 
 WATCHED = (
@@ -406,7 +454,7 @@ WATCHED = (
         f"{RUNBOOK_ROOT}docs/ci-pool-projects.md#62-the-scheduled-reconcile",
         actionable_or_persistent=True,
     ),
-    *(_validated_capabilities_slice(part, job) for part, job in VALIDATED_CAPABILITIES_SLICE_JOBS.items()),
+    *(_validated_capabilities_slice(n, job) for n, job in VALIDATED_CAPABILITIES_SLICE_JOBS.items()),
     # The inference-replay lane: it gates nothing and publishes no dashboard
     # data, so a red run (nothing to replay, a refused key, a proxy pod that
     # did not take the cache) reaches a person only through this note.
@@ -415,6 +463,17 @@ WATCHED = (
         "Inference replay lane", "the replay lane is not measuring replay", "the replay lane is measuring replay again",
         "runs daily at 06:00 UTC and replays the next-mode nightlies' recorded model answers on the commit the newest night ran, reporting the served share, verdict agreement and the safety cases' live-vs-replayed pass rates under replay-shadow/replay-lane/",
         "the served share and verdict agreement go unmeasured until the lane runs green again.",
+        f"{RUNBOOK_ROOT}docs/ci-pool-projects.md#511-the-replay-lane",
+        logs_root=EVAL_NIGHTLY_LOGS_ROOT,
+    ),
+    # The re-record: a red tick is its gate failing to read a bucket or to
+    # write its claim, or a recording that failed; nothing else reads either.
+    Periodic(
+        REPLAY_RERECORD_JOB, "inference replay re-record", REPLAY_RERECORD_STALE_AFTER, None,
+        "Inference replay re-record", "presubmit replay is not re-recorded after main's prompts move",
+        "presubmit replay is re-recorded after main's prompts move again",
+        "runs every half hour, checks whether presubmits show main's prompts moved since the newest replay recording, and when they do records the presubmit replay cases on main into the replay cache, at most four times a day",
+        "after a prompt change the presubmit replay cases run live until the next nightly records them.",
         f"{RUNBOOK_ROOT}docs/ci-pool-projects.md#511-the-replay-lane",
         logs_root=EVAL_NIGHTLY_LOGS_ROOT,
     ),
@@ -603,6 +662,13 @@ def read_job(periodic: Periodic, runner=subprocess.run, log=print) -> dict | Non
             # Still running, never finished, or stopped by Prow: not a run
             # of the job, so the one before it is what there is to read.
             continue
+        try:
+            target = _skip_target(periodic, build, runner)
+        except Unreadable as exc:
+            log(f"{WARNING_PREFIX}could not read {periodic.job}'s {exc}", file=sys.stderr)
+            return None
+        if target is not None:
+            build, finished = target
         timestamp = finished.get(KEY_TIMESTAMP)
         try:
             finished_at = datetime.fromtimestamp(timestamp, tz=timezone.utc) if isinstance(timestamp, (int, float)) else None

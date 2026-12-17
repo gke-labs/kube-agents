@@ -4280,7 +4280,7 @@ func TestManagedEnvPinsPlatformKeysButNotHome(t *testing.T) {
 	// the next test), the PVC's directory mode, the mode pin (always next), the three
 	// earned-autonomy switches, the scope path, the resolved scope's path, the empty
 	// management-project override, the dial's admin list, empty, the stall watch's three
-	// knobs, empty, the
+	// knobs, empty, the incident count's two settings, empty, the
 	// Pub/Sub platform relay URL, empty, and the project that qualifies its routes.
 	bare := renderManagedEnv(newTestPlatformAgent())
 	want := "API_SERVER_KEY=" + loopbackAgentAPIKey + "\n" +
@@ -4291,11 +4291,14 @@ func TestManagedEnvPinsPlatformKeysButNotHome(t *testing.T) {
 		envDial + "=off\n" +
 		scopeFileEnvKey + "=" + scopeDir + "/" + scopeFileName + "\n" +
 		resolvedScopeFileEnvKey + "=" + resolvedScopeDir + "/" + scopeResolvedDataKey + "\n" +
+		scopeClustersFileEnvKey + "=" + scopeClustersDir + "/" + scopeClustersDataKey + "\n" +
 		reconcileProjectEnvKey + "=\n" +
 		dialAdminsEnvKey + "=\n" +
 		stallWatchExcludeNamespacesEnvKey + "=\n" +
 		stallWatchMinAgeEnvKey + "=\n" +
 		stallWatchKindsEnvKey + "=\n" +
+		envIncidentTriageOpenPullRequest + "=\n" +
+		envIncidentTriageMaxOpenPullRequests + "=\n" +
 		pubsubRelayURLEnvVar + "=\n" +
 		pubsubRelayProjectEnvVar + "=" + pubsubRelayProject(newTestPlatformAgent()) + "\n"
 	if bare != want {
@@ -4361,6 +4364,14 @@ func TestManagedEnvAgreesWithContainerEnv(t *testing.T) {
 		}
 		assertManagedEnvAgrees(t, agent)
 	})
+	t.Run("incident count set", func(t *testing.T) {
+		agent := teamsAgent(false)
+		agent.Spec.Deployment = &agentv1alpha1.DeploymentSpec{Env: []corev1.EnvVar{
+			{Name: envIncidentTriageOpenPullRequest, Value: "true"},
+			{Name: envIncidentTriageMaxOpenPullRequests, Value: "2"},
+		}}
+		assertManagedEnvAgrees(t, agent)
+	})
 }
 
 func assertManagedEnvAgrees(t *testing.T, agent *agentv1alpha1.PlatformAgent) {
@@ -4395,6 +4406,12 @@ func assertManagedEnvAgrees(t *testing.T, agent *agentv1alpha1.PlatformAgent) {
 		key, want, _ := strings.Cut(line, "=")
 		got, found := envValue(gateway, key)
 		if !found && pinnedOnly[key] {
+			continue
+		}
+		// The incident count's two settings are pinned empty where spec.deployment.env
+		// does not set them, and the container env then has no entry: every reader
+		// takes the two as the same answer. A value pinned with no entry is a drift.
+		if !found && isIncidentCountEnv(key) && want == "" {
 			continue
 		}
 		if !found {

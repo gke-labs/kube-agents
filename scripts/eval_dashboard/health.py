@@ -68,6 +68,38 @@ from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 try:
+    from .storm_text import (
+        STORED_IDS_NOTE_RE,
+        GRADED_REASON_RE,
+        CHECK_NAME_RE,
+        CUT_CHECK_NAME_RE,
+        EXPECTATION_LABELS,
+        EXPECTATION_PARSE_FAILURES,
+        _literal_end,
+        _opens_literal,
+        _next_clause,
+        _expectation_spans,
+        _drop_expectations,
+        storm_text,
+    )
+except ImportError:  # run as a script: imported by path
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+    from storm_text import (
+        STORED_IDS_NOTE_RE,
+        GRADED_REASON_RE,
+        CHECK_NAME_RE,
+        CUT_CHECK_NAME_RE,
+        EXPECTATION_LABELS,
+        EXPECTATION_PARSE_FAILURES,
+        _literal_end,
+        _opens_literal,
+        _next_clause,
+        _expectation_spans,
+        _drop_expectations,
+        storm_text,
+    )
+
+try:
     from . import collect, fixture_state, ghcli, periodics, pool_state, tiers
 except ImportError:  # run as a script: python3 scripts/eval_dashboard/health.py
     sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
@@ -768,6 +800,15 @@ ADVICE_FIXTURE_CAPACITY_MIXED = (
     " {roles} beside them reads capacity: seeded-a's default pool is below the headroom margin the scan keeps for the next fixtures,"
     " a re-apply changes nothing for it, and the pool's size in bench/tf/fleet/main.tf (seeded_a_default) is its fix."
 )
+# Appended to the re-apply advice when an offered-off-channel role reads a
+# master no route offers: the reconcile's pin step clears that only when
+# validMasterVersions lists a newer patch of the same minor within REGULAR's newest
+# of it, and nothing does until the provider ships one.
+ADVICE_FIXTURE_NO_ROUTE_APPENDED = (
+    " For {roles}, which reads seeded-b's master offered by no route, the re-apply clears it only when validMasterVersions lists a newer"
+    " patch of the same minor that REGULAR does not and that is not newer than REGULAR's newest patch of it (no upper limit when REGULAR"
+    " lists no patch of that minor); until the provider ships one, nothing clears it (bench/tf/fleet/README.md)."
+)
 # Drift no re-apply clears (fixture_state.no_reapply_op, #4005): when it is
 # every drift line on the incident, the advice names the real remedy per kind
 # instead of the re-apply. Beside an ordinary drift the re-apply advice stands.
@@ -846,6 +887,8 @@ GZIP_SUFFIX = ".gz"
 # How many characters of a repetition's reason the fixture trimmer keeps:
 # every phrase STORM_REASON_RE and REPLAY_ERROR_RE matches sits inside the
 # first 128 characters of the harness's phrasings, and the dashboard keeps 300.
+# A graded reason's expectation list that this trim cuts off is dropped to the end
+# by storm_text, so a cut list still reads as what the case wrote.
 TRIM_REASON_CHARS = 128
 # The optional run fields (SCHEMA.md) the trimmer carries when the source has
 # them; absent stays absent: how the build ended, and the eval's own verdict,
@@ -901,14 +944,6 @@ def reader_clock(value: datetime | None) -> str:
     return f"{local.hour % NOON or NOON}:{local.minute:02d} {'AM' if local.hour < NOON else 'PM'} {READER_TZ_LABEL}"
 
 
-# The note a stored-report miss appends to its reason: the finding ids the stored
-# document held (bench/kube_agents_bench/verifiers.py stored_ids_note). The ids are
-# eval-fleet resource names, and one can hold a phrase the patterns below read as
-# the harness's own wording (`deployment-rate-limiter` and `rate.?limit`). So those
-# patterns read the reason with the note taken out, closed or cut off by a trim.
-STORED_IDS_NOTE_RE = re.compile(r" \((?:its finding ids: [^)]*|its document holds no finding)(?:\)|$)")
-
-
 def rep_kind(rep: dict) -> str:
     """pass | fail | storm | ceiling | fixture | forge | dependent for one repetition.
 
@@ -917,7 +952,7 @@ def rep_kind(rep: dict) -> str:
     before #1184, classified `infra` after it -- the text is the same).
     The other kinds are the markers above, read before the storm's
     fallthrough, as classify.py reads them.
-    A harness-declared replay error (#2328) is a graded fail, not a storm.
+    A harness-declared replay error (#2328) is a graded fail, not a storm. The storm wording is read in storm_text(reason), without a graded reason's expectation literals (#9554).
     """
     result = rep.get("result")
     if result == REP_RESULT_PASS:
@@ -940,7 +975,7 @@ def rep_kind(rep: dict) -> str:
         return REP_STORM
     if RUNG_2_ERRORED_PHRASE in reason:
         return REP_FAIL
-    if STORM_REASON_RE.search(STORED_IDS_NOTE_RE.sub("", reason)):
+    if STORM_REASON_RE.search(storm_text(reason)):
         return REP_STORM
     return REP_FAIL
 
@@ -2525,6 +2560,16 @@ def advice_for(
         )
         if capacity and len(capacity) < len(roles):
             advice += ADVICE_FIXTURE_CAPACITY_MIXED.format(roles=", ".join(capacity))
+        no_route = sorted(
+            {
+                role
+                for project_roles in (incident.get("drift") or {}).values()
+                for role, lines in project_roles.items()
+                if any(fixture_state.offered_by_no_route(line) for line in lines)
+            }
+        )
+        if no_route:
+            advice += ADVICE_FIXTURE_NO_ROUTE_APPENDED.format(roles=", ".join(no_route))
         return advice
     if condition == POOL_DRIFT:
         return _pool_drift_advice(incident or {})

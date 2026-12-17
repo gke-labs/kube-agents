@@ -188,7 +188,7 @@ init_var_registry_prefix() {
 
 # ─── Third-party images ───────────────────────────────────────────────────────
 # Images an install pulls that this project does not build: the LiteLLM
-# gateway, the fluent-bit logging sidecar, the NATS bus, the GitHub token minter, and
+# gateway, the fluent-bit logging sidecar, the NATS bus, and
 # cert-manager. A mirror commonly keeps those under a different path from the
 # kube-agents images, and an install may mirror one set without the other, so
 # they get their own prefix rather than sharing REGISTRY_PREFIX.
@@ -199,7 +199,7 @@ init_var_registry_prefix() {
 # Deliberately not inherited from REGISTRY_PREFIX. That variable predates this
 # inventory and has always meant "the registry holding the images this project
 # builds"; a mirror populated to it holds those four and nothing more. Widening
-# it to cert-manager, LiteLLM, fluent-bit, the token minter and Hindsight would redirect an
+# it to cert-manager, LiteLLM, fluent-bit and Hindsight would redirect an
 # existing install to references its mirror was never given — cert-manager first,
 # where the wait in execute_cert_manager times out on ImagePullBackOff with the
 # cluster already created. A single-prefix mirror is still one export away; it is
@@ -220,7 +220,7 @@ warn_unmirrored_third_party() {
   prefix="$(registry_prefix)"
   [ "$prefix" = "$DEFAULT_REGISTRY_PREFIX" ] && return 0
   [ -n "$(third_party_registry_prefix)" ] && return 0
-  print_warning "REGISTRY_PREFIX is '${prefix}', but the third-party images (cert-manager, LiteLLM, fluent-bit, the NATS bus, the GitHub token minter and Hindsight) will still be pulled from their upstream registries. Export THIRD_PARTY_REGISTRY_PREFIX (commonly the same value) to mirror those too — see 'make mirror-images'."
+  print_warning "REGISTRY_PREFIX is '${prefix}', but the third-party images (cert-manager, LiteLLM, fluent-bit, the NATS bus and Hindsight) will still be pulled from their upstream registries. Export THIRD_PARTY_REGISTRY_PREFIX (commonly the same value) to mirror those too — see 'make mirror-images'."
 }
 
 is_non_interactive() {

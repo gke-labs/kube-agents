@@ -590,6 +590,9 @@ type Gateway struct {
 	// consoleIdentity checks the login token a console read ask carries
 	// (#9208); nil refuses every ask.
 	consoleIdentity *identitytoken.Verifier
+	// consoleReplies takes an admitted console turn's reply subject
+	// (SetConsoleReplySink); nil sends console output to .out alone.
+	consoleReplies ConsoleReplySink
 	log             *slog.Logger
 	spawner         spawner // nil until SpawnSessions arms (W4)
 	// usage reads what "/feedback summary" prints (feedback_summary.go);
@@ -1584,7 +1587,7 @@ func (g *Gateway) enqueueInbound(msg InboundMessage) {
 	// Once per fill: a tab publishing in a loop would otherwise get a log
 	// line and a post for every frame it loses.
 	g.log.Warn("console frame dropped", "reason", "queue full", "conversation", msg.Conversation, "messageId", msg.MessageID, "queued", consoleQueueCap)
-	g.post(msg.Conversation, fmt.Sprintf(consoleQueueFullNotice, consoleQueueCap))
+	g.postConsoleRefusal(msg, fmt.Sprintf(consoleQueueFullNotice, consoleQueueCap))
 }
 
 type sessionLockEntry struct {
@@ -1994,10 +1997,12 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 		}
 	}
 	if backend == consoleBackend {
+		hadOwner := rec.Owner != nil
 		if notice, ok := g.consoleOwnerCheck(rec, msg); !ok {
-			g.post(rec.Key, notice)
+			g.postConsoleRefusal(msg, notice)
 			return
 		}
+		g.takeConsoleReply(rec, msg, !hadOwner && rec.Owner != nil)
 	}
 	rec.LastActivity = time.Now().UTC()
 	rec.LastUserMessage = rec.LastActivity
@@ -3883,9 +3888,13 @@ func (g *Gateway) consoleFrame(rec *SessionRecord, taskID string, state lib.Task
 	// A backend that takes no frames (errNoTerminalFrames, the test rig's
 	// default) is told nothing, as MarkChanged is told nothing by one
 	// without a mark; only a frame that failed to go out is logged.
+	// The inbound frame the chain answers: the root's ask, as the gateway
+	// recorded it from the frame it received (startTaskWith).
+	root, _ := rec.TaskRefFor(taskID)
 	if err := poster.PostTerminal(rec.Key, ConsoleTerminal{
 		TaskID: taskID, Addressee: rec.AddresseeFor(taskID), State: state, Text: text,
 		CardsPending: cardsPending && state == lib.StateCompleted,
+		InReplyTo:    root.AskMessageID,
 	}); err != nil && !errors.Is(err, errNoTerminalFrames) {
 		g.log.Error("console terminal frame failed", "conversation", rec.Key, lib.LogKeyTask, taskID, correlationAttr(rec.correlationFor(taskID)), "err", err)
 	}
@@ -4288,12 +4297,15 @@ func isOptionClick(msg InboundMessage) bool {
 // unreportedOptionClick reports whether msg is an option click whose turn
 // would run on a session pod and carry no report: the conversation is on
 // the session-pod route, or the turn this message opens would move it there
-// (opensOnSessionRoute), and the gateway holds no report kept as the clicked
-// message (relayedReport, which reads memory alone for a click). Such a turn
-// would carry the fixed option reply alone, and a session pod has no lookup
-// for the report, so routeTurn refuses the click. On the platform route the
-// click goes on: the executor's own lookup reads the report stored for the
-// thread (a2a/docs/hermes-bridge.md).
+// (opensOnSessionRoute), and the gateway holds no report for the click
+// (relayedReport). A click in a chat thread is looked up by the clicked
+// message, in memory alone. A click through the inject door carries the root
+// of its plant as its replyTo (clickedRoot) and is looked up by that root,
+// in the plant cache alone. A turn with no report would carry the fixed
+// option reply alone, and a session pod has no lookup for the report, so
+// routeTurn refuses the click. On the platform route the click goes on: for
+// a click in a chat thread, the executor's own lookup reads the report
+// stored for the thread (a2a/docs/hermes-bridge.md).
 func (g *Gateway) unreportedOptionClick(rec *SessionRecord, msg InboundMessage) bool {
 	if !isOptionClick(msg) || !g.opensOnSessionRoute(rec) {
 		return false
@@ -4468,8 +4480,9 @@ type taskStart struct {
 	// names no message of its own; an answer with no earlier chain marks
 	// itself.
 	Click, Answer bool
-	// Clicked is InboundMessage's: the message a click was made on, which
-	// names the kept report the click's turn is under (relayedReport).
+	// Clicked is InboundMessage's: the message a click was made on, which in
+	// a chat thread names the kept report the click's turn is under
+	// (relayedReport).
 	Clicked string
 	// ArrivedAt is InboundMessage's: when the adapter received the turn, the
 	// start of the first-ack time; zero where the adapter does not set it.
@@ -5026,7 +5039,7 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	pubCtx := ctx
 	var submitSpan trace.Span
 	if ts.Route != nil {
-		pubCtx, submitSpan = startSubmitSpan(ctx, env, ts.Route.Profile, string(ts.Route.Tier), ts.Route.Kind)
+		pubCtx, submitSpan = startSubmitSpan(ctx, env, ts.Route.Profile, string(ts.Route.Tier), ts.Route.Kind, nil)
 	}
 	originSeq, err := g.client.PublishSeq(pubCtx, submissionSubject(addressee, taskID, ts.Route), env)
 	if submitSpan != nil {
@@ -5581,6 +5594,64 @@ func randHex(n int) string {
 	}
 	return hex.EncodeToString(b)
 }
+
+// ConsoleRefusalPoster posts a refused console frame's notice to .out and to
+// that frame's own reply subject alone (ConsoleAdapter.PostRefusal).
+type ConsoleRefusalPoster interface {
+	PostRefusal(conversation, text, replySubject string) (string, error)
+}
+
+// ConsoleReplySink takes the reply subject an admitted console turn named
+// (ConsoleAdapter.AcceptReply).
+type ConsoleReplySink interface {
+	AcceptReply(conversation, subject string)
+}
+
+// takeConsoleReply hands an admitted console turn's reply subject to the
+// console adapter (#9346): the turn's output also goes where it asked, and a
+// turn that names no reply subject stops the last one's. On an owned
+// conversation only the owner gets here, so no one else can redirect the
+// owner's output. An unowned one is the shared read-tier principal's, whose
+// output any console reader already sees on .out; a reply subject there is a
+// mirror, .out still gets every frame, so it hides nothing, and it is what a
+// turn with no login token (a port-forward) gets its answer on.
+//
+// A turn retried from the session cap's line named its subject when it first
+// arrived, and a turn admitted since may have named a newer one, so a retry
+// leaves it be, unless the retry just made the conversation its own
+// (claimed): then whatever an unowned conversation's later message named is
+// replaced by the owner's, so a subject set before the claim never carries
+// over into the owned conversation.
+//
+// While a conversation's opening turn waits at the session cap and the
+// conversation has no owner yet, a later message doesn't replace the
+// opener's subject either: the opener's queued, given-up and stopped notices
+// go out with no retry to re-take it, and they must reach the opener.
+func (g *Gateway) takeConsoleReply(rec *SessionRecord, msg InboundMessage, claimed bool) {
+	if g.consoleReplies == nil || (msg.capRetry != 0 && !claimed) {
+		return
+	}
+	if msg.capRetry == 0 && rec.Owner == nil && g.parkedAtCap(rec.Key) {
+		return
+	}
+	g.consoleReplies.AcceptReply(rec.Key, msg.ConsoleReplySubject)
+}
+
+// postConsoleRefusal posts the notice for a console frame the gateway
+// refused: to .out and that frame's own reply subject, never the
+// conversation's current one, which another turn named
+// (ConsoleRefusalPoster). Any other backend takes a plain notice.
+func (g *Gateway) postConsoleRefusal(msg InboundMessage, notice string) {
+	if p, ok := g.adapter.(ConsoleRefusalPoster); ok && isConsoleConversation(msg.Conversation) {
+		_, _ = p.PostRefusal(msg.Conversation, notice, msg.ConsoleReplySubject)
+		return
+	}
+	g.post(msg.Conversation, notice)
+}
+
+// SetConsoleReplySink wires the console adapter that mirrors a turn's
+// output to its reply subject. Call it before Run.
+func (g *Gateway) SetConsoleReplySink(s ConsoleReplySink) { g.consoleReplies = s }
 
 // consoleOwnerNotice is what a console turn on someone else's conversation is
 // told. It names no one.

@@ -50,7 +50,7 @@ HERMES_BRIDGE_IMAGE_ARGS := $(foreach v,$(HERMES_BRIDGE_IMAGE_VARS),$(if $($(v))
 KUBE_AGENTS_VERSION ?= dev
 VERSION_ARG := --build-arg KUBE_AGENTS_VERSION=$(KUBE_AGENTS_VERSION)
 
-.PHONY: default help gosec docker-build docker-build-agents docker-build-credential-proxy docker-build-hermes-bridge docker-build-kube-proxy docker-build-k8s-api-proxy docker-build-sandbox docker-smoke-sandbox dev-rebuild-agent mirror-images images-check chart-release-size new-pins prettier-check prettier-write shellcheck lint-python test-python test-python-deps test-bench test-bench-deps bench-case-check recipe-new recipe-check e2e-tests test-e2e-deps validate prompt-check skills-sync skills-continue skills-import skills-refresh skills-generate skills-check skills-status skills-verify-upstream docs-generate docs-check docs-check-generated docs-check-links docs-check-terminology docs-check-audience docs-check-prose docs-check-context-budget docs-check-pr-template docs-check-upgrade-releases docs-check-cron-inventory chart-sync chart-check iac-parity-check cluster-reads-check concurrency-check sqlite-plan-check tfvar-check import-check terraform-test tf-apply tf-destroy fleet-audit-view coverage coverage-merge coverage-check test-integration conformance persona-manifests python-test-durations-refresh python-test-durations-compare
+.PHONY: default help gosec docker-build docker-build-agents docker-build-credential-proxy docker-build-hermes-bridge docker-build-kube-proxy docker-build-k8s-api-proxy docker-build-github-token-minter docker-build-sandbox docker-smoke-sandbox dev-rebuild-agent mirror-images images-check chart-release-size new-pins prettier-check prettier-write shellcheck lint-python test-python test-python-deps test-bench test-bench-deps bench-case-check recipe-new recipe-check e2e-tests test-e2e-deps validate prompt-check skills-sync skills-continue skills-import skills-refresh skills-generate skills-check skills-status skills-verify-upstream docs-generate docs-check docs-check-generated docs-check-links docs-check-terminology docs-check-audience docs-check-prose docs-check-context-budget docs-check-pr-template docs-check-upgrade-releases docs-check-cron-inventory chart-sync chart-check iac-parity-check cluster-reads-check concurrency-check sqlite-plan-check tfvar-check import-check terraform-test tf-apply tf-destroy fleet-audit-view coverage coverage-merge coverage-check test-integration conformance persona-manifests python-test-durations-refresh python-test-durations-compare
 
 # The agent images this repository builds -- one per `--target` stage in
 # deploy/docker/Dockerfile, which is not the same thing as one per directory
@@ -70,7 +70,7 @@ help: ## Display this help.
 	@awk 'BEGIN {FS = ":.*##"; printf "\nUsage:\n  make \033[36m<target>\033[0m\n\n"} /^[a-zA-Z_0-9][a-zA-Z_0-9 -]*:.*##/ { printf "  \033[36m%-28s\033[0m %s\n", $$1, $$2 }' $(MAKEFILE_LIST)
 
 # Docker builds
-docker-build: docker-build-agents docker-build-credential-proxy docker-build-hermes-bridge docker-build-kube-proxy docker-build-k8s-api-proxy docker-build-sandbox ## Build every image this repository ships (the default target).
+docker-build: docker-build-agents docker-build-credential-proxy docker-build-hermes-bridge docker-build-kube-proxy docker-build-k8s-api-proxy docker-build-github-token-minter docker-build-sandbox ## Build every image this repository ships (the default target).
 docker-build-agents: $(foreach agent,$(AGENTS),docker-build-$(agent)) ## Build the agent images (see the AGENTS variable).
 
 .PHONY: $(foreach agent,$(AGENTS),docker-build-$(agent))
@@ -100,6 +100,13 @@ docker-build-kube-proxy: ## Build the kube-proxy image.
 # declares the same base-image args as the kube-proxy one, so it takes that list.
 docker-build-k8s-api-proxy: ## Build the k8s-api-proxy image (the stock proxy, which no install runs).
 	docker build --platform linux/amd64 $(KUBE_PROXY_IMAGE_ARGS) $(VERSION_ARG) -t $(REPO)/k8s-api-proxy:latest -f deploy/k8s-api-proxy/Dockerfile .
+
+# minty (abcxyz/github-token-minter) compiled from source with the modules of
+# deploy/github-token-minter/go.mod. Its Dockerfile declares the same
+# base-image args as the kube-proxy one, so it takes that list, and no
+# KUBE_AGENTS_VERSION: the binary reports upstream's version.
+docker-build-github-token-minter: ## Build the GitHub token minter image (minty, compiled from source).
+	docker build --platform linux/amd64 $(KUBE_PROXY_IMAGE_ARGS) -t $(REPO)/github-token-minter:latest -f deploy/github-token-minter/Dockerfile .
 
 # Context is the repository root, not deploy/sandbox: the image ships the same
 # credential-proxy client and PATH script the agent image does, and copying
@@ -550,19 +557,20 @@ e2e-tests: ## Run the live E2E promotion test suite against the target GKE clust
 # when a person starts it, and opens an issue that names the file's artifact on `refresh=true`.
 # PYTHON_TEST_CI_JOBS is what PYTHON_TEST_JOBS comes to in a shard job:
 # python-tests.yml does not set it, so it is `nproc` on the job's runner, which
-# has four cores. The value here is for a person's machine;
-# python-test-durations-refresh.yml overrides it with the `nproc` of its own
-# runner, and hands that number to its issue job. Two tests hold the
-# rest: tests/test_open_python_test_durations_issue.py that runner to the shard
-# job's, and tests/test_python_test_durations_refresh.py this default to that
-# runner's cores and python-tests.yml to not setting the variable. The
+# is eight on the self-hosted pool (four on the GitHub-hosted runner a fork
+# gives them). The value here is for a person's machine;
+# python-test-durations-refresh.yml, whose job runs on a GitHub-hosted runner,
+# names the same number itself and hands it to its issue job. Two tests hold
+# the rest: tests/test_open_python_test_durations_issue.py that number to this
+# default, and tests/test_python_test_durations_refresh.py this default to
+# the shard job's cores and python-tests.yml to not setting the variable. The
 # prediction is of the sweep alone, and close only in-sample: with four workers it was within 3 s under and 29 s over each
 # shard job's sweep when the job was predicted from its own log's times; from
 # the recorded medians of several runs a job can sit tens of seconds off, and
 # the job's step also joins and reports the coverage, which the prediction
 # does not count (`shard_wall_seconds` in the script has the figures).
 PYTHON_TEST_CI_SHARDS ?= 5
-PYTHON_TEST_CI_JOBS ?= 4
+PYTHON_TEST_CI_JOBS ?= 8
 PYTHON_TEST_DURATIONS_RUNS ?= 5
 PYTHON_TEST_DURATIONS_REF ?= HEAD
 PYTHON_TEST_DURATIONS_REFRESH_SCRIPT := $(PYTHON_TEST_MAKEFILE_DIR)scripts/python_test_durations_refresh.py
@@ -592,7 +600,7 @@ test-e2e-deps: ## Install dependencies required to run the E2E test suite.
 GOSEC_PIN_MODULE := k8s-operator
 GOSEC_BIN := $(CURDIR)/$(GOSEC_PIN_MODULE)/bin/gosec
 GOSEC_OPERATOR_EXCLUDE := G703,G706
-GOSEC_UNEXCLUDED_MODULES := a2a hack/ghes-proxy hack/chart-release-size k8s-api-proxy kube-proxy
+GOSEC_UNEXCLUDED_MODULES := a2a hack/ghes-proxy hack/chart-release-size k8s-api-proxy kube-proxy mocks/fleet
 
 gosec: ## Run gosec from k8s-operator/go.mod's pin over every Go module, the scan CI runs on each.
 	@echo "==> build gosec"; cd "$(GOSEC_PIN_MODULE)" && go build -o "$(GOSEC_BIN)" github.com/securego/gosec/v2/cmd/gosec
@@ -627,6 +635,8 @@ verify: ## Run everything a PR must pass offline: go build, go vet, go test, pyt
 	@echo "==> go test (ghes-proxy)"; cd hack/ghes-proxy && go test ./...
 	@echo "==> go vet (chart-release-size)";  cd hack/chart-release-size && go vet ./...
 	@echo "==> go test (chart-release-size)"; cd hack/chart-release-size && go test ./...
+	@echo "==> go vet (mock-fleet)";  cd mocks/fleet && go vet ./...
+	@echo "==> go test (mock-fleet)"; cd mocks/fleet && go test ./...
 	@echo "==> python (k8s-operator)"; $(MAKE) --no-print-directory -C k8s-operator test-python
 	@echo "==> python (everything else)"; $(MAKE) --no-print-directory test-python
 	@echo "==> conformance"; $(MAKE) --no-print-directory conformance
@@ -702,9 +712,8 @@ test-python: ## Run every Python unit-test file in PYTHON_TEST_FILES, the operat
 # which is what lets one run serve as both the verdict and the meter. CI's
 # shard jobs set it, and the required job sets it again on coverage-merge over
 # the shards' joined lists, so the verdict and the number come from one execution
-# rather than a measured run beside an unmeasured one on the same interpreter;
-# the one other run of the sweep in CI is on the agent image's Python, which is
-# a different question, not a second meter. The default stays 0 because
+# rather than a measured run beside an unmeasured one on the same interpreter.
+# The default stays 0 because
 # a local run against a tree with known-red files should still print a
 # total. The failing list travels through a file because each recipe line is its
 # own shell: the sweep leaves `$$failed` set in the shell that called it, and
@@ -1093,7 +1102,7 @@ docs-check-pr-template: ## Fail when a section of .github/PULL_REQUEST_TEMPLATE.
 chart-sync: ## Sync the chart's CRD, RBAC-rule and admission-policy copies from k8s-operator/config, write config/profiles/role.yaml (the Role document's copy for the profile namespace), and regenerate files/footprint.yaml from the operator goldens (today and next mode); the webhook template is hand-maintained and only checked.
 	@./hack/sync-chart-manifests.sh
 
-chart-check: ## Verify the chart's CRD/RBAC/admission-policy copies and config/profiles/role.yaml match k8s-operator/config, its hand-written webhook template matches config/webhook, files/footprint.yaml matches the operator goldens, and rendered manifests contain no duplicate YAML keys (CI runs this; needs helm and PyYAML).
+chart-check: ## Verify the chart's CRD/RBAC/admission-policy copies and config/profiles/role.yaml match k8s-operator/config, its hand-written webhook template matches config/webhook, files/footprint.yaml matches the operator goldens, rendered manifests contain no duplicate YAML keys, and the default render matches tests/testdata/chart_default_render_digests.txt (CI runs this; needs helm and PyYAML).
 	@./hack/sync-chart-manifests.sh --check
 	@python3 -m unittest discover -s tests -p 'test_chart_no_duplicate_keys.py' -v
 

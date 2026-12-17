@@ -60,6 +60,22 @@ QUOTA_WINDOW_SECONDS = 3600.0
 # one where it has several.
 QUOTA_RESOURCE_CORE = "core"
 
+# The refusal of an adapter when the forge answers for a repository with
+# another name than the one that the install has (`RepositoryNameDiffers`).
+# The status and the code are those of the redirect refusal of the HTTP
+# transport; the text is for this case.
+REPOSITORY_NAME_DIFFERS_STATUS = 502
+REPOSITORY_NAME_DIFFERS_CODE = "FORGE_REDIRECTED"
+REPOSITORY_NAME_DIFFERS_TEXT = (
+    "The forge does not answer for the repository that this install names: its "
+    "answer has another name, as for a repository that was renamed or moved. "
+    "Nothing you can do from here will fix it. An administrator corrects the "
+    "repository of this install; report it and stop rather than retrying."
+)
+# The code of `ProposalStateUnread`: an adapter cannot read a state of a
+# proposal that the proposal rule of an unattended write asks for.
+PROPOSAL_STATE_UNREAD_CODE = "PROPOSAL_STATE_UNREAD"
+
 # The batch listing (`batch-list`): one question asked of several repositories
 # in one request. A request asks one shape.
 BATCH_ISSUES_UPDATED = "issues-updated"
@@ -94,6 +110,18 @@ BATCH_ROWS_MAX = 20
 BATCH_SINCE_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 BATCH_VERB = "batch-list"
 
+# The states a commit status has to the broker, whatever the forge calls them.
+STATUS_SUCCESS = "success"
+STATUS_PENDING = "pending"
+STATUS_FAILURE = "failure"
+# How many status rows a `commit_status_get` bounded by this looks through for
+# its context; a forge may keep its own bound instead. Past the
+# bound the read is refused, not answered "none": a status left unread may be
+# the green one.
+MAX_STATUS_ROWS = 1000
+STATUS_UNREAD_CODE = "FORGE_CALL_FAILED"
+STATUS_UNREAD_HTTP = 502
+
 # Re-exported so a forge package can refuse a request without importing outside
 # the shared contract. `WorkspaceError` is the broker's "the caller sent
 # something wrong" with an HTTP status attached; a forge raises it for anything
@@ -125,6 +153,7 @@ __all__ = [
     "ForgeUnsupported",
     "IdentityUnknown",
     "LabelsUnsupported",
+    "ProposalStateUnread",
     "QuotaReading",
     "StubForge",
     "WorkspaceError",
@@ -285,6 +314,22 @@ class LabelsUnsupported(ForgeUnsupported):
         )
 
 
+class RepositoryNameDiffers(WorkspaceError):
+    """The forge answers for a repository with another name than the one that the install has.
+
+    Raised by an adapter that reads the repository before it lists the
+    proposals of a branch. A class of its own, so that a caller that logs a
+    failed forge call can pass this one refusal on.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(
+            REPOSITORY_NAME_DIFFERS_TEXT,
+            status=REPOSITORY_NAME_DIFFERS_STATUS,
+            code=REPOSITORY_NAME_DIFFERS_CODE,
+        )
+
+
 class IdentityUnknown(WorkspaceError):
     """The forge must name the account its credential acts as, and cannot.
 
@@ -305,6 +350,26 @@ class IdentityUnknown(WorkspaceError):
             "token that can read its own account.",
             status=502,
             code="FORGE_IDENTITY_UNKNOWN",
+        )
+
+
+class ProposalStateUnread(WorkspaceError):
+    """A forge adapter cannot read a state of a proposal that an unattended write depends on.
+
+    Raised by `Forge.branch_proposals` and `Forge.proposal_armed_states`: by
+    the base class for a forge that builds neither, and by an adapter for an
+    answer that it cannot read. Not `ForgeUnsupported`: the broker reads that
+    as "this forge has nowhere to ask" and then compares nothing, and a state
+    that is not read refuses the write. Its own code, apart from a forge call
+    that failed, which keeps the forge's own status. The broker's rule answers
+    it to the caller as its own refusal, `vcs_broker.ProposalStateRefused`.
+    """
+
+    def __init__(self, forge: str, what: str) -> None:
+        super().__init__(
+            f"{forge} cannot read {what}, so a write that depends on it is refused.",
+            status=403,
+            code=PROPOSAL_STATE_UNREAD_CODE,
         )
 
 
@@ -373,6 +438,56 @@ def _batch_since(value: Any) -> str:
     if moment.tzinfo is None:
         raise WorkspaceError("since must be a time with its UTC offset, such as 2026-01-31T12:00:00Z")
     return moment.astimezone(timezone.utc).strftime(BATCH_SINCE_FORMAT)
+
+
+def commit_status_answer(
+    revision: str, context: str, native_state: Any, states: Mapping[str, str], description: Any
+) -> dict[str, Any]:
+    """A `commit_status_get` answer for the forge's own `native_state`.
+
+    `states` maps the forge's names onto the broker's three. A name it does
+    not hold reads as `failure`: only a state known to be green is green.
+    """
+    return {
+        "status": {
+            "revision": revision,
+            "state": states.get(str(native_state or ""), STATUS_FAILURE),
+            "context": context,
+            "description": str(description or ""),
+        }
+    }
+
+
+def commit_status_unread(forge: str, revision: str) -> WorkspaceError:
+    """The refusal when a commit carries more statuses than one read looks through."""
+    return WorkspaceError(
+        f"{forge}: {revision} carries more commit statuses than one read looks through",
+        status=STATUS_UNREAD_HTTP,
+        code=STATUS_UNREAD_CODE,
+    )
+
+
+def combined_status_rows(forge: str, revision: str, answer: Any) -> list[Any]:
+    """The `statuses` list of one page of a combined status, as the forge sent it.
+
+    The caller tells a full page from the last one by the length of this list,
+    before it drops any row: a count taken after would end the read early and
+    answer "none" for a status on a later page. No answer, or one that names no
+    statuses, is an empty list. An answer that is no object, or whose statuses
+    are no list, was not read, and is refused like a read past its bound.
+    """
+    if answer is None:
+        return []
+    rows = answer.get("statuses") if isinstance(answer, dict) else answer
+    if rows is None:
+        return []
+    if not isinstance(answer, dict) or not isinstance(rows, list):
+        raise WorkspaceError(
+            f"{forge}: the commit statuses of {revision} did not come back as a list",
+            status=STATUS_UNREAD_HTTP,
+            code=STATUS_UNREAD_CODE,
+        )
+    return rows
 
 
 def empty_repository(error: WorkspaceError) -> bool:
@@ -512,14 +627,18 @@ class Forge:
     # find their own items by branch prefix and body marker. Off by default,
     # so a new forge that forgets it refuses a label instead of dropping one.
     labels = False
-    # Whether the broker can record SHA-bound commit statuses on this forge.
-    # Broker-internal only: no caller route exposes commit-status writes.
+    # Whether the broker can record and read back SHA-bound commit statuses on
+    # this forge. Broker-internal only: no caller route exposes commit-status
+    # writes or reads.
     commit_statuses = False
     # Whether text anyone writes on this forge -- a comment, a description --
     # can set a label there (a `/label` quick action), whatever the broker
     # does to the text it posts itself. Where it
     # can, no label is the broker's alone, so the broker applies none it
     # reserves (`vcs_broker.VcsBroker.proposal_practice_label`).
+    # `credential_proxy.unattended_write_forge_refusal` reads this attribute
+    # of the adapter class of a forge; it does not read a value that one
+    # object sets.
     text_sets_labels = False
     # The commands this forge runs from a line of a proposal's description or
     # of a comment on it, under the credential that posted the text, that can
@@ -548,7 +667,8 @@ class Forge:
     # The paths at which this kind of forge reads a CODEOWNERS file, by the
     # forge's own documentation. Empty for a kind that the broker has no
     # paths for, which `vcs_broker.unattended_write_codeowners_refusal`
-    # refuses.
+    # refuses. That rule reads this attribute of the class; it does not
+    # read a value that one object sets.
     codeowners_paths: tuple[str, ...] = ()
 
     def __init__(self) -> None:
@@ -905,9 +1025,61 @@ class Forge:
         """Record a broker-owned commit status on `payload["revision"]`."""
         return self._unsupported("commit-status-set")
 
+    def commit_status_get(self, api: Callable, repo: str, payload: dict) -> dict[str, Any]:
+        """The newest status of `payload["context"]` on `payload["revision"]`.
+
+        `{"status": {revision, state, context, description}}` with the state
+        as `commit_status_set` takes it, or `{"status": None}` when the commit
+        carries none of that context. Raises when the read is incomplete.
+        """
+        return self._unsupported("commit-status-get")
+
     def branch_protection(self, api: Callable, repo: str, payload: dict) -> dict[str, Any]:
         """Read branch protection, rulesets, and repository auto-merge setting for `payload["branch"]`."""
         return self._unsupported("branch-protection")
+
+    # -- the reads of the proposal rule of an unattended write -------------------
+    #
+    # Not verbs, and no reading of the sweep: no route serves them and no
+    # forge lists them in `verbs`. The broker's rule for an unattended
+    # `publish` or `proposal-update` asks them
+    # (docs/designs/unattended-write-permit.md, row 8). Each one raises
+    # `ProposalStateUnread` for a thing that it cannot read and never answers a
+    # default: an answer of the forge that has another form than the expected
+    # one is "not read". A forge that builds neither inherits the refusal, and
+    # so does a stub. An adapter that reads the repository before the list of
+    # a branch keeps the errors of that read: `RepositoryNameDiffers`, and the
+    # error of a forge call that did not answer.
+
+    def branch_proposals(self, api: Callable, repo: str, payload: dict) -> dict[str, Any]:
+        """The proposals of `repo` whose head is `payload["branch"]`.
+
+        `proposals`: each open one, and each closed one that is not merged, as
+        `number` and `state` ("open" or "closed"). An empty list says that the
+        branch has none. It raises for an answer that is no list, for a row
+        whose head or whose merged state is not read, and for a list that is
+        full or cut. An adapter that reads the repository before the list
+        raises `RepositoryNameDiffers` when the forge answers for another
+        name.
+        """
+        raise ProposalStateUnread(self.name, "the proposals of a branch")
+
+    def proposal_armed_states(self, api: Callable, repo: str, payload: dict) -> dict[str, Any]:
+        """Four states of proposal `payload["number"]`, each read from the forge.
+
+        The answer has all four keys. `labels`: the names of its labels, as a
+        list. `approvingReview`: a review of the full list is submitted,
+        approves and is not dismissed; an approval of an older head counts.
+        `autoMerge`: the forge's own auto-merge. `mergeQueue`: the forge's
+        merge queue. Each of the three is exactly True or False.
+
+        It raises for each of the four that it cannot read. A part of an
+        answer is no answer: a list of reviews that is cut raises, and so do
+        labels that are absent or that are no list of names. A state whose
+        read the adapter does not build raises too, also when its forge has no
+        such feature: no state is a constant.
+        """
+        raise ProposalStateUnread(self.name, "the states of a proposal")
 
 
 class StubForge(Forge):
@@ -981,6 +1153,6 @@ class StubForge(Forge):
     proposal_create = proposal_list = proposal_view = proposal_comment = _refuse
     proposal_update = proposal_close = proposal_commits = proposal_acknowledge = _refuse
     issue_create = issue_list = issue_view = issue_comment = _refuse
-    issue_update = issue_close = label_ensure = commit_status_set = _refuse
+    issue_update = issue_close = label_ensure = commit_status_set = commit_status_get = _refuse
     proposal_list_by_author = proposal_tally = proposal_reviews = proposal_closer = _refuse
     batch_rows = batch_list = _refuse
