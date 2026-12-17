@@ -696,7 +696,7 @@ agent Deployment and shell sandbox StatefulSet the operator resolves at reconcil
 time; the fluent-bit logging sidecar follows `third_party_image_registry`); the
 [chart README](../../../charts/kube-agents/README.md) explains how.
 Add `third_party_image_registry` to mirror third-party images (cert-manager,
-LiteLLM, fluent-bit, the NATS bus, the GitHub token minter, Hindsight); empty leaves them on
+LiteLLM, fluent-bit, the NATS bus, Hindsight); empty leaves them on
 their upstream registries.
 
 `IMAGE_TAG` is not optional here. The first-party images take whatever tag
@@ -1252,6 +1252,10 @@ leaves the ingress running, still exporting and still billing.
   page describes (`docs/site/src/content/docs/install/slack-app.md`), pass the
   tokens as `slack_bot_token` / `slack_app_token`, and set
   `slack_allowed_users` to Slack member IDs (`U0123ABCD`), not emails.
+
+### Changes the evaluation pool needs (`pool-reconcile-targets.json`)
+
+The maintainers' evaluation pool projects are installed from this directory once and never re-applied whole. `pool-reconcile-targets.json` lists the resource and module addresses `hack/pool_install_reconcile.py` applies to them afterwards, each with its reason and the change that added it. A change here that the pool needs adds its addresses to that file in the same pull request, and entries stay. A Helm release, a Kubernetes resource, the cluster and its node pools cannot be listed. `pool-reconcile-allow.json` lists the addresses that job may update in place: the cluster's ordering gate (`terraform_data.create_after`), and what a later change adds. [`docs/ci-pool-projects.md`](../../../docs/ci-pool-projects.md#64-the-pool-install-reconcile) has the rest. An install outside the pool reads neither file.
 
 ## Standalone use outside this repository
 

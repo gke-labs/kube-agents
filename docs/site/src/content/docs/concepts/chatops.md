@@ -650,6 +650,15 @@ The tab is drawn when you open it and drawn again, for about ten minutes after t
 
 Only a member on the [allowed users](#allowed-users-1) list sees the dashboard; anyone else who opens the tab sees one line saying the fleet is shown only to the people the install lets ask it. With the list left empty, that is every member of the app's own workspace, checked with `users.info`; if that check fails, the tab is left blank rather than refused. A Slack Connect guest the list names as `T…:U…` sees it too, checked the same way. The app needs the Home tab turned on and the `app_home_opened` event in its manifest ([Slack app setup](/kube-agents/install/slack-app/)). Under the dashboard, the Home channel panel names where alerts and reports post and lets an allowed member pick another channel ([Home channel](#home-channel-1)).
 
+#### The Autonomy dial (preview)
+
+:::caution[Preview]
+This feature is off unless you turn it on, and it can change or be removed in any release. See
+[Preview features](/kube-agents/reference/preview-features/).
+:::
+
+Earned Autonomy (the Autonomy dial and auto-merge) is off by default, and nothing is marked for an unattended merge until you opt in for the install and for each repository. Human-reviewed pull requests stay the default and are not affected.
+
 With `KUBEAGENTS_DIAL=on` (off by default), the **Autonomy dial** panel sits above the Home channel panel. It shows what the agent may change on its own: Explain (finds and explains, changes nothing), Propose fixes (opens a pull request, your team merges) or Auto-merge proven fixes (your pipeline merges proven fixes).
 
 Under the level, each kind of fix shows one repository's clean merges toward the auto-merge offer, for example `org/infra · 3 of 5 clean merges · off`, with a picker when the kind has fixes in more than one repository. The state is `off`, `Pending: rules PR #N` while the pull request that changes it is open, or `auto-merges`. A note under the row says why the last change did nothing, when it did nothing, or that the kind is stepping down (below).
@@ -658,7 +667,7 @@ When an auto-merged fix is still broken, the post-merge check opens a pull reque
 
 A member listed in `KUBEAGENTS_DIAL_ADMINS` also gets the level's radio buttons and a **Request auto-merge** or **Stop** button for the repository shown. Everyone else sees the same lines read-only. The agent checks the presser on every change, and its one-line answer appears under the panel for the person who pressed. While a step-down's pull request is open, **Stop** answers that it is already stopping and opens nothing, and **Request auto-merge** is refused until that pull request is merged or closed.
 
-Risk-tier rules (`max_risk` in `.kube-agents/automation.yaml`) apply only to `dev` and `test` environments and obey the dial's top-level Auto-merge ceiling. They do not yet appear as per-kind clean-merge rows on the panel. For changes under `clusters/<cluster>/`, `KUBEAGENTS_POST_MERGE_CHECK` verifies merged risk-classified pull requests (`verified_healthy`) and opens a `reason:` step-down pull request if an auto-merged change is still broken.
+Risk-tier rules (`max_risk` in `.kube-agents/automation.yaml`) apply only to dev and test environments (not `staging` or `prod`) and obey the dial's top-level Auto-merge ceiling. They do not yet appear as per-kind clean-merge rows on the panel. For changes under `clusters/<cluster>/`, `KUBEAGENTS_POST_MERGE_CHECK` verifies merged risk-classified pull requests (`verified_healthy`) and opens a `reason:` step-down pull request if an auto-merged change is still broken.
 
 ### People seen
 
@@ -741,7 +750,7 @@ Where the gateway serves Teams, the home channel is `spec.integration.teams.home
 
 The A2A chat gateway consumes that queue instead of the Hermes adapter unless `spec.integration.teams.backend` is `hermes`: the broker admits the gateway pod as a caller, and the Hermes Teams platform is not rendered. A PlatformAgent that names no backend gets `gateway`. `A2A_TEAMS_BACKEND=false` on the operator, through the chart's `operator.extraEnv`, keeps every such agent on the Hermes adapter.
 
-What this means for an evaluator: enabling `spec.integration.teams` alone gives you the outbound half. Alerts and scheduled reports post to the Teams home channel, as Adaptive Cards by default. A message typed in Teams reaches the agent only with the inbound receiver on (`spec.integration.teams.inbound.enabled`, with `tenantId`). The operator then runs a pod that accepts the requests Microsoft delivers for the bot, verifies Microsoft's signature on each one, and hands the message to the install. You expose its Service with your own Ingress and TLS certificate and register that address as the bot's messaging endpoint; [Microsoft Teams app setup](/kube-agents/install/teams-app/) walks through it, and through a preview that needs no public address.
+What this means for an evaluator: enabling `spec.integration.teams` alone gives you the outbound half. Alerts and scheduled reports post to the Teams home channel, as Adaptive Cards by default. A message typed in Teams reaches the agent only with the inbound receiver on (`spec.integration.teams.inbound.enabled`, with `tenantId`). The operator then runs a pod that accepts the requests Microsoft delivers for the bot, verifies Microsoft's signature on each one, and hands the message to the install. You expose its Service with your own Ingress and TLS certificate and register that address as the bot's messaging endpoint; [Microsoft Teams app setup](/kube-agents/install/teams-app/) walks through it, and through a [preview](/kube-agents/reference/preview-features/) that needs no public address.
 
 ## Proactive alerts (both channels)
 
@@ -918,7 +927,7 @@ A human still reviews and merges the pull request, and nothing is written to the
 
 If the watcher cannot read a pod's owner, StatefulSet, DaemonSet, Job and CronJob pods, and bare pods, each get a branch of their own, because the pod name alone cannot prove they belong to one workload. Each CronJob run is a separate Job, so it gets its own branch. With the fold on, a workload's repeat events inside the window start no triage, so they file no pull-request card either. The second card's result, the pull request URL, is posted in the same thread as the report.
 
-The setting has limits. Drift and controller-stall reports are not covered; they still wait for a reply. On Slack with `KAGE_SLACK_UX` on, the report's button for the recommended or single fix is left off when the report says that fix's pull request `is being opened automatically`; buttons for the other options stay. A typed `apply Option B` still works and opens its own pull request. Changing the value rolls the agent pod. The agent ignores the variable in its own `.env` file, so only the install can turn it on. It is an environment variable for now and can move to a `PlatformAgent` field once it has proven itself.
+The setting has limits. Drift and controller-stall reports are not covered; they still wait for a reply. On Slack with `KAGE_SLACK_UX` on, the report's button for the recommended or single fix is left off when the report says that fix's pull request `is being opened automatically`; buttons for the other options stay. A typed `apply Option B` still works and opens its own pull request. Changing the value rolls the agent pod. The agent ignores the variable in its own `.env` file, and the operator drops it and the limit below from an `AgentPlugin`'s `spec.env`, so only `spec.deployment.env` can turn it on. It is an environment variable for now and can move to a `PlatformAgent` field once it has proven itself.
 
 ### Limiting the open triage pull requests
 
@@ -930,9 +939,17 @@ platformAgent:
     incidentMaxOpenPullRequests: 5
 ```
 
-A triage whose pull request would pass the limit still runs, but its report asks for a reply, as without the setting, and a note in the alert's thread says that the limit held its pull request back. An incident whose branch already has a pull request is not held: its card revises that pull request. If the open pull requests cannot be counted, because the forge fails or does not answer in time, the triage is held the same way, with a note that says so. As with the switch, the agent ignores the variable in its own `.env` file.
+A triage whose pull request would pass the limit still runs, but its report asks for a reply, as without the setting, and a note in the alert's thread says that the limit held its pull request back. An incident whose branch already has a pull request is not held: its card revises that pull request. As with the switch, the agent ignores the variable in its own `.env` file.
 
-The limit counts triage pull requests only: the open pull requests whose branch starts with `platform-agent/incident-`, plus each triage routed to open one whose pull request does not exist yet. The count goes by that branch prefix alone, so a pull request opened by a reply counts only when its branch takes the prefix. A routed triage stops counting when its pull request opens (it then counts as open), when its pull-request card is `done` or `archived`, or after 24 hours. A card that is `blocked`, or waits behind a blocked triage card, keeps counting until then, because it can still open its pull request.
+If the open pull requests cannot be counted, the triage is held the same way, with a note that says so. The count reads the credential broker's kept listing of the install's open pull requests and makes no forge call of its own. The broker keeps that listing when `INCIDENT_TRIAGE_OPEN_PULL_REQUEST` is on and a limit is set, and refreshes it every 10 minutes.
+
+The pull requests cannot be counted when the broker does not answer in time or when that listing is switched off. They also cannot be counted when the broker's listing of a repository is more than a day old, or when it has no listing for a repository and does not count it from what it last saw. `CREDENTIAL_PROXY_VCS_PROPOSAL_LISTING` set to `off` in `platformAgent.deployment.env` switches the listing off; with it off and a limit set, every triage's pull request is held.
+
+The broker counts a repository from what it last saw when the forge refuses to show it, or when its refreshes keep failing and it has no listing under a day old. It does so for up to a bounded share of the repositories. It counts the pull requests it last listed there and each one the agent opens there afterwards, so the count can be too high by one merged or closed meanwhile. A broker restart loses what it last saw: such a repository then counts as empty until it can be listed again. When a repository has been in that state for a day, the agent posts a notice in chat that asks an admin to correct it.
+
+The limit counts triage pull requests only: the open pull requests whose branch starts with `platform-agent/incident-`, plus each triage routed to open one whose pull request does not exist yet. The count covers the install's own pull requests with that branch prefix: one a person opened from such a branch does not count, and one opened by a reply counts only when its branch takes the prefix.
+
+A routed triage stops counting when its pull request opens (it then counts as open) or when its pull-request card is `done` or `archived`. After 24 hours it also stops, once the broker has read every repository again since the triage was routed. A repository whose refreshes are failing does not hold that up. A card that is `blocked`, or waits behind a blocked triage card, keeps counting until then, because it can still open its pull request.
 
 ## First-run onboarding
 

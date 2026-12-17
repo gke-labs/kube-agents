@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/gke-labs/kube-agents/a2a/capability"
 	"github.com/gke-labs/kube-agents/a2a/lib"
@@ -84,6 +85,16 @@ func startOncallTask(t *testing.T, r *rig, conv string) string {
 	return rec.ActiveTask.TaskID
 }
 
+// steerAuthorsAfterTurn is taskID's SteerAuthors on the record a steer's turn
+// after since wrote (waitForTurnWritten), for a check that a refused steer
+// recorded no author: the turn logs its refusal before it writes (#9988).
+func steerAuthorsAfterTurn(t *testing.T, r *rig, conv, taskID string, since time.Time) []TaskRequester {
+	t.Helper()
+	rec := waitForTurnWritten(t, r, conv, since, "the steer's turn on the record")
+	ref, _ := rec.TaskRefFor(taskID)
+	return ref.SteerAuthors
+}
+
 func steerAuthors(t *testing.T, r *rig, conv, taskID string) []TaskRequester {
 	t.Helper()
 	rec, _ := r.g.reg.Get(context.Background(), conv)
@@ -98,10 +109,11 @@ func TestALowerTierSteerIsRefused(t *testing.T) {
 	conv := "discord:1/steer"
 	taskID := startOncallTask(t, r, conv)
 
+	since := lastUserMessage(t, r, conv)
 	steerAs(r, conv, "st-1", "1002", "and the other cluster too")
 	waitFor(t, "the notice", postedContaining(r, fmt.Sprintf(noticeSteerTierDiffers, "oncall", "read")))
 	waitFor(t, "the audit line", loggedContaining(r, "steer refused", "rule="+ruleSteerTier, taskID))
-	if got := steerAuthors(t, r, conv, taskID); len(got) != 0 {
+	if got := steerAuthorsAfterTurn(t, r, conv, taskID, since); len(got) != 0 {
 		t.Fatalf("a refused steer recorded its author: %+v", got)
 	}
 }

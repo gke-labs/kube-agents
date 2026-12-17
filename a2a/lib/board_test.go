@@ -9,6 +9,7 @@ import (
 // bytes it did before the field existed, so an older gateway or sender sees
 // no change, and a placeholder row round-trips with the flag.
 func TestBoardClusterUnlistedKeepsTodaysBytes(t *testing.T) {
+	t.Parallel()
 	got, err := json.Marshal(BoardCluster{Name: "web"})
 	if err != nil {
 		t.Fatal(err)

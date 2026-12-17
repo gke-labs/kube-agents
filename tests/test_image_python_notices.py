@@ -51,6 +51,13 @@ SANDBOX = "deploy/sandbox/Dockerfile"
 AGENT = "deploy/docker/Dockerfile"
 #: How a stage of deploy/docker/Dockerfile reaches the script: a mount, which leaves no file in a layer.
 MOUNT = "--mount=type=bind,source=hack/licenses,target=/mnt "
+EXCEPTIONS = REPO_ROOT / "hack" / "licenses" / "python-notice-exceptions.txt"
+#: Packages of python-notice-exceptions.txt that agent-base installs (outside hermes-upstream), so agent-base pins them to the list's version.
+AGENT_BASE_EXCEPTIONS = ("primp",)
+AGENT_BASE_UV_INSTALL = "/usr/local/bin/uv pip install "
+SHOW_SETTINGS_FLAG = "--show-settings"
+COMMENT_PREFIX = "#"
+EXCEPTION_SEPARATOR = "=="
 
 
 def instructions(text: str, stage: str | None = None) -> list[str]:
@@ -106,6 +113,36 @@ def faults(stage_instructions: list[str], uninstall: str | None, script_path: st
     if script_path is not None and not re.search(REMOVES.format(path=re.escape(script_path)), run[save_at:]):
         found.append(f"the RUN does not remove {script_path} after the save")
     return found
+
+
+def agent_base_exception_pins(exceptions_text: str) -> dict[str, str]:
+    """Expected `<package>==<version>` pins from python-notice-exceptions.txt for AGENT_BASE_EXCEPTIONS."""
+    expected: dict[str, str] = {}
+    for raw in exceptions_text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith(COMMENT_PREFIX):
+            continue
+        label = line.split()[0]
+        package, _, version = label.partition(EXCEPTION_SEPARATOR)
+        if package in AGENT_BASE_EXCEPTIONS and version:
+            expected[package] = f"{package}{EXCEPTION_SEPARATOR}{version}"
+    return expected
+
+
+def agent_base_exception_faults(stage_instructions: list[str], exceptions_text: str) -> list[str]:
+    """Faults when a package of AGENT_BASE_EXCEPTIONS is not pinned in agent-base to its python-notice-exceptions.txt version."""
+    expected = agent_base_exception_pins(exceptions_text)
+    missing_from_list = [package for package in AGENT_BASE_EXCEPTIONS if package not in expected]
+    if missing_from_list:
+        return [f"AGENT_BASE_EXCEPTIONS names a package absent from python-notice-exceptions.txt: {missing_from_list}"]
+    installed_words: set[str] = set()
+    for instruction in stage_instructions:
+        for segment in instruction.split(AGENT_BASE_UV_INSTALL)[1:]:
+            command = segment.split(THEN, 1)[0]
+            if SHOW_SETTINGS_FLAG in command.split():
+                continue
+            installed_words.update(command.split())
+    return [f"agent-base does not pin {pin} to match python-notice-exceptions.txt" for pin in expected.values() if pin not in installed_words]
 
 
 class ImagePythonNoticesTest(unittest.TestCase):
@@ -184,7 +221,12 @@ class ImagePythonNoticesTest(unittest.TestCase):
         check = lambda changed: faults(instructions(changed), "pip uninstall -y pip", None)  # noqa: E731
         self.assertEqual(check(text), [])
         run = next(line for line in instructions(text) if SAVE.search(line))
-        self.assertTrue(run.startswith("RUN --mount=type=bind,source=hack/licenses,target=/mnt pip install "), "the script is not mounted on /mnt")
+        self.assertTrue(
+            run.startswith(
+                "RUN --mount=type=bind,source=hack/licenses,target=/mnt --mount=type=bind,source=deploy/sandbox/python,target=/srv pip install "
+            ),
+            "the script is not mounted on /mnt",
+        )
         self.assertFalse([line for line in instructions(text) if line.startswith(("COPY", "ADD")) and "python_notices.py" in line], "a COPY puts the script in a layer")
         save_line = "    python3 -B /mnt/python_notices.py save /usr/share/licenses/python-packages\n"
         uninstall_line = "    pip uninstall -y pip && \\\n"
@@ -254,6 +296,24 @@ class ImagePythonNoticesTest(unittest.TestCase):
             "the platform stage installs a package after agent-base saved the notices",
         )
         self.assertTrue([line for line in instructions(text.replace(platform, platform + "RUN uv pip install more\n"), "platform") if changes_packages(line)])
+        exceptions_text = EXCEPTIONS.read_text()
+        self.assertEqual(agent_base_exception_faults(instructions(text, "agent-base"), exceptions_text), [])
+        pins = agent_base_exception_pins(exceptions_text)
+        for package in AGENT_BASE_EXCEPTIONS:
+            pin = pins[package]
+            with self.subTest(pin):
+                pin_line = f"    {pin} \\\n"
+                self.assertIn(pin_line, text)
+                self.assertNotEqual(
+                    agent_base_exception_faults(instructions(text.replace(pin_line, ""), "agent-base"), exceptions_text),
+                    [],
+                )
+                mismatched_exceptions = exceptions_text.replace(pin, f"{pin}.0")
+                self.assertNotEqual(mismatched_exceptions, exceptions_text)
+                self.assertNotEqual(
+                    agent_base_exception_faults(instructions(text, "agent-base"), mismatched_exceptions),
+                    [],
+                )
 
     def test_the_docs_name_the_directory(self):
         self.assertIn(f"`{NOTICES_DIR}/<distribution>-<version>/`", DOCS_PAGE.read_text())
