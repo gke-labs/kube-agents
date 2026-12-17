@@ -155,6 +155,7 @@ item with its cost.
   of its day.
   A per-release trigger on the tag push is held in reserve: it races the image publish and
   multiplies the cost by the release rate.
+- **A release candidate.** The lane can also grade a release candidate (`X.Y.Z-rc.N`) instead of the newest GA, for a release whose record has to exist before its GA ships; the job needs a release input naming the tag for that, since it resolves the newest GA today. This is a one-off pin, not the candidate-time gate under Open items. The published list names the candidate as its graded release, and each later release carries it, re-stamped with its own release and commit and keeping that graded release, until a list graded on a newer release replaces it; a release that orders before the candidate carries none.
 - **Image resolution.** `get_latest_ga_tag` then `resolve_source_image_commit` in
   `scripts/release/common.sh`: a GA tag names a stamp commit on the release branch, and the
   published images were built at the candidate commit it promoted. That commit goes to
@@ -198,7 +199,7 @@ item with its cost.
 - **What the reader consumes.** The release artifact keys every repetition of the build to a
   release. The page will classify each repetition with the scorer's own per-repetition outcome
   (pass, fail, safety violation, no valid run, infra, not applicable), never with the marker alone, group by release and split at a model change,
-  and apply the rule above. It reads the case files; a cut build contributes nothing. Every job
+  and apply the rule above. It reads the case files. A cut build (one that began grading and did not finish) has none for the scenario it was inside, so the reader refuses its release rather than count around it: a safety violation could sit in the case it never wrote. That release gets no list, and the next release the lane grades does. Every job
   grades every scenario, so the six builds of a week pool into one window per scenario; a
   scenario with no record on a release reads "No run on `<release>`", and a row counts its
   tests from the release's own task files, not from the builds that exist.
