@@ -435,3 +435,11 @@ def test_tokens_take_the_front_door_tier_when_the_workers_were_folded_in():
         }
     }
     assert rr.run_tokens([record]) == (130, 13)
+
+
+def test_unreadable_release_file_on_a_skip_night_is_listed(tmp_path):
+    skip = tmp_path / "skip"
+    skip.mkdir()
+    (skip / "release-under-test.json").write_text("[1]")
+    [listed] = rr.aggregate([rr.load_build(skip, _tasks(tmp_path, {}))], {})["builds_not_measured"]
+    assert listed["reason"] == rr.NO_VERDICT_REASON

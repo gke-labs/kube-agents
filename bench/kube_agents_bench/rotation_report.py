@@ -34,7 +34,8 @@ case naming a setup, or no ``release-under-test.json``, without which it cannot
 be shown to have run the cycle's release. A path that is not a directory is
 refused. When two builds hold the same setup, cycle, night and case (a Rerun),
 the build named later on the command line replaces the earlier one's
-repetitions, and the report says so.
+repetitions, and the report says so; a build whose release file names no night
+is never matched.
 
 Per setup it reports pass rate and mean judged outcome score per case family,
 time to first reply, the seconds spent waiting on the model, wall clock, tokens,
@@ -43,7 +44,8 @@ error line of those it could not attribute to the model. Passed, failed and
 forbidden-action repetitions count toward a rate and the latency rows; every
 other measured repetition (infrastructure, other blocked, an unknown outcome,
 and every repetition of an ``expected_fail`` case) is set aside. Tokens, spend
-and causes cover all measured repetitions; ``not_applicable`` ones count nowhere. A case that reads a fleet role the release's fleet does
+and causes cover all measured repetitions; a ``not_applicable`` one counts in
+none of those, only in "not measured" when its case is. A case that reads a fleet role the release's fleet does
 not share with main is counted as not measured, as the roster doc says. Its
 roles come from the case's task file at the release's commit, read with
 ``git show`` in ``--repo``; when that commit is not there, from ``--tasks-dir``,
@@ -423,11 +425,15 @@ def load_build(path: Path, fixture_roles: FixtureRoles) -> Build:
         raise ReportInputError(f"{path}: not a directory")
     artifacts = _artifacts_dir(path)
     release_path = artifacts / RELEASE_FILE
-    release = _read_object(release_path) if release_path.is_file() else None
-    night = str((release or {}).get(RELEASE_NIGHT_KEY, ""))
     verdict_path = artifacts / VERDICT_FILE
     if not verdict_path.is_file():
+        try:
+            night = str(_read_object(release_path).get(RELEASE_NIGHT_KEY, "")) if release_path.is_file() else ""
+        except ReportInputError:
+            night = ""
         return Build(path=str(path), night=night, release=None, setup=UNKNOWN_SETUP, unmeasured=NO_VERDICT_REASON)
+    release = _read_object(release_path) if release_path.is_file() else None
+    night = str((release or {}).get(RELEASE_NIGHT_KEY, ""))
     verdict = _read_object(verdict_path)
     cases = verdict.get(VERDICT_CASES_KEY) or []
     if not isinstance(cases, list) or not all(isinstance(c, dict) and c.get(CASE_ID_KEY) for c in cases):
