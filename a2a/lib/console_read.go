@@ -37,6 +37,13 @@ const (
 	// console with no login (a port-forward) can still show the gateway's
 	// health. The gateway answers it inline, outside the in-flight bound.
 	ConsoleReadPing = "ping"
+	// ConsoleReadScope answers the install's scope (#9348): what it may
+	// reach, as the gateway reads it. Any verified login may read it, the
+	// read floor, which is what the agent API door showed signed-in people.
+	ConsoleReadScope = "scope"
+	// ConsoleScopeClustersMax bounds the clusters one scope answer lists, so
+	// it stays under the bus's 1MiB message; past it ClustersTruncated is set.
+	ConsoleScopeClustersMax = 2000
 
 	// ConsoleReadMaxBytes bounds an ask: a login token and a conversation key.
 	ConsoleReadMaxBytes = 32 << 10
@@ -56,7 +63,7 @@ const (
 )
 
 // ConsoleReadOps are the asks the route answers.
-var ConsoleReadOps = []string{ConsoleReadConversations, ConsoleReadConversation, ConsoleReadTranscript, ConsoleReadScheduled, ConsoleReadAlerts, ConsoleReadPing}
+var ConsoleReadOps = []string{ConsoleReadConversations, ConsoleReadConversation, ConsoleReadTranscript, ConsoleReadScheduled, ConsoleReadAlerts, ConsoleReadPing, ConsoleReadScope}
 
 // ParseConsoleReadSubject returns the op an ask's subject names.
 func ParseConsoleReadSubject(subject string) (string, error) {
@@ -149,6 +156,7 @@ type ConsoleReadAnswer struct {
 	Conversation  *ConsoleConversation     `json:"conversation,omitempty"`
 	Transcript    []ConsoleTranscriptEntry `json:"transcript,omitempty"`
 	Reports       []ConsoleReport          `json:"reports,omitempty"`
+	Scope         *ConsoleScope            `json:"scope,omitempty"`
 	// More says a report page stopped with records left unread: at its
 	// limit, or at the gateway's scan bound, so older reports may exist.
 	// There is no next-page cursor yet; the console's paging (#9347) adds
@@ -209,3 +217,68 @@ func DecodeConsoleReadAsk(data []byte) (ConsoleReadAsk, error) {
 	}
 	return ask, nil
 }
+
+// ConsoleScope is the install's scope as the gateway reads it: the operator's
+// declaration (scope.json) and the scope publisher's resolved document
+// (#9348). Every field after Clusters is optional and additive, so either side
+// can learn a new one first; a reader decodes it leniently.
+type ConsoleScope struct {
+	// Present: the install declares a scope.
+	Present bool `json:"present"`
+	// ResolvedAt is the resolved document's stamp, empty with none.
+	ResolvedAt string `json:"resolvedAt,omitempty"`
+	// MaxProjects is the declared cap on the resolved set.
+	MaxProjects int `json:"maxProjects,omitempty"`
+	// Resolver is "asset-inventory" when folders or organizations are
+	// declared, else "explicit": the reconcile's own word for it.
+	Resolver string                `json:"resolver,omitempty"`
+	Projects []ConsoleScopeProject `json:"projects"`
+	Clusters []ScopeCluster        `json:"clusters"`
+	// ClustersTruncated: Clusters stopped at ConsoleScopeClustersMax.
+	ClustersTruncated bool `json:"clustersTruncated,omitempty"`
+
+	// The scope publisher's display fields (#10228), absent until it
+	// publishes them.
+	Boundary   *bool                   `json:"boundary,omitempty"`
+	Containers []ConsoleScopeContainer `json:"containers,omitempty"`
+	Retiring   []ConsoleScopeRetiring  `json:"retiring,omitempty"`
+	Unmanaged  []ConsoleScopeUnmanaged `json:"unmanaged,omitempty"`
+}
+
+// ConsoleScopeProject is one project in scope.
+type ConsoleScopeProject struct {
+	ID string `json:"id"`
+	// Via says why it is in scope: "management", "explicit", or the
+	// containers and selectors that hold it.
+	Via []string `json:"via"`
+	// Outcome is the resolver's read of it, "ok" or why not; empty when
+	// nothing has read it.
+	Outcome string `json:"outcome,omitempty"`
+	// Clusters counts its listed clusters; absent when no listing has read
+	// it.
+	Clusters *int `json:"clusters,omitempty"`
+}
+
+// ConsoleScopeContainer is one declared folder, organization or selector,
+// with the resolver's outcome and how many member projects it gave (#10228).
+type ConsoleScopeContainer struct {
+	ID       string `json:"id"`
+	Outcome  string `json:"outcome,omitempty"`
+	Projects int    `json:"projects"`
+}
+
+// ConsoleScopeRetiring is a project that left the scope and is pruned on the
+// next clean run (#10228).
+type ConsoleScopeRetiring struct {
+	ID          string   `json:"id"`
+	Via         []string `json:"via,omitempty"`
+	AbsentSince string   `json:"absentSince,omitempty"`
+}
+
+// ConsoleScopeUnmanaged is a cluster the install holds a profile for but may
+// not act on, and why (#10228).
+type ConsoleScopeUnmanaged struct {
+	Cluster ScopeCluster `json:"cluster"`
+	Reason  string       `json:"reason"`
+}
+
