@@ -445,7 +445,8 @@ Hermes API server in the same pod (`BRIDGE_API_URL`, default
 follow-up turn's key adds its envelope id; see **Steering** below); and
 `X-Kube-Agents-Relay: hermes-bridge`, which marks the turn as relayed. The A2A gateway has
 already counted a relayed chat message, so the agent's inbound-message counter skips any API
-turn carrying that header, whatever its value, and counts every unmarked one as a person's
+turn carrying that header with any non-empty value (as it skips the wake and eval-run markers),
+and counts every unmarked one as a person's
 (`deploy/docker/patches/apply_api_inbound_count.py`). On an inject-door conversation, whose key is `inject:<run>/<case>/<rep>`, it also sends `X-Kube-Agents-Eval-Run: <run>/<case>/<rep>`; the API server records it for the session while the install has `KUBEAGENTS_EVAL_RUN_TAGS` on and ignores it otherwise (`deploy/docker/patches/eval_run_tag.py`). The
 server loads the session's history from its own store before the turn and appends to it after,
 so the second task in a thread sees the first. The session id is `a2a-` plus the task's

@@ -53,7 +53,7 @@ def _load_registry() -> Any:
         from chat_metrics import metrics  # the plugin's module, which owns REGISTRY
     except Exception as exc:  # noqa: BLE001 - a gateway without the plugin counts nothing, once logged
         _lookup_failed = True
-        LOGGER.info("chat_metrics is not importable (%s); failed turns are not counted", type(exc).__name__)
+        LOGGER.info("chat_metrics is not importable (%s); failed turns and agent-API turns are not counted", type(exc).__name__)
         return None
     _registry = metrics.REGISTRY
     return _registry

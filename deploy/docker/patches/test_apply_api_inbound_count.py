@@ -7,6 +7,7 @@ against the same stub patched and unpatched.
 """
 
 import asyncio
+import importlib.util
 import sys
 import tempfile
 import types
@@ -57,11 +58,13 @@ class APIServerAdapter:
 '''
 
 
-def stage(source=API_SERVER_STUB):
+def stage(source=API_SERVER_STUB, with_loader=True):
     root = Path(tempfile.mkdtemp())
     path = root / API_SERVER_RELATIVE
     path.parent.mkdir(parents=True)
     path.write_text(source)
+    if with_loader:
+        (root / verify.LOADER_RELATIVE).write_text(Path(__file__).with_name("chat_turn_metrics.py").read_text())
     return root
 
 
@@ -97,7 +100,16 @@ def load(root):
     metrics.REGISTRY = types.SimpleNamespace(record_inbound=calls.append)
     package = types.ModuleType("chat_metrics")
     package.metrics = metrics
-    patcher = mock.patch.dict(sys.modules, {"chat_metrics": package, "chat_metrics.metrics": metrics})
+    # The real loader, fresh per test so its import-once cache starts empty.
+    spec = importlib.util.spec_from_file_location("gateway.chat_turn_metrics", Path(__file__).with_name("chat_turn_metrics.py"))
+    loader = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(loader)
+    gateway = types.ModuleType("gateway")
+    gateway.chat_turn_metrics = loader
+    patcher = mock.patch.dict(sys.modules, {
+        "chat_metrics": package, "chat_metrics.metrics": metrics,
+        "gateway": gateway, "gateway.chat_turn_metrics": loader,
+    })
     patcher.start()
     module = types.ModuleType("patched_api_server")
     exec(compile((root / API_SERVER_RELATIVE).read_text(), "patched_api_server", "exec"), module.__dict__)
@@ -175,9 +187,13 @@ class BehaviourTest(unittest.TestCase):
         self.assertEqual(200, answer.status)
 
     def test_no_plugin_means_no_count_and_no_failure(self):
-        sys.modules["chat_metrics.metrics"] = None
-        answer = asyncio.run(self.handler("POST", "/v1/responses")(_Request(200)))
-        self.assertEqual(200, answer.status)
+        sys.modules["chat_metrics"] = None
+        with self.assertLogs("kube-agents.chat-turn-metrics", "INFO") as logged:
+            for _ in range(2):
+                answer = asyncio.run(self.handler("POST", "/v1/responses")(_Request(200)))
+                self.assertEqual(200, answer.status)
+        self.assertEqual([], self.calls)
+        self.assertEqual(1, len(logged.records), "a missing plugin is logged once")
 
 
 class ContractTest(unittest.TestCase):
@@ -210,6 +226,13 @@ class VerifierTest(unittest.TestCase):
     def test_the_unpatched_stub_fails(self):
         with self.assertRaises(SystemExit):
             run_verifier(stage())
+
+    def test_a_missing_registry_loader_fails(self):
+        root = stage(with_loader=False)
+        apply(root)
+        rc, failures = run_verifier(root)
+        self.assertEqual(1, rc)
+        self.assertTrue(any("is not installed" in f for f in failures), failures)
 
     def test_a_helper_that_counts_relayed_turns_fails(self):
         root = stage()

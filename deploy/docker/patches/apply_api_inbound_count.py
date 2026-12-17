@@ -12,9 +12,11 @@ creation, and its scheduled audits hibernated while people used it (#10207).
 One anchored insertion in ``gateway/platforms/api_server.py``'s ``connect()``
 wraps each handler of those three routes, and their ``/p/<profile>/`` mirrors,
 as the route table is registered. After the handler answers below 400, the
-wrapper records the turn on chat_metrics' registry (``chat_metrics.metrics``,
-imported at call time as ``agents/chat/defaults/hooks/chat_feedback_reactions``
-does) under ``api_server``, which the plugin labels ``api``. A turn carrying any
+wrapper records the turn on chat_metrics' registry under ``api_server``, which
+the plugin labels ``api``. The registry comes from
+``gateway/chat_turn_metrics.py``'s loader, installed earlier in the image, which
+puts the plugins directory on ``sys.path``, imports once and logs once at INFO
+when the plugin is missing; any other failure is logged at WARNING. A turn carrying any
 non-empty value of one of three headers is no person's and is not counted:
 ``X-Kube-Agents-Relay`` (the hermes-bridge's relayed turns, a chat message the
 A2A gateway already counted or an inject-door turn the docs keep out, and the
@@ -81,10 +83,12 @@ def _kube_count_api_inbound(method, path, handler):
             status = getattr(response, "status", _KUBE_API_INBOUND_STATUS_CEILING)
             marked = any(str(request.headers.get(name, "")).strip() for name in _KUBE_API_UNCOUNTED_HEADERS)
             if status < _KUBE_API_INBOUND_STATUS_CEILING and not marked:
-                from chat_metrics import metrics as _kube_chat_metrics
-                _kube_chat_metrics.REGISTRY.record_inbound(_KUBE_API_INBOUND_PLATFORM)
-        except Exception as exc:  # the count never costs a turn; no plugin, no count
-            logger.debug("api inbound count failed: %s", exc)
+                from gateway.chat_turn_metrics import _load_registry as _kube_load_chat_registry
+                registry = _kube_load_chat_registry()  # None, logged once, without the plugin
+                if registry is not None:
+                    registry.record_inbound(_KUBE_API_INBOUND_PLATFORM)
+        except Exception as exc:  # the count never costs a turn
+            logger.warning("api inbound count failed: %s", exc)
         return response
 
     return _kube_counted

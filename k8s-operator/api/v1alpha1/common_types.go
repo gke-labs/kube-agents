@@ -3857,14 +3857,16 @@ type AgentUsageStatus struct {
 
 	// ChatMessagesInboundTotal is the cumulative count of chat messages that
 	// reached the gateway, from every platform it serves: Google Chat, Slack,
-	// Teams and its own API port alike. Counted at the gateway's dispatch
-	// hook, which Hermes runs after dropping its own internal events and
-	// before it checks the sender against the allowlist, so an unlisted
-	// user's message counts and nothing the gateway never hands to the hook
-	// does. A turn posted straight to the agent API counts once the server
-	// answers it below status 400, unless it carries a relay, wake or
-	// eval-run marker header, which a turn another kube-agents component
-	// sends carries. Read every five minutes from the chat_metrics plugin's
+	// Teams and its own API port alike. A platform's message is counted at
+	// the gateway's dispatch hook, which Hermes runs after dropping its own
+	// internal events and before it checks the sender against the
+	// allowlist, so an unlisted user's message counts. A turn posted to the
+	// agent API's /v1/chat/completions, /v1/responses or /v1/runs counts
+	// once the server answers it below status 400, unless it carries a
+	// non-empty relay, wake or eval-run marker header, which turns a
+	// kube-agents component starts on its own, or relays after the A2A
+	// gateway counted them, carry. Other agent API routes do not count.
+	// Read every five minutes from the chat_metrics plugin's
 	// kubeagents_chat_messages_inbound_total on the platform-agent container
 	// of the gateway pod that runs Hermes (above one replica, the leader
 	// alone), summed across the pods that have led, and from the A2A

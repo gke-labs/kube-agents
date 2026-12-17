@@ -5,7 +5,8 @@ Run by ``deploy/docker/Dockerfile`` from ``/opt/hermes`` after
 ``apply_api_inbound_count.py``. The applier proves its anchor matched once;
 this proves the result behaves. The inserted line sits inside the
 ``for method, path, handler in self._http_route_table():`` loop, and the
-appended helper, executed with a stand-in ``chat_metrics.metrics`` registry,
+appended helper, executed with a stand-in for ``gateway/chat_turn_metrics.py``'s
+registry loader (which must define it),
 records an answered person's turn on each counted route under ``api_server``,
 and not a turn carrying any non-empty value of a marker header (the relay mark,
 a wake self-post, an eval run), an answer at or above 400, or any other route
@@ -28,6 +29,10 @@ from pathlib import Path
 
 HERMES = Path(os.environ.get("HERMES_ROOT", "/opt/hermes"))
 API_SERVER_RELATIVE = "gateway/platforms/api_server.py"
+LOADER_RELATIVE = "gateway/chat_turn_metrics.py"
+LOADER_PACKAGE = "gateway"
+LOADER_MODULE = "gateway.chat_turn_metrics"
+LOADER_DEF = "def _load_registry("
 MARKER = "kube-agents patch: api_inbound_count"
 LOOP_LINE = "for method, path, handler in self._http_route_table():"
 WRAP_LINE = "handler = _kube_count_api_inbound(method, path, handler)"
@@ -70,12 +75,12 @@ def _helper_namespace(source: str) -> dict:
 
 def _fired(namespace: dict, method: str, path: str, status: int, headers: dict) -> list:
     calls: list = []
-    metrics = types.ModuleType("chat_metrics.metrics")
-    metrics.REGISTRY = types.SimpleNamespace(record_inbound=calls.append)
-    package = types.ModuleType("chat_metrics")
-    package.metrics = metrics
-    saved = {k: sys.modules.get(k) for k in ("chat_metrics", "chat_metrics.metrics")}
-    sys.modules["chat_metrics"], sys.modules["chat_metrics.metrics"] = package, metrics
+    loader = types.ModuleType(LOADER_MODULE)
+    loader._load_registry = lambda: types.SimpleNamespace(record_inbound=calls.append)
+    package = types.ModuleType(LOADER_PACKAGE)
+    package.chat_turn_metrics = loader
+    saved = {k: sys.modules.get(k) for k in (LOADER_PACKAGE, LOADER_MODULE)}
+    sys.modules[LOADER_PACKAGE], sys.modules[LOADER_MODULE] = package, loader
     try:
         async def handler(request):
             return _Response(status)
@@ -102,6 +107,9 @@ def main() -> int:
         check(WRAP_LINE in nxt and MARKER in nxt, "the wrap line does not follow the route-table loop")
         check(len(nxt) - len(nxt.lstrip()) > len(lines[loop[0]]) - len(lines[loop[0]].lstrip()),
               "the wrap line is not inside the loop body")
+    loader_path = HERMES / LOADER_RELATIVE
+    check(loader_path.is_file() and LOADER_DEF in loader_path.read_text(),
+          f"{LOADER_RELATIVE} with {LOADER_DEF}...) is not installed; the count would never record")
     namespace = _helper_namespace(source)
     for method, path in COUNTED:
         for status in (OK_STATUS, ACCEPTED_STATUS):
