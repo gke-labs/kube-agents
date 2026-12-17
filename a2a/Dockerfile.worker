@@ -102,7 +102,8 @@ WORKDIR /app
 # With the package, the get-credentials check of the shim
 # (answer_get_credentials_locally) sends its one relay read from a session pod
 # too, where KUBE_PROXY_URL is set and the command names its cluster in full.
-# The broker's relay does not admit the session role, so it refuses that read,
+# The broker's relay does not admit the session role, so it refuses that read
+# and writes one WARNING line for it (_role_permits),
 # and the command goes to the broker as it does without the check. On a profile
 # worker, the fleet-audit collectors below (collect.py, upgrade_retrospective.py,
 # fleet_waste.py) make their Cloud Monitoring session with the package
