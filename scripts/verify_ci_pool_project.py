@@ -1440,6 +1440,9 @@ FINDING_POOL_INSTALL_RECONCILER_EXTRA_TEMPLATE = "iam/pool-install-reconciler/ex
 POOL_INSTALL_MARKER_OBJECT_TEMPLATE = "gs://{project_id}-tf-state/full-install/applied.json"
 POOL_INSTALL_MARKER_GRACE_SECONDS = 2 * 24 * 60 * 60
 POOL_INSTALL_MARKER_HASH_KEY = "targets_hash"
+# The reconcile counts a marker current only at its own schema version too.
+POOL_INSTALL_MARKER_SCHEMA_KEY = "schema_version"
+POOL_INSTALL_MARKER_SCHEMA_VERSION = 1
 FINDING_POOL_INSTALL_MARKER_MISSING = "pool-install/marker/missing"
 FINDING_POOL_INSTALL_MARKER_BEHIND = "pool-install/marker/behind"
 REPAIR_POOL_INSTALL_MARKER = "the next pass of hack/pool_install_reconcile.py writes it; a project it refuses or fails is named in the job's report (docs/ci-pool-projects.md section 6.4)"
@@ -5381,20 +5384,18 @@ def check_pool_install_reconcile(project_id: str) -> CheckResult:
         reason = (_unread_reason(err) or (err or "").strip()[:POOL_INSTALL_ERR_EXCERPT]) if rc != 0 else "gcloud printed no policy"
         warnings.append(Unread(f"Could not read {project_id}'s IAM policy, so the pool install reconciler's roles were not checked: {reason}"))
         return CheckResult(name, True, "Not checked", details, warnings, findings, read=False)
-    # A conditional binding grants nothing outside its condition, as in
-    # check_iam_and_service_accounts.
-    held = {
-        b.get("role")
-        for b in policy.get("bindings") or []
-        if isinstance(b, dict) and not b.get("condition") and POOL_INSTALL_RECONCILER_MEMBER in (b.get("members") or [])
-    }
+    own = [b for b in policy.get("bindings") or [] if isinstance(b, dict) and POOL_INSTALL_RECONCILER_MEMBER in (b.get("members") or [])]
+    # A conditional binding grants nothing outside its condition, so it does
+    # not meet a listed role; as an extra role it counts whatever its condition.
+    held = {b.get("role") for b in own if not b.get("condition")}
+    granted = {b.get("role") for b in own}
     for role in sorted(POOL_INSTALL_RECONCILER_ROLES - held):
         warn(
             FINDING_POOL_INSTALL_RECONCILER_MISSING_TEMPLATE.format(role=role),
             f"The pool install reconciler ({account}) is missing {role} on {project_id}; its plan or apply fails here",
             _project_binding(project_id, POOL_INSTALL_RECONCILER_MEMBER, role),
         )
-    for role in sorted(held - POOL_INSTALL_RECONCILER_ROLES):
+    for role in sorted(granted - POOL_INSTALL_RECONCILER_ROLES):
         warn(
             FINDING_POOL_INSTALL_RECONCILER_EXTRA_TEMPLATE.format(role=role),
             f"The pool install reconciler ({account}) holds {role} on {project_id}, outside its listed roles",
@@ -5440,7 +5441,7 @@ def check_pool_install_marker(project_id: str, now: Optional[float] = None) -> C
         except OSError as exc:
             warnings.append(Unread(f"Could not compute this checkout's targets hash, so the pool install reconcile's marker was not checked: {exc}"))
             return CheckResult(name, True, "Not checked", details, warnings, findings, read=False)
-        if recorded == expected:
+        if recorded == expected and marker.get(POOL_INSTALL_MARKER_SCHEMA_KEY) == POOL_INSTALL_MARKER_SCHEMA_VERSION:
             details.append("✓ the marker is at this checkout's targets hash")
         else:
             state = (FINDING_POOL_INSTALL_MARKER_BEHIND, f"{project_id}'s pool install reconcile marker is not at this checkout's targets hash")

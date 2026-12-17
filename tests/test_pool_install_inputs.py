@@ -156,7 +156,7 @@ class InstallTreeTest(unittest.TestCase):
         self.assertIsNone(inputs.tree_hash(""))
         self.assertIsNone(inputs.tree_hash(_listing({"docs/x.md": "d"})))
 
-    def test_dirty_code_files_are_named_and_the_two_json_files_are_not(self):
+    def test_dirty_code_files_and_the_two_json_files_are_named(self):
         porcelain = "\0".join([
             " M terraform/examples/full-install/main.tf",
             "?? terraform/modules/drift-pubsub/new.tf",

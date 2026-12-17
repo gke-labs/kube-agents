@@ -821,7 +821,7 @@ def _start(args, error):
         allowed = fleet._allowed(fleet.load_allowlist(ALLOW_FILE))
         try:
             # The marker's hash folds this in; unreadable, no marker can be judged or written.
-            pool_install_inputs.install_tree()
+            tree = pool_install_inputs.install_tree()
             # A marker carries HEAD's tree hash, and the plan reads the working
             # tree; a dry run writes no marker, and plans every project.
             dirty = pool_install_inputs.dirty_tree_files()
@@ -860,6 +860,7 @@ def _start(args, error):
             main_ref=args.stop_when_moved,
             workers=args.workers,
             commit=commit,
+            fleet_tree=tree,
             build=os.environ.get(fleet.BUILD_ID_ENV),
             job=os.environ.get(fleet.JOB_NAME_ENV),
             publish=True,

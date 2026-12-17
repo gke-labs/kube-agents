@@ -961,6 +961,11 @@ class RunTest(Base):
             self.assertEqual(self.main("--project", P8), 1)
         self.assertIn("could not hash the install files", self.document["error"])
 
+    def test_the_report_names_the_install_tree_without_stop_when_moved(self):
+        with mock.patch.object(tool.pool_install_inputs, "install_tree", lambda *a, **k: "7ree"):
+            self.assertEqual(self.main("--project", P7), 0)
+        self.assertEqual(self.document["install_tree"], "7ree")
+
     def test_a_stray_variables_file_stops_the_run(self):
         with mock.patch.object(tool, "autoloaded_var_files", lambda *a, **k: ["terraform.tfvars"]):
             self.assertEqual(self.main("--all"), 1)

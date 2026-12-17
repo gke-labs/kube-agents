@@ -7808,10 +7808,11 @@ class PoolInstallReconcileCheckTest(unittest.TestCase):
     PROJECT = "kube-agents-evals-3"
     NOW = 1_800_000_000.0
 
-    def _run(self, roles=None, marker="current", check="roles", changed_days_ago=10, policy_err=None, marker_err="ERROR: (gcloud.storage.cat) The following URLs matched no objects or files"):
+    def _run(self, roles=None, marker="current", check="roles", changed_days_ago=10, policy_err=None, marker_err="ERROR: (gcloud.storage.cat) The following URLs matched no objects or files", conditional=()):
         roles = checker.POOL_INSTALL_RECONCILER_ROLES if roles is None else roles
         bindings = [{"role": role, "members": [checker.POOL_INSTALL_RECONCILER_MEMBER]} for role in sorted(roles)]
-        bindings.append({"role": "roles/owner", "members": [checker.POOL_INSTALL_RECONCILER_MEMBER], "condition": {"title": "never"}})
+        bindings.extend({"role": role, "members": [checker.POOL_INSTALL_RECONCILER_MEMBER], "condition": {"title": "until 2030"}} for role in conditional)
+        bindings.append({"role": "roles/owner", "members": ["user:someone@example.com"], "condition": {"title": "until 2030"}})
         bindings.append({"role": "roles/editor", "members": ["user:someone@example.com"]})
         if marker == "current":
             marker = json.dumps({"schema_version": 1, "targets_hash": checker.pool_install_inputs.targets_hash(self.PROJECT)})
@@ -7874,6 +7875,16 @@ class PoolInstallReconcileCheckTest(unittest.TestCase):
         self.assertEqual([f.id for f in result.findings], ["iam/pool-install-reconciler/extra/roles/container.admin"])
         self.assertEqual(result.findings[0].repair, checker._project_binding(self.PROJECT, checker.POOL_INSTALL_RECONCILER_MEMBER, "roles/container.admin", remove=True))
 
+    def test_a_conditional_extra_role_is_a_warning_too(self):
+        result = self._run(conditional=["roles/owner"])
+        self.assertTrue(result.passed)
+        self.assertEqual([f.id for f in result.findings], ["iam/pool-install-reconciler/extra/roles/owner"])
+
+    def test_a_conditional_grant_of_a_listed_role_is_missing_and_not_extra(self):
+        result = self._run(roles=checker.POOL_INSTALL_RECONCILER_ROLES - {"roles/pubsub.admin"}, conditional=["roles/pubsub.admin"])
+        self.assertTrue(result.passed)
+        self.assertEqual([f.id for f in result.findings], ["iam/pool-install-reconciler/missing/roles/pubsub.admin"])
+
     def test_a_missing_marker_warns_only_after_two_daily_passes(self):
         fresh = self._run(check="marker", marker=None, changed_days_ago=1)
         self.assertEqual((fresh.passed, fresh.warnings, fresh.findings), (True, [], []))
@@ -7886,7 +7897,10 @@ class PoolInstallReconcileCheckTest(unittest.TestCase):
     def test_a_marker_behind_warns_only_after_two_daily_passes(self):
         behind = json.dumps({"schema_version": 1, "targets_hash": "an older hash"})
         self.assertEqual(self._run(check="marker", marker=behind, changed_days_ago=1).findings, [])
-        for body in (behind, "not json", "[]"):
+        current = checker.pool_install_inputs.targets_hash(self.PROJECT)
+        no_schema = json.dumps({"targets_hash": current})
+        other_schema = json.dumps({"schema_version": 2, "targets_hash": current})
+        for body in (behind, "not json", "[]", no_schema, other_schema):
             stale = self._run(check="marker", marker=body, changed_days_ago=3)
             self.assertTrue(stale.passed)
             self.assertEqual([f.id for f in stale.findings], [checker.FINDING_POOL_INSTALL_MARKER_BEHIND], body)
@@ -7974,6 +7988,8 @@ class PoolInstallReconcileCheckTest(unittest.TestCase):
         script = (checker._ROOT / "hack" / "pool_install_reconcile.py").read_text()
         self.assertIn('MARKER_OBJECT_TEMPLATE = "%s"' % checker.POOL_INSTALL_MARKER_OBJECT_TEMPLATE.replace("{project_id}", "{project}"), script)
         self.assertIn('MARKER_KEY_HASH = "%s"' % checker.POOL_INSTALL_MARKER_HASH_KEY, script)
+        self.assertIn('MARKER_KEY_SCHEMA = "%s"' % checker.POOL_INSTALL_MARKER_SCHEMA_KEY, script)
+        self.assertIn("MARKER_SCHEMA_VERSION = %d" % checker.POOL_INSTALL_MARKER_SCHEMA_VERSION, script)
         for path in checker.pool_install_inputs.TREE_PATHS:
             self.assertTrue((checker._ROOT / path).exists(), path)
 
