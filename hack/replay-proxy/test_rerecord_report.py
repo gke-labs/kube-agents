@@ -199,6 +199,24 @@ class ReportTest(unittest.TestCase):
         self.assertEqual((row["after"]["runs"], row["after"]["requests"], row["after"]["served_token_percent"]),
                          (2, 8, 87.5))
 
+    def test_a_side_whose_only_build_summarize_leaves_out_has_no_share_not_zero(self):
+        claimed = NOON - 6 * HOUR
+        self.rerecord(claimed, published_after=0)
+        self.presubmit(claimed + HOUR, served=0, missed=3, unlisted=True)
+        (row,) = self.collect()["rerecords"]
+        self.assertEqual((row["after"]["runs"], row["after"]["requests"], row["after"]["served_token_percent"]),
+                         (0, 0, None))
+
+    def test_a_later_publish_record_leaves_the_first_as_the_anchor(self):
+        published = NOON - 6 * HOUR
+        build = self.rerecord(published, published_after=0)
+        self.publish(build, published + HOUR, ms=2)
+        self.presubmit(published + HOUR / 2, served=1)
+        (row,) = self.collect()["rerecords"]
+        self.assertEqual((row["published"], row["before"]["end"], row["after"]["start"]),
+                         (R.iso(published), R.iso(published), R.iso(published)))
+        self.assertEqual(row["after"]["runs"], 1)
+
     def test_a_side_with_no_runs_has_no_share(self):
         self.rerecord(NOON - 6 * HOUR, published_after=0)
         (row,) = self.collect()["rerecords"]
@@ -286,15 +304,35 @@ class ReportTest(unittest.TestCase):
         (_, before_end), (after_start, after_end) = R.windows(NOON - HOUR, None, None, NOON)
         self.assertEqual((before_end, after_start, after_end), (NOON - HOUR, NOON - HOUR, NOON))
 
+    def segment_reads(self):
+        """The stdin of every `cp -I` the report made to read objects: the URLs it copied."""
+        return [text for kind, text in self.storage.inputs if kind == "read_segments"]
+
     def test_a_build_over_the_byte_cap_is_unread_and_counted(self):
         claimed = NOON - 6 * HOUR
         self.rerecord(claimed, published_after=0)
-        self.presubmit(claimed + HOUR, served=2)
+        build = self.presubmit(claimed + HOUR, served=2)
         old = R.MAX_BYTES_PER_BUILD
         R.MAX_BYTES_PER_BUILD = 10
         self.addCleanup(setattr, R, "MAX_BYTES_PER_BUILD", old)
         (row,) = self.collect()["rerecords"]
         self.assertEqual((row["after"]["runs"], row["after"]["unread_builds"]), (0, 1))
+        self.assertFalse([text for text in self.segment_reads() if f"/{build}/" in text])
+
+    def test_a_build_whose_later_segments_pass_the_report_budget_is_unread(self):
+        claimed = NOON - 6 * HOUR
+        self.rerecord(claimed, published_after=0)
+        build = self.presubmit(claimed + HOUR, served=1)
+        self.presubmit(claimed + HOUR, served=50, build=build, seq=2)
+        first = os.path.join(self.storage.root, SHADOW, f"replay-shadow/presubmit/{day(claimed + HOUR)}/{build}/logs/"
+                                                       "pod-1000-000001.jsonl")
+        old = R.MAX_BYTES_PER_REPORT, R.FIRST_BYTES_PER_BUILD
+        R.MAX_BYTES_PER_REPORT = R.FIRST_BYTES_PER_BUILD = os.path.getsize(first)
+        self.addCleanup(setattr, R, "MAX_BYTES_PER_REPORT", old[0])
+        self.addCleanup(setattr, R, "FIRST_BYTES_PER_BUILD", old[1])
+        (row,) = self.collect()["rerecords"]
+        self.assertEqual((row["after"]["runs"], row["after"]["unread_builds"]), (0, 1))
+        self.assertFalse([text for text in self.segment_reads() if "pod-1000-000002" in text])
 
     def test_a_build_whose_later_segments_pass_the_byte_cap_is_unread(self):
         claimed = NOON - 6 * HOUR
