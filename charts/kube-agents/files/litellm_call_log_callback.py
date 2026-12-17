@@ -20,8 +20,8 @@ can be found here and its two ends compared:
 Each line carries the call ID, whether the call streamed, timings, a status,
 the finish reason (an enum word) and, for a failure, the exception's class
 name. A `content_filter` finish also carries the provider's own reason, as enum
-words, where LiteLLM kept one: `nativeFinishReason` (Gemini's `SAFETY` or
-`OTHER`, Anthropic's `refusal`), `blockReason` (Gemini's prompt block) and
+words, where LiteLLM kept one: `nativeFinishReason` (such as Gemini's `SAFETY`
+or `OTHER`, or Anthropic's `refusal`), `blockReason` (Gemini's prompt block) and
 `safetyRatings` (the category, probability and `blocked` flag of each Gemini
 rating that is blocked or rated medium or high, at most eight). They come from
 the response LiteLLM returns and from the raw answer it logged, of which nothing
@@ -57,8 +57,11 @@ except ImportError:  # pragma: no cover
         pass
 
 # The only keys a line may hold.
+_NATIVE_FINISH_REASON_FIELD = "nativeFinishReason"
+_BLOCK_REASON_FIELD = "blockReason"
+_SAFETY_RATINGS_FIELD = "safetyRatings"
 FIELDS = frozenset({"msg", "callId", "stream", "status", "upstreamMs", "startMs", "firstChunkMs", "endMs", "totalMs", "finishReason",
-                    "nativeFinishReason", "blockReason", "safetyRatings", "error"})
+                    _NATIVE_FINISH_REASON_FIELD, _BLOCK_REASON_FIELD, _SAFETY_RATINGS_FIELD, "error"})
 
 # LiteLLM's own call IDs are UUIDs; nothing else is logged.
 _CALL_ID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
@@ -69,7 +72,7 @@ _EXCEPTION = re.compile(r"^[A-Z][a-zA-Z0-9_]{0,63}$")
 _ENUM = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,63}\Z")
 
 _CONTENT_FILTER = "content_filter"
-# The raw answer is parsed only for a filtered finish, which carries no text, and only this long.
+# The raw answer is parsed only for a filtered finish, and only this long: a longer one gets no reasons.
 _ORIGINAL_RESPONSE_READ_LIMIT = 65536
 _SAFETY_RATINGS_LIMIT = 8
 # A rating not blocked is logged only at these probabilities.
@@ -144,7 +147,9 @@ def _ratings(groups: Any) -> list[Any]:
 
 def _safety_ratings(ratings: list[Any]) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
-    for rating in ratings:
+    # Blocked ratings first, so the cap never drops the one that fired.
+    ordered = sorted(ratings, key=lambda rating: not (isinstance(rating, dict) and rating.get("blocked") is True))
+    for rating in ordered:
         if len(out) >= _SAFETY_RATINGS_LIMIT:
             break
         if not isinstance(rating, dict):
@@ -186,22 +191,21 @@ def _provider_reasons(response_obj: Any, kwargs: dict[str, Any], finish_reason: 
         candidate = _first(body.get("candidates"))
         feedback = body.get("promptFeedback")
         block = ""
-        if isinstance(candidate, dict):
-            native = native or _str(candidate.get("finishReason"), _ENUM)
         if isinstance(feedback, dict):
             block = _str(feedback.get("blockReason"), _ENUM)
-            ratings = ratings or _ratings(feedback.get(_GEMINI_RATINGS))
+            ratings = ratings + _ratings(feedback.get(_GEMINI_RATINGS))
         if isinstance(candidate, dict):
-            ratings = ratings or _ratings(candidate.get(_GEMINI_RATINGS))
+            native = native or _str(candidate.get("finishReason"), _ENUM)
+            ratings = ratings + _ratings(candidate.get(_GEMINI_RATINGS))
     except Exception:  # noqa: BLE001 -- a shape this doesn't know: no reasons
         return out
     if native:
-        out["nativeFinishReason"] = native
+        out[_NATIVE_FINISH_REASON_FIELD] = native
     if block:
-        out["blockReason"] = block
+        out[_BLOCK_REASON_FIELD] = block
     rated = _safety_ratings(ratings)
     if rated:
-        out["safetyRatings"] = rated
+        out[_SAFETY_RATINGS_FIELD] = rated
     return out
 
 

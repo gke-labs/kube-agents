@@ -288,7 +288,6 @@ class CallLogLineTest(unittest.TestCase):
         self.assertEqual("", buf.getvalue())
 
 
-
 class _ReasonChoice:
     def __init__(self, reason, fields=None):
         self.finish_reason = reason
@@ -371,7 +370,7 @@ class ProviderReasonTest(unittest.TestCase):
         line = self.finished(_ReasonResponse("content_filter", safety=per_chunk))
         self.assertEqual(1, len(line["safetyRatings"]))
 
-    def test_an_openai_style_content_filter_logs_the_provider_specific_reason(self):
+    def test_an_anthropic_content_filter_logs_the_refusal_kept_on_the_message(self):
         # LiteLLM's Anthropic route: finish_reason mapped to content_filter, the refusal kept on the message.
         as_dict = {"choices": [{"finish_reason": "content_filter", "provider_specific_fields": None,
                                 "message": {"content": None, "provider_specific_fields": {
@@ -430,6 +429,19 @@ class ProviderReasonTest(unittest.TestCase):
         line = self.finished(_ReasonResponse("content_filter", safety=[[rating]]))
         self.assertEqual([{"blocked": True, "category": "HARM_CATEGORY_HATE_SPEECH"}], line["safetyRatings"])
 
+    def test_a_blocked_candidate_rating_is_kept_beside_quiet_prompt_ratings(self):
+        body = _gemini_body(promptFeedback={"safetyRatings": [_QUIET_RATING]},
+                            candidates=[{"finishReason": "SAFETY", "safetyRatings": [_BLOCKED_RATING]}])
+        line = self.finished(_Response("content_filter"), original_response=body)
+        self.assertEqual("HARM_CATEGORY_DANGEROUS_CONTENT", line["safetyRatings"][0]["category"])
+
+    def test_the_cap_keeps_a_blocked_rating_that_comes_last(self):
+        notable = [{"category": f"HARM_CATEGORY_{n}", "probability": p} for p in ("MEDIUM", "HIGH") for n in range(5)]
+        line = self.finished(_ReasonResponse("content_filter", safety=[notable, [_BLOCKED_RATING]]))
+        self.assertEqual(self.mod._SAFETY_RATINGS_LIMIT, len(line["safetyRatings"]))
+        self.assertEqual({"blocked": True, "category": "HARM_CATEGORY_DANGEROUS_CONTENT", "probability": "HIGH"},
+                         line["safetyRatings"][0])
+
     def test_the_rating_list_is_capped(self):
         ratings = [{"category": f"HARM_CATEGORY_{n}", "probability": "HIGH", "blocked": True} for n in range(50)]
         line = self.finished(_ReasonResponse("content_filter", safety=[ratings]))
@@ -453,6 +465,7 @@ class ProviderReasonTest(unittest.TestCase):
                 None, None, None))
         (line,) = [json.loads(raw) for raw in buf.getvalue().splitlines()]
         self.assertNotIn("blockReason", line)
+
 
 @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
 class CallLogRenderTest(unittest.TestCase):
