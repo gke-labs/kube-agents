@@ -36,6 +36,7 @@ STOP_DEADLINE_S = 10
 POLL_INTERVAL_S = 0.1
 SHORT_SOCKET_TIMEOUT_S = 0.3
 IDLE_CLOSE_DEADLINE_S = 10
+DEEP_NESTING = 200_000
 
 
 def _tool(name: str) -> dict:
@@ -130,6 +131,15 @@ class TestRequestHandling(unittest.TestCase):
         resp = self._post(conn, COMPLETIONS_PATH, json.dumps({"messages": []}).encode())
         self.assertEqual(resp.status, 200)
         resp.read()
+
+    def test_a_body_nested_too_deep_gets_400(self) -> None:
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        self.addCleanup(conn.close)
+        resp = self._post(conn, COMPLETIONS_PATH, b"[" * DEEP_NESTING + b"]" * DEEP_NESTING)
+        body = json.loads(resp.read())
+        self.assertEqual(resp.status, 400)
+        self.assertIn("error", body)
+        self.assertEqual(self.state.snapshot()["requests"], 0)
 
     def test_a_refusal_that_leaves_the_body_unread_ends_the_connection(self) -> None:
         cases = {

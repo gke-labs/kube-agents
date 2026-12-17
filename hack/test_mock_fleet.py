@@ -280,6 +280,8 @@ class ProfileValidationTest(unittest.TestCase):
             "a throttle with a fraction": {"chaos": {"throttle_every_n": 0.9}},
             "a throttle under fleet": {"fleet": {"clusters": 1, "throttle_every_n": 7}},
             "a null batch size": {"fleet": {"clusters": 1, "pubsub_batch_bytes": None}},
+            "a null retry time": {"fleet": {"clusters": 1, "retry_after_seconds": None}},
+            "a retry time with a fraction": {"fleet": {"clusters": 1, "retry_after_seconds": 1.5}},
             "a limit with a line break": {"thresholds": {"tier1_stability": {"max_restarts": "a\nb"}}},
             "a limit too large for a float": {"thresholds": {"tier1_stability": {"max_restarts": HUGE_INT}}},
         }

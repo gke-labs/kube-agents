@@ -232,7 +232,7 @@ def make_handler(
             body = self.rfile.read(length) if length > 0 else b"{}"
             try:
                 payload = json.loads(body.decode(ENCODING_UTF8))
-            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {KEY_ERROR: str(exc)})
                 return
             if not isinstance(payload, dict):

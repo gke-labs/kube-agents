@@ -59,8 +59,21 @@ class MockFleetManifestsTest(unittest.TestCase):
             for port in container["ports"]
         }
         self.assertTrue(container_ports)
-        policy_ports = {port["port"] for port in self.policy["spec"]["ingress"][0]["ports"]}
-        self.assertEqual(policy_ports, container_ports)
+        entries = self.policy["spec"]["ingress"][0]["ports"]
+        for entry in entries:
+            # An endPort opens a range, and another protocol leaves the TCP port closed.
+            self.assertEqual(set(entry), {"port", "protocol"}, entry)
+            self.assertEqual(entry["protocol"], "TCP", entry)
+            self.assertIsInstance(entry["port"], int, entry)
+        self.assertEqual({entry["port"] for entry in entries}, container_ports)
+        self.assertEqual(len(entries), len(container_ports))
+
+    def test_every_container_port_is_tcp(self) -> None:
+        for doc in self.docs:
+            if doc["kind"] == "Deployment":
+                for container in doc["spec"]["template"]["spec"]["containers"]:
+                    for port in container["ports"]:
+                        self.assertEqual(port.get("protocol", "TCP"), "TCP", port)
 
     def test_every_workload_is_in_the_namespace_the_policy_covers(self) -> None:
         for doc in self.docs:

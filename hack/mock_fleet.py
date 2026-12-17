@@ -205,6 +205,8 @@ def load_profile(name_or_path: str, profiles_dir: Path = PROFILES_DIR) -> ScaleP
         raise ValueError(f"profile {path}: '{KEY_FLEET}' has a value with no JSON form: {err}") from err
     if KEY_PUBSUB_BATCH_BYTES in fleet:
         _require_count(path, f"{KEY_FLEET}.{KEY_PUBSUB_BATCH_BYTES}", fleet[KEY_PUBSUB_BATCH_BYTES])
+    if KEY_RETRY_AFTER_SECONDS in fleet:
+        _require_count(path, f"{KEY_FLEET}.{KEY_RETRY_AFTER_SECONDS}", fleet[KEY_RETRY_AFTER_SECONDS])
     _require_known_keys(path, KEY_CHAOS, chaos, CHAOS_KEYS)
     _require_known_keys(path, KEY_THRESHOLDS, thresholds, frozenset(TIER_LIMITS))
     for tier, limits in TIER_LIMITS.items():
@@ -364,7 +366,10 @@ def _admin_request(
     except urllib.error.HTTPError as err:
         # The body is the server's reason (an unknown key, a value out of
         # range); the status line alone does not say what to change.
-        reason = err.read().decode(ENCODING_UTF8, errors="replace").strip()[:ERROR_BODY_MAX_CHARS]
+        # The error is the response: close it, or its socket stays open until
+        # the collector finds it and warns on stderr.
+        with err:
+            reason = err.read().decode(ENCODING_UTF8, errors="replace").strip()[:ERROR_BODY_MAX_CHARS]
         raise AdminError(f"{method} {url} returned HTTP {err.code}: {reason}") from err
     except (urllib.error.URLError, http.client.HTTPException, OSError) as err:
         raise AdminError(f"{method} {url} failed: {err!r}") from err
