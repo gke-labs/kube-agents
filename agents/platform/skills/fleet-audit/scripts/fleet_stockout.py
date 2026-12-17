@@ -5558,7 +5558,11 @@ def crashed_project_error(project: str, exc: BaseException) -> str:
     return f"collector raised {type(exc).__name__}: {exc}"[:ERROR_EXCERPT_CHARS]
 
 
-def collect_cluster(cluster: dict, *, run: RunFn, include_dr_snapshot: bool = False) -> dict:
+def collect_cluster(cluster: dict, *, run: RunFn, include_dr_snapshot: bool = False, region_reads: bool = True) -> dict:
+    """One cluster's manifest entry. `region_reads` False is a cluster child's
+    read (`--cluster-record`): §3.8's `capacity-history --region` read is not
+    made, and a cluster with a Spot shape records spot-scarcity-risk as
+    unevaluated (`REGION_READ_UNDECIDED_REASON`)."""
     name, project, location = cluster["name"], cluster["project"], cluster["location"]
     # `name` stays bare for the gcloud and logging reads; `target` is what the
     # manifest publishes.
@@ -6241,7 +6245,10 @@ def collect_cluster(cluster: dict, *, run: RunFn, include_dr_snapshot: bool = Fa
     for machine_type in sorted(shapes):
         if machine_type not in valid_shapes:
             invalid_shape_owners += [o for o in shapes[machine_type]["owners"] if o not in invalid_shape_owners]
-    for machine_type in valid_shapes[:SPOT_MAX_SHAPES]:
+    # A cluster child does not read the region (#10272): its Spot shapes are
+    # recorded as not asked about, below, and nothing else changes.
+    region_withheld = bool(shapes) and not region_reads
+    for machine_type in [] if region_withheld else valid_shapes[:SPOT_MAX_SHAPES]:
         advice_argv = [
             *CAPACITY_HISTORY_ARGV,
             "--region", region, "--machine-type", machine_type,
@@ -6298,7 +6305,9 @@ def collect_cluster(cluster: dict, *, run: RunFn, include_dr_snapshot: bool = Fa
         brokered=autopilot or bool(cluster.get("has_nap")),
     )
     gaps = []
-    if shapes:
+    if region_withheld:
+        unevaluated["spot-scarcity-risk"] = REGION_READ_UNDECIDED_REASON
+    elif shapes:
         # Every Spot request the check did not measure is one nobody checked,
         # and `finish` carries `limitations` only for a check listed
         # unevaluated, so recording the check as run on the shapes that
@@ -6325,18 +6334,18 @@ def collect_cluster(cluster: dict, *, run: RunFn, include_dr_snapshot: bool = Fa
     if gaps:
         unevaluated["spot-scarcity-risk"] = f"{'; '.join(gaps)}; answered: {', '.join(answered_shapes) or 'none'}"
         commands.pop("spot-scarcity-risk", None)
-    if unread_shapes:
+    if unread_shapes and not region_withheld:
         limitations.append(
             f"spot-scarcity-risk read {SPOT_MAX_SHAPES} of this cluster's "
             f"{len(valid_shapes)} distinct Spot machine shapes; the rest were not "
             f"measured: {', '.join(unread_shapes)}"
         )
-    if invalid_shape_owners:
+    if invalid_shape_owners and not region_withheld:
         limitations.append(
             f"spot-scarcity-risk was not measured for Spot requests whose "
             f"machine type is not a valid machine type name: {', '.join(invalid_shape_owners)}"
         )
-    if unqueryable:
+    if unqueryable and not region_withheld:
         limitations.append(
             f"spot-scarcity-risk could not be measured for Spot requests that "
             f"name no machine type, which `capacity-history` has no way to "
@@ -6475,6 +6484,7 @@ def collect_project(
     scope_projects: frozenset[str] | None = None,
     scope_numbers: Callable[[frozenset[str]], ScopeNumbers] | None = None,
     pool_families: dict[str, set[str]] | None = None,
+    quota_unread_reason: str | None = None,
 ) -> dict | None:
     """One project's own reads: its reservations and its regional quotas.
     `scope_projects` is the install's declared scope (`shared_reservation_scope`),
@@ -6482,7 +6492,9 @@ def collect_project(
     `scope_numbers` the run's `ScopeNumberLookup` for consumers named by
     number. `pool_families` (`pool_families_by_region`) names the machine
     families each region's node pools run, so a family whose quota the
-    region's read does not list is named in `notes`."""
+    region's read does not list is named in `notes`. `quota_unread_reason`
+    is a merge's (`merge_records`): no regional quota is read, and
+    quota-exhaustion-risk is unevaluated for that reason."""
     res_argv = reservations_argv(project)
     reservations, res_result = run_and_gate(res_argv, run=run)
     if not cluster_regions and reservations is None and _api_disabled(res_result) and refusal_names_project(project, res_result.stderr, run=run):
@@ -6498,7 +6510,7 @@ def collect_project(
     unmeasured_families: list[str] = []
     # Sorted so the recorded command, and the order of any limitation, is the
     # same on every run.
-    for region in sorted(cluster_regions):
+    for region in sorted(cluster_regions) if quota_unread_reason is None else []:
         q_argv = region_quotas_argv(project, region)
         quotas, result, failure_detail = fetch_region_quotas(project, region, run=run)
         if quotas is None:
@@ -6546,6 +6558,8 @@ def collect_project(
         answered = f"; answered: {', '.join(quota_records)}" if quota_records else ""
         unevaluated["quota-exhaustion-risk"] = f"regional quota reads failed: {', '.join(failed_regions)}{answered}"
         limitations.append(f"quota-exhaustion-risk could not read these regions: {', '.join(failed_regions)}")
+    if quota_unread_reason is not None and cluster_regions:
+        unevaluated["quota-exhaustion-risk"] = quota_unread_reason
 
     commands = []
     candidates = []
@@ -6898,6 +6912,781 @@ def swept_kubeconfig(entry: dict) -> Path:
     return kubeconfig_path(str(entry.get("project") or ""), str(entry.get("name") or "").rpartition("/")[2], str(entry.get("location") or ""))
 
 
+# --------------------------------------------------------------------------- #
+# Profile work: a cluster child's record and the parent's merge (#10268)
+# --------------------------------------------------------------------------- #
+#
+# On the fleet-audit profile no task reads the whole fleet. Each `cluster`
+# child reads its own cluster with `collect_cluster` and prints one sealed
+# record (`--cluster-record`): the manifest entry the sweep would hold for it,
+# with the Config Connector read the sweep makes after it. One child per
+# project also carries the project's own `reservations list`
+# (`--project-reads`), the one project read the broker admits under a
+# cluster target. The parent (`--merge-records`) reads nothing: it runs the
+# project half on those reads, files §3.10(b)/(d) over every cluster as the
+# sweep does after its sweep, and prints the sweep's manifest shape, so
+# `audit_report.py precheck` and `finish --manifest-file` read it unchanged.
+# fleet_drift.py's split is the pattern; its comment says why a record is
+# sealed with its own digest.
+#
+# The region-level reads, spot-scarcity-risk's `capacity-history --region`
+# and quota-exhaustion-risk's `regions describe`, are not made under a cluster
+# target until #10272 settles where they go: both checks are recorded as
+# unevaluated, never as clean. The shared-reservation consumers' project
+# numbers (`ScopeNumberLookup`, a `projects describe` of other projects) are
+# not read either, so a shared reservation's excerpt names them unresolved.
+
+CLUSTER_RECORD_KIND = "fleet-stockout-cluster-record"
+CLUSTER_RECORD_VERSION = 1
+# The line a record is printed on starts with this, so a parent finds it in a
+# child's result whatever prose surrounds it.
+CLUSTER_RECORD_PREFIX = "FLEET_STOCKOUT_RECORD "
+# The longest record line a child prints and a parent reads. The gateway cuts
+# a child's whole result at 64 KiB, and the record shares that result with the
+# child's own prose and the worker's framing, so the line is held to 60 KiB to
+# leave room for them. A child whose line would be longer prints a record that
+# says so.
+RECORD_MAX_CHARS = 60 * 1024
+RECORD_TOO_LARGE_ERROR = "record too large"
+# `<project>/<location>/<cluster>`, each segment a DNS-1123 label, as
+# fleet_drift.RECORD_TARGET holds it.
+_RECORD_LABEL = r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?"
+RECORD_TARGET = re.compile(rf"\A(?:[a-z0-9.-]+:)?{_RECORD_LABEL}/{_RECORD_LABEL}/{_RECORD_LABEL}\Z")
+# The keys a record holds, besides its digest.
+RECORD_KEYS = frozenset({
+    "kind", "version", "checks_revision", "target", "project", "error", "entry",
+    "config_connector_read", "project_reads", "listing_error",
+})
+# A command a record carries once: the object dump is the record of most
+# checks, and a later check's entry names the earlier one under this key
+# rather than repeating ~1 KB of command.
+RECORD_SAME_AS_KEY = "same_as"
+RECORD_COMMAND_KEYS = frozenset({"check", "command", "rc", "duration_s", "output_sha256"})
+RECORD_CANDIDATE_KEYS = frozenset({
+    "check", "namespace", "object", "severity", "excerpt", "impact", "needs_triage", "impact_authoritative", "command",
+})
+RECORD_KCC_FIELDS = (kcc_health.UNREADY_FIELD, kcc_health.UNREAD_FIELD, kcc_health.KINDS_READ_FIELD)
+RECORD_ENTRY_KEYS = frozenset({
+    "name", "project", "location", "autopilot", "has_nap", "outcome", "commands", "candidates",
+    "limitations", "checks_not_applicable", "checks_unevaluated", kcc_health.ADDON_FIELD,
+    RESERVED_POOLS_KEY, RESERVED_CLASSES_KEY, RESERVATION_SIGN_GROUPS_KEY, *RECORD_KCC_FIELDS,
+})
+RECORD_NOT_COLLECTED_ENTRY_KEYS = frozenset({
+    "name", "project", "location", "autopilot", "has_nap", "outcome", "error", kcc_health.CLUSTER_STATUS_FIELD,
+})
+RECORD_OUTCOMES = frozenset({COLLECTED_OUTCOME, UNREACHABLE_OUTCOME, GATE_FAILED_OUTCOME})
+RECORD_RESERVED_POOL_KEYS = frozenset({"pool", "zones", "reservations", RESERVED_POOL_GROUPS_KEY, "command"})
+RECORD_RESERVED_CLASS_KEYS = frozenset({"class", "rule", "reservations", "command"})
+RECORD_PROJECT_READS_KEYS = frozenset({"reservations"})
+# What a child carries in place of the project's reads when they would not fit
+# under RECORD_MAX_CHARS: `{"error": PROJECT_READS_TOO_LARGE}`.
+PROJECT_READS_TOO_LARGE = "the project's reservations read was too large for the record"
+RECORD_READ_KEYS = frozenset({"argv", "rc", "stdout", "stderr", "duration_s", "output_sha256"})
+RECORD_KCC_REASONS = (kcc_health.READ_BY_FLAG, kcc_health.READ_IN_FLIGHT)
+# Why the region-level checks are unevaluated on profile work (#10272).
+REGION_READ_UNDECIDED_REASON = "region-level read under a cluster target is undecided (#10272)"
+# The project half a merge evaluates from a --project-reads child.
+PROJECT_RESERVATION_CHECK = "reservation-mismatch-risk"
+NO_PROJECT_READS_REASON = (
+    "no cluster child of project {project} carried the project's reads (--project-reads), so its "
+    "reservations were not read"
+)
+SEVERAL_PROJECT_READS_REASON = (
+    "{count} cluster children of project {project} carried the project's reads (--project-reads), "
+    "where exactly one must, so none was used"
+)
+# A declared project no cluster child was delegated for: nothing reads its
+# reservations under a cluster target (#6667).
+REFUSED_PROJECT_READS_REASON = "the project reads record from {target} was refused: {reason}"
+INCOMPLETE_LISTING_REASON = (
+    "the clusters list of the child that carried the project's reads ({target}) was incomplete, so a "
+    "reservation a silent zone's cluster consumes would read as unused: {error}"
+)
+# Without --scope-projects the merge does not know the run's projects: a
+# project with no cluster, which the sweep reads for its reservations, has no
+# child, and a reservation it owns is compared with nothing.
+NO_DECLARED_SCOPE_REASON = (
+    "the merge was given no declared scope (--scope-projects), so the reservations of a project with "
+    "no cluster were not read, and an idle one there or a pool's reservation it owns went unchecked"
+)
+NO_CLUSTER_TARGET_REASON = (
+    "project {project} has no cluster, so no cluster child read its reservations; a project with no "
+    "cluster has no target on profile work (#6667)"
+)
+
+
+def _canonical(value: object) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+
+
+def record_digest(body: dict) -> str:
+    """sha256 of a record's canonical JSON, its digest left out."""
+    return hashlib.sha256(_canonical({k: v for k, v in body.items() if k != "digest"}).encode()).hexdigest()
+
+
+def seal_record(body: dict) -> str:
+    """The record's line: the prefix, then its canonical JSON with its digest."""
+    sealed = dict(body)
+    sealed["digest"] = record_digest(body)
+    return CLUSTER_RECORD_PREFIX + _canonical(sealed)
+
+
+def record_lines(text: str) -> list[str]:
+    """Each record's JSON in a child's result, found by its prefix."""
+    out = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith(CLUSTER_RECORD_PREFIX):
+            out.append(stripped[len(CLUSTER_RECORD_PREFIX):])
+    return out
+
+
+def _empty_record(project: str, target: str) -> dict:
+    return {
+        "kind": CLUSTER_RECORD_KIND,
+        "version": CLUSTER_RECORD_VERSION,
+        "checks_revision": CHECKS_REVISION,
+        "target": target,
+        "project": project,
+        "error": None,
+        "entry": None,
+        "config_connector_read": False,
+        "project_reads": None,
+        "listing_error": None,
+    }
+
+
+def _record_entry(entry: dict) -> dict:
+    """The manifest entry as a record carries it: a candidate's `impact` left
+    off when it is `IMPACT[check]`, which the merge writes back, and each
+    repeated command named once (RECORD_SAME_AS_KEY). `_restored_entry` undoes
+    both."""
+    out = dict(entry)
+    if isinstance(out.get("candidates"), list):
+        out["candidates"] = [
+            {k: v for k, v in c.items() if k != "impact"}
+            if c.get("impact") == IMPACT.get(c.get("check")) and not c.get("impact_authoritative")
+            else c
+            for c in out["candidates"]
+        ]
+    if isinstance(out.get("commands"), list):
+        first: dict[str, str] = {}
+        commands = []
+        for command in out["commands"]:
+            key = _canonical({k: v for k, v in command.items() if k != "check"})
+            if key in first:
+                commands.append({"check": command["check"], RECORD_SAME_AS_KEY: first[key]})
+            else:
+                first[key] = command["check"]
+                commands.append(command)
+        out["commands"] = commands
+    return out
+
+
+def _restored_entry(entry: dict) -> dict:
+    """A record's entry as the sweep holds it: each command named by
+    RECORD_SAME_AS_KEY written out, and each candidate's `impact` back where
+    `_emit` puts it."""
+    if entry.get("outcome") != COLLECTED_OUTCOME:
+        return entry
+    by_check: dict[str, dict] = {}
+    commands = []
+    for command in entry["commands"]:
+        if RECORD_SAME_AS_KEY in command:
+            command = {"check": command["check"], **{k: v for k, v in by_check[command[RECORD_SAME_AS_KEY]].items() if k != "check"}}
+        else:
+            by_check[command["check"]] = command
+        commands.append(command)
+    entry["commands"] = commands
+    candidates = []
+    for candidate in entry["candidates"]:
+        if "impact" in candidate:
+            candidates.append(candidate)
+            continue
+        restored = {}
+        for key, value in candidate.items():
+            restored[key] = value
+            if key == "excerpt":
+                restored["impact"] = IMPACT[candidate["check"]]
+        candidates.append(restored)
+    entry["candidates"] = candidates
+    return entry
+
+
+def _read_for_record(argv: list[str], result: Run) -> dict:
+    """One read as a record carries it, under the argv it was asked with.
+    JSON output is re-encoded compactly (gcloud indents it), with the digest
+    of the output as printed, which is what the sweep's `commands` record."""
+    stdout = result.stdout
+    if stdout.strip():
+        try:
+            stdout = json.dumps(json.loads(stdout), separators=(",", ":"))
+        except ValueError:
+            stdout = result.stdout
+    return {
+        "argv": list(argv),
+        "rc": result.rc,
+        "stdout": stdout,
+        "stderr": result.stderr,
+        "duration_s": round(result.duration_s, 2),
+        "output_sha256": output_digest(result.stdout),
+    }
+
+
+def _run_from_record(read: dict) -> Run:
+    return Run(list(read["argv"]), read["rc"], read["stdout"], read["stderr"], float(read["duration_s"]))
+
+
+def cluster_record(
+    project: str,
+    location: str,
+    cluster: str,
+    *,
+    run: RunFn = default_run,
+    project_reads: bool = False,
+    config_connector: str | bool = False,
+    started: float | None = None,
+) -> dict:
+    """One cluster's record, for the parent's merge (unsealed: `seal_record`).
+
+    A `cluster` child's broker holds `clusters list` to the child's own
+    cluster; the record keeps only the named one either way. A cluster the
+    listing returns as not running is recorded as the sweep records it.
+    `config_connector` is `kcc_health.read_reason`'s answer: when set, the
+    Config Connector read the sweep makes after its sweep is made here, on
+    this cluster, inside the budget that starts at `started`."""
+    run = _describing_once(run)
+    target = target_name(project, location, cluster)
+    body = _empty_record(project, target)
+    listing_error: str | None = None
+    running: list[dict] = []
+    not_running: list[dict] = []
+    try:
+        running, not_running = enumerate_clusters(project, run=run)
+    except IncompleteEnumeration as exc:
+        # A zone that did not answer is another cluster's loss, not this one's.
+        running, not_running, listing_error = exc.running, exc.not_running, str(exc)
+    except RuntimeError as exc:
+        listing_error = str(exc)
+    mine = [c for c in running if c.get("name") == cluster and (c.get("location") or "") == location]
+    stopped = [e for e in not_running if e.get("name") == target]
+    entry: dict | None = None
+    if mine:
+        try:
+            entry = collect_cluster(mine[0], run=run, region_reads=False)
+        except Exception as exc:  # noqa: BLE001 -- see crashed_entry
+            entry = crashed_entry(mine[0], exc)
+    elif stopped:
+        entry = {k: v for k, v in stopped[0].items() if k != DR_NOT_RUNNING_CLUSTER_KEY}
+    else:
+        body["error"] = (listing_error or f"`clusters list --project {project}` did not return {location}/{cluster}")[:ERROR_EXCERPT_CHARS]
+    body["config_connector_read"] = config_connector
+    if listing_error:
+        body["listing_error"] = listing_error[:ERROR_EXCERPT_CHARS]
+    if entry is not None:
+        if config_connector:
+            kcc_health.annotate_manifest(
+                {"clusters": [entry]},
+                deadline=kcc_health.run_deadline(time.monotonic() if started is None else started),
+                mapper=map,
+                kubeconfig_for=swept_kubeconfig,
+                kinds=kcc_health.CONTAINER_KINDS,
+            )
+        body["entry"] = _record_entry(entry)
+    if project_reads:
+        argv = reservations_argv(project)
+        _, result = run_and_gate(argv, run=run)
+        body["project_reads"] = {"reservations": _read_for_record(argv, result)}
+    return body
+
+
+def _strs(value: object) -> bool:
+    return isinstance(value, list) and all(isinstance(s, str) for s in value)
+
+
+def _dicts(value: object) -> bool:
+    return isinstance(value, list) and all(isinstance(d, dict) for d in value)
+
+
+def _is_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_number(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+# The type of each Config Connector field a record's entry carries.
+_RECORD_KCC_VALUES = {
+    kcc_health.UNREADY_FIELD: _dicts,
+    kcc_health.UNREAD_FIELD: lambda v: isinstance(v, str),
+    kcc_health.KINDS_READ_FIELD: _strs,
+}
+
+
+def parse_record(text: str) -> tuple[dict | None, str, str]:
+    """A record line's body, the target it claims, and why it was refused.
+
+    The body is None when the record is refused; the claimed target is "" when
+    even that can't be read. Nothing in a refused record is merged."""
+    if len(text) > RECORD_MAX_CHARS:
+        return None, "", "the record is longer than a child's result can carry"
+    try:
+        body = json.loads(text)
+    except (ValueError, RecursionError):
+        return None, "", "the record is not JSON"
+    if not isinstance(body, dict):
+        return None, "", "the record is not a JSON object"
+    target = body.get("target")
+    claimed = target if isinstance(target, str) and RECORD_TARGET.match(target) else ""
+    if body.get("kind") != CLUSTER_RECORD_KIND or body.get("version") != CLUSTER_RECORD_VERSION:
+        return None, claimed, "the record is not a version-1 fleet-stockout cluster record"
+    if set(body) != RECORD_KEYS | {"digest"}:
+        return None, claimed, "the record's keys are not a cluster record's"
+    if body.get("digest") != record_digest(body):
+        return None, claimed, "the record failed its digest check (changed or cut short on the way)"
+    if body["checks_revision"] != CHECKS_REVISION:
+        return None, claimed, f"the record was collected by collector revision {str(body['checks_revision'])[:REVISION_DIGEST_CHARS]}, not this one"
+    problem = _record_shape_problem(body, claimed)
+    if problem:
+        return None, claimed, problem
+    return body, claimed, ""
+
+
+def _reserved_pools_problem(pools: object) -> str:
+    if not _dicts(pools):
+        return "the record's reserved node pools are not a list of objects"
+    for pool in pools:
+        if set(pool) != RECORD_RESERVED_POOL_KEYS:
+            return "the record's reserved node pool is not the collector's shape"
+        if not (isinstance(pool["pool"], str) and isinstance(pool["command"], str) and _strs(pool["zones"]) and _strs(pool[RESERVED_POOL_GROUPS_KEY])):
+            return "the record's reserved node pool has a value of the wrong type"
+        if not isinstance(pool["reservations"], list) or not all(_strs(r) and len(r) == 2 for r in pool["reservations"]):
+            return "the record's reserved node pool names its reservations in another shape"
+    return ""
+
+
+def _reserved_classes_problem(rules: object) -> str:
+    if not _dicts(rules):
+        return "the record's reserved ComputeClass rules are not a list of objects"
+    for rule in rules:
+        if set(rule) != RECORD_RESERVED_CLASS_KEYS:
+            return "the record's reserved ComputeClass rule is not the collector's shape"
+        if not (isinstance(rule["class"], str) and _is_int(rule["rule"]) and isinstance(rule["command"], str) and isinstance(rule["reservations"], list)):
+            return "the record's reserved ComputeClass rule has a value of the wrong type"
+        for r in rule["reservations"]:
+            if not (isinstance(r, list) and len(r) == 4 and isinstance(r[0], str) and isinstance(r[1], str) and _strs(r[2]) and isinstance(r[3], str)):
+                return "the record's reserved ComputeClass rule names its reservations in another shape"
+    return ""
+
+
+def _entry_problem(entry: object, claimed: str, project: str, location: str) -> str:
+    if not isinstance(entry, dict):
+        return "the record's entry is not an object"
+    if (entry.get("name"), entry.get("project"), entry.get("location")) != (claimed, project, location):
+        return "the record's entry is not its target"
+    for key in ("autopilot", "has_nap", kcc_health.ADDON_FIELD):
+        if key in entry and not isinstance(entry[key], bool):
+            return f"the record's entry has a {key} that is not true or false"
+    outcome = entry.get("outcome")
+    if outcome not in RECORD_OUTCOMES:
+        return "the record's entry has an outcome the collector doesn't give"
+    if outcome != COLLECTED_OUTCOME:
+        if set(entry) - RECORD_NOT_COLLECTED_ENTRY_KEYS or not isinstance(entry.get("error"), str):
+            return "the record's uncollected entry is not the shape the collector gives one"
+        if kcc_health.CLUSTER_STATUS_FIELD in entry and not isinstance(entry[kcc_health.CLUSTER_STATUS_FIELD], str):
+            return "the record's uncollected entry has a cluster status that is not text"
+        return ""
+    if set(entry) - RECORD_ENTRY_KEYS:
+        return "the record's entry carries fields an entry doesn't"
+    candidates, commands = entry.get("candidates"), entry.get("commands")
+    if not _dicts(candidates) or not _dicts(commands):
+        return "the record's entry has candidates or commands that are not lists of objects"
+    for c in candidates:
+        if c.get("check") not in IMPACT or set(c) - RECORD_CANDIDATE_KEYS:
+            return "the record's entry has a candidate for no check of this audit"
+        if not all(isinstance(c.get(k), str) for k in ("namespace", "object", "severity", "excerpt")):
+            return "the record's entry has a candidate whose fields are not text"
+        if any(k in c and not isinstance(c[k], str) for k in ("impact", "command")):
+            return "the record's entry has a candidate whose fields are not text"
+        if c.get("needs_triage") is not None and not isinstance(c["needs_triage"], str):
+            return "the record's entry has a candidate whose triage is not text"
+        if "impact_authoritative" in c and not isinstance(c["impact_authoritative"], bool):
+            return "the record's entry has a candidate whose impact mark is not true or false"
+    written: set[str] = set()
+    for cmd in commands:
+        if RECORD_SAME_AS_KEY in cmd:
+            if set(cmd) != {"check", RECORD_SAME_AS_KEY} or not isinstance(cmd["check"], str) or cmd[RECORD_SAME_AS_KEY] not in written:
+                return "the record's entry names a command it does not hold"
+            continue
+        if set(cmd) - RECORD_COMMAND_KEYS or not (isinstance(cmd.get("check"), str) and isinstance(cmd.get("command"), str) and _is_int(cmd.get("rc"))):
+            return "the record's entry has a command that is not the collector's shape"
+        written.add(cmd["check"])
+    if "limitations" in entry and not isinstance(entry["limitations"], str):
+        return "the record's entry has limitations that are not text"
+    for key in ("checks_not_applicable", "checks_unevaluated"):
+        if key in entry and not (_dicts(entry[key]) and all(isinstance(d.get("check"), str) and isinstance(d.get("reason"), str) for d in entry[key])):
+            return f"the record's entry has a {key} that is not a list of checks with reasons"
+    if RESERVED_POOLS_KEY in entry and (problem := _reserved_pools_problem(entry[RESERVED_POOLS_KEY])):
+        return problem
+    if RESERVED_CLASSES_KEY in entry and (problem := _reserved_classes_problem(entry[RESERVED_CLASSES_KEY])):
+        return problem
+    if RESERVATION_SIGN_GROUPS_KEY in entry and not _strs(entry[RESERVATION_SIGN_GROUPS_KEY]):
+        return "the record's autoscaler instance groups are not a list of names"
+    if not all(_RECORD_KCC_VALUES[k](entry[k]) for k in RECORD_KCC_FIELDS if k in entry):
+        return "the record's Config Connector read holds a value of the wrong type"
+    return ""
+
+
+def _project_reads_problem(reads: object, project: str) -> str:
+    if reads is None:
+        return ""
+    if reads == {"error": PROJECT_READS_TOO_LARGE}:
+        return ""
+    if not isinstance(reads, dict) or set(reads) != RECORD_PROJECT_READS_KEYS:
+        return "the record's project reads are not the collector's shape"
+    read = reads["reservations"]
+    if not isinstance(read, dict) or set(read) != RECORD_READ_KEYS:
+        return "the record's reservations read is not the collector's shape"
+    if read["argv"] != reservations_argv(project):
+        return "the record's reservations read is not its project's `reservations list`"
+    if not (_is_int(read["rc"]) and isinstance(read["stdout"], str) and isinstance(read["stderr"], str)
+            and _is_number(read["duration_s"]) and isinstance(read["output_sha256"], str)):
+        return "the record's reservations read has a value of the wrong type"
+    return ""
+
+
+def _record_shape_problem(body: dict, claimed: str) -> str:
+    """Why a record whose digest holds can't be merged, or "".
+
+    A digest proves only that the record arrived as some writer sealed it;
+    these hold what a record may say about its cluster."""
+    if not claimed:
+        return "the record names no cluster"
+    project, location, _name = claimed.split(QUALIFIED_TARGET_SEPARATOR)
+    if body["project"] != project:
+        return "the record's project is not its target's"
+    if body["error"] is not None and not isinstance(body["error"], str):
+        return "the record's error is not text"
+    entry = body["entry"]
+    if entry is None:
+        if not body["error"]:
+            return "the record holds no cluster and says no reason"
+    elif problem := _entry_problem(entry, claimed, project, location):
+        return problem
+    if body["listing_error"] is not None and not isinstance(body["listing_error"], str):
+        return "the record's listing error is not text"
+    read = body["config_connector_read"]
+    if not (read is False or (isinstance(read, str) and read in RECORD_KCC_REASONS)):
+        return "the record's Config Connector read reason is not one the collector gives"
+    return _project_reads_problem(body["project_reads"], project)
+
+
+def _gate_failed_cluster(target: str, error: str) -> dict:
+    project, location, _ = target.split(QUALIFIED_TARGET_SEPARATOR)
+    return {"name": target, "project": project, "location": location, "outcome": GATE_FAILED_OUTCOME, "error": error[:ERROR_EXCERPT_CHARS]}
+
+
+def _gate_failed_project(project: str, error: str) -> dict:
+    return {"name": f"{PROJECT_TARGET_PREFIX}{project}", "project": project, "location": "global", "outcome": GATE_FAILED_OUTCOME, "error": error[:ERROR_EXCERPT_CHARS]}
+
+
+def _target_sort_key(target: str) -> tuple[str, ...]:
+    return tuple(target.split(QUALIFIED_TARGET_SEPARATOR))
+
+
+def _merged_project_entry(project: str, regions: set[str], reads: dict) -> dict | None:
+    """`collect_project` over the --project-reads child's `reservations list`,
+    reading nothing live: no regional quota (`REGION_READ_UNDECIDED_REASON`)
+    and no consumer project numbers."""
+    read = reads["reservations"]
+    recorded = _run_from_record(read)
+
+    def replay(argv: list[str], **kwargs) -> Run:
+        if argv == read["argv"]:
+            return recorded
+        raise RuntimeError(f"the merge reads nothing, and was asked to run {shlex.join(argv)}")
+
+    entry = collect_project(
+        project, regions, run=replay, scope_projects=shared_reservation_scope(None), scope_numbers=None,
+        quota_unread_reason=REGION_READ_UNDECIDED_REASON,
+    )
+    if entry and entry.get("outcome") == COLLECTED_OUTCOME:
+        # The digest of the output as gcloud printed it, as the sweep records it.
+        printed = shlex.join(read["argv"])
+        for command in entry["commands"]:
+            if command["command"] == printed:
+                command["output_sha256"] = read["output_sha256"]
+    return entry
+
+
+def _unevaluated_project_entry(project: str, reason: str, *, quota: dict) -> dict:
+    """A project whose reservations no child read: reservation-mismatch-risk
+    unevaluated, never silently clean, and quota-exhaustion-risk as `quota`
+    places it (`{"checks_unevaluated" | "checks_not_applicable": reason}`)."""
+    entry: dict = {
+        "name": f"{PROJECT_TARGET_PREFIX}{project}",
+        "project": project,
+        "location": "global",
+        "outcome": COLLECTED_OUTCOME,
+        "commands": [],
+        "candidates": [],
+        "limitations": f"{PROJECT_RESERVATION_CHECK}'s idle-capacity form could not be measured: {reason}",
+    }
+    unevaluated = [{"check": PROJECT_RESERVATION_CHECK, "reason": reason}]
+    for bucket, why in quota.items():
+        if bucket == "checks_unevaluated":
+            unevaluated.append({"check": "quota-exhaustion-risk", "reason": why})
+        else:
+            entry[bucket] = [{"check": "quota-exhaustion-risk", "reason": why}]
+    entry["checks_unevaluated"] = sorted(unevaluated, key=lambda e: e["check"])
+    return entry
+
+
+def _dr_parity_unevaluated(dr_region: str | None) -> dict:
+    """`collect_dr_region_parity`'s report shape for a merge, which reads no
+    region: the parity check asked for and not evaluated (#10272)."""
+    return {
+        "check": DR_PARITY_CHECK_NAME,
+        "note": DR_QUOTA_CAPACITY_SEPARATION_NOTE,
+        "pairs_evaluated": [],
+        "findings": [],
+        "unevaluated": [{"primary_cluster": "", "dr_region": dr_region or "", "reason": REGION_READ_UNDECIDED_REASON}],
+        "limitations": [f"{DR_PARITY_CHECK_NAME} was not evaluated: {REGION_READ_UNDECIDED_REASON}"],
+        NOTES_KEY: [],
+        "commands": [],
+    }
+
+
+def _claims_project_reads(text: str) -> bool:
+    """Whether a refused record's JSON, whatever else is wrong with it, says
+    it carried its project's reads: so the project's gap names the refusal."""
+    try:
+        body = json.loads(text)
+    except (ValueError, RecursionError):
+        return False
+    return isinstance(body, dict) and bool(body.get("project_reads"))
+
+
+def _owners_named(bodies) -> frozenset[str]:
+    """Every owner project a record's reserved pools and class rules name."""
+    owners: set[str] = set()
+    for body in bodies:
+        entry = body["entry"] or {}
+        for pool in entry.get(RESERVED_POOLS_KEY) or []:
+            owners.update(r[0] for r in pool["reservations"])
+        for rule in entry.get(RESERVED_CLASSES_KEY) or []:
+            owners.update(r[0] for r in rule["reservations"])
+    return frozenset(owners)
+
+
+def _unevaluate_reservations(entry: dict, reason: str) -> None:
+    """reservation-mismatch-risk unevaluated on a project entry, its record
+    gone and its findings kept, as a failed read of a region is filed."""
+    entry["commands"] = [c for c in entry["commands"] if c["check"] != PROJECT_RESERVATION_CHECK]
+    unevaluated = [e for e in entry.get("checks_unevaluated", []) if e["check"] != PROJECT_RESERVATION_CHECK]
+    earlier = next((e["reason"] for e in entry.get("checks_unevaluated", []) if e["check"] == PROJECT_RESERVATION_CHECK), None)
+    unevaluated.append({"check": PROJECT_RESERVATION_CHECK, "reason": f"{earlier}; {reason}" if earlier else reason})
+    entry["checks_unevaluated"] = sorted(unevaluated, key=lambda e: e["check"])
+    entry["limitations"] = "; ".join([*filter(None, [entry.get("limitations")]), f"{PROJECT_RESERVATION_CHECK} could not be judged: {reason}"])
+
+
+def merge_records(
+    results: list[tuple[str, str]],
+    *,
+    dr_region: str | None = None,
+    knowledge_dir: Path | str | None = None,
+) -> dict:
+    """The manifest a parent writes from its children's records.
+
+    `results` pairs each cluster the parent delegated with that child's result
+    text. It reads nothing itself. A child's result counts only when it holds
+    exactly one record, readable and naming the cluster the child was
+    delegated; anything else (no record, a refused or cut one, a record for
+    another cluster, two records, one over the size a result carries) makes
+    that cluster a `gate-failed` row and touches no other cluster.
+
+    Each project's entry is built from the one record of the project that
+    carries its reads (--project-reads); with none, or several, its
+    reservation check is unevaluated, and so is a pool's or class's
+    comparison with that project's reservations. quota-exhaustion-risk is
+    unevaluated on every project (#10272), and so is DR parity when
+    `dr_region` or `knowledge_dir` asks for it. The clusters are ordered by
+    project, location and name, and nothing in the digested part names when
+    the merge ran, so two merges of the same records digest the same in any
+    order."""
+    started_at = time.strftime(MANIFEST_TIMESTAMP_FORMAT, time.gmtime())
+    good: dict[str, dict] = {}
+    refused: dict[str, str] = {}
+    # In the order the parent gave them; sorted below.
+    seen: dict[str, None] = {}
+    # The refused records that said they carried their project's reads.
+    refused_readers: dict[str, str] = {}
+    for target, text in results:
+        if target in seen:
+            refused[target] = "the parent holds two results for this cluster"
+            continue
+        seen[target] = None
+        lines = record_lines(text)
+        if not lines:
+            refused[target] = "the child's result carried no record"
+            continue
+        if len(lines) > 1:
+            refused[target] = f"the child's result carried {len(lines)} records, not one"
+            continue
+        try:
+            body, claimed, reason = parse_record(lines[0])
+        except RecursionError:
+            body, claimed, reason = None, "", "the record nests deeper than the merge reads"
+        if body is None:
+            refused[target] = reason
+            if _claims_project_reads(lines[0]):
+                refused_readers[target] = reason
+        elif claimed != target:
+            refused[target] = "the child's record names another cluster than the one it was delegated"
+        else:
+            good[target] = body
+    for target in refused:
+        good.pop(target, None)
+
+    targets_by_project: dict[str, list[str]] = {}
+    for target in seen:
+        targets_by_project.setdefault(target.split(QUALIFIED_TARGET_SEPARATOR)[0], []).append(target)
+    # The sweep's swept set is every project it listed. With a declared scope
+    # that is the scope; without one the merge cannot know it, so every owner
+    # project a record names counts as swept, and one whose reservations no
+    # child read leaves its comparison unevaluated, never "outside the run".
+    scoped = declared_scope.projects is not None
+    swept = frozenset(targets_by_project) | frozenset(declared_scope.projects or ())
+    if not scoped:
+        swept |= _owners_named(good.values())
+
+    cluster_rows: list[tuple[str, dict]] = []
+    project_entries: list[dict] = []
+    for project in sorted(targets_by_project):
+        targets = sorted(targets_by_project[project], key=_target_sort_key)
+        for target in targets:
+            body = good.get(target)
+            if body is None:
+                cluster_rows.append((target, _gate_failed_cluster(target, refused[target])))
+            elif body["entry"] is None:
+                cluster_rows.append((target, _gate_failed_cluster(target, body["error"])))
+            else:
+                cluster_rows.append((target, _restored_entry(json.loads(_canonical(body["entry"])))))
+        readers = [t for t in targets if t in good and good[t]["project_reads"] is not None]
+        refused_reader = next((t for t in targets if t in refused_readers), None)
+        reader = good[readers[0]] if len(readers) == 1 else None
+        if len(readers) > 1:
+            reason = SEVERAL_PROJECT_READS_REASON.format(count=len(readers), project=project)
+        elif not readers and refused_reader:
+            reason = REFUSED_PROJECT_READS_REASON.format(target=refused_reader, reason=refused_readers[refused_reader])
+        elif not readers:
+            reason = NO_PROJECT_READS_REASON.format(project=project)
+        elif "error" in reader["project_reads"]:
+            reason = reader["project_reads"]["error"]
+        elif reader["listing_error"]:
+            # The sweep holds back a project whose listing came back incomplete.
+            reason = INCOMPLETE_LISTING_REASON.format(target=readers[0], error=reader["listing_error"])
+        else:
+            reason = ""
+        if reason:
+            project_entries.append(_unevaluated_project_entry(project, reason, quota={"checks_unevaluated": REGION_READ_UNDECIDED_REASON}))
+            continue
+        regions = {region_of(t.split(QUALIFIED_TARGET_SEPARATOR)[1]) for t in targets}
+        try:
+            entry = _merged_project_entry(project, regions, reader["project_reads"])
+        except Exception as exc:  # noqa: BLE001 -- see crashed_project_error
+            entry = _gate_failed_project(project, crashed_project_error(project, exc))
+        if entry and not scoped and entry.get("outcome") == COLLECTED_OUTCOME:
+            _unevaluate_reservations(entry, NO_DECLARED_SCOPE_REASON)
+        if entry:
+            project_entries.append(entry)
+    for project in sorted(frozenset(declared_scope.projects or ()) - frozenset(targets_by_project)):
+        project_entries.append(
+            _unevaluated_project_entry(
+                project, NO_CLUSTER_TARGET_REASON.format(project=project),
+                quota={"checks_not_applicable": NO_CLUSTER_QUOTA_REASON.format(project=project)},
+            )
+        )
+
+    zones_by_project = {e["project"]: e.pop(RESERVATION_ZONES_KEY) for e in project_entries if RESERVATION_ZONES_KEY in e}
+    cluster_entries: list[dict] = []
+    for target, row in cluster_rows:
+        try:
+            file_reserved_pools(row, zones_by_project, swept)
+            file_reserved_classes(row, zones_by_project, swept)
+        except Exception as exc:  # noqa: BLE001 -- a child's values, not this code's state
+            row = _gate_failed_cluster(target, f"the merge could not read the record's cluster ({type(exc).__name__})")
+        cluster_entries.append(row)
+
+    manifest: dict = {
+        "version": MANIFEST_VERSION,
+        "checks_revision": CHECKS_REVISION,
+        "audit": AUDIT_ID,
+        "started_at": started_at,
+        "finished_at": time.strftime(MANIFEST_TIMESTAMP_FORMAT, time.gmtime()),
+    }
+    if not good:
+        manifest["error"] = (
+            f"no cluster could be read: {len(refused)} child record(s) were refused or missing"
+            if refused else "no child record to merge"
+        )
+    manifest["clusters"] = cluster_entries + project_entries
+    reasons = sorted({body["config_connector_read"] for body in good.values() if body["config_connector_read"]})
+    manifest[kcc_health.READ_STAMP_FIELD] = reasons[0] if reasons else False
+    if (dr_region and dr_region.strip()) or (knowledge_dir is not None and str(knowledge_dir).strip()):
+        manifest[DR_PARITY_REPORT_KEY] = _dr_parity_unevaluated(dr_region)
+    return manifest
+
+
+def _fitted_record(body: dict) -> tuple[dict, str]:
+    """A record over RECORD_MAX_CHARS cut to fit, and its line. The project's
+    reads go first, replaced by a marker the merge reports as the project's
+    gap; then the cluster's entry, as RECORD_TOO_LARGE_ERROR, with the
+    project's reads back when they fit without it."""
+    reads = body["project_reads"]
+    candidates = []
+    if reads is not None:
+        candidates.append({**body, "project_reads": {"error": PROJECT_READS_TOO_LARGE}})
+    cut = {**body, "entry": None, "error": RECORD_TOO_LARGE_ERROR}
+    candidates.append(cut)
+    if reads is not None:
+        candidates.append({**cut, "project_reads": {"error": PROJECT_READS_TOO_LARGE}})
+    for candidate in candidates:
+        line = seal_record(candidate)
+        if len(line) <= RECORD_MAX_CHARS:
+            return candidate, line
+    return candidates[-1], seal_record(candidates[-1])
+
+
+def _print_cluster_record(args: argparse.Namespace) -> int:
+    """`--cluster-record`: one cluster's record, printed by the process that
+    read it, so no file a model writes stands between the read and the line."""
+    started = time.monotonic()
+    from collect import usable_kubeconfig_dir  # noqa: PLC0415 -- the one rule for the shared directory, in collect.py
+
+    shared_note = usable_kubeconfig_dir(KUBECONFIG_DIR)
+    if shared_note:
+        log(f"{KUBECONFIG_DIR}: {shared_note}")
+    # default_run read here, not bound at definition, so a test's patch holds.
+    body = cluster_record(
+        args.project, args.location, args.cluster, run=default_run, project_reads=args.project_reads,
+        config_connector=kcc_health.read_reason(args.config_connector, AUDIT_ID), started=started,
+    )
+    line = seal_record(body)
+    if len(line) > RECORD_MAX_CHARS:
+        log(
+            f"WARNING: {body['target']}: the record is {len(line)} characters, over the {RECORD_MAX_CHARS} a "
+            f"child's result carries; printing one that says so, which the merge reports as this cluster's gap"
+        )
+        body, line = _fitted_record(body)
+    print(line)
+    if body["error"]:
+        log(f"WARNING: {body['error']}")
+        return 1
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--project", help="audit only this project (on an install with a declared scope, one the fleet_scope tool lists, passed with its collector_args); omit to sweep --scope-projects when given, else every project the credential can see")
@@ -6907,7 +7696,27 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--fixture-file", help="evaluate DR regional parity offline against a deterministic JSON fixture (no live cluster or gcloud reads)")
     fleet_scope_args.add_scope_arguments(parser)
     kcc_health.add_flag(parser)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--cluster-record", action="store_true", help="profile work: read the one cluster --project, --location and --cluster name and print its record for the parent's merge, instead of a manifest")
+    mode.add_argument("--merge-records", nargs="+", metavar="PROJECT/LOCATION/CLUSTER=FILE", help="profile work: read nothing; merge the children's results, each a cluster the parent delegated and the file holding that child's result, and print the manifest")
+    parser.add_argument("--location", help="with --cluster-record: the cluster's location")
+    parser.add_argument("--cluster", help="with --cluster-record: the cluster's name")
+    parser.add_argument("--project-reads", action="store_true", help="with --cluster-record, on exactly one child per project: also read the project's own reservations (`gcloud compute reservations list`)")
     args = parser.parse_args(argv)
+    if args.cluster_record and not (args.project and args.location and args.cluster):
+        parser.error("--cluster-record needs --project, --location and --cluster")
+    if (args.location or args.cluster or args.project_reads) and not args.cluster_record:
+        parser.error("--location, --cluster and --project-reads go with --cluster-record")
+    if (args.cluster_record or args.merge_records) and args.fixture_file:
+        parser.error("--fixture-file goes with neither --cluster-record nor --merge-records")
+    if args.cluster_record and (args.dr_region or args.primary_region or args.knowledge_dir):
+        parser.error("--dr-region, --primary-region and --knowledge-dir go with the sweep or --merge-records")
+    if args.merge_records and args.project:
+        parser.error("--merge-records reads no project: its records name their clusters")
+    if args.merge_records and args.primary_region:
+        parser.error("--primary-region goes with the sweep: --merge-records evaluates no DR pair")
+    if args.merge_records and args.config_connector:
+        parser.error(f"{kcc_health.FLAG} goes with the sweep or --cluster-record: each child makes its own cluster's read")
     if args.fixture_file:
         try:
             report = collect_dr_region_parity(
@@ -6921,6 +7730,26 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(report, indent=2))
         return 0
     declared_scope.set(args.scope_projects, args.scope_unread, args.scope_exclude_clusters, args.scope_network_hosts)
+    if args.cluster_record:
+        return _print_cluster_record(args)
+    if args.merge_records:
+        results = []
+        for pair in args.merge_records:
+            target, sep, path = pair.partition("=")
+            if not sep or not path or not RECORD_TARGET.match(target):
+                parser.error(f"--merge-records takes PROJECT/LOCATION/CLUSTER=FILE, not {pair!r}")
+            try:
+                text = Path(path).read_text(errors="replace")
+            except OSError as exc:
+                log(f"WARNING: {path}: {exc}")
+                text = ""
+            results.append((target, text))
+        manifest = merge_records(results, dr_region=args.dr_region, knowledge_dir=args.knowledge_dir)
+        print(json.dumps(manifest, indent=2))
+        if manifest.get("error"):
+            log(f"WARNING: {manifest['error']}")
+            return 1
+        return 0
     # The Config Connector reads below end inside a budget measured from here.
     started = time.monotonic()
     manifest = collect_fleet(
