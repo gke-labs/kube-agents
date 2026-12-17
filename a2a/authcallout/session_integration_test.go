@@ -162,6 +162,7 @@ func checkPublish(t *testing.T, nc *nats.Conn, violations chan error, cases map[
 // run, which is a worse outcome than the hole being open, so it is asserted
 // first and in full.
 func TestASessionReachesEverythingItsOwnWorkNeeds(t *testing.T) {
+	t.Parallel()
 	h := startHarness(t, sessionMap, sessionTokens())
 	nc, violations := h.connectAs(t, podA, tokenPodA)
 
@@ -191,6 +192,7 @@ func TestASessionReachesEverythingItsOwnWorkNeeds(t *testing.T) {
 // The negative half, and the reason the narrowing exists. Everything here is
 // something the shared `worker` credential could do and a session must not.
 func TestASessionIsRefusedEverythingBeyondItsOwnTask(t *testing.T) {
+	t.Parallel()
 	h := startHarness(t, sessionMap, sessionTokens())
 	nc, violations := h.connectAs(t, podA, tokenPodA)
 
@@ -261,6 +263,7 @@ func TestASessionIsRefusedEverythingBeyondItsOwnTask(t *testing.T) {
 // its own legitimately-named consumer over another session's subjects and pull
 // their traffic through a consumer it is fully entitled to read.
 func TestASessionCannotFilterItsOwnConsumerOntoAnotherSessionsSubjects(t *testing.T) {
+	t.Parallel()
 	h := startHarness(t, sessionMap, sessionTokens())
 	nc, violations := h.connectAs(t, podA, tokenPodA)
 
@@ -276,6 +279,7 @@ func TestASessionCannotFilterItsOwnConsumerOntoAnotherSessionsSubjects(t *testin
 // Symmetry, so that neither result above is an artifact of which pod the test
 // happened to pick.
 func TestTwoSessionsOnOneServiceAccountAreRefusedOnEachOthersSubjects(t *testing.T) {
+	t.Parallel()
 	h := startHarness(t, sessionMap, sessionTokens())
 	a, aViolations := h.connectAs(t, podA, tokenPodA)
 	b, bViolations := h.connectAs(t, podB, tokenPodB)
@@ -296,6 +300,7 @@ func TestTwoSessionsOnOneServiceAccountAreRefusedOnEachOthersSubjects(t *testing
 // list as "unrestricted", so it would succeed at connect and then be allowed
 // to publish anywhere, reading in production as nothing at all.
 func TestASessionTokenBoundToNoPodIsRefusedAtConnect(t *testing.T) {
+	t.Parallel()
 	h := startHarness(t, sessionMap, sessionTokens())
 	if nc, err := nats.Connect(h.url, h.dial, nats.Token(tokenNoPod), nats.CustomInboxPrefix("_INBOX."+podA)); err == nil {
 		nc.Close()
@@ -308,6 +313,7 @@ func TestASessionTokenBoundToNoPodIsRefusedAtConnect(t *testing.T) {
 // carry dots, and a dotted one would silently shift every token position in
 // every grant.
 func TestASessionPodNameThatIsNotOneSubjectTokenIsRefusedAtConnect(t *testing.T) {
+	t.Parallel()
 	h := startHarness(t, sessionMap, sessionTokens())
 	if nc, err := nats.Connect(h.url, h.dial, nats.Token(tokenDotted), nats.CustomInboxPrefix("_INBOX.chat")); err == nil {
 		nc.Close()
@@ -320,6 +326,7 @@ func TestASessionPodNameThatIsNotOneSubjectTokenIsRefusedAtConnect(t *testing.T)
 // something; with every session connecting as "session" an incident could not
 // be attributed at all.
 func TestTheMintedUserIsNamedForThePodNotTheMapEntry(t *testing.T) {
+	t.Parallel()
 	h := startHarness(t, sessionMap, sessionTokens())
 	nc, _ := h.connectAs(t, podA, tokenPodA)
 	if err := nc.Flush(); err != nil {
@@ -357,6 +364,7 @@ func containsString(hay []string, needle string) bool {
 // else. This catches the shape where a refactor threads some ambient session
 // name through instead of the attested one.
 func TestSessionGrantsMentionNoPodButTheirOwn(t *testing.T) {
+	t.Parallel()
 	g, err := sessionGrants(podA)
 	if err != nil {
 		t.Fatalf("sessionGrants(%q): %v", podA, err)
@@ -395,6 +403,7 @@ func TestSessionGrantsMentionNoPodButTheirOwn(t *testing.T) {
 //     that checks Subject is not fooled into treating it as a message published
 //     to that inbox.
 func TestASessionCanRedirectAJetStreamDeliveryOffItsOwnGrants(t *testing.T) {
+	t.Parallel()
 	h := startHarness(t, sessionMap, sessionTokens())
 
 	gw, _ := h.connectAs(t, "gateway", gatewayToken)

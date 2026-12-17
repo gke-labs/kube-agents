@@ -227,6 +227,24 @@ spec:
                   minLength: 1
                   pattern: ^[A-Za-z][A-Za-z0-9_+-]*(/[A-Za-z0-9_+-]+)*$
                   type: string
+                writes:
+                  description: |-
+                    Writes are the write families the PlatformAgent's
+                    spec.schedules.unattendedWrites opts this schedule into, cut to the
+                    families its built-in takes. The operator copies them here so that the
+                    schedule shows them; nothing reads them to give a permit. Only a
+                    built-in schedule, one the PlatformAgent renders, may carry them: any
+                    other schedule that does is not accepted, and never runs.
+                  items:
+                    description: |-
+                      AgentScheduleWriteFamily is a family of writes an unattended run may ask
+                      for.
+                    enum:
+                      - proposal
+                    type: string
+                  maxItems: 4
+                  type: array
+                  x-kubernetes-list-type: set
               required:
                 - profileRef
                 - schedule

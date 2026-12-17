@@ -16,8 +16,8 @@
 Every change in `kube-agents` follows one loop: **an agent proposes a declarative change → a human
 approves it (PR merge) → the customer's CI/CD applies it (and the kube-agents controller reconciles agents).** Agents never mutate
 infrastructure directly, and **by default no change reaches a cluster without a human approving the
-merge.** Auto-merge is off unless a repository opts in through a rules file a human merges, and even
-then kube-agents never merges its own pull request (§2). "Autonomy" governs how the agent **proposes**, not whether a
+merge.** Auto-merge is off unless the install turns it on and a repository opts in through a rules file a human merges, and even
+then kube-agents never merges a pull request: it marks qualifying ones for the customer's pipeline to merge (§2). "Autonomy" governs how the agent **proposes**, not whether a
 human approves: the agent authors and opens PRs proactively for reversible, in-scope work; for
 destructive, irreversible, cross-scope, or high-sensitivity actions it additionally **halts and flags
 for the specific tier authority** (§2.2) — regardless of the agent's confidence. Either way, a human
@@ -103,7 +103,7 @@ direct-mutation path, where agents call `create_cluster` / the `gke` MCP server 
 ## 2. Autonomy vs. human approval
 
 **Every mutation is human-approved at merge by default** (the #1 invariant). Auto-merge is off
-unless a repository opts in, per fix type and environment, through a rules file
+unless the install's switch (and its autonomy dial, where enabled) allows it and a repository opts in, per fix type and environment, through a rules file
 (`.kube-agents/automation.yaml`) that a human merges; even then kube-agents never merges its own
 pull request, the customer's pipeline does, and mandatory-gate classes (§2.2) are never eligible
 ([design #5054](https://github.com/gke-labs/kube-agents/pull/5054)). "Autonomy" is about how the agent _proposes_, never about skipping approval: the default
@@ -145,7 +145,7 @@ Who approves depends on the blast radius, aligned to the containment hierarchy:
 
 | Change                                           | Proposed by          | Approved by                                        |
 | ------------------------------------------------ | -------------------- | -------------------------------------------------- |
-| Workload change in a namespace                   | Developer Team Agent | That team's human owner (PR merge — no auto-merge) |
+| Workload change in a namespace                   | Developer Team Agent | That team's human owner (PR merge; auto-merge: §2) |
 | Namespace/tenant creation, cluster-scoped config | Cluster Admin Agent  | Cluster administrator (human)                      |
 | Provisioning a Developer Team Agent              | Cluster Admin Agent  | Cluster administrator (human)                      |
 | Cluster provisioning, fleet policy               | Platform Agent       | Platform team (human)                              |
@@ -239,7 +239,7 @@ run against resources the agent's read-only SA can already see (e.g. a crash-loo
 NetworkPolicy or RBAC change); alert and GitHub webhooks arrive over Pub/Sub or HTTP. Crucially, a
 trigger changes only _when_ an agent wakes, never _what_ it may do: every path — event, cron, or the
 heartbeat backstop — still routes any resulting change through the same propose→review→reconcile loop
-(§1), so the agent stays read-only and the change stays a human-merged PR (no auto-merge). Adding a
+(§1), so the agent stays read-only and the change stays a PR a human merges by default (auto-merge: §2). Adding a
 trigger is therefore a pure latency/efficiency win with no change to the trust model.
 
 **End state — per-tier proactivity (scoped by persona responsibility).** Proactivity — whether fired by
@@ -254,7 +254,7 @@ subsets:
 | **Developer Team** (namespace) | Workload health / reliability; workload security posture; cost / right-sizing; drift detection — all **its namespace only**                                                                              | Everything cluster- and fleet-level                                                                                           |
 
 Each tier's proactive work — however triggered — still routes any proposed change through the
-propose→review→reconcile loop (§1) with a human merge — it never mutates directly, and never auto-merges.
+propose→review→reconcile loop (§1) with a human merge by default (§2) — it never mutates directly, and never merges its own pull request.
 
 ---
 

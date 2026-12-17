@@ -17,7 +17,8 @@ A GitHub Enterprise Server instance is the same class at the host the install
 declares, with the in-process HTTP transport at `https://<host>/api/v3` and a
 write token minted into memory rather than into the CLI's store. The calls are
 the same calls: the instance serves the REST API github.com serves, under that
-prefix.
+prefix. One read is no REST call and is made on github.com only: the merge
+queue state of a pull request, a fixed GraphQL document (`MERGE_QUEUE_QUERY`).
 """
 
 from __future__ import annotations
@@ -36,6 +37,7 @@ from ..base import (
     ProposalStateUnread,
     QUOTA_RESOURCE_CORE,
     QuotaReading,
+    RepositoryNameDiffers,
     WorkspaceError,
     batch_answer,
     empty_repository,
@@ -43,6 +45,13 @@ from ..base import (
     quota_reading,
     TALLY_TOTAL,
     tally_with_open,
+    MAX_STATUS_ROWS,
+    STATUS_FAILURE,
+    STATUS_PENDING,
+    STATUS_SUCCESS,
+    commit_status_answer,
+    combined_status_rows,
+    commit_status_unread,
 )
 from ..credentials import (
     BrokeredCredential,
@@ -51,6 +60,7 @@ from ..credentials import (
     MintedWriteCredential,
     NoCredential,
 )
+from ..errors import UNRECOGNISED
 from ..validate import (
     MAX_CONVERSATION_SIZE,
     MAX_PAGE_SIZE,
@@ -82,6 +92,14 @@ DIFF_MEDIA_TYPE = "application/vnd.github.v3.diff"
 # GitHub mixes in. Enough for a label a few hundred proposals share; bounded
 # so a repository that is nearly all proposals cannot make one call unbounded.
 MAX_ISSUE_PAGES = 10
+
+# GitHub's commit-status states as the broker's: `error` is not green.
+STATUS_STATES = {
+    STATUS_SUCCESS: STATUS_SUCCESS,
+    STATUS_PENDING: STATUS_PENDING,
+    STATUS_FAILURE: STATUS_FAILURE,
+    "error": STATUS_FAILURE,
+}
 
 # `repos/{r}/collaborators/{login}/permission` values that mean "may write".
 WRITE_PERMISSIONS = frozenset({"admin", "write", "maintain"})
@@ -161,6 +179,15 @@ HTTP_FORBIDDEN = 403
 HTTP_NOT_FOUND = 404
 MAX_RULESET_LOOKUPS = 10
 
+# The list of the proposals of a branch, on the transport that follows a
+# redirect of the forge: before the list, the adapter reads the repository and
+# compares the name that the forge answers for with the name that the install
+# has. The other transport refuses each redirect itself.
+TRANSPORT_THAT_FOLLOWS_A_REDIRECT = "cli"
+# The field of the answer of `GET repos/{repo}` with the name of the
+# repository that the forge answers for. When the two names differ, the
+# refusal is `RepositoryNameDiffers`.
+REPOSITORY_NAME_FIELD = "full_name"
 # The reads of the proposal rule of an unattended write (`branch_proposals`,
 # `proposal_armed_states`).
 #
@@ -178,7 +205,20 @@ UNREAD_BRANCH_PROPOSALS_CUT = "the whole list of the proposals of a branch"
 UNREAD_PROPOSAL = "the proposal"
 UNREAD_REVIEWS = "the reviews of a proposal"
 UNREAD_REVIEWS_CUT = "the whole list of the reviews of a proposal"
-UNREAD_MERGE_QUEUE = "the merge queue state of a proposal"
+UNREAD_MERGE_QUEUE = translate.UNREAD_MERGE_QUEUE
+# The one GraphQL document of this module: whether one pull request is in
+# GitHub's merge queue. The text is fixed: a call gives the owner, the name
+# and the number as variables and no part of the document. It asks the number
+# back, so that the answer can be held to the pull request that was asked for.
+MERGE_QUEUE_QUERY = (
+    "query($owner: String!, $name: String!, $number: Int!) {"
+    " repository(owner: $owner, name: $name) {"
+    " pullRequest(number: $number) { number isInMergeQueue } } }"
+)
+# The transport that reaches GitHub's GraphQL endpoint through the route
+# `graphql`: the CLI of github.com. A GitHub Enterprise Server host has the
+# HTTP transport, and the merge queue is not read there.
+MERGE_QUEUE_TRANSPORT = "cli"
 
 
 #: The hosts the github.com forge resolves: github.com and the spelling of it a
@@ -630,12 +670,18 @@ class GitHubForge(Forge):
             # name is also accepted here and matches the same branch on every
             # fork, which would let a fork's proposal answer for ours; a
             # published branch always lives on the repository itself.
+            branch = validate_branch(source, "source")
             owner = repo.split("/")[0]
-            params["head"] = f"{owner}:{validate_branch(source, 'source')}"
+            params["head"] = f"{owner}:{branch}"
         target = payload.get("target")
         if target is not None:
             params["base"] = validate_branch(target, "target")
         labels = validate_labels(payload.get("labels"))
+        if source is not None:
+            # Behind each check of the request, so that a request of another
+            # form is refused before a call is made.
+            if self.transport == TRANSPORT_THAT_FOLLOWS_A_REDIRECT:
+                self._require_the_named_repository(api, repo)
         if labels and "head" in params:
             # The branch is the narrower question, and `/pulls` answers it
             # exactly; the label filter below reads only the label's newest
@@ -674,6 +720,21 @@ class GitHubForge(Forge):
             return self._proposals_labelled(api, repo, params, labels)
         nodes = api("GET", f"repos/{repo}/pulls", params=params)
         return listing([translate.proposal(node) for node in nodes], limit, "proposals")
+
+    def _require_the_named_repository(self, api: Callable, repo: str) -> None:
+        """Refuse when the forge answers for another repository than `repo`.
+
+        One read of the repository by the name that the install has. The two
+        names compare without letter case, as the list of the install's
+        repositories compares a name. An answer with no name is a forge call
+        that did not answer.
+        """
+        node = api("GET", f"repos/{repo}")
+        name = node.get(REPOSITORY_NAME_FIELD) if isinstance(node, dict) else None
+        if not isinstance(name, str):
+            raise WorkspaceError(UNRECOGNISED.text, status=UNRECOGNISED.status, code=UNRECOGNISED.code)
+        if name.lower() != repo.lower():
+            raise RepositoryNameDiffers()
 
     def _proposals_labelled(
         self, api: Callable, repo: str, params: dict[str, Any], labels: list[str]
@@ -1231,6 +1292,27 @@ class GitHubForge(Forge):
             }
         }
 
+    def commit_status_get(self, api: Callable, repo: str, payload: dict) -> dict[str, Any]:
+        """From the combined status, which holds each context's newest status once."""
+        revision = validate_revision(payload.get("revision"), "revision")
+        context = validate_status_context(payload.get("context"))
+        for page in range(1, MAX_STATUS_ROWS // MAX_PAGE_SIZE + 1):
+            answer = api(
+                "GET",
+                f"repos/{repo}/commits/{revision}/status",
+                params={"per_page": MAX_PAGE_SIZE, "page": page},
+            )
+            rows = combined_status_rows(self.name, revision, answer)
+            for node in rows:
+                if isinstance(node, dict) and node.get("context") == context:
+                    return commit_status_answer(
+                        revision, context, node.get("state"), STATUS_STATES, node.get("description")
+                    )
+            # Counted as the forge sent them: a row dropped here is still a row of a full page.
+            if len(rows) < MAX_PAGE_SIZE:
+                return {"status": None}
+        raise commit_status_unread(self.name, revision)
+
     def branch_protection(self, api: Callable, repo: str, payload: dict) -> dict[str, Any]:
         """Read branch protection, active rulesets, and repository auto-merge setting."""
         branch = validate_branch(payload.get("branch"), "branch")
@@ -1403,8 +1485,9 @@ class GitHubForge(Forge):
 
         The pull request gives its labels and its auto-merge request. Its
         reviews give `approvingReview`. The read of the merge queue comes
-        last, behind the three other reads. That read is not built, so today
-        this method raises on each call.
+        last, behind the three other reads. On a GitHub Enterprise Server
+        host that read is not built, so there this method raises on each
+        call.
         """
         number = validate_number(payload.get("number"))
         node = api("GET", f"repos/{repo}/pulls/{number}")
@@ -1453,8 +1536,24 @@ class GitHubForge(Forge):
         return any(approvals)
 
     def _merge_queue(self, api: Callable, repo: str, number: int) -> bool:
-        """Whether a pull request is in GitHub's merge queue. Not built: it raises.
+        """Whether a pull request is in GitHub's merge queue.
 
-        No state is a constant, so this is no plain "no".
+        One GraphQL query with a fixed text, `MERGE_QUEUE_QUERY`: the one
+        GraphQL call that this adapter makes through `api`. It is a POST to
+        the route `graphql`,
+        and it changes nothing on GitHub. The answer is read strictly
+        (`translate.strict_merge_queue`). On a GitHub Enterprise Server host
+        the read is not built: it raises and makes no call. No state is a
+        constant, so that is no plain "no".
         """
-        raise ProposalStateUnread(self.name, UNREAD_MERGE_QUEUE)
+        if self.transport != MERGE_QUEUE_TRANSPORT:
+            raise ProposalStateUnread(self.name, UNREAD_MERGE_QUEUE)
+        owner, name = repo.split("/", 1)
+        # The path is a literal: the conformance row that reads each write
+        # call of the adapters reads a fixed path here. It is `GRAPHQL_ROUTE`.
+        answer = api(
+            "POST",
+            "graphql",
+            body={"query": MERGE_QUEUE_QUERY, "variables": {"owner": owner, "name": name, "number": number}},
+        )
+        return translate.strict_merge_queue(answer, number)

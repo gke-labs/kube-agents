@@ -551,8 +551,8 @@ Three Prow jobs keep the pool in shape from outside any run, and until this
 rule existed they reported nowhere but TestGrid: `ci-kube-agents-pull-sweep`
 (the GitOps stale-pull-request sweep, hourly) and the seeded-fleet
 reconcile, as a postsubmit on every merge that changes the stack and as a
-daily pass over every project. Two more, `ci-kube-agents-validated-capabilities-1` and `-2`, are
-not pool jobs but the validated-capabilities lane's weekly slices, one a suite part, watched here because
+daily pass over every project. Six more, `ci-kube-agents-validated-capabilities-1` to `-6`, are
+not pool jobs but the validated-capabilities lane's weekly jobs, each grading the whole suite, watched here because
 their record is their logs bucket and nothing else reads a failed build of them. Another,
 `ci-kube-agents-eval-replay-lane`, is the inference-replay lane, watched because it gates nothing
 and publishes no dashboard data, so nothing else reads a failed build of it either. The Slack lane's nightly,
@@ -562,10 +562,14 @@ its messages are built from, so adding the next periodic is one entry. The 15-mi
 latest builds` step reads each job's `latest-build.txt` from
 `gs://kube-agents-periodic-logs`, the bucket the pool jobs log to (their own
 identities cannot write the Prow archive), or from the nightlies' bucket
-`gs://kube-agents-evals-nightly-logs` for the validated-capabilities slices and the replay lane, which are
+`gs://kube-agents-evals-nightly-logs` for the validated-capabilities jobs and the replay lane, which are
 decorated like the nightlies (each `WATCHED` entry names its root),
 walks back to a build with a `finished.json` (the newest is often still
-running), keeps the job's report when the build wrote one (the reconcile's
+running; a validated-capabilities job's Sunday build that skipped carries
+`artifacts/lane-skip.json` and is read as the Saturday build it names, result
+and finish time included, so a skip neither clears a red Saturday nor resets
+the stale clock, and a marker that cannot be read leaves the job unread that
+tick), keeps the job's report when the build wrote one (the reconcile's
 `fleet-reconcile.json`, the sweep's `pull-sweep.json`, and beside it the
 sweep's GitLab pass's `pull-sweep-gitlab.json` when the build wrote one: its
 failed projects, its run error and every GitLab token that is due, dead or
@@ -602,7 +606,7 @@ recovery needs a build that passed, or for the postsubmit reconcile a later
 daily run that reached its projects (below): a failed check under the
 threshold writes no note and is not one. One whose latest finished
 build is older than its stale window (two hours for the sweep, 36 hours for the
-daily reconcile and the daily replay lane, eight days for the weekly validated-capabilities slices; the postsubmit runs on merges, so no age makes it stale) is `STALE`, whatever that build's
+daily reconcile and the daily replay lane, eight days for the weekly validated-capabilities jobs; the postsubmit runs on merges, so no age makes it stale) is `STALE`, whatever that build's
 verdict, measured on the wall clock rather than data.json's horizon, as the
 pool note is. The note carries the build, when it finished, `since` (kept for
 the job across ticks through the previous `health.json`, ticks with no reading
@@ -1430,15 +1434,16 @@ line: the coverage-gap line already covers an uncovered domain. Locally,
 
 ## The Validated page
 
-The dashboard's Validated page (`validated.html`) shows the newest GA release
+The dashboard's Validated page (`validated.html`) shows the newest release
 the validated-capabilities lane has graded, not the newest release tag:
 releases ship daily and the lane runs weekly, so the newest tag usually has no
 build yet. The collect reads it with `--validated-capabilities`
 (`scripts/eval_dashboard/validated_capabilities.py`) into data.json's
 `validated_capabilities` ([SCHEMA.md](../scripts/eval_dashboard/SCHEMA.md)),
 and the render and publish ship it with the other pages. The release and its
-commit come from the highest GA release that each lane job's newest
-`release-under-test.json` names, and its builds
+commit come from the highest release that each lane job's newest
+`release-under-test.json` names, a release candidate (`1.0.0-rc.1`) ordering
+before its GA, and its builds
 are copied with `validated_capabilities_list`'s fetch, bounded below by the
 commit's time in the checkout. Per suite case, the page shows whether it is
 validated, whether it is a declared gap, and its scored runs, passes, fails,
@@ -1451,8 +1456,8 @@ holds no model, latency, token or cost field.
 
 A full lane read copies every build of the release, so a tick lists each lane
 job's newest build and reads the lane in full only when one changed, the bar
-did, or the last listing failed. When the two lane jobs last graded different releases, the page names
-the job whose cases on the newest release are missing. The fetch refuses a release whose builds have
+did, or the last listing failed. When a lane job last graded another release, or none, the page names it: every job
+grades the whole suite, so the cases on the newest release have fewer runs until it does. The fetch refuses a release whose builds have
 not all run to their end (`validated_capabilities_list` reads a cut or running
 build as one that may hide a safety violation). A refused or failed read keeps
 the last good release on the page with the error above it, and is retried an
@@ -1673,7 +1678,9 @@ slot), a rollout the next reconcile finishes; for one not ready (the orphaned-sn
 roles, which the GCE compute audit ignores for 91 days, and the finished-Job family, which the
 waste audit ignores for 7), the `ready_after_hours` line
 with the time the clock passes (`… 240.0 hours old; ready at 2027-02-15T…`), read and
-in shape, which no re-apply moves and the drift condition never counts; for one not checked, why (the reader
+in shape, or, for `version-offered-off-channel` on a `seeded-b` master REGULAR still lists, the
+`offered_off_channel` line with no time (`… on REGULAR's roster, so the route check is not
+exercised; ready once REGULAR drops it from its roster`), a state only the provider's roster changes, which no re-apply clears and the drift condition never counts; for one not checked, why (the reader
 could not be impersonated, the runner could not list or reach the cluster, its
 read failed). One assertion this job never makes: the `declared-*` roles
 assert the pool repository's declared-intent note, and the job holds no
@@ -1790,17 +1797,25 @@ reconcile resets the VM after each project; a `rotated-console-vm` line reading
 `serial_contains` drift a re-apply does not clear — the reconcile plans nothing for a VM
 that is already there and never resets this one — and the remedy is a one-off hand reset
 (`gcloud compute instances reset serial-flood-<prefix>`), which re-runs the startup script
-and whose flood pass restores the designed state within about five minutes; and when every drift line on the incident is one no re-apply clears,
+and whose flood pass restores the designed state within about five minutes; a
+`version-offered-off-channel` line reading `offered_off_channel` with "offered by no route" keeps
+the re-apply advice, and the health box (not the Chat message) adds a note that the re-apply
+clears it only when `validMasterVersions` lists a newer patch of the same minor that REGULAR does
+not and that is not newer than REGULAR's newest patch of it (no upper limit when REGULAR lists no
+patch of that minor), and that nothing clears it until the provider ships one (a master on
+REGULAR's roster is never a drift line: the scan reads that role not ready); and when every drift line on the incident is one no re-apply clears,
 keyed on its assertion rather than its role, the Chat message and the health box's advice say
 so and name the remedy instead: an `age_hours_ge` line, seeded-c's `createTime` under the
 24-hour age gate, clears itself at `createTime` plus 24 hours and the advice gives that time
-to retest after, and a `version-laggard` line reading `not_ahead_of_channel` with "newer than
-every", a master ahead of its channel, clears when REGULAR ships a newer patch of the minor `seeded_b_pin.py` holds, or sooner when seeded-b is
-re-created under a lease, and a `declared-*` line reading `as_seeded`, the pool repository's
+to retest after, and a `version-laggard` or `version-offered-off-channel` line reading
+`not_ahead_of_channel` with "newer than every", a master ahead of its channel, clears when REGULAR ships a newer patch of the minor `seeded_b_pin.py` holds, or sooner when seeded-b is
+re-created under a lease (a re-created seeded-b lands on a lag-minor patch `validMasterVersions`
+lists and REGULAR does not when there is one, and otherwise reads
+`version-offered-off-channel` not ready until REGULAR drops its patch), and a `declared-*` line reading `as_seeded`, the pool repository's
 declared-intent note not the one provisioning seeds (reachable from a hand-published document
 only, since this job reads no repository), clears when the pool owner runs the command the drift
 line names, which prints the replace command; one ordinary drift line beside them keeps the re-apply advice, the
-issue lists both as exceptions, and a hand run of `hack/fleet_reconcile.py --drifted` skips a
+issue lists the `age_hours_ge`, `not_ahead_of_channel` and `as_seeded` lines as exceptions, and a hand run of `hack/fleet_reconcile.py --drifted` skips a
 project whose only drift is these) — and the
 line "Filed automatically by the smoke health bot; the daily reconcile re-applies
 the stack in the projects named, and the bot comments here when a scan reads

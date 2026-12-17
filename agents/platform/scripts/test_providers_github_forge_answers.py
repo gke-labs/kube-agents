@@ -14,6 +14,7 @@ The two reads of the proposal rule of an unattended write, `branch_proposals` an
 from __future__ import annotations
 
 import json
+import sys
 import unittest
 from pathlib import Path
 from typing import Any
@@ -196,6 +197,119 @@ class LabelledListingTest(unittest.TestCase):
         self.assertEqual([f"repos/{REPO}/issues", f"repos/{REPO}/pulls"], api.calls)
 
 
+class ListByBranchReadsTheRepositoryTest(unittest.TestCase):
+    """Before the list of the proposals of a branch, the forge of github.com reads the
+    repository and compares the name of the answer with the name that the install has."""
+
+    REPOSITORY = f"repos/{REPO}"
+    PULLS = f"repos/{REPO}/pulls"
+    BY_BRANCH = {"source": "platform-agent/fix"}
+    REFUSAL_STATUS = 502
+    REFUSAL_CODE = "FORGE_REDIRECTED"
+    REFUSAL_TEXT = (
+        "The forge does not answer for the repository that this install names: its answer has another name, "
+        "as for a repository that was renamed or moved. Nothing you can do from here will fix it. "
+        "An administrator corrects the repository of this install; report it and stop rather than retrying."
+    )
+
+    def api(self, repository: Any) -> Answers:
+        return Answers({self.REPOSITORY: repository, self.PULLS: [pull(3)]})
+
+    def assert_refused(self, api: Answers, payload: dict | None = None) -> None:
+        with self.assertRaises(WorkspaceError) as refused:
+            github_forge().proposal_list(api, REPO, dict(payload or self.BY_BRANCH))
+        error = refused.exception
+        self.assertEqual((self.REFUSAL_STATUS, self.REFUSAL_CODE), (error.status, error.fields.get("code")))
+        self.assertEqual(self.REFUSAL_TEXT, str(error))
+        # The list is not read.
+        self.assertEqual([self.REPOSITORY], api.calls)
+
+    def test_the_same_name_reads_the_list(self):
+        api = self.api({"full_name": REPO, "id": 1})
+        answer = github_forge().proposal_list(api, REPO, dict(self.BY_BRANCH))
+        self.assertEqual([3], [proposal["number"] for proposal in answer["proposals"]])
+        self.assertEqual([self.REPOSITORY, self.PULLS], api.calls)
+
+    def test_a_name_that_differs_only_by_letter_case_reads_the_list(self):
+        """The list of the install's repositories compares a name without letter case too."""
+        for name in (REPO.upper(), REPO.title(), "Acme/infra"):
+            with self.subTest(name=name):
+                api = self.api({"full_name": name})
+                answer = github_forge().proposal_list(api, REPO, dict(self.BY_BRANCH))
+                self.assertEqual([3], [proposal["number"] for proposal in answer["proposals"]])
+                self.assertEqual([self.REPOSITORY, self.PULLS], api.calls)
+
+    def test_another_name_is_refused_and_no_list_is_read(self):
+        for name in ("other/infra", "acme/other", "acme/infra2", "acme", "infra", "", f" {REPO}", f"{REPO}/"):
+            with self.subTest(name=name):
+                self.assert_refused(self.api({"full_name": name}))
+
+    def test_an_answer_with_no_name_is_a_call_that_did_not_answer_and_no_list_is_read(self):
+        for node in (None, [], [{"full_name": REPO}], REPO, 7, {}, {"full_name": None}, {"full_name": 7}, {"name": "infra"}):
+            with self.subTest(answer=node):
+                api = self.api(node)
+                with self.assertRaises(WorkspaceError) as failed:
+                    github_forge().proposal_list(api, REPO, dict(self.BY_BRANCH))
+                self.assertEqual((GATEWAY_STATUS, FORGE_CALL_FAILED), (failed.exception.status, failed.exception.fields.get("code")))
+                self.assertEqual([self.REPOSITORY], api.calls)
+
+    def test_each_list_of_a_branch_reads_the_repository(self):
+        """Also with labels, with a target, with a state and with a page."""
+        more = ({"labels": [LABEL]}, {"target": "main"}, {"state": "all"}, {"page": 2}, {"labels": [LABEL], "target": "main", "state": "closed"})
+        for extra in more:
+            with self.subTest(payload=extra):
+                payload = {**self.BY_BRANCH, **extra}
+                self.assert_refused(self.api({"full_name": "other/infra"}), payload)
+                api = self.api({"full_name": REPO})
+                github_forge().proposal_list(api, REPO, payload)
+                self.assertEqual([self.REPOSITORY, self.PULLS], api.calls)
+
+    def test_a_list_with_no_branch_reads_no_repository(self):
+        for payload in ({}, {"state": "all"}, {"target": "main"}):
+            with self.subTest(payload=payload):
+                api = self.api({"full_name": "other/infra"})
+                github_forge().proposal_list(api, REPO, payload)
+                self.assertEqual([self.PULLS], api.calls)
+
+    def test_a_branch_that_is_no_branch_name_is_refused_before_a_read(self):
+        api = self.api({"full_name": REPO})
+        with self.assertRaises(WorkspaceError):
+            github_forge().proposal_list(api, REPO, {"source": "-x"})
+        self.assertEqual([], api.calls)
+
+    def test_a_request_of_another_form_with_a_branch_is_refused_before_a_read(self):
+        """Each check of the request comes before the read of the repository."""
+        bad = ({"target": "-bad"}, {"labels": "bug"}, {"labels": [LABEL, ""]}, {"state": "merged"}, {"page": 0}, {"limit": 0})
+        for extra in bad:
+            with self.subTest(payload=extra):
+                api = self.api({"full_name": REPO})
+                with self.assertRaises(WorkspaceError):
+                    github_forge().proposal_list(api, REPO, {**self.BY_BRANCH, **extra})
+                self.assertEqual([], api.calls)
+
+    def test_a_read_of_the_repository_that_fails_passes_as_it_is_and_no_list_is_read(self):
+        failure = WorkspaceError("the forge call failed", status=404, code="FORGE_NOT_FOUND")
+        calls: list[str] = []
+
+        def api(method: str, path: str, **_: Any) -> Any:
+            calls.append(path)
+            raise failure
+
+        with self.assertRaises(WorkspaceError) as failed:
+            github_forge().proposal_list(api, REPO, dict(self.BY_BRANCH))
+        self.assertIs(failure, failed.exception)
+        self.assertEqual([self.REPOSITORY], calls)
+
+    def test_the_forge_of_an_enterprise_host_reads_no_repository(self):
+        """Its transport refuses each redirect itself, so the read is for github.com only."""
+        (cls,) = [cls for cls in AVAILABLE if cls.name == FORGE_NAME]
+        (enterprise,) = list(cls.for_config({"forges": [{"provider": FORGE_NAME, "host": "github.example.test"}]}))
+        api = self.api({"full_name": "other/infra"})
+        answer = enterprise.proposal_list(api, REPO, dict(self.BY_BRANCH))
+        self.assertEqual([3], [proposal["number"] for proposal in answer["proposals"]])
+        self.assertEqual([self.PULLS], api.calls)
+
+
 class IssueListPrStarvationTest(unittest.TestCase):
     def test_falls_back_to_search_when_pr_pages_starve_open_issues(self):
         # 10 full pages of PRs ahead of open ledger issue #1 would return 0
@@ -319,10 +433,23 @@ ROW_STATES = ("open", "closed")
 LIST_QUERY = {"state": "all", "sort": "created", "direction": "asc"}
 # The page size of GitHub for a call that names none.
 FORGE_DEFAULT_PAGE_SIZE = 30
-# The private read of the merge queue. It is not built and raises, so a test that reads
-# the three other states puts a stand-in in its place.
+# The private read of the merge queue. A test that reads only the three other states puts
+# a stand-in in its place.
 MERGE_QUEUE_READ = "_merge_queue"
 UNREAD_MERGE_QUEUE = "the merge queue state of a proposal"
+# The route of GitHub's GraphQL endpoint, and the one document that the adapter posts to it.
+GRAPHQL = "graphql"
+MERGE_QUEUE_QUERY = (
+    "query($owner: String!, $name: String!, $number: Int!) {"
+    " repository(owner: $owner, name: $name) {"
+    " pullRequest(number: $number) { number isInMergeQueue } } }"
+)
+# The body of that POST for PROPOSAL of REPO.
+MERGE_QUEUE_BODY = {"query": MERGE_QUEUE_QUERY, "variables": {"owner": "acme", "name": "infra", "number": PROPOSAL}}
+# What GitHub adds to a GraphQL answer when it did not run the whole request.
+GRAPHQL_ERRORS = [{"type": "NOT_FOUND", "path": ["repository", "pullRequest"], "message": "Could not resolve to a PullRequest."}]
+# The transport of a GitHub Enterprise Server host.
+SERVER_HOST_TRANSPORT = "http"
 UNREAD_PROPOSALS_CUT = "the whole list of the proposals of a branch"
 UNREAD_REVIEWS_CUT = "the whole list of the reviews of a proposal"
 RECORDINGS = Path(__file__).resolve().parent / "testdata" / "providers" / FORGE_NAME
@@ -370,6 +497,11 @@ def verdict(state: Any, **changes: Any) -> dict[str, Any]:
     return _with(node, changes)
 
 
+def queue_answer(queued: Any = False, **changes: Any) -> dict[str, Any]:
+    """The GraphQL answer to the merge-queue query for PROPOSAL: not in the queue."""
+    return {"data": {"repository": {"pullRequest": _with({"number": PROPOSAL, "isInMergeQueue": queued}, changes)}}}
+
+
 class Served:
     """The transport's `api` as a forge that serves its lists in pages, with each call recorded.
 
@@ -382,9 +514,13 @@ class Served:
     def __init__(self, answers: dict[Any, Any]) -> None:
         self.answers = answers
         self.calls: list[tuple[str, str, dict | None]] = []
+        # The body of each call that has one, as (path, body).
+        self.bodies: list[tuple[str, Any]] = []
 
-    def __call__(self, method: str, path: str, *, params: dict | None = None, **_: Any) -> Any:
+    def __call__(self, method: str, path: str, *, params: dict | None = None, body: Any = None, **_: Any) -> Any:
         self.calls.append((method, path, None if params is None else dict(params)))
+        if body is not None:
+            self.bodies.append((path, body))
         asked = params or {}
         if path not in self.answers:
             raise AssertionError(f"the forge made a call with no answer: {method} {path} {params}")
@@ -406,9 +542,13 @@ class InOrder:
     def __init__(self, responses: list) -> None:
         self.responses = list(responses)
         self.calls: list[tuple[str, str, dict | None]] = []
+        # The body of each call that has one, as (path, body).
+        self.bodies: list[tuple[str, Any]] = []
 
-    def __call__(self, method: str, path: str, *, params: dict | None = None, **_: Any) -> Any:
+    def __call__(self, method: str, path: str, *, params: dict | None = None, body: Any = None, **_: Any) -> Any:
         self.calls.append((method, path, params))
+        if body is not None:
+            self.bodies.append((path, body))
         return self.responses.pop(0)
 
 
@@ -624,17 +764,19 @@ class ProposalArmedStatesTest(ProposalReadCase):
             return self.read(api)
 
     @staticmethod
-    def served(pull: Any = ABSENT, reviews: Any = ABSENT) -> Served:
+    def served(pull: Any = ABSENT, reviews: Any = ABSENT, queue: Any = ABSENT) -> Served:
         return Served(
             {
                 PULL: stated_pull() if pull is ABSENT else pull,
                 REVIEWS: [verdict("APPROVED")] if reviews is ABSENT else reviews,
+                GRAPHQL: queue_answer() if queue is ABSENT else queue,
             }
         )
 
-    def test_with_each_other_state_read_the_read_raises_for_the_merge_queue_behind_the_three_reads(self):
-        """The read of the merge queue is not built, and no state is a constant. The pull
-        request (its labels and its auto-merge) and its reviews were read before the refusal."""
+    def test_the_merge_queue_is_one_post_of_the_fixed_document_behind_the_three_reads(self):
+        """One POST to the route of the GraphQL endpoint. Its body is the one fixed document, with
+        the owner, the name and the number as variables. The pull request (its labels and its
+        auto-merge) and its reviews were read before it."""
         cases = {
             "an approval, one label, no auto-merge": self.served(),
             "no review, no label, an auto-merge request": self.served(stated_pull(labels=[], auto_merge={"merge_method": "squash"}), []),
@@ -642,8 +784,75 @@ class ProposalArmedStatesTest(ProposalReadCase):
         }
         for name, api in cases.items():
             with self.subTest(name):
+                answer = self.read(api)
+                self.assertIs(False, answer["mergeQueue"])
+                self.assertEqual(
+                    [("GET", PULL, None), ("GET", REVIEWS, {"per_page": MAX_PAGE_SIZE, "page": 1}), ("POST", GRAPHQL, None)],
+                    api.calls,
+                )
+                self.assertEqual([(GRAPHQL, MERGE_QUEUE_BODY)], api.bodies)
+        # The document is a constant of the adapter's module, and the path of the call is the
+        # route that the module names for the GraphQL endpoint.
+        module = sys.modules[type(self.forge).__module__]
+        self.assertEqual(MERGE_QUEUE_QUERY, module.MERGE_QUEUE_QUERY)
+        self.assertEqual(GRAPHQL, module.GRAPHQL_ROUTE)
+
+    def test_the_answer_of_the_merge_queue_is_the_fourth_state_as_it_is(self):
+        for queued in (True, False):
+            with self.subTest(queued=queued):
+                answer = self.read(self.served(queue=queue_answer(queued)))
+                self.assertEqual({"labels": [LABEL], "approvingReview": True, "autoMerge": False, "mergeQueue": queued}, answer)
+                self.assertIs(queued, answer["mergeQueue"])
+
+    def test_a_merge_queue_answer_that_is_not_in_the_expected_form_is_not_read(self):
+        """No form is a plain "not in the queue": a body or a level that is no object, a key
+        `errors`, a pull request that is `null`, another number, and a field that is no boolean."""
+        pull_request = {"number": PROPOSAL, "isInMergeQueue": False}
+        cases = {
+            "a body that is no object": NOT_AN_OBJECT + ("",),
+            "a body with the key `errors`": (
+                {**queue_answer(), "errors": GRAPHQL_ERRORS},
+                {**queue_answer(True), "errors": GRAPHQL_ERRORS},
+                {**queue_answer(), "errors": []},
+                {**queue_answer(), "errors": None},
+                {"data": {"repository": {"pullRequest": None}}, "errors": GRAPHQL_ERRORS},
+            ),
+            "no data": ({}, {"data": None}, {"data": []}, {"data": "text"}, {"repository": {"pullRequest": pull_request}}),
+            "no repository": ({"data": {}}, {"data": {"repository": None}}, {"data": {"repository": []}}, {"data": {"pullRequest": pull_request}}),
+            "no pull request": (
+                {"data": {"repository": {}}},
+                {"data": {"repository": {"pullRequest": None}}},
+                {"data": {"repository": {"pullRequest": []}}},
+                {"data": {"repository": {"pullRequest": [pull_request]}}},
+                {"data": {"repository": {"pullRequest": "text"}}},
+            ),
+            "another number, or no number": tuple(
+                queue_answer(number=value) for value in (ABSENT, None, PROPOSAL + 1, str(PROPOSAL), float(PROPOSAL), [PROPOSAL])
+            ),
+            "a field that is absent or is no boolean": tuple(
+                queue_answer(value) for value in (ABSENT, None, 0, 1, "false", "true", "", [], {})
+            ),
+        }
+        for name, answers in cases.items():
+            for value in answers:
+                with self.subTest(name, answer=value):
+                    api = self.served(queue=value)
+                    self.assert_unread(UNREAD_MERGE_QUEUE, lambda: self.read(api))
+                    self.assertEqual([PULL, REVIEWS, GRAPHQL], [path for _method, path, _params in api.calls])
+        with self.subTest("a boolean is no number: `True` is equal to 1"):
+            answers = {f"repos/{REPO}/pulls/1": stated_pull(number=1), f"repos/{REPO}/pulls/1/reviews": [], GRAPHQL: queue_answer(number=True)}
+            self.assert_unread(UNREAD_MERGE_QUEUE, lambda: self.read(Served(answers), 1))
+
+    def test_on_a_server_host_the_merge_queue_is_not_read_and_no_graphql_call_is_made(self):
+        """A GitHub Enterprise Server host has the HTTP transport. The read of the merge queue is
+        not built there: it raises behind the three other reads, and it posts nothing."""
+        self.forge.transport = SERVER_HOST_TRANSPORT
+        for queued in (False, True):
+            with self.subTest(queued=queued):
+                api = self.served(queue=queue_answer(queued))
                 self.assert_unread(UNREAD_MERGE_QUEUE, lambda: self.read(api))
                 self.assertEqual([("GET", PULL, None), ("GET", REVIEWS, {"per_page": MAX_PAGE_SIZE, "page": 1})], api.calls)
+                self.assertEqual([], api.bodies)
 
     def test_the_merge_queue_is_read_last_and_its_answer_is_the_fourth_state(self):
         api = self.served()
@@ -676,7 +885,8 @@ class ProposalArmedStatesTest(ProposalReadCase):
                 self.assertEqual([], api.calls)
 
     def test_a_forge_call_that_fails_passes_with_its_own_status(self):
-        """For the read of the pull request and for the read of its reviews."""
+        """For the read of the pull request, for the read of its reviews and for the read of the
+        merge queue."""
         for status in FORGE_FAILURE_STATUSES:
             error = forge_failure(status)
             with self.subTest(call="the pull request", status=status):
@@ -688,6 +898,10 @@ class ProposalArmedStatesTest(ProposalReadCase):
             with self.subTest(call="a later page of the reviews", status=status):
                 later = Pages([verdict("APPROVED")] * MAX_PAGE_SIZE, error)
                 self.assert_passes(error, lambda: self.read(self.served(reviews=later)))
+            with self.subTest(call="the merge queue", status=status):
+                api = self.served(queue=error)
+                self.assert_passes(error, lambda: self.read(api))
+                self.assertEqual([PULL, REVIEWS, GRAPHQL], [path for _method, path, _params in api.calls])
 
     def test_a_pull_request_answer_that_is_no_object_is_not_read_and_the_reviews_are_not_asked(self):
         for value in NOT_AN_OBJECT:
@@ -891,8 +1105,8 @@ class ProposalReadTypesTest(ProposalReadCase):
                     )
 
     def test_the_answer_that_the_states_read_builds_is_a_plain_dict_of_label_names_and_three_plain_booleans(self):
-        """The read raises for the merge queue today, so the one private read of the merge queue
-        has a stand-in here that gives `False`. The types are those of the whole answer."""
+        """The one private read of the merge queue has a stand-in here that gives `False`: the
+        cases are on the three other states. The types are those of the whole answer."""
         folder = "proposal-armed-states"
         recorded_pull = self.recorded(folder, "pull.json")
         labelled = stated_pull(labels=[{"id": 1, "name": "a"}, {"id": 2, "name": "b"}], auto_merge={"merge_method": "squash"})
@@ -936,8 +1150,11 @@ class ProposalReadTypesTest(ProposalReadCase):
         self.assertEqual({"number"}, payload.read)
         # Each key alone is a whole payload.
         self.assertEqual({"proposals": []}, self.forge.branch_proposals(listed([]), REPO, {"branch": BRANCH}))
-        with self.assertRaises(ProposalStateUnread):
-            self.forge.proposal_armed_states(Served({PULL: stated_pull(), REVIEWS: []}), REPO, {"number": PROPOSAL})
+        api = Served({PULL: stated_pull(), REVIEWS: [], GRAPHQL: queue_answer()})
+        self.assertEqual(
+            {"labels": [LABEL], "approvingReview": False, "autoMerge": False, "mergeQueue": False},
+            self.forge.proposal_armed_states(api, REPO, {"number": PROPOSAL}),
+        )
 
 
 class RecordedProposalReadsTest(ProposalReadCase):
@@ -954,27 +1171,33 @@ class RecordedProposalReadsTest(ProposalReadCase):
         head = f"acme:{fixture['payload']['branch']}"
         self.assertEqual([("GET", PULLS, {**LIST_QUERY, "head": head, "per_page": MAX_PAGE_SIZE, "page": 1})], api.calls)
 
-    def test_the_recorded_pull_request_and_its_reviews_give_three_states_and_the_merge_queue_refuses(self):
-        """The recording of this read is in a folder of its own until the merge queue is read:
-        a top file of the recordings is replayed as a call that answers."""
+    def test_the_recorded_pull_request_its_reviews_and_its_merge_queue_answer_give_the_four_states(self):
+        """The recording of this read is in a folder of its own, one file for each call: a top file
+        of the recordings is replayed through the method of its name on github.com and on a GitHub
+        Enterprise Server host with one expected answer, and on that host this read raises."""
         folder = RECORDINGS / "proposal-armed-states"
         pull = json.loads((folder / "pull.json").read_text())
         reviews = json.loads((folder / "reviews-page-1.json").read_text())
+        queue = json.loads((folder / "merge-queue.json").read_text())
         number = pull["number"]
         # The pull request answer holds each label of a pull request with many labels.
         names = ["approved", "go", "lgtm", "size/L", "dependencies", "needs-ok-to-test", "risk:medium"]
-        api = InOrder([pull, reviews])
-        self.assert_unread(UNREAD_MERGE_QUEUE, lambda: self.forge.proposal_armed_states(api, REPO, {"number": number}))
+        api = InOrder([pull, reviews, queue])
+        answer = self.forge.proposal_armed_states(api, REPO, {"number": number})
+        self.assertEqual({"labels": names, "approvingReview": True, "autoMerge": False, "mergeQueue": False}, answer)
+        self.assertEqual([], api.responses)
         self.assertEqual(
             [
                 ("GET", f"repos/{REPO}/pulls/{number}", None),
                 ("GET", f"repos/{REPO}/pulls/{number}/reviews", {"per_page": MAX_PAGE_SIZE, "page": 1}),
+                ("POST", GRAPHQL, None),
             ],
             api.calls,
         )
-        with mock.patch.object(type(self.forge), MERGE_QUEUE_READ, return_value=False):
-            answer = self.forge.proposal_armed_states(InOrder([pull, reviews]), REPO, {"number": number})
-        self.assertEqual({"labels": names, "approvingReview": True, "autoMerge": False, "mergeQueue": False}, answer)
+        variables = {"owner": "acme", "name": "infra", "number": number}
+        self.assertEqual([(GRAPHQL, {"query": MERGE_QUEUE_QUERY, "variables": variables})], api.bodies)
+        # The recorded answer is the whole body of GitHub: three levels and the two fields.
+        self.assertEqual({"data": {"repository": {"pullRequest": {"number": number, "isInMergeQueue": False}}}}, queue)
 
 
 if __name__ == "__main__":
