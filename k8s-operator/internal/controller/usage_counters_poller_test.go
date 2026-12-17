@@ -5759,4 +5759,3 @@ func TestUsagePoller_PrunedReadingRecordIsNotCarriedOrRefreshedByUnrelatedCounte
 
 // writes is the status patches other than the per-poll stamp alone (#10285).
 func (h *usageHarness) writes() int { return h.patches - h.stampOnlyPatches }
-
