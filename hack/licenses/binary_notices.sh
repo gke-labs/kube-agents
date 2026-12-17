@@ -47,6 +47,9 @@
 # stage that compiled the binary gives that cache as the proxy, and then no
 # source comes from the network.
 set -eu
+# cd prints the directory it reached when CDPATH finds it, which would land in
+# the output of $(cd ... && ...) below; a relative path is then read wrong.
+unset CDPATH
 
 # The lines of `go version -m` by their first field: the package of the
 # binary, its module, a module it links, the module that replaces the one on

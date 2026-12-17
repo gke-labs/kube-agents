@@ -422,6 +422,29 @@ class ToolBinaryNoticesTest(unittest.TestCase):
         self.out = self.base / "out[1]"
         self._assert_stops(f"no license was saved for {PLAIN}@{PLAIN_VERSION}")
 
+    def test_a_cdpath_and_a_relative_out_dir_do_not_hide_a_missing_license(self) -> None:
+        """With CDPATH set, cd prints the directory it reached; a relative out-dir is found through it. That
+        output must not read as a saved license."""
+        child = f"{PLAIN}/child"
+        self.modules[child] = PLAIN_VERSION
+        self._add_source(child)
+        (self.fixture / "saved" / child).mkdir(parents=True)
+        shutil.copy(self.sources / child / "LICENSE", self.fixture / "saved" / child / "LICENSE")
+        (self.fixture / "saved" / PLAIN / "LICENSE").unlink()
+        self._write_answers()
+        with (self.fixture / "report").open("a") as report:
+            report.write(f"{child}\t{self.sources / child / 'LICENSE'}\n")
+        (self.fixture / "buildinfo").write_text(_build_info(modules=((child, PLAIN_VERSION),)))
+        proc = subprocess.run(
+            ["sh", str(self.tools / "binary_notices.sh"), str(self.binary), "out"],
+            capture_output=True,
+            text=True,
+            env=get_isolated_test_env(overrides={"PATH": str(self.bin_dir), "GO_LICENSES_BIN": str(self.go_licenses), "CDPATH": "."}, absent=("GOOS", "GOARCH", "GOFLAGS", "NOTICES_FOR", "LICENSE_FILE")),
+            cwd=self.base,
+        )
+        self.assertEqual(proc.returncode, FAILURE_EXIT, proc.stderr)
+        self.assertIn(f"no license was saved for {PLAIN}@{PLAIN_VERSION}", proc.stderr)
+
     def test_a_nested_module_and_its_parent_each_with_a_license_pass(self) -> None:
         child = f"{PLAIN}/child"
         self.modules[child] = PLAIN_VERSION

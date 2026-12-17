@@ -36,6 +36,9 @@
 # such a program whose license go-licenses cannot identify has a line in
 # hack/licenses/go-notice-exceptions.txt, which says how the line is checked.
 set -eu
+# cd prints the directory it reached when CDPATH finds it, which would land in
+# the output of $(cd ... && ...) below; a relative path is then read wrong.
+unset CDPATH
 
 DEFAULT_GOOS=linux
 NOTICES_FOR_IMAGE=image
