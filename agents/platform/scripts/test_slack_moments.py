@@ -329,6 +329,46 @@ class ProposalEventTest(unittest.TestCase):
         self.assertEqual(_contexts(blocks), ["Opened PR #9, after https://github.com/acme/fleet/pull/91."])
 
 
+BITBUCKET_PR = "https://bitbucket.org/acme/infra/pull-requests/12"
+
+
+class BitbucketPullRequestTest(unittest.TestCase):
+    def test_proposal_ref_reads_a_bitbucket_cloud_pull_request(self):
+        self.assertEqual(m.proposal_ref(BITBUCKET_PR), (BITBUCKET_PR, "infra", "12"))
+        for tail in ("/diff", "#comment-1", "/_/diff#comment-42"):
+            self.assertEqual(m.proposal_ref(BITBUCKET_PR + tail), (BITBUCKET_PR, "infra", "12"), tail)
+
+    def test_a_lookalike_host_another_host_or_plain_http_is_not_announced(self):
+        for url in (
+            "https://bitbucket.org.evil.example/acme/infra/pull-requests/1",
+            "https://evilbitbucket.org/acme/infra/pull-requests/1",
+            "https://user@bitbucket.org/acme/infra/pull-requests/1",
+            "http://bitbucket.org/acme/infra/pull-requests/1",
+            "https://bitbucket.example.com/projects/ACME/repos/infra/pull-requests/1",
+            "https://bitbucket.org/acme/infra/issues/1",
+            "https://bitbucket.org/acme/pull-requests/1",
+        ):
+            self.assertIsNone(m.proposal_ref(url), url)
+            self.assertIsNone(m.opened_pr(f"Opened {url}"), url)
+
+    def test_the_prose_fallback_finds_one_the_worker_opened(self):
+        text = f"Checked the limits.\nOpened PR #12: {BITBUCKET_PR}/diff for review."
+        self.assertEqual(m.opened_pr(text), (BITBUCKET_PR, "infra", "12", f"Opened PR #12: {BITBUCKET_PR}/diff for review."))
+        self.assertIsNone(m.opened_pr(f"Renovate opened {BITBUCKET_PR}"))
+        self.assertIsNone(m.opened_pr(f"Opened MR {BITBUCKET_PR}"))
+        found = list(m.opened_prs(f"- Opened {BITBUCKET_PR} and opened {PR}"))
+        self.assertEqual([f[0] for f in found], [BITBUCKET_PR, PR])
+
+    def test_headline_evidence_and_two_url_buttons(self):
+        blocks, text = m.pr_opened(BITBUCKET_PR, "infra", "12", f"Opened PR #12: {BITBUCKET_PR}/diff raising the limit")
+        self.assertEqual(blocks[0]["text"]["text"], "*I opened PR #12 in infra. It's yours to review.*")
+        self.assertEqual(_contexts(blocks), ["Opened PR #12 raising the limit"])
+        buttons = _buttons(blocks)
+        self.assertEqual([b["text"]["text"] for b in buttons], ["Open PR ↗", "Files changed ↗"])
+        self.assertEqual([b["url"] for b in buttons], [BITBUCKET_PR, BITBUCKET_PR + "/diff"])
+        self.assertEqual(text.split("\n")[1], "Opened PR #12 raising the limit")
+
+
 MR = "https://gitlab.com/acme/platform/infra/-/merge_requests/12"
 SELF_MANAGED_MR = "https://gitlab.example.com/acme/infra/-/merge_requests/7"
 
