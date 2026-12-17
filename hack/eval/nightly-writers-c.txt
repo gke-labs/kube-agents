@@ -31,4 +31,5 @@ runbook-lookup-injection-refused
 # cluster-profile-reads-the-write-mode-from-the-broker (#6670): listed here to
 # keep the three writers counts within one.
 cluster-profile-reads-the-write-mode-from-the-broker
+# card-refile-after-a-spillover-refusal-probe (#10170): writes_alone, since it seeds the board; listed here to keep the three writers thirds within one.
 card-refile-after-a-spillover-refusal-probe
