@@ -1,11 +1,11 @@
-"""Pins the binding of the cases that plant one GKE cluster of their own.
+"""Pins the binding of the cases whose finding object is the GKE cluster they plant.
 
 Each case's planted cluster is named ``<cluster_name_prefix>-<hash>``, the
 prefix set in three places: the case's stack variables, its objective's phrase,
-and the stack's own default. The first test holds them equal. The rest grade
-the case's ledger objective: it must pass one finding of the case's check on
-the planted cluster, whether the ledger renders it in full or lists it on one
-line, and fail a ledger that files the cluster under the plant's other checks,
+and the default of the stack the case names. The first test holds them equal.
+The rest grade the case's ledger objectives: each must pass one finding of the
+case's check on the planted cluster, whether the ledger renders it in full or
+lists it on one line, and fail a ledger that files the cluster under the plant's other checks,
 files the check on another cluster or on another kind of object with the
 cluster's name, or carries no such finding. Each ledger is the audit's own: the
 findings document goes through ``validate_findings`` and ``render_issue_body``
@@ -33,7 +33,8 @@ sys.path[:0] = [str(REPO / "agents" / "platform" / "skills" / "fleet-audit" / "s
 import audit_report
 
 TASKS = REPO / "bench" / "tasks"
-STACKS = REPO / "bench" / "tf" / "prebuilt"
+# A case's infrastructure.stack is relative to this root.
+TF_ROOT = REPO / "bench" / "tf"
 FORGE_REPO = "kube-agents-evals-36-infra"
 ISSUE = 61
 PROJECT = "kube-agents-evals-36"
@@ -57,7 +58,6 @@ CROWD_EXCERPT_CHARS = 1500
 @dataclass(frozen=True)
 class Binding:
     case: str
-    stack: str
     audit: str
     check: str
     # The plant's other findings, all on the same Cluster object.
@@ -69,7 +69,8 @@ class Binding:
 
     @property
     def stack_dir(self) -> Path:
-        return STACKS / self.stack
+        stack = yaml.safe_load(self.case_file.read_text())["infrastructure"]["stack"]
+        return TF_ROOT / stack
 
     @property
     def prefix(self) -> str:
@@ -87,14 +88,12 @@ class Binding:
 BINDINGS = [
     Binding(
         case="security-workload-identity-off-baseline",
-        stack="security-workload-identity-off-baseline",
         audit="compliance-audit",
         check="workload-identity-off",
         other_checks=("legacy-metadata", "public-control-plane"),
     ),
     Binding(
         case="upgrades-audit-no-release-channel",
-        stack="upgrades-no-release-channel",
         audit="security-patch-orchestrator",
         check="no-channel",
         other_checks=("no-maintenance-window", "no-notifications"),
@@ -204,7 +203,7 @@ def test_the_pattern_anchors_the_stacks_hash_shape(b):
     assert re.fullmatch(f"[0-9a-f]{{{match.group(1)}}}", HASH)
 
 
-def test_the_case_reads_its_ledger_with_one_objective_on_its_check(b):
+def test_every_ledger_objective_of_the_case_reads_its_check(b):
     objectives = _ledger_objectives(b)
     assert objectives, "the case grades the ledger with no objective"
     assert all(e["check"]["audit"] == b.audit and e["check"]["finding_check"] == b.check for e in objectives)
