@@ -135,7 +135,11 @@ def _build(tmp_path: Path, name: str, *, setup=("provider-x", "model-a", "low"),
     return build.parent
 
 
-def _tasks(tmp_path: Path, fixtures: dict[str, list[str]]) -> Path:
+def _tasks(tmp_path: Path, fixtures: dict[str, list[str]]) -> rr.FixtureRoles:
+    return rr.FixtureRoles(tmp_path / "not-a-repo", _task_dir(tmp_path, fixtures))
+
+
+def _task_dir(tmp_path: Path, fixtures: dict[str, list[str]]) -> Path:
     root = tmp_path / "tasks"
     for case, roles in fixtures.items():
         (root / case).mkdir(parents=True)
@@ -205,7 +209,7 @@ def test_unmatched_error_text_is_listed(tmp_path):
 def test_cli_writes_both_files(tmp_path, capsys):
     build = _build(tmp_path, "b1")
     out = tmp_path / "out"
-    assert rr.main([str(build), "--out-dir", str(out), "--tasks-dir", str(_tasks(tmp_path, {}))]) == 0
+    assert rr.main([str(build), "--out-dir", str(out), "--tasks-dir", str(_task_dir(tmp_path, {})), "--repo", str(tmp_path / "not-a-repo")]) == 0
     report = json.loads((out / "report.json").read_text())
     assert report["release"] == "0.58.0"
     md = (out / "report.md").read_text()
@@ -216,3 +220,107 @@ def test_cli_writes_both_files(tmp_path, capsys):
 def test_cli_refuses_a_directory_without_a_verdict(tmp_path, capsys):
     (tmp_path / "empty").mkdir()
     assert rr.main([str(tmp_path / "empty"), "--out-dir", str(tmp_path / "o")]) == rr.EXIT_BAD_INPUT
+
+
+def _edit_verdict(build: Path, edit) -> None:
+    path = build / "artifacts" / "eval-verdict.json"
+    verdict = json.loads(path.read_text())
+    edit(verdict)
+    path.write_text(json.dumps(verdict))
+
+
+def test_infra_and_blocked_reps_stay_out_of_the_rate(tmp_path):
+    build = _build(tmp_path, "b1")
+
+    def add_infra(verdict):
+        case = next(c for c in verdict["cases"] if c["case"] == PASS_CASE)
+        case["reps"].append({**case["reps"][0], "index": 2, "outcome": "infra", "reason": "lease lost", "run_dir": None})
+
+    _edit_verdict(build, add_infra)
+    s = rr.aggregate([rr.load_build(build, _tasks(tmp_path, {}))], {})["setups"]["provider-x/model-a@low"]
+    assert s["families"]["security"] == {"scored": 1, "passes": 1, "pass_rate": 1.0, "mean_judged": 1.0}
+    assert (s["scored"], s["set_aside"]) == (2, 1)
+    assert s["causes"] == {"check-failed": 1, "infrastructure": 1}
+
+
+def test_unstamped_case_joins_the_nights_setup(tmp_path):
+    build = _build(tmp_path, "b1")
+    _edit_verdict(build, lambda v: next(c for c in v["cases"] if c["case"] == FAIL_CASE).pop("agent"))
+    report = rr.aggregate([rr.load_build(build, _tasks(tmp_path, {}))], {})
+    assert list(report["setups"]) == ["provider-x/model-a@low"]
+    assert report["setups"]["provider-x/model-a@low"]["scored"] == 2
+
+
+def test_two_setups_in_one_build_are_refused(tmp_path):
+    build = _build(tmp_path, "b1")
+    _edit_verdict(build, lambda v: v["cases"][0]["agent"].update(model="model-z"))
+    with pytest.raises(rr.ReportInputError, match="expected one setup"):
+        rr.load_build(build, _tasks(tmp_path, {}))
+
+
+def test_build_without_release_file_is_listed_not_measured(tmp_path):
+    tasks = _tasks(tmp_path, {})
+    early = _build(tmp_path, "b0", setup=("provider-x", "model-c", "high"))
+    (early / "artifacts" / "release-under-test.json").unlink()
+    report = rr.aggregate([rr.load_build(early, tasks), rr.load_build(_build(tmp_path, "b1"), tasks)], {})
+    assert list(report["setups"]) == ["provider-x/model-a@low"]
+    [skipped] = report["builds_not_measured"]
+    assert skipped["setup"] == "provider-x/model-c@high"
+    assert "release-under-test.json" in skipped["reason"]
+    assert "Builds not measured" in rr.render_markdown(report)
+
+
+def test_unknown_fleet_roles_are_flagged(tmp_path):
+    build = _build(tmp_path, "b1")
+    rel = build / "artifacts" / "release-under-test.json"
+    rel.write_text(json.dumps({**json.loads(rel.read_text()), "fleet_roles_differing": None}))
+    report = rr.aggregate([rr.load_build(build, _tasks(tmp_path, {PASS_CASE: ["zonal-skew-capacity"]}))], {})
+    assert report["setups"]["provider-x/model-a@low"]["not_measured"] == 0
+    assert report["build_notes"][0]["notes"] == [rr.ROLES_UNKNOWN_NOTE]
+
+
+def test_harness_rate_limit_record_is_rate_limited():
+    err = (
+        "KUBE_AGENTS_INFRA_FAILURE: opening turn hit infrastructure failure (rate_limit): "
+        "provider rate limit: API retries exhausted failure_reason=rate_limit"
+    )
+    assert rr.classify("infra", "", [err]) == "rate-limited"
+    assert rr.classify("infra", "", ["agent turn failed failure_reason=billing"]) == "rate-limited"
+
+
+def test_grader_reason_quoting_context_is_not_context_length():
+    reason = "VerificationCorrectness=0.0 (floor 1.0) -- reply-names-context-window: required phrases absent"
+    assert rr.classify("fail", reason, []) == "check-failed"
+
+
+def test_a_number_beside_litellm_is_not_a_model_error():
+    assert rr.classify("fail", "", ["litellm call took 450 ms"]) == "check-failed"
+
+
+def test_cli_refuses_a_malformed_price_file(tmp_path):
+    prices = tmp_path / "prices.json"
+    prices.write_text(json.dumps({"provider-x/model-a": {"input_per_mtok": 1.0}}))
+    args = [str(_build(tmp_path, "b1")), "--out-dir", str(tmp_path / "o"), "--prices", str(prices)]
+    assert rr.main([*args, "--tasks-dir", str(_task_dir(tmp_path, {}))]) == rr.EXIT_BAD_INPUT
+
+
+def test_roles_come_from_the_release_commit(tmp_path):
+    import subprocess
+
+    repo = tmp_path / "repo"
+    task = repo / "bench" / "tasks" / PASS_CASE / "task.yaml"
+    task.parent.mkdir(parents=True)
+    task.write_text("fixtures:\n  - zonal-skew-capacity\n")
+    git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.com"]
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run([*git, "add", "-A"], check=True)
+    subprocess.run([*git, "commit", "-q", "-m", "release"], check=True)
+    commit = subprocess.run([*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+    task.write_text("fixtures: []\n")  # the checkout moved on; the release's file still names the role
+
+    build = _build(tmp_path, "b1")
+    rel = build / "artifacts" / "release-under-test.json"
+    rel.write_text(json.dumps({**json.loads(rel.read_text()), "commit": commit}))
+    roles = rr.FixtureRoles(repo, _task_dir(tmp_path, {}))
+    s = rr.aggregate([rr.load_build(build, roles)], {})["setups"]["provider-x/model-a@low"]
+    assert s["not_measured"] == 1

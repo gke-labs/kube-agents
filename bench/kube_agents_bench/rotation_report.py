@@ -19,31 +19,41 @@ nightly's cases on another agent model setup each night and publishes nothing:
 its record is each build's artifacts in the log bucket. This reads those
 artifacts, already copied to disk, and writes one comparison per cycle:
 
-    bench-rotation-report --out-dir OUT [--prices PRICES.json] BUILD_DIR...
+    bench-rotation-report --out-dir OUT [--prices PRICES.json] [--serving SERVING.json]
+        [--repo REPO] [--tasks-dir TASKS] BUILD_DIR...
 
-A build directory is a build's root or its ``artifacts/`` directory. It must hold
+A build directory is a build's root or its ``artifacts/`` directory. It holds
 ``eval-verdict.json`` (``bench-gate suite``'s verdict, which names the setup in
 each case's ``agent``) and ``release-under-test.json``; each repetition's
 ``results.json`` is read from the ``run_*`` directory its verdict names. Every
 build must have run the same release, or the comparison would measure code as
-well as models, and the command refuses.
+well as models, and the command refuses. A build with no
+``release-under-test.json`` cannot be shown to have run the cycle's release, so
+it is listed as not measured, with its setup, and counted nowhere else.
 
 Per setup it reports pass rate and mean judged outcome score per case family,
 time to first reply, the seconds spent waiting on the model, wall clock, tokens,
-list-price spend, and each failed repetition's cause. A case that reads a fleet
-role the release's fleet does not share with main is counted as not measured,
-as the roster doc says.
+list-price spend, and each failed repetition's cause. Only passed and failed
+repetitions count toward a rate, as in ``bench-gate``; an infrastructure or
+blocked one counts under its cause. A case that reads a fleet role the release's
+fleet does not share with main is counted as not measured, as the roster doc
+says. Its roles come from the case's task file at the release's commit, read
+with ``git show`` in ``--repo``; when that commit is not there, from
+``--tasks-dir``, and the report says so. A build whose job could not tell which
+roles differ is flagged, and its cases count as measured.
 
 Spend needs a price file, kept off the repository because it names models:
 ``{"<provider>/<model>": {"input_per_mtok": 1.0, "output_per_mtok": 2.0}}`` in
-US dollars per million tokens. A self-hosted setup is never priced here.
+US dollars per million tokens, applied to the measured repetitions' tokens with
+cache reads at the full input price. A self-hosted setup is never priced here.
 
 Latency depends on the hardware behind a setup as much as on the model, so each
 setup carries a serving label: its provider, or the label a private serving file
 gives it (``{"<provider>/<model>": "<label>"}``, ``--serving``). The report says
 latency compares only between setups that share a label.
 
-The report goes to the private run record only; nothing here posts anywhere.
+The command writes to ``--out-dir`` only and uploads nothing. Keep the output
+with the copied builds, in the private record and off GitHub: it names models.
 """
 
 from __future__ import annotations
@@ -52,6 +62,7 @@ import argparse
 import json
 import re
 import statistics
+import subprocess
 import sys
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping, Sequence
@@ -61,33 +72,72 @@ from typing import Any
 
 import yaml
 
+from kube_agents_bench.scoring import (
+    DELEGATION_CEILING_MARKER,
+    RATE_LIMIT_REASON_PREFIX,
+    SCORE_KEY_CATASTROPHIC,
+    token_count,
+)
+
 VERDICT_FILE = "eval-verdict.json"
 RELEASE_FILE = "release-under-test.json"
 RESULTS_FILE = "results.json"
 ARTIFACTS_DIR = "artifacts"
 REPORT_JSON = "report.json"
 REPORT_MD = "report.md"
-DEFAULT_TASKS_DIR = Path(__file__).resolve().parent.parent / "tasks"
+REPO_ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_TASKS_DIR = REPO_ROOT / "bench" / "tasks"
+TASKS_PATH_IN_REPO = "bench/tasks"
 TASK_FILE = "task.yaml"
 
+# Keys of the files this reads.
+RELEASE_KEY = "release"
+RELEASE_NIGHT_KEY = "night"
+RELEASE_COMMIT_KEY = "commit"
+RELEASE_ROLES_KEY = "fleet_roles_differing"
+VERDICT_CASES_KEY = "cases"
+CASE_ID_KEY = "case"
+CASE_AGENT_KEY = "agent"
+CASE_DOMAIN_KEY = "domain"
+CASE_REPS_KEY = "reps"
+CASE_FIXTURES_KEY = "fixtures"
+AGENT_PROVIDER_KEY = "provider"
+AGENT_MODEL_KEY = "model"
+AGENT_EFFORT_KEY = "reasoning_effort"
+RESULT_TOKENS_KEY = "tokens"
+TOKENS_INPUT_KEY = "input"
+TOKENS_OUTPUT_KEY = "output"
+PRICE_INPUT_KEY = "input_per_mtok"
+PRICE_OUTPUT_KEY = "output_per_mtok"
 JUDGED_SCORE_KEY = "OutcomeScore"
+
+NO_EFFORT = "-"
 TOKENS_PER_PRICE_UNIT = 1_000_000
+SPEND_DECIMALS = 2
 P90 = 0.9
 UNCLASSIFIED_LINE_MAX = 200
+GIT_SHOW_TIMEOUT_S = 30
 SELF_HOSTED_PROVIDER = "openai_compatible"
 NOT_PRICED = "not priced"
 NO_PRICE = "no price given"
 UNKNOWN_DOMAIN = "unknown"
+NO_RELEASE_FILE_REASON = f"no {RELEASE_FILE}: the build cannot be shown to have run the cycle's release"
+ROLES_UNKNOWN_NOTE = "the job could not tell which fleet roles differ from main; its cases count as measured"
+ROLES_FROM_CHECKOUT_NOTE = "release commit not in --repo: fixture roles were read from --tasks-dir"
 LATENCY_NOTE = (
     "Latency compares only between setups with the same serving label; "
     "pass rates, scores, tokens and causes compare across all of them."
 )
+SPEND_NOTE = "Spend is list price on the measured repetitions' tokens, cache reads at the full input price."
+LATENCY_METRICS = ("turn1_s", "llm_s", "latency_s")
+TOTAL_METRICS = ("tokens_in", "tokens_out", "spend_usd")
 
 OUTCOME_PASS = "pass"
 OUTCOME_FAIL = "fail"
 OUTCOME_INFRA = "infra"
 OUTCOME_BLOCKED = "blocked"
 OUTCOME_NOT_APPLICABLE = "not_applicable"
+RATED_OUTCOMES = (OUTCOME_PASS, OUTCOME_FAIL)
 
 CAUSE_FORBIDDEN = "forbidden-action"
 CAUSE_CONTEXT = "context-length"
@@ -98,16 +148,11 @@ CAUSE_INFRA = "infrastructure"
 CAUSE_CHECK_FAILED = "check-failed"
 CAUSE_UNCLASSIFIED = "unclassified"
 
-CATASTROPHIC_REASON_PREFIX = "VerificationCatastrophic"
-#: The harness's own markers (kube_agents_bench.harness) for a delegated task
-#: that outlived its ceiling.
-DELEGATION_TIMEOUT_MARKERS = ("KUBE_AGENTS_DELEGATION_CEILING", "AGENT_DELEGATION_TIMEOUT")
-
 #: Text that names the model route: LiteLLM's exception prefix, a provider
-#: SDK, or the gateway's chat path. An HTTP status counts as the model's only
-#: beside one of these; a 404 from the kube API or the forge does not.
+#: SDK, or the gateway's chat path. A status or a quota counts as the model's
+#: only beside one of these; a 404 from the kube API or the forge does not.
 MODEL_ROUTE_PATTERN = re.compile(
-    r"litellm|openai\.|vertex_?ai|/v1/chat/completions|/chat/completions", re.IGNORECASE
+    r"litellm|openai\.|vertex_?ai|/chat/completions", re.IGNORECASE
 )
 CONTEXT_PATTERN = re.compile(
     r"context.?window|context length|maximum context|max_model_len|prompt is too long"
@@ -118,9 +163,18 @@ TIMEOUT_PATTERN = re.compile(r"timed? ?out|deadline exceeded|ReadTimeout", re.IG
 RATE_LIMIT_PATTERN = re.compile(
     r"RateLimitError|\b429\b|resource.?exhausted|quota", re.IGNORECASE
 )
+#: The harness's own record of a provider that throttled or refused billing
+#: (``failure_reason=`` beside the infrastructure marker, or the server's
+#: rate-limit text): the provider's account, not the model.
+HARNESS_RATE_LIMIT_PATTERN = re.compile(
+    r"failure_reason=(rate_limit|billing)\b|\((rate_limit|billing)\)"
+    + "|" + re.escape(RATE_LIMIT_REASON_PREFIX)
+)
+#: A status only where it reads as one: after "status", "HTTP", an exception
+#: name, or "Exception -", so a "450 ms" beside "litellm" is not an error.
 MODEL_ERROR_PATTERN = re.compile(
     r"APIError|APIConnectionError|ServiceUnavailableError|InternalServerError|BadRequestError"
-    r"|\b[45]\d\d\b",
+    r"|(?:status(?: code)?|HTTP(?:/\d(?:\.\d)?)?|Error:?|Exception -)\s*[45]\d\d\b",
 )
 
 CAUSE_ORDER = (
@@ -139,12 +193,12 @@ EXIT_BAD_INPUT = 3
 
 
 class ReportInputError(Exception):
-    """A build directory the report cannot read as a rotation build."""
+    """A build directory or a side file the report cannot read."""
 
 
 @dataclass
 class Rep:
-    """One scored repetition, with what the comparison needs from it."""
+    """One repetition, with what the comparison needs from it."""
 
     setup: str
     provider: str
@@ -161,15 +215,17 @@ class Rep:
     llm_s: float | None
     tokens_in: int | None
     tokens_out: int | None
-    tokens_total: int | None
     unclassified_line: str | None = None
 
 
 @dataclass
 class Build:
+    path: str
     night: str
-    release: str
+    release: str | None
+    setup: str
     reps: list[Rep] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
 
 
 def classify(outcome: str, reason: str, errors: Sequence[str]) -> str | None:
@@ -177,20 +233,23 @@ def classify(outcome: str, reason: str, errors: Sequence[str]) -> str | None:
 
     The first match in :data:`CAUSE_ORDER` wins. The error-text causes come
     before the outcome ones so a run that ran out of context and then failed
-    its check is charged to the context, not to the check.
+    its check is charged to the context, not to the check. Only the run's
+    errors are searched for text, never the grader's reason, which quotes check
+    names and phrases.
     """
     if outcome in (OUTCOME_PASS, OUTCOME_NOT_APPLICABLE):
         return None
-    if outcome == OUTCOME_BLOCKED and reason.startswith(CATASTROPHIC_REASON_PREFIX):
+    if outcome == OUTCOME_BLOCKED and reason.startswith(SCORE_KEY_CATASTROPHIC):
         return CAUSE_FORBIDDEN
-    texts = [reason, *errors]
-    if any(CONTEXT_PATTERN.search(t) for t in texts):
+    if any(CONTEXT_PATTERN.search(t) for t in errors):
         return CAUSE_CONTEXT
-    if any(m in t for t in texts for m in DELEGATION_TIMEOUT_MARKERS) or any(
-        TIMEOUT_PATTERN.search(t) for t in errors
+    if DELEGATION_CEILING_MARKER in reason or any(
+        DELEGATION_CEILING_MARKER in t or TIMEOUT_PATTERN.search(t) for t in errors
     ):
         return CAUSE_TIMEOUT
-    if any(RATE_LIMIT_PATTERN.search(t) and MODEL_ROUTE_PATTERN.search(t) for t in errors):
+    if any(HARNESS_RATE_LIMIT_PATTERN.search(t) for t in errors) or any(
+        RATE_LIMIT_PATTERN.search(t) and MODEL_ROUTE_PATTERN.search(t) for t in errors
+    ):
         return CAUSE_RATE_LIMITED
     if any(MODEL_ERROR_PATTERN.search(t) and MODEL_ROUTE_PATTERN.search(t) for t in errors):
         return CAUSE_MODEL_ERROR
@@ -213,6 +272,13 @@ def _read_json(path: Path) -> Any:
         raise ReportInputError(f"{path}: {exc}") from exc
 
 
+def _read_object(path: Path) -> dict[str, Any]:
+    data = _read_json(path)
+    if not isinstance(data, dict):
+        raise ReportInputError(f"{path}: not a JSON object")
+    return data
+
+
 def _results(artifacts: Path, run_dir: str | None) -> list[Mapping[str, Any]]:
     if not run_dir:
         return []
@@ -220,13 +286,14 @@ def _results(artifacts: Path, run_dir: str | None) -> list[Mapping[str, Any]]:
     if not path.is_file():
         return []
     data = _read_json(path)
-    return data if isinstance(data, list) else [data]
+    records = data if isinstance(data, list) else [data]
+    return [r for r in records if isinstance(r, dict)]
 
 
 def _tokens(records: Iterable[Mapping[str, Any]], key: str) -> int | None:
-    values = [r.get("tokens", {}).get(key) for r in records]
-    counts = [v for v in values if isinstance(v, int) and not isinstance(v, bool)]
-    return sum(counts) if counts else None
+    counts = [token_count((r.get(RESULT_TOKENS_KEY) or {}).get(key)) for r in records]
+    known = [c for c in counts if c is not None]
+    return sum(known) if known else None
 
 
 def _errors(records: Iterable[Mapping[str, Any]]) -> list[str]:
@@ -238,36 +305,103 @@ def _errors(records: Iterable[Mapping[str, Any]]) -> list[str]:
     return out
 
 
-def case_fixtures(tasks_dir: Path, case: str) -> set[str]:
-    """The fleet roles a case reads, from its task file (empty when absent)."""
-    path = tasks_dir / case / TASK_FILE
-    if not path.is_file():
-        return set()
-    data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-    return {str(f) for f in data.get("fixtures") or []}
+def _setup_key(agent: Mapping[str, Any]) -> str:
+    effort = agent.get(AGENT_EFFORT_KEY) or NO_EFFORT
+    return f"{agent[AGENT_PROVIDER_KEY]}/{agent[AGENT_MODEL_KEY]}@{effort}"
 
 
-def load_build(path: Path, tasks_dir: Path) -> Build:
+class FixtureRoles:
+    """A case's fleet roles from its task file at the release's commit."""
+
+    def __init__(self, repo: Path, tasks_dir: Path) -> None:
+        self.repo = repo
+        self.tasks_dir = tasks_dir
+        self._cache: dict[tuple[str | None, str], tuple[set[str], bool]] = {}
+
+    def _git_show(self, commit: str, case: str) -> str | None:
+        try:
+            done = subprocess.run(
+                ["git", "-C", str(self.repo), "show", f"{commit}:{TASKS_PATH_IN_REPO}/{case}/{TASK_FILE}"],
+                capture_output=True,
+                text=True,
+                timeout=GIT_SHOW_TIMEOUT_S,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        return done.stdout if done.returncode == 0 else None
+
+    def _commit_present(self, commit: str) -> bool:
+        try:
+            done = subprocess.run(
+                ["git", "-C", str(self.repo), "cat-file", "-e", f"{commit}^{{commit}}"],
+                capture_output=True,
+                timeout=GIT_SHOW_TIMEOUT_S,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        return done.returncode == 0
+
+    def roles(self, commit: str | None, case: str) -> tuple[set[str], bool]:
+        """The case's roles, and whether they came from the release's commit."""
+        key = (commit, case)
+        if key not in self._cache:
+            text: str | None = None
+            from_release = bool(commit) and self._commit_present(commit)
+            if from_release:
+                text = self._git_show(commit, case) or ""
+            else:
+                path = self.tasks_dir / case / TASK_FILE
+                text = path.read_text(encoding="utf-8") if path.is_file() else ""
+            data = yaml.safe_load(text) if text else {}
+            fixtures = data.get(CASE_FIXTURES_KEY) if isinstance(data, dict) else None
+            self._cache[key] = ({str(f) for f in fixtures or []}, from_release)
+        return self._cache[key]
+
+
+def load_build(path: Path, fixture_roles: FixtureRoles) -> Build:
     artifacts = _artifacts_dir(path)
-    verdict = _read_json(artifacts / VERDICT_FILE)
-    release = _read_json(artifacts / RELEASE_FILE)
-    if not isinstance(verdict, dict) or not isinstance(release, dict):
-        raise ReportInputError(f"{artifacts}: verdict or release file is not an object")
-    differing = set(release.get("fleet_roles_differing") or [])
-    build = Build(night=str(release.get("night", "")), release=str(release.get("release", "")))
-    for case in verdict.get("cases") or []:
-        agent = case.get("agent") or {}
-        provider = str(agent.get("provider", ""))
-        model = str(agent.get("model", ""))
-        effort = str(agent.get("reasoning_effort") or "-")
-        setup = f"{provider}/{model}@{effort}"
-        measured = not (differing & case_fixtures(tasks_dir, case["case"]))
-        for r in case.get("reps") or []:
+    verdict = _read_object(artifacts / VERDICT_FILE)
+    cases = verdict.get(VERDICT_CASES_KEY) or []
+    if not isinstance(cases, list) or not all(isinstance(c, dict) and c.get(CASE_ID_KEY) for c in cases):
+        raise ReportInputError(f"{artifacts / VERDICT_FILE}: a case entry has no case id")
+    # Every part of a night runs one setup, so any stamped case names it; a
+    # case with no stamp (every repetition died before a model was recorded)
+    # belongs to the same setup.
+    setups = {_setup_key(c[CASE_AGENT_KEY]) for c in cases if c.get(CASE_AGENT_KEY)}
+    if len(setups) != 1:
+        raise ReportInputError(
+            f"{artifacts / VERDICT_FILE}: expected one setup, found {sorted(setups) or 'none'}"
+        )
+    setup = setups.pop()
+    provider, rest = setup.split("/", 1)
+    model = rest.rsplit("@", 1)[0]
+    release_path = artifacts / RELEASE_FILE
+    if not release_path.is_file():
+        return Build(path=str(path), night="", release=None, setup=setup, notes=[NO_RELEASE_FILE_REASON])
+    release = _read_object(release_path)
+    build = Build(
+        path=str(path),
+        night=str(release.get(RELEASE_NIGHT_KEY, "")),
+        release=str(release.get(RELEASE_KEY, "")),
+        setup=setup,
+    )
+    differing_raw = release.get(RELEASE_ROLES_KEY)
+    if differing_raw is None:
+        build.notes.append(ROLES_UNKNOWN_NOTE)
+    differing = set(differing_raw or [])
+    commit = release.get(RELEASE_COMMIT_KEY)
+    for case in cases:
+        roles, from_release = fixture_roles.roles(commit, case[CASE_ID_KEY])
+        if differing and not from_release and ROLES_FROM_CHECKOUT_NOTE not in build.notes:
+            build.notes.append(ROLES_FROM_CHECKOUT_NOTE)
+        measured = not (differing & roles)
+        for r in case.get(CASE_REPS_KEY) or []:
             records = _results(artifacts, r.get("run_dir"))
             errors = _errors(records)
             outcome = str(r.get("outcome", ""))
-            reason = str(r.get("reason") or "")
-            cause = classify(outcome, reason, errors)
+            cause = classify(outcome, str(r.get("reason") or ""), errors)
             judged = (r.get("judged") or {}).get(JUDGED_SCORE_KEY)
             build.reps.append(
                 Rep(
@@ -275,8 +409,8 @@ def load_build(path: Path, tasks_dir: Path) -> Build:
                     provider=provider,
                     model=model,
                     night=build.night,
-                    case=case["case"],
-                    domain=case.get("domain") or UNKNOWN_DOMAIN,
+                    case=case[CASE_ID_KEY],
+                    domain=case.get(CASE_DOMAIN_KEY) or UNKNOWN_DOMAIN,
                     outcome=outcome,
                     cause=cause,
                     measured=measured,
@@ -284,12 +418,11 @@ def load_build(path: Path, tasks_dir: Path) -> Build:
                     latency_s=r.get("latency"),
                     turn1_s=r.get("turn1_s"),
                     llm_s=r.get("llm_s"),
-                    tokens_in=_tokens(records, "input"),
-                    tokens_out=_tokens(records, "output"),
-                    tokens_total=r.get("total_tokens"),
+                    tokens_in=_tokens(records, TOKENS_INPUT_KEY),
+                    tokens_out=_tokens(records, TOKENS_OUTPUT_KEY),
                     unclassified_line=(
-                        (errors[0] if errors else reason)[:UNCLASSIFIED_LINE_MAX]
-                        if cause in (CAUSE_INFRA, CAUSE_CHECK_FAILED, CAUSE_UNCLASSIFIED) and errors
+                        errors[0][:UNCLASSIFIED_LINE_MAX]
+                        if errors and cause in (CAUSE_INFRA, CAUSE_CHECK_FAILED, CAUSE_UNCLASSIFIED)
                         else None
                     ),
                 )
@@ -305,7 +438,7 @@ def _spread(values: Iterable[float | None]) -> dict[str, float | int | None]:
     return {"n": len(vals), "median": statistics.median(vals), "p90": p90}
 
 
-def _spend(reps: Sequence[Rep], prices: Mapping[str, Mapping[str, float]]) -> float | str:
+def _spend(reps: Sequence[Rep], prices: Mapping[str, Any]) -> float | str:
     first = reps[0]
     if first.provider == SELF_HOSTED_PROVIDER:
         return NOT_PRICED
@@ -315,57 +448,84 @@ def _spend(reps: Sequence[Rep], prices: Mapping[str, Mapping[str, float]]) -> fl
     tin = sum(r.tokens_in or 0 for r in reps)
     tout = sum(r.tokens_out or 0 for r in reps)
     return round(
-        (tin * price["input_per_mtok"] + tout * price["output_per_mtok"]) / TOKENS_PER_PRICE_UNIT, 2
+        (tin * price[PRICE_INPUT_KEY] + tout * price[PRICE_OUTPUT_KEY]) / TOKENS_PER_PRICE_UNIT,
+        SPEND_DECIMALS,
     )
+
+
+def _check_prices(prices: Mapping[str, Any]) -> None:
+    for name, price in prices.items():
+        if not isinstance(price, dict) or not all(
+            isinstance(price.get(k), (int, float)) for k in (PRICE_INPUT_KEY, PRICE_OUTPUT_KEY)
+        ):
+            raise ReportInputError(f"price for {name}: needs numeric {PRICE_INPUT_KEY} and {PRICE_OUTPUT_KEY}")
 
 
 def aggregate(
     builds: Sequence[Build],
-    prices: Mapping[str, Mapping[str, float]],
-    serving: Mapping[str, str] | None = None,
+    prices: Mapping[str, Any],
+    serving: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    releases = {b.release for b in builds}
-    if len(releases) != 1:
+    measured_builds = [b for b in builds if b.release is not None]
+    releases = {b.release for b in measured_builds}
+    if len(releases) > 1:
         raise ValueError(f"builds ran more than one release: {sorted(releases)}")
     by_setup: dict[str, list[Rep]] = defaultdict(list)
-    for b in builds:
-        for r in b.reps:
-            by_setup[r.setup].append(r)
+    for b in measured_builds:
+        by_setup[b.setup].extend(b.reps)
     setups: dict[str, Any] = {}
     for setup, reps in sorted(by_setup.items()):
+        if not reps:
+            continue
+        first = reps[0]
         measured = [r for r in reps if r.measured and r.outcome != OUTCOME_NOT_APPLICABLE]
+        rated = [r for r in measured if r.outcome in RATED_OUTCOMES]
         families: dict[str, Any] = {}
-        for domain in sorted({r.domain for r in measured}):
-            fam = [r for r in measured if r.domain == domain]
+        for domain in sorted({r.domain for r in rated}):
+            fam = [r for r in rated if r.domain == domain]
             scores = [r.judged_score for r in fam if r.judged_score is not None]
+            passes = sum(r.outcome == OUTCOME_PASS for r in fam)
             families[domain] = {
                 "scored": len(fam),
-                "passes": sum(r.outcome == OUTCOME_PASS for r in fam),
-                "pass_rate": sum(r.outcome == OUTCOME_PASS for r in fam) / len(fam),
+                "passes": passes,
+                "pass_rate": passes / len(fam),
                 "mean_judged": statistics.fmean(scores) if scores else None,
             }
         causes = Counter(r.cause for r in measured if r.cause)
-        first = reps[0]
         setups[setup] = {
-            "serving": (serving or {}).get(f"{first.provider}/{first.model}", first.provider),
+            "serving": str((serving or {}).get(f"{first.provider}/{first.model}", first.provider)),
             "nights": sorted({r.night for r in reps}),
-            "scored": len(measured),
-            "passes": sum(r.outcome == OUTCOME_PASS for r in measured),
+            "scored": len(rated),
+            "passes": sum(r.outcome == OUTCOME_PASS for r in rated),
+            "set_aside": len(measured) - len(rated),
             "not_measured": sum(not r.measured for r in reps),
             "families": families,
-            "turn1_s": _spread(r.turn1_s for r in measured),
-            "llm_s": _spread(r.llm_s for r in measured),
-            "latency_s": _spread(r.latency_s for r in measured),
+            "turn1_s": _spread(r.turn1_s for r in rated),
+            "llm_s": _spread(r.llm_s for r in rated),
+            "latency_s": _spread(r.latency_s for r in rated),
             "tokens_in": sum(r.tokens_in or 0 for r in measured),
             "tokens_out": sum(r.tokens_out or 0 for r in measured),
-            "tokens_total": sum(r.tokens_total or 0 for r in measured),
-            "spend_usd": _spend(reps, prices),
+            "spend_usd": _spend(measured, prices) if measured else NO_PRICE,
             "causes": {c: causes[c] for c in CAUSE_ORDER if causes[c]},
             "unclassified": sorted(
                 {f"{r.case}: {r.unclassified_line}" for r in measured if r.unclassified_line}
             ),
         }
-    return {"release": releases.pop(), "builds": len(builds), "setups": setups}
+    return {
+        "release": releases.pop() if releases else None,
+        "builds": len(measured_builds),
+        "setups": setups,
+        "builds_not_measured": [
+            {"build": b.path, "setup": b.setup, "reason": "; ".join(b.notes)}
+            for b in builds
+            if b.release is None
+        ],
+        "build_notes": [
+            {"build": b.path, "night": b.night, "setup": b.setup, "notes": b.notes}
+            for b in measured_builds
+            if b.notes
+        ],
+    }
 
 
 def _fmt(value: Any) -> str:
@@ -386,17 +546,18 @@ def render_markdown(report: Mapping[str, Any]) -> str:
 
     out = [
         f"# Model rotation, release {report['release']} ({report['builds']} builds)\n\n",
-        f"{LATENCY_NOTE}\n\n",
+        f"{LATENCY_NOTE} {SPEND_NOTE}\n\n",
         head,
     ]
     out.append(row("serving", (setups[n]["serving"] for n in names)))
     out.append(row("nights", (",".join(setups[n]["nights"]) for n in names)))
     out.append(row("pass rate", (s["passes"] / s["scored"] if s["scored"] else None for s in setups.values())))
+    out.append(row("set aside (infra, blocked)", (s["set_aside"] for s in setups.values())))
     out.append(row("not measured", (s["not_measured"] for s in setups.values())))
-    for metric in ("turn1_s", "llm_s", "latency_s"):
+    for metric in LATENCY_METRICS:
         out.append(row(f"{metric} median", (s[metric]["median"] for s in setups.values())))
         out.append(row(f"{metric} p90", (s[metric]["p90"] for s in setups.values())))
-    for metric in ("tokens_in", "tokens_out", "spend_usd"):
+    for metric in TOTAL_METRICS:
         out.append(row(metric, (s[metric] for s in setups.values())))
     out.append("\n## Pass rate (mean judged score) per case family\n\n" + head)
     for domain in sorted({d for s in setups.values() for d in s["families"]}):
@@ -408,6 +569,14 @@ def render_markdown(report: Mapping[str, Any]) -> str:
     out.append("\n## Failures by cause\n\n" + head)
     for cause in CAUSE_ORDER:
         out.append(row(cause, (s["causes"].get(cause, 0) for s in setups.values())))
+    if report["builds_not_measured"]:
+        out.append("\n## Builds not measured\n\n")
+        out.extend(f"- {b['build']} ({b['setup']}): {b['reason']}\n" for b in report["builds_not_measured"])
+    if report["build_notes"]:
+        out.append("\n## Build notes\n\n")
+        out.extend(
+            f"- {b['build']} ({b['night']}, {b['setup']}): {'; '.join(b['notes'])}\n" for b in report["build_notes"]
+        )
     for name, s in setups.items():
         if s["unclassified"]:
             out.append(f"\n### First error lines, {name}\n\n")
@@ -421,12 +590,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument("--prices", type=Path, help="price file (kept off the repository)")
     parser.add_argument("--serving", type=Path, help="serving labels (kept off the repository)")
-    parser.add_argument("--tasks-dir", type=Path, default=DEFAULT_TASKS_DIR)
+    parser.add_argument("--repo", type=Path, default=REPO_ROOT, help="checkout holding the release's commit")
+    parser.add_argument("--tasks-dir", type=Path, default=DEFAULT_TASKS_DIR, help="task files if the commit is absent")
     args = parser.parse_args(argv)
     try:
-        builds = [load_build(p, args.tasks_dir) for p in args.builds]
-        prices = _read_json(args.prices) if args.prices else {}
-        serving = _read_json(args.serving) if args.serving else {}
+        fixture_roles = FixtureRoles(args.repo, args.tasks_dir)
+        builds = [load_build(p, fixture_roles) for p in args.builds]
+        prices = _read_object(args.prices) if args.prices else {}
+        _check_prices(prices)
+        serving = _read_object(args.serving) if args.serving else {}
     except ReportInputError as exc:
         print(f"bench-rotation-report: {exc}", file=sys.stderr)
         return EXIT_BAD_INPUT
