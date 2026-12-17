@@ -115,8 +115,8 @@ def faults(stage_instructions: list[str], uninstall: str | None, script_path: st
     return found
 
 
-def agent_base_exception_faults(stage_instructions: list[str], exceptions_text: str) -> list[str]:
-    """Faults when a package of AGENT_BASE_EXCEPTIONS is not pinned in agent-base to its python-notice-exceptions.txt version."""
+def agent_base_exception_pins(exceptions_text: str) -> dict[str, str]:
+    """Expected `<package>==<version>` pins from python-notice-exceptions.txt for AGENT_BASE_EXCEPTIONS."""
     expected: dict[str, str] = {}
     for raw in exceptions_text.splitlines():
         line = raw.strip()
@@ -124,8 +124,14 @@ def agent_base_exception_faults(stage_instructions: list[str], exceptions_text: 
             continue
         label = line.split()[0]
         package, _, version = label.partition(EXCEPTION_SEPARATOR)
-        if package in AGENT_BASE_EXCEPTIONS:
+        if package in AGENT_BASE_EXCEPTIONS and version:
             expected[package] = f"{package}{EXCEPTION_SEPARATOR}{version}"
+    return expected
+
+
+def agent_base_exception_faults(stage_instructions: list[str], exceptions_text: str) -> list[str]:
+    """Faults when a package of AGENT_BASE_EXCEPTIONS is not pinned in agent-base to its python-notice-exceptions.txt version."""
+    expected = agent_base_exception_pins(exceptions_text)
     missing_from_list = [package for package in AGENT_BASE_EXCEPTIONS if package not in expected]
     if missing_from_list:
         return [f"AGENT_BASE_EXCEPTIONS names a package absent from python-notice-exceptions.txt: {missing_from_list}"]
@@ -292,10 +298,22 @@ class ImagePythonNoticesTest(unittest.TestCase):
         self.assertTrue([line for line in instructions(text.replace(platform, platform + "RUN uv pip install more\n"), "platform") if changes_packages(line)])
         exceptions_text = EXCEPTIONS.read_text()
         self.assertEqual(agent_base_exception_faults(instructions(text, "agent-base"), exceptions_text), [])
-        primp_pin = "    primp==2.0.2 \\\n"
-        self.assertIn(primp_pin, text)
-        self.assertNotEqual(agent_base_exception_faults(instructions(text.replace(primp_pin, ""), "agent-base"), exceptions_text), [])
-        self.assertNotEqual(agent_base_exception_faults(instructions(text, "agent-base"), exceptions_text.replace("primp==2.0.2", "primp==2.0.1")), [])
+        pins = agent_base_exception_pins(exceptions_text)
+        for package in AGENT_BASE_EXCEPTIONS:
+            pin = pins[package]
+            with self.subTest(pin):
+                pin_line = f"    {pin} \\\n"
+                self.assertIn(pin_line, text)
+                self.assertNotEqual(
+                    agent_base_exception_faults(instructions(text.replace(pin_line, ""), "agent-base"), exceptions_text),
+                    [],
+                )
+                mismatched_exceptions = exceptions_text.replace(pin, f"{pin}.0")
+                self.assertNotEqual(mismatched_exceptions, exceptions_text)
+                self.assertNotEqual(
+                    agent_base_exception_faults(instructions(text, "agent-base"), mismatched_exceptions),
+                    [],
+                )
 
     def test_the_docs_name_the_directory(self):
         self.assertIn(f"`{NOTICES_DIR}/<distribution>-<version>/`", DOCS_PAGE.read_text())
