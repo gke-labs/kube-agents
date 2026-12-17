@@ -10770,16 +10770,40 @@ class WasteFleet:
 
 def comparable(manifest):
     """A manifest without what says when the collector ran or how long a
-    read took, its clusters by name, and without the recommender rows a
-    merge names as not read."""
-    out = {k: v for k, v in manifest.items() if k not in ("started_at", "finished_at", fw.RECOMMENDER_UNCOVERED_KEY)}
+    read took, its clusters by name, and without the recommender's `notes`
+    (a merge notes the recommender queries it could not make)."""
+    out = {k: v for k, v in manifest.items() if k not in ("started_at", "finished_at")}
     clusters = []
     for entry in sorted(out.get("clusters", []), key=lambda e: e["name"]):
         entry = json.loads(json.dumps(entry))
+        entry.pop(fw.RECOMMENDER_NOTES_KEY, None)
         for command in entry.get("commands", []):
             command.pop("duration_s", None)
         clusters.append(entry)
     out["clusters"] = clusters
+    return out
+
+
+SPLIT_WITHHELD = ("idle-address", "orphan-lb")
+
+
+def withheld(sweep):
+    """The sweep's manifest as split mode states it: idle-address and
+    orphan-lb withheld on every project with the split reason, and the
+    project's limitations the split run's own. unattached-disk keeps the
+    sweep's candidates wherever no disk depends on the clusters it was not
+    handed, which the fixtures hold to."""
+    out = comparable(sweep)
+    for entry in out["clusters"]:
+        if not entry["name"].startswith(fw.PROJECT_TARGET_PREFIX) or entry.get("outcome") != "collected":
+            continue
+        entry["commands"] = [c for c in entry["commands"] if c["check"] not in SPLIT_WITHHELD]
+        entry["candidates"] = [c for c in entry["candidates"] if c["check"] not in SPLIT_WITHHELD]
+        unevaluated = {u["check"]: u["reason"] for u in entry.get("checks_unevaluated", [])}
+        unevaluated.update({slug: fw.SPLIT_INCOMPLETE_REASON for slug in SPLIT_WITHHELD})
+        entry["checks_unevaluated"] = [{"check": k, "reason": v} for k, v in sorted(unevaluated.items())]
+        judged = "unattached-disk" in {c["check"] for c in entry["commands"]}
+        entry["limitations"] = fw.SPLIT_WITHHELD_LIMITATION + (" " + fw.SPLIT_DISK_LIMITATION if judged else "")
     return out
 
 
@@ -10789,6 +10813,11 @@ class ClusterRecordMergeTest(unittest.TestCase):
     (`--project-reads`), and the parent merges them (`--merge-records`). The
     merge must be the sweep, and a record changed on the way is a coverage
     gap for its cluster alone."""
+
+    def setUp(self):
+        # `main` sets the module's declared scope from its flags; a later
+        # sweep must not read this test's.
+        self.addCleanup(fw.declared_scope.set, None, None)
 
     def both(self, fleet=None, **kwargs):
         fleet = fleet or WasteFleet()
@@ -10802,23 +10831,34 @@ class ClusterRecordMergeTest(unittest.TestCase):
         targets = order or sorted(bodies)
         return [(t, "the child says:\n" + fw.seal_record(bodies[t]) + "\ndone") for t in targets]
 
+    @staticmethod
+    def merge(results, projects=("acme", "beta"), **kwargs):
+        """`merge_records` under the fixture's declared scope, as the sweep it
+        is compared with reads every listed project."""
+        return fw.merge_records(results, scope_projects=list(projects), **kwargs)
+
     def test_the_merge_equals_the_sweep_on_every_check(self):
         direct, bodies = self.both()
-        merged = fw.merge_records(self.results(bodies))
-        self.assertEqual(comparable(direct), comparable(merged))
-        fired = {c["check"] for e in merged["clusters"] for c in e.get("candidates") or []}
-        ran = {c["check"] for e in merged["clusters"] for c in e.get("commands") or []}
-        # Every check of the roster is recorded and has a candidate, so a
-        # record that dropped an input any check reads fails here.
-        self.assertEqual(ran - {"idle-workload-traffic"}, set(fw.IMPACT), sorted(set(fw.IMPACT) - ran))
+        merged = self.merge(self.results(bodies))
+        self.assertEqual(withheld(direct), comparable(merged))
+        # The sweep runs and fires every check of the roster, so a record that
+        # dropped an input any check reads fails above; the merge runs all but
+        # the two split mode withholds.
+        fired = {c["check"] for e in direct["clusters"] for c in e.get("candidates") or []}
         self.assertEqual(fired, set(fw.IMPACT), sorted(set(fw.IMPACT) - fired))
+        ran = {c["check"] for e in merged["clusters"] for c in e.get("commands") or []}
+        self.assertEqual(ran - {"idle-workload-traffic"}, set(fw.IMPACT) - set(SPLIT_WITHHELD))
+        for entry in (e for e in merged["clusters"] if e["name"].startswith(fw.PROJECT_TARGET_PREFIX)):
+            self.assertEqual({u["check"]: u["reason"] for u in entry["checks_unevaluated"]},
+                             {slug: fw.SPLIT_INCOMPLETE_REASON for slug in SPLIT_WITHHELD})
+            self.assertIn(fw.SPLIT_DISK_LIMITATION, entry["limitations"])
 
     def test_idle_workload_is_written_in_the_merge_with_the_projects_traffic(self):
         direct, bodies = self.both()
         c1 = bodies[T("acme", "us-central1", "c1")]
         self.assertNotIn("idle-workload", {c["check"] for c in c1["entry"]["candidates"]})
         self.assertTrue(c1["idle_workload"]["pending"])
-        merged = fw.merge_records(self.results(bodies))
+        merged = self.merge(self.results(bodies))
 
         def idle(manifest):
             entry = next(e for e in manifest["clusters"] if e["name"] == T("acme", "us-central1", "c1"))
@@ -10836,149 +10876,220 @@ class ClusterRecordMergeTest(unittest.TestCase):
         import manifest_delta
 
         _, bodies = self.both()
-        first = fw.merge_records(self.results(bodies))
-        second = fw.merge_records(self.results(bodies, order=sorted(bodies, reverse=True)))
+        first = self.merge(self.results(bodies))
+        second = self.merge(self.results(bodies, order=sorted(bodies, reverse=True)))
         self.assertEqual(manifest_delta.manifest_digest(first), manifest_delta.manifest_digest(second))
         self.assertEqual([e["name"] for e in first["clusters"]], [e["name"] for e in second["clusters"]])
         names = [e["name"] for e in first["clusters"] if not e["name"].startswith(fw.PROJECT_TARGET_PREFIX)]
         self.assertEqual(names, sorted(names, key=lambda n: tuple(n.split("/"))))
 
-    def test_a_gate_failed_child_withholds_orphan_lb_for_its_project_only(self):
-        _, bodies = self.both()
-        results = self.results(bodies)
+    def test_a_gate_failed_child_is_its_own_gap_and_its_disks_are_skipped(self):
+        fleet = WasteFleet()
+        fleet.compute["acme"]["disks"].append(
+            {"name": "c2-pvc", "zone": "us-central1-a", "sizeGb": "10", "type": "pd-standard", "creationTimestamp": "2020-01-01T00:00:00Z",
+             "labels": {fw.GKE_CLUSTER_LABEL: "c2"}})
+        _, bodies = self.both(fleet)
+        whole = {e["name"]: e for e in self.merge(self.results(bodies))["clusters"]}
         broken = T("acme", "us-central1-a", "c2")
-        results = [(t, text.replace('"shop"', '"shoq"') if t == broken else text) for t, text in results]
-        merged = fw.merge_records(results)
-        by_name = {e["name"]: e for e in merged["clusters"]}
+        results = [(t, text.replace(broken, "acme/us-central1-a/zz", 1) if t == broken else text) for t, text in self.results(bodies)]
+        by_name = {e["name"]: e for e in self.merge(results)["clusters"]}
         self.assertEqual(by_name[broken]["outcome"], "gate-failed")
         self.assertIn("digest", by_name[broken]["error"])
-        self.assertEqual(by_name[T("acme", "us-central1", "c1")]["outcome"], "collected")
-        acme = by_name["project/acme"]
-        self.assertNotIn("orphan-lb", {c["check"] for c in acme["commands"]})
-        self.assertIn("orphan-lb", {u["check"] for u in acme["checks_unevaluated"]})
-        self.assertNotIn("orphan-lb", {c["check"] for c in acme["candidates"]})
-        beta = by_name["project/beta"]
-        self.assertIn("orphan-lb", {c["check"] for c in beta["commands"]})
-        self.assertNotIn("checks_unevaluated", beta)
-        self.assertNotIn("error", merged)
+        self.assertEqual(by_name[T("acme", "us-central1", "c1")], whole[T("acme", "us-central1", "c1")])
+        self.assertEqual(by_name["project/beta"], whole["project/beta"])
+        # c2's disk is judged while c2 was read, and skipped once it is not:
+        # its PersistentVolumes are unknown.
+        disks = lambda entry: {c["object"] for c in entry["candidates"] if c["check"] == "unattached-disk"}
+        self.assertIn("Disk/us-central1-a:c2-pvc", disks(whole["project/acme"]))
+        self.assertNotIn("Disk/us-central1-a:c2-pvc", disks(by_name["project/acme"]))
+
+    def test_split_mode_judges_no_disk_by_the_project_cluster_list(self):
+        """A disk labelled for a cluster no child read could be bound by that
+        cluster's PersistentVolumes, and one labelled for a cluster the
+        project no longer runs can't be shown gone: neither is judged, and no
+        node boot disk is, where the sweep judges all three."""
+        fleet = WasteFleet()
+        old, recent = "2020-01-01T00:00:00Z", "2026-07-20T00:00:00Z"
+        fleet.compute["acme"]["disks"] += [
+            {"name": "gone-pvc", "zone": "us-central1-a", "sizeGb": "10", "type": "pd-standard", "creationTimestamp": recent,
+             "labels": {fw.GKE_CLUSTER_LABEL: "gone"}},
+            {"name": "gke-gone-boot", "zone": "us-central1-a", "sizeGb": "100", "type": "pd-balanced", "creationTimestamp": old,
+             "labels": {fw.GKE_CLUSTER_LABEL: "gone", fw.GKE_NODE_DISK_LABEL: ""}},
+            {"name": "pvc-unlabelled", "zone": "us-central1-a", "sizeGb": "10", "type": "pd-standard", "creationTimestamp": old,
+             "description": json.dumps({"kubernetes.io/created-for/pvc/name": "data", "kubernetes.io/created-for/pvc/namespace": "db"})},
+        ]
+        direct, bodies = self.both(fleet)
+        disks = lambda m: {c["object"] for e in m["clusters"] if e["name"] == "project/acme" for c in e["candidates"] if c["check"] == "unattached-disk"}
+        swept, merged = disks(direct), disks(self.merge(self.results(bodies)))
+        for name in ("gone-pvc", "gke-gone-boot", "pvc-unlabelled"):
+            self.assertIn(f"Disk/us-central1-a:{name}", swept)
+            self.assertNotIn(f"Disk/us-central1-a:{name}", merged)
+        self.assertIn("Disk/us-central1-a:old-disk", merged)
+
+    def test_no_limitation_names_an_excluded_cluster(self):
+        """A configured exclusion is not read in split mode, so no sentence
+        can name an excluded cluster that may not exist."""
+        _, bodies = self.both()
+        out = io.StringIO()
+        with TemporaryDirectory() as tmp:
+            pairs = []
+            for i, (target, text) in enumerate(self.results(bodies)):
+                path = Path(tmp) / f"r{i}.txt"
+                path.write_text(text)
+                pairs.append(f"{target}={path}")
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                fw.main(["--merge-records", *pairs, "--scope-projects", "acme,beta", "--scope-exclude-clusters", "acme/us-east9/phantom"])
+        manifest = json.loads(out.getvalue())
+        self.assertNotIn("phantom", json.dumps(manifest))
+        self.assertNotIn("spec.scope.exclude.clusters", json.dumps(manifest))
 
     def test_a_project_with_no_project_reads_leaves_its_four_checks_unevaluated(self):
         fleet = WasteFleet()
         direct, bodies = self.both(fleet, readers={("acme", "us-central1", "c1")})
-        merged = fw.merge_records(self.results(bodies))
+        merged = self.merge(self.results(bodies))
         beta = next(e for e in merged["clusters"] if e["name"] == "project/beta")
         self.assertEqual(beta["outcome"], "collected")
         self.assertEqual(beta["commands"], [])
         self.assertEqual(sorted(u["check"] for u in beta["checks_unevaluated"]), sorted(fw.PROJECT_CHECKS))
         self.assertIn("--project-reads", beta["limitations"])
         # The rest is the sweep's.
-        want = [e for e in comparable(direct)["clusters"] if e["name"] != "project/beta"]
+        want = [e for e in withheld(direct)["clusters"] if e["name"] != "project/beta"]
         got = [e for e in comparable(merged)["clusters"] if e["name"] != "project/beta"]
         self.assertEqual(want, got)
 
     def test_two_project_reads_for_one_project_are_neither_used(self):
         _, bodies = self.both(readers={("acme", "us-central1", "c1"), ("acme", "us-central1-a", "c2"), ("beta", "us-east1", "b1")})
-        acme = next(e for e in fw.merge_records(self.results(bodies))["clusters"] if e["name"] == "project/acme")
+        acme = next(e for e in self.merge(self.results(bodies))["clusters"] if e["name"] == "project/acme")
         self.assertEqual(sorted(u["check"] for u in acme["checks_unevaluated"]), sorted(fw.PROJECT_CHECKS))
         self.assertIn("exactly one", acme["limitations"])
 
-    def test_a_recommendation_outside_the_childs_location_is_uncovered(self):
-        disk_rec = {
-            "name": "projects/1/locations/us-central1-a/recommenders/google.compute.disk.IdleResourceRecommender/recommendations/r1",
-            "stateInfo": {"state": "ACTIVE"}, "primaryImpact": {"category": "COST"}, "recommenderSubtype": "SNAPSHOT_AND_DELETE_DISK",
-            "content": {"overview": {"resource": "//compute.googleapis.com/projects/acme/zones/us-central1-a/disks/old-disk"}},
-            "description": "Save cost by snapshotting and then deleting idle persistent disk 'old-disk'.",
-        }
-        fleet = WasteFleet(recommendations={("acme", "us-central1-a", fw.RECOMMENDER_COMPUTE_DISK_IDLE): [disk_rec]})
-        # The sweep corroborates the zonal disk from its zonal query.
+    DISK_REC = {
+        "name": "projects/1/locations/us-central1-a/recommenders/google.compute.disk.IdleResourceRecommender/recommendations/r1",
+        "stateInfo": {"state": "ACTIVE"}, "primaryImpact": {"category": "COST"}, "recommenderSubtype": "SNAPSHOT_AND_DELETE_DISK",
+        "content": {"overview": {"resource": "//compute.googleapis.com/projects/acme/zones/us-central1-a/disks/old-disk"},
+                    "operationGroups": [{"operations": [{"action": "add", "path": "/x" * 200}]}]},
+        "description": "Save cost by snapshotting and then deleting idle persistent disk 'old-disk'.",
+    }
+    STRAY_REC = {
+        "name": "projects/1/locations/us-central1/recommenders/google.container.DiagnosisRecommender/recommendations/r2",
+        "stateInfo": {"state": "ACTIVE"}, "primaryImpact": {"category": "COST"}, "recommenderSubtype": "IDLE_CLUSTER",
+        "content": {"overview": {"targetClusters": [{"clusterUri": "//container.googleapis.com/projects/acme/locations/us-central1/clusters/elsewhere"}]}},
+        "description": "Delete idle cluster 'elsewhere'.",
+    }
+
+    def test_a_recommendation_outside_the_childs_location_is_noted_not_listed(self):
+        fleet = WasteFleet(recommendations={
+            ("acme", "us-central1-a", fw.RECOMMENDER_COMPUTE_DISK_IDLE): [self.DISK_REC],
+            ("acme", "us-central1", fw.RECOMMENDER_GKE_DIAGNOSIS): [self.STRAY_REC],
+        })
         direct, _ = self.both(fleet)
-        disk = next(c for e in direct["clusters"] for c in e.get("candidates") or [] if c["check"] == "unattached-disk" and "old-disk" in c["object"])
-        self.assertIn("corroboration", disk)
+        old_disk = lambda m: next(c for e in m["clusters"] for c in e.get("candidates") or [] if c["check"] == "unattached-disk" and "old-disk" in c["object"])
+        self.assertIn("corroboration", old_disk(direct))
         # A regional child (us-central1) carries the project's reads: the zonal
-        # query is not its to make, so the merge names it as not read.
+        # query is not its to make, so the merge notes it as not read.
         with TemporaryDirectory() as tmp:
             bodies = fleet.bodies(tmp, readers={("acme", "us-central1", "c1"), ("beta", "us-east1", "b1")})
-        merged = fw.merge_records(self.results(bodies))
-        disk = next(c for e in merged["clusters"] for c in e.get("candidates") or [] if c["check"] == "unattached-disk" and "old-disk" in c["object"])
-        self.assertNotIn("corroboration", disk)
-        unread = {(u["project"], u["location"], u["recommender"]) for u in merged[fw.RECOMMENDER_UNCOVERED_KEY]}
-        self.assertIn(("acme", "us-central1-a", fw.RECOMMENDER_COMPUTE_DISK_IDLE), unread)
-        for row in merged[fw.RECOMMENDER_UNCOVERED_KEY]:
-            self.assertNotEqual(row["location"], "us-central1", row)
-            self.assertTrue(row["name"].startswith("not-read:"))
+        merged = self.merge(self.results(bodies))
+        self.assertNotIn("corroboration", old_disk(merged))
+        acme = next(e for e in merged["clusters"] if e["name"] == "project/acme")
+        self.assertIn("not read for project 'acme' at us-central1-a", acme[fw.RECOMMENDER_NOTES_KEY])
+        self.assertNotIn("us-central1-a", acme.get("limitations", "").split("project no longer runs")[0].replace("Disk/us-central1-a", ""))
+        # Only real recommendations are listed: the stray one the child read.
+        self.assertEqual([u["name"] for u in merged[fw.RECOMMENDER_UNCOVERED_KEY]], [self.STRAY_REC["name"]])
         # The zonal child, carrying them instead, corroborates it as the sweep does.
         with TemporaryDirectory() as tmp:
             bodies = fleet.bodies(tmp, readers={("acme", "us-central1-a", "c2"), ("beta", "us-east1", "b1")})
-        merged = fw.merge_records(self.results(bodies))
-        disk = next(c for e in merged["clusters"] for c in e.get("candidates") or [] if c["check"] == "unattached-disk" and "old-disk" in c["object"])
-        self.assertIn("corroboration", disk)
-        # The recommender is no check: no finding moved either way.
-        self.assertEqual(
-            [{k: v for k, v in c.items() if k != "corroboration"} for e in comparable(direct)["clusters"] for c in e.get("candidates") or []],
-            [{k: v for k, v in c.items() if k != "corroboration"} for e in comparable(merged)["clusters"] for c in e.get("candidates") or []],
-        )
+        merged = self.merge(self.results(bodies))
+        self.assertEqual(old_disk(merged)["corroboration"], old_disk(direct)["corroboration"])
+        for row in merged.get(fw.RECOMMENDER_UNCOVERED_KEY, []):
+            self.assertTrue(row["name"].startswith("projects/"), row)
 
-    def test_the_merge_annotates_from_the_workspace_as_the_sweep_does(self):
-        release = CandidatesCarryTheirReleaseDeclarationTest()
-        declaration = CandidatesCarryTheirDeclarationTest()
-        fleet = WasteFleet()
-        # One project: a project holding no cluster has no child to carry its reads.
-        fleet.projects = ["acme"]
-        fleet.listing = {"acme": [{"name": "prod-usc1", "location": "us-central1", "status": "RUNNING", "autopilot": {"enabled": True}}]}
-        fleet.dumps = {("acme", "prod-usc1"): [declaration.pvc("data"), release.tracked("other"), declaration.pvc("scratch")]}
-        fleet.compute["acme"]["forwarding-rules"] = []
+    def test_the_merge_refuses_a_workspace(self):
+        """Split mode reads no repository: a child has no workspace, and the
+        families it groups depend on one, so the merge can't annotate either."""
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()) as err:
+            fw.main(["--merge-records", "acme/us-central1/c1=x.txt", "--workspace", "/tmp"])
+        self.assertIn("split mode reads no repository", err.getvalue())
+
+    def test_a_declared_project_with_no_record_and_an_unread_one_are_accounted_for(self):
+        _, bodies = self.both()
+        note = fw.fleet_scope_args.unread_note([("delta", "denied")])
+        merged = fw.merge_records(self.results(bodies), scope_projects=["acme", "beta", "gamma"], scope_note=note)
+        by_name = {e["name"]: e for e in merged["clusters"]}
+        gamma = by_name["project/gamma"]
+        self.assertEqual(gamma["outcome"], "collected")
+        self.assertEqual(sorted(u["check"] for u in gamma["checks_unevaluated"]), sorted(fw.PROJECT_CHECKS))
+        self.assertIn("declared scope", gamma["limitations"])
+        row = by_name[fw.UNENUMERATED_PROJECTS_TARGET]
+        self.assertEqual((row["outcome"], row["error"]), ("gate-failed", note))
+
+    def test_the_cli_reads_the_scope_flags(self):
+        _, bodies = self.both()
+        out = io.StringIO()
         with TemporaryDirectory() as tmp:
-            clone = release.clone(tmp, declare_object=True)
-            direct = fleet.sweep(tmp, workspace=clone)
-            bodies = fleet.bodies(tmp)
-            merged = fw.merge_records(self.results(bodies), declarations=fw.workload_declarations(clone), releases=fw.release_declarations(clone))
-        candidates = {c["object"]: c for e in merged["clusters"] for c in e.get("candidates") or [] if c["check"] == "unconsumed-pvc"}
-        self.assertIn("declaration", candidates["PersistentVolumeClaim/data"])
-        self.assertIn("release_declaration", candidates["PersistentVolumeClaim/other"])
-        self.assertNotIn("declaration", candidates["PersistentVolumeClaim/scratch"])
-        self.assertEqual(comparable(direct), comparable(merged))
+            pairs = []
+            for i, (target, text) in enumerate(self.results(bodies)):
+                path = Path(tmp) / f"r{i}.txt"
+                path.write_text(text)
+                pairs.append(f"{target}={path}")
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                fw.main(["--merge-records", *pairs, "--scope-projects", "acme,beta,gamma", "--scope-unread", "delta:denied"])
+        names = {e["name"]: e for e in json.loads(out.getvalue())["clusters"]}
+        self.assertIn("project/gamma", names)
+        self.assertIn("delta", names[fw.UNENUMERATED_PROJECTS_TARGET]["error"])
+
+    def test_with_no_declared_scope_the_merge_says_it_read_only_its_records_projects(self):
+        """The sweep, with no scope, reads every listed project, one with no
+        cluster included; the merge reads only the projects its records name,
+        so it says so rather than reading as the whole fleet."""
+        _, bodies = self.both()
+        merged = fw.merge_records(self.results(bodies))
+        row = next(e for e in merged["clusters"] if e["name"] == fw.UNENUMERATED_PROJECTS_TARGET)
+        self.assertEqual((row["outcome"], row["error"]), ("gate-failed", fw.UNDECLARED_SCOPE_NOTE))
+        self.assertNotIn("error", merged)
 
     def test_a_cluster_that_is_not_running_is_recorded_as_the_sweep_records_it(self):
         stopped = {"name": "dr", "location": "us-west1", "status": "DEGRADED", "autopilot": {"enabled": False}}
         fleet = WasteFleet(extra_clusters=[("acme", stopped)])
         direct, bodies = self.both(fleet)
         self.assertEqual(bodies[T("acme", "us-west1", "dr")]["entry"]["outcome"], "unreachable")
-        merged = fw.merge_records(self.results(bodies))
-        self.assertEqual(comparable(direct), comparable(merged))
+        merged = self.merge(self.results(bodies))
+        self.assertEqual(withheld(direct), comparable(merged))
 
     def test_a_merged_manifest_reads_as_the_sweeps_through_precheck(self):
+        """precheck reads the merged manifest as it reads the sweep's, and the
+        gate never closes a split run early: the two checks split mode
+        withholds are `checks_unevaluated` on every project, which is what
+        `manifest_findings_changed_reason` holds a full run for."""
         import manifest_delta
 
         _, bodies = self.both()
         with TemporaryDirectory() as tmp:
             scratch = Path(tmp) / "scratch"
-            first = fw.merge_records(self.results(bodies))
+            first = self.merge(self.results(bodies))
             path = Path(tmp) / "manifest_fleet-wide-cost-analysis.json"
             path.write_text(json.dumps(first))
-            # precheck's own read of the manifest file.
             loaded = audit_report.load_manifest(str(path), fw.AUDIT_NAME, command="precheck")
             self.assertEqual(loaded["clusters"], first["clusters"])
             now = datetime.now(timezone.utc).timestamp()
             manifest_delta.record_scheduled_digest(fw.AUDIT_NAME, first, now, full_run=True, scratch_dir=scratch)
-            # The same children merged again: unchanged, so precheck closes early.
-            again = fw.merge_records(self.results(bodies, order=sorted(bodies, reverse=True)))
+            again = self.merge(self.results(bodies, order=sorted(bodies, reverse=True)))
+            self.assertEqual(manifest_delta.manifest_digest(first), manifest_delta.manifest_digest(again))
             self.assertEqual(
                 manifest_delta.should_run_llm_synthesis(fw.AUDIT_NAME, again, now + 60, scratch_dir=scratch),
-                (False, manifest_delta.VERDICT_UNCHANGED),
-            )
-            # One project's checks unevaluated (no child carried its reads): it runs.
-            partial = {t: dict(b, project_reads=None) if t.startswith("beta/") else b for t, b in bodies.items()}
-            unevaluated = fw.merge_records(self.results(partial))
-            self.assertEqual(
-                manifest_delta.should_run_llm_synthesis(fw.AUDIT_NAME, unevaluated, now + 60, scratch_dir=scratch),
                 (True, manifest_delta.VERDICT_FINDINGS_CHANGED),
             )
-            self.assertIn("checks_unevaluated", manifest_delta.manifest_findings_changed_reason(unevaluated))
+            self.assertIn("checks_unevaluated", manifest_delta.manifest_findings_changed_reason(again))
 
 
 class ClusterRecordTest(unittest.TestCase):
     """The record itself: one line, sealed, its keys exact, and anything a
     model changed, cut or added on the way a gap for that cluster alone."""
+
+    def setUp(self):
+        # `main` sets the module's declared scope from its flags; a later
+        # sweep must not read this test's.
+        self.addCleanup(fw.declared_scope.set, None, None)
 
     @classmethod
     def setUpClass(cls):
@@ -11062,15 +11173,16 @@ class ClusterRecordTest(unittest.TestCase):
             "fleet facts that are not lists": {**base, "fleet_facts": {**base["fleet_facts"], "pv_handles": "x"}},
             "idle inputs past the candidates": {**base, "idle_workload": {**base["idle_workload"], "at": 999}},
             "an idle input with an extra field": {**base, "idle_workload": {**base["idle_workload"], "pending": [{**base["idle_workload"]["pending"][0], "x": 1}]}},
-            "a family that is no candidate": {**base, "families": [999]},
+            "a size marker beside the reads it marks dropped": {**base, "project_reads_dropped": True},
+            "a size marker that is not true or false": {**base, "project_reads_dropped": "yes"},
+            "a traffic read that carries its output": {**base, "project_reads": {**reads, "lb_traffic": {**reads["lb_traffic"], "run": {**reads["lb_traffic"]["run"], "stdout": "x"}}}},
             "a command named as another it does not hold": {**base, "entry": {**entry, "commands": [{"check": "orphan-pv", fw.RECORD_SAME_AS_KEY: "nothing"}]}},
-            "a release marker of the wrong shape": {**base, "releases": [["a", "b"]]},
             "project reads at another location": {**base, "project_reads": {**reads, "location": "us-east1"}},
             "a recommender read at another location": {**base, "project_reads": {**reads, "recommendations": [{**reads["recommendations"][0], "location": "us-central1-a"}]}},
             "a read with an rc that is text": {**base, "project_reads": {**reads, "reads": [{**reads["reads"][0], "rc": "0"}]}},
             "a read that is not JSON and not text": {**base, "project_reads": {**reads, "reads": [{**reads["reads"][0], "json": False, "stdout": [1]}]}},
             "traffic with a figure that is text": {**base, "project_reads": {**reads, "lb_traffic": {**reads["lb_traffic"], "by_address": {"1.2.3.4": {"rule": "r", "ingress_packets": "9", "egress_packets": None, "egress_bytes": None}}}}},
-            "no cluster and no reason": {**base, "entry": None, "error": None, "fleet_facts": {k: [] for k in fw.RECORD_FACT_KEYS}, "idle_workload": None, "families": [], "releases": [], "zones": []},
+            "no cluster and no reason": {**base, "entry": None, "error": None, "fleet_facts": {k: [] for k in fw.RECORD_FACT_KEYS}, "idle_workload": None, "zones": []},
         }
         for name, body in cases.items():
             with self.subTest(case=name):
@@ -11182,9 +11294,9 @@ class ClusterRecordTest(unittest.TestCase):
         manifest = json.loads(out.getvalue())
         self.assertEqual(
             sorted(e["name"] for e in manifest["clusters"]),
-            sorted([T(*t) for t in targets] + ["project/acme", "project/beta"]),
+            sorted([T(*t) for t in targets] + ["project/acme", "project/beta", fw.UNENUMERATED_PROJECTS_TARGET]),
         )
-        self.assertEqual({e["outcome"] for e in manifest["clusters"]}, {"collected"})
+        self.assertEqual({e["outcome"] for e in manifest["clusters"] if e["name"] != fw.UNENUMERATED_PROJECTS_TARGET}, {"collected"})
 
     def test_the_cli_refuses_a_record_without_its_cluster(self):
         for argv in (
@@ -11192,6 +11304,7 @@ class ClusterRecordTest(unittest.TestCase):
             ["--cluster", "c0"],
             ["--project-reads"],
             ["--cluster-record", "--project", "acme", "--location", "l", "--cluster", "c", "--workspace", "/tmp"],
+            ["--merge-records", "acme/l/c=x", "--workspace", "/tmp"],
             ["--cluster-record", "--project", "acme", "--location", "l", "--cluster", "c", "--merge-records", "acme/l/c=x"],
             ["--merge-records", "results.txt"],
             ["--merge-records", "Acme/x/c0=results.txt"],
@@ -11259,13 +11372,13 @@ class TrimmedProjectReadsTest(unittest.TestCase):
                     self.assertLessEqual(set(item), fw.RECORD_KEPT_FIELDS[resource])
         pools = next(r for r in reads if fw._read_resource(r["argv"]) == "target-pools")
         self.assertEqual({len(p.get("instances") or []) for p in pools["stdout"]}, {1})
-        merged = fw.merge_records(ClusterRecordMergeTest.results(bodies))
-        self.assertEqual(comparable(direct), comparable(merged))
+        merged = ClusterRecordMergeTest.merge(ClusterRecordMergeTest.results(bodies))
+        self.assertEqual(withheld(direct), comparable(merged))
         # The commands still carry the digest of the output gcloud printed.
         sweep_project = next(e for e in direct["clusters"] if e["name"] == "project/acme")
         merged_project = next(e for e in merged["clusters"] if e["name"] == "project/acme")
         self.assertEqual(
-            {c["check"]: c["output_sha256"] for c in sweep_project["commands"]},
+            {c["check"]: c["output_sha256"] for c in sweep_project["commands"] if c["check"] not in SPLIT_WITHHELD},
             {c["check"]: c["output_sha256"] for c in merged_project["commands"]},
         )
 
@@ -11374,6 +11487,118 @@ class TrimmedProjectReadsTest(unittest.TestCase):
                 self.assertTrue(fields, f"the project half read no field of {resource}: the fixture walks none of its checks")
                 self.assertNotIn("*", fields, f"the project half reads every field of {resource}; the trim cannot keep a subset")
                 self.assertLessEqual(fields, fw.RECORD_KEPT_FIELDS[resource], sorted(fields - fw.RECORD_KEPT_FIELDS[resource]))
+
+
+class RecordSizeTest(unittest.TestCase):
+    """A record over RECORD_MAX_CHARS sheds its project reads first, and only
+    a cluster entry that is still too long becomes `record too large`."""
+
+    def setUp(self):
+        self.fleet = WasteFleet()
+        with TemporaryDirectory() as tmp:
+            self.bodies = self.fleet.bodies(tmp)
+        self.target = T("acme", "us-central1", "c1")
+        self.body = self.bodies[self.target]
+        self.full = len(fw.seal_record(self.body))
+        self.lean = len(fw.seal_record({**self.body, "project_reads": None, "project_reads_dropped": True}))
+
+    def test_the_cap_leaves_room_for_the_rest_of_a_childs_result(self):
+        self.assertLessEqual(fw.RECORD_MAX_CHARS, 60 * 1024)
+
+    def test_a_record_over_the_cap_drops_its_project_reads_and_keeps_its_cluster(self):
+        with patch.object(fw, "RECORD_MAX_CHARS", (self.full + self.lean) // 2), contextlib.redirect_stderr(io.StringIO()):
+            fitted, line = fw.fitted_record(self.body)
+        self.assertTrue(fitted["project_reads_dropped"])
+        self.assertIsNone(fitted["project_reads"])
+        self.assertEqual(fitted["entry"], self.body["entry"])
+        results = [(t, fw.seal_record(b)) for t, b in sorted(self.bodies.items()) if t != self.target] + [(self.target, line)]
+        merged = {e["name"]: e for e in ClusterRecordMergeTest.merge(results)["clusters"]}
+        self.assertEqual(merged[self.target]["outcome"], "collected")
+        acme = merged["project/acme"]
+        self.assertEqual(sorted(u["check"] for u in acme["checks_unevaluated"]), sorted(fw.PROJECT_CHECKS))
+        self.assertIn("dropped them to keep its record under the size", acme["limitations"])
+        self.assertEqual(merged["project/beta"]["outcome"], "collected")
+        self.assertNotIn("orphan-lb", {u["check"] for u in merged["project/beta"]["checks_unevaluated"]} - set(SPLIT_WITHHELD))
+
+    def test_a_cluster_entry_still_over_the_cap_is_record_too_large(self):
+        with patch.object(fw, "RECORD_MAX_CHARS", self.lean - 1), contextlib.redirect_stderr(io.StringIO()):
+            fitted, line = fw.fitted_record(self.body)
+        self.assertEqual(fitted["error"], fw.RECORD_TOO_LARGE_ERROR)
+        self.assertIsNone(fitted["entry"])
+        self.assertFalse(fitted["project_reads_dropped"])
+
+
+class TrimmedRecommendationsTest(unittest.TestCase):
+    """A --project-reads child keeps only the fields of a recommendation the
+    corroboration reads (RECORD_RECOMMENDATION_FIELDS)."""
+
+    def test_every_field_the_corroboration_reads_survives_the_trim(self):
+        """Every field corroboration asks a recommendation (and its `content`)
+        for, over candidates and recommendations of every kind it matches,
+        matched or not, is one the trim keeps."""
+        seen, content_seen = set(), set()
+        Tracked = TrimmedProjectReadsTest.Tracked
+        cost = {"category": "COST", "costProjection": {"cost": {"currencyCode": "USD", "units": "-12"}, "duration": "2592000s"}}
+        cluster_uri = "//container.googleapis.com/projects/acme/locations/us-central1-a/clusters/c1"
+
+        def rec(n, subtype, overview, targets=None):
+            raw = {"name": f"projects/1/locations/x/recommenders/r/recommendations/{n}", "recommenderSubtype": subtype,
+                   "primaryImpact": cost, "additionalImpact": [cost], "description": f"rec {n}",
+                   "content": Tracked({"overview": overview, "operationGroups": [{"operations": []}]}, content_seen)}
+            if targets:
+                raw["targetResources"] = targets
+            return Tracked(raw, seen)
+
+        recs = {
+            fw.RECOMMENDER_GKE_DIAGNOSIS: [
+                rec(1, "WORKLOAD_RIGHTSIZING", {"targetClusters": [{"clusterUri": cluster_uri}],
+                                                "targetWorkloads": [{"kubernetesNamespace": "default", "workloadName": "api", "workloadType": "Deployment"}]}),
+                rec(2, "IDLE_CLUSTER", {"nodePool": "pool-a"}, targets=[cluster_uri]),
+                rec(3, "IDLE_CLUSTER", {"targetNodePools": [{"nodePoolName": "pool-b"}]}, targets=[cluster_uri + "/k8s/namespaces/x/apps/deployments/y"]),
+            ],
+            fw.RECOMMENDER_COMPUTE_INSTANCE_IDLE: [
+                rec(4, "IDLE_RESOURCE", {"resource": "//compute.googleapis.com/projects/acme/zones/us-central1-a/instances/gke-c1-pool-a-0123abcd-x1y2"}),
+            ],
+            fw.RECOMMENDER_COMPUTE_MACHINE_TYPE: [rec(5, "CHANGE_MACHINE_TYPE", {"location": "us-central1-a", "resourceName": "vm-1"})],
+            fw.RECOMMENDER_COMPUTE_DISK_IDLE: [
+                rec(6, "DELETE_DISK", {"resource": "//compute.googleapis.com/projects/acme/zones/us-central1-a/disks/d1"}),
+                rec(7, "DELETE_DISK", {"location": "us-central1-a", "resourceName": "d9"}),
+            ],
+            fw.RECOMMENDER_COMPUTE_ADDRESS_IDLE: [
+                rec(8, "DELETE_ADDRESS", {"resource": "//compute.googleapis.com/projects/acme/regions/us-central1/addresses/a1"}),
+                rec(9, "DELETE_ADDRESS", {"location": "us-central1", "resourceName": "a9"}),
+            ],
+        }
+        locations = {fw.RECOMMENDER_COMPUTE_ADDRESS_IDLE: "us-central1"}
+        cache = {("acme", locations.get(r, "us-central1-a"), r): (items, fw.RECOMMENDER_STATUS_OK, "") for r, items in recs.items()}
+        cluster = {"name": "acme/us-central1-a/c1", "project": "acme", "location": "us-central1-a", "outcome": "collected", "candidates": [
+            {"check": "overrequest", "namespace": "default", "object": "Deployment/api"},
+            {"check": "idle-workload", "namespace": "x", "object": "Deployment/y", fw.ROLLUP_FAMILY_MEMBERS_KEY: ["y"]},
+            {"check": "idle-nodepool", "namespace": "", "object": "NodePool/pool-a"},
+            {"check": "idle-nodepool", "namespace": "", "object": "NodePool/pool-b"},
+        ]}
+        project = {"name": "project/acme", "project": "acme", "location": "global", "outcome": "collected", "candidates": [
+            {"check": "unattached-disk", "namespace": "", "object": "Disk/us-central1-a:d1"},
+            {"check": "idle-address", "namespace": "", "object": "Address/us-central1:a1"},
+            {"check": "idle-address", "namespace": "", "object": "Address/us-central1:a2", fw.ROLLUP_ADDRESS_MEMBERS_KEY: [["us-central1", "a2"]]},
+        ]}
+        uncovered = fw.enrich_manifest_with_recommender([cluster], [project], run=fw._merge_reads_nothing, cache=cache)
+        self.assertTrue(uncovered, "no recommendation went unmatched: the uncovered path read nothing")
+        self.assertTrue(any("corroboration" in c for c in cluster["candidates"] + project["candidates"]))
+        self.assertNotIn("*", seen)
+        self.assertLessEqual(seen, fw.RECORD_RECOMMENDATION_FIELDS, sorted(seen - fw.RECORD_RECOMMENDATION_FIELDS))
+        self.assertNotIn("*", content_seen)
+        self.assertLessEqual(content_seen, fw.RECORD_RECOMMENDATION_CONTENT_FIELDS, sorted(content_seen - fw.RECORD_RECOMMENDATION_CONTENT_FIELDS))
+
+    def test_a_record_carries_a_recommendation_cut_to_those_fields(self):
+        fleet = WasteFleet(recommendations={("acme", "us-central1", fw.RECOMMENDER_GKE_DIAGNOSIS): [ClusterRecordMergeTest.STRAY_REC]})
+        with TemporaryDirectory() as tmp, patch.object(fw, "KUBECONFIG_DIR", Path(tmp)):
+            body = fw.cluster_record("acme", "us-central1", "c1", run=fleet.run, session=fleet.session(), now=NOW, project_reads=True)
+        [item] = [i for r in body["project_reads"]["recommendations"] for i in r["items"]]
+        self.assertLessEqual(set(item), fw.RECORD_RECOMMENDATION_FIELDS)
+        self.assertNotIn("stateInfo", item)
+        self.assertEqual(set(item["content"]), {"overview"})
+        self.assertNotIn("stdout", body["project_reads"]["lb_traffic"]["run"])
 
 
 if __name__ == "__main__":

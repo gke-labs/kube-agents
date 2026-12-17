@@ -89,20 +89,6 @@ python3 /opt/data/profiles/platform/skills/fleet-audit/scripts/fleet_waste.py --
 
 This is the one collector that reads a Google API directly rather than through `gcloud`: 3.1, 3.11, 3.12 and 3.13 take each workload's usage from Cloud Monitoring, and no `gcloud` command reads time series. In the sandbox it goes through the credential broker's read-only relay, which attaches the broker's credential for exactly those reads, so it needs no token and no interpreter of its own. Its `commands` record each of those reads as the `curl` commands that issue the same requests outside the sandbox, one per metric, so they pass `finish`'s command check when copied. A cluster whose `commands` lacks `overrequest` with a `limitations` string naming a refused or failed Monitoring read is that path failing, not the cluster — the metrics degradation below.
 
-**On profile work, where no task reads the whole fleet, the same manifest comes from one child per cluster and a merge in the parent.** Each child runs, for its one cluster, with `--project-reads` on exactly one child per project:
-
-```bash
-python3 /opt/kube-agents/scripts/fleet-audit/fleet_waste.py --cluster-record --project <project> --location <location> --cluster <cluster> [--project-reads]
-```
-
-It prints one `FLEET_WASTE_RECORD` line, which the worker returns at the head of the child's result as the command printed it. The parent saves each child's result to a file and merges them, reading no cluster and no project, into the path the sweep writes:
-
-```bash
-python3 /opt/kube-agents/scripts/fleet-audit/fleet_waste.py --merge-records <project>/<location>/<cluster>=<that child's result file> ... --workspace "<the workspace Step 0 returned>" <collector_args from the fleet_scope tool, verbatim> > /opt/data/scratch/manifest_fleet-wide-cost-analysis.json
-```
-
-The precheck and everything after it read the merged manifest as they read the sweep's. A cluster whose child returned no record, a changed or cut one, one for another cluster, or one too large for a result (`record too large`) is a `gate-failed` entry, and as in the sweep it withholds its project's `orphan-lb` and `idle-address`. A project no child read with `--project-reads` has its four project checks in `checks_unevaluated`, and a project with no cluster has no entry, since no child reads it. The project's child asks Cloud Recommender at its own location only, so each query it could not make is a `not-read:` row in `uncovered_recommendations`.
-
 **Then run the precheck on the manifest, before reading it or evaluating any check by hand.**
 
 ```bash
