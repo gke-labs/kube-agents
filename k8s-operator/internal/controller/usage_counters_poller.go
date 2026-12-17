@@ -727,7 +727,7 @@ func (p *UsageCounterPoller) pollAgent(ctx context.Context, cached *agentv1alpha
 // watcher may be down, its pod not running, or merely unreachable, and the
 // CR's events and the pod's state say which. known true with a reading is the
 // one replica's reading, the one with the most clusters registered (ties to
-// the most monitored), because every replica's watcher builds the same fleet
+// the most monitored, then to the pod name that sorts first), because every replica's watcher builds the same fleet
 // and one mid-startup reports fewer. One replica's, whole, rather than the
 // largest of each gauge across replicas: the unmonitored list comes from the
 // same reading, so the list and the gauges always add up (#10285). A zero is a
@@ -736,13 +736,18 @@ func usageClusterGaugesForPoll(agent *agentv1alpha1.PlatformAgent, scraped []usa
 	if !eventWatcherEnabled(agent) || watcherDown {
 		return nil, true
 	}
+	var readingFrom string
 	for _, s := range scraped {
 		if s.Clusters == nil {
 			continue
 		}
+		// A full tie goes to the replica whose pod name sorts first, so two
+		// replicas that disagree on which cluster is down don't swap the list
+		// on every poll.
 		if reading == nil || s.Clusters.Registered > reading.Registered ||
-			(s.Clusters.Registered == reading.Registered && s.Clusters.Monitored > reading.Monitored) {
-			reading = s.Clusters
+			(s.Clusters.Registered == reading.Registered && (s.Clusters.Monitored > reading.Monitored ||
+				(s.Clusters.Monitored == reading.Monitored && s.Name < readingFrom))) {
+			reading, readingFrom = s.Clusters, s.Name
 		}
 	}
 	return reading, reading != nil

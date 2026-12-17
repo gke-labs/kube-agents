@@ -94,7 +94,7 @@ func (s *server) readGatewayScope(ctx context.Context, token string, now time.Ti
 			// was given the scope: the list is read with the console's own
 			// ServiceAccount, and a page with no login (or a refused one)
 			// gets counts, as the environment card shows them, not names.
-			if list, more, current := watcherUnmonitored(*src, w, time.Now()); current && verified {
+			if list, more, current := watcherUnmonitored(*src, w, now); current && verified {
 				markUnmonitored(&out, list, more)
 			}
 		}
@@ -272,8 +272,9 @@ func watcherFromSource(src watcherSource) (scopeWatcherStatus, bool) {
 const (
 	// unmonitoredFreshFor is how old the unmonitored list's stamp may be and
 	// still name clusters (#10285). The operator restamps it on every poll
-	// with a current reading (every 5 minutes) and clears it after two polls
-	// without one, so a current operator's stamp is at most about 10 minutes
+	// with a current reading (every 5 minutes), keeps it through one poll
+	// that can't read the watcher, and clears it once it has no current
+	// reading, so a current operator's stamp is at most about 10 minutes
 	// old, plus the scrape's own time; the console's PlatformAgent cache
 	// (watcherCacheTTL, 60 s) adds a minute, and another minute covers the
 	// scrape and the stamp's truncation to the second. Older than that, the
@@ -314,15 +315,23 @@ func watcherUnmonitored(src watcherSource, w scopeWatcherStatus, now time.Time) 
 // markUnmonitored names the unmonitored clusters in the watcher's detail
 // line, every listed one whether or not the page has a row for it, with "and
 // N more" for the More count alone; and marks the page's cluster rows: a
-// listed cluster not watched, and, when the list is whole (no More), every
-// other cluster watched. The scope the gateway answers is the install's, the
+// listed cluster not watched, and every other row left unknown: the rows are
+// the gateway's scope and the list the watcher's labels, which needn't name
+// the same clusters (a cluster with no watcher client isn't registered, so it
+// can't be listed), so no row is ever claimed watched. An entry with no
+// project and location (the watcher's directly reached cluster, before its
+// profile is absorbed) marks a row by the cluster's name alone. The scope the gateway answers is the install's, the
 // same for every verified login, so a listed cluster is one any accepted
 // person may see named.
 func markUnmonitored(out *scopeResponse, list []unmonitoredCluster, more int64) {
 	down := map[[3]string]bool{}
+	downByName := map[string]bool{}
 	var names []string
 	for _, c := range list {
 		down[[3]string{c.Project, c.Location, c.Cluster}] = true
+		if c.Project == "" && c.Location == "" {
+			downByName[c.Cluster] = true
+		}
 		var parts []string
 		for _, p := range []string{c.Project, c.Location, c.Cluster} {
 			if p != "" {
@@ -334,7 +343,7 @@ func markUnmonitored(out *scopeResponse, list []unmonitoredCluster, more int64) 
 	line := ". Not watching: " + strings.Join(names, ", ")
 	switch {
 	case len(names) == 0 && more == 0:
-		// None down: the rows below read watched, and the line stands.
+		// None down: the line stands.
 		line = ""
 	case more > 0:
 		if len(names) == 0 {
@@ -346,14 +355,11 @@ func markUnmonitored(out *scopeResponse, list []unmonitoredCluster, more int64) 
 		line += "."
 	}
 	out.EventWatcher.Detail += line
-	f, t := false, true
+	f := false
 	mark := func(rows []scopeClusterRow) {
 		for i := range rows {
-			switch {
-			case down[[3]string{rows[i].Project, rows[i].Location, rows[i].Name}]:
+			if down[[3]string{rows[i].Project, rows[i].Location, rows[i].Name}] || downByName[rows[i].Name] {
 				rows[i].Watching = &f
-			case more == 0:
-				rows[i].Watching = &t
 			}
 		}
 	}

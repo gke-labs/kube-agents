@@ -219,3 +219,26 @@ func TestTheScopeRefsCountAClusterOnceWhenReplicasDisagreeOnUp(t *testing.T) {
 		t.Fatalf("refs %+v, want c1 once", refs)
 	}
 }
+
+// A replica restarting publishes cluster_up 0 before its informers sync: at an
+// equal registered count, the replica watching more wins. At a full tie the
+// pod whose name sorts first wins, whatever the scrape order, so a list two
+// replicas disagree on doesn't swap between polls.
+func TestTheReplicaReadingBreaksTiesOnMonitoredThenPodName(t *testing.T) {
+	agent := usageTestAgent(usageClock(0))
+	restarting := usageScrapedPod{Name: "gw-a", Clusters: &usageClusterGauges{Registered: 4, Monitored: 2}}
+	healthy := usageScrapedPod{Name: "gw-b", Clusters: &usageClusterGauges{Registered: 4, Monitored: 4}}
+	for _, order := range [][]usageScrapedPod{{restarting, healthy}, {healthy, restarting}} {
+		if got, _ := usageClusterGaugesForPoll(agent, order, false); got.Monitored != 4 {
+			t.Fatalf("order %s first: monitored %d, want the healthy replica's 4", order[0].Name, got.Monitored)
+		}
+	}
+	a := usageScrapedPod{Name: "gw-a", Clusters: &usageClusterGauges{Registered: 2, Monitored: 1, Refs: []usageClusterRef{{Name: "c1"}, {Name: "c2", Up: true}}}}
+	b := usageScrapedPod{Name: "gw-b", Clusters: &usageClusterGauges{Registered: 2, Monitored: 1, Refs: []usageClusterRef{{Name: "c1", Up: true}, {Name: "c2"}}}}
+	for _, order := range [][]usageScrapedPod{{a, b}, {b, a}} {
+		got, _ := usageClusterGaugesForPoll(agent, order, false)
+		if list, _ := usageUnmonitoredFields(got); len(list) != 1 || list[0].Cluster != "c1" {
+			t.Fatalf("order %s first: list %+v, want gw-a's (c1) either way", order[0].Name, list)
+		}
+	}
+}

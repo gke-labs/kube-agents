@@ -605,6 +605,10 @@ func TestTheUnmonitoredListNamesClustersOnlyWhenCurrent(t *testing.T) {
 			return s
 		}(), false},
 		"an entry with no cluster": {freshUnmonitored([]unmonitoredCluster{{Project: "proj-a1"}}, 0, now), false},
+		// After a rollback an older operator clears the gauges with no
+		// reading; a fresh stamp and an empty list add up (0+0 == 0-0) but
+		// say nothing.
+		"gauges absent, fresh stamp": {watcherSource{fields: map[string]any{}, unmonitored: []unmonitoredCluster{}, unmonitoredAt: now, hasUnmonitored: true}, false},
 	} {
 		w, ok := watcherFromSource(tc.src)
 		if !ok {
@@ -617,11 +621,12 @@ func TestTheUnmonitoredListNamesClustersOnlyWhenCurrent(t *testing.T) {
 }
 
 // The detail line names every listed cluster, one with no row included, after
-// the watcher's own line, and "and N more" is the More count alone; the rows
-// read not watched, and with a whole list every other row reads watched, all
-// of them when none are down.
+// the watcher's own line, and "and N more" is the More count alone. Listed
+// rows read not watched, the directly reached cluster's by its name alone;
+// every other row stays unknown, never claimed watched, since the rows are
+// the gateway's scope and the list the watcher's labels.
 func TestTheUnmonitoredClustersAreNamedAndTheirRowsMarked(t *testing.T) {
-	rows := []scopeClusterRow{{Project: "proj-a1", Location: "l", Name: "c1"}, {Project: "proj-a1", Location: "l", Name: "c2"}}
+	rows := []scopeClusterRow{{Project: "proj-a1", Location: "l", Name: "c1"}, {Project: "proj-a1", Location: "l", Name: "c2"}, {Project: "proj-home", Location: "us-east1", Name: "home"}}
 	w, _ := watcherFromSource(watcherSrc(false, map[string]any{"clustersRegistered": int64(4), "clustersMonitored": int64(2)}, ""))
 	page := func() scopeResponse {
 		out := scopeResponse{EventWatcher: w, Clusters: append([]scopeClusterRow(nil), rows...)}
@@ -634,8 +639,8 @@ func TestTheUnmonitoredClustersAreNamedAndTheirRowsMarked(t *testing.T) {
 		t.Fatalf("detail %q, want %q", whole.EventWatcher.Detail, want)
 	}
 	for _, r := range [][]scopeClusterRow{whole.Clusters, whole.Projects[0].ClusterRows} {
-		if r[0].Watching == nil || *r[0].Watching || r[1].Watching == nil || !*r[1].Watching {
-			t.Fatalf("rows %+v / %+v, want c1 not watched and c2 watched", r[0].Watching, r[1].Watching)
+		if r[0].Watching == nil || *r[0].Watching || r[1].Watching != nil || r[2].Watching == nil || *r[2].Watching {
+			t.Fatalf("rows %v / %v / %v, want c1 not watched, c2 unknown, home not watched (by its name)", r[0].Watching, r[1].Watching, r[2].Watching)
 		}
 	}
 	partial := page()
@@ -653,8 +658,8 @@ func TestTheUnmonitoredClustersAreNamedAndTheirRowsMarked(t *testing.T) {
 	}
 	none := page()
 	markUnmonitored(&none, []unmonitoredCluster{}, 0)
-	if none.EventWatcher.Detail != w.Detail || none.Clusters[0].Watching == nil || !*none.Clusters[0].Watching || !*none.Clusters[1].Watching {
-		t.Fatalf("none down: detail %q, rows %v %v; want the line unchanged and every row watched", none.EventWatcher.Detail, none.Clusters[0].Watching, none.Clusters[1].Watching)
+	if none.EventWatcher.Detail != w.Detail || none.Clusters[0].Watching != nil || none.Clusters[1].Watching != nil {
+		t.Fatalf("none down: detail %q, rows %v %v; want the line unchanged and no row claimed", none.EventWatcher.Detail, none.Clusters[0].Watching, none.Clusters[1].Watching)
 	}
 }
 
