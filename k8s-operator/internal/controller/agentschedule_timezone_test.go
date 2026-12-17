@@ -1,11 +1,15 @@
 package controller
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
@@ -269,5 +273,117 @@ func TestTheNextSlotFollowsAZoneChange(t *testing.T) {
 	s.Spec.Schedule, s.Status.Schedule = "0 * * * *", "*/5 * * * *"
 	if !nextSlotFromAnotherSchedule(s) {
 		t.Error("a new expression isn't stale")
+	}
+}
+
+// syncNextSlot records the zone the next slot was computed in, so a zoned
+// schedule's next slot stays put from one pass to the next and moves only
+// when the expression or the zone changes.
+func TestSyncNextSlotRecordsTheZone(t *testing.T) {
+	s := &agentv1alpha1.AgentSchedule{}
+	s.Spec.Schedule, s.Spec.TimeZone = "0 9 * * *", "Europe/Paris"
+	cs, err := parseAgentScheduleIn(s.Spec.Schedule, s.Spec.TimeZone)
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+	s.Status.Schedule = s.Spec.Schedule // computed in UTC by an operator before the zone was set
+	s.Status.NextScheduleTime = ptrTime(time.Date(2026, 6, 1, 9, 0, 0, 0, time.UTC))
+	syncNextSlot(s, cs, start)
+	want := time.Date(2026, 6, 1, 7, 0, 0, 0, time.UTC) // 09:00 CEST
+	if got := s.Status.NextScheduleTime.UTC(); !got.Equal(want) || s.Status.TimeZone != "Europe/Paris" {
+		t.Fatalf("next %s in %q, want %s in Europe/Paris", got, s.Status.TimeZone, want)
+	}
+	syncNextSlot(s, cs, start.Add(3*time.Hour))
+	if got := s.Status.NextScheduleTime.UTC(); !got.Equal(want) {
+		t.Fatalf("a second pass moved the next slot to %s", got)
+	}
+}
+
+// A slot a date-line change moves by a day is found from inside the moved
+// range: Samoa skipped 30 December 2011.
+func TestAZonedScheduleAcrossADateLineChange(t *testing.T) {
+	apia := mustZone(t, "Pacific/Apia")
+	got := fireWalk(t, "0 9 30 12 *", "Pacific/Apia", time.Date(2011, 12, 31, 6, 0, 0, 0, apia), 1)
+	if want := "12-30 19:00Z"; got[0] != want {
+		t.Fatalf("from 31 December 06:00: %v, want %s (09:00 on 31 December, +14:00)", got, want)
+	}
+}
+
+// The UTC aliases read as UTC, like UTC and unset.
+func TestTheUTCAliasesAreUTC(t *testing.T) {
+	for _, tz := range []string{"Etc/UTC", "UCT", "Zulu", "Etc/Zulu", "Universal", "Etc/Universal", "Etc/UCT"} {
+		if scheduleZone(tz) != "" {
+			t.Errorf("%s isn't read as UTC", tz)
+		}
+		if _, ok := mustParse(t, "0 9 * * *", tz).(zonedSchedule); ok {
+			t.Errorf("%s parses as a zoned schedule", tz)
+		}
+	}
+}
+
+func mustParse(t *testing.T, expr, tz string) interface{ Next(time.Time) time.Time } {
+	t.Helper()
+	s, err := parseAgentScheduleIn(expr, tz)
+	if err != nil {
+		t.Fatalf("parseAgentScheduleIn(%q, %q): %v", expr, tz, err)
+	}
+	return s
+}
+
+// The cap counts a migrated schedule admitted in its zone, and not one whose
+// zone the database lacks.
+func TestTheCapCountsAZonedScheduleOnlyWhenItsZoneLoads(t *testing.T) {
+	for _, tc := range []struct {
+		zone   string
+		reason string
+	}{
+		{"America/Toronto", agentScheduleReasonUserLimitExceeded},
+		{"Nowhere/Atlantis", agentScheduleReasonUserDeferred},
+	} {
+		t.Run(tc.zone, func(t *testing.T) {
+			g, mk := capFixture(t)
+			for i := range 31 {
+				mk(fmt.Sprintf("u%02d", i), "kubeagents-system", scheduleCreated.Add(time.Duration(i)*time.Minute), nil)
+			}
+			mk("m-zoned", "kubeagents-system", scheduleCreated.Add(-time.Minute), func(s *agentv1alpha1.AgentSchedule) {
+				migratedMut(s)
+				s.Annotations[MigratedTimezoneAnnotation] = tc.zone
+				s.Spec.TimeZone = tc.zone
+			})
+			g.at(t, hourAt(1, 45))
+			if cond := acceptedOf(t, g); cond == nil || cond.Reason != tc.reason {
+				t.Fatalf("Accepted = %+v, want %s", cond, tc.reason)
+			}
+		})
+	}
+}
+
+// The API server takes an IANA name of any depth and refuses one that isn't
+// shaped like one.
+func TestAgentScheduleTimeZoneShapeEnvtest(t *testing.T) {
+	cl, _ := startEnvtest(t)
+	ctx := context.Background()
+	if err := cl.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kubeagents-system"}}); err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	mk := func(tz string) *agentv1alpha1.AgentSchedule {
+		n++
+		return &agentv1alpha1.AgentSchedule{
+			ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("tz-%d", n), Namespace: "kubeagents-system"},
+			Spec: agentv1alpha1.AgentScheduleSpec{Schedule: "0 9 * * *", TimeZone: tz,
+				ProfileRef: agentv1alpha1.AgentScheduleProfileRef{Name: "helpers"}, Prompt: "Check."},
+		}
+	}
+	for _, tz := range []string{"Europe/Paris", "America/Argentina/Buenos_Aires", "Etc/GMT+5", "GMT0", "UTC"} {
+		if err := cl.Create(ctx, mk(tz)); err != nil {
+			t.Errorf("%q: create = %v, want accepted", tz, err)
+		}
+	}
+	for _, tz := range []string{"Europe/../etc/passwd", "/etc/localtime", "Europe Paris", "Europe/", "9Zone", strings.Repeat("A", 65)} {
+		if err := cl.Create(ctx, mk(tz)); err == nil || !apierrors.IsInvalid(err) {
+			t.Errorf("%q: create = %v, want refused as invalid", tz, err)
+		}
 	}
 }

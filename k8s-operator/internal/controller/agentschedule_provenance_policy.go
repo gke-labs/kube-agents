@@ -26,8 +26,8 @@ const (
 )
 
 // The import's annotations for a job that waits for a person: one paused in
-// Hermes, one whose schedule was read in a time zone other than UTC
-// (AgentSchedule has none, #10035), and one whose delivery the CRD's chat and
+// Hermes, one whose schedule was read in a time zone other than UTC (held
+// until spec.timeZone names that zone, #10035), and one whose delivery the CRD's chat and
 // local modes can't carry faithfully (its value is the original target). Neither runs until adopted
 // (migratedWaitsForAdoption), whatever its spec.suspend says; the provenance
 // policy lets only the operator set them, on create, and nobody change them.

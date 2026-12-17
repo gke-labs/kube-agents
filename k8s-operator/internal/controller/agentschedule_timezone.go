@@ -10,20 +10,24 @@ import (
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
 
+// errLocalTimeZone is spec.timeZone "Local": it would be the operator pod's
+// zone, which nobody chose.
+var errLocalTimeZone = errors.New(`"Local" is the operator pod's own zone; name an IANA time zone such as Europe/Paris`)
+
 // errUnknownTimeZone is a spec.timeZone the operator's time zone database
 // doesn't hold: the schedule reads Accepted=False UnknownTimeZone.
 var errUnknownTimeZone = errors.New("not a time zone this operator's time zone database holds")
 
 // parseAgentScheduleIn reads expr in the IANA time zone tz (spec.timeZone).
-// No zone, or UTC spelled out, is parseAgentSchedule's UTC read exactly.
-// Local is refused: it would be the operator pod's zone, which nobody chose.
+// No zone, or UTC or one of its aliases spelled out, is parseAgentSchedule's
+// UTC read exactly. Local is refused (errLocalTimeZone).
 func parseAgentScheduleIn(expr, tz string) (cron.Schedule, error) {
 	wall, err := parseAgentSchedule(expr)
-	if err != nil || tz == "" || tz == "UTC" {
+	if err != nil || scheduleZone(tz) == "" {
 		return wall, err
 	}
 	if tz == "Local" {
-		return nil, fmt.Errorf("time zone %q is the operator pod's own zone; name an IANA time zone such as Europe/Paris", tz)
+		return nil, errLocalTimeZone
 	}
 	loc, err := time.LoadLocation(tz)
 	if err != nil {
@@ -33,9 +37,10 @@ func parseAgentScheduleIn(expr, tz string) (cron.Schedule, error) {
 }
 
 // zonedWalkBack is how far before its argument's local time Next starts
-// walking: past the longest DST change any zone makes (two hours, as
-// Antarctica/Troll's), so a slot a gap moved forward to after the argument
-// is found.
+// walking, beyond the size of any offset change around it: past the longest
+// DST change any zone makes (two hours, as Antarctica/Troll's), so a slot a
+// gap moved forward to after the argument is found. A larger change, as
+// Samoa's day across the date line in 2011, widens the walk by its size.
 const zonedWalkBack = 3 * time.Hour
 
 // zonedWalkMax bounds the slots one Next walks: a schedule every minute
@@ -59,11 +64,17 @@ type zonedSchedule struct {
 // zonedWalkBack before t's local time and keeps the earliest instant after
 // t, until the walk is past that instant's own wall time by as much again.
 func (z zonedSchedule) Next(t time.Time) time.Time {
-	cur := wallClock(t.In(z.loc)).Add(-zonedWalkBack)
+	back := zonedWalkBack
+	if shift := time.Duration(offsetAt(t.Add(26*time.Hour), z.loc)-offsetAt(t.Add(-26*time.Hour), z.loc)) * time.Second; shift > 0 {
+		back += shift
+	} else {
+		back -= shift
+	}
+	cur := wallClock(t.In(z.loc)).Add(-back)
 	var best, bestWall time.Time
 	for range zonedWalkMax {
 		w := z.wall.Next(cur)
-		if w.IsZero() || (!best.IsZero() && w.After(bestWall.Add(2*zonedWalkBack))) {
+		if w.IsZero() || (!best.IsZero() && w.After(bestWall.Add(2*back))) {
 			break
 		}
 		if at := z.instant(w); at.After(t) && (best.IsZero() || at.Before(best)) {
@@ -112,13 +123,34 @@ func offsetAt(t time.Time, loc *time.Location) int {
 	return off
 }
 
-// scheduleZone is spec.timeZone as the next slot was computed in: UTC
-// spelled out is the same as unset.
+// utcAliases are the IANA names for UTC itself, read as no zone.
+var utcAliases = map[string]bool{
+	"UTC": true, "Etc/UTC": true, "UCT": true, "Etc/UCT": true,
+	"Zulu": true, "Etc/Zulu": true, "Universal": true, "Etc/Universal": true,
+}
+
+// scheduleZone is spec.timeZone as the next slot was computed in: UTC, or
+// one of its aliases, spelled out is the same as unset.
 func scheduleZone(tz string) string {
-	if tz == "UTC" {
+	if utcAliases[tz] {
 		return ""
 	}
 	return tz
+}
+
+// syncNextSlot moves status.nextScheduleTime to s's next slot after now when
+// it was computed from another expression or zone (an edit, a re-time
+// through the PlatformAgent's overrides), rather than waiting out the old
+// one's, and records the expression and zone it is now computed from. Keyed
+// on those, not the generation, so an edit to anything else (the prompt,
+// say) keeps a due slot, and an edit made while not accepted still takes
+// effect once it is.
+func syncNextSlot(sched *agentv1alpha1.AgentSchedule, s cron.Schedule, now time.Time) {
+	if sched.Status.NextScheduleTime != nil && nextSlotFromAnotherSchedule(sched) {
+		sched.Status.NextScheduleTime = ptrTime(s.Next(now))
+	}
+	sched.Status.Schedule = sched.Spec.Schedule
+	sched.Status.TimeZone = scheduleZone(sched.Spec.TimeZone)
 }
 
 // nextSlotFromAnotherSchedule is whether status.nextScheduleTime was computed

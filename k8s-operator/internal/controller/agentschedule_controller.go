@@ -521,17 +521,7 @@ func (r *AgentScheduleReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		}
 		return ctrl.Result{}, r.writeStatus(ctx, &sched, pass)
 	}
-	if sched.Status.NextScheduleTime != nil && nextSlotFromAnotherSchedule(&sched) {
-		// A new cron expression (an edit, a re-time through the
-		// PlatformAgent's overrides): the next slot follows it, from now,
-		// rather than waiting out the old one's. Keyed on the expression,
-		// not the generation, so an edit to anything else (the prompt, say)
-		// keeps a due slot, and an edit made while not accepted still
-		// takes effect once it is.
-		sched.Status.NextScheduleTime = ptrTime(cronSched.Next(r.now()))
-	}
-	sched.Status.Schedule = sched.Spec.Schedule
-	sched.Status.TimeZone = scheduleZone(sched.Spec.TimeZone)
+	syncNextSlot(&sched, cronSched, r.now())
 	return r.fire(ctx, &sched, cronSched, agent, pass)
 }
 
@@ -581,6 +571,9 @@ func (r *AgentScheduleReconciler) accept(ctx context.Context, sched *agentv1alph
 	if perr != nil {
 		cond.Status, cond.Reason = metav1.ConditionFalse, agentScheduleReasonInvalidSchedule
 		cond.Message = fmt.Sprintf("schedule %q does not parse: %v", sched.Spec.Schedule, perr)
+		if errors.Is(perr, errLocalTimeZone) {
+			cond.Message = fmt.Sprintf("spec.timeZone: %v", perr)
+		}
 		meta.SetStatusCondition(&sched.Status.Conditions, cond)
 		return nil, nil, false, nil
 	}
@@ -1569,7 +1562,11 @@ func validCreatorSubject(s string) bool {
 func shortestFireInterval(expr string, s cron.Schedule) time.Duration {
 	// The floor is the expression's on the wall clock, whatever its zone:
 	// a DST change only merges slots or moves one to after its gap, so it
-	// never adds a fire (agentschedule_timezone.go).
+	// never adds a fire (agentschedule_timezone.go). A moved slot can still
+	// land closer to the next one than any wall-clock gap, once at the
+	// change: in Australia/Lord_Howe, whose change is half an hour,
+	// "20,47 * * * *" fires at 02:47 and 02:50 on the morning it moves.
+	// Forbid concurrency keeps the two runs apart.
 	if z, ok := s.(zonedSchedule); ok {
 		s = z.wall
 	}
