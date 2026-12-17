@@ -60,6 +60,12 @@ func (g *Gateway) startConsoleReads(ctx context.Context) {
 					g.log.Info("console read ask dropped: unknown op, or a reply subject outside a2a.console.reply.>", "subject", m.Subject)
 					return
 				}
+				if op == lib.ConsoleReadPing {
+					// Answered here, with no read and no slot taken, so a
+					// burst of pings can't crowd out a person's reads.
+					g.respondConsoleRead(m, consolePingAnswer())
+					return
+				}
 				if inFlight.Add(1) > consoleReadInFlight {
 					inFlight.Add(-1)
 					g.respondConsoleRead(m, lib.ConsoleReadAnswer{Code: lib.ConsoleReadUnavailable, Message: "the gateway is answering too many console reads; try again"})
@@ -146,6 +152,11 @@ func (g *Gateway) handleConsoleRead(ctx context.Context, op string, data []byte)
 // consoleRead answers one ask. The person is the token's, checked here; the
 // web console's word is never taken for who is asking.
 func consoleRead(ctx context.Context, identity *identitytoken.Verifier, ps *Pseudonymizer, r consoleReader, op string, data []byte) lib.ConsoleReadAnswer {
+	if op == lib.ConsoleReadPing {
+		// Ahead of the login check: an install that checks no console
+		// login still answers whether its route is up (#9348).
+		return consolePingAnswer()
+	}
 	if identity == nil {
 		return lib.ConsoleReadAnswer{Code: lib.ConsoleReadRefused, Message: "this install checks no console login, so the console reads no conversations"}
 	}
@@ -228,6 +239,10 @@ func consoleRead(ctx context.Context, identity *identitytoken.Verifier, ps *Pseu
 	}
 	return lib.ConsoleReadAnswer{Code: lib.ConsoleReadMalformed, Message: "not a console read op"}
 }
+
+// consolePingAnswer is the whole answer to a ping: empty. It says the route
+// is up and nothing else, no version, build or identity (#9348).
+func consolePingAnswer() lib.ConsoleReadAnswer { return lib.ConsoleReadAnswer{} }
 
 func consoleConversationOf(rec *SessionRecord) lib.ConsoleConversation {
 	turns := 0

@@ -32,6 +32,11 @@ const (
 	// #scheduled channel, and an event trigger's runs, for #alerts.
 	ConsoleReadScheduled = "scheduled"
 	ConsoleReadAlerts    = "alerts"
+	// ConsoleReadPing asks only whether the route is up (#9348). It carries
+	// no token and its answer is empty: no version, build or identity, so a
+	// console with no login (a port-forward) can still show the gateway's
+	// health. The gateway answers it inline, outside the in-flight bound.
+	ConsoleReadPing = "ping"
 
 	// ConsoleReadMaxBytes bounds an ask: a login token and a conversation key.
 	ConsoleReadMaxBytes = 32 << 10
@@ -51,7 +56,7 @@ const (
 )
 
 // ConsoleReadOps are the asks the route answers.
-var ConsoleReadOps = []string{ConsoleReadConversations, ConsoleReadConversation, ConsoleReadTranscript, ConsoleReadScheduled, ConsoleReadAlerts}
+var ConsoleReadOps = []string{ConsoleReadConversations, ConsoleReadConversation, ConsoleReadTranscript, ConsoleReadScheduled, ConsoleReadAlerts, ConsoleReadPing}
 
 // ParseConsoleReadSubject returns the op an ask's subject names.
 func ParseConsoleReadSubject(subject string) (string, error) {
@@ -136,7 +141,7 @@ const (
 )
 
 // ConsoleReadAnswer is the body of an answer. Exactly one of Code and the
-// payload fields is set.
+// payload fields is set, except for a ping's answer, which sets neither.
 type ConsoleReadAnswer struct {
 	Code          ConsoleReadCode          `json:"code,omitempty"`
 	Message       string                   `json:"message,omitempty"`

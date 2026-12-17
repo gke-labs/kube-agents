@@ -499,3 +499,71 @@ func TestTheConsoleReadRouteAnswersOnlyTheReplyNamespace(t *testing.T) {
 		t.Fatalf("an ask naming chat.console.*.out was answered there: %s", m.Data)
 	}
 }
+
+// untouchedReader fails any read: a ping must never reach the reader.
+type untouchedReader struct{ consoleReader }
+
+// A ping is answered with an empty answer, with or without a login check
+// configured and whatever its body says, and reads nothing (#9348). The
+// answer is exactly {}: no version, build or identity.
+func TestTheConsolePingAnswersEmptyAndReadsNothing(t *testing.T) {
+	keys := newCRKeys(t)
+	for name, identity := range map[string]*identitytoken.Verifier{"no login check": nil, "login check": keys.v} {
+		for _, body := range [][]byte{nil, []byte(`not json`), crAsk(t, lib.ConsoleReadAsk{Token: "x"})} {
+			ans := consoleRead(context.Background(), identity, nil, untouchedReader{}, lib.ConsoleReadPing, body)
+			got, err := json.Marshal(ans)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(got) != "{}" {
+				t.Fatalf("%s, body %q: ping answered %s, want exactly {}", name, body, got)
+			}
+		}
+	}
+}
+
+// With the route on and no login check (an install whose console has no
+// login token: a port-forward), the route still runs: it answers a ping
+// with {} and refuses every op that needs a login (#9348).
+func TestTheConsoleRouteWithNoLoginCheckAnswersPingAndRefusesEveryTokenOp(t *testing.T) {
+	t.Parallel()
+	r := startRigWith(t, func(c *Config) { c.ConsoleRead = true })
+	nc, err := connectTest(r.url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nc.Close()
+	reply, err := nc.SubscribeSync("a2a.console.reply.p1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ask := func(op string, body []byte) []byte {
+		if err := nc.PublishRequest(lib.ConsoleReadPrefix+op, "a2a.console.reply.p1", body); err != nil {
+			t.Fatal(err)
+		}
+		m, err := reply.NextMsg(500 * time.Millisecond)
+		if err != nil {
+			return nil
+		}
+		return m.Data
+	}
+	var got []byte
+	waitFor(t, "the route answers a ping", func() bool {
+		got = ask(lib.ConsoleReadPing, nil)
+		return got != nil
+	})
+	if string(got) != "{}" {
+		t.Fatalf("ping answered %s, want exactly {}", got)
+	}
+	for _, op := range lib.ConsoleReadOps {
+		if op == lib.ConsoleReadPing {
+			continue
+		}
+		body := crAsk(t, lib.ConsoleReadAsk{Token: "x", Conversation: "console:" + crTokenA})
+		var ans lib.ConsoleReadAnswer
+		data := ask(op, body)
+		if err := json.Unmarshal(data, &ans); err != nil || ans.Code != lib.ConsoleReadRefused {
+			t.Fatalf("op %s with no login check answered %s, want refused", op, data)
+		}
+	}
+}
