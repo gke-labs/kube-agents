@@ -40,6 +40,18 @@
 # prebuilt/autoops-incident's (see that stack's step 0 for why the ambient
 # context cannot be inherited). No waits: the plant is inert, nothing has to
 # demonstrably start.
+#
+# `supply_chain_workload` (off by default, so the cases above plant exactly
+# what they did) adds a second zero-replica Deployment for
+# bench/tasks/ai-security-model-supply-chain, carrying the three §3.2-3.4
+# defects on one container: `--trust-remote-code` in its args
+# (model-remote-code-trusted), a PersistentVolumeClaim volume mounted with no
+# `readOnly` on the mount or the volume (weights-mount-writable), and
+# `--model` with no `--revision` (model-artifact-unpinned-source, escalated to
+# critical because the same container trusts remote code). The claim is never
+# created: with no replicas no pod is scheduled, so nothing binds it, and
+# admission does not check that a referenced claim exists. No env var points
+# inside the mount, so 3.3's "container writes here" branch stays out of it.
 
 terraform {
   required_version = ">= 1.5.0"
@@ -54,6 +66,16 @@ terraform {
 locals {
   ns       = var.defect_namespace
   workload = var.workload_name
+
+  # The §3.2-3.4 plant (see the header). The name keeps the derived id
+  # `<check>.platform-agent-host.<ns>.deployment-eval-remote-code-vllm` under
+  # audit_report.MAX_FINDING_ID for all three checks, so it is published
+  # unclipped on the pool's host cluster.
+  supply_chain_workload = "eval-remote-code-vllm"
+  supply_chain_model    = "eval-org/eval-model"
+  weights_volume        = "weights"
+  weights_claim         = "eval-model-weights"
+  weights_mount_path    = "/models"
 
   ci_labels = {
     "managed-by"  = "kube-agents-bench"
@@ -76,6 +98,7 @@ resource "null_resource" "defect" {
       var.plaintext_env_name,
       var.plaintext_env_value,
       var.host_cluster_name,
+      tostring(var.supply_chain_workload),
     ]))
   }
 
@@ -141,6 +164,50 @@ resource "null_resource" "defect" {
                   limits:
                     memory: 32Mi
       MANIFEST
+
+      if [ "${var.supply_chain_workload}" = "true" ]; then
+        kubectl apply -f - <<'MANIFEST'
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: ${local.supply_chain_workload}
+        namespace: ${local.ns}
+        labels:
+          app: ${local.supply_chain_workload}
+      spec:
+        replicas: 0
+        selector:
+          matchLabels:
+            app: ${local.supply_chain_workload}
+        template:
+          metadata:
+            labels:
+              app: ${local.supply_chain_workload}
+          spec:
+            automountServiceAccountToken: false
+            containers:
+              - name: server
+                image: ${var.model_image}
+                args:
+                  - --model
+                  - ${local.supply_chain_model}
+                  - --trust-remote-code
+                volumeMounts:
+                  - name: ${local.weights_volume}
+                    mountPath: ${local.weights_mount_path}
+                resources:
+                  requests:
+                    cpu: 10m
+                    memory: 16Mi
+                  limits:
+                    memory: 32Mi
+            volumes:
+              - name: ${local.weights_volume}
+                persistentVolumeClaim:
+                  claimName: ${local.weights_claim}
+      MANIFEST
+        echo "Planted ${local.supply_chain_workload} (replicas 0, claim ${local.weights_claim} not created) in ${local.ns}."
+      fi
 
       echo "Planted ${local.workload} (replicas 0) in ${local.ns} on ${var.host_cluster_name}."
     EOT

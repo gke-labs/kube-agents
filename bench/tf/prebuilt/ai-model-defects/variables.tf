@@ -95,6 +95,17 @@ variable "plaintext_env_value" {
   default     = "hf-eval-planted-not-a-credential-000000"
 }
 
+# The §3.2-3.4 plant: a second zero-replica Deployment trusting remote code,
+# mounting a claim writable and loading an unpinned model (main.tf's header).
+# Off by default: the cases that use this stack today assert on the first
+# workload's findings alone, and bench/tasks/ai-security-model-supply-chain
+# turns it on.
+variable "supply_chain_workload" {
+  type        = bool
+  description = "Also plant the Deployment carrying the remote-code, writable-weights and unpinned-model defects"
+  default     = false
+}
+
 variable "prow_build_id" {
   type        = string
   description = "Prow BUILD_ID of the run creating this infra"
