@@ -31,9 +31,9 @@
 # runs busybox; cuda-pinned-trainer requests a GPU on a pinned image and runs
 # nvidia-smi alone), and the fleet is read-only from inside a run. So the
 # stack plants it, per case, before it fires the job: `ai_model_defects: true`
-# applies prebuilt/ai-model-defects' plant, the one
-# ai-security-planted-model-audit grades on a requested run, on the host
-# cluster: Deployment eval-vllm-serving, zero replicas, image
+# applies prebuilt/ai-model-defects' plant with the stack's defaults
+# (ai-security-planted-model-audit plants the same shape under a name of its
+# own), on the host cluster: Deployment eval-vllm-serving, zero replicas, image
 # vllm/vllm-openai:latest, HF_TOKEN set to a literal fake value, in a
 # namespace of this case's own, eval-ai-sched (`ai_model_defects_namespace`).
 # Not the requested case's eval-ai-defects nor the canary's

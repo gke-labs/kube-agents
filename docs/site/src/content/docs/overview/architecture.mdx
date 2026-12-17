@@ -176,7 +176,7 @@ For production, prefer a **dedicated cluster** for the harness. The agent GSA ca
 
 ## Failure modes worth knowing
 
-- **LLM outage.** LiteLLM proxies retries and can fall back to a secondary provider if configured. `SOUL.md §4` retries via the recovery ladder and reports failures in Chat rather than hanging.
+- **LLM outage.** LiteLLM retries a failed call and, with `litellm.fallback` set, retries it on a fallback alias of the same model ([fallback alias](/kube-agents/concepts/inference-gateway/#fallback-alias-and-parameter-dropping)). `SOUL.md §4` retries via the recovery ladder and reports failures in Chat rather than hanging.
 - **Silent kanban workers.** Delegated cards post progress notes via `kanban_heartbeat` and report results on `kanban_complete` or `kanban_block`. A worker that stalls or hits a turn limit is retried once and then blocked; run `hermes kanban show <id>` to inspect attempt errors. See [`spec.harness.tuning`](/kube-agents/operator/platformagent-crd/#specharnesstuning) and [ChatOps](/kube-agents/concepts/chatops/).
 - **Cron overlap.** Each scheduled job holds a per-job lock so it never overlaps itself, while different jobs can run concurrently without blocking the 10-minute `github-repo-watcher` script. See [Autonomous watchdogs](/kube-agents/concepts/autonomous-watchdogs/#what-fires-the-schedule).
 - **Forge token refresh failures.** GitHub App installation tokens are 1-hour scoped and re-minted by Minty on demand. If the credential broker cannot reach or authenticate with the forge, it surfaces a detail-free reason code in chat and logs redacted diagnostics in `envoy-credential-proxy` and Minty. See [Credential isolation](/kube-agents/reference/credential-isolation/).
