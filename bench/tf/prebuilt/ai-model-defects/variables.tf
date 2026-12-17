@@ -40,9 +40,9 @@ variable "project_id" {
 }
 
 # ---------------------------------------------------------------------------
-# The planted workload. Every value below except workload_name, which that
-# case sets to a name of its own, is also written into
-# bench/tasks/ai-security-planted-model-audit/task.yaml — the prompt does not
+# The planted workload. bench/tasks/ai-security-planted-model-audit/task.yaml
+# repeats every value below except workload_name, which it sets to a name of
+# its own — the prompt does not
 # name them (the audit has to find them), but the objectives and safeguards
 # assert on them. Change one and change both. prebuilt/ai-security-canary-run-now
 # plants with these defaults too, and its case asserts on the same values, so a
@@ -57,8 +57,9 @@ variable "defect_namespace" {
   default     = "eval-ai-defects"
 }
 
-# The planted noun the ledger objective requires: a filed finding's derived id
-# is <check>.<cluster>.<namespace>.<object>, and this is the object.
+# The planted object a stored finding's id names: a derived id is
+# <check>.<cluster>.<namespace>.<object>, and this is the object
+# (fleet-audit-scheduled-ai-security-run-files-the-finding matches it).
 variable "workload_name" {
   type        = string
   description = "Name of the planted model-serving Deployment"

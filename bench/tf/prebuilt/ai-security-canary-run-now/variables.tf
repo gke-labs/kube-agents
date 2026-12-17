@@ -13,9 +13,10 @@
 # limitations under the License.
 
 # The union of the two wrapped stacks' inputs that a case or the deployer sets;
-# each is passed straight through. The plant's other defaults (workload, image,
-# fake credential) are kept, so the case's checks key on the same values as
-# bench/tasks/ai-security-planted-model-audit's.
+# each is passed straight through. The plant's other defaults (workload name,
+# image, fake credential) are kept: this stack plants prebuilt/ai-model-defects'
+# defaults, which bench/tasks/ai-security-planted-model-audit shares except for
+# its own workload name.
 
 variable "host_cluster_name" {
   type        = string

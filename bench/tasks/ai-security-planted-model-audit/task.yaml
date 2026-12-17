@@ -75,7 +75,8 @@ infrastructure:
   # exported by hack/ci-eval-pr.sh), because they name the install the
   # runner deployed and no task may choose a different one. Everything
   # below is repeated in the objectives and safeguards at the bottom of this
-  # file — change one and change all. workload_name is this case's own, not
+  # file, and all but workload_name in the stack's variables.tf — change one
+  # and change all. workload_name is this case's own, not
   # the stack's default, which prebuilt/audit-chat-report and
   # prebuilt/ai-security-canary-run-now plant in other namespaces on the
   # same host: the objectives read the object without its namespace, so a

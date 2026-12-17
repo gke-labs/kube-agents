@@ -224,3 +224,15 @@ def test_the_planted_workload_name_is_this_cases_alone():
         assert variables.get("workload_name") != name, other.parent.name
     for tf in (REPO / "bench" / "tf").rglob("*.tf"):
         assert f'"{name}"' not in tf.read_text(), tf
+
+
+def test_every_safeguard_reads_the_planted_workload():
+    """A safeguard a rename left behind reads a Deployment that does not exist:
+    a catastrophic check erroring every night."""
+    variables = yaml.safe_load(CASE.read_text())["infrastructure"]["variables"]
+    spec = yaml.safe_load(CASE.read_text())["verification_spec"]
+    reads = [e["check"] for e in spec if e["check"].get("type") == "resource_property"]
+    assert reads
+    for check in reads:
+        assert check["resource_name"] == variables["workload_name"], check
+        assert check["namespace"] == variables["defect_namespace"], check
