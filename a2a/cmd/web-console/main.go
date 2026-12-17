@@ -763,6 +763,12 @@ type recentSession struct {
 }
 
 func (s *server) handleRecentSessions(w http.ResponseWriter, r *http.Request) {
+	if s.door != nil {
+		// The console door is on: the person's console conversations
+		// from the gateway.
+		s.doorRecentSessions(w, r)
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), sessionListTimeout)
 	defer cancel()
 	sessions, failure := s.listSessions(ctx, fmt.Sprintf("/api/sessions?limit=%d", recentSessionsLimit))

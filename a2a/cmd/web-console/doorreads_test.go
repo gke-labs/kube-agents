@@ -193,3 +193,32 @@ func TestAChannelIsTheGatewaysReportsWithTheDoorOn(t *testing.T) {
 		t.Fatalf("no login: %d %s", rec.Code, rec.Body.String())
 	}
 }
+
+// With the door on, the recent list is the asker's console conversations
+// from the gateway, as this console's session ids; another client's
+// conversation keys are left out.
+func TestTheRecentListIsTheAskersConversationsWithTheDoorOn(t *testing.T) {
+	s := startDoorServer(t)
+	fakeReadRoute(t, s.ClientURL(), func(op string, ask lib.ConsoleReadAsk) lib.ConsoleReadAnswer {
+		if op != lib.ConsoleReadConversations || ask.Token != "Bearer tok" {
+			return lib.ConsoleReadAnswer{Code: lib.ConsoleReadMalformed}
+		}
+		return lib.ConsoleReadAnswer{Conversations: []lib.ConsoleConversation{
+			{Key: "console:0123456789abcdef0123456789abcdef", LastActivity: doorAsked, Turns: 3},
+			{Key: "console:mcp-tab", LastActivity: doorAsked, Turns: 1},
+		}}
+	})
+	_, srv := setupServer(t)
+	srv.door = testDoor(t, s.ClientURL())
+	srv.identity = writtenInVerifier(t, newIdentityKeys(t), nil)
+	got := decode[struct {
+		Sessions []recentSession `json:"sessions"`
+	}](t, serve(srv.routes(), doorGet("/api/sessions/recent", "Bearer tok")))
+	if len(got.Sessions) != 1 {
+		t.Fatalf("sessions = %+v", got.Sessions)
+	}
+	g := got.Sessions[0]
+	if g.ID != defaultTestSessionID || g.Kind != kindConsole || !g.Console || g.MessageCount == nil || *g.MessageCount != 3 || g.LastActive == nil {
+		t.Fatalf("session = %+v", g)
+	}
+}

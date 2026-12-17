@@ -219,3 +219,33 @@ func (s *server) doorChannelPosts(w http.ResponseWriter, r *http.Request, name, 
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"channel": name, "posts": posts, "more": answer.More})
 }
+
+// doorRecentSessions is handleRecentSessions with the door on: the asker's
+// own console conversations from the route's conversations op, newest
+// first (at most lib.ConsoleReadListMax), as this console's session ids.
+// Conversations of another console client, whose keys aren't 32 hex, are
+// left out, and so are chat sessions, which the agent API door alone lists
+// (#10221). The page names a thread from its own record or its first ask.
+func (s *server) doorRecentSessions(w http.ResponseWriter, r *http.Request) {
+	token := s.loginToken(r)
+	if token == "" {
+		writeError(w, http.StatusForbidden, "history_needs_login", doorNeedsLoginDetail)
+		return
+	}
+	answer, err := s.door.read(r.Context(), lib.ConsoleReadConversations, lib.ConsoleReadAsk{Token: token}, 0)
+	if err != nil {
+		writeDoorReadError(w, err)
+		return
+	}
+	sessions := make([]recentSession, 0, len(answer.Conversations))
+	for _, c := range answer.Conversations {
+		sid := sessionIDPrefix + strings.TrimPrefix(c.Key, "console:")
+		if !strings.HasPrefix(c.Key, "console:") || !sessionIDPattern.MatchString(sid) {
+			continue
+		}
+		at := float64(c.LastActivity.UnixNano()) / 1e9
+		turns := c.Turns
+		sessions = append(sessions, recentSession{ID: sid, Kind: kindConsole, Console: true, LastActive: &at, MessageCount: &turns})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"sessions": sessions})
+}
