@@ -337,8 +337,9 @@ submit span and the dispatcher's task span for a task whose grant binds a trigge
 run binds none and carries neither, and a delivery span never does, since admission reads the
 trigger after it starts. The task span also carries `jti`, the id of the credential-proxy credential
 its worker was confirmed with, when the worker got one. A task adopted after a dispatcher restart
-has a task span with neither `jti` nor trigger. No span carries the `correlationId`: the task
-credential has none.
+has a task span with neither `jti` nor trigger. No span carries the `correlationId`, though the
+gateway and the dispatcher hold it: the broker's record, built from the task credential, has none,
+so the task id is what joins a span to it.
 
 The egress rule is a rule of the gateway's egress policy, `<name>-a2a-gateway-egress`: TCP 4318 to
 the pods of the collector's namespace, the namespace the operator reads from the endpoint's host
@@ -393,11 +394,13 @@ no profile worker pod ran there in the two days of the read.
 For the security approver:
 
 bnaylor decided questions 1, 2, 3 and 6 on 2026-12-09
-([the answer](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7560592123))
-and questions 4 and 7 on 2026-12-11
-([the answer of 2026-12-11](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7629509104)).
-Each of the six states its result. Questions 5 and 8 are open, and each has our recommendation
-after it. Two more points were open for the decider in the text. bnaylor decided both on 2026-11-26
+([the answer](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7560592123)),
+questions 4 and 7 on 2026-12-11
+([the answer of 2026-12-11](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7629509104))
+and questions 5 and 8 on 2026-12-16
+([the answer of 2026-12-16](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7780646445)).
+Each of the eight states its result. Two more points were open for the decider in the text.
+bnaylor decided both on 2026-11-26
 ([#7308](https://github.com/gke-labs/kube-agents/issues/7308)): one line for a tool call ("The
 activity of a task"), and the scope of log reads ("Who can read these lines").
 
@@ -420,18 +423,35 @@ activity of a task"), and the scope of log reads ("Who can read these lines").
    is the same question. The other choices are no trail outside the bus, or an exporter on the bus
    (option C).
 5. Does the Admin Console show profile work in this group? Recommendation: no; later, from the
-   broker's record.
+   broker's record. The answer of bnaylor: "Part B: yes to B."
+   ([the answer of 2026-12-16](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7780646445)).
+   Part B of [the question list](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7738654464)
+   had this recommendation for this question: no. We build no Admin Console view of profile work in
+   this group.
 6. The scrape is a scrape of the dispatcher, which gets a metrics port; a profile pod gets no
    scrape target. The split of "finished" into completed and failed is by a state field on the
    last renewal. The row "Metrics" of the proposal has the rules of the split.
 7. The keys of "The task keys" are the right set, and the trigger's name can be a key of a log
    line. The task credential gets no `correlationId` claim now: the `jti` joins.
 8. Is the retention of the log bucket sufficient for a line of profile work, with no rule of our
-   own? Recommendation: yes.
+   own? Recommendation: yes. The answer of bnaylor: "Part B: yes to B."
+   ([the answer of 2026-12-16](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7780646445)).
+   Part B of [the question list](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7738654464)
+   had this recommendation for this question: yes. The retention of the log bucket stays the one
+   rule for these lines.
 
 ## Done when
 
 The security approver confirms this list in this document.
+
+Confirmed by bnaylor on 2026-12-16
+([the answer of 2026-12-16](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7780646445)):
+"Part A: yes to all". Part A of
+[the question list](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7738654464) asked
+if the approver confirms the eight lines other than the second, as they are on `main`. The eight
+lines have the words that they had at the time of the question. The one condition of that answer
+is on a row of the hooks design ([`profile-worker-hooks.md`](profile-worker-hooks.md)). The second
+line has its wording by the answer of 2026-12-15, below the list.
 
 For #6674:
 
@@ -457,6 +477,17 @@ Decided by bnaylor on 2026-12-15, on the wording of the second line
 ([the answer of 2026-12-15](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7742652468)):
 "R1, P2, R4, R7, R3: yes." Row R3 of the question asked if this wording of the line is right. "The
 task keys" has the list that the line names.
+
+Decided by bnaylor on 2026-12-16, on the reading of the third line
+([the answer of 2026-12-16](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7780646445)):
+"Part A: yes to all". The one condition of that answer is on a row of the hooks design. Part A of
+[the question list](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7738654464)
+said that the broker refuses some requests before a route, and asked if such a request is outside
+the third line when it has no verified credential. The answer is yes: a request that the broker
+refuses before a route, and that has no verified credential, is outside the third line. The
+question gave this reason: the broker takes each key of the record from the verified task
+credential ("The task keys"), so such a request has no key for a record. The question did not ask
+about a request that the broker refuses before a route with a verified credential.
 
 What these lines need from other work: the broker lines and the log-read line change
 `credential_proxy.py`. The per-tool line
