@@ -282,7 +282,7 @@ _READS_CHECK = (
     "  fi\n"
     '  [ "$SATURATION_UPSTREAM" = "$UPSTREAM_FAKE" ] || die "the $FAKE_ONLY_READ read needs the $UPSTREAM_FAKE upstream: '
     'the seeder creates no Secrets in a kwok cluster"\n'
-    """  jq -e --arg key "$FAKE_ONLY_READ" '(.[$key] // 0) > 0' "$PROFILE_FILE" >/dev/null \\\n"""
+    """  jq -e --arg key "$FAKE_ONLY_READ" '.[$key] | type == "number" and . > 0 and . == floor' "$PROFILE_FILE" >/dev/null \\\n"""
     """    || die "the $FAKE_ONLY_READ read needs a profile that sets '$FAKE_ONLY_READ' above zero, and $PROFILE_FILE does not;"""
     ' $PROFILES_DIR/fake/ has one"\n'
     "done\n"
@@ -315,6 +315,9 @@ _READS_READERS = (
 _READS_REFUSED = ("pods\nsecrets", "pods\tevents", "*", "pods]", "Pods", "x1", "")
 _READS_ACCEPTED = ("pods", "pods events nodes", " pods  secrets ")
 #: How the proxy reads its redaction variable: the values of each branch of envBoolOrDefault.
+#: A pattern of the script ends at the end of the value; every `case` line of a Go switch, read or not.
+_BASH_END_ANCHOR = "$"
+_GO_CASE_LINE = re.compile(r"^\s*case\b", re.MULTILINE)
 _GO_ENV_BOOL = re.compile(r'\tcase (?P<values>"[^\n]*"):\n\t\treturn (?P<result>true|false)\n')
 _ENV_BOOL_FUNCTION = re.compile(r"^func envBoolOrDefault\(.*?^\}\n", re.MULTILINE | re.DOTALL)
 #: The note's sentence on what the cells' answers are, one per kind of sweep: no Secret read (the
@@ -2516,7 +2519,8 @@ class SaturationWiringTest(unittest.TestCase):
                 self.assertEqual(text.count(reader), 1)
         self.assertEqual(len(re.findall(r"\bREAD_LIST\b", text)), _READS_CHECK.count("READ_LIST") + len(_READS_READERS))
         # Bash matches the pattern against the whole value, where `$` is the end of the string and not of a line.
-        whole = re.compile(self.script["READ_NAMES_PATTERN"].removesuffix("$") + r"\Z")
+        self.assertTrue(self.script["READ_NAMES_PATTERN"].endswith(_BASH_END_ANCHOR))
+        whole = re.compile(self.script["READ_NAMES_PATTERN"].removesuffix(_BASH_END_ANCHOR) + r"\Z")
         for value in _READS_ACCEPTED:
             self.assertRegex(value, whole)
         for value in _READS_REFUSED:
@@ -2528,9 +2532,16 @@ class SaturationWiringTest(unittest.TestCase):
         parser = _ENV_BOOL_FUNCTION.search(server)
         self.assertIsNotNone(parser)
         self.assertIn("strings.TrimSpace(strings.ToLower(os.Getenv(key)))", parser.group(0))
-        branches = {m.group("result"): re.findall(r'"([^"]*)"', m.group("values")) for m in _GO_ENV_BOOL.finditer(parser.group(0))}
-        self.assertEqual(sorted(branches), ["false", "true"])
-        off = re.compile(self.script["PROXY_REDACT_OFF_PATTERN"].replace("[[:space:]]", r"\s").removesuffix("$") + r"\Z")
+        # Every case of the switch is read, one per result: a case this pattern cannot read, or a second
+        # case for one result, fails here and is not dropped.
+        cases = list(_GO_ENV_BOOL.finditer(parser.group(0)))
+        self.assertEqual(len(cases), len(_GO_CASE_LINE.findall(parser.group(0))))
+        self.assertEqual(sorted(m.group("result") for m in cases), ["false", "true"])
+        branches = {m.group("result"): re.findall(r'"([^"]*)"', m.group("values")) for m in cases}
+        self.assertTrue(self.script["PROXY_REDACT_OFF_PATTERN"].endswith(_BASH_END_ANCHOR))
+        off = re.compile(
+            self.script["PROXY_REDACT_OFF_PATTERN"].replace("[[:space:]]", r"\s").removesuffix(_BASH_END_ANCHOR) + r"\Z"
+        )
         for value in branches["false"]:
             for spelling in (value, f" {value}\t", value.upper().lower()):
                 self.assertRegex(spelling, off)

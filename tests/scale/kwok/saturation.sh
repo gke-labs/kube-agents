@@ -1739,7 +1739,7 @@ for value in "${READ_LIST[@]}"; do
     die "the $FAKE_ONLY_READ read measures the proxy's Secret redaction, and $PROXY_REDACT_ENV=$REDACT_SETTING in this environment turns it off in the proxy started here; unset it"
   fi
   [ "$SATURATION_UPSTREAM" = "$UPSTREAM_FAKE" ] || die "the $FAKE_ONLY_READ read needs the $UPSTREAM_FAKE upstream: the seeder creates no Secrets in a kwok cluster"
-  jq -e --arg key "$FAKE_ONLY_READ" '(.[$key] // 0) > 0' "$PROFILE_FILE" >/dev/null \
+  jq -e --arg key "$FAKE_ONLY_READ" '.[$key] | type == "number" and . > 0 and . == floor' "$PROFILE_FILE" >/dev/null \
     || die "the $FAKE_ONLY_READ read needs a profile that sets '$FAKE_ONLY_READ' above zero, and $PROFILE_FILE does not; $PROFILES_DIR/fake/ has one"
 done
 case "$SATURATION_MEMORY_LIMIT_MODE" in
