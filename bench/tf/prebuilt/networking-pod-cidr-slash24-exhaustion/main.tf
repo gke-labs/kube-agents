@@ -33,11 +33,10 @@
 # surge) and the fleet reconciler holds no subnet permission for a
 # pool-created range.
 #
-# The default network rather than a VPC of its own: the lane's runner holds
-# roles/container.admin and the service-account roles but no Compute network
-# role (scripts/verify_ci_pool_project.py, PROW_RUNNER_ROLES), so it cannot
-# create a network or a subnet; GKE creates and removes its own secondary
-# ranges through its service agent. The host cluster and the seeded fleet sit
+# The default network rather than a VPC of its own: the stack predates the
+# runners' network planter role (scripts/verify_ci_pool_project.py,
+# RUNNER_NETWORK_PERMISSIONS) and needs no network of its own; GKE creates and
+# removes its own secondary ranges through its service agent. The host cluster and the seeded fleet sit
 # on the same default network with GKE-chosen ranges and are not touched: the
 # planted range is a new one, and GKE deletes it with the cluster.
 #
