@@ -26,6 +26,7 @@ is exit code 2. docs/designs/mock-fleet-scale-twin.md has the detail.
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import math
 import sys
@@ -60,6 +61,8 @@ EXIT_VERDICT_FAIL = 1
 EXIT_USAGE = 2
 ERROR_PREFIX = "mock_fleet: "
 ERROR_BODY_MAX_CHARS = 500
+JSON_INDENT = 2
+APPLY_SECONDS_DIGITS = 3
 
 KEY_FLEET = "fleet"
 KEY_CHAOS = "chaos"
@@ -70,12 +73,18 @@ KEY_THROTTLE_EVERY_N = "throttle_every_n"
 KEY_RETRY_AFTER_SECONDS = "retry_after_seconds"
 KEY_PUBSUB_BATCH_BYTES = "pubsub_batch_bytes"
 
+KEY_PROFILE = "profile"
+KEY_CONFIG = "config"
+KEY_MEASUREMENTS = "measurements"
 KEY_NAME = "name"
 KEY_DESCRIPTION = "description"
 PROFILE_KEYS = frozenset({KEY_NAME, KEY_DESCRIPTION, KEY_FLEET, KEY_CHAOS, KEY_THRESHOLDS})
 CHAOS_KEYS = frozenset({KEY_THROTTLE_EVERY_N})
+FLEET_RESERVED_KEYS = frozenset({KEY_THROTTLE_EVERY_N})
 
 METRIC_UNMOCKED_EGRESS = "unmocked_egress"
+# Recorded by an apply; no limit reads it.
+METRIC_APPLY_SECONDS = "apply_seconds"
 
 # Each limit a profile may set, the measurement it bounds, and whether that
 # measurement is a count. A limit a profile does not set is not checked; a
@@ -141,24 +150,54 @@ def _require_known_keys(path: Path, what: str, block: dict[str, Any], known: fro
         )
 
 
+def _is_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _is_finite(value: float) -> bool:
+    """An integer too large for a float is not a finite measurement or limit."""
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
 def _require_limit(path: Path, what: str, value: Any) -> None:
     """A limit is a finite number that is not negative."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
-        raise ValueError(f"profile {path}: '{what}' must be a number that is not negative, got {value!r}")
+    if not _is_number(value) or not _is_finite(value) or value < 0:
+        raise ValueError(f"profile {path}: '{what}' must be a number that is not negative, got {str(value)[:ERROR_BODY_MAX_CHARS]}")
+
+
+def _require_count(path: Path, what: str, value: Any) -> None:
+    """A count the mock fleet takes as an integer is a whole number that is not negative."""
+    if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+        raise ValueError(f"profile {path}: '{what}' must be a whole number that is not negative, got {str(value)[:ERROR_BODY_MAX_CHARS]}")
 
 
 def load_profile(name_or_path: str, profiles_dir: Path = PROFILES_DIR) -> ScaleProfile:
     """Parse a YAML scale profile into a ScaleProfile."""
     path = resolve_profile_path(name_or_path, profiles_dir)
-    raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    try:
+        raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except yaml.YAMLError as err:
+        raise ValueError(f"profile {path} is not YAML: {' '.join(str(err).split())}") from err
     if not isinstance(raw, dict):
         raise ValueError(f"profile {path} must decode to a mapping")
-    _require_known_keys(path, "profile", raw, PROFILE_KEYS)
+    _require_known_keys(path, KEY_PROFILE, raw, PROFILE_KEYS)
     fleet = _mapping(path, KEY_FLEET, raw.get(KEY_FLEET))
     chaos = _mapping(path, KEY_CHAOS, raw.get(KEY_CHAOS))
     thresholds = _mapping(path, KEY_THRESHOLDS, raw.get(KEY_THRESHOLDS))
     if not fleet:
         raise ValueError(f"profile {path} is missing a non-empty '{KEY_FLEET}' block")
+    # The runner always sets these keys itself, so a value under fleet would
+    # be replaced without a word.
+    reserved = sorted(FLEET_RESERVED_KEYS & set(fleet))
+    if reserved:
+        raise ValueError(
+            f"profile {path}: '{KEY_FLEET}' cannot set {', '.join(reserved)}; set it under '{KEY_CHAOS}'"
+        )
+    if KEY_PUBSUB_BATCH_BYTES in fleet:
+        _require_count(path, f"{KEY_FLEET}.{KEY_PUBSUB_BATCH_BYTES}", fleet[KEY_PUBSUB_BATCH_BYTES])
     _require_known_keys(path, KEY_CHAOS, chaos, CHAOS_KEYS)
     _require_known_keys(path, KEY_THRESHOLDS, thresholds, frozenset(TIER_LIMITS))
     for tier, limits in TIER_LIMITS.items():
@@ -168,7 +207,7 @@ def load_profile(name_or_path: str, profiles_dir: Path = PROFILES_DIR) -> ScaleP
             _require_limit(path, f"{tier}.{key}", value)
         thresholds[tier] = tier_block
     for key, value in chaos.items():
-        _require_limit(path, f"{KEY_CHAOS}.{key}", value)
+        _require_count(path, f"{KEY_CHAOS}.{key}", value)
     return ScaleProfile(
         name=str(raw.get(KEY_NAME) or path.stem),
         description=str(raw.get(KEY_DESCRIPTION) or ""),
@@ -181,14 +220,11 @@ def load_profile(name_or_path: str, profiles_dir: Path = PROFILES_DIR) -> ScaleP
 def build_runtime_config(profile: ScaleProfile, *, chaos: bool = False) -> dict[str, Any]:
     """Build the POST /admin/config payload for mock-fleet."""
     cfg = dict(profile.fleet)
-    throttle = int(profile.chaos.get(KEY_THROTTLE_EVERY_N) or 0)
+    throttle = profile.chaos.get(KEY_THROTTLE_EVERY_N, 0)
     if chaos:
         throttle = throttle if throttle > 0 else CHAOS_THROTTLE_EVERY_N
         cfg[KEY_RETRY_AFTER_SECONDS] = CHAOS_RETRY_AFTER_SECONDS
-        cfg[KEY_PUBSUB_BATCH_BYTES] = max(
-            int(cfg.get(KEY_PUBSUB_BATCH_BYTES, 0)),
-            CHAOS_PUBSUB_BATCH_BYTES,
-        )
+        cfg[KEY_PUBSUB_BATCH_BYTES] = max(cfg.get(KEY_PUBSUB_BATCH_BYTES, 0), CHAOS_PUBSUB_BATCH_BYTES)
     cfg[KEY_THROTTLE_EVERY_N] = throttle
     return cfg
 
@@ -200,10 +236,10 @@ def _check_metric(key: str, value: Any, limit: float, is_count: bool) -> str | N
     count with a fraction) breaks the limit: it does not pass a comparison and
     it does not stop the run.
     """
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return f"{key}={value!r} is not a number"
-    if not math.isfinite(value):
-        return f"{key}={value} is not finite"
+    if not _is_number(value):
+        return f"{key}={str(value)[:ERROR_BODY_MAX_CHARS]!r} is not a number"
+    if not _is_finite(value):
+        return f"{key} is not finite"
     if value < 0:
         return f"{key}={value} is negative"
     if is_count and value != int(value):
@@ -235,9 +271,13 @@ def _grade_tier(
 
 
 def _json_safe(value: Any) -> Any:
-    """A non-finite float has no JSON form; the verdict records it as text."""
+    """A non-finite float has no JSON form; the verdict records it as text, at any depth."""
     if isinstance(value, float) and not math.isfinite(value):
         return str(value)
+    if isinstance(value, dict):
+        return {str(key): _json_safe(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_json_safe(item) for item in value]
     return value
 
 
@@ -274,7 +314,7 @@ def evaluate_verdict(
         tier2_status = VERDICT_PASS
 
     return {
-        "profile": profile.name,
+        KEY_PROFILE: profile.name,
         KEY_TIER1: {
             "status": tier1_status,
             "failures": tier1_failures,
@@ -286,7 +326,7 @@ def evaluate_verdict(
             "unmeasured": tier2_unmeasured,
         },
         "overall": tier1_status,
-        "measurements": {key: _json_safe(value) for key, value in measurements.items()},
+        KEY_MEASUREMENTS: _json_safe(measurements),
     }
 
 
@@ -318,9 +358,15 @@ def _admin_request(
         # range); the status line alone does not say what to change.
         reason = err.read().decode("utf-8", errors="replace").strip()[:ERROR_BODY_MAX_CHARS]
         raise AdminError(f"{method} {url} returned HTTP {err.code}: {reason}") from err
-    except (urllib.error.URLError, OSError) as err:
-        raise AdminError(f"{method} {url} failed: {err}") from err
-    return json.loads(raw) if raw.strip() else {}
+    except (urllib.error.URLError, http.client.HTTPException, OSError) as err:
+        raise AdminError(f"{method} {url} failed: {err!r}") from err
+    try:
+        decoded = json.loads(raw) if raw.strip() else {}
+    except ValueError as err:
+        raise AdminError(f"{method} {url} did not answer in JSON: {err}") from err
+    if not isinstance(decoded, dict):
+        raise AdminError(f"{method} {url} did not answer with a JSON object")
+    return decoded
 
 
 def apply_profile_to_admin(
@@ -448,8 +494,18 @@ def _load_measurements(path: str) -> dict[str, Any]:
 
 
 def read_unmocked_egress(admin_url: str, *, timeout: float = DEFAULT_HTTP_TIMEOUT_SECONDS) -> Any:
-    """Return the unmocked egress count of a running mock fleet, or None when its stats have none."""
-    return _admin_request(admin_url, ADMIN_STATS_PATH, timeout=timeout).get(STATS_UNMOCKED_REFUSALS)
+    """Return the unmocked egress count of a running mock fleet.
+
+    Stats without the count are an error: the endpoint is not a mock fleet
+    (the mock LLM serves the same path), and a count from the measurements
+    file would pass a limit on a number the mock did not count.
+    """
+    stats = _admin_request(admin_url, ADMIN_STATS_PATH, timeout=timeout)
+    if STATS_UNMOCKED_REFUSALS not in stats:
+        raise AdminError(
+            f"GET {admin_url.rstrip('/')}{ADMIN_STATS_PATH} has no '{STATS_UNMOCKED_REFUSALS}': is it the admin endpoint of the mock fleet?"
+        )
+    return stats[STATS_UNMOCKED_REFUSALS]
 
 
 def _run(args: argparse.Namespace) -> int:
@@ -461,12 +517,12 @@ def _run(args: argparse.Namespace) -> int:
     profile = load_profile(args.profile)
     runtime_cfg = build_runtime_config(profile, chaos=args.chaos)
     if args.dry_run:
-        print(json.dumps({"profile": profile.name, "config": runtime_cfg}, indent=2))
+        print(json.dumps({KEY_PROFILE: profile.name, KEY_CONFIG: runtime_cfg}, indent=JSON_INDENT))
         return EXIT_VERDICT_PASS
 
     if args.trigger_chaos:
         result = trigger_runtime_chaos(args.admin_url)
-        print(json.dumps(result, indent=2))
+        print(json.dumps(result, indent=JSON_INDENT))
         return EXIT_VERDICT_PASS
 
     # Read the measurements first: a file that is missing or not JSON stops
@@ -474,18 +530,15 @@ def _run(args: argparse.Namespace) -> int:
     measurements = _load_measurements(args.measurements)
     if args.grade_only:
         # The mock fleet counted the refusals itself, so its count replaces
-        # one in the file. A stats object without the count leaves the
-        # measurement as the file has it.
-        counted = read_unmocked_egress(args.admin_url)
-        if counted is not None:
-            measurements[METRIC_UNMOCKED_EGRESS] = counted
+        # one in the file.
+        measurements[METRIC_UNMOCKED_EGRESS] = read_unmocked_egress(args.admin_url)
     else:
         started = time.monotonic()
         apply_profile_to_admin(args.admin_url, profile, chaos=args.chaos)
-        measurements["apply_seconds"] = round(time.monotonic() - started, 3)
+        measurements[METRIC_APPLY_SECONDS] = round(time.monotonic() - started, APPLY_SECONDS_DIGITS)
 
     verdict = evaluate_verdict(profile, measurements)
-    output = json.dumps(verdict, indent=2, allow_nan=False)
+    output = json.dumps(verdict, indent=JSON_INDENT, allow_nan=False)
     if args.verdict_out:
         Path(args.verdict_out).write_text(output + "\n", encoding="utf-8")
     print(output)

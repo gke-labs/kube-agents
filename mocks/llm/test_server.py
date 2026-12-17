@@ -21,10 +21,12 @@ from mocks.llm.server import (
     COMPLETIONS_PATH,
     HEALTH_PATH,
     MAX_REQUEST_BODY_BYTES,
+    DEFAULT_SSE_CHUNKS,
     SHELL_TOOL_NAME,
     MockLLMState,
     decide_response,
     make_handler,
+    split_reply,
     validate_payload,
 )
 
@@ -32,6 +34,8 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 START_DEADLINE_S = 20
 STOP_DEADLINE_S = 10
 POLL_INTERVAL_S = 0.1
+SHORT_SOCKET_TIMEOUT_S = 0.3
+IDLE_CLOSE_DEADLINE_S = 10
 
 
 def _tool(name: str) -> dict:
@@ -67,6 +71,16 @@ class TestScript(unittest.TestCase):
         )
         self.assertIsNone(calls)
         self.assertIn("Mock fleet status verified", text)
+
+    def test_each_scripted_reply_streams_in_the_same_count_of_chunks(self) -> None:
+        for prompt in ("Run fleet-audit", "Investigate incident", "hello"):
+            with self.subTest(prompt):
+                text, _ = decide_response({"messages": [{"role": "user", "content": prompt}]})
+                parts = split_reply(text)
+                self.assertEqual(len(parts), DEFAULT_SSE_CHUNKS)
+                self.assertEqual("".join(parts), text)
+        self.assertEqual(split_reply("ab"), ["a", "b"])
+        self.assertEqual(split_reply(""), [])
 
     def test_messages_and_tools_must_be_lists_of_objects(self) -> None:
         self.assertIsNone(validate_payload({}))
@@ -118,6 +132,7 @@ class TestRequestHandling(unittest.TestCase):
             "an unknown path": ("/v1/embeddings", {}, 404),
             "a length that is not a number": (COMPLETIONS_PATH, {"Content-Length": "abc"}, 400),
             "a negative length": (COMPLETIONS_PATH, {"Content-Length": "-5"}, 400),
+            "a chunked body": (COMPLETIONS_PATH, {"Transfer-Encoding": "chunked"}, 411),
             "a body over the limit": (
                 COMPLETIONS_PATH,
                 {"Content-Length": str(MAX_REQUEST_BODY_BYTES + 1)},
@@ -130,7 +145,7 @@ class TestRequestHandling(unittest.TestCase):
                 conn.putrequest("POST", path)
                 for key, value in headers.items():
                     conn.putheader(key, value)
-                if "Content-Length" not in headers:
+                if not headers:
                     conn.putheader("Content-Length", "2")
                 conn.endheaders()
                 resp = conn.getresponse()
@@ -138,6 +153,31 @@ class TestRequestHandling(unittest.TestCase):
                 self.assertEqual(resp.status, want)
                 self.assertEqual(resp.getheader("Connection"), "close")
                 conn.close()
+
+    def test_a_chunked_completion_is_not_answered_from_the_script(self) -> None:
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        self.addCleanup(conn.close)
+        conn.request(
+            "POST",
+            COMPLETIONS_PATH,
+            body=iter([json.dumps({"tools": "bad"}).encode()]),
+            headers={"Content-Type": "application/json", "Transfer-Encoding": "chunked"},
+        )
+        resp = conn.getresponse()
+        resp.read()
+        self.assertEqual(resp.status, 411)
+        self.assertEqual(resp.getheader("Connection"), "close")
+        self.assertEqual(self.state.snapshot()["requests"], 0)
+
+    def test_a_connection_that_sends_nothing_is_closed(self) -> None:
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(self.state, SHORT_SOCKET_TIMEOUT_S))
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        with socket.create_connection(("127.0.0.1", srv.server_address[1]), timeout=IDLE_CLOSE_DEADLINE_S) as idle:
+            started = time.monotonic()
+            self.assertEqual(idle.recv(1), b"", "the server did not close the idle connection")
+            self.assertGreaterEqual(time.monotonic() - started, SHORT_SOCKET_TIMEOUT_S / 2)
 
     def test_a_stream_ends_with_the_connection(self) -> None:
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)

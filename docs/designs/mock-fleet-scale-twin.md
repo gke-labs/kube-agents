@@ -2,13 +2,13 @@
 
 ## High level summary
 
-Real GKE testbeds are practical up to roughly 40 clusters because cluster quotas, subnet exhaustion, and billing cap larger runs. The Mock Fleet Scale Twin exercises the kube-agents control plane (the operator, `kube-proxy`, `k8s-event-watcher`, `drift-detector`, `credential_proxy.py`, and the agent runtime scripts) against a synthetic fleet, with no GKE cluster and no model tokens. The largest profile, `large-2500`, has 2,500 clusters with 40 nodes, 16 node pools and 2,000 pods each, and 600 issues and 600 pull requests per GitHub repository. [Limitations](#limitations) lists what the twin does not model and the one component that needs a change to reach it.
+Real GKE testbeds are practical up to roughly 40 clusters because cluster quotas, subnet exhaustion, and billing cap larger runs. The Mock Fleet Scale Twin is built to exercise the kube-agents control plane (the operator, `kube-proxy`, `k8s-event-watcher`, `drift-detector`, `credential_proxy.py`, and the agent runtime scripts) against a synthetic fleet, with no GKE cluster and no model tokens. The largest profile, `large-2500`, has 2,500 clusters with 40 nodes, 16 node pools and 2,000 pods each, and 600 issues and 600 pull requests per GitHub repository. [Limitations](#limitations) lists what the twin does not model and the one component that needs a change to reach it.
 
 The twin intercepts outbound HTTPS traffic at the boundary through a fail-closed, TLS-terminating egress proxy (`mocks/fleet/`), multiplexes procedural Kubernetes API servers (`k8s-operator/pkg/fakeapiserver`) with O(1) memory per cluster, stubs GCP Container/Pub/Sub/Compute/Observability and GitHub REST v3 endpoints, and provides a deterministic OpenAI-compatible mock LLM (`mocks/llm/`). Scale profiles (`bench/scale/mock-profiles/`), manifests for a namespace of their own (`deploy/mock-fleet/`), and the CLI runner (`hack/mock_fleet.py`) apply a fleet shape to the mock and grade a measurements file against the limits of the profile. [What ships](#what-ships) says which parts of a scale run exist and which do not.
 
 ## Architecture
 
-The components run as an install runs them, with one exception that [Limitations](#limitations) records. Isolation happens at the network and credential boundary:
+The design runs the components as an install runs them, with one exception that [Limitations](#limitations) records. Isolation happens at the network and credential boundary:
 
 ```text
 kube-agents components
@@ -41,9 +41,9 @@ kube-agents components
    Serves `/v1/chat/completions` (both buffered JSON and Server-Sent Events streaming with indexed `tool_calls` deltas) and `/v1/models` from a fixed script: one call to the `terminal` tool when the request offers it, then a fixed reply. A streamed reply comes in four chunks with a configurable wait before each; the wait does not depend on the length of the prompt or the reply, so it does not model per-token latency. [`mocks/llm/README.md`](../../mocks/llm/README.md) has the script and its limits.
 
 5. Scale profiles, manifests, and runner (`bench/scale/mock-profiles/`, `deploy/mock-fleet/`, `hack/mock_fleet.py`).
-   Three declarative profiles (`small.yaml`, `medium-250.yaml`, `large-2500.yaml`) define fleet dimensions, a chaos default, and the limits of a two-tier verdict. The runner refuses a profile key it does not read, so a misspelled limit cannot pass by checking nothing.
+   Three declarative profiles (`small.yaml`, `medium-250.yaml`, `large-2500.yaml`) define fleet dimensions, a chaos default, and the limits of a two-tier verdict. The runner refuses an unknown key outside `fleet`, so a misspelled limit cannot pass by checking nothing. The mock refuses an unknown `fleet` key when the profile is applied, so `--dry-run` does not catch one. `throttle_every_n` goes under `chaos`, not under `fleet`.
 
-   The runner reads the measurements from the JSON object in `--measurements <path>`; it collects none itself, except that `--grade-only` reads `unmocked_egress` from the mock. Tier 1 (`tier1_stability`) bounds `restarts`, `unmocked_egress`, `watcher_rss_mib` and `kube_proxy_rss_mib`. Tier 2 (`tier2_latency`) bounds `watcher_sync_seconds` and `paged_pod_walk_seconds`. A limit the profile sets is checked, and a limit it does not set is not.
+   The runner reads the measurements from the JSON object in `--measurements <path>`; it collects none itself, with two exceptions: `--grade-only` reads `unmocked_egress` from the mock, and an apply records `apply_seconds`, which no limit reads. Tier 1 (`tier1_stability`) bounds `restarts`, `unmocked_egress`, `watcher_rss_mib` and `kube_proxy_rss_mib`. Tier 2 (`tier2_latency`) bounds `watcher_sync_seconds` and `paged_pod_walk_seconds`. A limit the profile sets is checked, and a limit it does not set is not.
 
    | Tier 1 result                                 | `overall`    | Exit code |
    | --------------------------------------------- | ------------ | --------- |
@@ -51,7 +51,7 @@ kube-agents components
    | No limit broken, a measurement is missing     | `UNMEASURED` | `1`       |
    | Every limit has a measurement inside it       | `PASS`       | `0`       |
 
-   A missing measurement does not pass as zero, and it fails the run. `--allow-unmeasured` makes `UNMEASURED` exit `0`, for an invocation that only applies a profile. Tier 2 reports `WARN` and never changes `overall` or the exit code. A profile that does not load, a measurements file that cannot be read, or an admin endpoint that refuses or does not answer is exit code `2` with one line on stderr.
+   A missing measurement does not pass as zero, and it fails the run. `--allow-unmeasured` makes `UNMEASURED` exit `0`, for an invocation that only applies a profile. Tier 2 reports `WARN` and never changes `overall` or the exit code. A profile that does not load, a measurements file that cannot be read, or an admin endpoint that refuses, does not answer, or is not a mock fleet is exit code `2` with one line on stderr and no verdict.
 
 ## Usage
 
@@ -105,7 +105,7 @@ python3 hack/mock_fleet.py \
   --verdict-out=/tmp/verdict.json
 ```
 
-`--grade-only` changes nothing on the mock. It reads the unmocked-egress count from `/admin/stats`, and that count replaces an `unmocked_egress` value in the file. The file supplies the other measurements. Without `--grade-only`, one invocation applies the profile and then grades the file, so the count of the mock is already zero and the file must supply `unmocked_egress`.
+`--grade-only` changes nothing on the mock. It reads the unmocked-egress count from `/admin/stats`, and that count replaces an `unmocked_egress` value in the file. Stats without the count are an error, not a reason to use the file: the mock LLM serves the same path. The file supplies the other measurements. Without `--grade-only`, one invocation applies the profile and then grades the file, so the count of the mock is already zero and the file must supply `unmocked_egress`.
 
 ```bash
 python3 hack/mock_fleet.py \
@@ -117,7 +117,7 @@ This ends every open watch with `410` and injects Warning events into the cluste
 
 ### Run the mocks in a cluster
 
-The Kustomize manifests under `deploy/mock-fleet/` use locally built images (`mock-fleet:local` from `mocks/fleet/Dockerfile` and `mock-llm:local` from `mocks/llm/Dockerfile`, with `imagePullPolicy: IfNotPresent`). Build the two images and load them onto the nodes of a test cluster that takes side-loaded images, such as kind, then run `kubectl apply -k deploy/mock-fleet/`. Neither mock has authentication, so the manifests include a NetworkPolicy that lets only pods of the `mock-fleet` and `kubeagents-system` namespaces reach them; it has an effect only on a cluster that enforces NetworkPolicy. The manifests create the two mocks in the `mock-fleet` namespace and change nothing in a kube-agents install: pointing an install at them (its proxy, its certificate bundle, its model endpoint) is not part of this change.
+The Kustomize manifests under `deploy/mock-fleet/` use locally built images (`mock-fleet:local` from `mocks/fleet/Dockerfile` and `mock-llm:local` from `mocks/llm/Dockerfile`, with `imagePullPolicy: IfNotPresent`). Build the two images and load them onto the nodes of a test cluster that takes side-loaded images, such as kind, then run `kubectl apply -k deploy/mock-fleet/`. Neither mock has authentication, so the manifests include a NetworkPolicy that lets only pods of the `mock-fleet` and `kubeagents-system` namespaces reach them; it has an effect only on a cluster that enforces NetworkPolicy. The manifests create the two mocks in the `mock-fleet` namespace and change nothing in a kube-agents install: nothing here points an install at them (its proxy, its certificate bundle, its model endpoint).
 
 ## What ships
 

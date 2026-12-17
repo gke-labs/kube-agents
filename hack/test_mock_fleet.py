@@ -7,6 +7,7 @@ import http.server
 import io
 import json
 import re
+import socket
 import sys
 import tempfile
 import threading
@@ -45,6 +46,9 @@ class _FakeAdminHandler(http.server.BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         if self.path == "/admin/config":
             self._send(200, self.state.get("config", {"clusters": 1}))
+            return
+        if self.path == "/admin/stats" and "stats_body" in self.state:
+            self._send(200, self.state["stats_body"])
             return
         if self.path == "/admin/stats":
             self._send(200, {"unmocked_refusals": self.state.get("unmocked_refusals", 0)})
@@ -224,6 +228,8 @@ class MockFleetRunnerTest(unittest.TestCase):
             srv.server_close()
 
 
+HUGE_INT = 10**400
+
 GOOD_MEASUREMENTS = {
     "restarts": 0,
     "unmocked_egress": 0,
@@ -265,6 +271,10 @@ class ProfileValidationTest(unittest.TestCase):
             "a boolean limit": {"thresholds": {"tier2_latency": {"max_watcher_sync_seconds": True}}},
             "a null limit": {"thresholds": {"tier1_stability": {"max_restarts": None}}},
             "a negative throttle": {"chaos": {"throttle_every_n": -2}},
+            "a throttle with a fraction": {"chaos": {"throttle_every_n": 0.9}},
+            "a throttle under fleet": {"fleet": {"clusters": 1, "throttle_every_n": 7}},
+            "a null batch size": {"fleet": {"clusters": 1, "pubsub_batch_bytes": None}},
+            "a limit too large for a float": {"thresholds": {"tier1_stability": {"max_restarts": HUGE_INT}}},
         }
         for name, extra in cases.items():
             with self.subTest(name), self.assertRaises(ValueError):
@@ -289,6 +299,8 @@ class ProfileValidationTest(unittest.TestCase):
             "a boolean": ("restarts", False),
             "infinity": ("watcher_rss_mib", float("inf")),
             "a list": ("kube_proxy_rss_mib", [1]),
+            "a list with a NaN": ("kube_proxy_rss_mib", [float("nan")]),
+            "an integer too large for a float": ("watcher_rss_mib", HUGE_INT),
         }
         for name, (metric, value) in tier1_cases.items():
             with self.subTest(name):
@@ -451,6 +463,61 @@ class MainExitCodeTest(unittest.TestCase):
                 code, _, err = self._main("--profile", profile, "--dry-run")
                 self.assertEqual(code, mock_fleet.EXIT_USAGE)
                 self.assertTrue(err.startswith(mock_fleet.ERROR_PREFIX))
+
+    def test_a_profile_that_is_not_yaml_exits_2_with_one_line(self) -> None:
+        bad = self._write("p.yaml", "fleet: {clusters: 1\nname: [unclosed\n")
+        code, out, err = self._main("--profile", bad, "--dry-run")
+        self.assertEqual(code, mock_fleet.EXIT_USAGE)
+        self.assertEqual(out, "")
+        self.assertTrue(err.startswith(mock_fleet.ERROR_PREFIX))
+        self.assertIn("is not YAML", err)
+        self.assertEqual(len(err.strip().splitlines()), 1)
+
+    def test_a_nested_nan_in_the_file_fails_the_limit_and_prints_the_verdict(self) -> None:
+        measurements = self._write(
+            "m.json", json.dumps({**GOOD_MEASUREMENTS, "kube_proxy_rss_mib": [float("nan")], "extra": {"a": [float("inf")]}})
+        )
+        code, out, _ = self._main(
+            "--profile", "small", "--admin-url", self.url, "--grade-only", "--measurements", measurements
+        )
+        self.assertEqual(code, mock_fleet.EXIT_VERDICT_FAIL)
+        verdict = json.loads(out)
+        self.assertEqual(verdict["overall"], mock_fleet.VERDICT_FAIL)
+        self.assertEqual(verdict["measurements"]["extra"], {"a": ["inf"]})
+
+    def test_grade_only_refuses_stats_without_the_count(self) -> None:
+        measurements = self._write("m.json", json.dumps(GOOD_MEASUREMENTS))
+        # The mock LLM serves /admin/stats too, with other counters.
+        for name, body in {"other counters": {"requests": 3}, "a list": [1], "a number": 0}.items():
+            with self.subTest(name):
+                _FakeAdminHandler.state["stats_body"] = body
+                code, out, err = self._main(
+                    "--profile", "small", "--admin-url", self.url, "--grade-only", "--measurements", measurements
+                )
+                self.assertEqual(code, mock_fleet.EXIT_USAGE)
+                self.assertEqual(out, "")
+                self.assertTrue(err.startswith(mock_fleet.ERROR_PREFIX))
+                self.assertEqual(len(err.strip().splitlines()), 1)
+
+    def test_a_peer_that_is_not_http_exits_2(self) -> None:
+        listener = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(listener.close)
+
+        def answer_garbage() -> None:
+            try:
+                conn, _ = listener.accept()
+            except OSError:
+                return
+            with conn:
+                conn.recv(4096)
+                conn.sendall(b"not http at all\r\n\r\n")
+
+        threading.Thread(target=answer_garbage, daemon=True).start()
+        url = f"http://127.0.0.1:{listener.getsockname()[1]}"
+        code, out, err = self._main("--profile", "small", "--admin-url", url, "--grade-only")
+        self.assertEqual(code, mock_fleet.EXIT_USAGE)
+        self.assertEqual(out, "")
+        self.assertTrue(err.startswith(mock_fleet.ERROR_PREFIX))
 
     def test_a_dry_run_does_not_reach_the_admin_endpoint(self) -> None:
         code, out, _ = self._main("--profile", "small", "--dry-run", "--admin-url", self.url)

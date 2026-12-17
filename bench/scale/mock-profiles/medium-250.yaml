@@ -1,5 +1,5 @@
 name: medium-250
-description: 250 clusters of 50 nodes and 1,000 pods, with 100 repositories.
+description: 250 clusters of 50 nodes and 1,000 pods.
 fleet:
   clusters: 250
   nodes_per_cluster: 50

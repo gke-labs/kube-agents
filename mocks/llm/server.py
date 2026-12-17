@@ -33,6 +33,14 @@ SHELL_TOOL_NAME = "terminal"
 # A client that sends no request, or stops in the middle of one, holds a
 # handler thread no longer than this.
 REQUEST_SOCKET_TIMEOUT_S = 30
+KEY_MESSAGES = "messages"
+KEY_TOOLS = "tools"
+LIST_OF_OBJECTS_KEYS = (KEY_MESSAGES, KEY_TOOLS)
+KEY_COMMAND = "command"
+KEY_ERROR = "error"
+HEADER_CONNECTION = "Connection"
+CONNECTION_CLOSE = "close"
+HEADER_TRANSFER_ENCODING = "Transfer-Encoding"
 ROLE_TOOL = "tool"
 PROMPT_ROLES = ("system", "user")
 HEALTH_PATH = "/healthz"
@@ -80,7 +88,7 @@ class MockLLMState:
 
 def validate_payload(payload: dict[str, Any]) -> str | None:
     """Return why the request is not a chat completion, or None when it is one."""
-    for key in ("messages", "tools"):
+    for key in LIST_OF_OBJECTS_KEYS:
         value = payload.get(key)
         if value is None:
             continue
@@ -107,8 +115,8 @@ def decide_response(payload: dict[str, Any]) -> tuple[str, list[dict[str, Any]] 
     tool gets the text reply, because the script knows the arguments of no
     other tool.
     """
-    messages = payload.get("messages") or []
-    tools = payload.get("tools") or []
+    messages = payload.get(KEY_MESSAGES) or []
+    tools = payload.get(KEY_TOOLS) or []
     has_tool_result = any(m.get("role") == ROLE_TOOL for m in messages)
     joined = "\n".join(
         str(m.get("content") or "") for m in messages if m.get("role") in PROMPT_ROLES
@@ -124,7 +132,7 @@ def decide_response(payload: dict[str, Any]) -> tuple[str, list[dict[str, Any]] 
                 "type": "function",
                 "function": {
                     "name": SHELL_TOOL_NAME,
-                    "arguments": json.dumps({"command": cmd}),
+                    "arguments": json.dumps({KEY_COMMAND: cmd}),
                 },
             }
         ]
@@ -144,10 +152,18 @@ def decide_response(payload: dict[str, Any]) -> tuple[str, list[dict[str, Any]] 
     return "Mock fleet status verified: all virtual clusters reachable and healthy.", None
 
 
-def make_handler(state: MockLLMState) -> type[BaseHTTPRequestHandler]:
+def split_reply(text: str) -> list[str]:
+    """Split a reply into DEFAULT_SSE_CHUNKS pieces, or one per character when it is shorter."""
+    step = max(1, -(-len(text) // DEFAULT_SSE_CHUNKS))
+    return [text[i : i + step] for i in range(0, len(text), step)]
+
+
+def make_handler(
+    state: MockLLMState, socket_timeout_s: float = REQUEST_SOCKET_TIMEOUT_S
+) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
-        timeout = REQUEST_SOCKET_TIMEOUT_S
+        timeout = socket_timeout_s
 
         def log_message(self, format: str, *args: object) -> None:  # noqa: A002
             return
@@ -158,7 +174,7 @@ def make_handler(state: MockLLMState) -> type[BaseHTTPRequestHandler]:
             self.send_header("Content-Type", CONTENT_TYPE_JSON)
             self.send_header("Content-Length", str(len(raw)))
             if self.close_connection:
-                self.send_header("Connection", "close")
+                self.send_header(HEADER_CONNECTION, CONNECTION_CLOSE)
             self.end_headers()
             self.wfile.write(raw)
 
@@ -169,7 +185,7 @@ def make_handler(state: MockLLMState) -> type[BaseHTTPRequestHandler]:
             next request.
             """
             self.close_connection = True
-            self._send_json(code, {"error": reason})
+            self._send_json(code, {KEY_ERROR: reason})
 
         def do_GET(self) -> None:  # noqa: N802
             if self.path == HEALTH_PATH:
@@ -185,11 +201,16 @@ def make_handler(state: MockLLMState) -> type[BaseHTTPRequestHandler]:
             elif self.path == STATS_PATH:
                 self._send_json(HTTPStatus.OK, state.snapshot())
             else:
-                self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+                self._send_json(HTTPStatus.NOT_FOUND, {KEY_ERROR: "not found"})
 
         def do_POST(self) -> None:  # noqa: N802
             if self.path != COMPLETIONS_PATH:
                 self._refuse_unread(HTTPStatus.NOT_FOUND, "not found")
+                return
+            if self.headers.get(HEADER_TRANSFER_ENCODING):
+                # The server reads a body by its length only; a chunked body
+                # would stay on the connection.
+                self._refuse_unread(HTTPStatus.LENGTH_REQUIRED, "send the body with a Content-Length")
                 return
             raw_len = self.headers.get("Content-Length") or "0"
             try:
@@ -209,14 +230,14 @@ def make_handler(state: MockLLMState) -> type[BaseHTTPRequestHandler]:
             try:
                 payload = json.loads(body.decode("utf-8"))
             except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                self._send_json(HTTPStatus.BAD_REQUEST, {KEY_ERROR: str(exc)})
                 return
             if not isinstance(payload, dict):
-                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "request body must be a JSON object"})
+                self._send_json(HTTPStatus.BAD_REQUEST, {KEY_ERROR: "request body must be a JSON object"})
                 return
             problem = validate_payload(payload)
             if problem:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"error": problem})
+                self._send_json(HTTPStatus.BAD_REQUEST, {KEY_ERROR: problem})
                 return
 
             model = str(payload.get("model") or DEFAULT_MODEL_ID)
@@ -258,7 +279,7 @@ def make_handler(state: MockLLMState) -> type[BaseHTTPRequestHandler]:
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", CONTENT_TYPE_SSE)
             self.send_header("Cache-Control", "no-cache")
-            self.send_header("Connection", "close")
+            self.send_header(HEADER_CONNECTION, CONNECTION_CLOSE)
             self.end_headers()
             # The stream has no length, so the end of the connection ends it.
             self.close_connection = True
@@ -284,8 +305,7 @@ def make_handler(state: MockLLMState) -> type[BaseHTTPRequestHandler]:
                 self.wfile.flush()
                 return
 
-            step = max(1, len(text) // DEFAULT_SSE_CHUNKS)
-            parts = [text[i : i + step] for i in range(0, len(text), step)]
+            parts = split_reply(text)
             for idx, piece in enumerate(parts):
                 if delay_s > 0:
                     time.sleep(delay_s)

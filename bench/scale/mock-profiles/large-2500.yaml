@@ -1,5 +1,5 @@
 name: large-2500
-description: 2,500 clusters of 40 nodes and 2,000 pods (100,000 nodes), with 500 repositories. The largest profile.
+description: 2,500 clusters of 40 nodes and 2,000 pods (100,000 nodes). The largest profile.
 fleet:
   clusters: 2500
   nodes_per_cluster: 40

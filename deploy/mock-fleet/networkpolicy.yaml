@@ -1,6 +1,6 @@
 # The mock fleet admin API and the mock LLM have no authentication. This
-# policy lets only the pods of this namespace and of the kube-agents install
-# namespace reach them. It has an effect only on a cluster that enforces
+# policy lets only the pods of this namespace and of kubeagents-system, the
+# default install namespace, reach them. It has an effect only on a cluster that enforces
 # NetworkPolicy. A port-forward is not pod traffic and still reaches the pods.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy

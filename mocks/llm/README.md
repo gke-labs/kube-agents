@@ -30,8 +30,8 @@ docker build -f mocks/llm/Dockerfile -t mock-llm:local .
 
 ## The script
 
-The server reads the roles in `messages`, the text of the `system` and `user` messages, and the
-names in `tools`. It reads nothing else, and it echoes the `model` of the request.
+The server reads `stream`, the roles in `messages`, the text of the `system` and `user` messages,
+and the names in `tools`. It reads nothing else, and it echoes the `model` of the request.
 
 - A request that offers a tool named `terminal`, and has no `tool` message yet, gets one call to
   that tool. The argument is a `kubectl get` command: events when the text has `incident` and not
@@ -48,11 +48,13 @@ the reply.
 
 ## Limits
 
-- The `usage` block is an estimate of one token for each four characters, and a stream has none.
+- The `usage` block is an estimate: one prompt token for each four bytes of the request body, and
+  one completion token for each four characters of the reply. A stream has none.
 - Every tool call has the same `id`, and two completions in the same second have the same `id`.
 - `messages` and `tools` must be lists of objects, or the request gets `400`. The server checks no
   other field.
-- A request body over 10 MiB gets `413`.
+- A request body over 10 MiB gets `413`, and a chunked body gets `411`: send a `Content-Length`.
+- A connection that sends nothing for 30 seconds is closed.
 
 ## Test it
 
