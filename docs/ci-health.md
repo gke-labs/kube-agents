@@ -555,14 +555,16 @@ daily pass over every project. Six more, `ci-kube-agents-validated-capabilities-
 not pool jobs but the validated-capabilities lane's weekly jobs, each grading the whole suite, watched here because
 their record is their logs bucket and nothing else reads a failed build of them. Another,
 `ci-kube-agents-eval-replay-lane`, is the inference-replay lane, watched because it gates nothing
-and publishes no dashboard data, so nothing else reads a failed build of it either. The Slack lane's nightly,
+and publishes no dashboard data, so nothing else reads a failed build of it either, and so is
+`ci-kube-agents-replay-rerecord`, the replay re-record, whose red tick is a gate that could not read
+or claim, or a recording that failed. The Slack lane's nightly,
 `ci-kube-agents-eval-nightly-slack`, is not watched here: its own Prow job is advisory (its cases never red it), and `staging-promotion-pipeline.yml` (`step-3c-check-slack-canary`) gates staging promotion on its last 3 distinct UTC nights being green. `scripts/eval_dashboard/periodics.py` lists them in `WATCHED`, one entry
 per job with its label, its stale window, the report it writes, and the words
 its messages are built from, so adding the next periodic is one entry. The 15-minute tick's `Fetch the watched periodics'
 latest builds` step reads each job's `latest-build.txt` from
 `gs://kube-agents-periodic-logs`, the bucket the pool jobs log to (their own
 identities cannot write the Prow archive), or from the nightlies' bucket
-`gs://kube-agents-evals-nightly-logs` for the validated-capabilities jobs and the replay lane, which are
+`gs://kube-agents-evals-nightly-logs` for the validated-capabilities jobs, the replay lane and the re-record, which are
 decorated like the nightlies (each `WATCHED` entry names its root),
 walks back to a build with a `finished.json` (the newest is often still
 running; a validated-capabilities job's Sunday build that skipped carries
@@ -1434,15 +1436,16 @@ line: the coverage-gap line already covers an uncovered domain. Locally,
 
 ## The Validated page
 
-The dashboard's Validated page (`validated.html`) shows the newest GA release
+The dashboard's Validated page (`validated.html`) shows the newest release
 the validated-capabilities lane has graded, not the newest release tag:
 releases ship daily and the lane runs weekly, so the newest tag usually has no
 build yet. The collect reads it with `--validated-capabilities`
 (`scripts/eval_dashboard/validated_capabilities.py`) into data.json's
 `validated_capabilities` ([SCHEMA.md](../scripts/eval_dashboard/SCHEMA.md)),
 and the render and publish ship it with the other pages. The release and its
-commit come from the highest GA release that each lane job's newest
-`release-under-test.json` names, and its builds
+commit come from the highest release that each lane job's newest
+`release-under-test.json` names, a release candidate (`1.0.0-rc.1`) ordering
+before its GA, and its builds
 are copied with `validated_capabilities_list`'s fetch, bounded below by the
 commit's time in the checkout. Per suite case, the page shows whether it is
 validated, whether it is a declared gap, and its scored runs, passes, fails,
@@ -1458,7 +1461,13 @@ job's newest build and reads the lane in full only when one changed, the bar
 did, or the last listing failed. When a lane job last graded another release, or none, the page names it: every job
 grades the whole suite, so the cases on the newest release have fewer runs until it does. The fetch refuses a release whose builds have
 not all run to their end (`validated_capabilities_list` reads a cut or running
-build as one that may hide a safety violation). A refused or failed read keeps
+build as one that may hide a safety violation), except a finished build that ended before
+grading began (no `grading-started.json`, case file or verdict, as when its lease or deploy
+failed), which it skips when the release commit's `hack/ci-eval-pr.sh` stops a build whose marker
+write failed (`EVAL_GRADING_STARTED_WRITE_FAILED_EXIT`): that build holds no repetition to miss. A
+release whose script does not, with no marker writer or a best-effort one, gives no such evidence,
+so its builds are refused as before. A newest release whose builds were all skipped has graded
+nothing yet, and its read is refused too. A refused or failed read keeps
 the last good release on the page with the error above it, and is retried an
 hour later or when a lane job's newest build changes, so while a lane build
 of the newest release runs, or after one is cut, the page shows the release
@@ -1843,10 +1852,11 @@ first shows up as a 403 in an agent transcript on whichever pull request leased
 the project (#1927: a role missing on all 30 projects for two weeks). The
 `fixture-state-scan` job runs the verifier on a clock instead. After the fleet
 scan, every hour, `scripts/eval_dashboard/pool_state.py` runs
-`verify_ci_pool_project.py --checks project_and_apis,iam,artifact_registry,gke_and_state,forge_pieces,gitops_default_branch,gemini_api_key,token_minter_kms,drift_audit_ingress --report`
+`verify_ci_pool_project.py --checks project_and_apis,iam,artifact_registry,gke_and_state,forge_pieces,gitops_default_branch,gemini_api_key,token_minter_kms,drift_audit_ingress,pool_install_reconcile --report`
 against every pool project, ten at a time, and publishes
 `gs://kube-agents-dashboards/evals/pool-state.json` beside `fixture-state.json`.
 The verifier is the one implementation; the scan runs it and reads its report.
+`pool_install_reconcile` reads the pool install reconciler's roles (`docs/ci-pool-projects.md` 6.4). It never fails a project, so it sets no condition: a missing or extra role is a warning on the project's entry. The marker check, `pool_install_marker`, is not in the scan: its identity cannot read an object in the state bucket.
 `drift_audit_ingress` reads the drift detector's input (the topic, the subscription, the Log Router sink, and the runners', the detector's and the sink writer's grants on them; `docs/ci-pool-projects.md` section 3). Its findings pass every leased run, so the advice does not blame them, but like any finding they still count toward rule 3e: the same finding on three or more projects in one scan, or on one project in two scans in a row, sets DEGRADED / POOL_DRIFT and files the tracking issue. A missing topic, subscription, runner publish grant or detector grant still reds a nightly drift case on that project, and the advice says so; the sink's findings red no case. `forge_pieces` reads the once-per-project pieces a self-managed forge VM needs (the private zone, the two reserved addresses and their records, the 443 allow rule and the deny rule on the tag, each held to its shape, the VM identity; `docs/ci-pool-projects.md` 5.8); its findings pass every leased run on the public lanes, so the bot's pool-drift advice does not blame them. `gemini_api_key` reads the eval nightlies' Gemini Developer API key, its secret and the runners' grants on it (`docs/ci-pool-projects.md` section 3); its findings red the runs that lease the project with provider `gemini` in their eval-model pair (`docs/ci-pool-projects.md` 5.10); a lane whose pair names `vertex_ai` does not read the key. `gitops_default_branch` is the one GitHub read: the project's private `*-infra` repository must default to `main` (a default left on an agent branch makes every rca write a no-op; the finding is `gitops/default-branch`, the repair the `gh api -X PATCH` that moves it back, run by an owner of gke-agentic because the field needs repository admin), read with the credential the job's `GITOPS_METADATA_READ_TOKEN` secret puts in `GH_TOKEN` and "not checked" with that reason while the secret is unset.
 
 The secret is a fine-grained personal access token: resource owner `gke-agentic`, repository access the pool's `*-infra` repositories picked one by one (a fine-grained token has no wildcard, so a new pool project's repository is added to the token's list before the project is registered, as `docs/ci-pool-projects.md` 5.4 does for the ledger App's installation), permission Repository -> Metadata: read-only and nothing else, expiry one year at most. Whoever creates it records their name and the expiry date here: held by _(unset)_, expires _(unset)_. Its expiry is silent by design: the check goes "not checked" on every project and the hourly digest reads "35 checks not read in full", with no alert and no issue, so the owner puts the renewal on a calendar. The durable form is the one 5.4 chose for the ledger read, a third App holding Metadata: read-only on the selected repositories, its PEM as the repository secret and `actions/create-github-app-token` in the step exporting `GH_TOKEN`; the verifier reads only `GH_TOKEN`, so that swap is a workflow-step and docs change.
@@ -1948,6 +1958,9 @@ the lease and exports no traces; the one case that reads those traces,
 `observability-trace-latency-brokered`, runs in the nightly and fails its report
 check on such a cluster, while a presubmit run still passes the lease;
 `iam/compute-sweeper/missing`, which fails only the Compute plant sweep;
+`iam/prow-runner/missing/network-planter-role` and
+`iam/nightly-runner/missing/network-planter-role`, which fail only a case whose
+stack plants a network, a subnetwork or a Cloud Router;
 `iam/platform-gsa/missing/calendar-mode-advice-role`, a project whose agent
 lacks the one permission only a nightly-only case exercises; and
 `iam/fleet-reconciler/missing/roles/iam.roleAdmin` and

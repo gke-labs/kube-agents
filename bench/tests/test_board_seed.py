@@ -176,11 +176,38 @@ def test_the_restated_pod_paths_match_the_modules_that_own_them() -> None:
 def test_a_seeded_cards_title_and_body_give_away_neither_the_count_nor_that_it_is_seeded(pod: Pod) -> None:
     board_seed.setup(pod.shell, board_seed.Fixture(TAG_A, 3), log=lambda _l: None)
     rows = pod.tagged(TAG_A)
-    assert sorted(r["title"] for r in rows) == ["Closed item 1", "Closed item 2", "Closed item 3"]
+    assert sorted(r["title"] for r in rows) == sorted(board_seed.CARD_TITLE.format(index=i) for i in (1, 2, 3))
     for row in rows:
         shown = f"{row['title']} {row['body']}".lower()
         assert " of " not in shown and "seed" not in shown and "bench" not in shown and TAG_A not in shown
 
+
+
+# Hermes' spill budget for one tool result, in characters (tools/budget_config),
+# and the fields kanban_list returns for each row (kanban_tools._task_summary_dict:
+# _TASK_SUMMARY_FIELDS, then parents, children and their counts), as the pinned
+# Hermes has them.
+SPILL_BUDGET_CHARS = 100_000
+LIST_PAGE_ROWS = 200
+TASK_SUMMARY_FIELDS = (
+    "id title assignee status priority tenant workspace_kind workspace_path project_id created_by "
+    "created_at started_at completed_at current_run_id model_override provider_override").split()
+
+
+def test_two_hundred_seeded_rows_list_past_the_spill_budget() -> None:
+    """A case about a spilled listing (the spill probes, #10170) asks for one
+    kanban_list page of done cards; seeded cards alone must take it past
+    the spill budget, so a pool board with few cards of its own still spills.
+    Each field is as short as a seeded row has it (no workspace path, no run)."""
+    def row(i: int) -> dict:
+        r = dict.fromkeys(TASK_SUMMARY_FIELDS)
+        r.update(id="t_0123abcd", title=board_seed.CARD_TITLE.format(index=i), status=board_seed.SEEDED_STATUS,
+                 priority=0, workspace_kind=board_seed.SCRATCH_WORKSPACE, created_by=board_seed.CARD_CREATOR,
+                 created_at=1797500000, completed_at=1797500000)
+        return {**r, "parents": [], "children": [], "parent_count": 0, "child_count": 0}
+
+    listed = json.dumps({"tasks": [row(i) for i in range(1, LIST_PAGE_ROWS + 1)]})
+    assert len(listed) > SPILL_BUDGET_CHARS, len(listed)
 
 # -- the seed ----------------------------------------------------------------------
 
