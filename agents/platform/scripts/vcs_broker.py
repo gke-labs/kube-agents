@@ -364,7 +364,7 @@ PROPOSAL_LISTING_UNAVAILABLE_STATUS = 503
 PROPOSAL_LISTING_NOT_KEPT_MESSAGE = "the listing of open proposals is not kept on this broker"
 PROPOSAL_LISTING_OFF_MESSAGE = (
     "the listing of open proposals is off on this install "
-    "({switch} is off, or unset on an install that does not limit its automatic incident pull requests), "
+    "({switch} is off, or unset on an install where neither the readings sweep nor the incident count runs), "
     "so no open proposals are listed and nothing is refreshed"
 )
 # The `detail` of the off refusal alone, and what it starts with. A broker
