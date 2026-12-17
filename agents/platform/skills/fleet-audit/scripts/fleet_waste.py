@@ -1093,6 +1093,88 @@ SERVICE_ATTACHMENT_PATH = "/serviceAttachments/"
 # `INTERNAL_MANAGED`, `INTERNAL_SELF_MANAGED`.
 INTERNAL_SCHEME_PREFIX = "INTERNAL"
 
+# Profile work: one child per cluster, the merge in the parent. On the
+# fleet-audit profile no task reads the whole fleet: each `cluster` child reads
+# its own cluster and prints one record (`--cluster-record`), and the parent,
+# which reaches no cluster, merges its children's records into the manifest the
+# full sweep would have written (`--merge-records`). fleet_drift.py's split is
+# the pattern; its comment says why a record is sealed with its own digest.
+CLUSTER_RECORD_KIND = "fleet-waste-cluster-record"
+CLUSTER_RECORD_VERSION = 1
+# The line a record is printed on starts with this, so a parent finds it in a
+# child's result whatever prose surrounds it; verbatim-results.json names it
+# too, so the worker returns the line as the collector printed it.
+CLUSTER_RECORD_PREFIX = "FLEET_WASTE_RECORD "
+# The longest record line a parent reads: the gateway cuts a child's result at
+# 64 KiB. A child whose line would be longer prints a record that says so.
+RECORD_MAX_CHARS = 64 * 1024
+RECORD_TOO_LARGE_ERROR = "record too large"
+# `<project>/<location>/<cluster>`, each segment a DNS-1123 label, as
+# fleet_drift.RECORD_TARGET holds it.
+_RECORD_LABEL = r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?"
+RECORD_TARGET = re.compile(rf"\A(?:[a-z0-9.-]+:)?{_RECORD_LABEL}/{_RECORD_LABEL}/{_RECORD_LABEL}\Z")
+# The keys a record holds, besides its digest.
+RECORD_KEYS = frozenset({
+    "kind", "version", "checks_revision", "target", "project", "error", "entry", "fleet_facts",
+    "idle_workload", "families", "releases", "zones", "project_reads",
+})
+# Where `collect_cluster(..., for_record=True)` hands `cluster_record` the
+# parts of a record that are not the manifest entry.
+RECORD_PART_KEY = "_record_part"
+# Left off each candidate a record carries: `impact` is `IMPACT[check]`, which
+# the merge writes back, so the 64 KiB a record has goes to the evidence.
+RECORD_CANDIDATE_DROPPED_KEYS = frozenset({"impact"})
+# A command a record carries once: several checks record one read (the object
+# dump behind five, the usage read behind three), and a later check's entry
+# names the earlier one under this key rather than repeating ~1 KB of command.
+RECORD_SAME_AS_KEY = "same_as"
+RECORD_ENTRY_KEYS = frozenset({
+    "name", "project", "location", "autopilot", "outcome", "error", "commands", "candidates",
+    "limitations", "checks_not_applicable", "checks_unevaluated",
+})
+RECORD_NOT_COLLECTED_ENTRY_KEYS = frozenset({"name", "project", "location", "autopilot", "outcome", "error"})
+COLLECTED_OUTCOME = "collected"
+GATE_FAILED_OUTCOME = "gate-failed"
+RECORD_OUTCOMES = frozenset({COLLECTED_OUTCOME, UNREACHABLE_OUTCOME, GATE_FAILED_OUTCOME})
+RECORD_FACT_KEYS = ("pv_handles", "service_names", "referenced_addresses")
+# One §3.13 controller a child judged idle, before the traffic clause.
+RECORD_PENDING_KEYS = frozenset({"namespace", "object", "severity", "selected", "head", "tail", "addresses", "reconciler"})
+RECORD_IDLE_KEYS = frozenset({"at", "pending"})
+RECORD_RELEASE_KEYS = frozenset({"namespace", "name", "application"})
+RECORD_RELEASE_PARTS = 3
+RECORD_PROJECT_READS_KEYS = frozenset({"location", "now", "error", "reads", "lb_traffic", "recommendations"})
+RECORD_READ_KEYS = frozenset({"argv", "rc", "stdout", "stderr", "duration_s", "output_sha256"})
+RECORD_TRAFFIC_KEYS = frozenset({"by_address", "run"})
+RECORD_TRAFFIC_FIGURES = ("ingress_packets", "egress_packets", "egress_bytes")
+RECORD_RECOMMENDATION_KEYS = frozenset({"recommender", "location", "status", "detail", "items"})
+# The recommenders a --project-reads child asks at its own location: what the
+# sweep asks a location for, the instance ones only at a zone, as it does.
+RECORD_LOCATION_RECOMMENDERS = (RECOMMENDER_GKE_DIAGNOSIS, RECOMMENDER_COMPUTE_DISK_IDLE, RECOMMENDER_COMPUTE_ADDRESS_IDLE)
+RECORD_ZONAL_RECOMMENDERS = (RECOMMENDER_COMPUTE_INSTANCE_IDLE, RECOMMENDER_COMPUTE_MACHINE_TYPE)
+RECORD_RECOMMENDER_STATUSES = frozenset({RECOMMENDER_STATUS_OK, RECOMMENDER_STATUS_DENIED, RECOMMENDER_STATUS_DISABLED, RECOMMENDER_STATUS_FAILED})
+# The project-scoped checks, owed by a `project/<id>` entry.
+PROJECT_CHECKS = ("idle-address", "orphan-lb", "registry-no-cleanup", "unattached-disk")
+NO_PROJECT_READS_REASON = (
+    "no cluster child of project {project} carried the project's reads (--project-reads), so its "
+    "disks, addresses, load balancers and registries were not read"
+)
+SEVERAL_PROJECT_READS_REASON = (
+    "{count} cluster children of project {project} carried the project's reads (--project-reads), "
+    "where exactly one must, so none was used"
+)
+# A read the merge's replay of the project half asks for and the
+# --project-reads child did not make: failed, never sent live.
+PROJECT_READ_MISSING = "not read by the cluster child that carried the project's reads"
+PROJECT_READ_MISSING_RC = 1
+# An `uncovered_recommendations` row for a query the merge could not answer:
+# the --project-reads child asks the recommender only at its own location.
+UNREAD_RECOMMENDATION_NAME = "not-read:{project}/{location}/{recommender}"
+UNREAD_RECOMMENDATION_TARGET = "not read: outside the location of the project's --project-reads child"
+UNREAD_RECOMMENDATION_DESCRIPTION = (
+    "Cloud Recommender was not asked here: on profile work the project's reads come from one cluster "
+    "child, whose credential reads the recommender at that cluster's location only."
+)
+
 
 def _is_system_namespace(ns: str) -> bool:
     return ns in SYSTEM_NAMESPACES or ns.startswith("gke-") or ns.startswith("config-management-")
@@ -4297,11 +4379,17 @@ def _idle_traffic_clause(
     """
     if lb_traffic is None or not fronting:
         return ""
-    entries = [
-        lb_traffic[address]
-        for address in _fronting_addresses(context, ns, fronting)
-        if address in lb_traffic
-    ]
+    return _traffic_clause_for_addresses(_fronting_addresses(context, ns, fronting), lb_traffic)
+
+
+def _traffic_clause_for_addresses(addresses: list[str], lb_traffic: dict | None) -> str:
+    """`_idle_traffic_clause` from the fronting Services' assigned addresses
+    alone: the one input the clause takes from the cluster. A cluster child
+    (`--cluster-record`) carries the addresses and the parent's merge writes
+    the clause with the project's traffic, so both paths write it here."""
+    if lb_traffic is None:
+        return ""
+    entries = [lb_traffic[address] for address in addresses if address in lb_traffic]
     if not entries:
         return ""
     measured = [entry for entry in entries if entry.get("ingress_packets") is not None]
@@ -4412,7 +4500,42 @@ def check_idle_workload(
     `_stands_down_instead_of_resizing` carries that argument and §3.1 skips
     exactly what this admits. Either way no controller produces both findings,
     so the report never asks a reader to both shrink and stand down one object.
+
+    Two halves, so a cluster child and the parent's merge write the same
+    finding: `idle_workload_pending` judges the controller from the cluster's
+    own reads, and `resolve_idle_workload` adds the one sentence that takes
+    the project's load-balancer traffic.
     """
+    return resolve_idle_workload(idle_workload_pending(context, usage_peaks, now=now), lb_traffic)
+
+
+# The keys of an `idle_workload_pending` hit that `resolve_idle_workload`
+# turns into its excerpt: the text before the traffic clause, the text after
+# it, and the addresses the clause is written from.
+IDLE_PENDING_HEAD_KEY = "_excerpt_head"
+IDLE_PENDING_TAIL_KEY = "_excerpt_tail"
+IDLE_PENDING_ADDRESSES_KEY = "_addresses"
+
+
+def resolve_idle_workload(pending: list[dict], lb_traffic: dict | None) -> list[dict]:
+    """`idle_workload_pending`'s hits with the traffic clause written into
+    each excerpt, in `check_idle_workload`'s shape."""
+    hits = []
+    for item in pending:
+        hit = {k: v for k, v in item.items() if k not in (IDLE_PENDING_HEAD_KEY, IDLE_PENDING_TAIL_KEY, IDLE_PENDING_ADDRESSES_KEY)}
+        hit["excerpt"] = (
+            item[IDLE_PENDING_HEAD_KEY]
+            + _traffic_clause_for_addresses(item[IDLE_PENDING_ADDRESSES_KEY], lb_traffic)
+            + item[IDLE_PENDING_TAIL_KEY]
+        )
+        hits.append(hit)
+    return hits
+
+
+def idle_workload_pending(context: dict, usage_peaks: dict, *, now: datetime) -> list[dict]:
+    """`check_idle_workload`'s hits before the traffic clause: everything the
+    cluster's own reads decide, with the excerpt split where the clause goes
+    and the fronting Services' assigned addresses beside it."""
     if not usage_peaks:
         return []
     live_owners = _live_pod_owners(context)
@@ -4540,8 +4663,11 @@ def check_idle_workload(
         # because it is the same rule's story: what it costs, then what it
         # carried, then what depends on it. Empty unless a rule was both found
         # and read -- see `_idle_traffic_clause` for why an unmeasured rule
-        # still gets a sentence and an unknown one does not.
-        excerpt += _idle_traffic_clause(context, entry["ns"], fronting, lb_traffic)
+        # still gets a sentence and an unknown one does not. Written by
+        # `resolve_idle_workload`, between the head and tail kept here.
+        head = excerpt
+        addresses = _fronting_addresses(context, entry["ns"], fronting) if fronting else []
+        excerpt = ""
         # Cost is not the only thing a Service says about an idle workload, and
         # the other thing it says is the one that takes a serving system down.
         # A `ClusterIP` Service costs nothing, so it never reaches the clause
@@ -4574,7 +4700,9 @@ def check_idle_workload(
             {
                 "namespace": entry["ns"],
                 "object": f"{kind}/{name}",
-                "excerpt": excerpt,
+                IDLE_PENDING_HEAD_KEY: head,
+                IDLE_PENDING_TAIL_KEY: excerpt,
+                IDLE_PENDING_ADDRESSES_KEY: addresses,
                 # Dropped by `_emit`'s fixed key set, read by the emit loop in
                 # `collect_cluster` -- the same handoff `_guaranteed` uses.
                 "_selected_by": selecting,
@@ -5194,10 +5322,43 @@ def _metrics_gap_phrase(result: Run, read: str) -> str:
     )
 
 
-def collect_cluster(cluster: dict, *, run: RunFn, session: SessionFn, now: datetime, declarations: dict | None = None, releases: dict[tuple, dict] | None = None, lb_traffic: tuple[dict, Run] | None = None) -> tuple[dict, dict]:
+def idle_workload_candidate(emitted: dict, hit: dict) -> dict:
+    """An `idle-workload` candidate from `_emit`'s, with the two fields
+    every one of them carries; the sweep and a merge of cluster records
+    both make it here."""
+    # Without this the retracted impact never reaches a reader.
+    # `adopt_arm_impact` adopts the collector's sentence only for
+    # candidates that mark it authoritative, and `carry_unchanged_findings`,
+    # which reuses last run's prose on byte-identical evidence, would reuse
+    # it -- which for a workload idle for a month is every run. The
+    # findings that stood down three Deployments would go on
+    # publishing "a workload nobody is calling" forever with the constant
+    # above corrected.
+    emitted["impact_authoritative"] = True
+    # Every stand-down is held out of the automatic sweep, under the
+    # more specific of two reasons. A Service-backed one removes the
+    # endpoints behind a name something may still be calling, and this
+    # check has no way to know whether anything is; any other one still
+    # takes the workload to zero on an idle reading
+    # (`IDLE_STANDDOWN_TRIAGE`). `/remediate` still opens either, which
+    # is the point -- the judgement the collector cannot supply is a
+    # reader's to supply by name.
+    if hit.get("_selected_by"):
+        emitted["needs_triage"] = IDLE_SERVICE_TRIAGE
+    else:
+        emitted["needs_triage"] = IDLE_STANDDOWN_TRIAGE
+    return emitted
+
+
+def collect_cluster(cluster: dict, *, run: RunFn, session: SessionFn, now: datetime, declarations: dict | None = None, releases: dict[tuple, dict] | None = None, lb_traffic: tuple[dict, Run] | None = None, for_record: bool = False) -> tuple[dict, dict]:
     """Returns `(manifest_entry, fleet_facts)` — the second only populated
     when the object dump succeeded; `collect_fleet` unions it across every
-    cluster before running the project-scoped checks that need it."""
+    cluster before running the project-scoped checks that need it.
+
+    `for_record` is a cluster child's read (`--cluster-record`): §3.13's
+    candidates are left to the parent's merge, which writes them with the
+    project's load-balancer traffic, and a collected entry carries what the
+    merge needs under `RECORD_PART_KEY` (`cluster_record` takes it off)."""
     name, project, location = cluster["name"], cluster["project"], cluster["location"]
     target = target_name(project, location, name)
     # A cluster property `enumerate_clusters` already resolved, so it rides on
@@ -5230,16 +5391,24 @@ def collect_cluster(cluster: dict, *, run: RunFn, session: SessionFn, now: datet
     context["declarations_read"] = bool(declarations)
     fleet_facts = _fleet_facts(context)
     release_index = _releases_by_object(parsed, releases, name)
+    # For a record: the candidates `_emit` annotates no further (a family's),
+    # so the merge's `--workspace` annotation skips them as `_emit` does.
+    family_candidates: set[int] = set()
 
     def emit(slug: str, hit: dict) -> dict:
         """`_emit` with this cluster's three indexes bound. Every candidate
         below goes through it, so a check added later is annotated by default
         rather than by remembering to ask. Defined after the dump because two
         of those indexes are built from it."""
-        return _emit(
+        candidate = _emit(
             slug, hit, cluster=name, declarations=declarations,
             reconcilers=context["reconcilers"], releases=release_index,
         )
+        if hit.get("_family"):
+            family_candidates.add(id(candidate))
+        return candidate
+
+    idle_deferred: dict | None = None
 
     limitations: list[str] = []
     not_applicable: list[dict] = []
@@ -5428,34 +5597,19 @@ def collect_cluster(cluster: dict, *, run: RunFn, session: SessionFn, now: datet
         # holds the usage read, `adopt_collector_evidence` publishes it as the
         # command behind every finding here, and overwriting it would leave
         # each sizing claim citing a load-balancer query.
-        if lb_traffic is not None:
+        if lb_traffic is not None and not for_record:
             commands["idle-workload-traffic"] = _record(lb_traffic[1].argv[0], lb_traffic[1])
-        for hit in check_idle_workload(
-            context, usage_peaks, now=now, lb_traffic=lb_traffic[0] if lb_traffic else None
-        ):
-            emitted = emit("idle-workload", hit)
-            # Without this the retracted impact never reaches a reader.
-            # `adopt_arm_impact` adopts the collector's sentence only for
-            # candidates that mark it authoritative, and `carry_unchanged_findings`,
-            # which reuses last run's prose on byte-identical evidence, would reuse
-            # it -- which for a workload idle for a month is every run. The
-            # findings that stood down three Deployments would go on
-            # publishing "a workload nobody is calling" forever with the constant
-            # above corrected.
-            emitted["impact_authoritative"] = True
-            # Every stand-down is held out of the automatic sweep, under the
-            # more specific of two reasons. A Service-backed one removes the
-            # endpoints behind a name something may still be calling, and this
-            # check has no way to know whether anything is; any other one still
-            # takes the workload to zero on an idle reading
-            # (`IDLE_STANDDOWN_TRIAGE`). `/remediate` still opens either, which
-            # is the point -- the judgement the collector cannot supply is a
-            # reader's to supply by name.
-            if hit.get("_selected_by"):
-                emitted["needs_triage"] = IDLE_SERVICE_TRIAGE
-            else:
-                emitted["needs_triage"] = IDLE_STANDDOWN_TRIAGE
-            candidates.append(emitted)
+        pending = idle_workload_pending(context, usage_peaks, now=now)
+        if for_record:
+            # The merge writes these where they would have stood, with the
+            # project's traffic: the inputs, never the finding.
+            idle_deferred = {
+                "at": len(candidates),
+                "pending": [_pending_for_record(item, context["reconcilers"]) for item in pending],
+            }
+            pending = []
+        for hit in resolve_idle_workload(pending, lb_traffic[0] if lb_traffic else None):
+            candidates.append(idle_workload_candidate(emit("idle-workload", hit), hit))
     elif metrics_ok:
         missing, present = missing_dimension
         usage_gap = (
@@ -5586,6 +5740,15 @@ def collect_cluster(cluster: dict, *, run: RunFn, session: SessionFn, now: datet
         entry["checks_not_applicable"] = not_applicable
     if unevaluated:
         entry["checks_unevaluated"] = [{"check": slug, "reason": reason} for slug, reason in sorted(unevaluated.items())]
+    if for_record:
+        marked = {(c["namespace"], c["object"]) for c in candidates}
+        if idle_deferred:
+            marked |= {(item["namespace"], item["object"]) for item in idle_deferred["pending"]}
+        entry[RECORD_PART_KEY] = {
+            "idle_workload": idle_deferred,
+            "families": [i for i, c in enumerate(candidates) if id(c) in family_candidates],
+            "releases": _release_markers(parsed, marked),
+        }
     return entry, fleet_facts
 
 
@@ -6808,6 +6971,50 @@ def _candidate_matches_recommendation(
     return False
 
 
+def _read_recommendations(
+    project: str, location: str, recommender: str, *, run: RunFn, timeout: int | None = None
+) -> tuple[list[dict], str, str]:
+    """One `recommendations list` read: its active cost recommendations, a
+    `RECOMMENDER_STATUS_*` and why. What `_fetch_project_recommendations`
+    caches per query, and what a cluster child's project reads carry."""
+    argv = _recommender_argv(project, location, recommender)
+    result = run(argv) if timeout is None else run(argv, timeout=timeout)
+    if result.rc != 0:
+        stderr = result.stderr.strip()
+        if any(marker in stderr for marker in API_DISABLED_MARKERS):
+            return ([], RECOMMENDER_STATUS_DISABLED, stderr[:DETAIL_EXCERPT_CHARS])
+        elif RECOMMENDER_PERMISSION_DENIED_RE.search(stderr):
+            return ([], RECOMMENDER_STATUS_DENIED, stderr[:DETAIL_EXCERPT_CHARS])
+        else:
+            why = f"`{shlex.join(argv)}` exited {result.rc} ({stderr[:DETAIL_EXCERPT_CHARS] or 'no stderr'})"
+            return ([], RECOMMENDER_STATUS_FAILED, why)
+    elif not result.stdout.strip():
+        return ([], RECOMMENDER_STATUS_OK, "")
+    else:
+        try:
+            parsed = json.loads(result.stdout)
+        except ValueError as exc:
+            return (
+                [],
+                RECOMMENDER_STATUS_FAILED,
+                f"`{shlex.join(argv)}` returned unreadable JSON ({exc})",
+            )
+        else:
+            if not isinstance(parsed, list):
+                return (
+                    [],
+                    RECOMMENDER_STATUS_FAILED,
+                    f"`{shlex.join(argv)}` {NOT_AN_OBJECT_LIST}",
+                )
+            else:
+                active = [
+                    item
+                    for item in parsed
+                    if _is_active_cost_recommendation(item, recommender)
+                ]
+                return (active, RECOMMENDER_STATUS_OK, "")
+
+
 def _fetch_project_recommendations(
     project: str,
     queries: list[tuple[str, str]],
@@ -6840,42 +7047,7 @@ def _fetch_project_recommendations(
                         first_error = RECOMMENDER_BUDGET_PARTIAL_DETAIL
                     break
                 timeout = min(DEFAULT_TIMEOUT_S, remaining)
-            argv = _recommender_argv(project, location, recommender)
-            result = run(argv) if timeout is None else run(argv, timeout=timeout)
-            if result.rc != 0:
-                stderr = result.stderr.strip()
-                if any(marker in stderr for marker in API_DISABLED_MARKERS):
-                    cache[key] = ([], RECOMMENDER_STATUS_DISABLED, stderr[:DETAIL_EXCERPT_CHARS])
-                elif RECOMMENDER_PERMISSION_DENIED_RE.search(stderr):
-                    cache[key] = ([], RECOMMENDER_STATUS_DENIED, stderr[:DETAIL_EXCERPT_CHARS])
-                else:
-                    why = f"`{shlex.join(argv)}` exited {result.rc} ({stderr[:DETAIL_EXCERPT_CHARS] or 'no stderr'})"
-                    cache[key] = ([], RECOMMENDER_STATUS_FAILED, why)
-            elif not result.stdout.strip():
-                cache[key] = ([], RECOMMENDER_STATUS_OK, "")
-            else:
-                try:
-                    parsed = json.loads(result.stdout)
-                except ValueError as exc:
-                    cache[key] = (
-                        [],
-                        RECOMMENDER_STATUS_FAILED,
-                        f"`{shlex.join(argv)}` returned unreadable JSON ({exc})",
-                    )
-                else:
-                    if not isinstance(parsed, list):
-                        cache[key] = (
-                            [],
-                            RECOMMENDER_STATUS_FAILED,
-                            f"`{shlex.join(argv)}` {NOT_AN_OBJECT_LIST}",
-                        )
-                    else:
-                        active = [
-                            item
-                            for item in parsed
-                            if _is_active_cost_recommendation(item, recommender)
-                        ]
-                        cache[key] = (active, RECOMMENDER_STATUS_OK, "")
+            cache[key] = _read_recommendations(project, location, recommender, run=run, timeout=timeout)
         items, status, detail = cache[key]
         if status == RECOMMENDER_STATUS_DISABLED:
             if not any_ok:
@@ -6913,7 +7085,13 @@ def _enrich_project_with_recommender(
     cache: dict[tuple[str, str, str], tuple[list[dict], str, str]],
     deadline: float | None = None,
     cluster_zones: dict[str, list[str]] | None = None,
+    covered: set[tuple[str, str]] | None = None,
+    skipped: list[tuple[str, str, str]] | None = None,
 ) -> dict[str, dict]:
+    """`covered`, when given, is the `(recommender, location)` queries that
+    may be answered (a merge's, from the cluster records); every other query
+    the candidates call for is left out and named in `skipped` as
+    `(project, recommender, location)`."""
     all_entries = list(c_entries) + ([p_entry] if p_entry is not None else [])
     queries: list[tuple[str, str]] = []
     seen_queries: set[tuple[str, str]] = set()
@@ -6959,6 +7137,10 @@ def _enrich_project_with_recommender(
             elif check == RECOMMENDER_ADDRESS_CHECK:
                 add_query(RECOMMENDER_COMPUTE_ADDRESS_IDLE, loc)
 
+    if covered is not None:
+        if skipped is not None:
+            skipped.extend((project, recommender, location) for recommender, location in queries if (recommender, location) not in covered)
+        queries = [pair for pair in queries if pair in covered]
     if not queries:
         return {}
 
@@ -7044,8 +7226,14 @@ def enrich_manifest_with_recommender(
     max_workers: int | None = None,
     deadline: float | None = None,
     cluster_zones: dict[str, list[str]] | None = None,
+    covered_by_project: dict[str, set[tuple[str, str]]] | None = None,
+    skipped: list[tuple[str, str, str]] | None = None,
 ) -> list[dict]:
     """Attach Cloud Recommender corroboration to matching cost candidates and return uncovered recommendations.
+
+    `covered_by_project` and `skipped` are a merge's (`merge_records`): only
+    the queries each project's records answered are asked, from `cache`, and
+    the rest are named in `skipped`.
 
     Projects where `recommender.*.list` is denied, fails, raises unexpectedly,
     or has the Recommender API disabled receive a `notes` entry on their
@@ -7089,6 +7277,8 @@ def enrich_manifest_with_recommender(
                             cache=shared_cache,
                             deadline=deadline,
                             cluster_zones=cluster_zones,
+                            covered=None if covered_by_project is None else covered_by_project.get(project, set()),
+                            skipped=skipped,
                         )
                     )
                 except Exception as exc:  # noqa: BLE001 -- optional enrichment must not abort the fleet manifest
@@ -7125,6 +7315,18 @@ def enrich_manifest_with_recommender(
             for cand in entry.get("candidates") or []:
                 if isinstance(cand, dict):
                     cand.pop(ROLLUP_ADDRESS_MEMBERS_KEY, None)
+
+
+def _listed_zones(cluster: dict) -> list[str]:
+    """The zones a listed cluster and its node pools name, for the instance
+    recommenders a regional cluster's idle pool is matched against."""
+    raw_locs: list[object] = []
+    if isinstance(cluster.get("locations"), list):
+        raw_locs.extend(cluster["locations"])
+    for pool in cluster.get(LISTED_NODE_POOLS_KEY) or []:
+        if isinstance(pool, dict) and isinstance(pool.get("locations"), list):
+            raw_locs.extend(pool["locations"])
+    return sorted({str(z).strip() for z in raw_locs if isinstance(z, str) and RECOMMENDER_ZONE_RE.match(z.strip())})
 
 
 def collect_fleet(project: str | None = None, *, run: RunFn = default_run, session: SessionFn = None, max_workers: int | None = None, now: datetime | None = None, workspace: Path | None = None, project_budget_s: float = PROJECT_READ_DEADLINE_S) -> dict:
@@ -7380,15 +7582,7 @@ def collect_fleet(project: str | None = None, *, run: RunFn = default_run, sessi
     for cluster, (entry, _) in zip(clusters, results):
         if entry.get("outcome") != "collected":
             continue
-        raw_locs: list[object] = []
-        if isinstance(cluster.get("locations"), list):
-            raw_locs.extend(cluster["locations"])
-        for pool in cluster.get(LISTED_NODE_POOLS_KEY) or []:
-            if isinstance(pool, dict) and isinstance(pool.get("locations"), list):
-                raw_locs.extend(pool["locations"])
-        zones = sorted(
-            {str(z).strip() for z in raw_locs if isinstance(z, str) and RECOMMENDER_ZONE_RE.match(z.strip())}
-        )
+        zones = _listed_zones(cluster)
         if zones:
             cluster_zones[str(entry.get("name") or "")] = zones
 
@@ -7414,6 +7608,797 @@ def collect_fleet(project: str | None = None, *, run: RunFn = default_run, sessi
     return manifest
 
 
+# --------------------------------------------------------------------------- #
+# Profile work: a cluster child's record and the parent's merge
+# --------------------------------------------------------------------------- #
+#
+# A child (`--cluster-record`) reads its own cluster with `collect_cluster`
+# and prints one sealed record: the manifest entry the sweep would hold for
+# it, its `_fleet_facts`, and §3.13's inputs. Exactly one child per project
+# also carries the project half's raw reads (`--project-reads`). The parent
+# (`--merge-records`) reads nothing: it runs the project half on those reads
+# and the union of the children's facts, writes §3.13 with the project's
+# traffic for every cluster, and prints the sweep's manifest shape, so
+# `audit_report.py precheck` and `finish --manifest-file` read it unchanged.
+
+
+def _canonical(value: object) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+
+
+def record_digest(body: dict) -> str:
+    """sha256 of a record's canonical JSON, its digest left out."""
+    return hashlib.sha256(_canonical({k: v for k, v in body.items() if k != "digest"}).encode()).hexdigest()
+
+
+def seal_record(body: dict) -> str:
+    """The record's line: the prefix, then its canonical JSON with its digest."""
+    sealed = dict(body)
+    sealed["digest"] = record_digest(body)
+    return CLUSTER_RECORD_PREFIX + _canonical(sealed)
+
+
+def record_lines(text: str) -> list[str]:
+    """Each record's JSON in a child's result, found by its prefix."""
+    out = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith(CLUSTER_RECORD_PREFIX):
+            out.append(stripped[len(CLUSTER_RECORD_PREFIX):])
+    return out
+
+
+def _empty_record(project: str, target: str) -> dict:
+    return {
+        "kind": CLUSTER_RECORD_KIND,
+        "version": CLUSTER_RECORD_VERSION,
+        "checks_revision": CHECKS_REVISION,
+        "target": target,
+        "project": project,
+        "error": None,
+        "entry": None,
+        "fleet_facts": {key: [] for key in RECORD_FACT_KEYS},
+        "idle_workload": None,
+        "families": [],
+        "releases": [],
+        "zones": [],
+        "project_reads": None,
+    }
+
+
+def _pending_for_record(item: dict, reconcilers: dict[tuple[str, str], str]) -> dict:
+    """One `idle_workload_pending` hit as a record carries it."""
+    return {
+        "namespace": item["namespace"],
+        "object": item["object"],
+        "severity": item["severity"],
+        "selected": bool(item.get("_selected_by")),
+        "head": item[IDLE_PENDING_HEAD_KEY],
+        "tail": item[IDLE_PENDING_TAIL_KEY],
+        "addresses": list(item[IDLE_PENDING_ADDRESSES_KEY]),
+        "reconciler": reconcilers.get((item["namespace"], item["object"])),
+    }
+
+
+def _release_markers(dump: dict, marked: set[tuple[str, str]]) -> list[list]:
+    """`[namespace, "Kind/name", release_of(...)]` for each candidate object
+    the dump marks as a chart release's: what the merge needs to name the
+    release's declaration when it is given `--workspace`."""
+    found: dict[tuple[str, str], dict] = {}
+    for item in dump.get("items", []) or []:
+        meta = item.get("metadata") or {}
+        key = (meta.get("namespace", "") or "", f"{item.get('kind', '')}/{meta.get('name', '')}")
+        if key not in marked:
+            continue
+        release = release_of(meta)
+        if release:
+            found[key] = release
+    return [[ns, obj, release] for (ns, obj), release in sorted(found.items())]
+
+
+def _record_entry(entry: dict) -> dict:
+    """The manifest entry as a record carries it: RECORD_CANDIDATE_DROPPED_KEYS
+    left off each candidate, and each repeated command named once
+    (RECORD_SAME_AS_KEY). `_restored_commands` undoes the second."""
+    out = dict(entry)
+    if isinstance(out.get("candidates"), list):
+        out["candidates"] = [{k: v for k, v in c.items() if k not in RECORD_CANDIDATE_DROPPED_KEYS} for c in out["candidates"]]
+    if isinstance(out.get("commands"), list):
+        first: dict[str, str] = {}
+        commands = []
+        for command in out["commands"]:
+            key = _canonical({k: v for k, v in command.items() if k != "check"})
+            if key in first:
+                commands.append({"check": command["check"], RECORD_SAME_AS_KEY: first[key]})
+            else:
+                first[key] = command["check"]
+                commands.append(command)
+        out["commands"] = commands
+    return out
+
+
+def _restored_commands(commands: list[dict]) -> list[dict]:
+    """A record's commands with each one named by RECORD_SAME_AS_KEY written out."""
+    by_check: dict[str, dict] = {}
+    out = []
+    for command in commands:
+        if RECORD_SAME_AS_KEY in command:
+            command = {"check": command["check"], **{k: v for k, v in by_check[command[RECORD_SAME_AS_KEY]].items() if k != "check"}}
+        else:
+            by_check[command["check"]] = command
+        out.append(command)
+    return out
+
+
+def _restored_candidate(candidate: dict) -> dict:
+    """A record's candidate with its `impact` back where `_emit` puts it."""
+    out = {}
+    for key, value in candidate.items():
+        out[key] = value
+        if key == "excerpt":
+            out["impact"] = IMPACT[candidate["check"]]
+    return out
+
+
+def _read_for_record(argv: list[str], result: Run) -> dict:
+    """One read as a record carries it, under the argv it was asked with.
+    JSON output is re-encoded compactly (gcloud indents it), with the digest
+    of the output as printed, which is what the sweep's `commands` record."""
+    stdout = result.stdout
+    if stdout.strip():
+        try:
+            stdout = json.dumps(json.loads(stdout), separators=(",", ":"))
+        except ValueError:
+            stdout = result.stdout
+    return {
+        "argv": list(argv),
+        "rc": result.rc,
+        "stdout": stdout,
+        "stderr": result.stderr,
+        "duration_s": round(result.duration_s, 2),
+        "output_sha256": output_digest(result.stdout),
+    }
+
+
+def _run_from_record(read: dict) -> Run:
+    return Run(list(read["argv"]), read["rc"], read["stdout"], read["stderr"], float(read["duration_s"]))
+
+
+def _command_from_read(read: dict) -> dict:
+    """`_record`'s shape for a read a record carries, with its printed output's digest."""
+    return {
+        "command": read["argv"][0],
+        "rc": read["rc"],
+        "duration_s": round(float(read["duration_s"]), 2),
+        "output_sha256": read["output_sha256"],
+    }
+
+
+def _record_recommenders(location: str) -> tuple[str, ...]:
+    if RECOMMENDER_ZONE_RE.match(location):
+        return RECORD_LOCATION_RECOMMENDERS + RECORD_ZONAL_RECOMMENDERS
+    return RECORD_LOCATION_RECOMMENDERS
+
+
+def read_project_half(project: str, location: str, *, known_clusters: set[str], run: RunFn, session: SessionFn, now: datetime) -> dict:
+    """The project half's raw reads, for the one child per project that
+    carries them: every read `collect_project_compute` makes (recorded by
+    running it against empty facts, as `_prefetch_compute` does), the
+    forwarding rules' traffic for §3.13, and the recommender at this child's
+    own location. Under a cluster target these are the task's own-project
+    reads; a recommender query for another location is not this child's to
+    make, and the merge names those queries as not read."""
+    recorded: dict[tuple[str, ...], Run] = {}
+
+    def recording(argv: list[str], **kwargs) -> Run:
+        result = run(argv, **kwargs)
+        recorded[tuple(argv)] = result
+        return result
+
+    error = None
+    traffic = None
+    try:
+        rules = run_and_gate(forwarding_rules_argv(project), run=recording)
+        collect_project_compute(project, False, empty_fleet_facts(), run=recording, now=now, known_clusters=known_clusters, forwarding_rules=rules, announce=False)
+        if object_list(rules[0]) is not None:
+            traffic = fetch_lb_traffic(project, rules[0], session=session, now=now)
+    except Exception as exc:  # noqa: BLE001 -- see crashed_project_error
+        error = crashed_project_error(project, exc)
+    recommendations = []
+    for recommender in _record_recommenders(location):
+        try:
+            items, status, detail = _read_recommendations(project, location, recommender, run=run)
+        except Exception as exc:  # noqa: BLE001 -- optional enrichment, as enrich_manifest_with_recommender holds it
+            items, status, detail = [], RECOMMENDER_STATUS_FAILED, f"{type(exc).__name__}: {exc}"[:DETAIL_EXCERPT_CHARS]
+        recommendations.append({"recommender": recommender, "location": location, "status": status, "detail": detail, "items": items})
+    return {
+        "location": location,
+        "now": now.isoformat(),
+        "error": error,
+        "reads": [_read_for_record(list(argv), result) for argv, result in sorted(recorded.items())],
+        "lb_traffic": None if traffic is None else {"by_address": traffic[0], "run": _read_for_record(traffic[1].argv, traffic[1])},
+        "recommendations": recommendations,
+    }
+
+
+def cluster_record(
+    project: str,
+    location: str,
+    cluster: str,
+    *,
+    run: RunFn = default_run,
+    session: SessionFn = None,
+    now: datetime | None = None,
+    project_reads: bool = False,
+) -> dict:
+    """One cluster's record, for the parent's merge (unsealed: `seal_record`).
+
+    A `cluster` child's broker holds `clusters list` to the child's own
+    cluster; the record keeps only the named one either way. A cluster the
+    listing returns as not running is recorded as the sweep records it."""
+    now = now or datetime.now(timezone.utc)
+    run = _describing_once(run)
+    target = target_name(project, location, cluster)
+    body = _empty_record(project, target)
+    listing_error: str | None = None
+    running: list[dict] = []
+    not_running: list[dict] = []
+    try:
+        running, not_running = enumerate_clusters(project, run=run)
+    except IncompleteEnumeration as exc:
+        # A zone that did not answer is another cluster's loss, not this one's.
+        running, not_running, listing_error = exc.running, exc.not_running, str(exc)
+    except RuntimeError as exc:
+        listing_error = str(exc)
+    mine = [c for c in running if c.get("name") == cluster and (c.get("location") or "") == location]
+    stopped = [e for e in not_running if e.get("name") == target]
+    if mine:
+        try:
+            entry, facts = collect_cluster(mine[0], run=run, session=session, now=now, for_record=True)
+        except Exception as exc:  # noqa: BLE001 -- see crashed_entry
+            entry, facts = crashed_entry(mine[0], exc), empty_fleet_facts()
+        part = entry.pop(RECORD_PART_KEY, None) or {}
+        body["entry"] = _record_entry(entry)
+        body["fleet_facts"] = {key: sorted(facts[key]) for key in RECORD_FACT_KEYS}
+        body["idle_workload"] = part.get("idle_workload")
+        body["families"] = part.get("families", [])
+        body["releases"] = part.get("releases", [])
+        if entry.get("outcome") == COLLECTED_OUTCOME:
+            body["zones"] = _listed_zones(mine[0])
+    elif stopped:
+        body["entry"] = stopped[0]
+    else:
+        body["error"] = (listing_error or f"`clusters list --project {project}` did not return {location}/{cluster}")[:ERROR_EXCERPT_CHARS]
+    if project_reads:
+        body["project_reads"] = read_project_half(project, location, known_clusters={cluster}, run=run, session=session, now=now)
+    return body
+
+
+def _strs(value: object) -> bool:
+    return isinstance(value, list) and all(isinstance(s, str) for s in value)
+
+
+def _dicts(value: object) -> bool:
+    return isinstance(value, list) and all(isinstance(d, dict) for d in value)
+
+
+def _is_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_number(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def parse_record(text: str) -> tuple[dict | None, str, str]:
+    """A record line's body, the target it claims, and why it was refused.
+
+    The body is None when the record is refused; the claimed target is "" when
+    even that can't be read. Nothing in a refused record is merged."""
+    if len(text) > RECORD_MAX_CHARS:
+        return None, "", "the record is longer than a child's result can carry"
+    try:
+        body = json.loads(text)
+    except (ValueError, RecursionError):
+        return None, "", "the record is not JSON"
+    if not isinstance(body, dict):
+        return None, "", "the record is not a JSON object"
+    target = body.get("target")
+    claimed = target if isinstance(target, str) and RECORD_TARGET.match(target) else ""
+    if body.get("kind") != CLUSTER_RECORD_KIND or body.get("version") != CLUSTER_RECORD_VERSION:
+        return None, claimed, "the record is not a version-1 fleet-waste cluster record"
+    if set(body) != RECORD_KEYS | {"digest"}:
+        return None, claimed, "the record's keys are not a cluster record's"
+    if body.get("digest") != record_digest(body):
+        return None, claimed, "the record failed its digest check (changed or cut short on the way)"
+    if body["checks_revision"] != CHECKS_REVISION:
+        return None, claimed, f"the record was collected by collector revision {str(body['checks_revision'])[:REVISION_DIGEST_CHARS]}, not this one"
+    problem = _record_shape_problem(body, claimed)
+    if problem:
+        return None, claimed, problem
+    return body, claimed, ""
+
+
+def _entry_problem(entry: object, claimed: str, project: str, location: str) -> str:
+    if not isinstance(entry, dict):
+        return "the record's entry is not an object"
+    if set(entry) - RECORD_ENTRY_KEYS:
+        return "the record's entry carries fields an entry doesn't"
+    if (entry.get("name"), entry.get("project"), entry.get("location")) != (claimed, project, location):
+        return "the record's entry is not its target"
+    if "autopilot" in entry and not isinstance(entry["autopilot"], bool):
+        return "the record's entry has an autopilot that is not true or false"
+    outcome = entry.get("outcome")
+    if outcome not in RECORD_OUTCOMES:
+        return "the record's entry has an outcome the collector doesn't give"
+    if outcome != COLLECTED_OUTCOME:
+        if set(entry) - RECORD_NOT_COLLECTED_ENTRY_KEYS or not isinstance(entry.get("error"), str):
+            return "the record's uncollected entry is not the shape the collector gives one"
+        return ""
+    candidates, commands = entry.get("candidates"), entry.get("commands")
+    if not _dicts(candidates) or not _dicts(commands):
+        return "the record's entry has candidates or commands that are not lists of objects"
+    for c in candidates:
+        if c.get("check") not in IMPACT or set(c) & RECORD_CANDIDATE_DROPPED_KEYS:
+            return "the record's entry has a candidate for no check of this audit"
+        if not all(isinstance(c.get(k), str) for k in ("namespace", "object", "severity", "excerpt")):
+            return "the record's entry has a candidate whose fields are not text"
+    written: set[str] = set()
+    for cmd in commands:
+        if RECORD_SAME_AS_KEY in cmd:
+            if set(cmd) != {"check", RECORD_SAME_AS_KEY} or not isinstance(cmd["check"], str) or cmd[RECORD_SAME_AS_KEY] not in written:
+                return "the record's entry names a command it does not hold"
+            continue
+        if not (isinstance(cmd.get("check"), str) and isinstance(cmd.get("command"), str) and _is_int(cmd.get("rc"))):
+            return "the record's entry has a command that is not the collector's shape"
+        written.add(cmd["check"])
+    if "limitations" in entry and not isinstance(entry["limitations"], str):
+        return "the record's entry has limitations that are not text"
+    for key in ("checks_not_applicable", "checks_unevaluated"):
+        if key in entry and not (_dicts(entry[key]) and all(isinstance(d.get("check"), str) and isinstance(d.get("reason"), str) for d in entry[key])):
+            return f"the record's entry has a {key} that is not a list of checks with reasons"
+    return ""
+
+
+def _idle_problem(idle: object, candidates: int) -> str:
+    if idle is None:
+        return ""
+    if not isinstance(idle, dict) or set(idle) != RECORD_IDLE_KEYS:
+        return "the record's idle-workload inputs are not the collector's shape"
+    if not _is_int(idle["at"]) or not 0 <= idle["at"] <= candidates or not _dicts(idle["pending"]):
+        return "the record's idle-workload inputs are not the collector's shape"
+    for item in idle["pending"]:
+        if set(item) != RECORD_PENDING_KEYS:
+            return "the record's idle-workload input carries fields an input doesn't"
+        if not all(isinstance(item[k], str) for k in ("namespace", "object", "severity", "head", "tail")):
+            return "the record's idle-workload input has fields that are not text"
+        if not isinstance(item["selected"], bool) or not _strs(item["addresses"]):
+            return "the record's idle-workload input has a value of the wrong type"
+        if item["reconciler"] is not None and not isinstance(item["reconciler"], str):
+            return "the record's idle-workload input has a reconciler that is not text"
+    return ""
+
+
+def _read_problem(read: object) -> str:
+    if not isinstance(read, dict) or set(read) != RECORD_READ_KEYS:
+        return "a read in the record's project reads is not the collector's shape"
+    if not (_strs(read["argv"]) and read["argv"] and _is_int(read["rc"]) and isinstance(read["stdout"], str)
+            and isinstance(read["stderr"], str) and _is_number(read["duration_s"]) and isinstance(read["output_sha256"], str)):
+        return "a read in the record's project reads has a value of the wrong type"
+    return ""
+
+
+def _project_reads_problem(reads: object, location: str) -> str:
+    if reads is None:
+        return ""
+    if not isinstance(reads, dict) or set(reads) != RECORD_PROJECT_READS_KEYS:
+        return "the record's project reads are not the collector's shape"
+    if reads["location"] != location:
+        return "the record's project reads were made at another location than its cluster's"
+    try:
+        stamp = datetime.fromisoformat(reads["now"]) if isinstance(reads["now"], str) else None
+    except ValueError:
+        stamp = None
+    if stamp is None or stamp.tzinfo is None:
+        return "the record's project reads carry no time they were made"
+    if reads["error"] is not None and not isinstance(reads["error"], str):
+        return "the record's project reads error is not text"
+    if not isinstance(reads["reads"], list):
+        return "the record's project reads are not a list"
+    for read in reads["reads"]:
+        if problem := _read_problem(read):
+            return problem
+    if len({tuple(r["argv"]) for r in reads["reads"]}) != len(reads["reads"]):
+        return "the record's project reads hold one command twice"
+    traffic = reads["lb_traffic"]
+    if traffic is not None:
+        if not isinstance(traffic, dict) or set(traffic) != RECORD_TRAFFIC_KEYS or not isinstance(traffic["by_address"], dict):
+            return "the record's load-balancer traffic is not the collector's shape"
+        for address, figures in traffic["by_address"].items():
+            if not isinstance(figures, dict) or set(figures) != {"rule", *RECORD_TRAFFIC_FIGURES} or not isinstance(figures["rule"], str):
+                return "the record's load-balancer traffic is not the collector's shape"
+            if not all(figures[k] is None or _is_number(figures[k]) for k in RECORD_TRAFFIC_FIGURES):
+                return "the record's load-balancer traffic has a figure that is not a number"
+        if problem := _read_problem(traffic["run"]):
+            return problem
+    recommendations = reads["recommendations"]
+    if not _dicts(recommendations):
+        return "the record's recommender reads are not a list"
+    for rec in recommendations:
+        if set(rec) != RECORD_RECOMMENDATION_KEYS or rec["recommender"] not in _record_recommenders(location):
+            return "the record's recommender read is not one the collector makes"
+        if rec["location"] != location:
+            return "the record's recommender read was made at another location than its cluster's"
+        if rec["status"] not in RECORD_RECOMMENDER_STATUSES or not isinstance(rec["detail"], str) or not _dicts(rec["items"]):
+            return "the record's recommender read has a value of the wrong type"
+    return ""
+
+
+def _record_shape_problem(body: dict, claimed: str) -> str:
+    """Why a record whose digest holds can't be merged, or "".
+
+    A digest proves only that the record arrived as some writer sealed it;
+    these hold what a record may say about its cluster."""
+    if not claimed:
+        return "the record names no cluster"
+    project, location, _name = claimed.split(QUALIFIED_TARGET_SEPARATOR)
+    if body["project"] != project:
+        return "the record's project is not its target's"
+    if body["error"] is not None and not isinstance(body["error"], str):
+        return "the record's error is not text"
+    entry = body["entry"]
+    if entry is None:
+        if not body["error"]:
+            return "the record holds no cluster and says no reason"
+    elif problem := _entry_problem(entry, claimed, project, location):
+        return problem
+    facts = body["fleet_facts"]
+    if not isinstance(facts, dict) or set(facts) != set(RECORD_FACT_KEYS) or not all(_strs(facts[k]) for k in RECORD_FACT_KEYS):
+        return "the record's fleet facts are not three lists of names"
+    collected = isinstance(entry, dict) and entry.get("outcome") == COLLECTED_OUTCOME
+    if not collected and (any(facts.values()) or body["idle_workload"] is not None or body["families"] or body["releases"] or body["zones"]):
+        return "the record carries cluster facts for a cluster it did not collect"
+    candidates = len(entry["candidates"]) if collected else 0
+    if problem := _idle_problem(body["idle_workload"], candidates):
+        return problem
+    families = body["families"]
+    if not (isinstance(families, list) and all(_is_int(i) and 0 <= i < candidates for i in families) and len(set(families)) == len(families)):
+        return "the record's family candidates are not candidates it holds"
+    releases = body["releases"]
+    if not isinstance(releases, list):
+        return "the record's release markers are not a list"
+    for marker in releases:
+        if not (isinstance(marker, list) and len(marker) == RECORD_RELEASE_PARTS and isinstance(marker[0], str) and isinstance(marker[1], str)
+                and isinstance(marker[2], dict) and set(marker[2]) == RECORD_RELEASE_KEYS and all(isinstance(v, str) for v in marker[2].values())):
+            return "the record's release markers are not the collector's shape"
+    if not _strs(body["zones"]):
+        return "the record's zones are not a list of names"
+    return _project_reads_problem(body["project_reads"], location)
+
+
+def _gate_failed_cluster(target: str, error: str) -> dict:
+    project, location, _ = target.split(QUALIFIED_TARGET_SEPARATOR)
+    return {"name": target, "project": project, "location": location, "outcome": GATE_FAILED_OUTCOME, "error": error[:ERROR_EXCERPT_CHARS]}
+
+
+def _gate_failed_project(project: str, error: str) -> dict:
+    return {"name": f"{PROJECT_TARGET_PREFIX}{project}", "project": project, "location": "global", "outcome": GATE_FAILED_OUTCOME, "error": error[:ERROR_EXCERPT_CHARS]}
+
+
+def _target_sort_key(target: str) -> tuple[str, ...]:
+    return tuple(target.split(QUALIFIED_TARGET_SEPARATOR))
+
+
+def _merged_cluster_entry(body: dict, traffic: dict | None, declarations: dict, releases: dict) -> dict:
+    """The manifest entry the sweep would hold for a record's cluster: its
+    candidates' `impact` back, `--workspace`'s annotations where the sweep
+    would add them, and §3.13 written with the project's traffic."""
+    entry = json.loads(_canonical(body["entry"]))
+    if entry["outcome"] != COLLECTED_OUTCOME:
+        return entry
+    entry["commands"] = _restored_commands(entry["commands"])
+    cluster = body["target"].rsplit(QUALIFIED_TARGET_SEPARATOR, 1)[-1]
+    families = set(body["families"])
+    release_index: dict[tuple[str, str], dict] = {}
+    if releases:
+        for ns, obj, marker in body["releases"]:
+            found = release_declaration_for(releases, cluster, marker)
+            if found:
+                release_index[(ns, obj)] = found
+    candidates = []
+    for index, raw in enumerate(entry["candidates"]):
+        candidate = _restored_candidate(raw)
+        # `_emit`'s annotations, which the child (no workspace) could not add;
+        # a family's candidate takes none, as there.
+        if index not in families:
+            found = declaration_for(declarations, cluster, candidate["namespace"], candidate["object"]) if declarations else None
+            if found:
+                candidate["declaration"] = found
+            elif (candidate["namespace"], candidate["object"]) in release_index:
+                candidate["release_declaration"] = release_index[(candidate["namespace"], candidate["object"])]
+        candidates.append(candidate)
+    idle = body["idle_workload"]
+    if idle is not None:
+        pending = [
+            {
+                "namespace": item["namespace"],
+                "object": item["object"],
+                "_selected_by": item["selected"],
+                "severity": item["severity"],
+                IDLE_PENDING_HEAD_KEY: item["head"],
+                IDLE_PENDING_TAIL_KEY: item["tail"],
+                IDLE_PENDING_ADDRESSES_KEY: item["addresses"],
+            }
+            for item in idle["pending"]
+        ]
+        reconcilers = {(item["namespace"], item["object"]): item["reconciler"] for item in idle["pending"] if item["reconciler"]}
+        made = [
+            idle_workload_candidate(
+                _emit("idle-workload", hit, cluster=cluster, declarations=declarations, reconcilers=reconcilers, releases=release_index),
+                hit,
+            )
+            for hit in resolve_idle_workload(pending, traffic["by_address"] if traffic else None)
+        ]
+        candidates[idle["at"]:idle["at"]] = made
+        if traffic is not None:
+            # Where the sweep records it: right after the usage read it sits beside.
+            at = next((i + 1 for i, cmd in enumerate(entry["commands"]) if cmd["check"] == "idle-workload"), len(entry["commands"]))
+            entry["commands"].insert(at, {"check": "idle-workload-traffic", **_command_from_read(traffic["run"])})
+    entry["candidates"] = candidates
+    return entry
+
+
+def _merged_project_entry(
+    project: str,
+    reads: dict,
+    *,
+    all_reachable: bool,
+    facts: dict,
+    known_pairs: set[tuple[str, str | None]],
+    collected: set[tuple[str, str | None]],
+    excluded: list[tuple[str, str]],
+) -> dict | None:
+    """`collect_project_compute` over the --project-reads child's reads, the
+    replay `collect_fleet` runs over its prefetched ones, reading nothing live."""
+    if reads["error"]:
+        return _gate_failed_project(project, reads["error"])
+    recorded = {tuple(read["argv"]): _run_from_record(read) for read in reads["reads"]}
+
+    def replay(argv: list[str], **kwargs) -> Run:
+        return recorded.get(tuple(argv)) or Run(list(argv), PROJECT_READ_MISSING_RC, "", PROJECT_READ_MISSING, 0.0)
+
+    entry = collect_project_compute(
+        project, all_reachable, facts, run=replay, now=datetime.fromisoformat(reads["now"]),
+        known_clusters={name for name, _ in known_pairs}, unread_clusters=_unread_names(known_pairs, collected),
+        clusters_read=len(known_pairs & collected), unread_labels=_unread_labels(known_pairs, collected),
+        excluded=sorted(name for name, _ in excluded), only_excluded_unread=_only_excluded_unread(known_pairs, collected, excluded),
+    )
+    if entry and entry.get("outcome") == COLLECTED_OUTCOME:
+        # The digest of each read's output as gcloud printed it, as the sweep records it.
+        printed = {shlex.join(read["argv"]): read["output_sha256"] for read in reads["reads"]}
+        for command in entry["commands"]:
+            command["output_sha256"] = printed.get(command["command"], command["output_sha256"])
+    return entry
+
+
+def _no_project_reads_entry(project: str, reason: str) -> dict:
+    """A project no child read the project half of: its four checks are
+    unevaluated, never silently clean."""
+    return {
+        "name": f"{PROJECT_TARGET_PREFIX}{project}",
+        "project": project,
+        "location": "global",
+        "outcome": COLLECTED_OUTCOME,
+        "commands": [],
+        "candidates": [],
+        "limitations": f"{', '.join(PROJECT_CHECKS)} were not evaluated for this project: {reason}.",
+        "checks_unevaluated": [{"check": slug, "reason": reason} for slug in PROJECT_CHECKS],
+    }
+
+
+def _merge_reads_nothing(argv: list[str], **kwargs) -> Run:
+    raise RuntimeError(f"the merge reads nothing, and was asked to run {shlex.join(argv)}")
+
+
+def merge_records(
+    results: list[tuple[str, str]],
+    *,
+    declarations: dict | None = None,
+    releases: dict | None = None,
+    excluded_clusters: frozenset[tuple[str, str, str]] = frozenset(),
+) -> dict:
+    """The manifest a parent writes from its children's records.
+
+    `results` pairs each cluster the parent delegated with that child's result
+    text. It reads nothing itself. A child's result counts only when it holds
+    exactly one record, readable and naming the cluster the child was
+    delegated; anything else (no record, a refused or cut one, a record for
+    another cluster, two records, one over the size a result carries) makes
+    that cluster a `gate-failed` row and touches no other cluster -- except
+    that, as in the sweep, a cluster not collected withholds its project's
+    `orphan-lb` and `idle-address` and skips the disks it could own.
+
+    `declarations` and `releases` are the `--workspace` indexes the sweep
+    annotates candidates from; `excluded_clusters` is `--scope-exclude-clusters`,
+    whose clusters count as unread in their project, as the sweep counts them.
+    The clusters are ordered by project, location and name, and nothing in the
+    digested part names when the merge ran, so two merges of the same records
+    digest the same in any order."""
+    declarations = declarations or {}
+    releases = releases or {}
+    started_at = time.strftime(MONITORING_TIME_FORMAT, time.gmtime())
+    good: dict[str, dict] = {}
+    refused: dict[str, str] = {}
+    seen: set[str] = set()
+    for target, text in results:
+        if target in seen:
+            refused[target] = "the parent holds two results for this cluster"
+            continue
+        seen.add(target)
+        lines = record_lines(text)
+        if not lines:
+            refused[target] = "the child's result carried no record"
+            continue
+        if len(lines) > 1:
+            refused[target] = f"the child's result carried {len(lines)} records, not one"
+            continue
+        try:
+            body, claimed, reason = parse_record(lines[0])
+        except RecursionError:
+            body, claimed, reason = None, "", "the record nests deeper than the merge reads"
+        if body is None:
+            refused[target] = reason
+        elif claimed != target:
+            refused[target] = "the child's record names another cluster than the one it was delegated"
+        else:
+            good[target] = body
+    for target in refused:
+        good.pop(target, None)
+
+    targets_by_project: dict[str, list[str]] = {}
+    for target in seen:
+        targets_by_project.setdefault(target.split(QUALIFIED_TARGET_SEPARATOR)[0], []).append(target)
+
+    cluster_entries: list[dict] = []
+    project_entries: list[dict] = []
+    covered_by_project: dict[str, set[tuple[str, str]]] = {}
+    cache: dict[tuple[str, str, str], tuple[list[dict], str, str]] = {}
+    cluster_zones: dict[str, list[str]] = {}
+    for project in sorted(targets_by_project):
+        targets = sorted(targets_by_project[project], key=_target_sort_key)
+        readers = [good[t] for t in targets if t in good and good[t]["project_reads"] is not None]
+        reads = readers[0]["project_reads"] if len(readers) == 1 else None
+        traffic = reads["lb_traffic"] if reads else None
+        rows: list[dict] = []
+        facts = empty_fleet_facts()
+        for target in targets:
+            body = good.get(target)
+            if body is None:
+                rows.append(_gate_failed_cluster(target, refused[target]))
+                continue
+            if body["entry"] is None:
+                rows.append(_gate_failed_cluster(target, body["error"]))
+                continue
+            try:
+                row = _merged_cluster_entry(body, traffic, declarations, releases)
+            except Exception as exc:  # noqa: BLE001 -- a child's values, not this code's state
+                row = _gate_failed_cluster(target, f"the merge could not read the record's cluster ({type(exc).__name__})")
+            rows.append(row)
+            if row.get("outcome") == COLLECTED_OUTCOME:
+                for key in RECORD_FACT_KEYS:
+                    facts[key] |= set(body["fleet_facts"][key])
+                if body["zones"]:
+                    cluster_zones[target] = list(body["zones"])
+        cluster_entries.extend(rows)
+
+        excluded = sorted((name, location) for p, location, name in excluded_clusters if p == project)
+        known_pairs = {(t.split(QUALIFIED_TARGET_SEPARATOR)[2], t.split(QUALIFIED_TARGET_SEPARATOR)[1]) for t in targets} | set(excluded)
+        collected = {
+            (row["name"].split(QUALIFIED_TARGET_SEPARATOR)[2], row["location"]) for row in rows if row.get("outcome") == COLLECTED_OUTCOME
+        }
+        # §3.6's gate: every cluster of the project collected, none excluded.
+        all_reachable = not excluded and all(row.get("outcome") == COLLECTED_OUTCOME for row in rows)
+        if reads is None:
+            reason = (
+                SEVERAL_PROJECT_READS_REASON.format(count=len(readers), project=project)
+                if readers else NO_PROJECT_READS_REASON.format(project=project)
+            )
+            project_entries.append(_no_project_reads_entry(project, reason))
+            covered_by_project[project] = set()
+            continue
+        try:
+            entry = _merged_project_entry(
+                project, reads, all_reachable=all_reachable, facts=facts,
+                known_pairs=known_pairs, collected=collected, excluded=excluded,
+            )
+        except Exception as exc:  # noqa: BLE001 -- see crashed_project_error
+            entry = _gate_failed_project(project, crashed_project_error(project, exc))
+        if entry:
+            project_entries.append(entry)
+        covered_by_project[project] = set()
+        for rec in reads["recommendations"]:
+            cache[(project, rec["location"], rec["recommender"])] = (rec["items"], rec["status"], rec["detail"])
+            covered_by_project[project].add((rec["recommender"], rec["location"]))
+
+    skipped: list[tuple[str, str, str]] = []
+    uncovered = enrich_manifest_with_recommender(
+        cluster_entries,
+        project_entries,
+        run=_merge_reads_nothing,
+        cache=cache,
+        cluster_zones=cluster_zones,
+        covered_by_project=covered_by_project,
+        skipped=skipped,
+    )
+    for project, recommender, location in sorted(set(skipped)):
+        uncovered.append({
+            "name": UNREAD_RECOMMENDATION_NAME.format(project=project, location=location, recommender=recommender),
+            "recommender": recommender,
+            "project": project,
+            "location": location,
+            "target": UNREAD_RECOMMENDATION_TARGET,
+            "description": UNREAD_RECOMMENDATION_DESCRIPTION,
+        })
+    uncovered.sort(key=lambda item: item["name"])
+
+    manifest: dict = {
+        "version": MANIFEST_VERSION,
+        "checks_revision": CHECKS_REVISION,
+        "audit": AUDIT_NAME,
+        "started_at": started_at,
+        "finished_at": time.strftime(MONITORING_TIME_FORMAT, time.gmtime()),
+    }
+    if not good:
+        manifest["error"] = (
+            f"no cluster could be read: {len(refused)} child record(s) were refused or missing"
+            if refused else "no child record to merge"
+        )
+    manifest["clusters"] = cluster_entries + project_entries
+    if uncovered:
+        manifest[RECOMMENDER_UNCOVERED_KEY] = uncovered
+    return manifest
+
+
+def _print_cluster_record(args: argparse.Namespace) -> int:
+    """`--cluster-record`: one cluster's record, printed by the process that
+    read it, so no file a model writes stands between the read and the line."""
+    from collect import usable_kubeconfig_dir  # noqa: PLC0415 -- the one rule for the shared directory, in collect.py
+
+    shared_note = usable_kubeconfig_dir(KUBECONFIG_DIR)
+    if shared_note:
+        log(f"{KUBECONFIG_DIR}: {shared_note}")
+    session = None
+    try:
+        session = default_monitoring_session()
+    except Exception as exc:  # noqa: BLE001 -- as collect_fleet: a per-cluster limitation, not fatal
+        log(f"Cloud Monitoring credentials unavailable, overrequest will be skipped: {exc}")
+    # default_run read here, not bound at definition, so a test's patch holds.
+    body = cluster_record(args.project, args.location, args.cluster, run=default_run, session=session, project_reads=args.project_reads)
+    line = seal_record(body)
+    if len(line) > RECORD_MAX_CHARS:
+        log(
+            f"WARNING: {body['target']}: the record is {len(line)} characters, over the {RECORD_MAX_CHARS} a "
+            f"child's result carries; printing one that says so, which the merge reports as this cluster's gap"
+        )
+        body = _empty_record(args.project, body["target"])
+        body["error"] = RECORD_TOO_LARGE_ERROR
+        line = seal_record(body)
+    print(line)
+    if body["error"]:
+        log(f"WARNING: {body['error']}")
+        return 1
+    return 0
+
+
+def _with_workspace(workspace: Path | None, work: Callable[[Path | None], dict]) -> dict:
+    """`work` over the workspace the run was given: a clone as it is, or in
+    content mode the tree `collect.py`'s mirror indexes."""
+    if workspace is None or (workspace / GIT_DIR_NAME).exists():
+        return work(workspace)
+    with indexed_workspace(workspace) as indexed:
+        return work(indexed)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--project", help="single project to audit (on an install with a declared scope, one the fleet_scope tool lists, passed with its collector_args); omit to sweep --scope-projects when given, else run §1's project discovery")
@@ -7429,8 +8414,35 @@ def main(argv: list[str] | None = None) -> int:
             "omit and no candidate is annotated"
         ),
     )
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--cluster-record", action="store_true", help="profile work: read the one cluster --project, --location and --cluster name and print its record for the parent's merge, instead of a manifest")
+    mode.add_argument("--merge-records", nargs="+", metavar="PROJECT/LOCATION/CLUSTER=FILE", help="profile work: read nothing; merge the children's results, each a cluster the parent delegated and the file holding that child's result, and print the manifest")
+    parser.add_argument("--location", help="with --cluster-record: the cluster's location")
+    parser.add_argument("--cluster", help="with --cluster-record: the cluster's name")
+    parser.add_argument("--project-reads", action="store_true", help="with --cluster-record, on exactly one child per project: also read the project's disks, addresses, load balancers, registries and their traffic, and the recommender at the cluster's location")
     args = parser.parse_args(argv)
+    if args.cluster_record and not (args.project and args.location and args.cluster):
+        parser.error("--cluster-record needs --project, --location and --cluster")
+    if (args.location or args.cluster or args.project_reads) and not args.cluster_record:
+        parser.error("--location, --cluster and --project-reads go with --cluster-record")
+    if args.cluster_record and args.workspace:
+        parser.error("--workspace goes with the sweep or --merge-records: the merge annotates the children's candidates")
+    if args.merge_records and args.project:
+        parser.error("--merge-records reads no project: its records name their clusters")
     declared_scope.set(args.scope_projects, args.scope_unread, args.scope_exclude_clusters)
+    if args.cluster_record:
+        return _print_cluster_record(args)
+    results = []
+    for pair in args.merge_records or []:
+        target, sep, path = pair.partition("=")
+        if not sep or not path or not RECORD_TARGET.match(target):
+            parser.error(f"--merge-records takes PROJECT/LOCATION/CLUSTER=FILE, not {pair!r}")
+        try:
+            text = Path(path).read_text(errors="replace")
+        except OSError as exc:
+            log(f"WARNING: {path}: {exc}")
+            text = ""
+        results.append((target, text))
     workspace = Path(args.workspace) if args.workspace else None
     if workspace is not None and not workspace.is_dir():
         # Loud, and not fatal. A typo here would otherwise annotate nothing and
@@ -7442,15 +8454,25 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         workspace = None
-    if workspace is None or (workspace / GIT_DIR_NAME).exists():
-        manifest = collect_fleet(args.project, workspace=workspace)
+    if args.merge_records:
+        manifest = _with_workspace(
+            workspace,
+            lambda ws: merge_records(
+                results,
+                declarations=workload_declarations(ws) if ws else {},
+                releases=release_declarations(ws) if ws else {},
+                excluded_clusters=declared_scope.excluded_clusters,
+            ),
+        )
     else:
         # Possibly content mode: no clone, so `collect.py`'s mirror decides
         # which tree to index.
-        with indexed_workspace(workspace) as indexed:
-            manifest = collect_fleet(args.project, workspace=indexed)
+        manifest = _with_workspace(workspace, lambda ws: collect_fleet(args.project, workspace=ws))
     print(json.dumps(manifest, indent=2))
-    return 1 if manifest.get("error") else 0
+    if manifest.get("error"):
+        log(f"WARNING: {manifest['error']}")
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
