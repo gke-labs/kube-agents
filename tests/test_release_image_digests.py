@@ -180,6 +180,10 @@ class ReleaseImageDigestsTest(unittest.TestCase):
         proc = self._tag(RELEASE_STAMP_IMAGE_DIGESTS="true")
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("stale tag", proc.stderr)
+        # The next version on this same candidate is refused too (the eligibility
+        # check's collision scenario), so the advice is a new commit on the line.
+        self.assertIn("from a new commit on its line", proc.stderr)
+        self.assertNotIn("Release the next version instead", proc.stderr)
         self.assertEqual(stale, self.git("rev-parse", f"{MOCK_TARGET_RELEASE_TAG}^{{commit}}").stdout.strip())
 
     def test_a_resumed_release_refuses_a_tag_on_the_candidate_without_digests(self):
@@ -187,6 +191,38 @@ class ReleaseImageDigestsTest(unittest.TestCase):
         proc = self._tag(RELEASE_STAMP_IMAGE_DIGESTS="true")
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("stale tag", proc.stderr)
+
+    def test_a_stamp_whose_commit_fails_tags_nothing_and_leaves_nothing_behind(self):
+        """A failed release commit fails the tag run instead of tagging the unstamped
+        candidate, and the digest file the stamp wrote, new to that commit's tree,
+        is removed with the rest, so the next run isn't refused for a dirty tree."""
+        hook = pathlib.Path(self.repo_dir) / ".git" / "hooks" / "pre-commit"
+        hook.parent.mkdir(parents=True, exist_ok=True)
+        hook.write_text("#!/bin/sh\nexit 1\n")
+        hook.chmod(hook.stat().st_mode | stat.S_IEXEC)
+        branch = self.git("symbolic-ref", "--short", "HEAD").stdout.strip()
+        proc = self._tag(RELEASE_STAMP_IMAGE_DIGESTS="true")
+        self.assertNotEqual(proc.returncode, 0, proc.stdout)
+        self.assertNotIn(MOCK_TARGET_RELEASE_TAG, self.git("tag", "--list").stdout.split())
+        self.assertFalse((pathlib.Path(self.repo_dir) / _DIGESTS_FILE).exists(), "the stamp's digest file was left behind")
+        self.assertEqual("", self.git("status", "--porcelain").stdout)
+        self.assertEqual(branch, self.git("symbolic-ref", "--short", "HEAD").stdout.strip())
+        hook.unlink()
+        proc = self._tag(RELEASE_STAMP_IMAGE_DIGESTS="true")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_reusing_a_valid_tag_reads_the_given_repo_not_the_working_directory(self):
+        """create_stamped_release_commit checks an existing tag in repo_dir, as it
+        does everything else, wherever it is called from."""
+        self.assertEqual(self._tag(RELEASE_STAMP_IMAGE_DIGESTS="true").returncode, 0)
+        elsewhere = tempfile.TemporaryDirectory()
+        self.addCleanup(elsewhere.cleanup)
+        script = (f'source "{_COMMON_SH}"; '
+                  f'create_stamped_release_commit "{MOCK_TARGET_RELEASE_TAG}" "{self.head}" "{self.repo_dir}"')
+        proc = subprocess.run(["bash", "-c", script], capture_output=True, text=True, cwd=elsewhere.name,
+                              env=self._env(RELEASE_STAMP_IMAGE_DIGESTS="true"))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("Reusing existing release commit", proc.stderr)
 
     def _line_commit_after_release(self):
         """Releases MOCK_TARGET_RELEASE_TAG with digests, then adds one commit to

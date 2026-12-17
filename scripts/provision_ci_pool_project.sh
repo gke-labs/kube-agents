@@ -165,6 +165,13 @@ readonly PROW_READ_REPOSITORIES=(kube-agents kube-agents-candidates)
 # postsubmit and a daily on main). The IAM step before 1.3 grants it what re-applying
 # bench/tf/fleet needs on the project; step 2 grants it the state bucket.
 FLEET_RECONCILER_SA="serviceAccount:seeded-fleet-reconciler@kube-agents-prow.iam.gserviceaccount.com"
+# The identity the pool install reconcile is to run as
+# (hack/pool_install_reconcile.py). The service account exists; its grants on
+# the registered projects, the Kubernetes service account on the Prow build
+# cluster and the jobs in oss-test-infra do not yet. The IAM step grants it its
+# listed roles on the project; step 2 grants it the install's prefix of the
+# state bucket.
+POOL_INSTALL_RECONCILER_SA="serviceAccount:pool-install-reconciler@kube-agents-prow.iam.gserviceaccount.com"
 PEM_FILE=""
 SKIP_FLEET="false"
 SKIP_HOST_CLUSTER="false"
@@ -694,6 +701,22 @@ for role in \
     --quiet >/dev/null
 done
 
+# The reason for each role is beside POOL_INSTALL_RECONCILER_ROLES in
+# scripts/verify_ci_pool_project.py, whose tests keep the two lists equal.
+echo "Granting the pool install reconciler access to ${PROJECT_ID}..."
+for role in \
+  roles/cloudkms.viewer \
+  roles/container.clusterViewer \
+  roles/iam.securityReviewer \
+  roles/logging.configWriter \
+  roles/pubsub.admin \
+  roles/serviceusage.serviceUsageAdmin; do
+  gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
+    --member="${POOL_INSTALL_RECONCILER_SA}" \
+    --role="${role}" \
+    --quiet >/dev/null
+done
+
 # A custom role, not roles/compute.networkAdmin: that role holds almost a
 # thousand permissions, and the sweep needs only COMPUTE_SWEEP_PERMISSIONS.
 # `update` on a re-run keeps the role's permissions equal to the list above. On a project already registered,
@@ -965,6 +988,18 @@ gcloud storage buckets add-iam-policy-binding "gs://${STATE_BUCKET}" \
   --role=roles/storage.objectAdmin \
   --condition="expression=resource.name.startsWith(\"projects/_/buckets/${STATE_BUCKET}/objects/seeded-fleet/\"),title=seeded-fleet-state,description=the seeded fleet state prefix only" \
   --quiet >/dev/null
+# The pool install reconciler, the same two grants on the install's prefix:
+# its state and the reconcile's marker are under full-install/.
+gcloud storage buckets add-iam-policy-binding "gs://${STATE_BUCKET}" \
+  --member="${POOL_INSTALL_RECONCILER_SA}" \
+  --role=roles/storage.legacyBucketReader \
+  --condition=None \
+  --quiet >/dev/null
+gcloud storage buckets add-iam-policy-binding "gs://${STATE_BUCKET}" \
+  --member="${POOL_INSTALL_RECONCILER_SA}" \
+  --role=roles/storage.objectAdmin \
+  --condition="expression=resource.name.startsWith(\"projects/_/buckets/${STATE_BUCKET}/objects/full-install/\"),title=full-install-state,description=the install state prefix only" \
+  --quiet >/dev/null
 
 if [ "${SKIP_HOST_CLUSTER}" != "true" ]; then
   echo -e "\n==> [Step 2.1] Provisioning Host GKE Cluster (${HOST_CLUSTER_NAME}) with remote state..."
@@ -1052,46 +1087,15 @@ if [ "${SKIP_HOST_CLUSTER}" != "true" ]; then
     # verify_ci_pool_project.py expects the role, so a project provisioned
     # before this line reports it missing with the section 3 hand repair.
     #
-    # enable_stockout_investigator provisions the stockout alert ingress: the
-    # gke-stockout-alerts-topic topic, the gke-stockout-alerts-sub pull
-    # subscription, the gke-stockout-alerts-sink Log Router sink with publisher
-    # on the topic for the project's Logging service agent, and subscriber and
-    # viewer on that subscription for kubeagents-platform-gsa. It is on here
-    # because the eval installs have no other path to it, for the reason the
-    # drift ingress above gives. A case sends its test alert as a test-stockout
-    # log entry, which the sink exports to the topic: the runners hold
-    # roles/logging.logWriter on the project already, so a case needs no new
-    # grant and the runners get none on the topic. Unlike enable_drift_pubsub,
-    # this line is the consumer's switch too: the apply below also turns the
-    # Pub/Sub platform plugin and the stockout investigator on in its Helm
-    # release, and each lease's deploy sets those values again.
-    #
-    # stockout_pubsub_sink_test_log_only is the pool's departure from what an
-    # install provisions here. The sink of an install also exports the real
-    # cluster-autoscaler events of the install's cluster; on a pool project
-    # such an event would start an investigation beside the cases of a lease,
-    # and the subscription keeps its messages between leases. With the switch
-    # the sink reads the test-stockout log alone. Both lines go in together:
-    # with the first line alone the sink exports the real autoscaler events
-    # until a second apply narrows it, and that apply changes a sink that
-    # exists. The
-    # lines turn the ingress on for a project this script onboards; they repair
-    # no project already registered, because section 8 of
-    # docs/ci-pool-projects.md forbids re-running this script on one.
-    # verify_ci_pool_project.py's stockout_ingress check, in the hourly
-    # pool-state scan, is what reports a project with a missing piece.
-    cat > "${TFVARS}" <<EOF
-project_id          = "${PROJECT_ID}"
-cluster_name        = "${HOST_CLUSTER_NAME}"
-location            = "${REGION}"
-api_server_key      = "$(openssl rand -hex 16)"
-model_provider      = "vertex_ai"
-enable_drift_pubsub = true
-drift_pubsub_topic_publishers = ["${PROW_RUNNER_SA}", "${NIGHTLY_RUNNER_SA}"]
-enable_calendar_mode_advice = true
-enable_stockout_investigator = true
-stockout_pubsub_sink_test_log_only = true
-EOF
+    # The values come from scripts/pool_install_inputs.py, which
+    # hack/pool_install_reconcile.py plans a registered project with too, so
+    # the two cannot differ; a new pool input is added there. api_server_key
+    # is this run's own.
+    python3 "${REPO_ROOT}/scripts/pool_install_inputs.py" \
+      --project-id "${PROJECT_ID}" \
+      --cluster-name "${HOST_CLUSTER_NAME}" \
+      --location "${REGION}" > "${TFVARS}"
+    printf 'api_server_key = "%s"\n' "$(openssl rand -hex 16)" >> "${TFVARS}"
 
     KUBE_AGENTS_STATE_BUCKET="${STATE_BUCKET}" \
     KUBE_AGENTS_STATE_PREFIX="full-install/${HOST_CLUSTER_NAME}" \
