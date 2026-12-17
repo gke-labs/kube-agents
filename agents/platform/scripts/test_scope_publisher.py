@@ -1449,6 +1449,22 @@ class ConsoleFieldsTest(unittest.TestCase):
         document = self._build(FakeBroker(assets={FOLDER_A: ["team-a"]}), _scope(folders=["111111111111"]), previous)
         self.assertNotIn("retiring", document)
 
+    def test_removing_the_scope_block_retires_nothing(self):
+        # As in the reconcile: with no block, nothing is known to have left.
+        previous = self._previous(["team-a", "team-b"],
+                                  retiring=[{"id": "team-old", "via": [FOLDER_A], "absentSince": PREVIOUS_TIME}])
+        document = self._build(FakeBroker(), {"present": False}, previous)
+        self.assertEqual(document["retiring"], [{"id": "team-old", "via": [FOLDER_A], "absentSince": PREVIOUS_TIME}])
+
+    def test_a_member_left_unnamed_makes_the_run_unclean(self):
+        # Every source answered, but a Metrics Scope number could not be named: the run did not
+        # place every member, so a project missing from the rows is not known to have left.
+        previous = self._previous(["team-a", "team-gone"])
+        broker = FakeBroker(assets={FOLDER_A: ["team-a"]}, scopes={"scope-project": ["111"]},
+                            fail={"111": "ERROR: PERMISSION_DENIED"})
+        document = self._build(broker, _scope(folders=["111111111111"], metricsScopes=["scope-project"]), previous)
+        self.assertNotIn("retiring", document)
+
     def test_an_over_cap_member_has_not_left(self):
         # Over the cap it gets no row, but the declaration still resolves it: not retiring.
         previous = self._previous(["team-a", "team-b", "team-c"])

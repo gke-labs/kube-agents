@@ -414,7 +414,7 @@ the management project and the explicit projects the reconcile keeps (not exclud
 cap): the publisher lists those after every member probe, for the map alone, and they still get
 no row. A probe that fails keeps the previous entry, `at` included, and never writes an empty list
 for a project it could not read. The `projects` rows don't change with it. The map counts toward the 900 KiB budget, but it is
-dropped first: a document whose rows fit is published without it rather than as `too-large`, marked `clustersOmitted` with
+dropped before any row (after the display-only `retiring` list, below): a document whose rows fit is published without it rather than as `too-large`, marked `clustersOmitted` with
 the number of projects whose listings went (#9649). The operator reads only whether the map is present and that mark, for its
 `ScopeClustersListed` condition (`False`/`TooLarge` on a drop); the gateway logs the drop too. Since #9662 the publisher also writes the map
 to its own ConfigMap, `<agent>-scope-clusters`, as gzip JSON under one `binaryData` key, before the document. The document
@@ -426,11 +426,17 @@ For the web console's scope page on the gateway path (#10228), the document also
 optional keys, which every other reader ignores. `containers` lists each folder, organization,
 Shared VPC host and selector the declaration names, with this run's outcome and member count, in
 the reconcile's own shape. `boundary` says whether a scope block is declared; an `error` document
-carries none. `retiring` lists the projects that left the resolved set since the previous run:
-their id, the sources that last placed them, and `absentSince`. A project starts retiring on the
-first clean run (every source answered) that no longer resolves it, whatever its outcome would
-have been (a member over the cap has not left), and goes on the next clean run, as the
-reconcile prunes it then. A run with a failed source starts nothing retiring and drops nothing.
+carries none, and neither does a `too-large` one (nor `containers`). `retiring` lists the member
+projects that lost their row because the declaration no longer resolves them: their id, the
+sources that last placed them, and `absentSince`. Only a member with a row can retire; an
+explicit or management project, or a carried member, never had one. A project starts retiring on
+the first clean run that no longer resolves it, whatever its outcome would have been (a member
+over the cap has not left), and goes on the next clean run. A clean run has a scope block
+declared, every source answered and every member placed; any other run starts nothing retiring
+and drops nothing, so removing the whole block retires nothing, as in the reconcile. `absentSince`
+is the first clean run that found the project gone, which can be later than when it left, and
+there is no hold for a lagging folder index, so a project moving between declared folders can
+show as retiring for a run.
 A retiring project is never a row. Readers admit on `projects` rows alone, and a row with a state
 would read as admissible to every reader that predates the state, so an id is in one list or the
 other, never both. `retiring` is display only: when the document would pass its budget it goes
