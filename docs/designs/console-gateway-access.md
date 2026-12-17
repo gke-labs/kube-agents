@@ -1148,6 +1148,19 @@ What a reviewer should weigh, stated without softening:
    from before the origin field is shown to no one. No answer names a creator or a tier. A page
    holds at most 20 reports, each cut to 6KiB, read newest first by when the record was last
    written, from at most 500 records; `more` says records were left unread.
+   **Amended 12/17 (#10222):** the route answers one run's steps too. The `run` ask names the
+   run as its page entry did, by channel (`scheduled` or `alerts`), job key and task id. The
+   gateway reads the run's report record, applies the rule above to it (a run the asker may
+   not read answers as one that isn't there), and reads the run's events from TASKS at the
+   addressee the record names; the ask has no field to name one. The answer is the steps the
+   run's executor published, in order: its thinking, its progress prose, and each tool call by
+   name and title; a call's arguments and results are never published, so no step holds them.
+   Each step's text also passes the answer scrub's shape rules at the gateway, a second pass
+   after the executor's that the report text doesn't get. A page holds at most 200 steps and
+   192KiB of their text, each cut to 4KiB; `more` and `next` say there are more, and the next
+   ask sends `next` back as `before`. TASKS keeps a task's events for 72 hours at most, less
+   on a busy install, while reports stay 14 days (events) and 90 days (schedules): a run TASKS
+   no longer holds answers `expired`, and its report is what remains (#10231).
 9. **The agent's own tools and credentials do not change**, with one consequence to weigh. On an
    install whose role set lets the agent create pods on its own cluster, the agent could be
    steered into creating a pod with the product's label in the ingress gateway's namespace. That pod
