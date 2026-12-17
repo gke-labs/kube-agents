@@ -1,0 +1,293 @@
+"""The re-record report: claims per day, their builds' lease time, and the served share around each."""
+
+import contextlib
+import io
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+import rerecord_report as R
+from test_rerecord_gate import FakeBuckets, day, snowflake
+
+CACHE = "replay-cache-bucket"
+SHADOW = "replay-shadow-bucket"
+LOGS = "prow-logs-bucket"
+LOGS_ROOT = f"gs://{LOGS}/logs"
+JOB = "ci-kube-agents-replay-rerecord"
+# 2026-12-15 12:00 UTC.
+NOON = 1_797_336_000.0
+HOUR = 3600
+DAY = 24 * HOUR
+ROOT = "1" * 64 + "-" + "2" * 16
+RERECORD_JOB = {"name": JOB, "mode": "next", "forge": "github", "commit": "d" * 40}
+NIGHTLY_JOB = dict(RERECORD_JOB, name="ci-kube-agents-eval-nightly")
+
+
+class FakeStorage(FakeBuckets):
+    """FakeBuckets plus `cat`, which Prow's started.json and finished.json are read with."""
+
+    def __call__(self, kind, cmd, timeout, input=None, env=None):
+        args = cmd[2:]
+        if args[0] == "cat" and kind not in self.fail:
+            self.calls.append((kind, list(cmd)))
+            bucket, key = self._split(args[1])
+            path = os.path.join(self.root, bucket, key)
+            if not os.path.exists(path):
+                return subprocess.CompletedProcess(cmd, 1, b"", b"ERROR: The following URLs matched no objects")
+            with open(path, "rb") as handle:
+                return subprocess.CompletedProcess(cmd, 0, handle.read(), b"")
+        return super().__call__(kind, cmd, timeout, input=input, env=env)
+
+
+class ReportTest(unittest.TestCase):
+    def setUp(self):
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        self.storage = FakeStorage(root)
+        self.now = NOON
+
+    def collect(self, days=7):
+        return R.Report(cache_bucket=CACHE, shadow_bucket=SHADOW, run=self.storage, days=days, logs_root=LOGS_ROOT,
+                        clock=lambda: self.now).collect()
+
+    def claim(self, build, created, root=ROOT):
+        body = {"build": build, "created": created, "reason": "new_root", "root": root, "agent": "platform"}
+        self.storage.put(CACHE, f"rerecord-claims/{build}.json", json.dumps(body), created)
+
+    def prow(self, build, started, finished=None, passed=True, result=None):
+        self.storage.put(LOGS, f"logs/{JOB}/{build}/started.json", json.dumps({"timestamp": int(started)}), started)
+        if finished is not None:
+            doc = {"timestamp": int(finished), "passed": passed, "result": result or ("SUCCESS" if passed else "FAILURE")}
+            self.storage.put(LOGS, f"logs/{JOB}/{build}/finished.json", json.dumps(doc), finished)
+
+    def publish(self, build, created, ms=1, job=RERECORD_JOB):
+        body = {"build": build, "objects": {}, "runs": [], "job": job}
+        self.storage.put(CACHE, f"replay-cache/builds/{build}/publish-{ms}.json", json.dumps(body), created)
+
+    def rerecord(self, claimed, run_seconds=HOUR, published_after=10 * 60, finished=True):
+        """A claim at `claimed`, its Prow build, and its first publish record `published_after` later."""
+        build = snowflake(claimed - 60)
+        self.claim(build, claimed)
+        self.prow(build, claimed - 60, claimed - 60 + run_seconds if finished else None)
+        if published_after is not None:
+            self.publish(build, claimed + published_after)
+        return build
+
+    def presubmit(self, started, served, missed=0, tokens=100, mode="replay", build=None, seq=1, kind="presubmit"):
+        """A presubmit build's segment: `served` served and `missed` missed requests, each its own conversation."""
+        build = build or snowflake(started)
+        lines = []
+        for i in range(served + missed):
+            lines.append(json.dumps({
+                "event": "replay_shadow_request", "mode": mode, "ts": started + i, "request_id": f"r{seq}-{i}",
+                "served": i < served, "prompt_tokens": tokens, "fingerprint": f"{i:064x}",
+                "diag_settings_hash": "a" * 64, "diag_message_hashes": [f"{seq:08x}{i:08x}"],
+                "job": {"kind": kind, "build": build, "project": "p", "pr": "7"}}))
+        key = f"replay-shadow/presubmit/{day(started)}/{build}/logs/pod-1000-{seq:06d}.jsonl"
+        self.storage.put(SHADOW, key, "\n".join(lines) + "\n", started + 1800)
+        return build
+
+    # ─── Claims and builds ───────────────────────────────────────────────────
+
+    def test_no_claims_gives_a_zero_row_per_day_and_no_rerecords(self):
+        report = self.collect(days=3)
+        self.assertEqual(report["rerecords"], [])
+        self.assertEqual([d["rerecords"] for d in report["per_day"]], [0, 0, 0, 0])
+        self.assertEqual(report["per_day"][-1]["day"], day(NOON))
+        self.assertEqual(report["excluded"], R.EXCLUDED)
+
+    def test_a_finished_rerecord_reports_finished_minus_started_as_its_lease(self):
+        build = self.rerecord(NOON - 5 * HOUR, run_seconds=5400)
+        report = self.collect()
+        (row,) = report["rerecords"]
+        self.assertEqual((row["build"], row["status"], row["lease_seconds"]), (build, R.PASSED, 5400.0))
+        self.assertEqual(row["root"], ROOT[:R.ROOT_SHOWN_CHARS])
+        self.assertEqual(report["per_day"][-1]["lease_seconds"], 5400.0)
+
+    def test_a_failed_and_an_aborted_build_keep_their_lease_and_result(self):
+        failed = snowflake(NOON - 6 * HOUR)
+        self.claim(failed, NOON - 6 * HOUR)
+        self.prow(failed, NOON - 6 * HOUR, NOON - 5 * HOUR, passed=False)
+        aborted = snowflake(NOON - 4 * HOUR)
+        self.claim(aborted, NOON - 4 * HOUR)
+        self.prow(aborted, NOON - 4 * HOUR, NOON - 4 * HOUR + 600, passed=False, result="ABORTED")
+        rows = {r["build"]: r for r in self.collect()["rerecords"]}
+        self.assertEqual((rows[failed]["status"], rows[failed]["lease_seconds"]), (R.FAILED, 3600.0))
+        self.assertEqual((rows[aborted]["status"], rows[aborted]["lease_seconds"]), (R.ABORTED, 600.0))
+
+    def test_a_running_rerecord_has_no_lease_time_and_counts_as_running(self):
+        self.rerecord(NOON - HOUR, finished=False)
+        report = self.collect()
+        (row,) = report["rerecords"]
+        self.assertEqual((row["status"], row["lease_seconds"], row["finished"]), (R.RUNNING, None, None))
+        today = report["per_day"][-1]
+        self.assertEqual((today["rerecords"], today["lease_seconds"], today[R.RUNNING]), (1, 0.0, 1))
+
+    def test_two_rerecords_on_one_day_and_one_the_next_sum_per_utc_day(self):
+        self.rerecord(NOON - DAY - 2 * HOUR, run_seconds=1000)
+        self.rerecord(NOON - DAY - HOUR, run_seconds=2000)
+        self.rerecord(NOON - HOUR, run_seconds=4000)
+        per_day = {d["day"]: d for d in self.collect()["per_day"]}
+        self.assertEqual((per_day[day(NOON - DAY)]["rerecords"], per_day[day(NOON - DAY)]["lease_seconds"]), (2, 3000.0))
+        self.assertEqual((per_day[day(NOON)]["rerecords"], per_day[day(NOON)]["lease_seconds"]), (1, 4000.0))
+
+    def test_a_claim_with_no_build_and_no_records_is_no_build_and_has_no_sides(self):
+        build = snowflake(NOON - HOUR)
+        self.claim(build, NOON - HOUR)
+        report = self.collect()
+        (row,) = report["rerecords"]
+        self.assertEqual((row["status"], row["lease_seconds"], row["published"]), (R.NO_BUILD, None, None))
+        self.assertEqual((row["before"], row["after"]), (None, None))
+        self.assertEqual(report["per_day"][-1][R.NO_BUILD], 1)
+
+    def test_records_of_another_job_under_the_claims_build_are_not_its_publish(self):
+        build = self.rerecord(NOON - 2 * HOUR, published_after=None)
+        self.publish(build, NOON - HOUR, job=NIGHTLY_JOB)
+        (row,) = self.collect()["rerecords"]
+        self.assertIsNone(row["published"])
+
+    def test_a_claim_older_than_the_days_is_left_out(self):
+        self.rerecord(NOON - 2 * DAY - 1)
+        self.rerecord(NOON - 2 * DAY + 1)
+        self.assertEqual(len(self.collect(days=2)["rerecords"]), 1)
+
+    # ─── The served share around each ────────────────────────────────────────
+
+    def test_served_share_before_and_after_with_thin_samples(self):
+        claimed = NOON - 6 * HOUR
+        self.rerecord(claimed, published_after=0)
+        self.presubmit(claimed - 3 * HOUR, served=1, missed=3)
+        self.presubmit(claimed + 2 * HOUR, served=3, missed=1, seq=2)
+        self.presubmit(claimed + 3 * HOUR, served=4, seq=3)
+        (row,) = self.collect()["rerecords"]
+        self.assertEqual((row["before"]["runs"], row["before"]["requests"], row["before"]["served_token_percent"]),
+                         (1, 4, 25.0))
+        self.assertEqual((row["after"]["runs"], row["after"]["requests"], row["after"]["served_token_percent"]),
+                         (2, 8, 87.5))
+
+    def test_a_side_with_no_runs_has_no_share(self):
+        self.rerecord(NOON - 6 * HOUR, published_after=0)
+        (row,) = self.collect()["rerecords"]
+        self.assertEqual((row["before"]["runs"], row["before"]["served_token_percent"]), (0, None))
+
+    def test_shadow_mode_and_other_kinds_lines_are_not_counted(self):
+        claimed = NOON - 6 * HOUR
+        self.rerecord(claimed, published_after=0)
+        self.presubmit(claimed + HOUR, served=0, missed=4, mode="shadow")
+        self.presubmit(claimed + 2 * HOUR, served=0, missed=4, kind="nightly", seq=2)
+        self.presubmit(claimed + 3 * HOUR, served=2, seq=3)
+        (row,) = self.collect()["rerecords"]
+        self.assertEqual((row["after"]["runs"], row["after"]["served_token_percent"]), (1, 100.0))
+
+    def test_the_window_bounds(self):
+        published = NOON - 30 * HOUR
+        self.rerecord(published, published_after=0)
+        self.presubmit(published - 24 * HOUR - 1, served=0, missed=1, seq=1)
+        self.presubmit(published - 24 * HOUR, served=1, seq=2)
+        self.presubmit(published - 1, served=1, seq=3)
+        self.presubmit(published, served=0, missed=1, seq=4)
+        self.presubmit(published + 24 * HOUR - 1, served=0, missed=1, seq=5)
+        self.presubmit(published + 24 * HOUR, served=1, seq=6)
+        (row,) = self.collect()["rerecords"]
+        self.assertEqual((row["before"]["runs"], row["before"]["served_token_percent"]), (2, 100.0))
+        self.assertEqual((row["after"]["runs"], row["after"]["served_token_percent"]), (2, 0.0))
+        self.assertEqual(row["after"]["end"], R.iso(published + 24 * HOUR))
+
+    def test_the_next_rerecord_ends_the_after_side_and_starts_its_own_before(self):
+        first = NOON - 20 * HOUR
+        second = NOON - 10 * HOUR
+        self.rerecord(first, published_after=0)
+        self.rerecord(second, published_after=0)
+        self.presubmit(second - HOUR, served=1, seq=1)
+        self.presubmit(second + HOUR, served=0, missed=1, seq=2)
+        rows = self.collect()["rerecords"]
+        self.assertEqual(rows[0]["after"]["end"], R.iso(second))
+        self.assertEqual(rows[0]["after"]["served_token_percent"], 100.0)
+        self.assertEqual(rows[1]["before"]["start"], R.iso(first))
+        self.assertEqual(rows[1]["after"]["served_token_percent"], 0.0)
+
+    def test_windows_are_bounded_by_now(self):
+        (_, before_end), (after_start, after_end) = R.windows(NOON - HOUR, None, None, NOON)
+        self.assertEqual((before_end, after_start, after_end), (NOON - HOUR, NOON - HOUR, NOON))
+
+    def test_a_build_over_the_byte_cap_is_unread_and_counted(self):
+        claimed = NOON - 6 * HOUR
+        self.rerecord(claimed, published_after=0)
+        self.presubmit(claimed + HOUR, served=2)
+        old = R.MAX_BYTES_PER_BUILD
+        R.MAX_BYTES_PER_BUILD = 10
+        self.addCleanup(setattr, R, "MAX_BYTES_PER_BUILD", old)
+        (row,) = self.collect()["rerecords"]
+        self.assertEqual((row["after"]["runs"], row["after"]["unread_builds"]), (0, 1))
+
+    def test_a_build_whose_later_segments_pass_the_byte_cap_is_unread(self):
+        claimed = NOON - 6 * HOUR
+        self.rerecord(claimed, published_after=0)
+        build = self.presubmit(claimed + HOUR, served=1)
+        self.presubmit(claimed + HOUR, served=50, build=build, seq=2)
+        first = os.path.join(self.storage.root, SHADOW, f"replay-shadow/presubmit/{day(claimed + HOUR)}/{build}/logs/"
+                                                       "pod-1000-000001.jsonl")
+        old = R.MAX_BYTES_PER_BUILD, R.FIRST_BYTES_PER_BUILD
+        R.MAX_BYTES_PER_BUILD = R.FIRST_BYTES_PER_BUILD = os.path.getsize(first)
+        self.addCleanup(setattr, R, "MAX_BYTES_PER_BUILD", old[0])
+        self.addCleanup(setattr, R, "FIRST_BYTES_PER_BUILD", old[1])
+        (row,) = self.collect()["rerecords"]
+        self.assertEqual((row["after"]["runs"], row["after"]["unread_builds"]), (0, 1))
+
+    # ─── Errors and output ───────────────────────────────────────────────────
+
+    def test_a_read_error_names_its_class_and_phase_and_no_tool_text(self):
+        self.rerecord(NOON - HOUR)
+        self.storage.fail["read_build"] = "AccessDeniedException: 403 user@example.com lacks access"
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            status = R.main(["--cache-bucket", CACHE, "--shadow-bucket", SHADOW, "--logs-root", LOGS_ROOT, "--json"],
+                            run=self.storage, clock=lambda: self.now)
+        self.assertEqual(status, R.EXIT_ERROR)
+        failure = json.loads(out.getvalue())
+        self.assertEqual(failure["phase"], R.PHASE_BUILDS)
+        self.assertTrue(failure["error"].startswith("read_build_failed"))
+        self.assertNotIn("example.com", out.getvalue())
+
+    def test_a_failed_claims_listing_is_an_error(self):
+        self.storage.fail["list_claims"] = None
+        with self.assertRaises(R.ReportError) as caught:
+            self.collect()
+        self.assertEqual(caught.exception.args, ("list_claims_failed", R.PHASE_CLAIMS))
+
+    def test_json_shape(self):
+        self.rerecord(NOON - 6 * HOUR, published_after=0)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            status = R.main(["--cache-bucket", CACHE, "--shadow-bucket", SHADOW, "--logs-root", LOGS_ROOT, "--json",
+                             "--days", "2"], run=self.storage, clock=lambda: self.now)
+        self.assertEqual(status, R.EXIT_OK)
+        report = json.loads(out.getvalue())
+        self.assertEqual(set(report), {"event", "now", "since", "days", "excluded", "window_hours", "per_day",
+                                       "rerecords"})
+        self.assertEqual(set(report["per_day"][0]), {"day", "rerecords", "lease_seconds", R.RUNNING, R.NO_BUILD})
+        self.assertEqual(set(report["rerecords"][0]), {"build", "claimed", "day", "root", "agent", "status",
+                                                       "started", "finished", "lease_seconds", "published",
+                                                       "before", "after"})
+        self.assertEqual(set(report["rerecords"][0]["after"]), {"start", "end", "runs", "requests",
+                                                                "served_token_percent", "unread_builds"})
+
+    def test_text_output_shows_the_table_and_each_rerecord(self):
+        build = self.rerecord(NOON - 6 * HOUR, run_seconds=5400, published_after=0)
+        text = R.render(self.collect())
+        self.assertIn(f"{day(NOON)}  1", text)
+        self.assertIn("1h30m", text)
+        self.assertIn(build, text)
+
+    def test_the_default_logs_root_is_the_nightlies(self):
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "scripts", "eval_dashboard",
+                            "collect.py")
+        with open(path, encoding="utf-8") as handle:
+            self.assertIn(f'NIGHTLY_LOGS_ROOT = "{R.DEFAULT_LOGS_ROOT}"', handle.read())
+
+
+if __name__ == "__main__":
+    unittest.main()
