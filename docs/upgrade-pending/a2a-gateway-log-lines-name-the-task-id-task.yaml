@@ -1,0 +1,2 @@
+change: "the A2A gateway's log lines name the task id `task`, not `taskId`"
+meets: "Every install. A saved log query, a log-based metric or an alert that reads `jsonPayload.taskId` of the gateway's container finds no value after the upgrade. Most lines now have the id as `jsonPayload.task`. The lines that name another id have it under a key of their own: `otherTask` or `post`. The gateway's log lines from before the upgrade keep `taskId`. The dispatcher and most lines of the worker adapter wrote `task` before. A rollback writes `taskId` again."

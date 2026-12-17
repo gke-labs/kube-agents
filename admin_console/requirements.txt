@@ -1,6 +1,6 @@
 streamlit>=1.68.0,<2
 plotly>=7.2.0,<8
-fastapi>=0.165.1,<1
+fastapi>=0.166.0,<1
 # fastapi 0.165's built-in telemetry calls the OpenTelemetry logs API's get_logger
 # with arguments that opentelemetry-api 1.46.0 no longer takes, so every app
 # raises TypeError on its first request. fastapi does not bound it, so the bound
@@ -8,7 +8,7 @@ fastapi>=0.165.1,<1
 opentelemetry-api<1.46
 httpx>=0.29.0,<1
 pydantic>=2.14.4,<3
-uvicorn>=0.55.0,<1
+uvicorn>=0.56.0,<1
 # Stated here because api/streamlit_proxy.py imports websockets directly. The
 # upper bound is Streamlit's: 1.67.0 and 1.68.0 both require websockets<18.
 websockets>=17.4,<18

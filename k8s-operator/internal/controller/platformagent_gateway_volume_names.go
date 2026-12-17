@@ -8,6 +8,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/validation"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
+	"github.com/gke-labs/kube-agents/k8s-operator/internal/profilepod"
 )
 
 // The gateway pod's operator volume names that agentv1alpha1.ReservedVolumeNames
@@ -60,6 +61,7 @@ var (
 		managedVolumeName,
 		scopeVolumeName,
 		resolvedScopeVolumeName,
+		scopeClustersVolumeName,
 		fluentBitConfigVolumeName,
 		systemMetadataVolumeName,
 		settingsVolumeName,
@@ -69,6 +71,12 @@ var (
 		eventWatcherAlertExcludeVolume,
 	}
 	gatewaySingleContainerVolumeNames = []string{
+		// The stager's copier (#9327). It holds no credential, but it is
+		// rendered only while plugins are staged and the operator knows its
+		// own image digest, so a CR mount naming it would name a missing
+		// volume whenever it isn't, and the API server would refuse the pod.
+		// Refused and stripped like these, it never reaches a CR container.
+		profilepod.StagerName,
 		kubeAPITokenVolumeName,
 		eventWatcherKubeconfigVolumeName,
 		shellSandboxClientKeySecretVolume,
@@ -93,6 +101,11 @@ func GatewayVolumeNameReserved(agent *agentv1alpha1.PlatformAgent, name string) 
 		return a2aHomeChannelProjected(agent)
 	case name == scheduleDestinationsVolumeName:
 		return scheduleDestinationsMounted(agent)
+	case name == hermesCronYieldVolumeName:
+		// Reserved from the moment the switch is set, not only once it takes
+		// effect: at admission offSinceGeneration is still 0, and a CR volume
+		// admitted then would clash with the list's volume later (#8853).
+		return hermesCronSetting(agent) == hermesCronOff
 	}
 	return false
 }

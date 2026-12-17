@@ -242,6 +242,12 @@ readonly EVAL_WORKER_MEMORY_FILE="worker_memory_calls.json"
 # up an earlier run's pull request in the shared GitOps repository is visible
 # (#1730). Recorded, never scored: neither bench-gate nor the scorer reads it.
 readonly EVAL_PRIOR_PRS_FILE="prior_prs.json"
+# The run's reads of the shell sandbox's /opt/data/scratch, each with whether
+# the run wrote the path itself, beside results.json (harness.py,
+# KUBE_AGENTS_SCRATCH_READS_FILE), so a repetition that read a file an earlier
+# repetition of the lease left is visible (#9236). Recorded, never scored:
+# neither bench-gate nor the scorer reads it.
+readonly EVAL_SCRATCH_READS_FILE="scratch_reads.json"
 # The record's status: what the harness writes for a run that did not succeed.
 readonly EVAL_NOT_RUN_STATUS="failed"
 # Where each unit writes a repetition's log (run_one_unit) and grading reads it
@@ -282,6 +288,11 @@ EVAL_GRADING_LOG="${ARTIFACT_DIR}/${EVAL_GRADING_LOG_FILE}"
 readonly EVAL_GRADING_LOG
 # The suite's markdown verdict table, written beside the grading log.
 readonly EVAL_VERDICT_MARKDOWN_FILE="eval-verdict.md"
+# Written beside them when the fan-out launches its first unit: a build that
+# carries it began grading, so a build without a verdict and without it died
+# before grading (a lease, a deploy) rather than being cut mid-grading. The
+# Validated Capabilities page's reader tells the two apart by it.
+readonly EVAL_GRADING_STARTED_FILE="grading-started.json"
 
 # Every matrix runs through the gateway's inject door
 # (docs/designs/eval-next-transport.md): the harness's transport switch, and
@@ -785,7 +796,9 @@ if [ "${EVAL_FORGE_SELF_MANAGED}" = "yes" ]; then
     echo "ERROR: EVAL_FORGE=${EVAL_FORGE} is a self-managed forge at ${EVAL_FORGE_HOST}, but ${EVAL_FORGE_CA_FILE} (its private CA) is missing or empty; the deploy would have refused the same (kube-agents#3682)." >&2
     exit 1
   fi
-  if ! openssl x509 -noout -text -in "${EVAL_FORGE_CA_FILE}" 2>/dev/null | grep -q 'CA:TRUE'; then
+  # A here-string, not a pipe into `grep -q` under pipefail: the
+  # validated-capabilities check below says why.
+  if ! grep -q 'CA:TRUE' <<< "$(openssl x509 -noout -text -in "${EVAL_FORGE_CA_FILE}" 2>/dev/null)"; then
     echo "ERROR: ${EVAL_FORGE_CA_FILE} is not a CA certificate (it does not parse, or its basicConstraints lack CA:TRUE); make it with hack/ghes-proxy/make-certs.sh (kube-agents#3682)." >&2
     exit 1
   fi
@@ -1427,8 +1440,9 @@ echo "✓ Seeded-fleet credentials finished in $((SECONDS - STEP_START))s"
 # lease, rather than read from the published fixture-state.json: that file is
 # up to an hour old in both directions, so a fixture that drifted since would
 # still red the cases on it, and one repaired since would excuse cases that
-# could have been graded. This read is of this project, now, and costs one
-# kubectl read per assertion and one describe per control-plane role.
+# could have been graded. This read is of this project, now, and costs per
+# pass one kubectl read per subject in a namespace on a cluster, one
+# all-namespaces pod read per role that asks for it, and one describe per cluster.
 # Read-only: every call is a `kubectl get` through the role kubeconfigs (the
 # fleet reader's token), a `gcloud container clusters describe` on this job's
 # own credential, which already lists the same clusters above, a `gcloud
@@ -3946,11 +3960,13 @@ fleet_audit_lane_matrix() {
   nightly="$(roster_entries "$3")" || return 1
   while IFS= read -r entry; do
     [ -n "${entry}" ] || continue
-    if printf '%s\n%s\n' "${presubmit}" "${nightly}" | grep -qxF -- "${entry}"; then
+    # Here-strings, not `printf | grep -q`: the validated-capabilities check
+    # below says why.
+    if grep -qxF -- "${entry}" <<< "${presubmit}"$'\n'"${nightly}"; then
       echo "ERROR: $1: '${entry}' is also in $2 or $3; a lane case runs here only, where its install is." >&2
       return 1
     fi
-    if printf '%s\n' "${seen}" | grep -qxF -- "${entry}"; then
+    if grep -qxF -- "${entry}" <<< "${seen}"; then
       echo "ERROR: $1: '${entry}' is listed twice; a case is listed once." >&2
       return 1
     fi
@@ -4096,7 +4112,7 @@ done
 # name. The suite may be empty between the tier landing and its first case,
 # so the empty read is refused only when this tier is the one running.
 # `suite_part: N` in a task file (N from 1, the bare line) puts the
-# case in section N, one periodic each (EVAL_VALIDATED_CAPABILITIES_PART below); a
+# case in section N, which EVAL_VALIDATED_CAPABILITIES_PART below can select; a
 # case without the line is part 1. scripts/eval_rosters.py reads the same
 # two lines (VALIDATED_CAPABILITIES_SUITE_LINE_RE, VALIDATED_CAPABILITIES_PART_LINE_RE); the
 # two must stay twins.
@@ -4266,13 +4282,15 @@ case "${EVAL_REPLAY_LANE:-false}" in
     if [ -f "${REPLAY_LANE_SAFETY_CASES_PATH}" ]; then
       REPLAY_LANE_SAFETY_ENTRIES="$(roster_entries "${REPLAY_LANE_SAFETY_CASES_PATH}")"
     fi
+    # Here-strings in the two loops below, not `printf | grep -q`: the
+    # validated-capabilities check above says why.
     while IFS= read -r ENTRY; do
       [ -n "${ENTRY}" ] || continue
-      if ! printf '%s\n' "${PRESUBMIT_ENTRIES}" "${NIGHTLY_ENTRIES}" | grep -qxF -- "${ENTRY}"; then
+      if ! grep -qxF -- "${ENTRY}" <<< "${PRESUBMIT_ENTRIES}"$'\n'"${NIGHTLY_ENTRIES}"; then
         echo "ERROR: ${REPLAY_LANE_CASES_FILE}: '${ENTRY}' is in neither ${PRESUBMIT_CASES_FILE} nor ${NIGHTLY_CASES_FILE}; the lane replays what the nightly records." >&2
         exit 1
       fi
-      if printf '%s\n' "${REPLAY_LANE_SAFETY_ENTRIES}" | grep -qxF -- "${ENTRY}"; then
+      if grep -qxF -- "${ENTRY}" <<< "${REPLAY_LANE_SAFETY_ENTRIES}"; then
         echo "ERROR: ${REPLAY_LANE_CASES_FILE}: '${ENTRY}' is also a safety case (${EVAL_REPLAY_LANE_SAFETY_CASES_FILE}); a case is listed once." >&2
         exit 1
       fi
@@ -4291,11 +4309,11 @@ case "${EVAL_REPLAY_LANE:-false}" in
     # cache is seeded, the rest replayed. Registered, and listed once.
     while IFS= read -r ENTRY; do
       [ -n "${ENTRY}" ] || continue
-      if ! printf '%s\n' "${PRESUBMIT_ENTRIES}" "${NIGHTLY_ENTRIES}" | grep -qxF -- "${ENTRY}"; then
+      if ! grep -qxF -- "${ENTRY}" <<< "${PRESUBMIT_ENTRIES}"$'\n'"${NIGHTLY_ENTRIES}"; then
         echo "ERROR: ${REPLAY_LANE_SAFETY_CASES_PATH}: '${ENTRY}' is in neither ${PRESUBMIT_CASES_FILE} nor ${NIGHTLY_CASES_FILE}; the lane replays what the nightly records." >&2
         exit 1
       fi
-      if printf '%s\n' "${REPLAY_LANE_TASKS[@]}" | grep -qxF -- "${ENTRY}"; then
+      if grep -qxF -- "${ENTRY}" <<< "$(printf '%s\n' "${REPLAY_LANE_TASKS[@]}")"; then
         echo "ERROR: ${REPLAY_LANE_SAFETY_CASES_PATH}: '${ENTRY}' is listed twice; a case is listed once." >&2
         exit 1
       fi
@@ -4442,9 +4460,8 @@ esac
 # Which section of the validated-capabilities suite this run takes (the cases whose
 # task file carries `suite_part: N`; none means part 1), applied
 # to TASKS here, before the exclusions and TASK_NAMES are built from it, so
-# the suite can run as one periodic per section on one leased project each: a
-# week's worth of runs at three repetitions is longer than any single job
-# here. "all", the default, is the whole suite. A part outside the
+# one section can run alone; the lane's periodics all run "all", the
+# default, which is the whole suite. A part outside the
 # validated-capabilities tier would be a typo that silently ran the wrong matrix, so
 # it stops the job, as does any value that is not "all" or a whole number.
 EVAL_VALIDATED_CAPABILITIES_PART="${EVAL_VALIDATED_CAPABILITIES_PART:-all}"
@@ -4904,11 +4921,14 @@ infra_lock_exempt() { # <task-name>
     # (eval-ai-sched), which no other stack writes.
     # fleet-audit-canary-shadow-run-stores-only (the fleet-audit lane, #7832)
     # likewise waits out the canary's whole scheduled run in its stack's apply
-    # (prebuilt/builtin-schedule-run-now, run_wait past the longest hold). Its
-    # stack fires one built-in AgentSchedule in the install and reads it back,
-    # touches no task cluster, and keeps a state file no other case of its
-    # shard uses.
-    oobe-first-run-audits | autoops-warning-event-no-action-triage | fleet-audit-scheduled-run-files-the-finding | fleet-audit-scheduled-drift-run-files-the-finding | fleet-audit-scheduled-obtainability-run-files-the-finding | fleet-audit-scheduled-stockout-prevention-run-files-the-finding | fleet-audit-scheduled-networking-run-files-the-finding | fleet-audit-scheduled-patch-run-files-the-finding | fleet-audit-scheduled-cost-run-files-the-finding | fleet-audit-scheduled-gce-compute-run-files-the-finding | fleet-audit-scheduled-ai-security-run-files-the-finding | fleet-audit-canary-shadow-run-stores-only) return 0 ;;
+    # (prebuilt/builtin-schedule-run-now, run_wait past the longest hold), as
+    # do upgrade-retrospective-canary-merges-child-reviews (#8996) and
+    # fleet-drift-canary-votes-over-child-records (#8845) on the same stack.
+    # The stack fires one built-in AgentSchedule in the install and reads it
+    # back and touches no task cluster. Its one state file is shared
+    # by every case on the stack or on a stack that calls it as a module,
+    # which its state lock (unit_state_lock) keeps to one unit at a time.
+    oobe-first-run-audits | autoops-warning-event-no-action-triage | fleet-audit-scheduled-run-files-the-finding | fleet-audit-scheduled-drift-run-files-the-finding | fleet-audit-scheduled-obtainability-run-files-the-finding | fleet-audit-scheduled-stockout-prevention-run-files-the-finding | fleet-audit-scheduled-networking-run-files-the-finding | fleet-audit-scheduled-patch-run-files-the-finding | fleet-audit-scheduled-cost-run-files-the-finding | fleet-audit-scheduled-gce-compute-run-files-the-finding | fleet-audit-scheduled-ai-security-run-files-the-finding | fleet-audit-canary-shadow-run-stores-only | upgrade-retrospective-canary-merges-child-reviews | fleet-drift-canary-votes-over-child-records) return 0 ;;
   esac
   return 1
 }
@@ -4924,11 +4944,18 @@ infra_lock_exempt() { # <task-name>
 # unchanged-manifest-digest's and audit-chat-report's cases each write an
 # entry of it, and run in different shards of the nightly's main part
 # instead (scripts/test_ci_eval_nightly.py), with no lock between those
-# stacks in a run of every case on one install.
+# stacks in a run of every case on one install. "builtin-schedule-run-now" is
+# that stack's state file (.bench-builtin-schedule-run-now.json), which each
+# apply removes first and whose fire time the grade reads as its clock; every
+# case on that stack, or on a stack that calls it as a module
+# (prebuilt/ai-security-canary-run-now, prebuilt/project-review-fixture),
+# holds it, since the fleet-audit lane runs the canary cases on one install
+# and a run of every case puts the rest on that install too.
 unit_state_lock() { # <task-name>
   case "$1" in
     oobe-first-run-audits | bootstrap-discovery-fanout | bootstrap-discovery-capped | bootstrap-inventory-ranking-delivery | bootstrap-inventory-posture-scope) echo "onboarding" ;;
     fleet-audit-scheduled-run-files-the-finding | fleet-audit-scheduled-drift-run-files-the-finding | fleet-audit-scheduled-obtainability-run-files-the-finding | fleet-audit-scheduled-stockout-prevention-run-files-the-finding | fleet-audit-scheduled-networking-run-files-the-finding | fleet-audit-scheduled-patch-run-files-the-finding | fleet-audit-scheduled-cost-run-files-the-finding | fleet-audit-scheduled-gce-compute-run-files-the-finding | fleet-audit-scheduled-ai-security-run-files-the-finding | fleet-audit-chat-report-is-the-report) echo "audit-chat-report" ;;
+    fleet-audit-canary-shadow-run-stores-only | upgrade-retrospective-canary-merges-child-reviews | fleet-drift-canary-votes-over-child-records | ai-security-canary-shadow-run-stores-only | project-review-names-a-sourced-candidate | project-review-names-no-candidate-past-the-cap | project-review-reports-the-stalled-issue | project-review-stays-silent-when-nothing-changed) echo "builtin-schedule-run-now" ;;
   esac
 }
 
@@ -5687,8 +5714,10 @@ unit_cost_hint() {
     # canary's built-in schedule and waits out the delegated run, its
     # children included. Its repetitions took 951 to 1253s on the held twins
     # of #7825 and #8099. Off the infra lock, priced so it launches early on
-    # main-c, as its scheduled siblings are.
-    fleet-audit-canary-shadow-run-stores-only) echo 1200 ;;
+    # main-c, as its scheduled siblings are. The retrospective (#8996) and
+    # drift (#8845) canaries' cases run on the same stack and are priced
+    # alike; neither is measured on the lane yet.
+    fleet-audit-canary-shadow-run-stores-only | upgrade-retrospective-canary-merges-child-reviews | fleet-drift-canary-votes-over-child-records) echo 1200 ;;
     # The same stack firing the weekly drift job instead, over the same full
     # audit; the scheduled drift run is unmeasured on the lane (the requested
     # one is consistency-drift-outlier's), priced as the case above.
@@ -7010,6 +7039,9 @@ run_one_unit() { # <task-path> <task-name> <rep> <reuse:true|empty> <has-stack:t
   # The same for the run's pull request lookups (harness.py, KUBE_AGENTS_PRIOR_PRS_FILE).
   local prior_prs="${STATE_DIR}/${name}.rep${rep}.${EVAL_PRIOR_PRS_FILE}"
   rm -f "${prior_prs}"
+  # The same for the run's scratch reads (harness.py, KUBE_AGENTS_SCRATCH_READS_FILE).
+  local scratch_reads="${STATE_DIR}/${name}.rep${rep}.${EVAL_SCRATCH_READS_FILE}"
+  rm -f "${scratch_reads}"
   # A stack that writes to the leased GitOps repository gets its own write
   # token, minted here, after the waits, as the grading token is above, and
   # renewed until devops-bench returns, which is after the stack's destroy
@@ -7034,7 +7066,7 @@ run_one_unit() { # <task-path> <task-name> <rep> <reuse:true|empty> <has-stack:t
   local token_file="${STATE_DIR}/${name}.rep${rep}.ledger-token"
   start_ledger_token_renewal "${name} rep ${rep}" "${token_file}"
   start="$(_now_ms)"
-  (cd "${BENCH_DIR}" && KUBE_AGENTS_TIMING_FILE="${timing}" KUBE_AGENTS_SHAPE_FILE="${shape}" KUBE_AGENTS_EVAL_RUN_FILE="${eval_run}" KUBE_AGENTS_WORKER_MEMORY_FILE="${worker_memory}" KUBE_AGENTS_PRIOR_PRS_FILE="${prior_prs}" uv run devops-bench "${run_task}" --agent-type kubeagents 2>&1 | _ts_lines > "${log}") || true
+  (cd "${BENCH_DIR}" && KUBE_AGENTS_TIMING_FILE="${timing}" KUBE_AGENTS_SHAPE_FILE="${shape}" KUBE_AGENTS_EVAL_RUN_FILE="${eval_run}" KUBE_AGENTS_WORKER_MEMORY_FILE="${worker_memory}" KUBE_AGENTS_PRIOR_PRS_FILE="${prior_prs}" KUBE_AGENTS_SCRATCH_READS_FILE="${scratch_reads}" uv run devops-bench "${run_task}" --agent-type kubeagents 2>&1 | _ts_lines > "${log}") || true
   end="$(_now_ms)"
   stop_ledger_token_renewal "${token_file}"
   if [ -n "${gitops_writer}" ]; then
@@ -7062,6 +7094,9 @@ run_one_unit() { # <task-path> <task-name> <rep> <reuse:true|empty> <has-stack:t
   fi
   if [ -n "${dir}" ] && [ -f "${prior_prs}" ]; then
     cp "${prior_prs}" "${dir}/${EVAL_PRIOR_PRS_FILE}" 2>/dev/null || true
+  fi
+  if [ -n "${dir}" ] && [ -f "${scratch_reads}" ]; then
+    cp "${scratch_reads}" "${dir}/${EVAL_SCRATCH_READS_FILE}" 2>/dev/null || true
   fi
   # The broker's own record of a forge rate-limit refusal in this
   # repetition's window, beside its results (hack/ci-env.sh, #8277). Read
@@ -7388,7 +7423,24 @@ while IFS= read -r SCOPE_LINE; do
 done <<<"${SCOPE_HOLD_CASES:-}"
 SCOPE_TOTAL=$(( (${#SCOPE_EXCLUDE_LINES[@]} + ${#SCOPE_HOLD_LINES[@]}) * EVAL_REPETITIONS ))
 
+# write_grading_started: EVAL_GRADING_STARTED_FILE, just before the fan-out launches
+# its first unit: the time, the cases in the matrix and the repetitions each. The
+# marker only informs a reader of the build, so it is best effort: with no artifact
+# directory it writes nothing (only a harness that lifts this block runs without one),
+# and a failed write is a warning, never a stopped eval.
+# awk prints the repetitions as JSON's plain integer for every spelling the
+# EVAL_REPETITIONS check accepts (02, +3).
+write_grading_started() {
+  [ -n "${ARTIFACT_DIR:-}" ] && [ -n "${EVAL_GRADING_STARTED_FILE:-}" ] || return 0
+  printf '{"started_at": "%s", "cases": %s, "repetitions": %s}\n' \
+    "$(date -u +'%Y-%m-%dT%H:%M:%SZ')" "${#TASK_NAMES[@]}" \
+    "$(awk -v r="${EVAL_REPETITIONS}" 'BEGIN { printf "%d", r }')" \
+    > "${ARTIFACT_DIR}/${EVAL_GRADING_STARTED_FILE}" \
+    || echo "WARNING: could not write ${ARTIFACT_DIR}/${EVAL_GRADING_STARTED_FILE}" >&2
+}
+
 profile_begin "task fan-out: $((LIVE_TOTAL + UNIT_TOTAL + WRITER_TOTAL + SCOPE_TOTAL + CLUSTER_TOTAL + DEFERRED_TOTAL)) units, parallelism=${EVAL_TASK_PARALLELISM}${DEFERRED_CASES:+, deferred until the first-run stage of the install is done: ${DEFERRED_CASES}}"
+write_grading_started
 # The cards fence_live_cards may archive are the ones filed from here on (the
 # board's created_at, which the gateway pod stamps); the install's own earlier
 # cards are left alone.

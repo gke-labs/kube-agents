@@ -1,0 +1,2 @@
+change: "The PlatformAgent takes spec.schedules.hermesCron (Enabled or Disabled) and reports a HermesCron condition and status.hermesCron"
+meets: "Nothing while the field is unset or Enabled, which is the default; status.hermesCron.lastImage is recorded on every install. Disabled is refused in this release, since no Hermes cron job has a live built-in replacement yet. Rolling the operator back leaves the HermesCron condition in place until removed by hand; an older operator's status write drops status.hermesCron."

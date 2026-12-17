@@ -60,7 +60,9 @@ import command_policy
 import credential_shapes
 import feedback_broker
 import forge_budget
+import mcp_external_transport
 import mcp_policy
+import proposal_listing
 import providers
 import repo_ref
 import schedule_tool
@@ -1007,6 +1009,9 @@ API_RELAY_UPSTREAM_PORT = 443
 # The method the MCP relay forwards with, and the Cloud API relay for a route
 # with a body check (api_policy.API_BODY_METHOD).
 API_RELAY_POST = "POST"
+# The text of the ValueError for a `fetch` over an external connection that
+# has an `Authorization` value: the broker's Google token does not go there.
+API_RELAY_EXTERNAL_AUTHORIZATION_REFUSED = "a request over an external connection takes no Authorization value"
 # The body of a relayed POST read (api_policy.API_BODY_METHOD routes). The cap is
 # the broker's own: a Logging `entries:list` body is a resource name, a filter
 # and a page token, a few kilobytes as `gcloud` sends it. The broker forwards its
@@ -1657,8 +1662,8 @@ ADMISSION_WAIT_BUCKETS = (0.1, 0.5, 1.0, 2.5, 5.0, 10.0, 15.0, 30.0, float(COMMA
 # the status label reuses the exec route's outcome words; the provider label
 # is the built forge the route resolved the repository to (VCS_PROVIDERS, else
 # LABEL_OTHER) or VCS_PROVIDER_NONE when the route resolved no built forge:
-# every `capabilities` request (ungated; its route resolves a forge this
-# counter never sees), a host this
+# every `capabilities` request but a profile caller's (ungated; its route
+# resolves a forge this counter never sees), a host this
 # install serves no forge for (a registry stub, or no entry at all), and any
 # exit before the resolve (a verb refused, failed, busy or abandoned ahead of
 # the managed-repository resolve).
@@ -1678,6 +1683,25 @@ VCS_FORGE_QUOTA_LIMIT_METRIC = "kubeagents_vcs_forge_quota_limit"
 VCS_FORGE_QUOTA_REMAINING_METRIC = "kubeagents_vcs_forge_quota_remaining"
 VCS_PRIORITY_LABEL = "priority"
 VCS_RESOURCE_LABEL = "resource"
+# The shared proposal listing's series (`proposal_listing`), with the budget's
+# so the names of the forge-job series sit in one place: how far a job that
+# walks the repository list is behind its timer, by job (a closed set: the
+# jobs that report one), and the age of the oldest kept listing, absent until
+# a repository has one.
+VCS_FORGE_JOB_LAG_METRIC = "kubeagents_vcs_forge_job_lag_seconds"
+VCS_FORGE_PROPOSAL_LISTING_AGE_METRIC = "kubeagents_vcs_forge_proposal_listing_oldest_age_seconds"
+VCS_JOB_LABEL = "job"
+# The managed repositories that have no listing and would be counted at the
+# open proposals the broker last knew there, by reason
+# (`proposal_listing.NONE_REASONS`, a closed set), whatever the bound: past it
+# each answers unknown and is still in the series.
+VCS_FORGE_PROPOSAL_LISTING_NONE_METRIC = "kubeagents_vcs_forge_proposal_listing_counted_none"
+VCS_NONE_REASON_LABEL = "reason"
+# How many times `proposal-listing` answered a repository unknown, by reason
+# (`proposal_listing.UNKNOWN_REASONS`, a closed set): one for each repository
+# in each answer, so a request for the whole list adds one per unknown
+# repository. A refused request, the listing being off included, adds none.
+VCS_FORGE_PROPOSAL_LISTING_UNKNOWN_METRIC = "kubeagents_vcs_forge_proposal_listing_unknown_answers_total"
 DECISION_MEMORY_CHECKS_METRIC = "kubeagents_credential_proxy_decision_memory_checks_total"
 DECISION_MEMORY_VERDICT_LABEL = "verdict"
 DECISION_MEMORY_VERDICT_ALLOW = "allow"
@@ -1835,7 +1859,8 @@ LABEL_OTHER = "other"
 # The outcomes the version-control counter distinguishes, in the exec route's
 # words: success (the forge answered), error (the forge or git failed, or the
 # request could not be read), blocked (refused at the route: an unknown verb,
-# a repository this install does not manage), busy (no command slot for the
+# a repository this install does not manage, a `proposal-listing` on an
+# install that has the listing off), busy (no command slot for the
 # wait) and abandoned (the caller hung up before the answer).
 VCS_STATUSES = frozenset({TOOL_STATUS_SUCCESS, TOOL_STATUS_ERROR, TOOL_STATUS_BLOCKED, TOOL_STATUS_BUSY, TOOL_STATUS_ABANDONED})
 # `subcommand` when the argv names the tool and nothing after it.
@@ -1892,6 +1917,9 @@ TOOL_EXECUTION_AUDIT_EVENT = "tool_execution_audit"
 # can reach. `completed` says the command ran, whatever its exit code; the
 # code is beside it. The Cloud API relay uses the same words: its `completed`
 # says the read was forwarded, and the upstream's HTTP status is beside it.
+# The version-control route, the MCP relay, the audit-report store and the
+# schedule tool's route use them too, each for its own outcomes
+# (VCS_AUDIT_STATUSES, `audit_report_audit_status`, SCHEDULE_AUDIT_REFUSAL_RULES).
 AUDIT_STATUS_STARTED = "started"
 AUDIT_STATUS_COMPLETED = "completed"
 AUDIT_STATUS_BLOCKED = "blocked"
@@ -1915,6 +1943,53 @@ API_RELAY_AUDIT_SUBCOMMANDS = {
 }
 FEEDBACK_REASON_FAULT = "the broker could not complete the filing ({error}); nothing was sent"
 AUDIT_STATUS_BUSY = "busy"
+# The task keys of a tool-execution audit record (`task_audit_keys`): the task,
+# the credential's id, the profile, the tier and, for a task that a trigger
+# started, the trigger's name and its origin. Each value is a claim of the
+# caller's verified task credential, never a value of the request. The exec
+# route, the Cloud API relay, the version-control route, the MCP relay, the
+# audit-report store and the schedule tool's route write them. A caller with
+# no task gets none: one with no credential, and one whose credential is
+# claims-only, which ProfileTaskGate.admit admits as no task.
+TASK_AUDIT_TASK_KEY = "task"
+TASK_AUDIT_CREDENTIAL_ID_KEY = "jti"
+TASK_AUDIT_PROFILE_KEY = "profile"
+TASK_AUDIT_TIER_KEY = "tier"
+TASK_AUDIT_TRIGGER_KEY = "trigger"
+TASK_AUDIT_TRIGGER_ORIGIN_KEY = "triggerOrigin"
+# The version-control route's audit vocabulary: one record for each request,
+# written after the dispatch answered. The tool is one fixed word, the
+# subcommand is the verb's label (`_vcs_verb_label`), and the status is the
+# audit word of the dispatch's outcome label, one entry for each of VCS_STATUSES.
+VCS_AUDIT_TOOL = "vcs"
+VCS_AUDIT_LOG = "vcs request_id=%s verb=%s outcome=%s"
+VCS_AUDIT_STATUSES = {
+    TOOL_STATUS_SUCCESS: AUDIT_STATUS_COMPLETED,
+    TOOL_STATUS_ERROR: AUDIT_STATUS_FAILED,
+    TOOL_STATUS_BLOCKED: AUDIT_STATUS_BLOCKED,
+    TOOL_STATUS_BUSY: AUDIT_STATUS_BUSY,
+    TOOL_STATUS_ABANDONED: AUDIT_STATUS_ABANDONED,
+}
+# The MCP relay's audit vocabulary: the tool is one fixed word, and the
+# subcommand is the server's name when the table has it (`mcp_policy.server`),
+# else LABEL_OTHER.
+MCP_RELAY_AUDIT_TOOL = "mcp"
+# The audit-report store's audit vocabulary: the tool is one fixed word, and the
+# subcommand is the method as one of these words, else LABEL_OTHER. The status
+# comes from the HTTP status of the answer (`audit_report_audit_status`); a
+# declared-intent request that gets no command slot is AUDIT_STATUS_BUSY.
+AUDIT_REPORT_AUDIT_TOOL = "audit-report"
+AUDIT_REPORT_AUDIT_SUBCOMMANDS = {"GET": "get", "PUT": "put", "DELETE": "delete"}
+# The schedule tool's audit vocabulary, on the route the broker answers itself:
+# the tool is one fixed word, and the subcommand is the action of a call of the
+# tool when schedule_tool.VERBS lists it, else LABEL_OTHER
+# (`schedule_audit_subcommand`). An answer under one of these rules is a
+# `blocked` record that names the rule; each other answer of the tool
+# (initialize, ping, tools/list, the initialized notification) is `completed`.
+SCHEDULE_AUDIT_TOOL = "schedule"
+SCHEDULE_AUDIT_REFUSAL_RULES = frozenset(
+    {schedule_tool.RULE_NOT_AVAILABLE, schedule_tool.RULE_TOOL, schedule_tool.RULE_METHOD, schedule_tool.RULE_UNREADABLE}
+)
 # The broker's record of a profile task's version-control write: one log line
 # for each write verb of PROFILE_PERMIT_GATED_VCS_VERBS that succeeds, with these
 # fields in its `audit` mapping (`profile_write_record`). It is a log line and
@@ -1959,6 +2034,9 @@ SHELL_KUBECTL_REFUSAL_HINT = (
     "and the operator's AGENT_SANDBOX_IMAGE."
 )
 RULE_CALLER_KUBECTL_FLAG = "caller.kubectl-flag"
+# A project task (#6667) names no cluster, so it is given no kubeconfig, and a
+# request for one is refused rather than ignored.
+RULE_PROJECT_TASK_KUBECONFIG = "project-task-kubeconfig"
 RULE_CALLER_VCS_VERB = "caller.vcs-verb-role"
 # A profile caller at the version-control routes without a task credential,
 # or at a write verb without the permit its credential must carry (#3993).
@@ -3090,8 +3168,9 @@ CALLER_ROLE_A2A_REPORTS = "a2a-reports"
 # managed repository only, so the curator can verify active and superseded
 # records from Git without holding a forge credential of its own.
 CALLER_ROLE_CURATOR = "curator"
-# The callers whose project-wide cluster listings (`gcloud container clusters
-# list`, `operations list`) drop the install's excluded clusters (#7031). The
+# The callers whose project-wide listings (`gcloud container clusters list`,
+# `operations list` (#7031); the Compute node listings and the asset search
+# (#7066)) drop the install's excluded clusters and their nodes. The
 # platform agent's own shell keeps the full list: its upgrade-readiness watch
 # grades an excluded cluster's versions from it, as the exclusion's docs say.
 # The scope role is left out too: its lookups are the reconcile's own, matched
@@ -3137,7 +3216,8 @@ CALLER_ROLES = (
 # `redact_tool_output` before answering: the callers whose model reads the
 # answer with nothing between it and the broker. The Cloud API relay's
 # handler has the same step for them (`_handle_api_relay`); the route table
-# admits neither role on that relay (ROUTE_ROLES). The shell is not one: its
+# admits the profile role on that relay and not the session role
+# (ROUTE_ROLES). The shell is not one: its
 # commands run for the gateway's Hermes runtime, whose terminal-output
 # redaction, with the patterns deploy/docker/patches/credential_redaction.py
 # adds, masks them before the model reads them. The scope Job's answers feed
@@ -3147,9 +3227,10 @@ REDACTED_OUTPUT_ROLES: frozenset[str] = frozenset({CALLER_ROLE_PROFILE, CALLER_R
 # whose answer is a forge's text. Left out: `clone`, whose answer is a git
 # bundle in base64 (redacting it would corrupt the bundle; the files reach the
 # model through the worker's own file tools, which the broker does not see);
-# `identity`, the install's own repository names; and the writes, whose answer
-# is the broker's account of what it did, which `proposal-create`'s claim
-# reads.
+# `identity`, the install's own repository names; `capabilities`, the broker's
+# own account of the repository's forge and of the install's settings, read
+# from no forge; and the writes, whose answer is the broker's account of what
+# it did, which `proposal-create`'s claim reads.
 REDACTED_VCS_READ_VERBS: frozenset[str] = frozenset(
     {"proposal-view", "proposal-list", "proposal-commits", "branch-view", "issue-list", "issue-view"}
 )
@@ -3279,7 +3360,7 @@ def executable_refusal_message(role: str, executable: str) -> str:
 #   * proposal-view: the inspect_pr tool. One proposal, with its diff and
 #     comments when asked; a GET on the forge, spent on a managed repository
 #     only (the managed-list check in `_dispatch_vcs_post` runs for every verb
-#     but `capabilities`).
+#     but `capabilities`, and for that one too when a profile caller asks).
 #
 # Left out although they are reads, because nothing the MCP pod does today
 # needs them and each is a widening argued in the change that does:
@@ -3303,21 +3384,28 @@ def executable_refusal_message(role: str, executable: str) -> str:
 #     (profile_issue_query_refusal, rule caller.vcs-query).
 #     `identity` with no repository answers the managed list's names instead
 #     (#6389), so a task that names no repository can find the one it may use.
+#   * capabilities: which forge serves a repository, and the install's write
+#     mode for it. The managed list gates it for no other caller
+#     (`vcs_broker.UNGATED_VERBS`). For this role `_dispatch_vcs_post` resolves
+#     the repository and asks the managed list, as for the reads above
+#     (vcs_verb_asks_managed_list). The import check below refuses the verb
+#     in this set without that hold.
 #   * publish, proposal-create and proposal-update, the writes that put a
 #     change up for review, each further gated in `_dispatch_vcs_post` on the
 #     task credential's permit (PROFILE_PERMIT_GATED_VCS_VERBS).
 #
-# Left out: `snapshot` (reads repositories this install does not manage),
-# `capabilities` (not granted: `_dispatch_vcs_post` would hold it to the managed
-# list for this role, vcs_verb_asks_managed_list), and every other write --
-# comments, closes, labels, issues, acknowledgements and `branch-delete`. None
-# of them is a step of putting a change up, and a permit that names one action
-# does not stretch to the rest.
+# Left out: `snapshot` (not granted: `_dispatch_vcs_post` would hold it to a
+# managed repository for this role, or to a project repository for the
+# planner's profile, vcs_snapshot_is_managed_only and project_read_refusal)
+# and every other write -- comments, closes, labels, issues, acknowledgements
+# and `branch-delete`. None of them is a step of putting a change up, and a
+# permit that names one action does not stretch to the rest.
 ROLE_VCS_VERBS: dict[str, frozenset[str]] = {
     CALLER_ROLE_MCP: frozenset({"proposal-view"}),
     CALLER_ROLE_CURATOR: frozenset({"snapshot"}),
     CALLER_ROLE_PROFILE: frozenset(
         {
+            "capabilities",
             "clone",
             "proposal-view",
             "proposal-list",
@@ -3379,15 +3467,45 @@ def vcs_verb_asks_managed_list(role: str, verb: str) -> bool:
     The answer is yes for every verb outside ``vcs_broker.UNGATED_VERBS``. For
     the profile role it is yes for an ungated verb too.
     ``_validate_role_vcs_verbs`` asks this at import for each ungated verb in
-    the profile role's set; that set holds none.
+    the profile role's set; that set holds one, ``capabilities``.
     """
     return role == CALLER_ROLE_PROFILE or verb not in vcs_broker.UNGATED_VERBS
 
 
+# The one role-selected verb that `_dispatch_vcs_post` holds to a managed
+# repository for some roles, and what each of those roles is told when the
+# source of the snapshot is outside the host table. The curator's text is the
+# one it had.
+SNAPSHOT_VERB = "snapshot"
+SNAPSHOT_MANAGED_ONLY_REFUSALS: Mapping[str, str] = types.MappingProxyType({
+    CALLER_ROLE_CURATOR: "the curator caller may snapshot only managed repositories",
+    CALLER_ROLE_PROFILE: "a profile caller may snapshot only managed repositories",
+})
+
+
+def vcs_snapshot_is_managed_only(role: str, verb: str) -> bool:
+    """Whether ``_dispatch_vcs_post`` holds ``verb`` to a managed repository for ``role``.
+
+    ``snapshot`` is role-selected (``vcs_broker.ROLE_SELECTED_VERBS``): for the
+    shell it reads a repository that nobody registered. The dispatch holds it
+    for two roles: it refuses a ``snapshot`` whose source is outside the host
+    table, and it sends the rest on the resolve path, where the project gate
+    answers for a project repository (``project_read_refusal``) and the
+    managed list for each other one. The two roles are the curator, whose
+    rule this is, and the profile role. The answer is no for each other role,
+    and for each other verb whatever the role, so a role-selected verb that is
+    added later is not held by this answer. ``_validate_role_vcs_verbs`` asks
+    this at import for each role-selected verb in the profile role's set; that
+    set holds none.
+    """
+    return verb == SNAPSHOT_VERB and role in SNAPSHOT_MANAGED_ONLY_REFUSALS
+
+
 # The entries of the Cloud API relay that the profile check passes
 # (docs/designs/profile-broker-surface.md): the Monitoring reads, the Logging
-# read and the Trace reads. The route table does not admit the role on the
-# relay yet (ROUTE_ROLES). The two GKE cluster entries stay the shell's.
+# read and the Trace reads. The route table admits the role on the relay
+# (ROUTE_ROLES), and this set is all that a profile caller gets there. The
+# two GKE cluster entries stay the shell's.
 PROFILE_API_RELAY_RULES = frozenset({
     "gcp.api.monitoring.timeseries-list",
     "gcp.api.monitoring.metricdescriptors-list",
@@ -3403,6 +3521,13 @@ PROFILE_API_RELAY_ENTRY_REFUSED = (
     " and no other entry"
 )
 PROFILE_API_RELAY_NO_TASK = "a profile caller needs a task credential that names a cluster for a Cloud API read"
+# A project target (#6667) gets no Cloud API relay read: what the relay grants a
+# project task is the broker-surface design's to decide
+# (docs/designs/profile-reads-with-no-cluster.md row 16).
+PROFILE_API_RELAY_PROJECT_TASK = (
+    "a profile task whose target is a project and no cluster gets no Cloud API relay read; its gcloud reads "
+    "of its project go through /v1/exec"
+)
 PROFILE_API_RELAY_NO_PROJECT = (
     "the broker can't read the project of this Cloud API read, so a profile caller doesn't get it"
 )
@@ -3535,6 +3660,8 @@ def profile_api_relay_refusal(
     target = getattr(principal, "task_target", None)
     if target is None:
         return task_confinement.RULE_TASK_TARGET, PROFILE_API_RELAY_NO_TASK
+    if not isinstance(target, ClusterTarget):
+        return task_confinement.RULE_TASK_TARGET, PROFILE_API_RELAY_PROJECT_TASK
     if scope_exclude.PROJECT_NUMBER.fullmatch(target.project):
         return task_confinement.RULE_TASK_TARGET, PROFILE_API_RELAY_TASK_PROJECT_NUMBER
     for pair in PROFILE_API_RELAY_QUERY_SEPARATORS.split(query):
@@ -3607,29 +3734,60 @@ UNATTENDED_WRITE_LABEL_TEXT_REFUSAL = (
     "on this forge a comment or a description can set a label, so no label is the broker's "
     "alone, and a repository there never takes a write under the unattended write permit"
 )
+# The forge kinds whose repositories can take a write under the unattended
+# write permit, each by the name of its adapter class. The list is a rule
+# beside the two forge rules of row 13 of
+# docs/designs/unattended-write-permit.md, from the security approver's
+# answers on which kinds get the permit: a kind that is not here is refused,
+# also one that has an adapter in this image and where no text sets a label.
+# It holds GitHub only. Row 13 says of the merge label "This holds on GitHub
+# and Gitea". Gitea is off the list all the same, by the security approver's
+# answer: row 8 asks the broker to read if a proposal "is armed by the
+# forge's own auto-merge", and Gitea stays off until a Gitea release has a
+# field for that state. Another kind joins the list when the rules of rows 8
+# and 13 of the design are shown to hold there.
+UNATTENDED_WRITE_FORGE_KINDS = frozenset({"github"})
+UNATTENDED_WRITE_FORGE_KIND_REFUSAL = (
+    "the unattended write permit is only for a repository on a kind of forge that is on the "
+    "broker's list for the permit, and the forge of this repository is of another kind"
+)
 
 
 def unattended_write_forge_refusal(forge: Any) -> str | None:
     """Why a repository on ``forge`` takes no write under the unattended write permit, or None.
 
-    The forge half of row 13 of docs/designs/unattended-write-permit.md, two
-    rules that read the forge of the repository and nothing else: no table, no
-    opt-in, no trigger.
+    Three rules that read the forge of the repository and nothing else: no
+    table, no opt-in, no trigger. The first two are the forge half of row 13
+    of docs/designs/unattended-write-permit.md. The third is the broker's
+    list of forge kinds for the permit.
 
     The broker refuses a forge kind that it does not know. A kind that it
     knows is one of the adapter classes this image ships
     (``providers.AVAILABLE``), the list that the registry holds a configured
     provider to. So the class of ``forge`` must be one of them, exactly: a
     stub for a host that the install has no credential for, a stand-in, a
-    subclass and no forge at all are refused. The rule is necessary because a
-    stub has the base class's answer to the next one. It comes first so that
-    an object with no such attribute gets a refusal and not an AttributeError.
+    subclass and no forge at all are refused. The class is compared by
+    identity. The rule is necessary because a subclass of an adapter of the
+    list has its parent's name and can give its own answer to the label
+    question, so the two later rules can pass it. It is also the rule that
+    answers for a stub. It comes first so that an object with no such
+    attribute gets a refusal and not an AttributeError.
 
     The broker refuses a forge where text can set a label
     (``text_sets_labels``, the attribute that the label rules of
     ``vcs_broker`` read). There a line in a proposal's body sets a label
     under the install's credential, so no label is the broker's alone. Only
     the answer ``False`` passes; an answer that is no plain "no" refuses.
+    The answer is the ``text_sets_labels`` of the adapter class, not of the
+    object.
+
+    The broker refuses a forge kind that is not on its list for the permit
+    (``UNATTENDED_WRITE_FORGE_KINDS``). The kind is the ``name`` of the class
+    of ``forge``, which the first rule holds to an adapter class: a name that
+    an object gives itself does not count. An adapter of the image whose kind
+    is not on the list gets a refusal for each answer to the label question:
+    this one for a plain "no", and the one of the label rule for each other
+    answer.
 
     Row 13 also names the command bots of a repository. That is a rule on the
     repository, not on its forge, and it is not decided here.
@@ -3639,10 +3797,12 @@ def unattended_write_forge_refusal(forge: Any) -> str | None:
     change that makes the gate read the permit asks this for the forge of the
     repository that the write names.
     """
-    if type(forge) not in providers.AVAILABLE:
+    if not any(type(forge) is cls for cls in providers.AVAILABLE):
         return UNATTENDED_WRITE_UNKNOWN_FORGE_REFUSAL
-    if forge.text_sets_labels is not False:
+    if type(forge).text_sets_labels is not False:
         return UNATTENDED_WRITE_LABEL_TEXT_REFUSAL
+    if type(forge).name not in UNATTENDED_WRITE_FORGE_KINDS:
+        return UNATTENDED_WRITE_FORGE_KIND_REFUSAL
     return None
 
 
@@ -3721,6 +3881,113 @@ def unattended_write_canary_refusal(trigger: Any) -> str | None:
     return None
 
 
+UNATTENDED_WRITE_NO_PINNED_BASE_REFUSAL = (
+    "a proposal under the unattended write permit targets only the base branch that this "
+    "install pins for the repository, and it pins none for this repository"
+)
+UNATTENDED_WRITE_TARGET_NOT_BASE_REFUSAL = (
+    "a proposal under the unattended write permit targets only the base branch that this "
+    "install pins for the repository, and the target of this request is not that branch"
+)
+
+
+def unattended_write_pinned_base_refusal(target: Any, pinned_base: Any) -> str | None:
+    """Why an unattended ``proposal-create`` onto ``target`` is refused under the pinned base rule, or None.
+
+    Row 16 of docs/designs/unattended-write-permit.md: "an unattended
+    `proposal-create` targets only the pinned base branch, and is refused
+    where none is pinned." So this reads the target of the request and the
+    base that the install pins for the repository of the request, and nothing
+    else: no table, no trigger, no forge. ``pinned_base`` is the pin as the
+    broker stores it (``providers.pinned_base``), or None; where the pin is
+    kept and who reads it for the request is the caller's. The pin is
+    compared as it is given: ``parse_pinned_bases`` holds a stored pin to its
+    one spelling at boot, and this rule does not.
+
+    Where none is pinned the write is refused, whatever the target is: a pin
+    that is None, that is no text, or that is empty. A confirmed write is
+    different there: with no pin it is held to no branch, and the target of
+    the request stands (``VcsBroker._refuse_off_base`` answers None).
+
+    The row does not say how the two names are compared, and it does not name
+    a request with no target. Two picks:
+
+    * The compare is the one of the confirmed path
+      (``VcsBroker._refuse_off_base``): the target is held to a branch name,
+      with the white space around it removed, one leading ``refs/heads/`` is
+      removed, and what is left is compared with the pin exactly. ``Main`` is
+      another branch than ``main``, and so is ``heads/main``.
+    * A target that is absent, or that is no acceptable branch name, is not
+      the pinned base, so it is refused. This rule puts no target in for the
+      request.
+
+    Nothing calls this yet. The gate does not read the unattended permit
+    (``profile_vcs_refusal``), so no credential reaches a write under it; the
+    change that makes the gate read the permit asks this for the target of a
+    ``proposal-create`` and the pin of its repository.
+    """
+    if not isinstance(pinned_base, str) or not pinned_base:
+        return UNATTENDED_WRITE_NO_PINNED_BASE_REFUSAL
+    try:
+        named = providers.short_branch(providers.validate_branch(target))
+    except providers.WorkspaceError:
+        return UNATTENDED_WRITE_TARGET_NOT_BASE_REFUSAL
+    if named != pinned_base:
+        return UNATTENDED_WRITE_TARGET_NOT_BASE_REFUSAL
+    return None
+
+
+FINDINGS_QUEUE_WRITE_NO_STREAM_REFUSAL = (
+    "the broker reads no one stream from this credential's trigger, "
+    "so it cannot tell that a write to the findings queue is no canary's"
+)
+FINDINGS_QUEUE_WRITE_CANARY_REFUSAL = (
+    f"a stream whose name ends in {UNATTENDED_WRITE_CANARY_SUFFIX} is a canary's, "
+    "and a canary writes nothing to the findings queue"
+)
+
+
+def findings_queue_write_canary_refusal(trigger: Any) -> str | None:
+    """Why ``trigger`` may not write the findings queue under the suffix rule, or None.
+
+    docs/designs/platform-as-profile-state-homes.md, "What holds a shadow
+    run": the stream of a canary row is the row's own name, which ends in
+    ``-canary``, and the broker refuses each queue write of such a stream,
+    whatever the table says. So this reads the trigger of the verified task
+    credential and nothing else: no table of streams. A stream is the
+    schedule's own name, so it is the part of the trigger's name after
+    ``schedule/``, and a stream that ends in the suffix refuses. A trigger
+    from which this reads no one stream is refused too, as
+    ``unattended_write_canary_refusal`` refuses it and for its reason. This is
+    a second copy of that function's read of the trigger; a test holds the two
+    to one class of answer.
+
+    None is no admit. It says only that the suffix rule does not refuse. The
+    rest of "Who may write" in that design stays with the write route, and
+    this reads none of it: the allowlist of profiles; the trigger's origin
+    ``builtin``; a bound stream that is not empty, as for a report write (this
+    passes a trigger that binds none); and a row for the stream in the table
+    of streams that names the verb.
+
+    Nothing calls this yet. The broker has no route to the findings queue; the
+    change that adds the write route asks this ahead of the table of streams.
+    """
+    name = getattr(trigger, "name", None)
+    bound = getattr(trigger, "stream", "")
+    source, _, stream = name.partition("/") if isinstance(name, str) else ("", "", "")
+    if (
+        source != REPORT_TRIGGER_SCHEDULE_SOURCE
+        or not re.fullmatch(_REPORT_AUDIT_ID, stream)
+        or len(stream) > UNATTENDED_WRITE_SCHEDULE_NAME_MAX
+        or not isinstance(bound, str)
+        or (bound and bound != stream)
+    ):
+        return FINDINGS_QUEUE_WRITE_NO_STREAM_REFUSAL
+    if stream.endswith(UNATTENDED_WRITE_CANARY_SUFFIX):
+        return FINDINGS_QUEUE_WRITE_CANARY_REFUSAL
+    return None
+
+
 def mints_claim_token(role: str, verb: str) -> bool:
     """Whether a ``POST /v1/vcs/<verb>`` answer to ``role`` gets a claim token.
 
@@ -3766,6 +4033,31 @@ def profile_write_record(principal: Any, verb: str, result: Any, repository: str
         if isinstance(url, str) and url:
             record[PROFILE_WRITE_URL_FIELD] = _profile_write_text(url)
     return record
+
+
+def task_audit_keys(principal: Any) -> dict[str, str]:
+    """The task keys of a tool-execution audit record, for ``principal``'s task.
+
+    Read from ``principal.task`` alone, the verified task credential
+    (ProfileTaskGate.admit), never from the request. Empty with no principal
+    or no task. A task gives its id, the credential's id, the profile and the
+    tier; one that a trigger started gives the trigger's name and origin too.
+    Every value is sanitised for a log line as ``profile_write_record``'s are.
+    """
+    task = getattr(principal, "task", None)
+    if task is None:
+        return {}
+    keys = {
+        TASK_AUDIT_TASK_KEY: _profile_write_text(getattr(task, "task", "")),
+        TASK_AUDIT_CREDENTIAL_ID_KEY: _profile_write_text(getattr(task, "jti", "")),
+        TASK_AUDIT_PROFILE_KEY: _profile_write_text(getattr(task, "profile", "")),
+        TASK_AUDIT_TIER_KEY: _profile_write_text(getattr(task, "tier", "")),
+    }
+    trigger = getattr(task, "trigger", None)
+    if trigger is not None:
+        keys[TASK_AUDIT_TRIGGER_KEY] = _profile_write_text(getattr(trigger, "name", ""))
+        keys[TASK_AUDIT_TRIGGER_ORIGIN_KEY] = _profile_write_text(getattr(trigger, "origin", ""))
+    return keys
 
 
 def _profile_write_text(value: Any, max_length: int = PROFILE_WRITE_VALUE_LOG_LENGTH) -> str:
@@ -3843,6 +4135,7 @@ def _validate_role_vcs_verbs(
     gated: frozenset[str] = PROFILE_PERMIT_GATED_VCS_VERBS,
     owned: frozenset[str] = PROFILE_OWNERSHIP_GATED_VCS_VERBS,
     asks_managed_list: Callable[[str, str], bool] = vcs_verb_asks_managed_list,
+    managed_only: Callable[[str, str], bool] = vcs_snapshot_is_managed_only,
 ) -> None:
     """Refuse a ``ROLE_VCS_VERBS`` entry that is not what it appears to be.
 
@@ -3855,8 +4148,11 @@ def _validate_role_vcs_verbs(
     profile entry may hold a verb that the managed list does not gate
     (``vcs_broker.UNGATED_VERBS``) only while ``asks_managed_list``, the
     question ``_dispatch_vcs_post`` asks before it resolves a repository, says
-    yes for that role and verb. Raised at import, as `_validate_route_roles`
-    is, so a mis-edit is a red test.
+    yes for that role and verb. It may hold a role-selected verb
+    (``vcs_broker.ROLE_SELECTED_VERBS``) only while ``managed_only``, the
+    question the dispatch asks before it reads a snapshot's source, says yes
+    for that role and verb. Raised at import, as `_validate_route_roles` is,
+    so a mis-edit is a red test.
     """
     for role, verbs in table.items():
         if role not in CALLER_ROLES:
@@ -3901,10 +4197,10 @@ def _validate_role_vcs_verbs(
     # A role-selected verb reads repositories nobody registered and clones into
     # the broker on the caller's say-so, which is wider than a read of a managed
     # repository. An ungated verb skips the managed list altogether for the MCP
-    # role; the check after this one holds the profile role's.
+    # role. The two checks after this one hold the profile role's verbs of
+    # these two kinds.
     for role, wider in (
         (CALLER_ROLE_MCP, vcs_broker.ROLE_SELECTED_VERBS | vcs_broker.UNGATED_VERBS),
-        (CALLER_ROLE_PROFILE, vcs_broker.ROLE_SELECTED_VERBS),
     ):
         unlisted = table.get(role, frozenset()) & wider
         if unlisted:
@@ -3926,6 +4222,20 @@ def _validate_role_vcs_verbs(
         raise ValueError(
             f"ROLE_VCS_VERBS[{CALLER_ROLE_PROFILE!r}]: {', '.join(unheld)} is not held to the "
             "managed list for the profile role (vcs_verb_asks_managed_list)"
+        )
+    # A role-selected verb in the profile role's set, in the same form: it may
+    # be there only while `managed_only`, the question `_dispatch_vcs_post` asks
+    # before it reads a snapshot's source, says yes for the role and verb. The
+    # conformance row of that hold is the guard of the call site in the dispatch.
+    unheld_selected = sorted(
+        verb
+        for verb in table.get(CALLER_ROLE_PROFILE, frozenset()) & vcs_broker.ROLE_SELECTED_VERBS
+        if not managed_only(CALLER_ROLE_PROFILE, verb)
+    )
+    if unheld_selected:
+        raise ValueError(
+            f"ROLE_VCS_VERBS[{CALLER_ROLE_PROFILE!r}]: {', '.join(unheld_selected)} is not held to a "
+            "managed repository for the profile role (vcs_snapshot_is_managed_only)"
         )
 
 
@@ -4147,8 +4457,8 @@ ROUTE_ROLES: tuple[tuple[str, tuple[str, ...]], ...] = (
     # here and falls back to four (broker_admission.sweep_width).
     (ADMISSION_PATH, (CALLER_ROLE_SHELL,)),
     # The profile role reaches this route, the MCP relay's profile set, the
-    # version-control routes (#4458) and the audit-report store: the Cloud API
-    # relay, the watcher and Pub/Sub routes all stay closed to it.
+    # version-control routes (#4458), the audit-report store and the Cloud API
+    # relay's profile set: the watcher and Pub/Sub routes stay closed to it.
     # The scope role reaches it alone too (scope_policy).
     ("/v1/exec", (CALLER_ROLE_SHELL, CALLER_ROLE_SESSION, CALLER_ROLE_PROFILE, CALLER_ROLE_SCOPE)),
     # The feedback form verb: the sandbox's one way to file a report about
@@ -4158,8 +4468,10 @@ ROUTE_ROLES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("/v1/forge/", (CALLER_ROLE_SHELL,)),
     # The constant, not a literal: required_roles() answers () on a miss and
     # _role_permits then admits every role, so a prefix spelled twice is a
-    # rename away from opening the relay to the gateway.
-    (API_RELAY_PREFIX, (CALLER_ROLE_SHELL,)),
+    # rename away from opening the relay to the gateway. A profile worker
+    # reaches the entries of PROFILE_API_RELAY_RULES alone, for the project of
+    # the task in hand (profile_api_relay_refusal).
+    (API_RELAY_PREFIX, (CALLER_ROLE_SHELL, CALLER_ROLE_PROFILE)),
     # The remote MCP relay belongs to the gateway, where Hermes runs the
     # mcp-remote children; the sandbox has no MCP client. Session pods are not
     # admitted here yet: that is a new read path for them, argued in the change
@@ -4554,6 +4866,27 @@ REPO_READ_CREDENTIAL_ROUTES: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
 def repo_read_credential_permits(method: str, path: str) -> bool:
     """Whether a repository-read credential may make this request (REPO_READ_CREDENTIAL_ROUTES)."""
     return any(method == allowed and pattern.fullmatch(path) for allowed, pattern in REPO_READ_CREDENTIAL_ROUTES)
+
+
+# The version-control verbs of an unattended write, each by name: the three
+# write verbs and the reads that a publish needs
+# (docs/designs/unattended-write-permit.md, row 9). No rule of the broker reads
+# this list yet: the gate does not read the unattended permit, and a report
+# credential is refused on each of the three writes (REPORT_CREDENTIAL_ROUTES).
+# The worker's client sends a report credential on these verbs
+# (credential_proxy_client.UNATTENDED_WRITE_VCS_VERBS, held identical by a
+# test), so the list is here first. A verb that joins the profile role later
+# does not join it.
+UNATTENDED_WRITE_VCS_VERBS = frozenset({
+    "publish",
+    "proposal-create",
+    "proposal-update",
+    "clone",
+    "branch-view",
+    "proposal-list",
+    "proposal-view",
+    "identity",
+})
 
 
 # The one MCP server a credential with a namespace target reaches: the
@@ -5690,6 +6023,30 @@ def _repository_key(repository: str, forge: providers.Forge | None) -> str:
     # The path and host compare case-insensitively; the provider does not,
     # because `gitops_workspace` keeps an entry's `type` exactly as written.
     return f"{forge.name}:" + f"{forge.hosts[0]}/{repository}".lower()
+
+
+# gitops_workspace's list keys, named here for `minter_repository_name`'s callers
+# without importing that module at load.
+MANAGED_REPOS_LIST = "managed_repos"
+CONTEXT_REPOS_LIST = "context_repos"
+PROJECT_REPOS_LIST = "project_repos"
+
+
+def minter_repository_name(repository: str, forge: providers.Forge, lists: tuple[str, ...]) -> str:
+    """`repository` named as its entry in `lists` registers it, for a mint helper's argument.
+
+    The GitHub minter reads its policy at `/etc/minty/<org>/<repo>.yaml`. The
+    operator writes the `<repo>.yaml` key from the entry, and `<org>` is the
+    organization the minter is bound to, so every mint names the repository as
+    registered, with its owner as bound (`gitops_workspace.registered_github_names`).
+    A repository no GitHub entry of those lists names is returned as it came:
+    another forge's, which names nothing to the minter.
+    """
+    import gitops_workspace
+
+    return gitops_workspace.registered_github_names(*lists).get(
+        _repository_key(repository, forge), repository
+    )
 
 
 def repository_is_managed(repository: str, forge: providers.Forge | None = None) -> bool:
@@ -7361,9 +7718,10 @@ class Principal:
     pod: str = ""
     pod_uid: str = ""
     # A profile caller's verified task credential (task_credential.TaskClaims)
-    # and its target as a cluster triple; None without one.
+    # and its target: a cluster triple, or a project alone (#6667,
+    # task_confinement.ProjectTarget); None without one.
     task: Any = None
-    task_target: ClusterTarget | None = None
+    task_target: "ClusterTarget | task_confinement.ProjectTarget | None" = None
     # The verified requester and interactive claims, on the schedule tool's
     # route alone (ScheduleClaims); None on every other route, and without a
     # credential that carries a requester.
@@ -8652,7 +9010,9 @@ class ProfileTaskGate:
 
         Raises TaskCredentialRefused for a credential that is present and
         fails: one that doesn't verify, is bound to another pod, UID, profile
-        or tier, or names a target that isn't a GKE cluster. A report
+        or tier, or names a target that isn't a GKE cluster or a project a
+        GKE context could name. A project target (#6667) is admitted with a
+        ``task_confinement.ProjectTarget``. A report
         credential (no target, ``report_only``) is admitted with no
         ``task_target``; the handler holds it to REPORT_CREDENTIAL_ROUTES. A
         repository-read credential (no target, ``repo_read_only``, #8290) is
@@ -8717,9 +9077,28 @@ class ProfileTaskGate:
             raise TaskCredentialRefused(
                 f"the task credential's target has an attribute this broker does not read (jti {claims.jti})"
             )
+        if claims.target.is_project and claims.target.namespace is not None:
+            # A namespace is held only on a cluster target, so a project
+            # target with one is refused rather than admitted as a project.
+            raise TaskCredentialRefused(
+                f"the task credential's target names no cluster and has a namespace (jti {claims.jti})"
+            )
+        if claims.target.is_project:
+            # A project target (#6667): confined to its project, with no
+            # cluster (task_confinement.ProjectTarget).
+            project = task_confinement.project_target_from_claims(claims.target.project)
+            if project is None:
+                raise TaskCredentialRefused(
+                    f"the task credential's target project is not a GCP project id (jti {claims.jti})"
+                )
+            return _schedule_claims(
+                replace(principal, caller=f"task {claims.task} jti {claims.jti}", task=claims, task_target=project),
+                claims,
+                carry_schedule_claims,
+            )
         if not claims.target.is_cluster:
-            # A target that names a project alone (#6667) is confined by no
-            # rule here yet: refused, never read as a cluster.
+            # The verifier admits no third shape; refused here too, never read
+            # as a cluster.
             raise TaskCredentialRefused(f"the task credential's target names no cluster (jti {claims.jti})")
         target = task_confinement.target_from_claims(
             claims.target.project, claims.target.location, claims.target.cluster
@@ -10503,6 +10882,25 @@ class GoogleApiRelay:
             context=self._tls_context,
         )
 
+    def external_connection(self, entry: mcp_policy.McpServer) -> http.client.HTTPConnection:
+        """A fresh connection for an external entry of `mcp_policy`, with the connect bounded.
+
+        It goes through the proxy that the broker's environment names, or
+        direct with the address check of `mcp_external_transport`. It is the
+        seam a test replaces for an external host, as `connection` is for a
+        Google host.
+
+        This call raises `mcp_external_transport.ProxyRefused` (an `OSError`)
+        for a proxy value that the module does not use, and
+        `mcp_external_transport.NotExternalEntry` (a `ValueError`) for an
+        entry that is not external or has no host. A caller makes this call
+        before `fetch`, so it catches the two classes at this call.
+        `AddressRefused` comes later, from the connect inside `fetch`.
+        """
+        return mcp_external_transport.connection_for(
+            entry, os.environ, context=self._tls_context, timeout=API_RELAY_CONNECT_TIMEOUT_S
+        )
+
     @staticmethod
     def _remaining(deadline: float) -> float:
         remaining = deadline - time.monotonic()
@@ -10520,6 +10918,7 @@ class GoogleApiRelay:
         headers: tuple[tuple[str, str], ...] = (),
         max_bytes: int | None = None,
         deadline_s: float | None = None,
+        external_connection: http.client.HTTPConnection | None = None,
     ) -> ApiRelayResponse:
         """One `GET https://{host}{target}` on the broker's credential, or a POST with `body`.
 
@@ -10540,9 +10939,17 @@ class GoogleApiRelay:
         itself, with the extra headers it chose: the MCP relay's message, and
         the Cloud API relay's read with a body. A Cloud API `GET` passes
         neither, and its request is byte-for-byte what it was.
+
+        `external_connection` is the connection for an external entry of
+        `mcp_policy`, from the method of that name. The request then goes over
+        it and has no `Authorization` line: the caller passes "" for
+        `authorization`, and a value there raises `ValueError` before a
+        connect. The header with the key of the entry comes in `headers`.
         """
+        if external_connection is not None and authorization:
+            raise ValueError(API_RELAY_EXTERNAL_AUTHORIZATION_REFUSED)
         deadline = time.monotonic() + (API_RELAY_DEADLINE_S if deadline_s is None else deadline_s)
-        connection = self.connection(host)
+        connection = self.connection(host) if external_connection is None else external_connection
         try:
             try:
                 connection.connect()
@@ -10564,7 +10971,8 @@ class GoogleApiRelay:
             # header of its own. `Host` is added, because HTTP/1.1 requires it.
             method = API_RELAY_POST if body is not None else api_policy.API_READ_METHOD
             connection.putrequest(method, target, skip_accept_encoding=True)
-            connection.putheader("Authorization", authorization)
+            if external_connection is None:
+                connection.putheader("Authorization", authorization)
             connection.putheader("Accept", API_RELAY_ACCEPT)
             for name, value in headers:
                 connection.putheader(name, value)
@@ -12434,8 +12842,9 @@ def exec_response(result: ExecutionResult, role: str | None) -> tuple[dict[str, 
     a cut (`_withheld_exec_stream`, its shapes in the count); every other role
     gets the command's text as it was
     captured. Nothing else in the reply changes: the exit code, the flags, and
-    `bytesWritten`, which counts the command's own stdout bytes the cap kept,
-    not the length of the redacted text or of the note.
+    `bytesWritten`, which counts the command's own stdout bytes the cap kept
+    (after the Config Connector or gcloud metadata redaction, when one ran),
+    not the length of the tool-output redactor's text or of the note.
     """
     stdout, stderr, redacted = result.stdout, result.stderr, 0
     if role in REDACTED_OUTPUT_ROLES:
@@ -17008,7 +17417,11 @@ class CommandExecutor:
                     ) from exc
             try:
                 result = self._run_forge_helper(
-                    provider, helper, [repository], "credential refresh", log_success=True
+                    provider,
+                    helper,
+                    [minter_repository_name(repository, _provider_forge(provider), (MANAGED_REPOS_LIST,))],
+                    "credential refresh",
+                    log_success=True,
                 )
             except Exception as e:
                 # The helper may have replaced the slot before it failed; a
@@ -17114,7 +17527,10 @@ class CommandExecutor:
         # A vcs `snapshot`'s reservation covers the helper, as it covers the
         # write mint; an uncovered caller takes a transient one (`_execute`).
         result = self._run_forge_helper(
-            provider, helper, [FORGE_READ_ONLY_FLAG, repository], "read-only credential mint"
+            provider,
+            helper,
+            [FORGE_READ_ONLY_FLAG, minter_repository_name(repository, _provider_forge(provider), (CONTEXT_REPOS_LIST, PROJECT_REPOS_LIST))],
+            "read-only credential mint",
         )
         token = result.stdout.strip()
         if not token:
@@ -17163,7 +17579,10 @@ class CommandExecutor:
             # can afford.
             with self.reserve_child_memory():
                 result = self._run_forge_helper(
-                    provider, helper, [FORGE_SWEEP_FLAG, repository], "sweep credential mint"
+                    provider,
+                    helper,
+                    [FORGE_SWEEP_FLAG, minter_repository_name(repository, forge, (MANAGED_REPOS_LIST,))],
+                    "sweep credential mint",
                 )
             token = result.stdout.strip()
             if not token:
@@ -17214,7 +17633,7 @@ class CommandExecutor:
             token = cached()
             if token:
                 return token
-            arguments = [FORGE_WRITE_MINT_FLAG, FORGE_HOST_FLAG, host, repository]
+            arguments = [FORGE_WRITE_MINT_FLAG, FORGE_HOST_FLAG, host, minter_repository_name(repository, forge, (MANAGED_REPOS_LIST,))]
             # A vcs verb's reservation covers the helper, as it covers a
             # refresh; an uncovered caller takes a transient one (`_execute`).
             try:
@@ -18292,6 +18711,11 @@ class _SweepTransport:
     def quota(self) -> "providers.QuotaReading | None":
         return self._inner.quota()
 
+    def retry_after(self) -> float | None:
+        """The wait the forge's last refusal asked for, as the transport under this one read it."""
+        read = getattr(self._inner, "retry_after", None)
+        return read() if callable(read) else None
+
     def _retried(self, call: Callable[[], Any]) -> Any:
         try:
             return call()
@@ -18405,18 +18829,41 @@ VCS_READINGS_OFF_VALUES = frozenset({VCS_READINGS_OFF, "false", "0", "no"})
 VCS_READINGS_ON_VALUES = frozenset({"", "on", "true", "1", "yes"})
 
 
-def readings_sweep_enabled() -> bool:
-    """Whether VCS_READINGS_ENV leaves the readings sweep on (the default)."""
-    value = os.environ.get(VCS_READINGS_ENV, "").strip().lower()
+# What each switch's warning calls the job, and what the job does when its
+# switch is unset.
+VCS_READINGS_JOB = "proposal readings sweep"
+VCS_READINGS_DEFAULT_ON = True
+VCS_PROPOSAL_LISTING_JOB = "shared proposal listing"
+VCS_JOB_STATE_ON = "on"
+VCS_JOB_STATE_OFF = "off"
+
+
+def _job_switch_on(env: str, job: str, default_on: bool) -> bool:
+    """Whether the switch `env` has the background job `job` on.
+
+    Off for a spelling in VCS_READINGS_OFF_VALUES and on for an "on" spelling.
+    Unset is `default_on`, and so is anything else, with a warning.
+    """
+    value = os.environ.get(env, "").strip().lower()
+    if not value:
+        return default_on
     if value in VCS_READINGS_OFF_VALUES:
         return False
-    if value not in VCS_READINGS_ON_VALUES:
-        LOGGER.warning(
-            "%s=%r is neither on nor off; the proposal readings sweep stays on",
-            VCS_READINGS_ENV,
-            _sanitize_for_logging(value),
-        )
-    return True
+    if value in VCS_READINGS_ON_VALUES:
+        return True
+    LOGGER.warning(
+        "%s=%r is neither on nor off; the %s stays %s",
+        env,
+        _sanitize_for_logging(value),
+        job,
+        VCS_JOB_STATE_ON if default_on else VCS_JOB_STATE_OFF,
+    )
+    return default_on
+
+
+def readings_sweep_enabled() -> bool:
+    """Whether VCS_READINGS_ENV leaves the readings sweep on (the default)."""
+    return _job_switch_on(VCS_READINGS_ENV, VCS_READINGS_JOB, VCS_READINGS_DEFAULT_ON)
 
 
 def start_readings_sweep(executor: CommandExecutor, broker) -> None:
@@ -18443,6 +18890,74 @@ def start_readings_sweep(executor: CommandExecutor, broker) -> None:
     CredentialProxyHandler.readings_sweep = sweep
     sweep.start()
     LOGGER.info("proposal readings sweep started")
+
+
+# Whether the broker keeps the shared proposal listing (spec.deployment.env).
+# "off" (or "false", "0", "no": the spellings VCS_READINGS_ENV takes) keeps
+# none and an "on" spelling keeps one. Unset, and for anything else with a
+# warning, it follows the incident count, the only thing that counts from the
+# listing (session_kv_server.py; the watcher's notice reports on that count):
+# on when the count runs, which takes the opt-in VCS_PROPOSAL_LISTING_OPT_IN_ENV
+# and a pull request limit in VCS_PROPOSAL_LISTING_LIMIT_ENV, and off
+# otherwise, so an install that counts nothing from it lists nothing. Off, the
+# broker starts no refresh, makes no forge or identity call for the listing,
+# and refuses `proposal-listing` saying so; an incident count then comes back
+# unknown.
+VCS_PROPOSAL_LISTING_ENV = "CREDENTIAL_PROXY_VCS_PROPOSAL_LISTING"
+# The incident count's two variables (INCIDENT_TRIAGE_OPEN_PR_ENV, whose on
+# value is INCIDENT_TRIAGE_OPEN_PR_ON, and INCIDENT_TRIAGE_MAX_OPEN_PR_ENV in
+# session_kv_server.py). They are set in spec.deployment.env, which the
+# operator also hands the broker, a literal value only, as it hands the
+# agent. The opt-in is on for "true" and nothing
+# else; a whole number above 0 is a limit, and unset, 0, negative or not a
+# number is none, as the session server reads them.
+VCS_PROPOSAL_LISTING_OPT_IN_ENV = "INCIDENT_TRIAGE_OPEN_PULL_REQUEST"
+VCS_PROPOSAL_LISTING_OPT_IN_ON = "true"
+VCS_PROPOSAL_LISTING_LIMIT_ENV = "INCIDENT_TRIAGE_MAX_OPEN_PULL_REQUESTS"
+
+
+def proposal_listing_default_on() -> bool:
+    """Whether the incident count, which counts from the listing, runs: the opt-in on and a limit above 0."""
+    if os.environ.get(VCS_PROPOSAL_LISTING_OPT_IN_ENV, "").strip().lower() != VCS_PROPOSAL_LISTING_OPT_IN_ON:
+        return False
+    try:
+        return int(os.environ.get(VCS_PROPOSAL_LISTING_LIMIT_ENV, "").strip() or 0) > 0
+    except ValueError:
+        return False
+
+
+def proposal_listing_enabled() -> bool:
+    """Whether the broker keeps the shared proposal listing: VCS_PROPOSAL_LISTING_ENV, or the incident count when unset."""
+    return _job_switch_on(VCS_PROPOSAL_LISTING_ENV, VCS_PROPOSAL_LISTING_JOB, proposal_listing_default_on())
+
+
+def start_proposal_listing(executor: CommandExecutor, broker) -> None:
+    """Start the refresh of the shared proposal listing beside the listeners.
+
+    In the roles that build the broker, when `proposal_listing_enabled` says
+    so. It reads what the readings sweep reads, through the same read
+    credential and the broker's forge-call budget: the managed list less
+    `project_repos`, read again on each pass. The broker answers
+    `proposal-listing` from it, and with it off refuses the verb by the
+    switch's name.
+    """
+    if not proposal_listing_enabled():
+        broker.proposal_listings_off = VCS_PROPOSAL_LISTING_ENV
+        LOGGER.info("proposal listing refresh off (%s)", VCS_PROPOSAL_LISTING_ENV)
+        return
+    listing = proposal_listing.ProposalListing(
+        registry=broker.registry,
+        transport_for=lambda forge, repo: sweep_transport_for(
+            executor, forge, repo, budget=getattr(broker, "forge_budget", None)
+        ),
+        managed_repositories=sweep_repositories,
+        budget=getattr(broker, "forge_budget", None),
+    )
+    broker.proposal_listings = listing
+    CredentialProxyHandler.metrics.proposal_listings = listing
+    CredentialProxyHandler.proposal_listings = listing
+    listing.start()
+    LOGGER.info("proposal listing refresh started")
 
 
 def warn_on_credential_reach(broker) -> None:
@@ -18767,6 +19282,23 @@ def api_relay_audit_subcommand(host: str, universe_domain: str) -> str:
     return LABEL_OTHER
 
 
+def schedule_audit_subcommand(message: Any) -> str:
+    """The audit subcommand of one message to the schedule tool.
+
+    The action of a `tools/call` of the tool or its alias when
+    schedule_tool.VERBS lists it, and LABEL_OTHER for every other message: the
+    action is caller text, so only a listed word is a label.
+    """
+    if not isinstance(message, dict) or message.get("method") != mcp_policy.METHOD_TOOLS_CALL:
+        return LABEL_OTHER
+    params = message.get("params")
+    if not isinstance(params, dict) or params.get("name") not in schedule_tool.TOOL_NAMES:
+        return LABEL_OTHER
+    arguments = params.get("arguments")
+    action = arguments.get("action") if isinstance(arguments, dict) else None
+    return action if isinstance(action, str) and action in schedule_tool.VERBS else LABEL_OTHER
+
+
 def api_relay_decoded_query_key(pair: str) -> str:
     """The key of one `key=value` pair of a relayed query, decoded once."""
     return urllib.parse.unquote_plus(pair.partition("=")[0])
@@ -19018,6 +19550,31 @@ def _tool_audit(
     return record
 
 
+def audit_report_audit_status(status: int) -> str:
+    """The audit `status` of an audit-report store request, from the HTTP status of its answer.
+
+    `completed` below 400: the listener's answer to a relayed request, or a
+    declared-intent record that the broker stored or found. `blocked` for 403:
+    the broker refused the caller, by a rule or because the caller names no
+    run. `failed` from 500: the install's repositories could not be read or
+    changed under the request, the store or version control is not configured,
+    the store did not answer, failed or refused the broker, a declared-intent
+    search failed, or the answer could not be read for the caller. `rejected`
+    for each other 4xx: a path, a body or a length that the
+    route does not take; an answer of the listener in that range, relayed (a
+    404 for a report that is not there, a 409); and a declared-intent record
+    that the broker could not make (no repository to search, or a record over
+    the size cap).
+    """
+    if status < HTTPStatus.BAD_REQUEST:
+        return AUDIT_STATUS_COMPLETED
+    if status == HTTPStatus.FORBIDDEN:
+        return AUDIT_STATUS_BLOCKED
+    if status >= HTTPStatus.INTERNAL_SERVER_ERROR:
+        return AUDIT_STATUS_FAILED
+    return AUDIT_STATUS_REJECTED
+
+
 def _known_class(klass: str) -> str:
     """A class for a metric label: one of CLASSES, anything else as interactive,
     so no caller text ever opens a series."""
@@ -19056,6 +19613,8 @@ class ProxyMetrics:
         self._vcs: dict[tuple[str, str, str], int] = {}
         # The forge-call budget whose counts `render` reports; None renders none.
         self.forge_budget: forge_budget.ForgeBudget | None = None
+        # The shared proposal listing whose lag and age `render` reports; None renders none.
+        self.proposal_listings: proposal_listing.ProposalListing | None = None
         self._decision_memory_checks: dict[str, int] = {}
         # The sweep's last reading of each kind, None until the first; a
         # withheld reading leaves the previous one here.
@@ -19440,6 +19999,41 @@ class ProxyMetrics:
                 )
         return lines
 
+    def _proposal_listing_lines(self) -> list[str]:
+        """The shared proposal listing's series, or none when no listing is wired."""
+        listing = self.proposal_listings
+        if listing is None:
+            return []
+        lines = [
+            f"# HELP {VCS_FORGE_JOB_LAG_METRIC} Seconds a job that walks the repository list is behind its timer, by job: 0 while its passes finish inside their interval.",
+            f"# TYPE {VCS_FORGE_JOB_LAG_METRIC} gauge",
+            f'{VCS_FORGE_JOB_LAG_METRIC}{{{VCS_JOB_LABEL}="{forge_budget.JOB_PROPOSAL_LISTING}"}} {listing.lag():.3f}',
+            f"# HELP {VCS_FORGE_PROPOSAL_LISTING_AGE_METRIC} Seconds since the oldest kept listing of a managed repository's open proposals was read. Absent until a repository is listed.",
+            f"# TYPE {VCS_FORGE_PROPOSAL_LISTING_AGE_METRIC} gauge",
+        ]
+        oldest = listing.oldest_age()
+        if oldest is not None:
+            lines.append(f"{VCS_FORGE_PROPOSAL_LISTING_AGE_METRIC} {oldest:.3f}")
+        lines += [
+            f"# HELP {VCS_FORGE_PROPOSAL_LISTING_NONE_METRIC} Managed repositories that have no listing and that the broker would count at the open proposals it last knew there, by reason: the forge refused the repository as missing or not readable (not_found), or its refreshes keep failing and it was never listed or was last listed more than a day ago (failed_refreshes). Past the broker's bound each is unknown instead and is still counted here.",
+            f"# TYPE {VCS_FORGE_PROPOSAL_LISTING_NONE_METRIC} gauge",
+        ]
+        counted = listing.counted_none()
+        for reason in proposal_listing.NONE_REASONS:
+            lines.append(
+                f'{VCS_FORGE_PROPOSAL_LISTING_NONE_METRIC}{{{VCS_NONE_REASON_LABEL}="{reason}"}} {counted.get(reason, 0)}'
+            )
+        lines += [
+            f"# HELP {VCS_FORGE_PROPOSAL_LISTING_UNKNOWN_METRIC} Times proposal-listing answered a managed repository unknown, by reason: one for each repository in each answer, so a request for the whole list adds one per unknown repository. An incident whose count reads such an answer is posted with its count unknown. A refused request adds none.",
+            f"# TYPE {VCS_FORGE_PROPOSAL_LISTING_UNKNOWN_METRIC} counter",
+        ]
+        unknown = listing.unknown_answers()
+        for reason in proposal_listing.UNKNOWN_REASONS:
+            lines.append(
+                f'{VCS_FORGE_PROPOSAL_LISTING_UNKNOWN_METRIC}{{{VCS_NONE_REASON_LABEL}="{reason}"}} {unknown.get(reason, 0)}'
+            )
+        return lines
+
     def render(self) -> str:
         with self._lock:
             invocations = sorted(self._tool_invocations.items())
@@ -19564,7 +20158,7 @@ class ProxyMetrics:
             for resource_name, ratio in sorted(watermark.ratios.items()):
                 lines.append(f'{WATERMARK_RATIO_METRIC}{{{WATERMARK_RESOURCE_LABEL}="{_escape_label_value(resource_name)}"}} {ratio:.6f}')
         lines += [
-            f"# HELP {VCS_REQUESTS_METRIC} Version-control requests brokered, by verb, outcome and provider (the forge the request resolved to; {VCS_PROVIDER_NONE} when the route resolved no built forge: every capabilities request, a host this install serves no forge for, and any exit before the resolve).",
+            f"# HELP {VCS_REQUESTS_METRIC} Version-control requests brokered, by verb, outcome and provider (the forge the request resolved to; {VCS_PROVIDER_NONE} when the route resolved no built forge: every capabilities request but a profile caller's, a host this install serves no forge for, and any exit before the resolve).",
             f"# TYPE {VCS_REQUESTS_METRIC} counter",
         ]
         for (verb, status, provider), count in vcs:
@@ -19574,6 +20168,7 @@ class ProxyMetrics:
                 f'{VCS_PROVIDER_LABEL}="{_escape_label_value(provider)}"}} {count}'
             )
         lines += self._forge_budget_lines()
+        lines += self._proposal_listing_lines()
         lines += [
             f"# HELP {DECISION_MEMORY_CHECKS_METRIC} Stage B OKF decision-memory guard checks evaluated on /v1/vcs/publish, by verdict (allow, warn, block, error).",
             f"# TYPE {DECISION_MEMORY_CHECKS_METRIC} counter",
@@ -19913,6 +20508,9 @@ class BrokerLifecycle:
         sweep = CredentialProxyHandler.readings_sweep
         if sweep is not None:
             sweep.stop()
+        listing = CredentialProxyHandler.proposal_listings
+        if listing is not None:
+            listing.stop()
         idle = CredentialProxyHandler.in_flight.count() == 0
         unsettled = self._has_unsettled_work()
         if idle and not unsettled:
@@ -20037,9 +20635,17 @@ class MetricsHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _control_authorized(self, *, drain_on_reject: bool = False) -> BrokerLifecycle | None:
+    def _control_authorized(self, *, drain_on_reject: bool = False, handoff: bool = True) -> BrokerLifecycle | None:
+        """Return the lifecycle when the request carries the control credential.
+
+        handoff marks the active-standby routes (/control/status, /activate,
+        /drain): they answer only with standby on. The control file is also
+        mounted without standby, so the operator can read the tier-identity
+        probe's results (#9522); there, draining or activating the only broker
+        stays refused, as it was with no control file at all.
+        """
         lifecycle = CredentialProxyHandler.lifecycle
-        if lifecycle is None or lifecycle.control_file is None:
+        if lifecycle is None or lifecycle.control_file is None or (handoff and not lifecycle.enabled):
             if drain_on_reject:
                 drain_request_body(self, CONTROL_MAX_REQUEST_BYTES)
             self.send_error(HTTPStatus.NOT_FOUND)
@@ -20384,6 +20990,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
     draining = threading.Event()
     handoff_draining = threading.Event()
     readings_sweep: vcs_readings.ReadingsSweep | None = None
+    proposal_listings: proposal_listing.ProposalListing | None = None
     lifecycle: BrokerLifecycle | None = None
     in_flight = InFlight()
     # The read-only Cloud API relay's credential and transport. Armed by
@@ -21137,6 +21744,36 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         """Answer a store request that is not relayed; _end_headers drains any PUT body."""
         self._json(status, payload)
 
+    def _task_audit(self, status: str, request_id: str, tool: str, subcommand: str, **fields: Any) -> dict[str, Any]:
+        """The `extra` of one tool-execution audit record, with the caller's task keys.
+
+        The `_tool_audit` mapping for this handler's principal, as the Cloud API
+        relay builds it, with `task_audit_keys` merged in: the keys of the
+        caller's verified task credential, and none for a caller with no task.
+        ``tool`` and ``subcommand`` are closed labels, never caller text. A
+        handler built without a principal (the route tests) gets the record
+        with an empty principal and no task key.
+        """
+        principal = getattr(self, "principal", None)
+        record = _tool_audit(
+            status, request_id,
+            _sanitize_for_logging(principal.describe() if principal else "", max_length=PRINCIPAL_LOG_LENGTH),
+            tool, subcommand,
+            pod=principal.pod if principal else "",
+            broker_tier=broker_tier_of(self.broker_role),
+            klass=admission_class(principal.role) if principal else CLASS_INTERACTIVE,
+            **fields,
+        )
+        record.update(task_audit_keys(principal))
+        return {AUDIT_EXTRA_KEY: record}
+
+    def _audit_report_audit(self, status_word: str) -> dict[str, Any]:
+        """The `extra` of a store request's audit record: its own request id and closed labels alone."""
+        return self._task_audit(
+            status_word, str(uuid.uuid4()), AUDIT_REPORT_AUDIT_TOOL,
+            AUDIT_REPORT_AUDIT_SUBCOMMANDS.get(self.command, LABEL_OTHER),
+        )
+
     def _log_audit_report(self, status: int, outcome: str) -> None:
         # The method, the path, the caller and the status: never the token or a body.
         LOGGER.info(
@@ -21146,6 +21783,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             _sanitize_for_logging(self.principal.describe() if self.principal else "", max_length=PRINCIPAL_LOG_LENGTH),
             int(status),
             outcome,
+            extra=self._audit_report_audit(audit_report_audit_status(int(status))),
         )
 
     def _handle_audit_reports(self) -> None:
@@ -21405,7 +22043,10 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             with role_slot, self._request_slot(admission_class(role)), _declared_record_lock(path):
                 self._declared_intent_admitted(store, path, audit_id, run_id, role)
         except CommandSlotUnavailable as exc:
-            LOGGER.warning("audit-report declared %s: %s", _busy_phrase(exc), exc)
+            LOGGER.warning(
+                "audit-report declared %s: %s", _busy_phrase(exc), exc,
+                extra=self._audit_report_audit(AUDIT_STATUS_BUSY),
+            )
             self._busy(exc, before_admission=True)
 
     def _declared_intent_admitted(
@@ -21730,12 +22371,14 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             gcloud_attribution = None
 
         def audit(status: str, **fields: Any) -> dict[str, Any]:
-            return {
-                AUDIT_EXTRA_KEY: _tool_audit(
-                    status, request_id, principal_label, tool_label, subcommand_label, pod=principal.pod,
-                    broker_tier=broker_tier_of(self.broker_role), klass=admission_class(principal.role), **fields,
-                )
-            }
+            record = _tool_audit(
+                status, request_id, principal_label, tool_label, subcommand_label, pod=principal.pod,
+                broker_tier=broker_tier_of(self.broker_role), klass=admission_class(principal.role), **fields,
+            )
+            # The task keys of a profile caller's verified task credential
+            # (task_audit_keys): none for each other caller.
+            record.update(task_audit_keys(principal))
+            return {AUDIT_EXTRA_KEY: record}
 
         def count(status: str) -> None:
             # Every terminal outcome passes here once: the metric's series and
@@ -21874,11 +22517,16 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         # (cluster_metadata_scope). The describe and node-pool checks run after
         # the gates below, on the argv that will run.
         exclusions = getattr(self, "exclusions", None)
+        # The clause the broker ANDs onto a listing's filter, kept so the
+        # compute metadata rule below sets aside that exact text and judges
+        # only the caller's part (instance_metadata.check_argv).
+        listing_clause: str | None = None
         if exclusions is not None:
             try:
                 if principal.role in LISTING_FILTERED_ROLES:
-                    # A project-wide cluster listing drops excluded clusters for
-                    # these callers (cluster_metadata_scope.scoped_listing_argv).
+                    # A project-wide listing drops excluded clusters and their
+                    # nodes for these callers (cluster_metadata_scope.scoped_listing_argv).
+                    listing_clause = cluster_metadata_scope.listing_clause(argv, exclusions)
                     argv = cluster_metadata_scope.scoped_listing_argv(argv, exclusions)
                 argv = cluster_metadata_scope.scoped_argv(argv, exclusions)
             except scope_exclude.ExcludedCluster as exc:
@@ -21906,8 +22554,8 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         # same keys in JSON, so its node metadata can be read and redacted
         # (container_metadata.forced_json).
         argv = container_metadata.forced_json(argv)
-        # A table read of Config Connector clusters or node pools runs with
-        # each row's kind and its header, so their rows can be told and their
+        # A table read of the Config Connector kinds that carry VM metadata runs
+        # with each row's kind and its header, so their rows can be told and their
         # columns judged, for every caller (config_connector_metadata.kubectl_argv);
         # also before confinement. The header goes after, when the caller
         # asked for none.
@@ -21978,7 +22626,35 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             if principal.task_target is not None:
                 try:
                     target = principal.task_target
-                    self.exclusions.check(target.project, target.location, target.cluster)
+                    if isinstance(target, task_confinement.ProjectTarget) and wants_kubeconfig:
+                        # Row 5: a project task names no cluster, so it is
+                        # given no kubeconfig, and asking for one is refused
+                        # rather than ignored.
+                        LOGGER.warning(
+                            "command outside the task's target request_id=%s principal=%s rule=%s",
+                            request_id, principal_label, RULE_PROJECT_TASK_KUBECONFIG,
+                            extra=audit(AUDIT_STATUS_BLOCKED, rule=RULE_PROJECT_TASK_KUBECONFIG),
+                        )
+                        count(TOOL_STATUS_BLOCKED)
+                        self._json(HTTPStatus.FORBIDDEN, {
+                            "status": "blocked",
+                            "code": "SECURITY_POLICY_BLOCKED",
+                            "rule": RULE_PROJECT_TASK_KUBECONFIG,
+                            "message": (
+                                f"this profile task's target is project {target.project} and no cluster, "
+                                "so it gets no kubeconfig."
+                            ),
+                        })
+                        return
+                    if isinstance(target, task_confinement.ProjectTarget):
+                        # Row 8 of profile-reads-with-no-cluster.md: an excluded
+                        # project, a number entry, or a hold on every cluster
+                        # refuses a project task; a hold on some doesn't.
+                        self.exclusions.check_project(
+                            target.project, os.getenv(scope_policy.MANAGEMENT_PROJECT_ENV, "").strip(),
+                        )
+                    else:
+                        self.exclusions.check(target.project, target.location, target.cluster)
                 except scope_exclude.ExcludedCluster as exc:
                     self._refuse_excluded_cluster(exc, request_id, audit, count)
                     return
@@ -22152,14 +22828,14 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             # compute audit clause, so it is refused here, after the gates
             # had their own rule (instance_metadata.check_log_read).
             try:
-                instance_metadata.check_argv(exec_argv)
+                instance_metadata.check_argv(exec_argv, listing_clause)
                 instance_metadata.check_log_read(exec_argv)
                 container_metadata.check_argv(exec_argv)
             except instance_metadata.MetadataRefusal as exc:
                 self._refuse_instance_metadata(exc, request_id, audit, count)
                 return
-            # A kubectl read of Config Connector clusters or node pools in a
-            # form whose node metadata values can't be taken out (describe, a
+            # A kubectl read of the Config Connector kinds that carry VM metadata
+            # in a form whose metadata values can't be taken out (describe, a
             # template, a watch, a sort on a value), for every caller
             # (config_connector_metadata); kube-proxy applies the same rule to
             # a profile worker's kubectl when it is routed there.
@@ -22259,10 +22935,14 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                     exec_argv, result.stdout, result.stdout_truncated or result.timed_out,
                 )
                 if metadata_count:
-                    result = replace(result, stdout=metadata_stdout, stdout_cut_at=None)
+                    # bytesWritten counts what goes back, as below.
+                    result = replace(
+                        result, stdout=metadata_stdout, stdout_cut_at=None,
+                        stdout_bytes=len(metadata_stdout.encode("utf-8")),
+                    )
                     LOGGER.info("command metadata values redacted request_id=%s values=%d", request_id, metadata_count)
-                # A Config Connector cluster or node pool read's node metadata
-                # values go here, for every caller (config_connector_metadata).
+                # The VM metadata values of a Config Connector read go here, for
+                # every caller (config_connector_metadata).
                 node_stdout, node_outcome = config_connector_metadata.kubectl_redact_output(
                     exec_argv, result.stdout,
                     # Cut by the cap, a timeout, the drain stopping it, or a
@@ -22271,7 +22951,11 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                     node_drop_headers,
                 )
                 if node_outcome is not None and node_stdout is not result.stdout:
-                    result = replace(result, stdout=node_stdout, stdout_cut_at=None)
+                    # bytesWritten counts what goes back, so it can't tell the
+                    # length of a value it replaced.
+                    result = replace(
+                        result, stdout=node_stdout, stdout_cut_at=None, stdout_bytes=len(node_stdout.encode("utf-8")),
+                    )
                 if node_outcome in ("redacted", "withheld"):
                     LOGGER.info("command config connector output %s request_id=%s", node_outcome, request_id)
                 # Its stderr too: gcloud prints an answer it could not decode
@@ -22413,8 +23097,8 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
 
         Shared by the Cloud API relay and the MCP relay; `label` is the first
         word of their audit lines. `audit`, when the caller passes one, builds
-        the `extra` of the failure's record (the Cloud API relay's
-        tool-execution audit mapping).
+        the `extra` of the failure's record (the tool-execution audit mapping
+        of the relay that calls).
         """
         try:
             return self.api_relay.authorization_header()
@@ -22613,15 +23297,17 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         subcommand_label = api_relay_audit_subcommand(host, universe_domain)
 
         def audit(status: str, **fields: Any) -> dict[str, Any]:
-            return {
-                AUDIT_EXTRA_KEY: _tool_audit(
-                    status, request_id, principal_label, API_RELAY_AUDIT_TOOL, subcommand_label,
-                    pod=principal.pod if principal else "",
-                    broker_tier=broker_tier_of(self.broker_role),
-                    klass=admission_class(principal.role) if principal else CLASS_INTERACTIVE,
-                    **fields,
-                )
-            }
+            record = _tool_audit(
+                status, request_id, principal_label, API_RELAY_AUDIT_TOOL, subcommand_label,
+                pod=principal.pod if principal else "",
+                broker_tier=broker_tier_of(self.broker_role),
+                klass=admission_class(principal.role) if principal else CLASS_INTERACTIVE,
+                **fields,
+            )
+            # The task keys of a profile caller's verified task credential
+            # (task_audit_keys): none for each other caller.
+            record.update(task_audit_keys(principal))
+            return {AUDIT_EXTRA_KEY: record}
 
         LOGGER.info(
             "api request_id=%s principal=%s host=%s path=%s",
@@ -22859,8 +23545,9 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             relay_exclusions = getattr(self, "exclusions", None)
             if (decision.rule_id == api_policy.GKE_CLUSTER_LIST_RULE and relay_exclusions is not None
                     and CALLER_ROLE_SHELL in LISTING_FILTERED_ROLES):
-                # The relay is the shell's: its listing drops excluded clusters
-                # only when the shell is among the filtered callers (#7031).
+                # The cluster listing is the shell's (the profile check refuses
+                # the entry): it drops excluded clusters only when the shell is
+                # among the filtered callers (#7031).
                 # The route's pattern fixes the path: v1/projects/<project>/...
                 try:
                     upstream = replace(upstream, body=cluster_metadata_scope.filtered_cluster_list(
@@ -23218,29 +23905,50 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         executor. ``principal.schedule_claims`` holds the verified requester
         and interactive when the caller's credential carried them; nothing
         here acts on them yet, and the answer is the same without them.
+
+        Each answer writes one line, and the line carries the tool-execution
+        audit mapping with the caller's task keys (`_task_audit`), under
+        SCHEDULE_AUDIT_TOOL and `schedule_audit_subcommand`: rejected for a
+        length the route does not take, blocked with the rule for a refusal
+        (SCHEDULE_AUDIT_REFUSAL_RULES, and each answer with the tool off),
+        completed for each other answer.
         """
         request_id = str(uuid.uuid4())
         principal = self.principal
+
+        def audit(status: str, subcommand: str = LABEL_OTHER, **fields: Any) -> dict[str, Any]:
+            return self._task_audit(status, request_id, SCHEDULE_AUDIT_TOOL, subcommand, **fields)
+
         try:
             content_length = int(self.headers.get("Content-Length", "0"))
         except ValueError:
-            LOGGER.warning("schedule rejected request_id=%s reason=content-length", request_id)
+            LOGGER.warning(
+                "schedule rejected request_id=%s reason=content-length", request_id,
+                extra=audit(AUDIT_STATUS_REJECTED),
+            )
             self._json(HTTPStatus.BAD_REQUEST, {"error": "invalid content length"})
             return
         if content_length <= 0 or content_length > self.max_request_bytes:
-            LOGGER.warning("schedule rejected request_id=%s reason=content-length", request_id)
+            LOGGER.warning(
+                "schedule rejected request_id=%s reason=content-length", request_id,
+                extra=audit(AUDIT_STATUS_REJECTED),
+            )
             self._json(
                 HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
                 {"error": "MCP request is empty or exceeds the configured size limit"},
             )
             return
         message = mcp_policy.parse(self.rfile.read(content_length))
+        subcommand_label = schedule_audit_subcommand(message)
         if not self.schedule_tool_enabled:
             # schedule_tool refuses, at import, a relayed server of this name,
             # so the decision is a refusal and the reply its 403, as the
             # relay's handler answers an unknown server.
             decision, _ = mcp_relay_decision(principal, schedule_tool.SCHEDULE_SERVER, message)
-            LOGGER.warning("schedule off request_id=%s rule=%s", request_id, decision.rule_id)
+            LOGGER.warning(
+                "schedule off request_id=%s rule=%s", request_id, decision.rule_id,
+                extra=audit(AUDIT_STATUS_BLOCKED, subcommand_label, rule=decision.rule_id),
+            )
             self._json(
                 HTTPStatus.FORBIDDEN,
                 {
@@ -23257,6 +23965,11 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             request_id,
             _sanitize_for_logging(principal.describe() if principal else "", max_length=PRINCIPAL_LOG_LENGTH),
             _sanitize_for_logging(rule),
+            extra=(
+                audit(AUDIT_STATUS_BLOCKED, subcommand_label, rule=rule)
+                if rule in SCHEDULE_AUDIT_REFUSAL_RULES
+                else audit(AUDIT_STATUS_COMPLETED, subcommand_label)
+            ),
         )
         if reply is None and rule == schedule_tool.METHOD_INITIALIZED:
             self.send_response(HTTPStatus.ACCEPTED)
@@ -23283,16 +23996,30 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         can read; otherwise the upstream POST of the broker's re-serialisation
         of the message, and the passthrough of status and body, with
         `tools/list` cut down to the table. Two audit lines per request, as the
-        Cloud API relay writes them, without that relay's audit mapping.
+        Cloud API relay writes them: one before the decision and one verdict
+        (rejected, blocked, completed for a forwarded answer, or failed). Each
+        carries the tool-execution audit mapping with the caller's task keys
+        (`_task_audit`), under MCP_RELAY_AUDIT_TOOL and the server's name when
+        the table has it, else LABEL_OTHER. The lines that count a redacted or
+        an unreadable reply are no audit lines.
 
         A refusal of a request with an id answers HTTP 200. mcp-remote's SDK
         throws away the body of any non-2xx reply, so a 403 would reach the
         model as a transport error with no rule id in it.
+
+        A request for an external entry (`mcp_policy.is_external`) that the
+        policy allows answers the 403 of a name outside the table. This handler
+        serves the Google entries, and no handler serves an external entry yet.
         """
         principal = self.principal
         request_id = str(uuid.uuid4())
         server_name = urllib.parse.urlsplit(self.path).path[len(mcp_policy.MCP_RELAY_PREFIX) :]
         entry = mcp_policy.server(server_name, universe_domain=self._active_universe_domain())
+        subcommand_label = server_name if entry is not None else LABEL_OTHER
+
+        def audit(status: str, **fields: Any) -> dict[str, Any]:
+            return self._task_audit(status, request_id, MCP_RELAY_AUDIT_TOOL, subcommand_label, **fields)
+
         LOGGER.info(
             "mcp request_id=%s principal=%s server=%s",
             request_id,
@@ -23300,19 +24027,26 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 principal.describe() if principal else "", max_length=PRINCIPAL_LOG_LENGTH
             ),
             _sanitize_for_logging(server_name),
+            extra=audit(AUDIT_STATUS_STARTED),
         )
         try:
             content_length = int(self.headers.get("Content-Length", "0"))
         except ValueError:
             # The two answers /v1/exec gives: 400 for a length that is not a
             # number, 413 for one out of range.
-            LOGGER.warning("mcp rejected request_id=%s reason=content-length", request_id)
+            LOGGER.warning(
+                "mcp rejected request_id=%s reason=content-length", request_id,
+                extra=audit(AUDIT_STATUS_REJECTED),
+            )
             self._json(HTTPStatus.BAD_REQUEST, {"error": "invalid content length"})
             return
         if content_length <= 0 or content_length > self.max_request_bytes:
             # Nothing to drain: a body over the cap is one drain_request_body
             # declines, and an empty length announces none.
-            LOGGER.warning("mcp rejected request_id=%s reason=content-length", request_id)
+            LOGGER.warning(
+                "mcp rejected request_id=%s reason=content-length", request_id,
+                extra=audit(AUDIT_STATUS_REJECTED),
+            )
             self._json(
                 HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
                 {"error": "MCP request is empty or exceeds the configured size limit"},
@@ -23323,14 +24057,29 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         if decision.allowed:
             decision = self._mcp_exclusion_decision(server_name, message) or decision
         if decision.allowed:
-            # A Config Connector cluster or node pool read in a form the broker
-            # can't redact, for every caller (config_connector_metadata).
+            # A read of the Config Connector kinds that carry VM metadata in a form
+            # the broker can't redact, for every caller (config_connector_metadata).
             node_refusal = config_connector_metadata.check_call(server_name, message)
             if node_refusal is not None:
                 decision = command_policy.Decision(allowed=False, rule_id=node_refusal[0], message=node_refusal[1])
+        # What follows an allowed decision is the relay for a Google entry. No
+        # handler serves an external entry yet (mcp_policy.is_external). So a
+        # request that the policy allows for an external entry is refused here,
+        # before the upstream request is built, with the 403 of a server this
+        # relay does not relay: `relayed` is None for it, as it is for a name
+        # outside the table. This goes when the handler for an external entry
+        # is in (docs/designs/external-mcp-servers.md, "Order of the work",
+        # the relay change in Python).
+        relayed = entry
+        if decision.allowed and mcp_policy.is_external(entry):
+            decision = mcp_policy.not_relayed()
+            relayed = None
         if not decision.allowed:
-            LOGGER.warning("mcp blocked request_id=%s rule=%s", request_id, decision.rule_id)
-            reply = mcp_policy.refusal(message, decision) if entry is not None else None
+            LOGGER.warning(
+                "mcp blocked request_id=%s rule=%s", request_id, decision.rule_id,
+                extra=audit(AUDIT_STATUS_BLOCKED, rule=decision.rule_id),
+            )
+            reply = mcp_policy.refusal(message, decision) if relayed is not None else None
             if reply is None:
                 self._json(
                     HTTPStatus.FORBIDDEN,
@@ -23347,13 +24096,16 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         # From here on `server_name` is a table entry and `decision.rule_id` is
         # one of mcp_policy.RELAYED_METHODS, so both are logged as-is.
         if self.api_relay is None:
-            LOGGER.warning("mcp disabled request_id=%s method=%s", request_id, decision.rule_id)
+            LOGGER.warning(
+                "mcp disabled request_id=%s method=%s", request_id, decision.rule_id,
+                extra=audit(AUDIT_STATUS_FAILED),
+            )
             self._json(
                 HTTPStatus.SERVICE_UNAVAILABLE,
                 {"error": "Cloud API relay disabled", "code": "API_RELAY_DISABLED"},
             )
             return
-        authorization = self._relay_authorization("mcp", request_id)
+        authorization = self._relay_authorization("mcp", request_id, audit)
         if authorization is None:
             return
         headers = [("Content-Type", MCP_RELAY_CONTENT_TYPE)]
@@ -23375,6 +24127,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             entry.host,
             entry.path,
             authorization,
+            audit,
             body=body,
             headers=tuple(headers),
         )
@@ -23447,8 +24200,8 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 if node_count:
                     LOGGER.info("mcp node metadata values redacted request_id=%s values=%d", request_id, node_count)
         if refused is None:
-            # A gke Kubernetes read that reaches Config Connector clusters or
-            # node pools loses their node metadata values, for every caller; a
+            # A gke Kubernetes read that reaches the Config Connector kinds that
+            # carry VM metadata loses those values, for every caller; a
             # reply the broker can't redact is refused (config_connector_metadata,
             # docs/designs/config-connector-node-metadata.md).
             node_reply = config_connector_metadata.redact_reply(server_name, message, reply_body)
@@ -23503,6 +24256,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 server_name,
                 upstream.status,
                 code,
+                extra=audit(AUDIT_STATUS_FAILED, duration_ms=duration_ms),
             )
             self._json(HTTPStatus.BAD_GATEWAY, {"error": reason, "code": code})
             return
@@ -23516,6 +24270,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             upstream.status,
             len(reply_body),
             duration_ms,
+            extra=audit(AUDIT_STATUS_COMPLETED, duration_ms=duration_ms, upstream_status=upstream.status),
         )
         self.send_response(upstream.status)
         if reply_body:
@@ -24368,7 +25123,10 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         dispatch has answered, whichever exit it took; the verb label is the
         route table's vocabulary or LABEL_OTHER, never the path, and the
         provider is the forge the dispatch resolved, or VCS_PROVIDER_NONE for
-        every exit it took before one resolved.
+        every exit it took before one resolved. Then writes the request's one
+        tool-execution audit record, with the caller's task keys (`_task_audit`):
+        the verb's label and the outcome's audit word (VCS_AUDIT_STATUSES),
+        never the path, the repository or anything of the body.
         """
         # Hyphens and underscores reach the same route. A caller that guessed
         # the punctuation wrong should not get a 404 that reads as though the
@@ -24376,7 +25134,16 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         verb = self.path[len("/v1/vcs/"):].replace("_", "-")
         self.vcs_provider = VCS_PROVIDER_NONE
         status = self._dispatch_vcs_post(verb)
-        self.metrics.record_vcs(_vcs_verb_label(verb), status, self.vcs_provider)
+        verb_label = _vcs_verb_label(verb)
+        self.metrics.record_vcs(verb_label, status, self.vcs_provider)
+        # As record_vcs counts it: a word outside VCS_STATUSES is a fault of
+        # the broker's own.
+        outcome = status if status in VCS_STATUSES else TOOL_STATUS_ERROR
+        request_id = str(uuid.uuid4())
+        LOGGER.info(
+            VCS_AUDIT_LOG, request_id, verb_label, outcome,
+            extra=self._task_audit(VCS_AUDIT_STATUSES[outcome], request_id, VCS_AUDIT_TOOL, verb_label),
+        )
 
     def _profile_task_bar(
         self, principal: Any, verb: str, payload: dict[str, Any], repository: str
@@ -24664,8 +25431,9 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                     # names every profile verb is already held to, so this adds
                     # knowledge of them and no reach: no repository is
                     # resolved, no forge is called, no credential is spent.
-                    # `capabilities` stays refused to the role. Every other
-                    # role keeps identity's repository requirement.
+                    # The role's `capabilities` is held to the same names
+                    # (vcs_verb_asks_managed_list). Every other role keeps
+                    # identity's repository requirement.
                     return self._answer_managed_repositories()
                 if verb == PROPOSAL_CLAIM_VERB:
                     # Burned before anything else is asked, so a claim whose
@@ -24691,22 +25459,31 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                     batch_refusal = self._batch_repositories_answer(verb, role, payload)
                     if batch_refusal is not None:
                         return batch_refusal
-                role_selected = verb in vcs_broker.ROLE_SELECTED_VERBS and role != CALLER_ROLE_CURATOR
+                managed_only = vcs_snapshot_is_managed_only(role, verb)
+                role_selected = (
+                    verb in vcs_broker.ROLE_SELECTED_VERBS and role != CALLER_ROLE_CURATOR and not managed_only
+                )
                 named, outside = payload.get("repository"), None
                 if role_selected:
                     named, outside = self.vcs.snapshot_source(named)
-                elif verb == "snapshot" and role == CALLER_ROLE_CURATOR:
+                elif managed_only:
                     named, outside = self.vcs.snapshot_source(named)
                     if outside is not None:
                         self._json(
                             HTTPStatus.FORBIDDEN,
                             {
-                                "error": "the curator caller may snapshot only managed repositories",
+                                "error": SNAPSHOT_MANAGED_ONLY_REFUSALS[role],
                                 "code": "REPOSITORY_NOT_MANAGED",
                             },
                         )
                         return TOOL_STATUS_BLOCKED
-                resolves = vcs_verb_asks_managed_list(role, verb) and outside is None and not batch
+                # `proposal-listing` with no repository answers every managed
+                # repository's kept listing from memory: the names are the
+                # broker's own managed list, no repository is resolved and no
+                # forge is called. With a repository it is held to the managed
+                # list like every other verb.
+                every_managed = verb == vcs_broker.PROPOSAL_LISTING_VERB and not payload.get(vcs_broker.PROPOSAL_LISTING_REPOSITORY_FIELD)
+                resolves = vcs_verb_asks_managed_list(role, verb) and outside is None and not batch and not every_managed
                 if resolves:
                     try:
                         forge, repository = self.vcs.registry.resolve(named)
@@ -24838,6 +25615,9 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             return TOOL_STATUS_BLOCKED
         except providers.WorkspaceError as exc:
             self._json(HTTPStatus(exc.status), _redacted_fields(exc))
+            if vcs_broker.VcsBroker.proposal_listing_is_off(exc):
+                # The install's own setting, not a failure of the broker's.
+                return TOOL_STATUS_BLOCKED
             return TOOL_STATUS_ERROR
         except subprocess.CalledProcessError as exc:
             # git's stderr can carry the remote URL with a credential in it, so
@@ -25181,7 +25961,8 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         # connection, as on the metrics listener; the exception would
         # otherwise leave the handler and reach the server's error hook. No
         # audit record is lost: every site logs before its response is
-        # written, and _json guards its own writes. The request read
+        # written (the version-control record follows an answer that _json
+        # wrote), and _json guards its own writes. The request read
         # deadline is armed here, before the request line is read, and
         # lifted once the route returns, so the same bound holds for the
         # first request and for every one a kept-open connection carries
@@ -25586,8 +26367,8 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
     def _refuse_config_connector(
         self, refusal: tuple[str, str], request_id: str, audit: Callable, count: Callable,
     ) -> None:
-        """Answer a kubectl read of Config Connector clusters or node pools in a
-        form whose node metadata values the broker can't take out
+        """Answer a kubectl read of the Config Connector kinds that carry VM
+        metadata in a form whose metadata values the broker can't take out
         (config_connector_metadata.kubectl_refusal). The message is the
         module's own text; it never echoes the caller's argv."""
         rule, message = refusal
@@ -26297,6 +27078,7 @@ def serve(args: argparse.Namespace) -> None:
     def _activate_background() -> None:
         if role in BROKER_ROLES:
             start_readings_sweep(executor, CredentialProxyHandler.vcs)
+            start_proposal_listing(executor, CredentialProxyHandler.vcs)
         if start_slack_callback is not None:
             start_slack_callback()
 

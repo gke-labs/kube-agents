@@ -53,6 +53,7 @@ import http.client
 import json
 import logging
 import math
+import re
 import time
 import urllib.error
 import urllib.parse
@@ -118,6 +119,7 @@ __all__ = [
     "budget_floor",
     "check_budget",
     "conversation_key",
+    "is_option_reply",
     "message_id",
     "parse_reason",
     "refusal_detail",
@@ -189,6 +191,18 @@ INTENT_FIELD = "intent"
 REPLY_TO_FIELD = "replyTo"
 INTENT_CONFIRM = "confirm"
 INTENTS = frozenset({INTENT_CONFIRM})
+# The POST body's optional clicked (``injectRequest.Clicked`` in
+# ``a2a/gateway/inject.go``): the ``messageId`` of a report that the plant
+# route planted on the conversation. The door then delivers the turn as a
+# click on that report, and it sets the root of the report as the turn's
+# replyTo. The door answers 400 when the field comes with a replyTo, an
+# intent, a profile or parameters, or with a text that is not a fixed option
+# reply. This side refuses each of them first (``InjectTask``).
+CLICKED_FIELD = "clicked"
+# The fixed option replies, as the gateway matches them (``optionReplyRE`` in
+# ``a2a/lib/chattext/optionreply.go``): ``apply``, or ``apply Option <letter>``.
+# The whole text must match.
+OPTION_REPLY = re.compile(r"apply(?: Option [A-Z])?")
 
 
 # Transcript entry kinds, as the gateway spells them.
@@ -520,6 +534,11 @@ REASON_HERMES_API_UNREACHABLE = "hermes-api-unreachable"
 # bridge's retry ran out: it answers before any agent runs, so the prompt
 # never reached the persona.
 REASON_HERMES_API_REFUSED = "hermes-api-refused"
+# The hermes turn ran and the model provider failed it with its own server
+# error once Hermes's retries ran out: the API server's X-Hermes-Failure-Reason
+# header named server_error (a 500 or 502) or overloaded (a 503 or 529). The
+# provider broke, not the persona: there is no answer to grade (#9785).
+REASON_HERMES_PROVIDER_ERROR = "hermes-provider-error"
 # The task waited out its deadline behind an earlier turn in the same session
 # and was never sent: the persona never saw the prompt.
 REASON_SESSION_BUSY = "session-busy"
@@ -536,6 +555,7 @@ INFRASTRUCTURE_REASONS = frozenset(
         REASON_WORKER_EVICTED,
         REASON_BUS_SUBSCRIBE_FAILED,
         REASON_HERMES_RATE_LIMITED,
+        REASON_HERMES_PROVIDER_ERROR,
         REASON_HERMES_API_UNREACHABLE,
         REASON_HERMES_API_REFUSED,
         REASON_SESSION_BUSY,
@@ -581,8 +601,11 @@ REASON_CANCELED_BY_REQUEST = "canceled-by-request"
 
 # Why the door answered a ``POST`` with no task id (``refusal`` on the reply,
 # ``a2a/gateway/inject.go``). Branched on rather than matched in the note,
-# which is prose the gateway is free to rewrite. All four are infrastructure:
-# in none of them did an agent see the prompt.
+# which is prose the gateway is free to rewrite. All four are infrastructure
+# for a turn that must start a task: in none of them did an agent see the
+# prompt. A directive can request a turn that starts no task, and the harness
+# then grades the answer: the stop of a stopped ask, and the click of
+# ``option_click`` while a task runs.
 REFUSAL_UNVERIFIED_AUTHOR = "unverified-author"
 REFUSAL_PUBLISH_FAILED = "publish-failed"
 REFUSAL_NO_TASK = "no-task"
@@ -608,7 +631,8 @@ _REFUSAL_DETAIL = {
         "on the bus, so no executor can ever see the prompt"
     ),
     REFUSAL_NO_TASK: (
-        "the gateway answered the turn without starting a task (a steer, a status answer, or a stop)"
+        "the gateway answered the turn without starting a task "
+        "(a steer, a status answer, a stop, or a refused option click)"
     ),
     REFUSAL_NO_ANSWER: "the gateway did not say what it did with the prompt inside its own bound",
     REFUSAL_QUEUED: (
@@ -770,6 +794,11 @@ RETRY_AFTER_HEADER = "Retry-After"
 def conversation_key(run_id: str, case_id: str, repetition: str) -> str:
     """The conversation key for one case's repetition in one run, unprefixed."""
     return KEY_SEPARATOR.join((run_id, case_id, repetition))
+
+
+def is_option_reply(text: str) -> bool:
+    """Whether ``text`` is exactly a fixed option reply (:data:`OPTION_REPLY`)."""
+    return OPTION_REPLY.fullmatch(text) is not None
 
 
 def message_id(run_id: str, case_id: str, repetition: str) -> str:
@@ -1762,16 +1791,16 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 # Called with the port of every request that names one, before it is sent;
 # returns why it must not go, or None. The harness sets it so that a tunnel
-# port another process has taken over gets no request carrying the door's
-# bearer token.
+# port another process has taken over gets no request carrying a bearer
+# token.
 PORT_GUARD: Callable[[int], str | None] | None = None
 
 
-class _PortGuard(urllib.request.BaseHandler):
+class PortGuard(urllib.request.BaseHandler):
     """Refuses a request ``PORT_GUARD`` names before anything is sent.
 
-    The refusal is a ``URLError``, so callers classify it as they do a
-    connection that never opened.
+    The refusal is a ``URLError`` over a ``ConnectionRefusedError``, so
+    callers classify it as they do a connection that never opened.
     """
 
     def http_request(self, request: urllib.request.Request) -> urllib.request.Request:
@@ -1780,14 +1809,14 @@ class _PortGuard(urllib.request.BaseHandler):
         if guard is not None and port:
             reason = guard(port)
             if reason:
-                raise urllib.error.URLError(reason)
+                raise urllib.error.URLError(ConnectionRefusedError(reason))
         return request
 
 
 # ProxyHandler({}): the destination is always a loopback port-forward, and
 # urllib would otherwise honour http_proxy with no bypass for it. Same
 # reasoning as the harness's own opener.
-_OPENER = urllib.request.build_opener(_NoRedirect, urllib.request.ProxyHandler({}), _PortGuard)
+_OPENER = urllib.request.build_opener(_NoRedirect, urllib.request.ProxyHandler({}), PortGuard)
 
 
 def _retry_after(exc: urllib.error.HTTPError) -> float | None:
@@ -1895,12 +1924,21 @@ class InjectTask:
         parameters: dict[str, str] | None = None,
         intent: str = "",
         reply_to: str = "",
+        clicked: str = "",
     ) -> None:
         # Refused here, before anything is sent: a typo would otherwise cost a
         # lease to learn from the door's 400.
         if intent and intent not in INTENTS:
             raise ValueError(
                 f"inject intent {intent!r} is not one the door takes: empty or one of {sorted(INTENTS)}"
+            )
+        # The same for a click: the door answers each of these with a 400.
+        if clicked and (reply_to or intent or profile or parameters):
+            raise ValueError("an inject click takes no replyTo, no intent, no profile and no parameters")
+        if clicked and not is_option_reply(prompt):
+            raise ValueError(
+                "the text of an inject click is a fixed option reply ('apply' or 'apply Option <letter>'), "
+                f"not {prompt!r}"
             )
         self.base_url = base_url.rstrip("/")
         self.conversation = conversation
@@ -1916,6 +1954,12 @@ class InjectTask:
         # The task whose relayed report the turn answers (REPLY_TO_FIELD);
         # empty sends the turn under no report, as every turn was sent before.
         self.reply_to = reply_to
+        # The planted report that the turn clicks (CLICKED_FIELD); empty sends
+        # a typed message, as every turn was sent before.
+        self.clicked = clicked
+        # The entries of the door's answer to the POST. For a turn that
+        # started no task, the gateway's reply is in them.
+        self.answer_entries: list[dict[str, Any]] = []
         # The conversation's session record (its contextId) as the last read
         # the door answered reported it, kept across a transport failure so a
         # caller that has to clean up after the turn still knows its session.
@@ -2023,6 +2067,8 @@ class InjectTask:
             payload[INTENT_FIELD] = self.intent
         if self.reply_to:
             payload[REPLY_TO_FIELD] = self.reply_to
+        if self.clicked:
+            payload[CLICKED_FIELD] = self.clicked
         self.unanswered_post = True
         try:
             body = _request(
@@ -2045,6 +2091,7 @@ class InjectTask:
         self.note = str(body.get("note") or "")
         self.refusal = str(body.get("refusal") or "")
         self.task_id = str(body.get("taskId") or "")
+        self.answer_entries = [entry for entry in body.get("entries") or [] if isinstance(entry, dict)]
         if self.refusal == REFUSAL_QUEUED:
             seqs, notice = [], ""
             for entry in body.get("entries") or []:

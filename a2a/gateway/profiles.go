@@ -121,6 +121,15 @@ const (
 	// has a task running, or a turn waiting at the session cap: the click
 	// starts nothing then. The clicked message keeps its buttons.
 	noticeOptionClickWhileRunning = "a task is still running here; click the option again once it has finished"
+	// noticeOptionClickNoReport refuses a click on an incident option whose
+	// turn would run on a session pod while the gateway holds no report for
+	// the clicked message (unreportedOptionClick): the click starts nothing.
+	// The clicked message keeps its buttons. By the design page the notify
+	// route keeps no triage of an alert, so a click on an alert's option is
+	// expected to get it on that route; one whose report is kept goes on.
+	// The one source of these words: the queued notice of a retry from the
+	// session cap's line carries them too (session_cap_queue.go).
+	noticeOptionClickNoReport = "this button does not work in this thread; say what to apply in your own words"
 	// noticeProfileNoCapability refuses a profile task whose grant couldn't
 	// be minted: its grant carries the tier and target the dispatcher checks.
 	noticeProfileNoCapability = "⚠️ not started: could not mint this task's capability"
@@ -182,7 +191,7 @@ func (g *Gateway) mintTaskCapability(ctx context.Context, taskID, addressee stri
 	if route == nil {
 		return g.mintCapability(ctx, taskID, addressee)
 	}
-	ref, err := capability.NewMinter(g.client.JetStream()).Mint(ctx, taskID, capability.Entry{
+	ref, err := g.capMinter().Mint(ctx, taskID, capability.Entry{
 		Tier:         route.Tier,
 		Scope:        route.Scope,
 		Profile:      route.Profile,
@@ -256,6 +265,17 @@ func topInReplyTo(ts taskStart) string {
 		return ""
 	}
 	return ts.MessageID
+}
+
+// lineParent is the task that delegated a profile child, for its status
+// line (OutMessage.ParentTaskID, #9395), and "" for any other task: a
+// top-level task, a wake, or a child routed to the platform agent or a
+// session, whose line names no profile.
+func lineParent(ts taskStart) string {
+	if ts.Route == nil || ts.Role != taskRoleChild {
+		return ""
+	}
+	return ts.ParentTaskID
 }
 
 // submissionSubject is where a new task is published: a profile's submission
@@ -1130,7 +1150,7 @@ func (g *Gateway) publishDispatchStop(ctx context.Context, ref TaskRef) {
 	ctx, cancel := context.WithTimeout(ctx, dispatchStopWait)
 	defer cancel()
 	if err := g.client.PublishDispatchStop(ctx, ref.Addressee, ref.ID); err != nil {
-		g.log.Error("dispatch stop record failed", "taskId", ref.ID, "profile", ref.Addressee, "err", err)
+		g.log.Error("dispatch stop record failed", lib.LogKeyTask, ref.ID, correlationAttr(ref.CorrelationID), lib.LogKeyProfile, ref.Addressee, "err", err)
 	}
 }
 
@@ -1160,7 +1180,7 @@ func (g *Gateway) cancelWaitingProfileParents(ctx context.Context, rec *SessionR
 				err = g.client.Publish(ctx, lib.TaskInSubject(parent.Addressee, parent.ID), env)
 			}
 			if err != nil {
-				g.log.Error("cancel of a waiting profile parent failed", "taskId", parent.ID, "child", ref.ID, "err", err)
+				g.log.Error("cancel of a waiting profile parent failed", lib.LogKeyTask, parent.ID, correlationAttr(parent.CorrelationID), "child", ref.ID, "err", err)
 				return
 			}
 			rec.MarkCanceled(parent.ID)

@@ -722,6 +722,94 @@ func TestADirectoryEntryIsCurrentOnlyWhenItIsTheSameCard(t *testing.T) {
 	}
 }
 
+// A card carrying a key this operator doesn't render, as a newer operator
+// writes one before a rollback, is stale even when every key it does render
+// matches, at the top level or nested: republishing it clears the field, which
+// a newer gateway would otherwise go on reading (#9485). The same card without
+// the key is current, so nothing republishes in a loop.
+func TestACardWithAKeyThisOperatorDoesNotRenderIsStale(t *testing.T) {
+	p := testAgentProfile("ns", "auditor", func(p *agentv1alpha1.AgentProfile) {
+		p.Spec.ClusterRef = &agentv1alpha1.AgentProfileClusterRef{ProjectID: "p1", Location: "us-east1", Cluster: "prod"}
+	})
+	want := desiredAgentCard(&p)
+	rendered, err := json.Marshal(want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	withKey := func(key string, value any) []byte {
+		var card map[string]any
+		if err := json.Unmarshal(rendered, &card); err != nil {
+			t.Fatal(err)
+		}
+		if parent, field, nested := strings.Cut(key, "."); nested {
+			card[parent].(map[string]any)[field] = value
+		} else {
+			card[key] = value
+		}
+		payload, err := json.Marshal(card)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := json.Marshal(a2aCardEnvelope{Kind: a2aKindAgentCard, Payload: payload})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	plain, err := json.Marshal(a2aCardEnvelope{Kind: a2aKindAgentCard, Payload: rendered})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, tc := range map[string]struct {
+		raw  []byte
+		want bool
+	}{
+		"the rendered card":          {plain, true},
+		"a top-level unrendered key": {withKey("scheduledChildren", "Accept"), false},
+		"an unrendered key, as null": {withKey("scheduledChildren", nil), false},
+		"a nested unrendered key":    {withKey("clusterRef.zone", "us-east1-b"), false},
+	} {
+		entry, err := parseDirectoryEntry(tc.raw)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if got := entry.current(want); got != tc.want {
+			t.Errorf("%s: current = %v, want %v", name, got, tc.want)
+		}
+	}
+
+	withOperatorBusPrincipal(t)
+	agent := a2aTestAgent()
+	q := testAgentProfile(agent.Namespace, "auditor")
+	h := newProfileHarness(t, agent, &q)
+	h.reconcile(agent.Namespace, "auditor")
+	stale, err := json.Marshal(desiredAgentCard(&q))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var card map[string]any
+	if err := json.Unmarshal(stale, &card); err != nil {
+		t.Fatal(err)
+	}
+	card["scheduledChildren"] = "Accept"
+	payload, _ := json.Marshal(card)
+	raw, _ := json.Marshal(a2aCardEnvelope{Kind: a2aKindAgentCard, Payload: payload})
+	entry, err := parseDirectoryEntry(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.dir.entries["auditor"] = entry
+	before := len(h.dir.publishes)
+	h.reconcile(agent.Namespace, "auditor")
+	if len(h.dir.publishes) != before+1 || !h.dir.entries["auditor"].current(desiredAgentCard(&q)) {
+		t.Fatalf("the card with an unrendered key was not republished (publishes %v)", h.dir.publishes)
+	}
+	h.reconcile(agent.Namespace, "auditor")
+	if len(h.dir.publishes) != before+1 {
+		t.Errorf("the republished card was published again: publishes %v", h.dir.publishes)
+	}
+}
+
 // A profile with scripts: the card it publishes reads back as current, so a
 // reconcile doesn't republish it, and a card without them (an operator from
 // before the field) is stale, so the upgraded operator republishes it with
@@ -1025,8 +1113,10 @@ func TestARefusedProfileRendersNothingAndWithdrawsItsCard(t *testing.T) {
 	}
 }
 
-// With no PlatformAgent, or two, a profile cannot bind and renders nothing.
-func TestAProfileWithNoSinglePlatformAgentRendersNothing(t *testing.T) {
+// With no PlatformAgent a profile cannot bind and renders nothing. With two,
+// it binds to the active (oldest) one, and the parked newer agent renders
+// none of it (#9261).
+func TestAProfileBindsToTheNamespacesActivePlatformAgent(t *testing.T) {
 	withOperatorBusPrincipal(t)
 	p := testAgentProfile("lonely", "auditor")
 	h := newProfileHarness(t, &p)
@@ -1035,23 +1125,32 @@ func TestAProfileWithNoSinglePlatformAgentRendersNothing(t *testing.T) {
 		t.Errorf("reason = %q, want %q", c.Reason, reasonAgentProfileNoAgent)
 	}
 
+	// The newer agent's name sorts first, so only the timestamp makes a1
+	// the active one.
 	a1, a2 := a2aTestAgent(), a2aTestAgent()
-	a2.Name = "second"
+	a1.UID, a2.UID = "uid-older", "uid-newer"
+	a1.CreationTimestamp = metav1.NewTime(time.Unix(1_700_000_000, 0))
+	a2.CreationTimestamp = metav1.NewTime(time.Unix(1_700_000_600, 0))
+	a2.Name = "aaa-newer"
 	p2 := testAgentProfile(a1.Namespace, "auditor")
 	h2 := newProfileHarness(t, a1, a2, &p2)
 	h2.reconcile(a1.Namespace, "auditor")
-	if c := condition(h2.profile(a1.Namespace, "auditor"), agentv1alpha1.AgentProfileConditionIdentityReady); c.Reason != reasonAgentProfileManyAgents {
-		t.Errorf("reason = %q, want %q", c.Reason, reasonAgentProfileManyAgents)
+	if c := condition(h2.profile(a1.Namespace, "auditor"), agentv1alpha1.AgentProfileConditionIdentityReady); c.Reason == reasonAgentProfileNoAgent {
+		t.Errorf("a profile beside two agents reads as unbound: %+v", c)
 	}
-	if _, ok := h2.serviceAccount(a1.Namespace, "agentprofile-auditor"); ok {
-		t.Error("a profile that cannot choose between two PlatformAgents created a ServiceAccount")
+	if _, ok := h2.serviceAccount(profileNamespaceName(a1), "agentprofile-auditor-read"); !ok {
+		t.Error("a parked newer agent stopped the profile rendering its ServiceAccount for the active one")
 	}
-	if entries := renderedMapEntries(t, a1, nil); len(entries) == 0 {
-		t.Fatal("precondition")
+	if got := h2.profile(a1.Namespace, "auditor"); got.Status.AgentRef != a1.Name {
+		t.Errorf("status.agentRef = %q, want the active agent %q", got.Status.AgentRef, a1.Name)
 	}
 	profiles, err := boundAgentProfiles(context.Background(), h2.c, a1, false)
+	if err != nil || len(profiles) != 1 {
+		t.Errorf("boundAgentProfiles for the active agent = %v, %v; want the profile", profiles, err)
+	}
+	profiles, err = boundAgentProfiles(context.Background(), h2.c, a2, false)
 	if err != nil || len(profiles) != 0 {
-		t.Errorf("boundAgentProfiles with two agents = %v, %v; want none", profiles, err)
+		t.Errorf("boundAgentProfiles for the parked agent = %v, %v; want none", profiles, err)
 	}
 }
 

@@ -14,8 +14,9 @@ script gets that list from the report job and makes one issue agree with it:
     none                closed or none   nothing
 
 The report cannot say whether some pins are due: a pin that is older than the cadence and
-whose registry read failed, a `build-time` pin by digest whose digest read failed, and a
-pin whose age git did not give. Such a pin is in the
+whose registry read failed or whose pin is a platform digest, a `build-time` pin by digest
+whose digest the report could not compare (the read failed, or the pin is a platform
+digest), and a pin whose age git did not give. Such a pin is in the
 text as "not checked". Alone it opens no issue, and it keeps an open issue open: the
 report cannot say that the pin is current.
 
@@ -44,9 +45,7 @@ Run: GITHUB_TOKEN=... IMAGE_PIN_TRACKING_DATA=... python3 scripts/image_pin_trac
 from __future__ import annotations
 
 import argparse
-import contextlib
 import datetime
-import io
 import json
 import os
 import re
@@ -61,9 +60,7 @@ if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 
 import image_pin_report as report  # noqa: E402
-from github_api import CONNECTION_ERRORS, SERVER_ERROR_FLOOR, TRANSPORT_ERRORS  # noqa: E402
-from github_api import GitHubAPI as BaseGitHubAPI  # noqa: E402
-from github_api import log  # noqa: E402
+from github_api import TRANSPORT_ERRORS, DryRunWrite, GuardedGitHubAPI, Unanswered, log  # noqa: E402
 
 DEFAULT_REPO = "gke-labs/kube-agents"
 REPO_ENV = "GITHUB_REPOSITORY"
@@ -109,7 +106,6 @@ ISSUE_CLOSED = "closed"
 ISSUE_STATE_ALL = "all"
 CLOSE_COMPLETED = "completed"
 PULL_REQUEST_KEY = "pull_request"
-HTTP_GET = "GET"
 # GitHub answers 422 for a label that exists, and for an assignee that it refuses.
 UNPROCESSABLE = 422
 
@@ -146,7 +142,7 @@ BODY = """\
 The weekly image pin report finds pins of `images.json` that are due for a refresh: older than {max_age_days} days, with a newer version or digest upstream, or at any age a {at_once} pin whose tag has a new digest.
 
 {table}
-{not_checked}
+{release_tags}{not_checked}
 ## Steps
 
 The refresh cadence and the steps of a refresh are in [`{refresh_doc}`]({refresh_doc_url}) (Image pins). The report of each week, with each pin, is the job summary of a run of [`image-pin-report.yml`]({runs_url}).
@@ -167,8 +163,9 @@ TABLE_HEAD = (
     "| --- | --- | --- | --- | --- | --- |",
 )
 NOT_CHECKED = (
-    "\nNot checked in this run: {names}. For each, a registry read failed on a pin that is older than "
-    "{max_age_days} days, the digest read failed on a {at_once} pin, or git gave no age. The report cannot say whether these pins are due, so the issue "
+    "\nNot checked in this run: {names}. For each, the pin is older than {max_age_days} days and a registry read failed "
+    "or the pin is a platform digest, the report could not compare the digest of a {at_once} pin, or git gave no age. "
+    "The report cannot say whether these pins are due, so the issue "
     "stays open while one is in this line.\n"
 )
 NEW_COMMENT = "The report of {date} adds to the pins that are due: {names}."
@@ -179,53 +176,12 @@ CLOSE_COMMENT = (
 )
 
 
-class DryRunWrite(RuntimeError):
-    """A dry run tried a request that is not a GET."""
-
-
 class BadData(ValueError):
     """The data of the report job is not what this checkout expects."""
 
 
-class Unanswered(Exception):
-    """A request got a server error or no answer, so GitHub possibly did it. `cause` is the error."""
-
-    def __init__(self, cause):
-        super().__init__(str(cause))
-        self.cause = cause
-
-
-class GitHubAPI(BaseGitHubAPI):
-    def __init__(self, repo, token, dry_run=False, opener=urllib.request.urlopen, sleep=None):
-        extra = {} if sleep is None else {"sleep": sleep}
-        super().__init__(repo=repo, token=token, user_agent=USER_AGENT, opener=self._open, **extra)
-        self.dry_run = dry_run
-        self._send = opener
-        self._no_resend = False
-
-    def _open(self, request):
-        """Send one request and read its body inside the `_no_resend` guard.
-
-        While `_no_resend` is set, a server error or a lost answer (at `urlopen`
-        or during `response.read()`) ends the request: the shared client does
-        not send it again by itself."""
-        try:
-            with self._send(request) as response:
-                raw = response.read()
-            return contextlib.nullcontext(io.BytesIO(raw))
-        except urllib.error.HTTPError as error:
-            if self._no_resend and error.code >= SERVER_ERROR_FLOOR:
-                raise Unanswered(error) from error
-            raise
-        except CONNECTION_ERRORS as error:
-            if self._no_resend:
-                raise Unanswered(error) from error
-            raise
-
-    def request(self, method, path, payload=None, tolerate=()):
-        if self.dry_run and method != HTTP_GET:
-            raise DryRunWrite(f"a dry run does not send {method} {path}")
-        return super().request(method, path, payload, tolerate=tolerate)
+class GitHubAPI(GuardedGitHubAPI):
+    user_agent = USER_AGENT
 
     def labelled_issues(self):
         """Each issue with the label, open and closed, on all pages. The list endpoint also
@@ -349,10 +305,10 @@ def read_data(text, pins, now):
         if not (moved is None or isinstance(moved, bool)) or not isinstance(row["not_checked"], bool):
             raise BadData(f"{name}: digest_moved or not_checked is not a flag")
         # The origin is the one of this checkout, not a value of the data. A pin of such an origin
-        # is in the data at any age: due for a new digest, or not checked for a failed digest read.
+        # is in the data at any age: due for a new digest, or not checked for a digest that the report could not compare.
         at_once = report.due_at_once(origin_of[name])
         # Inside the cadence the report writes two forms only: due (a new digest, checked) and not
-        # checked (the digest read failed).
+        # checked (the digest read failed, or the pin is a platform digest).
         young_form = (moved is True and not row["not_checked"]) or (moved is None and row["not_checked"])
         min_age_days = 0 if at_once and young_form else max_age_days + 1
         if not (age_days is None or (_is_int(age_days) and min_age_days <= age_days <= AGE_MAX_DAYS)):
@@ -426,6 +382,13 @@ def render_body(repo, max_age_days, due, not_checked, now):
         max_age_days=max_age_days,
         at_once=report.DUE_AT_ONCE_TEXT,
         table=table,
+        # `pin` is the tag of this checkout: read_data refuses a row with another one.
+        release_tags="".join(
+            f"\n{line}\n" if line else ""
+            for line in report.release_tag_lines(
+                _code(row["name"]) for row in due if row["digest_moved"] and report.is_release_tag(row["pin"])
+            )
+        ),
         not_checked=(
             NOT_CHECKED.format(names=_names(not_checked), max_age_days=max_age_days, at_once=report.DUE_AT_ONCE_TEXT)
             if not_checked

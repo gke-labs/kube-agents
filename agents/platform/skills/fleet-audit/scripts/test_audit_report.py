@@ -108,6 +108,8 @@ class GitResult:
 
 
 AUDIT = "compliance-audit"
+# The stream whose SOP passes no `--repo`.
+RETROSPECTIVE = "upgrade-retrospective"
 # The pilot stream whose SOP has a declared-intent step, so a stream on which
 # a `declared` list validates. Every stream without such a step rejects the
 # list; compliance-audit is the second stream with one.
@@ -37868,6 +37870,42 @@ class TestLedgerRepositoryChoice(BaseTestCase):
         with self.assertRaises(RuntimeError):
             audit_report.resolve_repo_or_no_forge(AUDIT)
 
+    def test_only_the_upgrade_retrospectives_refusal_leaves_out_the_one_run_remedy(self):
+        # Its SOP passes no `--repo`, so that remedy does not work for it.
+        self.assertEqual(audit_report.NO_ONE_RUN_REPO_AUDITS, {RETROSPECTIVE})
+        self.register(_repo_entries(self.GITOPS, self.TERRAFORM))
+        for audit in audit_report.AUDITS:
+            with self.subTest(audit=audit):
+                with self.assertRaises(audit_report.NoGitOpsRepo) as caught:
+                    audit_report.resolve_repo(audit_id=audit)
+                message = caught.exception.message
+                self.assertIn("acme/gitops, acme/terraform", message)
+                self.assertIn("role: gitops", message)
+                self.assertEqual(
+                    message.endswith("For one run, pass --repo <owner/name>."), audit != RETROSPECTIVE
+                )
+                self.assertEqual("--repo" in str(caught.exception), audit != RETROSPECTIVE)
+
+    def test_each_key_state_keeps_the_one_run_remedy_from_the_upgrade_retrospective_only(self):
+        def refusal(audit):
+            with self.assertRaises(audit_report.NoGitOpsRepo) as caught:
+                audit_report.resolve_repo(audit_id=audit)
+            return caught.exception.message
+
+        def check(remedy):
+            self.assertTrue(refusal(RETROSPECTIVE).endswith(remedy))
+            self.assertTrue(refusal(AUDIT).endswith(f"{remedy} For one run, pass --repo <owner/name>."))
+
+        self.register(_repo_entries(self.GITOPS, self.TERRAFORM))
+        check(audit_report.NO_GITOPS_ROLE_REMEDY)
+        unreadable = RuntimeError("Failed to read ConfigMap platform-agent-gitops-state")
+        with patch("gitops_workspace.gitops_repo_key_text", side_effect=unreadable):
+            check(audit_report.UNREADABLE_GITOPS_KEY_REMEDY)
+        self.register(
+            _repo_entries(self.GITOPS, self.TERRAFORM), self.gitops_key("https://github.com/acme/removed")
+        )
+        check(audit_report.STALE_GITOPS_KEY_REMEDY)
+
     def test_a_key_naming_an_unregistered_repository_is_ignored(self):
         stale = self.gitops_key("https://github.com/acme/removed")
         self.register(_repo_entries(self.GITOPS, self.TERRAFORM), stale)
@@ -38328,6 +38366,35 @@ class TestNoRepositoryChosen(BaseTestCase):
             (audit_report.reports_dir_for(AUDIT, audit_report.NO_FORGE_REPO) / "latest.json").read_text(encoding="utf-8")
         )
         self.assertIn(audit_report.NO_REPOSITORY_CHOSEN_KEY, latest)
+
+    def test_the_upgrade_retrospective_reports_only_the_role_remedy(self):
+        self.addCleanup(audit_report.release_in_flight, RETROSPECTIVE)
+        self.assertEqual(self.run_main(["start", "--audit", RETROSPECTIVE]), 0, self.err)
+        started = self.stdout_json()
+        self.assertEqual(started["mode"], audit_report.NO_FORGE_MODE)
+        self.assertIn("NO REPOSITORY CHOSEN: ", self.err)
+        self.assertNotIn("--repo", self.err)
+        path = audit_report.findings_path_for(RETROSPECTIVE)
+        Path(path).write_text(json.dumps(make_doc(findings=[], audit=RETROSPECTIVE)), encoding="utf-8")
+        finish = ["finish", "--audit", RETROSPECTIVE, "--findings-file", path]
+        self.assertEqual(self.run_main(finish + ["--no-collector-manifest", "the collector crashed"]), 0, self.err)
+        out = self.stdout_json()
+        self.assertEqual(out["status"], audit_report.NO_FORGE_STATUS)
+        record = json.loads(
+            Path(audit_report.chat_report_path_for(RETROSPECTIVE)).read_text(encoding="utf-8")
+        )
+        self.assertEqual([part["text"] for part in record["parts"]], [out["summary"]])
+        decision = audit_report.resolve_reachable_repo(RETROSPECTIVE)
+        notes = (
+            started["no_forge"],
+            out["no_forge"],
+            out[audit_report.NO_REPOSITORY_CHOSEN_KEY]["reason"],
+            out["summary"],
+            audit_report.unreachable_note(decision.unreachable, stored=False),
+        )
+        for note in notes:
+            self.assertIn("role: gitops", note)
+            self.assertNotIn("--repo", note)
 
     def test_an_unregistered_repo_is_still_a_hard_error(self):
         self.assertEqual(self.run_main(["start", "--audit", AUDIT, "--repo", "acme/other"]), 1)

@@ -27,6 +27,11 @@
 # The golang pair is the builder of the Go CLI builder stages below, the same
 # pin the other Go builder stages of the repository take. Nothing of those
 # stages ships but the compiled binaries and the license text of their sources.
+# The tool-notices stage, on the same pair, is not shipped either: the image
+# takes from it the license and notice files of the Go modules those binaries
+# link, and the zip file of the Go module of OpenTofu, which is the source of
+# the tofu binary, with the go.mod and go.sum that tofu-builder compiled it
+# with.
 ARG UBUNTU_IMAGE=ubuntu
 ARG UBUNTU_VERSION=resolute@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
 ARG GOLANG_IMAGE=golang
@@ -376,7 +381,8 @@ RUN OPENTOFU_MODULE=github.com/opentofu/opentofu && \
                 go get "${req}" || exit 1; \
             fi; \
         done && \
-        go build -trimpath -ldflags="-s -w -X github.com/opentofu/opentofu/version.dev=no" -o /out/tofu "${OPENTOFU_MODULE}/cmd/tofu") && \
+        go build -trimpath -ldflags="-s -w -X github.com/opentofu/opentofu/version.dev=no" -o /out/tofu "${OPENTOFU_MODULE}/cmd/tofu" && \
+        tar -czf /out/build-module.tar.gz go.mod go.sum) && \
     cp "${MODULE_CACHE}/${OPENTOFU_MODULE}@v${OPENTOFU_VERSION}/LICENSE" /out/LICENSE && \
     rm -rf /tmp/tofu-build && \
     go version -m /out/tofu && \
@@ -390,6 +396,83 @@ RUN OPENTOFU_MODULE=github.com/opentofu/opentofu && \
         echo "tofu was built with Go '${BUILT_GO}', below the floor ${OPENTOFU_MIN_GO_VERSION}: use a GOLANG_IMAGE and GOLANG_VERSION at or above it" >&2; \
         exit 1; \
     fi
+
+# The license notices of the Go modules that yq, helm, leeway and tofu link.
+# None of the four projects publishes them with a release, so this stage
+# collects them, and it is not shipped. For each program,
+# hack/licenses/binary_notices.sh reads the module list out of the binary that
+# the program's builder stage compiled (`go version -m`: each module, its
+# version and its `h1:` sum), and saves the license and notice files of each
+# of those modules with the go-licenses that hack/licenses/go.mod pins. So the
+# notices are of the modules that ship, at the versions that ship, also after
+# the `go get` of a builder stage raised one, and a pin that moves takes its
+# notices with it. The build fails on a module whose license is not on
+# hack/licenses/allowed-licenses-tools.txt, and on a module with no license
+# file.
+#
+# The source of the modules comes from the module cache of the builder stage,
+# which the RUN mounts and gives to Go as its only proxy: the files the
+# compile read. Go checks each against the sum the binary has for it. For
+# those RUNs the stage sets an HTTP proxy that nothing listens on (the
+# discard port of the loopback address). Without that, go-licenses sends a
+# request for each library to the host that the module path names, to find
+# the address of its license file, which the script does not use; with the
+# proxy each request fails, it logs `Error discovering license URL` for each
+# and goes on. A proxy and not `RUN --network=none`: the Docker of Cloud
+# Build, which builds this image for the presubmit, refuses that flag. The
+# ENV comes after the build of go-licenses, which downloads that tool's
+# modules. GOTOOLCHAIN=local as in the builder
+# stages: the Go here is the Go of the binaries, whose license the notices
+# carry, and the stage downloads no other. One RUN for each program, so a new
+# pin of one does not collect the others again.
+#
+# For tofu the stage also saves the source: OpenTofu has the Mozilla Public
+# License 2.0, whose section 3.2 has a condition on the Source Code Form for a
+# distribution in Executable Form. `--source` puts the zip file of the module
+# that tofu-builder compiled, checked against the sum the binary has, in
+# source/ of the tool's directory: about 8 MB, one file, not unpacked.
+# `--build-module` puts beside it the archive that tofu-builder made of the
+# go.mod and go.sum of the module it compiled tofu in, after the compile and
+# before it removed that module. That go.mod has what the zip file does not:
+# the version the build set for each module, with the floors of the loop
+# there, and the replacements. The script stops unless that go.mod requires
+# each module of the binary at the version the binary has. The two are in an
+# archive, as the zip file is one file: a scanner that reads the filesystem
+# of the image takes a go.mod for a list of what is installed.
+#
+# One file keeps the files of the source from a scanner that reads the
+# filesystem of the image. It does not keep them from a scanner that opens
+# archives. The zip file of OpenTofu 1.13.11 has 5137 files, and among them:
+# go.mod and go.sum, with the versions of OpenTofu's own requirements, which
+# for some modules are below the versions the binary has;
+# website/package-lock.json; 2745 test files (654 `_test.go`, 2091 under a
+# testdata directory), with 3 `.exe` files and 10 zip files of providers that
+# are fixtures; and 6 files with a PEM private key, all of tests (3 `.key`
+# files under internal/backend/remote-state/http/testdata/certs, and 3
+# `_test.go` files). A scanner that opens the archive can report each of
+# these. The counts are of that version and move with OPENTOFU_VERSION.
+FROM --platform=$BUILDPLATFORM ${GOLANG_IMAGE}:${GOLANG_VERSION} AS tool-notices
+ENV GOTOOLCHAIN=local
+COPY hack/licenses/go.mod hack/licenses/go.sum /licenses/
+RUN go -C /licenses build -o /usr/local/bin/go-licenses github.com/google/go-licenses/v2
+COPY hack/licenses/notices.sh hack/licenses/binary_notices.sh hack/licenses/allowed-licenses-tools.txt hack/licenses/go-notice-exceptions.txt /licenses/
+ENV GO_LICENSES_BIN=/usr/local/bin/go-licenses GOPROXY=file:///mnt/modules GOSUMDB=off
+ENV HTTP_PROXY=http://127.0.0.1:9 HTTPS_PROXY=http://127.0.0.1:9 NO_PROXY=
+RUN --mount=type=bind,from=yq-builder,source=/out,target=/mnt/out \
+    --mount=type=bind,from=yq-builder,source=/go/pkg/mod/cache/download,target=/mnt/modules \
+    /licenses/binary_notices.sh /mnt/out/yq /out/licenses/yq
+RUN --mount=type=bind,from=helm-builder,source=/out,target=/mnt/out \
+    --mount=type=bind,from=helm-builder,source=/go/pkg/mod/cache/download,target=/mnt/modules \
+    /licenses/binary_notices.sh /mnt/out/helm /out/licenses/helm
+RUN --mount=type=bind,from=leeway-builder,source=/out,target=/mnt/out \
+    --mount=type=bind,from=leeway-builder,source=/go/pkg/mod/cache/download,target=/mnt/modules \
+    /licenses/binary_notices.sh /mnt/out/leeway /out/licenses/leeway
+RUN --mount=type=bind,from=tofu-builder,source=/out,target=/mnt/out \
+    --mount=type=bind,from=tofu-builder,source=/go/pkg/mod/cache/download,target=/mnt/modules \
+    /licenses/binary_notices.sh --source --build-module /mnt/out/build-module.tar.gz /mnt/out/tofu /out/licenses/tofu
+# Each file readable by every user and each directory open to every user, as
+# the image ships them under /usr/share/licenses, which the image stage opens.
+RUN chmod -R u=rwX,go=rX /out/licenses
 
 # The image continues here, on the apt layer above.
 FROM base
@@ -444,8 +527,8 @@ COPY --from=helm-builder --chmod=0644 /out/LICENSE /usr/share/licenses/helm/LICE
 # more modules than kubectl links. The archive is checked against a digest
 # here (the `.sha256` file beside it), which does not differ by architecture.
 # KUBERNETES_TAR_SHA256 moves with every kubectl version. helm, yq, leeway and
-# tofu publish no license files for the Go modules they link, so the image has
-# each tool's own license only.
+# tofu publish no license files for the Go modules they link: the tool-notices
+# stage collects them, and a COPY below, after tofu, brings them.
 ARG KUBERNETES_TAR_SHA256=bb8a1a397e444de470f559a0e4089bd73f0357ae2bf89331d34878133d3e007e
 COPY deploy/sandbox/check_kubectl_base_path.py /tmp/check_kubectl_base_path.py
 # The wrapper below asks this first, and starts Python only when the context is not registered yet.
@@ -543,6 +626,38 @@ COPY --from=tofu-builder --chmod=0644 /out/LICENSE /usr/share/licenses/tofu/LICE
 RUN test -s /usr/share/licenses/tofu/LICENSE && \
     tofu version
 
+# The license notices of the Go modules that yq, helm, leeway and tofu link,
+# from the tool-notices stage: for each tool a README and third_party/, beside
+# the LICENSE that is there. One COPY for the four, into directories that
+# exist, and after the chmod of the yq and helm directories above, so no
+# later layer holds the files a second time. The RUN proves, for each tool,
+# the README, the license of Go, and the license of the tool's own module
+# among those of the modules it links; and for tofu the one zip file of its
+# source, which the README names with its version, and the archive of the
+# go.mod and go.sum of its build.
+#
+# The RUN also opens /usr/share/licenses and the directory of each of the
+# four. A COPY above with `--chmod=0644` made each of them, and BuildKit gives
+# a directory that a COPY makes the mode of the option, in which only root
+# enters it: the agent, uid 1000, could read no license file of the image. The
+# chmod names the five directories and is not recursive, so it holds no file
+# of an earlier layer a second time. The directories below them come from the
+# tool-notices stage with the modes they have there. These checks run as root
+# and pass on any mode: the `su agent` RUN below, after the login exists,
+# reads the files as the agent.
+COPY --from=tool-notices /out/licenses/ /usr/share/licenses/
+RUN test -s /usr/share/licenses/yq/README && test -s /usr/share/licenses/yq/third_party/go/LICENSE && \
+    test -s /usr/share/licenses/yq/third_party/github.com/mikefarah/yq/v4/LICENSE && \
+    test -s /usr/share/licenses/helm/README && test -s /usr/share/licenses/helm/third_party/go/LICENSE && \
+    test -s /usr/share/licenses/helm/third_party/helm.sh/helm/v3/LICENSE && \
+    test -s /usr/share/licenses/leeway/README && test -s /usr/share/licenses/leeway/third_party/go/LICENSE && \
+    test -s /usr/share/licenses/leeway/third_party/github.com/go-steer/leeway/LICENSE && \
+    test -s /usr/share/licenses/tofu/README && test -s /usr/share/licenses/tofu/third_party/go/LICENSE && \
+    test -s /usr/share/licenses/tofu/third_party/github.com/opentofu/opentofu/LICENSE && \
+    set -- /usr/share/licenses/tofu/source/opentofu-v*.zip && test "$#" -eq 1 && test -s "$1" && \
+    test -s /usr/share/licenses/tofu/source/build-module.tar.gz && \
+    chmod 0755 /usr/share/licenses /usr/share/licenses/yq /usr/share/licenses/helm /usr/share/licenses/leeway /usr/share/licenses/tofu
+
 # In the agent container `python3` resolves through PATH into the Hermes venv,
 # so a shell command there gets these for free; here python3 is the bare base
 # image. Skill scripts that parse YAML (`gke-kueue-troubleshooting/scripts/`)
@@ -562,7 +677,12 @@ RUN test -s /usr/share/licenses/tofu/LICENSE && \
 #
 # Every distribution is pinned, the two named above and the four `requests`
 # depends on, and `--no-deps` with `pip check` fails the build when a bump of
-# one needs another that the list does not carry.
+# one needs another that the list does not carry. The pins are the lines of
+# deploy/sandbox/python/requirements.txt, where Dependabot proposes a bump
+# (.github/dependabot.yml). The build reads the file through a mount of its
+# directory on /srv, a directory the base image has, so no layer holds it.
+# That directory holds the one file, so no other file of deploy/sandbox builds
+# this step again.
 #
 # python3-pip is installed transiently for this RUN and purged right after
 # `pip check`. Nothing installs a package here at run time: no skill or script
@@ -579,22 +699,11 @@ RUN test -s /usr/share/licenses/tofu/LICENSE && \
 # the build fails on a distribution that carries none. It runs after pip is
 # gone, so the directory lists what ships. The script comes from a mount on
 # /mnt, a directory the base image has, so no layer holds it.
-ARG PYYAML_VERSION=6.0.4
-ARG REQUESTS_VERSION=2.34.2
-ARG URLLIB3_VERSION=2.8.0
-ARG CERTIFI_VERSION=2026.11.20
-ARG CHARSET_NORMALIZER_VERSION=3.5.3
-ARG IDNA_VERSION=3.20
 RUN --mount=type=bind,source=hack/licenses,target=/mnt \
+    --mount=type=bind,source=deploy/sandbox/python,target=/srv \
     DEBIAN_FRONTEND=noninteractive apt-get update && \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3-pip && \
-    python3 -m pip install --break-system-packages --no-cache-dir --no-deps \
-      "pyyaml==${PYYAML_VERSION}" \
-      "requests==${REQUESTS_VERSION}" \
-      "urllib3==${URLLIB3_VERSION}" \
-      "certifi==${CERTIFI_VERSION}" \
-      "charset-normalizer==${CHARSET_NORMALIZER_VERSION}" \
-      "idna==${IDNA_VERSION}" && \
+    python3 -m pip install --break-system-packages --no-cache-dir --no-deps -r /srv/requirements.txt && \
     python3 -m pip check && \
     DEBIAN_FRONTEND=noninteractive apt-get purge -y --auto-remove python3-pip && \
     rm -rf /var/lib/apt/lists/* && \
@@ -958,7 +1067,17 @@ COPY --chmod=0644 deploy/sandbox/kubectl-kuberc.yaml /usr/local/share/kube-agent
 # kubectl cannot decode, an option `describe` does not have, or a value the option
 # does not take (`version --client` fails on the first only). It does not show the
 # default took effect: smoke-test.sh section 5 does, on the running image.
-RUN su agent -s /bin/sh -c 'test -r /usr/local/share/kube-agents/kubectl-costs.json && test -r /usr/local/share/kube-agents/kubectl-kuberc.yaml && test ! -w /usr/local/share/kube-agents/kubectl-kuberc.yaml && test ! -w /usr/local/share/kube-agents && /usr/local/bin/kubectl describe --help >/dev/null'
+#
+# The same login reads the license files of the four compiled tools (the
+# tool-notices COPY above): for each the README, the LICENSE and the license
+# of Go, and for tofu the license of its own module, five directories below
+# /usr/share/licenses, the zip file of its source and the archive of the
+# go.mod and go.sum of its build. A directory on one of those paths that only
+# root enters fails the read. The login cannot write the directory of the
+# source. All of it is inside the one quoted command, so a failure of any part
+# fails the build. tests/test_image_tool_notices.py requires this to be the
+# one `RUN su agent` after that COPY: add a later check to this command.
+RUN su agent -s /bin/sh -c 'test -r /usr/local/share/kube-agents/kubectl-costs.json && test -r /usr/local/share/kube-agents/kubectl-kuberc.yaml && test ! -w /usr/local/share/kube-agents/kubectl-kuberc.yaml && test ! -w /usr/local/share/kube-agents && /usr/local/bin/kubectl describe --help >/dev/null && for tool in yq helm leeway tofu; do cat /usr/share/licenses/$tool/README /usr/share/licenses/$tool/LICENSE /usr/share/licenses/$tool/third_party/go/LICENSE >/dev/null || exit 1; done && test -r /usr/share/licenses/tofu/third_party/github.com/opentofu/opentofu/LICENSE && head -c 4 /usr/share/licenses/tofu/source/opentofu-v*.zip >/dev/null && test -r /usr/share/licenses/tofu/source/build-module.tar.gz && test ! -w /usr/share/licenses/tofu/source'
 
 # What the agent's shell actually reads and runs, staged at /opt/defaults for the
 # entrypoint to copy onto the volume (step 1a). Same two-part arrangement as the

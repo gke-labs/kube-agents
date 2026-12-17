@@ -82,7 +82,8 @@ type ScheduleDelivery struct {
 	SilentWhenClean bool `json:"silentWhenClean,omitempty"`
 	// JobKey groups a schedule's posts into one thread per UTC day; it is
 	// part of KV keys and subjects, so a DNS-1123 label. A thread delivery
-	// keeps it as the run's record key and opens no day thread.
+	// keeps it as the run's record key and opens no day thread. An alert
+	// route's chat delivery groups its posts into one thread under it alone.
 	JobKey string `json:"jobKey"`
 	// Platform, ChatID and ThreadID name, for mode thread alone, the
 	// existing thread the result posts into: a thread the gateway itself
@@ -575,7 +576,8 @@ type TriggerStatusReply struct {
 	Found bool `json:"found"`
 	// State is the task's A2A state, and Terminal whether it has ended. A
 	// completed run the gateway fails for want of its stored report answers
-	// failed, with Reason no-stored-report; until such a run's record has
+	// failed, with Reason no-stored-report (no-cluster-in-scope when the
+	// install's scope definitely holds no cluster); until such a run's record has
 	// decided, its terminal is held back for at most three minutes
 	// (working, not Terminal). See a2a/gateway/trigger_ingress.go
 	// handleTriggerStatus.
@@ -593,8 +595,9 @@ type TriggerStatusReply struct {
 	// Reason is why a Terminal task ended: the bare token of the executor's
 	// `reason: <token>[ - detail]` terminal message, never its detail, and
 	// only a token the gateway knows (its reason tables); or, on a completed
-	// run the gateway fails for want of its stored report, no-stored-report.
-	// Omitted otherwise.
+	// run the gateway fails for want of its stored report, no-stored-report,
+	// or no-cluster-in-scope when the install's scope definitely holds no
+	// cluster. Omitted otherwise.
 	// The reconciler stores it on the run (AgentScheduleRun.reason).
 	Reason string `json:"reason,omitempty"`
 	// DeliveryReason is why the report was not posted, or may not have been:

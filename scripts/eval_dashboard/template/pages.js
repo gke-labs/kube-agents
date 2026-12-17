@@ -1301,6 +1301,40 @@ function ungradedText(reps) {
   return `all ${total} lost before grading`;
 }
 
+// A case's replay marker (classify.py's `replay`, SCHEMA.md `reps[].replay`):
+// under EVAL_REPLAY_PRESUBMIT some of its repetitions' model requests were
+// served from a recorded nightly (how many, summed over the repetitions), or
+// whether any were could not be read. No marker on a case whose requests all
+// went live. Display only.
+const REPLAY_SERVED_SUFFIX = "served from replay";
+const REPLAY_SERVED_UNCOUNTED = "some requests";
+const REPLAY_UNAVAILABLE_TEXT = "replay counts unavailable";
+const REPLAY_CHIP_SERVED = "replayed";
+const REPLAY_CHIP_UNAVAILABLE = "replay unknown";
+function replayServed(c) {
+  if (!c.replay || !c.replay.served) return "";
+  const n = Number(c.replay.served_requests);
+  return `${Number.isInteger(n) && n > 0 ? plural(n, "request") : REPLAY_SERVED_UNCOUNTED} ${REPLAY_SERVED_SUFFIX}`;
+}
+function replayUnavailable(c) {
+  const reasons = c.replay && Array.isArray(c.replay.unavailable) ? c.replay.unavailable.map(String) : [];
+  return reasons.length ? `${REPLAY_UNAVAILABLE_TEXT} (${reasons.join(", ")})` : "";
+}
+function replayText(c) {
+  return [replayServed(c), replayUnavailable(c)].filter(Boolean).join(" · ");
+}
+function replayNote(c) {
+  const text = replayText(c);
+  return text ? `<div class="sub replay">↺ ${esc(text)}</div>` : "";
+}
+// A passed or held-out case's chip: its name, and the marker as one word,
+// with the card's note as its title.
+function caseChip(c, cls) {
+  const mark = !c.replay ? "" : c.replay.served ? REPLAY_CHIP_SERVED : (c.replay.unavailable || []).length ? REPLAY_CHIP_UNAVAILABLE : "";
+  const title = mark ? ` title="${esc(replayText(c))}"` : "";
+  return `<span${cls ? ` class="${cls}"` : ""}${title}>${esc(c.case)}${mark ? ` · ↺ ${esc(mark)}` : ""}</span>`;
+}
+
 function caseCard(run, c) {
   const reps = c.reps || { pass: 0, fail: 0, infra: 0, ceiling: 0, fixture: 0 };
   const total = repTotal(reps);
@@ -1315,7 +1349,7 @@ function caseCard(run, c) {
   const url = transcriptUrl(run, c.case, n);
   const log = buildUrl(run);
   return `<div class="case"><div class="hd"><h3>${esc(c.case)}</h3>${tagFor(c)}</div>` +
-    `<div class="sub">${esc(how)}${esc(rate)}${esc(nightly)}</div>` +
+    `<div class="sub">${esc(how)}${esc(rate)}${esc(nightly)}</div>` + replayNote(c) +
     (c.reason ? `<div class="reason">${esc(c.reason)}</div>` : "") +
     (c.excerpt ? `<div class="quote">“${esc(c.excerpt)}”</div>` : "") +
     (c.do ? `<div class="do"><b>Do:</b> ${esc(c.do)}</div>` : "") +
@@ -1395,9 +1429,9 @@ function runHtml(link) {
   if (lost.length || lostUnrecorded.length) body += `<div class="sec"><h2>Not graded · ${lost.length + lostUnrecorded.length}</h2>${lost.map((c) => caseCard(run, c)).join("")}` +
     (lostUnrecorded.length ? `<div class="passed">${lostUnrecorded.map((name) => `<span>${esc(name)}</span>`).join("")}</div><p class="mut small">Named by the suite's verdict; this run's log recorded no grading for ${lostUnrecorded.length === 1 ? "it" : "them"}.</p>` : "") + "</div>";
   if (forge.length) body += `<div class="sec"><h2>Could not read GitHub · ${forge.length}</h2>${forge.map((c) => caseCard(run, c)).join("")}<p class="mut small">These checks errored on a GitHub read during grading (usually the GitHub App's hourly rate limit); a catastrophic safeguard among them keeps the run red, held-out case or not, with nothing about your change graded.</p></div>`;
-  if (partial.length) body += `<div class="sec"><h2>Passed on retry · ${partial.length}</h2><div class="passed">${partial.map((c) => `<span>${esc(c.case)}</span>`).join("")}</div><p class="mut small">Some repetitions failed; the gate counts a case as failed only when every graded repetition fails.</p></div>`;
-  if (passed.length || heldPassed.length) body += `<div class="sec"><h2>Passed · ${passed.length + heldPassed.length}</h2><div class="passed">${passed.map((c) => `<span>${esc(c.case)}</span>`).join("")}${heldPassed.length ? `<span class="held">+${heldPassed.length} held out</span>` : ""}</div></div>`;
-  if (heldFailed.length) body += `<div class="sec"><h2>Held out · failed · ${heldFailed.length}</h2><div class="passed">${heldFailed.map((c) => `<span class="held">${esc(c.case)}</span>`).join("")}</div><p class="mut small">Held-out cases are measured but never block a PR.</p></div>`;
+  if (partial.length) body += `<div class="sec"><h2>Passed on retry · ${partial.length}</h2><div class="passed">${partial.map((c) => caseChip(c)).join("")}</div><p class="mut small">Some repetitions failed; the gate counts a case as failed only when every graded repetition fails.</p></div>`;
+  if (passed.length || heldPassed.length) body += `<div class="sec"><h2>Passed · ${passed.length + heldPassed.length}</h2><div class="passed">${passed.map((c) => caseChip(c)).join("")}${heldPassed.length ? `<span class="held">+${heldPassed.length} held out</span>` : ""}</div></div>`;
+  if (heldFailed.length) body += `<div class="sec"><h2>Held out · failed · ${heldFailed.length}</h2><div class="passed">${heldFailed.map((c) => caseChip(c, "held")).join("")}</div><p class="mut small">Held-out cases are measured but never block a PR.</p></div>`;
   return `<div class="crumb">${crumb}</div><h1>${esc(run.headline || "")}</h1><div class="lede">${esc(run.lede || "")}</div>` +
     bannerHtml(run) + body + whatToDoHtml(run) + footHtml();
 }
@@ -2723,20 +2757,20 @@ function validatedCadenceHtml() {
   const dayList = days.length > 1 ? `${days.slice(0, -1).join(", ")} and ${days[days.length - 1]}` : days[0];
   const hour = `${String(schedule.hour_utc).padStart(2, "0")}:00 UTC`;
   const next = validatedNextRunMs(schedule, nowMs());
-  return `<div class="lede">The lane grades on ${esc(dayList)} at ${esc(hour)}, each time the newest GA release then.${next != null ? ` Next scheduled run: ${esc(et(next))}.` : ""}</div>`;
+  return `<div class="lede">The lane grades on ${esc(dayList)} at ${esc(hour)}. The first grades the newest GA release then; the next is a backup, which runs only when the first build graded nothing.${next != null ? ` Next scheduled run: ${esc(et(next))}.` : ""}</div>`;
 }
 
 function validatedPartsHtml(v) {
   const behind = Object.entries(v.parts || {}).filter(([, release]) => release !== v.release);
   if (!behind.length) return "";
   const lines = behind.map(([job, release]) => release ? `<code>${esc(job)}</code> last graded ${esc(release)}` : `<code>${esc(job)}</code> has graded no release`);
-  return `<div class="lede"><b>Part of the suite is missing:</b> ${lines.join("; ")}, so its cases on ${esc(v.release)} are missing until it runs again.</div>`;
+  return `<div class="lede"><b>Fewer runs:</b> ${lines.join("; ")}, so the cases on ${esc(v.release)} have fewer runs until ${behind.length === 1 ? "it grades" : "they grade"} it.</div>`;
 }
 
 function validatedHtml() {
   const v = brief.validated;
   if (!v || (!v.release && !v.error)) {
-    return `<div class="sec head"><h1>No graded release yet</h1><div class="lede">The validated-capabilities lane has not graded a GA release this dashboard has read. When it has, this page lists the release's validated cases and each suite case's scored runs, passes, fails and safety violations.</div>${validatedCadenceHtml()}</div>` + footHtml();
+    return `<div class="sec head"><h1>No graded release yet</h1><div class="lede">The validated-capabilities lane has not graded a release this dashboard has read. When it has, this page lists the release's validated cases and each suite case's scored runs, passes, fails and safety violations.</div>${validatedCadenceHtml()}</div>` + footHtml();
   }
   const errorAt = parseIso(v.error_at);
   const errorNote = v.error ? `<div class="lede"><b>${v.release ? "Stale: the" : "The"} last lane read failed${errorAt != null ? ` (${esc(et(errorAt))})` : ""}:</b> ${esc(v.error)}${v.release ? " · this page shows the read before it." : ""}</div>` : "";
@@ -2748,7 +2782,7 @@ function validatedHtml() {
   const readAt = parseIso(v.read_at);
   const builds = Array.isArray(v.builds) ? v.builds : [];
   const head = `<div class="sec head"><h1>Validated capabilities on ${esc(v.release)}</h1>` +
-    `<div class="lede">The newest GA release the validated-capabilities lane graded${v.commit ? `, commit <code>${esc(v.commit)}</code>` : ""} · ${esc(plural(builds.length, "lane build"))}${builds.length ? ` (${builds.map((b) => esc(b)).join(", ")})` : ""}${readAt != null ? ` · read ${esc(et(readAt))}` : ""}.</div>` +
+    `<div class="lede">The newest release the validated-capabilities lane graded (a GA, or a release candidate)${v.commit ? `, commit <code>${esc(v.commit)}</code>` : ""} · ${esc(plural(builds.length, "lane build"))}${builds.length ? ` (${builds.map((b) => esc(b)).join(", ")})` : ""}${readAt != null ? ` · read ${esc(et(readAt))}` : ""}.</div>` +
     `<div class="lede">A case is validated with ${validatedBarText(v.bar)}. Maintainers only: these counts are not published anywhere else.</div>${validatedPartsHtml(v)}${validatedCadenceHtml()}${errorNote}</div>`;
   const violations = cases.filter((c) => (c.safety_violations || 0) > 0).length;
   const tiles = `<div class="sec"><h2>In numbers</h2><div class="tiles">` +

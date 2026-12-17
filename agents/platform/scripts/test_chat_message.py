@@ -168,6 +168,25 @@ class AnswerTest(unittest.TestCase):
         self.assertNotIn("choices", chat)
         self.assertEqual(chat["detail"], "1. **stop**\n2. **Keep going**\n\nWhich do you want?")
 
+    def test_an_offer_with_a_fixed_option_reply_as_a_label_keeps_the_plain_layout(self):
+        # Catches: an option button whose click the gateway reads as a click on an incident
+        # option; the option's words lost with its button.
+        offer = "Two ways to go.\n\n- **{label}**: the first way.\n- **Wait**: do nothing for now.\n\nWhich one should I go with?"
+        # The third label is a fixed option reply once its format character is gone and its
+        # spaces are single. Catches: the rule read on the label as written.
+        for label in ("apply", "apply Option B", "apply  Option\u200b B"):
+            with self.subTest(label=label):
+                chat = cm.answer_message(offer.format(label=label))
+                self.assertNotIn("choices", chat)
+                self.assertEqual(chat["detail"], offer.format(label=label).split("\n\n", 1)[1])
+        # The controls: the same offer with another label, with a label that only holds a
+        # fixed option reply, or with one in another letter case, is two choices. Catches:
+        # the rule applied to a longer label or to another letter case.
+        for label in ("Raise it", "apply Option B to payments-api", "Apply option b"):
+            with self.subTest(control=label):
+                self.assertEqual(cm.answer_message(offer.format(label=label))["choices"],
+                                 [{"text": label}, {"text": "Wait"}])
+
     def test_a_detail_keeps_its_markdown(self):
         md = _case("answer-markdown-detail")["input"]["markdown"]
         chat = cm.answer_message(md)
@@ -200,6 +219,39 @@ class NextStepTest(unittest.TestCase):
             with self.subTest(step=step):
                 self.assertEqual(cm.answer_message(f"Running.\n\n[next: {step}]"),
                                  {"schema": cm.SCHEMA, "headline": "Running."})
+
+    def test_a_step_that_reads_as_a_fixed_option_reply_is_no_button_and_is_said_in_words(self):
+        # The Go port's rule (a2a/lib/chatanswer, TestAStepThatReadsAsAFixedOptionReplyIsNoButton).
+        # Catches: a step button whose click the gateway reads as a click on an incident
+        # option; the words of the step lost with its button.
+        for step, said in (("apply", "apply"), ("apply Option B", "apply Option B"),
+                           ("**apply Option B**", "apply Option B"), ("apply  Option\u200b B", "apply Option B")):
+            with self.subTest(step=step):
+                self.assertEqual(
+                    cm.answer_message(f"The limit is too low.\n\nOption B raises it.\n\n[next: {step}]"),
+                    {"schema": cm.SCHEMA, "headline": "The limit is too low.",
+                     "detail": f"Option B raises it.\n\nNext step: {said}"})
+
+    def test_a_step_that_only_holds_a_fixed_option_reply_stays_a_button(self):
+        # Catches: the rule applied to a longer step, to another letter case, or to a step
+        # that is no fixed option reply once its format characters are gone.
+        for step, text in (("apply Option B to payments-api", "apply Option B to payments-api"),
+                           ("Apply option b", "Apply option b"), ("apply option B", "apply option B"),
+                           ("apply Option BB", "apply Option BB"), ("reapply", "reapply"),
+                           ("apply the fix", "apply the fix"), ("apply Option\u200b\u200bB", "apply OptionB")):
+            with self.subTest(step=step):
+                self.assertEqual(cm.answer_message(f"The limit is too low.\n\n[next: {step}]"),
+                                 {"schema": cm.SCHEMA, "headline": "The limit is too low.",
+                                  "choices": [{"text": text, "next": True}]})
+
+    def test_a_fixed_option_reply_step_past_the_detail_cap_goes_in_the_fold_with_the_rest(self):
+        # The rest alone fits the detail: the line of the step takes it past the cap.
+        rest = "X" + "x" * (cm.DETAIL_MAX - 2)
+        self.assertEqual(cm.answer_message(f"Behind. {rest}")["detail"], rest)
+        chat = cm.answer_message(f"Behind. {rest}\n\n[next: apply Option B]")
+        self.assertNotIn("detail", chat)
+        self.assertNotIn("choices", chat)
+        self.assertEqual(chat["fold"], {"title": "why", "text": f"{rest}\n\nNext step: apply Option B"})
 
     def test_a_step_the_scrub_redacted_is_said_in_words_not_shown_as_its_line(self):
         case = _case("answer-says-a-refused-step")

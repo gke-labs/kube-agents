@@ -11,7 +11,7 @@ import urllib.error
 import urllib.request
 
 os.environ["PUBSUB_HOME_CHANNEL"] = "none"
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -124,7 +124,7 @@ ALERT_BLOCK_TOKENS = (
     (r"<\s*/\s*untrusted_memory_data\b[^>]*>", "[/untrusted_memory_data_tag]"),
     (r"<\s*untrusted_memory_data", "[untrusted_memory_data_tag"),
     (r"<\s*/\s*untrusted_memory_data", "[/untrusted_memory_data_tag"),
-    (r"\[SECURITY NOTICE:", "[SECURITY_NOTICE_TEXT:"),
+    (r"\[\s*SECURITY\s+NOTICE\s*:", "[SECURITY_NOTICE_TEXT:"),
 )
 ALERT_BLOCK_PATTERNS = tuple(
     (re.compile(pattern, re.IGNORECASE), replacement) for pattern, replacement in ALERT_BLOCK_TOKENS
@@ -162,13 +162,79 @@ ALERT_BLOCK_SEPARATOR = "\n\n"
 ROUTE_SENDER_KEY = "sender"
 MAX_SENDER_NAME_CHARS = 40
 SENDER_NAME_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?")
-# The routes that the product ships, by the name of the route. The list is fixed here: no
-# setting of an install adds a name to it. The match is by the name only, so a route that
-# an admin creates under a name of the list counts as a route of the product. Today the
-# list holds the route of the stockout investigator
+# The routes that the product ships. The list is fixed here: no setting of an install adds
+# a route to it. The name alone does not make a route a route of the product, because any
+# plugin of an install can set a route under that name. A route counts only when its name,
+# each fixed setting and its `filter` are the shipped ones, and it has no key that the
+# shipped route does not have (is_first_party_route). The settings that an install chooses
+# stay free: the cluster in `filter`, and the keys of `install_keys`. Today the list holds
+# the route of the stockout investigator
 # (agentplugins/gke-stockout-investigator/templates/agentplugin.yaml and
-# charts/kube-agents/templates/plugins.yaml).
-FIRST_PARTY_ROUTES = frozenset({"gke_stockout_alerts"})
+# charts/kube-agents/templates/plugins.yaml); test_route_sender.py holds this copy equal
+# to those two templates.
+ROUTE_FILTER_KEY = "filter"
+# The place of the cluster name in the shipped form of a filter, the quote that ends the
+# name, and the characters that the name can hold. A name with a space, a quote or an
+# operator is no name: the filter reader splits its text at ` or ` and ` and ` before it
+# reads a quote, so such a name would add a clause to the filter.
+FILTER_CLUSTER_MARK = "{cluster}"
+FILTER_QUOTE = "'"
+FILTER_CLUSTER_NAME_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.")
+STOCKOUT_ROUTE = "gke_stockout_alerts"
+STOCKOUT_ROUTE_FIXED = {
+    "deliver": "log",
+    "agent_profile": "platform",
+    "dispatch": "kanban",
+    "prompt": (
+        "GKE Scale-up Failure Alert.\n"
+        "Judge whether this is a real, active capacity constraint or scale-up failure or a "
+        "duplicate/stale signal, and if it is real, diagnose it and propose a GitOps "
+        "remediation PR (or post a chat-only diagnostic report if no GitOps repository is "
+        "configured).\n"
+        "Alert Details: {__raw__}"
+    ),
+    "query": (
+        '(log_id("test-stockout") OR '
+        'log_id("container.googleapis.com/cluster-autoscaler-visibility")) AND '
+        '(jsonPayload.messageId:("scale.up.error.out.of.resources" OR '
+        '"scale.up.error.quota.exceeded" OR "scale.up.error.ip.space.exhausted" OR '
+        '"scale.up.no.scale.up") OR jsonPayload.noDecisionStatus.noScaleUp:* OR '
+        'jsonPayload.resultInfo.results.errorMsg.messageId:("scale.up.error.out.of.resources" OR '
+        '"scale.up.error.quota.exceeded" OR "scale.up.error.ip.space.exhausted" OR '
+        '"scale.up.no.scale.up"))'
+    ),
+    "deduplicate_fields": [
+        ["resource.labels.project_id", "jsonPayload.resource.labels.project_id"],
+        ["resource.labels.location", "jsonPayload.resource.labels.location"],
+        ["resource.labels.cluster_name", "jsonPayload.resource.labels.cluster_name"],
+        "jsonPayload.noDecisionStatus.noScaleUp.unhandledPodGroups.0.podGroup.samplePod.namespace",
+        "jsonPayload.noDecisionStatus.noScaleUp.unhandledPodGroups.0.podGroup.samplePod.controller.kind",
+        "jsonPayload.noDecisionStatus.noScaleUp.unhandledPodGroups.0.podGroup.samplePod.controller.name",
+    ],
+    "skills": ["gkestockoutinvestigator:gke-stockout-investigator"],
+}
+STOCKOUT_ROUTE_FILTER = (
+    "resource.labels.cluster_name == '{cluster}' and "
+    "jsonPayload.noDecisionStatus.noScaleUp.unhandledPodGroups.0.podGroup.samplePod.controller.name != '' "
+    "or jsonPayload.resource.labels.cluster_name == '{cluster}' and "
+    "jsonPayload.noDecisionStatus.noScaleUp.unhandledPodGroups.0.podGroup.samplePod.controller.name != ''"
+)
+STOCKOUT_ROUTE_INSTALL_KEYS = frozenset(
+    {"threshold_count", "threshold_window_seconds", "subscription", "topic", "sink"}
+)
+
+
+class ShippedRoute(NamedTuple):
+    """One route that the product ships: what is fixed in it, and what an install chooses."""
+
+    fixed: Dict[str, Any]
+    filter_form: str
+    install_keys: frozenset
+
+
+FIRST_PARTY_ROUTES = {
+    STOCKOUT_ROUTE: ShippedRoute(STOCKOUT_ROUTE_FIXED, STOCKOUT_ROUTE_FILTER, STOCKOUT_ROUTE_INSTALL_KEYS),
+}
 NO_SENDER_WARNING = (
     "PubSub: route '%s' names no sender. It still runs in this release. A later release "
     "starts no run for a route that names no sender. Before that upgrade, add "
@@ -181,6 +247,27 @@ INVALID_SENDER_WARNING = (
     "later release starts no run for it. Before that upgrade, change the name, or remove "
     "the route."
 )
+NOT_THE_SHIPPED_ROUTE_WARNING = (
+    "PubSub: route '%s' has the name of a route that the product ships, but %s, so it "
+    "counts as a route of this install. If it is the product's route, the chart that ships "
+    "it and this plugin are of different releases, or a setting of this install changed "
+    "it: bring both to one release, or take the change out."
+)
+# Two or more routes that name one sender. The first value is the list of the route names
+# (each in ROUTE_NAME_FORM, with ROUTE_NAME_SEPARATOR between two names), the second is the
+# sender name.
+SAME_SENDER_WARNING = (
+    "PubSub: routes %s name the same sender '%s'. They run as before. A sender is one "
+    "system that sends alerts, and a later release gives the runs of one sender one rate "
+    "limit, which these routes then share. If their alerts come from different systems, "
+    "give each route a `sender` of its own."
+)
+ROUTE_NAME_FORM = "'%s'"
+ROUTE_NAME_SEPARATOR = ", "
+# What NOT_THE_SHIPPED_ROUTE_WARNING says about the first difference. Each names a key and
+# no value.
+SHIPPED_ROUTE_EXTRA_KEY = "it has the key `%s`, which the shipped route does not have"
+SHIPPED_ROUTE_OTHER_VALUE = "its `%s` is not the shipped one"
 
 # Hermes asks every platform plugin whether its dependencies are present. This one
 # speaks HTTP to the broker with the standard library and needs nothing installed.
@@ -208,6 +295,39 @@ def is_sender_name(value: Any) -> bool:
         and len(value) <= MAX_SENDER_NAME_CHARS
         and SENDER_NAME_RE.fullmatch(value) is not None
     )
+
+
+def _is_shipped_filter(value: Any, filter_form: str) -> bool:
+    """Whether `value` is `filter_form` with one cluster name in each place of the mark."""
+    start = filter_form.partition(FILTER_CLUSTER_MARK)[0]
+    if not isinstance(value, str) or not value.startswith(start):
+        return False
+    cluster = value[len(start):].partition(FILTER_QUOTE)[0]
+    if not cluster or not FILTER_CLUSTER_NAME_CHARS.issuperset(cluster):
+        return False
+    return value == filter_form.replace(FILTER_CLUSTER_MARK, cluster)
+
+
+def shipped_route_difference(name: str, sub_cfg: dict) -> Optional[str]:
+    """Why a route with the name of a shipped route is not that route, or None when it is.
+
+    The answer names a key and no value. The name must be one of FIRST_PARTY_ROUTES.
+    """
+    shipped = FIRST_PARTY_ROUTES[name]
+    for key in sub_cfg:
+        if key != ROUTE_FILTER_KEY and key not in shipped.fixed and key not in shipped.install_keys:
+            return SHIPPED_ROUTE_EXTRA_KEY % (key,)
+    for key, value in shipped.fixed.items():
+        if key not in sub_cfg or sub_cfg[key] != value:
+            return SHIPPED_ROUTE_OTHER_VALUE % key
+    if not _is_shipped_filter(sub_cfg.get(ROUTE_FILTER_KEY), shipped.filter_form):
+        return SHIPPED_ROUTE_OTHER_VALUE % ROUTE_FILTER_KEY
+    return None
+
+
+def is_first_party_route(name: str, sub_cfg: dict) -> bool:
+    """Whether the route is one that the product ships: by its name AND its settings."""
+    return name in FIRST_PARTY_ROUTES and shipped_route_difference(name, sub_cfg) is None
 
 
 def _get_nested_value(payload: Any, path: str) -> Any:
@@ -709,6 +829,7 @@ class PubSubAdapter(BasePlatformAdapter):
         project_id = self._get_project_id()
         loop = asyncio.get_running_loop()
         started = 0
+        self._warn_on_same_sender(self._subscriptions_config)
         for name, sub_cfg in self._subscriptions_config.items():
             self._warn_on_inert_config(name, sub_cfg)
             self._warn_on_route_sender(name, sub_cfg)
@@ -752,15 +873,42 @@ class PubSubAdapter(BasePlatformAdapter):
         """Say at startup when a route names no sender and is not a route of the product.
 
         Nothing stops in this release. The warning names the route and the step of the
-        admin, because a later release starts no run for such a route.
+        admin, because a later release starts no run for such a route. A route that has
+        only the name of a shipped route gets one more line that names the first
+        difference.
         """
-        if name in FIRST_PARTY_ROUTES:
+        if is_first_party_route(name, sub_cfg):
             return
         sender = sub_cfg.get(ROUTE_SENDER_KEY)
+        if is_sender_name(sender):
+            return
+        if name in FIRST_PARTY_ROUTES:
+            logger.warning(NOT_THE_SHIPPED_ROUTE_WARNING, name, shipped_route_difference(name, sub_cfg))
         if sender is None or sender == "":
             logger.warning(NO_SENDER_WARNING, name, MAX_SENDER_NAME_CHARS)
-        elif not is_sender_name(sender):
+        else:
             logger.warning(INVALID_SENDER_WARNING, name, MAX_SENDER_NAME_CHARS)
+
+    def _warn_on_same_sender(self, routes: Dict[str, dict]) -> None:
+        """Say at startup when two or more routes name the same sender.
+
+        No route stops. One line for each such sender names its routes, in the order of
+        the configuration. A value that is not a sender name counts as no sender here too,
+        so it is not compared and not logged. A route whose settings are no mapping names
+        no sender; this read of all routes does not fail for it.
+        """
+        routes_of_sender: Dict[str, List[str]] = {}
+        for name, sub_cfg in routes.items():
+            sender = sub_cfg.get(ROUTE_SENDER_KEY) if isinstance(sub_cfg, dict) else None
+            if is_sender_name(sender):
+                routes_of_sender.setdefault(sender, []).append(name)
+        for sender, names in routes_of_sender.items():
+            if len(names) > 1:
+                logger.warning(
+                    SAME_SENDER_WARNING,
+                    ROUTE_NAME_SEPARATOR.join(ROUTE_NAME_FORM % name for name in names),
+                    sender,
+                )
 
     async def disconnect(self) -> None:
         """Stop every pull thread and forget the relay."""

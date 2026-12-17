@@ -344,16 +344,18 @@ jobs:
       # go vet, and every package's test binary compiled under -race and run
       # as /bin/true, so the build cache holds every compiled package the
       # tests link from, and vet's results, before the step after this one
-      # saves it. Go caches compiled packages, not linked binaries, so Run
-      # Tests still links each test binary, and on a warm run this step is
-      # cache reads plus one link per package. -exec makes these runs
-      # uncacheable as test results, so Run Tests runs every test.
+      # saves it; lib/answerscrub once more without -race, for the second
+      # pass Run Tests makes over it. Go caches compiled packages, not linked
+      # binaries, so Run Tests still links each test binary, and on a warm run
+      # this step is cache reads plus one link per package. -exec makes these
+      # runs uncacheable as test results, so Run Tests runs every test.
       - name: Compile the test binaries
         if: steps.filter.outputs.a2a == 'true'
         working-directory: a2a
         run: |
           go vet ./...
           go test -race -exec /bin/true ./... > /dev/null
+          go test -exec /bin/true ./lib/answerscrub/ > /dev/null
 
       # The one writer, as for the envtest binaries, and before the tests so
       # a failing or timed-out test step still saves. Only on a miss of the
@@ -408,12 +410,19 @@ jobs:
           cd a2a
           go vet ./...
           # Each package's test binary gets go test's 10-minute default unless
-          # told otherwise, and the slowest package, dispatch, runs close to that
-          # under -race on this runner: about 580 seconds on 2026-12-04, with
-          # gateway at about 370 and worker-adapter at about 320. 20 minutes
-          # per package stays inside the job's 45-minute timeout (needed on
-          # cold Go cache) and leaves room for the suite to grow.
+          # told otherwise, and the slowest package has run close to that
+          # under -race on this runner: dispatch took about 580 seconds on
+          # 2026-12-04, before its tests ran in parallel. 20 minutes per
+          # package stays inside the job's 45-minute timeout (needed on cold
+          # Go cache) and leaves room for the suite to grow.
           KUBEBUILDER_ASSETS="$ASSETS" NATS_CLI="$NATS_CLI" PATH="$GO_BIN_DIR:$PATH" go test -race -timeout 20m ./...
+          # lib/answerscrub's large-input tests are CPU-heavy scans on one
+          # goroutine, where the race detector finds nothing and costs ten to
+          # twenty times the CPU: they skip under -race (largeInput in
+          # a2a/lib/answerscrub/large_input_test.go) and run here instead.
+          # tests/test_a2a_no_race_pass.py holds this line, as written, to
+          # that skip.
+          go test -timeout 20m ./lib/answerscrub/
 
       # The one writer; see the twin step in k8s-operator-test.yml.
       - name: Save envtest binaries to the cache

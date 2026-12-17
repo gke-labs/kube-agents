@@ -10,10 +10,13 @@ import (
 )
 
 // An answer that ends badly must reach the harness as a failed call. The
-// core-agent harness's Gemini client (the genai SDK) treats a stream that
+// genai SDK under the core-agent harness's Gemini client treats a stream that
 // ends cleanly before any finishReason, or that carries an error object, as
 // a completed answer whose text is whatever arrived; it reports a failure
-// only when the connection breaks. So the proxy, which streams each chunk
+// only when the connection breaks. Since core-models v0.17.0 the client above
+// the SDK fails a stream that carried content and gave no finish reason
+// (gemini.ErrIncompleteStream); the proxy still stops that answer first, and
+// it alone stops the other cases. So the proxy, which streams each chunk
 // through as it comes, watches the answer as it passes, and if it ends cut
 // short or carries an error it breaks the connection to the harness instead
 // of ending it: the read fails, ReverseProxy aborts the response, and the

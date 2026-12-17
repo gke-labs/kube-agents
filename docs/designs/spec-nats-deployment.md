@@ -76,7 +76,16 @@ also changes the hashed bus config rolls that config alone, at the version the b
 config change and a version step never share a roll; the next step waits for the gate again. A hop whose roll finished 15 minutes ago and that still hasn't passed
 is reported stuck (`A2ABusServerVersion` False, `HopStuck`, with `Degraded` and a Warning
 event), and the bus stays on it: every hop is a version upstream supports, so the operator never
-rolls back, and takes the next step itself once the hop passes. An image set in
+rolls back, and takes the next step itself once the hop passes. For a hop image that won't
+pull, a changed `a2aBus.hopImages` entry at the same version is rendered while no server has
+started the image the step renders, since nothing runs it; the stuck pod is then deleted by hand
+and comes back on the new reference. A server that started on the old image keeps it (the walk
+never respells an image a server runs), so a correction then goes on the StatefulSet by hand. A
+hop list that is ignored keeps a step image the StatefulSet already names when the list or the
+operator's registry path names its repository (so a mirrored bus isn't rolled toward images it may
+not reach, and an image edited in from elsewhere is still replaced), gives any other step the
+operator's own hop, and
+is reported with an `A2ABusHopImagesIgnored` Warning event and, while the walk steps, in `A2ABusServerVersion`'s message. An image set in
 `A2A_NATS_IMAGE` (the chart sets it from `a2aBus.images.nats`) at a version other than the
 pin's (a mirror of the pin isn't one) is pinned: rendered as set without stepping, still
 guarded, reported as `Pinned`, or `BelowSupportedFloor` under 2.11. A hop list that leaves out
@@ -141,10 +150,18 @@ had moved back on the older image, over stores the newer one wrote. When the pod
 revision aren't the top ordinals, no partition keeps every pod where it is; the operator holds them
 all and says so. A frozen bus is read on every reconcile. The partition goes back to 0 only once
 every server answers and the image is safe for each, and only a partition the operator set is
-released. The freeze can't hold an OnDelete StatefulSet, and the operator says so.
-Known limits: after an image is set back by hand while frozen, a pod that had moved sits on a
-revision that is neither the current nor the update one, so the operator holds every pod but a
-recreated moved pod comes back on the image set back; and servers added by a scale-up while frozen start
+released. The freeze can't hold an OnDelete StatefulSet, and a hold's message says so.
+Known limits: after an image is set back by hand while frozen, or set to a third image that still
+moves a server unsafely, a pod that had moved sits on a revision that is neither the current nor the
+update one. No partition keeps it there: the StatefulSet controller rolls every pod at or above the
+partition onto the update revision, so a partition at its ordinal would roll it onto the newest
+image now. The operator keeps the partition above every such pod (the replicas when no pod is on the
+update revision), which leaves it running what it ran, and the hold names each such pod, its image
+and the current revision's image, which a recreate brings back (amended 12/14, #9300). A moved pod
+that is gone or terminating by then is recreated on the StatefulSet's image, not the one it ran, and
+the hold's "comes back on the revision it ran" holds only while the image isn't changed again. A
+safe image releases the freeze as usual. The OnDelete note goes only into a hold: it freezes
+nothing, so a pass with no hold doesn't report `RollPaused` (#9301). And servers added by a scale-up while frozen start
 on the new revision. A freeze that takes over a partition a person set records it (annotation
 `kubeagents.x-k8s.io/a2a-bus-roll-prior-partition`) and restores it on release, not 0. The partition is
 written with its own field manager, never the operator's apply, so an operator from before this
@@ -172,10 +189,19 @@ A writer that leaves the record's value as it stands goes unseen: if an older op
 after a rollback, rolls every server to the version already recorded and a person then sets the
 StatefulSet back to an older image by hand, the record is lowered after the roll forward, and the
 hold that would report that downgrade doesn't appear. A pinned image that won't pull leaves its
-pod's server unread, so the record isn't lowered and the bus stays held, as before: set the
-StatefulSet's server image back by hand and delete the pod stuck on the pinned image (an
-OrderedReady StatefulSet doesn't replace it on its own), and once that server answers, the record
-lowers itself.
+pod's server unread, so the record isn't lowered and the bus stays held, as before. The fix-up by
+hand goes partition first: note the bus StatefulSet's `spec.updateStrategy.rollingUpdate.partition`,
+then set it to the replica count, so no pod is rolled onto another image. Then check that each
+stuck pod's server container never started (restart count 0, no running or terminated state); if
+one started, that version ran, so roll forward instead. Otherwise set the StatefulSet's server
+image back to one the bus ran and check again. Delete each stuck pod (an OrderedReady StatefulSet
+doesn't replace it on its own) only once the StatefulSet's `status.currentRevision` equals its
+`status.updateRevision`: a deleted pod comes back on the current revision, which after an
+unfinished roll can be older than the image set back. Once every server answers, the record lowers
+itself; then set the partition back to the value noted. The operator's roll freeze doesn't take
+over the partition here, since the image set back is safe for every server that answers; if the
+StatefulSet already carries `kubeagents.x-k8s.io/a2a-bus-roll-frozen`, the operator releases the
+partition itself.
 
 **Amended 11/13 (#5708):** with `A2A_NATS_DEBUG=true` in the operator's own environment, the
 bus config carries `debug: true`. CI sets it through `operator.extraEnv`, so a failing run's
@@ -212,10 +238,10 @@ another `busReplicas` change while one runs.
   and web logins drop, and the gateway and bridge cannot publish), the operator's pods
   snapshot every stream to a one-pod staging volume, a pod with no bus identity digests the
   snapshots, the operator deletes the single server's streams (the snapshot holds them), the bus renders three servers, and the operator's restore pod restores each
-  stream, checked against the operator's policy for it before and after (a failed attempt is
+  stream in order, checked against the operator's policy for it before and after (an attempt that fails partway is
   retried only after the server's cleanup of it has had time to run, and every restored stream
-  is checked to be still there at the end), raises it to three replicas, and waits (up to 5 minutes for all streams) until every replica is
-  current and every restored durable consumer answers from its leader. Each stream comes back
+  is checked to be still there at the end), raises it to three replicas, and waits (up to 5 minutes of post-raise wait across all streams) until every replica is
+  current at or above the snapshot's last sequence and every restored durable consumer answers from its leader — immediately deleting, restoring again at one replica, and raising again any stream whose replicas settle below that sequence, within the stream's 30 total restore attempts — before restoring the next stream. Each stream comes back
   at the rendered `max_bytes` and `max_age`, and its `max_consumers` is widened to the render's
   but never narrowed: JetStream fixes it when a stream is created, so the restore is the one
   moment it can grow, and a wider stream's consumers must still fit (amended 11/18). The way
@@ -521,7 +547,7 @@ Job, which reaches the CR as `Degraded`/`A2AProvisionFailed`.
 
 W is TBD - see Open questions. It is not just a cost knob; see the audit section.
 
-Nine KV buckets ride the same JetStream deployment:
+Eleven KV buckets ride the same JetStream deployment:
 
 - `runtime-state` - which agents are alive, what is in flight. Runtime state does not
   belong in git, and this is where it goes instead.
@@ -585,8 +611,16 @@ Nine KV buckets ride the same JetStream deployment:
   verbs, and neither returns an entry. Nothing deletes an entry, so the bucket has a max age
   (#8910): the operator's bound on the longest an entry can still be resolved, at least 7
   days, longer when a profile's queue timeout needs it (`a2aCapBucketAge`). The bound is
-  in the provision Job's spec, so a change in it re-runs the Job. The provision Job creates the bucket with it and doesn't edit an existing one, so a bucket created
-  before #8910 keeps no age until #8958 sets it. The Job also checks the bucket's fixed
+  in the provision Job's spec, so a change in it re-runs the Job. The provision Job creates the bucket with it and doesn't edit an existing one. When the
+  bus poll reads an existing bucket's age under the bound, the operator raises it with a
+  one-shot Job (#8958). The Job runs as its own per-run principal, holding only
+  `$JS.API.STREAM.INFO.KV_cap`, `$JS.API.STREAM.UPDATE.KV_cap` and its own inbox, and the
+  identity expires with the run: it holds the update only inside its run's 15-minute window. It
+  sends back the config it read with only the max age changed, never lowers the age it read, and
+  reads it back; a config change that lands between its read and its update is overwritten. The
+  operator removes its ServiceAccount, Job and identity when the run ends. Outside a run, the
+  bucket's stream update is held by the bus migration's step principal in its Pinning,
+  Unpinning, Restoring and RollbackRestoring phases of a shrink or grow. The provision Job also checks the bucket's fixed
   limits on every run (the deny on deletes, discard=new, its subject, one value per key, a
   byte limit not below the render's) and fails if one is gone. The `A2ACapBucketHealthy`
   condition turns False at 80% full; at 100% new mints are refused. That asymmetry is
@@ -625,8 +659,9 @@ Nine KV buckets ride the same JetStream deployment:
   what a record holds (`lib.LeaseRecord`).
 - `SCHEDULED_REPORTS` - one record per finished run of a schedule trigger, keyed
   `<jobKey>.<taskID>`: the report, its delivery status, and where it was posted. The gateway
-  writes it before any post and is its only writer by grant, with STREAM.INFO and DIRECT.GET
-  on `KV_SCHEDULED_REPORTS` and no consumer verb. A 90-day max age (`--ttl=2160h`), a
+  writes it before any post and is its only writer by grant, with STREAM.INFO, DIRECT.GET,
+  and CONSUMER.CREATE and CONSUMER.DELETE on `KV_SCHEDULED_REPORTS`; the consumer verbs are
+  the console's `#scheduled` read, which lists the keys by their headers. A 90-day max age (`--ttl=2160h`), a
   256KiB value cap (the gateway cuts a report at 24KiB) and a 256MiB bucket cap: it is the
   durable record later readers enumerate, and without the age a full bucket would refuse
   every later run's record. Provision and seed hold CREATE and INFO on it for the
@@ -635,7 +670,8 @@ Nine KV buckets ride the same JetStream deployment:
 - `SCHEDULE_THREADS` - the thread each schedule posts into for one UTC day, keyed
   `<jobKey>.<YYYY-MM-DD>` in the home channel and, in a schedule's destination, the same
   with a digest of the platform and channel after it, so a gateway failover keeps posting
-  into the day's thread. The first post of a day claims the key with a create before it posts, so two
+  into the day's thread. The thread of an alert route's run is keyed `<jobKey>` alone, with
+  no date. The first post of a key claims it with a create before it posts, so two
   replicas overlapping on it open one thread. The gateway is its only reader and writer
   by grant, with STREAM.INFO and DIRECT.GET on `KV_SCHEDULE_THREADS` and no consumer verb.
   A 48-hour max age (`--ttl=48h`), a 4KiB value cap and an 8MiB bucket cap. Provision and
@@ -654,6 +690,15 @@ Nine KV buckets ride the same JetStream deployment:
   no consumer verb: an entry is read by its key. A 1-hour max age (`--ttl=1h`) clears an entry
   after that, a 64KiB value cap and an 8MiB bucket cap. Provision and seed hold CREATE and
   INFO on it for the info-then-add guard.
+- `EVENT_REPORTS` - one record per finished run of an event trigger (every trigger source
+  but schedule), the same record `SCHEDULED_REPORTS` holds, keyed `<jobKey>.<taskID>`. It is
+  a separate bucket because both are discard=new: a burst of event runs fills this one and
+  refuses its own later records, never a schedule's; full, it keeps its oldest records until they
+  age out. The delivery record of an alert route's run with a chat delivery is kept here too,
+  and the gateway updates it in place. The gateway is its only reader and
+  writer by grant, with STREAM.INFO, DIRECT.GET, and CONSUMER.CREATE and CONSUMER.DELETE on
+  `KV_EVENT_REPORTS`, for the console's `#alerts` read. A 14-day max age (`--ttl=336h`), a 256KiB value cap and a 64MiB bucket cap.
+  Provision and seed hold CREATE and INFO on it for the info-then-add guard.
 
 ## Accounts and connection-time authorization
 
@@ -739,14 +784,16 @@ split into `agent` and `bridge`, and neither holds the other's streams.
 Five of those static users are permanent - the callout, which cannot authenticate
 through itself; `web` and `console`, because a browser never can; `sys`, which is a
 human rather than a workload; and `bridge`, for a reason worth stating because it looks
-like an omission. The callout keys its map on the ServiceAccount username `TokenReview`
-returns, and a sidecar shares its pod's ServiceAccount. A token presented by the bridge
-would therefore resolve to the `agent` entry rendered for the container beside it, and
+like an omission. The callout resolves the ServiceAccount username `TokenReview`
+returns, and a sidecar shares its pod's ServiceAccount. A token for the bus audience
+presented by the bridge would therefore resolve to the `agent` entry rendered for the
+container beside it, and
 each would hold the union of the two grant sets - `worker` rebuilt under a new name,
 arrived at by moving the bridge onto the mechanism meant to narrow it. `Narrowing` does
-not help: it is pod-scoped, and both workloads are in the same pod. The bridge gets a
-token when it stops sharing a pod with the agent, which is the same event that retires
-it. The rest are waiting on something nameable. The single source for all of it - the
+not help: it is pod-scoped, and both workloads are in the same pod. An extra audience
+projected into the bridge alone would separate them (see "Extra audiences" below), but the
+bridge retires when it stops sharing a pod with the agent, so the password stays until
+then. The rest are waiting on something nameable. The single source for all of it - the
 config's APP and `$SYS` static user blocks, the callout's map, and the `NATS_USER` a
 client is handed so it can set its inbox prefix - is `platformagent_a2a_identities.go`;
 before the callout those three lived in a config string, a Secret and a container env
@@ -1033,7 +1080,9 @@ Layout:
   which need not be the agent's; **amended 10/22 (#3655):** and every pod in the
   AgentProfile namespace `<agent-ns>-profiles`, matched by its name and the chart's
   `app.kubernetes.io/component: profiles` label, admitted only once that namespace's own
-  fence (DNS, the bus and LiteLLM out, nothing in) is in place), and ~~**no pod-network peer for 8222 or 9222**~~ **no
+  fence (DNS, the bus and LiteLLM out, nothing in) is in place; **amended 12/14 (#8958):**
+  and the pods of the bus migration's Jobs and of the cap bucket's age-raise Job, by their
+  `kubeagents.x-k8s.io/a2a-component` labels), and ~~**no pod-network peer for 8222 or 9222**~~ **no
   pod-network peer for 8222, and one for 9222: the console server (amended 9/24,
   below)**; **amended 11/09:** 8222 admits the operator's pod, the same peer as 4222, which
   reads `config_load_time` there to confirm a config reload (below). The demo's
@@ -1197,7 +1246,8 @@ Layout:
 The callout reads an identity-to-permissions map rendered by the operator (**amended
 8/24** for the subagent framework; **amended 9/4** to what ships): one entry per
 callout-authenticated principal, keyed by the ServiceAccount as TokenReview spells it
-(`system:serviceaccount:<namespace>:<name>`), rendered into ConfigMap
+(`system:serviceaccount:<namespace>:<name>`; **amended 12/15:** and by the token's
+audience, see "Extra audiences" below), rendered into ConfigMap
 `<agent>-a2a-authmap` under key `identities.json`. **Amended 9/8:** that is now two
 entries - the provisioning Job and the session principal. **Amended 9/15:** three, the
 platform agent container having joined them when `worker` was retired. **Amended 9/9:**
@@ -1206,7 +1256,9 @@ same reason the others are, and keying the only read grant on the capability sto
 ServiceAccount rather than to a password is the point. The agent container's entry is
 keyed on the agent's own ServiceAccount and carries the blackboard grants and nothing
 else. The bridge sidecar is **not** among them and cannot be, for the ServiceAccount
-reason in the status section above: it would key to the agent's entry. Nor is the
+reason in the status section above: it would key to the agent's entry (**amended 12/15:**
+on the bus audience; an extra audience mounted into the bridge alone would not, but
+nothing renders one). Nor is the
 gateway - also a static `nats.conf` user for now - and there is no audit exporter or
 janitor yet. **Amended 11/16 (#5301):** the gateway has an entry too, keyed on its own
 ServiceAccount. Its grants carry deny lists, a shape the map gained for it: the only thing
@@ -1483,16 +1535,16 @@ ServiceAccount, so any container in that pod presenting a token for this audienc
 authenticates as `agent` - and `spec.deployment.sidecarVolumes` and `.extraVolumes` are
 copied into the pod verbatim. The operator therefore refuses and strips user-authored
 volumes by SOURCE as well as by name: a projection of this audience under any name, and a
-`secret` volume or projected `secret` source naming one of the seven Secrets the bus renders
+`secret` volume or projected `secret` source naming one of the eight Secrets the bus renders
 with a credential or key in it. (Those two source fields only - the ones that mount the
 Secret into the container. `csi.nodePublishSecretRef` and the storage drivers' `secretRef`
 hand it to a node plugin instead, and are not matched.) The first three are
 `<agent>-a2a-nats-creds`, which holds the static users' passwords;
 `<agent>-a2a-nats-config`, whose `nats.conf` interpolates every one of those passwords in
 clear text; and `<agent>-a2a-callout-keys`, which signs the bus's own tokens. The other
-four are `<agent>-a2a-nats-tls` and `<agent>-a2a-nats-ca`, the bus's serving key and the CA
+five are `<agent>-a2a-nats-tls` and `<agent>-a2a-nats-ca`, the bus's serving key and the CA
 key that can mint another, `<agent>-a2a-task-signing-key`, the dispatcher's task-signing
-seed (#3889), and `<agent>-a2a-session-signing-key`, the gateway's session-signing seed (#5624). The Secrets are cheaper than the projection, because reading one needs no
+seed (#3889), `<agent>-a2a-session-signing-key`, the gateway's session-signing seed (#5624), and `<agent>-a2a-cap-signing-key`, the gateway's capability-signing seed (#9150). The Secrets are cheaper than the projection, because reading one needs no
 token at all. All of them are closed together, because closing one narrows the expensive
 route, leaves the cheap ones, and names the class while doing it.
 
@@ -1508,15 +1560,42 @@ bridge sidecar, which is meant to hold `bridge-password`. The bridge the operato
 gets the same key as a `secretKeyRef` the operator writes itself.
 
 Read on the right terms, which are narrower than the mechanism suggests: KSA tokens are
-pod-scoped and the callout cannot see which container presented one, so this is a guard
+pod-scoped and the callout cannot see which container presented a bus-audience one, so this is a guard
 against a misconfigured CR rather than a boundary against a hostile sidecar. It is worth
 having because the CR is authored by the platform operator and not by the agent -
 [`security-requirements.md`](../security-requirements.md) already puts administrator-supplied volumes and mounts outside
 the sandbox guarantee for the same reason. What would change that reading is a change in
 who may write the CR: a tenant-facing role on `platformagents`, or the CR moving into a
-repository the agent can open pull requests against. The only construction that would be
-a boundary is a separate pod for the bus identity, which is also what the `bridge`
-sidecar's static password is waiting on.
+repository the agent can open pull requests against. For a bus-audience token the only
+construction that would be a boundary is a separate pod for the bus identity, which is
+also what the `bridge` sidecar's static password is waiting on; an extra audience, below,
+is the one way to a boundary inside a pod.
+
+**Extra audiences.** The callout keys its identity map on (ServiceAccount, audience), not
+on the ServiceAccount alone. `A2A_TOKEN_AUDIENCE` is the primary audience, and an entry
+that names no `audience` matches it. `A2A_TOKEN_EXTRA_AUDIENCES`, comma separated and unset
+by default, lists the others the callout accepts, and an entry with `audience` set matches
+only a token for that one. The TokenReview asks for every accepted audience at once and
+refuses a token bound to more than one of them, since that token names no single entry.
+An entry for an extra audience may not narrow: narrowing derives the user from the pod or
+the task, which the pod's primary entry already does. What this adds is a second map
+entry for one pod's ServiceAccount, chosen by the token's audience rather than by who
+presents it. A projected token is still the pod's. What keeps an extra audience's token
+with one container: the operator mounts its volume into that container alone, and the
+reservation above keeps a CR from mounting it anywhere else; the pod shares no process
+namespace, so a neighbour cannot read it through `/proc`; and no RBAC the operator renders
+lets anything mint the token or get into the container that holds it - no
+`serviceaccounts/token` create, no impersonation, no write to a pod, an ephemeral
+container or a workload, no exec, attach or `nodes/proxy`, and no RBAC write. The one
+exception is the A2A gateway's pod create, which the chart's admission policy holds to the
+session ServiceAccount, so it holds only where that policy is installed. The conformance
+suite checks the mounts, the process namespace and the rendered RBAC on every golden
+render, and that the policy carries its pin. RBAC an install adds outside the operator,
+such as a GitOps overlay, is outside that check. On those terms it is a boundary between
+the containers of one pod, which the paragraph above says a bus-audience token cannot be,
+and it holds only while every one of them does. The operator reserves `a2a-bus-agent-api-auth`, for the gateway's `agent-api-auth`
+container, in the same two layers as `a2a-bus`. Nothing projects it or maps it yet, and no
+install sets the extra-audience list.
 
 The callout service runs in its own `AUTH` account - not `$SYS`, despite subscribing to
 a `$SYS.REQ.*` subject - with 2 replicas, joined in a queue group. The queue group is
@@ -1791,9 +1870,11 @@ deployment's job is to keep the substrate intact and reachable:
 
 **Tracing.** Trace context and the correlation identifier travel in the message envelope,
 next to the capability identifier - the payload spec owns those fields. What this layer
-owes: the client library creates publish and consume spans carrying that context, so one
-trace spans chat ingress, every hop, and whatever the hop did. The server does not
-participate in traces and does not need to.
+carries: the A2A gateway sets the envelope's `traceparent` when it submits a profile task, and
+the dispatcher continues it, so one trace spans the submit, the dispatcher's take and a held
+task's run. The client library creates no spans of its own, and no span comes from inside a
+worker; [`profile-pod-telemetry.md`](profile-pod-telemetry.md) ("Task spans") owns the detail.
+The server does not participate in traces and does not need to.
 
 **Metrics.** Standard server metrics via the Prometheus exporter. Beyond that, per-consumer
 health is a first-class signal: `num_pending`, ack-pending depth, and delivery-binding

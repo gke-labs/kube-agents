@@ -262,6 +262,10 @@ check_base_image distroless-static deploy/kube-proxy/Dockerfile DISTROLESS_IMAGE
 # no first-party inventory entry (nothing should mirror it); its bases are held here.
 check_base_image golang deploy/k8s-api-proxy/Dockerfile GOLANG_IMAGE GOLANG_VERSION
 check_base_image distroless-static deploy/k8s-api-proxy/Dockerfile DISTROLESS_IMAGE DISTROLESS_VERSION
+# The GitHub token minter: upstream's source, compiled with the modules of the
+# go.mod beside its Dockerfile.
+check_base_image golang deploy/github-token-minter/Dockerfile GOLANG_IMAGE GOLANG_VERSION
+check_base_image distroless-static deploy/github-token-minter/Dockerfile DISTROLESS_IMAGE DISTROLESS_VERSION
 check_base_image golang k8s-operator/Dockerfile GOLANG_IMAGE GOLANG_VERSION
 check_base_image distroless-static k8s-operator/Dockerfile DISTROLESS_IMAGE DISTROLESS_VERSION
 check_base_image ubuntu examples/inference-replay/replay-proxy/Dockerfile UBUNTU_IMAGE UBUNTU_VERSION
@@ -304,6 +308,10 @@ check_base_image distroless-static a2a/Dockerfile.hermes-bridge DISTROLESS_IMAGE
 # deployed by hand or by an eval lane, never by an install.
 check_base_image golang hack/ghes-proxy/Dockerfile GOLANG_IMAGE GOLANG_VERSION
 check_base_image distroless-static hack/ghes-proxy/Dockerfile DISTROLESS_IMAGE DISTROLESS_VERSION
+# The mock fleet, a scale-test fixture (mocks/fleet/README.md): built and
+# deployed by hand, never by an install.
+check_base_image golang mocks/fleet/Dockerfile GOLANG_IMAGE GOLANG_VERSION
+check_base_image distroless-static mocks/fleet/Dockerfile DISTROLESS_IMAGE DISTROLESS_VERSION
 # The shadow-mode replay proxy, an eval fixture (hack/replay-proxy/README.md):
 # built by hand or by an eval lane, never by an install.
 check_base_image python hack/replay-proxy/Dockerfile PYTHON_IMAGE PYTHON_VERSION
@@ -455,6 +463,8 @@ check_go_directive deploy/kube-proxy/Dockerfile GOLANG_VERSION kube-proxy/go.mod
 check_go_directive deploy/kube-proxy/Dockerfile GOLANG_VERSION hack/licenses/go.mod
 check_go_directive deploy/k8s-api-proxy/Dockerfile GOLANG_VERSION k8s-api-proxy/go.mod
 check_go_directive deploy/k8s-api-proxy/Dockerfile GOLANG_VERSION hack/licenses/go.mod
+check_go_directive deploy/github-token-minter/Dockerfile GOLANG_VERSION deploy/github-token-minter/go.mod
+check_go_directive deploy/github-token-minter/Dockerfile GOLANG_VERSION hack/licenses/go.mod
 check_go_directive k8s-operator/Dockerfile GOLANG_VERSION
 check_go_directive a2a/Dockerfile.authcallout GOLANG_VERSION a2a/go.mod
 check_go_directive a2a/Dockerfile.gateway GOLANG_VERSION a2a/go.mod
@@ -467,6 +477,7 @@ check_go_directive a2a/Dockerfile.hermes-bridge GOLANG_VERSION a2a/go.mod
 check_go_directive a2a/Dockerfile.tools GOLANG_VERSION a2a/go.mod
 check_go_directive a2a/Dockerfile.teams-inbound GOLANG_VERSION a2a/go.mod
 check_go_directive hack/ghes-proxy/Dockerfile GOLANG_VERSION hack/ghes-proxy/go.mod
+check_go_directive mocks/fleet/Dockerfile GOLANG_VERSION mocks/fleet/go.mod
 check_go_directive a2a/Dockerfile.web-console GOLANG_VERSION a2a/go.mod
 
 # hermes-agent is the one base image whose tag lives outside the Dockerfile —
@@ -652,8 +663,9 @@ bus_image_env_refs() {
 # Every third-party reference reaches that branch (check 0b): the `image:`
 # fields and the *_IMAGE env vars of the default render carry their digests,
 # and the mirrored render drops them, since `make mirror-images` pushes by tag.
-# The GitHub token minter and the Hindsight pair reach it through their
-# toggles' default renders, and the NATS hops through A2A_NATS_HOP_IMAGES,
+# The Hindsight pair reaches it through its toggle's default render (the
+# GitHub token minter, behind its own toggle, is a first-party image with no
+# pin), and the NATS hops through A2A_NATS_HOP_IMAGES,
 # which check 3e holds to their pins. The cert-manager entries are in no
 # render of this chart: check 6 holds them.
 split_ref() {

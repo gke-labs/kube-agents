@@ -42,8 +42,8 @@
       "repository": "ghcr.io/gke-labs/kube-agents/k8s-operator",
       "tagPolicy": "release",
       "override": "OPERATOR_IMAGE",
-      "pulledBy": "The controller-manager Deployment.",
-      "description": "The Kubebuilder controller manager reconciling PlatformAgent resources."
+      "pulledBy": "The controller-manager Deployment. Where image volumes are unavailable, also the kube-agents-stager init container of the agent Pod with an AgentPlugin attached and of every profile worker pod that stages a persona or tools image.",
+      "description": "The Kubebuilder controller manager reconciling PlatformAgent resources, and stage, the static copier that stages plugin, persona and tools images into their pods."
     },
     {
       "name": "replay-proxy",
@@ -231,6 +231,7 @@
       "repository": "docker.io/library/nats",
       "tag": "2.11.17-alpine@sha256:e4bf19f15fd3218814a4e3c9e0064e1334bd8aa20d5984b9f1a0afd084f8cc00",
       "override": "A2A_NATS_HOP_IMAGES",
+      "lineHeld": "A bus upgrade steps through this version, so the pin stays on this release line: a refresh takes a newer patch or digest, never a newer line.",
       "pulledBy": "The NATS StatefulSet the operator renders, during a bus upgrade that steps through this version. A one-server bus also runs its `stale-cluster-meta` init step on this image, which needs a shell with `du` and `cut`: mirror an `-alpine` tag, not the scratch-based `nats` tags. Keep the version at the start of the tag, as for nats: the operator reads a running hop's version from it.",
       "description": "A NATS server version the bus upgrade steps through on its way to the nats pin, so a mirrored install has every hop before an upgrade needs it. The chart lists the hop images in one env var, `version=image` pairs from a2aBus.hopImages, under global.thirdPartyImageRegistry when that is set. The operator walks the bus through them, in order, to the nats pin (#8031)."
     },
@@ -240,6 +241,7 @@
       "repository": "docker.io/library/nats",
       "tag": "2.12.15-alpine@sha256:b270f5e2428354c0335612694d7dd2fb588148e567a5757fdff325ef9c9332e6",
       "override": "A2A_NATS_HOP_IMAGES",
+      "lineHeld": "A bus upgrade steps through this version, so the pin stays on this release line: a refresh takes a newer patch or digest, never a newer line.",
       "pulledBy": "The NATS StatefulSet the operator renders, during a bus upgrade that steps through this version. A one-server bus also runs its `stale-cluster-meta` init step on this image, which needs a shell with `du` and `cut`: mirror an `-alpine` tag, not the scratch-based `nats` tags. Keep the version at the start of the tag, as for nats: the operator reads a running hop's version from it.",
       "description": "A NATS server version the bus upgrade steps through on its way to the nats pin, so a mirrored install has every hop before an upgrade needs it. The chart lists the hop images in one env var, `version=image` pairs from a2aBus.hopImages, under global.thirdPartyImageRegistry when that is set. The operator walks the bus through them, in order, to the nats pin (#8031)."
     },
@@ -249,6 +251,7 @@
       "repository": "docker.io/library/nats",
       "tag": "2.14.10-alpine@sha256:311da47e2f31c26e99c623cd78d486a1e8ab039c49b32652770bb91a4f70512e",
       "override": "A2A_NATS_HOP_IMAGES",
+      "lineHeld": "A bus upgrade steps through this version, so the pin stays on this release line: a refresh takes a newer patch or digest, never a newer line.",
       "pulledBy": "The NATS StatefulSet the operator renders, during a bus upgrade that steps through this version. A one-server bus also runs its `stale-cluster-meta` init step on this image, which needs a shell with `du` and `cut`: mirror an `-alpine` tag, not the scratch-based `nats` tags. Keep the version at the start of the tag, as for nats: the operator reads a running hop's version from it.",
       "description": "A NATS server version the bus upgrade steps through on its way to the nats pin, so a mirrored install has every hop before an upgrade needs it. The chart lists the hop images in one env var, `version=image` pairs from a2aBus.hopImages, under global.thirdPartyImageRegistry when that is set. The operator walks the bus through them, in order, to the nats pin (#8031)."
     },
@@ -280,13 +283,13 @@
       "description": "Reads the NATS server's monitor port over the pod's loopback and serves its JetStream stream and storage figures for Managed Prometheus to scrape. Same override arrangement as nats, from a2aBus.images.prometheusExporter; pinned by digest as well as tag."
     },
     {
-      "name": "github-token-minter-server",
-      "origin": "third-party",
-      "repository": "us-docker.pkg.dev/abcxyz-artifacts/docker-images/github-token-minter-server",
-      "tag": "v2.7.1-amd64@sha256:bd15ac2cb770d7e4fa62e2de3e4a9a3188a1cb2581faa093e2e5453c66b63e3e",
+      "name": "github-token-minter",
+      "origin": "first-party",
+      "repository": "ghcr.io/gke-labs/kube-agents/github-token-minter",
+      "tagPolicy": "release",
       "override": "GITHUB_MINTER_IMAGE",
-      "pulledBy": "The optional GitHub integration.",
-      "description": "Mints short-lived GitHub App tokens for the GitOps workflow."
+      "pulledBy": "The optional GitHub integration. The chart takes the tag from githubMinter.image.tag, else the operator image's tag, else the agent image's tag, else the chart's appVersion.",
+      "description": "Mints short-lived GitHub App tokens for the GitOps workflow. It is abcxyz/github-token-minter (minty) compiled from the source of its upstream tag (deploy/github-token-minter/Dockerfile), so the binary has the Go standard library of this project's Go builder and not the one of the day upstream built its image. The modules it links are the ones of deploy/github-token-minter/go.mod, which are upstream's or newer."
     },
     {
       "name": "hindsight-api",
@@ -301,10 +304,10 @@
       "name": "hindsight-postgresql",
       "origin": "third-party",
       "repository": "docker.io/pgvector/pgvector",
-      "tag": "0.8.7-pg15@sha256:e0b617fffc06dd37323ee99873c7a8683f19f1dce34633670262b0113ce32638",
+      "tag": "1.0.0-pg15@sha256:a5d6858530e7969de86f546e075b1abb7fb875d002a7b3053154576ab7811a1a",
       "override": "HINDSIGHT_POSTGRES_IMAGE",
       "pulledBy": "The chart, alongside the Hindsight API.",
-      "description": "Postgres with the pgvector extension, the store behind the Hindsight API. The pg15 line, not a newer one: the StatefulSet keeps its data on a PVC, and Postgres refuses a data directory written by another major, so moving off pg15 is a pg_upgrade rather than a tag change. Postgres 15 is supported upstream until November 2027, though Hindsight's own floor is Postgres 15 too, so this sits at the oldest major it supports and a release that raises that floor forces the pg_upgrade sooner. Upstream also rebuilds a version tag in place when the Postgres base is patched, which is what the digest half of the pin holds still. A pgvector version bump changes the library but not an existing database's catalog version; run `ALTER EXTENSION vector UPDATE` when an upgrade script carries more than comments."
+      "description": "Postgres with the pgvector extension, the store behind the Hindsight API. The pg15 line, not a newer one: the StatefulSet keeps its data on a PVC, and Postgres refuses a data directory written by another major, so moving off pg15 is a pg_upgrade rather than a tag change. Postgres 15 is supported upstream until November 2027, though Hindsight's own floor is Postgres 15 too, so this sits at the oldest major it supports and a release that raises that floor forces the pg_upgrade sooner. Upstream also rebuilds a version tag in place when the Postgres base is patched, which is what the digest half of the pin holds still. A pgvector version bump changes the library but not an existing database's catalog version; run `ALTER EXTENSION vector UPDATE` when an upgrade script carries more than comments. The `1.0.0-pg15` tag is built on Debian 13 (glibc 2.41) where `0.8.7-pg15` was on Debian 12 (glibc 2.36), so a database an earlier pin created logs a collation version mismatch on every connection until it is reindexed and its collation version refreshed; the upgrade page of the site has the commands."
     },
     {
       "name": "cert-manager-controller",
@@ -373,8 +376,8 @@
       "repository": "docker.io/library/golang",
       "tag": "1.27.5-alpine@sha256:116c17d8c68fa18fe4d06e6701246279c4640780f2b45d91282fa33b3bc8e3b1",
       "buildArg": "GOLANG_IMAGE",
-      "pulledBy": "deploy/docker/Dockerfile, deploy/kube-proxy/Dockerfile, deploy/k8s-api-proxy/Dockerfile, k8s-operator/Dockerfile, a2a/Dockerfile.authcallout, a2a/Dockerfile.dispatcher, a2a/Dockerfile.gateway, a2a/Dockerfile.hermes-bridge, a2a/Dockerfile.verifier, a2a/Dockerfile.web-console, a2a/Dockerfile.worker, a2a/Dockerfile.teams-inbound, a2a/Dockerfile.tools and hack/ghes-proxy/Dockerfile builder stages, and deploy/sandbox/Dockerfile (yq-builder, helm-builder, leeway-builder, and tofu-builder stages).",
-      "description": "Go toolchain for the operator, kube-proxy, k8s-api-proxy, and k8s-event-watcher builds, and for the yq, helm, leeway, and tofu binaries of the agent sandbox, which are compiled from source."
+      "pulledBy": "deploy/docker/Dockerfile, deploy/kube-proxy/Dockerfile, deploy/k8s-api-proxy/Dockerfile, k8s-operator/Dockerfile, a2a/Dockerfile.authcallout, a2a/Dockerfile.dispatcher, a2a/Dockerfile.gateway, a2a/Dockerfile.hermes-bridge, a2a/Dockerfile.verifier, a2a/Dockerfile.web-console, a2a/Dockerfile.worker, a2a/Dockerfile.teams-inbound, a2a/Dockerfile.tools, hack/ghes-proxy/Dockerfile and mocks/fleet/Dockerfile builder stages, deploy/sandbox/Dockerfile (yq-builder, helm-builder, leeway-builder, and tofu-builder stages), and deploy/github-token-minter/Dockerfile (licenses-tool and minty-builder stages).",
+      "description": "Go toolchain for the operator, kube-proxy, k8s-api-proxy, and k8s-event-watcher builds, for the yq, helm, leeway, and tofu binaries of the agent sandbox, and for the GitHub token minter, which are compiled from source."
     },
     {
       "name": "python",
@@ -391,7 +394,7 @@
       "repository": "gcr.io/distroless/static",
       "tag": "nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5",
       "buildArg": "DISTROLESS_IMAGE",
-      "pulledBy": "deploy/kube-proxy/Dockerfile, deploy/k8s-api-proxy/Dockerfile, k8s-operator/Dockerfile, a2a/Dockerfile.authcallout, a2a/Dockerfile.dispatcher, a2a/Dockerfile.gateway, a2a/Dockerfile.hermes-bridge, a2a/Dockerfile.verifier, a2a/Dockerfile.web-console, a2a/Dockerfile.teams-inbound and a2a/Dockerfile.tools runtime stages.",
+      "pulledBy": "deploy/kube-proxy/Dockerfile, deploy/k8s-api-proxy/Dockerfile, k8s-operator/Dockerfile, a2a/Dockerfile.authcallout, a2a/Dockerfile.dispatcher, a2a/Dockerfile.gateway, a2a/Dockerfile.hermes-bridge, a2a/Dockerfile.verifier, a2a/Dockerfile.web-console, a2a/Dockerfile.teams-inbound, a2a/Dockerfile.tools, deploy/github-token-minter/Dockerfile and mocks/fleet/Dockerfile runtime stages.",
       "description": "Runtime base for the operator, kube-proxy and k8s-api-proxy images."
     },
     {

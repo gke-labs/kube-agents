@@ -70,13 +70,22 @@ A field under `optional` can be set in the release that adds it.
   `optional`, every loader refuses `tier` and any key that names a
   top-level field, so such a field stays at the top level, where an older
   worker refuses the persona instead of ignoring the field.
+- The block doesn't nest. Validating refuses an `optional` key inside
+  it, in any case. A worker ignores and logs one, as it does any key it
+  doesn't know, and reads nothing inside it.
 - Only a field whose absence costs reliability or quality belongs under
   `optional`, never one whose absence weakens safety.
+- The block tolerates keys a worker doesn't know, not values it rejects.
+  A worker refuses a persona whose known optional key holds a value it
+  doesn't accept, so a later release can't widen a key's values without
+  the two-release path.
 
 The allowed keys are:
 
-- `maxOutputTokens`: a positive whole number, the most output tokens one
-  model response may produce. No worker honours it yet.
+- `maxOutputTokens`: a positive whole number as YAML reads it, the most
+  output tokens one model response may produce. `1e3` is 1000 and `0x10`
+  is 16. A leading zero reads as octal only when every digit is below 8:
+  `017` is 15, while `018` is 18. No worker honours it yet.
 
 Workers from before the block refuse `optional` itself, as an unknown
 top-level key. So no shipped persona uses it until a release that reads it
@@ -186,15 +195,16 @@ with: `A2A_HARNESS`, which the operator sets from the AgentProfile's
 `spec.harness.type` (and the gateway sets on session pods from the
 PlatformAgent's `spec.harness.sessionWorker.type`), or on a profile worker
 `PROFILE_HARNESS` when that is unset (`antigravity` or `core-agent`;
-`claude-code` is refused). A session pod refuses `antigravity` unless
-`A2A_HARNESS_UNISOLATED=allow` and `A2A_HARNESS_PATH` are set, until #6710
-lands. `core-agent` needs no waiver: it runs one turn per process behind the
-worker's isolation checks. A profile worker refuses `antigravity`, which has no
-persona adapter yet.
+`claude-code` is refused). `antigravity` is experimental and internal only, off
+unless its gates are set. A session pod refuses it without
+`A2A_HARNESS_UNISOLATED=allow` and `A2A_HARNESS_PATH`. `core-agent`
+needs no waiver: it runs one turn per process behind the worker's isolation
+checks. A profile worker refuses `antigravity`, which has no persona adapter.
 
 - **`claude-code`**: no adapter; `render.For` refuses it by name, as the
   worker refuses the harness.
-- **`antigravity`**: not written yet; `render.For` refuses it by name.
+- **`antigravity`**: experimental and internal only, with no adapter;
+  `render.For` refuses it by name.
 - **`core-agent`** (`coreagent`): renders `instructions.md` and `skills/`,
   each skill in the Agent Skills layout (`<name>/SKILL.md` and its files),
   for a directory a user other than the harness's writes before the harness
@@ -214,7 +224,10 @@ persona adapter yet.
   - Each `mcp.yaml` server the manifest grants runs as the worker's relay to
     the credential broker, with its granted tools listed (`Output.MCPServers`); a whole-server
     grant takes the server's `include` list. The worker sends them in each
-    turn's stdin envelope.
+    turn's stdin envelope. A profile worker first takes out the grants of a
+    server whose `broker` the operator lists as off for the profile
+    (`A2A_PROFILE_MCP_SERVERS_OFF`), so such a server does not run;
+    `persona render` still shows it.
   - Tools pass through as the manifest names them, for the harness's tool
     grant to map. `coreagent.ScriptPaths` lists the scripts' absolute paths;
     a persona's shell runs any command, so the list tells the model where the

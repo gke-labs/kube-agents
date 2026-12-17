@@ -21,9 +21,10 @@ const injectMatchedNote = "this message id was already accepted on this conversa
 // the profile and the text, under its own label. The conversation stands in
 // for the caller the A2A door hashes (a2aSubmissionKey): this door has no
 // per-caller identity, and its key is what names one conversation. Two
-// conversations reusing one id never collide, an id reused for another
-// message isn't taken for a retry of the first, and the stored key says
-// none of them (#7456). "" for a POST with no messageId, which can't repeat.
+// conversations reusing one id never collide, an id reused with another
+// intent, profile or text isn't taken for a retry of the first, and the
+// stored key says none of them (#7456). "" for a POST with no messageId,
+// which can't repeat.
 func injectSubmissionKey(conversation, messageID, intent, profile, text string) string {
 	if messageID == "" {
 		return ""
@@ -157,7 +158,7 @@ func (a *InjectAdapter) recoverConversation(ctx context.Context, key string) boo
 		st, err := probe(ctx, key, id)
 		if err != nil {
 			a.log.Warn("inject: could not read a task of a conversation the door doesn't hold",
-				"conversation", key, "taskId", id, "err", err)
+				"conversation", key, lib.LogKeyTask, id, "err", err)
 			return false
 		}
 		switch {

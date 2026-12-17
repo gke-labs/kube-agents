@@ -93,6 +93,7 @@ func connectEveryRenderedPrincipalWith(t *testing.T, tweaks ...harnessOption) (*
 // script's info-then-add guard, asserted as allowed so that losing it fails
 // here; it returns stream state, never a record.
 func TestTheScheduledReportsBucketIsTheGatewaysAlone(t *testing.T) {
+	t.Parallel()
 	assertGatewayOnlyBucket(t, lib.ScheduledReportsBucket, "compliance-audit.task-0123456789abcdef")
 }
 
@@ -101,6 +102,7 @@ func TestTheScheduledReportsBucketIsTheGatewaysAlone(t *testing.T) {
 // write a day's thread would steer every later report of that schedule into
 // a thread of its choosing, and one that could read it would learn where.
 func TestTheScheduleThreadsBucketIsTheGatewaysAlone(t *testing.T) {
+	t.Parallel()
 	assertGatewayOnlyBucket(t, lib.ScheduleThreadsBucket, "compliance-audit.2026-11-16")
 }
 
@@ -109,6 +111,7 @@ func TestTheScheduleThreadsBucketIsTheGatewaysAlone(t *testing.T) {
 // write a thread onto the record would let a trigger's thread delivery post
 // into a thread the gateway never opened.
 func TestTheNotifyThreadsBucketIsTheGatewaysAlone(t *testing.T) {
+	t.Parallel()
 	assertGatewayOnlyBucket(t, lib.NotifyThreadsBucket, "slack.0123456789abcdef0123456789abcdef01234567")
 }
 
@@ -118,7 +121,16 @@ func TestTheNotifyThreadsBucketIsTheGatewaysAlone(t *testing.T) {
 // so the confirm fails, and one that could read it would see another
 // conversation's pending schedule.
 func TestTheScheduleProposalsBucketIsTheGatewaysAlone(t *testing.T) {
+	t.Parallel()
 	assertGatewayOnlyBucket(t, lib.ScheduleProposalsBucket, "schedule.0123456789abcdef0123456789abcdef")
+}
+
+// TestTheEventReportsBucketIsTheGatewaysAlone is the same measurement for
+// EVENT_REPORTS: a principal that could write a record could plant or
+// overwrite an event run's report that a reader shows as the gateway's, and
+// one that could read it would see every event run's report.
+func TestTheEventReportsBucketIsTheGatewaysAlone(t *testing.T) {
+	assertGatewayOnlyBucket(t, lib.EventReportsBucket, "k8s-event.task-0123456789abcdef")
 }
 
 // assertGatewayOnlyBucket holds bucket, at key, to the gateway alone: see

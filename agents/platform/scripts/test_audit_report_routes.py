@@ -30,7 +30,19 @@ from unittest import mock
 import credential_proxy
 import task_credential
 from credential_proxy import CredentialProxyHandler, Policy
-from test_credential_proxy_profile import CASES, DOC, POD, POD_UID, PROFILE_SA, VALID, _RecordingExecutor
+from test_credential_proxy_profile import (
+    CASES,
+    DOC,
+    FORGED_BODY_KEYS,
+    FORGED_HEADERS,
+    POD,
+    POD_UID,
+    PROFILE_SA,
+    VALID,
+    _RecordingExecutor,
+    expected_task_keys,
+    task_keys_of,
+)
 
 AUDIT_REPORT_PATH = Path(__file__).resolve().parents[1] / "skills" / "fleet-audit" / "scripts" / "audit_report.py"
 REPORT_STATUS_PATH = AUDIT_REPORT_PATH.with_name("report_status.py")
@@ -1182,6 +1194,151 @@ class MethodsTest(RoutesTestCase):
                 self.assert_refused(self.request(method, path, token=REPORT["token"]), status=503)
 
 
+class AuditRecordTest(RoutesTestCase):
+    """The store's one line carries the tool-execution audit mapping, with the caller's task keys (#6674)."""
+
+    def setUp(self):
+        super().setUp()
+        self.audits: list[tuple[str, dict]] = []
+        test = self
+
+        class Audits(logging.Handler):
+            def emit(self, record):
+                audit = getattr(record, credential_proxy.AUDIT_EXTRA_KEY, None)
+                if isinstance(audit, dict):
+                    test.audits.append((record.getMessage(), audit))
+
+        handler = Audits()
+        credential_proxy.LOGGER.addHandler(handler)
+        self.addCleanup(credential_proxy.LOGGER.removeHandler, handler)
+
+    def the_record(self):
+        """The message and the mapping of the one audit record since the last call."""
+        (message, audit), = self.audits
+        del self.audits[:]
+        return message, audit
+
+    def test_a_relayed_request_is_one_completed_record_with_the_six_keys(self):
+        for method, path in READS + WRITES:
+            with self.subTest(method=method, path=path):
+                status, answer = self.request(method, path, token=REPORT["token"])
+                self.assertEqual(200, status, answer)
+                message, audit = self.the_record()
+                self.assertEqual(
+                    {
+                        "task": "task-1", "jti": expected_task_keys(REPORT)["jti"], "profile": "auditor",
+                        "tier": "unattended", "trigger": "schedule/compliance-audit", "triggerOrigin": "builtin",
+                    },
+                    task_keys_of(audit),
+                )
+                self.assertTrue(audit["jti"])
+                self.assertEqual(
+                    {
+                        "event_type": "tool_execution_audit", "tool": "audit-report", "subcommand": method.lower(),
+                        "status": "completed", "pod": POD, "class": credential_proxy.CLASS_BACKGROUND,
+                        "broker_tier": credential_proxy.broker_tier_of(credential_proxy.ROLE_COMBINED),
+                        "broker_pod": credential_proxy._broker_pod(),
+                    },
+                    {key: value for key, value in audit.items()
+                     if key not in ("request_id", "principal") and key not in task_keys_of(audit)},
+                )
+                self.assertTrue(audit["request_id"])
+                self.assertIn(PROFILE_SA, audit["principal"])
+                # The line's text is as it was: the path at the sanitiser's default length.
+                self.assertTrue(message.startswith(f"audit-report {method} path={path[:64]} principal={PROFILE_SA} "), message)
+                self.assertTrue(message.endswith(" status=200 outcome=relayed"), message)
+
+    def test_a_refused_request_is_a_blocked_record_with_the_keys(self):
+        path = f"/v1/audit-reports/{OTHER_AUDIT}/{GITOPS_KEY}/latest"
+        self.assert_refused(self.request("PUT", path, token=REPORT["token"]), credential_proxy.RULE_REPORT_TRIGGER_STREAM)
+        message, audit = self.the_record()
+        self.assertEqual(("audit-report", "put", "blocked"), (audit["tool"], audit["subcommand"], audit["status"]))
+        self.assertEqual(expected_task_keys(REPORT), task_keys_of(audit))
+        self.assertTrue(message.endswith(f" status=403 outcome={credential_proxy.RULE_REPORT_TRIGGER_STREAM}"), message)
+
+    def test_a_credential_with_no_trigger_gives_no_trigger_key(self):
+        self.set_gate("read")
+        expected = {"task": "task-1", "jti": expected_task_keys(VALID)["jti"], "profile": "auditor", "tier": "read"}
+        self.assert_refused(self.request("PUT", f"{STREAM}/latest", token=VALID["token"]), credential_proxy.RULE_REPORT_NO_TRIGGER)
+        _, audit = self.the_record()
+        self.assertEqual(("put", "blocked"), (audit["subcommand"], audit["status"]))
+        self.assertEqual(expected, task_keys_of(audit))
+        status, answer = self.request("GET", f"{STREAM}/latest", token=VALID["token"])
+        self.assertEqual(200, status, answer)
+        _, audit = self.the_record()
+        self.assertEqual(("get", "completed"), (audit["subcommand"], audit["status"]))
+        self.assertEqual(expected, task_keys_of(audit))
+
+    def test_a_caller_with_no_task_credential_gets_the_record_with_no_task_key(self):
+        self.assert_refused(self.request("GET", f"{STREAM}/latest"), credential_proxy.RULE_REPORT_NO_TASK)
+        _, audit = self.the_record()
+        self.assertEqual("blocked", audit["status"])
+        self.assertEqual({}, task_keys_of(audit))
+        self.authenticator.principal = self.shell
+        for method, path in READS + WRITES:
+            with self.subTest(method=method, path=path):
+                status, answer = self.request(method, path)
+                self.assertEqual(200, status, answer)
+                _, audit = self.the_record()
+                self.assertEqual((method.lower(), "completed"), (audit["subcommand"], audit["status"]))
+                self.assertEqual({}, task_keys_of(audit))
+                self.assertEqual(credential_proxy.CLASS_INTERACTIVE, audit["class"])
+                self.assertNotIn("pod", audit)
+
+    def test_the_task_keys_never_come_from_the_request(self):
+        body = json.dumps(FORGED_BODY_KEYS).encode("utf-8")
+        status, answer = self.request("PUT", f"{STREAM}/latest", token=REPORT["token"], body=body, headers=FORGED_HEADERS)
+        self.assertEqual(200, status, answer)
+        self.assertEqual(body, self.store.seen[-1]["body"])
+        message, audit = self.the_record()
+        self.assertEqual(expected_task_keys(REPORT), task_keys_of(audit))
+        self.assertNotIn("forged", (message + json.dumps(audit)).lower())
+        # With no task credential the same request gets no task key.
+        self.request("PUT", f"{STREAM}/latest", body=body, headers=FORGED_HEADERS)
+        message, audit = self.the_record()
+        self.assertEqual({}, task_keys_of(audit))
+        self.assertNotIn("forged", (message + json.dumps(audit)).lower())
+
+    def test_the_status_word_follows_the_answer(self):
+        for answered, word in ((404, "rejected"), (409, "rejected"), (200, "completed")):
+            with self.subTest(answered=answered):
+                self.store.answer = (answered, b"{}")
+                status, _ = self.request("GET", f"{STREAM}/latest", token=REPORT["token"])
+                self.assertEqual(answered, status)
+                _, audit = self.the_record()
+                self.assertEqual(word, audit["status"])
+        self.store.close()
+        CredentialProxyHandler.report_store = dataclasses.replace(CredentialProxyHandler.report_store, timeout=2.0)
+        status, _ = self.request("GET", f"{STREAM}/latest", token=REPORT["token"])
+        self.assertEqual(502, status)
+        _, audit = self.the_record()
+        self.assertEqual("failed", audit["status"])
+        self.assertEqual(expected_task_keys(REPORT), task_keys_of(audit))
+
+
+class AuditVocabularyTest(unittest.TestCase):
+    """The store's audit words, with no HTTP."""
+
+    def test_the_status_word_comes_from_the_http_status(self):
+        for status, word in (
+            (200, "completed"), (204, "completed"), (304, "completed"), (399, "completed"),
+            (400, "rejected"), (404, "rejected"), (409, "rejected"), (411, "rejected"), (413, "rejected"), (499, "rejected"),
+            (403, "blocked"),
+            (500, "failed"), (502, "failed"), (503, "failed"), (504, "failed"),
+        ):
+            with self.subTest(status=status):
+                self.assertEqual(word, credential_proxy.audit_report_audit_status(status))
+        for status in http.HTTPStatus:
+            self.assertIn(
+                credential_proxy.audit_report_audit_status(status),
+                (credential_proxy.AUDIT_STATUS_COMPLETED, credential_proxy.AUDIT_STATUS_REJECTED,
+                 credential_proxy.AUDIT_STATUS_BLOCKED, credential_proxy.AUDIT_STATUS_FAILED),
+            )
+
+    def test_the_method_is_a_closed_word(self):
+        self.assertEqual({"GET": "get", "PUT": "put", "DELETE": "delete"}, credential_proxy.AUDIT_REPORT_AUDIT_SUBCOMMANDS)
+
+
 class WriteDecisionTest(unittest.TestCase):
     """report_write_permitted and report_read_permitted, without HTTP or crypto."""
 
@@ -1547,10 +1704,10 @@ class PublishKeyTest(unittest.TestCase):
 class ConfigurationTest(unittest.TestCase):
     def test_the_store_from_env(self):
         url, token = credential_proxy.AUDIT_REPORT_STORE_URL_ENV, credential_proxy.AUDIT_REPORT_STORE_TOKEN_FILE_ENV
-        good = {url: "http://platformagent-report-store.kubeagents-system.svc:8700", token: "/var/run/t/token"}
+        good = {url: "http://platformagent-report-store.kubeagents-system.svc.cluster.local:8700", token: "/var/run/t/token"}
         with mock.patch.dict(os.environ, good):
             relay = credential_proxy.report_store_from_env(credential_proxy.ROLE_COMBINED)
-            self.assertEqual(("http", "platformagent-report-store.kubeagents-system.svc", 8700), (relay.scheme, relay.host, relay.port))
+            self.assertEqual(("http", "platformagent-report-store.kubeagents-system.svc.cluster.local", 8700), (relay.scheme, relay.host, relay.port))
             self.assertIsNone(credential_proxy.report_store_from_env(credential_proxy.EXEC_ROLE))
         for env in ({}, {url: good[url]}, {token: good[token]}, {**good, url: "http://h:8700/prefix"},
                     {**good, url: "ftp://h"}, {**good, url: "http://u:p@h:1"}, {**good, url: "http://h:99999"}):
@@ -1863,6 +2020,38 @@ class DeclaredRouteTest(RoutesTestCase):
         self.assertEqual(self.DECLARED, put["path"])
         self.assertEqual(record, json.loads(put["body"]))
         self.assertEqual([], put["writer"])
+
+    def test_a_run_that_gets_no_slot_writes_a_busy_audit_record_with_its_task_keys(self):
+        busy = credential_proxy.CommandSlotUnavailable("no slot for the run", bound="profile")
+
+        def refusing_slot(handler, klass):
+            raise busy
+
+        with mock.patch.object(CredentialProxyHandler, "_request_slot", refusing_slot), \
+                self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
+            status, answer = self.ask()
+        self.assertEqual(503, status, answer)
+        self.assertIs(True, answer.get(credential_proxy.BUSY_BEFORE_ADMISSION_KEY), answer)
+        self.assertEqual([], self.store.seen)
+        self.assertEqual([], self.search.calls)
+        # The one audit record of the request is on the warning line, whose text is as it was.
+        (record,) = [r for r in logs.records if getattr(r, credential_proxy.AUDIT_EXTRA_KEY, None)]
+        self.assertTrue(record.getMessage().startswith("audit-report declared queued too long: "), record.getMessage())
+        self.assertEqual(logging.WARNING, record.levelno)
+        audit = getattr(record, credential_proxy.AUDIT_EXTRA_KEY)
+        self.assertEqual(
+            ("tool_execution_audit", "audit-report", "put", "busy"),
+            (audit["event_type"], audit["tool"], audit["subcommand"], audit["status"]),
+        )
+        self.assertEqual(
+            {
+                "task": "task-1", "jti": expected_task_keys(REPORT)["jti"], "profile": "auditor",
+                "tier": "unattended", "trigger": "schedule/compliance-audit", "triggerOrigin": "builtin",
+            },
+            task_keys_of(audit),
+        )
+        self.assertTrue(audit["request_id"])
+        self.assertEqual(POD, audit["pod"])
 
     def test_a_stored_record_is_the_answer_and_nothing_is_searched(self):
         stored = json.dumps({"run_id": self.RUN_TASK, "searched": []}).encode("utf-8")

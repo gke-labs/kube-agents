@@ -235,6 +235,17 @@ type AgentScheduleSpec struct {
 	// +optional
 	Skills []string `json:"skills,omitempty"`
 
+	// Writes are the write families the PlatformAgent's
+	// spec.schedules.unattendedWrites opts this schedule into, cut to the
+	// families its built-in takes. The operator copies them here so that the
+	// schedule shows them; nothing reads them to give a permit. Only a
+	// built-in schedule, one the PlatformAgent renders, may carry them: any
+	// other schedule that does is not accepted, and never runs.
+	// +kubebuilder:validation:MaxItems=4
+	// +listType=set
+	// +optional
+	Writes []AgentScheduleWriteFamily `json:"writes,omitempty"`
+
 	// Delivery is where each run's report goes. Omitted, it is the home
 	// channel (chat).
 	// +kubebuilder:default={}
@@ -371,7 +382,8 @@ type AgentScheduleRun struct {
 	// bare token of the executor's terminal reason, for example
 	// deadline-exceeded, script-timeout or canceled-by-request, and never
 	// its detail; or no-stored-report, a completed run whose schedule stores
-	// its report that stored none. Empty when the run succeeded, when the
+	// its report that stored none; or no-cluster-in-scope, such a run on an
+	// install whose scope holds no cluster. Empty when the run succeeded, when the
 	// task gave no token the gateway knows, and on a Lost run.
 	// +kubebuilder:validation:Pattern=`^[A-Za-z0-9._-]{1,64}$`
 	// +optional

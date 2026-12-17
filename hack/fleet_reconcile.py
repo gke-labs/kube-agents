@@ -950,7 +950,18 @@ class Run:
     run stop, with the rest not reached, once that ref's fleet tree is no
     longer the one this checkout applies. `extras` keeps per-project times
     and the allowlist entries the plan did not need, for the report.
+
+    The pool install reconcile walks the pool with a subclass: `tree_of`
+    and the three texts below are what it replaces, for its own stack.
     """
+
+    reason_moved = REASON_NOT_REACHED_MOVED
+    reason_moved_away = REASON_NOT_REACHED_MOVED_AWAY
+    tree_name = "fleet tree"
+
+    def tree_of(self, rev):
+        """The hash of the stack's inputs at `rev`."""
+        return fleet_tree(rev)
 
     def __init__(self, budget_seconds=None, ceiling_seconds=PROJECT_TIMEOUT_SECONDS, main_ref=None, allow=None, workers=DEFAULT_WORKERS, commit=None, fleet_tree=None, build=None, job=None, publish=False, refresh_fixtures=False, backfill=False):
         # The budget clock starts at the first project, not here: the main
@@ -1047,7 +1058,7 @@ class Run:
         try:
             if self.fleet_tree is None:
                 try:
-                    self.fleet_tree = fleet_tree("HEAD")
+                    self.fleet_tree = self.tree_of("HEAD")
                 except NoStackError as exc:
                     # The checkout's own tree, not main's: a definite reading,
                     # fatal at the first check.
@@ -1057,7 +1068,7 @@ class Run:
             # and a hand run with this flag uses the operator's own checkout.
             git_output(["fetch", "--quiet", remote, branch])
             try:
-                current = fleet_tree("FETCH_HEAD")
+                current = self.tree_of("FETCH_HEAD")
             except NoStackError as exc:
                 if first:
                     # A definite reading, not a failed one: no warning here;
@@ -1067,16 +1078,16 @@ class Run:
                 # The fetch answered and the tree holds no stack: main has
                 # moved to a state this run must not apply over, a stop.
                 self.main_moved = True
-                return REASON_NOT_REACHED_MOVED_AWAY % (self.main_ref, self.fleet_tree)
+                return self.reason_moved_away % (self.main_ref, self.fleet_tree)
         except ReconcileError as exc:
             # Not knowing is not the same as having moved: the run goes on
             # and tries again at the next check, and the report says so.
             self.main_check_error = str(exc)
-            print("WARNING: could not read %s's fleet tree: %s" % (self.main_ref, exc), file=sys.stderr)
+            print("WARNING: could not read %s's %s: %s" % (self.main_ref, self.tree_name, exc), file=sys.stderr)
             return None
         if current != self.fleet_tree:
             self.main_moved = True
-            return REASON_NOT_REACHED_MOVED % (self.main_ref, current, self.fleet_tree)
+            return self.reason_moved % (self.main_ref, current, self.fleet_tree)
         return None
 
     def mark(self, project, **fields):
@@ -1359,8 +1370,12 @@ def report(outcomes):
     )
     return failing
 
-def reconcile_named(projects, server, owner, lease=True, runner=tofu_runner, dry_run=False, known=None, outcomes=None, run=None):
+def reconcile_named(projects, server, owner, lease=True, runner=tofu_runner, dry_run=False, known=None, outcomes=None, run=None, hold_state=None, record=None):
     """Each named project, held through Boskos unless `lease` is off.
+
+    `hold_state` and `record` are for the pool install reconcile, which
+    walks the pool the same way under its own Boskos state and with its own
+    per-project visit; unset, they are HOLD_STATE and _record.
 
     A name outside the pool mapping is failed before Boskos is asked: Boskos
     answers 404 for a leased project and for one it has never heard of alike,
@@ -1374,6 +1389,7 @@ def reconcile_named(projects, server, owner, lease=True, runner=tofu_runner, dry
     outcomes = {} if outcomes is None else outcomes
     run = run or Run()
     run.mapped = len(projects)
+    record = record or _record
 
     def not_reached(rest, reason):
         for project in rest:
@@ -1390,13 +1406,13 @@ def reconcile_named(projects, server, owner, lease=True, runner=tofu_runner, dry
                 not_reached(projects[index:], stop)
                 break
             if not lease:
-                _record(project, outcomes, runner, dry_run, run)
+                record(project, outcomes, runner, dry_run, run)
                 continue
             if project not in known:
                 outcomes[project] = (OUTCOME_FAILED, REASON_UNMAPPED)
                 _line(project, outcomes[project])
                 continue
-            if _hold_named(project, server, owner, runner, dry_run, run, outcomes) is boskos_pool.NOT_ACQUIRED:
+            if _hold_named(project, server, owner, runner, dry_run, run, outcomes, hold_state, record) is boskos_pool.NOT_ACQUIRED:
                 outcomes[project] = (OUTCOME_BUSY, REASON_BUSY)
                 _line(project, outcomes[project])
         except boskos_pool.Terminated:
@@ -1414,21 +1430,23 @@ def reconcile_named(projects, server, owner, lease=True, runner=tofu_runner, dry
     return outcomes
 
 
-def _hold_named(project, server, owner, runner, dry_run, run, outcomes):
+def _hold_named(project, server, owner, runner, dry_run, run, outcomes, hold_state=None, record=None):
     """Acquire `project` by name, reconcile it held, release it; NOT_ACQUIRED when it is not free."""
     release_failures = {}
+    hold_state = hold_state or HOLD_STATE
+    record = record or _record
 
     def visit(p):
         # Recorded and printed inside the hold, so a termination that lands
         # during the release still leaves this project's apply on record.
-        _record(p, outcomes, runner, dry_run, run)
+        record(p, outcomes, runner, dry_run, run)
 
     try:
         return boskos_pool.acquire_and_hold(
             server,
             owner,
-            HOLD_STATE,
-            lambda: boskos_pool.acquire(server, owner, HOLD_STATE, name=project),
+            hold_state,
+            lambda: boskos_pool.acquire(server, owner, hold_state, name=project),
             visit,
             release_failures,
             heartbeat=True,
@@ -1440,7 +1458,7 @@ def _hold_named(project, server, owner, runner, dry_run, run, outcomes):
         if project in release_failures:
             _merge_release_failure(outcomes, project, release_failures[project])
 
-def reconcile_pool(server, owner, runner=tofu_runner, dry_run=False, known=None, outcomes=None, run=None):
+def reconcile_pool(server, owner, runner=tofu_runner, dry_run=False, known=None, outcomes=None, run=None, hold_state=None, record=None, stray_check=True):
     """Every mapped project once, by name, until all are visited or the
     budget is spent; `run.workers` projects at a time.
 
@@ -1452,6 +1470,10 @@ def reconcile_pool(server, owner, runner=tofu_runner, dry_run=False, known=None,
     (_check_for_stray_registration). What is
     still busy, or not started, when the budget runs out or main's fleet tree
     moves is `not_reached`, for the next run.
+
+    `hold_state`, `record` and `stray_check` are for
+    the pool install reconcile (see reconcile_named), which leaves the
+    stray check to this script's own daily pass.
     """
     known = pool_projects() if known is None else known
     outcomes = {} if outcomes is None else outcomes
@@ -1487,7 +1509,7 @@ def reconcile_pool(server, owner, runner=tofu_runner, dry_run=False, known=None,
                     return
                 project = pending.pop(0)
             try:
-                acquired = _hold_named(project, server, owner, runner, dry_run, run, outcomes) is not boskos_pool.NOT_ACQUIRED
+                acquired = _hold_named(project, server, owner, runner, dry_run, run, outcomes, hold_state, record) is not boskos_pool.NOT_ACQUIRED
             except boskos_pool.Terminated:
                 # Deferred across the acquire and raised before the visit: the
                 # project was popped, held and released, and never planned.
@@ -1543,7 +1565,7 @@ def reconcile_pool(server, owner, runner=tofu_runner, dry_run=False, known=None,
     # A pass that asked for every project makes the check even when the
     # budget ran low during its last one: the check leases nothing for long
     # and runs no tofu. A drain (budget, main moved) or a termination skips it.
-    if not drained and not terminating():
+    if stray_check and not drained and not terminating():
         _check_for_stray_registration(server, owner, runner, dry_run, run, outcomes)
     return outcomes
 
