@@ -18,8 +18,8 @@ The checks, in order, each a `reason` when it stops the tick:
 - `no_evidence`: no front-door or platform root absent from the recordings
   was seen in runs of MIN_PRS different pull requests. A root a claim in the
   window named does not count once a recording whose Prow build started after
-  the claim lacks it (settled_roots()): main does not produce it, as when
-  stacked pull requests share an unmerged prompt change.
+  the claim lacks it (settled_roots()): main is taken not to produce it, as
+  when stacked pull requests share an unmerged prompt change.
 - `new_root`: one was, and this tick triggers.
 
 The recordings: the publish records under gs://<cache>/replay-cache/builds/
@@ -496,9 +496,11 @@ class Gate:
     def settled_roots(self, claims: Sequence[Tuple[float, str]], recordings: Recordings) -> Set[str]:
         """The roots claims in the window named that a recording whose Prow build started after the claim still lacks.
 
-        That build checked out main after the claim, so a root it lacks is one
-        main does not produce, such as stacked pull requests' shared prompt
-        change. The start is the build id's (snowflake_seconds()); a build id
+        That build checked out main after the claim, so a root it lacks is taken
+        as one main does not produce, such as stacked pull requests' shared
+        prompt change. Any such kept build counts, even one that did not run the
+        root's case (a nightly shard), so a failed re-record's root can wait for
+        its claim to leave the window. The start is the build id's (snowflake_seconds()); a build id
         that is not a snowflake dates nothing and settles nothing. A night that
         checked out before the claim and published after it does not count, nor
         does the claimed re-record itself, which checked out before it claimed:
