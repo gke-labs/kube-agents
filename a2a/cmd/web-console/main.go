@@ -852,6 +852,11 @@ func (s *server) handleSessionMessages(w http.ResponseWriter, r *http.Request) {
 		}
 		after = v
 	}
+	if s.door != nil {
+		// The console door is on: the thread is the gateway's conversation.
+		s.doorSessionMessages(w, r, sid, after)
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), messagesTimeout)
 	defer cancel()
 	rows, _, failure := s.pageMessages(ctx, sid, after, nil)
