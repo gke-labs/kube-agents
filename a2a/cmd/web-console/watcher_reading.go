@@ -19,9 +19,14 @@ const (
 	// watcherCacheTTL is how long a reading counts as current before a load
 	// starts a refresh; the load is still served it meanwhile.
 	watcherCacheTTL = 60 * time.Second
-	// watcherReadTimeout bounds one refresh's GET.
-	watcherReadTimeout = 5 * time.Second
+	// watcherRetryAfter is how soon a cold read that timed out is tried
+	// again.
+	watcherRetryAfter = 10 * time.Second
 )
+
+// watcherReadTimeout bounds one refresh's GET (a variable so a test can
+// shorten it).
+var watcherReadTimeout = 5 * time.Second
 
 // onWatcherRefresh, when set (tests), is called as each refresh starts.
 var onWatcherRefresh func()
@@ -78,7 +83,8 @@ func (s *server) readWatcherSource(ctx context.Context) watcherSource {
 // cachedWatcherSource is the last reading, nil when there is none yet, and
 // starts a background refresh when there is none or it is past
 // watcherCacheTTL and no refresh is running. It never waits on the read. A
-// refresh that runs out of time keeps the previous reading.
+// refresh that runs out of time keeps the previous reading, or, with none,
+// keeps the timed-out one and retries after watcherRetryAfter.
 func (s *server) cachedWatcherSource() *watcherSource {
 	s.watcher.mu.Lock()
 	defer s.watcher.mu.Unlock()
@@ -89,15 +95,27 @@ func (s *server) cachedWatcherSource() *watcherSource {
 			onWatcherRefresh()
 		}
 		go func() {
+			// However the refresh ends, a panic included, the next load
+			// may start another: the reading never stops refreshing.
+			defer func() {
+				_ = recover()
+				s.watcher.mu.Lock()
+				s.watcher.refreshing = false
+				s.watcher.mu.Unlock()
+			}()
 			ctx, cancel := context.WithTimeout(context.Background(), watcherReadTimeout)
 			defer cancel()
 			src := s.readWatcherSource(ctx)
 			s.watcher.mu.Lock()
 			defer s.watcher.mu.Unlock()
-			if ctx.Err() == nil || s.watcher.value == nil {
+			switch {
+			case ctx.Err() == nil:
 				s.watcher.value, s.watcher.readAt = &src, time.Now()
+			case s.watcher.value == nil:
+				// A cold read that timed out: keep it, so the page says why,
+				// but retry after watcherRetryAfter rather than a whole TTL.
+				s.watcher.value, s.watcher.readAt = &src, time.Now().Add(watcherRetryAfter-watcherCacheTTL)
 			}
-			s.watcher.refreshing = false
 		}()
 	}
 	return v

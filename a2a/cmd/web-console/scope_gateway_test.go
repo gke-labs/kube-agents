@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -467,5 +468,73 @@ console.log(JSON.stringify({
 	want := `{"gatewayPartial":true,"gatewayAll":true,"doorPartial":true}`
 	if got := runPageJS(t, script); got != want {
 		t.Fatalf("install-cluster card = %s, want %s", got, want)
+	}
+}
+
+// One GET of the PlatformAgent, end to end: the spec switch and the gauges
+// come through the usage allowlist; a refused GET is unreadable.
+func TestTheWatcherReadingIsOneGetOfThePlatformAgent(t *testing.T) {
+	var paths []string
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.URL.Path)
+		if strings.HasSuffix(r.URL.Path, "/platformagents/denied") {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		_, _ = w.Write([]byte(`{"spec":{"harness":{"eventWatcher":{"enabled":false}}},"status":{"usage":{"clustersRegistered":5,"clustersMonitored":4}}}`))
+	}))
+	t.Cleanup(api.Close)
+	_, srv := setupServer(t)
+	srv.kube = &kubeClient{base: api.URL, client: api.Client()}
+	srv.cfg.PodNamespace, srv.cfg.PlatformAgentName = "kube-agents", "platform"
+	src := srv.readWatcherSource(context.Background())
+	if src.unreadable != "" || !src.off || src.fields["clustersRegistered"] != int64(5) || src.fields["clustersMonitored"] != int64(4) {
+		t.Fatalf("reading %+v", src)
+	}
+	if len(paths) != 1 || paths[0] != "/apis/kubeagents.x-k8s.io/v1alpha1/namespaces/kube-agents/platformagents/platform" {
+		t.Fatalf("requests %v, want the one PlatformAgent GET", paths)
+	}
+	srv.cfg.PlatformAgentName = "denied"
+	if src := srv.readWatcherSource(context.Background()); src.unreadable == "" {
+		t.Fatalf("a refused GET read as %+v, want unreadable", src)
+	}
+}
+
+// A cold read that times out is kept, so the page can say why, but tried
+// again after watcherRetryAfter rather than a whole TTL.
+func TestAColdWatcherReadThatTimesOutRetriesSoon(t *testing.T) {
+	old := watcherReadTimeout
+	watcherReadTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { watcherReadTimeout = old })
+	release := make(chan struct{})
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	t.Cleanup(func() { close(release); api.Close() })
+	_, srv := setupServer(t)
+	srv.kube = &kubeClient{base: api.URL, client: api.Client()}
+	srv.cfg.PodNamespace, srv.cfg.PlatformAgentName = "kube-agents", "platform"
+	srv.cachedWatcherSource()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		srv.watcher.mu.Lock()
+		v, readAt, refreshing := srv.watcher.value, srv.watcher.readAt, srv.watcher.refreshing
+		srv.watcher.mu.Unlock()
+		if v != nil && !refreshing {
+			if v.unreadable == "" {
+				t.Fatalf("a timed-out read stored as %+v, want unreadable", v)
+			}
+			if age := time.Since(readAt); age < watcherCacheTTL-watcherRetryAfter-time.Second {
+				t.Fatalf("a timed-out cold read is stamped %v old, want a retry within about %v", age, watcherRetryAfter)
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the timed-out read never settled")
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
