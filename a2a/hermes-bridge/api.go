@@ -110,12 +110,12 @@ const (
 	// The agent records it per session while KUBEAGENTS_EVAL_RUN_TAGS is on
 	// and ignores it otherwise (deploy/docker/patches/eval_run_tag.py).
 	apiEvalRunHeader = "X-Kube-Agents-Eval-Run"
-	// apiRelayHeader and apiRelayValue mark every turn the bridge relays.
-	// The A2A gateway has already counted that message as a chat message
-	// (or, for the inject door, deliberately not counted it), so the
-	// agent's inbound counter skips a turn carrying the mark and counts
-	// every other API-server turn as a person's
-	// (deploy/docker/patches/apply_api_inbound_count.py).
+	// apiRelayHeader marks every turn the bridge relays, apiRelayValue
+	// naming the bridge as the relay. The A2A gateway has already counted
+	// that message as a chat message (or, for the inject door, deliberately
+	// not counted it), so the agent's inbound counter skips a turn carrying
+	// the header with any value and counts every unmarked API-server turn
+	// as a person's (deploy/docker/patches/apply_api_inbound_count.py).
 	apiRelayHeader              = "X-Kube-Agents-Relay"
 	apiRelayValue               = "hermes-bridge"
 	apiInjectConversationPrefix = "inject:"

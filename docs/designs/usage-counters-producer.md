@@ -176,11 +176,13 @@ share is the echo check in the served-CRD section, generalised so that both call
 | `lastHumanActiveTime`                                                                                      | derived                                                                                                                                                                                                                                                                                         | The time of the last poll in which the one counter only a person moves advanced: `chatMessagesInboundTotal`. The document keeps it as `lastHumanMoved` beside `lastMoved`, stamped in the same fold when the advancing counter is that one. Every other counter has a producer that is not a person: the Controller Stall Watch cron runs brokered commands every 30 minutes, the event watcher accepts events on cluster churn, and the fleet audits open proposals on their own; the sessions counters add nothing, since every chat session begins with a counted message. So `lastActiveTime` never rests on an install nobody uses; this field does, which is what a stalled-onboarding check needs.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 
 An agent-API turn (the API server's `/v1/chat/completions`, `/v1/responses` and `/v1/runs`)
-never reaches `pre_gateway_dispatch`, so `chatMessagesInboundTotal` takes it from a second hook:
-an image patch (`deploy/docker/patches/apply_api_inbound_count.py`) fires the `chat_metrics`
-plugin's `kube_api_inbound` for a turn answered below 400, under `api`, unless the request carries
-the hermes-bridge's `X-Kube-Agents-Relay: hermes-bridge` mark. A relayed turn is a chat message
-the A2A gateway already counted, or a door's, which is not counted.
+never reaches `pre_gateway_dispatch`, so an image patch
+(`deploy/docker/patches/apply_api_inbound_count.py`) wraps those handlers and counts a turn
+answered below 400 on the `chat_metrics` registry, under `api`. A turn carrying any value of one
+of three marker headers is not counted: `X-Kube-Agents-Relay` (the hermes-bridge relaying a chat
+message the A2A gateway already counted, or a door's, which is not counted; the CI connectivity
+ping), `X-Kube-Agents-Wake-Turn` (the kanban wake self-post) and `X-Kube-Agents-Eval-Run` (an
+eval harness turn).
 
 The same watcher body carries the data volume pair, which the poll projects outside
 `status.usage`, into `status.storageStatus.capacityBytes` and `freeBytes` and the

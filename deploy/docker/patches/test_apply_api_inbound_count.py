@@ -14,8 +14,23 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import re
+
+import eval_run_tag
+import kanban_wake_guard
 import verify_api_inbound_count as verify
-from apply_api_inbound_count import API_SERVER_RELATIVE, MARKER, RELAY_HEADER, RELAY_VALUE, ROUTES_ANCHOR, apply
+from apply_api_inbound_count import (
+    API_SERVER_RELATIVE,
+    EVAL_RUN_HEADER,
+    MARKER,
+    RELAY_HEADER,
+    ROUTES_ANCHOR,
+    UNCOUNTED_HEADERS,
+    WAKE_HEADER,
+    apply,
+)
+
+REPO = Path(__file__).resolve().parents[3]
 
 # The shape of connect()'s route registration at v2026.9.14.
 API_SERVER_STUB = '''from functools import wraps
@@ -76,13 +91,13 @@ class _Request:
 
 
 def load(root):
-    """Import the patched stub with a recording invoke_hook; return (module, calls)."""
+    """Import the patched stub with a recording chat_metrics registry; return (module, calls, patcher)."""
     calls = []
-    lifecycle = types.ModuleType("hermes_cli.lifecycle")
-    lifecycle.invoke_hook = lambda name, **kwargs: calls.append((name, kwargs))
-    package = types.ModuleType("hermes_cli")
-    package.lifecycle = lifecycle
-    patcher = mock.patch.dict(sys.modules, {"hermes_cli": package, "hermes_cli.lifecycle": lifecycle})
+    metrics = types.ModuleType("chat_metrics.metrics")
+    metrics.REGISTRY = types.SimpleNamespace(record_inbound=calls.append)
+    package = types.ModuleType("chat_metrics")
+    package.metrics = metrics
+    patcher = mock.patch.dict(sys.modules, {"chat_metrics": package, "chat_metrics.metrics": metrics})
     patcher.start()
     module = types.ModuleType("patched_api_server")
     exec(compile((root / API_SERVER_RELATIVE).read_text(), "patched_api_server", "exec"), module.__dict__)
@@ -131,12 +146,17 @@ class BehaviourTest(unittest.TestCase):
     def test_a_persons_turn_counts_once_and_its_profile_mirror_too(self):
         for path in ("/v1/responses", "/p/{profile}/v1/responses"):
             asyncio.run(self.handler("POST", path)(_Request(200)))
-        self.assertEqual(
-            [("kube_api_inbound", {"platform": "api_server", "path": "/v1/responses"})] * 2, self.calls)
+        self.assertEqual(["api_server", "api_server"], self.calls)
 
-    def test_a_relayed_turn_does_not_count(self):
-        asyncio.run(self.handler("POST", "/v1/responses")(_Request(200, {RELAY_HEADER: RELAY_VALUE})))
+    def test_a_turn_with_any_marker_value_does_not_count(self):
+        for header in UNCOUNTED_HEADERS:
+            for value in ("hermes-bridge", "ci-deploy", "1", "anything"):
+                asyncio.run(self.handler("POST", "/v1/responses")(_Request(200, {header: value})))
         self.assertEqual([], self.calls)
+
+    def test_a_blank_marker_is_no_marker(self):
+        asyncio.run(self.handler("POST", "/v1/responses")(_Request(200, {RELAY_HEADER: " "})))
+        self.assertEqual(["api_server"], self.calls)
 
     def test_an_unanswered_turn_does_not_count(self):
         for status in (400, 401, 503):
@@ -149,10 +169,35 @@ class BehaviourTest(unittest.TestCase):
         asyncio.run(adapter_handler(_Request(200)))
         self.assertEqual([], self.calls)
 
-    def test_a_hook_that_raises_never_costs_the_turn(self):
-        sys.modules["hermes_cli.lifecycle"].invoke_hook = mock.Mock(side_effect=RuntimeError("boom"))
+    def test_a_registry_that_raises_never_costs_the_turn(self):
+        sys.modules["chat_metrics.metrics"].REGISTRY = types.SimpleNamespace(record_inbound=mock.Mock(side_effect=RuntimeError("boom")))
         answer = asyncio.run(self.handler("POST", "/v1/responses")(_Request(200)))
         self.assertEqual(200, answer.status)
+
+    def test_no_plugin_means_no_count_and_no_failure(self):
+        sys.modules["chat_metrics.metrics"] = None
+        answer = asyncio.run(self.handler("POST", "/v1/responses")(_Request(200)))
+        self.assertEqual(200, answer.status)
+
+
+class ContractTest(unittest.TestCase):
+    """The marker headers are written by other components; a rename there must fail here."""
+
+    def test_the_bridge_sends_the_relay_header(self):
+        source = (REPO / "a2a" / "hermes-bridge" / "api.go").read_text()
+        self.assertRegex(source, rf'apiRelayHeader\s*=\s*"{re.escape(RELAY_HEADER)}"')
+        self.assertRegex(source, r'apiRelayValue\s*=\s*"\S+"')
+
+    def test_the_deploy_ping_sends_the_relay_header(self):
+        source = (REPO / "hack" / "ci-deploy.sh").read_text()
+        self.assertIn(f'CONNECTIVITY_PING_RELAY_HEADER="{RELAY_HEADER}: ', source)
+
+    def test_the_wake_and_eval_headers_are_the_ones_their_patches_set(self):
+        self.assertEqual(kanban_wake_guard.WAKE_HEADER, WAKE_HEADER)
+        self.assertEqual(eval_run_tag.HEADER, EVAL_RUN_HEADER)
+
+    def test_the_verifier_checks_the_same_headers(self):
+        self.assertEqual(tuple(verify.MARKER_HEADERS), UNCOUNTED_HEADERS)
 
 
 class VerifierTest(unittest.TestCase):
@@ -170,10 +215,10 @@ class VerifierTest(unittest.TestCase):
         root = stage()
         apply(root)
         path = root / API_SERVER_RELATIVE
-        path.write_text(path.read_text().replace("and not relayed", "and True"))
+        path.write_text(path.read_text().replace("and not marked", "and True"))
         rc, failures = run_verifier(root)
         self.assertEqual(1, rc)
-        self.assertTrue(any("relayed" in f for f in failures), failures)
+        self.assertTrue(any("was counted" in f for f in failures), failures)
 
 
 if __name__ == "__main__":

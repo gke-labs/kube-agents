@@ -1086,20 +1086,8 @@ class HookTest(unittest.TestCase):
         ctx = mock.Mock()
         with mock.patch.object(plugin, "start_listener") as start:
             plugin.register(ctx)
-        self.assertEqual(
-            [mock.call("pre_gateway_dispatch", plugin.count_inbound), mock.call(plugin.API_INBOUND_HOOK, plugin.count_api_inbound)],
-            ctx.register_hook.call_args_list,
-        )
+        ctx.register_hook.assert_called_once_with("pre_gateway_dispatch", plugin.count_inbound)
         start.assert_called_once()
-
-    def test_an_agent_api_turn_counts_under_api(self):
-        self.assertIsNone(plugin.count_api_inbound(platform="api_server", path="/v1/responses"))
-        self.assertIsNone(plugin.count_api_inbound())
-        self.assertEqual({"api": "2"}, dict(_SERIES_LINE.findall(self.registry.render())))
-
-    def test_an_agent_api_count_that_fails_never_raises(self):
-        with mock.patch.object(self.registry, "record_inbound", side_effect=RuntimeError("boom")):
-            self.assertIsNone(plugin.count_api_inbound(platform="api_server"))
 
     def test_the_listener_starts_in_the_gateway_process_alone(self):
         """Every hermes process in the container discovers plugins; only the gateway,

@@ -2059,9 +2059,10 @@ RUN install -m 0644 /tmp/kanban-scheduling/kanban_priority.py /opt/hermes/hermes
 # pre_gateway_dispatch, where chat_metrics counts inbound messages, so an
 # install driven only through the agent API read as idle and the idle policy
 # hibernated its scheduled audits. One insertion in connect() wraps the
-# /v1/chat/completions, /v1/responses and /v1/runs handlers to fire the
-# kube_api_inbound hook for a turn the hermes-bridge did not relay. See the
-# module docstring in deploy/docker/patches/apply_api_inbound_count.py.
+# /v1/chat/completions, /v1/responses and /v1/runs handlers to count an
+# answered turn on the chat_metrics registry unless a relay, wake or eval-run
+# marker header rides it. See the module docstring in
+# deploy/docker/patches/apply_api_inbound_count.py.
 #
 # permission_refusal_stop rides it too (#1946, #1943): a worker refused a write
 # by the command policy kept trying the change another way until its step

@@ -5,10 +5,11 @@ Run by ``deploy/docker/Dockerfile`` from ``/opt/hermes`` after
 ``apply_api_inbound_count.py``. The applier proves its anchor matched once;
 this proves the result behaves. The inserted line sits inside the
 ``for method, path, handler in self._http_route_table():`` loop, and the
-appended helper, executed with a stand-in ``invoke_hook``, fires
-``kube_api_inbound`` for an answered person's turn on each counted route, and
-not for a turn carrying the hermes-bridge's relay mark, an answer at or above
-400, or any other route (whose handler it returns unchanged).
+appended helper, executed with a stand-in ``chat_metrics.metrics`` registry,
+records an answered person's turn on each counted route under ``api_server``,
+and not a turn carrying any non-empty value of a marker header (the relay mark,
+a wake self-post, an eval run), an answer at or above 400, or any other route
+(whose handler it returns unchanged).
 
 Usage::
 
@@ -31,9 +32,9 @@ MARKER = "kube-agents patch: api_inbound_count"
 LOOP_LINE = "for method, path, handler in self._http_route_table():"
 WRAP_LINE = "handler = _kube_count_api_inbound(method, path, handler)"
 HELPER_START = f"# {MARKER}: "
-HOOK = "kube_api_inbound"
-RELAY_HEADER = "X-Kube-Agents-Relay"
-RELAY_VALUE = "hermes-bridge"
+PLATFORM = "api_server"
+MARKER_HEADERS = ("X-Kube-Agents-Relay", "X-Kube-Agents-Wake-Turn", "X-Kube-Agents-Eval-Run")
+MARKER_VALUES = ("hermes-bridge", "ci-deploy", "1", "run/case/0")
 COUNTED = (("POST", "/v1/chat/completions"), ("POST", "/v1/responses"), ("POST", "/v1/runs"))
 UNCOUNTED = (("GET", "/v1/responses/{response_id}"), ("POST", "/api/jobs"), ("GET", "/health"))
 OK_STATUS = 200
@@ -69,12 +70,12 @@ def _helper_namespace(source: str) -> dict:
 
 def _fired(namespace: dict, method: str, path: str, status: int, headers: dict) -> list:
     calls: list = []
-    lifecycle = types.ModuleType("hermes_cli.lifecycle")
-    lifecycle.invoke_hook = lambda name, **kwargs: calls.append((name, kwargs))
-    package = types.ModuleType("hermes_cli")
-    package.lifecycle = lifecycle
-    saved = {k: sys.modules.get(k) for k in ("hermes_cli", "hermes_cli.lifecycle")}
-    sys.modules["hermes_cli"], sys.modules["hermes_cli.lifecycle"] = package, lifecycle
+    metrics = types.ModuleType("chat_metrics.metrics")
+    metrics.REGISTRY = types.SimpleNamespace(record_inbound=calls.append)
+    package = types.ModuleType("chat_metrics")
+    package.metrics = metrics
+    saved = {k: sys.modules.get(k) for k in ("chat_metrics", "chat_metrics.metrics")}
+    sys.modules["chat_metrics"], sys.modules["chat_metrics.metrics"] = package, metrics
     try:
         async def handler(request):
             return _Response(status)
@@ -105,11 +106,13 @@ def main() -> int:
     for method, path in COUNTED:
         for status in (OK_STATUS, ACCEPTED_STATUS):
             calls = _fired(namespace, method, path, status, {})
-            check([c[0] for c in calls] == [HOOK], f"{method} {path} {status}: fired {calls}, want one {HOOK}")
-        check(not _fired(namespace, method, path, OK_STATUS, {RELAY_HEADER: RELAY_VALUE}),
-              f"{method} {path}: a relayed turn was counted")
-        check(_fired(namespace, method, path, OK_STATUS, {RELAY_HEADER: "something-else"}) != [],
-              f"{method} {path}: a turn with another relay value was not counted")
+            check(calls == [PLATFORM], f"{method} {path} {status}: recorded {calls}, want one {PLATFORM}")
+        for header in MARKER_HEADERS:
+            for value in MARKER_VALUES:
+                check(not _fired(namespace, method, path, OK_STATUS, {header: value}),
+                      f"{method} {path}: a turn marked {header}: {value} was counted")
+            check(_fired(namespace, method, path, OK_STATUS, {header: "  "}) == [PLATFORM],
+                  f"{method} {path}: a blank {header} was taken as a mark")
         for status in (CLIENT_ERROR_STATUS, SERVER_ERROR_STATUS):
             check(not _fired(namespace, method, path, status, {}), f"{method} {path} {status}: an unanswered turn was counted")
     for method, path in UNCOUNTED:

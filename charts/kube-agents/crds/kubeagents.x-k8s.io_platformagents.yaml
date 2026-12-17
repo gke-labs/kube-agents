@@ -9002,7 +9002,10 @@ spec:
                         hook, which Hermes runs after dropping its own internal events and
                         before it checks the sender against the allowlist, so an unlisted
                         user's message counts and nothing the gateway never hands to the hook
-                        does. Read every five minutes from the chat_metrics plugin's
+                        does. A turn posted straight to the agent API counts once the server
+                        answers it below status 400, unless it carries a relay, wake or
+                        eval-run marker header, which a turn another kube-agents component
+                        sends carries. Read every five minutes from the chat_metrics plugin's
                         kubeagents_chat_messages_inbound_total on the platform-agent container
                         of the gateway pod that runs Hermes (above one replica, the leader
                         alone), summed across the pods that have led, and from the A2A
