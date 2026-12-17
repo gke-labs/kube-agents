@@ -128,6 +128,8 @@ type consoleReader interface {
 	Probe(ctx context.Context, key, taskID string) (ConversationState, error)
 	// The report channels' reads (consoleReports).
 	consoleReportSource
+	// Scope is the install's scope as the gateway reads it (consoleScope).
+	Scope() (lib.ConsoleScope, error)
 }
 
 type gatewayConsoleReader struct {
@@ -141,6 +143,7 @@ func (r gatewayConsoleReader) Sessions(ctx context.Context) ([]*SessionRecord, e
 func (r gatewayConsoleReader) Get(ctx context.Context, key string) (*SessionRecord, error) {
 	return r.g.reg.Get(ctx, key)
 }
+func (r gatewayConsoleReader) Scope() (lib.ConsoleScope, error) { return r.g.consoleScope() }
 func (r gatewayConsoleReader) Probe(ctx context.Context, key, taskID string) (ConversationState, error) {
 	return r.g.probeConversation(ctx, key, taskID)
 }
@@ -179,6 +182,13 @@ func consoleRead(ctx context.Context, identity *identitytoken.Verifier, ps *Pseu
 		return rec != nil && rec.Owner != nil && *rec.Owner == person && strings.HasPrefix(rec.Key, consoleKeyPrefix)
 	}
 	switch op {
+	case lib.ConsoleReadScope:
+		// Any verified login, the read floor (#9348).
+		sc, err := r.Scope()
+		if err != nil {
+			return lib.ConsoleReadAnswer{Code: lib.ConsoleReadUnavailable, Message: "the gateway could not read the install's scope; try again"}
+		}
+		return lib.ConsoleReadAnswer{Scope: &sc}
 	case lib.ConsoleReadScheduled, lib.ConsoleReadAlerts:
 		return consoleReports(ctx, r, person, op, ask.Limit)
 	case lib.ConsoleReadConversations:

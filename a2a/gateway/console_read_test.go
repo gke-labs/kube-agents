@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"math/big"
 	"testing"
@@ -88,7 +89,12 @@ type fakeConsoleReader struct {
 	reportErr  error
 	readErr    error
 	readErrKey string
+	// scope is what Scope answers, or scopeErr fails it.
+	scope    lib.ConsoleScope
+	scopeErr error
 }
+
+func (f fakeConsoleReader) Scope() (lib.ConsoleScope, error) { return f.scope, f.scopeErr }
 
 func (f fakeConsoleReader) ReportKeys(_ context.Context, bucket string) ([]reportKey, error) {
 	if f.reportErr != nil {
@@ -565,5 +571,39 @@ func TestTheConsoleRouteWithNoLoginCheckAnswersPingAndRefusesEveryTokenOp(t *tes
 		if err := json.Unmarshal(data, &ans); err != nil || ans.Code != lib.ConsoleReadRefused {
 			t.Fatalf("op %s with no login check answered %s, want refused", op, data)
 		}
+	}
+}
+
+// The scope read takes any verified login, the read floor (#9348), and only
+// a verified one: a refused token never reaches the read, and a read that
+// fails answers unavailable.
+func TestTheConsoleScopeReadTakesAnyVerifiedLoginAndNothingLess(t *testing.T) {
+	keys := newCRKeys(t)
+	other := newCRKeys(t)
+	want := lib.ConsoleScope{Present: true, Projects: []lib.ConsoleScopeProject{{ID: "p1", Via: []string{"explicit"}}}, Clusters: []lib.ScopeCluster{}}
+	for name, tc := range map[string]struct {
+		v   *identitytoken.Verifier
+		tok string
+	}{
+		"no login check": {nil, keys.token(t, "alice", nil)},
+		"forged":         {keys.v, other.token(t, "alice", nil)},
+		"expired":        {keys.v, keys.token(t, "alice", map[string]any{"exp": time.Now().Add(-time.Hour).Unix()})},
+		"no token":       {keys.v, ""},
+	} {
+		ans := consoleRead(context.Background(), tc.v, crPS, untouchedReader{}, lib.ConsoleReadScope, crAsk(t, lib.ConsoleReadAsk{Token: tc.tok}))
+		if ans.Code != lib.ConsoleReadRefused || ans.Scope != nil {
+			t.Errorf("%s: answer %+v, want refused and no scope", name, ans)
+		}
+	}
+	// Any verified person, including one no tier lists.
+	for _, who := range []string{"alice", "someone-unlisted"} {
+		ans := consoleRead(context.Background(), keys.v, crPS, fakeConsoleReader{scope: want}, lib.ConsoleReadScope, crAsk(t, lib.ConsoleReadAsk{Token: keys.token(t, who, nil)}))
+		if ans.Code != "" || ans.Scope == nil || ans.Scope.Projects[0].ID != "p1" {
+			t.Fatalf("%s: answer %+v, want the scope", who, ans)
+		}
+	}
+	ans := consoleRead(context.Background(), keys.v, crPS, fakeConsoleReader{scopeErr: errors.New("boom")}, lib.ConsoleReadScope, crAsk(t, lib.ConsoleReadAsk{Token: keys.token(t, "alice", nil)}))
+	if ans.Code != lib.ConsoleReadUnavailable || ans.Scope != nil {
+		t.Fatalf("a failed scope read: %+v, want unavailable", ans)
 	}
 }

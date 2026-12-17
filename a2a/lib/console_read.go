@@ -242,7 +242,10 @@ type ConsoleScope struct {
 	Boundary   *bool                   `json:"boundary,omitempty"`
 	Containers []ConsoleScopeContainer `json:"containers,omitempty"`
 	Retiring   []ConsoleScopeRetiring  `json:"retiring,omitempty"`
-	Unmanaged  []ConsoleScopeUnmanaged `json:"unmanaged,omitempty"`
+	// RetiringOmitted counts retiring projects the publisher left out for
+	// size; Retiring then lists none.
+	RetiringOmitted int                     `json:"retiringOmitted,omitempty"`
+	Unmanaged       []ConsoleScopeUnmanaged `json:"unmanaged,omitempty"`
 }
 
 // ConsoleScopeProject is one project in scope.
@@ -276,9 +279,11 @@ type ConsoleScopeRetiring struct {
 }
 
 // ConsoleScopeUnmanaged is a cluster the install holds a profile for but may
-// not act on, and why (#10228).
+// not act on, and why (#10228). Project repeats Cluster.Project for the
+// page's project column. Reason is a short code: excluded, retiring,
+// cluster-excluded or not-in-scope.
 type ConsoleScopeUnmanaged struct {
+	Project string       `json:"project"`
 	Cluster ScopeCluster `json:"cluster"`
 	Reason  string       `json:"reason"`
 }
-
