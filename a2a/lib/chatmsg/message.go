@@ -147,6 +147,18 @@ type Choice struct {
 	// Set by the gateway alone (Validate refuses it on a carried message),
 	// and on every choice of a message or none (GatewayOwned).
 	Gateway bool `json:"gateway,omitempty"`
+	// NewestOnly marks a choice of a card whose click acts only while the
+	// report posted as the card's message is the newest report of its
+	// thread: the card of an alert run. The mark rides in the button, so a
+	// click brings it back and the gateway reads no store to learn which
+	// kind of card was clicked. A click with the mark on an older card, or
+	// on a card the gateway can tie to no report, starts no turn (the
+	// gateway's routeTurn). Like Gateway, anyone can forge the mark and it
+	// is never authority: it only holds a click to a stricter rule. Set by
+	// the gateway alone (Validate refuses it on a carried message). A
+	// renderer draws it on Slack and on Google Chat; a gateway-owned
+	// choice's press does not read it.
+	NewestOnly bool `json:"newestOnly,omitempty"`
 }
 
 // ProposalReplyPrefixes begin the replies of a gateway confirm card's two
@@ -253,7 +265,7 @@ var messageShape = &shape{keys: map[string]*shape{
 		"title": leaf, "text": leaf,
 		"table": {keys: map[string]*shape{"columns": leaf, "rows": leaf}},
 	}},
-	"choices": {list: true, keys: map[string]*shape{"text": leaf, "reply": leaf, "primary": leaf, "next": leaf, "gateway": leaf}},
+	"choices": {list: true, keys: map[string]*shape{"text": leaf, "reply": leaf, "primary": leaf, "next": leaf, "gateway": leaf, "newestOnly": leaf}},
 	"links":   {list: true, keys: map[string]*shape{"text": leaf, "url": leaf, "primary": leaf}},
 	"plan": {keys: map[string]*shape{
 		"title": leaf,

@@ -539,8 +539,10 @@ every opening typed turn in the thread carries its newest report within the 14 d
 frames it once per context; a click there carries the report kept as its message, or none, but for a click on an incident option, which the gateway refuses there when it holds no report for the clicked message (`docs/designs/spec-chatops-gateway.md`, "Proactive posts"). The gateway also stores each report it keeps in its
 session-state bucket for 14 days (a thread's newest at the thread's `(chat_id, thread_id)`, a console report at
 `(key, key#root)`, the addresses below), so a gateway restart or failover does not lose it: the first opening typed turn in
-a thread after one carries the thread's newest report once more. A click in a chat thread reads the gateway's memory alone, since a
-stored report names no message, so a click after a restart carries no part. A click through the inject door names the clicked message in its request, and the door
+a thread after one carries the thread's newest report once more. The report of a click in a chat thread is read from the gateway's memory alone,
+so a click after a restart carries no part. A stored report names the message of its post, and the gateway reads that name for one check alone:
+a click on an incident option whose button carries the mark of a card held to its thread's newest report opens no turn when a newer report is in
+the thread, or when the gateway can tie the click to no report (`docs/designs/spec-chatops-gateway.md`, "Proactive posts"). A click through the inject door names the clicked message in its request, and the door
 sets the root of that planted report as the turn's `replyTo`: the turn carries the report kept on that root, or none when the plant
 route no longer keeps it; on a session pod's route the gateway opens no turn for that click with none kept, as for the click on an incident option above. A report the inject door's eval-only plant route
 planted is kept in memory alone and never stored. Then, with no relayed part (the post was one

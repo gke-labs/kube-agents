@@ -138,6 +138,18 @@ type InboundMessage struct {
 	// posted as that message and no other, whatever the thread's newest is
 	// (relayedReport). Empty on every message that is not a choice click.
 	Clicked string
+	// NewestOnly, beside Click and Clicked, says that the clicked button
+	// carried the mark of a card held to its thread's newest report
+	// (chatmsg.Choice.NewestOnly), as the adapter read it from the click:
+	// Slack from the button's action id, Google Chat from the button's
+	// parameters. An option click with it starts its turn only while the
+	// report posted as the clicked message is the newest of the thread
+	// (routeTurn, heldClickRefusal). The mark is the click's own word, so it
+	// is never authority: forged, it only holds the click to the stricter
+	// rule, and left out, the click takes the rule of a click with no mark.
+	// False on a typed message, on a gateway-owned press, and on every
+	// backend but Slack and Google Chat.
+	NewestOnly bool
 	// Answer marks a typed message that answers a question the conversation
 	// has open (one the adapter laid out with choices). Like a click, it
 	// continues that ask's work rather than starting an ask of its own, so

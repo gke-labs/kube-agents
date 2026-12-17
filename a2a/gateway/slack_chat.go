@@ -40,6 +40,15 @@ const (
 	// the presser's message alone, with nothing claimed or redrawn
 	// (slack_interactive.go).
 	slackChatGatewayChoiceAction = "gchoice"
+	// slackChatNewestOnlySuffix ends the action id of a choice held to its
+	// thread's newest report (chatmsg.Choice.NewestOnly):
+	// <prefix>.choice.<n>.newest. The id keeps the choice prefix, so each
+	// reader of a choice button by that prefix reads this one as it reads
+	// every other, and the click reader alone reads the suffix
+	// (slack_interactive.go).
+	slackChatNewestOnlySuffix = ".newest"
+	// slackChatActionIDKey is the key of a button's action id.
+	slackChatActionIDKey = "action_id"
 	// slackChatButtonsPerRow is the presenter's BUTTONS_PER_ROW: Slack allows
 	// 25 per actions block, but a row past 5 wraps badly on mobile.
 	slackChatButtonsPerRow = 5
@@ -428,7 +437,9 @@ func slackChatPlan(p *chatmsg.Plan) []map[string]any {
 // slackChatActions is the buttons, choices before links, five to a row. A
 // choice's value is what a click sends as the clicker's message (its reply,
 // else its text; slack_interactive.go); a link button opens its url. The one primary entry is
-// drawn as Slack's primary button.
+// drawn as Slack's primary button. A choice held to its thread's newest
+// report carries its mark at the end of its action id
+// (slackChatNewestOnlySuffix).
 func slackChatActions(choices []chatmsg.Choice, links []chatmsg.Link) []map[string]any {
 	var buttons []map[string]any
 	for i, c := range choices {
@@ -441,6 +452,10 @@ func slackChatActions(choices []chatmsg.Choice, links []chatmsg.Link) []map[stri
 			action = slackChatGatewayChoiceAction
 		}
 		b := slackChatButton(c.Text, action, i, c.Primary)
+		if c.NewestOnly {
+			id, _ := b[slackChatActionIDKey].(string)
+			b[slackChatActionIDKey] = id + slackChatNewestOnlySuffix
+		}
 		b["value"] = value
 		buttons = append(buttons, b)
 	}

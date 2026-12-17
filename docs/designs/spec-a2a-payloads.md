@@ -806,6 +806,8 @@ A fixed option reply is exactly `apply` or `apply Option <letter>`, with one cap
 
 A choice may also carry `next: true`, which marks a finished answer's optional next step: a click arrives as the `choices` rule says, but nothing waits on it, so a renderer never reads a typed reply as its answer. A choice's `gateway` mark, which hands its press to the gateway unclaimed (#8959), is set by the gateway alone: a message that carries it is refused. A choice whose `text` or `reply` reads as a gateway confirm card's answer (`confirm proposal` or `cancel proposal`, case aside, alone or followed by more) is refused too: only the gateway's own card offers one ([scheduling section 6](scheduling-on-profiles.md#6-user-created-schedules)).
 
+A choice's `newestOnly` mark, which holds a click on it to the newest report of its thread ([spec-chatops-gateway.md](spec-chatops-gateway.md), "Proactive posts"), is set by the gateway alone as well: a message that carries it is refused.
+
 Block order is fixed so every renderer agrees: headline and note, detail, rows, after, fold,
 then the buttons, choices before links. In `progress` the `plan` follows the headline and
 takes the place of the rows. The caps on headline, row text and row detail, button

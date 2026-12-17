@@ -46,10 +46,15 @@ import (
 // back. A new process has no such note, so the first turn in a thread after
 // a restart carries the thread's newest report once, as the bridge's own
 // lookup serves it to every reply there. A Slack DM thread has no thread
-// address, so its reports stay in memory alone, as before. A click in a
-// chat thread reads memory alone (byMessage): a stored row names no message,
-// so it is never the report of such a click. A click of the inject door
-// names a root (replyTo) and is read as a turn that names a task.
+// address, so its reports stay in memory alone, as before. The report of a
+// click in a chat thread is read from memory alone (byMessage): a stored row
+// is never the report that such a click carries. A stored row names the
+// message of its post (lib.ReportRecord.MessageID), and that id is read for
+// one question alone: whether a click on a choice marked
+// chatmsg.Choice.NewestOnly was made on the post of the thread's newest
+// report (clickedStanding), memory first and the row when memory holds no
+// report as the clicked message. A click of the inject door names a root
+// (replyTo) and is read as a turn that names a task.
 //
 // A thread on the session-pod route (SessionRecord.SessionRouted) is the
 // exception to the once: every opening typed turn there carries the
@@ -172,6 +177,20 @@ type pushedReport struct {
 	postedAt            time.Time
 }
 
+// reportStanding is where the report posted as a clicked message stands
+// among the reports of its conversation (clickedStanding).
+type reportStanding int
+
+const (
+	// standingUntied: the click is tied to no report. The zero value, so a
+	// read that decides nothing lets no click through.
+	standingUntied reportStanding = iota
+	// standingOlder: a newer report is in the conversation.
+	standingOlder
+	// standingNewest: the clicked message is the post of the newest report.
+	standingNewest
+)
+
 func (p *pushedReports) logger() *slog.Logger {
 	if p.log != nil {
 		return p.log
@@ -206,8 +225,8 @@ func reportWriteAddress(conversation, root string) (lib.ReportAddress, bool) {
 
 // put keeps text as a report posted into conversation as message on root's
 // behalf, cut to the cap, forgets what the bounds no longer hold, and stores
-// the report in the bucket when there is one. The stored row names no
-// message.
+// the report in the bucket when there is one. The stored row names message
+// (lib.ReportRecord.MessageID).
 func (p *pushedReports) put(conversation, root, message, text string) {
 	if store, _ := p.keepMemory(conversation, root, message, text); store != nil {
 		store()
@@ -220,7 +239,7 @@ func (p *pushedReports) put(conversation, root, message, text string) {
 // undoes the memory write if the post itself fails to go out. The notify route
 // can thus record the report before emitting a frame or answering the
 // requester, roll it back if emitting the frame fails, and write the bucket
-// after answering. The stored row names no message.
+// after answering. The stored row names message.
 func (p *pushedReports) keepMemory(conversation, root, message, text string) (store, rollback func()) {
 	if len(text) > lib.PushedReportTextCap {
 		// truncateRunes appends its one-rune mark, so the budget leaves room
@@ -257,7 +276,7 @@ func (p *pushedReports) keepMemory(conversation, root, message, text string) (st
 		err := p.durable.PutReport(ctx, &lib.ReportRecord{
 			Text: text, Source: lib.ReportSourceRelay, PostedAt: postedAt,
 			Conversation: strings.TrimSpace(conversation), Root: root,
-			ChatID: addr.ChatID, ThreadID: addr.ThreadID,
+			ChatID: addr.ChatID, ThreadID: addr.ThreadID, MessageID: message,
 		})
 		if err != nil {
 			p.logger().Warn("pushed report not stored; it is kept in memory alone and a restart forgets it",
@@ -300,7 +319,7 @@ func (p *pushedReports) unkeepMemory(conversation string, seq uint64, evicted *p
 // keepLocked appends a report to conversation's and forgets what the bounds
 // no longer hold, returning the report's number. message is the id of the
 // message the report was posted as; "" for a row read back from the bucket,
-// which names none. Under p.mu.
+// which is kept under none. Under p.mu.
 func (p *pushedReports) keepLocked(conversation, root, message, text string, postedAt time.Time) uint64 {
 	if p.byConversation == nil {
 		p.byConversation = map[string][]pushedReport{}
@@ -371,8 +390,9 @@ func (p *pushedReports) latestOrStored(conversation string) (string, uint64, boo
 // byMessage is the report kept for conversation that was posted as message
 // (the newest, when an edit put a later report on the same message), and
 // that report's number, for forgetThrough: what a click on a button of that
-// message is under. An empty message names none. Memory alone is read: a
-// stored row names no message, and a row read back is kept under none.
+// message is under. An empty message names none. Memory alone is read: the
+// bucket is not read for the report of a click, and a row read back is kept
+// under no message.
 func (p *pushedReports) byMessage(conversation, message string) (string, uint64, bool) {
 	if message == "" {
 		return "", 0, false
@@ -386,6 +406,58 @@ func (p *pushedReports) byMessage(conversation, message string) (string, uint64,
 		}
 	}
 	return "", 0, false
+}
+
+// clickedStanding is where the report posted as message stands among the
+// reports of conversation: what decides a click on a choice marked
+// chatmsg.Choice.NewestOnly (Gateway.heldClickRefusal). It reads no report
+// text and keeps nothing.
+//
+// Memory is read first. A report kept as message is the click's: it is the
+// newest when no report was kept for the conversation after it, and older
+// otherwise. Memory's word stands without a read of the bucket, as in
+// latestOrStored, so a card whose row write failed is not called older on
+// the word of an earlier row that names another message.
+//
+// With no report kept as message (a restart, the forget after a turn, the
+// bounds), the conversation's stored row decides, read whatever this
+// process forgot for the thread: a row is a thread's newest report, so a row
+// that names message makes the click the newest's, unless memory holds a
+// report posted after the row (one whose row write failed), and a row that
+// names another message makes it older. No row within reportRetention, a
+// row that names no message (written before the field existed, or kept with
+// none), a read that failed and an empty message tie the click to no report.
+func (p *pushedReports) clickedStanding(conversation, message string) reportStanding {
+	if message == "" {
+		return standingUntied
+	}
+	var memoryNewest time.Time
+	p.mu.Lock()
+	posts := p.byConversation[conversation]
+	for i := len(posts) - 1; i >= 0; i-- {
+		if posts[i].message == message {
+			p.mu.Unlock()
+			if i == len(posts)-1 {
+				return standingNewest
+			}
+			return standingOlder
+		}
+	}
+	if len(posts) > 0 {
+		memoryNewest = posts[len(posts)-1].postedAt
+	}
+	p.mu.Unlock()
+	if p.durable == nil {
+		return standingUntied
+	}
+	rec, ok := p.stored(conversation, "", func(*lib.ReportRecord) bool { return true }, false)
+	if !ok || rec.MessageID == "" {
+		return standingUntied
+	}
+	if rec.MessageID != message || memoryNewest.After(rec.PostedAt) {
+		return standingOlder
+	}
+	return standingNewest
 }
 
 // current is the newest report kept for a session-routed thread posted
@@ -706,8 +778,10 @@ func (p *pushedReports) byRootOrStored(conversation, root string) (string, bool)
 // was made on) is under the report kept as that message and no other, so
 // that the letter of its reply ("apply Option B") is read against the
 // report of the clicked message. Memory alone is read for it (byMessage):
-// a stored row names no message, so the bucket is not read for a click, on
-// either route. The number returned is the clicked report's, so the forget
+// the bucket is not read for the report of a click, on either route (a
+// click on a choice marked chatmsg.Choice.NewestOnly is first held to the
+// thread's newest report, which can read the thread's row: routeTurn,
+// clickedStanding). The number returned is the clicked report's, so the forget
 // once the click is on the bus drops that report and the older ones, and a
 // newer one stays; on the session-pod route the number is 0, as for every
 // turn there. With no report kept as that message (an alert's triage, which

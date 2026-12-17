@@ -47,6 +47,12 @@ const (
 	// alone, with nothing claimed or redrawn (gchat_clicks.go).
 	gchatChatParamGateway      = "gateway"
 	gchatChatParamGatewayValue = "1"
+	// gchatChatParamNewestOnly marks the button of a choice held to its
+	// thread's newest report (chatmsg.Choice.NewestOnly): the click brings
+	// the parameter back, and the click reader gives the mark to the gateway
+	// (gchat_clicks.go).
+	gchatChatParamNewestOnly      = "newest"
+	gchatChatParamNewestOnlyValue = "1"
 	// gchatChatParamHome marks a home post's choice buttons. The click's
 	// binding does not read it; new cards keep carrying it so an older
 	// gateway still binds them.
@@ -361,7 +367,8 @@ func gchatButtonList(buttons []map[string]any) []map[string]any {
 // choice's click sends gchatChatFunction with the choice's reply (its text
 // when it has none) and index, which the adapter turns into the clicker's
 // message; a link button opens its url. The one primary entry is drawn
-// filled.
+// filled. A choice held to its thread's newest report carries one more
+// parameter, its mark (gchatChatParamNewestOnly).
 func gchatChatButtons(choices []chatmsg.Choice, links []chatmsg.Link) []map[string]any {
 	var buttons []map[string]any
 	for i, c := range choices {
@@ -376,6 +383,9 @@ func gchatChatButtons(choices []chatmsg.Choice, links []chatmsg.Link) []map[stri
 		}
 		if c.Gateway {
 			params = append(params, map[string]any{"key": gchatChatParamGateway, "value": gchatChatParamGatewayValue})
+		}
+		if c.NewestOnly {
+			params = append(params, map[string]any{"key": gchatChatParamNewestOnly, "value": gchatChatParamNewestOnlyValue})
 		}
 		b["onClick"] = map[string]any{"action": map[string]any{
 			"function":   gchatChatFunction,

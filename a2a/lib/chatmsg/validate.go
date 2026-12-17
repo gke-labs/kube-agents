@@ -306,6 +306,11 @@ func validateChoices(choices []Choice) error {
 			// a carried one's question is the adapter's to settle.
 			return broke(field+".gateway", "is set by the gateway alone")
 		}
+		if ch.NewestOnly {
+			// Only the gateway knows which of its posts is the card of an
+			// alert run, and sets the mark as it posts one.
+			return broke(field+".newestOnly", "is set by the gateway alone")
+		}
 		// A look-alike of a confirm card's button, which the gateway refuses
 		// anyway unless it is pressed on the card itself.
 		if IsProposalReply(ch.Text) {

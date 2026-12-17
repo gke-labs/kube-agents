@@ -130,6 +130,19 @@ const (
 	// The one source of these words: the queued notice of a retry from the
 	// session cap's line carries them too (session_cap_queue.go).
 	noticeOptionClickNoReport = "this button does not work in this thread; say what to apply in your own words"
+	// noticeOptionClickNewerReport refuses a click on an incident option
+	// that carries the mark of a card held to its thread's newest report
+	// (InboundMessage.NewestOnly) when a newer report is in the thread
+	// (heldClickRefusal): the click starts nothing, and the clicked message
+	// keeps its buttons. The one source of these words: the queued notice of
+	// a retry from the session cap's line carries them too
+	// (session_cap_queue.go).
+	noticeOptionClickNewerReport = "this card is from an earlier report, and a newer report is in this thread. Use the buttons of the newest report."
+	// noticeOptionClickCardTooOld refuses the same marked click when the
+	// gateway can tie it to no report: it holds none as the clicked message,
+	// and the thread's stored row is gone or names no message. A typed reply
+	// is no click, so it is not held to the clicked card.
+	noticeOptionClickCardTooOld = "this card is too old to act on. To apply an option of the newest report, reply in this thread, for example \"apply Option B\"."
 	// noticeProfileNoCapability refuses a profile task whose grant couldn't
 	// be minted: its grant carries the tier and target the dispatcher checks.
 	noticeProfileNoCapability = "⚠️ not started: could not mint this task's capability"

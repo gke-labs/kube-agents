@@ -1685,7 +1685,9 @@ func (g *Gateway) handleInbound(msg InboundMessage) {
 	// A verified click on an incident option runs no turn when it finds a
 	// task running (routeTurn refuses it), when its turn would run on a
 	// session pod with no report kept for the clicked message (routeTurn
-	// refuses that too), or when the session cap refuses
+	// refuses that too), when it carries the mark of a card held to its
+	// thread's newest report and the clicked message is not that report's
+	// post (routeTurn, heldClickRefusal), or when the session cap refuses
 	// its turn, and then the adapter must hear that it does not go on, as
 	// for a dropped one, so the clicked message is not rewritten as answered
 	// and keeps its buttons. Only routeTurn knows, under the session lock
@@ -2166,19 +2168,40 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 	answersFresh := msg.Intent == "" && rec.FreshPrompt != nil && rec.SessionRouted &&
 		(active == nil || active.Detached) && freshAnswer(msg.Text) != 0
 	dropPress := msg.GatewayPressOn != "" && !answersFresh
+	// An option click that carries the mark of a card held to its thread's
+	// newest report (InboundMessage.NewestOnly) is refused when a newer
+	// report is in the thread, or when the gateway can tie the click to no
+	// report (heldClickRefusal): no turn runs, nothing is queued, and the
+	// clicked message keeps its buttons. It is decided ahead of the two
+	// refusals below, on either route: neither "say what to apply in your own
+	// words" nor "click the option again" is the answer to a click on an
+	// older card. A click with no mark is not read here at all.
+	heldNotice := ""
+	if !dropPress && !g.leftCapLine(rec.Key, msg) {
+		heldNotice = g.heldClickRefusal(rec, msg)
+	}
+	heldClick := heldNotice != ""
 	// An option click whose turn would run on a session pod with no report
 	// kept for the clicked message is refused as well (unreportedOptionClick):
 	// no turn runs, nothing is queued, and the clicked message keeps its
 	// buttons. It is decided ahead of the running-task refusal, whose "click
 	// the option again" such a click cannot follow, and ahead of the session
 	// cap, so the click takes no slot and no place in the line.
-	unreportedClick := !dropPress && !g.leftCapLine(rec.Key, msg) && g.unreportedOptionClick(rec, msg)
-	refusedClick := !dropPress && !unreportedClick && isOptionClick(msg) && !g.leftCapLine(rec.Key, msg) &&
+	unreportedClick := !dropPress && !heldClick && !g.leftCapLine(rec.Key, msg) && g.unreportedOptionClick(rec, msg)
+	refusedClick := !dropPress && !heldClick && !unreportedClick && isOptionClick(msg) && !g.leftCapLine(rec.Key, msg) &&
 		((active != nil && !active.Detached) || (msg.capRetry == 0 && g.parkedAtCap(rec.Key)))
-	parked := !dropPress && !unreportedClick && !refusedClick && g.routeParked(rec, msg, backend, stopping)
+	parked := !dropPress && !heldClick && !unreportedClick && !refusedClick && g.routeParked(rec, msg, backend, stopping)
 	switch {
 	case dropPress:
 		g.log.Info("dropping a press on a gateway prompt it can't answer", "conversation", msg.Conversation, "backend", backend)
+	case heldClick:
+		g.log.Info("option click refused: its card is not the post of the thread's newest report", "conversation", msg.Conversation)
+		// A retry from the session cap's line has its queued notice, which
+		// carries the refusal (capRetryDone): one line for the click, not
+		// two.
+		if !g.noteHeldRetry(rec.Key, msg, heldNotice) {
+			g.post(rec.Key, noticeTurnNotStarted+heldNotice)
+		}
 	case unreportedClick:
 		g.log.Info("option click refused: no report is kept for its message on the session route", "conversation", msg.Conversation)
 		// A retry from the session cap's line has its queued notice, which
@@ -4311,6 +4334,35 @@ func (g *Gateway) unreportedOptionClick(rec *SessionRecord, msg InboundMessage) 
 	}
 	_, _, kept := g.relayedReport(rec, msg.ReplyTo, true, msg.Clicked)
 	return !kept
+}
+
+// heldClickRefusal is the fixed line that refuses msg, or "" when msg goes
+// on. It reads only an option click that carries the mark of a card held to
+// its thread's newest report (InboundMessage.NewestOnly, which the adapter
+// read from the clicked button); every other message, each click with no
+// mark among them, gets "" with no store read. For a marked click the
+// gateway asks where the report posted as the clicked message stands among
+// the reports of the conversation (clickedStanding: memory first, then the
+// thread's stored row):
+//
+//   - it is the newest: "" (the click goes on to the rule of each click);
+//   - a newer report is in the thread: noticeOptionClickNewerReport;
+//   - the click is tied to no report: noticeOptionClickCardTooOld.
+//
+// The report that the turn of a click carries is not chosen here
+// (relayedReport).
+func (g *Gateway) heldClickRefusal(rec *SessionRecord, msg InboundMessage) string {
+	if !msg.NewestOnly || !isOptionClick(msg) {
+		return ""
+	}
+	switch g.reports.clickedStanding(rec.Key, msg.Clicked) {
+	case standingNewest:
+		return ""
+	case standingOlder:
+		return noticeOptionClickNewerReport
+	default:
+		return noticeOptionClickCardTooOld
+	}
 }
 
 // opensOnSessionRoute reports whether a plain turn that opens on rec runs on
