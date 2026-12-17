@@ -18,6 +18,8 @@ func TestTheInboxOwnerIsTheOperatorsBusUserOrTheFallback(t *testing.T) {
 	for _, c := range []struct{ env, want string }{
 		{"broker", "broker"},
 		{" broker ", "broker"},
+		// A name other than the fallback, so the env is what is read.
+		{"another-user", "another-user"},
 		{"", BusUser},
 		{"   ", BusUser},
 		{"a.b", BusUser},
@@ -34,6 +36,12 @@ func TestTheInboxOwnerIsTheOperatorsBusUserOrTheFallback(t *testing.T) {
 	}
 	if got := InboxOwner(); got != BusUser {
 		t.Errorf("A2A_BUS_USER unset: inbox owner %q, want %q", got, BusUser)
+	}
+	// The fallback is the operator's broker identity's user
+	// (a2aBrokerBusUser), so a broker with no A2A_BUS_USER dials with the
+	// prefix the map grants.
+	if BusUser != "broker" {
+		t.Errorf("BusUser = %q, want the broker identity's user %q", BusUser, "broker")
 	}
 }
 

@@ -30,17 +30,13 @@ import (
 const DefaultSocketPath = "/var/run/credential-proxy/session-revocations.sock"
 
 // BusUser is the inbox owner InboxOwner falls back to when the broker
-// container carries no A2A_BUS_USER: under an operator older than the one that
-// renders it. The callout chooses this program's principal by its
-// ServiceAccount token, never by a name it sends, so the name only sets the
-// inbox prefix (lib.KSATokenNATSOptions), and nothing on this identity uses
-// its inbox: it makes no request (TestTheBrokerIdentityMakesNoInboxRequest).
-// The operator's broker identity is "broker" (brokerBusIdentity,
-// gke-labs/kube-agents#9149). The fallback keeps the older name for one
-// release, so a broker under an older operator dials with the prefix that
-// operator's map grants. Remove on or after 2026-12-17: from then the
-// fallback is "broker".
-const BusUser = "session-revocations"
+// container carries no A2A_BUS_USER, or one that is not a subject token. The
+// callout chooses this program's principal by its ServiceAccount token, never
+// by a name it sends, so the name only sets the inbox prefix
+// (lib.KSATokenNATSOptions), and nothing on this identity uses its inbox: it
+// makes no request (TestTheBrokerIdentityMakesNoInboxRequest). It is the
+// operator's broker identity's user (a2aBrokerBusUser, brokerBusIdentity).
+const BusUser = "broker"
 
 // InboxOwner is this program's inbox owner: A2A_BUS_USER, which the operator
 // writes into the broker container from the same constant as the broker's
