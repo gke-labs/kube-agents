@@ -52,7 +52,7 @@
 #
 # NOT date-gated, unlike fleet-cost-idle-pool: the only wait is the SOP's
 # 24-hour cluster age gate, which is why drift-outlier is
-# `available_from_day: 1` in docs/designs/fleet-fixtures.yaml. Replacing
+# `available_from_day: 1` in bench/fleet-fixtures.yaml. Replacing
 # seeded-c restarts that day, and the hourly scan reports it
 # (`createTime age_hours_ge 24` on drift-outlier).
 # Isolation class: cluster-read-only, GitOps-repo write. NOT read-only, and

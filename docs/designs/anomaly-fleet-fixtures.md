@@ -121,7 +121,7 @@ and `orphan-snapshot` in the catalogue).
 | Snapshots past retention          | A disk snapshot older than the retention the check asserts |
 
 These sit on no cluster and belong in the project-scoped overlay
-([`fleet-fixtures.yaml`](fleet-fixtures.yaml)).
+([`fleet-fixtures.yaml`](../../bench/fleet-fixtures.yaml)).
 
 ### Tier 4 — the seeded fleet cannot serve these
 
@@ -154,7 +154,7 @@ gate is a case that fails for the environment rather than the agent.
    on apply, so it needs its authorized-networks block and its catalogue slot in the same change, or
    the runner warns that it matches no declared slot on every presubmit. The catalogue edits a
    fourth slot needs are `cluster_slots` in `fixtures.json`, the `slots:` list in
-   [`fleet-fixtures.yaml`](fleet-fixtures.yaml), and the fixture counts in
+   [`fleet-fixtures.yaml`](../../bench/fleet-fixtures.yaml), and the fixture counts in
    [`bench-fleet-catalog.md`](bench-fleet-catalog.md).
 2. Done: the three zonal-skew fixtures on `seeded-d`, their roles, probes and catalogue entries.
 3. Case defined, not yet run (`validated: false` until one red against `main` and three greens

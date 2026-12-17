@@ -343,7 +343,7 @@ class TestEveryTaskIsValid(unittest.TestCase):
             "which the case's own 'fixtures:' list does not declare",
             "A check's `fixture_role:` and the case's `fixtures:` list name "
             "the same planted defect and must use the same slug -- see "
-            "docs/designs/fleet-fixtures.yaml's header:",
+            "bench/fleet-fixtures.yaml's header:",
         )
 
     def test_every_task_carries_a_verification_spec(self):
@@ -448,19 +448,19 @@ class TestTheValidatorItself(unittest.TestCase):
         self.assertTrue(
             roles,
             "no fixture roles are defined -- either "
-            "bench/tf/fleet/fixtures.json or docs/designs/fleet-fixtures.yaml "
+            "bench/tf/fleet/fixtures.json or bench/fleet-fixtures.yaml "
             "moved, or its shape changed.",
         )
 
     def test_the_two_fixture_catalogues_agree(self):
         # bench/tf/fleet/fixtures.json owns the role vocabulary and
-        # docs/designs/fleet-fixtures.yaml overlays the day-N gates on it. The
+        # bench/fleet-fixtures.yaml overlays the day-N gates on it. The
         # two once disagreed on five of eight slugs, which put two names for
         # one planted defect in the same task.yaml.
         self.assertEqual(
             validator.fixture_catalog_disagreements(),
             [],
-            "\n\ndocs/designs/fleet-fixtures.yaml has drifted from "
+            "\n\nbench/fleet-fixtures.yaml has drifted from "
             "bench/tf/fleet/fixtures.json:\n  "
             + "\n  ".join(validator.fixture_catalog_disagreements()),
         )

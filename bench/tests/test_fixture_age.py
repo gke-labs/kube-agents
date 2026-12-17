@@ -15,7 +15,7 @@
 """A case that needs a fixture the leased project is too young to show is graded as infrastructure.
 
 ``fleet-cost-idle-pool`` needs ``orphan-disks``, which
-``docs/designs/fleet-fixtures.yaml`` makes available from day 30: the cost
+``bench/fleet-fixtures.yaml`` makes available from day 30: the cost
 SOP ignores a younger unattached disk. On a pool project applied 16 days
 before the run the case red on every repetition with a correct audit (#4568).
 No case names a gated role yet (#10041), so on a young fleet every case is
@@ -43,7 +43,7 @@ from test_unit_not_run import (  # noqa: F401 -- _clean_env is an autouse fixtur
 )
 
 PROJECT = "kube-agents-evals-38"
-CATALOG = Path(__file__).resolve().parents[2] / "docs" / "designs" / "fleet-fixtures.yaml"
+CATALOG = Path(__file__).resolve().parents[2] / "bench" / "fleet-fixtures.yaml"
 IDLE_POOL = TASKS / "fleet-cost-idle-pool" / "task.yaml"
 UPGRADES = TASKS / "upgrades-lagging-master-probe" / "task.yaml"
 NOW = datetime(2026, 10, 26, 2, 0, tzinfo=timezone.utc)
@@ -154,7 +154,7 @@ def test_a_drift_mark_is_kept(tmp_path, gated):
     assert (out / "fleet-cost-idle-pool").read_text(encoding="utf-8") == "fixture-drift:idle-nodepool: x\n"
 
 
-@pytest.mark.parametrize("changed", ["docs/designs/fleet-fixtures.yaml\n", "bench/kube_agents_bench/fixture_age.py\n", "bench/tasks/fleet-cost-idle-pool/task.yaml\n"])
+@pytest.mark.parametrize("changed", ["bench/fleet-fixtures.yaml\n", "bench/kube_agents_bench/fixture_age.py\n", "bench/tasks/fleet-cost-idle-pool/task.yaml\n"])
 def test_a_change_to_what_decides_or_to_the_case_excuses_nothing(tmp_path, changed, gated):
     out = tmp_path / "marks"
     changes = tmp_path / "changed.txt"

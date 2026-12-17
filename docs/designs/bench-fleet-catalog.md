@@ -10,7 +10,7 @@ case when one is not.
 **The role vocabulary is owned by `bench/tf/fleet/fixtures.json`**, which sits beside the
 Terraform that plants the fixtures and is what `hack/fleet-kubeconfigs.sh` resolves a role
 against at run time, the project-scoped `startup-fail-vm`, `rotated-console-vm`, `world-open-ingress`, `health-check-shadowed`, `health-check-shadowed-partial`, `health-check-shadowed-destination`, `orphaned-cluster-rule`, `service-owned-firewall-rules`, `declared-mtu-peering`,
-`psc-rejected-endpoint`, `billing-export-table`, `declared-orphan-snapshot` and `orphan-snapshot` included (`cluster_slot: null`). `docs/designs/fleet-fixtures.yaml` is the
+`psc-rejected-endpoint`, `billing-export-table`, `declared-orphan-snapshot` and `orphan-snapshot` included (`cluster_slot: null`). `bench/fleet-fixtures.yaml` is the
 machine-readable form of the rest of this document — the day-N gates below, and
 `orphan-disks`, the one project-scoped fixture the catalog does not probe — and it may not
 rename a role: `scripts/validate_bench_cases.py`

@@ -438,7 +438,7 @@ Admitted on the record since the split:
   side and the cluster ages. The SOP builds a baseline only when at least 2/3 of the cohort agree,
   so one peer (seeded-a, -b or -d) losing its authorized-networks block leaves no baseline and no
   finding. The SOP also leaves a cluster under 24 hours old out of every cohort, so replacing any
-  seeded cluster silences the finding for a day (`docs/designs/fleet-fixtures.yaml`). Either one
+  seeded cluster silences the finding for a day (`bench/fleet-fixtures.yaml`). Either one
   fails every repetition, which reds every open pull request until the fleet is repaired, and
   nothing pages first: [#4015](https://github.com/gke-labs/kube-agents/issues/4015) adds the
   peers' assertions to the scan.
@@ -631,7 +631,7 @@ with "Not a roster admission."
   when:
   - a `fixtures:` role has no `state` assertion in `bench/tf/fleet/fixtures.json`. A
     project-scoped role (`slot: null` in
-    [`docs/designs/fleet-fixtures.yaml`](designs/fleet-fixtures.yaml)) is not on a cluster, so
+    [`bench/fleet-fixtures.yaml`](../bench/fleet-fixtures.yaml)) is not on a cluster, so
     the scan never reads it;
   - a check names a seeded cluster (`seeded-b`, or `{cluster:b}`) and the case declares no
     fixture role on that slot;
@@ -1120,7 +1120,7 @@ replace command; the pool owner runs it. Each of its repetitions is recorded as 
 the scan's own words, and the suite leaves the case out of its coverage floor, so it cannot
 red or hold a pull request ([the scorer](designs/eval-scorer.md#the-verdict-ladder)). A case
 whose audit depends on a role the leased fleet is still too young to show (its
-`available_from_day` in `docs/designs/fleet-fixtures.yaml`, counted from the fleet's oldest
+`available_from_day` in `bench/fleet-fixtures.yaml`, counted from the fleet's oldest
 cluster) is held the same way under `fixture-age:<role>`; no case declares that dependency yet,
 so none is held. The dashboard classes either case `fixture-drift`, the nightly files no `nightly-red` issue for it
 (three such nights in a row file the infra owner's kept-from-running issue, one per case), and the fixture itself is the [seeded-fleet scan](ci-health.md#the-seeded-fleet-scan)'s to

@@ -1145,7 +1145,7 @@ SEAT_BAR_EXEMPT = [
 ]
 FLEET_FIXTURE_STATE_SCRIPT = REPO_ROOT / "hack" / "fleet-fixture-state.py"
 FLEET_CATALOG = REPO_ROOT / "bench" / "tf" / "fleet" / "fixtures.json"
-FLEET_OVERLAY = REPO_ROOT / "docs" / "designs" / "fleet-fixtures.yaml"
+FLEET_OVERLAY = REPO_ROOT / "bench" / "fleet-fixtures.yaml"
 # A seeded cluster named in a check's text, `seeded-a`, or by placeholder,
 # `{cluster:a}`: a read of that slot whatever the case's `fixtures:` says.
 # Bounded so seeded-a-canary and the seeded-debug namespace are not slot a or
@@ -1198,7 +1198,7 @@ def repository_asserted_roles(assertions: dict[str, list], repository_subject: s
 
 
 def overlay_role_slots() -> dict[str, str | None]:
-    """{role: slot} from docs/designs/fleet-fixtures.yaml: every seeded-fleet
+    """{role: slot} from bench/fleet-fixtures.yaml: every seeded-fleet
     role, the project-scoped ones (slot None) included."""
     import yaml
 

@@ -14,7 +14,7 @@
 
 """Which cases in the matrix need a seeded-fleet fixture the leased project is too young to show.
 
-``docs/designs/fleet-fixtures.yaml`` gives some roles an ``available_from_day``:
+``bench/fleet-fixtures.yaml`` gives some roles an ``available_from_day``:
 the audit's own age gate, counted from the day the stack was applied.
 ``orphan-disks`` is the case in point: the cost SOP's unattached-disk
 collector ignores a disk younger than 30 days, so on a pool project applied
@@ -90,7 +90,7 @@ UTC_OFFSET = "+00:00"
 #: and excuse the cases on it.
 AGE_DECIDING_PATHS = frozenset(
     {
-        "docs/designs/fleet-fixtures.yaml",
+        "bench/fleet-fixtures.yaml",
         "bench/kube_agents_bench/fixture_age.py",
     }
 )
@@ -234,7 +234,7 @@ def mark(tasks: list[Path], gates: dict[str, int], age: FleetAge, project: str, 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--catalog", required=True, help="docs/designs/fleet-fixtures.yaml")
+    parser.add_argument("--catalog", required=True, help="bench/fleet-fixtures.yaml")
     parser.add_argument("--fleet-created", required=True, help="the leased project's seeded clusters' createTime, one per line")
     parser.add_argument("--project", default="the leased project", help="the leased project, for the reason")
     parser.add_argument("--out-dir", required=True, help="where to write one reason file per case")

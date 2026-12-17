@@ -264,7 +264,7 @@ has watched the case both pass and fail.
 it is discussed below in its own right.
 
 `fixtures` is a list of fixture role slugs from `bench/tf/fleet/fixtures.json` — the
-seeded defects the case depends on. (`docs/designs/fleet-fixtures.yaml` overlays the
+seeded defects the case depends on. (`bench/fleet-fixtures.yaml` overlays the
 day-N gates on that catalogue, and contributes only the roles the catalogue does not
 probe, such as `orphan-disks`; it may not rename one.) It is documentation the validator
 enforces: it makes a case's fixture dependencies greppable, so the fleet owner replacing

@@ -437,7 +437,7 @@ class FleetAgeStepTest(unittest.TestCase):
         args = self.calls.read_text()
         self.assertIn("kube_agents_bench.fixture_age", args)
         self.assertIn(f"--fleet-created {self.out}", args)
-        self.assertIn("docs/designs/fleet-fixtures.yaml", args)
+        self.assertIn("bench/fleet-fixtures.yaml", args)
         self.assertIn(f"--project {_LEASED}", args)
         self.assertIn("--changed-files /tmp/changed", args)
 
