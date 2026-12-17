@@ -744,8 +744,10 @@ by default `kubectl port-forward` is the only way in. `webConsole.gateway` is
 the one other way: it opens the console to an ingress gateway the install runs.
 The block takes `hosts` (the names the console answers through the ingress
 gateway, four at most), `ingressFrom` (the namespaces the ingress gateway's
-pods run in, four at most) and `gatewayAuthenticates: true`, all required, and
-an optional `identityToken`. With it the NetworkPolicy admits pods in the named
+pods run in, four at most) and `gatewayAuthenticates: true`, all required, an
+optional `identityToken`, and an optional `signOutUrl` (a path or `https://`
+URL with no `$`, which the page's "Sign out" link opens, carried as
+`GATEWAY_SIGN_OUT_URL`). With the block the NetworkPolicy admits pods in the named
 namespaces that carry the label `kubeagents.x-k8s.io/console-ingress: "true"`
 on port 8080, the Deployment carries the hosts as `GATEWAY_HOSTS` and the
 `identityToken` block as `GATEWAY_IDENTITY_TOKEN`, its strategy is `Recreate`,
@@ -1286,7 +1288,8 @@ entry in the CR's `spec.deployment.env`; `0`, the default, is no limit and rende
 rules as `alertDailyLimits` apply: an entry with the same name in `platformAgent.deployment.env`
 wins, and a `valueFrom` entry for it fails the render while the key is above `0`. Above `0`, with
 `INCIDENT_TRIAGE_OPEN_PULL_REQUEST` `"true"`, it also has the credential broker keep its listing of
-the install's open pull requests, which the count reads, unless
+the install's open pull requests, which the count reads and which the broker keeps anyway where its
+readings sweep runs (the default), unless
 `CREDENTIAL_PROXY_VCS_PROPOSAL_LISTING` in `platformAgent.deployment.env` is `off`. The
 [chatops page](https://gke-labs.github.io/kube-agents/concepts/chatops/#limiting-the-open-triage-pull-requests)
 says what is counted and what a held triage does.

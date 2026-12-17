@@ -926,8 +926,9 @@ readonly BUILD_ID_RE='^[0-9a-fA-F-]+$'
 # BUILD_FLIGHTCONTROL_BACKOFF_SECONDS, so the builder has time to recover. A
 # flake dies partway into the build, so three of them add about two builds'
 # time and six minutes of waiting to the smoke.
-# .github/scripts/cloud_build_submit.sh does the flightcontrol half for main's
-# publish, with its own bare-phrase match and one resubmit, and says why.
+# .github/scripts/cloud_build_submit.sh does the same for main's publish: the
+# same pattern, three resubmits and backoff, with the 429's one resubmit kept
+# on a budget of its own.
 readonly BUILD_FLIGHTCONTROL_ERROR="flightcontrol: exceeded retry timeout"
 readonly BUILD_FLIGHTCONTROL_PATTERN="ERROR:.*${BUILD_FLIGHTCONTROL_ERROR}"
 readonly BUILD_FLIGHTCONTROL_MAX_RESUBMITS=3
@@ -1001,6 +1002,11 @@ check_replay_rerecord_checkout . || exit 1
 DEPLOY_HEARTBEAT_PID=""
 stop_deploy_heartbeat() { kill "${DEPLOY_HEARTBEAT_PID:-}" 2>/dev/null || true; }
 deploy_exit() {
+  local exit_code=$?
+  set +e
+  # A failed deploy runs no eval to wait for the background fetch.
+  [ "${exit_code}" -eq 0 ] || stop_replay_presubmit_fetch
+  (exit "${exit_code}")
   dump_prow_artifacts_on_failure
   stop_deploy_heartbeat
   # The web console gate's tunnel (6a), if a failure left one open.
@@ -1109,6 +1115,12 @@ stage_replay_proxy_base . || exit 1
 # shadow (resolve_replay_presubmit_cases in ci-env.sh), after the stage above
 # has the base in the checkout. Off, it sets nothing.
 resolve_replay_presubmit_cases . || exit 1
+# With cases listed, the replay cache's fetch starts now, in the background,
+# with PULL_BASE_SHA's fetch_cache.py, so it overlaps the build and the
+# install; the eval waits for it before its first case, and this shell's
+# parent, the job's, is the one whose end stops it (start_replay_presubmit_fetch
+# in ci-env.sh). Never fails the deploy.
+start_replay_presubmit_fetch . "${PPID}"
 if [ "${REPLAY_SHADOW_ACTIVE:-false}" = "true" ]; then
   replay_shadow_helm_args "${AR_REPO}/${REPLAY_SHADOW_IMAGE_NAME}" "${TAG}" || exit 1
   echo "Shadow replay proxy: goes in front of LiteLLM (${REPLAY_SHADOW_KIND}, ${REPLAY_SHADOW_MODE} mode, build ${REPLAY_SHADOW_BUILD}); EVAL_REPLAY_SHADOW=false turns it off"
@@ -3890,7 +3902,11 @@ API_KEY="$(kubectl get secret platform-agent-secrets -n "${NAMESPACE}" -o jsonpa
 # so every attempt gets a fresh tunnel, and only the response decides health.
 PF_PID=""
 cleanup_pf_and_dump() {
-  kill "${PF_PID:-}" 2>/dev/null || true
+  local exit_code=$?
+  set +e
+  kill "${PF_PID:-}" 2>/dev/null
+  [ "${exit_code}" -eq 0 ] || stop_replay_presubmit_fetch
+  (exit "${exit_code}")
   dump_prow_artifacts_on_failure
   stop_deploy_heartbeat
 }
