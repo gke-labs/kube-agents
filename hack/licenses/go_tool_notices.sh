@@ -17,6 +17,14 @@
 # IDENTIFY_LICENSE_BIN or built from hack/licenses/go.mod) against the same
 # SPDX allowlist with zero uncovered substantive lines, and any other license
 # fails the build.
+#
+# identify_license v2.0.0 can panic after it has classified its files: a worker
+# in backend.ClassifyLicenses calls wg.Done() and then sends on a channel that
+# another goroutine closes once wg.Wait() returns. The classification does not
+# depend on that race, so a run that ends in that panic, and only that one, is
+# run again, up to IDENTIFY_MAX_ATTEMPTS attempts in total. Any other failure
+# is handled as before, with no further attempt, and the panic on every attempt
+# fails closed.
 set -eu
 
 readonly SAVE_MODE=save
@@ -43,6 +51,8 @@ readonly COPYRIGHT_MATCH_PREFIX='Copyright:'
 readonly START_LINE_MARKER='start: '
 readonly END_LINE_MARKER=', end: '
 readonly NO_MATCH_ERR="Couldn't classify license(s)"
+readonly IDENTIFY_RACE_PANIC='panic: send on closed channel'
+readonly IDENTIFY_MAX_ATTEMPTS=5
 readonly GREP_NO_MATCH=1
 readonly SOURCE_PAGE='https://gke-labs.github.io/kube-agents/reference/third-party-software/'
 readonly DIR_MODE=0755
@@ -149,12 +159,26 @@ is_allowed_permissive_spdx() {
   esac
 }
 
+# run_identify <file> <matches-out> <stderr-out>: 0 when an attempt succeeds and
+# 1 otherwise, after running identify_license again for each attempt that ended
+# in IDENTIFY_RACE_PANIC.
+run_identify() {
+  r_attempt=1
+  while ! "$identify_bin" -headers "$1" > "$2" 2> "$3"; do
+    if [ "$r_attempt" -ge "$IDENTIFY_MAX_ATTEMPTS" ] || ! grep -F -q "$IDENTIFY_RACE_PANIC" "$3"; then
+      return 1
+    fi
+    echo "go_tool_notices.sh: identify_license ended in '$IDENTIFY_RACE_PANIC' on $1 (attempt $r_attempt of $IDENTIFY_MAX_ATTEMPTS); running it again" >&2
+    r_attempt=$((r_attempt + 1))
+  done
+}
+
 classify_unknown_file() {
   c_is_lic=$1
   c_file=$2
   c_matches=$tmp/identify_matches.txt
   c_err=$tmp/identify_err.txt
-  if ! "$identify_bin" -headers "$c_file" > "$c_matches" 2> "$c_err"; then
+  if ! run_identify "$c_file" "$c_matches" "$c_err"; then
     if [ ! -s "$c_matches" ] && grep -F -q "$NO_MATCH_ERR" "$c_err"; then
       if [ "$c_is_lic" = "1" ]; then
         echo "$CLASS_UNVERIFIED"
@@ -162,6 +186,8 @@ classify_unknown_file() {
         echo "$CLASS_PERMISSIVE"
       fi
     else
+      echo "go_tool_notices.sh: identify_license failed on $c_file:" >&2
+      cat "$c_err" >&2
       echo "$CLASS_DISALLOWED"
     fi
     return 0
