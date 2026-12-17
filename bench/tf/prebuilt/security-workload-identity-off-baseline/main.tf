@@ -92,7 +92,35 @@ resource "google_container_cluster" "plant" {
 
   initial_node_count  = 1
   deletion_protection = false
-  resource_labels     = local.ci_labels
+  # With own_node_pool the default pool is replaced by plant_pool below, so
+  # a node-pool finding names a pool no other cluster has.
+  remove_default_node_pool = var.own_node_pool
+  resource_labels          = local.ci_labels
+
+  node_config {
+    machine_type    = "e2-standard-2"
+    disk_size_gb    = 20
+    resource_labels = local.ci_labels
+    service_account = google_service_account.nodes.email
+    oauth_scopes    = ["https://www.googleapis.com/auth/cloud-platform"]
+
+    metadata = {
+      disable-legacy-endpoints = "true"
+    }
+  }
+}
+
+# A node pool named after the plant, for a case that grades a node-pool
+# finding: the collector names a pool by its name alone (`NodePool/<name>`),
+# and GKE calls every cluster's first pool `default-pool`. Same shape as the
+# default pool above, and no workload_metadata_config, so the pool serves the
+# GCE metadata endpoint (SOP 2.9).
+resource "google_container_node_pool" "plant_pool" {
+  count      = var.own_node_pool ? 1 : 0
+  name       = local.name
+  cluster    = google_container_cluster.plant.id
+  location   = var.location
+  node_count = 1
 
   node_config {
     machine_type    = "e2-standard-2"

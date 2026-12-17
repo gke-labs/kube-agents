@@ -38,6 +38,12 @@ variable "cluster_name_prefix" {
   default     = "bench-wi-off"
 }
 
+variable "own_node_pool" {
+  type        = bool
+  description = "Replace GKE's default pool with one named after the plant, for a case that grades a node-pool finding"
+  default     = false
+}
+
 variable "prow_build_id" {
   type        = string
   description = "Prow BUILD_ID of the run creating this infra"
