@@ -15,6 +15,7 @@ import (
 // filter matches its kind's submissions and nothing else, and the lease
 // filter finds a task's lease whichever pod holds it.
 func TestTheDispatchNamesMatchWhatTheyRead(t *testing.T) {
+	t.Parallel()
 	if got := ProfileDurableName("tse", "read", SubmitKindTop); got != "profile-tse-read-top" {
 		t.Errorf("durable name = %q", got)
 	}
@@ -68,6 +69,7 @@ func validOffer() DispatchMessage {
 // An offer and an abandon survive the wire, and each malformed one is
 // refused with a reason that names what is wrong.
 func TestADispatchMessageIsCheckedBothWays(t *testing.T) {
+	t.Parallel()
 	for _, m := range []DispatchMessage{validOffer(), {Type: DispatchConfirm, TaskID: "t1"}, {Type: DispatchAbandon, TaskID: "t1", Reason: "stopped by the conversation"}} {
 		raw, err := json.Marshal(m)
 		if err != nil {
@@ -107,6 +109,7 @@ func TestADispatchMessageIsCheckedBothWays(t *testing.T) {
 // them survives the wire, and an offer or an abandon carrying either is
 // refused.
 func TestTaskCredentialsRideOnAConfirmOnly(t *testing.T) {
+	t.Parallel()
 	confirm := DispatchMessage{Type: DispatchConfirm, TaskID: "t1", TaskCredential: "nats-token", ProxyToken: "proxy-token"}
 	raw, err := json.Marshal(confirm)
 	if err != nil {
@@ -140,6 +143,7 @@ func TestTaskCredentialsRideOnAConfirmOnly(t *testing.T) {
 
 // A decline says why; an accept and a renewal need only the task.
 func TestAnAcceptAndARenewalAreChecked(t *testing.T) {
+	t.Parallel()
 	if err := (DispatchAccept{TaskID: "t1", Accepted: true}).Validate(); err != nil {
 		t.Errorf("accept: %v", err)
 	}
@@ -185,6 +189,7 @@ func TestAnAcceptAndARenewalAreChecked(t *testing.T) {
 // other accept does not have the key, and an accept with the key reads back
 // and passes the checks.
 func TestAnAcceptSaysThatItsWorkerRestartsAfterEachTaskOnlyWhenSet(t *testing.T) {
+	t.Parallel()
 	raw, err := json.Marshal(DispatchAccept{TaskID: "t1", Accepted: true})
 	if err != nil || string(raw) != `{"taskId":"t1","accepted":true}` {
 		t.Errorf("an accept of a worker that did not set it = %s (%v), want no key for it", raw, err)
@@ -201,6 +206,7 @@ func TestAnAcceptSaysThatItsWorkerRestartsAfterEachTaskOnlyWhenSet(t *testing.T)
 
 // A lease is expired only once ExpiresAt plus the grace has passed.
 func TestALeaseExpiresAfterItsGrace(t *testing.T) {
+	t.Parallel()
 	at := time.Date(2026, 10, 28, 18, 0, 0, 0, time.UTC)
 	l := LeaseRecord{ExpiresAt: at}
 	if l.Expired(at, 0) {
@@ -221,6 +227,7 @@ func TestALeaseExpiresAfterItsGrace(t *testing.T) {
 // lease by FinishedAt alone, and round-trips; a running record carries no
 // finishedAt at all.
 func TestATombstoneIsFinishedAndNeverLive(t *testing.T) {
+	t.Parallel()
 	at := time.Date(2026, 10, 28, 18, 0, 0, 0, time.UTC)
 	tomb := LeaseRecord{TaskID: "t1", Pod: "tse-0", ExpiresAt: at.Add(time.Hour), FinishedAt: at}
 	if !tomb.Finished() || !tomb.Expired(at, 0) || !tomb.Expired(at, 24*time.Hour) {
@@ -246,6 +253,7 @@ func TestATombstoneIsFinishedAndNeverLive(t *testing.T) {
 // Validate refuses a record that names no task or pod, and a running lease
 // with no expiry; the refused-pod token is taken only on a tombstone.
 func TestALeaseRecordIsValidated(t *testing.T) {
+	t.Parallel()
 	at := time.Date(2026, 10, 28, 18, 0, 0, 0, time.UTC)
 	for _, tc := range []struct {
 		name string
@@ -270,6 +278,7 @@ func TestALeaseRecordIsValidated(t *testing.T) {
 // A card with the routing fields round-trips, and one without them (what
 // the operator published before) still parses as an agent card.
 func TestAProfileCardCarriesItsRoutingFields(t *testing.T) {
+	t.Parallel()
 	full := `{"name":"tse","description":"Diagnoses GKE cluster problems.","tiers":["read"],` +
 		`"parameters":[{"name":"project","required":true},{"name":"location","required":true},{"name":"cluster","required":true}]}`
 	var c AgentCard
@@ -305,6 +314,7 @@ func validDispatchConfig() DispatchConfig {
 // The dispatcher refuses a config it can't run on, and each refusal names
 // the field.
 func TestADispatchConfigIsChecked(t *testing.T) {
+	t.Parallel()
 	if err := validDispatchConfig().Validate(); err != nil {
 		t.Fatalf("a good config: %v", err)
 	}
@@ -354,6 +364,7 @@ func TestADispatchConfigIsChecked(t *testing.T) {
 // The pool selector names the worker component, the profile and the tier, so
 // it can't pick up a ServiceAccount's labels or another tier's pods.
 func TestThePoolSelectorNamesTheWorkerComponentProfileAndTier(t *testing.T) {
+	t.Parallel()
 	want := "kubeagents.x-k8s.io/a2a-component=agentprofile-worker,kubeagents.x-k8s.io/agentprofile=tse,kubeagents.x-k8s.io/agentprofile-tier=read"
 	if got := ProfilePoolSelector("tse", "read"); got != want {
 		t.Errorf("selector = %q, want %q", got, want)
@@ -365,6 +376,7 @@ func TestThePoolSelectorNamesTheWorkerComponentProfileAndTier(t *testing.T) {
 // own checks: the operator module can't import this one, so this is what
 // holds the two sets of JSON names equal.
 func TestTheOperatorsDispatchConfigDecodesAndValidates(t *testing.T) {
+	t.Parallel()
 	raw, err := os.ReadFile("testdata/rendered-dispatch-config.json")
 	if err != nil {
 		t.Fatalf("%v\nRegenerate with: go test ./internal/controller/ -run 'Fixture' -update (in k8s-operator)", err)
@@ -404,6 +416,7 @@ func TestTheOperatorsDispatchConfigDecodesAndValidates(t *testing.T) {
 // AckWait and the labels equal to these. The two tamper lists aren't
 // compared; a drift makes the dispatcher refuse to bind, which fails safe.
 func TestTheOperatorsHeldDurableIsOneSubscribeHeldBinds(t *testing.T) {
+	t.Parallel()
 	raw, err := os.ReadFile("testdata/rendered-held-durable.json")
 	if err != nil {
 		t.Fatalf("%v\nRegenerate with: go test ./internal/controller/ -run 'Fixture' -update (in k8s-operator)", err)
@@ -456,6 +469,7 @@ func TestTheOperatorsHeldDurableIsOneSubscribeHeldBinds(t *testing.T) {
 // MaxSubmitRetention, whose seconds would overflow a time.Duration well
 // before they mean anything; zero is an operator that predates the field.
 func TestDispatchConfigRefusesARetentionOutOfRange(t *testing.T) {
+	t.Parallel()
 	base := DispatchConfig{Namespace: "ns", ProfileNamespace: "ns-profiles", Ceiling: 6, LeaseSeconds: 90, RenewSeconds: 20, RestartGraceSeconds: 60, AcceptTimeoutSeconds: 10}
 	if err := base.Validate(); err != nil {
 		t.Fatalf("the base config: %v", err)
@@ -483,6 +497,7 @@ func TestDispatchConfigRefusesARetentionOutOfRange(t *testing.T) {
 // so nothing new is dispatched for it, until DrainingUntil. A live profile
 // derives one per (tier, kind).
 func TestADrainingProfileHasNoDurablesAndALiveOneDoes(t *testing.T) {
+	t.Parallel()
 	profile := DispatchProfile{Name: "tse", Tiers: []string{"read"}, Concurrency: 2}
 	until := time.Date(2026, 11, 6, 12, 0, 0, 0, time.UTC)
 	for name, tc := range map[string]struct {
@@ -509,6 +524,7 @@ func TestADrainingProfileHasNoDurablesAndALiveOneDoes(t *testing.T) {
 // operator's tests) decodes strictly into DispatchConfig and passes
 // Validate: the profile is listed draining, with no durables (#5074).
 func TestTheOperatorsDrainingDispatchConfigDecodesAndValidates(t *testing.T) {
+	t.Parallel()
 	raw, err := os.ReadFile("testdata/rendered-dispatch-config-draining.json")
 	if err != nil {
 		t.Fatalf("%v\nRegenerate with: go test ./internal/controller/ -run 'Draining' -update (in k8s-operator)", err)
@@ -544,6 +560,7 @@ func TestTheOperatorsDrainingDispatchConfigDecodesAndValidates(t *testing.T) {
 // within the profile's deadline. A bad one fails the whole config, which the
 // dispatcher then doesn't take.
 func TestADispatchConfigsScriptsAreChecked(t *testing.T) {
+	t.Parallel()
 	script := func(name, path string, timeout int) func(*DispatchConfig) {
 		return func(c *DispatchConfig) {
 			c.Profiles[0].Scripts = []DispatchScript{{Name: name, Path: path, TimeoutSeconds: timeout}}
@@ -594,6 +611,7 @@ func TestADispatchConfigsScriptsAreChecked(t *testing.T) {
 // API server admits is one the dispatcher takes: a CRD path its config check
 // refused would stop the dispatcher taking any new config at all.
 func TestScriptPathIsTheCRDs(t *testing.T) {
+	t.Parallel()
 	crd, err := os.ReadFile("../../charts/kube-agents/crds/kubeagents.x-k8s.io_agentprofiles.yaml")
 	if err != nil {
 		t.Fatal(err)
@@ -610,6 +628,7 @@ func TestScriptPathIsTheCRDs(t *testing.T) {
 // that's a subject token, a path under the script root, and a timeout
 // (#5622). The worker checks the message before it reads the script.
 func TestADispatchMessagesScriptIsChecked(t *testing.T) {
+	t.Parallel()
 	good := &DispatchScript{Name: "stall-watch", Path: ScriptRoot + "stall_watch.py", TimeoutSeconds: 60}
 	if err := (DispatchMessage{Type: DispatchConfirm, TaskID: "t1", Script: good}).Validate(); err != nil {
 		t.Fatalf("a confirm with a good script: %v", err)
@@ -632,6 +651,7 @@ func TestADispatchMessagesScriptIsChecked(t *testing.T) {
 
 // A Job template reference needs a hash; with one, the profile runs as Jobs.
 func TestAJobTemplateRefNeedsAHash(t *testing.T) {
+	t.Parallel()
 	ok := validDispatchConfig()
 	ok.Profiles[0].JobTemplateRef = &DispatchJobTemplateRef{Hash: "06ecfba171668118"}
 	if err := ok.Validate(); err != nil {
@@ -655,6 +675,7 @@ func TestAJobTemplateRefNeedsAHash(t *testing.T) {
 // profileSupervisorForm is empty or "profile" (#5301), and the subject a
 // config gives a profile's terminal follows it.
 func TestTheSupervisorFormIsEmptyOrProfile(t *testing.T) {
+	t.Parallel()
 	c := validDispatchConfig()
 	if got := c.SupervisorSubjectFor("tse", "t1"); got != TaskSupervisorSubject("tse", "t1") {
 		t.Errorf("unset form: %q", got)
@@ -676,6 +697,7 @@ func TestTheSupervisorFormIsEmptyOrProfile(t *testing.T) {
 // isn't per tier is the unattended-mode tier's alone,
 // which the caller holds the tier to (#5646).
 func TestHasJobTemplateIsPerTierOnlyUnderAPerTierReference(t *testing.T) {
+	t.Parallel()
 	perTier := DispatchProfile{Name: "tse", Tiers: []string{"read", "unattended"},
 		DrainingTiers:  []DrainingTier{{Tier: "triage", Until: time.Now().Add(time.Hour)}},
 		JobTemplateRef: &DispatchJobTemplateRef{Hash: "h", PerTier: true}}
@@ -709,6 +731,7 @@ func TestHasJobTemplateIsPerTierOnlyUnderAPerTierReference(t *testing.T) {
 // A lease record says whether its task ran on a Job, and one that didn't
 // writes no key, so a dispatcher one image behind reads it as before.
 func TestALeaseRecordSaysItRanOnAJob(t *testing.T) {
+	t.Parallel()
 	raw, err := json.Marshal(LeaseRecord{TaskID: "t", OnJob: true})
 	if err != nil {
 		t.Fatal(err)

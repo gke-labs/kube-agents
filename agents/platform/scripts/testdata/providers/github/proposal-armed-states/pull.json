@@ -1,0 +1,100 @@
+{
+  "number": 4296,
+  "state": "closed",
+  "locked": false,
+  "title": "Bump the Go modules of the gateway",
+  "user": {
+    "login": "deps-updater[bot]",
+    "id": 31007,
+    "type": "Bot"
+  },
+  "labels": [
+    {
+      "id": 5101,
+      "url": "https://api.github.com/repos/acme/infra/labels/approved",
+      "name": "approved",
+      "color": "0e8a16",
+      "default": false
+    },
+    {
+      "id": 5108,
+      "url": "https://api.github.com/repos/acme/infra/labels/go",
+      "name": "go",
+      "color": "16e2e2",
+      "default": false
+    },
+    {
+      "id": 5102,
+      "url": "https://api.github.com/repos/acme/infra/labels/lgtm",
+      "name": "lgtm",
+      "color": "c2e0c6",
+      "default": false
+    },
+    {
+      "id": 5103,
+      "url": "https://api.github.com/repos/acme/infra/labels/size/L",
+      "name": "size/L",
+      "color": "ededed",
+      "default": false
+    },
+    {
+      "id": 5104,
+      "url": "https://api.github.com/repos/acme/infra/labels/dependencies",
+      "name": "dependencies",
+      "color": "0366d6",
+      "default": false
+    },
+    {
+      "id": 5105,
+      "url": "https://api.github.com/repos/acme/infra/labels/needs-ok-to-test",
+      "name": "needs-ok-to-test",
+      "color": "ededed",
+      "default": false
+    },
+    {
+      "id": 5107,
+      "url": "https://api.github.com/repos/acme/infra/labels/risk:medium",
+      "name": "risk:medium",
+      "color": "fbca04",
+      "default": false
+    }
+  ],
+  "created_at": "2026-09-02T08:11:40Z",
+  "updated_at": "2026-09-03T00:03:49Z",
+  "closed_at": "2026-09-02T18:46:26Z",
+  "merged_at": null,
+  "merge_commit_sha": null,
+  "draft": false,
+  "html_url": "https://github.com/acme/infra/pull/4296",
+  "head": {
+    "label": "acme:deps/gateway-go-modules",
+    "ref": "deps/gateway-go-modules",
+    "sha": "2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c",
+    "repo": {
+      "name": "infra",
+      "full_name": "acme/infra",
+      "private": false,
+      "fork": false
+    }
+  },
+  "base": {
+    "label": "acme:main",
+    "ref": "main",
+    "sha": "c1d2e3f4a5b60718293a4b5c6d7e8f9001122334",
+    "repo": {
+      "name": "infra",
+      "full_name": "acme/infra",
+      "private": false,
+      "fork": false
+    }
+  },
+  "author_association": "CONTRIBUTOR",
+  "auto_merge": null,
+  "merged": false,
+  "mergeable": false,
+  "mergeable_state": "dirty",
+  "merged_by": null,
+  "comments": 7,
+  "review_comments": 0,
+  "commits": 1
+}

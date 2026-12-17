@@ -1,0 +1,7 @@
+[
+  {
+    "address": "module.gke_cluster.terraform_data.create_after",
+    "why": "the host cluster's ordering gate: it holds only the ids of the ingress resources and talks to no API, and it is updated in place whenever a listed ingress resource is created",
+    "standing": true
+  }
+]

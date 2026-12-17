@@ -66,14 +66,14 @@ func (h *heldHarness) ensure(maxAckPending int, ackWait time.Duration) {
 	}
 }
 
-func (h *heldHarness) submit(taskID string) {
+func (h *heldHarness) submit(taskID string, opts ...PublishOption) {
 	h.t.Helper()
 	env, err := NewMessageEnvelope(Party{Session: "chatops"}, taskID, "ctx-"+taskID, "corr-"+taskID,
 		validMessagePayload(), WithTo(Party{Session: h.profile}))
 	if err != nil {
 		h.t.Fatalf("build submission: %v", err)
 	}
-	if err := h.req.Publish(h.ctx, TaskInSubject(h.profile, taskID), env); err != nil {
+	if err := h.req.Publish(h.ctx, TaskInSubject(h.profile, taskID), env, opts...); err != nil {
 		h.t.Fatalf("publish submission: %v", err)
 	}
 }
@@ -114,6 +114,7 @@ func (r *running) any() (string, Delivery) {
 // The consumer's MaxAckPending is the gate: with two slots, a third task
 // waits on the stream until a held one is acknowledged.
 func TestHeldDeliveryMaxAckPendingIsTheGate(t *testing.T) {
+	t.Parallel()
 	h, worker := newHeldHarness(t, "gate")
 	r := &running{}
 	h.ensure(2, 0)
@@ -151,6 +152,7 @@ func TestHeldDeliveryMaxAckPendingIsTheGate(t *testing.T) {
 // The lib's heartbeat keeps a delivery alive past AckWait, so a long task is
 // not redelivered while its holder is alive.
 func TestHeldDeliveryIsKeptAlivePastAckWait(t *testing.T) {
+	t.Parallel()
 	h, worker := newHeldHarness(t, "beat")
 	var starts atomic.Int32
 	release := make(chan struct{})
@@ -185,6 +187,7 @@ func TestHeldDeliveryIsKeptAlivePastAckWait(t *testing.T) {
 // A handler that returns without disposing of its delivery gives it back:
 // the task is redelivered rather than held by nobody.
 func TestHeldDeliveryReturnedWithoutDisposingIsRedelivered(t *testing.T) {
+	t.Parallel()
 	h, worker := newHeldHarness(t, "drop")
 	var mu sync.Mutex
 	var deliveries []uint64
@@ -219,6 +222,7 @@ func TestHeldDeliveryReturnedWithoutDisposingIsRedelivered(t *testing.T) {
 
 // Nak with a delay comes back after it; Term never comes back.
 func TestHeldDeliveryNakRedeliversAndTermDoesNot(t *testing.T) {
+	t.Parallel()
 	h, worker := newHeldHarness(t, "naks")
 	var mu sync.Mutex
 	times := map[string][]time.Time{}
@@ -263,6 +267,7 @@ func TestHeldDeliveryNakRedeliversAndTermDoesNot(t *testing.T) {
 
 // Received is the stream's ingest time: what a queue timeout measures.
 func TestHeldDeliveryCarriesTheIngestTime(t *testing.T) {
+	t.Parallel()
 	h, worker := newHeldHarness(t, "age")
 	got := make(chan time.Time, 1)
 	before := time.Now().Add(-time.Second)
@@ -293,6 +298,7 @@ func TestHeldDeliveryCarriesTheIngestTime(t *testing.T) {
 // all. So is a longer subject the publisher and envelope-subject agreement
 // don't know.
 func TestSubscribeHeldRefusesAnIntakeThatIsNotOneProfiles(t *testing.T) {
+	t.Parallel()
 	h, worker := newHeldHarness(t, "mine")
 	h.ensure(1, 0)
 	for _, subject := range []string{"a2a.tasks.*.*.in", "a2a.tasks.mine.>", "a2a.tasks.>", "a2a.tasks.mine.*.events",
@@ -308,6 +314,7 @@ func TestSubscribeHeldRefusesAnIntakeThatIsNotOneProfiles(t *testing.T) {
 
 // Stop cancels every running handler's context; Wait waits for them.
 func TestHeldDeliveryStopCancelsHandlers(t *testing.T) {
+	t.Parallel()
 	h, worker := newHeldHarness(t, "stop")
 	var started, ended atomic.Int32
 	h.ensure(2, 0)
@@ -334,6 +341,7 @@ func TestHeldDeliveryStopCancelsHandlers(t *testing.T) {
 }
 
 func TestHeldConfigIsRefusedWhenIncomplete(t *testing.T) {
+	t.Parallel()
 	h, worker := newHeldHarness(t, "bad")
 	c := h.cfg()
 	if err := h.req.EnsureHeldConsumer(h.ctx, HeldConsumerConfig{
@@ -356,6 +364,7 @@ func TestHeldConfigIsRefusedWhenIncomplete(t *testing.T) {
 // Workers bind and never create: with no durable there is nothing to bind,
 // and the error says the operator creates it.
 func TestSubscribeHeldNeverCreatesTheDurable(t *testing.T) {
+	t.Parallel()
 	h, worker := newHeldHarness(t, "nocreate")
 	// A worker that starts before the operator retries the bind for a while;
 	// a short context ends that, so the test sees the error at once.
@@ -373,6 +382,7 @@ func TestSubscribeHeldNeverCreatesTheDurable(t *testing.T) {
 // A worker binding does not rewrite the operator's consumer, and refuses one
 // whose filter is not its intake.
 func TestSubscribeHeldLeavesTheConsumerAsTheOperatorMadeIt(t *testing.T) {
+	t.Parallel()
 	h, worker := newHeldHarness(t, "asmade")
 	h.ensure(3, 45*time.Second)
 	sub, err := worker.SubscribeHeld(h.ctx, h.cfg(), func(_ context.Context, d Delivery) { _ = d.Ack() })
@@ -405,6 +415,7 @@ func TestSubscribeHeldLeavesTheConsumerAsTheOperatorMadeIt(t *testing.T) {
 // attempt: no retry, no "retrying" log line, and the caller gets the refusal
 // rather than whatever error the bind window happened to end on.
 func TestSubscribeHeldRefusalIsNotRetried(t *testing.T) {
+	t.Parallel()
 	h, _ := newHeldHarness(t, "norefusalretry")
 	h.ensure(1, 30*time.Second)
 	capture := &logCapture{}
@@ -435,6 +446,7 @@ func TestSubscribeHeldRefusalIsNotRetried(t *testing.T) {
 // for the bind window, so a worker that starts before the operator binds once
 // the operator has run EnsureHeldConsumer, instead of exiting at once.
 func TestSubscribeHeldWaitsForTheOperatorToCreateTheDurable(t *testing.T) {
+	t.Parallel()
 	h, _ := newHeldHarness(t, "waitsforop")
 	capture := &logCapture{}
 	nc, _ := h.req.conn()
@@ -486,6 +498,7 @@ func TestSubscribeHeldWaitsForTheOperatorToCreateTheDurable(t *testing.T) {
 // a refused grant and reconnects again, where a missing durable is left to
 // the bind retries.
 func TestSubscribeHeldKeepsTheAnswerWhenTheDeadlineCutsARetryShort(t *testing.T) {
+	t.Setenv(swapsPackageStateEnv, "1")
 	h, worker := newHeldHarness(t, "cutshort")
 	ctx, cancel := context.WithCancel(h.ctx)
 	defer cancel()
@@ -512,6 +525,7 @@ func TestSubscribeHeldKeepsTheAnswerWhenTheDeadlineCutsARetryShort(t *testing.T)
 // never answered, so it ends on the context's error alone, without a
 // consumer verdict the server never gave.
 func TestSubscribeHeldCutShortBeforeAnyAnswerReturnsTheContextError(t *testing.T) {
+	t.Setenv(swapsPackageStateEnv, "1")
 	h, worker := newHeldHarness(t, "cutfirst")
 	ctx, cancel := context.WithCancel(h.ctx)
 	defer cancel()
@@ -537,6 +551,7 @@ func TestSubscribeHeldCutShortBeforeAnyAnswerReturnsTheContextError(t *testing.T
 // callout's profile narrowing will give a worker on its profile's durable
 // (a later #3655 pull request; today it grants per-pod ack-none consumers).
 func TestHeldDeliveryWorksWithOnlyTheBindGrants(t *testing.T) {
+	t.Parallel()
 	const durable = "profile-perm"
 	allow := func(subjects ...string) *natsserver.SubjectPermission {
 		return &natsserver.SubjectPermission{Allow: subjects}
@@ -601,6 +616,7 @@ func TestHeldDeliveryWorksWithOnlyTheBindGrants(t *testing.T) {
 // can't hang the process (the publish fails once the connection is closed,
 // which is why a worker drains before it closes).
 func TestCloseDoesNotWaitForAHeldHandler(t *testing.T) {
+	t.Parallel()
 	h, worker := newHeldHarness(t, "closing")
 	h.ensure(1, 0)
 	started := make(chan struct{})
@@ -626,6 +642,7 @@ func TestCloseDoesNotWaitForAHeldHandler(t *testing.T) {
 
 // A handler may stop its own subscription without deadlocking on itself.
 func TestStopFromInsideAHeldHandlerReturns(t *testing.T) {
+	t.Parallel()
 	h, worker := newHeldHarness(t, "selfstop")
 	h.ensure(1, 0)
 	var sub HeldSubscription
@@ -653,6 +670,7 @@ func TestStopFromInsideAHeldHandlerReturns(t *testing.T) {
 // StopIntake drains: the running handler finishes and acks, and nothing new
 // is taken.
 func TestHeldStopIntakeLetsRunningWorkFinish(t *testing.T) {
+	t.Parallel()
 	h, worker := newHeldHarness(t, "drain")
 	h.ensure(2, 0)
 	release := make(chan struct{})
@@ -692,6 +710,7 @@ func TestHeldStopIntakeLetsRunningWorkFinish(t *testing.T) {
 // caller's signal to look the task up by id), and its Ack settles it. The
 // lib doesn't adopt a redelivery into a handler it thinks is still running.
 func TestHeldDeliveryOutlastingAckWaitIsRedelivered(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	s1 := runJetStreamServer(t, -1, dir, nil)
 	port := serverPort(s1)
@@ -753,6 +772,7 @@ func TestHeldDeliveryOutlastingAckWaitIsRedelivered(t *testing.T) {
 // Binding refuses a durable without the cap this mode depends on, and a
 // session that isn't the intake's addressee.
 func TestSubscribeHeldRefusesADurableItCannotGate(t *testing.T) {
+	t.Parallel()
 	h, worker := newHeldHarness(t, "uncapped")
 	_, js := h.req.conn()
 	c := h.cfg()
@@ -779,6 +799,7 @@ func TestSubscribeHeldRefusesADurableItCannotGate(t *testing.T) {
 // and the current one differ. Heartbeats resume on the new one, the task
 // starts once, and its Ack on the new connection settles it.
 func TestHeldDeliverySurvivesTheLibsRebuild(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	s1 := runJetStreamServer(t, -1, dir, nil)
 	port := serverPort(s1)
@@ -846,6 +867,7 @@ func TestHeldDeliverySurvivesTheLibsRebuild(t *testing.T) {
 // A disposition that didn't reach the connection leaves the delivery live:
 // the handler's retry is sent, not swallowed as already disposed.
 func TestAFailedDispositionCanBeRetried(t *testing.T) {
+	t.Parallel()
 	h, worker := newHeldHarness(t, "retry")
 	h.ensure(1, 0)
 	got := make(chan Delivery, 1)
@@ -870,6 +892,7 @@ func TestAFailedDispositionCanBeRetried(t *testing.T) {
 // looks capped: a server-default MaxAckPending is 1000, indistinguishable
 // from a chosen one, so the bind requires EnsureHeldConsumer's marker.
 func TestSubscribeHeldRefusesAServerDefaultDurable(t *testing.T) {
+	t.Parallel()
 	h, worker := newHeldHarness(t, "default")
 	_, js := h.req.conn()
 	c := h.cfg()
@@ -887,6 +910,7 @@ func TestSubscribeHeldRefusesAServerDefaultDurable(t *testing.T) {
 // StopIntake leaves the subscription registered, so Close still cancels a
 // handler that outlives the drain's Wait.
 func TestCloseCancelsAStragglerAfterStopIntake(t *testing.T) {
+	t.Parallel()
 	h, worker := newHeldHarness(t, "straggler")
 	h.ensure(1, 0)
 	started := make(chan struct{})
@@ -917,6 +941,7 @@ func TestCloseCancelsAStragglerAfterStopIntake(t *testing.T) {
 // bound workers depend on: not its AckWait (their heartbeat pace), in either
 // direction, and not its filter (the intake they checked at bind).
 func TestEnsureHeldConsumerOnlyChangesMaxAckPendingInPlace(t *testing.T) {
+	t.Parallel()
 	h, _ := newHeldHarness(t, "inplace")
 	h.ensure(1, 90*time.Second)
 	c := h.cfg()
@@ -943,6 +968,7 @@ func TestEnsureHeldConsumerOnlyChangesMaxAckPendingInPlace(t *testing.T) {
 // a live durable past its guards. The operator here may create the consumer
 // but not look it up, so only the lookup fails.
 func TestEnsureHeldConsumerRefusesWhenTheLookupFails(t *testing.T) {
+	t.Parallel()
 	const durable = "profile-blind"
 	allow := func(subjects ...string) *natsserver.SubjectPermission {
 		return &natsserver.SubjectPermission{Allow: subjects}
@@ -1001,6 +1027,7 @@ func TestEnsureHeldConsumerRefusesWhenTheLookupFails(t *testing.T) {
 // submission is held; another writer's is refused by agreement and never
 // reaches the handler.
 func TestSubscribeHeldTakesASubmissionIntake(t *testing.T) {
+	t.Parallel()
 	s := startServer(t)
 	provisionProfileSubmitStream(t, clientURL(s))
 	ctx := testCtx(t)
@@ -1064,6 +1091,7 @@ func TestSubscribeHeldTakesASubmissionIntake(t *testing.T) {
 // A submission intake without a named submitter is refused: the negative
 // form would hold any non-profile writer's submission.
 func TestSubscribeHeldRefusesASubmissionIntakeWithoutASubmitter(t *testing.T) {
+	t.Parallel()
 	h, worker := newHeldHarness(t, "subm")
 	cfg := h.cfg()
 	cfg.Subject = TaskSubmitSubject("subm", "read", SubmitKindTop, "*")
@@ -1094,6 +1122,7 @@ func TestSubscribeHeldRefusesASubmissionIntakeWithoutASubmitter(t *testing.T) {
 // never redelivered, its heartbeat on the new connection, and its Ack lands.
 // The durable is re-subscribed, so the next task is delivered too.
 func TestReconnectKeepsAHeldDelivery(t *testing.T) {
+	t.Parallel()
 	h, worker := newHeldHarness(t, "recon")
 	h.ensure(2, 3*time.Second)
 	got := make(chan Delivery, 4)
@@ -1150,6 +1179,7 @@ func TestReconnectKeepsAHeldDelivery(t *testing.T) {
 // AckSync returns once the server has the ack: the durable shows nothing
 // pending at that moment, with no wait, and the task is never redelivered.
 func TestHeldAckSyncIsConfirmedByTheServer(t *testing.T) {
+	t.Parallel()
 	h, worker := newHeldHarness(t, "acksync")
 	h.ensure(2, 2*time.Second)
 	got := make(chan Delivery, 2)
@@ -1190,6 +1220,7 @@ func TestHeldAckSyncIsConfirmedByTheServer(t *testing.T) {
 // handler. (A plain close drops them, and for the dispatcher that is a
 // worker's accept or final renewal lost to its own reconnect.)
 func TestReconnectHandsOnWhatTheOldConnectionHadReceived(t *testing.T) {
+	t.Parallel()
 	s := startServer(t)
 	ctx := testCtx(t)
 	c, err := Connect(ctx, clientURL(s), WithName("listener"))
@@ -1247,6 +1278,7 @@ func TestReconnectHandsOnWhatTheOldConnectionHadReceived(t *testing.T) {
 // filter and caps right is still refused when a setting EnsureHeldConsumer
 // never touches has been changed: each of these quietly breaks held delivery.
 func TestSubscribeHeldRefusesADurableWithAForgedMark(t *testing.T) {
+	t.Parallel()
 	for name, tc := range map[string]struct {
 		edit func(*jetstream.ConsumerConfig)
 		want string
@@ -1289,6 +1321,7 @@ func TestSubscribeHeldRefusesADurableWithAForgedMark(t *testing.T) {
 // stopping subscription is given back again rather than dropped (#4849).
 // Each round holds a task on one connection, stops it, and binds a second.
 func TestHeldStopGivesTheDeliveryToTheNextHolderAtOnce(t *testing.T) {
+	t.Parallel()
 	h, first := newHeldHarness(t, "handback")
 	h.ensure(1, time.Minute)
 	second, err := Connect(h.ctx, h.url, WithName("second"))
@@ -1330,6 +1363,7 @@ func TestHeldStopGivesTheDeliveryToTheNextHolderAtOnce(t *testing.T) {
 // reaches the next holder at once, not after AckWait: what the stopping
 // subscription pulls meanwhile is handed back, not dropped (#4849).
 func TestHeldStopIntakeLetsAGiveBackReachTheNextHolderAtOnce(t *testing.T) {
+	t.Parallel()
 	h, first := newHeldHarness(t, "intakeback")
 	h.ensure(1, time.Minute)
 	second, err := Connect(h.ctx, h.url, WithName("second"))
@@ -1376,6 +1410,7 @@ func TestHeldStopIntakeLetsAGiveBackReachTheNextHolderAtOnce(t *testing.T) {
 // EnsureHeldConsumer returns ErrHeldConsumerNotReCreated and makes nothing,
 // and the same call with Existed false creates it (#6283).
 func TestAHeldConsumerThatExistedIsNotReCreatedOnOneMiss(t *testing.T) {
+	t.Parallel()
 	h, _ := newHeldHarness(t, "existed")
 	c := h.cfg()
 	cfg := HeldConsumerConfig{Stream: c.Stream, Durable: c.Durable, FilterSubject: c.Subject, MaxAckPending: 1, Existed: true}

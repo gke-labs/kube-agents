@@ -9,11 +9,16 @@ Actions list endpoints that wrap their page in an object (`workflows()` is
 one caller), and `is_refusal()` is the 4xx test
 the scheduled sweeps share for "ours to fix" against "wait for the next one".
 `has_marker_comment()` is the sweeps' check for a comment they already posted.
+`GuardedGitHubAPI` adds two guards for a script that writes issues: a dry
+run refuses each request that is not a GET, and a request that must not go
+out twice can be sent one time only.
 """
 
 from __future__ import annotations
 
+import contextlib
 import http.client
+import io
 import json
 import sys
 import time
@@ -30,6 +35,7 @@ REQUEST_ATTEMPTS = 3
 REQUEST_RETRY_SECONDS = 5
 REQUEST_RETRY_CEILING = 60
 PER_PAGE = 100
+HTTP_GET = "GET"
 # The status that separates GitHub refusing a request from GitHub failing.
 SERVER_ERROR_FLOOR = 500
 TOO_MANY_REQUESTS = 429
@@ -202,6 +208,61 @@ class GitHubAPI:
         if errors:
             raise RuntimeError(f"GraphQL: {errors}")
         return result["data"]
+
+
+class DryRunWrite(RuntimeError):
+    """A dry run tried a request that is not a GET."""
+
+
+class Unanswered(Exception):
+    """A request got a server error or no answer, so GitHub possibly did it. `cause` is the error."""
+
+    def __init__(self, cause):
+        super().__init__(str(cause))
+        self.cause = cause
+
+
+class GuardedGitHubAPI(GitHubAPI):
+    """`GitHubAPI` with two guards for a script that writes issues.
+
+    With `dry_run`, a request that is not a GET raises `DryRunWrite`. While a
+    caller holds `_no_resend` set, a server error or a lost answer raises
+    `Unanswered` and the request is not sent again. `__init__` takes the
+    user agent from the class attribute `user_agent`.
+    """
+
+    user_agent = DEFAULT_USER_AGENT
+
+    def __init__(self, repo, token, dry_run=False, opener=urllib.request.urlopen, sleep=None):
+        extra = {} if sleep is None else {"sleep": sleep}
+        super().__init__(repo=repo, token=token, user_agent=self.user_agent, opener=self._open, **extra)
+        self.dry_run = dry_run
+        self._send = opener
+        self._no_resend = False
+
+    def _open(self, request):
+        """Send one request and read its body inside the `_no_resend` guard.
+
+        While `_no_resend` is set, a server error or a lost answer (at `urlopen`
+        or during `response.read()`) ends the request: `GitHubAPI.request` does
+        not send it again by itself."""
+        try:
+            with self._send(request) as response:
+                raw = response.read()
+            return contextlib.nullcontext(io.BytesIO(raw))
+        except urllib.error.HTTPError as error:
+            if self._no_resend and error.code >= SERVER_ERROR_FLOOR:
+                raise Unanswered(error) from error
+            raise
+        except CONNECTION_ERRORS as error:
+            if self._no_resend:
+                raise Unanswered(error) from error
+            raise
+
+    def request(self, method, path, payload=None, tolerate=()):
+        if self.dry_run and method != HTTP_GET:
+            raise DryRunWrite(f"a dry run does not send {method} {path}")
+        return super().request(method, path, payload, tolerate=tolerate)
 
 
 def has_marker_comment(api: GitHubAPI, number: int, marker: str, since: str | None = None) -> bool:
