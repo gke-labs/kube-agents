@@ -372,10 +372,26 @@ class ProviderReasonTest(unittest.TestCase):
         self.assertEqual(1, len(line["safetyRatings"]))
 
     def test_an_openai_style_content_filter_logs_the_provider_specific_reason(self):
-        line = self.finished(_ReasonResponse("content_filter", {"native_finish_reason": "refusal",
-                                                                "thought_signatures": [_SECRET]}))
-        self.assertEqual("content_filter", line["finishReason"])
-        self.assertEqual("refusal", line["nativeFinishReason"])
+        # LiteLLM's Anthropic route: finish_reason mapped to content_filter, the refusal kept on the message.
+        as_dict = {"choices": [{"finish_reason": "content_filter", "provider_specific_fields": None,
+                                "message": {"content": None, "provider_specific_fields": {
+                                    "stop_reason": "refusal", "stop_details": {"explanation": _SECRET}}}}]}
+        choice = _ReasonChoice("content_filter")
+        choice.message = types.SimpleNamespace(content=None, provider_specific_fields={"stop_reason": "refusal"})
+        as_object = types.SimpleNamespace(choices=[choice])
+        for response in (as_dict, as_object):
+            with self.subTest(response=type(response).__name__):
+                line = self.finished(response)
+                self.assertEqual("content_filter", line["finishReason"])
+                self.assertEqual("refusal", line["nativeFinishReason"])
+
+    def test_an_ordinary_gemini_finish_keeps_its_native_reason_off_the_line(self):
+        # LiteLLM's non-streamed Gemini route sets native_finish_reason on every choice, STOP included.
+        for reason, native in (("stop", "STOP"), ("length", "MAX_TOKENS"), ("stop", "MALFORMED_FUNCTION_CALL")):
+            with self.subTest(native=native):
+                line = self.finished(_ReasonResponse(reason, {"native_finish_reason": native},
+                                                     safety=[[_BLOCKED_RATING]]))
+                self.assertEqual({"nativeFinishReason", "blockReason", "safetyRatings"} & set(line), set())
 
     def test_an_answer_without_provider_reasons_logs_the_same_line_as_before(self):
         start = dt.datetime(2026, 12, 15, 9, 29, 43, tzinfo=dt.timezone.utc)

@@ -19,13 +19,16 @@ can be found here and its two ends compared:
 
 Each line carries the call ID, whether the call streamed, timings, a status,
 the finish reason (an enum word) and, for a failure, the exception's class
-name. A successful answer that the provider gave its own reason for also carries
-that reason as enum words: `nativeFinishReason` (Gemini's `SAFETY` or `OTHER`,
-Anthropic's `refusal`), `blockReason` (Gemini's prompt block) and
+name. A `content_filter` finish also carries the provider's own reason, as enum
+words, where LiteLLM kept one: `nativeFinishReason` (Gemini's `SAFETY` or
+`OTHER`, Anthropic's `refusal`), `blockReason` (Gemini's prompt block) and
 `safetyRatings` (the category, probability and `blocked` flag of each Gemini
-rating that is blocked or rated medium or high, at most eight). They are read
-from the response LiteLLM returns and, for a `content_filter` finish, from its
-raw answer, of which nothing else is kept. The call ID is logged only in LiteLLM's own form, a UUID: LiteLLM takes a
+rating that is blocked or rated medium or high, at most eight). They come from
+the response LiteLLM returns and from the raw answer it logged, of which nothing
+else is kept. LiteLLM keeps no finish or block reason for a blocked Gemini
+answer that streamed, so that line carries at most its ratings.
+
+The call ID is logged only in LiteLLM's own form, a UUID: LiteLLM takes a
 caller's `x-litellm-call-id` request header as the ID, and a UUID can't carry a
 key or a message. No model name, since a refused request's model is what its
 caller wrote. Never a request or response body, a message, a header, a key, an
@@ -71,8 +74,12 @@ _ORIGINAL_RESPONSE_READ_LIMIT = 65536
 _SAFETY_RATINGS_LIMIT = 8
 # A rating not blocked is logged only at these probabilities.
 _NOTABLE_PROBABILITIES = frozenset({"MEDIUM", "HIGH"})
+_PROVIDER_FIELDS = "provider_specific_fields"
 _NATIVE_FINISH_REASON = "native_finish_reason"
+# Anthropic keeps its `refusal` on the message, not the choice.
+_STOP_REASON = "stop_reason"
 _SAFETY_RESULTS = "vertex_ai_safety_results"
+_GEMINI_RATINGS = "safetyRatings"
 
 _CANCELLED_CALL_IDS_LIMIT = 1024
 _cancelled_call_ids: dict[str, None] = {}
@@ -158,29 +165,34 @@ def _safety_ratings(ratings: list[Any]) -> list[dict[str, Any]]:
 
 
 def _provider_reasons(response_obj: Any, kwargs: dict[str, Any], finish_reason: str) -> dict[str, Any]:
-    """The provider's own finish reason, prompt block reason and notable safety ratings, where LiteLLM keeps them.
+    """For a `content_filter` finish, the provider's own finish reason, prompt block reason and notable ratings.
 
-    LiteLLM keeps a Gemini or Anthropic reason it maps to another word as the choice's
-    `provider_specific_fields.native_finish_reason`, and Gemini's ratings as the answer's
-    `vertex_ai_safety_results`. A Gemini answer it turns into a filtered finish keeps neither, so
-    for that finish the reasons come from the raw answer it logged as `original_response`.
+    LiteLLM v1.108 keeps a Gemini finish reason as the choice's
+    `provider_specific_fields.native_finish_reason`, Anthropic's as the message's
+    `provider_specific_fields.stop_reason`, and Gemini's ratings as the answer's
+    `vertex_ai_safety_results`. A Gemini answer it turns into a filtered finish keeps none of them,
+    so for that the reasons come from the raw answer it logged as `original_response`. Every other
+    finish gets nothing here, so its line is what it was.
     """
     out: dict[str, Any] = {}
+    if finish_reason != _CONTENT_FILTER:
+        return out
     try:
         choice = _first(_get(response_obj, "choices"))
-        native = _str(_get(_get(choice, "provider_specific_fields"), _NATIVE_FINISH_REASON), _ENUM)
+        native = (_str(_get(_get(choice, _PROVIDER_FIELDS), _NATIVE_FINISH_REASON), _ENUM)
+                  or _str(_get(_get(_get(choice, "message"), _PROVIDER_FIELDS), _STOP_REASON), _ENUM))
         ratings = _ratings(_get(response_obj, _SAFETY_RESULTS)) or _ratings(_get(_get(response_obj, "_hidden_params"), _SAFETY_RESULTS))
+        body = _original_response(kwargs)
+        candidate = _first(body.get("candidates"))
+        feedback = body.get("promptFeedback")
         block = ""
-        if finish_reason == _CONTENT_FILTER:
-            body = _original_response(kwargs)
-            candidate = _first(body.get("candidates"))
-            feedback = body.get("promptFeedback")
-            native = native or _str(_get(candidate, "finishReason") if isinstance(candidate, dict) else None, _ENUM)
-            if isinstance(feedback, dict):
-                block = _str(feedback.get("blockReason"), _ENUM)
-                ratings = ratings or _ratings(feedback.get("safetyRatings"))
-            if isinstance(candidate, dict):
-                ratings = ratings or _ratings(candidate.get("safetyRatings"))
+        if isinstance(candidate, dict):
+            native = native or _str(candidate.get("finishReason"), _ENUM)
+        if isinstance(feedback, dict):
+            block = _str(feedback.get("blockReason"), _ENUM)
+            ratings = ratings or _ratings(feedback.get(_GEMINI_RATINGS))
+        if isinstance(candidate, dict):
+            ratings = ratings or _ratings(candidate.get(_GEMINI_RATINGS))
     except Exception:  # noqa: BLE001 -- a shape this doesn't know: no reasons
         return out
     if native:
