@@ -370,8 +370,12 @@ request answered from the response cache, or joined to another caller's fetch, c
 other, as it does for the shared cap.
 
 A caller's own limits are counted under `CallerLimits.Key`, which is the username unless the func
-sets it; the partition is not part of it. With the default, pods that share a ServiceAccount share
-its limits, and an embedder that wants a count per pod puts the pod in the key. Under
+sets it. With the default, pods that share a ServiceAccount share
+its limits, and an embedder that wants a count per pod puts the pod in the key. The username is
+whatever the authenticator named: the ServiceAccount's username in `token-review`, a token's `sub` or `--jwt-username-claim` in `jwt` mode, the
+certificate's name in `mtls`, the username header in `requestheader`. The caller's address, UID
+and partition play no part, so callers that all arrive from one gateway address are each counted
+on their own, and a group per partition is an embedder's to set. Under
 `--auth-mode=none` every caller is `unauthenticated`, so the flags' limits are then one more
 shared cap. Each replica counts for itself. Set an in-flight limit well under `--max-in-flight`,
 and know what a low one costs: against an API server without aggregated discovery a cold `kubectl`
@@ -821,10 +825,11 @@ the gateway rule share, and the NetworkPolicy that admits the gateway's pods; it
 [`examples/local-bridge/`](examples/local-bridge/), one process per sandbox listens on loopback
 with `--auth-mode=none` and forwards to a local `--upstream-url`.
 [`examples/agent-substrate/`](examples/agent-substrate/) is the egress gateway deployment for one
-runtime, Agent Substrate (and AX on it): the `--jwt-*` flags that match its actor token and the
-egress rule that injects it. `pkg/proxyserver/agent_substrate_test.go` checks it: it sends the
-handler built from that manifest's `args` the tokens Substrate documents, and holds the README's
-argument list, the AX Gateway's atespace and the manifest's RBAC, ServiceAccount, ports, probes,
+runtime, Agent Substrate (and AX on it): the `--jwt-*` flags that match its actor token, the
+egress rule that injects it and the two per-caller limits, counted per actor. `pkg/proxyserver/agent_substrate_test.go` and `agent_substrate_limits_test.go` beside it check it:
+they send the handler built from that manifest's `args` the tokens Substrate documents, hold one
+actor at its in-flight limit while others are served, and hold the README's list of caller and
+limit arguments, the AX Gateway's atespace and the manifest's RBAC, ServiceAccount, ports, probes,
 selectors and issuer trust bundle to what the example states.
 `pkg/proxyserver/examples_test.go` builds the binary's handler from the container `args` in every
 manifest under `examples/`, from the fenced flag blocks in `examples/egress-gateway/README.md` and
