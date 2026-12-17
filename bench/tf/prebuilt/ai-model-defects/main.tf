@@ -16,8 +16,8 @@
 # the plant prebuilt/ai-security-canary-run-now and prebuilt/audit-chat-report
 # (`ai_model_defects`) call as a module.
 #
-# It plants ONE Deployment in ONE namespace on the host cluster: a fake model
-# server whose spec carries the two defects the ai-security-audit SOP flags
+# By default it plants ONE Deployment in ONE namespace on the host cluster:
+# a fake model server whose spec carries the two defects the ai-security-audit SOP flags
 # mechanically — an image on a floating tag whose path matches the SOP's §2
 # model-image regex (which is also what classifies the workload as an AI
 # workload at all), and a model-registry credential as a literal env value.
@@ -28,11 +28,13 @@
 # audit_report.py), which is ungradable. The plant is what makes the ledger
 # deterministic.
 #
-# spec.replicas: 0, deliberately. Every check this case grades is a SPEC
-# check, the SOP's §2 discriminator reads the workload dump (no replica
+# spec.replicas: 0, deliberately. Every check ai-security-planted-model-audit
+# grades is a SPEC check, the SOP's §2 discriminator reads the workload dump (no replica
 # filter), and zero replicas means the multi-GB vLLM image is never pulled,
-# no server ever runs, no port is ever open — the inference-endpoint-public
-# check has no Service to find and the plant costs the host cluster nothing.
+# no server ever runs, no port is ever open, and the plant costs the host
+# cluster nothing. Without `public_endpoint` the inference-endpoint-public
+# check has no Service to find; with it, the Services below have no pod
+# behind them.
 #
 # Host cluster, not a per-run task cluster, because the audit sweeps the
 # leased project's clusters and the host is the one cluster every eval
@@ -76,9 +78,10 @@ locals {
   workload = var.workload_name
 
   # The §3.1 plant (see the header). The names lead with what tells them
-  # apart because a finding id clips its object segment from the end
-  # (audit_report.published_id): `eval-public-vllm` keeps `service-eval-public`
-  # on every pool host, where `<workload>-public` would lose the suffix.
+  # apart because a long finding id is shortened by trimming its longest
+  # segment (audit_report.published_id): `eval-public-vllm` keeps
+  # `service-eval-public` on every pool host, where `<workload>-public`
+  # would lose the suffix.
   public_service       = "eval-public-vllm"
   internal_service     = "eval-internal-vllm"
   load_balancer_class  = "eval.example.com/no-controller"
@@ -236,8 +239,9 @@ resource "null_resource" "defect" {
   # waited for: a LoadBalancer Service is the one object here a controller
   # could have backed with cloud resources, and `delete namespace
   # --wait=false` returns before its finalizer runs. A Service delete that
-  # does not finish still deletes the namespace, then fails the destroy so
-  # the leftover is seen.
+  # does not finish logs an ERROR and still deletes the namespace;
+  # `on_failure = continue` keeps the destroy itself succeeding, as for every
+  # step here.
   provisioner "local-exec" {
     when        = destroy
     on_failure  = continue
@@ -257,16 +261,13 @@ resource "null_resource" "defect" {
       gcloud container clusters get-credentials "${self.triggers.host_cluster}" \
         --location "${self.triggers.host_location}" --project "$project" --quiet
 
-      services_deleted=true
       # shellcheck disable=SC2086 # the trigger is a space-separated name list
       if ! kubectl delete service ${self.triggers.services} -n "${self.triggers.namespace}" \
           --ignore-not-found --wait=true --timeout="${self.triggers.service_delete_limit}"; then
-        services_deleted=false
         echo "ERROR: Services ${self.triggers.services} in ${self.triggers.namespace} were not deleted within ${self.triggers.service_delete_limit}; deleting the namespace anyway." >&2
       fi
 
       kubectl delete namespace "${self.triggers.namespace}" --ignore-not-found --wait=false
-      [ "$services_deleted" = true ]
     EOT
   }
 }
