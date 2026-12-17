@@ -1437,7 +1437,9 @@ class GitHubForge(Forge):
     # Not verbs: no route serves them (see `Forge.branch_proposals`). Each read
     # is strict. An answer that is not in the expected form raises
     # `ProposalStateUnread`, and no state has a default. A forge call that
-    # fails is not caught: its error passes with the status of the forge.
+    # fails is not caught: its error passes with the status of the forge. The
+    # read of the repository before the list of a branch keeps its own two
+    # errors (`_require_the_named_repository`).
 
     def branch_proposals(self, api: Callable, repo: str, payload: dict) -> dict[str, Any]:
         """The proposals of `repo` whose head is `payload["branch"]`.
@@ -1448,10 +1450,16 @@ class GitHubForge(Forge):
         repository, as in `proposal_list`: a pull request from a fork of
         another owner is not asked for, and a row of a fork of the same owner
         raises. A branch name in the `refs/heads/` form is read as its short
-        name.
+        name. On the transport that follows a redirect, the repository is
+        read before the list, as in `proposal_list`: a forge that answers for
+        another name raises `RepositoryNameDiffers`, and no list is read.
         """
         # The short name is validated again: `refs/heads/` alone leaves none.
         branch = validate_branch(short_branch(validate_branch(payload.get("branch"), "branch")), "branch")
+        # Behind the check of the branch, so that a request of another form
+        # is refused before a call is made.
+        if self.transport == TRANSPORT_THAT_FOLLOWS_A_REDIRECT:
+            self._require_the_named_repository(api, repo)
         owner = repo.split("/")[0]
         proposals: list[dict[str, Any]] = []
         numbers: set[int] = set()

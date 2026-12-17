@@ -77,18 +77,25 @@ jobs:
   # The sweep runs as five shards on five runners (`test-shard`), and `test`
   # joins their coverage and carries the required check's name. On three
   # runners the slowest shard's sweep took 10 to 14 minutes on 2026-12-04.
-  # On 2026-12-09 the recorded durations predict a little over six minutes
-  # for each of five shards, and the longest single file takes about five, so
-  # a sixth shard would still save about a minute for one more runner. The
+  # On 2026-12-09 the recorded durations predicted a little over six minutes
+  # for each of five shards on a hosted runner's four cores, and the longest
+  # single file took about five, so a sixth shard would have saved about a
+  # minute for one more runner. On the pool a shard has eight cores. The
   # Makefile's PYTHON_TEST_SHARD says how a shard picks its files.
   test-shard:
     name: Run Python Unit Tests (shard ${{ matrix.shard }}/5)
-    # Pinned, not ubuntu-latest: on 2026-10-26 ubuntu-latest moved to 26.04,
-    # where hack/ci-env.sh's `tail -c` byte caps let more than the cap
-    # through and bash names a piped script's frame "bash" rather than
-    # install.sh, so the four tests that hold those behaviours fail. Move off the pin once they pass
-    # there (#3952).
-    runs-on: ubuntu-24.04
+    # On the self-hosted runner pool (.agents/rules/github_actions.md, "What
+    # may run on the self-hosted runner pool"). This is a required check, so
+    # a pool that is down holds every merge until the pool is back or this
+    # line names a GitHub-hosted runner again; the rule says how. A fork has
+    # no pool, so there the shards run on `ubuntu-24.04`.
+    #
+    # ubuntu-24.04 and not ubuntu-latest for the hosted value: on 2026-10-26
+    # ubuntu-latest moved to 26.04, where hack/ci-env.sh's `tail -c` byte caps
+    # let more than the cap through and bash names a piped script's frame
+    # "bash" rather than install.sh, so the four tests that hold those
+    # behaviours fail (#3952).
+    runs-on: ${{ github.repository == 'gke-labs/kube-agents' && 'kube-agents-ubuntu-latest' || 'ubuntu-24.04' }}
     timeout-minutes: 30
     strategy:
       # Every shard runs to the end: a red file in one shard must not cancel
@@ -270,7 +277,7 @@ jobs:
     name: Run Python Unit Tests
     needs: [test-shard, bench-tests]
     if: ${{ always() }}
-    runs-on: ubuntu-24.04 # pinned, as the test-shard job above says
+    runs-on: ubuntu-24.04 # pinned, as the test-shard job's hosted value above says
     timeout-minutes: 15
 
     # As for the shards: no pull-requests: write; the comment is posted by
@@ -451,7 +458,7 @@ jobs:
   # with pytest-xdist; the 25 stays until main's runs show what that takes.
   bench-tests:
     name: Run Bench Harness Tests
-    runs-on: ubuntu-24.04 # pinned, as the test-shard job above says
+    runs-on: ubuntu-24.04 # pinned, as the test-shard job's hosted value above says
     timeout-minutes: 25
 
     steps:

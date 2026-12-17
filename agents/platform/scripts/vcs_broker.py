@@ -4010,7 +4010,10 @@ class VcsBroker:
         answer that the adapter could not read), for an answer of another form
         than the contract's, and for a verb that is not one of
         `UNATTENDED_WRITE_PROPOSAL_VERBS`. A forge call that failed is no such
-        refusal: its error goes up with the forge's own status. A request of
+        refusal: its error goes up with the forge's own status. The errors of
+        an adapter's read of the repository before the list of a branch go up
+        as they are too: `RepositoryNameDiffers`, and the error of a read that
+        did not answer. A request of
         another form is refused before a read, as the ownership bar refuses
         it: a branch name that is no bare branch name with `ProposalNotOurs`,
         and no number with the error of `validate_number`. Each of these ends

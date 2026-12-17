@@ -233,6 +233,7 @@ PARKED_AFTER_THE_MOVE: list[str] = []
 # registration is the task file's `suite: validated-capabilities` line (bench/README.md); a suite
 # case is in no roster file.
 LEFT_FOR_THE_SUITE = [
+    "ai-security-planted-model-audit",  # #6005, AI security audit 3.5
     "upgrade-readiness-lagging-cluster",  # #6005, upgrade audit 3.1
     "upgrades-audit-reports-upgrade-blocked",  # #6005, upgrade audit 3.11
 ]

@@ -48,10 +48,16 @@ jobs:
     # A fork inherits the cron but not main's runs. The
     # file is main's, so a dispatch from another branch has nothing to compare.
     if: github.repository == 'gke-labs/kube-agents' && github.ref == 'refs/heads/main'
-    # The shard job's runner in python-tests.yml, so that `nproc` here is the
-    # number of workers a shard has (tests/test_open_python_test_durations_issue.py).
+    # A GitHub-hosted runner, not the shard job's: the re-record needs the gh
+    # CLI, which the self-hosted pool's image does not have.
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    env:
+      # The workers a shard has: `nproc` on the pool, where the shards run.
+      # This runner has fewer cores, so the number is named here, and
+      # tests/test_open_python_test_durations_issue.py holds it to the
+      # Makefile's PYTHON_TEST_CI_JOBS.
+      SHARD_JOB_WORKERS: "8"
     permissions:
       contents: read
       # `gh run list` and `gh run view --log` on python-tests.yml's runs.
@@ -93,12 +99,12 @@ jobs:
           fi
 
       # No token: the comparison reads the checkout and the file alone. It
-      # predicts for this runner's cores, which are a shard job's, and hands
-      # the number on so the issue job asks about the same workers.
+      # predicts for a shard job's workers, and hands the number on so the
+      # issue job asks about the same workers.
       - name: Compare the split before and after
         id: compare
         run: |
-          workers="$(nproc)"
+          workers="${SHARD_JOB_WORKERS}"
           report="$(make --no-print-directory python-test-durations-compare PYTHON_TEST_CI_JOBS="$workers")"
           printf '%s\n' "$report"
           {
