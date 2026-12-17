@@ -166,3 +166,54 @@ func writeDoorReadError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusBadGateway, "read_failed", err.Error())
 	}
 }
+
+// doorReport is a report post's report, which the page shows in the post's
+// pane in place of a transcript (the agent API door's session the run had
+// is not the gateway's; #10222 tracks a transcript source).
+type doorReport struct {
+	Text      string `json:"text"`
+	Truncated bool   `json:"truncated,omitempty"`
+	State     string `json:"state,omitempty"`
+	Status    string `json:"status,omitempty"`
+	Origin    string `json:"origin,omitempty"`
+}
+
+// doorReportPost is a channel post for one report: titled by its trigger or
+// job, its latest line the report's first, and the report itself attached.
+func doorReportPost(rep lib.ConsoleReport, kind string) recentSession {
+	title := rep.TriggerName
+	if title == "" {
+		title = rep.JobKey
+	}
+	at := float64(rep.FinishedAt.UnixNano()) / 1e9
+	one := 1
+	latest, _, _ := strings.Cut(strings.TrimSpace(rep.Text), "\n")
+	return recentSession{
+		ID: rep.TaskID, Title: title, Kind: kind,
+		StartedAt: &at, LastActive: &at, MessageCount: &one,
+		Summary: &sessionSummary{Subject: title, Latest: clip(latest, statusLineRunes)},
+		Report:  &doorReport{Text: rep.Text, Truncated: rep.Truncated, State: rep.State, Status: rep.Status, Origin: rep.Origin},
+	}
+}
+
+// doorChannelPosts is handleChannelPosts with the door on: the channel's
+// reports the asker may read, from the route's scheduled or alerts op,
+// newest first. more says older reports aren't shown (the route pages
+// without a cursor; #10223).
+func (s *server) doorChannelPosts(w http.ResponseWriter, r *http.Request, name, kind string) {
+	token := s.loginToken(r)
+	if token == "" {
+		writeError(w, http.StatusForbidden, "history_needs_login", doorNeedsLoginDetail)
+		return
+	}
+	answer, err := s.door.read(r.Context(), name, lib.ConsoleReadAsk{Token: token}, 0)
+	if err != nil {
+		writeDoorReadError(w, err)
+		return
+	}
+	posts := make([]recentSession, 0, len(answer.Reports))
+	for _, rep := range answer.Reports {
+		posts = append(posts, doorReportPost(rep, kind))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"channel": name, "posts": posts, "more": answer.More})
+}

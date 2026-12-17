@@ -739,6 +739,9 @@ type recentSession struct {
 	Console      bool            `json:"console"`
 	Kind         string          `json:"kind"`
 	Summary      *sessionSummary `json:"summary,omitempty"`
+	// Report, on a channel post with the console door on, is the run's
+	// report, shown in place of a transcript.
+	Report *doorReport `json:"report,omitempty"`
 }
 
 func (s *server) handleRecentSessions(w http.ResponseWriter, r *http.Request) {

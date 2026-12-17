@@ -145,3 +145,51 @@ func TestADoorReadWithoutALoginAndTheRoutesRefusals(t *testing.T) {
 		}
 	}
 }
+
+// With the door on, #scheduled is the gateway's reports: each a post titled
+// by its job, with the report attached for the pane and its first line as
+// the latest, and more passed on; the agent API door's sessions aren't
+// listed.
+func TestAChannelIsTheGatewaysReportsWithTheDoorOn(t *testing.T) {
+	s := startDoorServer(t)
+	var gotOp string
+	var gotAsk lib.ConsoleReadAsk
+	fakeReadRoute(t, s.ClientURL(), func(op string, ask lib.ConsoleReadAsk) lib.ConsoleReadAnswer {
+		gotOp, gotAsk = op, ask
+		return lib.ConsoleReadAnswer{More: true, Reports: []lib.ConsoleReport{
+			{JobKey: "daily-audit", TaskID: "task-9", FinishedAt: doorAsked, State: "completed", Origin: "builtin", Text: "All clear.\nNothing changed.", Truncated: true},
+		}}
+	})
+	_, srv := setupServer(t)
+	srv.door = testDoor(t, s.ClientURL())
+	srv.identity = writtenInVerifier(t, newIdentityKeys(t), nil)
+	rec := serve(srv.routes(), doorGet("/api/channels/scheduled/posts", "Bearer tok"))
+	if rec.Code != 200 {
+		t.Fatalf("status %d: %s", rec.Code, rec.Body.String())
+	}
+	var got struct {
+		Channel string          `json:"channel"`
+		Posts   []recentSession `json:"posts"`
+		More    bool            `json:"more"`
+	}
+	got = decode[struct {
+		Channel string          `json:"channel"`
+		Posts   []recentSession `json:"posts"`
+		More    bool            `json:"more"`
+	}](t, rec)
+	if gotOp != lib.ConsoleReadScheduled || gotAsk.Token != "Bearer tok" {
+		t.Fatalf("route got op %q ask %+v", gotOp, gotAsk)
+	}
+	if got.Channel != "scheduled" || !got.More || len(got.Posts) != 1 {
+		t.Fatalf("answer = %+v", got)
+	}
+	p := got.Posts[0]
+	if p.ID != "task-9" || p.Title != "daily-audit" || p.Kind != kindScheduled || p.Summary == nil || p.Summary.Latest != "All clear." ||
+		p.Report == nil || p.Report.Text != "All clear.\nNothing changed." || !p.Report.Truncated || p.LastActive == nil {
+		t.Fatalf("post = %+v report %+v summary %+v", p, p.Report, p.Summary)
+	}
+
+	if rec := serve(srv.routes(), doorGet("/api/channels/alerts/posts", "")); rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "history_needs_login") {
+		t.Fatalf("no login: %d %s", rec.Code, rec.Body.String())
+	}
+}

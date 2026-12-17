@@ -85,6 +85,8 @@ func (d *consoleDoor) read(ctx context.Context, op string, ask lib.ConsoleReadAs
 		}
 		return answer, errConsoleReadSilent
 	}
+	// Decoded leniently on purpose: a newer gateway may add answer fields
+	// (a paging cursor, #10223), which this console then ignores.
 	if err := json.Unmarshal(m.Data, &answer); err != nil {
 		return lib.ConsoleReadAnswer{}, fmt.Errorf("console read: malformed answer: %w", err)
 	}
