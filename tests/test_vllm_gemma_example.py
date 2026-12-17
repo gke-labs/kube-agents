@@ -104,6 +104,17 @@ class VllmGemmaExampleTest(unittest.TestCase):
             _MIN_EPHEMERAL_STORAGE_GIB,
         )
 
+    def test_two_x_a100_bf16_guidance_avoids_one_gpu_oom(self):
+        readme = _README.read_text()
+        self.assertNotRegex(
+            readme,
+            r"Vertex AI Model Garden[^\n]*nodeSelector",
+            "Vertex AI Model Garden deployments do not use this manifest's nodeSelector",
+        )
+        self.assertIn("a2-highgpu-2g", readme)
+        self.assertIn("--accelerator=type=nvidia-tesla-a100,count=2", readme)
+        self.assertIn("keep `--tensor-parallel-size=2` and `nvidia.com/gpu: \"2\"`", readme)
+
 
 if __name__ == "__main__":
     unittest.main()

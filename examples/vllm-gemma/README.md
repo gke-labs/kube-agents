@@ -2,7 +2,7 @@
 
 This example serves Gemma 4 26B-A4B through vLLM's OpenAI-compatible server (`vllm serve`, `/v1/chat/completions` with tool calls), on one GKE node with two NVIDIA L4 GPUs and a 128k-token context. kube-agents reaches it with the `openai_compatible` model provider. The installer does not deploy it: you apply it yourself.
 
-The model is `google/gemma-4-26B-A4B-it`, Google's official Gemma 4 26B-A4B instruction-tuned checkpoint (a mixture-of-experts model with 3.8B active parameters), served with `--quantization=fp8` so it targets two L4 GPUs at a 128k context. The weights are under the Apache 2.0 license and are not gated, so no Hugging Face token is required. (For Vertex AI Model Garden deployments or full-precision BF16 serving on 2x A100 40GB, drop `--quantization=fp8` and switch the `nodeSelector` to `nvidia-tesla-a100` as noted below.)
+The model is `google/gemma-4-26B-A4B-it`, Google's official Gemma 4 26B-A4B instruction-tuned checkpoint (a mixture-of-experts model with 3.8B active parameters), served with `--quantization=fp8` so it targets two L4 GPUs at a 128k context. The weights are under the Apache 2.0 license and are not gated, so no Hugging Face token is required. (For full-precision BF16 serving on 2x A100 40GB, see the `a2-highgpu-2g` notes under [Choose a size](#choose-a-size) below.)
 
 ## Prerequisites
 
@@ -92,7 +92,8 @@ Measured on 2026-10-16 and 2026-10-17 with vLLM 0.31.0 and `--gpu-memory-utiliza
 - The default, `google/gemma-4-26B-A4B-it` with `--quantization=fp8`, targets the 128k window on two L4 GPUs. On 2026-10-16/17, a pre-quantized FP8 checkpoint of 26B-A4B held `13.74 GiB` per GPU with a 395,955-token KV cache and completed an agent turn through the gateway in 84 seconds; online `--quantization=fp8` from Google's ~48.1 GiB BF16 checkpoint has not yet been separately measured on L4 hardware.
 - `google/gemma-4-31B-it-qat-w4a16-ct` scores higher for agent work on the model card (Tau2 for the instruction-tuned models: 76.9% for 31B, 69.0% for 12B, 68.2% for 26B-A4B). On 2x L4 its KV cache holds 78,275 tokens, so its window cannot reach a scheduled audit's request. Four L4 GPUs (`g2-standard-48`) would give it more room; that shape was not measured, because no zone had capacity for it at the time.
 - To change the model, change `MODEL_ID`, `--served-model-name`, the `ai.gke.io/model` label and the `model` in the [Check it](#check-it) request, drop `--quantization=fp8` for pre-quantized (`qat-w4a16-ct`) or BF16 checkpoints, keep `--max-model-len` below the KV cache size the server logs at startup, and set `MODEL_DEFAULT_NAME` to the new served name.
-- On one A100 40GB (`a2-highgpu-1g`), set `--tensor-parallel-size=1`, `nvidia.com/gpu: "1"`, a CPU request of at most 10 and the `nvidia-tesla-a100` accelerator label, and keep `--disk-size=200`.
+- For full-precision BF16 serving of `google/gemma-4-26B-A4B-it` (~48.1 GiB weights) on two A100 40GB GPUs (`a2-highgpu-2g` node pool with `--accelerator=type=nvidia-tesla-a100,count=2` and `--disk-size=200`), drop `--quantization=fp8`, switch the `nodeSelector` `cloud.google.com/gke-accelerator` value to `nvidia-tesla-a100`, and keep `--tensor-parallel-size=2` and `nvidia.com/gpu: "2"` (one 40 GB A100 cannot fit ~48.1 GiB BF16 weights).
+- On one A100 40GB (`a2-highgpu-1g`, for example the pre-quantized 19.78 GiB `google/gemma-4-31B-it-qat-w4a16-ct` row above), drop `--quantization=fp8`, set `--tensor-parallel-size=1`, `nvidia.com/gpu: "1"`, a CPU request of at most 10 and the `nvidia-tesla-a100` accelerator label, and keep `--disk-size=200`.
 - 31B in BF16 (about 62 GB of weights) does not fit 2x L4 or one A100 40GB. 31B in FP8 does not fit 2x L4 at a 32k context.
 - E2B and E4B are too small for agent work (Tau2 24.5% and 42.2%).
 
