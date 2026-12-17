@@ -1691,6 +1691,17 @@ VCS_RESOURCE_LABEL = "resource"
 VCS_FORGE_JOB_LAG_METRIC = "kubeagents_vcs_forge_job_lag_seconds"
 VCS_FORGE_PROPOSAL_LISTING_AGE_METRIC = "kubeagents_vcs_forge_proposal_listing_oldest_age_seconds"
 VCS_JOB_LABEL = "job"
+# The managed repositories that have no listing and would be counted at the
+# open proposals the broker last knew there, by reason
+# (`proposal_listing.NONE_REASONS`, a closed set), whatever the bound: past it
+# each answers unknown and is still in the series.
+VCS_FORGE_PROPOSAL_LISTING_NONE_METRIC = "kubeagents_vcs_forge_proposal_listing_counted_none"
+VCS_NONE_REASON_LABEL = "reason"
+# How many times `proposal-listing` answered a repository unknown, by reason
+# (`proposal_listing.UNKNOWN_REASONS`, a closed set): one for each repository
+# in each answer, so a request for the whole list adds one per unknown
+# repository. A refused request, the listing being off included, adds none.
+VCS_FORGE_PROPOSAL_LISTING_UNKNOWN_METRIC = "kubeagents_vcs_forge_proposal_listing_unknown_answers_total"
 DECISION_MEMORY_CHECKS_METRIC = "kubeagents_credential_proxy_decision_memory_checks_total"
 DECISION_MEMORY_VERDICT_LABEL = "verdict"
 DECISION_MEMORY_VERDICT_ALLOW = "allow"
@@ -1848,7 +1859,8 @@ LABEL_OTHER = "other"
 # The outcomes the version-control counter distinguishes, in the exec route's
 # words: success (the forge answered), error (the forge or git failed, or the
 # request could not be read), blocked (refused at the route: an unknown verb,
-# a repository this install does not manage), busy (no command slot for the
+# a repository this install does not manage, a `proposal-listing` on an
+# install that has the listing off), busy (no command slot for the
 # wait) and abandoned (the caller hung up before the answer).
 VCS_STATUSES = frozenset({TOOL_STATUS_SUCCESS, TOOL_STATUS_ERROR, TOOL_STATUS_BLOCKED, TOOL_STATUS_BUSY, TOOL_STATUS_ABANDONED})
 # `subcommand` when the argv names the tool and nothing after it.
@@ -18822,7 +18834,6 @@ VCS_READINGS_ON_VALUES = frozenset({"", "on", "true", "1", "yes"})
 VCS_READINGS_JOB = "proposal readings sweep"
 VCS_READINGS_DEFAULT_ON = True
 VCS_PROPOSAL_LISTING_JOB = "shared proposal listing"
-VCS_PROPOSAL_LISTING_DEFAULT_ON = False
 VCS_JOB_STATE_ON = "on"
 VCS_JOB_STATE_OFF = "off"
 
@@ -18881,27 +18892,50 @@ def start_readings_sweep(executor: CommandExecutor, broker) -> None:
     LOGGER.info("proposal readings sweep started")
 
 
-# "on" in the broker's environment (or "true", "1", "yes": the spellings
-# VCS_READINGS_ENV takes) to keep the shared proposal listing
-# (spec.deployment.env). It is off unless set: its refresh lists every managed
-# repository each interval, and no job reads the listing yet, so an install
-# would spend forge quota on it for nothing. Off, the broker starts no refresh,
-# makes no forge or identity call for the listing, and refuses
-# `proposal-listing` saying so. Unset or an "off" spelling leaves it off, and
-# so does anything else, with a warning.
+# Whether the broker keeps the shared proposal listing (spec.deployment.env).
+# "off" (or "false", "0", "no": the spellings VCS_READINGS_ENV takes) keeps
+# none and an "on" spelling keeps one. Unset, and for anything else with a
+# warning, it follows the incident count, the only thing that counts from the
+# listing (session_kv_server.py; the watcher's notice reports on that count):
+# on when the count runs, which takes the opt-in VCS_PROPOSAL_LISTING_OPT_IN_ENV
+# and a pull request limit in VCS_PROPOSAL_LISTING_LIMIT_ENV, and off
+# otherwise, so an install that counts nothing from it lists nothing. Off, the
+# broker starts no refresh, makes no forge or identity call for the listing,
+# and refuses `proposal-listing` saying so; an incident count then comes back
+# unknown.
 VCS_PROPOSAL_LISTING_ENV = "CREDENTIAL_PROXY_VCS_PROPOSAL_LISTING"
+# The incident count's two variables (INCIDENT_TRIAGE_OPEN_PR_ENV, whose on
+# value is INCIDENT_TRIAGE_OPEN_PR_ON, and INCIDENT_TRIAGE_MAX_OPEN_PR_ENV in
+# session_kv_server.py). They are set in spec.deployment.env, which the
+# operator also hands the broker, a literal value only, as it hands the
+# agent. The opt-in is on for "true" and nothing
+# else; a whole number above 0 is a limit, and unset, 0, negative or not a
+# number is none, as the session server reads them.
+VCS_PROPOSAL_LISTING_OPT_IN_ENV = "INCIDENT_TRIAGE_OPEN_PULL_REQUEST"
+VCS_PROPOSAL_LISTING_OPT_IN_ON = "true"
+VCS_PROPOSAL_LISTING_LIMIT_ENV = "INCIDENT_TRIAGE_MAX_OPEN_PULL_REQUESTS"
+
+
+def proposal_listing_default_on() -> bool:
+    """Whether the incident count, which counts from the listing, runs: the opt-in on and a limit above 0."""
+    if os.environ.get(VCS_PROPOSAL_LISTING_OPT_IN_ENV, "").strip().lower() != VCS_PROPOSAL_LISTING_OPT_IN_ON:
+        return False
+    try:
+        return int(os.environ.get(VCS_PROPOSAL_LISTING_LIMIT_ENV, "").strip() or 0) > 0
+    except ValueError:
+        return False
 
 
 def proposal_listing_enabled() -> bool:
-    """Whether VCS_PROPOSAL_LISTING_ENV turns the shared proposal listing on (off is the default)."""
-    return _job_switch_on(VCS_PROPOSAL_LISTING_ENV, VCS_PROPOSAL_LISTING_JOB, VCS_PROPOSAL_LISTING_DEFAULT_ON)
+    """Whether the broker keeps the shared proposal listing: VCS_PROPOSAL_LISTING_ENV, or the incident count when unset."""
+    return _job_switch_on(VCS_PROPOSAL_LISTING_ENV, VCS_PROPOSAL_LISTING_JOB, proposal_listing_default_on())
 
 
 def start_proposal_listing(executor: CommandExecutor, broker) -> None:
     """Start the refresh of the shared proposal listing beside the listeners.
 
-    In the roles that build the broker, when VCS_PROPOSAL_LISTING_ENV turns
-    it on. It reads what the readings sweep reads, through the same read
+    In the roles that build the broker, when `proposal_listing_enabled` says
+    so. It reads what the readings sweep reads, through the same read
     credential and the broker's forge-call budget: the managed list less
     `project_repos`, read again on each pass. The broker answers
     `proposal-listing` from it, and with it off refuses the verb by the
@@ -18909,7 +18943,7 @@ def start_proposal_listing(executor: CommandExecutor, broker) -> None:
     """
     if not proposal_listing_enabled():
         broker.proposal_listings_off = VCS_PROPOSAL_LISTING_ENV
-        LOGGER.info("proposal listing refresh off (set %s=%s to turn it on)", VCS_PROPOSAL_LISTING_ENV, VCS_JOB_STATE_ON)
+        LOGGER.info("proposal listing refresh off (%s)", VCS_PROPOSAL_LISTING_ENV)
         return
     listing = proposal_listing.ProposalListing(
         registry=broker.registry,
@@ -19980,6 +20014,24 @@ class ProxyMetrics:
         oldest = listing.oldest_age()
         if oldest is not None:
             lines.append(f"{VCS_FORGE_PROPOSAL_LISTING_AGE_METRIC} {oldest:.3f}")
+        lines += [
+            f"# HELP {VCS_FORGE_PROPOSAL_LISTING_NONE_METRIC} Managed repositories that have no listing and that the broker would count at the open proposals it last knew there, by reason: the forge refused the repository as missing or not readable (not_found), or its refreshes keep failing and it was never listed or was last listed more than a day ago (failed_refreshes). Past the broker's bound each is unknown instead and is still counted here.",
+            f"# TYPE {VCS_FORGE_PROPOSAL_LISTING_NONE_METRIC} gauge",
+        ]
+        counted = listing.counted_none()
+        for reason in proposal_listing.NONE_REASONS:
+            lines.append(
+                f'{VCS_FORGE_PROPOSAL_LISTING_NONE_METRIC}{{{VCS_NONE_REASON_LABEL}="{reason}"}} {counted.get(reason, 0)}'
+            )
+        lines += [
+            f"# HELP {VCS_FORGE_PROPOSAL_LISTING_UNKNOWN_METRIC} Times proposal-listing answered a managed repository unknown, by reason: one for each repository in each answer, so a request for the whole list adds one per unknown repository. An incident whose count reads such an answer is posted with its count unknown. A refused request adds none.",
+            f"# TYPE {VCS_FORGE_PROPOSAL_LISTING_UNKNOWN_METRIC} counter",
+        ]
+        unknown = listing.unknown_answers()
+        for reason in proposal_listing.UNKNOWN_REASONS:
+            lines.append(
+                f'{VCS_FORGE_PROPOSAL_LISTING_UNKNOWN_METRIC}{{{VCS_NONE_REASON_LABEL}="{reason}"}} {unknown.get(reason, 0)}'
+            )
         return lines
 
     def render(self) -> str:
@@ -25563,6 +25615,9 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             return TOOL_STATUS_BLOCKED
         except providers.WorkspaceError as exc:
             self._json(HTTPStatus(exc.status), _redacted_fields(exc))
+            if vcs_broker.VcsBroker.proposal_listing_is_off(exc):
+                # The install's own setting, not a failure of the broker's.
+                return TOOL_STATUS_BLOCKED
             return TOOL_STATUS_ERROR
         except subprocess.CalledProcessError as exc:
             # git's stderr can carry the remote URL with a credential in it, so

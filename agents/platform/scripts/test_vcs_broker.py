@@ -3405,6 +3405,9 @@ class CollaborationTest(unittest.TestCase):
             broker.proposal_listing({})
         self.assertEqual(503, caught.exception.status)
         self.assertEqual("PROPOSAL_LISTING_UNAVAILABLE", caught.exception.fields["code"])
+        # Not the install's choice: no detail, so no reader takes it for "off".
+        self.assertNotIn("detail", caught.exception.fields)
+        self.assertFalse(vcs_broker.VcsBroker.proposal_listing_is_off(caught.exception))
 
     def test_proposal_listing_turned_off_says_so_and_notes_no_opened_proposal(self):
         broker, recorder = self.broker()
@@ -3414,7 +3417,12 @@ class CollaborationTest(unittest.TestCase):
         self.assertEqual(503, caught.exception.status)
         self.assertEqual("PROPOSAL_LISTING_UNAVAILABLE", caught.exception.fields["code"])
         self.assertEqual(
-            "the listing of open proposals is off on this install (set CREDENTIAL_PROXY_VCS_PROPOSAL_LISTING=on to turn it on), "
+            "the listing is off (CREDENTIAL_PROXY_VCS_PROPOSAL_LISTING)", caught.exception.fields["detail"]
+        )
+        self.assertTrue(vcs_broker.VcsBroker.proposal_listing_is_off(caught.exception))
+        self.assertEqual(
+            "the listing of open proposals is off on this install "
+            "(CREDENTIAL_PROXY_VCS_PROPOSAL_LISTING is off, or unset on an install that does not limit its automatic incident pull requests), "
             "so no open proposals are listed and nothing is refreshed",
             str(caught.exception),
         )
