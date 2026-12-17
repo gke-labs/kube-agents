@@ -57,6 +57,7 @@ ARG HERMES_AGENT_TAG
 ARG HERMES_AGENT_IMAGE=nousresearch/hermes-agent
 ARG ENVOY_VERSION=v1.39.6@sha256:1fde8efee875e4e4f6a39a90fe49d9338e1caacce5762034ef9fb4bbb9ad6aed
 ARG ENVOY_IMAGE=envoyproxy/envoy
+ARG GH_VERSION=2.106.1
 ARG GOLANG_IMAGE=golang
 ARG GOLANG_VERSION=1.27.5-alpine@sha256:116c17d8c68fa18fe4d06e6701246279c4640780f2b45d91282fa33b3bc8e3b1
 # The credential-proxy image's base: the Python the inventory already pins for
@@ -112,10 +113,11 @@ FROM --platform=$BUILDPLATFORM ${GOLANG_IMAGE}:${GOLANG_VERSION} AS watcher-buil
 ENV GOTOOLCHAIN=local
 ARG TARGETOS
 ARG TARGETARCH
-# go-licenses at the version hack/licenses/go.mod pins, ahead of the sources
-# so its layer caches.
+# go-licenses and identify_license at the versions hack/licenses/go.mod pins,
+# ahead of the sources so the layer caches.
 COPY hack/licenses/go.mod hack/licenses/go.sum /licenses/
-RUN go -C /licenses build -o /usr/local/bin/go-licenses github.com/google/go-licenses/v2
+RUN go -C /licenses build -o /usr/local/bin/go-licenses github.com/google/go-licenses/v2 && \
+    go -C /licenses build -o /usr/local/bin/identify_license github.com/google/licenseclassifier/v2/tools/identify_license
 WORKDIR /workspace
 COPY k8s-operator/ /workspace/k8s-operator/
 WORKDIR /workspace/k8s-operator
@@ -169,6 +171,41 @@ RUN GOARCH=${TARGETARCH:-amd64} GO_LICENSES_BIN=/usr/local/bin/go-licenses LICEN
     /licenses/notices.sh save . /workspace/licenses ./cmd/a2a ./cmd/curator && \
     GOARCH=${TARGETARCH:-amd64} GO_LICENSES_BIN=/usr/local/bin/go-licenses LICENSE_FILE=/licenses/LICENSE \
     /licenses/notices.sh save . /workspace/licenses-a2a ./cmd/a2a
+
+# Transitive Go module license notices and reciprocal (MPL-2.0) module source
+# archives for the gh CLI binary shipped in credential-proxy. gh itself is
+# installed from upstream's .deb in proxy-tools; this stage resolves
+# github.com/cli/cli/v2 at the same GH_VERSION, checks its module zip and
+# go.mod against GH_MODULE_SUM with GOSUMDB=off, verifies every transitive
+# dependency against gh's checked go.sum, and runs hack/licenses/go_tool_notices.sh
+# over ./cmd/gh for the target platform.
+FROM --platform=$BUILDPLATFORM ${GOLANG_IMAGE}:${GOLANG_VERSION} AS gh-notices
+ENV GOTOOLCHAIN=local
+ENV GOSUMDB=off
+ARG TARGETOS
+ARG TARGETARCH
+ARG GH_VERSION
+ARG GH_MODULE_SUM=h1:DNKcQos5qj6y9pe9RcRvevnlBZEm0kThOoThZ2TW1S8=
+COPY --from=watcher-builder /usr/local/bin/go-licenses /usr/local/bin/identify_license /usr/local/bin/
+RUN --mount=type=bind,source=hack/licenses,target=/mnt \
+    set -eu; \
+    GH_MODULE=github.com/cli/cli/v2; \
+    export CGO_ENABLED=0 GOOS="${TARGETOS:-linux}" GOARCH="${TARGETARCH:-amd64}"; \
+    MODULE_SUM="$(go mod download -json "${GH_MODULE}@v${GH_VERSION}" | tee /dev/stderr | sed -n 's/^[[:space:]]*"Sum": "\([^"]*\)".*$/\1/p')"; \
+    if [ -z "${MODULE_SUM}" ] || [ "${MODULE_SUM}" != "${GH_MODULE_SUM}" ]; then \
+      echo "the module ${GH_MODULE}@v${GH_VERSION} has sum '${MODULE_SUM}', not GH_MODULE_SUM (${GH_MODULE_SUM})" >&2; \
+      exit 1; \
+    fi; \
+    MODULE_CACHE="$(go env GOMODCACHE)"; \
+    if ! cmp -s "${MODULE_CACHE}/cache/download/${GH_MODULE}/@v/v${GH_VERSION}.mod" "${MODULE_CACHE}/${GH_MODULE}@v${GH_VERSION}/go.mod"; then \
+      echo "the proxy go.mod for ${GH_MODULE}@v${GH_VERSION} does not match the checked module zip" >&2; \
+      exit 1; \
+    fi; \
+    (cd "${MODULE_CACHE}/${GH_MODULE}@v${GH_VERSION}" && GOFLAGS=-mod=readonly go list -deps ./cmd/gh >/dev/null); \
+    GO_LICENSES_BIN=/usr/local/bin/go-licenses \
+      IDENTIFY_LICENSE_BIN=/usr/local/bin/identify_license \
+      /mnt/go_tool_notices.sh save "${MODULE_CACHE}/${GH_MODULE}@v${GH_VERSION}" /out/licenses /out/src gh "${GH_MODULE}" ./cmd/gh; \
+    test -s /out/licenses/README && test -s /out/licenses/third_party/go/LICENSE && test -s /out/src/README
 
 # The Hermes image as published. Nothing ships FROM it: agent-base copies its
 # files instead, because the copy leaves things out: three packages for their
@@ -815,6 +852,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # with it, so the settings are the ones the install resolved. No step proves that the resolver then applied
 # the filter to each package: that needs a package newer than the filter,
 # which no build can count on.
+#
+# primp (brought by ddgs) ships no license file in its wheel metadata, so
+# hack/licenses/python-notice-exceptions.txt holds an exact version for it;
+# pinning primp here keeps both moving together instead of failing on the next
+# primp release that ages past the filter.
 RUN --mount=type=bind,source=deploy/docker/python-security-overrides.txt,target=/tmp/python-security-overrides.txt \
     --mount=type=bind,source=deploy/docker/python-excluded-packages.txt,target=/tmp/python-excluded-packages.txt \
     --mount=type=bind,source=deploy/docker/patches/apply_python_overrides.py,target=/tmp/apply_python_overrides.py \
@@ -834,6 +876,7 @@ RUN --mount=type=bind,source=deploy/docker/python-security-overrides.txt,target=
     opentelemetry-api \
     opentelemetry-sdk \
     opentelemetry-exporter-otlp-proto-http \
+    primp==2.0.2 \
     pysocks && \
     test -s /mnt/pyproject.toml && test ! -e /opt/hermes/pyproject.toml && \
     uv_settings="$(/usr/local/bin/uv pip install --show-settings --no-cache --python /opt/hermes/.venv/bin/python --directory /mnt --override /tmp/python-security-overrides.txt --excludes /tmp/python-excluded-packages.txt $(/opt/hermes/.venv/bin/python3 -B /tmp/apply_python_overrides.py unfiltered /tmp/python-security-overrides.txt) ddgs)" && \
@@ -2984,12 +3027,18 @@ COPY --from=a2a-builder /workspace/licenses/ /usr/share/licenses/kube-agents/a2a
 # into the venv; `platform` installs nothing, which
 # tests/test_image_python_notices.py holds.
 #
-# uv's two license files are the files at the release tag of its repository,
-# each checked against a digest here. The tag is the version of the uv that
-# ships, read from the binary: UV_VERSION in hermes-cleaned is a floor, and a
-# Hermes with a newer uv keeps its own. A release that changes either text
-# fails the check until the digest moves. uv publishes no license files for
-# the Rust crates it links.
+# uv's two license files and Cargo.lock are fetched at the release tag of its
+# repository, each checked against a digest here. The tag is the version of the
+# uv that ships, read from the binary: UV_VERSION in hermes-cleaned is a floor,
+# and a Hermes with a newer uv keeps its own. A release that changes either text
+# or Cargo.lock fails the check until the digest moves. hack/licenses/cargo_notices.py
+# resolves every external crates.io dependency reachable from `uv` against its
+# Cargo.lock SHA-256 checksum, writes crate license notices under
+# /usr/share/licenses/uv/third_party/, and bundles the verified .crate source
+# archives of MPL-2.0 crates under /usr/share/src/uv/. Third-party licenses
+# embedded in reachable `uv` workspace crates are fetched and verified from
+# hack/licenses/uv-workspace-licenses.txt into /usr/share/licenses/uv/workspace/.
+# Temporary files are removed in the same RUN so no lockfile ships in any layer.
 #
 # Three more are where their projects put them, and the checks hold them
 # there: Hermes' own license, mcp-remote's, and the hermes-otel plugin's.
@@ -3001,16 +3050,25 @@ COPY --from=a2a-builder /workspace/licenses/ /usr/share/licenses/kube-agents/a2a
 # one.
 ARG UV_LICENSE_APACHE_SHA256=c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4
 ARG UV_LICENSE_MIT_SHA256=1cc45f0d9906624c92d834f7890c75f1f6fc6e5216743a8a26cb089dd0ca72b3
+ARG UV_CARGO_LOCK_SHA256=584b9d6ded530b10fc11d48fe2fe12de5c97b170feec08044a6614dcd91e4713
 RUN --mount=type=bind,source=hack/licenses,target=/mnt \
     /opt/hermes/.venv/bin/python3 -B /mnt/python_notices.py save /usr/share/licenses/python-packages --exceptions /mnt/python-notice-exceptions.txt --strict && \
     uv_version="$(/usr/local/bin/uv --version | cut -d' ' -f2)" && \
-    mkdir -p /usr/share/licenses/uv && \
+    install -d -m 0755 /usr/share/licenses/uv /usr/share/src /usr/share/src/uv && \
     curl -fsSL --retry 8 --retry-all-errors -o /usr/share/licenses/uv/LICENSE-APACHE "https://raw.githubusercontent.com/astral-sh/uv/${uv_version}/LICENSE-APACHE" && \
     echo "${UV_LICENSE_APACHE_SHA256}  /usr/share/licenses/uv/LICENSE-APACHE" | sha256sum -c - && \
     curl -fsSL --retry 8 --retry-all-errors -o /usr/share/licenses/uv/LICENSE-MIT "https://raw.githubusercontent.com/astral-sh/uv/${uv_version}/LICENSE-MIT" && \
     echo "${UV_LICENSE_MIT_SHA256}  /usr/share/licenses/uv/LICENSE-MIT" | sha256sum -c - && \
+    curl -fsSL --retry 8 --retry-all-errors -o /tmp/uv-Cargo.lock "https://raw.githubusercontent.com/astral-sh/uv/${uv_version}/Cargo.lock" && \
+    echo "${UV_CARGO_LOCK_SHA256}  /tmp/uv-Cargo.lock" | sha256sum -c - && \
+    /opt/hermes/.venv/bin/python3 -B /mnt/cargo_notices.py save /tmp/uv-Cargo.lock /usr/share/licenses/uv --root-package uv --exceptions /mnt/cargo-notice-exceptions.txt --strict --reciprocal-src-dir /usr/share/src/uv --workspace-licenses /mnt/uv-workspace-licenses.txt --workspace-base-url "https://raw.githubusercontent.com/astral-sh/uv/${uv_version}" && \
+    rm -f /tmp/uv-Cargo.lock && \
     chmod -R u=rwX,go=rX /usr/share/licenses/uv && \
+    chmod 0755 /usr/share/licenses /usr/share/src /usr/share/src/uv && \
     test -s /usr/share/licenses/uv/LICENSE-APACHE && test -s /usr/share/licenses/uv/LICENSE-MIT && \
+    test -d /usr/share/licenses/uv/third_party && test -s /usr/share/licenses/uv/README && \
+    test -s /usr/share/src/uv/README && test ! -e /tmp/uv-Cargo.lock && \
+    su -s /bin/sh hermes -c 'test -r /usr/share/licenses/uv/README && test -r /usr/share/licenses/uv/workspace/uv-netrc/LICENSE && test -r /usr/share/src/uv/README' && \
     test -s /usr/share/licenses/node/LICENSE && \
     test -s /usr/share/licenses/npm-packages/README && test -s /usr/share/licenses/python-packages/README && \
     test -s /opt/hermes/LICENSE && test -s /opt/mcp-remote/LICENSE && test -s /opt/defaults/plugins/hermes_otel/LICENSE
@@ -3662,9 +3720,10 @@ ENV KUBE_AGENTS_VERSION=${KUBE_AGENTS_VERSION}
 #     in the image uses it (start-services names /usr/local/bin/python3). The
 #     end-to-end tests, scripts/exec_tunnel.py and the bench tools `kubectl
 #     exec` that path in a running container, on installs of either lineage.
-#   - curl and procps: feedback_summary.py reads the broker's /metrics with
-#     curl through `kubectl exec`, and start-services signals its supervisors'
-#     children with pkill.
+#   - procps: start-services signals its supervisors' children with pkill.
+#     curl is not kept: the build downloads with it, and the last RUN of
+#     this stage removes it. feedback_summary.py reads the broker's /metrics
+#     with python3 through `kubectl exec`.
 #   - /usr/local/bin/a2a, the A2A bus CLI. The image carried it by inheritance,
 #     and start-services is where a broker-side process that runs it starts.
 # What it drops: the agent entrypoint, the curator binary, the Hermes ENV and
@@ -3684,9 +3743,11 @@ FROM ${PYTHON_IMAGE}:${PYTHON_VERSION} AS proxy-tools
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1
 
-# The credential-aware CLIs, each at a stated version. Nothing bumps these
-# three pins: Dependabot maintains the Python lock below and has no view of an
-# ARG, so gcloud, kubectl and gh move only when someone edits this block.
+# The credential-aware CLIs, each at a stated version. Dependabot maintains the
+# Python lock below and has no view of an ARG: gcloud and kubectl stay a bump by
+# hand in this block, while gh's pins (global GH_VERSION, GH_MODULE_SUM in
+# gh-notices, and the .deb/license digests below) are reported weekly by
+# scripts/tool_pin_report.py.
 #
 # gcloud and its GKE auth plugin come from Google's apt repository at one
 # version; apt verifies them against the repository key, which is fetched as
@@ -3723,7 +3784,7 @@ ARG GCLOUD_VERSION=595.0.0
 ARG KUBECTL_VERSION=1.36.8
 ARG KUBECTL_SHA256_AMD64=ce77dd448bc306a1dee7b5913fa805b2dd1d6039340b8032b17be1b1c0c79f4d
 ARG KUBECTL_SHA256_ARM64=3ad73beb978d0457a1f5368c79dd8bbc0b2205bce24ed74c7a14c305bb7b7beb
-ARG GH_VERSION=2.106.1
+ARG GH_VERSION
 ARG GH_SHA256_AMD64=a59bff59fb9652db1047e4574d0cdfb8be907fbc46921edea60555b3a43abcf8
 ARG GH_SHA256_ARM64=082b4873a77da76115128a6e5ee1682bfdf18514068ab9023fd45cd1452e839a
 # The license files of the software here that no Debian package brings, under
@@ -3731,16 +3792,17 @@ ARG GH_SHA256_ARM64=082b4873a77da76115128a6e5ee1682bfdf18514068ab9023fd45cd1452e
 # kubernetes.tar.gz, the small archive of the same release on dl.k8s.io, as in
 # the shell sandbox (tests/test_image_tool_notices.py holds the images' digests
 # equal). gh's .deb has no copyright file and the envoy image has no license
-# file, so each is the file at the release's tag in the project's repository:
-# gh's LICENSE, and Envoy's LICENSE and NOTICE. Each download is checked
-# against a digest here; none differs by architecture. KUBERNETES_TAR_SHA256
-# moves with every kubectl version. The digests of gh and Envoy move only when
-# a release changes the text, and a bump that does so fails the build until
-# the digest moves. Neither project publishes the license files of what its binary
-# links (gh's Go modules, Envoy's C++ libraries), so the image has the
-# project's own only. google-cloud-cli is a Debian package with its own
-# copyright file, and carries the license files of what it bundles inside
-# /usr/lib/google-cloud-sdk.
+# file, so each project's own files come from its release tag checked against a
+# digest here (gh's LICENSE, Envoy's LICENSE and NOTICE). Transitive notices for
+# gh's Go modules (and the verified MPL-2.0 source zip for hashicorp/go-version)
+# are built in gh-notices; transitive notices for Envoy's compiled-in C++,
+# API proto, and Rust standard library dependencies are generated by
+# hack/licenses/envoy_notices.py, committed under hack/licenses/envoy/, and
+# verified against ENVOY_VERSION and /usr/local/bin/envoy below. Rust crates
+# for Envoy's builtin dynamic-module extensions are fetched from Envoy's pinned
+# Cargo.lock into /usr/share/licenses/envoy/rust/ via cargo_notices.py.
+# google-cloud-cli is a Debian package with its own copyright file, and carries
+# the license files of what it bundles inside /usr/lib/google-cloud-sdk.
 # ENVOY_VERSION pins the image by tag and digest (v1.2.3@sha256:...); the tag
 # half is the release the two files are read from.
 ARG ENVOY_VERSION
@@ -3748,6 +3810,7 @@ ARG KUBERNETES_TAR_SHA256=bb8a1a397e444de470f559a0e4089bd73f0357ae2bf89331d34878
 ARG GH_LICENSE_SHA256=6da4adc42392c8485e40b4251c7e332fc3352df1947c9ffade71dd60b14a7a4f
 ARG ENVOY_LICENSE_SHA256=cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30
 ARG ENVOY_NOTICE_SHA256=329d90738f1ee3633da8e7439ea6f9624ec6274a9cbd72437aafa0e8df9de32e
+ARG ENVOY_CARGO_LOCK_SHA256=5d56bce0f6c04ebf961e2b23405b61920b778a1e1ac5413be2c733e5fb75aac1
 # `apt-get upgrade` because `install` leaves a package the python base already
 # holds at the base's version, even when Debian has published a security
 # update for it (openssl, for one). It runs on the same `apt-get update` as the
@@ -3803,7 +3866,7 @@ RUN : "Debian packages as the archive has them, layer rebuilt when DEBIAN_SNAPSH
     dpkg -i /tmp/gh.deb && \
     rm -f /tmp/gh.deb && \
     gh api --help | grep -q -- --allow-escape-sequences && \
-    install -d -m 0755 /usr/share/licenses/kubectl /usr/share/licenses/gh /usr/share/licenses/envoy && \
+    install -d -m 0755 /usr/share/licenses/kubectl /usr/share/licenses/gh /usr/share/licenses/envoy /usr/share/src /usr/share/src/gh && \
     curl -fsSL --retry 8 --retry-all-errors -o /tmp/kubernetes.tar.gz "https://dl.k8s.io/v${KUBECTL_VERSION}/kubernetes.tar.gz" && \
     echo "${KUBERNETES_TAR_SHA256}  /tmp/kubernetes.tar.gz" | sha256sum -c - && \
     tar -xzf /tmp/kubernetes.tar.gz --no-same-owner --strip-components=2 -C /usr/share/licenses/kubectl kubernetes/LICENSES && \
@@ -3926,6 +3989,46 @@ COPY --from=watcher-builder /workspace/licenses/ /usr/share/licenses/kube-agents
 # one here: its README names the one binary this image has.
 COPY --from=a2a-builder --chmod=0755 /workspace/bin/a2a /usr/local/bin/a2a
 COPY --from=a2a-builder /workspace/licenses-a2a/ /usr/share/licenses/kube-agents/a2a/
+COPY --from=gh-notices /out/licenses/ /usr/share/licenses/gh/
+COPY --from=gh-notices /out/src/ /usr/share/src/gh/
+COPY hack/licenses/envoy/third_party/ /usr/share/licenses/envoy/third_party/
+COPY hack/licenses/envoy/README /usr/share/licenses/envoy/README
+RUN --mount=type=bind,source=hack/licenses,target=/mnt \
+    curl -fsSL --retry 8 --retry-all-errors -o /tmp/envoy-Cargo.lock "https://raw.githubusercontent.com/envoyproxy/envoy/${ENVOY_VERSION%%@*}/Cargo.lock" && \
+    echo "${ENVOY_CARGO_LOCK_SHA256}  /tmp/envoy-Cargo.lock" | sha256sum -c - && \
+    python3 -B /mnt/cargo_notices.py save /tmp/envoy-Cargo.lock /usr/share/licenses/envoy/rust --root-package envoy-dynamic-modules-builtin-extensions --exceptions /mnt/envoy-cargo-notice-exceptions.txt --strict --reciprocal-src-dir /usr/share/src/envoy && \
+    rm -f /tmp/envoy-Cargo.lock && \
+    python3 -B /mnt/envoy_notices.py check --envoy-version "${ENVOY_VERSION}" --dir /mnt/envoy --binary /usr/local/bin/envoy --rust-notices-dir /usr/share/licenses/envoy/rust && \
+    chmod 0755 /usr/share/licenses /usr/share/src /usr/share/src/gh /usr/share/src/envoy && \
+    chmod -R u=rwX,go=rX /usr/share/licenses/gh /usr/share/licenses/envoy /usr/share/src/gh /usr/share/src/envoy && \
+    test ! -e /tmp/envoy-Cargo.lock && \
+    su -s /bin/sh hermes -c 'test -r /usr/share/licenses/gh/LICENSE && test -r /usr/share/licenses/gh/README && test -r /usr/share/licenses/gh/third_party/go/LICENSE && test -r /usr/share/src/gh/README && test -r /usr/share/licenses/envoy/LICENSE && test -r /usr/share/licenses/envoy/NOTICE && test -r /usr/share/licenses/envoy/README && test -r /usr/share/licenses/envoy/third_party/boringssl/LICENSE && test -r /usr/share/licenses/envoy/third_party/liburing/LICENSE && test -r /usr/share/licenses/envoy/third_party/tclap/COPYING && test -r /usr/share/licenses/envoy/third_party/rust_stdlib/COPYRIGHT && test -r /usr/share/licenses/envoy/rust/README && test -r /usr/share/src/envoy/README' && \
+    python3 -c 'import glob, zipfile; bad = [z for z in sorted(glob.glob("/usr/share/src/gh/*.zip")) if zipfile.ZipFile(z).testzip() is not None]; assert not bad, bad'
+# curl goes after the last download above. Nothing in the image runs it:
+# start-services waits on /dev/tcp, and feedback_summary.py reads the broker's
+# /metrics with python3. libcurl4t64 is the library that only curl uses; git
+# has its own (libcurl3t64-gnutls). apt removes each package that depends on
+# one it removes, without a question, so the simulation first fails the build
+# if the removal would take a third package. The checks after the removal
+# fail the build if git or its HTTPS transport lost a library with it. The
+# files stay in the layers above; the image's filesystem and its package list
+# do not have them, which is what a scanner and a process in the container
+# read. The last RUN of the credential-proxy stage looks again, on the
+# filesystem that ships.
+RUN removed="$(apt-get -s purge curl libcurl4t64 | sed -n 's/^Purg \([^ ]*\).*/\1/p' | sort | tr '\n' ' ')" && \
+    if [ "${removed}" != "curl libcurl4t64 " ]; then \
+        echo "the removal of curl would remove: ${removed}" >&2; exit 1; \
+    fi && \
+    apt-get purge -y curl libcurl4t64 && \
+    if command -v curl >/dev/null 2>&1 || dpkg-query -W -f='${Status}\n' curl libcurl4t64 2>/dev/null | grep -q 'ok installed'; then \
+        echo "curl is still in the credential-proxy image" >&2; exit 1; \
+    fi && \
+    git --version >/dev/null && \
+    test -x /usr/lib/git-core/git-remote-https && \
+    libraries="$(ldd /usr/lib/git-core/git-remote-https)" && \
+    if printf '%s\n' "${libraries}" | grep 'not found' >&2; then \
+        echo "the HTTPS transport of git lost a library with curl" >&2; exit 1; \
+    fi
 COPY --chmod=0644 deploy/shared/envoy-credential-proxy.yaml /etc/envoy/envoy-credential-proxy.yaml
 COPY --chmod=0755 deploy/shared/start-services.sh /usr/local/bin/start-services
 # The kubectl cost gate's classifier and table: the shell sandbox's own
@@ -3998,7 +4101,10 @@ RUN leftover="$(find / -xdev \( -name uv.lock -o -name package-lock.json -o -nam
     { test -z "${leftover}" || { echo "a test of this repository is in the image: ${leftover}" >&2; exit 1; }; } && \
     leftover="$(find /usr/lib/google-cloud-sdk/platform/gsutil \( -type d \( -name tests -o -name test -o -name testdata -o -name tests_async -o -name system_tests \) -o -type f \( -name 'test_*.py' -o -name '*_test.py' -o -name conftest.py -o -name 'requirements*.txt' \) \) -print | head -n 5)" && \
     { test -z "${leftover}" || { echo "a test or requirements file of gsutil is in the image: ${leftover}" >&2; exit 1; }; } && \
-    test ! -e /usr/lib/google-cloud-sdk/platform/gsutil/gslib/commands/test.py
+    test ! -e /usr/lib/google-cloud-sdk/platform/gsutil/gslib/commands/test.py && \
+    if command -v curl >/dev/null 2>&1 || dpkg-query -W -f='${db:Status-Abbrev}${Package}\n' | grep -E '^ii +(curl|libcurl4.*)$' >&2; then \
+        echo "curl is in the credential-proxy image: proxy-tools removes it, and nothing in the container runs it" >&2; exit 1; \
+    fi
 
 USER 10000:10000
 

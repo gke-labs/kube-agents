@@ -233,7 +233,7 @@ ROSTER_PARSE_KEY = "<hack/eval rosters>"
 # A FIXTURE_NOT_READY reason must name the issue that plants the fixture.
 ISSUE_REFERENCE = re.compile(r"#\d+")
 DOMAINS_FILE = REPO_ROOT / "docs" / "designs" / "domains.yaml"
-FIXTURES_FILE = REPO_ROOT / "docs" / "designs" / "fleet-fixtures.yaml"
+FIXTURES_FILE = REPO_ROOT / "bench" / "fleet-fixtures.yaml"
 # The role vocabulary, owned by the catalogue that sits beside the Terraform
 # and is resolved at run time by hack/fleet-kubeconfigs.sh. FIXTURES_FILE adds
 # the day-N gates and the project-scoped fixtures on top of it; it does not get
@@ -2125,7 +2125,7 @@ def _catalog_roles() -> dict[str, Any]:
 
 
 def _overlay_fixtures() -> list[dict[str, Any]]:
-    """Entries in docs/designs/fleet-fixtures.yaml."""
+    """Entries in bench/fleet-fixtures.yaml."""
     data = _load_yaml(FIXTURES_FILE) or {}
     return [f for f in (data.get("fixtures") or []) if isinstance(f, dict)]
 
@@ -2147,7 +2147,7 @@ def known_fixture_roles() -> set[str]:
 
 
 def fixture_catalog_disagreements() -> list[str]:
-    """Ways docs/designs/fleet-fixtures.yaml can drift from the catalogue.
+    """Ways bench/fleet-fixtures.yaml can drift from the catalogue.
 
     Both files describe the same planted defects, so the failure to design
     against is the two of them calling one fixture by two names -- which is
@@ -2849,7 +2849,7 @@ def validate_case(
                     problems.append(
                         f"names fixture role {role!r}, which neither "
                         "bench/tf/fleet/fixtures.json nor "
-                        "docs/designs/fleet-fixtures.yaml defines"
+                        "bench/fleet-fixtures.yaml defines"
                     )
 
     # The verification spec.

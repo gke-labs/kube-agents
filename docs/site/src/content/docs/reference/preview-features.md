@@ -29,10 +29,11 @@ A passing mention on another page that calls a feature preview links that word t
 
 ## Preview today
 
-| Feature                                  | Turned on by                                                                             | Page                                                                                         |
-| ---------------------------------------- | ---------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
-| Per-tier identity                        | `platformAgent.security.tierIdentity: Enabled`                                           | [Per-tier identity](/kube-agents/operator/platformagent-crd/#per-tier-identity-preview)      |
-| Microsoft Teams without a public address | `platformAgent.integration.teams.inbound.delivery: socket`, with `inbound.enabled: true` | [Without a public address](/kube-agents/install/teams-app/#without-a-public-address-preview) |
+| Feature                                            | Turned on by                                                                             | Page                                                                                         |
+| -------------------------------------------------- | ---------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
+| Per-tier identity                                  | `platformAgent.security.tierIdentity: Enabled`                                           | [Per-tier identity](/kube-agents/operator/platformagent-crd/#per-tier-identity-preview)      |
+| Microsoft Teams without a public address           | `platformAgent.integration.teams.inbound.delivery: socket`, with `inbound.enabled: true` | [Without a public address](/kube-agents/install/teams-app/#without-a-public-address-preview) |
+| Earned Autonomy (the Autonomy dial and auto-merge) | `KUBEAGENTS_AUTOMERGE` set to `practice` or `on`, or `KUBEAGENTS_DIAL=on`                | [Autonomy pilot runbook](/kube-agents/deploy/autonomy-pilot/)                                |
 
 ## Preview and experimental
 

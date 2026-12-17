@@ -1863,7 +1863,11 @@ func (a *InjectAdapter) handleInject(w http.ResponseWriter, r *http.Request) {
 		Click:        req.Clicked != "",
 		Clicked:      req.Clicked,
 		// The durable dedupe's key, over the caller's own id only: a minted
-		// id can't repeat (injectSubmissionKey).
+		// id can't repeat (injectSubmissionKey). The key does not hold
+		// Clicked: a caller that reuses one id for a click on another plant,
+		// with the same option reply, is answered with the task that the
+		// first click started, as the in-memory dedupe answers it
+		// (answerDuplicate).
 		SubmissionKey: injectSubmissionKey(key, req.MessageID, req.Intent, req.Profile, req.Text),
 		// Stamped rather than inferred: this door can be armed beside a real
 		// backend, and the authority block has to name the door the message

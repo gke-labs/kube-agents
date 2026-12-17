@@ -37,6 +37,7 @@ from ..base import (
     ProposalStateUnread,
     QUOTA_RESOURCE_CORE,
     QuotaReading,
+    RepositoryNameDiffers,
     WorkspaceError,
     batch_answer,
     empty_repository,
@@ -59,6 +60,7 @@ from ..credentials import (
     MintedWriteCredential,
     NoCredential,
 )
+from ..errors import UNRECOGNISED
 from ..validate import (
     MAX_CONVERSATION_SIZE,
     MAX_PAGE_SIZE,
@@ -90,6 +92,10 @@ DIFF_MEDIA_TYPE = "application/vnd.github.v3.diff"
 # GitHub mixes in. Enough for a label a few hundred proposals share; bounded
 # so a repository that is nearly all proposals cannot make one call unbounded.
 MAX_ISSUE_PAGES = 10
+
+# The `issue-list` field that asks for one `/issues` request and no more:
+# `truncated` then says whether that page came back full, pull requests counted.
+ONE_PAGE_FIELD = "onePage"
 
 # GitHub's commit-status states as the broker's: `error` is not green.
 STATUS_STATES = {
@@ -177,6 +183,15 @@ HTTP_FORBIDDEN = 403
 HTTP_NOT_FOUND = 404
 MAX_RULESET_LOOKUPS = 10
 
+# The list of the proposals of a branch, on the transport that follows a
+# redirect of the forge: before the list, the adapter reads the repository and
+# compares the name that the forge answers for with the name that the install
+# has. The other transport refuses each redirect itself.
+TRANSPORT_THAT_FOLLOWS_A_REDIRECT = "cli"
+# The field of the answer of `GET repos/{repo}` with the name of the
+# repository that the forge answers for. When the two names differ, the
+# refusal is `RepositoryNameDiffers`.
+REPOSITORY_NAME_FIELD = "full_name"
 # The reads of the proposal rule of an unattended write (`branch_proposals`,
 # `proposal_armed_states`).
 #
@@ -659,12 +674,18 @@ class GitHubForge(Forge):
             # name is also accepted here and matches the same branch on every
             # fork, which would let a fork's proposal answer for ours; a
             # published branch always lives on the repository itself.
+            branch = validate_branch(source, "source")
             owner = repo.split("/")[0]
-            params["head"] = f"{owner}:{validate_branch(source, 'source')}"
+            params["head"] = f"{owner}:{branch}"
         target = payload.get("target")
         if target is not None:
             params["base"] = validate_branch(target, "target")
         labels = validate_labels(payload.get("labels"))
+        if source is not None:
+            # Behind each check of the request, so that a request of another
+            # form is refused before a call is made.
+            if self.transport == TRANSPORT_THAT_FOLLOWS_A_REDIRECT:
+                self._require_the_named_repository(api, repo)
         if labels and "head" in params:
             # The branch is the narrower question, and `/pulls` answers it
             # exactly; the label filter below reads only the label's newest
@@ -703,6 +724,21 @@ class GitHubForge(Forge):
             return self._proposals_labelled(api, repo, params, labels)
         nodes = api("GET", f"repos/{repo}/pulls", params=params)
         return listing([translate.proposal(node) for node in nodes], limit, "proposals")
+
+    def _require_the_named_repository(self, api: Callable, repo: str) -> None:
+        """Refuse when the forge answers for another repository than `repo`.
+
+        One read of the repository by the name that the install has. The two
+        names compare without letter case, as the list of the install's
+        repositories compares a name. An answer with no name is a forge call
+        that did not answer.
+        """
+        node = api("GET", f"repos/{repo}")
+        name = node.get(REPOSITORY_NAME_FIELD) if isinstance(node, dict) else None
+        if not isinstance(name, str):
+            raise WorkspaceError(UNRECOGNISED.text, status=UNRECOGNISED.status, code=UNRECOGNISED.code)
+        if name.lower() != repo.lower():
+            raise RepositoryNameDiffers()
 
     def _proposals_labelled(
         self, api: Callable, repo: str, params: dict[str, Any], labels: list[str]
@@ -1047,6 +1083,12 @@ class GitHubForge(Forge):
             issues, truncated = self._issue_search(
                 api, repo, params["state"], labels, excluded, query, limit
             )
+        elif payload.get(ONE_PAGE_FIELD) is True:
+            # One request. A full page may hide issues behind the pull requests
+            # in it, so it is reported truncated and the caller asks again.
+            nodes = api("GET", f"repos/{repo}/issues", params=params) or []
+            issues = [node for node in nodes if "pull_request" not in node]
+            truncated = len(nodes) >= limit
         else:
             issues, truncated, starved_by_proposals = self._issue_pages(api, repo, params, limit)
             can_search_labels = not any(
@@ -1395,7 +1437,9 @@ class GitHubForge(Forge):
     # Not verbs: no route serves them (see `Forge.branch_proposals`). Each read
     # is strict. An answer that is not in the expected form raises
     # `ProposalStateUnread`, and no state has a default. A forge call that
-    # fails is not caught: its error passes with the status of the forge.
+    # fails is not caught: its error passes with the status of the forge. The
+    # read of the repository before the list of a branch keeps its own two
+    # errors (`_require_the_named_repository`).
 
     def branch_proposals(self, api: Callable, repo: str, payload: dict) -> dict[str, Any]:
         """The proposals of `repo` whose head is `payload["branch"]`.
@@ -1406,10 +1450,16 @@ class GitHubForge(Forge):
         repository, as in `proposal_list`: a pull request from a fork of
         another owner is not asked for, and a row of a fork of the same owner
         raises. A branch name in the `refs/heads/` form is read as its short
-        name.
+        name. On the transport that follows a redirect, the repository is
+        read before the list, as in `proposal_list`: a forge that answers for
+        another name raises `RepositoryNameDiffers`, and no list is read.
         """
         # The short name is validated again: `refs/heads/` alone leaves none.
         branch = validate_branch(short_branch(validate_branch(payload.get("branch"), "branch")), "branch")
+        # Behind the check of the branch, so that a request of another form
+        # is refused before a call is made.
+        if self.transport == TRANSPORT_THAT_FOLLOWS_A_REDIRECT:
+            self._require_the_named_repository(api, repo)
         owner = repo.split("/")[0]
         proposals: list[dict[str, Any]] = []
         numbers: set[int] = set()

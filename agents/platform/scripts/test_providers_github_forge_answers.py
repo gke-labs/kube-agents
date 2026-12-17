@@ -8,7 +8,8 @@ review's `body`, and the labelled proposal listing reads each hit's `number`.
 
 The two reads of the proposal rule of an unattended write, `branch_proposals` and
 `proposal_armed_states`, are strict: an answer that is not in the expected form raises
-`ProposalStateUnread`, and a forge call that fails keeps its own status.
+`ProposalStateUnread`, and a forge call that fails keeps its own status. The read of the
+repository before the list of a branch keeps its own two errors.
 """
 
 from __future__ import annotations
@@ -20,7 +21,7 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from providers import AVAILABLE, ForgeUnsupported, ProposalStateUnread
+from providers import AVAILABLE, ForgeUnsupported, ProposalStateUnread, RepositoryNameDiffers
 from providers.base import PROPOSAL_STATE_UNREAD_CODE
 from providers.validate import MAX_CONVERSATION_SIZE, MAX_PAGE_SIZE
 from workspace_paths import WorkspaceError
@@ -197,6 +198,119 @@ class LabelledListingTest(unittest.TestCase):
         self.assertEqual([f"repos/{REPO}/issues", f"repos/{REPO}/pulls"], api.calls)
 
 
+class ListByBranchReadsTheRepositoryTest(unittest.TestCase):
+    """Before the list of the proposals of a branch, the forge of github.com reads the
+    repository and compares the name of the answer with the name that the install has."""
+
+    REPOSITORY = f"repos/{REPO}"
+    PULLS = f"repos/{REPO}/pulls"
+    BY_BRANCH = {"source": "platform-agent/fix"}
+    REFUSAL_STATUS = 502
+    REFUSAL_CODE = "FORGE_REDIRECTED"
+    REFUSAL_TEXT = (
+        "The forge does not answer for the repository that this install names: its answer has another name, "
+        "as for a repository that was renamed or moved. Nothing you can do from here will fix it. "
+        "An administrator corrects the repository of this install; report it and stop rather than retrying."
+    )
+
+    def api(self, repository: Any) -> Answers:
+        return Answers({self.REPOSITORY: repository, self.PULLS: [pull(3)]})
+
+    def assert_refused(self, api: Answers, payload: dict | None = None) -> None:
+        with self.assertRaises(WorkspaceError) as refused:
+            github_forge().proposal_list(api, REPO, dict(payload or self.BY_BRANCH))
+        error = refused.exception
+        self.assertEqual((self.REFUSAL_STATUS, self.REFUSAL_CODE), (error.status, error.fields.get("code")))
+        self.assertEqual(self.REFUSAL_TEXT, str(error))
+        # The list is not read.
+        self.assertEqual([self.REPOSITORY], api.calls)
+
+    def test_the_same_name_reads_the_list(self):
+        api = self.api({"full_name": REPO, "id": 1})
+        answer = github_forge().proposal_list(api, REPO, dict(self.BY_BRANCH))
+        self.assertEqual([3], [proposal["number"] for proposal in answer["proposals"]])
+        self.assertEqual([self.REPOSITORY, self.PULLS], api.calls)
+
+    def test_a_name_that_differs_only_by_letter_case_reads_the_list(self):
+        """The list of the install's repositories compares a name without letter case too."""
+        for name in (REPO.upper(), REPO.title(), "Acme/infra"):
+            with self.subTest(name=name):
+                api = self.api({"full_name": name})
+                answer = github_forge().proposal_list(api, REPO, dict(self.BY_BRANCH))
+                self.assertEqual([3], [proposal["number"] for proposal in answer["proposals"]])
+                self.assertEqual([self.REPOSITORY, self.PULLS], api.calls)
+
+    def test_another_name_is_refused_and_no_list_is_read(self):
+        for name in ("other/infra", "acme/other", "acme/infra2", "acme", "infra", "", f" {REPO}", f"{REPO}/"):
+            with self.subTest(name=name):
+                self.assert_refused(self.api({"full_name": name}))
+
+    def test_an_answer_with_no_name_is_a_call_that_did_not_answer_and_no_list_is_read(self):
+        for node in (None, [], [{"full_name": REPO}], REPO, 7, {}, {"full_name": None}, {"full_name": 7}, {"name": "infra"}):
+            with self.subTest(answer=node):
+                api = self.api(node)
+                with self.assertRaises(WorkspaceError) as failed:
+                    github_forge().proposal_list(api, REPO, dict(self.BY_BRANCH))
+                self.assertEqual((GATEWAY_STATUS, FORGE_CALL_FAILED), (failed.exception.status, failed.exception.fields.get("code")))
+                self.assertEqual([self.REPOSITORY], api.calls)
+
+    def test_each_list_of_a_branch_reads_the_repository(self):
+        """Also with labels, with a target, with a state and with a page."""
+        more = ({"labels": [LABEL]}, {"target": "main"}, {"state": "all"}, {"page": 2}, {"labels": [LABEL], "target": "main", "state": "closed"})
+        for extra in more:
+            with self.subTest(payload=extra):
+                payload = {**self.BY_BRANCH, **extra}
+                self.assert_refused(self.api({"full_name": "other/infra"}), payload)
+                api = self.api({"full_name": REPO})
+                github_forge().proposal_list(api, REPO, payload)
+                self.assertEqual([self.REPOSITORY, self.PULLS], api.calls)
+
+    def test_a_list_with_no_branch_reads_no_repository(self):
+        for payload in ({}, {"state": "all"}, {"target": "main"}):
+            with self.subTest(payload=payload):
+                api = self.api({"full_name": "other/infra"})
+                github_forge().proposal_list(api, REPO, payload)
+                self.assertEqual([self.PULLS], api.calls)
+
+    def test_a_branch_that_is_no_branch_name_is_refused_before_a_read(self):
+        api = self.api({"full_name": REPO})
+        with self.assertRaises(WorkspaceError):
+            github_forge().proposal_list(api, REPO, {"source": "-x"})
+        self.assertEqual([], api.calls)
+
+    def test_a_request_of_another_form_with_a_branch_is_refused_before_a_read(self):
+        """Each check of the request comes before the read of the repository."""
+        bad = ({"target": "-bad"}, {"labels": "bug"}, {"labels": [LABEL, ""]}, {"state": "merged"}, {"page": 0}, {"limit": 0})
+        for extra in bad:
+            with self.subTest(payload=extra):
+                api = self.api({"full_name": REPO})
+                with self.assertRaises(WorkspaceError):
+                    github_forge().proposal_list(api, REPO, {**self.BY_BRANCH, **extra})
+                self.assertEqual([], api.calls)
+
+    def test_a_read_of_the_repository_that_fails_passes_as_it_is_and_no_list_is_read(self):
+        failure = WorkspaceError("the forge call failed", status=404, code="FORGE_NOT_FOUND")
+        calls: list[str] = []
+
+        def api(method: str, path: str, **_: Any) -> Any:
+            calls.append(path)
+            raise failure
+
+        with self.assertRaises(WorkspaceError) as failed:
+            github_forge().proposal_list(api, REPO, dict(self.BY_BRANCH))
+        self.assertIs(failure, failed.exception)
+        self.assertEqual([self.REPOSITORY], calls)
+
+    def test_the_forge_of_an_enterprise_host_reads_no_repository(self):
+        """Its transport refuses each redirect itself, so the read is for github.com only."""
+        (cls,) = [cls for cls in AVAILABLE if cls.name == FORGE_NAME]
+        (enterprise,) = list(cls.for_config({"forges": [{"provider": FORGE_NAME, "host": "github.example.test"}]}))
+        api = self.api({"full_name": "other/infra"})
+        answer = enterprise.proposal_list(api, REPO, dict(self.BY_BRANCH))
+        self.assertEqual([3], [proposal["number"] for proposal in answer["proposals"]])
+        self.assertEqual([self.PULLS], api.calls)
+
+
 class IssueListPrStarvationTest(unittest.TestCase):
     def test_falls_back_to_search_when_pr_pages_starve_open_issues(self):
         # 10 full pages of PRs ahead of open ledger issue #1 would return 0
@@ -312,6 +426,11 @@ class IssueListPrStarvationTest(unittest.TestCase):
 BRANCH = "feature/x"
 HEAD_FILTER = "acme:feature/x"
 PULLS = f"repos/{REPO}/pulls"
+# The read of the repository that the branch read makes before its list on github.com,
+# and an answer of it with the name that the install has.
+REPOSITORY = f"repos/{REPO}"
+REPOSITORY_CALL = ("GET", REPOSITORY, None)
+NAMED_REPOSITORY = {"full_name": REPO}
 PULL = f"repos/{REPO}/pulls/{PROPOSAL}"
 REVIEWS = f"repos/{REPO}/pulls/{PROPOSAL}/reviews"
 # The two states that GitHub gives a row of the pull request list.
@@ -439,9 +558,10 @@ class InOrder:
         return self.responses.pop(0)
 
 
-def listed(answer: Any) -> Served:
-    """A forge that answers the pull request list of a branch with `answer`."""
-    return Served({PULLS: answer})
+def listed(answer: Any, repository: Any = NAMED_REPOSITORY) -> Served:
+    """A forge that answers the pull request list of a branch with `answer`, and the read
+    of the repository with `repository`."""
+    return Served({REPOSITORY: repository, PULLS: answer})
 
 
 def list_call(page: int) -> tuple:
@@ -511,13 +631,13 @@ class BranchProposalsTest(ProposalReadCase):
         api = listed([row(number, ROW_STATES[number % 2]) for number in numbers])
         answer = self.read(api)
         self.assertEqual(numbers, [proposal["number"] for proposal in answer["proposals"]])
-        self.assertEqual([list_call(1), list_call(2), list_call(3)], api.calls)
+        self.assertEqual([REPOSITORY_CALL, list_call(1), list_call(2), list_call(3)], api.calls)
 
     def test_a_list_whose_last_page_is_full_is_asked_for_one_more_page(self):
         numbers = list(range(1, 2 * MAX_PAGE_SIZE + 1))
         api = listed([row(number, "closed") for number in numbers])
         self.assertEqual(numbers, [proposal["number"] for proposal in self.read(api)["proposals"]])
-        self.assertEqual([list_call(1), list_call(2), list_call(3)], api.calls)
+        self.assertEqual([REPOSITORY_CALL, list_call(1), list_call(2), list_call(3)], api.calls)
 
     def test_a_branch_that_is_no_branch_name_is_refused_before_a_call(self):
         for branch in (None, "", 7, "-x", "a..b", "HEAD", ["feature/x"], "refs/heads/"):
@@ -532,7 +652,7 @@ class BranchProposalsTest(ProposalReadCase):
         """GitHub gives the short name as the `ref` of a head, and takes it in the head filter."""
         api = listed([row(9)])
         self.assertEqual({"proposals": [{"number": 9, "state": "open"}]}, self.read(api, f"refs/heads/{BRANCH}"))
-        self.assertEqual([list_call(1)], api.calls)
+        self.assertEqual([REPOSITORY_CALL, list_call(1)], api.calls)
 
     def test_a_forge_call_that_fails_passes_with_its_own_status(self):
         """A failed call is no state that was not read: the error of the transport passes."""
@@ -634,11 +754,72 @@ class BranchProposalsTest(ProposalReadCase):
                     api = listed([row(number, **changes) for number in range(1, size + 1)])
                     self.assert_unread(UNREAD_PROPOSALS_CUT, lambda: self.read(api))
                     # No call behind the limit.
-                    pages = [params["page"] for _method, _path, params in api.calls]
+                    self.assertEqual(REPOSITORY_CALL, api.calls[0])
+                    pages = [params["page"] for _method, _path, params in api.calls[1:]]
                     self.assertEqual(list(range(1, MAX_CONVERSATION_SIZE // MAX_PAGE_SIZE + 1)), pages)
         with self.subTest(rows="one less than the limit"):
             api = listed([row(number, ROW_STATES[number % 2]) for number in range(1, MAX_CONVERSATION_SIZE)])
             self.assertEqual(MAX_CONVERSATION_SIZE - 1, len(self.read(api)["proposals"]))
+
+
+class BranchReadReadsTheRepositoryTest(ProposalReadCase):
+    """Before its list, the branch read of github.com reads the repository and compares the
+    name of the answer with the name that the install has, as the list by branch does."""
+
+    def read(self, api: Any) -> dict[str, Any]:
+        return self.forge.branch_proposals(api, REPO, {"branch": BRANCH})
+
+    def test_the_same_name_reads_the_list(self):
+        api = listed([row(9)], {"full_name": REPO, "id": 1})
+        self.assertEqual({"proposals": [{"number": 9, "state": "open"}]}, self.read(api))
+        self.assertEqual([REPOSITORY_CALL, list_call(1)], api.calls)
+
+    def test_a_name_that_differs_only_by_letter_case_reads_the_list(self):
+        for name in (REPO.upper(), REPO.title(), "Acme/infra"):
+            with self.subTest(name=name):
+                api = listed([row(9)], {"full_name": name})
+                self.assertEqual([9], [proposal["number"] for proposal in self.read(api)["proposals"]])
+                self.assertEqual([REPOSITORY_CALL, list_call(1)], api.calls)
+
+    def test_another_name_gets_the_refusal_of_the_list_by_branch_and_no_list_is_read(self):
+        """The same class, status, code and text as the refusal of `proposal_list`."""
+        first = ListByBranchReadsTheRepositoryTest
+        for name in ("other/infra", "acme/other", "acme/infra2", "acme", "infra", "", f" {REPO}", f"{REPO}/"):
+            with self.subTest(name=name):
+                api = listed([row(9)], {"full_name": name})
+                with self.assertRaises(RepositoryNameDiffers) as refused:
+                    self.read(api)
+                error = refused.exception
+                self.assertNotIsInstance(error, ProposalStateUnread)
+                self.assertEqual((first.REFUSAL_STATUS, first.REFUSAL_CODE), (error.status, error.fields.get("code")))
+                self.assertEqual(first.REFUSAL_TEXT, str(error))
+                self.assertEqual([REPOSITORY_CALL], api.calls)
+
+    def test_an_answer_with_no_name_is_a_call_that_did_not_answer_and_no_list_is_read(self):
+        for node in (None, [], [{"full_name": REPO}], REPO, 7, {}, {"full_name": None}, {"full_name": 7}, {"name": "infra"}):
+            with self.subTest(answer=node):
+                api = listed([row(9)], node)
+                with self.assertRaises(WorkspaceError) as failed:
+                    self.read(api)
+                self.assertNotIsInstance(failed.exception, ProposalStateUnread)
+                self.assertEqual((GATEWAY_STATUS, FORGE_CALL_FAILED), (failed.exception.status, failed.exception.fields.get("code")))
+                self.assertEqual([REPOSITORY_CALL], api.calls)
+
+    def test_a_read_of_the_repository_that_fails_passes_as_it_is_and_no_list_is_read(self):
+        for status in FORGE_FAILURE_STATUSES:
+            with self.subTest(status=status):
+                error = forge_failure(status)
+                api = listed([row(9)], error)
+                self.assert_passes(error, lambda: self.read(api))
+                self.assertEqual([REPOSITORY_CALL], api.calls)
+
+    def test_the_forge_of_an_enterprise_host_reads_no_repository(self):
+        """Its transport refuses each redirect itself, so the read is for github.com only."""
+        (cls,) = [cls for cls in AVAILABLE if cls.name == FORGE_NAME]
+        (enterprise,) = list(cls.for_config({"forges": [{"provider": FORGE_NAME, "host": "github.example.test"}]}))
+        api = listed([row(9)], {"full_name": "other/infra"})
+        self.assertEqual({"proposals": [{"number": 9, "state": "open"}]}, enterprise.branch_proposals(api, REPO, {"branch": BRANCH}))
+        self.assertEqual([list_call(1)], api.calls)
 
 
 class ProposalArmedStatesTest(ProposalReadCase):
@@ -973,7 +1154,9 @@ class ProposalReadTypesTest(ProposalReadCase):
                 REPO,
                 {"branch": BRANCH},
             ),
-            "the recorded answers": self.forge.branch_proposals(InOrder(fixture["responses"]), REPO, dict(fixture["payload"])),
+            "the recorded answers": self.forge.branch_proposals(
+                InOrder([NAMED_REPOSITORY, *fixture["responses"]]), REPO, dict(fixture["payload"])
+            ),
         }
         self.assertEqual({"proposals": []}, answers["an empty list"])
         self.assertEqual([9, 1, 7], [proposal["number"] for proposal in answers["open and closed rows"]["proposals"]])
@@ -1051,12 +1234,14 @@ class RecordedProposalReadsTest(ProposalReadCase):
         fixture = json.loads((RECORDINGS / "branch-proposals.json").read_text())
         (page,) = fixture["responses"]
         self.assertEqual([(4307, False), (4318, True)], [(node["number"], node["merged_at"] is not None) for node in page])
-        api = InOrder(fixture["responses"])
+        # The recording holds the list. The answer of the read of the repository comes before it.
+        api = InOrder([NAMED_REPOSITORY, *fixture["responses"]])
         answer = self.forge.branch_proposals(api, REPO, dict(fixture["payload"]))
         self.assertEqual({"proposals": [{"number": 4307, "state": "closed"}]}, answer)
         self.assertEqual([], api.responses)
         head = f"acme:{fixture['payload']['branch']}"
-        self.assertEqual([("GET", PULLS, {**LIST_QUERY, "head": head, "per_page": MAX_PAGE_SIZE, "page": 1})], api.calls)
+        list_read = ("GET", PULLS, {**LIST_QUERY, "head": head, "per_page": MAX_PAGE_SIZE, "page": 1})
+        self.assertEqual([REPOSITORY_CALL, list_read], api.calls)
 
     def test_the_recorded_pull_request_its_reviews_and_its_merge_queue_answer_give_the_four_states(self):
         """The recording of this read is in a folder of its own, one file for each call: a top file
@@ -1085,6 +1270,55 @@ class RecordedProposalReadsTest(ProposalReadCase):
         self.assertEqual([(GRAPHQL, {"query": MERGE_QUEUE_QUERY, "variables": variables})], api.bodies)
         # The recorded answer is the whole body of GitHub: three levels and the two fields.
         self.assertEqual({"data": {"repository": {"pullRequest": {"number": number, "isInMergeQueue": False}}}}, queue)
+
+
+class OnePageIssueListTest(unittest.TestCase):
+    """`onePage`: one `/issues` request, and `truncated` judged on its rows, pull requests counted."""
+
+    @staticmethod
+    def row(number: int) -> dict[str, Any]:
+        return {"number": number, "title": "an issue", "state": "open", "labels": [{"name": LABEL}]}
+
+    def listed(self, rows: list) -> tuple[dict[str, Any], Answers]:
+        # A second page that must not be read, and no search answer at all.
+        api = Answers({f"repos/{REPO}/issues": Pages(rows, [self.row(9999)])})
+        return github_forge().issue_list(api, REPO, {"state": "open", "limit": MAX_PAGE_SIZE, "onePage": True}), api
+
+    def test_a_page_that_is_not_full_is_the_whole_answer_in_one_request(self):
+        rows = [hit(OTHER_PULLS_FROM + n) for n in range(40)] + [self.row(n) for n in range(1, 60)]
+        answer, api = self.listed(rows)
+        self.assertEqual(len(rows), MAX_PAGE_SIZE - 1)
+        self.assertEqual([item["number"] for item in answer["issues"]], list(range(1, 60)))
+        self.assertEqual(answer["issues"][0]["labels"], [LABEL])
+        self.assertEqual((answer["count"], answer["truncated"]), (59, False))
+        self.assertEqual(api.calls, [f"repos/{REPO}/issues"])
+
+    def test_a_full_page_is_truncated_whatever_it_holds_and_no_other_request_follows(self):
+        pulls = [hit(OTHER_PULLS_FROM + n) for n in range(MAX_PAGE_SIZE)]
+        for name, rows, issues in (
+            ("pull requests only", pulls, 0),
+            ("one issue among them", pulls[1:] + [self.row(1)], 1),
+            ("issues only", [self.row(n) for n in range(1, MAX_PAGE_SIZE + 1)], MAX_PAGE_SIZE),
+        ):
+            with self.subTest(page=name):
+                answer, api = self.listed(rows)
+                self.assertEqual((answer["count"], answer["truncated"]), (issues, True))
+                self.assertEqual(api.calls, [f"repos/{REPO}/issues"])
+
+    def test_without_the_field_a_full_page_of_pull_requests_is_read_past_as_before(self):
+        pulls = [hit(OTHER_PULLS_FROM + n) for n in range(MAX_PAGE_SIZE)]
+        api = Answers({f"repos/{REPO}/issues": Pages(pulls, [self.row(1)])})
+        answer = github_forge().issue_list(api, REPO, {"state": "open", "limit": MAX_PAGE_SIZE})
+        self.assertEqual(([item["number"] for item in answer["issues"]], answer["truncated"]), ([1], False))
+        self.assertEqual(api.calls, [f"repos/{REPO}/issues"] * 2)
+
+    def test_a_listing_with_an_exclusion_still_goes_to_the_search(self):
+        api = Answers({"search/issues": {"total_count": 1, "items": [self.row(1)]}})
+        answer = github_forge().issue_list(
+            api, REPO, {"state": "open", "limit": MAX_PAGE_SIZE, "excludeLabels": ["skip"], "onePage": True}
+        )
+        self.assertEqual([item["number"] for item in answer["issues"]], [1])
+        self.assertEqual(api.calls, ["search/issues"])
 
 
 if __name__ == "__main__":
