@@ -4351,8 +4351,9 @@ case "${EVAL_REPLAY_RERECORD:-false}" in
   true)
     if [ "${EVAL_TIER}" != "presubmit" ] || [ -n "${LANE_CASES_FILE}" ] || [ "${EVAL_REPLAY_LANE:-false}" = "true" ] \
       || [ "${EVAL_REPLAY_PRESUBMIT:-false}" = "true" ] || [ "${EVAL_FLEET_AUDIT_LANE:-false}" = "true" ] \
-      || [ "${EVAL_NIGHTLY_PART:-all}" != "all" ] || [ -n "${EVAL_REASONING_EFFORT:-}" ]; then
-      echo "ERROR: EVAL_REPLAY_RERECORD=true runs its own roster on GitHub at the default effort; unset EVAL_TIER (${EVAL_TIER}), EVAL_FORGE (${EVAL_FORGE}), EVAL_REPLAY_LANE, EVAL_REPLAY_PRESUBMIT, EVAL_FLEET_AUDIT_LANE, EVAL_NIGHTLY_PART and EVAL_REASONING_EFFORT." >&2
+      || [ "${EVAL_NIGHTLY_PART:-all}" != "all" ] || [ -n "${EVAL_REASONING_EFFORT:-}" ] \
+      || [ "${EVAL_SLACK_LANE:-}" = "1" ]; then
+      echo "ERROR: EVAL_REPLAY_RERECORD=true runs its own roster on GitHub at the default effort; unset EVAL_TIER (${EVAL_TIER}), EVAL_FORGE (${EVAL_FORGE}), EVAL_REPLAY_LANE, EVAL_REPLAY_PRESUBMIT, EVAL_FLEET_AUDIT_LANE, EVAL_NIGHTLY_PART, EVAL_REASONING_EFFORT and EVAL_SLACK_LANE." >&2
       exit 1
     fi
     if [ "${JOB_TYPE:-}" != "periodic" ]; then

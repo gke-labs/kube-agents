@@ -317,7 +317,7 @@ class RerecordMatrixTest(unittest.TestCase):
                   + lift_function("roster_entries", text, _CI_EVAL) + lift_function("list_has_line", text, _CI_EVAL)
                   + stubs + f"SCRIPT_DIR={str(self.tmp / 'hack')!r}\n"
                   + 'PRESUBMIT_ENTRIES="$(printf \'%s\\n\' ' + " ".join(self.PRESUBMIT) + ')"\n'
-                  + 'TASKS=(${PRESUBMIT_ENTRIES})\nLANE_CASES_FILE=""\nEVAL_FORGE=""\n'
+                  + 'TASKS=(${PRESUBMIT_ENTRIES})\nLANE_CASES_FILE="${LANE_CASES_FILE:-}"\nEVAL_FORGE="${EVAL_FORGE:-}"\n'
                   + _matrix_block() + 'printf "TASK %s\\n" "${TASKS[@]}"\n')
         full = {"PATH": "/usr/bin:/bin", "EVAL_TIER": "presubmit", "JOB_TYPE": "periodic"}
         for key, value in env.items():
@@ -356,7 +356,8 @@ class RerecordMatrixTest(unittest.TestCase):
     def test_another_lane_or_tier_beside_it_stops_it(self):
         for overrides in ({"EVAL_TIER": "nightly"}, {"EVAL_REPLAY_LANE": "true"}, {"EVAL_REPLAY_PRESUBMIT": "true"},
                           {"EVAL_FLEET_AUDIT_LANE": "true"}, {"EVAL_NIGHTLY_PART": "main-a"},
-                          {"EVAL_REASONING_EFFORT": "high"}):
+                          {"EVAL_REASONING_EFFORT": "high"}, {"EVAL_SLACK_LANE": "1"},
+                          {"LANE_CASES_FILE": "/x/hack/eval/gitlab-cases.txt", "EVAL_FORGE": "gitlab"}):
             with self.subTest(**overrides):
                 rc, tasks, out = self._matrix(EVAL_REPLAY_RERECORD="true", **overrides)
                 self.assertEqual((rc, tasks), (1, []))
