@@ -55,15 +55,18 @@ it. [OpenAI-compatible endpoints](/kube-agents/concepts/inference-gateway/#opena
 has each setting under its chart, installer and Terraform names, with the egress rule the chart
 renders, OAuth2, and a server behind a private CA.
 
-## A test run
+## Try it
 
-On a test install, a fine-tuned Gemma 4 26B-A4B model, served outside the example, answered "How
-many nodes does this cluster have, and are any NotReady?" correctly through the `openai_compatible`
-provider. The Planning Agent acknowledged the question in about 13 seconds, and the Cluster Agent's
-answer came about 30 seconds after it was asked. The run also filed a duplicate card, and a
-follow-up card nobody asked for. Its requests came from the Planning and Cluster
-Agents in the agent pod, not from AgentProfile workers or chat session pods, so the workers' path,
-where most of the limitations below sit, was not exercised.
+Once the install is upgraded, send it a chat message, as on
+[First prompts](/kube-agents/install/first-prompts/):
+
+> How many nodes does this cluster have, and are any NotReady?
+
+A good answer names the number of nodes and the Ready status of each, and matches what you see with:
+
+```bash
+kubectl get nodes
+```
 
 ## Known limitations
 
