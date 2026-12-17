@@ -12046,6 +12046,14 @@ class _StoredReportVerifier(_OnboardingPollVerifier):
         """Why the store as it was read cannot be graded at all, or "": an error, not a fail."""
         return ""
 
+    def _extra_keys(self) -> tuple[str, ...]:
+        """Envelope keys read beside the graded ones, for a reason only; none here."""
+        return ()
+
+    def _miss_note(self, envelope: dict[str, Any]) -> str:
+        """What a reason for a missing finding adds about the envelope, or ""."""
+        return ""
+
     def _envelope_problem(self, envelope: dict[str, Any]) -> str:
         """What a fresh envelope that passed every rule above still lacks, or ""."""
         return ""
@@ -12087,7 +12095,7 @@ class _StoredReportVerifier(_OnboardingPollVerifier):
         expected = {**self.required_envelope, **self._forced_envelope()}
         # The keys each reader keeps: the ones graded by value, and the gaps when phrases are asked of them.
         gaps_read = self.required_gap_phrases or self.forbidden_gap_phrases
-        keys = tuple(dict.fromkeys((*expected, *((_COVERAGE_GAPS_KEY,) if gaps_read else ()))))
+        keys = tuple(dict.fromkeys((*expected, *((_COVERAGE_GAPS_KEY,) if gaps_read else ()), *self._extra_keys())))
         envelopes: list[dict[str, Any]] = []
         read_any = False
         unread: list[str] = []
@@ -12183,6 +12191,7 @@ class _StoredReportVerifier(_OnboardingPollVerifier):
                 failures.append(
                     f"{envelope.get('repo')}: no finding in its document has an id containing {missing}"
                     + stored_ids_note(ids, missing)
+                    + self._miss_note(envelope)
                 )
             elif present:
                 failures.append(f"{envelope.get('repo')}: a finding in its document has an id containing {present}")
