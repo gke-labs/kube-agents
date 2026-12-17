@@ -6172,9 +6172,14 @@
                       .filter(Boolean)
                       .join(" / ");
                     const profName = c.profile || "none yet";
-                    const watchLabel = c.watching
-                      ? " · Event watcher active"
-                      : "";
+                    // false is a cluster the event watcher isn't watching
+                    // (#10285); absent is unknown.
+                    const watchLabel =
+                      c.watching === true
+                        ? " · Event watcher active"
+                        : c.watching === false
+                          ? " · Not watched by the event watcher"
+                          : "";
                     const rem =
                       c.outcome !== "ok" && c.remediation
                         ? `<div class="roster-status" style="margin-top:4px;color:var(--warn-fg, #b45309);">Onboarding hint: ${escapeHtml(c.remediation)}</div>`

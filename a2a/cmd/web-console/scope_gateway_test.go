@@ -481,7 +481,7 @@ func TestTheWatcherReadingIsOneGetOfThePlatformAgent(t *testing.T) {
 			http.Error(w, "forbidden", http.StatusForbidden)
 			return
 		}
-		_, _ = w.Write([]byte(`{"spec":{"harness":{"eventWatcher":{"enabled":false}}},"status":{"usage":{"clustersRegistered":5,"clustersMonitored":4}}}`))
+		_, _ = w.Write([]byte(`{"spec":{"harness":{"eventWatcher":{"enabled":false}}},"status":{"usage":{"clustersRegistered":5,"clustersMonitored":4,"clustersUnmonitored":[{"project":"proj-a1","location":"l","cluster":"c1"}],"clustersUnmonitoredObservedAt":"2026-12-17T10:00:00Z"}}}`))
 	}))
 	t.Cleanup(api.Close)
 	_, srv := setupServer(t)
@@ -490,6 +490,9 @@ func TestTheWatcherReadingIsOneGetOfThePlatformAgent(t *testing.T) {
 	src := srv.readWatcherSource(context.Background())
 	if src.unreadable != "" || !src.off || src.fields["clustersRegistered"] != int64(5) || src.fields["clustersMonitored"] != int64(4) {
 		t.Fatalf("reading %+v", src)
+	}
+	if !src.hasUnmonitored || len(src.unmonitored) != 1 || src.unmonitored[0].Cluster != "c1" || src.unmonitoredMore != 0 || !src.unmonitoredAt.Equal(time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)) {
+		t.Fatalf("unmonitored list read as %+v", src)
 	}
 	if len(paths) != 1 || paths[0] != "/apis/kubeagents.x-k8s.io/v1alpha1/namespaces/kube-agents/platformagents/platform" {
 		t.Fatalf("requests %v, want the one PlatformAgent GET", paths)
@@ -536,5 +539,135 @@ func TestAColdWatcherReadThatTimesOutRetriesSoon(t *testing.T) {
 			t.Fatal("the timed-out read never settled")
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func freshUnmonitored(list []unmonitoredCluster, more int64, at time.Time) watcherSource {
+	return watcherSource{
+		fields:          map[string]any{"clustersRegistered": int64(4), "clustersMonitored": int64(4 - int64(len(list)) - more)},
+		unmonitored:     list,
+		unmonitoredMore: more,
+		unmonitoredAt:   at,
+		hasUnmonitored:  true,
+	}
+}
+
+// The list names clusters only when it's current: stamped within
+// unmonitoredFreshFor by an operator that knows it, and adding up to the
+// gauges. Both rollback shapes fall back to counts: the newer CRD kept with an
+// older operator leaves a stamp that goes stale, and a rolled-back CRD prunes
+// the fields, leaving no stamp (#10285).
+func TestTheUnmonitoredListNamesClustersOnlyWhenCurrent(t *testing.T) {
+	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+	two := []unmonitoredCluster{{Project: "proj-a1", Location: "l", Cluster: "c1"}, {Cluster: "home"}}
+	for name, tc := range map[string]struct {
+		src  watcherSource
+		want bool
+	}{
+		"current":                          {freshUnmonitored(two, 0, now.Add(-4*time.Minute)), true},
+		"current with More":                {freshUnmonitored(two, 1, now.Add(-time.Minute)), true},
+		"at the window's edge":             {freshUnmonitored(two, 0, now.Add(-unmonitoredFreshFor)), true},
+		"stale: older operator, newer CRD": {freshUnmonitored(two, 0, now.Add(-unmonitoredFreshFor-time.Second)), false},
+		"no stamp: CRD rolled back too": {func() watcherSource {
+			s := freshUnmonitored(two, 0, now)
+			s.hasUnmonitored = false
+			s.unmonitored = nil
+			return s
+		}(), false},
+		"ahead within the skew": {freshUnmonitored(two, 0, now.Add(unmonitoredClockSkew)), true},
+		"ahead past the skew":   {freshUnmonitored(two, 0, now.Add(unmonitoredClockSkew+time.Second)), false},
+		"doesn't add up": {func() watcherSource {
+			s := freshUnmonitored(two, 0, now)
+			s.fields["clustersMonitored"] = int64(1)
+			return s
+		}(), false},
+		"an entry with no cluster": {freshUnmonitored([]unmonitoredCluster{{Project: "proj-a1"}}, 0, now), false},
+	} {
+		w, ok := watcherFromSource(tc.src)
+		if !ok {
+			t.Fatalf("%s: no watcher block", name)
+		}
+		if _, _, got := watcherUnmonitored(tc.src, w, now); got != tc.want {
+			t.Errorf("%s: current %v, want %v", name, got, tc.want)
+		}
+	}
+}
+
+// The detail line names every listed cluster, one with no row included, and
+// "and N more" is the More count alone; the rows read not watched, and with a
+// whole list every other row reads watched.
+func TestTheUnmonitoredClustersAreNamedAndTheirRowsMarked(t *testing.T) {
+	rows := []scopeClusterRow{{Project: "proj-a1", Location: "l", Name: "c1"}, {Project: "proj-a1", Location: "l", Name: "c2"}}
+	page := func() scopeResponse {
+		out := scopeResponse{EventWatcher: scopeWatcherStatus{Detail: "Watching 2 of 4 clusters."}, Clusters: append([]scopeClusterRow(nil), rows...)}
+		out.Projects = []scopeProjectRow{{ID: "proj-a1", ClusterRows: append([]scopeClusterRow(nil), rows...)}}
+		return out
+	}
+	whole := page()
+	markUnmonitored(&whole, []unmonitoredCluster{{Project: "proj-a1", Location: "l", Cluster: "c1"}, {Cluster: "home"}}, 0)
+	if whole.EventWatcher.Detail != "Watching 2 of 4 clusters. Not watching: proj-a1/l/c1, home." {
+		t.Fatalf("detail %q", whole.EventWatcher.Detail)
+	}
+	for _, r := range [][]scopeClusterRow{whole.Clusters, whole.Projects[0].ClusterRows} {
+		if r[0].Watching == nil || *r[0].Watching || r[1].Watching == nil || !*r[1].Watching {
+			t.Fatalf("rows %+v / %+v, want c1 not watched and c2 watched", r[0].Watching, r[1].Watching)
+		}
+	}
+	partial := page()
+	markUnmonitored(&partial, []unmonitoredCluster{{Project: "proj-a1", Location: "l", Cluster: "c1"}}, 3)
+	if partial.EventWatcher.Detail != "Watching 2 of 4 clusters. Not watching: proj-a1/l/c1 and 3 more." {
+		t.Fatalf("detail %q", partial.EventWatcher.Detail)
+	}
+	if partial.Clusters[1].Watching != nil {
+		t.Fatalf("with More, an unlisted row reads %v, want unknown", *partial.Clusters[1].Watching)
+	}
+	onlyMore := page()
+	markUnmonitored(&onlyMore, nil, 2)
+	if onlyMore.EventWatcher.Detail != "Watching 2 of 4 clusters. Not watching 2 clusters." {
+		t.Fatalf("detail %q", onlyMore.EventWatcher.Detail)
+	}
+}
+
+// Through /api/scope: a current list names the clusters and marks the rows; a
+// stale one leaves counts.
+func TestTheScopeOnTheGatewayNamesTheUnwatchedClusters(t *testing.T) {
+	srv := gatewayServer(t, func(op string, _ lib.ConsoleReadAsk) lib.ConsoleReadAnswer {
+		if op == lib.ConsoleReadScope {
+			one := 2
+			return lib.ConsoleReadAnswer{Scope: &lib.ConsoleScope{Present: true,
+				Projects: []lib.ConsoleScopeProject{{ID: "proj-a1", Via: []string{"explicit"}, Outcome: "ok", Clusters: &one}},
+				Clusters: []lib.ScopeCluster{{Project: "proj-a1", Location: "l", Cluster: "c1"}, {Project: "proj-a1", Location: "l", Cluster: "c2"}}}}
+		}
+		return lib.ConsoleReadAnswer{}
+	})
+	src := freshUnmonitored([]unmonitoredCluster{{Project: "proj-a1", Location: "l", Cluster: "c1"}}, 0, time.Now())
+	warmWatcher(srv, src)
+	got := getJSON[scopeResponse](t, srv, "/api/scope", "Bearer tok")
+	if !strings.Contains(got.EventWatcher.Detail, "Not watching: proj-a1/l/c1.") || got.Clusters[0].Watching == nil || *got.Clusters[0].Watching {
+		t.Fatalf("current list: detail %q, row %+v", got.EventWatcher.Detail, got.Clusters[0])
+	}
+	stale := freshUnmonitored([]unmonitoredCluster{{Project: "proj-a1", Location: "l", Cluster: "c1"}}, 0, time.Now().Add(-time.Hour))
+	warmWatcher(srv, stale)
+	got = getJSON[scopeResponse](t, srv, "/api/scope", "Bearer tok")
+	if strings.Contains(got.EventWatcher.Detail, "Not watching") || got.Clusters[0].Watching != nil {
+		t.Fatalf("stale list: detail %q, row %+v; want counts only", got.EventWatcher.Detail, got.Clusters[0])
+	}
+}
+
+// The page labels a cluster the watcher isn't watching, and says nothing for
+// one it doesn't know about.
+func TestTheRosterLabelsAnUnwatchedCluster(t *testing.T) {
+	script := pageJS(t, "escapeHtml", "lastInsights", "lastScope", "scopeOutcomeBadgeHtml", "consoleDoor", "gatewayDoor", "renderScopeRosterHtml") + `
+const row = (watching) => ({project: "proj-a1", location: "l", name: "c1", outcome: "ok", ready: true, watching});
+const page = (w) => renderScopeRosterHtml({projects: [{id: "proj-a1", via: ["explicit"], outcome: "ok", state: "in-scope", clusters: 1, profiles: [], cluster_rows: [row(w)]}], clusters: [row(w)], containers: []});
+console.log(JSON.stringify({
+  notWatched: page(false).includes("Not watched by the event watcher"),
+  watched: page(true).includes("Event watcher active"),
+  unknown: !page(undefined).includes("Not watched") && !page(undefined).includes("Event watcher active"),
+}));
+`
+	want := `{"notWatched":true,"watched":true,"unknown":true}`
+	if got := runPageJS(t, script); got != want {
+		t.Fatalf("roster = %s, want %s", got, want)
 	}
 }

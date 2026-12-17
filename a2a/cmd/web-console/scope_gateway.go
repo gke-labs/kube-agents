@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
@@ -89,6 +90,9 @@ func (s *server) readGatewayScope(ctx context.Context, token string, now time.Ti
 	default:
 		if w, ok := watcherFromSource(*src); ok {
 			out.EventWatcher = w
+			if list, more, current := watcherUnmonitored(*src, w, time.Now()); current {
+				markUnmonitored(&out, list, more)
+			}
 		}
 	}
 	return out
@@ -258,4 +262,93 @@ func watcherFromSource(src watcherSource) (scopeWatcherStatus, bool) {
 		out.Detail = fmt.Sprintf(watcherWatchingFmt, monitored, registered, pluralWord(int(registered), wordCluster, wordClusters)) + watcherAsOfSuffix
 	}
 	return out, true
+}
+
+const (
+	// unmonitoredFreshFor is how old the unmonitored list's stamp may be and
+	// still name clusters (#10285). The operator restamps it on every poll
+	// with a current reading (every 5 minutes) and clears it after two polls
+	// without one, so a current operator's stamp is at most about 10 minutes
+	// old; the console's PlatformAgent cache (watcherCacheTTL, 60 s) adds a
+	// minute. Older than that, the stamp is one no current operator wrote: an
+	// operator from before the list, after a rollback, leaves it as it stood,
+	// and the block shows counts rather than names that may be wrong.
+	unmonitoredFreshFor = 11 * time.Minute
+	// unmonitoredClockSkew is how far ahead of this console's clock a stamp
+	// may be and still count as fresh: the operator's and the console's
+	// clocks aren't the same clock.
+	unmonitoredClockSkew = time.Minute
+)
+
+// watcherUnmonitored is the unmonitored list when it's current: written by an
+// operator that knows it (a stamp within unmonitoredFreshFor), and adding up,
+// with its More count, to the gauges in the same block (registered less
+// monitored). Anything else, a stale or absent stamp included, is not
+// current, and the block shows counts.
+func watcherUnmonitored(src watcherSource, w scopeWatcherStatus, now time.Time) ([]unmonitoredCluster, int64, bool) {
+	if !src.hasUnmonitored || !w.WatchSetReady {
+		return nil, 0, false
+	}
+	age := now.Sub(src.unmonitoredAt)
+	if age > unmonitoredFreshFor || age < -unmonitoredClockSkew {
+		return nil, 0, false
+	}
+	if int64(len(src.unmonitored))+src.unmonitoredMore != int64(w.ClustersTotal-w.ClustersUp) {
+		return nil, 0, false
+	}
+	for _, c := range src.unmonitored {
+		if c.Cluster == "" {
+			return nil, 0, false
+		}
+	}
+	return src.unmonitored, src.unmonitoredMore, true
+}
+
+// markUnmonitored names the unmonitored clusters in the watcher's detail
+// line, every listed one whether or not the page has a row for it, with "and
+// N more" for the More count alone; and marks the page's cluster rows: a
+// listed cluster not watched, and, when the list is whole (no More), every
+// other cluster watched.
+func markUnmonitored(out *scopeResponse, list []unmonitoredCluster, more int64) {
+	if len(list) == 0 && more == 0 {
+		return
+	}
+	down := map[[3]string]bool{}
+	var names []string
+	for _, c := range list {
+		down[[3]string{c.Project, c.Location, c.Cluster}] = true
+		var parts []string
+		for _, p := range []string{c.Project, c.Location, c.Cluster} {
+			if p != "" {
+				parts = append(parts, p)
+			}
+		}
+		names = append(names, strings.Join(parts, "/"))
+	}
+	line := " Not watching: " + strings.Join(names, ", ")
+	if more > 0 {
+		if len(names) == 0 {
+			line = fmt.Sprintf(" Not watching %d %s.", more, pluralWord(int(more), wordCluster, wordClusters))
+		} else {
+			line += fmt.Sprintf(" and %d more.", more)
+		}
+	} else {
+		line += "."
+	}
+	out.EventWatcher.Detail += line
+	f, t := false, true
+	mark := func(rows []scopeClusterRow) {
+		for i := range rows {
+			switch {
+			case down[[3]string{rows[i].Project, rows[i].Location, rows[i].Name}]:
+				rows[i].Watching = &f
+			case more == 0:
+				rows[i].Watching = &t
+			}
+		}
+	}
+	mark(out.Clusters)
+	for i := range out.Projects {
+		mark(out.Projects[i].ClusterRows)
+	}
 }

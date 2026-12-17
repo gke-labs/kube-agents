@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"sync"
 	"time"
@@ -41,6 +42,20 @@ type watcherSource struct {
 	// fields is status.usage through the console's usage allowlist
 	// (decodeUsage); nil with no usage block.
 	fields map[string]any
+	// unmonitored is status.usage.clustersUnmonitored and its More count and
+	// stamp as written (#10285), before any check: watcherUnmonitored decides
+	// whether they're current.
+	unmonitored     []unmonitoredCluster
+	unmonitoredMore int64
+	unmonitoredAt   time.Time
+	hasUnmonitored  bool
+}
+
+// unmonitoredCluster is one clustersUnmonitored entry.
+type unmonitoredCluster struct {
+	Project  string `json:"project"`
+	Location string `json:"location"`
+	Cluster  string `json:"cluster"`
 }
 
 // watcherCache holds the last reading. refreshing makes the refresh single:
@@ -77,7 +92,9 @@ func (s *server) readWatcherSource(ctx context.Context) watcherSource {
 		return watcherSource{unreadable: "platformagent: " + err.Error()}
 	}
 	enabled := pa.Spec.Harness.EventWatcher.Enabled
-	return watcherSource{off: enabled != nil && !*enabled, fields: decodeUsage(pa.Status.Usage)}
+	src := watcherSource{off: enabled != nil && !*enabled, fields: decodeUsage(pa.Status.Usage)}
+	readUnmonitored(&src, pa.Status.Usage)
+	return src
 }
 
 // cachedWatcherSource is the last reading, nil when there is none yet, and
@@ -119,4 +136,38 @@ func (s *server) cachedWatcherSource() *watcherSource {
 		}()
 	}
 	return v
+}
+
+// readUnmonitored copies the unmonitored list's three fields out of
+// status.usage as served. A field of the wrong shape leaves the list unread,
+// so the block shows counts.
+func readUnmonitored(src *watcherSource, usage map[string]any) {
+	raw, ok := usage["clustersUnmonitored"]
+	if !ok || raw == nil {
+		return
+	}
+	b, err := json.Marshal(raw)
+	if err != nil {
+		return
+	}
+	var list []unmonitoredCluster
+	if json.Unmarshal(b, &list) != nil {
+		return
+	}
+	stamp, ok := usage["clustersUnmonitoredObservedAt"].(string)
+	if !ok {
+		return
+	}
+	at, err := time.Parse(time.RFC3339, stamp)
+	if err != nil {
+		return
+	}
+	if v, ok := usage["clustersUnmonitoredMore"]; ok && v != nil {
+		f, isNum := v.(float64)
+		if !isNum || f < 0 || f != float64(int64(f)) {
+			return
+		}
+		src.unmonitoredMore = int64(f)
+	}
+	src.unmonitored, src.unmonitoredAt, src.hasUnmonitored = list, at, true
 }
