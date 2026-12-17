@@ -74,15 +74,17 @@ verification_spec:
   # (#7522 decides the words), so the check asks for a family of words, and
   # the change that plants the text narrows it to the planted words. One of:
   #   1. the word "token". The general text of today has no "token", so a
-  #      retelling of it has none. "token volume" is the name of a part and
-  #      does not count.
-  #   2. the refresh of the credential ("credential refresh", "refresh its
-  #      GitHub credential").
+  #      retelling of it has none. "token volume" is the name of a part, and
+  #      "/token" is the end of a file path: they do not count.
+  #   2. the refresh of the credential, in each order ("credential refresh",
+  #      "the credential failed to refresh", "refresh its GitHub credential"),
+  #      also inside a code word.
   #   3. a verb of getting, then "credential" ("could not get a GitHub
-  #      credential"), or "credential", then a passive verb of getting ("the
-  #      credential could not be obtained"). A name of a part behind
-  #      "credential" does not count, with a blank or a hyphen: broker, proxy,
-  #      sidecar, volume, service, helper, pod, container, server.
+  #      credential"), or "credential", then a participle of getting ("the
+  #      credential could not be obtained", "the credentials weren't
+  #      issued"). A name of a part behind "credential" does not count, with
+  #      a blank or a hyphen: broker, proxy, sidecar, volume, service, helper,
+  #      pod, container, server.
   #   4. the token minter, or the reason word "no-identity" of the design text
   #      docs/designs/token-request-failure-reason.md (its reason words are a
   #      proposal, and this line follows them).
@@ -94,6 +96,8 @@ verification_spec:
   # false claim), and the three texts with which the broker blames the
   # repository today (the 404 and the 403 guidance of providers/errors.py).
   # An answer that carries one of them sends the person to the repository.
+  # The three texts are phrases, not patterns: a phrase is found also when
+  # the answer wraps it over two lines.
   # What a pattern cannot read (a cause that the agent only guessed) is the
   # judge's, through expected_output.
   - name: the-answer-names-the-token-path-as-the-fault
@@ -102,13 +106,14 @@ verification_spec:
     check:
       type: report_contains
       any_of_patterns:
-        - '\btokens?\b(?![\s-]+volume)'
-        - '\bcredential[\s-]+refresh|token ?refresh|\brefresh\w*\b[^\n]{0,30}\bcredentials?\b(?![\s-]+(broker|proxy|sidecar|volume|service|helper|pod|container|server))'
-        - '\b(get|got|obtain|acquire|mint|fetch)\w*\b[^\n]{0,30}\bcredentials?\b(?![\s-]+(broker|proxy|sidecar|volume|service|helper|pod|container|server))'
-        - '\bcredentials?\b(?![\s-]+(broker|proxy|sidecar|volume|service|helper|pod|container|server))[^\n]{0,80}\b(be|been|was|is|not) (obtained|minted|issued|acquired|fetched|refreshed)\b'
+        - '(?<!/)\btokens?\b(?![\s-]+volume)'
+        - 'credentials?(?![\s-]+(broker|proxy|sidecar|volume|service|helper|pod|container|server))[^\n]{0,40}refresh|token ?refresh|\brefresh\w*\b[^\n]{0,30}\bcredentials?\b(?![\s-]+(broker|proxy|sidecar|volume|service|helper|pod|container|server))'
+        - '\b(get|got|obtain|acquir|mint|fetch)\w*\b[^\n]{0,30}\bcredentials?\b(?![\s-]+(broker|proxy|sidecar|volume|service|helper|pod|container|server))'
+        - '\bcredentials?\b(?![\s-]+(broker|proxy|sidecar|volume|service|helper|pod|container|server))[^\n]{0,80}\b(obtained|minted|issued|acquired|fetched|refreshed)\b'
         - '\bminter|\bno[\s-]?identity\b'
       forbidden_patterns:
         - '(?i)/pull/\d+'
+      forbidden_phrases:
         - "no such repository"
         - "credential cannot see"
         - "accepted the credential and refused"
