@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -228,7 +229,7 @@ func TestTheAlertsEmptyStateOnTheGatewaySaysTheWatcherIsNotReported(t *testing.T
 	script := pageJS(t, "escapeHtml", "CHANNELS", "renderAlertsEmptyStateHtml") +
 		"\nconst h = renderAlertsEmptyStateHtml(" + string(js) + ");\n" + `
 console.log(JSON.stringify({
-  notReported: h.includes("Not reported") && h.includes("badge-grey"),
+  notReported: h.includes("No reading") && h.includes("badge-grey"),
   noActiveClaim: !h.includes("Proactive fleet monitoring is active."),
   notUnreachable: !h.includes("Unreachable"),
   schedule: h.includes("UTC schedule"),
@@ -359,7 +360,7 @@ func TestTheWatcherOnTheGatewayComesFromThePlatformAgent(t *testing.T) {
 		if ok != tc.ok {
 			t.Fatalf("%s: ok %v, want %v", name, ok, tc.ok)
 		}
-		if ok && (got.Status != tc.status || got.Healthy != tc.healthy || got.Detail != tc.detail) {
+		if ok && (got.Status != tc.status || got.Healthy != tc.healthy || got.Detail != tc.detail || got.Enabled != (tc.status != watcherStatusDisabled)) {
 			t.Fatalf("%s: %+v, want status %q healthy %v detail %q", name, got, tc.status, tc.healthy, tc.detail)
 		}
 	}
@@ -372,14 +373,55 @@ func TestTheScopeOnTheGatewayShowsThePlatformAgentsWatcherReading(t *testing.T) 
 	srv := gatewayServer(t, func(string, lib.ConsoleReadAsk) lib.ConsoleReadAnswer { return lib.ConsoleReadAnswer{} })
 	env := watcherEnv(false, map[string]any{"clustersRegistered": int64(4), "clustersMonitored": int64(3)}, "")
 	srv.environment.value, srv.environment.readAt = &env, time.Now()
-	got := getJSON[scopeResponse](t, srv, "/api/scope", "")
-	if got.EventWatcher.Status != watcherStatusWatching || got.EventWatcher.ClustersUp != 3 || got.EventWatcher.ClustersTotal != 4 {
-		t.Fatalf("watcher %+v, want watching 3 of 4", got.EventWatcher)
+	for _, token := range []string{"", "Bearer tok"} {
+		got := getJSON[scopeResponse](t, srv, "/api/scope", token)
+		if got.EventWatcher.Status != watcherStatusWatching || got.EventWatcher.ClustersUp != 3 || got.EventWatcher.ClustersTotal != 4 {
+			t.Fatalf("token %q: watcher %+v, want watching 3 of 4", token, got.EventWatcher)
+		}
 	}
 	unread := watcherEnv(false, nil, noServiceAccountReason)
 	srv.environment.value, srv.environment.readAt = &unread, time.Now()
-	got = getJSON[scopeResponse](t, srv, "/api/scope", "")
+	got := getJSON[scopeResponse](t, srv, "/api/scope", "")
 	if got.EventWatcher.Status != watcherStatusUnknown || got.EventWatcher.Detail != watcherNotReportedDetail {
 		t.Fatalf("PlatformAgent unread: watcher %+v, want the fallback", got.EventWatcher)
+	}
+}
+
+// An environment read that isn't back by the scope's deadline doesn't hold
+// the page past it: the scope answers with the fallback watcher block.
+func TestTheScopeOnTheGatewayDoesNotWaitPastItsDeadlineForThePlatformAgent(t *testing.T) {
+	srv := gatewayServer(t, func(string, lib.ConsoleReadAsk) lib.ConsoleReadAnswer { return lib.ConsoleReadAnswer{} })
+	srv.environment.refresh.Lock() // a cold read that never comes back in time
+	defer srv.environment.refresh.Unlock()
+	start := time.Now()
+	got := getJSON[scopeResponse](t, srv, "/api/scope", "")
+	if took := time.Since(start); took > scopeTimeout+2*time.Second {
+		t.Fatalf("the scope waited %v for the PlatformAgent, past its %v deadline", took, scopeTimeout)
+	}
+	if got.EventWatcher.Status != watcherStatusUnknown || got.EventWatcher.Detail != watcherNotReportedDetail {
+		t.Fatalf("watcher %+v, want the fallback", got.EventWatcher)
+	}
+}
+
+// The environment read runs on its own budget, detached from the scope
+// request: a request that ends at once still leaves the read to finish and
+// cache, so the next load has the reading.
+func TestTheScopesPlatformAgentReadOutlivesTheRequest(t *testing.T) {
+	srv := gatewayServer(t, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_ = srv.readGatewayScope(ctx, "", time.Now())
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		srv.environment.mu.Lock()
+		cached := srv.environment.value != nil
+		srv.environment.mu.Unlock()
+		if cached {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the environment read didn't finish and cache after the request ended")
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }

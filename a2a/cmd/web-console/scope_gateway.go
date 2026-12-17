@@ -40,7 +40,7 @@ const (
 	// every five minutes and drops a reading after two failed polls, and the
 	// console caches the PlatformAgent for environmentCacheTTL.
 	watcherAsOfSuffix        = " (as of the operator's reading, up to about 11 minutes old)"
-	watcherNotReportedDetail = "The console can't read the PlatformAgent, where the operator keeps the event watcher's status."
+	watcherNotReportedDetail = "The console couldn't read the PlatformAgent, where the operator keeps the event watcher's status."
 )
 
 // gatewayHealth is the status chip on the gateway: healthy when the bus is
@@ -75,10 +75,17 @@ func gatewayHealthDetail(err error) string {
 // why. A gateway that doesn't answer reads as unreachable.
 func (s *server) readGatewayScope(ctx context.Context, token string, now time.Time) scopeResponse {
 	// The event watcher block comes from the PlatformAgent the environment
-	// card already reads (#10224), read alongside the gateway's answer so a
-	// cold read doesn't hold the scope.
+	// card already reads (#10224). The read runs alongside the gateway's
+	// answer, on the environment card's own budget and detached from this
+	// request, so a cold read that outlasts the scope still finishes and
+	// caches for the next load; this request waits no longer than its own
+	// deadline and keeps the fallback if the read isn't back.
 	envc := make(chan environmentResponse, 1)
-	go func() { envc <- s.currentEnvironment(ctx) }()
+	go func() {
+		ectx, cancel := context.WithTimeout(context.WithoutCancel(ctx), environmentTimeout)
+		defer cancel()
+		envc <- s.currentEnvironment(ectx)
+	}()
 	out := s.readGatewayScopeAnswer(ctx, token, now)
 	select {
 	case env := <-envc:
@@ -127,8 +134,9 @@ func (s *server) readGatewayScopeAnswer(ctx context.Context, token string, now t
 // names no per-cluster profiles (the platform agent's own, gone with it), so
 // the profile columns are empty and every listed cluster is ready. Retiring
 // projects (#10228) are left out, as buildScopeResponse leaves out every
-// project not in scope. The event watcher isn't reported on the gateway yet
-// (#10224). With no answer, or an answer with no project, the page gets the
+// project not in scope. The event watcher block here is the gateway-health
+// fallback; readGatewayScope replaces it with the PlatformAgent's reading
+// (#10224) when the console can read that. With no answer, or an answer with no project, the page gets the
 // install's own cluster from the console's settings, as buildScopeResponse
 // does.
 func gatewayScopeResponse(cfg config, sc *lib.ConsoleScope, healthy bool, detail string, now time.Time) scopeResponse {

@@ -6247,7 +6247,8 @@
           !isWatching &&
           Boolean(ew.enabled) &&
           ew.status === "degraded";
-        // The A2A gateway doesn't report the watcher yet (#10224).
+        // No current reading of the watcher: the operator has none yet, or
+        // the console couldn't read the PlatformAgent (#10224).
         const isUnknown = hasWatcher && ew.status === "unknown";
         const ewBadgeCls =
           !hasWatcher || isUnknown
@@ -6260,7 +6261,7 @@
         const ewBadgeLabel = !hasWatcher
           ? "Loading"
           : isUnknown
-            ? "Not reported"
+            ? "No reading"
             : isWatching
               ? "Watching"
               : ew.enabled
@@ -6277,7 +6278,7 @@
         const alertsLeadText = !hasWatcher
           ? "Checking Kubernetes Event Watcher status. Scheduled daily fleet audits run on their UTC schedule below."
           : isUnknown
-            ? "This console doesn't see the Kubernetes Event Watcher's status yet. Scheduled daily fleet audits run on their UTC schedule below."
+            ? "There's no current reading of the Kubernetes Event Watcher's status. Scheduled daily fleet audits run on their UTC schedule below."
             : isWatching
               ? "Proactive fleet monitoring is active. New Kubernetes warning incidents appear here automatically, and scheduled daily fleet audits run on their UTC schedule below."
               : !ew.enabled
