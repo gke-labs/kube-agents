@@ -43,15 +43,15 @@ kube-agents components
 5. Scale profiles, manifests, and runner (`bench/scale/mock-profiles/`, `deploy/mock-fleet/`, `hack/mock_fleet.py`).
    Three declarative profiles (`small.yaml`, `medium-250.yaml`, `large-2500.yaml`) define fleet dimensions, a chaos default, and the limits of a two-tier verdict. The runner refuses a profile key it does not read, so a misspelled limit cannot pass by checking nothing.
 
-   The runner reads the measurements from the JSON object in `--measurements <path>`; it collects none itself. Tier 1 (`tier1_stability`) bounds `restarts`, `unmocked_egress`, `watcher_rss_mib` and `kube_proxy_rss_mib`. Tier 2 (`tier2_latency`) bounds `watcher_sync_seconds` and `paged_pod_walk_seconds`. A limit the profile sets is checked, and a limit it does not set is not.
+   The runner reads the measurements from the JSON object in `--measurements <path>`; it collects none itself, except that `--grade-only` reads `unmocked_egress` from the mock. Tier 1 (`tier1_stability`) bounds `restarts`, `unmocked_egress`, `watcher_rss_mib` and `kube_proxy_rss_mib`. Tier 2 (`tier2_latency`) bounds `watcher_sync_seconds` and `paged_pod_walk_seconds`. A limit the profile sets is checked, and a limit it does not set is not.
 
    | Tier 1 result                                 | `overall`    | Exit code |
    | --------------------------------------------- | ------------ | --------- |
    | A measurement breaks a limit, or is not valid | `FAIL`       | `1`       |
-   | No limit broken, a measurement is missing     | `UNMEASURED` | `0`       |
+   | No limit broken, a measurement is missing     | `UNMEASURED` | `1`       |
    | Every limit has a measurement inside it       | `PASS`       | `0`       |
 
-   A missing measurement does not pass as zero, but it does not fail the run: read `overall`, not only the exit code. Tier 2 reports `WARN` and never changes `overall` or the exit code. A profile that does not load, a measurements file that cannot be read, or an admin endpoint that refuses or does not answer is exit code `2` with one line on stderr.
+   A missing measurement does not pass as zero, and it fails the run. `--allow-unmeasured` makes `UNMEASURED` exit `0`, for an invocation that only applies a profile. Tier 2 reports `WARN` and never changes `overall` or the exit code. A profile that does not load, a measurements file that cannot be read, or an admin endpoint that refuses or does not answer is exit code `2` with one line on stderr.
 
 ## Usage
 
@@ -80,18 +80,32 @@ go -C mocks/fleet run . \
 python3 -m mocks.llm.server
 ```
 
-### Apply a profile and grade a run
+### Apply a profile, then grade the run
+
+Apply the profile before the run. No measurement exists yet, so allow the `UNMEASURED` verdict.
 
 ```bash
 python3 hack/mock_fleet.py \
   --profile medium-250 \
   --admin-url=http://127.0.0.1:8090 \
   --chaos \
+  --allow-unmeasured
+```
+
+This replaces the live config of the mock. A replace ends every open watch and sets the unmocked-egress count of the mock to zero. `--chaos` adds `429` throttling and oversize Pub/Sub batches to the applied config.
+
+After the run, grade it.
+
+```bash
+python3 hack/mock_fleet.py \
+  --profile medium-250 \
+  --admin-url=http://127.0.0.1:8090 \
+  --grade-only \
   --measurements=/tmp/measurements.json \
   --verdict-out=/tmp/verdict.json
 ```
 
-One invocation replaces the live config of the mock and then grades the measurements file, in that order. A replace ends every open watch and sets the unmocked-egress count of the mock to zero, so the invocation that grades a run also resets the mock the run used. Read `/admin/stats` and write the measurements file before it. `--chaos` adds `429` throttling and oversize Pub/Sub batches to the applied config.
+`--grade-only` changes nothing on the mock. It reads the unmocked-egress count from `/admin/stats`, and that count replaces an `unmocked_egress` value in the file. The file supplies the other measurements. Without `--grade-only`, one invocation applies the profile and then grades the file, so the count of the mock is already zero and the file must supply `unmocked_egress`.
 
 ```bash
 python3 hack/mock_fleet.py \
@@ -103,7 +117,7 @@ This ends every open watch with `410` and injects Warning events into the cluste
 
 ### Run the mocks in a cluster
 
-The Kustomize manifests under `deploy/mock-fleet/` use locally built images (`mock-fleet:local` from `mocks/fleet/Dockerfile` and `mock-llm:local` from `mocks/llm/Dockerfile`, with `imagePullPolicy: IfNotPresent`). Build the two images and load them onto the nodes of a test cluster that takes side-loaded images, such as kind, then run `kubectl apply -k deploy/mock-fleet/`. The manifests create the two mocks in the `mock-fleet` namespace and change nothing in a kube-agents install: pointing an install at them (its proxy, its certificate bundle, its model endpoint) is not part of this change.
+The Kustomize manifests under `deploy/mock-fleet/` use locally built images (`mock-fleet:local` from `mocks/fleet/Dockerfile` and `mock-llm:local` from `mocks/llm/Dockerfile`, with `imagePullPolicy: IfNotPresent`). Build the two images and load them onto the nodes of a test cluster that takes side-loaded images, such as kind, then run `kubectl apply -k deploy/mock-fleet/`. Neither mock has authentication, so the manifests include a NetworkPolicy that lets only pods of the `mock-fleet` and `kubeagents-system` namespaces reach them; it has an effect only on a cluster that enforces NetworkPolicy. The manifests create the two mocks in the `mock-fleet` namespace and change nothing in a kube-agents install: pointing an install at them (its proxy, its certificate bundle, its model endpoint) is not part of this change.
 
 ## What ships
 

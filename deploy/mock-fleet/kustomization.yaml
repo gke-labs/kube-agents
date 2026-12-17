@@ -5,3 +5,4 @@ resources:
   - namespace.yaml
   - mock-fleet-deployment.yaml
   - mock-llm-deployment.yaml
+  - networkpolicy.yaml

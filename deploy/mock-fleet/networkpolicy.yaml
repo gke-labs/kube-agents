@@ -1,0 +1,31 @@
+# The mock fleet admin API and the mock LLM have no authentication. This
+# policy lets only the pods of this namespace and of the kube-agents install
+# namespace reach them. It has an effect only on a cluster that enforces
+# NetworkPolicy. A port-forward is not pod traffic and still reaches the pods.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mock-fleet-ingress
+  namespace: mock-fleet
+  labels:
+    app.kubernetes.io/part-of: kube-agents-mock-fleet
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchExpressions:
+              - key: kubernetes.io/metadata.name
+                operator: In
+                values:
+                  - mock-fleet
+                  - kubeagents-system
+      ports:
+        - port: 3128
+          protocol: TCP
+        - port: 8090
+          protocol: TCP
+        - port: 8080
+          protocol: TCP

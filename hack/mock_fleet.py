@@ -8,13 +8,19 @@ Loads a scale profile from bench/scale/mock-profiles/ and does one of:
                    a running mock fleet, with no change to its config;
   (default)        replace the config of a running mock fleet with the profile
                    (--chaos adds 429 throttling and oversize Pub/Sub batches),
-                   then grade the --measurements file against its limits.
+                   then grade the --measurements file against its limits;
+  --grade-only     grade with no change to the mock fleet, and take the
+                   unmocked egress count from its /admin/stats.
+
+A replace sets the unmocked egress count of the mock fleet to zero, so apply
+the profile before a run and use --grade-only after it.
 
 The verdict has two tiers. Tier 1 (tier1_stability: restarts, unmocked egress,
-RSS) decides `overall` and the exit code: 1 when a measurement breaks a limit,
-0 otherwise, also when a measurement is missing (`overall` is then
-UNMEASURED). Tier 2 (tier2_latency) reports only. A profile, file or admin
-error is exit code 2. docs/designs/mock-fleet-scale-twin.md has the detail.
+RSS) decides `overall` and the exit code: 0 for PASS, and 1 for FAIL (a
+measurement breaks a limit) and for UNMEASURED (a limit has no measurement).
+--allow-unmeasured makes UNMEASURED exit 0, for a run that only applies a
+profile. Tier 2 (tier2_latency) reports only. A profile, file or admin error
+is exit code 2. docs/designs/mock-fleet-scale-twin.md has the detail.
 """
 
 from __future__ import annotations
@@ -69,12 +75,14 @@ KEY_DESCRIPTION = "description"
 PROFILE_KEYS = frozenset({KEY_NAME, KEY_DESCRIPTION, KEY_FLEET, KEY_CHAOS, KEY_THRESHOLDS})
 CHAOS_KEYS = frozenset({KEY_THROTTLE_EVERY_N})
 
+METRIC_UNMOCKED_EGRESS = "unmocked_egress"
+
 # Each limit a profile may set, the measurement it bounds, and whether that
 # measurement is a count. A limit a profile does not set is not checked; a
 # limit it sets is checked, and a missing measurement is then UNMEASURED.
 TIER1_LIMITS = {
     "max_restarts": ("restarts", True),
-    "max_unmocked_egress": ("unmocked_egress", True),
+    "max_unmocked_egress": (METRIC_UNMOCKED_EGRESS, True),
     "max_watcher_rss_mib": ("watcher_rss_mib", False),
     "max_kube_proxy_rss_mib": ("kube_proxy_rss_mib", False),
 }
@@ -83,6 +91,9 @@ TIER2_LIMITS = {
     "max_paged_pod_walk_seconds": ("paged_pod_walk_seconds", False),
 }
 TIER_LIMITS = {KEY_TIER1: TIER1_LIMITS, KEY_TIER2: TIER2_LIMITS}
+
+STATS_UNMOCKED_REFUSALS = "unmocked_refusals"
+GRADE_ONLY_EXCLUDES = ("chaos", "trigger_chaos", "dry_run")
 
 VERDICT_PASS = "PASS"
 VERDICT_FAIL = "FAIL"
@@ -400,6 +411,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Print the resolved runtime config without contacting --admin-url.",
     )
     parser.add_argument(
+        "--grade-only",
+        action="store_true",
+        help="Grade the measurements with no change to the mock fleet; the unmocked egress count comes from its /admin/stats.",
+    )
+    parser.add_argument(
+        "--allow-unmeasured",
+        action="store_true",
+        help="Exit 0 when a tier 1 limit has no measurement (overall UNMEASURED); without it that is exit 1.",
+    )
+    parser.add_argument(
         "--verdict-out",
         default="",
         help="Optional path to write the two-tier JSON verdict.",
@@ -426,7 +447,17 @@ def _load_measurements(path: str) -> dict[str, Any]:
     return loaded
 
 
+def read_unmocked_egress(admin_url: str, *, timeout: float = DEFAULT_HTTP_TIMEOUT_SECONDS) -> Any:
+    """Return the unmocked egress count of a running mock fleet, or None when its stats have none."""
+    return _admin_request(admin_url, ADMIN_STATS_PATH, timeout=timeout).get(STATS_UNMOCKED_REFUSALS)
+
+
 def _run(args: argparse.Namespace) -> int:
+    if args.grade_only:
+        clash = [name for name in GRADE_ONLY_EXCLUDES if getattr(args, name)]
+        if clash:
+            flags = ", ".join("--" + name.replace("_", "-") for name in clash)
+            raise ValueError(f"--grade-only changes nothing on the mock fleet; it cannot go with {flags}")
     profile = load_profile(args.profile)
     runtime_cfg = build_runtime_config(profile, chaos=args.chaos)
     if args.dry_run:
@@ -441,16 +472,27 @@ def _run(args: argparse.Namespace) -> int:
     # Read the measurements first: a file that is missing or not JSON stops
     # the run before the live config is replaced.
     measurements = _load_measurements(args.measurements)
-    started = time.monotonic()
-    apply_profile_to_admin(args.admin_url, profile, chaos=args.chaos)
-    measurements["apply_seconds"] = round(time.monotonic() - started, 3)
+    if args.grade_only:
+        # The mock fleet counted the refusals itself, so its count replaces
+        # one in the file. A stats object without the count leaves the
+        # measurement as the file has it.
+        counted = read_unmocked_egress(args.admin_url)
+        if counted is not None:
+            measurements[METRIC_UNMOCKED_EGRESS] = counted
+    else:
+        started = time.monotonic()
+        apply_profile_to_admin(args.admin_url, profile, chaos=args.chaos)
+        measurements["apply_seconds"] = round(time.monotonic() - started, 3)
 
     verdict = evaluate_verdict(profile, measurements)
     output = json.dumps(verdict, indent=2, allow_nan=False)
     if args.verdict_out:
         Path(args.verdict_out).write_text(output + "\n", encoding="utf-8")
     print(output)
-    return EXIT_VERDICT_FAIL if verdict["overall"] == VERDICT_FAIL else EXIT_VERDICT_PASS
+    overall = verdict["overall"]
+    if overall == VERDICT_PASS or (overall == VERDICT_UNMEASURED and args.allow_unmeasured):
+        return EXIT_VERDICT_PASS
+    return EXIT_VERDICT_FAIL
 
 
 if __name__ == "__main__":

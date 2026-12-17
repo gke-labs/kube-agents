@@ -213,7 +213,7 @@ class MockFleetRunnerTest(unittest.TestCase):
             url = f"http://127.0.0.1:{srv.server_address[1]}"
             buf = io.StringIO()
             with redirect_stdout(buf):
-                rc = mock_fleet.main(["--profile", "small", "--admin-url", url])
+                rc = mock_fleet.main(["--profile", "small", "--admin-url", url, "--allow-unmeasured"])
             verdict = json.loads(buf.getvalue())
             self.assertEqual(rc, mock_fleet.EXIT_VERDICT_PASS)
             self.assertEqual(verdict["overall"], mock_fleet.VERDICT_UNMEASURED)
@@ -352,6 +352,65 @@ class MainExitCodeTest(unittest.TestCase):
         code, out, _ = self._main("--profile", "small", "--admin-url", self.url, "--measurements", measurements)
         self.assertEqual(code, mock_fleet.EXIT_VERDICT_PASS)
         self.assertEqual(json.loads(out)["overall"], mock_fleet.VERDICT_PASS)
+
+    def test_a_missing_measurement_exits_1_unless_it_is_allowed(self) -> None:
+        partial = dict(GOOD_MEASUREMENTS)
+        del partial["restarts"]
+        cases = {"no file": [], "a file without restarts": ["--measurements", self._write("m.json", json.dumps(partial))]}
+        for name, extra in cases.items():
+            with self.subTest(name):
+                code, out, _ = self._main("--profile", "small", "--admin-url", self.url, *extra)
+                self.assertEqual(json.loads(out)["overall"], mock_fleet.VERDICT_UNMEASURED)
+                self.assertEqual(code, mock_fleet.EXIT_VERDICT_FAIL)
+                code, out, _ = self._main("--profile", "small", "--admin-url", self.url, "--allow-unmeasured", *extra)
+                self.assertEqual(json.loads(out)["overall"], mock_fleet.VERDICT_UNMEASURED)
+                self.assertEqual(code, mock_fleet.EXIT_VERDICT_PASS)
+
+    def test_allow_unmeasured_does_not_pass_a_broken_limit(self) -> None:
+        measurements = self._write("m.json", json.dumps({"restarts": 3}))
+        code, out, _ = self._main(
+            "--profile", "small", "--admin-url", self.url, "--allow-unmeasured", "--measurements", measurements
+        )
+        self.assertEqual(json.loads(out)["overall"], mock_fleet.VERDICT_FAIL)
+        self.assertEqual(code, mock_fleet.EXIT_VERDICT_FAIL)
+
+    def test_grade_only_changes_nothing_and_reads_the_count_of_the_mock(self) -> None:
+        without_egress = dict(GOOD_MEASUREMENTS)
+        del without_egress["unmocked_egress"]
+        measurements = self._write("m.json", json.dumps(without_egress))
+        argv = ("--profile", "small", "--admin-url", self.url, "--grade-only", "--measurements", measurements)
+
+        _FakeAdminHandler.state["unmocked_refusals"] = 0
+        code, out, _ = self._main(*argv)
+        verdict = json.loads(out)
+        self.assertEqual((code, verdict["overall"]), (mock_fleet.EXIT_VERDICT_PASS, mock_fleet.VERDICT_PASS))
+        self.assertEqual(verdict["measurements"]["unmocked_egress"], 0)
+        self.assertNotIn("apply_seconds", verdict["measurements"])
+
+        _FakeAdminHandler.state["unmocked_refusals"] = 4
+        code, out, _ = self._main(*argv)
+        verdict = json.loads(out)
+        self.assertEqual((code, verdict["overall"]), (mock_fleet.EXIT_VERDICT_FAIL, mock_fleet.VERDICT_FAIL))
+        self.assertIn("unmocked_egress=4", verdict["tier1_stability"]["failures"][0])
+
+        # The count of the mock replaces a count in the file.
+        stale = self._write("stale.json", json.dumps(GOOD_MEASUREMENTS))
+        code, out, _ = self._main("--profile", "small", "--admin-url", self.url, "--grade-only", "--measurements", stale)
+        self.assertEqual(code, mock_fleet.EXIT_VERDICT_FAIL)
+        self.assertEqual(json.loads(out)["measurements"]["unmocked_egress"], 4)
+
+        self.assertNotIn("applies", _FakeAdminHandler.state)
+        self.assertEqual(_FakeAdminHandler.state["config"], {"clusters": 1})
+
+    def test_grade_only_refuses_a_flag_that_changes_the_mock(self) -> None:
+        for flag in ("--chaos", "--trigger-chaos", "--dry-run"):
+            with self.subTest(flag):
+                code, out, err = self._main("--profile", "small", "--admin-url", self.url, "--grade-only", flag)
+                self.assertEqual(code, mock_fleet.EXIT_USAGE)
+                self.assertEqual(out, "")
+                self.assertIn(flag, err)
+        self.assertNotIn("applies", _FakeAdminHandler.state)
+        self.assertNotIn("expired", _FakeAdminHandler.state)
 
     def test_a_bad_measurements_file_exits_2_before_the_apply(self) -> None:
         cases = {
