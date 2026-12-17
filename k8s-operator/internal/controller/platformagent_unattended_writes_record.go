@@ -419,6 +419,7 @@ func (r *PlatformAgentReconciler) unattendedWritesOfThisPass(ctx context.Context
 		agent.Status.UnattendedWrites = record.DeepCopy()
 	}
 	writes, problems = unattendedWrites(use, shipped)
+	problems.noRow = unattendedRepositoriesWithNoRow(use, fresh.Spec.Integration)
 	problems.unused, problems.policy = unused, read.why()
 	if (len(unused) > 0 || (record != nil && record.Policy != nil && !record.Settled)) && !read.inForce() {
 		// Nothing watches the admission policy: look again for it, also with
