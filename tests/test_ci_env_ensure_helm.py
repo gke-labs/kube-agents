@@ -3,8 +3,9 @@
 The pre-record check calls it as `ensure_helm >&2 || true`, which turns errexit
 off inside the function, so each step has to be checked by the function itself.
 These tests run the real function against a fake download: a tarball whose
-checksum does not match must leave no binary, no cache directory and nothing on
-PATH, whatever the caller's set -e; one that matches is unpacked and used.
+checksum does not match must leave no helm in the cache, no staging directory
+and nothing on PATH, whatever the caller's set -e; one that matches is unpacked
+and used.
 """
 
 from __future__ import annotations
@@ -22,7 +23,7 @@ import unittest
 import uuid
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from _lift_shell import lift_function  # noqa: E402
+from _lift_shell import lift_constant, lift_function  # noqa: E402
 
 _ROOT = pathlib.Path(__file__).resolve().parents[1]
 _CI_ENV = _ROOT / "hack" / "ci-env.sh"
@@ -87,13 +88,21 @@ class EnsureHelmVerifiesTest(unittest.TestCase):
         self.version = f"v0.0.0-test-{uuid.uuid4().hex[:8]}"
         self.cache = pathlib.Path(f"/tmp/kube-agents-helm-{self.version}-amd64")
         self.addCleanup(shutil.rmtree, self.cache, True)
+        # A call killed mid-unpack leaves its staging directory, as a killed job would.
+        self.addCleanup(self._remove_staging)
+
+    def _remove_staging(self):
+        for stage in self.cache.parent.glob(self.cache.name + ".stage.*"):
+            shutil.rmtree(stage, True)
 
     def _run(self, sha: str, errexit: bool, kill_in_tar: bool = False) -> subprocess.CompletedProcess:
         script = (
             ("set -euo pipefail\n" if errexit else "")
             + f'HELM_VERSION="{self.version}"\nHELM_SHA256_LINUX_AMD64="{sha}"\n'
             + 'HELM_SHA256_LINUX_ARM64="unused"\nHELM_DOWNLOAD_RETRIES=1\n'
-            + "HELM_DOWNLOAD_CONNECT_TIMEOUT=20\nHELM_DOWNLOAD_MAX_SECONDS=120\n"
+            # The time bounds as ci-env.sh declares them, so a change there reaches the test.
+            + lift_constant("HELM_DOWNLOAD_CONNECT_TIMEOUT", _CI_ENV.read_text(), _CI_ENV)
+            + lift_constant("HELM_DOWNLOAD_MAX_SECONDS", _CI_ENV.read_text(), _CI_ENV)
             + lift_function("ensure_helm", _CI_ENV.read_text(), _CI_ENV)
             # The pre-record check's own call shape.
             + '\nensure_helm >&2 || echo "ensure_helm failed"\n'
@@ -146,6 +155,11 @@ class EnsureHelmVerifiesTest(unittest.TestCase):
         killed = self._run(self.sha, errexit=True, kill_in_tar=True)
         self.assertNotEqual(killed.returncode, 0, "the fake tar killed the calling shell")
         self.assertFalse((self.cache / "helm").exists(), "a half-written helm reached the cache")
+        # The partial stayed in the killed call's staging directory; drop it so the
+        # next call's no-staging check reads only what that call leaves.
+        stages = list(self.cache.parent.glob(self.cache.name + ".stage.*"))
+        self.assertEqual(len(stages), 1, "the partial helm should be in the killed call's staging")
+        self._remove_staging()
         # The next call downloads and verifies again, and uses the real binary.
         result = self._run(self.sha, errexit=True)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -155,8 +169,9 @@ class EnsureHelmVerifiesTest(unittest.TestCase):
     def test_the_download_is_time_bounded(self):
         self._run(self.sha, errexit=True)
         args = self.curl_args.read_text().split()
-        self.assertEqual(args[args.index("--max-time") + 1], "120")
-        self.assertEqual(args[args.index("--connect-timeout") + 1], "20")
+        # Positive bounds: curl reads 0 as "no limit".
+        self.assertGreater(int(args[args.index("--max-time") + 1]), 0)
+        self.assertGreater(int(args[args.index("--connect-timeout") + 1]), 0)
 
     def test_a_matching_checksum_is_unpacked_and_used(self):
         result = self._run(self.sha, errexit=True)
