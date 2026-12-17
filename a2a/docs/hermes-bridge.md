@@ -926,7 +926,11 @@ a status message is the bridge's own text. There are two passes:
      Secret cut there is not read. YAML cut before a scope's kind line is not read either. The
      connection settings `username`, `user`, `host`, `port` and `database` are skipped, and so
      is a service account token Secret's `namespace`, or the `namespace` of any Secret cut before
-     its `type` was read.
+     its `type` was read. JSON and YAML Secrets alike are read from the first 8 MiB of each of a
+     result's strings (`ToolResultParseCap`). Only a YAML list item whose own kind is Secret is
+     read for its lines, and each line is read for at most two items (the Secret it falls in and,
+     inside that Secret's data, the innermost Secret manifest embedded there), so the reads stay
+     linear however the items nest, and every Secret item is read.
    - **Shape-caught values.** A value a shape rule catches in a result's text, but only where the
      key, flag or prose noun in front of it names a credential outright (password, passwd,
      passphrase, token, api key, secret as a key's last component, with a digit or a value
@@ -934,7 +938,9 @@ a status message is the bridge's own text. There are two passes:
      password, a password flag, an `Authorization` header pair). JSON text is read both as a
      structure and as text, so a pair that spans fields or list items (an env entry's name and
      value, a flag and its value in `args`, a header list) is caught from `-o json` as from
-     `-o yaml`. In that text each string holding an escaped line break inside it is emptied (it is read as text of its own), so one line's value never runs into the next; a string whose escaped breaks only trail it is kept, so its value is still paired. A string under a JSON key that names a credential outright counts too, as
+     `-o yaml`. The shape rules read up to 1 MiB of a result's text, and the values read out of
+     its strings (JSON on a line of its own after other output) get a second 1 MiB of their own,
+     so a large value found in one string doesn't leave a later string's own text unread. In that text each string holding an escaped line break inside it is emptied (it is read as text of its own), so one line's value never runs into the next; a string whose escaped breaks only trail it is kept, so its value is still paired. A string under a JSON key that names a credential outright counts too, as
      decoded, and also with its quotes and trailing punctuation taken off when that changes it,
      unless the whole string is a state word (`disabled`, `required`) or an upper-case environment
      variable reference (`${DB_PASSWORD}`). The bare word secret, a plural (`Mountable secrets`)
