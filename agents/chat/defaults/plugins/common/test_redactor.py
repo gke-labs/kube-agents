@@ -919,11 +919,11 @@ class TestJwtOverlap(unittest.TestCase):
                 self.assertLess(time.perf_counter() - start, 8.0)
 
 
-def scales_linearly(call, text, *, deadline=60.0, max_ratio=8.0, repetitions=3):
+def scales_linearly(call, text, *, deadline=60.0, max_ratio=8.0, repetitions=3, readings=2):
     """Whether `call(text)` takes time linear in `text`: the full text against a
     quarter of it, in the same process, each timed best of `repetitions`.
 
-    A ratio, not a wall-clock bound, so a loaded runner slows both readings
+    A ratio, not a wall-clock bound, so a loaded runner slows both sizes
     alike and the answer stays the same (#9879, as #9830 did for the broker).
     The two sizes are timed in turn, not in two blocks, so a burst of load
     lands on both. Linear is about 4 and quadratic about 16; `max_ratio` sits
@@ -931,6 +931,10 @@ def scales_linearly(call, text, *, deadline=60.0, max_ratio=8.0, repetitions=3):
     a child process (`finishes_within`), so a quadratic regression on the full
     text fails by name rather than running on. `text` must be four copies of
     its quarter, so the quarter is the same text, shorter.
+
+    The ratio is taken up to `readings` times, and only a ratio over the bound
+    every time fails: a burst of load on one reading can push it past 8, and
+    a quadratic call is past it on every reading.
     """
     quarter = text[: len(text) // 4]
     assert quarter * 4 == text, "scales_linearly needs a text that is four copies of its quarter"
@@ -942,11 +946,14 @@ def scales_linearly(call, text, *, deadline=60.0, max_ratio=8.0, repetitions=3):
         call(sample)
         return time.perf_counter() - started
 
-    full, part = [], []
-    for _ in range(repetitions):
-        full.append(timed(text))
-        part.append(timed(quarter))
-    return min(full) / min(part) < max_ratio
+    def ratio():
+        full, part = [], []
+        for _ in range(repetitions):
+            full.append(timed(text))
+            part.append(timed(quarter))
+        return min(full) / min(part)
+
+    return any(ratio() < max_ratio for _ in range(readings))
 
 
 class TestScalesLinearly(unittest.TestCase):
@@ -960,6 +967,41 @@ class TestScalesLinearly(unittest.TestCase):
     @staticmethod
     def quadratic(text):
         return sum(text.count(text[i]) for i in range(len(text)))
+
+    def test_one_loaded_reading_does_not_fail_a_linear_call(self):
+        """A burst of load on the full text's timings in one reading pushes that ratio past the bound;
+        the next reading, without it, decides. Timed by sleeps, so the machine's own load doesn't
+        decide it."""
+        seconds_per_char = 1e-6
+        burst_seconds = 0.5
+        full_size = len("ab" * 50_000)
+        timings = {"full": 0}
+
+        def linear_with_one_burst(text):
+            if len(text) == full_size:
+                timings["full"] += 1
+                if timings["full"] <= 3:  # the full text's three timings in the first reading
+                    time.sleep(burst_seconds)
+            time.sleep(len(text) * seconds_per_char)
+
+        # The deadline check is left out, so its run of the call can't take a burst wherever it runs
+        # inline rather than in a child process.
+        with unittest.mock.patch(f"{__name__}.finishes_within", return_value=True):
+            self.assertTrue(scales_linearly(linear_with_one_burst, "ab" * 50_000))
+        self.assertEqual(timings["full"], 6, "the ratio was not read a second time")
+
+    def test_a_first_reading_under_the_bound_is_the_only_one(self):
+        timings = {"full": 0}
+        full_size = len("ab" * 50_000)
+
+        def linear(text):
+            if len(text) == full_size:
+                timings["full"] += 1
+            time.sleep(len(text) * 1e-6)
+
+        with unittest.mock.patch(f"{__name__}.finishes_within", return_value=True):
+            self.assertTrue(scales_linearly(linear, "ab" * 50_000))
+        self.assertEqual(timings["full"], 3, "a clean first reading took a second")
 
     def test_a_linear_call_passes_and_a_quadratic_one_fails(self):
         # Big enough that the quarter's reading is tens of milliseconds, more
