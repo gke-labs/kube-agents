@@ -701,7 +701,16 @@ type statusResponse struct {
 	Location     string         `json:"location"`
 	ChatPlatform string         `json:"chat_platform,omitempty"`
 	Agent        upstreamStatus `json:"agent"`
+	// Door is where this console sends its turns: "gateway" with
+	// webConsole.gatewayTurns on (the A2A gateway's console door), else
+	// "agent-api". The page reads it to say what it is talking to.
+	Door string `json:"door"`
 }
+
+const (
+	doorGateway  = "gateway"
+	doorAgentAPI = "agent-api"
+)
 
 func (s *server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), probeTimeout)
@@ -722,7 +731,16 @@ func (s *server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		Location:     s.cfg.Location,
 		ChatPlatform: s.cfg.ChatPlatform,
 		Agent:        agent,
+		Door:         s.doorName(),
 	})
+}
+
+// doorName is the status's door: the gateway's when the console door is on.
+func (s *server) doorName() string {
+	if s.door != nil {
+		return doorGateway
+	}
+	return doorAgentAPI
 }
 
 // recentSession is the subset of a Hermes session row the page shows.

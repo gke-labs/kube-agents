@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"regexp"
 	"strings"
 	"sync"
@@ -326,5 +328,19 @@ func TestAnAgentSessionReplyStaysOnTheAgentAPIDoor(t *testing.T) {
 	}
 	if len(*got) != 0 {
 		t.Fatalf("an agent-session reply went to the console door: %+v", *got)
+	}
+}
+
+// The status says which door the console's turns use, so the page can say
+// what it is talking to.
+func TestTheStatusNamesTheDoor(t *testing.T) {
+	_, srv := setupServer(t)
+	if got := decode[statusResponse](t, serve(srv.routes(), httptest.NewRequest(http.MethodGet, "http://localhost:8080/api/status", nil))); got.Door != doorAgentAPI {
+		t.Fatalf("door off: %q", got.Door)
+	}
+	s := startDoorServer(t)
+	srv.door = testDoor(t, s.ClientURL())
+	if got := decode[statusResponse](t, serve(srv.routes(), httptest.NewRequest(http.MethodGet, "http://localhost:8080/api/status", nil))); got.Door != doorGateway {
+		t.Fatalf("door on: %q", got.Door)
 	}
 }
