@@ -4,15 +4,20 @@
 import pathlib
 import yaml
 
+# Held on ubuntu:24.04 (latest LTS is ubuntu:26.04) to match the repository's
+# ubuntu-24.04 workflow pin (.github/workflows/python-tests.yml) and the
+# live-verified eval-runner runs; lift once verified on ubuntu:26.04 with
+# docker.io and docker-buildx.
+SANDBOX_IMAGE = "ubuntu:24.04"
+AGENT_CLUSTER_PLACEHOLDER_PREFIX = "{{AGENT_CLUSTER_"
 CAP2_TASK = "session-front-door-cap-busy-notice"
 API_TASK = "chat-question-typed-answer-fresh-session"
 SKIP_TASKS = {
-    "profile-delegates-a-read-and-uses-it",
-    "session-delegates-to-the-profile-asked-for",
     CAP2_TASK,
     API_TASK,
 }
 FORGE_VERIFIERS = {
+    "broker_vcs_request",
     "ledger_issue_contains",
     "pull_request_opened",
     "github_writes",
@@ -32,13 +37,31 @@ def has_forge_verifier(obj):
     return False
 
 
+def has_agent_cluster_placeholder(obj):
+    if isinstance(obj, str):
+        return AGENT_CLUSTER_PLACEHOLDER_PREFIX in obj
+    if isinstance(obj, dict):
+        return any(has_agent_cluster_placeholder(v) for v in obj.values())
+    if isinstance(obj, list):
+        return any(has_agent_cluster_placeholder(v) for v in obj)
+    return False
+
+
 def is_kind_task(path):
     if path.parent.name in SKIP_TASKS:
         return False
     task = yaml.safe_load(path.read_text()) or {}
     if (task.get("infrastructure") or {}).get("deployer") != "noop":
         return False
-    if task.get("fixtures") or task.get("expected_fail") or task.get("scope_exclude") or task.get("requires_route"):
+    if (
+        task.get("fixtures")
+        or task.get("expected_fail")
+        or task.get("scope_exclude")
+        or task.get("scope_hold")
+        or task.get("requires_route")
+    ):
+        return False
+    if has_agent_cluster_placeholder(task):
         return False
     return not has_forge_verifier(task)
 
@@ -55,7 +78,7 @@ def make_eval(case_id, prefix=()):
 def make_eval_set(name, evals, setup_prefix=()):
     return {
         "name": name,
-        "image": "ubuntu:24.04",
+        "image": SANDBOX_IMAGE,
         "prebuild": "kube-agents-images",
         "resources": [
             {"type": "sandbox", "limits": {"cpu": "2", "memory": "4Gi"}},
@@ -79,17 +102,23 @@ if pathlib.Path(f"bench/tasks/{API_TASK}/task.yaml").exists():
 manifest = {
     "prebuilds": {
         "kube-agents-images": {
-            "image": "ubuntu:24.04",
+            "image": SANDBOX_IMAGE,
             "command": ["bash", ".evals/build-images.sh"],
             "timeoutSeconds": 3600,
             "paths": [
-                "deploy/**",
-                "k8s-operator/**",
+                ".dockerignore",
+                ".evals/build-images.sh",
+                "LICENSE",
                 "a2a/**",
                 "agents/**",
-                "charts/**",
-                "kube-proxy/**",
+                "bench/kube_agents_bench/shell_words.py",
+                "deploy/**",
+                "hack/go_fetch_retry.sh",
+                "hack/licenses/**",
                 "k8s-api-proxy/**",
+                "k8s-operator/**",
+                "kube-proxy/**",
+                "scripts/generate_sop_geography.py",
                 "tags.env",
             ],
             "resources": [

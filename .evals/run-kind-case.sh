@@ -37,4 +37,4 @@ if [ -n "${RESULT_FILE}" ] && [ -s "${RESULT_FILE}" ]; then
 fi
 
 echo "ERROR: devops-bench produced no results.json for ${CASE_ID} (exit ${BENCH_RC})" >&2
-exit "${BENCH_RC:-1}"
+exit "$((BENCH_RC != 0 ? BENCH_RC : 1))"

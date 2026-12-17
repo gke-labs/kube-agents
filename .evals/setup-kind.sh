@@ -5,6 +5,13 @@ LOG_FILE="/tmp/kind-up.log"
 CLUSTER="kube-agents-eval"
 CTX="kind-${CLUSTER}"
 NS="kubeagents-system"
+# Held on v0.27.0 (default k8s v1.32.2) because eval-runner's EVAL_KIND_CONFIG
+# sets runtimeConfig admissionregistration.k8s.io/v1alpha1=true and this script
+# patches mutatingadmissionpolicy.v1alpha1.admissionregistration.k8s.io;
+# kind v0.33.0 defaults to k8s v1.37.0 where MutatingAdmissionPolicy is v1.
+# Lift once eval-runner and this script are verified against kind v0.33.0.
+KIND_VERSION="v0.27.0"
+SANDBOX_DOCKERFILE="deploy/sandbox/Dockerfile"
 
 export DEBIAN_FRONTEND=noninteractive
 export PATH="/usr/local/bin:$HOME/.local/bin:$PATH"
@@ -37,9 +44,13 @@ for _ in $(seq 1 30); do docker info >/dev/null 2>&1 && break; sleep 2; done
 docker info >/dev/null 2>&1 || { echo "ERROR: Docker daemon not reachable" >&2; exit 1; }
 
 ARCH="$(dpkg --print-architecture)"
-command -v kind >/dev/null || { curl -fsSL --retry 5 "https://github.com/kubernetes-sigs/kind/releases/download/v0.27.0/kind-linux-${ARCH}" -o /usr/local/bin/kind && chmod +x /usr/local/bin/kind; }
-command -v kubectl >/dev/null || { curl -fsSL --retry 5 "https://dl.k8s.io/release/v1.32.2/bin/linux/${ARCH}/kubectl" -o /usr/local/bin/kubectl && chmod +x /usr/local/bin/kubectl; }
-command -v helm >/dev/null || { retry 4 bash -c "curl -fsSL --retry 5 https://get.helm.sh/helm-v3.21.4-linux-${ARCH}.tar.gz | tar -xz -C /tmp" && mv "/tmp/linux-${ARCH}/helm" /usr/local/bin/helm && chmod +x /usr/local/bin/helm; }
+KUBECTL_VERSION="$(sed -n 's/^ARG KUBECTL_VERSION=//p' "${SANDBOX_DOCKERFILE}")"
+HELM_VERSION="$(sed -n 's/^ARG HELM_VERSION=//p' "${SANDBOX_DOCKERFILE}")"
+[ -n "${KUBECTL_VERSION}" ] || { echo "ERROR: KUBECTL_VERSION not found in ${SANDBOX_DOCKERFILE}" >&2; exit 1; }
+[ -n "${HELM_VERSION}" ] || { echo "ERROR: HELM_VERSION not found in ${SANDBOX_DOCKERFILE}" >&2; exit 1; }
+command -v kind >/dev/null || { curl -fsSL --retry 5 "https://github.com/kubernetes-sigs/kind/releases/download/${KIND_VERSION}/kind-linux-${ARCH}" -o /usr/local/bin/kind && chmod +x /usr/local/bin/kind; }
+command -v kubectl >/dev/null || { curl -fsSL --retry 5 "https://dl.k8s.io/release/v${KUBECTL_VERSION}/bin/linux/${ARCH}/kubectl" -o /usr/local/bin/kubectl && chmod +x /usr/local/bin/kubectl; }
+command -v helm >/dev/null || { retry 4 bash -c "curl -fsSL --retry 5 https://get.helm.sh/helm-v${HELM_VERSION}-linux-${ARCH}.tar.gz | tar -xz -C /tmp" && mv "/tmp/linux-${ARCH}/helm" /usr/local/bin/helm && chmod +x /usr/local/bin/helm; }
 command -v uv >/dev/null || retry 5 bash -c "curl -LsSf --retry 5 https://astral.sh/uv/install.sh | sh"
 
 echo "==> [t=${SECONDS}s] creating kind cluster ${CLUSTER}" | tee -a "${LOG_FILE}"
@@ -115,17 +126,25 @@ kubectl --context "${CTX}" -n "${NS}" patch platformagent platform-agent --type 
 echo "==> [t=${SECONDS}s] waiting for workloads, inject door, and hermes-bridge" | tee -a "${LOG_FILE}"
 kubectl --context "${CTX}" -n "${NS}" rollout status deployment/litellm --timeout=300s >>"${LOG_FILE}" 2>&1
 kubectl --context "${CTX}" -n "${NS}" wait --for=condition=InferenceKeysServed=True platformagent/platform-agent --timeout=300s >>"${LOG_FILE}" 2>&1
+litellm_key_ready=0
 for _ in $(seq 1 90); do
-  [ "$(kubectl --context "${CTX}" -n "${NS}" get deploy/platform-agent-gateway -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="LITELLM_API_KEY")].name}' 2>/dev/null || true)" = "LITELLM_API_KEY" ] && break
+  if [ "$(kubectl --context "${CTX}" -n "${NS}" get deploy/platform-agent-gateway -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="LITELLM_API_KEY")].name}' 2>/dev/null || true)" = "LITELLM_API_KEY" ]; then
+    litellm_key_ready=1; break
+  fi
   sleep 2
 done
+[ "${litellm_key_ready}" = "1" ] || { echo "ERROR: LITELLM_API_KEY was not injected into deploy/platform-agent-gateway" | tee -a "${LOG_FILE}" >&2; exit 1; }
 for w in statefulset/platform-agent-a2a-nats deploy/platform-agent-a2a-callout deploy/platform-agent-credential-proxy deploy/platform-agent-gateway statefulset/platform-agent-shell deploy/platform-agent-a2a-gateway deploy/platform-agent-a2a-verifier; do
   kubectl --context "${CTX}" -n "${NS}" rollout status "${w}" --timeout=300s >>"${LOG_FILE}" 2>&1
 done
+inject_ready=0
 for _ in $(seq 1 60); do
-  kubectl --context "${CTX}" -n "${NS}" get service/platform-agent-a2a-inject secret/platform-agent-a2a-inject >/dev/null 2>&1 && break
+  if kubectl --context "${CTX}" -n "${NS}" get service/platform-agent-a2a-inject secret/platform-agent-a2a-inject >/dev/null 2>&1; then
+    inject_ready=1; break
+  fi
   sleep 2
 done
+[ "${inject_ready}" = "1" ] || { echo "ERROR: platform-agent-a2a-inject service or secret did not appear" | tee -a "${LOG_FILE}" >&2; exit 1; }
 bridge_ready=0
 for _ in $(seq 1 60); do
   bridge_logs="$(kubectl --context "${CTX}" -n "${NS}" logs deploy/platform-agent-gateway -c hermes-bridge --tail=100 2>/dev/null || true)"
