@@ -119,7 +119,7 @@ flowchart TB
 
 </details>
 
-The gateway holds Google Chat and Slack, either or both. [Deployment topology](#deployment-topology) lists the pods.
+The gateway holds each chat interface you enable: Google Chat, Slack and Microsoft Teams. Teams moves off the gateway if you set `spec.integration.teams.backend` to `hermes`. [Deployment topology](#deployment-topology) lists the pods.
 
 ## The request flows
 
@@ -185,7 +185,7 @@ For production, prefer a **dedicated cluster** for the harness. The agent GSA ca
 ## Where to go next
 
 - [Platform Agent](/kube-agents/concepts/platform-agent/) — the persona, safety rails, and MCP wiring.
-- [ChatOps](/kube-agents/concepts/chatops/) — Google Chat and Slack ingress details.
+- [ChatOps](/kube-agents/concepts/chatops/) — Google Chat, Slack and Microsoft Teams ingress details.
 - [Declarative workflow](/kube-agents/concepts/declarative-workflow/) — how PR-based remediation is enforced.
 - [`docs/designs/agent-communication.md`](https://github.com/gke-labs/kube-agents/blob/main/docs/designs/agent-communication.md) — the design of record for inter-agent coordination: a file-based handover channel as its primary topic, still a proposal, and the kanban delegation the profiles use today.
 - [`docs/designs/spec-mode-switch.md`](https://github.com/gke-labs/kube-agents/blob/main/docs/designs/spec-mode-switch.md) — the design that introduced the A2A stack behind the now-deprecated `spec.mode` switch; [Deployment topology](#deployment-topology) above is the inventory of what runs.

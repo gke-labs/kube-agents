@@ -82,7 +82,7 @@ The NATS JetStream server (`<name>-a2a-nats`) the A2A stack is built on. Chat me
 
 ### A2A gateway
 
-The `<name>-a2a-gateway` Deployment. It holds the chat backends (Google Chat and Slack, either or both), publishes each message as a task, posts the answer and the progress of any card back into the thread, and answers a few commands itself. It holds no model. [Conversations through the A2A gateway](/kube-agents/concepts/chatops/#conversations-through-the-a2a-gateway) describes what it does in a thread.
+The `<name>-a2a-gateway` Deployment. It holds the chat backends (Google Chat, Slack and Microsoft Teams, whichever are enabled), publishes each message as a task, posts the answer and the progress of any card back into the thread, and answers a few commands itself. It holds no model. [Conversations through the A2A gateway](/kube-agents/concepts/chatops/#conversations-through-the-a2a-gateway) describes what it does in a thread.
 
 ### Hermes bridge
 

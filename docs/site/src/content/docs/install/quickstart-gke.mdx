@@ -132,7 +132,7 @@ Only run the real install after I say yes.
 
 5. **Talk to the agent.**
 
-   With Google Chat or Slack enabled, DM the app. Both are opt-in and off by default, so an install that enabled neither talks to the agent through the opt-in [web console](/kube-agents/deploy/web-console/) or over `kubectl exec`. The installer prints these two commands when you choose "None" at its chat prompt and again when it finishes, with your cluster, region, project and namespace already filled in:
+   With Google Chat or Slack enabled, DM the app. Both are opt-in and off by default, so an install that enabled neither talks to the agent through the opt-in [web console](/kube-agents/deploy/web-console/) or over `kubectl exec`. The installer has no Microsoft Teams option: Teams is enabled afterwards on the PlatformAgent (`spec.integration.teams.enabled`), and [Microsoft Teams app setup](/kube-agents/install/teams-app/) has the steps. The installer prints these two commands when you choose "None" at its chat prompt and again when it finishes, with your cluster, region, project and namespace already filled in:
 
    ```bash
    gcloud container clusters get-credentials <CLUSTER_NAME> --location <REGION> --project <PROJECT_ID> --dns-endpoint
@@ -171,7 +171,7 @@ Every install runs the A2A stack in front of the agent: the NATS bus, its auth c
    | `BusCredentialsReady` | `True` | `CalloutServing`       |
    | `NoChatPlatform`      | `True` | `NoChatPlatform`       |
 
-   `NoChatPlatform` is there because this install enabled no chat platform: it says where the agent's findings go instead, and goes away once you enable Google Chat or Slack. `A2AGateway` and `A2AVerifier` appear only when something needs a look. With no chat backend enabled the A2A gateway runs on the console door alone. `A2AGateway` `False` with `WaitingForReplica` appears only after an upgrade from an operator that ran no A2A gateway without a chat backend: the gateway is back at one replica, and that replica is not ready yet. `A2AVerifier` `False` with `VerifierNotReady` means no verifier replica is ready, and every task submitted meanwhile is refused.
+   `NoChatPlatform` is there because this install enabled no chat platform: it says where the agent's findings go instead, and goes away once you enable Google Chat, Slack or Microsoft Teams. Teams counts while the A2A gateway serves it. `A2AGateway` and `A2AVerifier` appear only when something needs a look. With no chat backend enabled the A2A gateway runs on the console door alone. `A2AGateway` `False` with `WaitingForReplica` appears only after an upgrade from an operator that ran no A2A gateway without a chat backend: the gateway is back at one replica, and that replica is not ready yet. `A2AVerifier` `False` with `VerifierNotReady` means no verifier replica is ready, and every task submitted meanwhile is refused.
 
    `BusCredentialsReady` `False` with `CalloutAbsent` means no auth callout is deployed and nothing can authenticate to the bus. With `CalloutUnavailable`, fewer than all callout replicas are ready on the current spec, which every rollout of the callout passes through; the message gives the counts, and only with none ready does the bus refuse every new connection. The [status reference](/kube-agents/operator/platformagent-crd/#status) has every condition.
 
@@ -209,7 +209,7 @@ Every install runs the A2A stack in front of the agent: the NATS bus, its auth c
    kubectl logs deployment/platform-agent-a2a-gateway -n kubeagents-system -c gateway | grep '"msg":"a2a gateway starting"'
    ```
 
-   `"backends":["slack"]` means the gateway holds Slack, and `"backends":["gchat","slack"]` means it holds Google Chat and Slack together. Either way, check the connection with the gateway steps in [Slack app setup](/kube-agents/install/slack-app/#verify). `"backends":["gchat"]` with Slack enabled means an operator from before Slack joined Google Chat on the gateway: Slack is then on the Hermes Slack platform, and step 4's check applies.
+   `"backends":["slack"]` means the gateway holds Slack, and `"backends":["gchat","slack"]` means it holds Google Chat and Slack together. Either way, check the connection with the gateway steps in [Slack app setup](/kube-agents/install/slack-app/#verify). `"backends":["gchat"]` with Slack enabled means an operator from before Slack joined Google Chat on the gateway: Slack is then on the Hermes Slack platform, and step 4's check applies. With Microsoft Teams on the gateway, the list also carries `"teams"` after these names; read it the same way.
 
    After two consecutive five-minute usage polls reading `kubeagents_a2a_gateway_slack_connected` as `0`, the `PlatformAgent` reports `SlackConnected=False` (`ConnectionFailed`) and `Degraded=True` (`SlackConnectionFailed`) without changing `Ready` or `phase`. The gateway pod stays `Running` and retries with a backoff, while its log carries the specific `auth.test` or Socket Mode error (for example `chat backend stopped; restarting it, the console stays up`).
 
