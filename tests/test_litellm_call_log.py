@@ -355,6 +355,14 @@ class ProviderReasonTest(unittest.TestCase):
         self.assertNotIn("nativeFinishReason", line)
         self.assertNotIn("safetyRatings", line, "a negligible, unblocked rating is not why the filter fired")
 
+    def test_a_prompt_block_logs_its_blocked_and_notable_prompt_ratings(self):
+        notable = {"category": "HARM_CATEGORY_HARASSMENT", "probability": "MEDIUM"}
+        body = _gemini_body(promptFeedback={"blockReason": "SAFETY", "safetyRatings": [_QUIET_RATING, notable, _BLOCKED_RATING]})
+        line = self.finished(_Response("content_filter"), original_response=body)
+        self.assertEqual("SAFETY", line["blockReason"])
+        self.assertEqual([{"blocked": True, "category": "HARM_CATEGORY_DANGEROUS_CONTENT", "probability": "HIGH"},
+                          {"category": "HARM_CATEGORY_HARASSMENT", "probability": "MEDIUM"}], line["safetyRatings"])
+
     def test_blocked_safety_ratings_are_read_from_the_response_object(self):
         nested = [[_BLOCKED_RATING, _QUIET_RATING]]
         for response in (_ReasonResponse("content_filter", safety=nested),
@@ -409,7 +417,7 @@ class ProviderReasonTest(unittest.TestCase):
                 self.assertEqual(expected, buf.getvalue())
 
     def test_hostile_reason_values_are_dropped_not_copied(self):
-        hostile = ["SAFETY " + _SECRET, "SAFETY\n", _SECRET, "A" * 65, "", 7, None, {"reason": _SECRET}, ["SAFETY"]]
+        hostile = ["SAFETY " + _SECRET, "SAFETY because you asked", "SAFETY\n", _SECRET, "A" * 65, "", 7, None, {"reason": _SECRET}, ["SAFETY"]]
         for value in hostile:
             with self.subTest(value=value):
                 rating = {"category": value, "probability": "HIGH", "blocked": True}
