@@ -792,7 +792,10 @@ class _LifecycleBase(unittest.TestCase):
         # otherwise; each run's argv goes to FAKE_PRERECORD_CALLS when set.
         self.prerecord = self.tmp / "prerecord_check.py"
         self.prerecord.write_text(textwrap.dedent("""\
-            import os, sys
+            import os, shutil, sys
+            seen = os.environ.get("FAKE_PRERECORD_HELM")
+            if seen:
+                open(seen, "w").write(shutil.which("helm") or "")
             calls = os.environ.get("FAKE_PRERECORD_CALLS")
             if calls:
                 open(calls, "a").write(" ".join(sys.argv[1:]) + "\\n")
@@ -822,7 +825,10 @@ class _LifecycleBase(unittest.TestCase):
             "_replay_checkout_commit", "_replay_lane_commit_source",
             "_replay_prerecord_check",
             "start_replay_shadow_collector", "signal_replay_shadow_collector", "wait_replay_shadow_collector"))
-        return ("set -euo pipefail\n" + constants + f"REPLAY_SHADOW_COLLECTOR_SCRIPT={str(self.fake)!r}\n"
+        # ensure_helm stands in for ci-env.sh's: it fetches nothing, and puts
+        # FAKE_HELM_DIR on PATH when a test names one.
+        ensure_helm = 'ensure_helm() { [ -z "${FAKE_HELM_DIR:-}" ] || export PATH="$FAKE_HELM_DIR:$PATH"; }\n'
+        return ("set -euo pipefail\n" + constants + ensure_helm + f"REPLAY_SHADOW_COLLECTOR_SCRIPT={str(self.fake)!r}\n"
                 + f"REPLAY_PRERECORD_CHECK_SCRIPT={str(self.prerecord)!r}\nREPLAY_PRERECORD_VERIFIER=/v.py\n"
                 + 'REPLAY_SHADOW_COLLECTOR_PID=""\n' + functions + body)
 
@@ -1052,6 +1058,23 @@ class ModeCollectorTest(_LifecycleBase):
         self.assertTrue(flags["--report"].endswith("/replay-prerecord-check.json"))
         # Its own budget ends before the outer bound, so it writes its report first.
         self.assertEqual(flags["--deadline-seconds"], "165")
+
+    def test_the_pre_record_check_runs_with_helm_on_its_path(self):
+        # hack/ci-eval-pr.sh never put helm on PATH, so the answer-path check
+        # read every night as "No such file or directory: 'helm'" (#9151).
+        helm_dir = self.tmp / "helm-bin"
+        helm_dir.mkdir()
+        (helm_dir / "helm").write_text("#!/bin/sh\nexit 0\n")
+        (helm_dir / "helm").chmod(0o755)
+        seen = self.tmp / "prerecord-helm"
+        self._start(FAKE_GCLOUD_ACCOUNT=_RECORDER, FAKE_DEPLOYED="record", FAKE_HELM_DIR=str(helm_dir),
+                    FAKE_PRERECORD_HELM=str(seen))
+        self._argv_pairs()
+        self.assertEqual(seen.read_text(), str(helm_dir / "helm"))
+
+    def test_ci_env_defines_the_helm_the_check_asks_for(self):
+        # The stand-in above replaces ci-env.sh's ensure_helm; this holds the name it stands in for.
+        self.assertIn("\nensure_helm() {", _CI_ENV.read_text())
 
     def test_only_a_recording_night_runs_the_pre_record_check(self):
         calls = self.tmp / "prerecord-calls"

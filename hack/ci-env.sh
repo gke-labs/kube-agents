@@ -1635,6 +1635,12 @@ _replay_lane_commit_source() {
 # fails the run.
 _replay_prerecord_check() {
   local namespace="$1" artifact_dir="$2" code=0 out bound=()
+  # The answer-path check reads the release with helm, and the script that runs
+  # this (hack/ci-eval-pr.sh) puts no helm on PATH: ci-deploy.sh's ensure_helm
+  # ran in its own process. Without it, every report-only night read the check
+  # as "No such file or directory: 'helm'". The same pinned helm and cache
+  # directory; a failed fetch leaves the check to report that read as before.
+  ensure_helm >&2 || true
   ! command -v timeout >/dev/null 2>&1 || bound=(timeout "${REPLAY_PRERECORD_TIMEOUT_SECONDS}")
   out="$(${bound[@]+"${bound[@]}"} python3 "${REPLAY_PRERECORD_CHECK_SCRIPT}" \
     --project "${PROJECT_ID:-}" --namespace "${namespace}" --context "${AGENT_CLUSTER_CONTEXT:-}" \
