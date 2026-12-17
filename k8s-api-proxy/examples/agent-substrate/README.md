@@ -10,7 +10,9 @@ match the token Substrate documents. The flags are described in the
 [module README](../../README.md), and the [egress gateway example](../egress-gateway/) covers the
 deployment questions that are the same for any gateway: the serving certificate, why the
 NetworkPolicy is not the boundary, and what the partition and the shared capacity do and do not
-isolate. The Service name here differs from that example's.
+isolate. The Service name here differs from that example's. What the proxy holds an actor to,
+beside what it holds a pod to, is in the module README's
+[caller contract](../../README.md#what-the-proxy-holds-each-caller-to).
 
 [`proxy.yaml`](proxy.yaml) holds the Kubernetes objects. The rule that makes the gateway inject
 the token is given twice, once per project: [`egress-policy-rules.yaml`](egress-policy-rules.yaml)
@@ -165,18 +167,18 @@ has to be published on a host with a publicly trusted certificate and Substrate'
 that host ([reaching the issuer][actor-jwts-issuer]); `--jwt-issuer` is then that URL and
 `--jwt-ca-file` is deleted.
 
-### Certificate binding
+### Certificate binding, and authority for one task
 
-A token the gateway bound to a client certificate carries `cnf`, and
-Substrate's guide says the upstream must compare it with the certificate on its connection. The
-proxy's `jwt` mode does not read `cnf`: it admits the token as a bearer token. A bound token that
-is stolen is therefore usable from any connection the NetworkPolicy admits, for the rest of its
-lifetime.
+A token the gateway bound to a client certificate carries `cnf`, and Substrate's guide says the
+upstream must compare it with the certificate on its connection. The proxy's `jwt` mode does not
+read `cnf`: it admits the token as a bearer token. A bound token that is stolen is therefore usable
+from any connection the NetworkPolicy admits, for the rest of its lifetime.
 
-### Authority for one task
+The token's claims name the actor, not a piece of work the actor was given, so the proxy can admit
+an actor but cannot limit a request to a task.
 
-The token names the actor, not a piece of work the actor was given,
-so the proxy can admit an actor but cannot limit a request to a task.
+The module README lists these beside what the proxy does not hold a pod to:
+[What the proxy holds each caller to](../../README.md#what-the-proxy-holds-each-caller-to).
 
 ### Revocation and a recreated actor
 

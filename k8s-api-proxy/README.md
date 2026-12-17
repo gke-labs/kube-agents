@@ -1,6 +1,6 @@
 # k8s-api-proxy
 
-The Kubernetes API proxy for the agent sandbox and A2A session pods (`<agent>-kube-proxy` deployment). Each caller's
+The Kubernetes API proxy for the shell sandbox, A2A session pods and `AgentProfile` workers (`<agent>-kube-proxy` deployment), and for sandbox runtimes outside kube-agents. Each caller's
 `kubectl` talks to it over cluster-routed URLs (`/clusters/<cluster-id>/...` by default, without `--upstream-url`), and the proxy
 authenticates the caller (a `CallerAuthenticator`; the binary defaults to `pkg/tokenreview`), applies a per-request policy
 (`pkg/k8sapiproxy/policy.go`), redacts Secret values (`pkg/k8sapiproxy/secrets.go`) and Config Connector node metadata values
@@ -12,6 +12,105 @@ structured audit records (`pkg/k8sapiproxy/audit.go`), Prometheus metrics
 (`pkg/k8sapiproxy/metrics.go`), and OpenTelemetry spans (`pkg/k8sapiproxy/telemetry.go`).
 `cmd/k8s-api-proxy` builds the standalone server binary from `pkg/proxyserver`, which holds its
 flags, environment variables and lifecycle.
+
+## What the proxy holds each caller to
+
+This section states what the code does for each kind of runtime that sends `kubectl` through the
+proxy. A "No" is a gap. The rest of this README, [`kube-proxy/README.md`](../kube-proxy/README.md)
+and the [examples](examples/) hold the mechanics, and
+[`docs/designs/kube-proxy.md`](../docs/designs/kube-proxy.md) the reasons. What an install's agent
+may do is the site's to state: the cells that link to its
+[security reference](../docs/site/src/content/docs/reference/security-and-iam.md#each-a2a-session-pod-is-its-own-bus-identity)
+are stated there.
+
+| Runtime                                   | Binary          | The deployment the rows describe                                                                               |
+| ----------------------------------------- | --------------- | -------------------------------------------------------------------------------------------------------------- |
+| Profile worker pods                       | `kube-proxy`    | `<agent>-kube-proxy` as the operator renders it in an install with `AgentProfile` identities                   |
+| Shell sandbox and session pods            | `kube-proxy`    | The same Deployment: the `<agent>-shell` pod, and the A2A session pods while their cluster view is on          |
+| Agent Substrate actors, AX tasks included | `k8s-api-proxy` | [`examples/agent-substrate/proxy.yaml`](examples/agent-substrate/proxy.yaml), with the flags that file carries |
+
+The proxy has no code for one sandbox runtime. A pod of any runtime that presents a projected
+ServiceAccount token is a TokenReview caller on the second row's terms, once its ServiceAccount is
+in `--allowed-callers` and the proxy can `get` pods in its namespace. The third row holds for the
+example's flags only: another `--jwt-*` set changes who is admitted and what the identity is.
+
+### Authentication and identity
+
+|                            | Profile worker pod                                                                                                                       | Shell sandbox or session pod                                                                   | Agent Substrate actor                                                                                                                                                                                                          |
+| -------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Credential                 | The pod's projected ServiceAccount token, for the profile audience                                                                       | The pod's projected ServiceAccount token, for the proxy's own audience or the session audience | A JWT the egress gateway puts in place of the actor's placeholder; the actor holds none                                                                                                                                        |
+| How it is checked          | A TokenReview on the host cluster (`token-review`)                                                                                       | The same                                                                                       | Signature against the issuer's key set, then `iss`, `aud` and `exp` (`jwt`)                                                                                                                                                    |
+| Who is admitted            | The usernames that are keys of the profile identity map                                                                                  | The usernames in `--allowed-callers` (the shell's ServiceAccount) and in the session callers   | Every token the issuer signs for the audience whose `sub` starts with `actor/` and whose atespace is in `--jwt-allowed-partitions`                                                                                             |
+| Held to where it came from | By IP address: the request's TCP peer must be an address of the pod the token was issued to, so anything that shares that address passes | The same                                                                                       | No. The token is admitted from any connection that reaches the proxy, and its certificate binding claim (`cnf`) is not read ([the example](examples/agent-substrate/README.md#certificate-binding-and-authority-for-one-task)) |
+| Username                   | `system:serviceaccount:<namespace>:<name>`                                                                                               | The same                                                                                       | The token's `sub`, `actor/<atespace>/<name>`                                                                                                                                                                                   |
+| UID                        | The TokenReview's `user.uid`                                                                                                             | The same                                                                                       | `actorUID` under the token's `actor.ate.dev` claim, which can be a deleted actor's for a time ([the example](examples/agent-substrate/README.md#revocation-and-a-recreated-actor))                                             |
+| Partition                  | None                                                                                                                                     | None                                                                                           | The actor's atespace, `atespace` under the same claim; a token without it is refused                                                                                                                                           |
+| Also verified              | The pod's name and UID, and the groups, from the TokenReview                                                                             | The same                                                                                       | Nothing: no groups claim is configured                                                                                                                                                                                         |
+
+`jwt` refuses a Kubernetes ServiceAccount token, and a token `token-review` accepted and then
+refused on the pod check goes to no other authenticator. The audit record carries the username, the
+UID, the partition and the mode that admitted the caller.
+
+### Scope
+
+|                            | Profile worker pod                                                                                                                         | Shell sandbox or session pod                       | Agent Substrate actor                                                                                                                                               |
+| -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Policy mode                | `read-only-dry-run`: reads, discovery, and `create`, `update` and `patch` that carry `dryRun=All`                                          | The same                                           | The same; it is the binary's default and the example sets no `--mode`                                                                                               |
+| Target cluster             | Only the cluster its task credential names, addressed as `/clusters/<id>`                                                                  | Every cluster the proxy serves ([site][site-gaps]) | The one API server `--upstream-url` names                                                                                                                           |
+| Excluded and held clusters | Refused, before the task gate                                                                                                              | Refused                                            | Not available: `--scope-file` and `--hold-file` are refused with `--upstream-url`                                                                                   |
+| Namespace                  | No rule at the proxy: the namespace rule in `kube-proxy/taskgate/namespacerule.go` has no caller                                           | No rule at the proxy                               | No rule at the proxy; the example's upstream RBAC is `view` in one namespace                                                                                        |
+| Task gate                  | Yes ([the gate](../kube-proxy/README.md#the-task-credential-gate))                                                                         | No ([site][site-gaps])                             | No. `k8s-api-proxy` has no gate, and in `kube-proxy` the gate passes a caller admitted in another mode, `jwt` here, whose username is not a key of the identity map |
+| Log read rule              | Yes: a pod log read is refused in the profile namespace and the platform namespace                                                         | No                                                 | No. It runs inside the gate and reads the profile namespace from a ServiceAccount username, which an actor does not have                                            |
+| The caller's own limits    | For each pod and for all worker pods together, counted by each replica on its own ([worker limits](../kube-proxy/README.md#worker-limits)) | None ([site][site-gaps])                           | None: the example sets neither per-caller flag                                                                                                                      |
+| Shared cap                 | 24 requests in flight for each replica, across every caller; streams take no slot                                                          | The same cap                                       | The same default, in its own Deployment                                                                                                                             |
+| Response cache             | Shared with every caller                                                                                                                   | Shared with every caller                           | Kept within one atespace (`--partition-by-caller=partition`)                                                                                                        |
+
+On all three, `exec`, `attach`, `portforward` and `proxy` are refused, which only `read-write` can
+opt out of. A delete is refused even as a dry run. In every mode the `token`, `binding`,
+`ephemeralcontainers` and `approval` subresources and the token review and access review APIs are
+refused too.
+
+The upstream credential is chosen by the target cluster and never by the caller, so the partition
+gives atespaces no different authority
+([What an admitted actor can do](examples/agent-substrate/README.md#what-an-admitted-actor-can-do)).
+
+Redaction reads nothing of the caller, so it is the same for every caller: the policy paragraph
+under [Reference](#reference) says what is redacted, what is stripped and what is not covered.
+
+### Network boundary
+
+A NetworkPolicy on the proxy's pods names who may connect, and the credential check is the
+boundary where no network plugin enforces it
+([Who reaches the proxy](examples/egress-gateway/README.md#who-reaches-the-proxy)). For profile
+workers it admits the profile namespace as a whole, once the gate is rendered and that namespace is
+fenced. For the shell sandbox and the session pods it admits their pods by label. For actors the
+example's policy admits the egress gateway's pods on port 8443, and the proxy does not verify that
+the peer is the gateway.
+
+### Not guaranteed today
+
+The tables' "No" cells are gaps. These are the ones no cell states.
+
+- No re-check of a stream, for any caller. A credential is checked when a request starts, so a
+  watch or a log follow outlives the token and the task credential it was opened with. A
+  TokenReview's answer and the pod's addresses are reused for ten seconds. The one thing that
+  closes streams is a reload of the identity map that removes a worker
+  ([when the credential is checked](../kube-proxy/README.md#when-the-credential-is-checked)).
+- No gate for a ServiceAccount that another audience admits and the identity map does not name
+  ([who is admitted as a worker](../kube-proxy/README.md#who-is-admitted-as-a-worker)).
+- The log read rule covers the `log` subresource of pods in two namespaces and no other read
+  ([configuration](../kube-proxy/README.md#configuration)).
+- For an actor, `aud` does not say who may call: whoever writes the egress rule chooses the
+  audience. `--jwt-allowed-partitions` is what narrows.
+- No revocation of an actor's token. It is admitted until a minute past its `exp`. A key the
+  issuer removed keeps verifying for up to an hour, the life of a fetched key set, and for up to
+  six hours more while the issuer cannot be reached.
+- No run against a Substrate or AX installation
+  ([the example](examples/agent-substrate/README.md#a-run-against-substrate)).
+
+[site-gaps]: ../docs/site/src/content/docs/reference/security-and-iam.md#each-a2a-session-pod-is-its-own-bus-identity
+
+## Reference
 
 `tokenreview.NewAuthenticator` (`pkg/tokenreview`) is the binary's default `CallerAuthenticator` (`--auth-mode=token-review`): it accepts a bearer token
 that a TokenReview on the host cluster finds valid for any configured audience (`Audience`, `Audiences`, `AudienceCallers` or `ReloadableAudienceCallers`), from a username in that audience's allowlist, and caches each TokenReview's answer for ten seconds by default (the allowlist check runs on every request). The audiences should
@@ -216,12 +315,14 @@ the Config Connector kinds that hold VM metadata are refused too. Redaction cove
 what a workload prints: in `read-write`, a pod that echoes a Secret exposes it through its log.
 To redact, the handler asks the API server for a Secret's metadata only (or the `Table` kubectl
 requests), then rebuilds the Secret the caller asked for with each value replaced by base64 of
-`REDACTED`, and drops any annotation holding a copy of the Secret. Keys come from `managedFields`,
+`REDACTED`, and drops any annotation holding a copy of the Secret. The rest of the metadata, labels
+included, is returned. Keys come from `managedFields`,
 so a Secret whose managers recorded none comes back without `data`; its `type` is not in its
 metadata and is absent unless the caller asked for a `Table`. The handler never receives a value, so
 it cannot tell an empty one from a set one: `kubectl describe secret` prints every key as 8 bytes,
 the placeholder's size, and an empty key looks the same as a populated one. A response the handler
-cannot redact becomes a 502, or on a watch ends the stream with an `ERROR` event.
+cannot redact, or a buffered one over 16 MiB, becomes a 502; on a watch, that or an event over
+4 MiB ends the stream with an `ERROR` event.
 
 `pkg/k8sapiproxy/cache.go` provides an optional HTTP response cache (`CacheConfig`, `CacheStore`,
 `CacheStatsProvider`, and the default `MemoryCacheStore`). By default, `cmd/k8s-api-proxy` enables a
