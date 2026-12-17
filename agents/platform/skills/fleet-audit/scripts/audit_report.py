@@ -831,8 +831,8 @@ RULE_FAILED_REASONS = {
 OWNER_VALUE_PLACEHOLDER = "<CIDR[,CIDR...]>"
 # A token in an excerpt that may be an address range.
 EXCERPT_NETWORK_PATTERN = re.compile(r"[0-9A-Fa-f:.]+/\d+")
-# What makes a quoted word expand in the shell, so quoting it again in
-# single quotes would change it.
+# What makes a word expand in the shell, so writing it back in single
+# quotes would change it.
 SHELL_EXPANSION_MARKS = ("$", "`")
 # The characters a CommonMark code fence is made of, and the fewest that
 # make one.
@@ -9121,8 +9121,8 @@ def _is_literal_network(value: str) -> bool:
 def _command_gives_owner_value(finding: dict, command: str) -> bool:
     """Whether `command` gives a literal range to a flag in `OWNER_SUPPLIED_FLAGS`
     for `finding`'s check. A range the excerpt holds does not count for a check
-    in `OWNER_VALUE_FROM_EVIDENCE_CHECKS`. True for a command `shlex` cannot
-    read that names one of those flags."""
+    in `OWNER_VALUE_FROM_EVIDENCE_CHECKS`. False for a command `shlex` cannot
+    read, such as the drift SOP's own placeholder with its apostrophe."""
     check = str(finding.get("check") or "")
     flags = OWNER_SUPPLIED_FLAGS.get(check, ())
     if not flags:
@@ -9130,9 +9130,7 @@ def _command_gives_owner_value(finding: dict, command: str) -> bool:
     try:
         argv = shlex.split(command)
     except ValueError:
-        # Fail closed: a command the shell cannot read either is not
-        # published with a value on the owner's flag.
-        return any(_mentions_flag(command, flag) for flag in flags)
+        return False
     for index in range(len(argv)):
         value, _end = _owner_flag_value(argv, index, flags)
         if _value_has_invented_range(finding, value):
@@ -9185,20 +9183,13 @@ def _value_has_invented_range(finding: dict, value: str) -> bool:
     return False
 
 
-def _shell_word(token: str) -> str:
-    """`token` as written when `shlex` reads it back unchanged, else quoted."""
-    if not token.startswith(SHELL_COMMENT_PREFIX.strip()) and shlex.split(token) == [token]:
-        return token
-    return shlex.quote(token)
-
-
 def _repaired_owner_command(finding: dict, command: str) -> str:
     """`command`, read as `shlex` reads it, with each `OWNER_SUPPLIED_FLAGS`
     value that holds an invented range written `flag=OWNER_VALUE_PLACEHOLDER`
     (the shape the SOP prints), or `""` when nothing changed, `shlex` cannot
-    read it, or writing its other words back would change what one means: a
-    comment, or a quoted word holding a substitution. The indent and prompt
-    before the command stay."""
+    read it, or writing its other words back with `shlex.quote` would change
+    what one means: a comment, or a word holding a substitution. The indent
+    and prompt before the command stay."""
     flags = OWNER_SUPPLIED_FLAGS.get(str(finding.get("check") or ""), ())
     body = command.lstrip()
     lead = command[: len(command) - len(body)]
@@ -9218,7 +9209,7 @@ def _repaired_owner_command(finding: dict, command: str) -> str:
             changed = True
             index = end
             continue
-        word = _shell_word(argv[index])
+        word = shlex.quote(argv[index])
         if word != argv[index] and any(mark in word for mark in SHELL_EXPANSION_MARKS):
             return ""
         words.append(word)
@@ -9233,7 +9224,7 @@ def _replace_owner_values(finding: dict, text: str) -> str:
     gives an `OWNER_SUPPLIED_FLAGS` flag an invented range rewritten by
     `_repaired_owner_command`. A rewritten logical line becomes one physical
     line, its `#` comment kept after it. A command `shlex` cannot read stays
-    as written, so the rule that fails it closed takes it out."""
+    as written."""
     lines = text.split("\n")
     out: list[str] = []
 
@@ -9289,8 +9280,7 @@ def _command_changes_service_owned_rule(finding: dict, command: str) -> bool:
 # One row per rule on a published remediation, carried or this run's: its
 # name in the run log, and whether one gcloud command fails it for a finding.
 # A rule answers False where it cannot tell, so a command it cannot read is
-# not refused, except by the owner-value rule, which fails closed on one that
-# names an owner's flag.
+# not refused.
 CARRY_RULES: tuple[tuple[str, Callable[[dict, str], bool]], ...] = (
     (CARRY_RULE_OTHER_CLUSTER, _command_names_another_cluster),
     (CARRY_RULE_OWNER_VALUE, _command_gives_owner_value),

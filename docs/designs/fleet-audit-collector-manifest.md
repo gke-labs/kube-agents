@@ -300,12 +300,12 @@ whatever this run's commands are: a `gcloud container clusters update` for anoth
 the finding's, a literal range for a flag whose value the SOP leaves to the cluster's owner
 (`OWNER_SUPPLIED_FLAGS`; for `public-control-plane`, a range its excerpt holds, other than a
 default route, is the cluster's own), or a delete or update of a firewall rule that GKE wrote for a
-Service. A rule gives no verdict on a command it cannot read, except the owner-value rule, which
-fails one that names an owner's flag. After the carry,
+Service. A rule gives no verdict on a command it cannot read, such as one holding the drift SOP's own
+placeholder with its apostrophe. After the carry,
 `withhold_rule_failing_remediations` holds the same rules to this run's text. A command whose only
-fault is an invented range keeps its other flags, with the SOP's placeholder in the range's place,
-unless writing it back would change another word (a comment, or a quoted substitution), in which
-case it goes.
+fault is an invented range keeps its other flags, with the SOP's placeholder in the range's place and
+each other word written back as `shlex.quote` gives it, unless that would change another word (a
+comment, or a substitution), in which case it goes.
 Any other failing command takes its whole line with it, prose included, with the `#` comment lines
 right above it and a fenced block it leaves empty. The rule's note in words (`RULE_FAILED_NOTES`)
 goes first: as a `#` comment in a `gcloud` note that still holds a line of shell, and as the whole

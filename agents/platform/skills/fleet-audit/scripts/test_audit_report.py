@@ -24,6 +24,7 @@ import os
 import pathlib
 import stat
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -147,6 +148,10 @@ PRECHECK_STREAMS = frozenset(
 )
 # The script that writes the two SOP numbers of a cron prompt, in the checkout.
 SOP_GEOGRAPHY_SCRIPT = Path(__file__).resolve().parents[5] / "scripts" / "generate_sop_geography.py"
+# The value `fleet_consistency_drift_sop.md` tells the worker to write for
+# `--master-authorized-networks`, word for word.
+DRIFT_SOP_OWNER_RANGES = "<ranges the cluster's own owner approves>"
+
 SOP_FILENAMES = {
     "compliance-audit": "compliance_audit_sop.md",
     "security-patch-orchestrator": "security_patch_orchestrator_sop.md",
@@ -19568,14 +19573,15 @@ class TestCarryRules(unittest.TestCase):
         ):
             with self.subTest(note=note):
                 self.assert_kept(note)
-        # Unreadable, so the other-cluster rule cannot judge it; the owner-value
-        # rule, which fails closed, does not apply to this check.
-        unreadable = f"{update} seeded-a --location=us-west1 {self.FLAGS}=<ranges the cluster's own owner approves>"
+        # Unreadable, so no rule can judge it.
+        unreadable = f"{update} seeded-a --location=us-west1 {self.FLAGS}={DRIFT_SOP_OWNER_RANGES}"
         self.assert_kept(unreadable, check="release-channel")
 
-    def test_an_unreadable_command_on_an_owner_flag_is_not_carried(self):
-        unreadable = f"{self.RIGHT} 'unclosed"
-        self.assert_replaced(unreadable, audit_report.CARRY_RULE_OWNER_VALUE)
+    def test_the_drift_sops_placeholder_is_carried(self):
+        # The SOP's own wording holds an apostrophe, so `shlex` cannot read it.
+        sop = self.RIGHT.replace("=<ranges>", f"={DRIFT_SOP_OWNER_RANGES}")
+        self.assert_kept(sop)
+        self.assert_kept(f"{sop} --no-enable-google-cloud-access", check=audit_report.PUBLIC_CONTROL_PLANE_CHECK)
 
     def test_a_scope_that_is_not_one_cluster_is_kept(self):
         wrong = self.RIGHT.replace("seeded-c", "seeded-a")
@@ -19941,16 +19947,40 @@ class TestWithholdRuleFailingRemediations(unittest.TestCase):
                 self.assert_noted(other, audit_report.CARRY_RULE_OTHER_CLUSTER)
                 self.assertNotIn("seeded-a", json.dumps(other))
 
-    def test_a_command_shlex_cannot_read_on_an_owner_flag_fails_closed(self):
-        for label, note in (
-            ("an unclosed quote after", f"{self.LITERAL} 'unclosed"),
-            ("an unclosed quote on the flag", self.RIGHT.replace("--master-authorized-networks=<ranges>", '"--master-authorized-networks=203.0.113.0/24')),
-            ("no literal range", f"{self.RIGHT} 'unclosed"),
+    def test_the_drift_sops_placeholder_stays_gcloud_as_written(self):
+        # `shlex` cannot read the SOP's own wording (its apostrophe), and no
+        # rule gives a verdict on a command it cannot read.
+        sop = self.RIGHT.replace("=<ranges>", f"={DRIFT_SOP_OWNER_RANGES}")
+        for check, note in (
+            ("authorized-networks", sop),
+            (audit_report.PUBLIC_CONTROL_PLANE_CHECK, f"{sop} --no-enable-google-cloud-access"),
+        ):
+            with self.subTest(check=check):
+                now = self.finding(note, check=check)
+                self.assertEqual(self.run_guard(now), [])
+                self.assertEqual(now["remediation"], {"kind": "gcloud", "note": note})
+
+    def test_an_untouched_word_is_written_back_as_the_shell_reads_it(self):
+        check = audit_report.PUBLIC_CONTROL_PLANE_CHECK
+        # `shlex.split` does not split on `;`, so the expected words are spelled out.
+        for label, written, expected in (
+            ("a quoted metacharacter", "--update-labels='a=b;c'", "'--update-labels=a=b;c'"),
+            (
+                "an apostrophe inside double quotes",
+                '--update-labels=owner="o\'brien"',
+                "'--update-labels=owner=o'\"'\"'brien'",
+            ),
         ):
             with self.subTest(case=label):
-                now = self.finding(note)
+                now = self.finding(f"{self.LITERAL} {written}", check=check)
                 self.assertEqual(self.run_guard(now), [(now["id"], audit_report.CARRY_RULE_OWNER_VALUE)])
-                self.assert_noted(now, audit_report.CARRY_RULE_OWNER_VALUE)
+                note = now["remediation"]["note"]
+                command = note.splitlines()[-1]
+                self.assertNotIn("203.0.113.0/24", note)
+                self.assertIn(f"--master-authorized-networks={audit_report.OWNER_VALUE_PLACEHOLDER} ", command)
+                tail = command.split(f"{audit_report.OWNER_VALUE_PLACEHOLDER} ", 1)[1]
+                self.assertEqual(tail, expected)
+                self.assertEqual(shlex.split(tail), shlex.split(written))
 
     def test_a_fence_left_with_no_command_goes(self):
         other_b = self.OTHER.replace("seeded-a", "seeded-b")
@@ -20274,6 +20304,33 @@ class TestRepoResolution(BaseTestCase):
             with self.assertRaises(RuntimeError) as caught:
                 audit_report.resolve_repo(repo="acme/first")
             self.assertIn("kubectl failed: Forbidden", str(caught.exception))
+
+
+class TestRuleFailingCommandInFinish(HarnessTestCase):
+    """A word `shlex` cannot read back on its own, in a command that fails a
+    rule, costs that command and nothing else of the report."""
+
+    CLUSTER = "acme/us-east4/seeded-c"
+
+    def finding(self, fid, note):
+        return make_finding(
+            fid=fid,
+            cluster=self.CLUSTER,
+            remediation={"kind": "gcloud", "note": note},
+        )
+
+    def test_an_unbalanced_quote_in_a_failing_command_still_publishes(self):
+        good = "gcloud container clusters update seeded-c --location=us-east4 --release-channel=regular"
+        bad = (
+            "gcloud container clusters update seeded-a --location=us-east4 --enable-network-policy "
+            "--update-labels=owner=\"o'brien\""
+        )
+        doc = make_doc(findings=[self.finding("good-one", good), self.finding("bad-one", bad)])
+        rc = self.run_finish(doc, ["--dry-run"])
+        self.assertEqual(rc, 0, self.err)
+        self.assertIn(good, self.out)
+        self.assertNotIn("seeded-a", self.out)
+        self.assertIn(audit_report.RULE_FAILED_NOTES[audit_report.CARRY_RULE_OTHER_CLUSTER], self.out)
 
 
 class TestCredentialOrdering(HarnessTestCase):
