@@ -40,7 +40,10 @@ import (
 // The table below is each kind of write that the admission policy of the web
 // console (config/admission/web-console-cr-policy.yaml) admits for the
 // console's account. For each declaration, each item and each write, the item
-// has its one row or it has no row. It never resolves to another value.
+// has its one row or it has no row: no write gives it another forge, another
+// host or another credential. The CA bundle of its host is the one bundle that
+// the declaration names, or none: the test does not hold the bundle against a
+// write that takes it away (see unattendedRowsSeen).
 //
 // The table reads only that policy. It also holds writes that the CRD refuses
 // before the policy reads them, such as a forge of GitLab with no credential.
