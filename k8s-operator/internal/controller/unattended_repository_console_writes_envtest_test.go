@@ -37,7 +37,8 @@ import (
 
 const (
 	// The refusal of an admission policy names the policy.
-	consolePolicyRefusal = "ValidatingAdmissionPolicy 'kube-agents-web-console-cr'"
+	admissionPolicyRefusal = "ValidatingAdmissionPolicy"
+	consolePolicyRefusal   = admissionPolicyRefusal + " 'kube-agents-web-console-cr'"
 	// The text of that policy for a write that would move the install's
 	// GitHub host.
 	consolePolicyGitHubHostRefusal = "may not change the install's GitHub host"
@@ -125,7 +126,10 @@ func TestNoAdmittedConsoleWriteChangesHowAnUnattendedRepositoryResolvesEnvtest(t
 						if strings.Contains(err.Error(), consolePolicyGitHubHostRefusal) {
 							refusedForTheGitHubHost++
 						}
-					case apierrors.IsInvalid(err):
+						t.Logf("refused by the console's policy: %s, the write %s: %v", declaration.name, write.name, err)
+					case apierrors.IsInvalid(err) && !strings.Contains(err.Error(), admissionPolicyRefusal):
+						// The schema of the CRD. A refusal of another admission
+						// policy is no such refusal: it ends the test below.
 						refusedByTheSchema++
 					default:
 						t.Fatalf("%s, the write %s: %v, want the write admitted, or refused by the console's policy or by the schema", declaration.name, write.name, err)

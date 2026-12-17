@@ -58,6 +58,7 @@ const (
 	touchForges       = "integration.forges"
 	touchRepositories = "integration.repositories"
 	touchGitHub       = "integration.github"
+	touchGitHubField  = "github."
 	touchForge        = "forges."
 	touchRepository   = "repositories."
 	touchAnnotation   = "annotation:"
@@ -241,6 +242,24 @@ func unattendedDeclarations() []unattendedDeclaration {
 			},
 		},
 		{
+			name: "two GitHub forges at a GitHub Enterprise Server host, one with a CA bundle",
+			agent: agentWithIntegration(agentv1alpha1.IntegrationSpec{
+				Forges: []agentv1alpha1.ForgeSpec{
+					{Name: "ghes-a", Provider: agentv1alpha1.GitProviderGitHub, Host: "github.example.com", Namespace: "acme"},
+					{Name: "ghes-b", Provider: agentv1alpha1.GitProviderGitHub, Host: "github.example.com", Namespace: "other",
+						CABundleRef: &agentv1alpha1.ForgeCABundleRef{Name: "ghes-ca"}},
+				},
+				Repositories: []agentv1alpha1.RepositorySpec{
+					repositoryOn("ghes-a", "infra", agentv1alpha1.RepositoryRoleGitOps),
+					repositoryOn("ghes-b", "tools", agentv1alpha1.RepositoryRoleContext),
+				},
+			}),
+			items: []unattendedItem{
+				{"ghes-a", "github.example.com", "acme/infra"},
+				{"ghes-b", "github.example.com", "other/tools"},
+			},
+		},
+		{
 			name: "two GitHub forges at one host",
 			agent: agentWithIntegration(agentv1alpha1.IntegrationSpec{
 				Forges: []agentv1alpha1.ForgeSpec{
@@ -285,6 +304,14 @@ func unattendedDeclarations() []unattendedDeclaration {
 			items: []unattendedItem{
 				{"bb", "bitbucket.org", "acme/infra"},
 				{"bb", "www.bitbucket.org", "acme/infra"},
+			},
+		},
+		{
+			name:  "no forge declared",
+			agent: agentWithIntegration(agentv1alpha1.IntegrationSpec{}),
+			items: []unattendedItem{
+				{"github", "github.com", "acme/infra"},
+				{"added-gh", "github.com", "added/repository"},
 			},
 		},
 		{
@@ -336,27 +363,33 @@ func consoleWritesOf(agent *agentv1alpha1.PlatformAgent) []consoleWrite {
 	}
 	declared := integration(agent)
 
-	// The six annotations: added, changed, removed. No annotation is an
-	// input of the resolve step, so the three are one write for this table;
-	// the test on an API server sends each one.
+	// The six annotations: added; added and then changed; added and then
+	// removed. No annotation is an input of the resolve step.
 	for _, key := range consoleAnnotationKeys {
-		add("the annotation "+key+" added", []string{touchAnnotation + key}, func(a *agentv1alpha1.PlatformAgent) {
+		set := func(a *agentv1alpha1.PlatformAgent) {
 			a.Annotations = map[string]string{key: "one"}
+		}
+		add("the annotation "+key+" added", []string{touchAnnotation + key}, set)
+		add("the annotation "+key+" added and then changed", []string{touchAnnotation + key}, set, func(a *agentv1alpha1.PlatformAgent) {
+			a.Annotations[key] = "two"
+		})
+		add("the annotation "+key+" added and then removed", []string{touchAnnotation + key}, set, func(a *agentv1alpha1.PlatformAgent) {
+			delete(a.Annotations, key)
 		})
 	}
 
 	if declared.GitHub != nil {
 		// The deprecated alias: each field.
-		add("the alias: another organisation", []string{touchGitHub}, func(a *agentv1alpha1.PlatformAgent) {
+		add("the alias: another organisation", []string{touchGitHub, touchGitHubField + "org"}, func(a *agentv1alpha1.PlatformAgent) {
 			integration(a).GitHub.Org = "other"
 		})
-		add("the alias: no organisation", []string{touchGitHub}, func(a *agentv1alpha1.PlatformAgent) {
+		add("the alias: no organisation", []string{touchGitHub, touchGitHubField + "org"}, func(a *agentv1alpha1.PlatformAgent) {
 			integration(a).GitHub.Org = ""
 		})
-		add("the alias: another repository", []string{touchGitHub}, func(a *agentv1alpha1.PlatformAgent) {
+		add("the alias: another repository", []string{touchGitHub, touchGitHubField + "gitRepo"}, func(a *agentv1alpha1.PlatformAgent) {
 			integration(a).GitHub.GitRepo = "other/tools"
 		})
-		add("the alias: no repository", []string{touchGitHub}, func(a *agentv1alpha1.PlatformAgent) {
+		add("the alias: no repository", []string{touchGitHub, touchGitHubField + "gitRepo"}, func(a *agentv1alpha1.PlatformAgent) {
 			integration(a).GitHub.GitRepo = ""
 		})
 		add("the alias removed", []string{touchGitHub}, func(a *agentv1alpha1.PlatformAgent) {
@@ -369,6 +402,12 @@ func consoleWritesOf(agent *agentv1alpha1.PlatformAgent) []consoleWrite {
 				integration(a).Repositories = []agentv1alpha1.RepositorySpec{repositoryOn("gh", "infra", agentv1alpha1.RepositoryRoleGitOps)}
 			})
 		return writes
+	}
+	if len(declared.Forges) == 0 && len(declared.Repositories) == 0 {
+		// A declaration with no forge: the alias added.
+		add("the alias added", []string{touchGitHub, touchGitHubField + "org", touchGitHubField + "gitRepo"}, func(a *agentv1alpha1.PlatformAgent) {
+			integration(a).GitHub = &agentv1alpha1.GitHubSpec{Org: "acme", GitRepo: "infra"}
+		})
 	}
 
 	// A forge added: a GitHub forge at the install's GitHub host, and a forge
@@ -422,17 +461,30 @@ func consoleWritesOf(agent *agentv1alpha1.PlatformAgent) []consoleWrite {
 		// name added again by the console, with no credentialsRef and no
 		// caBundleRef: two writes, and the test resolves after each one.
 		again := agentv1alpha1.ForgeSpec{Name: forge.Name, Provider: forge.Provider, Host: forge.Host, Namespace: "added"}
+		remove := func(a *agentv1alpha1.PlatformAgent) {
+			integration(a).Forges = slices.Delete(integration(a).Forges, i, i+1)
+			integration(a).Repositories = slices.DeleteFunc(integration(a).Repositories, func(repository agentv1alpha1.RepositorySpec) bool {
+				return repository.Forge == forge.Name
+			})
+		}
 		add("the forge "+forge.Name+" removed with its repositories, and then a forge of that name added again",
 			[]string{touchForges, touchForge + "name", touchRepositories},
-			func(a *agentv1alpha1.PlatformAgent) {
-				integration(a).Forges = slices.Delete(integration(a).Forges, i, i+1)
-				integration(a).Repositories = slices.DeleteFunc(integration(a).Repositories, func(repository agentv1alpha1.RepositorySpec) bool {
-					return repository.Forge == forge.Name
-				})
-			},
+			remove,
 			func(a *agentv1alpha1.PlatformAgent) {
 				integration(a).Forges = append(integration(a).Forges, again)
 			})
+		// The same name for a forge of GitHub: the CRD stores no forge of
+		// another provider without a credential, so this is the forge that
+		// the console can add under the name of a forge with a credential.
+		if forge.Provider != "" && forge.Provider != agentv1alpha1.GitProviderGitHub {
+			asGitHub := agentv1alpha1.ForgeSpec{Name: forge.Name, Provider: agentv1alpha1.GitProviderGitHub, Host: githubHost, Namespace: "added"}
+			add("the forge "+forge.Name+" removed with its repositories, and then a GitHub forge of that name added",
+				[]string{touchForges, touchForge + "name", touchForge + "provider", touchRepositories},
+				remove,
+				func(a *agentv1alpha1.PlatformAgent) {
+					integration(a).Forges = append(integration(a).Forges, asGitHub)
+				})
+		}
 		// Another spelling of the provider or of the host, with the same
 		// canonical value.
 		if spelled := otherSpelling(forge.Provider); spelled != forge.Provider {
@@ -462,6 +514,11 @@ func consoleWritesOf(agent *agentv1alpha1.PlatformAgent) []consoleWrite {
 			})
 			add("the namespace of "+forge.Name+" removed", []string{touchForge + "namespace"}, func(a *agentv1alpha1.PlatformAgent) {
 				integration(a).Forges[i].Namespace = ""
+			})
+			// A name that is no organisation of GitHub: the operator
+			// refuses the forge for it.
+			add("the namespace of "+forge.Name+" set to a name that the operator refuses", []string{touchForge + "namespace"}, func(a *agentv1alpha1.PlatformAgent) {
+				integration(a).Forges[i].Namespace = "a.b"
 			})
 		}
 	}
@@ -543,7 +600,14 @@ var consoleAnnotationKeys = []string{
 // row or it has none; over the declaration and each write, it never has two
 // rows that differ. So a write can take the row of an item away, and a later
 // write can bring that same row back, and no write gives the item another
-// forge, another host, another credential or another CA.
+// forge, another host or another credential.
+//
+// The CA bundle of the item's host is the one bundle that the declaration
+// names for it, or none: no write gives the host another bundle. The comment
+// on check 7 of config/admission/web-console-cr-policy.yaml says that a write
+// of the console can give the broker a bundle for the GitHub host or take it
+// away. The test holds the bundle apart from the rest of a resolution for
+// this reason.
 //
 // A resolve step that finds the forge by the host, or that reads a field
 // which the console can write, gives a second value for a write here.
@@ -580,22 +644,34 @@ func resolveOverConsoleWrites(t *testing.T, declarations []unattendedDeclaration
 				seen.note(t, current, "the write "+write.name)
 			}
 		}
-		itemsWithRow += seen.check(t)
+		withRow := seen.check(t)
+		if withRow == 0 {
+			t.Errorf("%s: no item has a row on the declaration or after a write; the declaration shows nothing", declaration.name)
+		}
+		itemsWithRow += withRow
 	}
 	return itemsWithRow, steps
 }
 
 // unattendedRowsSeen is, for each item of one declaration, each resolution
-// with a row that a test saw, with the place where it saw it first.
+// with a row that a test saw, with the place where it saw it first. The CA
+// bundle of a resolution is held apart from its other parts: withRow has the
+// resolutions with no bundle in them, and bundles has each bundle that a
+// resolution named.
 type unattendedRowsSeen struct {
 	declaration unattendedDeclaration
 	withRow     []map[unattendedResolution]string
+	bundles     []map[unattendedBundle]string
 }
+
+// unattendedBundle is the CA bundle of a resolution: its Secret and its key.
+type unattendedBundle struct{ secret, key string }
 
 func newUnattendedRowsSeen(declaration unattendedDeclaration) *unattendedRowsSeen {
 	seen := &unattendedRowsSeen{declaration: declaration}
 	for range declaration.items {
 		seen.withRow = append(seen.withRow, map[unattendedResolution]string{})
+		seen.bundles = append(seen.bundles, map[unattendedBundle]string{})
 	}
 	return seen
 }
@@ -606,14 +682,23 @@ func (s *unattendedRowsSeen) note(t *testing.T, agent *agentv1alpha1.PlatformAge
 	t.Helper()
 	for i, item := range s.declaration.items {
 		resolution := resolveUnattendedItem(t, agent, item)
-		if _, seen := s.withRow[i][resolution]; resolution.hasRow && !seen {
+		if !resolution.hasRow {
+			continue
+		}
+		bundle := unattendedBundle{resolution.caBundleSecret, resolution.caBundleKey}
+		resolution.caBundleSecret, resolution.caBundleKey = "", ""
+		if _, seen := s.withRow[i][resolution]; !seen {
 			s.withRow[i][resolution] = where
+		}
+		if _, seen := s.bundles[i][bundle]; bundle != (unattendedBundle{}) && !seen {
+			s.bundles[i][bundle] = where
 		}
 	}
 }
 
-// check fails the test for an item that has two rows that differ. It returns
-// the count of the items that had a row.
+// check fails the test for an item that has two rows that differ, or whose
+// host gets two CA bundles that differ. It returns the count of the items
+// that had a row.
 func (s *unattendedRowsSeen) check(t *testing.T) (itemsWithRow int) {
 	t.Helper()
 	for i, item := range s.declaration.items {
@@ -624,6 +709,12 @@ func (s *unattendedRowsSeen) check(t *testing.T) (itemsWithRow int) {
 			t.Errorf("%s: the item %+v resolves to %d values that differ:", s.declaration.name, item, len(s.withRow[i]))
 			for resolution, where := range s.withRow[i] {
 				t.Errorf("  after %s: %+v", where, resolution)
+			}
+		}
+		if len(s.bundles[i]) > 1 {
+			t.Errorf("%s: the host of the item %+v gets %d CA bundles that differ:", s.declaration.name, item, len(s.bundles[i]))
+			for bundle, where := range s.bundles[i] {
+				t.Errorf("  after %s: %+v", where, bundle)
 			}
 		}
 	}
@@ -679,8 +770,9 @@ func policyList(t *testing.T, policy, variable string) []string {
 }
 
 // TestTheConsoleWritesOfTheUnattendedRepositoryTestAreWhole holds the table
-// of writes to the fields that exist. Each field of a forge and of a
-// repository, each key of spec.integration that the console's policy admits,
+// of writes to the fields that exist. Each field of a forge, of a repository
+// and of the deprecated alias, each key of spec.integration that the
+// console's policy admits,
 // and each annotation that it admits has a write in the table, or the policy
 // holds the field and a case of its own test shows the refusal. A new field,
 // key or annotation fails here until it has a write or a case.
@@ -709,6 +801,11 @@ func TestTheConsoleWritesOfTheUnattendedRepositoryTestAreWhole(t *testing.T) {
 	for _, field := range jsonFieldNames(t, agentv1alpha1.RepositorySpec{}) {
 		if !touched[touchRepository+field] {
 			t.Errorf("the repository field %s has no write in the table", field)
+		}
+	}
+	for _, field := range jsonFieldNames(t, agentv1alpha1.GitHubSpec{}) {
+		if !touched[touchGitHubField+field] {
+			t.Errorf("the field %s of the deprecated alias has no write in the table", field)
 		}
 	}
 
