@@ -8733,9 +8733,11 @@ class A3ASlackClickIsAuthorizedAsItsClicker(unittest.TestCase):
         go_test = h.text("slack_click_allowlist_test")
         self.assertIn(self.GO_TEST, go_test, "the gateway test that pins A3 for a click is gone")
         body = h.go_function_body(go_test, "TestSlackChoiceClickFromAnUnlistedUserChangesNothing")
-        for payload in ('"U9", "T1", "T1"', '"U1", "T2", "T2"', '"U1", "T1", "T1"'):
+        for payload in ('"U9", "T1", "T1"', '"U1", "T2", "T2"', '"U1", "T1", "T1"', '"U8", "T1", "T1"'):
             self.assertIn(payload, body, f"the A3 click test no longer sends the click from {payload}")
-        self.assertIn("len(c.api.updated) != 1", body, "the A3 click test no longer counts the rewrites")
+        for kept in ("len(c.api.updated) != 1", 'strings.Contains(got, "NEG")', "slackGatewayChoiceActionPrefix"):
+            self.assertIn(kept, body, f"the A3 click test no longer checks {kept}")
+        self.assertNotRegex(body, r"\bt\.(Skip|SkipNow|Skipf)\(", "the A3 click test is skipped")
 
         # The click is an ordinary inbound message from the clicker: its author
         # is the click's user (or, for another workspace's member, the guest
@@ -8743,19 +8745,21 @@ class A3ASlackClickIsAuthorizedAsItsClicker(unittest.TestCase):
         # the gateway would read as authority.
         interactive = h.go_function_body(h.text("slack_interactive"), "interactive")
         self.assertIn("author := p.User.ID", interactive, "the click's author is not the clicker")
-        self.assertIn("AuthorID:     author,", interactive, "the click's turn is not in the clicker's name")
+        self.assertRegex(interactive, r"AuthorID:\s+author,", "the click's turn is not in the clicker's name")
         self.assertIn("guest, ok := s.admitGuest(", interactive, "another workspace's click skips the guest rule")
         turn = interactive[interactive.index("turn := InboundMessage{"):]
         turn = turn[: turn.index("}") + 1]
-        for field in ("Intent:", "Profile:", "Parameters:", "Backend:", "ConsolePerson:"):
-            self.assertNotIn(field, turn, f"a click sets {field[:-1]}, which the gateway reads as more than a turn")
+        for field in ("Intent", "Profile", "Parameters", "Backend", "ConsolePerson"):
+            self.assertNotIn(f"{field}:", turn, f"a click sets {field}, which the gateway reads as more than a turn")
+            self.assertNotRegex(interactive, rf"\bturn\.{field}\s*=", f"a click sets {field} after the fact")
 
         # The message is rewritten only on the gateway's verdict that the
         # clicker is verified.
         verified = h.go_function_body(h.text("slack_interactive"), "InboundVerified")
         click = verified[verified.index("case p.click:"):]
-        self.assertIn("if !verified || ux.answered[claim] {", click, "a refused click is not stopped before the rewrite")
-        self.assertLess(click.index("if !verified"), click.index("s.answerLocked(claim)"),
+        stop = re.search(r"if (!verified \|\| ux\.answered\[claim\]|ux\.answered\[claim\] \|\| !verified) \{\s*s\.mu\.Unlock\(\)\s*return", click)
+        self.assertIsNotNone(stop, "a refused click is not stopped before the rewrite")
+        self.assertLess(stop.start(), click.index("s.answerLocked(claim)"),
                         "the click's question is marked answered before the verdict is read")
 
         # The gateway refuses a sender with no principal before any turn.
@@ -8766,7 +8770,9 @@ class A3ASlackClickIsAuthorizedAsItsClicker(unittest.TestCase):
         # A Slack interaction reaches the gateway only through the Socket Mode
         # connection it opens (authenticated with the app-level token), so
         # there is no unsigned or forged request to answer: no file in the
-        # gateway serves Slack interactions over HTTP.
+        # gateway serves Slack interactions over HTTP or reads Slack's
+        # interaction payload type off a request. A tripwire over this package:
+        # a handler another package mounts is outside it.
         self.assertIn("s.interactive(payload)", h.go_function_body(h.text("slack_socket"), "Run"),
                       "a Slack click no longer comes through the Socket Mode pump")
         served = []
@@ -8776,7 +8782,10 @@ class A3ASlackClickIsAuthorizedAsItsClicker(unittest.TestCase):
             source = path.read_text(encoding="utf-8")
             for line in source.splitlines():
                 code = line.split("//", 1)[0]
-                if re.search(r"\b(HandleFunc|Handle|NewSecretsVerifier)\(", code) and re.search(r"(?i)slack|interact", code):
+                if code.lstrip().startswith("func "):
+                    continue
+                handler = re.search(r'\b(HandleFunc|Handle|NewSecretsVerifier)\(|\.(Post|Get|Any|Method)\(\s*"/', code)
+                if (handler and re.search(r"(?i)slack|interact", code)) or "slack.InteractionCallback" in code:
                     served.append(f"{path.name}: {line.strip()}")
         self.assertEqual([], served, "the gateway serves Slack interactions over HTTP, outside the Socket Mode connection")
 

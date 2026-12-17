@@ -75,8 +75,6 @@ import watcher_policy  # noqa: E402
 GATEWAY_REDACTOR_MODULE_NAME = "kube_agents_gateway_redactor"
 SKILL_OVERLAY_MODULE_NAME = "kube_agents_skill_overlay"
 
-# The same, for the Slack click handler imported by path.
-
 # The same, for the image build's config merge.
 MERGE_CONFIGS_MODULE_NAME = "kube_agents_merge_configs"
 # The name findings_key.py is imported under: it needs the standard library only.
