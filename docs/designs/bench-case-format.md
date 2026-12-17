@@ -1064,6 +1064,9 @@ check:
           expect: young
         - type: ledger_issue_contains # no such finding
           ...
+        - type: audit_report_stored # and the disk check ran
+          audit: fleet-wide-cost-analysis
+          forbidden_gap_phrases: ["unattached-disk"]
 ```
 
 `subject` is `<kind>/<name-prefix>*` in the project the fleet runner recorded in
@@ -1081,8 +1084,11 @@ an object off the planted shape (attached, or carrying a label that makes the SO
 judge it on another clock), objects on both sides, or an object that crossed the gate during the
 run. The list is read once per run, so both branches of the `any` decide on the same objects. Under `sequence` an
 errored condition stops the branch, and `any` with no passing branch and an errored one is an
-error, so such a run is never a pass. The `young` branch cannot show that the SOP looked at the
-disks at all: the collector skips a young disk without a line in the ledger.
+error, so such a run is never a pass. The ledger has no line for a skipped young disk, so a run
+that never ran the disk check files the same ledger as a correct one; the `young` branch's
+`audit_report_stored` step tells them apart, because a roster check a target skipped or failed to
+read lands in the stored `coverage_gaps`. A target that records `unattached-disk` under
+`checks_not_applicable` leaves no gap, and that run still passes.
 
 ## What actually reds a build
 
