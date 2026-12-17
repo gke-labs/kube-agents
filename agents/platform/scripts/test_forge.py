@@ -364,6 +364,12 @@ class IsAgentPullRequestTest(unittest.TestCase):
 class CallTest(BrokerCase):
     """`forge.call`: one verb, one repository, one exception type above it."""
 
+    def test_an_install_wide_verb_goes_to_the_broker_with_no_repository(self):
+        """With no sandbox this is already across the boundary, as `call` is."""
+        self.broker.answers["proposal-listing"] = {"repositories": []}
+        self.assertEqual(forge.call_install("proposal-listing", {}), {"repositories": []})
+        self.assertEqual(self.broker.one("proposal-listing"), {})
+
     def test_the_repository_travels_with_the_verb(self):
         self.broker.answers["capabilities"] = {"acknowledge": True}
         forge.call("capabilities", {}, REPO)
@@ -562,6 +568,31 @@ class ForwardTest(unittest.TestCase):
         argv = run.call_args.args[0]
         self.assertEqual(argv, ["python3", forge.SANDBOX_FORGE, "call", "identity", "--repository", REPO])
 
+    def test_an_install_wide_verb_crosses_with_no_repository(self):
+        """`proposal-listing` answers for every managed repository, so it names none."""
+        run = self._run(stdout=json.dumps({"answer": {"repositories": []}}))
+        answer = forge.call_install("proposal-listing", {"maxAge": 60}, timeout_s=7)
+        self.assertEqual(answer, {"repositories": []})
+        self.assertEqual(self.broker.calls, [])
+        self.assertEqual(run.call_args.args[0], ["python3", forge.SANDBOX_FORGE, "call-install", "proposal-listing"])
+        self.assertEqual(json.loads(run.call_args.kwargs["stdin"]), {"maxAge": 60})
+        self.assertEqual(run.call_args.kwargs["timeout"], 7)
+
+    def test_an_install_wide_refusal_keeps_its_code(self):
+        self._run(
+            stdout=json.dumps({"refusal": {"message": "off", "code": "PROPOSAL_LISTING_UNAVAILABLE", "detail": "the listing is off"}})
+        )
+        with self.assertRaises(forge.ForgeError) as ctx:
+            forge.call_install("proposal-listing", {})
+        self.assertEqual(ctx.exception.reason, "PROPOSAL_LISTING_UNAVAILABLE")
+        self.assertEqual(ctx.exception.value, "the listing is off")
+
+    def test_an_install_wide_call_takes_only_the_install_wide_verbs(self):
+        run = self._run(stdout=json.dumps({"answer": {}}))
+        with self.assertRaises(ValueError):
+            forge.call_install("proposal-list", {})
+        run.assert_not_called()
+
     def test_the_payload_travels_on_stdin_never_on_the_command_line(self):
         """A comment body is a reviewer's own words, thousands of characters of them.
 
@@ -759,6 +790,21 @@ class MainTest(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(json.loads(out), {"answer": {"identity": {"login": VIEWER}}})
         self.assertEqual(self.broker.one("identity")["repository"], REPO)
+
+    def test_an_install_wide_verb_is_sent_with_no_repository(self):
+        self.broker.answers["proposal-listing"] = {"repositories": []}
+        rc, out = self._main(["call-install", "proposal-listing"], json.dumps({"maxAge": 60}))
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(out), {"answer": {"repositories": []}})
+        self.assertEqual(self.broker.one("proposal-listing"), {"maxAge": 60})
+
+    def test_the_install_wide_command_refuses_any_other_verb(self):
+        stderr = mock.patch.object(sys, "stderr", io_text(""))
+        stderr.start()
+        self.addCleanup(stderr.stop)
+        with self.assertRaises(SystemExit):
+            self._main(["call-install", "proposal-create"], json.dumps({}))
+        self.assertEqual(self.broker.calls, [])
 
     def test_the_payload_is_forwarded_verbatim(self):
         rc, _ = self._main(

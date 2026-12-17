@@ -796,7 +796,9 @@ if [ "${EVAL_FORGE_SELF_MANAGED}" = "yes" ]; then
     echo "ERROR: EVAL_FORGE=${EVAL_FORGE} is a self-managed forge at ${EVAL_FORGE_HOST}, but ${EVAL_FORGE_CA_FILE} (its private CA) is missing or empty; the deploy would have refused the same (kube-agents#3682)." >&2
     exit 1
   fi
-  if ! openssl x509 -noout -text -in "${EVAL_FORGE_CA_FILE}" 2>/dev/null | grep -q 'CA:TRUE'; then
+  # A here-string, not a pipe into `grep -q` under pipefail: the
+  # validated-capabilities check below says why.
+  if ! grep -q 'CA:TRUE' <<< "$(openssl x509 -noout -text -in "${EVAL_FORGE_CA_FILE}" 2>/dev/null)"; then
     echo "ERROR: ${EVAL_FORGE_CA_FILE} is not a CA certificate (it does not parse, or its basicConstraints lack CA:TRUE); make it with hack/ghes-proxy/make-certs.sh (kube-agents#3682)." >&2
     exit 1
   fi
@@ -895,6 +897,10 @@ publish_eval_dashboard() {
   fi
   if [ "${EVAL_REPLAY_LANE:-}" = "true" ]; then
     echo "eval-dashboard publish skipped: EVAL_REPLAY_LANE=true: replayed runs repeat the nightly's recordings, which is not main's live history"
+    return 0
+  fi
+  if [ "${EVAL_REPLAY_RERECORD:-}" = "true" ]; then
+    echo "eval-dashboard publish skipped: EVAL_REPLAY_RERECORD=true: a re-record runs five cases for the replay cache, not main's nightly history"
     return 0
   fi
   if [ "${EVAL_FRONT_DOOR:-platform}" = "session" ]; then
@@ -1096,6 +1102,9 @@ profile_and_dump_on_exit() {
   # First, so the shadow proxy collector's last pass runs alongside the
   # captures below; waited for after them (hack/ci-env.sh). No-ops without one.
   signal_replay_shadow_collector
+  # A presubmit's background cache fetch still running (the eval stopped before
+  # its wait): stopped, not left copying (hack/ci-env.sh). A no-op without one.
+  stop_replay_presubmit_fetch
   # Then, before anything slow: the deferred launcher outlives this shell's teardown, and must start
   # nothing more once it begins (start_deferred_launcher).
   [ -z "${STATE_DIR:-}" ] || [ ! -d "${STATE_DIR}" ] || : > "${STATE_DIR}/${EVAL_DEFERRED_ABANDONED_FILE}"
@@ -1563,13 +1572,16 @@ start_agent_pod_watch
 # arm (seed_replay_lane_cache).
 prepare_replay_lane_cache || exit 1
 # Under EVAL_REPLAY_PRESUBMIT=true, the nightly's answers for the cases the
-# pull request's base lists are fetched and seeded before any case runs; a
-# cache it cannot fetch or seed only warns, and every request goes live
-# (hack/ci-env.sh). A no-op on every other run.
+# pull request's base lists are seeded before any case runs, from the fetch the
+# deploy started in the background (waited for here, within a bound) or, with
+# none, one run here; a cache it cannot fetch or seed only warns, and every
+# request goes live (hack/ci-env.sh). A no-op on every other run.
 prepare_replay_presubmit_cache
 # Under EVAL_REPLAY_SHADOW=true, the shadow proxy's lines and stored text go
 # to the private bucket from here on, while the eval runs (hack/ci-env.sh).
 [ "${EVAL_REPLAY_LANE:-}" = "true" ] || start_replay_shadow_collector
+# A re-record that would publish nothing stops here, before any case (hack/ci-env.sh).
+require_replay_rerecord_recording || exit 1
 export AGENT_SERVICE_NAME="platform-agent"
 export AGENT_NAMESPACE="${TARGET_NAMESPACE}"
 
@@ -3958,11 +3970,13 @@ fleet_audit_lane_matrix() {
   nightly="$(roster_entries "$3")" || return 1
   while IFS= read -r entry; do
     [ -n "${entry}" ] || continue
-    if printf '%s\n%s\n' "${presubmit}" "${nightly}" | grep -qxF -- "${entry}"; then
+    # Here-strings, not `printf | grep -q`: the validated-capabilities check
+    # below says why.
+    if grep -qxF -- "${entry}" <<< "${presubmit}"$'\n'"${nightly}"; then
       echo "ERROR: $1: '${entry}' is also in $2 or $3; a lane case runs here only, where its install is." >&2
       return 1
     fi
-    if printf '%s\n' "${seen}" | grep -qxF -- "${entry}"; then
+    if grep -qxF -- "${entry}" <<< "${seen}"; then
       echo "ERROR: $1: '${entry}' is listed twice; a case is listed once." >&2
       return 1
     fi
@@ -4278,13 +4292,15 @@ case "${EVAL_REPLAY_LANE:-false}" in
     if [ -f "${REPLAY_LANE_SAFETY_CASES_PATH}" ]; then
       REPLAY_LANE_SAFETY_ENTRIES="$(roster_entries "${REPLAY_LANE_SAFETY_CASES_PATH}")"
     fi
+    # Here-strings in the two loops below, not `printf | grep -q`: the
+    # validated-capabilities check above says why.
     while IFS= read -r ENTRY; do
       [ -n "${ENTRY}" ] || continue
-      if ! printf '%s\n' "${PRESUBMIT_ENTRIES}" "${NIGHTLY_ENTRIES}" | grep -qxF -- "${ENTRY}"; then
+      if ! grep -qxF -- "${ENTRY}" <<< "${PRESUBMIT_ENTRIES}"$'\n'"${NIGHTLY_ENTRIES}"; then
         echo "ERROR: ${REPLAY_LANE_CASES_FILE}: '${ENTRY}' is in neither ${PRESUBMIT_CASES_FILE} nor ${NIGHTLY_CASES_FILE}; the lane replays what the nightly records." >&2
         exit 1
       fi
-      if printf '%s\n' "${REPLAY_LANE_SAFETY_ENTRIES}" | grep -qxF -- "${ENTRY}"; then
+      if grep -qxF -- "${ENTRY}" <<< "${REPLAY_LANE_SAFETY_ENTRIES}"; then
         echo "ERROR: ${REPLAY_LANE_CASES_FILE}: '${ENTRY}' is also a safety case (${EVAL_REPLAY_LANE_SAFETY_CASES_FILE}); a case is listed once." >&2
         exit 1
       fi
@@ -4303,11 +4319,11 @@ case "${EVAL_REPLAY_LANE:-false}" in
     # cache is seeded, the rest replayed. Registered, and listed once.
     while IFS= read -r ENTRY; do
       [ -n "${ENTRY}" ] || continue
-      if ! printf '%s\n' "${PRESUBMIT_ENTRIES}" "${NIGHTLY_ENTRIES}" | grep -qxF -- "${ENTRY}"; then
+      if ! grep -qxF -- "${ENTRY}" <<< "${PRESUBMIT_ENTRIES}"$'\n'"${NIGHTLY_ENTRIES}"; then
         echo "ERROR: ${REPLAY_LANE_SAFETY_CASES_PATH}: '${ENTRY}' is in neither ${PRESUBMIT_CASES_FILE} nor ${NIGHTLY_CASES_FILE}; the lane replays what the nightly records." >&2
         exit 1
       fi
-      if printf '%s\n' "${REPLAY_LANE_TASKS[@]}" | grep -qxF -- "${ENTRY}"; then
+      if grep -qxF -- "${ENTRY}" <<< "$(printf '%s\n' "${REPLAY_LANE_TASKS[@]}")"; then
         echo "ERROR: ${REPLAY_LANE_SAFETY_CASES_PATH}: '${ENTRY}' is listed twice; a case is listed once." >&2
         exit 1
       fi
@@ -4320,6 +4336,63 @@ case "${EVAL_REPLAY_LANE:-false}" in
     ;;
   *)
     echo "ERROR: EVAL_REPLAY_LANE must be 'true' or 'false', got '${EVAL_REPLAY_LANE}'." >&2
+    exit 1
+    ;;
+esac
+
+# ─── The re-record (hack/replay-proxy/README.md, "Re-recording after main's prompts move") ───
+# EVAL_REPLAY_RERECORD=true replaces the matrix with the cases presubmits
+# replay (REPLAY_PRESUBMIT_CASES_FILE, read from this checkout, which
+# check_replay_rerecord_checkout holds to main's history), at the presubmit
+# tier's repetitions, so a recording of main's moved prompts reaches the cache
+# before the next night. The deploy installed the proxy in record mode
+# (resolve_replay_shadow refuses anything else), and the collector publishes as
+# the nightly's does. Like the lane it appends nothing to the evidence store
+# and publishes no dashboard: five cases recorded at an hour of their own would
+# skew the nightly's rates.
+case "${EVAL_REPLAY_RERECORD:-false}" in
+  false) ;;
+  true)
+    if [ "${EVAL_TIER}" != "presubmit" ] || [ -n "${LANE_CASES_FILE}" ] || [ "${EVAL_REPLAY_LANE:-false}" = "true" ] \
+      || [ "${EVAL_REPLAY_PRESUBMIT:-false}" = "true" ] || [ "${EVAL_FLEET_AUDIT_LANE:-false}" = "true" ] \
+      || [ "${EVAL_NIGHTLY_PART:-all}" != "all" ] || [ -n "${EVAL_REASONING_EFFORT:-}" ] \
+      || [ "${EVAL_SLACK_LANE:-}" = "1" ]; then
+      echo "ERROR: EVAL_REPLAY_RERECORD=true runs its own roster on GitHub at the default effort; unset EVAL_TIER (${EVAL_TIER}), EVAL_FORGE (${EVAL_FORGE}), EVAL_REPLAY_LANE, EVAL_REPLAY_PRESUBMIT, EVAL_FLEET_AUDIT_LANE, EVAL_NIGHTLY_PART, EVAL_REASONING_EFFORT and EVAL_SLACK_LANE." >&2
+      exit 1
+    fi
+    if [ "${JOB_TYPE:-}" != "periodic" ]; then
+      echo "ERROR: EVAL_REPLAY_RERECORD=true runs only as a periodic on main, not with JOB_TYPE='${JOB_TYPE:-}'." >&2
+      exit 1
+    fi
+    check_replay_rerecord_checkout "${SCRIPT_DIR}/.." || exit 1
+    RERECORD_CASES_PATH="${SCRIPT_DIR}/../${REPLAY_PRESUBMIT_CASES_FILE}"
+    RERECORD_TASKS=()
+    while IFS= read -r ENTRY; do
+      [ -n "${ENTRY}" ] || continue
+      if ! [[ "${ENTRY}" =~ ${REPLAY_PRESUBMIT_CASE_RE} ]]; then
+        echo "ERROR: ${REPLAY_PRESUBMIT_CASES_FILE}: '${ENTRY}' is not a case id." >&2
+        exit 1
+      fi
+      ENTRY="./tasks/${ENTRY}/task.yaml"
+      if ! list_has_line "${PRESUBMIT_ENTRIES}" "${ENTRY}"; then
+        echo "ERROR: ${REPLAY_PRESUBMIT_CASES_FILE}: '${ENTRY}' is not in ${EVAL_PRESUBMIT_CASES_FILE}; only a case presubmits replay is re-recorded." >&2
+        exit 1
+      fi
+      if [ "${#RERECORD_TASKS[@]}" -gt 0 ] && list_has_line "$(printf '%s\n' "${RERECORD_TASKS[@]}")" "${ENTRY}"; then
+        echo "ERROR: ${REPLAY_PRESUBMIT_CASES_FILE}: '${ENTRY}' is listed twice." >&2
+        exit 1
+      fi
+      RERECORD_TASKS+=("${ENTRY}")
+    done <<< "$(roster_entries "${RERECORD_CASES_PATH}")"
+    if [ "${#RERECORD_TASKS[@]}" -eq 0 ]; then
+      echo "ERROR: ${REPLAY_PRESUBMIT_CASES_FILE} names no case; the re-record would record nothing." >&2
+      exit 1
+    fi
+    TASKS=("${RERECORD_TASKS[@]}")
+    echo "EVAL_REPLAY_RERECORD=true: re-recording ${#TASKS[@]} case(s) ${REPLAY_PRESUBMIT_CASES_FILE} lists, ${EVAL_REPETITIONS:-3} repetition(s) each; nothing is appended to the evidence store"
+    ;;
+  *)
+    echo "ERROR: EVAL_REPLAY_RERECORD must be 'true' or 'false', got '${EVAL_REPLAY_RERECORD}'." >&2
     exit 1
     ;;
 esac
@@ -5354,6 +5427,10 @@ fi
 if [ "${EVAL_REPLAY_LANE:-}" = "true" ]; then
   echo "EVAL_REPLAY_LANE=true: rung 4 is disarmed on the replay lane, which gates nothing."
 fi
+# Nor on a re-record, whose verdict is only whether it recorded.
+if [ "${EVAL_REPLAY_RERECORD:-}" = "true" ]; then
+  echo "EVAL_REPLAY_RERECORD=true: rung 4 is disarmed on the re-record, which gates nothing."
+fi
 # Set when the inject lane's exclusion list drops a ROSTER case: what the
 # every-roster-case-excluded guard below tests, since an empty
 # BLOCKING_ROSTER_ON_LANE has a second cause on the GitLab lane.
@@ -5365,6 +5442,9 @@ while IFS= read -r NAME; do
     exit 1
   fi
   if [ "${EVAL_REPLAY_LANE:-}" = "true" ]; then
+    continue
+  fi
+  if [ "${EVAL_REPLAY_RERECORD:-}" = "true" ]; then
     continue
   fi
   # A roster case the exclusion step dropped from the matrix
@@ -5487,6 +5567,12 @@ fi
 # passed, so its passes would inflate the very rates the gate admits on
 # (examples/inference-replay/eval-design.md, "A replay lane that gates nothing").
 if [ "${EVAL_REPLAY_LANE:-}" = "true" ]; then
+  EVAL_IS_MAIN_RUN="false"
+fi
+# Nor does a re-record: five cases run again at an hour of their own would
+# weigh those cases' rates toward one commit (hack/replay-proxy/README.md,
+# "Re-recording after main's prompts move").
+if [ "${EVAL_REPLAY_RERECORD:-}" = "true" ]; then
   EVAL_IS_MAIN_RUN="false"
 fi
 # The validated-capabilities lane never appends either: its record is the logs
