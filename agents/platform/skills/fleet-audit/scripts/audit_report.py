@@ -24155,8 +24155,10 @@ def _write_assembled(path: Path, document: dict) -> None:
 
 def _write_with_digest(path: Path, text: str, suffix: str) -> None:
     """Write `text` to `path` and its digest beside it under `suffix`, each
-    through a temporary file so a reader never sees half of either."""
+    through a temporary file so a reader never sees half of either. The old
+    digest goes first, so an interrupted write leaves no record, never a wrong one."""
     digest = json.dumps({DIGEST_KEY: hashlib.sha256(text.encode("utf-8")).hexdigest()}) + "\n"
+    Path(str(path) + suffix).unlink(missing_ok=True)
     for target, content in ((path, text), (Path(str(path) + suffix), digest)):
         tmp = target.with_name(target.name + ".tmp")
         tmp.write_text(content, encoding="utf-8")

@@ -23978,6 +23978,34 @@ class TestDraftFindings(BaseTestCase):
         self.assertIn("holds fields you filled since `draft` wrote it", str(refused.exception))
         self.assertEqual(target.read_text(encoding="utf-8"), filled)
 
+    def test_a_draft_interrupted_before_its_record_is_not_called_filled(self):
+        """A crash after the findings file is replaced but before its digest is leaves no record,
+        so the next draft of another manifest says so rather than calling the file filled."""
+        Path(audit_report.SCRATCH_DIR).mkdir(parents=True, exist_ok=True)
+        self.assertEqual(self.draft(), 0, self.err)
+        manifests = []
+        for name in ("billing", "payments"):
+            changed = self.manifest()
+            changed["clusters"][0]["candidates"][0]["object"] = f"Namespace/{name}"
+            path = self.tmp_path / f"{name}.json"
+            path.write_text(json.dumps(changed), encoding="utf-8")
+            manifests.append(["draft", "--audit", AUDIT, "--manifest-file", str(path)])
+        real_replace = os.replace
+        calls = []
+
+        def crash_on_second(src, dst):
+            calls.append(dst)
+            if len(calls) == 2:
+                raise OSError("killed between the renames")
+            real_replace(src, dst)
+
+        with patch.object(audit_report.os, "replace", crash_on_second):
+            self.assertNotEqual(self.run_main(manifests[0]), 0)
+        self.assertEqual(len(calls), 2, "the draft stopped between its two renames")
+        with self.assertRaises(SystemExit) as refused:
+            self.run_main(manifests[1])
+        self.assertIn("has no record beside it", str(refused.exception))
+
     def test_a_draft_of_another_manifest_with_no_usable_record_beside_it_is_kept(self):
         """Without the digest `draft` writes beside the file, nothing shows the file is unfilled;
         the refusal says so rather than calling it filled."""
