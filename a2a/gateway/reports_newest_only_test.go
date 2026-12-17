@@ -559,7 +559,7 @@ func TestARolledBackReportLeavesNoNoteOfANewerReport(t *testing.T) {
 		p := &pushedReports{durable: &fakeReports{}, now: tickClock()}
 		_, rollback := p.keepMemory(standingThread, "", "m-0", "never posted")
 		rollback()
-		if _, noted := p.newestKept[standingThread]; noted || len(p.newestKeptOrder) != 0 {
+		if len(p.newestKept) != 0 || len(p.newestKeptOrder) != 0 {
 			t.Fatalf("the note after the rollback = %v %v, want none", p.newestKept, p.newestKeptOrder)
 		}
 	})
@@ -580,9 +580,10 @@ func TestARolledBackReportLeavesNoNoteOfANewerReport(t *testing.T) {
 }
 
 // The notes of the newest kept report are bounded as the notes of the
-// forgotten reports are: past the bound, the conversation noted least
-// recently loses its note, and a conversation noted again moves to the end.
-// Catches: a note for each thread that ever got a report, with no bound.
+// forgotten reports are: past the bound, the thread noted least recently
+// loses its note, and a thread noted again moves to the end. The keys of
+// the test stand for the row keys of threads. Catches: a note for each
+// thread that ever got a report, with no bound.
 func TestTheNotesOfTheNewestKeptReportAreBounded(t *testing.T) {
 	p := &pushedReports{now: tickClock()}
 	at := time.Date(2026, 12, 16, 9, 0, 0, 0, time.UTC)
