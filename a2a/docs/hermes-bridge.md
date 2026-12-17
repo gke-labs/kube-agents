@@ -562,7 +562,10 @@ whole DM or space rather than a thread (a Teams personal or group chat among the
 shares it and would carry the first stored report for the row's life. A row found is spliced ahead of
 the opening prompt in the hook's frame: the notice that it is untrusted data, the report with
 the hook's template tokens blunted, then the user's words last (`incident.go`, kept in step with
-the hook by its test). No relayed part and no row, a store that errors, or a bridge with no route store leaves the
+the hook by its test). The read also answers the source of the row, the name its writer stored it under
+([scheduling-on-profiles.md](../../docs/designs/scheduling-on-profiles.md#4-where-an-unattended-result-goes) lists the gateway's sources; the other writers name none).
+The bridge reads the source with the report and
+writes it as `source` on the log line of the attach; it changes nothing that the turn carries. No relayed part and no row, a store that errors, or a bridge with no route store leaves the
 prompt as typed; a steer queued during the task is not looked up, since its session has read the
 report, and a later message on the conversation is a new task and is.
 
