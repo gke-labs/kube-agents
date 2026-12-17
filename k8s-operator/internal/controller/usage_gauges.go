@@ -39,6 +39,9 @@ const (
 	// The two cluster gauges' field names, which share one pruning record.
 	usageExportClustersRegistered = "clustersRegistered"
 	usageExportClustersMonitored  = "clustersMonitored"
+	// usageExportClustersUnmonitoredMore is the unmonitored clusters past the
+	// status list's bound (#10285); the list itself is names, not a gauge.
+	usageExportClustersUnmonitoredMore = "clustersUnmonitoredMore"
 	// The six broker proposal readings' field names (usageReadingSpecs), which
 	// share one pruning record (usageNewerFieldReadings); the two people
 	// readings below share another.
@@ -137,6 +140,7 @@ var usageExportFields = []usageExportField{
 	{name: usageCounterSpendMicros, read: usageInt(func(u *agentv1alpha1.AgentUsageStatus) int64 { return u.SpendMicrosUSDTotal })},
 	usageGaugeField(usageExportClustersRegistered, func(u *agentv1alpha1.AgentUsageStatus) *int64 { return u.ClustersRegistered }),
 	usageGaugeField(usageExportClustersMonitored, func(u *agentv1alpha1.AgentUsageStatus) *int64 { return u.ClustersMonitored }),
+	usageGaugeField(usageExportClustersUnmonitoredMore, func(u *agentv1alpha1.AgentUsageStatus) *int64 { return u.ClustersUnmonitoredMore }),
 	usageGaugeField(usageExportRemediationsMerged, func(u *agentv1alpha1.AgentUsageStatus) *int64 { return u.RemediationsMergedTotal }),
 	usageGaugeField(usageExportRemediationsOpen, func(u *agentv1alpha1.AgentUsageStatus) *int64 { return u.RemediationsOpen }),
 	usageGaugeField(usageExportProposalsAuthored, func(u *agentv1alpha1.AgentUsageStatus) *int64 { return u.ProposalsAuthored }),
@@ -177,6 +181,12 @@ var usageExportTimeFields = []usageExportTimeField{
 			return 0, false
 		}
 		return float64(u.LastHumanActiveTime.Unix()), true
+	}},
+	{"clustersUnmonitoredObservedAt", func(u *agentv1alpha1.AgentUsageStatus) (float64, bool) {
+		if u.ClustersUnmonitoredObservedAt == nil {
+			return 0, false
+		}
+		return float64(u.ClustersUnmonitoredObservedAt.Unix()), true
 	}},
 }
 
@@ -293,6 +303,8 @@ func usageExportFieldsOfRecord(record string) []string {
 		return append([]string(nil), usageLiteLLMCounters...)
 	case usageNewerFieldGauges:
 		return []string{usageExportClustersRegistered, usageExportClustersMonitored}
+	case usageNewerFieldUnmonitored:
+		return []string{usageExportClustersUnmonitoredMore}
 	case usageNewerFieldReadings:
 		return []string{
 			usageExportRemediationsMerged, usageExportRemediationsOpen, usageExportProposalsAuthored,

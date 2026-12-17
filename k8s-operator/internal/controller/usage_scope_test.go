@@ -53,7 +53,12 @@ func (s *stubUsageSource) setClusterRefs(addr string, refs ...usageClusterRef) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	reading := s.readings[addr]
-	reading.Clusters = &usageClusterGauges{Registered: int64(len(refs)), Monitored: int64(len(refs)), Refs: append([]usageClusterRef(nil), refs...)}
+	up := make([]usageClusterRef, len(refs))
+	for i, r := range refs {
+		r.Up = true
+		up[i] = r
+	}
+	reading.Clusters = &usageClusterGauges{Registered: int64(len(refs)), Monitored: int64(len(refs)), Refs: up}
 	s.readings[addr] = reading
 }
 
@@ -118,8 +123,9 @@ func TestScopeUndeclared_MessageFollowsTheSet(t *testing.T) {
 	}
 	before := h.patches
 	h.poll(10)
-	if h.patches != before {
-		t.Fatalf("an unchanged set wrote %d patch(es)", h.patches-before)
+	// Nothing but the unmonitored list's per-poll stamp (#10285).
+	if h.patches != before+1 || !usageTestStampOnlyPatch(h.lastPatch) {
+		t.Fatalf("an unchanged set wrote %d patch(es), the last %s; want only the stamp", h.patches-before, h.lastPatch)
 	}
 	h.stub.setClusterRefs(gatewayAddr(), scopeTestHost, scopeTestNeighbourA, scopeTestNeighbourB)
 	h.poll(15)

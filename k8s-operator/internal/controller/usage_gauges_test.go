@@ -37,6 +37,7 @@ func gaugeTestAgent() *agentv1alpha1.PlatformAgent {
 		AutonomousPositiveFeedbackTotal: 3,
 		ClustersRegistered:              ptr.To(int64(3)),
 		ClustersMonitored:               ptr.To(int64(1)),
+		ClustersUnmonitoredMore:         ptr.To(int64(0)),
 		RemediationsMergedTotal:         ptr.To(int64(4)),
 		RemediationsOpen:                ptr.To(int64(2)),
 		ProposalsAuthored:               ptr.To(int64(7)),
@@ -324,10 +325,11 @@ func TestUsageGauges_AnAbsentGaugeOrTimeLosesItsSample(t *testing.T) {
 	g.publishUsage(agent)
 	agent.Status.Usage.ClustersRegistered = nil
 	agent.Status.Usage.ClustersMonitored = nil
+	agent.Status.Usage.ClustersUnmonitoredMore = nil
 	agent.Status.Usage.LastActiveTime = nil
 	g.publishUsage(agent)
-	if n := testutil.CollectAndCount(g.usage, usageGaugeName); n != len(usageExportFields)-2 {
-		t.Errorf("%d usage samples after the gauges went absent, want %d", n, len(usageExportFields)-2)
+	if n := testutil.CollectAndCount(g.usage, usageGaugeName); n != len(usageExportFields)-3 {
+		t.Errorf("%d usage samples after the gauges went absent, want %d", n, len(usageExportFields)-3)
 	}
 	if n := testutil.CollectAndCount(g.times, usageTimeGaugeName); n != 0 {
 		t.Errorf("%d time samples after the time went absent, want 0", n)
@@ -401,9 +403,10 @@ func TestUsageGauges_CoverEveryNumericAndTimeFieldOfTheStatus(t *testing.T) {
 	for i := 0; i < typ.NumField(); i++ {
 		field := typ.Field(i)
 		tag := strings.Split(field.Tag.Get("json"), ",")[0]
-		// The two lists are not gauges: the interfaces are words, and the
-		// top tools are rows the summary block prints from the status.
-		if tag == "" || tag == "activeInterfaces" || tag == "topTools" {
+		// The lists are not gauges: the interfaces are words, the top tools
+		// are rows the summary block prints from the status, and the
+		// unmonitored clusters are names.
+		if tag == "" || tag == "activeInterfaces" || tag == "topTools" || tag == "clustersUnmonitored" {
 			continue
 		}
 		if !named[tag] {

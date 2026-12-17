@@ -96,11 +96,11 @@ func TestKanbanDispatcher_MessageNamesTheBoardAndFollowsIt(t *testing.T) {
 		t.Fatalf("True message = %+v", cond)
 	}
 	// A later poll: the streak is longer and has an age. Nothing in the message changes.
-	written, patches := cond.Message, h.patches
+	written, patches := cond.Message, h.writes()
 	h.stub.setDispatcher(chatAddr(), usageDispatcherFailure{Board: "default", Error: "OperationalError", Ticks: kanbanDispatcherFailingTicks * 2, Seconds: 600, HasAge: true})
 	h.poll(10)
-	if again := dispatcherCondition(h); again.Message != written || h.patches != patches {
-		t.Fatalf("a longer streak rewrote the condition: %q -> %q, %d -> %d patches", written, again.Message, patches, h.patches)
+	if again := dispatcherCondition(h); again.Message != written || h.writes() != patches {
+		t.Fatalf("a longer streak rewrote the condition: %q -> %q, %d -> %d writes", written, again.Message, patches, h.writes())
 	}
 	// The error class changes: the message on the CR names the new one.
 	h.stub.setDispatcher(chatAddr(), usageDispatcherFailure{Board: "default", Error: "DatabaseError", Ticks: kanbanDispatcherFailingTicks * 3, Seconds: 900, HasAge: true})
@@ -288,11 +288,11 @@ func TestKanbanDispatcher_TheStuckMessageFollowsTheBoardAndTheCount(t *testing.T
 	if first == nil || first.Reason != kanbanDispatcherReasonTickStuck || !strings.Contains(first.Message, `tick on board "locked" waited`) {
 		t.Fatalf("condition %+v, want %s naming locked", first, kanbanDispatcherReasonTickStuck)
 	}
-	patches := h.patches
+	patches := h.writes()
 	h.stub.setDispatcherStuck(chatAddr(), []usageDispatcherStuck{{Board: "locked", Seconds: 4000}})
 	h.poll(10)
-	if again := dispatcherCondition(h); again.Message != first.Message || h.patches != patches {
-		t.Fatalf("a board that stayed stuck rewrote the condition: %q -> %q, %d -> %d patches", first.Message, again.Message, patches, h.patches)
+	if again := dispatcherCondition(h); again.Message != first.Message || h.writes() != patches {
+		t.Fatalf("a board that stayed stuck rewrote the condition: %q -> %q, %d -> %d writes", first.Message, again.Message, patches, h.writes())
 	}
 	// "locked" recovered and "queue" is stuck: the same reason, another board.
 	h.stub.setDispatcherStuck(chatAddr(), []usageDispatcherStuck{{Board: "queue", Seconds: 320}})
@@ -327,11 +327,11 @@ func TestKanbanDispatcher_StreaksOfOneAgeAreNamedByBoard(t *testing.T) {
 	if first == nil || !strings.Contains(first.Message, `on board "audits"`) {
 		t.Fatalf("condition %+v, want audits named: the first board by name", first)
 	}
-	patches := h.patches
+	patches := h.writes()
 	h.stub.setDispatcher(chatAddr(), streak("audits", 131), streak("default", 130))
 	h.poll(10)
-	if again := dispatcherCondition(h); again.Message != first.Message || h.patches != patches {
-		t.Fatalf("a tick's difference between two boards rewrote the condition: %q -> %q, %d -> %d patches", first.Message, again.Message, patches, h.patches)
+	if again := dispatcherCondition(h); again.Message != first.Message || h.writes() != patches {
+		t.Fatalf("a tick's difference between two boards rewrote the condition: %q -> %q, %d -> %d writes", first.Message, again.Message, patches, h.writes())
 	}
 }
 

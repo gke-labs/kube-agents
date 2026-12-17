@@ -8225,7 +8225,9 @@ func (r *PlatformAgentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	}
 
 	bld := ctrl.NewControllerManagedBy(mgr).
-		For(&agentv1alpha1.PlatformAgent{}).
+		// A status write re-enqueues the agent, except one that changes only
+		// the usage poller's per-poll stamp (ignoreUsageStampOnlyUpdates).
+		For(&agentv1alpha1.PlatformAgent{}, builder.WithPredicates(ignoreUsageStampOnlyUpdates)).
 		Owns(&appsv1.Deployment{}).
 		Owns(&appsv1.StatefulSet{}).
 		Owns(&corev1.ServiceAccount{}).
