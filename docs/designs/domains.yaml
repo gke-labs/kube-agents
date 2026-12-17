@@ -240,4 +240,5 @@ allowlist:
     since: 2026-11-05
     issue: 4896
     owner: haoxuw
-    expires: 2026-11-19
+    expires: 2027-01-15
+    why: the only case needs a fixture of two clusters of more than 100,000 Pods on the pool, and no pool project carries it yet.
