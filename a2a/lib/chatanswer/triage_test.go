@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -359,7 +360,11 @@ func TestFromTriageFoldsTheReportUpToItsFirstBreak(t *testing.T) {
 		"a break in a fenced block": shown + "\n```\n---\n```\n",
 		// The Slack plugin opens a fence behind any indent; the parser's
 		// fence rule would read this one as no fence, and its break as one.
-		"a break in a fenced block behind four blanks": shown + "\n    ```\n---\n    ```\n",
+		"a break in a fenced block behind four blanks, in front of the options": triageWrong + "## Why\n\n    ```\n---\n    ```\n\n## What to do\n\n" +
+			triageOptionA + triageOptionB + triageRecommendsB,
+		// The Slack plugin opens a fence on a line that starts with the
+		// backticks of a code span.
+		"a break behind a line that starts with a code span": shown + "\n```kubectl get pods``` printed:\n---\n```\n",
 		"two marks":            shown + "\n--\n",
 		"marks of two kinds":   shown + "\n-*-\n",
 		"four blanks in front": shown + "\n    ---\n",
@@ -367,6 +372,108 @@ func TestFromTriageFoldsTheReportUpToItsFirstBreak(t *testing.T) {
 		if got, _, ok := FromTriage(report); !ok || got.Fold.Text != report {
 			t.Errorf("%s: card %v with the fold %+v, want the whole report under the fold", name, ok, got.Fold)
 		}
+	}
+}
+
+// sharedPlainTriageCase is the shared case that holds the plain report of the
+// Python parser's tests (REPORT of test_slack_ux_incident.py).
+const sharedPlainTriageCase = "incident-lettered-options"
+
+// sharedPlainTriageReport is that report, so the tests below read the same
+// report texts as the Python tests of the same rule.
+func sharedPlainTriageReport(t *testing.T) string {
+	t.Helper()
+	for _, c := range sharedTriageCases(t) {
+		if c.Name == sharedPlainTriageCase {
+			return *c.Input.Report
+		}
+	}
+	t.Fatalf("no shared case %s", sharedPlainTriageCase)
+	return ""
+}
+
+// A marker behind four or more spaces, or behind a tab or another blank that
+// is no space, is a fence line for blockKitFence and none for fenceLine. A
+// report with such a line from the option part on gives no card. The reports
+// are those of the Python test
+// test_an_indented_fence_line_in_the_option_part_keeps_the_threaded_reply.
+func TestFromTriageGivesNoCardForAnIndentedFenceLineInTheOptionPart(t *testing.T) {
+	t.Parallel()
+	plain := sharedPlainTriageReport(t)
+	if _, _, ok := FromTriage(plain); !ok {
+		t.Fatal("the plain report gives no card")
+	}
+	for _, lead := range []string{"    ", "\t", "     ", "\u00a0"} {
+		block := lead + "```\n" + lead + "kubectl -n payments get pods\n" + lead + "```\n"
+		for place, report := range map[string]string{
+			"first in the part":             strings.Replace(plain, "## What to do\n\n", "## What to do\n\n"+block, 1),
+			"behind a line of the part":     strings.Replace(plain, "## What to do\n\n", "## What to do\n\nThe options:\n"+block, 1),
+			"behind the last option":        strings.Replace(plain, "- ✅ **Recommended", block+"- ✅ **Recommended", 1),
+			"first in a later part":         plain + "\n## Notes\n\n" + block,
+			"one line with no closing line": plain + "\n" + lead + "~~~\n",
+		} {
+			if report == plain {
+				t.Fatalf("lead %q, %s: the report is the plain report", lead, place)
+			}
+			if _, _, ok := FromTriage(report); ok {
+				t.Errorf("lead %q, %s: a card, want none", lead, place)
+			}
+		}
+	}
+}
+
+// The choices are read from the "What to do" heading on. A marker behind at
+// most three spaces is a fence by both rules. The reports are those of the
+// Python test test_the_choices_are_read_from_the_option_part_on.
+func TestFromTriageReadsTheChoicesFromTheOptionPartOn(t *testing.T) {
+	t.Parallel()
+	plain := sharedPlainTriageReport(t)
+	want, _, ok := FromTriage(plain)
+	if !ok {
+		t.Fatal("the plain report gives no card")
+	}
+	block := func(lead string) string {
+		return lead + "```\n" + lead + "- **Option A (<Action Title>):** <what it does>\n" + lead + "```\n"
+	}
+	for name, report := range map[string]string{
+		"a block behind four spaces":  strings.Replace(plain, "## Why\n\n", "## Why\n\n"+block("    "), 1),
+		"a block behind a tab":        strings.Replace(plain, "## What to do", block("\t")+"\n## What to do", 1),
+		"a block behind three spaces": strings.Replace(plain, "## What to do\n\n", "## What to do\n\n"+block("   "), 1),
+	} {
+		if report == plain {
+			t.Fatalf("%s: the report is the plain report", name)
+		}
+		got, _, ok := FromTriage(report)
+		if !ok {
+			t.Errorf("%s: no card, want the choices of the plain report", name)
+			continue
+		}
+		if !reflect.DeepEqual(got.Choices, want.Choices) {
+			t.Errorf("%s: the choices are %+v, want %+v", name, got.Choices, want.Choices)
+		}
+	}
+}
+
+// The prose of a section is its body without the fenced lines, each line as
+// the pass over the whole report read it (the Python test
+// test_the_prose_of_a_part_is_its_body_without_the_fenced_lines).
+func TestTriageSectionsGiveTheProseOfEachPart(t *testing.T) {
+	t.Parallel()
+	report := "## One\n\n  first\n```\ninside\n    ```\n```\nlast  \n\n## Two\n\n## Three\n    ```\nkept\n"
+	want := []triageSection{
+		// The body has no blank line at its ends, no lead of its first line
+		// and no tail of its last. The prose is the same lines without the
+		// fence and what it holds; an indented marker inside a fence is none
+		// of them.
+		{heading: "One", body: "first\n```\ninside\n    ```\n```\nlast", prose: []string{"first", "last"}},
+		// A part with no line has one empty line of prose.
+		{heading: "Two", prose: []string{""}},
+		// A marker behind four spaces opens no fence: the two lines are
+		// prose, and the part is marked.
+		{heading: "Three", body: "```\nkept", prose: []string{"```", "kept"}, indented: true},
+	}
+	if got := triageSections(report); !reflect.DeepEqual(got, want) {
+		t.Errorf("triageSections = %+v, want %+v", got, want)
 	}
 }
 

@@ -167,33 +167,94 @@ func (t triage) equal(o triage) bool {
 }
 
 // triageSection is one markdown heading of a report and the text under it.
-type triageSection struct{ heading, body string }
+// prose is the lines of the body outside a fenced block, as the pass over the
+// whole report read each line; indented is whether one of them was an
+// indentedFence line in the report, before the body lost the lead of its
+// first line.
+type triageSection struct {
+	heading, body string
+	prose         []string
+	indented      bool
+}
+
+// triageRow is one line under a heading, and whether the pass over the report
+// read it outside a fenced block.
+type triageRow struct {
+	line    string
+	outside bool
+}
+
+// indentedFence is whether blockKitFence matches line and fenceLine does not:
+// the blanks in front of the marker are four or more spaces, or hold a tab or
+// another blank that is no space (_indented_fence).
+func indentedFence(line string) bool {
+	return blockKitFence.MatchString(line) && !fenceLine.MatchString(line)
+}
+
+// triagePart is one section, from the lines under its heading (_part). The
+// body is those lines without the blank lines at its two ends, the lead of
+// its first line and the tail of its last. Its prose is the lines that the
+// pass over the whole report marked as outside a fenced block. A section with
+// no line has one empty line of prose.
+func triagePart(heading string, rows []triageRow) triageSection {
+	first, last := -1, -1
+	for i, r := range rows {
+		if pyStrip(r.line) == "" {
+			continue
+		}
+		if first < 0 {
+			first = i
+		}
+		last = i
+	}
+	if first < 0 {
+		return triageSection{heading: heading, prose: []string{""}}
+	}
+	rows = rows[first : last+1]
+	raw := make([]string, len(rows))
+	for i, r := range rows {
+		raw[i] = r.line
+	}
+	// The first and the last row are not blank, so the strip takes no line
+	// end away: lines has one entry for each row.
+	lines := strings.Split(pyStrip(strings.Join(raw, "\n")), "\n")
+	s := triageSection{heading: heading, body: strings.Join(lines, "\n")}
+	for i, r := range rows {
+		if !r.outside {
+			continue
+		}
+		s.prose = append(s.prose, lines[i])
+		s.indented = s.indented || indentedFence(r.line)
+	}
+	return s
+}
 
 // triageSections is each heading of report outside a fenced block, in order,
-// with its body (_sections).
+// with its body and its prose (_parts).
 func triageSections(report string) []triageSection {
 	var out []triageSection
-	var body []string
+	var rows []triageRow
 	heading, open, fence := "", false, ""
 	for _, line := range strings.Split(report, "\n") {
 		was := fence
 		fence = nextFence(line, fence)
+		outside := was == "" && fence == ""
 		var m []string
-		if was == "" && fence == "" {
+		if outside {
 			m = triageHeading.FindStringSubmatch(line)
 		}
 		switch {
 		case m != nil:
 			if open {
-				out = append(out, triageSection{heading, pyStrip(strings.Join(body, "\n"))})
+				out = append(out, triagePart(heading, rows))
 			}
-			heading, body, open = pyStrip(m[1]), nil, true
+			heading, rows, open = pyStrip(m[1]), nil, true
 		case open:
-			body = append(body, line)
+			rows = append(rows, triageRow{line, outside})
 		}
 	}
 	if open {
-		out = append(out, triageSection{heading, pyStrip(strings.Join(body, "\n"))})
+		out = append(out, triagePart(heading, rows))
 	}
 	return out
 }
@@ -219,24 +280,19 @@ func parseTriage(report string) (triage, bool) {
 		return triage{}, false
 	}
 	// The lines from the "What to do" heading to the end of the report that
-	// are outside a fenced block, which may quote the option form
-	// (_unfenced). The option bullets are those of the "What to do" part
-	// alone: the first partEnd of these lines.
-	bodies := make([]string, 0, len(sections)-start)
-	for _, s := range sections[start:] {
-		bodies = append(bodies, s.body)
-	}
-	partLines := strings.Count(sections[start].body, "\n") + 1
+	// are outside a fenced block, which may quote the option form. Each line
+	// is prose or not as the pass over the whole report read it. The option
+	// bullets are those of the "What to do" part alone: the first partEnd of
+	// these lines.
 	var lines []string
-	partEnd, fence := 0, ""
-	for i, line := range strings.Split(strings.Join(bodies, "\n"), "\n") {
-		was := fence
-		fence = nextFence(line, fence)
-		if was != "" || fence != "" {
-			continue
+	partEnd := 0
+	for i, s := range sections[start:] {
+		if s.indented {
+			// A report with such a line gets no card and posts as text.
+			return triage{}, false
 		}
-		lines = append(lines, line)
-		if i < partLines {
+		lines = append(lines, s.prose...)
+		if i == 0 {
 			partEnd = len(lines)
 		}
 	}
