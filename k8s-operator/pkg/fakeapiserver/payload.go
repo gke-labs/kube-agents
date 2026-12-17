@@ -62,8 +62,8 @@ const (
 	// keys, under the API server's 256 KiB limit on them.
 	MaxSecretPayloadBytes = 128 << 10
 
-	secretPayloadAnnotations      = 8
-	secretPayloadAnnotationFormat = "kwok-fake-upstream.example.com/payload-%02d"
+	secretPayloadAnnotations = 8
+	paddingAnnotationFormat  = "kwok-fake-upstream.example.com/payload-%02d"
 )
 
 // payloadText is n bytes of text for the value named by seed, pod and name:
@@ -150,7 +150,7 @@ func secretPayload(seed int64, i, payloadBytes int) map[string]string {
 		if size == 0 {
 			continue
 		}
-		key := fmt.Sprintf(secretPayloadAnnotationFormat, slot)
+		key := fmt.Sprintf(paddingAnnotationFormat, slot)
 		annotations[key] = payloadText(seed, i, key, size)
 	}
 	return annotations

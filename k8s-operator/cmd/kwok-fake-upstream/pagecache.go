@@ -42,10 +42,10 @@ const (
 	nodesPath  = "/api/v1/nodes"
 	podsPath   = "/api/v1/pods"
 	eventsPath = "/api/v1/events"
-	// secretsPath is replayed for a profile that sets Secrets: the sweep's
+	// redactedKindPath is replayed for a profile that sets Secrets: the sweep's
 	// Secret read, which k8s-api-proxy forwards with an Accept header of
 	// its own, so the page kept is the metadata list it asks for.
-	secretsPath = "/api/v1/secrets"
+	redactedKindPath = "/api/v1/secrets"
 
 	paramWatch         = "watch"
 	paramTrue          = "true"
@@ -160,7 +160,7 @@ func newPageCache(next http.Handler, gen *fakeapiserver.Generator, maxBytes int6
 	}
 	return &pageCache{
 		next:     next,
-		names:    map[string]map[string]struct{}{nodesPath: nodes, podsPath: pods, eventsPath: events, secretsPath: secrets},
+		names:    map[string]map[string]struct{}{nodesPath: nodes, podsPath: pods, eventsPath: events, redactedKindPath: secrets},
 		maxBytes: maxBytes,
 		pages:    map[string]*page{},
 		logf:     log.Printf,

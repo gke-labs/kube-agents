@@ -44,7 +44,7 @@ const (
 	namespacesPath     = "/api/v1/namespaces"
 	servicesPath       = "/api/v1/services"
 	resourceQuotasPath = "/api/v1/resourcequotas"
-	secretsPath        = "/api/v1/secrets"
+	redactedKindPath   = "/api/v1/secrets"
 	deploymentsPath    = "/apis/apps/v1/deployments"
 	replicaSetsPath    = "/apis/apps/v1/replicasets"
 	statefulSetsPath   = "/apis/apps/v1/statefulsets"
@@ -298,7 +298,7 @@ func extendedKinds(gen *Generator, sizes Sizes) []*kind {
 			newEmpty: func() runtime.Object { return &corev1.ResourceQuota{} },
 		},
 		{
-			path: secretsPath, gv: corev1.SchemeGroupVersion, count: sizes.Secrets,
+			path: redactedKindPath, gv: corev1.SchemeGroupVersion, count: sizes.Secrets,
 			namespaced: true, indexOf: decimalSuffixIndex,
 			generate: func(i int) runtime.Object { return gen.Secret(i) },
 			newList: func(items []runtime.Object, lm metav1.ListMeta) runtime.Object {

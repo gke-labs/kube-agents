@@ -74,7 +74,7 @@ func TestHandler_EveryKindListsItsCount(t *testing.T) {
 		namespacesPath:     extended.Namespaces,
 		servicesPath:       extended.Services,
 		resourceQuotasPath: extended.ResourceQuotas,
-		secretsPath:        extended.Secrets,
+		redactedKindPath:   extended.Secrets,
 		deploymentsPath:    extended.Deployments,
 		replicaSetsPath:    extended.ReplicaSets,
 		statefulSetsPath:   extended.StatefulSets,

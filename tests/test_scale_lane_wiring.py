@@ -2567,7 +2567,7 @@ class SaturationWiringTest(unittest.TestCase):
 
         path = dict((m.group("name"), m.group("path")) for m in _READ_PATH.finditer(text))[_SECRET_READ]
         for source in (_FAKEAPISERVER_DIR / "discovery.go", _FAKE_UPSTREAM_DIR / "pagecache.go"):
-            self.assertEqual(_go_string_constant(source, "secretsPath"), path)
+            self.assertEqual(_go_string_constant(source, "redactedKindPath"), path)
         self.assertEqual(_go_string_constant(_PROXY_DIR / "policy.go", "secretsResource"), _SECRET_READ)
         self.assertIn(_PROXY_REDACTION_DEFAULT, server)
         self.assertNotIn(_PROXY_REDACTION_WORD, _function_body(text, _PROXY_START_FUNCTION).lower())

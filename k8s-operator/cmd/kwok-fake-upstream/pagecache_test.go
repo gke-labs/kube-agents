@@ -536,7 +536,7 @@ func TestPageCacheReplaysTheSecretPageTheProxyAsksFor(t *testing.T) {
 	var first []byte
 	for caller := 0; caller < callers; caller++ {
 		query := url.Values{"limit": {fmt.Sprint(cachePageLimit)}, paramFieldSelector: {fmt.Sprintf("metadata.name!=saturation-caller-%d", caller)}}
-		req := httptest.NewRequest(http.MethodGet, secretsPath+"?"+query.Encode(), nil)
+		req := httptest.NewRequest(http.MethodGet, redactedKindPath+"?"+query.Encode(), nil)
 		req.Header.Set(headerAccept, proxyAccept)
 		rec := httptest.NewRecorder()
 		cache.ServeHTTP(rec, req)
@@ -556,7 +556,7 @@ func TestPageCacheReplaysTheSecretPageTheProxyAsksFor(t *testing.T) {
 		t.Errorf("the page is %d bytes, want at least the padding of %d Secrets and no data field", len(first), cachePageLimit)
 	}
 	// A name that is a Secret's is the fake's to filter, not the cache's.
-	named := httptest.NewRequest(http.MethodGet, secretsPath+"?fieldSelector="+url.QueryEscape("metadata.name!="+fake.Generator().Secret(0).Name), nil)
+	named := httptest.NewRequest(http.MethodGet, redactedKindPath+"?fieldSelector="+url.QueryEscape("metadata.name!="+fake.Generator().Secret(0).Name), nil)
 	if _, replayed := cache.key(named); replayed {
 		t.Error("a selector that names a Secret is answered from the cache")
 	}
