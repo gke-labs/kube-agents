@@ -1,0 +1,94 @@
+{{- if and .Values.admissionPolicy.enabled (semverCompare ">=1.30.0-0" .Capabilities.KubeVersion.Version) }}
+# GENERATED from k8s-operator/config/admission/unattended-writes-record-policy.yaml — do not edit by hand; run `make chart-sync`.
+# See values.yaml (admissionPolicy) for the gate. The semverCompare half keeps a 1.29 cluster,
+# where ValidatingAdmissionPolicy is not v1 yet, installable. Where it is skipped, nothing
+# holds status.unattendedWrites to the operator but RBAC.
+# Admission control on who changes a PlatformAgent's status.unattendedWrites: one
+# ValidatingAdmissionPolicy and its binding.
+#
+# This file is the source of truth. charts/kube-agents/templates/unattended-writes-record-admission-policy.yaml
+# holds a generated copy (`make chart-sync`, verified by `make chart-check`), and the chart is what
+# the install engine applies. Edit it here. Like the other policies beside it, it is not in
+# config/default's kustomization, so the manual install path (INSTALL.md Method 2) applies it by
+# hand.
+#
+# WHY. status.unattendedWrites is the operator's record of spec.schedules.unattendedWrites: for
+# each entry a mark that says if the operator saw the entry arrive while the setBy policy
+# (unattended-writes-policy.yaml) was in force
+# (k8s-operator/internal/controller/platformagent_unattended_writes_record.go). The operator
+# reads the record back at a later pass and uses an entry only when the record marks it checked.
+# So the record says which entries are used, and it is the operator's alone to write. The status
+# subresource is a separate resource, which the setBy policy does not match; this policy matches
+# it.
+#
+# WHAT IT CHECKS, for an UPDATE of the status subresource of a PlatformAgent (an update or a
+# patch) by a requester that is not the operator: status.unattendedWrites is as it was. A write
+# that adds the record, removes it or changes any part of it is refused. A status write that
+# leaves the record as it is passes, so each other status field keeps the answer that it has
+# without this policy.
+#
+# WHAT IT DOES NOT CHECK. A write of the operator is not examined: the two user names below are
+# out of the match, each one also on an install that runs the operator under the other one. An
+# operator under any other name is examined as each other requester is: the operator of a second
+# release in the cluster, and an operator that runs outside the cluster. Its write of a changed
+# record is refused, and it then uses no entry of the list.
+# A write of the main resource is not matched: the API server drops the status
+# of such a write, so it cannot change the record. Who holds `update` or `patch` on
+# platformagents/status is RBAC's question; this policy holds the one field for a requester that
+# has that right. The API server's audit log has the true writer of every status write.
+#
+# Its own file, and not a part of unattended-writes-policy.yaml: the operator compares the stored
+# spec of that policy and of its binding with its embedded copy of that file, so a change there
+# makes each entry of each install unused at the upgrade. The operator does not read this policy.
+#
+# unattended_writes_record_policy_envtest_test.go runs this file in a real API server.
+#
+# Requires Kubernetes >= 1.30, where ValidatingAdmissionPolicy reached v1.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: kube-agents-unattended-writes-record
+  labels:
+    app.kubernetes.io/name: kube-agents
+    app.kubernetes.io/part-of: kube-agents
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["kubeagents.x-k8s.io"]
+        apiVersions: ["*"]
+        operations: ["UPDATE"]
+        resources: ["platformagents/status"]
+  matchConditions:
+    # Two operator usernames, as agent-rbac-policy.yaml lists: the kustomize path (INSTALL.md
+    # Method 2, config/default's `namePrefix: kubeagents-` on SA `controller`) runs it as
+    # `kubeagents-controller`; the chart runs it as `<release>-operator-sa` in the release
+    # namespace, and hack/sync-chart-manifests.sh rewrites the second entry to that.
+    - name: is-not-the-operator
+      expression: >-
+        !(request.userInfo.username in [
+          'system:serviceaccount:kubeagents-system:kubeagents-controller',
+          'system:serviceaccount:{{ .Release.Namespace }}:{{ .Release.Name }}-operator-sa'])
+  variables:
+    - name: newHasRecord
+      expression: "has(object.status) && has(object.status.unattendedWrites)"
+    - name: oldHasRecord
+      expression: "has(oldObject.status) && has(oldObject.status.unattendedWrites)"
+  validations:
+    - expression: >-
+        variables.newHasRecord == variables.oldHasRecord &&
+        (!variables.newHasRecord || object.status.unattendedWrites == oldObject.status.unattendedWrites)
+      message: "only the operator may add, change or remove status.unattendedWrites on a PlatformAgent"
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: kube-agents-unattended-writes-record
+  labels:
+    app.kubernetes.io/name: kube-agents
+    app.kubernetes.io/part-of: kube-agents
+spec:
+  policyName: kube-agents-unattended-writes-record
+  validationActions: ["Deny"]
+{{- end }}

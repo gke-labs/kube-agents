@@ -159,7 +159,11 @@ Three steps, in three releases:
    ([the answer](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7560592123)):
    "before the unattended permit's mint ships, confirm a finished task's credential stops working: the Job pod exits and the pod binding refuses it, or the broker refuses a `jti` whose task has ended."
    A second condition of this step is the newer-to-older test of row 3; the list of other pairs
-   below states it. Decided on 2026-12-15: the change that adds the opt-in list can merge before
+   below states it. A third condition of this step is the guard on the operator's record of the
+   opt-in list: the mint does not ship before the admission policy
+   `kube-agents-unattended-writes-record` on `platformagents/status` lets only the ServiceAccount
+   of the operator change `status.unattendedWrites`.
+   Decided on 2026-12-15: the change that adds the opt-in list can merge before
    step 1 is released, and the table and the mint stay one release after step 1
    ([the answer of 2026-12-15](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7742652468)).
    Decided on 2026-12-16, for an entry of the opt-in list that an admin sets in a release before

@@ -1733,6 +1733,13 @@ policy and its binding were in the cluster as they ship. After a change of the
 policy or of its binding, the operator uses no entry until each one is removed
 and set again.
 
+Another, `kube-agents-unattended-writes-record`, is generated from
+`k8s-operator/config/admission/unattended-writes-record-policy.yaml`. It refuses
+an update or a patch of the status of a `PlatformAgent` that adds, changes or
+removes `status.unattendedWrites`, the operator's record of that list, unless
+the requester is the operator's ServiceAccount. A status write that leaves the
+record as it is passes.
+
 Another, `kube-agents-web-console-cr`, is generated from
 `k8s-operator/config/admission/web-console-cr-policy.yaml` and renders where the
 web console and its environment page are on. It holds the console's
@@ -1757,7 +1764,11 @@ first release's gateway pod policy also holds the second release's gateway,
 since it derives the install's name from the requester, but the second release's
 operator does not get `A2A_GATEWAY_POD_POLICY`, so features gated on it stay off
 there. The first release's `kube-agents-operator-rbac` names the first release's
-operator only, so the second release's operator's RBAC writes go unchecked.
+operator only, so the second release's operator's RBAC writes go unchecked. The
+first release's `kube-agents-unattended-writes-record` also names the first
+release's operator only: it refuses a change of `status.unattendedWrites` by the
+second release's operator, which then uses no entry of
+`spec.schedules.unattendedWrites`.
 
 ### Quota preflight
 
