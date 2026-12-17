@@ -6448,7 +6448,8 @@ spec:
                         one of Forges, and what the agent does with it. The operator seeds them
                         into the gitops-state ConfigMap: the GitOps repository and the managed
                         ones into managed_repos, in that order, the context ones into
-                        context_repos, and the project ones into project_repos. Seeding only adds; an entry removed here stays in the
+                        context_repos, and the project ones into project_repos. A repository declared context leaves managed_repos;
+                        otherwise seeding only adds, and an entry removed here stays in the
                         ConfigMap until an administrator removes it there too.
                       items:
                         description: |-

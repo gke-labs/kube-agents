@@ -2647,7 +2647,7 @@ it. `context` repositories are read-only declared intent — a Terraform reposit
 consults before it reports a posture as a finding — which the broker never commits to or pushes.
 The state ConfigMap draws only the read-write/read-only line, as two keys: the operator seeds
 `gitops` and `managed` entries into `managed_repos` and `context` entries into `context_repos`,
-and only ever adds. Its entries carry no role, so the GitOps repository is the one listed first —
+and only adds, except that a repository declared `context` leaves `managed_repos`. Its entries carry no role, so the GitOps repository is the one listed first —
 the entry the token refresh mints for when nothing names a repository — and a GitOps repository
 the list does not yet hold is added at the front rather than the end. The skills' own resolvers
 refuse to guess among several entries, so once a `managed` repository sits beside the GitOps one,
