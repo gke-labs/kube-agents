@@ -21,15 +21,19 @@ ARG KUBE_AGENTS_VERSION=dev
 # elsewhere on the bus does not rebuild this image.
 WORKDIR /workspace/kube-proxy
 
+# go-fetch-retry runs a module fetch again on a transient Go module service
+# error (hack/go_fetch_retry.sh, #9932); verification is unchanged.
+COPY --chmod=0755 hack/go_fetch_retry.sh /usr/local/bin/go-fetch-retry
+
 # go-licenses at the version hack/licenses/go.mod pins, built ahead of the
 # sources so its layer caches.
 COPY hack/licenses/go.mod hack/licenses/go.sum /licenses/
-RUN go -C /licenses build -o /usr/local/bin/go-licenses github.com/google/go-licenses/v2
+RUN go-fetch-retry go -C /licenses build -o /usr/local/bin/go-licenses github.com/google/go-licenses/v2
 
 COPY k8s-api-proxy/go.mod k8s-api-proxy/go.sum /workspace/k8s-api-proxy/
 COPY a2a/go.mod a2a/go.sum /workspace/a2a/
 COPY kube-proxy/go.mod kube-proxy/go.sum ./
-RUN go mod download
+RUN go-fetch-retry go mod download
 
 COPY k8s-api-proxy/ /workspace/k8s-api-proxy/
 COPY a2a/lib/ /workspace/a2a/lib/

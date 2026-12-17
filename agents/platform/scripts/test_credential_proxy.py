@@ -4972,6 +4972,16 @@ class ServeArmsTheReadOnlyGateTest(unittest.TestCase):
                 built.assert_called_once_with(
                     CredentialProxyHandler.executor, "forge", "acme/infra", budget=CredentialProxyHandler.vcs.forge_budget
                 )
+                # Its calls are counted in that budget, and it reads the shared
+                # listing the broker holds when a sweep begins: the one kept
+                # beside a running sweep, none where the listing's switch is off.
+                self.assertIs(CredentialProxyHandler.vcs.forge_budget, sweep._forge_budget)
+                self.assertIsNotNone(CredentialProxyHandler.vcs.proposal_listings)
+                self.assertIs(CredentialProxyHandler.vcs.proposal_listings, sweep._proposal_listing())
+                with mock.patch.object(CredentialProxyHandler.vcs, "proposal_listings", "started later"):
+                    self.assertEqual("started later", sweep._proposal_listing())
+                sweep = self._served_sweep(role, managed, extra_env={credential_proxy.VCS_PROPOSAL_LISTING_ENV: "off"})
+                self.assertIsNone(sweep._proposal_listing())
 
         proxy = mock.MagicMock()
         with mock.patch.object(credential_proxy, "resolve_role", return_value="api-proxy"), \
@@ -6204,7 +6214,7 @@ class VcsRouteTest(unittest.TestCase):
         self.assertEqual("PROPOSAL_LISTING_UNAVAILABLE", payload.get("code"))
         self.assertIn(
             f"off on this install ({credential_proxy.VCS_PROPOSAL_LISTING_ENV} is off, "
-            "or unset on an install that does not limit its automatic incident pull requests)",
+            "or unset on an install where neither the readings sweep nor the incident count runs)",
             json.dumps(payload),
         )
 
@@ -17420,14 +17430,48 @@ class ProjectRepositoryTest(unittest.TestCase):
         self.assertIs(credential_proxy.sweep_repositories, listing._managed)
         self.assertIs(broker.registry, listing._registry)
 
-    def test_the_listing_follows_the_incident_count_unless_its_env_says_on_or_off(self):
-        # Only the incident count counts from the listing, and it runs only
-        # with the opt-in on and a pull request limit above 0. So unset, the
-        # listing is on only with both. An on or off spelling, the ones the
-        # readings switch takes, decides it whatever those say, and a misspelt
-        # value follows them with a warning. Off starts no refresh and builds
-        # no listing, so nothing can call a forge or name the credential for it.
-        env = credential_proxy.VCS_PROPOSAL_LISTING_ENV
+    def test_the_listing_is_started_before_the_sweep_that_reads_it(self):
+        # The sweep reads the listing once at the start of each pass. A sweep
+        # started first could find none on its first pass and list every
+        # repository a second time.
+        order = mock.Mock()
+        executor, broker = mock.Mock(), mock.Mock()
+        with mock.patch.object(credential_proxy, "start_proposal_listing", order.listing), \
+                mock.patch.object(credential_proxy, "start_readings_sweep", order.sweep):
+            credential_proxy.start_listing_then_sweep(executor, broker)
+        self.assertEqual([mock.call.listing(executor, broker), mock.call.sweep(executor, broker)], order.mock_calls)
+
+    def _start_listing(self, value, sweep=None, limit=None, opt_in=None):
+        """Start the listing under its switch `value`, the readings switch `sweep` and the incident count's two variables; None leaves one unset."""
+        env, sweep_env = credential_proxy.VCS_PROPOSAL_LISTING_ENV, credential_proxy.VCS_READINGS_ENV
+        limit_env = credential_proxy.VCS_PROPOSAL_LISTING_LIMIT_ENV
+        opt_in_env = credential_proxy.VCS_PROPOSAL_LISTING_OPT_IN_ENV
+        broker = types.SimpleNamespace(
+            registry=object(), forge_budget=forge_budget.ForgeBudget(), proposal_listings=None, proposal_listings_off="",
+        )
+        CredentialProxyHandler.proposal_listings = None
+        metrics = credential_proxy.ProxyMetrics()
+        names = (env, sweep_env, limit_env, opt_in_env)
+        environ = {key: held for key, held in os.environ.items() if key not in names}
+        for name, held in zip(names, (value, sweep, limit, opt_in)):
+            if held is not None:
+                environ[name] = held
+        with mock.patch.dict(os.environ, environ, clear=True), \
+                mock.patch.object(CredentialProxyHandler, "metrics", metrics), \
+                mock.patch.object(credential_proxy.proposal_listing.ProposalListing, "start") as start, \
+                self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
+            credential_proxy.start_proposal_listing(mock.Mock(), broker)
+        return broker, metrics, start, logs
+
+    def test_with_the_readings_sweep_off_the_listing_follows_the_incident_count_unless_its_env_says_on_or_off(self):
+        # The incident count counts from the listing, and it runs only with
+        # the opt-in on and a pull request limit above 0. So where the readings
+        # sweep, the listing's other reader, is off, an unset listing is on
+        # only with both. An on or off spelling, the ones the readings switch
+        # takes, decides it whatever those say, and a misspelt value follows
+        # them with a warning. Off starts no refresh and builds no listing, so
+        # nothing can call a forge or name the credential for it.
+        env, sweep_env = credential_proxy.VCS_PROPOSAL_LISTING_ENV, credential_proxy.VCS_READINGS_ENV
         limit_env = credential_proxy.VCS_PROPOSAL_LISTING_LIMIT_ENV
         opt_in_env = credential_proxy.VCS_PROPOSAL_LISTING_OPT_IN_ENV
         # The names and the on value are the session server's, which reads both.
@@ -17439,22 +17483,6 @@ class ProjectRepositoryTest(unittest.TestCase):
         )
         saved = CredentialProxyHandler.__dict__.get("proposal_listings")
         self.addCleanup(setattr, CredentialProxyHandler, "proposal_listings", saved)
-
-        def started(value, limit, opt_in):
-            broker = types.SimpleNamespace(
-                registry=object(), forge_budget=forge_budget.ForgeBudget(), proposal_listings=None, proposal_listings_off="",
-            )
-            CredentialProxyHandler.proposal_listings = None
-            metrics = credential_proxy.ProxyMetrics()
-            environ = {key: held for key, held in os.environ.items() if key not in (env, limit_env, opt_in_env)}
-            for name, held in ((env, value), (limit_env, limit), (opt_in_env, opt_in)):
-                if held is not None:
-                    environ[name] = held
-            with mock.patch.dict(os.environ, environ, clear=True), \
-                    mock.patch.object(CredentialProxyHandler, "metrics", metrics), \
-                    mock.patch.object(credential_proxy.proposal_listing.ProposalListing, "start") as start:
-                credential_proxy.start_proposal_listing(mock.Mock(), broker)
-            return broker, metrics, start
 
         no_limit = (None, "", "0", "-3", "banana", "2.5")
         a_limit = ("1", "5", " 12 ")
@@ -17469,8 +17497,7 @@ class ProjectRepositoryTest(unittest.TestCase):
         off += [(value, limit, opt_in) for value in (None, "", "banana") for limit, opt_in in uncounted]
         for value, limit, opt_in in off:
             with self.subTest(value=value, limit=limit, opt_in=opt_in):
-                with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
-                    broker, metrics, start = started(value, limit, opt_in)
+                broker, metrics, start, logs = self._start_listing(value, "off", limit, opt_in)
                 start.assert_not_called()
                 self.assertIsNone(broker.proposal_listings)
                 self.assertIsNone(CredentialProxyHandler.proposal_listings)
@@ -17481,19 +17508,91 @@ class ProjectRepositoryTest(unittest.TestCase):
         on += [(value, limit, opt_in) for value in (None, "", "banana") for limit, opt_in in counted]
         for value, limit, opt_in in on:
             with self.subTest(value=value, limit=limit, opt_in=opt_in):
-                broker, _, start = started(value, limit, opt_in)
+                broker, _, start, _ = self._start_listing(value, "off", limit, opt_in)
                 start.assert_called_once_with()
                 self.assertIsNotNone(broker.proposal_listings)
                 self.assertEqual("", broker.proposal_listings_off)
         for limit, opt_in, state in (("5", "true", True), ("5", "false", False), ("0", "true", False)):
-            with mock.patch.dict(os.environ, {env: "banana", limit_env: limit, opt_in_env: opt_in}), \
+            with mock.patch.dict(os.environ, {env: "banana", sweep_env: "off", limit_env: limit, opt_in_env: opt_in}), \
                     self.assertLogs(credential_proxy.LOGGER, level="WARNING") as logs:
                 self.assertIs(state, credential_proxy.proposal_listing_enabled())
             self.assertIn("stays on" if state else "stays off", "\n".join(logs.output))
 
+    def test_the_listing_follows_the_readings_sweep_unless_its_env_says_on_or_off(self):
+        # The readings sweep reads the listing, so an install keeps one where
+        # the sweep runs, whether or not the incident count does; the
+        # listing's own switch says on or off whatever the sweep does, in the
+        # spellings the readings switch takes. Off starts no refresh and builds
+        # no listing, so nothing can call a forge or name the credential for it.
+        env, sweep_env = credential_proxy.VCS_PROPOSAL_LISTING_ENV, credential_proxy.VCS_READINGS_ENV
+        limit_env = credential_proxy.VCS_PROPOSAL_LISTING_LIMIT_ENV
+        opt_in_env = credential_proxy.VCS_PROPOSAL_LISTING_OPT_IN_ENV
+        saved = CredentialProxyHandler.__dict__.get("proposal_listings")
+        self.addCleanup(setattr, CredentialProxyHandler, "proposal_listings", saved)
+        started = self._start_listing
+
+        def off(broker, metrics, start):
+            start.assert_not_called()
+            self.assertIsNone(broker.proposal_listings)
+            self.assertIsNone(CredentialProxyHandler.proposal_listings)
+            self.assertIsNone(metrics.proposal_listings)
+            self.assertEqual(env, broker.proposal_listings_off)
+
+        def on(broker, start):
+            start.assert_called_once_with()
+            self.assertIsNotNone(broker.proposal_listings)
+            self.assertEqual("", broker.proposal_listings_off)
+
+        beside = credential_proxy.VCS_PROPOSAL_LISTING_OFF_BESIDE_SWEEP % env
+        for sweep in (None, "", "on", "banana"):
+            for value in (None, "", "banana"):
+                with self.subTest("follows a sweep that runs", value=value, sweep=sweep):
+                    broker, _, start, logs = started(value, sweep)
+                    on(broker, start)
+                    self.assertEqual(
+                        [record.levelname for record in logs.records if record.levelname != "INFO"],
+                        ["WARNING"] if value == "banana" else [],
+                        "the sweep's misspelt switch is its own start's warning, not the listing's",
+                    )
+        for sweep in ("off", " OFF ", "false", "0", "no"):
+            for value in (None, "", "banana"):
+                with self.subTest("follows a sweep that is off", value=value, sweep=sweep):
+                    broker, metrics, start, logs = started(value, sweep)
+                    off(broker, metrics, start)
+                    self.assertIn(f"proposal listing refresh off ({env})", "\n".join(logs.output))
+                    self.assertNotIn(beside, "\n".join(logs.output))
+                with self.subTest("kept for the incident count beside a sweep that is off", value=value, sweep=sweep):
+                    broker, _, start, _ = started(value, sweep, "5", "true")
+                    on(broker, start)
+        for value in ("on", " ON ", "true", "1", "yes"):
+            for sweep in (None, "off"):
+                with self.subTest("its switch turns it on", value=value, sweep=sweep):
+                    broker, _, start, _ = started(value, sweep)
+                    on(broker, start)
+        for value in ("off", " OFF ", "false", "0", "no"):
+            for limit, opt_in in ((None, None), ("5", "true")):
+                with self.subTest("its switch turns it off beside a running sweep", value=value, limit=limit):
+                    broker, metrics, start, logs = started(value, None, limit, opt_in)
+                    off(broker, metrics, start)
+                    warnings = [record.getMessage() for record in logs.records if record.levelname == "WARNING"]
+                    self.assertEqual(warnings, [beside], "one warning that the sweep goes on without the listing")
+            with self.subTest("its switch turns it off beside a sweep that is off", value=value):
+                broker, metrics, start, logs = started(value, "off")
+                off(broker, metrics, start)
+                self.assertEqual([record.levelname for record in logs.records if record.levelname != "INFO"], [])
+        environ = {key: held for key, held in os.environ.items() if key not in (env, sweep_env, limit_env, opt_in_env)}
+        with mock.patch.dict(os.environ, {**environ, env: "banana"}, clear=True), \
+                self.assertLogs(credential_proxy.LOGGER, level="WARNING") as logs:
+            self.assertTrue(credential_proxy.proposal_listing_enabled())
+        self.assertIn("stays on", "\n".join(logs.output))
+        with mock.patch.dict(os.environ, {**environ, env: "banana", sweep_env: "off"}, clear=True), \
+                self.assertLogs(credential_proxy.LOGGER, level="WARNING") as logs:
+            self.assertFalse(credential_proxy.proposal_listing_enabled())
+        self.assertIn("stays off", "\n".join(logs.output))
+
     def test_the_readings_switch_keeps_its_default_beside_the_listing_s(self):
         # The two switches share one reader; the readings sweep stays on when
-        # unset or misspelt, whatever the listing's default.
+        # unset or misspelt, whatever the listing's switch says.
         env = credential_proxy.VCS_READINGS_ENV
         environ = {key: held for key, held in os.environ.items() if key != env}
         with mock.patch.dict(os.environ, environ, clear=True):

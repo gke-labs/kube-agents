@@ -175,7 +175,7 @@ func (tc *callerKeysTest) render(t *testing.T) callerRender {
 	}
 	for _, c := range append(sandbox.Spec.Template.Spec.InitContainers, sandbox.Spec.Template.Spec.Containers...) {
 		for _, e := range c.Env {
-			if e.ValueFrom != nil && e.ValueFrom.SecretKeyRef != nil && strings.Contains(e.ValueFrom.SecretKeyRef.Name, inferenceKeySecretInfix) {
+			if e.ValueFrom != nil && e.ValueFrom.SecretKeyRef != nil && strings.Contains(e.ValueFrom.SecretKeyRef.Name, "-inference-key-") {
 				out.sandboxHasKey = true
 			}
 		}
