@@ -60,8 +60,6 @@ PUBLISHED_RESULT = "SUCCESS"
 # (hack/ is not importable from here; scripts/test_eval_dashboard_publish_validated_list.py pins the copy).
 VERDICT_KEY_OUTCOME = "outcome"
 VERDICT_NOT_EVALUATED = "not_evaluated"
-# A release tag's parts, for ordering: X.Y.Z, then a release candidate before its GA.
-RELEASE_PARTS_RE = re.compile(r"([0-9]+)\.([0-9]+)\.([0-9]+)(?:-rc\.([0-9]+))?")
 
 
 def publish(out: pathlib.Path, repo_root: pathlib.Path = REPO_ROOT, runner=subprocess.run, git_runner=subprocess.run) -> int:
@@ -126,12 +124,6 @@ def _require_newest_builds_evaluated(lane_dir: pathlib.Path, release: str) -> No
             raise vcl.FetchError(f"build {newest.name} of {job_dir.name}, its newest of release {release}, evaluated no case; a newer build of {release} that grades its cases clears it")
 
 
-def _release_order(release: str) -> tuple[int, int, int, int, int]:
-    """A key that orders release tags: by version, and X.Y.Z-rc.N before X.Y.Z."""
-    major, minor, patch, rc = RELEASE_PARTS_RE.fullmatch(release).groups()
-    return (int(major), int(minor), int(patch), 0 if rc is not None else 1, int(rc or 0))
-
-
 def _published_list(scratch: pathlib.Path, logs_root: str, runner) -> dict:
     """The list in the newest publish build that passed; FetchError when none within the walk has one."""
     for walked, build in enumerate(vcl._builds_newest_first(PUBLISH_JOB, logs_root, runner)):
@@ -193,7 +185,7 @@ def carry(release: str, commit: str, out: pathlib.Path, logs_root: str | None = 
             print(f"error: {exc}; nothing written", file=sys.stderr)
             return 1
     # A patch on an older line must not carry a list graded on code it does not contain.
-    if _release_order(graded) >= _release_order(release):
+    if vcl.release_order(graded) >= vcl.release_order(release):
         print(f"error: the newest published list was graded on {graded}, not a release before {release}; nothing written", file=sys.stderr)
         return 1
     doc = {
