@@ -1920,7 +1920,9 @@ TOOL_EXECUTION_AUDIT_EVENT = "tool_execution_audit"
 # says the read was forwarded, and the upstream's HTTP status is beside it.
 # The version-control route, the MCP relay, the audit-report store and the
 # schedule tool's route use them too, each for its own outcomes
-# (VCS_AUDIT_STATUSES, `audit_report_audit_status`, SCHEDULE_AUDIT_REFUSAL_RULES).
+# (VCS_AUDIT_STATUSES, `audit_report_audit_status`, SCHEDULE_AUDIT_REFUSAL_RULES),
+# and the refusal line of a task credential's route list is `blocked`
+# (ROUTE_POLICY_AUDIT_TOOL).
 AUDIT_STATUS_STARTED = "started"
 AUDIT_STATUS_COMPLETED = "completed"
 AUDIT_STATUS_BLOCKED = "blocked"
@@ -1949,7 +1951,8 @@ AUDIT_STATUS_BUSY = "busy"
 # started, the trigger's name and its origin. Each value is a claim of the
 # caller's verified task credential, never a value of the request. The exec
 # route, the Cloud API relay, the version-control route, the MCP relay, the
-# audit-report store and the schedule tool's route write them. A caller with
+# audit-report store and the schedule tool's route write them, and so does the
+# refusal line of a task credential's route list. A caller with
 # no task gets none: one with no credential, and one whose credential is
 # claims-only, which ProfileTaskGate.admit admits as no task.
 TASK_AUDIT_TASK_KEY = "task"
@@ -1958,6 +1961,12 @@ TASK_AUDIT_PROFILE_KEY = "profile"
 TASK_AUDIT_TIER_KEY = "tier"
 TASK_AUDIT_TRIGGER_KEY = "trigger"
 TASK_AUDIT_TRIGGER_ORIGIN_KEY = "triggerOrigin"
+# The end of the line of a request that stalled before its response
+# (`_log_socket_timeout`), for a caller with a verified task: the
+# task, under the name it has in an audit record. A log line, and no record.
+# The task is the last word of the line; the request line before it is caller
+# text.
+STALLED_REQUEST_TASK_SUFFIX = f" {TASK_AUDIT_TASK_KEY}=%s"
 # The version-control route's audit vocabulary: one record for each request,
 # written after the dispatch answered. The tool is one fixed word, the
 # subcommand is the verb's label (`_vcs_verb_label`), and the status is the
@@ -1991,6 +2000,11 @@ SCHEDULE_AUDIT_TOOL = "schedule"
 SCHEDULE_AUDIT_REFUSAL_RULES = frozenset(
     {schedule_tool.RULE_NOT_AVAILABLE, schedule_tool.RULE_TOOL, schedule_tool.RULE_METHOD, schedule_tool.RULE_UNREADABLE}
 )
+# The audit vocabulary of a request that the route list of a verified task
+# credential refuses (`_admit_task`): the tool is one fixed word, and the
+# subcommand is LABEL_OTHER, since the request reaches no route. The record is
+# `blocked` and names the rule of the list.
+ROUTE_POLICY_AUDIT_TOOL = "route-policy"
 # The broker's record of a profile task's version-control write: one log line
 # for each write verb of PROFILE_PERMIT_GATED_VCS_VERBS that succeeds, with these
 # fields in its `audit` mapping (`profile_write_record`). It is a log line and
@@ -19183,7 +19197,9 @@ def _log_socket_timeout(handler: BaseHTTPRequestHandler, message: str, args: tup
     the response is cut, and the warning says so and names the request.
     Otherwise a request, or part of one, arrived and stalled
     before its response was on the wire; it went unanswered, and is a warning
-    naming it, with the bytes of it that arrived. requestline is the stdlib's
+    naming it, with the bytes of it that arrived, and with the task of a
+    caller with a verified task (task_audit_keys;
+    STALLED_REQUEST_TASK_SUFFIX). requestline is the stdlib's
     copy of the request line, caller text, sanitised as log_message sanitises
     it, and empty when the stall came inside the line: the credentialed
     handler clears it before each request line is read, since the stdlib
@@ -19203,11 +19219,13 @@ def _log_socket_timeout(handler: BaseHTTPRequestHandler, message: str, args: tup
             kind,
         )
     elif getattr(handler, "raw_requestline", b"") or received:
+        task = task_audit_keys(getattr(handler, "principal", None)).get(TASK_AUDIT_TASK_KEY, "")
         LOGGER.warning(
-            "request stalled before its response requestline=%s received_bytes=%d type=%s",
+            "request stalled before its response requestline=%s received_bytes=%d type=%s%s",
             *_sanitized_log_args((getattr(handler, "requestline", ""),)),
             received,
             kind,
+            STALLED_REQUEST_TASK_SUFFIX % task if task else "",
         )
     else:
         LOGGER.debug("connection closed idle type=%s", kind)
@@ -21191,7 +21209,9 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         A repository-read credential likewise to REPO_READ_CREDENTIAL_ROUTES,
         with ``caller.repo-read-credential-route``, and a credential with a
         namespace target to NAMESPACE_CREDENTIAL_ROUTES, with
-        ``caller.namespace-credential-route``.
+        ``caller.namespace-credential-route``. The line of each of these three
+        refusals carries the tool-execution audit mapping with the rule and
+        the task keys of the credential (`_route_policy_audit`).
         """
         values = self.headers.get_all(TASK_CREDENTIAL_HEADER) or []
         try:
@@ -21238,6 +21258,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 _sanitize_for_logging(self.command),
                 _sanitize_for_logging(self.path),
                 _sanitize_for_logging(self.principal.describe(), max_length=PRINCIPAL_LOG_LENGTH),
+                extra=self._route_policy_audit(RULE_REPORT_CREDENTIAL_ROUTE),
             )
             self._json(
                 HTTPStatus.FORBIDDEN,
@@ -21257,6 +21278,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 _sanitize_for_logging(self.command),
                 _sanitize_for_logging(self.path),
                 _sanitize_for_logging(self.principal.describe(), max_length=PRINCIPAL_LOG_LENGTH),
+                extra=self._route_policy_audit(RULE_REPO_READ_CREDENTIAL_ROUTE),
             )
             self._json(
                 HTTPStatus.FORBIDDEN,
@@ -21277,6 +21299,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 _sanitize_for_logging(self.command),
                 _sanitize_for_logging(self.path),
                 _sanitize_for_logging(self.principal.describe(), max_length=PRINCIPAL_LOG_LENGTH),
+                extra=self._route_policy_audit(RULE_NAMESPACE_CREDENTIAL_ROUTE),
             )
             self._json(
                 HTTPStatus.FORBIDDEN,
@@ -21802,6 +21825,10 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         )
         record.update(task_audit_keys(principal))
         return {AUDIT_EXTRA_KEY: record}
+
+    def _route_policy_audit(self, rule: str) -> dict[str, Any]:
+        """The `extra` of the record of a request that a credential's route list refuses: blocked, with ``rule`` and the task keys."""
+        return self._task_audit(AUDIT_STATUS_BLOCKED, str(uuid.uuid4()), ROUTE_POLICY_AUDIT_TOOL, LABEL_OTHER, rule=rule)
 
     def _audit_report_audit(self, status_word: str) -> dict[str, Any]:
         """The `extra` of a store request's audit record: its own request id and closed labels alone."""
@@ -24033,7 +24060,9 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         of the message, and the passthrough of status and body, with
         `tools/list` cut down to the table. Two audit lines per request, as the
         Cloud API relay writes them: one before the decision and one verdict
-        (rejected, blocked, completed for a forwarded answer, or failed). Each
+        (rejected, blocked, completed for a forwarded answer, failed, or
+        abandoned for a body that stalls past the read deadline or a
+        connection that resets). Each
         carries the tool-execution audit mapping with the caller's task keys
         (`_task_audit`), under MCP_RELAY_AUDIT_TOOL and the server's name when
         the table has it, else LABEL_OTHER. The lines that count a redacted or
@@ -24088,7 +24117,18 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 {"error": "MCP request is empty or exceeds the configured size limit"},
             )
             return
-        message = mcp_policy.parse(self.rfile.read(content_length))
+        try:
+            raw = self.rfile.read(content_length)
+        except OSError:
+            # The body stalled past the request's read deadline, or the peer
+            # reset. The connection is the server's to close; the request
+            # gets its verdict record.
+            LOGGER.warning(
+                "mcp abandoned request_id=%s reason=body", request_id,
+                extra=audit(AUDIT_STATUS_ABANDONED),
+            )
+            raise
+        message = mcp_policy.parse(raw)
         decision, offered = mcp_relay_decision(principal, server_name, message)
         if decision.allowed:
             decision = self._mcp_exclusion_decision(server_name, message) or decision
