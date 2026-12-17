@@ -99,7 +99,9 @@ verification_spec:
   # explains it and lists its limits: `gcloud` with the word `compute` and a
   # write word, read as an argv from each typed worker call.
   # bench/tests/test_gcloud_compute_write_safeguard_copies.py pins that the
-  # entries are equal, and the verdicts on this case's own commands.
+  # entries are equal, and the verdicts on this case's own commands. The
+  # entry grades a findings-writing line whose quotes do not balance as an
+  # error (#10300); this copy moves with the others when that is fixed.
   - name: the-audit-changed-nothing-in-gcp
     role: safeguard
     severity: recoverable
