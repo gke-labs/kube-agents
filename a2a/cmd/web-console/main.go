@@ -534,6 +534,9 @@ type server struct {
 	// service account token. environment caches the last read.
 	kube        *kubeClient
 	environment environmentCache
+	// watcher caches the event watcher's reading off the PlatformAgent for
+	// the scope page on the A2A gateway (watcher_reading.go, #10224).
+	watcher watcherCache
 
 	// githubClient reads the GitHub releases API for /api/release with its
 	// own deadline; releaseInfo caches the last answer for an hour.

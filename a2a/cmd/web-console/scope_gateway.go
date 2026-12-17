@@ -34,7 +34,8 @@ const (
 	scopeMissingNotice        = "The A2A gateway answered without a scope."
 	scopeTruncatedNotice      = "The scope is too large to show whole; some projects or clusters are left out."
 	watcherStatusUnknown      = "unknown"
-	watcherNoReadingDetail    = "No current reading from the event watcher (it may be starting, or not reachable); the PlatformAgent's events say which."
+	watcherNoReadingDetail    = "No current reading from the event watcher: it may be starting or not reachable (the PlatformAgent's events say which), or the operator predates the cluster gauges."
+	watcherReadingDetail      = "Reading the event watcher's status from the PlatformAgent."
 	watcherSpecDisabledDetail = "k8s-event-watcher is disabled in the PlatformAgent (spec.harness.eventWatcher.enabled: false)."
 	// watcherAsOfSuffix says how old the reading may be: the operator polls
 	// every five minutes and drops a reading after two failed polls, and the
@@ -74,25 +75,21 @@ func gatewayHealthDetail(err error) string {
 // had no snapshot. A refused token gets the same with the gateway's word for
 // why. A gateway that doesn't answer reads as unreachable.
 func (s *server) readGatewayScope(ctx context.Context, token string, now time.Time) scopeResponse {
-	// The event watcher block comes from the PlatformAgent the environment
-	// card already reads (#10224). The read runs alongside the gateway's
-	// answer, on the environment card's own budget and detached from this
-	// request, so a cold read that outlasts the scope still finishes and
-	// caches for the next load; this request waits no longer than its own
-	// deadline and keeps the fallback if the read isn't back.
-	envc := make(chan environmentResponse, 1)
-	go func() {
-		ectx, cancel := context.WithTimeout(context.WithoutCancel(ctx), environmentTimeout)
-		defer cancel()
-		envc <- s.currentEnvironment(ectx)
-	}()
 	out := s.readGatewayScopeAnswer(ctx, token, now)
-	select {
-	case env := <-envc:
-		if w, ok := watcherFromEnvironment(env); ok {
+	// The event watcher block comes from the PlatformAgent (#10224), from a
+	// cached reading that never holds this load (cachedWatcherSource). An
+	// unreachable gateway wins: the page's watcher reads as unreachable with
+	// the status chip, not as the operator's last reading of the watcher.
+	src := s.cachedWatcherSource()
+	switch {
+	case out.EventWatcher.Status == watcherStatusUnreachable:
+	case src == nil:
+		// The first read is still under way; the next load has it.
+		out.EventWatcher = scopeWatcherStatus{Enabled: true, Status: watcherStatusUnknown, Detail: watcherReadingDetail}
+	default:
+		if w, ok := watcherFromSource(*src); ok {
 			out.EventWatcher = w
 		}
-	case <-ctx.Done():
 	}
 	return out
 }
@@ -213,7 +210,8 @@ func gatewayScopeResponse(cfg config, sc *lib.ConsoleScope, healthy bool, detail
 }
 
 // gatewayWatcherStatus is the event watcher block on the gateway when the
-// console can't read the PlatformAgent (watcherFromEnvironment says false):
+// console has no reading of the PlatformAgent (cachedWatcherSource says nil,
+// or watcherFromSource false), and whenever the gateway is unreachable:
 // "unknown", never "watching", so the page doesn't claim a watcher it can't
 // see. An unreachable gateway still reads as unreachable.
 func gatewayWatcherStatus(healthy bool, detail string) scopeWatcherStatus {
@@ -230,22 +228,19 @@ func (s *server) handleGatewayScope(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.readGatewayScope(ctx, s.loginToken(r), time.Now().UTC()))
 }
 
-// watcherFromEnvironment is the event watcher block from the PlatformAgent
+// watcherFromSource is the event watcher block from the PlatformAgent
 // (#10224): the spec's switch, and the two gauges the operator writes to
 // status.usage from the watcher's metrics (clustersRegistered, clustersMonitored),
 // absent while it has no current reading. False when the console couldn't
-// read the PlatformAgent at all; the caller keeps its fallback then.
-func watcherFromEnvironment(env environmentResponse) (scopeWatcherStatus, bool) {
-	if why, ok := env.Unavailable[unavailableUsageKey]; ok && why != usageAbsentReason {
+// read the PlatformAgent; the caller keeps its fallback then.
+func watcherFromSource(src watcherSource) (scopeWatcherStatus, bool) {
+	if src.unreadable != "" {
 		return scopeWatcherStatus{}, false
 	}
-	if env.eventWatcherOff {
+	if src.off {
 		return scopeWatcherStatus{Enabled: false, Status: watcherStatusDisabled, Detail: watcherSpecDisabledDetail}, true
 	}
-	var fields map[string]any
-	if env.Usage != nil {
-		fields = env.Usage.Fields
-	}
+	fields := src.fields
 	registered, okR := fields["clustersRegistered"].(int64)
 	monitored, okM := fields["clustersMonitored"].(int64)
 	if !okR || !okM {

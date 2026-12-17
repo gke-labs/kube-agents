@@ -2819,6 +2819,8 @@ func TestPageScopeRosterRendersConnectivityOutcomesAndRemediation(t *testing.T) 
 		"lastInsights",
 		"lastScope",
 		"scopeOutcomeBadgeHtml",
+		"consoleDoor",
+		"gatewayDoor",
 		"renderScopeRosterHtml",
 	) + "\nlastInsights = {cluster: {name: 'prod-a', project: 'proj-a', location: 'us-central1'}};\nconst payload = " + string(wireJSON) + ";\nconst html = renderScopeRosterHtml(payload);\nconst fallbackHtml = renderScopeRosterHtml(" + string(fallbackJSON) + ");\nconst loadingHtml = renderScopeRosterHtml(null);\n" + `
 console.log(JSON.stringify({

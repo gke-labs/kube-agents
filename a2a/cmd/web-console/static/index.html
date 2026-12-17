@@ -6132,8 +6132,14 @@
           const loc = [fallbackCluster.location, fallbackCluster.project]
             .filter(Boolean)
             .join(" · ");
+          // On the A2A gateway the watcher is healthy with any cluster
+          // watched (#10224), so the install cluster reads ok only when every
+          // cluster is.
+          const ew = scopeData.event_watcher;
           const fallbackOutcome =
-            scopeData.event_watcher && scopeData.event_watcher.healthy
+            ew &&
+            ew.healthy &&
+            (!gatewayDoor() || ew.clusters_up === ew.clusters_total)
               ? "ok"
               : "unknown";
           return `<div class="roster-card">
