@@ -96,6 +96,11 @@ class DenialClassifierTest(unittest.TestCase):
     """
 
     REFUSALS = (
+        # Captured 2026-12-09 from a project the reading account holds nothing on.
+        "ERROR: (gcloud.pubsub.topics.list) [x@example.com] does not have permission to access projects instance "
+        "[p] (or it may not exist): User not authorized to perform this action.",
+        "ERROR: (gcloud.logging.sinks.list) [x@example.com] does not have permission to access projects instance "
+        "[p] (or it may not exist): Permission 'logging.sinks.list' denied on resource '//logging.googleapis.com/projects/p' (or it may not exist).",
         "ERROR: (gcloud.artifacts.repositories.describe) PERMISSION_DENIED: Permission "
         "'artifactregistry.repositories.get' denied on resource '...' (or it may not exist).",
         "ERROR: (gcloud.container.clusters.list) ResponseError: code=403, message=Required "
@@ -551,7 +556,10 @@ class GkeAndCmekTest(unittest.TestCase):
             | checker.FORGE_FINDINGS
             | {checker.FINDING_CONFIG_MANAGEMENT_API, checker.FINDING_FLEET_RECONCILER_GKEHUB}
             | {"iam/fleet-reconciler/missing/roles/iam.roleAdmin", "iam/fleet-reconciler/missing/roles/serviceusage.serviceUsageAdmin"}
-            | {"apis/cloudquotas.googleapis.com"},
+            | {"apis/cloudquotas.googleapis.com"}
+            # The drift ingress feeds only the drift detector, which no seated
+            # case reads (test_no_drift_case_is_on_the_presubmit_roster).
+            | checker.DRIFT_INGRESS_FINDINGS,
         )
         # The reconciler's two backfill roles: no leased run uses them, so a
         # leased run passes without them.
@@ -566,6 +574,14 @@ class GkeAndCmekTest(unittest.TestCase):
         # The forge pieces serve the self-managed lanes alone (docs 5.8): the two
         # public lanes read none of them, so a leased run passes with any of them.
         # The Gemini key findings red runs (GeminiApiKeyCheckTest).
+
+    def test_no_drift_case_is_on_the_presubmit_roster(self):
+        # What makes the drift ingress findings lease-silent: a case that reads
+        # the drift detector's output is a gitops-drift case, and none is seated.
+        # If one ever is, those findings red presubmit leases and leave the set.
+        seated = set(eval_rosters.presubmit_cases()) | set(eval_rosters.blocking_roster())
+        self.assertTrue(seated, "no presubmit cases found")
+        self.assertFalse([case for case in seated if "gitops-drift" in case], sorted(seated))
 
     def test_the_calendar_mode_role_is_not_on_the_presubmit_roster(self):
         # What makes its finding lease-silent: the presubmit runs the blocking
@@ -6320,6 +6336,8 @@ class RunChecksTest(unittest.TestCase):
              mock.patch.object(checker, "check_gemini_api_key", return_value=checker.CheckResult("gk", True)), \
              mock.patch.object(checker, "check_post_merge_sync", return_value=checker.CheckResult("pm", True)), \
              mock.patch.object(checker, "check_forge_pieces", return_value=checker.CheckResult("fp", True)), \
+             mock.patch.object(checker, "check_drift_audit_ingress", return_value=checker.CheckResult("di", True)), \
+             mock.patch.object(checker, "check_pool_install_reconcile", return_value=checker.CheckResult("pi", True)), \
              mock.patch.object(checker, "check_token_minter", return_value=checker.CheckResult("k", True)):
             results = checker.run_checks("kube-agents-evals-3")
         # IAM, Artifact Registry and the warm-cache readers all need the
@@ -6349,6 +6367,8 @@ class RunChecksTest(unittest.TestCase):
              mock.patch.object(checker, "check_gemini_api_key", return_value=checker.CheckResult("gk", True)), \
              mock.patch.object(checker, "check_post_merge_sync", return_value=checker.CheckResult("pm", True)), \
              mock.patch.object(checker, "check_forge_pieces", return_value=checker.CheckResult("fp", True)), \
+             mock.patch.object(checker, "check_drift_audit_ingress", return_value=checker.CheckResult("di", True)), \
+             mock.patch.object(checker, "check_pool_install_reconcile", return_value=checker.CheckResult("pi", True)), \
              mock.patch.object(checker, "check_token_minter", return_value=checker.CheckResult("k", True)):
             results = checker.run_checks("kube-agents-evals-6")
         dependent = [c for c in results if c.name in
@@ -6366,7 +6386,7 @@ class ChecksSelectionTest(unittest.TestCase):
     def _mocks(self):
         return {
             name: mock.patch.object(checker, name, return_value=checker.CheckResult(name, True))
-            for name in ("check_codebase_mapping", "check_gke_and_state", "check_seeded_fleet_fixtures", "check_github_repo_and_app", "check_gitops_default_branch", "check_gitops_declaration", "check_gitops_workload_manifest", "check_gitlab_workload_manifest", "check_ledger_read_credential", "check_gemini_api_key", "check_post_merge_sync", "check_warm_cache_readers", "check_forge_pieces")
+            for name in ("check_codebase_mapping", "check_gke_and_state", "check_seeded_fleet_fixtures", "check_github_repo_and_app", "check_gitops_default_branch", "check_gitops_declaration", "check_gitops_workload_manifest", "check_gitlab_workload_manifest", "check_ledger_read_credential", "check_gemini_api_key", "check_post_merge_sync", "check_warm_cache_readers", "check_forge_pieces", "check_drift_audit_ingress", "check_pool_install_reconcile", "check_pool_install_marker")
         }
 
     def test_parse_checks_orders_and_refuses_unknown_ids(self):
@@ -6392,7 +6412,7 @@ class ChecksSelectionTest(unittest.TestCase):
         # run_checks and verify_project used to each compute "every check", and
         # differed by the KMS half, so a --report's key set depended on whether
         # the toolchain check passed.
-        self.assertEqual(set(checker.DEFAULT_CHECKS), set(checker.CHECK_IDS) - {checker.CHECK_TOKEN_MINTER_KMS, checker.CHECK_GITLAB_WORKLOAD_MANIFEST, checker.CHECK_POST_MERGE_SYNC})
+        self.assertEqual(set(checker.DEFAULT_CHECKS), set(checker.CHECK_IDS) - {checker.CHECK_TOKEN_MINTER_KMS, checker.CHECK_GITLAB_WORKLOAD_MANIFEST, checker.CHECK_POST_MERGE_SYNC, checker.CHECK_POOL_INSTALL_RECONCILE, checker.CHECK_POOL_INSTALL_MARKER})
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "report.json"
             with mock.patch.object(checker, "check_toolchain", return_value=["gcloud has no active credential"]), mock.patch("builtins.print"):
@@ -6405,14 +6425,23 @@ class ChecksSelectionTest(unittest.TestCase):
 
     def test_only_the_selected_checks_run_and_the_default_is_every_check_once(self):
         mocks = self._mocks()
+        # Started here: the statement below is at Python's limit of nested blocks.
+        pool_install = mocks["check_pool_install_reconcile"].start()
+        self.addCleanup(mocks["check_pool_install_reconcile"].stop)
+        pool_marker = mocks["check_pool_install_marker"].start()
+        self.addCleanup(mocks["check_pool_install_marker"].stop)
         with mock.patch.object(checker, "check_project_and_apis", return_value=("123", checker.CheckResult("p", True))) as apis, \
              mock.patch.object(checker, "check_iam_and_service_accounts", return_value=checker.CheckResult("i", True)) as iam, \
              mock.patch.object(checker, "check_artifact_registry", return_value=checker.CheckResult("a", True)) as ar, \
              mock.patch.object(checker, "check_token_minter", return_value=checker.CheckResult("k", True)) as minter, \
              mocks["check_codebase_mapping"] as mapping, mocks["check_gke_and_state"] as gke, mocks["check_seeded_fleet_fixtures"] as fleet, \
              mocks["check_github_repo_and_app"] as app, mocks["check_gitops_default_branch"] as branch, mocks["check_gitops_declaration"] as note, mocks["check_gitops_workload_manifest"] as manifest, mocks["check_gitlab_workload_manifest"] as gitlab_manifest, mocks["check_ledger_read_credential"] as ledger, mocks["check_gemini_api_key"] as gemini, mocks["check_post_merge_sync"] as post_merge, \
-             mocks["check_warm_cache_readers"] as warm, mocks["check_forge_pieces"] as forge, mock.patch.object(checker, "run_cmd", side_effect=AssertionError("a check ran a real command")):
+             mocks["check_warm_cache_readers"] as warm, mocks["check_forge_pieces"] as forge, mocks["check_drift_audit_ingress"] as drift_ingress, \
+             mock.patch.object(checker, "run_cmd", side_effect=AssertionError("a check ran a real command")):
             results = checker.run_checks("kube-agents-evals-3", checks=list(checker.POOL_STATE_CHECKS))
+            drift_ingress.assert_called_once_with("kube-agents-evals-3")
+            pool_install.assert_called_once_with("kube-agents-evals-3")
+            pool_marker.assert_not_called()
             self.assertEqual(warm.call_count, 0, "the warm-cache check is not in the scan's set")
             branch.assert_called_once_with("kube-agents-evals-3")
             forge.assert_called_once_with("kube-agents-evals-3", "us-central1")
@@ -6424,7 +6453,7 @@ class ChecksSelectionTest(unittest.TestCase):
                 "kube-agents-evals-3", checker.DEFAULT_GITHUB_APP_ID, "us-central1", probe_app=False, key_version=checker.MINTER_APPS[0].key_version
             )
             everything = checker.run_checks("kube-agents-evals-3")
-            self.assertEqual([r.check_id for r in everything], [c for c in checker.CHECK_IDS if c not in (checker.CHECK_TOKEN_MINTER_KMS, checker.CHECK_GITLAB_WORKLOAD_MANIFEST, checker.CHECK_POST_MERGE_SYNC)])
+            self.assertEqual([r.check_id for r in everything], [c for c in checker.CHECK_IDS if c not in (checker.CHECK_TOKEN_MINTER_KMS, checker.CHECK_GITLAB_WORKLOAD_MANIFEST, checker.CHECK_POST_MERGE_SYNC, checker.CHECK_POOL_INSTALL_RECONCILE, checker.CHECK_POOL_INSTALL_MARKER)])
             self.assertEqual(
                 minter.call_args_list[-1],
                 mock.call("kube-agents-evals-3", checker.DEFAULT_GITHUB_APP_ID, "us-central1", key_version=checker.MINTER_APPS[0].key_version),
@@ -6531,6 +6560,8 @@ class ReportDocumentTest(unittest.TestCase):
              mock.patch.object(checker, "check_gitops_default_branch", return_value=checker.CheckResult("d", True)), \
              mock.patch.object(checker, "check_gemini_api_key", return_value=checker.CheckResult("gk", True)), \
              mock.patch.object(checker, "check_post_merge_sync", return_value=checker.CheckResult("pm", True)), \
+             mock.patch.object(checker, "check_drift_audit_ingress", return_value=checker.CheckResult("di", True)), \
+             mock.patch.object(checker, "check_pool_install_reconcile", return_value=checker.CheckResult("pi", True)), \
              mock.patch.object(checker, "check_token_minter", return_value=checker.CheckResult("k", True)):
             results = checker.run_checks("kube-agents-evals-3", checks=list(checker.POOL_STATE_CHECKS), deadline=time.monotonic() + 60)
         self.assertEqual(iam.call_count, 1)
@@ -7573,6 +7604,426 @@ class PostMergeSyncCheckTest(unittest.TestCase):
         self.assertNotIn(checker.CHECK_POST_MERGE_SYNC, checker.DEFAULT_CHECKS)
         self.assertIn(checker.CHECK_POST_MERGE_SYNC, checker.CHECK_IDS)
         self.assertIn(checker.CHECK_POST_MERGE_SYNC, checker.GITHUB_CHECKS)
+
+
+class DriftAuditIngressTest(unittest.TestCase):
+    """check_drift_audit_ingress: the topic and the runners' publish grant, the
+    subscription and the detector's grants, the sink and its writer's grant
+    (#2424, #2616 step 4)."""
+
+    PROJECT = "kube-agents-evals-9"
+    TOPIC = f"projects/{PROJECT}/topics/{checker.DRIFT_INGRESS_TOPIC}"
+    SUB = f"projects/{PROJECT}/subscriptions/{checker.DRIFT_INGRESS_SUBSCRIPTION}"
+    WRITER = "serviceAccount:service-123@gcp-sa-logging.iam.gserviceaccount.com"
+    GSA = f"serviceAccount:kubeagents-platform-gsa@{PROJECT}.iam.gserviceaccount.com"
+    DENIED = "ERROR: (gcloud.pubsub.topics.list) PERMISSION_DENIED: User not authorized to perform this action."
+    DISABLED = (
+        "ERROR: (gcloud.pubsub.topics.list) PERMISSION_DENIED: Cloud Pub/Sub API has not been used in project "
+        f"{PROJECT} before or it is disabled. reason: SERVICE_DISABLED"
+    )
+
+    def answers(self, topics=True, sub_topic=True, sink=True, destination=True, disabled=False, writer_granted=True,
+                publishers=None, detector_roles=None, refuse=(), errors=None):
+        """A fake run_cmd for the reads. `refuse` names reads (by argv text) that
+        are denied; `errors` maps argv text to a stderr to fail with."""
+        publishers = checker.DRIFT_INGRESS_TOPIC_PUBLISHERS if publishers is None else publishers
+        detector_roles = checker.DRIFT_INGRESS_DETECTOR_ROLES if detector_roles is None else detector_roles
+        def run(cmd, *args, **kwargs):
+            what = " ".join(cmd[1:4])
+            for denied in refuse:
+                if denied in " ".join(cmd):
+                    return 1, "", self.DENIED
+            for key, err in (errors or {}).items():
+                if key in " ".join(cmd):
+                    return 1, "", err
+            if what == "pubsub topics list":
+                return 0, json.dumps([{"name": self.TOPIC}] if topics else [{"name": f"projects/{self.PROJECT}/topics/other"}]), ""
+            if what == "pubsub subscriptions list":
+                return 0, json.dumps([{"name": self.SUB, "topic": self.TOPIC if sub_topic else "_deleted-topic_"}]), ""
+            if what == "logging sinks list":
+                if not sink:
+                    return 0, "[]", ""
+                entry = {"name": checker.DRIFT_INGRESS_SINK, "destination": f"pubsub.googleapis.com/{self.TOPIC}" if destination else "storage.googleapis.com/b", "writerIdentity": self.WRITER}
+                if disabled:
+                    entry["disabled"] = True
+                return 0, json.dumps([entry]), ""
+            if what == "pubsub topics get-iam-policy":
+                members = list(publishers) + ([self.WRITER] if writer_granted else [])
+                return 0, json.dumps({"bindings": [{"role": checker.DRIFT_INGRESS_PUBLISHER_ROLE, "members": members}]}), ""
+            if what == "pubsub subscriptions get-iam-policy":
+                return 0, json.dumps({"bindings": [{"role": role, "members": [self.GSA]} for role in detector_roles]}), ""
+            raise AssertionError(f"unexpected command {cmd}")
+        return run
+
+    def check(self, **kwargs):
+        with mock.patch.object(checker, "run_cmd", side_effect=self.answers(**kwargs)):
+            return checker.check_drift_audit_ingress(self.PROJECT)
+
+    def ids(self, result):
+        return sorted(f.id for f in result.findings)
+
+    def test_a_complete_ingress_passes(self):
+        result = self.check()
+        self.assertTrue(result.passed, result.details)
+        self.assertEqual((result.findings, result.read, result.message), ([], True, "Topic, subscription, sink and their grants in place"))
+
+    def test_each_missing_or_wrong_piece_is_its_own_finding(self):
+        prow, nightly = checker.DRIFT_INGRESS_TOPIC_PUBLISHERS
+        cases = {
+            "topic": ([checker.FINDING_DRIFT_INGRESS_TOPIC_MISSING], dict(topics=False)),
+            "subscription topic": ([checker.FINDING_DRIFT_INGRESS_SUBSCRIPTION_TOPIC], dict(sub_topic=False)),
+            "sink": ([checker.FINDING_DRIFT_INGRESS_SINK_MISSING], dict(sink=False)),
+            "destination": ([checker.FINDING_DRIFT_INGRESS_SINK_DESTINATION], dict(destination=False)),
+            "disabled sink": ([checker.FINDING_DRIFT_INGRESS_SINK_DISABLED], dict(disabled=True)),
+            "writer grant": ([checker.FINDING_DRIFT_INGRESS_SINK_WRITER], dict(writer_granted=False)),
+            "runner grant": ([checker.FINDING_DRIFT_INGRESS_PUBLISHER_PREFIX + nightly], dict(publishers=(prow,))),
+            "detector grant": ([checker.FINDING_DRIFT_INGRESS_DETECTOR_PREFIX + "roles/pubsub.subscriber"], dict(detector_roles=("roles/pubsub.viewer",))),
+        }
+        for label, (expected, kwargs) in cases.items():
+            with self.subTest(label):
+                result = self.check(**kwargs)
+                self.assertFalse(result.passed)
+                self.assertEqual(self.ids(result), expected)
+                for finding in result.findings:
+                    self.assertIn("enable_drift_pubsub", finding.repair)
+                    self.assertIn(finding.id, checker.LEASE_SILENT_FINDINGS)
+                    self.assertIn(finding.id, checker.DRIFT_INGRESS_FINDINGS)
+
+    def test_the_partial_apply_2616_found_is_a_missing_sink(self):
+        """Topic, subscription and grants made, the apply died before the sink:
+        the state six pool projects were left in, which a subscription-only
+        check read as done."""
+        self.assertEqual(self.ids(self.check(sink=False)), [checker.FINDING_DRIFT_INGRESS_SINK_MISSING])
+
+    def test_pubsub_disabled_here_is_the_topic_and_subscription_absent(self):
+        """The drift module enables Pub/Sub; a project it never reached refuses
+        both lists with SERVICE_DISABLED, which is absence, not a refused read."""
+        result = self.check(sink=False, errors={"pubsub topics list": self.DISABLED, "pubsub subscriptions list": self.DISABLED.replace("topics", "subscriptions")})
+        self.assertEqual(
+            self.ids(result),
+            sorted([checker.FINDING_DRIFT_INGRESS_TOPIC_MISSING, checker.FINDING_DRIFT_INGRESS_SUBSCRIPTION_MISSING, checker.FINDING_DRIFT_INGRESS_SINK_MISSING]),
+        )
+        self.assertEqual(result.warnings, [])
+
+    def test_a_refused_read_leaves_its_piece_unverified_not_missing(self):
+        result = self.check(refuse=("logging",))
+        self.assertTrue(result.passed, result.details)
+        self.assertEqual(result.findings, [])
+        self.assertTrue(any("Log Router sinks" in w for w in result.warnings))
+        self.assertIn("the sink", result.message.split("verified;")[1])
+
+    def test_a_list_call_failing_in_an_unknown_way_is_unverified_not_missing(self):
+        """A list call reports an empty project as `[]`, so an unknown failure,
+        an empty reply or a reply that is not a list says nothing about absence
+        (lapis2002's review of #8859): no finding, the piece unverified."""
+        unknown = "ERROR: (gcloud.pubsub.topics.list) INVALID_ARGUMENT: bad request"
+        replies = {
+            "unknown failure": (1, "", unknown),
+            "exit 127": (127, "", "gcloud: not found"),
+            "empty stderr": (1, "", ""),
+            "empty reply": (0, "", ""),
+            "null": (0, "null", ""),
+            "an object": (0, "{}", ""),
+        }
+        for label, reply in replies.items():
+            with self.subTest(label):
+                base = self.answers()
+                def run(cmd, *args, **kwargs):
+                    return reply if " ".join(cmd[1:4]).endswith(" list") else base(cmd, *args, **kwargs)
+                with mock.patch.object(checker, "run_cmd", side_effect=run):
+                    result = checker.check_drift_audit_ingress(self.PROJECT)
+                self.assertEqual(result.findings, [])
+                self.assertTrue(result.passed, result.details)
+                self.assertFalse(result.read)
+                self.assertEqual(result.message, "Not checked")
+
+    def test_an_unread_list_does_not_claim_the_writer_grant_verified(self):
+        for refused in ("pubsub topics list", "logging sinks list"):
+            with self.subTest(refused=refused):
+                result = self.check(refuse=(refused,))
+                self.assertTrue(result.passed)
+                self.assertIn("the topic's publish grants", result.message.split("verified;")[-1], result.message)
+
+    def test_a_refused_policy_read_is_unverified(self):
+        result = self.check(refuse=("get-iam-policy",))
+        self.assertTrue(result.passed, result.details)
+        self.assertEqual(result.findings, [])
+        unchecked = result.message.split("verified;")[-1]
+        self.assertIn("the topic's publish grants", unchecked)
+        self.assertIn("the detector's grants", unchecked)
+
+    def test_a_policy_read_that_fails_otherwise_is_unverified_not_missing(self):
+        """The resource was just listed, so a policy read that fails for another
+        reason, or answers nothing, is the grants unverified, never all missing."""
+        for label, errors in (
+            ("invalid argument", {"get-iam-policy": "ERROR: (gcloud.pubsub.topics.get-iam-policy) INVALID_ARGUMENT: bad request"}),
+            ("not found", {"get-iam-policy": "ERROR: (gcloud.pubsub.topics.get-iam-policy) NOT_FOUND: Resource not found"}),
+        ):
+            with self.subTest(label):
+                result = self.check(errors=errors)
+                self.assertTrue(result.passed, result.details)
+                self.assertEqual(result.findings, [])
+                self.assertIn("the detector's grants", result.message.split("verified;")[-1])
+        for out in ("", "null"):
+            with self.subTest(empty=out):
+                base = self.answers()
+                def run(cmd, *args, **kwargs):
+                    return (0, out, "") if "get-iam-policy" in cmd else base(cmd, *args, **kwargs)
+                with mock.patch.object(checker, "run_cmd", side_effect=run):
+                    result = checker.check_drift_audit_ingress(self.PROJECT)
+                self.assertTrue(result.passed, result.details)
+                self.assertEqual(result.findings, [])
+
+    def test_every_read_refused_is_not_checked(self):
+        result = self.check(refuse=("pubsub", "logging"))
+        self.assertEqual((result.passed, result.read, result.message), (True, False, "Not checked"))
+
+    def test_the_scan_runs_it_and_its_reads_need_no_new_role(self):
+        self.assertIn(checker.CHECK_DRIFT_INGRESS, checker.POOL_STATE_CHECKS)
+        for surface in ("pubsub", "logging"):
+            self.assertEqual(checker.GCLOUD_SURFACE_READ_ROLES[surface], ("roles/iam.securityReviewer",))
+        self.assertIn("roles/iam.securityReviewer", checker.POOL_STATE_READER_ROLES)
+
+    def test_the_names_and_grants_are_the_composition_s(self):
+        root = Path(__file__).resolve().parents[1]
+        variables = (root / "terraform" / "examples" / "full-install" / "variables.tf").read_text()
+        for var, value in (("drift_pubsub_topic", checker.DRIFT_INGRESS_TOPIC), ("drift_pubsub_subscription", checker.DRIFT_INGRESS_SUBSCRIPTION), ("drift_pubsub_sink", checker.DRIFT_INGRESS_SINK)):
+            block = variables.split(f'variable "{var}" {{', 1)[1].split("\n}", 1)[0]
+            self.assertIn(f'default     = "{value}"', block, var)
+        self.assertIn(f'EVAL_DRIFT_SUBSCRIPTION="{checker.DRIFT_INGRESS_SUBSCRIPTION}"', (root / "hack" / "ci-deploy.sh").read_text())
+        module = (root / "terraform" / "modules" / "drift-pubsub" / "main.tf").read_text()
+        for role in checker.DRIFT_INGRESS_DETECTOR_ROLES:
+            self.assertIn(f'"{role}"', module, role)
+        provision = (root / "scripts" / "provision_ci_pool_project.sh").read_text()
+        # The provisioner writes its tfvars from scripts/pool_install_inputs.py.
+        self.assertIn('python3 "${REPO_ROOT}/scripts/pool_install_inputs.py"', provision)
+        self.assertEqual(checker.pool_install_inputs.inputs("p")["drift_pubsub_topic_publishers"], list(checker.DRIFT_INGRESS_TOPIC_PUBLISHERS))
+
+
+class PoolInstallReconcileCheckTest(unittest.TestCase):
+    """check_pool_install_reconcile and check_pool_install_marker: the
+    reconciler's exact roles and the marker, each finding a warning on a
+    check that never fails."""
+
+    PROJECT = "kube-agents-evals-3"
+    NOW = 1_800_000_000.0
+
+    def _run(self, roles=None, marker="current", check="roles", changed_days_ago=10, policy_err=None, marker_err="ERROR: (gcloud.storage.cat) The following URLs matched no objects or files", conditional=()):
+        roles = checker.POOL_INSTALL_RECONCILER_ROLES if roles is None else roles
+        bindings = [{"role": role, "members": [checker.POOL_INSTALL_RECONCILER_MEMBER]} for role in sorted(roles)]
+        bindings.extend({"role": role, "members": [checker.POOL_INSTALL_RECONCILER_MEMBER], "condition": {"title": "until 2030"}} for role in conditional)
+        bindings.append({"role": "roles/owner", "members": ["user:someone@example.com"], "condition": {"title": "until 2030"}})
+        bindings.append({"role": "roles/editor", "members": ["user:someone@example.com"]})
+        if marker == "current":
+            marker = json.dumps({"schema_version": 1, "targets_hash": checker.pool_install_inputs.targets_hash(self.PROJECT)})
+
+        def run_cmd(cmd, *args, **kwargs):
+            if cmd[:3] == ["gcloud", "projects", "get-iam-policy"]:
+                return _fail(policy_err) if policy_err else _ok(json.dumps({"bindings": bindings}))
+            if cmd[:3] == ["gcloud", "storage", "cat"]:
+                self.assertEqual(cmd[3], f"gs://{self.PROJECT}-tf-state/full-install/applied.json")
+                return _fail(marker_err) if marker is None else _ok(marker)
+            if cmd[0] == "git":
+                pathspec = cmd[cmd.index("--") + 1:]
+                self.assertEqual(pathspec, checker.pool_install_inputs.tree_pathspecs(), "the grace clock reads the files the hash covers, and no other")
+                return _fail("not a git repository") if changed_days_ago is None else _ok(f"{int(self.NOW - changed_days_ago * 86400)}\n")
+            raise AssertionError(f"unexpected command: {cmd}")
+
+        with mock.patch.object(checker, "run_cmd", side_effect=run_cmd):
+            if check == "marker":
+                return checker.check_pool_install_marker(self.PROJECT, now=self.NOW)
+            return checker.check_pool_install_reconcile(self.PROJECT)
+
+    def test_the_listed_roles_and_a_current_marker_pass_clean(self):
+        for check, message in (("roles", "Reconciler roles as listed"), ("marker", "Marker current")):
+            result = self._run(check=check)
+            self.assertTrue(result.passed)
+            self.assertEqual((result.warnings, result.findings), ([], []))
+            self.assertEqual(result.message, message)
+            self.assertIs(result.read, True)
+
+    def test_each_check_makes_its_own_read_only(self):
+        seen = []
+
+        def run_cmd(cmd, *args, **kwargs):
+            seen.append(cmd[:3])
+            return _ok("{}")
+
+        with mock.patch.object(checker, "run_cmd", side_effect=run_cmd):
+            checker.check_pool_install_reconcile(self.PROJECT)
+            self.assertEqual(seen, [["gcloud", "projects", "get-iam-policy"]], "the scan's role check reads no object in the state bucket")
+
+    def test_a_missing_role_is_a_warning_with_its_grant_and_never_a_failure(self):
+        result = self._run(roles=checker.POOL_INSTALL_RECONCILER_ROLES - {"roles/pubsub.admin"})
+        self.assertTrue(result.passed, "the grants are made after this check merges, so it must not read as drift on every project")
+        self.assertEqual(
+            {f.id: f.repair for f in result.findings},
+            {"iam/pool-install-reconciler/missing/roles/pubsub.admin": checker._project_binding(self.PROJECT, checker.POOL_INSTALL_RECONCILER_MEMBER, "roles/pubsub.admin")},
+        )
+        self.assertEqual(len(result.warnings), 1)
+        self.assertNotIsInstance(result.warnings[0], checker.Unread)
+        self.assertEqual(checker.report_status(result), checker.REPORT_STATUS_PASS)
+
+    def test_no_grant_at_all_names_every_role_and_still_passes(self):
+        result = self._run(roles=set())
+        self.assertTrue(result.passed)
+        self.assertEqual({f.id for f in result.findings}, {f"iam/pool-install-reconciler/missing/{role}" for role in checker.POOL_INSTALL_RECONCILER_ROLES})
+
+    def test_an_extra_role_is_a_warning_with_its_removal(self):
+        result = self._run(roles=checker.POOL_INSTALL_RECONCILER_ROLES | {"roles/container.admin"})
+        self.assertTrue(result.passed)
+        self.assertEqual([f.id for f in result.findings], ["iam/pool-install-reconciler/extra/roles/container.admin"])
+        self.assertEqual(result.findings[0].repair, checker._project_binding(self.PROJECT, checker.POOL_INSTALL_RECONCILER_MEMBER, "roles/container.admin", remove=True))
+
+    def test_a_conditional_extra_role_is_a_warning_too(self):
+        result = self._run(conditional=["roles/owner"])
+        self.assertTrue(result.passed)
+        self.assertEqual([f.id for f in result.findings], ["iam/pool-install-reconciler/extra/roles/owner"])
+
+    def test_a_conditional_grant_of_a_listed_role_is_missing_and_not_extra(self):
+        result = self._run(roles=checker.POOL_INSTALL_RECONCILER_ROLES - {"roles/pubsub.admin"}, conditional=["roles/pubsub.admin"])
+        self.assertTrue(result.passed)
+        self.assertEqual([f.id for f in result.findings], ["iam/pool-install-reconciler/missing/roles/pubsub.admin"])
+
+    def test_a_missing_marker_warns_only_after_two_daily_passes(self):
+        fresh = self._run(check="marker", marker=None, changed_days_ago=1)
+        self.assertEqual((fresh.passed, fresh.warnings, fresh.findings), (True, [], []))
+        stale = self._run(check="marker", marker=None, changed_days_ago=3)
+        self.assertTrue(stale.passed)
+        self.assertEqual([f.id for f in stale.findings], [checker.FINDING_POOL_INSTALL_MARKER_MISSING])
+        unknown = self._run(check="marker", marker=None, changed_days_ago=None)
+        self.assertEqual([f.id for f in unknown.findings], [checker.FINDING_POOL_INSTALL_MARKER_MISSING], "git could not say when the targets changed")
+
+    def test_a_marker_behind_warns_only_after_two_daily_passes(self):
+        behind = json.dumps({"schema_version": 1, "targets_hash": "an older hash"})
+        self.assertEqual(self._run(check="marker", marker=behind, changed_days_ago=1).findings, [])
+        current = checker.pool_install_inputs.targets_hash(self.PROJECT)
+        no_schema = json.dumps({"targets_hash": current})
+        other_schema = json.dumps({"schema_version": 2, "targets_hash": current})
+        for body in (behind, "not json", "[]", no_schema, other_schema):
+            stale = self._run(check="marker", marker=body, changed_days_ago=3)
+            self.assertTrue(stale.passed)
+            self.assertEqual([f.id for f in stale.findings], [checker.FINDING_POOL_INSTALL_MARKER_BEHIND], body)
+
+    def test_a_refused_read_is_unread_and_not_a_finding(self):
+        for result in (
+            self._run(check="marker", marker=None, marker_err="ERROR: (gcloud.storage.cat) HTTPError 403: caller does not have storage.objects.get access"),
+            self._run(policy_err="ERROR: (gcloud.projects.get-iam-policy) PERMISSION_DENIED"),
+        ):
+            self.assertEqual(result.findings, [])
+            self.assertEqual([type(w) for w in result.warnings], [checker.Unread])
+            self.assertEqual((result.passed, result.message, result.read), (True, "Not checked", False))
+            self.assertEqual(checker.report_status(result), checker.REPORT_STATUS_UNCHECKED)
+
+    def test_the_marker_is_behind_once_a_tracked_install_file_changes(self):
+        # A marker written at another tree: a change inside a listed target.
+        old = checker.pool_install_inputs.targets_hash(self.PROJECT, tree="0" * 64)
+        self.assertNotEqual(old, checker.pool_install_inputs.targets_hash(self.PROJECT))
+        stale = self._run(check="marker", marker=json.dumps({"schema_version": 1, "targets_hash": old}), changed_days_ago=3)
+        self.assertEqual([f.id for f in stale.findings], [checker.FINDING_POOL_INSTALL_MARKER_BEHIND])
+        with mock.patch.object(checker.pool_install_inputs, "targets_hash", side_effect=checker.pool_install_inputs.TreeError("git ls-tree HEAD exited 128")):
+            unread = self._run(check="marker", marker=json.dumps({"schema_version": 1, "targets_hash": old}))
+        self.assertEqual((unread.passed, unread.message, unread.read, unread.findings), (True, "Not checked", False, []))
+        self.assertEqual([type(w) for w in unread.warnings], [checker.Unread])
+
+    def test_a_readme_only_commit_under_the_stack_does_not_move_the_clock(self):
+        inputs = checker.pool_install_inputs
+        stack = Path(inputs.STACK_SUBDIR)
+
+        def git(repo, *args, when=None):
+            env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.com", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.com")
+            if when is not None:
+                env.update(GIT_AUTHOR_DATE=f"{when} +0000", GIT_COMMITTER_DATE=f"{when} +0000")
+            subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, env=env)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / stack).mkdir(parents=True)
+            git(repo, "init", "-q")
+            (repo / stack / "main.tf").write_text("# stack\n")
+            (repo / stack / inputs.TARGETS_FILE_NAME).write_text("[]\n")
+            git(repo, "add", ".")
+            git(repo, "commit", "-q", "-m", "stack", when=1_700_000_000)
+            with mock.patch.object(inputs, "REPO_ROOT", repo), mock.patch.object(checker, "_ROOT", repo):
+                self.assertEqual(checker._pool_install_inputs_changed_at(), 1_700_000_000.0)
+                (repo / stack / "README.md").write_text("words\n")
+                git(repo, "add", ".")
+                git(repo, "commit", "-q", "-m", "readme", when=1_700_500_000)
+                self.assertEqual(checker._pool_install_inputs_changed_at(), 1_700_000_000.0, "a README is not in the hash, so it does not restart the grace")
+                (repo / stack / "main.tf").write_text("# stack, changed\n")
+                git(repo, "add", ".")
+                git(repo, "commit", "-q", "-m", "tf", when=1_700_900_000)
+                self.assertEqual(checker._pool_install_inputs_changed_at(), 1_700_900_000.0)
+                # A terraform test file is in no plan and not in the hash.
+                (repo / stack / "tftests").mkdir()
+                (repo / stack / "tftests" / "x.tftest.hcl").write_text("run {}\n")
+                git(repo, "add", ".")
+                git(repo, "commit", "-q", "-m", "tftest", when=1_701_000_000)
+                self.assertEqual(checker._pool_install_inputs_changed_at(), 1_700_900_000.0)
+                # A commit that only deletes a covered file moves the hash, and the clock.
+                (repo / stack / "extra.tf").write_text("# extra\n")
+                git(repo, "add", ".")
+                git(repo, "commit", "-q", "-m", "extra", when=1_701_100_000)
+                before = inputs.tree_hash(subprocess.run(["git", "-C", str(repo), *inputs.ls_tree_args("HEAD")], capture_output=True, text=True, check=True).stdout)
+                git(repo, "rm", "-q", str(stack / "extra.tf"))
+                git(repo, "commit", "-q", "-m", "delete only", when=1_701_200_000)
+                after = inputs.tree_hash(subprocess.run(["git", "-C", str(repo), *inputs.ls_tree_args("HEAD")], capture_output=True, text=True, check=True).stdout)
+                self.assertNotEqual(before, after)
+                self.assertEqual(checker._pool_install_inputs_changed_at(), 1_701_200_000.0, "a deletion-only commit restarts the grace")
+                (repo / stack / "README.md").write_text("more words\n")
+                git(repo, "add", ".")
+                git(repo, "commit", "-q", "-m", "readme again", when=1_701_300_000)
+                self.assertEqual(checker._pool_install_inputs_changed_at(), 1_701_200_000.0)
+            with mock.patch.object(checker, "_ROOT", repo / "absent"):
+                self.assertIsNone(checker._pool_install_inputs_changed_at(), "git cannot say")
+
+    def test_the_role_check_is_in_the_scan_and_the_marker_check_is_hand_run_only(self):
+        self.assertIn(checker.CHECK_POOL_INSTALL_RECONCILE, checker.POOL_STATE_CHECKS)
+        self.assertNotIn(checker.CHECK_POOL_INSTALL_MARKER, checker.POOL_STATE_CHECKS, "the scan's identity cannot read an object in the state bucket")
+        for check in (checker.CHECK_POOL_INSTALL_RECONCILE, checker.CHECK_POOL_INSTALL_MARKER):
+            self.assertNotIn(check, checker.DEFAULT_CHECKS)
+        self.assertEqual(checker.parse_checks("pool_install_reconcile,pool_install_marker"), ["pool_install_reconcile", "pool_install_marker"])
+
+    def test_the_marker_and_the_identity_are_the_reconciles(self):
+        script = (checker._ROOT / "hack" / "pool_install_reconcile.py").read_text()
+        self.assertIn('MARKER_OBJECT_TEMPLATE = "%s"' % checker.POOL_INSTALL_MARKER_OBJECT_TEMPLATE.replace("{project_id}", "{project}"), script)
+        self.assertIn('MARKER_KEY_HASH = "%s"' % checker.POOL_INSTALL_MARKER_HASH_KEY, script)
+        self.assertIn('MARKER_KEY_SCHEMA = "%s"' % checker.POOL_INSTALL_MARKER_SCHEMA_KEY, script)
+        self.assertIn("MARKER_SCHEMA_VERSION = %d" % checker.POOL_INSTALL_MARKER_SCHEMA_VERSION, script)
+        for path in checker.pool_install_inputs.TREE_PATHS:
+            self.assertTrue((checker._ROOT / path).exists(), path)
+
+
+class PoolInstallReconcilerRolesMatchGrantersTest(unittest.TestCase):
+    """POOL_INSTALL_RECONCILER_ROLES and its member must equal the provisioning loop and the runbook's block."""
+
+    _VAR = "POOL_INSTALL_RECONCILER_SA"
+
+    def _loop_roles(self, text, what):
+        loops = [m for m in re.finditer(r"for role in(.*?);\s*do(.*?)done", text, re.S) if self._VAR in m.group(2)]
+        self.assertEqual(len(loops), 1, f"expected exactly one pool install reconciler grant loop in {what}")
+        return set(re.findall(r"roles/[\w.]+", loops[0].group(1)))
+
+    def _bucket_grants(self, text):
+        self.assertRegex(text, rf'--member="\$\{{{self._VAR}\}}" \\?\s*--role={re.escape(checker.POOL_INSTALL_RECONCILER_BUCKET_LIST_ROLE)} \\?\s*--condition=None')
+        self.assertRegex(text, rf'--member="\$\{{{self._VAR}\}}" \\?\s*--role={re.escape(checker.POOL_INSTALL_RECONCILER_BUCKET_ROLE)} \\\s*--condition="expression=resource\.name\.startsWith\([^)]*/objects/{re.escape(checker.POOL_INSTALL_RECONCILER_STATE_PREFIX)}')
+
+    def test_matches_the_loop_the_provisioning_script_runs(self):
+        script = (checker._ROOT / "scripts" / "provision_ci_pool_project.sh").read_text()
+        self.assertEqual(self._loop_roles(script, "provision_ci_pool_project.sh"), checker.POOL_INSTALL_RECONCILER_ROLES)
+        self.assertEqual(re.search(rf'^{self._VAR}="([^"]+)"$', script, re.MULTILINE).group(1), checker.POOL_INSTALL_RECONCILER_MEMBER)
+        self._bucket_grants(script)
+
+    def test_matches_the_block_on_the_prerequisites_page(self):
+        page = (checker._ROOT / "docs" / "ci-pool-projects.md").read_text()
+        self.assertEqual(self._loop_roles(page, "docs/ci-pool-projects.md"), checker.POOL_INSTALL_RECONCILER_ROLES)
+        self._bucket_grants(page)
+
+    def test_the_identity_holds_no_cluster_api_or_secret_role(self):
+        for role in checker.POOL_INSTALL_RECONCILER_ROLES:
+            self.assertNotRegex(role, r"roles/(container\.(admin|developer|clusterAdmin)|secretmanager\.|owner|editor|resourcemanager\.projectIamAdmin)", role)
+        self.assertNotEqual(checker.POOL_INSTALL_RECONCILER_MEMBER, checker.FLEET_RECONCILER_MEMBER)
+        self.assertNotEqual(checker.POOL_INSTALL_RECONCILER_STATE_PREFIX, checker.FLEET_RECONCILER_STATE_PREFIX)
 
 
 if __name__ == "__main__":

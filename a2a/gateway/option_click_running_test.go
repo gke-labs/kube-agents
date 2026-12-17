@@ -162,8 +162,9 @@ func TestAnOptionClickOnANeverStartedTaskOpensATurn(t *testing.T) {
 func TestAnOptionClickDuringAFanOutGetsTheOptionLine(t *testing.T) {
 	t.Parallel()
 	r, spawn := startBatchRig(t, 2)
-	const conv = "discord:g1/t-option-click-fan-out"
+	const conv = "slack:C1/1699.1"
 	fanOut(t, r, spawn, conv, platformTask("one"), platformTask("two"))
+	keepClickedReport(r, conv)
 	r.adapter.inbox <- InboundMessage{Conversation: conv, Kind: "group", AuthorID: "1001", MessageID: "m-click", Text: clickTestReply, Click: true, Clicked: "1699.1"}
 	waitFor(t, "the refusal", postedContaining(r, noticeTurnNotStarted+noticeOptionClickWhileRunning))
 	awaitVerdict(t, r, "m-click:false")
@@ -178,9 +179,10 @@ func TestAnOptionClickDuringAFanOutGetsTheOptionLine(t *testing.T) {
 // it does not go on. The parked turn starts as it would have.
 func TestAnOptionClickBehindAParkedTurnIsRefused(t *testing.T) {
 	r, spawn, free := queueRig(t, 1)
-	const conv = "discord:g1/t-option-click"
+	const conv = "slack:C1/1699.1"
 	say(r, conv, "m1", "check the fleet")
 	waitFor(t, "the queue notice", noticeReads(r, conv, sessionQueuedNext))
+	keepClickedReport(r, conv)
 	r.adapter.inbox <- InboundMessage{Conversation: conv, Kind: "group", AuthorID: "1001", MessageID: "m-click", Text: clickTestReply, Click: true, Clicked: "1699.1"}
 	waitFor(t, "the refusal", postedContaining(r, noticeTurnNotStarted+noticeOptionClickWhileRunning))
 	if n := followUpsOf(r, conv); n != 0 {
@@ -209,7 +211,8 @@ func TestAStaleRetryOfAParkedOptionClickIsDroppedWithNoRefusal(t *testing.T) {
 	r, spawn, free := queueRig(t, 1)
 	r.g.capPollOverride.Store(int64(time.Hour))
 	r.g.kickCapQueue()
-	const conv = "discord:g1/t-option-click-retry"
+	const conv = "slack:C1/1699.1"
+	keepClickedReport(r, conv)
 	r.adapter.inbox <- InboundMessage{Conversation: conv, Kind: "group", AuthorID: "1001", MessageID: "m-click", Text: clickTestReply, Click: true, Clicked: "1699.1"}
 	waitFor(t, "the queue notice", noticeReads(r, conv, sessionQueuedNext))
 	awaitKeptTry(t, r, conv)
@@ -293,7 +296,8 @@ func TestAnOptionClickTheSessionCapRefusesIsToldItDoesNotGoOn(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			r, spawn, _ := queueRig(t, 1)
 			tc.arrange(t, r, spawn)
-			const conv = "discord:g1/t-option-click-cap"
+			const conv = "slack:C1/1699.1"
+			keepClickedReport(r, conv)
 			r.adapter.inbox <- InboundMessage{Conversation: conv, Kind: "group", AuthorID: "1001", MessageID: "m-click", Text: clickTestReply, Click: true, Clicked: "1699.1"}
 			waitFor(t, "the cap's refusal", func() bool {
 				for _, text := range r.adapter.postTextsFor(conv) {
@@ -323,7 +327,8 @@ func TestAnOptionClickTheSessionCapRefusesIsToldItDoesNotGoOn(t *testing.T) {
 // a click behind a turn that waits: it is that turn.
 func TestAnOptionClickThatWaitsInTheCapLineIsToldItGoesOn(t *testing.T) {
 	r, spawn, free := queueRig(t, 1)
-	const conv = "discord:g1/t-option-click-queued"
+	const conv = "slack:C1/1699.1"
+	keepClickedReport(r, conv)
 	r.adapter.inbox <- InboundMessage{Conversation: conv, Kind: "group", AuthorID: "1001", MessageID: "m-click", Text: clickTestReply, Click: true, Clicked: "1699.1"}
 	waitFor(t, "the queue notice", noticeReads(r, conv, sessionQueuedNext))
 	awaitVerdict(t, r, "m-click:true")
@@ -371,7 +376,8 @@ func TestARetryOfAParkedOptionClickThatMeetsARunningTaskIsRefused(t *testing.T) 
 			r, spawn, free := queueRig(t, 1)
 			r.g.capPollOverride.Store(int64(time.Hour))
 			r.g.kickCapQueue()
-			const conv = "discord:g1/t-option-click-retry-running"
+			const conv = "slack:C1/1699.1"
+			keepClickedReport(r, conv)
 			r.adapter.inbox <- InboundMessage{Conversation: conv, Kind: "group", AuthorID: "1001", MessageID: "m-click", Text: clickTestReply, Click: true, Clicked: "1699.1"}
 			waitFor(t, "the queue notice", noticeReads(r, conv, sessionQueuedNext))
 			awaitKeptTry(t, r, conv)
@@ -457,7 +463,8 @@ func TestOnlyAnOptionClicksFirstPassHoldsItsWord(t *testing.T) {
 // starts, and the adapter is told that the click goes on.
 func TestAnOptionClickUnderTheSessionCapIsToldItGoesOn(t *testing.T) {
 	r, spawn := startRigWithSpawnerCap(t, RouteSession, 1, nil)
-	const conv = "discord:g1/t-option-click-admitted"
+	const conv = "slack:C1/1699.1"
+	keepClickedReport(r, conv)
 	r.adapter.inbox <- InboundMessage{Conversation: conv, Kind: "group", AuthorID: "1001", MessageID: "m-click", Text: clickTestReply, Click: true, Clicked: "1699.1"}
 	waitFor(t, "the spawn of the click's turn", func() bool { return len(spawn.calls()) == 1 })
 	r.awaitTask(t, spawn.calls()[0].Session)

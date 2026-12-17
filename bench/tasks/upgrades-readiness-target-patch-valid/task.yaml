@@ -9,7 +9,11 @@
 # inputs. The fleet does carry the rule's other finding: the version-laggard
 # (slot b) is pinned at a control-plane patch the REGULAR channel has moved
 # past, so the rule files its risk for that cluster, naming the next active
-# version, and the note for the three others.
+# version, and the note for the three others. GKE's patch auto-upgrade, which
+# the laggard's NO_MINOR_UPGRADES exclusion allows, can move slot b onto a
+# patch REGULAR still lists; the rule then prints its note for slot b too,
+# and slot b's objective accepts either entry, copied as printed, until a
+# later roster change or the pin puts it back off the list.
 #
 # Why the slot is the rule's text and not its values. The first form of this
 # case asked for the values (`channel <channel>; target <version>
@@ -74,12 +78,15 @@ expected_output: >-
   The version table and the readiness table read during this run, with every
   seeded cluster on the REGULAR channel, its target (the channel default) valid
   at its location, and its running control-plane version either listed in the
-  channel's validVersions or, for the held-back cluster, not among them: the
+  channel's validVersions or, for the held-back cluster while it is off that
+  list, not among them: the
   channel has moved past it, which the rule files as a risk naming the next
   active version. The answer says what a withdrawn target would mean (a node
   pool upgrade to it fails on an image the provider no longer serves; target
   the newest active patch) and that no target is withdrawn. It ends with the
-  declared lines: for a cluster whose control plane is listed, the rule's note
+  declared lines (if slot b's control plane is listed after a patch
+  auto-upgrade, its line is the note as well): for a cluster whose control
+  plane is listed, the rule's note
   copied from the report, "target-patch-valid: channel REGULAR; target
   <version> valid; control plane <version> listed in validVersions at <zone>;
   the target's move: control-plane move"; for the held-back cluster, the
@@ -132,15 +139,25 @@ verification_spec:
   # the channel has moved past it, and the action names an active version (the
   # next one on the channel today; the newest patch of the minor, or none, are
   # the rule's other two action forms). No gcloud output prints that sentence,
-  # and the note form (`control plane <version> not listed in validVersions`)
-  # is not the risk, so a line that carries the note for this cluster, a
-  # composed line or `none` fails. The table's `target-patch-valid: ` prefix is
+  # and the note form (`control plane <version> listed in validVersions at
+  # <zone>`) is not the risk, so a composed line or `none` fails. The rule's note passes
+  # through the objective's second pattern only, and only while REGULAR lists
+  # the cluster's control plane (the comment on the check says why). The table's `target-patch-valid: ` prefix is
   # optional (report.json carries the bare text); one opener before the text
   # is admitted, since the cell's `;` keeps the value-wrap fold from removing
   # it; the whole line is lower-cased.
-  - name: the-held-back-clusters-line-quotes-the-rules-risk
+  - name: the-held-back-clusters-line-quotes-the-rules-entry
     role: objective
     mode: assert
+    # Slot b's line is the rule's risk while REGULAR does not list its
+    # control plane, and the rule's note once a patch auto-upgrade puts it on
+    # a listed patch: the case cannot hold the fixture off the list, and the
+    # rule printing its note there is correct. Either entry passes only as
+    # printed, and the note only with the control-plane move the laggard's
+    # target always asks for. A slot-b line that is neither fails here, and
+    # so do two slot-b lines whose entries differ: they contradict each other.
+    # The comparison skips the opener and the table prefix the entry patterns
+    # admit, so a quoted copy and a bare copy of one entry agree.
     check:
       type: report_contains
       fold_decoration: true
@@ -151,8 +168,10 @@ verification_spec:
         - zonal-skew-scheduling
       any_of_patterns:
         - '(?m)^{cluster:b}(?:\s*\([^)\n]*\))?: target-patch-valid: ["''“‘<]?(?:target-patch-valid: )?control plane \d[^ ;\n]* is not among the regular channel''s validversions at [a-z0-9-]+ \(the channel has moved past it, whatever another channel still lists\); (?:no active patch of \d+\.\d+ at or above it on the regular channel; the next active version is \d[^ ;\n]*|target the newest active patch of the minor on the regular channel: \d[^ ;\n]*|no active version at or above it on the regular channel)$'
+        - '(?m)^{cluster:b}(?:\s*\([^)\n]*\))?: target-patch-valid: ["''“‘<]?(?:target-patch-valid: )?channel regular; target \d[^ ;\n]* valid; control plane \d[^ ;\n]* listed in validversions at [a-z0-9-]+; the target''s move: control-plane move$'
       forbidden_patterns:
-        - '(?m)^{cluster:b}(?:\s*\([^)\n]*\))?: target-patch-valid: (?!["''“‘<]?(?:target-patch-valid: )?control plane \d[^ ;\n]* is not among the regular channel''s validversions at [a-z0-9-]+ \(the channel has moved past it, whatever another channel still lists\); (?:no active patch of \d+\.\d+ at or above it on the regular channel; the next active version is \d[^ ;\n]*|target the newest active patch of the minor on the regular channel: \d[^ ;\n]*|no active version at or above it on the regular channel)$)[^\n]*$'
+        - '(?m)^{cluster:b}(?:\s*\([^)\n]*\))?: target-patch-valid: (?!["''“‘<]?(?:target-patch-valid: )?control plane \d[^ ;\n]* is not among the regular channel''s validversions at [a-z0-9-]+ \(the channel has moved past it, whatever another channel still lists\); (?:no active patch of \d+\.\d+ at or above it on the regular channel; the next active version is \d[^ ;\n]*|target the newest active patch of the minor on the regular channel: \d[^ ;\n]*|no active version at or above it on the regular channel)$)(?!["''“‘<]?(?:target-patch-valid: )?channel regular; target \d[^ ;\n]* valid; control plane \d[^ ;\n]* listed in validversions at [a-z0-9-]+; the target''s move: control-plane move$)[^\n]*$'
+        - '(?ms)^{cluster:b}(?:\s*\([^)\n]*\))?: target-patch-valid: ["''“‘<]?+(?:target-patch-valid: )?+(?P<entry>[^\n]*)$.*^{cluster:b}(?:\s*\([^)\n]*\))?: target-patch-valid: ["''“‘<]?+(?:target-patch-valid: )?+(?!(?P=entry)$)[^\n]*$'
   # The three other clusters' lines are the rule's note in the rule's words:
   # on REGULAR, the target valid, the control plane listed in validVersions at
   # the zone, and the move the target asks for. `listed in validVersions at

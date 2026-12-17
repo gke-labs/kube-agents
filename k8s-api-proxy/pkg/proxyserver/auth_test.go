@@ -68,7 +68,7 @@ var proxyEnvVars = []string{
 	universeDomainEnv, containerAPIURLEnv, scopedPoolFlagEnv, scopedPoolFileEnv,
 	jwtIssuerEnv, jwtKeySetURLEnv, jwtAudiencesEnv, jwtUsernameClaimEnv, jwtUIDClaimEnv,
 	jwtGroupsClaimEnv, jwtPartitionClaimEnv, jwtRequiredSubPrefixEnv, jwtAllowedPartitionsEnv,
-	jwtCAFileEnv, partitionByCallerEnv, maxInFlightPerCallerEnv, maxLongRunningPerCallerEnv,
+	jwtCAFileEnv, jwtSignatureAlgorithmsEnv, partitionByCallerEnv, maxInFlightPerCallerEnv, maxLongRunningPerCallerEnv,
 	mtlsClientCAFileEnv, mtlsIdentitySourceEnv, mtlsAllowedIdentitiesEnv, mtlsRequiredURIPrefixEnv,
 	headerClientCAFileEnv, headerNameSourceEnv, headerAllowedNamesEnv, headerUsernameHeadersEnv,
 	headerUIDHeadersEnv, headerGroupHeadersEnv, headerPartitionHeadersEnv, headerAllowedPartitionsEnv,
@@ -322,6 +322,8 @@ func TestRegisterFlagsReadsJWTEnvVars(t *testing.T) {
 		jwtAllowedPartitionsEnv: "team-a, team-b",
 		jwtCAFileEnv:            "/etc/issuer/ca.crt",
 		partitionByCallerEnv:    partitionByPartition,
+
+		jwtSignatureAlgorithmsEnv: "RS256, ES384",
 	}
 	for name, value := range env {
 		t.Setenv(name, value)
@@ -340,6 +342,8 @@ func TestRegisterFlagsReadsJWTEnvVars(t *testing.T) {
 		jwtAllowedPartitionsEnv: cfg.jwtAllowedPartitions,
 		jwtCAFileEnv:            cfg.jwtCAFile,
 		partitionByCallerEnv:    cfg.partitionByCaller,
+
+		jwtSignatureAlgorithmsEnv: cfg.jwtSignatureAlgorithms,
 	}
 	for name, want := range env {
 		if got[name] != want {
@@ -849,7 +853,12 @@ func TestBuildHandlerValidatesJWTFlags(t *testing.T) {
 		"whitespace-only optional values": func(c *proxyConfig) {
 			c.jwtKeySetURL, c.jwtUsernameClaim, c.jwtAllowedPartitions, c.jwtCAFile, c.partitionByCaller = " ", "\n", "  ", "\t", " "
 		},
-		"partition by username": func(c *proxyConfig) { c.partitionByCaller = partitionByUsername },
+		"partition by username":   func(c *proxyConfig) { c.partitionByCaller = partitionByUsername },
+		"one signature algorithm": func(c *proxyConfig) { c.jwtSignatureAlgorithms = "RS256" },
+		"every signature algorithm, padded": func(c *proxyConfig) {
+			c.jwtSignatureAlgorithms = " RS256, RS384 ,RS512,PS256,PS384,PS512,ES256,ES384,ES512\n"
+		},
+		"whitespace-only signature algorithms": func(c *proxyConfig) { c.jwtSignatureAlgorithms = " \t\n" },
 		"chained with token-review": func(c *proxyConfig) {
 			c.authMode, c.allowedCallers, c.audience = "jwt,token-review", testReviewCaller, defaultAudience
 			c.kubeAPIServer = "http://127.0.0.1:18080"
@@ -899,6 +908,20 @@ func TestBuildHandlerValidatesJWTFlags(t *testing.T) {
 		{"JWT CA file with none", func(c *proxyConfig) {
 			c.authMode, c.jwtIssuer, c.jwtAudiences, c.jwtCAFile = authModeNone, "", "", "/etc/issuer/ca.crt"
 		}, "--" + jwtCAFileFlag + ` requires "jwt"`},
+		{"unknown signature algorithm", func(c *proxyConfig) { c.jwtSignatureAlgorithms = "RS256,RS257" }, signatureAlgorithmsError("RS256,RS257") + `: jwtauth: "RS257" is not a signature algorithm`},
+		{"signature algorithm in another case", func(c *proxyConfig) { c.jwtSignatureAlgorithms = "rs256" }, signatureAlgorithmsError("rs256") + `: jwtauth: "rs256" is not a signature algorithm`},
+		{"signature algorithm HS256", func(c *proxyConfig) { c.jwtSignatureAlgorithms = "HS256" }, signatureAlgorithmsError("HS256") + `: jwtauth: "HS256" is not a signature algorithm`},
+		{"signature algorithm HS384 beside an asymmetric one", func(c *proxyConfig) { c.jwtSignatureAlgorithms = "ES256, HS384" }, signatureAlgorithmsError("ES256, HS384") + `: jwtauth: "HS384" is not a signature algorithm`},
+		{"signature algorithm HS512", func(c *proxyConfig) { c.jwtSignatureAlgorithms = "HS512" }, signatureAlgorithmsError("HS512") + `: jwtauth: "HS512" is not a signature algorithm`},
+		{"signature algorithm none", func(c *proxyConfig) { c.jwtSignatureAlgorithms = "none" }, signatureAlgorithmsError("none") + `: jwtauth: "none" is not a signature algorithm`},
+		{"signature algorithm listed twice", func(c *proxyConfig) { c.jwtSignatureAlgorithms = "RS256, ES256,RS256" }, signatureAlgorithmsError("RS256, ES256,RS256") + " lists RS256 twice"},
+		{"empty entry among signature algorithms", func(c *proxyConfig) { c.jwtSignatureAlgorithms = "RS256, ,ES256" }, signatureAlgorithmsError("RS256, ,ES256") + " has an empty entry"},
+		{"signature algorithms ending in a separator", func(c *proxyConfig) { c.jwtSignatureAlgorithms = "RS256," }, signatureAlgorithmsError("RS256,") + " has an empty entry"},
+		{"signature algorithms of only separators", func(c *proxyConfig) { c.jwtSignatureAlgorithms = " , " }, signatureAlgorithmsError(",") + " has an empty entry"},
+		{"signature algorithms with token-review alone", func(c *proxyConfig) {
+			c.authMode, c.allowedCallers, c.jwtIssuer, c.jwtAudiences = authModeTokenReview, testReviewCaller, "", ""
+			c.jwtSignatureAlgorithms = "RS256"
+		}, "--" + jwtSignatureAlgorithmsFlag + ` requires "jwt"`},
 		{"unknown partition-by-caller", func(c *proxyConfig) { c.partitionByCaller = "tenant" }, "invalid --" + partitionByCallerFlag},
 		{"partition-by-caller=partition without a partition claim", func(c *proxyConfig) { c.partitionByCaller = partitionByPartition }, "--" + partitionByCallerFlag + "=partition requires"},
 		{"partition-by-caller=partition without jwt", func(c *proxyConfig) {

@@ -2819,7 +2819,8 @@ will not validate a token against an audience it was not minted for, so it is a 
 caller cannot restate. `ROUTE_ROLES` in `credential_proxy.py` is the table it feeds: the
 sandbox, where every model-authored command runs, cannot reach `/v1/chat/**` at all, and the
 gateway cannot reach `/v1/exec` or `/v1/github/**`; `/v1/gcp/**`, the
-read-only Cloud API relay ([gcp-api-relay.md](gcp-api-relay.md)), is the shell's as well. Neither of those
+read-only Cloud API relay ([gcp-api-relay.md](gcp-api-relay.md)), is the shell's as well, with six reads for a
+profile worker. Neither of those
 two ever needed the other's routes, so this enforces a separation the deployment already
 had and nothing checked. The same table carries a third role, `a2a-chat`, for the A2A
 gateway: `/v1/chat/a2a/**` is that role's alone, `/v1/chat/api` it shares with the chat
@@ -2863,7 +2864,7 @@ their token is minted for `kubeagents-credential-proxy-profile`, `/v1/exec` admi
 `ROLE_EXECUTABLES` holds it to `kubectl` and `gcloud` with the session's `kubectl` flag
 allowlist. `/v1/vcs/` admits it too, and every verb there needs a valid task credential:
 `ROLE_VCS_VERBS` gives it the reads (`clone`, `proposal-view`, `proposal-list`,
-`proposal-commits`, `branch-view`, `identity`, `issue-list`, `issue-view`) and three writes,
+`proposal-commits`, `branch-view`, `identity`, `issue-list`, `issue-view`, `capabilities`) and three writes,
 `publish`, `proposal-create` and `proposal-update`. Those three also need the
 `vcs:proposal-create` permit in the credential, which the dispatcher mints only for a
 submission that asked for a change. Both checks run before the body is read, and the managed

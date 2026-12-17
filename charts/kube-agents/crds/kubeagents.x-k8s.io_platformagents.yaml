@@ -886,12 +886,11 @@ spec:
                       description: |-
                         ExtraVolumes specifies custom volumes to mount for the main container.
                         The same reserved names and reserved sources as SidecarVolumes are refused
-                        at admission -- a ServiceAccount token projection for the "a2a-bus"
-                        audience, or a reference to <agent>-a2a-nats-creds, <agent>-a2a-nats-config,
-                        <agent>-a2a-callout-keys, <agent>-a2a-nats-tls, <agent>-a2a-nats-ca,
-                        <agent>-a2a-task-signing-key or <agent>-a2a-session-signing-key -- and
-                        dropped from the render on an install
-                        running the A2A surface.
+                        at admission -- a ServiceAccount token projection for the "a2a-bus" or
+                        "a2a-bus-agent-api-auth" audience, or a reference to a Secret with the name of one that the
+                        operator writes for its own workloads (the A2A bus credentials, the
+                        inference gateway's caller keys) -- and dropped from the render on an
+                        install running the A2A surface.
                       items:
                         properties:
                           awsElasticBlockStore:
@@ -2587,12 +2586,16 @@ spec:
                       description: |-
                         SidecarVolumes specifies custom volumes to mount for the sidecar containers.
                         An entry is refused at admission if it takes a reserved volume name, or if
-                        its source is one of the routes to the agent's A2A bus credentials: a
-                        ServiceAccount token projection for the "a2a-bus" audience, or a reference
-                        to one of the Secrets the operator renders bus credentials into
-                        (<agent>-a2a-nats-creds, <agent>-a2a-nats-config, <agent>-a2a-callout-keys,
-                        <agent>-a2a-nats-tls, <agent>-a2a-nats-ca, <agent>-a2a-task-signing-key,
-                        <agent>-a2a-session-signing-key), as either a secret volume or a projected secret source. The refusal is on
+                        its source is a ServiceAccount token projection for the "a2a-bus" or
+                        "a2a-bus-agent-api-auth" audience, or a reference to a Secret with the name of one that the
+                        operator writes for its own workloads (the A2A bus credentials, the
+                        inference gateway's caller keys), as either a secret volume or a
+                        projected secret source. The
+                        rule reads the form of the name: a name that ends with -a2a-nats-creds,
+                        -a2a-nats-config, -a2a-callout-keys, -a2a-nats-tls, -a2a-nats-ca,
+                        -a2a-task-signing-key, -a2a-session-signing-key or -a2a-cap-signing-key,
+                        a name of the form <name>-inference-key-<class>, and
+                        litellm-caller-keys. The refusal is on
                         the name and the shape of the source, not on what a given Secret happens to
                         hold at the time. Reading those Secrets through env is not refused here. On
                         an install running the A2A surface the same entries are dropped from the
@@ -6374,7 +6377,7 @@ spec:
                               credentialsRef, or a Secret with one of these name forms: a name that
                               ends with -a2a-nats-creds, -a2a-nats-config, -a2a-callout-keys,
                               -a2a-nats-tls, -a2a-nats-ca, -a2a-task-signing-key,
-                              -a2a-session-signing-key, -a2a-mcp-token, -a2a-inject, -a2a-door,
+                              -a2a-session-signing-key, -a2a-cap-signing-key, -a2a-mcp-token, -a2a-inject, -a2a-door,
                               -kube-proxy-tls, -credential-proxy-control or -profile-identities, a
                               name of the form <name>-inference-key-<class> or <name>-bus-run-<run>,
                               and litellm-caller-keys. The operator leaves such an item out.
@@ -7289,6 +7292,21 @@ spec:
                       x-kubernetes-list-map-keys:
                         - name
                       x-kubernetes-list-type: map
+                    hermesCron:
+                      description: |-
+                        HermesCron turns the agent image's Hermes cron off job by job (#5625):
+                        Enabled (the default; absent reads as Enabled) or Disabled. With
+                        Disabled in effect, every
+                        Hermes cron job that a live built-in AgentSchedule replaces yields to it;
+                        every other job, a person's own included, keeps running on Hermes cron.
+                        Disabled is refused until this release replaces the roster and this
+                        install runs the replacements; the HermesCron condition says what is
+                        missing. Once in effect it stays in effect. Enabled returns every job to
+                        Hermes cron, with its history intact.
+                      enum:
+                        - Enabled
+                        - Disabled
+                      type: string
                     overrides:
                       description: |-
                         Overrides sets spec.suspend on built-in schedules, keyed on the
@@ -7338,6 +7356,71 @@ spec:
                         wins, so suspend: false there turns one schedule back on. A
                         run-now-only built-in is not affected.
                       type: boolean
+                    unattendedWrites:
+                      description: |-
+                        UnattendedWrites opts a built-in AgentSchedule into write families for
+                        its unattended runs, keyed on the schedule's rendered name. It is
+                        independent of overrides and destinations: an entry neither suspends
+                        nor resumes a schedule, and a name may be in each list. An entry gives
+                        no permit in this release: the operator cuts each entry to the
+                        families its built-in takes, and no built-in takes one yet, so it
+                        copies nothing to a schedule's spec.writes. An entry that names no
+                        built-in, a job id in the Platform Agent's cron roster or a canary, or
+                        a family its built-in does not take, is reported on the
+                        PlatformAgent's BuiltinSchedules condition. The operator uses an entry
+                        only when it saw the entry arrive while the admission policy that holds
+                        setBy (kube-agents-unattended-writes) and its binding were in the
+                        cluster with the spec that the operator ships. It keeps a record of
+                        each entry in status.unattendedWrites. An entry whose mark there is
+                        unchecked is named on the BuiltinSchedules condition, and stays unused
+                        until it is removed and set again.
+                      items:
+                        description: |-
+                          AgentScheduleUnattendedWrite opts one built-in AgentSchedule into write
+                          families for its unattended runs.
+                        properties:
+                          families:
+                            description: |-
+                              Families are the write families the schedule's unattended runs ask
+                              for. Empty opts into nothing.
+                            items:
+                              description: |-
+                                AgentScheduleWriteFamily is a family of writes an unattended run may ask
+                                for.
+                              enum:
+                                - proposal
+                              type: string
+                            maxItems: 4
+                            type: array
+                            x-kubernetes-list-type: set
+                          name:
+                            description:
+                              Name is the built-in AgentSchedule's rendered
+                              name.
+                            maxLength: 63
+                            minLength: 1
+                            type: string
+                          setBy:
+                            description: |-
+                              SetBy is the account that sets this entry: the user name the API
+                              server authenticates for the write. The admission policy
+                              kube-agents-unattended-writes refuses a write that adds or changes an
+                              entry whose setBy is not the requester's user name, so write the
+                              account that applies the change (with Helm, the account that runs
+                              Helm). The account is checked only for a write that comes while that
+                              policy is in the cluster.
+                            maxLength: 512
+                            minLength: 1
+                            type: string
+                        required:
+                          - name
+                          - setBy
+                        type: object
+                      maxItems: 64
+                      type: array
+                      x-kubernetes-list-map-keys:
+                        - name
+                      x-kubernetes-list-type: map
                   type: object
                 scope:
                   description: |-
@@ -7383,7 +7466,11 @@ spec:
                             more than one resource, is refused.
                             A session's
                             or profile task's gcloud container clusters list and operations list
-                            leave it out as well (by name, so a same-named cluster elsewhere too).
+                            leave it out as well (by name, so a same-named cluster elsewhere too),
+                            its compute instances, disks, managed instance groups, snapshots and
+                            sole-tenant nodes listings leave out its nodes, matched by node name,
+                            and its asset search leaves it out. The other Compute reads stay
+                            unfiltered; the security page names them.
                             Every other caller's project-wide reads stay allowed (the project's
                             cluster list, for one), and these still cover it through them only:
                             the daily upgrade-readiness watch's version table (its in-cluster
@@ -7943,6 +8030,23 @@ spec:
                         ServiceAccountName is the Kubernetes Service Account
                         bound to the Deployment.
                       type: string
+                    tierIdentity:
+                      description: |-
+                        TierIdentity is the per-tier identity switch (#9489): with it Enabled,
+                        cluster commands run as each tier's own Kubernetes ServiceAccount on the
+                        target cluster, minted per command, instead of the broker's shared
+                        identity. Absent reads as Disabled.
+
+                        Enabled takes effect only once this release carries every piece it needs
+                        and the TierIdentityReady condition has been True once with it Enabled
+                        (the activation then holds across later generations);
+                        until then the condition says what is missing and nothing changes. Once
+                        active it stays on: a cluster or tier that stops passing has its commands
+                        refused, never sent on the shared identity.
+                      enum:
+                        - Disabled
+                        - Enabled
+                      type: string
                     workloadIdentityFederation:
                       description: |-
                         WorkloadIdentityFederation gives the credential proxy a GCP identity that
@@ -8260,11 +8364,10 @@ spec:
                       type: string
                     settleTime:
                       description: |-
-                        SettleTime is how long the one to three restore waited, from raising
-                        the last restored stream to three replicas, for every stream's replicas
-                        to be current and every restored durable consumer to answer from its
-                        leader, as a Go duration ("1.2s"). Set when a restore that succeeded
-                        reports it.
+                        SettleTime is the total post-raise wait across the one to three restore
+                        for each stream's replicas to be current at or above its snapshot's last
+                        sequence and its restored durable consumers to answer from their leaders,
+                        as a Go duration ("1.2s"). Set when a restore that succeeded reports it.
                       type: string
                     startedAt:
                       description: StartedAt is when the migration began.
@@ -8396,6 +8499,30 @@ spec:
                     Under a served CRD that drops this field no warm pod runs until the
                     CRD is updated.
                   type: integer
+                hermesCron:
+                  description: |-
+                    HermesCron is what the operator last observed of the agent image's
+                    Hermes cron (spec.schedules.hermesCron, #5625).
+                  properties:
+                    lastImage:
+                      description: |-
+                        LastImage is the platform agent image the operator last rendered for
+                        this agent while that image carried Hermes cron. The release that removes Hermes cron holds the agent on it
+                        while jobs still run there.
+                      type: string
+                    offSinceGeneration:
+                      description: |-
+                        OffSinceGeneration is the generation at which spec.schedules.hermesCron
+                        Disabled took effect, cleared when it is Enabled or removed.
+                      format: int64
+                      type: integer
+                    yielded:
+                      description:
+                        Yielded is how many Hermes cron jobs yield to a built-in
+                        AgentSchedule.
+                      format: int32
+                      type: integer
+                  type: object
                 inference:
                   description: |-
                     Inference reports the Platform Agent's default model, as the install's LiteLLM
@@ -8654,6 +8781,121 @@ spec:
                         exports nothing; Default still means the GKE managed collector, and is what an
                         install gets when discovery is switched off or could not complete.
                       type: string
+                  type: object
+                tierIdentity:
+                  description: |-
+                    TierIdentity is what the operator last observed of the per-tier
+                    identity switch (spec.security.tierIdentity). Absent while the switch is
+                    unset.
+                  properties:
+                    activatedGeneration:
+                      description: |-
+                        ActivatedGeneration is the generation at which the switch took effect:
+                        set the first time TierIdentityReady is True with tierIdentity Enabled,
+                        and cleared when it is Disabled or removed. While set, in a release that
+                        carries every piece tier identity needs, the components run with it on.
+                      format: int64
+                      type: integer
+                    brokerServiceAccountUniqueID:
+                      description: |-
+                        BrokerServiceAccountUniqueID is the numeric unique ID of the broker's
+                        Google service account, as the broker reports it. Target-cluster
+                        bindings name the account by this ID.
+                      type: string
+                    lastProbeTime:
+                      description: |-
+                        LastProbeTime is when the broker last ran its tier-identity probe, as
+                        it reports it.
+                      format: date-time
+                      type: string
+                  type: object
+                unattendedWrites:
+                  description: |-
+                    UnattendedWrites is the operator's record of
+                    spec.schedules.unattendedWrites: the version of the admission policy
+                    kube-agents-unattended-writes and of its binding that the operator
+                    read, and a mark for each entry of the list. The operator uses an entry
+                    only when its mark is checked. Only the operator writes this field.
+                  properties:
+                    binding:
+                      description: |-
+                        Binding is the version of the ValidatingAdmissionPolicyBinding
+                        kube-agents-unattended-writes, as policy is for the policy.
+                      properties:
+                        generation:
+                          description: Generation is the object's metadata.generation.
+                          format: int64
+                          type: integer
+                        uid:
+                          description: UID is the object's metadata.uid.
+                          maxLength: 128
+                          type: string
+                      required:
+                        - generation
+                        - uid
+                      type: object
+                    entries:
+                      description: |-
+                        Entries has one item for each entry of spec.schedules.unattendedWrites
+                        at that pass, also for an entry that the operator does not use. It
+                        holds at most the first 64 entries of the list.
+                      items:
+                        description: |-
+                          UnattendedWriteEntryStatus is the operator's record of one entry of
+                          spec.schedules.unattendedWrites.
+                        properties:
+                          digest:
+                            description: |-
+                              Digest is the SHA-256 of the whole entry, in hex, with its families as
+                              a set. An entry whose name, setBy or set of families changes has
+                              another digest, and is a new entry for the record.
+                            maxLength: 128
+                            minLength: 1
+                            type: string
+                          mark:
+                            description: |-
+                              Mark is checked for an entry that the operator saw arrive while the
+                              policy and its binding were in force, and unchecked for each other
+                              entry. The operator uses only a checked entry. To use an unchecked
+                              entry, remove it, wait until the BuiltinSchedules condition does not
+                              name it and settled is true, and set it again.
+                            enum:
+                              - checked
+                              - unchecked
+                            type: string
+                        required:
+                          - digest
+                          - mark
+                        type: object
+                      maxItems: 64
+                      type: array
+                      x-kubernetes-list-type: atomic
+                    policy:
+                      description: |-
+                        Policy is the version of the ValidatingAdmissionPolicy
+                        kube-agents-unattended-writes that the operator read at the pass that
+                        wrote this record. It is empty when the policy or its binding was not
+                        in force at that pass, and when the list had more entries than this
+                        record holds.
+                      properties:
+                        generation:
+                          description: Generation is the object's metadata.generation.
+                          format: int64
+                          type: integer
+                        uid:
+                          description: UID is the object's metadata.uid.
+                          maxLength: 128
+                          type: string
+                      required:
+                        - generation
+                        - uid
+                      type: object
+                    settled:
+                      description: |-
+                        Settled is true when the operator read the policy and its binding in
+                        the versions of this record for at least one minute. The operator gives
+                        the mark checked to a new entry only when the stored record is settled.
+                      type: boolean
                   type: object
                 universeDomainSource:
                   description: |-

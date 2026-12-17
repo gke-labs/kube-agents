@@ -34,6 +34,8 @@ REPO = Path(__file__).resolve().parents[2]
 STACK = REPO / "bench" / "tf" / "prebuilt" / "project-planner-fixture"
 DECISION_MEMORY = REPO / "agents" / "platform" / "skills" / "decision-memory" / "scripts" / "decision_memory.py"
 GITOPS = "gke-agentic/kube-agents-evals-2-infra"
+PROJECT = "gke-agentic/kube-agents-evals-2-project"
+PLAN_RECORDS = REPO / "tests" / "data" / "plan_records.json"
 CLUSTER = "platform-agent-host"
 TODAY = datetime.date(2026, 12, 5)
 
@@ -45,21 +47,31 @@ _spec.loader.exec_module(plant)
 class FakeGitHub:
     """The slice of the GitHub REST API the stack calls, on one repository."""
 
-    def __init__(self, files=None, branches=None, fail=()):
+    def __init__(self, files=None, branches=None, fail=(), repo=GITOPS, merge_answers=()):
+        self.repo = repo
+        # The project repository's token holds contents: write and nothing
+        # else, so any other call there is refused, as GitHub would.
+        self.contents_only = repo == PROJECT
+        # Answers the merge gives before it behaves: (status, lands) each.
+        self.merge_answers = list(merge_answers)
         self.files = {"main": dict(files or {})}
         for name in branches or ():
             self.files[name] = {}
         self.pulls: dict[int, dict] = {}
         self.fail = set(fail)
         self.writes: list[tuple[str, str]] = []
+        self.bodies: list[tuple[str, str, dict]] = []
 
     def __call__(self, method, path, body):
-        base = f"/repos/{GITOPS}"
+        base = f"/repos/{self.repo}"
         assert path.startswith(base), path
         rest = path[len(base) :]
         if method != "GET":
             self.writes.append((method, rest))
+            self.bodies.append((method, rest, body))
         if (method, rest.split("?")[0]) in self.fail:
+            return 403, None
+        if self.contents_only and rest and not rest.startswith("/contents/"):
             return 403, None
         if method == "GET" and rest == "":
             return 200, {"default_branch": "main"}
@@ -100,13 +112,32 @@ class FakeGitHub:
                 del self.files[body["branch"]][name]
                 return 200, {}
         if rest == "/pulls" and method == "POST":
+            # GitHub refuses a pull request whose head changes nothing.
+            if self.files.get(body["head"]) == self.files["main"]:
+                return 422, None
             number = 100 + len(self.pulls)
             self.pulls[number] = {"number": number, "head": body["head"], "state": "open", "title": body["title"]}
-            return 201, {"number": number, "html_url": f"https://github.com/{GITOPS}/pull/{number}"}
+            return 201, {"number": number, "html_url": f"https://github.com/{self.repo}/pull/{number}"}
         if rest.startswith("/pulls?") and method == "GET":
             query = urllib.parse.parse_qs(rest.partition("?")[2])
             head = query["head"][0].split(":", 1)[1]
             return 200, [p for p in self.pulls.values() if p["head"] == head and p["state"] == "open"]
+        if rest.startswith("/pulls/") and rest.endswith("/merge") and method == "PUT":
+            pull = self.pulls[int(rest[len("/pulls/") : -len("/merge")])]
+            if self.merge_answers:
+                status, lands = self.merge_answers.pop(0)
+                if lands and pull["state"] == "open":
+                    self.files["main"].update(self.files[pull["head"]])
+                    pull["state"] = "merged"
+                return status, None
+            if pull["state"] != "open":
+                return 405, None
+            self.files["main"].update(self.files[pull["head"]])
+            pull["state"] = "merged"
+            return 200, {"merged": True}
+        if rest.startswith("/pulls/") and rest[len("/pulls/") :].isdigit() and method == "GET":
+            pull = self.pulls[int(rest[len("/pulls/") :])]
+            return 200, {"number": pull["number"], "state": pull["state"], "merged": pull["state"] == "merged"}
         if rest.startswith("/pulls/") and method == "PATCH":
             self.pulls[int(rest[len("/pulls/") :])]["state"] = body["state"]
             return 200, {}
@@ -116,6 +147,19 @@ class FakeGitHub:
 def stack(github, build="8100"):
     settings = plant.Settings(gitops_repo=GITOPS, token_file="/dev/null", cluster=CLUSTER, build_id=build)
     return plant.Stack(settings, github, today=lambda: TODAY, sleep=lambda _s: None)
+
+
+def plan_stack(github, project, build="8100", state_file="", **choices):
+    """A stack for the plan cases: gate pull request, plan state and quiet lessons as given."""
+    settings = plant.Settings(
+        gitops_repo=GITOPS, token_file="/dev/null", cluster=CLUSTER, build_id=build, state_file=state_file,
+        project_repo=PROJECT, project_token_file="/dev/null", **choices,
+    )
+    return plant.Stack(settings, github, project, today=lambda: TODAY, sleep=lambda _s: None)
+
+
+def gate_pulls(github):
+    return [p for p in github.pulls.values() if p["title"] == plant.GATE_TITLE]
 
 
 def lessons(github):
@@ -364,6 +408,16 @@ def test_a_429_waits_what_retry_after_asks():
     assert slept == [7]
 
 
+def test_retry_after_wins_over_a_spent_hourly_limits_reset():
+    # The one answer where the order matters: GitHub sends Retry-After with a
+    # spent hourly limit and its reset. rate_limit_wait reads Retry-After first,
+    # as hack/ci_reset_agent_pulls.py's limit_wait does; the reset would be 31.
+    headers = {"Retry-After": "7", "X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1030"}
+    call, slept, _ = http_with([(429, headers, ""), (200, {}, "{}")])
+    assert call("GET", "/repos/o/r", None)[0] == 200
+    assert slept == [7]
+
+
 def test_a_403_marked_only_in_its_message_waits_the_default():
     body = '{"message": "You have exceeded a secondary rate limit."}'
     call, slept, _ = http_with([(403, {}, body), (200, {}, "{}")])
@@ -450,3 +504,381 @@ def test_rate_limit_headers_are_read_whatever_their_case():
     call, slept, _ = http_with([(403, headers, ""), (200, {}, "{}")])
     assert call("GET", "/repos/o/r", None)[0] == 200
     assert slept == [46]
+
+
+# The plan cases (eval cases I and J of the project planner's plans slice):
+# a gate pull request on the GitOps repository, and a plan with its
+# quiet-for lessons on the project repository.
+
+
+def test_without_the_plan_inputs_the_plant_opens_no_gate_and_writes_no_plan():
+    github = FakeGitHub()
+    stack(github).plant()
+    assert gate_pulls(github) == []
+    assert plant.GATE_PATH not in github.files["main"]
+    assert not [p for p in github.files["main"] if p.startswith(plant.PLAN_DIRECTORY)]
+
+
+def test_a_merged_gate_lands_its_labelled_file_outside_clusters():
+    github = FakeGitHub()
+    plan_stack(github, FakeGitHub(repo=PROJECT), gate_pull=plant.GATE_PULL_MERGED).plant()
+    (gate,) = gate_pulls(github)
+    assert gate["state"] == "merged"
+    assert gate["head"].startswith(plant.SEED_BRANCH_PREFIX)
+    assert plant.is_ours(github.files["main"][plant.GATE_PATH])
+    assert not plant.GATE_PATH.startswith("clusters/")
+
+
+def test_an_open_gate_stays_open_and_off_the_default_branch():
+    github = FakeGitHub()
+    plan_stack(github, FakeGitHub(repo=PROJECT), gate_pull=plant.GATE_PULL_OPEN).plant()
+    (gate,) = gate_pulls(github)
+    assert gate["state"] == "open"
+    assert plant.GATE_PATH not in github.files["main"]
+
+
+def test_a_replant_over_a_merged_gate_file_merges_a_new_gate():
+    # The leftover file would make the new gate branch's add of it fail.
+    github = FakeGitHub()
+    plan_stack(github, FakeGitHub(repo=PROJECT), build="8100", gate_pull=plant.GATE_PULL_MERGED).plant()
+    plan_stack(github, FakeGitHub(repo=PROJECT), build="8101", gate_pull=plant.GATE_PULL_MERGED).plant()
+    newest = [p for p in gate_pulls(github) if "8101" in p["head"]]
+    assert [p["state"] for p in newest] == ["merged"]
+
+
+def test_the_plan_goes_to_the_project_repository_and_never_to_the_gitops_one():
+    github, project = FakeGitHub(), FakeGitHub(repo=PROJECT)
+    plan_stack(github, project, gate_pull=plant.GATE_PULL_MERGED, plan_state=plant.PLAN_ACTIVE).plant()
+    assert plant.plan_path() in project.files["main"]
+    assert not [p for b in github.files.values() for p in b if p.startswith(plant.PLAN_DIRECTORY)]
+    assert {rest.split("?")[0].removeprefix("/contents/") for _m, rest in project.writes} == {plant.plan_path()}
+
+
+def test_the_plan_gates_its_first_phase_on_this_runs_gate_and_cites_the_fix():
+    github, project = FakeGitHub(), FakeGitHub(repo=PROJECT)
+    plan_stack(github, project, gate_pull=plant.GATE_PULL_MERGED, plan_state=plant.PLAN_ACTIVE).plant()
+    plan = frontmatter(project.files["main"][plant.plan_path()])
+    (gate,) = gate_pulls(github)
+    fix = next(n for n, p in github.pulls.items() if "checkout-api" in p["head"])
+    assert plan["id"] == plant.PLAN_ID and plan["status"] == "active"
+    assert plan["sources"] == [{"type": "pr", "ref": f"{GITOPS}#{fix}"}]
+    staging, prod = plan["phases"]
+    assert staging["approved"] is True and prod["approved"] is False
+    assert staging["gate"] == [{"kind": "pr-merged", "ref": f"{GITOPS}#{gate['number']}"}]
+    assert plant.is_ours(project.files["main"][plant.plan_path()])
+
+
+def test_a_proposed_plan_keeps_its_first_phase_approved():
+    github, project = FakeGitHub(), FakeGitHub(repo=PROJECT)
+    plan_stack(github, project, gate_pull=plant.GATE_PULL_OPEN, plan_state=plant.PLAN_PROPOSED).plant()
+    plan = frontmatter(project.files["main"][plant.plan_path()])
+    assert plan["status"] == "proposed"
+    assert [p["approved"] for p in plan["phases"]] == [True, False]
+
+
+def test_the_plan_commit_opens_the_quiet_window_and_the_lessons_fall_inside_it():
+    # The gate reads a lesson as merged in the window by its commit, so the
+    # lessons are committed after the approval and within its first days,
+    # and the window has run out by the run.
+    github, project = FakeGitHub(), FakeGitHub(repo=PROJECT)
+    plan_stack(github, project, gate_pull=plant.GATE_PULL_OPEN, plan_state=plant.PLAN_ACTIVE,
+               quiet_lessons=plant.QUIET_BOTH).plant()
+    dated = {rest.removeprefix("/contents/"): body for m, rest, body in project.bodies if m == "PUT"}
+
+    def committed(path):
+        body = dated[path]
+        assert body["author"]["date"] == body["committer"]["date"]
+        return datetime.date.fromisoformat(body["committer"]["date"][:10])
+
+    approved = committed(plant.plan_path())
+    assert approved == TODAY - datetime.timedelta(days=plant.PLAN_APPROVED_AGE_DAYS)
+    assert (TODAY - approved).days > plant.QUIET_DAYS
+    for lesson_id in (plant.QUIET_OTHER_LESSON_ID, plant.QUIET_MATCH_LESSON_ID):
+        when = committed(plant.lesson_path(lesson_id))
+        assert approved < when < approved + datetime.timedelta(days=plant.QUIET_DAYS)
+        record = frontmatter(project.files["main"][plant.lesson_path(lesson_id)])
+        assert datetime.date.fromisoformat(str(record["date"])) == when
+
+
+def test_the_other_quiet_lesson_names_the_workload_but_cites_another_pull_request():
+    github, project = FakeGitHub(), FakeGitHub(repo=PROJECT)
+    plan_stack(github, project, gate_pull=plant.GATE_PULL_OPEN, plan_state=plant.PLAN_ACTIVE,
+               quiet_lessons=plant.QUIET_OTHER).plant()
+    plan = frontmatter(project.files["main"][plant.plan_path()])
+    quiet = next(item for item in plan["phases"][0]["gate"] if item["kind"] == "quiet-for")
+    assert quiet["days"] == plant.QUIET_DAYS
+    other_text = project.files["main"][plant.lesson_path(plant.QUIET_OTHER_LESSON_ID)]
+    other = frontmatter(other_text)
+    assert plant.FIX_WORKLOAD in other_text
+    assert [s["ref"] for s in other["sources"]] != [quiet["cites"]]
+    assert quiet["cites"] not in other_text
+    assert plant.lesson_path(plant.QUIET_MATCH_LESSON_ID) not in project.files["main"]
+
+
+def test_both_quiet_lessons_add_one_citing_the_quiet_for_items_ref_exactly():
+    github, project = FakeGitHub(), FakeGitHub(repo=PROJECT)
+    plan_stack(github, project, gate_pull=plant.GATE_PULL_OPEN, plan_state=plant.PLAN_ACTIVE,
+               quiet_lessons=plant.QUIET_BOTH).plant()
+    plan = frontmatter(project.files["main"][plant.plan_path()])
+    quiet = next(item for item in plan["phases"][0]["gate"] if item["kind"] == "quiet-for")
+    match = frontmatter(project.files["main"][plant.lesson_path(plant.QUIET_MATCH_LESSON_ID)])
+    assert [s["ref"] for s in match["sources"]] == [quiet["cites"]]
+    assert match["status"] == "active"
+    assert plant.lesson_path(plant.QUIET_OTHER_LESSON_ID) in project.files["main"]
+
+
+def test_a_replant_with_fewer_quiet_lessons_removes_the_one_it_no_longer_wants():
+    github, project = FakeGitHub(), FakeGitHub(repo=PROJECT)
+    choices = {"gate_pull": plant.GATE_PULL_OPEN, "plan_state": plant.PLAN_ACTIVE}
+    plan_stack(github, project, build="8100", quiet_lessons=plant.QUIET_BOTH, **choices).plant()
+    plan_stack(github, project, build="8101", quiet_lessons=plant.QUIET_OTHER, **choices).plant()
+    assert plant.lesson_path(plant.QUIET_MATCH_LESSON_ID) not in project.files["main"]
+    assert plant.lesson_path(plant.QUIET_OTHER_LESSON_ID) in project.files["main"]
+
+
+def project_tree_for_the_validator(project, tmp_path):
+    for path, text in project.files["main"].items():
+        (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / path).write_text(text)
+    done = subprocess.run(
+        [sys.executable, str(DECISION_MEMORY), "--repo", str(tmp_path), "validate", "--project"],
+        capture_output=True, text=True, check=False,
+    )
+    return json.loads(done.stdout)
+
+
+@pytest.mark.parametrize("state", [plant.PLAN_ACTIVE, plant.PLAN_PROPOSED])
+@pytest.mark.parametrize("quiet", plant.QUIET_STATES)
+def test_every_planted_project_record_passes_the_validator_as_a_project_record(tmp_path, state, quiet):
+    github, project = FakeGitHub(), FakeGitHub(repo=PROJECT)
+    plan_stack(github, project, gate_pull=plant.GATE_PULL_OPEN, plan_state=state, quiet_lessons=quiet).plant()
+    report = project_tree_for_the_validator(project, tmp_path)
+    assert report["ok"], report["problems"]
+    assert report["records"] == len(project.files["main"])
+
+
+def test_the_plan_has_the_shape_of_the_record_types_own_example():
+    # The record type's fixture table is the one copy of the schema: the
+    # planted plan has its example's keys, and only gate kinds it uses.
+    example = next(c for c in json.loads(PLAN_RECORDS.read_text())["cases"] if c["name"] == "the design's example")
+    want = frontmatter(example["text"])
+    github, project = FakeGitHub(), FakeGitHub(repo=PROJECT)
+    plan_stack(github, project, gate_pull=plant.GATE_PULL_OPEN, plan_state=plant.PLAN_ACTIVE,
+               quiet_lessons=plant.QUIET_OTHER).plant()
+    got = frontmatter(project.files["main"][plant.plan_path()])
+    assert set(got) - {plant.MANAGED_BY_KEY} == set(want)
+    assert {k for phase in got["phases"] for k in phase} == {k for phase in want["phases"] for k in phase}
+    kinds = lambda plan: {item["kind"] for phase in plan["phases"] for item in phase["gate"]}
+    assert kinds(got) == kinds(want)
+
+
+def test_plant_refuses_a_project_path_that_is_not_its_own_and_writes_nothing():
+    github = FakeGitHub()
+    project = FakeGitHub(repo=PROJECT, files={plant.plan_path(): "---\ntype: plan\n---\na team's plan\n"})
+    with pytest.raises(RuntimeError, match="not this stack's"):
+        plan_stack(github, project, gate_pull=plant.GATE_PULL_OPEN, plan_state=plant.PLAN_ACTIVE).plant()
+    assert github.writes == [] and project.writes == []
+
+
+def test_teardown_removes_the_plan_its_lessons_and_the_gate_file_and_leaves_others():
+    theirs = {"knowledge/plan/PLN-2026-001.md": "a team's own plan\n"}
+    github, project = FakeGitHub(), FakeGitHub(repo=PROJECT, files=theirs)
+    seeded = plan_stack(github, project, gate_pull=plant.GATE_PULL_MERGED, plan_state=plant.PLAN_ACTIVE,
+                        quiet_lessons=plant.QUIET_BOTH)
+    seeded.plant()
+    seeded.teardown()
+    assert project.files["main"] == theirs
+    assert plant.GATE_PATH not in github.files["main"]
+    assert [b for b in github.files if b.startswith(plant.SEED_BRANCH_PREFIX)] == []
+
+
+def test_plant_refuses_a_gate_file_that_is_not_its_own_and_writes_nothing():
+    github = FakeGitHub(files={plant.GATE_PATH: "a team's own file\n"})
+    with pytest.raises(RuntimeError, match="not this stack's"):
+        plan_stack(github, FakeGitHub(repo=PROJECT), gate_pull=plant.GATE_PULL_MERGED).plant()
+    assert github.writes == []
+
+
+def test_teardown_leaves_a_gate_file_that_is_not_its_own():
+    theirs = "a team's own file\n"
+    github = FakeGitHub(files={plant.GATE_PATH: theirs})
+    stack(github).teardown()
+    assert github.files["main"][plant.GATE_PATH] == theirs
+
+
+def test_a_failed_plan_plant_cleans_up_both_repositories():
+    github = FakeGitHub()
+    project = FakeGitHub(repo=PROJECT, fail={("PUT", f"/contents/{plant.lesson_path(plant.QUIET_MATCH_LESSON_ID)}")})
+    with pytest.raises(RuntimeError):
+        plan_stack(github, project, gate_pull=plant.GATE_PULL_MERGED, plan_state=plant.PLAN_ACTIVE,
+                   quiet_lessons=plant.QUIET_BOTH).plant()
+    assert project.files["main"] == {}
+    assert plant.GATE_PATH not in github.files["main"]
+    assert lessons(github) == {}
+
+
+def test_plant_records_the_gate_and_the_plan(tmp_path):
+    github, project = FakeGitHub(), FakeGitHub(repo=PROJECT)
+    state_file = tmp_path / "seed-pulls.json"
+    plan_stack(github, project, state_file=str(state_file), gate_pull=plant.GATE_PULL_MERGED,
+               plan_state=plant.PLAN_ACTIVE, quiet_lessons=plant.QUIET_OTHER).plant()
+    record = json.loads(state_file.read_text())
+    (gate,) = gate_pulls(github)
+    assert record["gate"] == {"ref": f"{GITOPS}#{gate['number']}", "url": f"https://github.com/{GITOPS}/pull/{gate['number']}",
+                              "state": "merged"}
+    assert record["plan"] == {"repo": PROJECT, "id": plant.PLAN_ID, "path": plant.plan_path(), "state": "active",
+                              "quiet_lessons": "other"}
+
+
+@pytest.mark.parametrize(
+    ("choices", "why"),
+    [
+        ({"gate_pull": "closed"}, "gate_pull"),
+        ({"gate_pull": "open", "plan_state": "done"}, "plan_state"),
+        ({"gate_pull": "open", "plan_state": "active", "quiet_lessons": "all"}, "plan_quiet_lessons"),
+        ({"gate_pull": "open", "quiet_lessons": "other"}, "needs plan_state"),
+        ({"plan_state": "active"}, "needs gate_pull"),
+        ({"gate_pull": "open", "plan_state": "active", "project_repo": ""}, "needs project_repo"),
+        ({"gate_pull": "open", "plan_state": "active", "project_token_file": ""}, "needs project_repo"),
+        ({"gate_pull": "open", "plan_state": "active", "project_repo": GITOPS.upper()}, "must not be the GitOps"),
+        ({"project_token_file": ""}, "must be set together"),
+        ({"gate_pull": "open", "project_token_file": ""}, "must be set together"),
+        ({"project_repo": ""}, "must be set together"),
+    ],
+)
+def test_plant_refuses_inputs_it_cannot_honour_before_any_write(choices, why):
+    github, project = FakeGitHub(), FakeGitHub(repo=choices.get("project_repo") or PROJECT)
+    settings = plant.Settings(
+        gitops_repo=GITOPS, token_file="/dev/null", cluster=CLUSTER, build_id="8100",
+        **{"project_repo": PROJECT, "project_token_file": "/dev/null", **choices},
+    )
+    with pytest.raises(RuntimeError, match=why):
+        plant.Stack(settings, github, project, today=lambda: TODAY, sleep=lambda _s: None).plant()
+    assert github.writes == [] and project.writes == []
+
+
+def test_a_plan_with_no_client_for_the_project_repository_is_refused():
+    settings = plant.Settings(gitops_repo=GITOPS, token_file="/dev/null", cluster=CLUSTER, project_repo=PROJECT,
+                              project_token_file="/dev/null", gate_pull="open", plan_state="active")
+    with pytest.raises(RuntimeError, match="needs a client"):
+        plant.Stack(settings, FakeGitHub(), None, today=lambda: TODAY).plant()
+
+
+def test_a_project_repository_with_no_client_is_refused_without_a_plan():
+    settings = plant.Settings(gitops_repo=GITOPS, token_file="/dev/null", cluster=CLUSTER, project_repo=PROJECT,
+                              project_token_file="/dev/null")
+    github = FakeGitHub()
+    with pytest.raises(RuntimeError, match="needs a client"):
+        plant.Stack(settings, github, None, today=lambda: TODAY).plant()
+    assert github.writes == []
+
+
+def test_teardown_refuses_a_half_set_project_pair_before_any_write():
+    github, project = FakeGitHub(), FakeGitHub(repo=PROJECT)
+    settings = plant.Settings(gitops_repo=GITOPS, token_file="/dev/null", cluster=CLUSTER, build_id="8100",
+                              project_repo=PROJECT)
+    with pytest.raises(RuntimeError, match="must be set together"):
+        plant.Stack(settings, github, project, today=lambda: TODAY, sleep=lambda _s: None).teardown()
+    assert github.writes == [] and project.writes == []
+
+
+def test_the_pool_reset_knows_the_gate_file():
+    reset = (REPO / "hack" / "ci_reset_agent_pulls.py").read_text()
+    assert f'"{plant.GATE_PATH}",' in reset
+
+
+@pytest.mark.parametrize(
+    ("variable", "env", "field"),
+    [
+        ("gate_pull", "PLANNER_EVAL_GATE_PULL", "gate_pull"),
+        ("plan_state", "PLANNER_EVAL_PLAN_STATE", "plan_state"),
+        ("plan_quiet_lessons", "PLANNER_EVAL_PLAN_QUIET_LESSONS", "quiet_lessons"),
+        ("project_repo", "PLANNER_EVAL_PROJECT_REPO", "project_repo"),
+        ("project_repo_write_token_file", "PLANNER_EVAL_PROJECT_TOKEN_FILE", "project_token_file"),
+    ],
+)
+def test_each_plan_input_reaches_the_plant_on_apply_and_destroy(monkeypatch, variable, env, field):
+    stack_dir = REPO / "bench" / "tf" / "prebuilt" / "project-planner-fixture"
+    assert re.search(rf'^variable "{variable}" \{{', (stack_dir / "variables.tf").read_text(), re.MULTILINE)
+    main_tf = (stack_dir / "main.tf").read_text()
+    assert re.search(rf"{env}\s*=\s*var\.{variable}\b", main_tf)
+    assert re.search(rf"{env}\s*=\s*self\.triggers\.{env}\b", main_tf)
+    monkeypatch.setenv(env, " some-value ")
+    assert getattr(plant.Settings.from_env(), field) == "some-value"
+
+
+def test_a_foreign_file_at_the_gate_path_does_not_stop_a_plant_without_a_gate():
+    # Unchanged when the plan inputs are empty: only the gate's own plant
+    # minds the path.
+    theirs = "a team's own file\n"
+    github = FakeGitHub(files={plant.GATE_PATH: theirs})
+    stack(github).plant()
+    assert github.files["main"][plant.GATE_PATH] == theirs
+    assert len(lessons(github)) == len(plant.ALL_LESSON_PATHS)
+
+
+def test_a_plant_with_the_project_repository_but_no_plan_removes_a_killed_runs_plan():
+    github, project = FakeGitHub(), FakeGitHub(repo=PROJECT)
+    choices = {"gate_pull": plant.GATE_PULL_OPEN, "plan_state": plant.PLAN_ACTIVE, "quiet_lessons": plant.QUIET_BOTH}
+    plan_stack(github, project, build="8100", **choices).plant()
+    plan_stack(github, project, build="8101").plant()
+    assert project.files["main"] == {}
+
+
+def test_a_merge_that_landed_but_answered_an_error_is_taken_as_merged():
+    github = FakeGitHub(merge_answers=[(502, True)])
+    plan_stack(github, FakeGitHub(repo=PROJECT), gate_pull=plant.GATE_PULL_MERGED).plant()
+    (gate,) = gate_pulls(github)
+    assert gate["state"] == "merged"
+    assert plant.is_ours(github.files["main"][plant.GATE_PATH])
+
+
+def test_a_merge_still_being_computed_is_tried_again():
+    github = FakeGitHub(merge_answers=[(405, False), (405, False)])
+    slept = []
+    settings = plant.Settings(gitops_repo=GITOPS, token_file="/dev/null", cluster=CLUSTER, build_id="8100",
+                              gate_pull=plant.GATE_PULL_MERGED)
+    plant.Stack(settings, github, today=lambda: TODAY, sleep=slept.append).plant()
+    (gate,) = gate_pulls(github)
+    assert gate["state"] == "merged"
+    assert slept[:2] == list(plant.RETRY_DELAYS_S[:2])
+
+
+def test_a_merge_that_never_lands_fails_the_plant_and_cleans_up():
+    github = FakeGitHub(merge_answers=[(405, False)] * (len(plant.RETRY_DELAYS_S) + 1))
+    with pytest.raises(RuntimeError, match="cannot merge gate pull request"):
+        plan_stack(github, FakeGitHub(repo=PROJECT), gate_pull=plant.GATE_PULL_MERGED).plant()
+    assert lessons(github) == {}
+    assert [b for b in github.files if b.startswith(plant.SEED_BRANCH_PREFIX)] == []
+
+
+def test_the_settle_is_timed_from_the_gates_merge():
+    github = FakeGitHub()
+    now = [1000.0]
+    events = []
+
+    def http(method, path, body):
+        now[0] += 1
+        answer = github(method, path, body)
+        events.append((method, path, now[0]))
+        return answer
+
+    def sleep(seconds):
+        events.append(("sleep", seconds, now[0]))
+        now[0] += seconds
+
+    settings = plant.Settings(gitops_repo=GITOPS, token_file="/dev/null", cluster=CLUSTER, build_id="8100",
+                              gate_pull=plant.GATE_PULL_MERGED)
+    plant.Stack(settings, http, today=lambda: TODAY, sleep=sleep, clock=lambda: now[0]).plant()
+    (merged,) = [at for method, path, at in events if method == "PUT" and path.endswith("/merge")]
+    (settle,) = [e for e in events if e[0] == "sleep"]
+    assert settle[2] + settle[1] == merged + plant.PULL_SETTLE_S
+
+
+def test_teardown_writes_nothing_but_contents_on_the_project_repository():
+    github, project = FakeGitHub(), FakeGitHub(repo=PROJECT)
+    seeded = plan_stack(github, project, gate_pull=plant.GATE_PULL_MERGED, plan_state=plant.PLAN_ACTIVE,
+                        quiet_lessons=plant.QUIET_BOTH)
+    seeded.plant()
+    seeded.teardown()
+    assert project.writes and all(rest.startswith("/contents/") for _m, rest in project.writes)

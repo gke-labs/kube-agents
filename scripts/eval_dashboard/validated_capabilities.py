@@ -2,7 +2,7 @@
 
 collect.py calls collect_field on every tick (--validated-capabilities) and writes what it returns to
 data.json's validated_capabilities field; render.py draws the Validated page from it. The release is the
-newest GA release the validated-capabilities lane has graded, read with validated_capabilities_list's
+newest release the validated-capabilities lane has graded (a release candidate orders before its GA), read with validated_capabilities_list's
 fetch and bar. A tick reads the lane in full when a lane job's newest build changed since the last read
 (a failed listing records none, so the next good one re-reads), when the bar changed, or an hour after a
 failed read; otherwise it carries the field forward after one listing per job.
@@ -57,13 +57,6 @@ TALLY_UNSCORED = "unscored"
 UNSCORED_KINDS = (vcl.KIND_INFRA, vcl.KIND_NO_VALID_RUN, vcl.KIND_NOT_APPLICABLE)
 
 
-def _ga_version(release: str) -> tuple[int, ...]:
-    parts = release.split(".")
-    if not all(part.isdecimal() for part in parts):
-        raise vcl.FetchError(f"the lane names {release!r}, which is not a GA release")
-    return tuple(int(part) for part in parts)
-
-
 def newest_build_ids(jobs=None, logs_root: str | None = None, runner=subprocess.run) -> dict[str, str | None]:
     jobs = vcl.LANE_JOBS if jobs is None else jobs
     logs_root = vcl.LOGS_ROOT if logs_root is None else logs_root
@@ -105,7 +98,7 @@ def _newest_of(named: dict[str, tuple[str, str] | None]) -> tuple[str, str]:
             commits_by_release.setdefault(found[0], set()).add(found[1])
     if not commits_by_release:
         raise vcl.FetchError(f"no build among the newest {vcl.MAX_BUILDS_WALKED} of each lane job names a release")
-    release = max(commits_by_release, key=_ga_version)
+    release = max(commits_by_release, key=vcl.release_order)
     commits = commits_by_release[release]
     if len(commits) > 1:
         raise vcl.FetchError(f"the lane jobs name release {release} with more than one commit: {sorted(commits)}")
@@ -216,12 +209,12 @@ def read_field(newest: dict, now: datetime.datetime, repo_root: pathlib.Path, ru
         vcl.fetch(lane_dir, release, not_before, runner=runner)
         builds = vcl.read_lane(lane_dir)
     listed = vcl.validated_list(builds, release)
-    of_release = [b for b in builds if b.release == release]
+    of_release = vcl.builds_of(builds, release)
     cases = sorted({case for b in of_release for case in b.cases})
     return {
         FIELD_RELEASE: release,
         FIELD_COMMIT: listed[vcl.OUT_COMMIT],
-        FIELD_BUILDS: listed[vcl.OUT_BUILDS],
+        FIELD_BUILDS: [b.build for b in of_release],
         FIELD_NEWEST_BUILDS: newest,
         FIELD_PARTS: {job: found[0] if found else None for job, found in named.items()},
         FIELD_READ_AT: _iso_utc(now),

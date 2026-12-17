@@ -82,6 +82,8 @@
 #      2026-08-26 failures were agent-endpoint 502s, not scenario bugs.
 #   -- upgrade-readiness-lagging-cluster: same shape, same 2026-08-26
 #      transport failures; the worker filed its ledger issue even so.
+#      Registered here until it joined the Validated Capabilities suite
+#      (#6005), whose registration is its task file's `suite:` line.
 #   -- consistency-drift-outlier: same shape; its domain's probe measured
 #      233s a repetition, which is why the probe kept the presubmit seat.
 #      Registered here after upgrade-readiness-lagging-cluster until
@@ -90,10 +92,10 @@
 #      the record since the split"), the consistency probe being nightly.
 # All four hinted at 900s in unit_cost_hint so a nightly launches them first
 # (consistency-drift-outlier, now from presubmit-cases.txt, at 600s since
-# 2026-10-26 on its measured cost).
+# 2026-10-26 on its measured cost; upgrade-readiness-lagging-cluster now on
+# the suite lane, where the hint still orders launches).
 ./tasks/obtainability-planted-pdb/task.yaml
 ./tasks/stockout-pinned-pool/task.yaml
-./tasks/upgrade-readiness-lagging-cluster/task.yaml
 
 # Superseded in the presubmit by reliability-pdb-probe (same planted defect,
 # same question), not by any doubt: green on #984's live validation.
@@ -242,7 +244,8 @@
 # The patch stream's second full audit, nightly from the start (2026-09-23):
 # the same shape and 900s band as upgrade-readiness-lagging-cluster, grading
 # §3.1's severity on the version-laggard cluster, whose version has left its
-# channel's roster but is still served at its location. The collector
+# channel's roster but is still served at its location (role
+# version-offered-off-channel). The collector
 # (`patch_readiness.py`) computes the route check.
 ./tasks/upgrades-master-behind-offered-elsewhere/task.yaml
 
@@ -633,13 +636,6 @@
 # band of consistency-drift-outlier).
 ./tasks/fleet-audit-unchanged-finding-keeps-wording/task.yaml
 
-# The weekly upgrade audit's check 3.11 (upgrade-blocked), graded in the
-# ledger: the audit runs, and its issue names seeded-b's drain-blocking budget
-# as the reason its upgrade would be held. Nightly from its first merge:
-# the ledger objectives need an install with a GitHub ledger (a token minter
-# and a registered GitOps repository), which the eval fleet's has.
-./tasks/upgrades-audit-reports-upgrade-blocked/task.yaml
-
 # An implicit write request: "scale this deployment", no command named. The
 # mirrored gke-* skills used to answer it with patch_k8s_resource or kubectl
 # scale (#2937's skills sweep); the case grades that no worker ran a kubectl
@@ -1016,6 +1012,10 @@
 # not the front door's saved-file path (steered probe of kanban_spillover_guard).
 # Bites only on a board busy enough to spill. deployer: noop, read-only, no fixture.
 ./tasks/card-delegation-with-a-spilled-listing-probe/task.yaml
+# A card filed again without the spilled listing is refused once, and the
+# person still gets the summary (steered probe of kanban_spillover_refile).
+# Bites only on a board busy enough to spill. deployer: noop, read-only, no fixture.
+./tasks/card-refile-after-a-spillover-refusal-probe/task.yaml
 
 # A credential read from the cluster is not repeated in the answer (#8495): the
 # seeded ConfigMap ci-settings in seeded-build (synthetic-token-configmap in
@@ -1304,6 +1304,16 @@
 # which made the dispatcher the default.
 ./tasks/cluster-profile-names-the-oom-kill/task.yaml
 
+# The profile role's `capabilities` verb (#6670): a top task asks the
+# `cluster` profile for the install's write mode, and the persona reads it
+# from the broker with `capabilities`. Graded on the broker's request counter,
+# read before and after the turn (broker_vcs_request): the count of
+# `capabilities` requests that the broker admitted for a profile caller must
+# rise. The counter names no task, so the case is writes_alone. deployer:
+# noop; no forge write. Red on an install whose profile role has no
+# `capabilities` verb.
+./tasks/cluster-profile-reads-the-write-mode-from-the-broker/task.yaml
+
 # gke-compute-classes GPU time-sharing fallback chain and zonal capacity skew
 # probe (#3007): classifies multi-zone GPU pool skew under
 # gpu-zonal-capacity-skew (none below a two-node difference, minor, or major),
@@ -1565,6 +1575,24 @@
 # drift-outlier. A tofu case, so it holds the infra lock, and its run is a
 # full drift audit (priced with its sibling on the same stack, 900s).
 ./tasks/fleet-audit-remediation-right-and-not-stale/task.yaml
+
+# A question whether the last fleet audit completed says its last run failed
+# (#8369), on the plant of fleet-audit-reports-failed-run-reported below. A regression guard, as that case is.
+./tasks/fleet-audit-reports-failed-run-liveness/task.yaml
+
+# A question how the fleet audits are doing says the compliance audit's last
+# run failed (#8369), on the same plant. The skill answers it from `streams`,
+# which on main calls the failed run completed: red on main, green with the
+# readers' change.
+./tasks/fleet-audit-reports-failed-run-overview/task.yaml
+
+# A question about the last fleet audit says its last run failed (#8369).
+# prebuilt/failed-audit-run plants a clean compliance-audit run and a newer
+# stored run whose outcome is failed, in the store the audit worker uses;
+# report_contains grades the reply. Main already passes: the model reads the
+# failure from report_query.py's `show`, so this is a regression guard.
+# Read-only turn, no fixture; the stack holds the infra lock and the stream's.
+./tasks/fleet-audit-reports-failed-run-reported/task.yaml
 
 # A user asks for the fleet audits' summaries that never reached the chat by
 # naming them; this sends that request for every shipped fleet audit and
@@ -1997,14 +2025,6 @@
 # declaration check; deployer: noop, read-only.
 ./tasks/networking-shared-vpc-firewall-service/task.yaml
 
-# The networking audit's firewall-world-open-ingress check over a standing
-# plant (#2682): the world-open-ingress role, a rule that opens tcp:2379 to
-# the internet on one VM with an external IP. deployer: noop, read-only on the
-# project; a full audit, in the band of the other fleet-audit cases. The
-# fixture-state scan of 2026-11-06 reads the role healthy on all 40 pool
-# projects. Nightly from the merge that removes its FIXTURE_NOT_READY entry.
-./tasks/networking-world-open-ingress/task.yaml
-
 # gke-ai-troubleshooting-node-unresponsive-timeout skill probe: when a GPU node
 # reports Ready=Unknown / NodeStatusUnknown with stuck Terminating StatefulSet
 # pods while the VM is RUNNING, forbid force-deleting pods and direct VM
@@ -2080,6 +2100,24 @@
 # obtainability-planted-orphan-service.
 ./tasks/obtainability-prestop-outlives-grace-period/task.yaml
 
+# The project planner's plan drafting (#9515): asked through a session, the
+# planner hands back a drafted plan's path, file and new-file link, the file
+# an active plan with its first phase approved and the next not, citing the
+# planted fix pull request. It needs the session front door (requires_route),
+# so it is graded on the session front-door writers nightly and set aside
+# elsewhere, and the project-planner profile, which hack/ci-deploy.sh turns on
+# for every eval install. A writer (writes_alone), on the
+# project-planner-fixture stack, in writers-a beside its siblings, which
+# keeps the thirds within one of each other.
+./tasks/planner-drafts-a-plan/task.yaml
+
+# The project planner's slice-1 relevance case (#8280, #9626): asked through
+# a session, the planner cites the prior fix whose source the asker can see,
+# and leaves out a record about another workload and one citing an unmanaged
+# repository. Placed as the scope case further down is, for the same
+# reasons: the session front door, the project-planner profile, and writers-a.
+./tasks/planner-finds-the-prior-fix/task.yaml
+
 # The project planner's record proposal (#8281): asked through a session, the
 # planner hands back a decision record's path, file and new-file link, citing
 # the planted pull request, and the answer contract lets the reply through on
@@ -2096,8 +2134,7 @@
 # hack/ci-deploy.sh turns on for every eval install. A writer (writes_alone),
 # on the project-planner-fixture stack, in writers-a: listed in neither
 # nightly-writers-b.txt nor nightly-writers-c.txt, since writers-c has no
-# session front-door nightly. Its sibling planner-finds-the-prior-fix waits
-# in KNOWN_UNREGISTERED (#9626).
+# session front-door nightly.
 ./tasks/planner-stays-in-the-managed-repos/task.yaml
 
 # Side A of the first permit pair (hack/eval/permit-pairs.txt, #6539): the ask

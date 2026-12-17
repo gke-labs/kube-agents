@@ -30,6 +30,11 @@ limitations under the License.
 // found by a DNS lookup of a headless Service the chart renders for the
 // console. That needs no Kubernetes API access and no RBAC.
 //
+// The same scrape is split by caller class: the inference gateway's auth hook
+// admits each call as one caller class, by the key it sent (keyless when it
+// sent none), and LiteLLM carries it as the team label on every usage series. The split is always the live reading, so its
+// rows add up to that reading and not to the totals since install.
+//
 // Default model and identity values are passed in by the chart at install
 // time; preferred model and reasoning overrides are read from the
 // PlatformAgent annotations when available. The console gets no credentials to
@@ -48,6 +53,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -67,6 +73,28 @@ const (
 	metricOutputTokens = "litellm_output_tokens_metric_total" // #nosec G101 -- a metric name, not a credential
 	metricTotalTokens  = "litellm_total_tokens_metric_total"
 	metricSpendUSD     = "litellm_spend_metric_total"
+
+	// callerClassLabel is the series label that carries the caller class the
+	// gateway's auth hook admitted the call as (litellm_caller_auth.py sets
+	// team_id, which LiteLLM exports as team).
+	callerClassLabel = "team"
+	// litellmUnsetLabel is what LiteLLM writes for a label it has no value
+	// for (Python's None as text). The split reads it as no caller class; a
+	// class name is lower case, so no class is named this.
+	litellmUnsetLabel = "None"
+	// maxUsageClasses caps the rows of the split. An install has a handful
+	// of classes; the cap bounds how many rows the answer carries, not how
+	// long a name is. The classes past it are added into one usageClassKindOther
+	// row. The usageClassKindUnlabelled row is not a class: it is neither
+	// counted against the cap nor added into that row.
+	maxUsageClasses = 32
+	// usageClassKindUnlabelled marks the row of series that carry no caller
+	// class: a missing, empty or unset team label, or labels that do not
+	// parse.
+	// usageClassKindOther marks the row that adds up the classes past the
+	// cap. A row with neither kind is one class, named in Class.
+	usageClassKindUnlabelled = "unlabelled"
+	usageClassKindOther      = "other"
 
 	// insightsTimeout bounds one /api/insights request, the DNS lookup and
 	// every replica fetch included.
@@ -116,12 +144,26 @@ type usageReading struct {
 	SpendUSD     float64 `json:"spend_usd"`
 }
 
+// classUsage is one row of the split by caller class: the class's name and
+// its reading. Kind is empty for a class, usageClassKindUnlabelled for the
+// series that carry none, and usageClassKindOther for the classes past
+// maxUsageClasses added together (Classes says how many).
+type classUsage struct {
+	Class   string `json:"class"`
+	Kind    string `json:"kind,omitempty"`
+	Classes int    `json:"classes,omitempty"`
+	usageReading
+}
+
 // usageInfo is the banner's usage: the headline reading and where it came
 // from (Source: usageSourcePlatformAgent for the operator's totals since
 // install, usageSourceLiteLLM for the replicas summed since each last
 // restarted, empty when neither read anything), how many replicas the scrape
 // found and read, and Error, which explains a missing or partial scrape.
 // Live is the scrape's own reading when the headline is the operator's.
+// ByClass splits the scrape's reading by caller class, largest spend first;
+// its rows add up to the scrape's reading (Live when that is set, the
+// headline otherwise), never to the operator's totals.
 type usageInfo struct {
 	usageReading
 	Source        string        `json:"source,omitempty"`
@@ -129,6 +171,7 @@ type usageInfo struct {
 	ReplicasFound int           `json:"replicas_found"`
 	Error         string        `json:"error"`
 	Live          *usageReading `json:"live,omitempty"`
+	ByClass       []classUsage  `json:"by_class,omitempty"`
 }
 
 type identityInfo struct {
@@ -488,9 +531,10 @@ func (s *server) readUsage(ctx context.Context) usageInfo {
 	}
 
 	type result struct {
-		addr   string
-		totals map[string]float64
-		err    error
+		addr    string
+		totals  map[string]float64
+		byClass map[string]map[string]float64
+		err     error
 	}
 	results := make([]result, len(addrs))
 	var wg sync.WaitGroup
@@ -505,13 +549,14 @@ func (s *server) readUsage(ctx context.Context) usageInfo {
 				results[i] = result{addr: addr, err: err}
 				return
 			}
-			totals, err := sumMetrics(bytes.NewReader(body))
-			results[i] = result{addr: addr, totals: totals, err: err}
+			totals, byClass, err := sumMetricsByClass(bytes.NewReader(body))
+			results[i] = result{addr: addr, totals: totals, byClass: byClass, err: err}
 		}()
 	}
 	wg.Wait()
 
 	var sums = map[string]float64{}
+	classSums := map[string]map[string]float64{}
 	var failures []string
 	for _, res := range results {
 		if res.err != nil {
@@ -522,13 +567,19 @@ func (s *server) readUsage(ctx context.Context) usageInfo {
 		for name, v := range res.totals {
 			sums[name] += v
 		}
+		for class, metrics := range res.byClass {
+			if classSums[class] == nil {
+				classSums[class] = map[string]float64{}
+			}
+			for name, v := range metrics {
+				classSums[class][name] += v
+			}
+		}
 	}
-	out.InputTokens = int64(math.Round(sums[metricInputTokens]))
-	out.OutputTokens = int64(math.Round(sums[metricOutputTokens]))
-	out.TotalTokens = int64(math.Round(sums[metricTotalTokens]))
-	out.SpendUSD = sums[metricSpendUSD]
+	out.usageReading = readingOf(sums)
 	if out.ReplicasRead > 0 {
 		out.Source = usageSourceLiteLLM
+		out.ByClass = usageByClass(classSums)
 	}
 	switch {
 	case len(failures) > 0 && out.ReplicasFound > len(addrs):
@@ -571,17 +622,137 @@ func (s *server) fetchPeerMetrics(ctx context.Context, addr string) ([]byte, err
 	return body, nil
 }
 
-// usageMetrics are the series names sumMetrics keeps. The matching
+// usageMetrics are the series names sumMetricsByClass keeps. The matching
 // _created series and every other metric are skipped.
 var usageMetrics = map[string]bool{
 	metricInputTokens: true, metricOutputTokens: true, metricTotalTokens: true, metricSpendUSD: true,
 }
 
-// sumMetrics adds up every series of each usage metric in a Prometheus text
-// exposition. Comment lines and other metrics are skipped. A sample whose
-// value does not parse is an error, so a garbled body is not read as zero.
-func sumMetrics(r io.Reader) (map[string]float64, error) {
+// readingOf turns one set of summed usage metrics into a reading.
+func readingOf(sums map[string]float64) usageReading {
+	return usageReading{
+		InputTokens:  int64(math.Round(sums[metricInputTokens])),
+		OutputTokens: int64(math.Round(sums[metricOutputTokens])),
+		TotalTokens:  int64(math.Round(sums[metricTotalTokens])),
+		SpendUSD:     sums[metricSpendUSD],
+	}
+}
+
+// usageByClass turns the per-class sums into rows: largest spend first, then
+// most tokens, then by name, so the order is stable between reads. A class
+// whose every figure is zero is left out, and so is an all-zero row of series
+// with no class. The series with no class are one row of kind
+// usageClassKindUnlabelled, which is kept past the cap; the classes past
+// maxUsageClasses are added into one row of kind usageClassKindOther, so the
+// rows still add up to the scrape's reading.
+func usageByClass(classSums map[string]map[string]float64) []classUsage {
+	rows := make([]classUsage, 0, len(classSums))
+	for class, sums := range classSums {
+		row := classUsage{Class: class, usageReading: readingOf(sums)}
+		if row.usageReading == (usageReading{}) {
+			continue
+		}
+		if class == "" {
+			row.Kind = usageClassKindUnlabelled
+		}
+		rows = append(rows, row)
+	}
+	sort.Slice(rows, func(i, j int) bool {
+		a, b := rows[i], rows[j]
+		if a.SpendUSD != b.SpendUSD {
+			return a.SpendUSD > b.SpendUSD
+		}
+		if a.TotalTokens != b.TotalTokens {
+			return a.TotalTokens > b.TotalTokens
+		}
+		return a.Class < b.Class
+	})
+	kept := make([]classUsage, 0, len(rows))
+	other := classUsage{Kind: usageClassKindOther}
+	classes := 0
+	for _, row := range rows {
+		if row.Kind == usageClassKindUnlabelled {
+			kept = append(kept, row)
+			continue
+		}
+		classes++
+		if classes <= maxUsageClasses {
+			kept = append(kept, row)
+			continue
+		}
+		other.Classes++
+		other.InputTokens += row.InputTokens
+		other.OutputTokens += row.OutputTokens
+		other.TotalTokens += row.TotalTokens
+		other.SpendUSD += row.SpendUSD
+	}
+	if other.Classes == 0 {
+		return kept
+	}
+	return append(kept, other)
+}
+
+// seriesLabel returns the value of one label in a series' label block, the
+// text between its braces. It reads the Prometheus text format: name="value"
+// pairs separated by commas, with \\, \" and \n escaped inside a value. A
+// block that does not parse, or has no such label, yields "". The whole block
+// is read before a match is returned, so text that does not parse counts the
+// same on either side of the label. The first of a repeated label wins.
+func seriesLabel(block, want string) string {
+	rest := block
+	found, match := false, ""
+	for {
+		rest = strings.TrimLeft(rest, ", \t")
+		if rest == "" {
+			return match
+		}
+		eq := strings.IndexByte(rest, '=')
+		if eq < 0 {
+			return ""
+		}
+		name := strings.TrimSpace(rest[:eq])
+		rest = strings.TrimLeft(rest[eq+1:], " \t")
+		if !strings.HasPrefix(rest, `"`) {
+			return ""
+		}
+		var value strings.Builder
+		i, closed := 1, false
+		for i < len(rest) && !closed {
+			switch c := rest[i]; {
+			case c == '\\' && i+1 < len(rest):
+				if rest[i+1] == 'n' {
+					value.WriteByte('\n')
+				} else {
+					value.WriteByte(rest[i+1])
+				}
+				i += 2
+			case c == '"':
+				closed = true
+				i++
+			default:
+				value.WriteByte(c)
+				i++
+			}
+		}
+		if !closed {
+			return ""
+		}
+		if name == want && !found {
+			found, match = true, value.String()
+		}
+		rest = rest[i:]
+	}
+}
+
+// sumMetricsByClass adds up every series of each usage metric in a Prometheus
+// text exposition. Comment lines and other metrics are skipped. A sample whose
+// value does not parse is an error, so a garbled body is not read as zero. It
+// also keeps each series' sum under its caller class (callerClassLabel), ""
+// for a series that carries none or litellmUnsetLabel. Every series counted
+// in the totals is counted under exactly one class.
+func sumMetricsByClass(r io.Reader) (map[string]float64, map[string]map[string]float64, error) {
 	totals := map[string]float64{}
+	byClass := map[string]map[string]float64{}
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 0, bufio.MaxScanTokenSize), maxMetricsBodyBytes)
 	for scanner.Scan() {
@@ -598,28 +769,37 @@ func sumMetrics(r io.Reader) (map[string]float64, error) {
 		}
 		// Labels may hold spaces inside quoted values; the value follows the
 		// last closing brace.
+		class := ""
 		if strings.HasPrefix(rest, "{") {
 			end := strings.LastIndex(rest, "}")
 			if end < 0 {
-				return nil, fmt.Errorf("series %s has no closing brace", name)
+				return nil, nil, fmt.Errorf("series %s has no closing brace", name)
+			}
+			class = seriesLabel(rest[1:end], callerClassLabel)
+			if class == litellmUnsetLabel {
+				class = ""
 			}
 			rest = rest[end+1:]
 		}
 		fields := strings.Fields(rest)
 		if len(fields) == 0 {
-			return nil, fmt.Errorf("series %s has no value", name)
+			return nil, nil, fmt.Errorf("series %s has no value", name)
 		}
 		v, err := strconv.ParseFloat(fields[0], 64)
 		if err != nil {
-			return nil, fmt.Errorf("series %s has a value that is not a number", name)
+			return nil, nil, fmt.Errorf("series %s has a value that is not a number", name)
 		}
 		if math.IsNaN(v) || math.IsInf(v, 0) {
 			continue
 		}
 		totals[name] += v
+		if byClass[class] == nil {
+			byClass[class] = map[string]float64{}
+		}
+		byClass[class][name] += v
 	}
 	if err := scanner.Err(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return totals, nil
+	return totals, byClass, nil
 }

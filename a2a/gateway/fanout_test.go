@@ -380,10 +380,14 @@ func TestAFanOutChildsQuestionIsItsResult(t *testing.T) {
 		!strings.Contains(got, wakeBatchQuestionGuide) {
 		t.Fatalf("wake text = %s", got)
 	}
+	relayed := relayedCount(t, r, conv, f.kids[0].ID)
 	if err := asker.PublishStatus(ctx, lib.StateCanceled, true); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, "the asking child's terminal", loggedContaining(r, "task terminal", "taskId="+f.kids[0].ID))
+	waitFor(t, "the asking child's terminal", loggedContaining(r, "task terminal", " task="+f.kids[0].ID))
+	// The record the terminal's batch wrote, so the checks below run after
+	// anything the terminal could have written (#9988).
+	rec := waitForRelayed(t, r, conv, f.kids[0].ID, relayed, "the asking child's terminal on the record")
 	for _, p := range r.adapter.postTexts() {
 		if strings.Contains(p, "which namespace?") || strings.Contains(p, "canceled") {
 			t.Fatalf("the room was posted %q", p)
@@ -396,7 +400,6 @@ func TestAFanOutChildsQuestionIsItsResult(t *testing.T) {
 	if loggedContaining(r, reasonWakeNotStarted)() || loggedContaining(r, "no wake:")() {
 		t.Fatalf("the asking child's terminal tried to wake again:\n%s", r.logs.String())
 	}
-	rec, _ := r.g.reg.Get(ctx, conv)
 	for _, k := range childrenOf(rec, f.origin.TaskID) {
 		if k.ChainEnd != nil {
 			t.Fatalf("child %s carries a chain end %+v", k.ID, k.ChainEnd)
@@ -881,7 +884,7 @@ func TestAHealedConsoleFanOutSaysCardsPending(t *testing.T) {
 	exec, origin, _ := sessionTurn(t, r, spawn, conv, "how are the clusters?")
 	f := fanOutFrom(t, r, conv, exec, origin, platformTask("one"), platformTask("two"))
 	completeTask(t, exec, "delegated the checks")
-	waitFor(t, "parent terminal relayed", loggedContaining(r, "task terminal", "taskId="+origin.TaskID))
+	waitFor(t, "parent terminal relayed", loggedContaining(r, "task terminal", " task="+origin.TaskID))
 	e0, e1 := r.execFor(t, f.envs[0], targetPlatform), r.execFor(t, f.envs[1], targetPlatform)
 	r2, spawn2 := restartRig(t, r, func() {
 		if err := e0.PublishArtifact(context.Background(), lib.Artifact{Name: lib.ArtifactHandoff, Parts: []lib.Part{{Kind: "text", Text: lib.HandoffCards}}}); err != nil {
@@ -1167,17 +1170,9 @@ func TestASessionCommandSteerDuringAFanOutIsRefused(t *testing.T) {
 func TestABareSessionCommandDuringAFanOutIsTruthful(t *testing.T) {
 	t.Parallel()
 	r, spawn := startBatchRig(t, 2)
-	ctx := context.Background()
 	conv := "discord:g1/t-fanout-bare-session"
 	fanOut(t, r, spawn, conv, platformTask("one"), platformTask("two"))
-	rec, err := r.g.reg.Get(ctx, conv)
-	if err != nil {
-		t.Fatal(err)
-	}
-	rec.SessionRouted = false
-	if err := r.g.reg.Put(ctx, rec); err != nil {
-		t.Fatal(err)
-	}
+	putRecord(t, r, conv, func(rec *SessionRecord) { rec.SessionRouted = false })
 	sessionRigTurn(r, conv, "bare-1", "/session")
 	want := fmt.Sprintf(noticeSessionOnDuringFanOut, 2, "platform")
 	waitFor(t, "the fan-out reply", postedContaining(r, want))
@@ -1259,8 +1254,14 @@ func TestAFanOutsWakeClearsTheResultsFromTheRecord(t *testing.T) {
 	f := fanOut(t, r, spawn, conv, platformTask("one"), platformTask("two"))
 	completeTask(t, r.execFor(t, f.envs[0], targetPlatform), "one done")
 	childEndedLogged(t, r, f.kids[0].ID)
-	rec, _ := r.g.reg.Get(ctx, conv)
-	if ref, _ := rec.TaskRefFor(f.kids[0].ID); ref.BatchEnd == nil || ref.BatchEnd.Text != "one done" {
+	// The relay logs a child's end while it applies the batch and writes
+	// the record after the batch (#9971), so the record is read once the
+	// write has landed, not on the log line.
+	rec := waitForRecord(t, r, conv, "the first child's end on the record", func(rec *SessionRecord) bool {
+		ref, _ := rec.TaskRefFor(f.kids[0].ID)
+		return ref.BatchEnd != nil
+	})
+	if ref, _ := rec.TaskRefFor(f.kids[0].ID); ref.BatchEnd.Text != "one done" {
 		t.Fatalf("first child's end before the wake = %+v, want its result kept", ref.BatchEnd)
 	}
 	publishFinal(t, r, f.envs[1], targetPlatform, lib.StateFailed, "reason: quota - exceeded")

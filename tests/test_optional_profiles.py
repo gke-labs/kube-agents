@@ -462,9 +462,9 @@ class HelmClusterProfileTest(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
     def test_parameters_are_the_personas(self):
-        # The design has the worker refuse a task when the CR's parameters and
-        # the persona's differ, so the chart's fixed list has to be the
-        # persona's own, in its order: nothing says the comparison ignores it.
+        # Nothing compares the CR's parameters with the persona's at run time,
+        # so this holds the chart's fixed list to the persona's own, in its
+        # order.
         persona = yaml.safe_load(_CLUSTER_PERSONA.read_text(encoding="utf-8"))
         want = [(p["name"], bool(p.get("required", False))) for p in persona["parameters"]]
         self.assertTrue(want, "the cluster persona declares no parameters")
@@ -533,6 +533,14 @@ class AgentProfileFieldGuardTest(unittest.TestCase):
             r'\{\{- include "kube-agents.agentProfileFieldGuard" \(dict "value" "profiles.helpers.enabled" "field" "scriptsOnly"\) \}\}\n\s*scriptsOnly: true',
         )
 
+    def test_the_helpers_profile_guards_scripts(self):
+        # An older CRD would prune spec.scripts and the profile would run no
+        # scripts, so its built-in script rows would be refused; the render fails there instead.
+        self.assertRegex(
+            self.template,
+            r'\{\{- include "kube-agents.agentProfileFieldGuard" \(dict "value" "profiles.helpers.enabled" "field" "scripts"\) \}\}\n\s*scripts:\n',
+        )
+
     def test_the_guard_reads_the_installed_agentprofile_crd(self):
         self.assertIn('lookup "apiextensions.k8s.io/v1" "CustomResourceDefinition" "" "agentprofiles.kubeagents.x-k8s.io"', self.guard)
         self.assertIn("{{- if .storage -}}", self.guard)
@@ -586,9 +594,9 @@ class HelmFleetAuditProfileTest(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
     def test_its_parameters_are_the_personas(self):
-        # The design has the worker refuse a task whose CR parameters and
-        # persona parameters differ; no code does that yet, so this test holds
-        # the chart's list to the persona's own (dry_run alone) until it does.
+        # Nothing compares the CR's parameters with the persona's at run time,
+        # so this test holds the chart's list to the persona's own (dry_run
+        # alone).
         persona = yaml.safe_load(_FLEET_AUDIT_PERSONA.read_text(encoding="utf-8"))
         want = [(p["name"], bool(p.get("required", False))) for p in persona["parameters"]]
         self.assertEqual(want, [("dry_run", False)])
@@ -720,7 +728,7 @@ class HelmHelpersProfileTest(unittest.TestCase):
         self.assertEqual(found, [])
 
     @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
-    def test_enabled_renders_the_persona_mirrored_at_unattended_with_no_scripts(self):
+    def test_enabled_renders_the_persona_mirrored_at_unattended_with_its_scripts(self):
         proc = self._render(
             "--set", "profiles.helpers.enabled=true",
             "--set", "global.imageRegistry=us-docker.pkg.dev/my-proj/my-mirror",
@@ -731,9 +739,15 @@ class HelmHelpersProfileTest(unittest.TestCase):
         self.assertEqual(spec["harness"]["image"], "us-docker.pkg.dev/my-proj/my-mirror/a2a-worker:v2026.12.04")
         # Unattended alone: a read tier would make it a chat session's delegate target.
         self.assertEqual(spec["allowedTiers"], ["unattended"])
-        # It ships with an empty allowlist, so a script run has nothing to run;
-        # each helper adds its entry with the schedule that runs it.
-        self.assertNotIn("scripts", spec)
+        # Its allowlist is each ported helper's entry, which a built-in
+        # schedule runs, at the path a2a/Dockerfile.worker copies it to.
+        self.assertEqual(spec["scripts"], [
+            {"name": "feedback-prompt", "path": "/opt/kube-agents/scripts/helpers/feedback_prompt_row.py", "timeoutSeconds": 300},
+        ])
+        dockerfile = (_REPO_ROOT / "a2a" / "Dockerfile.worker").read_text(encoding="utf-8")
+        for script in spec["scripts"]:
+            self.assertIn(f"COPY --chmod=0755 agents/platform/scripts/{pathlib.PurePosixPath(script['path']).name} {pathlib.PurePosixPath(script['path']).parent}/", dockerfile)
+            self.assertLessEqual(script["timeoutSeconds"], spec["lifecycle"]["activeDeadlineSeconds"])
         # No target, and the persona's non-target parameters, all optional, in
         # its order: the gateway refuses a parameter the card doesn't declare.
         persona = yaml.safe_load(_HELPERS_PERSONA.read_text(encoding="utf-8"))
@@ -858,8 +872,8 @@ class HelmHelpersClusterProfileTest(unittest.TestCase):
         self.assertIs(spec["scriptsOnly"], True)
         # It ships with an empty allowlist.
         self.assertNotIn("scripts", spec)
-        # The cluster target, all required, in the persona's order: the worker
-        # refuses a profile whose parameters differ from its persona's.
+        # The cluster target, all required, in the persona's order: nothing at
+        # run time compares the profile's parameters with its persona's.
         persona = yaml.safe_load(_HELPERS_CLUSTER_PERSONA.read_text(encoding="utf-8"))
         self.assertEqual(spec["parameters"], [{"name": p["name"], "required": True} for p in persona["parameters"]])
         self.assertEqual([p["name"] for p in spec["parameters"]], ["project", "cluster", "location"])

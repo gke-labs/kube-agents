@@ -44,6 +44,9 @@ const (
 	// profileWorkerResetPathsEnv is lib.EnvProfileResetPaths: the
 	// directories the worker empties after every task.
 	profileWorkerResetPathsEnv = "A2A_PROFILE_RESET_PATHS"
+	// profileWorkerMCPServersOffEnv is lib.EnvProfileMCPServersOff: the
+	// broker MCP servers that are off for the profile, comma-separated.
+	profileWorkerMCPServersOffEnv = "A2A_PROFILE_MCP_SERVERS_OFF"
 	// profileWorkerDelegateToolEnv and profileWorkerDelegateToolOff are
 	// lib.EnvDelegateTool turned off, on the worker of a profile that
 	// doesn't delegate; profileWorkerDelegatesEnv is lib.EnvProfileDelegates,
@@ -520,7 +523,7 @@ var profileWorkerGitSCPRE = regexp.MustCompile(`^git@[^/:@\s]+:[^@\s]+$`)
 // tools mount as image volumes or are staged by init containers
 // (profilepod.RenderPersonaAndTools).
 func buildProfileWorkerPodSpec(agent *agentv1alpha1.PlatformAgent, profile *agentv1alpha1.AgentProfile, tier, serviceAccount string, mode profileWorkerMode, imageVolumes bool) corev1.PodSpec {
-	rendered := profilepod.RenderPersonaAndTools(profile, imageVolumes)
+	rendered := profilepod.RenderPersonaAndTools(profile, imageVolumes, stagerImageRef())
 	// The delegate tool is the profile's opt-in (spec.delegates): its worker
 	// renders the tool and its tasks wait on their children. The entry stays
 	// in the same place either way, so a profile that doesn't delegate keeps
@@ -689,6 +692,12 @@ func buildProfileWorkerPodSpec(agent *agentv1alpha1.PlatformAgent, profile *agen
 		env = append(env, corev1.EnvVar{Name: coreAgentPersonaRequiredEnv, Value: "true"})
 		initContainers = append(append([]corev1.Container(nil), initContainers...), coreAgentPersonaRenderContainer(agent, profile, rendered))
 	}
+	// The worker leaves a persona's server with one of these brokers out of
+	// its turns, so no bridge starts for a server that is off for the
+	// profile. No item of spec.integration.mcpServers names a profile, so
+	// each code entry is off for each profile, also an entry that an item
+	// turns on for the broker.
+	env = append(env, corev1.EnvVar{Name: profileWorkerMCPServersOffEnv, Value: strings.Join(agentv1alpha1.ExternalMCPServerNames(), ",")})
 	// Every writable mount is emptied by the worker after each task, so one
 	// task's files never reach the next on a warm pod. The list is derived
 	// from the mounts, so a writable mount added later is on it too.

@@ -22,6 +22,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
@@ -35,6 +36,10 @@ import (
 )
 
 const testKey = "test-api-key"
+
+// callerAuthHookPath is the inference gateway's auth hook, which names the
+// caller classes the page explains.
+const callerAuthHookPath = "../../../charts/kube-agents/files/litellm_caller_auth.py"
 
 // fakeHermes models the parts of the Hermes gateway API the console calls, in
 // the shapes hermes-agent v2026.9.14 (tags.env) returns them from
@@ -1957,6 +1962,94 @@ func TestPageTopbarActionsWrapInsteadOfClipping(t *testing.T) {
 	}
 }
 
+// The split by caller class always covers LiteLLM's counters since each
+// replica last restarted. Its caption has to say so, name the figure the rows
+// add up to when the banner counts since install, and keep the calls with no
+// class in a row of their own.
+func TestPageSpendByClassSaysWhatTheRowsCover(t *testing.T) {
+	script := pageJS(t, "formatCount", "formatUSD", "spendByClass") + `
+const rows = [
+  { class: "agent", total_tokens: 1500, spend_usd: 4 },
+  { class: "", kind: ` + strconv.Quote(usageClassKindUnlabelled) + `, total_tokens: 21, spend_usd: 0.004 },
+  { class: "", kind: ` + strconv.Quote(usageClassKindOther) + `, classes: 3, total_tokens: 3, spend_usd: 0 },
+];
+const keyless = [{ class: "keyless", total_tokens: 10, spend_usd: 1 }];
+const sinceInstall = spendByClass({ source: "platformagent", spend_usd: 40, live: { spend_usd: 4.004 }, replicas_read: 1, replicas_found: 2, by_class: rows });
+const live = spendByClass({ source: "litellm", spend_usd: 4, replicas_read: 2, replicas_found: 2, by_class: rows.slice(0, 1) });
+console.log(JSON.stringify([
+  sinceInstall.rows,
+  sinceInstall.caption,
+  live.caption,
+  spendByClass({ source: "platformagent", spend_usd: 40, replicas_read: 0, replicas_found: 0 }),
+  spendByClass({ source: "litellm", replicas_read: 1, replicas_found: 1 }),
+  spendByClass(undefined),
+  spendByClass({ replicas_read: 0, replicas_found: 0, error: ` + strconv.Quote(errUsageDisabled) + ` }),
+  spendByClass({ source: "litellm", replicas_read: 1, replicas_found: 2, error: "1 of 2 replicas did not answer" }),
+  spendByClass({ source: "litellm", replicas_read: 32, replicas_found: 40, by_class: rows.slice(0, 1) }).caption,
+  spendByClass({ source: "litellm", replicas_read: 1, replicas_found: 1, by_class: rows.slice(1, 2) }).caption,
+  spendByClass({ source: "litellm", replicas_read: 1, replicas_found: 1, by_class: keyless }).caption,
+  spendByClass({ source: "litellm", replicas_read: 0, replicas_found: 2 }).caption,
+  spendByClass({ source: "platformagent", spend_usd: 4.1, live: { spend_usd: 4.1 }, replicas_read: 1, replicas_found: 1, by_class: rows.slice(0, 1) }).caption,
+  spendByClass({ source: "platformagent", spend_usd: 0.004, live: { spend_usd: 0.002 }, replicas_read: 1, replicas_found: 1, by_class: rows.slice(0, 1) }).caption,
+]));`
+	classes := "Each named row is one of the inference gateway's caller classes."
+	keyless := "keyless holds the calls that sent no key or a placeholder: callers that are given no key today, and keyed callers until the gateway serves their key."
+	noClass := "No caller class holds the calls LiteLLM recorded without one."
+	want, err := json.Marshal([]any{
+		[]map[string]string{
+			{"label": "agent", "value": "$4.00 · 1.5k tokens"},
+			{"label": "No caller class", "value": "< $0.01 · 21 tokens"},
+			{"label": "Other classes (3)", "value": "$0.00 · 3 tokens"},
+		},
+		"Since LiteLLM last restarted, from 1 of 2 replicas. These rows add up to $4.00, not to the banner's $40.00, which counts since install. Replicas that were not read are not counted. " + classes + " " + noClass,
+		"Since LiteLLM last restarted, from 2 of 2 replicas. " + classes,
+		map[string]any{"rows": []string{}, "caption": "No LiteLLM replica answered, so there is no split to show."},
+		map[string]any{"rows": []string{}, "caption": "LiteLLM has counted no model calls since it last restarted."},
+		map[string]any{"rows": []string{}, "caption": "The console has no usage figures, so there is no split to show."},
+		map[string]any{"rows": []string{}, "caption": errUsageDisabled},
+		map[string]any{"rows": []string{}, "caption": "LiteLLM has counted no model calls since it last restarted. Replicas that were not read are not counted."},
+		"Since LiteLLM last restarted, from 32 of 40 replicas. Replicas that were not read are not counted. " + classes,
+		"Since LiteLLM last restarted, from 1 of 1 replicas. " + noClass,
+		"Since LiteLLM last restarted, from 1 of 1 replicas. " + classes + " " + keyless,
+		"No LiteLLM replica answered, so there is no split to show.",
+		"Since LiteLLM last restarted, from 1 of 1 replicas. " + classes,
+		"Since LiteLLM last restarted, from 1 of 1 replicas. " + classes,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got, wanted any
+	if err := json.Unmarshal([]byte(runPageJS(t, script)), &got); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(want, &wanted); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, wanted) {
+		t.Errorf("spendByClass gave\n%v\nwant\n%v", got, wanted)
+	}
+	page := pageSource(t)
+	// The page's keyless class is the auth hook's, or its sentence stops
+	// printing when the hook renames the class.
+	hook, err := os.ReadFile(callerAuthHookPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hookClass := regexp.MustCompile(`(?m)^KEYLESS_CLASS = "([^"]+)"$`).FindSubmatch(hook)
+	pageClass := regexp.MustCompile(`const KEYLESS_CLASS = "([^"]+)";`).FindStringSubmatch(page)
+	if hookClass == nil || pageClass == nil {
+		t.Fatalf("KEYLESS_CLASS not found: hook %v, page %v", hookClass != nil, pageClass != nil)
+	}
+	if string(hookClass[1]) != pageClass[1] {
+		t.Errorf("index.html names the keyless class %q; the auth hook names it %q", pageClass[1], hookClass[1])
+	}
+	for _, id := range []string{`id="about-spend-classes"`, `id="about-spend-caption"`, "renderSpendByClass();"} {
+		if !strings.Contains(page, id) {
+			t.Errorf("index.html has no %s", id)
+		}
+	}
+}
+
 func TestPageUsageEmailDoesNotAskForAMissingJob(t *testing.T) {
 	page := pageSource(t)
 	for _, text := range []string{"run the usage-report cron job", "reports/kube-agents-usage-"} {
@@ -2877,5 +2970,384 @@ console.log(JSON.stringify({
 	want := `{"hasEmptyHeadline":true,"hasWatcherDetail":true,"hasWatchingBadge":true,"hasWatchingLead":true,"hasStartingBadge":true,"hasStartingLead":true,"hasDegradedBadge":true,"hasDegradedLead":true,"hasUnreachableBadge":true,"hasUnreachableLead":true,"hasDisabledBadge":true,"hasDisabledLead":true,"hasLoadingBadge":true,"hasLoadingLead":true,"noFalseAuditPostHereClaim":true,"hasNextAudit":true,"hasStarterPrompt":true}`
 	if got := runPageJS(t, script); got != want {
 		t.Errorf("renderAlertsEmptyStateHtml output checks = %s, want %s", got, want)
+	}
+}
+
+func TestPageAgentDefinitionsMergesProfilesAndSeenSpecialists(t *testing.T) {
+	srv := newServer(config{ProjectID: "proj-b", Location: "us-central1", ClusterName: "prod-a"})
+	shortenedProdA := srv.shortenAssignee("cluster-prod-a", "")
+	shortenedProdC := srv.shortenAssignee("cluster-proj-b-prod-c-us-central1", "")
+	shortenedProdD := srv.shortenAssignee("cluster-proj-payments-prod-d-us-central1", "Investigate OOMKilled pods")
+	shortenedProdE := srv.shortenAssignee("cluster-proj-b-prod-e-europe-west1", "Check node readiness")
+	shortenedDup := srv.shortenAssignee("cluster-proj-a-dup-us-central1", "Triage ns/Pod/p on dup")
+
+	script := `const makeInput = id => {
+  const listeners = {};
+  return {
+    id, value: "", selectionStart: 0,
+    setSelectionRange(s) { this.selectionStart = s; },
+    focus() {},
+    addEventListener(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); },
+    fire(ev, e = {}) { (listeners[ev] || []).forEach(fn => fn(e)); },
+  };
+};
+const promptInput = makeInput("prompt-input");
+const centreAc = { hidden: true, innerHTML: "", addEventListener() {}, querySelector() { return null; } };
+const elems = {
+  "prompt-input": promptInput,
+  "centre-ac": centreAc,
+  "roster-default": { innerHTML: "" },
+  "roster-specialists": { innerHTML: "" },
+  "side-title": { innerText: "" },
+  "side-sub": { innerText: "" },
+};
+const $ = id => elems[id] || null;
+const inflight = {};
+const CHANNEL_NAMES = ["alerts", "scheduled"];
+const CHANNELS = { alerts: { title: "# alerts", sub: "incidents" }, scheduled: { title: "# scheduled", sub: "checks" } };
+const channelPosts = { alerts: [], scheduled: [] };
+const threads = [], artifactStore = {}, skillUsage = new Map(), PALETTE_STREAM_COMMANDS = new Set();
+let lastInsights = { cluster: { name: "prod-a" }, repositories: [] };
+let paneToken = 0;
+const pane = { mode: "closed", id: "" };
+const openSide = mode => { pane.mode = mode; };
+const renderFeed = () => {};
+const renderScopeSection = () => {};
+const formatStatusWithTimer = () => "Working";
+const activeId = "t1", view = "thread", sessionSkills = {};
+const findThread = () => ({ id: "t1" });
+const isLocalSlashCommand = () => false;
+const updateComposer = () => {};
+const syncComposerButton = () => {};
+const newChat = () => {}, selectChannel = () => {}, selectThread = () => {}, openPost = () => {};
+const openSkillModal = () => {}, openAbout = () => {}, openArtifactModal = () => {}, handleSlashCommand = () => {};
+const postSubject = () => "", relativeTime = () => "now";
+const SLASH_COMMANDS = [], SKILL_CATALOG = [], SKILL_CATEGORIES = {};
+let envPayload = { agent_profiles: [] };
+let fetchCalls = 0;
+const fetch = async url => {
+  if (url === "/api/environment") fetchCalls++;
+  return { ok: true, status: 200, statusText: "OK", text: async () => JSON.stringify(envPayload) };
+};
+` + pageJS(t,
+		"ENVIRONMENT_POLL_MS",
+		"seenSpecialists",
+		"lastEnvironment",
+		"escapeHtml",
+		"readBody",
+		"insideCodeFence",
+		"recordSpecialistFromCard",
+		"fetchEnvironment",
+		"getAgentDefinitions",
+		"renderRoster",
+		"openRoster",
+		"wireAutocomplete",
+		"buildPaletteItems",
+	) + `
+(async () => {
+  // 1. Null and empty agent_profiles fallback cleanly to the four built-in entries.
+  const emptyHandles = getAgentDefinitions().map(a => a.handle);
+  lastEnvironment = { agent_profiles: [] };
+  const zeroHandles = getAgentDefinitions().map(a => a.handle);
+
+  // 2. Deployed AgentProfiles merge without duplicating hardcoded handles, and
+  // seenSpecialists enriches task status (including cluster-* cards shortened
+  // by activity.go:shortenAssignee) while keeping AgentProfile descriptions.
+  envPayload = {
+    agent_profiles: [
+      { name: "auditor", description: "Pinned prod-c security auditor", cluster: "prod-c", ready: true },
+      { name: "auditor-install", description: "Pinned prod-a security auditor", cluster: "prod-a", ready: true },
+      { name: "platform", description: "duplicate hardcoded default", ready: true },
+      { name: "cluster-prod-a", description: "duplicate install cluster", ready: true },
+      { name: "event-watcher", description: "duplicate watcher", ready: true },
+      { name: "scheduler", description: "duplicate scheduler", ready: true },
+      { name: "cluster", description: "Generic cluster diagnostics", ready: true },
+      { name: "cluster-prod-b", description: "Pinned cluster diagnostics", cluster: "prod-b", ready: false },
+      { name: "cluster-proj-a-dup-us-central1", description: "Pinned dup specialist A", cluster: "dup", ready: true },
+      { name: "cluster-proj-b-dup-us-central1", description: "Pinned dup specialist B", cluster: "dup", ready: true },
+      { name: "cluster-proj-b-prod-c-us-central1", description: "Pinned prod-c specialist", cluster: "prod-c", ready: true },
+      { name: "cluster-proj-b-prod-e-europe-west1", description: "Pinned prod-e specialist", cluster: "prod-e", ready: true },
+      { name: "cluster-proj-payments-prod-d-us-central1", description: "Cross-project prod-d specialist", cluster: "prod-d", ready: true },
+      { name: "security-auditor", description: "Audits RBAC and NetworkPolicies", ready: true },
+      { name: "security-auditor", description: "duplicate profile entry", ready: true },
+      { name: "tse", description: "GKE Support diagnostics", ready: true },
+    ],
+  };
+  recordSpecialistFromCard({ assignee: ` + strconv.Quote(shortenedProdA) + `, task_id: "task-a", status: "completed" });
+  recordSpecialistFromCard({ assignee: ` + strconv.Quote(shortenedProdC) + `, task_id: "task-c", status: "in_progress" });
+  recordSpecialistFromCard({ assignee: ` + strconv.Quote(shortenedProdD) + `, task_id: "task-d", status: "in_progress" });
+  recordSpecialistFromCard({ assignee: ` + strconv.Quote(shortenedProdE) + `, task_id: "task-e", status: "completed" });
+  recordSpecialistFromCard({ assignee: ` + strconv.Quote(shortenedDup) + `, task_id: "task-dup", status: "in_progress" });
+  recordSpecialistFromCard({ assignee: "security-auditor", task_id: "task-7", status: "in_progress" });
+  recordSpecialistFromCard({ assignee: "db-triage", task_id: "task-9", status: "completed" });
+
+  // openRoster calls fetchEnvironment() and refreshes the open roster when it resolves.
+  openRoster();
+  await new Promise(resolve => setImmediate(resolve));
+
+  const defs = getAgentDefinitions();
+  const byHandle = Object.fromEntries(defs.map(a => [a.handle, a]));
+
+  wireAutocomplete(promptInput, "centre-ac", () => {});
+  promptInput.value = "@sec";
+  promptInput.selectionStart = 4;
+  promptInput.fire("input");
+  const acSecHtml = centreAc.innerHTML;
+
+  promptInput.value = "@prod-b";
+  promptInput.selectionStart = 7;
+  promptInput.fire("input");
+  const acPinnedHtml = centreAc.innerHTML;
+
+  promptInput.value = "@tse";
+  promptInput.selectionStart = 4;
+  promptInput.fire("input");
+  const acTseHtml = centreAc.innerHTML;
+
+  const paletteAgents = Object.fromEntries(
+    buildPaletteItems("").filter(it => it.group === "Agents").map(it => [it.label, it.sub]),
+  );
+  const paletteProdBQuery = buildPaletteItems("prod-b").map(it => it.label);
+  const initialRosterHtml = elems["roster-specialists"].innerHTML;
+
+  // 3. Degraded /api/environment refreshes (timeout or transient 429/5xx) preserve
+  // previously discovered AgentProfile entries while still recording unavailable,
+  // whereas a healthy empty refresh clears removed profiles.
+  envPayload = {
+    agent_profiles: [],
+    unavailable: { agent_profiles: "agentprofiles: context deadline exceeded" },
+  };
+  await fetchEnvironment();
+  envPayload = {
+    agent_profiles: [],
+    unavailable: { agent_profiles: "agentprofiles: HTTP 503" },
+  };
+  await fetchEnvironment();
+  const degradedHandles = getAgentDefinitions().map(a => a.handle);
+  const degradedUnavailable =
+    lastEnvironment && lastEnvironment.unavailable
+      ? lastEnvironment.unavailable.agent_profiles
+      : "";
+  const degradedRosterHasTse = elems["roster-specialists"].innerHTML.includes("@tse");
+  promptInput.value = "@tse";
+  promptInput.selectionStart = 4;
+  promptInput.fire("input");
+  const degradedAcHasTse = centreAc.innerHTML.includes("@tse");
+  const degradedPaletteHasTse = buildPaletteItems("tse").some(it => it.label.includes("@tse"));
+
+  envPayload = { agent_profiles: [] };
+  await fetchEnvironment();
+  const clearedProfileHandles = getAgentDefinitions().filter(a => a.fromProfile).map(a => a.handle);
+  const clearedRosterHasTse = elems["roster-specialists"].innerHTML.includes("@tse");
+
+  console.log(JSON.stringify({
+    pollMs: ENVIRONMENT_POLL_MS,
+    emptyHandles,
+    zeroHandles,
+    handles: defs.map(a => a.handle),
+    fetchCalls,
+    auditorBusy: byHandle["@auditor"].busy,
+    auditorSeen: byHandle["@auditor"].seenInKanban,
+    auditorStatus: byHandle["@auditor"].statusText,
+    auditorInstallBusy: byHandle["@auditor-install"].busy,
+    auditorInstallSeen: byHandle["@auditor-install"].seenInKanban,
+    secRole: byHandle["@security-auditor"].role,
+    secBusy: byHandle["@security-auditor"].busy,
+    secStatus: byHandle["@security-auditor"].statusText,
+    prodCRole: byHandle["@cluster-proj-b-prod-c-us-central1"].role,
+    prodCBusy: byHandle["@cluster-proj-b-prod-c-us-central1"].busy,
+    prodCStatus: byHandle["@cluster-proj-b-prod-c-us-central1"].statusText,
+    prodDRole: byHandle["@cluster-proj-payments-prod-d-us-central1"].role,
+    prodDBusy: byHandle["@cluster-proj-payments-prod-d-us-central1"].busy,
+    prodDStatus: byHandle["@cluster-proj-payments-prod-d-us-central1"].statusText,
+    prodEStatus: byHandle["@cluster-proj-b-prod-e-europe-west1"].statusText,
+    dupASeen: byHandle["@cluster-proj-a-dup-us-central1"].seenInKanban,
+    dupBSeen: byHandle["@cluster-proj-b-dup-us-central1"].seenInKanban,
+    pinnedName: byHandle["@cluster-prod-b"].name,
+    pinnedReady: byHandle["@cluster-prod-b"].ready,
+    pinnedStatus: byHandle["@cluster-prod-b"].statusText,
+    tseStatus: byHandle["@tse"].statusText,
+    dbRole: byHandle["@db-triage"].role,
+    rosterHasTsePublished: initialRosterHtml.includes("@tse") && initialRosterHtml.includes("Card published"),
+    rosterShowsWorkingForSec: initialRosterHtml.includes("Working") && initialRosterHtml.includes("badge-amber"),
+    rosterShowsPendingForUnpublished: initialRosterHtml.includes("Card pending") && initialRosterHtml.includes("badge-grey"),
+    acSecMatches: acSecHtml.includes("@security-auditor") && acSecHtml.includes("Audits RBAC and NetworkPolicies") && acSecHtml.includes("working"),
+    acPinnedMatches: acPinnedHtml.includes("@cluster-prod-b") && acPinnedHtml.includes("pending"),
+    acTsePublished: acTseHtml.includes("@tse") && acTseHtml.includes("published"),
+    paletteAgents,
+    paletteProdBQuery,
+    degradedHandles,
+    degradedUnavailable,
+    degradedRosterHasTse,
+    degradedAcHasTse,
+    degradedPaletteHasTse,
+    clearedProfileHandles,
+    clearedRosterHasTse,
+  }));
+})();`
+	var got struct {
+		PollMs                           int               `json:"pollMs"`
+		EmptyHandles                     []string          `json:"emptyHandles"`
+		ZeroHandles                      []string          `json:"zeroHandles"`
+		Handles                          []string          `json:"handles"`
+		FetchCalls                       int               `json:"fetchCalls"`
+		AuditorBusy                      bool              `json:"auditorBusy"`
+		AuditorSeen                      bool              `json:"auditorSeen"`
+		AuditorStatus                    string            `json:"auditorStatus"`
+		AuditorInstallBusy               bool              `json:"auditorInstallBusy"`
+		AuditorInstallSeen               bool              `json:"auditorInstallSeen"`
+		SecRole                          string            `json:"secRole"`
+		SecBusy                          bool              `json:"secBusy"`
+		SecStatus                        string            `json:"secStatus"`
+		ProdCRole                        string            `json:"prodCRole"`
+		ProdCBusy                        bool              `json:"prodCBusy"`
+		ProdCStatus                      string            `json:"prodCStatus"`
+		ProdDRole                        string            `json:"prodDRole"`
+		ProdDBusy                        bool              `json:"prodDBusy"`
+		ProdDStatus                      string            `json:"prodDStatus"`
+		ProdEStatus                      string            `json:"prodEStatus"`
+		DupASeen                         bool              `json:"dupASeen"`
+		DupBSeen                         bool              `json:"dupBSeen"`
+		PinnedName                       string            `json:"pinnedName"`
+		PinnedReady                      bool              `json:"pinnedReady"`
+		PinnedStatus                     string            `json:"pinnedStatus"`
+		TseStatus                        string            `json:"tseStatus"`
+		DbRole                           string            `json:"dbRole"`
+		RosterHasTsePublished            bool              `json:"rosterHasTsePublished"`
+		RosterShowsWorkingForSec         bool              `json:"rosterShowsWorkingForSec"`
+		RosterShowsPendingForUnpublished bool              `json:"rosterShowsPendingForUnpublished"`
+		AcSecMatches                     bool              `json:"acSecMatches"`
+		AcPinnedMatches                  bool              `json:"acPinnedMatches"`
+		AcTsePublished                   bool              `json:"acTsePublished"`
+		PaletteAgents                    map[string]string `json:"paletteAgents"`
+		PaletteProdBQuery                []string          `json:"paletteProdBQuery"`
+		DegradedHandles                  []string          `json:"degradedHandles"`
+		DegradedUnavailable              string            `json:"degradedUnavailable"`
+		DegradedRosterHasTse             bool              `json:"degradedRosterHasTse"`
+		DegradedAcHasTse                 bool              `json:"degradedAcHasTse"`
+		DegradedPaletteHasTse            bool              `json:"degradedPaletteHasTse"`
+		ClearedProfileHandles            []string          `json:"clearedProfileHandles"`
+		ClearedRosterHasTse              bool              `json:"clearedRosterHasTse"`
+	}
+	raw := runPageJS(t, script)
+	if err := json.Unmarshal([]byte(raw), &got); err != nil {
+		t.Fatalf("decode %q: %v", raw, err)
+	}
+	wantEmpty := []string{"@platform", "@cluster-prod-a", "@event-watcher", "@scheduler"}
+	if !slices.Equal(got.EmptyHandles, wantEmpty) || !slices.Equal(got.ZeroHandles, wantEmpty) {
+		t.Errorf("empty fallback handles = %v / %v, want %v", got.EmptyHandles, got.ZeroHandles, wantEmpty)
+	}
+	wantHandles := []string{
+		"@platform", "@cluster-prod-a", "@event-watcher", "@scheduler",
+		"@auditor", "@auditor-install", "@cluster", "@cluster-prod-b",
+		"@cluster-proj-a-dup-us-central1", "@cluster-proj-b-dup-us-central1",
+		"@cluster-proj-b-prod-c-us-central1", "@cluster-proj-b-prod-e-europe-west1",
+		"@cluster-proj-payments-prod-d-us-central1",
+		"@security-auditor", "@tse", "@db-triage",
+	}
+	if !slices.Equal(got.Handles, wantHandles) {
+		t.Errorf("merged handles = %v, want %v", got.Handles, wantHandles)
+	}
+	if got.PollMs != 60000 || got.FetchCalls != 4 {
+		t.Errorf("pollMs=%d fetchCalls=%d, want 60000 and 4", got.PollMs, got.FetchCalls)
+	}
+	if !slices.Equal(got.DegradedHandles, wantHandles) ||
+		got.DegradedUnavailable != "agentprofiles: HTTP 503" ||
+		!got.DegradedRosterHasTse ||
+		!got.DegradedAcHasTse ||
+		!got.DegradedPaletteHasTse {
+		t.Errorf("degraded poll wiped AgentProfiles: handles=%v unavailable=%q roster=%v ac=%v palette=%v",
+			got.DegradedHandles, got.DegradedUnavailable, got.DegradedRosterHasTse, got.DegradedAcHasTse, got.DegradedPaletteHasTse)
+	}
+	if len(got.ClearedProfileHandles) != 0 || got.ClearedRosterHasTse {
+		t.Errorf("healthy empty poll kept stale AgentProfiles: profiles=%v rosterHasTse=%v", got.ClearedProfileHandles, got.ClearedRosterHasTse)
+	}
+	if got.AuditorBusy || got.AuditorSeen || got.AuditorStatus != "AgentProfile · pinned to prod-c · card published · routed via Planning Agent" {
+		t.Errorf("non-cluster-* auditor misattributed from Cluster agent · prod-c: busy=%v seen=%v status=%q", got.AuditorBusy, got.AuditorSeen, got.AuditorStatus)
+	}
+	if got.AuditorInstallBusy || got.AuditorInstallSeen {
+		t.Errorf("non-cluster-* auditor-install misattributed from Cluster agent · prod-a: busy=%v seen=%v", got.AuditorInstallBusy, got.AuditorInstallSeen)
+	}
+	if got.SecRole != "Audits RBAC and NetworkPolicies" || !got.SecBusy || got.SecStatus != "Last task task-7 (in_progress)" {
+		t.Errorf("security-auditor merged = role=%q busy=%v status=%q", got.SecRole, got.SecBusy, got.SecStatus)
+	}
+	if got.ProdCRole != "Pinned prod-c specialist" || !got.ProdCBusy || got.ProdCStatus != "Last task task-c (in_progress)" {
+		t.Errorf("shortenAssignee cluster-* merged = role=%q busy=%v status=%q", got.ProdCRole, got.ProdCBusy, got.ProdCStatus)
+	}
+	if got.ProdDRole != "Cross-project prod-d specialist" || !got.ProdDBusy || got.ProdDStatus != "Last task task-d (in_progress)" {
+		t.Errorf("cross-project cluster-* merged = role=%q busy=%v status=%q", got.ProdDRole, got.ProdDBusy, got.ProdDStatus)
+	}
+	if got.ProdEStatus != "Last task task-e (completed)" {
+		t.Errorf("cross-region same-project cluster-* status = %q", got.ProdEStatus)
+	}
+	if got.DupASeen || got.DupBSeen {
+		t.Errorf("ambiguous duplicate-named cluster-* profiles falsely matched: dupA=%v dupB=%v", got.DupASeen, got.DupBSeen)
+	}
+	if got.PinnedName != "cluster-prod-b (prod-b)" || got.PinnedReady || got.PinnedStatus != "AgentProfile · pinned to prod-b · card pending · routed via Planning Agent" {
+		t.Errorf("pinned profile = name=%q ready=%v status=%q", got.PinnedName, got.PinnedReady, got.PinnedStatus)
+	}
+	if got.TseStatus != "AgentProfile · card published · routed via Planning Agent" {
+		t.Errorf("unworked published profile status = %q", got.TseStatus)
+	}
+	if got.DbRole != "Kanban specialist (1 report)" {
+		t.Errorf("db-triage role = %q", got.DbRole)
+	}
+	if !got.RosterHasTsePublished || !got.RosterShowsWorkingForSec || !got.RosterShowsPendingForUnpublished || !got.AcSecMatches || !got.AcPinnedMatches || !got.AcTsePublished {
+		t.Errorf("roster/autocomplete flags = %+v", got)
+	}
+	if got.PaletteAgents["@security-auditor — security-auditor"] != "Working" ||
+		got.PaletteAgents["@auditor — auditor (prod-c)"] != "Card published · Message agent" ||
+		got.PaletteAgents["@cluster-proj-payments-prod-d-us-central1 — cluster-proj-payments-prod-d-us-central1 (prod-d)"] != "Working" ||
+		got.PaletteAgents["@cluster-prod-b — cluster-prod-b (prod-b)"] != "Card pending · Message agent" ||
+		got.PaletteAgents["@tse — tse"] != "Card published · Message agent" ||
+		!slices.Equal(got.PaletteProdBQuery, []string{"@cluster-prod-b — cluster-prod-b (prod-b)"}) {
+		t.Errorf("palette agents = %v query=%v", got.PaletteAgents, got.PaletteProdBQuery)
+	}
+	if !strings.Contains(pageSource(t), "setInterval(fetchEnvironment, ENVIRONMENT_POLL_MS);") {
+		t.Errorf("index.html does not schedule periodic fetchEnvironment polling")
+	}
+}
+
+func TestPageFeedbackContextOmitsAgentProfiles(t *testing.T) {
+	script := `const CHANNEL_NAMES = ["alerts", "scheduled"];
+const channelPosts = { alerts: [], scheduled: [] };
+const sessionSkills = {}, bgWork = {};
+const view = "thread", activeId = "t1", pane = { mode: "closed", id: "" };
+const lastInsights = { model: { name: "gemini-4-argon", provider: "gemini" }, cluster: { name: "acme-secret-cluster", location: "us-central1" } };
+const lastRelease = null;
+const releaseText = () => "0.60.0";
+const fmtDate = s => s || "unknown";
+const browserFamily = () => "Chrome 130 on Linux";
+const $ = () => ({ innerText: "Connected" });
+const navigator = { userAgent: "" };
+` + pageJS(t,
+		"seenSpecialists",
+		"lastEnvironment",
+		"knownClusterAgents",
+		"feedbackContextMarkdown",
+	) + `
+lastEnvironment = {
+  versions: { kubernetes: "v1.33.4", platform: "linux/amd64", helm_revision: "2", hermes: "2026.9.14", image_tag: "0.60.0", chart_version: "0.60.0" },
+  install: { installed_at: "2026-10-06", last_rollout_at: "2026-10-07", phase: "Ready", generation: 2, helm_release: "acme-internal-rel", argocd_app: "acme-argo-app" },
+  counts: { nodes: 4, namespaces: 9, deployments: 12, statefulsets: 1, daemonsets: 5, cronjobs: 2, pods: 38 },
+  unavailable: { agent_profiles: "agentprofiles: HTTP 403" },
+  agent_profiles: [
+    { name: "acme-sec-auditor", description: "Audits acme-corp Vault policies", cluster: "acme-pci-cluster", ready: true },
+  ],
+};
+console.log(feedbackContextMarkdown());`
+	md := runPageJS(t, script)
+	for _, decoy := range []string{"acme-sec-auditor", "acme-corp", "Vault", "acme-pci-cluster", "acme-secret-cluster", "acme-internal-rel", "acme-argo-app"} {
+		if strings.Contains(md, decoy) {
+			t.Errorf("feedbackContextMarkdown leaked %q:\n%s", decoy, md)
+		}
+	}
+	for _, want := range []string{
+		"Nodes: 4 · Namespaces: 9",
+		"- Not readable by the console: agent_profiles",
+	} {
+		if !strings.Contains(md, want) {
+			t.Errorf("feedbackContextMarkdown missing %q:\n%s", want, md)
+		}
 	}
 }

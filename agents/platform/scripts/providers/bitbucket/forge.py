@@ -40,7 +40,20 @@ from typing import Any, Callable, Iterable, Mapping
 
 import repo_ref
 
-from ..base import BATCH_HEAD_REVISION, BATCH_PROPOSALS_OPEN, Forge, WorkspaceError, batch_answer, listing
+from ..base import (
+    BATCH_HEAD_REVISION,
+    BATCH_PROPOSALS_OPEN,
+    Forge,
+    WorkspaceError,
+    batch_answer,
+    listing,
+    MAX_STATUS_ROWS,
+    STATUS_FAILURE,
+    STATUS_PENDING,
+    STATUS_SUCCESS,
+    commit_status_answer,
+    commit_status_unread,
+)
 from ..credentials import Credential, NoCredential, StaticFileCredential
 from ..validate import (
     MAX_CONVERSATION_SIZE,
@@ -85,6 +98,17 @@ PAGE = 100
 
 #: The most rows asked for in one page of a pull request's activity.
 ACTIVITY_PAGE = 50
+
+#: How much of a status context Bitbucket takes as a build status's key.
+STATUS_KEY_LENGTH = 40
+
+#: Bitbucket's build states as the broker's: `STOPPED` is not green.
+STATUS_STATES = {
+    "SUCCESSFUL": STATUS_SUCCESS,
+    "INPROGRESS": STATUS_PENDING,
+    "FAILED": STATUS_FAILURE,
+    "STOPPED": STATUS_FAILURE,
+}
 
 #: The Bitbucket states each neutral count of `proposal_tally` asks for.
 TALLY_STATES = {
@@ -166,6 +190,10 @@ class BitbucketCloudForge(Forge):
     # account's, or the bot user of an access token. An unknown login is a
     # fault, so the ownership checks refuse rather than skip.
     identity_required = True
+    # Bitbucket Cloud reads this one file. The login here is an account id in
+    # braces, which the broker's CODEOWNERS rule refuses before it reads a file.
+    # https://support.atlassian.com/bitbucket-cloud/docs/set-up-and-use-code-owners/
+    codeowners_paths = (".bitbucket/CODEOWNERS",)
     default_hosts = (HOST,)
     unconfigured = (
         "no credential is configured for bitbucket.org: declare a bitbucket forge in "
@@ -641,6 +669,21 @@ class BitbucketCloudForge(Forge):
                 "description": description,
             }
         }
+
+    def commit_status_get(self, api: Callable, repo: str, payload: dict) -> dict[str, Any]:
+        """The build status under this context's key, of which a commit holds one."""
+        revision = validate_revision(payload.get("revision"), "revision")
+        context = validate_status_context(payload.get("context"))
+        rows, more = self._pages(
+            api, f"{self._repo(repo)}/commit/{revision}/statuses", {"pagelen": PAGE}, MAX_STATUS_ROWS
+        )
+        ours = [row for row in rows if row.get("key") == context[:STATUS_KEY_LENGTH]]
+        if not ours:
+            if more:
+                raise commit_status_unread(self.name, revision)
+            return {"status": None}
+        newest = max(ours, key=lambda row: str(row.get("updated_on") or ""))
+        return commit_status_answer(revision, context, newest.get("state"), STATUS_STATES, newest.get("description"))
 
     # -- the readings sweep's calls -------------------------------------------
 
