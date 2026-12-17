@@ -1776,7 +1776,7 @@ const $ = () => stream; const unreadSepRow = () => "SEP";
 const clearStream = () => {}; const threadTitle = s => s; const noteMessageActivity = () => {};
 const appendMessage = (role, text) => shown.push(text); const refreshSkillsBars = () => {};
 const advanceMark = () => {}; const saveThreads = () => {}; const threadsChanged = () => {};
-` + pageJS(t, "activateThread") + `
+` + pageJS(t, "consoleDoor", "gatewayDoor", "activateThread") + `
 const t = { id: "s", title: "x" };
 const transcript = { latest_id: 3, messages: [1, 2, 3].map(id => ({ id, role: "assistant", content: "m" + id })) };
 activateThread(t, transcript, 1);
@@ -2412,6 +2412,7 @@ const startInflight = (id, text) => { calls.push(["turn", id, text]); return {};
 // side-pane local cards stay anchored to the transcript message they followed.
 func TestPageLocalSlashCommandsBypassBusyGuard(t *testing.T) {
 	fns := []string{
+		"consoleDoor", "gatewayDoor",
 		"SLASH_COMMANDS", "FEEDBACK_SUMMARY_WORD", "updateComposer", "updateSideComposer", "refreshPane",
 		"postFeedbackDraft", "handleSlashCommand", "insideCodeFence",
 		"wireAutocomplete", "useSkillInChat", "sendFromInput", "sendFromSide",
@@ -3038,6 +3039,8 @@ const fetch = async url => {
 		"insideCodeFence",
 		"recordSpecialistFromCard",
 		"fetchEnvironment",
+		"consoleDoor",
+		"gatewayDoor",
 		"getAgentDefinitions",
 		"renderRoster",
 		"openRoster",
