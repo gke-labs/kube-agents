@@ -618,7 +618,13 @@ def unstorable_reasons(
 
 
 def diff_snippets(saved: Optional[str], current: str) -> Dict[str, Any]:
-    """Short windows of two normalized messages around their first difference, and a signature."""
+    """Short windows of two normalized messages around their first difference, and a signature.
+
+    With no saved message (not in the cache: a presubmit fetches no stored
+    messages, fetch_cache.py --no-messages) there is no difference to place:
+    the saved snippet and the signature are None, and the current snippet is
+    the message's opening.
+    """
     other = saved or ""
     first = next((i for i, (a, b) in enumerate(zip(other, current)) if a != b), min(len(other), len(current)))
     start = max(0, first - MISS_CONTEXT_CHARS)
@@ -630,7 +636,7 @@ def diff_snippets(saved: Optional[str], current: str) -> Dict[str, Any]:
     return {
         F.MISS_SAVED_SNIPPET: saved[start: start + MISS_SNIPPET_CHARS] if saved is not None else None,
         F.MISS_CURRENT_SNIPPET: current[start: start + MISS_SNIPPET_CHARS],
-        F.MISS_SIGNATURE: narrow(other) + SIGNATURE_SEPARATOR + narrow(current),
+        F.MISS_SIGNATURE: narrow(other) + SIGNATURE_SEPARATOR + narrow(current) if saved is not None else None,
     }
 
 
