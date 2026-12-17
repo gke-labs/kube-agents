@@ -3,7 +3,7 @@
 **Status:** proposed 2026-12-09. Issue: gke-labs/kube-agents#6363. Section 5's budget and section
 6.4's shared listing are built, each less the parts section 15 lists, and so are the issue poll's
 walk and its one listing on the per-repository path (sections 7 and 6.3), the batch verb of section
-6.1, which no job calls yet,
+6.1 with section 6.6's per-repository answers, which no job calls yet,
 and the lag and listing-age series of section 9; nothing else in this document is. It extends
 section 6 of [`version-control-support.md`](version-control-support.md), which
 owns the `forges` and `repositories` lists, and it changes five statements of
@@ -421,8 +421,9 @@ REST calls.
 declared repositories and what it wants from each, in one of the shapes below. The provider
 answers it with as few combined requests as the forge's scoring allows, in batches whose size is
 a constant per provider and per shape, set under the measured cut-off (a refused request still
-costs a call). A provider without a combined request answers the same verb with one call per
-repository, so callers have one code path.
+costs a call). For every shape but `issues-unlabelled` a provider without a combined request
+answers the same verb with one call per repository, so callers have one code path; section 6.6
+has that one.
 
 Three rules keep it within what the broker already enforces:
 
@@ -431,8 +432,9 @@ Three rules keep it within what the broker already enforces:
   carries rows for those repositories only;
 - the token must be able to read every repository in a batch, so on GitHub a batch is one
   repository;
-- a request asks for one shape out of four: issues updated since a time, open issues carrying a
-  label, open proposals the install authored, or the head revision. The first three return a
+- a request asks for one shape out of five: issues updated since a time, open issues carrying a
+  label, open issues carrying none of a list of labels, open proposals the install authored, or
+  the head revision. The first four return a
   small fixed number of rows per repository (5 by default), most recently updated first. A
   repository's answer is complete when it holds fewer rows than the number asked for. When it
   holds exactly that number there may be more, and that repository gets one ordinary paged
@@ -443,6 +445,12 @@ The verb is `batch-list`
 answer). It is a library verb, served to the shell role alone, and every repository it names must
 be a managed one: no single-repository read but `snapshot` and `clone` serves a context or a
 project repository, so the verb does not either.
+
+One repository does not fail a request. A repository the forge has no answer for, because it is
+gone or the token cannot read it, is answered `missing: true` in its own entry, and the others
+answer. A caller that wants the saving alone sends `combined: "only"`, and a repository on a forge
+with no combined request is then answered `combined: false` at no forge call. Section 6.6 has the
+reasons and the upgrade order.
 
 ### 6.2 Using the "not modified" answer (GitHub)
 
@@ -513,6 +521,10 @@ with a row in the second gets one ordinary listing of its open issues in the sam
 resolver chooses from the whole set as it does today, and the repository keeps getting that
 listing for as long as the resolver leaves eligible issues there untaken. Which repositories those
 are is kept in the poll's position file, with each repository's time T (section 5).
+
+The batch verb has since gained a shape for the poll's second question itself, "open issues that
+carry none of the skip labels" (`issues-unlabelled`). Section 6.6 describes it. The poll does not
+call it yet.
 
 ### 6.4 Jobs that ask the same question share one answer
 
@@ -617,11 +629,107 @@ requests against 135, and at six runs an hour that is about 1.9 calls an hour fo
 Each shape is its own request: the issue shapes are sent by the poll in the agent, the proposal
 shape by the broker's refresh.
 
+### 6.6 What the batch verb needs before a job calls it
+
+The batch verb of section 6.1 was built with no caller. Four things stood between it and the
+first job. They are changed together, and no job is moved onto the verb in the same change.
+
+**One repository must not fail the request.** A combined request names up to 14 projects, and a
+job sends several in one broker request. Before, a project GitLab answered null for failed the
+whole request with a 404, after the earlier combined requests were spent. On an install with
+2,000 repositories one deleted project, or one the token lost access to, would have stopped every
+pass of every job that names it. Now that repository's entry is `missing: true` and the others
+answer. On the per-repository path the forge's not-found (404) and forbidden (403) answers become
+the same entry. A rate limit, a refused credential and a forge that does not answer still fail the
+whole request: the next repository would meet the same refusal, and the job has to wait, not skip.
+A job treats a missing entry as it treats a repository its per-repository call cannot read: it
+skips it in this pass and does not count it as a repository with nothing in it.
+
+The managed list still decides what may be named. The broker's HTTP layer refuses a name outside
+it before the verb is entered, with one answer for every such name, and asks no forge. `missing`
+is therefore never said of a repository outside the list, and it cannot be used to learn whether
+one exists.
+
+**The broker's own jobs could not send a combined request.** The readings sweep and the refresh
+of the shared listing reach a forge through a read transport of their own
+(`sweep_transport_for`), and it was built without the forge's GraphQL endpoint, so a combined
+request from a job would have been refused inside the broker. It is now built with the endpoint
+where the forge declares one: the same host, the same token, and the same CA and deadline
+settings as before. A forge that declares none (Gitea) is unchanged. GitHub's read transport is
+unchanged too: GitHub has no combined request.
+
+**A caller could not ask for the saving alone.** On a forge with no combined request the verb
+costs one call for each repository, which is what the job's own per-repository path costs. That
+path also pages, and is where the "not modified" answer of section 6.2 would save calls, so a job
+that calls the verb for every repository gains nothing there and can lose both. With `combined: "only"` in the request, a repository on such a
+forge is answered `combined: false` and the forge is not asked. The job then reads that
+repository as it does today.
+
+**The poll's second question had no shape.** The issue poll asks each repository for open issues
+that carry none of its skip labels: that is the new work (section 6.3). The four shapes could not
+ask it, so the poll would have needed one ordinary listing for every repository with activity.
+The new shape, `issues-unlabelled`, asks it: open issues carrying none of the labels in
+`excludeLabels` (1 to 10 names), most recently updated first, `rows` rows a repository. The poll
+learns for each repository whether such an issue exists, and gets the rows it ranks. On GitLab it
+is `issues(state: opened, not: {labelName: $labels})`, with the names sent as one variable.
+Measured on gitlab.com: an issue carrying any one of the names is left out, and a request scores
+as the other issue shapes do (3, plus 16 for each project, at 20 rows, with 1 to 10 names), so a
+combined request names 13 projects.
+
+Only a combined request answers this shape. GitHub's and Gitea's issue listings have no filter
+for "none of these labels", and a per-repository call that filtered in the broker could return a
+page with every row dropped, so the verb has no per-repository call for it. A forge with no
+combined request refuses the shape with 501 before any call; under `combined: "only"` its
+repositories are answered `combined: false`. The poll keeps its per-repository path there.
+
+A self-managed GitLab from before the negated label filter refuses the request when it checks
+it. The broker answers that with 501 `FORGE_FILTER_UNSUPPORTED`, a code of its own, so the poll
+can tell it from a rate limit or a refused credential, stop asking the shape of that forge, and
+list each repository as it does today.
+
+Limits:
+
+- A request that a forge refuses part of the way through returns none of the answers that came
+  before the refusal. A job that must not lose them names at most one combined request's worth of
+  repositories in a request (11 to 14 on GitLab, by shape).
+- `missing` does not say whether the repository is gone or unreadable. GitLab does not say, and a
+  forge's 404 for a private repository means either.
+- A request that names a GitLab too old for the new shape's filter is refused whole with its
+  own code (above), and the job reads those repositories one by one. The broker recognises that
+  refusal by the forge's wording, within the first five error strings the transport keeps of the
+  forge's answer (`_http_detail` in `providers/transport.py`). A filter error behind them is
+  answered as any refused combined request is, with 502 `FORGE_CALL_FAILED`: still the whole
+  request, and the job cannot tell it from another fault of the forge.
+- A combined request needs one token that reads every repository in it. Each provider that
+  declares a size holds one stored token for the whole forge, and the broker cuts requests within
+  one forge, so a request never spans two credentials.
+- `updated` in a batch row is to the second on GitLab, and to the millisecond in `issue-list` and
+  `proposal-list`. A job that compares a batch row with a kept row from the per-repository path
+  must compare times, not text. The place for that is the job's own comparison (the shared
+  listing's "changed since" check, the poll's `since`), in the change that moves the job.
+
+Upgrade order. The verb has no caller yet, so this change alone alters no job. For the changes
+that follow:
+
+- A new job on an older broker. The older broker ignores `combined` and has no `missing`. The job
+  tells by the answer: a broker that read `combined: "only"` sends it back at the top level of
+  the answer, and an older one does not. On the older broker every entry is still a correct
+  answer, each repository of a forge with no combined request cost one call, and a null project
+  fails the request with a 404 `REPOSITORY_NOT_FOUND`. The job falls back to its per-repository
+  path for that pass in both cases. The older broker does not know the new shape: it refuses an
+  `issues-unlabelled` request with a 400 that carries no code ("shape must be one of ..."), with
+  or without `combined: "only"`, and the job falls back to its per-repository path.
+- An older job on a new broker. No older job calls the verb.
+- The broker's own jobs run inside the broker image, so the read transport and the verb change
+  together there.
+- The operator, the console and the chart are not touched.
+
 ## 7. Each job after the change
 
 **Issue poll.** Every 10 minutes, priority 2, over the managed repositories, as section 6.3
 describes. On GitLab it is two batch shapes and a follow-up listing for each repository with new
-activity. Elsewhere it is one listing of open issues per repository, five repositories at a time,
+activity; section 6.6 adds a shape that asks the poll's second question directly, which the poll
+does not call yet. Elsewhere it is one listing of open issues per repository, five repositories at a time,
 with a saved position and a time limit of 8 minutes a run. At the measured 0.8 to 1.4 seconds a
 call that is 1,700 to 3,000 calls a run, so on such a forge the quota and not the clock sets the
 lag at 800. The walking run's timeout is a fixed 585 seconds (`RESOLVER_TIMEOUT_S`): that limit,

@@ -31,8 +31,11 @@ from unittest import mock
 
 from providers import (
     AVAILABLE,
+    BATCH_COMBINED_SHAPES,
     BATCH_HEAD_REVISION,
     BATCH_ISSUE_SHAPES,
+    BATCH_MISSING,
+    BATCH_MISSING_CODES,
     BATCH_ROW_FIELDS,
     BATCH_ROWS_KEY,
     BATCH_ROWS_MAX,
@@ -45,6 +48,7 @@ from providers import (
     ForgeUnsupported,
     LabelsUnsupported,
     ProposalStateUnread,
+    batch_missing,
     batch_query,
 )
 from providers.credentials import (
@@ -1053,7 +1057,13 @@ class ContractTest(unittest.TestCase):
     def batch_shapes(self, forge) -> list[str]:
         """The shapes a forge answers: every one, less the issue shapes where it has no issue tracker."""
         tracker = bool(set(ISSUE_VERBS) & set(forge.verbs))
-        return [shape for shape in BATCH_SHAPES if tracker or shape not in BATCH_ISSUE_SHAPES]
+        return [
+            shape
+            for shape in BATCH_SHAPES
+            if (tracker or shape not in BATCH_ISSUE_SHAPES)
+            # A shape only a combined request answers, on a forge that has one for it.
+            and (shape not in BATCH_COMBINED_SHAPES or forge.batch_sizes.get(shape))
+        ]
 
     def batch(self, forge, recorded: dict, **changed: Any) -> tuple[dict, list]:
         """One repository's answer to a recorded batch query, and the requests it took.
@@ -1211,15 +1221,21 @@ class ContractTest(unittest.TestCase):
         self.assertEqual({"github", "gitea"}, checked)
 
     def test_a_forge_with_no_issue_tracker_refuses_the_issue_shapes_by_name(self):
+        # And every forge refuses, by name and with no call, the per-repository
+        # call of a shape that only a combined request answers.
+        refused = set()
         for name, forge, _ in self.instances():
-            for shape in sorted(BATCH_ISSUE_SHAPES - set(self.batch_shapes(forge))):
+            for shape in sorted((BATCH_ISSUE_SHAPES - set(self.batch_shapes(forge))) | BATCH_COMBINED_SHAPES):
                 with self.subTest(forge=name, shape=shape):
                     api = Recorded([])
+                    refused.add((name, shape))
                     with self.assertRaises(ForgeUnsupported) as caught:
-                        forge.batch_rows(api, "acme/infra", {"shape": shape, "rows": 5})
+                        forge.batch_rows(api, "acme/infra", {"shape": shape, "rows": 5, "excludeLabels": ["x"]})
                     self.assertEqual(caught.exception.status, 501)
                     self.assertIn(shape, str(caught.exception))
                     self.assertEqual([], api.calls)
+        for shape in BATCH_COMBINED_SHAPES:
+            self.assertEqual({name for name, _, _ in self.instances()}, {name for name, asked in refused if asked == shape})
 
     def test_a_forge_that_serves_no_batch_listing_refuses_it_by_name(self):
         for call in ("batch_rows", "batch_list"):
@@ -1263,6 +1279,39 @@ class ContractTest(unittest.TestCase):
                     self.assertNotIn("acme/infra", document)
                     self.assertNotIn("secret", document)
                     self.assertIn(hostile, variables.values())
+
+    def test_a_combined_request_answers_missing_for_a_repository_the_forge_has_none_for(self):
+        # The forge's answer for a repository that is gone or that the
+        # credential cannot read is that repository's alone: the one beside
+        # it in the same request answers as it does on its own.
+        for name, forge, directory in self.instances():
+            recorded = self.load(directory, BATCH_VERB)
+            for shape in forge.batch_sizes:
+                with self.subTest(forge=name, shape=shape):
+                    alone, _ = self.batch(forge, recorded[shape])
+
+                    def graphql(document, variables):
+                        return {"r0": None, "r1": recorded[shape]["responses"][0]["r0"]}
+
+                    answers = forge.batch_list(graphql, ["acme/gone", "acme/infra"], dict(recorded[shape]["query"]))
+                    self.assertEqual({BATCH_MISSING: True}, answers["acme/gone"])
+                    self.assertEqual(alone, answers["acme/infra"])
+
+    def test_the_refusals_that_are_a_missing_answer_are_not_found_and_forbidden(self):
+        said = {status: forge_error(status, "said").fields["code"] for status in (401, 403, 404, 409, 422, 429, 500, 502, 503)}
+        self.assertEqual({403, 404}, {status for status, code in said.items() if code in BATCH_MISSING_CODES})
+        for name, forge, _ in self.instances():
+            overrides = type(forge).error_overrides
+            for status in (401, 429, 500, 503):
+                with self.subTest(forge=name, status=status):
+                    self.assertFalse(batch_missing(forge_error(status, "said", overrides)))
+            with self.subTest(forge=name):
+                self.assertTrue(batch_missing(forge_error(404, "Not Found", overrides)))
+        # A forge that spends 403 on a throttle says so in words, and that is no missing repository.
+        github = next(forge for name, forge, _ in self.instances() if name == "github")
+        throttled = forge_error(403, "API rate limit exceeded", type(github).error_overrides)
+        self.assertFalse(batch_missing(throttled))
+        self.assertFalse(batch_missing(ForgeUnsupported("no such shape")))
 
     def test_the_rows_a_request_may_ask_stay_inside_what_the_sizes_were_set_for(self):
         self.assertEqual(BATCH_ROWS_MAX, batch_query({"shape": "proposals-open", "rows": BATCH_ROWS_MAX})["rows"])

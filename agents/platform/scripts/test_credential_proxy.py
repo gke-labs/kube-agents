@@ -6082,6 +6082,15 @@ class VcsRouteTest(unittest.TestCase):
         self.assertEqual({"shape": "head-revision", "repositories": []}, payload)
         self.assertEqual([{"shape": "head-revision", "repositories": named}], reached)
 
+    def test_a_batch_listing_that_asks_for_combined_requests_alone_is_held_to_the_same_lists(self):
+        named = ["acme/managed", "acme/also-managed"]
+        (status, _), reached = self._batch(named, combined="only")
+        self.assertEqual(200, status)
+        self.assertEqual("only", reached[0]["combined"])
+        (status, payload), reached = self._batch(["acme/managed", "https://github.com/acme/not-ours"], combined="only")
+        self.assertEqual((403, "REPOSITORY_NOT_MANAGED"), (status, payload["code"]))
+        self.assertEqual([], reached)
+
     def test_a_batch_listing_refuses_a_repository_this_install_does_not_manage(self):
         (status, payload), reached = self._batch(["https://github.com/acme/not-ours"])
         self.assertEqual(HTTPStatus.FORBIDDEN, status)
@@ -13382,6 +13391,44 @@ class SweepTransportTest(unittest.TestCase):
                     self.assertEqual(url, request.full_url)
                     self.assertIn("static", request.get_header(header))
                     self.assertEqual([], executor.minted)
+
+    def test_a_forge_with_a_graphql_endpoint_is_asked_combined_requests_through_the_read_transport(self):
+        with tempfile.TemporaryDirectory() as temp:
+            token = Path(temp) / "token"
+            token.write_text("glpat-static\n")
+            ca = Path(temp) / "ca.pem"
+            ca.write_text("not read: the opener stands in for the connection\n")
+            gitlab = _forge_class("gitlab")("gitlab.example.test", str(token), ca_file=str(ca), ca_source="the Secret forge-ca")
+            head = {"repository": {"tree": {"lastCommit": {"sha": "a" * 40}}}}
+            opener = self._opener({"data": {"r0": head, "r1": None}})
+            budget = forge_budget.ForgeBudget()
+            transport = credential_proxy.sweep_transport_for(
+                _SweepExecutor(), gitlab, "acme/gitops", opener=opener, budget=budget
+            )
+            # The forge's own combined request, as the broker's verb sends it.
+            answers = gitlab.batch_list(
+                transport.graphql, ["acme/gitops", "acme/gone"], providers.batch_query({"shape": "head-revision"})
+            )
+            self.assertEqual({"acme/gitops": {"revision": "a" * 40}, "acme/gone": {"missing": True}}, answers)
+            (request,) = opener.requests
+            self.assertEqual(
+                ("POST", "https://gitlab.example.test/api/graphql"), (request.get_method(), request.full_url)
+            )
+            self.assertIn("static", request.get_header("Private-token"))
+            self.assertEqual({"r0": "acme/gitops", "r1": "acme/gone"}, json.loads(request.data)["variables"])
+
+    def test_a_forge_with_no_graphql_endpoint_keeps_a_read_transport_that_has_none(self):
+        with tempfile.TemporaryDirectory() as temp:
+            token = Path(temp) / "token"
+            token.write_text("static-token\n")
+            gitea = _forge_class("gitea")("gitea.example.test", str(token), label="gitea")
+            self.assertEqual("", getattr(gitea, "graphql_url", ""))
+            opener = self._opener({"data": {}})
+            transport = credential_proxy.sweep_transport_for(_SweepExecutor(), gitea, "acme/gitops", opener=opener)
+            with self.assertRaises(providers.WorkspaceError) as raised:
+                transport.graphql("query { x }", {})
+            self.assertIn("declares no GraphQL endpoint", str(raised.exception))
+            self.assertEqual([], opener.requests)
 
     def test_the_sweep_transport_keeps_the_quota_the_forge_reports(self):
         # #4615: the sweep paces step 2 on this reading, on either kind of forge.

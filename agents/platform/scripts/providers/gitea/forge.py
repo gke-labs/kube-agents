@@ -30,6 +30,7 @@ from urllib.parse import quote
 import repo_ref
 
 from ..base import (
+    BATCH_COMBINED_SHAPES,
     BATCH_HEAD_REVISION,
     BATCH_ISSUES_UPDATED,
     BATCH_PROPOSALS_OPEN,
@@ -746,6 +747,9 @@ class GiteaForge(Forge):
 
     def batch_rows(self, api: Callable, repo: str, query: Mapping[str, Any]) -> dict[str, Any]:
         shape = query["shape"]
+        if shape in BATCH_COMBINED_SHAPES:
+            # Answered by a combined request alone, and this forge has none.
+            return super().batch_rows(api, repo, query)
         if shape == BATCH_HEAD_REVISION:
             # The commit listing starts at the head of the default branch. An
             # empty repository is refused, not answered with no row.

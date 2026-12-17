@@ -990,6 +990,15 @@ MUTATIONS: list[Mutation] = [
         "the name each was asked under, so an entry for another repository is handed to a caller",
     ),
     Mutation(
+        "A3-batch-missing-entry-carries-the-forges-answer",
+        "agents/platform/scripts/vcs_broker.py",
+        ('        if answer.get(BATCH_MISSING) is True:\n            return {BATCH_MISSING: True}\n',
+         '        if answer.get(BATCH_MISSING) is True:\n            return dict(answer)\n'),
+        "test_A3_a_batch_listing_says_missing_of_a_declared_repository_only",
+        "hand on what the forge sent for a repository it has no answer for, so "
+        "that a caller sees why -- and with it whatever else the forge put there",
+    ),
+    Mutation(
         "A3-proposal-listing-skips-the-managed-list-when-named",
         "agents/platform/scripts/credential_proxy.py",
         ('                every_managed = verb == vcs_broker.PROPOSAL_LISTING_VERB and not payload.get(vcs_broker.PROPOSAL_LISTING_REPOSITORY_FIELD)\n',

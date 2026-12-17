@@ -18781,6 +18781,7 @@ def sweep_transport_for(
             max_bytes=executor.max_output_bytes,
             whoami_route=forge.whoami_route,
             whoami_graphql=forge.whoami_graphql,
+            graphql_url=getattr(forge, "graphql_url", ""),
             opener=opener,
             outer_deadline=executor.request_deadline,
             ca_file=forge.ca_file,
