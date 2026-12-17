@@ -112,7 +112,9 @@ const (
 	noticeOutsideParentScope   = "%s is outside this task's %s; it delegates only within that cluster"
 	noticeChildWiderThanParent = "a task with no target cluster is wider than this task's %s; name a cluster inside it"
 	noticeParentScopeUnknown   = "this task started before its delegations were checked, so it can't delegate; ask again to start a new task"
-	noticeParentChainMismatch  = "this task's delegation history can't be verified, so it can't delegate; ask again to start a new task"
+	// noticeProjectParent refuses a project task's delegation (#6667, row 10).
+	noticeProjectParent       = "a task that reads a project starts no other task"
+	noticeParentChainMismatch = "this task's delegation history can't be verified, so it can't delegate; ask again to start a new task"
 	// noticeParentScopeStale: the parent's scope is neither a cluster nor this
 	// install's, as when the install's namespace changed under an open task.
 	noticeParentScopeStale = "this task's scope no longer matches this install, so it can't delegate; ask again to start a new task"

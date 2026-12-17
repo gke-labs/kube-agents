@@ -22,6 +22,8 @@ func TestAProjectShapedProfileTakesNoClusterFromTheSubmission(t *testing.T) {
 	projectOnly.Parameters = []lib.ProfileParameter{{Name: paramProject, Required: true}}
 	clusterShaped := testProfile("tse", 2)
 	clusterShaped.Parameters = []lib.ProfileParameter{{Name: paramProject}, {Name: paramLocation}, {Name: paramCluster}}
+	optionalProject := testProfile("gce-optional", 2)
+	optionalProject.Parameters = []lib.ProfileParameter{{Name: paramProject}}
 	pinned := projectOnly
 	pinned.Name, pinned.Pinned = "prod-agent", true
 	full := map[string]string{paramProject: "p1", paramLocation: "us-east1", paramCluster: "prod"}
@@ -42,6 +44,9 @@ func TestAProjectShapedProfileTakesNoClusterFromTheSubmission(t *testing.T) {
 		// A cluster-shaped profile given a project alone is refused as
 		// before: only a project-shaped profile takes a project target.
 		{"a project alone for a cluster-shaped profile", clusterShaped, map[string]string{paramProject: "p1"}, "", "needs all of project, location and cluster"},
+		// A card whose project is optional isn't the project-shaped card the
+		// gateway resolves: no project target for it.
+		{"a project alone for an optional-project profile", optionalProject, map[string]string{paramProject: "p1"}, "", "needs all of project, location and cluster"},
 		{"a full cluster for a cluster-shaped profile", clusterShaped, full, "project/p1/location/us-east1/cluster/prod", ""},
 		// A pinned profile keeps its cluster target (row 4): the gateway
 		// sets the three parameters from its pin whatever its card declares.

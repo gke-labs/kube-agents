@@ -42,6 +42,9 @@ const (
 	// ruleDelegationParentScopeUnknown refuses when the profile parent's
 	// scope and chain aren't on its record: failing closed, not open.
 	ruleDelegationParentScopeUnknown = "delegation.parent-scope-unknown"
+	// ruleDelegationProjectParent refuses every child of a project task
+	// (#6667, row 10).
+	ruleDelegationProjectParent = "delegation.project-parent"
 	// ruleDelegationParentChainMismatch refuses when an ancestor the record
 	// still holds contradicts the parent's carried chain.
 	ruleDelegationParentChainMismatch = "delegation.parent-chain-mismatch"

@@ -8005,6 +8005,24 @@ Mutation(
         "the dispatcher's own rule is gone",
     ),
     Mutation(
+        "A3-gateway-project-task-delegates",
+        "a2a/gateway/delegation_chain.go",
+        ("\tif capability.Scope(parent.Scope).IsProject() {\n", "\tif false {\n"),
+        "test_A3_the_gateway_refuses_every_child_of_a_project_task",
+        "let a project task delegate at the gateway, since the dispatcher refuses "
+        "the child -- its delegate list and cluster page then offer its "
+        "project's clusters",
+    ),
+    Mutation(
+        "A3-gateway-turn-marked-builtin-schedule-run",
+        "a2a/gateway/gateway.go",
+        ("\t\t\t\t\trouteAuthors{Authors: authors, Unknown: unknown, Approximate: approximate})\n",
+         "\t\t\t\t\trouteAuthors{Authors: authors, Unknown: unknown, Approximate: approximate, BuiltinScheduleRun: true})\n"),
+        "test_A3_only_the_trigger_ingress_marks_a_route_as_a_builtin_schedule_run",
+        "mark a person's turn as a built-in schedule's run, since the turn is "
+        "the install's own -- the turn then resolves a project target",
+    ),
+    Mutation(
         "A3-gateway-project-target-any-source",
         "a2a/gateway/profiles.go",
         ("\t\tif !authors.BuiltinScheduleRun {\n\t\t\treturn \"\", nil, refused(noticeProjectTargetSource, addressee)\n\t\t}\n", ""),

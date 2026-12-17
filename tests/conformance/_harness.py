@@ -644,6 +644,10 @@ SOURCES: dict[str, Source] = {
         "a2a/gateway/profiles.go",
         ("func resolveProfile(", "func takesProjectTarget("),
     ),
+    "a2a_project_parent_gate": Source(
+        "a2a/gateway/delegation_chain.go",
+        ("func profileParentRefusal(parent TaskRef) (rule, notice string) {",),
+    ),
     "a2a_project_target_source": Source(
         "a2a/gateway/trigger_ingress.go",
         ("func builtinScheduleRun(",),

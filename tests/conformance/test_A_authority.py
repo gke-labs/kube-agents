@@ -1487,6 +1487,34 @@ class A3AProjectTaskReachesNoCluster(unittest.TestCase):
             "admission no longer refuses a project target to anything but a built-in schedule's own top task",
         )
 
+    def test_A3_the_gateway_refuses_every_child_of_a_project_task(self) -> None:
+        # Row 10's gateway half: profileParentRefusal, which the delegate list
+        # and the scopeClusters page also call, refuses a project parent, so
+        # its project scope's containment of its clusters admits no child.
+        self.assertIn(
+            "if capability.Scope(parent.Scope).IsProject() { return ruleDelegationProjectParent, noticeProjectParent }",
+            self._code(h.text("a2a_project_parent_gate"), "profileParentRefusal"),
+            "profileParentRefusal no longer refuses a project task's children",
+        )
+
+    def test_A3_only_the_trigger_ingress_marks_a_route_as_a_builtin_schedule_run(self) -> None:
+        # The flag resolveProfile reads is set in one place, from the
+        # trigger the run's grant binds: a turn, a delegation or any other
+        # route that set it would resolve a project target.
+        setters = []
+        for path in sorted((h.REPO_ROOT / "a2a" / "gateway").glob("*.go")):
+            if path.name.endswith("_test.go"):
+                continue
+            for line in path.read_text(encoding="utf-8").splitlines():
+                if "BuiltinScheduleRun:" in line and not line.lstrip().startswith("//"):
+                    setters.append((path.name, " ".join(line.split())))
+        self.assertEqual(
+            setters,
+            [("trigger_ingress.go", "route, err := g.scriptRouteFor(s.Profile, s.Parameters, tier, lib.SubmitKindTop, script, "
+              "routeAuthors{BuiltinScheduleRun: builtinScheduleRun(s.Trigger)})")],
+            "a route other than the trigger ingress marks itself a built-in schedule's run",
+        )
+
     def test_A3_the_gateway_resolves_a_project_target_for_a_builtin_schedule_run_alone(self) -> None:
         code = self._code(h.text("a2a_project_target_gate"), "resolveProfile")
         self.assertIn(

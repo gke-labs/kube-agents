@@ -196,3 +196,50 @@ func TestABuiltinScheduleRunOfAProjectShapedProfileIsGrantedItsProject(t *testin
 		t.Errorf("%d submissions, want the built-in run's alone", n)
 	}
 }
+
+// A project task runs no child (row 10): its delegate list and its
+// scopeClusters page are empty, and its delegation is refused, whatever its
+// card says about delegating, though its project scope path-contains every
+// cluster of its project.
+func TestAProjectTasksDelegateListAndPageAreEmpty(t *testing.T) {
+	g := targetsGateway()
+	g.profiles = newProfileDirectory()
+	g.cfg.DelegationWidthMax = 10
+	g.cfg.DelegationDepthMax = 3
+	g.profiles.put("cluster", &lib.AgentCard{Name: "cluster", Tiers: []string{"read", "unattended"}, Parameters: clusterParams})
+	g.profiles.put("prod-agent", &lib.AgentCard{Name: "prod-agent", Tiers: []string{"read"},
+		ClusterRef: &lib.ClusterRef{ProjectID: "p1", Location: "us-east1", Cluster: "prod"}})
+	requester := TaskRequester{Backend: consoleBackend, Subject: "hmac:00"}
+	parent := TaskRef{Addressee: "gce", Tier: string(capability.TierUnattended), Scope: "project/p1", Requester: &requester}
+	if rule, _ := profileParentRefusal(parent); rule != ruleDelegationProjectParent {
+		t.Fatalf("profileParentRefusal = %q, want %q", rule, ruleDelegationProjectParent)
+	}
+	if got := g.profileDelegateTargets(nil, parent).Targets; len(got) != 0 {
+		t.Errorf("a project task's delegate list = %v, want empty", got)
+	}
+	if got := g.profileScopeClusters(parent); len(got.Clusters) != 0 {
+		t.Errorf("a project task's scopeClusters page = %+v, want empty", got.Clusters)
+	}
+	// A cluster task's parent is unaffected.
+	if rule, _ := profileParentRefusal(TaskRef{Scope: "project/p1/location/us-east1/cluster/prod"}); rule != "" {
+		t.Errorf("a cluster parent refused: %q", rule)
+	}
+}
+
+// A pin with an empty field names no cluster, and is refused rather than read
+// as a project target that skipped its source check.
+func TestAPinWithAnEmptyFieldIsRefused(t *testing.T) {
+	dir := newProfileDirectory()
+	for name, ref := range map[string]*lib.ClusterRef{
+		"no location or cluster": {ProjectID: "p1"},
+		"no cluster":             {ProjectID: "p1", Location: "us-east1"},
+		"no project":             {Location: "us-east1", Cluster: "prod"},
+	} {
+		card := projectShapedCard("pinned")
+		card.ClusterRef = ref
+		dir.put("pinned", card)
+		if _, target, err := resolveProfile(dir, "pinned", map[string]string{}, routeAuthors{BuiltinScheduleRun: true}); err == nil || target != nil {
+			t.Errorf("%s: resolved %+v, %v; want refused", name, target, err)
+		}
+	}
+}
