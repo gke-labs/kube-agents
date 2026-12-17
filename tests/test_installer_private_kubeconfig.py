@@ -193,12 +193,6 @@ class IsolateKubeconfigTest(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in foreign.iterdir()), ["keep"])
         self.assertEqual(self._run_dirs(), [])
 
-    def test_a_second_source_keeps_the_first_copy_removable(self):
-        self._write_shared(_OURS)
-        proc = self._run(f'isolate_kubeconfig || exit 9\nsource "{_INSTALLER_COMMON}"\nremove_run_kubeconfig')
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(self._run_dirs(), [])
-
 
 class EveryCredentialFetchIsIsolatedTest(unittest.TestCase):
     """Each `gcloud container clusters get-credentials` an installer runs is

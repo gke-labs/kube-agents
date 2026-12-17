@@ -5123,23 +5123,15 @@ gke_context_name() { printf 'gke_%s_%s_%s' "$PROJECT_ID" "$REGION" "$CLUSTER_NAM
 # kubeconfig is only read. Returns non-zero, leaving KUBECONFIG as it was,
 # when the context is not there to copy. remove_run_kubeconfig deletes the
 # copy; install.sh, upgrade.sh and uninstall.sh call it on exit.
-# Kept across a second `source` of this file in one run, so the first copy is
-# not orphaned; a directory this run did not make is never written or removed.
-KUBE_AGENTS_RUN_KUBECONFIG_DIR="${KUBE_AGENTS_RUN_KUBECONFIG_DIR:-}"
-_run_kubeconfig_dir_is_ours() {
-  local dir="$KUBE_AGENTS_RUN_KUBECONFIG_DIR"
-  [ -n "$dir" ] && [ -d "$dir" ] && [ ! -L "$dir" ] && [ -O "$dir" ] || return 1
-  case "${dir##*/}" in
-    "${RUN_KUBECONFIG_DIR_PREFIX}".??????) return 0 ;;
-  esac
-  return 1
-}
+# Set only by isolate_kubeconfig in this process, never from the environment,
+# so cleanup removes nothing this run did not make.
+KUBE_AGENTS_RUN_KUBECONFIG_DIR=""
 isolate_kubeconfig() {
   local ctx file created=""
   ctx="$(gke_context_name)"
   command -v kubectl >/dev/null 2>&1 || return 1
   kubectl config get-contexts "$ctx" >/dev/null 2>&1 || return 1
-  if ! _run_kubeconfig_dir_is_ours; then
+  if [ -z "$KUBE_AGENTS_RUN_KUBECONFIG_DIR" ] || [ ! -d "$KUBE_AGENTS_RUN_KUBECONFIG_DIR" ]; then
     KUBE_AGENTS_RUN_KUBECONFIG_DIR="$(umask 077; mktemp -d "${TMPDIR:-/tmp}/${RUN_KUBECONFIG_DIR_PREFIX}.XXXXXX")" || return 1
     created=true
   fi
@@ -5159,7 +5151,7 @@ isolate_kubeconfig() {
 }
 
 remove_run_kubeconfig() {
-  if _run_kubeconfig_dir_is_ours; then
+  if [ -n "$KUBE_AGENTS_RUN_KUBECONFIG_DIR" ] && [ -d "$KUBE_AGENTS_RUN_KUBECONFIG_DIR" ]; then
     rm -rf -- "$KUBE_AGENTS_RUN_KUBECONFIG_DIR"
   fi
   return 0
