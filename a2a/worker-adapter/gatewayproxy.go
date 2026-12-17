@@ -68,6 +68,9 @@ const (
 	// gatewayProxyMaxHeaderBytes bounds a request's headers. A model call's
 	// headers are a few short lines.
 	gatewayProxyMaxHeaderBytes = 64 << 10
+	// lastSuccessStatus is the highest 2xx status: headerFlusher flushes
+	// the headers of an answer from http.StatusOK up to it.
+	lastSuccessStatus = 299
 )
 
 // gatewayProxyPath is every path the proxy forwards: a model name, then one
@@ -365,7 +368,7 @@ type headerFlusher struct {
 
 func (h *headerFlusher) WriteHeader(code int) {
 	h.ResponseWriter.WriteHeader(code)
-	if code >= http.StatusOK && code <= 299 {
+	if code >= http.StatusOK && code <= lastSuccessStatus {
 		_ = http.NewResponseController(h.ResponseWriter).Flush()
 	}
 }
