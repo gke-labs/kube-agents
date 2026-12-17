@@ -9,9 +9,10 @@ import (
 
 // runStepsResponse is a report post's run steps (#10222), for the steps
 // section under the report in the post's pane. Available is false when the
-// gateway doesn't answer the run op (one older than this console): the page
-// says the steps aren't available from this gateway and shows the report
-// alone. Expired says the gateway no longer holds the run's steps.
+// gateway doesn't answer the run op (it is older than this console, or not
+// answering now): the page says the gateway didn't answer, offers a retry,
+// and shows the report alone. Expired says the run's steps are no longer
+// kept.
 type runStepsResponse struct {
 	Available bool              `json:"available"`
 	State     string            `json:"state,omitempty"`
@@ -52,7 +53,8 @@ func (s *server) handleRunSteps(w http.ResponseWriter, r *http.Request) {
 // page.
 func writeRunSteps(w http.ResponseWriter, answer lib.ConsoleReadAnswer, err error) {
 	if errors.Is(err, errConsoleReadSilent) {
-		// A gateway older than this console drops the run op unanswered.
+		// The gateway left the run op unanswered: older than this console,
+		// or not answering now.
 		writeJSON(w, http.StatusOK, runStepsResponse{Available: false, Steps: []lib.ConsoleStep{}})
 		return
 	}

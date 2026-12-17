@@ -49,14 +49,16 @@ limitations under the License.
 // reply has been returned. The page polls GET /api/sessions/{id}/messages for
 // those, through a route limited to this console's own session IDs.
 //
-// Four read routes sit beside the chat. GET /api/insights (insights.go)
+// Read routes sit beside the chat. GET /api/insights (insights.go)
 // returns the model, the token and spend totals (the operator's since-install
 // figures off the PlatformAgent status when readable, LiteLLM's own counters
 // otherwise), the agent's identity as recorded at install, and the cluster. GET /api/sessions/{id}/transcript
 // (activity.go) returns the text of an event triage, scheduled check or
 // console session, and refuses every other session, Slack and Google Chat
 // included. GET /api/channels/{name}/posts (channels.go) lists the event
-// triage sessions as #alerts and the scheduled checks as #scheduled.
+// triage sessions as #alerts and the scheduled checks as #scheduled, and
+// GET /api/channels/{name}/posts/{id}/steps (runsteps.go) gives a report
+// post's run steps when the console reads through the A2A gateway.
 // GET /api/scope (scope.go) enriches the gateway's fleet scope snapshot with
 // cluster connectivity outcomes, Event Watcher status, and the next scheduled
 // daily fleet audit.

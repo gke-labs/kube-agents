@@ -1045,7 +1045,8 @@
         font-size: 13px;
       }
       .run-steps-head,
-      .run-steps-note {
+      .run-steps-note,
+      .run-steps-loading {
         color: var(--text-muted);
       }
       .run-step {
@@ -6098,41 +6099,57 @@
 
       // The run's steps under its report (#10222): the gateway's run op,
       // through GET /api/channels/{name}/posts/{id}/steps. Each step is drawn
-      // as text, never as markup. A run the gateway no longer holds says so;
-      // a gateway older than this console says its steps aren't available.
+      // as text, never as markup. A run whose steps are no longer kept says
+      // so; a gateway that doesn't answer the run op (older than this
+      // console, or not answering now) says that, with a retry.
       async function loadRunSteps(post, box, before) {
         const channel = post.kind === "scheduled" ? "scheduled" : "alerts";
         const q = new URLSearchParams({ jobKey: post.report.jobKey });
         if (before) q.set("before", before);
+        const retry = () => loadRunSteps(post, box, before);
+        if (!before) runStepsNote(box, "Loading the run's steps…", null, true);
         let data;
         try {
           const resp = await fetch(
             `/api/channels/${channel}/posts/${encodeURIComponent(post.id)}/steps?${q}`,
           );
           data = await readBody(resp);
+          // The pane may have moved on while the read was out.
+          if (pane.mode !== "post" || pane.id !== post.id || !box.isConnected)
+            return;
           if (!resp.ok) {
-            runStepsNote(box, readErrorText(resp.status, data));
+            runStepsNote(box, runStepsErrorText(resp.status, data), retry);
             return;
           }
         } catch (e) {
-          runStepsNote(box, e.message);
+          if (pane.mode !== "post" || pane.id !== post.id || !box.isConnected)
+            return;
+          runStepsNote(box, e.message, retry);
           return;
         }
-        // The pane may have moved on while the read was out.
-        if (pane.mode !== "post" || pane.id !== post.id || !box.isConnected)
-          return;
+        box.querySelector(".run-steps-loading")?.remove();
         box.querySelector(".run-steps-more")?.remove();
+        if (!data || typeof data.available !== "boolean") {
+          // Not the route's answer: a login page, say, after a session ended.
+          runStepsNote(
+            box,
+            "The console got an answer it couldn't read; reload the page.",
+            retry,
+          );
+          return;
+        }
         if (!data.available) {
           runStepsNote(
             box,
-            "This run's steps aren't available from this gateway.",
+            "The gateway didn't answer for this run's steps. It may be older than this console, or not answering right now.",
+            retry,
           );
           return;
         }
         if (data.expired) {
           runStepsNote(
             box,
-            "This run's steps have expired: the gateway keeps them for 72 hours at most. Its report is above.",
+            "This run's steps are no longer kept. Its report is above.",
           );
           return;
         }
@@ -6151,11 +6168,31 @@
           more.className = "run-steps-more";
           more.textContent = "Show more steps";
           more.addEventListener("click", () => {
+            if (more.disabled) return;
             more.disabled = true;
             return loadRunSteps(post, box, data.next);
           });
           box.append(more);
         }
+      }
+
+      // What a failed steps read tells the person, for a report's pane: no
+      // composer here, so nothing about turns.
+      function runStepsErrorText(status, data) {
+        const code = (data && data.error) || "";
+        if (code === "history_needs_login")
+          return "A run's steps need the ingress login; reload the page to sign in.";
+        if (code === "login_refused")
+          return "Your login could not be checked; reload the page to sign in again.";
+        if (code === "run_not_found")
+          return "This run isn't one you can read, or its report has gone.";
+        if (
+          code === "gateway_unavailable" ||
+          code === "gateway_not_answering" ||
+          code === "bus_not_connected"
+        )
+          return "The A2A gateway can't read this run's steps right now.";
+        return readErrorText(status, data);
       }
 
       function runStepRow(step) {
@@ -6166,9 +6203,7 @@
         label.textContent =
           step.kind === "tool"
             ? step.tool || "tool"
-            : step.kind === "thinking"
-              ? "thinking"
-              : "progress";
+            : String(step.kind || "step");
         const body = document.createElement("span");
         body.className = "run-step-text";
         body.textContent = step.text || "";
@@ -6176,12 +6211,29 @@
         return row;
       }
 
-      function runStepsNote(box, text) {
+      // A note in the steps section, with a retry when one is given; a
+      // loading note is replaced by whatever comes next.
+      function runStepsNote(box, text, retry, loading) {
+        box.querySelector(".run-steps-loading")?.remove();
         box.querySelector(".run-steps-more")?.remove();
         const note = document.createElement("div");
-        note.className = "run-steps-note";
+        note.className = loading ? "run-steps-loading" : "run-steps-note";
         note.textContent = text;
         box.append(note);
+        if (retry) {
+          const again = document.createElement("button");
+          again.type = "button";
+          again.className = "run-steps-more";
+          again.textContent = "Try again";
+          again.addEventListener("click", () => {
+            if (again.disabled) return;
+            again.disabled = true;
+            note.remove();
+            again.remove();
+            return retry();
+          });
+          box.append(again);
+        }
       }
 
       function sideLocalRows(body) {
