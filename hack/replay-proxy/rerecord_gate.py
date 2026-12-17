@@ -17,9 +17,9 @@ The checks, in order, each a `reason` when it stops the tick:
   is no recording to compare with; the nightly is the fix for that.
 - `no_evidence`: no front-door or platform root absent from the recordings
   was seen in runs of MIN_PRS different pull requests. A root a claim in the
-  window named does not count once a recording whose first record is newer
-  than the claim lacks it (settled_roots()): main does not produce it, as
-  when stacked pull requests share an unmerged prompt change.
+  window named does not count once a recording whose Prow build started after
+  the claim lacks it (settled_roots()): main does not produce it, as when
+  stacked pull requests share an unmerged prompt change.
 - `new_root`: one was, and this tick triggers.
 
 The recordings: the publish records under gs://<cache>/replay-cache/builds/
@@ -51,8 +51,9 @@ pull request's own prompt change shows in its own runs alone. The newest
 builds are read first, from their earliest segments: each for its first
 FIRST_BYTES_PER_BUILD (at least the first segment), and on to MAX_BYTES_PER_BUILD only once those show a
 replaying run on the recording's model; at most MAX_BUILDS builds with lines to
-count, MAX_BUILDS_EXAMINED looked at and MAX_BYTES_PER_TICK in all. Reading
-stops once a root triggers.
+count, MAX_BUILDS_EXAMINED looked at and MAX_BYTES_PER_TICK in all. A segment
+larger than MAX_SEGMENT_BYTES is none the collector writes: it is skipped and
+counted. Reading stops once a root triggers.
 
 These lines are pull-request data: a pull request's code writes them, and a
 pull request could fake runs of other pull requests under its own prefix, so
@@ -73,7 +74,8 @@ would do): the job's first call, before it leases, so a tick that gets no
 project spends none of the cap; the second call, holding the lease, decides
 again and claims. Exits 0 on a decision, 1 on an error (`error` names its
 class: a listing or read that failed, a record or key outside the layout, a
-claim that did not stick), with `trigger` false.
+claim that did not stick), with `trigger` false. A claim that cannot be read
+is `read_claims_failed_*`.
 """
 
 from __future__ import annotations
@@ -94,6 +96,7 @@ import collect_shadow
 import fetch_cache as FC
 import publish_cache as P
 import schema as F
+import spool
 
 DEFAULT_CACHE_BUCKET = "kube-agents-replay-cache"
 DEFAULT_SHADOW_BUCKET = "kube-agents-replay-shadow"
@@ -134,8 +137,8 @@ TAG_PARTS = 3
 TAG_CASE_INDEX = 1
 # How much of the presubmit traffic a tick reads. A pull request can create
 # folders under its prefix, so each build is first read for its earliest
-# FIRST_BYTES_PER_BUILD only (at least its first segment, which the collector
-# closes at up to spool.SEGMENT_MAX_BYTES), and read on to MAX_BYTES_PER_BUILD only once that
+# FIRST_BYTES_PER_BUILD only (at least its first segment, which can be larger:
+# MAX_SEGMENT_BYTES below), and read on to MAX_BYTES_PER_BUILD only once that
 # shows it is a replaying run on the recording's model (a line in replay mode
 # that model answered, for this build); a build that does not takes no slot.
 # Reading stops at MAX_BUILDS builds that had lines to count, at
@@ -148,6 +151,11 @@ FIRST_BYTES_PER_BUILD = 1024 * 1024
 MAX_BYTES_PER_BUILD = 8 * 1024 * 1024
 MAX_BYTES_PER_TICK = 256 * 1024 * 1024
 MAX_LINE_CHARS = 256 * 1024
+# The largest segment the collector writes: spool.py closes one once it has
+# reached spool.SEGMENT_MAX_BYTES, so a segment closed by size runs past that by
+# part of a line. A segment larger than this plus a whole parsable line is no
+# segment the collector wrote; it is skipped and counted, never read.
+MAX_SEGMENT_BYTES = spool.SEGMENT_MAX_BYTES + MAX_LINE_CHARS
 # A build id dated later than now by more than this is no job that ran (a
 # pull request can name any folder under its prefix): it is skipped and counted.
 FUTURE_SLACK_SECONDS = 10 * 60
@@ -199,6 +207,9 @@ ERROR = "error"
 CLAIM_FAILED = "claim_failed"
 REFUSED = "refused"
 RECORDING_MODEL_UNKNOWN = "recording_model_unknown"
+# The kinds of the parallel copies (read_objects()), which name their error classes.
+READ_SEGMENTS = "read_segments"
+READ_CLAIMS = "read_claims"
 
 Run = Callable[..., Optional[subprocess.CompletedProcess]]
 
@@ -219,9 +230,7 @@ class Recordings:
     newest_started: float = 0.0
     # The model LiteLLM answered the newest build's own lines with (recording_model()).
     model: str = ""
-    # Each kept build's first record's creation time.
-    started: Dict[str, float] = field(default_factory=dict)
-    # Roots a claim named that a recording started after the claim still lacks (settled_roots()).
+    # Roots a claim named that a recording whose build started after the claim still lacks (settled_roots()).
     settled: Set[str] = field(default_factory=set)
 
 
@@ -234,6 +243,8 @@ class Evidence:
     bytes_read: int = 0
     off_layout: int = 0
     future_builds: int = 0
+    # Segments larger than MAX_SEGMENT_BYTES, skipped unread.
+    oversized_segments: int = 0
     # Lines too long, or that would not parse, skipped.
     skipped_lines: int = 0
     # (agent, root) absent from the recordings -> the pull requests whose runs showed it, and those runs.
@@ -483,19 +494,25 @@ class Gate:
             raise GateError(CLAIM_FAILED)
 
     def settled_roots(self, claims: Sequence[Tuple[float, str]], recordings: Recordings) -> Set[str]:
-        """The roots claims named that a recording whose first record is newer than the claim still lacks.
+        """The roots claims in the window named that a recording whose Prow build started after the claim still lacks.
 
-        That recording ran main after the claim (the claimed re-record itself, or
-        a later night), so a root it lacks is one main does not produce, such as
-        stacked pull requests' shared prompt change: it never triggers again.
+        That build checked out main after the claim, so a root it lacks is one
+        main does not produce, such as stacked pull requests' shared prompt
+        change. The start is the build id's (snowflake_seconds()); a build id
+        that is not a snowflake dates nothing and settles nothing. A night that
+        checked out before the claim and published after it does not count, nor
+        does the claimed re-record itself, which checked out before it claimed:
+        the next re-record or night does. The root counts again once its claims
+        are older than the window, so a root main cannot produce costs about
+        two re-records (the claimed one and the one that settles it) per window.
         """
         oldest = self.clock() - self.max_age_hours * SECONDS_PER_HOUR
-        older = [key for created, key in claims
-                 if created >= oldest and any(t > created for t in recordings.started.values())]
-        if not older:
+        starts = [start for start in map(snowflake_seconds, recordings.builds) if start is not None]
+        after = [key for created, key in claims if created >= oldest and any(start > created for start in starts)]
+        if not after:
             return set()
         out: Set[str] = set()
-        for text in self.read_objects([f"gs://{self.cache_bucket}/{key}" for key in older]):
+        for text in self.read_objects([f"gs://{self.cache_bucket}/{key}" for key in after], READ_CLAIMS):
             try:
                 root = json.loads(text).get("root")
             except (ValueError, AttributeError):
@@ -536,7 +553,6 @@ class Gate:
                 continue
             commit = fetcher._commit(record)
             out.builds.append(build)
-            out.started[build] = first[build]
             out.roots |= record_roots(record)
             if (first[build], build) > (out.newest_started, out.newest_build):
                 out.newest_build, out.newest_started, out.newest_commit = build, first[build], commit
@@ -581,7 +597,13 @@ class Gate:
 
     def segments(self, day: str, build: str, evidence: Evidence, kind: str = PRESUBMIT_KIND,
                  budget: int = MAX_BYTES_PER_BUILD) -> List[Tuple[str, int]]:
-        """(URL, size) of a build's earliest segments, in order, up to `budget` bytes."""
+        """(URL, size) of a build's earliest segments, in order, up to `budget` bytes and the first whatever its size.
+
+        The collector closes a segment by size once it has reached
+        spool.SEGMENT_MAX_BYTES, so one closed that way is larger than a
+        MAX_BYTES_PER_BUILD budget on its own. A segment larger than
+        MAX_SEGMENT_BYTES is none the collector writes: skipped and counted.
+        """
         prefix = f"gs://{self.shadow_bucket}/{SHADOW_ROOT}/{kind}/{day}/{build}/{LOGS_DIR}/"
         found = []
         for raw in self._ls("list_segments", prefix, long=True).splitlines():
@@ -597,7 +619,10 @@ class Gate:
             found.append(((int(segment.group(1)), int(segment.group(2)), name), int(match.group(1))))
         urls, spent = [], 0
         for (_, _, name), size in sorted(found):
-            if spent + size > budget:
+            if size > MAX_SEGMENT_BYTES:
+                evidence.oversized_segments += 1
+                continue
+            if urls and spent + size > budget:
                 break
             spent += size
             urls.append((prefix + name, size))
@@ -605,16 +630,19 @@ class Gate:
 
     def read_segments(self, urls: Sequence[str]) -> str:
         """The segments' lines, in order (read_objects())."""
-        return "".join(self.read_objects(urls))
+        return "".join(self.read_objects(urls, READ_SEGMENTS))
 
-    def read_objects(self, urls: Sequence[str]) -> List[str]:
+    def read_objects(self, urls: Sequence[str], kind: str) -> List[str]:
         """Each object's text, copied in one parallel `cp -I` into a private directory; GateError if any fails.
 
-        segments() took each name from the collector's layout (SEGMENT_RE), so
-        its base name is a safe file name, and one build's names are unique.
+        The error's class starts with `kind` (READ_SEGMENTS or READ_CLAIMS).
+
+        segments() took each name from the collector's layout (SEGMENT_RE), and
+        claims() each claim's from CLAIM_KEY_RE, so its base name is a safe file
+        name, and the names of one call are unique.
         """
         with tempfile.TemporaryDirectory(prefix=STAGING_PREFIX) as stage:
-            self._gcloud("read_segments", ["cp", "-I", stage + os.sep], input=("\n".join(urls) + "\n").encode())
+            self._gcloud(kind, ["cp", "-I", stage + os.sep], input=("\n".join(urls) + "\n").encode())
             parts = []
             for url in urls:
                 try:
@@ -622,7 +650,7 @@ class Gate:
                               errors="replace") as handle:
                         parts.append(handle.read())
                 except OSError:
-                    raise GateError("read_segments_failed_missing")
+                    raise GateError(f"{kind}_failed_missing")
         return parts
 
     def recording_model(self, recordings: Recordings) -> str:
@@ -651,6 +679,9 @@ class Gate:
             first = within(listed, min(FIRST_BYTES_PER_BUILD, left))
             if not first:
                 continue
+            # A first segment past the build budget (segments()) can be past what the tick has left.
+            if sum(size for _, size in first) > left:
+                break
             text = self.read_segments([url for url, _ in first])
             out.bytes_read += sum(size for _, size in first)
             run = run_roots(text, build, set(self.cases), recordings.model)
@@ -713,6 +744,7 @@ class Gate:
             summary.update(presubmit_builds_read=evidence.builds_read, presubmit_builds_examined=evidence.builds_examined,
                            presubmit_bytes_read=evidence.bytes_read,
                            off_layout=evidence.off_layout, future_builds=evidence.future_builds,
+                           oversized_segments=evidence.oversized_segments,
                            skipped_lines=evidence.skipped_lines,
                            absent_roots=[{"agent": agent, "root": root[:ROOT_SHOWN_CHARS], "prs": len(prs),
                                           "builds": len(evidence.absent_builds[(agent, root)])}

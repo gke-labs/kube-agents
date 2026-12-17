@@ -11,6 +11,7 @@ import time
 import unittest
 
 import rerecord_gate as G
+import spool
 
 CACHE = "replay-cache-bucket"
 SHADOW = "replay-shadow-bucket"
@@ -30,6 +31,8 @@ NEXT_GITHUB = {"name": "ci-kube-agents-eval-nightly", "mode": "next", "forge": "
 RERECORD_JOB = dict(NEXT_GITHUB, name="ci-kube-agents-replay-rerecord", commit="d" * 40)
 MODEL = "gemini/gemini-4-argon"
 OTHER_MODEL = "gemini/gemini-4-flash"
+# The largest segment the collector writes: closed once it reaches its size, so a line past it at most.
+COLLECTOR_SEGMENT_MAX = spool.SEGMENT_MAX_BYTES + G.MAX_LINE_CHARS
 
 
 def snowflake(epoch):
@@ -357,20 +360,49 @@ class GateTest(unittest.TestCase):
                          (False, G.NO_EVIDENCE, 2))
 
     def test_a_root_a_claimed_rerecord_could_not_record_does_not_trigger_again(self):
-        # Stacked pull requests share a prompt change main lacks: the re-record of main publishes without its root.
+        # Stacked pull requests share a prompt change main lacks: a re-record of main publishes without its root.
         self.nightly()
         self.two_prs(start=NOON - 4 * HOUR)
         status, summary = self.decide()
         self.assertEqual((summary["reason"], self.claims()), (G.NEW_ROOT, [f"rerecord-claims/{BUILD}.json"]))
-        self.claim("2132600000000000000", NOON - HOUR)
+        # The claiming job checked out main before its claim, so its own recording settles nothing.
         self.record(BUILD, 1, NOON + HOUR, {FRONT: 60, PLATFORM: 80}, job=RERECORD_JOB)
+        self.now = NOON + 2 * HOUR
+        self.two_prs(start=NOON + HOUR + 60)
+        second = snowflake(self.now)
+        self.assertEqual(self.decide(build=second)[1]["reason"], G.NEW_ROOT)
+        # The next re-record started after the first claim, so it ran main after it.
+        self.record(second, 1, NOON + 3 * HOUR, {FRONT: 60, PLATFORM: 80}, job=RERECORD_JOB)
         self.now = NOON + 4 * HOUR
-        self.two_prs(start=NOON + 2 * HOUR)
+        self.two_prs(start=NOON + 3 * HOUR + 60)
         status, summary = self.decide(dry_run=True)
-        self.assertEqual((summary["reason"], summary["claims_in_window"]), (G.NO_EVIDENCE, 2), summary)
-        self.two_prs(root=NEW_FRONT, agent="default", start=NOON + 3 * HOUR)
+        self.assertEqual((summary["reason"], summary["claims_in_window"], summary["settled_roots"]),
+                         (G.NO_EVIDENCE, 2, 1), summary)
+        self.two_prs(root=NEW_FRONT, agent="default", start=NOON + 3 * HOUR + 600)
         status, summary = self.decide(dry_run=True)
         self.assertEqual((summary["reason"], summary["agent"]), (G.NEW_ROOT, "default"), "another root still does")
+
+    def test_only_a_recording_whose_build_started_after_the_claim_settles_its_root(self):
+        # A night checks out at 00:00 and publishes later: its first record can follow a claim its checkout preceded.
+        midnight = NOON + 12 * HOUR
+        claimed = midnight + 65 * 60
+        for name, build, settled in (("checked out before the claim", snowflake(midnight), False),
+                                     ("started a second before the claim", snowflake(claimed - 1), False),
+                                     ("started a second after the claim", snowflake(claimed + 1), True),
+                                     ("a build id that dates nothing", "2200", False)):
+            with self.subTest(name):
+                self.setUp()
+                self.nightly(created=midnight - 23 * HOUR, build=snowflake(midnight - 24 * HOUR))
+                self.two_prs(start=midnight + HOUR // 2)
+                self.now = claimed
+                self.assertEqual(self.decide()[1]["reason"], G.NEW_ROOT)
+                self.record(build, 1, midnight + 90 * 60, {FRONT: 60, PLATFORM: 80})
+                for i in range(3):
+                    self.presubmit(midnight + 95 * 60 + i * 60, 103 + i, [("platform", NEW_PLATFORM, 5)])
+                self.now = midnight + 2 * HOUR
+                status, summary = self.decide(dry_run=True)
+                self.assertEqual((status, summary["reason"], summary["settled_roots"]),
+                                 (0, G.NO_EVIDENCE if settled else G.NEW_ROOT, int(settled)), summary)
 
     def test_a_claimed_root_still_triggers_until_a_recording_newer_than_the_claim_publishes(self):
         self.nightly()
@@ -382,7 +414,7 @@ class GateTest(unittest.TestCase):
     def test_a_claim_older_than_the_window_settles_nothing(self):
         # A recording newer than either claim lacks the root; only the claim inside max_age_hours settles it.
         gate = self.gate()
-        recordings = G.Recordings(roots={FRONT, PLATFORM}, started={"2100": NOON - 10 * HOUR})
+        recordings = G.Recordings(roots={FRONT, PLATFORM}, builds=[snowflake(NOON - 10 * HOUR)])
         self.buckets.now = self.now
         for name, created, settled in (("inside", NOON - 29 * HOUR, {NEW_PLATFORM}),
                                        ("outside", NOON - 31 * HOUR, set())):
@@ -616,6 +648,68 @@ class GateTest(unittest.TestCase):
                  2 * G.RECORDING_SAMPLE_BYTES)
         self.assertEqual(self.gate().recording_model(self.gate().recordings()), MODEL)
 
+    def pad_to(self, bucket, key, size):
+        """Grow an object, made empty if absent, to exactly `size` bytes with lines that are no request."""
+        path = os.path.join(self.buckets.root, bucket, key)
+        if not os.path.exists(path):
+            self.buckets.put(bucket, key, "")
+        filler = json.dumps({"event": "other", "pad": "x" * 1000}) + "\n"
+        need = size - os.path.getsize(path)
+        with open(path, "a") as handle:
+            handle.write(filler * (need // len(filler)))
+            tail = need % len(filler)
+            if tail:
+                handle.write("x" * (tail - 1) + "\n")
+        self.assertEqual(os.path.getsize(path), size)
+
+    def test_a_first_segment_the_collector_closed_by_size_is_read(self):
+        # spool.py closes a segment once it reaches SEGMENT_MAX_BYTES, so one closed by size is past the build budget.
+        self.nightly()
+        for build in (self.presubmit(NOON - 2 * HOUR, 101, [("platform", NEW_PLATFORM, 5)]),
+                      self.presubmit(NOON - 2 * HOUR + 60, 102, [("platform", NEW_PLATFORM, 5)])):
+            self.pad_to(SHADOW, f"replay-shadow/presubmit/{day(NOON)}/{build}/logs/"
+                                f"inference-replay-shadow-abc-1000-000001.jsonl", G.MAX_BYTES_PER_BUILD + 1)
+        status, summary = self.decide(dry_run=True)
+        self.assertEqual((status, summary["reason"], summary["presubmit_builds_read"]), (0, G.NEW_ROOT, 2), summary)
+
+    def test_a_recordings_first_segment_closed_by_size_is_read(self):
+        self.nightly()
+        self.two_prs()
+        self.pad_to(SHADOW, f"replay-shadow/nightly/{day(NOON - 11 * HOUR)}/2100/logs/p-1-000001.jsonl",
+                    G.MAX_BYTES_PER_BUILD + 1)
+        status, summary = self.decide(dry_run=True)
+        self.assertEqual((status, summary.get("recording_model"), summary["reason"]), (0, MODEL, G.NEW_ROOT), summary)
+
+    def test_a_segment_larger_than_the_collector_writes_is_skipped_and_counted(self):
+        self.nightly()
+        for pr in (101, 102):
+            build = self.presubmit(NOON - 2 * HOUR + pr, pr, [("platform", NEW_PLATFORM, 5)], seq=2)
+            self.pad_to(SHADOW, f"replay-shadow/presubmit/{day(NOON)}/{build}/logs/"
+                                f"inference-replay-shadow-abc-1000-000001.jsonl", COLLECTOR_SEGMENT_MAX + 1)
+        status, summary = self.decide(dry_run=True)
+        self.assertEqual((status, summary["reason"], summary.get("oversized_segments")), (0, G.NEW_ROOT, 2), summary)
+        self.assertLess(summary["presubmit_bytes_read"], G.FIRST_BYTES_PER_BUILD, "the oversized segments are not read")
+        build = snowflake(NOON - HOUR)
+        prefix = f"replay-shadow/presubmit/{day(NOON)}/{build}/logs/"
+        self.pad_to(SHADOW, prefix + "p-1-000001.jsonl", COLLECTOR_SEGMENT_MAX)
+        evidence = G.Evidence()
+        self.assertEqual(len(self.gate().segments(day(NOON), build, evidence)), 1, "one at the bound is read")
+        self.assertEqual(evidence.oversized_segments, 0)
+
+    def test_a_first_segment_larger_than_the_tick_has_left_stops_the_reading(self):
+        self.nightly()
+        for build in (self.presubmit(NOON - 2 * HOUR, 101, [("platform", NEW_PLATFORM, 5)]),
+                      self.presubmit(NOON - 2 * HOUR + 60, 102, [("platform", NEW_PLATFORM, 5)])):
+            self.pad_to(SHADOW, f"replay-shadow/presubmit/{day(NOON)}/{build}/logs/"
+                                f"inference-replay-shadow-abc-1000-000001.jsonl", 3 * G.FIRST_BYTES_PER_BUILD)
+        original = G.MAX_BYTES_PER_TICK
+        G.MAX_BYTES_PER_TICK = 2 * G.FIRST_BYTES_PER_BUILD
+        try:
+            status, summary = self.decide(dry_run=True)
+        finally:
+            G.MAX_BYTES_PER_TICK = original
+        self.assertEqual((summary["reason"], summary["presubmit_bytes_read"]), (G.NO_EVIDENCE, 0), summary)
+
     def test_a_recording_whose_model_cannot_be_read_is_an_error(self):
         self.record("2100", 1, NOON - 11 * HOUR, {FRONT: 60}, recording_model=None)
         self.two_prs()
@@ -640,6 +734,28 @@ class GateTest(unittest.TestCase):
                 self.assertEqual((status, summary["trigger"], summary["reason"], summary["error"]),
                                  (1, False, G.ERROR, expected))
                 self.assertEqual(self.claims(), [])
+
+    def test_a_claim_that_cannot_be_read_is_a_claim_read_error(self):
+        claim = "2132600000000000000"
+        for name, expected in (("refused", "read_claims_failed_permission_denied"),
+                               ("not copied", "read_claims_failed_missing")):
+            with self.subTest(name):
+                self.setUp()
+                self.nightly(build=snowflake(NOON - 11 * HOUR))
+                self.claim(claim, NOON - 12 * HOUR)
+                self.two_prs()
+
+                def run(kind, cmd, timeout, input=None, env=None):
+                    if kind == "read_claims" and name == "not copied":
+                        return subprocess.CompletedProcess(cmd, 0, b"", b"")
+                    return self.buckets(kind, cmd, timeout, input=input, env=env)
+
+                if name == "refused":
+                    self.buckets.fail["read_claims"] = "AccessDeniedException: 403 forbidden"
+                status, summary = self.decide(run=run)
+                self.assertEqual((status, summary["trigger"], summary["reason"], summary.get("error")),
+                                 (1, False, G.ERROR, expected), summary)
+                self.assertEqual(self.claims(), [f"rerecord-claims/{claim}.json"])
 
     def test_a_segment_the_copy_did_not_bring_is_an_error(self):
         self.nightly()
