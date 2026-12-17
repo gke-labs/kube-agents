@@ -1086,6 +1086,45 @@ class RepositoryVerbTest(unittest.TestCase):
         )
         self.assertEqual(self.remote_tip("rolling"), second)
 
+    def test_publish_to_an_existing_branch_passes_on_the_refusal_of_a_repository_with_another_name(self):
+        """Before the push, the broker lists the open proposals of the branch through the
+        forge. One refusal of that list is passed on, `RepositoryNameDiffers`, and the push
+        does not run. Each other failure of the list is logged, and the push runs."""
+
+        class FailingList(ProposingLocalForge):
+            labels = True
+
+            def __init__(self, root, failure):
+                super().__init__(root)
+                self.failure = failure
+
+            def proposal_list(self, api, repo, payload):
+                self.listed.append(dict(payload))
+                raise self.failure
+
+        work, answer = self.clone_locally()
+        git(work, "checkout", "--quiet", "-b", "rolling")
+        first = self.commit_in(work, "a.txt", "a\n", "a")
+        publish = {"repository": "local.test/acme/infra", "branch": "rolling", "target": "main"}
+        self.broker.publish({**publish, "baseRevision": answer["revision"], "bundleBase64": self.bundle_of(work, "rolling", answer["revision"])})
+        second = self.commit_in(work, "b.txt", "b\n", "b")
+        again = {**publish, "baseRevision": first, "bundleBase64": self.bundle_of(work, "rolling", first)}
+
+        refusing = FailingList(self.forges, providers.RepositoryNameDiffers())
+        self.broker.registry.hosts["local.test"] = refusing
+        with self.assertRaises(providers.RepositoryNameDiffers) as refused:
+            self.broker.publish(again)
+        self.assertEqual((502, "FORGE_REDIRECTED"), (refused.exception.status, refused.exception.fields.get("code")))
+        self.assertEqual([{"source": "rolling", "state": "open"}], refusing.listed)
+        self.assertEqual(self.remote_tip("rolling"), first)
+
+        failing = FailingList(self.forges, WorkspaceError("the forge call failed", status=500, code="FORGE_UNAVAILABLE"))
+        self.broker.registry.hosts["local.test"] = failing
+        with self.assertLogs(vcs_broker.LOGGER, level="WARNING"):
+            self.broker.publish(again)
+        self.assertEqual([{"source": "rolling", "state": "open"}], failing.listed)
+        self.assertEqual(self.remote_tip("rolling"), second)
+
     def test_publish_refuses_a_bundle_carrying_more_than_the_named_branch(self):
         work, answer = self.clone_locally()
         git(work, "checkout", "--quiet", "-b", "declared")
@@ -3865,9 +3904,13 @@ class CollaborationTest(unittest.TestCase):
             broker.proposal_list({"repository": "acme/infra", "page": 0})
         self.assertEqual(recorder.calls, [])
 
+    # The answer of the read of the repository, which comes before a list by branch.
+    THE_REPOSITORY = {"full_name": "acme/infra"}
+
     def test_proposal_list_asks_for_one_branch_rather_than_filtering_a_page(self):
-        broker, recorder = self.broker([])
+        broker, recorder = self.broker(self.THE_REPOSITORY, [])
         broker.proposal_list({"repository": "acme/infra", "source": "platform-agent/fix"})
+        self.assertEqual(["repos/acme/infra"], [call[4] for call in recorder.calls[:-1]])
         asked = recorder.calls[-1][4]
         self.assertIn("repos/acme/infra/pulls", asked)
         # Owner-qualified, so a fork carrying the same branch name cannot
@@ -3932,7 +3975,7 @@ class CollaborationTest(unittest.TestCase):
             }
 
         broker, recorder = self.broker(
-            [pull(9, ["other"]), pull(3, ["Audit:A1", "audit:remediation"])]
+            self.THE_REPOSITORY, [pull(9, ["other"]), pull(3, ["Audit:A1", "audit:remediation"])]
         )
         answer = broker.proposal_list(
             {
@@ -3943,8 +3986,11 @@ class CollaborationTest(unittest.TestCase):
                 "limit": 1,
             }
         )
-        self.assertEqual(len(recorder.calls), 1)
-        asked = urllib.parse.unquote(recorder.calls[0][4])
+        # The read of the repository, then one list call. The name of the
+        # request differs from the name of the answer only by letter case.
+        self.assertEqual(len(recorder.calls), 2)
+        self.assertEqual("repos/Acme/infra", recorder.calls[0][4])
+        asked = urllib.parse.unquote(recorder.calls[1][4])
         self.assertTrue(asked.startswith("repos/Acme/infra/pulls?"), asked)
         self.assertIn("head=Acme:fix", asked)
         # A full page, cut to the limit after the labels are matched: a limit
@@ -3971,16 +4017,16 @@ class CollaborationTest(unittest.TestCase):
 
         nodes = [pull(n) for n in range(10, 0, -1)]
         query = {"repository": "acme/infra", "state": "all", "labels": ["audit:a1"], "source": "fix", "limit": 4}
-        first, recorder = self.broker(nodes)
+        first, recorder = self.broker(self.THE_REPOSITORY, nodes)
         answer = first.proposal_list(query)
         self.assertEqual([p["number"] for p in answer["proposals"]], [10, 9, 8, 7])
         self.assertTrue(answer["truncated"])
-        second, recorder = self.broker(nodes)
+        second, recorder = self.broker(self.THE_REPOSITORY, nodes)
         answer = second.proposal_list({**query, "page": 2})
-        self.assertNotRegex(urllib.parse.unquote(recorder.calls[0][4]), r"[?&]page=")
+        self.assertNotRegex(urllib.parse.unquote(recorder.calls[1][4]), r"[?&]page=")
         self.assertEqual([p["number"] for p in answer["proposals"]], [6, 5, 4, 3])
         self.assertTrue(answer["truncated"])
-        third, _ = self.broker(nodes)
+        third, _ = self.broker(self.THE_REPOSITORY, nodes)
         answer = third.proposal_list({**query, "page": 3})
         self.assertEqual([p["number"] for p in answer["proposals"]], [2, 1])
         self.assertFalse(answer["truncated"])
@@ -4003,12 +4049,12 @@ class CollaborationTest(unittest.TestCase):
         newest = [pull(n, ["audit:a1"] if n == 150 else []) for n in range(150, 50, -1)]
         older = [pull(n, ["audit:a1"]) for n in (40, 30)]
         query = {"repository": "acme/infra", "state": "all", "labels": ["audit:a1"], "source": "fix", "limit": 2}
-        broker, recorder = self.broker(newest, older)
+        broker, recorder = self.broker(self.THE_REPOSITORY, newest, older)
         answer = broker.proposal_list(query)
         self.assertEqual([p["number"] for p in answer["proposals"]], [150, 40])
         self.assertTrue(answer["truncated"])
-        self.assertRegex(urllib.parse.unquote(recorder.calls[1][4]), r"[?&]page=2(&|$)")
-        broker, _ = self.broker(newest, older)
+        self.assertRegex(urllib.parse.unquote(recorder.calls[2][4]), r"[?&]page=2(&|$)")
+        broker, _ = self.broker(self.THE_REPOSITORY, newest, older)
         answer = broker.proposal_list({**query, "page": 2})
         self.assertEqual([p["number"] for p in answer["proposals"]], [30])
         self.assertFalse(answer["truncated"])

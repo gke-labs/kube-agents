@@ -267,8 +267,10 @@ validator check lands with the first stack that needs it:
    condition that needs a Standard cluster (a ComputeClass over a class-labelled pool, a
    `nodepools` priority) cannot occur there, and a condition Autopilot admission removes at create
    (it writes cpu and memory requests and an ephemeral-storage request and limit onto every
-   container of a Deployment's template) cannot be planted there; such a case is parked as
-   `FIXTURE_NOT_READY`, naming the issue that plants the fixture beside its gap issue. Before the
+   container of a Deployment's template) cannot be planted there. Such a case either creates a
+   cluster of its own in its stack, as `node-nf-conntrack-table-saturation` and
+   `security-workload-identity-off-baseline` do, or is parked as `FIXTURE_NOT_READY`, naming the
+   issue that plants the fixture beside its gap issue. Before the
    card, a server-side dry run of the manifest on the host type (`kubectl create --dry-run=server
 -o yaml`) lists what admission adds or changes; a safeguard reads its value from there.
 6. A namespace-scoped plant calls `bench/tf/modules/namespaced-plant` and holds only its manifest.

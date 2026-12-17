@@ -715,6 +715,22 @@ MUTATIONS: list[Mutation] = [
         "the permit, which names no proposal, to keep it off a person's",
     ),
     Mutation(
+        "A3-github-branch-list-without-the-repository-read",
+        "agents/platform/scripts/providers/github/forge.py",
+        ("            if self.transport == TRANSPORT_THAT_FOLLOWS_A_REDIRECT:\n", "            if False:\n"),
+        "test_A3_a_github_list_by_branch_reads_the_named_repository",
+        "list the proposals of a branch with no read of the repository first, "
+        "as the list with no branch does",
+    ),
+    Mutation(
+        "A3-github-branch-list-refusal-logged-at-a-publish",
+        "agents/platform/scripts/vcs_broker.py",
+        ("        except RepositoryNameDiffers:\n            raise\n", ""),
+        "test_A3_a_github_list_by_branch_reads_the_named_repository",
+        "log the refusal of the adapter at the list before the push of a "
+        "publish, as each other failure of that list is logged",
+    ),
+    Mutation(
         "A3-profile-write-any-tasks",
         "agents/platform/scripts/credential_proxy.py",
         ("                    refusal, fresh_branch = self._profile_task_bar(principal, verb, payload, task_key)\n",

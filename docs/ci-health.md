@@ -1434,15 +1434,16 @@ line: the coverage-gap line already covers an uncovered domain. Locally,
 
 ## The Validated page
 
-The dashboard's Validated page (`validated.html`) shows the newest GA release
+The dashboard's Validated page (`validated.html`) shows the newest release
 the validated-capabilities lane has graded, not the newest release tag:
 releases ship daily and the lane runs weekly, so the newest tag usually has no
 build yet. The collect reads it with `--validated-capabilities`
 (`scripts/eval_dashboard/validated_capabilities.py`) into data.json's
 `validated_capabilities` ([SCHEMA.md](../scripts/eval_dashboard/SCHEMA.md)),
 and the render and publish ship it with the other pages. The release and its
-commit come from the highest GA release that each lane job's newest
-`release-under-test.json` names, and its builds
+commit come from the highest release that each lane job's newest
+`release-under-test.json` names, a release candidate (`1.0.0-rc.1`) ordering
+before its GA, and its builds
 are copied with `validated_capabilities_list`'s fetch, bounded below by the
 commit's time in the checkout. Per suite case, the page shows whether it is
 validated, whether it is a declared gap, and its scored runs, passes, fails,
@@ -1677,7 +1678,9 @@ slot), a rollout the next reconcile finishes; for one not ready (the orphaned-sn
 roles, which the GCE compute audit ignores for 91 days, and the finished-Job family, which the
 waste audit ignores for 7), the `ready_after_hours` line
 with the time the clock passes (`… 240.0 hours old; ready at 2027-02-15T…`), read and
-in shape, which no re-apply moves and the drift condition never counts; for one not checked, why (the reader
+in shape, or, for `version-offered-off-channel` on a `seeded-b` master REGULAR still lists, the
+`offered_off_channel` line with no time (`… on REGULAR's roster, so the route check is not
+exercised; ready once REGULAR drops it from its roster`), a state only the provider's roster changes, which no re-apply clears and the drift condition never counts; for one not checked, why (the reader
 could not be impersonated, the runner could not list or reach the cluster, its
 read failed). One assertion this job never makes: the `declared-*` roles
 assert the pool repository's declared-intent note, and the job holds no
@@ -1794,17 +1797,25 @@ reconcile resets the VM after each project; a `rotated-console-vm` line reading
 `serial_contains` drift a re-apply does not clear — the reconcile plans nothing for a VM
 that is already there and never resets this one — and the remedy is a one-off hand reset
 (`gcloud compute instances reset serial-flood-<prefix>`), which re-runs the startup script
-and whose flood pass restores the designed state within about five minutes; and when every drift line on the incident is one no re-apply clears,
+and whose flood pass restores the designed state within about five minutes; a
+`version-offered-off-channel` line reading `offered_off_channel` with "offered by no route" keeps
+the re-apply advice, and the health box (not the Chat message) adds a note that the re-apply
+clears it only when `validMasterVersions` lists a newer patch of the same minor that REGULAR does
+not and that is not newer than REGULAR's newest patch of it (no upper limit when REGULAR lists no
+patch of that minor), and that nothing clears it until the provider ships one (a master on
+REGULAR's roster is never a drift line: the scan reads that role not ready); and when every drift line on the incident is one no re-apply clears,
 keyed on its assertion rather than its role, the Chat message and the health box's advice say
 so and name the remedy instead: an `age_hours_ge` line, seeded-c's `createTime` under the
 24-hour age gate, clears itself at `createTime` plus 24 hours and the advice gives that time
-to retest after, and a `version-laggard` line reading `not_ahead_of_channel` with "newer than
-every", a master ahead of its channel, clears when REGULAR ships a newer patch of the minor `seeded_b_pin.py` holds, or sooner when seeded-b is
-re-created under a lease, and a `declared-*` line reading `as_seeded`, the pool repository's
+to retest after, and a `version-laggard` or `version-offered-off-channel` line reading
+`not_ahead_of_channel` with "newer than every", a master ahead of its channel, clears when REGULAR ships a newer patch of the minor `seeded_b_pin.py` holds, or sooner when seeded-b is
+re-created under a lease (a re-created seeded-b lands on a lag-minor patch `validMasterVersions`
+lists and REGULAR does not when there is one, and otherwise reads
+`version-offered-off-channel` not ready until REGULAR drops its patch), and a `declared-*` line reading `as_seeded`, the pool repository's
 declared-intent note not the one provisioning seeds (reachable from a hand-published document
 only, since this job reads no repository), clears when the pool owner runs the command the drift
 line names, which prints the replace command; one ordinary drift line beside them keeps the re-apply advice, the
-issue lists both as exceptions, and a hand run of `hack/fleet_reconcile.py --drifted` skips a
+issue lists the `age_hours_ge`, `not_ahead_of_channel` and `as_seeded` lines as exceptions, and a hand run of `hack/fleet_reconcile.py --drifted` skips a
 project whose only drift is these) — and the
 line "Filed automatically by the smoke health bot; the daily reconcile re-applies
 the stack in the projects named, and the bot comments here when a scan reads

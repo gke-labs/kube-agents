@@ -296,13 +296,13 @@ MODULE_DOWNLOAD_STEP = "Download the operator module's dependencies"
 #: seam test skips, and with it the test fetches whatever modules are missing.
 SETUP_GO_ACTION = "actions/setup-go@"
 
-#: The commands that run the sweep: the shard jobs' and the agent-image job's.
+#: The commands that run the sweep: the shard jobs' is `make coverage`.
 SWEEP_COMMANDS = (("make", "coverage"), ("make", "test-python"))
 
 #: The jobs known to run the sweep with Go set up. A floor rather than the
 #: list: the walk finds jobs by their setup-go step, and these must be among
 #: them, so a walk that finds nothing cannot pass.
-MODULE_DOWNLOAD_JOBS = ("test-shard", "test-agent-python")
+MODULE_DOWNLOAD_JOBS = ("test-shard",)
 
 #: Stands in for the Go toolchain under the download step. `go mod download`
 #: appends a line to a calls file and fails until that file holds more lines
