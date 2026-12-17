@@ -2,9 +2,10 @@
 
 Run: python3 -m unittest discover -s deploy/docker/patches -p 'test_*.py' -t deploy/docker/patches
 
-The gate reads the child's process summary right after Popen. These tests stand
-in for /proc with a child whose command line is empty until its exec is seen,
-which is the race that failed image builds at random.
+Popen can return before the child's exec, while its command line is still
+empty, so the gate must wait for the exec before reading the child's process
+summary. These tests stand in for /proc with a child whose command line reads
+empty for a set number of reads.
 """
 
 import contextlib
@@ -24,11 +25,11 @@ def _patched_spawn_async_diagnostic():
 
 
 class _Child:
-    """A child whose command line reads empty until its exec has been observed once."""
+    """A child whose command line reads empty for its first reads_before_exec reads."""
 
     def __init__(self, reads_before_exec: int):
         self.reads_before_exec = reads_before_exec
-        self.execed = False
+        self.execed = reads_before_exec == 0
 
     def read_cmdline(self, pid: int) -> str:
         if self.reads_before_exec > 0:
@@ -62,6 +63,8 @@ forensics, verify = _import_verify_with_fake_gateway()
 class VerifyTest(unittest.TestCase):
     def _run(self, child: _Child) -> tuple[int, str]:
         stderr = io.StringIO()
+        # create=True lets these tests run against a gate without the wait, so
+        # its red is the build's failure rather than an AttributeError.
         with (
             mock.patch.object(forensics, "_proc_summary", child.proc_summary),
             mock.patch.object(verify, "_read_cmdline", child.read_cmdline, create=True),
