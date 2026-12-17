@@ -124,32 +124,55 @@ func TestARepositoryOfAnEntryHasNoRowWithoutAForgeDeclaration(t *testing.T) {
 	}
 }
 
-// The message names a limited count of repositories and counts the rest, and
-// it has its place between the entries that a row does not take and the
-// entries that the operator does not use.
-func TestTheMessageNamesALimitedCountOfRepositoriesWithNoRow(t *testing.T) {
+// The message names the repositories that fit in its budget, in their order,
+// and counts the rest. It has its place between the entries that a row does
+// not take and the entries that the operator does not use. With the largest
+// list and the longest texts, the message stays below what the CRD stores.
+func TestTheMessageNamesTheRepositoriesWithNoRowThatFit(t *testing.T) {
 	var noRow []string
-	for i := range unattendedWritesNoRowMaxNamed + 2 {
-		noRow = append(noRow, fmt.Sprintf("entry: acme/repository-%02d on the forge gone at github.com (a reason)", i))
+	for i := range 100 {
+		noRow = append(noRow, fmt.Sprintf("entry: acme/%s-%03d on the forge gone at github.com (a reason)", strings.Repeat("r", 40), i))
 	}
 	message := unattendedWriteProblems{noRow: noRow}.message()
+	named := 0
 	for i, item := range noRow {
-		if named := strings.Contains(message, item); named != (i < unattendedWritesNoRowMaxNamed) {
-			t.Errorf("the repository %d is named: %v", i, named)
+		if !strings.Contains(message, item) {
+			continue
+		}
+		if named != i {
+			t.Fatalf("the message names the repository %d and not the repository %d", i, named)
+		}
+		named++
+	}
+	if named == 0 || named == len(noRow) {
+		t.Fatalf("the message names %d of %d repositories, want a part of them", named, len(noRow))
+	}
+	if want := fmt.Sprintf(", and %d more", len(noRow)-named); !strings.HasSuffix(message, want) {
+		t.Errorf("the message ends %q, want %q", message[len(message)-40:], want)
+	}
+	if few := (unattendedWriteProblems{noRow: noRow[:3]}).message(); strings.Contains(few, "more") {
+		t.Errorf("three short repositories fit, and the message counts a rest: %q", few)
+	}
+
+	// The largest list: 64 entries of 32 repositories. The text of one
+	// repository holds a path of 512 characters four times.
+	const (
+		mostEntries, mostRepositories = 64, 32
+		conditionMessageMax           = 32768
+	)
+	long := strings.Repeat("p", 512)
+	worst := unattendedWriteProblems{}
+	for e := range mostEntries {
+		name := fmt.Sprintf("%s-%02d", strings.Repeat("e", 60), e)
+		worst.unknown = append(worst.unknown, name)
+		worst.cut = append(worst.cut, fmt.Sprintf(unattendedWriteFamilyFormat, name, agentv1alpha1.AgentScheduleWriteFamilyProposal))
+		worst.unused = append(worst.unused, unattendedWriteUnused{name: name, why: unattendedWriteUnusedBeforeInForce})
+		for range mostRepositories {
+			worst.noRow = append(worst.noRow, fmt.Sprintf(unattendedWritesNoRowFormat, name, long, strings.Repeat("f", 63), strings.Repeat("h", 253), long+long+long))
 		}
 	}
-	if !strings.HasSuffix(message, ", and 2 more") {
-		t.Errorf("the message = %q, want it to count the 2 repositories that it does not name", message)
-	}
-	if atTheLimit := (unattendedWriteProblems{noRow: noRow[:unattendedWritesNoRowMaxNamed]}).message(); strings.Contains(atTheLimit, "more") {
-		t.Errorf("at the limit the message counts a rest: %q", atTheLimit)
-	}
-	// The documented text of the condition gives the limit as a number.
-	documented := fmt.Sprintf("It names up to %d of them", unattendedWritesNoRowMaxNamed)
-	if !slices.ContainsFunc(platformAgentConditionDocs, func(doc conditionDoc) bool {
-		return doc.Type == builtinSchedulesConditionType && strings.Contains(doc.Meaning, documented)
-	}) {
-		t.Errorf("the documented meaning of the %s condition does not say %q", builtinSchedulesConditionType, documented)
+	if got := len(worst.message()); got >= conditionMessageMax {
+		t.Errorf("the message of the largest list has %d characters, want fewer than %d", got, conditionMessageMax)
 	}
 
 	all := unattendedWriteProblems{

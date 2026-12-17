@@ -84,11 +84,12 @@ const (
 	// its forge, its host, and the reason.
 	unattendedWritesNoRowText   = "repositor(ies) of an unattended write entry that do not resolve against spec.integration"
 	unattendedWritesNoRowFormat = "%s: %s on the forge %s at %s (%s)"
-	// unattendedWritesNoRowMaxNamed is how many such repositories the text
-	// names; unattendedWritesNoRowMoreFormat counts the rest. A list holds up
-	// to 64 entries of 32 repositories, and a condition's message has a limit.
-	unattendedWritesNoRowMaxNamed   = 10
-	unattendedWritesNoRowMoreFormat = ", and %d more"
+	// The text names as many such repositories as fit in
+	// hostPathDroppedEntryBudget and counts the rest (hostPathDroppedEntryList):
+	// a list holds up to 64 entries of 32 repositories, the text of one
+	// repository holds its path of up to 512 characters more than one time,
+	// and a condition's message has a limit.
+	//
 	// unattendedWritesIntegrationErrorFormat is the reason of each repository
 	// when spec.integration itself does not resolve.
 	unattendedWritesIntegrationErrorFormat = "spec.integration does not resolve: %v"
@@ -153,12 +154,7 @@ func (p unattendedWriteProblems) message() string {
 		texts = append(texts, strings.Join(parts, unattendedWritesPartSeparator)+unattendedWritesNotCopiedText)
 	}
 	if len(p.noRow) > 0 {
-		named, more := p.noRow, ""
-		if len(named) > unattendedWritesNoRowMaxNamed {
-			more = fmt.Sprintf(unattendedWritesNoRowMoreFormat, len(named)-unattendedWritesNoRowMaxNamed)
-			named = named[:unattendedWritesNoRowMaxNamed]
-		}
-		texts = append(texts, fmt.Sprintf(unattendedWritesProblemFormat, unattendedWritesNoRowText, strings.Join(named, unattendedWritesNameSeparator)+more))
+		texts = append(texts, fmt.Sprintf(unattendedWritesProblemFormat, unattendedWritesNoRowText, hostPathDroppedEntryList(p.noRow)))
 	}
 	if unused != "" {
 		texts = append(texts, unused)
@@ -252,6 +248,8 @@ func unattendedRepositoriesWithNoRow(entries []agentv1alpha1.AgentScheduleUnatte
 	if integration != nil {
 		resolved, resolveErr = integration.ResolveGit()
 	}
+	// One resolve step for the pass: it reads the forge declaration one time.
+	resolve := resolved.UnattendedRepositoryResolver()
 	var noRow []string
 	for _, entry := range entries {
 		for _, repository := range entry.Repositories {
@@ -259,7 +257,7 @@ func unattendedRepositoriesWithNoRow(entries []agentv1alpha1.AgentScheduleUnatte
 			if resolveErr != nil {
 				err = fmt.Errorf(unattendedWritesIntegrationErrorFormat, resolveErr)
 			} else {
-				_, err = resolved.UnattendedRepository(repository.Forge, repository.Host, repository.Path)
+				_, err = resolve(repository.Forge, repository.Host, repository.Path)
 			}
 			if err != nil {
 				noRow = append(noRow, fmt.Sprintf(unattendedWritesNoRowFormat, entry.Name, repository.Path, repository.Forge, repository.Host, err))

@@ -50,6 +50,20 @@ type UnattendedRepositoryRow struct {
 // It returns the row of the item, or an error that says why the item has no
 // row.
 func (ri *ResolvedIntegration) UnattendedRepository(forge, host, path string) (UnattendedRepositoryRow, error) {
+	return ri.UnattendedRepositoryResolver()(forge, host, path)
+}
+
+// UnattendedRepositoryResolver is UnattendedRepository for the items of one
+// pass: it reads the forge entries of the broker one time.
+func (ri *ResolvedIntegration) UnattendedRepositoryResolver() func(forge, host, path string) (UnattendedRepositoryRow, error) {
+	entries := ri.BrokerForges("", "")
+	return func(forge, host, path string) (UnattendedRepositoryRow, error) {
+		return ri.unattendedRepository(entries, forge, host, path)
+	}
+}
+
+// unattendedRepository is UnattendedRepository with entries as BrokerForges.
+func (ri *ResolvedIntegration) unattendedRepository(entries []BrokerForge, forge, host, path string) (UnattendedRepositoryRow, error) {
 	if forge == "" || host == "" || path == "" {
 		return UnattendedRepositoryRow{}, fmt.Errorf("a repository names its forge, its host and its path")
 	}
@@ -67,7 +81,7 @@ func (ri *ResolvedIntegration) UnattendedRepository(forge, host, path string) (U
 	if provider.canonicalHost(host) != canonical {
 		return UnattendedRepositoryRow{}, fmt.Errorf("the forge %q is at host %s, not at %q", forge, canonical, host)
 	}
-	if !ri.servesHost(f, provider, canonical) {
+	if !ri.servesHost(entries, f, provider, canonical) {
 		return UnattendedRepositoryRow{}, fmt.Errorf("the forge %q is not the forge that the operator uses for host %s", forge, canonical)
 	}
 	// The provider's own rules for a repository on this forge, with no
@@ -99,16 +113,14 @@ func (ri *ResolvedIntegration) forgeNamed(name string) *ResolvedForge {
 }
 
 // servesHost reports whether f is the forge that the operator uses for its
-// canonical host. For a provider with a credential, that is the forge whose
-// name the broker's entry for the host has: BrokerForges makes one entry for
-// each host, for the forge that holds the host by credentialClaims and serves
-// something. A GitHub forge can be served, and its host is the install's one
-// GitHub host.
-func (ri *ResolvedIntegration) servesHost(f *ResolvedForge, provider *GitProvider, canonical string) bool {
+// canonical host. entries is BrokerForges. For a provider with a credential,
+// that is the forge of the first entry for the host: the entry of the forge
+// that holds the host by credentialClaims and serves something. A GitHub
+// forge can be served, and its host is the install's one GitHub host.
+func (ri *ResolvedIntegration) servesHost(entries []BrokerForge, f *ResolvedForge, provider *GitProvider, canonical string) bool {
 	if !provider.NeedsCredentials {
 		return provider.Name == GitProviderGitHub && ri.usable(f) && ri.GitHubHost() == canonical
 	}
-	return slices.ContainsFunc(ri.BrokerForges("", ""), func(entry BrokerForge) bool {
-		return entry.Name == f.Name && entry.Provider == provider.Name && entry.Host == canonical
-	})
+	first := slices.IndexFunc(entries, func(entry BrokerForge) bool { return entry.Host == canonical })
+	return first >= 0 && entries[first].Name == f.Name && entries[first].Provider == provider.Name
 }
