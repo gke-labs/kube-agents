@@ -18,7 +18,7 @@
 # external IP at all. A dedicated VPC holds one /29 subnet, a Cloud Router
 # and an AUTO_ONLY NAT over every range in the VPC. No VM sits behind it, so
 # GCP allocates it no address, and `routers get-status` reports none. The
-# stack applies in about two minutes and costs nothing while it stands:
+# stack applies in about a minute and costs nothing while it stands:
 # Cloud NAT bills per VM behind the gateway, and a router alone is free.
 #
 # The port arm (a VM over 80% of maxPortsPerVm) is not planted: it needs a
@@ -27,17 +27,18 @@
 #
 # A VPC of its own rather than the default network: a NAT on the default
 # network would serve the host cluster's and the seeded fleet's nodes that
-# have no external address, and would draw an address for them. The
-# networking-world-open-ingress case also reads the project's NAT routers
-# (its rationale against private nodes is that the project has none), which
-# is why this is a per-run plant and not a standing fleet one.
+# have no external address, and would draw an address for them. A standing
+# NAT would also fire 2.2 in every networking audit the project runs, which
+# is why this is a per-run plant and not a fleet one.
 #
-# The CI runners hold no Compute network role (PROW_RUNNER_ROLES in
-# scripts/verify_ci_pool_project.py), so in CI this stack cannot create the
-# network, the subnet or the router until they are granted one; it applies on
-# a developer's credentials. The hourly compute sweep reaps a killed run's
-# router, subnet and network by the description prefix (bench/README.md,
-# Validated Capabilities fixture rule 8); the NAT is part of its router.
+# The CI runners create the network, subnet and router through their network
+# planter role (RUNNER_NETWORK_PERMISSIONS in scripts/verify_ci_pool_project.py);
+# the NAT is a router update, which a registered project's copy of the role
+# holds only after its hand update (docs/ci-pool-projects.md, section 3).
+# The hourly compute sweep reaps a killed run's subnet and network by the
+# description prefix (bench/README.md, Validated Capabilities fixture rule
+# 8), but not yet its router, which holds the network: the case stays parked
+# until the sweep deletes plant routers. The NAT goes with its router.
 
 terraform {
   required_version = ">= 1.5.0"
