@@ -220,6 +220,46 @@ class TestAuditCanaryCompare(unittest.TestCase):
         live = envelope(LIVE, "2026-08-26T06:45:00+00:00", [])
         self.assertEqual(self.verdict_of(canary, live), compare.UNREAD)
 
+    def test_a_live_run_that_covered_no_check_is_no_data_not_a_match(self):
+        # #10249: clusters audited on both sides, no check covered on either.
+        canary = envelope(CANARY, "2026-08-26T06:40:00+00:00", [], shadow=True, checks=())
+        live = envelope(LIVE, "2026-08-26T06:45:00+00:00", [], checks=())
+        self.assertEqual(self.verdict_of(canary, live), compare.NO_DATA)
+
+    def test_a_canary_that_covered_checks_beside_a_live_run_that_covered_none_is_no_data(self):
+        canary = envelope(CANARY, "2026-08-26T06:40:00+00:00", [], shadow=True)
+        live = envelope(LIVE, "2026-08-26T06:45:00+00:00", [], checks=())
+        self.assertEqual(self.verdict_of(canary, live), compare.NO_DATA)
+
+    def test_no_data_is_never_parity_and_exits_one(self):
+        self.write(CANARY, "20260826T062000.000000Z", envelope(CANARY, "2026-08-26T06:40:00+00:00", [], shadow=True, checks=()), task="t-26")
+        self.write(LIVE, "20260826T062100.000000Z", envelope(LIVE, "2026-08-26T06:45:00+00:00", [], checks=()))
+        self.add_run("t-26", "2026-08-26T06:20:00Z")
+        code, out = self.main()
+        self.assertEqual(out[0]["comparison"]["live"]["checks_covered"], 0)
+        self.assertIn(compare.NO_DATA, compare.NOT_COMPARED)
+        self.assertNotEqual(compare.NO_DATA, compare.MATCH)
+        self.assertEqual(code, compare.EXIT_SOME_UNREAD)
+
+    def test_a_reader_that_predates_the_covered_count_is_no_data(self):
+        payload = {
+            "live": {"clusters_audited": {"total": 1}},
+            "live_only": {}, "canary_only": {},
+        }
+        run = {"taskID": "t-1", "completionTime": "2026-08-26T06:21:00Z"}
+        self.assertEqual(compare.verdict(run, payload), compare.NO_DATA)
+
+    def test_a_matching_run_reports_what_each_side_covered(self):
+        canary = envelope(CANARY, "2026-08-26T06:40:00+00:00", [], shadow=True)
+        live = envelope(LIVE, "2026-08-26T06:45:00+00:00", [])
+        self.write(CANARY, "20260826T062000.000000Z", canary, task="t-26")
+        self.write(LIVE, "20260826T062100.000000Z", live)
+        self.add_run("t-26", "2026-08-26T06:20:00Z")
+        _, out = self.main()
+        self.assertEqual(out[0]["comparison"]["live"]["checks_covered"], 2)
+        self.assertEqual(out[0]["comparison"]["canary"]["checks_covered"], 2)
+        self.assertEqual(compare.row(out[0]["run"], out[0]["comparison"])["verdict"], compare.MATCH)
+
     def test_a_run_with_no_task_is_not_compared_and_exits_one(self):
         self.schedule["status"]["recentRuns"].append(
             {"slotTime": "2026-08-26T06:20:00Z", "completionTime": "2026-08-26T06:21:00Z", "outcome": "Lost"}
