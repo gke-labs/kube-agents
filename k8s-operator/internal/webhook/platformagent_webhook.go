@@ -113,6 +113,15 @@ const (
 	operatorNamespaceWarnFmt    = "this PlatformAgent is in namespace %[2]q, not the operator's namespace %[1]q, where the Role that carries the operator's write verbs is bound. It is reconciled only while %[2]q and %[3]q hold a copy of that Role and a RoleBinding to it; a new PlatformAgent outside %[1]q is refused"
 )
 
+// minterListNotCheckedWarnFmt is the admission warning when the token
+// minter's size check could not be made: a ConfigMap could not be read, or
+// the spec adds GitHub repositories while a stored repository list does not
+// parse or the GitHub organisation cannot be read from the spec (which the
+// checks above refuse on their own). The save is admitted on this check: it
+// is about capacity, and the reconcile makes it again and is the one that
+// holds.
+const minterListNotCheckedWarnFmt = "the repository list was not checked against the token minter's size (%v). The operator makes the check when it reconciles: it reports a list that does not fit on the Ready condition, and does not render this spec while the check cannot be made"
+
 // maxStorageSize is the largest spec.storage.size: 64TiB is the largest
 // persistent disk. A larger value is a typo (Ei for Gi, say) that would patch
 // both claims to a size no disk can reach, and a claim cannot shrink back.
@@ -594,6 +603,24 @@ func (v *PlatformAgentCustomValidator) validatePlatformAgent(ctx context.Context
 		return nil, err
 	}
 	allErrs = append(allErrs, memberErrs...)
+
+	// 10. The token minter can hold a policy for each GitHub repository the
+	// declaration adds (controller.MinterListRefusal). Asked on a create and
+	// on a change to spec.integration only: the operator's own finalizer and
+	// annotation writes pass through this webhook, and the reconcile reports
+	// a stored spec it refuses on the Ready condition. A ConfigMap that
+	// cannot be read admits the save with a warning: an error returned here
+	// is a denial whatever the failurePolicy, and this is a capacity check
+	// the reconcile repeats.
+	if v.Client != nil && (oldObj == nil || !equality.Semantic.DeepEqual(oldObj.Spec.Integration, platformAgent.Spec.Integration)) {
+		refusal, err := controller.MinterListRefusal(ctx, v.Client, platformAgent)
+		if err != nil {
+			platformagentlog.Error(err, "the token minter size check could not be made; admitting without it", "name", platformAgent.Name)
+			warnings = append(warnings, fmt.Sprintf(minterListNotCheckedWarnFmt, err))
+		} else if refusal != "" {
+			allErrs = append(allErrs, field.Forbidden(integrationFieldRoot.Child("repositories"), refusal))
+		}
+	}
 
 	if len(allErrs) > 0 {
 		return warnings, apierrors.NewInvalid(

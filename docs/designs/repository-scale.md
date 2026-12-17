@@ -6,7 +6,8 @@ section 15 lists, and so are the issue poll's
 walk and its one listing on the per-repository path (sections 7 and 6.3), the batch verb of section
 6.1 with section 6.6's per-repository answers, which no job calls yet,
 the lag and listing-age series of section 9, the web console of section 8, as section 8.1
-describes it, and the pinned-bases file of section 4; nothing else in this document is. It extends
+describes it, the pinned-bases file of section 4, and the limit, which section 17 records as built
+at 2,000 with a refusal where sections 2 and 4 say 800; nothing else in this document is. It extends
 section 6 of [`version-control-support.md`](version-control-support.md), which
 owns the `forges` and `repositories` lists, and it changes five statements of
 [`proposal-outcome-readings.md`](proposal-outcome-readings.md), listed in section 6.4.
@@ -15,7 +16,7 @@ owns the `forges` and `repositories` lists, and it changes five statements of
 
 | Decision              | What changes                                                                                                                                                                                                                                                                                                                     | Section |
 | --------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------- |
-| The limit             | `spec.integration.repositories` accepts 800 entries instead of 64.                                                                                                                                                                                                                                                               | 4       |
+| The limit             | `spec.integration.repositories` accepts 2,000 entries instead of 64, and a GitHub list the token minter cannot hold is refused whole. Sections 1 to 16 were written for 800; section 17 says what changed.                                                                                                                       | 4, 17   |
 | One budget            | The credential broker counts every forge API call the agent's jobs make against the forge's rate limit, spreads what is left over the window, and makes less important jobs wait first.                                                                                                                                          | 5       |
 | Fewer calls           | One request covers many repositories on GitLab; unchanged listings are free on GitHub, if section 6.2 holds with minted tokens; on the per-repository path the poll makes one issue call instead of two; two jobs share one listing of open proposals, and the readings sweep lists a repository only when that listing changed. | 6       |
 | Each job              | The issue poll, the conversation sweep, the readings sweep, the incident pull request count, the runbook lookup, the fleet audit's declared-intent search and the preflight printout each change as section 7 says.                                                                                                              | 7       |
@@ -1780,7 +1781,7 @@ fleet-audit cases that read declared intent keep passing on the folder.
 3. The background job that keeps the folder, and the runbook lookup and the fleet audit's
    declared-intent search on it.
 4. The preflight printout with its instruction text, and the web console.
-5. The limit, 64 to 800, with the docs table and the scale run as its evidence.
+5. The limit, 64 to 2,000 (section 17), with the docs table and the scale run as its evidence.
 
 The limit is last, so that an install is not invited past 64 while any consumer of the list
 cannot take it. Until step 5 an install stays at 64 or fewer and gets the changes of steps 2 to
@@ -1970,3 +1971,331 @@ The broker already keeps a third set, `project_repos`, beside the managed and co
 changes how many it holds and how the list is walked. A repository in any role counts toward the
 same limit of 800, and a job that walks the project set takes a priority and a position like the
 ones here.
+
+## 17. The limit as built: 2,000, and a refusal for the token minter
+
+Sections 2 and 4 set the limit at 800 because of the token minter's ConfigMap. The limit as built
+is 2,000, and the minter's size is handled by refusing a list that does not fit. This section
+replaces the number in those sections; the rest of the document reads the same with 2,000 for 800.
+
+### Two numbers
+
+| Install                                       | Repositories it can declare                                                      | What sets the number                          |
+| --------------------------------------------- | -------------------------------------------------------------------------------- | --------------------------------------------- |
+| Stored-token forge (GitLab, Gitea, Bitbucket) | 2,000                                                                            | `maxItems` on `spec.integration.repositories` |
+| GitHub, through the token minter              | 2,000 at most, and only as many as the minter policy ConfigMap holds (see below) | The API server's 1 MiB limit on a ConfigMap   |
+
+2,000 and not more because nothing larger was asked for and the consumers of the list were sized
+and tested at it. The schema would take more: the API server estimates the cost of each validation
+rule from `maxItems`, and an offline run of its own check accepts the PlatformAgent CRD up to
+18,148 entries, where the rule "every repository names a declared forge" reaches its budget. With
+`maxItems` removed it refuses the CRD, 51.8 times over on a `baseBranch` rule. The proof for 2,000
+is the API server itself: on envtest 1.36.0 it installs the CRD, accepts a PlatformAgent with
+exactly 2,000 repositories that each name the last of 16 forges, and refuses 2,001.
+
+### What fits with the GitHub token minter
+
+The operator writes one policy per same-organisation GitHub repository into ConfigMap
+`github-token-minter-config`. The API server holds a ConfigMap to 1 MiB of data and 256 KiB of
+annotations. With the chart's base policy (757 bytes), measured from the operator's own rendering:
+
+| Repository name length | Managed policy | Managed repositories that fit | Read-only policy (context, project) |
+| ---------------------- | -------------- | ----------------------------- | ----------------------------------- |
+| 10 characters          | 769 bytes      | about 1,360                   | 278 bytes                           |
+| 40 characters          | 859 bytes      | about 1,220                   | 308 bytes                           |
+| 100 characters         | 1,039 bytes    | about 1,010                   | 368 bytes                           |
+
+Section 4's "near 950" assumed 1.08 KiB a policy, which is the 100-character case. A read-only
+policy is about a third the size, so a GitHub list of 2,000 fits when most of it is context
+repositories. The number depends on the install's base policy and names, so no fixed number is
+written into the code: the check below uses the size computation the policy sync already has.
+
+### The refusal
+
+Before this step, the operator handled a ConfigMap past the limit by withholding the policies of
+new repositories and reporting `Degraded` with reason `MinterPolicyOverLimit`. The repositories
+were still added to the agent's lists, so the agent was told about repositories it could not get a
+token for. Nobody reached that state while the list stopped at 64. With 2,000 it is one edit away,
+so a list that does not fit is now refused whole, early, and none of it is rendered.
+
+One rule decides (`minterListVerdict`), and two callers use it:
+
+- **The admission webhook**, where it is on. A create, or an update that changes
+  `spec.integration`, is rejected. The error is on `spec.integration.repositories`. An edit that
+  adds nothing to the lists is never rejected, so a list can always be shortened. If the check
+  cannot be made (a ConfigMap cannot be read, or the spec adds GitHub repositories while a stored
+  list does not parse or the GitHub organisation cannot be read from the spec), the save is
+  admitted with an admission warning and a log line: an error returned
+  from a validator is a denial whatever the `failurePolicy`, and this is a capacity check the
+  reconcile repeats. What the other checks refused is still refused.
+- **The reconcile**, always. The chart ships the webhook off, so with the default install the save
+  itself succeeds and the operator makes the check before it renders anything. A refused spec
+  parks the PlatformAgent: `phase: Degraded`, `Ready: False`, reason `MinterPolicyListRefused`. A
+  read error returns the error, so the pass is retried and nothing is parked on it. A stored list
+  that does not parse, or an organisation that cannot be read from the spec, under a spec that
+  adds GitHub repositories returns an error too and is reported on the status (below).
+
+A declaration with no GitHub repository adds no minter policy. The webhook reads no ConfigMap for
+it and never refuses it. The reconcile still checks the stored lists for it (below), so emptying
+`spec.integration.repositories` does not release lists that were refused as stored.
+
+The rule: take the repository lists as the gitops-state ConfigMap holds them, add what the spec
+declares (the same merge the reconcile does), and plan the minter policy sync for the result. If
+the plan does not fit and the spec's additions are what made it larger, the spec is refused.
+
+The message, with the numbers of one test run:
+
+```text
+the token minter cannot hold a policy for each GitHub repository the repository lists would hold
+with this spec merged in: 1363 repositories, 0 of them in the lists already; ConfigMap
+github-token-minter-config would hold 1048904 bytes of data (limit 1048576) and 21846 bytes of
+annotations (limit 262144); about 1362 repositories fit. Shorten spec.integration.repositories, or
+remove entries from the repository lists in ConfigMap size-agent-gitops-state
+```
+
+The reconcile adds: "This spec is not rendered: no declared repository is added to the repository
+lists or the minter policies, and the workloads keep the last rendered spec until the lists fit.
+Still applied from it: spec.hold, the schedule-runners list and the network guardrails". The count
+is of the merged lists, not of the declaration, and the message names both remedies, because the
+excess can sit in the stored lists. It carries counts and sizes only. A repository value is an
+administrator-written URL that can carry a credential, and the status is readable by anyone who
+can read the PlatformAgent. "About" is because the count is taken over the listed repositories in
+key order, and policies differ in size with the name and the role.
+
+What a refused spec changes, by case:
+
+| Case                                                       | Repository lists                    | Minter policies                                                        | Workloads and other objects                                    |
+| ---------------------------------------------------------- | ----------------------------------- | ---------------------------------------------------------------------- | -------------------------------------------------------------- |
+| First install, list does not fit                           | Not created                         | None written                                                           | None created, except what the "still applied" list below names |
+| Install that fitted, edited to a list that does not        | As the last accepted spec left them | As they were, less those of repositories removed from the stored lists | Not rendered again: the Pods keep the last rendered spec       |
+| Stored-token forge, any length up to 2,000                 | Written                             | Not involved: no policy, no check                                      | Rendered                                                       |
+| GitHub and a stored-token forge together, GitHub part fits | Written                             | Written for the GitHub part                                            | Rendered                                                       |
+
+The whole spec is refused, not only its list: an edit that changes the list and something else in
+one save has neither rendered. That is what an admission refusal does, and it is the simplest
+thing to explain. The costs, while the PlatformAgent is parked:
+
+- No later edit to the spec reaches the workloads: not an image, a volume, RBAC or a credential.
+  An operator upgrade does not roll them either.
+- A refusal the reconcile would make later in the pass (a forbidden volume, an egress allowlist)
+  is not reported. The ServiceAccount-name refusals come earlier and are reported instead of this
+  one.
+
+A refused pass still applies, from the spec, the steps that run before any refusal: the
+`spec.hold` ConfigMap, the move of a retired `spec.mode`, the finalizer, the schedule-runners list
+and the network guardrails.
+
+### Minter policies on a refused pass
+
+A refused pass writes no minter policy from the refused spec. The policy sync takes the
+organisation and the GitHub host from the spec. Run under a refused spec that also changes either
+one, it pruned every working policy while the status said nothing was applied, and in the mirror
+case it wrote policies for the organisation the refused spec names. A clean-context review found
+this in the first build of this step.
+
+The refused pass now runs a prune that reads the stored state alone
+(`pruneStoredMinterPolicies`): the host is the one the gitops-state ConfigMap records, every
+organisation counts, nothing is added or rewritten, and a policy goes only when no GitHub entry in
+any stored list has its repository's name. That keeps one property: a repository an administrator
+removes from the stored lists loses its policy while the PlatformAgent is parked. A move from
+`managed_repos` to a read-only list is not applied until a spec is accepted.
+
+On github.com, a GitHub entry that names no organisation (a bare repository name) keeps the policy
+of that name. The full sync reads such an entry under the spec's organisation, and the policy's
+key is the repository's name whichever organisation that is, so the prune keeps exactly the key
+the full sync would. On a GitHub Enterprise Server install a bare name names no host, and the
+prune skips it as the full sync does. Where the spec declares no organisation the full sync cannot read the entry and holds every
+prune; the parked prune does not read the spec and does not hold for it. An entry that no
+organisation makes readable, or a list that does not parse, holds every prune as in the full sync,
+and the parked status message names what holds it, by list and position.
+
+Not taken: dropping the minter step from a refused pass (smaller, but a removal would not revoke
+until the spec is fixed), and running the full sync only when the organisation and host are
+unchanged (the organisation the stored policies were rendered for is not recorded anywhere).
+
+### A list written before it could be sized
+
+The size can be judged only with the minter policy ConfigMap and its base template. Where the
+ConfigMap is created after the first reconcile, or `default.yaml` is empty, the first pass writes
+the declared list to the stored lists unchecked. Once
+written, the spec "adds nothing", so the rule above never refuses it, and the old behaviour leaves
+it with no policy at all under `MinterPolicyOverLimit`.
+
+Two more cases cannot be sized and are handled the other way, because the minter policy ConfigMap
+and its template are there and only the input is wrong:
+
+- **A stored list does not parse** (broken JSON, or anything that is not a JSON array; `null`
+  counts, since no reader of these lists takes it for an empty list). The sync does not run.
+- **The GitHub organisation cannot be read from the spec.** The minter is scoped to one
+  organisation, and where validation refuses an entry that organisation is read from (a GitHub
+  forge, or a repository the agent writes to unless every GitHub forge names the same namespace)
+  the sync does not run either, before it parses any list.
+
+In both, a spec whose merge would add a GitHub repository to a list is not merged: the reconcile
+returns an error that names the list or the reason, renders nothing and retries, and the webhook
+admits on this check with a warning (it denies a refused entry by its own check). Unlike a read
+error, the hold is reported on the status first: `phase: Degraded` and `Ready: False`, under an
+existing reason. An organisation that cannot be read is reported as `InvalidGitRepoURL`, which a
+refused entry already has, with the refused entries by field path in front of the message. A
+list that does not parse is reported as `CorruptManagedRepos`. That is a new use of the reason
+for `context_repos` and `project_repos`: until this step it was for `managed_repos` alone, and a
+broken one of the other two, under a spec that adds nothing, still reads `Ready: False` with
+reason `Provisioning` or whatever the workload says. The status message quotes the refused value,
+as the `InvalidGitRepoURL` status always has. The operator's log line for the hold and the
+returned error do not: the log names the fields, because a clone URL can carry a token. Merged unchecked, the additions would be stored past the limit, and after the list or the
+entry was repaired they would be "already stored" and not refused while the minter held the
+earlier policies. These cases can fail closed where the two above cannot, because the repair is a
+step an administrator can take and the install has a size to judge once it is taken. The error is
+for GitHub additions only: a spec that adds nothing, or adds only a stored-token forge's
+repositories, reconciles as before, and so does a spec that adds to the very list that does not
+parse, since the merge leaves that list alone. One GitHub repository is held as 400 are: without
+a sync to plan there is no size to say it fits.
+
+The second case needs little to reach: one GitHub forge with no `namespace`, repositories written
+`owner/name`, and one mistyped repository the agent writes to, on an install whose minter policy
+ConfigMap has a base template and whose spec declares a GitHub repository not yet stored. A first
+install can be in it from its first pass. Without the status report such an install showed
+nothing, and a settled one kept the status of its last good pass.
+
+The report writes `Ready` and the phase and not the `Degraded` condition. That condition is ranked
+by the status writer of a pass that renders, and a pass that returns before the render does not
+run it; the refusals that park before the render behave the same way.
+
+Chosen: the reconcile also refuses lists that are past the limit when the operator has written a
+policy for none of their repositories, which it reads from the keys its annotation on the minter
+policy ConfigMap tracks. The chart and the kustomize template create that ConfigMap with a policy
+for the primary repository beside `default.yaml`; the operator did not write it, so it does not
+count, or a ConfigMap created after the first reconcile would never be refused. The message says that entries have to be removed from the lists
+and from the spec. It gives no cause, because nothing stored says whether the lists were written
+before they could be sized or the policies were removed by hand. The webhook does not make this
+check, so the shortening edit is admitted. A spec that declares no repository at all is still
+checked this way. The condition cannot match an install that
+was past the limit before this step and holds policies, which is the upgrade case of the next
+section: the old behaviour withheld only the policies the ConfigMap did not hold yet.
+
+What this does not do: it does not undo the first pass. The lists keep the long list and the
+workloads rendered on that pass keep running, until an administrator removes entries. The operator
+never removes entries from the lists itself: they are add-only for it, and the agent and
+administrators write them too.
+
+Not taken:
+
+- **Hold the list back while it cannot be sized.** Without the base template there is no size, so
+  this would mean parking every GitHub install that has no minter policy ConfigMap, or one above
+  an invented count. An install without that ConfigMap is one the sync already treats as having
+  nothing to do, and it would wait for ever.
+- **Remove the excess from the stored lists.** The operator would be deleting from a list it does
+  not own.
+- **Leave it.** It is the half-working install this step exists to stop, and the order in which
+  an install creates its objects can reach it.
+
+Two states reach the same refusal and are accepted as such. An install that was past the limit
+before this step and never had any policy (a hand-raised CRD and a late ConfigMap) is parked at
+the upgrade; it could not mint for any repository before either. An install past the limit whose
+policies are all removed from the ConfigMap by hand is parked on the next pass.
+
+### An install already past the limit
+
+A spec is refused only for what it adds. An install whose lists are already past the limit when
+this operator first reconciles it (a CRD raised by hand on an earlier release, or lists edited in
+the ConfigMap) adds nothing, so it is not refused. It reconciles as it did before: the policies it
+has stay, the rest stay withheld, the workloads render, and `Degraded` reads
+`MinterPolicyOverLimit`. It is no worse off than before the upgrade. Adding a GitHub repository to
+such an install is refused; shortening its list, or adding a stored-token forge's repository, is
+not.
+
+One thing changes for it. Deleting its gitops-state ConfigMap, or a declared entry from it, used
+to be put back on the next pass. Now the spec would add the entry back to lists that do not fit,
+so it is refused and the PlatformAgent parks until the spec is shortened. Telling this case from
+an edit that takes a fitting install over the limit needs a record of the earlier state that
+nothing keeps, so it is not special-cased.
+
+Emptying or shortening the stored list on such an install costs more than the parking. The parked
+pass revokes the policies of the entries that left the list, and putting the list back by hand
+does not bring them back. With the list restored after it was emptied, the lists are past the
+limit with no policy, which is the stored-list refusal above, so the PlatformAgent stays parked.
+With it restored after it was shortened, the revoked policies are withheld under
+`MinterPolicyOverLimit`.
+
+### A CRD raised by hand
+
+`helm upgrade` does not update CRDs, so the upgrade applies `charts/kube-agents/crds/` first, and
+that replaces a hand-raised `maxItems`.
+
+- Raised to 2,000 or lower: nothing to do. The patch is no longer needed.
+- Raised higher, with 2,000 repositories or fewer stored: nothing to do.
+- Raised higher, with more than 2,000 stored: the stored PlatformAgent is still read and
+  reconciled. On Kubernetes 1.30 or later, status writes, the operator's finalizer and annotation
+  writes, and edits elsewhere in the spec are accepted, because the API server holds a write to
+  `maxItems` only when the write changes the list (CRD validation ratcheting; observed on envtest
+  1.36.0 only). The chart allows Kubernetes 1.29, where ratcheting is off by default: that was not
+  tested, and there a write that carries the over-long list, changed or not, can be refused until
+  the list is 2,000 or fewer. The list can be saved again only at 2,000 or fewer. Re-applying the hand patch after the upgrade keeps the higher number,
+  and stays unsupported.
+
+### Other things that grow with the list
+
+Measured at 2,000 repositories on a stored-token forge, with names of about 20 characters. A KiB
+here is 1,024 bytes:
+
+| Thing                                     | At 2,000                                                                     | Limit                                            | Owner                                                                                                                  |
+| ----------------------------------------- | ---------------------------------------------------------------------------- | ------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------- |
+| The PlatformAgent object                  | 125 KiB                                                                      | 1.5 MiB a request                                | Fits                                                                                                                   |
+| `kubectl apply`'s last-applied annotation | about 125 KiB                                                                | 256 KiB of annotations                           | Fits; past about 130 bytes an entry, use server-side apply                                                             |
+| The gitops-state ConfigMap                | 133 KiB                                                                      | 1 MiB of data                                    | Fits; past about 520 bytes an entry it would not                                                                       |
+| The broker's pinned bases                 | 152 KiB when every repository sets a base                                    | 1 MiB a ConfigMap                                | Fits, as a mounted file (section 4); past 64 KiB the variable carries a notice in its place                            |
+| The web console's `GITOPS_REPOS`          | 291 KiB                                                                      | 128 KiB an environment variable                  | Not rendered for a console with a Kubernetes client, the default (section 8.1); without one the chart refuses the list |
+| The web console's save of the list        | 2,000 entries                                                                | 2,000 entries a save                             | Fits (section 8.1)                                                                                                     |
+| The Helm release record                   | 83 KiB more than with no list; 123 KiB more while `GITOPS_REPOS` is rendered | 1,024 KiB, of which the chart uses about 792 KiB | Fits; a long list with long names is the first thing to cross it                                                       |
+| One reconcile                             | 3.5 to 4.1 seconds in the test                                               | none                                             | Fits; 43.7 seconds before the lookups below                                                                            |
+
+The Helm figures are an estimate: the record was rebuilt from `helm template` and the packaged
+chart in Helm's storage encoding, with the chart's two largest default-off renders on.
+
+The web console's admission policy holds at the limit too. Its costliest evaluation is two forges
+that declare one host, which makes it compare every repository of either forge, old against new.
+With 2,000 such repositories of 560 characters, about the longest the 1.5 MiB object limit leaves
+room for, the API server admits the console's save, so the evaluation is inside its cost budget
+(envtest 1.36.0). The field's own limit of 2,048 characters cannot be reached by 2,000 entries at
+once.
+
+The reconcile row is a fix this step carries. The merge of the declared repositories into the
+lists compared every declared entry with every stored one, parsing both, which is 4 million
+comparisons at 2,000 entries: the test's settled pass took 43.7 seconds against a first pass of
+3.7. The merge now looks each declared repository up instead, first by its exact spelling, which
+finds every entry of a list the operator wrote, and then by what the entry resolves to (its type,
+host and path), with each stored entry resolved once. The second lookup gives the answer the
+comparison gave, for a stored entry in another spelling (`org/repo`, a `.git` suffix, a remote)
+and for a repository the list does not hold yet.
+
+The admission webhook runs the same merge inside the API server's timeout for a webhook call, 10
+seconds by default. With only the exact lookup, a declared repository with no exact match was
+still compared with every stored entry, and with every repository added before it. Measured on
+the development machine with other work running, at 2,000 declared GitHub repositories:
+
+| Stored lists                              | Merge, exact lookup only | Webhook check, exact lookup only | Merge, both lookups | Webhook check, both lookups |
+| ----------------------------------------- | ------------------------ | -------------------------------- | ------------------- | --------------------------- |
+| None (a first install)                    | 0.02 s                   | 0.2 s                            | 0.02 s              | 0.2 s                       |
+| An empty list, `[]`                       | 16.4 s                   | 20.2 s                           | 0.05 s              | 0.3 s                       |
+| 1,000 of them, as the operator wrote them | 12.1 s                   | 12.3 s                           | 0.04 s              | 0.3 s                       |
+| All 2,000 as `org/repo`                   | 15.2 s                   | 15.9 s                           | 0.04 s              | 0.3 s                       |
+| All 2,000 with a `.git` suffix            | 20.1 s                   | 19.3 s                           | 0.04 s              | 0.3 s                       |
+| All 2,000 as the operator wrote them      | 0.02 s                   | 0.4 s                            | 0.02 s              | 0.3 s                       |
+
+Past 10 seconds a valid save was refused with a timeout where the webhook's `failurePolicy` is
+`Fail`, and admitted unchecked where it is `Ignore`; the reconcile paid the same time on each
+pass, also while the spec stood refused. The test that holds the merge to this counts
+allocations at two list sizes, so it does not depend on the machine.
+
+The two environment variables were asserted in tests as expected failures that named their step.
+Both steps have merged, so both are plain assertions now.
+
+### Order of merging
+
+This step merges last, after every step that makes 2,000 safe: the pinned bases, the web console's
+caps and its `GITOPS_REPOS`, the agent-read outputs, the forge pace default, and the combined
+GitLab request. Merged earlier, it would let an install declare a list those consumers cannot
+take.
+
+A later design adds selection of repositories by group or subgroup. Nothing here blocks it: the
+refusal reads the lists after the merge, whatever produced the declared entries.

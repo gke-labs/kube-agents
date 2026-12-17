@@ -25,7 +25,7 @@ Each entry in [`spec.integration.repositories`](/operator/platformagent-crd/#spe
 | Fleet audit                     | By default, a run puts its ledger issue and its fix pull requests here                | Only when a run names it, or when it is the only `managed` repository and none is `gitops` | Never the target. An audit reads a GitHub one for declared intent. | Never the target                        |
 | A pull request that you ask for | When it is the only writable repository, or when the request or the resource names it | When it is the only writable repository, or when the request or the resource names it      | Never                                                              | Never                                   |
 
-The list holds up to 64 entries across the four roles.
+The list holds up to 2,000 entries across the four roles. On GitHub the token minter holds fewer, and a list it cannot hold is refused whole. With the chart's policy, about 1,360 `managed` repositories fit when their names have 10 characters, and about 1,000 when they have 100 ([token minter](/deploy/token-minter/#single-organization-scoping-boundary)).
 
 A `project` repository holds project records. Of the profiles, only the one that [`spec.projectPlanner`](/operator/platformagent-crd/#specprojectplanner) names reads it, through the credential broker; every other profile is answered as if the repository were not registered, and nothing writes there.
 

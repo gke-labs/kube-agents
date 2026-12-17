@@ -2482,7 +2482,10 @@ platformAgent:
     #     role: context           # read-only reference material
     #
     # role is what the agent does with the repository. The list holds up to
-    # 64 entries.
+    # 2,000 entries. On GitHub the token minter holds fewer, and a list it
+    # cannot hold is refused whole: with the chart's policy, about 1,360
+    # managed repositories with names of 10 characters, and about 1,000 with
+    # names of 100.
     #   gitops   At most one. Read-write. By default, the fleet audit puts its
     #            ledger issue and its fix pull requests here.
     #   managed  Any number. Read-write, with the same access as the gitops
