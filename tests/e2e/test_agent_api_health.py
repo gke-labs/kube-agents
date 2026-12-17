@@ -26,8 +26,6 @@ def test_platform_agent_api_health_ping(
     headers = {
         "Authorization": f"Bearer {platform_agent_api_key}",
         "Content-Type": "application/json",
-        # A probe, not a person: the agent's inbound-message count skips a marked turn.
-        "X-Kube-Agents-Relay": "e2e-health",
     }
 
     req = urllib.request.Request(url, data=payload, headers=headers, method="POST")

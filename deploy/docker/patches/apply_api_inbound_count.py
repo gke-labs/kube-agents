@@ -83,7 +83,7 @@ def _kube_count_api_inbound(method, path, handler):
             status = getattr(response, "status", _KUBE_API_INBOUND_STATUS_CEILING)
             marked = any(str(request.headers.get(name, "")).strip() for name in _KUBE_API_UNCOUNTED_HEADERS)
             if status < _KUBE_API_INBOUND_STATUS_CEILING and not marked:
-                from gateway.chat_turn_metrics import _load_registry as _kube_load_chat_registry
+                from gateway.chat_turn_metrics import load_registry as _kube_load_chat_registry
                 registry = _kube_load_chat_registry()  # None, logged once, without the plugin
                 if registry is not None:
                     registry.record_inbound(_KUBE_API_INBOUND_PLATFORM)

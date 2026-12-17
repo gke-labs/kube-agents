@@ -181,7 +181,7 @@ never reaches `pre_gateway_dispatch`, so an image patch
 answered below 400 on the `chat_metrics` registry, under `api`. A turn carrying any non-empty
 value of one of three marker headers is not counted: `X-Kube-Agents-Relay` (the hermes-bridge relaying a chat
 message the A2A gateway already counted, or a door's, which is not counted; the CI connectivity
-ping and the release suite's health probe), `X-Kube-Agents-Wake-Turn` (the kanban wake self-post) and `X-Kube-Agents-Eval-Run` (an
+ping), `X-Kube-Agents-Wake-Turn` (the kanban wake self-post) and `X-Kube-Agents-Eval-Run` (an
 eval harness turn).
 
 The same watcher body carries the data volume pair, which the poll projects outside

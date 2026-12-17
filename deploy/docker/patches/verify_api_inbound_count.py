@@ -32,7 +32,7 @@ API_SERVER_RELATIVE = "gateway/platforms/api_server.py"
 LOADER_RELATIVE = "gateway/chat_turn_metrics.py"
 LOADER_PACKAGE = "gateway"
 LOADER_MODULE = "gateway.chat_turn_metrics"
-LOADER_DEF = "def _load_registry("
+LOADER_DEF = "def load_registry("
 MARKER = "kube-agents patch: api_inbound_count"
 LOOP_LINE = "for method, path, handler in self._http_route_table():"
 WRAP_LINE = "handler = _kube_count_api_inbound(method, path, handler)"
@@ -76,7 +76,7 @@ def _helper_namespace(source: str) -> dict:
 def _fired(namespace: dict, method: str, path: str, status: int, headers: dict) -> list:
     calls: list = []
     loader = types.ModuleType(LOADER_MODULE)
-    loader._load_registry = lambda: types.SimpleNamespace(record_inbound=calls.append)
+    loader.load_registry = lambda: types.SimpleNamespace(record_inbound=calls.append)
     package = types.ModuleType(LOADER_PACKAGE)
     package.chat_turn_metrics = loader
     saved = {k: sys.modules.get(k) for k in (LOADER_PACKAGE, LOADER_MODULE)}
