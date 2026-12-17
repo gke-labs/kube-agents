@@ -1,12 +1,18 @@
 package kube
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
+	"net"
 	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -17,6 +23,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
+	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 
 	"github.com/gke-labs/kube-agents/a2a/mcpbridge"
 
@@ -25,20 +32,39 @@ import (
 )
 
 const (
-	contextProbeTimeout = 10 * time.Second
-	credsFetchTimeout   = 10 * time.Second
-	k8sConditionReady   = "Ready"
+	contextProbeTimeout    = 10 * time.Second
+	discoveryDialTimeout   = 4 * time.Second
+	credsFetchTimeout      = 10 * time.Second
+	execDiagTimeout        = 3 * time.Second
+	maxExecDiagStderrBytes = 4096
+	maxExecDiagSnippetLen  = 240
+	k8sConditionReady      = "Ready"
 	// k8sReasonParked is Ready's reason on a PlatformAgent the operator
 	// parked because an older one shares its namespace (one PlatformAgent per
 	// namespace): it runs nothing, so it is not a deployment to route to.
 	k8sReasonParked          = "AnotherPlatformAgentInNamespace"
 	k8sStatusTrue            = "True"
-	maxDiscoveryWorkers      = 8
+	maxDiscoveryWorkers      = 16
+	envIgnoredContexts       = "KUBE_AGENTS_IGNORED_CONTEXTS"
+	execInfoEnvVar           = "KUBERNETES_EXEC_INFO"
 	crdAbsPathPlatformAgents = "/apis/kubeagents.x-k8s.io/v1alpha1/platformagents"
 	crdAbsPathAgentProfiles  = "/apis/kubeagents.x-k8s.io/v1alpha1/agentprofiles"
 )
 
-var errEmptyMCPToken = errors.New("empty token in Secret")
+var (
+	errEmptyMCPToken  = errors.New("empty token in Secret")
+	runExecAuthDiagFn = runExecAuthDiag
+	tokenLikePattern  = regexp.MustCompile(`(?i)(bearer\s+[A-Za-z0-9._~+/=-]{8,}|ya29\.[A-Za-z0-9._-]+|"(?:access_token|id_token|refresh_token|token)"\s*:\s*"[^"]+")`)
+)
+
+func currentKubeContext() (string, error) {
+	loadingRules := clientcmd.NewDefaultClientConfigLoadingRules()
+	rawCfg, err := loadingRules.Load()
+	if err != nil {
+		return "", fmt.Errorf("loading kubeconfig current-context: %w", err)
+	}
+	return strings.TrimSpace(rawCfg.CurrentContext), nil
+}
 
 type k8sPlatformAgentList struct {
 	Items []k8sPlatformAgentItem `json:"items"`
@@ -162,8 +188,39 @@ func DiscoverDeployments(ctx context.Context, kubeContextFilter string) ([]mcpbr
 	if err != nil {
 		return nil, err
 	}
+	if trimmedFilter == "" {
+		if rawIgnored := strings.TrimSpace(os.Getenv(envIgnoredContexts)); rawIgnored != "" {
+			ignored := make(map[string]bool)
+			for _, part := range strings.Split(rawIgnored, ",") {
+				if trimmed := strings.TrimSpace(part); trimmed != "" {
+					ignored[trimmed] = true
+				}
+			}
+			if len(ignored) > 0 {
+				filtered := make([]string, 0, len(contexts))
+				for _, name := range contexts {
+					if !ignored[name] {
+						filtered = append(filtered, name)
+					}
+				}
+				contexts = filtered
+			}
+		}
+	}
 	if len(contexts) == 0 {
 		return nil, nil
+	}
+
+	// Probe the active kubeconfig context first so latency-sensitive scans reach
+	// the user's current cluster immediately instead of waiting behind stale ones.
+	if cur, curErr := currentKubeContext(); curErr == nil && cur != "" {
+		for i, name := range contexts {
+			if name == cur && i > 0 {
+				copy(contexts[1:i+1], contexts[0:i])
+				contexts[0] = cur
+				break
+			}
+		}
 	}
 
 	type result struct {
@@ -171,6 +228,7 @@ func DiscoverDeployments(ctx context.Context, kubeContextFilter string) ([]mcpbr
 		err      error
 	}
 	results := make([]result, len(contexts))
+	diagCache := newExecDiagCache()
 	sem := make(chan struct{}, maxDiscoveryWorkers)
 	var wg sync.WaitGroup
 
@@ -178,10 +236,19 @@ func DiscoverDeployments(ctx context.Context, kubeContextFilter string) ([]mcpbr
 		wg.Add(1)
 		go func(idx int, kubeCtx string) {
 			defer wg.Done()
-			sem <- struct{}{}
+			if err := ctx.Err(); err != nil {
+				results[idx] = result{err: err}
+				return
+			}
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				results[idx] = result{err: ctx.Err()}
+				return
+			}
 			defer func() { <-sem }()
 
-			profiles, probeErr := probeKubeContext(ctx, kubeCtx)
+			profiles, probeErr := probeKubeContextWithDiag(ctx, kubeCtx, diagCache)
 			results[idx] = result{profiles: profiles, err: probeErr}
 		}(i, kctx)
 	}
@@ -213,6 +280,10 @@ func DiscoverDeployments(ctx context.Context, kubeContextFilter string) ([]mcpbr
 }
 
 func probeKubeContext(ctx context.Context, kubeCtx string) ([]mcpbridge.DeploymentProfile, error) {
+	return probeKubeContextWithDiag(ctx, kubeCtx, nil)
+}
+
+func probeKubeContextWithDiag(ctx context.Context, kubeCtx string, diagCache *execDiagCache) ([]mcpbridge.DeploymentProfile, error) {
 	probeCtx, cancel := context.WithTimeout(ctx, contextProbeTimeout)
 	defer cancel()
 
@@ -221,6 +292,12 @@ func probeKubeContext(ctx context.Context, kubeCtx string) ([]mcpbridge.Deployme
 		return nil, fmt.Errorf("loading kubeconfig: %w", err)
 	}
 	restCfg.Timeout = contextProbeTimeout
+	if restCfg.Dial == nil {
+		restCfg.Dial = (&net.Dialer{
+			Timeout:   discoveryDialTimeout,
+			KeepAlive: 30 * time.Second,
+		}).DialContext
+	}
 	clientset, err := kubernetes.NewForConfig(restCfg)
 	if err != nil {
 		return nil, fmt.Errorf("creating client: %w", err)
@@ -230,7 +307,7 @@ func probeKubeContext(ctx context.Context, kubeCtx string) ([]mcpbridge.Deployme
 		if apierrors.IsNotFound(err) {
 			return nil, nil
 		}
-		return nil, fmt.Errorf("listing PlatformAgents: %s", describeAPIError(err, out))
+		return nil, enrichExecAuthError(ctx, restCfg.ExecProvider, fmt.Errorf("listing PlatformAgents: %s", describeAPIError(err, out)), diagCache)
 	}
 	var paList k8sPlatformAgentList
 	if err := json.Unmarshal(out, &paList); err != nil {
@@ -385,7 +462,13 @@ func PopulateDeploymentCredentials(ctx context.Context, prof *mcpbridge.Deployme
 	}
 	secret, err := clientset.CoreV1().Secrets(prof.Namespace).Get(fetchCtx, secretName, metav1.GetOptions{})
 	if err != nil {
-		return fmt.Errorf("fetching MCP token Secret %s/%s: %w", prof.Namespace, secretName, err)
+		if apierrors.IsNotFound(err) {
+			return fmt.Errorf(
+				"fetching MCP token Secret %s/%s: %w (the in-cluster a2a-mcp listener may be disabled or pre-v0.25.0; upgrade kube-agents or enable operator.mcpServer.enabled=true / set A2A_MCP_DOOR=true on deployment/kube-agents-controller-manager)",
+				prof.Namespace, secretName, err,
+			)
+		}
+		return enrichExecAuthError(ctx, restCfg.ExecProvider, fmt.Errorf("fetching MCP token Secret %s/%s: %w", prof.Namespace, secretName, err), nil)
 	}
 	raw, ok := secret.Data[mcpbridge.MCPTokenSecretKey]
 	if !ok {
@@ -408,4 +491,174 @@ func platformAgentParked(item k8sPlatformAgentItem) bool {
 		}
 	}
 	return false
+}
+
+type execDiagEntry struct {
+	once   sync.Once
+	detail string
+}
+
+type execDiagCache struct {
+	mu      sync.Mutex
+	entries map[string]*execDiagEntry
+}
+
+func newExecDiagCache() *execDiagCache {
+	return &execDiagCache{entries: make(map[string]*execDiagEntry)}
+}
+
+func (c *execDiagCache) capture(ctx context.Context, ep *clientcmdapi.ExecConfig) string {
+	if ep == nil || strings.TrimSpace(ep.Command) == "" {
+		return ""
+	}
+	if c == nil {
+		return runExecAuthDiagFn(ctx, ep)
+	}
+	key := execDiagKey(ep)
+	c.mu.Lock()
+	entry, ok := c.entries[key]
+	if !ok {
+		entry = &execDiagEntry{}
+		c.entries[key] = entry
+	}
+	c.mu.Unlock()
+	entry.once.Do(func() {
+		entry.detail = runExecAuthDiagFn(ctx, ep)
+	})
+	return entry.detail
+}
+
+func execDiagKey(ep *clientcmdapi.ExecConfig) string {
+	var b strings.Builder
+	b.WriteString(strings.TrimSpace(ep.Command))
+	for _, arg := range ep.Args {
+		b.WriteByte(0)
+		b.WriteString(arg)
+	}
+	if len(ep.Env) > 0 {
+		envs := make([]string, 0, len(ep.Env))
+		for _, e := range ep.Env {
+			envs = append(envs, e.Name+"="+e.Value)
+		}
+		sort.Strings(envs)
+		for _, e := range envs {
+			b.WriteByte(1)
+			b.WriteString(e)
+		}
+	}
+	return b.String()
+}
+
+func enrichExecAuthError(ctx context.Context, ep *clientcmdapi.ExecConfig, err error, cache *execDiagCache) error {
+	if err == nil {
+		return nil
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "exec: executable ") && strings.Contains(msg, "not found") {
+		cmdName := ""
+		if ep != nil {
+			cmdName = ep.Command
+		}
+		if hint := execAuthRemediationHint(cmdName, msg); hint != "" {
+			return fmt.Errorf("%w (%s)", err, hint)
+		}
+		return err
+	}
+	if ep == nil || !strings.Contains(msg, "exec: executable ") || !strings.Contains(msg, "failed with exit code") {
+		return err
+	}
+	stderrSnippet := sanitizeExecStderr(cache.capture(ctx, ep))
+	hint := execAuthRemediationHint(ep.Command, stderrSnippet)
+	switch {
+	case stderrSnippet != "" && hint != "":
+		return fmt.Errorf("%w (stderr: %s; %s)", err, stderrSnippet, hint)
+	case stderrSnippet != "":
+		return fmt.Errorf("%w (stderr: %s)", err, stderrSnippet)
+	case hint != "":
+		return fmt.Errorf("%w (%s)", err, hint)
+	default:
+		return err
+	}
+}
+
+type cappedBuffer struct {
+	buf bytes.Buffer
+	max int
+}
+
+func (b *cappedBuffer) Write(p []byte) (int, error) {
+	remaining := b.max - b.buf.Len()
+	if remaining > 0 {
+		if len(p) > remaining {
+			_, _ = b.buf.Write(p[:remaining])
+		} else {
+			_, _ = b.buf.Write(p)
+		}
+	}
+	return len(p), nil
+}
+
+func runExecAuthDiag(ctx context.Context, ep *clientcmdapi.ExecConfig) string {
+	if ep == nil || strings.TrimSpace(ep.Command) == "" {
+		return ""
+	}
+	diagCtx, cancel := context.WithTimeout(ctx, execDiagTimeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(diagCtx, ep.Command, ep.Args...) // #nosec G204 -- executes the user's configured kubeconfig exec credential plugin (same binary client-go already invoked) to surface redacted stderr on failure
+	env := append([]string{}, os.Environ()...)
+	for _, e := range ep.Env {
+		if strings.TrimSpace(e.Name) != "" {
+			env = append(env, e.Name+"="+e.Value)
+		}
+	}
+	apiVersion := strings.TrimSpace(ep.APIVersion)
+	if apiVersion == "" {
+		apiVersion = "client.authentication.k8s.io/v1beta1"
+	}
+	execInfo, _ := json.Marshal(map[string]any{
+		"kind":       "ExecCredential",
+		"apiVersion": apiVersion,
+		"spec":       map[string]any{"interactive": false},
+	})
+	env = append(env, execInfoEnvVar+"="+string(execInfo))
+	cmd.Env = env
+	// Never read stdout so credentials printed on an unexpected success are discarded.
+	cmd.Stdout = io.Discard
+	stderr := &cappedBuffer{max: maxExecDiagStderrBytes}
+	cmd.Stderr = stderr
+	_ = cmd.Run()
+	return stderr.buf.String()
+}
+
+func sanitizeExecStderr(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	redacted := tokenLikePattern.ReplaceAllString(trimmed, "[REDACTED]")
+	fields := strings.Fields(redacted)
+	collapsed := strings.Join(fields, " ")
+	if len(collapsed) > maxExecDiagSnippetLen {
+		return collapsed[:maxExecDiagSnippetLen-3] + "..."
+	}
+	return collapsed
+}
+
+func execAuthRemediationHint(command, stderr string) string {
+	base := strings.ToLower(filepath.Base(strings.TrimSpace(command)))
+	lower := strings.ToLower(stderr)
+	switch {
+	case strings.Contains(lower, "gcert") || strings.Contains(lower, "loas") || strings.Contains(lower, "uberproxy"):
+		return "run 'gcert' to refresh corp credentials and retry"
+	case strings.Contains(base, "gke-gcloud-auth-plugin") || strings.Contains(lower, "gke-gcloud-auth-plugin"):
+		if strings.Contains(lower, "not found") || strings.Contains(lower, "no such file") {
+			return "install gke-gcloud-auth-plugin ('gcloud components install gke-gcloud-auth-plugin') and retry"
+		}
+		return "run 'gcloud auth login' (or 'gcloud auth application-default login') and retry"
+	case strings.Contains(lower, "reauthentication") || strings.Contains(lower, "invalid_grant") || strings.Contains(lower, "expired") || strings.Contains(lower, "gcloud auth"):
+		return "refresh credentials (e.g. 'gcloud auth login' or 'gcert') and retry"
+	default:
+		return ""
+	}
 }

@@ -84,7 +84,15 @@ func (s *Server) toolDefinitions() []ToolDefinition {
 				"properties": map[string]any{
 					"kube_context": map[string]any{
 						"type":        "string",
-						"description": "Optional specific kubeconfig context to probe. Omit to probe all contexts in parallel.",
+						"description": "Optional specific kubeconfig context (or substring) to probe. Omit to probe all contexts in parallel.",
+					},
+					"current_context_only": map[string]any{
+						"type":        "boolean",
+						"description": "When true, probe only the active kubeconfig current-context for a fast single-cluster check.",
+					},
+					"project": map[string]any{
+						"type":        "string",
+						"description": "Optional GCP project ID filter to narrow discovery to matching contexts and deployments.",
 					},
 				},
 			},
