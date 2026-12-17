@@ -551,7 +551,7 @@ Three Prow jobs keep the pool in shape from outside any run, and until this
 rule existed they reported nowhere but TestGrid: `ci-kube-agents-pull-sweep`
 (the GitOps stale-pull-request sweep, hourly) and the seeded-fleet
 reconcile, as a postsubmit on every merge that changes the stack and as a
-daily pass over every project. Six more, `ci-kube-agents-validated-capabilities-1` to `-6`, are
+daily pass over every project. Twelve more, `ci-kube-agents-validated-capabilities-1` to `-12`, are
 not pool jobs but the validated-capabilities lane's weekly jobs, each grading the whole suite, watched here because
 their record is their logs bucket and nothing else reads a failed build of them. The lane's publish job,
 `ci-kube-agents-validated-capabilities-publish`, writes the lane's list; its only reader is the next
