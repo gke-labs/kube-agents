@@ -772,6 +772,55 @@ def _last_user(stage: str) -> str | None:
     return users[-1] if users else None
 
 
+# curl is a build tool of the image: one RUN removes it, with the library that
+# only curl uses, and no instruction after that RUN runs it.
+CURL_PURGE = "apt-get purge -y curl libcurl4t64"
+CURL_COMMAND_RE = re.compile(r"(?:^RUN\b[^\n]*?\s|&&\s*|;\s*|\|\s*)curl\s+-", re.MULTILINE)
+GIT_TRANSPORT_CHECK = "ldd /usr/lib/git-core/git-remote-https"
+
+
+def _curl_problems(tools: str, final: str) -> list[str]:
+    """What keeps curl in the image; empty when the stages remove it after its last use."""
+    joined = tools.replace("\\\n", " ")
+    if joined.count(CURL_PURGE) != 1:
+        return [f"proxy-tools does not run `{CURL_PURGE}` exactly once"]
+    problems = []
+    after = joined[joined.index(CURL_PURGE) :]
+    if CURL_COMMAND_RE.search(after) or CURL_COMMAND_RE.search(final.replace("\\\n", " ")):
+        problems.append("an instruction runs curl after the RUN that removes it")
+    if re.search(r"apt-get install[^\n]*\bcurl\b", after + final.replace("\\\n", " ")):
+        problems.append("an instruction installs curl again after the RUN that removes it")
+    if GIT_TRANSPORT_CHECK not in after.split("\n", 1)[0]:
+        problems.append("the RUN that removes curl does not check the HTTPS transport of git")
+    return problems
+
+
+class CurlLeavesTheImageTest(unittest.TestCase):
+    """Nothing in the container runs curl, so the image does not keep it."""
+
+    def setUp(self) -> None:
+        text = DOCKERFILE.read_text(encoding="utf-8")
+        self.tools = _stage_body(text, PROXY_TOOLS_STAGE)
+        self.final = _stage_body(text, PROXY_TARGET)
+
+    def test_the_stage_removes_curl_after_its_last_download(self) -> None:
+        self.assertEqual(_curl_problems(self.tools, self.final), [])
+
+    def test_the_check_reports_a_curl_that_stays_or_comes_back(self) -> None:
+        download = 'RUN curl -fsSL -o /tmp/x "https://example.invalid/x"\n'
+        broken = {
+            "no removal": (self.tools.replace(CURL_PURGE, "true"), self.final),
+            "a download after the removal": (self.tools + download, self.final),
+            "a download in the last stage": (self.tools, self.final + download),
+            "a second install": (self.tools, self.final + "RUN apt-get update && apt-get install -y curl\n"),
+            "no check of git": (self.tools.replace(GIT_TRANSPORT_CHECK, "true"), self.final),
+        }
+        for name, (tools, final) in broken.items():
+            with self.subTest(name):
+                self.assertNotEqual((tools, final), (self.tools, self.final))
+                self.assertNotEqual(_curl_problems(tools, final), [])
+
+
 class DownloadsAreVerifiedTest(unittest.TestCase):
     """The image holds every credential: no binary reaches it unverified."""
 

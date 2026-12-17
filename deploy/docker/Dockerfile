@@ -3714,9 +3714,10 @@ ENV KUBE_AGENTS_VERSION=${KUBE_AGENTS_VERSION}
 #     in the image uses it (start-services names /usr/local/bin/python3). The
 #     end-to-end tests, scripts/exec_tunnel.py and the bench tools `kubectl
 #     exec` that path in a running container, on installs of either lineage.
-#   - curl and procps: feedback_summary.py reads the broker's /metrics with
-#     curl through `kubectl exec`, and start-services signals its supervisors'
-#     children with pkill.
+#   - procps: start-services signals its supervisors' children with pkill.
+#     curl is not kept: the build downloads with it, and the last RUN of
+#     this stage removes it. feedback_summary.py reads the broker's /metrics
+#     with python3 through `kubectl exec`.
 #   - /usr/local/bin/a2a, the A2A bus CLI. The image carried it by inheritance,
 #     and start-services is where a broker-side process that runs it starts.
 # What it drops: the agent entrypoint, the curator binary, the Hermes ENV and
@@ -3997,6 +3998,21 @@ RUN --mount=type=bind,source=hack/licenses,target=/mnt \
     test ! -e /tmp/envoy-Cargo.lock && \
     su -s /bin/sh hermes -c 'test -r /usr/share/licenses/gh/LICENSE && test -r /usr/share/licenses/gh/README && test -r /usr/share/licenses/gh/third_party/go/LICENSE && test -r /usr/share/src/gh/README && test -r /usr/share/licenses/envoy/LICENSE && test -r /usr/share/licenses/envoy/NOTICE && test -r /usr/share/licenses/envoy/README && test -r /usr/share/licenses/envoy/third_party/boringssl/LICENSE && test -r /usr/share/licenses/envoy/third_party/liburing/LICENSE && test -r /usr/share/licenses/envoy/third_party/tclap/COPYING && test -r /usr/share/licenses/envoy/third_party/rust_stdlib/COPYRIGHT && test -r /usr/share/licenses/envoy/rust/README && test -r /usr/share/src/envoy/README' && \
     python3 -c 'import glob, zipfile; bad = [z for z in sorted(glob.glob("/usr/share/src/gh/*.zip")) if zipfile.ZipFile(z).testzip() is not None]; assert not bad, bad'
+# curl goes after the last download above. Nothing in the image runs it:
+# start-services waits on /dev/tcp, and feedback_summary.py reads the broker's
+# /metrics with python3. libcurl4t64 is the library that only curl uses; git
+# has its own (libcurl3t64-gnutls), and the two checks after the removal fail
+# the build if git or its HTTPS transport lost a library with it. The files
+# stay in the layers above; the image's filesystem and its package list do
+# not have them, which is what a scanner and a process in the container read.
+RUN apt-get purge -y curl libcurl4t64 && \
+    if command -v curl >/dev/null 2>&1 || dpkg-query -W -f='${Status}\n' curl libcurl4t64 2>/dev/null | grep -q 'ok installed'; then \
+        echo "curl is still in the credential-proxy image" >&2; exit 1; \
+    fi && \
+    git --version >/dev/null && \
+    if ldd /usr/lib/git-core/git-remote-https | grep 'not found' >&2; then \
+        echo "the HTTPS transport of git lost a library with curl" >&2; exit 1; \
+    fi
 COPY --chmod=0644 deploy/shared/envoy-credential-proxy.yaml /etc/envoy/envoy-credential-proxy.yaml
 COPY --chmod=0755 deploy/shared/start-services.sh /usr/local/bin/start-services
 # The kubectl cost gate's classifier and table: the shell sandbox's own
