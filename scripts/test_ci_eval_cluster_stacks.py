@@ -32,7 +32,6 @@ REUSING_CASE = "gpu-stress-test-diagnosis"
 NOT_A_CLUSTER_STACKS = {
     "prebuilt/kcc-stalled-declaration",
     "prebuilt/monitoring-alert-policy",
-    "prebuilt/networking-cloud-nat-no-ip",
     # Matches only on its `google_chat` platform name.
     "prebuilt/notify-dead-thread",
     "prebuilt/subnet-range-exhaustion",

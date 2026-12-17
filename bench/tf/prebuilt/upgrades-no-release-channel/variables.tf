@@ -55,7 +55,8 @@ variable "host_cluster_location" {
 # ---------------------------------------------------------------------------
 # The cluster name prefix is also written into the case's task.yaml: the
 # prompt does not name the cluster (the audit has to find it), but the
-# objective asserts on the prefix. Change one and change both.
+# objective asserts on the prefix (in infrastructure.variables and in the
+# objective's phrase and pattern). Change one and change all.
 # ---------------------------------------------------------------------------
 variable "cluster_name_prefix" {
   type        = string
