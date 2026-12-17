@@ -74,11 +74,23 @@ func (s *Server) resourceDefinitions() []Resource {
 // deletes each exact alias.
 const manageSessionDeleteGuidance = "delete removes exactly one conversation per call and never guesses: to delete by a description (\"both players\", \"the old triage sessions\"), call list first, then delete each exact alias it shows. A name that is not an exact alias or console token deletes nothing and returns close matches, if any."
 
+func boolPtr(v bool) *bool { return &v }
+
+func readOnlyAnnotations() *ToolAnnotations {
+	return &ToolAnnotations{
+		ReadOnlyHint:    boolPtr(true),
+		DestructiveHint: boolPtr(false),
+		IdempotentHint:  boolPtr(true),
+		OpenWorldHint:   boolPtr(true),
+	}
+}
+
 func (s *Server) toolDefinitions() []ToolDefinition {
 	defs := []ToolDefinition{
 		{
 			Name:        ToolDiscoverDeployments,
 			Description: "Discover remote kube-agents deployments across Kubernetes contexts in ~/.kube/config and list saved deployment profiles.",
+			Annotations: readOnlyAnnotations(),
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -92,6 +104,12 @@ func (s *Server) toolDefinitions() []ToolDefinition {
 		{
 			Name:        ToolConnectDeployment,
 			Description: "Connect or switch to a remote kube-agents deployment (by name, cluster name, or kubeconfig context). Automatically manages the in-process port-forward to the in-cluster a2a-mcp listener and bearer token authentication.",
+			Annotations: &ToolAnnotations{
+				ReadOnlyHint:    boolPtr(false),
+				DestructiveHint: boolPtr(false),
+				IdempotentHint:  boolPtr(true),
+				OpenWorldHint:   boolPtr(true),
+			},
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -113,6 +131,7 @@ func (s *Server) toolDefinitions() []ToolDefinition {
 		{
 			Name:        ToolConnectionStatus,
 			Description: "Inspect the current kube-agents connection, A2A v2 JetStream stream capacities (TASKS, DIRECTORY, TOPICS-STATE, TOPICS-JOURNAL), durable consumer health, registered agent cards, and active session state.",
+			Annotations: readOnlyAnnotations(),
 			InputSchema: map[string]any{
 				"type":       "object",
 				"properties": map[string]any{},
@@ -124,6 +143,12 @@ func (s *Server) toolDefinitions() []ToolDefinition {
 				"To send the turn straight to an AgentProfile, name it in addressee (for example cluster) and pass its task parameters in parameters " +
 				"(for cluster: project, location and cluster); read_topics with action cards lists the agent cards by profile. " +
 				"The gateway refuses an unknown profile, a tier the profile doesn't run at, or a target outside the install's scope, and its notice is the answer.",
+			Annotations: &ToolAnnotations{
+				ReadOnlyHint:    boolPtr(false),
+				DestructiveHint: boolPtr(false),
+				IdempotentHint:  boolPtr(false),
+				OpenWorldHint:   boolPtr(true),
+			},
 			InputSchema: map[string]any{
 				"type":     "object",
 				"required": []string{"message"},
@@ -136,6 +161,10 @@ func (s *Server) toolDefinitions() []ToolDefinition {
 					"conversation": map[string]any{
 						"type":        "string",
 						"description": "Optional conversation alias or console token to send on (defaults to active conversation).",
+					},
+					"conversation_token": map[string]any{
+						"type":        "string",
+						"description": "Optional conversation token alias for conversation (for resuming a conversation by its token).",
 					},
 					"wait_timeout_seconds": map[string]any{
 						"type":        "integer",
@@ -162,6 +191,7 @@ func (s *Server) toolDefinitions() []ToolDefinition {
 		{
 			Name:        ToolReadTopics,
 			Description: "Read standing blackboard topics from TOPICS-STATE and TOPICS-JOURNAL (e.g. upgrade-readiness, blueprint, annotations) or DIRECTORY agent cards.",
+			Annotations: readOnlyAnnotations(),
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -174,12 +204,21 @@ func (s *Server) toolDefinitions() []ToolDefinition {
 						"type":        "string",
 						"description": "Topic name (e.g. 'upgrade-readiness', 'blueprint', 'annotations') or full subject when action is 'read'.",
 					},
+					"full": map[string]any{
+						"type":        "boolean",
+						"description": "When action is 'read', set true to return up to 64 KiB per entry instead of the default 2 KiB preview.",
+					},
+					"cluster": map[string]any{
+						"type":        "string",
+						"description": "Optional cluster name filter when action is 'read' to narrow topic entries and JSON data to a specific cluster.",
+					},
 				},
 			},
 		},
 		{
 			Name:        ToolInspectPR,
 			Description: "Fetch a GitHub Pull Request opened or referenced by kube-agents (metadata, changed files, unified diff) and save local .diff and per-file .patch files so the PR and diffs can be opened in a local viewer.",
+			Annotations: readOnlyAnnotations(),
 			InputSchema: map[string]any{
 				"type":     "object",
 				"required": []string{"pr"},
@@ -235,6 +274,7 @@ func pollEventsDefinition() ToolDefinition {
 		Description: "Read the card reports, and the delegated chain results labelled with their root task id, posted to a kube-agents conversation after a send_message answer returned, newer than a cursor. " +
 			"Pass the conversation_token and since that the send_message answer (or the previous poll_events answer) gives; the answer returns the new cursor for the next call. " +
 			"The in-cluster server keeps reports live only: reports posted before it first heard of the conversation, or before it restarted, are gone.",
+		Annotations: readOnlyAnnotations(),
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -310,6 +350,12 @@ func manageSessionDefinition() ToolDefinition {
 	return ToolDefinition{
 		Name:        ToolManageSession,
 		Description: description + " " + manageSessionDeleteGuidance,
+		Annotations: &ToolAnnotations{
+			ReadOnlyHint:    boolPtr(false),
+			DestructiveHint: boolPtr(true),
+			IdempotentHint:  boolPtr(false),
+			OpenWorldHint:   boolPtr(true),
+		},
 		InputSchema: map[string]any{
 			"type":       "object",
 			"properties": props,
@@ -382,6 +428,12 @@ func taskControlDefinition() ToolDefinition {
 	return ToolDefinition{
 		Name:        ToolTaskControl,
 		Description: description,
+		Annotations: &ToolAnnotations{
+			ReadOnlyHint:    boolPtr(false),
+			DestructiveHint: boolPtr(false),
+			IdempotentHint:  boolPtr(false),
+			OpenWorldHint:   boolPtr(true),
+		},
 		InputSchema: map[string]any{
 			"type":       "object",
 			"properties": props,
