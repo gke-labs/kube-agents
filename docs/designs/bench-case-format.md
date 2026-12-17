@@ -130,6 +130,15 @@ into a Slack or Google Chat gateway conversation, then sends the reply as a seco
 ([`bench/kube_agents_bench/pushed_report.py`](../../bench/kube_agents_bench/pushed_report.py));
 the reply turn's answer is the deliverable, and the harness writes `harness_pushed_report_stored`
 for the plant. Cards the conversation's session filed are waited out before the checks run, as a first turn's are.
+Two more lines are optional. `confirm:` is one more message: the harness sends it on the same conversation after
+the agent's answer to the reply, as a person answers a question of that answer. It is a typed message and carries no
+`intent`. The answer of that last turn is then the deliverable, and the wait for the cards comes after it. The
+harness writes `harness_confirm_sent` between the two turns: `completed` when the message went, and `error` when the
+reply turn did not complete. In that case no `confirm:` goes, and the run is the turns so far, with an error that
+says so. A completed reply turn that the harness read only off the stream, or at its budget, is infrastructure, as
+it is for the opening. `source:` is the writer's name of the stored row, sent as the case writes it (`source` in the
+body of `POST /v1/incidents`); the Session KV server refuses a word outside its rule for a source, and the run is
+then an errored run with the server's reason. A line of either field with no value is an authoring error.
 Inject transport only, as the stop directives are. The stored row is the hermes-bridge's, which only
 the platform front door reads, so a case using this directive declares `requires_route: platform`;
 the reply-under-a-report journey's session-door case plants through the gateway instead.
@@ -163,6 +172,10 @@ door drops the key, and the click is then a typed turn, which is a steer while a
 report with no task running. Without `running:`, the click is the conversation's first turn, and its answer is the
 deliverable. Cards the conversation's session filed are then waited out before the checks run, as a first turn's
 are, and a click that starts no task is infrastructure.
+An optional `confirm:` line is one more message after the agent's answer to the click, as for a reply under a pushed
+report: the answer of that last turn is the deliverable, the wait for the cards comes after it, the harness writes
+`harness_confirm_sent` between the two turns, and a click turn that did not complete gets no `confirm:`. The reader
+refuses `confirm:` beside `running:`.
 An optional `running:` line grades a click while a task runs. The harness sends that ask after the plant and waits
 until the door's read route shows its task at work. Then it sends the click, which the gateway refuses. The
 deliverable of this use is the answer of the `running:` ask, and the harness waits for no card. The entry
