@@ -1111,6 +1111,19 @@ _IMPACT_HOSTPATH_MOUNT_PROPAGATION_HOST_TO_CONTAINER = (
     "kubelet cannot unmount that volume: the deleted pod stays Terminating and "
     "its persistent disk stays attached to the node until the container lets go."
 )
+# GKE documents that Workload Identity Federation does not apply to pods on the
+# host network: their metadata requests go to the Compute Engine metadata server,
+# not gke-metadata-server, which attributes identity by pod IP. Published only
+# when the cluster has a workload pool; without one every pod already holds the
+# node's identity and `workload-identity-off` says so.
+_IMPACT_HOST_NETWORK_WORKLOAD_IDENTITY = (
+    "On this Workload Identity cluster it also steps outside the per-pod "
+    "identity boundary: a host-networked pod's metadata requests reach the "
+    "Compute Engine metadata server rather than gke-metadata-server, so it "
+    "receives the node service account's credentials, as far as that account's "
+    "roles and the node's access scopes allow, not its own ServiceAccount's "
+    "Workload Identity binding."
+)
 
 # §3.35 `pid-exhaustion`: a container whose own command starts other processes
 # (a shell script that puts a job in the background with `&`, or a process
@@ -9877,19 +9890,6 @@ _IMPACT_HOST_NETWORK = (
     "recourse. It also reaches every node-local listener bound to 127.0.0.1, "
     "including ones whose owners took loopback for an isolation boundary."
 )
-# GKE documents that Workload Identity Federation does not apply to pods on the
-# host network: their metadata requests go to the Compute Engine metadata server,
-# not gke-metadata-server, which attributes identity by pod IP. Published only
-# when the cluster has a workload pool; without one every pod already holds the
-# node's identity and `workload-identity-off` says so.
-_IMPACT_HOST_NETWORK_WORKLOAD_IDENTITY = (
-    "On this Workload Identity cluster it also steps outside the per-pod "
-    "identity boundary: a host-networked pod's metadata requests reach the "
-    "Compute Engine metadata server rather than gke-metadata-server, so it "
-    "receives the node service account's credentials, as far as that account's "
-    "roles and the node's access scopes allow, not its own ServiceAccount's "
-    "Workload Identity binding."
-)
 
 
 def _workload_pool(context: dict) -> str:
@@ -14256,7 +14256,6 @@ def _in_scope_annotated_serviceaccounts(
 
 def check_wi_gsa_iam_binding_unverifiable(context: dict) -> list[dict]:
     """§2.21 (arm A): a ServiceAccount naming a GSA in a project this install cannot read."""
-    describe = context.get("cluster_describe") or {}
     workload_pool = _workload_pool(context)
     if not workload_pool:
         return []
