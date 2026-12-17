@@ -460,6 +460,15 @@ resource "kubernetes_deployment_v1" "report_renderer" {
         container {
           name  = "renderer"
           image = "registry.k8s.io/pause:3.9"
+          # Compliance SOP 2.11's two container-level settings, as on
+          # token-reader, so no other stream names this workload.
+          security_context {
+            allow_privilege_escalation = false
+            run_as_non_root            = true
+            capabilities {
+              drop = ["ALL"]
+            }
+          }
           resources {
             requests = { memory = "16Mi" }
             limits   = { memory = "32Mi" }
