@@ -300,6 +300,15 @@ func unattendedDeclarations() []unattendedDeclaration {
 	}
 }
 
+// defaultHosts is the host of a forge that names none, by its provider as the
+// declarations of this test write it.
+var defaultHosts = map[string]string{
+	"":                                 agentv1alpha1.DefaultGitHubHost,
+	agentv1alpha1.GitProviderGitHub:    agentv1alpha1.DefaultGitHubHost,
+	agentv1alpha1.GitProviderGitLab:    "gitlab.com",
+	agentv1alpha1.GitProviderBitbucket: agentv1alpha1.DefaultBitbucketHost,
+}
+
 // otherSpelling is another spelling of a provider or a host with the same
 // canonical value, or the value itself where the test knows none.
 func otherSpelling(value string) string {
@@ -441,9 +450,9 @@ func consoleWritesOf(agent *agentv1alpha1.PlatformAgent) []consoleWrite {
 				integration(a).Forges[i].Host = spelled
 			})
 		}
-		if forge.Host == "" && forge.Provider != agentv1alpha1.GitProviderGitLab {
+		if spelledOut := defaultHosts[forge.Provider]; forge.Host == "" && spelledOut != "" {
 			add("the host of "+forge.Name+" spelled out", []string{touchForge + "host"}, func(a *agentv1alpha1.PlatformAgent) {
-				integration(a).Forges[i].Host = "github.com"
+				integration(a).Forges[i].Host = spelledOut
 			})
 		}
 		// The namespace of a forge with no credential.

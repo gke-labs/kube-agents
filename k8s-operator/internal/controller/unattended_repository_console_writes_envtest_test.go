@@ -38,6 +38,9 @@ import (
 const (
 	// The refusal of an admission policy names the policy.
 	consolePolicyRefusal = "ValidatingAdmissionPolicy 'kube-agents-web-console-cr'"
+	// The text of that policy for a write that would move the install's
+	// GitHub host.
+	consolePolicyGitHubHostRefusal = "may not change the install's GitHub host"
 	// A write of the console that its policy refuses, and the admin's write
 	// that takes it back: the probe that waits for the policy.
 	consolePolicyProbe     = `{"spec":{"deployment":{"env":[{"name":"WATCHER_ALERT_EXCLUDE","value":"*"}]}}}`
@@ -95,7 +98,7 @@ func TestNoAdmittedConsoleWriteChangesHowAnUnattendedRepositoryResolvesEnvtest(t
 	g.awaitConsolePolicy(t, unattendedPolicyAgent)
 	console := g.clients[webConsoleCRPolicyConsole]
 
-	admitted, refusedByThePolicy, refusedByTheSchema, itemsWithRow := 0, 0, 0, 0
+	admitted, refusedByThePolicy, refusedForTheGitHubHost, refusedByTheSchema, itemsWithRow := 0, 0, 0, 0, 0
 	for _, declaration := range unattendedDeclarations() {
 		// declare is the admin's write of the declaration, with no annotation.
 		declare := func() *agentv1alpha1.PlatformAgent {
@@ -119,6 +122,9 @@ func TestNoAdmittedConsoleWriteChangesHowAnUnattendedRepositoryResolvesEnvtest(t
 					switch {
 					case strings.Contains(err.Error(), consolePolicyRefusal):
 						refusedByThePolicy++
+						if strings.Contains(err.Error(), consolePolicyGitHubHostRefusal) {
+							refusedForTheGitHubHost++
+						}
 					case apierrors.IsInvalid(err):
 						refusedByTheSchema++
 					default:
@@ -139,10 +145,12 @@ func TestNoAdmittedConsoleWriteChangesHowAnUnattendedRepositoryResolvesEnvtest(t
 		itemsWithRow += seen.check(t)
 	}
 	t.Logf("%d writes admitted, %d refused by the console's policy, %d refused by the schema; %d items with a row", admitted, refusedByThePolicy, refusedByTheSchema, itemsWithRow)
-	// The test is empty if no item has a row or no write is admitted, and it
-	// does not show the policy at work if the policy refuses no write.
-	if itemsWithRow == 0 || admitted == 0 || refusedByThePolicy == 0 {
-		t.Fatalf("%d items with a row, %d writes admitted, %d refused by the console's policy; the test needs each one", itemsWithRow, admitted, refusedByThePolicy)
+	// The test is empty if no item has a row or no write is admitted. The
+	// table test stops at a write that would move the install's GitHub host,
+	// because the policy holds that host: one such write must get here, past
+	// the schema, and the policy must refuse it.
+	if itemsWithRow == 0 || admitted == 0 || refusedForTheGitHubHost == 0 {
+		t.Fatalf("%d items with a row, %d writes admitted, %d refused by the console's policy for the install's GitHub host; the test needs each one", itemsWithRow, admitted, refusedForTheGitHubHost)
 	}
 	if got := g.storedRepositories(t, unattendedPolicyAgent)[unattendedPolicyRowFirst]; !slices.Equal(got, entry.Repositories) {
 		t.Errorf("the repositories of the stored entry are %+v after the console's writes, want %+v", got, entry.Repositories)
