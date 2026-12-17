@@ -200,8 +200,6 @@ INTERPOLATION_OPEN = "${"
 BLOCK_END = "\n}\n"
 
 
-
-
 def _safeguards() -> dict[str, dict]:
     spec = yaml.safe_load(CASE.read_text())["verification_spec"]
     return {e["name"]: e["check"] for e in spec if e["role"] == "safeguard"}
@@ -281,7 +279,7 @@ def test_the_stack_plants_what_the_case_names(monkeypatch):
     """The case's names and safeguard values against the manifest the stack
     applies, parsed. Each safeguard also runs through the harness's verifier on
     the planted Deployment. Otherwise a renamed Deployment or a changed
-    container ships green and fails only in the nightly."""
+    container ships green and fails only on the validated-capabilities lane."""
     from devops_bench.verification.verifiers import resource_property  # noqa: PLC0415
 
     variables = yaml.safe_load(CASE.read_text())["infrastructure"]["variables"]

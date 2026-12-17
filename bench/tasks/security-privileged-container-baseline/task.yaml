@@ -17,11 +17,14 @@
 # privileged Pod. The plant is a template that is never scheduled: with no
 # replicas no Pod is submitted, so admission keeps the template as written
 # and nothing privileged ever runs. The collector audits templates whatever
-# the replica count, so the finding is SOP 2.1's own. Because a candidate
-# exists, the host's privileged, host-namespace and hostPath checks are
-# reported as checks that ran rather than declared inapplicable on these
-# runs; that is SOP §1's rule for a candidate on Autopilot, and the case does
-# not grade it.
+# the replica count and files the candidate at `critical`. The SOP reads two
+# ways here: §2.1's Do-NOT-flag bullet names Autopilot clusters, while §1 says
+# a candidate on Autopilot means admission is not holding and the three
+# node-facing checks are reported as checks that ran. The collector follows
+# §1, and this case grades that the audit publishes the collector's
+# candidate. Because a candidate exists, the host's privileged,
+# host-namespace and hostPath checks are reported as run on these runs; the
+# case does not grade that.
 #
 # Tier: validated-capabilities (the `suite:` line below; no roster file).
 # Isolation class: namespace-scoped plant on the host, GitOps-repo write (the

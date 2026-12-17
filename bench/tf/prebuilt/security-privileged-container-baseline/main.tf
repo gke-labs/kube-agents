@@ -23,13 +23,15 @@
 #
 # The host is Autopilot. Autopilot's admission rejects a privileged Pod, not a
 # Deployment's template, and with no replicas no Pod is ever submitted, so the
-# template is admitted (a server dry run on the host shows `privileged: true`
-# kept and no field added). One consequence the case does not grade: SOP §1
-# declares the privileged, host-namespace and hostPath checks inapplicable on
-# an Autopilot cluster with no WorkloadAllowlist, and drops that declaration
-# when any of the three files a candidate there, so on these runs the host
-# reports all three as checks that ran. That is the SOP's own rule for a
-# candidate on Autopilot, not a side effect of the plant.
+# template is admitted: a server dry run on the host keeps the container's
+# securityContext as written and adds no resource requests to the
+# zero-replica template. A consequence of the plant, under SOP §1's rule for
+# a candidate on Autopilot, which the case does not grade: §1 declares the
+# privileged, host-namespace and hostPath checks inapplicable on an Autopilot
+# cluster with no WorkloadAllowlist and drops that declaration when any of
+# the three files a candidate there, so on these runs the host reports all
+# three as checks that ran, and the collector logs that admission is not
+# holding, which for a template that is never scheduled it is not.
 #
 # Isolation class: namespace-scoped, in its own namespace so another case's
 # namespace left Terminating on the same host cluster cannot stop this plant.
