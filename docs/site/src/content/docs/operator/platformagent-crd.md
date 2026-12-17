@@ -820,8 +820,8 @@ A tick admits more workers than the tick before it only when the headroom clears
 256 MiB. At the default budget the dispatcher stops admitting below 512 MiB of headroom and admits
 again from 768 MiB, so a reading near a threshold does not admit and refuse on alternate ticks. This
 hold lasts at most 30 seconds. After that the reading alone decides, so a working set that stays
-less than 256 MiB past a threshold still gets workers. The `kanban admission:` log line of a held
-tick names the band and how long it has held.
+less than 256 MiB past a threshold still gets workers. On a held tick, the `kanban admission:`
+pressure line names the band and how long the hold has run.
 
 [`docs/designs/safe-throttling.md`](https://github.com/gke-labs/kube-agents/blob/main/docs/designs/safe-throttling.md)
 is the design for admission by memory beside this count: a pressure guard on the container's own

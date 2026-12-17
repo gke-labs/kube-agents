@@ -30,7 +30,8 @@ resident cap per worker, the refusal by queue age, the `capacity` block kind, th
 `spec.harness.tuning.admission` fields, and the operator's default memory request for the agent
 container raised from 2 GiB to 4 GiB. Hysteresis between admit and refuse (N3) is built too, in
 its own section below. Not built: the rest of Stage 1 (the front door's reply for `capacity`, the
-cost estimate) and Stage 2. The first change edits no SOUL, prompt or SOP. The tracker entries, the measurements and the sibling changes are listed under References.
+cost estimate) and Stage 2. The first change edits no SOUL, prompt or SOP. The tracker entries,
+the measurements and the sibling changes are listed under References.
 
 ## Goals
 
@@ -106,7 +107,8 @@ Where each lands:
 | ---------------------- | --------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
 | Stage 0                | R9, the restart alert                                                                                           | no new machinery; separate changes                                           |
 | Stage 1, first change  | R1, R2, R4, R8, N1; the one-tick hold of N3; the `capacity` kind and the reason R6 relies on; the request raise | the dispatcher patch, the operator fields and default request, this document |
-| Stage 1, later changes | R3, the front door's reply of R6, hysteresis (N3), the cases of N4                                              | a SOUL rule, the estimate, eval cases                                        |
+| Stage 1, later changes | R3, the front door's reply of R6, the cases of N4                                                               | a SOUL rule, the estimate, eval cases                                        |
+| Stage 1, hysteresis    | N3: a band between admit and refuse, held 30 s at most                                                          | the dispatcher patch, this document                                          |
 | Stage 2                | R5, R7, N2, the soak                                                                                            | class budgets, the proxy's refusal, metrics                                  |
 
 ## The state before the first change
