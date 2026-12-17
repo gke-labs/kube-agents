@@ -942,6 +942,19 @@ MAX_REPOSITORY_LENGTH = repo_ref.MAX_REPO_LENGTH
 # by some door. The operator's CRD rule refuses the same values.
 PINNED_BASE_REF_PREFIX = "refs/heads/"
 PINNED_BASE_REFUSED_PREFIXES = ("refs/heads/", "heads/")
+# The file the operator mounts the pinned bases as (a ConfigMap, read-only),
+# in the grammar of --pinned-bases. Set, it is the only source: the variable
+# cannot hold a long list, since Linux starts no process with a variable over
+# 128 KiB. Unset, on an operator from before the file, the variable is read.
+ENV_PINNED_BASES_FILE = "CREDENTIAL_PROXY_PINNED_BASES_FILE"
+# The SHA-256, in lowercase hex, of the bytes the operator wrote to that file.
+# The operator renders it beside the file's name, so a pod that is given a
+# copy of the file from before the last change does not start on it. Unset, on
+# an operator from before the check, the file is read as it is.
+ENV_PINNED_BASES_DIGEST = "CREDENTIAL_PROXY_PINNED_BASES_SHA256"
+PINNED_BASES_DIGEST_RE = re.compile(r"[0-9a-f]{64}")
+# How much of each digest a refusal prints: enough to tell two apart.
+PINNED_BASES_DIGEST_SHOWN = 12
 
 # The read-only Cloud API relay, `GET /v1/gcp/<host>/<path>?<query>` (and `POST`
 # for a read the policy names with a body check). The route
@@ -26551,6 +26564,77 @@ def reachable_off_pod(args: argparse.Namespace) -> bool:
     return bool(envoy_address) and envoy_address not in {"127.0.0.1", "::1", "localhost"}
 
 
+def load_pinned_bases(
+    file_path: str, inline: str, expected_sha256: str = ""
+) -> dict[tuple[str, str], str]:
+    """The pinned bases, from --pinned-bases-file when it is set.
+
+    The operator mounts the list as a file and names it in
+    CREDENTIAL_PROXY_PINNED_BASES_FILE. A file that is named is the only
+    source, whatever --pinned-bases holds beside it: the operator names one
+    only while a repository sets a base, so a file that is missing, unreadable,
+    empty or a list of nothing is a list that did not arrive, and falling back
+    to the variable, or to no pin, would turn the bases off without a word.
+    That is refused at boot, as a value that does not parse is. With no file
+    named, the list is --pinned-bases, which is all an operator from before
+    the file renders, and there an empty value is no pin.
+
+    expected_sha256 (--pinned-bases-sha256) is the digest of the file's bytes
+    as the operator wrote them. A pod can be handed the file as it was before
+    the last change, and its template already names the new list, so nothing
+    would restart it: a file whose bytes hash to anything else is refused, and
+    the container restarts until the file it is given is the one named. The
+    digest covers the file and never --pinned-bases, so one with no file
+    named is refused too. Unset, on an operator from before the check, the
+    file is read as it is.
+    """
+    path = (file_path or "").strip()
+    expected = (expected_sha256 or "").strip()
+    if expected and not PINNED_BASES_DIGEST_RE.fullmatch(expected):
+        raise RuntimeError(
+            f"invalid --pinned-bases-sha256 / {ENV_PINNED_BASES_DIGEST}: "
+            "not 64 lowercase hexadecimal characters"
+        )
+    if not path:
+        if expected:
+            raise RuntimeError(
+                f"invalid --pinned-bases-sha256 / {ENV_PINNED_BASES_DIGEST}: it is "
+                f"the digest of the file {ENV_PINNED_BASES_FILE} names, and no file is named"
+            )
+        return parse_pinned_bases(inline)
+
+    def refuse(detail: str) -> RuntimeError:
+        return RuntimeError(
+            f"invalid --pinned-bases-file / {ENV_PINNED_BASES_FILE} {path}: {detail}"
+        )
+
+    try:
+        data = Path(path).read_bytes()
+    except (OSError, ValueError) as exc:
+        raise refuse(f"cannot read it ({exc})") from exc
+    if expected:
+        found = hashlib.sha256(data).hexdigest()
+        if not hmac.compare_digest(found, expected):
+            raise refuse(
+                f"its SHA-256 is {found[:PINNED_BASES_DIGEST_SHOWN]}... and "
+                f"{ENV_PINNED_BASES_DIGEST} names {expected[:PINNED_BASES_DIGEST_SHOWN]}...; "
+                "this is not the list the pod was rendered for"
+            )
+    try:
+        text = data.decode("utf-8")
+    except ValueError as exc:
+        raise refuse(f"cannot read it ({exc})") from exc
+    if not text.strip():
+        raise refuse("the file is empty")
+    try:
+        pins = parse_pinned_bases(text)
+    except RuntimeError as exc:
+        raise refuse(str(exc)) from exc
+    if not pins:
+        raise refuse("the list pins no base; a file is named only while a repository sets one")
+    return pins
+
+
 def parse_pinned_bases(raw: str) -> dict[tuple[str, str], str]:
     """(forge host, path) -> pinned base, from --pinned-bases.
 
@@ -26962,8 +27046,10 @@ def serve(args: argparse.Namespace) -> None:
         or os.getenv("CREDENTIAL_PROXY_BASE_BRANCH", "")
         or os.getenv("GITOPS_BASE_BRANCH", "")
     ).strip()
-    CredentialProxyHandler.pinned_bases = parse_pinned_bases(
-        getattr(args, "pinned_bases", "") or ""
+    CredentialProxyHandler.pinned_bases = load_pinned_bases(
+        getattr(args, "pinned_bases_file", "") or "",
+        getattr(args, "pinned_bases", "") or "",
+        getattr(args, "pinned_bases_sha256", "") or "",
     )
     for (host, path), branch in CredentialProxyHandler.pinned_bases.items():
         LOGGER.info("pinned base repository=https://%s/%s branch=%s", host, path, branch)
@@ -27383,6 +27469,24 @@ def parse_args() -> argparse.Namespace:
             '"<name>"}: every proposal onto that repository must target that '
             "branch, and no agent may push to it directly; unset leaves every "
             "repository's own default in charge"
+        ),
+    )
+    parser.add_argument(
+        "--pinned-bases-file",
+        default=os.getenv(ENV_PINNED_BASES_FILE, ""),
+        help=(
+            "File holding the --pinned-bases JSON array; when set it is the "
+            "only source of the pinned bases, and the broker refuses to start "
+            "if it is missing, empty or does not parse"
+        ),
+    )
+    parser.add_argument(
+        "--pinned-bases-sha256",
+        default=os.getenv(ENV_PINNED_BASES_DIGEST, ""),
+        help=(
+            "SHA-256 (lowercase hex) of the bytes of --pinned-bases-file; when "
+            "set, the broker refuses to start on a file that hashes to "
+            "anything else"
         ),
     )
     return parser.parse_args()

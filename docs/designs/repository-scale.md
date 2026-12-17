@@ -5,8 +5,8 @@
 section 15 lists, and so are the issue poll's
 walk and its one listing on the per-repository path (sections 7 and 6.3), the batch verb of section
 6.1 with section 6.6's per-repository answers, which no job calls yet,
-the lag and listing-age series of section 9, and the web console of section 8, as section 8.1
-describes it; nothing else in this document is. It extends
+the lag and listing-age series of section 9, the web console of section 8, as section 8.1
+describes it, and the pinned-bases file of section 4; nothing else in this document is. It extends
 section 6 of [`version-control-support.md`](version-control-support.md), which
 owns the `forges` and `repositories` lists, and it changes five statements of
 [`proposal-outcome-readings.md`](proposal-outcome-readings.md), listed in section 6.4.
@@ -223,6 +223,116 @@ too large for it with a message that names the setting.
 The web console had two caps of 50 entries of its own, one on the list read from the variable and
 one on a save. One constant of 2,000, `maxRepositoriesCount` in
 `a2a/cmd/web-console/repositories.go`, has replaced both (section 8.1).
+
+### The pinned bases reach the broker as a file
+
+This part is built.
+
+A third size limit sat in the credential broker. A `gitops` or `managed` entry may set `baseBranch`,
+and the broker holds every proposal onto that repository to that branch and refuses a direct push
+to it ([`version-control-support.md`](version-control-support.md)). The operator rendered all of
+those bases into one environment variable of the broker, `CREDENTIAL_PROXY_PINNED_BASES`, as a
+JSON array of `{"repository": "https://<host>/<path>", "branch": "<base>"}`. An entry is about 93
+bytes, so the variable passed Linux's 128 KiB near 1,400 repositories that set a base, and sooner
+with long names. Past it the broker's container does not start, and the install has no broker.
+That is above the 800 of this section, and it is removed so that it is not the next limit met.
+
+The operator now writes the same JSON array to a ConfigMap of its own,
+`<agent>-credential-proxy-pinned-bases`, under the key `pinned-bases.json`. The PlatformAgent owns
+it, so it is deleted with the PlatformAgent. It exists only while a base is set: when the last
+base is removed the operator deletes it, after the broker's Deployment and the exec tier's have
+both been applied without the mount, so a list never outlives its bases. While a base is set, the broker's pod, and each exec-tier pod,
+mounts the key read-only at `/etc/credential-proxy/pinned-bases.json`, and
+`CREDENTIAL_PROXY_PINNED_BASES_FILE` names that path. The format is unchanged so that one parser
+reads both sources. An entry of another kind, such as a default for a group, can be added to the
+array later: a broker that does not know it refuses the whole list, as it refuses any entry it
+cannot read.
+
+It is a ConfigMap of its own and not a key of the broker's policy ConfigMap. The list then has the
+whole 1 MiB to itself, and a change of it does not move the policy hash that the gateway and
+kube-proxy pods also carry.
+
+The broker reads the file once, when it starts. A changed variable changed the pod template, so
+the broker restarted on every changed base; a changed ConfigMap changes no pod template. The
+operator therefore puts the SHA-256 of the list on the broker's pod template as the annotation
+`kubeagents.x-k8s.io/pinned-bases-hash`, and a changed base restarts the broker's pods and the
+exec tier's, whose template is a copy of the broker's, and no other pod, as before. The operator
+applies the ConfigMap before either Deployment, and the mount is of one key
+(`subPath`), which a running pod never sees change, so a broker keeps the list it started on.
+
+The annotation restarts the pod, but it does not say which file the new pod is given. A node can
+hand a starting pod the ConfigMap as it was before the change, and that pod would then run on the
+old list under the new hash with nothing left to restart it. So the operator also renders the same
+SHA-256 into the environment of both Deployments as `CREDENTIAL_PROXY_PINNED_BASES_SHA256`, and
+the broker checks it when it starts: it hashes the bytes of the file and refuses to start when the
+digest differs. The annotation and the variable are one value, the lowercase hexadecimal SHA-256
+of exactly the bytes stored under `pinned-bases.json`, with no trailing newline. The digest covers
+the file only, never the `CREDENTIAL_PROXY_PINNED_BASES` variable beside it; the broker that reads
+the file is the one that checks, and a broker that reads the variable does not know the digest. A
+test on each side hashes the same document to the same value, so the two cannot come to hash
+different bytes unnoticed.
+
+A broker that refuses this way exits, and its container restarts with the usual back-off. The
+pod shows `CrashLoopBackOff` with the container's last state `Error`, and its Deployment counts
+it as unavailable. The operator adds no event of its own. The broker's log names the file and the
+first 12 characters of each digest, never the list. Each restart mounts the key again, so the pod
+starts once the node serves the current ConfigMap. A node that never does keeps the pod from
+starting: no broker runs on a list the operator did not render for it.
+
+The same check has two more effects. A pod of the previous template that starts, or whose
+container restarts, after the ConfigMap changed and before the rollout replaced it finds the new
+file under its old digest and stays down until the rollout replaces it; if the operator wrote the
+ConfigMap and then failed to apply a Deployment, that lasts until a reconcile succeeds. And a ConfigMap edited
+by hand no longer matches: the next broker to start refuses it until the operator, which watches
+the ConfigMap, writes its own list back.
+
+The broker refuses to start, as it does on a variable that does not parse, when the file it is
+given is missing, unreadable, empty, not the JSON array, an array of no entry, holds an entry it
+refuses, or does not hash to the digest it is given. A digest that is not 64 lowercase
+hexadecimal characters, or one with no file named, is refused too. It never
+falls back from a named file to the variable or to "no base". The volume is not optional, so a pod
+whose ConfigMap or key is missing does not start either. The operator names a file only while a
+base is set; with none, the broker gets no mount, no file variable and no digest, and pins
+nothing, as before. `spec.deployment.env` can set none of the three variables.
+
+The upgrade keeps the variable for one release, because the operator and the broker image can be
+at different versions for a time:
+
+| Operator | Broker image | Short list (64 KiB or less)                                                    | Longer list                                                                                                      |
+| -------- | ------------ | ------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------- |
+| old      | old          | The variable, as before.                                                       | The variable, as before; past 128 KiB the broker does not start.                                                 |
+| old      | new          | The broker is given no file and reads the variable.                            | The same, with the same 128 KiB limit: the old operator renders only the variable.                               |
+| new      | old          | The operator renders the file and the variable; the broker reads the variable. | The variable holds a notice that is not JSON, and the broker refuses to start on it. It never runs with no base. |
+| new      | new          | The broker reads the file and ignores the variable.                            | The broker reads the file. The variable holds the notice, which it ignores.                                      |
+
+So an install upgrades in either order while its list is short, which every list of 64 entries
+is: at 486 bytes an entry, 64 KiB holds 134. A list longer than 64 KiB needs the broker image of
+this release or later, and a broker pinned to an older image stays down, logging that it cannot
+read the variable, until the pin is moved. The release after this one stops rendering the variable and stops reading it.
+
+The digest follows the file through the same mixes. An old operator renders no digest, and a new
+broker under it reads the variable, or a file it is given, unchecked, as before the check. An old
+broker under a new operator ignores the digest, as it ignores the file. A new broker under a new
+operator reads the file and checks it. When the last base is removed the digest goes with the
+mount and the file variable, in the same pod template.
+
+The sizes: an accepted repository's URL is at most 256 characters and a base at most 200, so an
+entry is at most 486 bytes and 2,000 entries at most 972,001 bytes of the ConfigMap's 1,048,576.
+At 93 bytes an entry the ConfigMap holds about 11,000. The operator still checks the size, because the list
+limit and this arithmetic are held in different places: a list past 1 MiB is refused before the
+broker's step of the reconcile writes any of its objects (the control Secret, this ConfigMap, the
+Service, the Deployment and the exec tier), the PlatformAgent gets a `PinnedBasesOverLimit`
+Warning event and the reconcile fails, so the running broker keeps the bases it has. The steps
+before it in the same pass, the broker's policy ConfigMap among them, have already run. The operator's existing
+permission to write ConfigMaps in the agent's namespace covers the new object; no role changes.
+
+Two cases are left as they are:
+
+- A ConfigMap of this name that the PlatformAgent does not own is taken over when a base is set.
+  One is never deleted.
+- When the last base is removed, the ConfigMap goes once both Deployments are applied without the
+  mount, not once they have rolled. A pod of the old template that is replaced during a stalled
+  rollout waits for the rollout to finish.
 
 ## 5. One forge-call budget
 
