@@ -299,6 +299,8 @@ class Report:
         self.cache_bucket = cache_bucket
         self.days = days
         self.logs_root = logs_root.rstrip("/")
+        # Each cache build's first record's time, read in first_publish().
+        self.first_records: Dict[str, float] = {}
         self.run = run
         self.clock = clock
         # The recordings' window reaches back past the first claim's before side,
@@ -327,7 +329,7 @@ class Report:
         if not listed:
             return []
         urls = [f"gs://{self.cache_bucket}/{key}" for _, key in listed]
-        bodies = self._phase(PHASE_CLAIMS, lambda: self.gate.read_objects(urls))
+        bodies = self._phase(PHASE_CLAIMS, lambda: self.gate.read_objects(urls, G.READ_CLAIMS))
         out = []
         for (created, key), text in zip(listed, bodies):
             build = G.CLAIM_KEY_RE.match(key).group(1)  # type: ignore[union-attr]
@@ -392,6 +394,8 @@ class Report:
         newest: Dict[str, Tuple[float, str]] = {}
         for created, key in self._phase(PHASE_RECORDS, fetcher.listed):
             build = FC.RECORD_KEY_RE.match(key).group(1)  # type: ignore[union-attr]
+            # Every build's first record, for the recordings' cuts (shares()).
+            self.first_records[build] = min(self.first_records.get(build, created), created)
             if build not in wanted:
                 continue
             first[build] = min(first.get(build, created), created)
@@ -455,7 +459,8 @@ class Report:
         sides: List[Tuple[Rerecord, Side, Side]] = []
         if any(r.published is not None for r in rerecords):
             recordings = self._phase(PHASE_RECORDINGS, self.gate.recordings)
-            cuts = set(recordings.started.values()) | {r.published for r in rerecords if r.published is not None}
+            cuts = {self.first_records[b] for b in recordings.builds if b in self.first_records} | {
+                r.published for r in rerecords if r.published is not None}
             for r in rerecords:
                 if r.published is None:
                     continue
