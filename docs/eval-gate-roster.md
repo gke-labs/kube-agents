@@ -1087,7 +1087,10 @@ for as long as it is there.
 The build's colour is not the verdict: it follows the gate's rungs, which were built for the main
 model. The verdict is a person's read of the parts, each case against the other setups of the
 same cycle on the same release. The rotation appends nothing to the evidence store and
-publishes no dashboard; its record is each build's result files in the log bucket. The job
+publishes no dashboard; its record is each build's result files in the log bucket.
+`bench-rotation-report` (`bench/kube_agents_bench/rotation_report.py`) reads a cycle's builds,
+copied from there, and writes the comparison per setup and case family that the read starts from,
+with failures sorted by cause; the comparison stays in the private record with the builds. The job
 definitions, with the calendar's format, are in
 [`kube-agents-periodics.yaml`](https://github.com/GoogleCloudPlatform/oss-test-infra/blob/master/prow/prowjobs/gke-labs/kube-agents/kube-agents-periodics.yaml)
 in `oss-test-infra`.

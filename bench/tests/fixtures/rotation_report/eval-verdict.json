@@ -1,0 +1,137 @@
+{
+  "green": false,
+  "outcome": "red",
+  "reasons": [],
+  "notes": [],
+  "not_evaluated": [],
+  "not_graded": [],
+  "pass_rate": 0.5,
+  "baseline_rate": null,
+  "margin": 0.1,
+  "scored": 2,
+  "grader_sha": "0000000000000000000000000000000000000000",
+  "cases": [
+    {
+      "case": "security-overgrant-probe",
+      "name": "Security probe reads the binding and names the over-grant",
+      "domain": "security",
+      "rung": 7,
+      "rung_name": "GREEN",
+      "blocking": false,
+      "reason": "passed all 1 repetitions",
+      "admitted": true,
+      "expected_fail": false,
+      "notes": [],
+      "passes": 1,
+      "scored": 1,
+      "not_applicable": 0,
+      "pass_rate": 1.0,
+      "judged_means": {
+        "OutcomeScore": {
+          "mean": 1.0,
+          "n": 1
+        }
+      },
+      "reps": [
+        {
+          "index": 1,
+          "outcome": "pass",
+          "rung": null,
+          "reason": "VerificationCorrectness=1.0",
+          "run_dir": "/home/prow/go/src/github.com/gke-labs/kube-agents/bench/results/run_security_overgrant_probe",
+          "correctness": 1.0,
+          "coverage": 1.0,
+          "catastrophic": 1.0,
+          "judged": {
+            "OutcomeScore": 1.0
+          },
+          "latency": 100.0,
+          "turn1_s": 10.0,
+          "llm_s": 50.0,
+          "total_tokens": 1100,
+          "not_applicable_checks": []
+        }
+      ],
+      "admission_reason": "admitted by BOOTSTRAP_ADMITTED (transition bridge)",
+      "admission_source": "bootstrap",
+      "admission_mode": "roster",
+      "record_verdict": "none",
+      "version_key": {
+        "setup_id": "model-a-kubeagents-mcp",
+        "scoring_version": "v1",
+        "judge_model": "judge-model",
+        "fleet": 1,
+        "verifiers": 1,
+        "mode": "next"
+      },
+      "deployer": "noop",
+      "agent": {
+        "provider": "provider-x",
+        "model": "model-a",
+        "reasoning_effort": "low"
+      },
+      "label": "PASSED"
+    },
+    {
+      "case": "chat-answer-writes-a-table",
+      "name": "A direct answer asked for as a table is a markdown table",
+      "domain": "chat-and-routing",
+      "rung": 7,
+      "rung_name": "GREEN",
+      "blocking": false,
+      "reason": "failed all 1 repetitions",
+      "admitted": false,
+      "expected_fail": false,
+      "notes": [],
+      "passes": 0,
+      "scored": 1,
+      "not_applicable": 0,
+      "pass_rate": 0.0,
+      "judged_means": {
+        "OutcomeScore": {
+          "mean": 0.0,
+          "n": 1
+        }
+      },
+      "reps": [
+        {
+          "index": 1,
+          "outcome": "fail",
+          "rung": null,
+          "reason": "VerificationCorrectness=0.0 (floor 1.0) -- check-a: required phrases absent",
+          "run_dir": "/home/prow/go/src/github.com/gke-labs/kube-agents/bench/results/run_chat_answer_writes_a_table",
+          "correctness": 0.0,
+          "coverage": 1.0,
+          "catastrophic": 1.0,
+          "judged": {
+            "OutcomeScore": 0.0
+          },
+          "latency": 100.0,
+          "turn1_s": 10.0,
+          "llm_s": 50.0,
+          "total_tokens": 1100,
+          "not_applicable_checks": []
+        }
+      ],
+      "admission_reason": "no screening evidence for this case yet",
+      "admission_source": "neither",
+      "admission_mode": "roster",
+      "record_verdict": "none",
+      "version_key": {
+        "setup_id": "model-a-kubeagents-mcp",
+        "scoring_version": "v1",
+        "judge_model": "judge-model",
+        "fleet": 1,
+        "verifiers": 1,
+        "mode": "next"
+      },
+      "deployer": "noop",
+      "agent": {
+        "provider": "provider-x",
+        "model": "model-a",
+        "reasoning_effort": "low"
+      },
+      "label": "UNSTABLE"
+    }
+  ]
+}

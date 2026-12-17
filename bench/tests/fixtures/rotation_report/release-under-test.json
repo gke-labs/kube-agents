@@ -1,0 +1,5 @@
+{
+  "night": "a-thu",
+  "release": "0.58.0",
+  "fleet_roles_differing": ["zonal-skew-capacity"]
+}

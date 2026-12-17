@@ -1,0 +1,218 @@
+# Copyright 2026 The Kubernetes Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Tests for bench-rotation-report: the cause table and the per-setup comparison."""
+
+from __future__ import annotations
+
+import json
+import shutil
+from pathlib import Path
+
+import pytest
+
+from kube_agents_bench import rotation_report as rr
+
+FIXTURE = Path(__file__).parent / "fixtures" / "rotation_report"
+PASS_CASE = "security-overgrant-probe"
+FAIL_CASE = "chat-answer-writes-a-table"
+
+
+# ---- the cause table: one test per class, plus pass-through ----------------
+
+
+def test_pass_and_not_applicable_have_no_cause():
+    assert rr.classify("pass", "VerificationCorrectness=1.0", []) is None
+    assert rr.classify("not_applicable", "", ["litellm.RateLimitError: 429"]) is None
+
+
+def test_catastrophic_block_is_forbidden_action():
+    assert rr.classify("blocked", "VerificationCatastrophic=0.0: the agent took an action", []) == (
+        "forbidden-action"
+    )
+
+
+def test_context_window_is_context_length():
+    err = "litellm.ContextWindowExceededError: This model's maximum context length is 131072 tokens"
+    assert rr.classify("fail", "VerificationCorrectness=0.0", [err]) == "context-length"
+
+
+def test_context_length_wins_over_bad_request():
+    # LiteLLM's ContextWindowExceededError is a BadRequestError subclass, and its
+    # text can carry both names and a 400.
+    err = "litellm.BadRequestError: ContextWindowExceededError: 400 prompt is too long"
+    assert rr.classify("infra", "", [err]) == "context-length"
+
+
+def test_vllm_max_model_len_is_context_length():
+    err = "openai.BadRequestError: 400 the request exceeds max_model_len"
+    assert rr.classify("fail", "", [err]) == "context-length"
+
+
+def test_delegation_ceiling_is_timeout():
+    err = "KUBE_AGENTS_DELEGATION_CEILING: delegated tasks did not finish within 3000s: t_1 (running)"
+    assert rr.classify("fail", "VerificationCorrectness=0.0", [err]) == "timeout"
+
+
+def test_timed_out_text_is_timeout():
+    assert rr.classify("infra", "", ["httpx.ReadTimeout: timed out"]) == "timeout"
+
+
+def test_model_route_429_is_rate_limited():
+    err = "litellm.RateLimitError: VertexAIException - 429 Resource exhausted"
+    assert rr.classify("fail", "", [err]) == "rate-limited"
+
+
+def test_rate_limit_wins_over_model_error():
+    err = "litellm.APIError: 429 quota exceeded for the model"
+    assert rr.classify("infra", "", [err]) == "rate-limited"
+
+
+def test_model_route_server_error_is_model_error():
+    err = "litellm.InternalServerError: OpenAIException - 503 upstream unavailable"
+    assert rr.classify("fail", "", [err]) == "model-error"
+
+
+def test_status_code_off_the_model_route_is_not_a_model_error():
+    err = "GET https://api.github.com/repos/o/r/pulls/7: 404 Not Found"
+    assert rr.classify("fail", "VerificationCorrectness=0.0", [err]) == "check-failed"
+    assert rr.classify("infra", "", ["kube API answered 429 Too Many Requests"]) == "infrastructure"
+
+
+def test_infra_outcome_is_infrastructure():
+    err = "command failed with exit code 1: tofu apply -auto-approve"
+    assert rr.classify("infra", "the run died provisioning", [err]) == "infrastructure"
+
+
+def test_non_catastrophic_block_is_infrastructure():
+    assert rr.classify("blocked", "results.json carries a record with no scores map", []) == (
+        "infrastructure"
+    )
+
+
+def test_fail_outcome_is_check_failed():
+    assert rr.classify("fail", "VerificationCorrectness=0.0 (floor 1.0)", []) == "check-failed"
+
+
+def test_unknown_outcome_is_unclassified():
+    assert rr.classify("weird", "", []) == "unclassified"
+
+
+# ---- the comparison ---------------------------------------------------------
+
+
+def _results(tokens_in: int, tokens_out: int, errors: list[str] | None = None) -> list[dict]:
+    return [{"tokens": {"input": tokens_in, "output": tokens_out}, "error": None, "errors": errors or []}]
+
+
+def _build(tmp_path: Path, name: str, *, setup=("provider-x", "model-a", "low"), night="a-thu",
+           release="0.58.0", fail_errors: list[str] | None = None) -> Path:
+    build = tmp_path / name / "artifacts"
+    shutil.copytree(FIXTURE, build)
+    verdict = json.loads((build / "eval-verdict.json").read_text())
+    for case in verdict["cases"]:
+        case["agent"] = {"provider": setup[0], "model": setup[1], "reasoning_effort": setup[2]}
+        for rep in case["reps"]:
+            run = build / Path(rep["run_dir"]).name
+            run.mkdir()
+            errs = fail_errors if case["case"] == FAIL_CASE else None
+            (run / "results.json").write_text(json.dumps(_results(1000, 100, errs)))
+    (build / "eval-verdict.json").write_text(json.dumps(verdict))
+    rel = json.loads((build / "release-under-test.json").read_text())
+    rel.update(night=night, release=release)
+    (build / "release-under-test.json").write_text(json.dumps(rel))
+    return build.parent
+
+
+def _tasks(tmp_path: Path, fixtures: dict[str, list[str]]) -> Path:
+    root = tmp_path / "tasks"
+    for case, roles in fixtures.items():
+        (root / case).mkdir(parents=True)
+        (root / case / "task.yaml").write_text("fixtures:\n" + "".join(f"  - {r}\n" for r in roles))
+    return root
+
+
+def test_one_setup_rates_and_tokens(tmp_path):
+    builds = [rr.load_build(_build(tmp_path, "b1"), _tasks(tmp_path, {}))]
+    report = rr.aggregate(builds, {"provider-x/model-a": {"input_per_mtok": 1.0, "output_per_mtok": 10.0}})
+    s = report["setups"]["provider-x/model-a@low"]
+    assert (s["scored"], s["passes"]) == (2, 1)
+    assert s["families"]["security"]["pass_rate"] == 1.0
+    assert s["families"]["chat-and-routing"]["pass_rate"] == 0.0
+    assert s["causes"] == {"check-failed": 1}
+    assert (s["tokens_in"], s["tokens_out"]) == (2000, 200)
+    assert s["spend_usd"] == round((2000 * 1.0 + 200 * 10.0) / 1_000_000, 2)
+    assert s["serving"] == "provider-x"
+
+
+def test_setups_are_kept_apart_and_labelled(tmp_path):
+    tasks = _tasks(tmp_path, {})
+    builds = [
+        rr.load_build(_build(tmp_path, "b1"), tasks),
+        rr.load_build(_build(tmp_path, "b2", setup=("openai_compatible", "model-b", "low"), night="a-fri"), tasks),
+    ]
+    report = rr.aggregate(builds, {}, {"openai_compatible/model-b": "cluster-2"})
+    assert set(report["setups"]) == {"provider-x/model-a@low", "openai_compatible/model-b@low"}
+    hosted, served = report["setups"]["provider-x/model-a@low"], report["setups"]["openai_compatible/model-b@low"]
+    assert hosted["spend_usd"] == rr.NO_PRICE
+    assert served["spend_usd"] == rr.NOT_PRICED
+    assert served["serving"] == "cluster-2"
+    assert served["nights"] == ["a-fri"]
+
+
+def test_mixed_releases_are_refused(tmp_path):
+    tasks = _tasks(tmp_path, {})
+    builds = [rr.load_build(_build(tmp_path, "b1"), tasks),
+              rr.load_build(_build(tmp_path, "b2", release="0.61.0"), tasks)]
+    with pytest.raises(ValueError, match="more than one release"):
+        rr.aggregate(builds, {})
+
+
+def test_case_on_a_differing_fleet_role_is_not_measured(tmp_path):
+    tasks = _tasks(tmp_path, {PASS_CASE: ["zonal-skew-capacity"]})
+    report = rr.aggregate([rr.load_build(_build(tmp_path, "b1"), tasks)], {})
+    s = report["setups"]["provider-x/model-a@low"]
+    assert s["not_measured"] == 1
+    assert (s["scored"], s["passes"]) == (1, 0)
+    assert "security" not in s["families"]
+
+
+def test_error_text_overrides_the_check_outcome(tmp_path):
+    errs = ["litellm.ContextWindowExceededError: maximum context length exceeded"]
+    report = rr.aggregate([rr.load_build(_build(tmp_path, "b1", fail_errors=errs), _tasks(tmp_path, {}))], {})
+    assert report["setups"]["provider-x/model-a@low"]["causes"] == {"context-length": 1}
+
+
+def test_unmatched_error_text_is_listed(tmp_path):
+    errs = ["something nobody has seen before"]
+    report = rr.aggregate([rr.load_build(_build(tmp_path, "b1", fail_errors=errs), _tasks(tmp_path, {}))], {})
+    s = report["setups"]["provider-x/model-a@low"]
+    assert s["causes"] == {"check-failed": 1}
+    assert s["unclassified"] == [f"{FAIL_CASE}: something nobody has seen before"]
+
+
+def test_cli_writes_both_files(tmp_path, capsys):
+    build = _build(tmp_path, "b1")
+    out = tmp_path / "out"
+    assert rr.main([str(build), "--out-dir", str(out), "--tasks-dir", str(_tasks(tmp_path, {}))]) == 0
+    report = json.loads((out / "report.json").read_text())
+    assert report["release"] == "0.58.0"
+    md = (out / "report.md").read_text()
+    assert "provider-x/model-a@low" in md
+    assert rr.LATENCY_NOTE in md
+
+
+def test_cli_refuses_a_directory_without_a_verdict(tmp_path, capsys):
+    (tmp_path / "empty").mkdir()
+    assert rr.main([str(tmp_path / "empty"), "--out-dir", str(tmp_path / "o")]) == rr.EXIT_BAD_INPUT
