@@ -35,6 +35,10 @@
 # And templates/tier-permissions-admission-policy.yaml: setting, changing or removing a
 # Tier's spec.permissions, or deleting a Tier that has them, needs the escalate verb on
 # clusterroles.
+# And templates/unattended-writes-admission-policy.yaml: a new or changed entry of the
+# PlatformAgent's spec.schedules.unattendedWrites carries the requester's user name in
+# setBy, and the web console changes no entry. The operator uses an entry of that list
+# only when it saw the entry arrive while this policy was in the cluster as it ships.
 #
 # What the policies do and do not enforce is in the header of
 # templates/agent-rbac-admission-policy.yaml. Read it before relying on them:
@@ -905,6 +909,11 @@ litellm:
     # (REPLAY_SERVE_CASES). A request whose eval run tag names another case,
     # carries none or is malformed goes to the model. Empty serves every request.
     serveCases: []
+    # Which of LiteLLM's setup the replay key holds (REPLAY_LITELLM_KEY,
+    # hack/replay-proxy/README.md): answer, the default, keys on what can change
+    # an answer; full keys on LiteLLM's whole config checksum and image, the key
+    # before answer existed. full is the kill switch.
+    litellmKey: answer
     # Stamped on every log line (REPLAY_JOB_*). kind is nightly,
     # nightly-untrusted, presubmit or replay-lane (hack/ci-env.sh,
     # resolve_replay_shadow), and is required when the proxy is on: an
@@ -1797,8 +1806,12 @@ platformAgent:
     # request back. Rendered as INCIDENT_TRIAGE_MAX_OPEN_PULL_REQUESTS in
     # spec.deployment.env when above 0. 0 is no limit. An entry with the same
     # name in env above wins, and a valueFrom entry for it fails the render
-    # while this key is above 0. The site's chatops page, "Limiting the open
-    # triage pull requests", has the rules.
+    # while this key is above 0. Above 0, with
+    # INCIDENT_TRIAGE_OPEN_PULL_REQUEST "true", it also has the credential
+    # broker keep its listing of the install's open pull requests, which the
+    # count reads, unless CREDENTIAL_PROXY_VCS_PROPOSAL_LISTING in env above
+    # says off. The site's chatops page, "Limiting the open triage pull
+    # requests", has the rules.
     incidentMaxOpenPullRequests: 0
     # Eval installs only: true renders KUBEAGENTS_EVAL_RUN_TAGS=1 into
     # spec.deployment.env. The agent then tags each model request with the eval
@@ -2354,6 +2367,26 @@ platformAgent:
   #         slack: C0123ABCD
   #         googleChat: spaces/AAAAexample
   #
+  # unattendedWrites opts a built-in AgentSchedule into write families for its
+  # unattended runs. An entry gives no permit in this release: no built-in
+  # takes a write family yet, so the operator reports the entry on the
+  # BuiltinSchedules condition and copies nothing to the schedule. setBy is
+  # the user name of the account that applies the entry (with Helm, the
+  # account that runs Helm): the kube-agents-unattended-writes admission policy
+  # refuses a new or changed entry that names another account. The operator
+  # uses an entry only when it saw the entry arrive while that policy was in
+  # the cluster as it ships (admissionPolicy.enabled, Kubernetes 1.30 or
+  # later). An entry set here at a first install is in the list before the
+  # operator's first pass, so the operator does not use it: remove it, wait
+  # until the BuiltinSchedules condition does not name it and
+  # status.unattendedWrites.settled is true, and set it again.
+  #
+  #   schedules:
+  #     unattendedWrites:
+  #       - name: <built-in AgentSchedule>
+  #         families: [proposal]
+  #         setBy: admin@example.com
+  #
   # hermesCron: Disabled turns the agent image's Hermes cron off job by job: each
   # job a live built-in AgentSchedule replaces yields to it, and every other
   # job, a person's own included, keeps running on Hermes cron. It is refused
@@ -2367,7 +2400,8 @@ platformAgent:
   # Reference: docs/site/src/content/docs/concepts/autonomous-watchdogs.md,
   # "Disabling a watchdog", and
   # docs/site/src/content/docs/operator/platformagent-crd.md, "A schedule's
-  # reports in another channel" and "Turning Hermes cron off job by job"
+  # reports in another channel", "Unattended writes of a schedule" and
+  # "Turning Hermes cron off job by job"
   schedules: {}
   integration:
     # The forges the agent talks to, and the repositories on them. Set these
@@ -2480,9 +2514,9 @@ platformAgent:
     # turns on none. An item turns a server on only on a broker image that
     # serves the server it names; the operator mounts the key on each image. In this
     # tree, no code outside the operator, the chart, the tests and the docs
-    # names the variable EXTERNAL_MCP_SERVERS_CONFIG, the list key
-    # external-mcp-servers.json or the mount folder
-    # /var/run/kube-agents/external-mcp-credentials.
+    # names the variable EXTERNAL_MCP_SERVERS_CONFIG or the list key
+    # external-mcp-servers.json, and no code that a request reaches reads the
+    # mount folder /var/run/kube-agents/external-mcp-credentials.
     # Needs the PlatformAgent CRD from this chart: helm upgrade does not
     # update CRDs, so apply charts/kube-agents/crds/ first.
     #

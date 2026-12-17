@@ -3519,6 +3519,13 @@ type AgentStatus struct {
 	// the field, in which case the operator creates none.
 	// +optional
 	InferenceKeys *InferenceKeysStatus `json:"inferenceKeys,omitempty"`
+	// UnattendedWrites is the operator's record of
+	// spec.schedules.unattendedWrites: the version of the admission policy
+	// kube-agents-unattended-writes and of its binding that the operator
+	// read, and a mark for each entry of the list. The operator uses an entry
+	// only when its mark is checked. Only the operator writes this field.
+	// +optional
+	UnattendedWrites *UnattendedWritesStatus `json:"unattendedWrites,omitempty"`
 }
 
 // InferenceKeysStatus records the inference gateway caller-key Secrets, the

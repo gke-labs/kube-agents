@@ -2786,6 +2786,56 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
                 self.assertNotEqual(cp.PROPOSAL_NOT_THIS_TASKS_CODE, replies[0][1].get("code"), replies)
         self.assertEqual(1, len(ran), "a refused update reached the forge")
 
+    def test_A3_a_github_list_by_branch_reads_the_named_repository(self) -> None:
+        # Before the adapter of github.com lists the proposals of a branch, it
+        # reads the repository and compares the name of the answer with the
+        # name that the install has, without letter case. Another name gets
+        # the refusal RepositoryNameDiffers, and no list is read. The broker's
+        # list before the push of a publish passes that one refusal on, and it
+        # logs each other failure of that list.
+        cp = h.credential_proxy
+        vb = cp.vcs_broker
+        providers = cp.providers
+        repo = "acme/infra"
+        (github,) = [cls for cls in providers.AVAILABLE if cls.name == "github"]
+        adapter = github.__new__(github)
+        asked: list = []
+
+        def forge_api(answered: object):
+            def api(method, path, **_):
+                asked.append(path)
+                if path != f"repos/{repo}":
+                    return []
+                if isinstance(answered, Exception):
+                    raise answered
+                return {"full_name": answered}
+
+            return api
+
+        query = {"state": "open", "source": "platform-agent/fix", "limit": 10}
+        self.assertEqual([], adapter.proposal_list(forge_api("Acme/Infra"), repo, query)["proposals"])
+        self.assertEqual([f"repos/{repo}", f"repos/{repo}/pulls"], asked)
+        for other in ("other/infra", "acme/other", "acme/infra2"):
+            with self.subTest(answered=other):
+                del asked[:]
+                with self.assertRaises(providers.RepositoryNameDiffers) as refused:
+                    adapter.proposal_list(forge_api(other), repo, query)
+                self.assertEqual((502, "FORGE_REDIRECTED"), (refused.exception.status, refused.exception.fields.get("code")))
+                self.assertEqual([f"repos/{repo}"], asked, "the refused call read the list")
+
+        # The list before the push of a publish, with the real adapter.
+        broker = types.SimpleNamespace(_auto_label_risk=False, _track_record_reader=None)
+
+        def bound(answered: object):
+            return types.SimpleNamespace(forge=adapter, repo=repo, api=forge_api(answered))
+
+        self.assertEqual([], vb.VcsBroker._drop_practice_label(broker, bound(repo), "platform-agent/fix"))
+        with self.assertRaises(providers.RepositoryNameDiffers):
+            vb.VcsBroker._drop_practice_label(broker, bound("other/infra"), "platform-agent/fix")
+        unavailable = vb.WorkspaceError("the forge call failed", status=503, code="FORGE_UNAVAILABLE")
+        with self.assertLogs(vb.LOGGER, level="WARNING"):
+            self.assertEqual([], vb.VcsBroker._drop_practice_label(broker, bound(unavailable), "platform-agent/fix"))
+
     def test_A3_only_the_matching_schedules_grant_writes_a_builtin_audits_baseline(self) -> None:
         # The broker's write rule for the audit-report store (#5619), driven
         # with stand-in claims: the verdict on a real credential's shape is

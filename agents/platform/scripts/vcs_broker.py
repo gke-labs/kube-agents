@@ -108,6 +108,7 @@ from providers import (
     NoCredential,
     ProposalStateUnread,
     Registry,
+    RepositoryNameDiffers,
     STATUS_PENDING,
     STATUS_SUCCESS,
     Transport,
@@ -359,12 +360,18 @@ PROPOSAL_LISTING_MAX_AGE_SECONDS = 7 * 24 * 3600
 PROPOSAL_LISTING_UNAVAILABLE_CODE = "PROPOSAL_LISTING_UNAVAILABLE"
 PROPOSAL_LISTING_UNAVAILABLE_STATUS = 503
 # What the refusal says: the broker's role keeps no listing, or the install
-# has it off (`switch` is the environment variable that turns it on).
+# has it off (`switch` is the environment variable that turns it on or off).
 PROPOSAL_LISTING_NOT_KEPT_MESSAGE = "the listing of open proposals is not kept on this broker"
 PROPOSAL_LISTING_OFF_MESSAGE = (
-    "the listing of open proposals is off on this install (set {switch}=on to turn it on), "
+    "the listing of open proposals is off on this install "
+    "({switch} is off, or unset on an install that does not limit its automatic incident pull requests), "
     "so no open proposals are listed and nothing is refreshed"
 )
+# The `detail` of the off refusal alone, and what it starts with. A broker
+# that keeps no listing for another reason (one not active yet) sends none, so
+# a reader can tell the install's choice from a broker that cannot answer.
+PROPOSAL_LISTING_OFF_DETAIL_PREFIX = "the listing is off"
+PROPOSAL_LISTING_OFF_DETAIL = PROPOSAL_LISTING_OFF_DETAIL_PREFIX + " ({switch})"
 
 # `proposal-claim`'s forge check: the proposal the claim names must have been
 # created at most CLAIM_WINDOW_SECONDS ago, the life of the claim token the
@@ -3741,7 +3748,7 @@ class VcsBroker:
     def _require_open_proposal(self, bound: Binding, branch: str) -> None:
         """Refuse unless `branch` already carries an open proposal.
 
-        One extra read on the `advance` path only, which is the second and
+        One extra list on the `advance` path only, which is the second and
         later rounds of a proposal the caller already opened -- not the first
         publish of anything. What it establishes is that such a proposal is
         open on the forge and that this install is the one who opened it, the
@@ -4276,11 +4283,16 @@ class VcsBroker:
         repository read longer ago, or never since the broker started, is
         answered `unknown` with no rows (`proposal_listing.ProposalListing.read`).
         """
+        if self.proposal_listings is None and self.proposal_listings_off:
+            raise WorkspaceError(
+                PROPOSAL_LISTING_OFF_MESSAGE.format(switch=self.proposal_listings_off),
+                status=PROPOSAL_LISTING_UNAVAILABLE_STATUS,
+                code=PROPOSAL_LISTING_UNAVAILABLE_CODE,
+                detail=PROPOSAL_LISTING_OFF_DETAIL.format(switch=self.proposal_listings_off),
+            )
         if self.proposal_listings is None:
             raise WorkspaceError(
-                PROPOSAL_LISTING_OFF_MESSAGE.format(switch=self.proposal_listings_off)
-                if self.proposal_listings_off
-                else PROPOSAL_LISTING_NOT_KEPT_MESSAGE,
+                PROPOSAL_LISTING_NOT_KEPT_MESSAGE,
                 status=PROPOSAL_LISTING_UNAVAILABLE_STATUS,
                 code=PROPOSAL_LISTING_UNAVAILABLE_CODE,
             )
@@ -4296,6 +4308,16 @@ class VcsBroker:
             forge, repo = self.registry.resolve(payload.get(PROPOSAL_LISTING_REPOSITORY_FIELD))
             scope = self.proposal_listings.scope(forge, repo)
         return self.proposal_listings.read(max_age=max_age, scope=scope)
+
+    @staticmethod
+    def proposal_listing_is_off(refusal: WorkspaceError) -> bool:
+        """Whether `refusal` is `proposal_listing`'s answer on an install that has the listing off."""
+        detail = refusal.fields.get("detail")
+        return (
+            refusal.fields.get("code") == PROPOSAL_LISTING_UNAVAILABLE_CODE
+            and isinstance(detail, str)
+            and detail.startswith(PROPOSAL_LISTING_OFF_DETAIL_PREFIX)
+        )
 
     def proposal_claim(self, payload: dict[str, Any]) -> dict[str, Any]:
         """`{url, number, title, state, draft}` when the forge says this install just opened the proposal.
@@ -5203,7 +5225,9 @@ class VcsBroker:
         `branch`, after a push to it: the broker judged the diff before the
         push, not this one. Returns the open proposal numbers found. Logged and
         left on a forge that cannot be asked, rather than failing a publish
-        that has already landed."""
+        that has already landed. One refusal is passed on: the adapter's
+        `RepositoryNameDiffers`, for a forge that answers for a repository
+        with another name."""
         has_labels = bool(getattr(bound.forge, "labels", False))
         can_strip_labels = has_labels and not type(bound.forge).text_sets_labels
         wants_open_for_status = (
@@ -5238,6 +5262,8 @@ class VcsBroker:
                             "practice label not dropped after a push repo=%s branch=%s number=%s: %s",
                             bound.repo, branch, num, exc,
                         )
+        except RepositoryNameDiffers:
+            raise
         except Exception as exc:  # noqa: BLE001 -- the push stands either way
             LOGGER.warning("practice label not dropped after a push repo=%s branch=%s: %s", bound.repo, branch, exc)
         return open_numbers

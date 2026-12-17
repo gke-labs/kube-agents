@@ -7362,6 +7362,71 @@ spec:
                         wins, so suspend: false there turns one schedule back on. A
                         run-now-only built-in is not affected.
                       type: boolean
+                    unattendedWrites:
+                      description: |-
+                        UnattendedWrites opts a built-in AgentSchedule into write families for
+                        its unattended runs, keyed on the schedule's rendered name. It is
+                        independent of overrides and destinations: an entry neither suspends
+                        nor resumes a schedule, and a name may be in each list. An entry gives
+                        no permit in this release: the operator cuts each entry to the
+                        families its built-in takes, and no built-in takes one yet, so it
+                        copies nothing to a schedule's spec.writes. An entry that names no
+                        built-in, a job id in the Platform Agent's cron roster or a canary, or
+                        a family its built-in does not take, is reported on the
+                        PlatformAgent's BuiltinSchedules condition. The operator uses an entry
+                        only when it saw the entry arrive while the admission policy that holds
+                        setBy (kube-agents-unattended-writes) and its binding were in the
+                        cluster with the spec that the operator ships. It keeps a record of
+                        each entry in status.unattendedWrites. An entry whose mark there is
+                        unchecked is named on the BuiltinSchedules condition, and stays unused
+                        until it is removed and set again.
+                      items:
+                        description: |-
+                          AgentScheduleUnattendedWrite opts one built-in AgentSchedule into write
+                          families for its unattended runs.
+                        properties:
+                          families:
+                            description: |-
+                              Families are the write families the schedule's unattended runs ask
+                              for. Empty opts into nothing.
+                            items:
+                              description: |-
+                                AgentScheduleWriteFamily is a family of writes an unattended run may ask
+                                for.
+                              enum:
+                                - proposal
+                              type: string
+                            maxItems: 4
+                            type: array
+                            x-kubernetes-list-type: set
+                          name:
+                            description:
+                              Name is the built-in AgentSchedule's rendered
+                              name.
+                            maxLength: 63
+                            minLength: 1
+                            type: string
+                          setBy:
+                            description: |-
+                              SetBy is the account that sets this entry: the user name the API
+                              server authenticates for the write. The admission policy
+                              kube-agents-unattended-writes refuses a write that adds or changes an
+                              entry whose setBy is not the requester's user name, so write the
+                              account that applies the change (with Helm, the account that runs
+                              Helm). The account is checked only for a write that comes while that
+                              policy is in the cluster.
+                            maxLength: 512
+                            minLength: 1
+                            type: string
+                        required:
+                          - name
+                          - setBy
+                        type: object
+                      maxItems: 64
+                      type: array
+                      x-kubernetes-list-map-keys:
+                        - name
+                      x-kubernetes-list-type: map
                   type: object
                 scope:
                   description: |-
@@ -8749,6 +8814,94 @@ spec:
                         it reports it.
                       format: date-time
                       type: string
+                  type: object
+                unattendedWrites:
+                  description: |-
+                    UnattendedWrites is the operator's record of
+                    spec.schedules.unattendedWrites: the version of the admission policy
+                    kube-agents-unattended-writes and of its binding that the operator
+                    read, and a mark for each entry of the list. The operator uses an entry
+                    only when its mark is checked. Only the operator writes this field.
+                  properties:
+                    binding:
+                      description: |-
+                        Binding is the version of the ValidatingAdmissionPolicyBinding
+                        kube-agents-unattended-writes, as policy is for the policy.
+                      properties:
+                        generation:
+                          description: Generation is the object's metadata.generation.
+                          format: int64
+                          type: integer
+                        uid:
+                          description: UID is the object's metadata.uid.
+                          maxLength: 128
+                          type: string
+                      required:
+                        - generation
+                        - uid
+                      type: object
+                    entries:
+                      description: |-
+                        Entries has one item for each entry of spec.schedules.unattendedWrites
+                        at that pass, also for an entry that the operator does not use. It
+                        holds at most the first 64 entries of the list.
+                      items:
+                        description: |-
+                          UnattendedWriteEntryStatus is the operator's record of one entry of
+                          spec.schedules.unattendedWrites.
+                        properties:
+                          digest:
+                            description: |-
+                              Digest is the SHA-256 of the whole entry, in hex, with its families as
+                              a set. An entry whose name, setBy or set of families changes has
+                              another digest, and is a new entry for the record.
+                            maxLength: 128
+                            minLength: 1
+                            type: string
+                          mark:
+                            description: |-
+                              Mark is checked for an entry that the operator saw arrive while the
+                              policy and its binding were in force, and unchecked for each other
+                              entry. The operator uses only a checked entry. To use an unchecked
+                              entry, remove it, wait until the BuiltinSchedules condition does not
+                              name it and settled is true, and set it again.
+                            enum:
+                              - checked
+                              - unchecked
+                            type: string
+                        required:
+                          - digest
+                          - mark
+                        type: object
+                      maxItems: 64
+                      type: array
+                      x-kubernetes-list-type: atomic
+                    policy:
+                      description: |-
+                        Policy is the version of the ValidatingAdmissionPolicy
+                        kube-agents-unattended-writes that the operator read at the pass that
+                        wrote this record. It is empty when the policy or its binding was not
+                        in force at that pass, and when the list had more entries than this
+                        record holds.
+                      properties:
+                        generation:
+                          description: Generation is the object's metadata.generation.
+                          format: int64
+                          type: integer
+                        uid:
+                          description: UID is the object's metadata.uid.
+                          maxLength: 128
+                          type: string
+                      required:
+                        - generation
+                        - uid
+                      type: object
+                    settled:
+                      description: |-
+                        Settled is true when the operator read the policy and its binding in
+                        the versions of this record for at least one minute. The operator gives
+                        the mark checked to a new entry only when the stored record is settled.
+                      type: boolean
                   type: object
                 universeDomainSource:
                   description: |-

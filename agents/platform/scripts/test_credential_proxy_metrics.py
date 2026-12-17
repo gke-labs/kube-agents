@@ -761,6 +761,8 @@ class ForgeBudgetSeriesTest(unittest.TestCase):
     REMAINING = "kubeagents_vcs_forge_quota_remaining"
     LAG = "kubeagents_vcs_forge_job_lag_seconds"
     LISTING_AGE = "kubeagents_vcs_forge_proposal_listing_oldest_age_seconds"
+    LISTING_NONE = "kubeagents_vcs_forge_proposal_listing_counted_none"
+    LISTING_UNKNOWN = "kubeagents_vcs_forge_proposal_listing_unknown_answers_total"
 
     def test_no_budget_renders_no_series(self):
         families = _parse(ProxyMetrics().render())
@@ -794,7 +796,10 @@ class ForgeBudgetSeriesTest(unittest.TestCase):
     def test_the_proposal_listing_s_lag_and_oldest_age_are_rendered(self):
         metrics = ProxyMetrics()
         self.assertNotIn(self.LAG, _parse(metrics.render()))
-        listing = metrics.proposal_listings = types.SimpleNamespace(lag=lambda: 0.0, oldest_age=lambda: None)
+        listing = metrics.proposal_listings = types.SimpleNamespace(
+            lag=lambda: 0.0, oldest_age=lambda: None, counted_none=lambda: {"not_found": 2},
+            unknown_answers=lambda: {"too_old": 7, "never_listed": 1},
+        )
         families = _parse(metrics.render())
         self.assertEqual(0, _series(families, self.LAG, job="proposal-listing"))
         # Absent until a repository is listed.
@@ -803,6 +808,15 @@ class ForgeBudgetSeriesTest(unittest.TestCase):
         families = _parse(metrics.render())
         self.assertEqual(75.5, _series(families, self.LAG, job="proposal-listing"))
         self.assertEqual(640.25, _series(families, self.LISTING_AGE))
+        self.assertEqual(2, _series(families, self.LISTING_NONE, reason="not_found"))
+        self.assertEqual(0, _series(families, self.LISTING_NONE, reason="failed_refreshes"))
+        self.assertEqual(2, len(families[self.LISTING_NONE]))
+        # One series for each reason a repository is answered unknown, 0 included.
+        self.assertEqual(7, _series(families, self.LISTING_UNKNOWN, reason="too_old"))
+        self.assertEqual(1, _series(families, self.LISTING_UNKNOWN, reason="never_listed"))
+        self.assertEqual(0, _series(families, self.LISTING_UNKNOWN, reason="too_many_open"))
+        self.assertEqual(len(credential_proxy.proposal_listing.UNKNOWN_REASONS), len(families[self.LISTING_UNKNOWN]))
+        self.assertIn(f"# TYPE {self.LISTING_UNKNOWN} counter", metrics.render())
 
     def test_each_quota_a_provider_counts_apart_is_its_own_series(self):
         metrics = ProxyMetrics()
