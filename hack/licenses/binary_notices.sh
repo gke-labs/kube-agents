@@ -18,7 +18,8 @@
 # It writes <out-dir>/third_party/<module>/ (the license of each module, with
 # the other license and notice files beside it; third_party/go/ is the Go
 # standard library and runtime) and <out-dir>/README, and stops unless each
-# module of the binary has a directory there. The license of the program
+# module of the binary has a file in its directory there that is not in the
+# directory of another module of the binary. The license of the program
 # itself is also under third_party/, at its module path.
 #
 # With --source it also writes <out-dir>/source/<name>-<version>.zip: the zip
@@ -210,9 +211,11 @@ while IFS="$tab" read -r path version _; do
   if [ -d "$out/$THIRD_PARTY_DIR/$path" ]; then
     set --
     for nested in $(awk -F '\t' -v parent="$path/" 'index($1, parent) == 1 { print $1 }' "$tmp/$MODULES_FILE"); do
-      set -- "$@" -path "$out/$THIRD_PARTY_DIR/$nested" -prune -o
+      set -- "$@" -path "./$nested" -prune -o
     done
-    saved=$(find "$out/$THIRD_PARTY_DIR/$path" "$@" -type f -print)
+    # From inside the directory, so only module paths, which hold no glob
+    # characters, reach the -path patterns.
+    saved=$(cd "$out/$THIRD_PARTY_DIR" && find "./$path" "$@" -type f -print)
   fi
   [ -n "$saved" ] || fail "no license was saved for $path@$version"
 done < "$tmp/$MODULES_FILE"

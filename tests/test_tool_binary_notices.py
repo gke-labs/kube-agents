@@ -11,7 +11,9 @@ and a `go-licenses` that the test writes:
   replaced one, and has the binary's sum for each;
 - it stops when the modules Go lists for the package are not the modules of
   the binary, when the binary names no version, was built with cgo or with
-  another Go, and when a module of the binary gets no license directory;
+  another Go, when a module of the binary gets no license file outside the
+  directories of the modules nested below it, and when go-licenses reports a
+  library it saved no directory for;
 - the licenses are checked against hack/licenses/allowed-licenses-tools.txt,
   and for an image or an archive of this repository notices.sh still reads
   hack/licenses/allowed-licenses.txt: a module with a license that only the
@@ -416,6 +418,8 @@ class ToolBinaryNoticesTest(unittest.TestCase):
         with (self.fixture / "report").open("a") as report:
             report.write(f"{child}\t{self.sources / child / 'LICENSE'}\n")
         (self.fixture / "buildinfo").write_text(_build_info(modules=((child, PLAIN_VERSION),)))
+        # Glob characters in the out-dir must not stop the child's directory being left out.
+        self.out = self.base / "out[1]"
         self._assert_stops(f"no license was saved for {PLAIN}@{PLAIN_VERSION}")
 
     def test_a_nested_module_and_its_parent_each_with_a_license_pass(self) -> None:
