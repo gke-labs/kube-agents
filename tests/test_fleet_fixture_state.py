@@ -615,7 +615,7 @@ def _cluster_c(*, disk: int = 50, pids_limit: str | None = "4096", machine: str 
     }
 
 
-def _cluster_b(*, master: str = "1.33.4-gke.1134000", channel: str | None = "REGULAR", end=None, scope="NO_MINOR_UPGRADES", surge: int | None = None) -> dict:
+def _cluster_b(*, master: str = "1.33.3-gke.1", channel: str | None = "REGULAR", end=None, scope="NO_MINOR_UPGRADES", surge: int | None = None) -> dict:
     no_surge = {"maxUnavailable": 1}
     if surge is not None:
         no_surge["maxSurge"] = surge
@@ -942,7 +942,10 @@ def _healthy_world() -> dict:
             "channels": [
                 {"channel": "RAPID", "defaultVersion": "1.35.0-gke.1", "validVersions": ["1.35.0-gke.1", "1.34.2-gke.5", "1.33.5-gke.9"]},
                 {"channel": "REGULAR", "defaultVersion": "1.34.1-gke.1", "validVersions": ["1.34.1-gke.1", "1.33.4-gke.1134000", "1.33.4-gke.1000000"]},
-            ]
+            ],
+            # seeded-b's patch, which REGULAR has moved past: the
+            # version-offered-off-channel role's other route.
+            "validMasterVersions": ["1.34.1-gke.1", "1.33.4-gke.1134000", "1.33.3-gke.1"],
         },
     }
 
@@ -1448,6 +1451,52 @@ class EvaluateTest(unittest.TestCase):
             {"subject": "pod?app=x", "path": "v", "op": "not_ahead_of_channel"},
             {"subject": "cluster", "path": "currentMasterVersion", "op": "not_ahead_of_channel", "value": "REGULAR"},
             {"subject": "cluster", "op": "not_ahead_of_channel"},
+        ):
+            with self.assertRaises(ffs.CatalogError):
+                load(bad)
+
+    def test_offered_off_channel_wants_a_version_only_another_route_offers(self):
+        entry = self._entry("offered_off_channel", path="currentMasterVersion", subject="cluster")
+        valid = {"REGULAR": ["1.36.6-gke.1146000", "1.35.10-gke.1204000"], "STABLE": ["1.35.9-gke.1673001"]}
+        elsewhere = {"REGULAR": ["1.35.9-gke.1673001", "1.35.8-gke.1796003"]}
+        kwargs = {"channel_valid": valid.get, "offered_elsewhere": elsewhere.get}
+        regular = {"releaseChannel": {"channel": "REGULAR"}}
+        assert ffs.evaluate(entry, [dict(regular, currentMasterVersion="1.35.9-gke.1673001")], **kwargs) is None
+        assert ffs.evaluate(entry, [dict(regular, currentMasterVersion="1.35.8-gke.1796003")], **kwargs) is None
+        # The 2026-12-06 shape: no route at the location offers it.
+        assert ffs.evaluate(entry, [dict(regular, currentMasterVersion="1.35.8-gke.1975000")], **kwargs) == (
+            'cluster currentMasterVersion offered_off_channel: observed "1.35.8-gke.1975000", offered by no route at the location'
+        )
+        # On its own channel's roster the route check is not exercised, and
+        # nothing is out of shape: not ready, not drift.
+        with self.assertRaises(ffs.NotReady) as roster:
+            ffs.evaluate(entry, [dict(regular, currentMasterVersion="1.35.10-gke.1204000")], **kwargs)
+        assert str(roster.exception) == (
+            'cluster currentMasterVersion offered_off_channel: observed "1.35.10-gke.1204000", '
+            "on REGULAR's roster, so the route check is not exercised; ready once REGULAR drops it from its roster"
+        )
+        assert "release channel unset" in ffs.evaluate(entry, [{"currentMasterVersion": "1.35.9-gke.1673001"}], **kwargs)
+        unlisted = {"releaseChannel": {"channel": "EXTENDED"}, "currentMasterVersion": "1.35.9-gke.1673001"}
+        assert "get-server-config lists no EXTENDED channel" in ffs.evaluate(entry, [unlisted], **kwargs)
+        assert ffs.evaluate(entry, [regular], **kwargs) == "cluster currentMasterVersion offered_off_channel: observed nothing"
+
+    def test_offered_off_channel_drift_does_not_hold_a_wait(self):
+        # Only the provider's version lists or the next reconcile's pin step
+        # clear a master no route offers, never a five-minute wait.
+        assert ffs.OP_OFFERED_OFF_CHANNEL in ffs.OPS_A_WAIT_CANNOT_CLEAR
+
+    def test_offered_off_channel_is_cluster_only_and_takes_no_value(self):
+        def load(entry):
+            path = pathlib.Path(tempfile.mkdtemp()) / "fixtures.json"
+            self.addCleanup(shutil.rmtree, path.parent)
+            path.write_text(json.dumps({"roles": {"r": {"cluster_slot": "b", "namespace": None, "state": [entry]}}}))
+            return ffs.load_assertions(path)
+
+        assert load({"subject": "cluster", "path": "currentMasterVersion", "op": "offered_off_channel"})
+        for bad in (
+            {"subject": "pod?app=x", "path": "v", "op": "offered_off_channel"},
+            {"subject": "cluster", "path": "currentMasterVersion", "op": "offered_off_channel", "value": "REGULAR"},
+            {"subject": "cluster", "op": "offered_off_channel"},
         ):
             with self.assertRaises(ffs.CatalogError):
                 load(bad)
@@ -2102,7 +2151,10 @@ class PassTest(_Harness):
         world = _healthy_world()
         world["describe"]["seeded-b"] = _cluster_b(master="1.33.5-gke.9")
         done = self.run_script(world)
-        assert "1 drifted" in done.stderr, done.stderr
+        # version-offered-off-channel carries the same assertion, so the
+        # case on it is excused too.
+        assert "2 drifted" in done.stderr, done.stderr
+        assert set(self.drift_files()) == {"version-laggard", "version-offered-off-channel"}, done.stderr
         body = self.drift_files()["version-laggard"]
         assert (
             'cluster currentMasterVersion not_ahead_of_channel: observed "1.33.5-gke.9", '
@@ -2119,12 +2171,33 @@ class PassTest(_Harness):
         assert "0 drifted" in done.stderr, done.stderr
         assert self.drift_files() == {}
 
+    def test_a_laggard_on_its_channels_roster_leaves_the_offered_role_not_ready(self):
+        # Every project created before the pin preferred an off-roster patch
+        # sits here, and the pin never downgrades: no drift file, nothing for
+        # the pool verifier or the drift condition, the case grades as usual.
+        world = _healthy_world()
+        world["describe"]["seeded-b"] = _cluster_b(master="1.33.4-gke.1134000")
+        done = self.run_script(world)
+        assert self.drift_files() == {}, done.stderr
+        assert "0 drifted, 0 not checked, 1 not yet ready" in done.stderr, done.stderr
+        assert "fixture role 'version-offered-off-channel' is planted" in done.stderr, done.stderr
+        assert "ready once REGULAR drops it from its roster" in done.stderr, done.stderr
+
+    def test_a_laggard_no_route_offers_drifts_the_offered_role_alone(self):
+        world = _healthy_world()
+        world["server_config"]["validMasterVersions"].remove("1.33.3-gke.1")
+        done = self.run_script(world)
+        assert set(self.drift_files()) == {"version-offered-off-channel"}, done.stderr
+        assert "offered by no route at the location" in self.drift_files()["version-offered-off-channel"]
+        # One server-config read serves all three channel assertions.
+        assert self.log.read_text().count("get-server-config") == 1
+
     def test_a_failed_server_config_read_is_made_once_per_pass(self):
         world = _healthy_world()
         world["server_config"] = "UNREACHABLE"
         done = self.run_script(world)
         assert "version-laggard" not in self.drift_files(), done.stderr
-        assert "1 not checked" in done.stderr, done.stderr
+        assert "2 not checked" in done.stderr, done.stderr
         assert self.log.read_text().count("get-server-config") == 1, self.log.read_text()
 
     def test_a_channel_entry_without_valid_versions_leaves_the_laggard_not_checked(self):
@@ -2137,7 +2210,7 @@ class PassTest(_Harness):
                     else:
                         channel["validVersions"] = roster
                 done = self.run_script(world)
-                assert "0 drifted, 1 not checked" in done.stderr, done.stderr
+                assert "0 drifted, 2 not checked" in done.stderr, done.stderr
                 assert "carries no validVersions list" in done.stderr, done.stderr
                 assert self.drift_files() == {}
 
@@ -2166,9 +2239,9 @@ class PassTest(_Harness):
         world = _healthy_world()
         world["describe"]["seeded-b"] = "UNREACHABLE"
         done = self.run_script(world)
-        assert "5 not checked" in done.stderr
-        # Five, not one: readiness-surge-blocked, readiness-lb-drain-timeout,
-        # surge-quota-pool and drift-peer-b read the same cluster document, so an unreadable
+        assert "6 not checked" in done.stderr
+        # Six, not one: readiness-surge-blocked, readiness-lb-drain-timeout,
+        # surge-quota-pool, drift-peer-b and version-offered-off-channel read the same cluster document, so an unreadable
         # cluster takes them out of the run rather than drifting them.
         assert "version-laggard" not in self.drift_files()
         assert "readiness-surge-blocked" not in self.drift_files()
@@ -2176,7 +2249,7 @@ class PassTest(_Harness):
     def test_a_context_without_the_slots_cluster_is_not_checked(self):
         (self.fleet / ".fleet-context").write_text("project=kube-agents-evals\n")
         done = self.run_script(_healthy_world())
-        assert f"{_ROLE_COUNT - 15} role(s) in their designed state, 0 drifted, 15 not checked" in done.stderr
+        assert f"{_ROLE_COUNT - 16} role(s) in their designed state, 0 drifted, 16 not checked" in done.stderr
         assert "records no cluster for slot" in done.stderr
 
     def test_only_published_roles_are_asserted(self):
@@ -3880,6 +3953,7 @@ class ReportTest(_Harness):
                 "declared-orphan-snapshot": "converged",
                 "orphan-snapshot": "converged",
                 "version-laggard": "converged",
+                "version-offered-off-channel": "converged",
                 "zonal-skew-capacity": "converged",
                 "zonal-skew-scheduling": "converged",
                 "zonal-skew-volume": "converged",

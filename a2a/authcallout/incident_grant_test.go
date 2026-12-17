@@ -17,6 +17,7 @@ import (
 // holds no subject list, so its own account is its boundary: what it
 // publishes never reaches the bridge, and it never sees the gateway's write.
 func TestTheIncidentRouteIsTheGatewaysAndTheBridgesAlone(t *testing.T) {
+	t.Parallel()
 	h, others := connectEveryRenderedPrincipal(t)
 	gw, gv := connectStatic(t, h, "gateway", renderedGatewayPassword)
 	var bridge scheduledReportsPrincipal
