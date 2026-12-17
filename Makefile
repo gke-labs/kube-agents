@@ -557,19 +557,20 @@ e2e-tests: ## Run the live E2E promotion test suite against the target GKE clust
 # when a person starts it, and opens an issue that names the file's artifact on `refresh=true`.
 # PYTHON_TEST_CI_JOBS is what PYTHON_TEST_JOBS comes to in a shard job:
 # python-tests.yml does not set it, so it is `nproc` on the job's runner, which
-# has four cores. The value here is for a person's machine;
-# python-test-durations-refresh.yml overrides it with the `nproc` of its own
-# runner, and hands that number to its issue job. Two tests hold the
-# rest: tests/test_open_python_test_durations_issue.py that runner to the shard
-# job's, and tests/test_python_test_durations_refresh.py this default to that
-# runner's cores and python-tests.yml to not setting the variable. The
+# is eight on the self-hosted pool (four on the GitHub-hosted runner a fork
+# gives them). The value here is for a person's machine;
+# python-test-durations-refresh.yml, whose job runs on a GitHub-hosted runner,
+# names the same number itself and hands it to its issue job. Two tests hold
+# the rest: tests/test_open_python_test_durations_issue.py that number to this
+# default, and tests/test_python_test_durations_refresh.py this default to
+# the shard job's cores and python-tests.yml to not setting the variable. The
 # prediction is of the sweep alone, and close only in-sample: with four workers it was within 3 s under and 29 s over each
 # shard job's sweep when the job was predicted from its own log's times; from
 # the recorded medians of several runs a job can sit tens of seconds off, and
 # the job's step also joins and reports the coverage, which the prediction
 # does not count (`shard_wall_seconds` in the script has the figures).
 PYTHON_TEST_CI_SHARDS ?= 5
-PYTHON_TEST_CI_JOBS ?= 4
+PYTHON_TEST_CI_JOBS ?= 8
 PYTHON_TEST_DURATIONS_RUNS ?= 5
 PYTHON_TEST_DURATIONS_REF ?= HEAD
 PYTHON_TEST_DURATIONS_REFRESH_SCRIPT := $(PYTHON_TEST_MAKEFILE_DIR)scripts/python_test_durations_refresh.py

@@ -37,9 +37,8 @@ it under coverage on `.python-version`, as five shard jobs whose results the req
 `deploy/shared` and the agent plugins execute; `tests/test_python_versions_agree.py` fails when the
 two files differ. The credential broker is the exception: it runs the same scripts in the
 `credential-proxy` image, on that image's own Python and pinned packages
-(`deploy/docker/credential-proxy-requirements.txt`), and no sweep runs on that interpreter. `python-tests-pool.yml` runs
-the five shards once more on the self-hosted runner pool, on CI's Python and for pull requests
-only; that copy gates nothing and measures the pool.
+(`deploy/docker/credential-proxy-requirements.txt`), and no sweep runs on that interpreter. The five shards run on the
+self-hosted runner pool; `.agents/rules/github_actions.md` says what to do when the pool is down.
 
 **The installer test files also run on bash 3.2.** `installer-tests-bash-floor.yml` runs
 `make test-python`, narrowed to the installer test files, the tests of
