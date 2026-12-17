@@ -934,10 +934,9 @@ class CopiesInStepTest(unittest.TestCase):
         for server in servers:
             with self.subTest(server=server["name"]):
                 volume = OPERATOR_CREDENTIAL_VOLUME_PREFIX + server["name"]
-                # Each file that a rendered pod gets from the credential volume of the server:
-                # the mount path of a container, then the path of an item of the Secret.
+                # Each mount of the credential volume of the server in a rendered pod, with each item of its Secret.
                 mounted = [
-                    mount["mountPath"] + "/" + item["path"]
+                    (mount, item)
                     for pod in pods
                     for declared in pod.get("volumes", [])
                     if declared["name"] == volume
@@ -947,9 +946,12 @@ class CopiesInStepTest(unittest.TestCase):
                     if mount["name"] == volume
                 ]
                 self.assertEqual(len(mounted), 1, mounted)
+                mount, item = mounted[0]
+                # The file is the path of the item below the mount path. With a subPath it is not.
+                self.assertNotIn("subPath", mount)
                 with mock.patch("builtins.open", side_effect=FileNotFoundError) as opened:
                     transport.read_credential_file(server["name"])
-                opened.assert_called_once_with(mounted[0], "rb")
+                opened.assert_called_once_with(mount["mountPath"] + "/" + item["path"], "rb")
 
 
 if __name__ == "__main__":

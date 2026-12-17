@@ -137,9 +137,8 @@ func TestAnExternalMCPServerReachesTheStatefulBrokerAndOnlyIt(t *testing.T) {
 		CredentialProxy: &agentv1alpha1.CredentialProxySpec{Exec: &agentv1alpha1.CredentialProxyExecSpec{Replicas: ptr.To(int32(1))}},
 	}
 
-	// The document, byte for byte the golden file. The file is the form the
-	// broker's reader of the list is written against, so a change of the
-	// shape shows as a change of this file.
+	// The document, byte for byte the golden file, so a change of the shape
+	// shows as a change of this file.
 	raw := buildCredentialProxyPolicyConfigMap(agent).Data[externalMCPServersKey]
 	golden, err := os.ReadFile("testdata/external-mcp-servers.golden.json")
 	if err != nil {
