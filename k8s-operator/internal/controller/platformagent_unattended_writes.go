@@ -248,7 +248,8 @@ func unattendedRepositoriesWithNoRow(entries []agentv1alpha1.AgentScheduleUnatte
 	if integration != nil {
 		resolved, resolveErr = integration.ResolveGit()
 	}
-	// One resolve step for the pass: it reads the forge declaration one time.
+	// One resolve step for the pass: it reads the forge entries of the broker
+	// one time.
 	resolve := resolved.UnattendedRepositoryResolver()
 	var noRow []string
 	for _, entry := range entries {
