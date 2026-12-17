@@ -30,10 +30,10 @@ python3 /opt/kube-agents/scripts/fleet-audit/fleet_waste.py --cluster-record --p
 Exactly one child per project takes `--project-reads`, which adds the project's disk, address, load-balancer and registry reads, their traffic, and the recommender at that cluster's location. When two or more of a project's children carry them, none is used. The parent merges the saved results, reading nothing, into the manifest path under `/scratch` that the row's prompt names, and runs `audit_report.py precheck` and `finish` on it as on the sweep's:
 
 ```bash
-python3 /opt/kube-agents/scripts/fleet-audit/fleet_waste.py --merge-records <project>/<location>/<cluster>=<saved result path> ... [--scope-projects <projects> --scope-unread <projects>] > /scratch/<the manifest path the prompt names>
+python3 /opt/kube-agents/scripts/fleet-audit/fleet_waste.py --merge-records <project>/<location>/<cluster>=<saved result path> ... [--scope-projects <projects> --scope-unread <project>=<outcome>,...] > /scratch/<the manifest path the prompt names>
 ```
 
-The parent passes `--scope-projects` and `--scope-unread` when its task has them. A declared project with no record then gets its `project/<id>` entry with its project checks unevaluated, and an unread one gets the sweep's `project/UNENUMERATED_PROJECTS` row. With no declared scope, that row says the merge read only the projects its records name.
+The parent passes `--scope-projects` and `--scope-unread` (`project=outcome` entries) when its task has them; on a profile task, or an install that declares a scope, a merge given neither refuses, as the sweep does, rather than read as the whole of the scope. A declared project with no record then gets its `project/<id>` entry with its project checks unevaluated, and an unread one gets the sweep's `project/UNENUMERATED_PROJECTS` row. With no declared scope, that row says the merge read only the projects its records name.
 
 Split mode withholds what it can't judge from the clusters it was handed, which may not be all of a project's. A child lists only its own cluster, and the parent's list may be short:
 

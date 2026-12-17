@@ -10993,6 +10993,7 @@ class ClusterRecordMergeTest(unittest.TestCase):
         self.assertNotIn("corroboration", old_disk(merged))
         acme = next(e for e in merged["clusters"] if e["name"] == "project/acme")
         self.assertIn("not read for project 'acme' at us-central1-a", acme[fw.RECOMMENDER_NOTES_KEY])
+        self.assertIn("at its own location", acme[fw.RECOMMENDER_NOTES_KEY])
         self.assertNotIn("us-central1-a", acme.get("limitations", "").split("project no longer runs")[0].replace("Disk/us-central1-a", ""))
         # Only real recommendations are listed: the stray one the child read.
         self.assertEqual([u["name"] for u in merged[fw.RECOMMENDER_UNCOVERED_KEY]], [self.STRAY_REC["name"]])
@@ -11003,6 +11004,15 @@ class ClusterRecordMergeTest(unittest.TestCase):
         self.assertEqual(old_disk(merged)["corroboration"], old_disk(direct)["corroboration"])
         for row in merged.get(fw.RECOMMENDER_UNCOVERED_KEY, []):
             self.assertTrue(row["name"].startswith("projects/"), row)
+
+    def test_a_project_whose_reads_went_unused_is_noted_for_that_not_its_location(self):
+        fleet = WasteFleet(recommendations={("acme", "us-central1-a", fw.RECOMMENDER_COMPUTE_DISK_IDLE): [self.DISK_REC]})
+        with TemporaryDirectory() as tmp:
+            bodies = fleet.bodies(tmp, readers={("beta", "us-east1", "b1")})
+        acme = next(e for e in self.merge(self.results(bodies))["clusters"] if e["name"] == "project/acme")
+        note = acme[fw.RECOMMENDER_NOTES_KEY]
+        self.assertIn(fw.NO_PROJECT_READS_REASON.format(project="acme"), note)
+        self.assertNotIn("at its own location", note)
 
     def test_the_merge_refuses_a_workspace(self):
         """Split mode reads no repository: a child has no workspace, and the
@@ -11033,10 +11043,29 @@ class ClusterRecordMergeTest(unittest.TestCase):
                 path.write_text(text)
                 pairs.append(f"{target}={path}")
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
-                fw.main(["--merge-records", *pairs, "--scope-projects", "acme,beta,gamma", "--scope-unread", "delta:denied"])
+                fw.main(["--merge-records", *pairs, "--scope-projects", "acme,beta,gamma", "--scope-unread", "delta=denied"])
         names = {e["name"]: e for e in json.loads(out.getvalue())["clusters"]}
         self.assertIn("project/gamma", names)
-        self.assertIn("delta", names[fw.UNENUMERATED_PROJECTS_TARGET]["error"])
+        self.assertEqual(names[fw.UNENUMERATED_PROJECTS_TARGET]["error"], fw.fleet_scope_args.unread_note([("delta", "denied")]))
+        self.assertIn("delta (denied)", names[fw.UNENUMERATED_PROJECTS_TARGET]["error"])
+
+    def test_a_profile_task_with_no_scope_flags_is_refused(self):
+        """As the sweep refuses: the task's scope is declared and its flags are
+        missing, so the projects the run owes are unknown."""
+        _, bodies = self.both()
+        out = io.StringIO()
+        with TemporaryDirectory() as tmp, patch.dict(os.environ, {fw.fleet_scope_args.SCOPE_DECLARED_ENV: fw.fleet_scope_args.SCOPE_DECLARED_PROFILE_TASK}):
+            pairs = []
+            for i, (target, text) in enumerate(self.results(bodies)):
+                path = Path(tmp) / f"r{i}.txt"
+                path.write_text(text)
+                pairs.append(f"{target}={path}")
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                rc = fw.main(["--merge-records", *pairs])
+        manifest = json.loads(out.getvalue())
+        self.assertEqual(rc, 1)
+        self.assertEqual(manifest["error"], fw.fleet_scope_args.PROFILE_TASK_SCOPE_ARGS_MISSING_ERROR)
+        self.assertEqual(manifest["clusters"], [])
 
     def test_with_no_declared_scope_the_merge_says_it_read_only_its_records_projects(self):
         """The sweep, with no scope, reads every listed project, one with no
@@ -11525,6 +11554,18 @@ class RecordSizeTest(unittest.TestCase):
             fitted, line = fw.fitted_record(self.body)
         self.assertEqual(fitted["error"], fw.RECORD_TOO_LARGE_ERROR)
         self.assertIsNone(fitted["entry"])
+        # The project's reads were dropped for size, and the merge says so.
+        self.assertTrue(fitted["project_reads_dropped"])
+        results = [(t, fw.seal_record(b)) for t, b in sorted(self.bodies.items()) if t != self.target] + [(self.target, line)]
+        merged = {e["name"]: e for e in ClusterRecordMergeTest.merge(results)["clusters"]}
+        self.assertEqual((merged[self.target]["outcome"], merged[self.target]["error"]), ("gate-failed", fw.RECORD_TOO_LARGE_ERROR))
+        self.assertIn("dropped them to keep its record under the size", merged["project/acme"]["limitations"])
+
+    def test_a_too_large_record_without_project_reads_carries_no_size_marker(self):
+        body = self.bodies[T("acme", "us-central1-a", "c2")]
+        with patch.object(fw, "RECORD_MAX_CHARS", 100), contextlib.redirect_stderr(io.StringIO()):
+            fitted, _ = fw.fitted_record(body)
+        self.assertEqual(fitted["error"], fw.RECORD_TOO_LARGE_ERROR)
         self.assertFalse(fitted["project_reads_dropped"])
 
 

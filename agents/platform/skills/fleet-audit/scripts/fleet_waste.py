@@ -1239,6 +1239,13 @@ RECOMMENDER_UNREAD_NOTE = (
     "work the project's reads come from one cluster child, which asks the recommender at its own "
     "location only; findings there rely on direct cluster and compute reads only."
 )
+# The same note for a project whose project reads the merge used none of
+# (no child carried them, several did, or the one that did shed them): every
+# query its candidates call for went unasked, wherever it is.
+RECOMMENDER_NO_READS_NOTE = (
+    "Cloud Recommender corroboration was not read for project {project!r}: {reason}; findings rely "
+    "on direct cluster and compute reads only."
+)
 # The discovery row of a merge run with no declared scope: the merge reads
 # only the projects its children's records name, so a project the parent
 # delegated no cluster of (one holding none, whose disks and addresses the
@@ -8368,13 +8375,16 @@ def merge_records(
     cluster_entries: list[dict] = []
     project_entries: list[dict] = []
     covered_by_project: dict[str, set[tuple[str, str]]] = {}
+    # Why a project's reads went unused, for its recommender note.
+    unused_reads: dict[str, str] = {}
     cache: dict[tuple[str, str, str], tuple[list[dict], str, str]] = {}
     cluster_zones: dict[str, list[str]] = {}
     for project in sorted(targets_by_project):
         targets = sorted(targets_by_project[project], key=_target_sort_key)
         covered_by_project[project] = set()
         if not targets:
-            project_entries.append(_no_project_reads_entry(project, NO_RECORD_PROJECT_REASON.format(project=project)))
+            unused_reads[project] = NO_RECORD_PROJECT_REASON.format(project=project)
+            project_entries.append(_no_project_reads_entry(project, unused_reads[project]))
             continue
         readers = [good[t] for t in targets if t in good and good[t]["project_reads"] is not None]
         shed = [t for t in targets if t in good and good[t]["project_reads_dropped"]]
@@ -8409,6 +8419,7 @@ def merge_records(
                 reason = DROPPED_PROJECT_READS_REASON.format(project=project)
             else:
                 reason = NO_PROJECT_READS_REASON.format(project=project)
+            unused_reads[project] = reason
             project_entries.append(_no_project_reads_entry(project, reason))
             continue
         split = [t.split(QUALIFIED_TARGET_SEPARATOR) for t in targets]
@@ -8440,7 +8451,10 @@ def merge_records(
     for project, _recommender, location in skipped:
         unread_locations.setdefault(project, set()).add(location)
     for project, locations in sorted(unread_locations.items()):
-        note = RECOMMENDER_UNREAD_NOTE.format(project=project, locations=", ".join(sorted(locations)))
+        if project in unused_reads:
+            note = RECOMMENDER_NO_READS_NOTE.format(project=project, reason=unused_reads[project])
+        else:
+            note = RECOMMENDER_UNREAD_NOTE.format(project=project, locations=", ".join(sorted(locations)))
         p_entry = next((e for e in project_entries if e["project"] == project and e.get("outcome") == COLLECTED_OUTCOME), None)
         targets = [p_entry] if p_entry else [e for e in cluster_entries if e.get("project") == project and e.get("outcome") == COLLECTED_OUTCOME]
         for target in targets:
@@ -8489,7 +8503,10 @@ def fitted_record(body: dict) -> tuple[dict, str]:
         f"WARNING: {body['target']}: the record is {len(line)} characters, over the {RECORD_MAX_CHARS} a "
         f"child's result carries; printing one that says so, which the merge reports as this cluster's gap"
     )
-    body = {**_empty_record(body["project"], body["target"]), "error": RECORD_TOO_LARGE_ERROR}
+    # The size marker stays: the project's reads were dropped for size, and
+    # the merge says so of its checks even though this cluster is a gap.
+    body = {**_empty_record(body["project"], body["target"]), "error": RECORD_TOO_LARGE_ERROR,
+            "project_reads_dropped": body["project_reads_dropped"]}
     return body, seal_record(body)
 
 
@@ -8580,7 +8597,20 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         workspace = None
-    if args.merge_records:
+    if args.merge_records and declared_scope.args_missing:
+        # As the sweep refuses (`NoProjectInScope`): a scope is declared and
+        # the flags that carry it are missing, so which projects the run owes
+        # is unknown, and a merge would read as the whole of it.
+        manifest = {
+            "version": MANIFEST_VERSION,
+            "checks_revision": CHECKS_REVISION,
+            "audit": AUDIT_NAME,
+            "started_at": time.strftime(MONITORING_TIME_FORMAT, time.gmtime()),
+            "finished_at": time.strftime(MONITORING_TIME_FORMAT, time.gmtime()),
+            "error": declared_scope.empty_error(),
+            "clusters": [],
+        }
+    elif args.merge_records:
         manifest = merge_records(
             results,
             scope_projects=list(declared_scope.projects) if declared_scope.declared and declared_scope.projects is not None else None,
