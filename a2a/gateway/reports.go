@@ -580,7 +580,10 @@ func (p *pushedReports) byMessage(conversation, message string) (string, uint64,
 //
 // Memory is read first. A report kept as message is the click's: it is the
 // newest when no report was kept for the thread after it, and older
-// otherwise. Memory's word stands without a read of the bucket, as in
+// otherwise. The thread's row that a typed turn read back under another key
+// of the thread is no report kept after it (latestOrStored keeps the row
+// under no message, with its own posting time, until that turn is on the
+// bus). Memory's word stands without a read of the bucket, as in
 // latestOrStored, so a card whose row write failed is not called older on
 // the word of an earlier row that names another message.
 //
@@ -607,45 +610,63 @@ func (p *pushedReports) clickedStanding(conversation, message string) reportStan
 		return standingUntied
 	}
 	addr, threaded := lib.ReportThreadAddress(conversation)
-	// clicked is the number of the newest report kept as message, newest the
-	// number of the newest report kept at all, and newestKept its posting
-	// time, over the reports that count for the thread.
-	var clicked, newest uint64
-	var newestKept time.Time
-	count := func(posts []pushedReport) {
-		for _, post := range posts {
-			if post.seq > newest {
-				newest = post.seq
-			}
-			if post.postedAt.After(newestKept) {
-				newestKept = post.postedAt
-			}
-			if post.message == message && post.seq > clicked {
-				clicked = post.seq
-			}
-		}
-	}
 	p.mu.Lock()
-	count(p.byConversation[conversation])
+	// kept is the reports that count for the thread, by conversation key:
+	// those of the click's own key, then those of each other key with the
+	// thread's address. The scan reads each key in memory, which
+	// pushedReportsConversationsMax bounds; an index by address would have to
+	// follow each keep and each forget.
+	kept := [][]pushedReport{p.byConversation[conversation]}
 	if threaded {
-		// The other conversation keys of the same thread. The scan reads
-		// each key in memory, which pushedReportsConversationsMax bounds; an
-		// index by address would have to follow each keep and each forget.
 		for key, posts := range p.byConversation {
 			if key == conversation {
 				continue
 			}
 			if other, ok := lib.ReportThreadAddress(key); ok && other == addr {
-				count(posts)
+				kept = append(kept, posts)
 			}
 		}
 	}
-	if clicked != 0 {
-		p.mu.Unlock()
-		if clicked == newest {
-			return standingNewest
+	// clicked is the newest report kept as message, under the index in kept
+	// of its key (-1 with none), and newestKept the posting time of the
+	// newest report kept at all.
+	var clicked pushedReport
+	under := -1
+	var newestKept time.Time
+	for i, posts := range kept {
+		for _, post := range posts {
+			if post.postedAt.After(newestKept) {
+				newestKept = post.postedAt
+			}
+			if post.message == message && post.seq > clicked.seq {
+				clicked, under = post, i
+			}
 		}
-		return standingOlder
+	}
+	if under >= 0 {
+		later := false
+		for i, posts := range kept {
+			for _, post := range posts {
+				if post.seq <= clicked.seq {
+					continue
+				}
+				// A report with no message under another key, posted no
+				// later than the clicked report, is the thread's row read
+				// back: a typed turn under that key keeps it with a new
+				// number until the turn is on the bus (latestOrStored). It
+				// is a copy of the clicked report or of an earlier one, and
+				// no later report.
+				if i != under && post.message == "" && !post.postedAt.After(clicked.postedAt) {
+					continue
+				}
+				later = true
+			}
+		}
+		p.mu.Unlock()
+		if later {
+			return standingOlder
+		}
+		return standingNewest
 	}
 	// The newest report this process kept for the thread: the note, or
 	// memory's newest where the note is gone (its bound) or older (a row read

@@ -320,3 +320,58 @@ func TestTheNoteOfTheNewestKeptReportIsUnderTheRowKeyOfTheThread(t *testing.T) {
 		t.Fatalf("the notes are %v, want no note for a conversation with no thread address", p.newestKept)
 	}
 }
+
+// A typed turn under the other key of the thread reads the thread's row back
+// and keeps it under that key, with a new number and no message, until the
+// turn is on the bus (latestOrStored). That copy is no later report: the
+// card of the newest report still stands as the newest under each key, and
+// an older card as an older one, with each row written and with a row write
+// that failed. Catches: a check that takes the newest number in memory for
+// the newest report of the thread, which refuses the click on the newest
+// card with the line of a newer report while the copy is kept.
+func TestARowReadBackUnderTheOtherKeyOfTheThreadIsNoLaterReport(t *testing.T) {
+	kept, clicked := dmHomeThreadKeys(t)
+	failed := errors.New("the bucket is down")
+	for name, failSecond := range map[string]bool{
+		"the row of each report is written":         false,
+		"the row write of the second report failed": true,
+	} {
+		t.Run(name, func(t *testing.T) {
+			store := &fakeReports{}
+			p := &pushedReports{durable: store, now: tickClock()}
+			p.put(kept, "", "m-1", "report A")
+			if failSecond {
+				store.fail = failed
+			}
+			p.put(kept, "", "m-2", "report B")
+			store.fail = nil
+			if _, _, ok := p.latestOrStored(clicked); !ok {
+				t.Fatal("the typed turn under the other key read no row back")
+			}
+			for _, key := range []string{kept, clicked} {
+				if got := p.clickedStanding(key, "m-2"); got != standingNewest {
+					t.Errorf("under %s, a click on the newest card stands as %d, want %d (the newest)", key, got, standingNewest)
+				}
+				if got := p.clickedStanding(key, "m-1"); got != standingOlder {
+					t.Errorf("under %s, a click on the older card stands as %d, want %d (an older one)", key, got, standingOlder)
+				}
+			}
+		})
+	}
+}
+
+// A report that is kept with no message under the other key of the thread,
+// after the clicked report, is a later report: the clicked card stands as an
+// older one under each key. Catches: a check that counts no report with no
+// message of another key, which lets the click on the older card pass.
+func TestALaterReportWithNoMessageUnderTheOtherKeyMakesTheCardOlder(t *testing.T) {
+	kept, clicked := dmHomeThreadKeys(t)
+	p := &pushedReports{durable: &fakeReports{}, now: tickClock()}
+	p.put(kept, "", "m-1", "report A")
+	p.put(clicked, "", "", "report B, kept with no message")
+	for _, key := range []string{kept, clicked} {
+		if got := p.clickedStanding(key, "m-1"); got != standingOlder {
+			t.Errorf("under %s, a click on the older card stands as %d, want %d (an older one)", key, got, standingOlder)
+		}
+	}
+}
