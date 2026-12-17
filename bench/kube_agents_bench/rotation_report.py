@@ -29,19 +29,21 @@ each case's ``agent``) and ``release-under-test.json``; each repetition's
 build must have run the same release, or the comparison would measure code as
 well as models, and the command refuses. A build that cannot be measured is
 listed under "Builds not measured" with its reason and counted nowhere else: no
-verdict (a skip night, or a release that failed its check before the lease), no
+verdict (a skip night, or a stop before the lease), no
 case naming a setup, or no ``release-under-test.json``, without which it cannot
-be shown to have run the cycle's release. When two builds hold the same setup,
-night and case (a Rerun), the build named later on the command line replaces the
-earlier one's repetitions, and the report says so.
+be shown to have run the cycle's release. A path that is not a directory is
+refused. When two builds hold the same setup, cycle, night and case (a Rerun),
+the build named later on the command line replaces the earlier one's
+repetitions, and the report says so.
 
 Per setup it reports pass rate and mean judged outcome score per case family,
 time to first reply, the seconds spent waiting on the model, wall clock, tokens,
 list-price spend, the cause of every repetition that did not pass, and the first
 error line of those it could not attribute to the model. Passed, failed and
-forbidden-action repetitions count toward a rate; an infrastructure or other
-blocked one, and every repetition of an ``expected_fail`` case, is set aside and
-counted under its cause. A case that reads a fleet role the release's fleet does
+forbidden-action repetitions count toward a rate and the latency rows; every
+other measured repetition (infrastructure, other blocked, an unknown outcome,
+and every repetition of an ``expected_fail`` case) is set aside. Tokens, spend
+and causes cover all measured repetitions; ``not_applicable`` ones count nowhere. A case that reads a fleet role the release's fleet does
 not share with main is counted as not measured, as the roster doc says. Its
 roles come from the case's task file at the release's commit, read with
 ``git show`` in ``--repo``; when that commit is not there, from ``--tasks-dir``,
@@ -110,6 +112,7 @@ TASK_FILE = "task.yaml"
 RELEASE_KEY = "release"
 RELEASE_NIGHT_KEY = "night"
 RELEASE_COMMIT_KEY = "commit"
+RELEASE_CYCLE_KEY = "cycle_start"
 RELEASE_ROLES_KEY = "fleet_roles_differing"
 VERDICT_CASES_KEY = "cases"
 VERDICT_PARTIAL_KEY = "partial"
@@ -133,9 +136,13 @@ RESULT_ERRORS_KEY = "errors"
 #: writes apart from ``input``, and one that does not leaves them null.
 TOKENS_INPUT_KEYS = ("input", "cached", "cache_write")
 TOKENS_OUTPUT_KEY = "output"
-#: Tiers beside the front door's top-level buckets (``harness._inject_tokens``,
-#: ``harness._fold_worker_tokens``); ``front_door`` repeats the top level.
+#: Tiers beside the front door's (``harness._inject_tokens``,
+#: ``harness._fold_worker_tokens``). Where a record carries ``front_door``, that
+#: is the front door's own tier: the api transport folds the workers into the
+#: top-level buckets and keeps the router's counts there, and on inject it
+#: copies the top level.
 TOKENS_TIER_KEYS = ("children", "workers")
+TOKENS_FRONT_DOOR_KEY = "front_door"
 PRICE_INPUT_KEY = "input_per_mtok"
 PRICE_OUTPUT_KEY = "output_per_mtok"
 
@@ -255,6 +262,7 @@ class Build:
     night: str
     release: str | None
     setup: str
+    cycle: str = ""
     reps: list[Rep] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
     unmeasured: str | None = None
@@ -336,7 +344,9 @@ def run_tokens(records: Iterable[Mapping[str, Any]]) -> tuple[int | None, int | 
         tokens = record.get(RESULT_TOKENS_KEY)
         if not isinstance(tokens, dict):
             continue
-        tiers = [tokens] + [tokens[k] for k in TOKENS_TIER_KEYS if isinstance(tokens.get(k), dict)]
+        front = tokens.get(TOKENS_FRONT_DOOR_KEY)
+        tiers = [front if isinstance(front, dict) else tokens]
+        tiers += [tokens[k] for k in TOKENS_TIER_KEYS if isinstance(tokens.get(k), dict)]
         for tier in tiers:
             tin, tout = _tier_tokens(tier)
             if tin is not None:
@@ -409,10 +419,15 @@ class FixtureRoles:
 
 
 def load_build(path: Path, fixture_roles: FixtureRoles) -> Build:
+    if not path.is_dir():
+        raise ReportInputError(f"{path}: not a directory")
     artifacts = _artifacts_dir(path)
+    release_path = artifacts / RELEASE_FILE
+    release = _read_object(release_path) if release_path.is_file() else None
+    night = str((release or {}).get(RELEASE_NIGHT_KEY, ""))
     verdict_path = artifacts / VERDICT_FILE
     if not verdict_path.is_file():
-        return Build(path=str(path), night="", release=None, setup=UNKNOWN_SETUP, unmeasured=NO_VERDICT_REASON)
+        return Build(path=str(path), night=night, release=None, setup=UNKNOWN_SETUP, unmeasured=NO_VERDICT_REASON)
     verdict = _read_object(verdict_path)
     cases = verdict.get(VERDICT_CASES_KEY) or []
     if not isinstance(cases, list) or not all(isinstance(c, dict) and c.get(CASE_ID_KEY) for c in cases):
@@ -424,19 +439,18 @@ def load_build(path: Path, fixture_roles: FixtureRoles) -> Build:
     if len(setups) > 1:
         raise ReportInputError(f"{verdict_path}: expected one setup, found {sorted(setups)}")
     if not setups:
-        return Build(path=str(path), night="", release=None, setup=UNKNOWN_SETUP, unmeasured=NO_SETUP_REASON)
+        return Build(path=str(path), night=night, release=None, setup=UNKNOWN_SETUP, unmeasured=NO_SETUP_REASON)
     setup = setups.pop()
     provider, rest = setup.split("/", 1)
     model = rest.rsplit("@", 1)[0]
-    release_path = artifacts / RELEASE_FILE
-    if not release_path.is_file():
-        return Build(path=str(path), night="", release=None, setup=setup, unmeasured=NO_RELEASE_FILE_REASON)
-    release = _read_object(release_path)
+    if release is None:
+        return Build(path=str(path), night=night, release=None, setup=setup, unmeasured=NO_RELEASE_FILE_REASON)
     build = Build(
         path=str(path),
-        night=str(release.get(RELEASE_NIGHT_KEY, "")),
+        night=night,
         release=str(release.get(RELEASE_KEY, "")),
         setup=setup,
+        cycle=str(release.get(RELEASE_CYCLE_KEY, "")),
     )
     if verdict.get(VERDICT_PARTIAL_KEY):
         build.notes.append(PARTIAL_NOTE)
@@ -515,24 +529,31 @@ def _check_prices(prices: Mapping[str, Any]) -> None:
             raise ReportInputError(f"price for {name}: needs numeric {PRICE_INPUT_KEY} and {PRICE_OUTPUT_KEY}")
 
 
-def _dedupe_reruns(builds: Sequence[Build]) -> dict[str, list[Rep]]:
-    """Each setup's reps, a later build's (setup, night, case) replacing an earlier one's."""
-    owner: dict[tuple[str, str, str], Build] = {}
+def _dedupe_reruns(builds: Sequence[Build]) -> tuple[dict[str, list[Rep]], dict[int, list[str]]]:
+    """Each setup's reps, and notes by build index, without changing the builds.
+
+    A later build's (setup, cycle, night, case) replaces an earlier one's. A
+    build with no night is never matched, so it cannot replace another night.
+    """
+    owner: dict[tuple[str, str, str, str], int] = {}
+    dropped: set[tuple[int, str]] = set()
     replaced: Counter[tuple[int, int]] = Counter()
-    for later_index, b in enumerate(builds):
+    for index, b in enumerate(builds):
+        if not b.night:
+            continue
         for case in sorted({r.case for r in b.reps}):
-            key = (b.setup, b.night, case)
-            earlier = owner.get(key)
-            if earlier is not None:
-                earlier.reps = [r for r in earlier.reps if r.case != case]
-                replaced[(builds.index(earlier), later_index)] += 1
-            owner[key] = b
-    for (earlier_index, later_index), count in sorted(replaced.items()):
-        builds[earlier_index].notes.append(RERUN_NOTE.format(count=count, build=builds[later_index].path))
+            key = (b.setup, b.cycle, b.night, case)
+            if key in owner:
+                dropped.add((owner[key], case))
+                replaced[(owner[key], index)] += 1
+            owner[key] = index
+    notes: dict[int, list[str]] = {}
+    for (earlier, later), count in sorted(replaced.items()):
+        notes.setdefault(earlier, []).append(RERUN_NOTE.format(count=count, build=builds[later].path))
     by_setup: dict[str, list[Rep]] = {}
-    for b in builds:
-        by_setup.setdefault(b.setup, []).extend(b.reps)
-    return by_setup
+    for index, b in enumerate(builds):
+        by_setup.setdefault(b.setup, []).extend(r for r in b.reps if (index, r.case) not in dropped)
+    return by_setup, notes
 
 
 def aggregate(
@@ -545,7 +566,8 @@ def aggregate(
     if len(releases) > 1:
         raise ValueError(f"builds ran more than one release: {sorted(releases)}")
     setups: dict[str, Any] = {}
-    for setup, reps in sorted(_dedupe_reruns(measured_builds).items()):
+    by_setup, rerun_notes = _dedupe_reruns(measured_builds)
+    for setup, reps in sorted(by_setup.items()):
         if not reps:
             continue
         first = reps[0]
@@ -585,12 +607,14 @@ def aggregate(
         "builds": len(measured_builds),
         "setups": setups,
         "builds_not_measured": [
-            {"build": b.path, "setup": b.setup, "reason": b.unmeasured} for b in builds if b.unmeasured is not None
+            {"build": b.path, "night": b.night, "setup": b.setup, "reason": b.unmeasured}
+            for b in builds
+            if b.unmeasured is not None
         ],
         "build_notes": [
-            {"build": b.path, "night": b.night, "setup": b.setup, "notes": b.notes}
-            for b in measured_builds
-            if b.notes
+            {"build": b.path, "night": b.night, "setup": b.setup, "notes": b.notes + rerun_notes.get(i, [])}
+            for i, b in enumerate(measured_builds)
+            if b.notes or rerun_notes.get(i)
         ],
     }
 
@@ -638,7 +662,10 @@ def render_markdown(report: Mapping[str, Any]) -> str:
         out.append(row(cause, (s["causes"].get(cause, 0) for s in setups.values())))
     if report["builds_not_measured"]:
         out.append("\n## Builds not measured\n\n")
-        out.extend(f"- {b['build']} ({b['setup']}): {b['reason']}\n" for b in report["builds_not_measured"])
+        out.extend(
+            f"- {b['build']} ({b['night'] or 'night unknown'}, {b['setup']}): {b['reason']}\n"
+            for b in report["builds_not_measured"]
+        )
     if report["build_notes"]:
         out.append("\n## Build notes\n\n")
         out.extend(

@@ -221,8 +221,12 @@ def test_directory_without_a_verdict_is_listed_not_measured(tmp_path):
     (tmp_path / "empty").mkdir()
     report = rr.aggregate([rr.load_build(tmp_path / "empty", _tasks(tmp_path, {}))], {})
     assert report["builds_not_measured"] == [
-        {"build": str(tmp_path / "empty"), "setup": rr.UNKNOWN_SETUP, "reason": rr.NO_VERDICT_REASON}
+        {"build": str(tmp_path / "empty"), "night": "", "setup": rr.UNKNOWN_SETUP, "reason": rr.NO_VERDICT_REASON}
     ]
+
+
+def test_a_path_that_does_not_exist_is_refused(tmp_path):
+    assert rr.main([str(tmp_path / "typo"), "--out-dir", str(tmp_path / "o")]) == rr.EXIT_BAD_INPUT
 
 
 def _edit_verdict(build: Path, edit) -> None:
@@ -338,7 +342,7 @@ def test_tokens_cover_every_tier_and_the_cache():
             "output": 10,
             "children": {"input": 2000, "output": 200, "total": 2200},
             "workers": {"input": 30, "cached": 300, "output": 3, "total": 333},
-            "front_door": {"input": 100, "output": 10},
+            "front_door": {"input": 100, "cached": 900, "cache_write": 50, "output": 10},
         }
     }
     assert rr.run_tokens([record]) == (100 + 900 + 50 + 2000 + 30 + 300, 10 + 200 + 3)
@@ -381,11 +385,29 @@ def test_partial_verdict_is_flagged(tmp_path):
 def test_a_rerun_replaces_the_earlier_builds_reps(tmp_path):
     tasks = _tasks(tmp_path, {})
     first, rerun = _build(tmp_path, "b1"), _build(tmp_path, "b2")
-    report = rr.aggregate([rr.load_build(first, tasks), rr.load_build(rerun, tasks)], {})
+
+    def fail_passes(verdict):
+        rep = next(c for c in verdict["cases"] if c["case"] == FAIL_CASE)["reps"][0]
+        rep.update(outcome="pass", reason="VerificationCorrectness=1.0")
+
+    _edit_verdict(rerun, fail_passes)
+    builds = [rr.load_build(first, tasks), rr.load_build(rerun, tasks)]
+    report = rr.aggregate(builds, {})
     s = report["setups"]["provider-x/model-a@low"]
-    assert (s["scored"], s["passes"]) == (2, 1)
+    assert (s["scored"], s["passes"]) == (2, 2)
     notes = next(b for b in report["build_notes"] if b["build"] == str(first))["notes"]
     assert rr.RERUN_NOTE.format(count=2, build=str(rerun)) in notes
+    assert rr.aggregate(builds, {}) == report  # the builds are not changed
+
+
+def test_the_same_night_label_in_another_cycle_is_not_a_rerun(tmp_path):
+    tasks = _tasks(tmp_path, {})
+    one, two = _build(tmp_path, "b1"), _build(tmp_path, "b2")
+    for build, start in ((one, "2026-12-14T00:00:00Z"), (two, "2026-12-28T00:00:00Z")):
+        rel = build / "artifacts" / "release-under-test.json"
+        rel.write_text(json.dumps({**json.loads(rel.read_text()), "cycle_start": start}))
+    s = rr.aggregate([rr.load_build(one, tasks), rr.load_build(two, tasks)], {})["setups"]["provider-x/model-a@low"]
+    assert s["scored"] == 4
 
 
 def test_build_whose_cases_name_no_setup_is_listed_not_measured(tmp_path):
@@ -399,3 +421,17 @@ def test_p90_is_nearest_rank():
     vals = [float(v) for v in range(1, 21)]
     assert rr._spread(vals)["p90"] == 18.0
     assert rr._spread([1.0, 2.0])["p90"] == 2.0
+
+
+def test_tokens_take_the_front_door_tier_when_the_workers_were_folded_in():
+    # The api transport folds the workers into the top level and keeps the
+    # router's own counts under front_door.
+    record = {
+        "tokens": {
+            "input": 130,
+            "output": 13,
+            "front_door": {"input": 100, "output": 10},
+            "workers": {"input": 30, "output": 3},
+        }
+    }
+    assert rr.run_tokens([record]) == (130, 13)
