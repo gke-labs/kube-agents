@@ -25,6 +25,16 @@ func (Access) DiscoverDeployments(ctx context.Context, kubeContextFilter string)
 	return DiscoverDeployments(ctx, kubeContextFilter)
 }
 
+// DiscoverDeploymentsExcluding implements mcpbridge.IgnoredContextAwareDiscoverer.
+func (Access) DiscoverDeploymentsExcluding(ctx context.Context, kubeContextFilter string, ignoredContexts []string) ([]mcpbridge.DeploymentProfile, error) {
+	return DiscoverDeploymentsExcluding(ctx, kubeContextFilter, ignoredContexts)
+}
+
+// DiscoverExactContext implements mcpbridge.ExactContextDiscoverer.
+func (Access) DiscoverExactContext(ctx context.Context, kubeContext string) ([]mcpbridge.DeploymentProfile, error) {
+	return DiscoverExactContext(ctx, kubeContext)
+}
+
 // PopulateDeploymentCredentials implements mcpbridge.ClusterAccess.
 func (Access) PopulateDeploymentCredentials(ctx context.Context, prof *mcpbridge.DeploymentProfile) error {
 	return PopulateDeploymentCredentials(ctx, prof)
@@ -42,4 +52,9 @@ func (Access) StartGatewayPortForward(ctx context.Context, prof mcpbridge.Deploy
 // KubeContexts implements mcpbridge.KubeContextLister: every context name in the kubeconfig.
 func (Access) KubeContexts() ([]string, error) {
 	return listKubeContextsClientGo("")
+}
+
+// CurrentContext implements mcpbridge.CurrentContextProvider: the active current-context name.
+func (Access) CurrentContext() (string, error) {
+	return currentKubeContext()
 }

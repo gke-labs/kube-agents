@@ -90,6 +90,7 @@ const (
 	actionDebugOn               = "debug_on"
 	actionDebugOff              = "debug_off"
 	asyncReconnectTimeout       = 60 * time.Second
+	discoveryNegCacheTTL        = 2 * time.Minute
 	keepAliveInitialDelay       = 500 * time.Millisecond
 	keepAliveTickInterval       = 15 * time.Second
 	keepAliveProbeTimeout       = 5 * time.Second
@@ -655,11 +656,13 @@ type Server struct {
 	// kube_context or namespace, nil when the last one did not. Such a connection is never
 	// saved, so a reconnect goes back to override rather than to the store's active deployment;
 	// it lasts for the life of the process.
-	override             *DeploymentProfile
-	inFlightCancels      map[string]context.CancelFunc
-	activeStreamingTasks map[string]*activeStreamingTask
-	writeMu              sync.Mutex
-	notifyOut            io.Writer
+	override              *DeploymentProfile
+	lastEmptyDiscoveryAt  time.Time
+	lastEmptyDiscoveryErr error
+	inFlightCancels       map[string]context.CancelFunc
+	activeStreamingTasks  map[string]*activeStreamingTask
+	writeMu               sync.Mutex
+	notifyOut             io.Writer
 }
 
 type activeStreamingTask struct {
@@ -1308,15 +1311,56 @@ func (s *Server) CallTool(ctx context.Context, name string, rawArgs json.RawMess
 
 func (s *Server) handleDiscoverDeployments(ctx context.Context, rawArgs json.RawMessage) (string, error) {
 	var args struct {
-		KubeContext string `json:"kube_context"`
+		KubeContext        string `json:"kube_context"`
+		CurrentContextOnly bool   `json:"current_context_only"`
+		Project            string `json:"project"`
 	}
 	if len(rawArgs) > 0 {
 		_ = json.Unmarshal(rawArgs, &args)
 	}
-	discovered, discErr := s.cluster.DiscoverDeployments(ctx, args.KubeContext)
+	s.clearNegativeDiscoveryCache()
+
+	filter := strings.TrimSpace(args.KubeContext)
+	projectFilter := strings.TrimSpace(args.Project)
+	exactCurrentContext := ""
+	if args.CurrentContextOnly && filter == "" {
+		curProv, ok := s.cluster.(CurrentContextProvider)
+		if !ok {
+			return "", errors.New("current_context_only is not supported by this cluster access provider")
+		}
+		cur, curErr := curProv.CurrentContext()
+		if curErr != nil {
+			return "", fmt.Errorf("resolving kubeconfig current-context for current_context_only: %w", curErr)
+		}
+		cur = strings.TrimSpace(cur)
+		if cur == "" {
+			return "", errors.New("kubeconfig has no current-context set; omit current_context_only or pass kube_context")
+		}
+		exactCurrentContext = cur
+	}
+
+	var discovered []DeploymentProfile
+	var discErr error
+	if exactCurrentContext != "" {
+		discovered, discErr = s.discoverExactContext(ctx, exactCurrentContext)
+	} else {
+		discovered, discErr = s.discoverDeployments(ctx, filter)
+	}
+	if projectFilter != "" {
+		lowerProject := strings.ToLower(projectFilter)
+		filtered := make([]DeploymentProfile, 0, len(discovered))
+		for _, p := range discovered {
+			if strings.EqualFold(strings.TrimSpace(p.ProjectID), projectFilter) ||
+				strings.Contains(strings.ToLower(p.KubeContext), lowerProject) {
+				filtered = append(filtered, p)
+			}
+		}
+		discovered = filtered
+	}
+	isFullUnfilteredScan := filter == "" && projectFilter == "" && !args.CurrentContextOnly
 	if s.store != nil {
 		switch {
-		case strings.TrimSpace(args.KubeContext) == "" && (discErr == nil || len(discovered) > 0):
+		case isFullUnfilteredScan && (discErr == nil || len(discovered) > 0):
 			// A clean full scan that found nothing (no contexts, or no installs left) still
 			// prunes; unreachable contexts come back as probe failures and keep their profiles.
 			_ = s.store.SyncDiscoveredDeployments(discovered)
@@ -1330,6 +1374,11 @@ func (s *Server) handleDiscoverDeployments(ctx context.Context, rawArgs json.Raw
 		snap := s.store.Snapshot()
 		activeName = snap.ActiveDeployment
 		for _, p := range snap.Deployments {
+			if projectFilter != "" &&
+				!strings.EqualFold(strings.TrimSpace(p.ProjectID), projectFilter) &&
+				!strings.Contains(strings.ToLower(p.KubeContext), strings.ToLower(projectFilter)) {
+				continue
+			}
 			all = append(all, p)
 		}
 		sort.Slice(all, func(i, j int) bool {
@@ -1352,6 +1401,95 @@ func (s *Server) handleDiscoverDeployments(ctx context.Context, rawArgs json.Raw
 	return out, nil
 }
 
+func (s *Server) clearNegativeDiscoveryCache() {
+	s.mu.Lock()
+	s.lastEmptyDiscoveryAt = time.Time{}
+	s.lastEmptyDiscoveryErr = nil
+	s.mu.Unlock()
+}
+
+func (s *Server) cachedNegativeDiscoveryError() (error, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.lastEmptyDiscoveryAt.IsZero() || time.Since(s.lastEmptyDiscoveryAt) >= discoveryNegCacheTTL {
+		return nil, false
+	}
+	return s.lastEmptyDiscoveryErr, true
+}
+
+func (s *Server) recordNegativeDiscoveryError(err error) {
+	s.mu.Lock()
+	s.lastEmptyDiscoveryAt = time.Now()
+	s.lastEmptyDiscoveryErr = err
+	s.mu.Unlock()
+}
+
+func (s *Server) storeIgnoredContexts() []string {
+	if s.store == nil {
+		return nil
+	}
+	return s.store.IgnoredContexts()
+}
+
+func (s *Server) isContextIgnored(kubeCtx string) bool {
+	trimmed := strings.TrimSpace(kubeCtx)
+	if trimmed == "" {
+		return false
+	}
+	if envIgnored := IgnoredContextsFromEnv(); envIgnored[trimmed] {
+		return true
+	}
+	for _, name := range s.storeIgnoredContexts() {
+		if strings.TrimSpace(name) == trimmed {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) discoverDeployments(ctx context.Context, filter string) ([]DeploymentProfile, error) {
+	return s.discoverDeploymentsExcludingExtra(ctx, filter, nil)
+}
+
+func (s *Server) discoverDeploymentsExcludingExtra(ctx context.Context, filter string, extraIgnored []string) ([]DeploymentProfile, error) {
+	if aware, ok := s.cluster.(IgnoredContextAwareDiscoverer); ok {
+		ignored := s.storeIgnoredContexts()
+		if len(extraIgnored) > 0 {
+			ignored = append(ignored, extraIgnored...)
+		}
+		return aware.DiscoverDeploymentsExcluding(ctx, filter, ignored)
+	}
+	return s.cluster.DiscoverDeployments(ctx, filter)
+}
+
+func (s *Server) discoverExactContext(ctx context.Context, exactCtx string) ([]DeploymentProfile, error) {
+	trimmed := strings.TrimSpace(exactCtx)
+	if trimmed == "" {
+		return nil, nil
+	}
+	if exact, ok := s.cluster.(ExactContextDiscoverer); ok {
+		return exact.DiscoverExactContext(ctx, trimmed)
+	}
+	profs, err := s.cluster.DiscoverDeployments(ctx, trimmed)
+	if len(profs) == 0 {
+		return profs, err
+	}
+	filtered := make([]DeploymentProfile, 0, len(profs))
+	for _, p := range profs {
+		if strings.TrimSpace(p.KubeContext) == "" || strings.TrimSpace(p.KubeContext) == trimmed {
+			filtered = append(filtered, p)
+		}
+	}
+	return filtered, err
+}
+
+func isContextDoneErr(ctx context.Context, err error) bool {
+	if ctx != nil && ctx.Err() != nil {
+		return true
+	}
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+}
+
 func (s *Server) handleConnectDeployment(ctx context.Context, rawArgs json.RawMessage) (string, error) {
 	var args struct {
 		Deployment  string `json:"deployment"`
@@ -1368,21 +1506,69 @@ func (s *Server) handleConnectDeployment(ctx context.Context, rawArgs json.RawMe
 		return "", err
 	}
 	if err != nil {
-		discovered, dErr := s.cluster.DiscoverDeployments(ctx, args.KubeContext)
-		deployments := Deployments(discovered)
-		if len(discovered) > 0 {
-			_ = s.store.UpsertDeployments(discovered)
-		}
-		if len(deployments) > 0 {
-			prof, err = s.store.SelectDeployment(args.Deployment)
-		} else if dErr == nil && len(discovered) > 0 {
-			dErr = NewPartialDiscoveryError(ProbeFailures(discovered))
+		s.clearNegativeDiscoveryCache()
+		var discovered []DeploymentProfile
+		var dErr error
+		var probedCurCtx string
+		var curDisc []DeploymentProfile
+		var curDiscErr error
+		if strings.TrimSpace(args.KubeContext) == "" {
+			if curProv, hasCur := s.cluster.(CurrentContextProvider); hasCur {
+				if curCtx, curErr := curProv.CurrentContext(); curErr == nil {
+					curCtx = strings.TrimSpace(curCtx)
+					if curCtx != "" && !s.isContextIgnored(curCtx) {
+						probedCurCtx = curCtx
+						curDisc, curDiscErr = s.discoverExactContext(ctx, curCtx)
+						if isContextDoneErr(ctx, curDiscErr) {
+							return "", fmt.Errorf("%w: %w", err, firstContextErr(ctx, curDiscErr))
+						}
+						if len(curDisc) > 0 {
+							_ = s.store.UpsertDeployments(curDisc)
+						}
+						if len(Deployments(curDisc)) > 0 {
+							matched, selErr := s.store.SelectDeployment(args.Deployment)
+							if selErr == nil {
+								prof, err = matched, nil
+							} else if errors.Is(selErr, errDeploymentAmbiguous) {
+								return "", selErr
+							} else {
+								err = selErr
+							}
+						}
+					}
+				}
+			}
 		}
 		if err != nil {
-			if dErr != nil {
-				return "", fmt.Errorf("%w (discovery error: %v)", err, dErr)
+			var extraIgnored []string
+			if strings.TrimSpace(args.KubeContext) == "" && probedCurCtx != "" {
+				extraIgnored = []string{probedCurCtx}
 			}
-			return "", err
+			fallbackDisc, fallbackErr := s.discoverDeploymentsExcludingExtra(ctx, args.KubeContext, extraIgnored)
+			if isContextDoneErr(ctx, fallbackErr) {
+				return "", fmt.Errorf("%w: %w", err, firstContextErr(ctx, fallbackErr))
+			}
+			if strings.TrimSpace(args.KubeContext) == "" && probedCurCtx != "" {
+				discovered, dErr = s.mergeFallbackDiscovery(curDisc, curDiscErr, probedCurCtx, fallbackDisc, fallbackErr)
+			} else {
+				discovered, dErr = fallbackDisc, fallbackErr
+				if dErr == nil && len(Deployments(discovered)) == 0 && len(discovered) > 0 {
+					dErr = NewPartialDiscoveryError(ProbeFailures(discovered))
+				}
+			}
+			deployments := Deployments(discovered)
+			if len(discovered) > 0 {
+				_ = s.store.UpsertDeployments(discovered)
+			}
+			if len(deployments) > 0 {
+				prof, err = s.store.SelectDeployment(args.Deployment)
+			}
+			if err != nil {
+				if dErr != nil {
+					return "", fmt.Errorf("%w (discovery error: %v)", err, dErr)
+				}
+				return "", err
+			}
 		}
 	}
 	// kube_context filters discovery by case-insensitive substring; a profile whose context it
@@ -2212,6 +2398,13 @@ func (s *Server) handleInspectPR(ctx context.Context, rawArgs json.RawMessage) (
 	return FormatPRInspectionMarkdown(insp), nil
 }
 
+func firstContextErr(ctx context.Context, err error) error {
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return err
+}
+
 func (s *Server) ensureConnected(ctx context.Context) (*gatewayBridgeSession, error) {
 	s.mu.Lock()
 	cur := s.session
@@ -2235,23 +2428,121 @@ func (s *Server) ensureConnected(ctx context.Context) (*gatewayBridgeSession, er
 	}
 	prof, ok := s.store.ActiveDeployment()
 	if !ok {
-		discovered, err := s.cluster.DiscoverDeployments(ctx, "")
+		if cachedErr, hit := s.cachedNegativeDiscoveryError(); hit {
+			return nil, fmt.Errorf("%w (recent kubeconfig scan found no deployments; run discover_deployments to re-scan): %v", errNotConnected, cachedErr)
+		}
+		var discovered []DeploymentProfile
+		var err error
+		var probedCurCtx string
+		var curFailures []DeploymentProfile
+		var curDiscErr error
+		if curProv, hasCur := s.cluster.(CurrentContextProvider); hasCur {
+			if curCtx, curErr := curProv.CurrentContext(); curErr == nil {
+				curCtx = strings.TrimSpace(curCtx)
+				if curCtx != "" && !s.isContextIgnored(curCtx) {
+					probedCurCtx = curCtx
+					var curDisc []DeploymentProfile
+					curDisc, curDiscErr = s.discoverExactContext(ctx, curCtx)
+					if isContextDoneErr(ctx, curDiscErr) {
+						return nil, fmt.Errorf("%w: %w", errNotConnected, firstContextErr(ctx, curDiscErr))
+					}
+					if len(Deployments(curDisc)) > 0 {
+						discovered = curDisc
+					} else {
+						curFailures = ProbeFailures(curDisc)
+					}
+				}
+			}
+		}
+		if len(Deployments(discovered)) == 0 {
+			var extraIgnored []string
+			if probedCurCtx != "" {
+				extraIgnored = []string{probedCurCtx}
+			}
+			fallbackDisc, fallbackErr := s.discoverDeploymentsExcludingExtra(ctx, "", extraIgnored)
+			if isContextDoneErr(ctx, fallbackErr) {
+				return nil, fmt.Errorf("%w: %w", errNotConnected, firstContextErr(ctx, fallbackErr))
+			}
+			if probedCurCtx != "" {
+				discovered, err = s.mergeFallbackDiscovery(curFailures, curDiscErr, probedCurCtx, fallbackDisc, fallbackErr)
+			} else {
+				discovered, err = fallbackDisc, fallbackErr
+			}
+		}
+		if isContextDoneErr(ctx, err) {
+			return nil, fmt.Errorf("%w: %w", errNotConnected, firstContextErr(ctx, err))
+		}
 		deployments := Deployments(discovered)
 		if err != nil && len(deployments) == 0 {
+			s.recordNegativeDiscoveryError(err)
 			return nil, fmt.Errorf("%w: %v", errNotConnected, err)
 		}
 		if len(deployments) == 0 {
 			if len(discovered) > 0 {
-				return nil, fmt.Errorf("%w: %v", errNotConnected, NewPartialDiscoveryError(ProbeFailures(discovered)))
+				partialErr := NewPartialDiscoveryError(ProbeFailures(discovered))
+				s.recordNegativeDiscoveryError(partialErr)
+				return nil, fmt.Errorf("%w: %v", errNotConnected, partialErr)
 			}
+			s.recordNegativeDiscoveryError(errNoDeploymentsSaved)
 			return nil, errNoDeploymentsSaved
 		}
+		s.clearNegativeDiscoveryCache()
 		var uerr error
 		if prof, uerr = s.store.UpsertDiscoveredForAutoConnect(discovered); uerr != nil {
 			return nil, uerr
 		}
 	}
 	return s.connectSessionLocked(ctx, prof, true)
+}
+
+func (s *Server) hasOtherNonIgnoredContexts(excludeCtx string) (hasOther bool, known bool) {
+	lister, ok := s.cluster.(KubeContextLister)
+	if !ok {
+		return false, false
+	}
+	names, err := lister.KubeContexts()
+	if err != nil {
+		return false, false
+	}
+	for _, name := range names {
+		trimmed := strings.TrimSpace(name)
+		if trimmed == "" || trimmed == excludeCtx || s.isContextIgnored(trimmed) {
+			continue
+		}
+		return true, true
+	}
+	return false, true
+}
+
+// mergeFallbackDiscovery folds a current-context probe result into the fallback
+// scan over remaining contexts so callers preserve current-context deployments
+// and diagnostics and return NewDiscoveryError when every tried context failed.
+func (s *Server) mergeFallbackDiscovery(curDisc []DeploymentProfile, curErr error, probedCurCtx string, fallbackDisc []DeploymentProfile, fallbackErr error) ([]DeploymentProfile, error) {
+	combined := append(append([]DeploymentProfile(nil), fallbackDisc...), curDisc...)
+	if len(Deployments(combined)) > 0 {
+		return combined, nil
+	}
+	curFailures := ProbeFailures(curDisc)
+	allFailures := ProbeFailures(combined)
+	curScannedClean := probedCurCtx != "" && len(curFailures) == 0 && curErr == nil
+	if fallbackErr != nil {
+		if len(ProbeFailures(fallbackDisc)) > 0 {
+			if curScannedClean {
+				return combined, NewPartialDiscoveryError(allFailures)
+			}
+			return combined, NewDiscoveryError(allFailures)
+		}
+		return combined, fallbackErr
+	}
+	if len(allFailures) == 0 {
+		return combined, curErr
+	}
+	if len(fallbackDisc) == 0 {
+		if hasOther, known := s.hasOtherNonIgnoredContexts(probedCurCtx); !known || !hasOther {
+			return combined, NewDiscoveryError(allFailures)
+		}
+	}
+	return combined, NewPartialDiscoveryError(allFailures)
 }
 
 // overrideTarget is the in-memory target of the last overridden connect_deployment, if any.
