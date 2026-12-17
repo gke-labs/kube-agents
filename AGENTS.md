@@ -106,15 +106,16 @@ how yours differs) per [the template](.github/PULL_REQUEST_TEMPLATE.md).
 
 Read the matching file in [`.agents/rules/`](.agents/rules/) before writing:
 
-- **No magic constants.** Declare every hardcoded value (number, string, duration, path, limit) as a
-  named constant at the top of the file, after imports and before the first function, on lines you
-  write or touch in Go, Python, and Bash (exempt: `0`, `1`, `-1`, `""`, a literal that is the
-  subject of its line, and test files): [`core_engineering.md`](.agents/rules/core_engineering.md).
+- **No magic constants.** Declare every hardcoded value as a named constant at the top of the file,
+  on lines you write or touch in Go, Python, and Bash (exemptions there):
+  [`core_engineering.md`](.agents/rules/core_engineering.md).
 - **Name it for what it holds.** CodeQL treats `secret` or `trusted` in an identifier as a
   credential; word lists in the same file.
 - **Chat text: answer first, stay quiet:** [`chat_ux.md`](.agents/rules/chat_ux.md).
 - **A pin you add is current:** a version a PR introduces is the latest stable release, or says why
-  not; `make new-pins` lists them: [`dependency_pins.md`](.agents/rules/dependency_pins.md).
+  not: [`dependency_pins.md`](.agents/rules/dependency_pins.md).
+- **Scale and upgrades:** no bottleneck that grows with the fleet; every change survives
+  multi-release upgrades, rollbacks and mixed versions: [`scale_and_upgrades.md`](.agents/rules/scale_and_upgrades.md).
 
 ## Documentation Guidelines
 
