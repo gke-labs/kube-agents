@@ -548,8 +548,10 @@ litellm:
   # router_settings.fallbacks entry for every primary alias. A fallback is
   # visible in the x-litellm-attempted-fallbacks response header. The fallback
   # alias carries this reasoning_effort and never the Gemini thinking key, which
-  # the primary aliases keep. Chart-only; the kustomize dev base carries no such
-  # key.
+  # the primary aliases keep. It always serves the primary's model: no value
+  # here renders a fallback to another model, which the agent cannot see, or
+  # to a smaller one, a degraded mode (site: inference-gateway page, "Fallback
+  # alias and parameter dropping"). Chart-only; the kustomize dev base carries no such key.
   fallback:
     modelName: ""
     reasoningEffort: ""
