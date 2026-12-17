@@ -1472,7 +1472,9 @@ class DriveWaitsForWorkerExecTest(unittest.TestCase):
 
     def test_fails_with_a_clear_check_when_the_exec_never_shows(self):
         failures = self._drive_section_d(empty_reads=sys.maxsize)
-        self.assertTrue(failures, "a worker whose command line never shows the mark must fail section D")
+        # Exactly the one D0 line: D1 to D5 are skipped once the exec never shows.
+        self.assertEqual(len(failures), 1, failures)
+        self.assertTrue(failures[0].startswith("D0"), failures)
         self.assertIn("never showed", failures[0])
 
 
