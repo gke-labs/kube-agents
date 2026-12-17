@@ -617,6 +617,7 @@ func (p *UsageCounterPoller) pollAgent(ctx context.Context, cached *agentv1alpha
 				ToolPairs:      reading.ToolPairs,
 				SlackConnected: reading.SlackConnected,
 				Forges:         reading.Forges,
+				Pace:           reading.Pace,
 			})
 		}
 	}
@@ -638,6 +639,7 @@ func (p *UsageCounterPoller) pollAgent(ctx context.Context, cached *agentv1alpha
 	volume, volumeKnown := usageDataVolumeForPoll(cached, scraped, gatewayRead, watcherDown)
 	dispatcher := usageDispatcherForPoll(scraped)
 	forges := usageForgesForPoll(scraped)
+	pace := usageForgePaceForPoll(scraped)
 	clusterRefs, clusterRefsKnown := usageClusterRefsForPoll(cached, scraped, gatewayRead, watcherDown)
 	misses := p.noteReadings(cached, scraped)
 	readings, readingsKnown := usageReadingsForPoll(cached, scraped, misses)
@@ -703,6 +705,9 @@ func (p *UsageCounterPoller) pollAgent(ctx context.Context, cached *agentv1alpha
 		return err
 	}
 	if err := p.projectForgeConnection(ctx, agent, forges); err != nil {
+		return err
+	}
+	if err := p.projectForgePace(ctx, agent, pace); err != nil {
 		return err
 	}
 	if err := p.projectScope(ctx, agent, clusterRefs, clusterRefsKnown); err != nil {
