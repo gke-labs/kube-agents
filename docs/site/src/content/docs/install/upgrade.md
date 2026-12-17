@@ -749,6 +749,42 @@ kubectl exec hindsight-postgresql-0 -n kubeagents-system -- sh -c '
 Back up the volume before the steps below when a rollback has to be exact: the extension update
 has no undo, and the end of this section says what a return to the earlier image meets.
 
+A copy of the volume is the exact one: a `VolumeSnapshot` of the claim
+`data-hindsight-postgresql-0`, on a cluster with a snapshot class. To go back, replace the claim
+with one made from the snapshot while the StatefulSet has no replica.
+
+An install with `enable_gke_backup_plan = true` has a Backup for GKE plan, which makes a backup
+only at each time of its schedule. Its last backup does not hold what the database got after that
+time, so make one now with the plan. The state output `backup_plan_name` is the name of the plan:
+
+```bash
+gcloud beta container backup-restore backups create before-vector-update \
+  --project=<project> --location=<region> \
+  --backup-plan=<plan> --wait-for-completion
+```
+
+A backup of the plan is not a `VolumeSnapshot`, and no claim can be made from it. To go back,
+restore it with a restore plan of Backup for GKE.
+
+A dump of the database to a file on your machine is the other way. It is not a copy of the volume:
+it holds the data, and a restore takes the extension version of the image that restores it:
+
+```bash
+kubectl exec hindsight-postgresql-0 -n kubeagents-system -- sh -c '
+  pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Fc' > hindsight.dump
+```
+
+To restore the dump, stop the Hindsight API first: it is the one writer of the database. The
+restore puts back each object of the dump and does not remove a table made after the dump. Start
+the API again after it:
+
+```bash
+kubectl scale deployment/hindsight-api -n kubeagents-system --replicas=0
+kubectl exec -i hindsight-postgresql-0 -n kubeagents-system -- sh -c '
+  pg_restore -U "$POSTGRES_USER" -d "$POSTGRES_DB" --clean --if-exists' < hindsight.dump
+kubectl scale deployment/hindsight-api -n kubeagents-system --replicas=1
+```
+
 The `vector` line shows the extension version that the database was created or last updated with,
 which can be older than the one in the image. When the upgrade row names a newer version, update
 the extension:

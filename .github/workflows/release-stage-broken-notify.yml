@@ -102,7 +102,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.12"
+          python-version-file: ".python-version"
 
       # Only from main, only when writing, and only while not muted: a dry
       # run posts nothing, so it mints nothing. A refusal here is not a

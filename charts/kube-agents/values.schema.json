@@ -737,6 +737,10 @@
             "allowServe": {
               "type": "boolean"
             },
+            "litellmKey": {
+              "type": "string",
+              "enum": ["answer", "full"]
+            },
             "serveCases": {
               "type": "array",
               "uniqueItems": true,

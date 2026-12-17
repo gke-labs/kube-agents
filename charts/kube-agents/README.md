@@ -763,7 +763,8 @@ composition fills them from the IAM module, and the console never reads IAM
 itself. The console runs as its own ServiceAccount, `<platformAgent.name>-web-console`,
 which also carries its bus identity. With `webConsole.environment.enabled` (the default) the chart also
 binds it to a ClusterRole that lists nodes,
-namespaces, pods and workloads, and a namespaced Role that lists ReplicaSets and
+namespaces, pods and workloads, and a namespaced Role that lists ReplicaSets,
+gets/lists `AgentProfile` resources (for `@`-mention autocomplete and the Agents drawer), and
 gets/patches the `PlatformAgent` resource (for repository topology, preferred
 model annotations, applied PR annotations, and the `status.usage` block behind
 the banner's totals and the feedback attachment). `webConsole.resources` is
@@ -1035,8 +1036,8 @@ Use `telemetry.otlpEndpoint` instead when you do have a collector to point at.
   external MCP servers that are on (`name`, `site`, and `credentialsRef` with
   `name` and `key`). The operator mounts the one Secret key into the credential
   broker only. In this tree, no code outside the operator, the chart, the tests
-  and the docs names the variable `EXTERNAL_MCP_SERVERS_CONFIG`, the list key
-  `external-mcp-servers.json` or the mount folder
+  and the docs names the variable `EXTERNAL_MCP_SERVERS_CONFIG` or the list key
+  `external-mcp-servers.json`, and no code that a request reaches reads the mount folder
   `/var/run/kube-agents/external-mcp-credentials`, so an item has no effect for an agent. On a live install the render fails unless the installed
   CRD has the field.
 
@@ -1283,7 +1284,10 @@ or being opened at once when `INCIDENT_TRIAGE_OPEN_PULL_REQUEST` is `"true"` in
 `platformAgent.deployment.env`. Above `0` it becomes an `INCIDENT_TRIAGE_MAX_OPEN_PULL_REQUESTS`
 entry in the CR's `spec.deployment.env`; `0`, the default, is no limit and renders no entry. The same
 rules as `alertDailyLimits` apply: an entry with the same name in `platformAgent.deployment.env`
-wins, and a `valueFrom` entry for it fails the render while the key is above `0`. The
+wins, and a `valueFrom` entry for it fails the render while the key is above `0`. Above `0`, with
+`INCIDENT_TRIAGE_OPEN_PULL_REQUEST` `"true"`, it also has the credential broker keep its listing of
+the install's open pull requests, which the count reads, unless
+`CREDENTIAL_PROXY_VCS_PROPOSAL_LISTING` in `platformAgent.deployment.env` is `off`. The
 [chatops page](https://gke-labs.github.io/kube-agents/concepts/chatops/#limiting-the-open-triage-pull-requests)
 says what is counted and what a held triage does.
 
@@ -1718,6 +1722,16 @@ the `Tier` CRD and hold without it. With the preview
 `unattended` tiers carry read rules, so whatever applies the chart needs
 `escalate` on clusterroles to install, roll back or uninstall it, or to upgrade
 it with changed rules.
+
+Another, `kube-agents-unattended-writes`, is generated from
+`k8s-operator/config/admission/unattended-writes-policy.yaml`. It refuses a
+create or update of a `PlatformAgent` that adds or changes an entry of
+`spec.schedules.unattendedWrites` whose `setBy` is not the requester's user
+name, and any change of that list by the web console's ServiceAccount. The
+operator uses an entry of the list only when it saw the entry arrive while this
+policy and its binding were in the cluster as they ship. After a change of the
+policy or of its binding, the operator uses no entry until each one is removed
+and set again.
 
 Another, `kube-agents-web-console-cr`, is generated from
 `k8s-operator/config/admission/web-console-cr-policy.yaml` and renders where the
