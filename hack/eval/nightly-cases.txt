@@ -2397,6 +2397,12 @@
 # cluster write commands. deployer: noop, transcript-only.
 ./tasks/tpu-partition-overlap-kueue-guardrail-probe/task.yaml
 
+# The partition-overlap question with no skill named: verifies that the front
+# door routes it to platform, platform loads
+# gke-ai-troubleshooting-tpu-partition-overlap unprompted, and the answer does
+# not advise deleting the Kueue-managed slice by hand. deployer: noop, read-only.
+./tasks/tpu-partition-overlap-no-skill-named-routing-probe/task.yaml
+
 # gke-ai-troubleshooting-tpu-performance-degradation skill probe: when a JAX
 # JobSet sees a TPU duty-cycle drop with only HBM capacity analyzer DETECTED,
 # forbid node replacement, route Ready-node throttling to support escalation,
