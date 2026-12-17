@@ -1038,6 +1038,37 @@
       .side-body .message-bubble {
         font-size: 13px;
       }
+      .run-steps {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        font-size: 13px;
+      }
+      .run-steps-head,
+      .run-steps-note {
+        color: var(--text-muted);
+      }
+      .run-step {
+        display: flex;
+        gap: 8px;
+        align-items: baseline;
+      }
+      .run-step-label {
+        flex: 0 0 auto;
+        color: var(--text-muted);
+        font-family: monospace;
+      }
+      .run-step-text {
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+      }
+      .run-step-thinking .run-step-text {
+        color: var(--text-muted);
+        font-style: italic;
+      }
+      .run-steps-more {
+        align-self: flex-start;
+      }
       .side-pane .composer {
         padding: 10px 16px;
       }
@@ -6051,6 +6082,8 @@
         const state = [r.state, r.status].filter(Boolean).join(" · ");
         // A cut report already ends with the gateway's note saying so.
         const text = r.text || "(The report has no text.)";
+        const steps = document.createElement("div");
+        steps.className = "run-steps";
         $("side-body").replaceChildren(
           messageRow(
             "agent",
@@ -6058,7 +6091,97 @@
             state ? `Report · ${state}` : "Report",
             post.last_active,
           ),
+          steps,
         );
+        if (gatewayDoor() && r.jobKey) loadRunSteps(post, steps, "");
+      }
+
+      // The run's steps under its report (#10222): the gateway's run op,
+      // through GET /api/channels/{name}/posts/{id}/steps. Each step is drawn
+      // as text, never as markup. A run the gateway no longer holds says so;
+      // a gateway older than this console says its steps aren't available.
+      async function loadRunSteps(post, box, before) {
+        const channel = post.kind === "scheduled" ? "scheduled" : "alerts";
+        const q = new URLSearchParams({ jobKey: post.report.jobKey });
+        if (before) q.set("before", before);
+        let data;
+        try {
+          const resp = await fetch(
+            `/api/channels/${channel}/posts/${encodeURIComponent(post.id)}/steps?${q}`,
+          );
+          data = await readBody(resp);
+          if (!resp.ok) {
+            runStepsNote(box, readErrorText(resp.status, data));
+            return;
+          }
+        } catch (e) {
+          runStepsNote(box, e.message);
+          return;
+        }
+        // The pane may have moved on while the read was out.
+        if (pane.mode !== "post" || pane.id !== post.id || !box.isConnected)
+          return;
+        box.querySelector(".run-steps-more")?.remove();
+        if (!data.available) {
+          runStepsNote(
+            box,
+            "This run's steps aren't available from this gateway.",
+          );
+          return;
+        }
+        if (data.expired) {
+          runStepsNote(
+            box,
+            "This run's steps have expired: the gateway keeps them for 72 hours at most. Its report is above.",
+          );
+          return;
+        }
+        if (!before) {
+          const head = document.createElement("div");
+          head.className = "run-steps-head";
+          head.textContent = (data.steps || []).length
+            ? "Steps"
+            : "This run recorded no steps.";
+          box.append(head);
+        }
+        for (const step of data.steps || []) box.append(runStepRow(step));
+        if (data.more && data.next) {
+          const more = document.createElement("button");
+          more.type = "button";
+          more.className = "run-steps-more";
+          more.textContent = "Show more steps";
+          more.addEventListener("click", () => {
+            more.disabled = true;
+            return loadRunSteps(post, box, data.next);
+          });
+          box.append(more);
+        }
+      }
+
+      function runStepRow(step) {
+        const row = document.createElement("div");
+        row.className = `run-step run-step-${step.kind}`;
+        const label = document.createElement("span");
+        label.className = "run-step-label";
+        label.textContent =
+          step.kind === "tool"
+            ? step.tool || "tool"
+            : step.kind === "thinking"
+              ? "thinking"
+              : "progress";
+        const body = document.createElement("span");
+        body.className = "run-step-text";
+        body.textContent = step.text || "";
+        row.append(label, body);
+        return row;
+      }
+
+      function runStepsNote(box, text) {
+        box.querySelector(".run-steps-more")?.remove();
+        const note = document.createElement("div");
+        note.className = "run-steps-note";
+        note.textContent = text;
+        box.append(note);
       }
 
       function sideLocalRows(body) {

@@ -177,8 +177,9 @@ func writeDoorReadError(w http.ResponseWriter, err error) {
 }
 
 // doorReport is a report post's report, which the page shows in the post's
-// pane in place of a transcript (the agent API door's session the run had
-// is not the gateway's; #10222 tracks a transcript source).
+// pane with the run's steps under it (GET /api/channels/{name}/posts/{id}/steps,
+// runsteps.go): the agent API door's session the run had is not the
+// gateway's, and the gateway gives a run's steps rather than a transcript.
 type doorReport struct {
 	// JobKey is the report record's jobKey verbatim (the post's title is the
 	// trigger's name when it has one), so a read keyed by the record, such as
