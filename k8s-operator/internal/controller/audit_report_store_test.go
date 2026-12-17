@@ -143,7 +143,7 @@ func TestAuditReportStoreBrokerTokenAndExecTierDrop(t *testing.T) {
 		if tokenFile != auditReportStoreTokenMountPath+"/token" {
 			t.Errorf("token file %q", tokenFile)
 		}
-		if url, _ := storeEnvValue(spec.Containers[0].Env, auditReportStoreURLEnv); url != "http://test-agent-report-store.test-ns.svc:8700" {
+		if url, _ := storeEnvValue(spec.Containers[0].Env, auditReportStoreURLEnv); url != "http://test-agent-report-store.test-ns.svc.cluster.local:8700" {
 			t.Errorf("url %q", url)
 		}
 		exec := buildCredentialProxyExecTierDeployment(agent, broker.DeepCopy())

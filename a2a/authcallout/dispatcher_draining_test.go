@@ -17,6 +17,7 @@ const dispatcherDrainingFixturePath = "testdata/rendered-identity-map-dispatcher
 // profile's .supervisor and read its stop records, and can no longer pull or
 // ack its submissions.
 func TestTheRenderedDispatcherKeepsADrainingProfilesTerminalGrantOnly(t *testing.T) {
+	t.Parallel()
 	raw, err := os.ReadFile(dispatcherDrainingFixturePath)
 	if err != nil {
 		t.Fatalf("reading %s: %v\nRegenerate with: go test ./internal/controller/ -run 'Draining' -update (in k8s-operator)", dispatcherDrainingFixturePath, err)

@@ -72,6 +72,7 @@ const (
 )
 
 func TestTheAgentPrincipalWorksTheBlackboardOnARealServer(t *testing.T) {
+	t.Parallel()
 	raw, err := os.ReadFile(fixturePath)
 	if err != nil {
 		t.Fatalf("reading the operator's rendered identity map: %v", err)

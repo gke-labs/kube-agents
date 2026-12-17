@@ -3262,6 +3262,17 @@ class FixtureDrift(unittest.TestCase):
         # An unset channel on the same op is the stack's to restore: the re-apply advice.
         unset = self.judge(with_lines([['cluster currentMasterVersion not_ahead_of_channel: observed "1.34.12-gke.1011000"; release channel unset']]))["advice"]
         self.assertIn("re-applied", unset)
+        # Offered by no route, the pin step can clear it: the re-apply advice, with
+        # its condition. The line carries the reason a real scan appends.
+        no_route_line = 'cluster currentMasterVersion offered_off_channel: observed "1.35.8-gke.1975000", offered by no route at the location'
+        for line in (no_route_line, no_route_line + " (why: the case reads a master its channel dropped)"):
+            with self.subTest(line=line):
+                no_route = self.judge(with_lines([[line]]))["advice"]
+                self.assertIn("re-applied", no_route)
+                self.assertIn(health.ADVICE_FIXTURE_NO_ROUTE_APPENDED.format(roles=DRIFT_ROLE), no_route, "the re-apply clears it only when a patch to step to exists")
+                self.assertIn("validMasterVersions lists a newer patch", no_route, "the pin draws its step from the list GKE accepts for a master")
+                self.assertIn("no upper limit when REGULAR lists no patch of that minor", no_route)
+        self.assertNotIn("offered by no route", self.judge(with_lines([[DRIFT_DETAIL]]))["advice"])
 
     def test_the_same_role_on_the_same_project_two_scans_running_degrades(self):
         result = self.judge(scan(drifted={project(1): [DRIFT_ROLE]}, previous={project(1): [DRIFT_ROLE]}))

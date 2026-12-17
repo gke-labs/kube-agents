@@ -21,6 +21,7 @@ import (
 //   - no other principal may ask, read the asks, answer them or read the
 //     answers.
 func TestTheBrokerAsksTheGatewayOnTheScheduleSubjectAlone(t *testing.T) {
+	t.Parallel()
 	h, others := connectEveryRenderedPrincipalWith(t, onTheNamedBinary())
 
 	var revocation *scheduledReportsPrincipal

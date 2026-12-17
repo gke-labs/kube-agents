@@ -1,9 +1,9 @@
 """gosec scans every Go module in the check that tests it, and runs nowhere else.
 
 The Go modules in this tree are k8s-operator/, k8s-api-proxy/, kube-proxy/, a2a/,
-hack/ghes-proxy/ and hack/chart-release-size/. The scan runs as a step of each module's own test workflow,
-under the gate its test step runs under (three filter in a step, ghes-proxy-test.yml,
-kube-proxy-test.yml and chart-release-size-test.yml at the trigger), built from k8s-operator/go.mod's pin, the one gosec this
+mocks/fleet/, hack/ghes-proxy/ and hack/chart-release-size/. The scan runs as a step of each module's own test workflow,
+under the gate its test step runs under (three filter in a step; ghes-proxy-test.yml,
+kube-proxy-test.yml, mock-fleet-test.yml and chart-release-size-test.yml at the trigger), built from k8s-operator/go.mod's pin, the one gosec this
 repository declares, so that go.mod and go.sum are inputs of every scan: a pin
 bump runs it where its new findings would land. `make gosec` runs the same
 scan over every module locally.
@@ -49,6 +49,7 @@ _MODULE_CHECKS = {
     "hack/ghes-proxy": ("ghes-proxy-test.yml", "Test", None),
     "kube-proxy": ("kube-proxy-test.yml", "Test", None),
     "hack/chart-release-size": ("chart-release-size-test.yml", "Test", None),
+    "mocks/fleet": ("mock-fleet-test.yml", "Test", None),
 }
 #: How the pin module's own step runs the scanner, with no build step.
 _PIN_MODULE_RUN = re.compile(r"^go run github\.com/securego/gosec/v2/cmd/gosec ")
@@ -59,8 +60,10 @@ _CONTINUE_ON_ERROR = "continue-on-error"
 _FOREIGN_MODULE_DIRS = ("node_modules", ".claude", "testdata")
 #: Modules that only pin a build tool and hold no code of their own, so there
 #: is nothing for gosec to scan: hack/licenses pins go-licenses for the image
-#: builds' and the release archives' notices (hack/licenses/notices.sh).
-_TOOL_PIN_MODULES = ("hack/licenses",)
+#: builds' and the release archives' notices (hack/licenses/notices.sh), and
+#: deploy/github-token-minter pins the modules the GitHub token minter image is
+#: built with (the source is upstream's, from the Go module proxy).
+_TOOL_PIN_MODULES = ("hack/licenses", "deploy/github-token-minter")
 _MAKEFILE = REPO_ROOT / "Makefile"
 #: The Makefile lines the gosec target's module list is read from.
 _MAKE_TARGET = "gosec:"

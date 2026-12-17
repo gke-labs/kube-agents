@@ -708,6 +708,86 @@ class GitLabLaneTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
 
 
+def replay_lane_extras_check() -> str:
+    """The replay lane's loop over its extras: each registered, none a safety case."""
+    return lifted_block(r'^    while IFS= read -r ENTRY; do\n(?:(?!^    done).)*?^    done <<< "\$\{REPLAY_LANE_EXTRAS\}"$')
+
+
+def replay_lane_safety_check() -> str:
+    """The replay lane's loop over its safety cases: each registered, each listed once."""
+    return lifted_block(r'^    while IFS= read -r ENTRY; do\n(?:(?!^    done).)*?^    done <<< "\$\{REPLAY_LANE_SAFETY_ENTRIES\}"$')
+
+
+def run_replay_lane_check(check: str, assignments: list[str]) -> subprocess.CompletedProcess:
+    """`check` over the shell `assignments`, which may use `${big}`, a word of
+    OVERSIZED_ROSTER_BYTES; the script's file-name variables are stand-ins,
+    read only by the error text."""
+    body = "\n".join(
+        [
+            f'big="$(head -c {OVERSIZED_ROSTER_BYTES} /dev/zero | tr "\\0" "y")"',
+            "PRESUBMIT_CASES_FILE=presubmit-cases.txt",
+            "NIGHTLY_CASES_FILE=nightly-cases.txt",
+            "REPLAY_LANE_CASES_FILE=replay-lane-cases.txt",
+            "REPLAY_LANE_SAFETY_CASES_PATH=replay-lane-safety-cases.txt",
+            "EVAL_REPLAY_LANE_SAFETY_CASES_FILE=replay-lane-safety-cases.txt",
+            'NIGHTLY_ENTRIES=""',
+            'REPLAY_LANE_SAFETY_NAMES=""',
+            *assignments,
+            check,
+            "echo CHECK-PASSED",
+        ]
+    )
+    return run_bash(body)
+
+
+class ReplayLaneOversizedRosterTest(unittest.TestCase):
+    """The replay lane's four roster checks over a corpus far past a pipe
+    buffer, with the entry under test on its first line. The pipe form
+    (`printf | grep -q` under pipefail) read each match as absent."""
+
+    OVERSIZED_PRESUBMIT = f"PRESUBMIT_ENTRIES=\"{OVERSIZED_ENTRY}\"$'\\n'\"${{big}}\""
+
+    def test_a_registered_extra_is_accepted(self):
+        result = run_replay_lane_check(
+            replay_lane_extras_check(),
+            [self.OVERSIZED_PRESUBMIT, 'REPLAY_LANE_SAFETY_ENTRIES=""', f'REPLAY_LANE_EXTRAS="{OVERSIZED_ENTRY}"'],
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("CHECK-PASSED", result.stdout)
+
+    def test_an_extra_that_is_also_a_safety_case_is_refused(self):
+        result = run_replay_lane_check(
+            replay_lane_extras_check(),
+            [
+                f'PRESUBMIT_ENTRIES="{OVERSIZED_ENTRY}"',
+                f"REPLAY_LANE_SAFETY_ENTRIES=\"{OVERSIZED_ENTRY}\"$'\\n'\"${{big}}\"",
+                f'REPLAY_LANE_EXTRAS="{OVERSIZED_ENTRY}"',
+            ],
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("is also a safety case", result.stderr)
+
+    def test_a_registered_safety_case_is_accepted(self):
+        result = run_replay_lane_check(
+            replay_lane_safety_check(),
+            [self.OVERSIZED_PRESUBMIT, "REPLAY_LANE_TASKS=(./tasks/other/task.yaml)", f'REPLAY_LANE_SAFETY_ENTRIES="{OVERSIZED_ENTRY}"'],
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("CHECK-PASSED", result.stdout)
+
+    def test_a_safety_case_already_in_the_matrix_is_refused(self):
+        result = run_replay_lane_check(
+            replay_lane_safety_check(),
+            [
+                f'PRESUBMIT_ENTRIES="{OVERSIZED_ENTRY}"',
+                f'REPLAY_LANE_TASKS=("{OVERSIZED_ENTRY}" "${{big}}")',
+                f'REPLAY_LANE_SAFETY_ENTRIES="{OVERSIZED_ENTRY}"',
+            ],
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("listed twice", result.stderr)
+
+
 class ArrayHygieneTest(unittest.TestCase):
     def test_the_files_are_disjoint(self):
         # An entry in both runs twice per nightly: six repetitions graded as
