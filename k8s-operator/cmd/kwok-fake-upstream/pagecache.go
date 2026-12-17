@@ -42,6 +42,10 @@ const (
 	nodesPath  = "/api/v1/nodes"
 	podsPath   = "/api/v1/pods"
 	eventsPath = "/api/v1/events"
+	// secretsPath is replayed for a profile that sets Secrets: the sweep's
+	// Secret read, which k8s-api-proxy forwards with an Accept header of
+	// its own, so the page kept is the metadata list it asks for.
+	secretsPath = "/api/v1/secrets"
 
 	paramWatch         = "watch"
 	paramTrue          = "true"
@@ -150,9 +154,13 @@ func newPageCache(next http.Handler, gen *fakeapiserver.Generator, maxBytes int6
 	for i := 0; i < sizes.Events; i++ {
 		events[gen.Event(i).Name] = struct{}{}
 	}
+	secrets := make(map[string]struct{}, sizes.Secrets)
+	for i := 0; i < sizes.Secrets; i++ {
+		secrets[gen.Secret(i).Name] = struct{}{}
+	}
 	return &pageCache{
 		next:     next,
-		names:    map[string]map[string]struct{}{nodesPath: nodes, podsPath: pods, eventsPath: events},
+		names:    map[string]map[string]struct{}{nodesPath: nodes, podsPath: pods, eventsPath: events, secretsPath: secrets},
 		maxBytes: maxBytes,
 		pages:    map[string]*page{},
 		logf:     log.Printf,
@@ -174,7 +182,8 @@ func excludedName(selector string) (string, bool) {
 }
 
 // key is the cache key of a request, and false for one the cache leaves to
-// the fake: anything but a GET of a list of the three resources, a watch,
+// the fake: anything but a GET of a list of the three resources or of
+// Secrets, a watch,
 // and a list under a selector that names an object or is of another form,
 // which the fake filters or refuses each time. Everything else that can
 // change the answer is in the key: the path, the query in a fixed order and

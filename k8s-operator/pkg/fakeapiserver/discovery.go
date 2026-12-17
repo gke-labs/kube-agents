@@ -44,6 +44,7 @@ const (
 	namespacesPath     = "/api/v1/namespaces"
 	servicesPath       = "/api/v1/services"
 	resourceQuotasPath = "/api/v1/resourcequotas"
+	secretsPath        = "/api/v1/secrets"
 	deploymentsPath    = "/apis/apps/v1/deployments"
 	replicaSetsPath    = "/apis/apps/v1/replicasets"
 	statefulSetsPath   = "/apis/apps/v1/statefulsets"
@@ -176,6 +177,7 @@ func (h *Handler) serveDiscovery(w http.ResponseWriter, r *http.Request) bool {
 				{Name: "services", SingularName: "service", Namespaced: true, Kind: "Service", Verbs: readVerbs},
 				{Name: "events", SingularName: "event", Namespaced: true, Kind: "Event", Verbs: readVerbs},
 				{Name: "resourcequotas", SingularName: "resourcequota", Namespaced: true, Kind: "ResourceQuota", Verbs: readVerbs},
+				{Name: "secrets", SingularName: "secret", Namespaced: true, Kind: "Secret", Verbs: readVerbs},
 			},
 		}
 	case apisPath:
@@ -251,7 +253,7 @@ func extendedKinds(gen *Generator, sizes Sizes) []*kind {
 		sizes.Services > 0 || sizes.Deployments > 0 ||
 		sizes.ReplicaSets > 0 || sizes.StatefulSets > 0 || sizes.DaemonSets > 0 ||
 		sizes.Jobs > 0 || sizes.CronJobs > 0 || sizes.HPAs > 0 ||
-		sizes.PDBs > 0 || sizes.ResourceQuotas > 0
+		sizes.PDBs > 0 || sizes.ResourceQuotas > 0 || sizes.Secrets > 0
 	if nsCount == 0 && hasNamespaced {
 		nsCount = gen.effectiveNamespaceCount()
 	}
@@ -294,6 +296,19 @@ func extendedKinds(gen *Generator, sizes Sizes) []*kind {
 				return list
 			},
 			newEmpty: func() runtime.Object { return &corev1.ResourceQuota{} },
+		},
+		{
+			path: secretsPath, gv: corev1.SchemeGroupVersion, count: sizes.Secrets,
+			namespaced: true, indexOf: decimalSuffixIndex,
+			generate: func(i int) runtime.Object { return gen.Secret(i) },
+			newList: func(items []runtime.Object, lm metav1.ListMeta) runtime.Object {
+				list := &corev1.SecretList{ListMeta: lm, Items: make([]corev1.Secret, len(items))}
+				for i, o := range items {
+					list.Items[i] = *o.(*corev1.Secret)
+				}
+				return list
+			},
+			newEmpty: func() runtime.Object { return &corev1.Secret{} },
 		},
 		{
 			path: deploymentsPath, gv: appsv1.SchemeGroupVersion, count: sizes.Deployments,
