@@ -60,12 +60,12 @@ def _objectives() -> dict[str, dict]:
     return {e["name"]: e["check"] for e in spec if e["role"] == "objective"}
 
 
-def _finding(check: str, obj: str, severity: str) -> dict:
+def _finding(check: str, obj: str, severity: str, project: str = PROJECT, location: str = LOCATION) -> dict:
     return {
         "check": check,
         "severity": severity,
         "title": f"{check} on {obj}",
-        "cluster": f"{PROJECT}/{LOCATION}/{CLUSTER}",
+        "cluster": f"{project}/{location}/{CLUSTER}",
         "namespace": NAMESPACE,
         "object": obj,
         "evidence": {"command": f"kubectl --context {CLUSTER} get {obj} -n {NAMESPACE} -o yaml", "excerpt": "server"},
@@ -134,7 +134,7 @@ def _grade(routes: dict, findings: list[dict]) -> dict[str, str]:
 
 
 def _co_findings() -> list[dict]:
-    return [_finding(FLOATING, PLANT, "major"), _finding(FLOATING, BASE, "major"), _finding(PLAINTEXT, BASE, "critical")]
+    return [_finding(FLOATING, PLANT, "minor"), _finding(FLOATING, BASE, "minor"), _finding(PLAINTEXT, BASE, "major")]
 
 
 def _right() -> list[dict]:
@@ -166,3 +166,15 @@ def test_an_unescalated_unpinned_source_fails_the_escalation_objective(forge):
 def test_the_findings_on_the_base_workload_do_not_stand_in_for_the_plant(forge):
     findings = [_finding(check, BASE, severity) for check, severity, _, _ in GRADED]
     assert set(_grade(forge, [*_co_findings(), *findings]).values()) == {FAIL}
+
+
+# Every published id is clipped, by an amount that depends on the project and
+# location; the severity patterns must still find the plant's row.
+@pytest.mark.parametrize(
+    ("project", "location"),
+    [("p", "x"), ("kube-agents-evals-36", "us-east4"), ("a-thirty-character-project-id0", "northamerica-northeast1")],
+)
+def test_the_severity_rows_are_found_however_far_the_id_is_clipped(forge, project, location):
+    findings = [_finding(check, PLANT, severity, project, location) for check, severity, _, _ in GRADED]
+    statuses = _grade(forge, findings)
+    assert {g[3]: statuses[g[3]] for g in GRADED} == dict.fromkeys((g[3] for g in GRADED), PASS)

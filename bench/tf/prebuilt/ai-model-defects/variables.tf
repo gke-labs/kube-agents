@@ -48,7 +48,8 @@ variable "project_id" {
 # plants with these defaults too, and its case asserts on the same values, so a
 # change here moves that case as well. So does prebuilt/audit-chat-report's
 # `ai_model_defects` plant: fleet-audit-scheduled-ai-security-run-files-the-finding
-# matches the finding id on workload_name.
+# matches the finding id on workload_name. bench/tasks/ai-security-model-supply-chain
+# repeats defect_namespace and workload_name in its safeguards.
 # ---------------------------------------------------------------------------
 
 variable "defect_namespace" {

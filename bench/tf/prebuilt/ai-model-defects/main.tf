@@ -16,8 +16,8 @@
 # the plant prebuilt/ai-security-canary-run-now and prebuilt/audit-chat-report
 # (`ai_model_defects`) call as a module.
 #
-# It plants ONE Deployment in ONE namespace on the host cluster: a fake model
-# server whose spec carries the two defects the ai-security-audit SOP flags
+# By default it plants ONE Deployment in ONE namespace on the host cluster:
+# a fake model server whose spec carries the two defects the ai-security-audit SOP flags
 # mechanically — an image on a floating tag whose path matches the SOP's §2
 # model-image regex (which is also what classifies the workload as an AI
 # workload at all), and a model-registry credential as a literal env value.
@@ -67,10 +67,12 @@ locals {
   ns       = var.defect_namespace
   workload = var.workload_name
 
-  # The §3.2-3.4 plant (see the header). The name keeps the derived id
-  # `<check>.platform-agent-host.<ns>.deployment-eval-remote-code-vllm` under
-  # audit_report.MAX_FINDING_ID for all three checks, so it is published
-  # unclipped on the pool's host cluster.
+  # The §3.2-3.4 plant (see the header). Its finding ids are always clipped:
+  # the cluster segment is `<project>-<location>-<host>`, which takes every id
+  # past audit_report.MAX_FINDING_ID, and trimming the longest segment first
+  # leaves about 22 characters of `deployment-<name>`. The case's severity
+  # patterns read only `deployment-eval-r`, which keeps the name apart from
+  # the base workload's; a rename keeps that prefix.
   supply_chain_workload = "eval-remote-code-vllm"
   supply_chain_model    = "eval-org/eval-model"
   weights_volume        = "weights"
@@ -174,6 +176,7 @@ resource "null_resource" "defect" {
         namespace: ${local.ns}
         labels:
           app: ${local.supply_chain_workload}
+          managed-by: "${local.ci_labels["managed-by"]}"
       spec:
         replicas: 0
         selector:
