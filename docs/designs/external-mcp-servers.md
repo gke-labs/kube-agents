@@ -57,7 +57,7 @@ Related designs:
 - [The broker surface of a profile](profile-broker-surface.md) owns each row of the `profile` role
   on the broker. This design asks it for one row and does not own that row.
 - [The profile worker hooks](profile-worker-hooks.md) keeps the rule that a persona names MCP
-  servers on the broker's relay only (its row 13, which waits for an answer).
+  servers on the broker's relay only (its row 13, which is decided).
 - [The unattended write permit](unattended-write-permit.md) records that a credential with no
   target does not reach the MCP relay (its row 9).
 - [The Cloud API relay](gcp-api-relay.md) is the sibling relay. Its security review and its
