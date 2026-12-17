@@ -113,16 +113,23 @@ so a fork keeps the same path.
 - A job `container:`, a `services:` image, a `docker://` action, or a `docker run` or
   `docker pull` of a Docker Hub image, names it as `mirror.gcr.io/<repository>` with the same tag
   and digest.
+- A tool that pulls a Docker Hub image on the runner's own daemon, under a name the workflow
+  doesn't set (kind's node image in `installer-matrix-test.yml`, #10112), runs after a step that
+  adds `https://mirror.gcr.io` to the daemon's `registry-mirrors` and restarts it. A mirror setup
+  that fails restores the daemon's config and warns rather than failing the job. The daemon falls
+  through to Docker Hub only when the mirror can't serve the manifest, not when it fails a layer,
+  so the tool's step is retried once with the mirror removed.
 
 `tests/test_workflow_pins_and_fork_guards.py` checks the buildx steps, job containers, service
 images and `docker://` actions of every workflow against this rule, and that the config file holds
 the mirror.
 
 A floating tag resolves to the manifest the mirror last refreshed, which can trail Docker Hub by
-days; pin a digest where that matters. The kind node image the installer matrix starts is an
-exception: kind pairs that image with its own release, so naming one on the mirror would also pin
-the Kubernetes version the matrix tests, and that is a separate decision. `scripts/mirror_images.sh`
-in `mirror-third-party-images.yml` is the other: it reads each Docker Hub image from the mirror by
+days; pin a digest where that matters. The kind node image the installer matrix starts isn't
+named on the mirror: kind pairs that image with its own release, so naming one would also pin the
+Kubernetes version the matrix tests, and that is a separate decision. The daemon's registry mirror
+(above) covers it instead. `scripts/mirror_images.sh`
+in `mirror-third-party-images.yml` is an exception to naming the image on the mirror: it reads each Docker Hub image from the mirror by
 digest, and from Docker Hub when the mirror does not serve that digest. Cloud Build has no
 buildkitd mirror config: the smoke's `deploy/docker/cloudbuild-ci.yaml` passes each Dockerfile's
 Docker Hub base-image ARGs as `$_DOCKER_HUB_MIRROR/...` (#7033), checked by
@@ -168,17 +175,41 @@ the run, which the repository requires for every outside contributor. The pod is
 that is not trusted: each job gets a sandbox of its own, and the pod is gone when the job ends.
 Do not add a step to a pool job that needs a credential stored on the runner.
 
-A workflow behind a required check stays on a GitHub-hosted runner: the merge queue waits for
-every required check, so a pool that is down would hold every merge.
-`tests/test_merge_group_triggers.py` holds that for the workflows on its roster. A check that
-becomes required goes back to `ubuntu-latest` in the same change. To take any other job off the
-pool, set its `runs-on` back to `ubuntu-latest`; nothing else names the pool.
+A job behind a required check runs on the pool only from a roster: the merge queue waits for every
+required check, so a pool that is down holds every merge behind such a job.
+`tests/test_merge_group_triggers.py` holds the roster and the exact `runs-on` of each job on it, the
+pool label in this repository and a GitHub-hosted label in a fork, which has no pool; every other
+job in a required-check workflow stays on a GitHub-hosted runner. The Python shards (`test-shard`
+in `python-tests.yml`) are the first on the roster.
 
-`python-tests-pool.yml` is a copy of the required Python shards that runs on the pool for pull
-requests. It is not a required check and gates nothing: it puts a measured load on the pool before
-a required check moves there. `tests/test_python_tests_pool_copy.py` holds its steps to the hosted
-job's. To take it off the pool, remove the workflow and that test together; do the same when the
-shards themselves move.
+There is no switch: when the pool is down and does not come back soon, open a pull request that
+changes that one `runs-on` line to `ubuntu-24.04`. Its own run and its merge-queue run read the
+changed workflow, so both use the hosted runner, and a change to `.github/` alone does not wait
+for the smoke gate. The roster test accepts the hosted label, so nothing else changes. Three
+things do not follow by themselves: an entry already in the merge queue was built on the old
+workflow and waits for the pool, so remove it from the queue; an open pull request needs a new
+push to get a hosted run, because a re-run reads the old workflow; and a release line that
+requires the check needs the same edit. Change the line back when the pool is back. To take the
+shards off the pool for good, also remove the job from the roster and set `PYTHON_TEST_CI_JOBS` in
+the `Makefile`, `RUNNER_CORES` in `tests/test_python_test_durations_refresh.py` and
+`SHARD_JOB_WORKERS` in `python-test-durations-refresh.yml` to the hosted runner's four cores.
+
+A job goes onto the roster only after a copy of it ran on the pool for pull requests as a check
+that is not required: the same steps, no required context, and a watch entry in the flaky-check
+sweep, so that the pool's size is set from measured load and the tests that fail or skip only on
+the pool are found first. To take any other job off the pool, set its `runs-on` back to
+`ubuntu-latest`; nothing else names the pool.
+
+A job on the roster can run on the pool or, in a fork or after a change back, on a hosted runner,
+and both write the same Actions cache keys. That is accepted for the shards: the entries hold pip
+wheels and Go modules, which do not depend on the runner image. A pull request's entry is scoped
+to that pull request. A push run on `main` writes its entries in the `main` scope from the pool, and
+every pull request restores them; those runs build merged code only.
+
+The two runners also check the repository out under different directories, and a job on a hosted
+runner can read what a pool job uploaded. The shards' coverage data holds absolute paths, so
+`.coveragerc` maps both directories under `[paths]`; an artifact from a new pool job that holds an
+absolute path needs the same care.
 
 A job on the pool that restores an Actions cache keeps the segment cap above, but the restore
 speeds that rule quotes were measured on GitHub-hosted runners. The flaky-check sweep still

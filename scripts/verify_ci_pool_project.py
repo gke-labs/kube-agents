@@ -54,6 +54,9 @@ from pool_requirements import (  # noqa: E402,F401
     REQUIRED_APIS,
     ROLE_STAGE_LIVE,
 )
+# The pool install's inputs and the hash its marker carries, shared with
+# hack/pool_install_reconcile.py and the provisioning script.
+import pool_install_inputs  # noqa: E402
 from gitops_seed_files import (  # noqa: E402
     GITOPS_INTENT_NOTE_CONTENT,
     GITOPS_INTENT_NOTE_MESSAGE,
@@ -198,6 +201,11 @@ CHECK_TOKEN_MINTER = "token_minter"
 # network; the scan holds neither and asks for this id instead.
 CHECK_TOKEN_MINTER_KMS = "token_minter_kms"
 CHECK_DRIFT_INGRESS = "drift_audit_ingress"
+# The pool install reconcile (hack/pool_install_reconcile.py): its identity's
+# roles on the project, and the marker its last pass left. Every finding of
+# either is a warning: neither check fails.
+CHECK_POOL_INSTALL_RECONCILE = "pool_install_reconcile"
+CHECK_POOL_INSTALL_MARKER = "pool_install_marker"
 CHECK_IDS = (
     CHECK_CODEBASE_MAPPING,
     CHECK_PROJECT_AND_APIS,
@@ -218,6 +226,8 @@ CHECK_IDS = (
     CHECK_TOKEN_MINTER,
     CHECK_TOKEN_MINTER_KMS,
     CHECK_DRIFT_INGRESS,
+    CHECK_POOL_INSTALL_RECONCILE,
+    CHECK_POOL_INSTALL_MARKER,
 )
 # What a run without --checks does: every check but the KMS half of the
 # minter check, which CHECK_TOKEN_MINTER covers. The one definition, read by
@@ -231,7 +241,14 @@ CHECK_IDS = (
 # fleet stack lists the pool's projects in post_merge_sync_projects: before
 # then nothing reads its secret or syncs its seeds, so a default run must not
 # fail a project that has not had the step yet.
-DEFAULT_CHECKS = tuple(c for c in CHECK_IDS if c not in (CHECK_TOKEN_MINTER_KMS, CHECK_GITLAB_WORKLOAD_MANIFEST, CHECK_POST_MERGE_SYNC))
+# The pool install reconcile's two checks are opt-in (`--checks
+# pool_install_reconcile,pool_install_marker`): the registered projects get
+# the identity's grants after the role check merges, and a project has no
+# marker until the reconcile's first pass, which comes after registration, so
+# a default run would end with either to confirm by hand.
+DEFAULT_CHECKS = tuple(
+    c for c in CHECK_IDS if c not in (CHECK_TOKEN_MINTER_KMS, CHECK_GITLAB_WORKLOAD_MANIFEST, CHECK_POST_MERGE_SYNC, CHECK_POOL_INSTALL_RECONCILE, CHECK_POOL_INSTALL_MARKER)
+)
 # The console name each check reports under, for a result written on its
 # behalf before it ran (a deadline that passed, a blocked toolchain).
 CHECK_DISPLAY_NAMES = {
@@ -251,6 +268,8 @@ CHECK_DISPLAY_NAMES = {
     CHECK_LEDGER_READ_CREDENTIAL: "Ledger Read Credential",
     CHECK_GEMINI_KEY: "Gemini Developer API Key",
     CHECK_DRIFT_INGRESS: "Drift Audit Ingress",
+    CHECK_POOL_INSTALL_RECONCILE: "Pool Install Reconciler Roles",
+    CHECK_POOL_INSTALL_MARKER: "Pool Install Reconcile Marker",
     CHECK_POST_MERGE_SYNC: "Post-merge Sync Deploy Key & Seeds",
     CHECK_TOKEN_MINTER: "Token Minter KMS & GSA",
     CHECK_TOKEN_MINTER_KMS: "Token Minter KMS & GSA",
@@ -290,7 +309,11 @@ GCP_CHECKS = (frozenset(CHECK_IDS) - {CHECK_CODEBASE_MAPPING, CHECK_GITOPS_DEFAU
 # none.
 # The drift ingress is in: securityReviewer carries its list reads and the
 # topic's policy read (GCLOUD_SURFACE_READ_ROLES).
-POOL_STATE_CHECKS = (CHECK_PROJECT_AND_APIS, CHECK_IAM, CHECK_ARTIFACT_REGISTRY, CHECK_GKE_AND_STATE, CHECK_FORGE_PIECES, CHECK_GITOPS_DEFAULT_BRANCH, CHECK_GEMINI_KEY, CHECK_TOKEN_MINTER_KMS, CHECK_DRIFT_INGRESS)
+# The pool install reconciler's role check is in: its read is the project's
+# IAM policy (securityReviewer). The marker check is out: its read is one
+# object in the state bucket, which the scan's identity (bucketViewer) cannot
+# read, so it is a hand-run check for now.
+POOL_STATE_CHECKS = (CHECK_PROJECT_AND_APIS, CHECK_IAM, CHECK_ARTIFACT_REGISTRY, CHECK_GKE_AND_STATE, CHECK_FORGE_PIECES, CHECK_GITOPS_DEFAULT_BRANCH, CHECK_GEMINI_KEY, CHECK_TOKEN_MINTER_KMS, CHECK_DRIFT_INGRESS, CHECK_POOL_INSTALL_RECONCILE)
 # --report's document (docs/ci-health.md, "The pool-state scan").
 REPORT_SCHEMA_VERSION = 1
 REPORT_STATUS_PASS = "pass"
@@ -493,6 +516,10 @@ FINDING_HOST_OTEL_SCOPE = "gke/host-otel-scope"
 # A missing Compute plant sweeper grant fails the hourly sweep, not a leased
 # run: the sweeper holds nothing an eval run uses.
 FINDING_COMPUTE_SWEEPER_MISSING = "iam/compute-sweeper/missing"
+# A runner without the network planter role passes its lease: only a stack case
+# that plants a network, a subnetwork or a Cloud Router fails, at its apply. The
+# id carries the runner's slug (RUNNER_SLUGS).
+FINDING_RUNNER_NETWORK_ROLE_TEMPLATE = "iam/{slug}/missing/network-planter-role"
 # The platform GSA's calendar-mode advice role missing (the constants it is
 # built from are beside PLATFORM_GSA_ROLES in scripts/pool_requirements.py). One id for every project,
 # unlike the other platform-gsa/missing ids, which carry the role name: this
@@ -540,6 +567,8 @@ REPAIR_CALENDAR_MODE_ROLE_ENABLE = (
 # red of that case on a project with only this finding is the case's record
 # and not a reason to reclassify.
 # A missing Compute plant sweeper grant is here too: it fails only the sweep.
+# So is a runner's missing network planter role: no case on the blocking roster
+# plants a network, so a presubmit passes without it.
 # So is a project without the calendar-mode advice role, which serves the
 # presubmit in full: no case on the blocking roster runs `gcloud beta compute
 # advice calendar-mode`, and the one case that does
@@ -552,6 +581,8 @@ LEASE_SILENT_FINDINGS = frozenset({
     FINDING_HOST_OTEL_SCOPE,
     FINDING_COMPUTE_SWEEPER_MISSING,
     FINDING_PLATFORM_CALENDAR_MODE_ROLE,
+    FINDING_RUNNER_NETWORK_ROLE_TEMPLATE.format(slug="prow-runner"),
+    FINDING_RUNNER_NETWORK_ROLE_TEMPLATE.format(slug="nightly-runner"),
 })
 
 # ─── The self-managed forges' once-per-project pieces (docs 5.8) ─────────────
@@ -1183,6 +1214,51 @@ RUNNERS = (
 # The runners by the short name a finding id carries (`iam/prow-runner/missing/<role>`).
 RUNNER_SLUGS = {PROW_RUNNER_MEMBER: "prow-runner", NIGHTLY_RUNNER_MEMBER: "nightly-runner"}
 
+# What a stack case needs to plant its own VPC network, subnetwork and internal
+# address in the leased project (bench/tf/prebuilt/subnet-range-exhaustion), and
+# the Cloud Router the planned Cloud NAT stack adds; that stack brings
+# routers.update. Both runners hold it as one project-level custom role. It is
+# custom because roles/compute.networkAdmin holds almost a thousand
+# permissions. What it creates the plant sweep deletes (COMPUTE_SWEEP_PERMISSIONS,
+# below), by the plant description prefix; a project gets this role only
+# after the sweeper role on that project can delete routers. The runners
+# already hold roles/viewer, so the gets are redundant; they are listed so
+# the role is the whole of what a plant needs read. A project without the grant fails only a case that plants a network, so
+# the check names the commands that add it; the provisioning script must not be
+# re-run on a registered project (docs/ci-pool-projects.md section 8). Kept
+# equal to scripts/provision_ci_pool_project.sh and the repair block in
+# docs/ci-pool-projects.md section 3 by scripts/test_verify_ci_pool_project.py.
+RUNNER_NETWORK_ROLE_ID = "kubeAgentsRunnerNetworkPlanter"
+RUNNER_NETWORK_ROLE_TITLE = "kube-agents runner network planter"
+RUNNER_NETWORK_ROLE_STAGE = "GA"
+RUNNER_NETWORK_ROLE_TEMPLATE = "projects/{project_id}/roles/" + RUNNER_NETWORK_ROLE_ID
+RUNNER_NETWORK_PERMISSIONS = frozenset({
+    # create, delete, get and use: a subnetwork is created in a network and a
+    # router is attached to one, which GCP checks as `use` on the network.
+    "compute.networks.create",
+    "compute.networks.delete",
+    "compute.networks.get",
+    "compute.networks.use",
+    "compute.subnetworks.create",
+    "compute.subnetworks.delete",
+    "compute.subnetworks.get",
+    "compute.subnetworks.use",
+    "compute.routers.create",
+    "compute.routers.delete",
+    "compute.routers.get",
+    "compute.routers.use",
+    # The plant's addresses are INTERNAL: GCP checks createInternal to create
+    # one, and addresses.delete accepts delete or deleteInternal, which is what
+    # an internal address needs (as in COMPUTE_SWEEP_PERMISSIONS). No
+    # addresses.get: roles/viewer carries it.
+    "compute.addresses.createInternal",
+    "compute.addresses.delete",
+    "compute.addresses.deleteInternal",
+    # gcloud and the provider wait on each create and delete operation.
+    "compute.globalOperations.get",
+    "compute.regionOperations.get",
+})
+
 # The one borrower of seeded-fleet-reader that leases no project: the CI health
 # bot's hourly seeded-fleet scan (.github/workflows/ci-health.yml,
 # docs/ci-health.md "The seeded-fleet scan") runs as
@@ -1366,6 +1442,65 @@ FLEET_RECONCILER_BUCKET_LIST_ROLE = "roles/storage.legacyBucketReader"
 FLEET_RECONCILER_BUCKET_ROLE = "roles/storage.objectAdmin"
 FLEET_RECONCILER_STATE_PREFIX = "seeded-fleet/"
 
+# The identity the pool install reconcile runs as
+# (hack/pool_install_reconcile.py; docs/ci-pool-projects.md section 6.4). It
+# plans terraform/examples/full-install targeted at the addresses in
+# pool-reconcile-targets.json and applies what the plan guard lets through, so
+# it holds read roles to refresh the targets and what they depend on, and
+# write roles for the kinds of resource the targets are. A change that adds a
+# target of another kind adds its role here, in the provisioning script's
+# loop and in the runbook's block; scripts/test_verify_ci_pool_project.py
+# holds the three equal. It holds no role on a cluster's Kubernetes API and
+# none on Secret Manager.
+POOL_INSTALL_RECONCILER_MEMBER = "serviceAccount:pool-install-reconciler@kube-agents-prow.iam.gserviceaccount.com"
+POOL_INSTALL_RECONCILER_ROLES = {
+    # clusterViewer: the Autopilot check and the refresh of the host cluster,
+    # which every target depends on through the agent's service account
+    # (container.clusters.get); resourcemanager.projects.get for the stack's
+    # project-number reads.
+    "roles/container.clusterViewer",
+    # securityReviewer: the refresh of the agent's service account and of the
+    # IAM members among the targets and their dependencies (the policy reads
+    # on the project, the service account, the cluster's KMS key, the topics
+    # and the subscriptions).
+    "roles/iam.securityReviewer",
+    # cloudkms.viewer: the refresh of the host cluster's key ring and key.
+    "roles/cloudkms.viewer",
+    # serviceUsageAdmin: the refresh of the project's API list, enabling an
+    # API a target needs, and minting the Logging service agent a sink's
+    # publish grant names.
+    "roles/serviceusage.serviceUsageAdmin",
+    # pubsub.admin: the targets' topics and subscriptions and the IAM members
+    # on them (editor cannot set a policy).
+    "roles/pubsub.admin",
+    # logging.configWriter: the targets' Log Router sinks.
+    "roles/logging.configWriter",
+}
+# On gs://<project>-tf-state: list on the bucket (`tofu init` lists it) and
+# objectAdmin conditioned to the install's prefix, where the state and the
+# marker are. Named for the grant commands; the bucket's policy is not read
+# here, so the reconcile's own first run is what reports either missing.
+POOL_INSTALL_RECONCILER_BUCKET_LIST_ROLE = "roles/storage.legacyBucketReader"
+POOL_INSTALL_RECONCILER_BUCKET_ROLE = "roles/storage.objectAdmin"
+POOL_INSTALL_RECONCILER_STATE_PREFIX = "full-install/"
+FINDING_POOL_INSTALL_RECONCILER_MISSING_TEMPLATE = "iam/pool-install-reconciler/missing/{role}"
+FINDING_POOL_INSTALL_RECONCILER_EXTRA_TEMPLATE = "iam/pool-install-reconciler/extra/{role}"
+# The marker the reconcile writes after a project's apply or unchanged plan,
+# and how long one may be missing or behind before it is a warning: two daily
+# passes after the last commit to a file the hash covers
+# (pool_install_inputs.tree_pathspecs: what its is_tree_input takes under
+# TREE_PATHS; a README beside them does not count, a deletion does).
+POOL_INSTALL_MARKER_OBJECT_TEMPLATE = "gs://{project_id}-tf-state/full-install/applied.json"
+POOL_INSTALL_MARKER_GRACE_SECONDS = 2 * 24 * 60 * 60
+POOL_INSTALL_MARKER_HASH_KEY = "targets_hash"
+# The reconcile counts a marker current only at its own schema version too.
+POOL_INSTALL_MARKER_SCHEMA_KEY = "schema_version"
+POOL_INSTALL_MARKER_SCHEMA_VERSION = 1
+FINDING_POOL_INSTALL_MARKER_MISSING = "pool-install/marker/missing"
+FINDING_POOL_INSTALL_MARKER_BEHIND = "pool-install/marker/behind"
+REPAIR_POOL_INSTALL_MARKER = "the next pass of hack/pool_install_reconcile.py writes it; a project it refuses or fails is named in the job's report (docs/ci-pool-projects.md section 6.4)"
+POOL_INSTALL_ERR_EXCERPT = 200
+
 # The LiteLLM gateway's identity holds exactly this set and nothing else --
 # it is a network-exposed proxy forwarding attacker-influenceable prompt
 # content, so the set is closed in both directions like the platform GSA's
@@ -1453,6 +1588,22 @@ def _compute_sweep_repair(project_id: str) -> str:
     )
     role = COMPUTE_SWEEP_ROLE_TEMPLATE.format(project_id=project_id)
     return f"{create}\n{_project_binding(project_id, COMPUTE_SWEEP_MEMBER, role)}"
+
+
+def _runner_network_repair(project_id: str, member: str) -> str:
+    """The commands that give one runner the network planter role on one project; re-runnable."""
+    permissions = ",".join(sorted(RUNNER_NETWORK_PERMISSIONS))
+    role_id = RUNNER_NETWORK_ROLE_ID
+    stage = RUNNER_NETWORK_ROLE_STAGE
+    ensure = (
+        f"gcloud iam roles undelete {role_id} --project={project_id} >/dev/null 2>&1; "
+        f"gcloud iam roles describe {role_id} --project={project_id} >/dev/null 2>&1 "
+        f"|| gcloud iam roles create {role_id} --project={project_id} "
+        f'--title="{RUNNER_NETWORK_ROLE_TITLE}" --permissions={permissions} --stage={stage}; '
+        f"gcloud iam roles update {role_id} --project={project_id} --stage={stage} --permissions={permissions} >/dev/null"
+    )
+    role = RUNNER_NETWORK_ROLE_TEMPLATE.format(project_id=project_id)
+    return f"{ensure}\n{_project_binding(project_id, member, role)}"
 
 
 def run_cmd(
@@ -2120,7 +2271,7 @@ def check_iam_and_service_accounts(project_id: str, project_number: str) -> Chec
             f"Failed reading the IAM policy for {project_id}: {err.strip()[:160]}",
             f"Could not read the project IAM policy on {project_id}, so both runners' fourteen roles, "
             "the seeded-fleet reconciler's roles, the Compute plant sweeper's role, "
-            "the platform agent GSA's read-only set and any public binding were not checked",
+            "both runners' network planter role, the platform agent GSA's read-only set and any public binding were not checked",
             details,
             warnings,
         ):
@@ -2185,6 +2336,22 @@ def check_iam_and_service_accounts(project_id: str, project_number: str) -> Chec
                             f"{label} is missing {role} on {project_id}",
                             _project_binding(project_id, member, role),
                         ))
+
+            network_role = RUNNER_NETWORK_ROLE_TEMPLATE.format(project_id=project_id)
+            for label, _, member in RUNNERS:
+                # The binding only, as for the sweeper: a role that lacks a
+                # permission shows as a refused call in the case's own run.
+                if network_role not in runner_held[member]:
+                    passed = False
+                    _drift(
+                        details, findings,
+                        FINDING_RUNNER_NETWORK_ROLE_TEMPLATE.format(slug=RUNNER_SLUGS[member]),
+                        f"{label} ({member.split(':', 1)[1]}) lacks {network_role} on {project_id}. "
+                        "A presubmit passes without it; a case whose stack plants a network, a subnetwork "
+                        "or a Cloud Router fails at its apply. Grant it without re-running the provisioning "
+                        "script (docs/ci-pool-projects.md section 3)",
+                        _runner_network_repair(project_id, member),
+                    )
 
             reconciler_missing = FLEET_RECONCILER_ROLES - reconciler_held
             if reconciler_missing:
@@ -3187,7 +3354,7 @@ def _fleet_state_result(
             name,
             True,
             f"All {expected} fixture roles planted and reachable: {converged} in their designed state, "
-            f"{not_ready} planted and not yet ready (an age gate the clock clears)",
+            f"{not_ready} planted and not yet ready (an age gate the clock clears, or a channel roster the provider moves)",
         )
     return CheckResult(
         name, True, f"All {expected} fixture roles planted, reachable and in their designed state", warnings=unasserted
@@ -5260,6 +5427,122 @@ def check_drift_audit_ingress(project_id: str) -> CheckResult:
     return CheckResult(name, passed, message, details, warnings, findings, read=True)
 
 
+def _pool_install_inputs_changed_at() -> Optional[float]:
+    """When a file the marker's hash covers was last committed in this
+    checkout, as an epoch; None when git cannot say. The pathspec matches
+    those files alone, a deleted one included: a commit to another file under
+    the same directories does not restart the clock, and one that only
+    deletes a covered file does."""
+    rc, out, _ = run_cmd(["git", "-C", str(_ROOT), "log", "-1", "--format=%ct", "--", *pool_install_inputs.tree_pathspecs()])
+    try:
+        return float(out.strip()) if rc == 0 else None
+    except ValueError:
+        return None
+
+
+def check_pool_install_reconcile(project_id: str) -> CheckResult:
+    """The pool install reconciler's identity holds exactly
+    POOL_INSTALL_RECONCILER_ROLES on this project.
+
+    Every finding is a warning and the check passes: the identity's grants
+    are made on the registered projects after this check merges, so a gap
+    must not read as a drifted project.
+    """
+    name = CHECK_DISPLAY_NAMES[CHECK_POOL_INSTALL_RECONCILE]
+    details: List[str] = []
+    warnings: List[str] = []
+    findings: List[Finding] = []
+    account = POOL_INSTALL_RECONCILER_MEMBER.split(":", 1)[1]
+
+    def warn(finding_id: str, observed: str, repair: str) -> None:
+        warnings.append(observed)
+        findings.append(Finding(finding_id, observed, repair))
+
+    rc, out, err = run_cmd(["gcloud", "projects", "get-iam-policy", project_id, "--format=json"])
+    policy = None
+    if rc == 0:
+        try:
+            policy = json.loads(out or "null")
+        except ValueError:
+            policy = None
+    if not isinstance(policy, dict):
+        reason = (_unread_reason(err) or (err or "").strip()[:POOL_INSTALL_ERR_EXCERPT]) if rc != 0 else "gcloud printed no policy"
+        warnings.append(Unread(f"Could not read {project_id}'s IAM policy, so the pool install reconciler's roles were not checked: {reason}"))
+        return CheckResult(name, True, "Not checked", details, warnings, findings, read=False)
+    own = [b for b in policy.get("bindings") or [] if isinstance(b, dict) and POOL_INSTALL_RECONCILER_MEMBER in (b.get("members") or [])]
+    # A conditional binding grants nothing outside its condition, so it does
+    # not meet a listed role; as an extra role it counts whatever its condition.
+    held = {b.get("role") for b in own if not b.get("condition")}
+    granted = {b.get("role") for b in own}
+    for role in sorted(POOL_INSTALL_RECONCILER_ROLES - held):
+        warn(
+            FINDING_POOL_INSTALL_RECONCILER_MISSING_TEMPLATE.format(role=role),
+            f"The pool install reconciler ({account}) is missing {role} on {project_id}; its plan or apply fails here",
+            _project_binding(project_id, POOL_INSTALL_RECONCILER_MEMBER, role),
+        )
+    for role in sorted(granted - POOL_INSTALL_RECONCILER_ROLES):
+        warn(
+            FINDING_POOL_INSTALL_RECONCILER_EXTRA_TEMPLATE.format(role=role),
+            f"The pool install reconciler ({account}) holds {role} on {project_id}, outside its listed roles",
+            _project_binding(project_id, POOL_INSTALL_RECONCILER_MEMBER, role, remove=True),
+        )
+    if findings:
+        return CheckResult(name, True, f"{len(findings)} warning(s); none blocks a lease (docs/ci-pool-projects.md section 6.4)", details, warnings, findings, read=True)
+    details.append(f"✓ {account} holds its {len(POOL_INSTALL_RECONCILER_ROLES)} listed roles and no other")
+    return CheckResult(name, True, "Reconciler roles as listed", details, warnings, findings, read=True)
+
+
+def check_pool_install_marker(project_id: str, now: Optional[float] = None) -> CheckResult:
+    """The marker the pool install reconcile's last pass wrote is at this
+    checkout's targets hash.
+
+    A finding is a warning and the check passes: a marker is behind between a
+    merge and the pass that applies it. One missing or behind is reported
+    only once the hashed files have been unchanged for
+    POOL_INSTALL_MARKER_GRACE_SECONDS.
+    """
+    name = CHECK_DISPLAY_NAMES[CHECK_POOL_INSTALL_MARKER]
+    details: List[str] = []
+    warnings: List[str] = []
+    findings: List[Finding] = []
+    marker_object = POOL_INSTALL_MARKER_OBJECT_TEMPLATE.format(project_id=project_id)
+    rc, out, err = run_cmd(["gcloud", "storage", "cat", marker_object])
+    state = None
+    if rc != 0:
+        reason = _unread_reason(err)
+        if reason is not None:
+            warnings.append(Unread(f"Could not read {marker_object}, so the pool install reconcile's marker was not checked: {reason}"))
+            return CheckResult(name, True, "Not checked", details, warnings, findings, read=False)
+        state = (FINDING_POOL_INSTALL_MARKER_MISSING, f"{project_id} has no pool install reconcile marker ({marker_object})")
+    else:
+        try:
+            marker = json.loads(out or "null")
+        except ValueError:
+            marker = None
+        recorded = marker.get(POOL_INSTALL_MARKER_HASH_KEY) if isinstance(marker, dict) else None
+        try:
+            # The targets file, the allow file, the inputs and the stack's tracked files.
+            expected = pool_install_inputs.targets_hash(project_id)
+        except OSError as exc:
+            warnings.append(Unread(f"Could not compute this checkout's targets hash, so the pool install reconcile's marker was not checked: {exc}"))
+            return CheckResult(name, True, "Not checked", details, warnings, findings, read=False)
+        if recorded == expected and marker.get(POOL_INSTALL_MARKER_SCHEMA_KEY) == POOL_INSTALL_MARKER_SCHEMA_VERSION:
+            details.append("✓ the marker is at this checkout's targets hash")
+        else:
+            state = (FINDING_POOL_INSTALL_MARKER_BEHIND, f"{project_id}'s pool install reconcile marker is not at this checkout's targets hash")
+    if state is not None:
+        changed = _pool_install_inputs_changed_at()
+        current = time.time() if now is None else now
+        if changed is None or current - changed > POOL_INSTALL_MARKER_GRACE_SECONDS:
+            observed = f"{state[1]}, more than two daily passes after the targets last changed"
+            warnings.append(observed)
+            findings.append(Finding(state[0], observed, REPAIR_POOL_INSTALL_MARKER))
+            return CheckResult(name, True, "1 warning; it blocks no lease (docs/ci-pool-projects.md section 6.4)", details, warnings, findings, read=True)
+        details.append(f"{state[1]}; the targets changed less than two daily passes ago")
+        return CheckResult(name, True, "Marker not yet current; the targets changed less than two daily passes ago", details, warnings, findings, read=True)
+    return CheckResult(name, True, "Marker current", details, warnings, findings, read=True)
+
+
 def check_post_merge_sync(project_id: str) -> CheckResult:
     """The post-merge sync's repository side: an enabled latest version of the
     deploy key's secret, the fleet reconciler's accessor grant on it, and the
@@ -5967,6 +6250,8 @@ def run_checks(
     run(CHECK_GEMINI_KEY, lambda: check_gemini_api_key(project_id))
     run(CHECK_POST_MERGE_SYNC, lambda: check_post_merge_sync(project_id))
     run(CHECK_DRIFT_INGRESS, lambda: check_drift_audit_ingress(project_id))
+    run(CHECK_POOL_INSTALL_RECONCILE, lambda: check_pool_install_reconcile(project_id))
+    run(CHECK_POOL_INSTALL_MARKER, lambda: check_pool_install_marker(project_id))
     if CHECK_TOKEN_MINTER in wanted:
         run(CHECK_TOKEN_MINTER, lambda: check_token_minter(project_id, app_id, location, key_version=key_version))
     elif CHECK_TOKEN_MINTER_KMS in wanted:

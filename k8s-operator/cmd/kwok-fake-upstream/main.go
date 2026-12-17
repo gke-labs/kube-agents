@@ -15,10 +15,11 @@
 // Command kwok-fake-upstream serves one fake cluster
 // (pkg/fakeapiserver) on a loopback address until it is
 // signalled: core Nodes, Pods and Events at the counts of a scale-lane
-// profile. It is the upstream the scale lane's saturation sweep
-// (tests/scale/kwok) puts behind k8s-api-proxy when the sweep is to load the
-// proxy and not an API server: plain HTTP, no authentication and no
-// authorization. The cluster never changes, so a list page is
+// profile, the Pods padded as the profile's pod_payload_bytes asks. It is
+// the upstream the scale lane's saturation sweep (tests/scale/kwok) puts
+// behind k8s-api-proxy when the sweep is to load the proxy and not an API
+// server: plain HTTP, no authentication and no authorization. The cluster
+// never changes, so a list page is
 // generated and encoded the first time it is asked for and its bytes are
 // replayed after that (pagecache.go), compressed for a request that accepts
 // gzip as an API server compresses them. It prints one line once its
@@ -57,6 +58,9 @@ const (
 	flagPageCacheBytes = "page-cache-bytes"
 	// flagPrefix is how a message names a flag.
 	flagPrefix = "--"
+	// podPayloadKey is the one profile key that is not a count, and has no
+	// flag: bytes of padding on every Pod, as kwok-seed adds them.
+	podPayloadKey = "pod_payload_bytes"
 
 	// defaultSeed is kwok-seed's, so with one profile the fake serves the
 	// generator's objects the seeder starts from, before the seeder moves
@@ -65,9 +69,17 @@ const (
 	defaultSeed = 0
 	// unsetCount is a count flag left alone: the profile's count stands.
 	unsetCount = -1
-	// defaultPageCacheBytes holds the sweep's working set many times over:
-	// its callers read the first page of each of the three resources and
-	// no other, each kept as JSON and as gzip, a few MiB together.
+	// defaultPageCacheBytes holds the sweep's working set: its callers read
+	// the first page of each of the three resources and no other, and the
+	// script's calibration reads ask for the same three under the same
+	// keys, each kept as JSON and as gzip. That is a few MiB together on
+	// the smoke profile and about 47 MiB with the padded Pods of
+	// smoke-heavy (27.0 MiB of JSON for the Pods page as one run read it,
+	// and its gzip). At the largest payload a profile may set the Pods
+	// page comes to about 129 MiB of JSON and, where gzip keeps three
+	// quarters of it, about 97 MiB more: computed, and inside this
+	// allowance. The cache is not all the process holds: generating and
+	// encoding a page takes memory of its own while it lasts.
 	defaultPageCacheBytes = 256 << 20
 
 	// servingLineFormat is the one line on stdout, written once the listener
@@ -107,9 +119,10 @@ type config struct {
 
 // profile is a scale-lane profile file (tests/scale/kwok/profiles/*.json) as
 // kwok-seed reads it: the same keys, so an unknown one fails here as it does
-// there. The fake serves three of the five counts; Namespaces and Services
-// are read and not served. tests/test_scale_lane_wiring.py holds the keys to
-// kwok-seed's.
+// there. The fake serves three of the five counts, and pads its Pods with
+// PodPayloadBytes as the seeder pads the ones it creates; Namespaces and
+// Services are read and not served. tests/test_scale_lane_wiring.py holds
+// the keys to kwok-seed's.
 type profile struct {
 	Nodes           int `json:"nodes"`
 	Pods            int `json:"pods"`
@@ -163,7 +176,7 @@ func parseFlags(args []string, output io.Writer) (config, error) {
 	fs := flag.NewFlagSet(programName, flag.ContinueOnError)
 	fs.SetOutput(output)
 	fs.StringVar(&cfg.listenAddr, flagListenAddr, "", "loopback address and port to serve on, e.g. 127.0.0.1:18445; port 0 picks a free one, which the serving line names (required)")
-	fs.StringVar(&cfg.profilePath, flagProfile, "", "scale-lane profile JSON whose nodes, pods and events counts the fake serves, as kwok-seed reads it")
+	fs.StringVar(&cfg.profilePath, flagProfile, "", "scale-lane profile JSON whose nodes, pods and events counts the fake serves, as kwok-seed reads it, its Pods padded by the profile's pod_payload_bytes")
 	fs.IntVar(&cfg.nodes, flagNodes, unsetCount, "nodes count; overrides the profile's")
 	fs.IntVar(&cfg.pods, flagPods, unsetCount, "pods count; overrides the profile's")
 	fs.IntVar(&cfg.events, flagEvents, unsetCount, "events count; overrides the profile's")
@@ -225,8 +238,7 @@ func (c config) counts() []count {
 }
 
 // loadProfile reads a profile file. An unknown key is an error, as it is for
-// kwok-seed, and so is a Pod payload: only the seeder pads Pods, so the fake
-// would serve lighter pages than the profile's name promises.
+// kwok-seed.
 func loadProfile(path string) (profile, error) {
 	raw, err := os.ReadFile(path) // #nosec G304 -- the profile the command line names; reading it is the point
 	if err != nil {
@@ -238,18 +250,17 @@ func loadProfile(path string) (profile, error) {
 	if err := dec.Decode(&p); err != nil {
 		return profile{}, fmt.Errorf("profile %s: %w", path, err)
 	}
-	if p.PodPayloadBytes != 0 {
-		return profile{}, fmt.Errorf("profile %s sets pod_payload_bytes (%d), which only kwok-seed applies: the fake serves the generator's own Pods and cannot serve this profile's pages", path, p.PodPayloadBytes)
-	}
 	return p, nil
 }
 
 // sizes is what the fake serves: the profile's nodes, pods and events, the
 // three counts kwok-seed hands the generator, each replaced by its flag when
-// that was set. The rules are kwok-seed's for the same counts: each greater
-// than zero, since Pods run on a Node and Events concern a Pod by index
-// modulo the counts, and at least as many Pods as Nodes, so a profile the
-// seeder refuses is refused here.
+// that was set, and the profile's Pod payload, which the generator pads
+// every Pod with as kwok-seed pads the ones it creates. The rules are
+// kwok-seed's for the same values: each count greater than zero, since Pods
+// run on a Node and Events concern a Pod by index modulo the counts, at
+// least as many Pods as Nodes, and a payload from zero to the seeder's
+// limit, so a profile the seeder refuses is refused here.
 func (c config) sizes() (fakeapiserver.Sizes, error) {
 	var p profile
 	if c.profilePath != "" {
@@ -262,6 +273,7 @@ func (c config) sizes() (fakeapiserver.Sizes, error) {
 		return fakeapiserver.Sizes{}, fmt.Errorf("either %[1]s%[2]s or all of %[1]s%[3]s, %[1]s%[4]s and %[1]s%[5]s are required", flagPrefix, flagProfile, flagNodes, flagPods, flagEvents)
 	}
 	sizes := fakeapiserver.Sizes{Nodes: p.Nodes, Pods: p.Pods, Events: p.Events}
+	sizes.PodPayloadBytes = p.PodPayloadBytes
 	if c.nodes != unsetCount {
 		sizes.Nodes = c.nodes
 	}
@@ -278,6 +290,9 @@ func (c config) sizes() (fakeapiserver.Sizes, error) {
 	}
 	if sizes.Pods < sizes.Nodes {
 		return fakeapiserver.Sizes{}, fmt.Errorf("%s (%d) must be at least %s (%d), as kwok-seed requires", flagPods, sizes.Pods, flagNodes, sizes.Nodes)
+	}
+	if sizes.PodPayloadBytes < 0 || sizes.PodPayloadBytes > fakeapiserver.MaxPodPayloadBytes {
+		return fakeapiserver.Sizes{}, fmt.Errorf("%s must be between 0 and %d, got %d, as kwok-seed requires", podPayloadKey, fakeapiserver.MaxPodPayloadBytes, sizes.PodPayloadBytes)
 	}
 	return sizes, nil
 }

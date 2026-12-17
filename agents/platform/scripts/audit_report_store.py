@@ -303,6 +303,13 @@ JWKS_ACCEPT = "application/jwk-set+json, application/json"
 DEFAULT_SA_DIR = "/var/run/secrets/kubernetes.io/serviceaccount"
 # The port. start-services.sh runs this module as a script, which binds it.
 LISTEN_PORT = 8700
+# Every IPv4 interface, not loopback: the caller is the credential broker, in
+# a pod of its own, through the Service <agent>-report-store. The gateway
+# NetworkPolicy admits the broker's pods alone to the port, and every request
+# passes the token check above, which holds where that policy is off or
+# not enforced.
+LISTEN_HOST = "0.0.0.0"  # nosec B104 -- the broker dials from another pod; the token check and the gateway NetworkPolicy bound it
+LISTEN_BACKLOG = 128
 DISCOVERY_PATH = "/.well-known/openid-configuration"
 JWKS_PATH = "/openid/v1/jwks"
 JWKS_TTL_SECONDS = 300.0
@@ -1613,7 +1620,7 @@ def bind_listener(port: int = LISTEN_PORT) -> socket.socket:
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     try:
-        sock.bind(("0.0.0.0", port))
+        sock.bind((LISTEN_HOST, port))
     except OSError as exc:
         sock.close()
         if exc.errno == errno.EADDRINUSE:
@@ -1624,7 +1631,7 @@ def bind_listener(port: int = LISTEN_PORT) -> socket.socket:
             )
             raise SystemExit(1) from None
         raise
-    sock.listen(128)
+    sock.listen(LISTEN_BACKLOG)
     return sock
 
 

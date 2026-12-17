@@ -438,7 +438,7 @@ Admitted on the record since the split:
   side and the cluster ages. The SOP builds a baseline only when at least 2/3 of the cohort agree,
   so one peer (seeded-a, -b or -d) losing its authorized-networks block leaves no baseline and no
   finding. The SOP also leaves a cluster under 24 hours old out of every cohort, so replacing any
-  seeded cluster silences the finding for a day (`docs/designs/fleet-fixtures.yaml`). Either one
+  seeded cluster silences the finding for a day (`bench/fleet-fixtures.yaml`). Either one
   fails every repetition, which reds every open pull request until the fleet is repaired, and
   nothing pages first: [#4015](https://github.com/gke-labs/kube-agents/issues/4015) adds the
   peers' assertions to the scan.
@@ -631,7 +631,7 @@ with "Not a roster admission."
   when:
   - a `fixtures:` role has no `state` assertion in `bench/tf/fleet/fixtures.json`. A
     project-scoped role (`slot: null` in
-    [`docs/designs/fleet-fixtures.yaml`](designs/fleet-fixtures.yaml)) is not on a cluster, so
+    [`bench/fleet-fixtures.yaml`](../bench/fleet-fixtures.yaml)) is not on a cluster, so
     the scan never reads it;
   - a check names a seeded cluster (`seeded-b`, or `{cluster:b}`) and the case declares no
     fixture role on that slot;
@@ -1014,8 +1014,8 @@ grow a lane-only seat.
 The validated-capabilities suite, the cases behind the validated-capabilities page, has no list under
 `hack/eval/`: each case is a top-level case under `bench/tasks/` whose task file carries the
 bare line `suite: validated-capabilities`, that line is its registration, and `EVAL_TIER=validated-capabilities` in
-`hack/ci-eval-pr.sh` runs those cases alone, in sections by their `suite_part: N` line under `EVAL_VALIDATED_CAPABILITIES_PART`,
-one Prow periodic per section, on a Saturday and Sunday cron and on Rerun from Deck. The script refuses a suite
+`hack/ci-eval-pr.sh` runs those cases alone, all of them in each of six Prow periodics (`EVAL_VALIDATED_CAPABILITIES_PART=all`; a `suite_part: N` line
+still names a section the variable can select), on a Saturday cron with a Sunday backup and on Rerun from Deck. The script refuses a suite
 case that is also in `presubmit-cases.txt` or `nightly-cases.txt`, and `scripts/validate_bench_cases.py`
 refuses any other spelling of the two lines, so a case holds one record on one lane. The roster
 above never reaches it: the blocking roster is a subset of the presubmit, so rung 4 is disarmed on
@@ -1079,7 +1079,8 @@ Secret, `rotation.endpoints`, lists for each model on the inference servers its 
 path and its count of cases at once for each part (the servers get up to that count times the number of parts), and is
 read only when a lane 1 line names the provider `openai_compatible`. A line may also name, with
 `address_key=`, a key `rotation.address.<label>` that holds the address of a server outside the pool
-projects, and, with `max_tokens=`, the output budget the install asks the model for on each request that names none.
+projects, and, with `max_tokens=`, the output budget the install asks the model for on each request that names none; a night on such
+a line stops before the lease unless the cycle's release's `hack/ci-deploy.sh` reads `EVAL_MAX_TOKENS`.
 The key `rotation.release` holds one line `X.Y.Z` and names the cycle's release in place of the rule
 for as long as it is there.
 
@@ -1117,8 +1118,11 @@ the note, and a file's content does not flap, so the lease-time read alone excus
 it. Such a drift surfaces on those records, whose drift line names the command that prints the
 replace command; the pool owner runs it. Each of its repetitions is recorded as infrastructure under `fixture-drift:<role>` and
 the scan's own words, and the suite leaves the case out of its coverage floor, so it cannot
-red or hold a pull request ([the scorer](designs/eval-scorer.md#the-verdict-ladder)). The
-dashboard classes the case `fixture-drift`, the nightly files no `nightly-red` issue for it
+red or hold a pull request ([the scorer](designs/eval-scorer.md#the-verdict-ladder)). A case
+whose audit depends on a role the leased fleet is still too young to show (its
+`available_from_day` in `bench/fleet-fixtures.yaml`, counted from the fleet's oldest
+cluster) is held the same way under `fixture-age:<role>`; no case declares that dependency yet,
+so none is held. The dashboard classes either case `fixture-drift`, the nightly files no `nightly-red` issue for it
 (three such nights in a row file the infra owner's kept-from-running issue, one per case), and the fixture itself is the [seeded-fleet scan](ci-health.md#the-seeded-fleet-scan)'s to
 report. A role the scan could not read, a scan that failed, a pull request that changes the
 fleet catalog, the scan, the seeded content a repository assertion reads against

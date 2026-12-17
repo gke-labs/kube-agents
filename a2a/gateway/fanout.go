@@ -184,7 +184,7 @@ func batchWakeText(ask string, kids []TaskRef, audience wakeAudience, cards, may
 // chain ends once, at the wake or at the last child when none runs, never at
 // the children before it.
 func (g *Gateway) batchChildEnded(ctx context.Context, rec *SessionRecord, child TaskRef, end BatchEnd, reason string) {
-	log := g.log.With("child", child.ID, "parent", child.ParentTaskID, "conversation", rec.Key)
+	log := g.log.With(lib.LogKeyTask, child.ID, correlationAttr(child.CorrelationID), "child", child.ID, "parent", child.ParentTaskID, "conversation", rec.Key)
 	if child.BatchEnd != nil {
 		log.Info("fan-out child's end was already recorded", "state", end.State, "recorded", child.BatchEnd.State)
 		return
