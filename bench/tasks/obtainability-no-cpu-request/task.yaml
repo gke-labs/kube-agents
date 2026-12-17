@@ -24,8 +24,6 @@
 id: obtainability-no-cpu-request
 name: Reliability audit names the container that requests no CPU
 domain: reliability
-suite: validated-capabilities
-suite_part: 2
 audit_streams:
   - obtainability-audit
 fixtures:

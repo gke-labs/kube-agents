@@ -845,6 +845,12 @@ FIXTURE_NOT_READY = {
         "#7723: needs a managed repository on each eval install that is over the "
         "install's bundle ceiling, so that `prepare` gets BUNDLE_TOO_LARGE"
     ),
+    # Reads seeded-requests/report-renderer on seeded-a, which this case's
+    # fixture plants. Pool projects get it from the fleet postsubmit after merge.
+    "obtainability-no-cpu-request": (
+        "#6003: needs the seeded-requests plant applied on each pool project; un-parked "
+        "once a reconcile report and a scan read no-cpu-request-workload healthy"
+    ),
 }
 
 # Cases graded by the judge alone. The OutcomeValidity >= 0.7 fallback in
