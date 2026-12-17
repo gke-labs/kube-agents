@@ -318,7 +318,7 @@ On an `install.sh` install, put the block in the `TF_VAR_extra_helm_values` line
 
 The setting does not reach a job that you or the agent added to the roster. Pause or remove that job with `hermes cron`.
 
-`platformAgent.schedules` also takes `destinations`, which sends a built-in AgentSchedule's reports to [another channel](/kube-agents/operator/platformagent-crd/#a-schedules-reports-in-another-channel). A roster job takes no destination: its reports go to the home channel, and an entry under a job's `id` is reported on the `BuiltinSchedules` condition as `DestinationNotHonoured`.
+`platformAgent.schedules` also takes `destinations`, which sends a built-in AgentSchedule's reports to [another channel](/kube-agents/operator/platformagent-crd/#a-schedules-reports-in-another-channel). A roster job takes no destination: its reports go to the home channel, and an entry under a job's `id` is reported on the `BuiltinSchedules` condition as `DestinationNotHonoured`. It also takes `unattendedWrites`, the [opt-in list](/kube-agents/operator/platformagent-crd/#unattended-writes-of-a-schedule) for a built-in AgentSchedule's write families; a roster job takes no entry of it either.
 
 The operator restarts the agent pod when the setting changes for a roster job, and the jobs change state at that start. A suspended job keeps its run history. When you turn jobs back on, the [catch-up spacing](#catch-ups-after-a-pause) applies, so the audits do not all start at once.
 
