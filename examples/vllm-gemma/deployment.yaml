@@ -7,9 +7,9 @@ spec:
   replicas: 1
   # Recreate, not a surge: the pod takes every GPU on its node, so a second pod
   # beside it never schedules and a surge rollout waits forever. The cost is an
-  # outage of about 8 minutes per rollout while the new pod downloads and loads
-  # the model. For a rollout without an outage, give the pool a second GPU node
-  # and use RollingUpdate with maxUnavailable: 0 and maxSurge: 1.
+  # outage while the new pod downloads, quantizes, and loads the model. For a
+  # rollout without an outage, give the pool a second GPU node and use
+  # RollingUpdate with maxUnavailable: 0 and maxSurge: 1.
   strategy:
     type: Recreate
   selector:
@@ -35,12 +35,12 @@ spec:
             requests:
               cpu: "16"
               memory: "64Gi"
-              ephemeral-storage: "60Gi"
+              ephemeral-storage: "75Gi"
               nvidia.com/gpu: "2"
             limits:
               cpu: "16"
               memory: "64Gi"
-              ephemeral-storage: "60Gi"
+              ephemeral-storage: "75Gi"
               nvidia.com/gpu: "2"
           args:
             - $(MODEL_ID)
@@ -51,6 +51,7 @@ spec:
             # The agent's requests average about 26k tokens and a scheduled audit's
             # can reach about 83k, so the window has to be well above 32k.
             - --max-model-len=131072
+            - --quantization=fp8
             - --gpu-memory-utilization=0.90
             - --max-num-seqs=8
             - --enable-chunked-prefill
@@ -69,20 +70,19 @@ spec:
               type: RuntimeDefault
           env:
             - name: MODEL_ID
-              value: RedHatAI/gemma-4-26B-A4B-it-FP8-dynamic
+              value: google/gemma-4-26B-A4B-it
             - name: HF_HOME
               value: /models
             - name: OTEL_SERVICE_NAME
               value: vllm-gemma
 
           # /health is vLLM's own endpoint and answers only once the model is
-          # resident on the GPU. That is the whole point here: pulling and
-          # loading Gemma takes minutes, and without a readinessProbe the
-          # Service publishes this pod immediately and every request in the
-          # meantime fails. The startupProbe carries that load — 30s, then 90
-          # failures at 10s, a budget of about 15.5 minutes — so readiness can stay
-          # tight afterwards. Measured on 2x L4: about 8 minutes from container start
-          # to ready, of which the weight download is 2 to 2.5.
+          # resident on the GPU. That is the whole point here: pulling,
+          # quantizing, and loading Gemma takes minutes, and without a
+          # readinessProbe the Service publishes this pod immediately and every
+          # request in the meantime fails. The startupProbe carries that load —
+          # 30s, then 120 failures at 10s, a budget of 20.5 minutes — so
+          # readiness can stay tight afterwards.
           startupProbe:
             httpGet:
               path: /health
@@ -90,7 +90,7 @@ spec:
             initialDelaySeconds: 30
             periodSeconds: 10
             timeoutSeconds: 5
-            failureThreshold: 90
+            failureThreshold: 120
           readinessProbe:
             httpGet:
               path: /health
@@ -109,7 +109,7 @@ spec:
             medium: Memory
         - name: model-cache
           emptyDir:
-            sizeLimit: 50Gi
+            sizeLimit: 64Gi
       nodeSelector:
         cloud.google.com/gke-accelerator: nvidia-l4
         cloud.google.com/gke-gpu-driver-version: latest
