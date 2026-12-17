@@ -133,6 +133,16 @@ after each task. The memory design keeps each pod that runs model-chosen command
 memory service. So the proposal gives the worker pod no route and no grant: the gateway asks, and
 the task gets text. That path is on `main` for one profile and for the project records.
 
+A comment on #6671 of 2026-12-03 describes the same shape for the per-user memory of the front
+door, as "a shape a profile worker could reuse for memory"
+([the comment](https://github.com/gke-labs/kube-agents/issues/6671#issuecomment-7393291506)). There
+the gateway recalls before the turn and sends the hits as a data part; the worker harness registers
+an in-process memory backend over those items, so the model has memory tools; a write is recorded
+in the result of the turn, and the gateway applies it after a scope check. It has "no new egress
+from the worker", and a search in the turn covers only the items that were delivered. Row 6 takes
+the first half of that shape and differs in three points: the records are a text part inside an
+untrusted-data block, the worker registers no memory tool, and there is no write.
+
 What build item 3 adds to the product, for the answer to row 6. The build has a boundary change
 for each bank that it recalls, and the security approver decides which reads the gateway gets.
 
