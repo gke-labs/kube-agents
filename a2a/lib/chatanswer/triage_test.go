@@ -185,6 +185,8 @@ func TestFromTriageReadsEachClassOfReport(t *testing.T) {
 			[]chatmsg.Choice{triageChoiceA, triageChoiceBFirst}, triageFoldTitleOptions},
 		{"the letter on the next line", triageReport(triageOptionA + triageOptionB + "- ✅ **Recommended:**\n**Option B**\n"), true,
 			[]chatmsg.Choice{triageChoiceA, triageChoiceBFirst}, triageFoldTitleOptions},
+		{"emphasis marks between the word and its colon", triageReport(triageOptionA + triageOptionB + "- **Recommended**: Option B\n"), true,
+			[]chatmsg.Choice{triageChoiceA, triageChoiceBFirst}, triageFoldTitleOptions},
 		{"\"Not Recommended\" recommends nothing", triageReport(triageOptionA + triageOptionB + "Not Recommended: Option B\n"), true,
 			[]chatmsg.Choice{triageChoiceA, triageChoiceB}, triageFoldTitleOptions},
 		{"a letter inside a longer word recommends nothing", triageReport(triageOptionA + triageOptionB + "Recommended: Option Bx\n"), true,
@@ -394,9 +396,8 @@ func sharedPlainTriageReport(t *testing.T) string {
 
 // A marker behind four or more spaces, or behind a tab or another blank that
 // is no space, is a fence line for blockKitFence and none for fenceLine. A
-// report with such a line from the option part on gives no card. The reports
-// are those of the Python test
-// test_an_indented_fence_line_in_the_option_part_keeps_the_threaded_reply.
+// report with such a line from the option part on gives no card. Each report
+// is the plain report of the shared case with one such block.
 func TestFromTriageGivesNoCardForAnIndentedFenceLineInTheOptionPart(t *testing.T) {
 	t.Parallel()
 	plain := sharedPlainTriageReport(t)
@@ -423,8 +424,8 @@ func TestFromTriageGivesNoCardForAnIndentedFenceLineInTheOptionPart(t *testing.T
 }
 
 // The choices are read from the "What to do" heading on. A marker behind at
-// most three spaces is a fence by both rules. The reports are those of the
-// Python test test_the_choices_are_read_from_the_option_part_on.
+// most three spaces is a fence by both rules. The report with a block behind
+// four spaces is that of the shared case incident-indented-block.
 func TestFromTriageReadsTheChoicesFromTheOptionPartOn(t *testing.T) {
 	t.Parallel()
 	plain := sharedPlainTriageReport(t)
@@ -455,8 +456,7 @@ func TestFromTriageReadsTheChoicesFromTheOptionPartOn(t *testing.T) {
 }
 
 // The prose of a section is its body without the fenced lines, each line as
-// the pass over the whole report read it (the Python test
-// test_the_prose_of_a_part_is_its_body_without_the_fenced_lines).
+// the pass over the whole report read it.
 func TestTriageSectionsGiveTheProseOfEachPart(t *testing.T) {
 	t.Parallel()
 	report := "## One\n\n  first\n```\ninside\n    ```\n```\nlast  \n\n## Two\n\n## Three\n    ```\nkept\n"
@@ -510,6 +510,25 @@ func TestFromTriageClipsALongTitle(t *testing.T) {
 		if choice.Reply != "apply Option "+string(rune('A'+i)) {
 			t.Errorf("choice %d: the reply is %q, want the option's letter alone", i, choice.Reply)
 		}
+	}
+}
+
+// A button's text holds no Unicode format character, and the text fallback
+// names each option by its button's text.
+func TestFromTriageNamesAnOptionByItsButtonText(t *testing.T) {
+	t.Parallel()
+	report := triageReport("- **Option A (Roll \u200b back\u202e):** Revert the Deployment.\n" + triageOptionB)
+	got, text, ok := FromTriage(report)
+	if !ok || len(got.Choices) != 2 {
+		t.Fatalf("card %v with %d choices, want 2", ok, len(got.Choices))
+	}
+	if got.Choices[0] != triageChoiceA {
+		t.Errorf("the first choice has the text %+q and the reply %+q, want %+v", got.Choices[0].Text, got.Choices[0].Reply, triageChoiceA)
+	}
+	head, _, _ := strings.Cut(text, "\n\n")
+	if want := triageHeadlineOfTests + "\n" + triageChoiceA.Text + triageOfferJoin + triageChoiceA.Reply + "\n" +
+		triageChoiceB.Text + triageOfferJoin + triageChoiceB.Reply; head != want {
+		t.Errorf("the head of the text fallback is %+q, want %+q", head, want)
 	}
 }
 

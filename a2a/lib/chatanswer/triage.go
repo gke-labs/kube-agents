@@ -723,11 +723,17 @@ func beforeDivider(report string) string {
 // single spaces (_line).
 func pyLine(text string) string { return strings.Join(strings.FieldsFunc(text, isPySpace), " ") }
 
-// triageLabel is a choice's label as the card and the fallback show it: the
-// option's title on one line, without the recommended suffix, clipped
-// (_triage_label).
+// triageLabel is a choice's label: the option's title on one line, without
+// the recommended suffix, clipped (_triage_label).
 func triageLabel(label string) string {
 	return clipRunes(pyLine(strings.TrimSuffix(label, triageRecommendedSuffix)), buttonTextMax)
+}
+
+// triageButtonText is a choice's label as its button shows it: triageLabel
+// without the Unicode format characters, on one line, clipped. The text
+// fallback names the option by the same text.
+func triageButtonText(label string) string {
+	return clipRunes(pyLine(chatmsg.ButtonText(triageLabel(label))), buttonTextMax)
 }
 
 // triageHeadline is the headline as the card and the fallback show it
@@ -749,7 +755,7 @@ func triageMessage(t triage, shown string) (chatmsg.Message, bool) {
 		if !chattext.IsOptionReply(c.reply) {
 			return chatmsg.Message{}, false
 		}
-		text := clipRunes(pyLine(chatmsg.ButtonText(triageLabel(c.label))), buttonTextMax)
+		text := triageButtonText(c.label)
 		if text == "" {
 			return chatmsg.Message{}, false
 		}
@@ -772,12 +778,13 @@ func triageMessage(t triage, shown string) (chatmsg.Message, bool) {
 	return msg, true
 }
 
-// triageText is the card's text fallback: the headline, each option with the
-// reply that asks for it, then the report (triage_text).
+// triageText is the card's text fallback: the headline, each option by its
+// button's text with the reply that asks for it, then the report
+// (triage_text).
 func triageText(t triage, report string) string {
 	head := []string{triageHeadline(t.headline)}
 	for _, c := range t.choices {
-		head = append(head, triageLabel(c.label)+triageOfferJoin+c.reply)
+		head = append(head, triageButtonText(c.label)+triageOfferJoin+c.reply)
 	}
 	return strings.Join(head, "\n") + "\n\n" + report
 }
