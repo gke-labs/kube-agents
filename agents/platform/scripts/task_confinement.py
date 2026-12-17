@@ -310,6 +310,7 @@ GCLOUD_CONFINED_COMMANDS: dict[tuple[str, ...], str] = {
         ("disks", "describe"), ("disks", "list"), ("firewall-rules", "describe"), ("firewall-rules", "list"),
         ("forwarding-rules", "describe"), ("forwarding-rules", "list"),
         ("instance-groups", "managed", "describe"), ("instance-groups", "managed", "list"),
+        ("instance-templates", "list"),
         ("instances", "describe"), ("instances", "get-serial-port-output"), ("instances", "list"),
         ("machine-types", "list"), ("networks", "describe"), ("networks", "list"),
         ("networks", "subnets", "describe"), ("networks", "subnets", "list"), ("networks", "subnets", "list-usable"),

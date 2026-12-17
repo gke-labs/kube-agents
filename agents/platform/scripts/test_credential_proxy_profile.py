@@ -485,6 +485,16 @@ class ConfinedCommandTableTest(unittest.TestCase):
             with self.assertRaisesRegex(ConfinementRefusal, "GCLOUD_CONFINED_COMMANDS"):
                 confine(["gcloud", *added], None, TARGET)
 
+    def test_an_instance_template_list_is_confined_to_the_tasks_project(self):
+        # The networking audit's template read (#10242), on a cluster target
+        # and on a project target alike.
+        for target in (TARGET, PROJECT):
+            with self.subTest(target=target):
+                confined = confine(["gcloud", "compute", "instance-templates", "list"], None, target)
+                self.assertIn("--project=proj-a", confined.argv)
+                with self.assertRaises(ConfinementRefusal):
+                    confine(["gcloud", "compute", "instance-templates", "list", "--project=other-proj"], None, target)
+
     def test_shared_vpc_names_only_the_target_host_project(self):
         with self.assertRaisesRegex(ConfinementRefusal, "another project"):
             confine(["gcloud", "compute", "shared-vpc", "list-associated-resources", "other-proj"], None, TARGET)
