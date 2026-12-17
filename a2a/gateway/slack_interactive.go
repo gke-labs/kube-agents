@@ -610,6 +610,12 @@ func (s *SlackAdapter) interactive(raw json.RawMessage) (InboundMessage, bool) {
 		author: p.User.ID, text: text, click: true, label: action.Text.Text, question: q})
 	s.mu.Unlock()
 	turn.Clicked = p.Message.TS
+	// The mark of a card held to its thread's newest report rides at the end
+	// of the choice's action id (slackChatNewestOnlySuffix). It is the
+	// payload's, so it is never authority: the gateway holds the click to
+	// the stricter rule, or to the rule of each click when the mark is
+	// absent (routeTurn).
+	turn.NewestOnly = strings.HasSuffix(action.ActionID, slackChatNewestOnlySuffix)
 	return turn, true
 }
 
