@@ -109,7 +109,7 @@ async function readBody(resp) { return resp.body; }
 function readErrorText(status, data) { return "generic " + status; }
 const tick = () => new Promise((r) => setTimeout(r, 0));
 const texts = (box) => box.children.map((c) => c.textContent || (c.children || []).map((x) => x.textContent).join(":")).join("|");
-` + pageJS(t, "showReportPost", "loadRunSteps", "runStepsErrorText", "runStepRow", "runStepsNote") + `
+` + pageJS(t, "showReportPost", "loadRunSteps", "runStepsErrorText", "runStepsRetryable", "runStepRow", "runStepsNote") + `
 (async () => {
   const out = [];
   const post = { id: "task/9", kind: "scheduled", last_active: 1, report: { jobKey: "daily-audit", text: "All clear.", state: "completed" } };
@@ -143,10 +143,11 @@ const texts = (box) => box.children.map((c) => c.textContent || (c.children || [
   for (const [answer, want, retry] of [
     [{ body: { available: true, expired: true, steps: [] } }, "This run's steps are no longer kept. Its report is above.", false],
     [{ body: { available: false, steps: [] } }, "The gateway didn't answer for this run's steps. It may be older than this console, or not answering right now.", true],
-    [{ body: { detail: "<html>sign in</html>" } }, "The console got an answer it couldn't read; reload the page.", true],
-    [{ ok: false, status: 404, body: { error: "run_not_found" } }, "This run isn't one you can read, or its report has gone.", true],
-    [{ ok: false, status: 403, body: { error: "history_needs_login" } }, "A run's steps need the ingress login; reload the page to sign in.", true],
-    [{ ok: false, status: 500, body: { error: "read_malformed" } }, "generic 500", true],
+    [{ body: { detail: "<html>sign in</html>" } }, "The console got an answer it couldn't read; reload the page.", false],
+    [{ ok: false, status: 404, body: { error: "run_not_found" } }, "generic 404", false],
+    [{ ok: false, status: 403, body: { error: "history_needs_login" } }, "A run's steps need the ingress login; reload the page to sign in.", false],
+    [{ ok: false, status: 500, body: { error: "read_malformed" } }, "generic 500", false],
+    [{ ok: false, status: 504, body: { error: "gateway_not_answering" } }, "The A2A gateway can't read this run's steps right now.", true],
     [{ throws: "network down" }, "network down", true],
   ]) {
     const b = el("div");
@@ -157,13 +158,28 @@ const texts = (box) => box.children.map((c) => c.textContent || (c.children || [
     if (texts(b) !== want2) out.push("drew " + texts(b) + ", want " + want2);
   }
 
-  // The pane moved on while the read was out: nothing is drawn.
-  const stale = el("div");
-  answers = [{ body: { available: true, steps: [{ kind: "progress", text: "late" }] } }];
-  const p = loadRunSteps(post, stale, "");
-  pane.id = "another";
-  await p;
-  if (texts(stale) !== "Loading the run's steps…") out.push("drew into a pane that moved on: " + texts(stale));
+  // The pane moved on while the read was out: nothing is drawn, whether the
+  // read answered, failed, or threw.
+  for (const answer of [
+    { body: { available: true, steps: [{ kind: "progress", text: "late" }] } },
+    { ok: false, status: 503, body: { error: "gateway_unavailable" } },
+    { throws: "network down" },
+  ]) {
+    const stale = el("div");
+    pane.id = "task/9";
+    answers = [answer];
+    const p = loadRunSteps(post, stale, "");
+    pane.id = "another";
+    await p;
+    if (texts(stale) !== "Loading the run's steps…") out.push("drew into a pane that moved on: " + texts(stale));
+  }
+
+  // A report with no jobKey reads no steps.
+  pane.id = "task/9";
+  const noKey = asked.length;
+  showReportPost({ id: "task/9", kind: "scheduled", report: { text: "x" } });
+  await tick();
+  if (asked.length !== noKey) out.push("read steps for a report with no jobKey");
 
   // With the door off, the report alone, and no read.
   door = false; pane.id = "task/9";

@@ -6118,7 +6118,11 @@
           if (pane.mode !== "post" || pane.id !== post.id || !box.isConnected)
             return;
           if (!resp.ok) {
-            runStepsNote(box, runStepsErrorText(resp.status, data), retry);
+            runStepsNote(
+              box,
+              runStepsErrorText(resp.status, data),
+              runStepsRetryable(data) ? retry : null,
+            );
             return;
           }
         } catch (e) {
@@ -6134,7 +6138,6 @@
           runStepsNote(
             box,
             "The console got an answer it couldn't read; reload the page.",
-            retry,
           );
           return;
         }
@@ -6182,17 +6185,21 @@
         const code = (data && data.error) || "";
         if (code === "history_needs_login")
           return "A run's steps need the ingress login; reload the page to sign in.";
-        if (code === "login_refused")
-          return "Your login could not be checked; reload the page to sign in again.";
-        if (code === "run_not_found")
-          return "This run isn't one you can read, or its report has gone.";
-        if (
+        if (runStepsRetryable(data))
+          return "The A2A gateway can't read this run's steps right now.";
+        return readErrorText(status, data);
+      }
+
+      // A refusal a retry can clear: the gateway or the bus not answering.
+      // A run the asker may not read, or a login to redo, answers the same
+      // again.
+      function runStepsRetryable(data) {
+        const code = (data && data.error) || "";
+        return (
           code === "gateway_unavailable" ||
           code === "gateway_not_answering" ||
           code === "bus_not_connected"
-        )
-          return "The A2A gateway can't read this run's steps right now.";
-        return readErrorText(status, data);
+        );
       }
 
       function runStepRow(step) {
