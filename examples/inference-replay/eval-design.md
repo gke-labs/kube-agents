@@ -1112,8 +1112,10 @@ before stage 3 of the rollout (turning replay on):
    The switch a presubmit job turns it on with, case by case, is `EVAL_REPLAY_PRESUBMIT`
    ([Replay in presubmits](../../hack/replay-proxy/README.md#replay-in-presubmits)).
 
-   **The re-record.** A prompt, tool or LiteLLM change merged during the day changes every
+   **The re-record.** A system-prompt, tool or LiteLLM change merged during the day changes every
    key of the agents it touches, so until the next night every presubmit runs the listed cases live.
+   A change that moves only a later message (a skill body an agent loads, a tool's output text)
+   leaves every conversation root recorded; the re-record does not see it, and it waits for the nightly.
    A periodic on `main` checks every half hour whether that happened: it reads the cache's newest
    trusted recordings and the presubmits' shadow lines since, and triggers when runs of at least two
    different pull requests show a front-door or platform conversation root no recording has, and
