@@ -1100,11 +1100,13 @@ class RecordsTest(unittest.TestCase):
         self.assertEqual(entry["checks_unevaluated"], [{"check": checks[-1], "reason": "the last check's API was unreachable"}])
         audit_report.cross_check_manifest(json.loads(doc.read_text()), json.loads(mout.read_text()))
 
-    def test_the_manifest_digest_ignores_prose_and_counts_identity(self):
+    def test_the_manifest_digest_ignores_the_excerpt_and_counts_identity_and_impact(self):
         import manifest_delta
         digest = lambda mout: manifest_delta.manifest_digest(json.loads(mout.read_text()))
         base = digest(self.two_cluster_run("d1")[1])
-        self.assertEqual(base, digest(self.two_cluster_run("d2", excerpt="no policies found", impact="open traffic")[1]))
+        self.assertEqual(base, digest(self.two_cluster_run("d2", excerpt="no policies found")[1]))
+        # An impact counts: a record keeps no mark of which impact names the arm.
+        self.assertNotEqual(base, digest(self.two_cluster_run("d2i", impact="open traffic")[1]))
         self.assertNotEqual(base, digest(self.two_cluster_run("d3", severity="major")[1]))
         self.assertNotEqual(base, digest(self.two_cluster_run("d4", drop_b=True)[1]))
         # A finding the fleet no longer shows.
@@ -1150,6 +1152,128 @@ class RecordsTest(unittest.TestCase):
         self.assertEqual(by_name["project/acme-dev"]["outcome"], "gate-failed")
         self.assertTrue(by_name["project/acme-dev"]["error"].startswith(audit_report.CLUSTER_LISTING_UNAVAILABLE))
         audit_report.cross_check_manifest(json.loads(out.read_text()), json.loads(mout.read_text()))
+
+    # record --collect --seal (#10252): collect and seal in one process
+
+    def fake_collector(self, manifest_path, rc=0, write=True, chatter="collect.py: 1 cluster collected"):
+        """A stand-in for collect.py: writes `manifest_path`'s content to --out and prints a summary."""
+        calls = []
+
+        def run(argv, **kw):
+            calls.append((list(argv), kw))
+            out = Path(argv[argv.index("--out") + 1])
+            if write:
+                out.write_text(manifest_path.read_text())
+            return __import__("subprocess").CompletedProcess(argv, rc, stdout=chatter.encode(), stderr=None)
+
+        return calls, mock.patch.object(audit_report.subprocess, "run", side_effect=run)
+
+    def collect_seal(self, rec, cluster="acme-prod/us-east1/prod-a"):
+        return self.run_cmd(["record", "--audit", AUDIT, "--file", str(rec), "--collect", "--cluster", cluster, "--seal"])
+
+    def test_collect_seal_runs_the_collector_into_its_own_file_and_prints_only_the_record(self):
+        manifest = self.child_manifest(candidates=self.candidates(2))
+        calls, patch = self.fake_collector(manifest)
+        rec = self.dir / "rec.json"
+        with patch:
+            rc, out, err = self.collect_seal(rec)
+        self.assertEqual(rc, 0, err)
+        (argv, kw), = calls
+        out_path = Path(argv[argv.index("--out") + 1])
+        self.assertEqual(argv[2:], [AUDIT, "--project", "acme-prod", "--cluster", "us-east1/prod-a",
+                                    "--scope-projects", "acme-prod", "--out", str(out_path)])
+        self.assertTrue(argv[1].endswith("/collect.py"))
+        self.assertEqual(kw["stdout"], audit_report.subprocess.PIPE)
+        # The collector's file lived in a directory of this call's own, now gone.
+        self.assertTrue(out_path.parent.name.startswith("fleet-audit-collect-"))
+        self.assertFalse(out_path.parent.exists())
+        # stdout is the one record line; the collector's summary went to stderr.
+        self.assertEqual(out.count("\n"), 1)
+        self.assertTrue(out.startswith(audit_report.RECORD_PREFIX))
+        self.assertIn("1 cluster collected", err)
+        # The same record --from-manifest seals over the same collection.
+        two = self.dir / "two.json"
+        self.assertEqual(out, self.seal_from_manifest(two, manifest)[1])
+        saved = self.dir / "saved.txt"
+        saved.write_text(out)
+        self.assertEqual(self.assemble([("acme-prod/us-east1/prod-a", saved)])[0], 0)
+
+    def test_collect_seal_with_no_manifest_written_seals_nothing(self):
+        calls, patch = self.fake_collector(self.child_manifest(), rc=2, write=False)
+        rec = self.dir / "rec.json"
+        with patch:
+            rc, out, err = self.collect_seal(rec)
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(out, "")
+        self.assertIn("wrote no manifest", err)
+        self.assertFalse(rec.exists())
+
+    def test_collect_seal_on_a_cluster_not_read_records_it_skipped(self):
+        calls, patch = self.fake_collector(self.child_manifest(outcome="gate-failed"), rc=1)
+        rec = self.dir / "rec.json"
+        with patch:
+            rc, out, err = self.collect_seal(rec)
+        self.assertEqual(rc, 0, err)
+        record, reason = audit_report.parse_record(out, AUDIT)
+        self.assertEqual(reason, "")
+        self.assertEqual([s["cluster"] for s in record["skipped"]], ["acme-prod/us-east1/prod-a"])
+
+    def test_collect_needs_cluster_and_seal_and_takes_no_manifest(self):
+        calls, patch = self.fake_collector(self.child_manifest())
+        with patch:
+            for argv, want in (
+                (["--collect", "--cluster", "acme-prod/us-east1/prod-a"], "--collect goes with --cluster and --seal"),
+                (["--collect", "--seal"], "--collect goes with --cluster and --seal"),
+                (["--collect", "--cluster", "acme-prod/us-east1", "--seal"], "--cluster takes"),
+            ):
+                rc, out, err = self.run_cmd(["record", "--audit", AUDIT, "--file", str(self.dir / "r.json"), *argv])
+                self.assertNotEqual(rc, 0, argv)
+                self.assertIn(want, err)
+            with self.assertRaises(SystemExit) as caught, contextlib.redirect_stderr(io.StringIO()):
+                self.run_cmd(["record", "--audit", AUDIT, "--file", str(self.dir / "r.json"), "--collect",
+                              "--from-manifest", str(self.child_manifest()), "--cluster", "acme-prod/us-east1/prod-a", "--seal"])
+            self.assertEqual(caught.exception.code, 2)
+        self.assertEqual(calls, [])
+
+    def test_collect_seal_refuses_a_record_file_already_there(self):
+        calls, patch = self.fake_collector(self.child_manifest())
+        planted = self.dir / "planted.json"
+        planted.write_text("x")
+        with patch:
+            rc, out, err = self.collect_seal(planted)
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(out, "")
+        self.assertIn("already exists", err)
+        self.assertEqual(planted.read_text(), "x")
+
+    def test_the_collect_argv_is_one_the_real_collector_takes(self):
+        import collect
+        out = self.dir / "m.json"
+        argv = audit_report._collector_argv(AUDIT, "acme-prod/us-east1/prod-a", out)
+        seen = {}
+
+        def fake_fleet(audit, project, workspace=None):
+            seen.update(audit=audit, project=project, cluster=collect.only_cluster)
+            return {"version": 1, "audit": audit, "clusters": []}
+
+        with mock.patch.object(collect, "collect_fleet", side_effect=fake_fleet), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            collect.main(argv[2:])
+        self.assertEqual((seen["audit"], seen["project"]), (AUDIT, "acme-prod"))
+        self.assertTrue(out.is_file())
+
+    def test_manifest_out_takes_a_path_and_leaves_none_behind_when_the_document_fails(self):
+        name = "acme-prod/us-east1/prod-a"
+        saved = self.sealed_result(name, [], "mo")
+        rc, _, err = self.run_cmd(["assemble", "--audit", AUDIT, "--out", str(self.dir / "f.json"),
+                                   "--manifest-out", " ", "--record-file", f"{name}={saved}"])
+        self.assertEqual(rc, 2)
+        self.assertIn("give the path", err)
+        mout = self.dir / "m-fail.json"
+        with mock.patch.object(audit_report, "_write_assembled", side_effect=OSError(28, "No space left on device")):
+            rc, _, _, _ = self.assemble_with_manifest([(name, saved)], mout)
+        self.assertNotEqual(rc, 0)
+        self.assertFalse(mout.exists())
 
 if __name__ == "__main__":
     unittest.main()

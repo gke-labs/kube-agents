@@ -24250,6 +24250,11 @@ def assembled_manifest(document: dict, audit_id: str, started_at: str) -> dict:
                 "command": str(evidence.get("command") or ""),
                 "excerpt": str(evidence.get("excerpt") or ""),
                 "impact": str(finding.get("impact") or ""),
+                # A record keeps no collector's mark of which impact names the
+                # check's arm, so every impact counts in the digest: a change
+                # of arm drafts the run in full rather than closing it as
+                # unchanged under the previous arm's text.
+                "impact_authoritative": True,
             }
             if evidence.get(CORROBORATION_KEY) is not None:
                 candidate[CORROBORATION_KEY] = evidence[CORROBORATION_KEY]
@@ -24282,8 +24287,13 @@ def _create_manifest_out(path: str, manifest: dict) -> None:
         raise ValidationError(f"--manifest-out: {path} already exists; assemble creates the run's manifest itself, once") from exc
     except OSError as exc:
         raise ValidationError(f"--manifest-out: {path} could not be created: {exc.strerror or exc}") from exc
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        fh.write(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+    except OSError as exc:
+        # A cut manifest left behind would refuse the retry as "already exists".
+        Path(path).unlink(missing_ok=True)
+        raise ValidationError(f"--manifest-out: {path} could not be written: {exc.strerror or exc}") from exc
 
 
 def add_listing_unavailable(document: dict, projects: list[str], more: str | None = None) -> None:
@@ -24551,6 +24561,11 @@ def record_from_manifest(record: dict, manifest: dict, cluster: str, audit_id: s
 def handle_record(args: argparse.Namespace) -> None:
     """Add one item to a working findings record, or print it sealed."""
     audit_id = validate_audit_id(args.audit)
+    if args.collect:
+        if not (args.cluster and args.seal):
+            raise ValidationError("--collect goes with --cluster and --seal: it collects the cluster you were delegated and prints its record sealed")
+        _record_and_seal_collected(args, audit_id)
+        return
     if bool(args.from_manifest) != bool(args.cluster):
         raise ValidationError("--from-manifest and --cluster go together: the manifest, and the cluster you were delegated")
     items = [flag for flag in RECORD_ITEM_PARTS if getattr(args, flag)]
@@ -24593,7 +24608,12 @@ def _record_and_seal_from_manifest(args: argparse.Namespace, audit_id: str) -> N
     sealed. The file is created exclusively (O_CREAT|O_EXCL|O_NOFOLLOW): a
     path that already exists, a symlink included, is refused, so no earlier
     call can place the record or point it elsewhere."""
-    manifest = load_manifest(args.from_manifest, audit_id, command="record")
+    _seal_from_manifest(args, audit_id, load_manifest(args.from_manifest, audit_id, command="record"))
+
+
+def _seal_from_manifest(args: argparse.Namespace, audit_id: str, manifest: dict) -> None:
+    """Draft the record of `args.cluster` from `manifest`, create `--file`
+    exclusively, and print the record sealed."""
     record = record_from_manifest(empty_record(audit_id), manifest, args.cluster, audit_id)
     validate_record(record, audit_id)
     line = seal_record(record)
@@ -24604,6 +24624,62 @@ def _record_and_seal_from_manifest(args: argparse.Namespace, audit_id: str) -> N
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
         fh.write(json.dumps(record, indent=2) + "\n")
     sys.stdout.write(line + "\n")
+
+
+COLLECTOR_SCRIPT = "collect.py"
+COLLECTED_MANIFEST_NAME = "manifest.json"
+COLLECTOR_OUTPUT_EXCERPT = 2000
+
+
+def _collector_argv(audit_id: str, cluster: str, out: Path) -> list[str]:
+    """The collector command for one delegated cluster, as the record route's
+    prompt named it: the cluster's project alone in scope."""
+    project, location, name = _split_cluster(cluster)
+    return [
+        sys.executable,
+        str(Path(__file__).resolve().parent / COLLECTOR_SCRIPT),
+        audit_id,
+        "--project", project,
+        "--cluster", f"{location}/{name}",
+        "--scope-projects", project,
+        "--out", str(out),
+    ]
+
+
+def _split_cluster(cluster: str) -> tuple[str, str, str]:
+    parts = cluster.split("/")
+    if len(parts) != 3 or not all(parts) or not _PROJECT_ID.match(parts[0]):
+        raise ValidationError(f"--cluster takes <project>/<location>/<cluster>, not {cluster[:100]!r}")
+    return parts[0], parts[1], parts[2]
+
+
+def _record_and_seal_collected(args: argparse.Namespace, audit_id: str) -> None:
+    """`record --collect --cluster ... --seal`: collect the delegated cluster
+    and seal its record in one process (#10252). The collector writes into a
+    directory this process creates (mkdtemp, 0700) and removes, so the record
+    is drafted only from what this call collected, never from a file the
+    agent placed. The collector's stdout goes to stderr, so this command's
+    stdout is the one record line the worker returns."""
+    cluster = str(args.cluster)
+    _split_cluster(cluster)
+    scratch = Path(tempfile.mkdtemp(prefix="fleet-audit-collect-"))
+    try:
+        out = scratch / COLLECTED_MANIFEST_NAME
+        result = subprocess.run(_collector_argv(audit_id, cluster, out), stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=None, check=False)
+        shown = (result.stdout or b"").decode("utf-8", "replace").strip()
+        if shown:
+            log(publishable_text(shown)[:COLLECTOR_OUTPUT_EXCERPT])
+        if not out.is_file():
+            raise ValidationError(
+                f"--collect: the collector wrote no manifest for {cluster} (exit {result.returncode}); no record is sealed"
+            )
+        # A failed run still writes its manifest, whose entry for the cluster
+        # says why it was not read; the record then lists the cluster skipped.
+        manifest = load_manifest(str(out), audit_id, command="record")
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+    _seal_from_manifest(args, audit_id, manifest)
 
 
 def handle_assemble(args: argparse.Namespace) -> None:
@@ -24625,6 +24701,8 @@ def handle_assemble(args: argparse.Namespace) -> None:
         raise ValidationError(f"--listing-unavailable-more takes a positive count or `unknown`, not {more[:40]!r}")
     if not (pairs or args.manifest_file or unlisted):
         raise ValidationError("assemble: give --record-file pairs, --manifest-file, or --listing-unavailable")
+    if args.manifest_out is not None and not args.manifest_out.strip():
+        raise ValidationError("--manifest-out: give the path to create")
     if args.manifest_out and args.manifest_file:
         raise ValidationError("--manifest-out: only with --record-file; a --manifest-file run already has its collector's manifest")
     started_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -24656,7 +24734,12 @@ def handle_assemble(args: argparse.Namespace) -> None:
         # Before the document, so a refused manifest leaves no document that
         # a `finish` could publish without it.
         _create_manifest_out(args.manifest_out, assembled_manifest(document, audit_id, started_at))
-    _write_assembled(out, document)
+    try:
+        _write_assembled(out, document)
+    except BaseException:
+        if args.manifest_out:
+            Path(args.manifest_out).unlink(missing_ok=True)
+        raise
     pending = _pending_fills(document)
     log(
         f"assemble: wrote {out}: {len(document['scope']['clusters'])} clusters, "
@@ -30304,7 +30387,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Add what the collector found on --cluster, from the manifest it wrote: the scope entry and one finding "
         "per candidate, drafted as `draft` does, each recommendation left for the parent's `fill`.",
     )
-    record_parser.add_argument("--cluster", metavar="PROJECT/LOCATION/CLUSTER", help="With --from-manifest: the cluster you were delegated.")
+    record_item.add_argument(
+        "--collect",
+        action="store_true",
+        help="With --cluster and --seal, a cluster child's one command: run the collector on --cluster into a "
+        "private file this process creates, then draft, create --file and print the record sealed, so the record "
+        "is drafted only from what its own process collected (#10252).",
+    )
+    record_parser.add_argument(
+        "--cluster", metavar="PROJECT/LOCATION/CLUSTER", help="With --from-manifest or --collect: the cluster you were delegated."
+    )
 
     assemble_parser = subparsers.add_parser(
         "assemble",

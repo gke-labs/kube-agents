@@ -44,6 +44,7 @@ import (
 	"regexp"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
 )
@@ -331,7 +332,7 @@ func (c *verbatimCapture) compose(modelText string) string {
 	for i, l := range lines {
 		t := strings.TrimLeftFunc(l, func(r rune) bool { return pyStripSpace(r) || strings.ContainsRune(">`*-", r) })
 		for _, p := range c.allow.prefixes() {
-			if strings.HasPrefix(t, strings.TrimSuffix(p, " ")) {
+			if recordShaped(t, p) {
 				lines[i] = verbatimDropped
 				break
 			}
@@ -345,6 +346,23 @@ func (c *verbatimCapture) compose(modelText string) string {
 		return verbatimNone + "\n\n" + reply
 	}
 	return c.record + "\n\n" + verbatimNote + "\n\n" + reply
+}
+
+// recordShaped is whether a trimmed line reads as a record of prefix p to a
+// collector: the prefix's word, then a space, the end of the line or anything
+// a collector's strip would also take. A word that only begins with it
+// ("FLEET_AUDIT_RECORDS are...") is prose.
+func recordShaped(t, p string) bool {
+	word := strings.TrimSuffix(p, " ")
+	if !strings.HasPrefix(t, word) {
+		return false
+	}
+	rest := t[len(word):]
+	if rest == "" {
+		return true
+	}
+	r, _ := utf8.DecodeRuneInString(rest)
+	return pyStripSpace(r)
 }
 
 // LoadImageVerbatimResults is LoadVerbatimResults with the image's file check.

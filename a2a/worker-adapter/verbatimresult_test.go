@@ -560,3 +560,25 @@ func TestACredentialInTheSealsRecordIsScrubbedFromTheChildsResult(t *testing.T) 
 		t.Errorf("the result = %q, want the token in the record redacted", got)
 	}
 }
+
+// A line drops only when a collector would read it as a record: the
+// prefix's word then a space or the line's end. A longer word is prose.
+func TestRecordShapedReadsTheWordNotItsStem(t *testing.T) {
+	const p = "FLEET_AUDIT_RECORD "
+	for _, c := range []struct {
+		line string
+		want bool
+	}{
+		{"FLEET_AUDIT_RECORD {}", true},
+		{"FLEET_AUDIT_RECORD", true},
+		{"FLEET_AUDIT_RECORD\t{}", true},
+		{"FLEET_AUDIT_RECORD {}", true},
+		{"FLEET_AUDIT_RECORDS are lifted by the worker", false},
+		{"FLEET_AUDIT_RECORD_V2 {}", false},
+		{"the FLEET_AUDIT_RECORD line", false},
+	} {
+		if got := recordShaped(c.line, p); got != c.want {
+			t.Errorf("recordShaped(%q) = %v, want %v", c.line, got, c.want)
+		}
+	}
+}
