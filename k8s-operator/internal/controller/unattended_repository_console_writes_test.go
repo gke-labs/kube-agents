@@ -41,6 +41,11 @@ import (
 // console (config/admission/web-console-cr-policy.yaml) admits for the
 // console's account. For each declaration, each item and each write, the item
 // has its one row or it has no row. It never resolves to another value.
+//
+// The table reads only that policy. It also holds writes that the CRD refuses
+// before the policy reads them, such as a forge of GitLab with no credential.
+// unattended_repository_console_writes_envtest_test.go sends each write to an
+// API server.
 
 const (
 	// Where the test asks the broker's forge entries to mount their files.
@@ -206,11 +211,11 @@ func unattendedDeclarations() []unattendedDeclaration {
 			},
 		},
 		{
-			name: "a Gitea forge with a port, an identity and a CA bundle",
+			name: "a Gitea forge with a port and a CA bundle",
 			agent: agentWithIntegration(agentv1alpha1.IntegrationSpec{
 				Forges: []agentv1alpha1.ForgeSpec{{
 					Name: "gitea", Provider: agentv1alpha1.GitProviderGitea, Host: "gitea.gitea.svc.cluster.local", Namespace: "platform",
-					Scheme: agentv1alpha1.ForgeSchemeHTTPS, Port: 3000, Identity: "platform-bot",
+					Scheme: agentv1alpha1.ForgeSchemeHTTPS, Port: 3000,
 					CredentialsRef: &agentv1alpha1.ForgeCredentialsRef{Name: "gitea-token"},
 					CABundleRef:    &agentv1alpha1.ForgeCABundleRef{Name: "gitea-ca"},
 				}},
@@ -265,6 +270,21 @@ func unattendedDeclarations() []unattendedDeclaration {
 			items: []unattendedItem{
 				{"gl", "gitlab.example.com", "platform/apps"},
 				{"gh", "github.com", "acme/infra"},
+			},
+		},
+		{
+			name: "a Bitbucket forge with an identity",
+			agent: agentWithIntegration(agentv1alpha1.IntegrationSpec{
+				Forges: []agentv1alpha1.ForgeSpec{{
+					Name: "bb", Provider: agentv1alpha1.GitProviderBitbucket, Namespace: "acme",
+					Identity:       "{0f3b2c1d-aaaa-bbbb-cccc-0123456789ab}",
+					CredentialsRef: &agentv1alpha1.ForgeCredentialsRef{Name: "bb-token"},
+				}},
+				Repositories: []agentv1alpha1.RepositorySpec{repositoryOn("bb", "infra", agentv1alpha1.RepositoryRoleGitOps)},
+			}),
+			items: []unattendedItem{
+				{"bb", "bitbucket.org", "acme/infra"},
+				{"bb", "www.bitbucket.org", "acme/infra"},
 			},
 		},
 		{
@@ -388,13 +408,18 @@ func consoleWritesOf(agent *agentv1alpha1.PlatformAgent) []consoleWrite {
 	}
 
 	for i, forge := range declared.Forges {
-		// A forge removed, and then a forge of that name added again by the
-		// console, with no credentialsRef and no caBundleRef: two writes, and
-		// the test resolves after each one.
+		// A forge removed with the repositories on it (the CRD stores no
+		// repository whose forge is not declared), and then a forge of that
+		// name added again by the console, with no credentialsRef and no
+		// caBundleRef: two writes, and the test resolves after each one.
 		again := agentv1alpha1.ForgeSpec{Name: forge.Name, Provider: forge.Provider, Host: forge.Host, Namespace: "added"}
-		add("the forge "+forge.Name+" removed, and then a forge of that name added again", []string{touchForges, touchForge + "name"},
+		add("the forge "+forge.Name+" removed with its repositories, and then a forge of that name added again",
+			[]string{touchForges, touchForge + "name", touchRepositories},
 			func(a *agentv1alpha1.PlatformAgent) {
 				integration(a).Forges = slices.Delete(integration(a).Forges, i, i+1)
+				integration(a).Repositories = slices.DeleteFunc(integration(a).Repositories, func(repository agentv1alpha1.RepositorySpec) bool {
+					return repository.Forge == forge.Name
+				})
 			},
 			func(a *agentv1alpha1.PlatformAgent) {
 				integration(a).Forges = append(integration(a).Forges, again)
@@ -531,40 +556,69 @@ func TestNoConsoleWriteChangesHowAnUnattendedRepositoryResolves(t *testing.T) {
 func resolveOverConsoleWrites(t *testing.T, declarations []unattendedDeclaration) (itemsWithRow, steps int) {
 	t.Helper()
 	for _, declaration := range declarations {
-		for _, item := range declaration.items {
-			// Each resolution with a row, with the place where the test saw it first.
-			withRow := map[unattendedResolution]string{}
-			note := func(resolution unattendedResolution, where string) {
-				if _, seen := withRow[resolution]; resolution.hasRow && !seen {
-					withRow[resolution] = where
+		seen := newUnattendedRowsSeen(declaration)
+		seen.note(t, declaration.agent, "the declaration")
+		for _, write := range consoleWritesOf(declaration.agent) {
+			current := declaration.agent.DeepCopy()
+			for _, step := range write.steps {
+				next := current.DeepCopy()
+				step(next)
+				if gitHubHostOf(next) != gitHubHostOf(current) {
+					break
 				}
+				current = next
+				steps++
+				seen.note(t, current, "the write "+write.name)
 			}
-			note(resolveUnattendedItem(t, declaration.agent, item), "the declaration")
-			for _, write := range consoleWritesOf(declaration.agent) {
-				current := declaration.agent.DeepCopy()
-				for _, step := range write.steps {
-					next := current.DeepCopy()
-					step(next)
-					if gitHubHostOf(next) != gitHubHostOf(current) {
-						break
-					}
-					current = next
-					steps++
-					note(resolveUnattendedItem(t, current, item), "the write "+write.name)
-				}
-			}
-			if len(withRow) > 0 {
-				itemsWithRow++
-			}
-			if len(withRow) > 1 {
-				t.Errorf("%s: the item %+v resolves to %d values that differ:", declaration.name, item, len(withRow))
-				for resolution, where := range withRow {
-					t.Errorf("  after %s: %+v", where, resolution)
-				}
+		}
+		itemsWithRow += seen.check(t)
+	}
+	return itemsWithRow, steps
+}
+
+// unattendedRowsSeen is, for each item of one declaration, each resolution
+// with a row that a test saw, with the place where it saw it first.
+type unattendedRowsSeen struct {
+	declaration unattendedDeclaration
+	withRow     []map[unattendedResolution]string
+}
+
+func newUnattendedRowsSeen(declaration unattendedDeclaration) *unattendedRowsSeen {
+	seen := &unattendedRowsSeen{declaration: declaration}
+	for range declaration.items {
+		seen.withRow = append(seen.withRow, map[unattendedResolution]string{})
+	}
+	return seen
+}
+
+// note resolves each item on agent, which is the declaration at the place
+// where.
+func (s *unattendedRowsSeen) note(t *testing.T, agent *agentv1alpha1.PlatformAgent, where string) {
+	t.Helper()
+	for i, item := range s.declaration.items {
+		resolution := resolveUnattendedItem(t, agent, item)
+		if _, seen := s.withRow[i][resolution]; resolution.hasRow && !seen {
+			s.withRow[i][resolution] = where
+		}
+	}
+}
+
+// check fails the test for an item that has two rows that differ. It returns
+// the count of the items that had a row.
+func (s *unattendedRowsSeen) check(t *testing.T) (itemsWithRow int) {
+	t.Helper()
+	for i, item := range s.declaration.items {
+		if len(s.withRow[i]) > 0 {
+			itemsWithRow++
+		}
+		if len(s.withRow[i]) > 1 {
+			t.Errorf("%s: the item %+v resolves to %d values that differ:", s.declaration.name, item, len(s.withRow[i]))
+			for resolution, where := range s.withRow[i] {
+				t.Errorf("  after %s: %+v", where, resolution)
 			}
 		}
 	}
-	return itemsWithRow, steps
+	return itemsWithRow
 }
 
 // consolePolicyHolds is each field of a forge that the console's policy holds
