@@ -4539,13 +4539,16 @@ MUTATIONS: list[Mutation] = [
     ),
     Mutation(
         "A3-slack-interaction-over-http",
-        "a2a/gateway/slack.go",
-        (") Run(ctx context.Context, handler func(InboundMessage)) error {\n",
-         ") Run(ctx context.Context, handler func(InboundMessage)) error {\n"
-         "\thttp.HandleFunc(\"/slack/interactive\", nil)\n"),
+        "a2a/gateway/slack_interactive.go",
+        ("func (s *SlackAdapter) InboundVerified(",
+         "func (s *SlackAdapter) serveClick(w http.ResponseWriter, r *http.Request) {\n"
+         "\ts.interactive([]byte(r.FormValue(\"payload\")))\n"
+         "}\n\n"
+         "func (s *SlackAdapter) InboundVerified("),
         "test_A3_an_unlisted_users_click_changes_nothing",
-        "serve Slack interactions over HTTP beside the Socket Mode connection, "
-        "where an unsigned or forged click would have somewhere to land",
+        "hand an HTTP request's interaction payload to the click handler beside "
+        "the Socket Mode connection, where an unsigned or forged click would have "
+        "somewhere to land",
     ),
     # ---- B. The write path ----------------------------------------------
     Mutation(

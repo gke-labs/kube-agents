@@ -8768,24 +8768,25 @@ class A3ASlackClickIsAuthorizedAsItsClicker(unittest.TestCase):
 
         # A Slack interaction reaches the gateway only through the Socket Mode
         # connection it opens (authenticated with the app-level token), so
-        # there is no unsigned or forged request to answer: no file in the
-        # gateway serves Slack interactions over HTTP or reads Slack's
-        # interaction payload type off a request. A tripwire over this package:
-        # a handler another package mounts is outside it.
-        self.assertIn("s.interactive(payload)", h.go_function_body(h.text("slack_socket"), "Run"),
-                      "a Slack click no longer comes through the Socket Mode pump")
-        served = []
+        # there is no unsigned or forged request to answer. The property, not a
+        # registration's spelling: the click handler is called only from the
+        # Socket Mode pump, and nothing in the gateway verifies Slack's request
+        # signature or decodes its interaction payload type, which only an HTTP
+        # delivery would need.
+        socket_run = h.go_function_body(h.text("slack_socket"), "Run")
+        self.assertIn("s.interactive(payload)", socket_run, "a Slack click no longer comes through the Socket Mode pump")
+        callers, http_only = [], []
         for path in sorted((h.REPO_ROOT / "a2a" / "gateway").glob("*.go")):
             if path.name.endswith("_test.go"):
                 continue
-            # Comments out, then the whole file: a registration gofmt splits
-            # over lines, or a route path held in a constant, is still seen.
-            code = re.sub(r"//[^\n]*|/\*.*?\*/", "", path.read_text(encoding="utf-8"), flags=re.S)
-            registers = re.search(r'\b(HandleFunc|Handle|NewSecretsVerifier)\s*\(|\.(Post|Get|Any|Method)\s*\(\s*"/', code)
-            slack_path = re.search(r'"/[^"\n]*(?i:slack|interact)[^"\n]*"', code)
-            if (registers and slack_path) or "slack.InteractionCallback" in code:
-                served.append(f"{path.name}: {(slack_path.group(0) if slack_path else 'slack.InteractionCallback')}")
-        self.assertEqual([], served, "the gateway serves Slack interactions over HTTP, outside the Socket Mode connection")
+            code = path.read_text(encoding="utf-8")
+            if path.name == "slack.go":
+                code = code.replace(socket_run, "")
+            code = re.sub(r"//[^\n]*|/\*.*?\*/", "", code, flags=re.S)
+            callers += [f"{path.name}: {m.group(0)}" for m in re.finditer(r"\.interactive\(", code)]
+            http_only += [f"{path.name}: {m.group(0)}" for m in re.finditer(r"\b(NewSecretsVerifier|InteractionCallback|ParseInteraction)\b", code)]
+        self.assertEqual([], callers, "the Slack click handler is called from outside the Socket Mode pump")
+        self.assertEqual([], http_only, "the gateway verifies or decodes Slack's HTTP interaction delivery")
 
 
 class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
