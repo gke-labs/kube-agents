@@ -122,6 +122,8 @@ type consoleReader interface {
 	Probe(ctx context.Context, key, taskID string) (ConversationState, error)
 	// The report channels' reads (consoleReports).
 	consoleReportSource
+	// The run op's read of a run's events (consoleRun).
+	consoleRunSource
 }
 
 type gatewayConsoleReader struct {
@@ -170,6 +172,8 @@ func consoleRead(ctx context.Context, identity *identitytoken.Verifier, ps *Pseu
 	switch op {
 	case lib.ConsoleReadScheduled, lib.ConsoleReadAlerts:
 		return consoleReports(ctx, r, person, op, ask.Limit)
+	case lib.ConsoleReadRun:
+		return consoleRun(ctx, r, r, person, ask)
 	case lib.ConsoleReadConversations:
 		recs, err := r.Sessions(ctx)
 		if err != nil {
