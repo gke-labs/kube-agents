@@ -55,15 +55,28 @@ it. [OpenAI-compatible endpoints](/kube-agents/concepts/inference-gateway/#opena
 has each setting under its chart, installer and Terraform names, with the egress rule the chart
 renders, OAuth2, and a server behind a private CA.
 
-## A test run
+## Test runs
 
-On a test install, a fine-tuned Gemma 4 26B-A4B model, served outside the example, answered "How
-many nodes does this cluster have, and are any NotReady?" correctly through the `openai_compatible`
-provider. The Planning Agent acknowledged the question in about 13 seconds, and the Cluster Agent's
-answer came about 30 seconds after it was asked. The run also filed a duplicate card, and a follow-up
-card nobody asked for. Its requests all came from the Planning and Cluster Agents in the agent pod,
-not from AgentProfile workers or chat session pods, so the workers' path, where most of the
-limitations below sit, was not exercised.
+Two runs on a test install used a fine-tuned Gemma 4 26B-A4B model, served outside the example,
+through the `openai_compatible` provider:
+
+- Asked "How many nodes does this cluster have, and are any NotReady?", it answered correctly. The
+  Planning Agent acknowledged the question in about 13 seconds, and the Cluster Agent's answer came
+  about 30 seconds after it was asked. The run also filed a duplicate card, and a follow-up card
+  nobody asked for.
+- Asked why a pod with a 64Mi memory limit kept crashing, the Cluster Agent diagnosed it correctly:
+  the container was killed for running out of memory (exit code 137, `OOMKilled`). The agent's
+  read-only access did not cover that namespace's pod logs, so the diagnosis came from the pod's
+  spec and status. The Planning Agent's quick reply, sent before the Cluster Agent's report, stated
+  wrong values: trust the specialist's report over the first acknowledgement.
+
+A pod that keeps running out of memory also made the [event watcher](/kube-agents/concepts/cluster-agents/)
+file repeated triage cards, and each card is a model turn. On a single model server that is
+sustained load; size the server for it.
+
+The requests of both runs came from the Planning and Cluster Agents in the agent pod, not from
+AgentProfile workers or chat session pods, so the workers' path, where most of the limitations
+below sit, was not exercised.
 
 ## Known limitations
 
