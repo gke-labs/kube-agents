@@ -40,7 +40,9 @@ package workeradapter
 import (
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"os"
+	"path"
 	"regexp"
 	"strings"
 	"unicode"
@@ -169,41 +171,87 @@ func parseVerbatimResults(path string, raw []byte) (*VerbatimResults, error) {
 	return &VerbatimResults{commands: doc.Commands}, nil
 }
 
+// The reasons matchReason gives, the only values the worker's log line about
+// an allowlisted script's call carries (#10252): the first names a
+// qualifying command, every other the first rule it broke.
+const (
+	verbatimMatched         = "matched"
+	verbatimNotPython3      = "not-python3"   // not `python3 <script> <args>`
+	verbatimUnplainToken    = "unplain-token" // a quote, expansion, redirect, pipe or separator
+	verbatimBadHeredoc      = "heredoc"       // a heredoc not closed, or text after it
+	verbatimSecondLine      = "second-line"   // a second line with no heredoc
+	verbatimOtherScriptPath = "script-path"   // the script named by another path
+	verbatimArgsPattern     = "args-pattern"  // the entry's args pattern not met
+	verbatimFlagMissing     = "no-flag"       // the entry's flag not among the args
+)
+
+// verbatimMatchReasons is every reason matchReason can give.
+var verbatimMatchReasons = []string{
+	verbatimMatched, verbatimNotPython3, verbatimUnplainToken, verbatimBadHeredoc,
+	verbatimSecondLine, verbatimOtherScriptPath, verbatimArgsPattern, verbatimFlagMissing,
+}
+
 // match is the entry command qualifies under, or nil.
 func (v *VerbatimResults) match(command string) *VerbatimCommand {
+	cmd, _ := v.matchReason(command)
+	return cmd
+}
+
+// matchReason is match, and the reason from verbatimMatchReasons: matched,
+// or the first rule the command broke.
+func (v *VerbatimResults) matchReason(command string) (*VerbatimCommand, string) {
 	if v == nil {
-		return nil
+		return nil, verbatimNotPython3
 	}
 	head, rest, _ := strings.Cut(command, "\n")
 	args := strings.Fields(head)
 	if len(args) < 3 || args[0] != "python3" {
-		return nil
+		return nil, verbatimNotPython3
 	}
 	if m := verbatimHeredoc.FindStringSubmatch(args[len(args)-1]); m != nil {
 		if !heredocOnly(rest, m[1]) {
-			return nil
+			return nil, verbatimBadHeredoc
 		}
 		args = args[:len(args)-1]
 	} else if strings.TrimSpace(rest) != "" {
-		return nil
+		return nil, verbatimSecondLine
 	}
 	for _, a := range args[1:] {
 		if !verbatimToken.MatchString(a) {
-			return nil
+			return nil, verbatimUnplainToken
 		}
 	}
+	reason := verbatimOtherScriptPath
 	for i := range v.commands {
 		c := &v.commands[i]
 		if args[1] != c.Script {
 			continue
 		}
 		if c.args != nil && !c.args.MatchString(strings.Join(args[2:], " ")) {
+			reason = verbatimArgsPattern
 			continue
 		}
 		for _, a := range args[2:] {
 			if a == c.Flag {
-				return c
+				return c, verbatimMatched
 			}
+		}
+		if reason == verbatimOtherScriptPath {
+			reason = verbatimFlagMissing
+		}
+	}
+	return nil, reason
+}
+
+// named is the entry whose script's file name the command mentions, or nil:
+// the calls the worker logs a match result for.
+func (v *VerbatimResults) named(command string) *VerbatimCommand {
+	if v == nil {
+		return nil
+	}
+	for i := range v.commands {
+		if strings.Contains(command, path.Base(v.commands[i].Script)) {
+			return &v.commands[i]
 		}
 	}
 	return nil
@@ -241,10 +289,19 @@ type verbatimCapture struct {
 	pending map[string]*VerbatimCommand // by the harness's call id
 	ran     bool                        // an allowlisted command's result came in
 	record  string                      // the last such result's record line, or ""
+	log     *slog.Logger                // the match result per call naming an entry's script; nil logs none
 }
 
 func newVerbatimCapture(allow *VerbatimResults) *verbatimCapture {
 	return &verbatimCapture{allow: allow, pending: map[string]*VerbatimCommand{}}
+}
+
+// withLog has c log each call's match result to log (logMatch).
+func (c *verbatimCapture) withLog(log *slog.Logger) *verbatimCapture {
+	if c != nil {
+		c.log = log
+	}
+	return c
 }
 
 // started notes an activity event that runs an allowlisted command.
@@ -258,9 +315,31 @@ func (c *verbatimCapture) started(ev Event) {
 	if json.Unmarshal(ev.Input, &in) != nil {
 		return
 	}
-	if cmd := c.allow.match(in.Command); cmd != nil {
+	cmd, reason := c.allow.matchReason(in.Command)
+	if cmd != nil {
 		c.pending[ev.CallID] = cmd
 	}
+	c.logMatch(c.allow.named(in.Command), cmd, reason)
+}
+
+// logMatch logs whether a call naming an allowlisted script qualified, so a
+// prompt's or a model's drift from the exact form shows (#10252). It
+// carries the allowlist entry's own script name, the result and a reason
+// from verbatimMatchReasons, and nothing from the command: no argument, no
+// path, no text the model wrote.
+func (c *verbatimCapture) logMatch(named, cmd *VerbatimCommand, reason string) {
+	if c.log == nil || (named == nil && cmd == nil) {
+		return
+	}
+	entry := cmd
+	if entry == nil {
+		entry = named
+	}
+	result := "not-matched"
+	if cmd != nil {
+		result = "matched"
+	}
+	c.log.Info("verbatim collector call", "entry", path.Base(entry.Script), "result", result, "reason", reason)
 }
 
 // ended takes the record from an allowlisted call's result: its stdout's one

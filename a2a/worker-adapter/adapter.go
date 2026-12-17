@@ -900,7 +900,7 @@ func newTaskAdapter(cfg Config, b *busConns) *adapter {
 		from:     lib.Party{Session: cfg.Addressee(), AgentType: string(cfg.driver().Harness()), Profile: cfg.Profile},
 		appended: map[string]bool{},
 		tools:    newToolLog(cfg.Logger, cfg.TaskID, cfg.ToolLines),
-		verbatim: newVerbatimCapture(cfg.VerbatimResults),
+		verbatim: newVerbatimCapture(cfg.VerbatimResults).withLog(cfg.Logger),
 	}
 	if a.tools != nil {
 		// A failed read's path goes through the task's scrub (#9028).
