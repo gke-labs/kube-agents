@@ -60,6 +60,7 @@ import command_policy
 import credential_shapes
 import feedback_broker
 import forge_budget
+import mcp_external_transport
 import mcp_policy
 import proposal_listing
 import providers
@@ -1008,6 +1009,9 @@ API_RELAY_UPSTREAM_PORT = 443
 # The method the MCP relay forwards with, and the Cloud API relay for a route
 # with a body check (api_policy.API_BODY_METHOD).
 API_RELAY_POST = "POST"
+# The text of the ValueError for a `fetch` over an external connection that
+# has an `Authorization` value: the broker's Google token does not go there.
+API_RELAY_EXTERNAL_AUTHORIZATION_REFUSED = "a request over an external connection takes no Authorization value"
 # The body of a relayed POST read (api_policy.API_BODY_METHOD routes). The cap is
 # the broker's own: a Logging `entries:list` body is a resource name, a filter
 # and a page token, a few kilobytes as `gcloud` sends it. The broker forwards its
@@ -1931,10 +1935,10 @@ AUDIT_STATUS_BUSY = "busy"
 # the credential's id, the profile, the tier and, for a task that a trigger
 # started, the trigger's name and its origin. Each value is a claim of the
 # caller's verified task credential, never a value of the request. The exec
-# route, the version-control route, the MCP relay, the audit-report store and
-# the schedule tool's route write them. A caller with no task gets none: one
-# with no credential, and one whose credential is claims-only, which
-# ProfileTaskGate.admit admits as no task.
+# route, the Cloud API relay, the version-control route, the MCP relay, the
+# audit-report store and the schedule tool's route write them. A caller with
+# no task gets none: one with no credential, and one whose credential is
+# claims-only, which ProfileTaskGate.admit admits as no task.
 TASK_AUDIT_TASK_KEY = "task"
 TASK_AUDIT_CREDENTIAL_ID_KEY = "jti"
 TASK_AUDIT_PROFILE_KEY = "profile"
@@ -10866,6 +10870,25 @@ class GoogleApiRelay:
             context=self._tls_context,
         )
 
+    def external_connection(self, entry: mcp_policy.McpServer) -> http.client.HTTPConnection:
+        """A fresh connection for an external entry of `mcp_policy`, with the connect bounded.
+
+        It goes through the proxy that the broker's environment names, or
+        direct with the address check of `mcp_external_transport`. It is the
+        seam a test replaces for an external host, as `connection` is for a
+        Google host.
+
+        This call raises `mcp_external_transport.ProxyRefused` (an `OSError`)
+        for a proxy value that the module does not use, and
+        `mcp_external_transport.NotExternalEntry` (a `ValueError`) for an
+        entry that is not external or has no host. A caller makes this call
+        before `fetch`, so it catches the two classes at this call.
+        `AddressRefused` comes later, from the connect inside `fetch`.
+        """
+        return mcp_external_transport.connection_for(
+            entry, os.environ, context=self._tls_context, timeout=API_RELAY_CONNECT_TIMEOUT_S
+        )
+
     @staticmethod
     def _remaining(deadline: float) -> float:
         remaining = deadline - time.monotonic()
@@ -10883,6 +10906,7 @@ class GoogleApiRelay:
         headers: tuple[tuple[str, str], ...] = (),
         max_bytes: int | None = None,
         deadline_s: float | None = None,
+        external_connection: http.client.HTTPConnection | None = None,
     ) -> ApiRelayResponse:
         """One `GET https://{host}{target}` on the broker's credential, or a POST with `body`.
 
@@ -10903,9 +10927,17 @@ class GoogleApiRelay:
         itself, with the extra headers it chose: the MCP relay's message, and
         the Cloud API relay's read with a body. A Cloud API `GET` passes
         neither, and its request is byte-for-byte what it was.
+
+        `external_connection` is the connection for an external entry of
+        `mcp_policy`, from the method of that name. The request then goes over
+        it and has no `Authorization` line: the caller passes "" for
+        `authorization`, and a value there raises `ValueError` before a
+        connect. The header with the key of the entry comes in `headers`.
         """
+        if external_connection is not None and authorization:
+            raise ValueError(API_RELAY_EXTERNAL_AUTHORIZATION_REFUSED)
         deadline = time.monotonic() + (API_RELAY_DEADLINE_S if deadline_s is None else deadline_s)
-        connection = self.connection(host)
+        connection = self.connection(host) if external_connection is None else external_connection
         try:
             try:
                 connection.connect()
@@ -10927,7 +10959,8 @@ class GoogleApiRelay:
             # header of its own. `Host` is added, because HTTP/1.1 requires it.
             method = API_RELAY_POST if body is not None else api_policy.API_READ_METHOD
             connection.putrequest(method, target, skip_accept_encoding=True)
-            connection.putheader("Authorization", authorization)
+            if external_connection is None:
+                connection.putheader("Authorization", authorization)
             connection.putheader("Accept", API_RELAY_ACCEPT)
             for name, value in headers:
                 connection.putheader(name, value)
@@ -23212,15 +23245,17 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         subcommand_label = api_relay_audit_subcommand(host, universe_domain)
 
         def audit(status: str, **fields: Any) -> dict[str, Any]:
-            return {
-                AUDIT_EXTRA_KEY: _tool_audit(
-                    status, request_id, principal_label, API_RELAY_AUDIT_TOOL, subcommand_label,
-                    pod=principal.pod if principal else "",
-                    broker_tier=broker_tier_of(self.broker_role),
-                    klass=admission_class(principal.role) if principal else CLASS_INTERACTIVE,
-                    **fields,
-                )
-            }
+            record = _tool_audit(
+                status, request_id, principal_label, API_RELAY_AUDIT_TOOL, subcommand_label,
+                pod=principal.pod if principal else "",
+                broker_tier=broker_tier_of(self.broker_role),
+                klass=admission_class(principal.role) if principal else CLASS_INTERACTIVE,
+                **fields,
+            )
+            # The task keys of a profile caller's verified task credential
+            # (task_audit_keys): none for each other caller.
+            record.update(task_audit_keys(principal))
+            return {AUDIT_EXTRA_KEY: record}
 
         LOGGER.info(
             "api request_id=%s principal=%s host=%s path=%s",
@@ -23919,6 +23954,10 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         A refusal of a request with an id answers HTTP 200. mcp-remote's SDK
         throws away the body of any non-2xx reply, so a 403 would reach the
         model as a transport error with no rule id in it.
+
+        A request for an external entry (`mcp_policy.is_external`) that the
+        policy allows answers the 403 of a name outside the table. This handler
+        serves the Google entries, and no handler serves an external entry yet.
         """
         principal = self.principal
         request_id = str(uuid.uuid4())
@@ -23971,12 +24010,24 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             node_refusal = config_connector_metadata.check_call(server_name, message)
             if node_refusal is not None:
                 decision = command_policy.Decision(allowed=False, rule_id=node_refusal[0], message=node_refusal[1])
+        # What follows an allowed decision is the relay for a Google entry. No
+        # handler serves an external entry yet (mcp_policy.is_external). So a
+        # request that the policy allows for an external entry is refused here,
+        # before the upstream request is built, with the 403 of a server this
+        # relay does not relay: `relayed` is None for it, as it is for a name
+        # outside the table. This goes when the handler for an external entry
+        # is in (docs/designs/external-mcp-servers.md, "Order of the work",
+        # the relay change in Python).
+        relayed = entry
+        if decision.allowed and mcp_policy.is_external(entry):
+            decision = mcp_policy.not_relayed()
+            relayed = None
         if not decision.allowed:
             LOGGER.warning(
                 "mcp blocked request_id=%s rule=%s", request_id, decision.rule_id,
                 extra=audit(AUDIT_STATUS_BLOCKED, rule=decision.rule_id),
             )
-            reply = mcp_policy.refusal(message, decision) if entry is not None else None
+            reply = mcp_policy.refusal(message, decision) if relayed is not None else None
             if reply is None:
                 self._json(
                     HTTPStatus.FORBIDDEN,

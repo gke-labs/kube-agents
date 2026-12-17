@@ -82,7 +82,8 @@ type ScheduleDelivery struct {
 	SilentWhenClean bool `json:"silentWhenClean,omitempty"`
 	// JobKey groups a schedule's posts into one thread per UTC day; it is
 	// part of KV keys and subjects, so a DNS-1123 label. A thread delivery
-	// keeps it as the run's record key and opens no day thread.
+	// keeps it as the run's record key and opens no day thread. An alert
+	// route's chat delivery groups its posts into one thread under it alone.
 	JobKey string `json:"jobKey"`
 	// Platform, ChatID and ThreadID name, for mode thread alone, the
 	// existing thread the result posts into: a thread the gateway itself

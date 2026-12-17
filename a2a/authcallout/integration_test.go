@@ -446,6 +446,7 @@ func defaultTokens() map[string]Attested {
 // DoD 1: a client with a valid KSA token connects and gets exactly its mapped
 // grants.
 func TestAValidTokenGetsExactlyItsMappedGrants(t *testing.T) {
+	t.Parallel()
 	h := startHarness(t, twoIdentityMap, defaultTokens())
 	nc, violations := h.connectAs(t, "gateway", gatewayToken)
 
@@ -463,6 +464,7 @@ func TestAValidTokenGetsExactlyItsMappedGrants(t *testing.T) {
 // DoD 2: a client with a token for a different KSA gets a different grant set,
 // and each is refused on the other's subjects.
 func TestADifferentServiceAccountGetsADifferentGrantSet(t *testing.T) {
+	t.Parallel()
 	h := startHarness(t, twoIdentityMap, defaultTokens())
 
 	gateway, gwViolations := h.connectAs(t, "gateway", gatewayToken)
@@ -486,6 +488,7 @@ func TestADifferentServiceAccountGetsADifferentGrantSet(t *testing.T) {
 // is an async error on an open one — and a test that conflated them would pass
 // against a callout that granted everyone everything.
 func TestAnUnmappedServiceAccountIsRefusedAtConnect(t *testing.T) {
+	t.Parallel()
 	h := startHarness(t, twoIdentityMap, defaultTokens())
 
 	nc, err := nats.Connect(h.url, h.dial, nats.Token(strangerTok), nats.Name("stranger"))
@@ -499,6 +502,7 @@ func TestAnUnmappedServiceAccountIsRefusedAtConnect(t *testing.T) {
 }
 
 func TestATokenTheClusterRefusesIsRefusedAtConnect(t *testing.T) {
+	t.Parallel()
 	h := startHarness(t, twoIdentityMap, defaultTokens())
 
 	nc, err := nats.Connect(h.url, h.dial, nats.Token("a-token-no-cluster-ever-issued"), nats.Name("forged"))
@@ -562,10 +566,9 @@ func TestLibTLSOptionsVerifiesTheBus(t *testing.T) {
 	h := startHarness(t, twoIdentityMap, defaultTokens())
 	rightCA := os.Getenv(lib.EnvNATSCAFile)
 	if rightCA == "" {
-		t.Fatal("the harness set no CA file; every case below would be inert")
+		t.Fatal("TestMain set no CA file; every case below would be inert")
 	}
-	_, _ = withTestTLS(t, renderedTLSDir)
-	otherCA := os.Getenv(lib.EnvNATSCAFile)
+	otherCA := anotherTestCA(t)
 
 	// A token the harness maps, so the third case connects outright rather
 	// than being refused at authorization after a handshake it may or may not
@@ -592,6 +595,7 @@ func TestLibTLSOptionsVerifiesTheBus(t *testing.T) {
 }
 
 func TestNoTokenIsRefusedAtConnect(t *testing.T) {
+	t.Parallel()
 	h := startHarness(t, twoIdentityMap, defaultTokens())
 
 	nc, err := nats.Connect(h.url, h.dial, nats.Name("anonymous"))
@@ -605,6 +609,7 @@ func TestNoTokenIsRefusedAtConnect(t *testing.T) {
 // nats.UserInfo delivers it byte-identically and gives the callout a claimed
 // identity to log. Both paths must resolve to the same grants.
 func TestTheTokenIsAcceptedAsAPasswordToo(t *testing.T) {
+	t.Parallel()
 	h := startHarness(t, twoIdentityMap, defaultTokens())
 
 	nc, err := nats.Connect(h.url, h.dial,
@@ -622,6 +627,7 @@ func TestTheTokenIsAcceptedAsAPasswordToo(t *testing.T) {
 // and it presents as a timeout on an open, healthy-looking connection rather
 // than as a permissions error. This is the failure W6 found twice.
 func TestAClientMustUseTheInboxPrefixItsGrantsCover(t *testing.T) {
+	t.Parallel()
 	h := startHarness(t, twoIdentityMap, defaultTokens())
 
 	responder, _ := h.connectAs(t, "gateway", gatewayToken)
@@ -660,6 +666,7 @@ func TestAClientMustUseTheInboxPrefixItsGrantsCover(t *testing.T) {
 
 // A callout serving no map must refuse rather than invent grants.
 func TestACalloutWithNoMapRefusesEveryConnection(t *testing.T) {
+	t.Parallel()
 	h := startHarness(t, twoIdentityMap, defaultTokens())
 
 	// Drop to a state where nothing is served by starting a fresh store —
@@ -678,6 +685,7 @@ func TestACalloutWithNoMapRefusesEveryConnection(t *testing.T) {
 // That is the property to know about rather than discover: it is why issued
 // grants carry an expiry at all.
 func TestANarrowedMapDoesNotReachAnEstablishedConnection(t *testing.T) {
+	t.Parallel()
 	h := startHarness(t, twoIdentityMap, defaultTokens())
 	nc, violations := h.connectAs(t, "gateway", gatewayToken)
 
@@ -707,6 +715,7 @@ func TestANarrowedMapDoesNotReachAnEstablishedConnection(t *testing.T) {
 // quietly dropped everyone into $G would still pass every grant assertion above
 // while removing the boundary entirely.
 func TestIssuedUsersLandInTheAccountTheirMapEntryNames(t *testing.T) {
+	t.Parallel()
 	h := startHarness(t, twoIdentityMap, defaultTokens())
 	h.connectAs(t, "gateway", gatewayToken)
 	h.connectAs(t, "agent", agentToken)
@@ -760,6 +769,7 @@ func TestIssuedUsersLandInTheAccountTheirMapEntryNames(t *testing.T) {
 // review; the same token sixty-four times would measure the validator's cache
 // instead (tokenreview_test.go has that).
 func TestTheCalloutAnswersSixteenAuthorizationsAtOnce(t *testing.T) {
+	t.Parallel()
 	const clients = 64
 	// A review slow enough that overlap is unmistakable. Serially sixty-four
 	// of them are 3.2s of review alone.

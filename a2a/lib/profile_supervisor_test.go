@@ -11,6 +11,7 @@ import (
 // subject for that task, and can't be confused with a five-token subject,
 // whatever the addressee is named (gke-labs/kube-agents#5301).
 func TestTheProfileSupervisorForm(t *testing.T) {
+	t.Parallel()
 	subject := ProfileSupervisorSubject("fleet-audit", "task-1")
 	if subject != "a2a.tasks.p.fleet-audit.task-1.supervisor" {
 		t.Fatalf("ProfileSupervisorSubject = %q", subject)
@@ -42,6 +43,7 @@ func TestTheProfileSupervisorForm(t *testing.T) {
 // A pre-created durable binds with its own filter set or an accepted one,
 // and nothing else.
 func TestAPrecreatedDurableBindsAnAcceptedFilterSet(t *testing.T) {
+	t.Parallel()
 	cfg := SubscribeConfig{
 		Durable: "relay", Stream: TasksStream,
 		Subjects:         []string{"a2a.tasks.*.*.events", "a2a.tasks.*.*.supervisor"},

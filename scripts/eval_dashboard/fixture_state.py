@@ -101,12 +101,15 @@ ROLE_NOT_CHECKED = "not_checked"
 # finishes, told apart from a read that failed, which says nothing about the
 # fixture.
 ROLE_ABSENT = "absent"
-# The fixture is planted and in shape, and its audit's age gate has not
-# passed (the orphaned-snapshot roles, which the GCE compute audit ignores
-# for 91 days, and the finished-Job family, which the waste audit ignores
-# for 7): the state script's `not_ready` verdict, whose detail line
-# names the time the clock passes. Read, not drifted, and no re-apply moves
-# it, so neither the drift condition nor the reconcile's --drifted reads it.
+# The fixture is planted and in shape, and either its audit's age gate has
+# not passed (the orphaned-snapshot roles, which the GCE compute audit
+# ignores for 91 days, and the finished-Job family, which the waste audit
+# ignores for 7), whose detail line names the time the clock passes, or
+# seeded-b's master is on its channel's roster (version-offered-off-channel),
+# whose line names no time: the provider dropping the patch clears it. The
+# state script's `not_ready` verdict. Read, not drifted, and no re-apply
+# moves it, so neither the drift condition nor the reconcile's --drifted
+# reads it.
 ROLE_NOT_READY = "not_ready"
 ROLE_STATES = (ROLE_HEALTHY, ROLE_DRIFTED, ROLE_ABSENT, ROLE_NOT_READY, ROLE_NOT_CHECKED)
 REPORT_VERDICT_TO_STATE = {
@@ -164,6 +167,11 @@ OP_AHEAD_OF_CHANNEL = "not_ahead_of_channel"
 # never writes that repository. The hourly scan holds no credential to read
 # it, so such a line reaches a published document only from a hand run.
 OP_AS_SEEDED = "as_seeded"
+# The offered-off-channel role's one drift shape is a master no route offers,
+# which the next reconcile's pin step clears when a patch to step to exists,
+# so it keeps the re-apply advice. A master on its channel's roster is the
+# state script's `not_ready`, never a drift line.
+OP_OFFERED_OFF_CHANNEL = "offered_off_channel"
 # An age-gate line that read one timestamp; the age is negative when the
 # scanning host's clock lags the cluster's createTime. An unparseable one ends
 # "not one RFC 3339 timestamp" instead, and no clock clears that.
@@ -174,6 +182,11 @@ AHEAD_OF_CHANNEL_LINE_RE = re.compile(rf'^\S+ \S+ {OP_AHEAD_OF_CHANNEL}: observe
 # A seeded-file line: `repository/<path> as_seeded: observed blob <sha>, seeded
 # blob <sha>; <repair>` or `...: observed nothing; <repair>`.
 AS_SEEDED_LINE_RE = re.compile(rf"^\S+ {OP_AS_SEEDED}: observed ")
+# A master no route offers. The reconcile's pin step clears it only when
+# validMasterVersions lists a newer patch of the same minor that is not newer than
+# the channel's newest of it. The state script appends ` (why: ...)` to every
+# drift line whose assertion carries a reason, so the line may go on.
+NO_ROUTE_LINE_RE = re.compile(rf'^\S+ \S+ {OP_OFFERED_OFF_CHANNEL}: observed "[^"]+", offered by no route at the location(?: \(why: |$)')
 
 # Reasons written when a whole project could not be checked.
 REASON_NO_BINARY = "{binary} is not on PATH, so nothing was checked"
@@ -498,6 +511,11 @@ def age_gate_clears_at(line: str) -> datetime | None:
         return when + timedelta(hours=float(match["hours"]))
     except OverflowError:
         return None
+
+
+def offered_by_no_route(line: str) -> bool:
+    """True for an offered-off-channel line reading a master no route offers."""
+    return bool(NO_ROUTE_LINE_RE.match(line))
 
 
 def reapply_clears_nothing(lines) -> bool:
