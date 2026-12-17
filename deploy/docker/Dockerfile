@@ -2055,6 +2055,14 @@ RUN install -m 0644 /tmp/kanban-scheduling/kanban_priority.py /opt/hermes/hermes
 # the fix. See the module docstring in
 # deploy/docker/patches/apply_api_error_header_ctrl.py.
 #
+# api_inbound_count rides it too (#10207): the API server's turns never reach
+# pre_gateway_dispatch, where chat_metrics counts inbound messages, so an
+# install driven only through the agent API read as idle and the idle policy
+# hibernated its scheduled audits. One insertion in connect() wraps the
+# /v1/chat/completions, /v1/responses and /v1/runs handlers to fire the
+# kube_api_inbound hook for a turn the hermes-bridge did not relay. See the
+# module docstring in deploy/docker/patches/apply_api_inbound_count.py.
+#
 # permission_refusal_stop rides it too (#1946, #1943): a worker refused a write
 # by the command policy kept trying the change another way until its step
 # budget ran out; the stock loop guardrails count identical retries and reset on
@@ -2166,6 +2174,8 @@ COPY deploy/docker/patches/apply_kanban_guardrail_exit.py \
      deploy/docker/patches/verify_api_failure_reason_header.py \
      deploy/docker/patches/apply_api_error_header_ctrl.py \
      deploy/docker/patches/verify_api_error_header_ctrl.py \
+     deploy/docker/patches/apply_api_inbound_count.py \
+     deploy/docker/patches/verify_api_inbound_count.py \
      deploy/docker/patches/apply_ssh_shared_master.py \
      deploy/docker/patches/verify_ssh_shared_master.py \
      deploy/docker/patches/apply_cluster_dns_not_local.py \
@@ -2191,6 +2201,7 @@ RUN /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/apply_state_db_sync
     /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/apply_quiet_rate_limit_exit.py /opt/hermes && \
     /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/apply_api_failure_reason_header.py /opt/hermes && \
     /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/apply_api_error_header_ctrl.py /opt/hermes && \
+    /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/apply_api_inbound_count.py /opt/hermes && \
     /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/apply_ssh_shared_master.py /opt/hermes && \
     /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/apply_cluster_dns_not_local.py /opt/hermes && \
     /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/apply_shutdown_diag_names.py /opt/hermes && \
@@ -2214,6 +2225,7 @@ RUN /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/apply_state_db_sync
     grep -q 'kube-agents patch: quiet_rate_limit_exit' /opt/hermes/cli.py && \
     grep -q 'kube-agents patch: api_failure_reason_header' /opt/hermes/gateway/platforms/api_server_openai_routes.py && \
     grep -q 'kube-agents patch: api_error_header_ctrl' /opt/hermes/gateway/platforms/api_server_openai_routes.py && \
+    grep -q 'kube-agents patch: api_inbound_count' /opt/hermes/gateway/platforms/api_server.py && \
     grep -q 'def close_master(self):' /opt/hermes/tools/environments/ssh.py && \
     grep -q '"ServerAliveInterval=15", "-o", "ServerAliveCountMax=3"' /opt/hermes/tools/environments/ssh.py && \
     grep -q 'kube-agents patch: cluster-dns-not-local' /opt/hermes/agent/model_metadata.py && \
@@ -2229,6 +2241,7 @@ RUN /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/apply_state_db_sync
     /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/verify_quiet_rate_limit_exit.py && \
     /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/verify_api_failure_reason_header.py && \
     /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/verify_api_error_header_ctrl.py && \
+    /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/verify_api_inbound_count.py && \
     /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/verify_ssh_shared_master.py && \
     /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/verify_cluster_dns_not_local.py && \
     /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/verify_shutdown_diag_names.py && \

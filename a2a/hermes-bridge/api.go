@@ -109,7 +109,15 @@ const (
 	// behind apiInjectConversationPrefix; no other conversation carries it.
 	// The agent records it per session while KUBEAGENTS_EVAL_RUN_TAGS is on
 	// and ignores it otherwise (deploy/docker/patches/eval_run_tag.py).
-	apiEvalRunHeader            = "X-Kube-Agents-Eval-Run"
+	apiEvalRunHeader = "X-Kube-Agents-Eval-Run"
+	// apiRelayHeader and apiRelayValue mark every turn the bridge relays.
+	// The A2A gateway has already counted that message as a chat message
+	// (or, for the inject door, deliberately not counted it), so the
+	// agent's inbound counter skips a turn carrying the mark and counts
+	// every other API-server turn as a person's
+	// (deploy/docker/patches/apply_api_inbound_count.py).
+	apiRelayHeader              = "X-Kube-Agents-Relay"
+	apiRelayValue               = "hermes-bridge"
 	apiInjectConversationPrefix = "inject:"
 	// apiRateLimitedStatus is the status the server answers when it is
 	// already running its cap of concurrent turns
@@ -704,6 +712,7 @@ func (b *Bridge) apiTurn(run *taskRun, taskCtx context.Context, sessionID, promp
 	req.Header.Set(apiSessionKeyHeader, sessionID)
 	req.Header.Set(apiSessionIDHeader, sessionID)
 	req.Header.Set(apiIdempotencyHeader, key)
+	req.Header.Set(apiRelayHeader, apiRelayValue)
 	if tag := apiEvalRunTag(run.origin); tag != "" {
 		req.Header.Set(apiEvalRunHeader, tag)
 	}

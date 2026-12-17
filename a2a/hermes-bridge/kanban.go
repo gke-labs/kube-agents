@@ -1267,6 +1267,7 @@ func (b *Bridge) apiSynthesisTurn(run *taskRun, taskCtx context.Context, session
 	req.Header.Set(apiSessionKeyHeader, sessionID)
 	req.Header.Set(apiSessionIDHeader, sessionID)
 	req.Header.Set(apiIdempotencyHeader, fmt.Sprintf("%s/synth-%d", taskID, turn))
+	req.Header.Set(apiRelayHeader, apiRelayValue)
 
 	// A refusal before the turn starts is retried in the first half of the
 	// time ctx leaves (apiRunCapDeadlineShare), so a turn the server admits

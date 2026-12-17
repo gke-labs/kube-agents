@@ -38,6 +38,12 @@ _listener = None
 # background thread before the gateway's own modules are loaded, so an import
 # test races it. The subcommand tokens of `hermes [--profile X] gateway run`.
 GATEWAY_SUBCOMMAND = ("gateway", "run")
+# The hook the API-server patch fires once per agent-API turn a person sent:
+# not one the hermes-bridge relayed, whose message the A2A gateway counts
+# (deploy/docker/patches/apply_api_inbound_count.py). Hermes' own
+# pre_gateway_dispatch never runs for an API-server turn.
+API_INBOUND_HOOK = "kube_api_inbound"
+API_INBOUND_PLATFORM = "api_server"
 PROFILE_FLAGS = ("--profile", "-p")
 
 
@@ -54,6 +60,15 @@ def count_inbound(event: Any = None, gateway: Any = None, session_store: Any = N
         REGISTRY.record_inbound(_platform_of(event))
     except Exception as exc:  # noqa: BLE001 -- the count never costs a turn
         logger.error("Error in chat_metrics pre_gateway_dispatch hook: %s", exc, exc_info=True)
+    return None
+
+
+def count_api_inbound(platform: str = API_INBOUND_PLATFORM, **kwargs: Any) -> None:
+    """Count one agent-API turn under the API server's platform."""
+    try:
+        REGISTRY.record_inbound(platform or API_INBOUND_PLATFORM)
+    except Exception as exc:  # noqa: BLE001 -- the count never costs a turn
+        logger.error("Error in chat_metrics %s hook: %s", API_INBOUND_HOOK, exc, exc_info=True)
     return None
 
 
@@ -121,4 +136,5 @@ def start_listener() -> None:
 
 def register(ctx: Any) -> None:
     ctx.register_hook("pre_gateway_dispatch", count_inbound)
+    ctx.register_hook(API_INBOUND_HOOK, count_api_inbound)
     start_listener()

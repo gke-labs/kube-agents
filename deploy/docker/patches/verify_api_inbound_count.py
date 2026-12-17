@@ -1,0 +1,128 @@
+#!/usr/bin/env python3
+"""Build gate for the API-server inbound-count patch.
+
+Run by ``deploy/docker/Dockerfile`` from ``/opt/hermes`` after
+``apply_api_inbound_count.py``. The applier proves its anchor matched once;
+this proves the result behaves. The inserted line sits inside the
+``for method, path, handler in self._http_route_table():`` loop, and the
+appended helper, executed with a stand-in ``invoke_hook``, fires
+``kube_api_inbound`` for an answered person's turn on each counted route, and
+not for a turn carrying the hermes-bridge's relay mark, an answer at or above
+400, or any other route (whose handler it returns unchanged).
+
+Usage::
+
+    cd /opt/hermes && python3 verify_api_inbound_count.py
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import sys
+import types
+from functools import wraps
+from pathlib import Path
+
+HERMES = Path(os.environ.get("HERMES_ROOT", "/opt/hermes"))
+API_SERVER_RELATIVE = "gateway/platforms/api_server.py"
+MARKER = "kube-agents patch: api_inbound_count"
+LOOP_LINE = "for method, path, handler in self._http_route_table():"
+WRAP_LINE = "handler = _kube_count_api_inbound(method, path, handler)"
+HELPER_START = f"# {MARKER}: "
+HOOK = "kube_api_inbound"
+RELAY_HEADER = "X-Kube-Agents-Relay"
+RELAY_VALUE = "hermes-bridge"
+COUNTED = (("POST", "/v1/chat/completions"), ("POST", "/v1/responses"), ("POST", "/v1/runs"))
+UNCOUNTED = (("GET", "/v1/responses/{response_id}"), ("POST", "/api/jobs"), ("GET", "/health"))
+OK_STATUS = 200
+ACCEPTED_STATUS = 202
+CLIENT_ERROR_STATUS = 400
+SERVER_ERROR_STATUS = 502
+FAILURES: list[str] = []
+
+
+def check(ok: bool, what: str) -> None:
+    if not ok:
+        FAILURES.append(what)
+
+
+class _Response:
+    def __init__(self, status: int) -> None:
+        self.status = status
+
+
+class _Request:
+    def __init__(self, headers: dict) -> None:
+        self.headers = headers
+
+
+def _helper_namespace(source: str) -> dict:
+    start = source.find(HELPER_START)
+    if start < 0:
+        raise SystemExit(f"the {MARKER} helper is missing from {API_SERVER_RELATIVE}")
+    namespace = {"wraps": wraps, "logger": logging.getLogger("verify_api_inbound_count")}
+    exec(compile(source[start:], API_SERVER_RELATIVE, "exec"), namespace)  # noqa: S102 -- the patched file
+    return namespace
+
+
+def _fired(namespace: dict, method: str, path: str, status: int, headers: dict) -> list:
+    calls: list = []
+    lifecycle = types.ModuleType("hermes_cli.lifecycle")
+    lifecycle.invoke_hook = lambda name, **kwargs: calls.append((name, kwargs))
+    package = types.ModuleType("hermes_cli")
+    package.lifecycle = lifecycle
+    saved = {k: sys.modules.get(k) for k in ("hermes_cli", "hermes_cli.lifecycle")}
+    sys.modules["hermes_cli"], sys.modules["hermes_cli.lifecycle"] = package, lifecycle
+    try:
+        async def handler(request):
+            return _Response(status)
+
+        wrapped = namespace["_kube_count_api_inbound"](method, path, handler)
+        response = asyncio.run(wrapped(_Request(headers)))
+        check(response.status == status, f"{method} {path}: the wrapper changed the response")
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = v
+    return calls
+
+
+def main() -> int:
+    source = (HERMES / API_SERVER_RELATIVE).read_text()
+    lines = source.splitlines()
+    loop = [i for i, line in enumerate(lines) if line.strip() == LOOP_LINE]
+    check(len(loop) == 1, f"expected one route-table loop, found {len(loop)}")
+    if len(loop) == 1:
+        nxt = lines[loop[0] + 1]
+        check(WRAP_LINE in nxt and MARKER in nxt, "the wrap line does not follow the route-table loop")
+        check(len(nxt) - len(nxt.lstrip()) > len(lines[loop[0]]) - len(lines[loop[0]].lstrip()),
+              "the wrap line is not inside the loop body")
+    namespace = _helper_namespace(source)
+    for method, path in COUNTED:
+        for status in (OK_STATUS, ACCEPTED_STATUS):
+            calls = _fired(namespace, method, path, status, {})
+            check([c[0] for c in calls] == [HOOK], f"{method} {path} {status}: fired {calls}, want one {HOOK}")
+        check(not _fired(namespace, method, path, OK_STATUS, {RELAY_HEADER: RELAY_VALUE}),
+              f"{method} {path}: a relayed turn was counted")
+        check(_fired(namespace, method, path, OK_STATUS, {RELAY_HEADER: "something-else"}) != [],
+              f"{method} {path}: a turn with another relay value was not counted")
+        for status in (CLIENT_ERROR_STATUS, SERVER_ERROR_STATUS):
+            check(not _fired(namespace, method, path, status, {}), f"{method} {path} {status}: an unanswered turn was counted")
+    for method, path in UNCOUNTED:
+        async def handler(request):
+            return _Response(OK_STATUS)
+        check(namespace["_kube_count_api_inbound"](method, path, handler) is handler,
+              f"{method} {path}: an uncounted route was wrapped")
+    for failure in FAILURES:
+        print(f"verify_api_inbound_count: {failure}", file=sys.stderr)
+    if not FAILURES:
+        print("verify_api_inbound_count: ok")
+    return 1 if FAILURES else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
