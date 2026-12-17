@@ -107,7 +107,8 @@ func TestTheStatusOnTheGatewayIsTheBusAndAPing(t *testing.T) {
 
 // The scope page on the gateway: the route's scope answer, asked with the
 // request's login token, mapped into the page's shape, with retiring
-// projects folded into the projects and the watcher not reported.
+// projects left out (as the door's page left out every project not in
+// scope) and the watcher not reported.
 func TestTheScopeOnTheGatewayIsTheRoutesAnswerInThePagesShape(t *testing.T) {
 	two, zero := 2, 0
 	boundary := true
@@ -138,8 +139,8 @@ func TestTheScopeOnTheGatewayIsTheRoutesAnswerInThePagesShape(t *testing.T) {
 	if !got.Present || !got.Boundary || got.ResolvedAt != "2026-12-17T10:00:00Z" || got.MaxProjects != 50 || got.Resolver != "asset-inventory" || got.Notice != "" {
 		t.Fatalf("header: %+v", got)
 	}
-	if len(got.Projects) != 4 || got.Projects[3].ID != "old" || got.Projects[3].State != scopeStateRetiring || got.Projects[3].AbsentSince != "2026-12-16T00:00:00Z" {
-		t.Fatalf("projects %+v, want three in scope then the retiring one", got.Projects)
+	if len(got.Projects) != 3 {
+		t.Fatalf("projects %+v, want the three in scope and not the retiring one", got.Projects)
 	}
 	if p := got.Projects[0]; len(p.ClusterRows) != 2 || p.ClusterRows[0].Name != "a" || !p.ClusterRows[0].Ready || p.ClusterRows[0].Profile != "" || p.State != stateInScope {
 		t.Fatalf("management project: %+v", p)
@@ -150,7 +151,7 @@ func TestTheScopeOnTheGatewayIsTheRoutesAnswerInThePagesShape(t *testing.T) {
 	if p := got.Projects[2]; p.Outcome != outcomeOK || p.Clusters != nil {
 		t.Fatalf("unlisted explicit project: %+v", p)
 	}
-	if len(got.Clusters) != 2 || got.Summary.TotalProjects != 4 || got.Summary.ErrorProjects != 1 || got.Summary.TotalClusters != 2 {
+	if len(got.Clusters) != 2 || got.Summary.TotalProjects != 3 || got.Summary.OKProjects != 2 || got.Summary.ErrorProjects != 1 || got.Summary.TotalClusters != 2 {
 		t.Fatalf("clusters %d, summary %+v", len(got.Clusters), got.Summary)
 	}
 	if len(got.Containers) != 1 || got.Containers[0].Remediation == "" {
@@ -184,6 +185,11 @@ func TestTheScopeOnTheGatewayWithoutAScope(t *testing.T) {
 	if !strings.Contains(got.Notice, "your login was refused") || scopeAsks != 1 {
 		t.Fatalf("refused: notice %q", got.Notice)
 	}
+	// The gateway answered, so it is up: the watcher reads not reported,
+	// never unreachable.
+	if got.EventWatcher.Status != watcherStatusUnknown {
+		t.Fatalf("refused: watcher %+v, want unknown", got.EventWatcher)
+	}
 	silent := gatewayServer(t, nil)
 	got = getJSON[scopeResponse](t, silent, "/api/scope", "Bearer tok")
 	if got.EventWatcher.Status != watcherStatusUnreachable || got.EventWatcher.Detail != errConsoleReadSilent.Error() {
@@ -192,7 +198,7 @@ func TestTheScopeOnTheGatewayWithoutAScope(t *testing.T) {
 }
 
 // The environment on the gateway has no Hermes version and never asks
-// Hermes for one; with the door off it still does.
+// Hermes for one (noHermes fails the test on any Hermes request).
 func TestTheEnvironmentOnTheGatewayHasNoHermesVersion(t *testing.T) {
 	srv := gatewayServer(t, nil)
 	rec := serve(srv.routes(), httptest.NewRequest(http.MethodGet, "http://localhost:8080/api/environment", nil))
@@ -234,28 +240,87 @@ console.log(JSON.stringify({
 	}
 }
 
-// The environment card leaves the Hermes row out when the console reports
-// no Hermes version (on the A2A gateway), and keeps it when it does.
-func TestTheEnvironmentCardLeavesHermesOutWithoutAVersion(t *testing.T) {
+// The environment card leaves the Hermes row out on the gateway door when
+// the console reports no Hermes version, and keeps it otherwise: on the
+// agent API door it shows as before, "Hermes ?" when unknown.
+func TestTheEnvironmentCardLeavesHermesOutOnTheGateway(t *testing.T) {
 	script := `const el = { innerHTML: "" };
 const $ = () => el;
 const releaseHtml = () => "r";
 const fmtDate = d => d || "";
 let lastEnvironment = null;
-` + pageJS(t, "escapeHtml", "renderEnvironment") + `
-lastEnvironment = { versions: { kubernetes: "v1.33" } };
-renderEnvironment();
-const gateway = el.innerHTML;
-lastEnvironment = { versions: { kubernetes: "v1.33", hermes: "0.9.1" } };
-renderEnvironment();
-const door = el.innerHTML;
+` + pageJS(t, "escapeHtml", "consoleDoor", "gatewayDoor", "renderEnvironment") + `
+const card = (door, versions) => { consoleDoor = door; lastEnvironment = { versions }; renderEnvironment(); return el.innerHTML; };
+const gateway = card("gateway", { kubernetes: "v1.33" });
+const doorUnknown = card("agent-api", { kubernetes: "v1.33" });
+const doorKnown = card("agent-api", { kubernetes: "v1.33", hermes: "0.9.1" });
 console.log(JSON.stringify({
   gatewayHasNoHermes: !gateway.includes("Hermes") && !gateway.includes("Agent runtime"),
-  doorHasHermes: door.includes("Hermes 0.9.1"),
+  doorKeepsUnknown: doorUnknown.includes("Hermes ?"),
+  doorHasHermes: doorKnown.includes("Hermes 0.9.1"),
 }));
 `
-	want := `{"gatewayHasNoHermes":true,"doorHasHermes":true}`
+	want := `{"gatewayHasNoHermes":true,"doorKeepsUnknown":true,"doorHasHermes":true}`
 	if got := runPageJS(t, script); got != want {
 		t.Fatalf("environment card = %s, want %s", got, want)
+	}
+}
+
+// The scope section puts the gateway's notice (no login, a refusal, a
+// trimmed scope) above the roster, and nothing when there is none.
+func TestTheScopeSectionShowsTheGatewaysNotice(t *testing.T) {
+	script := `const els = { "roster-scope": { innerHTML: "" }, "about-scope": { innerHTML: "" } };
+const $ = id => els[id] || null;
+const renderScopeRosterHtml = () => "ROSTER";
+let lastScope = null;
+` + pageJS(t, "escapeHtml", "renderScopeSection") + `
+lastScope = { notice: "Sign in <now>" };
+renderScopeSection();
+const withNotice = els["roster-scope"].innerHTML, about = els["about-scope"].innerHTML;
+lastScope = { projects: [] };
+renderScopeSection();
+const without = els["roster-scope"].innerHTML;
+console.log(JSON.stringify({
+  noticeFirst: withNotice.startsWith('<div class="roster-card">') && withNotice.includes("Sign in &lt;now&gt;") && withNotice.endsWith("ROSTER"),
+  aboutToo: about === withNotice,
+  noneWithout: without === "ROSTER",
+}));
+`
+	want := `{"noticeFirst":true,"aboutToo":true,"noneWithout":true}`
+	if got := runPageJS(t, script); got != want {
+		t.Fatalf("scope section = %s, want %s", got, want)
+	}
+}
+
+// A trimmed scope says so; an answer with no project falls back to the
+// install's own cluster, as the door's page did; an answer with neither a
+// scope nor a code says the gateway answered without one, and the gateway
+// still reads as up.
+func TestTheScopeOnTheGatewaySaysWhatIsMissing(t *testing.T) {
+	var answer lib.ConsoleReadAnswer
+	srv := gatewayServer(t, func(op string, _ lib.ConsoleReadAsk) lib.ConsoleReadAnswer {
+		if op == lib.ConsoleReadScope {
+			return answer
+		}
+		return lib.ConsoleReadAnswer{}
+	})
+	srv.cfg.ProjectID, srv.cfg.ClusterName = "home-proj", "home"
+
+	answer = lib.ConsoleReadAnswer{Scope: &lib.ConsoleScope{Present: true, ProjectsTruncated: true,
+		Projects: []lib.ConsoleScopeProject{{ID: "p1", Via: []string{"explicit"}}}}}
+	if got := getJSON[scopeResponse](t, srv, "/api/scope", "Bearer tok"); got.Notice != scopeTruncatedNotice {
+		t.Fatalf("truncated: notice %q", got.Notice)
+	}
+
+	answer = lib.ConsoleReadAnswer{Scope: &lib.ConsoleScope{Present: false, Projects: []lib.ConsoleScopeProject{}}}
+	got := getJSON[scopeResponse](t, srv, "/api/scope", "Bearer tok")
+	if len(got.Projects) != 1 || got.Projects[0].ID != "home-proj" || len(got.Clusters) != 1 || got.Clusters[0].Name != "home" {
+		t.Fatalf("no projects: %+v, want the install's own cluster", got.Projects)
+	}
+
+	answer = lib.ConsoleReadAnswer{}
+	got = getJSON[scopeResponse](t, srv, "/api/scope", "Bearer tok")
+	if got.Notice != scopeMissingNotice || got.EventWatcher.Status != watcherStatusUnknown {
+		t.Fatalf("no scope: notice %q, watcher %+v", got.Notice, got.EventWatcher)
 	}
 }

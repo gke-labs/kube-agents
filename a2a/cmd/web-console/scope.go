@@ -24,6 +24,10 @@ limitations under the License.
 // the snapshot file has not been written yet, the handler falls back to the
 // existing /health probe and reports the host cluster from the console's own
 // config, so the #alerts empty-state banner and drawers always render.
+//
+// With the console door on (WEB_CONSOLE_GATEWAY_TURNS), the page reads the
+// A2A gateway's scope answer instead, mapped into the same shape
+// (scope_gateway.go, #9348).
 
 package main
 

@@ -2725,6 +2725,10 @@ webConsole:
   # conversation before sending again. Roll the gateway before turning this
   # on. Replies into the agent's own
   # sessions (event triage, scheduled checks) stay on the agent API door.
+  # The status chip, the scope page and the environment card also read the
+  # gateway then (#9348): health is the bus connection and a ping, the scope
+  # is the gateway's (it needs a login; a port-forward gets a notice), the
+  # event watcher shows as not reported, and the Hermes version is left out.
   gatewayTurns: false
   # GET /api/environment and PlatformAgent state: versions, install and
   # last-rollout dates, and counts of nodes, namespaces, pods and controllers

@@ -3,6 +3,7 @@ package gateway
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
@@ -26,13 +27,17 @@ func csProject(sc lib.ConsoleScope, id string) (lib.ConsoleScopeProject, bool) {
 	return lib.ConsoleScopeProject{}, false
 }
 
-// No scope file: present false, empty lists that encode as [], as the door
-// answered with no snapshot.
-func TestTheConsoleScopeWithNoDeclarationIsEmpty(t *testing.T) {
-	sc := buildConsoleScope(nil, nil, nil, "mgmt")
-	got, _ := json.Marshal(sc)
-	if string(got) != `{"present":false,"projects":[],"clusters":[]}` {
+// No scope file: present false with the management project alone, so the
+// page still shows the install's own project; with no management project
+// either, empty lists that encode as [].
+func TestTheConsoleScopeWithNoDeclarationIsTheManagementProject(t *testing.T) {
+	got, _ := json.Marshal(buildConsoleScope(nil, nil, nil, "mgmt"))
+	if string(got) != `{"present":false,"projects":[{"id":"mgmt","via":["management"]}],"clusters":[]}` {
 		t.Fatalf("no declaration: %s", got)
+	}
+	got, _ = json.Marshal(buildConsoleScope(nil, nil, nil, ""))
+	if string(got) != `{"present":false,"projects":[],"clusters":[]}` {
+		t.Fatalf("no declaration, no management project: %s", got)
 	}
 }
 
@@ -43,7 +48,7 @@ func TestTheConsoleScopeWithNoDeclarationIsEmpty(t *testing.T) {
 func TestTheConsoleScopeJoinsTheDeclarationAndTheResolvedDocument(t *testing.T) {
 	decl := csDecl(t, `{"present":true,"projects":["e1","e2","gone"],"folders":["123"],"maxProjects":50,
 		"exclude":{"projects":["gone","r-out"],"clusters":[{"projectId":"e1","location":"us-central1","clusterName":"skip"}]}}`)
-	doc := &resolvedScope{V: resolvedScopeVersion, State: resolvedScopeStateOK, ResolvedAt: "2026-12-17T10:00:00Z",
+	doc := &resolvedScope{V: resolvedScopeVersion, State: resolvedScopeStateOK, ResolvedAt: "2026-12-17T10:00:00Z", MemberHash: memberHash(decl),
 		Projects: []resolvedRow{{ID: "r1", Via: []string{"folders/123"}, Outcome: "ok"}, {ID: "r2", Via: []string{"folders/123"}, Outcome: "denied"}, {ID: "e1", Via: []string{"folders/123"}, Outcome: "ok"}, {ID: "r-out", Via: []string{"folders/123"}, Outcome: "ok"}}}
 	listing := map[string]resolvedClusters{
 		"e1":   {At: "2026-12-17T10:00:00Z", Clusters: [][]string{{"us-central1", "a"}, {"us-central1", "skip"}}},
@@ -87,8 +92,11 @@ func TestTheConsoleScopeIgnoresADocumentItCannotTrust(t *testing.T) {
 	decl := csDecl(t, `{"present":true,"projects":["e1"],"organizations":["9"]}`)
 	for name, doc := range map[string]*resolvedScope{
 		"error state":   {V: resolvedScopeVersion, State: "error", ResolvedAt: "x", Projects: []resolvedRow{{ID: "r1", Outcome: "ok"}}},
-		"other version": {V: resolvedScopeVersion + 1, State: resolvedScopeStateOK, ResolvedAt: "x", Projects: []resolvedRow{{ID: "r1", Outcome: "ok"}}},
-		"none":          nil,
+		"other version": {V: resolvedScopeVersion + 1, State: resolvedScopeStateOK, ResolvedAt: "x", MemberHash: memberHash(decl), Projects: []resolvedRow{{ID: "r1", Outcome: "ok"}}},
+		// Resolved from another declaration (a folder since removed): its
+		// rows are stale, as admission reads them.
+		"stale member hash": {V: resolvedScopeVersion, State: resolvedScopeStateOK, ResolvedAt: "x", MemberHash: "sha256:other", Projects: []resolvedRow{{ID: "r1", Outcome: "ok"}}},
+		"none":              nil,
 	} {
 		sc := buildConsoleScope(decl, doc, nil, "")
 		if _, ok := csProject(sc, "r1"); ok || sc.ResolvedAt != "" || len(sc.Projects) != 1 || sc.MaxProjects != defaultScopeMaxProjects || sc.Resolver != "asset-inventory" {
@@ -111,5 +119,54 @@ func TestTheConsoleScopeBoundsItsClusterList(t *testing.T) {
 	sc := buildConsoleScope(csDecl(t, `{"present":true,"projects":["e1"]}`), nil, map[string]resolvedClusters{"e1": {Clusters: pairs}}, "")
 	if len(sc.Clusters) != lib.ConsoleScopeClustersMax || !sc.ClustersTruncated || *sc.Projects[0].Clusters != len(pairs) {
 		t.Fatalf("%d clusters, truncated %v, count %d", len(sc.Clusters), sc.ClustersTruncated, *sc.Projects[0].Clusters)
+	}
+}
+
+// Exclusion is the gateway's own rule: shell globs and IDs, and never the
+// management project; an entry that can't compile excludes what it touches.
+func TestTheConsoleScopeExcludesAsTheGatewayAdmits(t *testing.T) {
+	decl := csDecl(t, `{"present":true,"projects":["sbx-1","prod-1","mgmt"],"exclude":{"projects":["sbx-*","mgmt"]}}`)
+	sc := buildConsoleScope(decl, nil, nil, "mgmt")
+	var ids []string
+	for _, p := range sc.Projects {
+		ids = append(ids, p.ID)
+	}
+	if fmt.Sprint(ids) != "[mgmt prod-1]" {
+		t.Fatalf("projects %v, want [mgmt prod-1]: the glob drops sbx-1, and the management project is never excluded", ids)
+	}
+	for _, id := range []string{"sbx-1", "prod-1"} {
+		hit, err := projectExcluded(id, decl.Exclude.Projects)
+		if _, shown := csProject(sc, id); err != nil || shown == hit {
+			t.Fatalf("%s: shown %v but the gateway's exclusion says %v (%v)", id, shown, hit, err)
+		}
+	}
+}
+
+// The encoded scope stays under its byte bound at the widest a declaration
+// allows (thousands of projects with long via lists, a full cluster list),
+// trimming clusters and then projects and saying so.
+func TestTheConsoleScopeStaysUnderTheBusBound(t *testing.T) {
+	long := strings.Repeat("x", 30)
+	sc := lib.ConsoleScope{Present: true}
+	for i := 0; i < 5100; i++ {
+		n := 3
+		sc.Projects = append(sc.Projects, lib.ConsoleScopeProject{ID: fmt.Sprintf("project-%s-%d", long, i),
+			Via: []string{"folders/" + long, "organizations/" + long, "metricsScopes/" + long}, Outcome: "ok", Clusters: &n})
+	}
+	for i := 0; i < lib.ConsoleScopeClustersMax; i++ {
+		sc.Clusters = append(sc.Clusters, lib.ScopeCluster{Project: "project-" + long, Location: "us-central1-a", Cluster: fmt.Sprintf("cluster-%s-%d", long, i)})
+	}
+	boundConsoleScope(&sc)
+	b, _ := json.Marshal(lib.ConsoleReadAnswer{Scope: &sc})
+	if len(b) > lib.ConsoleScopeMaxBytes+1024 || len(b) >= 1<<20 {
+		t.Fatalf("encoded answer is %d bytes, over the bound", len(b))
+	}
+	if !sc.ProjectsTruncated || !sc.ClustersTruncated || len(sc.Projects) == 0 {
+		t.Fatalf("truncated projects %v (%d left), clusters %v", sc.ProjectsTruncated, len(sc.Projects), sc.ClustersTruncated)
+	}
+	small := lib.ConsoleScope{Projects: []lib.ConsoleScopeProject{{ID: "p"}}, Clusters: []lib.ScopeCluster{{Project: "p"}}}
+	boundConsoleScope(&small)
+	if small.ProjectsTruncated || small.ClustersTruncated || len(small.Projects) != 1 || len(small.Clusters) != 1 {
+		t.Fatalf("a small scope was trimmed: %+v", small)
 	}
 }

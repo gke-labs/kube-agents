@@ -22,7 +22,9 @@ import (
 // conversations that person owns (SessionRecord.Owner), on the reply subject
 // the ask names in a2a.console.reply.>. A refused or unchecked token, an ask naming a conversation someone
 // else owns or none owns, and an ask with no token setting all get a refusal
-// and nothing about any conversation.
+// and nothing about any conversation. Two asks read no person's records
+// (#9348): the install's scope, which any verified login may read, and a
+// ping, which needs no login and answers only that the route is up.
 
 const (
 	consoleReadRetry   = 10 * time.Second
@@ -60,23 +62,13 @@ func (g *Gateway) startConsoleReads(ctx context.Context) {
 					g.log.Info("console read ask dropped: unknown op, or a reply subject outside a2a.console.reply.>", "subject", m.Subject)
 					return
 				}
-				if op == lib.ConsoleReadPing {
-					// Answered here, with no read and no slot taken, so a
-					// burst of pings can't crowd out a person's reads.
-					g.respondConsoleRead(m, consolePingAnswer())
-					return
-				}
-				if inFlight.Add(1) > consoleReadInFlight {
-					inFlight.Add(-1)
-					g.respondConsoleRead(m, lib.ConsoleReadAnswer{Code: lib.ConsoleReadUnavailable, Message: "the gateway is answering too many console reads; try again"})
-					return
-				}
-				go func(m *nats.Msg) {
-					defer inFlight.Add(-1)
-					actx, cancel := context.WithTimeout(ctx, consoleReadTimeout)
-					defer cancel()
-					g.respondConsoleRead(m, g.handleConsoleRead(actx, op, m.Data))
-				}(m)
+				dispatchConsoleRead(op, &inFlight,
+					func(ans lib.ConsoleReadAnswer) { g.respondConsoleRead(m, ans) },
+					func() lib.ConsoleReadAnswer {
+						actx, cancel := context.WithTimeout(ctx, consoleReadTimeout)
+						defer cancel()
+						return g.handleConsoleRead(actx, op, m.Data)
+					})
 			})
 			if err == nil {
 				select {
@@ -95,6 +87,27 @@ func (g *Gateway) startConsoleReads(ctx context.Context) {
 			case <-time.After(consoleReadRetry):
 			}
 		}
+	}()
+}
+
+// dispatchConsoleRead decides how one ask is answered. A ping is answered at
+// once, with no read and no slot taken, so a burst of pings can't crowd out a
+// person's reads (#9348). Any other ask takes one of consoleReadInFlight
+// slots and runs on its own goroutine; past the bound it is answered
+// unavailable rather than queued behind a TASKS read.
+func dispatchConsoleRead(op string, inFlight *atomic.Int32, respond func(lib.ConsoleReadAnswer), run func() lib.ConsoleReadAnswer) {
+	if op == lib.ConsoleReadPing {
+		respond(consolePingAnswer())
+		return
+	}
+	if inFlight.Add(1) > consoleReadInFlight {
+		inFlight.Add(-1)
+		respond(lib.ConsoleReadAnswer{Code: lib.ConsoleReadUnavailable, Message: "the gateway is answering too many console reads; try again"})
+		return
+	}
+	go func() {
+		defer inFlight.Add(-1)
+		respond(run())
 	}()
 }
 
@@ -188,6 +201,7 @@ func consoleRead(ctx context.Context, identity *identitytoken.Verifier, ps *Pseu
 		if err != nil {
 			return lib.ConsoleReadAnswer{Code: lib.ConsoleReadUnavailable, Message: "the gateway could not read the install's scope; try again"}
 		}
+		boundConsoleScope(&sc)
 		return lib.ConsoleReadAnswer{Scope: &sc}
 	case lib.ConsoleReadScheduled, lib.ConsoleReadAlerts:
 		return consoleReports(ctx, r, person, op, ask.Limit)

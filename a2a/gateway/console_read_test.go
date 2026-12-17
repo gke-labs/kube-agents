@@ -12,6 +12,7 @@ import (
 	"errors"
 	"log/slog"
 	"math/big"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -605,5 +606,24 @@ func TestTheConsoleScopeReadTakesAnyVerifiedLoginAndNothingLess(t *testing.T) {
 	ans := consoleRead(context.Background(), keys.v, crPS, fakeConsoleReader{scopeErr: errors.New("boom")}, lib.ConsoleReadScope, crAsk(t, lib.ConsoleReadAsk{Token: keys.token(t, "alice", nil)}))
 	if ans.Code != lib.ConsoleReadUnavailable || ans.Scope != nil {
 		t.Fatalf("a failed scope read: %+v, want unavailable", ans)
+	}
+}
+
+// A ping is answered even with every read slot taken, and takes none; any
+// other ask past the bound is answered unavailable without running (#9348).
+func TestAConsolePingIsAnsweredWithEveryReadSlotTaken(t *testing.T) {
+	var inFlight atomic.Int32
+	inFlight.Store(consoleReadInFlight)
+	var got []lib.ConsoleReadAnswer
+	respond := func(a lib.ConsoleReadAnswer) { got = append(got, a) }
+	ran := false
+	run := func() lib.ConsoleReadAnswer { ran = true; return lib.ConsoleReadAnswer{} }
+	dispatchConsoleRead(lib.ConsoleReadPing, &inFlight, respond, run)
+	if len(got) != 1 || got[0].Code != "" || ran || inFlight.Load() != consoleReadInFlight {
+		t.Fatalf("ping with the slots full: answers %+v, ran %v, in flight %d", got, ran, inFlight.Load())
+	}
+	dispatchConsoleRead(lib.ConsoleReadConversations, &inFlight, respond, run)
+	if len(got) != 2 || got[1].Code != lib.ConsoleReadUnavailable || ran || inFlight.Load() != consoleReadInFlight {
+		t.Fatalf("a read with the slots full: answers %+v, ran %v, in flight %d", got, ran, inFlight.Load())
 	}
 }

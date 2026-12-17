@@ -19,6 +19,10 @@ const (
 	// consolePingTimeout bounds the status chip's ping. A gateway that
 	// doesn't answer in this long reads as not answering.
 	consolePingTimeout = 2 * time.Second
+	// consoleScopeReadTimeout bounds the scope ask inside scopeTimeout, so
+	// a gateway that doesn't answer reads as not answering (perhaps older
+	// than this console) rather than as the request's own deadline.
+	consoleScopeReadTimeout = scopeTimeout - time.Second
 
 	gatewayHealthyDetail     = "the A2A gateway answered"
 	gatewayBusDownDetail     = "the web console is not connected to the A2A bus"
@@ -26,9 +30,10 @@ const (
 	gatewayUnaskablePrefix   = "the A2A gateway could not be asked: "
 	scopeNeedsLoginNotice    = "Sign in through the install's login to see its scope."
 	scopeRefusedNoticePrefix = "The A2A gateway did not answer the scope: "
+	scopeMissingNotice       = "The A2A gateway answered without a scope."
+	scopeTruncatedNotice     = "The scope is too large to show whole; some projects or clusters are left out."
 	watcherStatusUnknown     = "unknown"
 	watcherNotReportedDetail = "The event watcher's status isn't reported through the A2A gateway yet."
-	scopeStateRetiring       = "retiring"
 )
 
 // gatewayHealth is the status chip on the gateway: healthy when the bus is
@@ -68,11 +73,20 @@ func (s *server) readGatewayScope(ctx context.Context, token string, now time.Ti
 		out.Notice = scopeNeedsLoginNotice
 		return out
 	}
-	ans, err := s.door.read(ctx, lib.ConsoleReadScope, lib.ConsoleReadAsk{Token: token}, 0)
+	ans, err := s.door.read(ctx, lib.ConsoleReadScope, lib.ConsoleReadAsk{Token: token}, consoleScopeReadTimeout)
 	var refusal *consoleReadRefusal
 	switch {
 	case err == nil && ans.Scope != nil:
-		return gatewayScopeResponse(s.cfg, ans.Scope, true, gatewayHealthyDetail, now)
+		out := gatewayScopeResponse(s.cfg, ans.Scope, true, gatewayHealthyDetail, now)
+		if ans.Scope.ClustersTruncated || ans.Scope.ProjectsTruncated {
+			out.Notice = scopeTruncatedNotice
+		}
+		return out
+	case err == nil:
+		// An answer with neither a scope nor a code: the gateway is up.
+		out := gatewayScopeResponse(s.cfg, nil, true, gatewayHealthyDetail, now)
+		out.Notice = scopeMissingNotice
+		return out
 	case errors.As(err, &refusal):
 		// The gateway answered, so it is up; the scope is what it refused.
 		out := gatewayScopeResponse(s.cfg, nil, true, gatewayHealthyDetail, now)
@@ -87,12 +101,13 @@ func (s *server) readGatewayScope(ctx context.Context, token string, now time.Ti
 // scopeResponse, so the page reads one shape on either door. The gateway
 // names no per-cluster profiles (the platform agent's own, gone with it), so
 // the profile columns are empty and every listed cluster is ready. Retiring
-// projects (#10228) are folded into the projects as rows in state retiring,
-// as the door's snapshot listed them. The event watcher isn't reported on the
-// gateway yet (#10224). With no answer, the page gets the install's own
-// cluster from the console's settings, as buildScopeResponse does.
+// projects (#10228) are left out, as buildScopeResponse leaves out every
+// project not in scope. The event watcher isn't reported on the gateway yet
+// (#10224). With no answer, or an answer with no project, the page gets the
+// install's own cluster from the console's settings, as buildScopeResponse
+// does.
 func gatewayScopeResponse(cfg config, sc *lib.ConsoleScope, healthy bool, detail string, now time.Time) scopeResponse {
-	if sc == nil {
+	if sc == nil || len(sc.Projects) == 0 {
 		out := buildScopeResponse(cfg, upstreamScopePayload{}, false, healthy, detail, now)
 		out.EventWatcher = gatewayWatcherStatus(healthy, detail)
 		return out
@@ -137,15 +152,6 @@ func gatewayScopeResponse(cfg config, sc *lib.ConsoleScope, healthy bool, detail
 			Profiles: []string{}, ClusterRows: rows, Remediation: remedy,
 		})
 		out.Clusters = append(out.Clusters, rows...)
-	}
-	for _, r := range sc.Retiring {
-		via := r.Via
-		if via == nil {
-			via = []string{}
-		}
-		out.Projects = append(out.Projects, scopeProjectRow{
-			ID: r.ID, Via: via, Outcome: outcomeOK, State: scopeStateRetiring, Profiles: []string{}, AbsentSince: r.AbsentSince,
-		})
 	}
 	for _, c := range sc.Containers {
 		if c.ID == "" {

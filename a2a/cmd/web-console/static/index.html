@@ -8106,10 +8106,10 @@
           c = env.counts || {};
         const rows = [
           ["kube-agents", releaseHtml()],
-          // No Hermes version on the A2A gateway (#9348): the row is left out.
-          ...(v.hermes
-            ? [["Agent runtime", `Hermes ${escapeHtml(v.hermes)}`]]
-            : []),
+          // No Hermes on the A2A gateway (#9348): the row is left out there.
+          ...(gatewayDoor() && !v.hermes
+            ? []
+            : [["Agent runtime", `Hermes ${escapeHtml(v.hermes || "?")}`]]),
           ["Installed", escapeHtml(fmtDate(inst.installed_at))],
           [
             "Last upgrade / rollout",
@@ -9992,7 +9992,8 @@
           ["latest", "behind", "ahead"].includes(lastRelease.status)
         )
           lines.push(`- Release check: ${lastRelease.detail}`);
-        if (v.hermes) lines.push(`- Agent runtime: Hermes ${v.hermes}`);
+        if (!gatewayDoor() || v.hermes)
+          lines.push(`- Agent runtime: Hermes ${v.hermes || "?"}`);
         lines.push(`- Installed: ${fmtDate(inst.installed_at)}`);
         lines.push(
           `- Last upgrade / rollout: ${fmtDate(inst.last_rollout_at)}${inst.phase ? ` · PlatformAgent ${inst.phase}, generation ${inst.generation}` : ""}`,

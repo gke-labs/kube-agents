@@ -11,9 +11,11 @@ import (
 // The console read route (#9208): the web console server asks the gateway for
 // one person's conversations, a conversation's metadata or its transcript,
 // and the gateway answers in a2a.console.reply.>, bounded by the person the
-// forwarded login token names. The web console's bus principal is the only
-// publisher on the asks and holds no other read of the bus; every principal
-// that reads a2a.> is denied the asks, since each carries a login token.
+// forwarded login token names, plus the install's scope for any verified
+// login and a ping that needs none (#9348). The web console's bus principal
+// is the only publisher on the asks and holds no other read of the bus;
+// every principal that reads a2a.> is denied the asks, since they carry
+// login tokens.
 const (
 	// ConsoleReadPrefix starts every ask: a2a.console.read.<op>.
 	ConsoleReadPrefix = "a2a.console.read."
@@ -41,9 +43,13 @@ const (
 	// reach, as the gateway reads it. Any verified login may read it, the
 	// read floor, which is what the agent API door showed signed-in people.
 	ConsoleReadScope = "scope"
-	// ConsoleScopeClustersMax bounds the clusters one scope answer lists, so
-	// it stays under the bus's 1MiB message; past it ClustersTruncated is set.
+	// ConsoleScopeClustersMax bounds the clusters one scope answer lists;
+	// past it ClustersTruncated is set. ConsoleScopeMaxBytes bounds the
+	// encoded scope, under the bus's 1MiB message with room for the
+	// answer around it: past it the gateway drops clusters, then projects,
+	// from the end, and sets the matching Truncated flag.
 	ConsoleScopeClustersMax = 2000
+	ConsoleScopeMaxBytes    = 768 << 10
 
 	// ConsoleReadMaxBytes bounds an ask: a login token and a conversation key.
 	ConsoleReadMaxBytes = 32 << 10
@@ -234,8 +240,11 @@ type ConsoleScope struct {
 	Resolver string                `json:"resolver,omitempty"`
 	Projects []ConsoleScopeProject `json:"projects"`
 	Clusters []ScopeCluster        `json:"clusters"`
-	// ClustersTruncated: Clusters stopped at ConsoleScopeClustersMax.
+	// ClustersTruncated: Clusters stopped short of every listed cluster,
+	// at ConsoleScopeClustersMax or the byte bound. ProjectsTruncated:
+	// Projects stopped short at the byte bound.
 	ClustersTruncated bool `json:"clustersTruncated,omitempty"`
+	ProjectsTruncated bool `json:"projectsTruncated,omitempty"`
 
 	// The scope publisher's display fields (#10228), absent until it
 	// publishes them.

@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"encoding/json"
 	"errors"
 	"slices"
 
@@ -22,9 +23,10 @@ const (
 )
 
 // consoleScope reads the declaration and the resolved document and builds the
-// answer. An install with no scope file answers Present false and nothing
-// else, as the door did with no snapshot; a scope file that can't be read is
-// an error, which the route answers unavailable.
+// answer. An install with no scope file answers Present false with the
+// management project alone, so the page still shows the install's own
+// project; a scope file that can't be read is an error, which the route
+// answers unavailable.
 func (g *Gateway) consoleScope() (lib.ConsoleScope, error) {
 	decl, err := loadScope(g.cfg.ScopeFile)
 	if errors.Is(err, errNoScopeFile) {
@@ -50,27 +52,38 @@ func (g *Gateway) consoleScope() (lib.ConsoleScope, error) {
 // buildConsoleScope is the answer from what consoleScope read. Projects are
 // the management project, then the declared explicit projects not excluded,
 // then the resolved document's rows (which never repeat those two: the
-// publisher gives them no row), each once. A project's cluster count and its
-// clusters come from the document's listings, less the declared cluster
-// exclusions; a project no listing has read has no count.
+// publisher gives them no row), each once. Exclusion is the gateway's own
+// rule (projectExcluded: IDs, shell globs and numbers; an entry that can't
+// be compiled excludes everything it might have meant, failing closed), and
+// the management project is never excluded, as checkTargetScope treats it.
+// The document's rows count only while it was resolved from this declaration
+// (its member hash), as admission reads it; a stale one gives no rows. A
+// project's cluster count and its clusters come from the document's
+// listings, less the declared cluster exclusions; a project no listing has
+// read has no count.
 func buildConsoleScope(decl *scopeDeclaration, doc *resolvedScope, listing map[string]resolvedClusters, management string) lib.ConsoleScope {
 	out := lib.ConsoleScope{Projects: []lib.ConsoleScopeProject{}, Clusters: []lib.ScopeCluster{}}
 	if decl == nil {
+		// No scope declared: the install's own project, as the page's
+		// fallback has always shown it.
+		if management != "" {
+			out.Projects = append(out.Projects, lib.ConsoleScopeProject{ID: management, Via: []string{consoleScopeViaManagement}})
+		}
 		return out
 	}
 	out.Present = decl.Present
-	out.MaxProjects = defaultScopeMaxProjects
-	if decl.MaxProjects != nil {
-		out.MaxProjects = *decl.MaxProjects
-	}
+	out.MaxProjects = scopeMaxProjects(decl)
 	out.Resolver = consoleScopeResolverExpl
 	if len(decl.Folders) > 0 || len(decl.Organizations) > 0 {
 		out.Resolver = consoleScopeResolverAsset
 	}
 
-	excludedProject := map[string]bool{}
-	for _, p := range decl.Exclude.Projects {
-		excludedProject[p] = true
+	excluded := func(id string) bool {
+		if id == management {
+			return false
+		}
+		hit, err := projectExcluded(id, decl.Exclude.Projects)
+		return hit || err != nil
 	}
 	excludedCluster := map[lib.ScopeCluster]bool{}
 	for _, c := range decl.Exclude.Clusters {
@@ -79,7 +92,7 @@ func buildConsoleScope(decl *scopeDeclaration, doc *resolvedScope, listing map[s
 
 	seen := map[string]bool{}
 	add := func(id string, via []string, outcome string) {
-		if id == "" || seen[id] || excludedProject[id] {
+		if id == "" || seen[id] || excluded(id) {
 			return
 		}
 		seen[id] = true
@@ -111,11 +124,43 @@ func buildConsoleScope(decl *scopeDeclaration, doc *resolvedScope, listing map[s
 	for _, id := range decl.Projects {
 		add(id, []string{consoleScopeViaExplicit}, "")
 	}
-	if doc != nil && doc.V == resolvedScopeVersion && doc.State == resolvedScopeStateOK {
+	if doc != nil && doc.V == resolvedScopeVersion && doc.State == resolvedScopeStateOK && doc.MemberHash == memberHash(decl) {
 		out.ResolvedAt = doc.ResolvedAt
 		for _, row := range doc.Projects {
 			add(row.ID, slices.Clone(row.Via), row.Outcome)
 		}
 	}
 	return out
+}
+
+// boundConsoleScope trims sc until it encodes within lib.ConsoleScopeMaxBytes,
+// so the answer fits one bus message: clusters first, from the end, then
+// projects, keeping the share that fits, with the matching Truncated flag
+// set. A
+// declaration may admit thousands of projects (maxProjects), each with its
+// own via list, and an answer the bus refuses would reach the console as
+// silence.
+func boundConsoleScope(sc *lib.ConsoleScope) {
+	for {
+		b, err := json.Marshal(sc)
+		if err != nil || len(b) <= lib.ConsoleScopeMaxBytes {
+			return
+		}
+		// Keep the share of entries that fits, a little under, so a pass or
+		// two settles it; at least one entry goes each pass.
+		keep := func(n int) int {
+			k := int(float64(n) * float64(lib.ConsoleScopeMaxBytes) / float64(len(b)) * 0.95)
+			return min(k, n-1)
+		}
+		switch {
+		case len(sc.Clusters) > 0:
+			sc.Clusters = sc.Clusters[:max(keep(len(sc.Clusters)), 0)]
+			sc.ClustersTruncated = true
+		case len(sc.Projects) > 0:
+			sc.Projects = sc.Projects[:max(keep(len(sc.Projects)), 0)]
+			sc.ProjectsTruncated = true
+		default:
+			return
+		}
+	}
 }

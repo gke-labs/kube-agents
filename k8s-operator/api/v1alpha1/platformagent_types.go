@@ -706,7 +706,9 @@ type ConsoleIntegrationSpec struct {
 	// (webConsole.gateway.identityToken) less its header. Set, the gateway
 	// serves the console read route and attributes a verified console turn
 	// to its person; unset, it does neither and the console reads no
-	// conversations.
+	// conversations, though with webConsoleBus set the route still runs to
+	// answer the console's health ping and refuses every read that needs a
+	// login.
 	// +optional
 	IdentityToken *ConsoleIdentityTokenSpec `json:"identityToken,omitempty"`
 
@@ -716,7 +718,9 @@ type ConsoleIntegrationSpec struct {
 	// app.kubernetes.io/instance=instance, in this namespace. What it may do
 	// there is its bus identity's grants alone. The chart sets it while a
 	// web console feature that uses the bus is on
-	// (webConsole.gatewayTurns); unset, the NetworkPolicy is as before.
+	// (webConsole.gatewayTurns); unset, the NetworkPolicy is as before. Set,
+	// the gateway also serves the console read route even with no
+	// identityToken, so the console can ping it for its health (#9348).
 	// +optional
 	WebConsoleBus *WebConsoleBusSpec `json:"webConsoleBus,omitempty"`
 }
