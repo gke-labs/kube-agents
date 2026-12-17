@@ -24,6 +24,9 @@ const (
 	// route refuses an empty token, and a conversation opened without one
 	// is listed to nobody.
 	doorNeedsLoginDetail = "Conversation history needs the ingress login; turns still work."
+	// doorNoAnswerText stands in for a turn, not the last, that recorded no
+	// answer (it stopped without ending, or its end wasn't read).
+	doorNoAnswerText = "(No answer was recorded for this turn.)"
 )
 
 // doorConversation is the gateway's conversation key for a console session
@@ -33,12 +36,15 @@ func doorConversation(sid string) string {
 	return "console:" + strings.TrimPrefix(sid, sessionIDPrefix)
 }
 
-// doorTurnMessages turns the route's transcript into the page's messages:
-// each turn is its ask (id 2i+1) and its answer (id 2i+2), oldest first, so
-// ids are stable across polls and grow as turns are added. A turn still
-// running has its ask and no answer yet, and nothing after it is read, so
-// a later poll picks the answer up under its id. latest is the highest id
-// read.
+// doorTurnMessages turns the route's transcript into the page's messages,
+// oldest first: each turn is its ask and its answer, under ids drawn from
+// the turn's asked time (milliseconds, times four, plus one for the ask and
+// two for the answer). The gateway trims a conversation's oldest turns, so
+// ids drawn from a turn's position would shift and land below the page's
+// mark; ids from the asked time hold, and a later turn's are higher. The
+// last turn, while it runs, has its ask and no answer yet, and a later poll
+// picks the answer up under its id. A turn before it that never recorded
+// an answer reads as such. latest is the highest id read.
 func doorTurnMessages(entries []lib.ConsoleTranscriptEntry, after int64) (msgs []sessionMessage, latest int64) {
 	msgs = []sessionMessage{}
 	latest = after
@@ -51,7 +57,8 @@ func doorTurnMessages(entries []lib.ConsoleTranscriptEntry, after int64) (msgs [
 		}
 	}
 	for i, e := range entries {
-		askID, answerID := int64(2*i+1), int64(2*i+2)
+		base := e.Asked.UnixMilli() * 4
+		askID, answerID := base+1, base+2
 		ts := float64(e.Asked.UnixNano()) / 1e9
 		ask := e.Ask
 		switch {
@@ -67,7 +74,11 @@ func doorTurnMessages(entries []lib.ConsoleTranscriptEntry, after int64) (msgs [
 		}
 		answer, done := doorAnswerText(e)
 		if !done {
-			break
+			if i == len(entries)-1 {
+				// Still running: its answer comes on a later poll.
+				break
+			}
+			answer = doorNoAnswerText
 		}
 		add(sessionMessage{ID: answerID, Role: "assistant", Content: answer, Timestamp: &ts})
 	}
@@ -75,20 +86,18 @@ func doorTurnMessages(entries []lib.ConsoleTranscriptEntry, after int64) (msgs [
 }
 
 // doorAnswerText is a turn's answer as the page shows it, and whether the
-// turn has ended.
+// turn has one: any recorded answer counts (a turn that asked for input
+// has one too), and a failed or stopped turn without one says so.
 func doorAnswerText(e lib.ConsoleTranscriptEntry) (string, bool) {
+	if e.Answer != "" {
+		return e.Answer, true
+	}
 	switch lib.TaskState(e.State) {
 	case lib.StateCompleted:
-		return e.Answer, true
+		return "", true
 	case lib.StateFailed, lib.StateRejected:
-		if e.Answer != "" {
-			return e.Answer, true
-		}
 		return "⚠️ This turn failed.", true
 	case lib.StateCanceled:
-		if e.Answer != "" {
-			return e.Answer, true
-		}
 		return "This turn was stopped.", true
 	}
 	return "", false

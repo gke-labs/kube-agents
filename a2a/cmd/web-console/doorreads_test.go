@@ -1,9 +1,11 @@
 package main
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -57,14 +59,15 @@ func TestAConsoleThreadReadsThroughTheGatewayWithTheDoorOn(t *testing.T) {
 		t.Fatalf("status %d: %s", rec.Code, rec.Body.String())
 	}
 	got := decode[sessionMessagesResponse](t, rec)
-	if len(got.Messages) != 3 || got.LatestID != 3 {
+	id0, id1 := doorAsked.UnixMilli()*4, doorAsked.Add(time.Minute).UnixMilli()*4
+	if len(got.Messages) != 3 || got.LatestID != id1+1 {
 		t.Fatalf("messages = %+v latest %d; want the first turn's two and the running turn's ask", got.Messages, got.LatestID)
 	}
 	want := []struct {
 		id      int64
 		role    string
 		content string
-	}{{1, "user", "how are the pods"}, {2, "assistant", "all running"}, {3, "user", "and the nodes"}}
+	}{{id0 + 1, "user", "how are the pods"}, {id0 + 2, "assistant", "all running"}, {id1 + 1, "user", "and the nodes"}}
 	for i, w := range want {
 		m := got.Messages[i]
 		if m.ID != w.id || m.Role != w.role || m.Content != w.content || m.Timestamp == nil {
@@ -77,8 +80,8 @@ func TestAConsoleThreadReadsThroughTheGatewayWithTheDoorOn(t *testing.T) {
 
 	// The running turn ends: a poll after the mark gets its answer alone.
 	entries[1].Answer, entries[1].State = "two nodes", "completed"
-	got = decode[sessionMessagesResponse](t, serve(srv.routes(), doorGet("/api/sessions/"+defaultTestSessionID+"/messages?after=3", "Bearer tok")))
-	if len(got.Messages) != 1 || got.Messages[0].ID != 4 || got.Messages[0].Content != "two nodes" || got.LatestID != 4 {
+	got = decode[sessionMessagesResponse](t, serve(srv.routes(), doorGet(fmt.Sprintf("/api/sessions/%s/messages?after=%d", defaultTestSessionID, id1+1), "Bearer tok")))
+	if len(got.Messages) != 1 || got.Messages[0].ID != id1+2 || got.Messages[0].Content != "two nodes" || got.LatestID != id1+2 {
 		t.Fatalf("after the mark: %+v latest %d", got.Messages, got.LatestID)
 	}
 
@@ -96,16 +99,23 @@ func TestAConsoleThreadReadsThroughTheGatewayWithTheDoorOn(t *testing.T) {
 // An expired turn, a question no longer kept, and a failed or stopped turn
 // with no answer each read as the page should say them.
 func TestDoorTurnMessagesSayExpiredGoneFailedAndStopped(t *testing.T) {
+	at := func(m int) time.Time { return doorAsked.Add(time.Duration(m) * time.Minute) }
 	msgs, latest := doorTurnMessages([]lib.ConsoleTranscriptEntry{
-		{Asked: doorAsked, Expired: true},
-		{Asked: doorAsked, Answer: "done", State: "completed"},
-		{Asked: doorAsked, Ask: "x", State: "failed"},
-		{Asked: doorAsked, Ask: "y", State: "canceled"},
+		{Asked: at(0), Expired: true},
+		{Asked: at(1), Answer: "done", State: "completed"},
+		{Asked: at(2), Ask: "x", State: "failed"},
+		{Asked: at(3), Ask: "y", State: "canceled"},
+		// A turn that asked for input has its answer; a stuck one before the
+		// last reads as having none, and the turns after it still show.
+		{Asked: at(4), Ask: "z", Answer: "which namespace?", State: "input-required"},
+		{Asked: at(5), Ask: "stuck", State: "working"},
+		{Asked: at(6), Ask: "kube-system", Answer: "all fine", State: "completed"},
 	}, 0)
-	if latest != 8 || len(msgs) != 8 {
+	if latest != at(6).UnixMilli()*4+2 || len(msgs) != 14 {
 		t.Fatalf("latest %d, %d messages", latest, len(msgs))
 	}
-	for i, want := range []string{doorExpiredText, doorExpiredText, doorAskGoneText, "done", "x", "⚠️ This turn failed.", "y", "This turn was stopped."} {
+	for i, want := range []string{doorExpiredText, doorExpiredText, doorAskGoneText, "done", "x", "⚠️ This turn failed.", "y", "This turn was stopped.",
+		"z", "which namespace?", "stuck", doorNoAnswerText, "kube-system", "all fine"} {
 		if msgs[i].Content != want {
 			t.Fatalf("message %d = %q, want %q", i, msgs[i].Content, want)
 		}
@@ -220,5 +230,42 @@ func TestTheRecentListIsTheAskersConversationsWithTheDoorOn(t *testing.T) {
 	g := got.Sessions[0]
 	if g.ID != defaultTestSessionID || g.Kind != kindConsole || !g.Console || g.MessageCount == nil || *g.MessageCount != 3 || g.LastActive == nil {
 		t.Fatalf("session = %+v", g)
+	}
+}
+
+// Message ids come from each turn's asked time, so trimming the oldest turn
+// doesn't move a later turn's ids below the page's mark.
+func TestDoorTurnIDsHoldWhenTheOldestTurnIsTrimmed(t *testing.T) {
+	entries := []lib.ConsoleTranscriptEntry{
+		{Asked: doorAsked, Ask: "a", Answer: "1", State: "completed"},
+		{Asked: doorAsked.Add(time.Minute), Ask: "b", Answer: "2", State: "completed"},
+	}
+	_, mark := doorTurnMessages(entries, 0)
+	trimmed := append(entries[1:], lib.ConsoleTranscriptEntry{Asked: doorAsked.Add(2 * time.Minute), Ask: "c", Answer: "3", State: "completed"})
+	msgs, _ := doorTurnMessages(trimmed, mark)
+	if len(msgs) != 2 || msgs[0].Content != "c" || msgs[1].Content != "3" {
+		t.Fatalf("after the oldest turn was trimmed, the new turn read as %+v", msgs)
+	}
+}
+
+// With the door on and no login token, the recent list isn't asked for;
+// a session id that isn't the console's own still reads from the agent API
+// door's transcript, not the route.
+func TestDoorRecentWithoutALoginAndANonConsoleTranscript(t *testing.T) {
+	s := startDoorServer(t)
+	var asked atomic.Int32
+	fakeReadRoute(t, s.ClientURL(), func(string, lib.ConsoleReadAsk) lib.ConsoleReadAnswer { asked.Add(1); return lib.ConsoleReadAnswer{} })
+	fake, srv := setupServer(t)
+	srv.door = testDoor(t, s.ClientURL())
+	if rec := serve(srv.routes(), doorGet("/api/sessions/recent", "")); rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "history_needs_login") {
+		t.Fatalf("no login: %d %s", rec.Code, rec.Body.String())
+	}
+	fake.seed("k8s-evt-0000000a", "api_server", "Triage k8s-evt-0000000a")
+	srv.identity = writtenInVerifier(t, newIdentityKeys(t), nil)
+	if rec := serve(srv.routes(), doorGet("/api/sessions/k8s-evt-0000000a/transcript", "Bearer tok")); rec.Code != 200 {
+		t.Fatalf("agent session transcript: %d %s", rec.Code, rec.Body.String())
+	}
+	if n := asked.Load(); n != 0 {
+		t.Fatalf("the route was asked %d times", n)
 	}
 }
