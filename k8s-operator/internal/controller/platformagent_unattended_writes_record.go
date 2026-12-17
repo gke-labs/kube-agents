@@ -59,6 +59,8 @@ import (
 //     step 2.
 //  5. Only then give the checked entries to the built-in schedules. A pass
 //     that did not store its record uses no entry.
+//  6. Resolve the repositories of the checked entries against the
+//     spec.integration of step 1 (unattendedRepositoriesWithNoRow).
 const (
 	// unattendedWritesRecordMaxEntries is the most items the record holds: the
 	// CRD's MaxItems of status.unattendedWrites.entries, and of the list.
@@ -379,12 +381,13 @@ func unattendedWritesUnusedMessage(unused []unattendedWriteUnused, policy string
 
 // unattendedWritesOfThisPass is what spec.schedules.unattendedWrites gives the
 // built-in schedules at this pass, schedule name to families, and what it
-// leaves out. It keeps the operator's record (the order of one pass, above)
-// and uses only the entries that the record marks checked. shipped is
-// unattendedWrites'. requeue is how soon to look again (zero: no need).
+// leaves out, with the repositories of the used entries that do not resolve.
+// It keeps the operator's record (the order of one pass, above) and uses only
+// the entries that the record marks checked. shipped is unattendedWrites'.
+// requeue is how soon to look again (zero: no need).
 //
-// The list and the stored record are the ones of its own read of the
-// PlatformAgent, not agent's. A read of the PlatformAgent that fails is the
+// The list, the stored record and spec.integration are the ones of its own
+// read of the PlatformAgent, not agent's. A read of the PlatformAgent that fails is the
 // returned error. A status write that the API server refuses, or that fails,
 // means that no entry is used at this pass: the result names no family, so
 // each earlier copy goes, and the pass runs again soon.

@@ -34,8 +34,10 @@ import (
 // write families its unattended runs ask for. The operator cuts each entry to
 // the ceiling its row names (builtinSchedule.WriteCeiling) and copies what is
 // left to spec.writes of the AgentSchedule, where the registered job shows it.
-// It reports the rest on the BuiltinSchedules condition. The list never sets
-// spec.suspend: overrideFor and desiredBuiltinSpec's switch do not read it.
+// It reports the rest on the BuiltinSchedules condition. It also reports each
+// repository of a used entry that does not resolve against spec.integration;
+// that report changes no copy. The list never sets spec.suspend: overrideFor
+// and desiredBuiltinSpec's switch do not read it.
 //
 // The operator uses an entry only when it saw the entry arrive while the
 // admission policy that holds an entry's setBy to the requester's user name,
@@ -57,7 +59,8 @@ const (
 	unattendedWriteFamilyFormat = "%s (%s)"
 	// builtinSchedulesReasonUnattendedWriteNotHonoured: an entry of
 	// spec.schedules.unattendedWrites, or one of its families, is not copied
-	// to the schedule's spec.writes, or the operator does not use the entry.
+	// to the schedule's spec.writes, the operator does not use the entry, or
+	// a repository of a used entry does not resolve against spec.integration.
 	builtinSchedulesReasonUnattendedWriteNotHonoured = "UnattendedWriteNotHonoured"
 	// unattendedWritesPolicyRetry is how soon a PlatformAgent with an entry
 	// is looked at again while the operator does not read the admission policy

@@ -22,8 +22,10 @@ package v1alpha1
 // An item names its forge, its host and its path. The forge is read from the
 // item by its name and is never found by the host. An item gets a row only
 // where a forge of that name is declared, has the host of the item, and is
-// the forge that the operator uses for that host. In each other case it gets
-// no row, and the error says why. See docs/designs/unattended-write-permit.md.
+// the forge that the operator uses for that host, and where the path is a
+// repository of that forge by the rules of its provider. In each other case
+// it gets no row, and the error says why. See
+// docs/designs/unattended-write-permit.md.
 
 import (
 	"fmt"

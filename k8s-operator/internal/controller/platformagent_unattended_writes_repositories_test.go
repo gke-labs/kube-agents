@@ -144,6 +144,13 @@ func TestTheMessageNamesALimitedCountOfRepositoriesWithNoRow(t *testing.T) {
 	if atTheLimit := (unattendedWriteProblems{noRow: noRow[:unattendedWritesNoRowMaxNamed]}).message(); strings.Contains(atTheLimit, "more") {
 		t.Errorf("at the limit the message counts a rest: %q", atTheLimit)
 	}
+	// The documented text of the condition gives the limit as a number.
+	documented := fmt.Sprintf("It names up to %d of them", unattendedWritesNoRowMaxNamed)
+	if !slices.ContainsFunc(platformAgentConditionDocs, func(doc conditionDoc) bool {
+		return doc.Type == builtinSchedulesConditionType && strings.Contains(doc.Meaning, documented)
+	}) {
+		t.Errorf("the documented meaning of the %s condition does not say %q", builtinSchedulesConditionType, documented)
+	}
 
 	all := unattendedWriteProblems{
 		unknown: []string{"no-such-schedule"},
