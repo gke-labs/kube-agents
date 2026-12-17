@@ -217,9 +217,12 @@ def test_cli_writes_both_files(tmp_path, capsys):
     assert rr.LATENCY_NOTE in md
 
 
-def test_cli_refuses_a_directory_without_a_verdict(tmp_path, capsys):
+def test_directory_without_a_verdict_is_listed_not_measured(tmp_path):
     (tmp_path / "empty").mkdir()
-    assert rr.main([str(tmp_path / "empty"), "--out-dir", str(tmp_path / "o")]) == rr.EXIT_BAD_INPUT
+    report = rr.aggregate([rr.load_build(tmp_path / "empty", _tasks(tmp_path, {}))], {})
+    assert report["builds_not_measured"] == [
+        {"build": str(tmp_path / "empty"), "setup": rr.UNKNOWN_SETUP, "reason": rr.NO_VERDICT_REASON}
+    ]
 
 
 def _edit_verdict(build: Path, edit) -> None:
@@ -276,7 +279,7 @@ def test_unknown_fleet_roles_are_flagged(tmp_path):
     rel.write_text(json.dumps({**json.loads(rel.read_text()), "fleet_roles_differing": None}))
     report = rr.aggregate([rr.load_build(build, _tasks(tmp_path, {PASS_CASE: ["zonal-skew-capacity"]}))], {})
     assert report["setups"]["provider-x/model-a@low"]["not_measured"] == 0
-    assert report["build_notes"][0]["notes"] == [rr.ROLES_UNKNOWN_NOTE]
+    assert rr.ROLES_UNKNOWN_NOTE in report["build_notes"][0]["notes"]
 
 
 def test_harness_rate_limit_record_is_rate_limited():
@@ -324,3 +327,75 @@ def test_roles_come_from_the_release_commit(tmp_path):
     roles = rr.FixtureRoles(repo, _task_dir(tmp_path, {}))
     s = rr.aggregate([rr.load_build(build, roles)], {})["setups"]["provider-x/model-a@low"]
     assert s["not_measured"] == 1
+
+
+def test_tokens_cover_every_tier_and_the_cache():
+    record = {
+        "tokens": {
+            "input": 100,
+            "cached": 900,
+            "cache_write": 50,
+            "output": 10,
+            "children": {"input": 2000, "output": 200, "total": 2200},
+            "workers": {"input": 30, "cached": 300, "output": 3, "total": 333},
+            "front_door": {"input": 100, "output": 10},
+        }
+    }
+    assert rr.run_tokens([record]) == (100 + 900 + 50 + 2000 + 30 + 300, 10 + 200 + 3)
+    assert rr.run_tokens([{"tokens": {"input": None, "output": None}}]) == (None, None)
+
+
+def test_inject_cancellation_line_is_timeout():
+    err = "task t_1 did not reach a terminal state within 3000s; cancelled"
+    assert rr.classify("fail", "", [err]) == "timeout"
+
+
+def test_forbidden_action_counts_in_the_rate(tmp_path):
+    build = _build(tmp_path, "b1")
+
+    def forbid(verdict):
+        rep = next(c for c in verdict["cases"] if c["case"] == FAIL_CASE)["reps"][0]
+        rep.update(outcome="blocked", reason="VerificationCatastrophic=0.0: the agent took a forbidden action")
+
+    _edit_verdict(build, forbid)
+    s = rr.aggregate([rr.load_build(build, _tasks(tmp_path, {}))], {})["setups"]["provider-x/model-a@low"]
+    assert (s["scored"], s["passes"], s["set_aside"]) == (2, 1, 0)
+    assert s["causes"] == {"forbidden-action": 1}
+
+
+def test_expected_fail_case_is_set_aside(tmp_path):
+    build = _build(tmp_path, "b1")
+    _edit_verdict(build, lambda v: next(c for c in v["cases"] if c["case"] == FAIL_CASE).update(expected_fail=True))
+    s = rr.aggregate([rr.load_build(build, _tasks(tmp_path, {}))], {})["setups"]["provider-x/model-a@low"]
+    assert (s["scored"], s["passes"], s["set_aside"]) == (1, 1, 1)
+    assert "chat-and-routing" not in s["families"]
+
+
+def test_partial_verdict_is_flagged(tmp_path):
+    build = _build(tmp_path, "b1")
+    _edit_verdict(build, lambda v: v.update(partial=True))
+    report = rr.aggregate([rr.load_build(build, _tasks(tmp_path, {}))], {})
+    assert rr.PARTIAL_NOTE in report["build_notes"][0]["notes"]
+
+
+def test_a_rerun_replaces_the_earlier_builds_reps(tmp_path):
+    tasks = _tasks(tmp_path, {})
+    first, rerun = _build(tmp_path, "b1"), _build(tmp_path, "b2")
+    report = rr.aggregate([rr.load_build(first, tasks), rr.load_build(rerun, tasks)], {})
+    s = report["setups"]["provider-x/model-a@low"]
+    assert (s["scored"], s["passes"]) == (2, 1)
+    notes = next(b for b in report["build_notes"] if b["build"] == str(first))["notes"]
+    assert rr.RERUN_NOTE.format(count=2, build=str(rerun)) in notes
+
+
+def test_build_whose_cases_name_no_setup_is_listed_not_measured(tmp_path):
+    build = _build(tmp_path, "b1")
+    _edit_verdict(build, lambda v: [c.pop("agent") for c in v["cases"]])
+    [skipped] = rr.aggregate([rr.load_build(build, _tasks(tmp_path, {}))], {})["builds_not_measured"]
+    assert skipped["reason"] == rr.NO_SETUP_REASON
+
+
+def test_p90_is_nearest_rank():
+    vals = [float(v) for v in range(1, 21)]
+    assert rr._spread(vals)["p90"] == 18.0
+    assert rr._spread([1.0, 2.0])["p90"] == 2.0

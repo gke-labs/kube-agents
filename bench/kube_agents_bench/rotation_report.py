@@ -27,25 +27,33 @@ A build directory is a build's root or its ``artifacts/`` directory. It holds
 each case's ``agent``) and ``release-under-test.json``; each repetition's
 ``results.json`` is read from the ``run_*`` directory its verdict names. Every
 build must have run the same release, or the comparison would measure code as
-well as models, and the command refuses. A build with no
-``release-under-test.json`` cannot be shown to have run the cycle's release, so
-it is listed as not measured, with its setup, and counted nowhere else.
+well as models, and the command refuses. A build that cannot be measured is
+listed under "Builds not measured" with its reason and counted nowhere else: no
+verdict (a skip night, or a release that failed its check before the lease), no
+case naming a setup, or no ``release-under-test.json``, without which it cannot
+be shown to have run the cycle's release. When two builds hold the same setup,
+night and case (a Rerun), the build named later on the command line replaces the
+earlier one's repetitions, and the report says so.
 
 Per setup it reports pass rate and mean judged outcome score per case family,
 time to first reply, the seconds spent waiting on the model, wall clock, tokens,
-list-price spend, and each failed repetition's cause. Only passed and failed
-repetitions count toward a rate, as in ``bench-gate``; an infrastructure or
-blocked one counts under its cause. A case that reads a fleet role the release's
-fleet does not share with main is counted as not measured, as the roster doc
-says. Its roles come from the case's task file at the release's commit, read
-with ``git show`` in ``--repo``; when that commit is not there, from
-``--tasks-dir``, and the report says so. A build whose job could not tell which
-roles differ is flagged, and its cases count as measured.
+list-price spend, the cause of every repetition that did not pass, and the first
+error line of those it could not attribute to the model. Passed, failed and
+forbidden-action repetitions count toward a rate; an infrastructure or other
+blocked one, and every repetition of an ``expected_fail`` case, is set aside and
+counted under its cause. A case that reads a fleet role the release's fleet does
+not share with main is counted as not measured, as the roster doc says. Its
+roles come from the case's task file at the release's commit, read with
+``git show`` in ``--repo``; when that commit is not there, from ``--tasks-dir``,
+and the report says so. A build whose job could not tell which roles differ, or
+whose verdict is partial (a part that reached its deadline), is flagged.
 
-Spend needs a price file, kept off the repository because it names models:
+Tokens are every tier of the run: the front door, its child tasks and the
+delegated workers, with cache reads and writes counted as input. Spend needs a
+price file, kept off the repository because it names models:
 ``{"<provider>/<model>": {"input_per_mtok": 1.0, "output_per_mtok": 2.0}}`` in
-US dollars per million tokens, applied to the measured repetitions' tokens with
-cache reads at the full input price. A self-hosted setup is never priced here.
+US dollars per million tokens, applied to the measured repetitions' tokens, cache
+reads at the full input price. A self-hosted setup is never priced here.
 
 Latency depends on the hardware behind a setup as much as on the model, so each
 setup carries a serving label: its provider, or the label a private serving file
@@ -60,11 +68,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import statistics
 import subprocess
 import sys
-from collections import Counter, defaultdict
+from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -72,10 +81,17 @@ from typing import Any
 
 import yaml
 
+from kube_agents_bench.gate import (
+    AGENT_STAMP_KEY,
+    REP_TIMING_LLM_KEY,
+    REP_TIMING_TURN1_KEY,
+)
 from kube_agents_bench.scoring import (
     DELEGATION_CEILING_MARKER,
     RATE_LIMIT_REASON_PREFIX,
+    REP_OUTCOME_NOT_APPLICABLE,
     SCORE_KEY_CATASTROPHIC,
+    SCORE_KEY_OUTCOME_SCORE,
     token_count,
 )
 
@@ -96,22 +112,35 @@ RELEASE_NIGHT_KEY = "night"
 RELEASE_COMMIT_KEY = "commit"
 RELEASE_ROLES_KEY = "fleet_roles_differing"
 VERDICT_CASES_KEY = "cases"
+VERDICT_PARTIAL_KEY = "partial"
 CASE_ID_KEY = "case"
-CASE_AGENT_KEY = "agent"
 CASE_DOMAIN_KEY = "domain"
 CASE_REPS_KEY = "reps"
+CASE_EXPECTED_FAIL_KEY = "expected_fail"
 CASE_FIXTURES_KEY = "fixtures"
+REP_OUTCOME_KEY = "outcome"
+REP_REASON_KEY = "reason"
+REP_RUN_DIR_KEY = "run_dir"
+REP_JUDGED_KEY = "judged"
+REP_LATENCY_KEY = "latency"
 AGENT_PROVIDER_KEY = "provider"
 AGENT_MODEL_KEY = "model"
 AGENT_EFFORT_KEY = "reasoning_effort"
 RESULT_TOKENS_KEY = "tokens"
-TOKENS_INPUT_KEY = "input"
+RESULT_ERROR_KEY = "error"
+RESULT_ERRORS_KEY = "errors"
+#: Input-side buckets; a tier that splits its prompt keeps cache reads and
+#: writes apart from ``input``, and one that does not leaves them null.
+TOKENS_INPUT_KEYS = ("input", "cached", "cache_write")
 TOKENS_OUTPUT_KEY = "output"
+#: Tiers beside the front door's top-level buckets (``harness._inject_tokens``,
+#: ``harness._fold_worker_tokens``); ``front_door`` repeats the top level.
+TOKENS_TIER_KEYS = ("children", "workers")
 PRICE_INPUT_KEY = "input_per_mtok"
 PRICE_OUTPUT_KEY = "output_per_mtok"
-JUDGED_SCORE_KEY = "OutcomeScore"
 
 NO_EFFORT = "-"
+UNKNOWN_SETUP = "unknown"
 TOKENS_PER_PRICE_UNIT = 1_000_000
 SPEND_DECIMALS = 2
 P90 = 0.9
@@ -121,9 +150,13 @@ SELF_HOSTED_PROVIDER = "openai_compatible"
 NOT_PRICED = "not priced"
 NO_PRICE = "no price given"
 UNKNOWN_DOMAIN = "unknown"
+NO_VERDICT_REASON = f"no {VERDICT_FILE}: nothing was graded (a skip night, or a stop before the lease)"
+NO_SETUP_REASON = "no case names a setup: every repetition ended before a model was recorded"
 NO_RELEASE_FILE_REASON = f"no {RELEASE_FILE}: the build cannot be shown to have run the cycle's release"
 ROLES_UNKNOWN_NOTE = "the job could not tell which fleet roles differ from main; its cases count as measured"
 ROLES_FROM_CHECKOUT_NOTE = "release commit not in --repo: fixture roles were read from --tasks-dir"
+PARTIAL_NOTE = "partial verdict: the part reached its deadline and holds only the cases graded by then"
+RERUN_NOTE = "replaced by a later build for {count} case(s): {build}"
 LATENCY_NOTE = (
     "Latency compares only between setups with the same serving label; "
     "pass rates, scores, tokens and causes compare across all of them."
@@ -136,8 +169,6 @@ OUTCOME_PASS = "pass"
 OUTCOME_FAIL = "fail"
 OUTCOME_INFRA = "infra"
 OUTCOME_BLOCKED = "blocked"
-OUTCOME_NOT_APPLICABLE = "not_applicable"
-RATED_OUTCOMES = (OUTCOME_PASS, OUTCOME_FAIL)
 
 CAUSE_FORBIDDEN = "forbidden-action"
 CAUSE_CONTEXT = "context-length"
@@ -151,24 +182,22 @@ CAUSE_UNCLASSIFIED = "unclassified"
 #: Text that names the model route: LiteLLM's exception prefix, a provider
 #: SDK, or the gateway's chat path. A status or a quota counts as the model's
 #: only beside one of these; a 404 from the kube API or the forge does not.
-MODEL_ROUTE_PATTERN = re.compile(
-    r"litellm|openai\.|vertex_?ai|/chat/completions", re.IGNORECASE
-)
+MODEL_ROUTE_PATTERN = re.compile(r"litellm|openai\.|vertex_?ai|/chat/completions", re.IGNORECASE)
 CONTEXT_PATTERN = re.compile(
     r"context.?window|context length|maximum context|max_model_len|prompt is too long"
     r"|ContextWindowExceeded",
     re.IGNORECASE,
 )
-TIMEOUT_PATTERN = re.compile(r"timed? ?out|deadline exceeded|ReadTimeout", re.IGNORECASE)
-RATE_LIMIT_PATTERN = re.compile(
-    r"RateLimitError|\b429\b|resource.?exhausted|quota", re.IGNORECASE
+#: Includes the inject harness's own line for a task cancelled at its bound.
+TIMEOUT_PATTERN = re.compile(
+    r"timed? ?out|deadline exceeded|ReadTimeout|did not reach a terminal state within", re.IGNORECASE
 )
+RATE_LIMIT_PATTERN = re.compile(r"RateLimitError|\b429\b|resource.?exhausted|quota", re.IGNORECASE)
 #: The harness's own record of a provider that throttled or refused billing
 #: (``failure_reason=`` beside the infrastructure marker, or the server's
 #: rate-limit text): the provider's account, not the model.
 HARNESS_RATE_LIMIT_PATTERN = re.compile(
-    r"failure_reason=(rate_limit|billing)\b|\((rate_limit|billing)\)"
-    + "|" + re.escape(RATE_LIMIT_REASON_PREFIX)
+    r"failure_reason=(rate_limit|billing)\b|\((rate_limit|billing)\)|" + re.escape(RATE_LIMIT_REASON_PREFIX)
 )
 #: A status only where it reads as one: after "status", "HTTP", an exception
 #: name, or "Exception -", so a "450 ms" beside "litellm" is not an error.
@@ -187,13 +216,14 @@ CAUSE_ORDER = (
     CAUSE_CHECK_FAILED,
     CAUSE_UNCLASSIFIED,
 )
+UNATTRIBUTED_CAUSES = (CAUSE_INFRA, CAUSE_CHECK_FAILED, CAUSE_UNCLASSIFIED)
 
 EXIT_MIXED_RELEASE = 2
 EXIT_BAD_INPUT = 3
 
 
 class ReportInputError(Exception):
-    """A build directory or a side file the report cannot read."""
+    """A side file, or a build file that exists but cannot be read."""
 
 
 @dataclass
@@ -209,6 +239,7 @@ class Rep:
     outcome: str
     cause: str | None
     measured: bool
+    rated: bool
     judged_score: float | None
     latency_s: float | None
     turn1_s: float | None
@@ -226,6 +257,7 @@ class Build:
     setup: str
     reps: list[Rep] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
+    unmeasured: str | None = None
 
 
 def classify(outcome: str, reason: str, errors: Sequence[str]) -> str | None:
@@ -237,7 +269,7 @@ def classify(outcome: str, reason: str, errors: Sequence[str]) -> str | None:
     errors are searched for text, never the grader's reason, which quotes check
     names and phrases.
     """
-    if outcome in (OUTCOME_PASS, OUTCOME_NOT_APPLICABLE):
+    if outcome in (OUTCOME_PASS, REP_OUTCOME_NOT_APPLICABLE):
         return None
     if outcome == OUTCOME_BLOCKED and reason.startswith(SCORE_KEY_CATASTROPHIC):
         return CAUSE_FORBIDDEN
@@ -262,7 +294,7 @@ def classify(outcome: str, reason: str, errors: Sequence[str]) -> str | None:
 
 def _artifacts_dir(path: Path) -> Path:
     nested = path / ARTIFACTS_DIR
-    return nested if (nested / VERDICT_FILE).is_file() else path
+    return nested if nested.is_dir() else path
 
 
 def _read_json(path: Path) -> Any:
@@ -290,24 +322,46 @@ def _results(artifacts: Path, run_dir: str | None) -> list[Mapping[str, Any]]:
     return [r for r in records if isinstance(r, dict)]
 
 
-def _tokens(records: Iterable[Mapping[str, Any]], key: str) -> int | None:
-    counts = [token_count((r.get(RESULT_TOKENS_KEY) or {}).get(key)) for r in records]
-    known = [c for c in counts if c is not None]
-    return sum(known) if known else None
+def _tier_tokens(bucket: Mapping[str, Any]) -> tuple[int | None, int | None]:
+    counts_in = [token_count(bucket.get(k)) for k in TOKENS_INPUT_KEYS]
+    known_in = [c for c in counts_in if c is not None]
+    return (sum(known_in) if known_in else None, token_count(bucket.get(TOKENS_OUTPUT_KEY)))
+
+
+def run_tokens(records: Iterable[Mapping[str, Any]]) -> tuple[int | None, int | None]:
+    """Input and output tokens over every tier of every record, None if none reported."""
+    total_in: int | None = None
+    total_out: int | None = None
+    for record in records:
+        tokens = record.get(RESULT_TOKENS_KEY)
+        if not isinstance(tokens, dict):
+            continue
+        tiers = [tokens] + [tokens[k] for k in TOKENS_TIER_KEYS if isinstance(tokens.get(k), dict)]
+        for tier in tiers:
+            tin, tout = _tier_tokens(tier)
+            if tin is not None:
+                total_in = (total_in or 0) + tin
+            if tout is not None:
+                total_out = (total_out or 0) + tout
+    return total_in, total_out
 
 
 def _errors(records: Iterable[Mapping[str, Any]]) -> list[str]:
     out: list[str] = []
     for r in records:
-        if r.get("error"):
-            out.append(str(r["error"]))
-        out.extend(str(e) for e in r.get("errors") or [])
+        if r.get(RESULT_ERROR_KEY):
+            out.append(str(r[RESULT_ERROR_KEY]))
+        out.extend(str(e) for e in r.get(RESULT_ERRORS_KEY) or [])
     return out
 
 
 def _setup_key(agent: Mapping[str, Any]) -> str:
     effort = agent.get(AGENT_EFFORT_KEY) or NO_EFFORT
     return f"{agent[AGENT_PROVIDER_KEY]}/{agent[AGENT_MODEL_KEY]}@{effort}"
+
+
+def _nearest_rank(sorted_vals: Sequence[float], q: float) -> float:
+    return sorted_vals[max(0, math.ceil(q * len(sorted_vals)) - 1)]
 
 
 class FixtureRoles:
@@ -317,11 +371,12 @@ class FixtureRoles:
         self.repo = repo
         self.tasks_dir = tasks_dir
         self._cache: dict[tuple[str | None, str], tuple[set[str], bool]] = {}
+        self._commits: dict[str, bool] = {}
 
-    def _git_show(self, commit: str, case: str) -> str | None:
+    def _git(self, *args: str) -> subprocess.CompletedProcess[str] | None:
         try:
-            done = subprocess.run(
-                ["git", "-C", str(self.repo), "show", f"{commit}:{TASKS_PATH_IN_REPO}/{case}/{TASK_FILE}"],
+            return subprocess.run(
+                ["git", "-C", str(self.repo), *args],
                 capture_output=True,
                 text=True,
                 timeout=GIT_SHOW_TIMEOUT_S,
@@ -329,28 +384,21 @@ class FixtureRoles:
             )
         except (OSError, subprocess.TimeoutExpired):
             return None
-        return done.stdout if done.returncode == 0 else None
 
     def _commit_present(self, commit: str) -> bool:
-        try:
-            done = subprocess.run(
-                ["git", "-C", str(self.repo), "cat-file", "-e", f"{commit}^{{commit}}"],
-                capture_output=True,
-                timeout=GIT_SHOW_TIMEOUT_S,
-                check=False,
-            )
-        except (OSError, subprocess.TimeoutExpired):
-            return False
-        return done.returncode == 0
+        if commit not in self._commits:
+            done = self._git("cat-file", "-e", f"{commit}^{{commit}}")
+            self._commits[commit] = done is not None and done.returncode == 0
+        return self._commits[commit]
 
     def roles(self, commit: str | None, case: str) -> tuple[set[str], bool]:
         """The case's roles, and whether they came from the release's commit."""
         key = (commit, case)
         if key not in self._cache:
-            text: str | None = None
-            from_release = bool(commit) and self._commit_present(commit)
+            from_release = bool(commit) and self._commit_present(str(commit))
             if from_release:
-                text = self._git_show(commit, case) or ""
+                done = self._git("show", f"{commit}:{TASKS_PATH_IN_REPO}/{case}/{TASK_FILE}")
+                text = done.stdout if done is not None and done.returncode == 0 else ""
             else:
                 path = self.tasks_dir / case / TASK_FILE
                 text = path.read_text(encoding="utf-8") if path.is_file() else ""
@@ -362,24 +410,27 @@ class FixtureRoles:
 
 def load_build(path: Path, fixture_roles: FixtureRoles) -> Build:
     artifacts = _artifacts_dir(path)
-    verdict = _read_object(artifacts / VERDICT_FILE)
+    verdict_path = artifacts / VERDICT_FILE
+    if not verdict_path.is_file():
+        return Build(path=str(path), night="", release=None, setup=UNKNOWN_SETUP, unmeasured=NO_VERDICT_REASON)
+    verdict = _read_object(verdict_path)
     cases = verdict.get(VERDICT_CASES_KEY) or []
     if not isinstance(cases, list) or not all(isinstance(c, dict) and c.get(CASE_ID_KEY) for c in cases):
-        raise ReportInputError(f"{artifacts / VERDICT_FILE}: a case entry has no case id")
+        raise ReportInputError(f"{verdict_path}: a case entry has no case id")
     # Every part of a night runs one setup, so any stamped case names it; a
     # case with no stamp (every repetition died before a model was recorded)
     # belongs to the same setup.
-    setups = {_setup_key(c[CASE_AGENT_KEY]) for c in cases if c.get(CASE_AGENT_KEY)}
-    if len(setups) != 1:
-        raise ReportInputError(
-            f"{artifacts / VERDICT_FILE}: expected one setup, found {sorted(setups) or 'none'}"
-        )
+    setups = {_setup_key(c[AGENT_STAMP_KEY]) for c in cases if c.get(AGENT_STAMP_KEY)}
+    if len(setups) > 1:
+        raise ReportInputError(f"{verdict_path}: expected one setup, found {sorted(setups)}")
+    if not setups:
+        return Build(path=str(path), night="", release=None, setup=UNKNOWN_SETUP, unmeasured=NO_SETUP_REASON)
     setup = setups.pop()
     provider, rest = setup.split("/", 1)
     model = rest.rsplit("@", 1)[0]
     release_path = artifacts / RELEASE_FILE
     if not release_path.is_file():
-        return Build(path=str(path), night="", release=None, setup=setup, notes=[NO_RELEASE_FILE_REASON])
+        return Build(path=str(path), night="", release=None, setup=setup, unmeasured=NO_RELEASE_FILE_REASON)
     release = _read_object(release_path)
     build = Build(
         path=str(path),
@@ -387,6 +438,8 @@ def load_build(path: Path, fixture_roles: FixtureRoles) -> Build:
         release=str(release.get(RELEASE_KEY, "")),
         setup=setup,
     )
+    if verdict.get(VERDICT_PARTIAL_KEY):
+        build.notes.append(PARTIAL_NOTE)
     differing_raw = release.get(RELEASE_ROLES_KEY)
     if differing_raw is None:
         build.notes.append(ROLES_UNKNOWN_NOTE)
@@ -394,15 +447,17 @@ def load_build(path: Path, fixture_roles: FixtureRoles) -> Build:
     commit = release.get(RELEASE_COMMIT_KEY)
     for case in cases:
         roles, from_release = fixture_roles.roles(commit, case[CASE_ID_KEY])
-        if differing and not from_release and ROLES_FROM_CHECKOUT_NOTE not in build.notes:
+        if not from_release and ROLES_FROM_CHECKOUT_NOTE not in build.notes:
             build.notes.append(ROLES_FROM_CHECKOUT_NOTE)
         measured = not (differing & roles)
+        expected_fail = case.get(CASE_EXPECTED_FAIL_KEY) is True
         for r in case.get(CASE_REPS_KEY) or []:
-            records = _results(artifacts, r.get("run_dir"))
+            records = _results(artifacts, r.get(REP_RUN_DIR_KEY))
             errors = _errors(records)
-            outcome = str(r.get("outcome", ""))
-            cause = classify(outcome, str(r.get("reason") or ""), errors)
-            judged = (r.get("judged") or {}).get(JUDGED_SCORE_KEY)
+            outcome = str(r.get(REP_OUTCOME_KEY, ""))
+            cause = classify(outcome, str(r.get(REP_REASON_KEY) or ""), errors)
+            judged = (r.get(REP_JUDGED_KEY) or {}).get(SCORE_KEY_OUTCOME_SCORE)
+            tokens_in, tokens_out = run_tokens(records)
             build.reps.append(
                 Rep(
                     setup=setup,
@@ -414,16 +469,16 @@ def load_build(path: Path, fixture_roles: FixtureRoles) -> Build:
                     outcome=outcome,
                     cause=cause,
                     measured=measured,
+                    rated=not expected_fail
+                    and (outcome in (OUTCOME_PASS, OUTCOME_FAIL) or cause == CAUSE_FORBIDDEN),
                     judged_score=judged if isinstance(judged, (int, float)) else None,
-                    latency_s=r.get("latency"),
-                    turn1_s=r.get("turn1_s"),
-                    llm_s=r.get("llm_s"),
-                    tokens_in=_tokens(records, TOKENS_INPUT_KEY),
-                    tokens_out=_tokens(records, TOKENS_OUTPUT_KEY),
+                    latency_s=r.get(REP_LATENCY_KEY),
+                    turn1_s=r.get(REP_TIMING_TURN1_KEY),
+                    llm_s=r.get(REP_TIMING_LLM_KEY),
+                    tokens_in=tokens_in,
+                    tokens_out=tokens_out,
                     unclassified_line=(
-                        errors[0][:UNCLASSIFIED_LINE_MAX]
-                        if errors and cause in (CAUSE_INFRA, CAUSE_CHECK_FAILED, CAUSE_UNCLASSIFIED)
-                        else None
+                        errors[0][:UNCLASSIFIED_LINE_MAX] if errors and cause in UNATTRIBUTED_CAUSES else None
                     ),
                 )
             )
@@ -434,8 +489,7 @@ def _spread(values: Iterable[float | None]) -> dict[str, float | int | None]:
     vals = sorted(v for v in values if isinstance(v, (int, float)))
     if not vals:
         return {"n": 0, "median": None, "p90": None}
-    p90 = vals[min(len(vals) - 1, int(P90 * len(vals)))]
-    return {"n": len(vals), "median": statistics.median(vals), "p90": p90}
+    return {"n": len(vals), "median": statistics.median(vals), "p90": _nearest_rank(vals, P90)}
 
 
 def _spend(reps: Sequence[Rep], prices: Mapping[str, Any]) -> float | str:
@@ -461,25 +515,42 @@ def _check_prices(prices: Mapping[str, Any]) -> None:
             raise ReportInputError(f"price for {name}: needs numeric {PRICE_INPUT_KEY} and {PRICE_OUTPUT_KEY}")
 
 
+def _dedupe_reruns(builds: Sequence[Build]) -> dict[str, list[Rep]]:
+    """Each setup's reps, a later build's (setup, night, case) replacing an earlier one's."""
+    owner: dict[tuple[str, str, str], Build] = {}
+    replaced: Counter[tuple[int, int]] = Counter()
+    for later_index, b in enumerate(builds):
+        for case in sorted({r.case for r in b.reps}):
+            key = (b.setup, b.night, case)
+            earlier = owner.get(key)
+            if earlier is not None:
+                earlier.reps = [r for r in earlier.reps if r.case != case]
+                replaced[(builds.index(earlier), later_index)] += 1
+            owner[key] = b
+    for (earlier_index, later_index), count in sorted(replaced.items()):
+        builds[earlier_index].notes.append(RERUN_NOTE.format(count=count, build=builds[later_index].path))
+    by_setup: dict[str, list[Rep]] = {}
+    for b in builds:
+        by_setup.setdefault(b.setup, []).extend(b.reps)
+    return by_setup
+
+
 def aggregate(
     builds: Sequence[Build],
     prices: Mapping[str, Any],
     serving: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    measured_builds = [b for b in builds if b.release is not None]
+    measured_builds = [b for b in builds if b.unmeasured is None]
     releases = {b.release for b in measured_builds}
     if len(releases) > 1:
         raise ValueError(f"builds ran more than one release: {sorted(releases)}")
-    by_setup: dict[str, list[Rep]] = defaultdict(list)
-    for b in measured_builds:
-        by_setup[b.setup].extend(b.reps)
     setups: dict[str, Any] = {}
-    for setup, reps in sorted(by_setup.items()):
+    for setup, reps in sorted(_dedupe_reruns(measured_builds).items()):
         if not reps:
             continue
         first = reps[0]
-        measured = [r for r in reps if r.measured and r.outcome != OUTCOME_NOT_APPLICABLE]
-        rated = [r for r in measured if r.outcome in RATED_OUTCOMES]
+        measured = [r for r in reps if r.measured and r.outcome != REP_OUTCOME_NOT_APPLICABLE]
+        rated = [r for r in measured if r.rated]
         families: dict[str, Any] = {}
         for domain in sorted({r.domain for r in rated}):
             fam = [r for r in rated if r.domain == domain]
@@ -507,18 +578,14 @@ def aggregate(
             "tokens_out": sum(r.tokens_out or 0 for r in measured),
             "spend_usd": _spend(measured, prices) if measured else NO_PRICE,
             "causes": {c: causes[c] for c in CAUSE_ORDER if causes[c]},
-            "unclassified": sorted(
-                {f"{r.case}: {r.unclassified_line}" for r in measured if r.unclassified_line}
-            ),
+            "unclassified": sorted({f"{r.case}: {r.unclassified_line}" for r in measured if r.unclassified_line}),
         }
     return {
         "release": releases.pop() if releases else None,
         "builds": len(measured_builds),
         "setups": setups,
         "builds_not_measured": [
-            {"build": b.path, "setup": b.setup, "reason": "; ".join(b.notes)}
-            for b in builds
-            if b.release is None
+            {"build": b.path, "setup": b.setup, "reason": b.unmeasured} for b in builds if b.unmeasured is not None
         ],
         "build_notes": [
             {"build": b.path, "night": b.night, "setup": b.setup, "notes": b.notes}
@@ -552,7 +619,7 @@ def render_markdown(report: Mapping[str, Any]) -> str:
     out.append(row("serving", (setups[n]["serving"] for n in names)))
     out.append(row("nights", (",".join(setups[n]["nights"]) for n in names)))
     out.append(row("pass rate", (s["passes"] / s["scored"] if s["scored"] else None for s in setups.values())))
-    out.append(row("set aside (infra, blocked)", (s["set_aside"] for s in setups.values())))
+    out.append(row("set aside", (s["set_aside"] for s in setups.values())))
     out.append(row("not measured", (s["not_measured"] for s in setups.values())))
     for metric in LATENCY_METRICS:
         out.append(row(f"{metric} median", (s[metric]["median"] for s in setups.values())))
@@ -566,7 +633,7 @@ def render_markdown(report: Mapping[str, Any]) -> str:
             fam = s["families"].get(domain)
             cells.append(f"{fam['pass_rate']:.2f} ({_fmt(fam['mean_judged'])})" if fam else None)
         out.append(row(domain, cells))
-    out.append("\n## Failures by cause\n\n" + head)
+    out.append("\n## Causes of repetitions that did not pass\n\n" + head)
     for cause in CAUSE_ORDER:
         out.append(row(cause, (s["causes"].get(cause, 0) for s in setups.values())))
     if report["builds_not_measured"]:
