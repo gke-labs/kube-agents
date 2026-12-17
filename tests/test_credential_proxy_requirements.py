@@ -772,6 +772,70 @@ def _last_user(stage: str) -> str | None:
     return users[-1] if users else None
 
 
+# curl is a build tool of the image. proxy-tools removes it, with the library
+# that only curl uses, after a simulation that fails if a third package would
+# go. The last RUN of the credential-proxy stage looks at the filesystem that
+# ships, so a curl that comes back by any route after the removal stops the
+# build; this file holds only that the two RUNs are there.
+CURL_PURGE = "apt-get purge -y curl libcurl4t64"
+CURL_PURGE_SIMULATION = "apt-get -s purge curl libcurl4t64"
+CURL_PURGE_ONLY = 'if [ "${removed}" != "curl libcurl4t64 " ]; then'
+GIT_TRANSPORT_CHECK = 'libraries="$(ldd /usr/lib/git-core/git-remote-https)"'
+CURL_ABSENT_CHECK = (
+    "if command -v curl >/dev/null 2>&1 || dpkg-query -W -f='${db:Status-Abbrev}${Package}\\n'"
+    " | grep -E '^ii +(curl|libcurl4.*)$' >&2; then"
+)
+CONTINUATION = "\\\n"
+
+
+def _last_run(stage: str) -> str:
+    runs = RUN_RE.findall(stage)
+    return re.sub(r"\s+", " ", runs[-1].replace(CONTINUATION, " ")) if runs else ""
+
+
+def _curl_problems(tools: str, final: str) -> list[str]:
+    """What lets curl stay in the image; empty when the stages remove it and look."""
+    problems = []
+    removal = _last_run(tools)
+    steps = [removal.find(step) for step in (CURL_PURGE_SIMULATION, CURL_PURGE_ONLY, CURL_PURGE, GIT_TRANSPORT_CHECK)]
+    if NOT_FOUND in steps or steps != sorted(steps):
+        problems.append(
+            "the last RUN of proxy-tools does not simulate the removal of curl, stop on a"
+            " third package, remove curl, and check the HTTPS transport of git, in that order"
+        )
+    if CURL_ABSENT_CHECK not in _last_run(final):
+        problems.append("the last RUN of credential-proxy does not fail on a curl in the image")
+    return problems
+
+
+class CurlLeavesTheImageTest(unittest.TestCase):
+    """Nothing in the container runs curl, so the image does not keep it."""
+
+    def setUp(self) -> None:
+        text = DOCKERFILE.read_text(encoding="utf-8")
+        self.tools = _stage_body(text, PROXY_TOOLS_STAGE)
+        self.final = _stage_body(text, PROXY_TARGET)
+
+    def test_the_stages_remove_curl_and_look_at_the_image_that_ships(self) -> None:
+        self.assertEqual(_curl_problems(self.tools, self.final), [])
+
+    def test_the_check_reports_a_removal_or_a_look_that_is_gone(self) -> None:
+        later = "RUN true\n"
+        broken = {
+            "no removal": (self.tools.replace(CURL_PURGE, "true"), self.final),
+            "no simulation": (self.tools.replace(CURL_PURGE_SIMULATION, "true"), self.final),
+            "a removal that can take a third package": (self.tools.replace(CURL_PURGE_ONLY, "if false; then"), self.final),
+            "no check of git": (self.tools.replace(GIT_TRANSPORT_CHECK, 'libraries=""'), self.final),
+            "a RUN after the removal": (self.tools + later, self.final),
+            "no look at the image": (self.tools, self.final.replace(CURL_ABSENT_CHECK, "if false; then")),
+            "a RUN after the look": (self.tools, self.final + later),
+        }
+        for name, (tools, final) in broken.items():
+            with self.subTest(name):
+                self.assertNotEqual((tools, final), (self.tools, self.final))
+                self.assertNotEqual(_curl_problems(tools, final), [])
+
+
 class DownloadsAreVerifiedTest(unittest.TestCase):
     """The image holds every credential: no binary reaches it unverified."""
 
