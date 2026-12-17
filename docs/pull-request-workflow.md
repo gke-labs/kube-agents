@@ -223,8 +223,10 @@ The agent sandbox, kube-proxy and operator Dockerfiles run their Go module fetch
 `hack/go_fetch_retry.sh` (`/usr/local/bin/go-fetch-retry` in the image). It runs a fetch again, up
 to three times with a growing pause, when the Go module proxy or checksum database answers with a
 transient `stream error: ... INTERNAL_ERROR`, because Cloud Build and the GHCR publish have no step
-retry (#9932). It changes no verification setting. `python3 -m unittest tests.test_go_fetch_retry`
-holds the helper's behaviour and checks that every module fetch in those builds goes through it.
+retry (#9932). It changes no verification setting. The sandbox's `yq-builder` stage goes without
+it, because that stage may take no file but its pins (`tests/test_sandbox_yq_from_source.py`), so its
+module proxy fetches stay exposed. `python3 -m unittest tests.test_go_fetch_retry` holds the helper's
+behaviour and checks that every other module fetch in those builds goes through it.
 
 `docs-deploy.yml` retries its `actions/deploy-pages` step with the same pause and retry steps,
 because the Pages service now and then refuses or times out a deployment that a later attempt

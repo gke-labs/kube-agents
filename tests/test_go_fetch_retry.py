@@ -148,16 +148,26 @@ def _run_lines(source):
                 continue
             current += " " + line.strip()
         if not current.endswith("\\"):
-            lines.append(current)
+            # One space between words, so a command split across continuation
+            # lines reads as it would on one line.
+            lines.append(" ".join(current.split()))
             current = None
         else:
             current = current[:-1]
     return lines
 
 
-# A Go command that can fetch modules: a download, a get, an install or run of a
-# module@version, or a build of a module with -C (the go-licenses builds).
-_FETCH = re.compile(r"\bgo (?:mod download|get|install \S+@|run \S+@|-C \S+ build)")
+# A Go command that can fetch modules: a download or a get (with or without -C),
+# an install or run of a module@version (flags allowed before it), or a build
+# with -C (the go-licenses builds).
+_FETCH = re.compile(r"\bgo (?:-C \S+ )?(?:mod download|get\b|(?:install|run)(?: -\S+)* \S+@)"
+                    r"|\bgo -C \S+ build")
+
+
+def _bare_fetches(run):
+    """The module fetches in one RUN line not behind go-fetch-retry."""
+    return [m.group(0) for m in re.finditer(r"(\S+ )?(?:" + _FETCH.pattern + ")", run)
+            if not (m.group(1) or "").strip().endswith("go-fetch-retry")]
 
 
 class ImageBuildsFetchThroughTheHelperTest(unittest.TestCase):
@@ -176,19 +186,23 @@ class ImageBuildsFetchThroughTheHelperTest(unittest.TestCase):
                 fetching = [r for r in runs if _FETCH.search(r)]
                 self.assertTrue(fetching, f"{path} has no module fetch to check")
                 for run in fetching:
-                    bare = [m.group(0) for m in re.finditer(r"(\S+ )?" + _FETCH.pattern, run)
-                            if not (m.group(1) or "").strip().endswith("go-fetch-retry")]
-                    self.assertEqual(bare, [], f"a module fetch in {path.name} is not behind go-fetch-retry: {run[:160]}")
+                    self.assertEqual(_bare_fetches(run), [],
+                                     f"a module fetch in {path.name} is not behind go-fetch-retry: {run[:160]}")
 
     def test_the_check_sees_an_unwrapped_fetch(self):
         # So the walk above cannot pass by matching nothing.
         for line in ("RUN go mod download", "RUN go -C /licenses build -o /x github.com/a/b",
-                     'RUN X=1 && go get "a@v1"', "RUN GOBIN=/b go install github.com/a/b@v1"):
+                     'RUN X=1 && go get "a@v1"', "RUN GOBIN=/b go install github.com/a/b@v1",
+                     # Split across a continuation line, and the -C and flag forms (#10180 review).
+                     "RUN go \\\n    mod download", "RUN go -C /src mod download", 'RUN go -C /src get "a@v1"',
+                     "RUN go install -trimpath github.com/a/b@v1", "RUN go run -mod=mod github.com/a/b@v1"):
             with self.subTest(line=line):
-                run = _run_lines(line + "\n")[0]
-                bare = [m.group(0) for m in re.finditer(r"(\S+ )?" + _FETCH.pattern, run)
-                        if not (m.group(1) or "").strip().endswith("go-fetch-retry")]
-                self.assertTrue(bare)
+                self.assertTrue(_bare_fetches(_run_lines(line + "\n")[0]))
+
+    def test_a_wrapped_fetch_split_across_lines_is_not_flagged(self):
+        for line in ("RUN go-fetch-retry \\\n    go mod download", 'RUN GOSUMDB=off go-fetch-retry go get "a@v1"'):
+            with self.subTest(line=line):
+                self.assertEqual(_bare_fetches(_run_lines(line + "\n")[0]), [])
 
     def test_the_sandbox_builders_each_have_the_helper(self):
         text = _SANDBOX.read_text()
