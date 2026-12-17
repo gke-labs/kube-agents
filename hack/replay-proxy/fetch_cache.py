@@ -234,7 +234,7 @@ import sys
 import tempfile
 import time
 from dataclasses import dataclass, field
-from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Callable, Collection, Dict, List, Optional, Sequence, Set, Tuple
 
 import collect_shadow
 import normalizer
@@ -697,14 +697,17 @@ def new_roots(counts: Dict[str, int], other: Dict[str, int]) -> Set[str]:
 
 def prefer_anchor(anchor: Sequence[str], started: Dict[str, float], produced_by: Dict[str, Set[Tuple[str, str]]],
                   counted: Dict[str, Dict[Tuple[str, str], int]], roots: Dict[str, Optional[Dict[str, int]]],
-                  names: Dict[str, str]) -> Tuple[Dict[str, Set[Tuple[str, str]]], List[NightRule], Set[Tuple[str, str]]]:
+                  names: Dict[str, str], rerecord_builds: Collection[str] = ()
+                  ) -> Tuple[Dict[str, Set[Tuple[str, str]]], List[NightRule], Set[Tuple[str, str]]]:
     """Each night's answers kept or left out against the anchor night's (module docstring, gke-labs/kube-agents#7881).
 
     `anchor` is the night newest_night() chose; `produced_by` and `counted`
     are fetch()'s, per build; `roots` is each build's newest in-window
     record's root counts (publish_cache.RECORD_ROOT_COUNTS), None for a record
     without them; `names` the job each graded build names, as newest_night()
-    reads them. The other builds that produced anything split into nights
+    reads them; `rerecord_builds` the builds any in-window record of names the
+    re-record job, since one whose newest record is ungraded is not in
+    `names`. The other builds that produced anything split into nights
     as nights_of() splits them. A night is compared only when its jobs cover
     more than half of the anchor night's (covers_most(), the share
     newest_night() chooses by): a one-shard rerun, or an older night partly
@@ -737,7 +740,8 @@ def prefer_anchor(anchor: Sequence[str], started: Dict[str, float], produced_by:
     """
     anchor_builds = [b for b in anchor if b in produced_by]
     # A re-record forms no night: each pools on its own, uncompared, however close to a night it ran.
-    alone = sorted(rerecords([b for b, pairs in produced_by.items() if pairs and b not in anchor_builds], names))
+    candidates = [b for b, pairs in produced_by.items() if pairs and b not in anchor_builds]
+    alone = sorted(rerecords(candidates, names) | {b for b in candidates if b in rerecord_builds})
     others = nights_of([b for b, pairs in produced_by.items() if pairs and b not in anchor_builds and b not in alone],
                        started)
     rules = [NightRule(builds=sorted(night)) for night in others] + [NightRule(builds=[b]) for b in alone]
@@ -1230,6 +1234,8 @@ class Fetcher:
             started.setdefault(RECORD_KEY_RE.match(key).group(1), created)  # type: ignore[union-attr]
         commits: Dict[str, str] = {}
         names: Dict[str, str] = {}
+        # Builds any in-window record of names the re-record job, graded or not (prefer_anchor()).
+        rerecord_builds: Set[str] = set()
         keys = [key for created, key in listed if created >= now - self.max_age_seconds]
         # Each build's newest in-window record, as night_commit() reads it: only it can set the night.
         newest_key: Dict[str, str] = {}
@@ -1311,6 +1317,8 @@ class Fetcher:
                 # The anchor night and the comparison with it read every build
                 # of the lane's job and forge; --cases narrows only what is fetched, below.
                 produced_by.setdefault(build, set()).update(produced, counts)
+                if self._job_name(record) == RERECORD_JOB_NAME:
+                    rerecord_builds.add(build)
                 for pair, count in counts.items():
                     counted.setdefault(build, {}).setdefault(pair, count)  # newest record first
                 # An ungraded build's runs and alternates still count; the night skips it.
@@ -1345,7 +1353,8 @@ class Fetcher:
             # only one they let in can be one the rule left out.
             produced_all = produced_by
             produced_by, result.night_rules, preferred = prefer_anchor(
-                result.night_builds, started, produced_all, counted, self._newest_roots(newest_key, stage), names)
+                result.night_builds, started, produced_all, counted, self._newest_roots(newest_key, stage), names,
+                rerecord_builds)
             if self.cases is not None:
                 produced_all, produced_by, preferred = only_cases(kept, produced_all, produced_by, counted,
                                                                   result.night_rules)

@@ -1989,6 +1989,25 @@ class RerecordBuildTest(unittest.TestCase):
         self.assertEqual(self.rules(result), {older: FC.NIGHT_ANCHOR_PREFERRED, (self.RERECORD,): FC.NIGHT_UNCOMPARED})
         self.assertEqual(self.arrived(1), [7, 8], "the re-record's answer at the anchor's key is kept")
 
+    def test_a_rerecord_whose_newest_record_is_ungraded_still_joins_no_night(self):
+        # Its last pass could not read verdicts (runs: []), so it names no job in `names`; its job name still decides.
+        jobs = [dict(self.NEXT_GITHUB, name=job, commit=self.NIGHT_COMMIT) for job in self.JOBS]
+        for i, (build, job) in enumerate(zip(self.ANCHOR_SHARDS, jobs)):
+            self.night(build, NOW + i, self.NEWEST if i == 0 else {SHARD_KEY + i: {SHARD_KEY + i: 1}},
+                       {FRONT_ROOT: MANY, WORKER_ROOT: MANY} if i == 0 else {}, job=job, runs=_runs("probe-a"))
+        older = ("101", "102", "103", "104")
+        for i, (build, job) in enumerate(zip(older, jobs)):
+            self.night(build, NOW - 24 * HOUR + i, {SHARD_KEY + 10 + i: {1: 1}},
+                       {FRONT_ROOT: MANY} if i == 0 else {}, job=job, runs=_runs("probe-a"))
+        rerecord = dict(self.NEXT_GITHUB, name="ci-kube-agents-replay-rerecord", commit=self.RERECORD_COMMIT)
+        self.night(self.RERECORD, NOW - 24 * HOUR + 3 * HOUR, {1: {8: 3}}, {FRONT_ROOT: MANY}, job=rerecord,
+                   runs=_runs("probe-a"))
+        self.record(self.RERECORD, 2, {}, runs=[], created=NOW - 24 * HOUR + 4 * HOUR, job=rerecord,
+                    counts={VERSION: {fp(1): {fp(8): 3}}}, roots={VERSION: {FRONT_ROOT: MANY}})
+        result = self.fetcher().fetch(self.dest)
+        self.assertEqual(self.rules(result), {older: FC.NIGHT_ANCHOR_PREFERRED, (self.RERECORD,): FC.NIGHT_UNCOMPARED})
+        self.assertEqual(self.arrived(1), [7, 8], "the re-record's answer at the anchor's key is kept")
+
     def test_print_commit_names_the_nightlys_commit(self):
         self.around_the_night(3 * HOUR + 25 * 60)
         status, out, _ = PrintCommitTest.main(self)
