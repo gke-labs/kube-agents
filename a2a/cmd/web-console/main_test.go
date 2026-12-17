@@ -3038,6 +3038,7 @@ const fetch = async url => {
 		"insideCodeFence",
 		"recordSpecialistFromCard",
 		"fetchEnvironment",
+		"statusDoor",
 		"getAgentDefinitions",
 		"renderRoster",
 		"openRoster",

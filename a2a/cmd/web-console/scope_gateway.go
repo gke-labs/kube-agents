@@ -1,0 +1,192 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"time"
+
+	"github.com/gke-labs/kube-agents/a2a/lib"
+)
+
+// The scope page and the status chip on the A2A gateway (#9348): with the
+// console door on (WEB_CONSOLE_GATEWAY_TURNS, s.door set), /api/scope and
+// /api/status read the gateway's console read route instead of the platform
+// agent's agent API door. Health is the bus connection and a ping, which
+// needs no login; the scope is the route's scope answer, which needs one.
+
+const (
+	// consolePingTimeout bounds the status chip's ping. A gateway that
+	// doesn't answer in this long reads as not answering.
+	consolePingTimeout = 2 * time.Second
+
+	gatewayHealthyDetail     = "the A2A gateway answered"
+	gatewayBusDownDetail     = "the web console is not connected to the A2A bus"
+	gatewayRefusedPingPrefix = "the A2A gateway refused the ping: "
+	gatewayUnaskablePrefix   = "the A2A gateway could not be asked: "
+	scopeNeedsLoginNotice    = "Sign in through the install's login to see its scope."
+	scopeRefusedNoticePrefix = "The A2A gateway did not answer the scope: "
+	watcherStatusUnknown     = "unknown"
+	watcherNotReportedDetail = "The event watcher's status isn't reported through the A2A gateway yet."
+	scopeStateRetiring       = "retiring"
+)
+
+// gatewayHealth is the status chip on the gateway: healthy when the bus is
+// connected and the route answers a ping within consolePingTimeout.
+// A bus that is down is read's errConsoleDoorDown, said as such.
+func (s *server) gatewayHealth(ctx context.Context) upstreamStatus {
+	_, err := s.door.read(ctx, lib.ConsoleReadPing, lib.ConsoleReadAsk{}, consolePingTimeout)
+	return upstreamStatus{Healthy: err == nil, Detail: gatewayHealthDetail(err)}
+}
+
+// gatewayHealthDetail says what a read's error means for the gateway's health.
+func gatewayHealthDetail(err error) string {
+	var refusal *consoleReadRefusal
+	switch {
+	case err == nil:
+		return gatewayHealthyDetail
+	case errors.Is(err, errConsoleDoorDown):
+		return gatewayBusDownDetail
+	case errors.Is(err, errConsoleReadSilent):
+		return errConsoleReadSilent.Error()
+	case errors.As(err, &refusal):
+		return gatewayRefusedPingPrefix + refusal.Message
+	default:
+		return gatewayUnaskablePrefix + err.Error()
+	}
+}
+
+// readGatewayScope is /api/scope on the gateway. With no login token there
+// is no scope to read (a port-forward): the page gets the install's own
+// cluster from the console's settings and a notice, as it did when the door
+// had no snapshot. A refused token gets the same with the gateway's word for
+// why. A gateway that doesn't answer reads as unreachable.
+func (s *server) readGatewayScope(ctx context.Context, token string, now time.Time) scopeResponse {
+	if token == "" {
+		h := s.gatewayHealth(ctx)
+		out := gatewayScopeResponse(s.cfg, nil, h.Healthy, h.Detail, now)
+		out.Notice = scopeNeedsLoginNotice
+		return out
+	}
+	ans, err := s.door.read(ctx, lib.ConsoleReadScope, lib.ConsoleReadAsk{Token: token}, 0)
+	var refusal *consoleReadRefusal
+	switch {
+	case err == nil && ans.Scope != nil:
+		return gatewayScopeResponse(s.cfg, ans.Scope, true, gatewayHealthyDetail, now)
+	case errors.As(err, &refusal):
+		// The gateway answered, so it is up; the scope is what it refused.
+		out := gatewayScopeResponse(s.cfg, nil, true, gatewayHealthyDetail, now)
+		out.Notice = scopeRefusedNoticePrefix + refusal.Message
+		return out
+	default:
+		return gatewayScopeResponse(s.cfg, nil, false, gatewayHealthDetail(err), now)
+	}
+}
+
+// gatewayScopeResponse maps the gateway's scope answer into the page's
+// scopeResponse, so the page reads one shape on either door. The gateway
+// names no per-cluster profiles (the platform agent's own, gone with it), so
+// the profile columns are empty and every listed cluster is ready. Retiring
+// projects (#10228) are folded into the projects as rows in state retiring,
+// as the door's snapshot listed them. The event watcher isn't reported on the
+// gateway yet (#10224). With no answer, the page gets the install's own
+// cluster from the console's settings, as buildScopeResponse does.
+func gatewayScopeResponse(cfg config, sc *lib.ConsoleScope, healthy bool, detail string, now time.Time) scopeResponse {
+	if sc == nil {
+		out := buildScopeResponse(cfg, upstreamScopePayload{}, false, healthy, detail, now)
+		out.EventWatcher = gatewayWatcherStatus(healthy, detail)
+		return out
+	}
+	byProject := map[string][]scopeClusterRow{}
+	for _, c := range sc.Clusters {
+		byProject[c.Project] = append(byProject[c.Project], scopeClusterRow{
+			Project: c.Project, Location: c.Location, Name: c.Cluster, Outcome: outcomeOK, Ready: true,
+		})
+	}
+	out := scopeResponse{
+		ResolvedAt:   sc.ResolvedAt,
+		Present:      sc.Present,
+		MaxProjects:  sc.MaxProjects,
+		Resolver:     sc.Resolver,
+		Projects:     []scopeProjectRow{},
+		Clusters:     []scopeClusterRow{},
+		EventWatcher: gatewayWatcherStatus(healthy, detail),
+		Schedule:     nextDailyAudit(now),
+	}
+	if sc.Boundary != nil {
+		out.Boundary = *sc.Boundary
+	}
+	for _, p := range sc.Projects {
+		outcome := p.Outcome
+		if outcome == "" {
+			outcome = outcomeOK
+		}
+		via := p.Via
+		if via == nil {
+			via = []string{}
+		}
+		remedy := outcomeRemediation(outcome)
+		rows := byProject[p.ID]
+		for i := range rows {
+			if outcome != outcomeOK {
+				rows[i].Outcome, rows[i].Remediation = outcome, remedy
+			}
+		}
+		out.Projects = append(out.Projects, scopeProjectRow{
+			ID: p.ID, Via: via, Outcome: outcome, State: stateInScope, Clusters: p.Clusters,
+			Profiles: []string{}, ClusterRows: rows, Remediation: remedy,
+		})
+		out.Clusters = append(out.Clusters, rows...)
+	}
+	for _, r := range sc.Retiring {
+		via := r.Via
+		if via == nil {
+			via = []string{}
+		}
+		out.Projects = append(out.Projects, scopeProjectRow{
+			ID: r.ID, Via: via, Outcome: outcomeOK, State: scopeStateRetiring, Profiles: []string{}, AbsentSince: r.AbsentSince,
+		})
+	}
+	for _, c := range sc.Containers {
+		if c.ID == "" {
+			continue
+		}
+		out.Containers = append(out.Containers, scopeContainerRow{
+			ID: c.ID, Outcome: c.Outcome, Projects: c.Projects, Remediation: containerOutcomeRemediation(c.ID, c.Outcome),
+		})
+	}
+	out.Summary = scopeSummaryCounts{TotalProjects: len(out.Projects), TotalClusters: len(out.Clusters)}
+	for _, p := range out.Projects {
+		if p.Outcome == outcomeOK {
+			out.Summary.OKProjects++
+		} else {
+			out.Summary.ErrorProjects++
+		}
+	}
+	for _, c := range out.Clusters {
+		if c.Outcome == outcomeOK {
+			out.Summary.OKClusters++
+		} else {
+			out.Summary.ErrorClusters++
+		}
+	}
+	return out
+}
+
+// gatewayWatcherStatus is the event watcher block on the gateway, which
+// doesn't report the watcher yet (#10224): "unknown", never "watching", so
+// the page doesn't claim a watcher it can't see. An unreachable gateway still
+// reads as unreachable.
+func gatewayWatcherStatus(healthy bool, detail string) scopeWatcherStatus {
+	if !healthy {
+		return scopeWatcherStatus{Enabled: true, Status: watcherStatusUnreachable, Detail: detail}
+	}
+	return scopeWatcherStatus{Enabled: true, Status: watcherStatusUnknown, Detail: watcherNotReportedDetail}
+}
+
+// handleGatewayScope is handleScope with the console door on.
+func (s *server) handleGatewayScope(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), scopeTimeout)
+	defer cancel()
+	writeJSON(w, http.StatusOK, s.readGatewayScope(ctx, s.loginToken(r), time.Now().UTC()))
+}

@@ -321,6 +321,9 @@ type scopeResponse struct {
 	Containers   []scopeContainerRow `json:"containers,omitempty"`
 	EventWatcher scopeWatcherStatus  `json:"event_watcher"`
 	Schedule     scopeScheduleInfo   `json:"schedule"`
+	// Notice says why the page shows no scope on the A2A gateway: no login
+	// (a port-forward), or the gateway's refusal (#9348).
+	Notice string `json:"notice,omitempty"`
 }
 
 // outcomeRemediation returns actionable remediation guidance for non-ok
@@ -435,6 +438,10 @@ func nextDailyAudit(now time.Time) scopeScheduleInfo {
 }
 
 func (s *server) handleScope(w http.ResponseWriter, r *http.Request) {
+	if s.door != nil {
+		s.handleGatewayScope(w, r)
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), scopeTimeout)
 	defer cancel()
 	writeJSON(w, http.StatusOK, s.readScope(ctx, time.Now().UTC()))
