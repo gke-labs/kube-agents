@@ -328,7 +328,7 @@ var platformAgentConditionDocs = []conditionDoc{
 	},
 	{
 		Type:    managedReposNotDeclaredConditionType,
-		Written: "Only while `managed_repos` in the `<agent>-gitops-state` ConfigMap holds an entry that `spec.integration.repositories` does not declare with role `gitops` or `managed`, after a pass that reaches the ready status",
+		Written: "Only while `managed_repos` in the `<agent>-gitops-state` ConfigMap holds an entry that `spec.integration.repositories` does not declare with role `gitops`, `managed` or `project`, after a pass that reaches the ready status",
 		Meaning: "`status: True`, `Reason: EntryNotInSpec`. The agent can open pull requests on such a repository and holds write access to it. The message gives the count and names up to three entries by position, such as `managed_repos[1]`, never by value. Not `Degraded`. The operator keeps the entry: declare the repository, or remove the entry from the ConfigMap. A spec that declares no repository carries no condition. A pass that cannot tell (a refused git integration, a list that does not parse, a failed read) leaves the condition as it was.",
 	},
 	{
