@@ -723,6 +723,15 @@ MUTATIONS: list[Mutation] = [
         "as the list with no branch does",
     ),
     Mutation(
+        "A3-github-branch-proposals-without-the-repository-read",
+        "agents/platform/scripts/providers/github/forge.py",
+        ("        if self.transport == TRANSPORT_THAT_FOLLOWS_A_REDIRECT:\n            self._require_the_named_repository(api, repo)\n",
+         "        if False:\n            self._require_the_named_repository(api, repo)\n"),
+        "test_A3_a_github_list_by_branch_reads_the_named_repository",
+        "list the proposals of a branch for the proposal rule with no read of "
+        "the repository first, as the read of the states of a proposal does",
+    ),
+    Mutation(
         "A3-github-branch-list-refusal-logged-at-a-publish",
         "agents/platform/scripts/vcs_broker.py",
         ("        except RepositoryNameDiffers:\n            raise\n", ""),
