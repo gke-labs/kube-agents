@@ -60,6 +60,18 @@ QUOTA_WINDOW_SECONDS = 3600.0
 # one where it has several.
 QUOTA_RESOURCE_CORE = "core"
 
+# The refusal of an adapter when the forge answers for a repository with
+# another name than the one that the install has (`RepositoryNameDiffers`).
+# The status and the code are those of the redirect refusal of the HTTP
+# transport; the text is for this case.
+REPOSITORY_NAME_DIFFERS_STATUS = 502
+REPOSITORY_NAME_DIFFERS_CODE = "FORGE_REDIRECTED"
+REPOSITORY_NAME_DIFFERS_TEXT = (
+    "The forge does not answer for the repository that this install names: its "
+    "answer has another name, as for a repository that was renamed or moved. "
+    "Nothing you can do from here will fix it. An administrator corrects the "
+    "repository of this install; report it and stop rather than retrying."
+)
 # The code of `ProposalStateUnread`: an adapter cannot read a state of a
 # proposal that the proposal rule of an unattended write asks for.
 PROPOSAL_STATE_UNREAD_CODE = "PROPOSAL_STATE_UNREAD"
@@ -299,6 +311,22 @@ class LabelsUnsupported(ForgeUnsupported):
             "their branch prefix and a marker in their body instead.",
             status=501,
             code="LABELS_UNSUPPORTED",
+        )
+
+
+class RepositoryNameDiffers(WorkspaceError):
+    """The forge answers for a repository with another name than the one that the install has.
+
+    Raised by an adapter that reads the repository before it lists the
+    proposals of a branch. A class of its own, so that a caller that logs a
+    failed forge call can pass this one refusal on.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(
+            REPOSITORY_NAME_DIFFERS_TEXT,
+            status=REPOSITORY_NAME_DIFFERS_STATUS,
+            code=REPOSITORY_NAME_DIFFERS_CODE,
         )
 
 
@@ -1019,7 +1047,9 @@ class Forge:
     # `ProposalStateUnread` for a thing that it cannot read and never answers a
     # default: an answer of the forge that has another form than the expected
     # one is "not read". A forge that builds neither inherits the refusal, and
-    # so does a stub.
+    # so does a stub. An adapter that reads the repository before the list of
+    # a branch keeps the errors of that read: `RepositoryNameDiffers`, and the
+    # error of a forge call that did not answer.
 
     def branch_proposals(self, api: Callable, repo: str, payload: dict) -> dict[str, Any]:
         """The proposals of `repo` whose head is `payload["branch"]`.
@@ -1028,7 +1058,9 @@ class Forge:
         `number` and `state` ("open" or "closed"). An empty list says that the
         branch has none. It raises for an answer that is no list, for a row
         whose head or whose merged state is not read, and for a list that is
-        full or cut.
+        full or cut. An adapter that reads the repository before the list
+        raises `RepositoryNameDiffers` when the forge answers for another
+        name.
         """
         raise ProposalStateUnread(self.name, "the proposals of a branch")
 

@@ -34,11 +34,13 @@ no root variable declares as a *warning*, so a renamed variable applies green
 and onboards a project with the ingress and no publisher grant.
 """
 
+import json
 import pathlib
 import re
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -64,9 +66,12 @@ _SUBSCRIPTION_FLAG = (
     '--set-string "platformAgent.harness.driftDetector.subscription=${EVAL_DRIFT_SUBSCRIPTION}"'
 )
 _TFVARS_LINE = "enable_drift_pubsub = true"
-_PUBLISHERS_LINE = (
-    'drift_pubsub_topic_publishers = ["${PROW_RUNNER_SA}", "${NIGHTLY_RUNNER_SA}"]'
-)
+_PUBLISHERS_KEY = "drift_pubsub_topic_publishers"
+# The provisioner writes its tfvars from this module
+# (tests/test_pool_install_inputs.py runs its lines), so the lines it writes
+# are read here.
+_POOL_INPUTS = _REPO_ROOT / "scripts" / "pool_install_inputs.py"
+_POOL_INPUTS_CALL = 'python3 "${REPO_ROOT}/scripts/pool_install_inputs.py"'
 
 _LOG_DROPPED_ENV = "DRIFT_DETECTOR_LOG_DROPPED"
 
@@ -189,6 +194,13 @@ def _shell_function(text: str, name: str) -> str:
     raise AssertionError(f"{name}() not found in hack/ci-deploy.sh in the shape this test lifts")
 
 
+def _pool_tfvars() -> str:
+    """The tfvars lines the provisioner writes for a pool project."""
+    return subprocess.run(
+        [sys.executable, str(_POOL_INPUTS), "--project-id", "kube-agents-evals-7"], check=True, capture_output=True, text=True
+    ).stdout
+
+
 def _ready_gate(text: str) -> str:
     start = text.find(_READY_GATE_START)
     assert start != -1, f"{_READY_GATE_START!r} not found in hack/ci-deploy.sh"
@@ -199,9 +211,10 @@ def _ready_gate(text: str) -> str:
 
 class PoolProjectProvisionsTheIngressTest(unittest.TestCase):
     def test_the_tfvars_turns_the_module_on(self) -> None:
+        self.assertIn(_POOL_INPUTS_CALL, _PROVISIONER.read_text())
         self.assertIn(
             _TFVARS_LINE,
-            _PROVISIONER.read_text(),
+            _pool_tfvars().splitlines(),
             "scripts/provision_ci_pool_project.sh must write enable_drift_pubsub "
             "into the full-install tfvars. Without it the composition creates no "
             "sink, topic or subscription, and every eval case that exercises the "
@@ -220,9 +233,10 @@ class PoolProjectProvisionsTheIngressTest(unittest.TestCase):
         # presubmit and the nightly are equal here as they are there: whichever
         # holds the lease is the one that has to publish.
         text = _PROVISIONER.read_text()
+        runners = [re.search(rf'(?m)^{constant}="([^"]+)"$', text).group(1) for constant in ("PROW_RUNNER_SA", "NIGHTLY_RUNNER_SA")]
         self.assertIn(
-            _PUBLISHERS_LINE,
-            text,
+            "%s = %s" % (_PUBLISHERS_KEY, json.dumps(runners)),
+            _pool_tfvars().splitlines(),
             "scripts/provision_ci_pool_project.sh must grant the two runners "
             "publisher on the drift topic. Without it the ingress is complete, "
             "the detector reads it, and a drift case dies at its own publish "

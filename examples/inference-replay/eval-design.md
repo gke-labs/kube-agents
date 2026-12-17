@@ -613,6 +613,14 @@ shared cache:
   design turn down running evals after every merge (`docs/designs/eval-scorer.md`, "Why nightly and
   not per-merge"). It also keeps the cache fresh: right after a prompt change merges, that pull
   request's answers already use the new prompt.
+- **The re-record.** A periodic on `main` that runs the nightly's record path for only the cases
+  presubmits replay, as `eval-baseline-recorder`, when presubmits show `main`'s prompts moved since
+  the newest recording (Rollout, step 3). It is the nightly in every respect that matters for trust:
+  `main`'s code, the recorder's account, graded runs only, and the same exposure while it records:
+  presubmits can reach every eval pool project, so one can tamper with a recording's proxy or
+  LiteLLM. The presubmit lines that decide
+  whether it runs are pull-request data: faked ones can choose when up to four re-records a day
+  happen, but they never become answers.
 
 A pull request can also **reuse its own answers** when it's re-run (a `/retest`, or a new push that
 doesn't touch a case). Lots of the 150–290 presubmit builds a weekday are re-runs of the same pull
@@ -643,12 +651,14 @@ too, but all the grant lets it do is read.
 flowchart LR
     subgraph trusted["Trusted writers (outside the eval cluster)"]
         nightly["Nightly run<br/>(saves graded runs, never replays)"]
+        rerecord["Re-record on main<br/>(the nightly's path, listed cases)"]
         copy["Merge copy job<br/>(copies a merged PR's answers)"]
     end
     pre["Pull request run<br/>(uses the pull request's code)"]
     own[("That PR's own saved answers<br/>only its own builds can write")]
     cache[("Shared replay cache<br/>bucket in kube-agents-prow")]
     nightly -- "upload" --> cache
+    rerecord -- "upload" --> cache
     pre -- "save" --> own
     own -- "on merge" --> copy
     copy -- "upload" --> cache
@@ -687,13 +697,58 @@ Agents don't ask for a specific model. They send the name
 `model-default`, and LiteLLM decides which model that means and how hard it thinks. LiteLLM also
 edits requests with a few plugins (for example, one that strips old thinking text). So a pull
 request that changes any of that sends exactly the same requests as before, and without extra care
-it would get answers from the old setup. To stop that, the key also includes LiteLLM's config
-fingerprint (the chart already keeps one, in the `checksum/config` annotation), the LiteLLM image
-version, and the normalizer's version hash. The config includes the provider route, so moving a
-model between the Gemini Developer API and Vertex AI counts as a model change. The nightly and
-presubmit eval jobs each set their provider in their own Prow job config, kept equal by hand, so if
-the two ever diverge, their replay keys stop matching: that is safe, but replay then serves nothing
-across the lanes.
+it would get answers from the old setup. To stop that, the key also includes the part of LiteLLM's
+setup that can change an answer, and the normalizer's version hash. The config includes the provider
+route, so moving a model between the Gemini Developer API and Vertex AI counts as a model change. The
+nightly and presubmit eval jobs each set their provider in their own Prow job config, kept equal by
+hand, so if the two ever diverge, their replay keys stop matching: that is safe, but replay then
+serves nothing across the lanes.
+
+The key used to include LiteLLM's whole config checksum (the `checksum/config` annotation, which
+hashes `config.yaml` and every hook's source) and its full image reference. Then any LiteLLM change
+made every recorded answer miss, a logging callback or a digest pin included. The proxy now reads
+the `litellm-config` ConfigMap itself (`hack/replay-proxy/litellm_key.py`) and keys on:
+
+- `config.yaml` without the settings that can't change an answer: the gateway's master key,
+  `custom_auth` while it names the caller-auth hook, `require_auth_for_metrics_endpoint`, and the
+  `prometheus`, `otel` and trace-logger callbacks. `custom_auth` and the trace-logger callback are
+  neutral only while the file they name is at its pin, so wiring in an edited hook changes the key.
+  Every other line stays in: the model and its
+  route, `thinking`, `reasoning_effort`, `max_tokens`, `drop_params`, `modify_params`, the order of
+  the hooks, any parameter or setting nobody has classified, and the router's fallbacks, timeout,
+  retries and budget. Those decide whether or where a call goes rather than what the model says, but
+  a stream LiteLLM cuts off still reaches the client, and what LiteLLM sends after a fallback in the
+  middle of a stream hasn't been ruled out, so they stay keyed;
+- the source of every ConfigMap file except the caller-auth hook and the trace logger, each neutral
+  only while its sha256 is the one it was classified at. The thinking-replay and cache-marker hooks
+  rewrite requests, the OAuth2 and session-affinity hooks write into them, and a file nobody has
+  classified is keyed too. Data files no pin can hold are always keyed: `redactor.py` and
+  `redaction.yaml` through the redaction component while the hook is on and by their bytes
+  otherwise, and the trace logger's rule file by its bytes. A test fails if a keyed hook's source
+  ever names them;
+- the image without its digest when its tag is a whole release version (`v?<major>.<minor>[.<patch>]`, optionally `-stable`). The version tag
+  stays in, since a LiteLLM release can translate a request to Gemini differently, and release tags
+  are assumed never to move. A reference with no tag, a tag that moves by design (`latest`, `main`,
+  `main-*`, `nightly*`), a pre-release (`-nightly`, `.rc.N`, `-dev`) or any other tag keeps its digest, and with no image at all the key falls
+  back to the full one;
+- redaction. While the redaction hook is off the key says `none`. While it is on, every request keys
+  on a hash of the hook, `redactor.py`, `redaction.yaml` and the hook's place among the callbacks,
+  whether or not the hook changes that request: what it rewrites or refuses in a given request is
+  not something the proxy predicts.
+
+A file, setting or callback is keyed unless the module names it neutral, and a config the module
+can't read with certainty falls back to the full key: among others, one with a quote anywhere but
+where a scalar starts, an anchor, alias, tag or merge key, or a block scalar on a top-level or
+neutral key. So do files that don't rebuild the LiteLLM
+pods' `checksum/config` (an edit to the ConfigMap since the pods rolled).
+`tests/test_litellm_replay_key.py` renders the chart's value variants and fails on anything not
+classified, so a new hook or setting needs a decision before it merges. Settings LiteLLM takes from
+its environment rather than the ConfigMap (`VERTEXAI_PROJECT`, `VERTEXAI_LOCATION`, `SESSION_KV_SALT`,
+`KUBE_AGENTS_SESSION_AFFINITY_SLOTS`) are outside the key, as they were before.
+`REPLAY_LITELLM_KEY=full` (the chart's `litellm.replayShadow.litellmKey: full`) restores the old key's shape, the checksum and full image; recordings made
+before this change still miss under it, because the normalizer's version moved with it. Every log
+line still carries the full checksum and image, and a saved answer carries the ones it was recorded
+under, so a served line shows when the full config differed.
 
 **Backup-model answers are never saved.** LiteLLM can be set up with a backup it uses when the main
 model fails. The backup is the same model with less thinking, so the model name in the reply looks
@@ -800,9 +855,11 @@ still takes only the merged pull request's last passing presubmit, since there o
 is the problem.
 
 Only real answers are stored: record mode refuses a non-200 response, a stream cut short, a client
-that went away, an answer with no content and no tool calls, a fallback's answer, and a reply whose
-`finish_reason` names anything but `stop` or `tool_calls` (cut off at the token limit, filtered). A
-reply naming none is stored and served as `stop`; every line logs the raw value.
+that went away, an answer with no content and no tool calls, a fallback's answer, a reply whose
+`finish_reason` names anything but `stop` or `tool_calls` (cut off at the token limit, filtered),
+and a stream that carried an error event or ended naming no `finish_reason` (LiteLLM ends a stream
+it can't finish with an error event, after the deltas it has sent). A reply that wasn't streamed and
+names none is stored and served as `stop`; every line logs the raw value.
 
 **Telling the runs in a build apart.** One presubmit build isn't one run. It's about 45 runs (around
 15 cases, three times each) going at the same time on the same install, and a build can pass while
@@ -866,6 +923,9 @@ already run the affected cases on the new prompt, so its answers go into the cac
 merges, and the pull requests after it get hits. The nightly fills in cases no recent pull request
 ran. Until the merge copy exists, the lane keeps a run on the newest night's recorded chain when two
 nights' prompts differ, rather than drawing an older night's answer that leads off it.
+Meanwhile the re-record (Rollout, step 3) records the cases presubmits replay again on `main` once
+presubmits show a prompt change, so those cases hit from a couple of hours after the change rather
+than the next morning.
 
 ### How we keep testing the model's randomness
 
@@ -1060,6 +1120,23 @@ before stage 3 of the rollout (turning replay on):
    #1730 is fixed (or they're happy with stripping the recent-work section from the key).
    The switch a presubmit job turns it on with, case by case, is `EVAL_REPLAY_PRESUBMIT`
    ([Replay in presubmits](../../hack/replay-proxy/README.md#replay-in-presubmits)).
+
+   **The re-record.** A system-prompt, tool or LiteLLM change merged during the day changes every
+   key of the agents it touches, so until the next night every presubmit runs the listed cases live.
+   A change that moves only a later message (a skill body an agent loads, a tool's output text)
+   leaves every conversation root recorded; the re-record does not see it, and it waits for the nightly.
+   A periodic on `main` checks every half hour whether that happened: it reads the cache's newest
+   trusted recordings and the presubmits' shadow lines since, and triggers when runs of at least two
+   different pull requests show a front-door or platform conversation root no recording has, and
+   no recording newer than an earlier claim on that root has published without it. On a
+   trigger it runs the listed cases three times each in record mode, as the recorder, and publishes
+   as the nightly does. The fetch keeps the job's builds out of every night by its name, so the
+   replay lane and presubmit fetches pool each as `uncompared` beside the nightly and never anchor
+   on it. It counts only lines of the presubmit that replays, answered by the recording's model. It
+   records at most four times a day and never in the two hours before the nightly's checkout, and is turned on only once the pre-record check is enforced on it. The mechanics
+   are in
+   [Re-recording after main's prompts move](../../hack/replay-proxy/README.md#re-recording-after-mains-prompts-move).
+
 4. **Look at polling.** If shadow mode shows most of the remaining misses come from the `sleep 60`
    polling loop, fix the polling rather than the cache.
 

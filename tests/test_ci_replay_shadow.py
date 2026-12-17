@@ -117,7 +117,7 @@ def _constants(text, prefix):
 
 # resolve_replay_shadow and the helpers it calls, lifted together.
 _RESOLVE = ("_replay_shadow_unusable", "_replay_shadow_upload_identity", "_resolve_replay_lane",
-            "_replay_cache_bucket", "_resolve_replay_presubmit", "resolve_replay_shadow")
+            "_replay_cache_bucket", "_resolve_replay_presubmit", "_resolve_replay_rerecord", "resolve_replay_shadow")
 # resolve_replay_presubmit_cases and the helpers it calls.
 _PRESUBMIT_CASES = ("_replay_roster_entries", "_replay_base_commit_present", "resolve_replay_presubmit_cases")
 

@@ -58,10 +58,11 @@ func TestASteerFromAnotherPersonIntoAnInteractiveTaskIsRefused(t *testing.T) {
 	conv := "discord:steer-int/1"
 	taskID := startInteractiveTask(t, r, conv)
 
+	since := lastUserMessage(t, r, conv)
 	steerAs(r, conv, "st-1", "1002", "and make it a daily schedule")
 	waitFor(t, "the refusal", postedContaining(r, noticeSteerNotRequester))
 	waitFor(t, "the audit line", loggedContaining(r, "steer refused", "rule="+ruleSteerNotRequester, taskID))
-	if got := steerAuthors(t, r, conv, taskID); len(got) != 0 {
+	if got := steerAuthorsAfterTurn(t, r, conv, taskID, since); len(got) != 0 {
 		t.Fatalf("a refused steer recorded its author: %+v", got)
 	}
 }
