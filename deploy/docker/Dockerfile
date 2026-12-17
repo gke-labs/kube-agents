@@ -4001,16 +4001,26 @@ RUN --mount=type=bind,source=hack/licenses,target=/mnt \
 # curl goes after the last download above. Nothing in the image runs it:
 # start-services waits on /dev/tcp, and feedback_summary.py reads the broker's
 # /metrics with python3. libcurl4t64 is the library that only curl uses; git
-# has its own (libcurl3t64-gnutls), and the two checks after the removal fail
-# the build if git or its HTTPS transport lost a library with it. The files
-# stay in the layers above; the image's filesystem and its package list do
-# not have them, which is what a scanner and a process in the container read.
-RUN apt-get purge -y curl libcurl4t64 && \
+# has its own (libcurl3t64-gnutls). apt removes each package that depends on
+# one it removes, without a question, so the simulation first fails the build
+# if the removal would take a third package. The checks after the removal
+# fail the build if git or its HTTPS transport lost a library with it. The
+# files stay in the layers above; the image's filesystem and its package list
+# do not have them, which is what a scanner and a process in the container
+# read. The last RUN of the credential-proxy stage looks again, on the
+# filesystem that ships.
+RUN removed="$(apt-get -s purge curl libcurl4t64 | sed -n 's/^Purg \([^ ]*\).*/\1/p' | sort | tr '\n' ' ')" && \
+    if [ "${removed}" != "curl libcurl4t64 " ]; then \
+        echo "the removal of curl would remove: ${removed}" >&2; exit 1; \
+    fi && \
+    apt-get purge -y curl libcurl4t64 && \
     if command -v curl >/dev/null 2>&1 || dpkg-query -W -f='${Status}\n' curl libcurl4t64 2>/dev/null | grep -q 'ok installed'; then \
         echo "curl is still in the credential-proxy image" >&2; exit 1; \
     fi && \
     git --version >/dev/null && \
-    if ldd /usr/lib/git-core/git-remote-https | grep 'not found' >&2; then \
+    test -x /usr/lib/git-core/git-remote-https && \
+    libraries="$(ldd /usr/lib/git-core/git-remote-https)" && \
+    if printf '%s\n' "${libraries}" | grep 'not found' >&2; then \
         echo "the HTTPS transport of git lost a library with curl" >&2; exit 1; \
     fi
 COPY --chmod=0644 deploy/shared/envoy-credential-proxy.yaml /etc/envoy/envoy-credential-proxy.yaml
@@ -4085,7 +4095,10 @@ RUN leftover="$(find / -xdev \( -name uv.lock -o -name package-lock.json -o -nam
     { test -z "${leftover}" || { echo "a test of this repository is in the image: ${leftover}" >&2; exit 1; }; } && \
     leftover="$(find /usr/lib/google-cloud-sdk/platform/gsutil \( -type d \( -name tests -o -name test -o -name testdata -o -name tests_async -o -name system_tests \) -o -type f \( -name 'test_*.py' -o -name '*_test.py' -o -name conftest.py -o -name 'requirements*.txt' \) \) -print | head -n 5)" && \
     { test -z "${leftover}" || { echo "a test or requirements file of gsutil is in the image: ${leftover}" >&2; exit 1; }; } && \
-    test ! -e /usr/lib/google-cloud-sdk/platform/gsutil/gslib/commands/test.py
+    test ! -e /usr/lib/google-cloud-sdk/platform/gsutil/gslib/commands/test.py && \
+    if command -v curl >/dev/null 2>&1 || dpkg-query -W -f='${db:Status-Abbrev}${Package}\n' | grep -E '^ii +(curl|libcurl4.*)$' >&2; then \
+        echo "curl is in the credential-proxy image: proxy-tools removes it, and nothing in the container runs it" >&2; exit 1; \
+    fi
 
 USER 10000:10000
 
