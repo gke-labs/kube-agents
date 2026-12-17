@@ -173,6 +173,18 @@ POLL_VISIT_WAIT_SHARE = 0.5
 # `POLL_VISIT_WAIT_SHARE` counts, the first time and the second: one the run's
 # end cut short is neither reported nor passed.
 POLL_UNFINISHED_MOST = 8
+# How many repositories whose one listing was truncated a run reports, to be
+# handed back to the next one, which lists each with the two filtered calls and
+# no first listing. One past this many takes the first listing as well.
+POLL_LARGE_MOST = 64
+# A repository kept as large takes the one listing again, as a test, on every
+# this-many-th visit since it was kept or last tested, and is forgotten when
+# that listing is whole, or at any visit that finds its forge has no issue
+# tracker. A smaller number finds a repository that shrank sooner; a larger
+# one spends less on a repository that stays full, such as one
+# on GitHub with few issues and a page of open pull requests, whose test visit
+# takes three calls where the others take two.
+POLL_LARGE_TEST_EVERY = 6
 # A name longer than this is not one the poll saved.
 POLL_NAME_MAX_CHARS = 512
 REPO_NAME_SEPARATOR = "/"
@@ -189,6 +201,13 @@ _VISIT_REFUSED = "refused"
 _VISIT_LISTED = "listed"
 _VISIT_UNFINISHED = "unfinished"
 _VISIT_PASSED = "passed"
+
+# What one visit asks of `_large` for its repository (`_visit`): nothing,
+# forget it, start its count at 0, or add one to its count.
+_LARGE_SAME = ""
+_LARGE_DROP = "drop"
+_LARGE_RESET = "reset"
+_LARGE_COUNT = "count"
 
 # The escalations of stale claims under way: the comment sent, the label move
 # not yet answered. A walking poll starts none once its run limit has passed
@@ -228,12 +247,14 @@ WALK_AFTER_FLAG = "--after"
 WALK_BEHIND_FLAG = "--behind"
 WALK_TURN_FLAG = "--turn"
 WALK_UNFINISHED_FLAG = "--unfinished"
+WALK_LARGE_FLAG = "--large"
 WALK_RUN_SECONDS_FLAG = "--run-seconds"
 WALK_FIELD = "walk"
 WALK_AFTER_FIELD = "after"
 WALK_BEHIND_FIELD = "behind"
 WALK_TURN_FIELD = "turn"
 WALK_UNFINISHED_FIELD = "unfinished"
+WALK_LARGE_FIELD = "large"
 WALK_FINISHED_FIELD = "finished"
 WALK_SEEN_FIELD = "seen"
 WALK_OF_FIELD = "of"
@@ -283,7 +304,8 @@ STALE_AFTER_SECONDS = 7200
 # alone. Asked of the forge as `issue list --without-labels`, not applied to a
 # page here: a repository with a hundred claimed issues would otherwise answer
 # with a page of exclusions and nothing left, which reads as a quiet
-# repository.
+# repository. A walking poll applies them here to a listing that is the whole
+# repository, and to no other (`ONE_PAGE_FIELD`).
 SKIP_LABELS = [
     IN_PROGRESS,
     ESCALATION_NEEDED,
@@ -317,9 +339,25 @@ SKIP_LABELS = [
 # not express.
 POLL_WINDOW = 100
 
+# A walking poll's one listing of a repository: every open issue, one forge
+# request (`ONE_PAGE_FIELD`), the labels checked here. An answer that is
+# truncated may not be the whole repository, and the two filtered calls follow.
+ONE_PAGE_FIELD = "onePage"
+SKIP_LABEL_NAMES = frozenset(name.casefold() for name in SKIP_LABELS)
+
 # The job the calls of this process are named as: empty, or
 # `FORGE_JOB_ISSUE_POLL` for the length of a walking poll.
 _forge_job = ""
+
+# The repositories a walking poll lists with the two filtered calls alone: the
+# ones it was handed (`WALK_LARGE_FLAG`) and the ones whose one listing was
+# truncated in this run. Each with the visits that listed it so since it was
+# kept or last tested: the visit after `POLL_LARGE_TEST_EVERY` less one of them
+# takes the one listing first, and the repository leaves when that is whole,
+# or when a visit names it untracked. Changed in the poll's own thread alone
+# (`_apply_large`): a visit says what it asks, and one left unfinished is not
+# heard.
+_large: dict = {}
 
 
 def refuse(
@@ -574,7 +612,11 @@ def sweep_stale_issues(repo: str) -> bool:
             file=sys.stderr,
         )
         return refusal.code == RATE_LIMITED
+    return _escalate_stale(repo, found.get("issues") or [])
 
+
+def _escalate_stale(repo: str, claimed: list) -> bool:
+    """Escalate the stale ones of `claimed`, a repository's in-progress issues; `sweep_stale_issues` says what is returned."""
     now = datetime.datetime.now(datetime.timezone.utc)
     stale_msg = (
         "🚨 **Autonomous Investigation Timed Out — Human Escalation Required**\n\n"
@@ -582,7 +624,7 @@ def sweep_stale_issues(repo: str) -> bool:
         "recorded within the 2-hour SLA window (stale investigation/crash). Transitioning to human review."
     )
 
-    for issue in found.get("issues") or []:
+    for issue in claimed:
         updated_str = issue.get("updated")
         if not updated_str:
             continue
@@ -853,15 +895,46 @@ def _fetch_comments(repo: str, number) -> tuple[list, bool]:
 def _visit(repo: str, walking: bool) -> tuple:
     """One repository's part of a poll: the stale sweep, then the listing.
 
-    Returns `(kind, value)`: the issues listed, the refusal's `(code, words)`,
-    or nothing for a repository with no tracker and for one a walking poll was
-    refused for rate limit on.
+    A walking poll asks for both in one listing first, and makes the two calls
+    only when that answer is truncated. A repository kept as large takes the
+    two calls alone, and the one listing first on its test visit.
+
+    Returns `(kind, value, large)`: the issues listed, the refusal's
+    `(code, words)`, or nothing for a repository with no tracker and for one a
+    walking poll was refused for rate limit on; and what the visit asks of
+    `_large`, which it reads and does not change.
     """
+    large = _LARGE_SAME
+    kept = walking and repo in _large
+    testing = kept and _large.get(repo, 0) >= POLL_LARGE_TEST_EVERY - 1
+    if walking and (testing or not kept):
+        # One listing serves the sweep and the choice, unless it is truncated.
+        try:
+            found = forge("issue-list", {"state": "open", "limit": POLL_WINDOW, ONE_PAGE_FIELD: True}, repo)
+        except vcs_client.VcsError as refusal:
+            if refusal.code == RATE_LIMITED or (refusal.code in UNTRACKED_REFUSALS and has_no_tracker(repo)):
+                # A rate limit is no answer to the test: the count stays, and the
+                # next visit tests. A forge with no tracker is forgotten.
+                return _visit_refused(repo, walking, refusal, large)
+            # Any other refusal is not the answer: the two calls decide it, as
+            # they do in a plain poll, where a refused sweep is passed over.
+            found = {}
+        issues = found.get("issues") or []
+        if found.get("truncated") is False and len(issues) < POLL_WINDOW:
+            large = _LARGE_DROP
+            # Folded as the forges fold a label filter.
+            names = {id(issue): {name.casefold() for name in _label_names(issue)} for issue in issues}
+            if _escalate_stale(repo, [issue for issue in issues if IN_PROGRESS.casefold() in names[id(issue)]]):
+                return _VISIT_HELD, None, large
+            return _VISIT_LISTED, [issue for issue in issues if not names[id(issue)] & SKIP_LABEL_NAMES], large
+        # Kept, or tested and still not whole: counted from here, whatever the two calls answer.
+        large = _LARGE_RESET
+
     # Sweep stale issues first, so an investigation that crashed since the
     # last tick releases its issue in time for this one to pick it up.
     limited = sweep_stale_issues(repo)
     if walking and limited:
-        return _VISIT_HELD, None
+        return _VISIT_HELD, None, large
 
     try:
         found = forge(
@@ -874,40 +947,66 @@ def _visit(repo: str, walking: bool) -> tuple:
             repo,
         )
     except vcs_client.VcsError as refusal:
-        # Not fatal on its own. `auth status` used to stand in front of
-        # this loop because a CLI could not say whether a failed list was a
-        # dead credential, a repository that does not exist, or a scope the
-        # token was never granted -- all three exited the same way, so the
-        # pre-flight guessed at the difference from a second call. The
-        # broker answers it directly, in the refusal, which is why there is
-        # no pre-flight here any more.
-        #
-        # A refusal with no code is not the forge's: it is the transport's
-        # -- the broker unreachable, its token missing, an answer that was
-        # not JSON -- and it gets a code of this side's rather than the
-        # broker's word for a forge fault.
-        if walking and refusal.code == RATE_LIMITED:
-            print(f"resolver: {repo}: {RATE_LIMITED}: left for a later run", file=sys.stderr)
-            return _VISIT_HELD, None
-        if refusal.code in UNTRACKED_REFUSALS and has_no_tracker(repo):
-            return _VISIT_UNTRACKED, None
-        code = refusal.code or BROKER_UNREACHABLE
-        print(f"resolver: {repo}: {code}: {refusal}", file=sys.stderr)
-        return _VISIT_REFUSED, (code, str(refusal))
-    return _VISIT_LISTED, found.get("issues") or []
+        return _visit_refused(repo, walking, refusal, large)
+    if kept and not testing:
+        # Only a visit that listed it with the two calls alone counts towards
+        # the test: one of those held, refused or left unfinished leaves the
+        # count where it was.
+        large = _LARGE_COUNT
+    return _VISIT_LISTED, found.get("issues") or [], large
+
+
+def _visit_refused(repo: str, walking: bool, refusal, large: str) -> tuple:
+    """`_visit`'s answer for a listing the broker refused; `large` is what the visit asked of `_large` so far."""
+    # Not fatal on its own. `auth status` used to stand in front of
+    # this loop because a CLI could not say whether a failed list was a
+    # dead credential, a repository that does not exist, or a scope the
+    # token was never granted -- all three exited the same way, so the
+    # pre-flight guessed at the difference from a second call. The
+    # broker answers it directly, in the refusal, which is why there is
+    # no pre-flight here any more.
+    #
+    # A refusal with no code is not the forge's: it is the transport's
+    # -- the broker unreachable, its token missing, an answer that was
+    # not JSON -- and it gets a code of this side's rather than the
+    # broker's word for a forge fault.
+    if walking and refusal.code == RATE_LIMITED:
+        print(f"resolver: {repo}: {RATE_LIMITED}: left for a later run", file=sys.stderr)
+        return _VISIT_HELD, None, large
+    if refusal.code in UNTRACKED_REFUSALS and has_no_tracker(repo):
+        # Nothing to list, so not large: kept, it would never be counted or
+        # tested, and would take the two refused calls on every visit.
+        return _VISIT_UNTRACKED, None, _LARGE_DROP
+    code = refusal.code or BROKER_UNREACHABLE
+    print(f"resolver: {repo}: {code}: {refusal}", file=sys.stderr)
+    return _VISIT_REFUSED, (code, str(refusal)), large
+
+
+def _apply_large(repo: str, answer: tuple) -> tuple:
+    """Make the change to `_large` that `_visit` asked for; its `(kind, value)`. In the poll's own thread."""
+    kind, value, large = answer
+    if large == _LARGE_DROP:
+        _large.pop(repo, None)
+    elif large == _LARGE_RESET:
+        _large[repo] = 0
+    elif large == _LARGE_COUNT and repo in _large:
+        _large[repo] += 1
+    return kind, value
 
 
 def _visit_together(repos: list, walking: bool, visit_by: float | None = None) -> list:
     """`_visit` for each of `repos` at once, answers in the order given.
 
     With `visit_by`, a clock time, a repository still in flight then is
-    answered `_VISIT_UNFINISHED` and its visit is left to end with the process.
+    answered `_VISIT_UNFINISHED` and its visit is left to end with the process:
+    what that visit asks of `_large` is not made.
     """
     if visit_by is None:
         if len(repos) == 1:
-            return [_visit(repos[0], walking)]
+            return [_apply_large(repos[0], _visit(repos[0], walking))]
         with concurrent.futures.ThreadPoolExecutor(max_workers=len(repos)) as pool:
-            return list(pool.map(lambda repo: _visit(repo, walking), repos))
+            visits = list(pool.map(lambda repo: _visit(repo, walking), repos))
+        return [_apply_large(repo, visit) for repo, visit in zip(repos, visits)]
 
     answers: list = [None] * len(repos)
     faults: list = [None] * len(repos)
@@ -935,7 +1034,7 @@ def _visit_together(repos: list, walking: bool, visit_by: float | None = None) -
             continue
         if faults[index] is not None:
             raise faults[index]
-        together.append(answers[index])
+        together.append(_apply_large(repos[index], answers[index]))
     return together
 
 
@@ -1033,6 +1132,28 @@ def _saved_unfinished(text: object) -> list:
     if not isinstance(record, list):
         return []
     return [name for name in record if _saved_name(name)][:POLL_UNFINISHED_MOST]
+
+
+def _saved_large(text: object) -> dict:
+    """The repositories kept as large that a run was handed: name -> visits since it was kept or last tested.
+
+    A bare list of names is each at no visits, and so is a count that is not
+    one this poll could have reported. Anything else is none.
+    """
+    try:
+        record = json.loads(text) if isinstance(text, str) and text else {}
+    except ValueError:
+        return {}
+    if isinstance(record, list):
+        record = {name: 0 for name in record if _saved_name(name)}
+    if not isinstance(record, dict):
+        return {}
+    large: dict = {}
+    for name in [key for key in record if _saved_name(key)][:POLL_LARGE_MOST]:
+        visits = record[name]
+        counted = isinstance(visits, int) and not isinstance(visits, bool) and 0 <= visits < POLL_LARGE_TEST_EVERY
+        large[name] = visits if counted else 0
+    return large
 
 
 def _walk_order(repos: list, after: str) -> list:
@@ -1435,7 +1556,12 @@ def _poll(args, walking: bool, began: float) -> None:
     # rate-limit answer leaves that quota's repositories for a later run. Any
     # other poll visits the whole list in the order it is declared.
     walk = None
+    _large.clear()
     if walking:
+        managed = set(repos)
+        _large.update(
+            (name, visits) for name, visits in _saved_large(getattr(args, "large", "")).items() if name in managed
+        )
         walk = _Walk(
             repos,
             _saved_name(getattr(args, "after", "")),
@@ -1473,6 +1599,10 @@ def _poll(args, walking: bool, began: float) -> None:
         # For the gate alone: where the next run continues, and why this one
         # stopped short of the whole list, if it did.
         extra[WALK_FIELD] = walk.report()
+        large = dict(sorted(_large.items())[:POLL_LARGE_MOST])
+        if large:
+            # Only when there are some, as the walk reports its own.
+            extra[WALK_FIELD][WALK_LARGE_FIELD] = large
 
     _answer_poll(
         repos,
@@ -1766,6 +1896,7 @@ def main():
     poll_parser.add_argument(WALK_BEHIND_FLAG, default="", help=argparse.SUPPRESS)
     poll_parser.add_argument(WALK_TURN_FLAG, default="", help=argparse.SUPPRESS)
     poll_parser.add_argument(WALK_UNFINISHED_FLAG, default="", help=argparse.SUPPRESS)
+    poll_parser.add_argument(WALK_LARGE_FLAG, default="", help=argparse.SUPPRESS)
     poll_parser.add_argument(WALK_RUN_SECONDS_FLAG, type=int, default=None, help=argparse.SUPPRESS)
 
     # claim

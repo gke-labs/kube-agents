@@ -852,6 +852,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # with it, so the settings are the ones the install resolved. No step proves that the resolver then applied
 # the filter to each package: that needs a package newer than the filter,
 # which no build can count on.
+#
+# primp (brought by ddgs) ships no license file in its wheel metadata, so
+# hack/licenses/python-notice-exceptions.txt holds an exact version for it;
+# pinning primp here keeps both moving together instead of failing on the next
+# primp release that ages past the filter.
 RUN --mount=type=bind,source=deploy/docker/python-security-overrides.txt,target=/tmp/python-security-overrides.txt \
     --mount=type=bind,source=deploy/docker/python-excluded-packages.txt,target=/tmp/python-excluded-packages.txt \
     --mount=type=bind,source=deploy/docker/patches/apply_python_overrides.py,target=/tmp/apply_python_overrides.py \
@@ -871,6 +876,7 @@ RUN --mount=type=bind,source=deploy/docker/python-security-overrides.txt,target=
     opentelemetry-api \
     opentelemetry-sdk \
     opentelemetry-exporter-otlp-proto-http \
+    primp==2.0.2 \
     pysocks && \
     test -s /mnt/pyproject.toml && test ! -e /opt/hermes/pyproject.toml && \
     uv_settings="$(/usr/local/bin/uv pip install --show-settings --no-cache --python /opt/hermes/.venv/bin/python --directory /mnt --override /tmp/python-security-overrides.txt --excludes /tmp/python-excluded-packages.txt $(/opt/hermes/.venv/bin/python3 -B /tmp/apply_python_overrides.py unfiltered /tmp/python-security-overrides.txt) ddgs)" && \
