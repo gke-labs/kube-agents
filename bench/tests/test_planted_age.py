@@ -322,6 +322,10 @@ def test_no_recorded_project_is_an_error(gcloud, monkeypatch, tmp_path):
         {"age_gate": "idle-address"},
         {"expect": "old"},
         {"kubeconfig": "/tmp/k"},
+        {"max_clock_skew_sec": -1},
+        {"max_clock_skew_sec": float("-inf")},
+        {"max_clock_skew_sec": float("inf")},
+        {"max_clock_skew_sec": float("nan")},
     ],
 )
 def test_a_malformed_check_fails_at_load(change):

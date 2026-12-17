@@ -60,7 +60,7 @@ from devops_bench.verification.base import (
     BaseVerifier,
     VerificationResult,
 )
-from pydantic import model_validator
+from pydantic import Field, model_validator
 
 from kube_agents_bench import fleet, transcript
 
@@ -281,7 +281,7 @@ class PlantedAgeVerifier(BaseVerifier):
     # The SOP check whose age gate applies, a key of AGE_GATES.
     age_gate: str
     expect: Literal["aged", "young"]
-    max_clock_skew_sec: float = DEFAULT_CLOCK_SKEW_SEC
+    max_clock_skew_sec: float = Field(default=DEFAULT_CLOCK_SKEW_SEC, ge=0, allow_inf_nan=False)
 
     @model_validator(mode="after")
     def _subject_fits_the_gate(self) -> "PlantedAgeVerifier":
