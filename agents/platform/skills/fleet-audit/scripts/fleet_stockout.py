@@ -6955,7 +6955,7 @@ RECORD_TARGET = re.compile(rf"\A(?:[a-z0-9.-]+:)?{_RECORD_LABEL}/{_RECORD_LABEL}
 # The keys a record holds, besides its digest.
 RECORD_KEYS = frozenset({
     "kind", "version", "checks_revision", "target", "project", "error", "entry",
-    "config_connector_read", "project_reads", "listing_error",
+    "config_connector_read", "project_reads", "project_reads_dropped", "listing_error",
 })
 # A command a record carries once: the object dump is the record of most
 # checks, and a later check's entry names the earlier one under this key
@@ -6978,8 +6978,9 @@ RECORD_OUTCOMES = frozenset({COLLECTED_OUTCOME, UNREACHABLE_OUTCOME, GATE_FAILED
 RECORD_RESERVED_POOL_KEYS = frozenset({"pool", "zones", "reservations", RESERVED_POOL_GROUPS_KEY, "command"})
 RECORD_RESERVED_CLASS_KEYS = frozenset({"class", "rule", "reservations", "command"})
 RECORD_PROJECT_READS_KEYS = frozenset({"reservations"})
-# What a child carries in place of the project's reads when they would not fit
-# under RECORD_MAX_CHARS: `{"error": PROJECT_READS_TOO_LARGE}`.
+# A child whose project reads would not fit under RECORD_MAX_CHARS sets
+# `project_reads_dropped` and carries `project_reads` null; the merge reports
+# the project's gap with this reason (fleet_waste's record has the same key).
 PROJECT_READS_TOO_LARGE = "the project's reservations read was too large for the record"
 RECORD_READ_KEYS = frozenset({"argv", "rc", "stdout", "stderr", "duration_s", "output_sha256"})
 RECORD_KCC_REASONS = (kcc_health.READ_BY_FLAG, kcc_health.READ_IN_FLIGHT)
@@ -7008,6 +7009,12 @@ INCOMPLETE_LISTING_REASON = (
 NO_DECLARED_SCOPE_REASON = (
     "the merge was given no declared scope (--scope-projects), so the reservations of a project with "
     "no cluster were not read, and an idle one there or a pool's reservation it owns went unchecked"
+)
+# Without --scope-projects the merge read only the projects its records name,
+# as a sweep run with --project does: the run's own row says so.
+NO_DECLARED_SCOPE_ERROR = (
+    "no declared scope (--scope-projects): the merge read only the projects its cluster records name, "
+    "so a project with no delegated cluster was not enumerated"
 )
 NO_CLUSTER_TARGET_REASON = (
     "project {project} has no cluster, so no cluster child read its reservations; a project with no "
@@ -7052,6 +7059,7 @@ def _empty_record(project: str, target: str) -> dict:
         "entry": None,
         "config_connector_read": False,
         "project_reads": None,
+        "project_reads_dropped": False,
         "listing_error": None,
     }
 
@@ -7341,8 +7349,6 @@ def _entry_problem(entry: object, claimed: str, project: str, location: str) -> 
 def _project_reads_problem(reads: object, project: str) -> str:
     if reads is None:
         return ""
-    if reads == {"error": PROJECT_READS_TOO_LARGE}:
-        return ""
     if not isinstance(reads, dict) or set(reads) != RECORD_PROJECT_READS_KEYS:
         return "the record's project reads are not the collector's shape"
     read = reads["reservations"]
@@ -7379,6 +7385,11 @@ def _record_shape_problem(body: dict, claimed: str) -> str:
     read = body["config_connector_read"]
     if not (read is False or (isinstance(read, str) and read in RECORD_KCC_REASONS)):
         return "the record's Config Connector read reason is not one the collector gives"
+    dropped = body["project_reads_dropped"]
+    if not isinstance(dropped, bool):
+        return "the record's project-reads-dropped marker is not true or false"
+    if dropped and body["project_reads"] is not None:
+        return "the record says its project reads were dropped but still carries them"
     return _project_reads_problem(body["project_reads"], project)
 
 
@@ -7465,7 +7476,7 @@ def _claims_project_reads(text: str) -> bool:
         body = json.loads(text)
     except (ValueError, RecursionError):
         return False
-    return isinstance(body, dict) and bool(body.get("project_reads"))
+    return isinstance(body, dict) and bool(body.get("project_reads") or body.get("project_reads_dropped") is True)
 
 
 def _owners_named(bodies) -> frozenset[str]:
@@ -7573,7 +7584,7 @@ def merge_records(
                 cluster_rows.append((target, _gate_failed_cluster(target, body["error"])))
             else:
                 cluster_rows.append((target, _restored_entry(json.loads(_canonical(body["entry"])))))
-        readers = [t for t in targets if t in good and good[t]["project_reads"] is not None]
+        readers = [t for t in targets if t in good and (good[t]["project_reads"] is not None or good[t]["project_reads_dropped"])]
         refused_reader = next((t for t in targets if t in refused_readers), None)
         reader = good[readers[0]] if len(readers) == 1 else None
         if len(readers) > 1:
@@ -7582,8 +7593,8 @@ def merge_records(
             reason = REFUSED_PROJECT_READS_REASON.format(target=refused_reader, reason=refused_readers[refused_reader])
         elif not readers:
             reason = NO_PROJECT_READS_REASON.format(project=project)
-        elif "error" in reader["project_reads"]:
-            reason = reader["project_reads"]["error"]
+        elif reader["project_reads_dropped"]:
+            reason = PROJECT_READS_TOO_LARGE
         elif reader["listing_error"]:
             # The sweep holds back a project whose listing came back incomplete.
             reason = INCOMPLETE_LISTING_REASON.format(target=readers[0], error=reader["listing_error"])
@@ -7631,7 +7642,12 @@ def merge_records(
             f"no cluster could be read: {len(refused)} child record(s) were refused or missing"
             if refused else "no child record to merge"
         )
-    manifest["clusters"] = cluster_entries + project_entries
+    discovery_entries = (
+        [{"name": UNENUMERATED_PROJECTS_TARGET, "project": "", "location": "global", "outcome": GATE_FAILED_OUTCOME, "error": NO_DECLARED_SCOPE_ERROR}]
+        if not scoped
+        else []
+    )
+    manifest["clusters"] = cluster_entries + project_entries + discovery_entries
     reasons = sorted({body["config_connector_read"] for body in good.values() if body["config_connector_read"]})
     manifest[kcc_health.READ_STAMP_FIELD] = reasons[0] if reasons else False
     if (dr_region and dr_region.strip()) or (knowledge_dir is not None and str(knowledge_dir).strip()):
@@ -7642,16 +7658,16 @@ def merge_records(
 def _fitted_record(body: dict) -> tuple[dict, str]:
     """A record over RECORD_MAX_CHARS cut to fit, and its line. The project's
     reads go first, replaced by a marker the merge reports as the project's
-    gap; then the cluster's entry, as RECORD_TOO_LARGE_ERROR, with the
+    gap (`project_reads_dropped`); then the cluster's entry, as RECORD_TOO_LARGE_ERROR, with the
     project's reads back when they fit without it."""
     reads = body["project_reads"]
     candidates = []
     if reads is not None:
-        candidates.append({**body, "project_reads": {"error": PROJECT_READS_TOO_LARGE}})
+        candidates.append({**body, "project_reads": None, "project_reads_dropped": True})
     cut = {**body, "entry": None, "error": RECORD_TOO_LARGE_ERROR}
     candidates.append(cut)
     if reads is not None:
-        candidates.append({**cut, "project_reads": {"error": PROJECT_READS_TOO_LARGE}})
+        candidates.append({**cut, "project_reads": None, "project_reads_dropped": True})
     for candidate in candidates:
         line = seal_record(candidate)
         if len(line) <= RECORD_MAX_CHARS:

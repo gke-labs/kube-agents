@@ -10404,6 +10404,9 @@ class ClusterRecordTest(unittest.TestCase):
             "candidate check": lambda b: b["entry"]["candidates"].append({"check": "nope", "namespace": "", "object": "x", "severity": "major", "excerpt": "x"}),
             "another project's reads": lambda b: b["project_reads"]["reservations"].update(argv=fs.reservations_argv("beta")),
             "a kcc reason": lambda b: b.update(config_connector_read="always"),
+            "dropped but still carried": lambda b: b.update(project_reads_dropped=True),
+            "dropped marker not a bool": lambda b: b.update(project_reads=None, project_reads_dropped=1),
+            "the old error marker": lambda b: b.update(project_reads={"error": fs.PROJECT_READS_TOO_LARGE}),
         }
         for name, change in cases.items():
             body = json.loads(json.dumps(self.body))
@@ -10454,7 +10457,7 @@ class ClusterRecordTest(unittest.TestCase):
         rc, body, out = self.print_record(len(self.line) - 1)
         self.assertEqual(rc, 0)
         self.assertEqual(body["entry"], json.loads(json.dumps(self.body["entry"])))
-        self.assertEqual(body["project_reads"], {"error": fs.PROJECT_READS_TOO_LARGE})
+        self.assertEqual((body["project_reads"], body["project_reads_dropped"]), (None, True))
         merged = by_name(fs.merge_records([(self.TARGET, out)]))
         self.assertEqual(merged[self.TARGET]["outcome"], "collected")
         self.assertIn({"check": "reservation-mismatch-risk", "reason": fs.PROJECT_READS_TOO_LARGE}, merged["project/acme"]["checks_unevaluated"])
@@ -10470,8 +10473,10 @@ class ClusterRecordTest(unittest.TestCase):
         self.assertEqual(merged["project/acme"]["outcome"], "collected")
         self.assertEqual([c["check"] for c in merged["project/acme"]["commands"]], [])  # unscoped: see the scope test
         # Neither fits: both are gaps, each named.
-        rc, body, out = self.print_record(len(fs.seal_record({**cut, "project_reads": {"error": fs.PROJECT_READS_TOO_LARGE}})))
-        self.assertEqual((body["error"], body["project_reads"]), (fs.RECORD_TOO_LARGE_ERROR, {"error": fs.PROJECT_READS_TOO_LARGE}))
+        rc, body, out = self.print_record(len(fs.seal_record({**cut, "project_reads": None, "project_reads_dropped": True})))
+        self.assertEqual((body["error"], body["project_reads"], body["project_reads_dropped"]), (fs.RECORD_TOO_LARGE_ERROR, None, True))
+        merged = by_name(fs.merge_records([(self.TARGET, out)]))
+        self.assertIn({"check": "reservation-mismatch-risk", "reason": fs.PROJECT_READS_TOO_LARGE}, merged["project/acme"]["checks_unevaluated"])
 
     def test_the_cap_leaves_room_in_a_64_kib_result(self):
         self.assertEqual(fs.RECORD_MAX_CHARS, 60 * 1024)
@@ -10704,7 +10709,7 @@ class MergeRecordsTest(unittest.TestCase):
         self.assertEqual([e["name"] for e in first["clusters"]], [e["name"] for e in second["clusters"]])
         self.assertEqual(
             [e["name"] for e in first["clusters"]],
-            ["acme/us-central1/c1", "acme/us-east1/c2", "beta/us-central1/c3", "project/acme", "project/beta"],
+            ["acme/us-central1/c1", "acme/us-east1/c2", "beta/us-central1/c3", "project/acme", "project/beta", "project/UNENUMERATED_PROJECTS"],
         )
         self.assertEqual(manifest_delta.manifest_digest(first), manifest_delta.manifest_digest(second))
         self.assertEqual(
@@ -10801,6 +10806,9 @@ class MergeScopeAndReaderTest(unittest.TestCase):
         self.assertIn("p (project resv)", next(e["reason"] for e in cluster["checks_unevaluated"] if e["check"] == self.SLUG))
         self.assertIn({"check": self.SLUG, "reason": fs.NO_DECLARED_SCOPE_REASON}, merged["project/acme"]["checks_unevaluated"])
         self.assertNotIn(self.SLUG, {c["check"] for c in merged["project/acme"]["commands"]})
+        # The run's own row says the projects were not enumerated, as a sweep run with --project would.
+        row = merged[fs.UNENUMERATED_PROJECTS_TARGET]
+        self.assertEqual((row["outcome"], row["error"]), ("gate-failed", fs.NO_DECLARED_SCOPE_ERROR))
 
     def test_with_the_scope_declared_the_cluster_free_project_is_named(self):
         fleet = self.probe_fleet()
@@ -10814,7 +10822,9 @@ class MergeScopeAndReaderTest(unittest.TestCase):
         self.assertIn(self.SLUG, {c["check"] for c in merged["project/acme"]["commands"]})
         # Without resv in the scope the owner is outside the run: a limitation, as the sweep files it.
         with patch.object(fs.declared_scope, "projects", ["acme"]):
-            outside = by_name(fs.merge_records(results))["acme/us-central1/c1"]
+            outside_manifest = by_name(fs.merge_records(results))
+        self.assertNotIn(fs.UNENUMERATED_PROJECTS_TARGET, outside_manifest)
+        outside = outside_manifest["acme/us-central1/c1"]
         self.assertNotIn(self.SLUG, {e["check"] for e in outside.get("checks_unevaluated", [])})
         self.assertIn("p (project resv)", outside["limitations"])
 
@@ -10864,7 +10874,7 @@ class MergeScopeAndReaderTest(unittest.TestCase):
             with self.subTest(first=given[0][0]):
                 self.assertEqual(
                     [e["name"] for e in fs.merge_records(given)["clusters"]],
-                    ["acme/us-central1/c1", "acme/us-central1/c2", "acme/us-east1/c1", "beta/us-central1/c0", "project/acme", "project/beta"],
+                    ["acme/us-central1/c1", "acme/us-central1/c2", "acme/us-east1/c1", "beta/us-central1/c0", "project/acme", "project/beta", "project/UNENUMERATED_PROJECTS"],
                 )
 
 
