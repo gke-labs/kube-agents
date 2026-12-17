@@ -90,7 +90,8 @@ const delegationRoundsEnv = "A2A_DELEGATION_ROUNDS_MAX"
 const scriptDelegationRoundsEnv = "A2A_SCRIPT_DELEGATION_ROUNDS_MAX"
 
 // defaultScriptDelegationRoundsMax is ScriptDelegationRoundsMax unset: the
-// wire ceiling, 16 rounds of the width (160 clusters at the default 10).
+// wire ceiling, lib.DelegateRoundsCeiling rounds of the width
+// (DelegationWidthMax x DelegateRoundsCeiling clusters).
 const defaultScriptDelegationRoundsMax = lib.DelegateRoundsCeiling
 
 // delegationRoundsSupportedMax is the most rounds New lets DelegationRoundsMax

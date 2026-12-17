@@ -196,3 +196,12 @@ func TestLeftOutRoundTripsAndRefusesADuplicate(t *testing.T) {
 		t.Fatal("a left-out cluster named twice was accepted")
 	}
 }
+
+// A window holds at least every cluster one run can delegate to at the
+// widest fan-out the wire allows, whatever that width is.
+func TestTheSweepWindowCoversAFullRunAtTheWidestFanOut(t *testing.T) {
+	if run := DelegateBatchMax * DelegateRoundsCeiling; ScopeClustersSweepMaxNames < run {
+		t.Fatalf("a sweep window holds %d clusters, under the %d one run delegates to (%d rounds of %d)",
+			ScopeClustersSweepMaxNames, run, DelegateRoundsCeiling, DelegateBatchMax)
+	}
+}

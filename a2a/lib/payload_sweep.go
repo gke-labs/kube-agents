@@ -31,9 +31,11 @@ type ScopeClustersSweep struct {
 }
 
 const (
-	// ScopeClustersSweepMaxNames bounds a sweep window: 16 rounds of the
-	// widest fan-out is 160 children, and the window is wider so the parent's
-	// rotation can choose among more clusters than one run checks.
+	// ScopeClustersSweepMaxNames bounds a sweep window: DelegateRoundsCeiling
+	// rounds of the widest fan-out (DelegateBatchMax) is the most children a
+	// run delegates, and the window is wider so the parent's rotation can
+	// choose among more clusters than one run checks
+	// (TestTheSweepWindowCoversAFullRunAtTheWidestFanOut).
 	ScopeClustersSweepMaxNames = 1024
 	// ScopeClustersSweepMaxBytes bounds the encoded part. A target's fields
 	// are DNS-1123 labels of at most 63 characters, so the longest target
