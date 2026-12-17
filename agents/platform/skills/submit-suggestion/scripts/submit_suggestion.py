@@ -87,12 +87,6 @@ ATTRIBUTION_COMMIT_MESSAGE = "chore: add kube-agents attribution metadata"
 BASE_SIDE_STATUSES = ("M", "D", "T")
 # Statuses whose working-copy file this run may stamp.
 HEAD_SIDE_STATUSES = ("A", "M", "T")
-# With no kustomization file above it, a file belongs to the tree named by its
-# first two directories (`clusters/<name>`, `overlays/<env>`).
-# One cluster's manifests sit under `clusters/<name>/` (automerge_eligibility,
-# CLUSTER_TREE_ROOT), however many kustomization directories it nests.
-CLUSTER_TREE_ROOT = "clusters"
-CLUSTER_ROOT_DEPTH = 2
 
 
 class KustomizeLayout(NamedTuple):
@@ -103,54 +97,22 @@ class KustomizeLayout(NamedTuple):
     # Directories holding a kustomization file this cannot read. Such a file
     # may list a patch anywhere (`../patches/web.yaml`), so any file may be one.
     unreadable: frozenset
-    # Directories holding a kustomization file.
-    roots: frozenset
 
     def is_patch(self, path: str) -> bool:
         """Whether `path` is, or may be, a patch file."""
         return bool(self.unreadable) or path in self.patches
 
-    def tree_of(self, path: str) -> str:
-        """The tree an object in `path` belongs to: `clusters/<name>` inside the
-        cluster tree, whatever kustomization files it nests; elsewhere the
-        nearest directory above it holding a kustomization file, else its first
-        two directories."""
-        parts = PurePosixPath(path).parts
-        if len(parts) > CLUSTER_ROOT_DEPTH and parts[0] == CLUSTER_TREE_ROOT:
-            return "/".join(parts[:CLUSTER_ROOT_DEPTH])
-        return self.nearest_root(path)
-
-    def scope_of(self, path: str, identity: tuple) -> str:
-        """Where an object of `identity` in `path` can move without becoming
-        another object. One that states no namespace takes its kustomization
-        file's `namespace:`, so it stays inside that file's directory."""
-        return self.tree_of(path) if identity[2] else self.nearest_root(path)
-
-    def nearest_root(self, path: str) -> str:
-        """The nearest directory above `path` holding a kustomization file,
-        else its first two directories."""
-        directory = posixpath.dirname(path)
-        while directory:
-            if directory in self.roots:
-                return directory
-            directory = posixpath.dirname(directory)
-        if "" in self.roots:
-            return ""
-        return "/".join(PurePosixPath(path).parent.parts[:CLUSTER_ROOT_DEPTH])
-
 
 def _kustomize_layout(tree: Path, against: str, base_side: list[str]) -> KustomizeLayout:
-    """The patch files and kustomization directories of the working copy and of
-    `against`, so a patch file the change deletes is still known as one. Each
+    """The patch files of the working copy and of `against`, so a patch file
+    the change deletes is still known as one. Each
     listed path is resolved against the directory of the file that lists it.
     `base_side` names the kustomization files the change modifies or removes:
     every other one reads the same at `against` as in the working copy."""
     patches: set[str] = set()
     unreadable: set[str] = set()
-    roots: set[str] = set()
 
     def read(directory: str, text: str | None, where: str) -> None:
-        roots.add(directory)
         listed = None if text is None else manifest_attribution.kustomize_patch_paths(text)
         if listed is None:
             log(f"Attribution keys not added: cannot read the kustomization file in {directory or '.'} {where}")
@@ -180,7 +142,7 @@ def _kustomize_layout(tree: Path, against: str, base_side: list[str]) -> Kustomi
     if working.returncode != 0:
         log("Attribution keys not added: cannot list the kustomization files")
         unreadable.add("")
-    return KustomizeLayout(frozenset(patches), frozenset(unreadable), frozenset(roots))
+    return KustomizeLayout(frozenset(patches), frozenset(unreadable))
 
 
 def _short_branch(branch: str) -> str:
@@ -753,9 +715,8 @@ def attribute_changes(session: dict, base: str) -> list[str]:
     the merge target on a first round; on a follow-up round the copy holds the
     proposal's branch alone, so it is the previous round's head, and an object
     an earlier round created already carries the created-by label. Each object is compared with the base of its own file; one
-    the base declared in another changed file and the change removed there is
-    a move, compared with its old text, not a creation, when both files sit
-    in one scope (`KustomizeLayout.scope_of`). A file a kustomization file, in
+    the change removed from another file is not a creation and gets the
+    annotation. A file a kustomization file, in
     the working copy or the base, lists as a patch gets no key, and none does
     when a kustomization file cannot be read. Off when the install sets `KUBEAGENTS_GITOPS_ATTRIBUTION=false`.
     """
@@ -806,27 +767,26 @@ def attribute_changes(session: dict, base: str) -> list[str]:
             # A file this cannot read is left as it is; submit goes on.
             log(f"Attribution keys not added to {path}: {unreadable}")
             bases.pop(path, None)
-    # Objects that left the file the base declared them in, so one that
-    # reappears in another file is a move, not a creation. Only those, and only
-    # within one tree: the same name in another overlay or cluster's directory
-    # is another object.
+    # Objects that left the file the base declared them in. One that appears
+    # in another file may be the same live object moved, or another object of
+    # the same name in another overlay, cluster or namespace; which one depends
+    # on how kustomize renders the tree. Either way it is not new: it gets the
+    # annotation, never the created-by label.
     # A head yaml_edit refuses still holds its objects as far as anyone knows.
-    moved: dict = {}
+    moved: set = set()
     for path, objects in bases.items():
         if heads.get(path) and manifest_attribution.refuses(heads[path]):
             continue
         still = manifest_attribution.objects_in(heads.get(path))
-        moved.update(
-            {(layout.scope_of(path, identity), identity): doc for identity, doc in objects.items() if identity not in still}
-        )
+        moved.update(identity for identity in objects if identity not in still)
     stamped = []
     for status, path in manifests:
         if path not in heads or (status in BASE_SIDE_STATUSES and path not in bases):
             continue
         text = heads[path]
-        arrived = {identity: doc for (scope, identity), doc in moved.items() if scope == layout.scope_of(path, identity)}
-        existing = {**arrived, **bases.get(path, {})}
-        attributed = manifest_attribution.stamp(text, existing, log=lambda line, path=path: log(f"{path}: {line}"))
+        attributed = manifest_attribution.stamp(
+            text, bases.get(path, {}), log=lambda line, path=path: log(f"{path}: {line}"), moved=frozenset(moved)
+        )
         if attributed != text:
             (tree / path).write_bytes(attributed.encode("utf-8"))
             stamped.append(path)

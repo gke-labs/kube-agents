@@ -158,13 +158,24 @@ def kustomize_patch_paths(text: str) -> set[str] | None:
     import yaml
 
     try:
-        document = yaml.safe_load(text)
+        # All documents: kustomize reads a file that ends in `---`.
+        documents = [document for document in yaml.safe_load_all(text) if document is not None]
     except yaml.YAMLError:
         return None
-    if document is None:
-        return set()
-    if not isinstance(document, dict):
-        return None
+    paths = set()
+    for document in documents:
+        if not isinstance(document, dict):
+            return None
+        listed = _patch_paths(document)
+        if listed is None:
+            return None
+        paths |= listed
+    return paths
+
+
+def _patch_paths(document: dict) -> set[str] | None:
+    """The patch file paths one kustomization document lists; None when a
+    patch field is not a list."""
     paths = set()
     for field in KUSTOMIZE_PATCH_FIELDS:
         entries = document.get(field) or []
@@ -220,20 +231,26 @@ def _existing_keys(text: str, index: int) -> tuple[object, object] | str:
     return found[0], found[1]
 
 
-def stamp(text: str, existing: dict[tuple[str, str, str, str], str], log: Callable[[str], None] | None = None) -> str:
+def stamp(
+    text: str,
+    existing: dict[tuple[str, str, str, str], str],
+    log: Callable[[str], None] | None = None,
+    moved: frozenset = frozenset(),
+) -> str:
     """`text` with each new or edited object attributed.
 
     `existing` maps the identity of each object the base revision declares in
-    this file, and of each object the change moved here from another file, to
-    its document text there. An object found
-    there with the same text is unchanged and left alone; with other text it
-    is edited; absent, it is new. A document whose keys cannot be read, or
-    whose key cannot be added exactly, is left as it was, and `log` is told.
+    this file to its document text there. An object found there with the same
+    text is unchanged and left alone; with other text it is edited; absent, it
+    is new. `moved` holds the identities the change removed from other files:
+    such an object may be the same live object, so it is never new and gets the
+    annotation. A document whose keys cannot be read, or whose key cannot be
+    added exactly, is left as it was, and `log` is told.
     """
     for index, (identity, document) in enumerate(_documents(text) or []):
         if identity is None or existing.get(identity) == document:
             continue
-        new = identity not in existing
+        new = identity not in existing and identity not in moved
         named = f"{identity[1]} {identity[3]}"
         keys = _existing_keys(text, index)
         if isinstance(keys, str):

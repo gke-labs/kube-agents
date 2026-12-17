@@ -1615,9 +1615,9 @@ class SubmitSuggestionTestCase(unittest.TestCase):
     def stage(self, *paths: str) -> None:
         vcs_client.local(vcs_client.resolve_session("acme/infra"), ["add", "-A", "--", *paths], "add")
 
-    def test_a_move_is_matched_only_inside_its_own_cluster_s_directory(self):
-        """Each cluster moves its own copy, with its own text, to a new file;
-        neither copy is edited, so neither gets a key."""
+    def test_an_object_moved_to_another_file_is_annotated_never_created(self):
+        """Each cluster moves its own copy, with its own text, to a new file:
+        each may be the same live object, so each gets the annotation."""
         for cluster, replicas in (("a", "2"), ("b", "5")):
             (self.origin / "clusters" / cluster).mkdir(parents=True)
             text = ATTRIBUTION_DEPLOYMENT.replace("replicas: 2", f"replicas: {replicas}")
@@ -1632,10 +1632,10 @@ class SubmitSuggestionTestCase(unittest.TestCase):
         self.run_subject("submit", "--branch", "platform-agent/scale-web", "--title", "t", "--body", "b")
         for cluster in ("a", "b"):
             published = self.published(f"clusters/{cluster}/web.yaml")
-            self.assertNotIn("assisted-by", published)
+            self.assertIn("attribution.kubeagents.x-k8s.io/assisted-by: kube-agents", published)
             self.assertNotIn("created-by", published)
 
-    def test_an_object_removed_in_one_cluster_and_added_in_another_is_new_there(self):
+    def test_an_object_removed_in_one_cluster_and_added_in_another_is_not_new_there(self):
         (self.origin / "clusters" / "a").mkdir(parents=True)
         (self.origin / "clusters" / "a" / "web.yaml").write_text(ATTRIBUTION_DEPLOYMENT)
         git(self.origin, "add", "clusters")
@@ -1647,9 +1647,7 @@ class SubmitSuggestionTestCase(unittest.TestCase):
         (workspace / "clusters" / "b" / "web.yaml").write_text(ATTRIBUTION_DEPLOYMENT)
         self.stage("clusters")
         self.run_subject("submit", "--branch", "platform-agent/scale-web", "--title", "t", "--body", "b")
-        published = self.published("clusters/b/web.yaml")
-        self.assertIn("app.kubernetes.io/created-by: kube-agents", published)
-        self.assertNotIn("assisted-by", published)
+        self.assert_annotated_only("clusters/b/web.yaml")
 
     def test_a_patch_file_a_kustomization_lists_gets_no_key(self):
         """A key in a strategic-merge patch lands on the base object, which the
@@ -1706,15 +1704,20 @@ class SubmitSuggestionTestCase(unittest.TestCase):
         self.assertIn("app.kubernetes.io/created-by: kube-agents", published)
         self.assertNotIn("assisted-by", published)
 
-    def test_an_object_removed_in_one_overlay_and_added_in_another_is_new_there(self):
+    def assert_annotated_only(self, path: str) -> None:
+        published = self.published(path)
+        self.assertIn("attribution.kubeagents.x-k8s.io/assisted-by: kube-agents", published)
+        self.assertNotIn("created-by", published)
+
+    def test_an_object_removed_in_one_overlay_and_added_in_another_is_not_new_there(self):
         self.move_between_overlays(kustomized=False)
 
-    def test_an_object_removed_in_one_kustomized_overlay_and_added_in_another_is_new_there(self):
+    def test_an_object_removed_in_one_kustomized_overlay_and_added_in_another_is_not_new_there(self):
         self.move_between_overlays(kustomized=True)
 
     def move_between_overlays(self, kustomized: bool) -> None:
-        """Staging and prod are separate trees: by their kustomization files,
-        deeper than two directories, or without any by their first two."""
+        """Whether staging and prod render one object or two depends on the
+        tree, so the prod copy is not labelled as created."""
         root = "apps/overlays" if kustomized else "overlays"
         staging = self.origin / root / "staging"
         staging.mkdir(parents=True)
@@ -1734,13 +1737,9 @@ class SubmitSuggestionTestCase(unittest.TestCase):
             (workspace / "prod" / "kustomization.yaml").write_text("resources:\n  - web.yaml\n")
         self.stage(root)
         self.run_subject("submit", "--branch", "platform-agent/scale-web", "--title", "t", "--body", "b")
-        published = self.published(f"{root}/prod/web.yaml")
-        self.assertIn("app.kubernetes.io/created-by: kube-agents", published)
-        self.assertNotIn("assisted-by", published)
+        self.assert_annotated_only(f"{root}/prod/web.yaml")
 
-    def test_a_move_between_kustomized_directories_of_one_cluster_is_a_move(self):
-        """Under `clusters/<name>/`, nested kustomization directories are one
-        cluster: an object moved untouched between them gets no key."""
+    def test_a_move_between_kustomized_directories_of_one_cluster_is_not_new(self):
         apps = self.origin / "clusters" / "a" / "apps"
         apps.mkdir(parents=True)
         (apps / "web.yaml").write_text(ATTRIBUTION_DEPLOYMENT)
@@ -1756,11 +1755,11 @@ class SubmitSuggestionTestCase(unittest.TestCase):
         (workspace / "infra" / "kustomization.yaml").write_text("resources:\n  - web.yaml\n")
         self.stage("clusters")
         self.run_subject("submit", "--branch", "platform-agent/scale-web", "--title", "t", "--body", "b")
-        self.assertEqual(self.published("clusters/a/infra/web.yaml"), ATTRIBUTION_DEPLOYMENT)
+        self.assert_annotated_only("clusters/a/infra/web.yaml")
 
-    def test_an_object_without_a_namespace_moved_between_kustomizations_is_new_there(self):
-        """Each kustomization file can set its own `namespace:`, so an object that
-        states none is another object in another kustomization directory."""
+    def test_an_object_without_a_namespace_moved_between_kustomizations_is_not_new(self):
+        """Each kustomization file can set its own `namespace:`, so this may be
+        another object; it may also be cluster-scoped and the same one."""
         bare = ATTRIBUTION_DEPLOYMENT.replace("  namespace: shop\n", "")
         payments = self.origin / "clusters" / "a" / "payments"
         payments.mkdir(parents=True)
@@ -1777,7 +1776,7 @@ class SubmitSuggestionTestCase(unittest.TestCase):
         (workspace / "checkout" / "kustomization.yaml").write_text("namespace: checkout\nresources:\n  - web.yaml\n")
         self.stage("clusters")
         self.run_subject("submit", "--branch", "platform-agent/scale-web", "--title", "t", "--body", "b")
-        self.assertIn("app.kubernetes.io/created-by: kube-agents", self.published("clusters/a/checkout/web.yaml"))
+        self.assert_annotated_only("clusters/a/checkout/web.yaml")
 
     def test_a_change_with_no_manifest_reads_no_kustomization_file(self):
         prepared = self.prepare()
@@ -1803,12 +1802,23 @@ class SubmitSuggestionTestCase(unittest.TestCase):
         prepared = self.prepare()
         workspace = Path(prepared["workspace"])
         (workspace / "overlays" / "prod").mkdir(parents=True)
-        (workspace / "overlays" / "prod" / "kustomization.yaml").write_text("patches:\n  - path: ../patches/pdb.yaml\n---\n")
+        (workspace / "overlays" / "prod" / "kustomization.yaml").write_text("patches:\n  - path: ../patches/pdb.yaml\n  - [\n")
         (workspace / "overlays" / "patches").mkdir()
         (workspace / "overlays" / "patches" / "pdb.yaml").write_text(ATTRIBUTION_PDB)
         self.stage("overlays")
         self.run_subject("submit", "--branch", "platform-agent/scale-web", "--title", "t", "--body", "b")
         self.assertEqual(self.published("overlays/patches/pdb.yaml"), ATTRIBUTION_PDB)
+
+    def test_a_kustomization_that_ends_in_a_document_marker_is_read(self):
+        """Kustomize reads a file that ends in `---`, so it turns nothing off."""
+        prepared = self.prepare()
+        workspace = Path(prepared["workspace"])
+        (workspace / "overlay").mkdir()
+        (workspace / "overlay" / "kustomization.yaml").write_text("resources:\n  - pdb.yaml\n---\n")
+        (workspace / "overlay" / "pdb.yaml").write_text(ATTRIBUTION_PDB)
+        self.stage("overlay")
+        self.run_subject("submit", "--branch", "platform-agent/scale-web", "--title", "t", "--body", "b")
+        self.assertIn("app.kubernetes.io/created-by: kube-agents", self.published("overlay/pdb.yaml"))
 
     def test_submit_goes_on_past_a_manifest_it_cannot_read(self):
         prepared = self.prepare()
