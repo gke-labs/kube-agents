@@ -202,8 +202,9 @@ the pool are found first. To take any other job off the pool, set its `runs-on` 
 
 A job on the roster can run on the pool or, in a fork or after a change back, on a hosted runner,
 and both write the same Actions cache keys. That is accepted for the shards: the entries hold pip
-wheels and Go modules, which do not depend on the runner image, and a pull request's entry is
-scoped to that pull request.
+wheels and Go modules, which do not depend on the runner image. A pull request's entry is scoped
+to that pull request. A push run on `main` writes its entries in the `main` scope from the pool, and
+every pull request restores them; those runs build merged code only.
 
 The two runners also check the repository out under different directories, and a job on a hosted
 runner can read what a pool job uploaded. The shards' coverage data holds absolute paths, so
