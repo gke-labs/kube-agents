@@ -322,10 +322,14 @@ the leeway watch and topology drift is from the inventory's rows.
 Read in the open #7175 at `ee0bfcb6f`, not on `main`: the cluster page of #6789, with its
 `unlistedProjects` part.
 
-Checked since (#10242): of the GCE and networking audits' reads, only `compute instance-templates
-list` was absent from the confined command list, and it is now on it at `--project`; the
-collectors' `projects list` is a member lookup a project task doesn't get, and a per-project
-task runs them with `--project-id`, which skips it. Not checked: if a Monitoring read on the project of a Metrics Scope returns the series of the other
+Checked since (#10242): of the GCE and networking audits' reads, `compute instance-templates
+list` (an excerpt the networking audit names for a check run by hand) was absent from the confined
+command list, and it is now on it at `--project`. The collectors' `projects list` and `config
+get-value project` aren't on it, and a per-project task runs them with `--project-id`, which skips
+both. The networking audit's `compute shared-vpc list-associated-resources` is a member lookup a
+project task doesn't get (row 6), so a project task's networking run is refused that read; how
+the run reports it is the networking row's to check. The template list, like `firewall-rules list`, is one of the compute reads
+row 8's filter leaves unfiltered. Not checked: if a Monitoring read on the project of a Metrics Scope returns the series of the other
 projects in that scope, which would make a read "of one project" wider than its name; which
 compute reads return objects of an excluded cluster on a live project; the permission content
 of `roles/iam.securityReviewer` on a scoped project; how a parent with no target gets the
