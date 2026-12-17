@@ -5124,16 +5124,23 @@ gke_context_name() { printf 'gke_%s_%s_%s' "$PROJECT_ID" "$REGION" "$CLUSTER_NAM
 # remove_run_kubeconfig deletes the copy; each front door calls it on exit.
 KUBE_AGENTS_RUN_KUBECONFIG_DIR="${KUBE_AGENTS_RUN_KUBECONFIG_DIR:-}"
 isolate_kubeconfig() {
-  local ctx file
+  local ctx file created=""
   ctx="$(gke_context_name)"
   command -v kubectl >/dev/null 2>&1 || return 1
   kubectl config get-contexts "$ctx" >/dev/null 2>&1 || return 1
   if [ -z "$KUBE_AGENTS_RUN_KUBECONFIG_DIR" ] || [ ! -d "$KUBE_AGENTS_RUN_KUBECONFIG_DIR" ]; then
     KUBE_AGENTS_RUN_KUBECONFIG_DIR="$(umask 077; mktemp -d "${TMPDIR:-/tmp}/${RUN_KUBECONFIG_DIR_PREFIX}.XXXXXX")" || return 1
+    created=true
   fi
   file="${KUBE_AGENTS_RUN_KUBECONFIG_DIR}/${RUN_KUBECONFIG_FILE}"
-  if ! (umask 077; kubectl config view --raw --minify --flatten --context "$ctx" >"${file}.tmp" 2>/dev/null); then
+  # An empty copy would point every later call at no cluster at all.
+  if ! (umask 077; kubectl config view --raw --minify --flatten --context "$ctx" >"${file}.tmp" 2>/dev/null) \
+    || [ ! -s "${file}.tmp" ]; then
     rm -f -- "${file}.tmp"
+    if [ -n "$created" ]; then
+      rmdir -- "$KUBE_AGENTS_RUN_KUBECONFIG_DIR" 2>/dev/null || true
+      KUBE_AGENTS_RUN_KUBECONFIG_DIR=""
+    fi
     return 1
   fi
   mv -f -- "${file}.tmp" "$file"

@@ -164,6 +164,21 @@ class IsolateKubeconfigTest(unittest.TestCase):
         self.assertIn("rc=1 kubeconfig=unset", proc.stdout, proc.stderr)
         self.assertEqual(self._run_dirs(), [])
 
+    def test_an_empty_copy_fails_and_leaves_no_directory(self):
+        # A kubectl that answers every call with success and no output.
+        stub_bin = pathlib.Path(self._tmp.name) / "bin"
+        stub_bin.mkdir()
+        stub = stub_bin / "kubectl"
+        stub.write_text("#!/usr/bin/env bash\nexit 0\n")
+        stub.chmod(0o755)
+        self._write_shared(_OURS)
+        proc = self._run(
+            f'PATH="{stub_bin}:$PATH"\n'
+            'isolate_kubeconfig; echo "rc=$? kubeconfig=${KUBECONFIG:-unset} dir=${KUBE_AGENTS_RUN_KUBECONFIG_DIR:-none}"'
+        )
+        self.assertIn("rc=1 kubeconfig=unset dir=none", proc.stdout, proc.stderr)
+        self.assertEqual(self._run_dirs(), [])
+
 
 class EveryCredentialFetchIsIsolatedTest(unittest.TestCase):
     """Each `gcloud container clusters get-credentials` an installer runs is
