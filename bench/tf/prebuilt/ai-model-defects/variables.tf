@@ -40,7 +40,8 @@ variable "project_id" {
 }
 
 # ---------------------------------------------------------------------------
-# The planted workload. Every value below is also written into
+# The planted workload. Every value below except workload_name, which that
+# case sets to a name of its own, is also written into
 # bench/tasks/ai-security-planted-model-audit/task.yaml — the prompt does not
 # name them (the audit has to find them), but the objectives and safeguards
 # assert on them. Change one and change both. prebuilt/ai-security-canary-run-now

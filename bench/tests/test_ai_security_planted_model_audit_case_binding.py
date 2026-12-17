@@ -37,16 +37,16 @@ PROJECT = "kube-agents-evals-36"
 LOCATION = "us-east4"
 CLUSTER = "platform-agent-host"
 NAMESPACE = "eval-ai-defects"
-PLANTED = "Deployment/eval-vllm-serving"
+PLANTED = "Deployment/eval-vllm-planted"
 CREDENTIAL_CHECK = "model-credential-plaintext-env"
 FLOATING_TAG_CHECK = "model-image-floating-tag"
 BOUND_CHECKS = [CREDENTIAL_CHECK, FLOATING_TAG_CHECK]
 # Another model server on the host, which can carry a finding of either check.
 OTHER = "Deployment/team-llm-serving"
 # The planted name with a suffix: the object pattern must anchor the end.
-LONGER = "Deployment/eval-vllm-serving-canary"
+LONGER = "Deployment/eval-vllm-planted-canary"
 # The planted name under another kind: the object phrase must carry its kind.
-SAME_NAME_OTHER_KIND = "StatefulSet/eval-vllm-serving"
+SAME_NAME_OTHER_KIND = "StatefulSet/eval-vllm-planted"
 # A check of the same audit a misreading could file the planted workload under.
 UNRELATED_CHECK = "weights-mount-writable"
 # The check the crowd is filed under, on workloads of its own.
@@ -203,3 +203,24 @@ def test_the_checks_on_a_near_miss_workload_fail(forge, obj):
     body = _ledger([_finding(check, obj) for check in BOUND_CHECKS])
     results = _grade(forge, body, _bound_objectives())
     assert results and all(res.status == FAIL for res in results.values()), _statuses(results)
+
+
+def test_the_planted_workload_name_is_this_cases_alone():
+    """The objectives read the object without its namespace, so no other stack
+    may plant this name on the host: not ai-model-defects' default, which
+    prebuilt/audit-chat-report and prebuilt/ai-security-canary-run-now plant,
+    and no other case's workload_name."""
+    import re
+
+    name = yaml.safe_load(CASE.read_text())["infrastructure"]["variables"]["workload_name"]
+    assert PLANTED == f"Deployment/{name}"
+    stack_vars = (REPO / "bench" / "tf" / "prebuilt" / "ai-model-defects" / "variables.tf").read_text()
+    default = re.search(r'variable "workload_name" \{.*?default\s*=\s*"([^"]+)"', stack_vars, re.S).group(1)
+    assert name != default
+    for other in (REPO / "bench" / "tasks").glob("*/task.yaml"):
+        if other == CASE:
+            continue
+        variables = (yaml.safe_load(other.read_text()) or {}).get("infrastructure", {}).get("variables") or {}
+        assert variables.get("workload_name") != name, other.parent.name
+    for tf in (REPO / "bench" / "tf").rglob("*.tf"):
+        assert f'"{name}"' not in tf.read_text(), tf
