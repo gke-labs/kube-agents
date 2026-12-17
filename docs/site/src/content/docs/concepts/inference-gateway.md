@@ -87,6 +87,8 @@ At the default of `0` nothing is rendered and the gateway config is what it was.
 
 The gateway supplies the value as a fallback default when a request omits `max_tokens`: LiteLLM lets a client-supplied `max_tokens` win over the one in `litellm_params`. The agent image pinned today (Hermes `v2026.9.14`) does not send `max_tokens` on agent turns, so this value is the one the agent's requests get, the same as a direct call to the gateway's `/v1/chat/completions` that omits the field. Images built on `v2026.8.19` and earlier sent their own `max_tokens` on every request; on those the client's value won for agent turns and only a request that omitted the field took the configured one.
 
+With `MODEL_PROVIDER=openai_compatible`, the [workers'](/kube-agents/operator/harnesses/) requests (AgentProfile workers and chat session pods, which run `core-agent`) arrive on LiteLLM's Gemini-native route, and its translation to chat completions does not pass this value on. Those requests ask the server for no output limit, so the served window alone bounds them.
+
 On non-adaptive Anthropic Claude models, LiteLLM maps `fallback.reasoningEffort` (`low`, `medium`, `high`) to `thinking.budget_tokens` (`1024`, `2048`, `4096`), and Anthropic requires `max_tokens > thinking.budget_tokens`. When setting `litellm.maxTokens` alongside `fallback.reasoningEffort` on a Claude model, set `maxTokens` strictly above that effort budget (for example, `> 4096` for `high`).
 
 ### Setting a spend ceiling
@@ -566,6 +568,8 @@ The gateway pod also sets `LITELLM_LOCAL_MODEL_COST_MAP=True` for this provider,
 kubectl create secret generic model-server-ca -n kubeagents-system --from-file=ca.crt=./ca.pem
 ```
 
+The [workers'](/kube-agents/operator/harnesses/) requests (AgentProfile workers and chat session pods, which run `core-agent`) come in on LiteLLM's Gemini-native route, which verifies the server against the public roots, not this bundle. So the workers can't reach a server behind a private CA yet; serve it with a public certificate, or in the cluster over plain HTTP.
+
 ### Egress to the server
 
 The gateway's NetworkPolicy (`litellm-policy`) allows DNS, HTTPS to public addresses, the metadata server and the telemetry collector, and none of the places a private server usually lives. The chart adds one egress rule, derived from `apiBase`:
@@ -591,6 +595,7 @@ A self-hosted server refuses a request whose prompt and `max_tokens` do not fit 
 
 - The kustomize dev copy (`make -C k8s-operator deploy-litellm`) does not carry the provider, the credentials Secret or the OAuth2 hook, and the admin console's provider catalog does not list it. Install through `install.sh`, the Terraform example or the chart.
 - The installer does not deploy a model server. The [vLLM example](#vllm-local-models) is one you apply yourself.
+- core-agent's Gemini-native requests reach the server through LiteLLM's translation to chat completions. When a stream ends, that translation drops any tool call whose arguments are not valid JSON, with no error, so the turn ends without the call. vLLM needs `--enable-auto-tool-choice` and a `--tool-call-parser` for tool calls at all.
 - A self-hosted model does not make the install offline. The agent still needs Google APIs, and some of its tools reach the internet on their own. [Security and IAM](/kube-agents/reference/security-and-iam/#egress-when-model-data-must-stay-off-hosted-providers) lists each destination, which ones are required, and how to turn off the rest. A fully disconnected cluster is not supported.
 
 ## vLLM (local models)
@@ -601,7 +606,7 @@ A self-hosted server refuses a request whose prompt and `max_tokens` do not fit 
 
 - [`examples/vllm-gemma/`](https://github.com/gke-labs/kube-agents/tree/main/examples/vllm-gemma) — Gemma 4 26B-A4B through vLLM's OpenAI-compatible server on two L4 GPUs, with a 128k-token context. Requires an accelerator node pool; the README gives the command. It runs in the release namespace, unlike the advice above; its README says what that means for the gateway's egress rule.
 
-To put the gateway in front of it, point `litellm.openaiCompatible.apiBase` at its Service, as [OpenAI-compatible endpoints](#openai-compatible-endpoints-self-hosted-or-private) describes; the example's README gives the values.
+To put the gateway in front of it, point `litellm.openaiCompatible.apiBase` at its Service, as [OpenAI-compatible endpoints](#openai-compatible-endpoints-self-hosted-or-private) describes; the example's README gives the values. Running the workers on it is a [Preview](/kube-agents/reference/preview-features/): [Self-hosted Gemma](/kube-agents/deploy/self-hosted-gemma/) has its known limitations.
 
 ## Inference replay
 
