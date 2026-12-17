@@ -135,7 +135,10 @@ the agent's answer to the reply, as a person answers a question of that answer. 
 `intent`. The answer of that last turn is then the deliverable, and the wait for the cards comes after it. The
 harness writes `harness_confirm_sent` between the two turns: `completed` when the message went, and `error` when the
 reply turn did not complete. In that case no `confirm:` goes, and the run is the turns so far, with an error that
-says so. A completed reply turn that the harness read only off the stream, or at its budget, is infrastructure, as
+says so. A case that gives `confirm:`, here or with a click on a planted report, names `harness_confirm_sent` in a
+`tool_called` check with `require_success: true`; without that check, a run whose reply or click turn did not
+complete is graded on the answer of that turn.
+A completed reply turn that the harness read only off the stream, or at its budget, is infrastructure, as
 it is for the opening. `source:` is the writer's name of the stored row, sent as the case writes it (`source` in the
 body of `POST /v1/incidents`); the Session KV server refuses a word outside its rule for a source, and the run is
 then an errored run with the server's reason. A line of either field with no value is an authoring error.
@@ -174,8 +177,9 @@ deliverable. Cards the conversation's session filed are then waited out before t
 are, and a click that starts no task is infrastructure.
 An optional `confirm:` line is one more message after the agent's answer to the click, as for a reply under a pushed
 report: the answer of that last turn is the deliverable, the wait for the cards comes after it, the harness writes
-`harness_confirm_sent` between the two turns, and a click turn that did not complete gets no `confirm:`. The reader
-refuses `confirm:` beside `running:`.
+`harness_confirm_sent` between the two turns, and a click turn that did not complete gets no `confirm:`. With
+`confirm:`, a completed click turn that the harness read only off the stream, or at its budget, is infrastructure,
+as a reply turn is. The reader refuses `confirm:` beside `running:`.
 An optional `running:` line grades a click while a task runs. The harness sends that ask after the plant and waits
 until the door's read route shows its task at work. Then it sends the click, which the gateway refuses. The
 deliverable of this use is the answer of the `running:` ask, and the harness waits for no card. The entry
