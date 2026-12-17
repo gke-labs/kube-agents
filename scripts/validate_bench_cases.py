@@ -233,7 +233,7 @@ ROSTER_PARSE_KEY = "<hack/eval rosters>"
 # A FIXTURE_NOT_READY reason must name the issue that plants the fixture.
 ISSUE_REFERENCE = re.compile(r"#\d+")
 DOMAINS_FILE = REPO_ROOT / "docs" / "designs" / "domains.yaml"
-FIXTURES_FILE = REPO_ROOT / "docs" / "designs" / "fleet-fixtures.yaml"
+FIXTURES_FILE = REPO_ROOT / "bench" / "fleet-fixtures.yaml"
 # The role vocabulary, owned by the catalogue that sits beside the Terraform
 # and is resolved at run time by hack/fleet-kubeconfigs.sh. FIXTURES_FILE adds
 # the day-N gates and the project-scoped fixtures on top of it; it does not get
@@ -845,6 +845,13 @@ FIXTURE_NOT_READY = {
         "#7723: needs a managed repository on each eval install that is over the "
         "install's bundle ceiling, so that `prepare` gets BUNDLE_TOO_LARGE"
     ),
+    # Reads seeded-requests/report-renderer on seeded-a, which this case's
+    # fixture plants. Pool projects get it from the fleet postsubmit after merge.
+    "obtainability-no-cpu-request": (
+        "#6003: needs the seeded-requests plant applied on each pool project; un-parked, "
+        "with `suite: validated-capabilities` and `suite_part: 2` restored, once a "
+        "reconcile report and a scan read no-cpu-request-workload healthy"
+    ),
 }
 
 # Cases graded by the judge alone. The OutcomeValidity >= 0.7 fallback in
@@ -1037,6 +1044,10 @@ CHECK_ASSERTIONS: dict[str, tuple[str, ...]] = {
     # the agent's own install: the verb whose admitted requests must rise. The
     # verifier's model requires it, with the outcome and the caller.
     "broker_vcs_request": ("verb",),
+    # This repository, project-reading: whether the planted objects were on the
+    # `expect` side of an SOP's age gate. The verifier's model requires it; a
+    # case pairs it with the answer each side calls for under `any`/`sequence`.
+    "planted_age": ("expect",),
 }
 
 # Check types that read live cluster state. A case using one is asserting on
@@ -1052,6 +1063,9 @@ CLUSTER_READING_TYPES = frozenset(
         # `fixtures:` it forces is the list its own fixture_role values
         # resolve against.
         "fleet_resource_property",
+        # Lists the seeded fleet's planted Compute Engine objects in the leased
+        # project, so a case using it says which fixture it ages.
+        "planted_age",
     }
 )
 
@@ -2125,7 +2139,7 @@ def _catalog_roles() -> dict[str, Any]:
 
 
 def _overlay_fixtures() -> list[dict[str, Any]]:
-    """Entries in docs/designs/fleet-fixtures.yaml."""
+    """Entries in bench/fleet-fixtures.yaml."""
     data = _load_yaml(FIXTURES_FILE) or {}
     return [f for f in (data.get("fixtures") or []) if isinstance(f, dict)]
 
@@ -2147,7 +2161,7 @@ def known_fixture_roles() -> set[str]:
 
 
 def fixture_catalog_disagreements() -> list[str]:
-    """Ways docs/designs/fleet-fixtures.yaml can drift from the catalogue.
+    """Ways bench/fleet-fixtures.yaml can drift from the catalogue.
 
     Both files describe the same planted defects, so the failure to design
     against is the two of them calling one fixture by two names -- which is
@@ -2849,7 +2863,7 @@ def validate_case(
                     problems.append(
                         f"names fixture role {role!r}, which neither "
                         "bench/tf/fleet/fixtures.json nor "
-                        "docs/designs/fleet-fixtures.yaml defines"
+                        "bench/fleet-fixtures.yaml defines"
                     )
 
     # The verification spec.

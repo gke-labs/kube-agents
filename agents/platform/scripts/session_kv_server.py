@@ -199,6 +199,8 @@ CLEANUP_TTL_DAYS = int(os.getenv("SESSION_KV_CLEANUP_TTL_DAYS", "14"))
 INCIDENT_DB_TIMEOUT_SECONDS = 5.0
 # The report stored for one chat thread.
 INCIDENT_REPORT_QUERY = "SELECT report FROM incidents WHERE chat_id = ? AND thread_id = ?"
+# The same report with the source of its row, the name its writer gave.
+INCIDENT_REPORT_SOURCE_QUERY = "SELECT report, source FROM incidents WHERE chat_id = ? AND thread_id = ?"
 
 # The data volume warning. A full volume fails every kanban and session write
 # with a bare `disk I/O error` and nothing in chat says why, so this server, the
@@ -2144,20 +2146,43 @@ def init_db() -> None:
                 )
                 """
             )
-            # The fleet-audit run whose report each audit job last posted, so a
-            # run's report is posted once and a later run that never reached
-            # `finish` gets the not-finished notice instead of it.
+            # The fleet-audit run each audit job last posted for, by its report
+            # or by a failure notice, so a run's report is posted once and a
+            # later run that never reached `finish` gets the not-finished notice
+            # instead of it. `run` and `posted_at` are the last post of either
+            # kind; `report_run` and `report_posted_at` are the last report
+            # post, which a failure notice leaves in place, so a reader
+            # (bootstrap_delivery._relay_posts) can still tell that it posted.
+            # A row a failure notice created has `report_run` '' until a report
+            # posts; NULL marks a row from before these columns.
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS audit_report_runs (
-                    profile   TEXT NOT NULL,
-                    job_id    TEXT NOT NULL,
-                    run       TEXT NOT NULL,
-                    posted_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    profile          TEXT NOT NULL,
+                    job_id           TEXT NOT NULL,
+                    run              TEXT NOT NULL,
+                    posted_at        TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    report_run       TEXT,
+                    report_posted_at TIMESTAMP,
                     PRIMARY KEY (profile, job_id)
                 )
                 """
             )
+            # A database from before the report columns gains them NULL: its
+            # row's post cannot be told a report from a failure notice.
+            report_columns = {row[1] for row in conn.execute("PRAGMA table_info(audit_report_runs)")}
+            if "report_run" not in report_columns:
+                try:
+                    conn.execute("ALTER TABLE audit_report_runs ADD COLUMN report_run TEXT")
+                except sqlite3.OperationalError as exc:
+                    if _SQLITE_DUPLICATE_COLUMN_SUBSTR not in str(exc).lower():
+                        raise
+            if "report_posted_at" not in report_columns:
+                try:
+                    conn.execute("ALTER TABLE audit_report_runs ADD COLUMN report_posted_at TIMESTAMP")
+                except sqlite3.OperationalError as exc:
+                    if _SQLITE_DUPLICATE_COLUMN_SUBSTR not in str(exc).lower():
+                        raise
             # The failure each job last posted, and when, so a failure that
             # repeats is posted once: the next post is a different failure, or
             # the same one after a run that finished cleanly.
@@ -6675,14 +6700,33 @@ def _last_posted_run(profile: str, job_id: str) -> str:
         return ""
 
 
-def _mark_run_posted(profile: str, job_id: str, run: str) -> None:
+def _mark_run_posted(profile: str, job_id: str, run: str, report: bool) -> None:
+    """Record that `run`'s record is posted: by its report when `report`, else by a failure notice.
+
+    A failure notice updates `run` and `posted_at`, keeping the last report post's columns; it writes
+    `report_run` '' (no report posted) on a row it creates or one from before the columns (NULL), whose
+    last post it has just replaced, so NULL is only ever a row whose last post may be a report.
+    """
     try:
         with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=AUDIT_RUNS_DB_TIMEOUT_S)) as conn:
             with conn:
-                conn.execute(
-                    "INSERT OR REPLACE INTO audit_report_runs (profile, job_id, run) VALUES (?, ?, ?)",
-                    (profile, job_id, run),
-                )
+                if report:
+                    conn.execute(
+                        "INSERT INTO audit_report_runs (profile, job_id, run, posted_at, report_run, report_posted_at) "
+                        "VALUES (?, ?, ?, CURRENT_TIMESTAMP, ?, CURRENT_TIMESTAMP) "
+                        "ON CONFLICT (profile, job_id) DO UPDATE SET run = excluded.run, "
+                        "posted_at = excluded.posted_at, report_run = excluded.report_run, "
+                        "report_posted_at = excluded.report_posted_at",
+                        (profile, job_id, run, run),
+                    )
+                else:
+                    conn.execute(
+                        "INSERT INTO audit_report_runs (profile, job_id, run, posted_at, report_run) "
+                        "VALUES (?, ?, ?, CURRENT_TIMESTAMP, '') "
+                        "ON CONFLICT (profile, job_id) DO UPDATE SET run = excluded.run, "
+                        "posted_at = excluded.posted_at, report_run = COALESCE(audit_report_runs.report_run, '')",
+                        (profile, job_id, run),
+                    )
     except Exception as exc:
         logger.error(f"Relay for {profile}/{job_id}: run {run} not marked posted: {exc!r}")
 
@@ -7317,7 +7361,7 @@ def submit_cron_report(request_data: Dict[str, Any]) -> Dict[str, str]:
         if _failure_already_posted(profile, job_id, failure.reason):
             # Posted once already, with no clean run since: the channel knows.
             if failure_run:
-                _mark_run_posted(profile, audit_job, failure_run)
+                _mark_run_posted(profile, audit_job, failure_run, report=False)
             logger.info(f"Relay for {profile}/{job_id}: the same failure was posted already; not posting it again")
             return {
                 "status": CRON_REPORT_SUPPRESSED,
@@ -7348,7 +7392,7 @@ def submit_cron_report(request_data: Dict[str, Any]) -> Dict[str, str]:
         raise HTTPException(status_code=502, detail=f"chat relay failed: {error}")
     if audit_run or failure_run:
         # Keyed by the same string `audit_chat_report` reads it back under.
-        _mark_run_posted(profile, audit_job, audit_run or failure_run)
+        _mark_run_posted(profile, audit_job, audit_run or failure_run, report=bool(audit_run))
     if failure is not None:
         _record_failure_posted(profile, job_id, failure.reason)
     # 200, because the report is in the channel and the run did its job. `relay`
@@ -9740,10 +9784,13 @@ def store_incident(body: Dict[str, Any]) -> Dict[str, str]:
     but only on a row the same source wrote: a row any other writer stored
     (a relayed cron report, a triage card's, any row from before the column,
     whose source is '') stays first-write-wins, and the answer says it was
-    kept. That is the A2A gateway's scheduled reports, which post into one
-    thread per schedule per UTC day and whose replies are answered with the
-    newest (a2a/hermes-bridge/report_incident.go, source ``a2a-schedule``).
-    Replace without a source is refused, so it can never reach the '' rows.
+    kept. That is the A2A gateway's posted reports, each under the source of
+    its kind (a2a/hermes-bridge/report_incident.go): a scheduled report under
+    ``a2a-schedule``, which posts into one thread per schedule per UTC day and
+    whose replies are answered with the newest; the report of an alert
+    route's run under ``a2a-alert``; a thread delivery's result under its own
+    source. Replace without a source is refused, so it can never reach the ''
+    rows.
     """
     chat_id, thread_id, report = body.get("chat_id"), body.get("thread_id"), body.get("report")
     if not (chat_id and thread_id and report):
@@ -9811,14 +9858,17 @@ def record_incident_apply(body: Dict[str, Any]) -> Dict[str, str]:
 
 @app.get("/v1/incidents/by-thread", dependencies=[Depends(verify_api_key)])
 def get_incident(chat_id: str, thread_id: str) -> Dict[str, str]:
+    """The report stored for a thread, with the writer's name on its row.
+
+    ``source`` is the row's source, the name its writer gave: '' for a row
+    whose writer named none (the relay's in-process write among them) and for
+    any row from before the column.
+    """
     with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=5.0)) as conn:
-        row = conn.execute(
-            "SELECT report FROM incidents WHERE chat_id = ? AND thread_id = ?",
-            (chat_id, thread_id),
-        ).fetchone()
+        row = conn.execute(INCIDENT_REPORT_SOURCE_QUERY, (chat_id, thread_id)).fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="no incident for thread")
-    return {"chat_id": chat_id, "thread_id": thread_id, "report": row[0]}
+    return {"chat_id": chat_id, "thread_id": thread_id, "report": row[0], "source": row[1]}
 
 
 @app.get("/v1/incidents/recent", dependencies=[Depends(verify_api_key)])

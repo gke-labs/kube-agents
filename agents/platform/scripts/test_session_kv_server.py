@@ -497,6 +497,33 @@ class TestSessionKvServerApi(unittest.TestCase):
         self.assertEqual(data["thread_id"], "test-thread")
         self.assertEqual(data["report"], "This is a test report with Option A and Option B")
 
+    def test_the_incident_read_answers_the_source_of_the_row(self):
+        # A reader of the stored report learns which writer stored it: the
+        # source of the row, '' for a writer that named none.
+        for thread, body, source in (
+            ("t-none", {}, ""),
+            ("t-schedule", {"replace": True, "source": "a2a-schedule"}, "a2a-schedule"),
+            ("t-alert", {"replace": True, "source": "a2a-alert"}, "a2a-alert"),
+            ("t-named", {"source": "other-writer"}, "other-writer"),
+        ):
+            resp = self.client.post(
+                "/v1/incidents", json={"chat_id": "C0HOME", "thread_id": thread, "report": "a report", **body}
+            )
+            self.assertEqual(resp.json(), {"status": "stored"}, thread)
+            got = self.client.get(f"/v1/incidents/by-thread?chat_id=C0HOME&thread_id={thread}").json()
+            self.assertEqual(
+                got, {"chat_id": "C0HOME", "thread_id": thread, "report": "a report", "source": source}, thread
+            )
+        # A row of another source stays, with its own source in the answer.
+        resp = self.client.post(
+            "/v1/incidents",
+            json={"chat_id": "C0HOME", "thread_id": "t-schedule", "report": "an alert report", "replace": True,
+                  "source": "a2a-alert"},
+        )
+        self.assertEqual(resp.json(), {"status": "kept"})
+        got = self.client.get("/v1/incidents/by-thread?chat_id=C0HOME&thread_id=t-schedule").json()
+        self.assertEqual((got["report"], got["source"]), ("a report", "a2a-schedule"))
+
     def test_a_second_incident_for_a_thread_keeps_the_first_by_default(self):
         # The kanban notifier's writes: the first report, the one carrying
         # the options, is the one a reply reads.
@@ -6465,6 +6492,83 @@ class TestAuditChatReport(unittest.TestCase):
         self.assertEqual(response.json()["status"], session_kv_server.CRON_REPORT_SUPPRESSED)
         self.assertEqual(sent, [])
         self.assertEqual(session_kv_server._last_posted_run("platform", "compliance-audit"), "20261015T062000.000000Z")
+
+    def relay_row(self):
+        import sqlite3
+
+        with sqlite3.connect(temp_db_path) as conn:
+            return conn.execute(
+                "SELECT run, posted_at, report_run, report_posted_at FROM audit_report_runs "
+                "WHERE profile = 'platform' AND job_id = 'compliance-audit'"
+            ).fetchone()
+
+    def test_a_failure_notice_keeps_the_last_report_post(self):
+        # The report post's run and time survive a later run's failure notice,
+        # posted or suppressed as a repeat, so a reader can still tell that it posted.
+        import sqlite3
+
+        self.leave([self.REPORT])
+        self.post()
+        with sqlite3.connect(temp_db_path) as conn, conn:
+            conn.execute("UPDATE audit_report_runs SET posted_at = '2026-10-15 06:21:00', "
+                         "report_posted_at = '2026-10-15 06:21:00'")
+        self.leave([self.REPORT], run="20261016T062000.000000Z")
+        self.post(report=self.FAILURE, failure=True)
+        run, posted_at, report_run, report_posted_at = self.relay_row()
+        self.assertEqual(run, "20261016T062000.000000Z")
+        self.assertNotEqual(posted_at, "2026-10-15 06:21:00")
+        self.assertEqual((report_run, report_posted_at), ("20261015T062000.000000Z", "2026-10-15 06:21:00"))
+        self.leave([self.REPORT], run="20261017T062000.000000Z")
+        with patch.object(session_kv_server, "_run_completed_since", return_value=False):
+            response, _ = self.post(report=self.FAILURE, failure=True)
+        self.assertEqual(response.json()["status"], session_kv_server.CRON_REPORT_SUPPRESSED)
+        self.assertEqual(self.relay_row()[0], "20261017T062000.000000Z")
+        self.assertEqual(self.relay_row()[2:], ("20261015T062000.000000Z", "2026-10-15 06:21:00"))
+
+    def test_a_report_post_after_a_failure_notice_records_both_times(self):
+        self.leave([self.REPORT])
+        self.post(report=self.FAILURE, failure=True)
+        # '' marks a row with no report post, apart from a row from before the columns (NULL).
+        self.assertEqual(self.relay_row()[2:], ("", None))
+        self.leave([self.REPORT], run="20261016T062000.000000Z")
+        self.post()
+        run, posted_at, report_run, report_posted_at = self.relay_row()
+        self.assertEqual((run, report_run), ("20261016T062000.000000Z", "20261016T062000.000000Z"))
+        self.assertEqual(report_posted_at, posted_at)
+
+    def test_a_failure_notice_on_a_row_from_before_the_report_columns_marks_no_report_post(self):
+        # The notice replaces the row's last post, so NULL (that post may be a report) no longer holds.
+        import sqlite3
+
+        self.leave([self.REPORT])
+        self.post()
+        with sqlite3.connect(temp_db_path) as conn, conn:
+            conn.execute("UPDATE audit_report_runs SET report_run = NULL, report_posted_at = NULL")
+        self.leave([self.REPORT], run="20261016T062000.000000Z")
+        self.post(report=self.FAILURE, failure=True)
+        self.assertEqual(self.relay_row()[2:], ("", None))
+
+    def test_init_db_adds_the_report_post_columns_to_an_existing_relay_table(self):
+        # A database from before the columns: init_db adds them and keeps the
+        # row, whose post it cannot tell a report from a failure notice, so
+        # both stay NULL; it runs again cleanly.
+        import sqlite3
+        from pathlib import Path
+
+        legacy_db = Path(tempfile.mkdtemp()) / "legacy.db"
+        self.addCleanup(shutil.rmtree, legacy_db.parent, True)
+        with sqlite3.connect(legacy_db) as conn:
+            conn.execute(
+                "CREATE TABLE audit_report_runs (profile TEXT NOT NULL, job_id TEXT NOT NULL, run TEXT NOT NULL, "
+                "posted_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY (profile, job_id))"
+            )
+            conn.execute("INSERT INTO audit_report_runs (profile, job_id, run) VALUES ('platform', 'compliance-audit', 'r0')")
+        with patch.object(session_kv_server, "SESSION_KV_DB_PATH", str(legacy_db)):
+            session_kv_server.init_db()
+            session_kv_server.init_db()
+            with sqlite3.connect(legacy_db) as conn:
+                rows = conn.execute("SELECT run, report_run, report_posted_at FROM audit_report_runs").fetchall()
+        self.assertEqual(rows, [("r0", None, None)])
 
     def test_a_finished_record_is_checked_under_the_rosters_copy_of_the_job_id(self):
         # The failure branch asks whether this run wrote the record using the
