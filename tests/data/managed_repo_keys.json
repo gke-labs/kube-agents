@@ -2,7 +2,7 @@
   "_comment": [
     "How the credential broker's managed-repository gate (gitops_workspace._parse_repos_json, then _repository_keys) and the gateway (a2a/memory brokerRepoKey) key one managed_repos entry, on an install whose GitHub host is github_host.",
     "broker is the key the broker gives the entry, or null when it skips it. gateway is the key the gateway gives it, or null. Whether either key admits anything depends on the forges the install serves, which tests/data/served_forge_keys.json covers.",
-    "The gateway never counts an entry the broker skips, and never keys one differently. It is narrower on purpose: a null gateway beside a broker key is an entry it leaves out (another scheme, an scp remote, userinfo, a port on a github entry, a query, padding, non-ASCII, a type that is github in another case, a GitHub owner that spells github.com, or a name ending in .git), which fails closed.",
+    "The gateway never counts an entry the broker skips, and never keys one differently. It is narrower on purpose: a null gateway beside a broker key is an entry it leaves out (another scheme, an scp remote, userinfo, a port on a github entry, a query, padding, non-ASCII, a type that is github in another case, a GitHub owner that spells github.com, or a name ending in .git), which fails closed. A left-out entry still counts toward a hostless ref's ambiguity, never toward admission (a2a/memory/repo_shadows.go).",
     "A port on another forge's url is dropped as the broker drops it (urlsplit's hostname), so an operator-seeded Gitea url with its port keys under the bare host.",
     "agents/platform/scripts/test_gitops_workspace.py checks the broker column and a2a/memory/broker_github_slug_test.go the gateway column."
   ],
