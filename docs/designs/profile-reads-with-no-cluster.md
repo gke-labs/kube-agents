@@ -322,8 +322,10 @@ the leeway watch and topology drift is from the inventory's rows.
 Read in the open #7175 at `ee0bfcb6f`, not on `main`: the cluster page of #6789, with its
 `unlistedProjects` part.
 
-Not checked: which reads of the GCE and networking audits are absent from the confined command
-list; if a Monitoring read on the project of a Metrics Scope returns the series of the other
+Checked since (#10242): of the GCE and networking audits' reads, only `compute instance-templates
+list` was absent from the confined command list, and it is now on it at `--project`; the
+collectors' `projects list` is a member lookup a project task doesn't get, and a per-project
+task runs them with `--project-id`, which skips it. Not checked: if a Monitoring read on the project of a Metrics Scope returns the series of the other
 projects in that scope, which would make a read "of one project" wider than its name; which
 compute reads return objects of an excluded cluster on a live project; the permission content
 of `roles/iam.securityReviewer` on a scoped project; how a parent with no target gets the
