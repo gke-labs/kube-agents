@@ -8496,6 +8496,27 @@ class StockoutIngressTest(unittest.TestCase):
             key = line.split(" = ", 1)[0]
             self.assertRegex(variables, rf'(?m)^variable "{key}" \{{$', f"terraform/examples/full-install declares no variable {key}")
 
+    def test_the_reconcile_targets_list_each_resource_of_the_ingress(self):
+        # hack/pool_install_reconcile.py applies to a registered project only
+        # the addresses of its targets file. Each resource that the composition
+        # makes for enable_stockout_investigator must be in that file: with one
+        # left out, a registered project gets a part of the ingress, and the
+        # stockout_ingress check reports the rest on each scan.
+        full_install = self.ROOT / "terraform" / "examples" / "full-install"
+        resources = re.findall(
+            r'(?m)^resource "([a-z_]+)" "([a-z_]+)" \{\n(?:[ \t]*#[^\n]*\n)*[ \t]*count[ \t]*=[ \t]*var\.enable_stockout_investigator \? 1 : 0$',
+            (full_install / "main.tf").read_text(),
+        )
+        self.assertEqual(len(resources), 9, "this test no longer reads the stockout resources of terraform/examples/full-install/main.tf")
+        addresses = [entry["address"] for entry in json.loads((full_install / "pool-reconcile-targets.json").read_text())]
+        for kind, name in resources:
+            self.assertIn(
+                f"{kind}.{name}[0]",
+                addresses,
+                f"terraform/examples/full-install/pool-reconcile-targets.json must list {kind}.{name}[0]: the pool install reconcile "
+                "applies no other part of the stockout ingress to a registered pool project",
+            )
+
     def test_the_repair_names_a_section_the_runbook_has(self):
         docs = (self.ROOT / "docs" / "ci-pool-projects.md").read_text()
         section = docs.split("\n## 3. ", 1)[1].split("\n## 4. ", 1)[0]
