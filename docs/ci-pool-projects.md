@@ -621,6 +621,20 @@ ran to its end, and is the job's latest build before it (`hack/validated_capabil
 grade, and with no Saturday build it grades the newest GA. A Rerun pressed on Sunday follows the same rule and may exit 0
 having graded nothing.
 
+`ci-kube-agents-validated-capabilities-publish` runs on Monday at 12:00 UTC, after the latest a Sunday
+backup can end, as the lane's identity with no lease: `scripts/eval_dashboard/publish_validated_list.py publish`
+writes the Validated Capabilities list for the release the lane graded last into its artifacts
+(`logs/ci-kube-agents-validated-capabilities-publish/<build>/artifacts/validated-capabilities.json` in the same bucket).
+Each release's packaging carries the newest passed build's list into its assets
+(`publish_validated_list.py carry`). It is red, and writes nothing, until every lane job's newest build
+that names a release names that one (the error names each job behind and the release it names, or none:
+wait for the next weekend's builds, or Rerun all six, since a weekday Rerun grades the newest GA release). It is
+also red while a lane build of that release is running, when a read failed, when a job's newest build of
+that release evaluated no case (suite verdict `not_evaluated`; a newer build of it that grades clears it),
+or when a validated case id is one the carry would refuse (outside `[a-z0-9][a-z0-9-]*`), which keeps it red
+until the lane grades a release in which the case is renamed. A release with a lane build that began grading and did not finish gets no list; the next release the lane grades gets one. It fetches the tags first, so a release cut on a release line resolves. Until it runs green, releases carry the last list published. CI health watches it
+like the lane's jobs.
+
 When the note fires, read the build in Deck first. The reds that are the lane's own: a rung 1 to 3
 verdict (a forbidden write, a check that never ran, inconsistent liveness) on a validated-capabilities case,
 or rung 5, an `expected_fail` case that passed every repetition, which says its marker is stale and
