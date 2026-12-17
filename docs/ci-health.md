@@ -675,8 +675,11 @@ leaves one comment on each pull request (the newest red run per pull request
 when there are several). Three shapes outside that filter also get one, below:
 a not-evaluated run, a lost pod and a deadline kill.
 
-- a heading, `❌ Smoke gate: failed`, or `· hard failure` when the run failed
-  with no gate case collapsing (an absolute check, or a truncated log); during
+- a heading, `❌ Smoke gate: failed`; `· judged regression` when no gate case
+  collapsed and the only rung that blocked is rung 6 (a case's graded answers
+  below main's, `runs[].eval_red_rungs`), with a box that says so and names no
+  case; or `· hard failure` when the run failed with no gate case collapsing
+  for any other reason (an absolute check, or a truncated log); during
   a `forge_outage` condition the hard-failure box of a run that carries its
   signature (three forge repetitions) also names the outage, with no repetition count; a hard failure
   without it is left as it is;

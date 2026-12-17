@@ -278,6 +278,44 @@ class Shapes(Harness):
         self.assertNotIn(HELD_OUT, body)
         self.assertNotIn("cases passed", body)
 
+    def test_a_judged_regression_gets_its_own_heading_and_box(self):
+        # #10278: no case collapsed, no absolute rung, and the suite's only blocking rung is rung 6. One admitted
+        # case passed some repetitions (a partial), as the judged case did on the run the issue names.
+        judged_case = sorted(ADMITTED)[0]
+        tasks = [task(name, "ppf" if name == judged_case else "ppp") for name in sorted(ADMITTED)] + [task(HELD_OUT, "fff")]
+        mine = dict(run(100, 1300, NOW - timedelta(minutes=5), tasks=tasks, result="FAILURE"), eval_red_rungs=[6])
+        self.tick(data(mine, *green_others()), green_health())
+        body = self.gh.bodies()[0]
+        lines = body.split("\n")
+        self.assertEqual(lines[1], "### ❌ Smoke gate: failed · judged regression")
+        self.assertTrue(lines[3].startswith("> 🔴 **The run failed on a judged regression.**"), lines[3])
+        self.assertIn("no case collapsed and no absolute check tripped", lines[3])
+        self.assertIn("Held-out cases also failed; held-out cases do not block.", lines[3])
+        self.assertIn("[Why this run failed →]", lines[3])
+        self.assertNotIn("hard failure", body)
+        self.assertNotIn("An absolute check tripped", body)
+        # No case and no count on the public comment.
+        self.assertNotIn(judged_case, body)
+        self.assertNotIn(HELD_OUT, body)
+
+    def test_the_judged_arm_needs_rung_6_alone_and_no_collapse(self):
+        tasks = [task(name, "ppp") for name in sorted(ADMITTED)]
+        for build, rungs, heading in (
+            (100, [1, 6], "### ❌ Smoke gate: failed · hard failure"),  # an absolute rung as well: the hard arm
+            (101, [2], "### ❌ Smoke gate: failed · hard failure"),
+            (102, None, "### ❌ Smoke gate: failed · hard failure"),  # a run from before the field: as it was
+        ):
+            with self.subTest(rungs=rungs):
+                mine = run(build, 1300 + build, NOW - timedelta(minutes=5), tasks=tasks, result="FAILURE")
+                if rungs is not None:
+                    mine["eval_red_rungs"] = rungs
+                self.tick(data(mine, *green_others()), green_health())
+                self.assertEqual(self.gh.bodies()[-1].split("\n")[1], heading)
+        # A collapsed admitted case keeps the collapse arm, whatever else blocked.
+        collapsed = dict(run(110, 1410, NOW - timedelta(minutes=5), failing=["agent-kanban-smoke"]), eval_red_rungs=[6])
+        self.tick(data(collapsed, *green_others()), green_health())
+        self.assertEqual(self.gh.bodies()[-1].split("\n")[1], "### ❌ Smoke gate: failed")
+
     def test_a_hard_failure_during_a_forge_outage_names_it(self):
         tasks = [task(name, "ppp") for name in sorted(ADMITTED)] + [task(HELD_OUT, "ggg")]
         mine = run(100, 1300, NOW - timedelta(minutes=5), tasks=tasks, result="FAILURE")
