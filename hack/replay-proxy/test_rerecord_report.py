@@ -24,6 +24,7 @@ DAY = 24 * HOUR
 ROOT = "1" * 64 + "-" + "2" * 16
 RERECORD_JOB = {"name": JOB, "mode": "next", "forge": "github", "commit": "d" * 40}
 NIGHTLY_JOB = dict(RERECORD_JOB, name="ci-kube-agents-eval-nightly")
+CASES = ("probe-a",)
 
 
 class FakeStorage(FakeBuckets):
@@ -51,7 +52,13 @@ class ReportTest(unittest.TestCase):
 
     def collect(self, days=7):
         return R.Report(cache_bucket=CACHE, shadow_bucket=SHADOW, run=self.storage, days=days, logs_root=LOGS_ROOT,
-                        clock=lambda: self.now).collect()
+                        cases=CASES, clock=lambda: self.now).collect()
+
+    def cases_file(self):
+        path = os.path.join(self.storage.root, "cases.txt")
+        with open(path, "w") as handle:
+            handle.write("# listed\n" + "\n".join(CASES) + "\n")
+        return path
 
     def claim(self, build, created, root=ROOT):
         body = {"build": build, "created": created, "reason": "new_root", "root": root, "agent": "platform"}
@@ -63,8 +70,8 @@ class ReportTest(unittest.TestCase):
             doc = {"timestamp": int(finished), "passed": passed, "result": result or ("SUCCESS" if passed else "FAILURE")}
             self.storage.put(LOGS, f"logs/{JOB}/{build}/finished.json", json.dumps(doc), finished)
 
-    def publish(self, build, created, ms=1, job=RERECORD_JOB):
-        body = {"build": build, "objects": {}, "runs": [], "job": job}
+    def publish(self, build, created, ms=1, job=RERECORD_JOB, case="probe-a"):
+        body = {"build": build, "objects": {}, "runs": [{"case": case, "rep": 1, "outcome": "pass"}], "job": job}
         self.storage.put(CACHE, f"replay-cache/builds/{build}/publish-{ms}.json", json.dumps(body), created)
 
     def rerecord(self, claimed, run_seconds=HOUR, published_after=10 * 60, finished=True):
@@ -76,12 +83,17 @@ class ReportTest(unittest.TestCase):
             self.publish(build, claimed + published_after)
         return build
 
-    def presubmit(self, started, served, missed=0, tokens=100, mode="replay", build=None, seq=1, kind="presubmit"):
-        """A presubmit build's segment: `served` served and `missed` missed requests, each its own conversation."""
+    def presubmit(self, started, served, missed=0, tokens=100, mode="replay", build=None, seq=1, kind="presubmit",
+                  unlisted=False):
+        """A presubmit build's segment: `served` served and `missed` missed requests, each its own conversation.
+
+        `unlisted`: every miss is REPLAY_SERVE_CASES sending an unlisted case live.
+        """
         build = build or snowflake(started)
         lines = []
         for i in range(served + missed):
-            lines.append(json.dumps({
+            extra = {"eval_run": "run-1/other-case/1", "miss": {"role": "case_not_served"}} if unlisted else {}
+            lines.append(json.dumps({**extra,
                 "event": "replay_shadow_request", "mode": mode, "ts": started + i, "request_id": f"r{seq}-{i}",
                 "served": i < served, "prompt_tokens": tokens, "fingerprint": f"{i:064x}",
                 "diag_settings_hash": "a" * 64, "diag_message_hashes": [f"{seq:08x}{i:08x}"],
@@ -209,6 +221,48 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(rows[1]["before"]["start"], R.iso(first))
         self.assertEqual(rows[1]["after"]["served_token_percent"], 0.0)
 
+    def test_a_nightly_first_record_between_the_before_bound_and_the_publish_cuts_the_before_side(self):
+        published = NOON - 6 * HOUR
+        nightly = published - 10 * HOUR
+        self.rerecord(published, published_after=0)
+        self.publish("2100", nightly, job=NIGHTLY_JOB)
+        self.publish("2100", nightly + 2 * HOUR, ms=2, job=NIGHTLY_JOB)
+        self.presubmit(nightly - HOUR, served=0, missed=1, seq=1)
+        self.presubmit(nightly + HOUR, served=1, seq=2)
+        (row,) = self.collect()["rerecords"]
+        self.assertEqual(row["before"]["start"], R.iso(nightly))
+        self.assertEqual((row["before"]["runs"], row["before"]["served_token_percent"]), (1, 100.0))
+
+    def test_a_nightly_first_record_after_the_publish_cuts_the_after_side(self):
+        published = NOON - 12 * HOUR
+        self.rerecord(published, published_after=0)
+        self.publish("2100", published + 4 * HOUR, job=NIGHTLY_JOB)
+        (row,) = self.collect()["rerecords"]
+        self.assertEqual(row["after"]["end"], R.iso(published + 4 * HOUR))
+
+    def test_a_nightly_recorded_before_the_days_still_cuts_the_first_before_side(self):
+        published = NOON - 20 * HOUR
+        self.rerecord(published, published_after=0)
+        self.publish("2100", NOON - 30 * HOUR, job=NIGHTLY_JOB)
+        (row,) = self.collect(days=1)["rerecords"]
+        self.assertEqual(row["before"]["start"], R.iso(NOON - 30 * HOUR))
+
+    def test_a_record_of_an_unlisted_case_or_another_mode_does_not_cut(self):
+        published = NOON - 6 * HOUR
+        self.rerecord(published, published_after=0)
+        self.publish("2100", published - 3 * HOUR, job=NIGHTLY_JOB, case="other-case")
+        self.publish("2200", published - 2 * HOUR, job=dict(NIGHTLY_JOB, mode="today"))
+        (row,) = self.collect()["rerecords"]
+        self.assertEqual(row["before"]["start"], R.iso(published - 24 * HOUR))
+
+    def test_a_rerecord_claimed_before_the_days_that_published_inside_them_cuts_the_next_before_side(self):
+        early_publish = NOON - DAY + HOUR
+        self.rerecord(NOON - DAY - HOUR, published_after=2 * HOUR)
+        self.rerecord(NOON - 6 * HOUR, published_after=0)
+        rows = self.collect(days=1)["rerecords"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["before"]["start"], R.iso(early_publish))
+
     def test_windows_are_bounded_by_now(self):
         (_, before_end), (after_start, after_end) = R.windows(NOON - HOUR, None, None, NOON)
         self.assertEqual((before_end, after_start, after_end), (NOON - HOUR, NOON - HOUR, NOON))
@@ -237,6 +291,26 @@ class ReportTest(unittest.TestCase):
         (row,) = self.collect()["rerecords"]
         self.assertEqual((row["after"]["runs"], row["after"]["unread_builds"]), (0, 1))
 
+    def test_builds_past_the_examined_cap_are_unread_and_counted(self):
+        claimed = NOON - 6 * HOUR
+        self.rerecord(claimed, published_after=0)
+        self.presubmit(claimed + HOUR, served=1, seq=1)
+        self.presubmit(claimed + 2 * HOUR, served=1, seq=2)
+        self.presubmit(claimed + 3 * HOUR, served=1, seq=3)
+        old = R.MAX_BUILDS_EXAMINED
+        R.MAX_BUILDS_EXAMINED = 2
+        self.addCleanup(setattr, R, "MAX_BUILDS_EXAMINED", old)
+        (row,) = self.collect()["rerecords"]
+        self.assertEqual((row["after"]["runs"], row["after"]["unread_builds"]), (2, 1))
+
+    def test_a_build_whose_lines_summarize_leaves_out_is_no_run(self):
+        claimed = NOON - 6 * HOUR
+        self.rerecord(claimed, published_after=0)
+        self.presubmit(claimed + HOUR, served=0, missed=3, unlisted=True, seq=1)
+        self.presubmit(claimed + 2 * HOUR, served=2, seq=2)
+        (row,) = self.collect()["rerecords"]
+        self.assertEqual((row["after"]["runs"], row["after"]["requests"]), (1, 2))
+
     # ─── Errors and output ───────────────────────────────────────────────────
 
     def test_a_read_error_names_its_class_and_phase_and_no_tool_text(self):
@@ -244,8 +318,8 @@ class ReportTest(unittest.TestCase):
         self.storage.fail["read_build"] = "AccessDeniedException: 403 user@example.com lacks access"
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            status = R.main(["--cache-bucket", CACHE, "--shadow-bucket", SHADOW, "--logs-root", LOGS_ROOT, "--json"],
-                            run=self.storage, clock=lambda: self.now)
+            status = R.main(["--cache-bucket", CACHE, "--shadow-bucket", SHADOW, "--logs-root", LOGS_ROOT, "--json",
+                             "--cases-file", self.cases_file()], run=self.storage, clock=lambda: self.now)
         self.assertEqual(status, R.EXIT_ERROR)
         failure = json.loads(out.getvalue())
         self.assertEqual(failure["phase"], R.PHASE_BUILDS)
@@ -263,7 +337,7 @@ class ReportTest(unittest.TestCase):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             status = R.main(["--cache-bucket", CACHE, "--shadow-bucket", SHADOW, "--logs-root", LOGS_ROOT, "--json",
-                             "--days", "2"], run=self.storage, clock=lambda: self.now)
+                             "--days", "2", "--cases-file", self.cases_file()], run=self.storage, clock=lambda: self.now)
         self.assertEqual(status, R.EXIT_OK)
         report = json.loads(out.getvalue())
         self.assertEqual(set(report), {"event", "now", "since", "days", "excluded", "window_hours", "per_day",
@@ -281,6 +355,7 @@ class ReportTest(unittest.TestCase):
         self.assertIn(f"{day(NOON)}  1", text)
         self.assertIn("1h30m", text)
         self.assertIn(build, text)
+        self.assertIn(f"published {R.iso(NOON - 6 * HOUR)}", text)
 
     def test_the_default_logs_root_is_the_nightlies(self):
         path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "scripts", "eval_dashboard",

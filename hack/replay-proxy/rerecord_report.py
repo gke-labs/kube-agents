@@ -7,7 +7,9 @@ its leases: run it over a week with the job on and a week with it off.
 A re-record is a claim, gs://<cache>/rerecord-claims/<build>.json, created in
 the last `--days` days: the gate writes one only on a tick that triggers,
 holding the lease, so a tick that stopped at the gate wrote none and is no
-re-record. A claim's run that failed later is still one, with its result.
+re-record. That includes a tick that leased and then stopped at the gate's
+second run (the cap reached, or a racing tick's claim): it held a lease but is
+not counted. A claim's run that failed later is still one, with its result.
 
 For each, by the claim's build id:
 - its Prow build, under <logs root>/ci-kube-agents-replay-rerecord/<build>/:
@@ -19,13 +21,16 @@ For each, by the claim's build id:
   when the build's newest record names the re-record job (RERECORD_JOB_NAME);
 - the served share of presubmits around that first record: the token-weighted
   share analyze_replay.summarize computes, over the replay-mode lines of
-  presubmit builds (Prow build id dated) from BEFORE_HOURS before it, or the
-  previous re-record's first record if later, up to it; and from it up to
-  AFTER_HOURS later, the next re-record's first record, or now, whichever is
-  first. Lines of cases REPLAY_SERVE_CASES does not list are left out, as
+  presubmit runs started (by Prow build id) from BEFORE_HOURS before it up to
+  it, and from it up to AFTER_HOURS later or now. Each side is cut at the
+  nearest other recording's first record: any build a presubmit's fetch keeps
+  (G.Gate.recordings(): the presubmit's mode and forge, graded on a listed
+  case), a nightly as much as a re-record, so neither side spans two
+  recordings. Lines of cases REPLAY_SERVE_CASES does not list are left out, as
   summarize leaves them out. Each side reports its runs, presubmit builds with
-  a replay-mode line, so a reader sees how thin the sample is, and builds left
-  unread (over MAX_BYTES_PER_BUILD, or past MAX_BYTES_PER_REPORT).
+  a request summarize counts, so a reader sees how thin the sample is, and
+  builds left unread (MAX_BUILDS_EXAMINED, MAX_BYTES_PER_BUILD,
+  MAX_BYTES_PER_REPORT).
 
 Exits 0 with the report, 1 on a read that failed or a key or record outside the
 layout, naming its class and phase, never a tool's own text.
@@ -39,7 +44,7 @@ import sys
 import tempfile
 import time
 from dataclasses import dataclass, field
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 import analyze_replay as AR
 import collect_shadow
@@ -58,15 +63,23 @@ STARTED_FILE = "started.json"
 FINISHED_FILE = "finished.json"
 PROW_TIMESTAMP = "timestamp"
 PROW_RESULT = "result"
+PROW_PASSED_KEY = "passed"
+PROW_ABORTED = "ABORTED"
+# The claim body's fields (rerecord_gate.Gate.claim).
+CLAIM_ROOT = "root"
+CLAIM_AGENT = "agent"
 # The served-share windows around a re-record's first publish record.
 BEFORE_HOURS = 24.0
 AFTER_HOURS = 24.0
-# Each presubmit build is read for its earliest FIRST_BYTES_PER_BUILD (its
-# whole first segment at least, G.within), and on only when that holds a
-# replay-mode line of the build: the shadow-mode lanes take no more. A build
+# Each presubmit build is read for its earliest FIRST_BYTES_PER_BUILD, or its
+# whole first segment when that is larger (G.within: the collector closes one
+# at up to spool.SEGMENT_MAX_BYTES, and a segment is copied whole), and on only
+# when that holds a replay-mode line of the build: the shadow-mode lanes take no
+# more. At most MAX_BUILDS_EXAMINED builds are looked at; a build past that,
 # over MAX_BYTES_PER_BUILD, or once the report has read MAX_BYTES_PER_REPORT,
 # is left unread and counted.
 FIRST_BYTES_PER_BUILD = G.FIRST_BYTES_PER_BUILD
+MAX_BUILDS_EXAMINED = G.MAX_BUILDS_EXAMINED
 MAX_BYTES_PER_BUILD = 64 * 1024 * 1024
 MAX_BYTES_PER_REPORT = 4 * 1024 * 1024 * 1024
 # Lists a build's every segment; the size checks above decide what is read.
@@ -82,21 +95,60 @@ TEXT_ENCODING = "utf-8"
 EXIT_OK = 0
 EXIT_ERROR = 1
 EVENT = "rerecord_report"
-EXCLUDED = "ticks that wrote no claim did not record and are not listed"
+EXCLUDED = ("ticks that wrote no claim did not record and are not listed, including one that leased and then "
+            "stopped at the gate's second run")
 NOT_SHOWN = "-"
 
+# A re-record's status.
 PASSED = "passed"
 FAILED = "failed"
 ABORTED = "aborted"
 RUNNING = "running"
 NO_BUILD = "no_build"
-PROW_ABORTED = "ABORTED"
-PROW_PASSED = "passed"
+
+# analyze_replay.summarize's report keys this reads.
+AR_REQUESTS = "requests"
+AR_SERVED_TOKEN_PERCENT = "served_token_percent"
+AR_PER_CONVERSATION = "per_conversation"
+AR_BUILD = "build"
+
+# The output's keys.
+OUT_EVENT = "event"
+OUT_NOW = "now"
+OUT_SINCE = "since"
+OUT_DAYS = "days"
+OUT_EXCLUDED = "excluded"
+OUT_WINDOW_HOURS = "window_hours"
+OUT_BEFORE = "before"
+OUT_AFTER = "after"
+OUT_PER_DAY = "per_day"
+OUT_RERECORDS = "rerecords"
+OUT_DAY = "day"
+OUT_LEASE_SECONDS = "lease_seconds"
+OUT_BUILD = "build"
+OUT_CLAIMED = "claimed"
+OUT_ROOT = "root"
+OUT_AGENT = "agent"
+OUT_STATUS = "status"
+OUT_STARTED = "started"
+OUT_FINISHED = "finished"
+OUT_PUBLISHED = "published"
+OUT_START = "start"
+OUT_END = "end"
+OUT_RUNS = "runs"
+OUT_REQUESTS = "requests"
+OUT_SERVED_TOKEN_PERCENT = "served_token_percent"
+OUT_UNREAD_BUILDS = "unread_builds"
+OUT_ERROR = "error"
+OUT_PHASE = "phase"
 
 PHASE_CLAIMS = "claims"
 PHASE_BUILDS = "prow_builds"
 PHASE_RECORDS = "publish_records"
+PHASE_RECORDINGS = "recordings"
 PHASE_PRESUBMITS = "presubmits"
+READ_BUILD = "read_build"
+READ_BUILD_FAILED = "read_build_failed"
 BUILD_RECORD_UNREADABLE = "build_record_unreadable"
 REFUSED = "refused"
 
@@ -168,20 +220,20 @@ def replay_lines(text: str, build: str) -> List[AR.Line]:
 
 
 def served_share(side: Side, builds: Sequence[BuildLines]) -> Side:
-    """Fill `side` from the builds started in it: runs, requests and the served share summarize computes."""
+    """Fill `side` from the builds started in it: runs and requests summarize counts, and its served share."""
     lines = [line for b in builds for line in b.lines]
-    side.runs = sum(1 for b in builds if b.lines)
     side.unread_builds = sum(1 for b in builds if b.unread)
     if lines:
-        report = AR.summarize(sorted(lines, key=lambda line: line.ts), top=0)
-        side.requests = report["requests"]
-        side.served_token_percent = report["served_token_percent"] if report["requests"] else None
+        report = AR.summarize(sorted(lines, key=lambda line: line.ts), top=len(lines))
+        side.requests = report[AR_REQUESTS]
+        side.runs = len({row[AR_BUILD] for row in report[AR_PER_CONVERSATION]})
+        side.served_token_percent = report[AR_SERVED_TOKEN_PERCENT] if side.requests else None
     return side
 
 
 def windows(published: float, previous: Optional[float], following: Optional[float],
             now: float) -> Tuple[Tuple[float, float], Tuple[float, float]]:
-    """([start, end) before, [start, end) after) a first publish record at `published`."""
+    """([start, end) before, [start, end) after) a first publish record at `published`, cut at its neighbours."""
     before_start = published - BEFORE_HOURS * SECONDS_PER_HOUR
     if previous is not None:
         before_start = max(before_start, previous)
@@ -191,21 +243,33 @@ def windows(published: float, previous: Optional[float], following: Optional[flo
     return (before_start, published), (published, after_end)
 
 
+def neighbours(at: float, cuts: Set[float]) -> Tuple[Optional[float], Optional[float]]:
+    """The latest cut before `at` and the earliest after it."""
+    earlier = [c for c in cuts if c < at]
+    later = [c for c in cuts if c > at]
+    return (max(earlier) if earlier else None), (min(later) if later else None)
+
+
 def day_of(epoch: float) -> str:
     return time.strftime(DAY_FORMAT, time.gmtime(epoch))
 
 
 class Report:
     def __init__(self, *, cache_bucket: str, shadow_bucket: str, run: Run, days: int = DEFAULT_DAYS,
-                 logs_root: str = DEFAULT_LOGS_ROOT, clock: Callable[[], float] = time.time):
+                 logs_root: str = DEFAULT_LOGS_ROOT, cases: Sequence[str] = (),
+                 clock: Callable[[], float] = time.time):
         self.cache_bucket = cache_bucket
         self.days = days
         self.logs_root = logs_root.rstrip("/")
         self.run = run
         self.clock = clock
-        self.gate = G.Gate(cache_bucket=cache_bucket, shadow_bucket=shadow_bucket, cases=[], build="", run=run,
-                           clock=clock)
+        # The recordings' window reaches back past the first claim's before side,
+        # and as far again for a re-record claimed before `--days` that published inside them.
+        recordings_hours = days * SECONDS_PER_DAY / SECONDS_PER_HOUR + 2 * BEFORE_HOURS
+        self.gate = G.Gate(cache_bucket=cache_bucket, shadow_bucket=shadow_bucket, cases=cases, build="", run=run,
+                           clock=clock, max_age_hours=recordings_hours)
         self.bytes_read = 0
+        self.examined = 0
 
     def _phase(self, phase: str, call: Callable[[], object]):
         """`call()`, its failures as ReportError(class, phase)."""
@@ -236,7 +300,7 @@ class Report:
             except ValueError:
                 body = {}
             body = body if isinstance(body, dict) else {}
-            root, agent = body.get("root"), body.get("agent")
+            root, agent = body.get(CLAIM_ROOT), body.get(CLAIM_AGENT)
             out.append(Rerecord(build=build, claimed=created,
                                 root=root[:ROOT_SHOWN_CHARS] if isinstance(root, str) and P.ROOT_RE.match(root) else "",
                                 agent=agent if agent in G.AGENTS else ""))
@@ -247,13 +311,13 @@ class Report:
     def _prow_file(self, build: str, name: str) -> Optional[Dict[str, object]]:
         """A build's Prow file as a map, None when it does not exist."""
         url = f"{self.logs_root}/{RERECORD_JOB_NAME}/{build}/{name}"
-        proc = self.run("read_build", ["gcloud", "storage", "cat", url], GCLOUD_TIMEOUT_SECONDS, env=GCLOUD_ENV)
+        proc = self.run(READ_BUILD, ["gcloud", "storage", "cat", url], GCLOUD_TIMEOUT_SECONDS, env=GCLOUD_ENV)
         if proc is None:
-            raise ReportError("read_build_failed", PHASE_BUILDS)
+            raise ReportError(READ_BUILD_FAILED, PHASE_BUILDS)
         if proc.returncode != 0:
             if FC.LS_MATCHED_NOTHING_RE.search((proc.stderr or b"").decode(TEXT_ENCODING, "replace")):
                 return None
-            raise ReportError(f"read_build_failed_{collect_shadow.error_class(proc.stderr)}", PHASE_BUILDS)
+            raise ReportError(f"{READ_BUILD_FAILED}_{collect_shadow.error_class(proc.stderr)}", PHASE_BUILDS)
         try:
             doc = json.loads(proc.stdout.decode(TEXT_ENCODING, "replace"))
         except ValueError:
@@ -276,7 +340,7 @@ class Report:
         if finished.get(PROW_RESULT) == PROW_ABORTED:
             rerecord.status = ABORTED
         else:
-            rerecord.status = PASSED if finished.get(PROW_PASSED) is True else FAILED
+            rerecord.status = PASSED if finished.get(PROW_PASSED_KEY) is True else FAILED
 
     # ─── The publish records ─────────────────────────────────────────────────
 
@@ -308,6 +372,9 @@ class Report:
 
     def build_lines(self, day: str, build: str) -> BuildLines:
         """A presubmit build's replay-mode lines, read as FIRST_BYTES_PER_BUILD says."""
+        if self.examined >= MAX_BUILDS_EXAMINED:
+            return BuildLines(unread=True)
+        self.examined += 1
         listed = self.gate.segments(day, build, G.Evidence(), budget=LIST_EVERY_SEGMENT)
         first = G.within(listed, FIRST_BYTES_PER_BUILD)
         if not first:
@@ -329,18 +396,17 @@ class Report:
         return BuildLines(lines=replay_lines(text, build))
 
     def shares(self, rerecords: Sequence[Rerecord]) -> None:
-        """Fill each published re-record's before and after sides."""
-        published = sorted(r.published for r in rerecords if r.published is not None)
-        if not published:
+        """Fill each published re-record's before and after sides, cut at every other recording's first record."""
+        if not any(r.published is not None for r in rerecords):
             return
+        recordings = self._phase(PHASE_RECORDINGS, self.gate.recordings)
+        cuts = set(recordings.started.values()) | {r.published for r in rerecords if r.published is not None}
         now = self.clock()
         sides: List[Tuple[Rerecord, Side, Side]] = []
         for r in rerecords:
             if r.published is None:
                 continue
-            at = published.index(r.published)
-            previous = published[at - 1] if at > 0 else None
-            following = published[at + 1] if at + 1 < len(published) else None
+            previous, following = neighbours(r.published, cuts)
             (b0, b1), (a0, a1) = windows(r.published, previous, following, now)
             sides.append((r, Side(b0, b1), Side(a0, a1)))
         since = min(side.start for _, side, _ in sides)
@@ -391,8 +457,8 @@ def iso(epoch: Optional[float]) -> Optional[str]:
 def side_map(side: Optional[Side]) -> Optional[Dict[str, object]]:
     if side is None:
         return None
-    return {"start": iso(side.start), "end": iso(side.end), "runs": side.runs, "requests": side.requests,
-            "served_token_percent": side.served_token_percent, "unread_builds": side.unread_builds}
+    return {OUT_START: iso(side.start), OUT_END: iso(side.end), OUT_RUNS: side.runs, OUT_REQUESTS: side.requests,
+            OUT_SERVED_TOKEN_PERCENT: side.served_token_percent, OUT_UNREAD_BUILDS: side.unread_builds}
 
 
 def summary(rerecords: Sequence[Rerecord], since: float, now: float, days: int) -> Dict[str, object]:
@@ -400,7 +466,8 @@ def summary(rerecords: Sequence[Rerecord], since: float, now: float, days: int) 
     table: Dict[str, Dict[str, object]] = {}
 
     def row_of(stamp: str) -> Dict[str, object]:
-        return table.setdefault(stamp, {"day": stamp, "rerecords": 0, "lease_seconds": 0.0, RUNNING: 0, NO_BUILD: 0})
+        return table.setdefault(stamp, {OUT_DAY: stamp, OUT_RERECORDS: 0, OUT_LEASE_SECONDS: 0.0, RUNNING: 0,
+                                        NO_BUILD: 0})
 
     day = since - since % SECONDS_PER_DAY
     while day <= now:
@@ -409,18 +476,18 @@ def summary(rerecords: Sequence[Rerecord], since: float, now: float, days: int) 
     rows = []
     for r in rerecords:
         entry = row_of(day_of(r.claimed))
-        entry["rerecords"] += 1  # type: ignore[operator]
+        entry[OUT_RERECORDS] += 1  # type: ignore[operator]
         if r.lease_seconds is not None:
-            entry["lease_seconds"] += r.lease_seconds  # type: ignore[operator]
+            entry[OUT_LEASE_SECONDS] += r.lease_seconds  # type: ignore[operator]
         if r.status in (RUNNING, NO_BUILD):
             entry[r.status] += 1  # type: ignore[operator]
-        rows.append({"build": r.build, "claimed": iso(r.claimed), "day": day_of(r.claimed), "root": r.root,
-                     "agent": r.agent, "status": r.status, "started": iso(r.started), "finished": iso(r.finished),
-                     "lease_seconds": r.lease_seconds, "published": iso(r.published),
-                     "before": side_map(r.before), "after": side_map(r.after)})
-    return {"event": EVENT, "now": iso(now), "since": iso(since), "days": days, "excluded": EXCLUDED,
-            "window_hours": {"before": BEFORE_HOURS, "after": AFTER_HOURS},
-            "per_day": list(table.values()), "rerecords": rows}
+        rows.append({OUT_BUILD: r.build, OUT_CLAIMED: iso(r.claimed), OUT_DAY: day_of(r.claimed), OUT_ROOT: r.root,
+                     OUT_AGENT: r.agent, OUT_STATUS: r.status, OUT_STARTED: iso(r.started),
+                     OUT_FINISHED: iso(r.finished), OUT_LEASE_SECONDS: r.lease_seconds,
+                     OUT_PUBLISHED: iso(r.published), OUT_BEFORE: side_map(r.before), OUT_AFTER: side_map(r.after)})
+    return {OUT_EVENT: EVENT, OUT_NOW: iso(now), OUT_SINCE: iso(since), OUT_DAYS: days, OUT_EXCLUDED: EXCLUDED,
+            OUT_WINDOW_HOURS: {OUT_BEFORE: BEFORE_HOURS, OUT_AFTER: AFTER_HOURS},
+            OUT_PER_DAY: list(table.values()), OUT_RERECORDS: rows}
 
 
 def duration(seconds: Optional[float]) -> str:
@@ -433,27 +500,30 @@ def duration(seconds: Optional[float]) -> str:
 def share(side: Optional[Dict[str, object]]) -> str:
     if side is None:
         return NOT_SHOWN
-    percent = side["served_token_percent"]
+    percent = side[OUT_SERVED_TOKEN_PERCENT]
     text = NOT_SHOWN if percent is None else f"{percent}%"
-    unread = f", {side['unread_builds']} unread" if side["unread_builds"] else ""
-    return f"{text} ({side['runs']} runs{unread})"
+    unread = f", {side[OUT_UNREAD_BUILDS]} unread" if side[OUT_UNREAD_BUILDS] else ""
+    return f"{text} ({side[OUT_RUNS]} runs{unread})"
 
 
 def render(report: Dict[str, object]) -> str:
     """The report as text: the per-day table, then a row per re-record."""
-    lines = [f"Re-records since {report['since']} ({report['days']} days); {report['excluded']}.",
+    lines = [f"Re-records since {report[OUT_SINCE]} ({report[OUT_DAYS]} days); {report[OUT_EXCLUDED]}.",
              "day         re-records  lease     running  no build"]
-    for d in report["per_day"]:  # type: ignore[union-attr]
-        lines.append(f"{d['day']}  {d['rerecords']:<10}  {duration(d['lease_seconds']):<8}  {d[RUNNING]:<7}  "
+    for d in report[OUT_PER_DAY]:  # type: ignore[union-attr]
+        lines.append(f"{d[OUT_DAY]}  {d[OUT_RERECORDS]:<10}  {duration(d[OUT_LEASE_SECONDS]):<8}  {d[RUNNING]:<7}  "
                      f"{d[NO_BUILD]}")
-    rows = report["rerecords"]
+    rows = report[OUT_RERECORDS]
     if rows:
-        hours = report["window_hours"]
-        lines.append(f"Served share of replaying presubmits, {hours['before']:g} h before each re-record's first "  # type: ignore[index]
-                     f"publish and up to {hours['after']:g} h after:")  # type: ignore[index]
+        hours = report[OUT_WINDOW_HOURS]
+        lines.append(f"Served share of replaying presubmits started up to {hours[OUT_BEFORE]:g} h before each "  # type: ignore[index]
+                     f"re-record's first publish and up to {hours[OUT_AFTER]:g} h after, "  # type: ignore[index]
+                     "cut at other recordings:")
         for r in rows:  # type: ignore[union-attr]
-            lines.append(f"  {r['build']}  claimed {r['claimed']}  {r['status']}  lease {duration(r['lease_seconds'])}"
-                         f"  root {r['root'] or NOT_SHOWN}  before {share(r['before'])}  after {share(r['after'])}")
+            lines.append(f"  {r[OUT_BUILD]}  claimed {r[OUT_CLAIMED]}  {r[OUT_STATUS]}  "
+                         f"lease {duration(r[OUT_LEASE_SECONDS])}  published {r[OUT_PUBLISHED] or NOT_SHOWN}  "
+                         f"root {r[OUT_ROOT] or NOT_SHOWN}  before {share(r[OUT_BEFORE])}  "
+                         f"after {share(r[OUT_AFTER])}")
     return "\n".join(lines)
 
 
@@ -462,6 +532,7 @@ def main(argv: Optional[Sequence[str]] = None, run: Run = G.default_run,
     parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     parser.add_argument("--cache-bucket", default=G.DEFAULT_CACHE_BUCKET)
     parser.add_argument("--shadow-bucket", default=G.DEFAULT_SHADOW_BUCKET)
+    parser.add_argument("--cases-file", default=G.DEFAULT_CASES_FILE, help="the cases presubmits replay")
     parser.add_argument("--logs-root", default=DEFAULT_LOGS_ROOT, help="where Prow uploads the job's builds")
     parser.add_argument("--days", type=int, default=DEFAULT_DAYS, help="claims created in this many days back")
     parser.add_argument("--json", action="store_true", help="print the report as JSON")
@@ -473,13 +544,20 @@ def main(argv: Optional[Sequence[str]] = None, run: Run = G.default_run,
         parser.error(f"--logs-root is not a {LOGS_ROOT_PREFIX} URL")
     if args.days < 1:
         parser.error("--days must be at least 1")
+    try:
+        with open(args.cases_file, encoding=TEXT_ENCODING) as handle:
+            cases = G.parse_case_list(handle.read())
+    except OSError:
+        parser.error(f"--cases-file {args.cases_file} cannot be read")
+    if cases is None:
+        parser.error(f"--cases-file {args.cases_file} names an entry that is not a case id")
     report = Report(cache_bucket=args.cache_bucket, shadow_bucket=args.shadow_bucket, run=run, days=args.days,
-                    logs_root=args.logs_root, clock=clock)
+                    logs_root=args.logs_root, cases=cases or [], clock=clock)
     try:
         out = report.collect()
     except ReportError as exc:
         error, phase = exc.args
-        failure = {"event": EVENT, "error": error, "phase": phase}
+        failure = {OUT_EVENT: EVENT, OUT_ERROR: error, OUT_PHASE: phase}
         print(json.dumps(failure, sort_keys=True) if args.json else f"error: {error} (reading {phase})",
               file=sys.stdout if args.json else sys.stderr)
         return EXIT_ERROR
