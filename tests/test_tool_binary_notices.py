@@ -403,6 +403,42 @@ class ToolBinaryNoticesTest(unittest.TestCase):
         self._add_unidentified()
         self._assert_stops(f"no license was saved for {UNIDENTIFIED}@{UNIDENTIFIED_VERSION}")
 
+    def test_a_license_of_a_nested_module_does_not_count_for_its_parent(self) -> None:
+        """example.org/plain/child has a license and example.org/plain none: the child's file sits below the
+        parent's directory, and is the child's."""
+        child = f"{PLAIN}/child"
+        self.modules[child] = PLAIN_VERSION
+        self._add_source(child)
+        (self.fixture / "saved" / child).mkdir(parents=True)
+        shutil.copy(self.sources / child / "LICENSE", self.fixture / "saved" / child / "LICENSE")
+        (self.fixture / "saved" / PLAIN / "LICENSE").unlink()
+        self._write_answers()
+        with (self.fixture / "report").open("a") as report:
+            report.write(f"{child}\t{self.sources / child / 'LICENSE'}\n")
+        (self.fixture / "buildinfo").write_text(_build_info(modules=((child, PLAIN_VERSION),)))
+        self._assert_stops(f"no license was saved for {PLAIN}@{PLAIN_VERSION}")
+
+    def test_a_nested_module_and_its_parent_each_with_a_license_pass(self) -> None:
+        child = f"{PLAIN}/child"
+        self.modules[child] = PLAIN_VERSION
+        self._add_source(child)
+        (self.fixture / "saved" / child).mkdir(parents=True)
+        shutil.copy(self.sources / child / "LICENSE", self.fixture / "saved" / child / "LICENSE")
+        self._write_answers()
+        with (self.fixture / "report").open("a") as report:
+            report.write(f"{child}\t{self.sources / child / 'LICENSE'}\n")
+        (self.fixture / "buildinfo").write_text(_build_info(modules=((child, PLAIN_VERSION),)))
+        proc = self._run()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("LICENSE", self._files(child))
+
+    def test_a_reported_library_with_no_saved_directory_stops_the_save(self) -> None:
+        """go-licenses reports a library and saved nothing for it: notices.sh stops rather than ship a tree without it."""
+        ghost = "example.org/ghost"
+        with (self.fixture / "report").open("a") as report:
+            report.write(f"{ghost}\t{self.sources / ghost / 'LICENSE'}\n")
+        self._assert_stops(f"go-licenses reports the library {ghost} and saved no directory for it")
+
     def test_a_module_on_the_list_of_exceptions_gets_its_license_files(self) -> None:
         self._add_unidentified()
         self._except()

@@ -203,9 +203,17 @@ NOTICES_FOR="$NOTICES_FOR_TOOL" "$here/notices.sh" save "$module_dir" "$out" "$p
 while IFS="$tab" read -r path version _; do
   # A file at or below the directory: go-licenses names the directory of a
   # license for the packages that share it, which can be below the module
-  # path. A directory with no file has no license.
+  # path. A directory with no file has no license. A file below the directory
+  # of another module of the binary (example.org/parent/child for
+  # example.org/parent) is that module's license, not this one's.
   saved=""
-  if [ -d "$out/$THIRD_PARTY_DIR/$path" ]; then saved=$(find "$out/$THIRD_PARTY_DIR/$path" -type f); fi
+  if [ -d "$out/$THIRD_PARTY_DIR/$path" ]; then
+    set --
+    for nested in $(awk -F '\t' -v parent="$path/" 'index($1, parent) == 1 { print $1 }' "$tmp/$MODULES_FILE"); do
+      set -- "$@" -path "$out/$THIRD_PARTY_DIR/$nested" -prune -o
+    done
+    saved=$(find "$out/$THIRD_PARTY_DIR/$path" "$@" -type f -print)
+  fi
   [ -n "$saved" ] || fail "no license was saved for $path@$version"
 done < "$tmp/$MODULES_FILE"
 
