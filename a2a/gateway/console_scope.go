@@ -90,6 +90,18 @@ func buildConsoleScope(decl *scopeDeclaration, doc *resolvedScope, listing map[s
 		excludedCluster[lib.ScopeCluster{Project: c.ProjectID, Location: c.Location, Cluster: c.ClusterName}] = true
 	}
 
+	// The document counts, rows and listings alike, only while it was
+	// resolved from this declaration, as admission reads it: one in error, of
+	// another version, or stale would show old clusters as current.
+	trusted := doc != nil && doc.V == resolvedScopeVersion && doc.State == resolvedScopeStateOK && doc.MemberHash == memberHash(decl)
+	if !trusted {
+		listing = nil
+	} else if n, ok := clustersOmittedCount(doc); ok && n > 0 {
+		// The publisher left some projects' listings out for size: the list
+		// is short, so say so.
+		out.ClustersTruncated = true
+	}
+
 	seen := map[string]bool{}
 	add := func(id string, via []string, outcome string) {
 		if id == "" || seen[id] || excluded(id) {
@@ -124,7 +136,7 @@ func buildConsoleScope(decl *scopeDeclaration, doc *resolvedScope, listing map[s
 	for _, id := range decl.Projects {
 		add(id, []string{consoleScopeViaExplicit}, "")
 	}
-	if doc != nil && doc.V == resolvedScopeVersion && doc.State == resolvedScopeStateOK && doc.MemberHash == memberHash(decl) {
+	if trusted {
 		out.ResolvedAt = doc.ResolvedAt
 		for _, row := range doc.Projects {
 			add(row.ID, slices.Clone(row.Via), row.Outcome)
@@ -134,9 +146,10 @@ func buildConsoleScope(decl *scopeDeclaration, doc *resolvedScope, listing map[s
 }
 
 // boundConsoleScope trims sc until it encodes within lib.ConsoleScopeMaxBytes,
-// so the answer fits one bus message: clusters first, from the end, then
-// projects, keeping the share that fits, with the matching Truncated flag
-// set. A
+// so the answer fits one bus message: from the end of each list in turn,
+// clusters, then the display-only lists (retiring, counted in
+// RetiringOmitted; unmanaged; containers), then projects, keeping the share
+// that fits, with the matching Truncated flag set. A
 // declaration may admit thousands of projects (maxProjects), each with its
 // own via list, and an answer the bus refuses would reach the console as
 // silence.
@@ -156,6 +169,16 @@ func boundConsoleScope(sc *lib.ConsoleScope) {
 		case len(sc.Clusters) > 0:
 			sc.Clusters = sc.Clusters[:max(keep(len(sc.Clusters)), 0)]
 			sc.ClustersTruncated = true
+		case len(sc.Retiring) > 0:
+			k := max(keep(len(sc.Retiring)), 0)
+			sc.RetiringOmitted += len(sc.Retiring) - k
+			sc.Retiring = sc.Retiring[:k]
+		case len(sc.Unmanaged) > 0:
+			sc.Unmanaged = sc.Unmanaged[:max(keep(len(sc.Unmanaged)), 0)]
+			sc.ProjectsTruncated = true
+		case len(sc.Containers) > 0:
+			sc.Containers = sc.Containers[:max(keep(len(sc.Containers)), 0)]
+			sc.ProjectsTruncated = true
 		case len(sc.Projects) > 0:
 			sc.Projects = sc.Projects[:max(keep(len(sc.Projects)), 0)]
 			sc.ProjectsTruncated = true

@@ -241,8 +241,10 @@ type ConsoleScope struct {
 	Projects []ConsoleScopeProject `json:"projects"`
 	Clusters []ScopeCluster        `json:"clusters"`
 	// ClustersTruncated: Clusters stopped short of every listed cluster,
-	// at ConsoleScopeClustersMax or the byte bound. ProjectsTruncated:
-	// Projects stopped short at the byte bound.
+	// at ConsoleScopeClustersMax or the byte bound, or the publisher left
+	// some projects' listings out for size. ProjectsTruncated: Projects,
+	// Containers or Unmanaged stopped short at the byte bound (retiring
+	// projects dropped for it are counted in RetiringOmitted).
 	ClustersTruncated bool `json:"clustersTruncated,omitempty"`
 	ProjectsTruncated bool `json:"projectsTruncated,omitempty"`
 

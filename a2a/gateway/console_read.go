@@ -62,6 +62,10 @@ func (g *Gateway) startConsoleReads(ctx context.Context) {
 					g.log.Info("console read ask dropped: unknown op, or a reply subject outside a2a.console.reply.>", "subject", m.Subject)
 					return
 				}
+				// A ping is answered right here on the subscription's
+				// callback (dispatchConsoleRead): it reads nothing and takes
+				// no slot, so even an unauthenticated /api/status loop costs
+				// only serial bus pings.
 				dispatchConsoleRead(op, &inFlight,
 					func(ans lib.ConsoleReadAnswer) { g.respondConsoleRead(m, ans) },
 					func() lib.ConsoleReadAnswer {

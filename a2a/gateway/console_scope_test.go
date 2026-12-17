@@ -98,9 +98,14 @@ func TestTheConsoleScopeIgnoresADocumentItCannotTrust(t *testing.T) {
 		"stale member hash": {V: resolvedScopeVersion, State: resolvedScopeStateOK, ResolvedAt: "x", MemberHash: "sha256:other", Projects: []resolvedRow{{ID: "r1", Outcome: "ok"}}},
 		"none":              nil,
 	} {
-		sc := buildConsoleScope(decl, doc, nil, "")
+		// Its listings are distrusted too: e1's clusters aren't shown.
+		listing := map[string]resolvedClusters{"e1": {At: "2026-12-17T10:00:00Z", Clusters: [][]string{{"l", "old"}}}}
+		sc := buildConsoleScope(decl, doc, listing, "")
 		if _, ok := csProject(sc, "r1"); ok || sc.ResolvedAt != "" || len(sc.Projects) != 1 || sc.MaxProjects != defaultScopeMaxProjects || sc.Resolver != "asset-inventory" {
 			t.Fatalf("%s: %+v, want the explicit project alone and no stamp", name, sc)
+		}
+		if len(sc.Clusters) != 0 || sc.Projects[0].Clusters != nil {
+			t.Fatalf("%s: clusters %v, count %v, want none from a distrusted document", name, sc.Clusters, sc.Projects[0].Clusters)
 		}
 	}
 	// Selectors alone resolve like explicit projects, as the reconcile names it.
@@ -116,7 +121,9 @@ func TestTheConsoleScopeBoundsItsClusterList(t *testing.T) {
 	for i := range pairs {
 		pairs[i] = []string{"l", fmt.Sprintf("c%d", i)}
 	}
-	sc := buildConsoleScope(csDecl(t, `{"present":true,"projects":["e1"]}`), nil, map[string]resolvedClusters{"e1": {Clusters: pairs}}, "")
+	decl := csDecl(t, `{"present":true,"projects":["e1"]}`)
+	doc := &resolvedScope{V: resolvedScopeVersion, State: resolvedScopeStateOK, MemberHash: memberHash(decl)}
+	sc := buildConsoleScope(decl, doc, map[string]resolvedClusters{"e1": {Clusters: pairs}}, "")
 	if len(sc.Clusters) != lib.ConsoleScopeClustersMax || !sc.ClustersTruncated || *sc.Projects[0].Clusters != len(pairs) {
 		t.Fatalf("%d clusters, truncated %v, count %d", len(sc.Clusters), sc.ClustersTruncated, *sc.Projects[0].Clusters)
 	}
@@ -168,5 +175,44 @@ func TestTheConsoleScopeStaysUnderTheBusBound(t *testing.T) {
 	boundConsoleScope(&small)
 	if small.ProjectsTruncated || small.ClustersTruncated || len(small.Projects) != 1 || len(small.Clusters) != 1 {
 		t.Fatalf("a small scope was trimmed: %+v", small)
+	}
+}
+
+// A document the publisher wrote without some listings, for size, makes the
+// cluster list read as short.
+func TestTheConsoleScopeSaysWhenThePublisherLeftListingsOut(t *testing.T) {
+	decl := csDecl(t, `{"present":true,"projects":["e1"]}`)
+	doc := &resolvedScope{V: resolvedScopeVersion, State: resolvedScopeStateOK, MemberHash: memberHash(decl), ClustersOmitted: json.RawMessage(`3`)}
+	if sc := buildConsoleScope(decl, doc, nil, ""); !sc.ClustersTruncated {
+		t.Fatalf("clustersOmitted 3: %+v, want ClustersTruncated", sc)
+	}
+	doc.ClustersOmitted = nil
+	if sc := buildConsoleScope(decl, doc, nil, ""); sc.ClustersTruncated {
+		t.Fatalf("no omission: %+v", sc)
+	}
+}
+
+// The display-only lists (#10228) are trimmed too, so an answer stays under
+// the bound whatever the publisher adds; dropped retiring projects are
+// counted.
+func TestTheConsoleScopeBoundTrimsTheDisplayLists(t *testing.T) {
+	long := strings.Repeat("y", 60)
+	sc := lib.ConsoleScope{Present: true, Projects: []lib.ConsoleScopeProject{{ID: "p"}}}
+	for i := 0; i < 6000; i++ {
+		sc.Retiring = append(sc.Retiring, lib.ConsoleScopeRetiring{ID: fmt.Sprintf("r-%s-%d", long, i), Via: []string{"folders/" + long}, AbsentSince: "2026-12-17T10:00:00Z"})
+		sc.Unmanaged = append(sc.Unmanaged, lib.ConsoleScopeUnmanaged{Project: long, Cluster: lib.ScopeCluster{Project: long, Location: "l", Cluster: fmt.Sprintf("c%d", i)}, Reason: "not-in-scope"})
+		sc.Containers = append(sc.Containers, lib.ConsoleScopeContainer{ID: fmt.Sprintf("folders/%s%d", long, i), Outcome: "ok", Projects: 1})
+	}
+	before := len(sc.Retiring)
+	boundConsoleScope(&sc)
+	b, _ := json.Marshal(sc)
+	if len(b) > lib.ConsoleScopeMaxBytes {
+		t.Fatalf("encoded scope is %d bytes, over the bound", len(b))
+	}
+	if sc.RetiringOmitted != before-len(sc.Retiring) || sc.RetiringOmitted == 0 {
+		t.Fatalf("retiring omitted %d, kept %d of %d", sc.RetiringOmitted, len(sc.Retiring), before)
+	}
+	if len(sc.Projects) != 1 {
+		t.Fatalf("projects trimmed before the display lists: %d left", len(sc.Projects))
 	}
 }
