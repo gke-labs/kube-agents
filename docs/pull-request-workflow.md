@@ -434,9 +434,10 @@ upstream builds a tag again when packages of its base get fixes, and the bump ta
 the tag has at the read. When a patch can move, the patch file holds the whole bump: the
 `toolchain` line of each `go.mod`, and the tag with its digest in `images.json`, in each
 `GOLANG_VERSION` default and in the generated page of the images. The report reads the digest of
-the tag `golang:<patch>-alpine` from the tag page of Docker Hub, and the bump is in the patch only
-when the mirror the presubmit build pulls `golang` from serves the manifest of that digest; else
-the row shows as not checked. No issue is filed for the row `go`, and the patch moves no floor.
+the tag `golang:<patch>`, with the suffix of the pin, from the tag page of Docker Hub, and the bump
+is in the patch only when the mirror the presubmit build pulls `golang` from serves the manifest of
+that digest; else the row shows as not checked. No issue is filed for the row `go`, and the patch
+moves no floor.
 For a bump by hand, check first that the mirror serves the digest of the pin
 (`crane manifest mirror.gcr.io/library/golang@sha256:<digest>`). The build pulls by digest, so the
 tag of the mirror can be older and the build still passes. Raise the floor, and `_GO_FLOOR` in
