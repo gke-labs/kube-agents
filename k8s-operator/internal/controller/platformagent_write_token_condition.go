@@ -78,14 +78,16 @@ const (
 	writeTokenEntryCauseFormat = "%s (%s)"
 	writeTokenMoreFormat       = " and %d more"
 	// The two messages. Each counts entries of the list and not repositories:
-	// one repository in two spellings is two entries.
-	writeTokenMinterNotInstalledFormat = "ConfigMap %s is absent or has no %s, so the GitHub token minter is not installed in this namespace, and %d GitHub %s of %s in ConfigMap %s that the agent writes to cannot get a write token; " +
+	// one repository in two spellings is two entries. Their names do not start
+	// with writeToken as the other names of this file do: gosec (G101) reads
+	// that word in the name of a constant with a long text as a credential.
+	minterNotInstalledEntriesFormat = "ConfigMap %s is absent or has no %s, so the GitHub token minter is not installed in this namespace, and %d GitHub %s of %s in ConfigMap %s that the agent writes to cannot get a write token; " +
 		"install the minter, see %s. %s"
-	writeTokenWithoutPolicyFormat = "%d GitHub %s of %s in ConfigMap %s that the agent writes to %s no token minter policy, so no write token: %s; see %s"
-	writeTokenEntryWord           = "entry"
-	writeTokenEntriesWord         = "entries"
-	writeTokenGetsWord            = "gets"
-	writeTokenGetWord             = "get"
+	entryWithoutMinterPolicyFormat = "%d GitHub %s of %s in ConfigMap %s that the agent writes to %s no token minter policy, so no write token: %s; see %s"
+	writeTokenEntryWord            = "entry"
+	writeTokenEntriesWord          = "entries"
+	writeTokenGetsWord             = "gets"
+	writeTokenGetWord              = "get"
 )
 
 // writeTokenUnavailableReasons are the reasons the condition carries, for its
@@ -253,7 +255,7 @@ func (r *PlatformAgentReconciler) writeTokenUnavailableStatus(ctx context.Contex
 // the ConfigMap and no pod, so a minter that runs with a ConfigMap of another
 // name reads as not installed.
 func writeTokenMinterNotInstalledMessage(listsName string, entries int) string {
-	return fmt.Sprintf(writeTokenMinterNotInstalledFormat,
+	return fmt.Sprintf(minterNotInstalledEntriesFormat,
 		minterConfigMapName, minterBaseTemplateKey, entries, plural(entries, writeTokenEntryWord, writeTokenEntriesWord), gitopsStateManagedReposKey, listsName, writeTokenMinterPage, writeTokenNextPass)
 }
 
@@ -268,7 +270,7 @@ func writeTokenWithoutPolicyMessage(listsName string, entries []writeTokenEntry)
 	if extra := len(entries) - minterHeldEntriesShown; extra > 0 {
 		named += fmt.Sprintf(writeTokenMoreFormat, extra)
 	}
-	return fmt.Sprintf(writeTokenWithoutPolicyFormat,
+	return fmt.Sprintf(entryWithoutMinterPolicyFormat,
 		len(entries), plural(len(entries), writeTokenEntryWord, writeTokenEntriesWord), gitopsStateManagedReposKey, listsName, plural(len(entries), writeTokenGetsWord, writeTokenGetWord), named, writeTokenMinterPage)
 }
 
