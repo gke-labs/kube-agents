@@ -176,7 +176,7 @@
   path relative to the config directory, which is why its two files are
   mounted beside config.yaml below.
 */}}
-{{- $callbackList := ternary (list "otel" "prometheus") (list "prometheus") .Values.litellm.otel }}
+{{- $callbackList := ternary (list "otel" "prometheus") (list "prometheus") (.Values.litellm.otel | default false) }}
 {{- /*
   The thinking-replay hook runs on every install: it acts only on a request
   bound for a Gemini model, and leaves every other model's request as sent.
@@ -198,6 +198,18 @@
 {{- fail "the chart's files/litellm_cache_control_strip_callback.py is missing" }}
 {{- end }}
 {{- $callbackList = append $callbackList "litellm_cache_control_strip_callback.proxy_handler_instance" }}
+{{- /*
+  The call log runs on every install too: a started line per attempt and a
+  finished line per call, with LiteLLM's call ID (a UUID), timings, status and
+  finish reason; never a body, a header or a model name. A model call the
+  worker logged (its gatewayCallId) can be traced here.
+  Its header and tests/test_litellm_call_log.py say what a line may hold.
+*/}}
+{{- $callLogSource := .Files.Get "files/litellm_call_log_callback.py" }}
+{{- if empty $callLogSource }}
+{{- fail "the chart's files/litellm_call_log_callback.py is missing" }}
+{{- end }}
+{{- $callbackList = append $callbackList "litellm_call_log_callback.proxy_handler_instance" }}
 {{- /*
   The caller-auth hook, which general_settings.custom_auth names (the config
   helper in _helpers.tpl). Not a callback: LiteLLM awaits it on every
@@ -330,9 +342,13 @@
   edit to config.yaml does. With redaction or trace logging off their extras
   are empty strings, as are the OAuth2 and session-affinity hooks' sources
   while those hooks are not shipped. The slot count reaches the pod as an env
-  var, which rolls it by itself.
+  var, which rolls it by itself. Each file is one line, its ConfigMap key and
+  its sha256, so no byte can pass from one file to the next without moving
+  the checksum; the replay proxy rebuilds this from the mounted files and
+  trusts them only when it matches (hack/replay-proxy/litellm_key.py,
+  chart_checksum).
 */}}
-{{- $checksumInput := printf "%s%s%s%s%s%s%s%s%s%s%s" $config $thinkingReplaySource $cacheControlStripSource $callerAuthSource $redactionConfig $traceRedactionConfig $redactorSource $redactionCallbackSource $oauthHookSource $traceLogSource $sessionAffinitySource }}
+{{- $checksumInput := printf "config.yaml %s\nlitellm_thinking_replay_callback.py %s\nlitellm_cache_control_strip_callback.py %s\nlitellm_call_log_callback.py %s\nlitellm_caller_auth.py %s\nredaction.yaml %s\ntrace-redaction.yaml %s\nredactor.py %s\nlitellm_redaction_callback.py %s\nlitellm_oauth2_callback.py %s\nllm_trace_logger.py %s\nlitellm_session_affinity_callback.py %s\n" (sha256sum $config) (sha256sum $thinkingReplaySource) (sha256sum $cacheControlStripSource) (sha256sum $callLogSource) (sha256sum $callerAuthSource) (sha256sum $redactionConfig) (sha256sum $traceRedactionConfig) (sha256sum $redactorSource) (sha256sum $redactionCallbackSource) (sha256sum $oauthHookSource) (sha256sum $traceLogSource) (sha256sum $sessionAffinitySource) }}
 {{- /*
   The shadow-mode replay proxy (litellm.replayShadow; values.yaml says what it
   is). On, it and the LiteLLM pods are told apart by one label key with two
@@ -358,6 +374,8 @@ data:
     {{- $thinkingReplaySource | nindent 4 }}
   litellm_cache_control_strip_callback.py: |
     {{- $cacheControlStripSource | nindent 4 }}
+  litellm_call_log_callback.py: |
+    {{- $callLogSource | nindent 4 }}
   litellm_caller_auth.py: |
     {{- $callerAuthSource | nindent 4 }}
   {{- if $redactionEnabled }}
@@ -764,6 +782,9 @@ spec:
               mountPath: /app/litellm_cache_control_strip_callback.py
               subPath: litellm_cache_control_strip_callback.py
             - name: config-volume
+              mountPath: /app/litellm_call_log_callback.py
+              subPath: litellm_call_log_callback.py
+            - name: config-volume
               mountPath: /app/litellm_caller_auth.py
               subPath: litellm_caller_auth.py
             - name: caller-keys
@@ -914,6 +935,8 @@ spec:
   ephemeral storage from the volume.
 */}}
 {{- $replayShadowDataSize := "2Gi" }}
+{{- /* Where the proxy reads the litellm-config ConfigMap (REPLAY_LITELLM_CONFIG_DIR). */}}
+{{- $replayShadowLitellmConfigDir := "/etc/replay-proxy/litellm-config" }}
 {{- $replayShadowDataMaxBytes := 1610612736 }}
 {{- /*
   The mode (values.yaml, replayShadow.mode). Record and replay keep saved
@@ -935,6 +958,11 @@ spec:
   it again.
 */}}
 {{- $replayShadowMode := $replayShadow.mode | default "shadow" }}
+{{- /* The replay key's kill switch (values.yaml, replayShadow.litellmKey). */}}
+{{- $replayShadowLitellmKey := $replayShadow.litellmKey | default "answer" }}
+{{- if not (has $replayShadowLitellmKey (list "answer" "full")) }}
+{{- fail (printf "litellm.replayShadow.litellmKey %q is not one of answer, full" $replayShadowLitellmKey) }}
+{{- end }}
 {{- $replayShadowAllowServe := default false $replayShadow.allowServe }}
 {{- if or (and (eq $replayShadowMode "replay") (not $replayShadowAllowServe)) (and $replayShadowAllowServe (ne $replayShadowMode "replay")) }}
 {{- fail "litellm.replayShadow: mode replay and allowServe true go together; set both or neither" }}
@@ -1058,13 +1086,20 @@ spec:
               value: {{ $replayShadowSegmentSeconds | quote }}
             - name: REPLAY_DATA_MAX_BYTES
               value: {{ $replayShadowDataMaxBytes | quote }}
-            # What the LiteLLM pods are running, part of every fingerprint:
-            # the same checksum their checksum/config annotation carries, and
-            # their image. A change to either rolls the proxy with them.
+            # What the LiteLLM pods are running: the same checksum their
+            # checksum/config annotation carries, and their image. Every log
+            # line carries both, and a change to either rolls the proxy with
+            # them. The key holds only what of them can change an answer: the
+            # proxy reads that from the ConfigMap mounted below, and keeps the
+            # image's tag without its digest (hack/replay-proxy/litellm_key.py).
             - name: REPLAY_LITELLM_CONFIG_CHECKSUM
               value: {{ $checksumInput | sha256sum | quote }}
             - name: REPLAY_LITELLM_IMAGE
               value: "{{ include "kube-agents.thirdPartyImage" (dict "repository" .Values.litellm.image.repository "tag" .Values.litellm.image.tag "root" .) }}"
+            - name: REPLAY_LITELLM_CONFIG_DIR
+              value: {{ $replayShadowLitellmConfigDir | quote }}
+            - name: REPLAY_LITELLM_KEY
+              value: {{ $replayShadowLitellmKey | quote }}
             - name: REPLAY_JOB_KIND
               value: {{ $replayShadowJob.kind | default "" | quote }}
             - name: REPLAY_JOB_PROJECT
@@ -1118,10 +1153,17 @@ spec:
           volumeMounts:
             - name: data
               mountPath: /data
+            # Read once at start, for the key; never logged.
+            - name: litellm-config
+              mountPath: {{ $replayShadowLitellmConfigDir }}
+              readOnly: true
       volumes:
         - name: data
           emptyDir:
             sizeLimit: {{ $replayShadowDataSize }}
+        - name: litellm-config
+          configMap:
+            name: litellm-config
 ---
 # The proxy's one destination beside DNS. The operator's litellm-policy
 # selects the proxy too (app: litellm) and adds its own egress, so this cannot

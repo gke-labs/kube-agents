@@ -35,6 +35,8 @@ _PRESUBMIT = _EVAL / "presubmit-cases.txt"
 _NIGHTLY = _EVAL / "nightly-cases.txt"
 _ENTRY_RE = re.compile(r"^\./tasks/([^/]+)/task\.yaml$")
 _SHELL_TIMEOUT_SECONDS = 30
+#: One roster entry far past a pipe buffer (64 KiB on Linux).
+_OVERSIZED_NAME = "y" * 400_000
 
 
 def _run_matrix(lane, presubmit, nightly):
@@ -77,6 +79,22 @@ class FleetAuditLaneMatrixTest(unittest.TestCase):
 
     def test_a_case_listed_twice_is_refused(self):
         proc = _run_matrix(self.lane("./tasks/c/task.yaml\n./tasks/c/task.yaml\n"), self.presubmit, self.nightly)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("listed twice", proc.stderr)
+
+    def test_a_shared_case_is_refused_however_long_the_other_roster_is(self):
+        # The shared entry on the roster's first line, with far more than a
+        # pipe buffer after it. A pipe into `grep -q` under pipefail reads
+        # that match as absent every time: grep exits on the first line and
+        # the producer dies of SIGPIPE on the rest.
+        self.presubmit.write_text(f"./tasks/a/task.yaml\n./tasks/{_OVERSIZED_NAME}/task.yaml\n")
+        proc = _run_matrix(self.lane("./tasks/a/task.yaml\n"), self.presubmit, self.nightly)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("runs here only", proc.stderr)
+
+    def test_a_case_listed_twice_is_refused_however_long_the_lane_is(self):
+        lane = f"./tasks/c/task.yaml\n./tasks/{_OVERSIZED_NAME}/task.yaml\n./tasks/c/task.yaml\n"
+        proc = _run_matrix(self.lane(lane), self.presubmit, self.nightly)
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("listed twice", proc.stderr)
 

@@ -11,8 +11,8 @@ description: >-
 parameters:
   - name: dry_run
     description: >-
-      "true" for a canary run: the script reports what it would say and
-      writes no state.
+      "true" for a canary run: the script posts nothing and writes nothing
+      but its own report-store stream.
     required: false
   - name: namespace
     description: The install's namespace, for a script that reads its own objects.
@@ -39,4 +39,17 @@ parameters:
     required: false
   - name: min_excess_over_floor
     description: The smallest excess over the floor reported (leeway-watch).
+    required: false
+  - name: installed_at
+    description: >-
+      The PlatformAgent's creation time, RFC 3339, which the operator sets: a
+      one-time request is due this long after it (feedback-prompt).
+    required: false
+  - name: enabled
+    description: >-
+      "false" turns the script off: it does nothing and writes nothing
+      (feedback-prompt).
+    required: false
+  - name: delay
+    description: How long after installed_at the request is due, as <n>d, <n>h or <n>m (feedback-prompt).
     required: false

@@ -200,6 +200,14 @@ REASON_SANDBOX_UNREACHABLE = "SANDBOX_UNREACHABLE"
 #: `SANDBOX_UNREACHABLE` is deliberately not here. It is the transport, not the
 #: forge, and the timeout it usually means has already spent the budget once.
 TRANSIENT_CODES = frozenset({"FORGE_UNAVAILABLE", "FORGE_CALL_FAILED"})
+# The verbs `call_install` sends: those the broker answers for the whole
+# install from what it keeps, with no repository named. The sandbox copy of
+# this file answers them under its own subcommand (`INSTALL_CALL_COMMAND`).
+INSTALL_VERBS = frozenset({"proposal-listing"})
+INSTALL_CALL_COMMAND = "call-install"
+# What an install-wide call is called where a repository's name would stand in
+# an error.
+INSTALL_CALL_LABEL = "the install"
 
 #: How much of a refusal's detail reaches the operator warning. The warnings go
 #: into a Chat card, and a forge that answers a rejected write with a page of
@@ -503,9 +511,10 @@ def call(
 ) -> dict:
     """One version-control verb against one repository, wherever this is running.
 
-    Every forge call in this module and its consumers goes through here, so
-    there is one place that knows how the broker is reached and one exception
-    type — `ForgeError`, with the broker's own reason code — above it.
+    Every forge call on one repository in this module and its consumers goes
+    through here; `call_install` is the same for a verb that names none. So
+    the two share one place that knows how the broker is reached and one
+    exception type — `ForgeError`, with the broker's own reason code.
 
     **The hop.** `vcs_client` reaches the broker over `CREDENTIAL_PROXY_URL`,
     and the agent pod does not have one. That is deliberate and permanent: the
@@ -579,6 +588,23 @@ def call(
                 "%s on %s failed with %s; retrying once", verb, repo, error.reason
             )
     raise AssertionError("unreachable")  # pragma: no cover -- the loop returns or raises
+
+
+def call_install(verb: str, payload: dict, *, timeout_s: Optional[float] = None) -> dict:
+    """One verb the broker answers for the whole install, with no repository named (`INSTALL_VERBS`).
+
+    The same hop as `call`: across to the sandbox when there is one, and the
+    broker directly otherwise. The broker answers these from what it keeps and
+    calls no forge, so there is nothing transient to retry. `timeout_s` is the
+    ceiling on the sandbox hop; `None` is `FORWARD_TIMEOUT_S`.
+    """
+    if verb not in INSTALL_VERBS:
+        raise ValueError(f"{verb} is not a verb the broker answers for the whole install")
+    with _as_forge_error(INSTALL_CALL_LABEL):
+        if sandbox_exec.sandbox_enabled():
+            ceiling = FORWARD_TIMEOUT_S if timeout_s is None else timeout_s
+            return _run_sandbox_forge([INSTALL_CALL_COMMAND, verb], verb, INSTALL_CALL_LABEL, payload, ceiling)
+        return vcs_client.call(verb, dict(payload))
 
 
 def _run_sandbox_forge(
@@ -835,6 +861,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     call_parser.add_argument("--repository", required=True)
     mem_parser = sub.add_parser("open-memory-pr")
     mem_parser.add_argument("--repository", required=True)
+    install_parser = sub.add_parser(INSTALL_CALL_COMMAND)
+    install_parser.add_argument("verb", choices=sorted(INSTALL_VERBS), help="the install-wide verb to send")
     args = parser.parse_args(argv)
 
     try:
@@ -855,6 +883,8 @@ def main(argv: Optional[list[str]] = None) -> int:
                 title=str(payload.get("title") or ""),
                 body=str(payload.get("body") or ""),
             )
+        elif args.command == INSTALL_CALL_COMMAND:
+            answer = vcs_client.call(args.verb, payload)
         else:
             answer = vcs_client.forge(args.verb, payload, repository=args.repository)
     except vcs_client.VcsError as refusal:

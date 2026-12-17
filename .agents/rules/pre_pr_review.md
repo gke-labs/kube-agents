@@ -146,6 +146,14 @@ scripts/dev/repeat_under_load.sh -- python3 -m pytest agents/platform/scripts/te
 - **The template's Testing section carries the line the script prints**, one per test command.
   Reviewers and the review bot read it there; no check enforces it.
 
+A new test in `a2a/dispatch`, `a2a/mcp`, `a2a/lib` or `a2a/authcallout` calls `t.Parallel()` on its
+first line: most of those packages' test time is waiting, and a serial test adds its whole wait to
+the check. A test stays serial when it sets an environment variable, swaps a package-level or
+process-wide variable, frees a port and binds it again with no `holdPort` between, or asserts an
+upper bound on elapsed wall clock time. A test or helper that swaps a variable calls
+`t.Setenv(swapsPackageStateEnv, "1")` first, so `t.Parallel()` on that test panics at once. A test
+that is serial for a port or a time bound says so in a `// Serial:` comment.
+
 ## UX change
 
 A pull request that changes what a user sees shows it. That covers chat replies and cards in Slack

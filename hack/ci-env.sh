@@ -502,6 +502,9 @@ readonly REPLAY_PRERECORD_REPORT="replay-prerecord-check.json"
 # A pool project's check takes about half a minute; the cap keeps a hung read
 # off the shard's critical path.
 readonly REPLAY_PRERECORD_TIMEOUT_SECONDS=180
+# The check's own budget stops this much sooner, so it writes its report before
+# `timeout` (when the host has one) would kill it, and bounds itself when it hasn't.
+readonly REPLAY_PRERECORD_REPORT_MARGIN_SECONDS=15
 REPLAY_CACHE_FETCH_SCRIPT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/replay-proxy/fetch_cache.py"
 # A directory in this checkout, for the commit it is at (_replay_checkout_commit).
 REPLAY_CHECKOUT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -1635,7 +1638,8 @@ _replay_prerecord_check() {
   ! command -v timeout >/dev/null 2>&1 || bound=(timeout "${REPLAY_PRERECORD_TIMEOUT_SECONDS}")
   out="$(${bound[@]+"${bound[@]}"} python3 "${REPLAY_PRERECORD_CHECK_SCRIPT}" \
     --project "${PROJECT_ID:-}" --namespace "${namespace}" --context "${AGENT_CLUSTER_CONTEXT:-}" \
-    --verifier "${REPLAY_PRERECORD_VERIFIER}" --report "${artifact_dir}/${REPLAY_PRERECORD_REPORT}" 2>&1)" || code=$?
+    --verifier "${REPLAY_PRERECORD_VERIFIER}" --report "${artifact_dir}/${REPLAY_PRERECORD_REPORT}" \
+    --deadline-seconds "$((REPLAY_PRERECORD_TIMEOUT_SECONDS - REPLAY_PRERECORD_REPORT_MARGIN_SECONDS))" 2>&1)" || code=$?
   # In the job log and in the collector's own log, where the night's replay
   # counts are read, so a report-only finding is seen.
   [ -z "${out}" ] || printf '%s\n' "${out}" | tee -a "${artifact_dir}/${REPLAY_SHADOW_COLLECTOR_LOG}" >&2

@@ -6202,7 +6202,28 @@ class VcsRouteTest(unittest.TestCase):
         status, payload = self._handler("/v1/vcs/proposal-listing", {}, broker)
         self.assertEqual(HTTPStatus.SERVICE_UNAVAILABLE, status)
         self.assertEqual("PROPOSAL_LISTING_UNAVAILABLE", payload.get("code"))
-        self.assertIn(f"off on this install (set {credential_proxy.VCS_PROPOSAL_LISTING_ENV}=on to turn it on)", json.dumps(payload))
+        self.assertIn(
+            f"off on this install ({credential_proxy.VCS_PROPOSAL_LISTING_ENV} is off, "
+            "or unset on an install that does not limit its automatic incident pull requests)",
+            json.dumps(payload),
+        )
+
+    def test_a_listing_turned_off_is_counted_blocked_and_any_other_refusal_an_error(self):
+        off = self.broker()
+        off.proposal_listings_off = credential_proxy.VCS_PROPOSAL_LISTING_ENV
+        kept = self.broker()
+        kept.proposal_listings = types.SimpleNamespace(read=lambda **kwargs: self.fail("read"), scope=None)
+        for name, broker, body, counted in (
+            ("the install has it off", off, {}, credential_proxy.TOOL_STATUS_BLOCKED),
+            ("a broker that keeps none", self.broker(), {}, credential_proxy.TOOL_STATUS_ERROR),
+            ("a request it cannot read", kept, {"maxAge": -1}, credential_proxy.TOOL_STATUS_ERROR),
+        ):
+            with self.subTest(name), mock.patch.object(CredentialProxyHandler, "metrics", mock.Mock(), create=True) as metrics:
+                status, payload = self._handler("/v1/vcs/proposal-listing", body, broker)
+                self.assertNotEqual(HTTPStatus.OK, status)
+                metrics.record_vcs.assert_called_once_with("proposal-listing", counted, credential_proxy.VCS_PROVIDER_NONE)
+                # Only the off refusal carries the detail its readers know it by.
+                self.assertEqual(broker is off, "detail" in payload)
 
     def test_every_write_verb_is_covered_by_the_gate(self):
         # Named against the route table rather than a hand-written list, so a
@@ -9247,6 +9268,66 @@ class MCPVcsVerbGateTest(unittest.TestCase):
             self.assertEqual(HTTPStatus.FORBIDDEN, refused.replies[0][0])
             self.assertEqual("CALLER_VERB_FORBIDDEN", refused.replies[0][1]["code"])
 
+    def test_curator_snapshot_keeps_its_two_refusals_word_for_word(self):
+        # The dispatch asks vcs_snapshot_is_managed_only for the curator's
+        # `snapshot`. Its two refusals are the ones the role had before that
+        # function: the same status, code and text.
+        body = {"repository": "acme/infra", "paths": ["knowledge"]}
+        route = mock.Mock(return_value={"archiveBase64": ""})
+
+        # A source outside the host table, read with no credential: refused
+        # before the registry and the managed list are asked.
+        outside = self._handler("snapshot", credential_proxy.CALLER_ROLE_CURATOR, body)
+        outside.vcs.snapshot_source.side_effect = lambda repository: (
+            repository,
+            ("git.example.com", "acme/infra", "https://git.example.com/acme/infra.git"),
+        )
+        with mock.patch.object(
+            credential_proxy.vcs_broker, "route_table", return_value={"snapshot": route}
+        ), mock.patch.object(
+            credential_proxy, "repository_is_managed", side_effect=AssertionError("managed list read")
+        ):
+            outside._handle_vcs_post()
+        self.assertEqual(
+            [
+                (
+                    HTTPStatus.FORBIDDEN,
+                    {
+                        "error": "the curator caller may snapshot only managed repositories",
+                        "code": "REPOSITORY_NOT_MANAGED",
+                    },
+                )
+            ],
+            outside.replies,
+        )
+        outside.vcs.registry.resolve.assert_not_called()
+
+        # A repository on a host of the table that is not on the managed list:
+        # the managed list's own refusal.
+        unmanaged = self._handler("snapshot", credential_proxy.CALLER_ROLE_CURATOR, body)
+        with mock.patch.object(
+            credential_proxy.vcs_broker, "route_table", return_value={"snapshot": route}
+        ), mock.patch.object(credential_proxy, "repository_is_managed", return_value=False), \
+                self.assertLogs(credential_proxy.LOGGER, level="WARNING"):
+            unmanaged._handle_vcs_post()
+        self.assertEqual(
+            [
+                (
+                    HTTPStatus.FORBIDDEN,
+                    {
+                        "error": (
+                            "this repository is not one the agent manages; register it "
+                            "in the gitops-state ConfigMap first"
+                        ),
+                        "code": "REPOSITORY_NOT_MANAGED",
+                    },
+                )
+            ],
+            unmanaged.replies,
+        )
+        unmanaged.vcs.registry.resolve.assert_called_once_with("acme/infra")
+        route.assert_not_called()
+
     def test_the_shell_and_the_roleless_principal_still_reach_every_verb(self):
         for role in (credential_proxy.CALLER_ROLE_SHELL, ""):
             for verb in sorted(vcs_broker.VCS_VERBS):
@@ -9270,6 +9351,66 @@ class MCPVcsVerbGateTest(unittest.TestCase):
                         handler._handle_vcs_post()
                     self.assertEqual(HTTPStatus.OK, handler.replies[0][0], handler.replies)
                     route.assert_called_once()
+
+
+class VcsCapabilitiesCountTest(unittest.TestCase):
+    """The labels of kubeagents_vcs_requests_total for one `capabilities` request, by caller."""
+
+    BODY = {"repository": "https://github.com/acme/infra"}
+
+    def _count(self, principal):
+        """The status of the answer and the counter after one request of `principal`."""
+        handler = CredentialProxyHandler.__new__(CredentialProxyHandler)
+        handler.path = "/v1/vcs/capabilities"
+        handler.principal = principal
+        handler.metrics = credential_proxy.ProxyMetrics()
+        handler.max_request_bytes = 1 << 20
+        handler.replies = []
+        handler._json = lambda status, payload: handler.replies.append((status, payload))
+        encoded = json.dumps(self.BODY).encode()
+        handler.headers = {"Content-Length": str(len(encoded))}
+        handler.rfile = io.BytesIO(encoded)
+        handler.vcs = mock.Mock()
+        forge = mock.Mock()
+        forge.name = "github"
+        handler.vcs.registry.resolve.return_value = (forge, "acme/infra")
+        with mock.patch.object(
+            credential_proxy.vcs_broker, "route_table", return_value={"capabilities": lambda payload: {"forge": "github"}}
+        ), mock.patch.object(credential_proxy, "repository_is_managed", return_value=True), mock.patch.object(
+            credential_proxy, "repository_is_project", return_value=False
+        ):
+            handler._handle_vcs_post()
+        return handler.replies[0][0], handler.metrics._vcs
+
+    def _profile(self):
+        task = types.SimpleNamespace(task="task-1", expires=4_000_000_000, permits=frozenset(), profile="cluster")
+        return credential_proxy.Principal(
+            workload="w", uid="u", role=credential_proxy.CALLER_ROLE_PROFILE, pod="p", pod_uid="u", task=task
+        )
+
+    def test_a_profile_caller_that_the_verb_set_refuses_counts_as_blocked_with_no_provider(self):
+        role = credential_proxy.CALLER_ROLE_PROFILE
+        without = {role: credential_proxy.ROLE_VCS_VERBS[role] - {"capabilities"}}
+        with mock.patch.dict(credential_proxy.ROLE_VCS_VERBS, without):
+            status, counted = self._count(self._profile())
+        self.assertEqual(HTTPStatus.FORBIDDEN, status)
+        self.assertEqual(
+            {("capabilities", credential_proxy.TOOL_STATUS_BLOCKED, credential_proxy.VCS_PROVIDER_NONE): 1}, counted
+        )
+
+    def test_the_shell_counts_as_success_with_no_provider(self):
+        shell = credential_proxy.Principal(workload="w", uid="u", role=credential_proxy.CALLER_ROLE_SHELL)
+        status, counted = self._count(shell)
+        self.assertEqual(HTTPStatus.OK, status)
+        self.assertEqual(
+            {("capabilities", credential_proxy.TOOL_STATUS_SUCCESS, credential_proxy.VCS_PROVIDER_NONE): 1}, counted
+        )
+
+    def test_a_profile_caller_with_the_verb_counts_as_success_with_the_forge(self):
+        self.assertIn("capabilities", credential_proxy.ROLE_VCS_VERBS[credential_proxy.CALLER_ROLE_PROFILE])
+        status, counted = self._count(self._profile())
+        self.assertEqual(HTTPStatus.OK, status)
+        self.assertEqual({("capabilities", credential_proxy.TOOL_STATUS_SUCCESS, "github"): 1}, counted)
 
 
 class ProposalClaimRouteTest(unittest.TestCase):
@@ -12805,6 +12946,12 @@ class ReadCredentialMintTest(unittest.TestCase):
     """The read-only mint: admitted by role, spelled with the helper's flag, token never logged."""
 
     def setUp(self):
+        # Every mint names its repository as an entry registers it
+        # (credential_proxy.minter_repository_name); nothing is registered here, so
+        # each is named as it came.
+        registered = mock.patch("gitops_workspace.registered_github_names", return_value={})
+        registered.start()
+        self.addCleanup(registered.stop)
         self.temp_dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp_dir.cleanup)
         helpers = Path(self.temp_dir.name)
@@ -12906,6 +13053,12 @@ class SweepCredentialMintTest(unittest.TestCase):
     """The sweep mint: managed repositories only, one token per repository, the helper's flag."""
 
     def setUp(self):
+        # Every mint names its repository as an entry registers it
+        # (credential_proxy.minter_repository_name); nothing is registered here, so
+        # each is named as it came.
+        registered = mock.patch("gitops_workspace.registered_github_names", return_value={})
+        registered.start()
+        self.addCleanup(registered.stop)
         self.temp_dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp_dir.cleanup)
         helpers = Path(self.temp_dir.name)
@@ -17267,54 +17420,80 @@ class ProjectRepositoryTest(unittest.TestCase):
         self.assertIs(credential_proxy.sweep_repositories, listing._managed)
         self.assertIs(broker.registry, listing._registry)
 
-    def test_the_listing_is_off_unless_its_env_turns_it_on(self):
-        # No job reads the listing yet, so an install keeps none unless it
-        # asks, in the spellings the readings switch takes. Off starts no
-        # refresh and builds no listing, so nothing can call a forge or name
-        # the credential for it; an unset, "off" or misspelt value leaves it off.
+    def test_the_listing_follows_the_incident_count_unless_its_env_says_on_or_off(self):
+        # Only the incident count counts from the listing, and it runs only
+        # with the opt-in on and a pull request limit above 0. So unset, the
+        # listing is on only with both. An on or off spelling, the ones the
+        # readings switch takes, decides it whatever those say, and a misspelt
+        # value follows them with a warning. Off starts no refresh and builds
+        # no listing, so nothing can call a forge or name the credential for it.
         env = credential_proxy.VCS_PROPOSAL_LISTING_ENV
+        limit_env = credential_proxy.VCS_PROPOSAL_LISTING_LIMIT_ENV
+        opt_in_env = credential_proxy.VCS_PROPOSAL_LISTING_OPT_IN_ENV
+        # The names and the on value are the session server's, which reads both.
+        session_server = (Path(credential_proxy.__file__).parent / "session_kv_server.py").read_text(encoding="utf-8")
+        self.assertIn(f'INCIDENT_TRIAGE_MAX_OPEN_PR_ENV = "{limit_env}"', session_server)
+        self.assertIn(f'INCIDENT_TRIAGE_OPEN_PR_ENV = "{opt_in_env}"', session_server)
+        self.assertIn(
+            f'INCIDENT_TRIAGE_OPEN_PR_ON = "{credential_proxy.VCS_PROPOSAL_LISTING_OPT_IN_ON}"', session_server
+        )
         saved = CredentialProxyHandler.__dict__.get("proposal_listings")
         self.addCleanup(setattr, CredentialProxyHandler, "proposal_listings", saved)
 
-        def started(value):
+        def started(value, limit, opt_in):
             broker = types.SimpleNamespace(
                 registry=object(), forge_budget=forge_budget.ForgeBudget(), proposal_listings=None, proposal_listings_off="",
             )
             CredentialProxyHandler.proposal_listings = None
             metrics = credential_proxy.ProxyMetrics()
-            environ = {key: held for key, held in os.environ.items() if key != env}
-            if value is not None:
-                environ[env] = value
+            environ = {key: held for key, held in os.environ.items() if key not in (env, limit_env, opt_in_env)}
+            for name, held in ((env, value), (limit_env, limit), (opt_in_env, opt_in)):
+                if held is not None:
+                    environ[name] = held
             with mock.patch.dict(os.environ, environ, clear=True), \
                     mock.patch.object(CredentialProxyHandler, "metrics", metrics), \
                     mock.patch.object(credential_proxy.proposal_listing.ProposalListing, "start") as start:
                 credential_proxy.start_proposal_listing(mock.Mock(), broker)
             return broker, metrics, start
 
-        for value in (None, "", "off", " OFF ", "false", "0", "no", "banana"):
-            with self.subTest(value=value):
+        no_limit = (None, "", "0", "-3", "banana", "2.5")
+        a_limit = ("1", "5", " 12 ")
+        no_opt_in = (None, "", "false", "yes", "1", "on")
+        opted_in = ("true", " TRUE ")
+        # The count does not run: no limit, or a limit with the opt-in off.
+        uncounted = [(limit, opt_in) for limit in no_limit for opt_in in (None, "true")]
+        uncounted += [(limit, opt_in) for limit in a_limit for opt_in in no_opt_in]
+        counted = [(limit, opt_in) for limit in a_limit for opt_in in opted_in]
+        off = [(value, "5", "true") for value in ("off", " OFF ", "false", "0", "no")]
+        off += [(value, None, None) for value in ("off", "no")]
+        off += [(value, limit, opt_in) for value in (None, "", "banana") for limit, opt_in in uncounted]
+        for value, limit, opt_in in off:
+            with self.subTest(value=value, limit=limit, opt_in=opt_in):
                 with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
-                    broker, metrics, start = started(value)
+                    broker, metrics, start = started(value, limit, opt_in)
                 start.assert_not_called()
                 self.assertIsNone(broker.proposal_listings)
                 self.assertIsNone(CredentialProxyHandler.proposal_listings)
                 self.assertIsNone(metrics.proposal_listings)
                 self.assertEqual(env, broker.proposal_listings_off)
-                self.assertIn(f"proposal listing refresh off (set {env}=on to turn it on)", "\n".join(logs.output))
-        for value in ("on", " ON ", "true", "1", "yes"):
-            with self.subTest(value=value):
-                broker, _, start = started(value)
+                self.assertIn(f"proposal listing refresh off ({env})", "\n".join(logs.output))
+        on = [(value, limit, opt_in) for value in ("on", " ON ", "true", "1", "yes") for limit, opt_in in uncounted[:4] + counted[:1]]
+        on += [(value, limit, opt_in) for value in (None, "", "banana") for limit, opt_in in counted]
+        for value, limit, opt_in in on:
+            with self.subTest(value=value, limit=limit, opt_in=opt_in):
+                broker, _, start = started(value, limit, opt_in)
                 start.assert_called_once_with()
                 self.assertIsNotNone(broker.proposal_listings)
                 self.assertEqual("", broker.proposal_listings_off)
-        with mock.patch.dict(os.environ, {env: "banana"}), \
-                self.assertLogs(credential_proxy.LOGGER, level="WARNING") as logs:
-            self.assertFalse(credential_proxy.proposal_listing_enabled())
-        self.assertIn("stays off", "\n".join(logs.output))
+        for limit, opt_in, state in (("5", "true", True), ("5", "false", False), ("0", "true", False)):
+            with mock.patch.dict(os.environ, {env: "banana", limit_env: limit, opt_in_env: opt_in}), \
+                    self.assertLogs(credential_proxy.LOGGER, level="WARNING") as logs:
+                self.assertIs(state, credential_proxy.proposal_listing_enabled())
+            self.assertIn("stays on" if state else "stays off", "\n".join(logs.output))
 
     def test_the_readings_switch_keeps_its_default_beside_the_listing_s(self):
         # The two switches share one reader; the readings sweep stays on when
-        # unset or misspelt, the listing stays off.
+        # unset or misspelt, whatever the listing's default.
         env = credential_proxy.VCS_READINGS_ENV
         environ = {key: held for key, held in os.environ.items() if key != env}
         with mock.patch.dict(os.environ, environ, clear=True):

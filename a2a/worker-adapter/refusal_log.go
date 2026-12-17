@@ -67,9 +67,11 @@ var cutRetryLine = regexp.MustCompile(`^` + regexp.QuoteMeta(coreagentwire.Model
 
 // streamErrorLine is the harness's line for a streamed model call attempt
 // that ended in an error (coreagentwire.ModelStreamErrorLogPrefix) exactly:
-// whole numbers and a boolean in the fixed shape, nothing else.
+// whole numbers, a boolean and an upper-case enum word in the fixed shape,
+// nothing else. The finish reason is optional, so a harness older than it
+// still logs.
 var streamErrorLine = regexp.MustCompile(`^` + regexp.QuoteMeta(coreagentwire.ModelStreamErrorLogPrefix) +
-	`([0-9]{1,9}) ms; text ([0-9]{1,10}) B, thought ([0-9]{1,10}) B, function call (true|false), silent ([0-9]{1,9}) ms$`)
+	`([0-9]{1,9}) ms; text ([0-9]{1,10}) B, thought ([0-9]{1,10}) B, function call (true|false), silent ([0-9]{1,9}) ms(?:, finish ([A-Z_]{1,40}|none|other))?$`)
 
 func (r *refusalLines) emit(line []byte) {
 	if r.log == nil {
@@ -84,8 +86,12 @@ func (r *refusalLines) emit(line []byte) {
 			}
 			n[i] = v
 		}
+		finish := string(m[6])
+		if finish == "" {
+			finish = "unknown"
+		}
 		r.log.Info("a model call's stream ended in an error", "afterMs", n[0], "textBytes", n[1],
-			"thoughtBytes", n[2], "functionCall", string(m[4]) == "true", "silentMs", n[3])
+			"thoughtBytes", n[2], "functionCall", string(m[4]) == "true", "silentMs", n[3], "finishReason", finish)
 		return
 	}
 	if m := cutRetryLine.FindSubmatch(line); m != nil {

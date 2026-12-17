@@ -38,6 +38,7 @@ func natsCLI(t *testing.T) string {
 }
 
 func TestTheProvisionJobsCredentialShapeWorksWithTheRealCLI(t *testing.T) {
+	t.Parallel()
 	cli := natsCLI(t)
 	h := startLiveHarness(t)
 
@@ -129,6 +130,7 @@ func TestTheProvisionJobsCredentialShapeWorksWithTheRealCLI(t *testing.T) {
 // own grant, and the CLI reports a TIMEOUT. W6 lost a provisioning Job to
 // exactly this: the Job could never succeed and nothing said why.
 func TestWithoutTheInboxPrefixTheProvisionCredentialTimesOutRatherThanFailing(t *testing.T) {
+	t.Parallel()
 	cli := natsCLI(t)
 	h := startLiveHarness(t)
 
@@ -167,6 +169,7 @@ func TestWithoutTheInboxPrefixTheProvisionCredentialTimesOutRatherThanFailing(t 
 // This asserts both halves: the reads the principal genuinely needs still work,
 // and the two escapes do not.
 func TestTheProvisionPrincipalCannotEscapeThroughTheJetStreamAPI(t *testing.T) {
+	t.Parallel()
 	cli := natsCLI(t)
 	h := startLiveHarness(t)
 

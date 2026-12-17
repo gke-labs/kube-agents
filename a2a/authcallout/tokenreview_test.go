@@ -74,6 +74,7 @@ func boundToPod(username, pod, uid string, audiences ...string) func(*authnv1.To
 }
 
 func TestValidateReturnsTheServiceAccountTheClusterVouchesFor(t *testing.T) {
+	t.Parallel()
 	c := reviewer(t, authenticated(gatewaySA, testAudience))
 	v, err := NewTokenValidator(c, testAudience)
 	if err != nil {
@@ -93,6 +94,7 @@ func TestValidateReturnsTheServiceAccountTheClusterVouchesFor(t *testing.T) {
 // derives a session's entire grant set from it, so it is asserted to survive
 // the review rather than assumed to.
 func TestValidateCarriesThePodTheTokenIsBoundTo(t *testing.T) {
+	t.Parallel()
 	c := reviewer(t, boundToPod(gatewaySA, "chat-otter-1a2b", "uid-1234", testAudience))
 	v, _ := NewTokenValidator(c, testAudience)
 	got, err := v.Validate(context.Background(), "a-token")
@@ -108,6 +110,7 @@ func TestValidateCarriesThePodTheTokenIsBoundTo(t *testing.T) {
 // non-projected ServiceAccount token is. It must simply report no pod, so that
 // a narrowed entry refuses it instead of deriving grants from an empty name.
 func TestValidateReportsNoPodForATokenBoundToNone(t *testing.T) {
+	t.Parallel()
 	c := reviewer(t, authenticated(gatewaySA, testAudience))
 	v, _ := NewTokenValidator(c, testAudience)
 	got, err := v.Validate(context.Background(), "a-token")
@@ -124,6 +127,7 @@ func TestValidateReportsNoPodForATokenBoundToNone(t *testing.T) {
 // shape this code does not understand, and understanding it wrongly would mean
 // minting a session's grants for whichever pod name sorted first.
 func TestValidateTreatsAMultiValuedPodClaimAsNoClaim(t *testing.T) {
+	t.Parallel()
 	c := reviewer(t, func(req *authnv1.TokenReview) (*authnv1.TokenReview, error) {
 		req.Status = authnv1.TokenReviewStatus{
 			Authenticated: true,
@@ -152,6 +156,7 @@ func TestValidateTreatsAMultiValuedPodClaimAsNoClaim(t *testing.T) {
 // contract with the API server, so they are asserted on the request itself
 // rather than inferred from a successful answer.
 func TestValidateRequestsTheBoundAudienceAndThePresentedToken(t *testing.T) {
+	t.Parallel()
 	var seen *authnv1.TokenReview
 	c := reviewer(t, func(req *authnv1.TokenReview) (*authnv1.TokenReview, error) {
 		seen = req.DeepCopy()
@@ -170,6 +175,7 @@ func TestValidateRequestsTheBoundAudienceAndThePresentedToken(t *testing.T) {
 }
 
 func TestValidateRefuses(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name    string
 		respond func(*authnv1.TokenReview) (*authnv1.TokenReview, error)
@@ -235,6 +241,7 @@ func TestValidateRefuses(t *testing.T) {
 }
 
 func TestValidateRefusesAnEmptyTokenWithoutCallingTheAPIServer(t *testing.T) {
+	t.Parallel()
 	called := false
 	c := reviewer(t, func(req *authnv1.TokenReview) (*authnv1.TokenReview, error) {
 		called = true
@@ -250,6 +257,7 @@ func TestValidateRefusesAnEmptyTokenWithoutCallingTheAPIServer(t *testing.T) {
 }
 
 func TestNewTokenValidatorRefusesAnUnboundAudience(t *testing.T) {
+	t.Parallel()
 	if _, err := NewTokenValidator(fake.NewSimpleClientset(), ""); err == nil {
 		t.Fatal("a validator with no audience was built; that would accept every token in the cluster")
 	}
@@ -272,6 +280,7 @@ func countingReviewer(t *testing.T, respond func(*authnv1.TokenReview) (*authnv1
 // reconnect burst costs one TokenReview per distinct token, not one per
 // attempt. The callout logs which, so the source is asserted too.
 func TestATokenPresentedTwiceWithinTheTTLIsReviewedOnce(t *testing.T) {
+	t.Parallel()
 	c, reviews := countingReviewer(t, boundToPod(gatewaySA, "chat-otter-1a2b", "uid-1234", testAudience))
 	v, _ := NewTokenValidator(c, testAudience)
 
@@ -296,6 +305,7 @@ func TestATokenPresentedTwiceWithinTheTTLIsReviewedOnce(t *testing.T) {
 // the token's plain digest, and two validators key one token differently.
 // The entry is still found through it, which the other cache tests assert.
 func TestTheCacheKeyIsNotTheTokensPlainDigest(t *testing.T) {
+	t.Parallel()
 	c, _ := countingReviewer(t, boundToPod(gatewaySA, "chat-otter-1a2b", "uid-1234", testAudience))
 	v1, _ := NewTokenValidator(c, testAudience)
 	v2, _ := NewTokenValidator(c, testAudience)
@@ -321,6 +331,7 @@ func TestTheCacheKeyIsNotTheTokensPlainDigest(t *testing.T) {
 // presentation, so a token the cluster starts vouching for (or an API server
 // that comes back) is not held refused for the TTL.
 func TestARefusalIsNotRemembered(t *testing.T) {
+	t.Parallel()
 	cases := map[string]func(*authnv1.TokenReview) (*authnv1.TokenReview, error){
 		"not authenticated": func(req *authnv1.TokenReview) (*authnv1.TokenReview, error) {
 			req.Status = authnv1.TokenReviewStatus{Authenticated: false, Error: "invalid bearer token"}
@@ -351,6 +362,7 @@ func TestARefusalIsNotRemembered(t *testing.T) {
 // After the TTL the token is reviewed again: the memory is a bound on the
 // next-connection revocation clock, and this is the bound.
 func TestARememberedTokenIsReviewedAgainAfterTheTTL(t *testing.T) {
+	t.Parallel()
 	c, reviews := countingReviewer(t, authenticated(gatewaySA, testAudience))
 	v, _ := NewTokenValidator(c, testAudience)
 	clock := time.Date(2026, time.November, 2, 1, 0, 0, 0, time.UTC)
@@ -382,6 +394,7 @@ func TestARememberedTokenIsReviewedAgainAfterTheTTL(t *testing.T) {
 // Expired entries leave with the next insert, so the map holds at most the
 // distinct tokens seen in one TTL rather than every token ever presented.
 func TestExpiredEntriesArePrunedOnInsert(t *testing.T) {
+	t.Parallel()
 	c, _ := countingReviewer(t, authenticated(gatewaySA, testAudience))
 	v, _ := NewTokenValidator(c, testAudience)
 	clock := time.Date(2026, time.November, 2, 1, 0, 0, 0, time.UTC)
@@ -406,6 +419,7 @@ func TestExpiredEntriesArePrunedOnInsert(t *testing.T) {
 // Concurrent presentations of one token share one review: the burst a
 // reconnecting pod's connections make arrives at the API server as one call.
 func TestConcurrentPresentationsOfOneTokenShareOneReview(t *testing.T) {
+	t.Parallel()
 	const presentations = 32
 	var arrived sync.WaitGroup
 	arrived.Add(presentations)
@@ -447,6 +461,7 @@ func TestConcurrentPresentationsOfOneTokenShareOneReview(t *testing.T) {
 // and is remembered, so the only way the held one can come out with one review
 // counted is the second check inside the shared call.
 func TestAPresentationThatMissedTheMemoryBeforeAReviewWasRememberedReadsIt(t *testing.T) {
+	t.Parallel()
 	c, reviews := countingReviewer(t, boundToPod(gatewaySA, "chat-otter-1a2b", "uid-1234", testAudience))
 	v, _ := NewTokenValidator(c, testAudience)
 
@@ -488,6 +503,7 @@ func TestAPresentationThatMissedTheMemoryBeforeAReviewWasRememberedReadsIt(t *te
 // Distinct tokens are distinct reviews: the memory is keyed by the token, and
 // one pod's attestation is never handed to another's presentation.
 func TestDistinctTokensAreReviewedSeparately(t *testing.T) {
+	t.Parallel()
 	c, reviews := countingReviewer(t, func(req *authnv1.TokenReview) (*authnv1.TokenReview, error) {
 		return boundToPod(gatewaySA, "pod-for-"+req.Spec.Token, "uid-"+req.Spec.Token, testAudience)(req)
 	})
@@ -511,6 +527,7 @@ func TestDistinctTokensAreReviewedSeparately(t *testing.T) {
 // it. A waiter that outlived its budget would hold a worker slot past the
 // point the client has given up.
 func TestAWaiterLeavesWhenItsOwnBudgetRunsOut(t *testing.T) {
+	t.Parallel()
 	release := make(chan struct{})
 	c, reviews := countingReviewer(t, func(req *authnv1.TokenReview) (*authnv1.TokenReview, error) {
 		<-release
@@ -552,6 +569,7 @@ func TestAWaiterLeavesWhenItsOwnBudgetRunsOut(t *testing.T) {
 // Its leaving must not end the review for the presentations that joined it,
 // which still have budget of their own.
 func TestTheFirstPresentationLeavingDoesNotFailTheOnesThatJoinedItsReview(t *testing.T) {
+	t.Parallel()
 	release := make(chan struct{})
 	var reviews atomic.Int64
 	// client-go gives up a call when its context ends, so the double does

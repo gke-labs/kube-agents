@@ -1,0 +1,2 @@
+change: "A2ACapBucketHealthy's SettingDrift message names a new bucket when the cap bucket is sealed"
+meets: "A2A installs whose `cap` bucket was sealed: the `SettingDrift` message on `A2ACapBucketHealthy` now says to delete the `KV_cap` stream and let provisioning recreate the bucket, instead of setting the lost settings back, since a sealed stream can't be unsealed. Other installs see no change."
