@@ -3,10 +3,9 @@ project_id   = "my-gcp-project"
 cluster_name = "kube-agents"
 location     = "us-central1"
 
-# Optional: the agent API door's key. Leave it unset and Terraform generates
-# one into state. Set it only to keep the value an existing cluster's
-# platform-agent-secrets Secret already holds.
-# api_server_key = ""
+# Required: the harness API server key. Generate a strong random value, e.g.
+#   openssl rand -hex 32
+api_server_key = "REPLACE_WITH_A_STRONG_RANDOM_KEY"
 
 # Model-provider credential(s) — set at least one so the agent can run, unless
 # model_provider = "vertex_ai" or "openai_compatible" (see below), which need

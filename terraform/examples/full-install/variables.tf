@@ -689,10 +689,21 @@ variable "litellm_redaction" {
 }
 
 variable "api_server_key" {
-  description = "API_SERVER_KEY, the agent API door's bearer key, stored in the platform-agent-secrets Secret. Empty generates one into Terraform state (the right choice for a new install); pass the live value only to adopt a cluster whose Secret already holds one."
+  description = "API_SERVER_KEY for the agent harness (required; stored in the platform-agent-secrets Secret)"
   type        = string
-  default     = ""
   sensitive   = true
+
+  validation {
+    # An empty string would be silently dropped from the credentials Secret
+    # (see local.credentials) and only fail at agent runtime. It stays
+    # required even though the chart can generate the key (#10237): without
+    # this check, an apply that forgets the live key (a generate-only recipe
+    # run in a new shell, a hand-run repair apply) would replace the key in
+    # an existing install's Secret, and the composition can't tell a new
+    # install from an existing one without reading the cluster.
+    condition     = length(var.api_server_key) > 0
+    error_message = "api_server_key must be non-empty — without it the platform-agent Secret lacks API_SERVER_KEY and the agent pod cannot start."
+  }
 }
 
 variable "anthropic_api_key" {

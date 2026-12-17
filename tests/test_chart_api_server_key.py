@@ -5,7 +5,8 @@ value is supplied, as it does SESSION_KV_API_KEY and SESSION_KV_SALT: a supplied
 value wins, then the one in the cluster's Secret (carried forward with
 `lookup`), then a fresh one. With create=false the chart renders no credentials
 Secret at all, so a client-side render that gets applied (Argo CD's) never
-carries a generated key. The installers keep supplying theirs.
+carries a generated key. The installers keep supplying theirs, and the
+Terraform example keeps requiring one.
 
 The tests name the key and compare values only to the ones they supplied; a
 generated value is checked by length, and nothing prints one.
@@ -73,6 +74,18 @@ class ApiServerKeyTest(unittest.TestCase):
             "--set-string", "platformAgent.credentials.data.API_SERVER_KEY=supplied-for-test"))
         self.assertEqual(creds.get("API_SERVER_KEY"), "supplied-for-test")
 
+    def test_an_empty_supplied_key_counts_as_absent(self):
+        # A blank placeholder in `data` would otherwise render an empty key
+        # that refuses every caller; it generates one instead, once.
+        stdout = self.render_ok(
+            _CHART, "--set", "platformAgent.credentials.create=true",
+            "--set-string", "platformAgent.credentials.data.API_SERVER_KEY=")
+        creds = _credentials(stdout)
+        self.assertEqual(len(creds.get("API_SERVER_KEY", "")), 48, "an empty supplied API_SERVER_KEY was not replaced")
+        secret = stdout[stdout.index(f'name: "{_SECRET_NAME}"'):]
+        secret = secret.split("\n---", 1)[0]
+        self.assertEqual(secret.count("\n  API_SERVER_KEY:"), 1, "API_SERVER_KEY rendered more than once")
+
     def test_the_clusters_key_is_carried_forward(self):
         # `lookup` is empty under `helm template`; a copy of the chart stands in
         # a Secret that already holds the key, as an upgrade's render sees it.
@@ -99,12 +112,21 @@ class InstallersStillSupplyTheKeyTest(unittest.TestCase):
 
     def test_ci_deploy_passes_its_key(self):
         text = (_REPO_ROOT / "hack" / "ci-deploy.sh").read_text()
-        self.assertIn('platformAgent.credentials.data.API_SERVER_KEY=${API_SERVER_KEY}', text)
+        self.assertRegex(text, r'--set(-string)?\s+"?platformAgent\.credentials\.data\.API_SERVER_KEY=\$\{API_SERVER_KEY\}')
 
     def test_the_installer_passes_its_key_to_terraform(self):
         text = (_REPO_ROOT / "scripts" / "installer" / "installer_common.sh").read_text()
-        self.assertIn('export TF_VAR_api_server_key="${API_SERVER_KEY:-}"', text)
-        self.assertIn('echo "api_server_key    = $(hcl_str "${API_SERVER_KEY:-}")"', text)
+        self.assertRegex(text, r'TF_VAR_api_server_key="\$\{API_SERVER_KEY')
+        # And refuses to go on without one, rather than letting anything
+        # generate a replacement for a live install's key.
+        self.assertRegex(text, r'if \[ -z "\$\{API_SERVER_KEY:-\}" \]; then\s+print_error')
+
+    def test_terraform_keeps_requiring_the_key(self):
+        text = (_REPO_ROOT / "terraform" / "examples" / "full-install" / "variables.tf").read_text()
+        block = text[text.index('variable "api_server_key"'):]
+        block = block[:block.index("\n}\n")]
+        self.assertNotIn("default", block, "api_server_key gained a default: an apply that forgets the key would replace a live one")
+        self.assertIn("length(var.api_server_key) > 0", block)
 
 
 if __name__ == "__main__":
