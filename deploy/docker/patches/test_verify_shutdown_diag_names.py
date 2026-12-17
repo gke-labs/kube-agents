@@ -3,7 +3,7 @@
 Run: python3 -m unittest discover -s deploy/docker/patches -p 'test_*.py' -t deploy/docker/patches
 
 Popen can return before the child's exec, while its command line is still
-empty, so the gate must wait for the exec before reading the child's process
+empty or the parent's, so the gate must wait for the exec before reading the child's process
 summary. These tests stand in for /proc with a child whose command line reads
 empty for a set number of reads.
 """
@@ -63,12 +63,10 @@ forensics, verify = _import_verify_with_fake_gateway()
 class VerifyTest(unittest.TestCase):
     def _run(self, child: _Child) -> tuple[int, str]:
         stderr = io.StringIO()
-        # create=True lets these tests run against a gate without the wait, so
-        # its red is the build's failure rather than an AttributeError.
         with (
             mock.patch.object(forensics, "_proc_summary", child.proc_summary),
-            mock.patch.object(verify, "_read_cmdline", child.read_cmdline, create=True),
-            mock.patch.object(verify, "EXEC_WAIT_SECONDS", 1, create=True),
+            mock.patch.object(verify, "_read_cmdline", child.read_cmdline),
+            mock.patch.object(verify, "EXEC_WAIT_SECONDS", 1),
             contextlib.redirect_stderr(stderr),
             contextlib.redirect_stdout(io.StringIO()),
         ):

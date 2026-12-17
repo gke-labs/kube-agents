@@ -47,7 +47,7 @@ def _wait_for_exec(pid: int) -> bool:
     """Wait until the child's command line carries MARKER_ARG.
 
     Popen can return before the kernel has set the exec'd image's arguments,
-    while /proc/<pid>/cmdline is still empty.
+    while /proc/<pid>/cmdline is still empty or the parent's.
     """
     deadline = time.monotonic() + EXEC_WAIT_SECONDS
     while MARKER_ARG not in _read_cmdline(pid):
