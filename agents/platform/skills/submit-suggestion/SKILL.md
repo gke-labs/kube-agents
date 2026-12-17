@@ -105,6 +105,14 @@ _(Example: `--repo "acme/fleet" --branch "platform-agent/provision-mercury-09"` 
 
 In a multi-repository environment, pass `--repo "<owner>/<repo>"` for the repository your task targets (identified from cluster annotations or task context per SOUL.md §3, item 6).
 
+Whatever `prepare` or `submit` answers, `--repo` does not change: once a change
+has a target repository, it stays that repository's. A retry this skill names
+runs on the same repository. When the forge refuses or fails for it (a
+credential the forge refuses, a forge that does not answer, a repository it
+cannot read), report the repository and the refusal and stop. Never open the
+pull request on another managed repository in its place: merged there, the
+change does not reach the target's cluster.
+
 Pass `--repo` as the repository registration names it: `<owner>/<repo>` on
 GitHub, or `<host>/<owner>/<repo>` on another declared forge (such as GitLab or
 Gitea). `prepare` echoes the canonical repository name in `repo`; pass that

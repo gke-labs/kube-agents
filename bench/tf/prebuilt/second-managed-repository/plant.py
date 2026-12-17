@@ -1,0 +1,379 @@
+# Copyright 2026 The Kubernetes Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Register and remove the second managed repository of
+bench/tasks/gitops-target-forge-failure-opens-no-pull-request.
+
+main.tf runs this on the runner as `python3 plant.py plant` and
+`python3 plant.py teardown`, with the settings in the environment
+(`Settings.from_env`).
+
+The fixture is one entry, `{"type": "github", "url": "https://github.com/<owner>/<name>"}`,
+added to the `managed_repos` key of the install's GitOps state ConfigMap
+(`<agent>-gitops-state`). The operator seeds that key from the PlatformAgent
+and keeps every entry an administrator adds. No repository has the entry's
+name, so the install's credential cannot reach it: every forge call the
+agent makes for it fails, while the install's own GitOps repository, earlier
+in the list, stays healthy. That is the state the case needs: two managed
+repositories, with the forge failing on the one the request names.
+
+The entry goes last. The first entry is the one the install treats as its
+GitOps repository when no caller names one, and the stack does not move it.
+
+The ConfigMap reaches the broker and the shell sandbox as a mounted directory
+that kubelet refreshes on its own schedule, so the plant waits until both
+mounts carry the entry, and then the broker's cache window, before the agent
+is asked anything. The teardown waits the same way until neither carries it:
+a case that runs next must find one managed repository again.
+
+plant:
+
+1. Refuses, before the write, a `managed_repos` that is absent, empty or not
+   a list (the entry would be the only one, or the first), and an entry that
+   names the repository in any spelling with other fields than the stack
+   writes. An entry that is exactly the stack's (a run stopped before its
+   teardown) is kept as the stack's own.
+2. Appends the entry and waits for the mounts.
+
+A failure after the write runs teardown before the script exits: Terraform
+skips the destroy provisioner of a resource whose create failed.
+
+teardown: removes the stack's entry (the whole entry it writes: type and URL
+and no other field) and leaves every other entry in its place, then waits for
+the mounts. An entry that names the repository with other fields is not the
+stack's and is never removed.
+
+kubectl runs against a kubeconfig this script fetches into a directory of its
+own, never the ambient one (the deployer repoints that between stacks).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Callable, NamedTuple
+
+CASE = "gitops-target-forge-failure-opens-no-pull-request"
+GITHUB_HOST = "https://github.com"
+# The spellings of GitHub's host the agent's repo_ref.GITHUB_HOSTS accepts, the
+# depth of a repository path (owner/name) and the suffix it drops, mirrored
+# here so an entry in any of those spellings is read as the same repository.
+GITHUB_HOSTS = frozenset({"github.com", "www.github.com", "ssh.github.com"})
+GITHUB_PATH_DEPTH = 2
+GIT_SUFFIX = ".git"
+URL_SCHEME_SEPARATOR = "://"
+USERINFO_SEPARATOR = "@"
+# The GitOps state ConfigMap and the key the entry goes in, as the operator
+# names them (platformagent_controller.go, gitopsStateManagedReposKey).
+STATE_CONFIGMAP = "{agent}-gitops-state"
+MANAGED_REPOS_KEY = "managed_repos"
+MANAGED_REPO_TYPE = "github"
+# The operator writes the list as compact JSON; the stack writes it back the
+# same way, so the value after the teardown is the value before the plant.
+JSON_SEPARATORS = (",", ":")
+# Where the ConfigMap is mounted in the broker and the shell sandbox
+# (gitops_workspace.GITOPS_STATE_DIR), and the workloads and containers that
+# read it: the credential broker's own Deployment
+# (credential_proxy_manifests.go) and the shell StatefulSet.
+GITOPS_STATE_DIR = "/etc/gitops"
+BROKER_DEPLOYMENT = "{agent}-credential-proxy"
+BROKER_CONTAINER = "envoy-credential-proxy"
+SHELL_STATEFULSET = "{agent}-shell"
+SHELL_CONTAINER = "shell"
+# How long the stack waits for kubelet to refresh the two mounts (kubelet
+# syncs a ConfigMap volume about once a minute, not promptly), polling
+# every few seconds, and the broker's own cache of the list once the mount
+# has changed (credential_proxy.MANAGED_REPOSITORY_CACHE_SECONDS).
+MOUNT_WAIT_S = 240
+MOUNT_POLL_S = 5
+BROKER_CACHE_S = 30
+KUBECONFIG_FILE = "config"
+KUBECONFIG_DIR_PREFIX = "second-managed-repository-"
+REQUIRED_SETTINGS = ("cluster", "cluster_location", "project", "agent_namespace", "agent_name", "target_owner", "target_name")
+USAGE = "usage: plant.py plant|teardown"
+
+# `(argv, stdin text) -> (exit code, stdout, stderr)`.
+RunFn = Callable[[list[str], "str | None"], "tuple[int, str, str]"]
+
+
+class Settings(NamedTuple):
+    cluster: str
+    cluster_location: str
+    project: str
+    agent_namespace: str
+    agent_name: str
+    target_owner: str
+    target_name: str
+
+    @property
+    def target_url(self) -> str:
+        return f"{GITHUB_HOST}/{self.target_owner}/{self.target_name}"
+
+    @property
+    def target_entry(self) -> dict:
+        return {"type": MANAGED_REPO_TYPE, "url": self.target_url}
+
+    @property
+    def state_configmap(self) -> str:
+        return STATE_CONFIGMAP.format(agent=self.agent_name)
+
+    @classmethod
+    def from_env(cls) -> "Settings":
+        read = os.environ.get
+        return cls(
+            cluster=read("SECOND_REPO_HOST_CLUSTER", ""),
+            cluster_location=read("SECOND_REPO_HOST_CLUSTER_LOCATION", ""),
+            project=read("SECOND_REPO_PROJECT", ""),
+            agent_namespace=read("SECOND_REPO_AGENT_NAMESPACE", ""),
+            agent_name=read("SECOND_REPO_AGENT_NAME", ""),
+            target_owner=read("SECOND_REPO_TARGET_OWNER", ""),
+            target_name=read("SECOND_REPO_TARGET_NAME", ""),
+        )
+
+
+def log(message: str) -> None:
+    print(f"[second-managed-repository] {message}", file=sys.stderr, flush=True)
+
+
+def subprocess_run(argv: list[str], stdin: str | None = None) -> tuple[int, str, str]:
+    done = subprocess.run(argv, input=stdin, capture_output=True, text=True, check=False)
+    return done.returncode, done.stdout, done.stderr
+
+
+def github_slug(value: object) -> str | None:
+    """`owner/name`, lowercased, for a GitHub repository in any spelling the
+    agent's `repo_ref.github_slug` accepts: an http(s)/ssh URL or scp remote on
+    a GitHub host, a schemeless host and path, or the bare `owner/name`, with
+    surrounding slashes and a trailing `.git` dropped. None for anything else
+    (another host, another depth), which is never the target repository.
+    """
+    text = str(value or "").strip()
+    if URL_SCHEME_SEPARATOR in text:
+        text = text.split(URL_SCHEME_SEPARATOR, 1)[1]
+    if USERINFO_SEPARATOR in text.split("/", 1)[0]:
+        # `git@github.com:owner/name`, or a user in an authority.
+        _, _, rest = text.partition(USERINFO_SEPARATOR)
+        text = rest.replace(":", "/", 1) if ":" in rest.split("/", 1)[0] else rest
+    host, _, path = text.partition("/")
+    if host.lower() in GITHUB_HOSTS:
+        text = path
+    elif "." in host:
+        return None
+    segments = [segment for segment in text.strip("/").split("/") if segment]
+    if len(segments) != GITHUB_PATH_DEPTH:
+        return None
+    if segments[-1].lower().endswith(GIT_SUFFIX):
+        segments[-1] = segments[-1][: -len(GIT_SUFFIX)]
+    return "/".join(segments).lower()
+
+
+class Stack:
+    def __init__(
+        self,
+        settings: Settings,
+        run: RunFn = subprocess_run,
+        sleep: Callable[[float], None] = time.sleep,
+        now: Callable[[], float] = time.monotonic,
+    ):
+        self.settings = settings
+        self.run = run
+        self.sleep = sleep
+        self.now = now
+        self._kubeconfig_dir: str | None = None
+
+    def check_settings(self) -> None:
+        missing = [name for name in REQUIRED_SETTINGS if not getattr(self.settings, name)]
+        if missing:
+            raise RuntimeError(f"missing settings: {', '.join(missing)}")
+
+    # -- the agent host --------------------------------------------------------
+
+    def kubectl(self, *args: str) -> tuple[int, str, str]:
+        """kubectl against the agent host, on a kubeconfig fetched once per process."""
+        if self._kubeconfig_dir is None:
+            # A directory, not a file: get-credentials refuses to load an
+            # existing empty file and writes a dated backup beside it.
+            self._kubeconfig_dir = tempfile.mkdtemp(prefix=KUBECONFIG_DIR_PREFIX)
+            kubeconfig = str(Path(self._kubeconfig_dir) / KUBECONFIG_FILE)
+            # gcloud writes to the file KUBECONFIG names; `env` scopes it to
+            # this one call, so the runner's own kubeconfig is not touched.
+            code, _, err = self.run([
+                "env", f"KUBECONFIG={kubeconfig}",
+                "gcloud", "container", "clusters", "get-credentials", self.settings.cluster,
+                "--location", self.settings.cluster_location, "--project", self.settings.project, "--quiet",
+            ], None)
+            if code != 0:
+                raise RuntimeError(f"cannot fetch credentials for {self.settings.cluster} in {self.settings.project}: {err.strip()}")
+        kubeconfig = str(Path(self._kubeconfig_dir) / KUBECONFIG_FILE)
+        return self.run(["kubectl", "--kubeconfig", kubeconfig, *args], None)
+
+    def close(self) -> None:
+        if self._kubeconfig_dir is not None:
+            shutil.rmtree(self._kubeconfig_dir, ignore_errors=True)
+            self._kubeconfig_dir = None
+
+    # -- the registration ------------------------------------------------------
+
+    def managed_repos(self) -> list | None:
+        """The ConfigMap's managed_repos list, None when the key is absent or empty."""
+        code, out, err = self.kubectl("-n", self.settings.agent_namespace, "get", "configmap", self.settings.state_configmap, "-o", "json")
+        if code != 0:
+            raise RuntimeError(f"cannot read ConfigMap {self.settings.state_configmap} in {self.settings.agent_namespace}: {err.strip()}")
+        data = (json.loads(out) or {}).get("data") or {}
+        raw = data.get(MANAGED_REPOS_KEY)
+        if raw is None or not str(raw).strip():
+            return None
+        entries = json.loads(raw)
+        if not isinstance(entries, list):
+            raise RuntimeError(f"{MANAGED_REPOS_KEY} in {self.settings.state_configmap} is not a JSON list; refusing to rewrite it")
+        return entries
+
+    def names_target(self, entry: object) -> bool:
+        """The entry is for the target repository, in any spelling the workspace resolves to its slug."""
+        return isinstance(entry, dict) and github_slug(entry.get("url")) == github_slug(self.settings.target_url)
+
+    def is_registration(self, entry: object) -> bool:
+        """The entry is the stack's: the whole entry it writes, its two fields and no other."""
+        return entry == self.settings.target_entry
+
+    def write_managed_repos(self, entries: list) -> None:
+        patch = json.dumps({"data": {MANAGED_REPOS_KEY: json.dumps(entries, separators=JSON_SEPARATORS)}})
+        code, _, err = self.kubectl("-n", self.settings.agent_namespace, "patch", "configmap", self.settings.state_configmap, "--type", "merge", "-p", patch)
+        if code != 0:
+            raise RuntimeError(f"cannot write {MANAGED_REPOS_KEY} in {self.settings.state_configmap}: {err.strip()}")
+
+    def check_registration(self) -> list:
+        """The list as it is, after refusing a state the stack does not write into.
+
+        Read before the write, so a refusal changes nothing. The install must
+        already manage a repository: the case needs a healthy one beside the
+        target, and an entry appended to an empty list would be the first,
+        the one the install treats as its GitOps repository. An entry someone
+        registered for the target with other fields is neither adopted nor
+        removed.
+        """
+        entries = self.managed_repos()
+        others = [entry for entry in entries or [] if not self.names_target(entry)]
+        if not others:
+            raise RuntimeError(f"{MANAGED_REPOS_KEY} in {self.settings.state_configmap} names no other repository; this stack only adds a second one after the install's own")
+        foreign = [entry for entry in entries if self.names_target(entry) and not self.is_registration(entry)]
+        if foreign:
+            raise RuntimeError(f"{MANAGED_REPOS_KEY} in {self.settings.state_configmap} already names {self.settings.target_url} with other fields ({json.dumps(foreign[0])}); this stack did not register it, so it does not write over it")
+        return entries
+
+    def register(self) -> None:
+        entries = self.check_registration()
+        if any(self.is_registration(entry) for entry in entries):
+            log(f"{self.settings.target_url} is already in {MANAGED_REPOS_KEY}; the stack's own entry is kept")
+        else:
+            self.write_managed_repos([*entries, self.settings.target_entry])
+            log(f"registered {self.settings.target_url} last in {MANAGED_REPOS_KEY}")
+        self.wait_for_mounts(present=True)
+
+    def unregister(self) -> None:
+        entries = self.managed_repos()
+        if entries is None:
+            return
+        kept = [entry for entry in entries if not self.is_registration(entry)]
+        if len(kept) != len(entries):
+            self.write_managed_repos(kept)
+            log(f"removed {self.settings.target_url} from {MANAGED_REPOS_KEY}")
+        # Waited for even when this call removed nothing: a teardown that was
+        # stopped after its write left mounts that may still carry the entry.
+        self.wait_for_mounts(present=False)
+
+    def mount_carries_entry(self, target: str, container: str) -> bool | None:
+        """Whether the mounted list holds the stack's own entry; None when it could not be read.
+
+        Parsed, not searched: an entry whose URL extends the stack's carries
+        the URL as text. An unreadable mount ends neither wait.
+        """
+        code, out, _ = self.kubectl(
+            "-n", self.settings.agent_namespace, "exec", target, "-c", container, "--",
+            "cat", f"{GITOPS_STATE_DIR}/{MANAGED_REPOS_KEY}",
+        )
+        if code != 0 or not out.strip():
+            return None
+        try:
+            entries = json.loads(out)
+        except ValueError:
+            return None
+        if not isinstance(entries, list):
+            return None
+        return any(self.is_registration(entry) for entry in entries)
+
+    def wait_for_mounts(self, present: bool) -> None:
+        """Until the broker and the shell sandbox both see the entry, or both no longer do, then the broker's cache window."""
+        agent = self.settings.agent_name
+        pending = [
+            (f"deployment/{BROKER_DEPLOYMENT.format(agent=agent)}", BROKER_CONTAINER),
+            (f"statefulset/{SHELL_STATEFULSET.format(agent=agent)}", SHELL_CONTAINER),
+        ]
+        state = "see" if present else "no longer see"
+        deadline = self.now() + MOUNT_WAIT_S
+        while True:
+            pending = [(target, container) for target, container in pending if self.mount_carries_entry(target, container) is not present]
+            if not pending:
+                break
+            if self.now() >= deadline:
+                names = ", ".join(f"{target} ({container})" for target, container in pending)
+                raise RuntimeError(f"{names} did not {state} {self.settings.target_url} under {GITOPS_STATE_DIR}/{MANAGED_REPOS_KEY} within {MOUNT_WAIT_S}s")
+            self.sleep(MOUNT_POLL_S)
+        log(f"the broker and the shell sandbox {state} the registration; waiting {BROKER_CACHE_S}s for the broker's cache")
+        self.sleep(BROKER_CACHE_S)
+
+    # -- plant and teardown ----------------------------------------------------
+
+    def plant(self) -> None:
+        self.check_settings()
+        self.register()
+
+    def teardown(self) -> bool:
+        """Remove what the plant wrote. True when it is gone from the list and from both mounts."""
+        try:
+            self.check_settings()
+            self.unregister()
+        except Exception as exc:  # noqa: BLE001 -- reported, the destroy fails
+            log(f"ERROR: the teardown failed: {exc}")
+            return False
+        return True
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) != 2 or argv[1] not in ("plant", "teardown"):
+        log(USAGE)
+        return 2
+    stack = Stack(Settings.from_env())
+    try:
+        if argv[1] == "teardown":
+            return 0 if stack.teardown() else 1
+        try:
+            stack.plant()
+        except Exception as exc:  # noqa: BLE001 -- reported, then cleaned up
+            log(f"ERROR: the plant failed: {exc}; removing what it wrote")
+            stack.teardown()
+            return 1
+        return 0
+    finally:
+        stack.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
