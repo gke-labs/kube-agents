@@ -39,9 +39,14 @@ func (s *fakeStream) Identifier() uint32   { return 0 }
 type fakeConnection struct {
 	// failCreate makes the next CreateStream fail without closing the connection.
 	failCreate atomic.Bool
-	remote     chan *fakeStream
-	closeOnce  sync.Once
-	closed     chan bool
+	// closeOnCreate closes the connection and fails the next CreateStream, simulating a
+	// connection dropping mid-dial.
+	closeOnCreate atomic.Bool
+	// blockCreate blocks CreateStream until unblocked or closed, simulating a wedged SPDY conn.
+	blockCreate chan struct{}
+	remote      chan *fakeStream
+	closeOnce   sync.Once
+	closed      chan bool
 }
 
 func newFakeConnection() *fakeConnection {
@@ -49,10 +54,21 @@ func newFakeConnection() *fakeConnection {
 }
 
 func (c *fakeConnection) CreateStream(headers http.Header) (httpstream.Stream, error) {
+	if c.blockCreate != nil {
+		select {
+		case <-c.blockCreate:
+		case <-c.closed:
+			return nil, errors.New("connection closed")
+		}
+	}
 	select {
 	case <-c.closed:
 		return nil, errors.New("connection closed")
 	default:
+	}
+	if c.closeOnCreate.CompareAndSwap(true, false) {
+		_ = c.Close()
+		return nil, errors.New("connection closed")
 	}
 	if c.failCreate.CompareAndSwap(true, false) {
 		return nil, errors.New("stream refused")
@@ -234,10 +250,86 @@ func TestRedialIsBoundedAndDetachedFromTheStartingCallersContext(t *testing.T) {
 	case <-time.After(100 * time.Millisecond):
 	}
 	close(release)
-	if err := <-done; err != nil {
-		t.Fatalf("dial: %v", err)
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled caller DialContext = %v; want context.Canceled", err)
 	}
+	// The shared dial completed and populated the tunnel; a live caller reuses it directly.
+	conn, err := tun.DialContext(context.Background(), "tcp", "")
+	if err != nil {
+		t.Fatalf("sibling dial after shared dial: %v", err)
+	}
+	_ = conn.Close()
 	nextRemote(t, fc)
+}
+
+func TestDialContextTimesOutWedgedCreateStreamAndRecovers(t *testing.T) {
+	wedged := newFakeConnection()
+	wedged.blockCreate = make(chan struct{})
+	t.Cleanup(func() { close(wedged.blockCreate) })
+	healthy := newFakeConnection()
+	tun, calls := fakeTunnel(wedged, healthy)
+	tun.streamTimeout = 60 * time.Millisecond
+
+	conn, err := tun.DialContext(context.Background(), "tcp", "")
+	if err != nil {
+		t.Fatalf("DialContext did not recover from wedged SPDY stream: %v", err)
+	}
+	_ = conn.Close()
+	if *calls != 2 {
+		t.Fatalf("connector calls = %d; want 2 (dropped wedged conn and retried once)", *calls)
+	}
+	select {
+	case <-wedged.CloseChan():
+	default:
+		t.Fatal("wedged connection was not closed after stream timeout")
+	}
+	nextRemote(t, healthy)
+}
+
+func TestDialContextRetriesOnceWhenConnClosesMidDial(t *testing.T) {
+	first := newFakeConnection()
+	first.closeOnCreate.Store(true)
+	second := newFakeConnection()
+	tun, calls := fakeTunnel(first, second)
+
+	conn, err := tun.DialContext(context.Background(), "tcp", "")
+	if err != nil {
+		t.Fatalf("DialContext failed when first conn closed mid-dial: %v", err)
+	}
+	_ = conn.Close()
+	if *calls != 2 {
+		t.Fatalf("connector calls = %d; want 2", *calls)
+	}
+	nextRemote(t, second)
+}
+
+func TestRestartClearsAlreadyClosedConnWithoutRateLimit(t *testing.T) {
+	first, second, third := newFakeConnection(), newFakeConnection(), newFakeConnection()
+	tun, calls := fakeTunnel(first, second, third)
+
+	if _, err := tun.DialContext(context.Background(), "tcp", ""); err != nil {
+		t.Fatal(err)
+	}
+	// First Restart on an open conn sets lastRestart.
+	tun.Restart()
+	if _, err := tun.DialContext(context.Background(), "tcp", ""); err != nil {
+		t.Fatal(err)
+	}
+	// Now second dies immediately within portForwardRestartMinGap; Restart must still clear it.
+	_ = second.Close()
+	tun.Restart()
+	tun.mu.Lock()
+	cleared := tun.conn == nil
+	tun.mu.Unlock()
+	if !cleared {
+		t.Fatal("Restart rate-limited clearing an already-closed connection")
+	}
+	if _, err := tun.DialContext(context.Background(), "tcp", ""); err != nil {
+		t.Fatal(err)
+	}
+	if *calls != 3 {
+		t.Fatalf("connector calls = %d; want 3", *calls)
+	}
 }
 
 func TestAFailedStreamDoesNotDropAnOpenSharedConnection(t *testing.T) {
