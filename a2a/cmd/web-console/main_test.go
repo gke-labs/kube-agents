@@ -1491,18 +1491,38 @@ console.log(JSON.stringify([pills("costs $120/month"), pills("set $pod_name firs
 func TestPageRenderInlineMarkdownTablesHeadingsAndNextChips(t *testing.T) {
 	script := `const SKILL_BY_NAME = {};
 const skillUsage = new Map();
-` + pageJS(t, "LABEL_IGNORABLE", "escapeHtml", "skillInfo", "linkLabelMisnamesHost", "renderInline") + `
+` + pageJS(t, "LABEL_IGNORABLE", "escapeHtml", "skillInfo", "linkLabelMisnamesHost", "renderInline", "cleanPreviewText") + `
 const headingSingleNL = renderInline("### Status\nAll pods Ready.");
+const headingH5 = renderInline("##### Details");
 const bt = String.fromCharCode(96);
 const tableWithCodePipe = renderInline("Summary:\n| Cmd | State |\n| --- | --- |\n| " + bt + "kubectl get po | wc -l" + bt + " | OK |");
+const tableBoldAndEscaped = renderInline("| A | B |\n| :---: | ---: |\n| **a \\| b** | c \\| d |");
+const tableBoldUnescaped = renderInline("| A | B | C |\n| --- | --- | --- |\n| **a | b** | c |");
+const dashlessNotTable = renderInline("| a |\n| |\n| : |");
 const chip = renderInline("[next: check pod logs]");
+const t0 = Date.now();
+renderInline("[next:" + " ".repeat(50000) + "x");
+cleanPreviewText("[".repeat(50000));
+const elapsedMs = Date.now() - t0;
+const parenLink = cleanPreviewText("[logs](https://console.cloud.google.com/logs/query;query=severity%3D(ERROR))");
+const spoofLink = cleanPreviewText("[https://trusted.example/x](https://other.example/y)");
+const adjItalic = cleanPreviewText("_a_ _b_");
 console.log(JSON.stringify({
   headingOK: headingSingleNL.includes('<h4 class="md-heading">Status</h4><p>All pods Ready.</p>'),
+  headingH5OK: headingH5.includes('<h4 class="md-heading">Details</h4>'),
   tableHasTwoCells: (tableWithCodePipe.match(/<td>/g) || []).length === 2 && tableWithCodePipe.includes('<code>kubectl get po | wc -l</code>'),
   tableHasIntro: tableWithCodePipe.includes('<p>Summary:</p><div class="md-table-wrap">'),
+  tableBoldAndEscapedOK: tableBoldAndEscaped.includes('<td><strong>a | b</strong></td><td>c | d</td>'),
+  tableBoldUnescapedNoMisnest: !tableBoldUnescaped.includes('<strong>') && (tableBoldUnescaped.match(/<td>/g) || []).length === 3,
+  dashlessNotTableOK: !dashlessNotTable.includes('<table'),
   chipOK: chip.includes('class="next-step-chip"') && chip.includes('data-next-prompt="check pod logs"'),
+  linearTimeOK: elapsedMs < 2000,
+  parenLinkOK: parenLink === "logs",
+  spoofLinkOK: spoofLink === "[https://trusted.example/x](https://other.example/y)",
+  adjItalicOK: adjItalic === "a b",
 }));`
-	if got, want := runPageJS(t, script), `{"headingOK":true,"tableHasTwoCells":true,"tableHasIntro":true,"chipOK":true}`; got != want {
+	want := `{"headingOK":true,"headingH5OK":true,"tableHasTwoCells":true,"tableHasIntro":true,"tableBoldAndEscapedOK":true,"tableBoldUnescapedNoMisnest":true,"dashlessNotTableOK":true,"chipOK":true,"linearTimeOK":true,"parenLinkOK":true,"spoofLinkOK":true,"adjItalicOK":true}`
+	if got := runPageJS(t, script); got != want {
 		t.Errorf("renderInline markdown/table/chip check = %s, want %s", got, want)
 	}
 }

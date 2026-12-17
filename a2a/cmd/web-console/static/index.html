@@ -5095,11 +5095,11 @@
       // link patterns allow (chatLinkURLPattern), and a label never takes in
       // an earlier [ on the line.
       function renderInline(text) {
-        let html = escapeHtml(String(text).replace(/[\u0000\u0001\u0002]/g, ""));
+        let html = escapeHtml(String(text).replace(/[\u0000\u0001\u0002\u0003]/g, ""));
         // Extract [next: ...] lines while text is strictly escaped plain text
         // so inline code/bold/mentions/links cannot break data-next-prompt.
         const nextChips = [];
-        html = html.replace(/^\[next:\s*([^\n]+?)\]$/gim, (m0, action) => {
+        html = html.replace(/^\[next:[ \t]*(\S[^\n]*?)\]$/gim, (m0, action) => {
           const trimmed = action.trim();
           if (!trimmed) return m0;
           nextChips.push(
@@ -5113,39 +5113,48 @@
           return `\u0000${codeSpans.length - 1}\u0000`;
         });
         const anchors = [];
-        html = html.replace(
-          /\[([^\][\n]+)\]\((https?:\/\/(?:[^\s()\u0000]|\([^\s()\u0000]*\))+)\)/g,
-          (m0, label, href) => {
-            // The check reads the label as written: a code span in it is put
-            // back first, so a URL in backticks is a claim like any other.
-            const written = label.replace(/\u0000(\d+)\u0000/g, (m1, i) => codeSpans[Number(i)]);
-            if (linkLabelMisnamesHost(written, href)) return m0;
-            const shown = label.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
-            anchors.push(
-              `<a href="${href}" target="_blank" rel="noopener noreferrer">${shown}</a>`,
-            );
-            return `\u0001${anchors.length - 1}\u0001`;
-          },
-        );
-        html = html.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
-        html = html.replace(
-          /(^|\s)(@[a-zA-Z0-9_.-]+)/g,
-          '$1<span class="mention-pill">$2</span>',
-        );
-        // A $name becomes a skill pill only when it names a catalog skill or
-        // one the agent reported in this tab, so "$120/month" or a shell
-        // variable like "$pod_name" stays text.
-        html = html.replace(
-          /(^|\s)\$([a-z][a-z0-9_-]{2,63})/g,
-          (m0, pre, name) =>
-            Object.hasOwn(SKILL_BY_NAME, name) || skillUsage.has(name)
-              ? `${pre}<button type="button" class="skill-pill cat-${escapeHtml(skillInfo(name).cat)}" data-skill="${escapeHtml(name)}">&#9889; ${escapeHtml(name)}</button>`
-              : m0,
-        );
+        const formatInline = (src) => {
+          let s = src.replace(
+            /\[([^\][\n]+)\]\((https?:\/\/(?:[^\s()\u0000]|\([^\s()\u0000]*\))+)\)/g,
+            (m0, label, href) => {
+              // The check reads the label as written: a code span in it is put
+              // back first, so a URL in backticks is a claim like any other.
+              const written = label.replace(/\u0000(\d+)\u0000/g, (m1, i) => codeSpans[Number(i)]);
+              if (linkLabelMisnamesHost(written, href)) return m0;
+              const shown = label.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
+              anchors.push(
+                `<a href="${href}" target="_blank" rel="noopener noreferrer">${shown}</a>`,
+              );
+              return `\u0001${anchors.length - 1}\u0001`;
+            },
+          );
+          s = s.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
+          s = s.replace(
+            /(^|\s)(@[a-zA-Z0-9_.-]+)/g,
+            '$1<span class="mention-pill">$2</span>',
+          );
+          // A $name becomes a skill pill only when it names a catalog skill or
+          // one the agent reported in this tab, so "$120/month" or a shell
+          // variable like "$pod_name" stays text.
+          s = s.replace(
+            /(^|\s)\$([a-z][a-z0-9_-]{2,63})/g,
+            (m0, pre, name) =>
+              Object.hasOwn(SKILL_BY_NAME, name) || skillUsage.has(name)
+                ? `${pre}<button type="button" class="skill-pill cat-${escapeHtml(skillInfo(name).cat)}" data-skill="${escapeHtml(name)}">&#9889; ${escapeHtml(name)}</button>`
+                : m0,
+          );
+          return s;
+        };
         const isPipeRow = (l) => /^\s*\|.+\|\s*$/.test(l);
-        const isSepRow = (l) => /^\s*\|[\s:|-]+\|\s*$/.test(l);
+        const isSepRow = (l) => /^\s*\|(?:\s*:?-+:?\s*\|)+\s*$/.test(l);
         const splitCells = (l) =>
-          l.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((c) => c.trim());
+          l
+            .trim()
+            .replace(/\\\|/g, "\u0003")
+            .replace(/^\|/, "")
+            .replace(/\|$/, "")
+            .split("|")
+            .map((c) => formatInline(c.trim().replace(/\u0003/g, "|")));
         const renderBlock = (block) => {
           const rawLines = block.split("\n");
           const parts = [];
@@ -5155,16 +5164,16 @@
             if (para.length === 1 && /^\u0002\d+\u0002$/.test(para[0].trim())) {
               parts.push(para[0].trim());
             } else {
-              parts.push(`<p>${para.join("<br>")}</p>`);
+              parts.push(`<p>${para.map(formatInline).join("<br>")}</p>`);
             }
             para = [];
           };
           for (let idx = 0; idx < rawLines.length; ) {
             const line = rawLines[idx];
-            const hm = line.match(/^#{1,4}\s+(.+)$/);
+            const hm = line.match(/^#{1,6}\s+(.+)$/);
             if (hm) {
               flushPara();
-              parts.push(`<h4 class="md-heading">${hm[1]}</h4>`);
+              parts.push(`<h4 class="md-heading">${formatInline(hm[1])}</h4>`);
               idx++;
               continue;
             }
@@ -5845,10 +5854,13 @@
       function cleanPreviewText(raw) {
         return String(raw || "")
           .replace(/^#{1,6}\s+/gm, "")
-          .replace(/\[([^\]]+)\]\((https?:\/\/[^)]*)\)?/g, "$1")
+          .replace(
+            /\[([^\][\n]+)\]\((https?:\/\/(?:[^\s()]|\([^\s()]*\))+)\)/g,
+            (m0, label, href) => (linkLabelMisnamesHost(label, href) ? m0 : label),
+          )
           .replace(/`([^`]+)`/g, "$1")
           .replace(/\*\*([^*]+)\*\*/g, "$1")
-          .replace(/(^|\s)_([^_]+)_(\s|$)/g, "$1$2$3")
+          .replace(/(^|\s)_([^_]+)_(?=\s|$)/g, "$1$2")
           .replace(/\*\*|__|`/g, "")
           .replace(/\s+/g, " ")
           .trim();
@@ -7383,13 +7395,18 @@
           (s) => s.kind === "console" && s.id && SESSION_ID_RE.test(s.id),
         );
         if (serverConsole.length > 0) {
+          const threadSig = () =>
+            threads.map((t) => `${t.id}\u0000${t.title}\u0000${t.updated}`).join("\n");
+          const beforeSig = threadSig();
           let changed = false;
           for (const s of serverConsole) {
             if (dismissedThreads.has(s.id)) continue;
             const existing = findThread(s.id);
             const rawSubject =
               (s.summary && cleanPreviewText(s.summary.subject)) || "";
-            const serverTitle = rawSubject || s.title || "";
+            const rawTitle = s.title || "";
+            const serverTitle =
+              rawSubject || (/^Web console [a-f0-9]{16,}$/i.test(rawTitle) ? "" : rawTitle);
             const serverUpdated = Math.floor(s.last_active || s.started_at || 0);
             if (!existing) {
               threads.push(
@@ -7420,8 +7437,10 @@
           if (changed) {
             threads.sort((a, b) => (b.updated || 0) - (a.updated || 0));
             capThreads();
-            saveThreads();
-            renderThreads();
+            if (threadSig() !== beforeSig) {
+              saveThreads();
+              renderThreads();
+            }
           }
         }
         const chats = (data.sessions || []).filter((s) => s.kind === "chat");
@@ -8373,6 +8392,9 @@
           updateSideComposer();
           $("side-input").focus();
         } else {
+          if (typeof window !== "undefined" && window.matchMedia && window.matchMedia("(max-width: 768px)").matches) {
+            closeSide();
+          }
           if (view !== "thread") newChat();
           $("prompt-input").value = text;
           updateComposer();
@@ -11769,14 +11791,17 @@
         if (!nextBtn) return;
         const promptText = nextBtn.dataset.nextPrompt || "";
         if (!promptText) return;
-        const inp =
-          nextBtn.closest("#side-body") &&
-          $("side-thread") &&
-          !$("side-thread").hidden &&
-          $("side-input") &&
-          !$("side-input").disabled
-            ? $("side-input")
-            : $("prompt-input");
+        closeArtifactModal();
+        let inp;
+        if (pane.mode === "post" && $("side-input")) {
+          inp = $("side-input");
+        } else {
+          if (typeof window !== "undefined" && window.matchMedia && window.matchMedia("(max-width: 768px)").matches) {
+            closeSide();
+          }
+          if (view !== "thread") newChat();
+          inp = $("prompt-input");
+        }
         if (inp) {
           inp.value = promptText;
           inp.focus();
@@ -12304,6 +12329,10 @@
         if (e.key === PINNED_KEY) {
           loadPinned();
           renderRail();
+        }
+        if (e.key === DISMISSED_THREADS_KEY) {
+          dismissedThreads.clear();
+          for (const id of loadDismissedThreads()) dismissedThreads.add(id);
         }
       });
 
