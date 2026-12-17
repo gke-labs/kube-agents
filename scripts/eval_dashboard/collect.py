@@ -79,6 +79,14 @@ in every case, so a reader of that field alone keeps working; the consumers
 that tell a not-evaluated run from a red one (classify.py, gate_comment.py)
 read `eval_outcome`.
 
+A red run (final line `Failed`, no `NOT EVALUATED`) reads the same artifact
+for one thing: the rungs of its blocking cases (`cases[].rung` where
+`blocking` is true), recorded as `runs[].eval_red_rungs`, integers sorted and
+once each, never the case ids. gate_comment.py tells a judged regression
+(rung 6 alone) from an absolute check by it. A missing or malformed
+artifact, or one naming no blocking case, leaves the field out, and the run
+reads as before.
+
 Release candidates are collected separately and land in `releases[]`, never
 in `runs[]`. post-kube-agents-eval-rc drives the same hack/ci-eval-pr.sh, so
 its build log parses identically -- but a candidate is judged against main's
@@ -409,6 +417,14 @@ PRIVATE_LOG_BUCKETS = links.PRIVATE_LOG_BUCKETS
 EVAL_VERDICT_FILE = "artifacts/eval-verdict.json"
 NOT_EVALUATED_MARKER = "NOT EVALUATED"
 EVAL_OUTCOME_NOT_EVALUATED = "not_evaluated"
+# A red suite's outcome word in eval-verdict.json (scoring.py's SUITE_OUTCOME_RED),
+# its per-case records, and the runs[] field the blocking cases' rungs land in.
+EVAL_OUTCOME_RED = "red"
+EVAL_CASES_KEY = "cases"
+RED_RUNGS_KEY = "eval_red_rungs"
+# The rungs scoring.py's Rung enum has (1-6) and room for a few more; an
+# integer outside this is not the suite's and is dropped.
+MAX_RUNG = 20
 # The artifact's two lists (scoring.py, SuiteVerdict.to_dict). Two writers
 # share the outcome word: weather that took an admitted case or every case
 # names the lost cases under `not_evaluated`; an inject-lane run whose every
@@ -1054,6 +1070,31 @@ def load_eval_verdict(text: str | None) -> dict | None:
     return doc
 
 
+def red_rungs(text: str | None) -> list[int] | None:
+    """The rungs of the blocking cases in a red `eval-verdict.json`, sorted
+    and once each, or None: a missing or malformed file, another outcome, or
+    no blocking case with an integer rung (an aggregate-only red, whose
+    reason names no case). Integers only: the case ids stay on the run page,
+    off the public comment (gate_comment.py)."""
+    if text is None:
+        return None
+    try:
+        doc = json.loads(text)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(doc, dict) or doc.get("outcome") != EVAL_OUTCOME_RED or not isinstance(doc.get(EVAL_CASES_KEY), list):
+        return None
+    rungs = {
+        case.get("rung")
+        for case in doc[EVAL_CASES_KEY]
+        if isinstance(case, dict)
+        and case.get("blocking") is True
+        and type(case.get("rung")) is int
+        and 1 <= case["rung"] <= MAX_RUNG
+    }
+    return sorted(rungs) or None
+
+
 def graded_nothing(doc: dict) -> bool:
     """True for the inject lane's shape of the outcome: nothing under
     `not_evaluated` and something under `not_graded` (NOT_GRADED_KEY). The
@@ -1278,6 +1319,16 @@ def build_run(
             )
         else:
             suite = {"eval_outcome": EVAL_OUTCOME_NOT_EVALUATED, NOT_EVALUATED_KEY: not_evaluated_ids(doc)}
+    elif _EVAL_VERDICT_BY_WORD.get(parsed["eval_verdict"]) == "RED":
+        # A red run: the blocking cases' rungs, so the comment can tell a
+        # judged regression (rung 6) from an absolute check (module
+        # docstring). Left out when the artifact is missing or names none,
+        # which keeps such a run on the comment's existing arms.
+        # One attempt: most red builds before the field have no artifact, and a
+        # miss only leaves the field out.
+        rungs = red_rungs(read(EVAL_VERDICT_FILE))
+        if rungs:
+            suite = {RED_RUNGS_KEY: rungs}
 
     # How the build ended (module docstring). A build that ran has a log and
     # costs no extra read; the two shapes a lost pod leaves -- no log at all,

@@ -441,8 +441,9 @@ from the report: […]`, `… absent from <surface>: […]`), with the quoted
   `outcome` is `not_evaluated` when an admitted case, or every case, lost
   every repetition to infrastructure — the job then exits `2` and its final
   line carries `NOT EVALUATED` between the anchors above. For a build whose
-  final line carries that marker, and only for one, the collector reads that
-  one artifact; when its `outcome` agrees, the run carries
+  final line carries that marker, the collector reads that one artifact for
+  this (a plain red build reads it for `eval_red_rungs` only, below); when its
+  `outcome` agrees, the run carries
   `eval_outcome: "not_evaluated"` and `not_evaluated: [<case id>, ...]`, the
   case ids the suite named. The same outcome and marker also end an
   inject-lane run whose every case was set aside as not graded on its
@@ -479,6 +480,16 @@ before the nightly existed; the nightly's record sits beside them under
 with `runs_on_record: 0`, `pass_rate: null`, `last3: []` on the presubmit
 side.
 
+- `eval_red_rungs` — **optional, additive**: for a red run (final line
+  `Failed`, no `NOT EVALUATED`), the rungs of the blocking cases in the same
+  `eval-verdict.json` (`cases[].rung` where `cases[].blocking` is true),
+  integers sorted and once each: `[6]` is a judged regression alone (a case's
+  graded answers below main's), `[1]`..`[5]` the absolute and per-case rungs.
+  No case ids: they stay on the run page, and the public gate comment
+  (gate_comment.py) reads only this list. Left out when the artifact is
+  missing or malformed, says another outcome, or names no blocking case (an
+  aggregate-only red); a reader treats a missing field as unknown, and the
+  comment then reads the run as it did before the field.
 - `domain` — the top-level `domain:` field of
   `bench/tasks/<name>/task.yaml` **on the checkout the collector runs
   from**; `"unknown"` for a historical task with no yaml (renamed or

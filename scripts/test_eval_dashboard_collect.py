@@ -2936,8 +2936,9 @@ class TestNotEvaluatedRun(unittest.TestCase):
             return plain(name)
 
         run = collect.build_run(BUILD_102_FULL, plain_reader)
-        self.assertNotIn("artifacts/eval-verdict.json", asked, "a plain Failed line costs no extra read")
-        self.assertFalse({"eval_outcome", "not_evaluated"} & set(run))
+        # A plain Failed line reads the artifact once, for its red rungs (#10278); this build has none.
+        self.assertEqual(asked.count("artifacts/eval-verdict.json"), 1, "a plain Failed line costs one read")
+        self.assertFalse({"eval_outcome", "not_evaluated", "eval_red_rungs"} & set(run))
 
     def test_a_line_without_an_agreeing_file_is_a_plain_red_with_a_warning(self):
         inner = collect._dir_reader(NOTEVAL_TESTDATA / BUILD_108_NOT_EVALUATED)
@@ -3049,6 +3050,39 @@ class TestNotEvaluatedRun(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()):
             run = collect.build_run(BUILD_108_NOT_EVALUATED, lambda name: json.dumps(artifact) if name == "artifacts/eval-verdict.json" else inner(name))
         self.assertEqual((run["eval_outcome"], run["not_evaluated"]), ("not_evaluated", ["case-29"]))
+
+    def test_red_rungs(self):
+        def doc(cases, outcome="red"):
+            return json.dumps({"outcome": outcome, "cases": cases})
+
+        self.assertIsNone(collect.red_rungs(None))
+        self.assertIsNone(collect.red_rungs("{"))
+        self.assertIsNone(collect.red_rungs(json.dumps([])))
+        self.assertIsNone(collect.red_rungs(doc([{"case": "a", "rung": 6, "blocking": True}], outcome="green")))
+        self.assertIsNone(collect.red_rungs(json.dumps({"outcome": "red", "cases": "a"})))
+        self.assertIsNone(collect.red_rungs(doc([])), "an aggregate-only red names no blocking case")
+        self.assertEqual(collect.red_rungs(doc([{"case": "a", "rung": 6, "blocking": True}, {"case": "b", "rung": 0, "blocking": False}])), [6])
+        self.assertEqual(
+            collect.red_rungs(doc([{"case": "a", "rung": 6, "blocking": True}, {"case": "b", "rung": 1, "blocking": True},
+                                   {"case": "c", "rung": 6, "blocking": True}])),
+            [1, 6],
+        )
+        # Only integers in range, only blocking cases, and never a case id.
+        self.assertIsNone(collect.red_rungs(doc([{"case": "a", "rung": True, "blocking": True}, {"case": "b", "rung": "6", "blocking": True},
+                                                 {"case": "c", "rung": 99, "blocking": True}, {"case": "d", "rung": 6, "blocking": "yes"},
+                                                 "not-a-case"])))
+
+    def test_a_red_build_records_the_rungs_of_its_blocking_cases(self):
+        inner = collect._dir_reader(TESTDATA / BUILD_102_FULL)
+        verdict = json.dumps({"outcome": "red", "cases": [{"case": "case-02", "rung": 6, "blocking": True}]})
+
+        def reader(name):
+            return verdict if name == "artifacts/eval-verdict.json" else inner(name)
+
+        run = collect.build_run(BUILD_102_FULL, reader)
+        self.assertEqual(run["eval_verdict"], "RED")
+        self.assertEqual(run["eval_red_rungs"], [6])
+        self.assertNotIn("case-02", json.dumps(run["eval_red_rungs"]))
 
     def test_parse_eval_verdict(self):
         self.assertIsNone(collect.parse_eval_verdict(None))
