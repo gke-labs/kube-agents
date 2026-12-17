@@ -154,7 +154,7 @@ not the other.
 
 **In short:** Each console gets one optional block of settings, off by default. The same rules hold for both consoles.
 
-Each console gets one optional block. It has the same shape for both, except `socketLifetime`, which only the A2A console's takes; where it lives differs
+Each console gets one optional block. It has the same shape for both, except `socketLifetime`, which only the A2A console's takes, and `signOutUrl`, which only the web console's takes; where it lives differs
 because the renderers differ.
 
 ```yaml
@@ -206,7 +206,10 @@ Rules that hold for both:
 
 - **Web console:** `webConsole.gateway` in `values.yaml`, with a closed schema. The chart validates
   and renders it; the operator is not involved. The installer and the Terraform module gain no
-  flag for it; an install sets it through the extra Helm values they already accept.
+  flag for it; an install sets it through the extra Helm values they already accept. An optional
+  `signOutUrl` in the block (a path or an `https://` URL, with no `$` because Kubernetes expands
+  `$(NAME)` in a container's environment) puts a "Sign out" link in the page's header that opens
+  the ingress gateway's sign-out address; the console still holds no session.
 - **A2A console:** a new optional field on the `PlatformAgent`, `spec.a2aConsole.gateway`,
   with CEL rules for the "both or neither" and acknowledgement rules, and the chart's
   `platformAgent.a2aConsole.gateway` passing it through. The A2A console has no

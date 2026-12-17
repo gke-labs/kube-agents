@@ -346,12 +346,13 @@ WATCHER_LOG_FILE = "github_repo_watcher.log"
 # it, so a broker restart, which empties the broker's list for a pass, posts
 # nothing twice.
 #
-# The broker keeps the listing by default only on an install whose incident
-# count reads it (`proposal_listing_default_on` in credential_proxy.py): the
-# opt-in INCIDENT_PR_OPT_IN_ENV on and a limit above 0 in INCIDENT_PR_LIMIT_ENV,
-# the session server's two variables, which the operator also renders on the
-# agent pod. On any other install the broker refuses the verb, so the sweep
-# does not send it.
+# The sweep asks only on an install whose incident count reads the listing
+# (`incident_count_runs` in credential_proxy.py): the opt-in
+# INCIDENT_PR_OPT_IN_ENV on and a limit above 0 in INCIDENT_PR_LIMIT_ENV, the
+# session server's two variables, which the operator also renders on the agent
+# pod. On any other install nothing counts from the listing, and where the
+# readings sweep is off too the broker keeps none and refuses the verb, so the
+# sweep does not send it.
 INCIDENT_PR_OPT_IN_ENV = "INCIDENT_TRIAGE_OPEN_PULL_REQUEST"
 INCIDENT_PR_OPT_IN_ON = "true"
 INCIDENT_PR_LIMIT_ENV = "INCIDENT_TRIAGE_MAX_OPEN_PULL_REQUESTS"
@@ -4749,7 +4750,7 @@ def sweep_memory_dream(
 
 
 def _listing_is_counted_from() -> bool:
-    """Whether this install's incident count reads the listing, which is when the broker keeps one by default."""
+    """Whether this install's incident count reads the listing; the broker keeps one by default wherever it does."""
     if os.environ.get(INCIDENT_PR_OPT_IN_ENV, "").strip().lower() != INCIDENT_PR_OPT_IN_ON:
         return False
     try:
@@ -4839,9 +4840,9 @@ def sweep_listing_none(dry_run: bool = False, now: datetime | None = None) -> Sw
     line is posted at the first tick after.
 
     An install whose incident count does not read the listing is not asked:
-    the broker keeps none there and would refuse. An install that has the
-    listing switched off is asked, and the broker's answer that it is off
-    posts and logs nothing. The broker's answer comes
+    nothing there counts from it, and a broker that keeps none would refuse.
+    An install that has the listing switched off is asked, and the broker's
+    answer that it is off posts and logs nothing. The broker's answer comes
     from memory and calls no forge. A broker that cannot answer is not this
     sweep's notice to post: the sweeps that need the forge report that, so
     this one stays quiet and tries on the next tick.
