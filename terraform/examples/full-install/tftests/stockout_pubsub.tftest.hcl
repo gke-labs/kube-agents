@@ -2,8 +2,9 @@
 # grant names the derived Logging service agent (or override) rather than
 # reading writer_identity off the sink, time_sleep timers enforce apply-side
 # identity propagation and destroy-side drain waits, and the sink postcondition
-# catches any writer_identity mismatch. Providers mocked and gke_cluster fixed,
-# as in storage_size.tftest.hcl.
+# catches any writer_identity mismatch. The last two runs hold the sink filter
+# against the plugin's install.sh. Providers mocked and gke_cluster fixed, as in
+# storage_size.tftest.hcl.
 
 mock_provider "google" {
   mock_resource "google_service_account" {
@@ -240,4 +241,45 @@ run "stockout_multi_unit_and_non_duration_strings_are_refused" {
     var.stockout_pubsub_sink_drain_duration,
     var.stockout_pubsub_logging_identity_propagation_duration,
   ]
+}
+
+# The sink filter. By default it is the FILTER line of the plugin's install.sh,
+# with the cluster's name (the two replace calls write the filter the way that
+# line spells it). With stockout_pubsub_sink_test_log_only it takes the
+# test-stockout log alone, and the cluster and message parts stay the same.
+run "stockout_sink_filter_default_is_the_filter_of_the_plugin_installer" {
+  command = plan
+
+  assert {
+    condition     = startswith(google_logging_project_sink.stockout_alerts[0].filter, "(log_id(\"test-stockout\") OR log_id(\"container.googleapis.com/cluster-autoscaler-visibility\")) AND (resource.labels.cluster_name=\"c\" OR ")
+    error_message = "by default the sink must export the test-stockout log and the cluster autoscaler's visibility log: ${google_logging_project_sink.stockout_alerts[0].filter}"
+  }
+
+  assert {
+    condition     = strcontains(file("../../../agentplugins/gke-stockout-investigator/install.sh"), "\nFILTER=\"${replace(replace(google_logging_project_sink.stockout_alerts[0].filter, "\"", "\\\""), "cluster_name=\\\"c\\\"", "cluster_name=\\\"$${CLUSTER_NAME}\\\"")}\"\n")
+    error_message = "the default sink filter must be the FILTER line of agentplugins/gke-stockout-investigator/install.sh: ${google_logging_project_sink.stockout_alerts[0].filter}"
+  }
+}
+
+run "stockout_sink_filter_test_log_only_drops_the_autoscaler_log" {
+  command = plan
+
+  variables {
+    stockout_pubsub_sink_test_log_only = true
+  }
+
+  assert {
+    condition     = startswith(google_logging_project_sink.stockout_alerts[0].filter, "log_id(\"test-stockout\") AND (resource.labels.cluster_name=\"c\" OR ")
+    error_message = "with stockout_pubsub_sink_test_log_only the sink must export the test-stockout log alone: ${google_logging_project_sink.stockout_alerts[0].filter}"
+  }
+
+  assert {
+    condition     = !strcontains(google_logging_project_sink.stockout_alerts[0].filter, "cluster-autoscaler-visibility")
+    error_message = "with stockout_pubsub_sink_test_log_only the sink must not name the cluster autoscaler's visibility log: ${google_logging_project_sink.stockout_alerts[0].filter}"
+  }
+
+  assert {
+    condition     = strcontains(file("../../../agentplugins/gke-stockout-investigator/install.sh"), "\nFILTER=\"${replace(replace("(log_id(\"test-stockout\") OR log_id(\"container.googleapis.com/cluster-autoscaler-visibility\"))${trimprefix(google_logging_project_sink.stockout_alerts[0].filter, "log_id(\"test-stockout\")")}", "\"", "\\\""), "cluster_name=\\\"c\\\"", "cluster_name=\\\"$${CLUSTER_NAME}\\\"")}\"\n")
+    error_message = "stockout_pubsub_sink_test_log_only must change the log part of the filter only: ${google_logging_project_sink.stockout_alerts[0].filter}"
+  }
 }
