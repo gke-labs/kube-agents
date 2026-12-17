@@ -483,6 +483,22 @@ func TestWriteTokenUnavailableStaysWhereAPassCannotTell(t *testing.T) {
 		t.Errorf("a refused GitHub forge counts as known: %+v", state)
 	}
 
+	// A declaration that does not resolve (both spellings are set): the policy
+	// sync stops, and the pass cannot tell. The host of such a declaration
+	// reads as github.com, so the pass does not take it for another host's
+	// install and remove the condition.
+	unresolved := f.stored()
+	unresolved.Spec.Integration = &agentv1alpha1.PlatformAgentIntegrationSpec{IntegrationSpec: agentv1alpha1.IntegrationSpec{
+		GitHub: &agentv1alpha1.GitHubSpec{Org: writeTokenOrg},
+		Forges: []agentv1alpha1.ForgeSpec{{Name: "github", Provider: agentv1alpha1.GitProviderGitHub, Namespace: writeTokenOrg}},
+	}}
+	if _, err := unresolved.Spec.Integration.ResolveGit(); err == nil {
+		t.Fatalf("the test's declaration with both spellings resolves")
+	}
+	if state := f.r.writeTokenUnavailableStatus(ctx, unresolved); state.known {
+		t.Errorf("a git integration that does not resolve counts as known: %+v", state)
+	}
+
 	// Validation refuses a context repository, which the organisation is not
 	// read from: the policy sync runs, and the pass tells as the sync does.
 	outside := f.stored()
