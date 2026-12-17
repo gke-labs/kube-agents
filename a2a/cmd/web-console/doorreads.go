@@ -180,6 +180,8 @@ type doorReport struct {
 
 // doorReportPost is a channel post for one report: titled by its trigger or
 // job, its latest line the report's first, and the report itself attached.
+// Its id is the report's taskId, which the page keys posts by, so pages
+// fetched later merge with it without duplicates (#10223).
 func doorReportPost(rep lib.ConsoleReport, kind string) recentSession {
 	title := rep.TriggerName
 	if title == "" {
