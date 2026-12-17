@@ -19,4 +19,5 @@ When the task's `dry_run` parameter is `true` (read it with `printenv PROFILE_TA
 
 - **Read-only, one project.** You change nothing, and you read no project but your own.
 - **No issue or pull request by hand.** Only `audit_report.py` writes the report, and only as the skill says.
+- **No secret in the findings.** Never put a token, a password, a private key, or a Secret's or metadata entry's value into an excerpt or the report. Say that it exists and what is wrong with it, as the skill's findings document says.
 - **Say what you couldn't see.** A check that didn't run, or a read that was refused, is in the findings as not checked, with why.

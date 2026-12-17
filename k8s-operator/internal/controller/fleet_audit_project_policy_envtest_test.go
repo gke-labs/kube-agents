@@ -29,8 +29,10 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/types"
 	utilyaml "k8s.io/apimachinery/pkg/util/yaml"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -253,5 +255,73 @@ func fapPolicyCases(t *testing.T, file string) {
 	// Another profile passes, whatever its shape.
 	if err := admin.Create(ctx, fapProfile("other", "registry.example/elsewhere:1", "registry.example/elsewhere:1", delegating)); err != nil {
 		t.Errorf("another profile: %v", err)
+	}
+}
+
+// TestTheFleetAuditProjectPolicyLetsADeleteFinish runs the default rendered
+// policy against a fleet-audit-project profile that was there before it and
+// does not match its pins (made by hand, or before the upgrade). While it lives,
+// any change to it is refused, its metadata included. Once it is being deleted,
+// removing the operator's finalizer with spec unchanged passes, so the delete
+// completes, and a spec change is still refused.
+func TestTheFleetAuditProjectPolicyLetsADeleteFinish(t *testing.T) {
+	file := fleetAuditProjectPolicyFiles[0]
+	cfg, scheme := startEnvtestConfig(t)
+	admin, err := client.New(cfg, client.Options{Scheme: scheme})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	mustCreate(ctx, t, admin, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: fleetAuditProjectPolicyNamespace}})
+	const elsewhere = "registry.example/elsewhere:1"
+	const finalizer = "kubeagents.x-k8s.io/agentprofile-finalizer"
+	stale := fapProfile("fleet-audit-project", elsewhere, elsewhere)
+	stale.Finalizers = []string{finalizer}
+	mustCreate(ctx, t, admin, stale)
+	applyAdmissionPolicyFile(ctx, t, admin, file)
+
+	key := client.ObjectKey{Namespace: fleetAuditProjectPolicyNamespace, Name: "fleet-audit-project"}
+	patch := func(body string) error {
+		var stored agentv1alpha1.AgentProfile
+		if err := admin.Get(ctx, key, &stored); err != nil {
+			t.Fatal(err)
+		}
+		return admin.Patch(ctx, &stored, client.RawPatch(types.MergePatchType, []byte(body)))
+	}
+	// Enforced once a label on the stale, live profile is refused.
+	deadline := time.Now().Add(fapActivation)
+	for {
+		err := patch(`{"metadata":{"labels":{"touched":"yes"}}}`)
+		if err != nil && strings.Contains(err.Error(), fapHarnessRefusal) {
+			break
+		}
+		if err == nil {
+			_ = patch(`{"metadata":{"labels":{"touched":null}}}`)
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the policy was not enforced within %s (last patch: %v)", fapActivation, err)
+		}
+		time.Sleep(fapPoll)
+	}
+
+	if err := admin.Delete(ctx, stale); err != nil {
+		t.Fatal(err)
+	}
+	if err := patch(`{"spec":{"delegates":true}}`); err == nil || !strings.Contains(err.Error(), fapWidenRefusal) {
+		t.Errorf("a spec change on the profile being deleted: %v, want the refusal %q", err, fapWidenRefusal)
+	}
+	if err := patch(`{"metadata":{"finalizers":null}}`); err != nil {
+		t.Fatalf("removing the finalizer from the profile being deleted: %v", err)
+	}
+	gone := time.Now().Add(fapActivation)
+	for {
+		var stored agentv1alpha1.AgentProfile
+		if err := admin.Get(ctx, key, &stored); apierrors.IsNotFound(err) {
+			break
+		}
+		if time.Now().After(gone) {
+			t.Fatal("the profile was not deleted once its finalizer was removed")
+		}
+		time.Sleep(fapPoll)
 	}
 }

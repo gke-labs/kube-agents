@@ -32,8 +32,11 @@ object being deleted (the operator's finalizer removal). It ships wherever the
 chart ships admission policies, whether or not the profile is enabled, so a
 hand-made profile of that name is held to the same shape.
 
-tests/test_chart_fleet_audit_project_policy.py holds the policy to the profile
-the chart renders, and evaluates its expressions on admitted and refused specs.
+tests/test_chart_fleet_audit_project_policy.py holds the envtest's rendered
+copies of this template equal to `helm template`, and
+k8s-operator/internal/controller/fleet_audit_project_policy_envtest_test.go runs
+those copies in a real API server on admitted and refused specs. Neither feeds
+the profile the chart renders to the policy: the envtest builds its own.
 
 Requires Kubernetes >= 1.30, where ValidatingAdmissionPolicy reached v1.
 */}}
