@@ -76,7 +76,7 @@ func gatewayHealthDetail(err error) string {
 // had no snapshot. A refused token gets the same with the gateway's word for
 // why. A gateway that doesn't answer reads as unreachable.
 func (s *server) readGatewayScope(ctx context.Context, token string, now time.Time) scopeResponse {
-	out := s.readGatewayScopeAnswer(ctx, token, now)
+	out, verified := s.readGatewayScopeAnswer(ctx, token, now)
 	// The event watcher block comes from the PlatformAgent (#10224), from a
 	// cached reading that never holds this load (cachedWatcherSource). An
 	// unreachable gateway wins: the page's watcher reads as unreachable with
@@ -90,7 +90,11 @@ func (s *server) readGatewayScope(ctx context.Context, token string, now time.Ti
 	default:
 		if w, ok := watcherFromSource(*src); ok {
 			out.EventWatcher = w
-			if list, more, current := watcherUnmonitored(*src, w, time.Now()); current {
+			// Cluster names only for a person the gateway accepted, who
+			// was given the scope: the list is read with the console's own
+			// ServiceAccount, and a page with no login (or a refused one)
+			// gets counts, as the environment card shows them, not names.
+			if list, more, current := watcherUnmonitored(*src, w, time.Now()); current && verified {
 				markUnmonitored(&out, list, more)
 			}
 		}
@@ -98,13 +102,14 @@ func (s *server) readGatewayScope(ctx context.Context, token string, now time.Ti
 	return out
 }
 
-// readGatewayScopeAnswer is the page from the gateway's scope answer alone.
-func (s *server) readGatewayScopeAnswer(ctx context.Context, token string, now time.Time) scopeResponse {
+// readGatewayScopeAnswer is the page from the gateway's scope answer alone,
+// and whether the gateway accepted the login and answered with a scope.
+func (s *server) readGatewayScopeAnswer(ctx context.Context, token string, now time.Time) (scopeResponse, bool) {
 	if token == "" {
 		h := s.gatewayHealth(ctx)
 		out := gatewayScopeResponse(s.cfg, nil, h.Healthy, h.Detail, now)
 		out.Notice = scopeNeedsLoginNotice
-		return out
+		return out, false
 	}
 	ans, err := s.door.read(ctx, lib.ConsoleReadScope, lib.ConsoleReadAsk{Token: token}, consoleScopeReadTimeout)
 	var refusal *consoleReadRefusal
@@ -114,19 +119,19 @@ func (s *server) readGatewayScopeAnswer(ctx context.Context, token string, now t
 		if ans.Scope.ClustersTruncated || ans.Scope.ProjectsTruncated {
 			out.Notice = scopeTruncatedNotice
 		}
-		return out
+		return out, true
 	case err == nil:
 		// An answer with neither a scope nor a code: the gateway is up.
 		out := gatewayScopeResponse(s.cfg, nil, true, gatewayHealthyDetail, now)
 		out.Notice = scopeMissingNotice
-		return out
+		return out, false
 	case errors.As(err, &refusal):
 		// The gateway answered, so it is up; the scope is what it refused.
 		out := gatewayScopeResponse(s.cfg, nil, true, gatewayHealthyDetail, now)
 		out.Notice = scopeRefusedNoticePrefix + refusal.Message
-		return out
+		return out, false
 	default:
-		return gatewayScopeResponse(s.cfg, nil, false, gatewayHealthDetail(err), now)
+		return gatewayScopeResponse(s.cfg, nil, false, gatewayHealthDetail(err), now), false
 	}
 }
 

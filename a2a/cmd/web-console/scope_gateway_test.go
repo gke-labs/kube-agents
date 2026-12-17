@@ -671,3 +671,28 @@ console.log(JSON.stringify({
 		t.Fatalf("roster = %s, want %s", got, want)
 	}
 }
+
+// Cluster names reach only a person the gateway accepted: with no login, or a
+// refused one, the page shows the watcher's counts and names no cluster,
+// though the console's own read of the list is current.
+func TestTheUnwatchedClustersAreNamedOnlyToAnAcceptedLogin(t *testing.T) {
+	srv := gatewayServer(t, func(op string, ask lib.ConsoleReadAsk) lib.ConsoleReadAnswer {
+		if op != lib.ConsoleReadScope {
+			return lib.ConsoleReadAnswer{}
+		}
+		if ask.Token != "Bearer good" {
+			return lib.ConsoleReadAnswer{Code: lib.ConsoleReadRefused, Message: "your login was refused"}
+		}
+		return lib.ConsoleReadAnswer{Scope: &lib.ConsoleScope{Present: true, Projects: []lib.ConsoleScopeProject{{ID: "proj-a1", Via: []string{"explicit"}}}, Clusters: []lib.ScopeCluster{}}}
+	})
+	warmWatcher(srv, freshUnmonitored([]unmonitoredCluster{{Project: "proj-a1", Location: "l", Cluster: "secret-cluster"}}, 0, time.Now()))
+	for _, token := range []string{"", "Bearer bad"} {
+		got := getJSON[scopeResponse](t, srv, "/api/scope", token)
+		if strings.Contains(got.EventWatcher.Detail, "secret-cluster") || got.EventWatcher.ClustersTotal != 4 {
+			t.Fatalf("token %q: watcher %+v; want counts and no cluster name", token, got.EventWatcher)
+		}
+	}
+	if got := getJSON[scopeResponse](t, srv, "/api/scope", "Bearer good"); !strings.Contains(got.EventWatcher.Detail, "secret-cluster") {
+		t.Fatalf("accepted login: detail %q, want the cluster named", got.EventWatcher.Detail)
+	}
+}
