@@ -254,7 +254,7 @@ func (g *Gateway) stopCardsAs(ctx context.Context, rec *SessionRecord, authority
 	case quiet, voice.SlackStop:
 	case cardStopPlaceholderOn(backend):
 		if statusMsgID, err = g.adapter.Post(rec.Key, cardStopPlaceholder); err != nil {
-			g.log.Error("card stop placeholder post failed", "conversation", rec.Key, "err", err)
+			g.log.Error("card stop placeholder post failed", "conversation", rec.Key, lib.LogKeyTask, taskID, correlationAttr(correlationID), "err", err)
 			statusMsgID = ""
 		}
 	default:
@@ -271,7 +271,7 @@ func (g *Gateway) stopCardsAs(ctx context.Context, rec *SessionRecord, authority
 		g.log.Error("task index write failed", lib.LogKeyTask, taskID, correlationAttr(correlationID), "err", err)
 	}
 	if err := g.reg.Put(ctx, rec); err != nil {
-		g.log.Error("session record write failed", "conversation", rec.Key, "err", err)
+		g.log.Error("session record write failed", "conversation", rec.Key, lib.LogKeyTask, taskID, correlationAttr(correlationID), "err", err)
 	}
 	if err := g.client.Publish(ctx, lib.TaskInSubject(addressee, taskID), env); err != nil {
 		notStarted("publish failed", err)
@@ -513,7 +513,7 @@ func (g *Gateway) cardStopTimedOut(conversation, taskID string, authority Author
 	}
 	g.abandonCardStop(ctx, rec, authority, cardStopOutcomeTimedOut)
 	if err := withRetry(kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
-		g.log.Error("session record write failed", "conversation", rec.Key, "err", err)
+		g.log.Error("session record write failed", "conversation", rec.Key, lib.LogKeyTask, taskID, correlationAttr(rec.correlationFor(taskID)), "err", err)
 	}
 }
 
@@ -537,7 +537,7 @@ func (g *Gateway) expireCardStop(ctx context.Context, rec *SessionRecord, author
 	// Written here as well as at the end of the turn: a turn that returns
 	// before its write would give the control up again on the next one.
 	if err := g.reg.Put(ctx, rec); err != nil {
-		g.log.Error("session record write failed", "conversation", rec.Key, "err", err)
+		g.log.Error("session record write failed", "conversation", rec.Key, lib.LogKeyTask, run.TaskID, correlationAttr(run.CorrelationID), "err", err)
 	}
 }
 
