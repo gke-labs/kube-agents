@@ -167,7 +167,7 @@ func TestAChannelIsTheGatewaysReportsWithTheDoorOn(t *testing.T) {
 	fakeReadRoute(t, s.ClientURL(), func(op string, ask lib.ConsoleReadAsk) lib.ConsoleReadAnswer {
 		gotOp, gotAsk = op, ask
 		return lib.ConsoleReadAnswer{More: true, Reports: []lib.ConsoleReport{
-			{JobKey: "daily-audit", TaskID: "task-9", FinishedAt: doorAsked, State: "completed", Origin: "builtin", Text: "All clear.\nNothing changed.", Truncated: true},
+			{JobKey: "daily-audit", TriggerName: "Daily audit", TaskID: "task-9", FinishedAt: doorAsked, State: "completed", Origin: "builtin", Text: "All clear.\nNothing changed.", Truncated: true},
 		}}
 	})
 	_, srv := setupServer(t)
@@ -194,8 +194,8 @@ func TestAChannelIsTheGatewaysReportsWithTheDoorOn(t *testing.T) {
 		t.Fatalf("answer = %+v", got)
 	}
 	p := got.Posts[0]
-	if p.ID != "task-9" || p.Title != "daily-audit" || p.Kind != kindScheduled || p.Summary == nil || p.Summary.Latest != "All clear." ||
-		p.Report == nil || p.Report.Text != "All clear.\nNothing changed." || !p.Report.Truncated || p.LastActive == nil {
+	if p.ID != "task-9" || p.Title != "Daily audit" || p.Kind != kindScheduled || p.Summary == nil || p.Summary.Latest != "All clear." ||
+		p.Report == nil || p.Report.JobKey != "daily-audit" || p.Report.Text != "All clear.\nNothing changed." || !p.Report.Truncated || p.LastActive == nil {
 		t.Fatalf("post = %+v report %+v summary %+v", p, p.Report, p.Summary)
 	}
 
@@ -267,5 +267,16 @@ func TestDoorRecentWithoutALoginAndANonConsoleTranscript(t *testing.T) {
 	}
 	if n := asked.Load(); n != 0 {
 		t.Fatalf("the route was asked %d times", n)
+	}
+}
+
+func TestADoorReportPostIsTitledByItsTriggerElseItsJobAndCarriesTheJobKey(t *testing.T) {
+	named := doorReportPost(lib.ConsoleReport{JobKey: "job-1", TriggerName: "Weekly audit", TaskID: "t1"}, kindScheduled)
+	if named.Title != "Weekly audit" || named.Report.JobKey != "job-1" {
+		t.Fatalf("named: title %q jobKey %q", named.Title, named.Report.JobKey)
+	}
+	bare := doorReportPost(lib.ConsoleReport{JobKey: "job-2", TaskID: "t2"}, kindEventTriage)
+	if bare.Title != "job-2" || bare.Report.JobKey != "job-2" {
+		t.Fatalf("bare: title %q jobKey %q", bare.Title, bare.Report.JobKey)
 	}
 }

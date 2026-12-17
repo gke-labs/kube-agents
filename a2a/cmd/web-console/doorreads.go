@@ -180,6 +180,10 @@ func writeDoorReadError(w http.ResponseWriter, err error) {
 // pane in place of a transcript (the agent API door's session the run had
 // is not the gateway's; #10222 tracks a transcript source).
 type doorReport struct {
+	// JobKey is the report record's jobKey verbatim (the post's title is the
+	// trigger's name when it has one), so a read keyed by the record, such as
+	// #10222's run op, can name it.
+	JobKey    string `json:"jobKey"`
 	Text      string `json:"text"`
 	Truncated bool   `json:"truncated,omitempty"`
 	State     string `json:"state,omitempty"`
@@ -203,7 +207,7 @@ func doorReportPost(rep lib.ConsoleReport, kind string) recentSession {
 		ID: rep.TaskID, Title: title, Kind: kind,
 		StartedAt: &at, LastActive: &at, MessageCount: &one,
 		Summary: &sessionSummary{Subject: title, Latest: clip(latest, statusLineRunes)},
-		Report:  &doorReport{Text: rep.Text, Truncated: rep.Truncated, State: rep.State, Status: rep.Status, Origin: rep.Origin},
+		Report:  &doorReport{JobKey: rep.JobKey, Text: rep.Text, Truncated: rep.Truncated, State: rep.State, Status: rep.Status, Origin: rep.Origin},
 	}
 }
 
