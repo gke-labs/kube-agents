@@ -58,6 +58,14 @@ class _FakeAdminHandler(http.server.BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         length = int(self.headers.get("Content-Length", "0"))
         body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+        if "refuse_with" in self.state:
+            raw = self.state["refuse_with"].encode("utf-8")
+            self.send_response(404)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
         if self.path == "/admin/config":
             unknown = sorted(set(body) - self.config_keys)
             if unknown:
@@ -84,10 +92,7 @@ class _FakeAdminHandler(http.server.BaseHTTPRequestHandler):
 
 class MockFleetRunnerTest(unittest.TestCase):
     def test_shipped_profiles_load_and_match_fleet_config_schema(self) -> None:
-        config_go = (mock_fleet.REPO_ROOT / "mocks" / "fleet" / "config.go").read_text(
-            encoding="utf-8"
-        )
-        known_json_fields = set(re.findall(r'`json:"([^",]+)', config_go))
+        known_json_fields = _fleet_config_keys()
         self.assertIn("pubsub_node_lease_ratio", known_json_fields)
 
         for name, expected_clusters in [("small", 10), ("medium-250", 250), ("large-2500", 2500)]:
@@ -229,6 +234,7 @@ class MockFleetRunnerTest(unittest.TestCase):
 
 
 HUGE_INT = 10**400
+DEEP_NESTING = 200_000
 
 GOOD_MEASUREMENTS = {
     "restarts": 0,
@@ -274,6 +280,7 @@ class ProfileValidationTest(unittest.TestCase):
             "a throttle with a fraction": {"chaos": {"throttle_every_n": 0.9}},
             "a throttle under fleet": {"fleet": {"clusters": 1, "throttle_every_n": 7}},
             "a null batch size": {"fleet": {"clusters": 1, "pubsub_batch_bytes": None}},
+            "a limit with a line break": {"thresholds": {"tier1_stability": {"max_restarts": "a\nb"}}},
             "a limit too large for a float": {"thresholds": {"tier1_stability": {"max_restarts": HUGE_INT}}},
         }
         for name, extra in cases.items():
@@ -472,6 +479,43 @@ class MainExitCodeTest(unittest.TestCase):
         self.assertTrue(err.startswith(mock_fleet.ERROR_PREFIX))
         self.assertIn("is not YAML", err)
         self.assertEqual(len(err.strip().splitlines()), 1)
+
+    def test_a_fleet_value_with_no_json_form_exits_2(self) -> None:
+        # YAML reads these as a date, bytes and a float that is not finite; JSON carries none of them.
+        for name, value in {"a date": "2020-01-01", "bytes": "!!binary aGk=", "a NaN": ".nan", "infinity": ".inf"}.items():
+            with self.subTest(name):
+                bad = self._write("p.yaml", f"fleet:\n  clusters: 1\n  extra: {value}\n")
+                code, out, err = self._main("--profile", bad, "--dry-run")
+                self.assertEqual((code, out), (mock_fleet.EXIT_USAGE, ""))
+                self.assertIn("no JSON form", err)
+                self.assertEqual(len(err.strip().splitlines()), 1)
+                code, out, err = self._main("--profile", bad, "--admin-url", self.url)
+                self.assertEqual((code, out), (mock_fleet.EXIT_USAGE, ""))
+        self.assertNotIn("applies", _FakeAdminHandler.state)
+
+    def test_a_measurements_file_nested_too_deep_exits_2(self) -> None:
+        deep = self._write("deep.json", '{"a": ' + "[" * DEEP_NESTING + "]" * DEEP_NESTING + "}")
+        code, out, err = self._main(
+            "--profile", "small", "--admin-url", self.url, "--grade-only", "--measurements", deep
+        )
+        self.assertEqual((code, out), (mock_fleet.EXIT_USAGE, ""))
+        self.assertTrue(err.startswith(mock_fleet.ERROR_PREFIX))
+        self.assertEqual(len(err.strip().splitlines()), 1)
+
+    def test_an_error_page_with_line_breaks_is_one_line(self) -> None:
+        _FakeAdminHandler.state["refuse_with"] = "<html>\n<body>\nnot here\n</body>\n</html>\n"
+        code, out, err = self._main("--profile", "small", "--admin-url", self.url)
+        self.assertEqual((code, out), (mock_fleet.EXIT_USAGE, ""))
+        self.assertIn("not here", err)
+        self.assertEqual(len(err.strip().splitlines()), 1)
+
+    def test_chaos_keeps_a_retry_time_the_profile_sets(self) -> None:
+        with_retry = self._write("p.yaml", json.dumps({"fleet": {"clusters": 1, "retry_after_seconds": 9}}))
+        without = self._write("q.yaml", json.dumps({"fleet": {"clusters": 1}}))
+        _, out, _ = self._main("--profile", with_retry, "--chaos", "--dry-run")
+        self.assertEqual(json.loads(out)["config"]["retry_after_seconds"], 9)
+        _, out, _ = self._main("--profile", without, "--chaos", "--dry-run")
+        self.assertEqual(json.loads(out)["config"]["retry_after_seconds"], mock_fleet.CHAOS_RETRY_AFTER_SECONDS)
 
     def test_a_nested_nan_in_the_file_fails_the_limit_and_prints_the_verdict(self) -> None:
         measurements = self._write(

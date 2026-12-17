@@ -79,6 +79,10 @@ class TestScript(unittest.TestCase):
                 parts = split_reply(text)
                 self.assertEqual(len(parts), DEFAULT_SSE_CHUNKS)
                 self.assertEqual("".join(parts), text)
+        for length in range(DEFAULT_SSE_CHUNKS, 4 * DEFAULT_SSE_CHUNKS):
+            parts = split_reply("x" * length)
+            self.assertEqual(len(parts), DEFAULT_SSE_CHUNKS, length)
+            self.assertTrue(all(parts), length)
         self.assertEqual(split_reply("ab"), ["a", "b"])
         self.assertEqual(split_reply(""), [])
 

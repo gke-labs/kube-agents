@@ -38,6 +38,8 @@ KEY_TOOLS = "tools"
 LIST_OF_OBJECTS_KEYS = (KEY_MESSAGES, KEY_TOOLS)
 KEY_COMMAND = "command"
 KEY_ERROR = "error"
+NOT_FOUND_MESSAGE = "not found"
+ENCODING_UTF8 = "utf-8"
 HEADER_CONNECTION = "Connection"
 CONNECTION_CLOSE = "close"
 HEADER_TRANSFER_ENCODING = "Transfer-Encoding"
@@ -154,8 +156,9 @@ def decide_response(payload: dict[str, Any]) -> tuple[str, list[dict[str, Any]] 
 
 def split_reply(text: str) -> list[str]:
     """Split a reply into DEFAULT_SSE_CHUNKS pieces, or one per character when it is shorter."""
-    step = max(1, -(-len(text) // DEFAULT_SSE_CHUNKS))
-    return [text[i : i + step] for i in range(0, len(text), step)]
+    count = min(DEFAULT_SSE_CHUNKS, len(text))
+    bounds = [len(text) * i // count for i in range(count + 1)] if count else []
+    return [text[start:end] for start, end in zip(bounds, bounds[1:])]
 
 
 def make_handler(
@@ -169,7 +172,7 @@ def make_handler(
             return
 
         def _send_json(self, code: int, obj: dict[str, Any]) -> None:
-            raw = json.dumps(obj).encode("utf-8")
+            raw = json.dumps(obj).encode(ENCODING_UTF8)
             self.send_response(code)
             self.send_header("Content-Type", CONTENT_TYPE_JSON)
             self.send_header("Content-Length", str(len(raw)))
@@ -201,11 +204,11 @@ def make_handler(
             elif self.path == STATS_PATH:
                 self._send_json(HTTPStatus.OK, state.snapshot())
             else:
-                self._send_json(HTTPStatus.NOT_FOUND, {KEY_ERROR: "not found"})
+                self._send_json(HTTPStatus.NOT_FOUND, {KEY_ERROR: NOT_FOUND_MESSAGE})
 
         def do_POST(self) -> None:  # noqa: N802
             if self.path != COMPLETIONS_PATH:
-                self._refuse_unread(HTTPStatus.NOT_FOUND, "not found")
+                self._refuse_unread(HTTPStatus.NOT_FOUND, NOT_FOUND_MESSAGE)
                 return
             if self.headers.get(HEADER_TRANSFER_ENCODING):
                 # The server reads a body by its length only; a chunked body
@@ -228,7 +231,7 @@ def make_handler(
                 return
             body = self.rfile.read(length) if length > 0 else b"{}"
             try:
-                payload = json.loads(body.decode("utf-8"))
+                payload = json.loads(body.decode(ENCODING_UTF8))
             except (UnicodeDecodeError, json.JSONDecodeError) as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {KEY_ERROR: str(exc)})
                 return
@@ -299,7 +302,7 @@ def make_handler(
                         }
                     ],
                 }
-                self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode("utf-8"))
+                self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode(ENCODING_UTF8))
                 self.wfile.flush()
                 self.wfile.write(SSE_DONE_FRAME)
                 self.wfile.flush()
@@ -320,7 +323,7 @@ def make_handler(
                     "model": model,
                     "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
                 }
-                self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode("utf-8"))
+                self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode(ENCODING_UTF8))
                 self.wfile.flush()
             self.wfile.write(SSE_DONE_FRAME)
             self.wfile.flush()

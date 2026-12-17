@@ -92,7 +92,7 @@ python3 hack/mock_fleet.py \
   --allow-unmeasured
 ```
 
-This replaces the live config of the mock. A replace ends every open watch and sets the unmocked-egress count of the mock to zero. `--chaos` adds `429` throttling and oversize Pub/Sub batches to the applied config.
+This replaces the live config of the mock. A replace ends every open watch and sets the unmocked-egress count of the mock to zero. `--chaos` adds `429` throttling, a `Retry-After` of 1 second when the profile sets none, and oversize Pub/Sub batches to the applied config.
 
 After the run, grade it.
 

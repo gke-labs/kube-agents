@@ -62,6 +62,7 @@ EXIT_USAGE = 2
 ERROR_PREFIX = "mock_fleet: "
 ERROR_BODY_MAX_CHARS = 500
 JSON_INDENT = 2
+ENCODING_UTF8 = "utf-8"
 APPLY_SECONDS_DIGITS = 3
 
 KEY_FLEET = "fleet"
@@ -178,7 +179,7 @@ def load_profile(name_or_path: str, profiles_dir: Path = PROFILES_DIR) -> ScaleP
     """Parse a YAML scale profile into a ScaleProfile."""
     path = resolve_profile_path(name_or_path, profiles_dir)
     try:
-        raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+        raw = yaml.safe_load(path.read_text(encoding=ENCODING_UTF8))
     except yaml.YAMLError as err:
         raise ValueError(f"profile {path} is not YAML: {' '.join(str(err).split())}") from err
     if not isinstance(raw, dict):
@@ -196,6 +197,12 @@ def load_profile(name_or_path: str, profiles_dir: Path = PROFILES_DIR) -> ScaleP
         raise ValueError(
             f"profile {path}: '{KEY_FLEET}' cannot set {', '.join(reserved)}; set it under '{KEY_CHAOS}'"
         )
+    try:
+        json.dumps(fleet, allow_nan=False)
+    except (TypeError, ValueError, RecursionError) as err:
+        # YAML has types that JSON does not (a date, a set), and the config
+        # goes to the mock fleet as JSON.
+        raise ValueError(f"profile {path}: '{KEY_FLEET}' has a value with no JSON form: {err}") from err
     if KEY_PUBSUB_BATCH_BYTES in fleet:
         _require_count(path, f"{KEY_FLEET}.{KEY_PUBSUB_BATCH_BYTES}", fleet[KEY_PUBSUB_BATCH_BYTES])
     _require_known_keys(path, KEY_CHAOS, chaos, CHAOS_KEYS)
@@ -223,7 +230,8 @@ def build_runtime_config(profile: ScaleProfile, *, chaos: bool = False) -> dict[
     throttle = profile.chaos.get(KEY_THROTTLE_EVERY_N, 0)
     if chaos:
         throttle = throttle if throttle > 0 else CHAOS_THROTTLE_EVERY_N
-        cfg[KEY_RETRY_AFTER_SECONDS] = CHAOS_RETRY_AFTER_SECONDS
+        # A retry time the profile sets stays; chaos supplies one when it sets none.
+        cfg.setdefault(KEY_RETRY_AFTER_SECONDS, CHAOS_RETRY_AFTER_SECONDS)
         cfg[KEY_PUBSUB_BATCH_BYTES] = max(cfg.get(KEY_PUBSUB_BATCH_BYTES, 0), CHAOS_PUBSUB_BATCH_BYTES)
     cfg[KEY_THROTTLE_EVERY_N] = throttle
     return cfg
@@ -347,16 +355,16 @@ def _admin_request(
     timeout: float = DEFAULT_HTTP_TIMEOUT_SECONDS,
 ) -> dict[str, Any]:
     url = admin_url.rstrip("/") + path
-    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    data = json.dumps(payload).encode(ENCODING_UTF8) if payload is not None else None
     headers = {"Content-Type": CONTENT_TYPE_JSON} if data is not None else {}
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
         with _direct_opener().open(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8")
+            raw = resp.read().decode(ENCODING_UTF8)
     except urllib.error.HTTPError as err:
         # The body is the server's reason (an unknown key, a value out of
         # range); the status line alone does not say what to change.
-        reason = err.read().decode("utf-8", errors="replace").strip()[:ERROR_BODY_MAX_CHARS]
+        reason = err.read().decode(ENCODING_UTF8, errors="replace").strip()[:ERROR_BODY_MAX_CHARS]
         raise AdminError(f"{method} {url} returned HTTP {err.code}: {reason}") from err
     except (urllib.error.URLError, http.client.HTTPException, OSError) as err:
         raise AdminError(f"{method} {url} failed: {err!r}") from err
@@ -439,7 +447,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--chaos",
         action="store_true",
-        help="Apply chaos config overrides (HTTP 429 throttling and oversize Pub/Sub batches).",
+        help="Apply chaos config overrides: HTTP 429 throttling, a Retry-After when the profile sets none, and oversize Pub/Sub batches.",
     )
     parser.add_argument(
         "--trigger-chaos",
@@ -449,7 +457,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--measurements",
         default="",
-        help="Optional JSON file holding collected pod/latency measurements for two-tier verdict grading.",
+        help="JSON object of the measurements to grade (restarts, unmocked egress, RSS, latency); a limit with no measurement is UNMEASURED.",
     )
     parser.add_argument(
         "--dry-run",
@@ -479,15 +487,16 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     try:
         return _run(args)
-    except (AdminError, ValueError, OSError) as err:
-        print(f"{ERROR_PREFIX}{err}", file=sys.stderr)
+    except (AdminError, ValueError, OSError, RecursionError) as err:
+        # One line also when the reason has line breaks (an HTML error page).
+        print(f"{ERROR_PREFIX}{' '.join(str(err).split()) or type(err).__name__}", file=sys.stderr)
         return EXIT_USAGE
 
 
 def _load_measurements(path: str) -> dict[str, Any]:
     if not path:
         return {}
-    loaded = json.loads(Path(path).read_text(encoding="utf-8"))
+    loaded = json.loads(Path(path).read_text(encoding=ENCODING_UTF8))
     if not isinstance(loaded, dict):
         raise ValueError(f"measurements file {path} must decode to a JSON object")
     return loaded
@@ -540,7 +549,7 @@ def _run(args: argparse.Namespace) -> int:
     verdict = evaluate_verdict(profile, measurements)
     output = json.dumps(verdict, indent=JSON_INDENT, allow_nan=False)
     if args.verdict_out:
-        Path(args.verdict_out).write_text(output + "\n", encoding="utf-8")
+        Path(args.verdict_out).write_text(output + "\n", encoding=ENCODING_UTF8)
     print(output)
     overall = verdict["overall"]
     if overall == VERDICT_PASS or (overall == VERDICT_UNMEASURED and args.allow_unmeasured):
