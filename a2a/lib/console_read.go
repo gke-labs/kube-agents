@@ -32,6 +32,10 @@ const (
 	// #scheduled channel, and an event trigger's runs, for #alerts.
 	ConsoleReadScheduled = "scheduled"
 	ConsoleReadAlerts    = "alerts"
+	// ConsoleReadRun answers one unattended run's steps (#10222): the run a
+	// report page listed, named by its channel, job key and task id, read
+	// back from TASKS under the same rule the page used for its report.
+	ConsoleReadRun = "run"
 
 	// ConsoleReadMaxBytes bounds an ask: a login token and a conversation key.
 	ConsoleReadMaxBytes = 32 << 10
@@ -48,10 +52,22 @@ const (
 	// even at JSON escaping's worst, stays under the bus's 1MiB message.
 	ConsoleReadReportMax     = 20
 	ConsoleReadReportTextMax = 6 << 10
+
+	// ConsoleReadRunStepMax bounds the steps in one page of a run, and
+	// ConsoleReadRunStepTextMax each step's text; ConsoleReadRunPageBytes
+	// bounds a page's step text in all, so a page stays under the bus's
+	// 1MiB message at JSON escaping's worst.
+	ConsoleReadRunStepMax     = 200
+	ConsoleReadRunStepTextMax = 4 << 10
+	ConsoleReadRunPageBytes   = 192 << 10
+	// ConsoleRunCursorPrefix versions a run page's cursor: "s1." and the
+	// index of the next step. The console only echoes back a next it was
+	// given.
+	ConsoleRunCursorPrefix = "s1."
 )
 
 // ConsoleReadOps are the asks the route answers.
-var ConsoleReadOps = []string{ConsoleReadConversations, ConsoleReadConversation, ConsoleReadTranscript, ConsoleReadScheduled, ConsoleReadAlerts}
+var ConsoleReadOps = []string{ConsoleReadConversations, ConsoleReadConversation, ConsoleReadTranscript, ConsoleReadScheduled, ConsoleReadAlerts, ConsoleReadRun}
 
 // ParseConsoleReadSubject returns the op an ask's subject names.
 func ParseConsoleReadSubject(subject string) (string, error) {
@@ -116,6 +132,16 @@ type ConsoleReadAsk struct {
 	// ConsoleReadListMax is ConsoleReadListMax. For the scheduled and
 	// alerts ops the bound is ConsoleReadReportMax.
 	Limit int `json:"limit,omitempty"`
+	// Channel, JobKey and TaskID name one run for the run op: the report
+	// channel it was listed in (scheduled or alerts) and the jobKey and
+	// taskId its page entry carried. The asker never names where the run's
+	// events are; the gateway reads that off the run's own report record.
+	Channel string `json:"channel,omitempty"`
+	JobKey  string `json:"jobKey,omitempty"`
+	TaskID  string `json:"taskId,omitempty"`
+	// Before continues a run's page where the last one stopped: the next
+	// of the answer before it, echoed back unchanged.
+	Before string `json:"before,omitempty"`
 }
 
 // ConsoleReadCode classifies a refusal, so the console can say what to do.
@@ -147,8 +173,44 @@ type ConsoleReadAnswer struct {
 	// More says a report page stopped with records left unread: at its
 	// limit, or at the gateway's scan bound, so older reports may exist.
 	// There is no next-page cursor yet; the console's paging (#9347) adds
-	// one.
+	// one. For the run op, More says the run has steps past this page.
 	More bool `json:"more,omitempty"`
+	// Run is the run op's answer.
+	Run *ConsoleRun `json:"run,omitempty"`
+	// Next is where the next page starts, set exactly when More is, for the
+	// run op: the console sends it back as Before.
+	Next string `json:"next,omitempty"`
+}
+
+// ConsoleRun is one unattended run's steps, oldest first, as its executor
+// published them on TASKS: thinking, the model's progress prose, and each
+// tool call by name and title. A tool call's arguments and results are
+// never published, so no step carries them. Expired says TASKS no longer
+// holds the run (it keeps a task's events for a bounded time); the run's
+// report, on its page entry, is what remains.
+type ConsoleRun struct {
+	TaskID  string        `json:"taskId"`
+	State   string        `json:"state,omitempty"`
+	Steps   []ConsoleStep `json:"steps,omitempty"`
+	Expired bool          `json:"expired,omitempty"`
+}
+
+// ConsoleStep kinds.
+const (
+	ConsoleStepThinking = "thinking"
+	ConsoleStepProgress = "progress"
+	ConsoleStepTool     = "tool"
+)
+
+// ConsoleStep is one step of a run. Tool is the tool's name for a tool
+// step; Text is the thinking, the prose, or the tool call's title.
+// Truncated says Text was cut at ConsoleReadRunStepTextMax.
+type ConsoleStep struct {
+	Kind      string    `json:"kind"`
+	At        time.Time `json:"at,omitzero"`
+	Tool      string    `json:"tool,omitempty"`
+	Text      string    `json:"text,omitempty"`
+	Truncated bool      `json:"truncated,omitempty"`
 }
 
 // ConsoleReport is one unattended run's report, newest first in a page. It

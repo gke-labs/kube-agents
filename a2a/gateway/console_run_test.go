@@ -1,0 +1,307 @@
+package gateway
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gke-labs/kube-agents/a2a/lib"
+)
+
+func (f fakeConsoleReader) RunEvents(_ context.Context, addressee, taskID string) (*lib.Task, []*lib.Envelope, error) {
+	if f.runErr != nil {
+		return nil, nil, f.runErr
+	}
+	events, ok := f.runs[addressee+"/"+taskID]
+	if !ok {
+		return nil, nil, &lib.A2AError{Code: lib.CodeTaskNotFound, Message: "no events"}
+	}
+	task, err := lib.FoldTask(taskID, events)
+	return task, events, err
+}
+
+// runEvents builds a run's events in stream order: a submitted status, then
+// one artifact update or status per item.
+type runItem struct {
+	artifact string
+	text     string
+	data     map[string]string
+	final    bool
+}
+
+func runEvents(t *testing.T, taskID string, items ...runItem) []*lib.Envelope {
+	t.Helper()
+	at := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+	env := func(kind lib.Kind, payload any) *lib.Envelope {
+		b, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		at = at.Add(time.Second)
+		return &lib.Envelope{TaskID: taskID, Kind: kind, Payload: b, TS: at}
+	}
+	out := []*lib.Envelope{env(lib.KindStatusUpdate, lib.StatusUpdate{TaskID: taskID, Status: lib.TaskStatus{State: lib.StateSubmitted}})}
+	for i, it := range items {
+		if it.final {
+			out = append(out, env(lib.KindStatusUpdate, lib.StatusUpdate{TaskID: taskID, Status: lib.TaskStatus{State: lib.StateCompleted}, Final: true}))
+			continue
+		}
+		part := lib.Part{Kind: "text", Text: it.text}
+		if it.data != nil {
+			b, _ := json.Marshal(it.data)
+			part = lib.Part{Kind: "data", Data: b}
+		}
+		out = append(out, env(lib.KindArtifactUpdate, lib.ArtifactUpdate{TaskID: taskID,
+			Artifact: lib.Artifact{ArtifactID: fmt.Sprintf("%s-%d", it.artifact, i), Name: it.artifact, Parts: []lib.Part{part}}}))
+	}
+	return out
+}
+
+func runAsk(t *testing.T, token, channel, job, task, before string) []byte {
+	return crAsk(t, lib.ConsoleReadAsk{Token: token, Channel: channel, JobKey: job, TaskID: task, Before: before})
+}
+
+func stepKinds(run *lib.ConsoleRun) string {
+	var out []string
+	for _, s := range run.Steps {
+		out = append(out, s.Kind+":"+s.Tool+":"+s.Text)
+	}
+	return strings.Join(out, " | ")
+}
+
+// A run's steps come back in the order its executor published them: thinking,
+// a tool call by name and title, progress prose. The result and anything after
+// the final event are not steps.
+func TestARunsStepsComeInTheOrderTheyWerePublished(t *testing.T) {
+	keys := newCRKeys(t)
+	rec := crReport("compliance-audit", "t-run", "schedule/compliance-audit", lib.TriggerOriginBuiltin, time.Now())
+	rec.Profile = "fleet-audit"
+	reader := fakeConsoleReader{
+		reports: map[string]map[string]*ScheduledReport{lib.ScheduledReportsBucket: {"compliance-audit.t-run": rec}},
+		runs: map[string][]*lib.Envelope{"fleet-audit/t-run": runEvents(t, "t-run",
+			runItem{artifact: lib.ArtifactThinking, text: "checking the pods first"},
+			runItem{artifact: lib.ArtifactActivity, data: map[string]string{"tool": "kubectl", "title": "kubectl get pods -A"}},
+			runItem{artifact: lib.ArtifactProgress, text: "3 pods are pending"},
+			runItem{artifact: lib.ArtifactResult, text: "the report"},
+			runItem{final: true},
+			runItem{artifact: lib.ArtifactProgress, text: "after the end"},
+		)},
+	}
+	ans := consoleRead(context.Background(), keys.v, crPS, reader, lib.ConsoleReadRun, runAsk(t, keys.token(t, "dave", nil), lib.ConsoleReadScheduled, "compliance-audit", "t-run", ""))
+	if ans.Code != "" || ans.Run == nil {
+		t.Fatalf("answer = %+v, want the run", ans)
+	}
+	want := "thinking::checking the pods first | tool:kubectl:kubectl get pods -A | progress::3 pods are pending"
+	if got := stepKinds(ans.Run); got != want {
+		t.Errorf("steps = %q, want %q", got, want)
+	}
+	if ans.Run.State != string(lib.StateCompleted) || ans.Run.Expired || ans.More || ans.Next != "" {
+		t.Errorf("run = %+v (more %v, next %q), want completed, not expired, one page", ans.Run, ans.More, ans.Next)
+	}
+	if ans.Run.Steps[0].At.IsZero() {
+		t.Error("a step carries no time")
+	}
+}
+
+// The run op shows a run only to whoever its page shows the report to, and
+// answers a run that isn't there and one the asker may not read alike.
+func TestARunIsReadUnderTheRuleItsReportIsShownBy(t *testing.T) {
+	keys := newCRKeys(t)
+	alice, bob := *crPerson("alice"), *crPerson("bob")
+	user := crReport("morning-check", "t-user", "schedule/morning-check", lib.TriggerOriginUser, time.Now())
+	user.Creator, user.Tier, user.Profile = &alice, "ops", "platform"
+	event := crReport("k8s-event", "t-evt", "event-watcher/k8s-event", lib.TriggerOriginBuiltin, time.Now())
+	event.Profile = "platform"
+	reader := fakeConsoleReader{
+		reports: map[string]map[string]*ScheduledReport{
+			lib.ScheduledReportsBucket: {"morning-check.t-user": user},
+			lib.EventReportsBucket:     {"k8s-event.t-evt": event},
+		},
+		runs: map[string][]*lib.Envelope{
+			"platform/t-user": runEvents(t, "t-user", runItem{artifact: lib.ArtifactProgress, text: "done"}),
+			"platform/t-evt":  runEvents(t, "t-evt", runItem{artifact: lib.ArtifactProgress, text: "triaged"}),
+		},
+		tiers: map[TaskRequester]string{bob: "admin"},
+	}
+	read := func(who, channel, job, task string) lib.ConsoleReadAnswer {
+		return consoleRead(context.Background(), keys.v, crPS, reader, lib.ConsoleReadRun, runAsk(t, keys.token(t, who, nil), channel, job, task, ""))
+	}
+	if ans := read("alice", lib.ConsoleReadScheduled, "morning-check", "t-user"); ans.Code != "" || ans.Run == nil || len(ans.Run.Steps) != 1 {
+		t.Errorf("the creator reads %+v, want the run", ans)
+	}
+	hidden := read("bob", lib.ConsoleReadScheduled, "morning-check", "t-user")
+	missing := read("bob", lib.ConsoleReadScheduled, "morning-check", "t-nothere")
+	if hidden.Code != lib.ConsoleReadNotFound || hidden.Run != nil || hidden.Code != missing.Code || hidden.Message != missing.Message {
+		t.Errorf("another tier reads %+v and a missing run %+v, want the same not-found for both", hidden, missing)
+	}
+	if ans := read("bob", lib.ConsoleReadAlerts, "k8s-event", "t-evt"); ans.Code != "" || ans.Run == nil {
+		t.Errorf("an event run reads %+v, want it for everyone admitted", ans)
+	}
+	// The channel is the record's bucket: an event run asked for as a
+	// schedule's is not there.
+	if ans := read("bob", lib.ConsoleReadScheduled, "k8s-event", "t-evt"); ans.Code != lib.ConsoleReadNotFound {
+		t.Errorf("an event run on the scheduled channel reads %+v, want not found", ans)
+	}
+}
+
+// A run TASKS no longer holds, or whose record names no addressee, answers
+// expired with the record's state; a failed read is unavailable.
+func TestARunTasksNoLongerHoldsIsExpired(t *testing.T) {
+	keys := newCRKeys(t)
+	gone := crReport("k8s-event", "t-gone", "event-watcher/k8s-event", lib.TriggerOriginBuiltin, time.Now())
+	gone.Profile, gone.State = "platform", lib.StateFailed
+	noProfile := crReport("k8s-event", "t-noprof", "event-watcher/k8s-event", lib.TriggerOriginBuiltin, time.Now())
+	reader := fakeConsoleReader{reports: map[string]map[string]*ScheduledReport{lib.EventReportsBucket: {
+		"k8s-event.t-gone": gone, "k8s-event.t-noprof": noProfile,
+	}}}
+	tok := keys.token(t, "dave", nil)
+	for _, task := range []string{"t-gone", "t-noprof"} {
+		ans := consoleRead(context.Background(), keys.v, crPS, reader, lib.ConsoleReadRun, runAsk(t, tok, lib.ConsoleReadAlerts, "k8s-event", task, ""))
+		if ans.Code != "" || ans.Run == nil || !ans.Run.Expired || len(ans.Run.Steps) != 0 {
+			t.Errorf("%s reads %+v, want expired with no steps", task, ans)
+		}
+	}
+	if ans := consoleRead(context.Background(), keys.v, crPS, reader, lib.ConsoleReadRun, runAsk(t, tok, lib.ConsoleReadAlerts, "k8s-event", "t-gone", "")); ans.Run.State != string(lib.StateFailed) {
+		t.Errorf("an expired run's state = %q, want the record's", ans.Run.State)
+	}
+	reader.runErr = errors.New("nats down")
+	if ans := consoleRead(context.Background(), keys.v, crPS, reader, lib.ConsoleReadRun, runAsk(t, tok, lib.ConsoleReadAlerts, "k8s-event", "t-gone", "")); ans.Code != lib.ConsoleReadUnavailable {
+		t.Errorf("a failed read answers %+v, want unavailable", ans)
+	}
+}
+
+// Every step passes the answer scrub's shape rules on the way out, a second
+// pass after the executor's: a credential in thinking, prose or a tool title
+// comes back redacted.
+func TestAStepsCredentialComesBackScrubbed(t *testing.T) {
+	keys := newCRKeys(t)
+	rec := crReport("k8s-event", "t-cred", "event-watcher/k8s-event", lib.TriggerOriginBuiltin, time.Now())
+	rec.Profile = "platform"
+	const token = "ghp_abcdefghijklmnopqrstuvwxyz0123456789AB"
+	const bearer = "abcdefghijklmnopqrstuvwxyz0123456789"
+	reader := fakeConsoleReader{
+		reports: map[string]map[string]*ScheduledReport{lib.EventReportsBucket: {"k8s-event.t-cred": rec}},
+		runs: map[string][]*lib.Envelope{"platform/t-cred": runEvents(t, "t-cred",
+			runItem{artifact: lib.ArtifactThinking, text: "the token is " + token},
+			runItem{artifact: lib.ArtifactActivity, data: map[string]string{"tool": "terminal", "title": "curl -H 'Authorization: Bearer " + bearer + "' https://x"}},
+			runItem{artifact: lib.ArtifactProgress, text: "ran app --api-key=sk-live-abcdefghijklmnopqrstuvwx"},
+		)},
+	}
+	ans := consoleRead(context.Background(), keys.v, crPS, reader, lib.ConsoleReadRun, runAsk(t, keys.token(t, "dave", nil), lib.ConsoleReadAlerts, "k8s-event", "t-cred", ""))
+	if ans.Run == nil || len(ans.Run.Steps) != 3 {
+		t.Fatalf("answer = %+v, want three steps", ans)
+	}
+	for _, s := range ans.Run.Steps {
+		for _, secret := range []string{token, bearer, "sk-live-abcdefghijklmnopqrstuvwx"} {
+			if strings.Contains(s.Text, secret) {
+				t.Errorf("step %q still holds a credential", s.Text)
+			}
+		}
+		if !strings.Contains(s.Text, "[redacted]") {
+			t.Errorf("step %q is not marked redacted", s.Text)
+		}
+	}
+}
+
+// A long run is paged: a page holds at most ConsoleReadRunStepMax steps and
+// ConsoleReadRunPageBytes of text, More and Next are set exactly together, and
+// Next echoed back as Before continues where the page stopped.
+func TestALongRunIsPagedAndEachPageContinuesTheLast(t *testing.T) {
+	keys := newCRKeys(t)
+	rec := crReport("k8s-event", "t-long", "event-watcher/k8s-event", lib.TriggerOriginBuiltin, time.Now())
+	rec.Profile = "platform"
+	var items []runItem
+	for i := range 450 {
+		items = append(items, runItem{artifact: lib.ArtifactProgress, text: fmt.Sprintf("step %d", i)})
+	}
+	reader := fakeConsoleReader{
+		reports: map[string]map[string]*ScheduledReport{lib.EventReportsBucket: {"k8s-event.t-long": rec}},
+		runs:    map[string][]*lib.Envelope{"platform/t-long": runEvents(t, "t-long", items...)},
+	}
+	tok := keys.token(t, "dave", nil)
+	var seen []string
+	before := ""
+	for page := 0; ; page++ {
+		ans := consoleRead(context.Background(), keys.v, crPS, reader, lib.ConsoleReadRun, runAsk(t, tok, lib.ConsoleReadAlerts, "k8s-event", "t-long", before))
+		if ans.Code != "" || ans.Run == nil {
+			t.Fatalf("page %d = %+v", page, ans)
+		}
+		if len(ans.Run.Steps) > lib.ConsoleReadRunStepMax {
+			t.Fatalf("page %d holds %d steps", page, len(ans.Run.Steps))
+		}
+		for _, s := range ans.Run.Steps {
+			seen = append(seen, s.Text)
+		}
+		if ans.More != (ans.Next != "") {
+			t.Fatalf("page %d: more %v but next %q", page, ans.More, ans.Next)
+		}
+		if !ans.More {
+			break
+		}
+		before = ans.Next
+	}
+	if len(seen) != 450 || seen[0] != "step 0" || seen[449] != "step 449" {
+		t.Errorf("paged through %d steps (%q ... %q), want all 450 once, in order", len(seen), seen[0], seen[len(seen)-1])
+	}
+
+	// The byte bound: steps cut to the step bound fill a page before the
+	// count bound does.
+	big := strings.Repeat("x", lib.ConsoleReadRunStepTextMax*2)
+	items = nil
+	for range 100 {
+		items = append(items, runItem{artifact: lib.ArtifactProgress, text: big})
+	}
+	reader.runs["platform/t-long"] = runEvents(t, "t-long", items...)
+	ans := consoleRead(context.Background(), keys.v, crPS, reader, lib.ConsoleReadRun, runAsk(t, tok, lib.ConsoleReadAlerts, "k8s-event", "t-long", ""))
+	total := 0
+	for _, s := range ans.Run.Steps {
+		total += len(s.Text)
+		if !s.Truncated || len(s.Text) > lib.ConsoleReadRunStepTextMax {
+			t.Fatalf("a long step is %d bytes, truncated %v", len(s.Text), s.Truncated)
+		}
+	}
+	if total > lib.ConsoleReadRunPageBytes || !ans.More || len(ans.Run.Steps) >= 100 {
+		t.Errorf("a page of long steps holds %d steps, %d bytes, more %v: want it stopped by the byte bound", len(ans.Run.Steps), total, ans.More)
+	}
+}
+
+// What doesn't name a run, a channel, or a cursor the gateway wrote is
+// malformed, never a first page; the ask can't name where the events are.
+func TestARunAskThatNamesNoRunOrABadCursorIsMalformed(t *testing.T) {
+	keys := newCRKeys(t)
+	rec := crReport("k8s-event", "t-1", "event-watcher/k8s-event", lib.TriggerOriginBuiltin, time.Now())
+	rec.Profile = "platform"
+	reader := fakeConsoleReader{
+		reports: map[string]map[string]*ScheduledReport{lib.EventReportsBucket: {"k8s-event.t-1": rec}},
+		runs:    map[string][]*lib.Envelope{"platform/t-1": runEvents(t, "t-1", runItem{artifact: lib.ArtifactProgress, text: "one"})},
+	}
+	tok := keys.token(t, "dave", nil)
+	for _, c := range []struct{ name, channel, job, task, before string }{
+		{"no channel", "", "k8s-event", "t-1", ""},
+		{"a conversation op as the channel", lib.ConsoleReadTranscript, "k8s-event", "t-1", ""},
+		{"a job key with a separator", lib.ConsoleReadAlerts, "k8s.event", "t-1", ""},
+		{"a wildcard task", lib.ConsoleReadAlerts, "k8s-event", "*", ""},
+		{"no task", lib.ConsoleReadAlerts, "k8s-event", "", ""},
+		{"the report cursor's form", lib.ConsoleReadAlerts, "k8s-event", "t-1", "r1.5"},
+		{"zero", lib.ConsoleReadAlerts, "k8s-event", "t-1", "s1.0"},
+		{"a leading zero", lib.ConsoleReadAlerts, "k8s-event", "t-1", "s1.01"},
+		{"a sign", lib.ConsoleReadAlerts, "k8s-event", "t-1", "s1.-1"},
+		{"not a number", lib.ConsoleReadAlerts, "k8s-event", "t-1", "s1.x"},
+		{"past the end", lib.ConsoleReadAlerts, "k8s-event", "t-1", "s1.999"},
+	} {
+		ans := consoleRead(context.Background(), keys.v, crPS, reader, lib.ConsoleReadRun, runAsk(t, tok, c.channel, c.job, c.task, c.before))
+		if ans.Code != lib.ConsoleReadMalformed || ans.Run != nil {
+			t.Errorf("%s: %+v, want malformed", c.name, ans)
+		}
+	}
+	// The ask has no field for an addressee or a subject: naming one is an
+	// unknown field, refused before anything is read.
+	raw := []byte(`{"token":"` + tok + `","channel":"alerts","jobKey":"k8s-event","taskId":"t-1","addressee":"other"}`)
+	if ans := consoleRead(context.Background(), keys.v, crPS, reader, lib.ConsoleReadRun, raw); ans.Code != lib.ConsoleReadMalformed {
+		t.Errorf("an ask naming an addressee: %+v, want malformed", ans)
+	}
+}
