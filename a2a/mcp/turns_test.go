@@ -3286,7 +3286,6 @@ func TestAPollOnCachedFinalTasksDoesNotReparseThem(t *testing.T) {
 // that error for the next poll, whose pull comes back empty with an event
 // still pending, so the watch is dropped as stalled and the child read again.
 func TestATooLargeReadOnThePullAStreamedPollsWindowEndsOnIsKept(t *testing.T) {
-	// Serial: its poll has a window of one nanosecond and it reads what a large read left, so it depends on the speed of that read.
 	windowEndTooLargeRead(t, func(sub msgFetcher) msgFetcher { return patientPull{sub} })
 }
 
@@ -3300,9 +3299,10 @@ func TestATooLargeReadOnThePullAStreamedPollsWindowEndsOnIsKeptOnALoadedRunner(t
 }
 
 // windowEndTooLargeRead is the scenario of the two tests above; wrap wraps
-// the child watch's pull subscription.
+// the child watch's pull subscription. Serial, both: its poll has a window of
+// one nanosecond and it reads what a large read left, so it depends on the
+// speed of that read.
 func windowEndTooLargeRead(t *testing.T, wrap func(msgFetcher) msgFetcher) {
-	t.Helper()
 	url, js := bigBus(t)
 	b := dial(t, url)
 	convs := NewConversations().WithEvents(b.Events())
