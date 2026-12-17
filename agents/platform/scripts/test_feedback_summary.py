@@ -935,8 +935,9 @@ class CollectTest(unittest.TestCase):
         self.assertIn("http://inference-gateway/metrics/", gateway_exec_calls[1][-1])
         broker_exec_calls = [c for c in calls if "exec" in c and "platform-agent-credential-proxy-z" in c]
         self.assertEqual(len(broker_exec_calls), 1)
-        self.assertEqual(broker_exec_calls[0][:9], ["kubectl", "exec", "-n", NAMESPACE, "platform-agent-credential-proxy-z", "-c", "envoy-credential-proxy", "--", "sh"])
-        self.assertIn("http://127.0.0.1:8766/metrics", broker_exec_calls[0][-1])
+        self.assertEqual(broker_exec_calls[0][:9], ["kubectl", "exec", "-n", NAMESPACE, "platform-agent-credential-proxy-z", "-c", "envoy-credential-proxy", "--", "python3"])
+        self.assertEqual(broker_exec_calls[0][9:], ["-c", fs.BROKER_METRICS_PROGRAM, "http://127.0.0.1:8766/metrics", "10"])
+        self.assertNotIn("curl", " ".join(broker_exec_calls[0]))
         self.assertTrue(all(c[0] == "kubectl" for c in calls))
 
     def test_without_the_cr_the_collector_fails_loudly(self):
@@ -1183,6 +1184,54 @@ class MainTest(unittest.TestCase):
         leaked = text.replace("  lastActive:", "  cluster: event\n  lastActive:")
         with mock.patch.object(fs, "collect", return_value=snapshot), mock.patch.object(fs, "render", return_value=leaked):
             self.assertEqual(fs.main(["--namespace", NAMESPACE], stdout=io.StringIO(), stderr=io.StringIO()), fs.EXIT_LEAK)
+
+
+class BrokerMetricsProgramTest(unittest.TestCase):
+    """The read the broker container runs, run here against a server on the loopback address."""
+
+    def _read(self, status: int, body: bytes, env: dict | None = None) -> subprocess.CompletedProcess:
+        import http.server
+        import os
+        import sys
+        import threading
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):  # noqa: N802 - the name the base class calls
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        url = f"http://127.0.0.1:{server.server_address[1]}/metrics"
+        return subprocess.run(
+            [sys.executable, "-I", "-c", fs.BROKER_METRICS_PROGRAM, url, str(fs.CURL_TIMEOUT_SECONDS)],
+            capture_output=True, text=True, env={**os.environ, **(env or {})}, check=False,
+        )
+
+    def test_it_prints_the_body_of_the_metrics_endpoint(self):
+        result = self._read(200, b"broker_tool_calls_total 3\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "broker_tool_calls_total 3\n")
+
+    def test_an_http_error_is_an_exit_code_and_no_data(self):
+        result = self._read(404, b"not found")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "")
+
+    def test_a_proxy_in_the_environment_is_not_used_for_the_loopback_address(self):
+        dead = "http://127.0.0.1:9"
+        result = self._read(200, b"ok\n", env={"http_proxy": dead, "HTTP_PROXY": dead, "no_proxy": "", "NO_PROXY": ""})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "ok\n")
 
 
 class ActiveSchedulesProgramTest(unittest.TestCase):

@@ -3,9 +3,10 @@
 
 Run: cd scripts && python3 -m unittest test_tool_pin_report
 
-Nothing reaches the network and nothing starts a command: the report gets a
-fetch function that answers from a dict, release lists that the test writes,
-and small Dockerfiles in a temporary folder. The addresses and the checksum
+Nothing reaches the network: the report gets a fetch function that answers
+from a dict, release lists that the test writes, and small Dockerfiles and Go
+files in a temporary folder. One command starts: `RealTreeTest` asks `git` for
+the tracked files of the tree. The addresses and the checksum
 files of the test are written out here and not made from the table of the
 script, so a wrong form in that table fails a test. The workflow file is read
 as YAML, because a wrong permission or a wrong step shows only on a runner.
@@ -19,6 +20,7 @@ import io
 import json
 import os
 import re
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -124,6 +126,66 @@ ARG UV_SHA256_AMD64={"7" * 64}
 ARG UV_SHA256_ARM64={"8" * 64}
 ARG GCLOUD_VERSION=595.0.0
 """
+# The Go of the tree of the test: the `toolchain` line of each go.mod, and the pin text of
+# the Go builder image (a tag that names that Go, and a digest).
+GO_PIN = "1.27.4"
+GO_SUFFIX = "-alpine"
+GO_OLD_DIGEST = "sha256:" + "a" * 64
+GO_OLD_PIN_TEXT = f"{GO_PIN}{GO_SUFFIX}@{GO_OLD_DIGEST}"
+# The day on which the Go of the pin came out, long before NOW.
+GO_OLD_DAY = "2026-11-10"
+# The files of the tree of the test that hold Go: two go.mod files, and three files with the
+# pin text (the inventory, one Dockerfile, the page of the images). The lists of the script
+# are longer; `RealTreeTest` holds them to the tree.
+GO_MODS = ("a2a/go.mod", "k8s-operator/go.mod")
+GO_INVENTORY = "images.json"
+GO_BUILDER_DOCKERFILE = "a2a/Dockerfile.gateway"
+GO_IMAGES_PAGE = "docs/site/src/content/docs/deploy/docker-images.md"
+GO_PIN_FILES = (GO_INVENTORY, GO_BUILDER_DOCKERFILE, GO_IMAGES_PAGE)
+# Each tracked go.mod of the tree, as a pathspec of git.
+GO_MOD_PATHSPEC = ":(glob)**/go.mod"
+# The manifest that the mirror of the test serves for the digest of a new tag, and that digest.
+GO_MANIFEST = b'{"manifests": ["the index of the test"]}'
+GO_NEW_DIGEST = "sha256:" + hashlib.sha256(GO_MANIFEST).hexdigest()
+
+
+def go_mod_text(version=GO_PIN):
+    """A go.mod with the `toolchain` line of a Go, between other lines."""
+    return f"module example.com/m\n\ngo 1.27.0\n\ntoolchain go{version}\n\nrequire example.com/x v1.0.0\n"
+
+
+def go_files(pin_text=GO_OLD_PIN_TEXT, version=GO_PIN):
+    """The text of each file of the test that holds Go, by path."""
+    inventory = {
+        "images": [
+            {"name": "python", "repository": "docker.io/library/python", "tag": "3.14-slim@sha256:" + "b" * 64},
+            {"name": "golang", "repository": "docker.io/library/golang", "tag": pin_text, "buildArg": "GOLANG_IMAGE"},
+        ]
+    }
+    return {
+        **{path: go_mod_text(version) for path in GO_MODS},
+        GO_INVENTORY: json.dumps(inventory, indent=2) + "\n",
+        GO_BUILDER_DOCKERFILE: f"# syntax=docker/dockerfile:1\nARG GOLANG_VERSION={pin_text}\nFROM golang:${{GOLANG_VERSION}} AS builder\n",
+        GO_IMAGES_PAGE: f"| Name | Tag |\n| --- | --- |\n| `golang` | `{pin_text}` |\n",
+    }
+
+
+def go_page(*releases):
+    """The release history of Go with these releases, each (version, day), in the form of the
+    page of go.dev: a major release in a heading on one line, a patch release in a paragraph
+    with its name and its day on lines of their own."""
+    parts = ["<!DOCTYPE html>\n<h1>Release History</h1>\n"]
+    for version, day in releases:
+        if version.endswith(".0"):
+            parts.append(f'\t<h2 id="go{version}">go{version} (released {day})</h2>\n\n\t<p>\n\tGo {version} is a major release of Go.\n\t</p>\n')
+        else:
+            parts.append(
+                f'\t\t<p id="go{version}">\n\t\tgo{version}\n\t\t(released {day})\n\t\t\n\t\t\tincludes\n\t\t\t\tsecurity\n'
+                "\t\t\t\tfixes to the compiler.\n\t\t</p>\n"
+            )
+    return "".join(parts).encode("utf-8")
+
+
 # The tools with a pin of their license text, in the order of the report.
 LICENSE_TOOLS = ["gh"]
 # The address of the license text of each tool with a pin of it.
@@ -316,6 +378,8 @@ class FakeOpener:
 
     def __init__(self, data=b"", response=None):
         self.data, self.response, self.calls = data, response, []
+        # The headers that the script adds to each request of the opener.
+        self.addheaders = []
 
     def open(self, url, timeout=None):
         self.calls.append((url, timeout))
@@ -915,6 +979,18 @@ class FetchTest(unittest.TestCase):
             self.assertEqual(report.fetch_https("https://get.helm.sh/x", opener=opener), b"0123456789")
         self.assertEqual(opener.calls, [("https://get.helm.sh/x", report.SOCKET_TIMEOUT_SECONDS)])
 
+    def test_the_opener_of_a_download_sends_any_media_type_and_no_credential(self):
+        # A registry answers a request with no `Accept` header for the manifest of an image
+        # index with status 404; urllib sends none by itself.
+        opener = report.default_opener()
+        self.assertEqual([name.lower() for name, _ in opener.addheaders], ["user-agent", "accept"])
+        self.assertIn(("Accept", "*/*"), opener.addheaders)
+        self.assertTrue(any(isinstance(handler, report._HttpsRedirects) for handler in opener.handlers))
+        # A download with no opener of a test goes through that opener.
+        with mock.patch.object(report, "default_opener", return_value=FakeOpener(b"x")) as made:
+            self.assertEqual(report.fetch_https("https://example.com/x"), b"x")
+        made.assert_called_once_with()
+
     def test_an_address_that_is_not_https_is_refused_before_a_call(self):
         opener = FakeOpener(b"x")
         for url in ("http://get.helm.sh/x", "file:///etc/passwd", "ftp://example.com/x", "get.helm.sh/x", ""):
@@ -938,6 +1014,7 @@ class FetchTest(unittest.TestCase):
         with mock.patch.object(report.urllib.request, "build_opener", return_value=opener) as build:
             self.assertEqual(report.fetch_https("https://get.helm.sh/x"), b"x")
         build.assert_called_once_with(report._HttpsRedirects)
+        self.assertEqual(opener.addheaders, [("Accept", "*/*")])
         self.assertEqual(opener.calls, [("https://get.helm.sh/x", report.SOCKET_TIMEOUT_SECONDS)])
 
     def test_a_download_over_the_time_limit_raises_on_a_host_that_gives_small_pieces(self):
@@ -958,14 +1035,20 @@ class FetchTest(unittest.TestCase):
 
 
 class ReportCase(unittest.TestCase):
-    """A test with the two Dockerfiles and a folder of release lists in a temporary folder."""
+    """A test with the two Dockerfiles, the files of Go and a folder of release lists in a
+    temporary folder. The script reads the short lists of Go files of the test (GO_MODS,
+    GO_PIN_FILES) in the place of its own."""
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name) / "root"
-        for path, text in ((SANDBOX, SANDBOX_TEXT), (DOCKER, DOCKER_TEXT)):
-            (self.root / path).parent.mkdir(parents=True)
+        for name, files in (("GO_MOD_FILES", GO_MODS), ("GO_PIN_FILES", GO_PIN_FILES)):
+            patcher = mock.patch.object(report, name, files)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        for path, text in ((SANDBOX, SANDBOX_TEXT), (DOCKER, DOCKER_TEXT), *go_files().items()):
+            (self.root / path).parent.mkdir(parents=True, exist_ok=True)
             (self.root / path).write_text(text, encoding="utf-8")
         self.releases = Path(tmp.name) / "releases"
         self.releases.mkdir()
@@ -977,6 +1060,25 @@ class ReportCase(unittest.TestCase):
                 self.write_releases(name, release(release_tag(name, pin)))
         self.patch = Path(tmp.name) / "tool-pins.patch"
         self.fetch = FakeFetch()
+        # The release history of Go holds the Go of the pin only, so the row of Go does not move.
+        self.write_go_page((GO_PIN, GO_OLD_DAY))
+
+    def write_go_page(self, *releases):
+        """The release history of Go that the script reads: these releases, each (version, day)."""
+        self.fetch.table[report.GO_RELEASES_URL] = go_page(*releases)
+
+    def add_go_release(self, version, day, digest=GO_NEW_DIGEST, manifest=GO_MANIFEST):
+        """A newer Go in the release history, the tag page of its builder tag with `digest`,
+        and the manifest that the mirror serves for that digest. Gives the new pin text."""
+        self.write_go_page((GO_PIN, GO_OLD_DAY), (version, day))
+        tag = version + GO_SUFFIX
+        self.fetch.table[report.GO_TAG_URL.format(tag=tag)] = json.dumps({"name": tag, "digest": digest}).encode("utf-8")
+        self.fetch.table[report.GO_MIRROR_URL.format(digest=digest)] = manifest
+        return f"{tag}@{digest}"
+
+    def tool_fetches(self):
+        """Each address that the run fetched, but the release history of Go, which each run reads."""
+        return [url for url in self.fetch.calls if url != report.GO_RELEASES_URL]
 
     def write_releases(self, name, *entries):
         (self.releases / f"{name}.json").write_text(json.dumps(list(entries)), encoding="utf-8")
@@ -1031,9 +1133,10 @@ class ReportTest(ReportCase):
                 "`uv`": ["`0.13.13`", "—", "—", "—", "—"],
                 "`gcloud`": ["`595.0.0`", "—", "—", "—", "—"],
                 "`kubectl`": ["`1.36.7`", "—", "—", "—", "—"],
+                "`go`": ["`1.27.4`", "—", "—", "—", "—"],
             },
         )
-        self.assertIn("9 tool pins of the image Dockerfiles: 0 can move now, 0 to bump by hand, ", text)
+        self.assertIn("10 pins of the image Dockerfiles and of the go.mod files: 0 can move now, 0 to bump by hand, ", text)
         self.assertIn(
             'These tools are never in the patch: `node`, `npm`, `uv`, `gcloud`, `kubectl`. A newer release on the line of such a pin shows with "by hand"',
             text,
@@ -1041,7 +1144,7 @@ class ReportTest(ReportCase):
         self.assertIn("In the patch: none. The run wrote no patch file.", text)
         self.assertFalse(self.patch.exists())
         # No pin moves, so nothing is downloaded.
-        self.assertEqual(self.fetch.calls, [])
+        self.assertEqual(self.tool_fetches(), [])
 
     def test_the_patch_of_one_tool_changes_its_three_arg_lines_only(self):
         sums = self.add_release("helm", "3.22.2")
@@ -1139,7 +1242,12 @@ class ReportTest(ReportCase):
         self.assertIn("`gh run download 4711 -n tool-pin-patch`", text)
         self.assertEqual((self.root / SANDBOX).read_text(encoding="utf-8"), SANDBOX_TEXT)
         self.assertEqual((self.root / DOCKER).read_text(encoding="utf-8"), DOCKER_TEXT)
-        self.assertEqual(sorted(p.name for p in self.root.rglob("*") if p.is_file()), ["Dockerfile", "Dockerfile"])
+        for path, old in go_files().items():
+            self.assertEqual((self.root / path).read_text(encoding="utf-8"), old, path)
+        self.assertEqual(
+            sorted(str(p.relative_to(self.root)) for p in self.root.rglob("*") if p.is_file()),
+            sorted([SANDBOX, DOCKER, *go_files()]),
+        )
 
     def test_a_release_in_the_cooldown_is_shown_with_its_day_and_is_not_in_the_patch(self):
         # Published on 2026-12-06 at 22:46:42: it leaves the cooldown on 2026-12-13.
@@ -1150,7 +1258,7 @@ class ReportTest(ReportCase):
         self.assertIn("A release moves a pin only when it is 7 days old or more (the cooldown).", text)
         self.assertIn("1 with a release in the cooldown", text)
         self.assertFalse(self.patch.exists())
-        self.assertEqual(self.fetch.calls, [])
+        self.assertEqual(self.tool_fetches(), [])
 
     def test_skip_cooldown_puts_a_young_release_in_the_patch_and_its_row_keeps_the_mark(self):
         # helm: one hour old, so it leaves the cooldown on 2026-12-14. gh: long out of the cooldown.
@@ -1164,7 +1272,7 @@ class ReportTest(ReportCase):
         self.assertEqual(rows["`gh`"], ["`2.106.0`", "**`2.106.1`**", "—", "—", "—"])
         self.assertIn("In the patch: `helm`, `gh`.", text)
         self.assertIn(
-            "The cooldown was off for this run (`--skip-cooldown`): the patch holds each tool of the patch "
+            "The cooldown was off for this run (`--skip-cooldown`): the patch holds each tool of the patch, and Go, "
             "with a newer patch release.",
             text,
         )
@@ -1190,7 +1298,7 @@ class ReportTest(ReportCase):
         self.assertEqual(code, 0)
         self.assertEqual(self.rows(text)["`helm`"], ["`3.22.1`", "—", "—", "`4.3.3`", "—"])
         self.assertFalse(self.patch.exists())
-        self.assertEqual(self.fetch.calls, [])
+        self.assertEqual(self.tool_fetches(), [])
 
     def test_a_download_that_fails_shows_as_not_checked_and_keeps_the_tool_out_of_the_patch(self):
         self.add_release("gh", "2.106.1")
@@ -1378,7 +1486,7 @@ class ReportTest(ReportCase):
         self.assertIn("In the patch: none. The run wrote no patch file.", text)
         self.assertFalse(self.patch.exists())
         # The report downloads nothing for such a tool.
-        self.assertEqual(self.fetch.calls, [])
+        self.assertEqual(self.tool_fetches(), [])
         self.assertEqual((self.root / SANDBOX).read_text(encoding="utf-8"), SANDBOX_TEXT)
         self.assertEqual((self.root / DOCKER).read_text(encoding="utf-8"), DOCKER_TEXT)
 
@@ -1398,7 +1506,7 @@ class ReportTest(ReportCase):
         self.assertIn("0 can move now, 2 to bump by hand, 0 with a release in the cooldown, 2 with a newer line, 0 not checked", text)
         self.assertIn("In the patch: none. The run wrote no patch file.", text)
         self.assertFalse(self.patch.exists())
-        self.assertEqual(self.fetch.calls, [])
+        self.assertEqual(self.tool_fetches(), [])
         self.assertEqual((self.root / DOCKER).read_text(encoding="utf-8"), DOCKER_TEXT)
         # A list of uv with `v` tags only does not hold the release of the pin.
         self.write_releases("uv", release("v0.13.16"), release("v0.13.13"))
@@ -1446,7 +1554,7 @@ class ReportTest(ReportCase):
                 self.assertEqual(code, 0)
                 self.assertEqual(self.rows(text)["`gcloud`"], ["`595.0.0`", "`596.0.0` by hand", "—", "—", "—"])
                 self.assertIn(
-                    "9 tool pins of the image Dockerfiles: 0 can move now, 1 to bump by hand, "
+                    "10 pins of the image Dockerfiles and of the go.mod files: 0 can move now, 1 to bump by hand, "
                     "0 with a release in the cooldown, 0 with a newer line, 0 not checked.",
                     text,
                 )
@@ -1457,7 +1565,7 @@ class ReportTest(ReportCase):
                 self.assertIn("In the patch: none. The run wrote no patch file.", text)
                 self.assertFalse(self.patch.exists())
                 # The report downloads nothing for gcloud.
-                self.assertEqual(self.fetch.calls, [])
+                self.assertEqual(self.tool_fetches(), [])
         # Beside a tool of the patch that moves, the patch and the downloads are of that tool alone.
         self.add_release("helm", "3.22.2")
         code, text = self.run_report()
@@ -1467,7 +1575,7 @@ class ReportTest(ReportCase):
         patch = self.patch.read_text(encoding="utf-8")
         self.assertNotIn("GCLOUD", patch)
         self.assertNotIn(DOCKER, patch)
-        self.assertEqual(sorted(self.fetch.calls), sorted(module_addresses("helm", "3.22.2")))
+        self.assertEqual(sorted(self.tool_fetches()), sorted(module_addresses("helm", "3.22.2")))
         self.assertEqual((self.root / DOCKER).read_text(encoding="utf-8"), DOCKER_TEXT)
 
     def test_a_missing_apt_index_or_an_error_page_shows_gcloud_as_not_checked_and_does_not_fail_the_run(self):
@@ -1537,6 +1645,276 @@ class ReportTest(ReportCase):
             self.rows(text)["`gh`"],
             ["`v2.106.0`", "—", "—", "—", "releases: ValueError: the pin 'v2.106.0' is no version"],
         )
+
+
+class GoRowTest(ReportCase):
+    """The row of Go: the `toolchain` lines and the pin text of the Go builder image."""
+
+    def changed_lines(self):
+        """The lines that the patch file removes and adds, by file, without the file headers."""
+        changes, path = {}, None
+        for line in self.patch.read_text(encoding="utf-8").splitlines():
+            if line.startswith("+++ b/"):
+                path = line.removeprefix("+++ b/")
+                changes[path] = []
+            elif line.startswith(("+", "-")) and not line.startswith("--- a/"):
+                changes[path].append(line)
+        return changes
+
+    def test_the_release_history_gives_each_release_with_the_end_of_its_day(self):
+        page = go_page(("1.27.0", "2026-08-19"), ("1.27.4", "2026-11-10"), ("1.27.5", "2026-12-08")).decode("utf-8")
+        self.assertEqual(
+            [(r["version"], r["key"], r["published_at"]) for r in report.load_go_releases(page)],
+            [
+                ("1.27.0", (1, 27, 0), "2026-08-20T00:00:00Z"),
+                ("1.27.4", (1, 27, 4), "2026-11-11T00:00:00Z"),
+                ("1.27.5", (1, 27, 5), "2026-12-09T00:00:00Z"),
+            ],
+        )
+        # A name with another name behind it, a day of another form and a page with no release give no release.
+        for text in ('<p id="go1.27.5">\ngo1.27.6\n(released 2026-12-08)', '<p id="go1.27.5">\ngo1.27.5\n(released December 8)', "<html></html>"):
+            self.assertEqual(report.load_go_releases(text), [], text)
+
+    def test_a_newer_patch_of_go_moves_each_toolchain_line_and_the_pin_text_in_each_file(self):
+        new_pin_text = self.add_go_release("1.27.5", "2026-11-20")
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "output.txt"
+            code, text = self.run_report("--github-output", str(output))
+            self.assertEqual(output.read_text(encoding="utf-8"), "has_patch=true\n")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.rows(text)["`go`"], ["`1.27.4`", "**`1.27.5`**", "—", "—", "—"])
+        self.assertIn("1 can move now, 0 to bump by hand, 0 with a release in the cooldown, 0 with a newer line, 0 not checked.", text)
+        self.assertIn("In the patch: `go`.", text)
+        self.assertIn("The patch moves no `*_MIN_GO_VERSION` line and no `_GO_FLOOR` constant: a person raises a floor.", text)
+        self.assertEqual(new_pin_text, f"1.27.5-alpine@{GO_NEW_DIGEST}")
+        # The whole bump and no other line: one line in each go.mod, one line in each file with the pin text.
+        self.assertEqual(
+            self.changed_lines(),
+            {
+                **{path: ["-toolchain go1.27.4", "+toolchain go1.27.5"] for path in GO_MODS},
+                GO_INVENTORY: [f'-      "tag": "{GO_OLD_PIN_TEXT}",', f'+      "tag": "{new_pin_text}",'],
+                GO_BUILDER_DOCKERFILE: [f"-ARG GOLANG_VERSION={GO_OLD_PIN_TEXT}", f"+ARG GOLANG_VERSION={new_pin_text}"],
+                GO_IMAGES_PAGE: [f"-| `golang` | `{GO_OLD_PIN_TEXT}` |", f"+| `golang` | `{new_pin_text}` |"],
+            },
+        )
+        # The tag page of the new tag, then the manifest of its digest on the mirror.
+        self.assertEqual(
+            self.tool_fetches(),
+            [report.GO_TAG_URL.format(tag="1.27.5-alpine"), report.GO_MIRROR_URL.format(digest=GO_NEW_DIGEST)],
+        )
+        # The report changes no file of the tree.
+        for path, old in go_files().items():
+            self.assertEqual((self.root / path).read_text(encoding="utf-8"), old, path)
+
+    def test_the_cooldown_of_a_go_patch_counts_from_the_end_of_the_day_of_its_release(self):
+        # NOW is 2026-12-07 at 12:00. A release of 2026-11-30 leaves the cooldown at the start
+        # of 2026-12-08: seven days after the end of its day. A release of 2026-11-29 has left it.
+        self.add_go_release("1.27.5", "2026-11-30")
+        code, text = self.run_report()
+        self.assertEqual(code, 0)
+        self.assertEqual(self.rows(text)["`go`"], ["`1.27.4`", "—", "`1.27.5` until 2026-12-08", "—", "—"])
+        self.assertFalse(self.patch.exists())
+        # A release in the cooldown is not looked up at the registry.
+        self.assertEqual(self.tool_fetches(), [])
+        self.add_go_release("1.27.5", "2026-11-29")
+        code, text = self.run_report()
+        self.assertEqual(self.rows(text)["`go`"], ["`1.27.4`", "**`1.27.5`**", "—", "—", "—"])
+
+    def test_with_the_cooldown_off_a_young_go_patch_moves_and_keeps_its_mark(self):
+        self.add_go_release("1.27.5", "2026-12-05")
+        code, text = self.run_report("--skip-cooldown")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.rows(text)["`go`"], ["`1.27.4`", "**`1.27.5`**", "`1.27.5` until 2026-12-13", "—", "—"])
+        self.assertEqual(sorted(self.changed_lines()), sorted([*GO_MODS, *GO_PIN_FILES]))
+
+    def test_the_bump_keeps_the_suffix_of_the_builder_tag(self):
+        # The tag of the tree has another suffix than `-alpine`, a suffix of two parts, or no
+        # suffix: the script reads the tag of the new Go with that suffix (with none, the tag
+        # is the Go itself), and the new pin text keeps it.
+        self.write_go_page((GO_PIN, GO_OLD_DAY), ("1.27.5", "2026-11-20"))
+        mirror_url = report.GO_MIRROR_URL.format(digest=GO_NEW_DIGEST)
+        self.fetch.table[mirror_url] = GO_MANIFEST
+        for suffix in ("-alpine3.21", "-bookworm-slim", ""):
+            with self.subTest(suffix):
+                old_pin_text = f"{GO_PIN}{suffix}@{GO_OLD_DIGEST}"
+                for path, text in go_files(pin_text=old_pin_text).items():
+                    (self.root / path).write_text(text, encoding="utf-8")
+                tag_url = report.GO_TAG_URL.format(tag=f"1.27.5{suffix}")
+                self.fetch.table[tag_url] = json.dumps({"name": f"1.27.5{suffix}", "digest": GO_NEW_DIGEST}).encode("utf-8")
+                self.fetch.calls.clear()
+                code, text = self.run_report()
+                self.assertEqual(code, 0)
+                self.assertEqual(self.rows(text)["`go`"], ["`1.27.4`", "**`1.27.5`**", "—", "—", "—"])
+                self.assertEqual(self.tool_fetches(), [tag_url, mirror_url])
+                self.assertEqual(
+                    self.changed_lines()[GO_BUILDER_DOCKERFILE],
+                    [f"-ARG GOLANG_VERSION={old_pin_text}", f"+ARG GOLANG_VERSION=1.27.5{suffix}@{GO_NEW_DIGEST}"],
+                )
+
+    def test_a_newer_line_of_go_is_for_a_person_and_is_never_in_the_patch(self):
+        self.write_go_page((GO_PIN, GO_OLD_DAY), ("1.28.0", "2026-11-01"), ("1.28.1", "2026-11-15"))
+        code, text = self.run_report()
+        self.assertEqual(code, 0)
+        self.assertEqual(self.rows(text)["`go`"], ["`1.27.4`", "—", "—", "`1.28.1`", "—"])
+        self.assertFalse(self.patch.exists())
+        self.assertEqual(self.tool_fetches(), [])
+
+    def test_a_tag_that_is_not_there_or_a_tag_page_of_another_form_shows_go_as_not_checked(self):
+        tag_url = report.GO_TAG_URL.format(tag="1.27.5-alpine")
+        # Each answer of the tag page, with the reason that the row shows for it.
+        answers = {
+            "no such tag": (OSError("HTTP Error 404: Not Found"), "OSError: HTTP Error 404: Not Found"),
+            "the page of another tag": (
+                json.dumps({"name": "1.27.5", "digest": GO_NEW_DIGEST}).encode("utf-8"),
+                "ValueError: the tag page of Docker Hub is not the page of the tag 1.27.5-alpine",
+            ),
+            "no digest": (json.dumps({"name": "1.27.5-alpine"}).encode("utf-8"), "ValueError: the tag page of 1.27.5-alpine names no digest"),
+            "a digest that is no text": (
+                json.dumps({"name": "1.27.5-alpine", "digest": 5}).encode("utf-8"),
+                "ValueError: the tag page of 1.27.5-alpine names no digest",
+            ),
+            "a digest of another form": (
+                json.dumps({"name": "1.27.5-alpine", "digest": "sha256:" + "A" * 64}).encode("utf-8"),
+                "ValueError: the tag page of 1.27.5-alpine names no digest",
+            ),
+            "no JSON object": (b'["1.27.5-alpine"]', "ValueError: the tag page of Docker Hub is not the page of the tag 1.27.5-alpine"),
+            "no JSON": (b"<html>busy</html>", "JSONDecodeError: "),
+        }
+        for name, (answer, reason) in answers.items():
+            with self.subTest(name):
+                self.add_go_release("1.27.5", "2026-11-20")
+                self.fetch.table[tag_url] = answer
+                self.fetch.calls.clear()
+                code, text = self.run_report()
+                self.assertEqual(code, 0)
+                row = self.rows(text)["`go`"]
+                self.assertEqual(row[:4], ["`1.27.4`", "—", "—", "—"])
+                self.assertTrue(row[4].startswith("1.27.5: " + reason), row)
+                self.assertFalse(self.patch.exists())
+                # The mirror is not asked for a digest that the tag page did not give.
+                self.assertEqual(self.tool_fetches(), [tag_url])
+
+    def test_a_mirror_that_does_not_serve_the_manifest_of_the_digest_shows_go_as_not_checked(self):
+        mirror_url = report.GO_MIRROR_URL.format(digest=GO_NEW_DIGEST)
+        for name, answer in (("no answer", OSError("HTTP Error 429: Too Many Requests")), ("other bytes", GO_MANIFEST + b"\n")):
+            with self.subTest(name):
+                self.add_go_release("1.27.5", "2026-11-20")
+                self.fetch.table[mirror_url] = answer
+                code, text = self.run_report()
+                self.assertEqual(code, 0)
+                row = self.rows(text)["`go`"]
+                self.assertEqual(row[:4], ["`1.27.4`", "—", "—", "—"])
+                self.assertTrue(row[4].startswith("1.27.5: "), row)
+                self.assertIn("0 can move now", text)
+                self.assertFalse(self.patch.exists())
+        self.assertIn("the mirror does not serve the manifest of", text)
+
+    def test_a_release_history_that_fails_or_does_not_hold_the_pin_shows_go_as_not_checked(self):
+        for name, answer in (
+            ("no answer", OSError("timed out")),
+            ("a page of another form", b"<html>Release History</html>"),
+            ("a page without the Go of the pin", go_page(("1.27.5", "2026-11-20"))),
+            ("no text", b"\xff\xfe"),
+        ):
+            with self.subTest(name):
+                self.fetch.table[report.GO_RELEASES_URL] = answer
+                code, text = self.run_report()
+                self.assertEqual(code, 0)
+                row = self.rows(text)["`go`"]
+                self.assertEqual(row[:4], ["`1.27.4`", "—", "—", "—"])
+                self.assertTrue(row[4].startswith("releases: "), row)
+                self.assertIn("0 can move now, 0 to bump by hand, 0 with a release in the cooldown, 0 with a newer line, 1 not checked.", text)
+                self.assertFalse(self.patch.exists())
+
+    def test_a_tree_whose_go_the_script_cannot_read_shows_go_as_not_checked_and_each_tool_keeps_its_row(self):
+        # A newer helm and a newer Go are out. The tools do not depend on the Go of the tree:
+        # helm moves in each of these trees, and Go has no pin and no bump.
+        helm = self.add_release("helm", "3.22.2")
+        self.add_go_release("1.27.5", "2026-11-20")
+        trees = {
+            "two Gos": ({GO_MODS[1]: go_mod_text("1.27.3")}, "the go.mod files select more than one Go: 1.27.3, 1.27.4"),
+            "no toolchain line": ({GO_MODS[0]: "module example.com/m\n\ngo 1.27.0\n"}, f"{GO_MODS[0]} has 0 lines `toolchain go<version>`"),
+            "two toolchain lines": ({GO_MODS[0]: go_mod_text() + "toolchain go1.27.4\n"}, f"{GO_MODS[0]} has 2 lines"),
+            "a toolchain line with text behind the Go": (
+                {GO_MODS[0]: go_mod_text().replace("toolchain go1.27.4\n", "toolchain go1.27.4 // the patch\n")},
+                f"{GO_MODS[0]} has 0 lines",
+            ),
+            "a tag of another Go": (go_files(pin_text=f"1.27.3-alpine@{GO_OLD_DIGEST}", version=GO_PIN), "is not `1.27.4<suffix>@<digest>`"),
+            "a tag with no digest": ({GO_INVENTORY: go_files(pin_text="1.27.4-alpine")[GO_INVENTORY]}, "is not `1.27.4<suffix>@<digest>`"),
+            "a tag that names a minor": ({GO_INVENTORY: go_files(pin_text=f"1.27-alpine@{GO_OLD_DIGEST}")[GO_INVENTORY]}, "is not `1.27.4<suffix>@<digest>`"),
+            # Each file holds the pin text of these two: only the form of the suffix is the fault.
+            "a suffix with no letter": (go_files(pin_text=f"1.27.4-..@{GO_OLD_DIGEST}"), "is not `1.27.4<suffix>@<digest>`"),
+            "a suffix that starts with a number": (go_files(pin_text=f"1.27.4-3@{GO_OLD_DIGEST}"), "is not `1.27.4<suffix>@<digest>`"),
+            "an inventory of another form": ({GO_INVENTORY: "[]\n"}, f"{GO_INVENTORY} is not the inventory of the images"),
+            "no entry of the builder image": ({GO_INVENTORY: '{"images": []}\n'}, "is not `1.27.4<suffix>@<digest>`"),
+            "a file without the pin text": (
+                {GO_BUILDER_DOCKERFILE: "ARG GOLANG_VERSION=1.27-alpine\n"},
+                f"{GO_BUILDER_DOCKERFILE} does not hold the pin text of `golang`",
+            ),
+        }
+        for name, (files, message) in trees.items():
+            with self.subTest(name):
+                for path, text in {**go_files(), **files}.items():
+                    (self.root / path).write_text(text, encoding="utf-8")
+                self.fetch.calls.clear()
+                code, text = self.run_report()
+                self.assertEqual(code, 0)
+                self.assertEqual(self.stderr, "")
+                row = self.rows(text)["`go`"]
+                self.assertEqual(row[:4], ["—", "—", "—", "—"])
+                self.assertTrue(row[4].startswith("pin: PinFault: "), row)
+                # The cell of the fault has a backslash in front of each Markdown mark.
+                self.assertIn(message.replace("`", "\\`").replace("_", "\\_"), row[4].replace("&lt;", "<").replace("&gt;", ">"))
+                self.assertIn("1 can move now, 0 to bump by hand, 0 with a release in the cooldown, 0 with a newer line, 1 not checked.", text)
+                self.assertIn("In the patch: `helm`.", text)
+                self.assertEqual(self.changed_lines()[SANDBOX][-1], f"+ARG HELM_MODULE_SUM={helm['module']}")
+                self.assertEqual(list(self.changed_lines()), [SANDBOX])
+                # Nothing of Go is read from a host: not the release history, not a tag page.
+                self.assertEqual(sorted(self.fetch.calls), sorted(module_addresses("helm", "3.22.2")))
+        (self.root / GO_MODS[0]).unlink()
+        code, text = self.run_report()
+        self.assertEqual(code, 0)
+        self.assertTrue(self.rows(text)["`go`"][4].startswith("pin: FileNotFoundError: "))
+
+    def test_the_bump_of_go_and_of_a_tool_in_one_dockerfile_is_one_part_of_the_patch(self):
+        # The sandbox Dockerfile holds the pin of helm and, in the real tree, the pin text of Go.
+        sandbox = SANDBOX_TEXT + f"ARG GOLANG_VERSION={GO_OLD_PIN_TEXT}\n"
+        (self.root / SANDBOX).write_text(sandbox, encoding="utf-8")
+        helm = self.add_release("helm", "3.22.2")
+        new_pin_text = self.add_go_release("1.27.5", "2026-11-20")
+        with mock.patch.object(report, "GO_PIN_FILES", (*GO_PIN_FILES, SANDBOX)):
+            code, text = self.run_report()
+        self.assertEqual(code, 0)
+        self.assertIn("In the patch: `helm`, `go`.", text)
+        patch = self.patch.read_text(encoding="utf-8")
+        self.assertEqual(patch.count(f"--- a/{SANDBOX}\n"), 1)
+        self.assertEqual(
+            self.changed_lines()[SANDBOX],
+            [
+                "-ARG HELM_VERSION=3.22.1",
+                f"-ARG HELM_MODULE_SUM={OLD_MODULE_SUM}",
+                "+ARG HELM_VERSION=3.22.2",
+                f"+ARG HELM_MODULE_SUM={helm['module']}",
+                f"-ARG GOLANG_VERSION={GO_OLD_PIN_TEXT}",
+                f"+ARG GOLANG_VERSION={new_pin_text}",
+            ],
+        )
+
+    def test_the_row_of_go_is_never_in_the_data_for_the_issues(self):
+        for name, tag_answer in (("a bump", None), ("not checked", OSError("HTTP Error 404: Not Found"))):
+            with self.subTest(name):
+                self.add_go_release("1.27.5", "2026-11-20")
+                if tag_answer:
+                    self.fetch.table[report.GO_TAG_URL.format(tag="1.27.5-alpine")] = tag_answer
+                with tempfile.TemporaryDirectory() as tmp:
+                    output = Path(tmp) / "issues.txt"
+                    code, _ = self.run_report("--issues-output", str(output))
+                    data = json.loads(output.read_text(encoding="utf-8").removeprefix(f"{report.ISSUES_OUTPUT}="))
+                self.assertEqual(code, 0)
+                self.assertEqual(data["tools"], [])
+                self.assertEqual(data["not_checked"], [])
+        # The sum over the pins is the sum of the tools of TOOLS: the Go of the tree is no part of it.
+        self.assertEqual(data["pins_sha256"], report.pins_sha256(report.load_pin_values({SANDBOX: SANDBOX_TEXT, DOCKER: DOCKER_TEXT})))
 
 
 class IssueDataTest(ReportCase):
@@ -1705,6 +2083,52 @@ class RealTreeTest(unittest.TestCase):
         self.texts = {
             path: (REPO_ROOT / path).read_text(encoding="utf-8") for path in {t["dockerfile"] for t in report.TOOLS}
         }
+
+    def tracked(self, *command):
+        """The paths that a git command over the tracked files of the tree prints."""
+        done = subprocess.run(["git", "-C", str(REPO_ROOT), *command], check=True, capture_output=True, text=True)
+        return sorted(done.stdout.splitlines())
+
+    def test_the_lists_of_go_files_of_the_script_are_the_go_files_of_the_tree(self):
+        # A go.mod that the list does not hold would keep its `toolchain` line in a bump, and
+        # a file with the pin text that the list does not hold would keep the old tag.
+        self.assertEqual(sorted(report.GO_MOD_FILES), self.tracked("ls-files", "--", GO_MOD_PATHSPEC))
+        texts = {path: (REPO_ROOT / path).read_text(encoding="utf-8") for path in (*report.GO_MOD_FILES, *report.GO_PIN_FILES)}
+        pin = report.load_go_pin(texts)
+        pin_text = report.GO_PIN_TEXT.format(**pin)
+        self.assertEqual(sorted(report.GO_PIN_FILES), self.tracked("grep", "-l", "-F", "-e", pin_text))
+        # The addresses of the script are of the repository of that entry of the inventory.
+        entry = next(e for e in json.loads(texts[report.GO_INVENTORY])["images"] if e["name"] == report.GO_BUILDER_IMAGE)
+        self.assertEqual(entry["repository"], "docker.io/library/golang")
+        self.assertIn("/library/golang/tags/", report.GO_TAG_URL)
+        self.assertIn("/library/golang/manifests/", report.GO_MIRROR_URL)
+
+    def test_a_bump_of_go_in_the_real_tree_changes_one_line_of_each_file_of_the_two_lists(self):
+        paths = (*report.GO_MOD_FILES, *report.GO_PIN_FILES)
+        texts = {path: (REPO_ROOT / path).read_text(encoding="utf-8") for path in paths}
+        pin = report.load_go_pin(texts)
+        numbers = pin["version"].split(".")
+        newer = ".".join([*numbers[:-1], str(int(numbers[-1]) + 1)])
+        tag = newer + pin["suffix"]
+        fetch = FakeFetch(
+            {
+                report.GO_RELEASES_URL: go_page((pin["version"], GO_OLD_DAY), (newer, "2026-11-20")),
+                report.GO_TAG_URL.format(tag=tag): json.dumps({"name": tag, "digest": GO_NEW_DIGEST}).encode("utf-8"),
+                report.GO_MIRROR_URL.format(digest=GO_NEW_DIGEST): GO_MANIFEST,
+            }
+        )
+        row = report.assess_go(pin, NOW, False, fetch)
+        self.assertEqual(row["not_checked"], [])
+        patch = report.patch_text(texts, [row])
+        removed = [line for line in patch.splitlines() if line.startswith("-") and not line.startswith("--- a/")]
+        added = [line for line in patch.splitlines() if line.startswith("+") and not line.startswith("+++ b/")]
+        self.assertEqual(len(removed), len(paths))
+        self.assertEqual(len(added), len(paths))
+        self.assertEqual(sorted(line.removeprefix("+++ b/") for line in patch.splitlines() if line.startswith("+++ b/")), sorted(paths))
+        self.assertEqual(sum(line == f"+toolchain go{newer}" for line in added), len(report.GO_MOD_FILES))
+        self.assertEqual(sum(f"{tag}@{GO_NEW_DIGEST}" in line for line in added), len(report.GO_PIN_FILES))
+        # The floors stay: no line of the patch names a floor.
+        self.assertNotIn("_MIN_GO_VERSION", "".join(removed + added))
 
     def test_the_report_has_the_four_tools_of_the_patch_and_the_five_by_hand(self):
         self.assertEqual(
@@ -1879,6 +2303,14 @@ class RealTreeTest(unittest.TestCase):
             t = tool(name)
             self.assertIn(f"(`{t['arg']}_VERSION` in `{t['dockerfile']}`)", text, name)
         self.assertIn(f"the words `{report.BY_HAND}`", text)
+
+    def test_the_docs_say_what_the_row_of_go_reads_and_what_its_bump_holds(self):
+        text = " ".join(TOOL_PIN_DOC.read_text(encoding="utf-8").split())
+        self.assertIn(f"The report has a row `{report.GO_ROW}` for this bump", text)
+        self.assertIn("the cooldown counts from the end of that day", text)
+        self.assertIn("the `toolchain` line of each `go.mod`, and the tag with its digest in `images.json`", text)
+        self.assertIn("from the tag page of Docker Hub", text)
+        self.assertIn(f"No issue is filed for the row `{report.GO_ROW}`, and the patch moves no floor.", text)
 
 
 class WorkflowTest(unittest.TestCase):

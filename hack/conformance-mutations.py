@@ -715,6 +715,31 @@ MUTATIONS: list[Mutation] = [
         "the permit, which names no proposal, to keep it off a person's",
     ),
     Mutation(
+        "A3-github-branch-list-without-the-repository-read",
+        "agents/platform/scripts/providers/github/forge.py",
+        ("            if self.transport == TRANSPORT_THAT_FOLLOWS_A_REDIRECT:\n", "            if False:\n"),
+        "test_A3_a_github_list_by_branch_reads_the_named_repository",
+        "list the proposals of a branch with no read of the repository first, "
+        "as the list with no branch does",
+    ),
+    Mutation(
+        "A3-github-branch-proposals-without-the-repository-read",
+        "agents/platform/scripts/providers/github/forge.py",
+        ("        if self.transport == TRANSPORT_THAT_FOLLOWS_A_REDIRECT:\n            self._require_the_named_repository(api, repo)\n",
+         "        if False:\n            self._require_the_named_repository(api, repo)\n"),
+        "test_A3_a_github_list_by_branch_reads_the_named_repository",
+        "list the proposals of a branch for the proposal rule with no read of "
+        "the repository first, as the read of the states of a proposal does",
+    ),
+    Mutation(
+        "A3-github-branch-list-refusal-logged-at-a-publish",
+        "agents/platform/scripts/vcs_broker.py",
+        ("        except RepositoryNameDiffers:\n            raise\n", ""),
+        "test_A3_a_github_list_by_branch_reads_the_named_repository",
+        "log the refusal of the adapter at the list before the push of a "
+        "publish, as each other failure of that list is logged",
+    ),
+    Mutation(
         "A3-profile-write-any-tasks",
         "agents/platform/scripts/credential_proxy.py",
         ("                    refusal, fresh_branch = self._profile_task_bar(principal, verb, payload, task_key)\n",
@@ -985,8 +1010,8 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-proposal-listing-answers-every-kept-repository",
         "agents/platform/scripts/proposal_listing.py",
-        ('        tick = self._monotonic()\n        answers = []\n        with self._lock:\n            for key in managed:\n',
-         '        tick = self._monotonic()\n        answers = []\n        with self._lock:\n            for key in sorted(self._entries):\n'),
+        ('            exceeded = len(counted) > bound\n            for key in managed:\n',
+         '            exceeded = len(counted) > bound\n            for key in sorted(self._entries):\n'),
         "test_A3_the_proposal_listing_with_no_repository_answers_only_declared_repositories",
         "answer every repository the broker keeps a listing for, not the managed "
         "list read now, so a repository taken off the list is still served until its next refresh",

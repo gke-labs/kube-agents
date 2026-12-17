@@ -1159,8 +1159,7 @@ drift_detector_log_dropped() {
 # listening and answers wrongly is a real incompatibility, and the detector's
 # refusal to start, and eventually the ALERT, are the right report of it.
 #
-# Bash's /dev/tcp rather than curl, so that the wait does not depend on a
-# package this image installs for other reasons.
+# Bash's /dev/tcp rather than curl: the image has no curl.
 #
 # Returning after the deadline rather than giving up on the detector: a wait
 # that outlived its usefulness should not be the reason drift goes undetected,

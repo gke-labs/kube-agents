@@ -347,8 +347,9 @@ the issue.
 
 **Tool pins.** A job of the same weekly workflow reports the pins of these tools in the image
 Dockerfiles: helm, yq and tofu in `deploy/sandbox/Dockerfile`, and gh in `deploy/docker/Dockerfile`.
-The report also has a row for Node, npm, uv, gcloud and kubectl, which stay a bump by hand; a later
-paragraph has their rules, and the rest of this one is about the four tools above.
+The report also has a row for Node, npm, uv, gcloud and kubectl, which stay a bump by hand, and a
+row `go` for the Go patch bump; later paragraphs have their rules, and the rest of this one is
+about the four tools above.
 gh pins a version, the sha256 of its `.deb` download for amd64 and for arm64, the sha256 of its
 license text (`GH_LICENSE_SHA256`, read from the source repository at the tag of the version), and
 its Go module sum (`GH_MODULE_SUM`, verified against `proxy.golang.org` and `sum.golang.org` for
@@ -375,7 +376,8 @@ one patch file, the artifact `tool-pin-patch`. To apply it, run
 root, and open a pull request with the change. A Critical or High security fix does not wait for
 the weekly run or for the cooldown: bump the pin by hand at once. A run by hand with `skip_cooldown`
 on, and `dry_run` left on, gives the patch for a release that is younger than 7 days. That patch
-holds each of those four tools with a newer patch release; remove the part of a tool that must wait.
+holds each of those four tools with a newer patch release, and the bump of Go when a newer Go patch
+is out (the row `go`, below); remove the part of a tool that must wait.
 
 The same run can file one issue for each of helm, yq and gh whose pin can move, so that a
 contributor opens the pull request. The issue has the label `ci:tool-pin` and no assignee. A
@@ -424,8 +426,19 @@ a tool pin: it is the Go builder image (`GOLANG_VERSION`), and `*_MIN_GO_VERSION
 is the lowest Go each build accepts. The builder tag names a Go patch, so the images do not take a
 new Go patch by themselves. On each Go patch release, move the `toolchain` line of every `go.mod`,
 the `golang` tag of `images.json` and each `GOLANG_VERSION` default together in one change;
-`tests/test_go_toolchain_floor.py` fails when they name different patches. Check first that the
-mirror the presubmit build pulls `golang` from serves the digest of the pin
+`tests/test_go_toolchain_floor.py` fails when they name different patches. The report has a row
+`go` for this bump: the Go of the `toolchain` lines, a newer patch on its line, and a newer line
+for a person. The day of a Go release is from the release history of go.dev, and the cooldown
+counts from the end of that day. The cooldown is for the Go release and not for the digest:
+upstream builds a tag again when packages of its base get fixes, and the bump takes the digest that
+the tag has at the read. When a patch can move, the patch file holds the whole bump: the
+`toolchain` line of each `go.mod`, and the tag with its digest in `images.json`, in each
+`GOLANG_VERSION` default and in the generated page of the images. The report reads the digest of
+the tag `golang:<patch>`, with the suffix of the pin, from the tag page of Docker Hub, and the bump
+is in the patch only when the mirror the presubmit build pulls `golang` from serves the manifest of
+that digest; else the row shows as not checked. No issue is filed for the row `go`, and the patch
+moves no floor.
+For a bump by hand, check first that the mirror serves the digest of the pin
 (`crane manifest mirror.gcr.io/library/golang@sha256:<digest>`). The build pulls by digest, so the
 tag of the mirror can be older and the build still passes. Raise the floor, and `_GO_FLOOR` in
 `tests/test_sandbox_yq_from_source.py`, in the same change when the patch corrects a finding that a
@@ -893,7 +906,7 @@ The two labels are the two people:
   `bench/tasks/` fall through to the root approvers (#1546). What the fleet reconcile's requirements backfill grants every pool project
   is fenced the same way, to `eval-crew` alone with `no_parent_owners`: the requirement lists in `scripts/pool_requirements.py`
   ([`scripts/OWNERS`](../scripts/OWNERS)) and `hack/fleet_reconcile.py`, which applies them (`hack/OWNERS`;
-  [`ci-pool-projects.md`](ci-pool-projects.md) section 6.2). By the same file, a change to `scripts/release/openvex_statements.json`, the source of the OpenVEX statements a release signs, needs an approver from the
+  [`ci-pool-projects.md`](ci-pool-projects.md) section 6.2). So is what the pool install reconcile applies there (section 6.4): `scripts/pool_install_inputs.py` (`scripts/OWNERS`), `hack/pool_install_reconcile.py` (`hack/OWNERS`), and `pool-reconcile-targets.json` and `pool-reconcile-allow.json` under `terraform/examples/full-install/` ([its `OWNERS`](../terraform/examples/full-install/OWNERS)). By the same file, a change to `scripts/release/openvex_statements.json`, the source of the OpenVEX statements a release signs, needs an approver from the
   `security-approvers` alias; the rule and the alias themselves change with a root approver's approval, as the `eval-crew` ones do. The rest of `scripts/`, the pool verifier and the rest of `scripts/release/` included, falls through to the root approvers. An approver's
   "Approve" review sets both labels at once, which is why most pull requests here need exactly one
   review from one person (#1070). An approver's own pull request counts as self-approved, so a

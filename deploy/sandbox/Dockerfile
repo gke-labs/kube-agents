@@ -155,8 +155,8 @@ ENV GOTOOLCHAIN=local
 ENV GOSUMDB=off
 ARG TARGETOS
 ARG TARGETARCH
-ARG YQ_VERSION=4.54.3
-ARG YQ_MODULE_SUM=h1:1SnmdehRmL1Z56SuPH8IQUW3D73Q74F3mpGWW0jAb3E=
+ARG YQ_VERSION=4.55.1
+ARG YQ_MODULE_SUM=h1:RJaETtB9f6nzWkGlRrBDnkjzp5hG8WxAqi/zhtVeCCg=
 # The lowest Go that may build yq: the first 1.27 patch with the corrections
 # for CVE-2026-97050 (encoding/json) and the mime and net/http findings of the
 # same release; 1.27.4 was the floor for CVE-2026-97040. GOLANG_VERSION names

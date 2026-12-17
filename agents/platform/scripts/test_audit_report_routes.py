@@ -1704,10 +1704,10 @@ class PublishKeyTest(unittest.TestCase):
 class ConfigurationTest(unittest.TestCase):
     def test_the_store_from_env(self):
         url, token = credential_proxy.AUDIT_REPORT_STORE_URL_ENV, credential_proxy.AUDIT_REPORT_STORE_TOKEN_FILE_ENV
-        good = {url: "http://platformagent-report-store.kubeagents-system.svc:8700", token: "/var/run/t/token"}
+        good = {url: "http://platformagent-report-store.kubeagents-system.svc.cluster.local:8700", token: "/var/run/t/token"}
         with mock.patch.dict(os.environ, good):
             relay = credential_proxy.report_store_from_env(credential_proxy.ROLE_COMBINED)
-            self.assertEqual(("http", "platformagent-report-store.kubeagents-system.svc", 8700), (relay.scheme, relay.host, relay.port))
+            self.assertEqual(("http", "platformagent-report-store.kubeagents-system.svc.cluster.local", 8700), (relay.scheme, relay.host, relay.port))
             self.assertIsNone(credential_proxy.report_store_from_env(credential_proxy.EXEC_ROLE))
         for env in ({}, {url: good[url]}, {token: good[token]}, {**good, url: "http://h:8700/prefix"},
                     {**good, url: "ftp://h"}, {**good, url: "http://u:p@h:1"}, {**good, url: "http://h:99999"}):
