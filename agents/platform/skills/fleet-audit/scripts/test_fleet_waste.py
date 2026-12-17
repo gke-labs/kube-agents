@@ -11068,6 +11068,7 @@ class ClusterRecordTest(unittest.TestCase):
             "project reads at another location": {**base, "project_reads": {**reads, "location": "us-east1"}},
             "a recommender read at another location": {**base, "project_reads": {**reads, "recommendations": [{**reads["recommendations"][0], "location": "us-central1-a"}]}},
             "a read with an rc that is text": {**base, "project_reads": {**reads, "reads": [{**reads["reads"][0], "rc": "0"}]}},
+            "a read that is not JSON and not text": {**base, "project_reads": {**reads, "reads": [{**reads["reads"][0], "json": False, "stdout": [1]}]}},
             "traffic with a figure that is text": {**base, "project_reads": {**reads, "lb_traffic": {**reads["lb_traffic"], "by_address": {"1.2.3.4": {"rule": "r", "ingress_packets": "9", "egress_packets": None, "egress_bytes": None}}}}},
             "no cluster and no reason": {**base, "entry": None, "error": None, "fleet_facts": {k: [] for k in fw.RECORD_FACT_KEYS}, "idle_workload": None, "families": [], "releases": [], "zones": []},
         }
@@ -11203,6 +11204,176 @@ class ClusterRecordTest(unittest.TestCase):
         for target, body in self.bodies.items():
             with self.subTest(target=target):
                 self.assertLess(len(fw.seal_record(body)), fw.RECORD_MAX_CHARS)
+
+
+def realistic_rule(i, region="us-central1"):
+    """A forwarding rule as `gcloud compute forwarding-rules list --format json` prints it."""
+    base = f"https://www.googleapis.com/compute/v1/projects/acme/regions/{region}"
+    return {
+        "IPAddress": f"34.1.{i // 250}.{i % 250}", "IPProtocol": "TCP", "creationTimestamp": "2025-03-04T05:06:07.123-08:00",
+        "description": json.dumps({"kubernetes.io/service-name": f"team-{i:03d}/web-{i}", "kubernetes.io/api-version": "v1"}),
+        "fingerprint": "abcdEFGH123=", "id": str(1234567890123456789 + i), "kind": "compute#forwardingRule",
+        "labelFingerprint": "42WmSpB8rSM=", "loadBalancingScheme": "EXTERNAL", "name": f"a{i:031x}", "networkTier": "PREMIUM",
+        "portRange": "80-80", "region": base, "selfLink": f"{base}/forwardingRules/a{i:031x}", "target": f"{base}/targetPools/a{i:031x}",
+    }
+
+
+def realistic_pool(i, region="us-central1"):
+    """A target pool as `gcloud compute target-pools list --format json` prints it."""
+    base = f"https://www.googleapis.com/compute/v1/projects/acme/regions/{region}"
+    return {
+        "creationTimestamp": "2025-03-04T05:06:07.123-08:00",
+        "description": json.dumps({"kubernetes.io/service-name": f"team-{i:03d}/web-{i}"}),
+        "healthChecks": [f"https://www.googleapis.com/compute/v1/projects/acme/global/httpHealthChecks/k8s-{i:016x}-node"],
+        "id": str(987654321012345678 + i), "kind": "compute#targetPool", "name": f"a{i:031x}", "region": base,
+        "instances": [f"https://www.googleapis.com/compute/v1/projects/acme/zones/{region}-a/instances/gke-c1-default-pool-{j:08x}-abcd" for j in range(3)],
+        "selfLink": f"{base}/targetPools/a{i:031x}", "sessionAffinity": "NONE",
+    }
+
+
+class TrimmedProjectReadsTest(unittest.TestCase):
+    """A --project-reads child keeps only the fields of each project list
+    that the checks and the merge read (`RECORD_KEPT_FIELDS`), and the digest
+    of the output as gcloud printed it."""
+
+    def test_a_trimmed_record_still_merges_to_the_sweep(self):
+        fleet = WasteFleet()
+        bulk = {"selfLink": "https://www.googleapis.com/compute/v1/" + "x" * 200, "id": "1234567890123456789",
+                "kind": "compute#thing", "fingerprint": "abcdEFGH123=", "labelFingerprint": "42WmSpB8rSM="}
+        for resource, items in fleet.compute["acme"].items():
+            fleet.compute["acme"][resource] = [{**item, **bulk} for item in items]
+        fleet.compute["acme"]["forwarding-rules"] += [realistic_rule(i) for i in range(5)]
+        fleet.compute["acme"]["target-pools"] += [realistic_pool(i) for i in range(5)]
+        fleet.registries["acme"] = [{**repo, **bulk} for repo in fleet.registries["acme"]]
+        direct, bodies = ClusterRecordMergeTest().both(fleet)
+        reads = bodies[T("acme", "us-central1", "c1")]["project_reads"]["reads"]
+        for read in reads:
+            resource = fw._read_resource(read["argv"])
+            if resource is None:
+                continue
+            with self.subTest(resource=resource):
+                self.assertTrue(read["json"])
+                self.assertNotIn("selfLink", json.dumps(read["stdout"]))
+                self.assertNotIn("https://www.googleapis.com/compute/v1/projects/", json.dumps(read["stdout"]))
+                for item in read["stdout"]:
+                    self.assertLessEqual(set(item), fw.RECORD_KEPT_FIELDS[resource])
+        pools = next(r for r in reads if fw._read_resource(r["argv"]) == "target-pools")
+        self.assertEqual({len(p.get("instances") or []) for p in pools["stdout"]}, {1})
+        merged = fw.merge_records(ClusterRecordMergeTest.results(bodies))
+        self.assertEqual(comparable(direct), comparable(merged))
+        # The commands still carry the digest of the output gcloud printed.
+        sweep_project = next(e for e in direct["clusters"] if e["name"] == "project/acme")
+        merged_project = next(e for e in merged["clusters"] if e["name"] == "project/acme")
+        self.assertEqual(
+            {c["check"]: c["output_sha256"] for c in sweep_project["commands"]},
+            {c["check"]: c["output_sha256"] for c in merged_project["commands"]},
+        )
+
+    class Tracked(dict):
+        """A listed object that notes each field the code asks it for."""
+
+        def __init__(self, item, seen):
+            super().__init__(item)
+            self.seen = seen
+
+        def get(self, key, default=None):
+            self.seen.add(key)
+            return super().get(key, default)
+
+        def __getitem__(self, key):
+            self.seen.add(key)
+            return super().__getitem__(key)
+
+        def __contains__(self, key):
+            self.seen.add(key)
+            return super().__contains__(key)
+
+        def _whole(self):
+            self.seen.add("*")
+
+        def keys(self):
+            self._whole()
+            return super().keys()
+
+        def items(self):
+            self._whole()
+            return super().items()
+
+        def values(self):
+            self._whole()
+            return super().values()
+
+        def __iter__(self):
+            self._whole()
+            return super().__iter__()
+
+    def test_every_field_the_project_checks_read_survives_the_trim(self):
+        """Every field the project half asks a listed object for, on objects
+        that walk each branch of its checks, is one the trim keeps. A check
+        that starts reading a new field fails here until RECORD_KEPT_FIELDS
+        keeps it, rather than reading it as absent in every merge."""
+        old = "2020-01-01T00:00:00Z"
+        region = "https://www.googleapis.com/compute/v1/projects/acme/regions/us-central1"
+        lists = {
+            "disks": [
+                {"name": "gke-c1-pvc-1", "zone": "us-central1-a", "sizeGb": "100", "type": "pd-ssd", "creationTimestamp": old,
+                 "lastDetachTimestamp": old, "labels": {fw.GKE_CLUSTER_LABEL: "c1"},
+                 "description": json.dumps({"kubernetes.io/created-for/pvc/name": "data", "kubernetes.io/created-for/pvc/namespace": "db"})},
+                {"name": "gke-gone-pvc-2", "zone": "us-central1-b", "sizeGb": "10", "type": "pd-standard", "creationTimestamp": old,
+                 "labels": {fw.GKE_CLUSTER_LABEL: "gone"}},
+                {"name": "plain", "region": region, "sizeGb": "600", "type": "pd-balanced", "creationTimestamp": old, "users": []},
+            ],
+            "addresses": [
+                {"name": "idle", "address": "1.2.3.4", "addressType": "EXTERNAL", "status": "RESERVED", "region": region, "creationTimestamp": old},
+                {"name": "held", "address": "1.2.3.5", "addressType": "EXTERNAL", "status": "RESERVED", "creationTimestamp": old, "description": "reserved for dr"},
+                {"name": "nat", "address": "1.2.3.6", "addressType": "EXTERNAL", "status": "RESERVED", "purpose": "NAT_AUTO", "creationTimestamp": old},
+                {"name": "inner", "address": "10.0.0.1", "addressType": "INTERNAL", "status": "RESERVED", "creationTimestamp": old},
+            ],
+            "forwarding-rules": [
+                realistic_rule(1),
+                {**realistic_rule(2), "loadBalancingScheme": "INTERNAL", "backendService": f"{region}/backendServices/live"},
+                {**realistic_rule(3), "target": f"{region}/serviceAttachments/psc"},
+                {**realistic_rule(4), "pscConnectionId": "77"},
+                {**realistic_rule(5), "description": '{"kubernetes.io/service-name":"mci/multiclusteringress-x"}'},
+            ],
+            "target-pools": [realistic_pool(1), {**realistic_pool(2), "instances": []}],
+            "backend-services": [
+                {"name": "live", "region": region, "backends": [{"group": "g"}], "selfLink": f"{region}/backendServices/live"},
+                {"name": "empty", "backends": [], "selfLink": "x"},
+            ],
+            "repositories": [
+                RegistryNoCleanupTest().repo(size=600 * GIB, created=old),
+                RegistryNoCleanupTest().repo(name="projects/acme/locations/us/repositories/cache", mode="REMOTE_REPOSITORY"),
+                RegistryNoCleanupTest().repo(name="projects/acme/locations/us/repositories/kept", size=600 * GIB, created=old,
+                                             policies={"p": {"action": "DELETE"}}, dry_run=True),
+            ],
+        }
+        seen = {resource: set() for resource in lists}
+
+        def run(argv, **kwargs):
+            resource = fw._read_resource(argv)
+            return run_of(0, json.dumps(lists[resource])) if resource else run_of(0, "")
+
+        real = fw.run_and_gate
+
+        def tracking(argv, *, run, **kwargs):
+            parsed, result = real(argv, run=run, **kwargs)
+            resource = fw._read_resource(argv)
+            if resource and isinstance(parsed, list):
+                parsed = [self.Tracked(item, seen[resource]) for item in parsed]
+            return parsed, result
+
+        with patch.object(fw, "run_and_gate", tracking):
+            for all_reachable, facts in ((True, {"pv_handles": set(), "service_names": set(), "referenced_addresses": set()}),
+                                         (True, {"pv_handles": {"us-central1-a/gke-c1-pvc-1"}, "service_names": {"team-001/web-1"}, "referenced_addresses": {"idle"}})):
+                entry = fw.collect_project_compute("acme", all_reachable, facts, run=run, now=NOW, known_clusters={"c1"},
+                                                   unread_clusters=frozenset(), clusters_read=1)
+                self.assertEqual(entry["outcome"], "collected")
+        for resource, fields in seen.items():
+            with self.subTest(resource=resource):
+                self.assertTrue(fields, f"the project half read no field of {resource}: the fixture walks none of its checks")
+                self.assertNotIn("*", fields, f"the project half reads every field of {resource}; the trim cannot keep a subset")
+                self.assertLessEqual(fields, fw.RECORD_KEPT_FIELDS[resource], sorted(fields - fw.RECORD_KEPT_FIELDS[resource]))
 
 
 if __name__ == "__main__":

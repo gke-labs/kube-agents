@@ -1143,7 +1143,33 @@ RECORD_IDLE_KEYS = frozenset({"at", "pending"})
 RECORD_RELEASE_KEYS = frozenset({"namespace", "name", "application"})
 RECORD_RELEASE_PARTS = 3
 RECORD_PROJECT_READS_KEYS = frozenset({"location", "now", "error", "reads", "lb_traffic", "recommendations"})
-RECORD_READ_KEYS = frozenset({"argv", "rc", "stdout", "stderr", "duration_s", "output_sha256"})
+RECORD_READ_KEYS = frozenset({"argv", "rc", "stdout", "json", "stderr", "duration_s", "output_sha256"})
+# The fields of each project-half list read that the project checks and the
+# merge read, by the read's resource (`gcloud compute <resource> list`,
+# `gcloud artifacts repositories list`). A record keeps only these: gcloud's
+# objects carry selfLinks, ids and fingerprints nothing here reads, and a
+# project of a few dozen load balancers otherwise fills the 64 KiB a child's
+# result carries. The digest of the output as printed is kept beside it, so
+# the manifest records what the sweep records. test_fleet_waste reads every
+# field the checks touch and fails when one is missing here.
+RECORD_KEPT_FIELDS = {
+    "disks": frozenset({"name", "zone", "region", "creationTimestamp", "lastDetachTimestamp", "description", "labels", "users", "sizeGb", "type"}),
+    "addresses": frozenset({"name", "zone", "region", "address", "addressType", "status", "purpose", "description", "creationTimestamp"}),
+    "forwarding-rules": frozenset({"name", "zone", "region", "description", "target", "pscConnectionId", "loadBalancingScheme", "backendService", "creationTimestamp"}),
+    "target-pools": frozenset({"name", "zone", "region", "instances"}),
+    "backend-services": frozenset({"name", "zone", "region", "backends"}),
+    "repositories": frozenset({"name", "mode", "format", "sizeBytes", "createTime", "cleanupPolicies", "cleanupPolicyDryRun"}),
+}
+# Fields the checks read only for being empty or not (a pool with no
+# instances, a backend service with no backends): a record keeps the first
+# element of a non-empty list, which reads the same.
+RECORD_TRUTHY_ONLY_FIELDS = {"target-pools": frozenset({"instances"}), "backend-services": frozenset({"backends"})}
+# Fields holding Compute API URLs that the checks read only from the project
+# on (`regions/<r>/backendServices/<n>`, a location's last segment, a
+# `/serviceAttachments/` path): a record drops the scheme, host, API version
+# and project in front, about a hundred characters each.
+RECORD_URL_FIELDS = frozenset({"zone", "region", "target", "backendService", "type", "instances"})
+RECORD_URL_PREFIX = re.compile(r"\Ahttps://[^/]+/compute/[^/]+/projects/[^/]+/")
 RECORD_TRAFFIC_KEYS = frozenset({"by_address", "run"})
 RECORD_TRAFFIC_FIGURES = ("ingress_packets", "egress_packets", "egress_bytes")
 RECORD_RECOMMENDATION_KEYS = frozenset({"recommender", "location", "status", "detail", "items"})
@@ -7740,20 +7766,60 @@ def _restored_candidate(candidate: dict) -> dict:
     return out
 
 
+def _read_resource(argv: list[str]) -> str | None:
+    """The RECORD_KEPT_FIELDS key of a project-half list read, or None."""
+    if len(argv) > 3 and argv[0] == "gcloud" and argv[1] in ("compute", "artifacts") and argv[3] == "list":
+        return argv[2] if argv[2] in RECORD_KEPT_FIELDS else None
+    return None
+
+
+def _trimmed(resource: str, item: dict) -> dict:
+    """One listed object with only the fields a record keeps for its resource."""
+    truthy = RECORD_TRUTHY_ONLY_FIELDS.get(resource, frozenset())
+    out = {}
+    for key in sorted(RECORD_KEPT_FIELDS[resource] & set(item)):
+        value = item[key]
+        if key in truthy and isinstance(value, list) and value:
+            value = value[:1]
+        if key in RECORD_URL_FIELDS:
+            value = _short_url(value)
+        out[key] = value
+    return out
+
+
+def _short_url(value: object) -> object:
+    """A Compute API URL, or a list of them, from the project on."""
+    if isinstance(value, str):
+        return RECORD_URL_PREFIX.sub("", value)
+    if isinstance(value, list):
+        return [RECORD_URL_PREFIX.sub("", v) if isinstance(v, str) else v for v in value]
+    return value
+
+
 def _read_for_record(argv: list[str], result: Run) -> dict:
     """One read as a record carries it, under the argv it was asked with.
-    JSON output is re-encoded compactly (gcloud indents it), with the digest
-    of the output as printed, which is what the sweep's `commands` record."""
-    stdout = result.stdout
-    if stdout.strip():
+    JSON output is re-encoded compactly (gcloud indents it), a project-half
+    list read's objects cut to RECORD_KEPT_FIELDS, with the digest of the
+    output as printed, which is what the sweep's `commands` record. JSON
+    output is carried as JSON (`json` true), not as a string inside the
+    record, whose every quote the record's own encoding would escape."""
+    stdout: object = result.stdout
+    is_json = False
+    if result.stdout.strip():
         try:
-            stdout = json.dumps(json.loads(stdout), separators=(",", ":"))
+            parsed = json.loads(result.stdout)
         except ValueError:
-            stdout = result.stdout
+            pass
+        else:
+            resource = _read_resource(list(argv))
+            if resource and object_list(parsed) is not None:
+                parsed = [_trimmed(resource, item) for item in parsed]
+            stdout, is_json = parsed, True
     return {
         "argv": list(argv),
         "rc": result.rc,
         "stdout": stdout,
+        "json": is_json,
         "stderr": result.stderr,
         "duration_s": round(result.duration_s, 2),
         "output_sha256": output_digest(result.stdout),
@@ -7761,7 +7827,8 @@ def _read_for_record(argv: list[str], result: Run) -> dict:
 
 
 def _run_from_record(read: dict) -> Run:
-    return Run(list(read["argv"]), read["rc"], read["stdout"], read["stderr"], float(read["duration_s"]))
+    stdout = json.dumps(read["stdout"], separators=(",", ":")) if read["json"] else read["stdout"]
+    return Run(list(read["argv"]), read["rc"], stdout, read["stderr"], float(read["duration_s"]))
 
 
 def _command_from_read(read: dict) -> dict:
@@ -7982,8 +8049,8 @@ def _idle_problem(idle: object, candidates: int) -> str:
 def _read_problem(read: object) -> str:
     if not isinstance(read, dict) or set(read) != RECORD_READ_KEYS:
         return "a read in the record's project reads is not the collector's shape"
-    if not (_strs(read["argv"]) and read["argv"] and _is_int(read["rc"]) and isinstance(read["stdout"], str)
-            and isinstance(read["stderr"], str) and _is_number(read["duration_s"]) and isinstance(read["output_sha256"], str)):
+    if not (_strs(read["argv"]) and read["argv"] and _is_int(read["rc"]) and isinstance(read["json"], bool)
+            and (read["json"] or isinstance(read["stdout"], str)) and isinstance(read["stderr"], str) and _is_number(read["duration_s"]) and isinstance(read["output_sha256"], str)):
         return "a read in the record's project reads has a value of the wrong type"
     return ""
 
