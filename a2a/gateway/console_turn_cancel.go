@@ -90,14 +90,8 @@ func (g *Gateway) cancelParkedConsoleTurn(key, askID string) bool {
 		return false
 	}
 	if w.msg.MessageID == askID {
-		g.dequeueLocked(w)
-		g.capMu.Unlock()
+		g.stopParkedWaiterLocked(w, consoleTurnCancelParkedNotice)
 		g.log.Info("session cap: queued console turn cancelled by its client", "conversation", key)
-		if !g.closeCapNotice(w, sessionQueuedStopped) {
-			g.post(key, consoleTurnCancelParkedNotice)
-		}
-		g.endHeldConsoleTurns(append([]InboundMessage{w.msg}, w.followUps...)...)
-		g.kickCapQueue()
 		return true
 	}
 	for i, f := range w.followUps {

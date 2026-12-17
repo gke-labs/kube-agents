@@ -730,15 +730,8 @@ func (g *Gateway) routeParked(rec *SessionRecord, msg InboundMessage, backend st
 			g.tellRefusedPresser(rec.Key, msg, backend)
 			return true
 		}
-		g.dequeueLocked(w)
-		g.noteCapEndedRetryLocked(w)
-		g.capMu.Unlock()
+		g.stopParkedWaiterLocked(w, sessionQueueStoppedNotice)
 		g.log.Info("session cap: queued turn stopped", "conversation", rec.Key)
-		if !g.closeCapNotice(w, sessionQueuedStopped) {
-			g.post(rec.Key, sessionQueueStoppedNotice)
-		}
-		g.endHeldConsoleTurns(append([]InboundMessage{w.msg}, w.followUps...)...)
-		g.kickCapQueue()
 	case msg.Intent == "" && chattext.IsStatusQuery(msg.Text, false):
 		g.capMu.Unlock()
 		g.post(rec.Key, sessionQueuedNotice(ahead))
@@ -755,6 +748,23 @@ func (g *Gateway) routeParked(rec *SessionRecord, msg InboundMessage, backend st
 		}
 	}
 	return true
+}
+
+// stopParkedWaiterLocked takes w out of the line as a stop does: the waiter
+// and its follow-ups leave it, its queued notice is closed as stopped (or,
+// with no notice to close, fallback is posted), each held console frame's
+// turn is ended, and the line moves on. Called with capMu held; it releases
+// it.
+func (g *Gateway) stopParkedWaiterLocked(w *capWaiter, fallback string) {
+	g.dequeueLocked(w)
+	// The line ends this turn: a retry still on its way must not end it again.
+	g.noteCapEndedRetryLocked(w)
+	g.capMu.Unlock()
+	if !g.closeCapNotice(w, sessionQueuedStopped) {
+		g.post(w.key, fallback)
+	}
+	g.endHeldConsoleTurns(append([]InboundMessage{w.msg}, w.followUps...)...)
+	g.kickCapQueue()
 }
 
 // expireCapWaiters refuses every waiter behind the head whose wait has passed
