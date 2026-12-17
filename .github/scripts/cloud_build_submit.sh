@@ -19,7 +19,8 @@
 # failure past its budget, exits with gcloud's status, so a build that is really
 # broken still fails the job. Each resubmit is announced as a workflow warning,
 # so a run that needed it is visible in the run summary, not only in the log.
-# Three flightcontrol deaths add about six minutes of waiting to the step.
+# Three flightcontrol deaths add about six minutes of waiting to the step, eight
+# with a rate limit as well.
 #
 # main's publish runs go one at a time, the newest waiting run winning (the
 # workflow's concurrency group), so a retry delays the next run rather than
@@ -68,21 +69,16 @@ while true; do
     exit 0
   fi
   # The 429 is asked first: a log carrying both lines (a rate-limited pull
-  # that BuildKit then reports as flightcontrol) is the rate limit, and spends
-  # that budget, not flightcontrol's.
-  if grep -qE "${RATE_LIMIT_PATTERN}" "${build_log}"; then
-    if [[ "${rate_limit_resubmits}" -ge "${RATE_LIMIT_MAX_RESUBMITS}" ]]; then
-      exit "${status}"
-    fi
+  # that BuildKit then reports as flightcontrol) spends the rate limit's budget
+  # and gets its backoff. Once that budget is spent, such a log falls through
+  # to flightcontrol's, as hack/ci-deploy.sh's smoke retry does.
+  if [[ "${rate_limit_resubmits}" -lt "${RATE_LIMIT_MAX_RESUBMITS}" ]] && grep -qE "${RATE_LIMIT_PATTERN}" "${build_log}"; then
     rate_limit_resubmits=$((rate_limit_resubmits + 1))
     echo "::warning title=Cloud Build retried (#7033)::gcloud builds submit died on a registry '429 Too Many Requests' (#7033) (resubmit ${rate_limit_resubmits} of ${RATE_LIMIT_MAX_RESUBMITS}); submitting it again in ${RATE_LIMIT_BACKOFF_SECONDS}s."
     sleep "${RATE_LIMIT_BACKOFF_SECONDS}"
     continue
   fi
-  if grep -qE "${FLIGHTCONTROL_PATTERN}" "${build_log}"; then
-    if [[ "${flightcontrol_resubmits}" -ge "${FLIGHTCONTROL_MAX_RESUBMITS}" ]]; then
-      exit "${status}"
-    fi
+  if [[ "${flightcontrol_resubmits}" -lt "${FLIGHTCONTROL_MAX_RESUBMITS}" ]] && grep -qE "${FLIGHTCONTROL_PATTERN}" "${build_log}"; then
     flightcontrol_resubmits=$((flightcontrol_resubmits + 1))
     wait_seconds=$((FLIGHTCONTROL_BACKOFF_SECONDS * flightcontrol_resubmits))
     echo "::warning title=Cloud Build retried (#3911)::gcloud builds submit died on '${FLIGHTCONTROL_ERROR}' (resubmit ${flightcontrol_resubmits} of ${FLIGHTCONTROL_MAX_RESUBMITS}); submitting it again in ${wait_seconds}s."

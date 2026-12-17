@@ -10,6 +10,7 @@ outcome from a script file, one line per call.
 
 import os
 import pathlib
+import re
 import subprocess
 import tempfile
 import textwrap
@@ -19,6 +20,7 @@ import unittest
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 _SCRIPT = _REPO_ROOT / ".github" / "scripts" / "cloud_build_submit.sh"
 _WORKFLOW = _REPO_ROOT / ".github" / "workflows" / "docker-publish-gcp.yml"
+_DEPLOY = _REPO_ROOT / "hack" / "ci-deploy.sh"
 
 _FLIGHTCONTROL = "Step #1: #37 ERROR: flightcontrol: exceeded retry timeout"
 _RATE_LIMIT = (
@@ -200,6 +202,33 @@ class CloudBuildSubmitTest(unittest.TestCase):
         self.assertGreaterEqual(time.monotonic() - start, 3, "the two resubmits waited 1s and 2s")
         self.assertIn("again in 1s", result.stdout)
         self.assertIn("again in 2s", result.stdout)
+
+    def test_a_rate_limit_does_not_spend_the_flightcontrol_budget(self):
+        result, calls = self.run_script(
+            [f"{_GCLOUD_FAIL_EXIT} {_RATE_LIMIT}"] + [f"{_GCLOUD_FAIL_EXIT} {_FLIGHTCONTROL}"] * 3 + ["0 build ok"]
+        )
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(len(calls), 5)
+
+    def test_a_log_with_both_lines_falls_through_to_flightcontrol_once_the_429_budget_is_spent(self):
+        # As hack/ci-deploy.sh's smoke retry: the first both-lines death spends
+        # the 429's one resubmit, the next ones spend flightcontrol's.
+        both = f"{_FLIGHTCONTROL}\\n{_RATE_LIMIT}"
+        result, calls = self.run_script([f"{_GCLOUD_FAIL_EXIT} {both}"] * 3 + ["0 build ok"])
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(len(calls), 4)
+        self.assertEqual(result.stdout.count(_RATE_LIMIT_WARNING), 1)
+        self.assertEqual(result.stdout.count(_RETRY_WARNING), 2)
+
+    def test_the_flightcontrol_pattern_matches_the_smokes(self):
+        # hack/ci-deploy.sh says the publish uses "the same pattern".
+        def expanded(text, name, error_name):
+            error = re.search(rf'^readonly {error_name}="([^"]*)"', text, re.M).group(1)
+            pattern = re.search(rf'^readonly {name}="([^"]*)"', text, re.M).group(1)
+            return pattern.replace("${" + error_name + "}", error)
+        ours = expanded(_SCRIPT.read_text(), "FLIGHTCONTROL_PATTERN", "FLIGHTCONTROL_ERROR")
+        smoke = expanded(_DEPLOY.read_text(), "BUILD_FLIGHTCONTROL_PATTERN", "BUILD_FLIGHTCONTROL_ERROR")
+        self.assertEqual(ours, smoke)
 
     def test_the_phrase_outside_an_error_line_is_not_retried(self):
         # A log that only quotes the phrase (a test step echoing it, say) earns nothing.
