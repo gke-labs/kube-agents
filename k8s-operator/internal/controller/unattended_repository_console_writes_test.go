@@ -517,8 +517,20 @@ var consoleAnnotationKeys = []string{
 // The console's policy holds the install's GitHub host, so a write that
 // would move it is not a write of the table, and a pair of writes stops there.
 func TestNoConsoleWriteChangesHowAnUnattendedRepositoryResolves(t *testing.T) {
-	itemsWithRow, steps := 0, 0
-	for _, declaration := range unattendedDeclarations() {
+	itemsWithRow, steps := resolveOverConsoleWrites(t, unattendedDeclarations())
+	// The test is empty if no item has a row, or if the table has no write.
+	if itemsWithRow == 0 || steps == 0 {
+		t.Fatalf("the test resolved %d items with a row over %d writes; it needs both", itemsWithRow, steps)
+	}
+}
+
+// resolveOverConsoleWrites resolves each item of each declaration on the
+// declaration and after each write of the table, and fails the test for an
+// item that has two rows that differ. It returns the count of the items that
+// had a row and the count of the writes that it applied.
+func resolveOverConsoleWrites(t *testing.T, declarations []unattendedDeclaration) (itemsWithRow, steps int) {
+	t.Helper()
+	for _, declaration := range declarations {
 		for _, item := range declaration.items {
 			// Each resolution with a row, with the place where the test saw it first.
 			withRow := map[unattendedResolution]string{}
@@ -552,10 +564,7 @@ func TestNoConsoleWriteChangesHowAnUnattendedRepositoryResolves(t *testing.T) {
 			}
 		}
 	}
-	// The test is empty if no item has a row, or if the table has no write.
-	if itemsWithRow == 0 || steps == 0 {
-		t.Fatalf("the test resolved %d items with a row over %d writes; it needs both", itemsWithRow, steps)
-	}
+	return itemsWithRow, steps
 }
 
 // consolePolicyHolds is each field of a forge that the console's policy holds
