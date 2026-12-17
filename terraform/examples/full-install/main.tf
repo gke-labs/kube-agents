@@ -286,7 +286,9 @@ locals {
   # provider key does not create an empty entry.
   optional_credentials = {
     for key, value in {
-      API_SERVER_KEY = var.api_server_key
+      # The agent API door's key (#10237): the one you pass, else one
+      # generated into state, as the Session KV pair below is.
+      API_SERVER_KEY = var.api_server_key != "" ? var.api_server_key : random_password.api_server_key.result
       # Generated rather than asked for: neither value means anything to an
       # operator, and both are scoped to the agent pod. Held in Terraform state
       # rather than left to the chart's own generation so that `terraform apply`
@@ -561,6 +563,14 @@ check "drift_source_exclusions_name_listed_projects" {
     condition     = length(setsubtract(local.drift_pubsub_source_exclude_projects, toset(module.kube_agents_iam.scope_export_projects))) == 0
     error_message = "drift_pubsub_source_exclude_projects names ${join(", ", sort(tolist(setsubtract(local.drift_pubsub_source_exclude_projects, toset(module.kube_agents_iam.scope_export_projects)))))}, which the scope does not list beyond the host (scope_export_projects: ${join(", ", module.kube_agents_iam.scope_export_projects)}), so the entry excludes nothing. A misspelled project ID keeps its sink; check the spelling against SCOPE_PROJECTS."
   }
+}
+
+# Bearer key for the agent API door (agent-api-auth), which the web console
+# presents. Generated when api_server_key is empty, and kept in state so an
+# apply never rotates it (#10237).
+resource "random_password" "api_server_key" {
+  length  = 48
+  special = false
 }
 
 # Bearer token for the pod-local Session KV server on 127.0.0.1:8699. Both the
