@@ -2362,7 +2362,11 @@ main() {
   # Unquoted on purpose: empty must contribute no argument at all.
   # shellcheck disable=SC2086
   gcloud container clusters get-credentials "$target_cluster" --location="$target_region" --project="$target_project" $GKE_DNS_ENDPOINT_FLAG
-  if ! isolate_kubeconfig; then
+  # An older target tree's helpers have no isolate_kubeconfig: that run follows
+  # the kubeconfig's current context, as every run did before.
+  if ! declare -F isolate_kubeconfig >/dev/null; then
+    print_warning "The target revision's installer cannot pin this run to its cluster; it follows the kubeconfig's current context. Do not switch contexts until it finishes."
+  elif ! isolate_kubeconfig; then
     print_error "kubectl has no context '$(gke_context_name)' after fetching the cluster's credentials; refusing to run against whichever cluster is current."
     exit 1
   fi

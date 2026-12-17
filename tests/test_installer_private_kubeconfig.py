@@ -65,6 +65,7 @@ class IsolateKubeconfigTest(unittest.TestCase):
         (self.home / ".kube").mkdir(parents=True)
         self.run_tmp.mkdir()
         self.shared = self.home / ".kube" / "config"
+        self.extra_env = {}
 
     def tearDown(self):
         self._tmp.cleanup()
@@ -84,6 +85,7 @@ class IsolateKubeconfigTest(unittest.TestCase):
         )
         env.pop("KUBECONFIG", None)
         env.pop("KUBE_AGENTS_RUN_KUBECONFIG_DIR", None)
+        env.update(self.extra_env)
         body = f'set -u\n{_PRINT_STUBS}\nsource "{_INSTALLER_COMMON}"\n{script}'
         return subprocess.run(
             ["bash", "-c", body], capture_output=True, text=True, env=env, cwd=str(_REPO_ROOT)
@@ -179,6 +181,24 @@ class IsolateKubeconfigTest(unittest.TestCase):
         self.assertIn("rc=1 kubeconfig=unset dir=none", proc.stdout, proc.stderr)
         self.assertEqual(self._run_dirs(), [])
 
+    def test_a_directory_named_by_the_environment_is_neither_written_nor_removed(self):
+        foreign = pathlib.Path(self._tmp.name) / "someone-elses-dir"
+        foreign.mkdir()
+        (foreign / "keep").write_text("x")
+        self.extra_env = {"KUBE_AGENTS_RUN_KUBECONFIG_DIR": str(foreign)}
+        self._write_shared(_OURS)
+        proc = self._run('isolate_kubeconfig || exit 9; echo "kubeconfig=$KUBECONFIG"; remove_run_kubeconfig')
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertNotIn(str(foreign), proc.stdout)
+        self.assertEqual(sorted(p.name for p in foreign.iterdir()), ["keep"])
+        self.assertEqual(self._run_dirs(), [])
+
+    def test_a_second_source_keeps_the_first_copy_removable(self):
+        self._write_shared(_OURS)
+        proc = self._run(f'isolate_kubeconfig || exit 9\nsource "{_INSTALLER_COMMON}"\nremove_run_kubeconfig')
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self._run_dirs(), [])
+
 
 class EveryCredentialFetchIsIsolatedTest(unittest.TestCase):
     """Each `gcloud container clusters get-credentials` an installer runs is
@@ -206,14 +226,20 @@ class EveryCredentialFetchIsIsolatedTest(unittest.TestCase):
             for lineno, nxt in self._fetches(rel):
                 found += 1
                 with self.subTest(script=rel, line=lineno):
-                    self.assertRegex(nxt, r"^(if ! )?isolate_kubeconfig\b")
+                    self.assertRegex(nxt, r"^(if ! (declare -F )?)?isolate_kubeconfig\b")
         # install.sh 3, upgrade.sh 1, installer_common.sh 1: a parser that
         # finds none would pass vacuously.
         self.assertGreaterEqual(found, 5)
 
     def test_upgrade_refuses_to_continue_without_its_context(self):
         src = (_REPO_ROOT / "upgrade.sh").read_text()
-        self.assertRegex(src, r"if ! isolate_kubeconfig; then\n\s*print_error [^\n]*\n\s*exit 1")
+        self.assertRegex(src, r"elif ! isolate_kubeconfig; then\n\s*print_error [^\n]*\n\s*exit 1")
+
+    def test_upgrade_runs_over_an_older_tree_without_the_helper(self):
+        # upgrade.sh sources the target revision's helpers; an older tree has no
+        # isolate_kubeconfig, and that must not read as a missing context.
+        src = (_REPO_ROOT / "upgrade.sh").read_text()
+        self.assertRegex(src, r"if ! declare -F isolate_kubeconfig >/dev/null; then\n\s*print_warning ")
 
     def test_install_and_upgrade_remove_the_copy_on_exit(self):
         install = (_REPO_ROOT / "install.sh").read_text()
@@ -221,9 +247,12 @@ class EveryCredentialFetchIsIsolatedTest(unittest.TestCase):
             with self.subTest(trap=trap):
                 self.assertIn("remove_run_kubeconfig", trap)
         self.assertNotRegex(install, r"(?m)^\s*trap - EXIT")
-        upgrade = (_REPO_ROOT / "upgrade.sh").read_text()
-        cleanup = re.search(r"(?ms)^cleanup\(\) \{\n.*?^\}", upgrade).group(0)
-        self.assertIn("remove_run_kubeconfig", cleanup)
+        for rel in ("upgrade.sh", "uninstall.sh"):
+            with self.subTest(script=rel):
+                src = (_REPO_ROOT / rel).read_text()
+                cleanup = re.search(r"(?ms)^cleanup\(\) \{\n.*?^\}", src).group(0)
+                self.assertIn("declare -F remove_run_kubeconfig", cleanup)
+                self.assertRegex(src, r"(?m)^trap cleanup EXIT$")
 
 
 if __name__ == "__main__":
