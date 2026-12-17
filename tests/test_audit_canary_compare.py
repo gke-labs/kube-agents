@@ -260,6 +260,27 @@ class TestAuditCanaryCompare(unittest.TestCase):
         self.assertEqual(out[0]["comparison"]["canary"]["checks_covered"], 2)
         self.assertEqual(compare.row(out[0]["run"], out[0]["comparison"])["verdict"], compare.MATCH)
 
+    def test_a_live_run_whose_only_coverage_is_not_applicable_is_still_compared(self):
+        canary = envelope(CANARY, "2026-08-26T06:40:00+00:00", [], shadow=True, checks=())
+        live = envelope(LIVE, "2026-08-26T06:45:00+00:00", [], checks=())
+        for body in (canary, live):
+            for cluster in body["document"]["scope"]["clusters"]:
+                cluster["checks_not_applicable"] = [{"check": "netpol-missing", "reason": "no workloads"}]
+        self.assertEqual(self.verdict_of(canary, live), compare.MATCH)
+
+    def test_an_unreadable_live_entry_outranks_no_data(self):
+        payload = {
+            "live": {"clusters_audited": {"total": 1}, "checks_covered": 0},
+            "unreadable_live_runs": ["20260826T062200.000000Z"],
+            "live_only": {}, "canary_only": {},
+        }
+        run = {"taskID": "t-1", "completionTime": "2026-08-26T06:21:00Z"}
+        self.assertEqual(compare.verdict(run, payload), compare.UNREAD)
+
+    def test_the_markdown_row_says_why_a_slot_is_no_data(self):
+        table = compare.markdown([{"slot": "s", "task": "t", "outcome": "Succeeded", "verdict": compare.NO_DATA}])
+        self.assertIn("covered no check", table)
+
     def test_a_run_with_no_task_is_not_compared_and_exits_one(self):
         self.schedule["status"]["recentRuns"].append(
             {"slotTime": "2026-08-26T06:20:00Z", "completionTime": "2026-08-26T06:21:00Z", "outcome": "Lost"}
