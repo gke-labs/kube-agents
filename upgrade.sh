@@ -280,6 +280,9 @@ cleanup() {
   if [ -n "$DOWNGRADE_HISTORY_DIR" ] && [ -d "$DOWNGRADE_HISTORY_DIR" ]; then
     rm -rf -- "$DOWNGRADE_HISTORY_DIR"
   fi
+  if declare -F remove_run_kubeconfig >/dev/null; then
+    remove_run_kubeconfig
+  fi
 }
 trap cleanup EXIT
 
@@ -2359,6 +2362,10 @@ main() {
   # Unquoted on purpose: empty must contribute no argument at all.
   # shellcheck disable=SC2086
   gcloud container clusters get-credentials "$target_cluster" --location="$target_region" --project="$target_project" $GKE_DNS_ENDPOINT_FLAG
+  if ! isolate_kubeconfig; then
+    print_error "kubectl has no context '$(gke_context_name)' after fetching the cluster's credentials; refusing to run against whichever cluster is current."
+    exit 1
+  fi
 
   # --agent-namespace beats the loaded configuration for this run, the way the
   # three coordinates above do. Empty falls through to install.env's NAMESPACE

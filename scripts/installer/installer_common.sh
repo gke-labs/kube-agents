@@ -86,6 +86,10 @@ readonly KUBECTL_PROBE_REQUEST_TIMEOUT="10s"
 # Secret, because the minter reads its CA when it starts.
 readonly GITHUB_MINTER_DEPLOYMENT="github-token-minter"
 readonly GITHUB_APP_CREDENTIALS_SECRET="github-app-credentials"
+# The run's own kubeconfig (isolate_kubeconfig): a mode-0700 directory under
+# TMPDIR named with this prefix, holding one file.
+readonly RUN_KUBECONFIG_DIR_PREFIX="kube-agents-kubeconfig"
+readonly RUN_KUBECONFIG_FILE="config"
 
 # Where the re-run commands find the printers when the caller has no copy that
 # outlives the run, relative to the root of a checkout.
@@ -5106,6 +5110,43 @@ ensure_clean_helm_release() {
 # could touch another cluster checks the current context against it first.
 gke_context_name() { printf 'gke_%s_%s_%s' "$PROJECT_ID" "$REGION" "$CLUSTER_NAME"; }
 
+# Pin every later kubectl and helm call in this run, and in every process it
+# starts, to this install's cluster. Call it right after each
+# `gcloud container clusters get-credentials`. It copies that one context, as
+# the current one, into a private file (mode 0600, in a mode-0700 mktemp
+# directory) and exports KUBECONFIG to it. Without it, a run follows the
+# kubeconfig's current context, which another shell or session may switch to
+# another cluster mid-run: the run then reads that cluster, and its writes
+# (Secret patches, restarts, `helm upgrade`, `helm uninstall`, `helm rollback`)
+# land there. GKE's entry calls gke-gcloud-auth-plugin, so the copy holds no
+# token. The user's own kubeconfig is only read. Returns non-zero, leaving
+# KUBECONFIG as it was, when the context is not there to copy.
+# remove_run_kubeconfig deletes the copy; each front door calls it on exit.
+KUBE_AGENTS_RUN_KUBECONFIG_DIR="${KUBE_AGENTS_RUN_KUBECONFIG_DIR:-}"
+isolate_kubeconfig() {
+  local ctx file
+  ctx="$(gke_context_name)"
+  command -v kubectl >/dev/null 2>&1 || return 1
+  kubectl config get-contexts "$ctx" >/dev/null 2>&1 || return 1
+  if [ -z "$KUBE_AGENTS_RUN_KUBECONFIG_DIR" ] || [ ! -d "$KUBE_AGENTS_RUN_KUBECONFIG_DIR" ]; then
+    KUBE_AGENTS_RUN_KUBECONFIG_DIR="$(umask 077; mktemp -d "${TMPDIR:-/tmp}/${RUN_KUBECONFIG_DIR_PREFIX}.XXXXXX")" || return 1
+  fi
+  file="${KUBE_AGENTS_RUN_KUBECONFIG_DIR}/${RUN_KUBECONFIG_FILE}"
+  if ! (umask 077; kubectl config view --raw --minify --flatten --context "$ctx" >"${file}.tmp" 2>/dev/null); then
+    rm -f -- "${file}.tmp"
+    return 1
+  fi
+  mv -f -- "${file}.tmp" "$file"
+  export KUBECONFIG="$file"
+}
+
+remove_run_kubeconfig() {
+  if [ -n "$KUBE_AGENTS_RUN_KUBECONFIG_DIR" ] && [ -d "$KUBE_AGENTS_RUN_KUBECONFIG_DIR" ]; then
+    rm -rf -- "$KUBE_AGENTS_RUN_KUBECONFIG_DIR"
+  fi
+  return 0
+}
+
 # Whether this install's cluster is running the Hindsight memory store.
 #
 # Sets LIVE_HINDSIGHT_STATE to one of:
@@ -5684,6 +5725,7 @@ write_tfvars_from_state() {
     # shellcheck disable=SC2086
     gcloud container clusters get-credentials "${CLUSTER_NAME}" --location "${REGION}" \
       --project "${PROJECT_ID}" $GKE_DNS_ENDPOINT_FLAG >/dev/null 2>&1 || true
+    isolate_kubeconfig || true
   fi
 
   # install.env does not always carry the credentials: PERSIST_SECRETS_ON_DISK=false
