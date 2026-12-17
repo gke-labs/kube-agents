@@ -86,6 +86,16 @@ class ApiServerKeyTest(unittest.TestCase):
         secret = secret.split("\n---", 1)[0]
         self.assertEqual(secret.count("\n  API_SERVER_KEY:"), 1, "API_SERVER_KEY rendered more than once")
 
+    def test_a_numeric_or_boolean_looking_key_is_kept(self):
+        # `--set` parses 0 and false as a number and a boolean; they are values,
+        # not absences, and render as given.
+        creds = _credentials(self.render_ok(
+            _CHART, "--set", "platformAgent.credentials.create=true",
+            "--set", "platformAgent.credentials.data.API_SERVER_KEY=0",
+            "--set", "platformAgent.credentials.data.SESSION_KV_SALT=false"))
+        self.assertEqual(creds.get("API_SERVER_KEY"), "0")
+        self.assertEqual(creds.get("SESSION_KV_SALT"), "false")
+
     def test_the_clusters_key_is_carried_forward(self):
         # `lookup` is empty under `helm template`; a copy of the chart stands in
         # a Secret that already holds the key, as an upgrade's render sees it.
@@ -116,7 +126,9 @@ class InstallersStillSupplyTheKeyTest(unittest.TestCase):
 
     def test_the_installer_passes_its_key_to_terraform(self):
         text = (_REPO_ROOT / "scripts" / "installer" / "installer_common.sh").read_text()
-        self.assertRegex(text, r'TF_VAR_api_server_key="\$\{API_SERVER_KEY')
+        self.assertIn('export TF_VAR_api_server_key="${API_SERVER_KEY:-}"', text)
+        # The on-disk tfvars path (PERSIST_SECRETS_ON_DISK=true) writes it too.
+        self.assertIn('echo "api_server_key    = $(hcl_str "${API_SERVER_KEY:-}")"', text)
         # And refuses to go on without one, rather than letting anything
         # generate a replacement for a live install's key.
         self.assertRegex(text, r'if \[ -z "\$\{API_SERVER_KEY:-\}" \]; then\s+print_error')
@@ -125,7 +137,7 @@ class InstallersStillSupplyTheKeyTest(unittest.TestCase):
         text = (_REPO_ROOT / "terraform" / "examples" / "full-install" / "variables.tf").read_text()
         block = text[text.index('variable "api_server_key"'):]
         block = block[:block.index("\n}\n")]
-        self.assertNotIn("default", block, "api_server_key gained a default: an apply that forgets the key would replace a live one")
+        self.assertNotRegex(block, r"(?m)^\s*default\s*=", "api_server_key gained a default: an apply that forgets the key would replace a live one")
         self.assertIn("length(var.api_server_key) > 0", block)
 
 
