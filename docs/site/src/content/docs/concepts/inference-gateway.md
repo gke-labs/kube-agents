@@ -575,8 +575,6 @@ The second makes the bundle trusted for every upstream the gateway calls, not on
 kubectl create secret generic model-server-ca -n kubeagents-system --from-file=ca.crt=./ca.pem
 ```
 
-The [workers'](/kube-agents/operator/harnesses/) requests (AgentProfile workers and chat session pods, which run `core-agent`) come in on LiteLLM's Gemini-native route, which verifies the server against the public roots, not this bundle. So the workers can't reach a server behind a private CA yet; serve it with a public certificate, or in the cluster over plain HTTP.
-
 ### Egress to the server
 
 The gateway's NetworkPolicy (`litellm-policy`) allows DNS, HTTPS to public addresses, the metadata server and the telemetry collector, and none of the places a private server usually lives. The chart adds one egress rule, derived from `apiBase`:

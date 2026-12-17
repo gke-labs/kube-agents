@@ -91,10 +91,10 @@ server's equivalent setting.
   reported; trust the specialist's report.
 - A pod that keeps crashing can make the event watcher file repeated triage cards, each a model
   turn: sustained load on a single model server.
-- The workers can't reach a server behind a private CA yet;
+- A server behind a private CA is trusted for every upstream the gateway calls, not only the
+  server:
   [A server behind a private CA](/kube-agents/concepts/inference-gateway/#a-server-behind-a-private-ca)
-  says why. Serve the model in the cluster over plain HTTP, as the example does, or with a public
-  certificate.
+  says why, and advises a name-constrained issuing CA.
 
 ## Turning it off
 
