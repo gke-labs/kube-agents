@@ -11824,8 +11824,8 @@ class StoredFindingCheck(BaseModel):
         # with a recommendation and assert nothing.
         if any(not word for word in self.required_text):
             raise ValueError("required_text has an empty entry, which every text holds")
-        if any(not word for word in self.impact_contains):
-            raise ValueError("impact_contains has an empty entry, which every text holds")
+        if any(not word.strip() for word in self.impact_contains):
+            raise ValueError("impact_contains has an empty or blank entry, which every impact may hold")
         return self
 
     @model_validator(mode="after")

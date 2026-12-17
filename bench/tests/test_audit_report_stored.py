@@ -966,9 +966,10 @@ def test_the_phrase_in_the_title_or_recommendation_does_not_stand_in_for_the_imp
     assert _verify_finding(impact_contains=[IMPACT_CLAUSE]).status == "fail"
 
 
-def test_an_empty_impact_contains_entry_is_refused_at_load():
-    with pytest.raises(ValueError, match="empty entry"):
-        _verify_finding(impact_contains=[IMPACT_CLAUSE, ""])
+@pytest.mark.parametrize("blank", ["", " ", "\t\n"])
+def test_an_empty_or_blank_impact_contains_entry_is_refused_at_load(blank):
+    with pytest.raises(ValueError, match="empty or blank entry"):
+        _verify_finding(impact_contains=[IMPACT_CLAUSE, blank])
 
 
 PROPOSED = f"{UPDATE} seeded-c {ENABLE} {RANGES}=<ranges the owner approves>"
