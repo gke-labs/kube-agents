@@ -33,7 +33,7 @@ import (
 // managed_repos against the declaration. The reconcile removes an entry whose
 // repository the spec declares with role context, and the
 // ManagedRepositoriesNotDeclared condition names the entries the spec does
-// not declare with role gitops or managed, which the operator keeps.
+// not declare with role gitops, managed or project, which the operator keeps.
 const (
 	// declaredContextLeavesManagedRepos is the one switch for a repository
 	// the spec declares with role context while managed_repos holds it:
@@ -48,19 +48,24 @@ const (
 	managedReposNotDeclaredShown = 3
 	// The message names an entry by list and index, never by value: an entry
 	// is an administrator-written URL, which can carry a credential.
-	managedReposEntryFmt       = managedReposConfigMapKey + "[%d]"
-	managedReposEntrySep       = ", "
-	managedReposMoreFmt        = " and %d more"
-	managedReposOneEntry       = "1 " + managedReposConfigMapKey + " entry"
-	managedReposEntriesFmt     = "%d " + managedReposConfigMapKey + " entries"
-	managedReposNotDeclaredFmt = "ConfigMap %s holds %s that spec.integration.repositories does not declare with role gitops or managed: %s. " +
-		"The agent can open pull requests on them and holds write access to them. " +
+	managedReposEntryFmt   = managedReposConfigMapKey + "[%d]"
+	managedReposEntrySep   = ", "
+	managedReposMoreFmt    = " and %d more"
+	managedReposOneEntry   = "1 " + managedReposConfigMapKey + " entry"
+	managedReposEntriesFmt = "%d " + managedReposConfigMapKey + " entries"
+	// managedReposNotDeclaredFmt takes the ConfigMap, the count
+	// (managedReposOneEntry or managedReposEntriesFmt), the entries, and the
+	// pronoun for them twice (managedReposIt or managedReposThem).
+	managedReposNotDeclaredFmt = "ConfigMap %s holds %s that spec.integration.repositories does not declare with role gitops, managed or project: %s. " +
+		"The agent can open pull requests on %s and holds write access to %s. " +
 		"The operator does not remove an entry the spec does not name: declare it, or remove it from the ConfigMap"
+	managedReposIt   = "it"
+	managedReposThem = "them"
 	// managedRepoRemovedReason is the Event of a reconcile that removed
 	// managed_repos entries the spec declares with role context: a Warning,
 	// as GitHubHostChanged is, since the agent loses write access there. Its
 	// message names the entries as the condition does, by the position each
-	// had before the removal.
+	// had in the list as the reconcile read it (managedReposPruned).
 	managedRepoRemovedReason = "ManagedRepositoryRemoved"
 	managedRepoRemovedOneFmt = "Removed 1 repository from the pull-request list (%s) because spec.integration.repositories declares it read-only (role: context). " +
 		"An entry added to the list by hand for such a repository is removed again each time. " +
@@ -104,7 +109,7 @@ func namesAnyRepo(stored agentv1alpha1.ManagedRepoEntry, declared []agentv1alpha
 // declares as gitops or managed stays, so two declarations of one repository
 // never add and remove it in turn. A list that does not parse, on either
 // side, is left as it is, as the add path leaves it.
-func managedReposWithoutDeclaredContext(logger logr.Logger, stored string, seed map[string]string) (string, []int) {
+func managedReposWithoutDeclaredContext(stored string, seed map[string]string) (string, []int) {
 	if !declaredContextLeavesManagedRepos || strings.TrimSpace(stored) == "" {
 		return stored, nil
 	}
@@ -150,6 +155,25 @@ func managedReposWithoutDeclaredContext(logger logr.Logger, stored string, seed 
 		}
 		out = string(encoded)
 	}
+	return out, removed
+}
+
+// managedReposPruned is what the reconcile writes for managed_repos and what
+// it reports: merged (the list with this pass's additions) without the
+// entries the seed declares with role context, and the positions those
+// entries had in asRead, the list as the pass read it. The additions can put
+// a gitops repository at the front, so a position in merged is not where a
+// person saw the entry. The additions are declared gitops or managed, which
+// the removal keeps, so both lists lose the same entries; if they ever did
+// not, the positions are merged's.
+func managedReposPruned(logger logr.Logger, asRead, merged string, seed map[string]string) (string, []int) {
+	out, removed := managedReposWithoutDeclaredContext(merged, seed)
+	if len(removed) == 0 {
+		return merged, nil
+	}
+	if _, stored := managedReposWithoutDeclaredContext(asRead, seed); len(stored) == len(removed) {
+		removed = stored
+	}
 	// Positions, not the entries: a URL can carry a credential.
 	logger.Info("removing managed_repos entries the spec declares with role context", "positions", removed)
 	return out, removed
@@ -188,6 +212,12 @@ func (r *PlatformAgentReconciler) recordManagedReposRemoved(agent *agentv1alpha1
 // the list does not parse (CorruptManagedRepos reports that). A spec that
 // declares no repository at all has nothing to compare the list with, so it
 // carries no condition: its lists are kept by hand.
+//
+// An entry the spec declares with role project is declared, and the broker
+// refuses every write to a project repository, so it is not named. Neither is
+// an entry the reconcile removes (managedReposWithoutDeclaredContext): the
+// status pass can read the ConfigMap as it was before this pass's update,
+// and would otherwise name, for one pass, an entry that is already gone.
 func managedReposNotDeclaredMessage(agent *agentv1alpha1.PlatformAgent, configMapName, stored string) (msg string, known bool) {
 	if agent.Spec.Integration == nil {
 		return "", true
@@ -203,7 +233,7 @@ func managedReposNotDeclaredMessage(agent *agentv1alpha1.PlatformAgent, configMa
 		return "", true
 	}
 	var declared []agentv1alpha1.ManagedRepoEntry
-	for _, role := range []string{agentv1alpha1.RepositoryRoleGitOps, agentv1alpha1.RepositoryRoleManaged} {
+	for _, role := range []string{agentv1alpha1.RepositoryRoleGitOps, agentv1alpha1.RepositoryRoleManaged, agentv1alpha1.RepositoryRoleProject} {
 		for _, repo := range resolved.Accepted(role) {
 			entry, err := repo.ManagedRepoEntry()
 			if err != nil {
@@ -212,6 +242,7 @@ func managedReposNotDeclaredMessage(agent *agentv1alpha1.PlatformAgent, configMa
 			declared = append(declared, entry)
 		}
 	}
+	stored, _ = managedReposWithoutDeclaredContext(stored, buildGitopsStateConfigMap(agent).Data)
 	entries, positions, err := parseManagedRepoEntriesAt(stored)
 	if err != nil {
 		return "", false
@@ -225,11 +256,11 @@ func managedReposNotDeclaredMessage(agent *agentv1alpha1.PlatformAgent, configMa
 	if len(undeclared) == 0 {
 		return "", true
 	}
-	holds := managedReposOneEntry
+	holds, pronoun := managedReposOneEntry, managedReposIt
 	if len(undeclared) > 1 {
-		holds = fmt.Sprintf(managedReposEntriesFmt, len(undeclared))
+		holds, pronoun = fmt.Sprintf(managedReposEntriesFmt, len(undeclared)), managedReposThem
 	}
-	return fmt.Sprintf(managedReposNotDeclaredFmt, configMapName, holds, managedReposShown(undeclared)), true
+	return fmt.Sprintf(managedReposNotDeclaredFmt, configMapName, holds, managedReposShown(undeclared), pronoun, pronoun), true
 }
 
 // managedReposNotDeclaredStatus reads the gitops-state ConfigMap and returns
