@@ -810,7 +810,9 @@ func (s *server) handleModelsGet(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 
 	resp := s.getModelsResponse(ctx, probeAll)
-	if ctx.Err() == nil && r.Context().Err() == nil {
+	if probeAll {
+		s.invalidateModelsCache()
+	} else if ctx.Err() == nil && r.Context().Err() == nil {
 		s.modelsRespMu.Lock()
 		if s.modelsRespGen == gen {
 			cp := resp

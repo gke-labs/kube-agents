@@ -2,9 +2,11 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -150,49 +152,96 @@ func TestFaviconRequiresLocalHostAndReturns204(t *testing.T) {
 }
 
 func TestModelsGetCachesAndInvalidates(t *testing.T) {
-	var hits atomic.Int32
+	probeCache.mu.Lock()
+	probeCache.tested = nil
+	probeCache.lastRun = time.Time{}
+	probeCache.mu.Unlock()
+	t.Cleanup(func() {
+		probeCache.mu.Lock()
+		probeCache.tested = nil
+		probeCache.lastRun = time.Time{}
+		probeCache.mu.Unlock()
+	})
+
+	var infoHits atomic.Int32
 	ll := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		hits.Add(1)
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"data":[{"model_name":"gemini-4-neon","litellm_params":{"model":"vertex_ai/gemini-4-neon"}}]}`))
+		if r.Method == http.MethodPost && r.URL.Path == "/v1/chat/completions" {
+			var payload map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&payload)
+			model, _ := payload["model"].(string)
+			if strings.Contains(model, "unverified") {
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte(`{"error":"not found"}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"choices":[]}`))
+			return
+		}
+		if r.URL.Path == liteLLMModelInfoPath {
+			infoHits.Add(1)
+		}
+		_, _ = w.Write([]byte(`{"data":[` +
+			`{"model_name":"model-verified","litellm_params":{"model":"vertex_ai/model-verified"}},` +
+			`{"model_name":"model-unverified","litellm_params":{"model":"vertex_ai/model-unverified"}}` +
+			`]}`))
 	}))
 	defer ll.Close()
 
-	s := newServer(config{HermesURL: "http://127.0.0.1:1", LiteLLMURL: ll.URL})
+	s := newServer(config{HermesURL: "http://127.0.0.1:1", LiteLLMURL: ll.URL, ModelName: "model-verified"})
 	s.channelCacheMu.Lock()
 	s.channelCacheEnabled = true
 	s.channelCacheMu.Unlock()
 	h := s.routes()
 
-	for i := 0; i < 3; i++ {
-		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/api/models", nil)
+	getModels := func(path string) string {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080"+path, nil)
 		req.RemoteAddr = "127.0.0.1:12345"
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
 		if rec.Code != http.StatusOK {
-			t.Fatalf("call %d: status=%d, want 200", i, rec.Code)
+			t.Fatalf("GET %s status=%d, want 200", path, rec.Code)
 		}
-	}
-	firstHits := hits.Load()
-	if firstHits == 0 {
-		t.Fatalf("expected at least 1 LiteLLM hit on initial /api/models call")
+		return rec.Body.String()
 	}
 
-	// ?probe=1 bypasses the TTL cache and makes a fresh LiteLLM read.
-	probeReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/api/models?probe=1", nil)
-	probeReq.RemoteAddr = "127.0.0.1:12345"
-	probeRec := httptest.NewRecorder()
-	h.ServeHTTP(probeRec, probeReq)
-	if probeRec.Code != http.StatusOK {
-		t.Fatalf("GET /api/models?probe=1 status=%d, want 200", probeRec.Code)
+	var firstBody string
+	for i := 0; i < 3; i++ {
+		firstBody = getModels("/api/models")
 	}
-	afterProbe := hits.Load()
+	if !strings.Contains(firstBody, "model-unverified") {
+		t.Fatalf("expected plain GET /api/models to include unverified model, got %s", firstBody)
+	}
+	firstHits := infoHits.Load()
+	if firstHits == 0 {
+		t.Fatalf("expected at least 1 LiteLLM /model/info hit on initial /api/models call")
+	}
+
+	// ?probe=1 bypasses the TTL cache, filters out the unverified model, and
+	// invalidates the shared cache rather than storing the filtered list.
+	probeBody := getModels("/api/models?probe=1")
+	if strings.Contains(probeBody, "model-unverified") {
+		t.Fatalf("expected GET /api/models?probe=1 to filter out unverified model, got %s", probeBody)
+	}
+	afterProbe := infoHits.Load()
 	if afterProbe <= firstHits {
 		t.Fatalf("expected ?probe=1 to bypass models cache (before=%d after=%d)", firstHits, afterProbe)
 	}
 
+	// Subsequent plain GET must not receive the probe-filtered list, and must
+	// re-fetch because ?probe=1 invalidated the cache.
+	afterProbeBody := getModels("/api/models")
+	if !strings.Contains(afterProbeBody, "model-unverified") {
+		t.Fatalf("expected plain GET /api/models after ?probe=1 to keep unverified model, got %s", afterProbeBody)
+	}
+	afterRepopulate := infoHits.Load()
+	if afterRepopulate <= afterProbe {
+		t.Fatalf("expected ?probe=1 to invalidate models cache (before=%d after=%d)", afterProbe, afterRepopulate)
+	}
+
 	// POST /api/models/test invalidates the cached GET /api/models snapshot.
-	testReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/api/models/test", strings.NewReader(`{"model":"gemini-4-neon"}`))
+	testReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/api/models/test", strings.NewReader(`{"model":"model-verified"}`))
 	testReq.RemoteAddr = "127.0.0.1:12345"
 	testReq.Header.Set("Content-Type", "application/json")
 	testReq.Header.Set(consoleHeader, consoleHeaderValue)
@@ -201,14 +250,163 @@ func TestModelsGetCachesAndInvalidates(t *testing.T) {
 	if testRec.Code != http.StatusOK {
 		t.Fatalf("POST /api/models/test status=%d, want 200 (body=%s)", testRec.Code, testRec.Body.String())
 	}
-	afterTestPost := hits.Load()
+	afterTestPost := infoHits.Load()
 
-	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/api/models", nil)
-	req.RemoteAddr = "127.0.0.1:12345"
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
-	if hits.Load() <= afterTestPost {
-		t.Fatalf("expected POST /api/models/test to invalidate models cache (before=%d after=%d)", afterTestPost, hits.Load())
+	_ = getModels("/api/models")
+	if infoHits.Load() <= afterTestPost {
+		t.Fatalf("expected POST /api/models/test to invalidate models cache (before=%d after=%d)", afterTestPost, infoHits.Load())
+	}
+}
+
+func TestRepositoryMutationsBypassCacheTTL(t *testing.T) {
+	var mu sync.Mutex
+	liveRepos := []map[string]any{
+		{"repository": "acme/initial", "role": "gitops", "forge": "github"},
+	}
+	var lastPatch map[string]any
+	fakeAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodGet {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"spec": map[string]any{
+					"integration": map[string]any{
+						"forges":       []map[string]any{{"name": "github", "provider": "github"}},
+						"repositories": liveRepos,
+					},
+				},
+			})
+			return
+		}
+		if r.Method == http.MethodPatch {
+			lastPatch = nil
+			_ = json.NewDecoder(r.Body).Decode(&lastPatch)
+			if spec, ok := lastPatch["spec"].(map[string]any); ok {
+				if integ, ok := spec["integration"].(map[string]any); ok {
+					if raw, ok := integ["repositories"].([]any); ok {
+						next := make([]map[string]any, 0, len(raw))
+						for _, item := range raw {
+							if m, ok := item.(map[string]any); ok {
+								next = append(next, m)
+							}
+						}
+						liveRepos = next
+					}
+				}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok"})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer fakeAPI.Close()
+
+	s := newServer(config{PodNamespace: "kubeagents-system", PlatformAgentName: "platform-agent"})
+	s.kube = &kubeClient{base: fakeAPI.URL, token: "sa-token", client: fakeAPI.Client()}
+	s.channelCacheMu.Lock()
+	s.channelCacheEnabled = true
+	s.channelCacheMu.Unlock()
+	h := s.routes()
+
+	// Warm the 10s repository cache.
+	getReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/api/repositories", nil)
+	getReq.RemoteAddr = "127.0.0.1:12345"
+	getRec := httptest.NewRecorder()
+	h.ServeHTTP(getRec, getReq)
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/repositories status=%d, want 200", getRec.Code)
+	}
+
+	// Simulate an out-of-band repository addition while the cache is still fresh.
+	mu.Lock()
+	liveRepos = append(liveRepos, map[string]any{"repository": "acme/out-of-band", "role": "managed", "forge": "github"})
+	mu.Unlock()
+
+	postJSON := func(path, body string) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080"+path, strings.NewReader(body))
+		req.RemoteAddr = "127.0.0.1:12345"
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(consoleHeader, consoleHeaderValue)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("POST %s status=%d, want 200 (body=%s)", path, rec.Code, rec.Body.String())
+		}
+	}
+
+	postJSON("/api/repositories/connect", `{"repository":"acme/console-added","role":"managed"}`)
+	mu.Lock()
+	patchBytes, _ := json.Marshal(lastPatch)
+	mu.Unlock()
+	if !strings.Contains(string(patchBytes), "acme/out-of-band") {
+		t.Fatalf("connect patch dropped out-of-band repo added inside TTL: %s", string(patchBytes))
+	}
+
+	// Simulate a second out-of-band addition inside TTL before disconnect.
+	mu.Lock()
+	liveRepos = append(liveRepos, map[string]any{"repository": "acme/out-of-band-2", "role": "managed", "forge": "github"})
+	mu.Unlock()
+	postJSON("/api/repositories/disconnect", `{"repository":"acme/console-added"}`)
+	mu.Lock()
+	patchBytes, _ = json.Marshal(lastPatch)
+	mu.Unlock()
+	if !strings.Contains(string(patchBytes), "acme/out-of-band-2") {
+		t.Fatalf("disconnect patch dropped out-of-band repo added inside TTL: %s", string(patchBytes))
+	}
+}
+
+func TestRejectedChatTurnDoesNotInvalidateCaches(t *testing.T) {
+	var hits atomic.Int32
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[]}`))
+	}))
+	defer gw.Close()
+
+	s := newServer(config{HermesURL: gw.URL})
+	s.channelCacheMu.Lock()
+	s.channelCacheEnabled = true
+	s.channelCache = map[string]channelSnapshotEntry{"alerts": {at: time.Now()}}
+	s.channelCacheMu.Unlock()
+	h := s.routes()
+
+	getRecent := func() {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/api/sessions/recent", nil)
+		req.RemoteAddr = "127.0.0.1:12345"
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /api/sessions/recent status=%d, want 200", rec.Code)
+		}
+	}
+	getRecent()
+	before := hits.Load()
+
+	for _, path := range []string{"/api/chat", "/api/chat/stream"} {
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080"+path, strings.NewReader("{bad json"))
+		req.RemoteAddr = "127.0.0.1:12345"
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(consoleHeader, consoleHeaderValue)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("POST %s status=%d, want 400", path, rec.Code)
+		}
+	}
+
+	getRecent()
+	if hits.Load() != before {
+		t.Fatalf("rejected chat turn invalidated recent cache (hits before=%d after=%d)", before, hits.Load())
+	}
+	s.channelCacheMu.Lock()
+	_, kept := s.channelCache["alerts"]
+	s.channelCacheMu.Unlock()
+	if !kept {
+		t.Fatalf("rejected chat turn cleared channelCache entry")
 	}
 }
 

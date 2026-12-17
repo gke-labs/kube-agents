@@ -1048,12 +1048,12 @@ type chatResponse struct {
 }
 
 func (s *server) handleChat(w http.ResponseWriter, r *http.Request) {
-	defer s.invalidateRecentCache()
-	defer s.invalidateChannelCache()
 	sid, msg, agentSession, ok := s.beginTurn(w, r)
 	if !ok {
 		return
 	}
+	defer s.invalidateRecentCache()
+	defer s.invalidateChannelCache()
 	defer s.release(sid)
 
 	created := false

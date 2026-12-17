@@ -183,12 +183,12 @@ func (e *sseWriter) send(name string, v any) {
 func (e *sseWriter) keepalive() { e.write(sseKeepalive) }
 
 func (s *server) handleChatStream(w http.ResponseWriter, r *http.Request) {
-	defer s.invalidateRecentCache()
-	defer s.invalidateChannelCache()
 	sid, msg, agentSession, ok := s.beginTurn(w, r)
 	if !ok {
 		return
 	}
+	defer s.invalidateRecentCache()
+	defer s.invalidateChannelCache()
 	// Released when Hermes' stream ends, which may be after the browser left.
 	defer s.release(sid)
 

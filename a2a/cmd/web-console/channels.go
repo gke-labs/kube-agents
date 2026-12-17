@@ -32,10 +32,12 @@ const (
 	channelListLimit = 200
 	// channelPostsLimit is how many posts a channel returns.
 	channelPostsLimit = 50
-	// channelSnapshotCacheTTL coalesces concurrent channel reads so multiple
-	// open browser tabs share a single Hermes list call.
+	// channelSnapshotCacheTTL serves warm channel reads from cache within the
+	// TTL to reduce repeated Hermes list calls across open browser tabs (cold
+	// misses are not coalesced).
 	channelSnapshotCacheTTL = 5 * time.Second
-	// recentSessionsCacheTTL coalesces concurrent /api/sessions/recent reads.
+	// recentSessionsCacheTTL serves warm /api/sessions/recent reads from cache
+	// within the TTL (cold misses are not coalesced).
 	recentSessionsCacheTTL = 5 * time.Second
 	// channelSnapshotStaleMaxAge allows serving a recent cached snapshot
 	// immediately while refreshing in the background so clicks never stall.
