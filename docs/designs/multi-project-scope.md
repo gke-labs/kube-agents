@@ -422,6 +422,19 @@ points to it with `clustersRef`: that object's name, the run's `resolvedAt`, and
 `scopeClusters` page and `fleet_scope_targets.list_scope_clusters` through an optional mount) use the listing when its bytes and
 run match the pointer, and otherwise fall back to the document's own map, which this release still writes while it fits. A listing
 over about 700 KiB of gzip (some 30,000 clusters at one per project), or that would inflate past the 16 MiB readers allow, is not written, and the document is marked `clustersListingOverflow` instead.
+For the web console's scope page on the gateway path (#10228), the document also carries three
+optional keys, which every other reader ignores. `containers` lists each folder, organization,
+Shared VPC host and selector the declaration names, with this run's outcome and member count, in
+the reconcile's own shape. `boundary` says whether a scope block is declared; an `error` document
+carries none. `retiring` lists the projects that left the resolved set since the previous run:
+their id, the sources that last placed them, and `absentSince`. A project starts retiring on the
+first clean run (every source answered) that no longer resolves it, whatever its outcome would
+have been (a member over the cap has not left), and goes on the next clean run, as the
+reconcile prunes it then. A run with a failed source starts nothing retiring and drops nothing.
+A retiring project is never a row. Readers admit on `projects` rows alone, and a row with a state
+would read as admissible to every reader that predates the state, so an id is in one list or the
+other, never both. `retiring` is display only: when the document would pass its budget it goes
+first, before the `clusters` map, marked `retiringOmitted` with the count.
 The operator applies that ConfigMap empty and owns it. The operator starts
 it as a Job every 15 minutes, when the membership fields change, and at creation. The broker's
 `scope` caller role admits only the lookups' five argv shapes, each on an argument the broker's
