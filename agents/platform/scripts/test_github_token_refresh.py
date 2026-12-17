@@ -1183,6 +1183,180 @@ class SweepMintTest(unittest.TestCase):
         read_only.assert_not_called()
 
 
+class FailureExitCodeTest(unittest.TestCase):
+    """With the broker's flag, the exit code names the step of a mint that failed; the text stays as it was.
+
+    The broker maps the code to a class and reads no text for it
+    (credential_proxy.FORGE_HELPER_FAILURE_CLASSES). Without the flag every
+    failure ends with 1, as before. `--read-only` is the shortest way through
+    both steps: an identity token from gcloud, then the token minter, and no
+    CLI after it.
+    """
+
+    FLAG = "--class-exit-codes"
+    # Each form of the helper; the first is the refresh.
+    FORMS = (
+        ("owner/repo",),
+        ("--read-only", "owner/repo"),
+        ("--sweep", "owner/repo"),
+        ("--print-write-token", "--host", "ghe.example.com", "owner/repo"),
+    )
+    # As the broker runs it: the flag first.
+    READ_ONLY = (FLAG, *FORMS[1])
+    MINTER = "github_token_refresh.urllib.request.OpenerDirector.open"
+
+    def setUp(self):
+        environment = patch.dict(os.environ)
+        environment.start()
+        self.addCleanup(environment.stop)
+        for name in ("CREDENTIAL_PROXY_URL", "CREDENTIAL_PROXY_TOKEN_FILE", "CREDENTIAL_PROXY_WIF_CREDENTIAL_FILE", "GOOGLE_APPLICATION_CREDENTIALS", "CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE"):
+            os.environ.pop(name, None)
+        # No shell sandbox to forward to: the refresh mints here, as in the broker.
+        no_sandbox = patch.dict(sys.modules, {"sandbox_exec": MagicMock(sandbox_enabled=MagicMock(return_value=False))})
+        no_sandbox.start()
+        self.addCleanup(no_sandbox.stop)
+        self.lines = []
+        for target, stand_in in (
+            ("github_token_refresh.wif_credentials.fetch_identity_token", {"return_value": None}),
+            ("github_token_refresh.metadata_identity_token", {"return_value": None}),
+            ("github_token_refresh.time.sleep", {}),
+            ("github_token_refresh.log", {"side_effect": self.lines.append}),
+        ):
+            patcher = patch(target, **stand_in)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    @staticmethod
+    def _status(code, body=b"Repository not allowed"):
+        return urllib.error.HTTPError("http://token-broker", code, "status", email.message.Message(), io.BytesIO(body))
+
+    def _exit_code(self, minter, gcloud=None, form=READ_ONLY):
+        """What `main` ends with when the minter gives `minter` to each request, and how often it was asked."""
+        gcloud = gcloud or MagicMock(stdout="fake-oidc-token\n")
+        with patch("github_token_refresh.subprocess.run", side_effect=lambda *a, **k: self._answer(gcloud)), \
+                patch(self.MINTER, side_effect=lambda *a, **k: self._answer(minter)) as asked, \
+                patch.object(sys, "argv", ["github_token_refresh.py", *form]), patch("sys.stdout", io.StringIO()):
+            with self.assertRaises(SystemExit) as ended:
+                main()
+        return ended.exception.code, asked.call_count
+
+    @staticmethod
+    def _answer(what):
+        if isinstance(what, BaseException):
+            raise what
+        return what
+
+    def test_no_identity_token_ends_with_its_own_code_before_the_minter_is_asked(self):
+        refused = subprocess.CalledProcessError(1, ["gcloud"], stderr="no credentialed account")
+        code, asked = self._exit_code(self._status(403), gcloud=refused)
+        # 1 here: the broker reads a host with no identity as `unknown`.
+        self.assertEqual(github_token_refresh.EXIT_NO_IDENTITY, code)
+        self.assertEqual(0, asked)
+        # A reworded line: the operator's log no longer says that gcloud was asked.
+        self.assertIn("FATAL: Failed to refresh git credentials: Failed to retrieve Google OIDC token via gcloud", self.lines[-1])
+        self.assertIn("no credentialed account", self.lines[-1])
+
+    def test_an_identity_failure_keeps_its_type(self):
+        # A new exception type here: every caller in this process that logs
+        # or matches the type of an identity failure sees another one.
+        with patch("github_token_refresh.wif_credentials.fetch_identity_token", side_effect=OSError("unreadable")):
+            with self.assertRaises(OSError) as raised:
+                github_token_refresh.broker_oidc_token()
+        self.assertIs(OSError, type(raised.exception))
+        self.assertEqual(github_token_refresh.EXIT_NO_IDENTITY, raised.exception.exit_code)
+
+    def test_no_http_answer_from_the_minter_ends_with_its_own_code(self):
+        for failure in (
+            urllib.error.URLError(ConnectionRefusedError(111, "Connection refused")),
+            TimeoutError("timed out"),
+            ConnectionResetError("reset by peer"),
+        ):
+            with self.subTest(failure=type(failure).__name__):
+                code, asked = self._exit_code(failure)
+                # 1 here: a minter that is off or not reachable reads as `unknown`.
+                self.assertEqual(github_token_refresh.EXIT_MINTER_UNREACHABLE, code)
+                # Fewer: the class was decided before the retries ran out.
+                self.assertEqual(github_token_refresh.MINTY_MAX_ATTEMPTS, asked)
+                self.assertIn("FATAL: Failed to refresh git credentials: Failed to connect to Minty at ", self.lines[-1])
+
+    def test_a_4xx_answer_of_the_minter_ends_with_its_own_code(self):
+        for status in (400, 403, 404, 429, 499):
+            with self.subTest(status=status):
+                code, asked = self._exit_code(self._status(status))
+                # 1 here: a refusal of the minter reads as `unknown`.
+                self.assertEqual(github_token_refresh.EXIT_MINTER_REFUSED, code)
+                self.assertEqual(1, asked)
+                self.assertEqual(
+                    f"FATAL: Failed to refresh git credentials: Minty returned error (HTTP {status}): Repository not allowed",
+                    self.lines[-1],
+                )
+
+    def test_every_other_failure_ends_with_1(self):
+        empty = MagicMock(status=200)
+        empty.read.return_value = b"  \n"
+        empty.__enter__.return_value = empty
+        for name, answer in (
+            ("a 5xx answer after the retries", self._status(500)),
+            ("the last 5xx status", self._status(599)),
+            ("a redirect that is not followed", self._status(304)),
+            ("an empty token", empty),
+            # Something answered at the address, so the minter is not
+            # unreachable, and it is no refusal: no class.
+            ("an answer that is not HTTP", http.client.BadStatusLine("not http")),
+        ):
+            with self.subTest(name):
+                code, _ = self._exit_code(answer)
+                # 4 or 5 here: the broker names a class for a failure that has none.
+                self.assertEqual(1, code)
+
+    def test_a_failure_outside_the_mint_ends_with_1(self):
+        code, asked = self._exit_code(self._status(403), form=(self.FLAG, "--read-only", "not-a-slug"))
+        self.assertEqual(1, code)
+        self.assertEqual(0, asked)
+
+    def _three_failures(self, form):
+        """The exit codes of `form` for no identity token, no answer of the minter, and a 403 of it."""
+        refused_gcloud = subprocess.CalledProcessError(1, ["gcloud"], stderr="no credentialed account")
+        return (
+            self._exit_code(None, gcloud=refused_gcloud, form=form)[0],
+            self._exit_code(ConnectionRefusedError(111, "refused"), form=form)[0],
+            self._exit_code(self._status(403), form=form)[0],
+        )
+
+    def test_with_the_flag_each_form_ends_with_the_code_of_the_class(self):
+        # The broker's refresh runs the first form, and each mint one of the
+        # others, each with the flag first. 1 for a form here: a wrap around
+        # its identity step or its minter request dropped the code, and the
+        # broker reads `unknown`.
+        for form in self.FORMS:
+            with self.subTest(form=form):
+                self.assertEqual(
+                    (github_token_refresh.EXIT_NO_IDENTITY, github_token_refresh.EXIT_MINTER_UNREACHABLE, github_token_refresh.EXIT_MINTER_REFUSED),
+                    self._three_failures((self.FLAG, *form)),
+                )
+
+    def test_without_the_flag_each_failure_ends_with_1(self):
+        # A run that the broker did not start: a shell sandbox with no
+        # CREDENTIAL_PROXY_URL mints directly, and so does a placement with no
+        # credential proxy. 3, 4 or 5 here: the status that such a caller
+        # reads, and the `(exit <n>)` text of the gateway's forward, change.
+        for form in self.FORMS:
+            with self.subTest(form=form):
+                self.assertEqual((1, 1, 1), self._three_failures(form))
+
+    def test_a_client_of_the_refresh_route_ends_with_1_whatever_the_broker_answers(self):
+        # With CREDENTIAL_PROXY_URL the helper asks the broker and no minter:
+        # the status of the broker's answer is no class of a mint. 4 or 5
+        # here: a sandbox shell reads a class from the route's status.
+        os.environ["CREDENTIAL_PROXY_URL"] = "http://broker.invalid:8765"
+        for form in (("owner/repo",), (self.FLAG, "owner/repo")):
+            for answer in (self._status(502), self._status(403), self._status(503), urllib.error.URLError("refused")):
+                with self.subTest(form=form, answer=str(answer)):
+                    code, asked = self._exit_code(answer, form=form)
+                    self.assertEqual(1, code)
+                    self.assertEqual(1, asked)
+
+
 class _LiveBroker:
     """A local HTTP server that records the method, the path and the `Authorization`
     header of each request and answers `{}`; and a proxy environment whose proxy is

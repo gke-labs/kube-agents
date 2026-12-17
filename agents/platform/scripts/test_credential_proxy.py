@@ -13002,7 +13002,7 @@ class ReadCredentialMintTest(unittest.TestCase):
             self.assertEqual(token, executor.mint_read_credential("github", "acme/tf-live"))
         (argv,) = executor.calls
         self.assertTrue(argv[0].endswith("/github_token_refresh.py"), argv)
-        self.assertEqual(["--read-only", "acme/tf-live"], argv[1:])
+        self.assertEqual(["--class-exit-codes", "--read-only", "acme/tf-live"], argv[1:])
 
     def test_the_flag_is_the_one_the_helper_parses(self):
         # Two copies of one string, kept in step here because the broker
@@ -13010,6 +13010,23 @@ class ReadCredentialMintTest(unittest.TestCase):
         import github_token_refresh
 
         self.assertEqual(github_token_refresh.READ_ONLY_FLAG, credential_proxy.FORGE_READ_ONLY_FLAG)
+
+    def test_the_failure_exit_codes_are_the_ones_the_helper_ends_with(self):
+        # Two copies of three numbers and of the flag that asks for them, kept
+        # in step here for the flag's reason. Out of step, the broker reads a
+        # failure of one step as another, or as unknown; with another flag,
+        # argparse ends each run of the helper with 2.
+        import github_token_refresh
+
+        self.assertEqual(github_token_refresh.CLASS_EXIT_CODES_FLAG, credential_proxy.FORGE_CLASS_EXIT_CODES_FLAG)
+        self.assertEqual(
+            {
+                github_token_refresh.EXIT_NO_IDENTITY: "no-identity",
+                github_token_refresh.EXIT_MINTER_UNREACHABLE: "minter-unreachable",
+                github_token_refresh.EXIT_MINTER_REFUSED: "minter-refused",
+            },
+            credential_proxy.FORGE_HELPER_FAILURE_CLASSES,
+        )
 
     def test_a_failed_mint_logs_the_detail_redacted_and_raises_without_it(self):
         token = "ghs_" + "B" * 36
@@ -13147,7 +13164,7 @@ class SweepCredentialMintTest(unittest.TestCase):
             executor.mint_sweep_credential("github", "acme/gitops")
         (argv,) = executor.calls
         self.assertTrue(argv[0].endswith("/github_token_refresh.py"), argv)
-        self.assertEqual(["--sweep", "acme/gitops"], argv[1:])
+        self.assertEqual(["--class-exit-codes", "--sweep", "acme/gitops"], argv[1:])
         # Two copies of one string, kept in step here for FORGE_READ_ONLY_FLAG's reason.
         self.assertEqual(github_token_refresh.SWEEP_FLAG, credential_proxy.FORGE_SWEEP_FLAG)
 

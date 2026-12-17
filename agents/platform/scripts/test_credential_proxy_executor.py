@@ -4409,6 +4409,120 @@ class ForgeRefreshExecutorTest(unittest.TestCase):
 
         self.assertTrue(logs[0].endswith("github credential refresh exited 1"))
 
+    def _failed_refresh(self, exit_code, stderr="FATAL: why", timed_out=False):
+        """The executor, what its refresh raised and the one record it logged, for a helper that ended with `exit_code`."""
+        executor = credential_proxy.CommandExecutor.__new__(credential_proxy.CommandExecutor)
+        executor.execute_internal = lambda argv: credential_proxy.ExecutionResult(
+            exit_code=exit_code, stdout="", stderr=stderr, duration_ms=5, truncated=False, timed_out=timed_out
+        )
+        with mock.patch.object(credential_proxy, "repository_is_managed", return_value=True):
+            with self.assertLogs(credential_proxy.LOGGER, level="WARNING") as logs:
+                with self.assertRaises(Exception) as raised:
+                    executor.refresh_forge_credential("github", "gke-agentic/infra")
+        (record,) = logs.records
+        return executor, raised.exception, record
+
+    def test_each_exit_code_of_the_helper_gives_its_class_in_the_log_and_on_the_failure(self):
+        for exit_code, failure_class in (
+            (3, "no-identity"),
+            (4, "minter-unreachable"),
+            (5, "minter-refused"),
+            # No entry: the helper's own 1, argparse's 2, a code no step has,
+            # a kill by a signal as the executor returns it and as a shell does.
+            (1, "unknown"),
+            (2, "unknown"),
+            (6, "unknown"),
+            (-9, "unknown"),
+            (137, "unknown"),
+        ):
+            with self.subTest(exit_code=exit_code):
+                _, failure, record = self._failed_refresh(exit_code)
+                line = json.loads(credential_proxy.JsonLineFormatter().format(record))
+                # Another value: the operator reads the wrong step of the token path.
+                self.assertEqual(failure_class, line["failure_class"])
+                # Another text: hack/ci-env.sh and every reader that matches
+                # "github <action> exited <n>: " lose the line.
+                self.assertEqual(f"github credential refresh exited {exit_code}: FATAL: why", line["message"])
+                # Not on the failure: a caller that `_refresh_under_lock` hands
+                # the failure to has no class.
+                self.assertEqual(failure_class, failure.failure_class)
+                # Another type or text: both reach responses (the route's
+                # fixed text, the type name `MintedWriteCredential` answers with).
+                self.assertIs(RuntimeError, type(failure))
+                self.assertEqual("credential refresh failed", str(failure))
+
+    def test_the_refresh_asks_the_helper_for_its_class_exit_codes(self):
+        # No flag: the helper ends each failure with 1, and each class reads
+        # as unknown. The flag in another place: argparse takes it as the
+        # repository of a mint.
+        executor = credential_proxy.CommandExecutor.__new__(credential_proxy.CommandExecutor)
+        calls = []
+        executor.execute_internal = lambda argv: calls.append(argv) or credential_proxy.ExecutionResult(
+            exit_code=0, stdout="", stderr="", duration_ms=5, truncated=False, timed_out=False
+        )
+        with mock.patch.object(credential_proxy, "repository_is_managed", return_value=True):
+            executor.refresh_forge_credential("github", "gke-agentic/infra")
+
+        ((helper, *arguments),) = calls
+        self.assertTrue(helper.endswith("/github_token_refresh.py"), helper)
+        self.assertEqual(["--class-exit-codes", "gke-agentic/infra"], arguments)
+
+    def test_a_timeout_is_unknown_in_the_log_and_stays_a_timeout(self):
+        _, failure, record = self._failed_refresh(124, stderr="", timed_out=True)
+
+        self.assertEqual("unknown", record.audit["failure_class"])
+        self.assertEqual("unknown", failure.failure_class)
+        # Another type: `_refresh_under_lock` keeps a timeout in its failure memo.
+        self.assertIs(TimeoutError, type(failure))
+        self.assertEqual("credential refresh timed out", str(failure))
+
+    def test_the_failure_memo_hands_on_the_class_with_the_failure(self):
+        # A caller that queued before the failure gets the same failure, so the
+        # same class, and the helper does not run for it.
+        with mock.patch.object(credential_proxy.time, "monotonic", side_effect=[
+            100.0, 100.0, 100.0, 100.0,  # the first caller: queued_at, lock-free now, now, failed_at
+            50.0, 101.0,                 # the second, queued before the failure: queued_at, lock-free now
+        ]):
+            executor, failure, _ = self._failed_refresh(4)
+            executor.execute_internal = lambda argv: self.fail("the helper ran for the queued caller")
+            with mock.patch.object(credential_proxy, "repository_is_managed", return_value=True):
+                with self.assertRaises(RuntimeError) as handed_on:
+                    executor.refresh_forge_credential("github", "gke-agentic/infra")
+
+        self.assertIs(failure, handed_on.exception)
+        self.assertEqual("minter-unreachable", handed_on.exception.failure_class)
+
+    def test_the_route_answers_a_classed_failure_as_before_and_with_nothing_of_the_helper(self):
+        # The helper's text and the class are for the broker's log. The
+        # response crosses into the sandbox: it is the same object for every
+        # class, and neither is in it.
+        marker = "MARKER-IN-THE-HELPERS-STDERR"
+        executor = credential_proxy.CommandExecutor.__new__(credential_proxy.CommandExecutor)
+        executor.execute_internal = lambda argv: credential_proxy.ExecutionResult(
+            exit_code=4, stdout=marker, stderr=f"FATAL: {marker}", duration_ms=5, truncated=False, timed_out=False
+        )
+        handler = CredentialProxyHandler.__new__(CredentialProxyHandler)
+        handler.max_request_bytes = 65536
+        encoded = json.dumps({"repository": "gke-agentic/infra"}).encode()
+        handler.headers = {"Content-Length": str(len(encoded))}
+        handler.rfile = io.BytesIO(encoded)
+        handler.executor = executor
+        replies = []
+        handler._json = lambda status, payload: replies.append((status, payload))
+        with mock.patch.object(credential_proxy, "repository_is_managed", return_value=True):
+            with self.assertLogs(credential_proxy.LOGGER, level="WARNING") as logs:
+                handler._handle_forge_refresh()
+
+        logged = "\n".join(credential_proxy.JsonLineFormatter().format(record) for record in logs.records)
+        # Absent: the one place that says why the mint failed is gone.
+        self.assertIn(marker, logged)
+        self.assertIn('"failure_class":"minter-unreachable"', logged)
+        # Another object: an answer of the broker changed.
+        self.assertEqual(
+            [(HTTPStatus.BAD_GATEWAY, {"error": "credential refresh failed", "code": "FORGE_TOKEN_REFRESH_FAILED", "forge": "github"})],
+            replies,
+        )
+
     def test_a_successful_refresh_logs_what_the_helper_said_at_info(self):
         # The helper names the branch that minted the identity token and how
         # long it took; a refresh that fell through to gcloud and still

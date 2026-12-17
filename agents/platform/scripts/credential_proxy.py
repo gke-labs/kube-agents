@@ -13665,6 +13665,33 @@ FORGE_WRITE_TOKEN_REUSE_SECONDS = 30 * 60
 # otherwise push the one line that says what happened out of the log.
 FORGE_HELPER_LOG_DETAIL_CHARS = 1000
 
+# Which step of a mint failed, by the helper's exit code: no Google identity
+# token, no HTTP answer from the token minter, a 4xx answer from it. Read from
+# the exit code and never from the helper's text, which carries the minter's
+# answer. A timeout, a 5xx answer after the helper's retries and every other
+# exit code are FORGE_HELPER_FAILURE_UNKNOWN. The numbers are
+# `github_token_refresh.EXIT_NO_IDENTITY`, `EXIT_MINTER_UNREACHABLE` and
+# `EXIT_MINTER_REFUSED`, kept in step by test for FORGE_READ_ONLY_FLAG's
+# reason; the helper of another forge that ends with one of them gets its
+# class. The class is the field FORGE_HELPER_FAILURE_CLASS_KEY of the broker's
+# log line, whose message stays as its readers match it, and the attribute
+# `failure_class` of the exception; no response carries it.
+FORGE_HELPER_FAILURE_CLASSES = {
+    3: "no-identity",
+    4: "minter-unreachable",
+    5: "minter-refused",
+}
+FORGE_HELPER_FAILURE_UNKNOWN = "unknown"
+FORGE_HELPER_FAILURE_CLASS_KEY = "failure_class"
+
+# The flag with which the broker asks a helper for those exit codes, the first
+# argument of each run. A helper ends with them only when asked, so the status
+# of a run that the broker did not start (the shell sandbox, the gateway's
+# forward) stays as it was. `github_token_refresh.CLASS_EXIT_CODES_FLAG` is the
+# same string, kept in step by test for FORGE_READ_ONLY_FLAG's reason; the
+# helper of another forge takes the flag too.
+FORGE_CLASS_EXIT_CODES_FLAG = "--class-exit-codes"
+
 # What may be spliced into that filename. Closed, anchored and lowercase: a
 # provider name reaching a path is the one place a forge's own string could
 # become a directory traversal.
@@ -17477,22 +17504,38 @@ class CommandExecutor:
         mint, one per clone, asks for no such line. Redacted before it is
         bounded, so a token cut in half by the slice is not what survives.
         `action` names the operation in the log line and the exception.
+
+        The helper is asked for its class exit codes
+        (FORGE_CLASS_EXIT_CODES_FLAG). A failure's class
+        (FORGE_HELPER_FAILURE_CLASSES) is a field of the log
+        line, beside a message that reads as before, and is on the exception
+        as `failure_class`, so the failure memo of `_refresh_under_lock` hands
+        it on with the failure. The exception's type and text are the same
+        for every class: both reach responses.
         """
         if not helper.is_file():
             raise RuntimeError(f"no credential refresh helper for {provider}")
-        result = self.execute_internal([str(helper), *arguments])
+        result = self.execute_internal([str(helper), FORGE_CLASS_EXIT_CODES_FLAG, *arguments])
         detail = redact_credentials(result.stderr.strip())[-FORGE_HELPER_LOG_DETAIL_CHARS:]
         if result.exit_code != 0:
+            failure_class = FORGE_HELPER_FAILURE_CLASSES.get(
+                result.exit_code, FORGE_HELPER_FAILURE_UNKNOWN
+            )
             LOGGER.warning(
                 "%s %s exited %d%s",
                 provider,
                 action,
                 result.exit_code,
                 f": {detail}" if detail else "",
+                extra={AUDIT_EXTRA_KEY: {FORGE_HELPER_FAILURE_CLASS_KEY: failure_class}},
             )
-            if result.timed_out:
-                raise TimeoutError(f"{action} timed out")
-            raise RuntimeError(f"{action} failed")
+            failure = (
+                TimeoutError(f"{action} timed out")
+                if result.timed_out
+                else RuntimeError(f"{action} failed")
+            )
+            failure.failure_class = failure_class
+            raise failure
         if log_success and detail:
             LOGGER.info("%s %s: %s", provider, action, detail)
         return result
