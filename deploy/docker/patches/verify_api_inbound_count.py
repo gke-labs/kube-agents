@@ -19,13 +19,14 @@ Usage::
 
 from __future__ import annotations
 
+import ast
 import asyncio
-import logging
 import os
 import sys
 import types
-from functools import wraps
 from pathlib import Path
+
+import patchlib
 
 HERMES = Path(os.environ.get("HERMES_ROOT", "/opt/hermes"))
 API_SERVER_RELATIVE = "gateway/platforms/api_server.py"
@@ -33,6 +34,7 @@ LOADER_RELATIVE = "gateway/chat_turn_metrics.py"
 LOADER_PACKAGE = "gateway"
 LOADER_MODULE = "gateway.chat_turn_metrics"
 LOADER_DEF = "def load_registry("
+HELPER_FUNCTION = "_kube_count_api_inbound"
 MARKER = "kube-agents patch: api_inbound_count"
 LOOP_LINE = "for method, path, handler in self._http_route_table():"
 WRAP_LINE = "handler = _kube_count_api_inbound(method, path, handler)"
@@ -68,15 +70,19 @@ def _helper_namespace(source: str) -> dict:
     start = source.find(HELPER_START)
     if start < 0:
         raise SystemExit(f"the {MARKER} helper is missing from {API_SERVER_RELATIVE}")
-    namespace = {"wraps": wraps, "logger": logging.getLogger("verify_api_inbound_count")}
+    namespace: dict = {}  # nothing supplied: the helper binds every name it reads
     exec(compile(source[start:], API_SERVER_RELATIVE, "exec"), namespace)  # noqa: S102 -- the patched file
     return namespace
 
 
-def _fired(namespace: dict, method: str, path: str, status: int, headers: dict) -> list:
+def _broken_registry():
+    raise RuntimeError("registry unavailable")
+
+
+def _fired(namespace: dict, method: str, path: str, status: int, headers: dict, broken: bool = False) -> list:
     calls: list = []
     loader = types.ModuleType(LOADER_MODULE)
-    loader.load_registry = lambda: types.SimpleNamespace(record_inbound=calls.append)
+    loader.load_registry = _broken_registry if broken else (lambda: types.SimpleNamespace(record_inbound=calls.append))
     package = types.ModuleType(LOADER_PACKAGE)
     package.chat_turn_metrics = loader
     saved = {k: sys.modules.get(k) for k in (LOADER_PACKAGE, LOADER_MODULE)}
@@ -85,9 +91,12 @@ def _fired(namespace: dict, method: str, path: str, status: int, headers: dict) 
         async def handler(request):
             return _Response(status)
 
-        wrapped = namespace["_kube_count_api_inbound"](method, path, handler)
-        response = asyncio.run(wrapped(_Request(headers)))
-        check(response.status == status, f"{method} {path}: the wrapper changed the response")
+        try:
+            wrapped = namespace[HELPER_FUNCTION](method, path, handler)
+            response = asyncio.run(wrapped(_Request(headers)))
+            check(response.status == status, f"{method} {path}: the wrapper changed the response")
+        except Exception as exc:  # noqa: BLE001 -- any escape is a turn the count cost
+            check(False, f"{method} {path}: the wrapper raised {exc!r}{' with a broken registry' if broken else ''}")
     finally:
         for k, v in saved.items():
             if v is None:
@@ -110,6 +119,14 @@ def main() -> int:
     loader_path = HERMES / LOADER_RELATIVE
     check(loader_path.is_file() and LOADER_DEF in loader_path.read_text(),
           f"{LOADER_RELATIVE} with {LOADER_DEF}...) is not installed; the count would never record")
+    tree = ast.parse(source)
+    # The wrap line runs in connect(); the helper runs below in a namespace that
+    # supplies nothing, its failure path included, so it too reads only names it binds.
+    inserted = [node for node in ast.walk(tree) if isinstance(node, ast.stmt) and MARKER in lines[node.lineno - 1]]
+    check(len(inserted) == 1, f"expected one inserted wrap line, found {len(inserted)}")
+    for node in inserted:
+        free = patchlib.unbound(tree, node)
+        check(not free, f"{API_SERVER_RELATIVE}:{node.lineno} reads {', '.join(free)}, which nothing binds there")
     namespace = _helper_namespace(source)
     for method, path in COUNTED:
         for status in (OK_STATUS, ACCEPTED_STATUS):
@@ -121,12 +138,14 @@ def main() -> int:
                       f"{method} {path}: a turn marked {header}: {value} was counted")
             check(_fired(namespace, method, path, OK_STATUS, {header: "  "}) == [PLATFORM],
                   f"{method} {path}: a blank {header} was taken as a mark")
+        check(not _fired(namespace, method, path, OK_STATUS, {}, broken=True),
+              f"{method} {path}: a broken registry recorded a count")
         for status in (CLIENT_ERROR_STATUS, SERVER_ERROR_STATUS):
             check(not _fired(namespace, method, path, status, {}), f"{method} {path} {status}: an unanswered turn was counted")
     for method, path in UNCOUNTED:
         async def handler(request):
             return _Response(OK_STATUS)
-        check(namespace["_kube_count_api_inbound"](method, path, handler) is handler,
+        check(namespace[HELPER_FUNCTION](method, path, handler) is handler,
               f"{method} {path}: an uncounted route was wrapped")
     for failure in FAILURES:
         print(f"verify_api_inbound_count: {failure}", file=sys.stderr)

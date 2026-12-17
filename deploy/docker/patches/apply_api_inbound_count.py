@@ -60,6 +60,9 @@ COUNTED_ROUTES = (
 STATUS_CEILING = 400
 # The Hermes platform name chat_metrics labels `api`.
 PLATFORM = "api_server"
+# The helper's own logger; it binds every name it reads, so an upstream rename
+# in api_server.py cannot leave it reading a global that is gone.
+LOGGER_NAME = "kube-agents.api-inbound-count"
 
 HELPER = f'''
 
@@ -69,6 +72,9 @@ _KUBE_API_UNCOUNTED_HEADERS = {UNCOUNTED_HEADERS!r}
 _KUBE_API_INBOUND_ROUTES = frozenset({COUNTED_ROUTES!r})
 _KUBE_API_INBOUND_STATUS_CEILING = {STATUS_CEILING}
 _KUBE_API_INBOUND_PLATFORM = "{PLATFORM}"
+import functools as _kube_functools  # noqa: E402
+import logging as _kube_logging  # noqa: E402
+_KUBE_API_INBOUND_LOGGER = _kube_logging.getLogger("{LOGGER_NAME}")
 
 
 def _kube_count_api_inbound(method, path, handler):
@@ -76,7 +82,7 @@ def _kube_count_api_inbound(method, path, handler):
     if (method, path) not in _KUBE_API_INBOUND_ROUTES:
         return handler
 
-    @wraps(handler)
+    @_kube_functools.wraps(handler)
     async def _kube_counted(request):
         response = await handler(request)
         try:
@@ -88,7 +94,7 @@ def _kube_count_api_inbound(method, path, handler):
                 if registry is not None:
                     registry.record_inbound(_KUBE_API_INBOUND_PLATFORM)
         except Exception as exc:  # the count never costs a turn
-            logger.warning("api inbound count failed: %s", exc)
+            _KUBE_API_INBOUND_LOGGER.warning("api inbound count failed: %s", exc)
         return response
 
     return _kube_counted

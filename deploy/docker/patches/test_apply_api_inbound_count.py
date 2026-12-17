@@ -33,14 +33,9 @@ from apply_api_inbound_count import (
 
 REPO = Path(__file__).resolve().parents[3]
 
-# The shape of connect()'s route registration at v2026.9.14.
-API_SERVER_STUB = '''from functools import wraps
-import logging
-
-logger = logging.getLogger(__name__)
-
-
-class APIServerAdapter:
+# The shape of connect()'s route registration at v2026.9.14, without the
+# module's own `wraps` and `logger`: the helper must bind every name it reads.
+API_SERVER_STUB = '''class APIServerAdapter:
     def _http_route_table(self):
         return [("POST", "/v1/responses", self._handle_responses), ("GET", "/health", self._handle_health)]
 
@@ -233,6 +228,15 @@ class VerifierTest(unittest.TestCase):
         rc, failures = run_verifier(root)
         self.assertEqual(1, rc)
         self.assertTrue(any("is not installed" in f for f in failures), failures)
+
+    def test_a_helper_reading_an_unbound_global_fails(self):
+        root = stage()
+        apply(root)
+        path = root / API_SERVER_RELATIVE
+        path.write_text(path.read_text().replace("_KUBE_API_INBOUND_LOGGER.warning", "logger.warning"))
+        rc, failures = run_verifier(root)
+        self.assertEqual(1, rc)
+        self.assertTrue(any("NameError" in f for f in failures), failures)
 
     def test_a_helper_that_counts_relayed_turns_fails(self):
         root = stage()
