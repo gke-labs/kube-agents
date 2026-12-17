@@ -97,16 +97,14 @@ func (ri *ResolvedIntegration) forgeNamed(name string) *ResolvedForge {
 }
 
 // servesHost reports whether f is the forge that the operator uses for its
-// canonical host. A forge of a provider with a credential holds its host by
-// credentialClaims, and the broker has an entry with its name. A GitHub forge
-// can be served, and its host is the install's one GitHub host.
+// canonical host. For a provider with a credential, that is the forge whose
+// name the broker's entry for the host has: BrokerForges makes one entry for
+// each host, for the forge that holds the host by credentialClaims and serves
+// something. A GitHub forge can be served, and its host is the install's one
+// GitHub host.
 func (ri *ResolvedIntegration) servesHost(f *ResolvedForge, provider *GitProvider, canonical string) bool {
 	if !provider.NeedsCredentials {
 		return provider.Name == GitProviderGitHub && ri.usable(f) && ri.GitHubHost() == canonical
-	}
-	claims, _ := ri.credentialClaims()
-	if !slices.Contains(claims, f) {
-		return false
 	}
 	return slices.ContainsFunc(ri.BrokerForges("", ""), func(entry BrokerForge) bool {
 		return entry.Name == f.Name && entry.Provider == provider.Name && entry.Host == canonical
