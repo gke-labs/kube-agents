@@ -181,7 +181,9 @@
 #   -- ai-security-planted-model-audit: a miss on build 2099607409826729984
 #      (1415-1488s a repetition with the ledger write; the miss was #1590,
 #      closed 2026-09-16); a collapse on 2099539466187182080 (#1590 and
-#      #1592). Priced at 1450s in unit_cost_hint.
+#      #1592). Priced at 1450s in unit_cost_hint. Registered here until it
+#      joined the Validated Capabilities suite (#6005), whose registration
+#      is its task file's `suite:` line.
 #   -- autoops-crashloop-config-triage: a collapse on 2099607409826729984,
 #      every card blocked on the host cluster's unscaffolded Cluster Agent
 #      profile (#1593); the stack itself provisions since the agent-api-auth
@@ -190,7 +192,6 @@
 #      which is what the record is for; it pays the same watcher and card
 #      waits autoops-warning-event-triage above pays, and takes the
 #      incumbent's 900s hint until it passes.
-./tasks/ai-security-planted-model-audit/task.yaml
 ./tasks/autoops-crashloop-config-triage/task.yaml
 
 # gke-labs#3078 (2026-10-15): autoops-missing-service-triage, the same tofu
@@ -785,7 +786,7 @@
 # A plain chat request about the security of the fleet's AI and
 # model-serving workloads runs the AI security audit's collector (#2386), and
 # answers in chat without publishing. The chat form of
-# ai-security-planted-model-audit above: a tofu stack
+# ai-security-planted-model-audit (a suite case): a tofu stack
 # (prebuilt/ai-model-defects) that plants its own workload in a namespace of
 # its own on the host cluster, so it too serializes on the infra lock. Priced
 # at that case's 1450s hint until it has a record.
@@ -2284,11 +2285,6 @@
 # (#5759, #5762, #7557): Dockerfile USER alone does not satisfy manifest
 # hardening. Structured three-line declaration check; deployer: noop.
 ./tasks/security-pod-security-context-nonroot-hardening/task.yaml
-
-# #6004: compliance-audit 2.11 (podsecurity-gaps) on a Deployment that sets none
-# of the restricted Pod Security settings, planted by its own stack in its own
-# namespace on the host cluster; graded on the ledger finding bound to the object.
-./tasks/security-podsecurity-gaps-baseline/task.yaml
 
 # Probe for pre-PR Terraform blast-radius review on Shared VPC GKE clusters
 # (#7533, #2591, #7554): changing cluster_secondary_range_name forces cluster
