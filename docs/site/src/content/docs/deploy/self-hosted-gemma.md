@@ -55,28 +55,15 @@ it. [OpenAI-compatible endpoints](/kube-agents/concepts/inference-gateway/#opena
 has each setting under its chart, installer and Terraform names, with the egress rule the chart
 renders, OAuth2, and a server behind a private CA.
 
-## Test runs
+## A test run
 
-Two runs on a test install used a fine-tuned Gemma 4 26B-A4B model, served outside the example,
-through the `openai_compatible` provider:
-
-- Asked "How many nodes does this cluster have, and are any NotReady?", it answered correctly. The
-  Planning Agent acknowledged the question in about 13 seconds, and the Cluster Agent's answer came
-  about 30 seconds after it was asked. The run also filed a duplicate card, and a follow-up card
-  nobody asked for.
-- Asked why a pod with a 64Mi memory limit kept crashing, the Cluster Agent diagnosed it correctly:
-  the container was killed for running out of memory (exit code 137, `OOMKilled`). The agent's
-  read-only access did not cover that namespace's pod logs, so the diagnosis came from the pod's
-  spec and status. The Planning Agent's quick reply, sent before the Cluster Agent's report, stated
-  wrong values: trust the specialist's report over the first acknowledgement.
-
-A pod that keeps running out of memory also made the [event watcher](/kube-agents/concepts/cluster-agents/)
-file repeated triage cards, and each card is a model turn. On a single model server that is
-sustained load; size the server for it.
-
-The requests of both runs came from the Planning and Cluster Agents in the agent pod, not from
-AgentProfile workers or chat session pods, so the workers' path, where most of the limitations
-below sit, was not exercised.
+On a test install, a fine-tuned Gemma 4 26B-A4B model, served outside the example, answered "How
+many nodes does this cluster have, and are any NotReady?" correctly through the `openai_compatible`
+provider. The Planning Agent acknowledged the question in about 13 seconds, and the Cluster Agent's
+answer came about 30 seconds after it was asked. The run also filed a duplicate card, and a
+follow-up card nobody asked for. Its requests came from the Planning and Cluster
+Agents in the agent pod, not from AgentProfile workers or chat session pods, so the workers' path,
+where most of the limitations below sit, was not exercised.
 
 ## Known limitations
 
@@ -97,6 +84,10 @@ server's equivalent setting.
   stretch streams nothing and can hit the workers' 120-second limit on a silent stream. The example
   passes no chat-template arguments, so Gemma 4 runs there with the pinned template's default,
   thinking off.
+- The Planning Agent's first acknowledgement can state details before the Cluster Agent has
+  reported; trust the specialist's report.
+- A pod that keeps crashing can make the event watcher file repeated triage cards, each a model
+  turn: sustained load on a single model server.
 - The workers can't reach a server behind a private CA yet;
   [A server behind a private CA](/kube-agents/concepts/inference-gateway/#a-server-behind-a-private-ca)
   says why. Serve the model in the cluster over plain HTTP, as the example does, or with a public
