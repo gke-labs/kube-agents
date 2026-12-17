@@ -8,7 +8,7 @@ Each UTC day's row also gives the served share over every replaying presubmit
 run started that day, whether or not anything re-recorded: that is the on/off
 comparison, since a week with the job off has no claims. The per-re-record
 sides below are the local before/after. Both are read the same way: the same
-line reader and filters, summarize, and one cache, so a build is read once.
+line reader and filters, summarize, and one cache (below).
 
 Every day row and every side is a window with a budget of its own, so the
 newest days cannot use up the oldest days' reads: newest build first, it looks
@@ -16,8 +16,13 @@ at up to MAX_BUILDS_EXAMINED_PER_WINDOW builds (a probe of each build's first
 segment), reads on through up to MAX_REPLAYING_BUILDS_PER_WINDOW of them, and
 spends at most min(MAX_BYTES_PER_WINDOW, MAX_BYTES_PER_REPORT / windows) bytes.
 A build whose probe shows no replay-mode line of its own (a shadow-mode lane)
-counts as examined but takes no replaying slot. A build another window already
-read costs nothing. So the report reads at most MAX_BYTES_PER_REPORT bytes,
+counts as examined but takes no replaying slot. The cache keeps a build once
+its result is the same for every window: read in full, its probe showing no
+replay-mode line, or over MAX_BYTES_PER_BUILD. Another window then uses it
+without a read. A build a window leaves out by its budget (the examined cap,
+the replaying cap, or bytes) is not kept, so the next window that holds it
+probes it again, copying its first segment a second time on that window's
+budget. So the report reads at most MAX_BYTES_PER_REPORT bytes,
 examines at most windows x MAX_BUILDS_EXAMINED_PER_WINDOW builds and reads at
 most windows x MAX_REPLAYING_BUILDS_PER_WINDOW in full, where windows is the
 day rows (`--days` + 1) plus two per published re-record. A build a window's

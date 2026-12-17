@@ -435,6 +435,20 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(report["rerecords"][0]["after"]["runs"], 1)
         self.assertEqual(len([text for text in self.segment_reads() if f"/{build}/" in text]), 1)
 
+    def test_the_sides_byte_budgets_count_against_the_reports_too(self):
+        published = NOON - 6 * HOUR
+        self.rerecord(published, published_after=0)
+        for i in range(6):
+            self.presubmit(published - (i + 1) * 600, served=1, seq=i + 1)
+            self.presubmit(published + (i + 1) * 600, served=1, seq=i + 11)
+        size = max(os.path.getsize(os.path.join(self.storage.root, SHADOW, key)) for key in self.storage.keys(SHADOW))
+        # Two day rows (--days 1) and the re-record's two sides share a report budget of four segments.
+        self.patch("MAX_BYTES_PER_REPORT", 4 * size)
+        self.collect(days=1)
+        copied = sum(os.path.getsize(os.path.join(self.storage.root, SHADOW, url.split(f"gs://{SHADOW}/", 1)[1]))
+                     for text in self.segment_reads() for url in text.split() if url.startswith(f"gs://{SHADOW}/"))
+        self.assertLessEqual(copied, 4 * size)
+
     def test_each_day_has_its_own_examined_cap(self):
         claimed = NOON - 6 * HOUR
         self.rerecord(claimed, published_after=0)
