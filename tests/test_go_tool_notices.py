@@ -103,6 +103,7 @@ def run_go_tool_notices(
     deps_lines: list[str],
     report_lines: list[str],
     zip_files: dict[str, bytes] | None = None,
+    cdpath: bool = False,
 ) -> tuple[subprocess.CompletedProcess[str], pathlib.Path, pathlib.Path]:
     bin_dir = tmp / "bin"
     bin_dir.mkdir(parents=True, exist_ok=True)
@@ -160,12 +161,17 @@ cat "{report_file}"
     env["PATH"] = f"{bin_dir}:{env['PATH']}"
     env["GO_LICENSES_BIN"] = str(go_lic)
     env["IDENTIFY_LICENSE_BIN"] = str(identify_bin)
+    # With cdpath, the out-dirs are relative to tmp and CDPATH finds them, so cd prints where it went.
+    outs = (out_lic.name, out_src.name) if cdpath else (str(out_lic), str(out_src))
+    if cdpath:
+        env["CDPATH"] = "."
     res = subprocess.run(
-        [str(SCRIPT), "save", str(mod_dir), str(out_lic), str(out_src), "demo", "example.com/self", "./cmd/demo"],
+        [str(SCRIPT), "save", str(mod_dir), *outs, "demo", "example.com/self", "./cmd/demo"],
         check=False,
         capture_output=True,
         text=True,
         env=env,
+        cwd=tmp if cdpath else None,
     )
     return res, out_lic, out_src
 
@@ -177,6 +183,31 @@ class GoToolNoticesHermeticTest(unittest.TestCase):
         mock_bin = tmp / "mock_identify_license"
         write_executable(mock_bin, "#!/bin/sh\n" + script_body)
         return mock_bin
+
+    def test_a_cdpath_and_relative_out_dirs_save_the_same_notices(self):
+        """With CDPATH set, cd prints the directory it reached, which must not become part of an out-dir."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = pathlib.Path(td)
+            mod_dir = tmp / "mods" / "unk"
+            mod_dir.mkdir(parents=True)
+            (mod_dir / "LICENSE").write_text("Copyright 2026 Example\n\nApache body line 1\nApache body line 2\n", encoding="utf-8")
+            ident = self._make_mock_identify(
+                tmp,
+                """f=$2
+printf '%s Copyright:Copyright (variant: , confidence: 1, start: 1, end: 1)\\n' "$f"
+printf '%s Apache-2.0 (variant: header.txt, confidence: 0.93, start: 3, end: 4)\\n' "$f"
+""",
+            )
+            res, out_lic, out_src = run_go_tool_notices(
+                tmp,
+                identify_bin=ident,
+                deps_lines=[f"example.com/unk\texample.com/unk\tv0.1.0\t{mod_dir}\t{mod_dir}"],
+                report_lines=["example.com/unk,Unknown,Unknown"],
+                cdpath=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertTrue((out_lic / "third_party" / "example.com/unk/LICENSE").is_file())
+            self.assertTrue((out_src / "README").is_file())
 
     def test_classifier_branches_and_fail_closed_guards(self):
         # 1. Clean LICENSE (Copyright + Apache-2.0 covering all lines) + NOTICE with 0 matches passes.
