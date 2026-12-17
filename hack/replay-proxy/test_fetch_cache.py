@@ -518,6 +518,62 @@ class FetchTest(unittest.TestCase):
         self.assertEqual(summary[FC.SUMMARY_DISK_BY_BUDGET], {FC.BUDGET_SERVED: 2 * each, FC.BUDGET_MESSAGES: 2 * each})
         self.assertEqual(summary[FC.SUMMARY_DISK], 4 * each)
         self.assertEqual(summary["left_out"], {"messages": 1})
+        self.assertNotIn(FC.SUMMARY_MESSAGES_NOT_FETCHED, summary, "without --no-messages the summary is what it was")
+
+    # ── --no-messages: a pull request's replay downloads no stored message. ──
+
+    def no_messages_summary(self, *extra):
+        original = FC.default_run
+        FC.default_run = self.bucket
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out):
+                status = FC.main(["--bucket", BUCKET, "--dest", self.dest, "--version", VERSION, *extra])
+        finally:
+            FC.default_run = original
+        return status, json.loads(out.getvalue())
+
+    def test_no_messages_downloads_none_and_counts_them_apart_from_left_out(self):
+        answers, messages, each = self.two_budget_records()
+        # A budget with room for one message only: the flag, not the room, keeps them all out.
+        status, summary = self.no_messages_summary("--no-messages", "--max-message-bytes", str(each))
+        self.assertEqual(status, 0)
+        self.assertEqual(summary["fetched"], {"answers": 2})
+        self.assertEqual(summary[FC.SUMMARY_MESSAGES_NOT_FETCHED], 3)
+        self.assertEqual(summary["left_out"], {}, "nothing ran out of room")
+        self.assertEqual(summary[FC.SUMMARY_LEFT_OUT_BYTES], {})
+        self.assertEqual(summary[FC.SUMMARY_DISK_BY_BUDGET], {FC.BUDGET_SERVED: 2 * each, FC.BUDGET_MESSAGES: 0})
+        self.assertEqual((summary[FC.SUMMARY_DISK], summary["objects"]), (2 * each, 2))
+        self.assertFalse(os.path.exists(os.path.join(self.dest, "messages")))
+        self.assertFalse(any("/messages/" in key for key in self.bucket.copied), self.bucket.copied)
+
+    def test_no_messages_counts_a_message_several_records_confirm_once_and_leaves_ungraded_ones_alone(self):
+        shared, graded_only, ungraded_only = (f"messages/{n:016x}.json" for n in (1, 2, 3))
+        answer = f"answers/{fp(1)}.json"
+        self.objects(VERSION, answer, shared, graded_only, ungraded_only)
+        self.record("100", 1, {VERSION: [answer, shared]}, created=NOW - 2 * HOUR)
+        self.record("100", 2, {VERSION: [shared, graded_only]}, created=NOW - HOUR)
+        self.record("300", 1, {VERSION: [ungraded_only]}, runs=(), job=self.SLACK_NIGHTLY)
+        result = self.fetcher(no_messages=True).fetch(self.dest)
+        self.assertEqual(result.messages_not_fetched, 2)
+        self.assertEqual(result.ungraded_build, {"messages": 1}, "counted where it was before")
+        self.assertEqual((result.by_kind, result.left_out), ({"answers": 1}, {}))
+
+    def test_no_messages_changes_nothing_served(self):
+        self.weighed_keys(1, (f"messages/{'b' * 16}.json",))
+        with_messages = self.fetcher().fetch(os.path.join(self.dest, "with"))
+        without = self.fetcher(no_messages=True).fetch(self.dest)
+        served = {k: v for k, v in with_messages.by_kind.items() if k != "messages"}
+        self.assertEqual(without.by_kind, served)
+        self.assertEqual(without.disk_by_budget[FC.BUDGET_SERVED], with_messages.disk_by_budget[FC.BUDGET_SERVED])
+        import replay_cache
+        self.assertEqual(self.weights(fp(1)), replay_cache.AnswerCache(os.path.join(self.dest, "with")).weights(fp(1)))
+        self.assertEqual(self.weights(fp(1)), {fp(7): 3, fp(8): 1})
+
+    def test_no_messages_is_for_a_fetch_only(self):
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as caught:
+            FC.main(["--bucket", BUCKET, "--print-commit", "--no-messages"])
+        self.assertEqual(caught.exception.code, 2)
 
     # ── #8230: only builds that graded a run supply objects other than alternates. ──
 

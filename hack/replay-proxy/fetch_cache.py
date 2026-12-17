@@ -192,6 +192,20 @@ other cases' included; the proxy serves only the listed cases' requests
 widens what is served. A build none of whose records lists a run of a listed
 case is left out even when another case's run there produced the same answer.
 
+`--no-messages` (a pull request's replay too) downloads no stored message.
+A presubmit serves only the listed cases and has no use for a miss's
+closest-earlier-request snippets, while messages are about a third of a
+night's objects and the copy's time grows with the object count. Each one
+the fetch would have planned is counted once in `messages_not_fetched`, never
+in `left_out` (nothing ran out of room; one only an ungraded build confirmed
+stays in `ungraded_build`), and the messages budget's disk is 0.
+The proxy still logs every miss, with no saved snippet or signature beside
+it. Stored messages also answer one serving check: an answer slot whose entry
+was recorded before entries began to note `earlier_answers_silent` reads them
+to see the recorded request's earlier answers were silent, and without them
+refuses the slot (`recorded_history_unknown`) and the request goes live. Entries recorded since carry the note, so that loss ends once the
+bucket's lifecycle (CACHE_LIFECYCLE_DAYS) has replaced the older entries.
+
 `--print-commit` downloads nothing but records, and prints the commit the
 newest recording night ran (each record's `job.commit`, publish_cache.py), so
 the lane's Prow job can check it out before anything else runs and replay the
@@ -497,6 +511,8 @@ DECOMPRESSED_SUFFIX = ".tar"
 # A failure reading a downloaded bundle that says the archive itself is
 # broken (it matched its sha256, so its writer made it so), not a local fault.
 ARCHIVE_ERRORS = (gzip.BadGzipFile, EOFError, zlib.error, tarfile.TarError)
+# Summary field under --no-messages: the stored messages the kept builds confirmed and the fetch did not download.
+SUMMARY_MESSAGES_NOT_FETCHED = "messages_not_fetched"
 
 Run = Callable[..., Optional[subprocess.CompletedProcess]]
 
@@ -830,6 +846,8 @@ class Fetched:
     bundles_unusable: int = 0
     # Planned served objects (publish_cache.BUNDLED_KINDS) downloaded one by one: no bundle had them.
     fallback_objects: int = 0
+    # --no-messages: the stored messages the kept builds confirmed, each counted once, not downloaded.
+    messages_not_fetched: int = 0
 
     def count(self, table: Dict[str, int], kind: str, n: int = 1) -> None:
         table[kind] = table.get(kind, 0) + n
@@ -1104,8 +1122,10 @@ class Fetcher:
                  max_bytes: int = DEFAULT_MAX_BYTES, max_message_bytes: int = DEFAULT_MAX_MESSAGE_BYTES,
                  clock: Callable[[], float] = time.time,
                  mode: str = P.MODE_NEXT, forge: str = P.DEFAULT_FORGE, ancestry: Optional[Ancestry] = None,
-                 cases: Optional[Sequence[str]] = None):
+                 cases: Optional[Sequence[str]] = None, no_messages: bool = False):
         self.bucket = bucket
+        # --no-messages: no stored message is downloaded, whatever --max-message-bytes allows.
+        self.no_messages = no_messages
         # --cases: objects come only from builds that graded one of these; None takes every build.
         self.cases = frozenset(cases) if cases is not None else None
         # --ancestor-of: the night is chosen among builds whose commit this says is an ancestor.
@@ -1796,6 +1816,12 @@ class Fetcher:
             for name in ungraded:
                 if name not in confirmed:
                     result.count(result.ungraded_build, name.partition("/")[0])
+            if self.no_messages:
+                # What the plan would have weighed against --max-message-bytes, each name once.
+                unfetched = [name for name in confirmed if name.partition("/")[0] == P.MESSAGES]
+                for name in unfetched:
+                    del confirmed[name]
+                result.messages_not_fetched = len(unfetched)
             if self.ancestry is not None:
                 commits = ancestor_builds(commits, self.ancestry)[0]
             result.night_builds, result.night_commit_builds, *_ = newest_night(started, commits, names)
@@ -2085,6 +2111,8 @@ def main(argv: Optional[Sequence[str]] = None, clock: Callable[[], float] = time
     parser.add_argument("--repo", default=os.curdir, help="the git repository --ancestor-of is resolved in")
     parser.add_argument("--cases", default=None,
                         help="comma-separated case ids: fetch only from builds that graded one of them")
+    parser.add_argument("--no-messages", action="store_true",
+                        help="download no stored message (a miss's snippets only); counted as messages_not_fetched")
     args = parser.parse_args(argv)
     if not args.print_commit and not args.dest:
         parser.error("--dest is required unless --print-commit")
@@ -2093,6 +2121,8 @@ def main(argv: Optional[Sequence[str]] = None, clock: Callable[[], float] = time
         parser.error(f"--cases names no case, or one that is not a case id: {args.cases!r}")
     if cases is not None and args.print_commit:
         parser.error("--cases is for a fetch, not --print-commit")
+    if args.no_messages and args.print_commit:
+        parser.error("--no-messages is for a fetch, not --print-commit")
     summary: Dict[str, object] = {"event": "fetch", "version": args.version}
     if not P.valid_bucket(args.bucket) or not P.NORMALIZER_VERSION_RE.match(args.version):
         summary["error"] = "bad_arguments"
@@ -2110,7 +2140,8 @@ def main(argv: Optional[Sequence[str]] = None, clock: Callable[[], float] = time
     fetcher = Fetcher(bucket=args.bucket, version=args.version, run=default_run,
                       max_age_hours=args.max_age_hours, max_bytes=args.max_bytes,
                       max_message_bytes=args.max_message_bytes,
-                      mode=job[P.JOB_MODE], forge=job[P.JOB_FORGE], ancestry=ancestry, cases=cases, clock=clock)
+                      mode=job[P.JOB_MODE], forge=job[P.JOB_FORGE], ancestry=ancestry, cases=cases, clock=clock,
+                      no_messages=args.no_messages)
     if args.print_commit:
         return print_commit(fetcher)
     try:
@@ -2137,6 +2168,8 @@ def main(argv: Optional[Sequence[str]] = None, clock: Callable[[], float] = time
     if cases is not None:
         summary.update(cases=sorted(cases), case_builds=len(result.case_builds),
                        other_case_records=result.other_case_records)
+    if args.no_messages:
+        summary[SUMMARY_MESSAGES_NOT_FETCHED] = result.messages_not_fetched
     summary[SUMMARY_NIGHTS] = nights_summary(result)
     summary[SUMMARY_ANCHOR_MISSING_RESTORED] = result.restored
     summary[SUMMARY_BUNDLES] = {BUNDLES_FETCHED: result.bundles_fetched, BUNDLES_BYTES: result.bundle_bytes,
