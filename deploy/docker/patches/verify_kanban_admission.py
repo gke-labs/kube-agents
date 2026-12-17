@@ -1114,9 +1114,11 @@ def drive(h: Harness) -> None:
     sleeper = subprocess.Popen([sys.executable, "-c", f"import time; time.sleep({SLEEP_SECONDS})", mark])
     try:
         # Without /proc the identity check is bypassed above, so nothing to wait for.
-        exec_seen = not Path(admission.PROC_ROOT).is_dir() or _wait_for_exec(KA, sleeper.pid, mark)
-        check("D0. the worker stand-in's command line carries its task mark", exec_seen,
-              f"never showed {mark!r} within {EXEC_WAIT_SECONDS}s")
+        exec_seen = True
+        if Path(admission.PROC_ROOT).is_dir():
+            exec_seen = _wait_for_exec(KA, sleeper.pid, mark)
+            check("D0. the worker stand-in's command line carries its task mark", exec_seen,
+                  f"never showed {mark!r} within {EXEC_WAIT_SECONDS}s")
         if exec_seen:
             h.claim(conn, heavy, sleeper.pid)
             h.claim(conn, light, os.getpid())
