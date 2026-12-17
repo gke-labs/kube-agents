@@ -495,6 +495,7 @@ func TestTheLineOfAFailedAcknowledgementEditCarriesTheTaskKeysOneTime(t *testing
 // (Info, Warn, Error, Debug, Log), a logger made with With, a []any list of
 // keys and values, or an append to such a list.
 type logCall struct {
+	fn     string   // the function that holds the call, also for a call in a closure of it
 	name   string   // "<file>: <function>: <message>", or With, list, append for the message
 	onLog  bool     // a line on a variable named log: a logger handed down
 	spread bool     // a line that takes its keys as a list: keys...
@@ -610,12 +611,12 @@ func logCalls(t *testing.T) (calls []logCall, plain []string) {
 				switch x := n.(type) {
 				case *ast.CompositeLit:
 					if list, ok := x.Type.(*ast.ArrayType); ok && name(list.Elt) == "any" {
-						c := logCall{name: in + "list", pos: fset.Position(x.Pos()).String()}
+						c := logCall{fn: fn.Name.Name, name: in + "list", pos: fset.Position(x.Pos()).String()}
 						pairs(&c, x.Elts, 0)
 						calls = append(calls, c)
 					}
 				case *ast.CallExpr:
-					c := logCall{pos: fset.Position(x.Pos()).String()}
+					c := logCall{fn: fn.Name.Name, pos: fset.Position(x.Pos()).String()}
 					if name(x.Fun) == "append" {
 						c.name = in + "append"
 						pairs(&c, x.Args, 1)
@@ -700,10 +701,12 @@ func logCalls(t *testing.T) (calls []logCall, plain []string) {
 //     task: it delegates for it, starts, steers, cancels, stops, heals or
 //     wakes it, or writes a notice on its line) passes the task id, but for
 //     the closed list of lines, and each logger that such a function makes
-//     with With passes it too. The rule does not read a line on a logger
-//     handed down (a variable named log), and a line that takes its keys as
-//     a list (keys...). The names are a list of this test, not each
-//     function of the package that holds a task id;
+//     with With passes it too. A line of such a function with a message
+//     that is no string literal and no constant, which the closed list
+//     cannot name, fails the test when it passes no task id. The rule does
+//     not read a line on a logger handed down (a variable named log), and a
+//     line that takes its keys as a list (keys...). The names are a list of
+//     this test, not each function of the package that holds a task id;
 //   - the lines of other functions that the design lists with no task id
 //     are in the source under their names, and pass no task id. The test
 //     does not see a new line of those functions.
@@ -843,14 +846,20 @@ func TestTheTaskKeysOfTheGatewaysLinesAreNamedAndTheLinesWithNoCorrelationIDAreA
 	var gotLines, gotSources, gotRelationOnly, gotNoTask, gotOfNoOneTask []string
 	for _, c := range calls {
 		// A name is "<file>: <function>: <message>"; With, list and append
-		// in the place of the message are no line.
-		if parts := strings.SplitN(c.name, ": ", 3); len(parts) == 3 && !c.has(task) && !c.has(rated) {
-			switch inTaskFunc := slices.Contains(taskFuncs, parts[1]); {
-			case parts[2] == "With":
+		// in the place of the message are no line, and a line whose message
+		// the reader cannot name has no name.
+		if !c.has(task) && !c.has(rated) {
+			inTaskFunc := slices.Contains(taskFuncs, c.fn)
+			switch parts := strings.SplitN(c.name, ": ", 3); {
+			case len(parts) == 3 && parts[2] == "With":
 				if inTaskFunc {
 					t.Errorf("%s: a logger of a function that works on one task has no task id", c.pos)
 				}
-			case parts[2] == "list" || parts[2] == "append":
+			case len(parts) == 3 && (parts[2] == "list" || parts[2] == "append"):
+			case c.name == "":
+				if inTaskFunc && !c.onLog && !c.spread {
+					t.Errorf("%s: a line of a function that works on one task passes no task id, and its message is no string literal and no constant; the closed list cannot name it", c.pos)
+				}
 			default:
 				if inTaskFunc && !c.onLog && !c.spread {
 					gotNoTask = append(gotNoTask, c.name)

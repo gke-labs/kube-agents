@@ -511,9 +511,10 @@ func (g *Gateway) cardStopTimedOut(conversation, taskID string, authority Author
 	if rec == nil || rec.CardStop == nil || rec.CardStop.TaskID != taskID {
 		return
 	}
+	run := rec.CardStop
 	g.abandonCardStop(ctx, rec, authority, cardStopOutcomeTimedOut)
 	if err := withRetry(kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
-		g.log.Error("session record write failed", "conversation", rec.Key, lib.LogKeyTask, taskID, correlationAttr(rec.correlationFor(taskID)), "err", err)
+		g.log.Error("session record write failed", "conversation", rec.Key, lib.LogKeyTask, taskID, correlationAttr(run.CorrelationID), "err", err)
 	}
 }
 
