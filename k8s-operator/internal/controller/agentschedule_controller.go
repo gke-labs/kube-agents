@@ -71,11 +71,11 @@ func AgentSchedulesEnabled() bool {
 
 // The Accepted condition's reasons.
 const (
-	agentScheduleReasonValid             = "ScheduleValid"
-	agentScheduleReasonInvalidSchedule   = "InvalidSchedule"
+	agentScheduleReasonValid           = "ScheduleValid"
+	agentScheduleReasonInvalidSchedule = "InvalidSchedule"
 	// agentScheduleReasonUnknownTimeZone: spec.timeZone names a zone the
 	// operator's time zone database doesn't hold.
-	agentScheduleReasonUnknownTimeZone = "UnknownTimeZone"
+	agentScheduleReasonUnknownTimeZone   = "UnknownTimeZone"
 	agentScheduleReasonProfileNotFound   = "ProfileNotFound"
 	agentScheduleReasonProfileDisallowed = "ProfileTierDisallowed"
 	agentScheduleReasonNoPlatformAgent   = "NoPlatformAgent"
