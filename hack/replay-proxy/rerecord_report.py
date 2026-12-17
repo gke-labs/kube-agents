@@ -7,9 +7,22 @@ its leases: run it over a week with the job on and a week with it off.
 Each UTC day's row also gives the served share over every replaying presubmit
 run started that day, whether or not anything re-recorded: that is the on/off
 comparison, since a week with the job off has no claims. The per-re-record
-sides below are the local before/after. Both are read the same way (the same
-line reader and filters, summarize, and one cache, examined cap and byte
-budget, below).
+sides below are the local before/after. Both are read the same way: the same
+line reader and filters, summarize, and one cache, so a build is read once.
+
+Every day row and every side is a window with a budget of its own, so the
+newest days cannot use up the oldest days' reads: newest build first, it looks
+at up to MAX_BUILDS_EXAMINED_PER_WINDOW builds (a probe of each build's first
+segment), reads on through up to MAX_REPLAYING_BUILDS_PER_WINDOW of them, and
+spends at most min(MAX_BYTES_PER_WINDOW, MAX_BYTES_PER_REPORT / windows) bytes.
+A build whose probe shows no replay-mode line of its own (a shadow-mode lane)
+counts as examined but takes no replaying slot. A build another window already
+read costs nothing. So the report reads at most MAX_BYTES_PER_REPORT bytes,
+examines at most windows x MAX_BUILDS_EXAMINED_PER_WINDOW builds and reads at
+most windows x MAX_REPLAYING_BUILDS_PER_WINDOW in full, where windows is the
+day rows (`--days` + 1) plus two per published re-record. A build a window's
+budget leaves out is unread and counted there, and still read by a window with
+room.
 
 A re-record is a claim, gs://<cache>/rerecord-claims/<build>.json, created in
 the last `--days` days: the gate writes one only on a tick that triggers,
@@ -36,8 +49,7 @@ For each, by the claim's build id:
   recordings. Lines of cases REPLAY_SERVE_CASES does not list are left out, as
   summarize leaves them out. Each side reports its runs, presubmit builds with
   a request summarize counts, so a reader sees how thin the sample is, and
-  builds left unread (MAX_BUILDS_EXAMINED, MAX_BYTES_PER_BUILD,
-  MAX_BYTES_PER_REPORT).
+  builds left unread (its window's budget, above, or MAX_BYTES_PER_BUILD).
 
 Exits 0 with the report, 1 on a read that failed or a key or record outside the
 layout, naming its class and phase, never a tool's own text.
@@ -79,17 +91,18 @@ CLAIM_AGENT = "agent"
 # The served-share windows around a re-record's first publish record.
 BEFORE_HOURS = 24.0
 AFTER_HOURS = 24.0
-# The per-day shares and the re-records' sides share these caps and one cache,
-# newest day first (Report.shares()). Each presubmit build is read for its earliest FIRST_BYTES_PER_BUILD, or its
-# whole first segment when that is larger (G.within: the collector closes one
-# at up to spool.SEGMENT_MAX_BYTES, and a segment is copied whole), and on only
-# when that holds a replay-mode line of the build: the shadow-mode lanes take no
-# more. At most MAX_BUILDS_EXAMINED builds are looked at; a build past that,
-# over MAX_BYTES_PER_BUILD, or once the report has read MAX_BYTES_PER_REPORT,
-# is left unread and counted.
+# Each window's budget (module docstring). Each presubmit build is probed for
+# its earliest FIRST_BYTES_PER_BUILD, or its whole first segment when that is
+# larger (G.within: the collector closes one at up to spool.SEGMENT_MAX_BYTES,
+# and a segment is copied whole), and read on only when that holds a
+# replay-mode line of the build. A build over MAX_BYTES_PER_BUILD is never
+# read. The examined cap is above a day's presubmit build folders, every lane's
+# (a few hundred); the replaying cap above a day's replaying smoke runs.
 FIRST_BYTES_PER_BUILD = G.FIRST_BYTES_PER_BUILD
-MAX_BUILDS_EXAMINED = G.MAX_BUILDS_EXAMINED
+MAX_BUILDS_EXAMINED_PER_WINDOW = 300
+MAX_REPLAYING_BUILDS_PER_WINDOW = 100
 MAX_BYTES_PER_BUILD = 64 * 1024 * 1024
+MAX_BYTES_PER_WINDOW = 1024 * 1024 * 1024
 MAX_BYTES_PER_REPORT = 4 * 1024 * 1024 * 1024
 # Lists a build's every segment; the size checks above decide what is read.
 LIST_EVERY_SEGMENT = sys.maxsize
@@ -206,10 +219,20 @@ class Rerecord:
 
 @dataclass
 class BuildLines:
-    """A presubmit build's replay-mode lines, or that it was left unread."""
+    """A presubmit build's replay-mode lines, or that it was left unread; `final` when another window would not differ."""
 
     lines: List[AR.Line] = field(default_factory=list)
     unread: bool = False
+    final: bool = True
+
+
+@dataclass
+class Budget:
+    """One window's reads: builds examined, builds read in full, and bytes it may still spend."""
+
+    bytes_left: int
+    examined: int = 0
+    replaying: int = 0
 
 
 def replay_lines(text: str, build: str) -> List[AR.Line]:
@@ -278,8 +301,6 @@ class Report:
         recordings_hours = days * SECONDS_PER_DAY / SECONDS_PER_HOUR + 2 * BEFORE_HOURS
         self.gate = G.Gate(cache_bucket=cache_bucket, shadow_bucket=shadow_bucket, cases=cases, build="", run=run,
                            clock=clock, max_age_hours=recordings_hours)
-        self.bytes_read = 0
-        self.examined = 0
 
     def _phase(self, phase: str, call: Callable[[], object]):
         """`call()`, its failures as ReportError(class, phase)."""
@@ -382,38 +403,44 @@ class Report:
 
     # ─── The presubmits ──────────────────────────────────────────────────────
 
-    def build_lines(self, day: str, build: str) -> BuildLines:
-        """A presubmit build's replay-mode lines, read as FIRST_BYTES_PER_BUILD says."""
-        if self.examined >= MAX_BUILDS_EXAMINED:
-            return BuildLines(unread=True)
-        self.examined += 1
+    def build_lines(self, day: str, build: str, budget: Budget) -> BuildLines:
+        """A presubmit build's replay-mode lines, read within `budget` (module docstring)."""
+        if budget.examined >= MAX_BUILDS_EXAMINED_PER_WINDOW:
+            return BuildLines(unread=True, final=False)
+        budget.examined += 1
         listed = self.gate.segments(day, build, G.Evidence(), budget=LIST_EVERY_SEGMENT)
         first = G.within(listed, FIRST_BYTES_PER_BUILD)
         if not first:
             return BuildLines()
         size = sum(s for _, s in first)
-        if size > MAX_BYTES_PER_BUILD or self.bytes_read + size > MAX_BYTES_PER_REPORT:
+        if size > MAX_BYTES_PER_BUILD:
             return BuildLines(unread=True)
-        self.bytes_read += size
+        if size > budget.bytes_left:
+            return BuildLines(unread=True, final=False)
+        budget.bytes_left -= size
         text = self.gate.read_segments([url for url, _ in first])
         if not replay_lines(text, build):
             return BuildLines()
+        if budget.replaying >= MAX_REPLAYING_BUILDS_PER_WINDOW:
+            return BuildLines(unread=True, final=False)
         rest = listed[len(first):]
         more = sum(s for _, s in rest)
-        if size + more > MAX_BYTES_PER_BUILD or self.bytes_read + more > MAX_BYTES_PER_REPORT:
+        if size + more > MAX_BYTES_PER_BUILD:
             return BuildLines(unread=True)
+        if more > budget.bytes_left:
+            return BuildLines(unread=True, final=False)
+        budget.replaying += 1
         if rest:
-            self.bytes_read += more
+            budget.bytes_left -= more
             text += self.gate.read_segments([url for url, _ in rest])
         return BuildLines(lines=replay_lines(text, build))
 
     def shares(self, rerecords: Sequence[Rerecord], since: float, now: float) -> Dict[str, Side]:
         """Each UTC day's served share, by day, and each published re-record's before and after sides.
 
-        A re-record's sides are cut at every other recording's first record. The
-        days and the sides read through one cache, so a build is read once, under
-        one examined cap and one byte budget: newest day first, then the sides, so
-        past either the oldest builds go unread, counted wherever they fall.
+        A re-record's sides are cut at every other recording's first record. Each
+        day and side reads within a Budget of its own, through one cache of the
+        builds read in full or found not replaying (module docstring).
         """
         days: Dict[str, Side] = {}
         start = since - since % SECONDS_PER_DAY
@@ -433,20 +460,26 @@ class Report:
         earliest = min([side.start for _, side, _ in sides] + [side.start for side in days.values()])
         builds = self._phase(PHASE_PRESUBMITS, lambda: self.gate.presubmit_builds(earliest, G.Evidence()))
         cache: Dict[str, BuildLines] = {}
+        window_bytes = min(MAX_BYTES_PER_WINDOW, MAX_BYTES_PER_REPORT // (len(days) + 2 * len(sides)))
 
         def lines_in(side: Side) -> List[BuildLines]:
             out = []
+            budget = Budget(bytes_left=window_bytes)
             for stamp, build in builds:
                 started = G.snowflake_seconds(build)
                 if started is None or not side.start <= started < side.end:
                     continue
-                if build not in cache:
-                    cache[build] = self._phase(PHASE_PRESUBMITS, lambda: self.build_lines(stamp, build))
-                out.append(cache[build])
+                if build in cache:
+                    out.append(cache[build])
+                    continue
+                read = self._phase(PHASE_PRESUBMITS, lambda: self.build_lines(stamp, build, budget))
+                if read.final:
+                    cache[build] = read
+                out.append(read)
             return out
 
-        for stamp in sorted(days, reverse=True):
-            served_share(days[stamp], lines_in(days[stamp]))
+        for side in days.values():
+            served_share(side, lines_in(side))
         for r, before, after in sides:
             r.before = served_share(before, lines_in(before))
             r.after = served_share(after, lines_in(after))

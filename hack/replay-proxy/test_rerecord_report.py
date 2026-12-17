@@ -54,6 +54,11 @@ class ReportTest(unittest.TestCase):
         return R.Report(cache_bucket=CACHE, shadow_bucket=SHADOW, run=self.storage, days=days, logs_root=LOGS_ROOT,
                         cases=CASES, clock=lambda: self.now).collect()
 
+    def patch(self, name, value):
+        """Set a module constant for this test only."""
+        self.addCleanup(setattr, R, name, getattr(R, name))
+        setattr(R, name, value)
+
     def cases_file(self):
         path = os.path.join(self.storage.root, "cases.txt")
         with open(path, "w") as handle:
@@ -326,13 +331,34 @@ class ReportTest(unittest.TestCase):
         self.presubmit(claimed + HOUR, served=50, build=build, seq=2)
         first = os.path.join(self.storage.root, SHADOW, f"replay-shadow/presubmit/{day(claimed + HOUR)}/{build}/logs/"
                                                        "pod-1000-000001.jsonl")
-        old = R.MAX_BYTES_PER_REPORT, R.FIRST_BYTES_PER_BUILD
-        R.MAX_BYTES_PER_REPORT = R.FIRST_BYTES_PER_BUILD = os.path.getsize(first)
-        self.addCleanup(setattr, R, "MAX_BYTES_PER_REPORT", old[0])
-        self.addCleanup(setattr, R, "FIRST_BYTES_PER_BUILD", old[1])
+        self.patch("MAX_BYTES_PER_WINDOW", os.path.getsize(first))
+        self.patch("FIRST_BYTES_PER_BUILD", os.path.getsize(first))
         (row,) = self.collect()["rerecords"]
         self.assertEqual((row["after"]["runs"], row["after"]["unread_builds"]), (0, 1))
         self.assertFalse([text for text in self.segment_reads() if "pod-1000-000002" in text])
+
+    def test_a_build_whose_first_segment_passes_the_window_budget_is_unread_and_never_copied(self):
+        newer = self.presubmit(NOON - HOUR, served=1, seq=1)
+        older = self.presubmit(NOON - 2 * HOUR, served=1, seq=2)
+        size = max(os.path.getsize(os.path.join(self.storage.root, SHADOW, key)) for key in self.storage.keys(SHADOW))
+        self.patch("MAX_BYTES_PER_WINDOW", size)
+        share = self.per_day(days=1)[day(NOON)]
+        self.assertEqual((share["runs"], share["unread_builds"]), (1, 1))
+        self.assertTrue([text for text in self.segment_reads() if f"/{newer}/" in text])
+        self.assertFalse([text for text in self.segment_reads() if f"/{older}/" in text])
+
+    def test_the_windows_byte_budgets_add_up_to_no_more_than_the_reports(self):
+        for offset in range(4):
+            self.presubmit(NOON - offset * DAY - HOUR, served=1, seq=2 * offset + 1)
+            self.presubmit(NOON - offset * DAY - 2 * HOUR, served=1, seq=2 * offset + 2)
+        size = max(os.path.getsize(os.path.join(self.storage.root, SHADOW, key)) for key in self.storage.keys(SHADOW))
+        # Four day rows (--days 3) share a report budget of four segments: one build a day.
+        self.patch("MAX_BYTES_PER_REPORT", 4 * size)
+        shares = self.per_day(days=3)
+        self.assertEqual([(s["runs"], s["unread_builds"]) for s in shares.values()], [(1, 1)] * 4)
+        copied = sum(os.path.getsize(os.path.join(self.storage.root, SHADOW, url.split(f"gs://{SHADOW}/", 1)[1]))
+                     for text in self.segment_reads() for url in text.split() if url.startswith(f"gs://{SHADOW}/"))
+        self.assertLessEqual(copied, 4 * size)
 
     def test_a_build_whose_later_segments_pass_the_byte_cap_is_unread(self):
         claimed = NOON - 6 * HOUR
@@ -354,11 +380,9 @@ class ReportTest(unittest.TestCase):
         self.presubmit(claimed + HOUR, served=1, seq=1)
         self.presubmit(claimed + 2 * HOUR, served=1, seq=2)
         self.presubmit(claimed + 3 * HOUR, served=1, seq=3)
-        old = R.MAX_BUILDS_EXAMINED
-        R.MAX_BUILDS_EXAMINED = 2
-        self.addCleanup(setattr, R, "MAX_BUILDS_EXAMINED", old)
-        (row,) = self.collect()["rerecords"]
-        self.assertEqual((row["after"]["runs"], row["after"]["unread_builds"]), (2, 1))
+        self.patch("MAX_BUILDS_EXAMINED_PER_WINDOW", 2)
+        share = self.per_day()[day(NOON)]
+        self.assertEqual((share["runs"], share["unread_builds"]), (2, 1))
 
     def test_a_build_whose_lines_summarize_leaves_out_is_no_run(self):
         claimed = NOON - 6 * HOUR
@@ -411,18 +435,51 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(report["rerecords"][0]["after"]["runs"], 1)
         self.assertEqual(len([text for text in self.segment_reads() if f"/{build}/" in text]), 1)
 
-    def test_the_days_and_the_sides_share_the_examined_cap(self):
+    def test_each_day_has_its_own_examined_cap(self):
         claimed = NOON - 6 * HOUR
         self.rerecord(claimed, published_after=0)
         self.presubmit(NOON - DAY, served=1, seq=1)
-        self.presubmit(claimed + HOUR, served=1, seq=2)
-        old = R.MAX_BUILDS_EXAMINED
-        R.MAX_BUILDS_EXAMINED = 1
-        self.addCleanup(setattr, R, "MAX_BUILDS_EXAMINED", old)
+        self.presubmit(NOON - DAY - HOUR, served=1, seq=2)
+        self.presubmit(claimed + HOUR, served=1, seq=3)
+        self.patch("MAX_BUILDS_EXAMINED_PER_WINDOW", 1)
         report = self.collect()
         per_day = {d["day"]: d["presubmits"] for d in report["per_day"]}
-        self.assertEqual((per_day[day(NOON)]["runs"], per_day[day(NOON - DAY)]["unread_builds"]), (1, 1))
+        self.assertEqual((per_day[day(NOON)]["runs"], per_day[day(NOON)]["unread_builds"]), (1, 0))
+        self.assertEqual((per_day[day(NOON - DAY)]["runs"], per_day[day(NOON - DAY)]["unread_builds"]), (1, 1))
         self.assertEqual(report["rerecords"][0]["after"]["runs"], 1)
+        # The before side has room for the build the day's cap left unread.
+        self.assertEqual((report["rerecords"][0]["before"]["runs"], report["rerecords"][0]["before"]["unread_builds"]),
+                         (2, 0))
+
+    def test_a_week_heavier_than_one_cap_gives_every_day_a_share(self):
+        # More replaying builds than the gate's 400-build cap, spread over the eight day rows.
+        per_day = 60
+        for offset in range(8):
+            base = NOON - offset * DAY - 11 * HOUR
+            for i in range(per_day):
+                self.presubmit(base + i * 600, served=1, seq=offset * per_day + i)
+        shares = self.per_day(days=7)
+        self.assertEqual(len(shares), 8)
+        for stamp, share in shares.items():
+            self.assertEqual((stamp, share["runs"], share["unread_builds"]), (stamp, per_day, 0))
+
+    def test_shadow_mode_builds_take_no_replaying_slot(self):
+        for i in range(3):
+            self.presubmit(NOON - HOUR - i * 60, served=0, missed=2, mode="shadow", seq=i + 1)
+        self.presubmit(NOON - 3 * HOUR, served=1, seq=10)
+        self.presubmit(NOON - 4 * HOUR, served=1, seq=11)
+        self.presubmit(NOON - 5 * HOUR, served=1, seq=12)
+        self.patch("MAX_REPLAYING_BUILDS_PER_WINDOW", 2)
+        share = self.per_day(days=1)[day(NOON)]
+        self.assertEqual((share["runs"], share["unread_builds"]), (2, 1))
+
+    def test_shadow_mode_builds_still_count_as_examined(self):
+        for i in range(3):
+            self.presubmit(NOON - HOUR - i * 60, served=0, missed=2, mode="shadow", seq=i + 1)
+        self.presubmit(NOON - 3 * HOUR, served=1, seq=10)
+        self.patch("MAX_BUILDS_EXAMINED_PER_WINDOW", 3)
+        share = self.per_day(days=1)[day(NOON)]
+        self.assertEqual((share["runs"], share["unread_builds"]), (0, 1))
 
     # ─── Errors and output ───────────────────────────────────────────────────
 
