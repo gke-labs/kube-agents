@@ -155,7 +155,8 @@ func TestAgentsGolden(t *testing.T) {
 			// One external MCP server on, beside platformagent-exec-1.yaml's
 			// exec tier: the server's list, variable and Secret are on the
 			// stateful broker and on no other object. The conformance suite
-			// reads this render.
+			// reads this render, and so does the relay's test of the credential
+			// path (test_mcp_external_transport.py): the list and the mount.
 			name:         "PlatformAgentExternalMCPServer",
 			inputPath:    filepath.Join("testdata", "platform", "platformagent-external-mcp.yaml"),
 			expectedPath: filepath.Join("testdata", "platform", "expected", "platformagent-external-mcp.yaml"),
