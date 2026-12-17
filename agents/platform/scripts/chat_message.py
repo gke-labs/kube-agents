@@ -730,8 +730,15 @@ def triage_message(triage: Mapping[str, Any], fold_text: str) -> dict | None:
     )
 
 
+def _triage_button_text(label: Any) -> str:
+    """An incident choice's label as its button shows it: ``_triage_label`` without its Unicode
+    format characters, on one line, clipped (the text that ``_choice`` gives the button)."""
+    return _presenter._clip(_line(_button_text(_triage_label(label))), _presenter.BUTTON_TEXT_MAX)
+
+
 def triage_text(triage: Mapping[str, Any], report: str) -> str:
-    """The alert edit's fallback: the headline, each option with the reply that asks for it, then the report."""
-    offers = [TRIAGE_OFFER.format(label=_triage_label(label), reply=reply) for label, reply, _rec in triage["choices"]]
+    """The alert edit's fallback: the headline, each option by its button's text with the reply
+    that asks for it, then the report."""
+    offers = [TRIAGE_OFFER.format(label=_triage_button_text(label), reply=reply) for label, reply, _rec in triage["choices"]]
     head = "\n".join([_headline(triage["headline"]), *([triage["detail"]] if triage.get("detail") else []), *offers])
     return f"{head}\n\n{report}"
