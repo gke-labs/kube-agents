@@ -7,11 +7,11 @@
 
 ## 1. Purpose and scope
 
-When the agent gets no GitHub token for a repository, a person cannot see the cause. The cause is in one log line of the credential broker. The answer that reaches the agent has the same text for each cause. In the table of conditions of the `PlatformAgent` (`condition_docs.go`), no condition names the two setup faults that an install made with Helm alone meets first: the token minter is off, and a repository in another organization has no minter policy.
+When the agent gets no GitHub token for a repository, a person cannot see the cause. The cause is in one log line of the credential broker. The answer that reaches the agent has the same text for each cause. Before the build that [§8](#8-what-is-built) names, no condition in the table of conditions of the `PlatformAgent` (`condition_docs.go`) named the two setup faults that an install made with Helm alone meets first: the token minter is off, and a repository in another organization has no minter policy.
 
 The issue asks for three things. An operator sees, with no read of a pod log, that a repository that the agent writes to gets no write token, and why, for these two causes. A person who gets a failed pull request can tell a fault of the token path from a fault of the repository, from the answer alone, and nothing of the helper's output crosses into the sandbox. A docs page lists each text of a failed pull request path.
 
-This design proposes three parts: a condition on the `PlatformAgent` for these two causes, a reason from a closed list in the broker's answer, and one part of a site page that lists each text of a failed pull request path. It builds nothing. The code, its tests and the site page follow after the review of this text. Each row of §3 is a proposal, and each one names the area of [`ownership.md`](../ownership.md) that owns the code.
+This design proposes three parts: a condition on the `PlatformAgent` for these two causes, a reason from a closed list in the broker's answer, and one part of a site page that lists each text of a failed pull request path. The text itself builds nothing. Rows 1 to 3 are built since ([§8](#8-what-is-built)). The other code, its tests and the site page follow after the review of this text. Each row of §3 is a proposal, and each one names the area of [`ownership.md`](../ownership.md) that owns the code.
 
 Beside one link from the credential isolation design, and the name of one function in the paragraph above that link, it edits no other text.
 
@@ -128,11 +128,13 @@ The condition holds no URL, no token and no text of the helper. The operator com
 
 ## 8. What is built
 
-Rows 1 to 3 are built in the operator (`k8s-operator/internal/controller/platformagent_write_token_condition.go`). The rows are still proposals: the owner of the area decides them. Where a row or a question of §6 left a choice open, the build takes a default, and each default is here.
+Rows 1 to 3 are built in the operator (`k8s-operator/internal/controller/platformagent_write_token_condition.go`), with the operator tests, the row of `condition_docs.go` and the generated table that §7 names. The rows are still proposals: the owner of the area decides them. Where a row or a question of §6 left a choice open, the build takes a default, and each default is here.
 
-- Row 1: the condition type `WriteTokenUnavailable`, on both status writers. A pass that cannot tell leaves the condition as it stands: a failed read of a ConfigMap, a repository list that does not parse, and a git integration that does not resolve or that validation refuses.
+- Row 1: the condition type `WriteTokenUnavailable`, on both status writers. A pass that cannot tell leaves the condition as it stands. These are a failed read of a ConfigMap, and the three states in which the policy sync stops: one of the three repository lists does not parse, the git integration does not resolve, or validation refuses what the organization is read from. A validation error that does not stop the sync does not stop the condition.
 - Row 2: `MinterNotInstalled` reads the ConfigMap `github-token-minter-config` and no pod. A minter that runs with a ConfigMap of another name reads as not installed; the chart and the kustomize copy of the minter both use this name. An install whose GitHub host is a GitHub Enterprise Server gets no condition.
 - Row 3, and question 1: `RepositoryWithoutPolicy` names an entry by list and index (`managed_repos[2]`), with its cause, and not as `owner/repo`. This is narrower than the row. The name of the repository waits for the answer to question 1.
+- Both messages count the entries of the list, not the repositories: one repository in two spellings is two entries.
 - Row 3 has two causes, because the policy sync gives no policy for both: a repository in another organization than the primary one, and a repository with the name `default`, whose policy key would be the base template `default.yaml`.
-- Question 3: no new watch. The condition follows a change of the minter ConfigMap at the next pass of the operator, and its message says so.
-- Question 7: the border is as row 3 has it. An entry that the sync cannot read stays with `MinterPruningHeld`, and a repository that a size limit keeps out stays with `MinterPolicyOverLimit`.
+- A project repository is not counted, by the rule of the policy sync: a managed entry whose name is in `project_repos`, read with the primary organization, gets the read policy of a project repository.
+- Question 3: no new watch. The condition follows a change of the minter ConfigMap at the next pass of the operator, and the `MinterNotInstalled` message says so.
+- Question 7: the border is as row 3 has it. An entry that the sync cannot read is not counted, and `MinterPruningHeld` is the report for such an entry. A repository that a size limit keeps out stays with `MinterPolicyOverLimit`.

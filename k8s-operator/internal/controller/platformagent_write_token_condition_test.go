@@ -173,7 +173,7 @@ func TestWriteTokenEntriesNameEachRepositoryTheAgentWritesTo(t *testing.T) {
 	projects := writeTokenList(t, writeTokenRepo(writeTokenOrg, "project"))
 	otherOrganization := fmt.Sprintf(writeTokenCauseOtherOrganization, writeTokenOrg)
 
-	got, err := writeTokenEntries(string(gitlab), projects, writeTokenOrg)
+	got, err := writeTokenEntries(string(gitlab), "", projects, writeTokenOrg)
 	if err != nil {
 		t.Fatalf("writeTokenEntries: %v", err)
 	}
@@ -189,7 +189,7 @@ func TestWriteTokenEntriesNameEachRepositoryTheAgentWritesTo(t *testing.T) {
 
 	// With no primary organisation the sync accepts each one, so only the
 	// base template name is a cause.
-	got, err = writeTokenEntries(string(gitlab), projects, "")
+	got, err = writeTokenEntries(string(gitlab), "", projects, "")
 	if err != nil {
 		t.Fatalf("writeTokenEntries with no primary organisation: %v", err)
 	}
@@ -213,12 +213,70 @@ func TestWriteTokenEntriesNameEachRepositoryTheAgentWritesTo(t *testing.T) {
 		t.Errorf("the policy sync reads %v from the same list, want %v", bare, want)
 	}
 
-	for name, lists := range map[string][2]string{
-		"managed_repos": {"not a repository list", ""},
-		"project_repos": {string(gitlab), "not a repository list"},
+	// The sync stops on each of the three lists that does not parse.
+	for name, lists := range map[string][3]string{
+		"managed_repos": {"not a repository list", "", ""},
+		"context_repos": {string(gitlab), "not a repository list", ""},
+		"project_repos": {string(gitlab), "", "not a repository list"},
 	} {
-		if _, err := writeTokenEntries(lists[0], lists[1], writeTokenOrg); err == nil {
+		if _, err := writeTokenEntries(lists[0], lists[1], lists[2], writeTokenOrg); err == nil {
 			t.Errorf("a %s text that does not parse gave no error", name)
+		}
+	}
+}
+
+// The project rule is the rule of the policy sync: project_repos is read with
+// the primary organisation. A project repository of another organisation
+// takes no managed entry out, and a managed entry of another organisation is
+// named also when a project repository of the primary one has its name. Each
+// case is held against the policy keys that the sync plans for the same lists.
+func TestWriteTokenEntriesFollowTheProjectRuleOfThePolicySync(t *testing.T) {
+	agent := writeTokenAgent()
+	otherOrganization := fmt.Sprintf(writeTokenCauseOtherOrganization, writeTokenOrg)
+	for _, tc := range []struct {
+		name       string
+		managed    string
+		project    string
+		want       []writeTokenEntry
+		writeScope bool
+	}{
+		{
+			name:       "a project repository of another organisation with the same name",
+			managed:    writeTokenRepo(writeTokenOrg, "shared"),
+			project:    writeTokenRepo(writeTokenOtherOrg, "shared"),
+			want:       []writeTokenEntry{{name: "managed_repos[0]"}},
+			writeScope: true,
+		},
+		{
+			name:    "a managed entry of another organisation with the name of a project repository",
+			managed: writeTokenRepo(writeTokenOtherOrg, "shared"),
+			project: writeTokenRepo(writeTokenOrg, "shared"),
+			want:    []writeTokenEntry{{name: "managed_repos[0]", cause: otherOrganization}},
+		},
+		{
+			name:    "a project repository of the primary organisation, in another letter case",
+			managed: writeTokenRepo(writeTokenOrg, "Shared"),
+			project: writeTokenRepo(writeTokenOrg, "shared"),
+		},
+	} {
+		managed, project := writeTokenList(t, tc.managed), writeTokenList(t, tc.project)
+		got, err := writeTokenEntries(managed, "", project, writeTokenOrg)
+		if err != nil {
+			t.Fatalf("%s: writeTokenEntries: %v", tc.name, err)
+		}
+		if !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("%s: writeTokenEntries =\n %+v\nwant\n %+v", tc.name, got, tc.want)
+		}
+		plan, ok := planMinterPolicySync(logr.Discard(), agent, writeTokenMinter(), managed, "", project)
+		if !ok || plan.object == nil {
+			t.Fatalf("%s: the policy sync planned nothing", tc.name)
+		}
+		policy, has := plan.object.Data["shared"+minterPolicyKeySuffix]
+		if !has {
+			policy, has = plan.object.Data["Shared"+minterPolicyKeySuffix]
+		}
+		if wantWrite := renderRepoPolicy(minterLimitTinyTemplate, []string{"shared"}); tc.writeScope != (has && policy == wantWrite) {
+			t.Errorf("%s: the sync gives the write policy = %v, want %v (keys: %d)", tc.name, has && policy == wantWrite, tc.writeScope, len(plan.object.Data))
 		}
 	}
 }
@@ -236,7 +294,7 @@ func TestTheStatusPassReportsATokenMinterThatIsNotInstalled(t *testing.T) {
 	if cond == nil || cond.Status != metav1.ConditionTrue || cond.Reason != writeTokenReasonMinterNotInstalled {
 		t.Fatalf("no minter ConfigMap: %s = %+v, want %s", writeTokenUnavailableConditionType, cond, writeTokenReasonMinterNotInstalled)
 	}
-	for _, want := range []string{"ConfigMap " + minterConfigMapName + " is absent or has no " + minterBaseTemplateKey, "2 GitHub repositories", writeTokenMinterPage, writeTokenNextPass} {
+	for _, want := range []string{"ConfigMap " + minterConfigMapName + " is absent or has no " + minterBaseTemplateKey, "2 GitHub entries of managed_repos in ConfigMap " + f.state.Name, writeTokenMinterPage, writeTokenNextPass} {
 		if !strings.Contains(cond.Message, want) {
 			t.Errorf("the message does not have %q:\n%s", want, cond.Message)
 		}
@@ -316,7 +374,7 @@ func TestTheStatusPassReportsRepositoriesWithNoMinterPolicy(t *testing.T) {
 	}
 	otherOrganization := fmt.Sprintf(writeTokenCauseOtherOrganization, writeTokenOrg)
 	named := "managed_repos[1] (" + otherOrganization + "), managed_repos[2] (" + writeTokenCauseBaseTemplateName + "), managed_repos[3] (" + otherOrganization + ") and 2 more"
-	for _, want := range []string{"5 GitHub repositories in ConfigMap " + f.state.Name, "get no token minter policy", named, writeTokenMinterPage} {
+	for _, want := range []string{"5 GitHub entries of managed_repos in ConfigMap " + f.state.Name, "get no token minter policy", named, writeTokenMinterPage} {
 		if !strings.Contains(cond.Message, want) {
 			t.Errorf("the message does not have %q:\n%s", want, cond.Message)
 		}
@@ -336,7 +394,7 @@ func TestTheStatusPassReportsRepositoriesWithNoMinterPolicy(t *testing.T) {
 	// One entry: the message counts one and names it.
 	f.setList(gitopsStateManagedReposKey, writeTokenList(t, writeTokenRepo(writeTokenOrg, "one"), writeTokenRepo(writeTokenOtherOrg, "two")))
 	cond = writeTokenCondition(f.readyPass(f.r))
-	if cond == nil || !strings.Contains(cond.Message, "1 GitHub repository in ConfigMap") || !strings.Contains(cond.Message, "gets no token minter policy") || !strings.HasSuffix(strings.Split(cond.Message, "; see ")[0], "managed_repos[1] ("+otherOrganization+")") {
+	if cond == nil || !strings.Contains(cond.Message, "1 GitHub entry of managed_repos in ConfigMap") || !strings.Contains(cond.Message, "gets no token minter policy") || !strings.HasSuffix(strings.Split(cond.Message, "; see ")[0], "managed_repos[1] ("+otherOrganization+")") {
 		t.Fatalf("one repository in another organisation: %+v", cond)
 	}
 
@@ -357,9 +415,11 @@ func TestTheStatusPassReportsRepositoriesWithNoMinterPolicy(t *testing.T) {
 	}
 }
 
-// A pass that cannot tell leaves the condition as it stands: a repository
-// list that does not parse, a failed read of a ConfigMap, and a git
-// integration that validation refuses.
+// A pass that cannot tell leaves the condition as it stands: a failed read of
+// a ConfigMap, and the states in which the policy sync stops (one of the
+// three repository lists does not parse; validation refuses what the
+// organisation is read from). A validation error that does not stop the sync
+// does not stop the condition.
 func TestWriteTokenUnavailableStaysWhereAPassCannotTell(t *testing.T) {
 	list := writeTokenList(t, writeTokenRepo(writeTokenOrg, "one"))
 	f := newWriteTokenFixture(t, writeTokenAgent(), list)
@@ -376,9 +436,27 @@ func TestWriteTokenUnavailableStaysWhereAPassCannotTell(t *testing.T) {
 		}
 	}
 
-	f.setList(gitopsStateManagedReposKey, "not a repository list")
-	same("a managed_repos text that does not parse", f.readyPass(f.r))
-	f.setList(gitopsStateManagedReposKey, list)
+	// Each of the three lists: the policy sync stops on a text that does not
+	// parse, so the minter ConfigMap of the next step gets no policy, and the
+	// condition must not go as if each repository had one.
+	if err := f.cl.Create(ctx, writeTokenMinter()); err != nil {
+		t.Fatalf("create the minter ConfigMap: %v", err)
+	}
+	for key, good := range map[string]string{gitopsStateManagedReposKey: list, gitopsStateContextReposKey: "", gitopsStateProjectReposKey: ""} {
+		f.setList(key, "not a repository list")
+		if state := f.r.writeTokenUnavailableStatus(ctx, f.stored()); state.known {
+			t.Errorf("a %s text that does not parse counts as known: %+v", key, state)
+		}
+		same("a "+key+" text that does not parse", f.readyPass(f.r))
+		f.setList(key, good)
+	}
+	minterCM := &corev1.ConfigMap{}
+	if err := f.cl.Get(ctx, client.ObjectKey{Name: minterConfigMapName, Namespace: f.agent.Namespace}, minterCM); err != nil {
+		t.Fatalf("get the minter ConfigMap: %v", err)
+	}
+	if err := f.cl.Delete(ctx, minterCM); err != nil {
+		t.Fatalf("delete the minter ConfigMap: %v", err)
+	}
 
 	for _, name := range []string{f.state.Name, minterConfigMapName} {
 		failing := f.failingReads(name)
@@ -389,20 +467,40 @@ func TestWriteTokenUnavailableStaysWhereAPassCannotTell(t *testing.T) {
 		same("a failed read of ConfigMap "+name+", parked writer", f.parkedPass(failing, workloadRendered))
 	}
 
-	// A declaration that validation refuses: the policy sync does not run.
+	// Validation refuses the GitHub forge that the organisation is read from:
+	// the policy sync stops, and so the pass cannot tell.
 	refused := f.stored()
 	refused.Spec.Integration = &agentv1alpha1.PlatformAgentIntegrationSpec{IntegrationSpec: agentv1alpha1.IntegrationSpec{
+		Forges: []agentv1alpha1.ForgeSpec{{Name: "github", Provider: agentv1alpha1.GitProviderGitHub, Namespace: "not_an_organisation"}},
+		Repositories: []agentv1alpha1.RepositorySpec{
+			{Forge: "github", Repository: "one", Role: agentv1alpha1.RepositoryRoleGitOps},
+		},
+	}}
+	if _, skip := minterPrimaryOrg(refused); skip == "" {
+		t.Fatalf("the policy sync does not stop for the test's refused forge")
+	}
+	if state := f.r.writeTokenUnavailableStatus(ctx, refused); state.known {
+		t.Errorf("a refused GitHub forge counts as known: %+v", state)
+	}
+
+	// Validation refuses a context repository, which the organisation is not
+	// read from: the policy sync runs, and the pass tells as the sync does.
+	outside := f.stored()
+	outside.Spec.Integration = &agentv1alpha1.PlatformAgentIntegrationSpec{IntegrationSpec: agentv1alpha1.IntegrationSpec{
 		Forges: []agentv1alpha1.ForgeSpec{{Name: "github", Provider: agentv1alpha1.GitProviderGitHub, Namespace: writeTokenOrg}},
 		Repositories: []agentv1alpha1.RepositorySpec{
 			{Forge: "github", Repository: "one", Role: agentv1alpha1.RepositoryRoleGitOps},
 			{Forge: "github", Repository: "docs", Namespace: "not_an_organisation", Role: agentv1alpha1.RepositoryRoleContext},
 		},
 	}}
-	if refused.Spec.Integration.ValidateGit() == nil {
-		t.Fatalf("the test's declaration is not refused")
+	if outside.Spec.Integration.ValidateGit() == nil {
+		t.Fatalf("the test's context repository is not refused")
 	}
-	if state := f.r.writeTokenUnavailableStatus(ctx, refused); state.known {
-		t.Errorf("a refused git integration counts as known: %+v", state)
+	if _, skip := minterPrimaryOrg(outside); skip != "" {
+		t.Fatalf("the policy sync stops for a refused context repository: %s", skip)
+	}
+	if state := f.r.writeTokenUnavailableStatus(ctx, outside); !state.known || state.reason != writeTokenReasonMinterNotInstalled {
+		t.Errorf("a refused context repository: %+v, want a known state with %s", state, writeTokenReasonMinterNotInstalled)
 	}
 
 	// A GitHub Enterprise Server install gets no condition.
@@ -466,7 +564,7 @@ func TestReconcileReportsWriteTokenUnavailableFromTheDeclaration(t *testing.T) {
 		t.Fatalf("get the lists: %v", err)
 	}
 	cond := writeTokenCondition(got)
-	if cond == nil || cond.Status != metav1.ConditionTrue || cond.Reason != writeTokenReasonMinterNotInstalled || !strings.Contains(cond.Message, "2 GitHub repositories") {
+	if cond == nil || cond.Status != metav1.ConditionTrue || cond.Reason != writeTokenReasonMinterNotInstalled || !strings.Contains(cond.Message, "2 GitHub entries") {
 		t.Fatalf("no minter ConfigMap: %s = %+v (managed_repos: %s)", writeTokenUnavailableConditionType, cond, lists.Data[gitopsStateManagedReposKey])
 	}
 

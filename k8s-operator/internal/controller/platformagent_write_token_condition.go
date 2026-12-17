@@ -60,8 +60,9 @@ const (
 	// policy.
 	writeTokenReasonRepositoryWithoutPolicy = "RepositoryWithoutPolicy"
 	// writeTokenMinterPage names the page of the docs site that has the setup
-	// of the minter, by its title. A condition message carries no URL.
-	writeTokenMinterPage = `"Token minter (Minty)" in the Deploy part of the docs`
+	// of the minter, in plain words. A condition message carries no URL, and
+	// no copy of a page title, which could go out of step with the page.
+	writeTokenMinterPage = "the token minter page of the docs"
 	// writeTokenNextPass says when the condition follows a change of the minter
 	// policy ConfigMap: no watch names that ConfigMap.
 	writeTokenNextPass = "The operator reads the ConfigMap again at its next pass"
@@ -69,6 +70,22 @@ const (
 	// repository no policy, as the message words them.
 	writeTokenCauseOtherOrganization = "in another organization than %s, the one the token minter is scoped to"
 	writeTokenCauseBaseTemplateName  = "its policy key would be the base template " + minterBaseTemplateKey
+	// writeTokenEntryNameFormat names an entry by list and index, in the form
+	// that minterBareRepos gives an entry it cannot read.
+	writeTokenEntryNameFormat = "%s[%d]"
+	// writeTokenEntryCauseFormat is one named entry of the message, with its
+	// cause, and writeTokenMoreFormat is the count behind the named entries.
+	writeTokenEntryCauseFormat = "%s (%s)"
+	writeTokenMoreFormat       = " and %d more"
+	// The two messages. Each counts entries of the list and not repositories:
+	// one repository in two spellings is two entries.
+	writeTokenMinterNotInstalledFormat = "ConfigMap %s is absent or has no %s, so the GitHub token minter is not installed in this namespace, and %d GitHub %s of %s in ConfigMap %s that the agent writes to cannot get a write token; " +
+		"install the minter, see %s. %s"
+	writeTokenWithoutPolicyFormat = "%d GitHub %s of %s in ConfigMap %s that the agent writes to %s no token minter policy, so no write token: %s; see %s"
+	writeTokenEntryWord           = "entry"
+	writeTokenEntriesWord         = "entries"
+	writeTokenGetsWord            = "gets"
+	writeTokenGetWord             = "get"
 )
 
 // writeTokenUnavailableReasons are the reasons the condition carries, for its
@@ -97,20 +114,28 @@ type writeTokenEntry struct {
 }
 
 // writeTokenEntries are the github.com entries of managed_repos that the
-// policy sync can read and that are not project repositories, which the
-// broker's write gate refuses. Each one goes to minterBareRepos alone, so the
-// question "does this entry get a policy" has its answer in that one function:
-// with no primary organisation, an entry that reads as a repository and comes
-// back with no name is the one whose policy key would be the base template;
-// with the primary organisation, an entry that comes back with no name is in
-// another one. An entry that the sync cannot read is not here: Degraded with
-// MinterPruningHeld reports it. A list that does not parse is an error.
-func writeTokenEntries(managedReposStr, projectReposStr, primaryOrg string) ([]writeTokenEntry, error) {
+// policy sync can read and that it does not take as project repositories.
+// Each one goes to minterBareRepos alone, so the question "does this entry
+// get a policy" has its answer in that one function: with no primary
+// organisation, an entry that reads as a repository and comes back with no
+// name is the one whose policy key would be the base template; with the
+// primary organisation, an entry that comes back with no name is in another
+// one. The project rule is the sync's too (planMinterPolicySync): it reads
+// project_repos with the primary organisation, and a managed entry whose name
+// that list holds, in any letter case, gets the read policy of a project
+// repository and no write policy, so it is not here. An entry that the sync
+// cannot read is not here either, and neither is a bare name, which the agent
+// does not serve. A list that does not parse is an error, for each of the
+// three lists: the sync parses each one before it writes a policy.
+func writeTokenEntries(managedReposStr, contextReposStr, projectReposStr, primaryOrg string) ([]writeTokenEntry, error) {
 	entries, positions, err := parseManagedRepoEntriesAt(managedReposStr)
 	if err != nil {
 		return nil, err
 	}
-	projects, _, err := minterBareRepos(logr.Discard(), projectReposStr, "", agentv1alpha1.DefaultGitHubHost, gitopsStateProjectReposKey)
+	if _, err := parseManagedRepoEntries(contextReposStr); err != nil {
+		return nil, err
+	}
+	projects, _, err := minterBareRepos(logr.Discard(), projectReposStr, primaryOrg, agentv1alpha1.DefaultGitHubHost, gitopsStateProjectReposKey)
 	if err != nil {
 		return nil, err
 	}
@@ -130,20 +155,28 @@ func writeTokenEntries(managedReposStr, projectReposStr, primaryOrg string) ([]w
 		if len(unreadable) > 0 {
 			continue
 		}
-		found := writeTokenEntry{name: fmt.Sprintf("%s[%d]", gitopsStateManagedReposKey, positions[i])}
+		found := writeTokenEntry{name: fmt.Sprintf(writeTokenEntryNameFormat, gitopsStateManagedReposKey, positions[i])}
+		// synced is the name under which the sync has this entry, "" when it
+		// gives the entry no policy.
+		synced := ""
 		switch {
 		case len(anyOrg) == 0:
 			found.cause = writeTokenCauseBaseTemplateName
-		case containsFold(projects, anyOrg[0]):
-			continue
-		case primaryOrg != "":
+		case primaryOrg == "":
+			synced = anyOrg[0]
+		default:
 			inPrimary, _, err := minterBareRepos(logr.Discard(), string(one), primaryOrg, agentv1alpha1.DefaultGitHubHost, gitopsStateManagedReposKey)
 			if err != nil {
 				return nil, err
 			}
 			if len(inPrimary) == 0 {
 				found.cause = fmt.Sprintf(writeTokenCauseOtherOrganization, primaryOrg)
+			} else {
+				synced = inPrimary[0]
 			}
+		}
+		if synced != "" && containsFold(projects, synced) {
+			continue
 		}
 		out = append(out, found)
 	}
@@ -162,17 +195,15 @@ func containsFold(names []string, name string) bool {
 }
 
 // writeTokenUnavailableStatus is the condition for this pass. It is not known
-// where the pass cannot read a ConfigMap, where a repository list does not
-// parse (Degraded reports that), and where the git integration does not
-// resolve or validation refuses what the organisation is read from (the
-// policy sync leaves the policies as they were then, and the reconcile status
-// reports the declaration). An install whose GitHub host is a GitHub
-// Enterprise Server gets no condition: the design leaves that host out.
+// where the pass cannot read a ConfigMap, and in the three states in which
+// the policy sync stops and leaves the policies as they were: one of the
+// three repository lists does not parse, the git integration does not
+// resolve, or validation refuses what the organisation is read from
+// (minterPrimaryOrg). A validation error that does not stop the sync does
+// not stop this either. An install whose GitHub host is a GitHub Enterprise
+// Server gets no condition: the design leaves that host out.
 func (r *PlatformAgentReconciler) writeTokenUnavailableStatus(ctx context.Context, agent *agentv1alpha1.PlatformAgent) writeTokenUnavailable {
 	absent := writeTokenUnavailable{known: true}
-	if agent.Spec.Integration != nil && agent.Spec.Integration.ValidateGit() != nil {
-		return writeTokenUnavailable{}
-	}
 	if minterGitHubHost(agent) != agentv1alpha1.DefaultGitHubHost {
 		return absent
 	}
@@ -188,7 +219,7 @@ func (r *PlatformAgentReconciler) writeTokenUnavailableStatus(ctx context.Contex
 		}
 		return writeTokenUnavailable{}
 	}
-	entries, err := writeTokenEntries(lists.Data[gitopsStateManagedReposKey], lists.Data[gitopsStateProjectReposKey], primaryOrg)
+	entries, err := writeTokenEntries(lists.Data[gitopsStateManagedReposKey], lists.Data[gitopsStateContextReposKey], lists.Data[gitopsStateProjectReposKey], primaryOrg)
 	if err != nil {
 		return writeTokenUnavailable{}
 	}
@@ -221,10 +252,9 @@ func (r *PlatformAgentReconciler) writeTokenUnavailableStatus(ctx context.Contex
 // writeTokenMinterNotInstalledMessage says what the operator read: it read
 // the ConfigMap and no pod, so a minter that runs with a ConfigMap of another
 // name reads as not installed.
-func writeTokenMinterNotInstalledMessage(listsName string, repositories int) string {
-	return fmt.Sprintf("ConfigMap %s is absent or has no %s, so the GitHub token minter is not installed in this namespace, and %d GitHub %s in %s of ConfigMap %s that the agent writes to cannot get a write token; "+
-		"install the minter, see %s. %s",
-		minterConfigMapName, minterBaseTemplateKey, repositories, plural(repositories, "repository", "repositories"), gitopsStateManagedReposKey, listsName, writeTokenMinterPage, writeTokenNextPass)
+func writeTokenMinterNotInstalledMessage(listsName string, entries int) string {
+	return fmt.Sprintf(writeTokenMinterNotInstalledFormat,
+		minterConfigMapName, minterBaseTemplateKey, entries, plural(entries, writeTokenEntryWord, writeTokenEntriesWord), gitopsStateManagedReposKey, listsName, writeTokenMinterPage, writeTokenNextPass)
 }
 
 // writeTokenWithoutPolicyMessage names at most minterHeldEntriesShown entries,
@@ -232,14 +262,14 @@ func writeTokenMinterNotInstalledMessage(listsName string, repositories int) str
 func writeTokenWithoutPolicyMessage(listsName string, entries []writeTokenEntry) string {
 	shown := make([]string, 0, minterHeldEntriesShown)
 	for _, entry := range entries[:min(len(entries), minterHeldEntriesShown)] {
-		shown = append(shown, fmt.Sprintf("%s (%s)", entry.name, entry.cause))
+		shown = append(shown, fmt.Sprintf(writeTokenEntryCauseFormat, entry.name, entry.cause))
 	}
 	named := strings.Join(shown, hostPathDroppedEntrySeparator)
 	if extra := len(entries) - minterHeldEntriesShown; extra > 0 {
-		named += fmt.Sprintf(" and %d more", extra)
+		named += fmt.Sprintf(writeTokenMoreFormat, extra)
 	}
-	return fmt.Sprintf("%d GitHub %s in ConfigMap %s that the agent writes to %s no token minter policy, so no write token: %s; see %s",
-		len(entries), plural(len(entries), "repository", "repositories"), listsName, plural(len(entries), "gets", "get"), named, writeTokenMinterPage)
+	return fmt.Sprintf(writeTokenWithoutPolicyFormat,
+		len(entries), plural(len(entries), writeTokenEntryWord, writeTokenEntriesWord), gitopsStateManagedReposKey, listsName, plural(len(entries), writeTokenGetsWord, writeTokenGetWord), named, writeTokenMinterPage)
 }
 
 // plural is one for a count of 1 and many otherwise.
