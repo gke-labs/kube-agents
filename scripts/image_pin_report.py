@@ -32,13 +32,56 @@ The registry reads go through `crane`: `crane ls` for the tag list,
 a tag whose digest is not the pin, and of that pin. The workflow has no login step, so the
 reads are anonymous there. They go to the registry itself and not to
 mirror.gcr.io: the mirror can trail the registry by days, so it cannot say what
-is new.
+is new. One read is of the mirror, and only with `--moves-output`: `crane manifest`
+of the new digest of a move, which says if the mirror serves it.
 
 `--tracking-output FILE` appends the pins that are due to FILE as one line of
 JSON, the step output `tracking`. `scripts/image_pin_tracking.py` keeps one
 tracking issue current from that line; this script sends nothing to GitHub.
 
+`--moves-output FILE` appends the moves to FILE as one line of JSON, the step
+output `moves`, and adds them to the report. A move is a base pin whose tag has a
+new digest, as the next paragraph says. The line is the data for a job that files
+an issue for each move; this script sends nothing to GitHub and moves no pin.
+Without the option the report makes no read of the mirror and has the same text.
+
+A pin can move (`can_move`, for a pin of `load_pins`) when each of these holds: its
+origin is of DUE_AT_ONCE_ORIGINS; the pin is in images.json itself (no `tagFrom`)
+and is by digest; its tag is no release tag, because a release tag with a new
+digest is for a person to examine; and the entry states no hold. A held entry
+cannot move here, also to a new digest of the tag that it keeps: LINE_HELD_KEY
+permits that refresh ("A refresh may take a newer patch or digest but never a
+newer line"), and a person makes it. A pin that can move is a move when the
+report compared the digest of its tag in this run and it is not the digest of the
+pin. A pin that is the digest of one platform is not compared; if the reads for
+that fail, the pin is a move, as it shows a new digest in the report.
+
+The line, `moves=<JSON>`, with ASCII only and no line end (MOVES_DATA_KEYS):
+
+- `made_at`: the time of the report, UTC, in TRACKING_TIME_FORMAT.
+- `pins_sha256`: `pins_sha256` over each reported entry, the value that the
+  tracking data has, so that a reader can compute it from its own checkout and
+  refuse data with another sum.
+- `not_checked`: the names of the pins that can move and whose digest the report
+  did not compare in this run (the digest read failed, or the report found that
+  the pin is the digest of one platform). The report cannot say if such a pin is a
+  move.
+- `moves`: one record for each move, in the order of the inventory (MOVE_KEYS):
+  `name`, `repository` and `tag` of the entry; `old`, the whole pin `<tag>@<digest>`
+  as images.json holds it; `new`, the same tag with the digest that the registry
+  gave; and `mirror`. `mirror` is MIRROR_SERVED when the mirror (BUILD_MIRROR) gave
+  the manifest of the new digest in this run, and MIRROR_NOT_SERVED when it gave
+  none: it does not serve the digest yet, or the read failed, and the report does
+  not tell the two apart. It is MIRROR_NONE for a repository that is not of
+  MIRRORED_REGISTRY_PREFIX: the report makes no read for it. The presubmit image
+  build (deploy/docker/cloudbuild-ci.yaml) takes a base of that registry from the
+  mirror by digest and has no second source by default, so it fails until the
+  mirror serves the digest.
+
+The line holds no list of files and no error text of a failed read.
+
 Run: python3 scripts/image_pin_report.py [--root DIR] [--max-age-days N] [--tracking-output FILE]
+     [--moves-output FILE]
 """
 
 from __future__ import annotations
@@ -79,6 +122,41 @@ SUMMARY_ENV = "GITHUB_STEP_SUMMARY"
 TRACKING_OUTPUT = "tracking"
 # The form of the time of the report in that data (UTC).
 TRACKING_TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+# The name of the step output that holds the moves, the data for a job that files an
+# issue for each move.
+MOVES_OUTPUT = "moves"
+# The keys of that data, and the keys of the record of one move, each in its order.
+MOVES_DATA_KEYS = ("made_at", "pins_sha256", "not_checked", "moves")
+MOVE_KEYS = ("name", "repository", "tag", "old", "new", "mirror")
+# The registry whose images the presubmit image build takes from a mirror, and that
+# mirror: the substitution `_DOCKER_HUB_MIRROR` of deploy/docker/cloudbuild-ci.yaml, which
+# scripts/test_image_pin_report.py holds in step with BUILD_MIRROR. That build takes a
+# base from the mirror by digest and has no second source by default.
+MIRRORED_REGISTRY_PREFIX = "docker.io/"
+BUILD_MIRROR = "mirror.gcr.io/"
+# What the data says of the mirror for the new digest of a move, and the words of
+# the report for each.
+MIRROR_SERVED = "served"
+MIRROR_NOT_SERVED = "not-served"
+MIRROR_NONE = "none"
+MIRROR_TEXT = {
+    MIRROR_SERVED: "serves the new digest",
+    MIRROR_NOT_SERVED: "gave no manifest of the new digest (not served yet, or the read failed)",
+    MIRROR_NONE: "not used for this repository",
+}
+# A pin by digest as images.json holds it.
+PIN_FORM = "{tag}@{digest}"
+# The part of the report on the moves: its heading, its first lines, its table and its last line.
+MOVES_HEADING = "### Pins to move"
+MOVES_INTRO = (
+    "A {origins} pin by digest of `{inventory}` whose tag stays and has a new digest. A release tag, an entry "
+    "with a hold and a pin that another file holds are not here. This report moves no pin."
+)
+MOVES_TABLE_HEAD = ("| Image | New pin | Build mirror |", "| --- | --- | --- |")
+MOVES_ROW = "| `{name}` | `{new}` | {mirror} |"
+MOVES_NONE = "None."
+MOVES_NOT_CHECKED = "Not checked (the report did not compare the digest): {names}."
+NO_NAMES = "none"
 SECONDS_PER_DAY = 86400
 # A version tag names a patch release when it has this many numbers or more.
 PATCH_NUMBER_COUNT = 3
@@ -149,6 +227,11 @@ class Crane:
         DIGEST_REFERENCE); empty for the manifest of one image."""
         manifest = json.loads(self._read("manifest", "--", f"{repository}{reference}"))
         return [entry[MANIFEST_DIGEST_KEY] for entry in manifest.get(INDEX_MANIFESTS_KEY) or []]
+
+    def read_manifest(self, reference):
+        """One read of the manifest that `reference` names, a repository with its tag or
+        digest. It raises when the registry gives none."""
+        self._read("manifest", "--", reference)
 
 
 def _line_number(lines, wanted, start=0):
@@ -282,6 +365,8 @@ def assess(pin, age_days, registry, max_age_days):
         "newer_line": None,
         # True or False after a read of the digest; None with no digest pin or no read.
         "digest_moved": None,
+        # The digest that the registry gave for the tag in this run; None with no read.
+        "tag_digest": None,
         "not_checked": [],
     }
     # Each read has its own guard, and it is wide on purpose: a read that fails
@@ -296,7 +381,8 @@ def assess(pin, age_days, registry, max_age_days):
             row["not_checked"].append(f"tags: {type(err).__name__}: {err}")
     if pin["digest"]:
         try:
-            row["digest_moved"] = registry.digest(pin["repository"], pin["tag"]) != pin["digest"]
+            row["tag_digest"] = registry.digest(pin["repository"], pin["tag"])
+            row["digest_moved"] = row["tag_digest"] != pin["digest"]
         except Exception as err:
             row["not_checked"].append(f"digest: {type(err).__name__}: {err}")
         # A pin that someone made from a platform digest never equals the digest of the tag.
@@ -369,6 +455,75 @@ def tracking_data(pins, rows, max_age_days, now):
     }
 
 
+def can_move(pin):
+    """The entry is one whose pin can move by itself when its tag has a new digest: a pin
+    by digest in the inventory, of DUE_AT_ONCE_ORIGINS, with no release tag and no hold."""
+    return bool(
+        due_at_once(pin.get("origin"))
+        and pin.get("source") == INVENTORY
+        and pin["digest"]
+        and not is_release_tag(pin["tag"])
+        and not pin.get("line_held")
+    )
+
+
+def mirror_reference(repository, digest):
+    """The manifest of `digest` as the mirror of the image builds names it; None for a
+    repository that no build takes from that mirror."""
+    if not repository.startswith(MIRRORED_REGISTRY_PREFIX):
+        return None
+    return BUILD_MIRROR + repository[len(MIRRORED_REGISTRY_PREFIX) :] + DIGEST_REFERENCE.format(digest)
+
+
+def mirror_state(repository, digest, registry):
+    """MIRROR_SERVED, MIRROR_NOT_SERVED or MIRROR_NONE for the new digest of a move. The
+    guard is wide on purpose, as the guards of `assess`: a read that fails for any cause
+    is "not served" in this run, and it never ends the run."""
+    reference = mirror_reference(repository, digest)
+    if reference is None:
+        return MIRROR_NONE
+    try:
+        registry.read_manifest(reference)
+    except Exception:
+        return MIRROR_NOT_SERVED
+    return MIRROR_SERVED
+
+
+def moves_data(pins, rows, registry, now):
+    """The moves, each with its new pin and the word of the mirror; the pins that can move
+    and that the report did not compare; the time of the report; and the sum over the pins
+    (MOVES_DATA_KEYS, MOVE_KEYS). `rows` holds the row of each pin, in the order of `pins`."""
+    moves, not_checked = [], []
+    for pin, row in zip(pins, rows):
+        if not can_move(pin):
+            continue
+        if row["digest_moved"] is None:
+            not_checked.append(pin["name"])
+        elif row["digest_moved"]:
+            old = PIN_FORM.format(tag=pin["tag"], digest=pin["digest"])
+            new = PIN_FORM.format(tag=pin["tag"], digest=row["tag_digest"])
+            mirror = mirror_state(pin["repository"], row["tag_digest"], registry)
+            moves.append(dict(zip(MOVE_KEYS, (pin["name"], pin["repository"], pin["tag"], old, new, mirror))))
+    made_at = now.astimezone(datetime.timezone.utc).strftime(TRACKING_TIME_FORMAT)
+    return dict(zip(MOVES_DATA_KEYS, (made_at, pins_sha256(pins), not_checked, moves)))
+
+
+def render_moves(data):
+    """The part of the report on the moves, as Markdown."""
+    _, _, not_checked, moves = (data[key] for key in MOVES_DATA_KEYS)
+    lines = ["", MOVES_HEADING, "", MOVES_INTRO.format(origins=DUE_AT_ONCE_TEXT, inventory=INVENTORY), ""]
+    if moves:
+        lines += MOVES_TABLE_HEAD
+        for move in moves:
+            name, _, _, _, new, mirror = (move[key] for key in MOVE_KEYS)
+            lines.append(MOVES_ROW.format(name=name, new=new, mirror=MIRROR_TEXT[mirror]))
+    else:
+        lines.append(MOVES_NONE)
+    names = ", ".join(f"`{name}`" for name in not_checked)
+    lines += ["", MOVES_NOT_CHECKED.format(names=names or NO_NAMES)]
+    return "\n".join(lines) + "\n"
+
+
 def release_tag_lines(names):
     """The lines that name the release tags with a new digest; none when there is no such tag."""
     names = ", ".join(names)
@@ -437,6 +592,11 @@ def main(argv=None, registry=None, now=None, run=subprocess.run):
         type=Path,
         help=f"append the data for the tracking issue to this file, as the step output `{TRACKING_OUTPUT}`",
     )
+    parser.add_argument(
+        "--moves-output",
+        type=Path,
+        help=f"append the moves to this file, as the step output `{MOVES_OUTPUT}`, and add them to the report",
+    )
     args = parser.parse_args(argv)
     registry = registry or Crane()
     now = now or datetime.datetime.now(datetime.timezone.utc)
@@ -444,6 +604,10 @@ def main(argv=None, registry=None, now=None, run=subprocess.run):
     pins = load_pins(args.root)
     rows = [assess(pin, pin_age_days(args.root, pin, now, run), registry, args.max_age_days) for pin in pins]
     report = render(rows, args.max_age_days)
+    # The read of the mirror is behind the option: a run without it reads what it read before.
+    moves = moves_data(pins, rows, registry, now) if args.moves_output else None
+    if moves is not None:
+        report += render_moves(moves)
     sys.stdout.write(report)
     summary = os.environ.get(SUMMARY_ENV)
     if summary:
@@ -453,6 +617,9 @@ def main(argv=None, registry=None, now=None, run=subprocess.run):
         # One line `name=value`: JSON with ASCII only has no line end in it.
         with open(args.tracking_output, "a", encoding="utf-8") as handle:
             handle.write(f"{TRACKING_OUTPUT}={json.dumps(tracking_data(pins, rows, args.max_age_days, now))}\n")
+    if moves is not None:
+        with open(args.moves_output, "a", encoding="utf-8") as handle:
+            handle.write(f"{MOVES_OUTPUT}={json.dumps(moves)}\n")
     return 0
 
 

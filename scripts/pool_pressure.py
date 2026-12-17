@@ -298,6 +298,7 @@ BOSKOS_JOB_OWNERS = (
     "fleet-reconcile",
     "ci-kube-agents-compute-sweep",
     "ci-kube-agents-pull-sweep",
+    "pool-install-reconcile",
 )
 
 # The policy in docs/ci-pool-projects.md. A breach
