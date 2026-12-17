@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 import tempfile
 import time
@@ -337,6 +338,8 @@ class Report:
             rerecord.status = RUNNING
             return
         rerecord.finished = prow_time(finished)
+        if rerecord.finished < rerecord.started:
+            raise ReportError(BUILD_RECORD_UNREADABLE, PHASE_BUILDS)
         if finished.get(PROW_RESULT) == PROW_ABORTED:
             rerecord.status = ABORTED
         else:
@@ -443,9 +446,9 @@ class Report:
 
 
 def prow_time(doc: Dict[str, object]) -> float:
-    """A Prow file's timestamp in epoch seconds; ReportError when it has none."""
+    """A Prow file's timestamp in epoch seconds; ReportError when it has none or it is not finite."""
     value = doc.get(PROW_TIMESTAMP)
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
         raise ReportError(BUILD_RECORD_UNREADABLE, PHASE_BUILDS)
     return float(value)
 
@@ -540,7 +543,8 @@ def main(argv: Optional[Sequence[str]] = None, run: Run = G.default_run,
     for name in ("cache_bucket", "shadow_bucket"):
         if not P.BUCKET_RE.match(getattr(args, name)):
             parser.error(f"--{name.replace('_', '-')} is not a bucket name")
-    if not args.logs_root.startswith(LOGS_ROOT_PREFIX):
+    logs_bucket = args.logs_root[len(LOGS_ROOT_PREFIX):].split("/", 1)[0]
+    if not args.logs_root.startswith(LOGS_ROOT_PREFIX) or not P.BUCKET_RE.match(logs_bucket):
         parser.error(f"--logs-root is not a {LOGS_ROOT_PREFIX} URL")
     if args.days < 1:
         parser.error("--days must be at least 1")

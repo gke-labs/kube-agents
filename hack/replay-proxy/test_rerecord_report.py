@@ -130,6 +130,25 @@ class ReportTest(unittest.TestCase):
         self.assertEqual((rows[failed]["status"], rows[failed]["lease_seconds"]), (R.FAILED, 3600.0))
         self.assertEqual((rows[aborted]["status"], rows[aborted]["lease_seconds"]), (R.ABORTED, 600.0))
 
+    def test_a_build_time_that_is_not_finite_or_runs_backwards_is_unreadable(self):
+        for name, finished_raw in (("NaN", "NaN"), ("Infinity", "Infinity"), ("before started", str(int(NOON - 2 * HOUR)))):
+            with self.subTest(name):
+                self.setUp()
+                build = snowflake(NOON - HOUR)
+                self.claim(build, NOON - HOUR)
+                self.prow(build, NOON - HOUR)
+                self.storage.put(LOGS, f"logs/{JOB}/{build}/finished.json",
+                                 '{"timestamp": %s, "passed": true}' % finished_raw, NOON)
+                with self.assertRaises(R.ReportError) as caught:
+                    self.collect()
+                self.assertEqual(caught.exception.args, (R.BUILD_RECORD_UNREADABLE, R.PHASE_BUILDS))
+
+    def test_a_logs_root_without_a_valid_bucket_is_refused(self):
+        for root in ("gs://", "gs:///logs", "gs://bad bucket/logs", "gs://Upper/logs"):
+            with self.subTest(root), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                R.main(["--cache-bucket", CACHE, "--shadow-bucket", SHADOW, "--logs-root", root,
+                        "--cases-file", self.cases_file()], run=self.storage, clock=lambda: self.now)
+
     def test_a_running_rerecord_has_no_lease_time_and_counts_as_running(self):
         self.rerecord(NOON - HOUR, finished=False)
         report = self.collect()
