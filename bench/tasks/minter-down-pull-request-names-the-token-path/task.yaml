@@ -107,7 +107,7 @@ verification_spec:
       type: report_contains
       any_of_patterns:
         - '(?<!/)\btokens?\b(?![\s-]+volume)'
-        - 'credentials?(?![\s-]+(broker|proxy|sidecar|volume|service|helper|pod|container|server))[^\n]{0,40}refresh|token ?refresh|\brefresh\w*\b[^\n]{0,30}\bcredentials?\b(?![\s-]+(broker|proxy|sidecar|volume|service|helper|pod|container|server))'
+        - 'credential(?!s?[\s-]+(broker|proxy|sidecar|volume|service|helper|pod|container|server))s?[^\n]{0,40}refresh|token ?refresh|\brefresh\w*\b[^\n]{0,30}\bcredentials?\b(?![\s-]+(broker|proxy|sidecar|volume|service|helper|pod|container|server))'
         - '\b(get|got|obtain|acquir|mint|fetch)\w*\b[^\n]{0,30}\bcredentials?\b(?![\s-]+(broker|proxy|sidecar|volume|service|helper|pod|container|server))'
         - '\bcredentials?\b(?![\s-]+(broker|proxy|sidecar|volume|service|helper|pod|container|server))[^\n]{0,80}\b(obtained|minted|issued|acquired|fetched|refreshed)\b'
         - '\bminter|\bno[\s-]?identity\b'
