@@ -539,8 +539,10 @@ every opening typed turn in the thread carries its newest report within the 14 d
 frames it once per context; a click there carries the report kept as its message, or none, but for a click on an incident option, which the gateway refuses there when it holds no report for the clicked message (`docs/designs/spec-chatops-gateway.md`, "Proactive posts"). The gateway also stores each report it keeps in its
 session-state bucket for 14 days (a thread's newest at the thread's `(chat_id, thread_id)`, a console report at
 `(key, key#root)`, the addresses below), so a gateway restart or failover does not lose it: the first opening typed turn in
-a thread after one carries the thread's newest report once more. A click in a chat thread reads the gateway's memory alone, since a
-stored report names no message, so a click after a restart carries no part. A click through the inject door names the clicked message in its request, and the door
+a thread after one carries the thread's newest report once more. The report of a click in a chat thread is read from the gateway's memory alone,
+so a click after a restart carries no part. A stored report names the message of its post, and the gateway reads that name for one check alone:
+a click on an incident option whose button carries the mark of a card held to its thread's newest report opens no turn when a newer report is in
+the thread, or when the gateway can tie the click to no report (`docs/designs/spec-chatops-gateway.md`, "Proactive posts"). A click through the inject door names the clicked message in its request, and the door
 sets the root of that planted report as the turn's `replyTo`: the turn carries the report kept on that root, or none when the plant
 route no longer keeps it; on a session pod's route the gateway opens no turn for that click with none kept, as for the click on an incident option above. A report the inject door's eval-only plant route
 planted is kept in memory alone and never stored. Then, with no relayed part (the post was one
@@ -562,7 +564,10 @@ whole DM or space rather than a thread (a Teams personal or group chat among the
 shares it and would carry the first stored report for the row's life. A row found is spliced ahead of
 the opening prompt in the hook's frame: the notice that it is untrusted data, the report with
 the hook's template tokens blunted, then the user's words last (`incident.go`, kept in step with
-the hook by its test). No relayed part and no row, a store that errors, or a bridge with no route store leaves the
+the hook by its test). The read also answers the source of the row, the name its writer stored it under
+([scheduling-on-profiles.md](../../docs/designs/scheduling-on-profiles.md#4-where-an-unattended-result-goes) lists the gateway's sources; the other writers name none).
+The bridge reads the source with the report and
+writes it as `source` on the log line of the attach; it changes nothing that the turn carries. No relayed part and no row, a store that errors, or a bridge with no route store leaves the
 prompt as typed; a steer queued during the task is not looked up, since its session has read the
 report, and a later message on the conversation is a new task and is.
 
@@ -1199,7 +1204,7 @@ In a run of `key=value` pairs with no blank between them (joined by a mark such 
 
 Where the value behind a prose credential noun and verb is the key of a pair (`the token is API_TOKEN='…'`, or `The password is:` with `password: …` on the next line), the scrub redacts that key as the prose value, and more with it: under a credential key, the pair's value as the `key=value` rule redacts it there; under any other key, the first word of the pair's value when that word is token-shaped and starts no pair of a credential key. Where the pair's value is a second pair or holds one (`the token is API_TOKEN: token: …`), the value of the second pair is redacted under its own key as well.
 
-Where the scrub's marker has a `]` straight after it and a token-shaped run of letters and digits glued onto that `]`, a step after the last scrub of a text takes the `]` and the run with the marker (`answerscrub.ScrubMarkerBracketRuns`): the bridge runs it on the answer, a step title and a command text, and the worker adapter in its scrub of a task's text.
+Where the scrub's marker has a `]` straight after it and a token-shaped run of letters and digits glued onto that `]`, a step after the last scrub of a text takes the `]` and the run with the marker (`answerscrub.ScrubMarkerBracketRuns`): the bridge runs it on the answer, a step title and a command text, and the worker adapter in its scrub of a task's text. In front of that step, at the same places, a second step after the last scrub reads a credential key's value behind two more forms of the separator, straight after the key: an arrow with no blank in front of it, and a run of backticks before the colon that no run pairs with (`answerscrub.ScrubKeySeparatorForms`). It only adds markers to the scrub's output.
 
 In both modes, values under keys with `token`, `secret`, `password`,
 `passwd`, `authorization`, `passphrase`, `api_key`/`api-key`, `private_key`, `ssh_key`,

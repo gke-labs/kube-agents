@@ -685,7 +685,7 @@ Shadow mode (rollout step 1) doesn't follow the first rule yet: CI builds its pr
 under test. That's acceptable while it serves nothing, since a pull request that changed the proxy
 could only change what gets logged about its own run, never a verdict. Replay can't start until the
 proxy is built from the base branch. `EVAL_REPLAY_PROXY_FROM_BASE=true` builds it that way; it is
-off by default and changes no mode by itself. Under `EVAL_REPLAY_PRESUBMIT`, which needs it, the cache fetch and the collector run from the base too (`prepare_replay_presubmit_cache` in `hack/ci-env.sh`). No job sets it yet.
+off by default and changes no mode by itself. Under `EVAL_REPLAY_PRESUBMIT`, which needs it, the cache fetch and the collector run from the base too: the deploy starts the base's fetch in the background and the eval waits for it before seeding (`start_replay_presubmit_fetch` and `prepare_replay_presubmit_cache` in `hack/ci-env.sh`).
 
 Like the scorer's pin, this still relies on review of changes to the deploy scripts that do the
 pinning, since those run from the pull request's code: a root approver's approval (self-approval on
@@ -903,6 +903,15 @@ The record also counts how many requests from graded runs got each answer, and t
 counts of the nights in its window, except that a night that ran most of the anchor night's shards
 but lacks a conversation root the anchor night's runs of the same shards have (a prompt changed between them) gives, at a key the anchor produced, only the answers the
 anchor produced too, unless none of those arrives ([`hack/replay-proxy/README.md`](../../hack/replay-proxy/README.md#record-and-replay-the-replay-lane)).
+
+Each publish call also uploads one compressed archive of the served objects it wrote to the bucket, and
+the record names it with its checksum and members. A fetch takes what it planned from those
+archives and downloads on its own only what none holds, so its time grows with the bytes it
+fetches rather than with the tens of thousands of small objects a window holds. It takes an
+object from an archive only when the archive matches its record's checksum, the object's record
+gives the size and slot target the fetch planned it at, and every member is a plain file the record
+lists, at the size the record gives; an archive that fails its checksum is set aside and its objects
+downloaded one by one.
 
 ### Prompts change often
 
