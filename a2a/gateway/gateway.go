@@ -2205,9 +2205,8 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 	// A conversation with a turn waiting at the session cap: what a later
 	// message does waits behind that turn, but a stop or a status ask is
 	// answered now (routeParked).
-	if stopping && msg.ConsoleCancelTurn == "" {
+	if stopWithdrawsProposals(msg, stopping) {
 		// The stopper's own change still waiting for a confirm is withdrawn.
-		// A console client's cancel of one turn withdraws nothing else.
 		g.voidProposals(ctx, rec.Key, &TaskRequester{Backend: backend, Subject: requesterSubject(g.ps, backend, msg.AuthorID)})
 	}
 	// A click on an incident option (isOptionClick) is never a

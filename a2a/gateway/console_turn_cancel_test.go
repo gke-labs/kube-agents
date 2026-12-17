@@ -301,3 +301,80 @@ func TestAConsoleCancelThroughRouteTurnTouchesOnlyTheTurnItNames(t *testing.T) {
 		t.Fatal("the named parked turn is still in line")
 	}
 }
+
+// The next turn's cancel fires only once the recorded deadline and its grace
+// have passed: a quick second message while the turn is still within its
+// deadline, or inside the grace after it, steers into the running task as
+// before and cancels nothing.
+func TestAMessageBeforeTheDeadlineAndGraceStillSteers(t *testing.T) {
+	for name, deadline := range map[string]time.Duration{
+		"deadline ahead":   time.Minute,
+		"inside the grace": -time.Second,
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := startRig(t)
+			r.adapter.roster = []string{consoleAuthor}
+			conv := "console:" + crTokenA
+			consoleSay(r, conv, "m-ask", "check the pods on x")
+			origin := awaitSubmission(t, r, "platform", 0)
+			ctx := context.Background()
+			rec, err := r.g.reg.Get(ctx, conv)
+			if err != nil || rec == nil {
+				t.Fatalf("record: %v", err)
+			}
+			d := time.Now().Add(deadline)
+			for i := range rec.Tasks {
+				if rec.Tasks[i].ID == origin.TaskID {
+					rec.Tasks[i].ClientDeadline = &d
+				}
+			}
+			if err := r.g.reg.Put(ctx, rec); err != nil {
+				t.Fatal(err)
+			}
+			consoleSay(r, conv, "m-next", "and the nodes?")
+			waitFor(t, "the steer is delivered", func() bool { return messagesOn(t, r, "platform") == 2 })
+			time.Sleep(100 * time.Millisecond)
+			if c := cancelsOn(t, r, "platform"); len(c) != 0 {
+				t.Fatalf("cancels = %v, want none before the deadline and its grace", c)
+			}
+			got := waitForRecord(t, r, conv, "still one task", func(rec *SessionRecord) bool { return rec.ActiveTask != nil })
+			if got.ActiveTask.TaskID != origin.TaskID || got.ActiveTask.Detached {
+				t.Fatalf("active = %+v, want the first task still running", got.ActiveTask)
+			}
+		})
+	}
+}
+
+// A cancel frame for a chain whose cancel is already sent answers as a
+// second typed stop does: the cancel is already on its way.
+func TestAConsoleCancelForAnAlreadyCancelledTurnSaysSo(t *testing.T) {
+	r := startRig(t)
+	r.adapter.roster = []string{consoleAuthor}
+	conv := "console:" + crTokenA
+	consoleSay(r, conv, "m-ask", "check the pods on x")
+	origin := awaitSubmission(t, r, "platform", 0)
+	r.adapter.inbox <- consoleCancel(conv, "m-cancel-1", "m-ask")
+	waitFor(t, "the first cancel", func() bool { return slices.Contains(cancelsOn(t, r, "platform"), origin.TaskID) })
+	r.adapter.inbox <- consoleCancel(conv, "m-cancel-2", "m-ask")
+	waitFor(t, "the second cancel's turn ends", turnEnded(r, "m-cancel-2"))
+	if !slices.Contains(r.adapter.postTextsFor(conv), cancelAlreadySentNotice) {
+		t.Fatalf("posts = %q, want %q", r.adapter.postTextsFor(conv), cancelAlreadySentNotice)
+	}
+	if n := len(cancelsOn(t, r, "platform")); n != 1 {
+		t.Fatalf("cancels published = %d, want one", n)
+	}
+}
+
+// A console client's cancel withdraws none of the person's proposals; a typed
+// stop still does.
+func TestAConsoleCancelWithdrawsNoProposals(t *testing.T) {
+	if stopWithdrawsProposals(consoleCancel("console:x", "m-c", "m-ask"), true) {
+		t.Fatal("a console cancel withdraws proposals")
+	}
+	if !stopWithdrawsProposals(InboundMessage{Text: "stop"}, true) {
+		t.Fatal("a typed stop no longer withdraws proposals")
+	}
+	if stopWithdrawsProposals(InboundMessage{Text: "hi"}, false) {
+		t.Fatal("a message that isn't a stop withdraws proposals")
+	}
+}

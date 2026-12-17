@@ -741,14 +741,14 @@ type TaskRef struct {
 	// restart too. Both empty on a child, a wake, an entry written before
 	// they existed, and a chain whose root was evicted from the history cap
 	// (whose marks then draw nothing).
-	AskMessageID string     `json:"askMessageId,omitempty"`
+	AskMessageID string `json:"askMessageId,omitempty"`
 	// ClientDeadline, on a root entry only, is when the console client that
 	// sent the ask stops waiting for its answer (#10021,
 	// InboundMessage.ConsoleDeadline). Once it passes with the chain still
 	// running, the gateway cancels the chain (consoleDeadlinePassed), as the
 	// client's own cancel frame would.
 	ClientDeadline *time.Time `json:"clientDeadline,omitempty"`
-	Mark         *MarkState `json:"mark,omitempty"`
+	Mark           *MarkState `json:"mark,omitempty"`
 	// NotifyKeys are the update keys of the conversation notifies whose
 	// marks belong to this chain, on its root entry only: a key is bound to
 	// the conversation's latest chain the first time a notify carrying it

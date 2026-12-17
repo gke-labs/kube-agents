@@ -108,7 +108,7 @@ type consoleTurnGaveUp struct {
 
 func (e *consoleTurnGaveUp) Error() string {
 	if e.outcome == "" {
-		return "the console stopped waiting for the agent and asked it to stop, but heard nothing back; the gateway stops the task itself shortly"
+		return "the console stopped waiting for the agent and asked it to stop, but heard nothing back, so it may still be running; check the conversation before sending again"
 	}
 	return "the console stopped waiting for the agent and asked it to stop: " + e.outcome
 }
@@ -293,9 +293,12 @@ func (d *consoleDoor) turn(ctx context.Context, conversation, text, loginToken s
 					// taken the turn, and it would not answer a cancel.
 					return "", ctx.Err()
 				}
-				// The console gives up on a turn the gateway took: the
-				// gateway is told, so the task doesn't run on and take
-				// the next message as a steer (#10021).
+				// The console gives up on the turn, at its own timeout
+				// after the gateway answered, or (on the JSON route,
+				// whose context is the request's) when the request ends,
+				// a closed tab included. The gateway is told, so the
+				// task doesn't run on and take the next message as a
+				// steer (#10021).
 				return "", &consoleTurnGaveUp{cause: ctx.Err(), outcome: d.cancelTurn(conversation, messageID, loginToken)}
 			}
 			// Only a wait that ran out is the gateway's silence; a closed

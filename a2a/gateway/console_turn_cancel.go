@@ -136,9 +136,12 @@ func (g *Gateway) armConsoleDeadline(conversation, askID string, deadline time.T
 }
 
 // consoleDeadlinePassed runs when a console turn's client deadline has
-// passed: under the conversation's lock, as every writer of the record runs,
-// and only if the chain the turn started is still the running one and no
-// cancel has been sent for it.
+// passed: under the conversation's lock, as every writer of the record runs.
+// It cancels whatever chain is running then if that chain's own root carries
+// a client deadline that has passed (cancelPastConsoleDeadline), and nothing
+// otherwise: askID only names the timer. A newer chain is left alone until
+// its own deadline passes, and a chain with none (not a console turn's, or
+// one from a client that sent none) is never cancelled here.
 func (g *Gateway) consoleDeadlinePassed(conversation, askID string, authority Authority) {
 	g.mu.Lock()
 	delete(g.consoleDeadlineTimers, askID)
@@ -201,4 +204,12 @@ func (g *Gateway) cancelPastConsoleDeadline(ctx context.Context, rec *SessionRec
 	}
 	g.log.Info("console turn: its client's deadline passed; cancelling its chain", "conversation", rec.Key, lib.LogKeyTask, active.TaskID, correlationAttr(active.CorrelationID))
 	return g.cancelTask(ctx, rec, authority)
+}
+
+// stopWithdrawsProposals reports whether a stop withdraws the stopper's own
+// changes still waiting for a confirm (voidProposals). A typed stop does; a
+// console client's cancel of one turn it gave up on is about that turn alone
+// and withdraws nothing (#10021).
+func stopWithdrawsProposals(msg InboundMessage, stopping bool) bool {
+	return stopping && msg.ConsoleCancelTurn == ""
 }
