@@ -33,7 +33,11 @@
 // named get at the namespaced path only, and a cluster-scoped kind (Nodes,
 // Namespaces) at its cluster path only. The generator has one more consumer: cmd/kwok-seed
 // creates its Nodes, Pods and Events on a real API server for the scale lane
-// under tests/scale/kwok. The handler has one outside the tests:
+// under tests/scale/kwok. The package owns the padding of a Pod (payload.go):
+// the seeder pads the Pods it creates with AddPodPayload, and a generator
+// pads its own when Sizes.PodPayloadBytes is set, which is how
+// cmd/kwok-fake-upstream serves a profile's heavy Pods. The handler has one
+// consumer outside the tests:
 // cmd/kwok-fake-upstream serves one NewHandler on a loopback port as the
 // upstream of the k8s-api-proxy that lane's saturation sweep loads. That
 // command replays encoded pages from a cache of its own; this package keeps
