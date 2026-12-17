@@ -278,7 +278,7 @@ class FetchTest(unittest.TestCase):
         try:
             with contextlib.redirect_stdout(out):
                 status = FC.main(["--bucket", BUCKET, "--dest", self.dest, "--version", VERSION,
-                                  "--max-bytes", str(room), "--max-message-bytes", "0"])
+                                  "--max-bytes", str(room), "--max-message-bytes", "0"], clock=lambda: NOW)
         finally:
             FC.default_run = original
         summary = json.loads(out.getvalue())
@@ -509,7 +509,8 @@ class FetchTest(unittest.TestCase):
         try:
             with contextlib.redirect_stdout(out):
                 status = FC.main(["--bucket", BUCKET, "--dest", self.dest, "--version", VERSION,
-                                  "--max-bytes", str(2 * each), "--max-message-bytes", str(2 * each)])
+                                  "--max-bytes", str(2 * each), "--max-message-bytes", str(2 * each)],
+                                 clock=lambda: NOW)
         finally:
             FC.default_run = original
         summary = json.loads(out.getvalue())
@@ -537,7 +538,7 @@ class FetchTest(unittest.TestCase):
         out = io.StringIO()
         try:
             with contextlib.redirect_stdout(out):
-                status = FC.main(["--bucket", BUCKET, "--dest", self.dest, "--version", VERSION])
+                status = FC.main(["--bucket", BUCKET, "--dest", self.dest, "--version", VERSION], clock=lambda: NOW)
         finally:
             FC.default_run = original
         summary = json.loads(out.getvalue())
@@ -603,7 +604,7 @@ class FetchTest(unittest.TestCase):
         FC.Fetcher, FC.default_run = Capturing, self.bucket
         try:
             with contextlib.redirect_stdout(io.StringIO()):
-                FC.main(["--bucket", BUCKET, "--dest", self.dest, "--version", VERSION])
+                FC.main(["--bucket", BUCKET, "--dest", self.dest, "--version", VERSION], clock=lambda: NOW)
         finally:
             FC.Fetcher, FC.default_run = original_fetcher, original_run
         self.assertEqual(seen["max_message_bytes"], FC.DEFAULT_MAX_MESSAGE_BYTES)
@@ -687,7 +688,8 @@ class FetchTest(unittest.TestCase):
                 out = io.StringIO()
                 try:
                     with contextlib.redirect_stdout(out):
-                        status = FC.main(["--bucket", BUCKET, "--dest", self.dest, "--version", VERSION])
+                        status = FC.main(["--bucket", BUCKET, "--dest", self.dest, "--version", VERSION],
+                                         clock=lambda: NOW)
                 finally:
                     FC.default_run = original
                 summary = json.loads(out.getvalue())
@@ -764,7 +766,8 @@ class CasesFilterTest(FetchTest):
         out, err = io.StringIO(), io.StringIO()
         try:
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-                status = FC.main(["--bucket", BUCKET, "--dest", self.dest, "--version", VERSION, *extra])
+                status = FC.main(["--bucket", BUCKET, "--dest", self.dest, "--version", VERSION, *extra],
+                                 clock=lambda: NOW)
         except SystemExit as exc:
             status = exc.code
         finally:
@@ -864,7 +867,7 @@ class PrintCommitTest(FetchTest):
         FC.default_run = self.bucket
         try:
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-                status = FC.main(["--bucket", BUCKET, "--print-commit", *extra])
+                status = FC.main(["--bucket", BUCKET, "--print-commit", *extra], clock=lambda: NOW)
         finally:
             FC.default_run = original
         return status, out.getvalue(), err.getvalue()
@@ -1306,7 +1309,7 @@ class PrintCommitTest(FetchTest):
         import contextlib
         import io
         with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
-            FC.main(["--bucket", BUCKET])
+            FC.main(["--bucket", BUCKET], clock=lambda: NOW)
         status, out, _ = self.main("--version", "bad")
         self.assertEqual((status, out), (1, ""), "a bad argument keeps stdout empty too")
 
@@ -1778,6 +1781,42 @@ class PreferAnchorTest(unittest.TestCase):
         self.assertEqual((result.restored, result.skipped, result.night_rules[0].left_out), (2, {}, 0))
         self.assertEqual((result.objects, result.downloaded), (4, 3), "the restored alternates count as objects")
 
+    def test_a_restored_alternate_comes_out_of_its_nights_bundle(self):
+        # As above, and the older night's record has a bundle: the alternates
+        # restored for key 1 come out of it with the key-2 answer it gives,
+        # not as single downloads.
+        import gzip
+        import hashlib
+        import tarfile
+        self.night(OLDER, NOW - 24 * HOUR, {1: {7: 3, 8: 5, 12: 2}, 2: {9: 2}}, {WORKER_ROOT: MANY})
+        self.night(ANCHOR, NOW, {1: {7: 4}, 2: {9: 1}}, {CHANGED_WORKER_ROOT: MANY})
+        os.remove(os.path.join(self.bucket.root, "replay-cache", VERSION, f"alts/{fp(1)}-{fp(7)}.json"))
+        names = [f"alts/{fp(k)}-{fp(a)}.json" for k, a in ((1, 8), (1, 12), (2, 9))]
+        raw = io.BytesIO()
+        with tarfile.open(fileobj=raw, mode="w", format=tarfile.PAX_FORMAT) as tar:
+            for name in names:
+                with open(os.path.join(self.bucket.root, "replay-cache", VERSION, name), "rb") as handle:
+                    data = handle.read()
+                info = tarfile.TarInfo(f"{VERSION}/{name}")
+                info.size = len(data)
+                tar.addfile(info, io.BytesIO(data))
+        body = gzip.compress(raw.getvalue(), mtime=0)
+        self.bucket.put(f"replay-cache/bundles/{OLDER}/bundle-1.tar.gz", body)
+        key = os.path.join(self.bucket.root, f"replay-cache/builds/{OLDER}/publish-1.json")
+        with open(key) as handle:
+            record = json.load(handle)
+        record["bundle"] = {"name": "bundle-1.tar.gz", "sha256": hashlib.sha256(body).hexdigest(),
+                            "bytes": len(body), "members": sorted(f"{VERSION}/{n}" for n in names)}
+        with open(key, "w") as handle:
+            json.dump(record, handle)
+        result = self.fetcher().fetch(self.dest)
+        self.assertEqual(self.arrived(1), [8, 12])
+        self.assertEqual(result.restored, 2)
+        single = [k for k in self.bucket.copied if k.startswith(f"replay-cache/{VERSION}/")]
+        self.assertFalse([k for k in single if f"{fp(1)}-{fp(8)}" in k or f"{fp(1)}-{fp(12)}" in k],
+                         "the restored alternates came out of the bundle")
+        self.assertEqual((result.bundles_fetched, result.bundled_objects), (1, 3))
+
     def test_a_restored_alternate_left_out_for_room_is_counted_once(self):
         # The anchor's answer is gone and no room is left: the restored 8 arrives
         # and is removed for room, so it leaves `skipped` and counts as removed.
@@ -1874,7 +1913,7 @@ class PreferAnchorTest(unittest.TestCase):
         out = io.StringIO()
         try:
             with contextlib.redirect_stdout(out):
-                status = FC.main(["--bucket", BUCKET, "--dest", self.dest, "--version", VERSION])
+                status = FC.main(["--bucket", BUCKET, "--dest", self.dest, "--version", VERSION], clock=lambda: NOW)
         finally:
             FC.default_run = original
         summary = json.loads(out.getvalue())
@@ -2299,6 +2338,69 @@ class BundleFetchTest(unittest.TestCase):
         out = self.fetcher()._open_bundle(built, bundle, {m for m, _, _ in members}, self.dest + "-out")
         self.assertEqual(sorted(out), sorted(m for m, _, _ in members))
 
+    def test_a_size_field_is_read_as_tarfile_reads_it(self):
+        import tarfile
+        alt = f"{VERSION}/{self.ALT}"
+        listed = [f"{VERSION}/{n}" for n in (self.ALT, self.SLOT, self.VARIANT)]
+        end = b"\0" * (2 * tarfile.BLOCKSIZE)
+
+        def with_size(field):
+            member = tarfile.TarInfo("x")
+            block = bytearray(member.tobuf(tarfile.USTAR_FORMAT))
+            block[124:136] = field
+            return bytes(block)
+
+        hidden = tarfile.TarInfo("y")
+        hidden.type, hidden.linkname = tarfile.SYMTYPE, "/etc/passwd"
+        cases = {
+            # tarfile cuts at the first NUL and reads size 0, so the next block is a header it parses.
+            "a NUL before the digits": (with_size(b"\x000000011000\x00") + hidden.tobuf(tarfile.USTAR_FORMAT)
+                                        + b"\0" * (8 * tarfile.BLOCKSIZE) + end, "never writes"),
+            "a signed size": (with_size(b"-0000001000\x00") + end, "size is negative"),
+        }
+        for case, (raw, reason) in cases.items():
+            with self.subTest(case=case):
+                self.setUp()
+                served = self.served()
+                self.record("101", 1, {VERSION: served}, produced=self.PRODUCED,
+                            bundle=self.bundle([], listed=listed, tar=raw))
+                with self.assertRaisesRegex(FC.Refused, reason):
+                    self.fetcher().fetch(self.dest)
+        self.assertEqual(FC.tar_size(b"0000011000\x00 "), 0o11000)
+        self.assertEqual(FC.tar_size(b"0\x0000001000\x00"), 0, "digits past the first NUL are not read")
+        self.assertEqual(FC.tar_size(b"   11000 \x00\x00"), 0o11000)
+        self.assertEqual(FC.tar_size(b"\x00" * 12), 0)
+
+    def test_a_pax_header_must_be_followed_by_its_member(self):
+        import tarfile
+        alt = f"{VERSION}/{self.ALT}"
+        listed = [f"{VERSION}/{n}" for n in (self.ALT, self.SLOT, self.VARIANT)]
+        end = b"\0" * (2 * tarfile.BLOCKSIZE)
+        pax = tarfile.TarInfo._create_pax_generic_header({"path": alt}, tarfile.XHDTYPE, "utf-8")
+        for case in ("two in a row", "one before the end"):
+            with self.subTest(case=case):
+                self.setUp()
+                served = self.served()
+                # The member's own PAX header, header and one data block, without tar's record padding, which
+                # would take the archive past its decompression bound.
+                member = self.tar_bytes([self.member(self.ALT)])[:4 * tarfile.BLOCKSIZE] + end
+                raw = pax + (member if case == "two in a row" else end)
+                self.record("101", 1, {VERSION: served}, produced=self.PRODUCED,
+                            bundle=self.bundle([], listed=listed, tar=raw))
+                with self.assertRaisesRegex(FC.Refused, "PAX header is not followed by a member"):
+                    self.fetcher().fetch(self.dest)
+
+    def test_what_tarfile_cannot_parse_refuses_rather_than_crashing_the_fetch(self):
+        for error in (RecursionError("deep"), ValueError("bad")):
+            with self.subTest(error=type(error).__name__):
+                self.setUp()
+                served = self.served()
+                self.record("101", 1, {VERSION: served}, produced=self.PRODUCED,
+                            bundle=self.bundle([self.member(n) for n in served]))
+                with mock.patch.object(FC.tarfile, "open", side_effect=error), \
+                        self.assertRaisesRegex(FC.Refused, "could not be read"):
+                    self.fetcher().fetch(self.dest)
+
     def test_a_local_read_error_on_a_downloaded_bundle_leaves_it_unusable(self):
         with mock.patch.object(FC.P, "file_sha256", side_effect=OSError("io")):
             self.assertIsNone(self.open_bundle([self.ALT], self.dest + "-out"))
@@ -2518,16 +2620,32 @@ class BundleFetchTest(unittest.TestCase):
         FC.default_run = self.bucket
         try:
             with contextlib.redirect_stdout(out):
-                self.assertEqual(FC.main(["--bucket", BUCKET, "--dest", self.dest, "--version", VERSION]), 0)
+                # The records' clock, not the wall clock: the window is 30 hours from NOW.
+                self.assertEqual(FC.main(["--bucket", BUCKET, "--dest", self.dest, "--version", VERSION],
+                                         clock=lambda: NOW), 0)
         finally:
             FC.default_run = original
         self.assertEqual(json.loads(out.getvalue())["bundles"],
                          {"fetched": 1, "bytes": json.loads(self.bundle_record())["bundle"]["bytes"], "objects": 2,
                           "fallback_objects": 1, "missing": 0, "unusable": 0})
 
+    def test_main_reads_the_window_from_the_clock_it_is_given(self):
+        # A record 40 hours before NOW is outside the 30-hour window on NOW's clock, whatever the date today.
+        served = self.served()
+        self.record("101", 1, {VERSION: served}, produced=self.PRODUCED, created=NOW - 40 * HOUR,
+                    bundle=self.bundle([self.member(n) for n in served]))
+        out = io.StringIO()
+        original = FC.default_run
+        FC.default_run = self.bucket
+        try:
+            with contextlib.redirect_stdout(out):
+                status = FC.main(["--bucket", BUCKET, "--dest", self.dest, "--version", VERSION], clock=lambda: NOW)
+        finally:
+            FC.default_run = original
+        self.assertEqual((status, json.loads(out.getvalue())["records"]), (1, 0))
+
     def bundle_record(self):
-        with open(os.path.join(self.bucket.root, "replay-cache/builds/101/publish-1.json")) as handle:
-            return handle.read()
+        return self.read_record(1)
 
 
 if __name__ == "__main__":

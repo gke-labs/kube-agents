@@ -466,6 +466,8 @@ PAX_RECORD_END = b"\n"
 TAR_SIZE_FIELD = slice(124, 136)
 TAR_TYPE_FIELD = slice(156, 157)
 TAR_BASE256_FLAG = 0x80
+# tarfile decodes a numeric header field as ASCII before reading it (tarfile.nts).
+TAR_FIELD_ENCODING = "ascii"
 OCTAL = 8
 # The largest metadata header a bundle may carry: a PAX `path` for the
 # longest cache name is under 300 bytes.
@@ -598,6 +600,23 @@ class Bundle:
     members: Dict[str, Tuple[int, str]]
 
 
+def tar_size(field: bytes) -> int:
+    """A tar header's size field, read exactly as tarfile.nti reads it; Refused on a negative size or none.
+
+    tarfile cuts the field at its first NUL, then reads the rest, stripped,
+    as an octal integer; reading it any other way (a NUL before the digits)
+    would skip blocks tarfile parses as headers.
+    """
+    text = field.split(b"\0", 1)[0]
+    try:
+        size = int(text.decode(TAR_FIELD_ENCODING).strip() or "0", OCTAL)
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise Refused("a bundle member's size is not octal") from exc
+    if size < 0:
+        raise Refused("a bundle member's size is negative")
+    return size
+
+
 def decompressed_cap(sizes: Sequence[int]) -> int:
     """The most a bundle of members of these sizes decompresses to, as write_bundle writes it."""
     body = sum(TAR_BLOCK_BYTES + TAR_PAX_HEADER_BYTES + -(-size // TAR_BLOCK_BYTES) * TAR_BLOCK_BYTES
@@ -655,8 +674,9 @@ def scan_bundle_headers(path: str, members: int, payload: int) -> None:
     link or anything else is refused, as is a PAX header larger than
     BUNDLE_META_MAX_BYTES, out of its format, or with a key other than
     `path` (a `size` would make tarfile read the next member at another
-    size than this scan does). Refused too on a size in base-256 or not in
-    octal, more members than its record lists, member data larger in sum
+    size than this scan does), or not followed by a member header. Sizes are
+    read as tarfile reads them (tar_size()). Refused too on a size in
+    base-256, negative or not in octal, more members than its record lists, member data larger in sum
     than the sizes its record gives, or an archive that ends inside a header
     or a member: tarfile reads a metadata header whole into memory and walks
     every member. A PAX header's block must be NUL after its records, since
@@ -664,12 +684,17 @@ def scan_bundle_headers(path: str, members: int, payload: int) -> None:
     `path` is the decompressed tar (decompress_bounded()).
     """
     count = total = 0
+    # A PAX header read whose member header has not come yet: tarfile reads
+    # the next header for it recursively, so a run of them must not pass.
+    pending_pax = False
     with open(path, "rb") as stream:
         while True:
             header = stream.read(TAR_BLOCK_BYTES)
             if len(header) < TAR_BLOCK_BYTES:
                 raise Refused("a bundle ends inside a tar header")
             if not header.strip(b"\0"):
+                if pending_pax:
+                    raise Refused("a bundle's PAX header is not followed by a member")
                 return
             kind = header[TAR_TYPE_FIELD]
             if kind not in TAR_ALLOWED_TYPES:
@@ -677,11 +702,11 @@ def scan_bundle_headers(path: str, members: int, payload: int) -> None:
             field = header[TAR_SIZE_FIELD]
             if field[0] & TAR_BASE256_FLAG:
                 raise Refused("a bundle member's size is in base-256")
-            try:
-                size = int(field.strip(b"\0 ") or b"0", OCTAL)
-            except ValueError as exc:
-                raise Refused("a bundle member's size is not octal") from exc
+            size = tar_size(field)
             if kind == TAR_PAX_TYPE:
+                if pending_pax:
+                    raise Refused("a bundle's PAX header is not followed by a member")
+                pending_pax = True
                 if size > BUNDLE_META_MAX_BYTES:
                     raise Refused("a bundle member's metadata header is too large")
                 data = stream.read(size)
@@ -696,6 +721,7 @@ def scan_bundle_headers(path: str, members: int, payload: int) -> None:
                     raise Refused("a bundle's PAX header has more than NUL after its records")
                 size = 0
             else:
+                pending_pax = False
                 count += 1
                 total += size
                 if count > members:
@@ -1321,7 +1347,8 @@ class Fetcher:
                                                    P.BUNDLE_MEMBER_MODE), "wb") as handle:
                         out[member.name] = target
                         shutil.copyfileobj(source, handle)
-        except ARCHIVE_ERRORS as exc:
+        except (*ARCHIVE_ERRORS, RecursionError, ValueError) as exc:
+            # Whatever the scan missed that tarfile cannot parse is a defect of the archive, never a crash.
             raise Refused("a bundle could not be read") from exc
         except OSError:
             for written in out.values():
@@ -2001,7 +2028,7 @@ def print_commit(fetcher: Fetcher) -> int:
     return 0
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
+def main(argv: Optional[Sequence[str]] = None, clock: Callable[[], float] = time.time) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     parser.add_argument("--bucket", required=True)
     parser.add_argument("--dest", default="", help="the cache directory to fill (replay_cache.py's layout)")
@@ -2048,7 +2075,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     fetcher = Fetcher(bucket=args.bucket, version=args.version, run=default_run,
                       max_age_hours=args.max_age_hours, max_bytes=args.max_bytes,
                       max_message_bytes=args.max_message_bytes,
-                      mode=job[P.JOB_MODE], forge=job[P.JOB_FORGE], ancestry=ancestry, cases=cases)
+                      mode=job[P.JOB_MODE], forge=job[P.JOB_FORGE], ancestry=ancestry, cases=cases, clock=clock)
     if args.print_commit:
         return print_commit(fetcher)
     try:
