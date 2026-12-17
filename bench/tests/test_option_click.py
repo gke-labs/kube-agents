@@ -1381,6 +1381,48 @@ def test_an_infra_failed_confirm_after_a_click_is_the_runs_infra_failure(door, m
     assert cleaned == [CONTEXT_ID]
 
 
+def test_a_confirm_after_a_click_absorbed_as_a_steer_goes_again_after_the_retry_pause(door, monkeypatch):
+    """The relay can still hold the record of the click turn when the confirm
+    arrives, and the door then absorbs the confirm as a steer. The harness
+    waits the pause of a reply's retry, one time, and sends the confirm again
+    under a fresh id. A click path with another pause fails here."""
+    absorbed = AgentResult(
+        output="", trajectory=[], tokens={}, errors=["no-task"],
+        metadata={"outcome": inject.OUTCOME_NOT_ACCEPTED, "refusal": inject.REFUSAL_NO_TASK},
+    )
+    answers = iter([absorbed, _confirm_turn()])
+    sent: list[str] = []
+    pauses: list[float] = []
+    absorbed_last = [False]
+    runner = threading.current_thread()
+    real_execute = harness.KubeAgentsHarness._execute_inject
+    real_sleep = harness.time.sleep
+
+    def execute(self, prompt, *, follow_up=None):
+        if follow_up is not None and follow_up.clicked:
+            return real_execute(self, prompt, follow_up=follow_up)
+        sent.append(follow_up.suffix)
+        answer = next(answers)
+        absorbed_last[0] = answer is absorbed
+        return answer
+
+    def sleep(seconds):
+        # Only the pause of the test's thread between the absorbed confirm and the next one is the retry's.
+        if absorbed_last[0] and threading.current_thread() is runner:
+            pauses.append(seconds)
+            return
+        real_sleep(seconds)
+
+    monkeypatch.setattr(harness.KubeAgentsHarness, "_execute_inject", execute)
+    monkeypatch.setattr(harness.time, "sleep", sleep)
+    got = _run(CLICK_WITH_CONFIRM)
+    assert not got.errors, got.errors
+    assert sent == [harness.pushed_report.CONFIRM_SUFFIX, harness.pushed_report.CONFIRM_SUFFIX + "-2"]
+    assert pauses == [harness._PUSHED_REPLY_RETRY_SECONDS]
+    assert got.output == CONFIRM_ANSWER
+    assert got.metadata["task_id"] == CONFIRM_TASK
+
+
 def test_merge_puts_the_plant_first_and_grades_the_confirm_turn():
     click = AgentResult(
         output=OPTION_B_ANSWER,
