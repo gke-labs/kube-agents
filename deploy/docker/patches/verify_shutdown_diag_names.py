@@ -23,17 +23,51 @@ from __future__ import annotations
 import inspect
 import subprocess
 import sys
+import time
+from pathlib import Path
 
 from gateway import shutdown_forensics
 
 # An argument no program name contains, so its absence is the patch's doing.
 MARKER_ARG = "kube-agents-verify-argument"
+# How long to wait for the child's exec to show MARKER_ARG in its command line,
+# and how often to look.
+EXEC_WAIT_SECONDS = 5
+EXEC_POLL_SECONDS = 0.01
+
+
+def _read_cmdline(pid: int) -> str:
+    try:
+        return Path(f"/proc/{pid}/cmdline").read_bytes().decode(errors="replace")
+    except OSError:
+        return ""
+
+
+def _wait_for_exec(pid: int) -> bool:
+    """Wait until the child's command line carries MARKER_ARG.
+
+    Popen can return before the kernel has set the exec'd image's arguments,
+    while /proc/<pid>/cmdline is still empty.
+    """
+    deadline = time.monotonic() + EXEC_WAIT_SECONDS
+    while MARKER_ARG not in _read_cmdline(pid):
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(EXEC_POLL_SECONDS)
+    return True
 
 
 def main() -> int:
     failures: list[str] = []
     child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", MARKER_ARG])
     try:
+        if not _wait_for_exec(child.pid):
+            print(
+                f"shutdown-diag-names verify FAILED:\n  the child's command line never showed {MARKER_ARG!r} "
+                f"within {EXEC_WAIT_SECONDS}s",
+                file=sys.stderr,
+            )
+            return 1
         summary = shutdown_forensics._proc_summary(child.pid)
     finally:
         child.kill()
