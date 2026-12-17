@@ -2823,6 +2823,21 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
                 self.assertEqual((502, "FORGE_REDIRECTED"), (refused.exception.status, refused.exception.fields.get("code")))
                 self.assertEqual([f"repos/{repo}"], asked, "the refused call read the list")
 
+        # The second list by a branch, `branch_proposals` of the proposal rule
+        # of an unattended write, makes the same read first, with the same
+        # refusal.
+        by_branch = {"branch": "platform-agent/fix"}
+        del asked[:]
+        self.assertEqual({"proposals": []}, adapter.branch_proposals(forge_api("Acme/Infra"), repo, by_branch))
+        self.assertEqual([f"repos/{repo}", f"repos/{repo}/pulls"], asked)
+        for other in ("other/infra", "acme/other", "acme/infra2"):
+            with self.subTest(read="branch_proposals", answered=other):
+                del asked[:]
+                with self.assertRaises(providers.RepositoryNameDiffers) as refused:
+                    adapter.branch_proposals(forge_api(other), repo, by_branch)
+                self.assertEqual((502, "FORGE_REDIRECTED"), (refused.exception.status, refused.exception.fields.get("code")))
+                self.assertEqual([f"repos/{repo}"], asked, "the refused call read the list")
+
         # The list before the push of a publish, with the real adapter.
         broker = types.SimpleNamespace(_auto_label_risk=False, _track_record_reader=None)
 
@@ -4697,6 +4712,7 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         page_size, limit = module.MAX_PAGE_SIZE, module.MAX_CONVERSATION_SIZE
         repo, branch, number = "acme/infra", "feature/x", 7
         pulls, pull = f"repos/{repo}/pulls", f"repos/{repo}/pulls/{number}"
+        repository = f"repos/{repo}"
         reviews = f"{pull}/reviews"
         graphql = "graphql"
         absent = object()
@@ -4730,7 +4746,8 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             return {key: value for key, value in {**node, **changes}.items() if value is not absent}
 
         def proposals(listed):
-            api = api_of({pulls: listed})
+            # The first read makes one read of the repository before its list.
+            api = api_of({repository: {"full_name": repo}, pulls: listed})
             return forge.branch_proposals(api, repo, {"branch": branch}), api
 
         # The control of the first read. A closed proposal that is not merged
@@ -4742,7 +4759,7 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         answer, api = proposals([row(5, "closed"), merged, row(9)])
         self.assertEqual({"proposals": [{"number": 5, "state": "closed"}, {"number": 9, "state": "open"}]}, answer)
         query = {"state": "all", "sort": "created", "direction": "asc", "head": f"acme:{branch}", "per_page": page_size, "page": 1}
-        self.assertEqual([("GET", pulls, query)], api.calls)
+        self.assertEqual([("GET", repository, {}), ("GET", pulls, query)], api.calls)
         self.assertEqual({"proposals": []}, proposals([merged])[0])
         self.assertEqual({"proposals": []}, proposals([])[0])
         # A list of more than one page, under the limit, is read whole.

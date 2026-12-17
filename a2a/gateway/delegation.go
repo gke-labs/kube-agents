@@ -1513,7 +1513,7 @@ func (g *Gateway) flushNotices(conversation string, rs *relayState) {
 // a phrase for the chain root's terminal reason (observeChildEnd). A stop
 // the requester asked for reports false and no reason.
 func (g *Gateway) wakeSession(ctx context.Context, rec *SessionRecord, child TaskRef, state lib.TaskState, turns []string, result, reason string, resultPosted, cardsPending bool) (bool, string) {
-	log := g.log.With("child", child.ID, "conversation", rec.Key, "state", string(state))
+	log := g.log.With(lib.LogKeyTask, child.ID, correlationAttr(child.CorrelationID), "child", child.ID, "conversation", rec.Key, "state", string(state))
 	// The gateway published a cancel for the child: the human said stop,
 	// and whatever the executor answered with, waking the session would act
 	// against it. A canceled nobody asked for (a supervisor's) is a failure
@@ -1813,15 +1813,15 @@ func (g *Gateway) tellProfileParentNoChild(ctx context.Context, rec *SessionReco
 	} else if parent.BatchSize > 0 || len(parent.Children) > 0 {
 		return
 	}
-	if !g.profileParentListens(ctx, &parent, "") {
+	if !g.profileParentListens(ctx, &parent, TaskRef{}) {
 		return
 	}
 	text := delegationRefusalText(reason)
 	if err := g.publishDelegationRefusal(ctx, rec, parent, lib.DelegationRefusal{Text: text, Round: round, Busy: busy}); err != nil {
-		g.log.Error("delegation refusal not delivered to its parent", "parent", parent.ID, "round", max(round, 1), "err", err)
+		g.log.Error("delegation refusal not delivered to its parent", lib.LogKeyTask, parent.ID, correlationAttr(parent.CorrelationID), "parent", parent.ID, "round", max(round, 1), "err", err)
 		return
 	}
-	g.log.Info("delegation refusal delivered to its parent", "parent", parent.ID, "round", max(round, 1))
+	g.log.Info("delegation refusal delivered to its parent", lib.LogKeyTask, parent.ID, correlationAttr(parent.CorrelationID), "parent", parent.ID, "round", max(round, 1))
 }
 
 // delegationRefusalText is the parent's line for a DelegationEnd reason:

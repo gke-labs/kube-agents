@@ -1047,7 +1047,9 @@ class Forge:
     # `ProposalStateUnread` for a thing that it cannot read and never answers a
     # default: an answer of the forge that has another form than the expected
     # one is "not read". A forge that builds neither inherits the refusal, and
-    # so does a stub.
+    # so does a stub. An adapter that reads the repository before the list of
+    # a branch keeps the errors of that read: `RepositoryNameDiffers`, and the
+    # error of a forge call that did not answer.
 
     def branch_proposals(self, api: Callable, repo: str, payload: dict) -> dict[str, Any]:
         """The proposals of `repo` whose head is `payload["branch"]`.
@@ -1056,7 +1058,9 @@ class Forge:
         `number` and `state` ("open" or "closed"). An empty list says that the
         branch has none. It raises for an answer that is no list, for a row
         whose head or whose merged state is not read, and for a list that is
-        full or cut.
+        full or cut. An adapter that reads the repository before the list
+        raises `RepositoryNameDiffers` when the forge answers for another
+        name.
         """
         raise ProposalStateUnread(self.name, "the proposals of a branch")
 

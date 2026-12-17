@@ -115,6 +115,7 @@ LANE = tuple(periodics.WATCHED_BY_JOB[name] for name in LANE_JOB_NAMES if name i
 CERT = periodics.WATCHED_BY_JOB["ci-kube-agents-validated-capabilities-1"]
 CERT_2 = periodics.WATCHED_BY_JOB["ci-kube-agents-validated-capabilities-2"]
 REPLAY_LANE = periodics.WATCHED_BY_JOB["ci-kube-agents-eval-replay-lane"]
+REPLAY_RERECORD = periodics.WATCHED_BY_JOB["ci-kube-agents-replay-rerecord"]
 
 
 def archive_at(root, builds):
@@ -140,7 +141,7 @@ class FetchTest(unittest.TestCase):
         # nightlies, so their builds live under EVAL_NIGHTLY_LOGS_ROOT; a read
         # under the periodic-logs root would find nothing and the lane would be
         # unwatched without anyone knowing.
-        for job in (*LANE, REPLAY_LANE):
+        for job in (*LANE, REPLAY_LANE, REPLAY_RERECORD):
             with self.subTest(job=job.job):
                 root = f"{periodics.EVAL_NIGHTLY_LOGS_ROOT}/{job.job}"
                 # The newest build is still running (no finished.json), so the read
@@ -195,6 +196,8 @@ class FetchTest(unittest.TestCase):
         self.assertEqual(sorted(readings), [CERT.job])
         self.assertEqual(periodics.assess(readings, NOW, {}, watched=(CERT, CERT_2)), {})
         self.assertEqual(REPLAY_LANE.stale_after, timedelta(hours=36), "a daily run: one missed morning reads STALE")
+        self.assertEqual(REPLAY_RERECORD.stale_after, timedelta(hours=4),
+                         "half-hourly ticks, a recording of about two hours: four hours with no finished build reads STALE")
 
     LANE_ROOT = f"{periodics.EVAL_NIGHTLY_LOGS_ROOT}/{CERT.job}"
     SKIP_MARKER_PATH = f"{LANE_ROOT}/301/{periodics.ARTIFACTS_DIR}/lane-skip.json"
@@ -1260,7 +1263,7 @@ class WorkflowWiring(unittest.TestCase):
         self.assertEqual(
             [p.job for p in periodics.WATCHED],
             ["ci-kube-agents-pull-sweep", "ci-kube-agents-fleet-reconcile-daily", "post-kube-agents-fleet-reconcile",
-             *LANE_JOB_NAMES, "ci-kube-agents-eval-replay-lane"],
+             *LANE_JOB_NAMES, "ci-kube-agents-eval-replay-lane", "ci-kube-agents-replay-rerecord"],
         )
         for periodic in periodics.WATCHED:
             self.assertTrue(periodic.stale_after is None or periodic.stale_after >= timedelta(hours=1))

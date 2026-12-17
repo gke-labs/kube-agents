@@ -1119,6 +1119,23 @@ class FixtureDriftTest(unittest.TestCase):
     def test_the_label_is_the_bench_modules(self):
         self.assertEqual(classify.FIXTURE_DRIFT_LABEL, _bench_fixture_drift_label())
 
+    def test_the_age_label_is_the_bench_modules(self):
+        module = SCORER.parent / "fixture_age.py"
+        label = next(
+            line.split("=", 1)[1].strip().strip('"')
+            for line in module.read_text(encoding="utf-8").splitlines()
+            if line.startswith("FIXTURE_AGE_LABEL = ")
+        )
+        self.assertEqual(classify.FIXTURE_AGE_LABEL, label)
+
+    def test_a_rep_under_an_age_gate_is_a_fixture_rep_not_a_storm(self):
+        aged = (
+            "KUBE_AGENTS_INFRA_FAILURE: the record holds no scored run, so there is nothing to grade "
+            "(fixture-age:orphan-disks: available from day 30 (the seeded fleet on kube-agents-evals-7 is 16 day(s) old))"
+        )
+        self.assertEqual(classify.rep_kind({"result": "infra", "reason": aged}), "fixture")
+        self.assertEqual(classify.rep_kind({"result": "infra", "reason": "a log quoting fixture-age:orphan-disks"}), "storm")
+
     def test_a_drifted_rep_is_its_own_kind(self):
         self.assertEqual(classify.rep_kind({"result": "infra", "reason": DRIFTED}), "fixture")
         self.assertEqual(classify.rep_kind({"result": "infra", "reason": NEVER_RAN}), "storm")
@@ -1153,6 +1170,16 @@ class FixtureDriftTest(unittest.TestCase):
         verdict = classify_run(target, [target])
         self.assertIn("drifted", verdict["headline"])
         self.assertEqual(verdict["verdict"], "infra")
+
+    def test_a_case_under_an_age_gate_is_not_called_drifted(self):
+        aged = "KUBE_AGENTS_INFRA_FAILURE: the record holds no scored run, so there is nothing to grade (fixture-age:orphan-disks: available from day 30)"
+        tasks = [{"name": n, "result": "infra", "reps": [{"n": i + 1, "result": "infra", "reason": aged} for i in range(3)]} for n in sorted(ADMITTED)]
+        target = run(1, 1, T0, tasks=tasks, result="FAILURE")
+        verdict = classify_run(target, [target])
+        self.assertEqual(verdict["verdict"], "infra")
+        self.assertIn("age gate", verdict["headline"])
+        self.assertNotIn("drift", verdict["lede"])
+        self.assertIn("age gate", classify.DO_FIXTURE_DRIFT)
 
 
 class ReplayMarkerTest(unittest.TestCase):
