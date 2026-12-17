@@ -29,15 +29,22 @@ export PR_ID="${PULL_NUMBER:-local}"
 
 # ─── Helm Bootstrap ──────────────────────────────────────────────────────────
 # The Prow job image carries gcloud, kubectl, and go, but no helm — and
-# ci-deploy.sh / ci-teardown.sh drive the kube-agents chart with it. Install a
-# checksum-pinned binary when the image has none; a machine that already has
-# helm on PATH (a developer laptop, a GitHub runner) is left alone.
+# ci-deploy.sh / ci-teardown.sh drive the kube-agents chart with it, and the
+# nightly pre-record check (_replay_prerecord_check, in ci-eval-pr.sh's own
+# process) reads the release with it. Install a checksum-pinned binary when the
+# image has none; a machine that already has helm on PATH (a developer laptop, a
+# GitHub runner) is left alone.
 HELM_VERSION="v3.21.4"
 HELM_SHA256_LINUX_AMD64="61f88ab166748cb19604d7884cb100ae9ccb13804ddeb98e08af167eacbb6a14"
 HELM_SHA256_LINUX_ARM64="b54c04b4e0b2540bbdc08c17a121dab70e9a2ed0de5705528fec68a5fd3b85a7"
 # get.helm.sh has bad seconds, and a failed transfer here fails a Prow job that
 # had nothing to do with helm.
 readonly HELM_DOWNLOAD_RETRIES=5
+# Bounds on each helm download attempt (curl applies them per try): the
+# pre-record check calls ensure_helm outside its own timeout, so a stalled
+# connection must not hold the nightly.
+readonly HELM_DOWNLOAD_CONNECT_TIMEOUT=20
+readonly HELM_DOWNLOAD_MAX_SECONDS=120
 
 # ─── Cluster credentials ─────────────────────────────────────────────────────
 # get_cluster_credentials retries `gcloud container clusters get-credentials`
@@ -574,24 +581,36 @@ ensure_helm() {
     # Each step is checked here rather than left to the caller's set -e: a
     # caller that runs this as `ensure_helm || true` (the pre-record check)
     # turns errexit off inside it, and an unverified binary must never reach
-    # PATH or the cache. A failed step removes the directory and returns 1.
+    # PATH or the cache. The download, checksum and unpack happen in a private
+    # staging directory beside the cache, and the verified binary is renamed
+    # into place only at the end, so a call killed mid-unpack leaves no
+    # executable helm there, and a failing call removes only its own staging,
+    # never another job's verified helm.
+    local stage
     mkdir -p "$dir" || return 1
-    if ! curl -fsSL --retry "$HELM_DOWNLOAD_RETRIES" --retry-all-errors "https://get.helm.sh/helm-${HELM_VERSION}-linux-${arch}.tar.gz" -o "${dir}/helm.tar.gz"; then
+    if ! stage="$(mktemp -d "${dir}.stage.XXXXXX")"; then
+      echo "ERROR: could not make a staging directory for helm ${HELM_VERSION}." >&2
+      return 1
+    fi
+    if ! curl -fsSL --connect-timeout "$HELM_DOWNLOAD_CONNECT_TIMEOUT" --max-time "$HELM_DOWNLOAD_MAX_SECONDS" \
+      --retry "$HELM_DOWNLOAD_RETRIES" --retry-all-errors \
+      "https://get.helm.sh/helm-${HELM_VERSION}-linux-${arch}.tar.gz" -o "${stage}/helm.tar.gz"; then
       echo "ERROR: could not download helm ${HELM_VERSION}." >&2
-      rm -rf "$dir"
+      rm -rf "$stage"
       return 1
     fi
-    if ! echo "${sha}  ${dir}/helm.tar.gz" | sha256sum -c - >/dev/null; then
+    if ! echo "${sha}  ${stage}/helm.tar.gz" | sha256sum -c - >/dev/null; then
       echo "ERROR: helm ${HELM_VERSION} (${arch}) failed its checksum; not using it." >&2
-      rm -rf "$dir"
+      rm -rf "$stage"
       return 1
     fi
-    if ! tar -xzf "${dir}/helm.tar.gz" -C "$dir" --strip-components=1 "linux-${arch}/helm"; then
+    if ! tar -xzf "${stage}/helm.tar.gz" -C "$stage" --strip-components=1 "linux-${arch}/helm" ||
+      ! mv -f "${stage}/helm" "${dir}/helm"; then
       echo "ERROR: could not unpack helm ${HELM_VERSION}." >&2
-      rm -rf "$dir"
+      rm -rf "$stage"
       return 1
     fi
-    rm -f "${dir}/helm.tar.gz"
+    rm -rf "$stage"
   fi
   export PATH="${dir}:${PATH}"
   echo "Installed helm ${HELM_VERSION} (${arch}) to ${dir}"

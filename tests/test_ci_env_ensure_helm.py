@@ -34,8 +34,23 @@ _FAKES = {
     "curl": textwrap.dedent("""\
         #!/bin/sh
         out=""
+        [ -z "${FAKE_CURL_ARGS:-}" ] || echo "$*" > "$FAKE_CURL_ARGS"
         while [ $# -gt 0 ]; do [ "$1" = "-o" ] && out="$2"; shift; done
         cp "$FAKE_TARBALL" "$out"
+        """),
+    # tar passes through to the system's, unless FAKE_TAR_KILL is set: then it
+    # writes an executable partial helm where it was told to unpack and kills
+    # the shell that called it, as a job killed mid-unpack would be.
+    "tar": textwrap.dedent("""\
+        #!/bin/sh
+        if [ -n "${FAKE_TAR_KILL:-}" ]; then
+          dest=""; prev=""
+          for a in "$@"; do [ "$prev" = "-C" ] && dest="$a"; prev="$a"; done
+          printf '#!/bin/sh\\necho partial\\n' > "$dest/helm"; chmod 755 "$dest/helm"
+          kill -9 "$PPID"
+          exit 1
+        fi
+        exec /usr/bin/tar "$@"
         """),
     "sha256sum": textwrap.dedent(f"""\
         #!{sys.executable}
@@ -46,11 +61,11 @@ _FAKES = {
 }
 
 
-def _tarball(path: pathlib.Path) -> str:
-    """A helm-release-shaped tarball holding linux-amd64/helm; returns its sha256."""
+def _tarball(path: pathlib.Path, member: str = "linux-amd64/helm") -> str:
+    """A helm-release-shaped tarball holding member; returns its sha256."""
     body = b"#!/bin/sh\necho fake-helm\n"
     with tarfile.open(path, "w:gz") as tar:
-        info = tarfile.TarInfo("linux-amd64/helm")
+        info = tarfile.TarInfo(member)
         info.size, info.mode = len(body), 0o755
         tar.addfile(info, io.BytesIO(body))
     return hashlib.sha256(path.read_bytes()).hexdigest()
@@ -73,18 +88,23 @@ class EnsureHelmVerifiesTest(unittest.TestCase):
         self.cache = pathlib.Path(f"/tmp/kube-agents-helm-{self.version}-amd64")
         self.addCleanup(shutil.rmtree, self.cache, True)
 
-    def _run(self, sha: str, errexit: bool) -> subprocess.CompletedProcess:
+    def _run(self, sha: str, errexit: bool, kill_in_tar: bool = False) -> subprocess.CompletedProcess:
         script = (
             ("set -euo pipefail\n" if errexit else "")
             + f'HELM_VERSION="{self.version}"\nHELM_SHA256_LINUX_AMD64="{sha}"\n'
             + 'HELM_SHA256_LINUX_ARM64="unused"\nHELM_DOWNLOAD_RETRIES=1\n'
+            + "HELM_DOWNLOAD_CONNECT_TIMEOUT=20\nHELM_DOWNLOAD_MAX_SECONDS=120\n"
             + lift_function("ensure_helm", _CI_ENV.read_text(), _CI_ENV)
             # The pre-record check's own call shape.
             + '\nensure_helm >&2 || echo "ensure_helm failed"\n'
             + 'command -v helm || echo "no helm"\n'
         )
         # No directory that might hold a real helm: the fakes, then the system's.
-        env = {"PATH": f"{self.bin}:/usr/bin:/bin", "FAKE_TARBALL": str(self.tarball), "HOME": str(self.tmp)}
+        self.curl_args = self.tmp / "curl-args"
+        env = {"PATH": f"{self.bin}:/usr/bin:/bin", "FAKE_TARBALL": str(self.tarball), "HOME": str(self.tmp),
+               "FAKE_CURL_ARGS": str(self.curl_args)}
+        if kill_in_tar:
+            env["FAKE_TAR_KILL"] = "1"
         return subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True, timeout=60)
 
     def test_a_bad_checksum_leaves_no_helm_anywhere(self):
@@ -95,7 +115,48 @@ class EnsureHelmVerifiesTest(unittest.TestCase):
                 self.assertIn("ensure_helm failed", result.stdout)
                 self.assertIn("no helm", result.stdout)
                 self.assertIn("failed its checksum", result.stderr)
-                self.assertFalse(self.cache.exists(), "the unverified download was left in the cache")
+                self.assertFalse((self.cache / "helm").exists(), "the unverified download reached the cache")
+                self._assert_no_staging()
+
+    def _assert_no_staging(self):
+        left = list(self.cache.parent.glob(self.cache.name + ".stage.*"))
+        self.assertEqual(left, [], "a staging directory was left behind")
+
+    def test_a_failed_call_never_removes_what_another_job_put_in_the_cache(self):
+        # Two jobs sharing /tmp: one call's failure must not delete the cache
+        # directory another call is filling or has filled.
+        self.cache.mkdir()
+        (self.cache / "other-job").write_text("x")
+        result = self._run("0" * 64, errexit=False)
+        self.assertIn("ensure_helm failed", result.stdout)
+        self.assertTrue((self.cache / "other-job").exists(), "the failing call removed the shared cache")
+        self._assert_no_staging()
+
+    def test_an_unpack_failure_leaves_no_executable_helm(self):
+        # A tarball without linux-amd64/helm: tar fails, and nothing executable
+        # reaches the cache, so no later call trusts a half-written binary.
+        self.sha = _tarball(self.tarball, member="linux-arm64/helm")
+        result = self._run(self.sha, errexit=False)
+        self.assertIn("ensure_helm failed", result.stdout)
+        self.assertIn("could not unpack", result.stderr)
+        self.assertFalse((self.cache / "helm").exists())
+        self._assert_no_staging()
+
+    def test_a_call_killed_mid_unpack_leaves_nothing_the_next_call_trusts(self):
+        killed = self._run(self.sha, errexit=True, kill_in_tar=True)
+        self.assertNotEqual(killed.returncode, 0, "the fake tar killed the calling shell")
+        self.assertFalse((self.cache / "helm").exists(), "a half-written helm reached the cache")
+        # The next call downloads and verifies again, and uses the real binary.
+        result = self._run(self.sha, errexit=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        helm = result.stdout.split()[-1]
+        self.assertEqual(subprocess.run([helm], capture_output=True, text=True).stdout.strip(), "fake-helm")
+
+    def test_the_download_is_time_bounded(self):
+        self._run(self.sha, errexit=True)
+        args = self.curl_args.read_text().split()
+        self.assertEqual(args[args.index("--max-time") + 1], "120")
+        self.assertEqual(args[args.index("--connect-timeout") + 1], "20")
 
     def test_a_matching_checksum_is_unpacked_and_used(self):
         result = self._run(self.sha, errexit=True)
@@ -103,6 +164,7 @@ class EnsureHelmVerifiesTest(unittest.TestCase):
         self.assertNotIn("ensure_helm failed", result.stdout)
         self.assertIn(str(self.cache / "helm"), result.stdout)
         self.assertFalse((self.cache / "helm.tar.gz").exists())
+        self._assert_no_staging()
 
 
 if __name__ == "__main__":
