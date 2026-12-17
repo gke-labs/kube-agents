@@ -4,8 +4,9 @@ One `k8s-api-proxy` Deployment serves the sandboxes of every tenant. A sandbox h
 credential: its `kubectl` sends a placeholder token, the sandbox runtime's egress gateway replaces
 it with a signed token it mints for that sandbox, and the proxy verifies that token, applies its
 policy and forwards the request with a credential of its own. The flags are described in the
-[module README](../../README.md); this page covers what the deployment around them has to get
-right.
+[module README](../../README.md), and so is
+[what the proxy holds such a caller to](../../README.md#what-the-proxy-holds-each-caller-to); this
+page covers what the deployment around them has to get right.
 
 [`proxy.yaml`](proxy.yaml) holds the Kubernetes objects and is the only file to apply.
 [`egress-rule.yaml`](egress-rule.yaml) lists the values to enter in your gateway's own rule, in no
