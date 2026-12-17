@@ -6387,7 +6387,7 @@
             busy: platformBusy,
             statusText: platformBusy
               ? formatStatusWithTimer(activeTurn)
-              : statusDoor === "gateway"
+              : gatewayDoor()
                 ? "Ready · Listening on the A2A gateway"
                 : "Ready · Listening on Hermes gateway",
             prompt:
@@ -7196,9 +7196,26 @@
         }
       }
 
-      // statusDoor is /api/status's door: "gateway" when the console's turns
-      // and reads go through the A2A gateway, "agent-api" through Hermes.
-      let statusDoor = "";
+      // Where this console's turns go, from /api/status's door: "gateway"
+      // with webConsole.gatewayTurns on, else "agent-api". Parts of the page
+      // that change with it push a hook onto consoleDoorHooks; the first
+      // status can arrive after the first draw, so each hook redraws.
+      let consoleDoor = "agent-api";
+      const consoleDoorHooks = [];
+
+      function gatewayDoor() {
+        return consoleDoor === "gateway";
+      }
+
+      function setConsoleDoor(name) {
+        const next = name === "gateway" ? "gateway" : "agent-api";
+        if (next === consoleDoor) return;
+        consoleDoor = next;
+        for (const hook of consoleDoorHooks) hook();
+      }
+
+      // The roster's idle line names the door (#9348).
+      consoleDoorHooks.push(() => renderRoster());
 
       async function checkStatus() {
         const badge = $("agent-badge");
@@ -7207,8 +7224,8 @@
           const resp = await fetch("/api/status");
           const data = await readBody(resp);
           if (!resp.ok) throw new Error(data.detail || `HTTP ${resp.status}`);
+          setConsoleDoor(data.door);
           badge.title = data.agent ? data.agent.detail : "";
-          statusDoor = data.door || "";
           if (data.agent && data.agent.healthy) {
             badge.className = "badge badge-green";
             label.innerText = "Agent reachable";

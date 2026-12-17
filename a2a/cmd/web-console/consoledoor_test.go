@@ -344,3 +344,27 @@ func TestTheStatusNamesTheDoor(t *testing.T) {
 		t.Fatalf("door on: %q", got.Door)
 	}
 }
+
+// The page learns the door from the status, once: a change runs each hook,
+// and the same door again runs none. Anything else reads as the agent API
+// door.
+func TestThePageTakesTheDoorFromTheStatus(t *testing.T) {
+	script := `let consoleDoor = "agent-api"; const consoleDoorHooks = [];
+` + pageJS(t, "gatewayDoor", "setConsoleDoor") + `
+let runs = 0; consoleDoorHooks.push(() => runs++);
+const out = [];
+setConsoleDoor("gateway"); out.push(gatewayDoor(), runs);
+setConsoleDoor("gateway"); out.push(runs);
+setConsoleDoor("something-else"); out.push(gatewayDoor(), runs);
+setConsoleDoor(undefined); out.push(runs);
+console.log(out.join(","));`
+	if got := runPageJS(t, script); got != "true,1,1,false,2,2" {
+		t.Fatalf("got %q", got)
+	}
+	page := pageSource(t)
+	for _, want := range []string{"let consoleDoor = \"agent-api\";", "const consoleDoorHooks = [];", "setConsoleDoor(data.door);"} {
+		if !strings.Contains(page, want) {
+			t.Errorf("the page lacks %q", want)
+		}
+	}
+}
