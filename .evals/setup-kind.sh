@@ -12,6 +12,8 @@ NS="kubeagents-system"
 # Lift once eval-runner and this script are verified against kind v0.33.0.
 KIND_VERSION="v0.27.0"
 SANDBOX_DOCKERFILE="deploy/sandbox/Dockerfile"
+PLATFORM_DOCKERFILE="deploy/docker/Dockerfile"
+CA_CERT="${EVAL_SERVICE_PORTAL_CA_CERT:-/etc/service-portal/ca/tls.crt}"
 
 export DEBIAN_FRONTEND=noninteractive
 export PATH="/usr/local/bin:$HOME/.local/bin:$PATH"
@@ -44,14 +46,43 @@ for _ in $(seq 1 30); do docker info >/dev/null 2>&1 && break; sleep 2; done
 docker info >/dev/null 2>&1 || { echo "ERROR: Docker daemon not reachable" >&2; exit 1; }
 
 ARCH="$(dpkg --print-architecture)"
+case "${ARCH}" in
+  amd64) ARCH_UPPER="AMD64"; UV_ARCH="x86_64" ;;
+  arm64) ARCH_UPPER="ARM64"; UV_ARCH="aarch64" ;;
+  *) echo "ERROR: unsupported architecture ${ARCH}" >&2; exit 1 ;;
+esac
 KUBECTL_VERSION="$(sed -n 's/^ARG KUBECTL_VERSION=//p' "${SANDBOX_DOCKERFILE}")"
+KUBECTL_SHA256="$(sed -n "s/^ARG KUBECTL_SHA256_${ARCH_UPPER}=//p" "${SANDBOX_DOCKERFILE}")"
 HELM_VERSION="$(sed -n 's/^ARG HELM_VERSION=//p' "${SANDBOX_DOCKERFILE}")"
-[ -n "${KUBECTL_VERSION}" ] || { echo "ERROR: KUBECTL_VERSION not found in ${SANDBOX_DOCKERFILE}" >&2; exit 1; }
-[ -n "${HELM_VERSION}" ] || { echo "ERROR: HELM_VERSION not found in ${SANDBOX_DOCKERFILE}" >&2; exit 1; }
-command -v kind >/dev/null || { curl -fsSL --retry 5 "https://github.com/kubernetes-sigs/kind/releases/download/${KIND_VERSION}/kind-linux-${ARCH}" -o /usr/local/bin/kind && chmod +x /usr/local/bin/kind; }
-command -v kubectl >/dev/null || { curl -fsSL --retry 5 "https://dl.k8s.io/release/v${KUBECTL_VERSION}/bin/linux/${ARCH}/kubectl" -o /usr/local/bin/kubectl && chmod +x /usr/local/bin/kubectl; }
-command -v helm >/dev/null || { retry 4 bash -c "curl -fsSL --retry 5 https://get.helm.sh/helm-v${HELM_VERSION}-linux-${ARCH}.tar.gz | tar -xz -C /tmp" && mv "/tmp/linux-${ARCH}/helm" /usr/local/bin/helm && chmod +x /usr/local/bin/helm; }
-command -v uv >/dev/null || retry 5 bash -c "curl -LsSf --retry 5 https://astral.sh/uv/install.sh | sh"
+UV_VERSION="$(sed -n 's/^ARG UV_VERSION=//p' "${PLATFORM_DOCKERFILE}")"
+UV_SHA256="$(sed -n "s/^ARG UV_SHA256_${ARCH_UPPER}=//p" "${PLATFORM_DOCKERFILE}")"
+for var in KUBECTL_VERSION KUBECTL_SHA256 HELM_VERSION UV_VERSION UV_SHA256; do
+  [ -n "${!var}" ] || { echo "ERROR: ${var} not found in Dockerfile pins" >&2; exit 1; }
+done
+if ! command -v kind >/dev/null; then
+  curl -fsSL --retry 5 --retry-all-errors "https://github.com/kubernetes-sigs/kind/releases/download/${KIND_VERSION}/kind-linux-${ARCH}" -o /usr/local/bin/kind
+  chmod +x /usr/local/bin/kind
+fi
+if ! command -v kubectl >/dev/null; then
+  curl -fsSL --retry 5 --retry-all-errors "https://dl.k8s.io/release/v${KUBECTL_VERSION}/bin/linux/${ARCH}/kubectl" -o /tmp/kubectl
+  printf '%s  %s\n' "${KUBECTL_SHA256}" /tmp/kubectl | sha256sum -c - >>"${LOG_FILE}" 2>&1
+  install -m 0755 /tmp/kubectl /usr/local/bin/kubectl
+  rm -f /tmp/kubectl
+fi
+if ! command -v helm >/dev/null; then
+  curl -fsSL --retry 5 --retry-all-errors "https://get.helm.sh/helm-v${HELM_VERSION}-linux-${ARCH}.tar.gz" -o /tmp/helm.tar.gz
+  curl -fsSL --retry 5 --retry-all-errors "https://get.helm.sh/helm-v${HELM_VERSION}-linux-${ARCH}.tar.gz.sha256sum" -o /tmp/helm.tar.gz.sha256sum
+  printf '%s  /tmp/helm.tar.gz\n' "$(awk '{print $1}' /tmp/helm.tar.gz.sha256sum)" | sha256sum -c - >>"${LOG_FILE}" 2>&1
+  tar -xzf /tmp/helm.tar.gz -C /tmp "linux-${ARCH}/helm"
+  install -m 0755 "/tmp/linux-${ARCH}/helm" /usr/local/bin/helm
+  rm -rf /tmp/helm.tar.gz /tmp/helm.tar.gz.sha256sum "/tmp/linux-${ARCH}"
+fi
+if ! command -v uv >/dev/null; then
+  curl -fsSL --retry 5 --retry-all-errors "https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/uv-${UV_ARCH}-unknown-linux-musl.tar.gz" -o /tmp/uv.tar.gz
+  printf '%s  %s\n' "${UV_SHA256}" /tmp/uv.tar.gz | sha256sum -c - >>"${LOG_FILE}" 2>&1
+  tar -C /usr/local/bin --strip-components=1 --no-same-owner -xzf /tmp/uv.tar.gz "uv-${UV_ARCH}-unknown-linux-musl/uv" "uv-${UV_ARCH}-unknown-linux-musl/uvx"
+  rm -f /tmp/uv.tar.gz
+fi
 
 echo "==> [t=${SECONDS}s] creating kind cluster ${CLUSTER}" | tee -a "${LOG_FILE}"
 if ! grep -qx "${CLUSTER}" <<<"$(kind get clusters 2>/dev/null)"; then
@@ -64,20 +95,30 @@ if [ -n "${EVAL_KIND_TRUST_SCRIPT:-}" ] && [ -f "${EVAL_KIND_TRUST_SCRIPT}" ]; t
   echo "==> [t=${SECONDS}s] applying service portal CA trust" | tee -a "${LOG_FILE}"
   sh "${EVAL_KIND_TRUST_SCRIPT}" "${CLUSTER}" >>"${LOG_FILE}" 2>&1
   # Exclude pods created by *-a2a-gateway from hostPath CA injection so they pass kube-agents-a2a-gateway-pod ValidatingAdmissionPolicy.
-  kubectl --context "${CTX}" patch mutatingadmissionpolicy.v1alpha1.admissionregistration.k8s.io service-portal-ca-trust --type=json \
-    -p '[{"op":"add","path":"/spec/matchConditions/-","value":{"name":"exclude-a2a-gateway-session-pods","expression":"!(request.userInfo.username.startsWith(\"system:serviceaccount:\") && request.userInfo.username.split(\":\")[3].endsWith(\"-a2a-gateway\"))"}}]' >>"${LOG_FILE}" 2>&1
+  if [ -f "${CA_CERT}" ] && conds="$(kubectl --context "${CTX}" get mutatingadmissionpolicy.v1alpha1.admissionregistration.k8s.io service-portal-ca-trust -o jsonpath='{.spec.matchConditions[*].name}' 2>/dev/null)"; then
+    case " ${conds} " in
+      *" exclude-a2a-gateway-session-pods "*) ;;
+      *)
+        kubectl --context "${CTX}" patch mutatingadmissionpolicy.v1alpha1.admissionregistration.k8s.io service-portal-ca-trust --type=json \
+          -p '[{"op":"add","path":"/spec/matchConditions/-","value":{"name":"exclude-a2a-gateway-session-pods","expression":"!(request.userInfo.username.startsWith(\"system:serviceaccount:\") && request.userInfo.username.split(\":\").size() == 4 && request.userInfo.username.split(\":\")[2] == request.namespace && request.userInfo.username.split(\":\")[3].endsWith(\"-a2a-gateway\"))"}}]' >>"${LOG_FILE}" 2>&1
+        ;;
+    esac
+  fi
 fi
 
 [ -n "${EVAL_IMAGE_REGISTRY:-}" ] || { echo "ERROR: EVAL_IMAGE_REGISTRY is not set" >&2; exit 1; }
 TAG="${EVAL_PREBUILD_INPUT_HASH:+src-${EVAL_PREBUILD_INPUT_HASH:0:16}}"
 TAG="${TAG:-$(git -c safe.directory='*' rev-parse --short HEAD)}"
+AGENT_MODEL="${EVAL_MODEL:-${MODEL_DEFAULT_NAME:-gemini-3.8-flash}}"
+AGENT_MODEL="${AGENT_MODEL#google/}"
 
 KEY_DIR="$(umask 077 && mktemp -d)"
-API_SERVER_KEY="$(openssl rand -hex 32)"
+printf '%s' "$(openssl rand -hex 32)" >"${KEY_DIR}/api_server_key"
+printf '%s' "${GEMINI_API_KEY:-service-portal-placeholder}" >"${KEY_DIR}/gemini_api_key"
 ssh-keygen -q -t ed25519 -N '' -C "kube-agents kind sandbox" -f "${KEY_DIR}/id_sandbox"
 
 EXTRA_HELM_ARGS=()
-[ -f /etc/service-portal/ca/tls.crt ] && EXTRA_HELM_ARGS+=(--set "litellm.networkPolicy=false")
+[ -f "${CA_CERT}" ] && EXTRA_HELM_ARGS+=(--set "litellm.networkPolicy=false")
 [ -n "${EVAL_MAX_SESSIONS:-}" ] && EXTRA_HELM_ARGS+=(--set "platformAgent.harness.tuning.maxSessions=${EVAL_MAX_SESSIONS}")
 
 echo "==> [t=${SECONDS}s] installing kube-agents chart (registry=${EVAL_IMAGE_REGISTRY}/kube-agents, tag=${TAG})" | tee -a "${LOG_FILE}"
@@ -96,12 +137,12 @@ helm --kube-context "${CTX}" upgrade --install kube-agents ./charts/kube-agents 
   --set "platformAgent.harness.hermes.dashboardEnabled=false" \
   --set "platformAgent.harness.tuning.busReplicas=1" \
   --set "platformAgent.credentials.create=true" \
-  --set-string "platformAgent.credentials.data.API_SERVER_KEY=${API_SERVER_KEY}" \
-  --set-string "platformAgent.credentials.data.GEMINI_API_KEY=${GEMINI_API_KEY:-service-portal-placeholder}" \
+  --set-file "platformAgent.credentials.data.API_SERVER_KEY=${KEY_DIR}/api_server_key" \
+  --set-file "platformAgent.credentials.data.GEMINI_API_KEY=${KEY_DIR}/gemini_api_key" \
   --set-file "platformAgent.credentials.data.SANDBOX_SSH_PRIVATE_KEY=${KEY_DIR}/id_sandbox" \
   --set-file "platformAgent.credentials.data.SANDBOX_SSH_PUBLIC_KEY=${KEY_DIR}/id_sandbox.pub" \
   --set-string "litellm.modelProvider=gemini" \
-  --set-string "litellm.modelDefaultName=${MODEL_DEFAULT_NAME:-gemini-3.8-flash}" \
+  --set-string "litellm.modelDefaultName=${AGENT_MODEL}" \
   --set "litellm.replicaCount=1" \
   --set-string "litellm.resources.requests.memory=256Mi" \
   --set-string "litellm.resources.limits.memory=1Gi" \

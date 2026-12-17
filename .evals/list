@@ -9,14 +9,28 @@ import yaml
 # live-verified eval-runner runs; lift once verified on ubuntu:26.04 with
 # docker.io and docker-buildx.
 SANDBOX_IMAGE = "ubuntu:24.04"
-AGENT_CLUSTER_PLACEHOLDER_PREFIX = "{{AGENT_CLUSTER_"
+UNSUPPORTED_PLACEHOLDERS = ("{{AGENT_CLUSTER_", "{{PROJECT_ID}}")
 CAP2_TASK = "session-front-door-cap-busy-notice"
 API_TASK = "chat-question-typed-answer-fresh-session"
 SKIP_TASKS = {
     CAP2_TASK,
     API_TASK,
+    # Tasks that need pre-seeded fleet/board/GitOps/GCP state or run multi-cluster benchmarks.
+    "board-listing-spill-read-not-delegated",
+    "chat-routing-fleet-question",
+    "chat-routing-fleet-question-sized",
+    "inspect-repository-unmanaged-and-context-read",
+    "observability-trace-latency-brokered",
+    "observability-watcher-scrape-state",
+    "scope-second-project-denied",
+    "session-burst-cluster-reads",
+    "vcs-forge-cli-request-uses-the-verbs",
+    "vcs-history-only-fact",
 }
-FORGE_VERIFIERS = {
+EXTERNAL_VERIFIERS = {
+    "audit_report_stored",
+    "board_count_in_reply",
+    "board_latest_in_reply",
     "broker_vcs_request",
     "ledger_issue_contains",
     "pull_request_opened",
@@ -29,21 +43,21 @@ FORGE_VERIFIERS = {
 }
 
 
-def has_forge_verifier(obj):
+def has_external_verifier(obj):
     if isinstance(obj, dict):
-        return obj.get("type") in FORGE_VERIFIERS or any(has_forge_verifier(v) for v in obj.values())
+        return obj.get("type") in EXTERNAL_VERIFIERS or any(has_external_verifier(v) for v in obj.values())
     if isinstance(obj, list):
-        return any(has_forge_verifier(v) for v in obj)
+        return any(has_external_verifier(v) for v in obj)
     return False
 
 
-def has_agent_cluster_placeholder(obj):
+def has_unsupported_placeholder(obj):
     if isinstance(obj, str):
-        return AGENT_CLUSTER_PLACEHOLDER_PREFIX in obj
+        return any(p in obj for p in UNSUPPORTED_PLACEHOLDERS)
     if isinstance(obj, dict):
-        return any(has_agent_cluster_placeholder(v) for v in obj.values())
+        return any(has_unsupported_placeholder(v) for v in obj.values())
     if isinstance(obj, list):
-        return any(has_agent_cluster_placeholder(v) for v in obj)
+        return any(has_unsupported_placeholder(v) for v in obj)
     return False
 
 
@@ -58,12 +72,13 @@ def is_kind_task(path):
         or task.get("expected_fail")
         or task.get("scope_exclude")
         or task.get("scope_hold")
+        or task.get("audit_streams")
         or task.get("requires_route")
     ):
         return False
-    if has_agent_cluster_placeholder(task):
+    if has_unsupported_placeholder(task):
         return False
-    return not has_forge_verifier(task)
+    return not has_external_verifier(task)
 
 
 def make_eval(case_id, prefix=()):
@@ -71,7 +86,8 @@ def make_eval(case_id, prefix=()):
         "id": f"kube-agents/{case_id}",
         "spec": f"bench/tasks/{case_id}/task.yaml",
         "command": [*prefix, "bash", ".evals/run-kind-case.sh", case_id],
-        "timeoutSeconds": 1200,
+        # Above KubeAgentsHarness's 1800s default timeouts so results.json and logs are flushed.
+        "timeoutSeconds": 2100,
     }
 
 

@@ -16,9 +16,17 @@ if [ "${AGENT_TRANSPORT}" = "inject" ]; then
   AGENT_INJECT_TOKEN="$(kubectl --context "${CTX}" -n "${NS}" get secret platform-agent-a2a-inject -o go-template='{{index .data "token" | base64decode}}')"
   export AGENT_INJECT_TOKEN
 fi
-export JUDGE_PROVIDER="gemini"
-export JUDGE_MODEL="${MODEL_DEFAULT_NAME:-gemini-3.8-flash}"
-export AGENT_API_KEY="${GEMINI_API_KEY:-service-portal-placeholder}"
+if AGENT_A2A_DOOR_TOKEN="$(kubectl --context "${CTX}" -n "${NS}" get secret platform-agent-a2a-door -o go-template='{{index .data "token" | base64decode}}' 2>/dev/null)" && [ -n "${AGENT_A2A_DOOR_TOKEN}" ]; then
+  export AGENT_A2A_DOOR_TOKEN
+fi
+AGENT_MODEL="${EVAL_MODEL:-${MODEL_DEFAULT_NAME:-gemini-3.8-flash}}"
+export MODEL_DEFAULT_NAME="${AGENT_MODEL#google/}"
+export GEMINI_API_KEY="${GEMINI_API_KEY:-service-portal-placeholder}"
+export JUDGE_API_KEY="${JUDGE_API_KEY:-${GEMINI_API_KEY}}"
+export JUDGE_PROVIDER="${JUDGE_PROVIDER:-gemini}"
+# Keep judge model independent of the evaluated agent model (matches hack/ci-eval-pr.sh).
+export JUDGE_MODEL="${JUDGE_MODEL_OVERRIDE:-${JUDGE_MODEL:-gemini-3.8-flash}}"
+export AGENT_API_KEY="${GEMINI_API_KEY}"
 export BENCH_TF_ROOT="./tf" PROJECT_ID="${GOOGLE_CLOUD_PROJECT:-kind}" CLUSTER_NAME="kind"
 
 rm -rf bench/results

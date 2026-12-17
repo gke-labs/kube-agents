@@ -6,8 +6,17 @@ export DOCKER_BUILDKIT=1
 
 [ -n "${EVAL_IMAGE_REGISTRY:-}" ] || { echo "EVAL_IMAGE_REGISTRY is not set" >&2; exit 1; }
 
-apt-get update -qq
-apt-get install -y -qq --no-install-recommends ca-certificates docker.io docker-buildx git >/dev/null
+retry() {
+  local max="$1" n=1; shift
+  until "$@"; do
+    [ "$n" -ge "$max" ] && return 1
+    sleep $((n * 2))
+    n=$((n + 1))
+  done
+}
+
+retry 4 apt-get update -qq
+retry 4 apt-get install -y -qq --no-install-recommends ca-certificates docker.io docker-buildx git >/dev/null
 
 for _ in $(seq 1 30); do
   docker info >/dev/null 2>&1 && break
@@ -19,6 +28,7 @@ TAG="${EVAL_PREBUILD_INPUT_HASH:+src-${EVAL_PREBUILD_INPUT_HASH:0:16}}"
 TAG="${TAG:-$(git -c safe.directory='*' rev-parse --short HEAD)}"
 PLATFORM="linux/$(docker version --format '{{.Server.Arch}}')"
 HERMES_AGENT_TAG="$(sed -n 's/^HERMES_AGENT_TAG=//p' tags.env)"
+[ -n "${HERMES_AGENT_TAG}" ] || { echo "HERMES_AGENT_TAG not found in tags.env" >&2; exit 1; }
 
 build_and_push() {
   local name="$1"; shift
@@ -26,7 +36,7 @@ build_and_push() {
   local cache_args=()
   if [ -n "${EVAL_BUILDKIT_CACHE_REPO:-}" ]; then
     cache_args+=(--cache-from "type=registry,ref=${EVAL_BUILDKIT_CACHE_REPO}:${name}")
-    [ "${EVAL_BUILDKIT_CACHE_MODE:-read-only}" = "read-write" ] && cache_args+=(--cache-to "type=registry,ref=${EVAL_BUILDKIT_CACHE_REPO}:${name},mode=max")
+    [ "${EVAL_BUILDKIT_CACHE_MODE:-read-only}" = "read-write" ] && cache_args+=(--cache-to "type=registry,ref=${EVAL_BUILDKIT_CACHE_REPO}:${name},mode=max,ignore-error=true")
     docker buildx build --load --platform "${PLATFORM}" "${cache_args[@]}" -t "${ref}" "$@"
   else
     docker build --platform "${PLATFORM}" -t "${ref}" "$@"
