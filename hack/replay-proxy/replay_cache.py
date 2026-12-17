@@ -107,6 +107,11 @@ ENTRY_DIAG_SETTINGS_HASH = "diag_settings_hash"
 ENTRY_RECORDED_BY = "recorded_by"
 ENTRY_RECORDED_AT = "recorded_at"
 ENTRY_NORMALIZER_VERSION = "normalizer_version"
+# The LiteLLM config checksum and image the answer was recorded under, never
+# part of a key: with the answer key (litellm_key.py) an answer can be served
+# under another config, and the served line carries these beside its own.
+ENTRY_LITELLM_CONFIG_CHECKSUM = "litellm_config_checksum"
+ENTRY_LITELLM_IMAGE = "litellm_image"
 # Whether every assistant message in the recorded request was silent (no
 # words, thinking or reasoning), as replay_proxy.answers_silent reads the raw
 # request: an answer slot serves the entry only then. Absent from entries

@@ -1178,3 +1178,230 @@ def test_a_click_after_an_error_answer_that_is_not_of_a_standby_is_not_sent_agai
     assert "the reply to the click was lost" not in reason
     assert door.calls[CLICK_POST] == 1 and respawns == []
     assert _cancelled(door) == [FIRST_TASK]
+
+
+# --- the optional confirm field ---------------------------------------------
+
+CONFIRM = "yes"
+CLICK_WITH_CONFIRM = f"{CLICK}confirm: {CONFIRM}\n"
+CONFIRM_TASK = "task-confirm"
+CONFIRM_ANSWER = "Opened the pull request."
+
+
+def test_the_confirm_field_parses_and_is_empty_by_default():
+    assert option_click.parse(CLICK).confirm == ""
+    assert option_click.parse(CLICK_WITH_CONFIRM) == option_click.Click(report=REPORT, click=REPLY, confirm=CONFIRM)
+
+
+@pytest.mark.parametrize(
+    ("prompt", "why"),
+    [
+        (f"{CLICK}confirm:\n", "confirm is empty"),
+        (f"{CLICK}confirm: yes\nconfirm: yes\n", "confirm is given twice"),
+        (f"{CLICK_WHILE_RUNNING}confirm: yes\n", "confirm and running are both given"),
+    ],
+    ids=["empty-confirm", "confirm-given-twice", "confirm-beside-running"],
+)
+def test_a_confirm_that_says_nothing_or_has_no_answer_to_confirm_is_refused(prompt, why):
+    """A click while a task runs is refused and opens no turn, so a confirm
+    beside ``running:`` has no answer to follow. An empty line is no confirm."""
+    with pytest.raises(ValueError, match=why):
+        option_click.parse(prompt)
+
+
+def _confirm_turn(**metadata: Any) -> AgentResult:
+    return AgentResult(
+        output=CONFIRM_ANSWER,
+        trajectory=[{"name": "a2a.status-update", "args": {"state": "completed", "task": CONFIRM_TASK}}],
+        tokens={},
+        errors=[],
+        metadata={
+            "final_message": CONFIRM_ANSWER,
+            "task_id": CONFIRM_TASK,
+            "terminal_state": inject.STATE_COMPLETED,
+            "outcome": inject.OUTCOME_TERMINAL,
+            **metadata,
+        },
+    )
+
+
+def _answer_the_confirm(monkeypatch: pytest.MonkeyPatch, door: _Door, answer: AgentResult) -> list[tuple[str, Any, int]]:
+    """Let the stub door run the click, and answer each later message with
+    ``answer``. Returns what was sent after the click: the text, its follow-up
+    and the count of submissions that the door had at that time."""
+    sent: list[tuple[str, Any, int]] = []
+    real = harness.KubeAgentsHarness._execute_inject
+
+    def execute(self, prompt, *, follow_up=None):
+        if follow_up is not None and follow_up.clicked:
+            return real(self, prompt, follow_up=follow_up)
+        sent.append((prompt, follow_up, len(door.submissions)))
+        return answer
+
+    monkeypatch.setattr(harness.KubeAgentsHarness, "_execute_inject", execute)
+    return sent
+
+
+def test_the_confirm_is_one_more_message_after_the_answer_to_the_click(door, monkeypatch):
+    """Exactly one more message, on the click's conversation, with the run's
+    identity, sent after the click turn ended. The answer of that last turn is
+    the deliverable, and the plant's entry stays first."""
+    sent = _answer_the_confirm(monkeypatch, door, _confirm_turn())
+    got = _run(CLICK_WITH_CONFIRM)
+    assert not got.errors, got.errors
+    conversation = inject.conversation_key(RUN_ID, CASE_ID, REPETITION)
+    assert sent == [
+        (
+            CONFIRM,
+            harness._InjectFollowUp(
+                conversation=conversation,
+                run_id=RUN_ID,
+                case_id=CASE_ID,
+                repetition=REPETITION,
+                suffix=harness.pushed_report.CONFIRM_SUFFIX,
+            ),
+            # The door had the click, and only the click, before the confirm went.
+            1,
+        )
+    ]
+    assert [request["text"] for request in door.submissions] == [REPLY]
+    assert got.output == CONFIRM_ANSWER
+    assert got.metadata["task_id"] == CONFIRM_TASK
+    assert got.metadata[option_click.METADATA_KEY] == {
+        "click_final_message": OPTION_B_ANSWER,
+        "click_task_id": CLICK_TASK,
+    }
+    assert got.trajectory[0]["name"] == planted_report.PLANTED_ENTRY
+    assert got.trajectory[-1]["args"]["task"] == CONFIRM_TASK
+    # The record says that the confirm went: one entry, behind the click turn and in front of its own turn.
+    names = [e["name"] for e in got.trajectory]
+    assert names.count(harness.pushed_report.CONFIRM_ENTRY) == 1
+    step = got.trajectory[names.index(harness.pushed_report.CONFIRM_ENTRY)]
+    assert (step["status"], step["args"]) == ("completed", {"conversation": conversation, "after_task": CLICK_TASK})
+    assert names.index(harness.pushed_report.CONFIRM_ENTRY) == len(names) - 2
+    # The cards of the session are read one time, after the last turn.
+    assert door.session_reads == [board.api_session_id(CONTEXT_ID)]
+
+
+def test_with_a_confirm_the_cards_are_waited_on_after_the_last_turn(door, monkeypatch):
+    """The yes is what starts the work: the wait reads the cards after the
+    confirm turn and adds what they did to that turn's result. The merge
+    learns that this wait read the cards of the session."""
+    confirm = _confirm_turn()
+    _answer_the_confirm(monkeypatch, door, confirm)
+    waits: list[tuple[AgentResult, str]] = []
+    covered: list[bool] = []
+    real_merge = option_click.merge
+
+    def wait(self, result, session_id, *, delegation_timeout, poll_interval):
+        waits.append((result, session_id))
+        return True
+
+    def merge(click, confirm, planted, confirm_step, *, confirm_wait_covered_session=False):
+        covered.append(confirm_wait_covered_session)
+        return real_merge(click, confirm, planted, confirm_step, confirm_wait_covered_session=confirm_wait_covered_session)
+
+    monkeypatch.setattr(harness.KubeAgentsHarness, "_await_delegated_cards", wait)
+    monkeypatch.setattr(harness.option_click, "merge", merge)
+    got = _run(CLICK_WITH_CONFIRM)
+    assert not got.errors, got.errors
+    assert waits == [(confirm, board.api_session_id(CONTEXT_ID))]
+    assert covered == [True]
+
+
+def test_a_completed_click_turn_read_off_the_stream_is_infrastructure_and_gets_no_confirm(door, monkeypatch):
+    """The relay can still hold the record of the click turn, so no message
+    goes. The click turn got no card wait: the cards of its session are
+    cleaned before the run ends as infrastructure."""
+    sent = _answer_the_confirm(monkeypatch, door, _confirm_turn())
+    cleaned: list[str] = []
+    real = harness.KubeAgentsHarness._execute_inject
+
+    def off_the_stream(self, prompt, *, follow_up=None):
+        result = real(self, prompt, follow_up=follow_up)
+        if follow_up is not None and follow_up.clicked:
+            result.metadata["outcome"] = inject.OUTCOME_STREAM_TERMINAL
+        return result
+
+    monkeypatch.setattr(harness.KubeAgentsHarness, "_execute_inject", off_the_stream)
+    monkeypatch.setattr(harness.KubeAgentsHarness, "_clean_session_cards", lambda self, context_id: cleaned.append(context_id))
+    reason = _infra(_run(CLICK_WITH_CONFIRM))
+    assert sent == []
+    assert DIRECTIVE in reason and "the confirm could not be sent on its record" in reason
+    assert cleaned == [CONTEXT_ID]
+    assert door.session_reads == []
+
+
+def test_a_click_turn_that_did_not_complete_gets_no_confirm(door, monkeypatch):
+    """With no answer of the click turn there is nothing to confirm: the run
+    is the click turn, and an error says that no confirm went."""
+    sent = _answer_the_confirm(monkeypatch, door, _confirm_turn())
+    real = harness.KubeAgentsHarness._execute_inject
+
+    def failed_click(self, prompt, *, follow_up=None):
+        result = real(self, prompt, follow_up=follow_up)
+        if follow_up is not None and follow_up.clicked:
+            result.metadata["terminal_state"] = inject.STATE_FAILED
+        return result
+
+    monkeypatch.setattr(harness.KubeAgentsHarness, "_execute_inject", failed_click)
+    got = _run(CLICK_WITH_CONFIRM)
+    assert sent == []
+    assert any(DIRECTIVE in e and "the click turn ended failed, so no confirm was sent" in e for e in got.errors)
+    assert got.metadata["task_id"] == CLICK_TASK
+    assert got.trajectory[0]["name"] == planted_report.PLANTED_ENTRY
+    # The entry is the last one and in error, so a case that requires the confirm fails.
+    assert (got.trajectory[-1]["name"], got.trajectory[-1]["status"]) == (harness.pushed_report.CONFIRM_ENTRY, "error")
+    # The run is the click turn of today: its session's cards still get the wait.
+    assert door.session_reads == [board.api_session_id(CONTEXT_ID)]
+
+
+def test_a_click_with_no_confirm_sends_the_click_alone(door, monkeypatch):
+    """The control of the test above: with no ``confirm:`` line no later
+    message goes, and the result has no key of the confirm."""
+    sent = _answer_the_confirm(monkeypatch, door, _confirm_turn())
+    got = _run(CLICK)
+    assert not got.errors, got.errors
+    assert sent == []
+    assert got.output == OPTION_B_ANSWER
+    assert option_click.METADATA_KEY not in got.metadata
+
+
+def test_an_infra_failed_confirm_after_a_click_is_the_runs_infra_failure(door, monkeypatch):
+    infra = harness._infra_failure("the inject exchange failed: tunnel died")
+    sent = _answer_the_confirm(monkeypatch, door, infra)
+    cleaned: list[str] = []
+    monkeypatch.setattr(harness.KubeAgentsHarness, "_clean_session_cards", lambda self, context_id: cleaned.append(context_id))
+    got = _run(CLICK_WITH_CONFIRM)
+    assert len(sent) == 1
+    assert got is infra
+    # No wait for cards follows a run that is infrastructure. The click turn
+    # got none either, so the cards of its session are cleaned.
+    assert door.session_reads == []
+    assert cleaned == [CONTEXT_ID]
+
+
+def test_merge_puts_the_plant_first_and_grades_the_confirm_turn():
+    click = AgentResult(
+        output=OPTION_B_ANSWER,
+        trajectory=[{"name": "a2a.status-update", "args": {"task": CLICK_TASK}}],
+        tokens={"total": 2},
+        errors=["of the click"],
+        metadata={"final_message": OPTION_B_ANSWER, "task_id": CLICK_TASK},
+    )
+    confirm = _confirm_turn()
+    confirm.tokens = {"total": 3}
+    confirm.errors.append("of the confirm")
+    planted = option_click.planted_entry("inject", "c", ROOT, PLANT_ID)
+    step = harness.pushed_report.confirm_entry("c", CLICK_TASK)
+    merged = option_click.merge(click, confirm, planted, step)
+    assert [e["name"] for e in merged.trajectory] == [
+        planted_report.PLANTED_ENTRY, "a2a.status-update", harness.pushed_report.CONFIRM_ENTRY, "a2a.status-update",
+    ]
+    assert [e["args"].get("task") for e in merged.trajectory if e["name"] == "a2a.status-update"] == [
+        CLICK_TASK, CONFIRM_TASK,
+    ]
+    assert merged.output == CONFIRM_ANSWER
+    assert merged.errors == ["of the click", "of the confirm"]
+    assert merged.tokens == {"total": 5}
+    assert "pushed_report" not in merged.metadata

@@ -1014,8 +1014,8 @@ grow a lane-only seat.
 The validated-capabilities suite, the cases behind the validated-capabilities page, has no list under
 `hack/eval/`: each case is a top-level case under `bench/tasks/` whose task file carries the
 bare line `suite: validated-capabilities`, that line is its registration, and `EVAL_TIER=validated-capabilities` in
-`hack/ci-eval-pr.sh` runs those cases alone, in sections by their `suite_part: N` line under `EVAL_VALIDATED_CAPABILITIES_PART`,
-one Prow periodic per section, on a Saturday and Sunday cron and on Rerun from Deck. The script refuses a suite
+`hack/ci-eval-pr.sh` runs those cases alone, all of them in each of six Prow periodics (`EVAL_VALIDATED_CAPABILITIES_PART=all`; a `suite_part: N` line
+still names a section the variable can select), on a Saturday cron with a Sunday backup and on Rerun from Deck. The script refuses a suite
 case that is also in `presubmit-cases.txt` or `nightly-cases.txt`, and `scripts/validate_bench_cases.py`
 refuses any other spelling of the two lines, so a case holds one record on one lane. The roster
 above never reaches it: the blocking roster is a subset of the presubmit, so rung 4 is disarmed on

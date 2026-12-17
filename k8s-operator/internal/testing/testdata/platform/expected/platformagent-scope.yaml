@@ -1762,7 +1762,7 @@ spec:
             - name: A2A_TIERS_FILE
               value: /etc/a2a-tiers/tiers.json
             - name: AUDIT_REPORT_STORE_URL
-              value: http://platformagent-report-store.kubeagents-system.svc:8700
+              value: http://platformagent-report-store.kubeagents-system.svc.cluster.local:8700
             - name: AUDIT_REPORT_STORE_TOKEN_FILE
               value: /var/run/secrets/kubeagents/audit-report-store/token
             - name: CREDENTIAL_PROXY_REPORT_PROFILES
