@@ -238,10 +238,10 @@ another `busReplicas` change while one runs.
   and web logins drop, and the gateway and bridge cannot publish), the operator's pods
   snapshot every stream to a one-pod staging volume, a pod with no bus identity digests the
   snapshots, the operator deletes the single server's streams (the snapshot holds them), the bus renders three servers, and the operator's restore pod restores each
-  stream, checked against the operator's policy for it before and after (a failed attempt is
+  stream in order, checked against the operator's policy for it before and after (an attempt that fails partway is
   retried only after the server's cleanup of it has had time to run, and every restored stream
-  is checked to be still there at the end), raises it to three replicas, and waits (up to 5 minutes for all streams) until every replica is
-  current and every restored durable consumer answers from its leader. Each stream comes back
+  is checked to be still there at the end), raises it to three replicas, and waits (up to 5 minutes of post-raise wait across all streams) until every replica is
+  current at or above the snapshot's last sequence and every restored durable consumer answers from its leader — immediately deleting, restoring again at one replica, and raising again any stream whose replicas settle below that sequence, within the stream's 30 total restore attempts — before restoring the next stream. Each stream comes back
   at the rendered `max_bytes` and `max_age`, and its `max_consumers` is widened to the render's
   but never narrowed: JetStream fixes it when a stream is created, so the restore is the one
   moment it can grow, and a wider stream's consumers must still fit (amended 11/18). The way
@@ -670,7 +670,8 @@ Eleven KV buckets ride the same JetStream deployment:
 - `SCHEDULE_THREADS` - the thread each schedule posts into for one UTC day, keyed
   `<jobKey>.<YYYY-MM-DD>` in the home channel and, in a schedule's destination, the same
   with a digest of the platform and channel after it, so a gateway failover keeps posting
-  into the day's thread. The first post of a day claims the key with a create before it posts, so two
+  into the day's thread. The thread of an alert route's run is keyed `<jobKey>` alone, with
+  no date. The first post of a key claims it with a create before it posts, so two
   replicas overlapping on it open one thread. The gateway is its only reader and writer
   by grant, with STREAM.INFO and DIRECT.GET on `KV_SCHEDULE_THREADS` and no consumer verb.
   A 48-hour max age (`--ttl=48h`), a 4KiB value cap and an 8MiB bucket cap. Provision and
@@ -693,7 +694,8 @@ Eleven KV buckets ride the same JetStream deployment:
   but schedule), the same record `SCHEDULED_REPORTS` holds, keyed `<jobKey>.<taskID>`. It is
   a separate bucket because both are discard=new: a burst of event runs fills this one and
   refuses its own later records, never a schedule's; full, it keeps its oldest records until they
-  age out. The gateway is its only reader and
+  age out. The delivery record of an alert route's run with a chat delivery is kept here too,
+  and the gateway updates it in place. The gateway is its only reader and
   writer by grant, with STREAM.INFO, DIRECT.GET, and CONSUMER.CREATE and CONSUMER.DELETE on
   `KV_EVENT_REPORTS`, for the console's `#alerts` read. A 14-day max age (`--ttl=336h`), a 256KiB value cap and a 64MiB bucket cap.
   Provision and seed hold CREATE and INFO on it for the info-then-add guard.
@@ -782,14 +784,16 @@ split into `agent` and `bridge`, and neither holds the other's streams.
 Five of those static users are permanent - the callout, which cannot authenticate
 through itself; `web` and `console`, because a browser never can; `sys`, which is a
 human rather than a workload; and `bridge`, for a reason worth stating because it looks
-like an omission. The callout keys its map on the ServiceAccount username `TokenReview`
-returns, and a sidecar shares its pod's ServiceAccount. A token presented by the bridge
-would therefore resolve to the `agent` entry rendered for the container beside it, and
+like an omission. The callout resolves the ServiceAccount username `TokenReview`
+returns, and a sidecar shares its pod's ServiceAccount. A token for the bus audience
+presented by the bridge would therefore resolve to the `agent` entry rendered for the
+container beside it, and
 each would hold the union of the two grant sets - `worker` rebuilt under a new name,
 arrived at by moving the bridge onto the mechanism meant to narrow it. `Narrowing` does
-not help: it is pod-scoped, and both workloads are in the same pod. The bridge gets a
-token when it stops sharing a pod with the agent, which is the same event that retires
-it. The rest are waiting on something nameable. The single source for all of it - the
+not help: it is pod-scoped, and both workloads are in the same pod. An extra audience
+projected into the bridge alone would separate them (see "Extra audiences" below), but the
+bridge retires when it stops sharing a pod with the agent, so the password stays until
+then. The rest are waiting on something nameable. The single source for all of it - the
 config's APP and `$SYS` static user blocks, the callout's map, and the `NATS_USER` a
 client is handed so it can set its inbox prefix - is `platformagent_a2a_identities.go`;
 before the callout those three lived in a config string, a Secret and a container env
@@ -1242,7 +1246,8 @@ Layout:
 The callout reads an identity-to-permissions map rendered by the operator (**amended
 8/24** for the subagent framework; **amended 9/4** to what ships): one entry per
 callout-authenticated principal, keyed by the ServiceAccount as TokenReview spells it
-(`system:serviceaccount:<namespace>:<name>`), rendered into ConfigMap
+(`system:serviceaccount:<namespace>:<name>`; **amended 12/15:** and by the token's
+audience, see "Extra audiences" below), rendered into ConfigMap
 `<agent>-a2a-authmap` under key `identities.json`. **Amended 9/8:** that is now two
 entries - the provisioning Job and the session principal. **Amended 9/15:** three, the
 platform agent container having joined them when `worker` was retired. **Amended 9/9:**
@@ -1251,7 +1256,9 @@ same reason the others are, and keying the only read grant on the capability sto
 ServiceAccount rather than to a password is the point. The agent container's entry is
 keyed on the agent's own ServiceAccount and carries the blackboard grants and nothing
 else. The bridge sidecar is **not** among them and cannot be, for the ServiceAccount
-reason in the status section above: it would key to the agent's entry. Nor is the
+reason in the status section above: it would key to the agent's entry (**amended 12/15:**
+on the bus audience; an extra audience mounted into the bridge alone would not, but
+nothing renders one). Nor is the
 gateway - also a static `nats.conf` user for now - and there is no audit exporter or
 janitor yet. **Amended 11/16 (#5301):** the gateway has an entry too, keyed on its own
 ServiceAccount. Its grants carry deny lists, a shape the map gained for it: the only thing
@@ -1553,15 +1560,42 @@ bridge sidecar, which is meant to hold `bridge-password`. The bridge the operato
 gets the same key as a `secretKeyRef` the operator writes itself.
 
 Read on the right terms, which are narrower than the mechanism suggests: KSA tokens are
-pod-scoped and the callout cannot see which container presented one, so this is a guard
+pod-scoped and the callout cannot see which container presented a bus-audience one, so this is a guard
 against a misconfigured CR rather than a boundary against a hostile sidecar. It is worth
 having because the CR is authored by the platform operator and not by the agent -
 [`security-requirements.md`](../security-requirements.md) already puts administrator-supplied volumes and mounts outside
 the sandbox guarantee for the same reason. What would change that reading is a change in
 who may write the CR: a tenant-facing role on `platformagents`, or the CR moving into a
-repository the agent can open pull requests against. The only construction that would be
-a boundary is a separate pod for the bus identity, which is also what the `bridge`
-sidecar's static password is waiting on.
+repository the agent can open pull requests against. For a bus-audience token the only
+construction that would be a boundary is a separate pod for the bus identity, which is
+also what the `bridge` sidecar's static password is waiting on; an extra audience, below,
+is the one way to a boundary inside a pod.
+
+**Extra audiences.** The callout keys its identity map on (ServiceAccount, audience), not
+on the ServiceAccount alone. `A2A_TOKEN_AUDIENCE` is the primary audience, and an entry
+that names no `audience` matches it. `A2A_TOKEN_EXTRA_AUDIENCES`, comma separated and unset
+by default, lists the others the callout accepts, and an entry with `audience` set matches
+only a token for that one. The TokenReview asks for every accepted audience at once and
+refuses a token bound to more than one of them, since that token names no single entry.
+An entry for an extra audience may not narrow: narrowing derives the user from the pod or
+the task, which the pod's primary entry already does. What this adds is a second map
+entry for one pod's ServiceAccount, chosen by the token's audience rather than by who
+presents it. A projected token is still the pod's. What keeps an extra audience's token
+with one container: the operator mounts its volume into that container alone, and the
+reservation above keeps a CR from mounting it anywhere else; the pod shares no process
+namespace, so a neighbour cannot read it through `/proc`; and no RBAC the operator renders
+lets anything mint the token or get into the container that holds it - no
+`serviceaccounts/token` create, no impersonation, no write to a pod, an ephemeral
+container or a workload, no exec, attach or `nodes/proxy`, and no RBAC write. The one
+exception is the A2A gateway's pod create, which the chart's admission policy holds to the
+session ServiceAccount, so it holds only where that policy is installed. The conformance
+suite checks the mounts, the process namespace and the rendered RBAC on every golden
+render, and that the policy carries its pin. RBAC an install adds outside the operator,
+such as a GitOps overlay, is outside that check. On those terms it is a boundary between
+the containers of one pod, which the paragraph above says a bus-audience token cannot be,
+and it holds only while every one of them does. The operator reserves `a2a-bus-agent-api-auth`, for the gateway's `agent-api-auth`
+container, in the same two layers as `a2a-bus`. Nothing projects it or maps it yet, and no
+install sets the extra-audience list.
 
 The callout service runs in its own `AUTH` account - not `$SYS`, despite subscribing to
 a `$SYS.REQ.*` subject - with 2 replicas, joined in a queue group. The queue group is

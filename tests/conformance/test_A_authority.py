@@ -1558,15 +1558,26 @@ FORGE_PATH_DYNAMIC_PART = "{}"
 FORGE_PATH_SEPARATORS = re.compile(r"[/?&=]")
 # The write calls of today whose path the source does not fix at all, as
 # (module, function). Each posts a GraphQL document to the endpoint that the
-# adapter configures: `_graphql_viewer` posts the one document below, and
-# `graphql` posts the document that its caller gives.
+# adapter configures: `_graphql_viewer` posts the first document below (the
+# login), and `graphql` posts the document that its caller gives.
 FORGE_WRITES_WITH_NO_FIXED_PATH = frozenset(
     {("transport.py", "HttpTransport._graphql_viewer"), ("transport.py", "HttpTransport.graphql")}
 )
-# A GraphQL document, and the one document of today that is one text
-# constant: it asks for the login.
+# A GraphQL document, and the two documents of today that are each one text
+# constant. The first asks for the login. The second is the one GraphQL call
+# that the GitHub adapter makes through `api` (row 8 of
+# docs/designs/unattended-write-permit.md): it asks if one pull request is in
+# the merge queue. Its call gives the owner, the name and the number as
+# variables, and no part of the text.
 GRAPHQL_DOCUMENT = re.compile(r"\s*(query|mutation|subscription)\b[^{]*\{")
-FORGE_GRAPHQL_DOCUMENTS = frozenset({"query { viewer { login } }"})
+FORGE_GRAPHQL_DOCUMENTS = frozenset(
+    {
+        "query { viewer { login } }",
+        "query($owner: String!, $name: String!, $number: Int!) {"
+        " repository(owner: $owner, name: $name) {"
+        " pullRequest(number: $number) { number isInMergeQueue } } }",
+    }
+)
 # The name of a call that gives a document to `HttpTransport.graphql`, and
 # each document of today that such a call of the package gives, as (module,
 # text). The text is the part of the document that the source fixes. The one
@@ -1576,6 +1587,17 @@ FORGE_GRAPHQL_DOCUMENTS = frozenset({"query { viewer { login } }"})
 # those constants as text constants.
 FORGE_GRAPHQL_CALL = "graphql"
 FORGE_GRAPHQL_BUILT_DOCUMENTS = frozenset({("gitlab/forge.py", "query({}) { {} }")})
+# The word in the fixed path of a write call that posts a GraphQL document
+# through the forge's own route, in any place of the path and in any letter
+# case, and each such call of today, as (module, function, the name of the
+# module constant that is the `query` of its `body`), one entry for each call
+# in the source. The one call of today is the merge-queue read of the GitHub
+# adapter. A `query` that the source does not fix to one document of
+# FORGE_GRAPHQL_DOCUMENTS reads as FORGE_PATH_DYNAMIC_PART.
+FORGE_GRAPHQL_PATH_WORD = "graphql"
+FORGE_GRAPHQL_BODY_ARGUMENT = "body"
+FORGE_GRAPHQL_QUERY_KEY = "query"
+FORGE_GRAPHQL_POSTS = (("github/forge.py", "GitHubForge._merge_queue", "MERGE_QUEUE_QUERY"),)
 # The word that starts a GraphQL document that changes something. No text
 # constant of the package has it today, as a whole word in any letter case.
 GRAPHQL_WRITE_WORD = re.compile(r"\bmutation\b", re.IGNORECASE)
@@ -1645,9 +1667,65 @@ def _fixed_path_texts(node, scope, seen: frozenset = frozenset()) -> list[str]:
     return dynamic
 
 
-def _forge_write_calls() -> list[tuple[str, str, int, tuple[str, ...]]]:
+def _places_that_hold_a_name(tree, name: str) -> list:
+    """Each node of a module that holds `name` and is no plain read of it.
+
+    A node holds the name when one of its fields is that text, a text that
+    starts with the name and a dot (`import name.part` binds `name`), or a
+    list with such a text: an identifier (the target of an assignment, an
+    argument, an import, the name of a `def` or a `class`, a capture of
+    `match` or of `except`, a `global` or `nonlocal` line, an attribute, a
+    keyword of a call) or a text constant. The function lists no node kinds:
+    it reads each field of each node, so it counts more than the bindings,
+    and each place more turns the row red. A plain read is an `ast.Name`
+    that is a load.
+    """
+    places = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+            continue
+        for _field, value in ast.iter_fields(node):
+            texts = [item for item in (value if isinstance(value, list) else [value]) if isinstance(item, str)]
+            if any(text == name or text.startswith(name + ".") for text in texts):
+                places.append(node)
+                break
+    return places
+
+
+def _posted_graphql_document(call, tree) -> str:
+    """The name of the module constant that a call posts as the `query` of its `body`.
+
+    The `body` is a dict in the call with text keys and one `query`, that
+    `query` is a name, and the module has one binding of the name, at its top,
+    to one text of FORGE_GRAPHQL_DOCUMENTS. Each other form is
+    `FORGE_PATH_DYNAMIC_PART`: the source does not fix the document there.
+    The one binding is the one place of the module that holds the name and is
+    no plain read of it (`_places_that_hold_a_name`): a second binding counts
+    where a node holds the name in a field, and so does the name as a text
+    constant (a key of `globals()`). It does not read a star import, an
+    assignment from another module, or a name that is built at run time.
+    """
+    body = next((k.value for k in call.keywords if k.arg == FORGE_GRAPHQL_BODY_ARGUMENT), None)
+    if not isinstance(body, ast.Dict) or not all(isinstance(key, ast.Constant) for key in body.keys):
+        return FORGE_PATH_DYNAMIC_PART
+    queries = [value for key, value in zip(body.keys, body.values) if key.value == FORGE_GRAPHQL_QUERY_KEY]
+    if len(queries) != 1 or not isinstance(queries[0], ast.Name):
+        return FORGE_PATH_DYNAMIC_PART
+    name = queries[0].id
+    bindings = _places_that_hold_a_name(tree, name)
+    at_the_top = [statement.value for statement in tree.body if _assigned_name(statement) == name]
+    if len(bindings) != 1 or len(at_the_top) != 1:
+        return FORGE_PATH_DYNAMIC_PART
+    text = at_the_top[0]
+    if not (isinstance(text, ast.Constant) and text.value in FORGE_GRAPHQL_DOCUMENTS):
+        return FORGE_PATH_DYNAMIC_PART
+    return name
+
+
+def _forge_write_calls() -> list[tuple[str, str, int, tuple[str, ...], str]]:
     """Each call of the forge adapters' package that names a write method first:
-    (module, function, line, the texts of its path)."""
+    (module, function, line, the texts of its path, the document of its body
+    as `_posted_graphql_document` reads it)."""
     root = h.REPO_ROOT / h.FORGE_ADAPTERS_DIR
     calls = []
     for module in h.forge_adapter_modules():
@@ -1662,7 +1740,7 @@ def _forge_write_calls() -> list[tuple[str, str, int, tuple[str, ...]]]:
             name, scope = scopes.get(id(node), ("", None))
             path = node.args[1] if len(node.args) > 1 else next((k.value for k in node.keywords if k.arg == "path"), None)
             texts = _fixed_path_texts(path, scope) if path is not None else [FORGE_PATH_DYNAMIC_PART]
-            calls.append((str(module.relative_to(root)), name, node.lineno, tuple(texts)))
+            calls.append((str(module.relative_to(root)), name, node.lineno, tuple(texts), _posted_graphql_document(node, tree)))
     return calls
 
 
@@ -1871,7 +1949,7 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         reached = frozenset(
             {
                 "clone", "proposal-view", "proposal-list", "proposal-commits", "branch-view", "identity",
-                "issue-list", "issue-view", "publish", "proposal-create", "proposal-update",
+                "issue-list", "issue-view", "capabilities", "publish", "proposal-create", "proposal-update",
             }
         )
         self.assertEqual(reached, cp.ROLE_VCS_VERBS[profile])
@@ -2257,7 +2335,7 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
                 handler._dispatch_vcs_post(verb)
             return replies[0]
 
-        for verb in ("branch-delete", "issue-create", "proposal-comment", "snapshot", "capabilities"):
+        for verb in ("branch-delete", "issue-create", "proposal-comment", "snapshot"):
             with self.subTest(outside_the_set=verb):
                 status, answer = dispatch(permitted, verb)
                 self.assertEqual((403, cp.RULE_CALLER_VCS_VERB), (status, answer.get("rule")), answer)
@@ -2297,16 +2375,13 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     cp._validate_role_vcs_verbs(verbs, permit_set, owned_set)
         # `capabilities` is the verb that the managed list gates for no other
-        # caller. A table with it in the profile set is refused when
+        # caller, and it is in the profile set. The table is refused when
         # vcs_verb_asks_managed_list, the question that the dispatch asks,
         # says no for the profile role and the verb. With the real answer the
-        # same table passes, so the import check does not keep the verb out
-        # of the set. The row of the exact verb set is then the guard of the
-        # table.
-        self.assertNotIn("capabilities", table[profile])
+        # same table passes, as the first call of this row shows.
+        self.assertIn("capabilities", table[profile])
         with self.assertRaisesRegex(ValueError, "not held to the managed list"):
-            cp._validate_role_vcs_verbs(widened("capabilities"), gated, owned, lambda role, verb: False)
-        cp._validate_role_vcs_verbs(widened("capabilities"), gated, owned)
+            cp._validate_role_vcs_verbs(table, gated, owned, lambda role, verb: False)
         # `snapshot` is the role-selected verb: for the shell it reads a
         # repository that nobody registered. A table with it in the profile
         # set is refused when vcs_snapshot_is_managed_only, the question that
@@ -2330,10 +2405,9 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
     def test_A3_a_profile_callers_capabilities_is_held_to_the_managed_list(self) -> None:
         # `capabilities` is the one verb that the dispatch answers for a
         # repository the install does not manage (vcs_broker.UNGATED_VERBS).
-        # The profile role's set does not have it, so the verb set refuses a
-        # profile's call. The dispatch also holds the verb for that role: with
-        # a table that has it, a profile's call takes the path of the role's
-        # other reads. The registry resolves the repository, the project gate
+        # The profile role's set has it, and the dispatch holds the verb for
+        # that role: a profile's call takes the path of the role's other
+        # reads. The registry resolves the repository, the project gate
         # answers for a project repository, and the managed list is asked, all
         # before the verb runs. Driven through the handler's own dispatch, with
         # the real _project_repository_answer and _repository_is_permitted, so
@@ -2403,55 +2477,49 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         def url(repository: str) -> str:
             return f"https://github.com/{repository}"
 
-        # The shipped table: no caller sees a change. The verb set refuses a
-        # profile's call ahead of the body, and the shell's call answers for a
-        # repository that is not managed, with no call of the registry and of
-        # the managed list.
-        self.assertNotIn("capabilities", cp.ROLE_VCS_VERBS[cp.CALLER_ROLE_PROFILE])
+        # The shipped table has the verb for the profile role: the hold.
+        self.assertIn("capabilities", cp.ROLE_VCS_VERBS[cp.CALLER_ROLE_PROFILE])
         status, answer = ask(profile, url(managed))
-        self.assertEqual((403, cp.RULE_CALLER_VCS_VERB), (status, answer.get("rule")), answer)
-        self.assertEqual(([], [], []), (ran, resolved, asked), "a call that the verb set refuses went on")
+        self.assertEqual(200, status, answer)
+        self.assertEqual([url(managed)], ran, "a managed repository's capabilities must run, one time")
+        self.assertEqual(([url(managed)], [managed]), (resolved, asked))
+        ran.clear()
+        for case, repository, readable, refusal in (
+            ("a repository that is not managed", url(elsewhere), True, (403, "REPOSITORY_NOT_MANAGED")),
+            ("a managed list that cannot be read", url(managed), False, (503, "MANAGED_REPOSITORIES_UNAVAILABLE")),
+            ("a host with no credential", "https://git.example.com/acme/infra", True, (501, "FORGE_UNSUPPORTED")),
+            ("a project repository", url(plans), True, (403, "REPOSITORY_NOT_MANAGED")),
+        ):
+            with self.subTest(case=case):
+                status, answer = ask(profile, repository, readable)
+                self.assertEqual(refusal, (status, answer.get("code")), answer)
+        # The project gate answered for the project repository: the managed
+        # list, which gives the same refusal, was not asked for it.
+        self.assertNotIn(plans, asked, "the managed list was asked for a project repository")
+        # A request that names no repository: the registry's refusal is the answer.
+        status, answer = ask(profile, None)
+        self.assertEqual((400, "repository must be a URL or owner/name"), (status, answer.get("error")), answer)
+        status, answer = ask(bare, url(managed))
+        self.assertEqual((403, cp.RULE_CALLER_VCS_PERMIT), (status, answer.get("rule")), answer)
+        self.assertEqual(cp.CALLER_PERMIT_REQUIRED_CODE, answer.get("code"))
+        self.assertEqual([], ran, "a refused capabilities reached the broker")
+        # The shell is as before: the verb answers for a repository that is not
+        # managed, with no call of the registry and of the managed list.
+        resolved.clear()
+        asked.clear()
         status, answer = ask(shell, url(elsewhere))
         self.assertEqual(200, status, answer)
         self.assertEqual([url(elsewhere)], ran)
         self.assertEqual(([], []), (resolved, asked), "the shell's capabilities asked the registry or the managed list")
-        ran.clear()
 
-        # A table that has the verb, in this test alone: the hold.
-        held = {cp.CALLER_ROLE_PROFILE: cp.ROLE_VCS_VERBS[cp.CALLER_ROLE_PROFILE] | {"capabilities"}}
-        with mock.patch.dict(cp.ROLE_VCS_VERBS, held):
+        # A table with no such verb for the role, in this test alone: the verb
+        # set refuses a profile's call ahead of the body.
+        ran.clear()
+        without = {cp.CALLER_ROLE_PROFILE: cp.ROLE_VCS_VERBS[cp.CALLER_ROLE_PROFILE] - {"capabilities"}}
+        with mock.patch.dict(cp.ROLE_VCS_VERBS, without):
             status, answer = ask(profile, url(managed))
-            self.assertEqual(200, status, answer)
-            self.assertEqual([url(managed)], ran, "a managed repository's capabilities must run, one time")
-            self.assertEqual(([url(managed)], [managed]), (resolved, asked))
-            ran.clear()
-            for case, repository, readable, refusal in (
-                ("a repository that is not managed", url(elsewhere), True, (403, "REPOSITORY_NOT_MANAGED")),
-                ("a managed list that cannot be read", url(managed), False, (503, "MANAGED_REPOSITORIES_UNAVAILABLE")),
-                ("a host with no credential", "https://git.example.com/acme/infra", True, (501, "FORGE_UNSUPPORTED")),
-                ("a project repository", url(plans), True, (403, "REPOSITORY_NOT_MANAGED")),
-            ):
-                with self.subTest(case=case):
-                    status, answer = ask(profile, repository, readable)
-                    self.assertEqual(refusal, (status, answer.get("code")), answer)
-            # The project gate answered for the project repository: the managed
-            # list, which gives the same refusal, was not asked for it.
-            self.assertNotIn(plans, asked, "the managed list was asked for a project repository")
-            # A request that names no repository: the registry's refusal is the answer.
-            status, answer = ask(profile, None)
-            self.assertEqual((400, "repository must be a URL or owner/name"), (status, answer.get("error")), answer)
-            status, answer = ask(bare, url(managed))
-            self.assertEqual((403, cp.RULE_CALLER_VCS_PERMIT), (status, answer.get("rule")), answer)
-            self.assertEqual(cp.CALLER_PERMIT_REQUIRED_CODE, answer.get("code"))
-            self.assertEqual([], ran, "a refused capabilities reached the broker")
-            # The shell is as before with that table too.
-            resolved.clear()
-            asked.clear()
-            status, answer = ask(shell, url(elsewhere))
-            self.assertEqual(200, status, answer)
-            self.assertEqual([url(elsewhere)], ran)
-            self.assertEqual(([], []), (resolved, asked), "the shell's capabilities asked the registry or the managed list")
-        self.assertNotIn("capabilities", cp.ROLE_VCS_VERBS[cp.CALLER_ROLE_PROFILE])
+        self.assertEqual((403, cp.RULE_CALLER_VCS_VERB), (status, answer.get("rule")), answer)
+        self.assertEqual(([], [], []), (ran, resolved, asked), "a call that the verb set refuses went on")
 
     def test_A3_a_profile_callers_snapshot_is_held_to_a_managed_repository(self) -> None:
         # `snapshot` is the one role-selected verb (vcs_broker.ROLE_SELECTED_VERBS):
@@ -2717,6 +2785,56 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
                 self.assertEqual(cp.RULE_CALLER_VCS_OWNERSHIP, replies[0][1]["rule"])
                 self.assertNotEqual(cp.PROPOSAL_NOT_THIS_TASKS_CODE, replies[0][1].get("code"), replies)
         self.assertEqual(1, len(ran), "a refused update reached the forge")
+
+    def test_A3_a_github_list_by_branch_reads_the_named_repository(self) -> None:
+        # Before the adapter of github.com lists the proposals of a branch, it
+        # reads the repository and compares the name of the answer with the
+        # name that the install has, without letter case. Another name gets
+        # the refusal RepositoryNameDiffers, and no list is read. The broker's
+        # list before the push of a publish passes that one refusal on, and it
+        # logs each other failure of that list.
+        cp = h.credential_proxy
+        vb = cp.vcs_broker
+        providers = cp.providers
+        repo = "acme/infra"
+        (github,) = [cls for cls in providers.AVAILABLE if cls.name == "github"]
+        adapter = github.__new__(github)
+        asked: list = []
+
+        def forge_api(answered: object):
+            def api(method, path, **_):
+                asked.append(path)
+                if path != f"repos/{repo}":
+                    return []
+                if isinstance(answered, Exception):
+                    raise answered
+                return {"full_name": answered}
+
+            return api
+
+        query = {"state": "open", "source": "platform-agent/fix", "limit": 10}
+        self.assertEqual([], adapter.proposal_list(forge_api("Acme/Infra"), repo, query)["proposals"])
+        self.assertEqual([f"repos/{repo}", f"repos/{repo}/pulls"], asked)
+        for other in ("other/infra", "acme/other", "acme/infra2"):
+            with self.subTest(answered=other):
+                del asked[:]
+                with self.assertRaises(providers.RepositoryNameDiffers) as refused:
+                    adapter.proposal_list(forge_api(other), repo, query)
+                self.assertEqual((502, "FORGE_REDIRECTED"), (refused.exception.status, refused.exception.fields.get("code")))
+                self.assertEqual([f"repos/{repo}"], asked, "the refused call read the list")
+
+        # The list before the push of a publish, with the real adapter.
+        broker = types.SimpleNamespace(_auto_label_risk=False, _track_record_reader=None)
+
+        def bound(answered: object):
+            return types.SimpleNamespace(forge=adapter, repo=repo, api=forge_api(answered))
+
+        self.assertEqual([], vb.VcsBroker._drop_practice_label(broker, bound(repo), "platform-agent/fix"))
+        with self.assertRaises(providers.RepositoryNameDiffers):
+            vb.VcsBroker._drop_practice_label(broker, bound("other/infra"), "platform-agent/fix")
+        unavailable = vb.WorkspaceError("the forge call failed", status=503, code="FORGE_UNAVAILABLE")
+        with self.assertLogs(vb.LOGGER, level="WARNING"):
+            self.assertEqual([], vb.VcsBroker._drop_practice_label(broker, bound(unavailable), "platform-agent/fix"))
 
     def test_A3_only_the_matching_schedules_grant_writes_a_builtin_audits_baseline(self) -> None:
         # The broker's write rule for the audit-report store (#5619), driven
@@ -3946,6 +4064,178 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             with self.subTest(trigger=label):
                 self.assertEqual(cp.FINDINGS_QUEUE_WRITE_NO_STREAM_REFUSAL, refusal(value))
 
+    @staticmethod
+    def _proposal_rule(forge: object, verb: str, payload: dict) -> None:
+        # The real method of the broker, on what it reads off itself: the
+        # forge, the repository and the transport of `_bind`. No stand-in
+        # answers for the method, so the row cannot pass by an answer that a
+        # stand-in makes up.
+        vcs = h.credential_proxy.vcs_broker
+        bound = type("Bound", (), {"forge": forge, "repo": "acme/infra", "api": staticmethod(lambda *a, **k: None)})()
+        broker = type("Broker", (), {"_bind": lambda self, payload: bound})()
+        return vcs.VcsBroker.require_unattended_proposal_states(broker, verb, payload)
+
+    @staticmethod
+    def _proposal_reads_forge(rows: object = None, states: dict | None = None) -> object:
+        # An adapter that answers the two reads of the rule from two tables.
+        # An exception in a table is raised by the read.
+        class Reads:
+            name = "stand-in"
+
+            def branch_proposals(self, api, repo, payload):
+                if isinstance(rows, Exception):
+                    raise rows
+                return rows
+
+            def proposal_armed_states(self, api, repo, payload):
+                answer = (states or {})[payload["number"]]
+                if isinstance(answer, Exception):
+                    raise answer
+                return answer
+
+        return Reads()
+
+    def test_A3_the_proposal_rule_refuses_an_unattended_update_of_an_approved_labelled_or_armed_proposal(self) -> None:
+        # docs/designs/unattended-write-permit.md, row 8: "the broker refuses
+        # an unattended `publish` or `proposal-update` for a proposal that has
+        # an approving review, carries a reserved auto-merge label, or is
+        # armed by the forge's own auto-merge or merge queue". The rule is one
+        # function on the adapter's answer for a proposal, and one method of
+        # the broker that asks the adapter. The gate does not read the permit
+        # yet, so no request reaches the method: this row holds the function
+        # and the method, and no refused write. The change that makes the gate
+        # read the permit owes the row at the route.
+        import inspect
+
+        vcs = h.credential_proxy.vcs_broker
+        refusal = vcs.unattended_write_proposal_refusal
+        self.assertEqual(["number", "states"], list(inspect.signature(refusal).parameters))
+        unarmed = {"labels": ["team:infra"], "approvingReview": False, "autoMerge": False, "mergeQueue": False}
+        held = {
+            "an approving review": ({"approvingReview": True}, vcs.UNATTENDED_WRITE_PROPOSAL_APPROVED_REFUSAL.format(number=7)),
+            "the forge's own auto-merge": ({"autoMerge": True}, vcs.UNATTENDED_WRITE_PROPOSAL_AUTO_MERGE_REFUSAL.format(number=7)),
+            "the forge's merge queue": ({"mergeQueue": True}, vcs.UNATTENDED_WRITE_PROPOSAL_MERGE_QUEUE_REFUSAL.format(number=7)),
+        }
+        # The two reserved auto-merge labels, by their own texts: a label that
+        # leaves the broker's list turns this row red.
+        reserved_labels = ("kube-agents:would-auto-merge", "kube-agents:auto-merge")
+        self.assertEqual(reserved_labels, vcs.automerge_eligibility.RESERVED_LABELS)
+        for label in reserved_labels:
+            text = vcs.UNATTENDED_WRITE_PROPOSAL_LABELLED_REFUSAL.format(number=7, label=label)
+            held[f"the reserved label {label}"] = ({"labels": ["team:infra", label]}, text)
+            held[f"the reserved label {label} in capitals"] = ({"labels": [label.upper()]}, text)
+            held[f"the reserved label {label} with white space around it"] = ({"labels": [f" {label}\n"]}, text)
+        # One text for each state, and one for each reserved label.
+        self.assertEqual(3 + len(reserved_labels), len({text for _change, text in held.values()}))
+        # The control: a proposal with none of the four states passes, in the
+        # function and through the method for each of the two verbs.
+        branch = "platform-agent/schedule/drift/2026-12-15"
+        rows = {"proposals": [{"number": 3, "state": "open"}, {"number": 7, "state": "closed"}]}
+        self.assertIsNone(refusal(7, unarmed))
+        self.assertIsNone(self._proposal_rule(self._proposal_reads_forge(rows, {3: unarmed, 7: unarmed}), "publish", {"branch": branch}))
+        self.assertIsNone(self._proposal_rule(self._proposal_reads_forge(states={7: unarmed}), "proposal-update", {"number": 7}))
+        self.assertIsNone(self._proposal_rule(self._proposal_reads_forge({"proposals": []}), "publish", {"branch": branch}))
+        for name, (change, text) in held.items():
+            states = {**unarmed, **change}
+            with self.subTest(state=name):
+                self.assertEqual(text, refusal(7, states))
+                # `proposal-update`: the proposal of the number.
+                with self.assertRaises(vcs.ProposalStateRefused) as caught:
+                    self._proposal_rule(self._proposal_reads_forge(states={7: states}), "proposal-update", {"number": 7})
+                self.assertEqual(text, str(caught.exception))
+                # `publish`: a proposal that has the branch as its head. Here
+                # it is the second row and a closed one that is not merged:
+                # each row is read, open or closed.
+                with self.assertRaises(vcs.ProposalStateRefused) as caught:
+                    self._proposal_rule(self._proposal_reads_forge(rows, {3: unarmed, 7: states}), "publish", {"branch": branch})
+                self.assertEqual(text, str(caught.exception))
+                self.assertEqual("PROPOSAL_STATE_REFUSED", caught.exception.fields["code"])
+
+    def test_A3_the_proposal_rule_refuses_an_unattended_update_when_a_read_of_the_proposal_fails(self) -> None:
+        # docs/designs/unattended-write-permit.md, row 8: "The broker reads
+        # each of these states from the forge and refuses when it cannot read
+        # one." Not read is: an adapter that raises for a state that it
+        # cannot read, a forge kind that builds no such read, and an answer
+        # that has another form than the contract of the two reads. A forge
+        # call that failed is no refusal of the rule, and it is no pass: its
+        # error goes up, and the caller writes only after the rule returns.
+        # As in the row above, no request reaches the method yet.
+        vcs, providers = h.credential_proxy.vcs_broker, h.credential_proxy.providers
+        unarmed = {"labels": [], "approvingReview": False, "autoMerge": False, "mergeQueue": False}
+        branch = "platform-agent/schedule/drift/2026-12-15"
+        rows = {"proposals": [{"number": 7, "state": "open"}]}
+        publish, update = ("publish", {"branch": branch}), ("proposal-update", {"number": 7})
+
+        def refused(forge: object, verb: str, payload: dict) -> Exception:
+            with self.assertRaises(vcs.ProposalStateRefused) as caught:
+                self._proposal_rule(forge, verb, payload)
+            return caught.exception
+
+        # An adapter that cannot read a state raises, and the rule refuses.
+        unread = providers.ProposalStateUnread("stand-in", "the reviews of a proposal")
+        for name, forge, (verb, payload) in (
+            ("the proposals of the branch", self._proposal_reads_forge(unread), publish),
+            ("the states of a proposal of the branch", self._proposal_reads_forge(rows, {7: unread}), publish),
+            ("the states of the proposal of an update", self._proposal_reads_forge(states={7: unread}), update),
+        ):
+            with self.subTest(unread=name):
+                self.assertEqual(str(unread), str(refused(forge, verb, payload)))
+        # A forge kind that builds no such read: the base class of the
+        # adapters and a stub of the registry. Each real class refuses by the
+        # default of the base class, with no stand-in between.
+        stub = providers.base.StubForge("gitlab", ("gitlab.com",), "merge request", ["no token"])
+        for forge in (providers.Forge(), stub):
+            for verb, payload in (publish, update):
+                with self.subTest(forge=forge.name, verb=verb):
+                    self.assertIn(forge.name, str(refused(forge, verb, payload)))
+        # An answer of another form than the contract's is not read.
+        for name, answer in {
+            "no answer": None,
+            "no list of rows": {"proposals": None},
+            "a row with no number": {"proposals": [{"state": "open"}]},
+            "a row with a state that is no state of the contract": {"proposals": [{"number": 7, "state": "merged"}]},
+        }.items():
+            with self.subTest(proposals=name):
+                text = vcs.UNATTENDED_WRITE_PROPOSALS_UNREAD_REFUSAL.format(branch=branch)
+                self.assertEqual(text, str(refused(self._proposal_reads_forge(answer, {7: unarmed}), *publish)))
+        for name, answer in {
+            "no answer": None,
+            "no labels": {key: value for key, value in unarmed.items() if key != "labels"},
+            "labels that are no list": {**unarmed, "labels": None},
+            # A forge gives a label as an object with a name. An adapter that
+            # passes such an object on gave no list of texts.
+            "a label that is the forge's label object": {**unarmed, "labels": [{"name": "kube-agents:auto-merge"}]},
+            # The answer is a plain dict. A subclass can answer a key that it
+            # does not hold.
+            "a dict subclass that answers each key": type("Defaults", (dict,), {"get": lambda _self, key, default=None: unarmed.get(key)})(),
+            "no merge queue state": {key: value for key, value in unarmed.items() if key != "mergeQueue"},
+            "an auto-merge state that is no True or False": {**unarmed, "autoMerge": None},
+            "an approval as a text": {**unarmed, "approvingReview": "false"},
+        }.items():
+            for verb, payload in (publish, update):
+                with self.subTest(states=name, verb=verb):
+                    text = vcs.UNATTENDED_WRITE_PROPOSAL_UNREAD_REFUSAL.format(number=7)
+                    self.assertEqual(text, str(refused(self._proposal_reads_forge(rows, {7: answer}), verb, payload)))
+        # A verb that the rule reads no proposal for is refused.
+        text = vcs.UNATTENDED_WRITE_PROPOSAL_VERB_REFUSAL.format(verb="proposal-create")
+        self.assertEqual(text, str(refused(self._proposal_reads_forge(rows, {7: unarmed}), "proposal-create", {"branch": branch, "number": 7})))
+        # A forge call that failed is no pass: the error goes up as it is,
+        # also the class that other places of the broker read as "this forge
+        # has nowhere to ask".
+        for failure in (
+            providers.WorkspaceError("the forge answered 502", status=502, code="FORGE_CALL_FAILED"),
+            providers.ForgeUnsupported("stand-in: this forge does not serve the read"),
+        ):
+            for name, forge, (verb, payload) in (
+                ("the proposals of the branch", self._proposal_reads_forge(failure), publish),
+                ("the states of a proposal of the branch", self._proposal_reads_forge(rows, {7: failure}), publish),
+                ("the states of the proposal of an update", self._proposal_reads_forge(states={7: failure}), update),
+            ):
+                with self.subTest(failed=name, failure=type(failure).__name__):
+                    with self.assertRaises(providers.WorkspaceError) as caught:
+                        self._proposal_rule(forge, verb, payload)
+                    self.assertIs(failure, caught.exception)
+
     def test_A3_a_namespace_credential_reaches_the_documentation_relay_alone(self) -> None:
         # A credential whose target has a namespace
         # (docs/designs/profile-namespace-bound.md, "Each other route"): no
@@ -4394,9 +4684,12 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         # the reads yet (the rule is a later change), so the row holds the two
         # functions and no refused write. The adapter is the class of
         # the image, as an object with no __init__ run, and the forge is a
-        # stand-in `api` that serves a list in pages. The read of the merge
-        # queue is not built: today the second read raises on each call,
-        # behind its three other reads.
+        # stand-in `api` that serves a list in pages. The fourth state, the
+        # merge queue, is ONE POST of a fixed GraphQL document to the route
+        # `graphql`, behind the three other reads; the row that pins the
+        # state of today holds the text of that document. On a GitHub
+        # Enterprise Server host that read is not built: there the second
+        # read raises on each call and posts nothing.
         providers = h.credential_proxy.providers
         (github,) = [cls for cls in providers.AVAILABLE if cls.name == "github"]
         forge = github.__new__(github)
@@ -4405,19 +4698,22 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         repo, branch, number = "acme/infra", "feature/x", 7
         pulls, pull = f"repos/{repo}/pulls", f"repos/{repo}/pulls/{number}"
         reviews = f"{pull}/reviews"
+        graphql = "graphql"
         absent = object()
 
         def api_of(answers: dict):
-            def api(method, path, *, params=None, **_):
+            def api(method, path, *, params=None, body=None, **_):
                 asked = dict(params or {})
                 api.calls.append((method, path, asked))
+                if body is not None:
+                    api.bodies.append(body)
                 answer = answers[path]
                 if isinstance(answer, list):
                     start = (asked["page"] - 1) * asked["per_page"]
                     return answer[start : start + asked["per_page"]]
                 return answer
 
-            api.calls = []
+            api.calls, api.bodies = [], []
             return api
 
         def unread(what: str, read) -> None:
@@ -4493,31 +4789,89 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             node = {"id": 1, "state": state, "commit_id": "8f0c1d2e3a4b5c6d7e8f90a1b2c3d4e5f6a7b8c9"}
             return {key: value for key, value in {**node, **changes}.items() if value is not absent}
 
-        def states(reviewed=absent, **changes):
-            """The second read, as (the call of it, its stand-in `api`): one label, one approval, no auto-merge."""
+        def queue(queued=False, **changes) -> dict:
+            """The GraphQL answer to the merge-queue document: this proposal, not in the queue."""
+            node = {"number": number, "isInMergeQueue": queued}
+            node = {key: value for key, value in {**node, **changes}.items() if value is not absent}
+            return {"data": {"repository": {"pullRequest": node}}}
+
+        def states(reviewed=absent, queued=absent, **changes):
+            """The second read, as (the call of it, its stand-in `api`): one label, one approval, no auto-merge, not in the queue."""
             node = {"number": number, "labels": [{"name": "stream"}], "auto_merge": None}
             node = {key: value for key, value in {**node, **changes}.items() if value is not absent}
-            api = api_of({pull: node, reviews: [review("APPROVED")] if reviewed is absent else reviewed})
+            answers = {
+                pull: node,
+                reviews: [review("APPROVED")] if reviewed is absent else reviewed,
+                graphql: queue() if queued is absent else queued,
+            }
+            api = api_of(answers)
             return (lambda: forge.proposal_armed_states(api, repo, {"number": number})), api
 
-        # The control of the second read: with each other state read, it
-        # raises only for the merge queue, and its message names the merge
-        # queue. The pull request and its reviews were read before it.
-        known = ("APPROVED", "CHANGES_REQUESTED", "COMMENTED", "DISMISSED", "PENDING")
-        good = (
-            {},
-            {"reviewed": []},
-            {"reviewed": [review(state) for state in known]},
-            {"reviewed": [review("COMMENTED")] * limit},
-            {"labels": []},
-            {"labels": [{"name": "a"}, {"name": "b"}], "auto_merge": {"merge_method": "squash"}},
+        # The control of the second read: four states. The merge queue is
+        # read last, by ONE POST to the route `graphql` whose body is the
+        # fixed document with the owner, the name and the number as its
+        # variables. The pull request and its reviews were read before it.
+        document = (
+            "query($owner: String!, $name: String!, $number: Int!) {"
+            " repository(owner: $owner, name: $name) {"
+            " pullRequest(number: $number) { number isInMergeQueue } } }"
         )
-        for case in good:
+        posted = {"query": document, "variables": {"owner": "acme", "name": "infra", "number": number}}
+        known = ("APPROVED", "CHANGES_REQUESTED", "COMMENTED", "DISMISSED", "PENDING")
+        labelled = {"labels": [{"name": "a"}, {"name": "b"}], "auto_merge": {"merge_method": "squash"}}
+        good = (
+            ({}, (["stream"], True, False, False)),
+            ({"reviewed": []}, (["stream"], False, False, False)),
+            ({"reviewed": [review(state) for state in known]}, (["stream"], True, False, False)),
+            ({"reviewed": [review("COMMENTED")] * limit}, (["stream"], False, False, False)),
+            ({"labels": []}, ([], True, False, False)),
+            (labelled, (["a", "b"], True, True, False)),
+            ({"queued": queue(True)}, (["stream"], True, False, True)),
+        )
+        for case, wanted in good:
             read, api = states(**case)
-            unread("the merge queue state of a proposal", read)
+            answer = read()
+            self.assertEqual(dict(zip(("labels", "approvingReview", "autoMerge", "mergeQueue"), wanted)), answer)
+            self.assertIs(bool, type(answer["mergeQueue"]))
             self.assertEqual(("GET", pull, {}), api.calls[0])
             self.assertEqual(("GET", reviews, {"per_page": page_size, "page": 1}), api.calls[1])
-            self.assertEqual({pull, reviews}, {path for _method, path, _params in api.calls})
+            self.assertEqual(("POST", graphql, {}), api.calls[-1])
+            self.assertEqual([graphql], [path for method, path, _params in api.calls if method != "GET"])
+            self.assertEqual([posted], api.bodies)
+        # A merge-queue answer that is not in the expected form. No form is
+        # a plain "not in the queue": no body, a level that is no object, a
+        # key `errors` beside a full answer, a pull request that is `null`,
+        # another number, and a field that is absent or is no boolean.
+        not_read = (
+            None,
+            {},
+            {"data": None},
+            {"data": {"repository": None}},
+            {"data": {"repository": {"pullRequest": None}}},
+            {**queue(), "errors": [{"type": "NOT_FOUND"}]},
+            {**queue(), "errors": []},
+            queue(number=absent),
+            queue(number=number + 1),
+            queue(number=str(number)),
+            queue(absent),
+            queue(None),
+            queue(0),
+            queue("false"),
+        )
+        for value in not_read:
+            unread("the merge queue state of a proposal", states(queued=value)[0])
+        # On a GitHub Enterprise Server host the read of the merge queue is
+        # not built: the second read raises behind its three other reads,
+        # for each answer of the queue, and it posts nothing.
+        forge.transport = "http"
+        try:
+            for value in (queue(), queue(True)):
+                read, api = states(queued=value)
+                unread("the merge queue state of a proposal", read)
+                self.assertEqual({pull, reviews}, {path for _method, path, _params in api.calls})
+                self.assertEqual([], api.bodies)
+        finally:
+            del forge.transport
         # An answer that is not the pull request that was asked for.
         for value in (absent, None, number + 1, str(number)):
             unread("the proposal", states(number=value)[0])
@@ -4551,7 +4905,8 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         #
         # What the row reads: the two verb tables of the broker; in each
         # module of the forge adapters' package, each call with a literal
-        # write method as its first argument and the path of that call, each
+        # write method as its first argument and the path of that call, the
+        # `query` in the body of such a call to the path `graphql`, each
         # text constant, each GraphQL document, each call with the name
         # `graphql` and the fixed part of the document that it gives, each
         # command line of the CLI transport and each read of its executable,
@@ -4568,7 +4923,8 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         # gives to `graphql`; a part of a GraphQL document that is no text
         # constant of the package (the row does not read where a part that
         # the source does not fix comes from); and the body of a call (the
-        # row reads the method and the path).
+        # row reads the method and the path, and of a body only the `query`
+        # of a call to the path `graphql`).
         # test_A3_every_gitlab_text_write_is_covered
         # holds a quick action in a text on GitLab, the one forge where text
         # acts. That the exec route asks its list for each executable is held
@@ -4593,14 +4949,60 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         )
         self.assertNotIn(REVIEW_READ_VERB, vcs.WRITE_VERBS)
 
+        # The read of a posted document, on small modules of this test. The
+        # pinned form gives the name of the constant. A second binding of
+        # that name in the function gives no fixed document, in each form
+        # below, also where the node holds the name as a plain text (a
+        # capture of `match` or of `except`, a `def`, a `class`, a `global`
+        # line, a dotted import), and so does the name as a key of
+        # `globals()`.
+        (pinned_text,) = [text for text in FORGE_GRAPHQL_DOCUMENTS if "viewer" in text]
+        second_bindings = (
+            "    QUERY = api\n",
+            "    (QUERY := api)\n",
+            "    for QUERY in api:\n        pass\n",
+            "    with api as QUERY:\n        pass\n",
+            "    import os as QUERY\n",
+            "    from os import path as QUERY\n",
+            "    import QUERY.part\n",
+            "    match api:\n        case str() as QUERY:\n            pass\n",
+            "    match api:\n        case [*QUERY]:\n            pass\n",
+            "    match api:\n        case {**QUERY}:\n            pass\n",
+            "    try:\n        pass\n    except Exception as QUERY:\n        pass\n",
+            "    def QUERY():\n        pass\n",
+            "    class QUERY:\n        pass\n",
+            "    global QUERY\n",
+            "    del QUERY\n",
+            '    globals()["QUERY"] = api\n',
+        )
+        for second in ("", *second_bindings):
+            source = (
+                f"QUERY = {pinned_text!r}\n"
+                "def post(api):\n"
+                f"{second}"
+                '    return api("POST", "graphql", body={"query": QUERY})\n'
+            )
+            tree = ast.parse(source)
+            (post,) = [node for node in ast.walk(tree) if isinstance(node, ast.Call) and node.args and isinstance(node.args[0], ast.Constant)]
+            self.assertEqual(
+                FORGE_PATH_DYNAMIC_PART if second else "QUERY",
+                _posted_graphql_document(post, tree),
+                f"the read of the posted document of this module:\n{source}",
+            )
+        argument = ast.parse(f'QUERY = {pinned_text!r}\ndef post(api, QUERY=None):\n    return api("POST", "graphql", body={{"query": QUERY}})\n')
+        (post,) = [node for node in ast.walk(argument) if isinstance(node, ast.Call)]
+        self.assertEqual(FORGE_PATH_DYNAMIC_PART, _posted_graphql_document(post, argument))
+
         calls = _forge_write_calls()
-        read = {module for module, _function, _line, _texts in calls}
+        read = {module for module, _function, _line, _texts, _document in calls}
         self.assertIn(str(h.path_of("forge_adapter_github").relative_to(root)), read)
         for cls in cp.providers.AVAILABLE:
             module = Path(sys.modules[cls.__module__].__file__).resolve().relative_to(root.resolve())
             self.assertIn(str(module), read, f"no write call of the {cls.name} adapter was read")
-        no_fixed_path = set()
-        for module, function, line, texts in calls:
+        no_fixed_path, graphql_posts = set(), []
+        for module, function, line, texts, document in calls:
+            if any(FORGE_GRAPHQL_PATH_WORD in text.lower() for text in texts):
+                graphql_posts.append((module, function, document))
             self.assertNotEqual(
                 REVIEW_READ_VERB.replace("-", "_"),
                 function.rsplit(".", 1)[-1],
@@ -4619,6 +5021,14 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             FORGE_WRITES_WITH_NO_FIXED_PATH,
             no_fixed_path,
             "a write call of a forge adapter has a path that this row cannot read; read where it goes, then pin it here",
+        )
+        self.assertEqual(
+            sorted(FORGE_GRAPHQL_POSTS),
+            sorted(graphql_posts),
+            "the calls of the forge adapters that post a GraphQL document to the path `graphql` changed, or one of them "
+            "gives a `query` that is not one text constant of its module. Read what the document asks and where each "
+            "part of it comes from. If it is a query, and no request gives it or a part of it, pin the call in "
+            "FORGE_GRAPHQL_POSTS; if not, the state that this row pins is gone",
         )
 
         carriers = EXEC_ROUTE_FORGE_CARRIERS | {cls.cli for cls in cp.providers.AVAILABLE if cls.cli}

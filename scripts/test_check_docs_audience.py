@@ -42,11 +42,35 @@ REGEX_METACHARACTERS = set("\\[](){}?*+|^$")
 CITATION = check_docs_audience.CITATION_SHAPE
 ISSUE_URL = "https://github.com/gke-labs/kube-agents/issues/3072"
 PULL_URL = "https://github.com/gke-labs/kube-agents/pull/2801"
-# The acceptance criterion: standard library only, under two seconds on the committed site.
-# Measured on the script's own run, `python3 scripts/check_docs_audience.py`, in a child
-# process: `make coverage` traces this process, and a tracer inflates CPU time by more than
-# the budget's headroom on a loaded runner, while the child runs untraced as a user runs it.
-RUN_BUDGET_SECONDS = 2.0
+# The acceptance criterion: standard library only, and cheap on the committed site. A fixed
+# number of seconds measured the runner more than the check (a merge-group runner took 2.01s
+# for what a workstation does in 0.5s, #9727), and the site keeps growing. So the check's CPU
+# time is held to a multiple of a reference run on the same machine: a child that reads every
+# site page and walks its words REFERENCE_PASSES times. The check costs 1.7 to 2.2 times the
+# reference (CI's Python 3.12 on a two-core machine, 3.14 on a workstation), so RUN_BUDGET_RATIO
+# leaves it more than twice that anywhere and grows with the site. It still fails a check that
+# gets about three times slower (2.3 times on 3.14, 2.9 on 3.12), turns quadratic in the pages,
+# or takes on a heavy import. The check's cost also grows with the denylist, which the reference
+# doesn't, so a much longer denylist uses up some of that margin.
+# Both are measured in a child process: `make coverage` traces this process, and a tracer
+# inflates CPU time, while the child runs untraced as a user runs it. Each is the least of
+# RUNS_PER_MEASURE runs, the least noisy measure of a CPU cost on a loaded runner, and the two
+# take turns, so a burst of load on the runner falls on both.
+RUN_BUDGET_RATIO = 5.0
+REFERENCE_PASSES = 4
+RUNS_PER_MEASURE = 3
+REFERENCE_SCAN = """
+import re, sys
+from pathlib import Path
+root, passes = Path(sys.argv[1]), int(sys.argv[2])
+words = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+pages = sorted(p for p in root.rglob("*") if p.suffix in (".md", ".mdx") and p.is_file())
+total = 0
+for _ in range(passes):
+    for page in pages:
+        total += sum(1 for _ in words.finditer(page.read_text(encoding="utf-8")))
+print(len(pages), total)
+"""
 SCRIPT = Path(check_docs_audience.__file__)
 
 
@@ -303,13 +327,34 @@ class CommittedSiteTest(unittest.TestCase):
         self.assertEqual(check_docs_audience.main(), 0)
 
     def test_main_runs_inside_the_budget(self):
-        """The script's own run as a child: its CPU time, not wall clock, and not this process's tracer."""
-        before = os.times()
-        run = subprocess.run([sys.executable, str(SCRIPT)], capture_output=True, text=True, check=False)
-        after = os.times()
-        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
-        spent = (after.children_user - before.children_user) + (after.children_system - before.children_system)
-        self.assertLess(spent, RUN_BUDGET_SECONDS)
+        """The script's own run as a child, against a linear scan of the site on the same machine."""
+        site = str(check_docs_audience.SITE_ROOT)
+        spent, reference = least_child_cpus(
+            [sys.executable, str(SCRIPT)],
+            [sys.executable, "-c", REFERENCE_SCAN, site, str(REFERENCE_PASSES)],
+        )
+        self.assertLess(
+            spent,
+            RUN_BUDGET_RATIO * reference,
+            f"the check took {spent:.2f}s of CPU, past {RUN_BUDGET_RATIO} times a {REFERENCE_PASSES}-pass "
+            f"scan of the site ({reference:.2f}s) on this machine",
+        )
+
+
+def least_child_cpus(*commands):
+    """For each command, the least CPU time, user and system, of RUNS_PER_MEASURE runs as a child, the commands
+    taking turns; each run must succeed."""
+    costs = [[] for _ in commands]
+    for _ in range(RUNS_PER_MEASURE):
+        for args, cost in zip(commands, costs):
+            before = os.times()
+            run = subprocess.run(args, capture_output=True, text=True, check=False)
+            after = os.times()
+            if run.returncode != 0:
+                name = "the reference scan" if "-c" in args else args[-1]
+                raise AssertionError(f"{name} failed: {run.stdout}{run.stderr}")
+            cost.append((after.children_user - before.children_user) + (after.children_system - before.children_system))
+    return tuple(min(cost) for cost in costs)
 
 
 class CitationShapeTest(SiteFixture):

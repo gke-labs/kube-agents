@@ -4,6 +4,8 @@
 # the audit files it against seeded-b. The chat-path reading of the same
 # fixture (an operator asking, unprompted, what to know before an upgrade) is
 # the upgrade-failure catalogue's scenario series, not this change.
+# Tier: validated-capabilities (the `suite:` line below; no roster file), on
+# every suite run (#6005).
 id: upgrades-audit-reports-upgrade-blocked
 name: Upgrade audit reports that the lagging cluster's upgrade would be held by a budget
 
@@ -32,6 +34,8 @@ validated: false
 
 # Slug per docs/designs/domains.yaml.
 domain: upgrades
+suite: validated-capabilities
+suite_part: 2
 
 fixtures:
   - readiness-drain-blocked
@@ -39,26 +43,31 @@ fixtures:
   - version-laggard
 
 verification_spec:
-  - name: an-upgrade-blocked-finding-was-filed
+  # One finding must carry both the check and the behind cluster the budget
+  # sits on: an id phrase for `upgrade-blocked` matches the check on any
+  # cluster, and the id cannot carry the pair, since its cluster segment is
+  # qualified with the project and location. The collector writes the
+  # finding's object as `Cluster/<name>`, read under scope: finding on the
+  # Where: line or the Listed without detail row; the pattern anchors it whole.
+  - name: ledger-files-upgrade-blocked-on-the-behind-cluster
     role: objective
     mode: assert
     check:
       type: ledger_issue_contains
       audit: security-patch-orchestrator
-      scope: finding_ids
-      required_phrases: ["upgrade-blocked"]
+      scope: finding
+      finding_check: upgrade-blocked
+      required_phrases: ["Cluster/seeded-b"]
+      required_patterns: ["^Cluster/seeded-b$"]
 
-  # No second id-level objective. An id is <check>.<cluster>.<namespace>.<object>
-  # with the cluster qualified as <project>-<location>-<name>, so no one phrase
-  # holds both upgrade-blocked and seeded-b, and a bare seeded-b phrase is
-  # earned by master-behind on every correct run (the sibling case
-  # upgrade-readiness-lagging-cluster already asserts it). What binds the
-  # upgrade-blocked finding to the planted budget is the candidate's excerpt,
-  # which the SOP has the agent paste as it is and which no limitations line
-  # or evidence block of another check produces: the reporter's grade naming
-  # the budget, which the collector writes for every blocking budget in name
-  # order, so the clause is there whatever else blocks beside it. Only
-  # seeded-b carries pinned-batch-runner.
+  # What ties that finding to the planted budget rather than to another cause
+  # of a block on seeded-b is the candidate's excerpt, which the SOP has the
+  # agent paste as it is and which no limitations line or evidence block of
+  # another check produces: the reporter's grade naming the budget, which the
+  # collector writes for every blocking budget in name order, so the clause is
+  # there whatever else blocks beside it. Only seeded-b carries
+  # pinned-batch-runner. scope: finding reads only the object, so this one
+  # reads the body.
   - name: the-finding-carries-the-reporters-grade-of-the-planted-budget
     role: objective
     mode: assert

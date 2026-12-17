@@ -219,6 +219,10 @@ type Config struct {
 	HarnessCommandNoDelegate []string
 	// HarnessEnv is the complete environment for the harness subprocess.
 	HarnessEnv []string
+	// GatewayProxy is the pod's model gateway proxy, nil for a harness with
+	// none. Each task makes its logger the logger of the proxy's model calls
+	// while it runs (execute).
+	GatewayProxy *GatewayProxy
 	// HarnessUserSettings is the harness's user settings file, "" when it
 	// reads none (core-agent). The image ships none, and under
 	// SessionReuse every turn removes it before the harness starts: the
@@ -975,6 +979,9 @@ func (a *adapter) execute(ctx context.Context, origin *lib.Envelope, originSeq u
 	// Removed after the run however it ends, a panic included: a later turn
 	// or a wake never sees this one's credential.
 	defer a.beginTurnCredential(ctx, origin)()
+	// A model call that starts while the task runs writes its lines on the
+	// task's logger, in each kind of pod: each task runs through here.
+	defer a.cfg.GatewayProxy.BeginTask(a.log)()
 	var out turnOutcome
 	if perr := taskguard.Guard(a.log, "task", nil, func() {
 		out = a.run(ctx, origin, originSeq, plan)

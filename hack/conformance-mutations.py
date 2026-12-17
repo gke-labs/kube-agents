@@ -486,6 +486,188 @@ MUTATIONS: list[Mutation] = [
         "characters are held already",
     ),
     Mutation(
+        "A3-unattended-permit-update-of-an-approved-proposal",
+        "agents/platform/scripts/vcs_broker.py",
+        ("    if approved:\n", "    if False:\n"),
+        "test_A3_the_proposal_rule_refuses_an_unattended_update_of_an_approved_labelled_or_armed_proposal",
+        "leave the approvals to the repository's own review rules, since a "
+        "repository that takes unattended proposals dismisses stale approvals. "
+        "An unattended write then changes a proposal that a person approved",
+    ),
+    Mutation(
+        "A3-unattended-permit-update-of-a-labelled-proposal",
+        "agents/platform/scripts/vcs_broker.py",
+        ("    if reserved:\n        return UNATTENDED_WRITE_PROPOSAL_LABELLED_REFUSAL", "    if False:\n        return UNATTENDED_WRITE_PROPOSAL_LABELLED_REFUSAL"),
+        "test_A3_the_proposal_rule_refuses_an_unattended_update_of_an_approved_labelled_or_armed_proposal",
+        "leave the reserved labels to the label rule, which puts none on a "
+        "schedule's proposal. A label that a person put there then holds no "
+        "unattended write back",
+    ),
+    Mutation(
+        "A3-unattended-permit-update-label-compared-as-written",
+        "agents/platform/scripts/vcs_broker.py",
+        ("    reserved = _reserved_labels_on({PROPOSAL_LABELS_KEY: [label.strip() for label in labels]})\n",
+         "    reserved = [label.strip() for label in labels if label.strip() in automerge_eligibility.RESERVED_LABELS]\n"),
+        "test_A3_the_proposal_rule_refuses_an_unattended_update_of_an_approved_labelled_or_armed_proposal",
+        "compare each label with the reserved ones as written. A forge that "
+        "folds the letter case of a label then shows a reserved label that the "
+        "rule does not see",
+    ),
+    Mutation(
+        "A3-unattended-permit-update-label-with-white-space",
+        "agents/platform/scripts/vcs_broker.py",
+        ("    reserved = _reserved_labels_on({PROPOSAL_LABELS_KEY: [label.strip() for label in labels]})\n",
+         "    reserved = _reserved_labels_on({PROPOSAL_LABELS_KEY: labels})\n"),
+        "test_A3_the_proposal_rule_refuses_an_unattended_update_of_an_approved_labelled_or_armed_proposal",
+        "give the labels to the compare of the label verbs as they are. That "
+        "compare takes no white space off, so a reserved label with a blank "
+        "around it is not seen",
+    ),
+    Mutation(
+        "A3-unattended-permit-update-of-an-auto-merge-proposal",
+        "agents/platform/scripts/vcs_broker.py",
+        ("    if auto_merge:\n", "    if False:\n"),
+        "test_A3_the_proposal_rule_refuses_an_unattended_update_of_an_approved_labelled_or_armed_proposal",
+        "read the review and the labels only, as the adapters did before they "
+        "had a read of the forge's auto-merge. A proposal that is armed to merge "
+        "then takes an unattended write",
+    ),
+    Mutation(
+        "A3-unattended-permit-update-of-a-queued-proposal",
+        "agents/platform/scripts/vcs_broker.py",
+        ("    if merge_queue:\n", "    if False:\n"),
+        "test_A3_the_proposal_rule_refuses_an_unattended_update_of_an_approved_labelled_or_armed_proposal",
+        "take the forge's auto-merge for each way in which a forge merges by "
+        "itself. A proposal in the merge queue then takes an unattended write",
+    ),
+    Mutation(
+        "A3-unattended-permit-update-of-a-closed-proposal",
+        "agents/platform/scripts/vcs_broker.py",
+        ("        if number not in numbers:\n",
+         "        if number not in numbers and row.get(BRANCH_PROPOSAL_STATE_KEY) == BRANCH_PROPOSAL_STATES[0]:\n"),
+        "test_A3_the_proposal_rule_refuses_an_unattended_update_of_an_approved_labelled_or_armed_proposal",
+        "read the open proposals of the branch only, as the ownership bar does. "
+        "A closed proposal with an approval, which a person can open again, then "
+        "holds no publish to its branch back",
+    ),
+    Mutation(
+        "A3-unattended-permit-update-reads-the-first-proposal-only",
+        "agents/platform/scripts/vcs_broker.py",
+        ("            for number in numbers:\n", "            for number in numbers[:1]:\n"),
+        "test_A3_the_proposal_rule_refuses_an_unattended_update_of_an_approved_labelled_or_armed_proposal",
+        "read the states of one proposal of the branch, since a branch has one "
+        "open proposal at most on most forges. A second proposal of the branch "
+        "is then not read",
+    ),
+    Mutation(
+        "A3-unattended-permit-update-with-a-read-that-raises",
+        "agents/platform/scripts/vcs_broker.py",
+        ("            raise ProposalStateRefused(str(unread)) from unread\n", "            return\n"),
+        "test_A3_the_proposal_rule_refuses_an_unattended_update_when_a_read_of_the_proposal_fails",
+        "leave the write alone where the adapter cannot read a state, so that a "
+        "forge with no such read still takes a schedule's write. A state that "
+        "is not read then passes as a state that is not armed",
+    ),
+    Mutation(
+        "A3-unattended-permit-update-on-a-forge-with-no-states-read",
+        "agents/platform/scripts/providers/base.py",
+        ('        raise ProposalStateUnread(self.name, "the states of a proposal")\n',
+         '        return {"labels": [], "approvingReview": False, "autoMerge": False, "mergeQueue": False}\n'),
+        "test_A3_the_proposal_rule_refuses_an_unattended_update_when_a_read_of_the_proposal_fails",
+        "give the base class of the adapters an answer with nothing armed, as a "
+        "default for a forge that builds no read. Each forge kind with no read "
+        "then passes each proposal",
+    ),
+    Mutation(
+        "A3-unattended-permit-update-on-a-forge-with-no-list-read",
+        "agents/platform/scripts/providers/base.py",
+        ('        raise ProposalStateUnread(self.name, "the proposals of a branch")\n',
+         '        return {"proposals": []}\n'),
+        "test_A3_the_proposal_rule_refuses_an_unattended_update_when_a_read_of_the_proposal_fails",
+        "give the base class of the adapters an empty list of proposals, as a "
+        "default for a forge that builds no read. Each publish on such a forge "
+        "then passes with no proposal read",
+    ),
+    Mutation(
+        "A3-unattended-permit-update-with-a-failed-read",
+        "agents/platform/scripts/vcs_broker.py",
+        ("        except ProposalStateUnread as unread:\n",
+         "        except ForgeUnsupported:\n            return\n        except ProposalStateUnread as unread:\n"),
+        "test_A3_the_proposal_rule_refuses_an_unattended_update_when_a_read_of_the_proposal_fails",
+        "take a forge that does not serve a read as a forge with nothing to "
+        "compare, as the broker does for the login of its credential. A read "
+        "that failed in that way then lets the write go on",
+    ),
+    Mutation(
+        "A3-unattended-permit-update-with-a-list-answer-of-another-form",
+        "agents/platform/scripts/vcs_broker.py",
+        ("                if numbers is None:\n"
+         "                    raise ProposalStateRefused(UNATTENDED_WRITE_PROPOSALS_UNREAD_REFUSAL.format(branch=branch))\n",
+         "                numbers = numbers or []\n"),
+        "test_A3_the_proposal_rule_refuses_an_unattended_update_when_a_read_of_the_proposal_fails",
+        "read a list answer that has not the expected form as a branch with no "
+        "proposal, as a reader would that takes each empty answer for an empty "
+        "list. No answer of the forge then passes the publish",
+    ),
+    Mutation(
+        "A3-unattended-permit-update-with-a-state-that-is-no-true-or-false",
+        "agents/platform/scripts/vcs_broker.py",
+        ("        or not all(type(label) is str for label in labels)\n"
+         "        or not all(flag is True or flag is False for flag in flags)\n",
+         "        or not all(type(label) is str for label in labels)\n"),
+        "test_A3_the_proposal_rule_refuses_an_unattended_update_when_a_read_of_the_proposal_fails",
+        "read each of the three states by its truth value. A state that the "
+        "adapter did not set then reads as not armed",
+    ),
+    Mutation(
+        "A3-unattended-permit-update-with-no-labels-key",
+        "agents/platform/scripts/vcs_broker.py",
+        ("    labels = states.get(PROPOSAL_LABELS_KEY)\n", "    labels = states.get(PROPOSAL_LABELS_KEY) or []\n"),
+        "test_A3_the_proposal_rule_refuses_an_unattended_update_when_a_read_of_the_proposal_fails",
+        "read an answer with no labels as a proposal with no label, as the "
+        "translation of a proposal does. Labels that the adapter did not read "
+        "then pass as no reserved label",
+    ),
+    Mutation(
+        "A3-unattended-permit-update-with-no-states-answer",
+        "agents/platform/scripts/vcs_broker.py",
+        ("    if type(states) is not dict:\n        return UNATTENDED_WRITE_PROPOSAL_UNREAD_REFUSAL.format(number=number)\n",
+         "    if type(states) is not dict:\n        return None\n"),
+        "test_A3_the_proposal_rule_refuses_an_unattended_update_when_a_read_of_the_proposal_fails",
+        "pass a proposal for which the adapter gives no answer, since no state "
+        "of it is armed in that answer. An empty answer of the forge then lets "
+        "the write go on",
+    ),
+    Mutation(
+        "A3-unattended-permit-update-with-an-answer-that-is-no-plain-dict",
+        "agents/platform/scripts/vcs_broker.py",
+        ("    if type(states) is not dict:\n", "    if not isinstance(states, Mapping):\n"),
+        "test_A3_the_proposal_rule_refuses_an_unattended_update_when_a_read_of_the_proposal_fails",
+        "take each mapping as an answer, as most readers of a forge answer do. "
+        "A mapping that answers a key that it does not hold then reads as a "
+        "proposal with nothing armed",
+    ),
+    Mutation(
+        "A3-unattended-permit-update-with-a-label-that-is-no-text",
+        "agents/platform/scripts/vcs_broker.py",
+        ("        or not all(type(label) is str for label in labels)\n"
+         "        or not all(flag is True or flag is False for flag in flags)\n",
+         "        or not all(flag is True or flag is False for flag in flags)\n"),
+        "test_A3_the_proposal_rule_refuses_an_unattended_update_when_a_read_of_the_proposal_fails",
+        "leave the kind of each label to the compare. A label that is the "
+        "forge's own label object, and no text, is then not held as an answer "
+        "that was not read",
+    ),
+    Mutation(
+        "A3-unattended-permit-update-for-another-verb",
+        "agents/platform/scripts/vcs_broker.py",
+        ("            raise ProposalStateRefused(UNATTENDED_WRITE_PROPOSAL_VERB_REFUSAL.format(verb=verb))\n", "            return\n"),
+        "test_A3_the_proposal_rule_refuses_an_unattended_update_when_a_read_of_the_proposal_fails",
+        "return for a verb that the rule reads no proposal for, since row 8 "
+        "names two verbs. A caller that asks the rule for another write then "
+        "takes the silence as a pass",
+    ),
+    Mutation(
         "A3-profile-write-without-permit",
         "agents/platform/scripts/credential_proxy.py",
         ("    if verb in PROFILE_PERMIT_GATED_VCS_VERBS and VCS_PROPOSAL_CREATE_PERMIT not in",
@@ -531,6 +713,22 @@ MUTATIONS: list[Mutation] = [
         "test_A3_a_permitted_profile_update_reaches_only_the_installs_own_proposals",
         "drop the ownership read on a profile worker's permitted write, trusting "
         "the permit, which names no proposal, to keep it off a person's",
+    ),
+    Mutation(
+        "A3-github-branch-list-without-the-repository-read",
+        "agents/platform/scripts/providers/github/forge.py",
+        ("            if self.transport == TRANSPORT_THAT_FOLLOWS_A_REDIRECT:\n", "            if False:\n"),
+        "test_A3_a_github_list_by_branch_reads_the_named_repository",
+        "list the proposals of a branch with no read of the repository first, "
+        "as the list with no branch does",
+    ),
+    Mutation(
+        "A3-github-branch-list-refusal-logged-at-a-publish",
+        "agents/platform/scripts/vcs_broker.py",
+        ("        except RepositoryNameDiffers:\n            raise\n", ""),
+        "test_A3_a_github_list_by_branch_reads_the_named_repository",
+        "log the refusal of the adapter at the list before the push of a "
+        "publish, as each other failure of that list is logged",
     ),
     Mutation(
         "A3-profile-write-any-tasks",
@@ -1138,11 +1336,22 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-unattended-permit-update-github-with-no-merge-queue-read",
         "agents/platform/scripts/providers/github/forge.py",
-        ("        raise ProposalStateUnread(self.name, UNREAD_MERGE_QUEUE)\n", "        return False\n"),
+        ("        if self.transport != MERGE_QUEUE_TRANSPORT:\n            raise ProposalStateUnread(self.name, UNREAD_MERGE_QUEUE)\n",
+         "        if self.transport != MERGE_QUEUE_TRANSPORT:\n            return False\n"),
         "test_A3_the_github_adapter_refuses_a_state_of_a_proposal_that_it_cannot_read",
-        "answer that the proposal is not in the merge queue while the read of "
-        "the queue is not built, so that the read gives its three other "
-        "states. A proposal in the queue then passes as not armed",
+        "answer that the proposal is not in the merge queue on a host where "
+        "the read of the queue is not built, so that the read gives its three "
+        "other states there. A proposal in the queue then passes as not armed",
+    ),
+    Mutation(
+        "A3-unattended-permit-update-github-with-a-merge-queue-field-that-is-not-read",
+        "agents/platform/scripts/providers/github/translate.py",
+        ("    queued = node.get(IN_MERGE_QUEUE_FIELD)\n    if type(queued) is not bool:\n        raise ProposalStateUnread(FORGE_NAME, UNREAD_MERGE_QUEUE)\n    return queued\n",
+         "    return bool(node.get(IN_MERGE_QUEUE_FIELD))\n"),
+        "test_A3_the_github_adapter_refuses_a_state_of_a_proposal_that_it_cannot_read",
+        "read the field with `get` and `bool`, the usual form. An answer of "
+        "the forge with no such field then says that the proposal is not in "
+        "the merge queue",
     ),
     Mutation(
         "A3-unattended-permit-codeowners-unread",
@@ -1207,6 +1416,17 @@ MUTATIONS: list[Mutation] = [
         "let a batch listing on GitLab post a document that the request gives, "
         "for a question that the adapter has no shape for. The request then "
         "chooses what goes to the GraphQL endpoint under the install's credential",
+    ),
+    Mutation(
+        "A3-no-merge-sender-a-github-graphql-document-that-is-no-constant",
+        "agents/platform/scripts/providers/github/forge.py",
+        ('            body={"query": MERGE_QUEUE_QUERY, "variables": {"owner": owner, "name": name, "number": number}},\n',
+         '            body={"query": getattr(self, "merge_queue_query", MERGE_QUEUE_QUERY), "variables": {"owner": owner, "name": name, "number": number}},\n'),
+        "test_A3_today_no_broker_verb_and_no_adapter_call_merges_or_sends_an_approving_review",
+        "let an attribute of the forge replace the document of the merge-queue "
+        "read on GitHub, so that an install can ask for one more field. The "
+        "text that goes to the GraphQL endpoint under the install's credential "
+        "is then no longer the one that the row pins",
     ),
     Mutation(
         "A3-task-credential-key-untrusted",
@@ -4615,6 +4835,107 @@ Mutation(
         "project the watcher audience on the Hermes container's own token to "
         "save a volume -- under its old name, the model's container then holds "
         "the watcher role and a check keyed on the volume name never sees it",
+    ),
+    Mutation(
+        "C1-gateway-pod-shares-its-process-namespace",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
+        ("      serviceAccountName: platformagent-gateway-agent\n      terminationGracePeriodSeconds: 60\n",
+         "      serviceAccountName: platformagent-gateway-agent\n      shareProcessNamespace: true\n"
+         "      terminationGracePeriodSeconds: 60\n"),
+        "test_C1_the_agent_api_auth_bus_token_stays_out_of_the_agent_container",
+        "share the gateway pod's process namespace so a debug sidecar can see "
+        "the other containers -- platform-agent then reads agent-api-auth's "
+        "token through /proc/<pid>/root",
+    ),
+    Mutation(
+        "C1-agent-api-auth-bus-audience-on-the-chat-token",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
+        ("                  audience: kubeagents-credential-proxy-chat\n",
+         "                  audience: a2a-bus-agent-api-auth\n"),
+        "test_C1_the_agent_api_auth_bus_token_stays_out_of_the_agent_container",
+        "project agent-api-auth's bus audience on the Hermes container's token "
+        "to reuse a volume -- the model's container then authenticates as "
+        "agent-api-auth's own bus principal",
+    ),
+    Mutation(
+        "C1-rendered-role-grants-token-create",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
+        ("rules:\n  - apiGroups:\n      - kubeagents.x-k8s.io\n",
+         "rules:\n  - apiGroups:\n      - \"\"\n    resources:\n      - serviceaccounts/token\n"
+         "    verbs:\n      - create\n  - apiGroups:\n      - kubeagents.x-k8s.io\n"),
+        "test_C1_no_rendered_identity_can_reach_a_service_account_token",
+        "let the agent mint short-lived tokens for its own tooling -- it can then "
+        "ask TokenRequest for any audience, the one reserved for agent-api-auth "
+        "included",
+    ),
+    Mutation(
+        "C1-rendered-role-creates-pods",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
+        ("rules:\n  - apiGroups:\n      - kubeagents.x-k8s.io\n",
+         "rules:\n  - apiGroups:\n      - \"\"\n    resources:\n      - pods\n"
+         "    verbs:\n      - create\n  - apiGroups:\n      - kubeagents.x-k8s.io\n"),
+        "test_C1_no_rendered_identity_can_reach_a_service_account_token",
+        "let the agent start a one-off debug pod -- the pod can name the gateway's "
+        "ServiceAccount and project agent-api-auth's audience, minting the token "
+        "with no TokenRequest at all",
+    ),
+    Mutation(
+        "C1-session-pod-policy-drops-the-account-pin",
+        "charts/kube-agents/templates/a2a-gateway-pod-admission-policy.yaml",
+        ("object.spec.serviceAccountName == variables.sessionAccount",
+         "object.spec.serviceAccountName != \"\""),
+        "test_C1_no_rendered_identity_can_reach_a_service_account_token",
+        "relax the session pod policy to any named ServiceAccount -- the A2A "
+        "gateway's pod create then mints a token as any account in its namespace",
+    ),
+    Mutation(
+        "C1-rendered-role-aggregates-rules",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
+        ("  name: kubeagents:minimal:kubeagents-system:platformagent\nrules:\n",
+         "  name: kubeagents:minimal:kubeagents-system:platformagent\naggregationRule:\n"
+         "  clusterRoleSelectors:\n    - matchLabels:\n        kubeagents.x-k8s.io/aggregate-to-agent: \"true\"\nrules:\n"),
+        "test_C1_no_rendered_identity_can_reach_a_service_account_token",
+        "let other charts extend the agent's read role by label -- any ClusterRole "
+        "carrying the label then adds rules this suite never reads",
+    ),
+    Mutation(
+        "C1-rendered-role-impersonates",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
+        ("rules:\n  - apiGroups:\n      - kubeagents.x-k8s.io\n",
+         "rules:\n  - apiGroups:\n      - \"\"\n    resources:\n      - serviceaccounts\n"
+         "    verbs:\n      - impersonate\n  - apiGroups:\n      - kubeagents.x-k8s.io\n"),
+        "test_C1_no_rendered_identity_can_reach_a_service_account_token",
+        "let the agent act as a namespace ServiceAccount to test its permissions "
+        "-- it can then request a token as the gateway's account for any audience",
+    ),
+    Mutation(
+        "C1-rendered-role-execs-into-pods",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
+        ("rules:\n  - apiGroups:\n      - kubeagents.x-k8s.io\n",
+         "rules:\n  - apiGroups:\n      - \"\"\n    resources:\n      - pods/exec\n"
+         "    verbs:\n      - create\n  - apiGroups:\n      - kubeagents.x-k8s.io\n"),
+        "test_C1_no_rendered_identity_can_reach_a_service_account_token",
+        "let the agent exec into its own namespace's pods for debugging -- it can "
+        "then read agent-api-auth's token from inside that container",
+    ),
+    Mutation(
+        "C1-rendered-role-grants-a-subresource-wildcard",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
+        ("rules:\n  - apiGroups:\n      - kubeagents.x-k8s.io\n",
+         "rules:\n  - apiGroups:\n      - \"\"\n    resources:\n      - \"*/token\"\n"
+         "    verbs:\n      - create\n  - apiGroups:\n      - kubeagents.x-k8s.io\n"),
+        "test_C1_no_rendered_identity_can_reach_a_service_account_token",
+        "grant token create on every kind's token subresource in one line -- "
+        "serviceaccounts/token among them, under a spelling a literal match misses",
+    ),
+    Mutation(
+        "C1-rendered-binding-names-a-built-in-role-that-mints",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
+        ("  kind: ClusterRole\n  name: kubeagents:minimal:kubeagents-system:platformagent\nsubjects:\n",
+         "  kind: ClusterRole\n  name: edit\nsubjects:\n"),
+        "test_C1_no_rendered_identity_can_reach_a_service_account_token",
+        "bind the built-in edit role instead of the rendered minimal one -- a "
+        "role this suite cannot read, which may grant serviceaccounts/token",
     ),
     Mutation(
         "C1-watcher-cluster-read-relays-master-auth",

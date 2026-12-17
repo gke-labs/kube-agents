@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/net/netutil"
@@ -102,6 +103,41 @@ type GatewayProxy struct {
 	StreamIdle time.Duration
 	srv        *http.Server
 	ln         net.Listener
+	// task is the logger of the task that runs, nil with none (BeginTask).
+	// An atomic value and no lock: the task loop writes it one time at each
+	// end of a task, a model call reads it one time when it starts, and no
+	// other field changes with it. A value, so a GatewayProxy that a test
+	// makes with no start can take a task too.
+	task atomic.Pointer[slog.Logger]
+}
+
+// callLogKey carries a model call's logger from the request handler to the
+// lines that the call writes later (callLogger).
+type callLogKey struct{}
+
+// callLogger is the logger that a model call took when it started: the
+// logger of the task that ran then, else fallback, the proxy's own. Each
+// line of the call is written on it, also when the task has ended since.
+func callLogger(ctx context.Context, fallback *slog.Logger) *slog.Logger {
+	if log, ok := ctx.Value(callLogKey{}).(*slog.Logger); ok {
+		return log
+	}
+	return fallback
+}
+
+// BeginTask makes log, a task's logger, the logger of each model call that
+// starts from now on, so the lines of the call carry the task keys
+// (docs/designs/profile-pod-telemetry.md, "The task keys"). It returns what
+// ends that. After the end, a call that starts writes on the proxy's own
+// logger, with no task key. The end clears only its own logger, so the late
+// end of one task leaves the logger of the next one. A nil proxy (a harness
+// with none) and a nil log do nothing.
+func (p *GatewayProxy) BeginTask(log *slog.Logger) func() {
+	if p == nil || log == nil {
+		return func() {}
+	}
+	p.task.Store(log)
+	return func() { p.task.CompareAndSwap(log, nil) }
 }
 
 // StartGatewayProxy listens on an ephemeral loopback port and forwards the
@@ -133,6 +169,8 @@ func StartGatewayProxyWith(gateway string, log *slog.Logger, opts GatewayProxyOp
 	}
 	self := ln.Addr().String()
 	ln = netutil.LimitListener(ln, gatewayProxyMaxConns)
+	// Made here, in front of the handler, which reads its task.
+	p := &GatewayProxy{URL: "http://" + self, StreamIdle: idle, ln: ln}
 	transport := &http.Transport{
 		Proxy:                 nil, // straight to the gateway, whatever the pod's proxy env says
 		DialContext:           (&net.Dialer{Timeout: gatewayProxyDialTimeout}).DialContext,
@@ -188,10 +226,11 @@ func StartGatewayProxyWith(gateway string, log *slog.Logger, opts GatewayProxyOp
 			// The path names the model and nothing else. The transport's
 			// error names the connection, not the outbound URL or its query
 			// (TestAFailedGatewayCallLogsNoQuery); the body is never logged.
-			log.Warn("gateway proxy: the call to the gateway failed", "path", r.URL.Path, "err", err)
+			callLogger(r.Context(), log).Warn("gateway proxy: the call to the gateway failed", "path", r.URL.Path, "err", err)
 			w.WriteHeader(http.StatusBadGateway)
 		},
-		ErrorLog: slog.NewLogLogger(log.Handler(), slog.LevelWarn),
+		// ErrorLog is set for each call, in the handler: the library's
+		// lines of a call are on the logger of that call.
 	}
 	mux := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Only origin-form requests for this listener: an absolute-form
@@ -222,8 +261,21 @@ func StartGatewayProxyWith(gateway string, log *slog.Logger, opts GatewayProxyOp
 		ctx, cancel := context.WithTimeout(r.Context(), gatewayProxyCallTimeout)
 		defer cancel()
 		ctx = context.WithValue(ctx, cancelKey{}, cancel)
+		// The call is the work of the task that runs now: its lines are on
+		// that task's logger (BeginTask), read one time here. With no task
+		// they are on the proxy's own.
+		callLog := log
+		if taskLog := p.task.Load(); taskLog != nil {
+			callLog = taskLog
+		}
+		ctx = context.WithValue(ctx, callLogKey{}, callLog)
+		// The lines that the library writes for this call (a read of the
+		// answer that failed) are on the call's logger too: a copy of the
+		// reverse proxy for the call, with that logger as its error log.
+		call := *rp
+		call.ErrorLog = slog.NewLogLogger(callLog.Handler(), slog.LevelWarn)
 		if strings.HasSuffix(r.URL.Path, ":countTokens") {
-			rp.ServeHTTP(w, r.WithContext(ctx))
+			call.ServeHTTP(w, r.WithContext(ctx))
 			return
 		}
 		// Each generation call logs one timing line when it ends
@@ -232,9 +284,9 @@ func StartGatewayProxyWith(gateway string, log *slog.Logger, opts GatewayProxyOp
 		// ReverseProxy ends a call cut mid-answer by panicking with
 		// http.ErrAbortHandler, and the cut call is the one to measure.
 		tm := &callTiming{start: time.Now()}
-		defer tm.log(log, r.URL.Path)
+		defer tm.log(callLog, r.URL.Path)
 		ctx = context.WithValue(ctx, timingKey{}, tm)
-		rp.ServeHTTP(w, r.WithContext(ctx))
+		call.ServeHTTP(w, r.WithContext(ctx))
 	})
 	srv := &http.Server{
 		Handler:           mux,
@@ -248,7 +300,8 @@ func StartGatewayProxyWith(gateway string, log *slog.Logger, opts GatewayProxyOp
 			log.Warn("gateway proxy stopped", "err", err)
 		}
 	}()
-	return &GatewayProxy{URL: "http://" + self, StreamIdle: idle, srv: srv, ln: ln}, nil
+	p.srv = srv
+	return p, nil
 }
 
 // Close stops the proxy, waiting briefly for calls in flight, then cutting

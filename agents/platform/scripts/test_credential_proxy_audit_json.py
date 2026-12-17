@@ -86,6 +86,24 @@ class FormatterTest(unittest.TestCase):
         payload = json.loads(line)
         self.assertEqual((payload["message"], payload["severity"]), ("m", "INFO"))
 
+    def test_a_task_key_collides_with_no_key_of_the_envelope_or_the_audit_mapping(self):
+        # The envelope wins over an audit key of its name, and a task key of
+        # the name of a `_tool_audit` key would replace that one: neither can be.
+        trigger = type("Trigger", (), {"name": "schedule/compliance-audit", "origin": "builtin"})()
+        task = type("Task", (), {"task": "task-1", "jti": "JTI1", "profile": "auditor", "tier": "read", "trigger": trigger})()
+        task_keys = credential_proxy.task_audit_keys(type("Caller", (), {"task": task})())
+        self.assertEqual({"task", "jti", "profile", "tier", "trigger", "triggerOrigin"}, set(task_keys))
+        audit = credential_proxy._tool_audit(
+            "completed", "r", "p", "kubectl", "get", exit_code=0, duration_ms=1, rule="a.rule", upstream_status=200,
+            pod="a-pod", broker_tier="stateful", klass="interactive",
+        )
+        self.assertGreaterEqual(set(audit), set(_TOOL_AUDIT))
+        envelope = {*_ENVELOPE, credential_proxy.LOG_EXCEPTION_KEY}
+        self.assertEqual(set(), set(task_keys) & (set(audit) | envelope))
+        # So the line keeps each key of the three.
+        payload = json.loads(self._format(self._record("m", audit={**audit, **task_keys})))
+        self.assertEqual({**audit, **task_keys}, {key: value for key, value in payload.items() if key not in envelope})
+
     def test_an_exception_is_one_field_on_the_same_line(self):
         try:
             raise ValueError("boom")
