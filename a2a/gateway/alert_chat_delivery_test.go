@@ -454,3 +454,117 @@ func TestAnAlertRunsResultReachesTheHomeChannelThroughTheRelay(t *testing.T) {
 		t.Fatalf("posts = %+v, want only the alert run's", posts)
 	}
 }
+
+// An alert run's post that replies in a thread whose entry names the alert
+// runs' source, where the store holds a row another source wrote: the
+// writer answers that the row was kept, and the gateway keeps the report
+// once more with no source, a scheduled report's write, for the same thread.
+// One more keep and never a third; another error, and the kept row as an
+// older bridge says it (in its text alone), get no second keep.
+func TestAnAlertPostKeptOutByAnotherSourcesRowIsKeptOnceMoreWithNoSource(t *testing.T) {
+	t.Parallel()
+	const olderBridgeText = "incident: the bridge did not keep it: thread t0 in C0HOME holds another writer's report, which was kept"
+	for name, c := range map[string]struct {
+		answers []error // the writer's answer to each keep, in order
+		want    string  // the source of each keep, in order
+	}{
+		"the row was kept, and the second keep is stored":   {[]error{fmt.Errorf("incident: %w: thread t0", errIncidentRowKept), nil}, `["a2a-alert" ""]`},
+		"the row was kept, and the second keep is kept out": {[]error{errIncidentRowKept, errIncidentRowKept}, `["a2a-alert" ""]`},
+		"another error":                   {[]error{errors.New("session-kv answered HTTP 503: busy")}, `["a2a-alert"]`},
+		"the kept row as an older bridge": {[]error{errors.New(olderBridgeText)}, `["a2a-alert"]`},
+		"the keep is stored":              {nil, `["a2a-alert"]`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			r, home, clock, incidents := alertRig(t)
+			incidents.answer = func(n int) error {
+				if n <= len(c.answers) {
+					return c.answers[n-1]
+				}
+				return nil
+			}
+			recorded := ScheduleThread{Platform: lib.NotifyPlatformSlack, ChatID: "C0HOME", ThreadID: "t0", CreatedAt: clock.now(), IncidentSource: lib.IncidentSourceAlert}
+			if _, err := putScheduleThread(r.g.threadStore(context.Background()), alertJobKey, recorded, 0); err != nil {
+				t.Fatal(err)
+			}
+			if rep := deliverAlert(t, r, "task-00000000000000d1", alertReportText, lib.StateCompleted); rep == nil || rep.Status != scheduledPosted {
+				t.Fatalf("record = %+v, want posted whatever the keep answers", rep)
+			}
+			if posts := home.all(); len(posts) != 1 || posts[0].thread != "t0" {
+				t.Fatalf("posts = %+v, want one reply in t0", posts)
+			}
+			if got := fmt.Sprintf("%q", incidents.keptSources()); got != c.want {
+				t.Fatalf("keeps named the sources %s, want %s", got, c.want)
+			}
+			wantKeep := lib.NotifyPlatformSlack + "|C0HOME|t0|" + alertReportText
+			for i, kept := range incidents.all() {
+				if kept != wantKeep {
+					t.Fatalf("keep %d = %q, want the report for its thread", i+1, kept)
+				}
+			}
+		})
+	}
+}
+
+// Only the keep of an alert run's posted report is repeated. A schedule's
+// report that the store keeps out for another source's row, delivered as a
+// schedule's run is, gets the one keep it had; and so does the keep a thread
+// delivery calls (keepIncidentAs), called here as the delivery calls it.
+func TestAScheduledReportAndAThreadDeliveryKeptOutAreNotKeptAgain(t *testing.T) {
+	t.Parallel()
+	r, _, _, incidents := threadRig(t)
+	incidents.answer = func(int) error { return errIncidentRowKept }
+	if rep := deliverRun(t, r, r.g, "task-00000000000000d2", "One finding."); rep == nil || rep.Status != scheduledPosted {
+		t.Fatalf("record = %+v, want posted", rep)
+	}
+	if got := fmt.Sprintf("%q", incidents.keptSources()); got != `[""]` {
+		t.Fatalf("a schedule's report was kept under %s, want one keep with no source", got)
+	}
+	post := homePost{Platform: lib.NotifyPlatformSlack, ChatID: "C0HOME", ThreadID: "1763100000.000100"}
+	r.g.keepIncidentAs(context.Background(), post, ScheduledReport{Text: "A result."}, lib.ScheduleDeliveryThreadSource, nil)
+	if got := fmt.Sprintf("%q", incidents.keptSources()); got != `["" "a2a-trigger"]` {
+		t.Fatalf("keeps named the sources %s, want one keep for the thread delivery", got)
+	}
+}
+
+// The outcome of a posted report's keep is the answer to its last keep:
+// none when the second keep is stored, the kept row again when the second
+// keep is kept out too, and the first error where no second keep is made.
+// postScheduledReport warns for an outcome that is an error.
+func TestTheOutcomeOfAPostedKeepIsTheAnswerToItsLastKeep(t *testing.T) {
+	t.Parallel()
+	busy := errors.New("session-kv answered HTTP 503: busy")
+	post := homePost{Platform: lib.NotifyPlatformSlack, ChatID: "C0HOME", ThreadID: "1763100000.000100"}
+	for name, c := range map[string]struct {
+		source  string
+		answers []error
+		want    error
+		keeps   int
+	}{
+		"the second keep is stored":             {lib.IncidentSourceAlert, []error{errIncidentRowKept, nil}, nil, 2},
+		"the second keep is kept out":           {lib.IncidentSourceAlert, []error{errIncidentRowKept, errIncidentRowKept}, errIncidentRowKept, 2},
+		"the second keep fails":                 {lib.IncidentSourceAlert, []error{errIncidentRowKept, busy}, busy, 2},
+		"another error of the first keep":       {lib.IncidentSourceAlert, []error{busy}, busy, 1},
+		"the first keep is stored":              {lib.IncidentSourceAlert, nil, nil, 1},
+		"a scheduled report's kept row":         {"", []error{errIncidentRowKept}, errIncidentRowKept, 1},
+		"another source of the gateway, a kept": {lib.ScheduleDeliveryThreadSource, []error{errIncidentRowKept}, errIncidentRowKept, 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			r, _, _, incidents := threadRig(t)
+			incidents.answer = func(n int) error {
+				if n <= len(c.answers) {
+					return c.answers[n-1]
+				}
+				return nil
+			}
+			err := r.g.keepPostedIncident(context.Background(), post, ScheduledReport{Text: "A report."}, c.source, nil)
+			if !errors.Is(err, c.want) || (c.want == nil && err != nil) {
+				t.Fatalf("outcome = %v, want %v", err, c.want)
+			}
+			if got := len(incidents.all()); got != c.keeps {
+				t.Fatalf("%d keeps, want %d", got, c.keeps)
+			}
+		})
+	}
+}

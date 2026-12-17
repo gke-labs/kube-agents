@@ -40,6 +40,9 @@ const (
 	// scheduleClaimSkew is how far this gateway's clock may run ahead of
 	// the server's before a live claim reads as stale.
 	scheduleClaimSkew = 30 * time.Second
+	// incidentNotKeptLog is the warning for a posted report the incident
+	// store did not keep; the post stands.
+	incidentNotKeptLog = "posted report not kept for replies in its thread"
 )
 
 // ScheduleThread is a day's thread in SCHEDULE_THREADS. A claim (Claim set,
@@ -51,8 +54,8 @@ type ScheduleThread struct {
 	CreatedAt time.Time `json:"createdAt"`
 	// Claim is the task whose post is opening the thread.
 	Claim string `json:"claim,omitempty"`
-	// IncidentSource is the incident source the thread's reports are kept
-	// under: lib.IncidentSourceAlert for a thread the post of an alert
+	// IncidentSource is the incident source the thread's reports are first
+	// kept under: lib.IncidentSourceAlert for a thread the post of an alert
 	// route's run opened. Empty is a scheduled report's: a schedule's
 	// thread, and a thread recorded before the field, whose row a
 	// scheduled report's source wrote.
@@ -132,7 +135,8 @@ func (g *Gateway) postScheduledReport(ctx context.Context, route reportRoute, ke
 
 	// A new message is kept under the run's own incident source; a reply in
 	// the recorded thread under the source of its record, so it replaces
-	// the row the thread's earlier reports wrote (threadIncidentSource).
+	// the row the thread's earlier reports wrote (threadIncidentSource;
+	// keepPostedIncident has the one exception).
 	source := postedIncidentSource(report)
 	kept := source
 	var post homePost
@@ -186,7 +190,9 @@ func (g *Gateway) postScheduledReport(ctx context.Context, route reportRoute, ke
 	if err != nil {
 		return post, err
 	}
-	g.keepIncidentAs(ctx, post, report, kept, logArgs)
+	if err := g.keepPostedIncident(ctx, post, report, kept, logArgs); err != nil {
+		g.log.Warn(incidentNotKeptLog, append(logArgs, "err", err)...)
+	}
 	return post, nil
 }
 
@@ -300,21 +306,49 @@ func threadIncidentSource(thread *ScheduleThread, source string) string {
 // keepIncidentAs is keepIncident with the row's source named; "" is a
 // scheduled report's.
 func (g *Gateway) keepIncidentAs(ctx context.Context, post homePost, report ScheduledReport, source string, logArgs []any) {
+	if err := g.askIncidentKeep(ctx, post, report, source, logArgs); err != nil {
+		g.log.Warn(incidentNotKeptLog, append(logArgs, "err", err)...)
+	}
+}
+
+// keepPostedIncident keeps a report postScheduledReport posted, under
+// source, with one repair, and returns the error of its last keep. When the
+// writer answers that the thread holds a row another source wrote
+// (errIncidentRowKept) and source is the alert runs' own, the report is kept
+// once more with no source: a scheduled report's write, which replaces a
+// row that source wrote, so a reply in the thread reads this report. Such a
+// row is most often one a bridge from before the keep's source stored. One
+// more keep and never a third; a thread delivery has none (keepIncidentAs).
+// Each keep is bounded by incidentKeepTimeout, so the two take at most half
+// of scheduledKVReserve, and the write of the post's outcome has the other
+// half.
+func (g *Gateway) keepPostedIncident(ctx context.Context, post homePost, report ScheduledReport, source string, logArgs []any) error {
+	err := g.askIncidentKeep(ctx, post, report, source, logArgs)
+	if source == lib.IncidentSourceAlert && errors.Is(err, errIncidentRowKept) {
+		g.log.Info("the thread's row is another source's; keeping the posted report once more as a scheduled report's", append(logArgs, "err", err)...)
+		err = g.askIncidentKeep(ctx, post, report, "", logArgs)
+	}
+	return err
+}
+
+// askIncidentKeep asks the incident writer to keep report against where
+// post landed, under source. It returns the writer's error, and nil where
+// no write is asked for: no writer, or a platform the bridge keeps no
+// incident on.
+func (g *Gateway) askIncidentKeep(ctx context.Context, post homePost, report ScheduledReport, source string, logArgs []any) error {
 	if g.reportIncidents == nil {
 		g.log.Debug("no incident writer; the posted report is not kept for replies", logArgs...)
-		return
+		return nil
 	}
 	if post.Platform != lib.NotifyPlatformSlack && post.Platform != lib.NotifyPlatformGchat {
 		g.log.Debug("the bridge keeps no incident on this platform; the posted report is not kept for replies", append(logArgs, "platform", post.Platform)...)
-		return
+		return nil
 	}
 	thread := post.ThreadID
 	if thread == "" {
 		thread = post.MessageID
 	}
-	if err := g.reportIncidents.keepReportIncident(context.WithoutCancel(ctx), post.Platform, post.ChatID, thread, report.Text, source); err != nil {
-		g.log.Warn("posted report not kept for replies in its thread", append(logArgs, "err", err)...)
-	}
+	return g.reportIncidents.keepReportIncident(context.WithoutCancel(ctx), post.Platform, post.ChatID, thread, report.Text, source)
 }
 
 // getScheduleThread reads key's thread, its revision and when the server

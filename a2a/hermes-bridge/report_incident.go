@@ -75,6 +75,11 @@ var errIncidentNotHosted = errors.New("the incident names a channel this install
 // errIncidentBusy answers a write past incidentKeepsInFlight.
 var errIncidentBusy = errors.New("too many incident writes in flight; not kept")
 
+// errIncidentRowKept is a write session-kv did not store because the thread
+// holds a row another source wrote (incidentStoreKept); the answer marks it
+// (lib.IncidentKeepResult.RowKept).
+var errIncidentRowKept = errors.New("holds another writer's report, which was kept")
+
 // serveIncidents binds the incident route, when the bridge has a session-kv
 // to write. It returns the subscription to stop, or nil when nothing was
 // bound.
@@ -113,7 +118,7 @@ func (b *Bridge) answerIncident(m *nats.Msg) {
 		result := lib.IncidentKeepResult{OK: true}
 		if err := b.keepIncident(m.Data); err != nil {
 			b.cfg.Logger.Warn("incident not kept", "err", err)
-			result = lib.IncidentKeepResult{Error: err.Error()}
+			result = lib.IncidentKeepResult{Error: err.Error(), RowKept: errors.Is(err, errIncidentRowKept)}
 		}
 		data, _ := json.Marshal(result)
 		if err := m.Respond(data); err != nil {
@@ -286,7 +291,7 @@ func (b *Bridge) storeIncident(addr incidentAddress, report, source string) erro
 	}
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, incidentStoreAnswerMax))
 	if json.Unmarshal(raw, &answer) == nil && answer.Status == incidentStoreKept {
-		return fmt.Errorf("thread %s in %s holds another writer's report, which was kept", addr.threadID, addr.chatID)
+		return fmt.Errorf("thread %s in %s %w", addr.threadID, addr.chatID, errIncidentRowKept)
 	}
 	return nil
 }
