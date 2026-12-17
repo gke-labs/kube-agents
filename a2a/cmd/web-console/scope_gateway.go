@@ -274,11 +274,13 @@ const (
 	// still name clusters (#10285). The operator restamps it on every poll
 	// with a current reading (every 5 minutes) and clears it after two polls
 	// without one, so a current operator's stamp is at most about 10 minutes
-	// old; the console's PlatformAgent cache (watcherCacheTTL, 60 s) adds a
-	// minute. Older than that, the stamp is one no current operator wrote: an
-	// operator from before the list, after a rollback, leaves it as it stood,
-	// and the block shows counts rather than names that may be wrong.
-	unmonitoredFreshFor = 11 * time.Minute
+	// old, plus the scrape's own time; the console's PlatformAgent cache
+	// (watcherCacheTTL, 60 s) adds a minute, and another minute covers the
+	// scrape and the stamp's truncation to the second. Older than that, the
+	// stamp is one no current operator wrote: an operator from before the
+	// list, after a rollback, leaves it as it stood, and the block shows
+	// counts rather than names that may be wrong.
+	unmonitoredFreshFor = 12 * time.Minute
 	// unmonitoredClockSkew is how far ahead of this console's clock a stamp
 	// may be and still count as fresh: the operator's and the console's
 	// clocks aren't the same clock.
@@ -313,11 +315,10 @@ func watcherUnmonitored(src watcherSource, w scopeWatcherStatus, now time.Time) 
 // line, every listed one whether or not the page has a row for it, with "and
 // N more" for the More count alone; and marks the page's cluster rows: a
 // listed cluster not watched, and, when the list is whole (no More), every
-// other cluster watched.
+// other cluster watched. The scope the gateway answers is the install's, the
+// same for every verified login, so a listed cluster is one any accepted
+// person may see named.
 func markUnmonitored(out *scopeResponse, list []unmonitoredCluster, more int64) {
-	if len(list) == 0 && more == 0 {
-		return
-	}
 	down := map[[3]string]bool{}
 	var names []string
 	for _, c := range list {
@@ -330,14 +331,18 @@ func markUnmonitored(out *scopeResponse, list []unmonitoredCluster, more int64) 
 		}
 		names = append(names, strings.Join(parts, "/"))
 	}
-	line := " Not watching: " + strings.Join(names, ", ")
-	if more > 0 {
+	line := ". Not watching: " + strings.Join(names, ", ")
+	switch {
+	case len(names) == 0 && more == 0:
+		// None down: the rows below read watched, and the line stands.
+		line = ""
+	case more > 0:
 		if len(names) == 0 {
-			line = fmt.Sprintf(" Not watching %d %s.", more, pluralWord(int(more), wordCluster, wordClusters))
+			line = fmt.Sprintf(". Not watching %d %s.", more, pluralWord(int(more), wordCluster, wordClusters))
 		} else {
 			line += fmt.Sprintf(" and %d more.", more)
 		}
-	} else {
+	default:
 		line += "."
 	}
 	out.EventWatcher.Detail += line

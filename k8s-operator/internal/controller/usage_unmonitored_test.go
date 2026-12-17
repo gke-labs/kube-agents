@@ -50,13 +50,16 @@ func TestUsageUnmonitoredFields_SortedBoundedAndCounted(t *testing.T) {
 		{Name: "a", Project: "proj-b1", Location: "us-east1"},
 		{Name: "home"}, // the directly reached cluster: no project or location yet
 		{Name: "Bad_Name", Project: "proj-a1"},
+		{Name: strings.Repeat("a", 64), Project: "proj-a1"},                 // one past the length limit
+		{Name: "ok", Project: "proj-a1", Location: strings.Repeat("l", 64)}, // likewise
+		{Name: "", Project: "proj-a1"},                                      // no name at all
 	}}
 	list, more := usageUnmonitoredFields(g)
 	if got := unmonitoredNames(list); got != "//home proj-b1/us-east1/a proj-b1/us-east1/z" {
 		t.Fatalf("list %q", got)
 	}
-	if more == nil || *more != 1 {
-		t.Fatalf("more %v, want 1: the series whose name the type can't hold", more)
+	if more == nil || *more != 4 {
+		t.Fatalf("more %v, want 4: the series whose labels the type can't hold", more)
 	}
 	var many []usageClusterRef
 	for i := 0; i < agentv1alpha1.MaxClustersUnmonitoredListed+7; i++ {
@@ -201,5 +204,18 @@ func TestTheUnmonitoredListsCRDSchemaMatchesTheOperator(t *testing.T) {
 		if p["pattern"] != want.pattern || fmt.Sprint(p["maxLength"]) != fmt.Sprint(want.max) {
 			t.Fatalf("%s: CRD pattern %v maxLength %v, the poller checks %q and %d", field, p["pattern"], p["maxLength"], want.pattern, want.max)
 		}
+	}
+}
+
+// ScopeUndeclared counts a cluster once when two replicas disagree on whether
+// it's up: the refs are deduped on the cluster, not its up state.
+func TestTheScopeRefsCountAClusterOnceWhenReplicasDisagreeOnUp(t *testing.T) {
+	scraped := []usageScrapedPod{
+		{Name: "gw-a", Clusters: &usageClusterGauges{Registered: 1, Refs: []usageClusterRef{{Name: "c1", Project: "proj-a1", Location: "l"}}}},
+		{Name: "gw-b", Clusters: &usageClusterGauges{Registered: 1, Monitored: 1, Refs: []usageClusterRef{{Name: "c1", Project: "proj-a1", Location: "l", Up: true}}}},
+	}
+	refs, known := usageClusterRefsForPoll(usageTestAgent(usageClock(0)), scraped, true, false)
+	if !known || len(refs) != 1 || refs[0].Name != "c1" {
+		t.Fatalf("refs %+v, want c1 once", refs)
 	}
 }

@@ -4248,7 +4248,8 @@ type AgentUsageStatus struct {
 	// ClustersRegistered minus ClustersMonitored from the same reading. A
 	// series whose labels don't fit UsageClusterRef is counted in More, never
 	// written. Derived on every poll from the same gateway replica as the two
-	// gauges and absent on the same terms. Read it only with a current
+	// gauges and absent on the same terms, and also absent when none are
+	// down (an empty list is omitted). Read it only with a current
 	// ClustersUnmonitoredObservedAt: an operator from before these fields
 	// leaves them as they stood (its status patch doesn't name them), and only
 	// the stamp going stale says so.
@@ -4258,7 +4259,8 @@ type AgentUsageStatus struct {
 	ClustersUnmonitored []UsageClusterRef `json:"clustersUnmonitored,omitempty"`
 
 	// ClustersUnmonitoredMore counts the unmonitored clusters past
-	// ClustersUnmonitored's bound, and those whose labels it couldn't hold.
+	// ClustersUnmonitored's bound, and those whose labels it couldn't hold;
+	// absent when there are none.
 	// +optional
 	// +kubebuilder:validation:Minimum=0
 	ClustersUnmonitoredMore *int64 `json:"clustersUnmonitoredMore,omitempty"`

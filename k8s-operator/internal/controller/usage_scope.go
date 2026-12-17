@@ -108,6 +108,9 @@ func usageClusterRefsForPoll(agent *agentv1alpha1.PlatformAgent, scraped []usage
 			continue
 		}
 		for _, ref := range s.Clusters.Refs {
+			// The cluster's identity alone: two replicas can disagree on
+			// whether it's up (#10285) and still name one cluster.
+			ref.Up = false
 			if !seen[ref] {
 				seen[ref] = true
 				refs = append(refs, ref)

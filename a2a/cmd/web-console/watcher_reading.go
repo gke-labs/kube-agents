@@ -139,20 +139,17 @@ func (s *server) cachedWatcherSource() *watcherSource {
 }
 
 // readUnmonitored copies the unmonitored list's three fields out of
-// status.usage as served. A field of the wrong shape leaves the list unread,
-// so the block shows counts.
+// status.usage as served. The stamp is what says the operator wrote them: an
+// absent list beside a stamp is an empty one (none down, omitted when
+// written), and an absent More is zero. A field of the wrong shape leaves the
+// list unread, so the block shows counts.
 func readUnmonitored(src *watcherSource, usage map[string]any) {
-	raw, ok := usage["clustersUnmonitored"]
-	if !ok || raw == nil {
-		return
-	}
-	b, err := json.Marshal(raw)
-	if err != nil {
-		return
-	}
-	var list []unmonitoredCluster
-	if json.Unmarshal(b, &list) != nil {
-		return
+	list := []unmonitoredCluster{}
+	if raw, ok := usage["clustersUnmonitored"]; ok && raw != nil {
+		b, err := json.Marshal(raw)
+		if err != nil || json.Unmarshal(b, &list) != nil {
+			return
+		}
 	}
 	stamp, ok := usage["clustersUnmonitoredObservedAt"].(string)
 	if !ok {

@@ -494,6 +494,29 @@ func TestTheWatcherReadingIsOneGetOfThePlatformAgent(t *testing.T) {
 	if !src.hasUnmonitored || len(src.unmonitored) != 1 || src.unmonitored[0].Cluster != "c1" || src.unmonitoredMore != 0 || !src.unmonitoredAt.Equal(time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)) {
 		t.Fatalf("unmonitored list read as %+v", src)
 	}
+	for name, tc := range map[string]struct {
+		usage string
+		ok    bool
+		n     int
+		more  int64
+	}{
+		"More through the JSON":     {`{"clustersUnmonitored":[{"cluster":"c1"}],"clustersUnmonitoredMore":3,"clustersUnmonitoredObservedAt":"2026-12-17T10:00:00Z"}`, true, 1, 3},
+		"none down, list omitted":   {`{"clustersUnmonitoredObservedAt":"2026-12-17T10:00:00Z"}`, true, 0, 0},
+		"a negative More":           {`{"clustersUnmonitoredMore":-1,"clustersUnmonitoredObservedAt":"2026-12-17T10:00:00Z"}`, false, 0, 0},
+		"a fractional More":         {`{"clustersUnmonitoredMore":1.5,"clustersUnmonitoredObservedAt":"2026-12-17T10:00:00Z"}`, false, 0, 0},
+		"no stamp":                  {`{"clustersUnmonitored":[{"cluster":"c1"}]}`, false, 0, 0},
+		"a list of the wrong shape": {`{"clustersUnmonitored":"c1","clustersUnmonitoredObservedAt":"2026-12-17T10:00:00Z"}`, false, 0, 0},
+	} {
+		var usage map[string]any
+		if err := json.Unmarshal([]byte(tc.usage), &usage); err != nil {
+			t.Fatal(err)
+		}
+		var got watcherSource
+		readUnmonitored(&got, usage)
+		if got.hasUnmonitored != tc.ok || (tc.ok && (len(got.unmonitored) != tc.n || got.unmonitoredMore != tc.more)) {
+			t.Errorf("%s: read %+v, want ok %v, %d listed, %d more", name, got, tc.ok, tc.n, tc.more)
+		}
+	}
 	if len(paths) != 1 || paths[0] != "/apis/kubeagents.x-k8s.io/v1alpha1/namespaces/kube-agents/platformagents/platform" {
 		t.Fatalf("requests %v, want the one PlatformAgent GET", paths)
 	}
@@ -593,20 +616,22 @@ func TestTheUnmonitoredListNamesClustersOnlyWhenCurrent(t *testing.T) {
 	}
 }
 
-// The detail line names every listed cluster, one with no row included, and
-// "and N more" is the More count alone; the rows read not watched, and with a
-// whole list every other row reads watched.
+// The detail line names every listed cluster, one with no row included, after
+// the watcher's own line, and "and N more" is the More count alone; the rows
+// read not watched, and with a whole list every other row reads watched, all
+// of them when none are down.
 func TestTheUnmonitoredClustersAreNamedAndTheirRowsMarked(t *testing.T) {
 	rows := []scopeClusterRow{{Project: "proj-a1", Location: "l", Name: "c1"}, {Project: "proj-a1", Location: "l", Name: "c2"}}
+	w, _ := watcherFromSource(watcherSrc(false, map[string]any{"clustersRegistered": int64(4), "clustersMonitored": int64(2)}, ""))
 	page := func() scopeResponse {
-		out := scopeResponse{EventWatcher: scopeWatcherStatus{Detail: "Watching 2 of 4 clusters."}, Clusters: append([]scopeClusterRow(nil), rows...)}
+		out := scopeResponse{EventWatcher: w, Clusters: append([]scopeClusterRow(nil), rows...)}
 		out.Projects = []scopeProjectRow{{ID: "proj-a1", ClusterRows: append([]scopeClusterRow(nil), rows...)}}
 		return out
 	}
 	whole := page()
 	markUnmonitored(&whole, []unmonitoredCluster{{Project: "proj-a1", Location: "l", Cluster: "c1"}, {Cluster: "home"}}, 0)
-	if whole.EventWatcher.Detail != "Watching 2 of 4 clusters. Not watching: proj-a1/l/c1, home." {
-		t.Fatalf("detail %q", whole.EventWatcher.Detail)
+	if want := w.Detail + ". Not watching: proj-a1/l/c1, home."; whole.EventWatcher.Detail != want {
+		t.Fatalf("detail %q, want %q", whole.EventWatcher.Detail, want)
 	}
 	for _, r := range [][]scopeClusterRow{whole.Clusters, whole.Projects[0].ClusterRows} {
 		if r[0].Watching == nil || *r[0].Watching || r[1].Watching == nil || !*r[1].Watching {
@@ -615,16 +640,21 @@ func TestTheUnmonitoredClustersAreNamedAndTheirRowsMarked(t *testing.T) {
 	}
 	partial := page()
 	markUnmonitored(&partial, []unmonitoredCluster{{Project: "proj-a1", Location: "l", Cluster: "c1"}}, 3)
-	if partial.EventWatcher.Detail != "Watching 2 of 4 clusters. Not watching: proj-a1/l/c1 and 3 more." {
-		t.Fatalf("detail %q", partial.EventWatcher.Detail)
+	if want := w.Detail + ". Not watching: proj-a1/l/c1 and 3 more."; partial.EventWatcher.Detail != want {
+		t.Fatalf("detail %q, want %q", partial.EventWatcher.Detail, want)
 	}
 	if partial.Clusters[1].Watching != nil {
 		t.Fatalf("with More, an unlisted row reads %v, want unknown", *partial.Clusters[1].Watching)
 	}
 	onlyMore := page()
 	markUnmonitored(&onlyMore, nil, 2)
-	if onlyMore.EventWatcher.Detail != "Watching 2 of 4 clusters. Not watching 2 clusters." {
-		t.Fatalf("detail %q", onlyMore.EventWatcher.Detail)
+	if want := w.Detail + ". Not watching 2 clusters."; onlyMore.EventWatcher.Detail != want {
+		t.Fatalf("detail %q, want %q", onlyMore.EventWatcher.Detail, want)
+	}
+	none := page()
+	markUnmonitored(&none, []unmonitoredCluster{}, 0)
+	if none.EventWatcher.Detail != w.Detail || none.Clusters[0].Watching == nil || !*none.Clusters[0].Watching || !*none.Clusters[1].Watching {
+		t.Fatalf("none down: detail %q, rows %v %v; want the line unchanged and every row watched", none.EventWatcher.Detail, none.Clusters[0].Watching, none.Clusters[1].Watching)
 	}
 }
 
