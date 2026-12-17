@@ -37,6 +37,7 @@ func readPermitInstall(concurrency int, pods ...string) *testInstall {
 // pool pod, and is minted its permit there. Its lease record says it ran on a
 // Job, and the Job goes when it ends.
 func TestAPermitTaskAtTheReadTierRunsOnItsOwnJob(t *testing.T) {
+	t.Parallel()
 	for _, kind := range []string{lib.SubmitKindTop, lib.SubmitKindChild} {
 		t.Run(kind, func(t *testing.T) {
 			b := newBus(t, "tse-0", "job-task-1")
@@ -80,6 +81,7 @@ func TestAPermitTaskAtTheReadTierRunsOnItsOwnJob(t *testing.T) {
 // ends, even once the profile's templates are no longer per tier, when the
 // tier alone no longer says a Job could exist.
 func TestAReadoptedReadTierPermitTasksJobIsDeleted(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "job-task-1")
 	b.ensure("tse", 2, 0, "read")
 	w := b.worker("tse", "read", "job-task-1", answerAccept, 4*time.Second)
@@ -106,6 +108,7 @@ func TestAReadoptedReadTierPermitTasksJobIsDeleted(t *testing.T) {
 // alone (an operator from before #5646): a permit-carrying task at the read
 // tier has no Job runner, so it is refused change-needs-job, not pooled.
 func TestAPermitTaskWithAnUnattendedOnlyTemplateIsRefused(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0")
 	b.ensure("tse", 2, 0, "read")
 	w := b.worker("tse", "read", "tse-0", answerAccept, time.Second)
@@ -133,6 +136,7 @@ func TestAPermitTaskWithAnUnattendedOnlyTemplateIsRefused(t *testing.T) {
 // Job an earlier pass launched while the submission carried a permit (it is
 // replaced under the same subject) goes before the pool pod is offered it.
 func TestAReadTaskWithoutAPermitStaysOnThePool(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0")
 	b.ensure("tse", 2, 0, "read")
 	w := b.worker("tse", "read", "tse-0", answerAccept, time.Second)
@@ -164,6 +168,7 @@ func TestAReadTaskWithoutAPermitStaysOnThePool(t *testing.T) {
 // offered a second, whose credentials would bind to a pod running someone
 // else's work.
 func TestAJobPodAlreadyHeldIsNotOfferedASecondTask(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "shared")
 	b.ensure("inv", 2, 0, "unattended")
 	w := b.worker("inv", "unattended", "shared", answerAccept, 3*time.Second)
@@ -188,6 +193,7 @@ func TestAJobPodAlreadyHeldIsNotOfferedASecondTask(t *testing.T) {
 // Job: read from the tier's own param, never the profile's unattended-mode
 // one, under the read tier's ServiceAccount and labels.
 func TestTheRenderedReadTierParamBuildsAReadTierJob(t *testing.T) {
+	t.Parallel()
 	raw, err := os.ReadFile("testdata/rendered-dispatch-config-jobs.json")
 	if err != nil {
 		t.Fatal(err)
@@ -244,6 +250,7 @@ func TestTheRenderedReadTierParamBuildsAReadTierJob(t *testing.T) {
 // a Tier resource's included; any other tier's is the tier's, and under a
 // reference that isn't per tier there is only the profile's own.
 func TestEachTierReadsItsOwnParam(t *testing.T) {
+	t.Parallel()
 	perTier := &lib.DispatchProfile{Name: "tse", Tiers: []string{"read", "unattended"}, JobTemplateRef: &lib.DispatchJobTemplateRef{Hash: "h", PerTier: true}}
 	custom := &lib.DispatchProfile{Name: "tse", Tiers: []string{"read", "batch"}, UnattendedTier: "batch", JobTemplateRef: &lib.DispatchJobTemplateRef{Hash: "h", PerTier: true}}
 	legacy := &lib.DispatchProfile{Name: "tse", Tiers: []string{"read", "unattended"}, JobTemplateRef: &lib.DispatchJobTemplateRef{Hash: "h"}}
@@ -267,6 +274,7 @@ func TestEachTierReadsItsOwnParam(t *testing.T) {
 // tier's ServiceAccount, which the admission policy would admit, so the
 // dispatcher holds the template's own worker labels to the task's (#5646).
 func TestATemplateForAnotherTierBuildsNoJob(t *testing.T) {
+	t.Parallel()
 	cfg := kubeJobsConfig(t)
 	prof := &cfg.Profiles[0]
 	for name, labels := range map[string]map[string]string{
@@ -291,6 +299,7 @@ func TestATemplateForAnotherTierBuildsNoJob(t *testing.T) {
 // JSON array, so two keys whose fields would join to the same string don't
 // share one either.
 func TestAJobNameCoversTheWholeKeyUnambiguously(t *testing.T) {
+	t.Parallel()
 	if JobName("inv", "unattended", lib.SubmitKindTop, "t") == JobName("inv", "unattended", lib.SubmitKindChild, "t") {
 		t.Error("a child and a top-level task with one id share a Job name")
 	}
@@ -304,6 +313,7 @@ func TestAJobNameCoversTheWholeKeyUnambiguously(t *testing.T) {
 // submissions with already refuses such a subject (lib.Client.PublishSeq's
 // check); this holds without relying on it.
 func TestAKeyThatIsNotSubjectTokensNamesNoJob(t *testing.T) {
+	t.Parallel()
 	cfg := kubeJobsConfig(t)
 	kube := fake.NewClientset()
 	k := newKubeJobsWithParam(t, kube, &cfg)
@@ -330,6 +340,7 @@ func TestAKeyThatIsNotSubjectTokensNamesNoJob(t *testing.T) {
 // task may have run on a Job at the read tier (#5646), so cleanup no longer
 // waits for an unattended tier to try.
 func TestARefusedReadTierTasksEarlierJobIsDeleted(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0")
 	b.ensure("tse", 2, 0, "read")
 	ti := readPermitInstall(2, "tse-0")
@@ -351,6 +362,7 @@ func TestARefusedReadTierTasksEarlierJobIsDeleted(t *testing.T) {
 // task, but doesn't count on the read tier's breaker: the breaker guards the
 // warm pool there, so read tasks on the pool keep being served.
 func TestReadTierJobFailuresDontHoldBackThePool(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0")
 	b.ensure("tse", 2, 0, "read")
 	w := b.worker("tse", "read", "tse-0", answerAccept, 200*time.Millisecond)
@@ -382,6 +394,7 @@ func TestReadTierJobFailuresDontHoldBackThePool(t *testing.T) {
 // ends at admission even after the profile's template reference is gone:
 // under Job mode cleanup is attempted whatever the reference says now.
 func TestAnUnstartedReadTierJobIsDeletedAfterItsReferenceIsLost(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0")
 	b.ensure("tse", 2, 0, "read")
 	ti := oneProfile("tse", 2, "tse-0")
@@ -406,6 +419,7 @@ func TestAnUnstartedReadTierJobIsDeletedAfterItsReferenceIsLost(t *testing.T) {
 // and a Job swapped in after Launch, or its pod, is refused at Pod, so no
 // permit is minted for a pod the dispatcher didn't shape.
 func TestAJobFoundByNameMustBeTheTasksOwn(t *testing.T) {
+	t.Parallel()
 	cfg := kubeJobsConfig(t)
 	ctx := context.Background()
 	own := func(t *testing.T) *batchv1.Job {
@@ -514,6 +528,7 @@ func readBreaker(d *Dispatcher) (br breaker, ok bool) {
 // and that task's finish doesn't close the pool's breaker: a pool task still
 // waits.
 func TestAPermitJobRunsPastAnOpenPoolBreakerAndLeavesItOpen(t *testing.T) {
+	t.Parallel()
 	b, d, pool := permitBreakerBus(t, "task-1", time.Second, false)
 	d.breakers.expired(d.src.Config(), "tse", "read", time.Now())
 	if got := d.Health().OpenBreakers; len(got) != 1 {
@@ -536,6 +551,7 @@ func TestAPermitJobRunsPastAnOpenPoolBreakerAndLeavesItOpen(t *testing.T) {
 // A permit-carrying task's own Job is never the pool's half-open probe: its
 // finish leaves the half-open breaker for a pool task to close.
 func TestAPermitJobIsNotTheHalfOpenPoolBreakersProbe(t *testing.T) {
+	t.Parallel()
 	b, d, _ := permitBreakerBus(t, "task-1", time.Second, false)
 	d.breakers.expired(d.src.Config(), "tse", "read", time.Now())
 	d.breakers.mu.Lock()
@@ -553,6 +569,7 @@ func TestAPermitJobIsNotTheHalfOpenPoolBreakersProbe(t *testing.T) {
 // A permit-carrying task's Job whose worker stops renewing fails the task
 // lease-expired, but isn't counted on the pool's breaker.
 func TestAPermitJobsLostWorkerDoesNotOpenThePoolBreaker(t *testing.T) {
+	t.Parallel()
 	b, d, _ := permitBreakerBus(t, "task-1", time.Hour, true)
 	b.submitChange("tse", "read", lib.SubmitKindTop, "task-1", clusterParams)
 	if ts := b.waitTerminal("task-1", 20*time.Second); !hasReason(ts, ReasonLeaseExpired) {
@@ -567,6 +584,7 @@ func TestAPermitJobsLostWorkerDoesNotOpenThePoolBreaker(t *testing.T) {
 // of the pool's breaker: its lost worker fails it lease-expired without
 // opening the read tier's breaker.
 func TestAReadoptedPermitJobsLostWorkerDoesNotOpenThePoolBreaker(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "job-task-1")
 	b.ensure("tse", 2, 0, "read")
 	w := b.worker("tse", "read", "job-task-1", answerAccept, time.Hour)

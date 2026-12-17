@@ -166,6 +166,7 @@ HARNESS_WRITTEN_ENTRIES = frozenset(
         stop_hook.CARDS_STOPPED_ENTRY,
         stop_hook.CANCEL_REPORTED_ENTRY,
         pushed_report.PLANT_ENTRY,
+        pushed_report.CONFIRM_ENTRY,
         idle_reply.WAIT_ENTRY,
         idle_reply.HOP_ENTRY,
         templated_reply.ENTRY,

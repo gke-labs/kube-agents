@@ -344,13 +344,15 @@ in the bridge's log still means what it says.
 
 **Static is the answer here, not a residue.** `bridge` replaced the shared `worker` user
 rather than inheriting it, and it stays a password principal on purpose. The auth
-callout keys its map on the username TokenReview returns, which names a ServiceAccount;
-a sidecar shares its pod's ServiceAccount, so a projected token would resolve the bridge
-to the same map entry as the `agent` principal in the container beside it and hand each
-of them the union of the two grant sets — which is the `worker` user rebuilt under a new
-name. The callout cannot see which container opened a connection, and `Narrowing` is
-pod-scoped, so no map shape available today separates them. The bridge gets a token when
-it stops sharing a pod with the agent, which is the same event that retires it.
+callout resolves the username TokenReview returns, which names a ServiceAccount; a
+sidecar shares its pod's ServiceAccount, so a token for the `a2a-bus` audience would
+resolve the bridge to the same map entry as the `agent` principal in the container beside
+it and hand each of them the union of the two grant sets — which is the `worker` user
+rebuilt under a new name. The callout cannot see which container opened a connection, and
+`Narrowing` is pod-scoped. The one map shape that does separate two containers is an
+extra token audience projected into one of them alone, since the map is keyed on
+(ServiceAccount, audience); nothing renders one for the bridge, which retires when it
+stops sharing a pod with the agent.
 
 What the split bought, measured from this side: the bridge holds no grant on
 `TOPICS-STATE` or `TOPICS-JOURNAL` at all — not the reads and not the writes. The
@@ -377,8 +379,8 @@ migrated, and a reader checking whether an install has taken the split should re
 
 Both edits are in `env`, and that is the supported route on purpose. A `sidecarVolumes`
 entry that mounts `<agent>-a2a-nats-creds` — or the `<agent>-a2a-nats-config` or
-`<agent>-a2a-callout-keys` Secret, or a projection of the `a2a-bus` audience under any
-name — is refused at admission, and stripped from the render on an install running the
+`<agent>-a2a-callout-keys` Secret, or a projection of the `a2a-bus` or
+`a2a-bus-agent-api-auth` audience under any name — is refused at admission, and stripped from the render on an install running the
 A2A surface, because a volume hands a second container far more than the `bridge`
 principal's one password. `<agent>-a2a-nats-creds` and the `nats.conf` in
 `<agent>-a2a-nats-config` both carry `sys-password`, which is the `$SYS` account, and
@@ -716,7 +718,9 @@ container for an endpoint, and the two can be a release apart:
   moves on, or a CR-declared bridge bumped alone. The first poll gets a 404, the bridge logs
   that the agent container is older than it, and the turn ends with its own text without
   waiting on its cards: the outcome an unreadable board has always had, without the thirty
-  failed polls. Nothing fails or restarts. Chat turns never wait on cards and are unaffected.
+  failed polls. Nothing fails or restarts. A delegated child, on any chat route, is one of the
+  waiting turns above and ends the same way. Every other chat turn ends at its
+  acknowledgement, never waits on cards, and is unaffected.
 - **Old bridge, new agent container.** The old bridge still reads `kanban.db` itself and never
   calls the endpoint. Nothing changes.
 
@@ -922,7 +926,11 @@ a status message is the bridge's own text. There are two passes:
      Secret cut there is not read. YAML cut before a scope's kind line is not read either. The
      connection settings `username`, `user`, `host`, `port` and `database` are skipped, and so
      is a service account token Secret's `namespace`, or the `namespace` of any Secret cut before
-     its `type` was read.
+     its `type` was read. JSON and YAML Secrets alike are read from the first 8 MiB of each of a
+     result's strings (`ToolResultParseCap`). Only a YAML list item whose own kind is Secret is
+     read for its lines, and each line is read for at most two items (the Secret it falls in and,
+     inside that Secret's data, the innermost Secret manifest embedded there), so the reads stay
+     linear however the items nest, and every Secret item is read.
    - **Shape-caught values.** A value a shape rule catches in a result's text, but only where the
      key, flag or prose noun in front of it names a credential outright (password, passwd,
      passphrase, token, api key, secret as a key's last component, with a digit or a value
@@ -930,7 +938,9 @@ a status message is the bridge's own text. There are two passes:
      password, a password flag, an `Authorization` header pair). JSON text is read both as a
      structure and as text, so a pair that spans fields or list items (an env entry's name and
      value, a flag and its value in `args`, a header list) is caught from `-o json` as from
-     `-o yaml`. In that text each string holding an escaped line break inside it is emptied (it is read as text of its own), so one line's value never runs into the next; a string whose escaped breaks only trail it is kept, so its value is still paired. A string under a JSON key that names a credential outright counts too, as
+     `-o yaml`. The shape rules read up to 1 MiB of a result's text, and the values read out of
+     its strings (JSON on a line of its own after other output) get a second 1 MiB of their own,
+     so a large value found in one string doesn't leave a later string's own text unread. In that text each string holding an escaped line break inside it is emptied (it is read as text of its own), so one line's value never runs into the next; a string whose escaped breaks only trail it is kept, so its value is still paired. A string under a JSON key that names a credential outright counts too, as
      decoded, and also with its quotes and trailing punctuation taken off when that changes it,
      unless the whole string is a state word (`disabled`, `required`) or an upper-case environment
      variable reference (`${DB_PASSWORD}`). The bare word secret, a plural (`Mountable secrets`)
@@ -1225,7 +1235,7 @@ The turn's steps go on a `steps` artifact as `kube-agents.step/v1` records
   same id its activity entry carries, so a renderer places each entry under its step.
   Consecutive calls of one tool within one model request share a step; a call of another tool, the
   next model request, or the task's finalize closes it and publishes it. `post_api_request` marks where one request ends and the next begins and emits the `synthesis` step (`Writing the answer`) when a request stops after work.
-- **Under `api`:** `post_api_request` (`activity_thinking.go`) builds descriptive `plan` steps from the planned tool calls (`expandPlannedToolCall` / `describePlannedTool`, grouping batch `kanban_create` calls into `Dispatching N specialist tasks on the Kanban board.`), reads the model's reasoning only for the step boundary it marks (a request that reasoned without planning a call or stopping is a `plan` step titled `Reasoning about the next step.`; none of the reasoning's text is published, on a step's `thought` or anywhere else), and emits a `synthesis` step (`Synthesizing findings into final response.` when planned titles or reasoning were seen, else `Writing the answer`) when the model stops after prior work. A `subtask` record names the card (its id, title, status and verdict) and carries none of its report, which the card's worker wrote and could repeat a value it read; the bridge's synthesis reads the report from `kanban.db`. A findings preview returns with a live channel that persists nothing (#4975). On console, MCP and A2A door origins only (`waitsForCardsInTurn`; a chat turn, whether or not its route was recorded, and the eval inject lane end at the acknowledgement, #5170, #5180), a turn that files Kanban cards holds the task open after the coordinator turn (`waitForKanbanCards`) and polls the agent container's session-kv server (`POST /v1/kanban/session-cards`; `readSessionKanbanCards`, `kanban.go`, and the query in `agents/platform/scripts/kanban_session_cards.py`) for the cards the task filed or tracks; an older card left unsettled on the same session is not waited on. As cards run and settle, it maps worker sessions (`SyncKanbanCard`, `/kanban/workspaces/<cardId>`) so worker tool call activity entries carry `worker` `card:<id> (<title>)` (or `card:<id>`), publishes `subtask` steps (`stepmsg.KindSubtask`, titled `Specialist check <end>: <shortTitle>.`, the end being `completed`, `blocked`, `failed` or `canceled`) and `progress` updates (`N/M settled`), and when multiple cards settle runs a synthesis turn (`Idempotency-Key: <taskId>/synth-<turn>`, step `Synthesizing findings across N specialist card(s).`, published only when that turn runs) to fold the card reports into the final `result` artifact. With one card, or when the synthesis turn fails, the card stands in the answer as itself: a completed card's report, a blocked card's question, and for any other end a line naming the card and its status (its error text only with `BRIDGE_DEBUG_ERROR_TEXT` on, its first line scrubbed and capped as on an activity entry). The turn's answer stays held while its cards run: if the task's deadline or a bridge shutdown ends the wait (the synthesis turn included, which ends on a shutdown and falls back to the cards' joined reports), the task completes with that answer rather than failing. A cancel while the turn's cards run stops the Hermes turn and asks session-kv to archive the session's open cards (`finalizeWaitCanceled`), whether or not the gateway's card-stop control (`A2A_CARD_STOP`) is on. The canceled terminal waits for that answer (bounded by `CardStopTimeout`, and ended at once on shutdown) and carries it: `canceled; stopped N cards…` and the `cardStop` part, or why there is no answer. The bridge also logs the answer (the cards stopped, plus any it could not stop, any still archiving at the deadline, or any stopped mid-claim that a worker may still start for). A failed read of `kanban.db` that persists for 30 polls ends the wait the same way. A card that settles after its turn has ended is not published to `TASKS` as a task of its own. Its report reaches the conversation as the agent's own `chat.notify` post. If it settles while a later turn on the same session is waiting on its own cards, that turn also folds it into its answer, so the report can arrive twice: a known limit, tracked under #4975.
+- **Under `api`:** `post_api_request` (`activity_thinking.go`) builds descriptive `plan` steps from the planned tool calls (`expandPlannedToolCall` / `describePlannedTool`, grouping batch `kanban_create` calls into `Dispatching N specialist tasks on the Kanban board.`), reads the model's reasoning only for the step boundary it marks (a request that reasoned without planning a call or stopping is a `plan` step titled `Reasoning about the next step.`; none of the reasoning's text is published, on a step's `thought` or anywhere else), and emits a `synthesis` step (`Synthesizing findings into final response.` when planned titles or reasoning were seen, else `Writing the answer`) when the model stops after prior work. A `subtask` record names the card (its id, title, status and verdict) and carries none of its report, which the card's worker wrote and could repeat a value it read; the bridge's synthesis reads the report from `kanban.db`. A findings preview returns with a live channel that persists nothing (#4975). On console, MCP and A2A door origins, and on a session's single delegated child whatever its conversation (`waitsForCardsInTurn`; `via.waitCards`, #8909, #9064), and nowhere else (any other chat turn, whether or not its route was recorded, and the eval inject lane end at the acknowledgement, #5170, #5180), a turn that files Kanban cards holds the task open after the coordinator turn (`waitForKanbanCards`) and polls the agent container's session-kv server (`POST /v1/kanban/session-cards`; `readSessionKanbanCards`, `kanban.go`, and the query in `agents/platform/scripts/kanban_session_cards.py`) for the cards the task filed or tracks; an older card left unsettled on the same session is not waited on. As cards run and settle, it maps worker sessions (`SyncKanbanCard`, `/kanban/workspaces/<cardId>`) so worker tool call activity entries carry `worker` `card:<id> (<title>)` (or `card:<id>`), publishes `subtask` steps (`stepmsg.KindSubtask`, titled `Specialist check <end>: <shortTitle>.`, the end being `completed`, `blocked`, `failed` or `canceled`) and `progress` updates (`N/M settled`), and when multiple cards settle runs a synthesis turn (`Idempotency-Key: <taskId>/synth-<turn>`, step `Synthesizing findings across N specialist card(s).`, published only when that turn runs) to fold the card reports into the final `result` artifact. With one card, or when the synthesis turn fails, the card stands in the answer as itself: a completed card's report, a blocked card's question, and for any other end a line naming the card and its status (its error text only with `BRIDGE_DEBUG_ERROR_TEXT` on, its first line scrubbed and capped as on an activity entry). The turn's answer stays held while its cards run: if the task's deadline or a bridge shutdown ends the wait (the synthesis turn included, which ends on a shutdown and falls back to the cards' joined reports), the task completes with that answer rather than failing. A cancel while the turn's cards run stops the Hermes turn and asks session-kv to archive the session's open cards (`finalizeWaitCanceled`), whether or not the gateway's card-stop control (`A2A_CARD_STOP`) is on. The canceled terminal waits for that answer (bounded by `CardStopTimeout`, and ended at once on shutdown) and carries it: `canceled; stopped N cards…` and the `cardStop` part, or why there is no answer. The bridge also logs the answer (the cards stopped, plus any it could not stop, any still archiving at the deadline, or any stopped mid-claim that a worker may still start for). A failed read of `kanban.db` that persists for 30 polls ends the wait the same way. A card that settles after its turn has ended is not published to `TASKS` as a task of its own. Its report reaches the conversation as the agent's own `chat.notify` post. If it settles while a later turn on the same session is waiting on its own cards, that turn also folds it into its answer, so the report can arrive twice: a known limit, tracked under #4975.
 
 A step the record refuses to encode is skipped, with one log line per task. One task publishes at most
 256 steps, counted against the trace's share as well, and past either they are dropped uncounted
@@ -1236,11 +1246,15 @@ Each of these also carries a `kube-agents.chat/v1` chat message where the payloa
 answer laid out (its first sentence as the headline, the rest as the detail), and is
 published without it if the bus refuses the chunk as too large; every heartbeat holds the
 prompt's kind of ask as `mark.ask`; and the terminal of a completed task that filed a kanban
-card (a `kanban_create` call that did not fail) from a Slack conversation, with
+card (a `kanban_create` call that did not fail), or still has one running that an earlier turn
+filed (#9132), from a Slack conversation, with
 `KAGE_SLACK_UX` on in the agent environment the bridge inherits and the route recorded (so on
 the `api` executor only), holds that `mark.ask` alone,
 so the ask stays marked until the cards' posts settle it. Anywhere else no card post settles
-it, so the terminal carries no mark and the ask comes off.
+it, so the terminal carries no mark and the ask comes off. A session's delegated child waits on
+its cards in the turn, so it reaches its terminal with a card still running only when that
+wait gave up on the board: a wait that settled the cards clears both what the turn filed and
+what it carried, and that terminal carries no mark either.
 
 The heartbeat is a `progress` text part, with the ask's mark beside it, every `BRIDGE_PROGRESS_INTERVAL_SECONDS` (default
 60; 0 turns it off, and a count a duration cannot hold is refused with a log line and the
