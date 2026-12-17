@@ -906,7 +906,7 @@ The two labels are the two people:
   `bench/tasks/` fall through to the root approvers (#1546). What the fleet reconcile's requirements backfill grants every pool project
   is fenced the same way, to `eval-crew` alone with `no_parent_owners`: the requirement lists in `scripts/pool_requirements.py`
   ([`scripts/OWNERS`](../scripts/OWNERS)) and `hack/fleet_reconcile.py`, which applies them (`hack/OWNERS`;
-  [`ci-pool-projects.md`](ci-pool-projects.md) section 6.2). By the same file, a change to `scripts/release/openvex_statements.json`, the source of the OpenVEX statements a release signs, needs an approver from the
+  [`ci-pool-projects.md`](ci-pool-projects.md) section 6.2). So is what the pool install reconcile applies there (section 6.4): `scripts/pool_install_inputs.py` (`scripts/OWNERS`), `hack/pool_install_reconcile.py` (`hack/OWNERS`), and `pool-reconcile-targets.json` and `pool-reconcile-allow.json` under `terraform/examples/full-install/` ([its `OWNERS`](../terraform/examples/full-install/OWNERS)). By the same file, a change to `scripts/release/openvex_statements.json`, the source of the OpenVEX statements a release signs, needs an approver from the
   `security-approvers` alias; the rule and the alias themselves change with a root approver's approval, as the `eval-crew` ones do. The rest of `scripts/`, the pool verifier and the rest of `scripts/release/` included, falls through to the root approvers. An approver's
   "Approve" review sets both labels at once, which is why most pull requests here need exactly one
   review from one person (#1070). An approver's own pull request counts as self-approved, so a
