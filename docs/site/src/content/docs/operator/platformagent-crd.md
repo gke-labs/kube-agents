@@ -816,6 +816,11 @@ A tick admits one new worker per 512 MiB of headroom under the budget: from an i
 the larger. To admit more, raise the request, not the limit: under node pressure the kubelet evicts
 the pod once its working set passes the request ([`admission`](#specharnesstuning)).
 
+After a tick that admits fewer workers, the dispatcher admits more only when the headroom clears
+the threshold by 256 MiB. At the default budget it stops admitting below 512 MiB of headroom and
+admits again from 768 MiB, so a reading near a threshold does not admit and refuse on alternate
+ticks. The `kanban admission:` log line of a held tick names the band.
+
 [`docs/designs/safe-throttling.md`](https://github.com/gke-labs/kube-agents/blob/main/docs/designs/safe-throttling.md)
 is the design for admission by memory beside this count: a pressure guard on the container's own
 memory counters, a resident cap per worker, and a `capacity` refusal that names the alternatives.
