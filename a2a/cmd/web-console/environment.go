@@ -211,7 +211,11 @@ type environmentResponse struct {
 	// Always a JSON array (empty when none exist or when the read fails);
 	// feedbackContextMarkdown() omits it from feedback reports.
 	AgentProfiles []environmentAgentProfile `json:"agent_profiles"`
-	ReadAt        string                    `json:"read_at"`
+	// eventWatcherOff is spec.harness.eventWatcher.enabled set false (absent
+	// is on). Not served: the scope page's watcher block reads it on the A2A
+	// gateway (#10224).
+	eventWatcherOff bool
+	ReadAt          string `json:"read_at"`
 }
 
 // installManagedBy reads who owns the install off the PlatformAgent's
@@ -530,6 +534,11 @@ func (s *server) readEnvironment(ctx context.Context) environmentResponse {
 			Deployment struct {
 				Tag string `json:"tag"`
 			} `json:"deployment"`
+			Harness struct {
+				EventWatcher struct {
+					Enabled *bool `json:"enabled"`
+				} `json:"eventWatcher"`
+			} `json:"harness"`
 		} `json:"spec"`
 		Status struct {
 			Phase             string         `json:"phase"`
@@ -544,6 +553,7 @@ func (s *server) readEnvironment(ctx context.Context) environmentResponse {
 		if out.Usage = newUsageStatus(pa.Status.Usage); out.Usage == nil {
 			out.Unavailable["usage"] = usageAbsentReason
 		}
+		out.eventWatcherOff = pa.Spec.Harness.EventWatcher.Enabled != nil && !*pa.Spec.Harness.EventWatcher.Enabled
 		out.Install.InstalledAt = pa.Metadata.CreationTimestamp
 		out.Install.Generation = pa.Metadata.Generation
 		out.Install.Phase = pa.Status.Phase

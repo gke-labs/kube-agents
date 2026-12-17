@@ -324,3 +324,62 @@ func TestTheScopeOnTheGatewaySaysWhatIsMissing(t *testing.T) {
 		t.Fatalf("no scope: notice %q, watcher %+v", got.Notice, got.EventWatcher)
 	}
 }
+
+func watcherEnv(off bool, fields map[string]any, unavailable string) environmentResponse {
+	env := environmentResponse{eventWatcherOff: off, Unavailable: map[string]string{}}
+	if fields != nil {
+		env.Usage = &usageStatus{Fields: fields}
+	}
+	if unavailable != "" {
+		env.Unavailable[unavailableUsageKey] = unavailable
+	}
+	return env
+}
+
+// The watcher block on the gateway, from the PlatformAgent (#10224): the
+// spec's switch, then the operator's two gauges, absent with no reading.
+func TestTheWatcherOnTheGatewayComesFromThePlatformAgent(t *testing.T) {
+	for name, tc := range map[string]struct {
+		env     environmentResponse
+		ok      bool
+		status  string
+		healthy bool
+		detail  string
+	}{
+		"disabled by spec":     {watcherEnv(true, map[string]any{"clustersRegistered": int64(3), "clustersMonitored": int64(3)}, ""), true, watcherStatusDisabled, false, watcherSpecDisabledDetail},
+		"all watched":          {watcherEnv(false, map[string]any{"clustersRegistered": int64(3), "clustersMonitored": int64(3)}, ""), true, watcherStatusWatching, true, "Watching 3 of 3 clusters for Kubernetes Warning events" + watcherAsOfSuffix},
+		"some watched":         {watcherEnv(false, map[string]any{"clustersRegistered": int64(3), "clustersMonitored": int64(1)}, ""), true, watcherStatusWatching, true, "Watching 1 of 3 clusters for Kubernetes Warning events" + watcherAsOfSuffix},
+		"none watched":         {watcherEnv(false, map[string]any{"clustersRegistered": int64(2), "clustersMonitored": int64(0)}, ""), true, watcherStatusDegraded, false, "Watching 0 of 2 clusters for Kubernetes Warning events" + watcherAsOfSuffix},
+		"no clusters yet":      {watcherEnv(false, map[string]any{"clustersRegistered": int64(0), "clustersMonitored": int64(0)}, ""), true, watcherStatusWatching, true, watcherActiveNoClustersDetail + watcherAsOfSuffix},
+		"no current reading":   {watcherEnv(false, map[string]any{"sessionsTotal": int64(4)}, ""), true, watcherStatusUnknown, false, watcherNoReadingDetail},
+		"no usage block yet":   {watcherEnv(false, nil, usageAbsentReason), true, watcherStatusUnknown, false, watcherNoReadingDetail},
+		"PlatformAgent unread": {watcherEnv(false, nil, noServiceAccountReason), false, "", false, ""},
+	} {
+		got, ok := watcherFromEnvironment(tc.env)
+		if ok != tc.ok {
+			t.Fatalf("%s: ok %v, want %v", name, ok, tc.ok)
+		}
+		if ok && (got.Status != tc.status || got.Healthy != tc.healthy || got.Detail != tc.detail) {
+			t.Fatalf("%s: %+v, want status %q healthy %v detail %q", name, got, tc.status, tc.healthy, tc.detail)
+		}
+	}
+}
+
+// Through /api/scope: the PlatformAgent's reading replaces the fallback, with
+// or without a login (it's the same reading the environment card shows), and
+// a console that can't read the PlatformAgent keeps the fallback.
+func TestTheScopeOnTheGatewayShowsThePlatformAgentsWatcherReading(t *testing.T) {
+	srv := gatewayServer(t, func(string, lib.ConsoleReadAsk) lib.ConsoleReadAnswer { return lib.ConsoleReadAnswer{} })
+	env := watcherEnv(false, map[string]any{"clustersRegistered": int64(4), "clustersMonitored": int64(3)}, "")
+	srv.environment.value, srv.environment.readAt = &env, time.Now()
+	got := getJSON[scopeResponse](t, srv, "/api/scope", "")
+	if got.EventWatcher.Status != watcherStatusWatching || got.EventWatcher.ClustersUp != 3 || got.EventWatcher.ClustersTotal != 4 {
+		t.Fatalf("watcher %+v, want watching 3 of 4", got.EventWatcher)
+	}
+	unread := watcherEnv(false, nil, noServiceAccountReason)
+	srv.environment.value, srv.environment.readAt = &unread, time.Now()
+	got = getJSON[scopeResponse](t, srv, "/api/scope", "")
+	if got.EventWatcher.Status != watcherStatusUnknown || got.EventWatcher.Detail != watcherNotReportedDetail {
+		t.Fatalf("PlatformAgent unread: watcher %+v, want the fallback", got.EventWatcher)
+	}
+}

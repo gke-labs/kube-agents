@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"time"
 
@@ -24,16 +25,22 @@ const (
 	// than this console) rather than as the request's own deadline.
 	consoleScopeReadTimeout = scopeTimeout - time.Second
 
-	gatewayHealthyDetail     = "the A2A gateway answered"
-	gatewayBusDownDetail     = "the web console is not connected to the A2A bus"
-	gatewayRefusedPingPrefix = "the A2A gateway refused the ping: "
-	gatewayUnaskablePrefix   = "the A2A gateway could not be asked: "
-	scopeNeedsLoginNotice    = "Sign in through the install's login to see its scope."
-	scopeRefusedNoticePrefix = "The A2A gateway did not answer the scope: "
-	scopeMissingNotice       = "The A2A gateway answered without a scope."
-	scopeTruncatedNotice     = "The scope is too large to show whole; some projects or clusters are left out."
-	watcherStatusUnknown     = "unknown"
-	watcherNotReportedDetail = "The event watcher's status isn't reported through the A2A gateway yet."
+	gatewayHealthyDetail      = "the A2A gateway answered"
+	gatewayBusDownDetail      = "the web console is not connected to the A2A bus"
+	gatewayRefusedPingPrefix  = "the A2A gateway refused the ping: "
+	gatewayUnaskablePrefix    = "the A2A gateway could not be asked: "
+	scopeNeedsLoginNotice     = "Sign in through the install's login to see its scope."
+	scopeRefusedNoticePrefix  = "The A2A gateway did not answer the scope: "
+	scopeMissingNotice        = "The A2A gateway answered without a scope."
+	scopeTruncatedNotice      = "The scope is too large to show whole; some projects or clusters are left out."
+	watcherStatusUnknown      = "unknown"
+	watcherNoReadingDetail    = "No current reading from the event watcher (it may be starting, or not reachable); the PlatformAgent's events say which."
+	watcherSpecDisabledDetail = "k8s-event-watcher is disabled in the PlatformAgent (spec.harness.eventWatcher.enabled: false)."
+	// watcherAsOfSuffix says how old the reading may be: the operator polls
+	// every five minutes and drops a reading after two failed polls, and the
+	// console caches the PlatformAgent for environmentCacheTTL.
+	watcherAsOfSuffix        = " (as of the operator's reading, up to about 11 minutes old)"
+	watcherNotReportedDetail = "The console can't read the PlatformAgent, where the operator keeps the event watcher's status."
 )
 
 // gatewayHealth is the status chip on the gateway: healthy when the bus is
@@ -67,6 +74,24 @@ func gatewayHealthDetail(err error) string {
 // had no snapshot. A refused token gets the same with the gateway's word for
 // why. A gateway that doesn't answer reads as unreachable.
 func (s *server) readGatewayScope(ctx context.Context, token string, now time.Time) scopeResponse {
+	// The event watcher block comes from the PlatformAgent the environment
+	// card already reads (#10224), read alongside the gateway's answer so a
+	// cold read doesn't hold the scope.
+	envc := make(chan environmentResponse, 1)
+	go func() { envc <- s.currentEnvironment(ctx) }()
+	out := s.readGatewayScopeAnswer(ctx, token, now)
+	select {
+	case env := <-envc:
+		if w, ok := watcherFromEnvironment(env); ok {
+			out.EventWatcher = w
+		}
+	case <-ctx.Done():
+	}
+	return out
+}
+
+// readGatewayScopeAnswer is the page from the gateway's scope answer alone.
+func (s *server) readGatewayScopeAnswer(ctx context.Context, token string, now time.Time) scopeResponse {
 	if token == "" {
 		h := s.gatewayHealth(ctx)
 		out := gatewayScopeResponse(s.cfg, nil, h.Healthy, h.Detail, now)
@@ -179,10 +204,10 @@ func gatewayScopeResponse(cfg config, sc *lib.ConsoleScope, healthy bool, detail
 	return out
 }
 
-// gatewayWatcherStatus is the event watcher block on the gateway, which
-// doesn't report the watcher yet (#10224): "unknown", never "watching", so
-// the page doesn't claim a watcher it can't see. An unreachable gateway still
-// reads as unreachable.
+// gatewayWatcherStatus is the event watcher block on the gateway when the
+// console can't read the PlatformAgent (watcherFromEnvironment says false):
+// "unknown", never "watching", so the page doesn't claim a watcher it can't
+// see. An unreachable gateway still reads as unreachable.
 func gatewayWatcherStatus(healthy bool, detail string) scopeWatcherStatus {
 	if !healthy {
 		return scopeWatcherStatus{Enabled: true, Status: watcherStatusUnreachable, Detail: detail}
@@ -195,4 +220,39 @@ func (s *server) handleGatewayScope(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), scopeTimeout)
 	defer cancel()
 	writeJSON(w, http.StatusOK, s.readGatewayScope(ctx, s.loginToken(r), time.Now().UTC()))
+}
+
+// watcherFromEnvironment is the event watcher block from the PlatformAgent
+// (#10224): the spec's switch, and the two gauges the operator writes to
+// status.usage from the watcher's metrics (clustersRegistered, clustersMonitored),
+// absent while it has no current reading. False when the console couldn't
+// read the PlatformAgent at all; the caller keeps its fallback then.
+func watcherFromEnvironment(env environmentResponse) (scopeWatcherStatus, bool) {
+	if why, ok := env.Unavailable[unavailableUsageKey]; ok && why != usageAbsentReason {
+		return scopeWatcherStatus{}, false
+	}
+	if env.eventWatcherOff {
+		return scopeWatcherStatus{Enabled: false, Status: watcherStatusDisabled, Detail: watcherSpecDisabledDetail}, true
+	}
+	var fields map[string]any
+	if env.Usage != nil {
+		fields = env.Usage.Fields
+	}
+	registered, okR := fields["clustersRegistered"].(int64)
+	monitored, okM := fields["clustersMonitored"].(int64)
+	if !okR || !okM {
+		return scopeWatcherStatus{Enabled: true, Status: watcherStatusUnknown, Detail: watcherNoReadingDetail}, true
+	}
+	out := scopeWatcherStatus{Enabled: true, WatchSetReady: true, ClustersUp: int(monitored), ClustersTotal: int(registered)}
+	switch {
+	case registered == 0:
+		out.Healthy, out.Status, out.Detail = true, watcherStatusWatching, watcherActiveNoClustersDetail+watcherAsOfSuffix
+	case monitored > 0:
+		out.Healthy, out.Status = true, watcherStatusWatching
+		out.Detail = fmt.Sprintf(watcherWatchingFmt, monitored, registered, pluralWord(int(registered), wordCluster, wordClusters)) + watcherAsOfSuffix
+	default:
+		out.Status = watcherStatusDegraded
+		out.Detail = fmt.Sprintf(watcherWatchingFmt, monitored, registered, pluralWord(int(registered), wordCluster, wordClusters)) + watcherAsOfSuffix
+	}
+	return out, true
 }
