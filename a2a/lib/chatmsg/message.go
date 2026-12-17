@@ -151,9 +151,10 @@ type Choice struct {
 	// report posted as the card's message is the newest report of its
 	// thread: the card of an alert run. The mark rides in the button, so a
 	// click brings it back and the gateway reads no store to learn which
-	// kind of card was clicked. A click with the mark on an older card, or
-	// on a card the gateway can tie to no report, starts no turn (the
-	// gateway's routeTurn). Like Gateway, anyone can forge the mark and it
+	// kind of card was clicked. A click with the mark whose reply is a fixed
+	// option reply (chattext.IsOptionReply), on an older card or on a card
+	// the gateway can tie to no report, starts no turn (the gateway's
+	// routeTurn); a marked click with another reply is not held. Like Gateway, anyone can forge the mark and it
 	// is never authority: it only holds a click to a stricter rule. Set by
 	// the gateway alone (Validate refuses it on a carried message). A
 	// renderer draws it on Slack and on Google Chat; a gateway-owned

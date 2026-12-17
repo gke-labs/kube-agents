@@ -385,7 +385,7 @@ func gchatChatButtons(choices []chatmsg.Choice, links []chatmsg.Link) []map[stri
 			params = append(params, map[string]any{"key": gchatChatParamGateway, "value": gchatChatParamGatewayValue})
 		}
 		if c.NewestOnly {
-			params = append(params, map[string]any{"key": gchatChatParamNewestOnly, "value": gchatChatParamNewestOnlyValue})
+			params = append(params, map[string]any{gchatParamKey: gchatChatParamNewestOnly, gchatParamValue: gchatChatParamNewestOnlyValue})
 		}
 		b["onClick"] = map[string]any{"action": map[string]any{
 			"function":   gchatChatFunction,

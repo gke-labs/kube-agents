@@ -806,7 +806,7 @@ A fixed option reply is exactly `apply` or `apply Option <letter>`, with one cap
 
 A choice may also carry `next: true`, which marks a finished answer's optional next step: a click arrives as the `choices` rule says, but nothing waits on it, so a renderer never reads a typed reply as its answer. A choice's `gateway` mark, which hands its press to the gateway unclaimed (#8959), is set by the gateway alone: a message that carries it is refused. A choice whose `text` or `reply` reads as a gateway confirm card's answer (`confirm proposal` or `cancel proposal`, case aside, alone or followed by more) is refused too: only the gateway's own card offers one ([scheduling section 6](scheduling-on-profiles.md#6-user-created-schedules)).
 
-A choice's `newestOnly` mark, which holds a click on it to the newest report of its thread ([spec-chatops-gateway.md](spec-chatops-gateway.md), "Proactive posts"), is set by the gateway alone as well: a message that carries it is refused.
+A choice's `newestOnly` mark, which holds a click on it whose reply is a fixed option reply to the newest report of its thread ([spec-chatops-gateway.md](spec-chatops-gateway.md), "Proactive posts"), is set by the gateway alone as well: a message that carries it is refused.
 
 Block order is fixed so every renderer agrees: headline and note, detail, rows, after, fold,
 then the buttons, choices before links. In `progress` the `plan` follows the headline and
@@ -1195,10 +1195,12 @@ bucket outlives a gateway restart
 (`taskId` absent; `spec-chatops-gateway.md`, "Proactive posts"). A click on a choice button that
 opens a turn in a chat thread carries the report kept as the message the click was made on, or no
 part, whatever the thread's newest is, on either route; the gateway reads its memory alone for
-such a click, since a stored report names no message. A click through the inject door names a
+the report of such a click. A stored report names the message of its post, and the gateway reads
+that name only for the check of a click with the `newestOnly` mark (`spec-chatops-gateway.md`,
+"Proactive posts"). A click through the inject door names a
 root (`replyTo`, which the door sets from the clicked planted report) and carries the report
 kept on that root. With no report kept as that message, a click whose
-text is a fixed option reply opens a turn on the platform route alone: the turn carries no part, and
+text is a fixed option reply opens a turn, after that check, on the platform route alone: the turn carries no part, and
 the bridge looks the report up; with none stored for the thread the turn carries the fixed option
 reply alone. On the session route the gateway opens no turn for that click and says so in the thread
 (`spec-chatops-gateway.md`, "Proactive posts"): it opens the turn of an option click there only

@@ -311,9 +311,10 @@ type MarkObserver interface {
 // who answered, or titling the thread -- must not act for a sender the
 // gateway drops, and only the gateway holds the principal map. A verified
 // click on an incident option that the gateway refuses (a task is running,
-// a turn waits at the session cap, the cap refuses the click's own turn, or
+// a turn waits at the session cap, the cap refuses the click's own turn,
 // its turn would run on a session pod with no report kept for the clicked
-// message)
+// message, or the click carries the mark of a card held to its thread's
+// newest report and the clicked message is not the post of that report)
 // is reported as dropped too: no turn
 // runs, so the clicked message must keep its buttons. Called once per
 // message, and again for each retry of a turn from the session cap's line,

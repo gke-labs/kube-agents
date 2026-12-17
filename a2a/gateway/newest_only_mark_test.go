@@ -200,6 +200,37 @@ func TestGchatDrawsTheNewestOnlyMarkOnEachChoiceButton(t *testing.T) {
 	}
 }
 
+// On Google Chat, a redraw of a message from the event's copy of it (the
+// base of a rewrite when the adapter has no record of the message, as after
+// a restart: gchatEventLayout) keeps the mark on each choice button: the
+// buttons that Chat hands back, decoded and encoded again, are the buttons
+// that the renderer drew, byte for byte. Catches: a re-encode that keeps
+// only the parameters that it knows, which takes the mark off a card that a
+// rating tap or a board edit redraws.
+func TestGchatRedrawFromTheEventCopyKeepsTheNewestOnlyMark(t *testing.T) {
+	for name, m := range sharedChoiceMessages(t) {
+		t.Run(name, func(t *testing.T) {
+			withMark := withNewestOnly(m)
+			drawn, err := renderGchatChat(&withMark)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var copied gchatMessage
+			if err := json.Unmarshal([]byte(plainJSON(t, map[string]any{"text": drawn.Text, "accessoryWidgets": drawn.Widgets})), &copied); err != nil {
+				t.Fatal(err)
+			}
+			redrawn := gchatEventLayout(copied)
+			if got, want := plainJSON(t, redrawn.Widgets), plainJSON(t, drawn.Widgets); got != want {
+				t.Fatalf("the buttons redrawn from the event copy differ from the buttons as drawn:\n%s\n%s", got, want)
+			}
+			param := `{"key":"` + gchatChatParamNewestOnly + `","value":"` + gchatChatParamNewestOnlyValue + `"}`
+			if got, want := strings.Count(plainJSON(t, redrawn.Widgets), param), len(m.Choices); got != want {
+				t.Fatalf("%d marked buttons after the redraw, want one for each of the %d choices", got, want)
+			}
+		})
+	}
+}
+
 // A Slack click reads the mark from the end of the clicked button's action
 // id and gives it to the gateway on the turn. A click on a button with no
 // mark is the turn of before the mark existed, field for field. The mark is

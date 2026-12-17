@@ -69,11 +69,12 @@ const (
 // The queued notice: one post per parked turn, edited in place as the line
 // moves and once more when the turn leaves it. Worded as the platform
 // route's busy notice is (busy.go), saying only that the wait is bounded.
-// sessionQueuedHeldLead and sessionQueueHeldLead begin the refusal of an
-// option click held to its thread's newest report, the notice's form and
-// the post's: the words after them are routeTurn's own line for that click
-// (noticeOptionClickNewerReport or noticeOptionClickCardTooOld), as
-// sessionQueuedNoReport carries noticeOptionClickNoReport.
+// sessionQueuedLead and sessionQueueLead begin the refusal of an option
+// click whose retry from the line carries routeTurn's own words for that
+// click, the notice's form and the post's: the one source of each lead for
+// the no-report refusal (sessionQueuedNoReport, sessionQueueNoReportNotice)
+// and for the refusal of a click held to its thread's newest report
+// (noticeOptionClickNewerReport or noticeOptionClickCardUntied, capRetryDone).
 const (
 	sessionQueuedNext = "⏳ **queued** — every session worker is busy and you're next in line; I'll start if one frees up in the next few minutes"
 	sessionQueuedOne  = "⏳ **queued** — every session worker is busy and 1 conversation is ahead of yours; I'll start if one frees up in the next few minutes"
@@ -84,14 +85,14 @@ const (
 	sessionQueuedGaveUp   = "🚦 **not started** — waited too long for a session worker"
 	sessionQueuedLeft     = "🚦 **not started** — something went wrong while this waited; send it again"
 	sessionQueuedRefused  = "🚦 **not started** — a task is still running here; reply `%s` once it has finished"
-	sessionQueuedNoReport = "🚦 **not started** — " + noticeOptionClickNoReport
-	sessionQueuedHeldLead = "🚦 **not started** — "
+	sessionQueuedLead     = "🚦 **not started** — "
+	sessionQueuedNoReport = sessionQueuedLead + noticeOptionClickNoReport
 	sessionQueuedRestart  = "🚦 **not started**"
 
 	sessionQueueStoppedNotice  = "🛑 stopped — taken out of the line; nothing was started"
 	sessionQueueRefusedNotice  = "🚦 not started: a task is still running here; reply `%s` once it has finished"
-	sessionQueueNoReportNotice = "🚦 not started: " + noticeOptionClickNoReport
-	sessionQueueHeldLead       = "🚦 not started: "
+	sessionQueueLead           = "🚦 not started: "
+	sessionQueueNoReportNotice = sessionQueueLead + noticeOptionClickNoReport
 	sessionQueueRestartNotice  = "🚦 not started: the gateway stopped while this waited for a session worker — send it again"
 	sessionQueueGaveUpNotice   = "🚦 not started: every session worker stayed busy while this waited, so I took it out of the line — send it again later, or `stop` a conversation you started to free one"
 	sessionQueueFollowUpNotice = "🚦 not started: this conversation is already waiting for a session worker with %d messages behind it — send this one once it starts"
@@ -613,7 +614,7 @@ func (g *Gateway) capRetryDone(msg InboundMessage) {
 	case refusedHeld != "":
 		// The click was refused for the card it was made on, whatever runs
 		// in the conversation by now: nothing of the click follows.
-		line, fallback = sessionQueuedHeldLead+refusedHeld, sessionQueueHeldLead+refusedHeld
+		line, fallback = sessionQueuedLead+refusedHeld, sessionQueueLead+refusedHeld
 	case refusedNoReport:
 		// The click was refused for its report, whatever runs in the
 		// conversation by now: nothing of the click follows.

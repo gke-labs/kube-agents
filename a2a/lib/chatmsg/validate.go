@@ -308,7 +308,8 @@ func validateChoices(choices []Choice) error {
 		}
 		if ch.NewestOnly {
 			// Only the gateway knows which of its posts is the card of an
-			// alert run, and sets the mark as it posts one.
+			// alert run, and only the gateway may set the mark (no post sets
+			// it yet).
 			return broke(field+".newestOnly", "is set by the gateway alone")
 		}
 		// A look-alike of a confirm card's button, which the gateway refuses

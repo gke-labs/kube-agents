@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strconv"
 	"testing"
 	"time"
 
@@ -127,6 +128,48 @@ func TestWhereTheReportOfAClickedMessageStands(t *testing.T) {
 				return p
 			},
 			clicked: "m-1", want: standingNewest,
+		},
+		"memory: an edit put a later report on an older message, with a post between: that message is the newest": {
+			setup: func(*testing.T) *pushedReports {
+				p := &pushedReports{durable: &fakeReports{}, now: tickClock()}
+				p.put(standingThread, "", "m-1", "first")
+				p.put(standingThread, "", "m-2", "second")
+				p.put(standingThread, "", "m-1", "first, edited")
+				return p
+			},
+			clicked: "m-1", want: standingNewest,
+		},
+		"memory: an edit put a later report on an older message, with a post between: the post between is older": {
+			setup: func(*testing.T) *pushedReports {
+				p := &pushedReports{durable: &fakeReports{}, now: tickClock()}
+				p.put(standingThread, "", "m-1", "first")
+				p.put(standingThread, "", "m-2", "second")
+				p.put(standingThread, "", "m-1", "first, edited")
+				return p
+			},
+			clicked: "m-2", want: standingOlder,
+		},
+		"the row: an edit put a later report on an older message, and a restart: that message is the newest": {
+			setup: func(*testing.T) *pushedReports {
+				store, now := &fakeReports{}, tickClock()
+				p := &pushedReports{durable: store, now: now}
+				p.put(standingThread, "", "m-1", "first")
+				p.put(standingThread, "", "m-2", "second")
+				p.put(standingThread, "", "m-1", "first, edited")
+				return restarted(store, now)
+			},
+			clicked: "m-1", want: standingNewest,
+		},
+		"the row: an edit put a later report on an older message, and a restart: the post between is older": {
+			setup: func(*testing.T) *pushedReports {
+				store, now := &fakeReports{}, tickClock()
+				p := &pushedReports{durable: store, now: now}
+				p.put(standingThread, "", "m-1", "first")
+				p.put(standingThread, "", "m-2", "second")
+				p.put(standingThread, "", "m-1", "first, edited")
+				return restarted(store, now)
+			},
+			clicked: "m-2", want: standingOlder,
 		},
 		"memory with no bucket decides alone": {
 			setup: func(*testing.T) *pushedReports {
@@ -344,20 +387,225 @@ func TestTheCheckOfAHeldClickReadsTheRowOnlyWhenMemoryHasNoReportForIt(t *testin
 // The row's JSON carries the id of the post under message_id, and a report
 // kept with no message writes no such key, as a row written before the
 // field existed has none. Catches: a renamed key, which a gateway of another
-// version would not read.
+// version would not read; an empty id written as a key, which makes a row
+// with no post differ from an older row.
 func TestTheStoredRowsJSONKeyOfThePost(t *testing.T) {
 	store := &fakeReports{}
 	p := &pushedReports{durable: store, now: tickClock()}
+	fieldsOf := func(key string) map[string]any {
+		t.Helper()
+		raw, err := json.Marshal(store.rows[key])
+		if err != nil {
+			t.Fatal(err)
+		}
+		var fields map[string]any
+		if err := json.Unmarshal(raw, &fields); err != nil {
+			t.Fatal(err)
+		}
+		return fields
+	}
 	p.put(standingThread, "", "m-1", "first")
-	raw, err := json.Marshal(store.rows[lib.ReportKey("C8", "2200.1")])
-	if err != nil {
-		t.Fatal(err)
+	if fields := fieldsOf(lib.ReportKey("C8", "2200.1")); fields["message_id"] != "m-1" {
+		t.Fatalf("row JSON = %v, want message_id m-1", fields)
 	}
-	var fields map[string]any
-	if err := json.Unmarshal(raw, &fields); err != nil {
-		t.Fatal(err)
+	p.put("slack:C8/2200.9", "", "", "a report kept with no message")
+	fields := fieldsOf(lib.ReportKey("C8", "2200.9"))
+	if _, has := fields["message_id"]; has || fields["text"] != "a report kept with no message" {
+		t.Fatalf("row JSON of a report kept with no message = %v, want the row with no message_id key", fields)
 	}
-	if fields["message_id"] != "m-1" {
-		t.Fatalf("row JSON = %s, want message_id m-1", raw)
+}
+
+// A later report whose row write failed still makes the older card an older
+// one after the memory forgot it. Report A is stored as m-1. Report B is
+// kept as m-2, and its row write fails, so the thread's row still names m-1.
+// Then the memory forgets the thread: after a typed turn (forgetThrough),
+// after a steer (forget), or by the bounds. A marked click on m-1 must not
+// stand as the newest: this process kept a later report for the thread. A
+// click on m-2 stands as an older one too, because the row names m-1: that
+// is the known limit of a failed row write, and it refuses a click rather
+// than starts one. Catches: a rule that trusts the row alone once the memory
+// is empty, which lets the click on the older card start its turn against
+// the thread's newest report.
+func TestALaterReportWhoseRowWriteFailedKeepsTheOlderCardOlderAfterAForget(t *testing.T) {
+	failed := errors.New("the bucket is down")
+	for name, forget := range map[string]func(t *testing.T, p *pushedReports){
+		"the forget after a typed turn": func(t *testing.T, p *pushedReports) {
+			_, seq, ok := p.latest(standingThread)
+			if !ok {
+				t.Fatal("no report is kept")
+			}
+			p.forgetThrough(standingThread, seq)
+		},
+		"the forget after a steer": func(_ *testing.T, p *pushedReports) { p.forget(standingThread) },
+		"the bounds": func(_ *testing.T, p *pushedReports) {
+			p.mu.Lock()
+			defer p.mu.Unlock()
+			p.forgetOldest()
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			store := &fakeReports{}
+			p := &pushedReports{durable: store, now: tickClock()}
+			p.put(standingThread, "", "m-1", "report A")
+			store.fail = failed
+			p.put(standingThread, "", "m-2", "report B")
+			store.fail = nil
+			if rec := store.rows[lib.ReportKey("C8", "2200.1")]; rec.MessageID != "m-1" {
+				t.Fatalf("the row names %q, want m-1: the write of report B failed", rec.MessageID)
+			}
+			forget(t, p)
+			if _, _, ok := p.latest(standingThread); ok {
+				t.Fatal("the memory still holds a report; the test wants it forgotten")
+			}
+			if got := p.clickedStanding(standingThread, "m-1"); got != standingOlder {
+				t.Fatalf("a click on the older card stands as %d, want %d (an older one)", got, standingOlder)
+			}
+			if got := p.clickedStanding(standingThread, "m-2"); got != standingOlder {
+				t.Fatalf("a click on the card whose row write failed stands as %d, want %d (the known limit)", got, standingOlder)
+			}
+		})
+	}
+}
+
+// putHookReports is a fakeReports whose next PutReport runs beforePut ahead
+// of the write: a read that lands between a put's cache drop and its row.
+type putHookReports struct {
+	fakeReports
+	beforePut func()
+}
+
+func (f *putHookReports) PutReport(ctx context.Context, rec *lib.ReportRecord) error {
+	if hook := f.beforePut; hook != nil {
+		f.beforePut = nil
+		hook()
+	}
+	return f.fakeReports.PutReport(ctx, rec)
+}
+
+// A check of a marked click that reads the bucket while a row write is in
+// flight must not leave its answer in the cache past that write. With a row
+// of an earlier report in the bucket, the read caches that row; with no row
+// yet, it caches the miss. Once the write has landed and the memory has
+// forgotten the thread, a click on the card of the written report must
+// stand as the newest. Catches: a cache drop only ahead of the row write,
+// which leaves the older row cached for a minute (the click on the newest
+// card gets the line of a newer report) or the miss for ten minutes (the
+// click gets the line of a card that can no longer be acted on).
+func TestARowReadDuringARowWriteIsNotCachedPastTheWrite(t *testing.T) {
+	dropMemory := func(p *pushedReports) {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		p.forgetLocked(standingThread)
+	}
+	t.Run("the row of an earlier report is read during the write", func(t *testing.T) {
+		store := &putHookReports{}
+		p := &pushedReports{durable: store, now: tickClock()}
+		p.put(standingThread, "", "m-1", "first")
+		dropMemory(p)
+		store.beforePut = func() {
+			// The memory holds the second report by now, and no report as
+			// m-1: the check reads the bucket, which still has the first row.
+			if got := p.clickedStanding(standingThread, "m-1"); got != standingOlder {
+				t.Errorf("during the write, a click on the first card stands as %d, want %d", got, standingOlder)
+			}
+		}
+		p.put(standingThread, "", "m-2", "second")
+		dropMemory(p)
+		if got := p.clickedStanding(standingThread, "m-2"); got != standingNewest {
+			t.Fatalf("after the write, a click on the second card stands as %d, want %d (the newest)", got, standingNewest)
+		}
+	})
+	t.Run("no row is there yet during the write", func(t *testing.T) {
+		store := &putHookReports{}
+		p := &pushedReports{durable: store, now: tickClock()}
+		store.beforePut = func() {
+			if got := p.clickedStanding(standingThread, "m-0"); got != standingUntied {
+				t.Errorf("during the first write, a click on an unknown card stands as %d, want %d", got, standingUntied)
+			}
+		}
+		p.put(standingThread, "", "m-1", "first")
+		dropMemory(p)
+		if got := p.clickedStanding(standingThread, "m-1"); got != standingNewest {
+			t.Fatalf("after the write, a click on the first card stands as %d, want %d (the newest)", got, standingNewest)
+		}
+	})
+}
+
+// The note of the newest kept report stands for a report that was posted. A
+// report that was kept ahead of its post and rolled back when the post
+// failed (keepMemory's rollback) leaves the note as it was before, so the
+// card of the report that is the newest in fact still stands as the newest
+// once memory has forgotten it. A rollback of an earlier keep does not take
+// back the note of a later report. Catches: a note left by a report that
+// never posted, which calls the newest card an older one until the process
+// ends.
+func TestARolledBackReportLeavesNoNoteOfANewerReport(t *testing.T) {
+	dropMemory := func(p *pushedReports) {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		p.forgetLocked(standingThread)
+	}
+	t.Run("a rolled back report after a posted one", func(t *testing.T) {
+		p := &pushedReports{durable: &fakeReports{}, now: tickClock()}
+		p.put(standingThread, "", "m-1", "first")
+		_, rollback := p.keepMemory(standingThread, "", "m-2", "never posted")
+		rollback()
+		dropMemory(p)
+		if got := p.clickedStanding(standingThread, "m-1"); got != standingNewest {
+			t.Fatalf("a click on the one posted card stands as %d, want %d (the newest)", got, standingNewest)
+		}
+	})
+	t.Run("a rolled back report with no report before it", func(t *testing.T) {
+		p := &pushedReports{durable: &fakeReports{}, now: tickClock()}
+		_, rollback := p.keepMemory(standingThread, "", "m-0", "never posted")
+		rollback()
+		if _, noted := p.newestKept[standingThread]; noted || len(p.newestKeptOrder) != 0 {
+			t.Fatalf("the note after the rollback = %v %v, want none", p.newestKept, p.newestKeptOrder)
+		}
+	})
+	t.Run("a rollback of an earlier keep, after a later report", func(t *testing.T) {
+		store := &fakeReports{}
+		p := &pushedReports{durable: store, now: tickClock()}
+		p.put(standingThread, "", "m-1", "first")
+		_, rollback := p.keepMemory(standingThread, "", "m-2", "never posted")
+		store.fail = errors.New("the bucket is down")
+		p.put(standingThread, "", "m-3", "third, its row write fails")
+		store.fail = nil
+		rollback()
+		dropMemory(p)
+		if got := p.clickedStanding(standingThread, "m-1"); got != standingOlder {
+			t.Fatalf("a click on the first card stands as %d, want %d: the third report is later", got, standingOlder)
+		}
+	})
+}
+
+// The notes of the newest kept report are bounded as the notes of the
+// forgotten reports are: past the bound, the conversation noted least
+// recently loses its note, and a conversation noted again moves to the end.
+// Catches: a note for each thread that ever got a report, with no bound.
+func TestTheNotesOfTheNewestKeptReportAreBounded(t *testing.T) {
+	p := &pushedReports{now: tickClock()}
+	at := time.Date(2026, 12, 16, 9, 0, 0, 0, time.UTC)
+	name := func(i int) string { return "slack:C8/" + strconv.Itoa(i) + ".1" }
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for i := range pushedReportsNewestKeptMax {
+		p.noteNewestKeptLocked(name(i), at)
+	}
+	p.noteNewestKeptLocked(name(0), at.Add(time.Second))
+	p.noteNewestKeptLocked("slack:C8/one-more.1", at)
+	if n := len(p.newestKept); n != pushedReportsNewestKeptMax || len(p.newestKeptOrder) != n {
+		t.Fatalf("%d notes and %d in the order, want %d each", n, len(p.newestKeptOrder), pushedReportsNewestKeptMax)
+	}
+	if _, kept := p.newestKept[name(0)]; !kept {
+		t.Fatal("the conversation noted again lost its note; it was the one noted most recently but one")
+	}
+	if _, kept := p.newestKept[name(1)]; kept {
+		t.Fatal("the conversation noted least recently kept its note past the bound")
+	}
+	// An earlier time does not replace a later note.
+	p.noteNewestKeptLocked(name(0), at)
+	if got := p.newestKept[name(0)]; !got.Equal(at.Add(time.Second)) {
+		t.Fatalf("the note after an earlier time = %v, want the later one", got)
 	}
 }

@@ -2171,11 +2171,13 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 	// An option click that carries the mark of a card held to its thread's
 	// newest report (InboundMessage.NewestOnly) is refused when a newer
 	// report is in the thread, or when the gateway can tie the click to no
-	// report (heldClickRefusal): no turn runs, nothing is queued, and the
-	// clicked message keeps its buttons. It is decided ahead of the two
-	// refusals below, on either route: neither "say what to apply in your own
-	// words" nor "click the option again" is the answer to a click on an
-	// older card. A click with no mark is not read here at all.
+	// report (heldClickRefusal): no turn runs and nothing is queued. The
+	// message of a direct click keeps its buttons; a retry from the session
+	// cap's line lost its buttons when the click took its place in the line.
+	// It is decided ahead of the two refusals below, on either route: the
+	// no-report refusal does not say that a newer report is in the thread,
+	// and "click the option again" is no answer to a click on an older card.
+	// A click with no mark is not read here at all.
 	heldNotice := ""
 	if !dropPress && !g.leftCapLine(rec.Key, msg) {
 		heldNotice = g.heldClickRefusal(rec, msg)
@@ -4347,7 +4349,7 @@ func (g *Gateway) unreportedOptionClick(rec *SessionRecord, msg InboundMessage) 
 //
 //   - it is the newest: "" (the click goes on to the rule of each click);
 //   - a newer report is in the thread: noticeOptionClickNewerReport;
-//   - the click is tied to no report: noticeOptionClickCardTooOld.
+//   - the click is tied to no report: noticeOptionClickCardUntied.
 //
 // The report that the turn of a click carries is not chosen here
 // (relayedReport).
@@ -4361,7 +4363,7 @@ func (g *Gateway) heldClickRefusal(rec *SessionRecord, msg InboundMessage) strin
 	case standingOlder:
 		return noticeOptionClickNewerReport
 	default:
-		return noticeOptionClickCardTooOld
+		return noticeOptionClickCardUntied
 	}
 }
 
