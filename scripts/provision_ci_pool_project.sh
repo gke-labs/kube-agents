@@ -126,8 +126,9 @@ readonly COMPUTE_SWEEP_ROLE_STAGE="GA"
 readonly COMPUTE_SWEEP_PERMISSIONS="compute.addresses.delete,compute.addresses.deleteInternal,compute.addresses.list,compute.backendServices.delete,compute.backendServices.list,compute.forwardingRules.delete,compute.forwardingRules.list,compute.forwardingRules.pscDelete,compute.globalAddresses.delete,compute.globalAddresses.deleteInternal,compute.globalAddresses.list,compute.globalForwardingRules.delete,compute.globalForwardingRules.list,compute.globalForwardingRules.pscDelete,compute.globalOperations.get,compute.healthChecks.delete,compute.healthChecks.list,compute.networks.delete,compute.networks.list,compute.regionBackendServices.delete,compute.regionBackendServices.list,compute.regionHealthChecks.delete,compute.regionHealthChecks.list,compute.regionOperations.get,compute.serviceAttachments.delete,compute.serviceAttachments.list,compute.subnetworks.delete,compute.subnetworks.list,container.clusters.delete,container.clusters.list,monitoring.alertPolicies.delete,monitoring.alertPolicies.list"
 # The role both runners hold beside the fourteen below: what a stack case needs
 # to plant its own VPC network, subnetwork and internal address in the leased
-# project (bench/tf/prebuilt/subnet-range-exhaustion), and the Cloud Router the
-# planned Cloud NAT stack adds. A stack that needs more brings its permission
+# project (bench/tf/prebuilt/subnet-range-exhaustion), and the Cloud Router and
+# NAT of bench/tf/prebuilt/networking-cloud-nat-no-ip (a NAT is a router
+# update). A stack that needs more brings its permission
 # here. A custom role, not roles/compute.networkAdmin: that role holds about a
 # thousand permissions. The plant carries the description the plant sweep
 # matches (hack/ci_sweep_compute_plants.py), and COMPUTE_SWEEP_PERMISSIONS
@@ -137,7 +138,7 @@ readonly COMPUTE_SWEEP_PERMISSIONS="compute.addresses.delete,compute.addresses.d
 readonly RUNNER_NETWORK_ROLE_ID="kubeAgentsRunnerNetworkPlanter"
 readonly RUNNER_NETWORK_ROLE_TITLE="kube-agents runner network planter"
 readonly RUNNER_NETWORK_ROLE_STAGE="GA"
-readonly RUNNER_NETWORK_PERMISSIONS="compute.addresses.createInternal,compute.addresses.delete,compute.addresses.deleteInternal,compute.globalOperations.get,compute.networks.create,compute.networks.delete,compute.networks.get,compute.networks.use,compute.regionOperations.get,compute.routers.create,compute.routers.delete,compute.routers.get,compute.routers.use,compute.subnetworks.create,compute.subnetworks.delete,compute.subnetworks.get,compute.subnetworks.use"
+readonly RUNNER_NETWORK_PERMISSIONS="compute.addresses.createInternal,compute.addresses.delete,compute.addresses.deleteInternal,compute.globalOperations.get,compute.networks.create,compute.networks.delete,compute.networks.get,compute.networks.use,compute.regionOperations.get,compute.routers.create,compute.routers.delete,compute.routers.get,compute.routers.update,compute.routers.use,compute.subnetworks.create,compute.subnetworks.delete,compute.subnetworks.get,compute.subnetworks.use"
 # The once-per-project pieces of a self-managed forge (hack/ci-forge.sh reads
 # them per run; docs/ci-pool-projects.md 5.8): the private zone, one reserved
 # address and one A record per row, the 443 firewall rule and the VM identity,
