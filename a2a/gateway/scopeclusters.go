@@ -20,7 +20,7 @@ import (
 // delegation refuses on scope. A profile's own rules (tiers, pins, lists)
 // are the delegateTargets list's, and are left to the delegation.
 //
-// The page is the first min(DelegationWidthMax, ScopeClustersPageMax) in
+// The page is the first min(widthFor(parent), ScopeClustersPageMax) in
 // (project, location, cluster) order; Count is every cluster accepted.
 // Projects in scope the map doesn't cover (an explicit project, the
 // management project, a member no probe has listed) go in UnlistedProjects.
@@ -55,7 +55,7 @@ func (g *Gateway) profileScopeClusters(parent TaskRef) lib.ScopeClusters {
 	if lerr != nil {
 		g.log.Warn("resolved scope unreadable; the scope clusters page lists none", "err", lerr)
 	}
-	return g.buildScopeClustersFor(decl, doc, capability.Scope(parent.Scope), time.Now())
+	return g.buildScopeClustersFor(decl, doc, capability.Scope(parent.Scope), g.widthFor(parent), time.Now())
 }
 
 // warnClustersOmitted logs, once per published document (its resolvedAt) and
@@ -87,25 +87,21 @@ func (g *Gateway) warnClustersOmitted(doc *resolvedScope, listed bool) {
 // buildScopeClustersFor is the page for decl and doc under a parent at
 // parentScope: the document indexed once, its listing from the source's
 // cache, and the gateway's own verdict.
-func (g *Gateway) buildScopeClustersFor(decl *scopeDeclaration, doc *resolvedScope, parentScope capability.Scope, now time.Time) lib.ScopeClusters {
+func (g *Gateway) buildScopeClustersFor(decl *scopeDeclaration, doc *resolvedScope, parentScope capability.Scope, width int, now time.Time) lib.ScopeClusters {
 	listing, known, listed := g.resolvedClusters(doc)
 	g.warnClustersOmitted(doc, listed)
 	return buildScopeClusters(scopeClustersInput{
 		decl: decl, doc: doc, listing: listing, known: known, now: now,
-		parentScope: parentScope, pageMax: g.scopeClustersPageMax(),
+		parentScope: parentScope, pageMax: scopeClustersPageMax(width),
 		verdict: g.scopeVerdict(decl, newResolvedIndex(doc, decl), g.resolvedScope != nil, now),
 		holds:   g.parentScopeHolds, management: g.cfg.ManagementProject,
 	})
 }
 
-// scopeClustersPageMax is the page size: the delegation's width, so the page
-// is one batch of targets, under the part's own cap.
-func (g *Gateway) scopeClustersPageMax() int {
-	width := 1
-	if g.cfg != nil && g.cfg.DelegationWidthMax > 1 {
-		width = g.cfg.DelegationWidthMax
-	}
-	return min(width, lib.ScopeClustersPageMax)
+// scopeClustersPageMax is the page size: the parent's delegation width
+// (widthFor), so the page is one batch of targets, under the part's own cap.
+func scopeClustersPageMax(width int) int {
+	return max(1, min(width, lib.ScopeClustersPageMax))
 }
 
 // scopeClustersInput is what buildScopeClusters reads: the declaration, the

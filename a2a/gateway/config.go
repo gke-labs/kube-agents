@@ -96,6 +96,16 @@ const delegationRoundsSupportedMax = 1
 // their profile's concurrency, which is what binds at once, not this.
 const delegationWidthBuiltMax = 10
 
+// scriptDelegationWidth is the batch width a script run's parent
+// (TaskRef.TriggerScript) is offered and held to (widthFor), whatever
+// DelegationWidthMax says: a script fans out one cluster a child, so its
+// width is how many clusters a round checks (#9950). It is the readers'
+// ceiling, lib.DelegateBatchMax, which every reader already accepts, and a
+// test holds the two equal: a wider script width is a readers-first change.
+// Every other parent (a session, a model profile turn, a user schedule's
+// run) keeps DelegationWidthMax.
+const scriptDelegationWidth = 16
+
 // defaultScopeFile is where the operator projects the install's rendered
 // spec.scope into the gateway pod: the same scope.json, at the same path, the
 // platform agent reads.
@@ -1011,7 +1021,8 @@ type Config struct {
 	// DelegationWidthMax bounds how many children one delegation may ask
 	// for (A2A_DELEGATION_WIDTH_MAX): a session's batch of more is refused
 	// whole, with a notice naming the bound. Each turn's delegateTargets
-	// part advertises it when over one, and the session's tool offers a
+	// part advertises it when over one (a script run's parent is offered and
+	// held to scriptDelegationWidth instead, widthFor), and the session's tool offers a
 	// batch only then. Width bounds what one conversation asks for, not
 	// what runs at once: the dispatcher queues children to each profile's
 	// concurrency.

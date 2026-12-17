@@ -571,7 +571,9 @@ rather than read it as "off", which is the worker's own `A2A_DELEGATE_TOOL` swit
 knob. Width, the number of children one request may ask for, is bounded by
 `A2A_DELEGATION_WIDTH_MAX`, 10 by default and at most 10: `FromEnv` refuses anything wider at
 boot, naming the variable. Every reader holds a batch to `lib.DelegateBatchMax` (16) whatever the
-setting. A batch wider than the setting is refused whole,
+setting. A script run's parent (`TaskRef.TriggerScript`) is offered and held to 16, the readers' ceiling,
+whatever the setting (`widthFor`, #9950): a script fans out one cluster a child, so its width is how
+many clusters a round checks, and a test holds it equal to `lib.DelegateBatchMax`. A batch wider than the parent's width is refused whole,
 with a notice naming the cap, so the session can split it or choose (`delegation.width`). An absent `AllowedUsers`, or one that renders as `[""]`, admits every authenticated user, the
 same as today's ingress door; a list present but blank once its entries are trimmed and split
 admits nobody, the rule #2207 already holds for the Chat ingress list. The A2A door (backend
@@ -1016,7 +1018,7 @@ requester may delegate to (the `delegateTargets` part, `spec-a2a-payloads.md`), 
 cards, for the delegate tool the worker adapter serves to name in its addressee description. So
 does a delegating profile's own task (#6789): a submission to a profile whose card says it
 delegates, that is neither a child nor a wake, carries the profiles the delegation would accept from
-it and the width (`A2A_DELEGATION_WIDTH_MAX`, the setting a wider batch is refused under), and the rounds
+it and the width (`widthFor`: `A2A_DELEGATION_WIDTH_MAX`, or 16 for a script run's parent, what a wider batch is refused under), and the rounds
 (`roundsMax`, from `A2A_DELEGATION_ROUNDS_MAX`) when they are over one. The list
 runs the delegation's own checks on each profile, so it doesn't offer one the delegation refuses
 whatever cluster it is given: not `platform`, not a profile outside a cluster-scoped parent's

@@ -998,7 +998,8 @@ unchanged, and a worker that predates the part ignores it.
   tool server in one environment variable. The gateway stops before either bound and sets
   `truncated`; a card whose parameters break the rules is left out.
 - `widthMax` is how many children one `delegate` request from the turn may ask for, the gateway's
-  `A2A_DELEGATION_WIDTH_MAX`, for a session turn and a profile task alike. The gateway sets it only when it is over one; absent means one, the
+  `A2A_DELEGATION_WIDTH_MAX`, for a session turn and a profile task alike, except a script run's parent (`TaskRef.TriggerScript`), which is
+  offered and held to 16, `lib.DelegateBatchMax`, whatever the setting (#9950). The gateway sets it only when it is over one; absent means one, the
   single shape, so the tool offers `tasks` only when it is present. The gateway's default is 10, and
   it accepts no wider setting. It is at most 16
   (`lib.DelegateBatchMax`), the ceiling every reader holds a batch to; each entry's text has the
@@ -1124,8 +1125,8 @@ and are run when the delegation arrives, so a cluster on the page can still be r
 profile it is sent to. A parent the delegation refuses outright, or an install whose scope file
 can't be read, gets an empty page with a known `count` of 0.
 
-- The page is the first `min(A2A_DELEGATION_WIDTH_MAX, 16)` accepted clusters in (project, location,
-  cluster) order, so it is one batch of targets. `count` is every accepted cluster with a published
+- The page is the first `min(width, 16)` accepted clusters in (project, location,
+  cluster) order, where width is the parent's `widthMax` (16 for a script run's parent), so it is one batch of targets. `count` is every accepted cluster with a published
   listing, and `truncated` is `count` past the page.
 - `cursor` is reserved for a later paging contract and is always empty; a reader ignores it.
 - `unknown` is set when the document has no `clusters` map to count from: no document, one that

@@ -212,7 +212,8 @@ func scBuild(decl *scopeDeclaration, doc *resolvedScope, now time.Time, parentSc
 	if parentScope == "" {
 		parentScope = capability.NamespaceScope("kubeagents-system")
 	}
-	return scGateway(doc).buildScopeClustersFor(decl, doc, parentScope, now)
+	g := scGateway(doc)
+	return g.buildScopeClustersFor(decl, doc, parentScope, g.cfg.DelegationWidthMax, now)
 }
 
 func scParseDoc(t *testing.T, raw string) *resolvedScope {
@@ -607,4 +608,38 @@ func TestAMalformedClustersOmittedMarkLeavesTheRowsReadable(t *testing.T) {
 			t.Fatalf("mark %s read as a count", mark)
 		}
 	}
+}
+
+// A script run's parent gets a page of its own width (widthFor), and a model
+// parent a page of the setting (#9950): with 20 clusters in scope and the
+// setting at 10, the script parent's page lists 16 and the model parent's 10.
+func TestAScriptParentsPageIsOneBatchOfTheScriptWidth(t *testing.T) {
+	declRaw, _ := json.Marshal(map[string]any{"present": true, "folders": []string{"123"}, "maxProjects": 100})
+	scope := filepath.Join(t.TempDir(), "scope.json")
+	if err := os.WriteFile(scope, declRaw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	decl := scopeFrom(t, string(declRaw))
+	raw := scScaleDocument(t, decl, time.Now(), 10, 2, true)
+	client := fake.NewSimpleClientset(&corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "kubeagents-system", Name: scTestConfigMap},
+		Data:       map[string]string{resolvedScopeDataKey: raw},
+	})
+	g := scGateway(nil)
+	g.cfg.ScopeFile = scope
+	g.cfg.DelegationWidthMax = 10
+	g.SetResolvedScope(client, "kubeagents-system", scTestConfigMap)
+	g.cfg.Namespace = chainTestNamespace
+	requester := TaskRequester{Backend: consoleBackend, Subject: "hmac:00"}
+	model := TaskRef{Addressee: "chat", Tier: string(capability.TierRead), Scope: installScope, Requester: &requester}
+	script := model
+	script.TriggerScript = "fleet-audit.py"
+	if got := g.profileScopeClusters(model); got.Count != 20 || len(got.Clusters) != 10 {
+		t.Fatalf("a model parent's page: count %d, %d listed; want 20 and 10", got.Count, len(got.Clusters))
+	}
+	got := g.profileScopeClusters(script)
+	if got.Count != 20 || len(got.Clusters) != scriptDelegationWidth {
+		t.Fatalf("a script parent's page: count %d, %d listed; want 20 and %d", got.Count, len(got.Clusters), scriptDelegationWidth)
+	}
+	mustPart(t, got)
 }

@@ -545,3 +545,70 @@ func TestAWakeWithNoListIsToldThereIsNoOne(t *testing.T) {
 		t.Errorf("a human turn got %d parts, want none (it keeps the fallback)", len(got))
 	}
 }
+
+// The script width is the readers' batch ceiling (#9950): every reader
+// refuses a longer batch, so a wider script width is a readers-first change,
+// never this constant alone.
+func TestTheScriptWidthIsTheReadersBatchCeiling(t *testing.T) {
+	if scriptDelegationWidth != lib.DelegateBatchMax {
+		t.Fatalf("scriptDelegationWidth = %d, want lib.DelegateBatchMax (%d)", scriptDelegationWidth, lib.DelegateBatchMax)
+	}
+	if lib.ScopeClustersPageMax < scriptDelegationWidth {
+		t.Fatalf("lib.ScopeClustersPageMax = %d is under the script width %d: a script parent's page would not be one batch", lib.ScopeClustersPageMax, scriptDelegationWidth)
+	}
+}
+
+// widthFor: a script run's parent gets the script width whatever the setting
+// is; every other parent gets the setting, one when unset. A profile parent's
+// part advertises the same, and its scope page is one batch of it.
+func TestWidthForHoldsAScriptRunToTheScriptWidthAndOthersToTheSetting(t *testing.T) {
+	script := TaskRef{TriggerScript: "fleet-audit.py"}
+	for _, tc := range []struct {
+		name         string
+		parent       TaskRef
+		setting      int
+		want         int
+		wantAdvertis int
+	}{
+		{"a script run, setting unset", script, 0, scriptDelegationWidth, scriptDelegationWidth},
+		{"a script run, setting 1", script, 1, scriptDelegationWidth, scriptDelegationWidth},
+		{"a script run, setting 10", script, 10, scriptDelegationWidth, scriptDelegationWidth},
+		{"a model profile turn, setting 10", TaskRef{}, 10, 10, 10},
+		{"a model profile turn, setting 4", TaskRef{Tier: "unattended", Scheduled: true}, 4, 4, 4},
+		{"a model profile turn, setting unset", TaskRef{}, 0, 1, 0},
+		{"a model profile turn, setting 1", TaskRef{}, 1, 1, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := targetsGateway()
+			g.cfg.DelegationWidthMax = tc.setting
+			if got := g.widthFor(tc.parent); got != tc.want {
+				t.Errorf("widthFor = %d, want %d", got, tc.want)
+			}
+			if got := g.advertisedWidthFor(tc.parent); got != tc.wantAdvertis {
+				t.Errorf("advertisedWidthFor = %d, want %d", got, tc.wantAdvertis)
+			}
+			if got, want := scopeClustersPageMax(g.widthFor(tc.parent)), min(tc.want, lib.ScopeClustersPageMax); got != want {
+				t.Errorf("scope page = %d, want %d", got, want)
+			}
+		})
+	}
+	// A session's part is unchanged: the setting.
+	g := targetsGateway()
+	g.cfg.DelegationWidthMax = 10
+	if got := g.delegateTargets(TaskRequester{Backend: "discord", Subject: "u1"}, nil, false, newProfileDirectory()).WidthMax; got != 10 {
+		t.Errorf("a session's advertised width = %d, want the setting, 10", got)
+	}
+}
+
+// A profile parent's list advertises widthFor(parent): the script width for a
+// script run's parent, the setting for any other (#9950).
+func TestAProfileParentsListAdvertisesItsOwnWidth(t *testing.T) {
+	g := targetsGateway()
+	g.cfg.DelegationWidthMax = 10
+	if got := g.profileDelegateTargets(nil, TaskRef{TriggerScript: "fleet-audit.py"}).WidthMax; got != scriptDelegationWidth {
+		t.Errorf("a script run's parent advertised %d, want %d", got, scriptDelegationWidth)
+	}
+	if got := g.profileDelegateTargets(nil, TaskRef{}).WidthMax; got != 10 {
+		t.Errorf("a model parent advertised %d, want the setting, 10", got)
+	}
+}

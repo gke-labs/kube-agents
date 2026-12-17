@@ -786,7 +786,7 @@ type TaskRef struct {
 	// current round; a new round moves Children to EarlierChildren and
 	// clears the rest (startDelegationRound), so every batch path reads one
 	// round. EarlierChildren holds the finished rounds' children, at most
-	// DelegationRoundsMax x DelegationWidthMax ids, for the stop walks
+	// DelegationRoundsMax x widthFor(parent) ids, for the stop walks
 	// (taskChildren). While the cap is one, no record gets either field
 	// past its first request, so a rollback to a gateway before rounds
 	// loses nothing.

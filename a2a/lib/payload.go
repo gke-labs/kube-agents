@@ -237,7 +237,8 @@ const DelegateTextCap = 16 * 1024
 // DelegateBatchMax is the ceiling on a batch's length, whatever width a
 // gateway is configured with: the gateway refuses a width setting above it,
 // and every reader refuses a longer batch as malformed. The width a turn may
-// use is the gateway's setting, advertised as DelegateTargets.WidthMax.
+// use is the gateway's (its setting, or a wider one for a script run's
+// parent), advertised as DelegateTargets.WidthMax.
 const DelegateBatchMax = 16
 
 // ParseDelegateRequest decodes an ArtifactDelegate data part strictly: a key
