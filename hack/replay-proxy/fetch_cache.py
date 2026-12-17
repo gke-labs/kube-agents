@@ -455,10 +455,12 @@ PARENT_SEGMENT = ".."
 # size its header gives.
 BUNDLE_PAX_KEYS = frozenset({"path"})
 # A tar header block, and the only header types write_bundle emits: a
-# per-member PAX header, and regular files.
+# per-member PAX header, and regular files as REGTYPE. Not the old type NUL
+# (AREGTYPE): tarfile reads one whose name ends in `/` as a directory and
+# skips none of the blocks this scan skips as its data.
 TAR_BLOCK_BYTES = 512
 TAR_PAX_TYPE = tarfile.XHDTYPE
-TAR_ALLOWED_TYPES = (tarfile.XHDTYPE, tarfile.REGTYPE, tarfile.AREGTYPE)
+TAR_ALLOWED_TYPES = (tarfile.XHDTYPE, tarfile.REGTYPE)
 # A PAX record: `<length> <key>=<value>\n`, the length counting the whole record.
 PAX_LENGTH_SEPARATOR = b" "
 PAX_KEY_SEPARATOR = b"="
@@ -1138,7 +1140,10 @@ class Fetcher:
         """(name, bytes, slot target) of every object a record confirms at a version (default this one); Refused on any outside the layout."""
         out = []
         objects = (record.get(P.RECORD_OBJECTS) or {}) if isinstance(record.get(P.RECORD_OBJECTS), dict) else {}
-        for item in objects.get(self.version if version is None else version) or []:
+        items = objects.get(self.version if version is None else version) or []
+        if not isinstance(items, list):
+            raise Refused("a record's objects at a version are not a list")
+        for item in items:
             name = item.get(P.OBJECT_NAME) if isinstance(item, dict) else None
             size = item.get(P.OBJECT_BYTES) if isinstance(item, dict) else None
             if not isinstance(name, str) or not P.OBJECT_NAME_RE.match(name):
@@ -1347,8 +1352,9 @@ class Fetcher:
                                                    P.BUNDLE_MEMBER_MODE), "wb") as handle:
                         out[member.name] = target
                         shutil.copyfileobj(source, handle)
-        except (*ARCHIVE_ERRORS, RecursionError, ValueError) as exc:
-            # Whatever the scan missed that tarfile cannot parse is a defect of the archive, never a crash.
+        except (*ARCHIVE_ERRORS, RecursionError, MemoryError, ValueError) as exc:
+            # Whatever the scan missed that tarfile cannot parse is a defect of the archive, never a crash:
+            # the decompression bound caps the file, not the size a header makes tarfile ask to read.
             raise Refused("a bundle could not be read") from exc
         except OSError:
             for written in out.values():

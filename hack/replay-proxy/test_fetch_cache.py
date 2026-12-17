@@ -2391,7 +2391,7 @@ class BundleFetchTest(unittest.TestCase):
                     self.fetcher().fetch(self.dest)
 
     def test_what_tarfile_cannot_parse_refuses_rather_than_crashing_the_fetch(self):
-        for error in (RecursionError("deep"), ValueError("bad")):
+        for error in (RecursionError("deep"), MemoryError(), ValueError("bad")):
             with self.subTest(error=type(error).__name__):
                 self.setUp()
                 served = self.served()
@@ -2399,6 +2399,46 @@ class BundleFetchTest(unittest.TestCase):
                             bundle=self.bundle([self.member(n) for n in served]))
                 with mock.patch.object(FC.tarfile, "open", side_effect=error), \
                         self.assertRaisesRegex(FC.Refused, "could not be read"):
+                    self.fetcher().fetch(self.dest)
+
+    def test_a_type_nul_header_publishing_never_writes_refuses_the_download(self):
+        # The reviewer's shape: tarfile reads a type-NUL header named `d/` as a directory with no data, so it
+        # would parse the block the scan skips: a GNU long-name header whose base-256 size makes tarfile ask
+        # to read 2**62 bytes (MemoryError).
+        import tarfile
+        directory = tarfile.TarInfo("d/")
+        directory.size, directory.type = tarfile.BLOCKSIZE, tarfile.AREGTYPE
+        block = bytearray(directory.tobuf(tarfile.USTAR_FORMAT))
+        block[156:157] = tarfile.AREGTYPE
+        long_name = bytearray(tarfile.TarInfo("././@LongLink").tobuf(tarfile.USTAR_FORMAT))
+        long_name[156:157] = tarfile.GNUTYPE_LONGNAME
+        long_name[124:136] = b"\x80" + (2 ** 62).to_bytes(11, "big")
+        for header in (block, long_name):
+            # A valid checksum, so tarfile reads the patched headers rather than stopping at them.
+            header[148:156] = b" " * 8
+            header[148:156] = b"%06o\0 " % sum(header)
+        raw = bytes(block) + bytes(long_name) + b"\0" * (2 * tarfile.BLOCKSIZE)
+        with tarfile.open(fileobj=io.BytesIO(raw)) as archive:
+            self.assertEqual(archive.next().type, tarfile.DIRTYPE, "tarfile reads `d/` as a directory with no data")
+        member = f"alts/{fp(1)}-{fp(7)}.json"
+        self.record("101", 1, {VERSION: [(member, tarfile.BLOCKSIZE, "")]}, produced=self.PRODUCED,
+                    bundle=self.bundle([], listed=[f"{VERSION}/{member}"], tar=raw))
+        with self.assertRaisesRegex(FC.Refused, "tar header type publishing never writes"):
+            self.fetcher().fetch(self.dest)
+
+    def test_a_bundled_records_objects_at_another_version_must_be_a_list(self):
+        served = self.served()
+        for entry in (5, "x", {"a": 1}):
+            with self.subTest(entry=entry):
+                self.record("101", 1, {VERSION: served}, produced=self.PRODUCED,
+                            bundle=self.bundle([self.member(n) for n in served]))
+                path = os.path.join(self.bucket.root, "replay-cache/builds/101/publish-1.json")
+                with open(path) as handle:
+                    record = json.load(handle)
+                record["objects"][OTHER_VERSION] = entry
+                with open(path, "w") as handle:
+                    json.dump(record, handle)
+                with self.assertRaises(FC.Refused):
                     self.fetcher().fetch(self.dest)
 
     def test_a_local_read_error_on_a_downloaded_bundle_leaves_it_unusable(self):
