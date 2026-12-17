@@ -1,9 +1,10 @@
 """Unit tests for .github/scripts/cloud_build_submit.sh.
 
-docker-publish-gcp.yml runs every Cloud Build through it. It submits once more
-only when the build died on BuildKit's "flightcontrol: exceeded retry timeout"
-(#3911) or on a registry "429 Too Many Requests" (#7033, #7666), at most once,
-and otherwise exits with gcloud's own status. A fake `gcloud` on PATH plays each
+docker-publish-gcp.yml runs every Cloud Build through it. It submits again only
+when the build died on BuildKit's "flightcontrol: exceeded retry timeout" (#3911),
+up to three times with a growing pause, or on a registry "429 Too Many Requests"
+(#7033, #7666), once; each on a budget of its own. Otherwise it exits with
+gcloud's own status. A fake `gcloud` on PATH plays each
 outcome from a script file, one line per call.
 """
 
@@ -51,7 +52,7 @@ _FAKE_GCLOUD = textwrap.dedent(
 
 
 class CloudBuildSubmitTest(unittest.TestCase):
-    def run_script(self, plan_lines, args=("builds-arg", "."), backoff_seconds=0):
+    def run_script(self, plan_lines, args=("builds-arg", "."), backoff_seconds=0, flightcontrol_backoff_seconds=0):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = pathlib.Path(tmp)
             bin_dir = tmp_path / "bin"
@@ -68,6 +69,7 @@ class CloudBuildSubmitTest(unittest.TestCase):
             env["FAKE_PLAN"] = str(plan)
             env["FAKE_CALLS"] = str(calls)
             env["CI_BUILD_RATE_LIMIT_BACKOFF_SECONDS"] = str(backoff_seconds)
+            env["CI_BUILD_FLIGHTCONTROL_BACKOFF_SECONDS"] = str(flightcontrol_backoff_seconds)
             result = subprocess.run(
                 ["bash", str(_SCRIPT), *args],
                 capture_output=True,
@@ -98,7 +100,7 @@ class CloudBuildSubmitTest(unittest.TestCase):
         self.assertEqual(len(calls), 2)
         self.assertEqual(calls[0], calls[1])
         self.assertIn(_RATE_LIMIT_WARNING, result.stdout)
-        self.assertIn("attempt 1 of 2", result.stdout)
+        self.assertIn("resubmit 1 of 1", result.stdout)
         self.assertIn("in 0s", result.stdout)
         # The first attempt's log still reaches the job.
         self.assertIn(_RATE_LIMIT, result.stdout)
@@ -128,20 +130,25 @@ class CloudBuildSubmitTest(unittest.TestCase):
         self.assertEqual(result.returncode, _GCLOUD_FAIL_EXIT)
         self.assertEqual(len(calls), 2)
 
-    def test_shared_retry_cap_between_flightcontrol_and_rate_limit(self):
-        # flightcontrol then rate limit: still capped at 2 attempts
-        result, calls = self.run_script(
-            [f"{_GCLOUD_FAIL_EXIT} {_FLIGHTCONTROL}", f"{_GCLOUD_FAIL_EXIT} {_RATE_LIMIT}", "0 never reached"]
-        )
-        self.assertEqual(result.returncode, _GCLOUD_FAIL_EXIT)
-        self.assertEqual(len(calls), 2)
+    def test_flightcontrol_and_rate_limit_spend_separate_budgets(self):
+        # One of each, in either order, is within both budgets.
+        for first, second in ((_FLIGHTCONTROL, _RATE_LIMIT), (_RATE_LIMIT, _FLIGHTCONTROL)):
+            with self.subTest(first=first[:20]):
+                result, calls = self.run_script(
+                    [f"{_GCLOUD_FAIL_EXIT} {first}", f"{_GCLOUD_FAIL_EXIT} {second}", "0 build ok"]
+                )
+                self.assertEqual(result.returncode, 0)
+                self.assertEqual(len(calls), 3)
+                self.assertIn(_RETRY_WARNING, result.stdout)
+                self.assertIn(_RATE_LIMIT_WARNING, result.stdout)
 
-        # rate limit then flightcontrol: still capped at 2 attempts
+    def test_a_rate_limit_after_flightcontrol_resubmits_still_gets_only_one(self):
         result, calls = self.run_script(
-            [f"{_GCLOUD_FAIL_EXIT} {_RATE_LIMIT}", f"{_GCLOUD_FAIL_EXIT} {_FLIGHTCONTROL}", "0 never reached"]
+            [f"{_GCLOUD_FAIL_EXIT} {_FLIGHTCONTROL}", f"{_GCLOUD_FAIL_EXIT} {_RATE_LIMIT}",
+             f"{_GCLOUD_FAIL_EXIT} {_RATE_LIMIT}", "0 never reached"]
         )
         self.assertEqual(result.returncode, _GCLOUD_FAIL_EXIT)
-        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(calls), 3)
 
     def test_a_near_miss_of_the_rate_limit_line_is_not_retried(self):
         near_miss = _RATE_LIMIT.replace("429 Too Many Requests", "404 Not Found")
@@ -168,11 +175,45 @@ class CloudBuildSubmitTest(unittest.TestCase):
         self.assertEqual(len(calls), 2)
         self.assertIn(_RATE_LIMIT_WARNING, result.stdout)
 
-    def test_a_second_flightcontrol_death_fails_without_a_third_submit(self):
-        result, calls = self.run_script(
-            [f"{_GCLOUD_FAIL_EXIT} {_FLIGHTCONTROL}", f"{_GCLOUD_FAIL_EXIT} {_FLIGHTCONTROL}", "0 never reached"]
-        )
+    def test_three_flightcontrol_deaths_are_each_submitted_again(self):
+        # One immediate resubmit was not enough: on 12-15 and 12-17 a publish
+        # died on it twice in a row (#3911).
+        result, calls = self.run_script([f"{_GCLOUD_FAIL_EXIT} {_FLIGHTCONTROL}"] * 3 + ["0 build ok"])
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(len(calls), 4)
+        self.assertEqual(result.stdout.count(_RETRY_WARNING), 3)
+        for n in (1, 2, 3):
+            self.assertIn(f"resubmit {n} of 3", result.stdout)
+
+    def test_a_fourth_flightcontrol_death_fails_without_a_fifth_submit(self):
+        result, calls = self.run_script([f"{_GCLOUD_FAIL_EXIT} {_FLIGHTCONTROL}"] * 4 + ["0 never reached"])
         self.assertEqual(result.returncode, _GCLOUD_FAIL_EXIT)
+        self.assertEqual(len(calls), 4)
+
+    def test_each_flightcontrol_resubmit_waits_longer(self):
+        # The Nth resubmit waits N times the backoff: 1s, then 2s.
+        start = time.monotonic()
+        result, calls = self.run_script(
+            [f"{_GCLOUD_FAIL_EXIT} {_FLIGHTCONTROL}"] * 2 + ["0 build ok"], flightcontrol_backoff_seconds=1
+        )
+        self.assertEqual(result.returncode, 0)
+        self.assertGreaterEqual(time.monotonic() - start, 3, "the two resubmits waited 1s and 2s")
+        self.assertIn("again in 1s", result.stdout)
+        self.assertIn("again in 2s", result.stdout)
+
+    def test_the_phrase_outside_an_error_line_is_not_retried(self):
+        # A log that only quotes the phrase (a test step echoing it, say) earns nothing.
+        quoted = "Step #1: #9 checking the retry for 'flightcontrol: exceeded retry timeout'"
+        result, calls = self.run_script([f"{_GCLOUD_FAIL_EXIT} {quoted}\\n{_OTHER_FAILURE}", "0 never reached"])
+        self.assertEqual(result.returncode, _GCLOUD_FAIL_EXIT)
+        self.assertEqual(len(calls), 1)
+        self.assertNotIn(_RETRY_WARNING, result.stdout)
+
+    def test_the_bare_phrase_line_beside_the_error_line_still_matches(self):
+        # A real publish log (12-17): the ERROR line, then the bare phrase.
+        real = f"{_FLIGHTCONTROL}\\nStep #1: flightcontrol: exceeded retry timeout"
+        result, calls = self.run_script([f"{_GCLOUD_FAIL_EXIT} {real}", "0 build ok"])
+        self.assertEqual(result.returncode, 0)
         self.assertEqual(len(calls), 2)
 
     def test_any_other_failure_is_not_retried(self):

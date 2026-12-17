@@ -926,8 +926,9 @@ readonly BUILD_ID_RE='^[0-9a-fA-F-]+$'
 # BUILD_FLIGHTCONTROL_BACKOFF_SECONDS, so the builder has time to recover. A
 # flake dies partway into the build, so three of them add about two builds'
 # time and six minutes of waiting to the smoke.
-# .github/scripts/cloud_build_submit.sh does the flightcontrol half for main's
-# publish, with its own bare-phrase match and one resubmit, and says why.
+# .github/scripts/cloud_build_submit.sh does the same for main's publish: the
+# same pattern, three resubmits and backoff, with the 429's one resubmit kept
+# on a budget of its own.
 readonly BUILD_FLIGHTCONTROL_ERROR="flightcontrol: exceeded retry timeout"
 readonly BUILD_FLIGHTCONTROL_PATTERN="ERROR:.*${BUILD_FLIGHTCONTROL_ERROR}"
 readonly BUILD_FLIGHTCONTROL_MAX_RESUBMITS=3
