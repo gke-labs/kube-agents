@@ -26,7 +26,7 @@ from typing import Any
 import pytest
 
 from devops_bench.agents import AGENTS, AgentResult
-from kube_agents_bench import board, card_wake, harness, model_time, transcript, worker_trajectory
+from kube_agents_bench import board, broker_vcs_request, card_wake, harness, model_time, transcript, worker_trajectory
 from kube_agents_bench import inject_transport as inject
 from kube_agents_bench.verifiers import ReplayCardVerifier
 from kube_agents_bench.cases import CaseSpec
@@ -2486,6 +2486,84 @@ def test_a_timing_file_that_will_not_write_leaves_the_run_alone(
     # The temp file does not outlive the failed replace.
     assert [p.name for p in tmp_path.iterdir()] == ([] if where == "missing-dir" else ["timing.json"])
     assert not target.is_file()
+
+
+# --- the scratch reads file (#9236) ------------------------------------------
+#
+# hack/ci-eval-pr.sh sets KUBE_AGENTS_SCRATCH_READS_FILE per repetition and
+# copies the file beside results.json. Recorded, never scored.
+
+
+def test_a_run_writes_its_scratch_reads_even_when_there_were_none(
+    stub_agent: _StubAgentServer, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """An empty list, not a missing file: absence says the run was not recorded."""
+    target = tmp_path / "scratch_reads.json"
+    monkeypatch.setenv("KUBE_AGENTS_SCRATCH_READS_FILE", str(target))
+    monkeypatch.setenv("AGENT_DELEGATION_TIMEOUT", "0")
+
+    result = KubeAgentsHarness().run("Provision operator agent in cluster mercury-09.")
+
+    assert not result.has_errors()
+    assert json.loads(target.read_text(encoding="utf-8")) == {"v": 1, "complete": True, "gaps": [], "ordered_by": "capture", "reads": []}
+
+
+def test_write_scratch_reads_records_the_runs_reads(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    target = tmp_path / "scratch_reads.json"
+    monkeypatch.setenv("KUBE_AGENTS_SCRATCH_READS_FILE", str(target))
+    trajectory = [
+        {"name": "terminal", "args": {"command": "cat /opt/data/scratch/fleet_versions.json"}, "result": "{}", "status": "completed"},
+    ]
+
+    harness._write_scratch_reads(AgentResult(output="", trajectory=trajectory))
+
+    assert json.loads(target.read_text(encoding="utf-8")) == {
+        "v": 1,
+        "complete": True,
+        "gaps": [],
+        "ordered_by": "capture",
+        "reads": [
+            {
+                "agent": None,
+                "task": None,
+                "tool": "terminal",
+                "op": "read",
+                "path": "/opt/data/scratch/fleet_versions.json",
+                "pattern": False,
+                "written_in_run": False,
+            }
+        ],
+    }
+
+
+def test_write_scratch_reads_writes_nothing_unset(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.delenv("KUBE_AGENTS_SCRATCH_READS_FILE", raising=False)
+    harness._write_scratch_reads(AgentResult(output="", trajectory=[]))
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_scratch_reads_write_that_raises_leaves_the_run_unchanged(
+    stub_agent: _StubAgentServer,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setenv("KUBE_AGENTS_SCRATCH_READS_FILE", str(tmp_path / "scratch_reads.json"))
+    monkeypatch.setenv("AGENT_DELEGATION_TIMEOUT", "0")
+    baseline = KubeAgentsHarness().run("Provision operator agent in cluster mercury-09.")
+
+    def _raises(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("the reader blew up")
+
+    monkeypatch.setattr(harness.scratch_reads, "record", _raises)
+    (tmp_path / "scratch_reads.json").unlink()
+    with caplog.at_level("WARNING", logger="kube_agents_bench.harness"):
+        result = KubeAgentsHarness().run("Provision operator agent in cluster mercury-09.")
+
+    assert not result.has_errors()
+    assert result.output == baseline.output and result.errors == baseline.errors
+    assert "the run's scratch reads were not written" in caplog.text and "the reader blew up" in caplog.text
+    assert not (tmp_path / "scratch_reads.json").exists()
 
 
 # --- the worker memory calls file (#1730) -------------------------------------
@@ -6018,6 +6096,33 @@ def test_run_stamps_the_wall_clock_start_on_the_stash(
     assert before <= snap.started_at <= after
 
 
+def test_run_takes_the_brokers_first_reading_for_a_profile_ask_alone(
+    monkeypatch: pytest.MonkeyPatch, stub_agent: _StubAgentServer
+) -> None:
+    """``broker_vcs_request`` compares its own reading with the one the harness
+    took before the prompt went out. Only a profile ask pays for that read; a
+    reading that failed is stashed as it came and fails nothing here."""
+    asked: list[str] = []
+    reading = {"counts": {}, "pods": {}, "ended": [], "gaps": ["could not list the broker pods: no cluster"]}
+
+    def first_reading(prompt: str) -> dict:
+        asked.append(prompt)
+        return reading
+
+    monkeypatch.setattr(broker_vcs_request, "first_reading", first_reading)
+
+    KubeAgentsHarness().run("Provision operator agent in cluster mercury-09.")
+    assert asked == []
+    assert transcript.get().broker_vcs_first is None
+
+    ask = "[bench:profile name=cluster project=p location=l cluster=c] Which write mode has this install?"
+    result = KubeAgentsHarness().run(ask)
+    assert asked == [ask]
+    assert transcript.get().broker_vcs_first == reading
+    # The api transport refuses a profile ask; the reading's gap is not that error.
+    assert "no cluster" not in " ".join(str(error) for error in result.errors)
+
+
 def test_an_errored_run_still_stamps_a_start(
     monkeypatch: pytest.MonkeyPatch, stub_agent: _StubAgentServer
 ) -> None:
@@ -8343,3 +8448,59 @@ def test_settle_reads_the_door_route_entry_as_no_front_door_action(monkeypatch: 
     harness.KubeAgentsHarness._settle(res, [], ["t_1"], board_messages=[body])
     assert res.has_errors()
     assert res.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
+
+
+# --- a board seeded for the run (#9417) --------------------------------------------
+
+# The pod's paths the in-pod scripts name, and the stand-in for its Hermes.
+_POD_DATA_ROOT = "/opt/data"
+_POD_HERMES_ROOT = "/opt/hermes"
+_POD_HERMES_PYTHON = "/opt/hermes/.venv/bin/python3"
+_FAKE_HERMES = Path(__file__).parent / "fixtures" / "fake_hermes"
+
+
+def test_a_seed_directive_fills_the_board_before_the_ask_and_leaves_it_for_the_grading(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``[bench:seed-done-cards count=<n>]`` opening a prompt files n done
+    cards on the agent's board before the ask, sends only the ask, and leaves
+    the cards there when ``run`` returns, because the grading counts the board
+    after that. The next run takes them off. The pod is a temporary data volume
+    every exec runs against, so nothing here knows how the seed is done."""
+
+    def pod_shell(script: str, timeout: float) -> str:
+        script = (script.replace(_POD_HERMES_PYTHON, sys.executable).replace(_POD_DATA_ROOT, str(tmp_path))
+                  .replace(_POD_HERMES_ROOT, str(_FAKE_HERMES)))
+        return subprocess.run(["sh", "-c", script], capture_output=True, text=True, timeout=60).stdout
+
+    def done_cards() -> int:
+        if not (tmp_path / "kanban.db").exists():
+            return 0
+        conn = sqlite3.connect(tmp_path / "kanban.db")
+        try:
+            return conn.execute("SELECT COUNT(*) FROM tasks WHERE status = 'done'").fetchone()[0]
+        finally:
+            conn.close()
+
+    import atexit
+    import signal
+
+    monkeypatch.setattr(atexit, "register", lambda fn: fn)
+    monkeypatch.setattr(signal, "signal", lambda _sig, _fn: signal.SIG_DFL)
+    monkeypatch.setattr(harness, "_agent_shell", pod_shell)
+    monkeypatch.setattr(harness, "_pod_start", lambda: (None, False))
+    seen: list[tuple[str, int]] = []
+
+    def fake_execute(self: Any, prompt: str, workspace_path: Any = None, **_kw: Any) -> AgentResult:
+        seen.append((prompt, done_cards()))
+        return AgentResult(output="241", trajectory=[])
+
+    monkeypatch.setattr(KubeAgentsHarness, "_execute", fake_execute)
+
+    result = KubeAgentsHarness().run("[bench:seed-done-cards count=241]\nHow many cards are done?")
+
+    assert not result.has_errors()
+    assert seen == [("How many cards are done?", 241)]
+    assert done_cards() == 241
+    KubeAgentsHarness().run("an ordinary ask")
+    assert seen[-1] == ("an ordinary ask", 0) and done_cards() == 0

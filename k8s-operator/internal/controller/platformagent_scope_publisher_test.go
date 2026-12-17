@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -100,6 +101,16 @@ func TestTheScopePublisherStaticObjects(t *testing.T) {
 		t.Errorf("ConfigMap %s carries data %v: server-side apply would reset the publisher's key", cm.Name, cm.Data)
 	}
 
+	listing := buildScopeClustersConfigMap(agent)
+	if listing.Name != "test-agent-scope-clusters" || listing.Data != nil || listing.BinaryData != nil {
+		t.Errorf("ConfigMap %s carries data: server-side apply would reset the publisher's listing", listing.Name)
+	}
+	if env := scopePublisherContainerEnv(agent); !slices.ContainsFunc(env, func(e corev1.EnvVar) bool {
+		return e.Name == scopePublisherClustersEnvVar && e.Value == "test-agent-scope-clusters"
+	}) {
+		t.Errorf("the publisher's env names no listing ConfigMap: %+v", env)
+	}
+
 	sa := buildScopePublisherServiceAccount(agent)
 	if sa.Name != "test-agent-scope-publisher" || sa.AutomountServiceAccountToken == nil || *sa.AutomountServiceAccountToken {
 		t.Errorf("ServiceAccount %s automount = %v, want false", sa.Name, sa.AutomountServiceAccountToken)
@@ -107,7 +118,7 @@ func TestTheScopePublisherStaticObjects(t *testing.T) {
 
 	role := buildScopePublisherRole(agent)
 	want := rbacv1.PolicyRule{APIGroups: []string{""}, Resources: []string{"configmaps"},
-		ResourceNames: []string{"test-agent-resolved-scope"}, Verbs: []string{"get", "patch"}}
+		ResourceNames: []string{"test-agent-resolved-scope", "test-agent-scope-clusters"}, Verbs: []string{"get", "patch"}}
 	if len(role.Rules) != 1 || !policyRulesEqual(role.Rules[0], want) {
 		t.Errorf("Role rules = %+v, want only %+v", role.Rules, want)
 	}
@@ -615,7 +626,7 @@ func TestTheReservedListNamesTheScopeBrokerVariables(t *testing.T) {
 
 func TestTheGatewayReadsTheResolvedScopeUnderNextOnly(t *testing.T) {
 	rule := rbacv1.PolicyRule{APIGroups: []string{""}, Resources: []string{"configmaps"},
-		ResourceNames: []string{"test-agent-resolved-scope"}, Verbs: []string{"get"}}
+		ResourceNames: []string{"test-agent-resolved-scope", "test-agent-scope-clusters"}, Verbs: []string{"get"}}
 	hasRule := func(role *rbacv1.Role) bool {
 		for _, r := range role.Rules {
 			if policyRulesEqual(r, rule) {
@@ -632,6 +643,9 @@ func TestTheGatewayReadsTheResolvedScopeUnderNextOnly(t *testing.T) {
 	env := buildA2AGatewayDeployment(agent).Spec.Template.Spec.Containers[0].Env
 	if got, found := brokerEnvValue(env, "A2A_RESOLVED_SCOPE_CONFIGMAP"); !found || got != "test-agent-resolved-scope" {
 		t.Errorf("A2A_RESOLVED_SCOPE_CONFIGMAP = %q (found %v)", got, found)
+	}
+	if got, found := brokerEnvValue(env, "A2A_SCOPE_CLUSTERS_CONFIGMAP"); !found || got != "test-agent-scope-clusters" {
+		t.Errorf("A2A_SCOPE_CLUSTERS_CONFIGMAP = %q (found %v)", got, found)
 	}
 
 	noMode := agent.DeepCopy()
@@ -1315,5 +1329,59 @@ func TestTheScopeClustersListedConditionIsCarriedAndRemoved(t *testing.T) {
 	setScopeClustersListedCondition(agent, nil, now)
 	if !scopeClustersListedConditionCurrent(agent, nil) {
 		t.Error("the condition was not removed")
+	}
+}
+
+// TestTheScopeClustersListedConditionReadsTheListingPointer (#9662): a pointer
+// to this agent's listing ConfigMap for this run reads Listed, whether or not
+// the document kept its own map; the publisher's overflow mark reads
+// ListingTooLarge; a pointer to another object or run is ignored, so the
+// document's own state decides.
+func TestTheScopeClustersListedConditionReadsTheListingPointer(t *testing.T) {
+	agent := scopePublisherAgent()
+	doc := func(extra string) map[string]string {
+		return map[string]string{scopeResolvedDataKey: `{"v":1,"resolvedAt":"2026-12-15T10:00:00Z","memberHash":"sha256:x","state":"ok","excludedProjects":[],"projects":[]` + extra + `}`}
+	}
+	ref := func(name, at string) string {
+		return `,"clustersRef":{"name":"` + name + `","resolvedAt":"` + at + `","sha256":"abc"}`
+	}
+	cases := map[string]struct {
+		data       map[string]string
+		wantStatus metav1.ConditionStatus
+		wantReason string
+	}{
+		"a pointer, the map dropped":     {data: doc(ref("test-agent-scope-clusters", "2026-12-15T10:00:00Z") + `,"clustersOmitted":3630`), wantStatus: metav1.ConditionTrue, wantReason: scopeClustersListedReasonListed},
+		"a pointer and the map":          {data: doc(ref("test-agent-scope-clusters", "2026-12-15T10:00:00Z") + `,"clusters":{}`), wantStatus: metav1.ConditionTrue, wantReason: scopeClustersListedReasonListed},
+		"an overflow, the map dropped":   {data: doc(`,"clustersListingOverflow":40000,"clustersOmitted":40000`), wantStatus: metav1.ConditionFalse, wantReason: scopeClustersListedReasonListingTooLarge},
+		"another object's pointer":       {data: doc(ref("somebody-else", "2026-12-15T10:00:00Z") + `,"clustersOmitted":5`), wantStatus: metav1.ConditionFalse, wantReason: scopeClustersListedReasonTooLarge},
+		"another run's pointer, the map": {data: doc(ref("test-agent-scope-clusters", "2026-12-14T10:00:00Z") + `,"clusters":{}`), wantStatus: metav1.ConditionTrue, wantReason: scopeClustersListedReasonListed},
+		"a pointer with no digest":       {data: doc(`,"clustersRef":{"name":"test-agent-scope-clusters","resolvedAt":"2026-12-15T10:00:00Z"},"clustersOmitted":5`), wantStatus: metav1.ConditionFalse, wantReason: scopeClustersListedReasonTooLarge},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			got := scopeClustersListedCondition(agent, tc.data)
+			if got == nil || got.Status != tc.wantStatus || got.Reason != tc.wantReason {
+				t.Fatalf("condition = %+v, want %s/%s", got, tc.wantStatus, tc.wantReason)
+			}
+		})
+	}
+}
+
+// TestTheAgentMountsTheListingOptionally (#9662): under next the agent
+// container mounts the listing ConfigMap read-only from an optional volume,
+// so a pod never waits for it, and the managed env names its file.
+func TestTheAgentMountsTheListingOptionally(t *testing.T) {
+	agent := scopePublisherAgent()
+	var vol *corev1.Volume
+	for _, v := range buildDefaultVolumes(agent) {
+		if v.Name == scopeClustersVolumeName {
+			vol = &v
+		}
+	}
+	if vol == nil || vol.ConfigMap == nil || vol.ConfigMap.Name != "test-agent-scope-clusters" || vol.ConfigMap.Optional == nil || !*vol.ConfigMap.Optional {
+		t.Fatalf("listing volume = %+v, want an optional ConfigMap volume of test-agent-scope-clusters", vol)
+	}
+	if len(vol.ConfigMap.Items) != 1 || vol.ConfigMap.Items[0].Key != scopeClustersDataKey {
+		t.Fatalf("listing volume items = %+v, want the one listing key", vol.ConfigMap.Items)
 	}
 }

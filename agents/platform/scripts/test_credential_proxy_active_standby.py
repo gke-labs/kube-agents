@@ -104,6 +104,7 @@ class ActiveStandbyLifecycleTest(unittest.TestCase):
             "broker_role",
             "slack_relay",
             "readings_sweep",
+            "proposal_listings",
             "policy",
             "enforce_read_only",
             "profile_task_writes",
@@ -121,6 +122,7 @@ class ActiveStandbyLifecycleTest(unittest.TestCase):
         CredentialProxyHandler.shutting_down.clear()
         CredentialProxyHandler.slack_relay = None
         CredentialProxyHandler.readings_sweep = None
+        CredentialProxyHandler.proposal_listings = None
         CredentialProxyHandler.metrics = ProxyMetrics()
         CredentialProxyHandler.profile_task_writes = credential_proxy.ProfileTaskWrites()
         CredentialProxyHandler.broker_role = credential_proxy.ROLE_BROKER
@@ -161,6 +163,7 @@ class ActiveStandbyLifecycleTest(unittest.TestCase):
         fake_slack = mock.Mock()
         fake_slack.undelivered.return_value = 0
         fake_sweep = mock.Mock()
+        fake_listing = mock.Mock()
         fake_relay = _FakeRelay(unsettled=0)
 
         lifecycle = BrokerLifecycle(
@@ -174,6 +177,7 @@ class ActiveStandbyLifecycleTest(unittest.TestCase):
                 activated.append(True),
                 setattr(CredentialProxyHandler, "slack_relay", fake_slack),
                 setattr(CredentialProxyHandler, "readings_sweep", fake_sweep),
+                setattr(CredentialProxyHandler, "proposal_listings", fake_listing),
             )
         )
 
@@ -229,6 +233,7 @@ class ActiveStandbyLifecycleTest(unittest.TestCase):
         self.assertEqual(BROKER_STATE_DRAINED, drain_resp["state"])
         fake_slack.stop_intake.assert_called_once_with()
         fake_sweep.stop.assert_called_once_with()
+        fake_listing.stop.assert_called_once_with()
         self.assertEqual((200, credential_proxy.HEALTHZ_PAYLOAD), _request(proxy_port, "GET", "/healthz"))
         self.assertEqual((200, credential_proxy.HEALTHZ_PAYLOAD), _request(health_port, "GET", "/healthz"))
         conflict_status, _ = _request(metrics_port, "POST", "/control/activate", auth)

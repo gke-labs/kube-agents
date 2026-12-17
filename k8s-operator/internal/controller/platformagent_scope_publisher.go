@@ -83,6 +83,21 @@ const (
 	// the agent writes can't point the scripts at a list it authored.
 	resolvedScopeFileEnvKey = "KUBEAGENTS_RESOLVED_SCOPE_FILE"
 
+	// The cluster listings' own ConfigMap (#9662): the publisher writes the
+	// listings there, gzip JSON under one binaryData key, and points to them
+	// from the document (its clustersRef: this object's name, the run's
+	// resolvedAt and a sha256 of the gzip bytes), so the listings no longer
+	// share the document's budget. Applied empty and owned like the resolved
+	// scope's, read by the gateway (A2A_SCOPE_CLUSTERS_CONFIGMAP) and mounted
+	// optional into the agent container for the helper scripts. A reader that
+	// can't read it, or whose bytes don't match the pointer, falls back to the
+	// document's own map, which the publisher keeps writing while it fits.
+	scopeClustersConfigMapSuffix = "-scope-clusters"
+	scopeClustersDataKey         = "scope-clusters.json.gz"
+	scopeClustersVolumeName      = "platform-agent-scope-clusters-vol"
+	scopeClustersDir             = "/etc/kube-agents-scope-clusters"
+	scopeClustersFileEnvKey      = "KUBEAGENTS_SCOPE_CLUSTERS_FILE"
+
 	scopePublisherSuffix    = "-scope-publisher"
 	scopePublisherComponent = "scope-publisher"
 	scopePublisherContainer = "scope-publisher"
@@ -95,6 +110,7 @@ const (
 
 	// The publisher container's env, read by scope_publisher.py.
 	scopePublisherConfigMapEnvVar       = "KUBEAGENTS_RESOLVED_SCOPE_CONFIGMAP"
+	scopePublisherClustersEnvVar        = "KUBEAGENTS_SCOPE_CLUSTERS_CONFIGMAP"
 	scopePublisherNamespaceEnvVar       = "POD_NAMESPACE"
 	scopePublisherBrokerURLEnvVar       = "CREDENTIAL_PROXY_URL"
 	scopePublisherBrokerTokenFileEnvVar = "CREDENTIAL_PROXY_TOKEN_FILE" // #nosec G101 -- Environment variable name, not a credential
@@ -150,6 +166,9 @@ const (
 	// a2aResolvedScopeConfigMapEnvVar tells the gateway which ConfigMap to
 	// read (its get rule on that one name is in buildA2AGatewayRole).
 	a2aResolvedScopeConfigMapEnvVar = "A2A_RESOLVED_SCOPE_CONFIGMAP"
+	// a2aScopeClustersConfigMapEnvVar names the cluster listings' ConfigMap
+	// (#9662) to the gateway, which reads it under the same Role.
+	a2aScopeClustersConfigMapEnvVar = "A2A_SCOPE_CLUSTERS_CONFIGMAP"
 
 	// a2aGatewayPodPolicyEnvVar is set on the operator by the chart, from the
 	// same helper that renders the kube-agents-a2a-gateway-pod admission
@@ -207,8 +226,12 @@ const (
 	// has not finished rolling out the template that confers the scope role,
 	// so no publisher Job starts (scopeBrokerServesPublisher).
 	scopeResolvedReasonBrokerNotReady = "ScopeBrokerNotReady"
-	// ScopeClustersListed says whether an ok resolved scope still carries its
-	// clusters map (#9649). scope_publisher.py drops the map when the document
+	// ScopeClustersListed says whether an ok resolved scope's cluster
+	// listings are available: in their own ConfigMap, which the document
+	// points to with clustersRef (#9662), or in the document's own clusters
+	// map (#9649). Past one ConfigMap the publisher writes no listing object
+	// and marks clustersListingOverflow (ListingTooLarge). Without a pointer,
+	// scope_publisher.py drops the in-document map when the document
 	// with it would exceed its budget (encode_document) and publishes the rows
 	// alone: admission is unchanged (ScopeResolved stays true), but the
 	// gateway's scopeClusters page then lists no cluster, so a delegating
@@ -220,6 +243,10 @@ const (
 	scopeClustersListedConditionType  = "ScopeClustersListed"
 	scopeClustersListedReasonListed   = "Listed"
 	scopeClustersListedReasonTooLarge = "TooLarge"
+	// ListingTooLarge: even the gzip listing would pass one ConfigMap, so the
+	// publisher wrote no listing object (#9662); the document's own map, if it
+	// fit, is all a reader has.
+	scopeClustersListedReasonListingTooLarge = "ListingTooLarge"
 	// scopeDocumentQuoteLimit bounds a document value the condition message
 	// quotes: the publisher's ConfigMap is not trusted to keep the message
 	// under the CRD's limit, and a status write over it fails whole.
@@ -233,6 +260,11 @@ const (
 // scopeResolvedConfigMapName is the resolved-scope ConfigMap's name.
 func scopeResolvedConfigMapName(agent *agentv1alpha1.PlatformAgent) string {
 	return agent.Name + scopeResolvedConfigMapSuffix
+}
+
+// scopeClustersConfigMapName is the cluster listings' ConfigMap's name.
+func scopeClustersConfigMapName(agent *agentv1alpha1.PlatformAgent) string {
+	return agent.Name + scopeClustersConfigMapSuffix
 }
 
 // scopePublisherName names the publisher's ServiceAccount, Role,
@@ -390,6 +422,19 @@ func buildResolvedScopeConfigMap(agent *agentv1alpha1.PlatformAgent) *corev1.Con
 	}
 }
 
+// buildScopeClustersConfigMap is the cluster listings' ConfigMap with no
+// data: the publisher owns the key, the operator the object (#9662).
+func buildScopeClustersConfigMap(agent *agentv1alpha1.PlatformAgent) *corev1.ConfigMap {
+	return &corev1.ConfigMap{
+		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "ConfigMap"},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      scopeClustersConfigMapName(agent),
+			Namespace: agent.Namespace,
+			Labels:    a2aLabels(agent, scopePublisherComponent),
+		},
+	}
+}
+
 // buildScopePublisherServiceAccount is the publisher's identity. Nothing is
 // mounted from it automatically: the publisher's pod projects its API token
 // and the cluster CA explicitly, and its broker token for the scope audience.
@@ -406,7 +451,8 @@ func buildScopePublisherServiceAccount(agent *agentv1alpha1.PlatformAgent) *core
 }
 
 // buildScopePublisherRole is the publisher's one grant: read and merge-patch
-// the resolved-scope ConfigMap, by name. No list, no create, no other object.
+// the resolved-scope ConfigMap and the cluster listings' ConfigMap, by name.
+// No list, no create, no other object.
 func buildScopePublisherRole(agent *agentv1alpha1.PlatformAgent) *rbacv1.Role {
 	return &rbacv1.Role{
 		TypeMeta: metav1.TypeMeta{APIVersion: "rbac.authorization.k8s.io/v1", Kind: "Role"},
@@ -418,7 +464,7 @@ func buildScopePublisherRole(agent *agentv1alpha1.PlatformAgent) *rbacv1.Role {
 		Rules: []rbacv1.PolicyRule{{
 			APIGroups:     []string{""},
 			Resources:     []string{"configmaps"},
-			ResourceNames: []string{scopeResolvedConfigMapName(agent)},
+			ResourceNames: []string{scopeResolvedConfigMapName(agent), scopeClustersConfigMapName(agent)},
 			Verbs:         []string{"get", "patch"},
 		}},
 	}
@@ -451,6 +497,7 @@ func scopePublisherContainerEnv(agent *agentv1alpha1.PlatformAgent) []corev1.Env
 	env := []corev1.EnvVar{
 		{Name: scopeFileEnvKey, Value: path.Join(scopeDir, scopeFileName)},
 		{Name: scopePublisherConfigMapEnvVar, Value: scopeResolvedConfigMapName(agent)},
+		{Name: scopePublisherClustersEnvVar, Value: scopeClustersConfigMapName(agent)},
 		{Name: scopePublisherNamespaceEnvVar, ValueFrom: &corev1.EnvVarSource{
 			FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.namespace"},
 		}},
@@ -770,10 +817,12 @@ func scopeResolvedCondition(agent *agentv1alpha1.PlatformAgent, data map[string]
 }
 
 // scopeClustersListedCondition is the ScopeClustersListed condition for the
-// document in data: True when an ok document carries its clusters map,
-// False/TooLarge when the publisher marked it as dropped for size
-// (clustersOmitted) and kept the rows (#9649), and nil otherwise: no ok
-// document this operator reads, or one with no listing at all.
+// document in data, for an ok document: True when it points to this agent's
+// listing ConfigMap for its own run (clustersRef, #9662) or carries its
+// clusters map; False/ListingTooLarge when the publisher marked the listing
+// object as over budget (clustersListingOverflow); False/TooLarge when it
+// dropped the map for size (clustersOmitted) with no pointer (#9649); and nil
+// otherwise: no ok document this operator reads, or one with no listing.
 func scopeClustersListedCondition(agent *agentv1alpha1.PlatformAgent, data map[string]string) *metav1.Condition {
 	raw, ok := data[scopeResolvedDataKey]
 	if !ok {
@@ -785,6 +834,10 @@ func scopeClustersListedCondition(agent *agentv1alpha1.PlatformAgent, data map[s
 		resolvedScopeDocument
 		Clusters        json.RawMessage `json:"clusters"`
 		ClustersOmitted json.RawMessage `json:"clustersOmitted"`
+		// The listing object's pointer and the publisher's overflow mark
+		// (#9662), each decoded on its own as the count is.
+		ClustersRef     json.RawMessage `json:"clustersRef"`
+		ListingOverflow json.RawMessage `json:"clustersListingOverflow"`
 	}
 	if json.Unmarshal([]byte(raw), &doc) != nil || doc.V != scopeDocumentVersion || doc.State != scopeStateOK {
 		return nil
@@ -797,6 +850,20 @@ func scopeClustersListedCondition(agent *agentv1alpha1.PlatformAgent, data map[s
 	// object. null, or any other value, is no map.
 	var entries map[string]json.RawMessage
 	hasMap := len(doc.Clusters) > 0 && json.Unmarshal(doc.Clusters, &entries) == nil && entries != nil
+	// A pointer counts only when it names this run (its resolvedAt is the
+	// document's) and the listing object: the operator doesn't read the
+	// listing's bytes, which each reader checks against the pointer's digest.
+	var ref struct {
+		Name       string `json:"name"`
+		ResolvedAt string `json:"resolvedAt"`
+		SHA256     string `json:"sha256"`
+	}
+	hasRef := len(doc.ClustersRef) > 0 && json.Unmarshal(doc.ClustersRef, &ref) == nil &&
+		ref.Name == scopeClustersConfigMapName(agent) && ref.ResolvedAt == doc.ResolvedAt && ref.SHA256 != ""
+	var overflow *int
+	if n := 0; len(doc.ListingOverflow) > 0 && string(doc.ListingOverflow) != "null" && json.Unmarshal(doc.ListingOverflow, &n) == nil && n >= 0 {
+		overflow = &n
+	}
 	condition := &metav1.Condition{
 		Type:               scopeClustersListedConditionType,
 		Status:             metav1.ConditionTrue,
@@ -805,6 +872,17 @@ func scopeClustersListedCondition(agent *agentv1alpha1.PlatformAgent, data map[s
 		ObservedGeneration: agent.Generation,
 	}
 	switch {
+	case hasRef:
+		condition.Message = "the resolved scope's cluster listings are in the ConfigMap " + ref.Name
+		return condition
+	case overflow != nil:
+		condition.Status = metav1.ConditionFalse
+		condition.Reason = scopeClustersListedReasonListingTooLarge
+		condition.Message = fmt.Sprintf("the cluster listings of %d projects would not fit one ConfigMap even compressed, so the publisher wrote no listing object", *overflow)
+		if !hasMap {
+			condition.Message += ": a delegating profile (the fleet-audit canaries) is offered no cluster to delegate to"
+		}
+		return condition
 	case omitted != nil:
 	case hasMap:
 		return condition
@@ -929,7 +1007,7 @@ func (r *PlatformAgentReconciler) reconcileScopePublisher(ctx context.Context, a
 		return scopePublisherOutcome{}, err
 	}
 	mayRun := scopePublisherMayRun(agent, owned)
-	objects := []client.Object{buildResolvedScopeConfigMap(agent)}
+	objects := []client.Object{buildResolvedScopeConfigMap(agent), buildScopeClustersConfigMap(agent)}
 	if mayRun {
 		apiCIDRs := r.apiServerEgressTargets(ctx, agent, false)
 		objects = append(objects,
@@ -1159,6 +1237,9 @@ func (r *PlatformAgentReconciler) removeScopePublisher(ctx context.Context, agen
 	}
 	if err := r.deleteA2AObjectIfOwned(ctx, agent, buildResolvedScopeConfigMap(agent), r.Client, nil); err != nil {
 		return fmt.Errorf("failed to remove the resolved-scope ConfigMap: %w", err)
+	}
+	if err := r.deleteA2AObjectIfOwned(ctx, agent, buildScopeClustersConfigMap(agent), r.Client, nil); err != nil {
+		return fmt.Errorf("failed to remove the scope clusters ConfigMap: %w", err)
 	}
 	return nil
 }

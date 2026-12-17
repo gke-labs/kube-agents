@@ -3,9 +3,11 @@ package gateway
 import (
 	"encoding/json"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
+	"github.com/gke-labs/kube-agents/a2a/lib/chattext"
 )
 
 // The plant route: POST /conversations/<key>/plant-report puts a report on
@@ -17,7 +19,9 @@ import (
 // (PostNotifyFrame), and is kept under a root the door mints, which the
 // caller names as the turn's replyTo; the turn then carries it as a
 // pushedReport part exactly as a turn under a card's report does
-// (Gateway.relayedReport).
+// (Gateway.relayedReport). A click on a planted report names the id of its
+// post (injectRequest.Clicked), and the door reads the root from its own
+// record of its plants (clickedRoot).
 //
 // Eval-only twice over. The route is on the inject door, which only an eval
 // install arms (A2A_INJECT_LISTEN and its token, rendered by the operator
@@ -34,6 +38,16 @@ const plantReportSuffix = "/plant-report"
 // (lib.ValidSubjectToken), so a turn's replyTo carries it, but never an id
 // the gateway gives a task, so a planted root names no task's chain.
 const plantRootPrefix = "planted-"
+
+// The 400s of a click through the door (injectRequest.Clicked), one for each
+// thing that the door refuses beside a malformed id.
+const (
+	injectClickReplyToError = "clicked goes with no replyTo: the clicked message names the report"
+	injectClickIntentError  = "clicked goes with no intent: a click on an option requests no change"
+	injectClickProfileError = "clicked goes with no profile and no parameters: a click continues the route of its conversation"
+	injectClickTextError    = `clicked goes with a fixed option reply as text: "apply" or "apply Option <letter>"`
+	injectClickNoPlantError = "clicked names no report that the plant route planted on this conversation"
+)
 
 // ReportKeeper keeps a planted report under its root, for the next human
 // turn naming that root, in a cache of its own apart from the reports the
@@ -104,14 +118,75 @@ func (a *InjectAdapter) handlePlantReport(w http.ResponseWriter, r *http.Request
 		return
 	}
 	root := plantRootPrefix + randHex(messageIDHexWidth)
-	// Kept first, then the entry: a reader that sees the entry can send the
-	// turn under it at once.
+	// Kept and recorded first, then the entry: a reader that sees the entry
+	// can send the turn under it, or the click on it, at once. notePlant
+	// runs as an argument of the post. This adapter's post returns no error
+	// today; if it did, the plant would stay kept and recorded with no
+	// transcript entry, and the record would drop it at its bound.
 	keeper.KeepPlantedReport(key, root, req.Text)
-	messageID, err := a.PostNotifyFrame(key, "", req.Text, root, true, false)
+	messageID, err := a.PostNotifyFrame(key, a.notePlant(key, root), req.Text, root, true, false)
 	if err != nil {
 		injectError(w, http.StatusInternalServerError, "transcript entry: "+err.Error())
 		return
 	}
 	a.log.Info("inject door planted a report", "conversation", key, "root", root, "bytes", len(req.Text))
 	writeJSON(w, http.StatusOK, plantReportResponse{Conversation: key, Root: root, MessageID: messageID})
+}
+
+// injectPlant is one plant in a conversation's record
+// (injectConversation.plants): the id of its post and the root that the door
+// minted for it.
+type injectPlant struct {
+	messageID string
+	root      string
+}
+
+// notePlant mints the id of a plant's post and records the plant under it
+// (injectConversation.plants). The record drops its oldest plant at its
+// bound.
+func (a *InjectAdapter) notePlant(key, root string) string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	conv := a.conversationLocked(key)
+	a.nextID = a.nextID + 1
+	messageID := injectMessageIDPrefix + strconv.Itoa(a.nextID)
+	conv.plants = append(conv.plants, injectPlant{messageID: messageID, root: root})
+	if len(conv.plants) > injectMaxEntries {
+		conv.plants = conv.plants[len(conv.plants)-injectMaxEntries:]
+	}
+	return messageID
+}
+
+// clickedRoot is the root of the plant that a click names
+// (injectRequest.Clicked), or the reason why the door refuses the click. The
+// door knows a plant from its own record alone, not from the form of a root:
+// a post of a turn, a post of the notify route and a plant of another
+// conversation are in no record of this conversation. The door asks the
+// report keeper nothing, so a click on a plant that the keeper forgot goes
+// on to the gateway. On the platform route its turn carries no report
+// (Gateway.relayedReport); on the session route the gateway opens no turn
+// for it (Gateway.unreportedOptionClick): the text of a click that the
+// door admits is a fixed option reply, so it is an option click there. A
+// plant can be clicked more than one time: the door keeps no claim on it.
+func (a *InjectAdapter) clickedRoot(key string, req injectRequest) (root, refusal string) {
+	switch {
+	case req.ReplyTo != "":
+		return "", injectClickReplyToError
+	case req.Intent != "":
+		return "", injectClickIntentError
+	case req.Profile != "" || len(req.Parameters) > 0:
+		return "", injectClickProfileError
+	case !chattext.IsOptionReply(req.Text):
+		return "", injectClickTextError
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if conv, ok := a.conversations[key]; ok {
+		for _, p := range conv.plants {
+			if p.messageID == req.Clicked {
+				return p.root, ""
+			}
+		}
+	}
+	return "", injectClickNoPlantError
 }

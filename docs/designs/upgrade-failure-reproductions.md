@@ -85,7 +85,7 @@ the seeded fleet on `main` holds for it. The fleet can carry a before-state only
     no scenario script; nothing on the fleet.
 25. [The target patch is withdrawn before the
     window](#25-the-target-patch-is-withdrawn-before-the-window): not reproduced; no scenario
-    script; `version-laggard` on seeded-b carries the running-patch half.
+    script; `version-offered-off-channel` on seeded-b carries the running-patch half.
 26. [A known issue in an add-on at the target
     version](#26-a-known-issue-in-an-add-on-at-the-target-version): not reproduced; no scenario
     script; nothing on the fleet.
@@ -450,8 +450,8 @@ Reproduction: none. Detection, where to look, mitigation and what reads it today
 Harness: none. The entry comes from the same support history; which patches a channel lists is
 the provider's, so no script plants a withdrawn target.
 
-Fleet: `version-laggard` on seeded-b holds the control plane at a patch the REGULAR channel has
-moved past, the rule's running-patch risk; no withdrawn target.
+Fleet: `version-offered-off-channel` on seeded-b asserts the control plane is on a patch the REGULAR
+channel has moved past, the rule's running-patch risk; no withdrawn target.
 
 Reproduction: none. Detection, where to look, mitigation and what reads it today: [catalogue entry
 25](upgrade-failure-catalogue.md#25-the-target-patch-is-withdrawn-before-the-window).

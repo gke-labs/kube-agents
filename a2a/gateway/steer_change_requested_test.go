@@ -52,13 +52,14 @@ func TestASteerIntoAChangeRequestedTaskIsRefused(t *testing.T) {
 		return ok && ref.ChangeRequested
 	})
 
+	since := lastUserMessage(t, r, conv)
 	r.adapter.inbox <- InboundMessage{Conversation: conv, Kind: "dm", AuthorID: "1001", MessageID: "m-b", Text: "and change the replicas too"}
 	waitFor(t, "the refusal", postedContaining(r, noticeSteerChangeRequested))
 	waitFor(t, "the audit line", loggedContaining(r, "steer refused", "rule="+ruleSteerChangeRequested, origin.TaskID))
 	if steersInto(t, r, "platform", origin) {
 		t.Fatal("the steer reached the change-requested task")
 	}
-	if got := steerAuthors(t, r, conv, origin.TaskID); len(got) != 0 {
+	if got := steerAuthorsAfterTurn(t, r, conv, origin.TaskID, since); len(got) != 0 {
 		t.Fatalf("a refused steer recorded its author: %+v", got)
 	}
 }
@@ -76,13 +77,14 @@ func TestAConsoleSteerIntoAChangeRequestedTaskIsRefused(t *testing.T) {
 		return ok && ref.ChangeRequested
 	})
 
+	since := lastUserMessage(t, r, conv)
 	r.adapter.inbox <- InboundMessage{Conversation: conv, Kind: "dm", Backend: consoleBackend, AuthorID: consoleAuthor, MessageID: "m-b", Text: "also delete the old branch"}
 	waitFor(t, "the refusal", postedContaining(r, noticeSteerChangeRequested))
 	waitFor(t, "the audit line", loggedContaining(r, "steer refused", "rule="+ruleSteerChangeRequested, origin.TaskID))
 	if steersInto(t, r, "platform", origin) {
 		t.Fatal("a console steer reached the change-requested task")
 	}
-	if got := steerAuthors(t, r, conv, origin.TaskID); len(got) != 0 {
+	if got := steerAuthorsAfterTurn(t, r, conv, origin.TaskID, since); len(got) != 0 {
 		t.Fatalf("a refused console steer recorded its author: %+v", got)
 	}
 }

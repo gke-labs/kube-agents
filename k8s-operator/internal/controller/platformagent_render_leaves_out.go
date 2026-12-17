@@ -76,7 +76,7 @@ func RenderLeavesOut(agent *agentv1alpha1.PlatformAgent, field string) bool {
 				source = j
 			}
 		}
-		for _, src := range InferenceKeySources(agent.Name, vols[i]) {
+		for _, src := range InferenceKeySources(vols[i]) {
 			if src.Source == source {
 				return true
 			}

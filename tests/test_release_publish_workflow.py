@@ -221,6 +221,16 @@ class ReleasePublishWorkflowTest(unittest.TestCase):
         step = self._step(_PUBLISH_JOB, "Package, Publish and Sign Helm Chart")
         self.assertEqual(step["env"]["GH_TOKEN"], "${{ secrets.GITHUB_TOKEN }}")
 
+    def test_buildx_and_the_ghcr_login_come_before_the_tag_step_that_stamps_digests(self):
+        """The tag step reads image digests with docker buildx imagetools from the
+        candidate registry (GHCR when CANDIDATE_REGISTRY_PREFIX is unset), so buildx
+        and the GHCR login must already be set up (#9408)."""
+        names = [step.get("name") for step in self.jobs[_PUBLISH_JOB]["steps"]]
+        tag = names.index("Create Git Tag")
+        self.assertEqual("true", self._step(_PUBLISH_JOB, "Create Git Tag")["env"]["RELEASE_STAMP_IMAGE_DIGESTS"])
+        self.assertLess(names.index("Set up Docker Buildx"), tag)
+        self.assertLess(names.index("Log in to GitHub Container Registry"), tag)
+
     def test_the_release_tag_and_github_release_use_release_bot_token(self):
         """Git tag and GitHub release creation require the release bot token to bypass rulesets."""
         tag_step = self._step(_PUBLISH_JOB, "Create Git Tag")

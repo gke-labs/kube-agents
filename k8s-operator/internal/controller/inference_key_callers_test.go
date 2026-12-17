@@ -461,7 +461,7 @@ func TestTheWebhookReservesTheOperatorsKeySecretNames(t *testing.T) {
 		t.Errorf("map Secret %q, the webhook reserves %q", callerKeysSecretName, agentv1alpha1.InferenceCallerKeysSecretName)
 	}
 	for _, class := range append(append([]string{inferenceKeyClassProbe}, installInferenceKeyClasses...), tierInferenceKeyClassName("read")) {
-		if name := inferenceKeySecretName(agent, class); !agentv1alpha1.IsInferenceKeySecretName(agent.Name, name) {
+		if name := inferenceKeySecretName(agent, class); !agentv1alpha1.IsInferenceKeySecretName(name) {
 			t.Errorf("the webhook doesn't reserve %s", name)
 		}
 	}

@@ -13,6 +13,7 @@ import (
 // address carries, and distinct addresses get distinct keys, the NUL
 // keeping ("a", "b/c") apart from ("a/b", "c").
 func TestReportKeyIsAValidKVKey(t *testing.T) {
+	t.Parallel()
 	valid := regexp.MustCompile(`^report\.[0-9a-f]{64}$`)
 	seen := map[string]ReportAddress{}
 	for _, a := range []ReportAddress{
@@ -41,6 +42,7 @@ func TestReportKeyIsAValidKVKey(t *testing.T) {
 // The order and the guards, with a Hermes session (the bridge's order) and
 // without one (the gateway's).
 func TestReportAddresses(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		key, session, replyTo string
 		want                  []ReportAddress
@@ -82,6 +84,7 @@ func TestReportAddresses(t *testing.T) {
 // The row's JSON field names are the ones another writer of the record
 // reads, and posted_at is RFC 3339.
 func TestReportRecordJSON(t *testing.T) {
+	t.Parallel()
 	at := time.Date(2026, 11, 23, 10, 4, 5, 123000000, time.UTC)
 	raw, err := json.Marshal(ReportRecord{Text: "t", Source: ReportSourceRelay, PostedAt: at, Conversation: "slack:C/1.2", Root: "", ChatID: "C", ThreadID: "1.2"})
 	if err != nil {

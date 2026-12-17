@@ -317,7 +317,8 @@ one's stay counted until the next restart, an over-count bounded by the proposal
 the process started, on a repository already past a thousand own proposals. The cache therefore
 holds the listing plus, on a truncated repository, every proposal that has surfaced since the
 process started. This is the only cross-request memory the design adds, and no answer the broker
-gives depends on it.
+gives depends on it. The broker's kept listing of open proposals is separate state that answers do
+depend on, with its own contract ([Repository scale, section 6.4](repository-scale.md#64-jobs-that-ask-the-same-question-share-one-answer)).
 
 **Publishing.** There are two readings, and each is all or nothing over the repositories that
 require it, which is every managed repository except one whose credential cannot name itself.

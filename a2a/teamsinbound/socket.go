@@ -295,7 +295,8 @@ func (m *socketMode) setCurrent(sock *socket) {
 	m.state.WithLabelValues(sock.geo).Set(1)
 }
 
-// clearCurrent drops sock as its geo's ready socket, if it still is.
+// clearCurrent drops sock as its geo's ready socket, if it still is, and
+// closes sock.done under the same lock setCurrent checks sock.ended under.
 func (m *socketMode) clearCurrent(sock *socket) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -303,6 +304,7 @@ func (m *socketMode) clearCurrent(sock *socket) {
 		delete(m.current, sock.geo)
 		m.state.WithLabelValues(sock.geo).Set(0)
 	}
+	close(sock.done)
 }
 
 // pauseFor waits d, or until ctx ends.
@@ -806,7 +808,8 @@ func (k *socket) wasRetired() bool {
 }
 
 // retire closes the socket from this side: after linger, and once every
-// call in flight has been answered. A socket that ends first is left alone.
+// call in flight has been answered. It returns once the reader has exited and
+// cleared the socket's state. A socket that ends first is left alone.
 func (k *socket) retire(linger time.Duration) {
 	k.retireOnce.Do(func() {
 		k.mu.Lock()
@@ -833,6 +836,7 @@ func (k *socket) retire(linger time.Duration) {
 		k.conn.close()
 		k.turnAway.Unlock()
 	})
+	<-k.done
 }
 
 // startSocket begins reading and pinging a connection that has completed
@@ -888,17 +892,16 @@ func (s *Server) readSocket(sock *socket) {
 	}
 }
 
-// socketEnded closes the connection, marks the socket done, and counts the
-// close unless this receiver retired the socket with no notice from
-// Microsoft.
+// socketEnded closes the connection, counts the close unless this receiver
+// retired the socket with no notice from Microsoft, clears readiness, and
+// marks the socket done.
 func (s *Server) socketEnded(sock *socket) {
 	_ = sock.conn.ws.Close()
-	close(sock.done)
-	s.socket.clearCurrent(sock)
 	code := sock.closingCode()
 	if code != "" || !sock.wasRetired() {
 		s.socket.closes.WithLabelValues(sock.geo, closeLabel(code)).Inc()
 	}
+	s.socket.clearCurrent(sock)
 }
 
 // dispatch acts on one call from Microsoft.

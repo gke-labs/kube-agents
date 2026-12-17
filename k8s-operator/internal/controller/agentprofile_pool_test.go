@@ -676,6 +676,10 @@ func TestGateOffRemovesThePoolsWhateverElseFails(t *testing.T) {
 // documented limit it stays inside Autopilot's 10Gi per pod, so a profile at
 // the limit still schedules.
 func TestTheWorkerFitsAutopilotUpToTheToolLimit(t *testing.T) {
+	// With the stager set, as on a cluster where the operator knows its
+	// digest: its emptyDir counts against the pod too (#9327).
+	SetStagerImage("registry.example/op@sha256:" + strings.Repeat("0", 64))
+	t.Cleanup(func() { SetStagerImage("") })
 	// A core-agent profile's pod adds the persona render's emptyDir.
 	for _, harness := range []string{"", coreAgentHarnessType} {
 		agent := a2aTestAgent()

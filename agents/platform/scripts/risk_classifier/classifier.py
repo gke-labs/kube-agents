@@ -134,6 +134,10 @@ _CRITICAL_EXACT_PATHS = frozenset(
         ".github/dependabot.yml",
         ".github/dependabot.yaml",
         ".github/copilot-instructions.md",
+        # The GitHub token minter's default per-repository policy path. The
+        # install's REF keeps the minter from reading it, and it stays
+        # critical if a deployment leaves REF unset.
+        ".github/minty.yaml",
         ".gitlab-ci.yml",
         ".gitlab-ci.yaml",
         ".woodpecker.yml",

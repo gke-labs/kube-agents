@@ -4,11 +4,10 @@
 # profile directory. This was a2a/profiles/chat.yaml, the spec block as a file;
 # the spec block below is unchanged, with the CRD wrapping added.
 #
-# The image references use the spec's placeholder idiom - nothing builds or
-# pulls them yet. Applied to a `mode: next` install, the operator renders this
-# profile's ServiceAccount, its bus identity and its agent card; nothing spawns
-# a pod from it until the gateway reads it for session pods. On a `today`
-# install it renders nothing.
+# The image references are placeholders: no shipped image carries a chat
+# persona. Applied, the operator renders this profile's ServiceAccount, its bus
+# identity, its agent card and its worker pool, and the profile dispatcher runs
+# its tasks.
 apiVersion: kubeagents.x-k8s.io/v1alpha1
 kind: AgentProfile
 metadata:
@@ -27,7 +26,7 @@ spec:
   harness:
     # The session worker: a harness speaking the headless CLI contract, wrapped
     # by the bus adapter.
-    image: <registry>/kube-agents/agent-worker:2026.08
+    image: <registry>/kube-agents/a2a-worker:2026.08
     model: model-default
     # A conversation turn is short. The long budgets belong to the profiles that
     # run remediation loops, not to the front door.

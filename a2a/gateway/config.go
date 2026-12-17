@@ -1057,6 +1057,10 @@ type Config struct {
 	// Gateway.checkScope reads for a target a folder, organization or selector
 	// reaches. Empty leaves such a target unconfirmed.
 	ResolvedScopeConfigMap string
+	// ScopeClustersConfigMap names the cluster listings' own ConfigMap
+	// (#9662, A2A_SCOPE_CLUSTERS_CONFIGMAP), read for the scopeClusters page
+	// when the resolved scope points to it; empty under an older operator.
+	ScopeClustersConfigMap string
 
 	// ProjectPlannerProfile is the profile the project memory recall serves
 	// (A2A_PROJECT_PLANNER_PROFILE, stripped): a task the gateway submits to
@@ -1257,6 +1261,7 @@ func FromEnv() (*Config, error) {
 		ScopeFile:              envOr("A2A_SCOPE_FILE", defaultScopeFile),
 		ManagementProject:      os.Getenv("A2A_MANAGEMENT_PROJECT"),
 		ResolvedScopeConfigMap: os.Getenv("A2A_RESOLVED_SCOPE_CONFIGMAP"),
+		ScopeClustersConfigMap: os.Getenv("A2A_SCOPE_CLUSTERS_CONFIGMAP"),
 		ScheduleCheck:          strings.EqualFold(strings.TrimSpace(os.Getenv("A2A_SCHEDULE_CHECK")), "true"),
 	}
 	cfg.ProjectPlannerProfile = strings.TrimSpace(os.Getenv("A2A_PROJECT_PLANNER_PROFILE"))
@@ -1918,7 +1923,7 @@ func (c *Config) sessionResources() corev1.ResourceRequirements {
 const envSessionHarness = "A2A_SESSION_HARNESS"
 
 // sessionHarnesses are the harnesses the gateway spawns session pods for.
-// Antigravity joins when its worker isolation lands.
+// Antigravity is experimental and internal only, and is not a session harness.
 var sessionHarnesses = map[string]bool{string(persona.CoreAgent): true}
 
 // clampDelegationRounds is the DelegationRoundsMax New keeps: unset is one, a

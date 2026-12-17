@@ -365,6 +365,20 @@ class ForgeBudget:
                 wait = REFUSAL_HOLD_SECONDS * REFUSAL_HOLD_GROWTH ** min(scope.refusals - 1, _GROWTH_STEPS_MAX)
             scope.refused_until = max(scope.refused_until, tick + min(wait, MAX_HOLD_SECONDS))
 
+    def above_reserve(self, key: QuotaKey) -> bool:
+        """Whether the forge reports more left of `key` than the reserve kept for priority 1.
+
+        False when the forge has reported no count for it, or the count's
+        window is over: nothing is reported then.
+        """
+        now, tick = self._clock(), self._monotonic()
+        with self._lock:
+            scope = self._scopes.get(key)
+            if scope is None:
+                return False
+            self._expire(scope, now, tick)
+            return scope.remaining is not None and scope.remaining > reserve(scope.limit)
+
     # ---- what an operator reads -------------------------------------------
 
     def calls(self) -> dict[tuple[int, str], int]:
@@ -704,6 +718,13 @@ class MeteredTransport:
         return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
 
 
+def quota_key(forge: Any, repo: str) -> QuotaKey:
+    """The main quota `repo`'s credential spends on `forge`: its host and scope."""
+    hosts = getattr(forge, "hosts", None) or ()
+    scope = getattr(forge, "quota_scope", None)
+    return QuotaKey(str(hosts[0] if hosts else forge.name), str(scope(repo)) if callable(scope) else "")
+
+
 def metered(budget: ForgeBudget | None, transport: Any, forge: Any, repo: str) -> Any:
     """`transport` counted against the quota `repo`'s credential spends on `forge`.
 
@@ -714,9 +735,7 @@ def metered(budget: ForgeBudget | None, transport: Any, forge: Any, repo: str) -
     """
     if budget is None:
         return transport
-    hosts = getattr(forge, "hosts", None) or ()
-    scope = getattr(forge, "quota_scope", None)
-    key = QuotaKey(str(hosts[0] if hosts else forge.name), str(scope(repo)) if callable(scope) else "")
+    key = quota_key(forge, repo)
     window = getattr(forge, "quota_window_seconds", None)
     resource_of = getattr(forge, "quota_resource", None)
     windows = getattr(forge, "quota_windows", None)

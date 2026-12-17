@@ -40,9 +40,16 @@ from ..base import (
     empty_repository,
     listing,
     newest_update_first,
+    STATUS_FAILURE,
+    STATUS_PENDING,
+    STATUS_SUCCESS,
+    combined_status_rows,
+    commit_status_answer,
+    commit_status_unread,
 )
 from ..credentials import Credential, StaticFileCredential
 from ..validate import (
+    LIST_CAP_FIELD,
     MAX_CONVERSATION_SIZE,
     MAX_STATUS_DESCRIPTION,
     repo_segments,
@@ -88,6 +95,23 @@ FORGE_PAGE_SIZE = 50
 # truncated. Bounded so a filter almost nothing matches cannot make one call
 # walk a whole tracker.
 MAX_LIST_PAGES = 20
+# The most rows one listing reads, which a listing that stopped at
+# `MAX_LIST_PAGES` reports as its `LIST_CAP_FIELD`.
+LIST_CAP_ROWS = FORGE_PAGE_SIZE * MAX_LIST_PAGES
+# The fields of a `proposal_list` answer.
+PROPOSALS_FIELD = "proposals"
+COUNT_FIELD = "count"
+TRUNCATED_FIELD = "truncated"
+
+# Gitea's commit-status states as the broker's: `error` and `warning` are not green.
+STATUS_STATES = {
+    STATUS_SUCCESS: STATUS_SUCCESS,
+    STATUS_PENDING: STATUS_PENDING,
+    STATUS_FAILURE: STATUS_FAILURE,
+}
+# The key Gitea's API carries a commit status's state under.
+STATUS_STATE_KEY = "status"
+
 # How many of a pull request's commits `proposal_commits` reads -- the same
 # ceiling GitHub and GitLab serve, so the verb answers the same depth.
 COMMIT_CAP = 250
@@ -139,6 +163,9 @@ class GiteaForge(Forge):
     cli = ""
     schemes = ("https", "http")
     accepts_port = True
+    # Every list is counted over what survives a filter, so a later page of
+    # `proposal_list` reads from the first forge page again (`_walk`).
+    list_rereads_pages = True
     error_overrides = ERROR_OVERRIDES
     acknowledges = True
     # Issues and pull requests carry labels; `label-ensure` creates them and
@@ -385,6 +412,25 @@ class GiteaForge(Forge):
         has been seen (truncated), or an empty batch confirms the end, or
         `MAX_LIST_PAGES` fetches have been spent (truncated).
         """
+        nodes, truncated, _ = GiteaForge._walk_to_cap(api, path, params, page=page, limit=limit, keep=keep)
+        return nodes, truncated
+
+    @staticmethod
+    def _walk_to_cap(
+        api: Callable,
+        path: str,
+        params: dict[str, Any],
+        *,
+        page: int,
+        limit: int,
+        keep: Callable[[dict], bool] | None = None,
+    ) -> tuple[list[dict], bool, bool]:
+        """`_walk`'s page and truncated flag, and whether it spent `MAX_LIST_PAGES`.
+
+        The third answer is true only when the walk stopped at its page cap:
+        the listing goes on past what one call reads, whether the caller's
+        page came back short or full.
+        """
         skip = (page - 1) * limit
         out: list[dict] = []
         for forge_page in range(1, MAX_LIST_PAGES + 1):
@@ -392,14 +438,14 @@ class GiteaForge(Forge):
                 "GET", path, params={**params, "page": forge_page, "limit": FORGE_PAGE_SIZE}
             ) or []
             if not batch:
-                return out[:limit], len(out) > limit
+                return out[:limit], len(out) > limit, False
             kept = [node for node in batch if keep is None or keep(node)]
             dropped = min(skip, len(kept))
             skip -= dropped
             out += kept[dropped:]
             if len(out) > limit:
-                return out[:limit], True
-        return out[:limit], True
+                return out[:limit], True, False
+        return out[:limit], True, True
 
     @staticmethod
     def _conversation_pages(api: Callable, path: str, limit: int) -> tuple[list, bool]:
@@ -534,11 +580,16 @@ class GiteaForge(Forge):
                     return False
                 return wanted <= {label.casefold() for label in item["labels"]}
 
-        nodes, truncated = self._walk(
+        nodes, truncated, capped = self._walk_to_cap(
             api, f"repos/{repo}/pulls", params, page=page, limit=limit, keep=keep
         )
         proposals = [translate.proposal(node) for node in nodes]
-        return {"proposals": proposals, "count": len(proposals), "truncated": truncated}
+        answer = {PROPOSALS_FIELD: proposals, COUNT_FIELD: len(proposals), TRUNCATED_FIELD: truncated}
+        if capped:
+            # The walk spent `MAX_LIST_PAGES`: the listing goes on past what
+            # one call reads, and no later page of it can be reached either.
+            answer[LIST_CAP_FIELD] = LIST_CAP_ROWS
+        return answer
 
     def _proposal_comments(
         self, api: Callable, repo: str, number: int, payload: dict
@@ -936,3 +987,25 @@ class GiteaForge(Forge):
                 "description": description,
             }
         }
+
+    def commit_status_get(self, api: Callable, repo: str, payload: dict) -> dict[str, Any]:
+        """From the combined status, which holds each context's newest status once."""
+        revision = validate_revision(payload.get("revision"), "revision")
+        context = validate_status_context(payload.get("context"))
+        # Only an empty page proves the end: see `_window`.
+        for page in range(1, MAX_LIST_PAGES + 1):
+            answer = api(
+                "GET",
+                f"repos/{repo}/commits/{revision}/status",
+                params={"page": page, "limit": FORGE_PAGE_SIZE},
+            )
+            rows = combined_status_rows(self.name, revision, answer)
+            # Counted as the forge sent them: a page of rows dropped here is not the empty page.
+            if not rows:
+                return {"status": None}
+            for node in rows:
+                if isinstance(node, dict) and node.get("context") == context:
+                    return commit_status_answer(
+                        revision, context, node.get(STATUS_STATE_KEY), STATUS_STATES, node.get("description")
+                    )
+        raise commit_status_unread(self.name, revision)

@@ -28,6 +28,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -408,6 +409,13 @@ func newBusStreamsRig(t *testing.T, replicas int, objs ...client.Object) *busStr
 		}).
 		Build()
 	r := &PlatformAgentReconciler{Client: rig.cl, APIReader: rig.cl, Scheme: setupScheme(), Recorder: rig.recorder}
+	// The rig's pods carry addresses nothing listens on. Left to the real
+	// reader, each read of a server's streams dials one and waits out
+	// a2aBusVarzTimeout; the outcome is the same unreadable server, three
+	// seconds later. A test that serves stream reports replaces this.
+	r.busServerStreams = func(_ context.Context, _ *agentv1alpha1.PlatformAgent, pod string) (map[string]a2aBusStreamCluster, error) {
+		return nil, fmt.Errorf("pod %s: the rig serves no stream reports", pod)
+	}
 	rig.poller = &BusStreamPoller{r: r, source: rig.source, now: func() time.Time { return rig.now },
 		streaks: map[types.UID]*busStreamStreak{}}
 	return rig
@@ -2251,5 +2259,24 @@ func TestAFailedDeleteSettlesUnderAStop(t *testing.T) {
 	}
 	if c := rig.condition(); c == nil || c.Reason != busStreamsReasonDidNotRestore || !strings.Contains(c.Message, "DIRECTORY") || strings.Contains(c.Message, "KV_cap") {
 		t.Fatalf("condition = %+v, want the stop naming DIRECTORY alone", c)
+	}
+}
+
+// TestTheRealStreamReaderRefusesAPodItCannotDial: the rig replaces the stream
+// reader, so this holds the real one's steps before the dial. A pod that does
+// not exist and a pod with no IP are each an error, with no request made.
+func TestTheRealStreamReaderRefusesAPodItCannotDial(t *testing.T) {
+	agent := a2aTestAgent()
+	pending := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "nats-pending", Namespace: agent.Namespace}}
+	cl := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(pending).Build()
+	r := &PlatformAgentReconciler{Client: cl, Scheme: setupScheme()}
+	if r.busServerStreams != nil {
+		t.Fatal("a new reconciler carries a stream reader seam; this test is of the real reader")
+	}
+	if _, err := r.readA2ABusServerStreams(context.Background(), agent, "nats-absent"); !apierrors.IsNotFound(err) {
+		t.Errorf("a pod that does not exist: err = %v, want NotFound", err)
+	}
+	if _, err := r.readA2ABusServerStreams(context.Background(), agent, pending.Name); err == nil || !strings.Contains(err.Error(), "has no IP yet") {
+		t.Errorf("a pod with no IP: err = %v, want the no-IP refusal", err)
 	}
 }

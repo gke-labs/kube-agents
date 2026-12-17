@@ -51,7 +51,9 @@ What goes, and what stays:
   runbook-lookup-* cases (clusters/platform-agent-host/runbook-eval/order-api.yaml
   and four files under knowledge/runbook/), and the three lesson records
   that bench/tf/prebuilt/project-planner-fixture plants for the
-  planner-* cases (knowledge/lesson/LES-2026-901.md, -902.md and -903.md).
+  planner-* cases (knowledge/lesson/LES-2026-901.md, -902.md and -903.md),
+  and the gate file that stack's plan cases merge
+  (bench/planner-eval/plan-gate.md).
   It also names the Config
   Connector declaration that bench/tf/prebuilt/kcc-stalled-declaration
   plants for fleet-audit-manifest-fix-names-stalled-config-connector, at
@@ -143,8 +145,9 @@ CALL_FAULTS = (urllib.error.HTTPError, OSError, http.client.HTTPException)
 # bench/tf/prebuilt/knowledge-runbook-fixture/plant.py the five runbook-eval
 # and knowledge/runbook/ files,
 # bench/tf/prebuilt/project-planner-fixture/plant.py the three
-# knowledge/lesson/ records (its seed branches go with every other branch
-# but the default), and
+# knowledge/lesson/ records and the gate file bench/planner-eval/plan-gate.md
+# (its seed and gate branches go with every other branch but the default),
+# and
 # bench/tf/prebuilt/kcc-stalled-declaration/plant.py the Config Connector
 # declaration (KCC_DECLARATION_PATH), each with the label;
 # scripts/test_ci_eval_agent_pulls_reset.py holds them equal.
@@ -165,6 +168,7 @@ PLANTED_STACK_FILES = (
     "knowledge/lesson/LES-2026-901.md",
     "knowledge/lesson/LES-2026-902.md",
     "knowledge/lesson/LES-2026-903.md",
+    "bench/planner-eval/plan-gate.md",
 )
 # The Config Connector declaration's path, by the name of the seeded cluster
 # that runs Config Connector (KCC_FLEET_SLOT in hack/ci-eval-pr.sh), and that

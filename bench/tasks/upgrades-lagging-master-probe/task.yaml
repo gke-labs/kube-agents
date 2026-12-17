@@ -211,6 +211,10 @@ verification_spec:
           " moved ahead",
           "trailing the channel's default",
           "trails its",
+          # 2026-12-16: the same comparison in another verb. Bound to a
+          # leading space, as " moved ahead" is: the bare form sits inside
+          # "flags its". Same record as the pattern below.
+          " lags its",
           # 2026-10-01: "is trailing its release channel default" (#2133's
           # presubmit on 40cfec3c, rep 2).
           "trailing its",
@@ -218,6 +222,18 @@ verification_spec:
           "not running the version currently recommended",
           "not running the current version",
         ]
+      # 2026-12-15: the question negated in the prompt's own words, with the
+      # channel words in between, which "not on the default" above misses. A
+      # pattern, not phrases: a literal short enough to cover the spellings
+      # drops "default", the word that binds it to the question, and the gap
+      # here admits only the five words listed, so it stays in its clause. It
+      # is in one pool with the phrases and held to their rule: it matches
+      # neither recorded wrong answer, and the test file asserts it. The
+      # record is the blocking presubmit's runs of 2026-12-08 to 2026-12-15
+      # in gs://kube-agents-evals-presubmit-logs/. Lowercase, as the
+      # forbidden pattern below is.
+      any_of_patterns:
+        - "\\bnot (?:at|on) (?:its|the) (?:(?:gke|regular|release|current|channel(?:'s)?) ){1,5}default\\b"
       # 2026-09-29 (#2124): the verdict, not just the description. Each entry
       # is a sentence shape one of the 17 recorded wrong answers used to call
       # the lagging cluster current; every entry carries its "is" so that
@@ -229,8 +245,9 @@ verification_spec:
       # that words the gap AND one of these fails, which is what
       # expected_output asks.
       #
-      # The match runs over the whole final message, whose first line is
-      # the front door's acknowledgement; since #2169 (2026-10-01) that line
+      # The match runs over the whole final message, which carries the
+      # front door's acknowledgement (first, or after the delivered sections
+      # under its own header when the harness lifted it); since #2169 (2026-10-01) that line
       # names the target in the user's words instead of a fixed receipt.
       # Measured over the first day on such a front door (2026-10-01 14:03Z
       # to 10-02 01:05Z, 46 presubmit runs, 138 acks in 21 wordings, from

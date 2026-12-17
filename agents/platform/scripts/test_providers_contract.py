@@ -44,6 +44,7 @@ from providers import (
     Forge,
     ForgeUnsupported,
     LabelsUnsupported,
+    ProposalStateUnread,
     batch_query,
 )
 from providers.credentials import (
@@ -130,6 +131,15 @@ SHAPES: dict[str, frozenset[str]] = {
 COMMENT_KINDS = frozenset({"issue", "review_comment", "review"})
 
 PROPOSAL_STATES = frozenset({"open", "closed", "merged"})
+
+# The two reads that the rule of an unattended write asks of an adapter
+# (docs/designs/unattended-write-permit.md, row 8). Not verbs, and no reading
+# of the sweep: a forge builds them or refuses.
+PROPOSAL_STATE_READS = ("branch_proposals", "proposal_armed_states")
+# Each (forge, read) that an adapter builds. Each other pair refuses.
+PROPOSAL_STATE_READS_BUILT: frozenset[tuple[str, str]] = frozenset(
+    {("github", "branch_proposals"), ("github", "proposal_armed_states")}
+)
 
 # The readings a sweep takes of a forge. Not agent verbs, so no forge lists
 # them in `verbs`, and every forge here ships a recording for each.
@@ -695,6 +705,46 @@ class ContractTest(unittest.TestCase):
                     getattr(Forge(), verb.replace("-", "_"))(Recorded([]), "acme/infra", {})
                 self.assertEqual(caught.exception.status, 501)
                 self.assertIn(verb, str(caught.exception))
+
+    def test_a_forge_that_does_not_read_a_proposals_states_refuses_and_gives_no_default(self):
+        from providers.base import PROPOSAL_STATE_UNREAD_CODE, StubForge
+
+        stub = StubForge("gitlab", ("gitlab.com",), "merge request", ["no token"])
+        forges = [("the base class", Forge()), ("a stub", stub)]
+        forges += [(name, forge) for name, forge, _directory in self.instances()]
+        # A pair of the list names an adapter of the image and one of the two
+        # reads, so no other pair drops out of the loop below.
+        for name, read in PROPOSAL_STATE_READS_BUILT:
+            self.assertIn(name, {cls.name for cls in AVAILABLE})
+            self.assertIn(read, PROPOSAL_STATE_READS)
+        for read in PROPOSAL_STATE_READS:
+            for name, forge in forges:
+                if (name, read) in PROPOSAL_STATE_READS_BUILT:
+                    continue
+                with self.subTest(read=read, forge=name):
+                    api = Recorded([])
+                    with self.assertRaises(ProposalStateUnread) as caught:
+                        getattr(forge, read)(api, "acme/infra", {"branch": "feature/x", "number": 7})
+                    # Not the class that a caller reads as "this forge has
+                    # nowhere to ask": a state that is not read is a refusal.
+                    self.assertNotIsInstance(caught.exception, ForgeUnsupported)
+                    self.assertEqual(403, caught.exception.status)
+                    self.assertEqual(PROPOSAL_STATE_UNREAD_CODE, caught.exception.fields["code"])
+                    self.assertIn(forge.name, str(caught.exception))
+                    # The refusal comes with no call to the forge.
+                    self.assertEqual([], api.calls)
+
+    def test_the_reads_of_a_proposals_states_are_no_verbs(self):
+        from providers.base import BROKER_VERBS, LIBRARY_VERBS
+
+        for read in PROPOSAL_STATE_READS:
+            verb = read.replace("_", "-")
+            with self.subTest(read=read):
+                for verbs in (READING_VERBS, COLLABORATION_VERBS, ISSUE_VERBS, BROKER_VERBS, LIBRARY_VERBS):
+                    self.assertNotIn(verb, verbs)
+                for name, forge, _directory in self.instances():
+                    self.assertNotIn(verb, forge.verbs, name)
+                    self.assertNotIn(verb, forge.capabilities("acme/infra")["verbs"], name)
 
     def test_proposal_list_by_author_returns_state_author_and_total(self):
         for name, forge, directory in self.instances():
