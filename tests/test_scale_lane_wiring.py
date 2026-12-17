@@ -318,7 +318,7 @@ _READS_ACCEPTED = ("pods", "pods events nodes", " pods  secrets ")
 #: A pattern of the script ends at the end of the value; every `case` line of a Go switch, read or not.
 _BASH_END_ANCHOR = "$"
 _GO_CASE_LINE = re.compile(r"^\s*case\b", re.MULTILINE)
-_GO_ENV_BOOL = re.compile(r'\tcase (?P<values>"[^\n]*"):\n\t\treturn (?P<result>true|false)\n')
+_GO_ENV_BOOL = re.compile(r'\tcase (?P<values>"[^"\\\n]*"(?:, "[^"\\\n]*")*):\n\t\treturn (?P<result>true|false)\n')
 _ENV_BOOL_FUNCTION = re.compile(r"^func envBoolOrDefault\(.*?^\}\n", re.MULTILINE | re.DOTALL)
 #: The note's sentence on what the cells' answers are, one per kind of sweep: no Secret read (the
 #: sentence the table always had), Secret reads alone, both.
