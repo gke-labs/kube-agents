@@ -368,6 +368,62 @@ class ReportTest(unittest.TestCase):
         (row,) = self.collect()["rerecords"]
         self.assertEqual((row["after"]["runs"], row["after"]["requests"]), (1, 2))
 
+    # ─── The served share per UTC day ────────────────────────────────────────
+
+    def per_day(self, days=3):
+        return {d["day"]: d["presubmits"] for d in self.collect(days=days)["per_day"]}
+
+    def test_a_day_with_replaying_runs_and_no_claims_shows_its_share(self):
+        yesterday = NOON - DAY
+        self.presubmit(yesterday, served=3, missed=1, seq=1)
+        self.presubmit(yesterday + HOUR, served=1, seq=2)
+        share = self.per_day()[day(yesterday)]
+        self.assertEqual((share["runs"], share["requests"], share["served_token_percent"]), (2, 5, 80.0))
+
+    def test_a_day_with_no_replaying_runs_has_no_share_not_zero(self):
+        self.presubmit(NOON - DAY, served=1)
+        share = self.per_day()[day(NOON - 2 * DAY)]
+        self.assertEqual((share["runs"], share["requests"], share["served_token_percent"]), (0, 0, None))
+
+    def test_the_per_day_share_skips_shadow_mode_and_other_kinds_lines(self):
+        self.presubmit(NOON - DAY, served=0, missed=4, mode="shadow", seq=1)
+        self.presubmit(NOON - DAY + HOUR, served=0, missed=4, kind="nightly", seq=2)
+        self.presubmit(NOON - DAY + 2 * HOUR, served=2, seq=3)
+        share = self.per_day()[day(NOON - DAY)]
+        self.assertEqual((share["runs"], share["served_token_percent"]), (1, 100.0))
+
+    def test_a_run_started_at_midnight_counts_on_the_day_it_starts(self):
+        midnight = NOON - 12 * HOUR
+        self.presubmit(midnight, served=1, seq=1)
+        self.presubmit(midnight - 1, served=0, missed=1, seq=2)
+        shares = self.per_day()
+        self.assertEqual((shares[day(midnight)]["runs"], shares[day(midnight)]["served_token_percent"]), (1, 100.0))
+        self.assertEqual((shares[day(midnight - 1)]["runs"], shares[day(midnight - 1)]["served_token_percent"]),
+                         (1, 0.0))
+        self.assertEqual(shares[day(midnight)]["end"], R.iso(NOON))
+
+    def test_a_build_on_the_day_and_a_side_is_read_once(self):
+        claimed = NOON - 6 * HOUR
+        self.rerecord(claimed, published_after=0)
+        build = self.presubmit(claimed + HOUR, served=2)
+        report = self.collect()
+        self.assertEqual(report["per_day"][-1]["presubmits"]["runs"], 1)
+        self.assertEqual(report["rerecords"][0]["after"]["runs"], 1)
+        self.assertEqual(len([text for text in self.segment_reads() if f"/{build}/" in text]), 1)
+
+    def test_the_days_and_the_sides_share_the_examined_cap(self):
+        claimed = NOON - 6 * HOUR
+        self.rerecord(claimed, published_after=0)
+        self.presubmit(NOON - DAY, served=1, seq=1)
+        self.presubmit(claimed + HOUR, served=1, seq=2)
+        old = R.MAX_BUILDS_EXAMINED
+        R.MAX_BUILDS_EXAMINED = 1
+        self.addCleanup(setattr, R, "MAX_BUILDS_EXAMINED", old)
+        report = self.collect()
+        per_day = {d["day"]: d["presubmits"] for d in report["per_day"]}
+        self.assertEqual((per_day[day(NOON)]["runs"], per_day[day(NOON - DAY)]["unread_builds"]), (1, 1))
+        self.assertEqual(report["rerecords"][0]["after"]["runs"], 1)
+
     # ─── Errors and output ───────────────────────────────────────────────────
 
     def test_a_read_error_names_its_class_and_phase_and_no_tool_text(self):
@@ -399,7 +455,10 @@ class ReportTest(unittest.TestCase):
         report = json.loads(out.getvalue())
         self.assertEqual(set(report), {"event", "now", "since", "days", "excluded", "window_hours", "per_day",
                                        "rerecords"})
-        self.assertEqual(set(report["per_day"][0]), {"day", "rerecords", "lease_seconds", R.RUNNING, R.NO_BUILD})
+        self.assertEqual(set(report["per_day"][0]), {"day", "rerecords", "lease_seconds", R.RUNNING, R.NO_BUILD,
+                                                     "presubmits"})
+        self.assertEqual(set(report["per_day"][0]["presubmits"]), {"start", "end", "runs", "requests",
+                                                                   "served_token_percent", "unread_builds"})
         self.assertEqual(set(report["rerecords"][0]), {"build", "claimed", "day", "root", "agent", "status",
                                                        "started", "finished", "lease_seconds", "published",
                                                        "before", "after"})
@@ -408,9 +467,11 @@ class ReportTest(unittest.TestCase):
 
     def test_text_output_shows_the_table_and_each_rerecord(self):
         build = self.rerecord(NOON - 6 * HOUR, run_seconds=5400, published_after=0)
+        self.presubmit(NOON - 2 * DAY, served=1)
         text = R.render(self.collect())
         self.assertIn(f"{day(NOON)}  1", text)
         self.assertIn("1h30m", text)
+        self.assertIn("100.0% (1 runs)", text)
         self.assertIn(build, text)
         self.assertIn(f"published {R.iso(NOON - 6 * HOUR)}", text)
 

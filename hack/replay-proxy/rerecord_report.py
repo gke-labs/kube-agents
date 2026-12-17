@@ -4,6 +4,13 @@ Read-only; nothing calls it. It answers whether the re-record job
 (hack/replay-proxy/README.md, "Re-recording after main's prompts move") earns
 its leases: run it over a week with the job on and a week with it off.
 
+Each UTC day's row also gives the served share over every replaying presubmit
+run started that day, whether or not anything re-recorded: that is the on/off
+comparison, since a week with the job off has no claims. The per-re-record
+sides below are the local before/after. Both are read the same way (the same
+line reader and filters, summarize, and one cache, examined cap and byte
+budget, below).
+
 A re-record is a claim, gs://<cache>/rerecord-claims/<build>.json, created in
 the last `--days` days: the gate writes one only on a tick that triggers,
 holding the lease, so a tick that stopped at the gate wrote none and is no
@@ -72,7 +79,8 @@ CLAIM_AGENT = "agent"
 # The served-share windows around a re-record's first publish record.
 BEFORE_HOURS = 24.0
 AFTER_HOURS = 24.0
-# Each presubmit build is read for its earliest FIRST_BYTES_PER_BUILD, or its
+# The per-day shares and the re-records' sides share these caps and one cache,
+# newest day first (Report.shares()). Each presubmit build is read for its earliest FIRST_BYTES_PER_BUILD, or its
 # whole first segment when that is larger (G.within: the collector closes one
 # at up to spool.SEGMENT_MAX_BYTES, and a segment is copied whole), and on only
 # when that holds a replay-mode line of the build: the shadow-mode lanes take no
@@ -140,6 +148,7 @@ OUT_RUNS = "runs"
 OUT_REQUESTS = "requests"
 OUT_SERVED_TOKEN_PERCENT = "served_token_percent"
 OUT_UNREAD_BUILDS = "unread_builds"
+OUT_PRESUBMITS = "presubmits"
 OUT_ERROR = "error"
 OUT_PHASE = "phase"
 
@@ -398,22 +407,31 @@ class Report:
             text += self.gate.read_segments([url for url, _ in rest])
         return BuildLines(lines=replay_lines(text, build))
 
-    def shares(self, rerecords: Sequence[Rerecord]) -> None:
-        """Fill each published re-record's before and after sides, cut at every other recording's first record."""
-        if not any(r.published is not None for r in rerecords):
-            return
-        recordings = self._phase(PHASE_RECORDINGS, self.gate.recordings)
-        cuts = set(recordings.started.values()) | {r.published for r in rerecords if r.published is not None}
-        now = self.clock()
+    def shares(self, rerecords: Sequence[Rerecord], since: float, now: float) -> Dict[str, Side]:
+        """Each UTC day's served share, by day, and each published re-record's before and after sides.
+
+        A re-record's sides are cut at every other recording's first record. The
+        days and the sides read through one cache, so a build is read once, under
+        one examined cap and one byte budget: newest day first, then the sides, so
+        past either the oldest builds go unread, counted wherever they fall.
+        """
+        days: Dict[str, Side] = {}
+        start = since - since % SECONDS_PER_DAY
+        while start <= now:
+            days[day_of(start)] = Side(start, min(start + SECONDS_PER_DAY, now))
+            start += SECONDS_PER_DAY
         sides: List[Tuple[Rerecord, Side, Side]] = []
-        for r in rerecords:
-            if r.published is None:
-                continue
-            previous, following = neighbours(r.published, cuts)
-            (b0, b1), (a0, a1) = windows(r.published, previous, following, now)
-            sides.append((r, Side(b0, b1), Side(a0, a1)))
-        since = min(side.start for _, side, _ in sides)
-        builds = self._phase(PHASE_PRESUBMITS, lambda: self.gate.presubmit_builds(since, G.Evidence()))
+        if any(r.published is not None for r in rerecords):
+            recordings = self._phase(PHASE_RECORDINGS, self.gate.recordings)
+            cuts = set(recordings.started.values()) | {r.published for r in rerecords if r.published is not None}
+            for r in rerecords:
+                if r.published is None:
+                    continue
+                previous, following = neighbours(r.published, cuts)
+                (b0, b1), (a0, a1) = windows(r.published, previous, following, now)
+                sides.append((r, Side(b0, b1), Side(a0, a1)))
+        earliest = min([side.start for _, side, _ in sides] + [side.start for side in days.values()])
+        builds = self._phase(PHASE_PRESUBMITS, lambda: self.gate.presubmit_builds(earliest, G.Evidence()))
         cache: Dict[str, BuildLines] = {}
 
         def lines_in(side: Side) -> List[BuildLines]:
@@ -427,9 +445,12 @@ class Report:
                 out.append(cache[build])
             return out
 
+        for stamp in sorted(days, reverse=True):
+            served_share(days[stamp], lines_in(days[stamp]))
         for r, before, after in sides:
             r.before = served_share(before, lines_in(before))
             r.after = served_share(after, lines_in(after))
+        return days
 
     # ─── The report ──────────────────────────────────────────────────────────
 
@@ -441,8 +462,8 @@ class Report:
         for r in rerecords:
             self.prow_build(r)
         self.first_publish(rerecords)
-        self.shares(rerecords)
-        return summary(rerecords, since, now, self.days)
+        days = self.shares(rerecords, since, now)
+        return summary(rerecords, since, now, self.days, days)
 
 
 def prow_time(doc: Dict[str, object]) -> float:
@@ -464,8 +485,10 @@ def side_map(side: Optional[Side]) -> Optional[Dict[str, object]]:
             OUT_SERVED_TOKEN_PERCENT: side.served_token_percent, OUT_UNREAD_BUILDS: side.unread_builds}
 
 
-def summary(rerecords: Sequence[Rerecord], since: float, now: float, days: int) -> Dict[str, object]:
-    """Per UTC day from `since` to `now`: re-records, lease time and builds running or missing; then each re-record."""
+def summary(rerecords: Sequence[Rerecord], since: float, now: float, days: int,
+            day_shares: Optional[Dict[str, Side]] = None) -> Dict[str, object]:
+    """Per UTC day from `since` to `now`: re-records, lease time, builds running or missing and the presubmits'
+    served share; then each re-record."""
     table: Dict[str, Dict[str, object]] = {}
 
     def row_of(stamp: str) -> Dict[str, object]:
@@ -476,6 +499,8 @@ def summary(rerecords: Sequence[Rerecord], since: float, now: float, days: int) 
     while day <= now:
         row_of(day_of(day))
         day += SECONDS_PER_DAY
+    for stamp, side in (day_shares or {}).items():
+        row_of(stamp)[OUT_PRESUBMITS] = side_map(side)
     rows = []
     for r in rerecords:
         entry = row_of(day_of(r.claimed))
@@ -512,10 +537,10 @@ def share(side: Optional[Dict[str, object]]) -> str:
 def render(report: Dict[str, object]) -> str:
     """The report as text: the per-day table, then a row per re-record."""
     lines = [f"Re-records since {report[OUT_SINCE]} ({report[OUT_DAYS]} days); {report[OUT_EXCLUDED]}.",
-             "day         re-records  lease     running  no build"]
+             "day         re-records  lease     running  no build  served share of replaying presubmits (runs)"]
     for d in report[OUT_PER_DAY]:  # type: ignore[union-attr]
         lines.append(f"{d[OUT_DAY]}  {d[OUT_RERECORDS]:<10}  {duration(d[OUT_LEASE_SECONDS]):<8}  {d[RUNNING]:<7}  "
-                     f"{d[NO_BUILD]}")
+                     f"{d[NO_BUILD]:<8}  {share(d.get(OUT_PRESUBMITS))}")
     rows = report[OUT_RERECORDS]
     if rows:
         hours = report[OUT_WINDOW_HOURS]
