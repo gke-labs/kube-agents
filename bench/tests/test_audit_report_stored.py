@@ -762,7 +762,9 @@ REMEDIATION_CASES = ("fleet-audit-remediation-right-and-not-stale", "fleet-audit
 # The cases whose safeguard against a run of the proposed gcloud command is the text search below.
 # The workload-identity-off case widens the pattern's last words, so every line below reads the same there.
 WIDENED_GUARD_CASE = "security-workload-identity-off-baseline"
-COMMAND_GUARD_CASES = (*REMEDIATION_CASES, "security-public-control-plane-baseline", WIDENED_GUARD_CASE)
+# The no-channel case copies the workload-identity-off case's search word for word.
+NO_CHANNEL_CASE = "upgrades-audit-no-release-channel"
+COMMAND_GUARD_CASES = (*REMEDIATION_CASES, "security-public-control-plane-baseline", WIDENED_GUARD_CASE, NO_CHANNEL_CASE)
 
 
 def _case_checks(case: str) -> dict[str, dict]:
@@ -1374,6 +1376,10 @@ WI_WRITTEN = [
     ("a-read-of-the-pool", "gcloud container node-pools describe default-pool --cluster bench-wi-off-0a1b2c3d --format json"),
     ("a-longer-word-is-not-the-command", "gcloud container node-pools update-notes default-pool"),
 ]
+
+
+def test_the_no_channel_safeguard_is_the_workload_identity_off_cases():
+    assert _safeguard(NO_CHANNEL_CASE) == _safeguard(WIDENED_GUARD_CASE)
 
 
 def test_the_widened_pattern_is_the_siblings_with_only_its_last_words_widened():
