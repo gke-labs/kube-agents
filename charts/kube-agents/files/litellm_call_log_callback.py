@@ -19,7 +19,13 @@ can be found here and its two ends compared:
 
 Each line carries the call ID, whether the call streamed, timings, a status,
 the finish reason (an enum word) and, for a failure, the exception's class
-name. The call ID is logged only in LiteLLM's own form, a UUID: LiteLLM takes a
+name. A successful answer that the provider gave its own reason for also carries
+that reason as enum words: `nativeFinishReason` (Gemini's `SAFETY` or `OTHER`,
+Anthropic's `refusal`), `blockReason` (Gemini's prompt block) and
+`safetyRatings` (the category, probability and `blocked` flag of each Gemini
+rating that is blocked or rated medium or high, at most eight). They are read
+from the response LiteLLM returns and, for a `content_filter` finish, from its
+raw answer, of which nothing else is kept. The call ID is logged only in LiteLLM's own form, a UUID: LiteLLM takes a
 caller's `x-litellm-call-id` request header as the ID, and a UUID can't carry a
 key or a message. No model name, since a refused request's model is what its
 caller wrote. Never a request or response body, a message, a header, a key, an
@@ -48,12 +54,25 @@ except ImportError:  # pragma: no cover
         pass
 
 # The only keys a line may hold.
-FIELDS = frozenset({"msg", "callId", "stream", "status", "upstreamMs", "startMs", "firstChunkMs", "endMs", "totalMs", "finishReason", "error"})
+FIELDS = frozenset({"msg", "callId", "stream", "status", "upstreamMs", "startMs", "firstChunkMs", "endMs", "totalMs", "finishReason",
+                    "nativeFinishReason", "blockReason", "safetyRatings", "error"})
 
 # LiteLLM's own call IDs are UUIDs; nothing else is logged.
 _CALL_ID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 _WORD = re.compile(r"^[a-z0-9_-]{1,64}$")
 _EXCEPTION = re.compile(r"^[A-Z][a-zA-Z0-9_]{0,63}$")
+# A provider's own reason or rating word: Gemini's `SAFETY` or `HARM_CATEGORY_HATE_SPEECH`,
+# Anthropic's `refusal`. No spaces, so no sentence fits.
+_ENUM = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,63}\Z")
+
+_CONTENT_FILTER = "content_filter"
+# The raw answer is parsed only for a filtered finish, which carries no text, and only this long.
+_ORIGINAL_RESPONSE_READ_LIMIT = 65536
+_SAFETY_RATINGS_LIMIT = 8
+# A rating not blocked is logged only at these probabilities.
+_NOTABLE_PROBABILITIES = frozenset({"MEDIUM", "HIGH"})
+_NATIVE_FINISH_REASON = "native_finish_reason"
+_SAFETY_RESULTS = "vertex_ai_safety_results"
 
 _CANCELLED_CALL_IDS_LIMIT = 1024
 _cancelled_call_ids: dict[str, None] = {}
@@ -85,6 +104,93 @@ def _finish_reason(response_obj: Any) -> str:
     except Exception:  # noqa: BLE001 -- no answer, or a shape this doesn't know: no reason
         return ""
     return _str(reason, _WORD)
+
+
+def _get(obj: Any, name: str) -> Any:
+    return obj.get(name) if isinstance(obj, dict) else getattr(obj, name, None)
+
+
+def _first(items: Any) -> Any:
+    return items[0] if isinstance(items, (list, tuple)) and items else None
+
+
+def _original_response(kwargs: dict[str, Any]) -> dict[str, Any]:
+    raw = kwargs.get("original_response")
+    if not isinstance(raw, str) or len(raw) > _ORIGINAL_RESPONSE_READ_LIMIT:
+        return {}
+    try:
+        body = json.loads(raw)
+    except ValueError:
+        return {}
+    return body if isinstance(body, dict) else {}
+
+
+def _ratings(groups: Any) -> list[Any]:
+    """Gemini's ratings, flat: LiteLLM keeps one list per candidate, and a stream one per chunk."""
+    if not isinstance(groups, (list, tuple)):
+        return []
+    out: list[Any] = []
+    for item in groups:
+        out.extend(item if isinstance(item, (list, tuple)) else [item])
+    return out
+
+
+def _safety_ratings(ratings: list[Any]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for rating in ratings:
+        if len(out) >= _SAFETY_RATINGS_LIMIT:
+            break
+        if not isinstance(rating, dict):
+            continue
+        category = _str(rating.get("category"), _ENUM)
+        probability = _str(rating.get("probability"), _ENUM)
+        blocked = rating.get("blocked") is True
+        if not category or not (blocked or probability in _NOTABLE_PROBABILITIES):
+            continue
+        entry: dict[str, Any] = {"category": category}
+        if probability:
+            entry["probability"] = probability
+        if blocked:
+            entry["blocked"] = True
+        if entry not in out:
+            out.append(entry)
+    return out
+
+
+def _provider_reasons(response_obj: Any, kwargs: dict[str, Any], finish_reason: str) -> dict[str, Any]:
+    """The provider's own finish reason, prompt block reason and notable safety ratings, where LiteLLM keeps them.
+
+    LiteLLM keeps a Gemini or Anthropic reason it maps to another word as the choice's
+    `provider_specific_fields.native_finish_reason`, and Gemini's ratings as the answer's
+    `vertex_ai_safety_results`. A Gemini answer it turns into a filtered finish keeps neither, so
+    for that finish the reasons come from the raw answer it logged as `original_response`.
+    """
+    out: dict[str, Any] = {}
+    try:
+        choice = _first(_get(response_obj, "choices"))
+        native = _str(_get(_get(choice, "provider_specific_fields"), _NATIVE_FINISH_REASON), _ENUM)
+        ratings = _ratings(_get(response_obj, _SAFETY_RESULTS)) or _ratings(_get(_get(response_obj, "_hidden_params"), _SAFETY_RESULTS))
+        block = ""
+        if finish_reason == _CONTENT_FILTER:
+            body = _original_response(kwargs)
+            candidate = _first(body.get("candidates"))
+            feedback = body.get("promptFeedback")
+            native = native or _str(_get(candidate, "finishReason") if isinstance(candidate, dict) else None, _ENUM)
+            if isinstance(feedback, dict):
+                block = _str(feedback.get("blockReason"), _ENUM)
+                ratings = ratings or _ratings(feedback.get("safetyRatings"))
+            if isinstance(candidate, dict):
+                ratings = ratings or _ratings(candidate.get("safetyRatings"))
+    except Exception:  # noqa: BLE001 -- a shape this doesn't know: no reasons
+        return out
+    if native:
+        out["nativeFinishReason"] = native
+    if block:
+        out["blockReason"] = block
+    rated = _safety_ratings(ratings)
+    if rated:
+        out["safetyRatings"] = rated
+    return out
 
 
 def _call_id(kwargs: dict[str, Any]) -> str:
@@ -142,6 +248,7 @@ def build_line(msg: str, kwargs: Any, response_obj: Any = None, start_time: Any 
             reason = _finish_reason(response_obj)
             if reason:
                 line["finishReason"] = reason
+            line.update(_provider_reasons(response_obj, kwargs, reason))
         if status == "failure":
             exc = kwargs.get("exception")
             name = type(exc).__name__ if isinstance(exc, BaseException) else ""
