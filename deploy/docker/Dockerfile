@@ -113,14 +113,24 @@ FROM --platform=$BUILDPLATFORM ${GOLANG_IMAGE}:${GOLANG_VERSION} AS watcher-buil
 ENV GOTOOLCHAIN=local
 ARG TARGETOS
 ARG TARGETARCH
+# go-fetch-retry runs a module fetch again on a transient Go module service
+# error (hack/go_fetch_retry.sh); verification is unchanged. The workflow's
+# step retry does not help here: a failed RUN keeps no module, so the retry
+# starts the download again from nothing and can meet the same outage (#9952).
+COPY --chmod=0755 hack/go_fetch_retry.sh /usr/local/bin/go-fetch-retry
 # go-licenses and identify_license at the versions hack/licenses/go.mod pins,
 # ahead of the sources so the layer caches.
 COPY hack/licenses/go.mod hack/licenses/go.sum /licenses/
-RUN go -C /licenses build -o /usr/local/bin/go-licenses github.com/google/go-licenses/v2 && \
-    go -C /licenses build -o /usr/local/bin/identify_license github.com/google/licenseclassifier/v2/tools/identify_license
-WORKDIR /workspace
-COPY k8s-operator/ /workspace/k8s-operator/
+RUN go-fetch-retry go -C /licenses build -o /usr/local/bin/go-licenses github.com/google/go-licenses/v2 && \
+    go-fetch-retry go -C /licenses build -o /usr/local/bin/identify_license github.com/google/licenseclassifier/v2/tools/identify_license
 WORKDIR /workspace/k8s-operator
+# The modules, ahead of the sources: the layer caches across source edits, and
+# the fetch is the last step here that reaches the network. GOPROXY=off after it
+# makes a module the download missed fail the build, not fetch with no retry.
+COPY k8s-operator/go.mod k8s-operator/go.sum ./
+RUN go-fetch-retry go mod download
+ENV GOPROXY=off
+COPY k8s-operator/ /workspace/k8s-operator/
 # Two binaries, one stage and one RUN: both are peer processes that
 # start-services.sh launches inside the credential-proxy sidecar, both come out
 # of the k8s-operator module already copied above, and a second RUN would buy a
@@ -149,13 +159,18 @@ FROM --platform=$BUILDPLATFORM ${GOLANG_IMAGE}:${GOLANG_VERSION} AS a2a-builder
 ENV GOTOOLCHAIN=local
 ARG TARGETOS
 ARG TARGETARCH
+# The same module fetch retry as watcher-builder above, for the same reason.
+COPY --chmod=0755 hack/go_fetch_retry.sh /usr/local/bin/go-fetch-retry
 # go-licenses at the version hack/licenses/go.mod pins, ahead of the sources
 # so its layer caches.
 COPY hack/licenses/go.mod hack/licenses/go.sum /licenses/
-RUN go -C /licenses build -o /usr/local/bin/go-licenses github.com/google/go-licenses/v2
-WORKDIR /workspace
-COPY a2a/ /workspace/a2a/
+RUN go-fetch-retry go -C /licenses build -o /usr/local/bin/go-licenses github.com/google/go-licenses/v2
 WORKDIR /workspace/a2a
+# The modules ahead of the sources, then GOPROXY=off, as in watcher-builder.
+COPY a2a/go.mod a2a/go.sum ./
+RUN go-fetch-retry go mod download
+ENV GOPROXY=off
+COPY a2a/ /workspace/a2a/
 RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} \
     go build -ldflags="-w -s" -o /workspace/bin/a2a ./cmd/a2a/ && \
     CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} \
