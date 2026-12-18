@@ -10,12 +10,14 @@ image registries: gke.gcr.io and regional gke-release mirrors, read read-only on
 all 36 readable pool host clusters, 2026-12-15).
 """
 
-import copy
 import contextlib
+import copy
 import io
 import json
 import os
 import pathlib
+import re
+import signal
 import tempfile
 import unittest
 
@@ -184,6 +186,13 @@ def iam_report(*finding_ids, details=(), unread=()):
     return {"schema_version": 1, "project": "p", "checks": {"iam": record}}
 
 
+def keep_process_state(test):
+    """pc.main installs a SIGTERM handler and sets a deadline for the whole process; put both back so no later
+    test or the runner inherits them."""
+    test.addCleanup(signal.signal, signal.SIGTERM, signal.getsignal(signal.SIGTERM))
+    test.addCleanup(pc._DEADLINE.__setitem__, 0, pc._DEADLINE[0])
+
+
 def check(cluster, verifier="v.py"):
     args = pc.parse(["--project", "p", "--verifier", verifier])
     c = pc.Check(args, cluster)
@@ -299,6 +308,54 @@ class LeftoverTest(_MismatchBase):
                 code, c = check(cl)
                 self.assertEqual(code, pc.EXIT_MISMATCH)
                 self.assertTrue(any("not fully read" in f for f in c.findings), c.findings)
+
+    def test_a_bound_calendar_role_it_could_not_read_fails_closed_unless_absent(self):
+        # The verifier files an unreadable bound role under its missing finding; only a NOT_FOUND means absent.
+        # The project id sits in the prefix and may hold a word like 404; only the quoted error decides.
+        p = "kube-agents-evals-404"
+        prefix = (f"The platform agent GSA is bound to projects/{p}/roles/kubeAgentsCalendarModeAdvice on {p}, "
+                  "but the role could not be read (")
+        for err, want in (("ERROR: (gcloud.iam.roles.describe) INVALID_ARGUMENT: bad", pc.EXIT_MISMATCH),
+                          ("File /creds.json was not found.", pc.EXIT_MISMATCH),
+                          ("ERROR: (gcloud.iam.roles.describe) NOT_FOUND: The role named x was not found.", pc.EXIT_CLEAN)):
+            with self.subTest(err=err):
+                cl = Cluster()
+                cl.iam_exit = 1
+                cl.iam_report = iam_report("iam/platform-gsa/missing/calendar-mode-advice-role",
+                                           details=[prefix + err + "), so the binding grants nothing"])
+                code, c = check(cl)
+                self.assertEqual(code, want, c.findings)
+
+    def test_the_verifiers_unreadable_role_detail_matches(self):
+        # Rebuild the detail from the verifier's own two f-string literals and run the pattern on it, so a change
+        # to either line (the "(" that opens the quoted error included) fails here.
+        source = (pathlib.Path(__file__).resolve().parents[2] / "scripts" / "verify_ci_pool_project.py").read_text()
+        m = re.search(r'f"(The platform agent GSA is bound to \{calendar_mode_role\}[^"\n]*)"\s*\n\s*f"([^"\n]*)"', source)
+        self.assertIsNotNone(m, "the verifier's unreadable-role detail moved")
+        template = m.group(1) + m.group(2)
+        detail = (template.replace("{calendar_mode_role}", "projects/p/roles/kubeAgentsCalendarModeAdvice")
+                  .replace("{project_id}", "p").replace("{err.strip()}", "ERROR: INVALID_ARGUMENT: bad"))
+        self.assertNotIn("{", detail, template)
+        self.assertTrue(pc.IAM_UNREADABLE_ROLE_DETAIL.match(detail), detail)
+        self.assertTrue(pc.unreadable_role(detail), detail)
+
+    def test_a_public_grant_is_never_ignored(self):
+        for finding in ("iam/public/missing", "iam/public/absent", "iam/public/workload-identity", "iam/public/missing/x"):
+            with self.subTest(finding=finding):
+                self.assertIsNone(pc.IAM_IGNORED_FINDING.match(finding))
+        self.assertTrue(pc.IAM_IGNORED_FINDING.match("iam/eval-runner/missing/network-planter-role"))
+
+    def test_ignored_iam_findings_are_written_to_the_report(self):
+        cl = Cluster()
+        cl.iam_exit = 1
+        cl.iam_report = iam_report("iam/platform-gsa/workload-identity", "iam/eval-runner/missing/network-planter-role")
+        report = os.path.join(tempfile.mkdtemp(), "r.json")
+        keep_process_state(self)
+        with contextlib.redirect_stdout(io.StringIO()):
+            code = pc.main(["--project", "p", "--verifier", "v.py", "--report", report], cl)
+        out = json.load(open(report))
+        self.assertEqual(code, pc.EXIT_CLEAN)
+        self.assertEqual(out["ignored_iam"], ["iam/platform-gsa/workload-identity", "iam/eval-runner/missing/network-planter-role"])
 
     def test_an_unread_iam_read_beside_ignored_findings_is_noted(self):
         cl = Cluster()
@@ -808,11 +865,7 @@ class HostPathTest(_MismatchBase):
 
 class TimeoutTest(unittest.TestCase):
     def setUp(self):
-        # pc.main installs a SIGTERM handler and sets a deadline for the whole
-        # process; put both back so no later test or the runner inherits them.
-        import signal
-        self.addCleanup(signal.signal, signal.SIGTERM, signal.getsignal(signal.SIGTERM))
-        self.addCleanup(pc._DEADLINE.__setitem__, 0, pc._DEADLINE[0])
+        keep_process_state(self)
 
     def test_a_timeout_between_checks_still_reports(self):
         import contextlib, io, os, tempfile

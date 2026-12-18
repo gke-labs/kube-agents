@@ -158,6 +158,22 @@ func TestSizesFromTheProfileFilesAndTheFlags(t *testing.T) {
 			t.Errorf("%s: %v, want %q", name, err, c.wantErr)
 		}
 	}
+	// A payload of exactly its limit is taken, the Pods' and the Secrets'.
+	for name, c := range map[string]struct {
+		body string
+		want fakeapiserver.Sizes
+	}{
+		"largest-payload.json":    {`{"nodes": 1, "pods": 1, "namespaces": 1, "services": 1, "events": 1, "pod_payload_bytes": 262144}`, fakeapiserver.Sizes{Nodes: 1, Pods: 1, Events: 1, PodPayloadBytes: fakeapiserver.MaxPodPayloadBytes}},
+		"largest-secret-pad.json": {`{"nodes": 1, "pods": 1, "namespaces": 1, "services": 1, "events": 1, "secrets": 1, "secret_payload_bytes": 131072}`, fakeapiserver.Sizes{Nodes: 1, Pods: 1, Events: 1, Secrets: 1, SecretPayloadBytes: fakeapiserver.MaxSecretPayloadBytes}},
+	} {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte(c.body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := (config{profilePath: path, nodes: unsetCount, pods: unsetCount, events: unsetCount}).sizes(); err != nil || got != c.want {
+			t.Errorf("%s: %+v, %v; want %+v", name, got, err, c.want)
+		}
+	}
 	for name, body := range map[string]string{
 		"unknown.json":   `{"nodes": 1, "pods": 1, "namespaces": 1, "services": 1, "events": 1, "node_count": 1}`,
 		"no-events.json": `{"nodes": 1, "pods": 1, "namespaces": 1, "services": 1}`,
