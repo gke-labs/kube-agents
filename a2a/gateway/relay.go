@@ -1539,7 +1539,7 @@ func (g *Gateway) relayTerminal(ctx context.Context, rec *SessionRecord, rs *rel
 				// the acknowledgement is followed by the plan and the
 				// report, which do. The stand-in for a non-text result is
 				// a notice, not an answer, and posts.
-				lineAnswered = g.answerOnLine(rec.Key, doneLine, answer)
+				lineAnswered = g.answerOnLine(rec.Key, doneLine, answer, taskID, ref.CorrelationID)
 			} else {
 				g.postMessage(rec.Key, answer)
 			}

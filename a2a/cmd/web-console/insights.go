@@ -200,12 +200,15 @@ type repositoryInfo struct {
 }
 
 type insightsResponse struct {
-	Model        modelInfo        `json:"model"`
-	Usage        usageInfo        `json:"usage"`
-	Identity     identityInfo     `json:"identity"`
-	Cluster      clusterInfo      `json:"cluster"`
-	Repositories []repositoryInfo `json:"repositories"`
-	Topology     string           `json:"topology,omitempty"`
+	Model    modelInfo    `json:"model"`
+	Usage    usageInfo    `json:"usage"`
+	Identity identityInfo `json:"identity"`
+	Cluster  clusterInfo  `json:"cluster"`
+	// Repositories is the head of the list (repositoriesPreview) and
+	// RepositoriesTotal the whole list's length.
+	Repositories      []repositoryInfo `json:"repositories"`
+	RepositoriesTotal int              `json:"repositories_total"`
+	Topology          string           `json:"topology,omitempty"`
 }
 
 // usageCache holds the last usage read. refresh serializes reads, so
@@ -240,10 +243,11 @@ func (s *server) handleInsights(w http.ResponseWriter, r *http.Request) {
 	topology := s.cachedTopology
 	s.reposMu.RUnlock()
 	writeJSON(w, http.StatusOK, insightsResponse{
-		Model:        s.currentModel(ctx),
-		Usage:        s.currentUsage(ctx),
-		Repositories: repos,
-		Topology:     topology,
+		Model:             s.currentModel(ctx),
+		Usage:             s.currentUsage(ctx),
+		Repositories:      repositoriesPreview(repos),
+		RepositoriesTotal: len(repos),
+		Topology:          topology,
 		Identity: identityInfo{
 			KubernetesServiceAccount: s.cfg.AgentKSA,
 			GCPServiceAccount:        s.cfg.AgentGSA,

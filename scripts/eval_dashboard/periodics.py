@@ -234,13 +234,17 @@ RECONCILE_DAILY_JOB = "ci-kube-agents-fleet-reconcile-daily"
 # The validated-capabilities lane's jobs (oss-test-infra: kube-agents-periodics.yaml),
 # by job number. Every job grades the whole suite at
 # VALIDATED_CAPABILITIES_REPETITIONS on its own leased project, so each is watched on
-# its own: six jobs make twelve runs a case a week.
-VALIDATED_CAPABILITIES_SLICE_COUNT = 6
+# its own: twelve jobs at one repetition make twelve runs a case a week, each from
+# a different project.
+VALIDATED_CAPABILITIES_SLICE_COUNT = 12
 VALIDATED_CAPABILITIES_JOB_PREFIX = "ci-kube-agents-validated-capabilities-"
 VALIDATED_CAPABILITIES_SLICE_JOBS = {
     n: f"{VALIDATED_CAPABILITIES_JOB_PREFIX}{n}" for n in range(1, VALIDATED_CAPABILITIES_SLICE_COUNT + 1)
 }
-VALIDATED_CAPABILITIES_REPETITIONS = 2
+VALIDATED_CAPABILITIES_REPETITIONS = 1
+# The notes' words for that count, so one repetition does not read "1 repetitions".
+VALIDATED_CAPABILITIES_REPETITIONS_WORDS = "1 repetition" if VALIDATED_CAPABILITIES_REPETITIONS == 1 else f"{VALIDATED_CAPABILITIES_REPETITIONS} repetitions"
+VALIDATED_CAPABILITIES_RUNS_WORDS = "1 run" if VALIDATED_CAPABILITIES_REPETITIONS == 1 else f"{VALIDATED_CAPABILITIES_REPETITIONS} runs"
 # A Sunday backup build that skips (its Saturday build already reached a
 # verdict) exits 0 and writes this artifact naming that Saturday build; the
 # reading follows it, so a red Saturday stays a note instead of reading as a
@@ -254,6 +258,9 @@ VALIDATED_CAPABILITIES_SCHEDULE = {"weekdays_utc": [6, 0], "hour_utc": 14}
 # A week between runs, plus a day: a Saturday run that never started (no
 # cron fire, no lease) and no Sunday backup reads STALE on the Monday.
 VALIDATED_CAPABILITIES_STALE_AFTER = timedelta(days=8)
+# The lane's publish periodic: after the weekend window it writes the Validated Capabilities list
+# (publish_validated_list.py publish) that the next release carries.
+VALIDATED_CAPABILITIES_PUBLISH_JOB = "ci-kube-agents-validated-capabilities-publish"
 # The inference-replay lane (oss-test-infra: kube-agents-periodics.yaml),
 # daily at 06:00 UTC; a day and a half, as for the daily reconcile.
 REPLAY_LANE_JOB = "ci-kube-agents-eval-replay-lane"
@@ -396,8 +403,8 @@ def _validated_capabilities_slice(slice_number: int, job: str) -> Periodic:
     return Periodic(
         job, f"validated-capabilities lane (job {slice_number})", VALIDATED_CAPABILITIES_STALE_AFTER, None,
         "Validated Capabilities lane", f"the validated-capabilities suite's weekly run on job {slice_number} is not recording", f"the validated-capabilities suite's weekly run on job {slice_number} is recording again",
-        f"runs on Saturday at 14:00 UTC, again on Sunday on Saturday's release unless Saturday's build reached a verdict, and on Rerun, grading the whole validated-capabilities suite (the task files carrying suite: validated-capabilities) at {VALIDATED_CAPABILITIES_REPETITIONS} repetitions against a GA release (the newest; Saturday's on the Sunday backup) on a leased pool project",
-        f"the validated-capabilities page's tests lose job {slice_number}'s {VALIDATED_CAPABILITIES_REPETITIONS} runs a week, and a forbidden write or an unrun check on the lane is a failed build nobody reads.",
+        f"runs on Saturday at 14:00 UTC, again on Sunday on Saturday's release unless Saturday's build reached a verdict, and on Rerun, grading the whole validated-capabilities suite (the task files carrying suite: validated-capabilities) at {VALIDATED_CAPABILITIES_REPETITIONS_WORDS} against a GA release (the newest; Saturday's on the Sunday backup) on a leased pool project",
+        f"the validated-capabilities page's tests lose job {slice_number}'s {VALIDATED_CAPABILITIES_RUNS_WORDS} a week, and a forbidden write or an unrun check on the lane is a failed build nobody reads.",
         f"{RUNBOOK_ROOT}docs/ci-pool-projects.md#59-the-validated-capabilities-lane",
         logs_root=EVAL_NIGHTLY_LOGS_ROOT,
         skip_marker=VALIDATED_CAPABILITIES_SKIP_MARKER,
@@ -455,6 +462,17 @@ WATCHED = (
         actionable_or_persistent=True,
     ),
     *(_validated_capabilities_slice(n, job) for n, job in VALIDATED_CAPABILITIES_SLICE_JOBS.items()),
+    # The lane's publish job: its list is read only by the next release's packaging, which warns and
+    # ships without one, so a red build (a lane build cut mid-grading, a failed read) reaches a person
+    # only through this note.
+    Periodic(
+        VALIDATED_CAPABILITIES_PUBLISH_JOB, "validated-capabilities list", VALIDATED_CAPABILITIES_STALE_AFTER, None,
+        "Validated Capabilities lane", "the Validated Capabilities list is not being published", "the Validated Capabilities list is being published again",
+        "runs on Monday at 12:00 UTC and on Rerun, writing the Validated Capabilities list for the release the lane graded last",
+        "releases keep carrying the last list that was published, or none, until the job runs green again.",
+        f"{RUNBOOK_ROOT}docs/ci-pool-projects.md#59-the-validated-capabilities-lane",
+        logs_root=EVAL_NIGHTLY_LOGS_ROOT,
+    ),
     # The inference-replay lane: it gates nothing and publishes no dashboard
     # data, so a red run (nothing to replay, a refused key, a proxy pod that
     # did not take the cache) reaches a person only through this note.

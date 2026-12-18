@@ -82,3 +82,56 @@ func TestAPI_TheAttachLogLineNamesTheSourceOfTheRow(t *testing.T) {
 		t.Fatalf("attach log lines = %q, want one with source=%s", attached, lib.IncidentSourceAlert)
 	}
 }
+
+// A reply under a report that the gateway relayed with an incident source
+// is attached as one under a relayed report with none: the prompt is the
+// same frame, nothing is looked up, and the source is on the log line of the
+// attach and nowhere in the prompt. A relayed report with no source logs an
+// empty source. The key is the one that the attach of a stored row uses, so
+// one word names the source on both paths.
+func TestAPI_TheRelayAttachLogLineNamesTheIncidentSourceOfThePart(t *testing.T) {
+	for name, source := range map[string]string{"the post of an alert run": lib.IncidentSourceAlert, "a report with no source": ""} {
+		t.Run(name, func(t *testing.T) {
+			_, url := startServer(t)
+			const report = "## checkout-gateway\n\nThe memory limit is too low."
+			store := newIncidentStore(t, map[[2]string]string{{"C0HOME", "1712.0002"}: "the stored copy"})
+			stub := newAPIStub(t, nil)
+			var logs lockedBuffer
+			startAPIBridge(t, url, stub, func(c *Config) {
+				c.RouteURL, c.RouteKey = store.srv.URL, "kv-key"
+				c.Logger = slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelInfo}))
+			})
+			c := gatewayClient(t, url)
+			relayed, err := lib.PushedReportPart(lib.PushedReport{Text: report, IncidentSource: source})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			submitParts(t, c, "task-relsrc", "ctx-relsrc", "slack:C0HOME/1712.0002", "why does that matter?", relayed)
+			if task := waitTerminal(t, c, "task-relsrc"); task.State != lib.StateCompleted {
+				t.Fatalf("state = %s, want completed", task.State)
+			}
+			want := incidentReplyOpen + report + incidentReplyClose + incidentReplyUser + "why does that matter?"
+			if calls := stub.seen(); len(calls) != 1 || calls[0].prompt != want {
+				t.Fatalf("API calls = %+v, want one with the frame of a relayed report that has no source:\n%q", calls, want)
+			}
+			if gets := store.seen(); len(gets) != 0 {
+				t.Fatalf("lookups = %+v, want none", gets)
+			}
+			var attached []string
+			for _, line := range strings.Split(logs.String(), "\n") {
+				if strings.Contains(line, "pushed report attached from the gateway's relay") {
+					attached = append(attached, line)
+				}
+			}
+			wantKey := "source=" + source
+			if source == "" {
+				// The text handler quotes an empty value.
+				wantKey = "source=\"\""
+			}
+			if len(attached) != 1 || !strings.Contains(attached[0], wantKey) {
+				t.Fatalf("attach log lines = %q, want one with %s", attached, wantKey)
+			}
+		})
+	}
+}

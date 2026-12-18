@@ -470,13 +470,45 @@ func TestTheLinesOfAChildTaskCarryTheTaskKeysOneTime(t *testing.T) {
 	}
 }
 
+// The line of an acknowledgement edit that does not land carries the id of
+// the task whose line it is and the correlation id that its caller holds for
+// the task, each one time.
+func TestTheLineOfAFailedAcknowledgementEditCarriesTheTaskKeysOneTime(t *testing.T) {
+	t.Parallel()
+	logs := &syncBuffer{}
+	r := startRigWithLogger(t, nil, slog.New(slog.NewJSONHandler(logs, nil)))
+	const conv, taskID, correlation = "discord:g1/thread-ack-keys", "task-ack-keys", "corr-ack-keys"
+	r.adapter.mu.Lock()
+	r.adapter.failEdits = 1
+	r.adapter.mu.Unlock()
+	if r.g.answerOnLine(conv, "line-1", OutMessage{Text: "acknowledged"}, taskID, correlation) {
+		t.Fatal("the edit landed; the test needs one that fails")
+	}
+	const failed = "editing the acknowledgement onto the task's line failed; posting it"
+	lines := taskLines(t, logs, taskID)[failed]
+	if len(lines) != 1 || lines[0][lib.LogKeyCorrelationID] != correlation || lines[0]["conversation"] != conv {
+		t.Errorf("the %q lines of %s = %v, want one with %s = %s", failed, taskID, lines, lib.LogKeyCorrelationID, correlation)
+	}
+}
+
 // logCall is one place of the package's source that passes log keys: a line
 // (Info, Warn, Error, Debug, Log), a logger made with With, a []any list of
 // keys and values, or an append to such a list.
 type logCall struct {
-	name  string   // "<file>: <function>: <message>", or With, list, append for the message
-	onLog bool     // a line on a variable named log: a logger handed down
-	keys  []string // as the source names them: lib.LogKeyTask, ratedLogKey(), correlationAttr(), otherTaskAttr(), or a literal with its quotes
+	fn     string   // the function that holds the call, also for a call in a closure of it
+	name   string   // "<file>: <function>: <message>", or With, list, append for the message
+	onLog  bool     // a line on a variable named log: a logger handed down
+	spread bool     // a line that takes its keys as a list: keys...
+	keys   []string // as the source names them: lib.LogKeyTask, ratedLogKey(), correlationAttr(), otherTaskAttr(), or a literal with its quotes
+	// The function names a task id: its source has an identifier taskID, or a
+	// field or a method TaskID (x.TaskID, or the key TaskID of a struct
+	// literal).
+	namesTaskID bool
+	// The list of a line that takes its keys as a list passes the task id:
+	// the list is a []any literal with the task id, a variable of the
+	// function whose values are such literals and appends to itself, or an
+	// append to one of them.
+	listHasTask bool
 	// The source of the value of each correlationAttr of the call: the
 	// function of a call, the root identifier of a field, the name of a
 	// variable, or a literal with its quotes.
@@ -487,13 +519,27 @@ type logCall struct {
 // has reports whether the call passes key.
 func (c logCall) has(key string) bool { return slices.Contains(c.keys, key) }
 
-// logCalls reads the package's non-test source and returns its logCalls,
-// and the position of each use of lib.LogKeyCorrelationID outside
-// correlationAttr. A call of correlationAttr or of otherTaskAttr among keys
-// and values is one argument, the attribute, named by its function.
-func logCalls(t *testing.T) (calls []logCall, plain []string) {
+// logCalls reads the non-test Go source of dir (the package's own is ".")
+// and returns its logCalls, and the position of each use of
+// lib.LogKeyCorrelationID outside correlationAttr. A call of correlationAttr
+// or of otherTaskAttr among keys and values is one argument, the attribute,
+// named by its function.
+//
+// faults is each place that the read finds where a logger in a variable
+// named log, in a function that names a task id, can come from another
+// source than a With that passes the task id: an assignment or a var
+// declaration of log with another value or with none of its own (no value,
+// or more names than values), a range clause or a parameter of a
+// function literal with the name log, and a call that hands a parameter
+// named log of such a function another value than a variable named log (of a
+// function that names a task id, or one that the caller makes only with such
+// a With). It is also each line of such a function in a form that the reader
+// does not name as a line (InfoContext, WarnContext, ErrorContext,
+// DebugContext, LogAttrs). The read is by name: a function is its name, with
+// no receiver.
+func logCalls(t *testing.T, dir string) (calls []logCall, plain, faults []string) {
 	t.Helper()
-	entries, err := os.ReadDir(".")
+	entries, err := os.ReadDir(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -560,16 +606,70 @@ func logCalls(t *testing.T) (calls []logCall, plain []string) {
 			}
 		}
 	}
+	isAnyList := func(lit *ast.CompositeLit) bool {
+		list, ok := lit.Type.(*ast.ArrayType)
+		return ok && name(list.Elt) == "any"
+	}
+	// litHasTask reports whether a []any literal of keys and values passes the task id.
+	litHasTask := func(lit *ast.CompositeLit) bool {
+		var c logCall
+		pairs(&c, lit.Elts, 0)
+		return c.has("lib.LogKeyTask") || c.has("ratedLogKey()")
+	}
 	fset := token.NewFileSet()
+	sources := map[string]*ast.File{}
+	// namesTaskID is the functions whose source has an identifier taskID, or
+	// a field or a method TaskID. logParams is the place of the parameter
+	// named log of each such function that has one.
+	namesTaskID := map[*ast.FuncDecl]bool{}
+	logParams := map[string][]int{}
 	for _, entry := range entries {
 		file := entry.Name()
 		if !strings.HasSuffix(file, ".go") || strings.HasSuffix(file, "_test.go") {
 			continue
 		}
-		parsed, err := parser.ParseFile(fset, file, nil, 0)
+		parsed, err := parser.ParseFile(fset, filepath.Join(dir, file), nil, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
+		sources[file] = parsed
+		for _, decl := range parsed.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok {
+				continue
+			}
+			ast.Inspect(fn, func(n ast.Node) bool {
+				switch x := n.(type) {
+				case *ast.Ident:
+					namesTaskID[fn] = namesTaskID[fn] || x.Name == "taskID"
+				case *ast.SelectorExpr:
+					namesTaskID[fn] = namesTaskID[fn] || x.Sel.Name == "TaskID"
+				case *ast.KeyValueExpr:
+					namesTaskID[fn] = namesTaskID[fn] || name(x.Key) == "TaskID"
+				}
+				return true
+			})
+			at := 0
+			for _, field := range fn.Type.Params.List {
+				for _, param := range field.Names {
+					if param.Name == "log" && namesTaskID[fn] {
+						logParams[fn.Name.Name] = append(logParams[fn.Name.Name], at)
+					}
+					at++
+				}
+				if len(field.Names) == 0 {
+					at++
+				}
+			}
+		}
+	}
+	files := make([]string, 0, len(sources))
+	for file := range sources {
+		files = append(files, file)
+	}
+	slices.Sort(files)
+	for _, file := range files {
+		parsed := sources[file]
 		for _, decl := range parsed.Decls {
 			fn, ok := decl.(*ast.FuncDecl)
 			if !ok || fn.Name.Name != "correlationAttr" {
@@ -584,16 +684,144 @@ func logCalls(t *testing.T) (calls []logCall, plain []string) {
 				continue
 			}
 			in := file + ": " + fn.Name.Name + ": "
+			// The variables of the function whose values are []any literals
+			// that pass the task id, and appends to the variable itself. A
+			// variable is its name: the read does not know a second variable
+			// of the same name in a closure. A name that gets a value that
+			// the function does not write is no such variable: a parameter or
+			// a result of the function or of a function literal, a range
+			// variable, and a var declaration with no value of its own.
+			taskLists := map[string]bool{}
+			// Whether the function makes a logger in a variable named log,
+			// and each value of that variable is a With that passes the task id.
+			makesLog, logHasTask := false, true
+			// notFilled marks a name that gets a value that the function
+			// does not write: it is no list with the task id, and the name
+			// log is no logger that the function makes only with such a With.
+			notFilled := func(v string) {
+				taskLists[v] = false
+				if v == "log" {
+					logHasTask = false
+				}
+			}
+			// declared marks each name of the parameters or of the results
+			// of a signature.
+			declared := func(fields *ast.FieldList) {
+				if fields == nil {
+					return
+				}
+				for _, field := range fields.List {
+					for _, v := range field.Names {
+						notFilled(v.Name)
+					}
+				}
+			}
+			declared(fn.Type.Params)
+			declared(fn.Type.Results)
+			fault := func(at token.Pos, what string) {
+				if namesTaskID[fn] {
+					faults = append(faults, fset.Position(at).String()+": "+what)
+				}
+			}
+			// assign reads one value that the variable v of the function gets.
+			assign := func(at token.Pos, v string, value ast.Expr) {
+				if v == "log" {
+					var with logCall
+					if called(value) == "With" {
+						pairs(&with, value.(*ast.CallExpr).Args, 0)
+					}
+					makesLog = true
+					if !with.has("lib.LogKeyTask") && !with.has("ratedLogKey()") {
+						logHasTask = false
+						fault(at, "a variable named log gets a value that is no call of With with the task id; a line on it has the keys of its logger alone")
+					}
+				}
+				lit, isLit := value.(*ast.CompositeLit)
+				call, isCall := value.(*ast.CallExpr)
+				switch all, seen := taskLists[v]; {
+				case isLit && isAnyList(lit):
+					taskLists[v] = litHasTask(lit) && (all || !seen)
+				case isCall && name(call.Fun) == "append" && len(call.Args) > 0 && name(call.Args[0]) == v:
+					// An append to the variable itself keeps its keys.
+				default:
+					taskLists[v] = false
+				}
+			}
+			ast.Inspect(fn, func(n ast.Node) bool {
+				switch x := n.(type) {
+				case *ast.AssignStmt:
+					for i, lhs := range x.Lhs {
+						var value ast.Expr
+						if len(x.Rhs) == len(x.Lhs) {
+							value = x.Rhs[i]
+						}
+						if v, ok := lhs.(*ast.Ident); ok {
+							assign(x.Pos(), v.Name, value)
+						}
+					}
+				case *ast.ValueSpec:
+					for i, v := range x.Names {
+						var value ast.Expr
+						if len(x.Values) == len(x.Names) {
+							value = x.Values[i]
+						}
+						assign(v.Pos(), v.Name, value)
+					}
+				case *ast.RangeStmt:
+					for _, bound := range []ast.Expr{x.Key, x.Value} {
+						if v, ok := bound.(*ast.Ident); ok {
+							notFilled(v.Name)
+						}
+					}
+					if name(x.Key) == "log" || name(x.Value) == "log" {
+						fault(x.Pos(), "a range clause makes a variable named log; the rule does not read its logger")
+					}
+				case *ast.FuncLit:
+					declared(x.Type.Params)
+					declared(x.Type.Results)
+					for _, field := range x.Type.Params.List {
+						for _, param := range field.Names {
+							if param.Name == "log" {
+								fault(param.Pos(), "a function literal has a parameter named log; the rule does not read its logger")
+							}
+						}
+					}
+				}
+				return true
+			})
+			var listHasTask func(list ast.Expr) bool
+			listHasTask = func(list ast.Expr) bool {
+				switch l := list.(type) {
+				case *ast.CompositeLit:
+					return isAnyList(l) && litHasTask(l)
+				case *ast.Ident:
+					return taskLists[l.Name]
+				case *ast.CallExpr:
+					return name(l.Fun) == "append" && len(l.Args) > 0 && listHasTask(l.Args[0])
+				}
+				return false
+			}
 			ast.Inspect(fn, func(n ast.Node) bool {
 				switch x := n.(type) {
 				case *ast.CompositeLit:
-					if list, ok := x.Type.(*ast.ArrayType); ok && name(list.Elt) == "any" {
-						c := logCall{name: in + "list", pos: fset.Position(x.Pos()).String()}
+					if isAnyList(x) {
+						c := logCall{fn: fn.Name.Name, name: in + "list", pos: fset.Position(x.Pos()).String()}
 						pairs(&c, x.Elts, 0)
 						calls = append(calls, c)
 					}
 				case *ast.CallExpr:
-					c := logCall{pos: fset.Position(x.Pos()).String()}
+					c := logCall{fn: fn.Name.Name, pos: fset.Position(x.Pos()).String(), namesTaskID: namesTaskID[fn]}
+					for _, at := range logParams[called(x)] {
+						if at >= len(x.Args) {
+							continue
+						}
+						// The caller's own log is held when the caller names a
+						// task id; another caller must make it with the task id.
+						handed, ok := x.Args[at].(*ast.Ident)
+						if !ok || handed.Name != "log" || !(namesTaskID[fn] || (makesLog && logHasTask)) {
+							faults = append(faults, c.pos+": a call hands a parameter named log of a function that names a task id a value that is no logger with the task id")
+						}
+					}
 					if name(x.Fun) == "append" {
 						c.name = in + "append"
 						pairs(&c, x.Args, 1)
@@ -614,6 +842,9 @@ func logCalls(t *testing.T) (calls []logCall, plain []string) {
 						pairs(&c, x.Args, 0)
 						calls = append(calls, c)
 						return true
+					case "InfoContext", "WarnContext", "ErrorContext", "DebugContext", "LogAttrs":
+						fault(x.Pos(), "a line of a function that names a task id is in a form that the reader does not name as a line")
+						return true
 					default:
 						return true
 					}
@@ -623,6 +854,9 @@ func logCalls(t *testing.T) (calls []logCall, plain []string) {
 					pairs(&c, x.Args, msgAt+1)
 					if recv, ok := sel.X.(*ast.Ident); ok && recv.Name == "log" {
 						c.onLog = true
+					}
+					if c.spread = x.Ellipsis.IsValid(); c.spread {
+						c.listHasTask = listHasTask(x.Args[len(x.Args)-1])
 					}
 					// A line is named by its message: a string literal, or the constant that holds it.
 					msg := name(x.Args[msgAt])
@@ -638,7 +872,7 @@ func logCalls(t *testing.T) (calls []logCall, plain []string) {
 			})
 		}
 	}
-	return calls, plain
+	return calls, plain, faults
 }
 
 // The task keys of the gateway's log lines have one name each, the lines of
@@ -672,7 +906,46 @@ func logCalls(t *testing.T) (calls []logCall, plain []string) {
 //     With and of each list by itself. It does not see a line on a logger
 //     handed down (a variable named log), also when the With of that logger
 //     names no task, and it does not see a pair that a helper function
-//     gets as its arguments.
+//     gets as its arguments;
+//   - each line of the functions that the test names (each one works on one
+//     task: it delegates for it, starts, steers, cancels, stops, heals or
+//     wakes it, or writes a notice on its line) passes the task id, but for
+//     the closed list of lines, and each logger that such a function makes
+//     with With passes it too. A line of such a function with a message
+//     that is no string literal and no constant, which the closed list
+//     cannot name, fails the test when it passes no task id. The rule does
+//     not read a line on a logger handed down (a variable named log), and a
+//     line that takes its keys as a list (keys...). The names are a list of
+//     this test, not each function of the package that holds a task id;
+//   - the lines of other functions that the design lists with no task id
+//     are in the source under their names, and pass no task id. Only the
+//     next rule sees a new line of those functions, when the function names
+//     a task id;
+//   - each line of a function that names a task id (its source has an
+//     identifier taskID, or a field or a method TaskID: x.TaskID, or the
+//     key TaskID of a struct literal) passes the task id, but for a closed
+//     list of lines by reason: the two lists above and the list of this
+//     rule. A new line of such a function with no task id fails the test,
+//     and so does one whose message is no string literal and no constant.
+//     A line that takes its keys as a list (keys...) has the task id when
+//     its list has it: a []any literal with the task id, a variable of the
+//     function whose values are such literals and appends to itself, or an
+//     append to one of them. A line on a logger handed down (a variable
+//     named log) has the keys of its logger: in such a function, a variable
+//     named log gets its value only from a With that passes the task id,
+//     and a parameter named log gets from each call a variable named log,
+//     of such a function or made by its caller with such a With; a range
+//     variable and a parameter of a function literal with that name fail
+//     the test. The rule reads names: it does not read a function that
+//     holds a task id under another name only (the ID of a TaskRef), and a
+//     variable is its name in the whole function. A line is a call of
+//     Info, Warn, Error, Debug or Log; in such a function a call of a
+//     Context form or of LogAttrs fails the test. The reader does not see
+//     a logger method that is used as a value, a line whose message is the
+//     word With, list or append, and a function literal at package level.
+//     A parameter, a result, a range variable and a var declaration with no
+//     value of its own are no list variable with the task id, also when a
+//     branch gives the name such a literal.
 func TestTheTaskKeysOfTheGatewaysLinesAreNamedAndTheLinesWithNoCorrelationIDAreAClosedList(t *testing.T) {
 	const task, rated, correlation = "lib.LogKeyTask", "ratedLogKey()", "correlationAttr()"
 	wantSources := []string{
@@ -698,6 +971,7 @@ func TestTheTaskKeysOfTheGatewaysLinesAreNamedAndTheLinesWithNoCorrelationIDAreA
 	wantLines := []string{
 		// The read of the conversation's record failed, so no record says the id.
 		"cardstop.go: cardStopTimedOut: card stop timeout: session record unavailable",
+		"feedback.go: ratedAsk: answer feedback: the session record could not be read; the rating is kept without its ask",
 		"session_credential_fetch.go: handleSessionCredentialAsk: session credential ask refused: the conversation could not be read",
 		// The lookup of the task's conversation failed, so no record is read.
 		"relay.go: relayItemIn: task index lookup failed",
@@ -727,20 +1001,25 @@ func TestTheTaskKeysOfTheGatewaysLinesAreNamedAndTheLinesWithNoCorrelationIDAreA
 		"door_recovery.go: recoverTask: the A2A door could not look up a task it doesn't hold",
 		"door_recovery.go: recoverTask: the A2A door could not read a task it doesn't hold",
 		"inject.go: answerDuplicate: inject: duplicate message id answered from the first submission",
+		"inject.go: runProbe: the read route could not probe a conversation",
 		"inject_recovery.go: recoverConversation: inject: could not read a task of a conversation the door doesn't hold",
 		// The chat adapters' rating lines (their key is ratedLogKey's): a
 		// rating comes after its task's end, from a button that carries the
 		// rated id alone, and the adapter holds no record.
 		"gchat_feedback.go: askForNote: gchat: posting the note card failed; the 👎 is kept without a note",
 		"gchat_feedback.go: askForNote: gchat: the rater has no user name; no note card is posted",
+		"gchat_feedback.go: feedbackClick: gchat: filling the tapped rating button failed; the rating is kept",
 		"gchat_feedback.go: feedbackClick: gchat: recording a rating failed",
 		"gchat_feedback.go: feedbackClick: gchatRatingSuperseded",
 		"gchat_feedback.go: feedbackNoteClick: gchat: a note Send carried no inputs; the 👎 is kept without a note",
 		"gchat_feedback.go: feedbackNoteClick: gchat: keeping a feedback note failed; the card stays",
+		"slack_feedback.go: feedbackClick: slack: opening the feedback note failed; the 👎 is kept without one",
 		"slack_feedback.go: feedbackClick: slack: recording a rating failed",
 		"slack_feedback.go: feedbackNote: slack: keeping a feedback note failed",
+		"slack_feedback.go: feedbackNote: slack: thanking a rater failed",
 		"teams_feedback.go: rate: teams answer rating note was not kept",
 		"teams_feedback.go: rate: teams answer rating was not kept",
+		"teams_feedback.go: rate: teams rated card was not redrawn",
 	}
 
 	// A line, a logger or a list that names a child or a parent of a task
@@ -752,12 +1031,163 @@ func TestTheTaskKeysOfTheGatewaysLinesAreNamedAndTheLinesWithNoCorrelationIDAreA
 		"delegation.go: mintBatch: list",
 	}
 
-	calls, plain := logCalls(t)
+	// Functions that work on one task and hold its id. The list is the
+	// functions that a read of the gateway's lines for a task found; it is
+	// not each such function of the package.
+	taskFuncs := []string{
+		// A delegation of the task, and the mint and the withdrawal of its batch.
+		"handleDelegateRequest", "mintBatch", "withdrawCutShortBatch",
+		// The start, the steer and the cancel of a task.
+		"startTaskWith", "steerTask", "cancelTaskVoiced",
+		// The start and the end of a card stop's control task.
+		"stopCardsAs", "cardStopTimedOut", "expireCardStop",
+		// The heal of the task that holds the conversation, and of its batch.
+		"healActiveTask", "healFanOut", "healProfileBatch", "healBatchChild",
+		// The end of a child, and the wake that it starts.
+		"batchChildEnded", "wakeBatch", "wakeSession", "wakeParent", "startWake",
+		// A write on the task's line in the chat, and the count for its
+		// busy notice.
+		"answerOnLine", "noticeChildWaiting", "noticeProfileFull", "noticeNoFirstEvent", "tellRefusedOnLine", "fixedRouteAhead",
+	}
+	// The lines of those functions that pass no task id.
+	wantNoTask := []string{
+		// The turn is refused before the gateway records or publishes its
+		// task.
+		"gateway.go: startTaskWith: session turn refused: the thread's authors are at different tiers",
+		// The write after the heal of the tasks that a stop cancelled: it
+		// is for each of them, before the task that holds the conversation
+		// is read.
+		"gateway.go: healActiveTask: healed record write failed",
+	}
+	// The lines of other functions that the design lists with no task id
+	// (docs/designs/profile-pod-telemetry.md, "The task keys").
+	wantOfNoOneTask := []string{
+		// A turn is refused before a task exists for it.
+		"gateway.go: refused: session turn refused: the thread's authors are at different tiers",
+		"gateway.go: routeTurn: profile task refused",
+		// A board press of a chat adapter is for each task of its row: the
+		// ids are under the key "tasks".
+		"gchat_board.go: runBoardTap: gchat: board tap",
+		"slack_board.go: runBoardTap: slack: board tap",
+		"teams_board.go: runBoardPress: teams: board press",
+		// The relay's lines for a batch of events of one conversation,
+		// which can hold events of more than one task: the key is "session".
+		"relay.go: relayBatch: relay: record changed since the batch read it; the newer record kept, this batch's changes to it not stored",
+		"relay.go: relayBatch: relay: record write fenced by a newer term; batch given back",
+		"relay.go: relayBatch: relay: session record retired; dropping batch",
+		"relay.go: relayBatch: relay: session record unavailable; giving the batch back",
+		"relay.go: relayBatch: relay: session record write failed",
+		"relay.go: relayBatch: relay: stop drain timed out; batch left for the next gateway",
+		"relay.go: relayBatch: relay: stop drain timed out; batch left for the next gateway",
+	}
+
+	// The lines of a function that names a task id that pass no task id,
+	// beside the lines of the two lists above, by reason
+	// (docs/designs/profile-pod-telemetry.md, "The task keys").
+	wantOfATaskIDFunc := []string{
+		// An inbound message for which the function holds no task id at that
+		// place: the gateway or a door drops, refuses, queues or fails the
+		// turn, answers it with no task, or has not minted its task yet. The
+		// wait of a door gives it no id for a message that started nothing;
+		// when the gateway minted a task and did not publish it, the note of
+		// the door's line names that task in its text.
+		"a2adoor.go: send: a2a: the caller went away before the turn answered; the turn runs on",
+		"a2adoor.go: send: a2a: the door started nothing for a message/send",
+		"gateway.go: routeTurn: dropping a press on a gateway prompt it can't answer",
+		"gateway.go: routeTurn: dropping a press on a gateway prompt that is no longer open",
+		"gateway.go: routeTurn: feedback notice",
+		"gateway.go: routeTurn: option click refused: it would join another turn",
+		"gateway.go: routeTurn: option click refused: its card is not the post of the thread's newest report",
+		"gateway.go: routeTurn: option click refused: no report is kept for its message on the session route",
+		"gateway.go: routeTurn: roster read failed; snapshotting requester only",
+		"gateway.go: routeTurn: session lookup failed",
+		"gateway.go: routeTurn: session mint failed",
+		"gateway.go: routeTurn: session mint failed: session-state bucket is full (max bytes reached)",
+		"inject.go: handleInject: inject: a POST was not handed over",
+		"inject.go: handleInject: inject: the door started nothing for a POST",
+		"session_cap_queue.go: routeParked: session cap: dropped a queued turn's retry: it has left the line",
+		"session_cap_queue.go: routeParked: session cap: queued turn stopped",
+		"trigger_ingress.go: handleTriggerSubmit: trigger run out of mint attempts",
+		// A stop or a cancel that changes no task: the gateway or a door
+		// refuses it, or it names a task that the record does not hold (that
+		// id is under the key of another task).
+		"chat_stop_press.go: chatStopStale: chat stop press on a task this conversation does not know",
+		"gateway.go: routeTurn: stop press refused: not a requester in this conversation",
+		"inject.go: handleCancel: inject: the door published no cancel for a cancel request",
+		// A rating that is dropped before the gateway admits its sender or
+		// reads its ids.
+		"feedback.go: Rate: dropping an answer rating from an unverified sender",
+		"slack_feedback.go: feedbackClick: slack: dropping a rating from an unverified sender",
+		"slack_feedback.go: feedbackClick: slack: dropping a rating tap the gateway cannot read",
+		"slack_feedback.go: feedbackClick: slack: dropping a rating tap with ids missing",
+		"slack_feedback.go: feedbackClick: slack: ignoring a rating from another workspace's member",
+		// A line of the conversation's record, of its session or of a pod,
+		// which is not for one task. The line of the read route's probe is
+		// here for a probe that is about no task; its other form has the id.
+		"gateway.go: routeTurn: session record write failed",
+		"gateway.go: sessionCommand: session route off",
+		"gateway.go: sessionCommand: session route on",
+		"gateway.go: startFresh: fresh conversation",
+		"gateway.go: startFresh: fresh conversation: door task index cleanup failed",
+		"gateway.go: startFresh: fresh conversation: session record delete failed",
+		"inject.go: runProbe: the read route could not probe a conversation",
+		"inject_recovery.go: recoverConversation: inject: could not read the session record of a conversation the door doesn't hold",
+		"inject_recovery.go: recoverConversation: inject: rebuilt a conversation the door didn't hold from its session record",
+		"reap.go: boundAskCopyAt: ask bound: cleared copies past their TTL",
+		"reap.go: boundAskCopyAt: ask bound: record write failed",
+		"reap.go: reapSession: reap: door task index cleanup failed",
+		"reap.go: reapSession: reap: pod delete failed",
+		"reap.go: reapSession: reap: record write failed",
+		"reap.go: reapSession: reap: session record delete failed",
+		"reap.go: reapSession: reaped expired session record",
+		"reap.go: reapSession: reaped idle session",
+		"spawn.go: sweepOnce: sweep: deleting an unclaimed warm pod that ended",
+		"spawn.go: sweepOnce: sweep: pod list failed",
+		"spawn.go: sweepOnce: sweep: record read failed; retrying next cycle",
+		"spawn.go: sweepOnce: sweep: terminal pod without task annotations; deleting",
+		"spawn.go: sweepOnce: sweep: warm claim not dropped; the pool's pass drops it",
+	}
+
+	calls, plain, faults := logCalls(t, ".")
 	for _, pos := range plain {
 		t.Errorf("%s: lib.LogKeyCorrelationID is used outside correlationAttr; a line takes its correlationId through correlationAttr", pos)
 	}
-	var gotLines, gotSources, gotRelationOnly []string
+	for _, fault := range faults {
+		t.Error(fault)
+	}
+	var gotLines, gotSources, gotRelationOnly, gotNoTask, gotOfNoOneTask, gotOfATaskIDFunc []string
 	for _, c := range calls {
+		// A name is "<file>: <function>: <message>"; With, list and append
+		// in the place of the message are no line, and a line whose message
+		// the reader cannot name has no name.
+		if !c.has(task) && !c.has(rated) {
+			inTaskFunc := slices.Contains(taskFuncs, c.fn)
+			// The line has the task id of its logger, or of its list.
+			carried := c.onLog || (c.spread && c.listHasTask)
+			switch parts := strings.SplitN(c.name, ": ", 3); {
+			case len(parts) == 3 && parts[2] == "With":
+				if inTaskFunc {
+					t.Errorf("%s: a logger of a function that works on one task has no task id", c.pos)
+				}
+			case len(parts) == 3 && (parts[2] == "list" || parts[2] == "append"):
+			case c.name == "":
+				if inTaskFunc && !c.onLog && !c.spread {
+					t.Errorf("%s: a line of a function that works on one task passes no task id, and its message is no string literal and no constant; the closed list cannot name it", c.pos)
+				} else if c.namesTaskID && !carried {
+					t.Errorf("%s: a line of a function that names a task id passes no task id, and its message is no string literal and no constant; the closed list cannot name it", c.pos)
+				}
+			default:
+				if inTaskFunc && !c.onLog && !c.spread {
+					gotNoTask = append(gotNoTask, c.name)
+				}
+				if c.namesTaskID && !carried {
+					gotOfATaskIDFunc = append(gotOfATaskIDFunc, c.name)
+				}
+				if slices.Contains(wantOfNoOneTask, c.name) {
+					gotOfNoOneTask = append(gotOfNoOneTask, c.name)
+				}
+			}
+		}
 		if (c.has(`"child"`) || c.has(`"parent"`)) && !c.onLog && !c.has(task) {
 			gotRelationOnly = append(gotRelationOnly, c.name)
 		}
@@ -802,5 +1232,108 @@ func TestTheTaskKeysOfTheGatewaysLinesAreNamedAndTheLinesWithNoCorrelationIDAreA
 	slices.Sort(wantRelationOnly)
 	if !slices.Equal(gotRelationOnly, wantRelationOnly) {
 		t.Errorf("places that name a child or a parent and pass no task id:\n got %q\nwant %q", gotRelationOnly, wantRelationOnly)
+	}
+	slices.Sort(gotNoTask)
+	slices.Sort(wantNoTask)
+	if !slices.Equal(gotNoTask, wantNoTask) {
+		t.Errorf("lines of a function that works on one task that pass no task id:\n got %q\nwant %q", gotNoTask, wantNoTask)
+	}
+	slices.Sort(gotOfNoOneTask)
+	slices.Sort(wantOfNoOneTask)
+	if !slices.Equal(gotOfNoOneTask, wantOfNoOneTask) {
+		t.Errorf("lines that the design lists with no task id, as the source has them with no task id:\n got %q\nwant %q", gotOfNoOneTask, wantOfNoOneTask)
+	}
+	// The two lists above hold their lines, also the ones of a function that
+	// names a task id: the last rule reads the other lines.
+	for _, held := range slices.Concat(wantNoTask, wantOfNoOneTask) {
+		if at := slices.Index(gotOfATaskIDFunc, held); at >= 0 {
+			gotOfATaskIDFunc = slices.Delete(gotOfATaskIDFunc, at, at+1)
+		}
+	}
+	slices.Sort(gotOfATaskIDFunc)
+	slices.Sort(wantOfATaskIDFunc)
+	if !slices.Equal(gotOfATaskIDFunc, wantOfATaskIDFunc) {
+		t.Errorf("lines of a function that names a task id that pass no task id and are in no other list:\n got %q\nwant %q", gotOfATaskIDFunc, wantOfATaskIDFunc)
+	}
+}
+
+// The read of logCalls holds a variable that gets a value that its function
+// does not write. A list has the task id only when each value of its
+// variable is a []any literal with the task id: a parameter and a result of
+// the function or of a function literal, a range variable and a var
+// declaration with no value are no such variable, also when a branch gives
+// the name such a literal. A var declaration of a variable named log is a
+// fault when it has no value or more names than values. A logger that a
+// caller with no task id of its own hands to a function that names a task id
+// is a fault when it is a parameter or a result of the caller or of a
+// function literal, or a range variable, also when a branch gives it a With
+// with the task id.
+func TestTheSourceReadHoldsAVariableThatItsFunctionDoesNotFill(t *testing.T) {
+	const (
+		// One branch gives the list the task id; the other keeps its value.
+		branch = "\tif len(keys) == 0 {\n\t\tkeys = []any{lib.LogKeyTask, taskID}\n\t}\n"
+		line   = "\tg.log.Info(\"a line\", keys...)\n"
+		with   = "g.log.With(lib.LogKeyTask, taskID)"
+		// A function that names a task id and takes its logger from a caller.
+		held = "func (g *Gateway) held(taskID string, log *slog.Logger) {\n\tlog.Info(\"its line\")\n}\n"
+		// One branch gives the logger the task id; then the caller hands it down.
+		hand = "\tif id != \"\" {\n\t\tlog = g.log.With(lib.LogKeyTask, id)\n\t}\n\tg.held(id, log)\n\tlog.Info(\"a line\")\n"
+	)
+	for _, tc := range []struct {
+		name, src   string
+		listHasTask bool // of the line "a line"
+		faults      int
+	}{
+		{name: "a list from a literal with the task id", listHasTask: true,
+			src: "func (g *Gateway) f(taskID string) {\n\tkeys := []any{lib.LogKeyTask, taskID}\n" + line + "}\n"},
+		{name: "a list from a var declaration with such a literal", listHasTask: true,
+			src: "func (g *Gateway) f(taskID string) {\n\tvar keys = []any{lib.LogKeyTask, taskID}\n" + line + "}\n"},
+		{name: "a list from a var declaration with no value",
+			src: "func (g *Gateway) f(taskID string) {\n\tvar keys []any\n" + branch + line + "}\n"},
+		{name: "a list that is a parameter of the function",
+			src: "func (g *Gateway) f(taskID string, keys []any) {\n" + branch + line + "}\n"},
+		{name: "a list that is a result of the function",
+			src: "func (g *Gateway) f(taskID string) (keys []any) {\n" + branch + line + "\treturn keys\n}\n"},
+		{name: "a list that is a parameter of a function literal",
+			src: "func (g *Gateway) f(taskID string) {\n\t_ = func(keys []any) {\n" + branch + line + "\t}\n}\n"},
+		{name: "a list that is a result of a function literal",
+			src: "func (g *Gateway) f(taskID string) {\n\t_ = func() (keys []any) {\n" + branch + line + "\t\treturn keys\n\t}\n}\n"},
+		{name: "a list that is a range variable",
+			src: "func (g *Gateway) f(taskID string, lists [][]any) {\n\tfor _, keys := range lists {\n" + branch + line + "\t}\n}\n"},
+		{name: "a logger from a var declaration with a With that has the task id",
+			src: "func (g *Gateway) f(taskID string) {\n\tvar log = " + with + "\n\tlog.Info(\"a line\")\n}\n"},
+		{name: "a logger from a var declaration with more names than values", faults: 1,
+			src: "func (g *Gateway) f(taskID string) {\n\tvar log, err = g.logger(taskID)\n\tlog.Info(\"a line\", \"err\", err)\n}\n"},
+		{name: "a logger from a var declaration with no value", faults: 1,
+			src: "func (g *Gateway) f(taskID string) {\n\tvar log *slog.Logger\n\tlog = " + with + "\n\tlog.Info(\"a line\")\n}\n"},
+		{name: "a handed-down logger that the caller makes with a With that has the task id",
+			src: held + "func (g *Gateway) f(id string) {\n\tlog := g.log.With(lib.LogKeyTask, id)\n\tg.held(id, log)\n\tlog.Info(\"a line\")\n}\n"},
+		{name: "a handed-down logger that is a parameter of the caller", faults: 1,
+			src: held + "func (g *Gateway) f(id string, log *slog.Logger) {\n" + hand + "}\n"},
+		{name: "a handed-down logger that is a result of the caller", faults: 1,
+			src: held + "func (g *Gateway) f(id string) (log *slog.Logger) {\n" + hand + "\treturn log\n}\n"},
+		{name: "a handed-down logger that is a parameter of a function literal", faults: 1,
+			src: held + "func (g *Gateway) f(id string) {\n\t_ = func(log *slog.Logger) {\n" + hand + "\t}\n}\n"},
+		{name: "a handed-down logger that is a result of a function literal", faults: 1,
+			src: held + "func (g *Gateway) f(id string) {\n\t_ = func() (log *slog.Logger) {\n" + hand + "\t\treturn log\n\t}\n}\n"},
+		{name: "a handed-down logger that is a range variable", faults: 1,
+			src: held + "func (g *Gateway) f(id string, logs []*slog.Logger) {\n\tfor _, log := range logs {\n" + hand + "\t}\n}\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "f.go"), []byte("package gateway\n\n"+tc.src), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			calls, _, faults := logCalls(t, dir)
+			var lines []logCall
+			for _, c := range calls {
+				if c.name == "f.go: f: a line" {
+					lines = append(lines, c)
+				}
+			}
+			if len(lines) != 1 || lines[0].listHasTask != tc.listHasTask || len(faults) != tc.faults {
+				t.Errorf("the read of\n%s\nhas the lines %+v and the faults %q; want one line with listHasTask %v and %d faults", tc.src, lines, faults, tc.listHasTask, tc.faults)
+			}
+		})
 	}
 }
