@@ -619,6 +619,41 @@ func TestDedupRestorePreservesLRUOrder(t *testing.T) {
 	}
 }
 
+// TestDedupRestoreOrdersEqualLastSeenByKey: entries a snapshot holds with one
+// LastSeen come back in key order, by UID and then by reason, so the list a
+// restart builds does not depend on the order a map is read in.
+func TestDedupRestoreOrdersEqualLastSeenByKey(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "dedup.json")
+	c1, err := newDedupCache(30*time.Minute, path)
+	if err != nil {
+		t.Fatalf("newDedupCache: %v", err)
+	}
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	c1.now = func() time.Time { return now }
+	// Twelve pods seen at one instant, the last one for two reasons, observed
+	// in the reverse of key order.
+	var want []EventKey
+	for i := 0; i < 12; i++ {
+		want = append(want, EventKey{UID: fmt.Sprintf("pod-%02d", i), Reason: "CrashLoopBackOff"})
+	}
+	want = append(want, EventKey{UID: "pod-11", Reason: "OOMKilled"})
+	for i := len(want) - 1; i >= 0; i-- {
+		c1.Observe(want[i], "", now)
+	}
+	if err := c1.Snapshot(); err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+
+	c2, err := newDedupCache(30*time.Minute, path)
+	if err != nil {
+		t.Fatalf("restore newDedupCache: %v", err)
+	}
+	assertDedupLRUInvariants(t, c2)
+	if got := dedupLRUKeys(c2); !slices.Equal(got, want) {
+		t.Fatalf("restored list order = %v; want key order for one LastSeen: %v", got, want)
+	}
+}
+
 // TestDedupCapHoldsUnderChurn pins the cap's value and that a stream of
 // distinct keys past it leaves the cache at the cap with the newest keys. It
 // says nothing about what an eviction costs: TestDedupEvictionReadsTheListFront
