@@ -209,9 +209,15 @@ type SessionRecord struct {
 	// newest of a channel's records as that channel's state
 	// (chatChannelStates), so a channel made private, seen on a turn in any
 	// of its threads, hides every thread's title.
+	// GroupDM says a turn's adapter read the conversation as a group
+	// direct conversation (InboundMessage.GroupDM), set by the first such
+	// turn and never cleared. A record with none of Channel, GroupDM and
+	// Kind "dm" is unplaced: the chats op lists it in no row and counts it
+	// in no aggregate until a turn places it.
 	Channel bool      `json:"channel,omitempty"`
 	Open    bool      `json:"open,omitempty"`
 	OpenAt  time.Time `json:"openAt,omitzero"`
+	GroupDM bool      `json:"groupDM,omitempty"`
 	// SessionAuthors is everyone whose text was published to the
 	// incarnation SessionAuthorsFor names: each turn's requester and each
 	// steer author, stored as TaskRequester (hashed, never the id),

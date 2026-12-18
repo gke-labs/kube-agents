@@ -1837,5 +1837,6 @@ func (s *SlackAdapter) inboundEvent(ctx context.Context, m *slackevents.MessageE
 		// public channel is open.
 		Channel: m.ChannelType == slackChannelTypeChannel || m.ChannelType == slackChannelTypePrivate,
 		Open:    m.ChannelType == slackChannelTypeChannel,
+		GroupDM: m.ChannelType == slackChannelTypeMpIM,
 	}, true
 }

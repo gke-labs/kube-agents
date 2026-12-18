@@ -11,7 +11,7 @@ import (
 // titlePrivateChannels is the one switch on which channel conversations
 // carry a title (#10221). Off, only a conversation its adapter positively
 // knows to be open (SessionRecord.Open: a Slack public channel, a Google
-// Chat space discoverable to the whole organization) is titled and listed
+// Chat space discoverable to the org-default audience) is titled and listed
 // with its title, while its channel's newest known state is open too
 // (chatChannelStates); a private channel or space, or one whose openness the
 // platform doesn't say (every Teams and Discord channel), stays untitled.
@@ -51,14 +51,19 @@ func chatBackendOf(key string) string {
 // message whose adapter read the channel's type (InboundMessage.Channel)
 // marks it a channel for good, since a key names one channel, and says
 // whether it is open now: a channel made private stops being listed with
-// its title. A message that places nothing (a click, a press, a DM) leaves
-// both as they were.
+// its title. A message the adapter read as a group DM
+// (InboundMessage.GroupDM) marks it one for good. A message that places
+// nothing (a click, a press, a DM) leaves every mark as it was.
 func noteChannel(rec *SessionRecord, msg InboundMessage) {
 	noteChannelAt(rec, msg, time.Now().UTC())
 }
 
 // noteChannelAt is noteChannel at now, which OpenAt records.
 func noteChannelAt(rec *SessionRecord, msg InboundMessage, now time.Time) {
+	if msg.GroupDM && !msg.Channel {
+		rec.GroupDM = true
+		return
+	}
 	if !msg.Channel {
 		return
 	}

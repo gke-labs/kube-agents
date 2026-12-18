@@ -37,12 +37,19 @@ type InboundMessage struct {
 	// conversation is never titled (SessionRecord.Title).
 	Channel bool
 	// Open, beside Channel, says the platform positively marks the channel
-	// open to anyone in the workspace: a Slack public channel
-	// (channel_type channel), a Google Chat space discoverable to the whole
-	// organization (gchatOpenSpace). False for a private channel, on Teams
+	// open: a Slack public channel (channel_type channel, or what
+	// conversations.info says on the message shortcut), a Google Chat space
+	// discoverable to the org-default audience (gchatOpenSpace). False for a
+	// private channel, on Teams
 	// and Discord, which give nothing to build it on, and wherever the event
 	// doesn't say. Read by chatTitled.
 	Open bool
+	// GroupDM marks a message the adapter read as a group direct
+	// conversation from the platform's own word: a Slack mpim, a Google
+	// Chat GROUP_CHAT, a Teams groupChat. With Kind "dm" it is what the
+	// console read route's chats op counts as direct (consoleChatDirect);
+	// a conversation with neither, nor Channel, is unplaced and not listed.
+	GroupDM bool
 	// AuthorID is the sender id in the backend's own identity vocabulary.
 	AuthorID string
 	// ConsolePerson is the subject of the ingress login token a console

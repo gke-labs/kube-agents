@@ -191,8 +191,9 @@ const (
 	// ROOM covers a space and a group chat alike, so it places nothing.
 	gchatSpaceTypeSpace = "SPACE"
 	// gchatAccessDiscoverable is the accessState of a space its audience
-	// can find and join, and gchatAudienceOrg the audience that is the
-	// whole organization; a narrower audience is a target audience.
+	// can find and join, and gchatAudienceOrg the org-default audience: the
+	// organization's default target audience, which an admin can narrow.
+	// Any other audience is a target audience the gateway can't size.
 	gchatAccessDiscoverable = "DISCOVERABLE"
 	gchatAudienceOrg        = "audiences/default"
 )
@@ -1528,6 +1529,7 @@ func (a *GoogleChatAdapter) classify(ev *gchatEvent) (InboundMessage, string) {
 		Kind:         kind,
 		Channel:      ev.Space.SpaceType == gchatSpaceTypeSpace,
 		Open:         gchatOpenSpace(ev.Space),
+		GroupDM:      ev.Space.SpaceType == gchatSpaceTypeGroupChat,
 		AuthorID:     sender.Email,
 		MessageID:    ev.Message.Name,
 		TopLevel:     kind == sessionKindDM && thread != "" && !ev.Message.ThreadReply,
@@ -2043,8 +2045,8 @@ func gchatThreadName(s string) (space, thread string, ok bool) {
 // ("spaces/AAA", nothing nested under it).
 func gchatIsSpaceName(s string) bool { return lib.GchatIsSpaceName(s) }
 
-// gchatOpenSpace reports whether space is a named space anyone in the
-// organization can find: discoverable, to the organization-wide audience.
+// gchatOpenSpace reports whether space is a named space discoverable to the
+// org-default audience (gchatAudienceOrg), the widest a space's events say.
 func gchatOpenSpace(space gchatSpace) bool {
 	return space.SpaceType == gchatSpaceTypeSpace &&
 		space.AccessSettings.AccessState == gchatAccessDiscoverable &&

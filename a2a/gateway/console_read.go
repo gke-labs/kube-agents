@@ -57,12 +57,13 @@ const (
 )
 
 // aggregateDirectChats is the switch on how the chats op lists direct
-// conversations (DMs and group DMs), until that is decided. On, the
-// default, they get no rows of their own: one row per backend that has any
-// says how many there are (Count) and when the latest was active, to the
-// hour, under an id fixed per backend. Off, each gets its own row with an id
-// that changes daily and its last activity to the UTC day; such rows can
-// still be followed from one day to the next by their times.
+// conversations (DMs, and group DMs an adapter placed as such), until that
+// is decided. On, the default, they get no rows of their own: one row per
+// backend says how many there are (Count) and when the latest was active, to
+// the hour, under an id fixed per backend. Off, each gets its
+// own row with an id that changes daily and its last activity to the UTC
+// day; such rows can still be followed from one day to the next by their
+// times.
 const aggregateDirectChats = true
 
 var errConsoleReadRefused = errors.New("the server refused the console read subscription (permissions violation)")
@@ -280,10 +281,11 @@ func consoleChats(ps *Pseudonymizer, recs []*SessionRecord, limit int, now time.
 // the kind, its exact last activity, and a title only when it may show one
 // (chatTitledAt) and its channel, as the newest placing turn in any of the
 // channel's threads saw it, is open too (chatChannelStates). Direct
-// conversations (a DM, or any conversation no adapter placed in a channel,
-// group DMs included) are listed as aggregateDirect says. No row carries
-// anything else of a record: no key, no requester, no turn and no text but
-// a title.
+// conversations (consoleChatDirect) are listed as aggregateDirect says. A
+// conversation no adapter placed (neither a channel nor known direct: a
+// record from before the marks, say) is in no row and no count until a turn
+// places it. No row carries anything else of a record: no key, no
+// requester, no turn and no text but a title.
 func consoleChatsAt(ps *Pseudonymizer, recs []*SessionRecord, limit int, now time.Time, privateChannels, aggregateDirect bool) lib.ConsoleReadAnswer {
 	states := chatChannelStates(recs)
 	out := []lib.ConsoleChat{}
@@ -313,6 +315,9 @@ func consoleChatsAt(ps *Pseudonymizer, recs []*SessionRecord, limit int, now tim
 			}
 			continue
 		}
+		if !rec.Channel {
+			continue
+		}
 		c := lib.ConsoleChat{ID: consoleChatRowID(ps, rec, now), Backend: backend, Kind: rec.Kind, LastActivity: rec.LastActivity}
 		if chatTitledAt(rec, privateChannels) && (privateChannels || chatChannelOpen(rec, states)) {
 			c.Title = rec.Title
@@ -339,9 +344,11 @@ func consoleChatsAt(ps *Pseudonymizer, recs []*SessionRecord, limit int, now tim
 }
 
 // consoleChatDirect reports whether a chats row is a direct conversation's:
-// a DM, or one no adapter placed in a channel (a group DM).
+// a DM, or one an adapter placed as a group DM (SessionRecord.GroupDM) and
+// never in a channel. A conversation neither placed nor known direct is
+// neither this nor a channel's, and is not listed.
 func consoleChatDirect(rec *SessionRecord) bool {
-	return rec.Kind == sessionKindDM || !rec.Channel
+	return rec.Kind == sessionKindDM || (rec.GroupDM && !rec.Channel)
 }
 
 // consoleChatRowID is a conversation's own id in the chats op: the hex of an

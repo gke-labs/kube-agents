@@ -521,7 +521,7 @@ func TestTheChatsOpListsChatConversationsAsMetadataAlone(t *testing.T) {
 	}
 	checkChatsPage(t, ans, recs, now, false, true)
 	raw, _ := json.Marshal(ans)
-	for _, leak := range []string{"SECRET", "C0", "thread9", "19:chan", "payroll", "salary", "gossip", "teams group chat", "private plans", "teams ask", "secret detail", "hmac:", crTokenA, "nightly", "run-1", "ctx-1", `"turns"`, `"key"`} {
+	for _, leak := range []string{"SECRET", "C0", "thread9", "19:chan", "payroll", "salary", "gossip", "teams group chat", "private plans", "teams ask", "secret detail", "legacy", "hmac:", crTokenA, "nightly", "run-1", "ctx-1", `"turns"`, `"key"`} {
 		if strings.Contains(string(raw), leak) {
 			t.Errorf("the chats answer holds %q: %s", leak, raw)
 		}
@@ -598,17 +598,22 @@ func chatsFixture(at func(int) time.Time) map[string]*SessionRecord {
 			Owner: crPerson("bob"), Roster: []string{"hmac:roster"}, Tasks: []TaskRef{{ID: "t1", Request: "why is checkout failing? secret detail", Requester: crPerson("bob")}}},
 		"gchat:space/SPACESECRET/threads/T1": {Key: "gchat:space/SPACESECRET/threads/T1", Kind: "group", Channel: true, Open: true, OpenAt: at(2), Title: "restart the canary", LastActivity: at(2)},
 		// A DM whose record somehow holds a title: still listed without one.
-		"slack:DSECRET/1700000000.000200": {Key: "slack:DSECRET/1700000000.000200", Kind: "dm", Channel: true, Open: true, Title: "my payroll question", LastActivity: at(3)},
+		"slack:DSECRET/1700000000.000200": {Key: "slack:DSECRET/1700000000.000200", Kind: "dm", Channel: true, Open: true, Title: "my payroll question", LastActivity: at(63)},
 		"discord:g1/thread9":              {Key: "discord:g1/thread9", Kind: "group", Channel: true, LastActivity: at(4)},
 		// A Teams channel and a private Slack channel titled while private
 		// channels were.
 		"teams:19:chan/1":                     {Key: "teams:19:chan/1", Kind: "group", Channel: true, Title: "teams ask", LastActivity: at(5)},
 		"slack:GPRIVSECRET/1700000000.000400": {Key: "slack:GPRIVSECRET/1700000000.000400", Kind: "group", Channel: true, Title: "private plans", LastActivity: at(9)},
-		// Group DMs (Kind group, no Channel mark) whose records somehow
+		// Group DMs (Kind group, placed as group DMs) whose records somehow
 		// hold a title: listed without one too.
-		"slack:GMPIMSECRET/1700000000.000300": {Key: "slack:GMPIMSECRET/1700000000.000300", Kind: "group", Open: true, Title: "mpim salary talk", LastActivity: at(6)},
-		"gchat:space/GROUPCHATSECRET":         {Key: "gchat:space/GROUPCHATSECRET", Kind: "group", Title: "group chat gossip", LastActivity: at(7)},
-		"teams:19:gcsecret@thread.v2":         {Key: "teams:19:gcsecret@thread.v2", Kind: "group", Title: "teams group chat", LastActivity: at(8)},
+		"slack:GMPIMSECRET/1700000000.000300": {Key: "slack:GMPIMSECRET/1700000000.000300", Kind: "group", GroupDM: true, Open: true, Title: "mpim salary talk", LastActivity: at(66)},
+		"gchat:space/GROUPCHATSECRET":         {Key: "gchat:space/GROUPCHATSECRET", Kind: "group", GroupDM: true, Title: "group chat gossip", LastActivity: at(127)},
+		"teams:19:gcsecret@thread.v2":         {Key: "teams:19:gcsecret@thread.v2", Kind: "group", GroupDM: true, Title: "teams group chat", LastActivity: at(68)},
+		// Conversations no turn placed (Kind group, no mark: a record from
+		// before the marks, a thread a shortcut couldn't place): in no row
+		// and no count, titled or not.
+		"slack:CLEGACYSECRET/1700000000.000500": {Key: "slack:CLEGACYSECRET/1700000000.000500", Kind: "group", Title: "legacy thread ask", LastActivity: at(64)},
+		"gchat:space/ROOMSECRET/threads/T2":     {Key: "gchat:space/ROOMSECRET/threads/T2", Kind: "group", Open: true, OpenAt: at(65), Title: "legacy room ask", LastActivity: at(65)},
 		// Not chat conversations: never listed.
 		"console:" + crTokenA:         {Key: "console:" + crTokenA, Kind: "dm", Owner: crPerson("alice"), LastActivity: at(0)},
 		"trigger:schedule/ns/nightly": {Key: "trigger:schedule/ns/nightly", Kind: "group", LastActivity: at(0)},
@@ -623,6 +628,9 @@ var chatsDirect = map[string][]string{
 	"gchat": {"gchat:space/GROUPCHATSECRET"},
 	"teams": {"teams:19:gcsecret@thread.v2"},
 }
+
+// chatsUnplaced are chatsFixture's conversations no turn placed.
+var chatsUnplaced = []string{"slack:CLEGACYSECRET/1700000000.000500", "gchat:space/ROOMSECRET/threads/T2"}
 
 // checkChatsPage holds a full chats page of the chatsFixture records to what
 // each row may say, at the switches' positions.
@@ -671,6 +679,13 @@ func checkChatsPage(t *testing.T, ans lib.ConsoleReadAnswer, recs map[string]*Se
 			t.Errorf("%s: row %+v, want %s %q at %v", key, c, w.backend, w.title, recs[key].LastActivity)
 		}
 	}
+	for _, key := range chatsUnplaced {
+		for _, id := range []string{consoleChatID(crPS, key), consoleChatID(crPS, key+":"+day)} {
+			if _, listed := byID[id]; listed {
+				t.Errorf("%s: an unplaced conversation has a row", key)
+			}
+		}
+	}
 	for backend, keys := range chatsDirect {
 		if aggregateDirect {
 			c, ok := byID[consoleChatHash(crPS, "console-chat-direct:"+backend)]
@@ -708,7 +723,7 @@ func TestADirectChatRowsIDChangesDaily(t *testing.T) {
 	day2 := day1.Add(2 * time.Minute)
 	last := time.Date(2026, 12, 18, 13, 47, 31, 0, time.UTC)
 	dm := &SessionRecord{Key: "slack:D1/1", Kind: "dm", LastActivity: last}
-	gdm := &SessionRecord{Key: "slack:G1/1", Kind: "group", LastActivity: last}
+	gdm := &SessionRecord{Key: "slack:G1/1", Kind: "group", GroupDM: true, LastActivity: last}
 	channel := &SessionRecord{Key: "slack:C1/1", Kind: "group", Channel: true, Open: true, Title: "t", LastActivity: last}
 	private := &SessionRecord{Key: "slack:G2/1", Kind: "group", Channel: true, LastActivity: last}
 	rowOf := func(now time.Time, rec *SessionRecord) lib.ConsoleChat {
@@ -743,6 +758,45 @@ func TestADirectChatRowsIDChangesDaily(t *testing.T) {
 		if !a.LastActivity.Equal(last) {
 			t.Errorf("%s: last activity %v, want it exact", rec.Key, a.LastActivity)
 		}
+	}
+}
+
+// A conversation no turn placed, neither a channel nor known direct (a
+// Slack thread from before the marks, one the message shortcut started), is
+// in no row and no aggregate count until a turn places it; a group DM an
+// adapter placed is counted.
+func TestAnUnplacedChatIsInNoRowAndNoCount(t *testing.T) {
+	now := time.Date(2026, 12, 18, 14, 37, 0, 0, time.UTC)
+	last := now.Add(-2 * time.Hour)
+	dm := &SessionRecord{Key: "slack:D1/1", Kind: "dm", LastActivity: last}
+	gdm := &SessionRecord{Key: "slack:G1/1", Kind: "group", GroupDM: true, LastActivity: last}
+	unplaced := &SessionRecord{Key: "slack:C9/1", Kind: "group", Title: "an old thread's ask", LastActivity: last}
+	for _, aggregate := range []bool{true, false} {
+		page := consoleChatsAt(crPS, []*SessionRecord{dm, gdm, unplaced}, 0, now, false, aggregate).Chats
+		for _, c := range page {
+			if c.ID == consoleChatID(crPS, unplaced.Key) || c.ID == consoleChatRowID(crPS, unplaced, now) || c.Title != "" {
+				t.Errorf("aggregate %v: the unplaced thread is listed: %+v", aggregate, c)
+			}
+		}
+		want := 2
+		if aggregate {
+			want = 1
+			if len(page) == 1 && page[0].Count != 2 {
+				t.Errorf("aggregate: count %d, want the DM and the group DM alone", page[0].Count)
+			}
+		}
+		if len(page) != want {
+			t.Errorf("aggregate %v: %d rows %+v, want %d", aggregate, len(page), page, want)
+		}
+	}
+	// A turn that places it as a channel lists it.
+	noteChannelAt(unplaced, InboundMessage{Channel: true}, now)
+	found := false
+	for _, c := range consoleChats(crPS, []*SessionRecord{dm, gdm, unplaced}, 0, now).Chats {
+		found = found || c.ID == consoleChatID(crPS, unplaced.Key)
+	}
+	if !found {
+		t.Error("placed as a channel, the thread is still not listed")
 	}
 }
 

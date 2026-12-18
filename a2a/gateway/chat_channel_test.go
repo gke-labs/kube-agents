@@ -2,10 +2,12 @@ package gateway
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"testing"
 
 	"github.com/bwmarrin/discordgo"
+	"github.com/slack-go/slack"
 )
 
 // Each adapter's marks of a channel or space and of an open one, which
@@ -15,19 +17,23 @@ import (
 // case.
 
 // placed is how a conversation with msg's marks is titled: at the default
-// switch, and with private channels titled.
-type placed struct{ channel, open, titled, titledPrivate bool }
+// switch, and with private channels titled; and whether the chats op counts
+// it as direct.
+type placed struct{ channel, open, titled, titledPrivate, direct bool }
 
 func placedOf(msg InboundMessage) placed {
 	rec := &SessionRecord{Kind: msg.Kind}
 	noteChannel(rec, msg)
-	return placed{msg.Channel, msg.Open, chatTitledAt(rec, false), chatTitledAt(rec, true)}
+	return placed{msg.Channel, msg.Open, chatTitledAt(rec, false), chatTitledAt(rec, true), consoleChatDirect(rec)}
 }
 
 var (
 	placedOpen    = placed{channel: true, open: true, titled: true, titledPrivate: true}
 	placedPrivate = placed{channel: true, titledPrivate: true}
-	placedDirect  = placed{}
+	placedDirect  = placed{direct: true}
+	// placedNowhere is a conversation the adapter could not place: neither
+	// a channel nor known direct, so the chats op lists it nowhere.
+	placedNowhere = placed{}
 )
 
 func TestTheTitleSwitchIsOffByDefault(t *testing.T) {
@@ -46,7 +52,7 @@ func TestSlackPlacesChannelsAndOpenChannels(t *testing.T) {
 		{"mpim", "mpim", "G1", "<@UBOT> hello", placedDirect},
 		{"public channel", "channel", "C1", "<@UBOT> hello", placedOpen},
 		{"private channel", "group", "G2", "<@UBOT> hello", placedPrivate},
-		{"unknown channel type", "", "C2", "<@UBOT> hello", placedDirect},
+		{"unknown channel type", "", "C2", "<@UBOT> hello", placedNowhere},
 	} {
 		msg, ok := a.inbound(context.Background(), slackMsg(c.channelType, c.channel, "U1", c.text, "10.1", ""))
 		if !ok {
@@ -85,7 +91,7 @@ func TestGchatPlacesSpacesAndOpenSpaces(t *testing.T) {
 		{"SPACE discoverable to no audience named", space("S5", "DISCOVERABLE", ""), placedPrivate},
 		{"private SPACE", space("S2", "PRIVATE", "audiences/default"), placedPrivate},
 		{"SPACE with no access settings", space("S3", "", ""), placedPrivate},
-		{"legacy ROOM (a space or a group chat)", legacyRoom, placedDirect},
+		{"legacy ROOM (a space or a group chat)", legacyRoom, placedNowhere},
 	} {
 		msg, reason := a.classify(c.ev)
 		if reason != "" {
@@ -160,5 +166,58 @@ func TestDiscordPlacesGuildChannelsNeverOpen(t *testing.T) {
 		if got := placedOf(msg); got != c.want {
 			t.Errorf("%s: %+v, want %+v", c.name, got, c.want)
 		}
+	}
+}
+
+// Slack's message shortcut places its thread from conversations.info: open
+// only where Slack says a channel is neither private nor a group or direct
+// conversation; with nothing read, a C… channel that is no group DM by name
+// is a private channel as far as the shortcut knows, and a G… one, which
+// may be a group DM, is not placed.
+func TestSlackShortcutPlacesChannelsAndOpenChannels(t *testing.T) {
+	info := func(set func(*slack.Channel)) *slack.Channel {
+		ch := &slack.Channel{}
+		ch.IsMember = true
+		set(ch)
+		return ch
+	}
+	for _, c := range []struct {
+		name, channel, chanName string
+		info                    *slack.Channel
+		readErr                 error
+		want                    placed
+	}{
+		{"public channel", "C1", "", info(func(ch *slack.Channel) { ch.IsChannel = true }), nil, placedOpen},
+		{"private channel (C id)", "C2", "", info(func(ch *slack.Channel) { ch.IsChannel, ch.IsPrivate = true, true }), nil, placedPrivate},
+		{"private channel (legacy G id)", "G2", "", info(func(ch *slack.Channel) { ch.IsGroup, ch.IsPrivate = true, true }), nil, placedPrivate},
+		{"group DM", "G3", "mpdm-alex--sam-1", info(func(ch *slack.Channel) { ch.IsMpIM, ch.IsPrivate = true, true }), nil, placedDirect},
+		{"info names no type", "C4", "", info(func(*slack.Channel) {}), nil, placedPrivate},
+		{"read failed, C id", "C5", "", nil, errors.New("ratelimited"), placedPrivate},
+		{"read failed, C id with a group DM's name", "C6", "mpdm-alex--sam-2", nil, errors.New("ratelimited"), placedNowhere},
+		{"read failed, G id", "G7", "", nil, errors.New("ratelimited"), placedNowhere},
+	} {
+		api := &fakeSlackAPI{conversationErr: c.readErr}
+		if c.info != nil {
+			api.conversations = map[string]*slack.Channel{c.channel: c.info}
+		}
+		a, _ := newShortcutAdapter(api)
+		if c.chanName == "" {
+			c.chanName = "oncall"
+		}
+		turns := runShortcut(a, shortcutPayload(t, c.channel, c.chanName, "200.9", alertMessage()))
+		if len(turns) != 1 {
+			t.Fatalf("%s: turns = %+v, want one", c.name, turns)
+		}
+		if got := placedOf(turns[0]); got != c.want {
+			t.Errorf("%s: %+v, want %+v", c.name, got, c.want)
+		}
+	}
+	// A shortcut in the bot's DM is a DM.
+	api := &fakeSlackAPI{conversations: map[string]*slack.Channel{"D9": {}}}
+	api.conversations["D9"].IsIM = true
+	a, _ := newShortcutAdapter(api)
+	turns := runShortcut(a, shortcutPayload(t, "D9", "directmessage", "200.8", alertMessage()))
+	if len(turns) != 1 || placedOf(turns[0]) != placedDirect {
+		t.Errorf("a shortcut in the bot's DM: %+v, want one direct turn", turns)
 	}
 }

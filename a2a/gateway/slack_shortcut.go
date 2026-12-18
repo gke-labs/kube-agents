@@ -84,6 +84,10 @@ const (
 	slackShortcutNotInChannel      = "I'm not in <#%s>, so I can't reply there. Invite me with /invite <@%s> and ask again."
 	slackShortcutNotInConversation = "I can't post in this conversation, so I can't look at this here."
 
+	// slackChannelIDPrefix begins a public or a private channel's id. A
+	// group DM's id has begun with G, and its name with
+	// slackGroupDMNamePrefix, which slackShortcutPlacement checks as well.
+	slackChannelIDPrefix = "C"
 	// slackGroupDMNamePrefix begins the name Slack gives a group DM.
 	slackGroupDMNamePrefix = "mpdm-"
 
@@ -294,7 +298,7 @@ func (s *SlackAdapter) shortcut(ctx context.Context, raw json.RawMessage, handle
 	// name the poster and the clicker "Someone".
 	checkCtx, cancelCheck := context.WithTimeout(runCtx, slackShortcutTimeout)
 	defer cancelCheck()
-	note, ok := s.shortcutUnreachable(checkCtx, p.Channel.ID, p.Channel.Name)
+	note, info, ok := s.shortcutUnreachable(checkCtx, p.Channel.ID, p.Channel.Name)
 	if !ok {
 		return
 	}
@@ -315,9 +319,13 @@ func (s *SlackAdapter) shortcut(ctx context.Context, raw json.RawMessage, handle
 		kind, channelType = "dm", slackChannelTypeIM
 	}
 	quoted := slackShortcutQuoted(p.Message)
+	placed := slackShortcutPlacement(p.Channel.ID, p.Channel.Name, info)
 	msg := InboundMessage{
 		Conversation: slackConversationID(channelType, p.Channel.ID, thread),
 		Kind:         kind,
+		Channel:      placed.channel,
+		Open:         placed.open,
+		GroupDM:      placed.groupDM,
 		AuthorID:     author,
 		MessageID:    p.Message.TS,
 		Text: fmt.Sprintf(slackShortcutAsk, slackShortcutWhere(p.Channel.Name),
@@ -357,22 +365,54 @@ func (s *SlackAdapter) shortcut(ctx context.Context, raw json.RawMessage, handle
 // logged where every refused post is. ok is false when the read was cut
 // short by shutdown, and then nothing goes ahead. A DM and a group DM get
 // the note without the invitation, since an app cannot be invited into one.
-func (s *SlackAdapter) shortcutUnreachable(ctx context.Context, channel, name string) (note string, ok bool) {
+// info is what conversations.info said of a conversation the bot can post
+// in, nil where it said nothing (slackShortcutPlacement).
+func (s *SlackAdapter) shortcutUnreachable(ctx context.Context, channel, name string) (note string, info *slack.Channel, ok bool) {
 	info, err := s.api.GetConversationInfoContext(ctx, &slack.GetConversationInfoInput{ChannelID: channel})
 	var resp slack.SlackErrorResponse
 	switch {
-	case err == nil && (info.IsMember || info.IsIM || info.IsMpIM):
-		return "", true
+	case err == nil && info != nil && (info.IsMember || info.IsIM || info.IsMpIM):
+		return "", info, true
 	case err == nil, errors.As(err, &resp) && resp.Err == slackChannelNotFound:
 		if strings.HasPrefix(channel, slackDMChannelPrefix) || strings.HasPrefix(name, slackGroupDMNamePrefix) {
-			return slackShortcutNotInConversation, true
+			return slackShortcutNotInConversation, nil, true
 		}
-		return fmt.Sprintf(slackShortcutNotInChannel, channel, s.botUserID), true
+		return fmt.Sprintf(slackShortcutNotInChannel, channel, s.botUserID), nil, true
 	case errors.Is(err, context.Canceled):
-		return "", false
+		return "", nil, false
 	}
 	s.log.Warn("slack: could not check the shortcut's conversation; answering there anyway", "channel", channel, "err", err)
-	return "", true
+	return "", nil, true
+}
+
+// slackShortcutPlaced is where a shortcut's conversation is, as far as the
+// shortcut can prove it (InboundMessage.Channel, Open, GroupDM).
+type slackShortcutPlaced struct{ channel, open, groupDM bool }
+
+// slackShortcutPlacement places a shortcut's conversation from what
+// conversations.info said of it (info), or, when it said nothing, from the
+// channel's id and name alone. The payload itself names only the channel's
+// id and name, so it proves nothing open: only info naming a channel that
+// is neither private nor a group or direct conversation does. Without info
+// a C… channel whose name is no group DM's is a channel, private as far as
+// the shortcut knows; a G… one may be a private channel or a group DM, and
+// stays unplaced. A D… one is a DM, which Kind says.
+func slackShortcutPlacement(id, name string, info *slack.Channel) slackShortcutPlaced {
+	switch {
+	case strings.HasPrefix(id, slackDMChannelPrefix):
+		return slackShortcutPlaced{}
+	case info != nil && info.IsIM:
+		return slackShortcutPlaced{}
+	case info != nil && info.IsMpIM:
+		return slackShortcutPlaced{groupDM: true}
+	case info != nil && (info.IsChannel || info.IsGroup || info.IsPrivate):
+		return slackShortcutPlaced{channel: true, open: info.IsChannel && !info.IsGroup && !info.IsPrivate}
+	case strings.HasPrefix(name, slackGroupDMNamePrefix):
+		return slackShortcutPlaced{}
+	case strings.HasPrefix(id, slackChannelIDPrefix):
+		return slackShortcutPlaced{channel: true}
+	}
+	return slackShortcutPlaced{}
 }
 
 // respondPrivately posts text through a payload's response_url, seen by the

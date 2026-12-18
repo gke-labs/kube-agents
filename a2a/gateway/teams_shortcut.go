@@ -30,6 +30,9 @@ const (
 	// teamsConversationChannel is a team channel's conversation type: the
 	// one kind of conversation with threads.
 	teamsConversationChannel = "channel"
+	// teamsConversationGroupChat is a group chat's conversation type, a
+	// group direct conversation (InboundMessage.GroupDM).
+	teamsConversationGroupChat = "groupChat"
 
 	// teamsShortcutAsk is the turn's text: the message quoted with who
 	// posted it, between the opening and the closing rule every ask made
@@ -208,6 +211,7 @@ func (a *TeamsAdapter) classifyShortcut(act *teamsActivity, conversation, kind s
 		Conversation: teamsConversationID(conversation),
 		Kind:         kind,
 		Channel:      strings.EqualFold(act.Conversation.ConversationType, teamsConversationChannel),
+		GroupDM:      strings.EqualFold(act.Conversation.ConversationType, teamsConversationGroupChat),
 		AuthorID:     author,
 		MessageID:    m.ID,
 		Text:         fmt.Sprintf(teamsShortcutAsk, shortcutAskQuoted(teamsShortcutPoster(m), teamsShortcutQuoted(m))),
