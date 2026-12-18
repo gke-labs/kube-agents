@@ -109,7 +109,7 @@ func (g *Gateway) postScheduledReport(ctx context.Context, route reportRoute, ke
 			return homePost{}, fmt.Errorf("%s: %w", key, err)
 		}
 		g.log.Warn("schedule thread still opening and this try can't come back; posting as a new message", logArgs...)
-		post, err := route.post(ctx, "", report.Text, report.Chat)
+		post, err := route.post(ctx, "", report)
 		if err != nil {
 			return post, err
 		}
@@ -139,10 +139,10 @@ func (g *Gateway) postScheduledReport(ctx context.Context, route reportRoute, ke
 	switch {
 	case err != nil:
 		g.log.Warn("schedule thread unavailable; posting as a new message", append(logArgs, "err", err)...)
-		post, err = route.post(ctx, "", report.Text, report.Chat)
+		post, err = route.post(ctx, "", report)
 	case thread != nil && thread.ThreadID != "" && thread.ChatID == home:
 		kept = threadIncidentSource(thread, source)
-		post, err = route.post(ctx, thread.ThreadID, report.Text, report.Chat)
+		post, err = route.post(ctx, thread.ThreadID, report)
 		if err != nil && !errors.Is(err, errPostOutcomeUnknown) && ctx.Err() == nil && !(route.destination != nil && destinationCheckFailed(err)) {
 			// A destination its check stopped is not tried again here: a new
 			// message would meet the same check, and one that passed on the
@@ -151,7 +151,7 @@ func (g *Gateway) postScheduledReport(ctx context.Context, route reportRoute, ke
 			// the platform turned the reply down): once as a new message,
 			// which becomes the day's thread.
 			g.log.Warn("schedule thread refused the reply; opening a new one", append(logArgs, "thread", thread.ThreadID, "err", err)...)
-			if post, err = route.post(ctx, "", report.Text, report.Chat); err == nil {
+			if post, err = route.post(ctx, "", report); err == nil {
 				kept = source
 				threads, done := afterPost()
 				g.keepDayThread(threads, key, post, rev, source, logArgs)
@@ -159,7 +159,7 @@ func (g *Gateway) postScheduledReport(ctx context.Context, route reportRoute, ke
 			}
 		}
 	case owned:
-		post, err = route.post(ctx, "", report.Text, report.Chat)
+		post, err = route.post(ctx, "", report)
 		switch {
 		case errors.Is(err, errPostOutcomeUnknown):
 			// It may yet land: the claim stays, and goes stale.
@@ -181,7 +181,7 @@ func (g *Gateway) postScheduledReport(ctx context.Context, route reportRoute, ke
 		// A thread in another channel: the home channel changed today. A
 		// new message, kept nowhere, so the day's thread stays as it was.
 		g.log.Info("schedule thread is in another channel; posting as a new message", append(logArgs, "threadChat", thread.ChatID)...)
-		post, err = route.post(ctx, "", report.Text, report.Chat)
+		post, err = route.post(ctx, "", report)
 	}
 	if err != nil {
 		return post, err

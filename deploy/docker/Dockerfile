@@ -57,7 +57,7 @@ ARG HERMES_AGENT_TAG
 ARG HERMES_AGENT_IMAGE=nousresearch/hermes-agent
 ARG ENVOY_VERSION=v1.39.6@sha256:1fde8efee875e4e4f6a39a90fe49d9338e1caacce5762034ef9fb4bbb9ad6aed
 ARG ENVOY_IMAGE=envoyproxy/envoy
-ARG GH_VERSION=2.106.1
+ARG GH_VERSION=2.108.0
 ARG GOLANG_IMAGE=golang
 ARG GOLANG_VERSION=1.27.5-alpine@sha256:116c17d8c68fa18fe4d06e6701246279c4640780f2b45d91282fa33b3bc8e3b1
 # The credential-proxy image's base: the Python the inventory already pins for
@@ -82,7 +82,7 @@ ARG KUBE_AGENTS_VERSION=dev
 # you do. The form is fixed (YYYYMMDDTHHMMSSZ), and both Hermes stages that
 # read it fail the build on any other: hermes-pruned also reads it as the time
 # it gives every file the upgrade wrote.
-ARG DEBIAN_SNAPSHOT=20261209T120000Z
+ARG DEBIAN_SNAPSHOT=20261217T120000Z
 # Where that day is read from: the root that holds the `debian` and
 # `debian-security` archives by day, over https with the CA bundle the Hermes
 # image ships. A build that cannot reach snapshot.debian.org passes a mirror
@@ -185,7 +185,7 @@ ENV GOSUMDB=off
 ARG TARGETOS
 ARG TARGETARCH
 ARG GH_VERSION
-ARG GH_MODULE_SUM=h1:DNKcQos5qj6y9pe9RcRvevnlBZEm0kThOoThZ2TW1S8=
+ARG GH_MODULE_SUM=h1:/ED1Ho3Yoc5dLgV23Me8G4KSsFOhIp0wovLgR7GyAng=
 COPY --from=watcher-builder /usr/local/bin/go-licenses /usr/local/bin/identify_license /usr/local/bin/
 RUN --mount=type=bind,source=hack/licenses,target=/mnt \
     set -eu; \
@@ -3785,8 +3785,8 @@ ARG KUBECTL_VERSION=1.36.8
 ARG KUBECTL_SHA256_AMD64=ce77dd448bc306a1dee7b5913fa805b2dd1d6039340b8032b17be1b1c0c79f4d
 ARG KUBECTL_SHA256_ARM64=3ad73beb978d0457a1f5368c79dd8bbc0b2205bce24ed74c7a14c305bb7b7beb
 ARG GH_VERSION
-ARG GH_SHA256_AMD64=a59bff59fb9652db1047e4574d0cdfb8be907fbc46921edea60555b3a43abcf8
-ARG GH_SHA256_ARM64=082b4873a77da76115128a6e5ee1682bfdf18514068ab9023fd45cd1452e839a
+ARG GH_SHA256_AMD64=76a64c047e63e296c7dc193ec56918dd852b6da8f1dbeeab5e60eb1faed01b7f
+ARG GH_SHA256_ARM64=dc79baf37de1cd59e48ea51176ab2e2f86822da14fc1f7aec7a9c5f6792843ac
 # The license files of the software here that no Debian package brings, under
 # /usr/share/licenses/<name>. kubectl's are the LICENSES tree of
 # kubernetes.tar.gz, the small archive of the same release on dl.k8s.io, as in

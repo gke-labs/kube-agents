@@ -17,7 +17,7 @@
 // (NewHandler) per fake cluster, serving core Nodes, Pods, Events, Namespaces,
 // Services, and workload/autoscaling/policy resources (Deployments,
 // ReplicaSets, StatefulSets, DaemonSets, Jobs, CronJobs, HPAs, PDBs,
-// ResourceQuotas) plus discovery from a seeded generator rather than a stored
+// ResourceQuotas, Secrets) plus discovery from a seeded generator rather than a stored
 // dataset, over the wire a real client-go sees. It paginates with limit and
 // continue, streams watches with bookmarks and watch-list initial events,
 // answers in JSON or protobuf as the Accept header asks, keeps a compaction
@@ -36,7 +36,9 @@
 // under tests/scale/kwok. The package owns the padding of a Pod (payload.go):
 // the seeder pads the Pods it creates with AddPodPayload, and a generator
 // pads its own when Sizes.PodPayloadBytes is set, which is how
-// cmd/kwok-fake-upstream serves a profile's heavy Pods. The handler has one
+// cmd/kwok-fake-upstream serves a profile's heavy Pods. It owns the padding
+// of a Secret too, in its annotations, for a generator whose
+// Sizes.SecretPayloadBytes is set; the seeder creates no Secret. The handler has one
 // consumer outside the tests:
 // cmd/kwok-fake-upstream serves one NewHandler on a loopback port as the
 // upstream of the k8s-api-proxy that lane's saturation sweep loads. That

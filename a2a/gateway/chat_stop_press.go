@@ -164,7 +164,7 @@ func (g *Gateway) tellRefusedOnLine(rec *SessionRecord, msg InboundMessage, back
 	if rs != nil {
 		rs.lastLine = ""
 	}
-	g.log.Info("refused stop press: said on the line", "backend", backend, "conversation", rec.Key)
+	g.log.Info("refused stop press: said on the line", "backend", backend, "conversation", rec.Key, lib.LogKeyTask, active.TaskID, correlationAttr(active.CorrelationID))
 }
 
 // closeLineOnPress edits the active task's line to text with no Stop

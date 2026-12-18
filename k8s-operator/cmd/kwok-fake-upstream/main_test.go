@@ -31,8 +31,12 @@ import (
 	"github.com/gke-labs/kube-agents/k8s-operator/pkg/fakeapiserver"
 )
 
-// profilesDir is tests/scale/kwok/profiles from this package.
-const profilesDir = "../../../tests/scale/kwok/profiles"
+// profilesDir is tests/scale/kwok/profiles from this package, and
+// fakeProfile the one profile only this command takes.
+const (
+	profilesDir = "../../../tests/scale/kwok/profiles"
+	fakeProfile = "../../../tests/scale/kwok/profiles/fake/smoke-secrets.json"
+)
 
 func TestParseFlagsDefaults(t *testing.T) {
 	cfg, err := parseFlags([]string{"--listen-addr", "127.0.0.1:18445", "--profile", "smoke.json"}, io.Discard)
@@ -111,6 +115,11 @@ func TestSizesFromTheProfileFilesAndTheFlags(t *testing.T) {
 	if want := (fakeapiserver.Sizes{Nodes: 100, Pods: 3000, Events: 5000, PodPayloadBytes: 48 << 10}); err != nil || got != want {
 		t.Errorf("smoke-heavy.json: %+v, %v; want %+v", got, err, want)
 	}
+	// The fake's own profile adds the Secrets and their payload.
+	got, err = config{profilePath: fakeProfile, nodes: unsetCount, pods: unsetCount, events: unsetCount}.sizes()
+	if want := (fakeapiserver.Sizes{Nodes: 100, Pods: 3000, Events: 5000, Secrets: 1000, SecretPayloadBytes: 28 << 10}); err != nil || got != want {
+		t.Errorf("%s: %+v, %v; want %+v", fakeProfile, got, err, want)
+	}
 	// Every profile file of the lane is read with the keys it has: one this
 	// command does not know fails here before it fails a sweep.
 	files, err := filepath.Glob(filepath.Join(profilesDir, "*.json"))
@@ -134,6 +143,35 @@ func TestSizesFromTheProfileFilesAndTheFlags(t *testing.T) {
 		}
 		if _, err := (config{profilePath: path, nodes: unsetCount, pods: unsetCount, events: unsetCount}).sizes(); err == nil || !strings.Contains(err.Error(), "pod_payload_bytes must be between 0 and 262144") {
 			t.Errorf("%s: %v, want the payload refused by its key", name, err)
+		}
+	}
+	for name, c := range map[string]struct{ body, wantErr string }{
+		"negative-secrets.json":    {`{"nodes": 1, "pods": 1, "namespaces": 1, "services": 1, "events": 1, "secrets": -1}`, "secrets must not be negative"},
+		"secret-payload-over.json": {`{"nodes": 1, "pods": 1, "namespaces": 1, "services": 1, "events": 1, "secrets": 1, "secret_payload_bytes": 131073}`, "secret_payload_bytes must be between 0 and 131072"},
+		"negative-secret-pad.json": {`{"nodes": 1, "pods": 1, "namespaces": 1, "services": 1, "events": 1, "secrets": 1, "secret_payload_bytes": -1}`, "secret_payload_bytes must be between 0 and 131072"},
+	} {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte(c.body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := (config{profilePath: path, nodes: unsetCount, pods: unsetCount, events: unsetCount}).sizes(); err == nil || !strings.Contains(err.Error(), c.wantErr) {
+			t.Errorf("%s: %v, want %q", name, err, c.wantErr)
+		}
+	}
+	// A payload of exactly its limit is taken, the Pods' and the Secrets'.
+	for name, c := range map[string]struct {
+		body string
+		want fakeapiserver.Sizes
+	}{
+		"largest-payload.json":    {`{"nodes": 1, "pods": 1, "namespaces": 1, "services": 1, "events": 1, "pod_payload_bytes": 262144}`, fakeapiserver.Sizes{Nodes: 1, Pods: 1, Events: 1, PodPayloadBytes: fakeapiserver.MaxPodPayloadBytes}},
+		"largest-secret-pad.json": {`{"nodes": 1, "pods": 1, "namespaces": 1, "services": 1, "events": 1, "secrets": 1, "secret_payload_bytes": 131072}`, fakeapiserver.Sizes{Nodes: 1, Pods: 1, Events: 1, Secrets: 1, SecretPayloadBytes: fakeapiserver.MaxSecretPayloadBytes}},
+	} {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte(c.body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := (config{profilePath: path, nodes: unsetCount, pods: unsetCount, events: unsetCount}).sizes(); err != nil || got != c.want {
+			t.Errorf("%s: %+v, %v; want %+v", name, got, err, c.want)
 		}
 	}
 	for name, body := range map[string]string{
@@ -164,7 +202,7 @@ type listPage struct {
 
 // serve prints the serving line for the listener it was given and then
 // answers on it, with the page cache and without: each of the three
-// resources pages to its count under the sweep's selector, which excludes
+// resources, and the Secrets, pages to its count under the sweep's selector, which excludes
 // nothing, and the run ends when its context does. The test reads the line
 // before it sends anything, so it waits on the server and on no clock.
 func TestServeAnswersOnTheGivenListenerUntilItsContextEnds(t *testing.T) {
@@ -174,7 +212,7 @@ func TestServeAnswersOnTheGivenListenerUntilItsContextEnds(t *testing.T) {
 }
 
 func serveAndPage(t *testing.T, pageCacheBytes int64) {
-	sizes := fakeapiserver.Sizes{Nodes: 7, Pods: 23, Events: 31}
+	sizes := fakeapiserver.Sizes{Nodes: 7, Pods: 23, Events: 31, Secrets: 17, SecretPayloadBytes: 64}
 	const pageLimit = 10
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -198,7 +236,7 @@ func serveAndPage(t *testing.T, pageCacheBytes int64) {
 	base := strings.TrimSuffix(strings.TrimPrefix(line, servingPrefix), "\n")
 	client := &http.Client{Transport: &http.Transport{}}
 	defer client.CloseIdleConnections()
-	for path, count := range map[string]int{"/api/v1/nodes": sizes.Nodes, "/api/v1/pods": sizes.Pods, "/api/v1/events": sizes.Events} {
+	for path, count := range map[string]int{"/api/v1/nodes": sizes.Nodes, "/api/v1/pods": sizes.Pods, "/api/v1/events": sizes.Events, "/api/v1/secrets": sizes.Secrets} {
 		served := 0
 		token := ""
 		for pages := 1; ; pages++ {
@@ -237,7 +275,7 @@ func serveAndPage(t *testing.T, pageCacheBytes int64) {
 	}
 	// What the cache does not hold is the fake's to answer: its discovery,
 	// and a path it does not serve.
-	for path, want := range map[string]int{"/api": http.StatusOK, "/api/v1/secrets": http.StatusNotFound} {
+	for path, want := range map[string]int{"/api": http.StatusOK, "/api/v1/configmaps": http.StatusNotFound} {
 		resp, err := client.Get(base + path)
 		if err != nil {
 			t.Fatal(err)
