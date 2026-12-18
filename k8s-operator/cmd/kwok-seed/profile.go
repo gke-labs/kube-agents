@@ -20,6 +20,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+
+	"github.com/gke-labs/kube-agents/k8s-operator/pkg/fakeapiserver"
 )
 
 const (
@@ -32,12 +34,20 @@ const (
 	flagEvents     = "events"
 
 	// podPayloadKey is the one profile key that is not a count, and has no
-	// flag: bytes of padding the seeder adds to every Pod (payload.go).
+	// flag: bytes of padding the seeder adds to every Pod
+	// (fakeapiserver's payload.go).
 	podPayloadKey = "pod_payload_bytes"
-	// maxPodPayloadBytes keeps a padded Pod far under etcd's 1.5 MiB request
-	// limit, and the annotation half of the padding (128 KiB with its keys)
-	// under the API server's 256 KiB limit on a Pod's annotations.
-	maxPodPayloadBytes = 256 << 10
+	// maxPodPayloadBytes is the padding's limit, which the fake upstream
+	// holds a profile to as well.
+	maxPodPayloadBytes = fakeapiserver.MaxPodPayloadBytes
+
+	// secretsKey and secretPayloadKey are profile keys of the fake upstream
+	// (cmd/kwok-fake-upstream), which serves that many padded Secrets. The
+	// seeder creates no Secret, so it refuses a profile that sets either
+	// rather than seed a cluster without what the profile names.
+	secretsKey           = "secrets"
+	secretPayloadKey     = "secret_payload_bytes"
+	fakeOnlyKeyErrFormat = "%s is set to %d, and kwok-seed creates no Secrets: this profile is for the fake upstream (SATURATION_UPSTREAM=fake)"
 )
 
 // countField is one of the profile's counts: its name, which serves as the
@@ -65,14 +75,17 @@ var countFields = []countField{
 // generator and the phases take, and how heavy its Pods are.
 // tests/scale/kwok/profiles/*.json carry one each; the count flags override
 // single counts. PodPayloadBytes is left out of a profile whose Pods are the
-// generator's own, and of the summary such a run writes.
+// generator's own, and of the summary such a run writes. Secrets and
+// SecretPayloadBytes are read so that validate can refuse them by name.
 type profile struct {
-	Nodes           int `json:"nodes"`
-	Pods            int `json:"pods"`
-	Namespaces      int `json:"namespaces"`
-	Services        int `json:"services"`
-	Events          int `json:"events"`
-	PodPayloadBytes int `json:"pod_payload_bytes,omitempty"`
+	Nodes              int `json:"nodes"`
+	Pods               int `json:"pods"`
+	Namespaces         int `json:"namespaces"`
+	Services           int `json:"services"`
+	Events             int `json:"events"`
+	PodPayloadBytes    int `json:"pod_payload_bytes,omitempty"`
+	Secrets            int `json:"secrets,omitempty"`
+	SecretPayloadBytes int `json:"secret_payload_bytes,omitempty"`
 }
 
 // loadProfile reads a profile file. An unknown key is an error rather than
@@ -113,7 +126,8 @@ func (p profile) counts() map[string]int {
 
 // validate rejects a count of zero or less, more nodes than pods (pods land
 // on node i mod nodes, so a node past the pod count would stay empty), and a
-// Pod payload that is negative or over maxPodPayloadBytes.
+// Pod payload that is negative or over maxPodPayloadBytes, and either of the
+// fake upstream's Secret keys.
 func (p profile) validate() error {
 	counts := p.counts()
 	for _, c := range countFields {
@@ -126,6 +140,12 @@ func (p profile) validate() error {
 	}
 	if p.PodPayloadBytes < 0 || p.PodPayloadBytes > maxPodPayloadBytes {
 		return fmt.Errorf("%s must be between 0 and %d, got %d", podPayloadKey, maxPodPayloadBytes, p.PodPayloadBytes)
+	}
+	if p.Secrets != 0 {
+		return fmt.Errorf(fakeOnlyKeyErrFormat, secretsKey, p.Secrets)
+	}
+	if p.SecretPayloadBytes != 0 {
+		return fmt.Errorf(fakeOnlyKeyErrFormat, secretPayloadKey, p.SecretPayloadBytes)
 	}
 	return nil
 }

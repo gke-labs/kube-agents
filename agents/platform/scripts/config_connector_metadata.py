@@ -68,8 +68,9 @@ watch, a sort on another field than name, namespace or creation time, and
 header, so its sections are judged as the MCP tables are, with the label
 columns kubectl adds after the printer columns allowed too. YAML, JSON and raw
 output is parsed and redacted, and so is the YAML or JSON output of any other
-``get`` or ``wait`` that names one of the groups. Output cut short, or that
-can't be read, is withheld.
+``get`` or ``wait`` that names one of the groups (a watch's JSON object by
+object). Output cut short, or that can't be read, is withheld, with a note of
+its own for a read that only names a group.
 """
 
 from __future__ import annotations
@@ -485,6 +486,13 @@ WITHHELD_KUBECTL_OUTPUT = (
     "The output is withheld: it reads the Config Connector kinds that carry VM metadata, and the broker "
     "could not take their VM metadata values out of it.\n"
 )
+# For a read the argv doesn't show to reach the kinds, whose JSON or YAML names
+# one of their API groups (_parsed_output_names_the_group): it may hold none of
+# the kinds, so the note doesn't say it reads them.
+WITHHELD_KUBECTL_GROUP_OUTPUT = (
+    "The output is withheld: it names an API group of the Config Connector kinds that carry VM metadata, "
+    "and the broker could not read it to check it for their VM metadata values.\n"
+)
 REFUSED_KUBECTL_DESCRIBE = (
     RULE,
     "kubectl describe is refused for the Config Connector kinds that carry VM metadata, since its free "
@@ -831,6 +839,22 @@ def _yaml_loader() -> Any:
     # So does a bare `<<` as a value (the merge tag); as a key, flatten_mapping
     # reads it before any constructor runs.
     Loader.add_constructor("tag:yaml.org,2002:merge", yaml.SafeLoader.construct_yaml_str)
+
+    # A plain scalar shaped like a date that isn't one (`2001-99-99`) resolves
+    # to the timestamp tag, and `0b_` or `0x_` to the int tag, and SafeLoader
+    # can't build either. Each is the string kubectl printed. The float tag
+    # resolves only on forms it builds.
+    def or_string(construct: Any) -> Any:
+        def constructor(loader: Any, node: Any) -> Any:
+            try:
+                return construct(loader, node)
+            except ValueError:
+                return yaml.SafeLoader.construct_yaml_str(loader, node)
+
+        return constructor
+
+    Loader.add_constructor("tag:yaml.org,2002:timestamp", or_string(yaml.SafeLoader.construct_yaml_timestamp))
+    Loader.add_constructor("tag:yaml.org,2002:int", or_string(yaml.SafeLoader.construct_yaml_int))
     return Loader
 
 
@@ -1429,7 +1453,8 @@ def _json_documents(output: str) -> list[str]:
     """The JSON documents in `output`, printed one after another.
 
     `kubectl wait -o json` prints each object it waited for on its own, with no
-    List around them.
+    List around them, and `kubectl get --watch -o json` each object (or, with
+    `--output-watch-events`, each event) as it comes.
     """
     decoder = json.JSONDecoder()
     documents: list[str] = []
@@ -1503,7 +1528,8 @@ def kubectl_redact_output(
     verb = _kubectl_verb(argv)
     if verb in (None, KUBECTL_DESCRIBE) or not stdout:
         return stdout, None
-    if not kubectl_reaches(argv) and not _parsed_output_names_the_group(argv, verb, stdout):
+    reaches = kubectl_reaches(argv)
+    if not reaches and not _parsed_output_names_the_group(argv, verb, stdout):
         return stdout, None
     try:
         if cut:
@@ -1514,7 +1540,11 @@ def kubectl_redact_output(
         if flags.verbose:
             raise Unreadable("a verbose read")
         output_format = "json" if flags.raw else flags.output_format
-        if verb == KUBECTL_WAIT and output_format == "json":
+        # `wait` prints each object it waited for on its own, and a watch
+        # (refused when the argv reaches the kinds) prints each object or event
+        # as it comes: JSON documents one after another, each read on its own.
+        # An event (--output-watch-events) names no kind, so it is withheld.
+        if output_format == "json" and (verb == KUBECTL_WAIT or flags.watch):
             documents = _json_documents(stdout)
             redacted_documents = [_redact_parsed(document, output_format, named=True) for document in documents]
             if all(after is before for after, before in zip(redacted_documents, documents)):
@@ -1530,4 +1560,4 @@ def kubectl_redact_output(
             return stdout, "kept"
         raise Unreadable(f"unexpected output format {output_format!r}")
     except Exception:  # noqa: BLE001 - every failure is the one answer, the output withheld
-        return WITHHELD_KUBECTL_OUTPUT, "withheld"
+        return (WITHHELD_KUBECTL_OUTPUT if reaches else WITHHELD_KUBECTL_GROUP_OUTPUT), "withheld"

@@ -1,0 +1,15 @@
+{
+  "serviceAccount": "system:serviceaccount:kubeagents-system:agent",
+  "user": "session-revocations",
+  "account": "TRUSTED",
+  "grants": {
+    "publish": [
+      "credential.schedule.ask.*",
+      "_INBOX.session-revocations.>"
+    ],
+    "subscribe": [
+      "credential.session.turnend",
+      "credential.schedule.reply.>"
+    ]
+  }
+}

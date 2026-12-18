@@ -20,7 +20,7 @@ An install whose GitHub forge is a GitHub Enterprise Server uses `uninstall.sh` 
 ./uninstall.sh
 ```
 
-`terraform` must be on your `PATH` — it is the teardown engine as much as the install engine, and unlike `install.sh` this script installs nothing on your behalf. On an install made onto a cluster it did not create, put `helm` on your `PATH` too: without it the teardown warns and leaves the Helm releases to Terraform's Helm provider (see the table below). With an install to tear down and no terraform it refuses with exit 1, so a machine that only ever had the installer's auto-install cannot tear the install down. The check runs after the state lookup below, so a target with no state exits 3 without it. See [Prerequisites](/kube-agents/install/prerequisites/).
+`terraform` must be on your `PATH` — it is the teardown engine as much as the install engine, and unlike `install.sh` this script installs nothing on your behalf. On an install made onto a cluster it did not create, put `helm` on your `PATH` too: without it the teardown warns and leaves the Helm releases to Terraform's Helm provider (see the table below). With an install to tear down and no terraform it refuses with exit 1, so a machine that only ever had the installer's auto-install cannot tear the install down. The check runs after the state lookup below, so a target with no state exits 3 without it. See [Prerequisites](/install/prerequisites/).
 
 `uninstall.sh` runs the install engine in reverse: it finds the install's Terraform state in GCS (bucket `<project>-kube-agents-tfstate`, prefix `kube-agents/<cluster>` — derived from the install coordinates, so a fresh clone works), regenerates `terraform.tfvars`, and drives `terraform destroy` through the composition's [`lifecycle.sh destroy`](https://github.com/gke-labs/kube-agents/blob/main/terraform/examples/full-install/lifecycle.sh). Your `install.env` is left in place -- it is your file, not one the installer generated.
 
@@ -72,7 +72,7 @@ The finalizer removes the agent's cluster-scoped RBAC, and Kubernetes garbage-co
 
 An install whose `PlatformAgent` was applied with `kubectl` ([Method 2 in INSTALL.md](https://github.com/gke-labs/kube-agents/blob/main/INSTALL.md#method-2-manual-kubernetes-cluster-deployment)) comes apart the same way: delete the `PlatformAgent` and wait, then remove the operator (`make undeploy` and `make uninstall` in `k8s-operator/`). Removing the operator first strands the resource on its finalizer.
 
-A workspace registered by hand in another Hermes harness ([Manual install](/kube-agents/install/manual/)) is removed in that harness: unregister the `platform` agent, and the `chat` front door if you registered it, remove any scheduled jobs you wired by hand, and delete the copied `agents/platform` and `agents/chat` directories.
+A workspace registered by hand in another Hermes harness ([Manual install](/install/manual/)) is removed in that harness: unregister the `platform` agent, and the `chat` front door if you registered it, remove any scheduled jobs you wired by hand, and delete the copied `agents/platform` and `agents/chat` directories.
 
 ## What a teardown leaves
 
@@ -137,10 +137,10 @@ kubectl delete pvc data-platform-agent-a2a-nats-0 data-platform-agent-a2a-nats-1
 
 The bus StatefulSet is marked for deletion before the volumes. A volume deleted while the StatefulSet still runs is recreated with its server and left behind, and a later install can then fail to place that server.
 
-With the preview `platformAgent.security.tierIdentity: Enabled`, the chart's built-in `Tier` resources carry read rules, and deleting them needs `escalate` on clusterroles. A cluster administrator has it.
+With the [preview](/reference/preview-features/) `platformAgent.security.tierIdentity: Enabled`, the chart's built-in `Tier` resources carry read rules, and deleting them needs `escalate` on clusterroles. A cluster administrator has it.
 
 ## Where to go next
 
-- [Upgrade](/kube-agents/install/upgrade/) — moving an install to a newer release instead of removing it.
+- [Upgrade](/install/upgrade/) — moving an install to a newer release instead of removing it.
 - [Full-install composition README](https://github.com/gke-labs/kube-agents/tree/main/terraform/examples/full-install#teardown-and-re-apply) — the teardown asymmetries in detail, and running `terraform destroy` by hand.
-- [Security & IAM](/kube-agents/reference/security-and-iam/) — the GCP service accounts and bindings the teardown removes.
+- [Security & IAM](/reference/security-and-iam/) — the GCP service accounts and bindings the teardown removes.

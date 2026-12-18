@@ -49,9 +49,9 @@ import (
 const (
 	// Redacted is the marker a scrubbed value is replaced with.
 	Redacted = "[redacted]"
-	// ToolResultParseCap is the most of one tool result's text the JSON
-	// readers read: an executor's own cap on the result body it accepts,
-	// so a Secret list of any size it accepts is read whole.
+	// ToolResultParseCap is the most of one tool result's text the Secret
+	// readers (JSON and YAML) read: an executor's own cap on the result body
+	// it accepts, so a Secret list of any size it accepts is read whole.
 	ToolResultParseCap = 8 << 20
 )
 
@@ -78,11 +78,13 @@ const (
 	seenSecretResultBytes   = 256 << 10
 	seenShapeResultEntries  = 64
 	seenShapeResultBytes    = 96 << 10
-	// toolResultScanCap bounds how much of one result's text the regex
-	// readers (the shape rules, the YAML reader) scan.
+	// toolResultScanCap bounds how much of one result's text the shape
+	// rules scan, and, a second time over, how much of the values read out
+	// of its texts they scan (toolResultCollector.embeddedBudget).
 	toolResultScanCap = 1 << 20
-	// toolResultParseCap bounds the text the JSON readers (a whole parse,
-	// the scan of JSON cut short) read: ToolResultParseCap.
+	// toolResultParseCap bounds the text the Secret readers (a whole JSON
+	// parse, the scan of JSON cut short, the YAML reader) read:
+	// ToolResultParseCap.
 	toolResultParseCap = ToolResultParseCap
 	// toolResultNestDepth bounds how deep JSON text inside a result's
 	// strings is parsed (a terminal result is JSON whose output is
@@ -624,7 +626,7 @@ func (s *Seen) CollectToolResult(raw json.RawMessage) {
 	if s == nil || len(raw) == 0 {
 		return
 	}
-	c := toolResultCollector{set: s, budget: toolResultScanCap, gen: s.newGen()}
+	c := toolResultCollector{set: s, budget: toolResultScanCap, embeddedBudget: toolResultScanCap, gen: s.newGen()}
 	var v any
 	if json.Unmarshal(raw, &v) != nil {
 		c.text(string(raw), 0)
@@ -635,8 +637,13 @@ func (s *Seen) CollectToolResult(raw json.RawMessage) {
 
 type toolResultCollector struct {
 	set    *Seen
-	budget int    // bytes of text the shape rules may still read
-	gen    uint64 // this result's generation (Seen)
+	budget int // bytes of text the shape rules may still read
+	// embeddedBudget is the same for the values read out of the result's
+	// texts (embeddedJSON): a budget of its own, so a large value found in
+	// one string doesn't leave a later string without its shape scan.
+	embeddedBudget int
+	inEmbedded     bool   // reading embedded values: budget is theirs
+	gen            uint64 // this result's generation (Seen)
 }
 
 func (c *toolResultCollector) addSecret(v string)          { c.set.addPlain(v, true, c.gen) }
@@ -718,7 +725,8 @@ func (c *toolResultCollector) secretObject(m map[string]any) {
 
 // text reads one string of a result: as JSON when it is JSON text (read
 // whole, or scanned when cut short), as YAML when it holds a kind: Secret
-// line, and through the shape rules within the scan budget. JSON that
+// line (both within toolResultParseCap), and through the shape rules within
+// the scan budget. JSON that
 // parses is read as a structure, so the shape rules see each of its
 // strings unescaped, and then as text too, so the rules that need a key
 // and its value together see pairs that span fields or items (an env
@@ -753,15 +761,28 @@ func (c *toolResultCollector) text(t string, depth int) {
 		// Secret printed after a long log is still read.
 		embedded = true
 	}
-	if strings.Contains(scan, "Secret") && yamlAnySecretKindPattern.MatchString(scan) {
-		c.yamlSecrets(scan)
+	// YAML Secrets are read as far as JSON ones are, the parse cap, not
+	// only the shape scan's first part: a Secret printed after a long log is
+	// still read.
+	if strings.Contains(parse, "Secret") && yamlAnySecretKindPattern.MatchString(parse) {
+		c.yamlSecrets(parse)
 	}
 	c.shapeScan(scan)
 	// After the text's own shape scan: the values read here go through the
-	// shape rules too, and their reads must not use up the budget the text
-	// itself is scanned with.
+	// shape rules too, against a budget of their own (embeddedBudget), so they
+	// use up neither the budget the text itself is scanned with nor what is
+	// left of it for the result's later strings. A value nested inside one
+	// already being read draws from the same embedded budget.
 	if embedded {
-		c.embeddedJSON(parse, depth)
+		if c.inEmbedded {
+			c.embeddedJSON(parse, depth)
+		} else {
+			c.inEmbedded = true
+			c.budget, c.embeddedBudget = c.embeddedBudget, c.budget
+			c.embeddedJSON(parse, depth)
+			c.budget, c.embeddedBudget = c.embeddedBudget, c.budget
+			c.inEmbedded = false
+		}
 	}
 }
 
@@ -1246,7 +1267,22 @@ func (c *toolResultCollector) jsonSecretScan(t string) {
 // whose own kind is Secret: a document, and each list item at any depth
 // (kubectl's -o yaml of several Secrets is a List whose items are
 // indented), each item read only for its own lines.
-func (c *toolResultCollector) yamlSecrets(t string) {
+//
+// One pass over a document's lines keeps the list items still open, each at
+// the column its keys start, and marks the innermost one whose own kind line
+// is Secret: a line cut to that item's column that reads kind: Secret, as
+// yamlScope tests it. An outer item can't own a line indented past an inner
+// one. A second pass gives each line to the items that own it (below), so a
+// line is read for at most two items however the items nest or however many
+// blank lines run between them, and no Secret item is ever skipped. A Secret
+// nested in another's non-data field owns its own lines; an item nested in a
+// Secret that isn't one gives its lines to that Secret; and an item inside a
+// Secret's data or stringData block (a "- " line in a block scalar there)
+// gives them to that Secret, and, when it reads kind: Secret and is the
+// innermost such item, to itself as well. It returns the bytes the item reads took in all, blank lines
+// included (a test holds them to twice the document's size, and to its size
+// where no Secret sits in another's data).
+func (c *toolResultCollector) yamlSecrets(t string) (itemBytes int) {
 	for _, doc := range yamlDocSeparatorPattern.Split(t, -1) {
 		if !yamlAnySecretKindPattern.MatchString(doc) {
 			continue
@@ -1256,27 +1292,123 @@ func (c *toolResultCollector) yamlSecrets(t string) {
 			lines[i] = strings.TrimRight(lines[i], "\r")
 		}
 		c.yamlScope(lines)
-		for i, line := range lines {
-			m := yamlListItemPattern.FindStringSubmatchIndex(line)
-			if m == nil {
+		type openItem struct{ col, start int }
+		var open []openItem
+		var secretItems []openItem
+		marked := -1 // the start of the item last marked, so an item is marked once
+		for k, line := range lines {
+			if t := strings.TrimSpace(line); t == "" || strings.HasPrefix(t, "#") {
+				continue // a blank or comment line, at any column, ends no item
+			}
+			indent := yamlIndent(line)
+			for len(open) > 0 && indent < open[len(open)-1].col {
+				open = open[:len(open)-1]
+			}
+			if m := yamlListItemPattern.FindStringSubmatchIndex(line); m != nil {
+				open = append(open, openItem{col: m[1] - 1, start: k})
+			}
+			if len(open) == 0 {
 				continue
 			}
-			col := m[1] - 1 // the item's own keys start here
-			item := []string{line[col:]}
-			for _, next := range lines[i+1:] {
-				// A blank or comment line, at any column, does not end it.
-				if t := strings.TrimSpace(next); t == "" || strings.HasPrefix(t, "#") {
-					item = append(item, "")
-					continue
-				}
-				if yamlIndent(next) < col {
-					break
-				}
-				item = append(item, next[col:])
+			top := open[len(open)-1]
+			if top.start != marked && indent <= top.col && yamlSecretKindPattern.MatchString(line[top.col:]) {
+				secretItems = append(secretItems, top)
+				marked = top.start
 			}
-			c.yamlScope(item)
+		}
+		marks := make(map[int]bool, len(secretItems))
+		for _, it := range secretItems {
+			marks[it.start] = true
+		}
+		// An item has up to two owners. Its owner is the innermost marked
+		// item open at it, unless it opened in a Secret's data or stringData
+		// block: there it is text of that Secret's value, even a "- " line
+		// reading kind: Secret, and that Secret is its owner. A "- kind:
+		// Secret" line there is a Secret's manifest embedded in the value too,
+		// so the innermost such item is also its second owner (sec), read
+		// with a scope of its own, as main read it. Both are found when the
+		// item opens, so a line's owners cost nothing however deep the items
+		// nest, and a line is read for at most two items.
+		type ownedItem struct {
+			col, owner, ownerCol int
+			self                 bool // its own owner, so inData is live for it
+			inData               bool // its owner's line is in its data or stringData block
+			sec, secCol          int  // the innermost Secret item opened in owner's data, if any
+		}
+		var order []int // the owners' starts, in the order first read
+		bodies := make(map[int][]string, len(secretItems))
+		read := func(owner, col int, line string) {
+			if _, ok := bodies[owner]; !ok {
+				order = append(order, owner)
+			}
+			bodies[owner] = append(bodies[owner], line[col:])
+			itemBytes += len(line) + 1
+		}
+		var stack []ownedItem
+		for k, line := range lines {
+			if t := strings.TrimSpace(line); t == "" || strings.HasPrefix(t, "#") {
+				// A blank or comment line, at any column, ends no item: it is
+				// counted to each owner it falls in and read by no one. The
+				// empty piece after a final newline is no line at all.
+				if len(stack) > 0 && k < len(lines)-1 {
+					top := stack[len(stack)-1]
+					if top.owner >= 0 {
+						itemBytes += len(line) + 1
+					}
+					if top.sec >= 0 {
+						itemBytes += len(line) + 1
+					}
+				}
+				continue
+			}
+			indent := yamlIndent(line)
+			for len(stack) > 0 && indent < stack[len(stack)-1].col {
+				stack = stack[:len(stack)-1]
+			}
+			pushed := false
+			if m := yamlListItemPattern.FindStringSubmatchIndex(line); m != nil {
+				item := ownedItem{col: m[1] - 1, owner: -1, sec: -1}
+				var parent ownedItem
+				hasParent := len(stack) > 0
+				if hasParent {
+					parent = stack[len(stack)-1]
+				}
+				switch {
+				case hasParent && parent.owner >= 0 && parent.inData:
+					item.owner, item.ownerCol, item.inData = parent.owner, parent.ownerCol, true
+					item.sec, item.secCol = parent.sec, parent.secCol
+					if marks[k] {
+						item.sec, item.secCol = k, item.col
+					}
+				case marks[k]:
+					item.owner, item.ownerCol, item.self = k, item.col, true
+				case hasParent:
+					item.owner, item.ownerCol, item.inData = parent.owner, parent.ownerCol, parent.inData
+					item.sec, item.secCol = parent.sec, parent.secCol
+				}
+				stack = append(stack, item)
+				pushed = true
+			}
+			if len(stack) == 0 {
+				continue
+			}
+			top := &stack[len(stack)-1]
+			if top.self && (pushed || indent == top.col) {
+				// One of the owner's own keys: it opens or closes a block.
+				top.inData = yamlTopBlockPattern.MatchString(line[top.col:])
+			}
+			if top.owner >= 0 {
+				read(top.owner, top.ownerCol, line)
+			}
+			if top.sec >= 0 {
+				read(top.sec, top.secCol, line)
+			}
+		}
+		for _, start := range order {
+			c.yamlScope(bodies[start])
 		}
 	}
+	return itemBytes
 }
 
 // yamlScope reads one scope's top-level data and stringData blocks when

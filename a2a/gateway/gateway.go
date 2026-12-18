@@ -589,6 +589,9 @@ type Gateway struct {
 	// consoleIdentity checks the login token a console read ask carries
 	// (#9208); nil refuses every ask.
 	consoleIdentity *identitytoken.Verifier
+	// consoleReplies takes an admitted console turn's reply subject
+	// (SetConsoleReplySink); nil sends console output to .out alone.
+	consoleReplies ConsoleReplySink
 	log             *slog.Logger
 	spawner         spawner // nil until SpawnSessions arms (W4)
 	// usage reads what "/feedback summary" prints (feedback_summary.go);
@@ -1583,7 +1586,7 @@ func (g *Gateway) enqueueInbound(msg InboundMessage) {
 	// Once per fill: a tab publishing in a loop would otherwise get a log
 	// line and a post for every frame it loses.
 	g.log.Warn("console frame dropped", "reason", "queue full", "conversation", msg.Conversation, "messageId", msg.MessageID, "queued", consoleQueueCap)
-	g.post(msg.Conversation, fmt.Sprintf(consoleQueueFullNotice, consoleQueueCap))
+	g.postConsoleRefusal(msg, fmt.Sprintf(consoleQueueFullNotice, consoleQueueCap))
 }
 
 type sessionLockEntry struct {
@@ -1682,7 +1685,9 @@ func (g *Gateway) handleInbound(msg InboundMessage) {
 	// A verified click on an incident option runs no turn when it finds a
 	// task running (routeTurn refuses it), when its turn would run on a
 	// session pod with no report kept for the clicked message (routeTurn
-	// refuses that too), or when the session cap refuses
+	// refuses that too), when it carries the mark of a card held to its
+	// thread's newest report and the clicked message is not that report's
+	// post (routeTurn, heldClickRefusal), or when the session cap refuses
 	// its turn, and then the adapter must hear that it does not go on, as
 	// for a dropped one, so the clicked message is not rewritten as answered
 	// and keeps its buttons. Only routeTurn knows, under the session lock
@@ -1993,10 +1998,12 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 		}
 	}
 	if backend == consoleBackend {
+		hadOwner := rec.Owner != nil
 		if notice, ok := g.consoleOwnerCheck(rec, msg); !ok {
-			g.post(rec.Key, notice)
+			g.postConsoleRefusal(msg, notice)
 			return
 		}
+		g.takeConsoleReply(rec, msg, !hadOwner && rec.Owner != nil)
 	}
 	rec.LastActivity = time.Now().UTC()
 	rec.LastUserMessage = rec.LastActivity
@@ -2161,19 +2168,42 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 	answersFresh := msg.Intent == "" && rec.FreshPrompt != nil && rec.SessionRouted &&
 		(active == nil || active.Detached) && freshAnswer(msg.Text) != 0
 	dropPress := msg.GatewayPressOn != "" && !answersFresh
+	// An option click that carries the mark of a card held to its thread's
+	// newest report (InboundMessage.NewestOnly) is refused when a newer
+	// report is in the thread, or when the gateway can tie the click to no
+	// report (heldClickRefusal): no turn runs and nothing is queued. The
+	// message of a direct click keeps its buttons; a retry from the session
+	// cap's line lost its buttons when the click took its place in the line.
+	// It is decided ahead of the two refusals below, on either route: the
+	// no-report refusal does not say that a newer report is in the thread,
+	// and "click the option again" is no answer to a click on an older card.
+	// A click with no mark is not read here at all.
+	heldNotice := ""
+	if !dropPress && !g.leftCapLine(rec.Key, msg) {
+		heldNotice = g.heldClickRefusal(rec, msg)
+	}
+	heldClick := heldNotice != ""
 	// An option click whose turn would run on a session pod with no report
 	// kept for the clicked message is refused as well (unreportedOptionClick):
 	// no turn runs, nothing is queued, and the clicked message keeps its
 	// buttons. It is decided ahead of the running-task refusal, whose "click
 	// the option again" such a click cannot follow, and ahead of the session
 	// cap, so the click takes no slot and no place in the line.
-	unreportedClick := !dropPress && !g.leftCapLine(rec.Key, msg) && g.unreportedOptionClick(rec, msg)
-	refusedClick := !dropPress && !unreportedClick && isOptionClick(msg) && !g.leftCapLine(rec.Key, msg) &&
+	unreportedClick := !dropPress && !heldClick && !g.leftCapLine(rec.Key, msg) && g.unreportedOptionClick(rec, msg)
+	refusedClick := !dropPress && !heldClick && !unreportedClick && isOptionClick(msg) && !g.leftCapLine(rec.Key, msg) &&
 		((active != nil && !active.Detached) || (msg.capRetry == 0 && g.parkedAtCap(rec.Key)))
-	parked := !dropPress && !unreportedClick && !refusedClick && g.routeParked(rec, msg, backend, stopping)
+	parked := !dropPress && !heldClick && !unreportedClick && !refusedClick && g.routeParked(rec, msg, backend, stopping)
 	switch {
 	case dropPress:
 		g.log.Info("dropping a press on a gateway prompt it can't answer", "conversation", msg.Conversation, "backend", backend)
+	case heldClick:
+		g.log.Info("option click refused: its card is not the post of the thread's newest report", "conversation", msg.Conversation)
+		// A retry from the session cap's line has its queued notice, which
+		// carries the refusal (capRetryDone): one line for the click, not
+		// two.
+		if !g.noteHeldRetry(rec.Key, msg, heldNotice) {
+			g.post(rec.Key, noticeTurnNotStarted+heldNotice)
+		}
 	case unreportedClick:
 		g.log.Info("option click refused: no report is kept for its message on the session route", "conversation", msg.Conversation)
 		// A retry from the session cap's line has its queued notice, which
@@ -2644,7 +2674,7 @@ func (g *Gateway) healActiveTask(ctx context.Context, rec *SessionRecord) {
 			"conversation", rec.Key, lib.LogKeyTask, active.TaskID, correlationAttr(active.CorrelationID), "state", task.State, "grace", g.relayLagGrace())
 		g.relayUnrelayedDelegation(ctx, rec, active.TaskID, addressee, task, terminalSubject)
 		if err := withRetry(kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
-			g.log.Error("healed record write failed", "conversation", rec.Key, "err", err)
+			g.log.Error("healed record write failed", "conversation", rec.Key, lib.LogKeyTask, active.TaskID, correlationAttr(active.CorrelationID), "err", err)
 		}
 		return
 	case err == nil && task.Final:
@@ -2842,7 +2872,7 @@ func (g *Gateway) healActiveTask(ctx context.Context, rec *SessionRecord) {
 		// follows a wedge — would otherwise announce a release it never
 		// wrote and announce it again on the next turn.
 		if err := withRetry(kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
-			g.log.Error("healed record write failed", "conversation", rec.Key, "err", err)
+			g.log.Error("healed record write failed", "conversation", rec.Key, lib.LogKeyTask, active.TaskID, correlationAttr(active.CorrelationID), "err", err)
 		}
 	}
 }
@@ -3882,9 +3912,13 @@ func (g *Gateway) consoleFrame(rec *SessionRecord, taskID string, state lib.Task
 	// A backend that takes no frames (errNoTerminalFrames, the test rig's
 	// default) is told nothing, as MarkChanged is told nothing by one
 	// without a mark; only a frame that failed to go out is logged.
+	// The inbound frame the chain answers: the root's ask, as the gateway
+	// recorded it from the frame it received (startTaskWith).
+	root, _ := rec.TaskRefFor(taskID)
 	if err := poster.PostTerminal(rec.Key, ConsoleTerminal{
 		TaskID: taskID, Addressee: rec.AddresseeFor(taskID), State: state, Text: text,
 		CardsPending: cardsPending && state == lib.StateCompleted,
+		InReplyTo:    root.AskMessageID,
 	}); err != nil && !errors.Is(err, errNoTerminalFrames) {
 		g.log.Error("console terminal frame failed", "conversation", rec.Key, lib.LogKeyTask, taskID, correlationAttr(rec.correlationFor(taskID)), "err", err)
 	}
@@ -3979,6 +4013,17 @@ func otherTaskAttr(id string) slog.Attr {
 		return slog.Attr{}
 	}
 	return slog.String(logKeyOtherTask, id)
+}
+
+// childLineTask is the task of a log line on a child's event: the child,
+// or its parent when the line has no child task to name. A caller that
+// has no child passes the empty entry, and a batch entry that never became
+// a task has no id.
+func childLineTask(child, parent TaskRef) TaskRef {
+	if child.ID == "" {
+		return parent
+	}
+	return child
 }
 
 var (
@@ -4287,18 +4332,50 @@ func isOptionClick(msg InboundMessage) bool {
 // unreportedOptionClick reports whether msg is an option click whose turn
 // would run on a session pod and carry no report: the conversation is on
 // the session-pod route, or the turn this message opens would move it there
-// (opensOnSessionRoute), and the gateway holds no report kept as the clicked
-// message (relayedReport, which reads memory alone for a click). Such a turn
-// would carry the fixed option reply alone, and a session pod has no lookup
-// for the report, so routeTurn refuses the click. On the platform route the
-// click goes on: the executor's own lookup reads the report stored for the
-// thread (a2a/docs/hermes-bridge.md).
+// (opensOnSessionRoute), and the gateway holds no report for the click
+// (relayedReport). A click in a chat thread is looked up by the clicked
+// message, in memory alone. A click through the inject door carries the root
+// of its plant as its replyTo (clickedRoot) and is looked up by that root,
+// in the plant cache alone. A turn with no report would carry the fixed
+// option reply alone, and a session pod has no lookup for the report, so
+// routeTurn refuses the click. On the platform route the click goes on: for
+// a click in a chat thread, the executor's own lookup reads the report
+// stored for the thread (a2a/docs/hermes-bridge.md).
 func (g *Gateway) unreportedOptionClick(rec *SessionRecord, msg InboundMessage) bool {
 	if !isOptionClick(msg) || !g.opensOnSessionRoute(rec) {
 		return false
 	}
 	_, _, kept := g.relayedReport(rec, msg.ReplyTo, true, msg.Clicked)
 	return !kept
+}
+
+// heldClickRefusal is the fixed line that refuses msg, or "" when msg goes
+// on. It reads only an option click that carries the mark of a card held to
+// its thread's newest report (InboundMessage.NewestOnly, which the adapter
+// read from the clicked button); every other message, each click with no
+// mark among them, gets "" with no store read. For a marked click the
+// gateway asks where the report posted as the clicked message stands among
+// the reports of the conversation (clickedStanding: memory first, then the
+// thread's stored row):
+//
+//   - it is the newest: "" (the click goes on to the rule of each click);
+//   - a newer report is in the thread: noticeOptionClickNewerReport;
+//   - the click is tied to no report: noticeOptionClickCardUntied.
+//
+// The report that the turn of a click carries is not chosen here
+// (relayedReport).
+func (g *Gateway) heldClickRefusal(rec *SessionRecord, msg InboundMessage) string {
+	if !msg.NewestOnly || !isOptionClick(msg) {
+		return ""
+	}
+	switch g.reports.clickedStanding(rec.Key, msg.Clicked) {
+	case standingNewest:
+		return ""
+	case standingOlder:
+		return noticeOptionClickNewerReport
+	default:
+		return noticeOptionClickCardUntied
+	}
 }
 
 // opensOnSessionRoute reports whether a plain turn that opens on rec runs on
@@ -4467,8 +4544,9 @@ type taskStart struct {
 	// names no message of its own; an answer with no earlier chain marks
 	// itself.
 	Click, Answer bool
-	// Clicked is InboundMessage's: the message a click was made on, which
-	// names the kept report the click's turn is under (relayedReport).
+	// Clicked is InboundMessage's: the message a click was made on, which in
+	// a chat thread names the kept report the click's turn is under
+	// (relayedReport).
 	Clicked string
 	// ArrivedAt is InboundMessage's: when the adapter received the turn, the
 	// start of the first-ack time; zero where the adapter does not set it.
@@ -4843,14 +4921,14 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	}
 	payload, err := submissionPayload(ts.Text, taskID, rec.ContextID, ts.Route, ts.ChangeRequested, extra...)
 	if err != nil {
-		g.log.Error("message payload build failed", "err", err)
+		g.log.Error("message payload build failed", lib.LogKeyTask, taskID, correlationAttr(correlationID), "err", err)
 		return "", false
 	}
 	env, err := lib.NewMessageEnvelope(gatewayParty, taskID, rec.ContextID, correlationID, payload,
 		lib.WithTo(lib.Party{Session: addressee}),
 		lib.WithAuthority(ts.Authority.Render(capRef)))
 	if err != nil {
-		g.log.Error("envelope build failed", "err", err)
+		g.log.Error("envelope build failed", lib.LogKeyTask, taskID, correlationAttr(correlationID), "err", err)
 		return "", false
 	}
 
@@ -4879,7 +4957,7 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 		var err error
 		statusMsgID, err = g.adapter.PostMessage(rec.Key, OutMessage{Text: withLineNote("⏳ submitted…", ts.LineNote), Stop: taskID, Profile: lineProfile(ts.Route), InReplyTo: topInReplyTo(ts), ParentTaskID: lineParent(ts)})
 		if err != nil {
-			g.log.Error("placeholder post failed", "conversation", rec.Key, "err", err)
+			g.log.Error("placeholder post failed", "conversation", rec.Key, lib.LogKeyTask, taskID, correlationAttr(correlationID), "err", err)
 		}
 	}
 
@@ -4996,7 +5074,7 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 		g.log.Error("task index write failed", lib.LogKeyTask, taskID, correlationAttr(correlationID), "err", err)
 	}
 	if err := g.reg.Put(ctx, rec); err != nil {
-		g.log.Error("session record write failed", "conversation", rec.Key, "err", err)
+		g.log.Error("session record write failed", "conversation", rec.Key, lib.LogKeyTask, taskID, correlationAttr(correlationID), "err", err)
 	} else if isDoorSession(rec.Key) {
 		// The door task entry, once the record lists the task: written
 		// before, a term-start sweep reading between the two would take it
@@ -5025,7 +5103,7 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	pubCtx := ctx
 	var submitSpan trace.Span
 	if ts.Route != nil {
-		pubCtx, submitSpan = startSubmitSpan(ctx, env, ts.Route.Profile, string(ts.Route.Tier), ts.Route.Kind)
+		pubCtx, submitSpan = startSubmitSpan(ctx, env, ts.Route.Profile, string(ts.Route.Tier), ts.Route.Kind, nil)
 	}
 	originSeq, err := g.client.PublishSeq(pubCtx, submissionSubject(addressee, taskID, ts.Route), env)
 	if submitSpan != nil {
@@ -5117,7 +5195,7 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 			return taskID, true
 		}
 		if err := g.reg.Put(ctx, rec); err != nil {
-			g.log.Error("session record write failed", "conversation", rec.Key, "err", err)
+			g.log.Error("session record write failed", "conversation", rec.Key, lib.LogKeyTask, taskID, correlationAttr(correlationID), "err", err)
 		}
 	}
 	return taskID, true
@@ -5291,7 +5369,7 @@ func (g *Gateway) steerTask(ctx context.Context, rec *SessionRecord, msg Inbound
 	}
 	payload, err := messagePayload(agentText(msg), active.TaskID, rec.ContextID)
 	if err != nil {
-		g.log.Error("steer payload build failed", "err", err)
+		g.log.Error("steer payload build failed", lib.LogKeyTask, active.TaskID, correlationAttr(active.CorrelationID), "err", err)
 		return
 	}
 	// One task, one capability: the steer rides the reference minted at
@@ -5301,7 +5379,7 @@ func (g *Gateway) steerTask(ctx context.Context, rec *SessionRecord, msg Inbound
 		lib.WithTo(lib.Party{Session: rec.Addressee}),
 		lib.WithAuthority(authority.Render(active.Capability)))
 	if err != nil {
-		g.log.Error("steer envelope build failed", "err", err)
+		g.log.Error("steer envelope build failed", lib.LogKeyTask, active.TaskID, correlationAttr(active.CorrelationID), "err", err)
 		return
 	}
 	if err := g.client.Publish(ctx, lib.TaskInSubject(rec.Addressee, active.TaskID), env); err != nil {
@@ -5379,7 +5457,7 @@ func (g *Gateway) cancelTaskVoiced(ctx context.Context, rec *SessionRecord, auth
 		lib.WithTo(lib.Party{Session: rec.Addressee}),
 		lib.WithAuthority(authority.Render(active.Capability)))
 	if err != nil {
-		g.log.Error("cancel envelope build failed", "err", err)
+		g.log.Error("cancel envelope build failed", lib.LogKeyTask, active.TaskID, correlationAttr(active.CorrelationID), "err", err)
 		return false
 	}
 	if err := g.client.Publish(ctx, lib.TaskInSubject(rec.Addressee, active.TaskID), env); err != nil {
@@ -5580,6 +5658,64 @@ func randHex(n int) string {
 	}
 	return hex.EncodeToString(b)
 }
+
+// ConsoleRefusalPoster posts a refused console frame's notice to .out and to
+// that frame's own reply subject alone (ConsoleAdapter.PostRefusal).
+type ConsoleRefusalPoster interface {
+	PostRefusal(conversation, text, replySubject string) (string, error)
+}
+
+// ConsoleReplySink takes the reply subject an admitted console turn named
+// (ConsoleAdapter.AcceptReply).
+type ConsoleReplySink interface {
+	AcceptReply(conversation, subject string)
+}
+
+// takeConsoleReply hands an admitted console turn's reply subject to the
+// console adapter (#9346): the turn's output also goes where it asked, and a
+// turn that names no reply subject stops the last one's. On an owned
+// conversation only the owner gets here, so no one else can redirect the
+// owner's output. An unowned one is the shared read-tier principal's, whose
+// output any console reader already sees on .out; a reply subject there is a
+// mirror, .out still gets every frame, so it hides nothing, and it is what a
+// turn with no login token (a port-forward) gets its answer on.
+//
+// A turn retried from the session cap's line named its subject when it first
+// arrived, and a turn admitted since may have named a newer one, so a retry
+// leaves it be, unless the retry just made the conversation its own
+// (claimed): then whatever an unowned conversation's later message named is
+// replaced by the owner's, so a subject set before the claim never carries
+// over into the owned conversation.
+//
+// While a conversation's opening turn waits at the session cap and the
+// conversation has no owner yet, a later message doesn't replace the
+// opener's subject either: the opener's queued, given-up and stopped notices
+// go out with no retry to re-take it, and they must reach the opener.
+func (g *Gateway) takeConsoleReply(rec *SessionRecord, msg InboundMessage, claimed bool) {
+	if g.consoleReplies == nil || (msg.capRetry != 0 && !claimed) {
+		return
+	}
+	if msg.capRetry == 0 && rec.Owner == nil && g.parkedAtCap(rec.Key) {
+		return
+	}
+	g.consoleReplies.AcceptReply(rec.Key, msg.ConsoleReplySubject)
+}
+
+// postConsoleRefusal posts the notice for a console frame the gateway
+// refused: to .out and that frame's own reply subject, never the
+// conversation's current one, which another turn named
+// (ConsoleRefusalPoster). Any other backend takes a plain notice.
+func (g *Gateway) postConsoleRefusal(msg InboundMessage, notice string) {
+	if p, ok := g.adapter.(ConsoleRefusalPoster); ok && isConsoleConversation(msg.Conversation) {
+		_, _ = p.PostRefusal(msg.Conversation, notice, msg.ConsoleReplySubject)
+		return
+	}
+	g.post(msg.Conversation, notice)
+}
+
+// SetConsoleReplySink wires the console adapter that mirrors a turn's
+// output to its reply subject. Call it before Run.
+func (g *Gateway) SetConsoleReplySink(s ConsoleReplySink) { g.consoleReplies = s }
 
 // consoleOwnerNotice is what a console turn on someone else's conversation is
 // told. It names no one.

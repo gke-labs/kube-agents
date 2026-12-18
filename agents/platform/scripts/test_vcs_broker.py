@@ -29,12 +29,13 @@ import tempfile
 import shutil
 import time
 import unittest
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 import urllib.parse
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
+import automerge_eligibility
 import providers
 import repo_ref
 import forge_budget
@@ -1083,6 +1084,45 @@ class RepositoryVerbTest(unittest.TestCase):
                 "bundleBase64": self.bundle_of(work, "rolling", first),
             }
         )
+        self.assertEqual(self.remote_tip("rolling"), second)
+
+    def test_publish_to_an_existing_branch_passes_on_the_refusal_of_a_repository_with_another_name(self):
+        """Before the push, the broker lists the open proposals of the branch through the
+        forge. One refusal of that list is passed on, `RepositoryNameDiffers`, and the push
+        does not run. Each other failure of the list is logged, and the push runs."""
+
+        class FailingList(ProposingLocalForge):
+            labels = True
+
+            def __init__(self, root, failure):
+                super().__init__(root)
+                self.failure = failure
+
+            def proposal_list(self, api, repo, payload):
+                self.listed.append(dict(payload))
+                raise self.failure
+
+        work, answer = self.clone_locally()
+        git(work, "checkout", "--quiet", "-b", "rolling")
+        first = self.commit_in(work, "a.txt", "a\n", "a")
+        publish = {"repository": "local.test/acme/infra", "branch": "rolling", "target": "main"}
+        self.broker.publish({**publish, "baseRevision": answer["revision"], "bundleBase64": self.bundle_of(work, "rolling", answer["revision"])})
+        second = self.commit_in(work, "b.txt", "b\n", "b")
+        again = {**publish, "baseRevision": first, "bundleBase64": self.bundle_of(work, "rolling", first)}
+
+        refusing = FailingList(self.forges, providers.RepositoryNameDiffers())
+        self.broker.registry.hosts["local.test"] = refusing
+        with self.assertRaises(providers.RepositoryNameDiffers) as refused:
+            self.broker.publish(again)
+        self.assertEqual((502, "FORGE_REDIRECTED"), (refused.exception.status, refused.exception.fields.get("code")))
+        self.assertEqual([{"source": "rolling", "state": "open"}], refusing.listed)
+        self.assertEqual(self.remote_tip("rolling"), first)
+
+        failing = FailingList(self.forges, WorkspaceError("the forge call failed", status=500, code="FORGE_UNAVAILABLE"))
+        self.broker.registry.hosts["local.test"] = failing
+        with self.assertLogs(vcs_broker.LOGGER, level="WARNING"):
+            self.broker.publish(again)
+        self.assertEqual([{"source": "rolling", "state": "open"}], failing.listed)
         self.assertEqual(self.remote_tip("rolling"), second)
 
     def test_publish_refuses_a_bundle_carrying_more_than_the_named_branch(self):
@@ -3365,6 +3405,9 @@ class CollaborationTest(unittest.TestCase):
             broker.proposal_listing({})
         self.assertEqual(503, caught.exception.status)
         self.assertEqual("PROPOSAL_LISTING_UNAVAILABLE", caught.exception.fields["code"])
+        # Not the install's choice: no detail, so no reader takes it for "off".
+        self.assertNotIn("detail", caught.exception.fields)
+        self.assertFalse(vcs_broker.VcsBroker.proposal_listing_is_off(caught.exception))
 
     def test_proposal_listing_turned_off_says_so_and_notes_no_opened_proposal(self):
         broker, recorder = self.broker()
@@ -3374,7 +3417,12 @@ class CollaborationTest(unittest.TestCase):
         self.assertEqual(503, caught.exception.status)
         self.assertEqual("PROPOSAL_LISTING_UNAVAILABLE", caught.exception.fields["code"])
         self.assertEqual(
-            "the listing of open proposals is off on this install (set CREDENTIAL_PROXY_VCS_PROPOSAL_LISTING=on to turn it on), "
+            "the listing is off (CREDENTIAL_PROXY_VCS_PROPOSAL_LISTING)", caught.exception.fields["detail"]
+        )
+        self.assertTrue(vcs_broker.VcsBroker.proposal_listing_is_off(caught.exception))
+        self.assertEqual(
+            "the listing of open proposals is off on this install "
+            "(CREDENTIAL_PROXY_VCS_PROPOSAL_LISTING is off, or unset on an install where neither the readings sweep nor the incident count runs), "
             "so no open proposals are listed and nothing is refreshed",
             str(caught.exception),
         )
@@ -3864,9 +3912,13 @@ class CollaborationTest(unittest.TestCase):
             broker.proposal_list({"repository": "acme/infra", "page": 0})
         self.assertEqual(recorder.calls, [])
 
+    # The answer of the read of the repository, which comes before a list by branch.
+    THE_REPOSITORY = {"full_name": "acme/infra"}
+
     def test_proposal_list_asks_for_one_branch_rather_than_filtering_a_page(self):
-        broker, recorder = self.broker([])
+        broker, recorder = self.broker(self.THE_REPOSITORY, [])
         broker.proposal_list({"repository": "acme/infra", "source": "platform-agent/fix"})
+        self.assertEqual(["repos/acme/infra"], [call[4] for call in recorder.calls[:-1]])
         asked = recorder.calls[-1][4]
         self.assertIn("repos/acme/infra/pulls", asked)
         # Owner-qualified, so a fork carrying the same branch name cannot
@@ -3931,7 +3983,7 @@ class CollaborationTest(unittest.TestCase):
             }
 
         broker, recorder = self.broker(
-            [pull(9, ["other"]), pull(3, ["Audit:A1", "audit:remediation"])]
+            self.THE_REPOSITORY, [pull(9, ["other"]), pull(3, ["Audit:A1", "audit:remediation"])]
         )
         answer = broker.proposal_list(
             {
@@ -3942,8 +3994,11 @@ class CollaborationTest(unittest.TestCase):
                 "limit": 1,
             }
         )
-        self.assertEqual(len(recorder.calls), 1)
-        asked = urllib.parse.unquote(recorder.calls[0][4])
+        # The read of the repository, then one list call. The name of the
+        # request differs from the name of the answer only by letter case.
+        self.assertEqual(len(recorder.calls), 2)
+        self.assertEqual("repos/Acme/infra", recorder.calls[0][4])
+        asked = urllib.parse.unquote(recorder.calls[1][4])
         self.assertTrue(asked.startswith("repos/Acme/infra/pulls?"), asked)
         self.assertIn("head=Acme:fix", asked)
         # A full page, cut to the limit after the labels are matched: a limit
@@ -3970,16 +4025,16 @@ class CollaborationTest(unittest.TestCase):
 
         nodes = [pull(n) for n in range(10, 0, -1)]
         query = {"repository": "acme/infra", "state": "all", "labels": ["audit:a1"], "source": "fix", "limit": 4}
-        first, recorder = self.broker(nodes)
+        first, recorder = self.broker(self.THE_REPOSITORY, nodes)
         answer = first.proposal_list(query)
         self.assertEqual([p["number"] for p in answer["proposals"]], [10, 9, 8, 7])
         self.assertTrue(answer["truncated"])
-        second, recorder = self.broker(nodes)
+        second, recorder = self.broker(self.THE_REPOSITORY, nodes)
         answer = second.proposal_list({**query, "page": 2})
-        self.assertNotRegex(urllib.parse.unquote(recorder.calls[0][4]), r"[?&]page=")
+        self.assertNotRegex(urllib.parse.unquote(recorder.calls[1][4]), r"[?&]page=")
         self.assertEqual([p["number"] for p in answer["proposals"]], [6, 5, 4, 3])
         self.assertTrue(answer["truncated"])
-        third, _ = self.broker(nodes)
+        third, _ = self.broker(self.THE_REPOSITORY, nodes)
         answer = third.proposal_list({**query, "page": 3})
         self.assertEqual([p["number"] for p in answer["proposals"]], [2, 1])
         self.assertFalse(answer["truncated"])
@@ -4002,12 +4057,12 @@ class CollaborationTest(unittest.TestCase):
         newest = [pull(n, ["audit:a1"] if n == 150 else []) for n in range(150, 50, -1)]
         older = [pull(n, ["audit:a1"]) for n in (40, 30)]
         query = {"repository": "acme/infra", "state": "all", "labels": ["audit:a1"], "source": "fix", "limit": 2}
-        broker, recorder = self.broker(newest, older)
+        broker, recorder = self.broker(self.THE_REPOSITORY, newest, older)
         answer = broker.proposal_list(query)
         self.assertEqual([p["number"] for p in answer["proposals"]], [150, 40])
         self.assertTrue(answer["truncated"])
-        self.assertRegex(urllib.parse.unquote(recorder.calls[1][4]), r"[?&]page=2(&|$)")
-        broker, _ = self.broker(newest, older)
+        self.assertRegex(urllib.parse.unquote(recorder.calls[2][4]), r"[?&]page=2(&|$)")
+        broker, _ = self.broker(self.THE_REPOSITORY, newest, older)
         answer = broker.proposal_list({**query, "page": 2})
         self.assertEqual([p["number"] for p in answer["proposals"]], [30])
         self.assertFalse(answer["truncated"])
@@ -5131,7 +5186,99 @@ class SnapshotTest(unittest.TestCase):
             broker.snapshot({"repository": "https://git.example.invalid/acme/infra"})
         self.assertEqual(([], []), (asked, self.calls))
 
+    # -- a caller that the dispatcher holds the verb for ----------------------
+
+    def test_a_held_snapshot_is_served_for_each_role_of_its_set(self):
+        # `held_to` is the set of roles that the dispatcher admits the caller
+        # for. A role of the set is served on the credential of that role.
+        read_config = (("http.extraheader", "AUTHORIZATION: basic eA=="),)
+        for role, held_to in (
+            ("managed", frozenset({"managed"})),
+            ("managed", frozenset({"managed", "project"})),
+            ("project", frozenset({"managed", "project"})),
+        ):
+            with self.subTest(role=role, held_to=sorted(held_to)):
+                self.calls.clear()
+                self.refreshed.clear()
+                forge = ContextReadingForge(self.forges, self.refreshed, read_config=read_config)
+                forge.credential.config = (("credential.helper", "!managed"),)
+                broker = self.make_broker(forge, repository_role=lambda forge, repo, role=role: role)
+                answer = broker.snapshot({"repository": self.REPOSITORY}, held_to=held_to)
+                self.assertEqual((role, self.main_tip), (answer["role"], answer["revision"]))
+                if role == "managed":
+                    # Catches a hold that changes the credential of a managed repository.
+                    self.assertEqual((["acme/infra"], []), (self.refreshed, forge.read_ensured))
+                    self.assertEqual({(("credential.helper", "!managed"),)}, self.configs())
+                else:
+                    # Catches a hold that makes the managed credential current for a project repository.
+                    self.assertEqual(([], ["acme/infra"]), (self.refreshed, forge.read_ensured))
+                    self.assertEqual({(self.HELPER_CLEARED, *read_config)}, self.configs())
+
+    def test_a_held_snapshot_answers_for_the_role_as_clone_does(self):
+        # The role that `snapshot` reads is held to `held_to`. Outside the set
+        # the answer is one of the two refusals of `clone` (`_clone_role`),
+        # with the same status, code and text, and no credential is made
+        # current and no git command runs. With no role reader the role stays
+        # unregistered, which no set admits.
+        def unreadable(forge, repo):
+            raise RuntimeError("kubectl exited 1")
+
+        managed, with_project = frozenset({"managed"}), frozenset({"managed", "project"})
+        lists_unavailable = (503, "REPOSITORY_LISTS_UNAVAILABLE", "the repository lists could not be read")
+        not_managed = (
+            403,
+            "REPOSITORY_NOT_MANAGED",
+            "this repository is not one the agent manages; register it in the gitops-state ConfigMap first",
+        )
+        cases = (
+            ("lists that cannot be read", unreadable, managed, lists_unavailable),
+            ("lists that cannot be read, project in the set", unreadable, with_project, lists_unavailable),
+            ("an unregistered repository", lambda forge, repo: "unregistered", with_project, not_managed),
+            ("a context repository", lambda forge, repo: "context", with_project, not_managed),
+            ("a project repository, project not in the set", lambda forge, repo: "project", managed, not_managed),
+            ("no role reader", None, with_project, not_managed),
+        )
+
+        def refusal(call) -> tuple:
+            with self.assertRaises(WorkspaceError) as caught:
+                call()
+            exc = caught.exception
+            return exc.status, exc.fields.get("code"), str(exc)
+
+        for case, role_of, held_to, want in cases:
+            with self.subTest(case=case):
+                self.calls.clear()
+                self.refreshed.clear()
+                forge = ContextReadingForge(self.forges, self.refreshed, read_config=(("http.extraheader", "x"),))
+                forge.credential.config = (("credential.helper", "!managed"),)
+                broker = self.make_broker(forge, repository_role=role_of)
+                with self.assertNoLogs(vcs_broker.LOGGER, level="WARNING"):
+                    got = refusal(lambda: broker.snapshot({"repository": self.REPOSITORY}, held_to=held_to))
+                self.assertEqual(want, got)
+                self.assertEqual(([], [], []), (self.refreshed, forge.read_ensured, self.calls))
+        # The two refusals are the ones of `clone`, word for word: a changed
+        # text in one of the two places fails here.
+        for role_of, want in ((unreadable, lists_unavailable), (lambda forge, repo: "unregistered", not_managed)):
+            broker = self.make_broker(repository_role=role_of)
+            self.assertEqual(want, refusal(lambda: broker.clone({"repository": self.REPOSITORY})))
+
     # -- a name read from outside the host table ------------------------------
+
+    def test_a_held_snapshot_reads_no_name_from_outside_the_host_table(self):
+        url = (self.forges / "acme/infra").as_uri()
+        asked = []
+        broker = self.make_broker(
+            repository_role=lambda forge, repo: asked.append(repo) or "managed",
+            bare_name_fallback=lambda repository, forges: ("elsewhere", "acme/infra", url),
+        )
+        with self.assertRaises(WorkspaceError) as caught:
+            broker.snapshot({"repository": "acme/infra"}, held_to=frozenset({"managed", "project"}))
+        self.assertEqual((403, "REPOSITORY_NOT_MANAGED"), (caught.exception.status, caught.exception.fields.get("code")))
+        self.assertEqual(
+            "this repository is not one the agent manages; register it in the gitops-state ConfigMap first",
+            str(caught.exception),
+        )
+        self.assertEqual(([], []), (asked, self.calls))
 
     def test_a_fallback_name_is_cloned_from_its_url_with_no_credential(self):
         url = (self.forges / "acme/infra").as_uri()
@@ -5187,6 +5334,8 @@ class CombiningForge(LocalForge):
         self.lookups = 0
         self.rows: dict[str, list[dict]] = {}
         self.leave_out: set[str] = set()
+        self.missing: set[str] = set()
+        self.refuse: dict[str, WorkspaceError] = {}
 
     def whoami(self, api):
         self.lookups += 1
@@ -5194,7 +5343,15 @@ class CombiningForge(LocalForge):
 
     def batch_list(self, graphql, repos, query):
         self.requests.append((list(repos), dict(query)))
+        for repo in repos:
+            if repo in self.refuse:
+                raise self.refuse[repo]
         answers = {
+            repo: {"missing": True}
+            for repo in repos
+            if repo in self.missing
+        }
+        answers |= {
             repo: (
                 {"revision": f"{len(repo):040x}"}
                 if query["shape"] == providers.BATCH_HEAD_REVISION
@@ -5204,7 +5361,7 @@ class CombiningForge(LocalForge):
                 }
             )
             for repo in repos
-            if repo not in self.leave_out
+            if repo not in self.leave_out and repo not in self.missing
         }
         # A repository nobody asked about, as a forge that answered too much would send.
         answers["someone/elses"] = {"revision": "f" * 40, "issues": [{"number": 99}], "proposals": [{"number": 99}]}
@@ -5225,6 +5382,7 @@ class OneByOneForge(LocalForge):
         self.requests: list[tuple[str, dict]] = []
         self.lookups = 0
         self.rows: dict[str, list[dict]] = {}
+        self.refuse: dict[str, WorkspaceError] = {}
 
     def whoami(self, api):
         self.lookups += 1
@@ -5232,6 +5390,8 @@ class OneByOneForge(LocalForge):
 
     def batch_rows(self, api, repo, query):
         self.requests.append((repo, dict(query)))
+        if repo in self.refuse:
+            raise self.refuse[repo]
         if query["shape"] == providers.BATCH_HEAD_REVISION:
             return {"revision": "a" * 40}
         return providers.batch_answer(query["shape"], self.rows.get(repo, []), query["rows"])
@@ -5280,10 +5440,13 @@ class BatchListTest(unittest.TestCase):
             self.assertRegex(entry["revision"], r"^[0-9a-f]{40}$")
 
     def test_every_shape_is_cut_at_the_size_the_forge_declares_for_it(self):
-        self.combining.batch_sizes = {"issues-updated": 2, "issues-labelled": 4, "proposals-open": 5, "head-revision": 1}
+        self.combining.batch_sizes = {
+            "issues-updated": 2, "issues-labelled": 4, "issues-unlabelled": 3, "proposals-open": 5, "head-revision": 1,
+        }
         asks = {
             "issues-updated": {"since": "2026-01-01T00:00:00Z"},
             "issues-labelled": {"label": "status:in-progress"},
+            "issues-unlabelled": {"excludeLabels": ["status:in-progress", "agent:ignore"]},
             "proposals-open": {},
             "head-revision": {},
         }
@@ -5447,18 +5610,275 @@ class BatchListTest(unittest.TestCase):
         self.broker.batch_list({"repositories": named, "shape": "issues-updated", "since": "2026-01-01T00:00:00Z"})
         self.assertEqual(1, len(self.unlabelled.requests))
 
-    def test_a_forge_refusal_fails_the_whole_request(self):
-        def refuses(api, repo, query):
-            self.single.requests.append((repo, dict(query)))
-            if repo == "acme/repo-1":
-                raise WorkspaceError("gone", status=404, code="NOT_FOUND")
-            return {"revision": "a" * 40}
+    # What the forge's own refusals arrive as (`providers.errors.forge_error`).
+    NOT_AN_ANSWER_FOR_ONE_REPOSITORY = {
+        "rate limit": (429, "FORGE_RATE_LIMITED"),
+        "a refused credential": (401, "FORGE_UNAUTHENTICATED"),
+        "no credential": (503, "FORGE_CREDENTIAL_UNAVAILABLE"),
+        "the forge's own fault": (503, "FORGE_UNAVAILABLE"),
+        "no answer": (502, "FORGE_CALL_FAILED"),
+        "a certificate": (502, "FORGE_TLS_UNTRUSTED"),
+        "a conflict": (409, "FORGE_CONFLICT"),
+        "a shape the forge does not serve": (501, "FORGE_UNSUPPORTED"),
+        "a filter the forge does not take": (501, "FORGE_FILTER_UNSUPPORTED"),
+        # A 404 or 403 that is the broker's own, not the forge's word on the repository.
+        "another refusal with 404": (404, "REVISION_NOT_FOUND"),
+        "another refusal with 403": (403, "REPOSITORY_NOT_ALLOWED"),
+    }
 
-        self.single.batch_rows = refuses
-        with self.assertRaises(WorkspaceError) as caught:
-            self.broker.batch_list({"repositories": self.names("single.test", 3), "shape": "head-revision"})
-        self.assertEqual(404, caught.exception.status)
-        self.assertEqual(2, len(self.single.requests))
+    def test_a_forge_refusal_that_is_not_about_one_repository_fails_the_whole_request(self):
+        for case, (status, code) in self.NOT_AN_ANSWER_FOR_ONE_REPOSITORY.items():
+            with self.subTest(case=case, path="one by one"):
+                self.single.requests.clear()
+                self.single.refuse = {"acme/repo-1": WorkspaceError(case, status=status, code=code)}
+                with self.assertRaises(WorkspaceError) as caught:
+                    self.broker.batch_list({"repositories": self.names("single.test", 3), "shape": "head-revision"})
+                self.assertEqual((status, code), (caught.exception.status, caught.exception.fields["code"]))
+                # The repository before it was asked, and the one after it was not.
+                self.assertEqual(["acme/repo-0", "acme/repo-1"], [repo for repo, _ in self.single.requests])
+            with self.subTest(case=case, path="combined"):
+                self.combining.requests.clear()
+                # In the second of three combined requests.
+                self.combining.refuse = {"acme/repo-4": WorkspaceError(case, status=status, code=code)}
+                with self.assertRaises(WorkspaceError) as caught:
+                    self.broker.batch_list({"repositories": self.names("combined.test", 7), "shape": "head-revision"})
+                self.assertEqual((status, code), (caught.exception.status, caught.exception.fields["code"]))
+                self.assertEqual(2, len(self.combining.requests))
+
+    def test_a_project_a_combined_request_has_no_answer_for_is_missing_and_the_rest_answer(self):
+        # Seven repositories in requests of three; the missing one is in the second.
+        self.combining.missing = {"acme/repo-4"}
+        named = self.names("combined.test", 7)
+        for shape, fields, answered in (
+            ("head-revision", {}, {"revision"}),
+            ("issues-labelled", {"label": "x"}, {"issues", "complete"}),
+            ("proposals-open", {}, {"proposals", "complete"}),
+        ):
+            with self.subTest(shape=shape):
+                self.combining.requests.clear()
+                answer = self.broker.batch_list({"repositories": named, "shape": shape, **fields})
+                self.assertEqual([3, 3, 1], [len(repos) for repos, _ in self.combining.requests])
+                self.assertEqual({"shape", "repositories"}, set(answer))
+                self.assertEqual(named, [entry["repository"] for entry in answer["repositories"]])
+                for index, entry in enumerate(answer["repositories"]):
+                    if index == 4:
+                        self.assertEqual(
+                            {"repository": named[4], "forge": "combining", "repo": "acme/repo-4", "missing": True}, entry
+                        )
+                    else:
+                        self.assertEqual({"repository", "forge", "repo"} | answered, set(entry))
+
+    def test_a_missing_answer_is_exactly_true_and_carries_nothing_else_of_the_forges(self):
+        self.combining.batch_list = lambda graphql, repos, query: {
+            "acme/repo-0": {"missing": True, "revision": "c" * 40, "issues": [{"number": 99}], "detail": "said by the forge"},
+            # Not the marker: read as an answer with no revision, as before.
+            "acme/repo-1": {"missing": "yes"},
+        }
+        answer = self.broker.batch_list({"repositories": self.names("combined.test", 2), "shape": "head-revision"})
+        first, second = answer["repositories"]
+        self.assertEqual({"repository", "forge", "repo", "missing"}, set(first))
+        self.assertIs(True, first["missing"])
+        self.assertEqual({"repository", "forge", "repo", "revision"}, set(second))
+
+    def test_a_not_found_or_forbidden_answer_for_one_repository_is_missing_and_the_rest_are_asked(self):
+        for status, code in ((404, "FORGE_NOT_FOUND"), (403, "FORGE_FORBIDDEN")):
+            for shape, fields in (("head-revision", {}), ("issues-updated", {"since": "2026-01-01T00:00:00Z"})):
+                with self.subTest(code=code, shape=shape):
+                    self.single.requests.clear()
+                    self.single.refuse = {
+                        "acme/repo-1": WorkspaceError("said by the forge", status=status, code=code, detail="Not Found")
+                    }
+                    named = self.names("single.test", 3)
+                    answer = self.broker.batch_list({"repositories": named, "shape": shape, **fields})
+                    self.assertEqual(
+                        ["acme/repo-0", "acme/repo-1", "acme/repo-2"], [repo for repo, _ in self.single.requests]
+                    )
+                    first, gone, last = answer["repositories"]
+                    self.assertEqual(
+                        {"repository": named[1], "forge": "onebyone", "repo": "acme/repo-1", "missing": True}, gone
+                    )
+                    for entry in (first, last):
+                        self.assertNotIn("missing", entry)
+                        self.assertTrue({"revision", "issues"} & set(entry))
+                    self.assertNotIn("said by the forge", json.dumps(answer))
+
+    def test_combined_only_answers_a_forge_with_no_combined_request_without_asking_it(self):
+        named = ["single.test/acme/a", "combined.test/acme/b", "single.test/acme/c", "local.test/acme/infra"]
+        asks = {
+            "head-revision": {},
+            "proposals-open": {},
+            # `local.test` has no issue tracker and no labels: it is not asked, so it is not refused.
+            "issues-updated": {"since": "2026-01-01T00:00:00Z"},
+            "issues-labelled": {"label": "x"},
+        }
+        for shape, fields in asks.items():
+            with self.subTest(shape=shape):
+                self.combining.requests.clear()
+                answer = self.broker.batch_list({"repositories": named, "shape": shape, "combined": "only", **fields})
+                self.assertEqual(([], 0), (self.single.requests, self.single.lookups))
+                self.assertEqual([["acme/b"]], [repos for repos, _ in self.combining.requests])
+                self.assertEqual({"shape", "repositories", "combined"}, set(answer))
+                self.assertEqual("only", answer["combined"])
+                entries = answer["repositories"]
+                self.assertEqual(named, [entry["repository"] for entry in entries])
+                self.assertEqual(
+                    [
+                        {"repository": named[0], "forge": "onebyone", "repo": "acme/a", "combined": False},
+                        {"repository": named[2], "forge": "onebyone", "repo": "acme/c", "combined": False},
+                        {"repository": named[3], "forge": "local", "repo": "acme/infra", "combined": False},
+                    ],
+                    [entries[0], entries[2], entries[3]],
+                )
+                self.assertNotIn("combined", entries[1])
+                self.assertEqual("combining", entries[1]["forge"])
+        # A forge that combines one shape and not another is asked for the one alone.
+        self.combining.batch_sizes = {"head-revision": 3}
+        self.combining.requests.clear()
+        self.combining.lookups = 0
+        answer = self.broker.batch_list(
+            {"repositories": ["combined.test/acme/b"], "shape": "proposals-open", "combined": "only"}
+        )
+        self.assertEqual(([], 0), (self.combining.requests, self.combining.lookups))
+        self.assertIs(False, answer["repositories"][0]["combined"])
+
+    SKIPPED = ["status:in-progress", " agent:ignore "]
+
+    def test_unlabelled_issues_are_asked_in_combined_requests_with_the_names_validated_once(self):
+        self.combining.rows["acme/repo-1"] = [
+            {"number": 7, "title": "t", "state": "open", "labels": [], "updated": "2026-01-02T00:00:00Z", "body": "dropped"}
+        ]
+        self.combining.missing = {"acme/repo-3"}
+        named = self.names("combined.test", 4)
+        answer = self.broker.batch_list({"repositories": named, "shape": "issues-unlabelled", "excludeLabels": self.SKIPPED})
+        self.assertEqual([3, 1], [len(repos) for repos, _ in self.combining.requests])
+        self.assertEqual(
+            {"shape": "issues-unlabelled", "rows": providers.BATCH_ROWS_DEFAULT, "excludeLabels": ["status:in-progress", "agent:ignore"]},
+            self.combining.requests[0][1],
+        )
+        self.assertEqual("issues-unlabelled", answer["shape"])
+        empty, held, _, gone = answer["repositories"]
+        self.assertEqual(([], True), (empty["issues"], empty["complete"]))
+        self.assertEqual(
+            [{"number": 7, "title": "t", "state": "open", "labels": [], "updated": "2026-01-02T00:00:00Z"}], held["issues"]
+        )
+        self.assertEqual({"repository": named[3], "forge": "combining", "repo": "acme/repo-3", "missing": True}, gone)
+
+    def test_unlabelled_issues_are_refused_before_any_call_by_a_forge_with_no_combined_request(self):
+        named = ["combined.test/acme/a", "single.test/acme/b"]
+        with self.assertRaises(providers.ForgeUnsupported) as caught:
+            self.broker.batch_list({"repositories": named, "shape": "issues-unlabelled", "excludeLabels": ["x"]})
+        self.assertEqual(501, caught.exception.status)
+        self.assertIn("issues-unlabelled", str(caught.exception))
+        self.assertIn("onebyone", str(caught.exception))
+        self.assertEqual(([], []), (self.combining.requests, self.single.requests))
+        # A forge that combines other shapes and not this one is refused alike.
+        self.combining.batch_sizes = {"head-revision": 3}
+        with self.assertRaises(providers.ForgeUnsupported):
+            self.broker.batch_list({"repositories": named[:1], "shape": "issues-unlabelled", "excludeLabels": ["x"]})
+        self.assertEqual([], self.combining.requests)
+        # A forge with no labels refuses the field by name, as it does on `issue-list`.
+        with self.assertRaises(providers.LabelsUnsupported):
+            self.broker.batch_list(
+                {"repositories": ["unlabelled.test/acme/a"], "shape": "issues-unlabelled", "excludeLabels": ["x"]}
+            )
+
+    def test_unlabelled_issues_under_combined_only_leave_the_other_forges_unasked(self):
+        named = ["combined.test/acme/a", "single.test/acme/b", "unlabelled.test/acme/c", "local.test/acme/infra"]
+        answer = self.broker.batch_list(
+            {"repositories": named, "shape": "issues-unlabelled", "excludeLabels": ["x"], "combined": "only"}
+        )
+        self.assertEqual("only", answer["combined"])
+        self.assertEqual([["acme/a"]], [repos for repos, _ in self.combining.requests])
+        self.assertEqual(([], []), (self.single.requests, self.unlabelled.requests))
+        first, *rest = answer["repositories"]
+        self.assertEqual({"repository", "forge", "repo", "issues", "complete"}, set(first))
+        self.assertEqual([False, False, False], [entry.get("combined") for entry in rest])
+
+    def test_the_names_of_an_unlabelled_request_are_bounded_and_refused_before_any_call(self):
+        good = {"repositories": ["combined.test/acme/a"], "shape": "issues-unlabelled"}
+        most = [f"label-{index}" for index in range(providers.BATCH_EXCLUDE_LABELS_MAX)]
+        cases = {
+            "no names": good,
+            "an empty list": {**good, "excludeLabels": []},
+            "one name, not a list": {**good, "excludeLabels": "x"},
+            "a name that is not text": {**good, "excludeLabels": ["x", 7]},
+            "a blank name": {**good, "excludeLabels": ["x", " "]},
+            "one name too many": {**good, "excludeLabels": most + ["one-more"]},
+            "a name too long": {**good, "excludeLabels": ["x" * (providers.BATCH_LABEL_LENGTH_MAX + 1)]},
+            "with a label": {**good, "excludeLabels": ["x"], "label": "y"},
+            "with a time": {**good, "excludeLabels": ["x"], "since": "2026-01-01T00:00:00Z"},
+            "names on another shape": {**good, "shape": "issues-labelled", "label": "y", "excludeLabels": ["x"]},
+            "names on a revision": {**good, "shape": "head-revision", "excludeLabels": ["x"]},
+        }
+        for case, payload in cases.items():
+            with self.subTest(case=case):
+                with self.assertRaises(WorkspaceError) as caught:
+                    self.broker.batch_list(payload)
+                self.assertEqual(400, caught.exception.status)
+                self.assertEqual([], self.combining.requests)
+        # The most names, and the longest, are asked.
+        longest = "x" * providers.BATCH_LABEL_LENGTH_MAX
+        self.broker.batch_list({**good, "excludeLabels": most[:-1] + [longest]})
+        self.assertEqual(most[:-1] + [longest], self.combining.requests[0][1]["excludeLabels"])
+
+    def test_the_bounds_of_an_unlabelled_request_are_ten_names_of_255_characters(self):
+        good = {"repositories": ["combined.test/acme/a"], "shape": "issues-unlabelled"}
+
+        def asked(names):
+            self.combining.requests.clear()
+            self.broker.batch_list({**good, "excludeLabels": names})
+            return self.combining.requests[0][1]["excludeLabels"]
+
+        def refused(names):
+            self.combining.requests.clear()
+            with self.assertRaises(WorkspaceError) as caught:
+                self.broker.batch_list({**good, "excludeLabels": names})
+            self.assertEqual(400, caught.exception.status)
+            self.assertEqual([], self.combining.requests)
+
+        ten = [f"label-{index}" for index in range(10)]
+        self.assertEqual(ten, asked(ten))
+        refused(ten + ["label-10"])
+        # Counted in characters, not bytes: 255 two-byte characters are one name.
+        self.assertEqual(["é" * 255], asked(["é" * 255]))
+        refused(["é" * 256])
+        refused(["x" * 256])
+        # Counted after the spaces around a name are dropped.
+        self.assertEqual(["x" * 255], asked(["  " + "x" * 255 + "  "]))
+
+    def test_without_combined_the_answer_and_the_calls_are_what_they_were(self):
+        named = ["single.test/acme/a", "combined.test/acme/b"]
+        answer = self.broker.batch_list({"repositories": named, "shape": "head-revision"})
+        self.assertEqual(
+            {
+                "shape": "head-revision",
+                "repositories": [
+                    {"repository": named[0], "forge": "onebyone", "repo": "acme/a", "revision": "a" * 40},
+                    {"repository": named[1], "forge": "combining", "repo": "acme/b", "revision": f"{6:040x}"},
+                ],
+            },
+            answer,
+        )
+        self.assertEqual(["shape", "repositories"], list(answer))
+        self.assertEqual([("acme/a", {"shape": "head-revision"})], self.single.requests)
+        self.assertEqual([(["acme/b"], {"shape": "head-revision"})], self.combining.requests)
+        # The field never reaches a forge.
+        self.combining.requests.clear()
+        self.broker.batch_list({"repositories": named[1:], "shape": "head-revision", "combined": "only"})
+        self.assertEqual([(["acme/b"], {"shape": "head-revision"})], self.combining.requests)
+
+    def test_a_combined_value_that_is_not_only_is_refused_before_any_call(self):
+        for value in ("all", "Only", "", True, False, 1, ["only"], {"only": True}):
+            with self.subTest(value=value):
+                with self.assertRaises(WorkspaceError) as caught:
+                    self.broker.batch_list(
+                        {"repositories": ["single.test/acme/a"], "shape": "head-revision", "combined": value}
+                    )
+                self.assertEqual(400, caught.exception.status)
+                self.assertEqual([], self.single.requests)
+        # Absent and null are the same: every forge is asked.
+        self.broker.batch_list({"repositories": ["single.test/acme/a"], "shape": "head-revision", "combined": None})
+        self.assertEqual(1, len(self.single.requests))
 
     def test_it_is_a_library_verb_that_capabilities_does_not_advertise(self):
         self.assertIn(providers.BATCH_VERB, vcs_broker.VCS_VERBS)
@@ -5482,6 +5902,14 @@ class RouteTableTest(unittest.TestCase):
             sorted(route_table(self.broker)),
             sorted({*BROKER_VERBS, *COLLABORATION_VERBS}),
         )
+
+    def test_the_reads_of_a_proposals_states_have_no_route(self):
+        # Reads of an adapter for the rule of an unattended write, not verbs.
+        for read in ("branch_proposals", "proposal_armed_states"):
+            verb = read.replace("_", "-")
+            with self.subTest(read=read):
+                self.assertNotIn(verb, route_table(self.broker))
+                self.assertNotIn(verb, vcs_broker.VCS_VERBS)
 
     def test_every_route_is_bound_to_the_broker(self):
         for verb, handler in route_table(self.broker).items():
@@ -6521,6 +6949,318 @@ class DeclaredIntentRecordTest(unittest.TestCase):
             with self.assertRaises(declared_intent_search.UnsafeArchive):
                 broker.declared_intent_record(self.REPOSITORY, "compliance-audit", "task-1")
         self.assertEqual([], list(self.scratch.iterdir()))
+
+
+class _ProposalReadsForge:
+    """A stand-in adapter for the two reads of the proposal rule.
+
+    `rows` is the answer of `branch_proposals` and `states` maps a number to
+    the answer of `proposal_armed_states`; an exception in either place is
+    raised by the read. `calls` is each read, in order.
+    """
+
+    name = "stand-in"
+
+    def __init__(self, rows=None, states=None):
+        self.rows, self.states, self.calls = rows, states or {}, []
+
+    def branch_proposals(self, api, repo, payload):
+        self.calls.append(("branch_proposals", repo, dict(payload)))
+        if isinstance(self.rows, Exception):
+            raise self.rows
+        return self.rows
+
+    def proposal_armed_states(self, api, repo, payload):
+        self.calls.append(("proposal_armed_states", repo, dict(payload)))
+        answer = self.states[payload["number"]]
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+
+def _proposal_rule(forge, verb, payload):
+    """The real `VcsBroker.require_unattended_proposal_states` on what it reads off self: `_bind`."""
+    bound = type("Bound", (), {"forge": forge, "repo": "acme/infra", "api": staticmethod(lambda *a, **k: None)})()
+    stand_in = type("ProposalRuleBroker", (), {"_bind": lambda self, payload: bound})()
+    return VcsBroker.require_unattended_proposal_states(stand_in, verb, payload)
+
+
+class UnattendedProposalRuleTest(unittest.TestCase):
+    """The proposal rule of an unattended write (docs/designs/unattended-write-permit.md, row 8)."""
+
+    UNARMED = {"labels": ["team:infra"], "approvingReview": False, "autoMerge": False, "mergeQueue": False}
+    BRANCH = "platform-agent/schedule/drift/2026-12-15"
+
+    def armed(self, **changed):
+        return {**self.UNARMED, **changed}
+
+    def refused(self, forge, verb, payload):
+        with self.assertRaises(vcs_broker.ProposalStateRefused) as caught:
+            _proposal_rule(forge, verb, payload)
+        self.assertEqual("PROPOSAL_STATE_REFUSED", caught.exception.fields["code"])
+        self.assertEqual(403, caught.exception.status)
+        return caught.exception
+
+    # ---- the function over the answer of the states read ----
+
+    def test_a_proposal_with_no_state_of_the_row_passes(self):
+        refusal = vcs_broker.unattended_write_proposal_refusal
+        self.assertIsNone(refusal(7, self.UNARMED))
+        self.assertIsNone(refusal(7, self.armed(labels=[])))
+        # A key that the contract does not name changes nothing.
+        self.assertIsNone(refusal(7, {**self.UNARMED, "draft": True}))
+
+    def test_each_state_of_the_row_refuses_with_its_own_text(self):
+        refusal = vcs_broker.unattended_write_proposal_refusal
+        texts = {
+            "approvingReview": vcs_broker.UNATTENDED_WRITE_PROPOSAL_APPROVED_REFUSAL,
+            "autoMerge": vcs_broker.UNATTENDED_WRITE_PROPOSAL_AUTO_MERGE_REFUSAL,
+            "mergeQueue": vcs_broker.UNATTENDED_WRITE_PROPOSAL_MERGE_QUEUE_REFUSAL,
+        }
+        for key, text in texts.items():
+            with self.subTest(state=key):
+                self.assertEqual(text.format(number=7), refusal(7, self.armed(**{key: True})))
+        labelled = vcs_broker.UNATTENDED_WRITE_PROPOSAL_LABELLED_REFUSAL
+        for label in automerge_eligibility.RESERVED_LABELS:
+            # Compared as the label rule of the broker compares: in any letter
+            # case, and with white space around the label taken off.
+            for spelled in (label, label.upper(), f" {label}", f"{label}\t", f"\n{label.title()} "):
+                with self.subTest(label=spelled):
+                    self.assertEqual(labelled.format(number=7, label=label), refusal(7, self.armed(labels=["team:infra", spelled])))
+        all_texts = [*texts.values(), labelled, vcs_broker.UNATTENDED_WRITE_PROPOSAL_UNREAD_REFUSAL]
+        self.assertEqual(len(all_texts), len(set(all_texts)))
+        # With more than one cause, the first one in the order of the row.
+        every = self.armed(labels=[automerge_eligibility.AUTOMERGE_LABEL], approvingReview=True, autoMerge=True, mergeQueue=True)
+        self.assertEqual(texts["approvingReview"].format(number=7), refusal(7, every))
+        self.assertEqual(labelled.format(number=7, label=automerge_eligibility.AUTOMERGE_LABEL), refusal(7, {**every, "approvingReview": False}))
+        self.assertEqual(texts["autoMerge"].format(number=7), refusal(7, self.armed(autoMerge=True, mergeQueue=True)))
+
+    def test_an_answer_of_another_form_is_not_read_and_refuses(self):
+        refusal = vcs_broker.unattended_write_proposal_refusal
+        unread = vcs_broker.UNATTENDED_WRITE_PROPOSAL_UNREAD_REFUSAL.format(number=7)
+        unarmed = self.UNARMED
+        without = lambda key: {k: v for k, v in unarmed.items() if k != key}  # noqa: E731
+        answers = {
+            "no answer": None,
+            "a list": [self.UNARMED],
+            "a text": "unarmed",
+            "an empty mapping": {},
+            # The contract's answer is a plain dict: a subclass can answer a
+            # key that it does not hold.
+            "a dict subclass that answers each key": type("Defaults", (dict,), {"get": lambda _self, key, default=None: unarmed.get(key)})(),
+            "a mapping that is no dict": MappingProxyType(self.UNARMED),
+            "labels as a list subclass": self.armed(labels=type("Labels", (list,), {})(["team:infra"])),
+            "a label that is a text subclass": self.armed(labels=[type("Label", (str,), {})("team:infra")]),
+            **{f"no key {key}": without(key) for key in self.UNARMED},
+            "labels that are no list": self.armed(labels=None),
+            "labels as a tuple": self.armed(labels=("team:infra",)),
+            "labels as one text": self.armed(labels="team:infra"),
+            "a label that is no text": self.armed(labels=["team:infra", {"name": "kube-agents:auto-merge"}]),
+            **{
+                f"{key} as {value!r}": self.armed(**{key: value})
+                for key in ("approvingReview", "autoMerge", "mergeQueue")
+                for value in (None, 0, 1, "false", "true", [], "")
+            },
+            # Not read wins over a state that refuses by itself.
+            "an approval beside a state that is not read": self.armed(approvingReview=True, mergeQueue=None),
+        }
+        for name, answer in answers.items():
+            with self.subTest(answer=name):
+                self.assertEqual(unread, refusal(7, answer))
+
+    # ---- the method: `publish` ----
+
+    def test_publish_reads_each_proposal_of_the_branch_open_or_closed(self):
+        rows = {"proposals": [{"number": 7, "state": "open"}, {"number": 3, "state": "closed"}, {"number": 9, "state": "closed"}]}
+        forge = _ProposalReadsForge(rows, {7: self.UNARMED, 3: self.UNARMED, 9: self.UNARMED})
+        self.assertIsNone(_proposal_rule(forge, "publish", {"repository": "acme/infra", "branch": self.BRANCH}))
+        self.assertEqual(
+            [
+                ("branch_proposals", "acme/infra", {"branch": self.BRANCH}),
+                ("proposal_armed_states", "acme/infra", {"number": 7}),
+                ("proposal_armed_states", "acme/infra", {"number": 3}),
+                ("proposal_armed_states", "acme/infra", {"number": 9}),
+            ],
+            forge.calls,
+        )
+
+    def test_publish_refuses_for_a_held_proposal_at_each_place_of_the_list(self):
+        rows = {"proposals": [{"number": 7, "state": "open"}, {"number": 3, "state": "closed"}, {"number": 9, "state": "closed"}]}
+        for held in (7, 3, 9):
+            for change in ({"approvingReview": True}, {"labels": [automerge_eligibility.PRACTICE_LABEL]}, {"autoMerge": True}, {"mergeQueue": True}):
+                with self.subTest(held=held, change=change):
+                    states = {7: self.UNARMED, 3: self.UNARMED, 9: self.UNARMED, held: self.armed(**change)}
+                    refusal = self.refused(_ProposalReadsForge(rows, states), "publish", {"branch": self.BRANCH})
+                    self.assertIn(f"proposal #{held} ", str(refusal))
+
+    def test_a_branch_with_no_proposal_passes_with_no_second_read(self):
+        forge = _ProposalReadsForge({"proposals": []})
+        self.assertIsNone(_proposal_rule(forge, "publish", {"branch": self.BRANCH}))
+        self.assertEqual(["branch_proposals"], [call[0] for call in forge.calls])
+
+    def test_a_number_that_two_rows_have_is_read_one_time(self):
+        rows = {"proposals": [{"number": 7, "state": "open"}, {"number": 7, "state": "closed"}]}
+        forge = _ProposalReadsForge(rows, {7: self.UNARMED})
+        self.assertIsNone(_proposal_rule(forge, "publish", {"branch": self.BRANCH}))
+        self.assertEqual(["branch_proposals", "proposal_armed_states"], [call[0] for call in forge.calls])
+
+    def test_publish_refuses_for_a_list_answer_of_another_form(self):
+        row = {"number": 7, "state": "open"}
+        answers = {
+            "no answer": None,
+            "an empty mapping": {},
+            "a bare list": [row],
+            "no list of rows": {"proposals": None},
+            "rows as a tuple": {"proposals": (row,)},
+            "rows as a mapping": {"proposals": {"7": row}},
+            "an answer that is a dict subclass": type("Answer", (dict,), {})({"proposals": [row]}),
+            "a row that is no mapping": {"proposals": [row, 7]},
+            "a row that is a dict subclass": {"proposals": [type("Row", (dict,), {})(row)]},
+            "a row with no number": {"proposals": [{"state": "open"}]},
+            "the number 0": {"proposals": [{"number": 0, "state": "open"}]},
+            "a number below 0": {"proposals": [{"number": -7, "state": "open"}]},
+            "a number as a text": {"proposals": [{"number": "7", "state": "open"}]},
+            "a number as True": {"proposals": [{"number": True, "state": "open"}]},
+            "a number with a fraction": {"proposals": [{"number": 7.0, "state": "open"}]},
+            "a row with no state": {"proposals": [{"number": 7}]},
+            "the state merged": {"proposals": [row, {"number": 3, "state": "merged"}]},
+            "a state in capitals": {"proposals": [{"number": 7, "state": "OPEN"}]},
+            "a state that is a list": {"proposals": [{"number": 7, "state": ["open"]}]},
+        }
+        unread = vcs_broker.UNATTENDED_WRITE_PROPOSALS_UNREAD_REFUSAL.format(branch=self.BRANCH)
+        for name, answer in answers.items():
+            with self.subTest(answer=name):
+                forge = _ProposalReadsForge(answer, {7: self.UNARMED, 3: self.UNARMED})
+                self.assertEqual(unread, str(self.refused(forge, "publish", {"branch": self.BRANCH})))
+                # No state of a part of the list is read.
+                self.assertEqual(["branch_proposals"], [call[0] for call in forge.calls])
+
+    def test_publish_refuses_a_branch_name_that_is_no_bare_branch_with_no_read(self):
+        for branch in (None, "", "refs/heads/" + self.BRANCH, "octo:" + self.BRANCH, 7):
+            with self.subTest(branch=branch):
+                forge = _ProposalReadsForge({"proposals": []})
+                with self.assertRaises(vcs_broker.ProposalNotOurs) as caught:
+                    _proposal_rule(forge, "publish", {"branch": branch})
+                # The refusal of the ownership bar for such a name, not the
+                # one of this rule.
+                self.assertEqual("PROPOSAL_NOT_OURS", caught.exception.fields["code"])
+                self.assertNotIsInstance(caught.exception, vcs_broker.ProposalStateRefused)
+                self.assertEqual([], forge.calls)
+
+    # ---- the method: `proposal-update` ----
+
+    def test_proposal_update_reads_the_proposal_of_the_number(self):
+        forge = _ProposalReadsForge(states={7: self.UNARMED})
+        self.assertIsNone(_proposal_rule(forge, "proposal-update", {"repository": "acme/infra", "number": 7, "title": "x"}))
+        self.assertEqual([("proposal_armed_states", "acme/infra", {"number": 7})], forge.calls)
+        for change in ({"approvingReview": True}, {"labels": [automerge_eligibility.AUTOMERGE_LABEL]}, {"autoMerge": True}, {"mergeQueue": True}):
+            with self.subTest(change=change):
+                refusal = self.refused(_ProposalReadsForge(states={7: self.armed(**change)}), "proposal-update", {"number": 7})
+                self.assertEqual(vcs_broker.unattended_write_proposal_refusal(7, self.armed(**change)), str(refusal))
+        self.assertEqual(
+            vcs_broker.UNATTENDED_WRITE_PROPOSAL_UNREAD_REFUSAL.format(number=7),
+            str(self.refused(_ProposalReadsForge(states={7: {}}), "proposal-update", {"number": 7})),
+        )
+
+    def test_proposal_update_refuses_a_request_with_no_number_with_no_read(self):
+        for number in (None, 0, -1, "seven", True):
+            with self.subTest(number=number):
+                forge = _ProposalReadsForge(states={7: self.UNARMED})
+                with self.assertRaises(WorkspaceError) as caught:
+                    _proposal_rule(forge, "proposal-update", {"number": number})
+                self.assertNotIsInstance(caught.exception, vcs_broker.ProposalStateRefused)
+                self.assertEqual([], forge.calls)
+
+    # ---- a read that fails ----
+
+    def test_an_adapter_that_cannot_read_a_state_is_a_refusal_of_the_rule(self):
+        unread = providers.ProposalStateUnread("stand-in", "the reviews of a proposal")
+        rows = {"proposals": [{"number": 7, "state": "open"}]}
+        cases = {
+            "the list read of a publish": (_ProposalReadsForge(unread), "publish", {"branch": self.BRANCH}),
+            "the states read of a publish": (_ProposalReadsForge(rows, {7: unread}), "publish", {"branch": self.BRANCH}),
+            "the states read of an update": (_ProposalReadsForge(states={7: unread}), "proposal-update", {"number": 7}),
+        }
+        for name, (forge, verb, payload) in cases.items():
+            with self.subTest(read=name):
+                refusal = self.refused(forge, verb, payload)
+                self.assertEqual(str(unread), str(refusal))
+                self.assertIs(unread, refusal.__cause__)
+
+    def test_a_forge_with_no_such_read_refuses(self):
+        stub = providers.base.StubForge("gitlab", ("gitlab.com",), "merge request", ["no token"])
+        for forge in (providers.Forge(), stub):
+            for verb, payload in (("publish", {"branch": self.BRANCH}), ("proposal-update", {"number": 7})):
+                with self.subTest(forge=forge.name, verb=verb):
+                    refusal = self.refused(forge, verb, payload)
+                    self.assertIn(forge.name, str(refusal))
+                    self.assertIsInstance(refusal.__cause__, providers.ProposalStateUnread)
+
+    def test_a_forge_call_that_failed_goes_up_with_its_own_status(self):
+        rows = {"proposals": [{"number": 7, "state": "open"}]}
+        failures = (
+            WorkspaceError("the forge answered 502", status=502, code="FORGE_CALL_FAILED"),
+            WorkspaceError("the forge answered 404", status=404),
+            ForgeUnsupported("stand-in: this forge does not serve the read"),
+            RuntimeError("the connection was reset"),
+        )
+        for failure in failures:
+            cases = {
+                "the list read of a publish": (_ProposalReadsForge(failure), "publish", {"branch": self.BRANCH}),
+                "the states read of a publish": (_ProposalReadsForge(rows, {7: failure}), "publish", {"branch": self.BRANCH}),
+                "the states read of an update": (_ProposalReadsForge(states={7: failure}), "proposal-update", {"number": 7}),
+            }
+            for name, (forge, verb, payload) in cases.items():
+                with self.subTest(read=name, failure=str(failure)):
+                    # The call does not return: no write follows a failed read.
+                    with self.assertRaises(type(failure)) as caught:
+                        _proposal_rule(forge, verb, payload)
+                    self.assertIs(failure, caught.exception)
+
+    def test_another_verb_is_refused_with_no_read(self):
+        for verb in ("proposal-create", "proposal-close", "branch-delete", "proposal_update", "", "PUBLISH"):
+            with self.subTest(verb=verb):
+                forge = _ProposalReadsForge({"proposals": []}, {7: self.UNARMED})
+                refusal = self.refused(forge, verb, {"branch": self.BRANCH, "number": 7})
+                self.assertEqual(vcs_broker.UNATTENDED_WRITE_PROPOSAL_VERB_REFUSAL.format(verb=verb), str(refusal))
+                self.assertEqual([], forge.calls)
+
+    def test_no_route_is_bound_to_the_rule(self):
+        # A helper ahead of the gate change: no verb of the route table is
+        # bound to it.
+        with tempfile.TemporaryDirectory() as scratch:
+            broker = VcsBroker(Path(scratch) / "scratch", git_runner=git_runner)
+            handlers = {getattr(handler, "__func__", handler) for handler in route_table(broker).values()}
+            self.assertNotIn(VcsBroker.require_unattended_proposal_states, handlers)
+
+
+class ProposalStateRefusedTest(unittest.TestCase):
+    """The class of a refusal of the proposal rule of an unattended write."""
+
+    def test_it_is_a_refusal_of_the_broker_with_a_code_of_its_own(self):
+        reason = "proposal 7 has an approving review"
+        refusal = vcs_broker.ProposalStateRefused(reason)
+        # The HTTP layer answers `ProposalNotOurs` 403 under its own rule.
+        self.assertIsInstance(refusal, vcs_broker.ProposalNotOurs)
+        # Not the class that a caller reads as "this forge has nowhere to ask".
+        self.assertNotIsInstance(refusal, providers.ForgeUnsupported)
+        self.assertEqual(403, refusal.status)
+        self.assertEqual("PROPOSAL_STATE_REFUSED", refusal.fields["code"])
+        self.assertIn(reason, str(refusal))
+
+    def test_each_refusal_of_the_broker_has_another_code(self):
+        classes, queue = [], [vcs_broker.ProposalNotOurs]
+        while queue:
+            cls = queue.pop()
+            classes.append(cls)
+            queue.extend(cls.__subclasses__())
+        self.assertIn(vcs_broker.ProposalStateRefused, classes)
+        codes = [cls.code for cls in classes]
+        self.assertEqual(len(codes), len(set(codes)), codes)
+        # An adapter that cannot read a state raises with a code that no
+        # refusal of the broker has.
+        self.assertNotIn(providers.base.PROPOSAL_STATE_UNREAD_CODE, codes)
+
 
 if __name__ == "__main__":
     unittest.main()

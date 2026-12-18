@@ -74,8 +74,11 @@ spec:
             # default because the webhooks need cert-manager and
             # the chart cannot install it; turning them on without it fails at
             # apply time on the missing Certificate CRD. See the chart README.
+            # default false: the operator enables webhooks on anything but
+            # "false", so an unset value must render "false", not "", or the
+            # operator starts webhooks that the gates below withhold certs for.
             - name: ENABLE_WEBHOOKS
-              value: {{ .Values.operator.webhooks.enabled | quote }}
+              value: {{ .Values.operator.webhooks.enabled | default false | quote }}
             # The namespace this pod runs in. The operator admits its own
             # pods, in this namespace, to the gateway and broker metrics ports
             # so that it can read the counters behind status.usage; unset, it

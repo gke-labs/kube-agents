@@ -44,6 +44,7 @@ import (
 // is here: the real rendered nats.conf, the real map, the real callout. A
 // second copy over there would be a second thing to keep in step.
 func TestASessionAdapterRunsAWholeTaskUnderItsOwnGrants(t *testing.T) {
+	t.Parallel()
 	h := startHarness(t, sessionMap, sessionTokens())
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -176,6 +177,7 @@ echo '{"type":"result","text":"the thing is done"}'
 // stands for is real: past max_msgs_per_subject the head of the subject is a
 // steer, and a scanning worker executes it as the request.
 func TestASessionAdapterRunsAWholeTaskAtTheNamedOriginSequence(t *testing.T) {
+	t.Parallel()
 	h := startHarness(t, sessionMap, sessionTokens())
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -318,6 +320,7 @@ echo '{"type":"result","text":"the thing is done"}'
 // request gets no reply at all, so the violation never appears in the returned
 // error and only ever reaches the async error handler.
 func TestASessionAdapterRefusesAnEvictedOriginRatherThanBeingRefusedByTheBus(t *testing.T) {
+	t.Parallel()
 	h := startHarness(t, sessionMap, sessionTokens())
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
@@ -400,6 +403,7 @@ func TestASessionAdapterRefusesAnEvictedOriginRatherThanBeingRefusedByTheBus(t *
 // lifted out of one session pod — by /proc/1/environ or by reading the token
 // file, both of which the harness can do — buys nothing in another session.
 func TestASessionAdapterCannotRunAnotherSessionsTask(t *testing.T) {
+	t.Parallel()
 	h := startHarness(t, sessionMap, sessionTokens())
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -473,6 +477,7 @@ func TestASessionAdapterCannotRunAnotherSessionsTask(t *testing.T) {
 // wrong name and then hang on the first JetStream call, which reads like a bus
 // outage.
 func TestAnAdapterRefusesAPodNameAndSessionThatDisagree(t *testing.T) {
+	t.Parallel()
 	h := startHarness(t, sessionMap, sessionTokens())
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -503,6 +508,7 @@ func TestAnAdapterRefusesAPodNameAndSessionThatDisagree(t *testing.T) {
 // refused and no reply ever arrives, which is the failure mode this check
 // exists to convert into a startup error.
 func TestAnAdapterRefusesAPodNameWithNoSessionAtAll(t *testing.T) {
+	t.Parallel()
 	h := startHarness(t, sessionMap, sessionTokens())
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()

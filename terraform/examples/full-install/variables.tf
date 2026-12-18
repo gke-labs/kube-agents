@@ -490,7 +490,7 @@ variable "image_pull_secrets" {
 }
 
 variable "third_party_image_registry" {
-  description = "Registry prefix for the images this project does not build (cert-manager, LiteLLM, fluent-bit, the NATS bus, the GitHub token minter, Hindsight). Empty leaves them on their upstream registries; set it to mirror third-party images."
+  description = "Registry prefix for the images this project does not build (cert-manager, LiteLLM, fluent-bit, the NATS bus, Hindsight). Empty leaves them on their upstream registries; set it to mirror third-party images."
   type        = string
   default     = ""
 }
@@ -1114,6 +1114,12 @@ variable "stockout_pubsub_sink" {
   description = "Log sink name for GKE stockout alerts. Only used when enable_stockout_investigator is true."
   type        = string
   default     = "gke-stockout-alerts-sink"
+}
+
+variable "stockout_pubsub_sink_test_log_only" {
+  description = "Narrow the stockout sink to the synthetic `test-stockout` log, so it exports no cluster-autoscaler entry. Only used when enable_stockout_investigator is true. Leave it false on an install that must investigate real stockouts: with true, a capacity failure of the cluster starts no investigation. For a deployment that exercises the alert path with synthetic alerts only."
+  type        = bool
+  default     = false
 }
 
 variable "stockout_pubsub_sink_writer_identity_override" {
