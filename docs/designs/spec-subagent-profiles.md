@@ -351,7 +351,12 @@ What the operator renders per profile, as built (amended 10/6):
   failing it for everyone.
 - Per-task credentials (#3889). A worker gets two connections. Its pod connection,
   which presents the ServiceAccount token alone, gets the dispatch subjects, its inbox and
-  its topics, and no task subject. After it accepts a task it opens a task connection with the token as the
+  its topics, and no task subject. On the `helpers` profile only, while the map the callout
+  serves holds the curator's own identity (the operator writes it only when it renders the
+  curator), the pod connection also gets the curator's subjects: publish on `a2a.memory.query`
+  and `a2a.topics.agent.platform.curator-outcomes`, and subscribe on
+  `a2a.memory.reply.<pod>.>`, its own reply prefix. A pod name that isn't one subject token
+  gets none of the three. The memory sweeps' helper scripts use these (#9951). After it accepts a task it opens a task connection with the token as the
   connection token and a task credential as the password. The dispatcher signs the
   credential (`a2a/taskcred`) and sends it on the confirm as `taskCredential`, with a
   `proxyToken` for the credential proxy when the task names a cluster (contract addendum 8;
