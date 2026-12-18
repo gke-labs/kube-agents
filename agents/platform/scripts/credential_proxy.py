@@ -11402,6 +11402,42 @@ def _public_roots_ssl_context() -> ssl.SSLContext:
     return context
 
 
+def _cloud_api_relay_ssl_context() -> tuple[ssl.SSLContext, bool]:
+    """Return `(context, uses_proxy_ca_bundle)` for relays carrying Google tokens.
+
+    By default, verify against the system public roots only (ignoring
+    SSL_CERT_FILE so spec.proxy.caBundleRef never silently intercepts relays
+    carrying the broker's Google access token). Opt into the combined proxy CA
+    bundle only when the operator renders CLOUD_API_RELAY_CA_BUNDLE_ENV from
+    spec.proxy.trustCABundleForCloudAPIRelay.
+    """
+    resolved_ca_file = os.environ.get(CLOUD_API_RELAY_CA_BUNDLE_ENV, "").strip()
+    if resolved_ca_file:
+        try:
+            return ssl.create_default_context(cafile=resolved_ca_file), True
+        except (OSError, ssl.SSLError) as exc:
+            # Never crash the broker at startup on a malformed or missing
+            # spec.proxy.caBundleRef Secret; fail closed to public roots only so
+            # other routes stay up while TLS-inspected Google calls fail closed.
+            LOGGER.warning(
+                "Cloud API relay CA bundle could not be loaded (%s); falling back to public roots only",
+                type(exc).__name__,
+            )
+    return _public_roots_ssl_context(), False
+
+
+def _proxy_tls_inspection_error(host: str) -> ApiRelayProxyTLSInspectionError:
+    """Build the clear error raised when a re-signing proxy intercepts a Google-token relay."""
+    exempt = _tls_inspection_exempt_pattern(host)
+    return ApiRelayProxyTLSInspectionError(
+        f"TLS certificate verification for {host} failed against the public roots "
+        f"through the HTTPS proxy; the proxy appears to be re-signing TLS traffic. "
+        f"Exempt {exempt} from TLS inspection at the proxy, or set "
+        f"{API_RELAY_OPT_IN_FIELD}: true to trust spec.proxy.caBundleRef for the "
+        f"Cloud API relay (which lets the proxy read the relay's access token)."
+    )
+
+
 def _https_proxy_url() -> str:
     """Return the configured HTTPS proxy URL, or '' when none is set."""
     if HTTPS_PROXY_ENV_LOWER in os.environ:
@@ -11585,29 +11621,9 @@ class GoogleApiRelay:
         self._credentials: Any = None
         self._project_id = ""
         self._lock = threading.Lock()
-        # Built once and shared across connections. By default, verify against
-        # the system public roots only (ignoring SSL_CERT_FILE so
-        # spec.proxy.caBundleRef never silently intercepts the Cloud API relay).
-        # Opt into the combined proxy CA bundle only when the operator renders
-        # CLOUD_API_RELAY_CA_BUNDLE_ENV from spec.proxy.trustCABundleForCloudAPIRelay.
-        resolved_ca_file = os.environ.get(CLOUD_API_RELAY_CA_BUNDLE_ENV, "").strip()
-        self._uses_proxy_ca_bundle = False
-        if resolved_ca_file:
-            try:
-                self._tls_context = ssl.create_default_context(cafile=resolved_ca_file)
-                self._uses_proxy_ca_bundle = True
-            except (OSError, ssl.SSLError) as exc:
-                # Never crash the broker at startup on a malformed or missing
-                # spec.proxy.caBundleRef Secret; fail closed to public roots
-                # only so other routes stay up while TLS-inspected Google calls
-                # fail closed.
-                LOGGER.warning(
-                    "Cloud API relay CA bundle could not be loaded (%s); falling back to public roots only",
-                    type(exc).__name__,
-                )
-                self._tls_context = _public_roots_ssl_context()
-        else:
-            self._tls_context = _public_roots_ssl_context()
+        # Built once and shared across connections (Cloud API relay and
+        # DNS-endpoint fleet Kubernetes relay).
+        self._tls_context, self._uses_proxy_ca_bundle = _cloud_api_relay_ssl_context()
 
     def authorization_header(self) -> str:
         """`Bearer <token>` for the broker's identity, refreshed if it has lapsed."""
@@ -11724,14 +11740,7 @@ class GoogleApiRelay:
                     and not self._uses_proxy_ca_bundle
                     and exc.verify_code in API_RELAY_UNKNOWN_ISSUER_VERIFY_CODES
                 ):
-                    exempt = _tls_inspection_exempt_pattern(host)
-                    raise ApiRelayProxyTLSInspectionError(
-                        f"TLS certificate verification for {host} failed against the public roots "
-                        f"through the HTTPS proxy; the proxy appears to be re-signing TLS traffic. "
-                        f"Exempt {exempt} from TLS inspection at the proxy, or set "
-                        f"{API_RELAY_OPT_IN_FIELD}: true to trust spec.proxy.caBundleRef for the "
-                        f"Cloud API relay (which lets the proxy read the relay's access token)."
-                    ) from exc
+                    raise _proxy_tls_inspection_error(host) from exc
                 raise
             # http.client's timeout is per socket operation, not total. The
             # deadline is applied by re-arming the socket before each read
@@ -25548,11 +25557,19 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
     def _watcher_k8s_connection(self, host: str, ca_pem: str) -> http.client.HTTPConnection:
         """A TLS connection to a fleet control plane; the seam a test points at a fake.
 
-        Verified against the cluster's own CA for an IP endpoint, against the
-        system roots for a DNS endpoint. The connect is bounded like the Cloud
-        API relay's.
+        Verified against the cluster's own CA for an IP endpoint. For a GKE DNS
+        endpoint (`ca_pem` empty), verifies against public roots only by default
+        (ignoring `SSL_CERT_FILE`) and trusts `spec.proxy.caBundleRef` only when
+        `spec.proxy.trustCABundleForCloudAPIRelay` opts in, matching
+        `GoogleApiRelay` because this relay carries the same Google access token.
+        The connect is bounded like the Cloud API relay's.
         """
-        context = ssl.create_default_context(cadata=ca_pem) if ca_pem else ssl.create_default_context()
+        if ca_pem:
+            context = ssl.create_default_context(cadata=ca_pem)
+        elif self is not None and isinstance(getattr(self, "api_relay", None), GoogleApiRelay):
+            context = self.api_relay._tls_context
+        else:
+            context, _ = _cloud_api_relay_ssl_context()
         return _https_connection_via_proxy(
             host,
             WATCHER_K8S_PORT,
@@ -25680,6 +25697,20 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 raise ApiRelayConnectTimeout(
                     f"connect to {host} did not complete in {API_RELAY_CONNECT_TIMEOUT_S}s"
                 ) from exc
+            except ssl.SSLCertVerificationError as exc:
+                uses_proxy_ca = (
+                    self.api_relay._uses_proxy_ca_bundle
+                    if isinstance(getattr(self, "api_relay", None), GoogleApiRelay)
+                    else False
+                )
+                if (
+                    not ca_pem
+                    and getattr(connection, API_RELAY_PROXIED_ATTR, False)
+                    and not uses_proxy_ca
+                    and exc.verify_code in API_RELAY_UNKNOWN_ISSUER_VERIFY_CODES
+                ):
+                    raise _proxy_tls_inspection_error(host) from exc
+                raise
             sock = connection.sock
             sock.settimeout(
                 WATCHER_WATCH_READ_TIMEOUT_S if watching else GoogleApiRelay._remaining(deadline)
@@ -25855,6 +25886,25 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                     self._json(
                         HTTPStatus.GATEWAY_TIMEOUT,
                         {"error": WATCHER_K8S_TIMEOUT_ERROR, "code": WATCHER_K8S_TIMEOUT_CODE},
+                    )
+        except ApiRelayProxyTLSInspectionError as exc:
+            LOGGER.warning(
+                "watcher k8s upstream TLS verification failed request_id=%s host=%s reason=%s",
+                request_id,
+                host,
+                exc,
+            )
+            if answered:
+                self.close_connection = True
+            else:
+                if not upstream_answered:
+                    key = (target["project"], target["location"], target["cluster"])
+                    with self.watcher_endpoints_lock:
+                        self.watcher_endpoints.pop(key, None)
+                with contextlib.suppress(OSError):
+                    self._json(
+                        HTTPStatus.BAD_GATEWAY,
+                        {"error": str(exc), "code": API_RELAY_TLS_VERIFY_FAILED_CODE},
                     )
         except (OSError, http.client.HTTPException) as exc:
             # Before our status line, an answer, and the cached address is

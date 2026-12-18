@@ -1419,7 +1419,15 @@ class GoogleApiRelayProxyTLSTest(unittest.TestCase):
 
         self._saved = [
             (name, name in CredentialProxyHandler.__dict__, CredentialProxyHandler.__dict__.get(name))
-            for name in ("policy", "authenticator", "api_relay", "universe_domain", "max_request_bytes")
+            for name in (
+                "policy",
+                "authenticator",
+                "api_relay",
+                "universe_domain",
+                "max_request_bytes",
+                "watcher_endpoints",
+                "_watcher_k8s_connection",
+            )
         ]
         self.addCleanup(self._restore_handler)
 
@@ -1592,6 +1600,97 @@ class GoogleApiRelayProxyTLSTest(unittest.TestCase):
         self.assertEqual(len(cluster_proxy.connect_requests), 1)
         self.assertNotIn("authorization", cluster_proxy.connect_requests[0][1])
         self.assertEqual(len(cluster_proxy.inner_requests), 1)
+
+    def test_watcher_k8s_dns_endpoint_refuses_resigning_proxy_when_opt_in_unset(self):
+        root = Path(self._tmp.name)
+        dns_host = "gke-abc123.us-central1.gke.goog"
+        resign_ca, resign_cert, resign_key = _make_host_pki(
+            root / "k8s-dns-resign-pki", san_dns=dns_host, ca_cn="corp resigning proxy CA"
+        )
+        resign_proxy = _ResigningConnectProxy(resign_cert, resign_key, response_body=b'{"kind":"EventList"}')
+        self.addCleanup(resign_proxy.close)
+        proxy_url = f"http://127.0.0.1:{resign_proxy.port}"
+
+        class _WatcherAuth:
+            def authenticate(self, authorization):
+                return credential_proxy.Principal(workload=CALLER, role=credential_proxy.CALLER_ROLE_WATCHER)
+
+        CredentialProxyHandler.authenticator = _WatcherAuth()
+        CredentialProxyHandler._watcher_k8s_connection = REAL_K8S_CONNECTION
+        CredentialProxyHandler.watcher_endpoints = {
+            ("kagents-dev", "us-central1", "dns-cluster"): (time.monotonic() + 300.0, dns_host, "")
+        }
+        env = {
+            "HTTPS_PROXY": proxy_url,
+            "SSL_CERT_FILE": str(resign_ca),
+            "CREDENTIAL_PROXY_OUTBOUND_CA_BUNDLE": str(resign_ca),
+        }
+        with mock.patch.dict(os.environ, env, clear=True):
+            relay = credential_proxy.GoogleApiRelay()
+            relay.authorization_header = lambda: "Bearer broker-gcp-token"
+            CredentialProxyHandler.api_relay = relay
+            with self.assertLogs(credential_proxy.LOGGER, level="DEBUG") as logs:
+                status, body = self._broker_get("/v1/k8s/kagents-dev/us-central1/dns-cluster/api/v1/events")
+        self.assertEqual(status, 502, body)
+        self.assertEqual(body["code"], credential_proxy.API_RELAY_TLS_VERIFY_FAILED_CODE)
+        self.assertTrue(body["error"].startswith(f"TLS certificate verification for {dns_host} "), body["error"])
+        self.assertIn("*.us-central1.gke.goog", body["error"])
+        self.assertIn(credential_proxy.API_RELAY_OPT_IN_FIELD, body["error"])
+        self.assertNotIn(str(resign_proxy.port), body["error"])
+        self.assertEqual(len(resign_proxy.connect_requests), 1)
+        req_line, connect_headers = resign_proxy.connect_requests[0]
+        self.assertTrue(req_line.startswith(f"CONNECT {dns_host}:443 HTTP/1."), req_line)
+        self.assertNotIn("authorization", connect_headers)
+        self.assertEqual(resign_proxy.inner_requests, [])
+        all_logs = "\n".join(logs.output)
+        self.assertNotIn(proxy_url, all_logs)
+        self.assertNotIn(f"127.0.0.1:{resign_proxy.port}", all_logs)
+
+    def test_watcher_k8s_dns_endpoint_succeeds_through_resigning_proxy_when_opt_in_set(self):
+        root = Path(self._tmp.name)
+        dns_host = "gke-abc123.us-central1.gke.goog"
+        resign_ca, resign_cert, resign_key = _make_host_pki(
+            root / "k8s-dns-optin-pki", san_dns=dns_host, ca_cn="corp resigning proxy CA"
+        )
+        resign_proxy = _ResigningConnectProxy(resign_cert, resign_key, response_body=b'{"kind":"EventList"}')
+        self.addCleanup(resign_proxy.close)
+        proxy_url = f"http://127.0.0.1:{resign_proxy.port}"
+
+        class _WatcherAuth:
+            def authenticate(self, authorization):
+                return credential_proxy.Principal(workload=CALLER, role=credential_proxy.CALLER_ROLE_WATCHER)
+
+        CredentialProxyHandler.authenticator = _WatcherAuth()
+        CredentialProxyHandler._watcher_k8s_connection = REAL_K8S_CONNECTION
+        CredentialProxyHandler.watcher_endpoints = {
+            ("kagents-dev", "us-central1", "dns-cluster"): (time.monotonic() + 300.0, dns_host, "")
+        }
+        env = {
+            "HTTPS_PROXY": proxy_url,
+            "SSL_CERT_FILE": str(resign_ca),
+            "CREDENTIAL_PROXY_OUTBOUND_CA_BUNDLE": str(resign_ca),
+            credential_proxy.CLOUD_API_RELAY_CA_BUNDLE_ENV: str(resign_ca),
+        }
+        with mock.patch.dict(os.environ, env, clear=True):
+            relay = credential_proxy.GoogleApiRelay()
+            relay.authorization_header = lambda: "Bearer broker-gcp-token"
+            CredentialProxyHandler.api_relay = relay
+            with self.assertLogs(credential_proxy.LOGGER, level="DEBUG") as logs:
+                status, body = self._broker_get("/v1/k8s/kagents-dev/us-central1/dns-cluster/api/v1/events")
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body, {"kind": "EventList"})
+        self.assertEqual(len(resign_proxy.connect_requests), 1)
+        req_line, connect_headers = resign_proxy.connect_requests[0]
+        self.assertTrue(req_line.startswith(f"CONNECT {dns_host}:443 HTTP/1."), req_line)
+        self.assertNotIn("authorization", connect_headers)
+        self.assertEqual(len(resign_proxy.inner_requests), 1)
+        method, target, inner_headers = resign_proxy.inner_requests[0]
+        self.assertEqual(method, "GET")
+        self.assertEqual(target, "/api/v1/events")
+        self.assertEqual(inner_headers.get("authorization"), "Bearer broker-gcp-token")
+        all_logs = "\n".join(logs.output)
+        self.assertNotIn(proxy_url, all_logs)
+        self.assertNotIn(f"127.0.0.1:{resign_proxy.port}", all_logs)
 
     def test_unloadable_opt_in_ca_bundle_falls_back_to_public_roots_without_crashing(self):
         root = Path(self._tmp.name)
