@@ -109,6 +109,7 @@ class ParkedTriagePool:
 def park_triage_starts():
     pool = ParkedTriagePool()
     session_kv_server._TRIAGE_START_POOL = pool
+    session_kv_server.UNFILED_TRIAGE_RETRY_SECONDS = 0
     return pool
 
 
@@ -496,6 +497,33 @@ class TestSessionKvServerApi(unittest.TestCase):
         self.assertEqual(data["chat_id"], "test-chat")
         self.assertEqual(data["thread_id"], "test-thread")
         self.assertEqual(data["report"], "This is a test report with Option A and Option B")
+
+    def test_the_incident_read_answers_the_source_of_the_row(self):
+        # A reader of the stored report learns which writer stored it: the
+        # source of the row, '' for a writer that named none.
+        for thread, body, source in (
+            ("t-none", {}, ""),
+            ("t-schedule", {"replace": True, "source": "a2a-schedule"}, "a2a-schedule"),
+            ("t-alert", {"replace": True, "source": "a2a-alert"}, "a2a-alert"),
+            ("t-named", {"source": "other-writer"}, "other-writer"),
+        ):
+            resp = self.client.post(
+                "/v1/incidents", json={"chat_id": "C0HOME", "thread_id": thread, "report": "a report", **body}
+            )
+            self.assertEqual(resp.json(), {"status": "stored"}, thread)
+            got = self.client.get(f"/v1/incidents/by-thread?chat_id=C0HOME&thread_id={thread}").json()
+            self.assertEqual(
+                got, {"chat_id": "C0HOME", "thread_id": thread, "report": "a report", "source": source}, thread
+            )
+        # A row of another source stays, with its own source in the answer.
+        resp = self.client.post(
+            "/v1/incidents",
+            json={"chat_id": "C0HOME", "thread_id": "t-schedule", "report": "an alert report", "replace": True,
+                  "source": "a2a-alert"},
+        )
+        self.assertEqual(resp.json(), {"status": "kept"})
+        got = self.client.get("/v1/incidents/by-thread?chat_id=C0HOME&thread_id=t-schedule").json()
+        self.assertEqual((got["report"], got["source"]), ("a report", "a2a-schedule"))
 
     def test_a_second_incident_for_a_thread_keeps_the_first_by_default(self):
         # The kanban notifier's writes: the first report, the one carrying
@@ -6465,6 +6493,83 @@ class TestAuditChatReport(unittest.TestCase):
         self.assertEqual(response.json()["status"], session_kv_server.CRON_REPORT_SUPPRESSED)
         self.assertEqual(sent, [])
         self.assertEqual(session_kv_server._last_posted_run("platform", "compliance-audit"), "20261015T062000.000000Z")
+
+    def relay_row(self):
+        import sqlite3
+
+        with sqlite3.connect(temp_db_path) as conn:
+            return conn.execute(
+                "SELECT run, posted_at, report_run, report_posted_at FROM audit_report_runs "
+                "WHERE profile = 'platform' AND job_id = 'compliance-audit'"
+            ).fetchone()
+
+    def test_a_failure_notice_keeps_the_last_report_post(self):
+        # The report post's run and time survive a later run's failure notice,
+        # posted or suppressed as a repeat, so a reader can still tell that it posted.
+        import sqlite3
+
+        self.leave([self.REPORT])
+        self.post()
+        with sqlite3.connect(temp_db_path) as conn, conn:
+            conn.execute("UPDATE audit_report_runs SET posted_at = '2026-10-15 06:21:00', "
+                         "report_posted_at = '2026-10-15 06:21:00'")
+        self.leave([self.REPORT], run="20261016T062000.000000Z")
+        self.post(report=self.FAILURE, failure=True)
+        run, posted_at, report_run, report_posted_at = self.relay_row()
+        self.assertEqual(run, "20261016T062000.000000Z")
+        self.assertNotEqual(posted_at, "2026-10-15 06:21:00")
+        self.assertEqual((report_run, report_posted_at), ("20261015T062000.000000Z", "2026-10-15 06:21:00"))
+        self.leave([self.REPORT], run="20261017T062000.000000Z")
+        with patch.object(session_kv_server, "_run_completed_since", return_value=False):
+            response, _ = self.post(report=self.FAILURE, failure=True)
+        self.assertEqual(response.json()["status"], session_kv_server.CRON_REPORT_SUPPRESSED)
+        self.assertEqual(self.relay_row()[0], "20261017T062000.000000Z")
+        self.assertEqual(self.relay_row()[2:], ("20261015T062000.000000Z", "2026-10-15 06:21:00"))
+
+    def test_a_report_post_after_a_failure_notice_records_both_times(self):
+        self.leave([self.REPORT])
+        self.post(report=self.FAILURE, failure=True)
+        # '' marks a row with no report post, apart from a row from before the columns (NULL).
+        self.assertEqual(self.relay_row()[2:], ("", None))
+        self.leave([self.REPORT], run="20261016T062000.000000Z")
+        self.post()
+        run, posted_at, report_run, report_posted_at = self.relay_row()
+        self.assertEqual((run, report_run), ("20261016T062000.000000Z", "20261016T062000.000000Z"))
+        self.assertEqual(report_posted_at, posted_at)
+
+    def test_a_failure_notice_on_a_row_from_before_the_report_columns_marks_no_report_post(self):
+        # The notice replaces the row's last post, so NULL (that post may be a report) no longer holds.
+        import sqlite3
+
+        self.leave([self.REPORT])
+        self.post()
+        with sqlite3.connect(temp_db_path) as conn, conn:
+            conn.execute("UPDATE audit_report_runs SET report_run = NULL, report_posted_at = NULL")
+        self.leave([self.REPORT], run="20261016T062000.000000Z")
+        self.post(report=self.FAILURE, failure=True)
+        self.assertEqual(self.relay_row()[2:], ("", None))
+
+    def test_init_db_adds_the_report_post_columns_to_an_existing_relay_table(self):
+        # A database from before the columns: init_db adds them and keeps the
+        # row, whose post it cannot tell a report from a failure notice, so
+        # both stay NULL; it runs again cleanly.
+        import sqlite3
+        from pathlib import Path
+
+        legacy_db = Path(tempfile.mkdtemp()) / "legacy.db"
+        self.addCleanup(shutil.rmtree, legacy_db.parent, True)
+        with sqlite3.connect(legacy_db) as conn:
+            conn.execute(
+                "CREATE TABLE audit_report_runs (profile TEXT NOT NULL, job_id TEXT NOT NULL, run TEXT NOT NULL, "
+                "posted_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY (profile, job_id))"
+            )
+            conn.execute("INSERT INTO audit_report_runs (profile, job_id, run) VALUES ('platform', 'compliance-audit', 'r0')")
+        with patch.object(session_kv_server, "SESSION_KV_DB_PATH", str(legacy_db)):
+            session_kv_server.init_db()
+            session_kv_server.init_db()
+            with sqlite3.connect(legacy_db) as conn:
+                rows = conn.execute("SELECT run, report_run, report_posted_at FROM audit_report_runs").fetchall()
+        self.assertEqual(rows, [("r0", None, None)])
 
     def test_a_finished_record_is_checked_under_the_rosters_copy_of_the_job_id(self):
         # The failure branch asks whether this run wrote the record using the
@@ -14087,6 +14192,15 @@ class TestDriftBacklog(unittest.TestCase):
             self.assertTrue(session_kv_server._post_drift_backlog_digest())
         return run.call_args.args[0][-1] if run.called else None
 
+    def _card(self):
+        """File the pending rows' digest as the board card an install with no chat route gets, and return its body."""
+        with patch.object(session_kv_server.subprocess, "run", return_value=self._card_created()) as run:
+            self.assertTrue(session_kv_server._post_drift_backlog_digest())
+        if not run.called:
+            return None
+        argv = run.call_args.args[0]
+        return argv[argv.index("--body") + 1]
+
     def _marks(self):
         return {r["object_uid"]: r["backlog"] for r in self._rows()}
 
@@ -14101,26 +14215,26 @@ class TestDriftBacklog(unittest.TestCase):
 
     def test_an_upgrade_window_digests_its_principals_own_release_rows(self):
         """A principal that started a Helm upgrade has its own-release rows in
-        one digest that names the upgrade and spends nothing. A second
+        one digest that names the upgrade and spends nothing. Read from the
+        board card, which keeps every row a chat digest leaves out. A second
         principal's own-release row in the same burst has no upgrade behind it
         and is carded."""
-        self._chat()
+        self._headless()
         self._upgrade_start()
         for i in range(4):
             self._own(f"own-{i}")
         self._own("ada-own", principal="ada@example.com")
-        message = self._digest()
+        message = self._card()
         self.assertIn(
             "5 changes touched only kube-agents' own objects while a Helm upgrade by the same principal was under way", message
         )
-        self.assertIn(", so they are listed here instead of triaged one card each.\n", message)
         self.assertIn(self.UPGRADE_LINE.format(revision="12", started="2026-09-20 11:04:07"), message)
         self.assertNotIn("late", message)
         self.assertIn("installer@example.com (5)", message)
         self.assertNotIn("ada@example.com", message)
         marks = self._marks()
         self.assertEqual(marks.pop("ada-own"), session_kv_server.DRIFT_BACKLOG_CARDED)
-        self.assertEqual(set(marks.values()), {session_kv_server.DRIFT_BACKLOG_DIGESTED})
+        self.assertEqual(set(marks.values()), {session_kv_server.DRIFT_BACKLOG_HEADLESS})
         self._wait_for_triggers(1)
         self.assertEqual(self._drift_sent(), 1)
 
@@ -14148,19 +14262,18 @@ class TestDriftBacklog(unittest.TestCase):
         self.assertEqual(self._drift_sent(), 5)
 
     def test_a_window_covers_only_the_principal_that_opened_it(self):
-        self._chat()
+        self._headless()
         self._upgrade_start()
         for i in range(3):
             self._own(f"ada-{i}", principal="ada@example.com")
-        message = self._digest()
+        message = self._card()
         self.assertIn(
-            "1 change touched only kube-agents' own objects while a Helm upgrade by the same principal was under way, "
-            "so it is listed here instead of triaged on a card of its own.",
+            "1 change touched only kube-agents' own objects while a Helm upgrade by the same principal was under way.",
             message,
         )
         self.assertNotIn("ada@example.com", message)
         marks = self._marks()
-        self.assertEqual(marks.pop("start-installer@example.com-12"), session_kv_server.DRIFT_BACKLOG_DIGESTED)
+        self.assertEqual(marks.pop("start-installer@example.com-12"), session_kv_server.DRIFT_BACKLOG_HEADLESS)
         self.assertEqual(set(marks.values()), {session_kv_server.DRIFT_BACKLOG_CARDED})
         self._wait_for_triggers(3)
 
@@ -14171,10 +14284,10 @@ class TestDriftBacklog(unittest.TestCase):
         hand fix after a failed upgrade is what a drift alert is for. The
         start and the end are read from the ledger, so they need not be in the
         same digest as the row."""
-        self._chat()
+        self._headless()
         self._own("before", timestamp="2026-09-20T10:59:00Z")
         self._upgrade_start(timestamp="2026-09-20T11:00:00Z")
-        self.assertIn(self.UPGRADE_LINE.format(revision="12", started="2026-09-20 11:00:00"), self._digest())
+        self.assertIn(self.UPGRADE_LINE.format(revision="12", started="2026-09-20 11:00:00"), self._card())
         self.assertEqual(self._marks()["before"], session_kv_server.DRIFT_BACKLOG_CARDED)
         self._wait_for_triggers(1)
 
@@ -14183,28 +14296,28 @@ class TestDriftBacklog(unittest.TestCase):
         self._upgrade_end(timestamp="2026-09-20T11:05:00Z")
         self._own("same-second-as-the-end", timestamp="2026-09-20T11:05:01Z")
         self._own("after-the-end", timestamp="2026-09-20T11:05:30Z")
-        message = self._digest()
+        message = self._card()
         self.assertIn("4 changes touched only kube-agents' own objects", message)
         marks = self._marks()
         self.assertEqual(marks.pop("after-the-end"), session_kv_server.DRIFT_BACKLOG_CARDED)
         self.assertEqual(marks.pop("before"), session_kv_server.DRIFT_BACKLOG_CARDED)
-        self.assertEqual(set(marks.values()), {session_kv_server.DRIFT_BACKLOG_DIGESTED})
+        self.assertEqual(set(marks.values()), {session_kv_server.DRIFT_BACKLOG_HEADLESS})
         self._wait_for_triggers(2)
 
     def test_a_window_with_no_end_seen_closes_after_its_longest_time(self):
         """A failed or killed upgrade may never update its record. The window
         then closes on its own, and an end of another revision does not close
         it early."""
-        self._chat()
+        self._headless()
         self._upgrade_start(timestamp="2026-09-20T11:00:00Z")
         self._upgrade_end(revision="11", timestamp="2026-09-20T11:00:02Z")
         self._own("inside", timestamp="2026-09-20T11:14:00Z")
         self._own("past-the-window", timestamp="2026-09-20T11:15:30Z")
         self._own("no-time", timestamp="")
-        message = self._digest()
+        message = self._card()
         self.assertIn("3 changes touched only kube-agents' own objects", message)
         marks = self._marks()
-        self.assertEqual(marks["inside"], session_kv_server.DRIFT_BACKLOG_DIGESTED)
+        self.assertEqual(marks["inside"], session_kv_server.DRIFT_BACKLOG_HEADLESS)
         self.assertEqual(marks["past-the-window"], session_kv_server.DRIFT_BACKLOG_CARDED)
         self.assertEqual(marks["no-time"], session_kv_server.DRIFT_BACKLOG_CARDED)
         self._wait_for_triggers(2)
@@ -14214,7 +14327,7 @@ class TestDriftBacklog(unittest.TestCase):
         again when the next upgrade supersedes it. The first one is the end.
         A change by hand between two upgrades is then outside both, and is
         carded, and each row names the upgrade it was made in."""
-        self._chat()
+        self._headless()
         self._upgrade_start(revision="9", timestamp="2026-09-20T11:00:00Z")
         self._upgrade_end(revision="9", timestamp="2026-09-20T11:01:00Z")
         self._own("by-hand-between", timestamp="2026-09-20T11:05:00Z")
@@ -14222,7 +14335,7 @@ class TestDriftBacklog(unittest.TestCase):
         self._own("in-the-second", timestamp="2026-09-20T11:10:30Z")
         self._upgrade_end(revision="9", insert_id="superseded", timestamp="2026-09-20T11:11:00Z")
         self._upgrade_end(revision="10", timestamp="2026-09-20T11:12:00Z")
-        message = self._digest()
+        message = self._card()
         self.assertIn("6 changes touched only kube-agents' own objects", message)
         # In the order they ran, which the revisions' text order is not.
         self.assertEqual(
@@ -14234,58 +14347,165 @@ class TestDriftBacklog(unittest.TestCase):
         )
         marks = self._marks()
         self.assertEqual(marks.pop("by-hand-between"), session_kv_server.DRIFT_BACKLOG_CARDED)
-        self.assertEqual(set(marks.values()), {session_kv_server.DRIFT_BACKLOG_DIGESTED})
+        self.assertEqual(set(marks.values()), {session_kv_server.DRIFT_BACKLOG_HEADLESS})
         self._wait_for_triggers(1)
 
     def test_an_update_from_before_the_create_does_not_end_the_upgrade(self):
         """A revision's record can be made again after it was removed, as the
         eval fixture does on each repetition. The update that ended the
         earlier one is before this create, so it is not this upgrade's end."""
-        self._chat()
+        self._headless()
         self._upgrade_start(timestamp="2026-09-20T11:00:00Z")
         self._upgrade_end(timestamp="2026-09-20T11:01:00Z")
         self._upgrade_start(insert_id="made-again", timestamp="2026-09-20T11:10:00Z")
         self._own("in-the-second", timestamp="2026-09-20T11:10:30Z")
-        self.assertIn("4 changes touched only kube-agents' own objects", self._digest())
-        self.assertEqual(set(self._marks().values()), {session_kv_server.DRIFT_BACKLOG_DIGESTED})
+        self.assertIn("4 changes touched only kube-agents' own objects", self._card())
+        self.assertEqual(set(self._marks().values()), {session_kv_server.DRIFT_BACKLOG_HEADLESS})
         time.sleep(0.05)
         self.trigger.assert_not_called()
 
     def test_a_row_inside_two_upgrades_names_the_newer(self):
         """An upgrade with no end seen stays open for its longest time, so a
         second one can start inside it. A row made in both is the second's."""
-        self._chat()
+        self._headless()
         self._upgrade_start(timestamp="2026-09-20T11:00:00Z")
-        self._digest()
+        self._card()
         self._upgrade_start(revision="13", timestamp="2026-09-20T11:10:00Z")
-        self._digest()
+        self._card()
         self._own("in-both", timestamp="2026-09-20T11:11:00Z")
-        message = self._digest()
+        message = self._card()
         self.assertIn(self.UPGRADE_LINE.format(revision="13", started="2026-09-20 11:10:00"), message)
         self.assertNotIn("revision 12", message)
 
     def test_crd_rows_need_no_upgrade_and_keep_the_count_rule(self):
         """The installer applies the CRDs before Helm starts, so no upgrade is
         asked of them; one principal's lone CRD write is still carded."""
-        self._chat()
+        self._headless()
         for i in range(3):
             self._own(f"crd-{i}", kind="crd")
         self._own("ada-crd", principal="ada@example.com", kind="crd")
-        message = self._digest()
+        message = self._card()
         self.assertIn(
-            "3 changes were made to kube-agents' own CRDs, as its installer makes them before an upgrade, so they are",
+            "3 changes were made to kube-agents' own CRDs, as its installer makes them before an upgrade.",
             message,
         )
         self.assertNotIn("Helm upgrade:", message)
         marks = self._marks()
         self.assertEqual(marks.pop("ada-crd"), session_kv_server.DRIFT_BACKLOG_CARDED)
-        self.assertEqual(set(marks.values()), {session_kv_server.DRIFT_BACKLOG_DIGESTED})
+        self.assertEqual(set(marks.values()), {session_kv_server.DRIFT_BACKLOG_HEADLESS})
         self._wait_for_triggers(1)
 
-    def test_a_digest_of_several_causes_says_the_point_first_and_one_cause_a_line(self):
-        """The first line alone says what the message is. Each cause then has
-        its own line, the one a person has to act on first, and each agrees in
-        number with its own count."""
+    def _assert_kept_off_chat(self):
+        """The digest posts nothing, and every claimed row is still marked as digested in the ledger."""
+        self.assertIsNone(self._digest())
+        self.assertEqual(set(self._marks().values()), {session_kv_server.DRIFT_BACKLOG_DIGESTED})
+        time.sleep(0.05)
+        self.trigger.assert_not_called()
+
+    def test_a_digest_of_upgrade_rows_alone_stays_out_of_chat(self):
+        """An upgrade's own writes ask nothing of anyone, so they post no message."""
+        self._chat()
+        self._upgrade_start()
+        for i in range(3):
+            self._own(f"own-{i}")
+        self._assert_kept_off_chat()
+
+    def test_a_crd_burst_before_its_principals_upgrade_stays_out_of_chat(self):
+        """The installer applies the CRDs, then Helm starts: the upgrade explains the CRD rows before it."""
+        self._chat()
+        for i in range(3):
+            self._own(f"crd-{i}", kind="crd", timestamp="2026-09-20T11:20:00Z")
+        self._upgrade_start(timestamp="2026-09-20T11:30:00Z")
+        self._assert_kept_off_chat()
+
+    def _late_crd(self, insert_id, timestamp, principal="installer@example.com"):
+        """A CRD write of kube-agents' own that reached the detector late."""
+        return self._post(insert_id=insert_id, principal=principal, own_release="crd", timestamp=timestamp)
+
+    def test_late_hand_crd_rows_a_day_before_their_principals_upgrade_are_posted_to_chat(self):
+        """An upgrade explains only the CRD writes shortly before it, not a hand edit the day before."""
+        self._chat()
+        for i in range(3):
+            self._late_crd(f"crd-{i}", "2026-09-19T11:00:00Z")
+        self._upgrade_start(timestamp="2026-09-20T11:00:00Z")
+        message = self._digest()
+        self.assertIsNotNone(message)
+        self.assertIn("3 changes were made to kube-agents' own CRDs", message)
+        self.assertIn("By principal: installer@example.com (3)\n", message)
+        self.assertEqual(set(self._marks().values()), {session_kv_server.DRIFT_BACKLOG_DIGESTED})
+
+    def test_late_crd_rows_just_before_their_principals_upgrade_stay_out_of_chat(self):
+        """The detector restarted during the upgrade, so the installer's CRD writes arrived late; the upgrade still explains them."""
+        self._chat()
+        for i in range(3):
+            self._late_crd(f"crd-{i}", "2026-09-20T10:46:00Z")
+        self._upgrade_start(timestamp="2026-09-20T11:00:00Z")
+        self._assert_kept_off_chat()
+
+    def test_a_crd_burst_inside_an_upgrade_seen_earlier_stays_out_of_chat(self):
+        """The upgrade's start was digested before the CRD rows came; it is read from the ledger."""
+        self._chat()
+        self._upgrade_start()
+        self.assertIsNone(self._digest())
+        for i in range(3):
+            self._own(f"crd-{i}", kind="crd")
+        self._assert_kept_off_chat()
+
+    def test_a_hand_crd_burst_with_no_upgrade_seen_is_posted_to_chat(self):
+        """Three CRD writes by a person with no kube-agents upgrade behind them are drift, and post as before."""
+        self._chat()
+        for i in range(3):
+            self._own(f"crd-{i}", principal="ada@example.com", kind="crd")
+        message = self._digest()
+        self.assertIsNotNone(message)
+        self.assertIn(
+            "3 changes were made to kube-agents' own CRDs, as its installer makes them before an upgrade, so they are",
+            message,
+        )
+        self.assertIn("By principal: ada@example.com (3)\n", message)
+        self.assertEqual(set(self._marks().values()), {session_kv_server.DRIFT_BACKLOG_DIGESTED})
+
+    def test_a_crd_burst_beside_another_principals_upgrade_is_posted_to_chat(self):
+        self._chat()
+        self._upgrade_start()
+        for i in range(3):
+            self._own(f"crd-{i}", principal="ada@example.com", kind="crd")
+        message = self._digest()
+        self.assertIn("3 changes were made to kube-agents' own CRDs", message)
+        self.assertIn("By principal: ada@example.com (3)\n", message)
+        self.assertNotIn("installer@example.com", message)
+
+    def test_a_crd_burst_after_its_principals_upgrade_ended_is_posted_to_chat(self):
+        """A CRD written by hand once the upgrade is over is not the upgrade's."""
+        self._chat()
+        self._upgrade_start(timestamp="2026-09-20T11:00:00Z")
+        self._upgrade_end(timestamp="2026-09-20T11:05:00Z")
+        for i in range(3):
+            self._own(f"crd-{i}", kind="crd", timestamp="2026-09-20T11:20:00Z")
+        self.assertIn("3 changes were made to kube-agents' own CRDs", self._digest())
+
+    def test_a_refused_minority_hand_crd_row_is_posted_to_chat(self):
+        """A lone CRD write the drift ceiling will not card falls back to the digest, and the digest names it."""
+        self._chat()
+        self._own("ada-crd", principal="ada@example.com", kind="crd")
+        with patch.object(session_kv_server, "_claim_alert_quota", return_value=(False, 1)):
+            message = self._digest()
+        self.assertIsNotNone(message)
+        self.assertIn("1 change was made to kube-agents' own CRDs", message)
+        self.assertIn("By principal: ada@example.com (1)\n", message)
+        self.assertEqual(self._marks(), {"ada-crd": session_kv_server.DRIFT_BACKLOG_DIGESTED})
+
+    def test_a_digest_of_upgrade_and_crd_rows_stays_out_of_chat(self):
+        """The installer's CRD writes and the Helm upgrade that follows them post no message between them."""
+        self._chat()
+        for i in range(3):
+            self._own(f"crd-{i}", kind="crd")
+        self._upgrade_start()
+        self._own("own-0")
+        self._assert_kept_off_chat()
+
+    def test_a_mixed_digest_posts_only_its_other_rows(self):
+        """Late rows and a row to review are still posted; the upgrade and CRD rows beside them are not."""
         self._chat()
         self._burst()
         self._upgrade_start()
@@ -14298,9 +14518,77 @@ class TestDriftBacklog(unittest.TestCase):
         wait = session_kv_server.DRIFT_BACKLOG_MAX_WAIT_TEXT
         lines = message.split("\n")
         self.assertEqual(
+            lines[:4],
+            [
+                "🗂️ **Drift backlog:** 4 changes: they are listed here instead of triaged one card each; 1 needs review.",
+                "1 touched kube-agents' own objects with no Helm upgrade by the same principal seen under way and "
+                "got no drift alert (today's limit is spent, or the alert could not be recorded).",
+                "Review: ada@example.com changed payments/deployments/ledger on prod-us-east1",
+                f"3 reached drift detection late (they queued before it started pulling, or waited over {wait}).",
+            ],
+        )
+        self.assertNotIn("CRDs", message)
+        self.assertNotIn("Helm upgrade:", message)
+        self.assertIn("By principal: installer@example.com (3), ada@example.com (1)\n", message)
+        # The row to review is named once, on its own line, and not among the rest.
+        [including] = [line for line in lines if line.startswith("Including: ")]
+        self.assertNotIn("payments/deployments/ledger", including)
+        self.assertEqual(set(self._marks().values()), {session_kv_server.DRIFT_BACKLOG_DIGESTED})
+
+    def test_a_digest_with_no_upgrade_or_crd_rows_is_posted_whole(self):
+        self._chat()
+        self._burst()
+        claimed = []
+        real_text = session_kv_server._drift_backlog_digest_text
+        with patch.object(
+            session_kv_server,
+            "_drift_backlog_digest_text",
+            side_effect=lambda rows: claimed.append(list(rows)) or real_text(rows),
+        ):
+            message = self._digest()
+        self.assertEqual(len(claimed[0]), session_kv_server.DRIFT_BACKLOG_CARD_BELOW)
+        self.assertIn("🗂️ **Drift backlog:** 3 changes reached drift detection late", message)
+        self.assertEqual(set(self._marks().values()), {session_kv_server.DRIFT_BACKLOG_DIGESTED})
+
+    def test_a_digest_of_upgrade_and_crd_rows_with_no_chat_route_is_still_one_card(self):
+        """The board card is where an install with chat off reads the digest, so it keeps every row."""
+        self._headless()
+        for i in range(3):
+            self._own(f"crd-{i}", kind="crd")
+        self._upgrade_start()
+        self._own("own-0")
+        with patch.object(session_kv_server.subprocess, "run", return_value=self._card_created()) as run:
+            self.assertTrue(session_kv_server._post_drift_backlog_digest())
+        run.assert_called_once()
+        argv = run.call_args.args[0]
+        body = argv[argv.index("--body") + 1].split("\n")
+        self.assertEqual(body[0], "5 changes:")
+        self.assertEqual(body[1], "3 were made to kube-agents' own CRDs, as its installer makes them before an upgrade.")
+        self.assertEqual(
+            body[2], "2 touched only kube-agents' own objects while a Helm upgrade by the same principal was under way."
+        )
+        self.assertEqual(set(self._marks().values()), {session_kv_server.DRIFT_BACKLOG_HEADLESS})
+
+    def test_a_digest_of_several_causes_says_the_point_first_and_one_cause_a_line(self):
+        """The first line alone says what the message is. Each cause then has
+        its own line, the one a person has to act on first, and each agrees in
+        number with its own count. Read from the board card, which keeps the
+        upgrade and CRD rows a chat digest leaves out."""
+        self._headless()
+        self._burst()
+        self._upgrade_start()
+        self._own("own-0")
+        for i in range(3):
+            self._own(f"crd-{i}", kind="crd")
+        self._own("ada-own", principal="ada@example.com", resource=self.REVIEWED)
+        with patch.object(session_kv_server, "_claim_alert_quota", return_value=(False, 1)):
+            body = self._card()
+        wait = session_kv_server.DRIFT_BACKLOG_MAX_WAIT_TEXT
+        lines = body.split("\n")
+        self.assertEqual(
             lines[:6],
             [
-                "🗂️ **Drift backlog:** 9 changes: they are listed here instead of triaged one card each; 1 needs review.",
+                "9 changes; 1 needs review:",
                 "1 touched kube-agents' own objects with no Helm upgrade by the same principal seen under way and "
                 "got no drift alert (today's limit is spent, or the alert could not be recorded).",
                 "Review: ada@example.com changed payments/deployments/ledger on prod-us-east1",
@@ -14310,9 +14598,6 @@ class TestDriftBacklog(unittest.TestCase):
             ],
         )
         self.assertTrue(lines[6].startswith("Helm upgrade: "))
-        # The row to review is named once, on its own line, and not among the rest.
-        [including] = [line for line in lines if line.startswith("Including: ")]
-        self.assertNotIn("payments/deployments/ledger", including)
         time.sleep(0.05)
         self.trigger.assert_not_called()
 
@@ -14410,7 +14695,7 @@ class TestDriftBacklog(unittest.TestCase):
         self.assertNotIn("Review:", message)
 
     def test_an_oversize_own_release_payload_keeps_its_marks(self):
-        self._chat()
+        self._headless()
         padding = "x" * session_kv_server.DRIFT_BACKLOG_PAYLOAD_MAX_CHARS
         self._upgrade_start(summary=padding)
         self._own("own-0", summary=padding)
@@ -14421,7 +14706,7 @@ class TestDriftBacklog(unittest.TestCase):
                 '{"own_release": "release", "timestamp": "2026-09-20T11:04:07Z"}',
             ],
         )
-        message = self._digest()
+        message = self._card()
         self.assertIn("2 changes touched only kube-agents' own objects while a Helm upgrade", message)
         self.assertIn(self.UPGRADE_LINE.format(revision="12", started="2026-09-20 11:04:07"), message)
 
@@ -15601,8 +15886,9 @@ class TestIncidentTriagePullRequestLimit(unittest.TestCase):
 
     With the opt-in on and a limit set, a triage whose pull request would pass
     the limit gets the default query and a note in its thread. A branch counts
-    while its pull request is open on the forge, and from the routing on while
-    it is reserved, so a burst counts itself before any pull request exists.
+    while its pull request is open in the broker's shared listing, and from the
+    routing on while it is reserved, so a burst counts itself before any pull
+    request exists.
     """
 
     OPEN = "INCIDENT_TRIAGE_OPEN_PULL_REQUEST"
@@ -15619,32 +15905,40 @@ class TestIncidentTriagePullRequestLimit(unittest.TestCase):
         env = patch.dict(os.environ, {self.OPEN: "true", self.LIMIT: "2"}, clear=False)
         env.start()
         self.addCleanup(env.stop)
-        # The forge's open list: one page per entry of self.pages, or an exception.
+        # The shared listing's rows for acme/gitops (self.pages, flattened), or
+        # an exception; self.repositories, when set, is the whole answer's list.
         self.pages = [[]]
+        self.repositories = None
+        self.read_at = None
         self.forge_calls = []
 
-        def call(verb, payload, repo, retry_transient=False):
-            self.forge_calls.append((verb, payload, repo))
+        def call_install(verb, payload, timeout_s=None):
+            self.forge_calls.append((verb, payload, timeout_s))
             if isinstance(self.pages, Exception):
                 raise self.pages
-            page = payload["page"]
-            return {
-                "proposals": [p if isinstance(p, dict) else {"source": p} for p in self.pages[page - 1]],
-                "truncated": page < len(self.pages),
-            }
+            if self.repositories is not None:
+                return {"interval": 600.0, "repositories": [self.own_rows(entry) for entry in self.repositories]}
+            rows = [p if isinstance(p, dict) else {"source": p} for page in self.pages for p in page]
+            entry = self.own_rows(self.listed("github:github.com/acme/gitops", rows))
+            # As the broker does: a listing read longer ago than the caller
+            # accepts is answered unknown, with no rows.
+            max_age = payload.get("maxAge")
+            if self.read_at is not None and max_age is not None and time.time() - self.read_at > max_age:
+                entry = {
+                    "repository": entry["repository"], "state": "unknown", "reason": "too_old",
+                    "readAt": entry["readAt"], "age": int(time.time() - self.read_at),
+                }
+            return {"interval": 600.0, "repositories": [entry]}
+
+        def call(*_args, **_kwargs):
+            raise AssertionError("the count makes no forge call of its own")
 
         forge = types.ModuleType("forge")
+        forge.call_install = call_install
         forge.call = call
         modules = patch.dict(sys.modules, {"forge": forge})
         modules.start()
         self.addCleanup(modules.stop)
-        repos = patch.object(session_kv_server.gitops_workspace, "get_managed_repos", return_value=["acme/gitops"])
-        repos.start()
-        self.addCleanup(repos.stop)
-        # A count an earlier test abandoned may still be running; each test starts with none.
-        count_thread = patch.object(session_kv_server, "_TRIAGE_PR_COUNT_THREAD", None)
-        count_thread.start()
-        self.addCleanup(count_thread.stop)
         self.board = os.path.join(tempfile.mkdtemp(), "kanban.db")
         with sqlite3.connect(self.board) as conn:
             conn.execute("CREATE TABLE tasks (id TEXT, session_id TEXT, assignee TEXT, title TEXT, status TEXT)")
@@ -15652,6 +15946,29 @@ class TestIncidentTriagePullRequestLimit(unittest.TestCase):
         board = patch.object(session_kv_server, "KANBAN_DB_PATH", self.board)
         board.start()
         self.addCleanup(board.stop)
+
+    def listed(self, repository, rows=(), read_at=None):
+        """One listed repository of the shared listing's answer, read at ``read_at`` (now by default)."""
+        read_at = time.time() if read_at is None else read_at
+        if self.read_at is not None:
+            read_at = self.read_at
+        return {
+            "repository": repository, "state": "listed", "age": 0, "login": "the-install[bot]",
+            "readAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(read_at)), "proposals": list(rows),
+        }
+
+    @staticmethod
+    def own_rows(entry):
+        """``entry`` as the broker answers it: with the repository's ``path`` (what follows the host of
+        its key, unless the entry names one), and each row that names no ``sourceRepo`` given that path."""
+        if not isinstance(entry, dict) or not isinstance(entry.get("proposals"), list):
+            return entry
+        here = entry.get("path", str(entry.get("repository")).partition(":")[2].partition("/")[2])
+        rows = [
+            {"sourceRepo": here, **row} if isinstance(row, dict) and "sourceRepo" not in row else row
+            for row in entry["proposals"]
+        ]
+        return {"path": here, **entry, "proposals": rows}
 
     def payload(self, name, **extra):
         return {
@@ -15674,6 +15991,53 @@ class TestIncidentTriagePullRequestLimit(unittest.TestCase):
 
         with sqlite3.connect(temp_db_path) as conn:
             return set(conn.execute("SELECT branch, session_id FROM triage_pr_reservations").fetchall())
+
+    def test_a_claim_does_not_act_on_a_listing_older_than_one_another_claim_acted_on(self):
+        # w1 holds the one reservation and its pull request is not open yet.
+        # Claim B reads the listing; its answer is slow to come back. w1's
+        # pull request opens, and claim A starts. Were A to act first on its
+        # newer answer it would release w1's reservation, and B, with the
+        # older answer, would then see neither the reservation nor the branch
+        # and reserve past the limit.
+        import threading
+
+        limit = 1
+        w1 = self.branch("k8s-evt-w1", "api-1")
+        self.assertIsNone(session_kv_server._claim_triage_pull_request("k8s-evt-w1", self.payload("api-1"), limit))
+        forge = sys.modules["forge"]
+        answer, who = forge.call_install, threading.local()
+        b_read, b_back = threading.Event(), threading.Event()
+
+        def call_install(verb, payload, timeout_s=None):
+            listing = answer(verb, payload, timeout_s=timeout_s)
+            if getattr(who, "name", None) == "B":
+                b_read.set()
+                b_back.wait(10)
+            return listing
+
+        notes, done = {}, {"A": threading.Event(), "B": threading.Event()}
+
+        def claim(name, session_id, pod):
+            who.name = name
+            notes[name] = session_kv_server._claim_triage_pull_request(session_id, self.payload(pod), limit)
+            done[name].set()
+
+        with patch.object(forge, "call_install", call_install):
+            b = threading.Thread(target=claim, args=("B", "k8s-evt-wb", "api-b"))
+            b.start()
+            self.assertTrue(b_read.wait(10))
+            self.pages = [[w1]]
+            a = threading.Thread(target=claim, args=("A", "k8s-evt-wa", "api-a"))
+            a.start()
+            # A waits for B's claim to end; give an A that does not wait time to act first.
+            done["A"].wait(0.5)
+            b_back.set()
+            a.join(10)
+            b.join(10)
+        self.assertFalse(a.is_alive() or b.is_alive())
+        self.assertIsNotNone(notes["A"])
+        self.assertIsNotNone(notes["B"])
+        self.assertLessEqual({branch for branch, _session in self.reservations()}, {w1})
 
     def test_no_limit_unset_zero_negative_or_garbage_changes_nothing(self):
         for value in (None, "0", "-3", "many"):
@@ -15698,8 +16062,15 @@ class TestIncidentTriagePullRequestLimit(unittest.TestCase):
         self.pages = [[self.PREFIX + "other-0123abcd", "feature/unrelated"]]
         self.assertEqual(self.decide("k8s-evt-1", "api-0"), (True, None))
         self.assertEqual(self.reservations(), {(self.branch("k8s-evt-1", "api-0"), "k8s-evt-1")})
-        verb, payload, repo = self.forge_calls[0]
-        self.assertEqual((verb, payload["state"], repo), ("proposal-list", "open", "acme/gitops"))
+        # One read of the listing for the whole install, within the count's time.
+        self.assertEqual(
+            self.forge_calls,
+            [(
+                "proposal-listing",
+                {"maxAge": session_kv_server.TRIAGE_PR_LISTING_MAX_AGE_S},
+                session_kv_server.TRIAGE_PR_COUNT_TIMEOUT_S,
+            )],
+        )
 
     def test_a_forks_branch_with_the_prefix_is_not_counted(self):
         """Only a branch on the managed repository is the install's; a fork's
@@ -15774,7 +16145,7 @@ class TestIncidentTriagePullRequestLimit(unittest.TestCase):
                 "INSERT INTO task_events VALUES (?, 'pr_opened', '{}', ?)", (f"t-{session_id}", opened_at)
             )
 
-    def test_a_card_that_opened_its_pull_request_after_the_forge_read_keeps_its_reservation(self):
+    def test_a_card_that_opened_its_pull_request_after_the_listing_was_read_keeps_its_reservation(self):
         """The read did not see that pull request, so only the reservation counts it."""
         self.decide("k8s-evt-1", "api-0")
         real = session_kv_server._open_triage_pull_request_branches
@@ -15789,13 +16160,61 @@ class TestIncidentTriagePullRequestLimit(unittest.TestCase):
             self.assertIs(self.decide("k8s-evt-2", "web-2")[0], True)
             self.assertIs(self.decide("k8s-evt-3", "web-3")[0], False)
 
-    def test_a_card_whose_pull_request_opened_before_the_forge_read_is_released(self):
+    def test_a_card_whose_pull_request_opened_before_the_listing_was_read_is_released(self):
         """The read saw it: open, it counts there; merged or closed, nothing counts it."""
         self.decide("k8s-evt-1", "api-0")
         self.decide("k8s-evt-2", "web-2")
         self._settle_with_pull_request("k8s-evt-1", time.time() - 60)
         self.assertEqual(self.decide("k8s-evt-3", "web-3"), (True, None))
         self.assertNotIn("k8s-evt-1", {session for _, session in self.reservations()})
+
+    def test_a_listing_kept_through_failed_refreshes_does_not_hold_a_settled_card_s_reservation(self):
+        """Its age is its own: the broker adds what it opens there to the kept rows."""
+        hour_ago = time.time() - 3600
+        self.repositories = [
+            self.listed("github:github.com/acme/gitops"),
+            {**self.listed("github:github.com/acme/other", read_at=hour_ago), "failures": 6},
+        ]
+        self.assertGreater(session_kv_server._open_triage_pull_request_branches(1.0).oldest_read_at, hour_ago + 3000)
+        self.decide("k8s-evt-1", "api-0")
+        self.decide("k8s-evt-2", "web-2")
+        self._settle_with_pull_request("k8s-evt-1", time.time() - 60)
+        self.assertEqual(self.decide("k8s-evt-3", "web-3"), (True, None))
+        self.assertNotIn("k8s-evt-1", {session for _, session in self.reservations()})
+
+    def test_a_failures_field_that_is_no_count_leaves_a_listing_s_read_time_in(self):
+        """And the settled card's reservation with it."""
+        hour_ago = time.time() - 3600
+        for failures in (None, 0, True, "6", 2.5, -1):
+            with self.subTest(failures=failures):
+                old = self.listed("github:github.com/acme/other", read_at=hour_ago)
+                if failures is not None:
+                    old["failures"] = failures
+                self.repositories = [self.listed("github:github.com/acme/gitops"), old]
+                self.assertLess(session_kv_server._open_triage_pull_request_branches(1.0).oldest_read_at, hour_ago + 2)
+
+    def test_a_listing_kept_for_a_repository_with_too_many_open_does_not_hold_a_settled_card_s_reservation(self):
+        """No refresh replaces its rows, and the broker adds what it opens there to them."""
+        hour_ago = time.time() - 3600
+        self.repositories = [
+            self.listed("github:github.com/acme/gitops"),
+            {**self.listed("github:github.com/acme/other", read_at=hour_ago), "reason": "too_many_open", "limit": 1000},
+        ]
+        self.assertGreater(session_kv_server._open_triage_pull_request_branches(1.0).oldest_read_at, hour_ago + 3000)
+        self.decide("k8s-evt-1", "api-0")
+        self.decide("k8s-evt-2", "web-2")
+        self._settle_with_pull_request("k8s-evt-1", time.time() - 60)
+        self.assertEqual(self.decide("k8s-evt-3", "web-3"), (True, None))
+        self.assertNotIn("k8s-evt-1", {session for _, session in self.reservations()})
+
+    def test_only_the_too_many_open_reason_takes_a_listing_s_read_time_out(self):
+        """Any other reason leaves the old read time in, and the settled card's reservation with it."""
+        hour_ago = time.time() - 3600
+        for reason in ("", "too_old", "TOO_MANY_OPEN", True, 1, ["too_many_open"]):
+            with self.subTest(reason=reason):
+                old = {**self.listed("github:github.com/acme/other", read_at=hour_ago), "reason": reason}
+                self.repositories = [self.listed("github:github.com/acme/gitops"), old]
+                self.assertLess(session_kv_server._open_triage_pull_request_branches(1.0).oldest_read_at, hour_ago + 2)
 
     def test_a_restart_releases_the_reservations_whose_triage_never_started(self):
         """A process that died between the claim and the start leaves a row
@@ -15824,51 +16243,335 @@ class TestIncidentTriagePullRequestLimit(unittest.TestCase):
             )
         self.assertEqual(self.decide("k8s-evt-3", "web-3"), (True, None))
 
-    def test_an_uncounted_forge_reads_as_at_the_limit(self):
-        for pages in (RuntimeError("forge down"), [[]] * (session_kv_server.TRIAGE_PR_LIST_MAX_PAGES + 1)):
-            with self.subTest(pages=type(pages).__name__):
-                self.pages = pages
+    def test_a_card_whose_pull_request_opened_after_an_old_listing_keeps_its_reservation(self):
+        """The listing is as old as its last refresh: a pull request opened
+        since then is in no listing yet, so the reservation still counts it."""
+        self.decide("k8s-evt-1", "api-0")
+        self.decide("k8s-evt-2", "web-2")
+        self._settle_with_pull_request("k8s-evt-1", time.time() - 60)
+        self.read_at = time.time() - 300
+        self.assertIs(self.decide("k8s-evt-3", "web-3")[0], False)
+        self.assertIn("k8s-evt-1", {session for _, session in self.reservations()})
+
+    def test_a_reservation_past_the_backstop_is_held_until_every_listing_is_newer(self):
+        """A pull request it opened may be in a listing not yet read: the
+        time limit waits for the oldest listing to be newer than the reservation."""
+        import sqlite3
+
+        self.decide("k8s-evt-1", "api-0")
+        self.decide("k8s-evt-2", "web-2")
+        reserved_at = time.time() - session_kv_server.TRIAGE_PR_RESERVATION_MAX_S - 100
+        with sqlite3.connect(temp_db_path) as conn:
+            conn.execute(
+                "UPDATE triage_pr_reservations SET reserved_at = ? WHERE session_id = 'k8s-evt-1'", (reserved_at,)
+            )
+        self.repositories = [
+            self.listed("github:github.com/acme/gitops"),
+            self.listed("github:github.com/acme/apps", read_at=reserved_at - 50),
+        ]
+        self.assertIs(self.decide("k8s-evt-3", "web-3")[0], False)
+        self.repositories[1] = self.listed("github:github.com/acme/apps", read_at=reserved_at + 50)
+        self.assertEqual(self.decide("k8s-evt-3", "web-3"), (True, None))
+
+    def test_the_count_accepts_no_listing_older_than_the_reservation_limit(self):
+        self.assertEqual(session_kv_server.TRIAGE_PR_LISTING_MAX_AGE_S, session_kv_server.TRIAGE_PR_RESERVATION_MAX_S)
+        self.assertEqual(session_kv_server.TRIAGE_PR_LISTING_MAX_AGE_S, 86400)
+
+    def _age_reservation(self, session_id, reserved_at):
+        import sqlite3
+
+        with sqlite3.connect(temp_db_path) as conn:
+            conn.execute(
+                "UPDATE triage_pr_reservations SET reserved_at = ? WHERE session_id = ?", (reserved_at, session_id)
+            )
+
+    def test_a_listing_that_stopped_refreshing_leaves_the_count_unknown_and_releases_nothing_by_age(self):
+        """Its read time never moves, so no reservation would ever be older
+        than it: past a day the count is unknown, and the first refresh
+        releases the reservation that reached the time limit."""
+        self.decide("k8s-evt-1", "api-0")
+        self.decide("k8s-evt-2", "web-2")
+        day = session_kv_server.TRIAGE_PR_RESERVATION_MAX_S
+        self._age_reservation("k8s-evt-1", time.time() - day - 100)
+        # Read before the reservation and not since, more than a day ago.
+        self.read_at = time.time() - day - 300
+        open_pull_request, note = self.decide("k8s-evt-3", "web-3")
+        self.assertIs(open_pull_request, False)
+        self.assertEqual(note, session_kv_server.TRIAGE_PR_UNCOUNTED_NOTE.format(limit=2))
+        self.assertEqual({session for _, session in self.reservations()}, {"k8s-evt-1", "k8s-evt-2"})
+        # Refreshed: the reservation past the limit goes.
+        self.read_at = None
+        self.assertEqual(self.decide("k8s-evt-3", "web-3"), (True, None))
+        self.assertEqual({session for _, session in self.reservations()}, {"k8s-evt-2", "k8s-evt-3"})
+
+    def test_a_listing_that_stopped_refreshing_releases_no_settled_card(self):
+        """A card that settled after the last read keeps its reservation: once
+        that read is a day old the count is unknown, and a refresh that read
+        the card's pull request releases it."""
+        self.decide("k8s-evt-1", "api-0")
+        self.decide("k8s-evt-2", "web-2")
+        day = session_kv_server.TRIAGE_PR_RESERVATION_MAX_S
+        self._settle_with_pull_request("k8s-evt-1", time.time() - 60)
+        self.read_at = time.time() - day - 300
+        open_pull_request, note = self.decide("k8s-evt-3", "web-3")
+        self.assertIs(open_pull_request, False)
+        self.assertEqual(note, session_kv_server.TRIAGE_PR_UNCOUNTED_NOTE.format(limit=2))
+        self.assertIn("k8s-evt-1", {session for _, session in self.reservations()})
+        # A refresh after the card settled read its pull request: released.
+        self.read_at = None
+        self.assertEqual(self.decide("k8s-evt-3", "web-3"), (True, None))
+        self.assertNotIn("k8s-evt-1", {session for _, session in self.reservations()})
+
+    def test_every_listed_repository_is_counted(self):
+        """Each repository's own rows count. A fork's row does not: GitLab
+        names no repository for one (``""``), and a path that only ends as the
+        repository's does is another repository."""
+        self.repositories = [
+            self.listed("github:github.com/acme/gitops", [
+                {"source": self.PREFIX + "a-1111aaaa", "sourceRepo": "acme/gitops"},
+            ]),
+            self.listed("gitlab:gitlab.example/group/sub/apps", [
+                {"source": self.PREFIX + "b-2222bbbb", "sourceRepo": "group/sub/apps"},
+                {"source": self.PREFIX + "c-3333cccc", "sourceRepo": ""},
+                {"source": self.PREFIX + "d-4444dddd", "sourceRepo": "stranger/sub/apps"},
+            ]),
+        ]
+        open_pull_request, note = self.decide("k8s-evt-1", "api-0")
+        self.assertIs(open_pull_request, False)
+        self.assertEqual(note, session_kv_server.TRIAGE_PR_CAP_NOTE.format(count=2, limit=2))
+
+    def test_a_bitbucket_data_center_key_counts_its_own_rows_whichever_url_registered_it(self):
+        """A key made from a clone URL or from the page's URL is longer than
+        the ``KEY/slug`` its own rows carry: the broker names that path beside
+        the key. A fork names another project."""
+        for key in ("bb.example/scm/plat/apps", "bb.example/projects/plat/repos/apps", "bb.example/plat/apps"):
+            with self.subTest(key=key):
+                with sqlite3.connect(temp_db_path) as conn:
+                    conn.execute("DELETE FROM triage_pr_reservations")
+                self.repositories = [
+                    {**self.listed("bitbucket-datacenter:" + key, [
+                        {"source": self.PREFIX + "a-1111aaaa", "sourceRepo": "plat/apps"},
+                        {"source": self.PREFIX + "b-2222bbbb", "sourceRepo": "PLAT/apps"},
+                        {"source": self.PREFIX + "c-3333cccc", "sourceRepo": "other/apps"},
+                    ]), "path": "plat/apps"},
+                ]
+                open_pull_request, note = self.decide("k8s-evt-1", "api-0")
+                self.assertIs(open_pull_request, False)
+                self.assertEqual(note, session_kv_server.TRIAGE_PR_CAP_NOTE.format(count=2, limit=2))
+
+    def branches(self):
+        return session_kv_server._open_triage_pull_request_branches(1.0).branches
+
+    def test_a_row_is_the_install_s_own_when_its_source_repository_is_the_path_the_broker_names(self):
+        """The whole path, whatever its case, on every forge; never a part of
+        it, never the key's own spelling, and never a row that names none."""
+        own, fork, tail, nameless = (self.PREFIX + name for name in ("own-1111aaaa", "fork-2222bbbb", "tail-3333cccc", "none-4444dddd"))
+        for key, path, mine, other, part in (
+            ("github:github.com/acme/gitops", "acme/gitops", "ACME/GitOps", "stranger/gitops", "gitops"),
+            ("github:ghe.corp.example/acme/gitops", "acme/gitops", "acme/gitops", "acme/gitops-fork", "cme/gitops"),
+            ("gitlab:gitlab.example/group/sub/apps", "group/sub/apps", "Group/Sub/Apps", "stranger/sub/apps", "sub/apps"),
+            ("gitea:gitea/acme/apps", "acme/apps", "acme/apps", "gitea/acme/apps", "apps"),
+            ("bitbucket-datacenter:bb.example/projects/plat/repos/apps", "plat/apps", "PLAT/apps", "projects/plat/repos/apps", "repos/apps"),
+            ("bitbucket-datacenter:bb.example/scm/plat/apps", "plat/apps", "PLAT/apps", "scm/plat/apps", "/plat/apps"),
+        ):
+            with self.subTest(key=key):
+                self.repositories = [
+                    {**self.listed(key, [
+                        {"source": own, "sourceRepo": mine},
+                        {"source": fork, "sourceRepo": other},
+                        {"source": tail, "sourceRepo": part},
+                        {"source": nameless, "sourceRepo": ""},
+                    ]), "path": path},
+                ]
+                self.assertEqual(self.branches(), {own})
+
+    def test_a_repository_whose_path_the_broker_does_not_name_leaves_the_count_unknown(self):
+        """A broker that names no path cannot say whose a row is: an incident
+        branch there is not passed over as a fork's. Rows that are no incident
+        branch's, or that name no source repository, need no path."""
+        incident = {"source": self.PREFIX + "a-1111aaaa", "sourceRepo": "acme/gitops"}
+        for path in (None, "", 7, ["acme/gitops"]):
+            with self.subTest(path=path):
+                self.repositories = [{**self.listed("github:github.com/acme/gitops", [incident]), "path": path}]
+                self.assertIsNone(session_kv_server._open_triage_pull_request_branches(1.0))
+                self.repositories = [
+                    {"repository": "github:github.com/acme/gone", "state": "none", "reason": "not_found",
+                     "since": "2026-01-01T00:00:00Z", "proposals": [incident], "path": path},
+                ]
+                self.assertIsNone(session_kv_server._open_triage_pull_request_branches(1.0))
+                self.repositories = [
+                    {**self.listed("github:github.com/acme/gitops", [
+                        {"source": "feature/unrelated", "sourceRepo": "acme/gitops"},
+                        {"source": self.PREFIX + "b-2222bbbb", "sourceRepo": ""},
+                        {"source": None, "sourceRepo": "acme/gitops"},
+                    ]), "path": path},
+                ]
+                self.assertEqual(self.branches(), set())
+
+    def test_a_proposal_the_forge_named_no_branch_for_is_passed_over(self):
+        self.repositories = [
+            self.listed("github:github.com/acme/gitops", [{"source": None}, {"source": self.PREFIX + "a-1111aaaa"}]),
+        ]
+        self.assertEqual(self.decide("k8s-evt-1", "api-0"), (True, None))
+        self.assertIs(self.decide("k8s-evt-2", "web-2")[0], False)
+
+    def test_rows_kept_for_a_repository_with_too_many_open_are_counted(self):
+        """The broker keeps the last rows it read and answers `listed` with
+        the reason; the count reads those rows, at the age they have."""
+        kept = self.listed("github:github.com/acme/gitops", [
+            {"source": self.PREFIX + "a-1111aaaa"}, {"source": self.PREFIX + "b-2222bbbb"},
+        ])
+        self.repositories = [{**kept, "reason": "too_many_open", "limit": 1000}]
+        open_pull_request, note = self.decide("k8s-evt-1", "api-0")
+        self.assertIs(open_pull_request, False)
+        self.assertEqual(note, session_kv_server.TRIAGE_PR_CAP_NOTE.format(count=2, limit=2))
+
+    def test_a_repository_the_broker_cannot_list_counts_at_its_last_known_rows(self):
+        """The broker answers `none` for a repository the forge refuses, or one
+        whose refreshes keep failing, up to its bound, with the rows it last
+        knew there: they count as a listed repository's do, and a repository
+        with none of them adds nothing."""
+        self.repositories = [
+            self.listed("github:github.com/acme/gitops", []),
+            {"repository": "github:github.com/acme/gone", "state": "none", "reason": "not_found",
+             "since": "2026-01-01T00:00:00Z", "proposals": [{"source": self.PREFIX + "a-1111aaaa"}]},
+            {"repository": "github:github.com/acme/flaky", "state": "none", "reason": "failed_refreshes",
+             "since": "2026-01-01T00:00:00Z", "proposals": []},
+        ]
+        self.assertEqual(self.decide("k8s-evt-1", "api-0"), (True, None))
+        open_pull_request, note = self.decide("k8s-evt-2", "web-2")
+        self.assertIs(open_pull_request, False)
+        self.assertEqual(note, session_kv_server.TRIAGE_PR_CAP_NOTE.format(count=2, limit=2))
+
+    def test_pull_requests_listed_in_a_repository_still_count_once_the_broker_cannot_list_it(self):
+        """Two listed triage pull requests fill a limit of 2. The forge then
+        refuses the repository: the broker answers `none` with those two rows,
+        and the next incidents are still held."""
+        repo = "github:github.com/acme/a"
+        rows = [{"source": self.PREFIX + "a-1111aaaa"}, {"source": self.PREFIX + "b-2222bbbb"}]
+        self.repositories = [self.listed(repo, rows), self.listed("github:github.com/acme/b", [])]
+        self.assertIs(self.decide("k8s-evt-1", "api-0")[0], False)
+        self.repositories = [
+            {"repository": repo, "state": "none", "reason": "not_found", "since": "2026-12-01T00:00:00Z",
+             "proposals": rows},
+            self.listed("github:github.com/acme/b", []),
+        ]
+        for number in (2, 3):
+            open_pull_request, note = self.decide(f"k8s-evt-{number}", f"api-{number}")
+            self.assertIs(open_pull_request, False)
+            self.assertEqual(note, session_kv_server.TRIAGE_PR_CAP_NOTE.format(count=2, limit=2))
+        self.assertEqual(self.reservations(), set())
+
+    def test_a_repository_the_broker_cannot_list_that_names_no_rows_adds_nothing(self):
+        """An answer with no `proposals` beside `none` holds none."""
+        self.repositories = [
+            self.listed("github:github.com/acme/gitops", [{"source": self.PREFIX + "a-1111aaaa"}]),
+            {"repository": "github:github.com/acme/gone", "state": "none", "reason": "not_found"},
+        ]
+        self.assertEqual(self.decide("k8s-evt-1", "api-0"), (True, None))
+        self.assertIs(self.decide("k8s-evt-2", "web-2")[0], False)
+
+    def test_with_every_repository_answered_none_the_reservations_count(self):
+        self.repositories = [{"repository": "github:github.com/acme/gone", "state": "none", "reason": "not_found"}]
+        decisions = [self.decide(f"k8s-evt-{i}", f"web-{i}")[0] for i in range(3)]
+        self.assertEqual(decisions, [True, True, False])
+
+    def test_a_pull_request_opened_in_a_repository_the_broker_cannot_list_still_counts_once_its_card_settles(self):
+        """The broker keeps the row of a pull request it opens in a repository
+        it cannot list, and answers it beside `none`. So when the cards that
+        opened two such pull requests settle, the two still count: from the
+        broker's rows, in place of the reservations."""
+        listed, flaky = "github:github.com/acme/a", "github:github.com/acme/b"
+        none = {"repository": flaky, "state": "none", "reason": "failed_refreshes", "since": "2026-12-01T00:00:00Z"}
+        self.repositories = [self.listed(listed, [], read_at=time.time() - 5), {**none, "proposals": []}]
+        self.assertEqual(self.decide("k8s-evt-1", "api-0"), (True, None))
+        self.assertEqual(self.decide("k8s-evt-2", "api-1"), (True, None))
+        self.assertIs(self.decide("k8s-evt-3", "api-2")[0], False)
+        # Both cards open their pull request in the unlisted repository and finish.
+        opened = time.time()
+        for session_id in ("k8s-evt-1", "k8s-evt-2"):
+            self._settle_with_pull_request(session_id, opened)
+        both = [{"source": self.branch("k8s-evt-1", "api-0")}, {"source": self.branch("k8s-evt-2", "api-1")}]
+        # The listed repository is read again after that; the other is still not listed.
+        self.repositories = [self.listed(listed, [], read_at=opened + 2), {**none, "proposals": both}]
+        with patch.object(session_kv_server.time, "time", return_value=opened + 5):
+            for number in (3, 4):
+                open_pull_request, note = self.decide(f"k8s-evt-{number}", f"api-{number}")
+                self.assertIs(open_pull_request, False)
+                self.assertEqual(note, session_kv_server.TRIAGE_PR_CAP_NOTE.format(count=2, limit=2))
+        self.assertEqual(self.reservations(), set())
+        # Long past a reservation's time limit they still count.
+        late = opened + 3 * session_kv_server.TRIAGE_PR_RESERVATION_MAX_S
+        self.repositories = [self.listed(listed, [], read_at=late - 5), {**none, "proposals": both}]
+        with patch.object(session_kv_server.time, "time", return_value=late):
+            self.assertIs(self.decide("k8s-evt-5", "api-5")[0], False)
+
+    def test_a_settled_card_that_opened_no_pull_request_stops_counting_while_a_repository_is_not_listed(self):
+        """A repository the broker cannot list does not keep the reservations
+        of the install's other cards: one that settled with no pull request
+        frees its place."""
+        listed, flaky = "github:github.com/acme/a", "github:github.com/acme/b"
+        none = {"repository": flaky, "state": "none", "reason": "failed_refreshes", "since": "2026-12-01T00:00:00Z",
+                "proposals": []}
+        self.repositories = [self.listed(listed, [], read_at=time.time() - 5), none]
+        self.assertEqual(self.decide("k8s-evt-1", "api-0"), (True, None))
+        self.assertEqual(self.decide("k8s-evt-2", "api-1"), (True, None))
+        import sqlite3
+
+        with sqlite3.connect(self.board) as conn:
+            for number, session_id in enumerate(("k8s-evt-1", "k8s-evt-2")):
+                conn.execute(
+                    "INSERT INTO tasks VALUES (?,?,?,?,?)",
+                    (f"t{number}", session_id, session_kv_server.INCIDENT_PR_ASSIGNEE,
+                     session_kv_server.TRIAGE_PR_CARD_TITLE_PREFIX + "x", "done"),
+                )
+        self.assertEqual(self.decide("k8s-evt-3", "api-2"), (True, None))
+
+    def test_an_uncounted_listing_reads_as_at_the_limit(self):
+        unknown = {"repository": "github:github.com/acme/apps", "state": "unknown"}
+        listed = self.listed("github:github.com/acme/apps")
+        answers = {
+            "the broker refuses": RuntimeError("PROPOSAL_LISTING_UNAVAILABLE: the listing is off"),
+            "never listed": [self.listed("github:github.com/acme/gitops"), {**unknown, "reason": "never_listed"}],
+            "read failed": [{**unknown, "reason": "read_failed", "failures": 1}],
+            "past the none bound": [{**unknown, "reason": "not_found"}],
+            "too many open": [{**unknown, "reason": "too_many_open", "limit": 1000}],
+            "listed too long ago": [{**unknown, "reason": "too_old", "readAt": "2026-01-01T00:00:00Z", "age": 90000}],
+            "a state this reader does not know": [{"repository": "github:github.com/acme/apps", "state": "later"}],
+            "no read time": [{"repository": "github:github.com/acme/apps", "state": "listed", "proposals": []}],
+            "not an object": ["github:github.com/acme/apps"],
+            "listed with no proposals field": [{k: v for k, v in listed.items() if k != "proposals"}],
+            "listed with proposals that are text": [{**listed, "proposals": "none"}],
+            "listed with proposals that are an object": [{**listed, "proposals": {}}],
+            "listed with a row that is not an object": [{**listed, "proposals": ["incident/a"]}],
+            "listed with a source that is not text": [{**listed, "proposals": [{"source": 7}]}],
+            "not listed, with last known rows that are text": [
+                {"repository": "github:github.com/acme/apps", "state": "none", "reason": "not_found", "proposals": "x"}
+            ],
+            "not listed, with a last known row whose source is not text": [
+                {"repository": "github:github.com/acme/apps", "state": "none", "reason": "not_found",
+                 "proposals": [{"source": 7}]}
+            ],
+            "no repositories": "none",
+        }
+        for name, answer in answers.items():
+            with self.subTest(answer=name):
+                self.pages, self.repositories = (answer, None) if isinstance(answer, Exception) else ([[]], answer)
                 open_pull_request, note = self.decide("k8s-evt-1", "api-0")
                 self.assertIs(open_pull_request, False)
                 self.assertEqual(note, session_kv_server.TRIAGE_PR_UNCOUNTED_NOTE.format(limit=2))
         self.assertEqual(self.reservations(), set())
 
-    def test_with_the_uncounted_switch_off_an_uncounted_forge_counts_reservations_only(self):
-        self.pages = RuntimeError("forge down")
+    def test_an_install_with_no_managed_repository_counts_its_reservations(self):
+        self.repositories = []
+        decisions = [self.decide(f"k8s-evt-{i}", f"web-{i}")[0] for i in range(3)]
+        self.assertEqual(decisions, [True, True, False])
+
+    def test_with_the_uncounted_switch_off_an_uncounted_listing_counts_reservations_only(self):
+        self.pages = RuntimeError("broker down")
         with patch.object(session_kv_server, "TRIAGE_PR_UNCOUNTED_AT_LIMIT", False):
             decisions = [self.decide(f"k8s-evt-{i}", f"web-{i}")[0] for i in range(3)]
         self.assertEqual(decisions, [True, True, False])
-
-    def test_a_slow_forge_is_abandoned_at_the_timeout(self):
-        release = threading.Event()
-        self.addCleanup(release.set)
-
-        def slow(*_args, **_kwargs):
-            release.wait(5)
-            return {"proposals": [], "truncated": False}
-
-        sys.modules["forge"].call = slow
-        with patch.object(session_kv_server, "TRIAGE_PR_COUNT_TIMEOUT_S", 0.05):
-            self.assertEqual(self.decide("k8s-evt-1", "api-0")[0], False)
-
-    def test_a_count_still_waiting_on_the_forge_holds_the_next_one_uncounted(self):
-        """One count thread at a time: the next claim does not start a second."""
-        release = threading.Event()
-        self.addCleanup(release.set)
-        calls = []
-
-        def slow(*_args, **_kwargs):
-            calls.append(1)
-            release.wait(5)
-            return {"proposals": [], "truncated": False}
-
-        sys.modules["forge"].call = slow
-        with patch.object(session_kv_server, "TRIAGE_PR_COUNT_TIMEOUT_S", 0.05):
-            first = self.decide("k8s-evt-1", "api-0")
-            second = self.decide("k8s-evt-2", "web-2")
-        self.assertEqual(first, (False, session_kv_server.TRIAGE_PR_UNCOUNTED_NOTE.format(limit=2)))
-        self.assertEqual(second, (False, session_kv_server.TRIAGE_PR_UNCOUNTED_NOTE.format(limit=2)))
-        self.assertEqual(len(calls), 1)
 
     def test_the_query_follows_the_decision(self):
         payload = self.payload("api-0")
@@ -16618,6 +17321,138 @@ class TestCleanMergesRoute(unittest.TestCase):
         resp = self.client.get("/v1/post-merge/clean-merges")
         self.assertEqual(resp.status_code, 503, resp.text)
         self.assertIn("human_edited", resp.json()["detail"])
+
+
+class TestUnfiledTriageAutoRetry(unittest.TestCase):
+    def _start(self, session_id="k8s-evt-deadbeef", notice=None, attempt=0):
+        return session_kv_server._TriageStart(
+            session_id,
+            {"kind": "k8s-event", "cluster": "demo", "namespace": "default", "name": "api-0", "reason": "BackOff"},
+            42,
+            notice,
+            time.monotonic(),
+            attempt,
+        )
+
+    def test_no_retry_when_card_exists_or_board_unreadable(self):
+        for card_val in ("t_abc123", session_kv_server.BOARD_UNREADABLE):
+            with self.subTest(card_val=card_val), patch.object(
+                session_kv_server, "_card_for_alert_session", return_value=card_val
+            ), patch.object(session_kv_server, "_triage_start_pool") as pool_fn:
+                session_kv_server._check_unfiled_triage(self._start())
+                pool_fn.assert_not_called()
+
+    def test_requeues_headless_unfiled_session_up_to_limit(self):
+        pool = MagicMock()
+        with patch.object(session_kv_server, "_card_for_alert_session", return_value=None), patch.object(
+            session_kv_server, "_triage_start_pool", return_value=pool
+        ), patch.object(session_kv_server, "UNFILED_TRIAGE_MAX_RETRIES", 2):
+            session_kv_server._check_unfiled_triage(self._start(attempt=0))
+        pool.submit.assert_called_once()
+        fn, retry_start = pool.submit.call_args.args
+        self.assertIs(fn, session_kv_server._run_triage_start)
+        self.assertEqual(retry_start.session_id, "k8s-evt-deadbeef")
+        self.assertEqual(retry_start.unfiled_attempt, 1)
+
+    def test_exhausted_retries_abort_and_release_reservation(self):
+        with patch.object(session_kv_server, "_card_for_alert_session", return_value=None), patch.object(
+            session_kv_server, "_triage_start_pool"
+        ) as pool_fn, patch.object(
+            session_kv_server, "mark_triage_state"
+        ) as mark_state, patch.object(
+            session_kv_server, "mark_triage_not_started"
+        ) as mark_not_started, patch.object(
+            session_kv_server, "_release_triage_pull_request"
+        ) as release_pr, patch.object(
+            session_kv_server, "UNFILED_TRIAGE_MAX_RETRIES", 2
+        ):
+            session_kv_server._check_unfiled_triage(self._start(attempt=2))
+        pool_fn.assert_not_called()
+        mark_state.assert_called_once_with(42, session_kv_server.TRIAGE_STATE_ABORTED)
+        mark_not_started.assert_called_once_with(42)
+        release_pr.assert_called_once_with("k8s-evt-deadbeef")
+
+    def test_no_retry_when_chat_thread_already_has_report(self):
+        notice = session_kv_server._TriageNotice("slack", "1700000000.000100", "")
+        with patch.object(session_kv_server, "_card_for_alert_session", return_value=None), patch.object(
+            session_kv_server, "_thread_chat_id", return_value="C12345"
+        ), patch.object(
+            session_kv_server, "_thread_has_report", return_value=True
+        ) as has_report, patch.object(session_kv_server, "_triage_start_pool") as pool_fn:
+            session_kv_server._check_unfiled_triage(self._start(notice=notice))
+        has_report.assert_called_once_with("C12345", "1700000000.000100")
+        pool_fn.assert_not_called()
+
+    def test_schedule_arms_singleton_thread_and_respects_disabled_guards(self):
+        start = self._start()
+        fake_thread = MagicMock()
+        fake_thread.is_alive.return_value = True
+        with patch.object(session_kv_server, "_unfiled_triage_heap", []), patch.object(
+            session_kv_server, "_unfiled_triage_thread", None
+        ), patch.object(session_kv_server.threading, "Thread", return_value=fake_thread) as thread_cls:
+            with patch.object(session_kv_server, "UNFILED_TRIAGE_RETRY_SECONDS", 0), patch.object(
+                session_kv_server, "UNFILED_TRIAGE_MAX_RETRIES", 2
+            ):
+                session_kv_server._schedule_unfiled_triage_check(start)
+            with patch.object(session_kv_server, "UNFILED_TRIAGE_RETRY_SECONDS", 300), patch.object(
+                session_kv_server, "UNFILED_TRIAGE_MAX_RETRIES", 0
+            ):
+                session_kv_server._schedule_unfiled_triage_check(start)
+            thread_cls.assert_not_called()
+
+            with patch.object(session_kv_server, "UNFILED_TRIAGE_RETRY_SECONDS", 300), patch.object(
+                session_kv_server, "UNFILED_TRIAGE_MAX_RETRIES", 2
+            ):
+                session_kv_server._schedule_unfiled_triage_check(start)
+                session_kv_server._schedule_unfiled_triage_check(self._start(session_id="k8s-evt-cafebabe"))
+            thread_cls.assert_called_once_with(
+                target=session_kv_server._unfiled_triage_loop,
+                name=session_kv_server.UNFILED_TRIAGE_THREAD_NAME,
+                daemon=True,
+            )
+            fake_thread.start.assert_called_once()
+            self.assertEqual(len(session_kv_server._unfiled_triage_heap), 2)
+
+    def test_attempt_triage_start_preserves_pr_decision_across_retries_and_arms_check(self):
+        start0 = self._start(attempt=0)
+        with patch.object(
+            session_kv_server, "_triage_pull_request_decision", return_value=(False, "limit reached")
+        ) as decide, patch.object(
+            session_kv_server, "_create_gateway_session", return_value=STARTED
+        ), patch.object(
+            session_kv_server, "_start_agent_turn", return_value=STARTED
+        ), patch.object(
+            session_kv_server, "_post_triage_pull_request_note"
+        ) as post_note, patch.object(
+            session_kv_server, "_schedule_unfiled_triage_check"
+        ) as arm_check, patch.object(session_kv_server, "mark_dispatched"), patch.object(
+            session_kv_server, "mark_triage_state"
+        ):
+            session_kv_server._attempt_triage_start(start0)
+        decide.assert_called_once()
+        post_note.assert_called_once()
+        armed_start = arm_check.call_args.args[0]
+        self.assertIs(armed_start.open_pull_request, False)
+
+        start1 = armed_start._replace(unfiled_attempt=1)
+        with patch.object(session_kv_server, "_triage_pull_request_decision") as decide_retry, patch.object(
+            session_kv_server, "_build_agent_query", return_value="q"
+        ) as build_q, patch.object(
+            session_kv_server, "_create_gateway_session", return_value=STARTED
+        ), patch.object(
+            session_kv_server, "_start_agent_turn", return_value=session_kv_server._GatewayAttempt(session_kv_server.START_UNKNOWN)
+        ), patch.object(
+            session_kv_server, "_post_triage_pull_request_note"
+        ) as post_note_retry, patch.object(
+            session_kv_server, "_schedule_unfiled_triage_check"
+        ) as arm_check_retry, patch.object(session_kv_server, "mark_dispatched"), patch.object(
+            session_kv_server, "mark_triage_state"
+        ):
+            session_kv_server._attempt_triage_start(start1)
+        decide_retry.assert_not_called()
+        post_note_retry.assert_not_called()
+        self.assertIs(build_q.call_args.kwargs["open_pull_request"], False)
+        arm_check_retry.assert_called_once_with(start1)
 
 
 if __name__ == "__main__":

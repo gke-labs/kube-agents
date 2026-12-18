@@ -1316,6 +1316,9 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// The pass's profile-namespace failures, for the ProfileNamespaceReady
 	// condition the status writers set (profile_namespace_condition.go).
 	ctx = withProfileNamespaceFailures(ctx)
+	// The cluster's other PlatformAgents, for the SinglePlatformAgent
+	// condition the status writers set (platformagent_single.go).
+	ctx = r.withPlatformAgentPeers(ctx, instance)
 	// The pass's foreign pod-template fields, for the ForeignPodTemplateFields
 	// condition the status writers set (foreign_template_fields.go).
 	ctx = withForeignTemplateFields(ctx)
@@ -4566,6 +4569,15 @@ func (r *PlatformAgentReconciler) awaitStatefulSetGone(ctx context.Context, key 
 // (credentialProxyProfileConfigFor), which kube-proxy's gate rendered from too.
 // A failed reading is returned here, before the broker's Deployment renders.
 func (r *PlatformAgentReconciler) reconcileCredentialProxy(ctx context.Context, agent *agentv1alpha1.PlatformAgent, policyHash string, agentPlugins []*agentv1alpha1.AgentPlugin, owned brokerCallerOwnership, profileRead credentialProxyProfileRead) (time.Duration, error) {
+	// A pinned-bases document no ConfigMap can hold is refused before this
+	// step writes any of its objects, so the running broker keeps the bases
+	// it started on (credential_proxy_pinned_bases.go). The steps of the
+	// pass before this one have run by then.
+	pinnedBasesDocument := pinnedBasesJSON(agent)
+	if msg := pinnedBasesOverLimit(agent, pinnedBasesDocument); msg != "" {
+		r.recordEvent(agent, corev1.EventTypeWarning, reasonPinnedBasesOverLimit, msg)
+		return 0, goerrors.New(msg)
+	}
 	// The control Secret, for standby's handoff where the operator can reach the
 	// broker, and whenever the tier-identity switch is set: the broker then
 	// mounts it (credentialProxyControlMounted), and the operator reads its
@@ -4575,7 +4587,13 @@ func (r *PlatformAgentReconciler) reconcileCredentialProxy(ctx context.Context, 
 			return 0, fmt.Errorf("failed to ensure credential proxy control Secret: %w", err)
 		}
 	}
-	objs := []client.Object{buildCredentialProxyService(agent)}
+	var objs []client.Object
+	// The pinned bases go first: the Deployment below mounts them, and its
+	// pods must start on the list its template's hash was taken from.
+	if pinnedBasesDocument != "" {
+		objs = append(objs, buildPinnedBasesConfigMap(agent, pinnedBasesDocument))
+	}
+	objs = append(objs, buildCredentialProxyService(agent))
 	// The resources override is checked here as well as at admission, because
 	// the chart installs with the webhook off. Rendered, an override under the
 	// floor runs the broker with its budget off, and a request above its limit
@@ -4628,6 +4646,7 @@ func (r *PlatformAgentReconciler) reconcileCredentialProxy(ctx context.Context, 
 		return 0, err
 	}
 	profiles.HeldGitHubOrg = heldOrg
+	profiles.PinnedBases = &pinnedBasesDocument
 	autopilot, recorded, err := r.credentialProxyAutopilot(ctx, agent)
 	if err != nil {
 		return 0, err
@@ -4693,6 +4712,15 @@ func (r *PlatformAgentReconciler) reconcileCredentialProxy(ctx context.Context, 
 	}
 	if err := r.reconcileCredentialProxyExecTier(ctx, agent, execBase, profiles); err != nil {
 		return 0, err
+	}
+	// With no base pinned neither Deployment applied above mounts the
+	// pinned-bases ConfigMap any more (the exec tier's is a copy of the
+	// broker's), and the one an earlier pass wrote goes, last.
+	if pinnedBasesDocument == "" {
+		stale := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: pinnedBasesConfigMapName(agent), Namespace: agent.Namespace}}
+		if err := r.deleteA2AObjectIfOwned(ctx, agent, stale, r.Client, nil); err != nil {
+			return 0, fmt.Errorf("failed to delete the pinned-bases ConfigMap %s/%s: %w", stale.Namespace, stale.Name, err)
+		}
 	}
 	return handoffRequeue, nil
 }
@@ -6389,6 +6417,9 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 	r.recheckUnappliedForeignTemplateFields(ctx, agent)
 	foreignFieldsMsg := foreignTemplateFieldsFrom(ctx).message()
 	foreignFieldsUnchanged := foreignTemplateFieldsConditionCurrent(agent, foreignFieldsMsg, true)
+	// The cluster's other PlatformAgents, as this pass read them.
+	peers := platformAgentPeersFrom(ctx)
+	singlePlatformAgentUnchanged := singlePlatformAgentConditionCurrent(agent, peers)
 	// A held broker handoff, on the same terms: what this pass held, cleared
 	// by a full pass that held nothing.
 	handoffHeldMsg := credentialProxyHandoffHeldFrom(ctx).message()
@@ -6404,6 +6435,11 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 	// A pass that cannot read the minter policy ConfigMap leaves it as it is.
 	minterNearLimitMsg, minterNearLimitKnown := r.minterPolicyNearLimitStatus(ctx, agent, minterPlan, minterPlanOK)
 	minterNearLimitUnchanged := !minterNearLimitKnown || minterPolicyNearLimitConditionCurrent(agent, minterNearLimitMsg)
+	// WriteTokenUnavailable, the same class: present while a github.com
+	// repository that the agent writes to gets no write token for a setup
+	// cause. A pass that cannot tell leaves it as it is.
+	writeToken := r.writeTokenUnavailableStatus(ctx, agent)
+	writeTokenUnchanged := writeTokenUnavailableConditionCurrent(agent, writeToken)
 	execReady := r.readCredentialProxyExecReady(ctx, agent)
 	execReadyUnchanged := credentialProxyExecReadyCurrent(agent, execReady)
 
@@ -6544,9 +6580,11 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 		containersDroppedUnchanged &&
 		profileNamespaceUnchanged &&
 		foreignFieldsUnchanged &&
+		singlePlatformAgentUnchanged &&
 		handoffHeldUnchanged &&
 		replicasLimitedUnchanged &&
 		minterNearLimitUnchanged &&
+		writeTokenUnchanged &&
 		execReadyUnchanged &&
 		a2aGatewayUnchanged &&
 		busProvisionedUnchanged && profileSupervisorFormUnchanged &&
@@ -6635,12 +6673,14 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 	setHostPathDroppedCondition(agent, hostPathDroppedMsg, now, attachedPluginVols)
 	setContainersDroppedCondition(agent, containersDroppedMsg, now, attachedStaging)
 	setProfileNamespaceCondition(agent, profileNamespaceMsg, true, now)
+	setSinglePlatformAgentCondition(agent, peers, now)
 	setForeignTemplateFieldsCondition(agent, foreignFieldsMsg, true, now)
 	setCredentialProxyHandoffHeldCondition(agent, handoffHeldMsg, true, now)
 	setReplicasLimitedCondition(agent, replicasLimitedMsg, now)
 	if minterNearLimitKnown {
 		setMinterPolicyNearLimitCondition(agent, minterNearLimitMsg, now)
 	}
+	setWriteTokenUnavailableCondition(agent, writeToken, now)
 	setCredentialProxyExecReadyCondition(agent, execReady, now)
 
 	setA2AGatewayCondition(agent, a2aGatewayMsg, now)
@@ -8049,6 +8089,10 @@ func (r *PlatformAgentReconciler) updateStatusDegraded(ctx context.Context, agen
 	// pass's, which still describes the claims. An unknown state (no claim
 	// read by this process yet) leaves the condition as it stands.
 	dataVolumeMsg, dataVolumeKnown := r.dataVolumeExpansionMessage(agent)
+	// WriteTokenUnavailable rides along on every park too: it comes from the
+	// repository lists and the minter policy ConfigMap, which no refusal
+	// changes. A park that cannot read them leaves the condition as it stands.
+	writeToken := r.writeTokenUnavailableStatus(ctx, agent)
 	// CredentialProxyExecReady on every park that reconciled the broker,
 	// rendered or not: the tier is applied before the egress allowlist refusal
 	// parks unrendered, and a park can last days (ShellSandboxKeysMissing). A
@@ -8069,12 +8113,15 @@ func (r *PlatformAgentReconciler) updateStatusDegraded(ctx context.Context, agen
 	// Deployments' findings would replace the condition and drop the rest.
 	r.recheckUnappliedForeignTemplateFields(ctx, agent)
 	foreignFieldsMsg := foreignTemplateFieldsFrom(ctx).message()
+	peers := platformAgentPeersFrom(ctx)
 	// A held broker handoff, the same: a park writes it and never clears.
 	handoffHeldMsg := credentialProxyHandoffHeldFrom(ctx).message()
 	if degradedStatusCurrent(agent, reason, message, rendered, hostPathDroppedMsg, attachedPluginVols, containersDroppedMsg, attachedStaging, replicasLimitedMsg, dataVolumeMsg, dataVolumeKnown, execReady) &&
+		writeTokenUnavailableConditionCurrent(agent, writeToken) &&
 		profileNamespaceConditionCurrent(agent, profileNamespaceMsg, false) &&
 		foreignTemplateFieldsConditionCurrent(agent, foreignFieldsMsg, false) &&
-		credentialProxyHandoffHeldConditionCurrent(agent, handoffHeldMsg, false) {
+		credentialProxyHandoffHeldConditionCurrent(agent, handoffHeldMsg, false) &&
+		singlePlatformAgentConditionCurrent(agent, peers) {
 		return nil
 	}
 
@@ -8082,9 +8129,11 @@ func (r *PlatformAgentReconciler) updateStatusDegraded(ctx context.Context, agen
 	// check the live object before attempting an Update that would conflict (409).
 	if r.liveAgentSatisfies(ctx, agent, func(live *agentv1alpha1.PlatformAgent) bool {
 		return degradedStatusCurrent(live, reason, message, rendered, hostPathDroppedMsg, attachedPluginVols, containersDroppedMsg, attachedStaging, replicasLimitedMsg, dataVolumeMsg, dataVolumeKnown, execReady) &&
+			writeTokenUnavailableConditionCurrent(live, writeToken) &&
 			profileNamespaceConditionCurrent(live, profileNamespaceMsg, false) &&
 			foreignTemplateFieldsConditionCurrent(live, foreignFieldsMsg, false) &&
-			credentialProxyHandoffHeldConditionCurrent(live, handoffHeldMsg, false)
+			credentialProxyHandoffHeldConditionCurrent(live, handoffHeldMsg, false) &&
+			singlePlatformAgentConditionCurrent(live, peers)
 	}) {
 		return nil
 	}
@@ -8110,9 +8159,11 @@ func (r *PlatformAgentReconciler) updateStatusDegraded(ctx context.Context, agen
 	}
 	setCredentialProxyExecReadyCondition(agent, execReady, now)
 	setDataVolumeExpansionCondition(agent, dataVolumeMsg, dataVolumeKnown, now)
+	setWriteTokenUnavailableCondition(agent, writeToken, now)
 	setProfileNamespaceCondition(agent, profileNamespaceMsg, false, now)
 	setForeignTemplateFieldsCondition(agent, foreignFieldsMsg, false, now)
 	setCredentialProxyHandoffHeldCondition(agent, handoffHeldMsg, false, now)
+	setSinglePlatformAgentCondition(agent, peers, now)
 	// Degraded is updateStatusReady's to rank, and a park returns before it
 	// runs; the poller-owned reasons (BusStreamsPresent / A2ABusStreamsMissing,
 	// SlackConnected / SlackConnectionFailed and A2ABusServersCurrent /
@@ -8142,8 +8193,9 @@ func (r *PlatformAgentReconciler) recordIntegrationWarnings(agent *agentv1alpha1
 	// An external MCP server item that the operator does not give to the
 	// broker: an item that the Go list does not know, or one whose
 	// credentialsRef names a Secret with a name form of the operator's
-	// credential Secrets or the Secret of a forge's credentialsRef, which only
-	// the webhook refuses at admission.
+	// Secrets, the Secret of a forge's credentialsRef, or a key of the shared
+	// credentials Secret that the chart or the operator uses, which only the
+	// webhook refuses at admission.
 	for _, warning := range agent.Spec.Integration.ExternalMCPServerWarnings() {
 		r.recordEvent(agent, corev1.EventTypeWarning, conditionReasonIntegrationWarning, warning)
 	}
@@ -8233,7 +8285,11 @@ func (r *PlatformAgentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		// The A2A gateway's Lease, so a deletion is seen and the Lease
 		// recreated (ensureA2AGatewayLease). The cache holds only Leases
 		// carrying a2aGatewayLeaseLabel (ManagerCacheOptions).
-		Owns(&coordinationv1.Lease{}, builder.WithPredicates(a2aGatewayLeaseEvents))
+		Owns(&coordinationv1.Lease{}, builder.WithPredicates(a2aGatewayLeaseEvents)).
+		// Every other PlatformAgent, on a create, a delete or the start of a
+		// deletion, so each rewrites its SinglePlatformAgent condition.
+		Watches(&agentv1alpha1.PlatformAgent{}, handler.EnqueueRequestsFromMapFunc(enqueueOtherPlatformAgents(mgr.GetClient())),
+			builder.WithPredicates(platformAgentPeerEvents))
 
 	enqueueAgentsInNamespace := func(ctx context.Context, namespace string) []reconcile.Request {
 		var list agentv1alpha1.PlatformAgentList

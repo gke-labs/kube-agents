@@ -30,6 +30,17 @@ _MERGE_GROUP = "merge_group"
 #: The self-hosted runner pool's label. The queue waits for every required
 #: check, so a required check on a pool that is down holds every merge.
 _POOL_LABEL = "kube-agents-ubuntu-latest"
+#: The required-check jobs that run on the pool, each with the exact `runs-on`
+#: it must carry: the pool label in this repository and a GitHub-hosted label
+#: in a fork, which has no pool. A job on this roster with any other `runs-on`
+#: is refused, and so is a pool job that is not on it. A pool that is down
+#: holds every merge behind such a job; the rule's answer is to set the job's
+#: `runs-on` to the hosted label alone, which this test accepts.
+_UPSTREAM = "gke-labs/kube-agents"
+_HOSTED_LABEL = "ubuntu-24.04"
+_REQUIRED_JOBS_ON_THE_POOL = {
+    ("python-tests.yml", "test-shard"): f"${{{{ github.repository == '{_UPSTREAM}' && '{_POOL_LABEL}' || '{_HOSTED_LABEL}' }}}}",
+}
 #: How a workflow expression starts. A `runs-on` that is one takes its label
 #: from somewhere this test does not read, a matrix for example.
 _EXPRESSION_OPEN = "${{"
@@ -146,13 +157,26 @@ class MergeGroupTriggerTest(unittest.TestCase):
                 with self.subTest(workflow=name, job=job_id):
                     self.assertIsNone(_timeout_problem(job.get("timeout-minutes")), f"{name} job {job_id}")
 
-    def test_no_job_in_the_queue_runs_on_the_self_hosted_pool(self) -> None:
+    def test_a_job_in_the_queue_runs_on_the_pool_only_from_the_roster(self) -> None:
         """`.agents/rules/github_actions.md`, "What may run on the self-hosted runner pool"."""
         for name in (*_REQUIRED_CHECK_WORKFLOWS, _GATE_WORKFLOW):
             jobs = yaml.safe_load((_WORKFLOWS / name).read_text())["jobs"]
             for job_id, job in jobs.items():
                 with self.subTest(workflow=name, job=job_id):
-                    self.assertIsNone(_pool_problem(job), f"{name} job {job_id}")
+                    expected = _REQUIRED_JOBS_ON_THE_POOL.get((name, job_id))
+                    if expected is None:
+                        self.assertIsNone(_pool_problem(job), f"{name} job {job_id}")
+                    else:
+                        # The hosted label alone is the outage state: one line of the
+                        # workflow changes and this roster stays as it is.
+                        self.assertIn(job.get("runs-on"), (expected, _HOSTED_LABEL), f"{name} job {job_id}")
+                        self.assertNotIn(_POOL_LABEL, str(job.get("strategy")), f"{name} job {job_id}")
+
+    def test_every_job_on_the_roster_exists(self) -> None:
+        for name, job_id in _REQUIRED_JOBS_ON_THE_POOL:
+            with self.subTest(workflow=name, job=job_id):
+                self.assertIn(name, _REQUIRED_CHECK_WORKFLOWS)
+                self.assertIn(job_id, yaml.safe_load((_WORKFLOWS / name).read_text())["jobs"])
 
     def test_a_pool_label_is_found_however_the_job_names_it(self) -> None:
         for runs_on in (_POOL_LABEL, [_POOL_LABEL], ["self-hosted", _POOL_LABEL], "${{ matrix.runner }}"):

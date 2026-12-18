@@ -60,6 +60,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, List, Optional, Tuple
 
 import diagnosis
+import litellm_key
 import normalizer
 import replay_cache
 import request_store
@@ -232,6 +233,8 @@ HEX_BASE = 16
 # What a broken upstream raises: a timeout or reset (OSError), or a response
 # cut short (http.client.IncompleteRead and the other HTTPExceptions).
 UPSTREAM_ERRORS = (OSError, http.client.HTTPException)
+# The key of a stream event that reports an error instead of a delta.
+STREAM_ERROR_KEY = "error"
 # Streamed fields concatenated across deltas.
 CONCAT_KEYS = ("content", "reasoning_content", "arguments")
 
@@ -249,6 +252,11 @@ class Config:
     # pod annotation and its container image.
     litellm_config_checksum: str = UNSET
     litellm_image: str = UNSET
+    # Which of LiteLLM's setup the key holds (litellm_key.py): `answer`, what
+    # can change an answer, read from the litellm-config ConfigMap mounted at
+    # litellm_config_dir, or `full`, the checksum and image above.
+    litellm_key_mode: str = litellm_key.DEFAULT_KEY_MODE
+    litellm_config_dir: str = UNSET
     # Which job this proxy serves, stamped on every line for the analysis.
     job_kind: str = UNSET
     job_project: str = UNSET
@@ -280,6 +288,8 @@ class Config:
             transcript_rules_path=env.get("REPLAY_TRANSCRIPT_RULES_PATH", DEFAULT_TRANSCRIPT_RULES_PATH),
             litellm_config_checksum=env.get("REPLAY_LITELLM_CONFIG_CHECKSUM", UNSET),
             litellm_image=env.get("REPLAY_LITELLM_IMAGE", UNSET),
+            litellm_key_mode=env.get("REPLAY_LITELLM_KEY", litellm_key.DEFAULT_KEY_MODE),
+            litellm_config_dir=env.get("REPLAY_LITELLM_CONFIG_DIR", UNSET),
             job_kind=env.get("REPLAY_JOB_KIND", UNSET),
             job_project=env.get("REPLAY_JOB_PROJECT", UNSET),
             job_build=env.get("REPLAY_JOB_BUILD", UNSET),
@@ -397,6 +407,9 @@ class ResponseObserver:
         self.message: Dict[str, Any] = {}
         self.usage: Optional[Dict[str, Any]] = None
         self.finish_reason: Optional[str] = None
+        # A stream event carrying `error`: LiteLLM's way to end a stream it
+        # could not finish, after whatever deltas it had already sent.
+        self.stream_error = False
 
     def feed(self, data: bytes) -> None:
         self.seen += len(data)
@@ -428,6 +441,8 @@ class ResponseObserver:
         chunk = json.loads(payload)  # ValueError (or RecursionError) on a payload that is not JSON
         if not isinstance(chunk, dict):
             raise TypeError("event is not an object")
+        if chunk.get(STREAM_ERROR_KEY):
+            self.stream_error = True
         if chunk.get("usage"):
             self.usage = chunk["usage"]
         choices = chunk.get("choices") or []
@@ -530,13 +545,15 @@ def unstorable_reasons(
     mapping: normalizer.Mapping, scrubber: request_store.Scrubber,
     upstream_incomplete: bool = False, client_disconnected: bool = False, observe_failed: bool = False,
     observe_too_large: bool = False, stored: Optional[Dict[str, Any]] = None,
-    finish_reason: Optional[str] = None,
+    finish_reason: Optional[str] = None, stream_error: bool = False,
 ) -> List[str]:
     """Why replay would not have saved this answer (eval-design.md); empty when it would.
 
     `stored` is the answer as it would be saved (replay_cache.stored_answer),
-    when the caller has it already. `finish_reason` is the response's: none,
-    or one of STORABLE_FINISH_REASONS, marks a finished answer.
+    when the caller has it already. `finish_reason` is the response's: one of
+    STORABLE_FINISH_REASONS marks a finished answer, and so does none on a
+    response that was not streamed. A stream that names none, or that carried
+    an error event (`stream_error`), ended without the model finishing.
     """
     for flag, reason in (
         (upstream_incomplete, F.UNSTORABLE_UPSTREAM_INCOMPLETE),
@@ -551,6 +568,10 @@ def unstorable_reasons(
     reasons = []
     if finish_reason and finish_reason not in STORABLE_FINISH_REASONS:
         reasons.append(F.UNSTORABLE_UNFINISHED)
+    if stream_error:
+        reasons.append(F.UNSTORABLE_STREAM_ERROR)
+    elif body.get(F.STREAM) and not finish_reason:
+        reasons.append(F.UNSTORABLE_STREAM_UNFINISHED)
     group = headers.get(MODEL_GROUP_HEADER)
     if group is None:
         reasons.append(F.UNSTORABLE_NO_MODEL_GROUP)
@@ -597,7 +618,13 @@ def unstorable_reasons(
 
 
 def diff_snippets(saved: Optional[str], current: str) -> Dict[str, Any]:
-    """Short windows of two normalized messages around their first difference, and a signature."""
+    """Short windows of two normalized messages around their first difference, and a signature.
+
+    With no saved message (not in the cache: a presubmit fetches no stored
+    messages, fetch_cache.py --no-messages) there is no difference to place:
+    the saved snippet and the signature are None, and the current snippet is
+    the message's opening.
+    """
     other = saved or ""
     first = next((i for i, (a, b) in enumerate(zip(other, current)) if a != b), min(len(other), len(current)))
     start = max(0, first - MISS_CONTEXT_CHARS)
@@ -609,7 +636,7 @@ def diff_snippets(saved: Optional[str], current: str) -> Dict[str, Any]:
     return {
         F.MISS_SAVED_SNIPPET: saved[start: start + MISS_SNIPPET_CHARS] if saved is not None else None,
         F.MISS_CURRENT_SNIPPET: current[start: start + MISS_SNIPPET_CHARS],
-        F.MISS_SIGNATURE: narrow(other) + SIGNATURE_SEPARATOR + narrow(current),
+        F.MISS_SIGNATURE: narrow(other) + SIGNATURE_SEPARATOR + narrow(current) if saved is not None else None,
     }
 
 
@@ -734,7 +761,18 @@ class ShadowProxy:
         self.index = replay_cache.PrefixIndex(self.cache.entries()) if config.mode == F.MODE_REPLAY else None
         self.index_empty = not (self.index and self.index.by_prefix)
         self._index_stamp: Optional[int] = self._seed_stamp() if config.mode == F.MODE_REPLAY else None
-        self.key_context = normalizer.KeyContext(config.litellm_config_checksum, config.litellm_image)
+        self.litellm_key = litellm_key.load(
+            config.litellm_key_mode, config.litellm_config_dir, config.litellm_image, config.litellm_config_checksum,
+        )
+        # The full checksum and image always, for the log lines; with the
+        # answer key, also what keys on in their place.
+        answer = self.litellm_key.answer
+        self.key_context = normalizer.KeyContext(
+            config.litellm_config_checksum, config.litellm_image,
+            litellm_answer_config=self.litellm_key.answer_config if answer else None,
+            litellm_image_tag=self.litellm_key.image_tag if answer else None,
+            litellm_redaction=self.litellm_key.redaction if answer else None,
+        )
         self.scrubber = request_store.Scrubber(config.redactor_path, config.transcript_rules_path)
         self.budget: Optional[spool.DataBudget] = None
         if config.data_max_bytes > 0:
@@ -1057,6 +1095,11 @@ class ShadowProxy:
         fields: Dict[str, Any] = {F.MODE: self.config.mode, F.SERVED: served is not None}
         if served is not None:
             fields[F.SERVED_FROM] = served.get(replay_cache.ENTRY_RECORDED_BY)
+            # What LiteLLM ran when the answer was recorded, beside this line's
+            # own litellm_config_checksum and litellm_image: None for an entry
+            # saved before entries carried them.
+            fields[F.SERVED_LITELLM_CONFIG_CHECKSUM] = served.get(replay_cache.ENTRY_LITELLM_CONFIG_CHECKSUM)
+            fields[F.SERVED_LITELLM_IMAGE] = served.get(replay_cache.ENTRY_LITELLM_IMAGE)
         return fields
 
     def drain(self) -> None:
@@ -1212,6 +1255,10 @@ class ShadowProxy:
             replay_cache.ENTRY_RECORDED_BY: entry[F.JOB],
             replay_cache.ENTRY_RECORDED_AT: received,
             replay_cache.ENTRY_NORMALIZER_VERSION: self.key_context.normalizer_version,
+            # The whole config and image the answer was recorded under, never
+            # part of any key, so a served line can say whether they differ.
+            replay_cache.ENTRY_LITELLM_CONFIG_CHECKSUM: self.key_context.litellm_config_checksum,
+            replay_cache.ENTRY_LITELLM_IMAGE: self.key_context.litellm_image,
             # Whether a slot may serve this answer past this request's earlier
             # answers (recorded_history_silent); never part of any key.
             replay_cache.ENTRY_EARLIER_ANSWERS_SILENT: answers_silent(raw_messages),
@@ -1336,6 +1383,15 @@ class ShadowProxy:
             F.NORMALIZER_VERSION: normalizer.NORMALIZER_VERSION,
             F.LITELLM_CONFIG_CHECKSUM: self.config.litellm_config_checksum,
             F.LITELLM_IMAGE: self.config.litellm_image,
+            F.LITELLM_KEY: self.litellm_key.mode,
+            F.LITELLM_KEY_FALLBACK: self.litellm_key.fallback,
+            F.LITELLM_ANSWER_CONFIG: self.litellm_key.answer_config,
+            F.LITELLM_IMAGE_TAG: self.litellm_key.image_tag,
+            F.LITELLM_REDACTION: self.litellm_key.redaction,
+            F.LITELLM_KEY_NEUTRAL: list(self.litellm_key.neutral),
+            F.LITELLM_KEY_FILES: list(self.litellm_key.keyed_files),
+            F.LITELLM_KEY_UNPINNED: list(self.litellm_key.unpinned),
+            F.LITELLM_KEY_UNKNOWN_FILES: self.litellm_key.unknown_files,
             F.SCRUBBERS_LOADED: self.scrubber.available,
             F.SCRUBBERS_ERROR: self.scrubber.error,
             F.MODE: self.config.mode,
@@ -1401,6 +1457,10 @@ class ShadowProxy:
             entry[F.PROMPT_TOKENS] = request_bytes // BYTES_PER_TOKEN
         normalized, fingerprint = keyed or self.keyed(body, received)
         entry[F.FINGERPRINT] = fingerprint
+        # What the key held in place of the checksum and image (None with the full key).
+        entry[F.LITELLM_ANSWER_CONFIG] = self.key_context.litellm_answer_config
+        entry[F.LITELLM_IMAGE_TAG] = self.key_context.litellm_image_tag
+        entry[F.LITELLM_REDACTION] = self.key_context.litellm_redaction
         entry[F.SETTINGS_HASH] = normalizer.settings_hash(normalized, self.key_context)
         entry[F.ROLES] = normalized.roles()
         stored: Dict[str, Any] = {}
@@ -1420,6 +1480,7 @@ class ShadowProxy:
                 observe_too_large=upstream["observe_too_large"],
                 stored=stored,
                 finish_reason=upstream.get("finish_reason"),
+                stream_error=bool(upstream.get("stream_error")),
             )
         # The per-message and answer hashes are of the normalized, unscrubbed
         # content, as the fingerprint is: the scrubber blanks the rest of a
@@ -1665,6 +1726,7 @@ class Handler(BaseHTTPRequestHandler):
             result["usage"] = observer.usage if isinstance(observer.usage, dict) else None
             result["message"] = observer.message if isinstance(observer.message, dict) else {}
             result["finish_reason"] = observer.finish_reason
+            result["stream_error"] = observer.stream_error
         return result
 
     def _serve(self, body: Dict[str, Any], answer: Dict[str, Any], entry: Dict[str, Any], fingerprint: str) -> Dict[str, Any]:

@@ -36,7 +36,7 @@ func TestAnOptionClickWhileATaskRunsIsRefusedNotSteered(t *testing.T) {
 	if got, want := r.adapter.verifiedCalls(), []string{"m-typed:true", "m-click:false"}; !slices.Equal(got, want) {
 		t.Fatalf("the adapter was told %q, want %q: the refused click does not go on", got, want)
 	}
-	if got, _, ok := r.g.reports.latest(thread); !ok || got != clickTestSecondReport {
+	if got, _, ok := r.g.reports.latest(thread); !ok || got.text != clickTestSecondReport {
 		t.Fatalf("the thread's kept report after the refusal = %q %v, want it kept", got, ok)
 	}
 
