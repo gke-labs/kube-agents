@@ -530,8 +530,12 @@ _OBSERVE_ONLY_HOOKS = {
 # request, the answer or the messages.
 _PROTECTED_NAMES = {"kwargs", "request_data", "response_obj", "messages"}
 _MUTATING_METHODS = {"update", "pop", "popitem", "setdefault", "clear", "append", "extend", "insert", "remove",
-                     "sort", "reverse", "__setitem__", "__delitem__"}
+                     "sort", "reverse", "__setitem__", "__delitem__", "__setattr__", "__delattr__", "__iadd__",
+                     "__ior__", "__isub__", "add", "discard", "setitem", "delitem"}
 _ATTRIBUTE_SETTERS = {"setattr", "delattr"}
+# Names whose methods take the object they change as their first argument:
+# `list.append(x, ...)`, `operator.setitem(x, ...)`, `object.__setattr__(x, ...)`.
+_UNBOUND_OWNERS = {"list", "dict", "set", "object", "type", "operator"}
 
 
 class ObserveOnlyGuardTest(unittest.TestCase):
@@ -764,6 +768,9 @@ class ObserveOnlySourceTest(unittest.TestCase):
                     found.append(f"line {node.lineno}: {_base_name(func.value)}...{func.attr}()")
                 if isinstance(func, ast.Name) and func.id in _ATTRIBUTE_SETTERS and node.args and _base_name(node.args[0]) in names:
                     found.append(f"line {node.lineno}: {func.id}({_base_name(node.args[0])}, ...)")
+                if (isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id in _UNBOUND_OWNERS
+                        and func.attr in _MUTATING_METHODS and node.args and _base_name(node.args[0]) in names):
+                    found.append(f"line {node.lineno}: {func.value.id}.{func.attr}({_base_name(node.args[0])}, ...)")
         return found
 
     def test_the_module_never_writes_into_the_request_the_answer_or_the_messages(self):
@@ -774,20 +781,26 @@ class ObserveOnlySourceTest(unittest.TestCase):
         # `litellm.callbacks.append(...)` would change every request the proxy
         # sends without touching a hook. The names it imports, the modules it
         # reaches with `__import__` or `importlib.import_module`, and any name
-        # bound straight from one of those (`_l = litellm`, one level) count.
-        # _base_name sees through `vars(x)` and those two calls.
+        # bound from one of those, or from such a name in turn (`_l = litellm`,
+        # `_b = _l`, `for _l in (litellm,)`), count. _base_name sees through
+        # `vars(x)`, `getattr(x, ...)` and the two import calls. Bindings are
+        # read module-wide, not per scope, so a local that reuses an alias's
+        # name is held to the same rule: it fails closed.
         imported = set()
         for node in ast.walk(self.tree):
             if isinstance(node, (ast.Import, ast.ImportFrom)):
                 imported |= {(alias.asname or alias.name).split(".")[0] for alias in node.names}
             if isinstance(node, ast.Call) and _imported_module(node):
                 imported.add(_imported_module(node))
-        aliases = set()
-        for node in ast.walk(self.tree):
-            value = getattr(node, "value", None)
-            if isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)) and _alias_source(value) in imported:
-                aliases |= {target.id for target in _flat_targets(node) if isinstance(target, ast.Name)}
-        self.assertEqual([], self.writes_into(imported | aliases))
+        names = set(imported)
+        while True:
+            grown = set(names)
+            for node in ast.walk(self.tree):
+                grown |= _bound_from(node, names)
+            if grown == names:
+                break
+            names = grown
+        self.assertEqual([], self.writes_into(names))
 
     def test_the_source_rule_catches_writes_that_do_not_start_from_the_imported_name(self):
         # The spellings lapis2002 found passing on #10442, each on its own.
@@ -799,6 +812,17 @@ class ObserveOnlySourceTest(unittest.TestCase):
             "import importlib\nimportlib.import_module('litellm').modify_params = True\n",
             "import litellm\nvars(litellm)['modify_params'] = True\n",
             "import litellm\nvars(litellm).update(modify_params=True)\n",
+            "import litellm\n_a = litellm\n_b = _a\n_b.modify_params = True\n",
+            "import litellm\n_d = vars(litellm)\n_d['modify_params'] = True\n",
+            "import litellm\n_cb = getattr(litellm, 'callbacks')\n_cb.append(object())\n",
+            "import litellm\ngetattr(litellm, 'callbacks').append(object())\n",
+            "import litellm\n_l, _x = litellm, 1\n_l.modify_params = True\n",
+            "import litellm\nfor _l in (litellm,):\n    _l.modify_params = True\n",
+            "import litellm\n_l = litellm if True else None\n_l.modify_params = True\n",
+            "import litellm\nlitellm.callbacks.__iadd__([object()])\n",
+            "import litellm\nlist.append(litellm.callbacks, object())\n",
+            "import litellm, operator\noperator.setitem(vars(litellm), 'modify_params', True)\n",
+            "import litellm\nobject.__setattr__(litellm, 'modify_params', True)\n",
         ):
             with self.subTest(source=source):
                 self.tree = ast.parse(source)
@@ -809,7 +833,7 @@ class ObserveOnlySourceTest(unittest.TestCase):
 def _base_name(node):
     """The variable a subscript, attribute or call chain starts from: `kwargs` in `kwargs.get("p")["t"]`.
 
-    It sees through `vars(x)` to x, and names the module `__import__("m")` or
+    It sees through `vars(x)` and `getattr(x, ...)` to x, and names the module `__import__("m")` or
     `importlib.import_module("m")` returns, so a write through either starts
     from the module.
     """
@@ -817,7 +841,7 @@ def _base_name(node):
         if isinstance(node, ast.Call):
             if _imported_module(node):
                 return _imported_module(node)
-            if isinstance(node.func, ast.Name) and node.func.id == "vars" and node.args:
+            if isinstance(node.func, ast.Name) and node.func.id in ("vars", "getattr") and node.args:
                 node = node.args[0]
                 continue
             node = node.func
@@ -837,15 +861,45 @@ def _imported_module(call):
 
 
 def _alias_source(value):
-    """The imported name a binding takes straight from, `litellm` in `_l = litellm.callbacks`; else None.
+    """The name a value is taken straight from, `litellm` in `litellm.callbacks` or `vars(litellm)`; else None.
 
-    A call's result is a new value, except the two import calls'.
+    A call's result is a new value, except an import call's, `vars(x)`'s and `getattr(x, ...)`'s.
     """
     if isinstance(value, (ast.Name, ast.Attribute, ast.Subscript)):
         return _base_name(value)
+    if isinstance(value, ast.IfExp):
+        return _alias_source(value.body) or _alias_source(value.orelse)
     if isinstance(value, ast.Call):
-        return _imported_module(value)
+        if _imported_module(value):
+            return _imported_module(value)
+        if isinstance(value.func, ast.Name) and value.func.id in ("vars", "getattr") and value.args:
+            return _base_name(value)
     return None
+
+
+def _bound_from(node, names):
+    """The names a statement binds straight from one of names: assignments, tuple
+    unpacking against a tuple, and for and with targets."""
+    bound = set()
+    if isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)):
+        targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+        for target in targets:
+            if isinstance(target, ast.Name) and _alias_source(node.value) in names:
+                bound.add(target.id)
+            elif isinstance(target, (ast.Tuple, ast.List)) and isinstance(node.value, (ast.Tuple, ast.List)):
+                bound |= {t.id for t, v in zip(target.elts, node.value.elts)
+                          if isinstance(t, ast.Name) and _alias_source(v) in names}
+    elif isinstance(node, (ast.For, ast.AsyncFor)):
+        sources = node.iter.elts if isinstance(node.iter, (ast.Tuple, ast.List, ast.Set)) else [node.iter]
+        if any(_alias_source(v) in names for v in sources):
+            bound |= {t.id for t in _flat_targets(node) if isinstance(t, ast.Name)}
+    elif isinstance(node, (ast.With, ast.AsyncWith)):
+        for item in node.items:
+            context = item.context_expr
+            args = context.args if isinstance(context, ast.Call) else [context]
+            if isinstance(item.optional_vars, ast.Name) and any(_alias_source(a) in names for a in args):
+                bound.add(item.optional_vars.id)
+    return bound
 
 
 def _flat_targets(node):
