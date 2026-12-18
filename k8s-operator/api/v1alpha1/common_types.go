@@ -51,6 +51,16 @@ const (
 	// container. Nothing projects or maps it yet.
 	A2AAgentAPIAuthBusTokenAudience = "a2a-bus-agent-api-auth" // #nosec G101 -- Token audience name, not a credential
 
+	// A2ABrokerTaskEndsBusTokenAudience is the bus audience of the broker's
+	// task credential end reader: on an install without the session view,
+	// the broker container mounts a token for this audience alone, which the
+	// callout resolves to an entry of its own on the broker's ServiceAccount
+	// (subscribe to the task credential end subject and its own inbox),
+	// rather than to the broker's full identity. Reserved like
+	// A2ABusTokenAudience (BusCredentialRoutes below) so no CR volume
+	// projects it.
+	A2ABrokerTaskEndsBusTokenAudience = "a2a-bus-broker-taskends" // #nosec G101 -- Token audience name, not a credential
+
 	// WatcherTokenAudience is the audience the gateway's watchers present to
 	// the credential proxy for the watcher role.
 	WatcherTokenAudience = "kubeagents-credential-proxy-watcher" // #nosec G101 -- Token audience name, not a credential
@@ -567,7 +577,7 @@ func BusCredentialRoutes(v corev1.Volume) []BusCredentialRoute {
 		for i, src := range v.Projected.Sources {
 			if src.ServiceAccountToken != nil {
 				switch src.ServiceAccountToken.Audience {
-				case A2ABusTokenAudience:
+				case A2ABusTokenAudience, A2ABrokerTaskEndsBusTokenAudience:
 					routes = append(routes, BusCredentialRoute{Kind: BusCredentialRouteAudience, Source: i})
 				case WatcherTokenAudience:
 					routes = append(routes, BusCredentialRoute{Kind: BusCredentialRouteWatcherAudience, Source: i})

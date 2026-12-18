@@ -113,6 +113,12 @@ type a2aIdentity struct {
 	// sessionIdentity for why that is fail-closed rather than fussy.
 	narrowing string
 
+	// audience, when set, is the extra token audience this principal's entry
+	// is keyed on beside its ServiceAccount (authcallout.Identity.Audience):
+	// a container that alone mounts a token for it is a principal of its
+	// own. Only for a2aAuthCallout, and never with narrowing.
+	audience string
+
 	// notAfter, when set, is the instant the callout stops authenticating
 	// this principal and the latest any JWT minted for it expires. Set on
 	// the bus migration's per-run principals at the run's deadline. Only

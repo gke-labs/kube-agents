@@ -21,12 +21,14 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
 	"testing"
 
 	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
@@ -171,10 +173,15 @@ func TestOnlyTheDispatcherPublishesAndOnlyTheBrokerReadsTaskCredentialEnds(t *te
 	}
 	for name, ids := range maps {
 		var sawDispatcher, sawBroker bool
-		// The broker reads the subject exactly where the map carries a
-		// profile entry: the broker's profile callers, whose task
-		// credentials it verifies (credentialProxyTaskRevocationsEnabled).
+		// Exactly one reader where the map carries a profile entry (the
+		// broker's profile callers, whose task credentials it verifies):
+		// the task reader's own entry where it is rendered (no session
+		// view), else the broker. None without one.
 		profileEntries := slices.ContainsFunc(ids, func(e entry) bool { return e.Narrowing == a2aNarrowingProfile })
+		taskReader := slices.ContainsFunc(ids, func(e entry) bool { return e.User == a2aBrokerTaskEndsBusUser })
+		if taskReader && !profileEntries {
+			t.Errorf("%s: the task reader is rendered with no profile entry", name)
+		}
 		for _, e := range ids {
 			publishes := reachesTaskEnd(e.Grants.Publish, e.Grants.DenyPublish)
 			reads := reachesTaskEnd(e.Grants.Subscribe, e.Grants.DenySubscribe)
@@ -189,11 +196,15 @@ func TestOnlyTheDispatcherPublishesAndOnlyTheBrokerReadsTaskCredentialEnds(t *te
 				}
 			case a2aBrokerBusUser:
 				sawBroker = true
-				if reads != profileEntries {
-					t.Errorf("%s: the broker reads %s: %v; the map carries a profile entry: %v", name, a2aTaskCredentialEndSubject, reads, profileEntries)
+				if want := profileEntries && !taskReader; reads != want {
+					t.Errorf("%s: the broker reads %s: %v, want %v", name, a2aTaskCredentialEndSubject, reads, want)
 				}
 				if publishes {
 					t.Errorf("%s: the broker may publish %s", name, a2aTaskCredentialEndSubject)
+				}
+			case a2aBrokerTaskEndsBusUser:
+				if !reads || publishes {
+					t.Errorf("%s: the task reader reads %s: %v, publishes it: %v", name, a2aTaskCredentialEndSubject, reads, publishes)
 				}
 			default:
 				if publishes {
@@ -252,11 +263,22 @@ func TestTheBrokerRunsTheTaskHalfWheneverItVerifiesTaskCredentials(t *testing.T)
 			if _, ok := revocationEnv(c, credentialProxySessionRevocationsEnvVar); ok != tc.session1 {
 				t.Errorf("%s rendered %v, want %v", credentialProxySessionRevocationsEnvVar, ok, tc.session1)
 			}
-			for name, want := range map[string]string{
+			// Without the session view the task reader's identity, its
+			// token alone; with it, the broker's identity and its token.
+			wantEnv := map[string]string{
 				credentialProxyNATSURLEnvVar: a2aNATSClientURL(agent),
 				a2aNATSCAFileEnv:             a2aNATSCAFile(),
 				a2aBusUserEnv:                a2aBrokerBusUser,
-			} {
+			}
+			wantVolume, wantAudience, otherVolume, wantPath := a2aBusTokenVolume, a2aBusTokenAudience, a2aBrokerTaskEndsTokenVolume, a2aBusTokenPath
+			if !tc.sessionView {
+				wantEnv[a2aBusUserEnv] = a2aBrokerTaskEndsBusUser
+				wantEnv[a2aBusTokenFileEnv] = a2aBrokerTaskEndsTokenPath + "/token"
+				wantVolume, wantAudience, otherVolume, wantPath = a2aBrokerTaskEndsTokenVolume, a2aBrokerTaskEndsTokenAudience, a2aBusTokenVolume, a2aBrokerTaskEndsTokenPath
+			} else if _, ok := revocationEnv(c, a2aBusTokenFileEnv); ok {
+				t.Errorf("%s rendered with the session view", a2aBusTokenFileEnv)
+			}
+			for name, want := range wantEnv {
 				if n := brokerEnvCount(c.Env, name); n != 1 {
 					t.Errorf("%s rendered %d times, want once", name, n)
 				}
@@ -264,21 +286,47 @@ func TestTheBrokerRunsTheTaskHalfWheneverItVerifiesTaskCredentials(t *testing.T)
 					t.Errorf("%s = %q, want %q", name, v, want)
 				}
 			}
-			var token bool
-			for _, v := range spec.Volumes {
-				if v.Name == a2aBusTokenVolume {
-					token = true
+			var token *corev1.Volume
+			for i, v := range spec.Volumes {
+				switch v.Name {
+				case wantVolume:
+					token = &spec.Volumes[i]
+				case otherVolume:
+					t.Errorf("volume %s is projected too", otherVolume)
 				}
 			}
-			if !token {
-				t.Error("no bus token is projected for the revocation process")
+			if token == nil || token.Projected == nil || token.Projected.Sources[0].ServiceAccountToken == nil ||
+				token.Projected.Sources[0].ServiceAccountToken.Audience != wantAudience {
+				t.Errorf("no %s token is projected for the revocation process: %+v", wantAudience, token)
+			}
+			mounted := false
+			for _, m := range c.VolumeMounts {
+				if m.Name == wantVolume && m.MountPath == wantPath {
+					mounted = true
+				}
+				if m.Name == otherVolume {
+					t.Errorf("mount %s is rendered too", otherVolume)
+				}
+			}
+			if !mounted {
+				t.Errorf("%s is not mounted at %s", wantVolume, wantPath)
 			}
 			exec := buildCredentialProxyExecTierDeployment(agent, dep.DeepCopy()).Spec.Template.Spec
 			for _, ec := range exec.Containers {
-				for _, name := range []string{credentialProxyTaskRevocationsEnvVar, credentialProxySessionRevocationsEnvVar, credentialProxyNATSURLEnvVar, a2aBusUserEnv} {
+				for _, name := range []string{credentialProxyTaskRevocationsEnvVar, credentialProxySessionRevocationsEnvVar, credentialProxyNATSURLEnvVar, a2aBusUserEnv, a2aBusTokenFileEnv} {
 					if _, ok := revocationEnv(ec, name); ok {
 						t.Errorf("the exec tier keeps %s", name)
 					}
+				}
+				for _, m := range ec.VolumeMounts {
+					if m.Name == a2aBusTokenVolume || m.Name == a2aBrokerTaskEndsTokenVolume {
+						t.Errorf("the exec tier keeps mount %s", m.Name)
+					}
+				}
+			}
+			for _, v := range exec.Volumes {
+				if v.Name == a2aBusTokenVolume || v.Name == a2aBrokerTaskEndsTokenVolume {
+					t.Errorf("the exec tier keeps volume %s", v.Name)
 				}
 			}
 		})
@@ -298,8 +346,8 @@ func TestTheBrokerRunsNoTaskHalfWithoutTaskCredentials(t *testing.T) {
 			_, dep := brokerWithTaskCredentials(t, false, profiles)
 			spec := dep.Spec.Template.Spec
 			for _, v := range spec.Volumes {
-				if v.Name == a2aBusTokenVolume {
-					t.Error("a bus token is projected")
+				if v.Name == a2aBusTokenVolume || v.Name == a2aBrokerTaskEndsTokenVolume {
+					t.Errorf("bus token %s is projected", v.Name)
 				}
 			}
 			for _, name := range []string{credentialProxyTaskRevocationsEnvVar, credentialProxySessionRevocationsEnvVar, credentialProxyNATSURLEnvVar, a2aBusUserEnv} {
@@ -311,30 +359,68 @@ func TestTheBrokerRunsNoTaskHalfWithoutTaskCredentials(t *testing.T) {
 	}
 }
 
-// The map grants the broker the task credential end subject exactly when it
-// carries a profile entry, and the grant is the last of its subscribe list.
-func TestTheBrokersTaskEndGrantRendersWithProfileEntries(t *testing.T) {
+// With the session view, the map grants the broker the task credential end
+// subject exactly when it carries a profile entry, as the last of its
+// subscribe list, and renders no task reader. Without it, the broker's entry
+// is unchanged and the task reader's own entry carries the subject: on the
+// broker's ServiceAccount and its own audience, subscribing to the subject
+// and its own inbox and publishing on its own inbox, nothing else.
+func TestTheTaskEndGrantRendersOnTheBrokerOrTheTaskReader(t *testing.T) {
 	withOperatorBusPrincipal(t)
 	agent := authMapTestAgent()
-	broker := func(profiles []agentv1alpha1.AgentProfile) []string {
+	auditor := []agentv1alpha1.AgentProfile{testAgentProfile(agent.Namespace, "auditor")}
+	entries := func(profiles []agentv1alpha1.AgentProfile) map[string]a2aAuthMapIdentity {
 		d, err := renderA2AAuthMap(agent, profiles)
 		if err != nil {
 			t.Fatal(err)
 		}
+		out := map[string]a2aAuthMapIdentity{}
 		for _, e := range d.Identities {
-			if e.User == a2aBrokerBusUser {
-				return e.Grants.Subscribe
-			}
+			out[e.User] = e
 		}
-		t.Fatal("no broker entry")
-		return nil
+		return out
 	}
-	if got := broker(nil); !slices.Equal(got, []string{a2aSessionTurnEndSubject, a2aScheduleReplyWildcard}) {
-		t.Errorf("with no profile: subscribe %q", got)
-	}
-	if got := broker([]agentv1alpha1.AgentProfile{testAgentProfile(agent.Namespace, "auditor")}); !slices.Equal(got,
-		[]string{"credential.session.turnend", "credential.schedule.reply.>", "credential.task.end"}) {
-		t.Errorf("with a profile: subscribe %q", got)
+	base := []string{a2aSessionTurnEndSubject, a2aScheduleReplyWildcard}
+	for _, view := range []bool{true, false} {
+		t.Run("session view "+strconv.FormatBool(view), func(t *testing.T) {
+			t.Setenv(a2aSessionClusterViewEnvVar, strconv.FormatBool(view))
+			none := entries(nil)
+			if got := none[a2aBrokerBusUser].Grants.Subscribe; !slices.Equal(got, base) {
+				t.Errorf("with no profile: broker subscribe %q", got)
+			}
+			if _, ok := none[a2aBrokerTaskEndsBusUser]; ok {
+				t.Error("with no profile: the task reader is rendered")
+			}
+			some := entries(auditor)
+			broker := some[a2aBrokerBusUser]
+			if !slices.Equal(broker.Grants.Publish, []string{"credential.schedule.ask.*", "_INBOX.broker.>"}) || broker.Audience != "" {
+				t.Errorf("with a profile: broker publish %q audience %q", broker.Grants.Publish, broker.Audience)
+			}
+			reader, rendered := some[a2aBrokerTaskEndsBusUser]
+			if view {
+				if want := []string{"credential.session.turnend", "credential.schedule.reply.>", "credential.task.end"}; !slices.Equal(broker.Grants.Subscribe, want) {
+					t.Errorf("with a profile: broker subscribe %q", broker.Grants.Subscribe)
+				}
+				if rendered {
+					t.Error("the task reader is rendered with the session view")
+				}
+				return
+			}
+			if !slices.Equal(broker.Grants.Subscribe, base) {
+				t.Errorf("with a profile, no session view: broker subscribe %q", broker.Grants.Subscribe)
+			}
+			if !rendered {
+				t.Fatal("no task reader with a profile and no session view")
+			}
+			want := a2aAuthMapIdentity{
+				ServiceAccount: broker.ServiceAccount, Audience: a2aBrokerTaskEndsTokenAudience,
+				User: "broker-taskends", Account: a2aAccountControl,
+				Grants: a2aAuthMapGrants{Publish: []string{"_INBOX.broker-taskends.>"}, Subscribe: []string{"credential.task.end", "_INBOX.broker-taskends.>"}},
+			}
+			if !reflect.DeepEqual(reader, want) {
+				t.Errorf("the task reader's entry is %+v, want %+v", reader, want)
+			}
+		})
 	}
 	for _, id := range a2aIdentities(agent) {
 		if id.user == a2aBrokerBusUser && slices.Contains(id.subscribe, a2aTaskCredentialEndSubject) {
@@ -382,13 +468,60 @@ func TestAnInstallWithTaskSigningAndNoSessionViewRunsTheTaskHalf(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			reader := false
 			for _, e := range doc.Identities {
-				if e.User == a2aBrokerBusUser {
-					if got := slices.Contains(e.Grants.Subscribe, a2aTaskCredentialEndSubject); got != withProfile {
-						t.Errorf("the broker reads %s: %v, want %v", a2aTaskCredentialEndSubject, got, withProfile)
+				switch e.User {
+				case a2aBrokerBusUser:
+					if slices.Contains(e.Grants.Subscribe, a2aTaskCredentialEndSubject) {
+						t.Errorf("the broker reads %s with no session view", a2aTaskCredentialEndSubject)
 					}
+				case a2aBrokerTaskEndsBusUser:
+					reader = slices.Contains(e.Grants.Subscribe, a2aTaskCredentialEndSubject) && e.Audience == a2aBrokerTaskEndsTokenAudience
+				}
+			}
+			if reader != withProfile {
+				t.Errorf("the task reader reads %s: %v, want %v", a2aTaskCredentialEndSubject, reader, withProfile)
+			}
+			for _, v := range dep.Spec.Template.Spec.Volumes {
+				if v.Name == a2aBusTokenVolume {
+					t.Error("the broker identity's token is mounted with no session view")
 				}
 			}
 		})
+	}
+}
+
+// The callout is started with every extra audience a map entry is keyed on:
+// a token for the task reader's audience is otherwise refused before the
+// map is read.
+func TestTheCalloutAcceptsTheTaskReadersAudience(t *testing.T) {
+	t.Setenv(a2aSessionClusterViewEnvVar, "false")
+	withOperatorBusPrincipal(t)
+	agent := authMapTestAgent()
+	dep := buildA2ACalloutDeployment(agent, "", 1)
+	var extras []string
+	for _, c := range dep.Spec.Template.Spec.Containers {
+		for _, e := range c.Env {
+			if e.Name == "A2A_TOKEN_EXTRA_AUDIENCES" {
+				extras = strings.Split(e.Value, ",")
+			}
+		}
+	}
+	d, err := renderA2AAuthMap(agent, []agentv1alpha1.AgentProfile{testAgentProfile(agent.Namespace, "auditor")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := false
+	for _, e := range d.Identities {
+		if e.Audience == "" {
+			continue
+		}
+		seen = true
+		if !slices.Contains(extras, e.Audience) {
+			t.Errorf("entry %q is keyed on audience %q, which the callout's extra audiences %q leave out", e.User, e.Audience, extras)
+		}
+	}
+	if !seen {
+		t.Fatal("no entry keyed on an extra audience was rendered")
 	}
 }

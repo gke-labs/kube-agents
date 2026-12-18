@@ -3865,7 +3865,7 @@ spec:
   template:
     metadata:
       annotations:
-        a2a.kubeagents.x-k8s.io/identity-map-schema: "10"
+        a2a.kubeagents.x-k8s.io/identity-map-schema: "11"
       labels:
         app: platformagent-a2a-callout
         app.kubernetes.io/instance: kubeagents-system-platformagent
@@ -3900,6 +3900,8 @@ spec:
               value: identities.json
             - name: A2A_TOKEN_AUDIENCE
               value: a2a-bus
+            - name: A2A_TOKEN_EXTRA_AUDIENCES
+              value: a2a-bus-broker-taskends
             - name: A2A_TASK_CREDENTIAL_MAX_LIFETIME
               value: 6h0m0s
             - name: A2A_RESERVED_PRINCIPALS

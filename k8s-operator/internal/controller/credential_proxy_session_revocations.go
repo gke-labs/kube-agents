@@ -62,6 +62,19 @@ const (
 	// (gke-labs/kube-agents#9149).
 	a2aBrokerBusUser = "broker"
 
+	// a2aBrokerTaskEndsBusUser is the user of the broker's task credential
+	// end reader (brokerTaskEndsIdentity), and its inbox prefix: the
+	// revocation process's identity on an install without the session view.
+	a2aBrokerTaskEndsBusUser = "broker-taskends"
+
+	// a2aBrokerTaskEndsTokenAudience is that identity's token audience,
+	// which keys its entry beside the broker's ServiceAccount, and
+	// a2aBrokerTaskEndsTokenVolume and a2aBrokerTaskEndsTokenPath where the
+	// broker container mounts the token.
+	a2aBrokerTaskEndsTokenAudience = agentv1alpha1.A2ABrokerTaskEndsBusTokenAudience
+	a2aBrokerTaskEndsTokenVolume   = "a2a-bus-token-broker-taskends"            // #nosec G101 -- Volume name, not a credential
+	a2aBrokerTaskEndsTokenPath     = "/var/run/secrets/a2a-bus-broker-taskends" // #nosec G101 -- Mount path, not a credential
+
 	// a2aScheduleAskWildcard and a2aScheduleReplyWildcard are
 	// lib.ScheduleAskWildcard and lib.ScheduleReplyWildcard (cron epic #4685,
 	// piece 4): the broker asks the gateway to serve a schedule tool call on
@@ -133,6 +146,42 @@ func brokerBusIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentit
 	}
 }
 
+// brokerTaskEndsIdentity is the broker's task credential end reader: the
+// revocation process's identity on an install where the broker verifies task
+// credentials without the session view (credentialProxyTaskReaderOnly). Keyed
+// on the broker's ServiceAccount and its own token audience, so the callout
+// resolves the token the broker container mounts there to this entry and not
+// to brokerBusIdentity. It subscribes to the task credential end subject and
+// its own inbox, and publishes on its own inbox alone.
+func brokerTaskEndsIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity {
+	return a2aIdentity{
+		user:    a2aBrokerTaskEndsBusUser,
+		account: a2aAccountControl,
+		comment: "the broker's task credential end reader, on an install without the session view: " +
+			"its revocation process subscribes to the task credential end subject and nothing else.",
+		auth:           a2aAuthCallout,
+		serviceAccount: a2aServiceAccountName(ns, agentServiceAccountName(agent)),
+		audience:       a2aBrokerTaskEndsTokenAudience,
+		publish: []string{
+			// Its own inbox, the one every principal's publish list names.
+			"_INBOX.broker-taskends.>",
+		},
+		subscribe: []string{
+			a2aTaskCredentialEndSubject,
+			"_INBOX.broker-taskends.>",
+		},
+	}
+}
+
+// brokerTaskEndsIdentityFor is brokerTaskEndsIdentity, or false where
+// brokerBusIdentityFor leaves the broker's entry out, for its reason.
+func brokerTaskEndsIdentityFor(agent *agentv1alpha1.PlatformAgent, ns string) (a2aIdentity, bool) {
+	if _, ok := brokerBusIdentityFor(agent, ns); !ok {
+		return a2aIdentity{}, false
+	}
+	return brokerTaskEndsIdentity(agent, ns), true
+}
+
 // brokerBusIdentityFor is brokerBusIdentity, or false when
 // the broker's ServiceAccount is one another principal is keyed on, or one
 // every pod naming none runs as. spec.security.serviceAccountName names the
@@ -187,6 +236,15 @@ func credentialProxyTaskRevocationsEnabled(profiles credentialProxyProfileConfig
 	return profiles.enabled() && profiles.TaskSigningPublic != ""
 }
 
+// credentialProxyTaskReaderOnly says the revocation process runs its task
+// half alone under brokerTaskEndsIdentity: the broker verifies task
+// credentials and the install has no session view, so the broker carries no
+// session role and mounts no token for its full identity. The map renders
+// the task reader's entry on the same condition (renderA2AAuthMapHeld).
+func credentialProxyTaskReaderOnly(agent *agentv1alpha1.PlatformAgent, profiles credentialProxyProfileConfig) bool {
+	return credentialProxyTaskRevocationsEnabled(profiles) && !a2aSessionClusterViewEnabled(agent)
+}
+
 // credentialProxyRevocationsProcessEnabled says the broker runs the
 // revocation process at all: for session credentials, task credentials, or
 // both.
@@ -202,7 +260,16 @@ func credentialProxyTaskRevocationsEnv(agent *agentv1alpha1.PlatformAgent, profi
 		return nil
 	}
 	env := []corev1.EnvVar{{Name: credentialProxyTaskRevocationsEnvVar, Value: "1"}}
-	if !credentialProxySessionRevocationsEnabled(agent, profiles) {
+	switch {
+	case credentialProxyTaskReaderOnly(agent, profiles):
+		// The task reader's identity: its user, and its token.
+		env = append(env,
+			corev1.EnvVar{Name: credentialProxyNATSURLEnvVar, Value: a2aNATSClientURL(agent)},
+			a2aNATSCAFileEnvVar(),
+			corev1.EnvVar{Name: a2aBusUserEnv, Value: a2aBrokerTaskEndsBusUser},
+			corev1.EnvVar{Name: a2aBusTokenFileEnv, Value: a2aBrokerTaskEndsTokenPath + "/" + a2aBusTokenFile},
+		)
+	case !credentialProxySessionRevocationsEnabled(agent, profiles):
 		env = append(env, credentialProxySessionRevocationsEnv(agent)[1:]...)
 	}
 	return env
@@ -236,7 +303,7 @@ func credentialProxySessionRevocationsEnv(agent *agentv1alpha1.PlatformAgent) []
 // withCredentialProxySessionRevocations mounts the projected bus token and
 // the bus CA into the broker container. The check socket needs no volume: it
 // is in the container's own credential-proxy-runtime emptyDir.
-func withCredentialProxySessionRevocations(agent *agentv1alpha1.PlatformAgent, spec *corev1.PodSpec) {
+func withCredentialProxySessionRevocations(agent *agentv1alpha1.PlatformAgent, spec *corev1.PodSpec, taskReaderOnly bool) {
 	// The CA bundle is created later in the pass than this Deployment
 	// (ensureA2ANATSTLS, in reconcileA2A), so its volume is optional, as the
 	// platform-agent pod's is: on a pass that stops before the bus exists
@@ -244,12 +311,20 @@ func withCredentialProxySessionRevocations(agent *agentv1alpha1.PlatformAgent, s
 	// bus, so it stays unsubscribed and every session credential is refused.
 	ca := a2aNATSCABundleVolume(agent)
 	ca.ConfigMap.Optional = ptr.To(true)
-	spec.Volumes = append(spec.Volumes, a2aBusTokenVolumeSource(), ca)
+	// The task reader alone mounts its own token, and not the broker
+	// identity's (credentialProxyTaskReaderOnly).
+	token, mount := a2aBusTokenVolumeSource(), a2aBusTokenVolumeMount()
+	if taskReaderOnly {
+		token.Name = a2aBrokerTaskEndsTokenVolume
+		token.Projected.Sources[0].ServiceAccountToken.Audience = a2aBrokerTaskEndsTokenAudience
+		mount = corev1.VolumeMount{Name: a2aBrokerTaskEndsTokenVolume, MountPath: a2aBrokerTaskEndsTokenPath, ReadOnly: true}
+	}
+	spec.Volumes = append(spec.Volumes, token, ca)
 	for i := range spec.Containers {
 		c := &spec.Containers[i]
 		if c.Name != credentialProxyContainerName {
 			continue
 		}
-		c.VolumeMounts = append(c.VolumeMounts, a2aBusTokenVolumeMount(), a2aNATSCABundleMount())
+		c.VolumeMounts = append(c.VolumeMounts, mount, a2aNATSCABundleMount())
 	}
 }

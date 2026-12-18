@@ -8941,13 +8941,51 @@ Mutation(
     Mutation(
         "A3-task-end-read-left-out-of-the-profiles-map",
         "a2a/authcallout/testdata/rendered-identity-map-profiles.json",
-        ('          "credential.schedule.reply.>",\n          "credential.task.end"\n',
-         '          "credential.schedule.reply.>"\n'),
+        ('        "subscribe": [\n          "credential.task.end",\n          "_INBOX.broker-taskends.>"\n',
+         '        "subscribe": [\n          "_INBOX.broker-taskends.>"\n'),
         "test_A3_the_rendered_maps_grant_the_task_end_read_with_profiles_alone",
-        "render the map without the broker's task credential end read, the "
-        "subject the session half never needed. A broker verifying task "
-        "credentials is then refused the subscription, and no task's end "
-        "reaches it",
+        "render the map without the task reader's credential end read, its "
+        "one subject. A broker verifying task credentials is then refused "
+        "the subscription, and no task's end reaches it",
+    ),
+    Mutation(
+        "A3-task-reader-reads-the-session-ends-too",
+        "k8s-operator/internal/controller/credential_proxy_session_revocations.go",
+        ("\t\tsubscribe: []string{\n\t\t\ta2aTaskCredentialEndSubject,\n",
+         "\t\tsubscribe: []string{\n\t\t\ta2aTaskCredentialEndSubject,\n\t\t\ta2aSessionTurnEndSubject,\n"),
+        "test_A3_the_task_reader_holds_the_task_end_read_and_its_inbox_alone",
+        "let the task reader read the session turn ends as well, for a later "
+        "session half on the same identity. It then holds a subject its "
+        "install never uses",
+    ),
+    Mutation(
+        "A3-task-reader-publishes-the-schedule-asks",
+        "k8s-operator/internal/controller/credential_proxy_session_revocations.go",
+        ("\t\t\t// Its own inbox, the one every principal's publish list names.\n\t\t\t\"_INBOX.broker-taskends.>\",",
+         "\t\t\t// Its own inbox, the one every principal's publish list names.\n\t\t\ta2aScheduleAskWildcard,\n\t\t\t\"_INBOX.broker-taskends.>\","),
+        "test_A3_the_task_reader_holds_the_task_end_read_and_its_inbox_alone",
+        "give the task reader the schedule asks, so the relay could run on it. "
+        "Its token then writes schedule requests on an install with no session role",
+    ),
+    Mutation(
+        "A3-task-reader-install-mounts-the-broker-token",
+        "k8s-operator/internal/controller/credential_proxy_session_revocations.go",
+        ("\tif taskReaderOnly {\n\t\ttoken.Name = a2aBrokerTaskEndsTokenVolume",
+         "\tif false {\n\t\ttoken.Name = a2aBrokerTaskEndsTokenVolume"),
+        "test_A3_without_the_session_view_the_broker_pod_mounts_the_task_readers_token_alone",
+        "mount the broker identity's token for the task half too, one volume "
+        "fewer. The broker pod then holds the full broker identity on an "
+        "install that needs only the task end read",
+    ),
+    Mutation(
+        "A3-broker-gains-the-task-read-without-the-session-view",
+        "k8s-operator/internal/controller/platformagent_a2a_authmap.go",
+        ("\t\tid = withBrokerTaskEnds(id, profileEntries && sessionView)",
+         "\t\tid = withBrokerTaskEnds(id, profileEntries)"),
+        "test_A3_with_the_session_view_the_broker_gains_the_task_end_read_alone",
+        "grant the broker the task subscribe whatever the session view, as "
+        "before the task reader. Two identities on one install then read the "
+        "task ends",
     ),
     Mutation(
         "A3-broker-bus-user-not-rendered",

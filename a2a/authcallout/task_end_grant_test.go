@@ -10,7 +10,8 @@ import (
 )
 
 // A task credential's end (lib.TaskCredentialEndSubject): the dispatcher is
-// its one writer and the broker principal its one reader, measured on a
+// its one writer and one broker principal its one reader (the task reader's
+// own entry where the map renders it, else the broker), measured on a
 // server running the shipped nats.conf and the fullest rendered map. Every
 // other principal publishing it is refused (sys, in its own account, is
 // heard by no one), and no principal but the broker may subscribe to it.
@@ -18,14 +19,19 @@ func TestOnlyTheDispatcherReachesTheBrokerWithTaskCredentialEnds(t *testing.T) {
 	t.Parallel()
 	h, others := connectEveryRenderedPrincipal(t)
 
-	var reader, writer *scheduledReportsPrincipal
+	var reader, writer, broker *scheduledReportsPrincipal
 	for i := range others {
 		switch others[i].name {
 		case "broker":
+			broker = &others[i]
+		case "broker-taskends":
 			reader = &others[i]
 		case "dispatcher":
 			writer = &others[i]
 		}
+	}
+	if reader == nil {
+		reader = broker
 	}
 	if reader == nil || writer == nil {
 		t.Fatalf("the render lacks the broker (%v) or the dispatcher (%v)", reader != nil, writer != nil)
@@ -47,7 +53,7 @@ func TestOnlyTheDispatcherReachesTheBrokerWithTaskCredentialEnds(t *testing.T) {
 	}
 
 	for _, p := range others {
-		if p.name == "broker" || p.name == "dispatcher" {
+		if p.name == reader.name || p.name == "dispatcher" {
 			continue
 		}
 		t.Run(p.name, func(t *testing.T) {
@@ -94,5 +100,41 @@ func TestOnlyTheDispatcherReachesTheBrokerWithTaskCredentialEnds(t *testing.T) {
 	case got := <-heard:
 		t.Fatalf("the broker also heard %q", got)
 	case <-time.After(500 * time.Millisecond):
+	}
+}
+
+// The task reader (broker-taskends, keyed on the broker's ServiceAccount
+// and its own token audience) reads the task credential end subject and its
+// own inbox, publishes its own inbox, and nothing else; the broker's own
+// token still resolves to the broker.
+func TestTheTaskReaderReadsTaskCredentialEndsAlone(t *testing.T) {
+	t.Parallel()
+	_, others := connectEveryRenderedPrincipal(t)
+	var reader *scheduledReportsPrincipal
+	for i := range others {
+		if others[i].name == "broker-taskends" {
+			reader = &others[i]
+		}
+	}
+	if reader == nil {
+		t.Fatal("the render carries no task reader")
+	}
+	checkPublish(t, reader.nc, reader.v, map[string]bool{
+		"_INBOX.broker-taskends.x":     false,
+		lib.TaskCredentialEndSubject:   true,
+		lib.SessionTurnEndSubject:      true,
+		lib.ScheduleAskPrefix + "pod-a": true,
+		"_INBOX.broker.x":              true,
+		"a2a.tasks.t.x.in":             true,
+	})
+	for _, subject := range []string{lib.SessionTurnEndSubject, lib.ScheduleReplyWildcard, "_INBOX.broker.>", "credential.>", "a2a.>", ">"} {
+		if !subscribeRefused(t, reader.nc, reader.v, subject) {
+			t.Errorf("the task reader may subscribe to %s", subject)
+		}
+	}
+	for _, subject := range []string{lib.TaskCredentialEndSubject, "_INBOX.broker-taskends.>"} {
+		if subscribeRefused(t, reader.nc, reader.v, subject) {
+			t.Errorf("the task reader may not subscribe to %s", subject)
+		}
 	}
 }
