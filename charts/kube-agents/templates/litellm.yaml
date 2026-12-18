@@ -539,10 +539,10 @@ spec:
       {{- if $combinedTrust }}
       initContainers:
         # Writes the image's own CA bundle followed by the proxy's and the
-        # openai_compatible server's, whichever are set, into one file, on a
-        # volume the gateway mounts read-only. Naming a private bundle alone in
-        # SSL_CERT_FILE would replace the public roots, and the root filesystem
-        # is read-only. A missing proxy bundle (that Secret is optional) leaves
+        # openai_compatible server's (only with trustCAProcessWide), whichever
+        # are set, into one file, on a volume the gateway mounts read-only.
+        # Naming a private bundle alone in SSL_CERT_FILE would replace the
+        # public roots, and the root filesystem is read-only. A missing proxy bundle (that Secret is optional) leaves
         # it out of the file and says so in this container's log; model calls
         # through the proxy then fail on its certificate.
         - name: outbound-ca-trust
@@ -658,13 +658,14 @@ spec:
             {{- end }}
             {{- if $combinedTrust }}
             # The proxy's CA bundle (platformAgent.proxy.caBundleRef) and the
-            # openai_compatible server's, beside the public roots: the one file
-            # the outbound-ca-trust init container writes. Both names, measured
-            # in this image: httpx, aiohttp and the completion calls read
-            # SSL_CERT_FILE, which the image itself sets to its own bundle;
+            # openai_compatible server's (only with trustCAProcessWide), beside
+            # the public roots: the one file the outbound-ca-trust init container
+            # writes. Both names, measured in this image: httpx, aiohttp and the
+            # completion calls read SSL_CERT_FILE, which the image itself sets
+            # to its own bundle;
             # requests, which google-auth uses, reads REQUESTS_CA_BUNDLE only.
             # LiteLLM's generateContent routes reach the server through this
-            # file, not ssl_verify (#8637).
+            # file, not ssl_verify (#8637), so only with trustCAProcessWide.
             - name: SSL_CERT_FILE
               value: /etc/kube-agents/outbound-ca-trust/ca-bundle.pem
             - name: REQUESTS_CA_BUNDLE

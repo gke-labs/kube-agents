@@ -518,7 +518,7 @@ including `/v1`) are required, and the render fails without them. Set
   bundle that signs the server's certificate. It is mounted read-only at
   `/etc/litellm/openai-compatible-ca/` and set as `ssl_verify` on this
   provider's model entries only, so it replaces the public roots for this
-  endpoint and no other. LiteLLM's Gemini-native routes (`generateContent`,
+  endpoint and no other, apart from the OAuth2 token URL. LiteLLM's Gemini-native routes (`generateContent`,
   which core-agent calls) forward no `ssl_verify`, so with this alone
   core-agent can't reach the server.
 - **Trusting the CA process-wide.** `litellm.openaiCompatible.trustCAProcessWide`

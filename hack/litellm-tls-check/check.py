@@ -151,7 +151,8 @@ def render(chart: pathlib.Path) -> list[dict]:
         "--set", f"litellm.openaiCompatible.egressCIDRs={{{SERVER_HOST}/32}}",
         "--set", f"litellm.openaiCompatible.caBundleSecretRef.name={CA_SECRET}",
     ]
-    if PROCESS_WIDE_VALUE in (chart / "values.yaml").read_text(encoding="utf-8"):
+    values = yaml.safe_load((chart / "values.yaml").read_text(encoding="utf-8")) or {}
+    if PROCESS_WIDE_VALUE in ((values.get("litellm") or {}).get("openaiCompatible") or {}):
         cmd += ["--set", f"litellm.openaiCompatible.{PROCESS_WIDE_VALUE}=true"]
     result = run(cmd)
     if result.returncode != 0:
