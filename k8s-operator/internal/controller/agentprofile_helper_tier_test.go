@@ -26,8 +26,9 @@ import (
 // The helper profiles, helpers and helpers-cluster, take scheduled work only
 // as scripts. The CRD holds the built-in tier name unattended to scriptsOnly;
 // the gateway hands a scheduled run's children to a profile listing any tier
-// of the unattended mode (#9769), so the operator refuses a helper profile
-// without scriptsOnly that lists a Tier of that mode under another name.
+// of the unattended mode (#9769), or setting spec.scheduledChildren Accept
+// (#9485), so the operator refuses a helper profile without scriptsOnly that
+// lists a Tier of that mode under another name or sets Accept.
 
 const helperTierRefusalWords = "a helper profile takes scheduled work only as scripts"
 
