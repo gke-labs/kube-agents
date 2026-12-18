@@ -875,13 +875,6 @@ FIXTURE_NOT_READY = {
         "github.com GitOps repository runs its minter for each unit, so no CI tier "
         "can run it; run it by hand against such an install"
     ),
-    # Reads seeded-requests/report-renderer on seeded-a, which this case's
-    # fixture plants. Pool projects get it from the fleet postsubmit after merge.
-    "obtainability-no-cpu-request": (
-        "#6003: needs the seeded-requests plant applied on each pool project; un-parked, "
-        "with `suite: validated-capabilities` and `suite_part: 2` restored, once a "
-        "reconcile report and a scan read no-cpu-request-workload healthy"
-    ),
 }
 
 # Cases graded by the judge alone. The OutcomeValidity >= 0.7 fallback in
