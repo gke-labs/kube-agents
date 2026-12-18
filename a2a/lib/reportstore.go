@@ -63,6 +63,13 @@ type ReportRecord struct {
 	// a read can check the row it got is the one it asked for.
 	ChatID   string `json:"chat_id"`
 	ThreadID string `json:"thread_id"`
+	// MessageID is the id of the message the report was posted as, as the
+	// chat backend's post returned it; "" when the report was kept with
+	// none, and on a row written before the field existed. The gateway
+	// reads it for one question alone: whether a click on a choice marked
+	// chatmsg.Choice.NewestOnly was made on the post of the thread's newest
+	// report. The report a turn carries is never chosen by it.
+	MessageID string `json:"message_id,omitempty"`
 	// Epoch is the gateway term that wrote the row, which fences a deposed
 	// gateway's write as a session record's epoch does. Zero when the
 	// writer runs unelected.

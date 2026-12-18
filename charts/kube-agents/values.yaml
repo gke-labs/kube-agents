@@ -39,6 +39,9 @@
 # PlatformAgent's spec.schedules.unattendedWrites carries the requester's user name in
 # setBy, and the web console changes no entry. The operator uses an entry of that list
 # only when it saw the entry arrive while this policy was in the cluster as it ships.
+# And templates/unattended-writes-record-admission-policy.yaml: only the operator's
+# ServiceAccount adds, changes or removes the PlatformAgent's status.unattendedWrites, the
+# operator's record of that list.
 #
 # What the policies do and do not enforce is in the header of
 # templates/agent-rbac-admission-policy.yaml. Read it before relying on them:
@@ -548,8 +551,10 @@ litellm:
   # router_settings.fallbacks entry for every primary alias. A fallback is
   # visible in the x-litellm-attempted-fallbacks response header. The fallback
   # alias carries this reasoning_effort and never the Gemini thinking key, which
-  # the primary aliases keep. Chart-only; the kustomize dev base carries no such
-  # key.
+  # the primary aliases keep. It always serves the primary's model: no value
+  # here renders a fallback to another model, which the agent cannot see, or
+  # to a smaller one, a degraded mode (site: inference-gateway page, "Fallback
+  # alias and parameter dropping"). Chart-only; the kustomize dev base carries no such key.
   fallback:
     modelName: ""
     reasoningEffort: ""
@@ -1809,8 +1814,9 @@ platformAgent:
     # while this key is above 0. Above 0, with
     # INCIDENT_TRIAGE_OPEN_PULL_REQUEST "true", it also has the credential
     # broker keep its listing of the install's open pull requests, which the
-    # count reads, unless CREDENTIAL_PROXY_VCS_PROPOSAL_LISTING in env above
-    # says off. The site's chatops page, "Limiting the open triage pull
+    # count reads and which the broker keeps anyway where its readings sweep
+    # runs (the default), unless CREDENTIAL_PROXY_VCS_PROPOSAL_LISTING in env
+    # above says off. The site's chatops page, "Limiting the open triage pull
     # requests", has the rules.
     incidentMaxOpenPullRequests: 0
     # Eval installs only: true renders KUBEAGENTS_EVAL_RUN_TAGS=1 into
@@ -2504,7 +2510,13 @@ platformAgent:
     # -a2a-session-signing-key, -a2a-cap-signing-key, -a2a-mcp-token, -a2a-inject, -a2a-door,
     # -kube-proxy-tls, -credential-proxy-control or -profile-identities, a
     # name of the form <name>-inference-key-<class> or <name>-bus-run-<run>,
-    # and litellm-caller-keys. Empty, the default,
+    # and litellm-caller-keys. It may name the shared credentials Secret
+    # platform-agent-secrets, but none of these keys of it: API_SERVER_KEY,
+    # SESSION_KV_API_KEY, SESSION_KV_SALT, SANDBOX_SSH_PRIVATE_KEY,
+    # SANDBOX_SSH_PUBLIC_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY,
+    # OPENAI_API_KEY, OPENAI_COMPATIBLE_API_KEY, SLACK_BOT_TOKEN,
+    # SLACK_APP_TOKEN, TEAMS_APP_ID and TEAMS_APP_PASSWORD. The rule reads that
+    # Secret by this name only. Empty, the default,
     # turns on none. An item turns a server on only on a broker image that
     # serves the server it names; the operator mounts the key on each image. In this
     # tree, no code outside the operator, the chart, the tests and the docs

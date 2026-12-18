@@ -165,6 +165,10 @@ Three steps, in three releases:
    A second condition of this step is the newer-to-older test of row 3; the list of other pairs
    below states it, with the time of the two rollback runs beside it: before the change that adds
    the opt-in list merged.
+   A third condition of this step is the guard on the operator's record of the
+   opt-in list: the mint does not ship before the admission policy
+   `kube-agents-unattended-writes-record` on `platformagents/status` lets only the ServiceAccount
+   of the operator change `status.unattendedWrites`.
    For the ConfigMap of the mounted table (row 4), an admission policy of the chart admits a create
    and a change of that ConfigMap only for the operator's ServiceAccount, with the garbage
    collector's exception of the built-in schedule policy. The operator renders the table only where

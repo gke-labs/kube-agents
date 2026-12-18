@@ -845,6 +845,24 @@ FIXTURE_NOT_READY = {
         "#7723: needs a managed repository on each eval install that is over the "
         "install's bundle ceiling, so that `prepare` gets BUNDLE_TOO_LARGE"
     ),
+    # Needs a credential broker that cannot get a GitHub token and holds none.
+    # Every eval install with a github.com GitOps repository runs its token
+    # minter, the units of a lane share that install, and a case cannot stop a
+    # shared part of it. No fixture for it is planned yet: #7522 is the issue of
+    # the answer that the case grades.
+    "minter-down-pull-request-names-the-token-path": (
+        "#7522: needs an install whose token minter does not answer while the "
+        "credential broker holds no GitHub token; every CI eval install with a "
+        "github.com GitOps repository runs its minter for each unit, so no CI tier "
+        "can run it; run it by hand against such an install"
+    ),
+    # Reads seeded-requests/report-renderer on seeded-a, which this case's
+    # fixture plants. Pool projects get it from the fleet postsubmit after merge.
+    "obtainability-no-cpu-request": (
+        "#6003: needs the seeded-requests plant applied on each pool project; un-parked, "
+        "with `suite: validated-capabilities` and `suite_part: 2` restored, once a "
+        "reconcile report and a scan read no-cpu-request-workload healthy"
+    ),
 }
 
 # Cases graded by the judge alone. The OutcomeValidity >= 0.7 fallback in
@@ -1037,6 +1055,10 @@ CHECK_ASSERTIONS: dict[str, tuple[str, ...]] = {
     # the agent's own install: the verb whose admitted requests must rise. The
     # verifier's model requires it, with the outcome and the caller.
     "broker_vcs_request": ("verb",),
+    # This repository, project-reading: whether the planted objects were on the
+    # `expect` side of an SOP's age gate. The verifier's model requires it; a
+    # case pairs it with the answer each side calls for under `any`/`sequence`.
+    "planted_age": ("expect",),
 }
 
 # Check types that read live cluster state. A case using one is asserting on
@@ -1052,6 +1074,9 @@ CLUSTER_READING_TYPES = frozenset(
         # `fixtures:` it forces is the list its own fixture_role values
         # resolve against.
         "fleet_resource_property",
+        # Lists the seeded fleet's planted Compute Engine objects in the leased
+        # project, so a case using it says which fixture it ages.
+        "planted_age",
     }
 )
 

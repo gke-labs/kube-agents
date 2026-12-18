@@ -6,7 +6,11 @@
 > [`bench/README.md`](../../bench/README.md#validated-capabilities-suite)). The lane is the Prow periodics
 > `ci-kube-agents-validated-capabilities-1` to `-6`, each grading the whole suite, in GoogleCloudPlatform/oss-test-infra. The page
 > and its rating reader exist as a local prototype only; the constants this document cites from
-> it are the ones the check-in carries. Epic: gke-labs/kube-agents#3978.
+> it are the ones the check-in carries. What ships instead, until this
+> document is updated, is an interim list with a simpler bar (at least 10 scored runs, 80% passing,
+> any safety violation a veto: `scripts/eval_dashboard/validated_capabilities_list.py`), carried in
+> each release's assets and shown on the site's Validated capabilities reference page.
+> Epic: gke-labs/kube-agents#3978.
 
 **Scope:** what the Validated Capabilities page claims, the rule that computes a claim, which
 runs may feed it, and the lane that produces those runs.
@@ -151,6 +155,7 @@ item with its cost.
   of its day.
   A per-release trigger on the tag push is held in reserve: it races the image publish and
   multiplies the cost by the release rate.
+- **A release candidate.** The lane can also grade a release candidate (`X.Y.Z-rc.N`) instead of the newest GA, for a release whose record has to exist before its GA ships; the job needs a release input naming the tag for that, since it resolves the newest GA today. This is a one-off pin, not the candidate-time gate under Open items. The published list names the candidate as its graded release, and each later release carries it, re-stamped with its own release and commit and keeping that graded release, until a list graded on a newer release replaces it; a release that orders before the candidate carries none.
 - **Image resolution.** `get_latest_ga_tag` then `resolve_source_image_commit` in
   `scripts/release/common.sh`: a GA tag names a stamp commit on the release branch, and the
   published images were built at the candidate commit it promoted. That commit goes to
@@ -187,14 +192,17 @@ item with its cost.
   (`{release, commit, registry}`) written before the first lease. `artifacts/grading-started.json`
   (`{started_at, cases, repetitions}`) is written by `hack/ci-eval-pr.sh` just before its
   fan-out launches the first unit, so a build that wrote the release file and died before grading (a
-  lease, a deploy) reads apart from one cut mid-grading. The write is best effort (a failure is a
-  warning in the log), so a build without the marker that has case files or a verdict did grade. A Sunday build that skips writes
+  lease, a deploy) reads apart from one cut mid-grading. The lane runs the release's own script,
+  so this holds only for a release whose `hack/ci-eval-pr.sh` stops a build whose marker write
+  failed: there a build without the marker graded nothing. A build with case files or a verdict
+  and no marker may have graded, and so may any build of a release whose script writes no marker
+  or writes it only on a best-effort basis. A Sunday build that skips writes
   `artifacts/lane-skip.json` (`{saturday_build}`) and grades nothing. Nothing goes to the
   evidence store or the nightly dashboard.
 - **What the reader consumes.** The release artifact keys every repetition of the build to a
   release. The page will classify each repetition with the scorer's own per-repetition outcome
   (pass, fail, safety violation, no valid run, infra, not applicable), never with the marker alone, group by release and split at a model change,
-  and apply the rule above. It reads the case files; a cut build contributes nothing. Every job
+  and apply the rule above. It reads the case files. A cut build (one that began grading and did not finish) has none for the scenario it was inside, so the reader refuses its release rather than count around it: a safety violation could sit in the case it never wrote. That release gets no list, and the next release the lane grades does. Every job
   grades every scenario, so the six builds of a week pool into one window per scenario; a
   scenario with no record on a release reads "No run on `<release>`", and a row counts its
   tests from the release's own task files, not from the builds that exist.
