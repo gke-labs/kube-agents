@@ -266,9 +266,11 @@ _(Example: `git add config/manifest.yaml && git commit -m "feat(fleet): provisio
 Do not hand-write or remove `app.kubernetes.io/created-by: kube-agents` or
 `attribution.kubeagents.x-k8s.io/*` keys; `submit` adds the attribution keys.
 If a reviewer asks to remove them, answer that whoever runs the install can
-turn them off in the PlatformAgent's `spec.deployment.env`; never turn them off
-yourself. A key removed by hand comes back on the next round that changes the
-object, as the annotation if an earlier round created the object.
+turn them off in the PlatformAgent's `spec.deployment.env`, and link
+<https://kubeagents.dev/reference/attribution/#objects-in-agent-pull-requests>,
+which names the entry; never turn them off yourself. A key removed by hand
+comes back on the next round that changes the object, as the annotation if an
+earlier round created the object.
 
 Committing here is optional. Uncommitted changes **to files the copy already
 tracks** are recorded as a single revision under the `--title` you pass when you
