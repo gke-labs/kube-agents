@@ -36,7 +36,9 @@ import (
 // host that is an IP address (`[::1]`) and a host that keeps a character
 // outside ASCII once lowercased. That keeps Python's address parser and its
 // Unicode lowercasing out of Go. A bracketed host in the other form urlsplit
-// reads, `[v<hex>.<name>]`, has its key.
+// reads, `[v<hex>.<name>]`, has its key, with its `v` in either case: the
+// broker runs on the credential-proxy image's Python 3.14, which reads a
+// capital `V` there, and Python 3.12 does not.
 //
 // testdata/managed_repo_broker_keys.json holds the two copies together: this
 // package's test and TestRepositoryKeysMatchTheOperator in
@@ -86,8 +88,9 @@ var (
 	// `host:port/path` or an scp remote that names a port.
 	brokerKeyPort = regexp.MustCompile(`(?i)^(?:[a-z][a-z0-9+.-]*://(?:[^/@]+@)?[^/:]+:\p{Nd}+(?:/|$)|[^/@:]+:\p{Nd}+(?:/|$)|[^/@]+@[^/:]+:\p{Nd}+/[^/]+/)`)
 	// brokerKeyFutureAddress is the one bracketed host Python's urlsplit
-	// reads that is not an IP address (urllib.parse _check_bracketed_host).
-	brokerKeyFutureAddress = regexp.MustCompile(`^v[a-fA-F0-9]+\..+$`)
+	// reads that is not an IP address (urllib.parse _check_bracketed_host,
+	// as of Python 3.13).
+	brokerKeyFutureAddress = regexp.MustCompile(`^[vV][a-fA-F0-9]+\..+$`)
 	// brokerKeyTraversal are repo_ref.py TRAVERSAL_SEGMENTS.
 	brokerKeyTraversal = map[string]bool{".": true, "..": true, brokerKeyGitSuffix: true}
 	// brokerKeyKnownHosts are repo_ref.py KNOWN_HOSTS, the hosts a schemeless
