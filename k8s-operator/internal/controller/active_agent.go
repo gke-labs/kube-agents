@@ -25,12 +25,13 @@ import (
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
 
-// The operator runs one PlatformAgent per namespace (#9261). When a namespace
-// holds more than one (possible with the admission webhook off, as the chart
-// ships it), the oldest is the active agent and every newer one is parked
-// (platformagent_park.go): it renders nothing, and nothing else in the
-// operator sees it. Every place that resolves "the agent in this namespace"
-// goes through activeAgentOf, so the answer is the same everywhere.
+// The operator runs one PlatformAgent per cluster. When there is more than
+// one (possible with the admission webhook off, as the chart ships it), the
+// cluster's oldest is the active agent and every newer one is parked
+// (platformagent_park.go, platformagent_park_cluster.go): it winds down, and
+// nothing else in the operator sees it. Every place that resolves "the agent
+// in this namespace" goes through activeAgent or the cluster rule
+// (clusterActiveAgentOf), so the answer is the same everywhere.
 
 // olderPlatformAgent reports whether a was created before b: the earlier
 // creationTimestamp, then the lower name. The API server stores the timestamp
@@ -56,14 +57,27 @@ func activeAgentOf(agents []agentv1alpha1.PlatformAgent) *agentv1alpha1.Platform
 	return active
 }
 
-// activeAgent lists the PlatformAgents in namespace through reader and returns
-// the active one, nil when there is none.
+// activeAgent lists the cluster's PlatformAgents through reader and returns
+// namespace's agent when it is the cluster's active one (clusterActiveAgentOf),
+// nil otherwise. A namespace whose agent is parked, by an older one in its own
+// namespace or in another, has no active agent: its profiles aren't bound and
+// its schedules don't fire, as for a namespace with none.
 func activeAgent(ctx context.Context, reader client.Reader, namespace string) (*agentv1alpha1.PlatformAgent, error) {
 	var agents agentv1alpha1.PlatformAgentList
-	if err := reader.List(ctx, &agents, client.InNamespace(namespace)); err != nil {
+	if err := reader.List(ctx, &agents); err != nil {
 		return nil, err
 	}
-	return activeAgentOf(agents.Items), nil
+	if active := clusterActiveAgentOf(agents.Items); active != nil && active.Namespace == namespace {
+		return active, nil
+	}
+	return nil, nil
+}
+
+// isClusterActiveAgent reports whether agent is the cluster's active agent
+// among agents, a list across namespaces.
+func isClusterActiveAgent(agent *agentv1alpha1.PlatformAgent, agents []agentv1alpha1.PlatformAgent) bool {
+	active := clusterActiveAgentOf(agents)
+	return active != nil && sameAgent(active, agent)
 }
 
 // isActiveAgent reports whether agent is the active one among agents, by UID
@@ -73,19 +87,14 @@ func isActiveAgent(agent *agentv1alpha1.PlatformAgent, agents []agentv1alpha1.Pl
 	return active != nil && sameAgent(active, agent)
 }
 
-// activeAgentKeys is the namespace/name of the active agent of each namespace
-// in agents, a list across namespaces (the pollers' cluster-wide list): what a
-// poller polls, so a parked agent's status is never written by one.
+// activeAgentKeys is the namespace/name of the cluster's active agent in
+// agents, a list across namespaces (the pollers' cluster-wide list): what a
+// poller polls, so a parked agent's status is never written by one, whether an
+// older agent parked it in its own namespace or in another.
 func activeAgentKeys(agents []agentv1alpha1.PlatformAgent) map[types.NamespacedName]bool {
-	byNamespace := map[string][]agentv1alpha1.PlatformAgent{}
-	for i := range agents {
-		byNamespace[agents[i].Namespace] = append(byNamespace[agents[i].Namespace], agents[i])
-	}
-	active := make(map[types.NamespacedName]bool, len(byNamespace))
-	for _, inNamespace := range byNamespace {
-		if a := activeAgentOf(inNamespace); a != nil {
-			active[types.NamespacedName{Namespace: a.Namespace, Name: a.Name}] = true
-		}
+	active := map[types.NamespacedName]bool{}
+	if a := clusterActiveAgentOf(agents); a != nil {
+		active[types.NamespacedName{Namespace: a.Namespace, Name: a.Name}] = true
 	}
 	return active
 }
@@ -121,4 +130,27 @@ func sameAgent(a, b *agentv1alpha1.PlatformAgent) bool {
 		return a.UID == b.UID
 	}
 	return platformAgentKey(a) == platformAgentKey(b)
+}
+
+// platformAgentNamespaces is every namespace holding a PlatformAgent, read
+// through reader, with event's own namespace first (the agent an event names
+// may already be gone from the list). Which namespace has the cluster's
+// active agent changes with any PlatformAgent's create or delete, so the
+// controllers that bind by it (profiles, schedules) re-queue every such
+// namespace on one, and a promoted agent's namespace binds without waiting
+// for a resync. A failed list falls back to event's namespace alone.
+func platformAgentNamespaces(ctx context.Context, reader client.Reader, event string) []string {
+	namespaces := []string{event}
+	var agents agentv1alpha1.PlatformAgentList
+	if err := reader.List(ctx, &agents); err != nil {
+		return namespaces
+	}
+	seen := map[string]bool{event: true}
+	for i := range agents.Items {
+		if ns := agents.Items[i].Namespace; !seen[ns] {
+			seen[ns] = true
+			namespaces = append(namespaces, ns)
+		}
+	}
+	return namespaces
 }

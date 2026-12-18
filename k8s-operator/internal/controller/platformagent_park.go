@@ -93,7 +93,15 @@ func (r *PlatformAgentReconciler) parkIfNotActive(ctx context.Context, agent *ag
 	if isActiveAgent(agent, agents.Items) {
 		r.removeStaleProfileFences(ctx, agent, agents.Items)
 		if active := clusterActiveAgentOf(all.Items); active != nil && !sameAgent(active, agent) {
-			return r.parkInCluster(ctx, agent, active)
+			// Agents parked behind this one in its namespace, for the
+			// shared-name guard of its wind-down.
+			var inNamespace []agentv1alpha1.PlatformAgent
+			for i := range agents.Items {
+				if !sameAgent(&agents.Items[i], agent) {
+					inNamespace = append(inNamespace, agents.Items[i])
+				}
+			}
+			return r.parkInCluster(ctx, agent, active, inNamespace)
 		}
 		r.forgetParked(agent.UID)
 		return false, ctrl.Result{}, nil
@@ -476,6 +484,41 @@ func (r *PlatformAgentReconciler) podsSelectedBy(ctx context.Context, namespace 
 // by owner UID and a name only it renders, or by its full name. The active
 // agent keeps its own grants and fences, which are separate objects.
 func (r *PlatformAgentReconciler) removeParkedAgentGrants(ctx context.Context, agent, active *agentv1alpha1.PlatformAgent, others []agentv1alpha1.PlatformAgent) error {
+	if err := r.removeParkedAgentRBAC(ctx, agent, others); err != nil {
+		return err
+	}
+	// The session fence selects every session pod in the namespace, so a
+	// parked agent's widens the active agent's: removed once its own session
+	// pods are gone, and only while the active agent's own session fence is
+	// in place. NetworkPolicy is default-allow, so removing the only policy
+	// selecting the namespace's session pods would leave them unfenced.
+	activeSessionFence := types.NamespacedName{Namespace: active.Namespace, Name: a2aSessionNetpolName(active)}
+	if r.fenceInPlace(ctx, activeSessionFence) {
+		var fence networkingv1.NetworkPolicy
+		key := types.NamespacedName{Namespace: agent.Namespace, Name: a2aSessionNetpolName(agent)}
+		if err := r.Get(ctx, key, &fence); err == nil {
+			if parkedAgentMayTouch(&fence, agent, others) {
+				if err := client.IgnoreNotFound(r.Delete(ctx, &fence)); err != nil {
+					return fmt.Errorf("delete session fence %s of parked PlatformAgent %s: %w", key.Name, agent.Name, err)
+				}
+			}
+		} else if !apierrors.IsNotFound(err) {
+			return fmt.Errorf("read session fence %s: %w", key, err)
+		}
+	}
+	return r.deleteParkedProfileFence(ctx, agent, active, others)
+}
+
+// removeParkedAgentRBAC deletes, once its pods are gone, the RBAC the parked
+// agent rendered before it was parked: its cluster RBAC and its
+// kubeagents:local and kubeagents:leader pairs (cleanupAgentRBAC, which
+// matches each by this agent's full name, namespace included), the callout's
+// TokenReview ClusterRoleBinding (its name carries the namespace and the
+// agent's full name), every other Role and RoleBinding it controls in its
+// namespace, and its Roles and RoleBindings in its profile namespace
+// (deleteParkedProfileRBAC). Nothing here acts in another agent's namespace
+// or on a cluster-scoped object another agent's name selects.
+func (r *PlatformAgentReconciler) removeParkedAgentRBAC(ctx context.Context, agent *agentv1alpha1.PlatformAgent, others []agentv1alpha1.PlatformAgent) error {
 	if err := r.cleanupAgentRBAC(ctx, agent, true); err != nil {
 		return err
 	}
@@ -509,29 +552,7 @@ func (r *PlatformAgentReconciler) removeParkedAgentGrants(ctx context.Context, a
 			}
 		}
 	}
-	// The session fence selects every session pod in the namespace, so a
-	// parked agent's widens the active agent's: removed once its own session
-	// pods are gone, and only while the active agent's own session fence is
-	// in place. NetworkPolicy is default-allow, so removing the only policy
-	// selecting the namespace's session pods would leave them unfenced.
-	activeSessionFence := types.NamespacedName{Namespace: active.Namespace, Name: a2aSessionNetpolName(active)}
-	if r.fenceInPlace(ctx, activeSessionFence) {
-		var fence networkingv1.NetworkPolicy
-		key := types.NamespacedName{Namespace: agent.Namespace, Name: a2aSessionNetpolName(agent)}
-		if err := r.Get(ctx, key, &fence); err == nil {
-			if parkedAgentMayTouch(&fence, agent, others) {
-				if err := client.IgnoreNotFound(r.Delete(ctx, &fence)); err != nil {
-					return fmt.Errorf("delete session fence %s of parked PlatformAgent %s: %w", key.Name, agent.Name, err)
-				}
-			}
-		} else if !apierrors.IsNotFound(err) {
-			return fmt.Errorf("read session fence %s: %w", key, err)
-		}
-	}
-	if err := r.deleteParkedProfileRBAC(ctx, agent, others); err != nil {
-		return err
-	}
-	return r.deleteParkedProfileFence(ctx, agent, active, others)
+	return r.deleteParkedProfileRBAC(ctx, agent, others)
 }
 
 // deleteParkedProfileRBAC removes the parked agent's Roles and RoleBindings in

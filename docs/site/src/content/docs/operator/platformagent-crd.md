@@ -2468,10 +2468,12 @@ Deleting the active agent promotes the next oldest one in the namespace: its nex
 
 `AnotherPlatformAgentInCluster` means an older PlatformAgent exists in another namespace. One PlatformAgent per cluster is supported. The cluster's oldest one (the earliest `metadata.creationTimestamp`, then the lowest namespace/name) is the active agent. A newer one that is the oldest in its own namespace is parked under this reason; one beside an older agent in its namespace is parked under `AnotherPlatformAgentInNamespace` instead. A parked agent:
 
-- renders nothing new and leaves what it already runs as it is, with its network guardrails kept, so its running workloads take no further updates;
+- renders nothing new and, a minute after it is parked, scales its Deployments and StatefulSets to zero and deletes its Jobs;
+- once its pods are gone, removes its RBAC, and keeps its namespace's network fences and its profile quota (a park beside an older agent in the same namespace removes those too, because that agent's fences cover the shared namespace);
+- binds no AgentProfile and fires no AgentSchedule in its namespace;
 - stays parked while the active agent is being deleted, and the message names the finalizers it waits on.
 
-Deleting the active agent promotes the next oldest in the cluster: its next pass renders it in full. To keep one agent, delete the others.
+Deleting the active agent promotes the next oldest in the cluster: its next pass renders it in full, scales its workloads back up and binds its namespace's profiles and schedules again. To keep one agent, delete the others.
 
 `UniverseDomainMismatch` returns before rendering workloads whenever `spec.harness.universeDomain` is malformed, is under `googleapis.com`, or disagrees with the host cluster's GKE metadata server. Of the reasons that park `phase: Degraded`, `ShellSandboxKeysMissing` renders the stack in full and reports at the end rather than returning early, because the objects are wanted in place so the Pod starts by itself once the Secret appears.
 

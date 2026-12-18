@@ -18,11 +18,13 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
@@ -31,6 +33,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
@@ -62,8 +65,8 @@ func TestANewerPlatformAgentInAnotherNamespaceIsParked(t *testing.T) {
 	if err != nil {
 		t.Fatalf("a park is a status, not an error: %v", err)
 	}
-	if res.RequeueAfter != parkRequeue {
-		t.Errorf("RequeueAfter = %v, want %v", res.RequeueAfter, parkRequeue)
+	if res.RequeueAfter != parkWindDownRequeue {
+		t.Errorf("RequeueAfter = %v, want %v (the settle period)", res.RequeueAfter, parkWindDownRequeue)
 	}
 	ready := readyOf(t, cl, newer)
 	if ready == nil || ready.Reason != reasonAnotherPlatformAgentInCluster || !strings.Contains(ready.Message, "PlatformAgent test-ns/test-agent is the cluster's active agent") {
@@ -117,26 +120,210 @@ func TestANewerPlatformAgentInAnotherNamespaceIsParked(t *testing.T) {
 	}
 }
 
-// What a parked agent already runs stays as it is, past the namespace park's
-// settle period: this is holdParkedInCluster's behaviour.
-func TestAnAgentParkedInTheClusterLeavesWhatItRunsAsItIs(t *testing.T) {
+// clusterParkObjects are one agent's workloads, RBAC, fences and quota, as
+// its normal passes left them, for the cross-namespace wind-down tests.
+type clusterParkObjects struct {
+	gateway                                 *appsv1.Deployment
+	job                                     *batchv1.Job
+	pod                                     *corev1.Pod
+	crb, minimalCRB, callout                *rbacv1.ClusterRoleBinding
+	minimalRole                             *rbacv1.ClusterRole
+	role                                    *rbacv1.Role
+	local                                   *rbacv1.RoleBinding
+	sessionFence, profileFence, egressFence *networkingv1.NetworkPolicy
+	quota                                   *corev1.ResourceQuota
+}
+
+func clusterParkObjectsOf(a *agentv1alpha1.PlatformAgent, replicas int32) clusterParkObjects {
+	key := a.Namespace + ":" + a.Name
+	agentLabels := map[string]string{"kubeagents.x-k8s.io/agent-name": a.Name, "kubeagents.x-k8s.io/agent-namespace": a.Namespace}
+	instance := map[string]string{"app.kubernetes.io/instance": instanceLabel(a.Namespace, a.Name), "app.kubernetes.io/part-of": "kube-agents"}
+	gw := ownedDeployment(a, a.Name+"-gateway", replicas)
+	return clusterParkObjects{
+		gateway: gw,
+		job:     &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: a.Name + "-bus-pin-1-1700000000", Namespace: a.Namespace, OwnerReferences: ownedBy(a)}},
+		pod: &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: a.Name + "-gateway-abc", Namespace: a.Namespace,
+			Labels: gw.Spec.Selector.MatchLabels}},
+		crb:         &rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: "kubeagents:platform:" + key, Labels: agentLabels}},
+		minimalCRB:  &rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: "kubeagents:minimal:" + key, Labels: instance}},
+		minimalRole: &rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: "kubeagents:minimal:" + key, Labels: instance}},
+		callout:     &rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: a2aCalloutClusterRoleBindingName(a), Labels: a2aLabels(a, "callout")}},
+		role:        &rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Name: a.Name + "-a2a-gateway", Namespace: a.Namespace, OwnerReferences: ownedBy(a)}},
+		local: &rbacv1.RoleBinding{
+			ObjectMeta: metav1.ObjectMeta{Name: "kubeagents:local:" + key, Namespace: a.Namespace},
+			Subjects:   []rbacv1.Subject{{Kind: "ServiceAccount", Name: a.Name, Namespace: a.Namespace}},
+		},
+		sessionFence: &networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{Name: a2aSessionNetpolName(a), Namespace: a.Namespace, OwnerReferences: ownedBy(a)}},
+		profileFence: &networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{
+			Name: profileNetpolName(a), Namespace: profileNamespaceName(a),
+			Labels: map[string]string{labelInstance: instanceLabel(a.Namespace, a.Name), a2aComponentLabel: profileNetpolComponent},
+		}},
+		egressFence: &networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{Name: agentEgressPolicyName(a), Namespace: a.Namespace, OwnerReferences: ownedBy(a)}},
+		quota: &corev1.ResourceQuota{ObjectMeta: metav1.ObjectMeta{
+			Name: profileQuotaName(a), Namespace: profileNamespaceName(a),
+			Labels: map[string]string{labelInstance: instanceLabel(a.Namespace, a.Name), a2aComponentLabel: profileQuotaComponent},
+		}},
+	}
+}
+
+func (o clusterParkObjects) all() []client.Object {
+	return []client.Object{o.gateway, o.job, o.pod, o.crb, o.minimalCRB, o.minimalRole, o.callout, o.role, o.local, o.sessionFence, o.profileFence, o.egressFence, o.quota}
+}
+
+// rbac is what a cross-namespace park removes once the pods are gone.
+func (o clusterParkObjects) rbac() []client.Object {
+	return []client.Object{o.crb, o.minimalCRB, o.minimalRole, o.callout, o.role, o.local}
+}
+
+// kept is what a cross-namespace park leaves: its namespaces' fences and
+// quota.
+func (o clusterParkObjects) kept() []client.Object {
+	return []client.Object{o.sessionFence, o.profileFence, o.egressFence, o.quota}
+}
+
+func objectExists(t *testing.T, cl client.Client, obj client.Object) bool {
+	t.Helper()
+	fresh := obj.DeepCopyObject().(client.Object)
+	return parkObjExists(t, cl, client.ObjectKeyFromObject(obj), fresh)
+}
+
+// assertUntouched fails for each of the active agent's objects that is gone
+// or was written.
+func assertUntouched(t *testing.T, cl client.Client, objs []client.Object, before map[string]string) {
+	t.Helper()
+	for _, obj := range objs {
+		fresh := obj.DeepCopyObject().(client.Object)
+		key := client.ObjectKeyFromObject(obj)
+		if err := cl.Get(context.Background(), key, fresh); err != nil {
+			t.Errorf("the active agent's %T %s is gone: %v", obj, key, err)
+			continue
+		}
+		if rv := before[fmt.Sprintf("%T/%s", obj, key)]; rv != "" && fresh.GetResourceVersion() != rv {
+			t.Errorf("the parked agent wrote the active agent's %T %s", obj, key)
+		}
+	}
+}
+
+func resourceVersions(t *testing.T, cl client.Client, objs []client.Object) map[string]string {
+	t.Helper()
+	rvs := map[string]string{}
+	for _, obj := range objs {
+		fresh := obj.DeepCopyObject().(client.Object)
+		key := client.ObjectKeyFromObject(obj)
+		if err := cl.Get(context.Background(), key, fresh); err != nil {
+			t.Fatalf("seed %T %s: %v", obj, key, err)
+		}
+		rvs[fmt.Sprintf("%T/%s", obj, key)] = fresh.GetResourceVersion()
+	}
+	return rvs
+}
+
+// A newer agent parked by an older one in another namespace winds down: after
+// the settle period it scales its workloads to zero and deletes its Jobs, and
+// once its pods are gone its RBAC goes. Its namespace's fences and its profile
+// quota stay. The older agent's workloads, RBAC, fences and quota, in its own
+// namespace and cluster-wide, are untouched, though both agents share a name
+// (the same agent-name label on their ClusterRoleBindings).
+func TestAnAgentParkedInTheClusterWindsDownOnlyItsOwnObjects(t *testing.T) {
 	older, newer := clusterParkPair("team-b")
-	gateway := ownedDeployment(newer, newer.Name+"-gateway", 2)
-	r, cl := newSplitReconciler(t, newer, older, gateway)
+	mine, theirs := clusterParkObjectsOf(newer, 2), clusterParkObjectsOf(older, 1)
+	objs := append([]client.Object{older}, append(mine.all(), theirs.all()...)...)
+	r, cl := newSplitReconciler(t, newer, objs...)
+	ctx := context.Background()
+	activeBefore := resourceVersions(t, cl, theirs.all())
 	now := parkT0.Add(24 * time.Hour)
 	r.nowFn = func() time.Time { return now }
-	for range 2 {
-		if _, err := reconcileAgent(t, r, newer); err != nil {
-			t.Fatal(err)
+
+	// The first parked pass writes the status and the guardrails alone.
+	res, err := reconcileAgent(t, r, newer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.RequeueAfter != parkWindDownRequeue {
+		t.Errorf("RequeueAfter = %v during the settle, want %v", res.RequeueAfter, parkWindDownRequeue)
+	}
+	if n, _ := deploymentReplicas(t, cl, newer.Namespace, mine.gateway.Name); n != 2 {
+		t.Fatalf("the first parked pass scaled before the settle period: %d", n)
+	}
+
+	now = now.Add(parkSettle + time.Second)
+	if _, err := reconcileAgent(t, r, newer); err != nil {
+		t.Fatal(err)
+	}
+	if n, d := deploymentReplicas(t, cl, newer.Namespace, mine.gateway.Name); n != 0 {
+		t.Errorf("the parked agent's gateway is at %d replicas, want 0", n)
+	} else if len(d.Spec.Template.Spec.Containers) != 1 {
+		t.Error("the scale-down replaced the Deployment's template: it must patch spec.replicas alone")
+	}
+	if objectExists(t, cl, mine.job) {
+		t.Error("the parked agent's Job is still there")
+	}
+	for _, obj := range mine.rbac() {
+		if !objectExists(t, cl, obj) {
+			t.Errorf("the parked agent's %s went while its pods were still running", obj.GetName())
 		}
-		now = now.Add(2 * parkSettle)
 	}
-	if n, _ := deploymentReplicas(t, cl, newer.Namespace, gateway.Name); n != 2 {
-		t.Fatalf("the parked agent's gateway is at %d replicas, want the 2 it ran", n)
+	if c := readyOf(t, cl, newer); c == nil || c.Reason != reasonAnotherPlatformAgentInCluster || !strings.Contains(c.Message, "still terminating") {
+		t.Errorf("Ready = %+v, want the cluster park saying pods are still terminating", c)
 	}
+
+	if err := cl.Delete(ctx, mine.pod); err != nil {
+		t.Fatal(err)
+	}
+	if res, err = reconcileAgent(t, r, newer); err != nil {
+		t.Fatal(err)
+	}
+	if res.RequeueAfter != parkRequeue {
+		t.Errorf("RequeueAfter = %v once wound down, want %v", res.RequeueAfter, parkRequeue)
+	}
+	for _, obj := range mine.rbac() {
+		if objectExists(t, cl, obj) {
+			t.Errorf("the parked agent's %T %s is still there", obj, obj.GetName())
+		}
+	}
+	for _, obj := range mine.kept() {
+		if !objectExists(t, cl, obj) {
+			t.Errorf("the parked agent removed %T %s/%s: a cross-namespace park keeps its namespaces fenced", obj, obj.GetNamespace(), obj.GetName())
+		}
+	}
+	assertUntouched(t, cl, theirs.all(), activeBefore)
+	if c := readyOf(t, cl, newer); c == nil || !strings.Contains(c.Message, "keeps its network fences and profile quota") {
+		t.Errorf("Ready doesn't say what the park keeps: %+v", c)
+	}
+}
+
+// Two agents in namespaces "team" (agent "a-x") and "team-a" (agent "x")
+// share an instance label ("team-a-x"). Parking the newer across namespaces
+// deletes none of the older's ClusterRoles or ClusterRoleBindings, which the
+// label sweeps select: each is deleted only under the parked agent's own
+// namespace and name.
+func TestAClusterParkSparesTheActiveAgentsRBACUnderASharedInstanceLabel(t *testing.T) {
+	older := brokerPodAgent()
+	older.Namespace, older.Name, older.UID = "team", "a-x", "uid-team-a-x"
+	older.CreationTimestamp = metav1.NewTime(parkT0)
+	newer := brokerPodAgent()
+	newer.Namespace, newer.Name, newer.UID = "team-a", "x", "uid-team-a-x-newer"
+	newer.CreationTimestamp = metav1.NewTime(parkT0.Add(10 * time.Minute))
+	if instanceLabel(older.Namespace, older.Name) != instanceLabel(newer.Namespace, newer.Name) {
+		t.Fatal("test setup: the two agents' instance labels differ")
+	}
+	mine, theirs := clusterParkObjectsOf(newer, 1), clusterParkObjectsOf(older, 1)
+	objs := append([]client.Object{older}, append(mine.all(), theirs.all()...)...)
+	r, cl := newSplitReconciler(t, newer, objs...)
+	activeBefore := resourceVersions(t, cl, theirs.all())
+	if err := cl.Delete(context.Background(), mine.pod); err != nil {
+		t.Fatal(err)
+	}
+	windDownPasses(t, r, newer, 2)
 	if c := readyOf(t, cl, newer); c == nil || c.Reason != reasonAnotherPlatformAgentInCluster {
-		t.Fatalf("Ready = %+v, want the park", c)
+		t.Fatalf("Ready = %+v, want the cluster park", c)
 	}
+	for _, obj := range []client.Object{mine.minimalCRB, mine.minimalRole} {
+		if objectExists(t, cl, obj) {
+			t.Errorf("the parked agent's %T %s is still there", obj, obj.GetName())
+		}
+	}
+	assertUntouched(t, cl, theirs.all(), activeBefore)
 }
 
 // A timestamp tie goes to the lower namespace/name across namespaces.
@@ -221,5 +408,115 @@ func TestATerminatingOlderAgentElsewhereKeepsTheNewerParkedAndNamedUntilItIsGone
 	}
 	if c := meta.FindStatusCondition(promoted.Status.Conditions, singlePlatformAgentConditionType); c == nil || c.Status != metav1.ConditionTrue {
 		t.Fatalf("SinglePlatformAgent on the promoted agent = %+v, want True", c)
+	}
+}
+
+// A namespace whose agent is parked by an older one in another namespace has
+// no active agent: activeAgent answers nil there and the older agent in its
+// own namespace, the schedule submitter finds no agent there, and the pollers
+// poll the cluster's active agent alone.
+func TestANamespaceParkedAcrossTheClusterHasNoActiveAgent(t *testing.T) {
+	older, newer := clusterParkPair("team-b")
+	// The older agent's gateway is rendered, so a runner rule that skipped
+	// the namespace check would list it in the parked namespace.
+	reader := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(append([]client.Object{newer, older}, renderedGateway(older)...)...).Build()
+	ctx := context.Background()
+	if got, err := activeAgent(ctx, reader, newer.Namespace); err != nil || got != nil {
+		t.Errorf("activeAgent(%s) = %v, %v; want none: its agent is parked", newer.Namespace, got, err)
+	}
+	if got, err := activeAgent(ctx, reader, older.Namespace); err != nil || got == nil || got.UID != older.UID {
+		t.Errorf("activeAgent(%s) = %v, %v; want the older agent", older.Namespace, got, err)
+	}
+	if got, err := newNATSScheduleSubmitter(nil, reader).agentFor(ctx, newer.Namespace); err == nil && got != nil {
+		t.Errorf("the schedule submitter found agent %s/%s in a parked namespace", got.Namespace, got.Name)
+	}
+	keys := activeAgentKeys([]agentv1alpha1.PlatformAgent{*newer, *older})
+	if len(keys) != 1 || !keys[client.ObjectKeyFromObject(older)] {
+		t.Errorf("activeAgentKeys = %v, want the older agent alone", keys)
+	}
+	if !isClusterActiveAgent(older, []agentv1alpha1.PlatformAgent{*newer, *older}) || isClusterActiveAgent(newer, []agentv1alpha1.PlatformAgent{*newer, *older}) {
+		t.Error("isClusterActiveAgent doesn't pick the older agent alone")
+	}
+	usernames, _, err := scheduleRunnersFor(ctx, reader, newer.Namespace)
+	if err != nil || len(usernames) != 0 {
+		t.Errorf("scheduleRunnersFor(%s) = %v, %v; want no runner in a parked namespace", newer.Namespace, usernames, err)
+	}
+}
+
+// A parked agent's namespace binds no AgentProfile, however many it holds.
+func TestAnAgentParkedInTheClusterBindsNoProfiles(t *testing.T) {
+	older, newer := clusterParkPair("team-b")
+	profile := testAgentProfile(newer.Namespace, "helpers")
+	reader := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(newer, older, &profile).Build()
+	got, err := boundAgentProfiles(context.Background(), reader, newer, false)
+	if err != nil || len(got) != 0 {
+		t.Errorf("boundAgentProfiles = %d profiles, %v; want none for a parked agent", len(got), err)
+	}
+}
+
+// Promotion re-binds without a resync: a PlatformAgent event in one namespace
+// re-queues the profiles and schedules of every namespace holding an agent,
+// since any agent's create or delete can move the cluster's active agent.
+func TestAPlatformAgentEventRequeuesEveryAgentNamespace(t *testing.T) {
+	older, newer := clusterParkPair("team-b")
+	sched := &agentv1alpha1.AgentSchedule{ObjectMeta: metav1.ObjectMeta{Name: "nightly", Namespace: newer.Namespace}}
+	cl := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(newer, older, sched).Build()
+	ctx := context.Background()
+	got := platformAgentNamespaces(ctx, cl, older.Namespace)
+	if len(got) != 2 || got[0] != older.Namespace || got[1] != newer.Namespace {
+		t.Errorf("platformAgentNamespaces = %v, want [%s %s]", got, older.Namespace, newer.Namespace)
+	}
+	// The older agent is deleted: its event re-queues the parked agent's
+	// schedules, in another namespace.
+	r := &AgentScheduleReconciler{Client: cl}
+	reqs := r.schedulesInNamespace(ctx, older)
+	found := false
+	for _, req := range reqs {
+		if req.Namespace == newer.Namespace && req.Name == sched.Name {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("an event on %s/%s re-queued %v; want %s/%s too", older.Namespace, older.Name, reqs, newer.Namespace, sched.Name)
+	}
+	// A deleted agent's namespace is still re-queued, though the list no
+	// longer holds it.
+	if err := cl.Delete(ctx, older); err != nil {
+		t.Fatal(err)
+	}
+	if got := platformAgentNamespaces(ctx, cl, older.Namespace); len(got) != 2 || got[0] != older.Namespace {
+		t.Errorf("after the delete, platformAgentNamespaces = %v; want the event's namespace first", got)
+	}
+}
+
+// An agent parked across the cluster leaves alone an object it controls whose
+// name a newer agent in its own namespace also renders (agents "x" and
+// "x-a2a" both render "x-a2a-gateway"), as a park in its own namespace does:
+// the shared-name guard (parkedAgentMayTouch) covers the agents parked behind
+// it. Its other workloads still wind down.
+func TestAClusterParkKeepsTheSharedNameGuardForItsNamespace(t *testing.T) {
+	older, newer := clusterParkPair("team-b")
+	sibling := brokerPodAgent()
+	sibling.Namespace, sibling.Name, sibling.UID = newer.Namespace, newer.Name+"-a2a", "uid-team-b-sibling"
+	sibling.CreationTimestamp = metav1.NewTime(parkT0.Add(20 * time.Minute))
+	shared := ownedDeployment(newer, newer.Name+"-a2a-gateway", 1)
+	if !agentRendersName(newer, shared.Name) || !agentRendersName(sibling, shared.Name) {
+		t.Fatalf("test setup: %s isn't a name both agents render", shared.Name)
+	}
+	mine := clusterParkObjectsOf(newer, 2)
+	objs := append([]client.Object{older, sibling, shared}, mine.all()...)
+	r, cl := newSplitReconciler(t, newer, objs...)
+	if err := cl.Delete(context.Background(), mine.pod); err != nil {
+		t.Fatal(err)
+	}
+	windDownPasses(t, r, newer, 2)
+	if c := readyOf(t, cl, newer); c == nil || c.Reason != reasonAnotherPlatformAgentInCluster {
+		t.Fatalf("Ready = %+v, want the cluster park", c)
+	}
+	if n, _ := deploymentReplicas(t, cl, newer.Namespace, mine.gateway.Name); n != 0 {
+		t.Errorf("the parked agent's own gateway is at %d replicas, want 0", n)
+	}
+	if n, _ := deploymentReplicas(t, cl, newer.Namespace, shared.Name); n != 1 {
+		t.Errorf("the shared-name Deployment %s is at %d replicas: the guard must leave it alone", shared.Name, n)
 	}
 }

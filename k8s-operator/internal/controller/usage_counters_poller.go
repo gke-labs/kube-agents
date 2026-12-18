@@ -177,6 +177,11 @@ type UsageCounterPoller struct {
 	// constructor; seams so a test of Start need not wait either.
 	firstPollDelay time.Duration
 	pollInterval   time.Duration
+	// polled picks the CRs a poll reads from the cluster's list; nil is
+	// activeAgentKeys, the cluster's active agent alone. A seam so a test of
+	// the cursor, the budget and the per-CR streaks can poll more than one CR,
+	// which one PlatformAgent per cluster never does.
+	polled func([]agentv1alpha1.PlatformAgent) map[types.NamespacedName]bool
 
 	// streaks is the in-memory failure record per listener (pod and port), for the one log line
 	// when a listener first fails, the one when it recovers, and the Warning
@@ -472,9 +477,13 @@ func (p *UsageCounterPoller) pollOnce(parent context.Context) {
 	// order with a cursor is what lets a standing budget cut make deterministic
 	// progress through the list instead of reading the CRs behind the blockage
 	// by chance.
-	// A parked agent (a newer one in a namespace with an older, #9261) runs
-	// no pods to read counters from, so it isn't polled.
-	active := activeAgentKeys(list.Items)
+	// A parked agent (a newer one beside an older, in its namespace or in
+	// another) runs no pods to read counters from, so it isn't polled.
+	pick := p.polled
+	if pick == nil {
+		pick = activeAgentKeys
+	}
+	active := pick(list.Items)
 	ordered := make([]*agentv1alpha1.PlatformAgent, 0, len(list.Items))
 	for i := range list.Items {
 		if active[client.ObjectKeyFromObject(&list.Items[i])] {

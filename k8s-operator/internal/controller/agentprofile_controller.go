@@ -912,10 +912,17 @@ func (r *AgentProfileReconciler) SetupWithManager(mgr ctrl.Manager) error {
 				return profileServiceAccountRequests(ctx, mgr.GetClient(), obj)
 			}),
 		).
+		// Any PlatformAgent's create or delete can move the cluster's active
+		// agent to another namespace (activeAgent), so it re-queues the
+		// profiles of every namespace holding one.
 		Watches(
 			&agentv1alpha1.PlatformAgent{},
 			handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, obj client.Object) []reconcile.Request {
-				return enqueueProfilesIn(ctx, obj.GetNamespace())
+				var reqs []reconcile.Request
+				for _, ns := range platformAgentNamespaces(ctx, mgr.GetClient(), obj.GetNamespace()) {
+					reqs = append(reqs, enqueueProfilesIn(ctx, ns)...)
+				}
+				return reqs
 			}),
 			builder.WithPredicates(predicate.GenerationChangedPredicate{}),
 		).

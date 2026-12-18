@@ -1313,15 +1313,20 @@ func (r *AgentScheduleReconciler) schedulesForProfile(ctx context.Context, obj c
 }
 
 // schedulesInNamespace maps a PlatformAgent event to every schedule beside
-// it, so a schedule created before its install is accepted once it exists.
+// it, so a schedule created before its install is accepted once it exists,
+// and to every schedule in each other namespace holding a PlatformAgent: any
+// agent's create or delete can move the cluster's active agent (activeAgent),
+// so a promoted agent's schedules fire without waiting for a resync.
 func (r *AgentScheduleReconciler) schedulesInNamespace(ctx context.Context, obj client.Object) []reconcile.Request {
-	var list agentv1alpha1.AgentScheduleList
-	if err := r.List(ctx, &list, client.InNamespace(obj.GetNamespace())); err != nil {
-		return nil
-	}
-	reqs := make([]reconcile.Request, 0, len(list.Items))
-	for _, s := range list.Items {
-		reqs = append(reqs, reconcile.Request{NamespacedName: types.NamespacedName{Namespace: s.Namespace, Name: s.Name}})
+	var reqs []reconcile.Request
+	for _, ns := range platformAgentNamespaces(ctx, r, obj.GetNamespace()) {
+		var list agentv1alpha1.AgentScheduleList
+		if err := r.List(ctx, &list, client.InNamespace(ns)); err != nil {
+			continue
+		}
+		for _, s := range list.Items {
+			reqs = append(reqs, reconcile.Request{NamespacedName: types.NamespacedName{Namespace: s.Namespace, Name: s.Name}})
+		}
 	}
 	return reqs
 }

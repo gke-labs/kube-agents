@@ -103,8 +103,15 @@ func scheduleRunnersFor(ctx context.Context, reader client.Reader, namespace str
 	if err := reader.List(ctx, &agents, client.InNamespace(namespace)); err != nil {
 		return nil, nil, fmt.Errorf("list the PlatformAgents in namespace %s: %w", namespace, err)
 	}
+	// The runner is the cluster's active agent (clusterActiveAgentOf), and
+	// only when it is in this namespace: an agent parked by an older one in
+	// another namespace runs no schedules.
+	var all agentv1alpha1.PlatformAgentList
+	if err := reader.List(ctx, &all); err != nil {
+		return nil, nil, fmt.Errorf("list the cluster's PlatformAgents: %w", err)
+	}
 	usernames := []string{}
-	if active := activeAgentOf(agents.Items); active != nil && active.DeletionTimestamp.IsZero() {
+	if active := clusterActiveAgentOf(all.Items); active != nil && active.Namespace == namespace && active.DeletionTimestamp.IsZero() {
 		rendered, err := a2aGatewayRendered(ctx, reader, active)
 		if err != nil {
 			return nil, nil, err

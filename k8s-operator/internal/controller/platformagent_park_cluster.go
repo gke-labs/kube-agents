@@ -31,8 +31,9 @@ import (
 // PlatformAgent (clusterActiveAgentOf) is the active one. A PlatformAgent
 // that is the active agent of its own namespace but not of the cluster is
 // parked here, under its own Ready reason: it renders nothing below the park
-// step. A newer agent in the same namespace as an older one is parked by the
-// namespace rule first (parkIfNotActive), under that rule's reason. When the
+// step and winds down (holdParkedInCluster). A newer agent in the same
+// namespace as an older one is parked by the namespace rule first
+// (parkIfNotActive), under that rule's reason. When the
 // cluster's active agent is gone, the next oldest is the active agent, and a
 // PlatformAgent's deletion enqueues every other one (enqueueOtherPlatformAgents),
 // so it renders without waiting for its requeue.
@@ -42,12 +43,15 @@ import (
 const reasonAnotherPlatformAgentInCluster = "AnotherPlatformAgentInCluster"
 
 // parkInCluster parks agent beside the cluster's active agent, active, in
-// another namespace: what agent does with what it already runs is
-// holdParkedInCluster's, and its status says which agent is active.
-func (r *PlatformAgentReconciler) parkInCluster(ctx context.Context, agent, active *agentv1alpha1.PlatformAgent) (bool, ctrl.Result, error) {
+// another namespace, winds down what agent runs (holdParkedInCluster), and
+// says on its status which agent is active.
+func (r *PlatformAgentReconciler) parkInCluster(ctx context.Context, agent, active *agentv1alpha1.PlatformAgent, others []agentv1alpha1.PlatformAgent) (bool, ctrl.Result, error) {
 	msg := parkedInClusterMessage(agent, active)
 	logf.FromContext(ctx).Info(msg)
-	res, holdErr := r.holdParkedInCluster(ctx, agent)
+	res, podsLeft, holdErr := r.holdParkedInCluster(ctx, agent, others)
+	if podsLeft > 0 {
+		msg += fmt.Sprintf(" %d of its pods are still terminating.", podsLeft)
+	}
 	if err := r.updateStatusDegraded(ctx, agent, reasonAnotherPlatformAgentInCluster, msg, brokerNotReconciled); err != nil {
 		return true, ctrl.Result{}, err
 	}
@@ -56,17 +60,44 @@ func (r *PlatformAgentReconciler) parkInCluster(ctx context.Context, agent, acti
 
 // parkedInClusterHolds is what a PlatformAgent parked in the cluster does
 // with what it already runs, as its status says it.
-const parkedInClusterHolds = "this one renders nothing new and leaves what it already runs as it is, with its network guardrails kept"
+const parkedInClusterHolds = "this one renders nothing new and scales what it already runs to zero; once its pods are gone its RBAC is removed, and its namespace keeps its network fences and profile quota"
 
-// holdParkedInCluster is what a PlatformAgent parked in the cluster does
-// with what it already runs: it keeps its network guardrails and touches
-// nothing else, so its running workloads stay as the last pass left them and
-// take no further updates.
-func (r *PlatformAgentReconciler) holdParkedInCluster(ctx context.Context, agent *agentv1alpha1.PlatformAgent) (ctrl.Result, error) {
+// holdParkedInCluster winds down a PlatformAgent parked by an older one in
+// another namespace, as a park in its own namespace does (parkIfNotActive):
+// after parkSettle from the first pass that found it parked, it scales its
+// Deployments and StatefulSets to zero and deletes its Jobs and bus migration
+// pods (windDownParkedAgent), and once their pods are gone it removes its RBAC
+// (removeParkedAgentRBAC). others are the agents parked behind it in its own
+// namespace, for the shared-name guard (parkedAgentMayTouch). It returns how
+// many of its pods are left.
+//
+// Unlike a park in its own namespace, it keeps its fences, its profile quota
+// and its network guardrails, and reconciles the guardrails each pass. A
+// same-namespace park removes those because they widen or cap the active
+// agent's pods in the namespace both share, and only while the active agent's
+// own fence covers it. Here no other agent's fence covers this agent's
+// namespace or its profile namespace, so removing them would leave those
+// namespaces unfenced. Every object it acts on is in its own namespace or its
+// own profile namespace, controlled by it, or a cluster-scoped name carrying
+// its namespace and name: none is the active agent's.
+func (r *PlatformAgentReconciler) holdParkedInCluster(ctx context.Context, agent *agentv1alpha1.PlatformAgent, others []agentv1alpha1.PlatformAgent) (ctrl.Result, int, error) {
 	if err := r.reconcileAgentNetworkGuardrails(ctx, agent); err != nil {
-		return ctrl.Result{}, fmt.Errorf("reconcile the network guardrails of parked PlatformAgent %s/%s: %w", agent.Namespace, agent.Name, err)
+		return ctrl.Result{}, 0, fmt.Errorf("reconcile the network guardrails of parked PlatformAgent %s/%s: %w", agent.Namespace, agent.Name, err)
 	}
-	return ctrl.Result{RequeueAfter: parkRequeue}, nil
+	if r.clockNow().Sub(r.markParked(agent.UID)) < parkSettle {
+		return ctrl.Result{RequeueAfter: parkWindDownRequeue}, 0, nil
+	}
+	podsLeft, err := r.windDownParkedAgent(ctx, agent, others)
+	if err != nil {
+		return ctrl.Result{}, 0, err
+	}
+	if podsLeft > 0 {
+		return ctrl.Result{RequeueAfter: parkWindDownRequeue}, podsLeft, nil
+	}
+	if err := r.removeParkedAgentRBAC(ctx, agent, others); err != nil {
+		return ctrl.Result{}, 0, err
+	}
+	return ctrl.Result{RequeueAfter: parkRequeue}, 0, nil
 }
 
 // parkedInClusterMessage says which agent is active and what this one does,
@@ -74,7 +105,7 @@ func (r *PlatformAgentReconciler) holdParkedInCluster(ctx context.Context, agent
 // one stays parked.
 func parkedInClusterMessage(agent, active *agentv1alpha1.PlatformAgent) string {
 	key := platformAgentKey(active)
-	msg := fmt.Sprintf("PlatformAgent %s is the cluster's active agent, created before this one; one PlatformAgent per cluster is supported, so %s. It becomes the active agent when %s is deleted, unless another older one remains.",
+	msg := fmt.Sprintf("PlatformAgent %s is the cluster's active agent, created before this one; one PlatformAgent per cluster is supported, so %s. Its namespace's AgentProfiles aren't bound and its AgentSchedules don't fire. It becomes the active agent when %s is deleted, unless another older one remains.",
 		key, parkedInClusterHolds, key)
 	if !active.DeletionTimestamp.IsZero() {
 		msg += fmt.Sprintf(" %s is being deleted and is waiting on finalizers %s.", key, strings.Join(active.Finalizers, ", "))
