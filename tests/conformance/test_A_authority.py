@@ -10829,8 +10829,9 @@ class A3TheA2AChatRoleIsTheA2AGatewaysAlone(unittest.TestCase):
         # caller that is no worker, and a gate that cannot name the
         # namespaces), and it goes red too when the gate drops the call. This
         # row holds the wiring across the three modules: the gate's call to
-        # the rule is the one statement between its target check and its
-        # admission log; the rule refuses under the broker's rule id; and the
+        # the rule comes right after its target check, with only the tier
+        # permission rule's call between it and the admission log; the rule
+        # refuses under the broker's rule id; and the
         # operator renders the platform namespace on kube-proxy from the
         # agent's namespace, under the name the gate and the broker read.
         authorize = h.go_function_body(h.text("kube_proxy_taskgate_go"), "authorize")
@@ -10893,8 +10894,14 @@ class A3TheA2AChatRoleIsTheA2AGatewaysAlone(unittest.TestCase):
         self.assertEqual(tier_permissions.RULE_TIER_PERMISSIONS, h.credential_proxy.RULE_TIER_PERMISSIONS)
         proxy_variable = re.search(r'TierPermissionsFileEnv = "([^"]+)"', rule).group(1)
         broker_variable = tier_permissions.TIER_PERMISSIONS_FILE_ENV
-        for fixture, documents in h.golden_documents().items():
-            # The broker's exec tier runs copies of the broker, which read the file too.
+        # The broker's exec tier runs copies of the broker, which read the file
+        # too. No golden of _GOLDEN_KEYS renders it, so the external MCP golden,
+        # which does, is read beside them, and the row counts the exec-tier
+        # Deployments it checked.
+        goldens = dict(h.golden_documents())
+        goldens["golden_external_mcp"] = h.yaml_documents("golden_external_mcp")
+        exec_tiers_checked = 0
+        for fixture, documents in goldens.items():
             for suffixes, variable in (
                 (("-kube-proxy",), proxy_variable),
                 (("-credential-proxy", "-credential-proxy-exec-tier"), broker_variable),
@@ -10904,6 +10911,8 @@ class A3TheA2AChatRoleIsTheA2AGatewaysAlone(unittest.TestCase):
                 ]
                 self.assertTrue(deployments, (fixture, suffixes))
                 for deployment in deployments:
+                    if deployment["metadata"]["name"].endswith("-credential-proxy-exec-tier"):
+                        exec_tiers_checked += 1
                     values = [
                         env.get("value")
                         for container in h.containers_of(deployment)
@@ -10925,6 +10934,7 @@ class A3TheA2AChatRoleIsTheA2AGatewaysAlone(unittest.TestCase):
                         if m["name"] == "a2a-tier-permissions"
                     ]
                     self.assertEqual(["/etc/a2a-tier-permissions"], mounts, (fixture, deployment["metadata"]["name"]))
+        self.assertGreater(exec_tiers_checked, 0, "no golden rendered the broker's exec-tier Deployment")
 
 
 # The file that records, for each rule the broker applies to a profile caller's

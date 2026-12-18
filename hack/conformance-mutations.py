@@ -9350,6 +9350,21 @@ Mutation(
         "one would miss the other",
     ),
     Mutation(
+        # The exec tier's copy of the variable is the only one followed by
+        # the reports callers; the main broker's is followed by the audience.
+        "A3-broker-exec-tier-drops-the-tier-permissions-file",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent-external-mcp.yaml",
+        ("            - name: CREDENTIAL_PROXY_TIER_PERMISSIONS_FILE\n"
+         "              value: /etc/a2a-tier-permissions/tier-permissions.json\n"
+         "            - name: CREDENTIAL_PROXY_A2A_REPORTS_CALLERS\n",
+         "            - name: CREDENTIAL_PROXY_A2A_REPORTS_CALLERS\n"),
+        "test_A3_kube_proxy_holds_a_profile_workers_requests_to_its_tiers_permissions",
+        "drop the tier permissions file from the broker's exec tier, as one "
+        "more broker variable the exec tier has no use for -- its copies of "
+        "the broker would then run a narrowed tier's kubectl the main broker "
+        "refuses",
+    ),
+    Mutation(
         "A3-profile-kubectl-rule-on-the-broker-alone",
         "agents/platform/scripts/task_confinement.py",
         ('RULE_PROFILE_LOG_READ = "caller.profile-log-read"\n',
