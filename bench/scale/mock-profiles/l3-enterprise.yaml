@@ -1,5 +1,5 @@
 name: l3-enterprise
-description: 60 clusters of 50 nodes, 28 node pools, 65 workloads and 500 pods, and 800 pull requests. The v1.0 L3 Enterprise envelope.
+description: 60 clusters of 50 nodes, 28 node pools, 65 controllers and 500 pods, and 800 pull requests. The fleet of 60 clusters of the fleet sizing page. The limits are the limits of medium-250, a ceiling that no run has calibrated for this shape.
 fleet:
   clusters: 60
   nodes_per_cluster: 50

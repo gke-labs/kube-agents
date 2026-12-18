@@ -108,6 +108,30 @@ class MockFleetRunnerTest(unittest.TestCase):
             unknown = set(runtime_cfg.keys()) - known_json_fields
             self.assertEqual(unknown, set(), f"profile {name} has keys unknown to FleetConfig")
 
+    def test_l3_enterprise_profile_is_the_sixty_cluster_fleet_of_the_sizing_page(self) -> None:
+        # docs/site/src/content/docs/deploy/fleet-sizing.md, "A fleet of 60
+        # clusters": 3,000 nodes, 3,900 controllers and 30,000 pods.
+        prof = mock_fleet.load_profile("l3-enterprise")
+        fleet = prof.fleet
+        clusters = fleet["clusters"]
+        controllers = sum(
+            fleet[key]
+            for key in (
+                "deployments_per_cluster",
+                "stateful_sets_per_cluster",
+                "daemon_sets_per_cluster",
+                "cron_jobs_per_cluster",
+            )
+        )
+        self.assertEqual(clusters * fleet["nodes_per_cluster"], 3000)
+        self.assertEqual(clusters * controllers, 3900)
+        self.assertEqual(clusters * fleet["pods_per_cluster"], 30000)
+        self.assertEqual(fleet["node_pools_per_cluster"], 28)
+        pull_requests = fleet["github_open_prs_per_repo"] + fleet["github_closed_prs_per_repo"]
+        self.assertEqual(fleet["github_repos"] * pull_requests, 800)
+        # Its limits are those of medium-250 until a run calibrates them.
+        self.assertEqual(prof.thresholds, mock_fleet.load_profile("medium-250").thresholds)
+
     def test_chaos_overlay_sets_throttle_and_pubsub_bytes(self) -> None:
         prof = mock_fleet.load_profile("small")
         normal = mock_fleet.build_runtime_config(prof, chaos=False)

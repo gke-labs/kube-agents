@@ -121,7 +121,7 @@ The Kustomize manifests under `deploy/mock-fleet/` use locally built images (`mo
 
 ## What ships
 
-The mock fleet, the mock LLM, the three profiles, the manifests and the runner exist and have unit tests. These parts of a scale run do not exist yet:
+The mock fleet, the mock LLM, the profiles, the manifests and the runner exist and have unit tests. These parts of a scale run do not exist yet:
 
 - Nothing collects the measurements. A run has to produce the JSON file the runner grades.
 - No continuous integration lane and no `make` target runs a profile.
