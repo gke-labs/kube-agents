@@ -108,12 +108,16 @@ The answer gives the build of row 7 two terms:
 - The rule at the watcher's new pod is a new ingress rule, of the same shape as today's.
 - The old rule on the state pod goes, unless question 3 still uses it.
 
-The answer does not say if question 3 still uses the old rule, and this page does not decide it.
-This page reads "the old rule" as the rule of today that row 7 replaces: on the NetworkPolicy of
-the pod that runs Hermes, the operator's pods on the watcher's metrics port. Rows 17 and 33 of the
-design of #9808 keep one rule on the state pod: the operator's pods and the metrics scraper on one
-metrics port, for the storage reading. They name no port. The build of row 7 and the build of
-those rows settle together if that rule is the old rule.
+The answer does not say if question 3 still uses the old rule. This page reads "the old rule" as
+the rule of today that row 7 replaces: on the NetworkPolicy of the pod that runs Hermes, the
+operator's pods on the watcher's metrics port. In the code of today, the storage reading uses that
+rule. The watcher's listener serves the figures of the data volume beside its counters, and the
+poller reads both through that rule. A second rule of today admits the metrics scraper on the same
+port. Rows 17 and 33 of the design of #9808 keep one rule on the state pod: the operator's pods
+and the metrics scraper on one metrics port, for the storage reading. They name no port. This page
+does not decide if question 3 still uses the old rule when the watcher leaves: the build of those
+rows names the port that the listener container then serves. With the watcher's port of today,
+question 3 still uses the old rule. With another port, it does not.
 
 Row 8 adds no rule. Its other way would add one: today the fence of the dispatcher admits only the
 namespace of the collector, and its text says "No operator rule: the operator reads none of these
@@ -160,10 +164,12 @@ Paths are from the root of the repository; `op/` is `k8s-operator/internal/contr
 - The 44 fields: `k8s-operator/api/v1alpha1/common_types.go` 3757-4303; absent after two polls,
   4091-4099 and 4216-4239.
 - Which listener feeds which counter: `op/usage_counters_fold.go` 100-107 and 124-139. The same
-  two listeners outside `status.usage`: `op/usage_counters_scrape.go` 258-285.
+  two listeners outside `status.usage`: `op/usage_counters_scrape.go` 258-285. The watcher's body
+  has the figures of the data volume: the same file, 271-276 and 1020-1024.
 - The operator peer rule: `op/platformagent_manifests.go` 7766, used at 7791, 7893 and 7909, in
   `op/credential_proxy_exec_tier.go` 585, `op/platformagent_a2a_manifests.go` 7675 and
-  `op/kube_proxy_manifests.go` 591.
+  `op/kube_proxy_manifests.go` 591. The scraper's rule on the watcher's port:
+  `op/platformagent_manifests.go` 7881-7890.
 - The doors are not in the message count: `a2a/gateway/metrics.go` 178-182. The task counter has
   each task: `common_types.go` 3914-3919. A run that a trigger starts:
   `a2a/gateway/trigger_ingress.go` 576-680. A chain counts one time: the row "Metrics" of "What
