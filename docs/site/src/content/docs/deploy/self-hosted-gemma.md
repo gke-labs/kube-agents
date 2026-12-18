@@ -9,18 +9,18 @@ sidebar:
 
 :::caution[Preview]
 This feature is off unless you turn it on, and it can change or be removed in any release. See
-[Preview features](/kube-agents/reference/preview-features/).
+[Preview features](/reference/preview-features/).
 :::
 
 An install can send its model requests to a Gemma model that you serve on your own GPUs. The install
 still reaches Google APIs and some public destinations;
-[Security and IAM](/kube-agents/reference/security-and-iam/#egress-when-model-data-must-stay-off-hosted-providers)
+[Security and IAM](/reference/security-and-iam/#egress-when-model-data-must-stay-off-hosted-providers)
 lists them.
 
 The gateway side of this, the `openai_compatible` model provider, is a supported feature:
-[OpenAI-compatible endpoints](/kube-agents/concepts/inference-gateway/#openai-compatible-endpoints-self-hosted-or-private)
+[OpenAI-compatible endpoints](/concepts/inference-gateway/#openai-compatible-endpoints-self-hosted-or-private)
 covers the provider. What this page adds is a Preview: running
-the [workers](/kube-agents/operator/harnesses/), the AgentProfile workers and chat session pods that
+the [workers](/operator/harnesses/), the AgentProfile workers and chat session pods that
 run `core-agent`, on a self-served Gemma model. It covers the server recipe, the sizes known to work,
 and its known limitations, most of them on the workers' path.
 
@@ -51,14 +51,14 @@ cluster, its pod port. For a private address outside the cluster, also list its 
 `OPENAI_COMPATIBLE_EGRESS_CIDRS`, and put a key, if it needs one, in `OPENAI_COMPATIBLE_API_KEY`.
 
 In both cases set an output budget (`MODEL_MAX_TOKENS`) that fits the window for the requests that carry
-it. [OpenAI-compatible endpoints](/kube-agents/concepts/inference-gateway/#openai-compatible-endpoints-self-hosted-or-private)
+it. [OpenAI-compatible endpoints](/concepts/inference-gateway/#openai-compatible-endpoints-self-hosted-or-private)
 has each setting under its chart, installer and Terraform names, with the egress rule the chart
 renders, OAuth2, and a server behind a private CA.
 
 ## Try it
 
 Once the install is upgraded, send it a chat message, as on
-[First prompts](/kube-agents/install/first-prompts/):
+[First prompts](/install/first-prompts/):
 
 > How many nodes does this cluster have, and are any NotReady?
 
@@ -77,11 +77,11 @@ server's equivalent setting.
   completions. That translation drops a streamed tool call whose arguments are not valid JSON, with
   no error.
   vLLM also serves tool calls only with its tool-call flags set; the example server sets them.
-  [What it does not cover](/kube-agents/concepts/inference-gateway/#what-it-does-not-cover) has
+  [What it does not cover](/concepts/inference-gateway/#what-it-does-not-cover) has
   both.
 - `MODEL_MAX_TOKENS` does not reach the workers' requests, which ask for no output limit; the
   server's window still bounds each one.
-  [Setting the output-token budget](/kube-agents/concepts/inference-gateway/#setting-the-output-token-budget)
+  [Setting the output-token budget](/concepts/inference-gateway/#setting-the-output-token-budget)
   says which requests it does reach.
 - If the server has thinking on, the workers receive none of the reasoning, so a long thinking
   stretch streams nothing and can hit the workers' 120-second limit on a silent stream. The example
@@ -92,7 +92,7 @@ server's equivalent setting.
 - A pod that keeps crashing can make the event watcher file repeated triage cards, each a model
   turn: sustained load on a single model server.
 - The workers can't reach a server behind a private CA yet;
-  [A server behind a private CA](/kube-agents/concepts/inference-gateway/#a-server-behind-a-private-ca)
+  [A server behind a private CA](/concepts/inference-gateway/#a-server-behind-a-private-ca)
   says why. Serve the model in the cluster over plain HTTP, as the example does, or with a public
   certificate.
 

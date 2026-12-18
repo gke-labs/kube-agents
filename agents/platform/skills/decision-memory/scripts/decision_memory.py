@@ -39,6 +39,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -140,6 +141,7 @@ MAX_CONTEXT_LENGTH = 200
 MAX_SEMANTIC_TEXT_SNIPPET = 160
 MAX_COMMIT_BODY_SNIPPET = 600
 MAX_SLUG_LENGTH = 60
+ISO_DATE_LENGTH = 10  # "YYYY-MM-DD", the prefix of a forge timestamp that --since compares
 COMMIT_SHORT_SHA_LENGTH = 12
 DEFAULT_VCS_ROOT = "/opt/data/scratch/vcs"
 DEFAULT_SCRIPTS_DIRS = ("/opt/defaults/scripts", "/opt/data/scripts")
@@ -3415,8 +3417,27 @@ def _load_vcs_client() -> Any:
     return vcs_client
 
 
-def _vcs_fetch_all(repo: Path, repo_spec: str) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-    """Fetch proposals and issues across GitHub, GitLab, and Bitbucket via vcs_client."""
+def _vcs_fetch_all(
+    repo: Path,
+    repo_spec: str,
+    cutoff_date: Optional[str] = None,
+    deadline: Optional[float] = None,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Fetch proposals and issues across GitHub, GitLab, and Bitbucket via vcs_client.
+
+    Each closed, unmerged proposal costs a ``proposal-view`` and an ``identity``
+    call per new comment author, so the views, not the listing, spend the forge
+    quota. They stop at the two bounds ``cmd_bootstrap`` applies after the walk:
+    ``cutoff_date`` (``--since``) and ``deadline`` (``--budget-minutes``, a
+    ``time.monotonic`` value). No record reads a skipped view: a proposal outside
+    the window is dropped before the records are built, and past the deadline the
+    record loop stops at its first proposal. For the same forge answers, a run
+    that ends inside the budget therefore writes the same records with or without
+    the skips; a run the budget cuts short spends less of it on the walk, so its
+    record loop can reach more proposals. The listing stays unbounded (at most 20
+    pages), because a proposal merged inside the window can sit behind older ones
+    in the forge's order.
+    """
     vc = _load_vcs_client()
     prs: List[Dict[str, Any]] = []
     seen_nums = set()
@@ -3470,7 +3491,12 @@ def _vcs_fetch_all(repo: Path, repo_spec: str) -> Tuple[List[Dict[str, Any]], Li
         pr = _normalize_proposal(raw_pr, by_pr, by_sha)
         is_closed_unmerged = not pr.get("merged_at") and pr.get("state") == "closed"
         is_eval_noise = bool(re_eval_noise.search(f"{pr.get('title', '')} {pr.get('body', '')}"))
-        if is_closed_unmerged and (int(pr["number"]) in referenced_rejected or not is_eval_noise):
+        if (
+            is_closed_unmerged
+            and (int(pr["number"]) in referenced_rejected or not is_eval_noise)
+            and _in_since_window(pr, cutoff_date)
+            and (deadline is None or time.monotonic() <= deadline)
+        ):
             try:
                 view = vc.forge(
                     "proposal-view",
@@ -3528,6 +3554,12 @@ def _parse_since_cutoff(since_spec: Optional[str]) -> Optional[str]:
     return None
 
 
+def _in_since_window(pr: Dict[str, Any], cutoff_date: Optional[str]) -> bool:
+    """Whether ``bootstrap --since`` keeps ``pr``: dated by its merge, else its creation; an undated one stays."""
+    when = pr.get("merged_at") or pr.get("created_at")
+    return not cutoff_date or not when or str(when)[:ISO_DATE_LENGTH] >= cutoff_date
+
+
 def _infer_quota_ceiling(repo: Path, target_file: str, comments_and_body: str) -> Tuple[str, str]:
     """Infer ResourceQuota ceiling field and value from the target YAML or reviewer comments."""
     if target_file and (repo / target_file).is_file():
@@ -3548,9 +3580,9 @@ def _infer_quota_ceiling(repo: Path, target_file: str, comments_and_body: str) -
 
 def cmd_bootstrap(a) -> Dict[str, Any]:
     """First Two Hours Bootstrap: harvest historical PRs/MRs, reverts, rejected proposals, and issues."""
-    import time
-    t_start = time.monotonic()
     budget_sec = float(getattr(a, "budget_minutes", 120) or 120) * 60.0
+    # One deadline for the walk's views and the record loop, so the two stop together.
+    deadline = time.monotonic() + budget_sec
     cutoff_date = _parse_since_cutoff(getattr(a, "since", None))
 
     repo = _resolve_repo_dir(a.repo)
@@ -3560,15 +3592,9 @@ def cmd_bootstrap(a) -> Dict[str, Any]:
         prs = [_normalize_proposal(p, by_pr, by_sha) for p in json.loads(Path(a.prs_json).read_text(encoding="utf-8"))]
         issues = [_normalize_issue(i) for i in json.loads(Path(a.issues_json).read_text(encoding="utf-8"))]
     else:
-        prs, issues = _vcs_fetch_all(repo, gh_repo)
+        prs, issues = _vcs_fetch_all(repo, gh_repo, cutoff_date=cutoff_date, deadline=deadline)
 
-    prs = [p for p in prs if p.get("title") != WITHDRAWN_EVAL_PROBE_TITLE]
-    if cutoff_date:
-        prs = [
-            p for p in prs
-            if not (p.get("merged_at") or p.get("created_at"))
-            or str(p.get("merged_at") or p.get("created_at"))[:10] >= cutoff_date
-        ]
+    prs = [p for p in prs if p.get("title") != WITHDRAWN_EVAL_PROBE_TITLE and _in_since_window(p, cutoff_date)]
     pr_by_num = {int(p["number"]): p for p in prs}
     issue_by_num = {int(i["number"]): i for i in issues}
 
@@ -3623,7 +3649,7 @@ def cmd_bootstrap(a) -> Dict[str, Any]:
 
     # Sort PRs chronologically by number
     for pr in sorted(prs, key=lambda x: int(x["number"])):
-        if (time.monotonic() - t_start) > budget_sec:
+        if time.monotonic() > deadline:
             break
         num = int(pr["number"])
         title = pr.get("title") or ""
@@ -4136,6 +4162,9 @@ def cmd_runbook(a) -> Dict[str, Any]:
         )
     except ValueError as exc:
         return {"error": str(exc), "exit_code": runbook_lookup.EXIT_INVALID_ARGS}
+    if not getattr(a, "all_repositories", False):
+        # Over a long list the quiet repositories are counted, not listed.
+        result = runbook_lookup.summarize_searched_repos(result)
     result["markdown"] = runbook_lookup.render_markdown(result)
     return result
 
@@ -4192,6 +4221,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--limit", type=int, default=DEFAULT_RUNBOOK_LIMIT)
     p.add_argument("--as-of", default=None, help="Optional UTC date override (YYYY-MM-DD)")
     p.add_argument("--markdown", action="store_true", help="print only the markdown summary")
+    p.add_argument("--all-repositories", action="store_true",
+                   help="print a searched_repos row for every repository, however many were searched")
     p = sub.add_parser("from-outcome")
     p.add_argument("outcome", help="outcome JSON file")
     p.add_argument("--write", action="store_true")

@@ -242,6 +242,11 @@ type relayState struct {
 	// work to kanban cards that report into the conversation themselves
 	// (#3258).
 	handoff bool
+	// cardsReported is set once the task published lib.ArtifactHandoff with
+	// lib.HandoffCardsReported: a delegated child whose answer is its
+	// settled cards' reports alone, which the kanban notifier posts into the
+	// conversation too, so the relay does not post that answer (#10338).
+	cardsReported bool
 	// local is set when this gateway started the task (startTaskWith), so
 	// every event of it reached this process's relay: an event acked and
 	// lost before its batch takes a crash, and a restart starts the task's
@@ -1181,6 +1186,7 @@ func (g *Gateway) applyArtifact(ctx context.Context, rec *SessionRecord, rs *rel
 		// The task handed its work to kanban cards (#3258); read with the
 		// terminal's mark by a delegated child's wake, never rendered.
 		rs.handoff = rs.handoff || lastTextPart(a.Artifact.Parts) == lib.HandoffCards
+		rs.cardsReported = rs.cardsReported || lastTextPart(a.Artifact.Parts) == lib.HandoffCardsReported
 	case lib.ArtifactDelegate:
 		// A request to the gateway, never rendered to chat.
 		rs.sawDelegate = true
@@ -1378,6 +1384,9 @@ func (g *Gateway) relayTerminal(ctx context.Context, rec *SessionRecord, rs *rel
 			if foldHandedOff(task) {
 				rs.handoff = true
 			}
+			if foldCardsReported(task) {
+				rs.cardsReported = true
+			}
 			if needDelegate {
 				g.runFoldedDelegate(ctx, rec, rs, taskID, addressee, task)
 			}
@@ -1462,6 +1471,14 @@ func (g *Gateway) relayTerminal(ctx context.Context, rec *SessionRecord, rs *rel
 	// leaves it be, and any other completed task ends it as lineDoneMark.
 	doneLine := g.answerLineFor(rec, taskID)
 	lineAnswered := false
+	// A session turn's line on a backend that shows task status itself
+	// (fixedStatusLine) ends on the end's glyph alone (lineEndText): the
+	// notice of an end that isn't an answer posts on its own, so it
+	// notifies, and the line doesn't repeat it above it.
+	fixedLine := g.fixedStatusLine(rec, taskID)
+	if fixedLine {
+		rs.lineChat = nil
+	}
 	// A completed child's answer held back for its waiting profile parent,
 	// posted below after all if the parent isn't sent it.
 	var heldForParent *OutMessage
@@ -1514,6 +1531,14 @@ func (g *Gateway) relayTerminal(ctx context.Context, rec *SessionRecord, rs *rel
 			// hand-over below fails to send.
 			g.log.Info("child result left to its waiting profile parent", lib.LogKeyTask, taskID, correlationAttr(ref.CorrelationID), "parent", ref.ParentTaskID)
 			heldForParent, heldChat = &answer, answerChat
+			answerChat = chatmsg.Reading{}
+		} else if cardsReportedPost(rec, ref, rs) {
+			// A delegated child that waited on its cards answered with
+			// their reports alone, and the kanban notifier posts those
+			// reports into this conversation itself, in either order with
+			// this terminal: posted here as well, the answer showed twice
+			// (#10338). The wake below still reads it.
+			g.log.Info("child result not posted: its cards' reports post to the conversation", lib.LogKeyTask, taskID, correlationAttr(ref.CorrelationID))
 			answerChat = chatmsg.Reading{}
 		} else if !isConsoleConversation(rec.Key) {
 			if ref.TerminalObserved && result == completedNonTextResult {
@@ -1607,16 +1632,15 @@ func (g *Gateway) relayTerminal(ctx context.Context, rec *SessionRecord, rs *rel
 		if active.StatusMsgID != "" && !lineAnswered {
 			// The same display gate as the rolling line: under default the
 			// terminal edit carries the state and never the narration.
-			progress := rs.progress
-			if g.cfg.DisplayMode == displayModeDefault {
-				progress = ""
-			}
-			// On a backend that shows task status itself, the only line is a
-			// delegated profile child's (childKeepsLine): done, it closes to
-			// the bare mark, as a line that took its answer does, rather than
-			// leaving a "completed" header above the answer for good.
+			progress := g.lineProgress(rec, taskID, rs)
+			// On a backend that shows task status itself, the only lines are
+			// a delegated profile child's (childKeepsLine) and a session
+			// turn's (sessionTurnKeepsLine): done, each closes to the bare
+			// mark, as a line that took its answer does, rather than leaving
+			// a "completed" header above the answer for good.
 			onLine := doneLine != "" || g.showsTaskStatus(rec.Key)
-			g.renderLine(rec.Key, active.StatusMsgID, withLineNote(doneTerminalLine(endState, progress, onLine), active.LineNote), rs, "")
+			line := withLineNote(lineEndText(endState, progress, onLine, fixedLine && !muted), active.LineNote)
+			g.renderLine(rec.Key, active.StatusMsgID, line, rs, "")
 		}
 		unmarkOnSupervisorTerminal(rec, taskID, source)
 		if !active.Detached && rec.fanOutPending(taskID) && !rec.profileTask(taskID) {
@@ -1656,11 +1680,14 @@ func (g *Gateway) relayTerminal(ctx context.Context, rec *SessionRecord, rs *rel
 		// activity for the session-thread rule all the same; LastActivity
 		// stays the active task's business.
 		if !lineAnswered {
-			progress := rs.progress
-			if g.cfg.DisplayMode == displayModeDefault {
-				progress = ""
-			}
-			g.renderLine(rec.Key, parent.StatusMsgID, withLineNote(doneTerminalLine(endState, progress, doneLine != ""), parent.LineNote), rs, "")
+			progress := g.lineProgress(rec, taskID, rs)
+			// The bare mark on a backend that shows task status itself, as
+			// for the active task above: a session turn's line there
+			// (sessionTurnKeepsLine) ends here once its child holds the
+			// conversation.
+			onLine := doneLine != "" || g.showsTaskStatus(rec.Key)
+			line := withLineNote(lineEndText(endState, progress, onLine, fixedLine && !muted), parent.LineNote)
+			g.renderLine(rec.Key, parent.StatusMsgID, line, rs, "")
 		}
 		setParentLine(rec, taskID, "")
 		if source == TerminalFromExecutor {
@@ -1987,9 +2014,11 @@ func (g *Gateway) updateRollingLine(rec *SessionRecord, taskID string, rs *relay
 	if rs.busyShown && lineStillSubmitted(rs) {
 		return
 	}
-	progress := rs.progress
-	if g.cfg.DisplayMode == displayModeDefault {
-		progress = ""
+	progress := g.lineProgress(rec, taskID, rs)
+	if g.fixedStatusLine(rec, taskID) {
+		// Text alone, as the state alone: a progress chat message would
+		// lay the session's own words out on the line.
+		rs.lineChat = nil
 	}
 	line := withLineNote(statusLine(rs.state, progress), active.LineNote)
 	// The progress chat message is laid out under every display mode: it is
@@ -2012,6 +2041,27 @@ func (g *Gateway) updateRollingLine(rec *SessionRecord, taskID string, rs *relay
 	if g.renderLine(rec.Key, active.StatusMsgID, line, rs, stop) {
 		rs.lastLine = lineKey(line, rs) // after the render, which may have found the backend text-only
 	}
+}
+
+// fixedStatusLine reports whether taskID's line is a session turn's on a
+// backend that shows task status itself, as recorded when the task started
+// (TaskRef.SessionLine, from sessionTurnKeepsLine). Such a line shows the
+// turn's state and never its progress,
+// whatever the display mode: the session's progress is its model's prose,
+// which on that backend would otherwise be the thread's one live text, and
+// re-edit the line on every batch.
+func (g *Gateway) fixedStatusLine(rec *SessionRecord, taskID string) bool {
+	ref, ok := rec.TaskRefFor(taskID)
+	return ok && ref.SessionLine
+}
+
+// lineProgress is the progress taskID's line shows: none under the default
+// display mode or on a fixed line (fixedStatusLine), the newest otherwise.
+func (g *Gateway) lineProgress(rec *SessionRecord, taskID string, rs *relayState) string {
+	if g.cfg.DisplayMode == displayModeDefault || g.fixedStatusLine(rec, taskID) {
+		return ""
+	}
+	return rs.progress
 }
 
 // editLine edits one status message and reports whether the edit landed.
@@ -2065,14 +2115,29 @@ func doneTerminalLine(state lib.TaskState, progress string, onLine bool) string 
 	return terminalLine(state, progress)
 }
 
-func terminalLine(state lib.TaskState, progress string) string {
-	icon := map[lib.TaskState]string{
+// lineEndText is the line a task's terminal edit writes: doneTerminalLine,
+// or on a fixed line (a session turn's on a backend that shows task status
+// itself, ended other than by its requester's stop) the end's glyph alone,
+// since every end there but an answer posts its notice beside it.
+func lineEndText(state lib.TaskState, progress string, onLine, glyphOnly bool) string {
+	if glyphOnly {
+		return terminalGlyph(state)
+	}
+	return doneTerminalLine(state, progress, onLine)
+}
+
+// terminalGlyph is the mark that opens a task's terminal line.
+func terminalGlyph(state lib.TaskState) string {
+	return map[lib.TaskState]string{
 		lib.StateCompleted: "✅",
 		lib.StateFailed:    "❌",
 		lib.StateCanceled:  "🛑",
 		lib.StateRejected:  "🚫",
 	}[state]
-	line := fmt.Sprintf("%s **%s**", icon, state)
+}
+
+func terminalLine(state lib.TaskState, progress string) string {
+	line := fmt.Sprintf("%s **%s**", terminalGlyph(state), state)
 	// No tail on completed: the result is posted as its own message right
 	// before this edit on every backend that posts one at all (the console
 	// does not - it reads answers off TASKS), and the worker adapter's

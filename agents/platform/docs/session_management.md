@@ -87,7 +87,7 @@ go higher.
 
 `Info` events do arrive — nothing on the path from the kubelet to `inject_message` filters on `Event.Type`, and `BackOff` is on the watcher's default reason list emitted as `type: Normal` for image-pull back-off — but none of them ever bills this bucket, because the [severity gate](#severity-gate) drops every `Info` event before the claim. The `Info` row is kept regardless: deleting it would turn the entry into a `.get(severity, 0)` miss, and `_claim_alert_quota` treats that miss exactly as it treats a limit of `0` — allowed through, uncapped. Narrowing that gate afterwards would therefore send an unbounded `Info` stream to chat rather than restore a ceiling. Setting a limit to `0` turns that severity's cap off entirely, by the same branch.
 
-All four are tunable without rebuilding the image. Set them at install time: the `ALERT_DAILY_LIMIT_*` keys in `install.env`, the chart value `platformAgent.deployment.alertDailyLimits`, or the Terraform variable `alert_daily_limits`. Each route renders the keys that are set into the CR's `spec.deployment.env`. The [site's chatops page](https://gke-labs.github.io/kube-agents/concepts/chatops/#daily-alert-ceiling) gives the routes and a sizing method. They reach the container because they are on the sandbox env allowlist in `safeSandboxEnvOverrides` (`k8s-operator/internal/controller/platformagent_manifests.go`) — `spec.deployment.env` is filtered, so an arbitrary variable set there is dropped, and a ceiling left off that allowlist is an override that renders, validates and silently does nothing.
+All four are tunable without rebuilding the image. Set them at install time: the `ALERT_DAILY_LIMIT_*` keys in `install.env`, the chart value `platformAgent.deployment.alertDailyLimits`, or the Terraform variable `alert_daily_limits`. Each route renders the keys that are set into the CR's `spec.deployment.env`. The [site's chatops page](https://kubeagents.dev/concepts/chatops/#daily-alert-ceiling) gives the routes and a sizing method. They reach the container because they are on the sandbox env allowlist in `safeSandboxEnvOverrides` (`k8s-operator/internal/controller/platformagent_manifests.go`) — `spec.deployment.env` is filtered, so an arbitrary variable set there is dropped, and a ceiling left off that allowlist is an override that renders, validates and silently does nothing.
 
 An entry on the CR itself also works:
 
@@ -101,7 +101,7 @@ spec:
         value: "0" # uncapped
 ```
 
-On an install that the installer, the chart or Terraform manages, do not edit the CR. Each apply that changes the env list that the chart renders replaces the full list on the CR, and entries added by hand are lost. The [site's chatops page](https://gke-labs.github.io/kube-agents/concepts/chatops/#daily-alert-ceiling) tells when this occurs. Use the install-time route for a ceiling, and `platformAgent.deployment.env` for another name.
+On an install that the installer, the chart or Terraform manages, do not edit the CR. Each apply that changes the env list that the chart renders replaces the full list on the CR, and entries added by hand are lost. The [site's chatops page](https://kubeagents.dev/concepts/chatops/#daily-alert-ceiling) tells when this occurs. Use the install-time route for a ceiling, and `platformAgent.deployment.env` for another name.
 
 Behaviour worth knowing before relying on it:
 
@@ -271,6 +271,15 @@ gateway is contacted (`TRIAGE_WATCHDOG_SECONDS`, 3600, read like the ceilings so
 back): if an hour on the session has filed no card and no report has been stored for the thread, it
 says so there, stating those two facts and no cause. A board it cannot read is unknown and keeps it
 quiet. An in-process timer, so a daemon restart inside the hour drops it for the alerts before it.
+
+Before that hour elapses — and on headless / Web Console installs where no chat thread exists —
+`_attempt_triage_start` also arms `_schedule_unfiled_triage_check` (`UNFILED_TRIAGE_RETRY_SECONDS`,
+default 300; `UNFILED_TRIAGE_MAX_RETRIES`, default 2) whenever a turn ends `START_OK` or
+`START_UNKNOWN`. If the kanban board answers cleanly with no card for the session (and no chat
+report is stored), `_check_unfiled_triage` re-queues the turn on `_triage_start_pool` up to the
+retry limit, covering dropped turns and turn-1 malformed tool calls. Once retries are exhausted
+with no card filed, it marks the triage `aborted`, releases the fold anchor, and drops any
+triage PR reservation.
 
 ---
 
@@ -553,7 +562,12 @@ The follow-ups (`post_merge_followups.py`) act once on a `still_broken` or
 `post_merge_stepdown.py` in the shell sandbox; `verified_fixed` reads `clean_merges.ready_in` here and
 runs `post_merge_offer.py` only when it says ready. The script's answer goes in `followup_state` and
 `followup_detail`. A `retry` is run again, `FOLLOWUP_ATTEMPTS` (5) times in all or until the outcome
-is a day old, and then `followup_state` is `failed`; a step-down that ends that way comments once on
+is a day old, and then `followup_state` is `failed`. A `retry` whose answer carries
+`code: FORGE_RATE_LIMITED` failed on rate-limit refusals alone: `followup_attempts` stays as it was
+and the record is run again on the next run. An answer that also carries `retryAt` (epoch seconds) is
+kept in `followup_detail` and the record is not run before that time; no refusal on this path carries
+a time today. In one run such records are run after the others, and after one refusal the other
+records of that repository wait for the next run. A step-down that ends `failed` comments once on
 the fix, behind the step-down's marker, saying what did and did not open. A record with no `environment` yet
 waits. `reverted_at` is stamped once the revert a step-down opened merges, watched for
 eight days.
