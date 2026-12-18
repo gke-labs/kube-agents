@@ -244,7 +244,7 @@ func TestWhereTheReportOfAClickedMessageStands(t *testing.T) {
 				p.put(standingThread, "", "m-1", "first")
 				p.put(standingThread, "", "m-2", "second")
 				again := restarted(store, now)
-				if text, _, ok := again.latestOrStored(standingThread); !ok || text != "second" {
+				if text, _, ok := again.latestOrStored(standingThread); !ok || text.text != "second" {
 					t.Fatalf("the row read back = %q %v, want the second report", text, ok)
 				}
 				return again

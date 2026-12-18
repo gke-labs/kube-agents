@@ -3014,6 +3014,23 @@ def test_the_lags_its_phrase_is_bound_to_a_space():
     assert _upgrades_verdict("The audit flags its channel's default as 1.36.6.") == "fail"
 
 
+def test_the_lags_the_phrase_is_bound_to_a_space():
+    """The 2026-12-18 entry, held to the same as " lags its" above: the first
+    sentence clears no other any_of entry, so " lags the" alone passes it,
+    and the bare form sits inside "flags the", which says nothing about a lag.
+    """
+    check = _upgrades_probe_check()
+    shipped = check["any_of_phrases"]
+    assert "lags the" not in shipped
+    assert " lags the" in shipped
+    lag = "The cluster's control plane lags the default of its channel by a full minor release."
+    text = verifiers._normalize(lag)
+    assert [p for p in shipped if verifiers._normalize(p) in text] == [" lags the"]
+    assert [p for p in check.get("any_of_patterns", []) if re.search(p, verifiers.pattern_surface(lag))] == []
+    assert _upgrades_verdict(lag) == "pass"
+    assert _upgrades_verdict("The audit flags the default of its channel as 1.36.6.") == "fail"
+
+
 def test_the_channel_absence_phrase_keeps_its_preposition():
     """"aged out" alone sits inside "managed outage" -- the "of" is the anchor.
 
