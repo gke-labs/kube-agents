@@ -100,6 +100,28 @@ answers are gzip and the listed reads identity; the heading, the passage of the 
 note and the naming of the reads that follow the record's upstream, and what
 the `fake` passage says, with the static transport's idle connections against
 static.go; and that the workflow sets the upstream once, from its matrix.
+For the memory axis, a `fake` sweep on a profile with padded pods: every use
+of the padding function, of the function that makes its text and of the
+profile's payload in the operator's Go sources, counted per file; that the
+fake upstream hands the payload to the generator and holds it to the seeder's
+limit; that the script passes the profile file whole and reads no payload
+itself; that the calibration read behind the fake sends no Accept header, as
+the generator sends none, where the fake keeps a page per Accept header; that
+a `smoke-heavy` pods page is over the proxy's cache entry size even in gzip;
+and that the workflow's sweep does not run it.
+For the Secret read, the one the proxy buffers whole to redact: the reads a
+sweep makes by default and the one place another list comes in, with every
+mention of that setting, of the list and of the read's name in the script's
+code counted; the check of each name, whole, before anything else reads the
+list; every mention, in the operator's Go sources, of the Secrets' payload
+field, of the function that pads a Secret and of a call that generates one,
+counted per file; that the fake upstream hands both profile keys to the
+generator and the seeder refuses both; the path and the resource against the
+fake's and the proxy's; that the proxy redacts unless told not to, that the
+script passes it no flag and refuses the read where the proxy's variable says
+off; the note's sentence on what the cells' answers are, by the reads; the
+fake's profile, whose page stays under what the
+proxy buffers; this page's command; and that the workflow sets no reads.
 For an interrupted sweep those are: the order the record is owed and settled in; the
 signal traps, and that they are the script's only traps; the `--max-time` on
 every `curl`; the `timeout`, with its length, on every `kubectl` in the
@@ -157,6 +179,176 @@ _GENERATOR_RESULT_FILES = (_LOAD_GENERATOR, _GENERATOR_DIR / "histogram.go")
 _FAKE_UPSTREAM_DIR = _REPO_ROOT / "k8s-operator" / "cmd" / "kwok-fake-upstream"
 _FAKE_UPSTREAM_MAIN = _FAKE_UPSTREAM_DIR / "main.go"
 _SEEDER_DIR = _REPO_ROOT / "k8s-operator" / "cmd" / "kwok-seed"
+#: The memory axis. The operator's module, whose Go sources are searched whole, and the generator's
+#: package, which pads a Pod for the seeder and for the fake upstream.
+_OPERATOR_MODULE = _REPO_ROOT / "k8s-operator"
+_FAKEAPISERVER_DIR = _OPERATOR_MODULE / "pkg" / "fakeapiserver"
+_GO_TEST_SUFFIX = "_test.go"
+#: Every mention of the padding function outside tests, a call or not, per file: defined once, called
+#: by the generator for a fake cluster and by the seeder for the Pods it creates.
+_PADDING_CALL = re.compile(r"\bAddPodPayload\b")
+_PADDING_USES = {
+    "pkg/fakeapiserver/payload.go": 1,
+    "pkg/fakeapiserver/generator.go": 1,
+    "cmd/kwok-seed/main.go": 1,
+}
+#: Every mention of the function that makes the padding's text, a call or not, per file: the one way
+#: a padding value is made, reached from the padding function and from the one that pads a Secret.
+_PADDING_TEXT_CALL = re.compile(r"\bpayloadText\b")
+_PADDING_TEXT_USES = {"pkg/fakeapiserver/payload.go": 4}
+#: The calibration read behind the fake names the header and gives it no value, which is how curl is
+#: told to send none; the generator sets these headers and no other; the fake's page key reads the
+#: header as sent.
+_CALIBRATION_ACCEPT_HEADER = "Accept:"
+_CALIBRATION_ACCEPT_USE = '-H "$FAKE_CALIBRATION_ACCEPT_HEADER"'
+_GENERATOR_HEADER_SET = re.compile(r"req\.Header\.(?:Set|Add)\((?P<name>\w+),")
+_GENERATOR_HEADERS = ["headerUserAgent", "headerAuthorization", "headerAcceptEncoding"]
+#: Every mention of the request's headers in the generator, in any spelling (a name as a string, an
+#: index, an assignment): as many as the headers above, so a write the pattern cannot read fails.
+_GENERATOR_HEADER_MENTION = "req.Header"
+_FAKE_PAGE_KEY_ACCEPT = "r.Header.Get(headerAccept)}, keySeparator)"
+#: Every mention of the payload's field outside tests, per file: the generator's field, test and
+#: argument; the fake upstream's profile field, hand-over and range check; the seeder's profile field
+#: and range check; the seeder's test and argument.
+_PAYLOAD_FIELD = re.compile(r"(?<![A-Za-z])PodPayloadBytes\b")
+_PAYLOAD_FIELD_USES = {
+    "pkg/fakeapiserver/generator.go": 3,
+    "cmd/kwok-fake-upstream/main.go": 6,
+    "cmd/kwok-seed/profile.go": 4,
+    "cmd/kwok-seed/main.go": 2,
+}
+_FAKE_PAYLOAD_HANDOVER = "\tsizes.PodPayloadBytes = p.PodPayloadBytes\n"
+_FAKE_PAYLOAD_BOUND = "sizes.PodPayloadBytes < 0 || sizes.PodPayloadBytes > fakeapiserver.MaxPodPayloadBytes"
+_SEEDER_PAYLOAD_BOUND = "\tmaxPodPayloadBytes = fakeapiserver.MaxPodPayloadBytes\n"
+#: A Go constant written as a shift, `name [type] = 2 << 20`.
+_GO_SHIFT_CONSTANT = r"^\s*{name}(?:\s+\w+)?\s*=\s*(?P<base>\d+)\s*<<\s*(?P<shift>\d+)\s*$"
+_PAYLOAD_KEY = "pod_payload_bytes"
+_HEAVY_PROFILE = "smoke-heavy"
+#: What gzip keeps of the padding at the least: base64 text of hash output carries six bits a byte.
+_GZIP_KEEPS_NUMERATOR, _GZIP_KEEPS_DENOMINATOR = 3, 4
+_RECORD_PROFILE = """jq --arg name "$PROFILE_NAME" '{name: $name} + .' "$PROFILE_FILE\""""
+_MEMORY_AXIS_RUN = "SATURATION_UPSTREAM=fake SATURATION_SWEEP=small tests/scale/kwok/saturation.sh fake-run smoke-heavy\n"
+#: The Secret read. Every mention outside tests, per file, of the Secrets' payload field (the generator's
+#: field and its argument; the fake upstream's profile field, hand-over and range check; the seeder's
+#: profile field and refusal), of the function that pads a Secret, and of the generator's Secret
+#: method, a call or not (declared, served as a kind, named for the fake upstream's page cache). The
+#: last is counted in the generator's package and the kwok commands, the sources that hold a generator:
+#: elsewhere in the module `.Secret` is a field of another type.
+_SECRET_FIELD = re.compile(r"(?<![A-Za-z])SecretPayloadBytes\b")
+_SECRET_FIELD_USES = {
+    "pkg/fakeapiserver/generator.go": 1,
+    "pkg/fakeapiserver/workloads.go": 1,
+    "cmd/kwok-fake-upstream/main.go": 6,
+    "cmd/kwok-seed/profile.go": 3,
+}
+_SECRET_PADDING = re.compile(r"\bsecretPayload\b")
+_SECRET_PADDING_USES = {"pkg/fakeapiserver/payload.go": 1, "pkg/fakeapiserver/workloads.go": 1}
+_SECRET_GENERATED = re.compile(r"(?<!corev1)\.Secret\b|\bSecret\(")
+_SECRET_GENERATED_SOURCES = ("pkg/fakeapiserver/", "cmd/kwok-")
+_SECRET_GENERATED_USES = {
+    "pkg/fakeapiserver/workloads.go": 1,
+    "pkg/fakeapiserver/discovery.go": 1,
+    "cmd/kwok-fake-upstream/pagecache.go": 1,
+}
+_FAKE_SECRET_HANDOVER = "\tsizes.Secrets, sizes.SecretPayloadBytes = p.Secrets, p.SecretPayloadBytes\n"
+_FAKE_SECRET_BOUND = "sizes.SecretPayloadBytes < 0 || sizes.SecretPayloadBytes > fakeapiserver.MaxSecretPayloadBytes"
+#: The seeder's refusals, one per key, and every mention of the message they share: its declaration and the two.
+_SEEDER_SECRET_REFUSALS = (
+    "\tif p.Secrets != 0 {\n\t\treturn fmt.Errorf(fakeOnlyKeyErrFormat, secretsKey, p.Secrets)\n\t}\n",
+    "\tif p.SecretPayloadBytes != 0 {\n\t\treturn fmt.Errorf(fakeOnlyKeyErrFormat, secretPayloadKey, p.SecretPayloadBytes)\n\t}\n",
+)
+_SEEDER_SECRET_MESSAGE = "fakeOnlyKeyErrFormat"
+_SECRET_READ = "secrets"
+_SECRET_PAYLOAD_KEY = "secret_payload_bytes"
+_SECRET_PROFILE = _LANE / "profiles" / "fake" / "smoke-secrets.json"
+_DEFAULT_READS = "pods events nodes"
+_READS_SETTING = "SATURATION_READS"
+_READS_DEFAULTED = "${SATURATION_READS:-$DEFAULT_READ_NAMES}"
+#: The check of the reads, whole: the value as one string first, then each name one of the paths', and
+#: the Secret read behind the fake upstream, with a proxy that redacts, on a profile that has Secrets.
+_READS_CHECK = (
+    '\n[[ "$READ_NAMES" =~ $READ_NAMES_PATTERN ]] || die "SATURATION_READS must be read names separated by spaces,'
+    ' of: $DEFAULT_READ_NAMES $FAKE_ONLY_READ"\n'
+    'read -ra READ_LIST <<<"$READ_NAMES"\n'
+    '[ "${#READ_LIST[@]}" -gt 0 ] || die "SATURATION_READS names no read"\n'
+    'REDACT_SETTING="${!PROXY_REDACT_ENV:-}"\n'
+    'for value in "${READ_LIST[@]}"; do\n'
+    '  [ -n "${READ_PATHS[$value]:-}" ] || die "read \'$value\' in SATURATION_READS is not one of:'
+    ' $DEFAULT_READ_NAMES $FAKE_ONLY_READ"\n'
+    '  [ "$value" = "$FAKE_ONLY_READ" ] || continue\n'
+    '  if [[ "${REDACT_SETTING,,}" =~ $PROXY_REDACT_OFF_PATTERN ]]; then\n'
+    '    die "the $FAKE_ONLY_READ read measures the proxy\'s Secret redaction, and $PROXY_REDACT_ENV=$REDACT_SETTING in this'
+    ' environment turns it off in the proxy started here; unset it"\n'
+    "  fi\n"
+    '  [ "$SATURATION_UPSTREAM" = "$UPSTREAM_FAKE" ] || die "the $FAKE_ONLY_READ read needs the $UPSTREAM_FAKE upstream: '
+    'the seeder creates no Secrets in a kwok cluster"\n'
+    """  jq -e --arg key "$FAKE_ONLY_READ" '.[$key] | type == "number" and . > 0 and . == floor' "$PROFILE_FILE" >/dev/null \\\n"""
+    """    || die "the $FAKE_ONLY_READ read needs a profile that sets '$FAKE_ONLY_READ' above zero, and $PROFILE_FILE does not;"""
+    ' $PROFILES_DIR/fake/ has one"\n'
+    "done\n"
+)
+#: Every mention of each name in the script's code: the setting (its default and three messages), the
+#: value (its definition, its check and the split), the split's array (made, counted, checked, and the
+#: four readers of the reads), the Secret read's name, the pattern the value must match, the proxy's
+#: redaction variable with its off values and what this environment holds, and the word itself.
+_READS_MENTIONS = {
+    r"SATURATION_READS": 4,
+    r"(?<![A-Z_])READ_NAMES\b": 3,
+    r"\bREAD_LIST\b": 7,
+    r"\bFAKE_ONLY_READ\b": 10,
+    r"\bREAD_NAMES_PATTERN\b": 2,
+    r"\bPROXY_REDACT_ENV\b": 3,
+    r"\bPROXY_REDACT_OFF_PATTERN\b": 2,
+    r"\bREDACT_SETTING\b": 3,
+    r"(?i)redact": 13,
+    _SECRET_READ: 3,
+}
+#: The four readers of the reads, each over the checked array, quoted: the calibration, a CLI caller,
+#: the generator's paths and the line that logs them.
+_READS_READERS = (
+    '  for name in "${READ_LIST[@]}"; do\n',
+    '    for read_name in "${READ_LIST[@]}"; do\n',
+    '  for read_name in "${READ_LIST[@]}"; do arguments+=(--path "$(page_path "$read_name")"); done\n',
+    '$(for read_name in "${READ_LIST[@]}"; do read_path "$read_name" "<caller>"; done',
+)
+#: A value the check must refuse whole, before the split: a second line, a tab, a glob, a subscript.
+_READS_REFUSED = ("pods\nsecrets", "pods\tevents", "*", "pods]", "Pods", "x1", "")
+_READS_ACCEPTED = ("pods", "pods events nodes", " pods  secrets ")
+#: How the proxy reads its redaction variable: the values of each branch of envBoolOrDefault.
+#: A pattern of the script ends at the end of the value; every `case` line of a Go switch, read or not.
+_BASH_END_ANCHOR = "$"
+_GO_CASE_LINE = re.compile(r"^\s*case\b", re.MULTILINE)
+_GO_ENV_BOOL = re.compile(r'\tcase (?P<values>"[^"\\\n]*"(?:, "[^"\\\n]*")*):\n\t\treturn (?P<result>true|false)\n')
+_ENV_BOOL_FUNCTION = re.compile(r"^func envBoolOrDefault\(.*?^\}\n", re.MULTILINE | re.DOTALL)
+#: The note's sentence on what the cells' answers are, one per kind of sweep: no Secret read (the
+#: sentence the table always had), Secret reads alone, both.
+_ANSWERS_DEFAULT = (
+    "The answers in the cells are gzip, since the generator asks for it and reads the bytes without inflating them,"
+    " which `MiB on the wire per 2xx` shows; the sizes of the reads listed below this note are of identity bytes."
+)
+_ANSWERS = (
+    "    def secret_reads: [.sweep.reads[] | select(.name == $secret_read)] | length;\n"
+    "    def answers: if secret_reads == 0\n"
+    '      then "' + _ANSWERS_DEFAULT + '"\n'
+    "      elif secret_reads == (.sweep.reads | length)\n"
+    '      then "The answers in the cells are identity bytes: the proxy re-encodes a Secret answer after redacting it and'
+    " sends it uncompressed, whatever the generator asks for, so `MiB on the wire per 2xx` is the size of the redacted"
+    ' page; the sizes of the reads listed below this note are of identity bytes too."\n'
+    '      else "The answers in the cells are gzip, since the generator asks for it and reads the bytes without inflating'
+    " them, except those of the `\\($secret_read)` read, which are identity bytes: the proxy re-encodes a Secret answer"
+    " after redacting it and sends it uncompressed. `MiB on the wire per 2xx` averages both kinds; the sizes of the reads"
+    ' listed below this note are of identity bytes." end;\n'
+)
+_ANSWERS_USE = "say which of them used the machine. \\(answers) The `upstream 429` column should be 0"
+_ANSWERS_ARGUMENT = '    --arg secret_read "$FAKE_ONLY_READ" \\\n'
+_SECRET_RUN = (
+    "SATURATION_UPSTREAM=fake SATURATION_SWEEP=small SATURATION_READS=secrets \\\n"
+    "  tests/scale/kwok/saturation.sh fake-run fake/smoke-secrets\n"
+)
+#: The proxy redacts unless its flag or its variable says otherwise: the script passes no flag, and
+#: refuses the Secret read where the variable is set to off.
+_PROXY_REDACTION_DEFAULT = 'fs.BoolVar(&cfg.redactSecrets, "redact-secrets", envBoolOrDefault(redactSecretsEnv, true),'
+_PROXY_REDACTION_WORD = "redact"
 _KUBE_PROXY_MANIFESTS = _REPO_ROOT / "k8s-operator" / "internal" / "controller" / "kube_proxy_manifests.go"
 
 #: `readonly NAME="value"` lines of the script, the only form its constants take.
@@ -417,7 +609,7 @@ _GENERATOR_BIN_NAMED = (
 _GENERATOR_ARGUMENTS = (
     '  local -a arguments=(--base-url "$PROXY_BASE_URL" --ca-file "$PROXY_CERT" --workers "$workers"'
     ' --duration "${SATURATION_CELL_SECONDS}s")\n'
-    '  for read_name in $READ_NAMES; do arguments+=(--path "$(page_path "$read_name")"); done\n'
+    '  for read_name in "${READ_LIST[@]}"; do arguments+=(--path "$(page_path "$read_name")"); done\n'
     '  if [ "$SATURATION_DISTINCT_REQUESTS" -eq 1 ]; then arguments+=(--distinct-query "$DISTINCT_SELECTOR_PREFIX"); fi\n'
 )
 _GENERATOR_CALL = (
@@ -608,7 +800,7 @@ _WARMUP_CALLS = (
 _CALIBRATION_READ_FUNCTION = "calibration_read"
 _CALIBRATION_READ_BODY = (
     "  " + _UPSTREAM_IS_FAKE
-    + '    curl -fsS --max-time "$FAKE_READ_TIMEOUT_SECONDS" --cacert "$PROXY_CERT" "$PROXY_BASE_URL$1" 2>"$2"\n'
+    + '    curl -fsS --max-time "$FAKE_READ_TIMEOUT_SECONDS" --cacert "$PROXY_CERT" -H "$FAKE_CALIBRATION_ACCEPT_HEADER" "$PROXY_BASE_URL$1" 2>"$2"\n'
     "  else\n"
     '    timeout -k "$CALLER_KILL_AFTER_SECONDS" "$SATURATION_CELL_SECONDS" \\\n'
     '      kubectl --kubeconfig "$CALLER_KUBECONFIG" --context "$PROXY_CONTEXT" get --raw "$1" 2>"$2"\n'
@@ -685,14 +877,17 @@ _UPSTREAM_REFUSAL_END = '"\nfi\n'
 _UPSTREAM_TOP_LEVEL_SITES = (_UPSTREAM_SITE_REFUSAL, _UPSTREAM_SITE_COORDINATES, _UPSTREAM_SITE_START, _UPSTREAM_SITE_IDENTITY)
 _UPSTREAM_FUNCTION_SITES = (_WARMUP_FUNCTION, _CALIBRATION_READ_FUNCTION)
 #: The setting's other uses, with how often each stands in the code: its default, its check, two
-#: messages, and the value handed to the jq that builds a row and to the one that builds the record.
+#: messages, what the Secret read asks of it, and the value handed to the jq that builds a row and to the one that builds the record.
 _UPSTREAM_OTHER_USES = {
     'readonly SATURATION_UPSTREAM="${SATURATION_UPSTREAM:-$UPSTREAM_KWOK}"\n': 1,
     'case "$SATURATION_UPSTREAM" in\n  "$UPSTREAM_KWOK"|"$UPSTREAM_FAKE") ;;\n': 1,
     '  *) die "SATURATION_UPSTREAM=$SATURATION_UPSTREAM must be $UPSTREAM_KWOK or $UPSTREAM_FAKE" ;;\n': 1,
     'log "upstream: $SATURATION_UPSTREAM"\n': 1,
+    '  [ "$SATURATION_UPSTREAM" = "$UPSTREAM_FAKE" ] || die "the $FAKE_ONLY_READ read needs': 1,
     '--arg upstream "$SATURATION_UPSTREAM" --arg fake_upstream "$UPSTREAM_FAKE" ': 2,
 }
+#: The check of the upstream's value, which the check of the reads follows: the Secret read asks for one.
+_UPSTREAM_OTHER_USES_CHECK = 'case "$SATURATION_UPSTREAM" in\n  "$UPSTREAM_KWOK"|"$UPSTREAM_FAKE") ;;\n'
 #: What only a `kwok` sweep sets. Under `set -u` a `fake` sweep that read one would end there, so every
 #: place the code holds one is in a branch a `fake` sweep does not take, or in `kc_admin`, which it never calls.
 _KWOK_ONLY_VARIABLES = ("KC", "CA", "SERVER", "CTX", "PROXY_TOKEN_FILE")
@@ -868,8 +1063,7 @@ _FAKE_PASSAGE_SAYS = (
     " `errors and non-2xx` is 0",
     "where the host was busy the machine was the limit",
     "The three CPU columns, of the proxy, the fake and the generator, say which of them used the machine",
-    "The answers in the cells are gzip, since the generator asks for it and reads the bytes without inflating them",
-    "the sizes of the reads listed below this note are of identity bytes",
+    "\\(answers)",
     "Do not compare a row here with a row of a sweep against a kwok cluster",
     "the pages are synthetic",
     "no credentials, token refresh or RBAC",
@@ -1021,6 +1215,31 @@ def _go_int_constant(path: pathlib.Path, name: str) -> int:
     if match is None:
         raise AssertionError(f"{path.relative_to(_REPO_ROOT)} no longer declares {name} as an integer")
     return int(match.group(1))
+
+
+def _go_shift_constant(path: pathlib.Path, name: str) -> int:
+    """The value of `name = 2 << 20`, with or without a type, in a Go const block."""
+    match = re.search(_GO_SHIFT_CONSTANT.format(name=re.escape(name)), path.read_text(), re.MULTILINE)
+    if match is None:
+        raise AssertionError(f"{path.relative_to(_REPO_ROOT)} no longer declares {name} as a shift")
+    return int(match.group("base")) << int(match.group("shift"))
+
+
+def _go_code(path: pathlib.Path) -> str:
+    """A Go source without its comment lines; a comment after code on a line stays."""
+    return "".join(line for line in path.read_text().splitlines(keepends=True) if not line.lstrip().startswith("//"))
+
+
+def _go_uses(pattern: re.Pattern) -> dict:
+    """How often `pattern` matches in each Go source of the operator's module, tests and comment lines left out."""
+    uses = {}
+    for path in sorted(_OPERATOR_MODULE.rglob("*.go")):
+        if path.name.endswith(_GO_TEST_SUFFIX):
+            continue
+        count = len(pattern.findall(_go_code(path)))
+        if count:
+            uses[path.relative_to(_OPERATOR_MODULE).as_posix()] = count
+    return uses
 
 
 def _classifier_branches(text: str) -> list:
@@ -1394,7 +1613,7 @@ class SaturationWiringTest(unittest.TestCase):
         """One invocation is one request: a core collection path, at the page size the CLI reads at."""
         text = _SATURATION.read_text()
         paths = {m.group("name"): m.group("path") for m in _READ_PATH.finditer(text)}
-        self.assertEqual(sorted(paths), sorted(self.script["READ_NAMES"].split()))
+        self.assertEqual(sorted(paths), sorted(self.script["DEFAULT_READ_NAMES"].split() + [self.script["FAKE_ONLY_READ"]]))
         for name, path in paths.items():
             with self.subTest(name=name):
                 self.assertEqual(path, f"/api/v1/{name}")
@@ -1943,7 +2162,7 @@ class SaturationWiringTest(unittest.TestCase):
         prefix = self.script["DISTINCT_SELECTOR_PREFIX"]
         paths = {m.group("name"): m.group("path") for m in _READ_PATH.finditer(text)}
         index = 7
-        for name in self.script["READ_NAMES"].split():
+        for name in sorted(paths):
             with self.subTest(read=name):
                 page = f'{paths[name]}?limit={self.script["PAGE_LIMIT"]}'
                 cli = f"{page}&{prefix}{index}"
@@ -2201,6 +2420,188 @@ class SaturationWiringTest(unittest.TestCase):
         # Three listeners on loopback, each on a port of its own by default.
         ports = [_DEFAULT_PORT.search(self.script[name]).group("port") for name in _DEFAULT_PORTS]
         self.assertEqual(len(set(ports)), len(_DEFAULT_PORTS), f"two of the default ports are one: {ports}")
+
+    def test_memory_axis_pads_pods_in_one_place_and_the_sweep_takes_the_profile_whole(self):
+        """A `fake` sweep on a profile with padded pods is the memory axis; nothing here runs it.
+
+        Counted, across the operator's Go sources outside tests: every
+        mention, a call or not, of the padding function and of the function
+        that makes its text, and every mention of the payload's field, per file,
+        so a second padding or a reader of the payload that is not listed
+        fails here. Also a pin: the calibration read behind the fake sends
+        no Accept header, as the generator sends none, since the fake keeps
+        a page per Accept header and would hold the pods page twice. A wiring pin for the rest:
+        the fake upstream hands the profile's payload to the generator and
+        holds it to the limit the seeder holds it to, one constant; the
+        script passes the profile file whole, once, records it whole, and
+        names no payload in its code, so it has no second place that says
+        how heavy a page is; `smoke-heavy` is the smoke counts with a
+        payload under that limit whose page of pods stays over the proxy's
+        cache entry size at the least gzip leaves of it; the README carries
+        the run; and the workflow's sweep job does not name the profile.
+        """
+        self.assertEqual(_go_uses(_PADDING_CALL), _PADDING_USES)
+        self.assertEqual(_go_uses(_PADDING_TEXT_CALL), _PADDING_TEXT_USES)
+        self.assertEqual(_go_uses(_PAYLOAD_FIELD), _PAYLOAD_FIELD_USES)
+        fake_main = _FAKE_UPSTREAM_MAIN.read_text()
+        self.assertEqual(fake_main.count(_FAKE_PAYLOAD_HANDOVER), 1)
+        self.assertEqual(fake_main.count(_FAKE_PAYLOAD_BOUND), 1)
+        self.assertEqual((_SEEDER_DIR / "profile.go").read_text().count(_SEEDER_PAYLOAD_BOUND), 1)
+        limit = _go_shift_constant(_FAKEAPISERVER_DIR / "payload.go", "MaxPodPayloadBytes")
+
+        text = _code(_SATURATION.read_text())
+        self.assertEqual(text.count(_FAKE_START_COMMAND), 1)
+        self.assertEqual(text.count(_RECORD_PROFILE), 1)
+        self.assertNotIn("payload", text.lower())
+        # One page per read in the fake's cache, not two: its key holds the Accept header as sent, the
+        # generator sends none, and the calibration's curl is told to send none, behind the fake only.
+        self.assertEqual(self.script["FAKE_CALIBRATION_ACCEPT_HEADER"], _CALIBRATION_ACCEPT_HEADER)
+        self.assertEqual(text.count(_CALIBRATION_ACCEPT_USE), 1)
+        self.assertIn(_CALIBRATION_ACCEPT_USE, _CALIBRATION_READ_BODY.split("  else\n")[0])
+        self.assertEqual(len(re.findall(r"FAKE_CALIBRATION_ACCEPT_HEADER\b", text)), 2)
+        generator = _go_code(_LOAD_GENERATOR)
+        self.assertEqual([use.group("name") for use in _GENERATOR_HEADER_SET.finditer(generator)], _GENERATOR_HEADERS)
+        self.assertEqual(generator.count(_GENERATOR_HEADER_MENTION), len(_GENERATOR_HEADERS))
+        self.assertEqual((_FAKE_UPSTREAM_DIR / "pagecache.go").read_text().count(_FAKE_PAGE_KEY_ACCEPT), 1)
+
+        profiles = _LANE / "profiles"
+        heavy = json.loads((profiles / f"{_HEAVY_PROFILE}.json").read_text())
+        payload = heavy.pop(_PAYLOAD_KEY)
+        self.assertEqual(heavy, json.loads((profiles / f"{_SWEEP_PROFILE}.json").read_text()))
+        self.assertGreater(payload, 0)
+        self.assertLessEqual(payload, limit)
+        entry_cap = _go_shift_constant(_PROXY_DIR / "cache.go", "DefaultCacheMaxEntryBytes")
+        page_padding = int(self.script["PAGE_LIMIT"]) * payload
+        self.assertGreater(page_padding * _GZIP_KEEPS_NUMERATOR // _GZIP_KEEPS_DENOMINATOR, entry_cap)
+
+        self.assertEqual((_LANE / "README.md").read_text().count(_MEMORY_AXIS_RUN), 1)
+        for run in _runs(_workflow()["jobs"][_SWEEP_JOB]):
+            self.assertNotIn(_HEAVY_PROFILE, run)
+
+    def test_secret_read_is_chosen_in_one_place_and_served_by_the_fake_alone(self):
+        """The Secret read loads the proxy's redaction buffer behind the fake upstream; nothing here runs it.
+
+        Counted: every mention in the script's code of the setting that
+        picks the reads, of the list, of its split, of the Secret read's
+        name and of the pattern a name must match; and, across the
+        operator's Go sources outside tests, every mention of the Secrets'
+        payload field, of the function that pads a Secret and of a call or
+        declaration of the generator's Secret, per file. A wiring pin for
+        the rest: without the setting the reads are the three they were;
+        the check of the value and of its names stands whole, once, before
+        the cluster is asked or anything is built, and every reader of the
+        reads iterates the checked array, quoted; the Secret read is refused
+        where the proxy's redaction variable holds a value the proxy reads
+        as off, the values read from its parser; the table's note says what
+        the cells' answers are by the record's reads, and without a Secret
+        read is the sentence it was; no fake profile shares a name with a
+        lane profile; the fake upstream hands both profile
+        keys to the generator and bounds the payload, and the seeder
+        refuses each key by name; the read's path is the fake's and its
+        resource the proxy's; the proxy redacts by default and the script
+        passes it no redaction flag; the fake's profile is the smoke counts with
+        Secrets for more than a page, whose page of annotation values is
+        under what the proxy buffers and over three quarters of it; the
+        README carries the run; and the workflow names no reads.
+        """
+        text = _code(_SATURATION.read_text())
+        self.assertEqual(self.script["DEFAULT_READ_NAMES"], _DEFAULT_READS)
+        self.assertEqual(self.script["READ_NAMES"], _READS_DEFAULTED)
+        self.assertEqual(self.script["FAKE_ONLY_READ"], _SECRET_READ)
+        for mention, times in _READS_MENTIONS.items():
+            with self.subTest(mention=mention):
+                self.assertEqual(len(re.findall(mention, text)), times)
+        self.assertEqual(text.count(_READS_CHECK), 1)
+        self.assertLess(text.index(_READS_CHECK), text.index(_UPSTREAM_SITE_COORDINATES))
+        self.assertLess(text.index(_UPSTREAM_OTHER_USES_CHECK), text.index(_READS_CHECK))
+        for reader in _READS_READERS:
+            with self.subTest(reader=reader.strip()[:40]):
+                self.assertEqual(text.count(reader), 1)
+        self.assertEqual(len(re.findall(r"\bREAD_LIST\b", text)), _READS_CHECK.count("READ_LIST") + len(_READS_READERS))
+        # Bash matches the pattern against the whole value, where `$` is the end of the string and not of a line.
+        self.assertTrue(self.script["READ_NAMES_PATTERN"].endswith(_BASH_END_ANCHOR))
+        whole = re.compile(self.script["READ_NAMES_PATTERN"].removesuffix(_BASH_END_ANCHOR) + r"\Z")
+        for value in _READS_ACCEPTED:
+            self.assertRegex(value, whole)
+        for value in _READS_REFUSED:
+            self.assertNotRegex(value, whole)
+        # The Secret read is refused where the proxy would inherit a value it reads as redaction off:
+        # the values are envBoolOrDefault's, compared as it compares them, trimmed and lowercased.
+        server = _PROXY_SERVER.read_text()
+        self.assertEqual(self.script["PROXY_REDACT_ENV"], _go_string_constant(_PROXY_SERVER, "redactSecretsEnv"))
+        parser = _ENV_BOOL_FUNCTION.search(server)
+        self.assertIsNotNone(parser)
+        self.assertIn("strings.TrimSpace(strings.ToLower(os.Getenv(key)))", parser.group(0))
+        # Every case of the switch is read, one per result: a case this pattern cannot read, or a second
+        # case for one result, fails here and is not dropped.
+        cases = list(_GO_ENV_BOOL.finditer(parser.group(0)))
+        self.assertEqual(len(cases), len(_GO_CASE_LINE.findall(parser.group(0))))
+        self.assertEqual(sorted(m.group("result") for m in cases), ["false", "true"])
+        branches = {m.group("result"): re.findall(r'"([^"]*)"', m.group("values")) for m in cases}
+        self.assertTrue(self.script["PROXY_REDACT_OFF_PATTERN"].endswith(_BASH_END_ANCHOR))
+        off = re.compile(
+            self.script["PROXY_REDACT_OFF_PATTERN"].replace("[[:space:]]", r"\s").removesuffix(_BASH_END_ANCHOR) + r"\Z"
+        )
+        for value in branches["false"]:
+            for spelling in (value, f" {value}\t", value.upper().lower()):
+                self.assertRegex(spelling, off)
+        for value in branches["true"] + ["", "off", "falsey", "00"]:
+            self.assertNotRegex(value, off)
+        self.assertIn('if [[ "${REDACT_SETTING,,}" =~ $PROXY_REDACT_OFF_PATTERN ]]; then\n', text)
+        # The note under the table says what the cells' answers are by the record's reads; without a
+        # Secret read it is the sentence it always was, whole.
+        summary = _function_body(text, "write_summary")
+        self.assertEqual(summary.count(_ANSWERS), 1)
+        self.assertEqual(text.count(_ANSWERS_DEFAULT), 1)
+        self.assertEqual(summary.count(_ANSWERS_USE), 1)
+        self.assertEqual(summary.count(_ANSWERS_ARGUMENT), 1)
+        self.assertEqual(len(re.findall(r"\banswers\b", text)), 5)
+        self.assertEqual(len(re.findall(r"\bsecret_reads?\b", text)), 6)
+        self.assertNotIn("'", _ANSWERS)
+
+        self.assertEqual(_go_uses(_SECRET_FIELD), _SECRET_FIELD_USES)
+        self.assertEqual(_go_uses(_SECRET_PADDING), _SECRET_PADDING_USES)
+        generated = {
+            source: count for source, count in _go_uses(_SECRET_GENERATED).items() if source.startswith(_SECRET_GENERATED_SOURCES)
+        }
+        self.assertEqual(generated, _SECRET_GENERATED_USES)
+        fake_main = _FAKE_UPSTREAM_MAIN.read_text()
+        self.assertEqual(fake_main.count(_FAKE_SECRET_HANDOVER), 1)
+        self.assertEqual(fake_main.count(_FAKE_SECRET_BOUND), 1)
+        seeder = _go_code(_SEEDER_DIR / "profile.go")
+        for refusal in _SEEDER_SECRET_REFUSALS:
+            self.assertEqual(seeder.count(refusal), 1)
+        self.assertEqual(seeder.count(_SEEDER_SECRET_MESSAGE), 1 + len(_SEEDER_SECRET_REFUSALS))
+        for source in (_FAKE_UPSTREAM_MAIN, _SEEDER_DIR / "profile.go"):
+            self.assertEqual(_go_string_constant(source, "secretsKey"), _SECRET_READ)
+            self.assertEqual(_go_string_constant(source, "secretPayloadKey"), _SECRET_PAYLOAD_KEY)
+
+        path = dict((m.group("name"), m.group("path")) for m in _READ_PATH.finditer(text))[_SECRET_READ]
+        for source in (_FAKEAPISERVER_DIR / "discovery.go", _FAKE_UPSTREAM_DIR / "pagecache.go"):
+            self.assertEqual(_go_string_constant(source, "redactedKindPath"), path)
+        self.assertEqual(_go_string_constant(_PROXY_DIR / "policy.go", "secretsResource"), _SECRET_READ)
+        self.assertIn(_PROXY_REDACTION_DEFAULT, server)
+        self.assertNotIn(_PROXY_REDACTION_WORD, _function_body(text, _PROXY_START_FUNCTION).lower())
+
+        profile = json.loads(_SECRET_PROFILE.read_text())
+        secrets, payload = profile.pop(_SECRET_READ), profile.pop(_SECRET_PAYLOAD_KEY)
+        self.assertEqual(profile, json.loads((_LANE / "profiles" / f"{_SWEEP_PROFILE}.json").read_text()))
+        page_limit = int(self.script["PAGE_LIMIT"])
+        self.assertGreater(secrets, page_limit)
+        self.assertLessEqual(payload, _go_shift_constant(_FAKEAPISERVER_DIR / "payload.go", "MaxSecretPayloadBytes"))
+        buffered = _go_shift_constant(_PROXY_DIR / "secrets.go", "maxSecretResponseBytes")
+        self.assertLess(page_limit * payload, buffered)
+        self.assertGreater(page_limit * payload * _GZIP_KEEPS_DENOMINATOR, buffered * _GZIP_KEEPS_NUMERATOR)
+
+        # A record and its files are named by the profile's basename, so no two profiles share one.
+        fake_stems = {path.stem for path in _SECRET_PROFILE.parent.glob("*.json")}
+        self.assertIn(_SECRET_PROFILE.stem, fake_stems)
+        self.assertEqual(fake_stems & {path.stem for path in (_LANE / "profiles").glob("*.json")}, set())
+
+        self.assertEqual((_LANE / "README.md").read_text().count(_SECRET_RUN), 1)
+        workflow = _WORKFLOW.read_text()
+        self.assertNotIn(_READS_SETTING, workflow)
+        self.assertNotIn(_SECRET_PROFILE.stem, workflow)
 
     def test_fake_upstream_starts_under_a_bound_and_every_use_of_its_binary_is_counted(self):
         """The wait for the fake upstream's serving line is timed here; where its binary is run is a wiring pin.

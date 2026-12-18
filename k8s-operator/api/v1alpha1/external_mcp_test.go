@@ -222,8 +222,14 @@ func TestIsOperatorCredentialSecretName(t *testing.T) {
 // ending alone, with no agent part before it, does not have the form.
 func TestIsExternalMCPReservedSecretName(t *testing.T) {
 	endings := []string{"-a2a-mcp-token", "-a2a-inject", "-a2a-door", "-kube-proxy-tls", "-credential-proxy-control", "-profile-identities"}
-	if !reflect.DeepEqual(externalMCPReservedSecretEndings, endings) {
-		t.Fatalf("the endings are %v, expected %v", externalMCPReservedSecretEndings, endings)
+	var listed []string
+	for _, form := range OperatorSecretNameForms() {
+		if !form.VolumeRefused && form.kind == operatorSecretNameEnding {
+			listed = append(listed, form.part)
+		}
+	}
+	if !reflect.DeepEqual(listed, endings) {
+		t.Fatalf("the endings of the list that the volume refusals do not read are %v, expected %v", listed, endings)
 	}
 	var reserved []string
 	for _, agent := range []string{testMCPAgentName, "another", "a"} {
