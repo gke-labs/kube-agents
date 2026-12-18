@@ -181,6 +181,10 @@ func resolvedClustersEntry(raw json.RawMessage) (resolvedClusters, bool) {
 			out.MissingLocations = missing
 		}
 	}
+	// Strict by design: #10389's publisher omits missingLocations on a
+	// complete listing, and its _clean_clusters drops a complete and
+	// missingLocations pair that isn't well formed, so a true beside any
+	// missingLocations (an empty list or null included) is not complete.
 	out.Complete = string(e.Complete) == "true" && len(e.MissingLocations) == 0
 	return out, true
 }

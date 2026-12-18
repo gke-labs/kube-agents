@@ -1043,7 +1043,7 @@ func ScopeClustersOf(parts []Part) (ScopeClusters, bool, error) {
 // page is one batch of targets, this is the whole set, bounded by
 // ScopeClusterSetMaxClusters and ScopeClusterSetMaxBytes.
 //
-// Projects is in project order. Each entry is a project the scope admits for
+// Projects is in strictly increasing project order. Each entry is a project the scope admits for
 // the parent: its clusters as [location, name] pairs (the publisher's own
 // listing shape, with excluded clusters dropped as the page drops them), the
 // listing's At in the publisher's time format (ScopeClusterSetTimeFormat),
@@ -1088,15 +1088,25 @@ const (
 
 const scopeClusterSetKey = "scopeClusterSet"
 
+// onValidateScopeClusterSet, when set (tests only), runs on each validation
+// of a scopeClusterSet, so a test can count them.
+var onValidateScopeClusterSet func()
+
 func validateScopeClusterSet(s ScopeClusterSet) error {
+	if onValidateScopeClusterSet != nil {
+		onValidateScopeClusterSet()
+	}
 	listed := make(map[string]bool, len(s.Projects))
 	total := 0
-	for _, p := range s.Projects {
+	for i, p := range s.Projects {
 		if !validDNS1123Label(p.Project) {
 			return fmt.Errorf("scope cluster set: %q is not a project", p.Project)
 		}
 		if listed[p.Project] {
 			return fmt.Errorf("scope cluster set: project %q is listed twice", p.Project)
+		}
+		if i > 0 && p.Project < s.Projects[i-1].Project {
+			return fmt.Errorf("scope cluster set: project %q is out of project order", p.Project)
 		}
 		listed[p.Project] = true
 		if p.At != "" {
@@ -1210,6 +1220,26 @@ func NewScopeClusterSet(unknown bool, projects []ScopeClusterSetProject) (ScopeC
 	return out, nil
 }
 
+// PackScopeClusterSetPart is NewScopeClusterSet(unknown, projects) as a data
+// part: the same bytes as ScopeClusterSetPart of that set, with the set
+// validated once, by NewScopeClusterSet, rather than again on the way out.
+func PackScopeClusterSetPart(unknown bool, projects []ScopeClusterSetProject) (Part, error) {
+	s, err := NewScopeClusterSet(unknown, projects)
+	if err != nil {
+		return Part{}, err
+	}
+	return scopeClusterSetPartOf(s)
+}
+
+// scopeClusterSetPartOf is s, already validated, as a data part.
+func scopeClusterSetPartOf(s ScopeClusterSet) (Part, error) {
+	data, err := json.Marshal(map[string]ScopeClusterSet{scopeClusterSetKey: s})
+	if err != nil {
+		return Part{}, err
+	}
+	return Part{Kind: "data", Data: data}, nil
+}
+
 // ScopeClusterSetPart is s as a data part, refused when s breaks the bounds.
 func ScopeClusterSetPart(s ScopeClusterSet) (Part, error) {
 	if s.Projects == nil {
@@ -1218,11 +1248,7 @@ func ScopeClusterSetPart(s ScopeClusterSet) (Part, error) {
 	if err := validateScopeClusterSet(s); err != nil {
 		return Part{}, err
 	}
-	data, err := json.Marshal(map[string]ScopeClusterSet{scopeClusterSetKey: s})
-	if err != nil {
-		return Part{}, err
-	}
-	return Part{Kind: "data", Data: data}, nil
+	return scopeClusterSetPartOf(s)
 }
 
 // ScopeClusterSetOf finds the scopeClusterSet part among parts, by its own

@@ -1182,10 +1182,11 @@ to judge the checks that need every cluster of a project (#10284). It reads noth
 ], "notCarried": ["team-z"]}}
 ```
 
-- `projects` is in project order. Each entry's `clusters` are the ones the page would offer from
+- `projects` is in strictly increasing project order. Each entry's `clusters` are the ones the page would offer from
   that project, every one rather than a page's worth: a cluster `exclude.clusters` names is dropped,
   as on the page. `at` is the listing's own stamp in the publisher's time format
-  (`2006-01-02T15:04:05Z`).
+  (`2006-01-02T15:04:05Z`). An entry whose `at` isn't exactly that (fractional seconds, say) is
+  listed as though no listing carried it, so one bad entry never costs the whole set.
 - `complete` is true only when all of these hold: the publisher's entry says `complete: true` with
   no `missingLocations` (#10388), its `at` is within the resolved scope's freshness bound and not
   ahead of the gateway's clock past the skew allowed, and the parent's scope holds the whole project
@@ -1203,6 +1204,9 @@ to judge the checks that need every cluster of a project (#10284). It reads noth
   every project in scope, none complete), or the scope declares no boundary. It is also set for a
   parent scoped to one cluster, whose set is empty. An empty set with no `unknown` means the gateway
   read a listing and the scope admitted nothing for that parent.
+- Under an unbounded scope, `unknown` comes with per-project entries that may be complete: only
+  projects with a listing are listed, so `unknown` there means the set of projects is open, not that
+  no project's clusters are known.
 - Names are DNS-1123 labels, projects are unique, a project lists a cluster at most once, and
   `complete` or a non-empty `clusters` needs an `at`. A reader refuses a value past 256 KiB before
   decoding it, and refuses a part that breaks these bounds, or a second part (`lib.ScopeClusterSetOf`).

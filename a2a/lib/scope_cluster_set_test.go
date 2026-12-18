@@ -98,6 +98,7 @@ func TestScopeClusterSetRefusals(t *testing.T) {
 		"project not a label":     one(ScopeClusterSetProject{Project: "Team_A", At: at, Clusters: pairs("l", "c")}),
 		"project past 63":         one(ScopeClusterSetProject{Project: long + "a", At: at, Clusters: pairs("l", "c")}),
 		"duplicate project":       {Projects: []ScopeClusterSetProject{csProject("p", 1, true), csProject("p", 1, false)}},
+		"projects out of order":   {Projects: []ScopeClusterSetProject{csProject("q", 1, true), csProject("p", 1, true)}},
 		"cluster not a label":     one(ScopeClusterSetProject{Project: "p", At: at, Clusters: pairs("l", "Prod")}),
 		"location not a label":    one(ScopeClusterSetProject{Project: "p", At: at, Clusters: pairs("us.central1", "c")}),
 		"empty cluster name":      one(ScopeClusterSetProject{Project: "p", At: at, Clusters: pairs("l", "")}),
@@ -282,5 +283,40 @@ func TestScopeClusterSetOlderReadersSkipIt(t *testing.T) {
 	// And the other way: a page is not a set.
 	if _, ok, err := ScopeClusterSetOf([]Part{page}); ok || err != nil {
 		t.Fatalf("a page read as a set: ok %v err %v", ok, err)
+	}
+}
+
+// TestPackScopeClusterSetPartValidatesOnce: packing a set into its part
+// validates it once, where NewScopeClusterSet and then ScopeClusterSetPart
+// validate it twice, and gives the same bytes. ScopeClusterSetPart still
+// validates a set built any other way (TestScopeClusterSetRefusals).
+//
+// It runs on its own, not in parallel, so no other test validates while the
+// hook counts (parallel tests wait for the sequential ones).
+func TestPackScopeClusterSetPartValidatesOnce(t *testing.T) {
+	projects := []ScopeClusterSetProject{csProject("p1", 3, true), csProject("p2", ScopeClusterSetMaxClusters, false), csProject("p3", 1, false)}
+	set, err := NewScopeClusterSet(true, projects)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := ScopeClusterSetPart(set)
+	if err != nil {
+		t.Fatal(err)
+	}
+	validations := 0
+	onValidateScopeClusterSet = func() { validations++ }
+	got, err := PackScopeClusterSetPart(true, projects)
+	onValidateScopeClusterSet = nil
+	if err != nil {
+		t.Fatal(err)
+	}
+	if validations != 1 {
+		t.Fatalf("packing the part validated the set %d times, want once", validations)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("packed part =\n%s\nwant\n%s", got.Data, want.Data)
+	}
+	if _, err := PackScopeClusterSetPart(false, []ScopeClusterSetProject{csProject("q", 1, true), csProject("p", 1, true)}); err == nil {
+		t.Fatal("a set out of project order was packed")
 	}
 }

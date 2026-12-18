@@ -226,10 +226,16 @@ func buildScopeView(in scopeClustersInput) scopeClustersView {
 		})
 		targets = slices.Compact(targets)
 		if holdsProject(p) || len(targets) > 0 {
-			e := lib.ScopeClusterSetProject{Project: p, At: entry.At, Clusters: make([][]string, 0, len(targets)),
-				Complete: whole && entry.Complete && freshWithin(entry.At, in.now, bound)}
-			for _, t := range targets {
-				e.Clusters = append(e.Clusters, []string{t.Location, t.Cluster})
+			e := lib.ScopeClusterSetProject{Project: p, Clusters: make([][]string, 0, len(targets))}
+			// An `at` the part's format doesn't hold exactly (this reader takes
+			// fractional seconds) reads in the set as no listing, so one entry
+			// never costs the whole set.
+			if at, err := time.Parse(lib.ScopeClusterSetTimeFormat, entry.At); err == nil && at.Format(lib.ScopeClusterSetTimeFormat) == entry.At {
+				e.At = entry.At
+				e.Complete = whole && entry.Complete && freshWithin(entry.At, in.now, bound)
+				for _, t := range targets {
+					e.Clusters = append(e.Clusters, []string{t.Location, t.Cluster})
+				}
 			}
 			view.set = append(view.set, e)
 		}
@@ -325,7 +331,13 @@ func validClusterTarget(t clusterTarget) bool {
 // scopeClustersParts is the scopeClusters part for a delegating profile
 // parent (profileTargetsParts), or none when it can't be built, logged.
 func (g *Gateway) scopeClustersParts(parent TaskRef, taskID string) []lib.Part {
-	view := g.profileScopeView(parent)
+	return g.scopeViewParts(g.profileScopeView(parent), parent, taskID)
+}
+
+// scopeViewParts is view's page part and, beside it, its set part: a page
+// that can't be built takes the set with it, and a set that can't be built
+// costs only the set.
+func (g *Gateway) scopeViewParts(view scopeClustersView, parent TaskRef, taskID string) []lib.Part {
 	part, err := lib.ScopeClustersPart(view.page)
 	if err != nil {
 		g.log.Warn("scope clusters not attached to a profile task", lib.LogKeyTask, taskID, correlationAttr(parent.CorrelationID), "err", err)
@@ -339,12 +351,9 @@ func (g *Gateway) scopeClustersParts(parent TaskRef, taskID string) []lib.Part {
 // with no set treats every project as not complete. It goes only where the
 // page goes, and from the same build.
 func (g *Gateway) scopeClusterSetParts(view scopeClustersView, parent TaskRef, taskID string) []lib.Part {
-	set, err := lib.NewScopeClusterSet(view.setUnknown, view.set)
+	part, err := lib.PackScopeClusterSetPart(view.setUnknown, view.set)
 	if err == nil {
-		var part lib.Part
-		if part, err = lib.ScopeClusterSetPart(set); err == nil {
-			return []lib.Part{part}
-		}
+		return []lib.Part{part}
 	}
 	g.log.Warn("scope cluster set not attached to a profile task", lib.LogKeyTask, taskID, correlationAttr(parent.CorrelationID), "err", err)
 	return nil
