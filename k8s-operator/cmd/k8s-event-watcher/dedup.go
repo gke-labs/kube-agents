@@ -15,11 +15,13 @@
 package main
 
 import (
+	"container/list"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -75,6 +77,9 @@ type dedupEntry struct {
 	// the scale-up hold) is still being sighted. Written by Sighted, read by
 	// QuietIncidents beside LastSeen.
 	LastDelivered time.Time `json:"last_delivered,omitzero"`
+	// lruElem is this entry's element in dedupCache.lru. It is unexported so
+	// the snapshot skips it, and it is set for every entry in the map.
+	lruElem *list.Element
 }
 
 // quietIncident is an incident whose alert went out and whose object has
@@ -117,7 +122,10 @@ const (
 // dedupCache is an in-memory store that suppresses repeat alerts for the same failure
 // within a rolling time window (e.g., 5 minutes). To prevent the program from running out
 // of memory, the cache is limited to a maximum of 10,000 active incidents. If this limit
-// is reached, the oldest (least recently seen) incidents are automatically evicted to make room.
+// is reached, the oldest (least recently seen) incidents are automatically evicted in O(1)
+// to make room. Nothing sweeps expired entries, so a busy cluster's cache fills to the
+// limit and stays there: the limit is the steady-state size of every cluster's cache, and
+// the fleet holds one cache per cluster.
 type dedupCache struct {
 	mu sync.Mutex
 	// writeMu serialises Snapshot's encode-write-rename: the snapshot loop and
@@ -125,6 +133,7 @@ type dedupCache struct {
 	// would interleave into a file neither wrote.
 	writeMu     sync.Mutex
 	entries     map[EventKey]*dedupEntry
+	lru         *list.List
 	window      time.Duration
 	max         int
 	persistPath string
@@ -140,6 +149,7 @@ func newDedupCache(window time.Duration, persistPath string) (*dedupCache, error
 	}
 	c := &dedupCache{
 		entries:     make(map[EventKey]*dedupEntry),
+		lru:         list.New(),
 		window:      window,
 		max:         maxDedupEntries,
 		persistPath: persistPath,
@@ -198,13 +208,12 @@ func (c *dedupCache) Observe(key EventKey, message string, eventLastTS time.Time
 	entry, ok := c.entries[key]
 	if !ok {
 		// First sighting for this key.
-		c.evictIfFull()
-		c.entries[key] = &dedupEntry{
+		c.insertLocked(key, &dedupEntry{
 			FirstSeen:   now,
 			LastSeen:    now,
 			EventLastTS: eventLastTS,
 			Count:       1,
-		}
+		})
 		return dedupResult{Kind: dedupNewIncident, Count: 1}
 	}
 	if !eventLastTS.After(entry.EventLastTS) {
@@ -214,26 +223,26 @@ func (c *dedupCache) Observe(key EventKey, message string, eventLastTS time.Time
 	}
 	if now.Sub(entry.LastSeen) > c.window {
 		// Case 2: Cooldown expired. Create a new session.
-		c.evictIfFull()
-		c.entries[key] = &dedupEntry{
+		c.insertLocked(key, &dedupEntry{
 			FirstSeen:   now,
 			LastSeen:    now,
 			EventLastTS: eventLastTS,
 			Count:       1,
-		}
+		})
 		return dedupResult{Kind: dedupNewIncident, Count: 1}
 	}
 	// Case 3: Incident is ongoing within the active window.
 	entry.Count++
 	entry.LastSeen = now
 	entry.EventLastTS = eventLastTS
+	c.lru.MoveToBack(entry.lruElem)
 	return dedupResult{Kind: dedupDuplicate, SessionID: entry.SessionID, Count: entry.Count}
 }
 
 // BindSession attaches the SessionID from a successful CreateSession
 // call to the entry created by the preceding Observe. No-op if the
-// entry has since been evicted (window elapsed AND the LRU sweep
-// dropped it), which is a possible but harmless race.
+// entry has since been evicted at the cap, which is a possible but
+// harmless race.
 //
 // Applies the same reason canonicalization Observe does so a caller
 // that saw a `dedupNewIncident` result on one reason variant can
@@ -378,7 +387,7 @@ func (c *dedupCache) MarkPolicyFiltered(key EventKey, message string) {
 		return
 	}
 	if entry.Reopened {
-		delete(c.entries, key)
+		c.deleteLocked(key)
 		return
 	}
 	entry.PolicyFiltered = true
@@ -420,13 +429,13 @@ func (c *dedupCache) ReopenIfPolicyFiltered(key EventKey, message string, eventL
 	if !ok || !entry.PolicyFiltered || entry.Reopened {
 		return false
 	}
-	c.entries[key] = &dedupEntry{
+	c.insertLocked(key, &dedupEntry{
 		FirstSeen:   now,
 		LastSeen:    now,
 		EventLastTS: eventLastTS,
 		Count:       1,
 		Reopened:    true,
-	}
+	})
 	return true
 }
 
@@ -461,27 +470,42 @@ func (c *dedupCache) Forget(key EventKey, message string) {
 	key.Reason = canonicalizeReason(key.Reason, message)
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.deleteLocked(key)
+}
+
+// insertLocked stores entry under key at the MRU tail of c.lru, replacing any
+// prior entry for key without leaking its list element and evicting the oldest
+// entry in O(1) if the cache is at capacity. The prior entry goes first, so a
+// replacement at capacity frees its own slot and evicts no other key. Caller
+// must hold c.mu.
+func (c *dedupCache) insertLocked(key EventKey, entry *dedupEntry) {
+	c.deleteLocked(key)
+	c.evictIfFull()
+	entry.lruElem = c.lru.PushBack(key)
+	c.entries[key] = entry
+}
+
+// deleteLocked removes key from both c.entries and c.lru. Caller must hold c.mu.
+func (c *dedupCache) deleteLocked(key EventKey) {
+	entry, ok := c.entries[key]
+	if !ok {
+		return
+	}
+	c.lru.Remove(entry.lruElem)
+	entry.lruElem = nil
 	delete(c.entries, key)
 }
 
-// evictIfFull is called under lock. If the cache is at capacity,
-// evicts the LRU entry (lowest LastSeen). Bounded O(N) scan; called
-// only on new-incident cache-miss paths so amortized cost is fine.
+// evictIfFull is called under lock. If the cache is at capacity, it evicts the
+// entry at the front of c.lru in O(1): the least recently inserted or
+// refreshed. That is the entry with the lowest LastSeen only while the clock
+// does not step back. A map and a list that disagree panic here; they do not
+// let the cache grow past the cap.
 func (c *dedupCache) evictIfFull() {
 	if len(c.entries) < c.max {
 		return
 	}
-	var oldestKey EventKey
-	var oldestTs time.Time
-	first := true
-	for k, e := range c.entries {
-		if first || e.LastSeen.Before(oldestTs) {
-			oldestKey = k
-			oldestTs = e.LastSeen
-			first = false
-		}
-	}
-	delete(c.entries, oldestKey)
+	c.deleteLocked(c.lru.Front().Value.(EventKey))
 }
 
 // Len returns the current cache size. Test / metrics helper.
@@ -530,7 +554,9 @@ func (c *dedupCache) Snapshot() error {
 }
 
 // restore reads persistPath (if it exists) and hydrates the cache.
-// Called by newDedupCache during construction.
+// Called by newDedupCache during construction. Entries load oldest LastSeen
+// first, so the eviction order survives a restart, and a snapshot that holds
+// more entries than the cap keeps the newest.
 //
 // No read failure is fatal. A missing file is the normal first startup, and
 // anything else — EIO on a network-backed volume, a restored PVC whose
@@ -558,15 +584,32 @@ func (c *dedupCache) restore() {
 		log.Printf("dedup: unmarshal snapshot (starting fresh): %v", err)
 		return
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	type restoredEntry struct {
+		key   EventKey
+		entry dedupEntry
+	}
+	restored := make([]restoredEntry, 0, len(snapshot))
 	for keyStr, entry := range snapshot {
 		key, ok := deserializeKey(keyStr)
 		if !ok {
 			continue // silently skip malformed keys
 		}
-		e := entry
-		c.entries[key] = &e
+		restored = append(restored, restoredEntry{key: key, entry: entry})
+	}
+	slices.SortFunc(restored, func(a, b restoredEntry) int {
+		if cmp := a.entry.LastSeen.Compare(b.entry.LastSeen); cmp != 0 {
+			return cmp
+		}
+		if a.key.UID != b.key.UID {
+			return strings.Compare(a.key.UID, b.key.UID)
+		}
+		return strings.Compare(a.key.Reason, b.key.Reason)
+	})
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, item := range restored {
+		e := item.entry
+		c.insertLocked(item.key, &e)
 	}
 }
 

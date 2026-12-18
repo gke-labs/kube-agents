@@ -47,7 +47,7 @@ console's Harness limits page reads `harness-limits.json`.
   `capability-usage.json` and `capability-usage.md` beside the verdict.
   [`sized-fleet-results.md`](sized-fleet-results.md) holds the M and L runs' results and the
   monthly cost projection.
-- `mock-profiles/`: the fleet profiles (`small.yaml`, `medium-250.yaml`, `large-2500.yaml`) of the
+- `mock-profiles/`: the fleet profiles (`small.yaml`, `l3-enterprise.yaml`, `medium-250.yaml`, `large-2500.yaml`) of the
   mock fleet scale twin ([`mock-fleet-scale-twin.md`](../../docs/designs/mock-fleet-scale-twin.md)).
   `hack/mock_fleet.py` applies one to a running `mocks/fleet/` and grades a measurements file
   against its limits. Nothing collects those measurements yet, and no lane runs a profile.
