@@ -765,9 +765,11 @@ func TestACardWithAKeyThisOperatorDoesNotRenderIsStale(t *testing.T) {
 		raw  []byte
 		want bool
 	}{
-		"the rendered card":          {plain, true},
-		"a top-level unrendered key": {withKey("scheduledChildren", "Accept"), false},
-		"an unrendered key, as null": {withKey("scheduledChildren", nil), false},
+		"the rendered card": {plain, true},
+		// A key no operator renders yet; scheduledChildren, the first such key,
+		// is rendered since #9485.
+		"a top-level unrendered key": {withKey("aKeyFromANewerOperator", "Accept"), false},
+		"an unrendered key, as null": {withKey("aKeyFromANewerOperator", nil), false},
 		"a nested unrendered key":    {withKey("clusterRef.zone", "us-east1-b"), false},
 	} {
 		entry, err := parseDirectoryEntry(tc.raw)
@@ -792,7 +794,7 @@ func TestACardWithAKeyThisOperatorDoesNotRenderIsStale(t *testing.T) {
 	if err := json.Unmarshal(stale, &card); err != nil {
 		t.Fatal(err)
 	}
-	card["scheduledChildren"] = "Accept"
+	card["aKeyFromANewerOperator"] = "Accept"
 	payload, _ := json.Marshal(card)
 	raw, _ := json.Marshal(a2aCardEnvelope{Kind: a2aKindAgentCard, Payload: payload})
 	entry, err := parseDirectoryEntry(raw)
