@@ -242,6 +242,11 @@ type relayState struct {
 	// work to kanban cards that report into the conversation themselves
 	// (#3258).
 	handoff bool
+	// cardsReported is set once the task published lib.ArtifactHandoff with
+	// lib.HandoffCardsReported: a delegated child whose answer is its
+	// settled cards' reports alone, which the kanban notifier posts into the
+	// conversation too, so the relay does not post that answer (#10338).
+	cardsReported bool
 	// local is set when this gateway started the task (startTaskWith), so
 	// every event of it reached this process's relay: an event acked and
 	// lost before its batch takes a crash, and a restart starts the task's
@@ -1181,6 +1186,7 @@ func (g *Gateway) applyArtifact(ctx context.Context, rec *SessionRecord, rs *rel
 		// The task handed its work to kanban cards (#3258); read with the
 		// terminal's mark by a delegated child's wake, never rendered.
 		rs.handoff = rs.handoff || lastTextPart(a.Artifact.Parts) == lib.HandoffCards
+		rs.cardsReported = rs.cardsReported || lastTextPart(a.Artifact.Parts) == lib.HandoffCardsReported
 	case lib.ArtifactDelegate:
 		// A request to the gateway, never rendered to chat.
 		rs.sawDelegate = true
@@ -1378,6 +1384,9 @@ func (g *Gateway) relayTerminal(ctx context.Context, rec *SessionRecord, rs *rel
 			if foldHandedOff(task) {
 				rs.handoff = true
 			}
+			if foldCardsReported(task) {
+				rs.cardsReported = true
+			}
 			if needDelegate {
 				g.runFoldedDelegate(ctx, rec, rs, taskID, addressee, task)
 			}
@@ -1514,6 +1523,14 @@ func (g *Gateway) relayTerminal(ctx context.Context, rec *SessionRecord, rs *rel
 			// hand-over below fails to send.
 			g.log.Info("child result left to its waiting profile parent", lib.LogKeyTask, taskID, correlationAttr(ref.CorrelationID), "parent", ref.ParentTaskID)
 			heldForParent, heldChat = &answer, answerChat
+			answerChat = chatmsg.Reading{}
+		} else if cardsReportedPost(rec, ref, rs) {
+			// A delegated child that waited on its cards answered with
+			// their reports alone, and the kanban notifier posts those
+			// reports into this conversation itself, in either order with
+			// this terminal: posted here as well, the answer showed twice
+			// (#10338). The wake below still reads it.
+			g.log.Info("child result not posted: its cards' reports post to the conversation", lib.LogKeyTask, taskID, correlationAttr(ref.CorrelationID))
 			answerChat = chatmsg.Reading{}
 		} else if !isConsoleConversation(rec.Key) {
 			if ref.TerminalObserved && result == completedNonTextResult {

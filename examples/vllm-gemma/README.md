@@ -61,7 +61,7 @@ A working server answers with `"finish_reason": "tool_calls"` and a `kubectl_get
 
 ## Connect kube-agents
 
-Install or upgrade with the `openai_compatible` provider ([Inference gateway: OpenAI-compatible endpoints](https://gke-labs.github.io/kube-agents/concepts/inference-gateway/#openai-compatible-endpoints-self-hosted-or-private)):
+Install or upgrade with the `openai_compatible` provider ([Inference gateway: OpenAI-compatible endpoints](https://kubeagents.dev/concepts/inference-gateway/#openai-compatible-endpoints-self-hosted-or-private)):
 
 | `install.env` key               | Value                                                                        |
 | ------------------------------- | ---------------------------------------------------------------------------- |
