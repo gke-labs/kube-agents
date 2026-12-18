@@ -17,8 +17,12 @@ SKIP_TASKS = {
     API_TASK,
     # Tasks that need pre-seeded fleet/board/GitOps/GCP state or run multi-cluster benchmarks.
     "board-listing-spill-read-not-delegated",
+    "chat-reply-under-kept-report-after-roll",
     "chat-routing-fleet-question",
     "chat-routing-fleet-question-sized",
+    "cluster-agent-kcc-audit-collector",
+    "cluster-agent-security-audit-script",
+    "cluster-agent-storage-audit-collector",
     "inspect-repository-unmanaged-and-context-read",
     "observability-trace-latency-brokered",
     "observability-watcher-scrape-state",

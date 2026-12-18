@@ -3,7 +3,8 @@ set -euo pipefail
 
 CASE_ID="${1:?usage: run-kind-case.sh <case-id>}"
 OUT_DIR="${EVAL_OUT_DIR:-/out}"
-CTX="kind-kube-agents-eval"
+CLUSTER="kube-agents-eval"
+CTX="kind-${CLUSTER}"
 NS="kubeagents-system"
 mkdir -p "${OUT_DIR}/logs"
 
@@ -27,7 +28,7 @@ export JUDGE_PROVIDER="${JUDGE_PROVIDER:-gemini}"
 # Keep judge model independent of the evaluated agent model (matches hack/ci-eval-pr.sh).
 export JUDGE_MODEL="${JUDGE_MODEL_OVERRIDE:-${JUDGE_MODEL:-gemini-3.8-flash}}"
 export AGENT_API_KEY="${GEMINI_API_KEY}"
-export BENCH_TF_ROOT="./tf" PROJECT_ID="${GOOGLE_CLOUD_PROJECT:-kind}" CLUSTER_NAME="kind"
+export BENCH_TF_ROOT="./tf" PROJECT_ID="${GOOGLE_CLOUD_PROJECT:-kind}" CLUSTER_NAME="${CLUSTER}"
 
 rm -rf bench/results
 BENCH_RC=0

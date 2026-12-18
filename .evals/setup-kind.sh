@@ -112,10 +112,23 @@ TAG="${TAG:-$(git -c safe.directory='*' rev-parse --short HEAD)}"
 AGENT_MODEL="${EVAL_MODEL:-${MODEL_DEFAULT_NAME:-gemini-3.8-flash}}"
 AGENT_MODEL="${AGENT_MODEL#google/}"
 
+# Reuse keys from an existing cluster so retried setup does not leave un-restarted pods stale (matches hack/kind-up.sh).
+existing_key() {
+  kubectl --context "${CTX}" -n "${NS}" get secret platform-agent-secrets \
+    -o "go-template={{index .data \"$1\" | base64decode}}" 2>/dev/null || true
+}
 KEY_DIR="$(umask 077 && mktemp -d)"
-printf '%s' "$(openssl rand -hex 32)" >"${KEY_DIR}/api_server_key"
+existing_key API_SERVER_KEY >"${KEY_DIR}/api_server_key"
+if [ ! -s "${KEY_DIR}/api_server_key" ]; then
+  printf '%s' "$(openssl rand -hex 32)" >"${KEY_DIR}/api_server_key"
+fi
 printf '%s' "${GEMINI_API_KEY:-service-portal-placeholder}" >"${KEY_DIR}/gemini_api_key"
-ssh-keygen -q -t ed25519 -N '' -C "kube-agents kind sandbox" -f "${KEY_DIR}/id_sandbox"
+existing_key SANDBOX_SSH_PRIVATE_KEY >"${KEY_DIR}/id_sandbox"
+existing_key SANDBOX_SSH_PUBLIC_KEY >"${KEY_DIR}/id_sandbox.pub"
+if [ ! -s "${KEY_DIR}/id_sandbox" ] || [ ! -s "${KEY_DIR}/id_sandbox.pub" ]; then
+  rm -f "${KEY_DIR}/id_sandbox" "${KEY_DIR}/id_sandbox.pub"
+  ssh-keygen -q -t ed25519 -N '' -C "kube-agents kind sandbox" -f "${KEY_DIR}/id_sandbox"
+fi
 
 EXTRA_HELM_ARGS=()
 [ -f "${CA_CERT}" ] && EXTRA_HELM_ARGS+=(--set "litellm.networkPolicy=false")
