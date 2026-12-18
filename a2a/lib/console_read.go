@@ -186,8 +186,8 @@ type ConsoleReadAnswer struct {
 }
 
 // ConsoleRun is one unattended run's steps, oldest first, as its executor
-// published them on TASKS: thinking, the model's progress prose, and each
-// tool call by its tool and title. The gateway takes nothing else from an
+// published them on TASKS: the model's progress prose, and each tool call by
+// its tool and title. Never its thinking. The gateway takes nothing else from an
 // activity entry: an executor that also publishes a call's input shape or a
 // result or error preview (hermes-bridge does) has them left out. Expired
 // says TASKS no longer holds the run (it keeps a task's events for a bounded
@@ -201,13 +201,15 @@ type ConsoleRun struct {
 
 // ConsoleStep kinds.
 const (
+	// ConsoleStepThinking is a kind the run op no longer sends (the model's
+	// thinking is not shown); kept so a reader built against it still compiles.
 	ConsoleStepThinking = "thinking"
 	ConsoleStepProgress = "progress"
 	ConsoleStepTool     = "tool"
 )
 
 // ConsoleStep is one step of a run. Tool is the tool's name for a tool
-// step; Text is the thinking, the prose, or the tool call's title.
+// step; Text is the prose or the tool call's title.
 // Truncated says Text was cut at ConsoleReadRunStepTextMax.
 type ConsoleStep struct {
 	Kind      string    `json:"kind"`

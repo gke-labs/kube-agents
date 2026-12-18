@@ -8130,7 +8130,16 @@ Mutation(
         ("\ttext = answerscrub.ScrubInline(text)\n", "\t_ = answerscrub.ScrubInline\n"),
         "test_A3_every_step_passes_the_shape_scrub",
         "drop the second scrub, since the executor scrubbed already -- a "
-        "credential the executor's rules missed in thinking reaches the console",
+        "credential the executor's rules missed in prose reaches the console",
+    ),
+    Mutation(
+        "A3-console-run-shows-thinking",
+        "a2a/gateway/console_steps.go",
+        ("\tcase lib.ArtifactProgress:\n", "\tcase lib.ArtifactThinking, lib.ArtifactProgress:\n"),
+        "test_A3_a_runs_thinking_is_never_a_step",
+        "show the model's thinking while TASKS still holds the run, since it "
+        "explains the steps -- the console then shows for 72 hours what the "
+        "stored record leaves out on purpose",
     ),
     Mutation(
         "A3-console-run-names-the-tier",

@@ -14,9 +14,9 @@ import (
 // key and task id; the gateway reads the run's report record, applies the
 // rule the page applied to it (consoleReports), and reads the run's events
 // from TASKS at the addressee the record names. The asker never names a
-// subject. What comes back is what the run's executor published: thinking,
-// the model's progress prose, and each tool call's tool and title, in the
-// order published; nothing else of an activity entry (an input shape, a
+// subject. What comes back is what the run's executor published of the
+// model's progress prose and each tool call's tool and title, in the order
+// published; never its thinking, and nothing else of an activity entry (an input shape, a
 // result or error preview) is passed on. TASKS keeps a task's events for a
 // bounded time; a run it no longer holds answers expired, and its report, on
 // the page, remains. A page cursor is an index into the run's steps as TASKS
@@ -27,8 +27,8 @@ import (
 // Every step's text also passes the answer scrub's shape rules here. The
 // executor already scrubbed it, with the values its tool results held, before
 // publishing, as it scrubbed the report text; this is a second pass the report
-// path doesn't take, on purpose: the steps carry the model's thinking and
-// prose, more than the report does.
+// path doesn't take, on purpose: the steps carry the model's prose and its
+// commands, more than the report does.
 
 // consoleRunSource is what the run op reads a run's events through, so a test
 // can stand in for TASKS.
