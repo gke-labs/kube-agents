@@ -1664,33 +1664,58 @@ class HysteresisTest(unittest.TestCase):
         spawns, record = tick(4096 - 520, budget_mib=4096, now=35)
         self.assertEqual((spawns, record["admission"], record["held"]), (1, ONE, False))
 
-    def test_a_hold_delays_a_refusal_and_never_causes_one(self):
+    def tick_and_refuse(self, conn, bound, now, used_mib):
+        """One tick through the four patched calls a dispatcher tick makes, at ``used_mib``."""
+        res = result()
+        level = admission.pressure_level_for_tick(
+            res, settings=bound, sample_fn=lambda budget: sample(budget, used_mib), engine=FakeEngine(), now=now,
+        )
+        spawn_budget = admission.cap_spawn_budget(res, 1 if level == "elevated" else SLOTS)
+        spawned = [tid for tid, in conn.execute("SELECT id FROM tasks WHERE status = 'ready'")][:spawn_budget]
+        conn.executemany("UPDATE tasks SET status = 'running' WHERE id = ?", [(tid,) for tid in spawned])
+        limited = admission.tick_was_limited(res, spawn_budget=spawn_budget, spawned=len(spawned))
+        refused = admission.refuse_overdue_ready(
+            conn, res, limited_by_capacity=limited, settings=bound, now=NOW + now, engine=FakeEngine(),
+        )
+        return spawned, refused, getattr(res, admission.RESULT_ATTR)
+
+    def test_a_held_tick_refuses_no_card(self):
         """At the least bound the operator accepts, a card that arrives during a
-        hold at no worker outlasts the bound and spawns when the hold ends."""
+        hold at no worker outlasts the bound on held ticks and spawns when the
+        hold ends."""
         bound = settings(memory_budget_mib=4096, queue_bound_seconds=10)
         conn = board()
         ready(conn, "t_card")  # arrives at t=0, wall time NOW
         tick(3796, budget_mib=4096, now=-5)  # 300 MiB free: no worker
-
-        def tick_and_refuse(now):
-            res = result()
-            level = admission.pressure_level_for_tick(
-                res, settings=bound, sample_fn=lambda budget: sample(budget, 3396), engine=FakeEngine(), now=now,
-            )
-            spawn_budget = admission.cap_spawn_budget(res, 1 if level == "elevated" else SLOTS)
-            spawned = [tid for tid, in conn.execute("SELECT id FROM tasks WHERE status = 'ready'")][:spawn_budget]
-            conn.executemany("UPDATE tasks SET status = 'running' WHERE id = ?", [(tid,) for tid in spawned])
-            limited = admission.tick_was_limited(res, spawn_budget=spawn_budget, spawned=len(spawned))
-            refused = admission.refuse_overdue_ready(
-                conn, res, limited_by_capacity=limited, settings=bound, now=NOW + now, engine=FakeEngine(),
-            )
-            return spawned, refused, getattr(res, admission.RESULT_ATTR)
-
         for now in range(0, 30, 5):  # 700 MiB free: held at no worker, the card past the bound from t=10
-            spawned, refused, record = tick_and_refuse(now)
+            spawned, refused, record = self.tick_and_refuse(conn, bound, now, 3396)
             self.assertEqual((spawned, refused, record["held"], record["limited"]), ([], [], True, True), now)
-        spawned, refused, record = tick_and_refuse(30)
+        spawned, refused, record = self.tick_and_refuse(conn, bound, 30, 3396)
         self.assertEqual((spawned, refused, record["held"]), (["t_card"], [], False))
+
+    def test_a_dip_inside_a_hold_refuses_an_overdue_card_on_its_own_reading(self):
+        """A dip under the line keeps the hold's start, but its reading decides
+        and admits no worker, so it refuses a card past the bound as any
+        limited tick does; without the band the card spawns on the first tick."""
+        bound = settings(memory_budget_mib=4096, queue_bound_seconds=10)
+        conn = board()
+        ready(conn, "t_card")  # arrives at t=0, wall time NOW
+        tick(3796, budget_mib=4096, now=-5)  # 300 MiB free: no worker
+        ticks = [(0, 3576), (5, 3596), (10, 3576), (15, 3596)]  # 520 MiB free, then 500 MiB
+        outcomes = [self.tick_and_refuse(conn, bound, now, used) for now, used in ticks]
+        held = [record["held"] for _, _, record in outcomes]
+        self.assertEqual(held, [True, False, True, False])
+        self.assertEqual([refused for _, refused, _ in outcomes], [[], [], [], ["t_card"]])
+        self.assertEqual(admission._last_decision[1], 0)  # the hold's start survived both dips
+
+    def test_without_the_band_the_same_card_spawns_on_the_first_tick(self):
+        bound = settings(memory_budget_mib=4096, queue_bound_seconds=10)
+        conn = board()
+        ready(conn, "t_card")
+        with mock.patch.object(admission, "HYSTERESIS_BAND_MIB", 0):
+            tick(3796, budget_mib=4096, now=-5)
+            spawned, refused, _ = self.tick_and_refuse(conn, bound, 0, 3576)
+        self.assertEqual((spawned, refused), (["t_card"], []))
 
     def test_a_working_set_that_stays_inside_the_band_spawns_again_once_the_hold_ends(self):
         # Coordinators that wait on their children hold 3,536 MiB of the 4,096 MiB budget:
@@ -1798,8 +1823,11 @@ class HysteresisSimulationTest(unittest.TestCase):
     START_SPREAD_MIB = 50
     BUDGETS = (2048, 4096, 8192, 16384)
     # The seed's curves reverse 742 times with the band at zero and 88 times with
-    # it, each time on the tick after a hold ended at its time limit.
+    # it, each time on the tick after a hold ended at its time limit; the design
+    # doc quotes both counts.
     FLAP_RATIO = 5
+    FLAPS_WITH_BAND = 88
+    FLAPS_WITHOUT_BAND = 742
 
     def setUp(self):
         logging.disable(logging.CRITICAL)
@@ -1898,6 +1926,7 @@ class HysteresisSimulationTest(unittest.TestCase):
         with mock.patch.object(admission, "HYSTERESIS_BAND_MIB", 0):
             without = self.flaps()
         self.assertGreater(without, self.FLAP_RATIO * with_band, (without, with_band))
+        self.assertEqual((with_band, without), (self.FLAPS_WITH_BAND, self.FLAPS_WITHOUT_BAND))
 
 
 class HysteresisLivenessTest(unittest.TestCase):

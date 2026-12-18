@@ -19,7 +19,8 @@ and starts no worker when memory is short. It stops a worker whose processes gro
 refuses a card that waited too long for a slot. Each refusal blocks the card with the new kind
 `capacity` and a reason the requester can act on. When the dispatcher cannot read memory, it starts
 nothing and logs why. Four settings on the `PlatformAgent` resource tune the mechanisms. Each
-setting has a default. Later changes add a budget per class of work, a cost estimate before a
+setting has a default. A second change adds hysteresis: the dispatcher keeps its last decision
+until the headroom clears the threshold by 256 MiB, for 30 seconds at most. Later changes add a budget per class of work, a cost estimate before a
 request starts, the same refusal in the credential proxy, and metrics.
 
 ## Status
@@ -241,7 +242,7 @@ evicted the pod. The chain of sources ends at `/proc/self/status`, readable wher
 runs on Linux, so the closed state is reached by a real fault, a cgroup mounted elsewhere or a
 hardened `/proc`, and the log line names it. The setting is the way out on an install where that
 fault is permanent and accepted. The cost while closed is bounded: nothing is lost, cards wait, and
-the refusal by queue age below tells each requester after two minutes why nothing started.
+the refusal by queue age below tells each requester after ten minutes why nothing started.
 
 ### 3. The cap on one worker
 
@@ -307,8 +308,9 @@ the same four questions, the per-profile cap from the running counts. Nor does i
 a request already running (a card with a dependency parent in `task_links`, or one a worker filed,
 which the `created` event records as `creator_task_id`): a fan-out's per-cluster cards wait for the
 coordinator's own slots, the thread is subscribed to the coordinator, and a refusal would tell the
-user to narrow a scope they did not exceed. The age is the time since the card last
-entered the ready lane: the latest of its creation, the end of its last run, and the event that
+user to narrow a scope they did not exceed. Nor does it refuse on a tick the hysteresis held
+([Hysteresis between admit and refuse](#hysteresis-between-admit-and-refuse)). The age is the time
+since the card last entered the ready lane: the latest of its creation, the end of its last run, and the event that
 returned it to the lane (a promotion, an unblock, an assignment, a reviewer's changes request, a
 review reopened, a reclaim). The reason follows the same shape:
 `capacity: the card waited 700 s for a worker slot against the 600 s bound; the install cannot take this now. Options: ...`.
@@ -367,7 +369,8 @@ spec:
 2. `_tick_spawn_budget()`: the slot arithmetic, then the pressure level from the container's
    sample. `critical`, or `unknown` with `fail_closed`, returns before the loops.
 3. The ready and review loops, unchanged.
-4. The pass by queue age over the ready rows that step 2 or the budget in step 3 left waiting.
+4. The pass by queue age over the ready rows that step 2 or the budget in step 3 left waiting,
+   except on a tick the hysteresis held.
 
 ## Settings and defaults
 
@@ -408,10 +411,13 @@ last decision, or one the band clears ends the hold.
 A held `ok` reading reaches upstream's guard as `elevated`, so the tick spawns at most one worker; a
 hold at no worker sets the headroom cap to zero. A held tick refuses no card. Its record still says
 it is limited, but `tick_was_limited` answers no for it, because its reading would have spawned a
-card the tick cannot name. The refusal waits for the first tick that decides on its reading, so a
-hold delays a refusal and never causes one, at any queue bound down to the 10 s floor. Capping the
-hold at half the bound was the alternative; it shortens the hysteresis on an install with a short
-bound and still refuses, during the hold, a card that waited before the hold began.
+card the tick cannot name. So no tick refuses a card that its own reading would have spawned, at
+any queue bound down to the 10 s floor. A tick inside the hold whose reading decides, a dip under
+the line, refuses an overdue card as any limited tick does. A card the hold kept waiting can
+therefore be refused at such a dip, where without the band it would have spawned on the tick the
+hold began; at the 600 s default, only a card that had already waited almost that long. Capping
+the hold at half the bound was the alternative; it shortens the hysteresis on an install with a
+short bound, and its held ticks refuse cards their own readings would have spawned.
 
 The pressure line of a held tick names the band and the hold's age; the headroom line names the
 band only on a hold at no worker, the one hold that changes the cap. The last decision lives in the
@@ -419,12 +425,11 @@ gateway process: a restart starts without one, a tick that failed closed counts 
 admitted no worker, and a tick decided on upstream's `/proc/meminfo` reading clears it. A tick at a
 full slot cap reads no sample and leaves the decision as it was.
 
-A change that lets a tick spawn when its cap is zero, such as a drain slot borrowed from the
-container's hard limit while coordinators wait on their children, must tell a hold from an
-exhausted budget. It reads the headroom, `budget - usage` against one worker reserve, or it runs
-before the hold sets the cap to zero. A held tick has at least one reserve of headroom, so it
-borrows no slot; a check on the cap alone turns every hold at no worker with a waiting coordinator
-into a burst.
+A hold at no worker sets the cap to zero while at least one worker reserve of headroom remains, so
+on a held tick a zero cap does not mean an exhausted budget. A change that lets a tick spawn at a
+zero cap tells the two apart: it reads the headroom, `budget - usage` against one worker reserve,
+or it runs before the hold sets the cap to zero. A check on the cap alone would spawn on every hold
+at no worker.
 
 [`test_kanban_admission.py`](../../deploy/docker/patches/test_kanban_admission.py) drives the two
 patched calls over seeded random memory curves near each line: no tick admits more than its own
@@ -432,9 +437,10 @@ reading, no hold outlasts the limit, and between steps a decision reverses on th
 where a hold ran out. The seed's curves reverse 88 times in 36,000 ticks, and 742 times with the
 band at zero. A second set reads ±30 MiB of noise around the one-reserve line after a tick that
 admitted no worker, and checks that from any reading that admits, an admission follows within the
-hold and the longest run of readings that admit none. Around 505 MiB free at 4,096 MiB, the first
-admission comes at a median of 50 s (p90 70 s); with the hold restarted at every dip, the median
-was 2,595 s and 19 of 200 runs admitted nothing in 10,000 s.
+hold and the longest run of readings that admit none. In a simulation of 200 runs around 505 MiB
+free at 4,096 MiB, the first admission came at a median of about 50 s (p90 about 70 s); with the
+hold restarted at every dip, the median was over 2,500 s, and some runs admitted nothing in
+10,000 s.
 
 ## What later stages add
 
@@ -470,7 +476,7 @@ the foreground run cut by the tool-call guard killed with its process tree (R9).
 ## Failure modes
 
 1. The counters cannot be read. Nothing starts; the log names the source and the cause once per
-   tick; after two minutes each waiting card is refused with a reason that says the install cannot
+   tick; after ten minutes each waiting card is refused with a reason that says the install cannot
    take it now. `failClosed: false` restores upstream's behaviour where the fault is accepted.
 2. The budget is above the resolved limit, or below the idle set. Above the limit, the kernel's OOM
    kill (at the limit) or the eviction (at the request) comes before the guard. Below the idle set,
@@ -499,7 +505,7 @@ the foreground run cut by the tool-call guard killed with its process tree (R9).
    alone, about half of the worker's footprint (`hermes chat` is 207 of the 430 MiB), and the sum is
    a floor; the pressure guard, which reads the whole container, still holds.
 7. The refused card comes back. The front door's current rule ends on a retry question; a user who
-   says yes refiles the request, which waits two minutes and is refused again. A card unblocked and
+   says yes refiles the request, which waits ten minutes and is refused again. A card unblocked and
    refused again, rather than refiled, reaches the recurrence limit and routes to `triage`. Both
    are the state until the `capacity` reply rule lands, and both tell the user why each time.
 8. The front door's reply. The first change relies on the generic blocked-card rule; the reason text carries the

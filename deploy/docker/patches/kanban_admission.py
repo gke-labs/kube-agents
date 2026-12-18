@@ -940,9 +940,9 @@ def tick_was_limited(result: Any, *, spawn_budget: Optional[int], spawned: int) 
     per-class reservation held back is a quota case, excluded from the
     refusal rather than a cause of it. A tick the hysteresis held is never
     limited: its reading would have spawned a card the tick cannot name, so
-    the refusal waits for the first tick that decides on its reading, at most
-    ``HYSTERESIS_HOLD_SECONDS`` later. A hold delays a refusal; it never
-    causes one.
+    no tick refuses a card its own reading would have spawned. A tick inside
+    the hold whose reading decides (a dip under the line) is limited as any
+    other, so a card the hold kept waiting can be refused there.
     """
     record = getattr(result, RESULT_ATTR, None)
     if isinstance(record, Mapping) and record.get(RECORD_HELD):
