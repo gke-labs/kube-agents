@@ -226,11 +226,16 @@ on a gateway card. The reply turn's answer is the deliverable, and the case's ob
 after it. The transcript is the opening task's window only: with `from: shown` (the default), every
 message the conversation showed in it, each in its final edited text and with chunked messages
 rejoined, then the answer, so the agent's own words can match too; with `from: card`, only the
-gateway's own laid-out messages in the window that are not the answer, so a card the gateway posts
-as plain text leaves nothing to match. No match, an empty capture, or an opening that didn't
-complete sends nothing: `harness_templated_reply` is written in `error` with the reason. A case
-must grade that entry with `tool_called` and `require_success: true`, and case loading refuses one
-that doesn't, so such a run fails whatever its other objectives say:
+gateway's own laid-out messages in the window that are not the answer. That is each such chat
+message's text, the replies of its gateway-owned buttons, and the text card the door posts in place
+of a message with gateway-owned buttons: the next post, when it starts with that message's text.
+The inject door draws no buttons, so a confirm card's code (`reply "Confirm proposal <code>"`) is
+in that text card. The agent's answer and its other posts can't supply the match. No match, an
+empty capture, or an opening that didn't complete sends nothing: `harness_templated_reply` is
+written in `error` with the reason. A case must grade that entry with a `tool_called` check that
+names it alone, carries `require_success: true`, reads the router's scope and sits under no `none`
+or `any` compound. Case loading refuses one that doesn't, also after a leading seed or profile
+directive, so such a run fails whatever its other objectives say:
 
 ```yaml
 prompt: |
