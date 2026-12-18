@@ -943,6 +943,19 @@ MAX_REPOSITORY_LENGTH = repo_ref.MAX_REPO_LENGTH
 # by some door. The operator's CRD rule refuses the same values.
 PINNED_BASE_REF_PREFIX = "refs/heads/"
 PINNED_BASE_REFUSED_PREFIXES = ("refs/heads/", "heads/")
+# The file the operator mounts the pinned bases as (a ConfigMap, read-only),
+# in the grammar of --pinned-bases. Set, it is the only source: the variable
+# cannot hold a long list, since Linux starts no process with a variable over
+# 128 KiB. Unset, on an operator from before the file, the variable is read.
+ENV_PINNED_BASES_FILE = "CREDENTIAL_PROXY_PINNED_BASES_FILE"
+# The SHA-256, in lowercase hex, of the bytes the operator wrote to that file.
+# The operator renders it beside the file's name, so a pod that is given a
+# copy of the file from before the last change does not start on it. Unset, on
+# an operator from before the check, the file is read as it is.
+ENV_PINNED_BASES_DIGEST = "CREDENTIAL_PROXY_PINNED_BASES_SHA256"
+PINNED_BASES_DIGEST_RE = re.compile(r"[0-9a-f]{64}")
+# How much of each digest a refusal prints: enough to tell two apart.
+PINNED_BASES_DIGEST_SHOWN = 12
 
 # The read-only Cloud API relay, `GET /v1/gcp/<host>/<path>?<query>` (and `POST`
 # for a read the policy names with a body check). The route
@@ -1109,6 +1122,14 @@ WATCHER_K8S_ACCEPT_SHAPE = re.compile(r"^[\x20-\x7e]{1,256}\Z")
 # rather than relayed in part.
 WATCHER_POD_METADATA_MAX_BYTES = 1 << 20
 WATCHER_GCP_CONTENT_TYPE = "application/json"
+# The `error` text of the answer of the watcher relay and of the platform
+# Pub/Sub relay to a POST whose body is shorter than its Content-Length. The
+# Cloud API relay answers the same text.
+WATCHER_GCP_BODY_NOT_ARRIVED = "the request body did not arrive"
+# The `error` text of the same two relays' answer to a POST that has a
+# Transfer-Encoding, or whose Content-Length values are not one number. The
+# Cloud API relay answers the same text.
+WATCHER_GCP_BODY_NO_USABLE_LENGTH = "the request body has no usable Content-Length"
 WATCHER_K8S_TIMEOUT_CODE = "UPSTREAM_TIMEOUT"
 WATCHER_K8S_TIMEOUT_ERROR = "the API server did not answer within the relay deadline"
 WATCHER_K8S_UNRELAYABLE_CODE = "UPSTREAM_UNRELAYABLE"
@@ -10532,7 +10553,7 @@ class AgentAPIProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             self._drain_request_body()
             self.send_error(HTTPStatus.FORBIDDEN)
             return
-        # The three refusals below cannot drain -- see _drain_request_body -- so a
+        # The four refusals below cannot drain -- see _drain_request_body -- so a
         # caller that sent a body may read the close before the response. They are
         # answers to a malformed or oversized request, where the framing is already
         # in doubt; the 401 above is the one a working client hits by holding the
@@ -10548,7 +10569,22 @@ class AgentAPIProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         if content_length < 0 or content_length > self.max_request_bytes:
             self.send_error(HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
             return
+        # The rule of the Cloud API relay's request parser for the length
+        # headers: each Content-Length value is a number, and the values are
+        # one number. No body is read for a request that has more than one.
+        try:
+            lengths = {int(value) for value in self.headers.get_all("Content-Length") or ["0"]}
+        except ValueError:
+            lengths = set()
+        if len(lengths) != 1:
+            self.send_error(HTTPStatus.BAD_REQUEST)
+            return
         body = self.rfile.read(content_length) if content_length else None
+        if body is not None and len(body) < content_length:
+            # The read ended before the announced length. The bytes that
+            # arrived are not parsed and not forwarded.
+            self.send_error(HTTPStatus.BAD_REQUEST)
+            return
         if body:
             refused, body_candidates = self._bridge_session_body_candidates(body)
             if refused:
@@ -25210,7 +25246,20 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 LOGGER.warning("%s rejected request_id=%s reason=content-length", label, request_id)
                 self._json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": "request body too large"})
                 return
+            if getattr(self, "_body_length", None) is None:
+                # The length `parse_request` framed the request with: None for
+                # a Transfer-Encoding, and for Content-Length values that are
+                # not one number. No body is read.
+                LOGGER.warning("%s rejected request_id=%s reason=content-length", label, request_id)
+                self._json(HTTPStatus.BAD_REQUEST, {"error": WATCHER_GCP_BODY_NO_USABLE_LENGTH})
+                return
             body = self.rfile.read(length)
+            if len(body) < length:
+                # The read ended before the announced length. The bytes that
+                # arrived go to no check and to no upstream.
+                LOGGER.warning("%s rejected request_id=%s reason=body", label, request_id)
+                self._json(HTTPStatus.BAD_REQUEST, {"error": WATCHER_GCP_BODY_NOT_ARRIVED})
+                return
         # The Cloud API relay's own checks on the query too: its shape and its
         # length cap, before the key check below narrows it to two keys.
         problem = api_relay_target_problem(host, path, parts.query)
@@ -27372,6 +27421,77 @@ def reachable_off_pod(args: argparse.Namespace) -> bool:
     return bool(envoy_address) and envoy_address not in {"127.0.0.1", "::1", "localhost"}
 
 
+def load_pinned_bases(
+    file_path: str, inline: str, expected_sha256: str = ""
+) -> dict[tuple[str, str], str]:
+    """The pinned bases, from --pinned-bases-file when it is set.
+
+    The operator mounts the list as a file and names it in
+    CREDENTIAL_PROXY_PINNED_BASES_FILE. A file that is named is the only
+    source, whatever --pinned-bases holds beside it: the operator names one
+    only while a repository sets a base, so a file that is missing, unreadable,
+    empty or a list of nothing is a list that did not arrive, and falling back
+    to the variable, or to no pin, would turn the bases off without a word.
+    That is refused at boot, as a value that does not parse is. With no file
+    named, the list is --pinned-bases, which is all an operator from before
+    the file renders, and there an empty value is no pin.
+
+    expected_sha256 (--pinned-bases-sha256) is the digest of the file's bytes
+    as the operator wrote them. A pod can be handed the file as it was before
+    the last change, and its template already names the new list, so nothing
+    would restart it: a file whose bytes hash to anything else is refused, and
+    the container restarts until the file it is given is the one named. The
+    digest covers the file and never --pinned-bases, so one with no file
+    named is refused too. Unset, on an operator from before the check, the
+    file is read as it is.
+    """
+    path = (file_path or "").strip()
+    expected = (expected_sha256 or "").strip()
+    if expected and not PINNED_BASES_DIGEST_RE.fullmatch(expected):
+        raise RuntimeError(
+            f"invalid --pinned-bases-sha256 / {ENV_PINNED_BASES_DIGEST}: "
+            "not 64 lowercase hexadecimal characters"
+        )
+    if not path:
+        if expected:
+            raise RuntimeError(
+                f"invalid --pinned-bases-sha256 / {ENV_PINNED_BASES_DIGEST}: it is "
+                f"the digest of the file {ENV_PINNED_BASES_FILE} names, and no file is named"
+            )
+        return parse_pinned_bases(inline)
+
+    def refuse(detail: str) -> RuntimeError:
+        return RuntimeError(
+            f"invalid --pinned-bases-file / {ENV_PINNED_BASES_FILE} {path}: {detail}"
+        )
+
+    try:
+        data = Path(path).read_bytes()
+    except (OSError, ValueError) as exc:
+        raise refuse(f"cannot read it ({exc})") from exc
+    if expected:
+        found = hashlib.sha256(data).hexdigest()
+        if not hmac.compare_digest(found, expected):
+            raise refuse(
+                f"its SHA-256 is {found[:PINNED_BASES_DIGEST_SHOWN]}... and "
+                f"{ENV_PINNED_BASES_DIGEST} names {expected[:PINNED_BASES_DIGEST_SHOWN]}...; "
+                "this is not the list the pod was rendered for"
+            )
+    try:
+        text = data.decode("utf-8")
+    except ValueError as exc:
+        raise refuse(f"cannot read it ({exc})") from exc
+    if not text.strip():
+        raise refuse("the file is empty")
+    try:
+        pins = parse_pinned_bases(text)
+    except RuntimeError as exc:
+        raise refuse(str(exc)) from exc
+    if not pins:
+        raise refuse("the list pins no base; a file is named only while a repository sets one")
+    return pins
+
+
 def parse_pinned_bases(raw: str) -> dict[tuple[str, str], str]:
     """(forge host, path) -> pinned base, from --pinned-bases.
 
@@ -27787,8 +27907,10 @@ def serve(args: argparse.Namespace) -> None:
         or os.getenv("CREDENTIAL_PROXY_BASE_BRANCH", "")
         or os.getenv("GITOPS_BASE_BRANCH", "")
     ).strip()
-    CredentialProxyHandler.pinned_bases = parse_pinned_bases(
-        getattr(args, "pinned_bases", "") or ""
+    CredentialProxyHandler.pinned_bases = load_pinned_bases(
+        getattr(args, "pinned_bases_file", "") or "",
+        getattr(args, "pinned_bases", "") or "",
+        getattr(args, "pinned_bases_sha256", "") or "",
     )
     for (host, path), branch in CredentialProxyHandler.pinned_bases.items():
         LOGGER.info("pinned base repository=https://%s/%s branch=%s", host, path, branch)
@@ -28208,6 +28330,24 @@ def parse_args() -> argparse.Namespace:
             '"<name>"}: every proposal onto that repository must target that '
             "branch, and no agent may push to it directly; unset leaves every "
             "repository's own default in charge"
+        ),
+    )
+    parser.add_argument(
+        "--pinned-bases-file",
+        default=os.getenv(ENV_PINNED_BASES_FILE, ""),
+        help=(
+            "File holding the --pinned-bases JSON array; when set it is the "
+            "only source of the pinned bases, and the broker refuses to start "
+            "if it is missing, empty or does not parse"
+        ),
+    )
+    parser.add_argument(
+        "--pinned-bases-sha256",
+        default=os.getenv(ENV_PINNED_BASES_DIGEST, ""),
+        help=(
+            "SHA-256 (lowercase hex) of the bytes of --pinned-bases-file; when "
+            "set, the broker refuses to start on a file that hashes to "
+            "anything else"
         ),
     )
     return parser.parse_args()
