@@ -24719,9 +24719,11 @@ def _checkout_view(collect, root: Path, dest: Path) -> _CheckoutView:
     for relative in sorted(left_out):
         # A YAML-named entry (a dropped link into a dropped file is one) costs its cluster's tree.
         region = collect._cluster_tree(f"{relative}/-") if collect._mirrored(relative) else None
-        costs = [f"no candidate on cluster {region} will carry a declaration"] if region else []
+        # Repository names go out quoted (JSON): a file name can hold a newline,
+        # which unquoted would forge a line of stdout, such as a checkout path.
+        costs = [f"no candidate on cluster {json.dumps(region)} will carry a declaration"] if region else []
         costs.append("no candidate will carry a namespace_directory")
-        gaps.append(f"{relative} was left out of the index ({left_out[relative]}); " + ", and ".join(costs))
+        gaps.append(f"{json.dumps(relative)} was left out of the index ({left_out[relative]}); " + ", and ".join(costs))
     if len(kept) > collect.MIRROR_MAX_FILES:
         return _CheckoutView(None, [f"the checkout holds more YAML than the collector indexes ({collect.MIRROR_MAX_FILES} files)"])
     copied = 0

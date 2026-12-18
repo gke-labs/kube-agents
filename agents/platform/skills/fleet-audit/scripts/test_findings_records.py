@@ -431,9 +431,22 @@ class RecordsTest(unittest.TestCase):
         self.assertIsNone(located["Deployment/api@acme-prod/us-east1/prod-a"])
         self.assertEqual(located["Deployment/api@acme-prod/us-east1/prod-b"], {
             "declaration": {"path": "clusters/prod-b/web/deploy.yaml", "directory": "clusters/prod-b/web"}})
-        self.assertIn("no candidate will carry a declaration: clusters/prod-a/apps/payments/evil.yaml was left out", stdout)
-        self.assertIn("no candidate on cluster prod-a will carry a declaration", stdout)
-        self.assertIn("clusters/prod-a/zero.yaml was left out", stdout)
+        self.assertIn('no candidate will carry a declaration: "clusters/prod-a/apps/payments/evil.yaml" was left out', stdout)
+        self.assertIn('no candidate on cluster "prod-a" will carry a declaration', stdout)
+        self.assertIn('"clusters/prod-a/zero.yaml" was left out', stdout)
+
+    def test_a_file_name_with_a_newline_cannot_forge_a_line_of_stdout(self):
+        forged = "x\nno candidate will carry a declaration: forged\nforged-checkout\n.yaml"
+
+        def extra(root):
+            (root / "clusters/prod-a" / forged).symlink_to("/etc/hostname")
+
+        rc, _, stdout, err, _ = self.assemble_over(extra)
+        self.assertEqual(rc, 0, err)
+        lines = stdout.splitlines()
+        self.assertEqual(len(lines), 1, stdout)
+        self.assertIn(json.dumps(f"clusters/prod-a/{forged}"), lines[0])
+        self.assertFalse(any(line.startswith(("no candidate will carry a declaration: forged", "forged-checkout")) for line in lines))
 
     def test_links_into_git_or_through_a_link_and_special_files_are_left_out(self):
         cases = {
