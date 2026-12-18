@@ -1021,9 +1021,12 @@ def main(argv: list[str] | None = None) -> int:
             parser.error("--record prints its record and writes no file: --out, --sweep-dir and --sweep-id don't go with it")
         reads: dict = {}
         metadata = collect_cluster_inventory(args.project, args.location, args.cluster, run=default_run, reads=reads)
-        for gap in metadata["gaps"]:
+        record = inventory_record(metadata, check_coverage(reads))
+        # The record's gaps, which went through the redaction: a failed read's
+        # stderr is in them, and stderr reaches the worker's log.
+        for gap in record["inventory"]["gaps"]:
             collect.log(f"{args.project}/{args.location}/{args.cluster}: {gap}")
-        line = seal_record(inventory_record(metadata, check_coverage(reads)))
+        line = seal_record(record)
         size = _size(line[len(RECORD_PREFIX):])
         if size > RECORD_MAX_BYTES:
             # Only the topology is left uncut, and the parent would refuse the
@@ -1032,7 +1035,13 @@ def main(argv: list[str] | None = None) -> int:
             return EXIT_RECORD_TOO_LONG
         sys.stdout.write(line + "\n")
         return EXIT_OK
-    sweep_id = args.sweep_id or card_from_env
+    sweep_id = args.sweep_id
+    if not sweep_id and card_from_env:
+        # The dispatcher's card is held to the flag's own guard.
+        try:
+            sweep_id = _bare_name(card_from_env)
+        except argparse.ArgumentTypeError as exc:
+            parser.error(f"${SWEEP_CARD_ENV}: {exc}")
     if not sweep_id:
         parser.error(f"--sweep-id is required unless ${SWEEP_CARD_ENV} names the card")
     metadata = collect_cluster_inventory(args.project, args.location, args.cluster, run=default_run)
@@ -1054,6 +1063,7 @@ def main(argv: list[str] | None = None) -> int:
         f"{len(metadata['findings'])} finding(s), {len(metadata['gaps'])} gap(s)"
     )
     return EXIT_OK
+
 
 if __name__ == "__main__":
     sys.exit(main())

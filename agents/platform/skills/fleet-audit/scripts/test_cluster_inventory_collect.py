@@ -437,6 +437,17 @@ class SweepFile(unittest.TestCase):
                 cic.main(["--project", PROJECT, "--location", LOCATION, "--cluster", CLUSTER, "--sweep-dir", str(Path(tmp) / "sweep")])
         self.assertEqual(fake2.calls, [])
 
+    def test_a_card_from_the_environment_that_is_not_a_bare_name_is_refused(self):
+        fake = FakeRun()
+        with TemporaryDirectory() as tmp, patch.object(collect, "KUBECONFIG_DIR", Path(tmp)), patch.object(cic, "default_run", fake), \
+                patch.dict(os.environ, {cic.SWEEP_CARD_ENV: "../t card"}), redirect_stderr(io.StringIO()):
+            sweep_dir = Path(tmp) / "sweep"
+            with self.assertRaises(SystemExit):
+                cic.main(["--project", PROJECT, "--location", LOCATION, "--cluster", CLUSTER, "--sweep-dir", str(sweep_dir)])
+            self.assertFalse(sweep_dir.exists())
+        self.assertEqual(fake.calls, [])
+
+
     def test_an_identity_that_is_not_a_bare_name_is_refused_before_any_read(self):
         fake = FakeRun()
         with patch.object(cic, "default_run", fake), redirect_stderr(io.StringIO()):
@@ -833,6 +844,17 @@ class ProfileRecord(unittest.TestCase):
         ):
             with self.subTest(argv=argv), self.assertRaises(SystemExit):
                 _record_main(argv)
+    def test_record_logs_the_redacted_gaps(self):
+        token = "ghp" + "_" + "B" * 36  # built here, so no token shape sits in the source
+        meta, _ = _collect()
+        meta["gaps"] = [f"cluster description: `gcloud ...` failed (rc=1): {token}"]
+        err = io.StringIO()
+        with patch.object(cic, "collect_cluster_inventory", lambda *a, **k: json.loads(json.dumps(meta))), \
+                patch("sys.stdout", io.StringIO()), redirect_stderr(err):
+            rc = cic.main(RECORD_ARGV)
+        self.assertEqual(rc, 0)
+        self.assertIn("cluster description", err.getvalue())
+        self.assertNotIn(token, err.getvalue())
 
 
 if __name__ == "__main__":
