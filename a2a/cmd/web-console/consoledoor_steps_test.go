@@ -290,6 +290,15 @@ console.log(JSON.stringify([html.indexOf("3 more") > html.indexOf(">b<"), /step-
 	if got, want := runPageJS(t, script), "[true,true,2,true]"; got != want {
 		t.Fatalf("[note last, note styled, done marks, summary counts steps] = %s, want %s", got, want)
 	}
+	// A note's text is escaped too, and a turn with only a note has no
+	// "Worked for" summary.
+	script = `const skillPillHtml = () => "";
+` + pageJS(t, "escapeHtml", "renderStepsHtml", "renderStepsSummaryHtml") + `
+const only = [{ id: "door#more", kind: "note", title: "<b>3</b> more steps not shown" }];
+console.log(JSON.stringify([renderStepsHtml(only).includes("&lt;b&gt;3"), renderStepsSummaryHtml({ steps: only, elapsed: 4 })]));`
+	if got, want := runPageJS(t, script), `[true,""]`; got != want {
+		t.Fatalf("[note escaped, note-only summary] = %s, want %s", got, want)
+	}
 }
 
 // stepsOfRaw runs one door turn against raw wire frames, bounded by timeout.
