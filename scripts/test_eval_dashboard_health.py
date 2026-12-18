@@ -338,6 +338,21 @@ class RepKinds(unittest.TestCase):
         )
         self.assertEqual(health.FIXTURE_DRIFT_MARKER, f"({label}:")
 
+    def test_the_fixture_age_marker_is_the_bench_modules(self):
+        module = SCORER.parent / "fixture_age.py"
+        label = next(
+            line.split("=", 1)[1].strip().strip('"')
+            for line in module.read_text(encoding="utf-8").splitlines()
+            if line.startswith("FIXTURE_AGE_LABEL = ")
+        )
+        self.assertEqual(health.FIXTURE_AGE_MARKER, f"({label}:")
+
+    def test_reps_under_an_age_gate_are_neither_graded_nor_storms(self):
+        aged = {"result": "infra", "reason": "KUBE_AGENTS_INFRA_FAILURE: the record holds no scored run, so there is nothing to grade (fixture-age:idle-nodepool: available from day 7 (the seeded fleet on kube-agents-evals-7 is 3 day(s) old))"}
+        self.assertEqual(health.rep_kind(aged), "fixture")
+        r = health.Run({"build_id": "1", "pr": 1, "result": "SUCCESS", "tasks": [{"name": "x", "result": "infra", "reps": [dict(aged, n=i + 1) for i in range(3)]}]})
+        self.assertEqual((r.storm_reps, r.total_reps), (0, 3))
+
     def test_drifted_fixture_reps_are_neither_graded_nor_storms(self):
         drifted = {"result": "infra", "reason": "KUBE_AGENTS_INFRA_FAILURE: the record holds no scored run, so there is nothing to grade (fixture-drift:crashloop-workload: pod crashloop status.containerStatuses[*].lastState.terminated.reason any_eq OOMKilled: observed none)"}
         self.assertEqual(health.rep_kind(drifted), "fixture")
@@ -3262,6 +3277,17 @@ class FixtureDrift(unittest.TestCase):
         # An unset channel on the same op is the stack's to restore: the re-apply advice.
         unset = self.judge(with_lines([['cluster currentMasterVersion not_ahead_of_channel: observed "1.34.12-gke.1011000"; release channel unset']]))["advice"]
         self.assertIn("re-applied", unset)
+        # Offered by no route, the pin step can clear it: the re-apply advice, with
+        # its condition. The line carries the reason a real scan appends.
+        no_route_line = 'cluster currentMasterVersion offered_off_channel: observed "1.35.8-gke.1975000", offered by no route at the location'
+        for line in (no_route_line, no_route_line + " (why: the case reads a master its channel dropped)"):
+            with self.subTest(line=line):
+                no_route = self.judge(with_lines([[line]]))["advice"]
+                self.assertIn("re-applied", no_route)
+                self.assertIn(health.ADVICE_FIXTURE_NO_ROUTE_APPENDED.format(roles=DRIFT_ROLE), no_route, "the re-apply clears it only when a patch to step to exists")
+                self.assertIn("validMasterVersions lists a newer patch", no_route, "the pin draws its step from the list GKE accepts for a master")
+                self.assertIn("no upper limit when REGULAR lists no patch of that minor", no_route)
+        self.assertNotIn("offered by no route", self.judge(with_lines([[DRIFT_DETAIL]]))["advice"])
 
     def test_the_same_role_on_the_same_project_two_scans_running_degrades(self):
         result = self.judge(scan(drifted={project(1): [DRIFT_ROLE]}, previous={project(1): [DRIFT_ROLE]}))

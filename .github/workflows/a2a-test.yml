@@ -60,6 +60,10 @@ on:
       # client against the real worker, so an edit to either alone has to run it.
       - "k8s-operator/internal/controller/agentprofile_pool.go"
       - "agents/platform/scripts/delegate_client.py"
+      # cmd/web-console/repositories_scale_test.go holds the console's
+      # repository limit at or above the CRD's, read from the chart's copy of
+      # the CRD, so a CRD-only edit of that limit has to run it.
+      - "charts/kube-agents/crds/kubeagents.x-k8s.io_platformagents.yaml"
       # cmd/session-persona's tests read these from outside the module: the
       # cluster skills the worker image ships a session copy of, and the
       # broker policy the session's read tables must stay a subset of. An
@@ -199,6 +203,7 @@ jobs:
               - "k8s-operator/internal/controller/platformagent_schedule_destinations.go"
               - "k8s-operator/internal/controller/agentprofile_pool.go"
               - "agents/platform/scripts/delegate_client.py"
+              - "charts/kube-agents/crds/kubeagents.x-k8s.io_platformagents.yaml"
               - "agents/cluster/skills/**"
               - "agents/tse/persona/**"
               - "agents/tse/skills/**"
@@ -418,11 +423,11 @@ jobs:
           cd a2a
           go vet ./...
           # Each package's test binary gets go test's 10-minute default unless
-          # told otherwise, and the slowest package, dispatch, runs close to that
-          # under -race on this runner: about 580 seconds on 2026-12-04, with
-          # gateway at about 370 and worker-adapter at about 320. 20 minutes
-          # per package stays inside the job's 45-minute timeout (needed on
-          # cold Go cache) and leaves room for the suite to grow.
+          # told otherwise, and the slowest package has run close to that
+          # under -race on this runner: dispatch took about 580 seconds on
+          # 2026-12-04, before its tests ran in parallel. 20 minutes per
+          # package stays inside the job's 45-minute timeout (needed on cold
+          # Go cache) and leaves room for the suite to grow.
           KUBEBUILDER_ASSETS="$ASSETS" NATS_CLI="$NATS_CLI" PATH="$GO_BIN_DIR:$PATH" go test -race -timeout 20m ./...
           # lib/answerscrub's large-input tests are CPU-heavy scans on one
           # goroutine, where the race detector finds nothing and costs ten to

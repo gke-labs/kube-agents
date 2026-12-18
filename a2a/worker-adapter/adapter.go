@@ -219,6 +219,10 @@ type Config struct {
 	HarnessCommandNoDelegate []string
 	// HarnessEnv is the complete environment for the harness subprocess.
 	HarnessEnv []string
+	// GatewayProxy is the pod's model gateway proxy, nil for a harness with
+	// none. Each task makes its logger the logger of the proxy's model calls
+	// while it runs (execute).
+	GatewayProxy *GatewayProxy
 	// HarnessUserSettings is the harness's user settings file, "" when it
 	// reads none (core-agent). The image ships none, and under
 	// SessionReuse every turn removes it before the harness starts: the
@@ -986,6 +990,9 @@ func (a *adapter) execute(ctx context.Context, origin *lib.Envelope, originSeq u
 	// Removed after the run however it ends, a panic included: a later turn
 	// or a wake never sees this one's credential.
 	defer a.beginTurnCredential(ctx, origin)()
+	// A model call that starts while the task runs writes its lines on the
+	// task's logger, in each kind of pod: each task runs through here.
+	defer a.cfg.GatewayProxy.BeginTask(a.log)()
 	var out turnOutcome
 	if perr := taskguard.Guard(a.log, "task", nil, func() {
 		out = a.run(ctx, origin, originSeq, plan)
@@ -2846,10 +2853,11 @@ func (a *adapter) terminalEnvelope(state lib.TaskState, reason, evidence string)
 
 // scrub is what of a model-written text this task publishes: the task's seen
 // values exact-matched out, then the shape rules (answerscrub.Scrub), one
-// shared implementation for the bridge and session paths. Then the step for
-// a text that is not scrubbed again (answerscrub.ScrubMarkerBracketRuns).
+// shared implementation for the bridge and session paths. Then the steps for
+// a text that is not scrubbed again (answerscrub.ScrubKeySeparatorForms,
+// answerscrub.ScrubMarkerBracketRuns).
 func (a *adapter) scrub(text string) string {
-	return answerscrub.ScrubMarkerBracketRuns(a.scrubFirst(text))
+	return answerscrub.ScrubMarkerBracketRuns(answerscrub.ScrubKeySeparatorForms(a.scrubFirst(text)))
 }
 
 // publishedActivityTitle is a tool call's title as publishActivity carries
@@ -2859,9 +2867,9 @@ func (a *adapter) publishedActivityTitle(tool string, input json.RawMessage) str
 	return a.scrub(activityTitleScrubbed(tool, input, a.scrubFirst))
 }
 
-// scrubFirst is scrub with no ScrubMarkerBracketRuns step, for a text that
-// scrub reads again
-// (the file name in an activity title).
+// scrubFirst is scrub with none of the steps for a text that is not scrubbed
+// again, for a text that scrub reads again (the file name in an activity
+// title).
 func (a *adapter) scrubFirst(text string) string {
 	if text == "" {
 		return ""
@@ -3621,7 +3629,8 @@ func promptFromOrigin(origin *lib.Envelope) string {
 // this executor has no session-kv lookup to fall back on, so a turn without
 // the part, or with one the gateway would not have written
 // (lib.PushedReportOf: no text, text past lib.PushedReportTextCap, a bad
-// task id, or a second part), runs on the person's words alone, and the
+// task id, an incident source that is not the gateway's, or a second
+// part), runs on the person's words alone, and the
 // malformed part is logged. The cap is the part's own: a longer report
 // never reaches the model, since PushedReportOf refuses it.
 //
