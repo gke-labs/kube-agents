@@ -1920,7 +1920,10 @@ type DeploymentSpec struct {
 	// of clustersRegistered and clustersMonitored: medium at 10, fleet at 25),
 	// fleetNodes (1000, 15000), fleetNodePools (100, 500), fleetControllers
 	// (500, 3000), fleetPods (5000, 30000), fleetMaxClusterPods (2500, 7500)
-	// and remediationsOpen (25, 100). It also promotes
+	// and remediationsOpen (25, 100). A reading other than the cluster count
+	// keeps a tier the install already runs at until it falls below 80% of
+	// that tier's threshold, so a reading that hovers at a threshold does not
+	// move the tier each way. It also promotes
 	// proactively from sustained utilization (>= 75% of the current
 	// tier's capacity for 5m across PodMetrics CPU/memory or credential-proxy
 	// slot/budget/cgroup metrics). Under "auto" the tier can also step down one
@@ -3574,7 +3577,8 @@ type SizingStatus struct {
 	// Trigger identifies what drove the current ActiveTier or DesiredTier
 	// decision: "manual", "cluster-count", "utilization", or "both".
 	// "cluster-count" is the fleet-shape floor: the cluster count or any other
-	// reading the floor takes. The value predates the other readings and is
+	// reading the floor takes, including one that holds the running tier from
+	// inside the 80% retain band. The value predates the other readings and is
 	// kept so that existing readers of the field do not break.
 	// +optional
 	Trigger string `json:"trigger,omitempty"`
