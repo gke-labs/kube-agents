@@ -199,9 +199,9 @@ SWEEP_CARD_ENV = "HERMES_KANBAN_TASK"
 # will not fit, with its lists cut from the end and a gap naming the count.
 SWEEP_FILE_MAX_BYTES = 1 << 20
 CUT_TO_FIT_LISTS = ("workloads", "findings")
-# A record cuts the per-namespace governance rows as well, last: a cluster with
-# many namespaces would otherwise overrun a child's result on them alone.
-CUT_TO_FIT_RECORD_LISTS = (*CUT_TO_FIT_LISTS, "namespace_governance")
+# A record carries no workload or governance rows (RECORD_INVENTORY_KEYS), so
+# its findings are the only list it cuts.
+CUT_TO_FIT_RECORD_LISTS = ("findings",)
 CUT_TO_FIT = "{key}: {cut} of {total} cut from the end so {what} fits {whose} cap of {cap} bytes"
 CUT_TO_FIT_FILE = ("the file", "the hand-off's")
 CUT_TO_FIT_RECORD = ("the record", "a child's result's")
@@ -340,7 +340,9 @@ def workload_findings(entry: dict) -> list[dict]:
             f"{label} adds Linux capabilities {', '.join(added)}",
             "Drop the added capabilities or move the work to a component that needs them",
         ))
-    return out
+    # The kind names the object with the workload's name: a Deployment and a
+    # Job may share one in a namespace.
+    return [dict(f, kind=entry["kind"]) for f in out]
 
 
 def static_key_findings(workloads: list[dict]) -> list[dict]:
@@ -350,11 +352,11 @@ def static_key_findings(workloads: list[dict]) -> list[dict]:
         ns = meta.get("namespace", "")
         if _provider_managed(ns) or not _uses_static_key(w):
             continue
-        out.append(_finding(
+        out.append(dict(_finding(
             CHECK_STATIC_SA_KEY, SEVERITY_HIGH, AREA_SECURITY, ns, meta.get("name", ""),
             f"{w.get('kind')} {ns}/{meta.get('name', '')} reaches Google Cloud APIs with a static key file ({STATIC_KEY_ENV})",
             "Use Workload Identity: annotate the Kubernetes ServiceAccount with iam.gke.io/gcp-service-account",
-        ))
+        ), kind=w.get("kind", "")))
     return out
 
 
@@ -480,10 +482,13 @@ def cluster_findings(describe: dict, topo: dict) -> list[dict]:
     if not autopilot:
         for pool in describe.get("nodePools") or []:
             if isinstance(pool, dict) and not ((pool.get("management") or {}).get("autoUpgrade")):
-                out.append(_finding(
+                finding = _finding(
                     CHECK_NO_AUTOUPGRADE, SEVERITY_MEDIUM, AREA_SECURITY, "", "",
                     f"node pool {pool.get('name', '')} has node auto-upgrade off", "Enable auto-upgrade on the node pool",
-                ))
+                )
+                # The pool is the finding's object: two pools are two findings.
+                finding["node_pool"] = str(pool.get("name", ""))
+                out.append(finding)
     return out
 
 
@@ -665,7 +670,9 @@ def write_sweep_file(text: str, path: Path) -> str | None:
 # signature.
 
 RECORD_KIND = "cluster-inventory-record"
-RECORD_VERSION = 1
+# Version 2 carries only what the merge reads, and names each finding's
+# workload kind and node pool; the parent refuses a version-1 record.
+RECORD_VERSION = 2
 # verbatim-results.json names this prefix for `--record`, and
 # test_worker_fleet_audit_scripts.py holds the two equal.
 RECORD_PREFIX = "CLUSTER_INVENTORY_RECORD "
@@ -677,8 +684,14 @@ RECORD_MAX_BYTES = 48 * 1024
 RECORD_WRAPPER_BYTES = 1024
 RECORD_KEYS = frozenset({"kind", "version", "target", "inventory", "coverage"})
 COVERAGE_KEYS = ("run", "not_applicable", "unevaluated")
-# The Step 5 object's keys (build_metadata); a record's inventory holds no other.
-INVENTORY_KEYS = frozenset({"cluster", "location", "project", "topology", "workloads", "namespace_governance", "findings", "gaps"})
+# The Step 5 object's keys (build_metadata) that the merge reads
+# (`manifest_entry`); a record's inventory holds no other. The workload and
+# per-namespace governance rows stay out: no merge reads them, and on a cluster
+# of many namespaces they would push the findings past the cap.
+RECORD_INVENTORY_KEYS = frozenset({"cluster", "location", "project", "topology", "findings", "gaps"})
+# A finding's text the merge does not read either: a recommendation is the
+# parent's to write in `fill`.
+RECORD_DROPPED_FINDING_KEYS = frozenset({"recommendation"})
 # A record's findings go in by severity, so a cut takes the least severe
 # first and the gap counts what was left off the bottom.
 SEVERITY_ORDER = (SEVERITY_HIGH, SEVERITY_MEDIUM, SEVERITY_LOW)
@@ -694,6 +707,12 @@ MANIFEST_GATE_FAILED = "gate-failed"
 # exposed long-lived credential); the SOP's other high is major, the rest minor.
 DOCUMENT_CRITICAL, DOCUMENT_MAJOR, DOCUMENT_MINOR = "critical", "major", "minor"
 CRITICAL_CHECKS = (CHECK_STATIC_SA_KEY,)
+# A candidate's object kinds (`candidate_object`). A workload finding carries
+# its own kind; one from a record that names none is filed as a Workload.
+OBJECT_KIND_NODE_POOL = "NodePool"
+OBJECT_KIND_NAMESPACE = "Namespace"
+OBJECT_KIND_CLUSTER = "Cluster"
+OBJECT_KIND_WORKLOAD = "Workload"
 # A candidate's impact by the finding's area; its excerpt is the finding's issue.
 AREA_IMPACT = {
     AREA_SECURITY: "Widens what a compromised workload or node can reach.",
@@ -755,7 +774,11 @@ def inventory_record(metadata: dict, coverage: dict | None = None) -> dict:
     """The record for one cluster's Step 5 object, redacted, then cut to fit,
     with what each roster check came to (`check_coverage`)."""
     project, location, cluster = metadata["project"], metadata["location"], metadata["cluster"]
-    inventory = _publishable(metadata)
+    inventory = _publishable({k: v for k, v in metadata.items() if k in RECORD_INVENTORY_KEYS})
+    inventory["findings"] = [
+        {k: v for k, v in f.items() if k not in RECORD_DROPPED_FINDING_KEYS} if isinstance(f, dict) else f
+        for f in inventory["findings"]
+    ]
     # The identity is the delegated one, as the argument guard took it.
     inventory.update(project=project, location=location, cluster=cluster)
     rank = {severity: i for i, severity in enumerate(SEVERITY_ORDER)}
@@ -813,13 +836,12 @@ def _parse_record(text: str, target: str) -> tuple[dict | None, str]:
     if body["target"] != target:
         return None, "the record names another cluster than the one its child was delegated"
     inventory = body["inventory"]
-    if not isinstance(inventory, dict) or set(inventory) != INVENTORY_KEYS:
-        return None, "the record's inventory is not the Step 5 object"
+    if not isinstance(inventory, dict) or set(inventory) != RECORD_INVENTORY_KEYS:
+        return None, "the record's inventory does not hold exactly a record's keys"
     if "/".join(str(inventory[k]) for k in ("project", "location", "cluster")) != target:
         return None, "the record's inventory names another cluster than its target"
-    for key in ("workloads", "namespace_governance", "findings"):
-        if not isinstance(inventory[key], list) or not all(isinstance(e, dict) for e in inventory[key]):
-            return None, f"the record's {key} is not a list of objects"
+    if not isinstance(inventory["findings"], list) or not all(isinstance(e, dict) for e in inventory["findings"]):
+        return None, "the record's findings is not a list of objects"
     if not isinstance(inventory["topology"], dict):
         return None, "the record's topology is not an object"
     if not isinstance(inventory["gaps"], list) or not all(isinstance(g, str) for g in inventory["gaps"]):
@@ -913,6 +935,21 @@ def topology_note(topology: dict) -> str:
     return "; ".join(p for p in parts if p)
 
 
+def candidate_object(finding: dict, cluster: str) -> str:
+    """The object a finding judged, as `Kind/name` (the form every audit's
+    findings name objects in, and that the summary's phrases take the name
+    from): the node pool, else the workload by its kind, else the namespace,
+    else the cluster. The kind is part of it, so a Deployment and a Job of one
+    name in one namespace are two findings, not one id derived twice."""
+    if finding.get("node_pool"):
+        return f"{OBJECT_KIND_NODE_POOL}/{finding['node_pool']}"
+    if finding.get("workload"):
+        return f"{finding.get('kind') or OBJECT_KIND_WORKLOAD}/{finding['workload']}"
+    if finding.get("namespace"):
+        return f"{OBJECT_KIND_NAMESPACE}/{finding['namespace']}"
+    return f"{OBJECT_KIND_CLUSTER}/{cluster}"
+
+
 def manifest_entry(target: str, inventory: dict) -> dict:
     """One collected cluster's manifest entry."""
     coverage = inventory["coverage"]
@@ -938,7 +975,7 @@ def manifest_entry(target: str, inventory: dict) -> dict:
             "check": check,
             "cluster": target,
             "namespace": str(finding.get("namespace") or ""),
-            "object": str(finding.get("workload") or finding.get("namespace") or cluster),
+            "object": candidate_object(finding, cluster),
             "severity": candidate_severity(finding),
             "excerpt": issue,
             "impact": AREA_IMPACT.get(str(finding.get("area") or ""), issue),

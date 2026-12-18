@@ -101,9 +101,11 @@ def _page(items):
 class FakeRun:
     """Answers the collector's argv like the credential proxy would."""
 
-    def __init__(self, *, credentials_rc=0, describe=DESCRIBE, fail_kinds=()):
+    def __init__(self, *, credentials_rc=0, describe=DESCRIBE, fail_kinds=(), workloads=None, governance=None):
         self.credentials_rc = credentials_rc
         self.describe = describe
+        self.workloads = WORKLOADS if workloads is None else workloads
+        self.governance = GOVERNANCE if governance is None else governance
         self.fail_kinds = set(fail_kinds)
         self.calls = []
         self.timeouts = []
@@ -122,7 +124,7 @@ class FakeRun:
             kind = path.rsplit("/", 1)[-1]
             if kind in self.fail_kinds:
                 return collector_run.Run(argv, 1, "", "Forbidden", 0.1)
-            items = WORKLOADS.get(kind, GOVERNANCE.get(kind, []))
+            items = self.workloads.get(kind, self.governance.get(kind, []))
             return collector_run.Run(argv, 0, _page(items), "", 0.1)
         raise AssertionError(f"unexpected command {argv}")
 
@@ -447,7 +449,6 @@ class SweepFile(unittest.TestCase):
             self.assertFalse(sweep_dir.exists())
         self.assertEqual(fake.calls, [])
 
-
     def test_an_identity_that_is_not_a_bare_name_is_refused_before_any_read(self):
         fake = FakeRun()
         with patch.object(cic, "default_run", fake), redirect_stderr(io.StringIO()):
@@ -531,9 +532,11 @@ class ProfileRecord(unittest.TestCase):
         inventory, reason = cic.parse_record(line[len(cic.RECORD_PREFIX):], TARGET)
         self.assertEqual(reason, "")
         meta, _ = _collect()
-        want = json.loads(json.dumps(meta))
+        want = {k: v for k, v in json.loads(json.dumps(meta)).items() if k in cic.RECORD_INVENTORY_KEYS}
         rank = {sev: i for i, sev in enumerate(cic.SEVERITY_ORDER)}
-        want["findings"] = sorted(want["findings"], key=lambda f: rank[f["severity"]])
+        want["findings"] = sorted(
+            ({k: v for k, v in f.items() if k != "recommendation"} for f in want["findings"]), key=lambda f: rank[f["severity"]]
+        )
         coverage = inventory.pop("coverage")
         self.assertEqual(inventory, want)
         # Every read answered on this Standard cluster: each check ran, on the read that decided it.
@@ -561,24 +564,24 @@ class ProfileRecord(unittest.TestCase):
     def test_record_text_is_redacted_and_escaped_before_its_seal(self):
         token = "ghp" + "_" + "A" * 36  # built here, so no token shape sits in the source
         meta, _ = _collect()
-        meta["workloads"][0]["name"] = f"app-{token}"
+        meta["findings"][0]["workload"] = f"app-{token}"
         meta["findings"][0]["issue"] = "a <!-- hidden --> note"
         line = cic.seal_record(cic.inventory_record(meta))
         self.assertNotIn(token, line)
         self.assertNotIn("<!--", line)
         inventory, reason = cic.parse_record(line[len(cic.RECORD_PREFIX):], TARGET)
         self.assertEqual(reason, "")
-        self.assertIn("[redacted", inventory["workloads"][0]["name"])
+        self.assertTrue(any("[redacted" in f["workload"] for f in inventory["findings"]))
 
     def test_a_record_past_the_cap_is_cut_to_fit_with_a_gap(self):
         meta, _ = _collect()
-        row = dict(meta["workloads"][0])
-        meta["workloads"] = [dict(row, name=f"job-{i:05d}") for i in range(2000)]
+        row = dict(meta["findings"][0])
+        meta["findings"] = [dict(row, workload=f"job-{i:05d}") for i in range(2000)]
         line = cic.seal_record(cic.inventory_record(meta))
         self.assertLessEqual(len(line[len(cic.RECORD_PREFIX):].encode()), cic.RECORD_MAX_BYTES)
         inventory, reason = cic.parse_record(line[len(cic.RECORD_PREFIX):], TARGET)
         self.assertEqual(reason, "")
-        [gap] = [g for g in inventory["gaps"] if g.startswith("workloads: ")]
+        [gap] = [g for g in inventory["gaps"] if g.startswith("findings: ")]
         self.assertIn("so the record fits a child's result's cap", gap)
 
     def test_a_cut_record_keeps_its_most_severe_findings(self):
@@ -595,15 +598,6 @@ class ProfileRecord(unittest.TestCase):
         self.assertEqual([f["workload"] for f in kept[:3]], ["high-0", "high-1", "high-2"])
         [gap] = [g for g in inventory["gaps"] if g.startswith("findings: ")]
         self.assertEqual(int(gap.split()[1]), len(low) + len(high) - len(kept))
-
-    def test_a_record_cuts_namespace_governance_too(self):
-        meta, _ = _collect()
-        row = dict(meta["namespace_governance"][0])
-        meta["namespace_governance"] = [dict(row, namespace=f"ns-{i:05d}") for i in range(3000)]
-        line = cic.seal_record(cic.inventory_record(meta))
-        inventory, reason = cic.parse_record(line[len(cic.RECORD_PREFIX):], TARGET)
-        self.assertEqual(reason, "")
-        self.assertTrue(any(g.startswith("namespace_governance: ") for g in inventory["gaps"]))
 
     def test_a_record_too_long_to_cut_prints_nothing_and_says_why(self):
         huge = dict(DESCRIBE, nodePools=[dict(DESCRIBE["nodePools"][0], name=f"pool-{i:05d}") for i in range(3000)])
@@ -657,14 +651,15 @@ class ProfileRecord(unittest.TestCase):
 
     def test_a_cut_record_counts_its_coverage_in_the_budget(self):
         meta, _ = _collect()
-        row = dict(meta["workloads"][0])
-        meta["workloads"] = [dict(row, name=f"job-{i:05d}") for i in range(2000)]
+        row = dict(meta["findings"][0])
+        meta["findings"] = [dict(row, workload=f"job-{i:05d}") for i in range(2000)]
         long_command = "kubectl get --raw /apis/apps/v1/deployments?limit=500 " + "x" * 600
         reads = {n: {"command": long_command, "rc": 0, "ok": True} for n in (cic.READ_TOPOLOGY, cic.READ_WORKLOADS, cic.READ_GOVERNANCE)}
         line = cic.seal_record(cic.inventory_record(meta, cic.check_coverage(reads)))
         self.assertLessEqual(len(line[len(cic.RECORD_PREFIX):].encode()), cic.RECORD_MAX_BYTES)
         inventory, reason = cic.parse_record(line[len(cic.RECORD_PREFIX):], TARGET)
         self.assertEqual(reason, "")
+        self.assertTrue(any(g.startswith("findings: ") for g in inventory["gaps"]))
 
     def test_an_unreachable_cluster_is_a_record_with_its_gap(self):
         text, rc, _, _ = _record_main(RECORD_ARGV, FakeRun(credentials_rc=1))
@@ -737,6 +732,9 @@ class ProfileRecord(unittest.TestCase):
             ("findings not objects", {**body, "inventory": {**body["inventory"], "findings": ["x"]}}),
             ("gaps not text", {**body, "inventory": {**body["inventory"], "gaps": [1]}}),
             ("old version", {**body, "version": 0}),
+            # A version-1 child carried the rows and no finding's kind or pool.
+            ("version 1", {**body, "version": 1}),
+            ("version 1's rows", {**body, "inventory": {**body["inventory"], "workloads": [], "namespace_governance": []}}),
         ):
             with self.subTest(name):
                 inventory, reason = cic.parse_record(cic.seal_record(broken)[len(cic.RECORD_PREFIX):], TARGET)
@@ -844,6 +842,91 @@ class ProfileRecord(unittest.TestCase):
         ):
             with self.subTest(argv=argv), self.assertRaises(SystemExit):
                 _record_main(argv)
+
+    def test_two_pools_and_a_cross_kind_name_clash_draft_a_valid_document(self):
+        """Two node pools with auto-upgrade off, and a Deployment and a Job of
+        one name in one namespace, are four findings with four ids: the
+        validator refuses a whole document over an id derived twice."""
+        import audit_report  # noqa: PLC0415
+        pool = DESCRIBE["nodePools"][0]
+        describe = dict(DESCRIBE, nodePools=[dict(pool, name="pool-a"), dict(pool, name="pool-b")])
+        workloads = {
+            "deployments": [_workload("Deployment", "shop", "web", startup=False)],
+            "jobs": [_workload("Job", "shop", "web", startup=False)],
+        }
+        reads = {}
+        with TemporaryDirectory() as tmp, patch.object(collect, "KUBECONFIG_DIR", Path(tmp)), redirect_stderr(io.StringIO()):
+            meta = cic.collect_cluster_inventory(
+                PROJECT, LOCATION, CLUSTER, run=FakeRun(describe=describe, workloads=workloads), reads=reads
+            )
+        line = cic.seal_record(cic.inventory_record(meta, cic.check_coverage(reads)))
+        manifest = cic.merge_records([(TARGET, line)])
+        document = audit_report.draft_findings(manifest, cic.MANIFEST_AUDIT)
+        for finding in document["findings"]:
+            finding["recommendation"] = {"action": "Fix it.", "rationale": "B 2 x L 1 x (2 + 2) x C 0.9 = 7", "risk": "Low."}
+        audit_report.validate_findings(document, cic.MANIFEST_AUDIT)
+        objects = sorted(f["object"] for f in document["findings"] if f["check"] in ("no-autoupgrade", "probes-startup"))
+        self.assertEqual(objects, ["Deployment/web", "Job/web", "NodePool/pool-a", "NodePool/pool-b"])
+        rows = sorted(
+            audit_report.summary_row(f, cic.MANIFEST_AUDIT) for f in document["findings"] if f["check"] == "no-autoupgrade"
+        )
+        self.assertEqual([r.split(": ", 1)[1] for r in rows], [
+            "pool-a node pool has auto-upgrade off", "pool-b node pool has auto-upgrade off",
+        ])
+        probes = [audit_report.summary_row(f, cic.MANIFEST_AUDIT) for f in document["findings"] if f["check"] == "probes-startup"]
+        self.assertEqual([r.split(": ", 1)[1] for r in probes], ["web has no startup probe"] * 2)
+
+    def _many_namespaces_entry(self, count):
+        """The merge's entry for a cluster of ``count`` namespaces, each with
+        no quota and a NET_ADMIN Deployment: a high finding and a low one each."""
+        namespaces = [f"team-{i:04d}" for i in range(count)]
+        workloads = {"deployments": [_workload("Deployment", ns, "app", add=["NET_ADMIN"]) for ns in namespaces]}
+        governance = {"namespaces": [{"kind": "Namespace", "metadata": {"name": ns}} for ns in namespaces]}
+        reads = {}
+        with TemporaryDirectory() as tmp, patch.object(collect, "KUBECONFIG_DIR", Path(tmp)), redirect_stderr(io.StringIO()):
+            meta = cic.collect_cluster_inventory(
+                PROJECT, LOCATION, CLUSTER, run=FakeRun(workloads=workloads, governance=governance), reads=reads
+            )
+        line = cic.seal_record(cic.inventory_record(meta, cic.check_coverage(reads)))
+        self.assertLessEqual(len(line[len(cic.RECORD_PREFIX):].encode()), cic.RECORD_MAX_BYTES)
+        [entry] = cic.merge_records([(TARGET, line)])["clusters"]
+        self.assertEqual(entry["outcome"], "collected")
+        return entry
+
+    def test_a_record_of_many_namespaces_keeps_every_high_finding(self):
+        """The record carries the findings, not the workload and governance
+        rows no merge reads, so on 200 namespaces every high finding reaches
+        the manifest and only low ones are cut."""
+        count = 200
+        entry = self._many_namespaces_entry(count)
+        added = [c for c in entry["candidates"] if c["check"] == "added-capabilities"]
+        self.assertEqual(len({c["namespace"] for c in added}), count)
+        self.assertIn("findings: ", entry["limitations"])
+
+    def test_a_record_too_full_for_its_high_findings_cuts_no_high_before_a_low(self):
+        """The reviewer's 600 namespaces: more high findings than 48 KiB holds.
+        The cut takes every low one first, then highs from the end, and the
+        gap counts them; the rows no merge reads used to leave nine findings."""
+        count = 600
+        entry = self._many_namespaces_entry(count)
+        kept = entry["candidates"]
+        self.assertEqual({c["check"] for c in kept}, {"added-capabilities"})
+        self.assertGreater(len(kept), count // 3)
+        [cut] = [g for g in entry["limitations"].split("; ") if g.startswith("findings: ")]
+        _, cut_count, _, total, *_ = cut.split()
+        self.assertGreater(int(total), 2 * count)
+        self.assertEqual(int(cut_count) + len(kept), int(total))
+
+    def test_a_record_carries_only_what_the_merge_reads(self):
+        meta, _ = _collect()
+        body = cic.inventory_record(meta)
+        self.assertEqual(set(body["inventory"]), cic.RECORD_INVENTORY_KEYS)
+        self.assertNotIn("workloads", body["inventory"])
+        self.assertNotIn("namespace_governance", body["inventory"])
+        self.assertTrue(body["inventory"]["findings"])
+        for finding in body["inventory"]["findings"]:
+            self.assertNotIn("recommendation", finding)
+
     def test_record_logs_the_redacted_gaps(self):
         token = "ghp" + "_" + "B" * 36  # built here, so no token shape sits in the source
         meta, _ = _collect()
