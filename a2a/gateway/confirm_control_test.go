@@ -467,9 +467,9 @@ func confirmButton(t *testing.T, c relayCall) (text, label, function, conversati
 	function, _ = action["function"].(string)
 	for _, p := range action["parameters"].([]any) {
 		switch param := p.(map[string]any); param["key"] {
-		case gchatConfirmParamConversation:
+		case "conversation":
 			conversation, _ = param["value"].(string)
-		case gchatConfirmParamOffer:
+		case "offer":
 			offer, _ = param["value"].(string)
 		}
 	}
@@ -509,7 +509,8 @@ func TestConfirmControl_GchatClickIsAConfirm(t *testing.T) {
 		return ev
 	}
 	conv := "gchat:spaces/_c2fixtureAA/threads/T1"
-	ev := click(map[string]string{gchatConfirmParamConversation: conv, gchatConfirmParamOffer: "abc123"})
+	// The wire names, as a button drawn by an earlier process sends them.
+	ev := click(map[string]string{"conversation": conv, "offer": "abc123"})
 	msg, reason := a.classify(ev)
 	if reason != "" {
 		t.Fatalf("confirm click dropped: %s", reason)
