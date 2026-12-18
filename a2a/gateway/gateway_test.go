@@ -195,6 +195,15 @@ func provision(t *testing.T, url string) {
 	if _, err := js.CreateKeyValue(ctx, jetstream.KeyValueConfig{Bucket: lib.EventReportsBucket, History: 1, TTL: 14 * 24 * time.Hour}); err != nil {
 		t.Fatalf("create %s: %v", lib.EventReportsBucket, err)
 	}
+	// The run steps buckets (#10231), as the provision script makes them.
+	for _, b := range []struct {
+		name string
+		ttl  time.Duration
+	}{{lib.ScheduledRunStepsBucket, 90 * 24 * time.Hour}, {lib.EventRunStepsBucket, 14 * 24 * time.Hour}} {
+		if _, err := js.CreateKeyValue(ctx, jetstream.KeyValueConfig{Bucket: b.name, History: 1, TTL: b.ttl, MaxValueSize: runStepsValueMax}); err != nil {
+			t.Fatalf("create %s: %v", b.name, err)
+		}
+	}
 }
 
 // deleteTasksStream takes the task stream away, which is how a test makes the
