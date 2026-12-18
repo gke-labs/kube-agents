@@ -5450,14 +5450,18 @@ RULE_FINDINGS_TASK_TARGET = "findings.task-target"
 RULE_FINDINGS_TRIGGER_ORIGIN = "findings.trigger-origin"
 # No stream, or a name that is not ``schedule/<stream>``.
 RULE_FINDINGS_TRIGGER_STREAM = "findings.trigger-stream"
-# A profile that the read allowlist does not name.
+# A pair of a profile and a stream that the read allowlist does not name.
 RULE_FINDINGS_PROFILE = "findings.profile"
-# The read allowlist: the AgentProfiles whose built-in scheduled runs read the
-# findings queue, comma-separated. A setting of the install: in the design the
-# operator renders it and reserves the name; the operator's part is a separate
-# change. Unset or empty: no profile task reads findings.
-FINDINGS_READ_PROFILES_ENV = "CREDENTIAL_PROXY_FINDINGS_READ_PROFILES"
-# The longest DNS-1123 label, which a profile name is.
+# The read allowlist: the pairs of an AgentProfile and the stream of a built-in
+# schedule whose runs read the findings queue. Entries of the form
+# ``<profile>:<stream>``, comma-separated. A setting of the install: in the
+# design the operator renders it and reserves the name; the operator's part is
+# a separate change. Unset or empty: no profile task reads findings.
+FINDINGS_READ_PAIRS_ENV = "CREDENTIAL_PROXY_FINDINGS_READ_PAIRS"
+# Between the profile and the stream of an entry. Neither part holds it.
+FINDINGS_READ_PAIR_SEPARATOR = ":"
+# The longest DNS-1123 label, which a profile name is. A stream is a schedule
+# name, with the limit UNATTENDED_WRITE_SCHEDULE_NAME_MAX.
 FINDINGS_PROFILE_NAME_MAX = 63
 
 
@@ -5479,7 +5483,7 @@ def findings_read_audit_subcommand(method: str, path: str) -> str:
     return LABEL_OTHER
 
 
-def findings_read_permitted(role: Any, task: Any, allowlist: frozenset[str]) -> str | None:
+def findings_read_permitted(role: Any, task: Any, allowlist: frozenset[tuple[str, str]]) -> str | None:
     """The rule a findings read breaks, or None for the full read.
 
     The full read, and no smaller read, when each of these holds:
@@ -5489,11 +5493,13 @@ def findings_read_permitted(role: Any, task: Any, allowlist: frozenset[str]) -> 
       credential, None for a caller with no task);
     - the trigger has the origin builtin, a stream, and the name
       ``schedule/<stream>``;
-    - the profile of the task is in ``allowlist`` (FINDINGS_READ_PROFILES_ENV).
+    - the pair of the profile of the task and that stream is in ``allowlist``
+      (FINDINGS_READ_PAIRS_ENV).
 
     A task with a target has no full read. An event trigger with a report
-    credential gets no read. A claim that cannot be read is refused, never
-    defaulted. No I/O.
+    credential gets no read. A profile of the allowlist on another stream gets
+    no read, and nor does another profile on a stream of the allowlist. A
+    claim that cannot be read is refused, never defaulted. No I/O.
     """
     if role != CALLER_ROLE_PROFILE:
         return RULE_FINDINGS_ROLE
@@ -5512,7 +5518,8 @@ def findings_read_permitted(role: Any, task: Any, allowlist: frozenset[str]) -> 
         or getattr(trigger, "name", None) != f"{REPORT_TRIGGER_SCHEDULE_SOURCE}/{stream}"
     ):
         return RULE_FINDINGS_TRIGGER_STREAM
-    if not _report_profile_permitted(getattr(task, "profile", None), allowlist):
+    profile = getattr(task, "profile", None)
+    if not isinstance(profile, str) or not profile or (profile, stream) not in allowlist:
         return RULE_FINDINGS_PROFILE
     return None
 
@@ -5998,20 +6005,33 @@ def report_store_from_env(role: str) -> ReportStoreRelay | None:
     return relay
 
 
-def findings_read_profiles_from_env() -> frozenset[str]:
-    """FINDINGS_READ_PROFILES_ENV's profiles, parsed as the report list is: a name that is not a DNS-1123 label is dropped."""
-    names = set()
-    for raw in os.environ.get(FINDINGS_READ_PROFILES_ENV, "").split(","):
-        name = raw.strip()
-        if not name:
+def findings_read_pairs_from_env() -> frozenset[tuple[str, str]]:
+    """FINDINGS_READ_PAIRS_ENV's pairs of a profile and a stream.
+
+    An entry is ``<profile>:<stream>``, each part a DNS-1123 label. An entry
+    of another form is dropped: a plain profile name is one, so it names no
+    pair.
+    """
+    pairs = set()
+    for raw in os.environ.get(FINDINGS_READ_PAIRS_ENV, "").split(","):
+        entry = raw.strip()
+        if not entry:
             continue
-        if not re.fullmatch(_REPORT_AUDIT_ID, name) or len(name) > FINDINGS_PROFILE_NAME_MAX:
+        # With no separator the stream is empty; with a second one it is in the stream. Neither is a label.
+        profile, _, stream = entry.partition(FINDINGS_READ_PAIR_SEPARATOR)
+        if (
+            not re.fullmatch(_REPORT_AUDIT_ID, profile)
+            or len(profile) > FINDINGS_PROFILE_NAME_MAX
+            or not re.fullmatch(_REPORT_AUDIT_ID, stream)
+            or len(stream) > UNATTENDED_WRITE_SCHEDULE_NAME_MAX
+        ):
             LOGGER.warning(
-                "ignoring a findings read profile that is not a DNS-1123 label env=%s", FINDINGS_READ_PROFILES_ENV
+                "ignoring a findings read entry that is not <profile>:<stream> of DNS-1123 labels env=%s",
+                FINDINGS_READ_PAIRS_ENV,
             )
             continue
-        names.add(name)
-    return frozenset(names)
+        pairs.add((profile, stream))
+    return frozenset(pairs)
 
 
 # -- The findings relay --------------------------------------------------------
@@ -21629,9 +21649,10 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
     # a permitted findings read 503. An exec pod has none either, and answers
     # each findings path 404 ahead of this (exec_pod_serves).
     findings_relay: FindingsRelay | None = None
-    # FINDINGS_READ_PROFILES_ENV, set by serve(): the profiles whose built-in
-    # scheduled runs read the findings queue. Empty: no profile task reads it.
-    findings_read_profiles: frozenset[str] = frozenset()
+    # FINDINGS_READ_PAIRS_ENV, set by serve(): the pairs of a profile and the
+    # stream of a built-in schedule whose runs read the findings queue. Empty:
+    # no profile task reads it.
+    findings_read_pairs: frozenset[tuple[str, str]] = frozenset()
     # PLANNER_PROFILE_ENV, set by serve(): the one profile whose tasks read a
     # `project_repos` repository. Empty: none does.
     planner_profile: str = ""
@@ -22831,7 +22852,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         principal = self.principal
         role = getattr(principal, "role", None)
         task = getattr(principal, "task", None) if role == CALLER_ROLE_PROFILE else None
-        rule = findings_read_permitted(role, task, self.findings_read_profiles)
+        rule = findings_read_permitted(role, task, self.findings_read_pairs)
         if rule is not None:
             self._log_findings_read(HTTPStatus.FORBIDDEN, rule, rule=rule)
             self._json(
@@ -27565,7 +27586,7 @@ def serve(args: argparse.Namespace) -> None:
     # The findings read: no relay on an exec pod, with no address, or with an
     # address of another form; an unset or empty allowlist admits no read.
     CredentialProxyHandler.findings_relay = findings_relay_from_env(role)
-    CredentialProxyHandler.findings_read_profiles = findings_read_profiles_from_env()
+    CredentialProxyHandler.findings_read_pairs = findings_read_pairs_from_env()
     CredentialProxyHandler.planner_profile = planner_profile_from_env()
     if reachable_off_pod(args) and not CredentialProxyHandler.authenticator.authenticates:
         # A listener the cluster can reach, with no authentication, hands the
