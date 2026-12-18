@@ -11784,7 +11784,17 @@ class A3AConsoleRunIsReadOnlyUnderItsReportsRule(unittest.TestCase):
         src = (h.REPO_ROOT / self._STEPS).read_text()
         self.assertIn("text = answerscrub.ScrubInline(text)", h.go_function_body(src, "consoleStepText"))
         step = h.go_function_body(src, "consoleStepOf")
-        self.assertEqual(step.count("consoleStepText("), 3, "the thinking or prose, the tool, and the title")
+        self.assertEqual(step.count("consoleStepText("), 3, "the prose, the tool, and the title")
+
+    def test_A3_a_runs_thinking_is_never_a_step(self) -> None:
+        # #10231: the model's thinking is not shown or kept. The step builder
+        # every reader and writer of steps shares has no case for it, so it
+        # never reaches the run op's answer while TASKS holds the run, as it
+        # never reaches the stored record after.
+        step = h.go_function_body((h.REPO_ROOT / self._STEPS).read_text(), "consoleStepOf")
+        self.assertNotIn("ArtifactThinking", step)
+        self.assertNotIn("ConsoleStepThinking", step)
+        self.assertIn("case lib.ArtifactProgress:", step)
 
     def test_A3_a_run_answer_never_names_a_creator_or_a_tier(self) -> None:
         lib = (h.REPO_ROOT / self._LIB).read_text()
