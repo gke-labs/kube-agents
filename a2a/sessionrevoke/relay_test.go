@@ -89,21 +89,24 @@ func TestTheRelayGivesUpWithoutAnAnswer(t *testing.T) {
 
 // A late answer, sent after the ask gave up, and a second answer to an ask
 // already answered, are read as nobody's: the next ask gets its own answer.
+// The order is held by the test, not by sleeps: the late answer is sent
+// only once the first ask has given up, and the third ask goes out only
+// once the duplicate is on the wire.
 func TestALateOrDuplicateAnswerIsNotTheNextAsks(t *testing.T) {
-	relay, gw := relayFixture(t, 300*time.Millisecond)
+	relay, gw := relayFixture(t, time.Second)
 	var n atomic.Int32
+	firstReply := make(chan string, 1)
+	duplicated := make(chan struct{})
 	if _, err := gw.Subscribe(lib.ScheduleAskWildcard, func(m *nats.Msg) {
 		switch n.Add(1) {
 		case 1:
-			// Answers late: after the first ask's timeout.
-			go func(reply string) {
-				time.Sleep(600 * time.Millisecond)
-				_ = gw.Publish(reply, []byte(`{"code":"ok","text":"late"}`))
-			}(m.Reply)
+			// Not answered now: the test answers it late, below.
+			firstReply <- m.Reply
 		case 2:
 			// Answers twice.
 			_ = m.Respond([]byte(`{"code":"ok","text":"first"}`))
 			_ = m.Respond([]byte(`{"code":"ok","text":"second"}`))
+			close(duplicated)
 		default:
 			_ = m.Respond([]byte(`{"code":"ok","text":"third"}`))
 		}
@@ -114,11 +117,15 @@ func TestALateOrDuplicateAnswerIsNotTheNextAsks(t *testing.T) {
 	if _, err := relay.Ask(context.Background(), "pod-a", []byte(`{}`)); !errors.Is(err, errScheduleNoAnswer) {
 		t.Fatalf("first ask: %v, want no answer", err)
 	}
+	// The first ask has given up: its answer now is late.
+	_ = gw.Publish(<-firstReply, []byte(`{"code":"ok","text":"late"}`))
+	_ = gw.Flush()
 	got, err := relay.Ask(context.Background(), "pod-a", []byte(`{}`))
 	if err != nil || !strings.Contains(string(got), "first") {
 		t.Fatalf("second ask got %s, %v; want its own first answer", got, err)
 	}
-	time.Sleep(700 * time.Millisecond) // the first ask's late answer has landed by now
+	<-duplicated
+	_ = gw.Flush()
 	got, err = relay.Ask(context.Background(), "pod-a", []byte(`{}`))
 	if err != nil || !strings.Contains(string(got), "third") {
 		t.Fatalf("third ask got %s, %v; want its own answer, not a late or second one", got, err)
@@ -175,6 +182,13 @@ func TestTheScheduleEndpointRelaysAndRefuses(t *testing.T) {
 		{http.MethodPost, `{"pod":"pod-a","ask":{"credential":"","action":"run"}}`, 400, "credential"},
 		{http.MethodPost, `{"ask":{"credential":"c","action":"run"}}`, 400, "pod"},
 		{http.MethodPost, `{"pod":"a.b","ask":{"credential":"c","action":"run"}}`, 503, "subject token"},
+		// Unknown fields, in the ask or around it, and trailing data are
+		// the caller's malformed request, not relayed.
+		{http.MethodPost, `{"pod":"pod-a","ask":{"credential":"c","action":"list","extra":1}}`, 400, "unknown field"},
+		{http.MethodPost, `{"pod":"pod-a","ask":{"credential":"c","action":"list"},"extra":1}`, 400, "nothing else"},
+		{http.MethodPost, `{"pod":"pod-a","ask":{"credential":"c","action":"list"}} {}`, 400, "after its one value"},
+		{http.MethodPost, `{"pod":"pod-a"}`, 400, "a pod and an ask"},
+		{http.MethodPost, `{"pod":"pod-a","ask":{"credential":"c","action":"list","arguments":{"n":NaN}}}`, 400, ""},
 	} {
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, httptest.NewRequest(c.method, "/schedule", strings.NewReader(c.body)))

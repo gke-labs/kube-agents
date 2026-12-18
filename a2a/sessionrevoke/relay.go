@@ -2,6 +2,7 @@ package sessionrevoke
 
 import (
 	"context"
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -116,9 +117,11 @@ func isStatusReply(msg *nats.Msg) bool {
 }
 
 // scheduleRelayRequest is the broker's body on POST /schedule.
+// Ask stays raw, so lib.ParseScheduleAsk reads it as the broker sent it,
+// unknown fields included.
 type scheduleRelayRequest struct {
 	Pod string          `json:"pod"`
-	Ask lib.ScheduleAsk `json:"ask"`
+	Ask json.RawMessage `json:"ask"`
 }
 
 // scheduleHandler serves POST /schedule: the gateway's answer as the body
@@ -139,18 +142,28 @@ func scheduleHandler(relay *ScheduleRelay) http.HandlerFunc {
 			answer(w, http.StatusBadRequest, false, "the request is unreadable or too large")
 			return
 		}
+		// Strict at both levels: an unknown field, a second value after the
+		// first, or an ask lib.ParseScheduleAsk refuses is the caller's
+		// malformed request (400), never relayed.
 		var req scheduleRelayRequest
-		if err := json.Unmarshal(body, &req); err != nil || req.Pod == "" {
-			answer(w, http.StatusBadRequest, false, "the request needs a pod and an ask")
+		dec := json.NewDecoder(bytes.NewReader(body))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&req); err != nil || req.Pod == "" || len(req.Ask) == 0 {
+			answer(w, http.StatusBadRequest, false, "the request needs a pod and an ask, and nothing else")
 			return
 		}
-		askBytes, err := json.Marshal(req.Ask)
+		if _, err := dec.Token(); err != io.EOF {
+			answer(w, http.StatusBadRequest, false, "the request has data after its one value")
+			return
+		}
+		ask, err := lib.ParseScheduleAsk(req.Ask)
+		if err != nil {
+			answer(w, http.StatusBadRequest, false, err.Error())
+			return
+		}
+		askBytes, err := json.Marshal(ask)
 		if err != nil {
 			answer(w, http.StatusBadRequest, false, "the ask is not encodable")
-			return
-		}
-		if _, err := lib.ParseScheduleAsk(askBytes); err != nil {
-			answer(w, http.StatusBadRequest, false, err.Error())
 			return
 		}
 		data, err := relay.Ask(r.Context(), req.Pod, askBytes)
