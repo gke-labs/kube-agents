@@ -36,8 +36,8 @@ _COPY_TRIGGERS = {"pull_request": {"types": ["opened", "synchronize", "reopened"
 _JOB_KEYS_THE_COPY_SETS = ("name", "runs-on", "steps")
 #: The step whose filter decides whether a job does its work.
 _FILTER_STEP = "Detect changes"
-#: The one line a copy adds to that filter, so a change to the copy runs it.
-_COPY_FILTER_LINE = f'- ".github/workflows/{_COPY_FILE}"'
+#: The one path a copy adds to that filter, so a change to the copy runs it.
+_COPY_FILTER_PATH = f".github/workflows/{_COPY_FILE}"
 #: The action whose post step saves a cache on any event.
 _ACTION_THAT_SAVES_A_CACHE = "actions/setup-go"
 #: Its inputs that turn the cache on or key it; left out of the step comparison
@@ -51,8 +51,14 @@ def _doc(path: pathlib.Path) -> dict:
     return yaml.safe_load(path.read_text())
 
 
-def _filter_lines(step: dict) -> list[str]:
-    return [line.strip() for line in step["with"]["filters"].splitlines()]
+def _is_the_filter(step: dict) -> bool:
+    return step.get("name") == _FILTER_STEP
+
+
+def _filter(job: dict) -> dict:
+    """The change filter as the action reads it: its YAML text, parsed."""
+    (step,) = [step for step in job["steps"] if _is_the_filter(step)]
+    return yaml.safe_load(step["with"]["filters"])
 
 
 def _saves_a_cache(step: dict) -> bool:
@@ -60,12 +66,12 @@ def _saves_a_cache(step: dict) -> bool:
 
 
 def _comparable(step: dict) -> dict:
-    """The step without the two things a copy may change: the filter text and the setup-go cache."""
-    inputs = dict(step.get("with") or {})
-    inputs.pop("filters", None)
-    if _saves_a_cache(step):
-        for key in _CACHE_INPUTS:
-            inputs.pop(key, None)
+    """The step without the two things a copy may change: the change filter's text and the setup-go cache."""
+    if not (_is_the_filter(step) or _saves_a_cache(step)):
+        return step
+    inputs = dict(step["with"])
+    for key in ("filters",) if _is_the_filter(step) else _CACHE_INPUTS:
+        inputs.pop(key, None)
     return {**step, "with": inputs}
 
 
@@ -92,15 +98,13 @@ class GoTestsPoolCopyTest(unittest.TestCase):
 
     def test_each_copy_filters_on_the_hosted_paths_and_on_the_copy(self) -> None:
         for copy_job, copy, hosted in self._pairs():
-            hosted_filter = next(s for s in hosted["jobs"][_HOSTED_JOB]["steps"] if s.get("name") == _FILTER_STEP)
-            copy_filter = next(s for s in copy["steps"] if s.get("name") == _FILTER_STEP)
+            hosted_filter, copy_filter = _filter(hosted["jobs"][_HOSTED_JOB]), _filter(copy)
             with self.subTest(job=copy_job):
-                self.assertNotIn(_COPY_FILTER_LINE, _filter_lines(hosted_filter))
-                self.assertEqual(_filter_lines(copy_filter).count(_COPY_FILTER_LINE), 1)
-                self.assertEqual(
-                    [line for line in _filter_lines(copy_filter) if line != _COPY_FILTER_LINE],
-                    _filter_lines(hosted_filter),
-                )
+                self.assertEqual(list(copy_filter), list(hosted_filter))
+                for key, hosted_paths in hosted_filter.items():
+                    self.assertNotIn(_COPY_FILTER_PATH, hosted_paths)
+                    self.assertEqual(copy_filter[key].count(_COPY_FILTER_PATH), 1)
+                    self.assertEqual([path for path in copy_filter[key] if path != _COPY_FILTER_PATH], hosted_paths)
 
     def test_each_copy_differs_from_its_hosted_job_in_name_runner_and_steps_only(self) -> None:
         # A job-level `if`, `continue-on-error`, `container`, `needs` or bound
