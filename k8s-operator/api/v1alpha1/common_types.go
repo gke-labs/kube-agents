@@ -3629,11 +3629,15 @@ type BusMigrationRetry struct {
 type PlatformAgentOnboardingStatus struct {
 	// Phase is where the run is: Requested (the run-now is set and the
 	// schedule hasn't started it), Running, Succeeded or Failed. A run that
-	// was cancelled or lost reads Failed, with Reason saying which.
+	// was cancelled or lost reads Failed, with Reason saying which, and so
+	// does a run-now the schedule dropped without starting a task (Reason
+	// NotStarted), which nothing tries again.
 	// +kubebuilder:validation:Enum=Requested;Running;Succeeded;Failed
 	Phase string `json:"phase"`
 
-	// RequestedAt is when the operator set the first-boot run-now.
+	// RequestedAt is when the operator first recorded the first-boot run-now:
+	// the pass that set it, or a later pass when the field couldn't be
+	// written then (an older CRD that pruned it).
 	RequestedAt metav1.Time `json:"requestedAt"`
 
 	// TaskID is the run's task, once the schedule has started it.
@@ -3645,7 +3649,7 @@ type PlatformAgentOnboardingStatus struct {
 	CompletedAt *metav1.Time `json:"completedAt,omitempty"`
 
 	// Reason is how the run ended when it didn't succeed: the schedule's
-	// lastOutcome (Cancelled, Lost) or lastReason.
+	// lastOutcome (Cancelled, Lost) or lastReason, or NotStarted.
 	// +kubebuilder:validation:Pattern=`^[A-Za-z0-9._-]{0,64}$`
 	// +optional
 	Reason string `json:"reason,omitempty"`

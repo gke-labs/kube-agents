@@ -8660,7 +8660,9 @@ spec:
                       description: |-
                         Phase is where the run is: Requested (the run-now is set and the
                         schedule hasn't started it), Running, Succeeded or Failed. A run that
-                        was cancelled or lost reads Failed, with Reason saying which.
+                        was cancelled or lost reads Failed, with Reason saying which, and so
+                        does a run-now the schedule dropped without starting a task (Reason
+                        NotStarted), which nothing tries again.
                       enum:
                         - Requested
                         - Running
@@ -8670,13 +8672,14 @@ spec:
                     reason:
                       description: |-
                         Reason is how the run ended when it didn't succeed: the schedule's
-                        lastOutcome (Cancelled, Lost) or lastReason.
+                        lastOutcome (Cancelled, Lost) or lastReason, or NotStarted.
                       pattern: ^[A-Za-z0-9._-]{0,64}$
                       type: string
                     requestedAt:
-                      description:
-                        RequestedAt is when the operator set the first-boot
-                        run-now.
+                      description: |-
+                        RequestedAt is when the operator first recorded the first-boot run-now:
+                        the pass that set it, or a later pass when the field couldn't be
+                        written then (an older CRD that pruned it).
                       format: date-time
                       type: string
                     taskID:
