@@ -504,9 +504,9 @@ ARG TARGETARCH
 ARG UV_VERSION=0.13.13
 ARG UV_SHA256_AMD64=926d1122d4033fc7ff0d710d65430d98fdb2fad1fd527ee7fb78ad244910a271
 ARG UV_SHA256_ARM64=f6eab0649a3544e687ef5ecacac27130054fbbb53251f9bc97302bd10cd95fbe
-ARG NODE_VERSION=26.15.0
-ARG NODE_SHA256_AMD64=8cca2e7a67e8e7d21ba7929638b18c5ad1c77a3229c1105b687dd1522b7c3fc6
-ARG NODE_SHA256_ARM64=9e5b85bcf94d014fa1790a3215f9d72974ad5832fa9f9b9459fa01d415fd30af
+ARG NODE_VERSION=26.15.1
+ARG NODE_SHA256_AMD64=382e7f8a496c242fcfa2063d23d7904cb5b0629a6cb059e26548f047511e41ae
+ARG NODE_SHA256_ARM64=47740c479c839dec174bfffccda8207540211c4d33031759fa168472f2fa6420
 ARG NPM_VERSION=11.21.3
 RUN --mount=type=bind,source=deploy/docker/python-security-overrides.txt,target=/tmp/python-security-overrides.txt \
     --mount=type=bind,source=deploy/docker/patches/apply_python_overrides.py,target=/tmp/apply_python_overrides.py \
