@@ -1109,6 +1109,12 @@ class DeliveryRegistersFindingsTest(unittest.TestCase):
             self._two_prods(True), (["api", "web"], {"project": "acme", "cluster": "prod", "complete": True})
         )
 
+    def test_a_malformed_cluster_list_registers_nothing(self):
+        self._write(items={**EXTRACTED, inventory_findings.ITEMS_CLUSTERS: [{"project": "acme"}]})
+        self._run()
+        self.assertEqual(self.sent, [])
+        self.assertFalse((self.d / bootstrap_delivery.FINDINGS_REGISTERED_MARKER).exists())
+
     def test_registration_records_that_the_fleet_was_checked(self):
         self._write()
         self._run()
