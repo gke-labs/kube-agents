@@ -157,6 +157,9 @@ TEMPLATE_PARENT = {"replicasets": "Deployment", "jobs": "CronJob"}
 # The add-on manager's mode in which it reconciles the object back to GKE's
 # manifest, template included; EnsureExists only creates it.
 GKE_ADDON_RECONCILE = "Reconcile"
+# How much of a name from an ownerReference a finding quotes. The API server
+# checks only that the field is set, so a name can be long or hold a newline.
+OWNER_NAME_CHARS = 80
 # Capabilities that let a pod reach other pods' traffic or processes.
 HOST_REACHING_CAPABILITIES = frozenset({"NET_ADMIN", "NET_RAW", "SYS_ADMIN", "SYS_PTRACE", "ALL"})
 
@@ -253,11 +256,6 @@ class TimedOut(Exception):
 
 
 _DEADLINE = [float("inf")]
-
-
-# How much of a name from an ownerReference a finding quotes. The API server
-# checks only that the field is set, so a name can be long or hold a newline.
-OWNER_NAME_CHARS = 80
 
 
 def printable(value: Any) -> str:
