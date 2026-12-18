@@ -730,11 +730,24 @@ class LocalOnlyTest(unittest.TestCase):
         self.assertEqual(TARGET, task_confinement.target_from_claims("proj-a", "us-central1", "cluster-a"))
 
 
+class _AlwaysLivePod:
+    """The stub authenticator's pod binding: every pod is live. A write permit
+    re-reads its pod on each request (_require_live_pod_for_write_permit); a test
+    of that read sets its own binding, or none."""
+
+    def check(self, principal, peer):
+        pass
+
+    def check_live(self, principal, peer):
+        pass
+
+
 class _StubAuthenticator:
     authenticates = True
 
     def __init__(self, principal):
         self.principal = principal
+        self.pod_binding = _AlwaysLivePod()
 
     def authenticate(self, headers):
         return self.principal
