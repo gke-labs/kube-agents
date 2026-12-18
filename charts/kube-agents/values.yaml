@@ -1662,8 +1662,8 @@ platformAgent:
       # renders the triage AgentProfile those runs go to: the cluster profile's
       # persona and images (profiles.cluster), the unattended tier only, and
       # taking runs from those two watchers alone. The watchers in this release
-      # don't submit yet. Against a PlatformAgent CRD that predates the field
-      # the chart fails; apply crds/ first (upgrade.sh does).
+      # don't submit yet. Turned on against a PlatformAgent CRD that predates
+      # the field the chart fails; apply crds/ first (upgrade.sh does).
       # triage:
       #   watcherSubmit: true
       # admission is the memory admission the kanban dispatcher applies to its
@@ -3095,8 +3095,8 @@ profiles:
   # Nothing compares the profile's list with the persona's, so keep them the
   # same.
   # A name is a lowercase DNS label of at most 44 characters, and not one of
-  # tse, cluster, fleet-audit, helpers, helpers-cluster, project-planner, platform
-  # or session. Off unless platformAgent.enabled, like the built-ins.
+  # tse, cluster, fleet-audit, helpers, helpers-cluster, project-planner, triage,
+  # platform or session. Off unless platformAgent.enabled, like the built-ins.
   #
   #   custom:
   #     - name: finops

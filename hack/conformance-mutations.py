@@ -9976,8 +9976,12 @@ Mutation(
     Mutation(
         "A3-triage-profile-forks-the-persona",
         "charts/kube-agents/templates/profiles.yaml",
-        ('"repository" $cluster.persona.image.repository "tag" $cluster.persona.image.tag "name" "persona-cluster"',
-         '"repository" "ghcr.io/gke-labs/kube-agents/persona-triage" "tag" $cluster.persona.image.tag "name" "persona-triage"'),
+        # Anchored on the triage block's own required line: the image line alone also
+        # matches the cluster block above it, and the first match is the one replaced.
+        ('which these values don\'t carry" (.Values.profiles | default dict).cluster -}}\n'
+         '{{- $personaImage := include "kube-agents.profileImage" (dict "root" . "repository" $cluster.persona.image.repository "tag" $cluster.persona.image.tag "name" "persona-cluster"',
+         'which these values don\'t carry" (.Values.profiles | default dict).cluster -}}\n'
+         '{{- $personaImage := include "kube-agents.profileImage" (dict "root" . "repository" "ghcr.io/gke-labs/kube-agents/persona-triage" "tag" $cluster.persona.image.tag "name" "persona-triage"'),
         "test_A3_the_triage_profile_runs_the_cluster_persona_with_its_parameters",
         "give the triage profile a persona image of its own",
     ),

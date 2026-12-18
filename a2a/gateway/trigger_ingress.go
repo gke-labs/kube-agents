@@ -83,7 +83,8 @@ const (
 	// drift detector's own triage runs go to: rendered by the chart only
 	// with spec.harness.tuning.triage.watcherSubmit on
 	// (charts/kube-agents/templates/profiles.yaml), and a name the chart
-	// refuses for an install's own profile.
+	// refuses in profiles.custom. The rule below holds for any profile of
+	// this name, whoever applied it.
 	triageProfileName = "triage"
 )
 
@@ -296,9 +297,10 @@ func (g *Gateway) handleTriggerSubmit(ctx context.Context, subject string, data 
 	case !event && (g.cfg.Namespace == "" || s.Schedule.Namespace != g.cfg.Namespace):
 		return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedInvalid, "schedule "+s.Schedule.Namespace+"/"+s.Schedule.Name+" is not in the install's namespace")
 	}
-	// The triage profile takes its two watchers' runs and nothing else.
-	// Checked before the key's record is read: no other trigger's run on it
-	// was ever admitted, so there is no earlier run to answer.
+	// The triage profile takes its two watchers' runs and nothing else,
+	// whoever applied a profile of that name. Checked before the key's
+	// record is read: a retry of a run admitted before this rule (on a
+	// hand-made profile named triage) is refused too, not answered.
 	if s.Profile == triageProfileName && !slices.Contains(triageProfileTriggers, s.Trigger.Name) {
 		return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedInvalid, "trigger "+strconv.Quote(s.Trigger.Name)+" from source "+strconv.Quote(source)+" may not run on profile "+triageProfileName+", which takes runs only from the "+strings.Join(triageProfileTriggers, " and ")+" triggers")
 	}

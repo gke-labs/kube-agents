@@ -11490,7 +11490,12 @@ class A3TheTriageProfileIsReadOnlyAndTakesOnlyTheWatchersRuns(unittest.TestCase)
     def test_A3_the_triage_profile_renders_only_with_the_watchers_switch(self) -> None:
         for sets in ((), (self.SWITCH_OFF,), (self.CLUSTER_ON,), (self.CLUSTER_ON, self.SWITCH_OFF)):
             with self.subTest(sets=sets):
-                self.assertNotIn("triage", self._profiles(h.helm_rendered(*sets)), "the triage profile renders with the switch off")
+                off = h.helm_rendered(*sets)
+                self.assertNotIn("triage", self._profiles(off), "the triage profile renders with the switch off")
+                (agent,) = h.objects_of_kind(off, "PlatformAgent")
+                tuning = ((agent.get("spec") or {}).get("harness") or {}).get("tuning") or {}
+                # An explicit false writes nothing, so the render needs no newer CRD and matches unset.
+                self.assertNotIn("triage", tuning, "the switch off writes the triage field to the PlatformAgent")
         documents = h.helm_rendered(self.SWITCH_ON)
         self.assertIn("triage", self._profiles(documents), "the switch on renders no triage profile")
         (agent,) = h.objects_of_kind(documents, "PlatformAgent")
@@ -11536,7 +11541,7 @@ class A3TheTriageProfileIsReadOnlyAndTakesOnlyTheWatchersRuns(unittest.TestCase)
 
     def test_A3_the_gateway_takes_a_triage_run_only_from_the_watchers_triggers(self) -> None:
         gateway = h.text("a2a_trigger_grant")
-        name = re.search(r'^\ttriageProfileName = "([^"]+)"$', gateway, re.M)
+        name = re.search(r'^\ttriageProfileName\s+=\s+"([^"]+)"$', gateway, re.M)
         self.assertIsNotNone(name, "the gateway names no triage profile")
         self.assertEqual(name.group(1), "triage")
         self.assertIn(name.group(1), self._profiles(h.helm_rendered(self.SWITCH_ON)), "the gateway's triage profile is not the one the chart renders")
