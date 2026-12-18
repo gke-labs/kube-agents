@@ -2337,8 +2337,12 @@ platformAgent:
   # only by default: exempt *.googleapis.com (or your custom universe domain)
   # from TLS inspection at the proxy, or set trustCABundleForCloudAPIRelay:
   # true (which lets the proxy terminate TLS for those relays and read the
-  # relay's Google access token). Those broker relays and the fleet-Kubernetes
-  # watcher relay also require an http:// CONNECT proxy URL (not https://).
+  # relay's Google access token). The fleet-Kubernetes watcher relay to a
+  # cluster reached by its DNS endpoint carries the same token and follows the
+  # same rule: public roots only (exempt *.gke.goog at the proxy) unless
+  # trustCABundleForCloudAPIRelay is true. Those broker relays and the
+  # fleet-Kubernetes watcher relay also require an http:// CONNECT proxy URL
+  # (not https://).
   # Whoever holds the CA's private key can read and change requests from pods
   # that trust it. caBundleRef needs httpsProxy, and
   # trustCABundleForCloudAPIRelay needs caBundleRef. A pod reads the bundle

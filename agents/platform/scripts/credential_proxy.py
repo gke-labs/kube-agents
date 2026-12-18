@@ -11633,6 +11633,16 @@ class GoogleApiRelay:
         with self._lock:
             return self._project_id
 
+    def tls_context(self) -> ssl.SSLContext:
+        """The context for a connection that carries the broker's Google token.
+
+        The public roots only, or the opt-in bundle when the operator set
+        CLOUD_API_RELAY_CA_BUNDLE_ENV. The fleet Kubernetes relay uses it for
+        a DNS endpoint, which has no cluster CA to pin: that connection
+        carries the same token through the same proxy as a Cloud API call.
+        """
+        return self._tls_context
+
     def connection(self, host: str) -> http.client.HTTPConnection:
         """A fresh TLS connection to `host`, with the connect bounded."""
         return _https_connection_via_proxy(
@@ -25548,11 +25558,21 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
     def _watcher_k8s_connection(self, host: str, ca_pem: str) -> http.client.HTTPConnection:
         """A TLS connection to a fleet control plane; the seam a test points at a fake.
 
-        Verified against the cluster's own CA for an IP endpoint, against the
-        system roots for a DNS endpoint. The connect is bounded like the Cloud
-        API relay's.
+        Verified against the cluster's own CA for an IP endpoint. A DNS
+        endpoint has no cluster CA, and its connection carries the broker's
+        Google token through the proxy, so it takes the Cloud API relay's
+        context: the public roots only, or the bundle of
+        spec.proxy.caBundleRef when spec.proxy.trustCABundleForCloudAPIRelay
+        is set. Never `ssl.create_default_context()` with no argument here: it
+        reads SSL_CERT_FILE, which holds that bundle with the opt-in unset, and
+        a proxy that re-signs TLS could then read the token. The connect is
+        bounded like the Cloud API relay's.
         """
-        context = ssl.create_default_context(cadata=ca_pem) if ca_pem else ssl.create_default_context()
+        if ca_pem:
+            context = ssl.create_default_context(cadata=ca_pem)
+        else:
+            relay = self.api_relay
+            context = relay.tls_context() if relay is not None else _public_roots_ssl_context()
         return _https_connection_via_proxy(
             host,
             WATCHER_K8S_PORT,

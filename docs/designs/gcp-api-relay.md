@@ -444,7 +444,9 @@ used, because the upstream call is built by hand (`GoogleApiRelay.fetch`, on
 and `NO_PROXY` does not match) so that no caller header can leak into it; `connection()` is
 the seam a test replaces with a plain connection to a fake upstream (its TLS context is built
 once per relay against system public roots only, or `CREDENTIAL_PROXY_CLOUD_API_RELAY_CA_BUNDLE`
-when opted in, falling back to public roots if unloadable), and everything above it —
+when opted in, falling back to public roots if unloadable; the fleet-Kubernetes relay takes the
+same context, through `tls_context()`, for a cluster reached by its DNS endpoint, which has no
+cluster CA and carries the same token), and everything above it —
 the header set, the deadline, the cap — then runs for real. The body is read with
 `HTTPResponse.read1`, one `recv` per call with the socket timeout re-armed to what is left of
 the deadline before each, so a trickling upstream cannot outlive the deadline a chunk at a
