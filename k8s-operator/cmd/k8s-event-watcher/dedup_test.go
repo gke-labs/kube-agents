@@ -15,9 +15,11 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 )
@@ -351,6 +353,126 @@ func assertDedupLRUInvariants(t *testing.T, c *dedupCache) {
 	}
 }
 
+// dedupLRUKeys returns the keys of c.lru from the front, the next eviction, to
+// the back.
+func dedupLRUKeys(c *dedupCache) []EventKey {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	keys := make([]EventKey, 0, c.lru.Len())
+	for elem := c.lru.Front(); elem != nil; elem = elem.Next() {
+		keys = append(keys, elem.Value.(EventKey))
+	}
+	return keys
+}
+
+// TestDedupReplaceInPlaceAtCapacityEvictsNothing replaces a key that is not at
+// the front of the list while the cache is full, through both paths that
+// replace an entry. The replaced entry frees its own slot, so the key at the
+// front, which nothing touched, stays. A replacement of the front key cannot
+// tell: evicting the front and replacing it leave the same cache.
+func TestDedupReplaceInPlaceAtCapacityEvictsNothing(t *testing.T) {
+	front := EventKey{UID: "pod-front", Reason: "OOMKilled"}
+	middle := EventKey{UID: "pod-middle", Reason: "OOMKilled"}
+	back := EventKey{UID: "pod-back", Reason: "OOMKilled"}
+
+	for _, tc := range []struct {
+		name string
+		// replace replaces middle's entry; now is the clock the cache reads.
+		replace func(t *testing.T, c *dedupCache, now *time.Time)
+	}{
+		{
+			name: "reopen of a policy-filtered entry",
+			replace: func(t *testing.T, c *dedupCache, now *time.Time) {
+				c.MarkPolicyFiltered(middle, "")
+				if !c.ReopenIfPolicyFiltered(middle, "", *now) {
+					t.Fatalf("ReopenIfPolicyFiltered(middle) = false; want true")
+				}
+			},
+		},
+		{
+			name: "new incident on an expired entry",
+			replace: func(t *testing.T, c *dedupCache, now *time.Time) {
+				*now = now.Add(2 * c.window)
+				if res := c.Observe(middle, "", *now); res.Kind != dedupNewIncident || res.Count != 1 {
+					t.Fatalf("Observe(middle) past the window = %+v; want a new incident", res)
+				}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, err := newDedupCache(10*time.Minute, "")
+			if err != nil {
+				t.Fatalf("newDedupCache: %v", err)
+			}
+			c.max = 3
+			now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+			c.now = func() time.Time { return now }
+			for _, k := range []EventKey{front, middle, back} {
+				c.Observe(k, "", now)
+				now = now.Add(time.Minute)
+			}
+
+			tc.replace(t, c, &now)
+
+			if got := c.Len(); got != 3 {
+				t.Errorf("Len() after the replacement = %d; want 3", got)
+			}
+			if _, ok := c.entries[front]; !ok {
+				t.Errorf("the replacement evicted the front key, which it did not touch")
+			}
+			if got, want := dedupLRUKeys(c), []EventKey{front, back, middle}; !slices.Equal(got, want) {
+				t.Errorf("list order after the replacement = %v; want %v", got, want)
+			}
+			assertDedupLRUInvariants(t, c)
+		})
+	}
+}
+
+// TestDedupRestoreKeepsTheNewestEntriesOfASnapshotOverTheCap writes a snapshot
+// in the format on disk with one entry more than the cap, as a binary with a
+// higher cap or a cache restored before the list would leave, and restores it.
+func TestDedupRestoreKeepsTheNewestEntriesOfASnapshotOverTheCap(t *testing.T) {
+	base := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	key := func(i int) EventKey {
+		return EventKey{UID: fmt.Sprintf("pod-%d", i), Reason: "FailedScheduling"}
+	}
+	// Entry i was last seen i seconds after base, so entry 0 is the oldest.
+	snapshot := make(map[string]dedupEntry, maxDedupEntries+1)
+	for i := 0; i <= maxDedupEntries; i++ {
+		at := base.Add(time.Duration(i) * time.Second)
+		snapshot[serializeKey(key(i))] = dedupEntry{FirstSeen: at, LastSeen: at, EventLastTS: at, Count: 1}
+	}
+	data, err := json.Marshal(snapshot)
+	if err != nil {
+		t.Fatalf("marshal the snapshot: %v", err)
+	}
+	path := filepath.Join(t.TempDir(), "dedup.json")
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatalf("write the snapshot: %v", err)
+	}
+
+	c, err := newDedupCache(5*time.Minute, path)
+	if err != nil {
+		t.Fatalf("newDedupCache: %v", err)
+	}
+
+	if got := c.Len(); got != maxDedupEntries {
+		t.Fatalf("Len() after the restore = %d; want the cap, %d", got, maxDedupEntries)
+	}
+	if _, ok := c.entries[key(0)]; ok {
+		t.Errorf("the restore kept the entry with the oldest LastSeen")
+	}
+	for _, i := range []int{1, maxDedupEntries} {
+		if _, ok := c.entries[key(i)]; !ok {
+			t.Errorf("the restore dropped entry %d; only entry 0 is over the cap", i)
+		}
+	}
+	if got := dedupLRUKeys(c)[0]; got != key(1) {
+		t.Errorf("list front after the restore = %+v; want %+v", got, key(1))
+	}
+	assertDedupLRUInvariants(t, c)
+}
+
 func TestDedupLRUEvictionOrder(t *testing.T) {
 	c, err := newDedupCache(10*time.Minute, "")
 	if err != nil {
@@ -462,6 +584,15 @@ func TestDedupRestorePreservesLRUOrder(t *testing.T) {
 	// Refresh k1 so k2 is the oldest LastSeen.
 	now = now.Add(time.Minute)
 	c1.Observe(k1, "", now)
+	want := []EventKey{k2, k3, k1}
+	// Twelve more keys, so a restore that loads the snapshot in map order has
+	// one chance in 15! of the right list.
+	for i := 0; i < 12; i++ {
+		now = now.Add(time.Minute)
+		k := EventKey{UID: fmt.Sprintf("pod-later-%02d", i), Reason: "CrashLoopBackOff"}
+		c1.Observe(k, "", now)
+		want = append(want, k)
+	}
 	if err := c1.Snapshot(); err != nil {
 		t.Fatalf("Snapshot: %v", err)
 	}
@@ -470,7 +601,10 @@ func TestDedupRestorePreservesLRUOrder(t *testing.T) {
 	if err != nil {
 		t.Fatalf("restore newDedupCache: %v", err)
 	}
-	c2.max = 3
+	if got := dedupLRUKeys(c2); !slices.Equal(got, want) {
+		t.Fatalf("restored list order = %v; want oldest LastSeen first: %v", got, want)
+	}
+	c2.max = len(want)
 	now = now.Add(time.Minute)
 	c2.now = func() time.Time { return now }
 	assertDedupLRUInvariants(t, c2)

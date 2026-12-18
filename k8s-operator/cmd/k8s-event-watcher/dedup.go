@@ -77,7 +77,9 @@ type dedupEntry struct {
 	// the scale-up hold) is still being sighted. Written by Sighted, read by
 	// QuietIncidents beside LastSeen.
 	LastDelivered time.Time `json:"last_delivered,omitzero"`
-	lruElem       *list.Element
+	// lruElem is this entry's element in dedupCache.lru. It is unexported so
+	// the snapshot skips it, and it is set for every entry in the map.
+	lruElem *list.Element
 }
 
 // quietIncident is an incident whose alert went out and whose object has
@@ -233,16 +235,14 @@ func (c *dedupCache) Observe(key EventKey, message string, eventLastTS time.Time
 	entry.Count++
 	entry.LastSeen = now
 	entry.EventLastTS = eventLastTS
-	if entry.lruElem != nil && c.lru != nil {
-		c.lru.MoveToBack(entry.lruElem)
-	}
+	c.lru.MoveToBack(entry.lruElem)
 	return dedupResult{Kind: dedupDuplicate, SessionID: entry.SessionID, Count: entry.Count}
 }
 
 // BindSession attaches the SessionID from a successful CreateSession
 // call to the entry created by the preceding Observe. No-op if the
-// entry has since been evicted (window elapsed AND the LRU sweep
-// dropped it), which is a possible but harmless race.
+// entry has since been evicted at the cap, which is a possible but
+// harmless race.
 //
 // Applies the same reason canonicalization Observe does so a caller
 // that saw a `dedupNewIncident` result on one reason variant can
@@ -473,17 +473,12 @@ func (c *dedupCache) Forget(key EventKey, message string) {
 	c.deleteLocked(key)
 }
 
-func (c *dedupCache) ensureLRULocked() {
-	if c.lru == nil {
-		c.lru = list.New()
-	}
-}
-
 // insertLocked stores entry under key at the MRU tail of c.lru, replacing any
 // prior entry for key without leaking its list element and evicting the oldest
-// entry in O(1) if the cache is at capacity. Caller must hold c.mu.
+// entry in O(1) if the cache is at capacity. The prior entry goes first, so a
+// replacement at capacity frees its own slot and evicts no other key. Caller
+// must hold c.mu.
 func (c *dedupCache) insertLocked(key EventKey, entry *dedupEntry) {
-	c.ensureLRULocked()
 	c.deleteLocked(key)
 	c.evictIfFull()
 	entry.lruElem = c.lru.PushBack(key)
@@ -496,32 +491,21 @@ func (c *dedupCache) deleteLocked(key EventKey) {
 	if !ok {
 		return
 	}
-	if entry.lruElem != nil && c.lru != nil {
-		c.lru.Remove(entry.lruElem)
-	}
+	c.lru.Remove(entry.lruElem)
 	entry.lruElem = nil
 	delete(c.entries, key)
 }
 
-// evictIfFull is called under lock. If the cache is at capacity,
-// evicts the LRU entry (lowest LastSeen) in O(1) from the front of c.lru.
+// evictIfFull is called under lock. If the cache is at capacity, it evicts the
+// entry at the front of c.lru in O(1): the least recently inserted or
+// refreshed. That is the entry with the lowest LastSeen only while the clock
+// does not step back. A map and a list that disagree panic here; they do not
+// let the cache grow past the cap.
 func (c *dedupCache) evictIfFull() {
-	if c.max <= 0 || len(c.entries) < c.max {
+	if len(c.entries) < c.max {
 		return
 	}
-	c.ensureLRULocked()
-	for len(c.entries) >= c.max {
-		front := c.lru.Front()
-		if front == nil {
-			break
-		}
-		k := front.Value.(EventKey)
-		c.lru.Remove(front)
-		if e, ok := c.entries[k]; ok {
-			e.lruElem = nil
-			delete(c.entries, k)
-		}
-	}
+	c.deleteLocked(c.lru.Front().Value.(EventKey))
 }
 
 // Len returns the current cache size. Test / metrics helper.
@@ -570,7 +554,9 @@ func (c *dedupCache) Snapshot() error {
 }
 
 // restore reads persistPath (if it exists) and hydrates the cache.
-// Called by newDedupCache during construction.
+// Called by newDedupCache during construction. Entries load oldest LastSeen
+// first, so the eviction order survives a restart, and a snapshot that holds
+// more entries than the cap keeps the newest.
 //
 // No read failure is fatal. A missing file is the normal first startup, and
 // anything else — EIO on a network-backed volume, a restored PVC whose
