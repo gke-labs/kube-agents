@@ -26,6 +26,8 @@ func TestToolChildrenGetOnlyTheAllowlistMinusCredentials(t *testing.T) {
 		"SOME_FUTURE_SECRET", "SOME_NEW_SETTING", "api_key", "apiKey",
 		// allowlisted prefixes, overridden by a credential word
 		"PROFILE_TASK_API_KEY", "PROFILE_TRIGGER_TOKEN",
+		// #9852's script-only delegate targets file: never a tool child's
+		"KA_DELEGATE_TARGETS_FILE",
 	}
 	keep := []string{
 		"PATH", "HOME", "LANG", "LC_ALL", "TERM", "TZ", "KUBECONFIG",
@@ -33,6 +35,8 @@ func TestToolChildrenGetOnlyTheAllowlistMinusCredentials(t *testing.T) {
 		"PROFILE_TASK_PROJECT", "PROFILE_TASK_DRY_RUN", "PROFILE_TRIGGER_STREAM", "PROFILE_TRIGGER_ORIGIN",
 		"KUBE_PROXY_URL", "KUBEAGENTS_SCOPE_DECLARED", "FLEET_AUDIT_REPORT_STORE", "KUBE_AGENTS_KUBECONFIG_DIR", "GKE_PROJECT_ID",
 		"GOOGLE_CLOUD_UNIVERSE_DOMAIN", "KUBE_AGENTS_VCS_ROOT", "KUBE_AGENTS_VCS_AUTHOR_EMAIL", "GIT_AUTHOR_NAME",
+		// a tool-children declared file (declaredfiles.go)
+		EnvScopeClusterSetFile,
 	}
 	var env []string
 	for _, n := range append(slices.Clone(never), keep...) {
@@ -47,6 +51,23 @@ func TestToolChildrenGetOnlyTheAllowlistMinusCredentials(t *testing.T) {
 	for _, n := range keep {
 		if !slices.Contains(got, n+"=v-"+n) {
 			t.Errorf("%s was withheld from a tool child, which needs it", n)
+		}
+	}
+}
+
+// TestDeclaredFileVariablesReachToolChildrenOnlyByScope: a declared file
+// whose scope takes in tool children reaches every tool child (the harness
+// hands one filtered environment to its shell, MCP stdio servers, hooks and
+// sciontool alike), and a script-only one, such as #9852's targets file,
+// reaches none, even when the pod's own environment carries it.
+func TestDeclaredFileVariablesReachToolChildrenOnlyByScope(t *testing.T) {
+	scriptOnly := declaredFile{name: "delegate-targets.json", env: "KA_DELEGATE_TARGETS_FILE", scope: declaredScript,
+		build: func(*lib.Envelope) ([]byte, bool) { return nil, false }}
+	for _, e := range append(slices.Clone(declaredFiles), scriptOnly) {
+		got := toolChildEnv([]string{"PATH=/bin", e.env + "=/scratch/declared-x/" + e.name})
+		reaches := slices.Contains(got, e.env+"=/scratch/declared-x/"+e.name)
+		if want := e.scope&declaredToolChildren != 0; reaches != want {
+			t.Errorf("%s (scope %b) reaches tool children: %v, want %v", e.env, e.scope, reaches, want)
 		}
 	}
 }
