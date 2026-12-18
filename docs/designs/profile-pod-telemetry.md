@@ -187,17 +187,19 @@ Not each line carries the `correlationId`. The places in the code that write `ta
   with none. That read is one for a profile and a task id, and its lines carry the tier of one
   holding of that id. The count of this part is of `main` at `581568654` and the change that
   added the 2 lines of the stop read.
-- The gateway, 28 lines. On 5 lines the read or the lookup of the conversation's record failed, or
+- The gateway, 34 lines. On 6 lines the read or the lookup of the conversation's record failed, or
   the record is retired. 3 lines of the relay hold one inbound event and no record; the
   correlation id of an inbound envelope is the sender's word and is never logged as the task's.
   The line of a kept note on a rating and the line of a recorded proposal are from sites that read
   no session record. 4 lines of a trigger run's mint loop come before the run's correlation id is
-  minted. 4 lines are on the doors' own loggers: an adapter reads the gateway's records only
-  through the calls that the gateway hands it, and none returns the id. 10 lines are rating lines
+  minted. 5 lines are on the doors' own loggers: an adapter reads the gateway's records only
+  through the calls that the gateway hands it, and none returns the id. 14 lines are rating lines
   of the chat adapters: a rating comes from a button that carries the rated id alone, and the
   adapter holds no record. At run time, each other line of the gateway that carries `task` has the
   `correlationId` only when the gateway holds an id for the task: a lookup that misses, an entry
   from before the id was recorded or a pod with no annotation gives a line with no `correlationId`.
+  The count of this part is of `main` at `270229406` and the changes that added the lists and the
+  rule of the two paragraphs below.
 
 The source test of each part (`taskkeys_test.go` in `a2a/worker-adapter`, `a2a/dispatch` and
 `a2a/gateway`) holds these lines as closed lists, and it is the home of the single lines.
@@ -212,8 +214,27 @@ exists for it. 3 lines are a board press of a chat adapter, which is for each ta
 the ids are under `tasks`. 7 lines of the relay are for a batch of events of one conversation,
 which can hold events of more than one task; they carry `session`. The counts are of `main` at
 `270229406` and the change that added these lists. The named functions and the 12 lines are the
-ones that a read of the gateway's lines about a task found; the test does not hold a line of
-another function.
+ones that a read of the gateway's lines about a task found.
+
+The source test of the gateway also reads each function of the package that names a task id: its
+source has an identifier `taskID`, or a field or a method `TaskID`. Each log line of such a
+function carries the task id, but for a closed list by reason, and a new line with no task id
+fails the test. The list has 57 lines: the 2 lines and 8 of the 12 lines of the paragraph above
+(the refusal of a profile task and the 7 lines of the relay), and 47 lines in four classes. 17
+lines are for an inbound message for which the function holds no task id at that place: the
+gateway or a door drops, refuses, queues or fails the turn, answers it with no task, or has not
+minted its task yet. The wait of a door gives it no id for a message that started nothing; when
+the gateway minted a task and did not publish it, the note of the door's line names that task in
+its text. 3 lines are a stop or a cancel that changes no task: the gateway or a door refuses it,
+or it names a task that the record does not hold, and that id is under `otherTask`. 5 lines drop
+a rating before the gateway admits its sender or reads its ids. 22 lines are of the
+conversation's record, of its session or of a pod, and are not for one task; one of them is the
+line of the read route's probe when the probe is about no task. A line that takes its keys as a
+list has the task id when its list has it. A line on a logger that a caller hands down has the
+keys of that logger, and the test holds that such a logger is made with the task id. The test
+reads names: it does not read a function that holds a task id under another name only, and its
+comment has the forms of a line that it does not see. The counts are of `main` at `270229406` and
+the changes that added the lists and this rule.
 
 A line of the adapter for a dispatch message that it cannot decode or refuses as malformed, and a
 line of the dispatcher for a delivery off a non-submission subject, or for an accept, a renewal or
