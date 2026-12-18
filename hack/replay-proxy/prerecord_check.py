@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Before a nightly records into the replay cache: is the answer path as main declared it?
 
-Run by hack/ci-env.sh (start_replay_shadow_collector) on a trusted nightly whose
-proxy records, after the deploy and before any case. A presubmit leased into
+Run by hack/ci-env.sh (start_replay_shadow_collector) on a trusted nightly or
+re-record whose proxy records, after the deploy and before any case, and on a
+re-record also by hack/ci-replay-preclaim-check.sh, before its deploy. A presubmit leased into
 the same pool project earlier holds cluster admin there, and anything it left
 behind that the chart doesn't own survives the next lease's teardown
 (hack/ci-teardown.sh sweeps by the chart's labels). The replay key covers every
@@ -49,7 +50,9 @@ says it stopped between two checks.
 
 `--checks` runs a subset of the checks, by name (CHECK_NAMES), and `--enforce`
 names the ones whose findings and failed reads count; the others' are written
-under "advisory" and printed as ADVISORY, and do not change the exit code. With
+under "advisory" and printed as ADVISORY, and do not change the exit code. A
+timeout, inside a check or between two, counts as unread whatever `--enforce`
+says: a check that could not run is not a pass. With
 neither, every check runs and counts, as on the nightly. The re-record runs
 the seven that read leftovers before it claims and the answer path, enforced,
 after its deploy (hack/replay-proxy/README.md, "Re-recording after main's
@@ -628,6 +631,15 @@ class Check:
         if not running or running.group(1) != want:
             self.findings.append(f"pod {pod} container {status.get('name')} runs a digest other than {image}'s")
 
+    def _demote(self, name: str, enforced: frozenset, findings_before: int, unread_before: int) -> None:
+        """Move what a check that does not count found or could not read to advisory."""
+        if name in enforced:
+            return
+        self.advisory += [f"{name}: {f}" for f in self.findings[findings_before:]]
+        self.advisory += [f"{name} (unread): {u}" for u in self.unread[unread_before:]]
+        del self.findings[findings_before:]
+        del self.unread[unread_before:]
+
     def run_all(self) -> int:
         selected = selected_checks(self.args)
         enforced = enforced_checks(self.args)
@@ -639,18 +651,15 @@ class Check:
             except (Unread, ValueError, KeyError) as exc:
                 self.unread.append(f"{check.__name__}: {exc}")
             except TimedOut as exc:
-                # What ran so far stays on record; what didn't is named. An
-                # enforced check left unrun is unread: it counts.
+                # What ran so far stays on record; what didn't is named. A
+                # timeout is a check that could not run, so it counts as unread
+                # whatever --enforce says: the pre-claim run then exits non-zero
+                # and the re-record gives its project back without a claim.
                 left = [c.__name__ for c in checks[i:]]
-                line = f"timed out ({exc}) in {check.__name__}; not run: {', '.join(left)}"
-                (self.unread if enforced & set(left) else self.advisory).append(line)
+                self._demote(check.__name__, enforced, findings_before, unread_before)
+                self.unread.append(f"timed out ({exc}) in {check.__name__}; not run: {', '.join(left)}")
                 break
-            if check.__name__ not in enforced:
-                # A check that does not count: what it found goes on record as advisory.
-                self.advisory += [f"{check.__name__}: {f}" for f in self.findings[findings_before:]]
-                self.advisory += [f"{check.__name__} (unread): {u}" for u in self.unread[unread_before:]]
-                del self.findings[findings_before:]
-                del self.unread[unread_before:]
+            self._demote(check.__name__, enforced, findings_before, unread_before)
         if self.findings:
             return EXIT_MISMATCH
         return EXIT_UNREAD if self.unread else EXIT_CLEAN
@@ -666,11 +675,9 @@ CHECK_NONE = "none"
 
 
 def _check_list(value: str) -> frozenset:
-    """A comma-separated list of check names, `all` or `none`."""
+    """A comma-separated list of check names, or `all`."""
     if value == CHECK_ALL:
         return frozenset(CHECK_NAMES)
-    if value == CHECK_NONE:
-        return frozenset()
     names = frozenset(n.strip() for n in value.split(",") if n.strip())
     unknown = sorted(names - set(CHECK_NAMES))
     if unknown or not names:
@@ -678,8 +685,16 @@ def _check_list(value: str) -> frozenset:
     return names
 
 
+def _enforce_list(value: str) -> frozenset:
+    """What `--enforce` takes: `_check_list`'s values, or `none`."""
+    if value == CHECK_NONE:
+        return frozenset()
+    return _check_list(value)
+
+
 def selected_checks(args: argparse.Namespace) -> frozenset:
-    return getattr(args, "checks", None) or frozenset(CHECK_NAMES)
+    checks = getattr(args, "checks", None)
+    return frozenset(CHECK_NAMES) if checks is None else checks
 
 
 def enforced_checks(args: argparse.Namespace) -> frozenset:
@@ -700,7 +715,7 @@ def parse(argv: Sequence[str]) -> argparse.Namespace:
     p.add_argument("--report", default="")
     p.add_argument("--checks", type=_check_list, default=None,
                    help=f"comma-separated checks to run, or {CHECK_ALL} (default)")
-    p.add_argument("--enforce", type=_check_list, default=None,
+    p.add_argument("--enforce", type=_enforce_list, default=None,
                    help=f"comma-separated checks whose findings and failed reads count toward the exit code, "
                         f"{CHECK_ALL} (default) or {CHECK_NONE}; the rest are written as advisory")
     p.add_argument("--kubectl", default="kubectl")

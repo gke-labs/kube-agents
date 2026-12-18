@@ -1891,8 +1891,8 @@ _replay_prerecord_check() {
 # replay_preclaim_check <namespace> <artifact dir>: the re-record's checks
 # before it claims (REPLAY_PRECLAIM_CHECKS), report-only: their findings and
 # failed reads are written as advisory and never stop the tick. Returns non-zero
-# only when the check could not run (an error, or the outer timeout), so the job
-# releases its lease without spending a claim.
+# only when the check could not run (an error, or a timeout: its own deadline or
+# the outer one), so the job releases its lease without spending a claim.
 replay_preclaim_check() {
   local namespace="$1" artifact_dir="$2" code=0 out bound=()
   ! command -v timeout >/dev/null 2>&1 || bound=(timeout "${REPLAY_PRERECORD_TIMEOUT_SECONDS}")

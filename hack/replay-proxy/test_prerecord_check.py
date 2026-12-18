@@ -452,6 +452,50 @@ class EnforceTest(unittest.TestCase):
         self.assertEqual(c.run_all(), pc.EXIT_UNREAD)
         self.assertTrue(any("check_answer_path" in u for u in c.unread), c.unread)
 
+    def test_a_timeout_counts_as_unread_even_when_nothing_is_enforced(self):
+        # The pre-claim run (--enforce none): a check that could not run must
+        # stop the tick, so the project goes back without a claim.
+        c = pc.Check(pc.parse(["--project", "p", "--checks", "check_daemonsets,check_iam", "--enforce", "none"]), Cluster())
+
+        def check_daemonsets():
+            raise pc.TimedOut("deadline")
+
+        c.check_daemonsets = check_daemonsets
+        self.assertEqual(c.run_all(), pc.EXIT_UNREAD)
+        self.assertTrue(any(u.startswith("timed out (deadline) in check_daemonsets") for u in c.unread), c.unread)
+
+    def test_a_timed_out_check_that_is_not_enforced_keeps_its_findings_advisory(self):
+        c = pc.Check(pc.parse(["--project", "p", "--checks", "check_daemonsets,check_iam", "--enforce", "none"]), Cluster())
+
+        def check_daemonsets():
+            c.findings.append("daemonset default/sniffer: leftover")
+            c.unread.append("pods: half read")
+            raise pc.TimedOut("deadline")
+
+        c.check_daemonsets = check_daemonsets
+        self.assertEqual(c.run_all(), pc.EXIT_UNREAD)
+        self.assertEqual(c.findings, [])
+        self.assertIn("check_daemonsets: daemonset default/sniffer: leftover", c.advisory)
+        self.assertIn("check_daemonsets (unread): pods: half read", c.advisory)
+        self.assertEqual(len(c.unread), 1, c.unread)
+
+    def test_a_timed_out_enforced_check_keeps_its_findings(self):
+        c = pc.Check(pc.parse(["--project", "p", "--checks", "check_answer_path"]), Cluster())
+
+        def check_answer_path():
+            c.findings.append("answer path: moved")
+            raise pc.TimedOut("deadline")
+
+        c.check_answer_path = check_answer_path
+        self.assertEqual(c.run_all(), pc.EXIT_MISMATCH)
+        self.assertEqual((c.findings, c.advisory), (["answer path: moved"], []))
+
+    def test_checks_takes_no_none(self):
+        # `--checks none` would run nothing and pass; only --enforce takes it.
+        with self.assertRaises(SystemExit):
+            pc.parse(["--project", "p", "--checks", "none"])
+        self.assertEqual(pc.enforced_checks(pc.parse(["--project", "p", "--enforce", "none"])), frozenset())
+
     def test_an_unknown_check_name_is_refused(self):
         with self.assertRaises(SystemExit):
             pc.parse(["--project", "p", "--checks", "check_answer_paths"])
