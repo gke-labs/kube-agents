@@ -35,7 +35,9 @@ package workeradapter
 // binary. The guarded leg needs this test process to be pid 1 (run it as a
 // container's entrypoint, as a non-root user) and fails if it isn't.
 // A2A_HARNESS_CANARY_RUNTIME names the container runtime, runc (the default)
-// or gvisor. Nothing in CI sets either variable.
+// or gvisor. .github/workflows/a2a-isolation-canary.yml sets
+// A2A_HARNESS_CANARY_COREAGENT and runs this as a container's pid 1; nothing
+// sets A2A_HARNESS_CANARY_RUNTIME, so CI covers runc only.
 
 import (
 	"context"

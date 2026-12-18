@@ -102,7 +102,7 @@ gated on `A2A_LIVE_NATS_URL`; nothing automatic runs it. A fifth,
 adapter's turn against a fake model endpoint and is gated on `A2A_HARNESS_CANARY_COREAGENT` (the
 binary's path). It runs its guarded leg only as a container's pid 1;
 `A2A_HARNESS_CANARY_RUNTIME` (`runc`, the default, or `gvisor`) names the runtime whose
-`/proc` behaviour it expects. The Core-agent Harness Isolation Canary workflow (`.github/workflows/a2a-isolation-canary.yml`) runs it on every pull request that changes `a2a/`, with the test binary as a container's pid 1 (#10542).
+`/proc` behaviour it expects. The Core-agent Harness Isolation Canary workflow (`.github/workflows/a2a-isolation-canary.yml`) runs it on pull requests, merge-queue entries and main pushes that change `a2a/`, with the test binary as a container's pid 1, on runc only; the gVisor expectation still runs only by hand (#10542).
 
 **`tests/e2e/` is not manual-only.** `rc-scheduler.yml` runs on `cron: "17 */3 * * *"` and
 dispatches `rc-release-pipeline.yml` whenever a new candidate exists, and

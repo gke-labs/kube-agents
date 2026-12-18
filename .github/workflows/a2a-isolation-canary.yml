@@ -54,7 +54,12 @@ jobs:
 
       - name: Run the canary as a container's pid 1
         if: steps.filter.outputs.a2a == 'true'
+        # The log must show the guarded leg passing: a renamed test, or a
+        # renamed variable that makes it skip, would otherwise exit 0 having
+        # tested nothing.
         run: |
+          set -o pipefail
+          # golang:1.27.5, the a2a module's Go, pinned by digest.
           docker run --rm -v "$GITHUB_WORKSPACE/a2a:/src/a2a:ro" \
             mirror.gcr.io/library/golang@sha256:69a66737734b5ce5a8fd0d5f4a6f2cfa052d4c5771d9617947b0603680551deb \
             bash -c '
@@ -72,4 +77,8 @@ jobs:
                 A2A_HARNESS_CANARY_COREAGENT=/work/core-agent-harness \
                 CANARY_ADAPTER_MARK=canary-adapter-environ-mark \
                 /work/wa.test -test.run TestTheCoreAgentHarnessIsolationCanary -test.v -test.count=1 -test.timeout=10m
-            '
+            ' 2>&1 | tee "$RUNNER_TEMP/canary.log"
+          if ! grep -q -- "--- PASS: TestTheCoreAgentHarnessIsolationCanary/guarded" "$RUNNER_TEMP/canary.log"; then
+            echo "::error::the isolation canary's guarded leg did not pass (renamed, skipped, or not run)"
+            exit 1
+          fi
