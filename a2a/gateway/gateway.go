@@ -630,6 +630,10 @@ type Gateway struct {
 	// childResultFails, when set, runs before each childResult publish;
 	// true fails that publish, as a bus fault would (tests only).
 	childResultFails func() bool
+	// childEndPublishHook, when set, sees each childResult part before it
+	// is published; an error fails that publish, as a bus that refuses its
+	// size would (tests only).
+	childEndPublishHook func(lib.Part) error
 
 	// runCtx is Run's context; queue workers derive their timeouts from it.
 	runCtx context.Context

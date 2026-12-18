@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
@@ -104,5 +105,27 @@ func TestARecordThatWouldCrowdTheBusLimitIsDroppedAndTheEndStillSent(t *testing.
 				t.Fatalf("record %d bytes, refused %q, text %d bytes; want relayed=%v", len(got.Record), got.RecordRefused, len(got.Text), tc.want)
 			}
 		})
+	}
+}
+
+// A bus that refuses the end with its record (a payload limit under the
+// budget) still gets the end, sent again with the text alone.
+func TestAnEndRefusedWithItsRecordIsSentAgainWithout(t *testing.T) {
+	t.Parallel()
+	r := startProfileRig(t)
+	r.g.childEndPublishHook = func(p lib.Part) error {
+		if c, ok := lib.ChildResultOf([]lib.Part{p}); ok && len(c.Record) > 0 {
+			return errors.New("maximum payload exceeded")
+		}
+		return nil
+	}
+	_, origin, kids := profileBatchParent(t, r, "console:tab-child-record-refused-bus", "a")
+	completeChildWithRecord(t, r, kids[0], "capped", []byte(sealedCleanRecord))
+	waitFor(t, "the child's end on the parent's .in", func() bool {
+		return len(childResultsOn(t, r, "chat", origin.TaskID)) == 1
+	})
+	got := childResultsOn(t, r, "chat", origin.TaskID)[0]
+	if got.Record != nil || got.RecordRefused != "" || got.Text != "capped" {
+		t.Fatalf("parent read record %.40q refused %q text %q, want the text alone", got.Record, got.RecordRefused, got.Text)
 	}
 }

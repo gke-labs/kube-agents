@@ -220,6 +220,8 @@ func (g *Gateway) batchChildEnded(ctx context.Context, rec *SessionRecord, child
 		}
 		return
 	}
+	// A session parent's wake carries no record artifact.
+	end.Record = nil
 	// The child's words reach the session's model in the batch's wake, so
 	// they're scrubbed first, as a single child's wake is (#9807).
 	text, scrubbed := scrubWakePiece(end.Text)

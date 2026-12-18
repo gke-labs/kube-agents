@@ -103,15 +103,6 @@ func TestNoFileIsAttachedForAStaleOrMismatchedFile(t *testing.T) {
 		}},
 		"a digest line left open": {stdout: func(f []byte) string { return testTextRecord + "\n" + testFileDigest + digestOf(f) }},
 		"a malformed digest":      {stdout: func(f []byte) string { return testTextRecord + "\n" + testFileDigest + digestOf(f)[:63] + "\n" }},
-		"a file older than the call": {
-			stdout: func(f []byte) string { return testTextRecord + "\n" + testFileDigest + digestOf(f) + "\n" },
-			setup: func(t *testing.T, root string) {
-				old := time.Now().Add(-time.Hour)
-				if err := os.Chtimes(filepath.Join(root, testRecordFile), old, old); err != nil {
-					t.Fatal(err)
-				}
-			},
-		},
 		"a file with a second link": {
 			stdout: func(f []byte) string { return testTextRecord + "\n" + testFileDigest + digestOf(f) + "\n" },
 			setup: func(t *testing.T, root string) {

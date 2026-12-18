@@ -1139,6 +1139,29 @@ func (g *Gateway) publishChildResult(ctx context.Context, rec *SessionRecord, pa
 	if err != nil {
 		return fmt.Errorf("build: %w", err)
 	}
+	err = g.publishChildEnd(ctx, rec, parent, part)
+	if err != nil && len(end.Record) > 0 {
+		// A bus whose payload limit is under the budget refuses the end
+		// with its record: it goes again with the text alone, so the parent
+		// still gets the end (its text's record is capped).
+		g.log.Warn("child record artifact not relayed: the end was refused with it; sending it without", lib.LogKeyTask, child.ID, correlationAttr(child.CorrelationID),
+			"child", child.ID, "profile", child.Addressee, "parent", parent.ID, "err", err)
+		end.Record = nil
+		if part, err = lib.ChildResultPart(end); err != nil {
+			return fmt.Errorf("build: %w", err)
+		}
+		err = g.publishChildEnd(ctx, rec, parent, part)
+	}
+	return err
+}
+
+// publishChildEnd publishes a childResult part on the parent's .in.
+func (g *Gateway) publishChildEnd(ctx context.Context, rec *SessionRecord, parent TaskRef, part lib.Part) error {
+	if g.childEndPublishHook != nil {
+		if err := g.childEndPublishHook(part); err != nil {
+			return fmt.Errorf("publish: %w", err)
+		}
+	}
 	payload, err := messagePayloadParts([]lib.Part{part}, parent.ID, rec.ContextID)
 	if err != nil {
 		return fmt.Errorf("payload: %w", err)

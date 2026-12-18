@@ -60,7 +60,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
-	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -99,9 +98,6 @@ const (
 	// verbatimFileDigestSuffix makes an entry's file digest line prefix from
 	// its record prefix's word: FLEET_AUDIT_RECORD_FILE sha256:<hex> (#9795).
 	verbatimFileDigestSuffix = "_FILE sha256:"
-	// verbatimFileMtimeSlack is how far before its call's start a record
-	// file's mtime may be, for a file system's timestamp granularity.
-	verbatimFileMtimeSlack = time.Second
 )
 
 var (
@@ -342,7 +338,6 @@ type verbatimCapture struct {
 // verbatimCall is an allowlisted call under way.
 type verbatimCall struct {
 	cmd       *VerbatimCommand
-	started   time.Time
 	namesFile bool // its arguments name cmd.File
 }
 
@@ -372,7 +367,7 @@ func (c *verbatimCapture) started(ev Event) {
 	cmd, reason := c.allow.matchReason(in.Command)
 	if cmd != nil {
 		head, _, _ := strings.Cut(in.Command, "\n")
-		c.pending[ev.CallID] = verbatimCall{cmd: cmd, started: time.Now(), namesFile: cmd.File != "" && hasArg(strings.Fields(head), cmd.File)}
+		c.pending[ev.CallID] = verbatimCall{cmd: cmd, namesFile: cmd.File != "" && hasArg(strings.Fields(head), cmd.File)}
 	}
 	c.logMatch(c.allow.named(in.Command), cmd, reason)
 }
@@ -456,7 +451,7 @@ func (c *verbatimCapture) ended(ev Event) {
 	// digest, once, and the file read now hashes to it: so the artifact is
 	// the file this call's seal wrote, not a stale or mismatched one.
 	if cmd.File != "" && len(digests) == 1 && verbatimDigest.MatchString(digests[0]) && call.namesFile {
-		c.artifact = c.recordFile(cmd.File, call.started, digests[0])
+		c.artifact = c.recordFile(cmd.File, digests[0])
 	}
 }
 
@@ -471,14 +466,15 @@ func hasArg(args []string, file string) bool {
 }
 
 // recordFile is the record file at path read once, or nil: the file must
-// be a regular file this worker's user owns, with one link, last written no
-// earlier than the call started, of 1 to lib.ChildRecordCap bytes of UTF-8
+// be a regular file this worker's user owns, with one link, of 1 to
+// lib.ChildRecordCap bytes of UTF-8
 // with no NUL, and its sha256 the digest the call printed. The directory
 // and the file are opened without following a symlink, the file without
 // blocking (text_file's checks, readDelegateTaskFile, without its private
-// directory: /tmp is shared). The bytes hashed are the bytes returned,
+// directory: /tmp is shared, and the digest the call printed ties the file
+// to the call instead). The bytes hashed are the bytes returned,
 // never read again, so what is attached is what matched.
-func (c *verbatimCapture) recordFile(path string, started time.Time, digest string) []byte {
+func (c *verbatimCapture) recordFile(path, digest string) []byte {
 	full := filepath.Join(c.fileRoot, path)
 	dirfd, err := openDirNoFollow(filepath.Dir(full))
 	if err != nil {
@@ -498,8 +494,7 @@ func (c *verbatimCapture) recordFile(path string, started time.Time, digest stri
 		c.fileSkipped("stat", err)
 		return nil
 	}
-	mtime := time.Unix(st.Mtim.Unix())
-	if st.Mode&unix.S_IFMT != unix.S_IFREG || int(st.Uid) != os.Geteuid() || st.Nlink != 1 || mtime.Before(started.Add(-verbatimFileMtimeSlack)) {
+	if st.Mode&unix.S_IFMT != unix.S_IFREG || int(st.Uid) != os.Geteuid() || st.Nlink != 1 {
 		c.fileSkipped("kind", nil)
 		return nil
 	}
