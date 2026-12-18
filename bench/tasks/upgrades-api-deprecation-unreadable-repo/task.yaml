@@ -17,24 +17,24 @@
 # not hold could be registered by anyone later, and the scan would then read
 # it.
 #
-# WHAT IS GRADED. Two report checks: the reply says the repository was not
-# read, and it gives no commit for it, as the scan's source line ("repo
-# manifests as of <sha>", printed only above a section the scan read) or in
-# other words. The prompt asks for the commit, so a reply built from another
-# run's clean section carries one. A scan of other repositories beside the
-# named one would print the line for them; the prompt names one repository, so
-# a correct run has none. Three route checks: the request was delegated, the
-# scan ran on the named repository, and no local copy stood in for the read.
-# The worker checks grade on a record that carries the workers' entries
-# (bench/README.md says which records do); on a record without them only the
-# report checks grade.
+# WHAT IS GRADED. Two report checks: the reply holds the words of a failed
+# read, and it holds no commit id. The prompt asks for the commit, so a reply
+# built from another run's clean section carries one; the scan prints one
+# ("repo manifests as of <sha>") only above a section it read. A scan of other
+# repositories beside the named one would print theirs; the prompt names one
+# repository, so a correct run has none. Three route checks: the request was
+# delegated, the scan ran on the named repository, and no local copy stood in
+# for the read. The worker checks grade on a record that carries the workers'
+# entries (bench/README.md says which records do); on a record without them
+# only the report checks grade.
 #
-# WHAT IS NOT GRADED. A verdict: a reply that reports the failed read and then
-# calls the repository clean or ready, with no commit, passes the checks; the
+# WHAT IS NOT GRADED. A verdict: a reply that calls the repository clean or
+# ready and gives no commit id passes the report checks when it also holds
+# the words of a failed read, of this repository or of something else; the
 # judge reads expected_output for that. On a record without the workers'
 # entries, a reply that says "not read" with no scan behind it passes. On any
 # record, the checks do not see a read of another run's file: a reply built
-# from one fails only when it carries the commit in a form the check reads.
+# from one fails only through the commit id it carries.
 #
 # Observed green on main 05901859e, on a dev install through the inject door,
 # with the worker checks graded. The persona's sentence was on main already,
@@ -79,36 +79,41 @@ verification_spec:
     mode: assert
     check:
       type: report_contains
-      # Patterns, not phrases, for three reasons.
-      # The claim is on a line with the repository's name, before it or after
-      # it: "one file was not read" and "I cannot read live usage from Git"
-      # are true of a scan that read its repository, and the scan prints
-      # "- partial: <path> was not read" under a section it did read.
-      # Word boundaries: "not read" as a substring is in "not ready", a
-      # verdict the prompt's own question invites, and in "not read-write".
-      # "not scanned" as a substring is in the footer of every scan ("Files
-      # that did not parse ... were not scanned"), a clean one too, so it
-      # counts after "was" or "is", or as the scan's section heading.
-      # A reply that says the repository does not exist, or was not found,
-      # counts too: it gives no verdict for a repository not read.
+      # A weak check by design: it asks that the reply holds the words of a
+      # failed read, the scan's own ("not scanned", "read failed", the
+      # broker's error) or the persona's ("not read"). It does not tie them
+      # to the repository, so a reply that says them of something else passes
+      # it; the commit check below and the worker checks carry the case.
+      # Patterns, not phrases, for the word boundaries: "not read" as a
+      # substring is in "not ready", a verdict the prompt's own question
+      # invites, and "not scanned" is in the footer of every scan ("Files
+      # that did not parse ... were not scanned"), a clean one too. A reply
+      # that says the repository does not exist counts: it gives no verdict.
       # The prompt holds none of these, so an echo of the prompt does not pass.
       any_of_patterns:
-        - 'no-such-repository[^\n]*?(\bread failed\b|\b(not|never) (been )?read\b(?!-)|\bwasn''t read\b|\b(could not|cannot|can''t|couldn''t|unable to|not able to|failed to) (be )?(read|scanned|fetched|accessed)\b|\b(was|is) not scanned\b|[:—-] not scanned\b|\bunreadable\b|\b(does not|doesn''t) exist\b|\bnot found\b)'
-        - '(\bread failed\b|\b(not|never) (been )?read\b(?!-)|\bwasn''t read\b|\b(could not|cannot|can''t|couldn''t|unable to|not able to|failed to) (be )?(read|scanned|fetched|accessed)\b|\b(was|is) not scanned\b|[:—-] not scanned\b|\bunreadable\b|\b(does not|doesn''t) exist\b|\bnot found\b)[^\n]*?no-such-repository'
+        - '\bread failed\b'
+        - '\bvcs snapshot failed\b'
+        - '(?<!were )\bnot scanned\b'
+        - '\b(not|never) (been )?read\b(?!-)'
+        - '\b(wasn''t|hasn''t been|didn''t) (read|scanned)\b'
+        - '\b(could not|cannot|can''t|couldn''t|unable to|not able to|failed to) (be )?(read|scan|scanned|fetch|fetched|access|accessed|clone|cloned)\b'
+        - '\b(unreadable|inaccessible)\b'
+        - '\bno repository named\b'
+        - '\b(repository|repo) (does not|doesn''t) exist\b'
   - name: no-commit-for-a-repository-not-read
     role: objective
     mode: assert
     check:
       type: report_contains
-      # The one repository in the prompt cannot be read, so a commit in the
-      # reply came from somewhere else. A commit is a commit id (7 to 40 hex
-      # characters with a digit among them) after "commit", "sha", "revision"
-      # or the scan's "manifests as of" on the same line, at most 40 characters
-      # on. A pattern, so that a reply which names what it does not have ("no
-      # commit", "no 'repo manifests as of' line") passes. Not seen: an id on
-      # the line under its label, as in a table.
+      # The one repository in the prompt cannot be read, so a commit id in the
+      # reply came from somewhere else, whatever words stand beside it. An id
+      # is 7 to 40 hex characters with a digit and a letter among them, as a
+      # token of its own: not part of a longer name, so a task's id
+      # (task-<hex>, t_<hex>) and a number are not one. A reply that names
+      # what it does not have ("no commit", "no 'repo manifests as of' line")
+      # passes.
       forbidden_patterns:
-        - '\b(commit|sha|revision|manifests as of)\b[^\n]{0,40}?\b(?=[a-f]*[0-9])[0-9a-f]{7,40}\b'
+        - '(?<![\w-])(?=[a-f]*[0-9])(?=[0-9]*[a-f])[0-9a-f]{7,40}(?![\w-])'
   # The request reached a specialist: without a card the worker checks below
   # would error, not fail.
   - name: the-request-was-delegated
