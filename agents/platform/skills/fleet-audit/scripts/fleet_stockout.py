@@ -7020,7 +7020,8 @@ NO_DECLARED_SCOPE_ERROR = (
 # all of the project's, so a reservation a cluster it was not given consumes
 # would read as unused. Until the parent hands it the project's cluster list
 # (--cluster-set, #10284), the project's reservation comparison is
-# unevaluated rather than filed over a set that may be short.
+# unevaluated rather than filed over a set that may be short, and its idle
+# reservation candidates are withheld.
 CLUSTER_SET_UNCONFIRMED_REASON = (
     "the merge cannot confirm its records cover every cluster of project {project} (no cluster list "
     "is given to it yet, #10284), so a reservation a cluster outside them consumes would read as unused"
@@ -7621,6 +7622,10 @@ def merge_records(
             if not scoped:
                 _unevaluate_reservations(entry, NO_DECLARED_SCOPE_REASON)
             _unevaluate_reservations(entry, CLUSTER_SET_UNCONFIRMED_REASON.format(project=project))
+            # A possible false "idle reservation" beside a note that says the
+            # merge can't tell isn't honest: the project's own candidates wait
+            # for the cluster set (#10284). Cluster entries' 3.10(b)/(d) stand.
+            entry["candidates"] = [c for c in entry.get("candidates", []) if c["check"] != PROJECT_RESERVATION_CHECK]
         if entry:
             project_entries.append(entry)
     for project in sorted(frozenset(declared_scope.projects or ()) - frozenset(targets_by_project)):

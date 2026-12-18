@@ -10587,20 +10587,23 @@ class MergeRecordsTest(unittest.TestCase):
         self.assertIn(("beta/us-central1/c3", self.SLUG, "NodePool/shared"), filed)
         self.assertIn(("acme/us-central1/c1", "autoscaler-out-of-resources", "ScaleUpError/scale.up.error.out.of.resources"), filed)
         self.assertNotIn(("acme/us-central1/c1", "autoscaler-out-of-resources", "ScaleUpError/scale.up.error.reservation.not.found"), filed)
-        self.assertIn(("project/acme", self.SLUG, "Reservation/us-central1-a:idle-res"), filed)
+        # The sweep files acme's idle reservation; the merge withholds it until
+        # the cluster set says no cluster it wasn't given consumes it (#10284).
+        self.assertIn(("project/acme", self.SLUG, "Reservation/us-central1-a:idle-res"), {(e["name"], c["check"], c["object"]) for e in sweep.values() for c in e.get("candidates", [])})
+        self.assertNotIn(("project/acme", self.SLUG, "Reservation/us-central1-a:idle-res"), filed)
         self.assertNotIn(fs.RESERVED_POOLS_KEY, json.dumps(merged))
         self.assertNotIn(fs.RESERVATION_ZONES_KEY, json.dumps(merged))
         # The project entries differ only in the regional quota, which the
         # merge records unevaluated (#10272) where the sweep read it, and in the
         # reservation comparison, unevaluated because the merge can't confirm
-        # its records are every cluster of the project (#10284); its findings
-        # are kept, as the sweep files them.
+        # its records are every cluster of the project (#10284); the project's
+        # idle-reservation candidates the sweep files are withheld until then.
         for project in ("project/acme", "project/beta"):
             with self.subTest(project=project):
                 strip = lambda e: without_check(without_check(e, "quota-exhaustion-risk"), self.SLUG)
                 self.assertEqual(strip(got[project]), strip(sweep[project]))
                 pick = lambda e: [c for c in e.get("candidates", []) if c["check"] == self.SLUG]
-                self.assertEqual(pick(got[project]), pick(sweep[project]))
+                self.assertEqual(pick(got[project]), [])
                 self.assertIn(
                     {"check": self.SLUG, "reason": fs.CLUSTER_SET_UNCONFIRMED_REASON.format(project=project.split("/", 1)[1])},
                     got[project]["checks_unevaluated"],
