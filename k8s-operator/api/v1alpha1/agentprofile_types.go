@@ -83,7 +83,8 @@ type AgentProfileSpec struct {
 
 	// Tools are OCI images of command-line tools for the profile's pods. Each
 	// is mounted read-only at /opt/tools/<name> and its bin/ directory is put
-	// on PATH, in list order, so one tools image serves every harness. A tools
+	// at the end of PATH, in list order, so one tools image serves every
+	// harness. A tools
 	// image holds no credentials: a tool that needs them (kubectl or gcloud
 	// against the fleet, a forge CLI) gets them from the broker, per task.
 	// +listType=map
