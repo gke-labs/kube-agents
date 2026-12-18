@@ -64,6 +64,15 @@ class FilterTest(unittest.TestCase):
             f'{GOOD_FILTER} and resource.labels.namespace_name="x"',
             f'{METRIC}AND {RESOURCE} AND {ANCHOR}',
             f'{GOOD_FILTER} AND',
+            f'{METRIC} ANDresource.type="k8s_container" AND {ANCHOR}',
+            f'{GOOD_FILTER} AND resource.labelsnamespace_name="x"',
+            f'{GOOD_FILTER} AND resource.labels.namespace_name="a\\"',
+            f'resource.labels.namespace_name="a\\" AND {GOOD_FILTER}',
+            GOOD_FILTER.replace(" AND ", "\u3000AND\u3000", 1),
+            GOOD_FILTER.replace(" AND ", "\nAND ", 1),
+            GOOD_FILTER.replace(" AND ", "\tAND\t", 1),
+            GOOD_FILTER.replace(" AND ", "\x85AND\x85", 1),
+            f'{GOOD_FILTER} AND resource.labels.namespace_name="\u00e9"',
             f"{GOOD_FILTER} AND project=\"{PROJECT}\"",
             f'{GOOD_FILTER} AND resource.labels.cluster_name="{CLUSTER}"',
             f'{GOOD_FILTER} AND resource.label.cluster_name="{CLUSTER}"',
@@ -85,7 +94,7 @@ class FilterTest(unittest.TestCase):
         self.assertIsNotNone(self.refusal(GOOD_FILTER.replace("k8s_container", "gce_instance")))
         self.assertIsNotNone(self.refusal(f"{RESOURCE} AND {ANCHOR}"))
         for metric in ("custom.googleapis.com/x", "external.googleapis.com/x", "prometheus.googleapis.com/x/counter",
-                       "workload.googleapis.com/x"):
+                       "workload.googleapis.com/x", "logging.googleapis.com/user/x"):
             with self.subTest(metric=metric):
                 self.assertIsNotNone(self.refusal(GOOD_FILTER.replace(METRIC, f'metric.type="{metric}"')))
         self.assertIsNone(self.refusal(GOOD_FILTER.replace(METRIC, 'metric.type="logging.googleapis.com/byte_count"')))
@@ -151,9 +160,48 @@ class QueryTest(unittest.TestCase):
             with self.subTest(params=sorted(params)):
                 rebuilt({key: value for key, value in params.items() if value != []})
 
+    def test_a_reducer_key_is_held_once_and_read_exactly(self):
+        base = {key: value for key, value in self.BASE.items() if not key.startswith("aggregation.")}
+        with self.assertRaises(me.Unanchored):
+            me.rebuilt_query(
+                query(base) + "&aggregation.crossSeriesReducer=REDUCE_NONE&aggregation.crossSeriesReducer=REDUCE_SUM",
+                PROJECT, LOCATION, CLUSTER,
+            )
+        with self.assertRaises(me.Unanchored):
+            rebuilt({**base, "aggregation.crossSeriesReducer": "REDUCE_NONEX"})
+
+    def test_a_key_with_no_value_is_refused(self):
+        with self.assertRaises(me.Unanchored):
+            me.rebuilt_query(query(self.BASE) + "&orderBy", PROJECT, LOCATION, CLUSTER)
+
     def test_a_metric_label_of_the_same_name_is_not_a_cluster_group_by(self):
         with self.assertRaises(me.Unanchored):
             rebuilt({**self.BASE, "aggregation.groupByFields": [f.replace("resource.", "metric.") for f in GROUP_BY]})
+
+
+class DescriptorTest(unittest.TestCase):
+    def test_only_googles_own_metrics_pass(self):
+        kept = {"type": "kubernetes.io/container/cpu/core_usage_time", "labels": []}
+        log = {"type": "logging.googleapis.com/byte_count"}
+        answer = {
+            "metricDescriptors": [
+                kept, log,
+                {"type": "prometheus.googleapis.com/app_metric/gauge"},
+                {"type": "custom.googleapis.com/x"},
+                {"type": "logging.googleapis.com/user/x"},
+                {"name": "no type"},
+            ],
+            "nextPageToken": "t",
+            "other": "dropped",
+        }
+        out = json.loads(me.filtered_descriptors(json.dumps(answer).encode()))
+        self.assertEqual({"metricDescriptors": [kept, log], "nextPageToken": "t"}, out)
+
+    def test_a_body_not_of_the_apis_shape_is_none(self):
+        for body in (b"x", b"[]", b'{"metricDescriptors": {}}', b'{"metricDescriptors": ["x"]}'):
+            with self.subTest(body=body):
+                self.assertIsNone(me.filtered_descriptors(body))
+        self.assertEqual(b"", me.filtered_descriptors(b""))
 
 
 class AnswerTest(unittest.TestCase):
@@ -177,6 +225,7 @@ class AnswerTest(unittest.TestCase):
             ],
             "nextPageToken": "t",
             "unit": "s",
+            "executionErrors": [{"code": 7, "message": "projects/other-scope-project"}],
             "other": "dropped",
         }
         self.assertEqual({"timeSeries": [target], "nextPageToken": "t", "unit": "s"}, self.filtered(answer))

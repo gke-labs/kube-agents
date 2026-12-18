@@ -3673,8 +3673,9 @@ def profile_api_relay_refusal(
     project is the task's project; the task's target is not excluded or held,
     as on the exec route; and while the install excludes a cluster, a
     timeSeries read is admitted only in the anchored form of
-    monitoring_exclusion (its answer is filtered too, profile_filtered_target),
-    metricDescriptors, which carry no series, are admitted, and each other
+    monitoring_exclusion (its answer is filtered too, profile_answer_refusal),
+    metricDescriptors, which carry no series, are admitted (their answer cut
+    to Google's own metrics), and each other
     Monitoring or Trace read, for which the broker has no filter that leaves
     an excluded cluster out, is refused.
 
@@ -3728,9 +3729,10 @@ def profile_answer_refusal(
     the target whose series the answer is cut to, and why the answer is
     refused instead, if it is.
 
-    The target is not None only for a timeSeries read while the install
-    excludes a cluster: monitoring_exclusion.filtered_answer then passes only
-    that target's series. The scope and hold files are read again here, so an
+    The target is not None only for a timeSeries or metricDescriptors read
+    while the install excludes a cluster: monitoring_exclusion.filtered_answer
+    then passes only that target's series, and filtered_descriptors only the
+    descriptors of Google's own metrics. The scope and hold files are read again here, so an
     edit that lands during the read is held to: an excluded or held target, or
     a file the broker can't read, refuses the answer, and so does an exclusion
     that appeared during a Monitoring or Trace read this module has no filter
@@ -3751,7 +3753,7 @@ def profile_answer_refusal(
     if rule_id == monitoring_exclusion.TIMESERIES_RULE:
         return target, None
     if rule_id == monitoring_exclusion.METRIC_DESCRIPTORS_RULE:
-        return None, None
+        return target, None
     return None, (scope_exclude.RULE_EXCLUDED_CLUSTER, PROFILE_API_RELAY_UNFILTERED)
 
 
@@ -24348,6 +24350,11 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         # keeps only the series of the task's target (profile_answer_refusal,
         # monitoring_exclusion.filtered_answer, #10271).
         filter_target, answer_refusal = profile_answer_refusal(principal, decision.rule_id, self.exclusions)
+        if (answer_refusal is None and filter_target is not None and anchored_query is None
+                and decision.rule_id == monitoring_exclusion.TIMESERIES_RULE):
+            # An exclusion that appeared during the read: the query went up
+            # unanchored, so its series can't be attributed by the answer alone.
+            answer_refusal = (RULE_PROFILE_MONITORING_UNANCHORED, PROFILE_API_RELAY_UNANCHORED)
         if answer_refusal is not None:
             refused_rule, refused_message = answer_refusal
             LOGGER.warning(
@@ -24365,8 +24372,12 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             )
             return
         if filter_target is not None and HTTPStatus.OK <= upstream.status < HTTPStatus.MULTIPLE_CHOICES:
-            filtered = monitoring_exclusion.filtered_answer(
-                upstream.body, filter_target.project, filter_target.location, filter_target.cluster,
+            filtered = (
+                monitoring_exclusion.filtered_descriptors(upstream.body)
+                if decision.rule_id == monitoring_exclusion.METRIC_DESCRIPTORS_RULE
+                else monitoring_exclusion.filtered_answer(
+                    upstream.body, filter_target.project, filter_target.location, filter_target.cluster,
+                )
             )
             if filtered is None:
                 LOGGER.warning(

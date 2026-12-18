@@ -13,14 +13,19 @@ then only in the form below, and its answer is checked series by series:
   ``resource.labels.project_id``, ``resource.labels.location`` and
   ``resource.labels.cluster_name`` to the task's target, names a
   ``resource.type`` of ANCHORED_RESOURCE_TYPES, and a ``metric.type`` under a
-  prefix of GOOGLE_METRIC_PREFIXES. A read that sets a cross-series reducer
+  prefix of GOOGLE_METRIC_PREFIXES (not a user-defined log metric). Terms are
+  separated by spaces alone, and a literal is printable ASCII. A read that
+  sets a cross-series reducer
   groups by all three cluster labels, so every series of the answer names its
   cluster. The broker forwards the query it rebuilt from the parsed keys,
   never the caller's bytes.
 - The answer (``filtered_answer``). A series is passed only when its resource
   labels name the target's project, location and cluster, all three; each
   other series is dropped. The answer keeps ANSWER_KEYS and is re-serialised.
-  A body that isn't the API's shape is None, and the relay answers 502.
+  A body that isn't the API's shape is None, and the relay answers 502. A
+  metricDescriptors answer keeps only the descriptors of Google's own metrics
+  (``filtered_descriptors``): a descriptor a workload's first write created
+  names that workload's metric.
 
 An install that excludes no cluster is unchanged: the relay forwards the read
 as before. A held target, an excluded one, or a scope or hold file the broker
@@ -70,6 +75,17 @@ ANCHORED_RESOURCE_TYPES = frozenset({"k8s_container", "k8s_pod", "k8s_node", "k8
 # Metric types Google's own services write. A project's workloads can write a
 # custom or external metric under any resource labels, the target's included.
 GOOGLE_METRIC_PREFIXES = ("kubernetes.io/", "logging.googleapis.com/")
+# A log-based metric a project's user defines: named by that user, not Google.
+USER_METRIC_PREFIXES = ("logging.googleapis.com/user/",)
+
+
+def google_metric(metric_type: Any) -> bool:
+    """Whether ``metric_type`` is one Google's own services write."""
+    return (
+        isinstance(metric_type, str)
+        and metric_type.startswith(GOOGLE_METRIC_PREFIXES)
+        and not metric_type.startswith(USER_METRIC_PREFIXES)
+    )
 
 PROJECT_LABEL = "project_id"
 LOCATION_LABEL = "location"
@@ -81,10 +97,15 @@ RESOURCE_TYPE_FIELD = "resource.type"
 # `resource.label.<k>` and `resource.labels.<k>` are one field to the API.
 _LABEL_FIELD = re.compile(r"\A(metric|resource)\.labels?\.([a-z_][a-z0-9_]*)\Z")
 # One term: a field, `=`, a double-quoted literal with no escape and no quote.
-_TERM = re.compile(r'\s*([A-Za-z0-9_.]+)\s*=\s*"([^"\\]*)"\s*')
-_AND = re.compile(r"(?<=\s)AND(?=\s)")
+# Spaces only, and printable ASCII inside a literal: no other character the
+# upstream's lexer might read another way.
+_TERM = re.compile(r' *([A-Za-z0-9_.]+) *= *"([ !#-\[\]-~]*)" *')
+_AND = re.compile(r"(?<= )AND(?= )")
 
-ANSWER_KEYS = ("timeSeries", "nextPageToken", "unit", "executionErrors")
+# executionErrors is dropped: its text can name the projects of a metrics scope.
+ANSWER_KEYS = ("timeSeries", "nextPageToken", "unit")
+DESCRIPTOR_ANSWER_KEYS = ("metricDescriptors", "nextPageToken")
+DESCRIPTORS_KEY = "metricDescriptors"
 TIMESERIES_KEY = "timeSeries"
 
 
@@ -137,9 +158,11 @@ def filter_refusal(text: str, project: str, location: str, cluster: str) -> str 
             return f'the filter must carry resource.labels.{label} = "{value}", the task\'s target'
     if terms.get(RESOURCE_TYPE_FIELD) not in ANCHORED_RESOURCE_TYPES:
         return "the filter must name a resource.type of " + ", ".join(sorted(ANCHORED_RESOURCE_TYPES))
-    metric = terms.get(METRIC_TYPE_FIELD, "")
-    if not metric.startswith(GOOGLE_METRIC_PREFIXES):
-        return "the filter must name a metric.type under " + ", ".join(GOOGLE_METRIC_PREFIXES)
+    if not google_metric(terms.get(METRIC_TYPE_FIELD)):
+        return (
+            "the filter must name a metric.type under " + ", ".join(GOOGLE_METRIC_PREFIXES)
+            + ", other than a user-defined log metric (" + ", ".join(USER_METRIC_PREFIXES) + ")"
+        )
     return None
 
 
@@ -222,4 +245,27 @@ def filtered_answer(body: bytes, project: str, location: str, cluster: str) -> b
         return None
     if passed:
         kept[TIMESERIES_KEY] = passed
+    return json.dumps(kept, separators=(",", ":")).encode()
+
+
+def filtered_descriptors(body: bytes) -> bytes | None:
+    """A metricDescriptors answer with only the descriptors of metrics Google's
+    own services write (google_metric), re-serialised: a descriptor that a
+    workload's first write created carries names from that workload's
+    cluster. None for a body that isn't the API's shape."""
+    if not body:
+        return body
+    try:
+        answer = json.loads(body)
+        if not isinstance(answer, dict):
+            return None
+        descriptors = answer.get(DESCRIPTORS_KEY, [])
+        if not isinstance(descriptors, list) or not all(isinstance(item, dict) for item in descriptors):
+            return None
+    except (ValueError, RecursionError):
+        return None
+    kept = {key: answer[key] for key in DESCRIPTOR_ANSWER_KEYS if key in answer and key != DESCRIPTORS_KEY}
+    passed = [item for item in descriptors if google_metric(item.get("type"))]
+    if passed:
+        kept[DESCRIPTORS_KEY] = passed
     return json.dumps(kept, separators=(",", ":")).encode()

@@ -1048,7 +1048,8 @@ class ProfileApiRelayRouteTest(unittest.TestCase):
         self.relay.fetch = self._swap_then_answer(exclusions_for(self, excluded=(OTHER_CLUSTER,)))
         CredentialProxyHandler.exclusions = exclusions_for(self)
         status, body = self.get(monitoring_exclusion.TIMESERIES_RULE, query="filter=x")
-        self.assertEqual((200, {}), (status, body))
+        # The query went up unanchored: its answer can't be attributed by its labels alone.
+        self.assertEqual((403, credential_proxy.RULE_PROFILE_MONITORING_UNANCHORED), (status, body.get("rule")), body)
 
     def _swap_then_answer(self, exclusions):
         relay = self.relay
@@ -1062,9 +1063,23 @@ class ProfileApiRelayRouteTest(unittest.TestCase):
 
     def test_the_metric_descriptors_are_forwarded_while_the_install_excludes_another_cluster(self):
         CredentialProxyHandler.exclusions = exclusions_for(self, excluded=(OTHER_CLUSTER,))
+        kept = {"type": "kubernetes.io/container/cpu/core_usage_time"}
+        self.relay.answer = credential_proxy.ApiRelayResponse(
+            status=200, content_type="application/json",
+            body=_json_bytes({"metricDescriptors": [kept, {"type": "prometheus.googleapis.com/app/gauge"}]}),
+        )
         status, body = self.get(monitoring_exclusion.METRIC_DESCRIPTORS_RULE)
-        self.assertEqual(200, status, body)
+        self.assertEqual((200, {"metricDescriptors": [kept]}), (status, body))
         self.assertEqual(1, len(self.relay.fetches))
+
+    def test_each_2xx_timeseries_answer_is_cut(self):
+        CredentialProxyHandler.exclusions = exclusions_for(self, excluded=(OTHER_CLUSTER,))
+        self.relay.answer = credential_proxy.ApiRelayResponse(
+            status=203, content_type="application/json",
+            body=_json_bytes({"timeSeries": [series_of(TARGET), series_of(OTHER_CLUSTER)]}),
+        )
+        status, body = self.get(monitoring_exclusion.TIMESERIES_RULE, query=ANCHORED_QUERY)
+        self.assertEqual((203, {"timeSeries": [series_of(TARGET)]}), (status, body))
 
     def test_the_logging_read_of_a_profile_leaves_out_the_cluster_that_the_install_excludes(self):
         # The check passes the Logging entry while a cluster is excluded only
