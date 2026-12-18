@@ -765,10 +765,11 @@ class OwnerVouchesTest(_MismatchBase):
         self.assert_mismatch(cl, "kubeagents-system/deployments/leftover")
 
     def test_an_owner_of_a_kind_the_check_does_not_know_vouches_for_nothing(self):
+        # The agent Namespace's real uid and the chart's label: it would vouch if its kind counted.
         for kind in ("Namespace", "Node", "SomethingElse"):
             with self.subTest(kind=kind):
                 cl = Cluster()
-                self._leftover(cl, {"kind": kind, "name": NS, "uid": "u-ns"})
+                self._leftover(cl, {"kind": kind, "name": NS, "uid": "u-" + NS})
                 self.assert_mismatch(cl, "kubeagents-system/deployments/leftover")
 
     def test_an_owner_that_is_itself_a_leftover_vouches_for_nothing(self):
@@ -826,6 +827,17 @@ class OwnerVouchesTest(_MismatchBase):
         cl.namespaced["deployments"].append(labelled("kept"))
         cl.namespaced["deployments"][-1]["metadata"]["ownerReferences"] = [
             {"kind": "Deployment", "name": d} for d in pc.ANSWER_DEPLOYMENTS]
+        code, c = check(cl)
+        self.assertEqual((code, c.findings), (pc.EXIT_CLEAN, []))
+
+    def test_the_operators_real_owner_chain_fits_within_the_hops(self):
+        # A pod, its ReplicaSet, their Deployment, then the PlatformAgent the chart labels: three hops.
+        cl = Cluster()
+        cl.custom["platformagents." + pc.CR_GROUP] = [labelled("platform-agent", CHART)]
+        cl.namespaced["deployments"].append(labelled("worker", owner={"kind": "PlatformAgent", "name": "platform-agent"}))
+        cl.namespaced["replicasets"].append(labelled("worker-1", owner={"kind": "Deployment", "name": "worker"}))
+        cl.namespaced["pods"].append(labelled("worker-1-x", owner={"kind": "ReplicaSet", "name": "worker-1"},
+                                              spec={"containers": [{}]}))
         code, c = check(cl)
         self.assertEqual((code, c.findings), (pc.EXIT_CLEAN, []))
 
@@ -1019,6 +1031,27 @@ class ControllerTemplateTest(_MismatchBase):
         self.assertEqual(sorted(f.split(" has ")[0] for f in c.findings),
                          ["replicasets tools/app-1", "statefulsets tools/side"], c.findings)
 
+    def test_statefulset_and_job_templates_are_read(self):
+        cl = Cluster()
+        cl.others["statefulsets"].append(controller("StatefulSet", "store", "tools", {"hostIPC": True, "containers": [{}]}))
+        cl.others["jobs"].append(controller("Job", "once", "default", HOST_NET))
+        code, c = check(cl)
+        self.assertEqual(sorted(f.split(" has ")[0] for f in c.findings), ["jobs default/once", "statefulsets tools/store"],
+                         c.findings)
+
+    def test_gkes_label_is_not_reached_through_a_reference_without_a_uid(self):
+        gke_host = {"hostNetwork": True, "containers": [{"image": "gke.gcr.io/x:v1"}]}
+        ref = [{"kind": "DaemonSet", "name": "anetd", "uid": None}]
+        cl = Cluster()
+        cl.all_pods.append({"metadata": {"name": "rider-x", "namespace": "kube-system", "ownerReferences": ref},
+                            "spec": gke_host})
+        cl.daemonsets.append(dict(controller("DaemonSet", "rider", "kube-system", gke_host),
+                                  metadata={"name": "rider", "namespace": "kube-system", "ownerReferences": ref}))
+        code, c = check(cl)
+        for prefix in ("pod kube-system/rider-x in a GKE namespace", "daemonsets kube-system/rider in a GKE namespace"):
+            with self.subTest(prefix=prefix):
+                self.assertTrue(any(f.startswith(prefix) for f in c.findings), c.findings)
+
     def test_a_daemonset_owned_by_gkes_own_daemonset_is_still_judged(self):
         # It names anetd with its real uid: check_daemonsets lets it through, the template check must not.
         cl = Cluster()
@@ -1027,9 +1060,11 @@ class ControllerTemplateTest(_MismatchBase):
         self.assert_mismatch(cl, "daemonsets kube-system/rider in a GKE namespace has a pod template")
 
     def test_a_controller_in_the_agent_namespace_is_left_to_check_namespace(self):
+        # Unlabelled, vouched for by the chart's Deployment: check_namespace passes it, and only the
+        # agent-namespace skip keeps the template check from reporting it.
         cl = Cluster()
-        cl.namespaced["deployments"].append(dict(labelled("in-ns", CHART), kind="Deployment",
-                                                 spec={"template": {"spec": HOST_NET}}))
+        cl.namespaced["deployments"].append(dict(labelled("in-ns", owner={"kind": "Deployment", "name": "litellm"}),
+                                                 kind="Deployment", spec={"template": {"spec": HOST_NET}}))
         code, c = check(cl)
         self.assertEqual((code, c.findings), (pc.EXIT_CLEAN, []))
 
