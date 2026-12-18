@@ -4392,7 +4392,7 @@ func TestUsagePoller_EachTargetAsksForItsListenersReadings(t *testing.T) {
 	}
 	want := map[string][]usageReadingKind{
 		gatewayAddr(): nil,
-		chatAddr():    {usageReadingOrigins},
+		chatAddr():    {usageReadingOrigins, usageReadingPostMergeOutcomes},
 		a2aAddr():     {usageReadingPeople},
 		brokerAddr():  {usageReadingOutcomes, usageReadingDetails, usageReadingStockoutProposals, usageReadingTopTools},
 	}

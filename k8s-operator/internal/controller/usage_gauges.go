@@ -69,6 +69,10 @@ const (
 	usageExportStockoutProposalsOpen     = "stockoutProposalsOpen"
 	usageExportStockoutProposalsMerged   = "stockoutProposalsMerged"
 	usageExportStockoutProposalsClosed   = "stockoutProposalsClosed"
+	// The two post-merge deploy verification readings' field names, which share
+	// one pruning record (usageNewerFieldPostMergeOutcomes).
+	usageExportRemediationsVerifiedDeployed = "remediationsVerifiedDeployedTotal"
+	usageExportRemediationsDeployFailed     = "remediationsDeployFailedTotal"
 	// usageCreatedTimeField is the one time sample that is not status.usage's:
 	// the CR's creation timestamp, so a rule can read an install's age before
 	// anyone has spoken to it. Published beside the phase, outside every hold.
@@ -158,6 +162,8 @@ var usageExportFields = []usageExportField{
 	usageGaugeField(usageExportStockoutProposalsOpen, func(u *agentv1alpha1.AgentUsageStatus) *int64 { return u.StockoutProposalsOpen }),
 	usageGaugeField(usageExportStockoutProposalsMerged, func(u *agentv1alpha1.AgentUsageStatus) *int64 { return u.StockoutProposalsMerged }),
 	usageGaugeField(usageExportStockoutProposalsClosed, func(u *agentv1alpha1.AgentUsageStatus) *int64 { return u.StockoutProposalsClosed }),
+	usageGaugeField(usageExportRemediationsVerifiedDeployed, func(u *agentv1alpha1.AgentUsageStatus) *int64 { return u.RemediationsVerifiedDeployedTotal }),
+	usageGaugeField(usageExportRemediationsDeployFailed, func(u *agentv1alpha1.AgentUsageStatus) *int64 { return u.RemediationsDeployFailedTotal }),
 }
 
 type usageExportTimeField struct {
@@ -310,6 +316,10 @@ func usageExportFieldsOfRecord(record string) []string {
 		return []string{
 			usageExportStockoutProposalsAuthored, usageExportStockoutProposalsOpen,
 			usageExportStockoutProposalsMerged, usageExportStockoutProposalsClosed,
+		}
+	case usageNewerFieldPostMergeOutcomes:
+		return []string{
+			usageExportRemediationsVerifiedDeployed, usageExportRemediationsDeployFailed,
 		}
 	}
 	return []string{record}

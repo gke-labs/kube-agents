@@ -123,6 +123,12 @@ _SESSION_KV_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({})
 PROPOSALS_READ_AGE_METRIC = "kubeagents_proposals_opened_read_age_seconds"
 PROPOSALS_READ_AGE_HELP = "Seconds since the proposals ledger was last read successfully; present with kubeagents_proposals_opened, and growing while a failed read keeps its last counts."
 PROPOSALS_READ_AGE_DECIMALS = 3
+POST_MERGE_OUTCOMES_METRIC = "kubeagents_remediations_post_merge_outcomes"
+POST_MERGE_OUTCOMES_LABEL = "outcome"
+POST_MERGE_OUTCOMES = ("verified_deployed", "deploy_failed")
+POST_MERGE_OUTCOMES_COUNTS_URL = "http://127.0.0.1:8699/v1/post-merge/outcomes/counts"
+POST_MERGE_OUTCOMES_READ_AGE_METRIC = "kubeagents_remediations_post_merge_outcomes_read_age_seconds"
+POST_MERGE_OUTCOMES_READ_AGE_HELP = "Seconds since the post-merge outcomes ledger was last read successfully; present with kubeagents_remediations_post_merge_outcomes, and growing while a failed read keeps its last counts."
 # The platform label of an origin the ledger has no row for, and of a row with
 # no platform.
 NO_PLATFORM = ""
@@ -372,6 +378,54 @@ class ProposalsOpenedGauge:
             return dict(counts), 0.0
 
 
+class PostMergeOutcomesGauge:
+    """Pull-request post-merge deploy verification counts read from Session KV at scrape time."""
+
+    def __init__(self, url: str = POST_MERGE_OUTCOMES_COUNTS_URL, clock: Callable[[], float] = time.monotonic) -> None:
+        self._url = url
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._counts: Optional[dict[str, int]] = None
+        self._read_at = 0.0
+        self._failing = False
+
+    def _read(self) -> dict[str, int]:
+        key = os.environ.get(SESSION_KV_KEY_ENV, "").strip()
+        if not key:
+            raise ProposalsReadError(f"{SESSION_KV_KEY_ENV} is not set")
+        request = urllib.request.Request(self._url, headers={"Authorization": f"Bearer {key}"})
+        with _SESSION_KV_OPENER.open(request, timeout=PROPOSALS_READ_TIMEOUT_SECONDS) as response:
+            if response.status != HTTPStatus.OK:
+                raise ProposalsReadError(f"status {response.status}")
+            answer = json.loads(response.read())
+        if not isinstance(answer, dict):
+            raise ProposalsReadError("the answer is not an object")
+        counts: dict[str, int] = {}
+        for outcome in POST_MERGE_OUTCOMES:
+            n = answer.get(outcome, 0)
+            if not isinstance(n, int) or isinstance(n, bool) or n < 0:
+                raise ProposalsReadError("an outcome count is not a non-negative integer")
+            counts[outcome] = n
+        return counts
+
+    def reading(self) -> Optional[tuple[dict[str, int], float]]:
+        """The outcome counts and seconds since the last successful read, or None before one."""
+        with self._lock:
+            try:
+                counts = self._read()
+            except (OSError, ValueError, http.client.HTTPException) as exc:
+                if not self._failing:
+                    logger.warning("chat_metrics: post-merge outcomes could not be read, keeping the last counts: %s", type(exc).__name__)
+                    self._failing = True
+                if self._counts is None:
+                    return None
+                return dict(self._counts), max(self._clock() - self._read_at, 0.0)
+            self._failing = False
+            self._counts = counts
+            self._read_at = self._clock()
+            return dict(counts), 0.0
+
+
 def _label_value(value: str) -> str:
     """value escaped for a Prometheus label: backslash, double quote and newline."""
     return value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
@@ -412,9 +466,11 @@ class ChatMetrics:
         clock: Callable[[], float] = time.monotonic,
         skills: Optional[SkillInvocationsCounter] = None,
         cron: Optional[CronRunsCounter] = None,
+        post_merge_outcomes: Optional[PostMergeOutcomesGauge] = None,
     ) -> None:
         self._kanban = kanban or KanbanGaveUpCounter()
         self._proposals = proposals or ProposalsOpenedGauge()
+        self._post_merge_outcomes = post_merge_outcomes or PostMergeOutcomesGauge()
         self._skills = skills or SkillInvocationsCounter()
         self._cron = cron or CronRunsCounter()
         self._clock = clock
@@ -615,6 +671,20 @@ class ChatMetrics:
                 f"# HELP {PROPOSALS_READ_AGE_METRIC} {PROPOSALS_READ_AGE_HELP}",
                 f"# TYPE {PROPOSALS_READ_AGE_METRIC} gauge",
                 f"{PROPOSALS_READ_AGE_METRIC} {read_age:.{PROPOSALS_READ_AGE_DECIMALS}f}",
+            ]
+        pm_reading = self._post_merge_outcomes.reading()
+        if pm_reading is not None:
+            pm_counts, pm_age = pm_reading
+            lines += [
+                f"# HELP {POST_MERGE_OUTCOMES_METRIC} Merged remediation PRs by post-merge deploy verification outcome, read from Session KV at scrape time.",
+                f"# TYPE {POST_MERGE_OUTCOMES_METRIC} gauge",
+            ]
+            for outcome in POST_MERGE_OUTCOMES:
+                lines.append(f'{POST_MERGE_OUTCOMES_METRIC}{{{POST_MERGE_OUTCOMES_LABEL}="{_label_value(outcome)}"}} {pm_counts.get(outcome, 0)}')
+            lines += [
+                f"# HELP {POST_MERGE_OUTCOMES_READ_AGE_METRIC} {POST_MERGE_OUTCOMES_READ_AGE_HELP}",
+                f"# TYPE {POST_MERGE_OUTCOMES_READ_AGE_METRIC} gauge",
+                f"{POST_MERGE_OUTCOMES_READ_AGE_METRIC} {pm_age:.{PROPOSALS_READ_AGE_DECIMALS}f}",
             ]
         lines += [
             f"# HELP {CHAT_FEEDBACK_NEGATIVE_METRIC} Thumbs-down reactions a person put on one of the bot's messages, by platform, once per person and message.",

@@ -182,6 +182,14 @@ const (
 	proposalOriginScheduled = "scheduled"
 	proposalOriginIssue     = "issue"
 	proposalOriginOther     = "other"
+	// postMergeOutcomesSeries is the chat plugin's count of terminal post-merge
+	// deploy verification outcomes from Session KV's post_merge_records table,
+	// labelled by outcome (verified_deployed, deploy_failed), with its read age.
+	postMergeOutcomesSeries          = "kubeagents_remediations_post_merge_outcomes"
+	postMergeOutcomesReadAgeSeries   = "kubeagents_remediations_post_merge_outcomes_read_age_seconds"
+	postMergeOutcomeLabel            = "outcome"
+	postMergeOutcomeVerifiedDeployed = "verified_deployed"
+	postMergeOutcomeDeployFailed     = "deploy_failed"
 	// The broker's proposal readings (vcs_readings.py), gauges its readings
 	// sweep sets from what the forge reports now: the install's proposals by
 	// state; the closed ones by who closed them; the touches by anyone but
@@ -563,6 +571,7 @@ const (
 	usageReadingTopTools          usageReadingKind = "topTools"
 	usageReadingOrigins           usageReadingKind = "origins"
 	usageReadingStockoutProposals usageReadingKind = "stockoutProposals"
+	usageReadingPostMergeOutcomes usageReadingKind = "postMergeOutcomes"
 )
 
 // usageToolPair is one tool and subcommand the broker's tool counter labels.
@@ -613,10 +622,12 @@ var usageReadingSpecs = []usageReadingSpec{
 	{field: usageExportStockoutProposalsOpen, family: vcsStockoutProposalsSeries, filter: usageLabelFilter{vcsReadingsStateLabel: {vcsStateOpen: true}}, reading: usageReadingStockoutProposals},
 	{field: usageExportStockoutProposalsMerged, family: vcsStockoutProposalsSeries, filter: usageLabelFilter{vcsReadingsStateLabel: {vcsStateMerged: true}}, reading: usageReadingStockoutProposals},
 	{field: usageExportStockoutProposalsClosed, family: vcsStockoutProposalsSeries, filter: usageLabelFilter{vcsReadingsStateLabel: {vcsStateClosed: true}}, reading: usageReadingStockoutProposals},
+	{field: usageExportRemediationsVerifiedDeployed, family: postMergeOutcomesSeries, filter: usageLabelFilter{postMergeOutcomeLabel: {postMergeOutcomeVerifiedDeployed: true}}, reading: usageReadingPostMergeOutcomes},
+	{field: usageExportRemediationsDeployFailed, family: postMergeOutcomesSeries, filter: usageLabelFilter{postMergeOutcomeLabel: {postMergeOutcomeDeployFailed: true}}, reading: usageReadingPostMergeOutcomes},
 }
 
 // usageReadingKinds is every reading, in a fixed order.
-var usageReadingKinds = []usageReadingKind{usageReadingOutcomes, usageReadingDetails, usageReadingPeople, usageReadingTopTools, usageReadingOrigins, usageReadingStockoutProposals}
+var usageReadingKinds = []usageReadingKind{usageReadingOutcomes, usageReadingDetails, usageReadingPeople, usageReadingTopTools, usageReadingOrigins, usageReadingStockoutProposals, usageReadingPostMergeOutcomes}
 
 // usageReadingKindsOf is the entries of specs whose reading is one of kinds,
 // in their order.
@@ -690,6 +701,9 @@ func usageReadingPresence(kind usageReadingKind) func(f *usageReadingFold) bool 
 	}
 	return func(f *usageReadingFold) bool {
 		if kind == usageReadingOrigins && f.originsAgeSeen && f.originsAge > proposalsReadAgeLimit.Seconds() {
+			return false
+		}
+		if kind == usageReadingPostMergeOutcomes && f.postMergeAgeSeen && f.postMergeAge > proposalsReadAgeLimit.Seconds() {
 			return false
 		}
 		for i, spec := range f.specs {
@@ -1356,8 +1370,10 @@ type usageReadingFold struct {
 	aged     map[usageReadingKind]bool
 	// originsAge is the plugin's read age when the body carried it, the
 	// largest of any repeated sample; originsAgeSeen says whether it did.
-	originsAge     float64
-	originsAgeSeen bool
+	originsAge       float64
+	originsAgeSeen   bool
+	postMergeAge     float64
+	postMergeAgeSeen bool
 }
 
 func newUsageReadingFold(kinds []usageReadingKind) *usageReadingFold {
@@ -1380,6 +1396,9 @@ func (f *usageReadingFold) families() []string {
 	}
 	if slices.Contains(f.kinds, usageReadingOrigins) {
 		families = append(families, proposalsOpenedReadAgeSeries)
+	}
+	if slices.Contains(f.kinds, usageReadingPostMergeOutcomes) {
+		families = append(families, postMergeOutcomesReadAgeSeries)
 	}
 	for _, spec := range f.specs {
 		if !slices.Contains(families, spec.family) {
@@ -1408,6 +1427,13 @@ func (f *usageReadingFold) fold(name string, metric *dto.Metric, value float64) 
 		if !f.originsAgeSeen || value > f.originsAge {
 			f.originsAge = value
 			f.originsAgeSeen = true
+		}
+		return true
+	}
+	if name == postMergeOutcomesReadAgeSeries && slices.Contains(f.kinds, usageReadingPostMergeOutcomes) {
+		if !f.postMergeAgeSeen || value > f.postMergeAge {
+			f.postMergeAge = value
+			f.postMergeAgeSeen = true
 		}
 		return true
 	}
