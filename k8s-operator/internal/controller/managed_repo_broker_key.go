@@ -1,0 +1,260 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package controller
+
+import (
+	"regexp"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+
+	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
+)
+
+// The key the credential broker's write gate reads a managed_repos entry as:
+// `<type>:<host>/<path>`, host and path lowercased. This file is the Go copy
+// of that reading, which is agents/platform/scripts/gitops_workspace.py
+// `_repository_keys` over agents/platform/scripts/repo_ref.py `parse`. It is
+// wider than the operator's own parser (ParseRepoRef): any scheme, userinfo,
+// a `?query` or `#fragment` all resolve. The removal of a managed_repos entry
+// compares these keys, because an entry the broker reads as a repository
+// grants the write whatever the operator's parser makes of its spelling.
+//
+// Two readings are left out, and such an entry has no key here: a host in
+// brackets (an IP literal) and a host that keeps a character outside ASCII
+// once lowercased. A declared forge host is a DNS name, so neither can equal
+// one, and leaving them out keeps Python's Unicode lowercasing out of Go.
+//
+// testdata/managed_repo_broker_keys.json holds the two copies together: this
+// package's test and tests/test_managed_repo_broker_keys.py both read it.
+const (
+	brokerKeyTypeSeparator   = ":"
+	brokerKeyPathSeparator   = "/"
+	brokerKeySchemeSeparator = "://"
+	brokerKeyNetlocPrefix    = "//"
+	// brokerKeyNetlocEnd are the characters that end a URL's host part, and
+	// brokerKeyFragment and brokerKeyQuery the ones that end its path.
+	brokerKeyNetlocEnd   = "/?#"
+	brokerKeyFragment    = "#"
+	brokerKeyQuery       = "?"
+	brokerKeyUserinfoEnd = "@"
+	brokerKeyPortStart   = ":"
+	brokerKeyBrackets    = "[]"
+	// brokerKeyRemovedBytes are the characters Python's urlsplit drops from
+	// a URL before it reads it.
+	brokerKeyRemovedBytes = "\t\r\n"
+	brokerKeyGitSuffix    = ".git"
+	brokerKeyFlagPrefix   = "-"
+	// brokerKeyGitHubDepth is the depth of a GitHub path, owner/name, and
+	// brokerKeyMinDepth the fewest segments any forge's repository has.
+	brokerKeyGitHubDepth = 2
+	brokerKeyMinDepth    = 2
+	// brokerKeyKelvin is the one character outside ASCII that Python's
+	// str.lower() turns into an ASCII letter. Go's strings.ToLower turns
+	// more of them into ASCII (U+0130 to "i"), so the fold is written out.
+	brokerKeyKelvin      = 'K'
+	brokerKeyKelvinLower = 'k'
+	gitLabCanonicalHost  = "gitlab.com"
+	bitbucketCloudHost   = "bitbucket.org"
+	gitHubWWWHost        = "www.github.com"
+	gitHubSSHHost        = "ssh.github.com"
+)
+
+var (
+	// brokerKeyScpRemote is repo_ref.py SCP_REMOTE_RE: `[user@]host:path`.
+	brokerKeyScpRemote = regexp.MustCompile(`^(?:[^/@]+@)?([^/:]+):(.+)$`)
+	// brokerKeySegment is repo_ref.py SEGMENT_RE, for a whole segment.
+	brokerKeySegment = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
+	// brokerKeyPort is gitops_workspace.py _PORT_RE: a URL, a bare
+	// `host:port/path` or an scp remote that names a port.
+	brokerKeyPort = regexp.MustCompile(`(?i)^(?:[a-z][a-z0-9+.-]*://(?:[^/@]+@)?[^/:]+:\p{Nd}+(?:/|$)|[^/@:]+:\p{Nd}+(?:/|$)|[^/@]+@[^/:]+:\p{Nd}+/[^/]+/)`)
+	// brokerKeyTraversal are repo_ref.py TRAVERSAL_SEGMENTS.
+	brokerKeyTraversal = map[string]bool{".": true, "..": true, brokerKeyGitSuffix: true}
+	// brokerKeyKnownHosts are repo_ref.py KNOWN_HOSTS, the hosts a schemeless
+	// path may name, and brokerKeyGitHubHosts its GITHUB_HOSTS.
+	brokerKeyKnownHosts  = map[string]bool{agentv1alpha1.DefaultGitHubHost: true, gitLabCanonicalHost: true, bitbucketCloudHost: true}
+	brokerKeyGitHubHosts = map[string]bool{agentv1alpha1.DefaultGitHubHost: true, gitHubWWWHost: true, gitHubSSHHost: true}
+)
+
+// brokerLower is Python's str.lower() where its result is ASCII: ASCII
+// letters, and the Kelvin sign. Any other character stays as it is.
+func brokerLower(s string) string {
+	return strings.Map(func(r rune) rune {
+		switch {
+		case r >= 'A' && r <= 'Z':
+			return r + ('a' - 'A')
+		case r == brokerKeyKelvin:
+			return brokerKeyKelvinLower
+		}
+		return r
+	}, s)
+}
+
+// brokerTrimSpace is Python's str.strip(): the whitespace Go trims, and the
+// four separator controls U+001C to U+001F, which Go does not.
+func brokerTrimSpace(s string) string {
+	return strings.TrimFunc(s, func(r rune) bool {
+		return (r >= '\u001c' && r <= '\u001f') || strings.TrimSpace(string(r)) == ""
+	})
+}
+
+// brokerRepoRef is repo_ref.py RepoRef: a host, possibly empty, lowercased,
+// and a path of safe segments.
+type brokerRepoRef struct {
+	host, path string
+}
+
+func (r brokerRepoRef) segments() []string {
+	return strings.Split(r.path, brokerKeyPathSeparator)
+}
+
+// brokerSafeSegment is repo_ref.py _safe_segment.
+func brokerSafeSegment(segment string) bool {
+	return brokerKeySegment.MatchString(segment) && !brokerKeyTraversal[segment] && !strings.HasPrefix(segment, brokerKeyFlagPrefix)
+}
+
+// brokerTrimPath is repo_ref.py _trim: surrounding slashes and one trailing
+// `.git` go, in either order; a `.git` that is a whole segment stays.
+func brokerTrimPath(path string) string {
+	path = strings.Trim(path, brokerKeyPathSeparator)
+	if name, cut := strings.CutSuffix(path, brokerKeyGitSuffix); cut && name != "" && !strings.HasSuffix(name, brokerKeyPathSeparator) {
+		path = name
+	}
+	return strings.Trim(path, brokerKeyPathSeparator)
+}
+
+// brokerURLHostAndPath is the host and path Python's urlsplit reads from a
+// value that holds `://`: the scheme goes, the host is what follows the last
+// `@` of the part up to the first `/`, `?` or `#`, without its port, and the
+// path ends at the first `#` or `?`. ok is false where urlsplit raises, and
+// for any bracket in the host part.
+func brokerURLHostAndPath(text string) (host, path string, ok bool) {
+	url := strings.Map(func(r rune) rune {
+		if strings.ContainsRune(brokerKeyRemovedBytes, r) {
+			return -1
+		}
+		return r
+	}, text)
+	if scheme, rest, found := strings.Cut(url, brokerKeyPortStart); found && agentURLSchemeRegex.MatchString(scheme) {
+		url = rest
+	}
+	netloc := ""
+	if strings.HasPrefix(url, brokerKeyNetlocPrefix) {
+		url = url[len(brokerKeyNetlocPrefix):]
+		end := strings.IndexAny(url, brokerKeyNetlocEnd)
+		if end < 0 {
+			end = len(url)
+		}
+		netloc, url = url[:end], url[end:]
+		if strings.ContainsAny(netloc, brokerKeyBrackets) {
+			return "", "", false
+		}
+	}
+	url, _, _ = strings.Cut(url, brokerKeyFragment)
+	url, _, _ = strings.Cut(url, brokerKeyQuery)
+	if at := strings.LastIndex(netloc, brokerKeyUserinfoEnd); at >= 0 {
+		netloc = netloc[at+len(brokerKeyUserinfoEnd):]
+	}
+	host, _, _ = strings.Cut(netloc, brokerKeyPortStart)
+	return host, url, true
+}
+
+// brokerParseRepoRef is repo_ref.py parse: a URL in any scheme, an scp-style
+// remote, or a bare path, where a first segment that is a known forge host
+// names that host.
+func brokerParseRepoRef(value string) (brokerRepoRef, bool) {
+	text := brokerTrimSpace(value)
+	if text == "" || utf8.RuneCountInString(text) > agentRepoRefMaxLength {
+		return brokerRepoRef{}, false
+	}
+	var host, path string
+	if strings.Contains(text, brokerKeySchemeSeparator) {
+		var ok bool
+		if host, path, ok = brokerURLHostAndPath(text); !ok || host == "" {
+			return brokerRepoRef{}, false
+		}
+	} else if scp := brokerKeyScpRemote.FindStringSubmatch(text); scp != nil {
+		host, path = scp[1], scp[2]
+	} else {
+		path = text
+	}
+	path = brokerTrimPath(path)
+	if host == "" {
+		if first, rest, found := strings.Cut(path, brokerKeyPathSeparator); found {
+			rest = strings.Trim(rest, brokerKeyPathSeparator)
+			if brokerKeyKnownHosts[brokerLower(first)] && rest != "" {
+				host, path = first, rest
+			}
+		}
+	}
+	if path == "" {
+		return brokerRepoRef{}, false
+	}
+	ref := brokerRepoRef{host: brokerLower(host), path: path}
+	if strings.ContainsFunc(ref.host, func(r rune) bool { return r > unicode.MaxASCII }) {
+		return brokerRepoRef{}, false
+	}
+	for _, segment := range ref.segments() {
+		if !brokerSafeSegment(segment) {
+			return brokerRepoRef{}, false
+		}
+	}
+	return ref, true
+}
+
+// brokerIsGitHubSlug is repo_ref.py is_github_slug: a bare owner/name that
+// is already in its parsed form, whose owner is no spelling of GitHub's host.
+func brokerIsGitHubSlug(value string) bool {
+	ref, ok := brokerParseRepoRef(value)
+	return ok && ref.host == "" && len(ref.segments()) == brokerKeyGitHubDepth &&
+		!brokerKeyGitHubHosts[brokerLower(ref.segments()[0])] && value == ref.path
+}
+
+// brokerRepoKey is the key the credential broker's write gate reads entry
+// as, on an install whose GitHub host is githubHost ("" for github.com), and
+// false for an entry the gate reads as nothing. It is gitops_workspace.py
+// _repository_keys for one entry: a GitHub entry is keyed on github.com (a
+// bare owner/name included) or on the install's GitHub Enterprise Server
+// host, never both, and any other forge's entry on the host it names.
+func brokerRepoKey(entry agentv1alpha1.ManagedRepoEntry, githubHost string) (string, bool) {
+	kind, url := brokerTrimSpace(entry.Type), brokerTrimSpace(entry.URL)
+	if kind == "" || url == "" {
+		return "", false
+	}
+	installHost := brokerLower(githubHost)
+	if installHost == "" || brokerKeyGitHubHosts[installHost] {
+		installHost = agentv1alpha1.DefaultGitHubHost
+	}
+	ref, parsed := brokerParseRepoRef(url)
+	item := ""
+	switch {
+	case kind != agentv1alpha1.GitProviderGitHub:
+		if parsed && ref.host != "" && len(ref.segments()) >= brokerKeyMinDepth {
+			item = ref.host + brokerKeyPathSeparator + ref.path
+		}
+	case parsed && (ref.host == "" || ref.host == agentv1alpha1.DefaultGitHubHost) && len(ref.segments()) == brokerKeyGitHubDepth:
+		// A github.com repository: read only on a github.com install.
+		if installHost == agentv1alpha1.DefaultGitHubHost {
+			item = agentv1alpha1.DefaultGitHubHost + brokerKeyPathSeparator + ref.path
+		}
+	case parsed && installHost != agentv1alpha1.DefaultGitHubHost && !brokerKeyPort.MatchString(url) &&
+		ref.host == installHost && len(ref.segments()) == brokerKeyGitHubDepth && brokerIsGitHubSlug(ref.path):
+		item = installHost + brokerKeyPathSeparator + ref.path
+	}
+	if item == "" {
+		return "", false
+	}
+	return kind + brokerKeyTypeSeparator + brokerLower(item), true
+}
