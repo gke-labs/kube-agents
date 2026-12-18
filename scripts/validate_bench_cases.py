@@ -386,6 +386,17 @@ KNOWN_UNREGISTERED = {
         "#2755: stack case held out of the nightly until runner Compute "
         "permission, a scheduled plant sweep and infra-lock room land"
     ),
+    # Plants an idle AUTO_ONLY Cloud NAT on a VPC of its own
+    # (prebuilt/networking-cloud-nat-no-ip). The NAT is a router update
+    # (compute.routers.update), which the network planter role defines but a
+    # registered project's copy holds only after its hand update, and the
+    # compute sweep does not yet delete plant routers. Run by hand on a dev
+    # install until then. The entry goes when every pool project's role reads
+    # back routers.update and the sweep deletes plant routers.
+    "networking-audit-cloud-nat-no-ip": (
+        "#6005: stack case parked until every pool project's planter role "
+        "holds compute.routers.update and the compute sweep deletes routers"
+    ),
     # It grades what a chat channel received, and every CI install deploys with
     # GOOGLE_CHAT_ENABLED and SLACK_ENABLED false (hack/ci-deploy.sh), so the
     # relay posts nowhere there and the case can only fail. Run by hand against
