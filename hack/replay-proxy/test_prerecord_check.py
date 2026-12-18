@@ -815,10 +815,11 @@ class OwnerVouchesTest(_MismatchBase):
         self.assert_mismatch(cl, "kubeagents-system/deployments/leftover")
 
     def test_an_owner_of_a_kind_the_check_does_not_know_vouches_for_nothing(self):
+        # The agent Namespace's real uid and the chart's label: it would vouch if its kind counted.
         for kind in ("Namespace", "Node", "SomethingElse"):
             with self.subTest(kind=kind):
                 cl = Cluster()
-                self._leftover(cl, {"kind": kind, "name": NS, "uid": "u-ns"})
+                self._leftover(cl, {"kind": kind, "name": NS, "uid": "u-" + NS})
                 self.assert_mismatch(cl, "kubeagents-system/deployments/leftover")
 
     def test_an_owner_that_is_itself_a_leftover_vouches_for_nothing(self):
@@ -861,8 +862,85 @@ class OwnerVouchesTest(_MismatchBase):
         cl.kubectl = counting
         code, c = check(cl)
         self.assertEqual((code, c.findings), (pc.EXIT_CLEAN, []))
-        repeated = sorted({r for r in reads if reads.count(r) > 1 and r[0] != "pods"})
-        self.assertEqual(repeated, [], reads)
+        repeated = sorted({r for r in reads if reads.count(r) > 1})
+        # The answer path reads its pods and ReplicaSets again on purpose (test_a_pod_replaced_mid_run_...).
+        self.assertEqual(repeated, [("pods", NS), ("replicasets", NS)], reads)
+        self.assertEqual([r for r in reads if r in repeated].count(("pods", NS)), 2, reads)
+
+    def test_every_owner_named_must_vouch(self):
+        # One good owner beside one that doesn't exist: the object isn't vouched for.
+        cl = Cluster()
+        cl.namespaced["deployments"].append(labelled("leftover"))
+        cl.namespaced["deployments"][-1]["metadata"]["ownerReferences"] = [
+            {"kind": "Deployment", "name": pc.ANSWER_DEPLOYMENTS[0]},
+            {"kind": "Deployment", "name": "gone", "uid": "u-gone"}]
+        self.assert_mismatch(cl, "kubeagents-system/deployments/leftover")
+        cl = Cluster()
+        cl.namespaced["deployments"].append(labelled("kept"))
+        cl.namespaced["deployments"][-1]["metadata"]["ownerReferences"] = [
+            {"kind": "Deployment", "name": d} for d in pc.ANSWER_DEPLOYMENTS]
+        code, c = check(cl)
+        self.assertEqual((code, c.findings), (pc.EXIT_CLEAN, []))
+
+    def test_the_operators_real_owner_chain_fits_within_the_hops(self):
+        # A pod, its ReplicaSet, their Deployment, then the PlatformAgent the chart labels: three hops.
+        cl = Cluster()
+        cl.custom["platformagents." + pc.CR_GROUP] = [labelled("platform-agent", CHART)]
+        cl.namespaced["deployments"].append(labelled("worker", owner={"kind": "PlatformAgent", "name": "platform-agent"}))
+        cl.namespaced["replicasets"].append(labelled("worker-1", owner={"kind": "Deployment", "name": "worker"}))
+        cl.namespaced["pods"].append(labelled("worker-1-x", owner={"kind": "ReplicaSet", "name": "worker-1"},
+                                              spec={"containers": [{}]}))
+        code, c = check(cl)
+        self.assertEqual((code, c.findings), (pc.EXIT_CLEAN, []))
+
+    def test_the_finding_names_the_owner_that_failed_and_why(self):
+        for case, owner, reason in (
+                ("no owner", None, "(it names no owner)"),
+                ("missing", {"kind": "Deployment", "name": "gone", "uid": "u-gone"},
+                 "(owner Deployment/gone doesn't exist in kubeagents-system with the uid named)"),
+                ("unknown kind", {"kind": "Node", "name": "n", "uid": "u-n"}, "(owner Node/n is not a kind that vouches)"),
+                ("no uid", {"kind": "Deployment", "name": "litellm", "uid": None},
+                 "(owner Deployment/litellm is named without a uid)"),
+                ("an owner that fails", {"kind": "Service", "name": "stray"},
+                 "(owner Service/stray doesn't pass: it names no owner)")):
+            with self.subTest(case=case):
+                cl = Cluster()
+                cl.namespaced["services"].append(labelled("stray"))
+                self._leftover(cl, owner)
+                code, c = check(cl)
+                hits = [f for f in c.findings if f.startswith("kubeagents-system/deployments/leftover ")]
+                self.assertEqual(len(hits), 1, c.findings)
+                self.assertTrue(hits[0].endswith(reason), hits[0])
+        cl = Cluster()
+        self._leftover(cl, {"kind": "Deployment", "name": "x\nReplay proxy: clean" + "y" * 200, "uid": "u-x"})
+        code, c = check(cl)
+        hit = next(f for f in c.findings if f.startswith("kubeagents-system/deployments/leftover "))
+        self.assertNotIn("\n", hit)
+        shown = "x?Replay proxy: clean"
+        self.assertIn(f"owner Deployment/{shown}{'y' * (pc.OWNER_NAME_CHARS - len(shown))}... doesn't exist", hit)
+        cl = Cluster()
+        cl.daemonsets.append({"metadata": {"name": "sneaky", "namespace": "tools",
+                                           "ownerReferences": [{"kind": "Deployment", "name": "nope"}]}})
+        code, c = check(cl)
+        self.assertIn("daemonset tools/sneaky is neither GKE's, the chart's nor vouched for by an owner that exists and "
+                      "passes (owner Deployment/nope doesn't exist in tools with the uid named)", c.findings)
+
+    def test_a_pod_replaced_mid_run_is_read_by_the_answer_path(self):
+        # The proxy's pod is replaced from its ReplicaSet after check_namespace read the namespace; the
+        # EndpointSlice now names the new pod. The answer path must see the new pod, not the earlier list.
+        cl = Cluster()
+        args = pc.parse(["--project", "p", "--verifier", "v.py"])
+        c = pc.Check(args, cl)
+        original = c.check_dns_zones
+
+        def replace_then_read():
+            old = cl.pods[1]
+            cl.pods[1] = dict(old, metadata=dict(old["metadata"], name="proxy-2"))
+            cl.slices["inference-gateway"][0]["endpoints"][0]["targetRef"]["name"] = "proxy-2"
+            original()
+        c.check_dns_zones = replace_then_read
+        code = c.run_all()
+        self.assertEqual((code, c.findings), (pc.EXIT_CLEAN, []))
 
     def test_a_reference_without_a_uid_vouches_for_nothing(self):
         cl = Cluster()
@@ -1006,6 +1084,77 @@ class ControllerTemplateTest(_MismatchBase):
                 self.assertTrue(any(f.startswith("pod kube-system/rider-x in a GKE namespace") for f in c.findings),
                                 c.findings)
 
+    def test_a_reconciled_add_ons_replicaset_inherits_its_exemption(self):
+        # GKE's Reconcile-mode Deployment names an image outside its registries; so does its ReplicaSet,
+        # whose labels come from the template and carry no add-on mode.
+        outside = {"hostNetwork": True, "containers": [{"image": "registry.k8s.io/addon:v1"}]}
+        reconcile = {pc.GKE_ADDON_LABEL: "Reconcile"}
+        for case, ref_uid, ns, findings in (
+                ("its parent, by uid", None, "kube-system", []),
+                ("a wrong uid", "u-other", "kube-system", ["replicasets kube-system/addon-1"]),
+                # No exemption outside them: the Deployment is reported, and its ReplicaSet through it.
+                ("outside GKE's namespaces", None, "tools", ["deployments tools/addon"])):
+            with self.subTest(case=case):
+                cl = Cluster()
+                cl.other_deployments.append(controller("Deployment", "addon", ns, outside, labels=reconcile))
+                ref = {"kind": "Deployment", "name": "addon"}
+                if ref_uid:
+                    ref["uid"] = ref_uid
+                cl.other_replicasets.append(controller("ReplicaSet", "addon-1", ns, outside, owner=ref))
+                code, c = check(cl)
+                self.assertEqual(sorted(f.split(" has ")[0].split(" in a GKE")[0] for f in c.findings), findings, c.findings)
+
+    def test_a_chart_cronjobs_job_inherits_its_exemption_and_only_its_own(self):
+        cl = Cluster()
+        cl.others["cronjobs"].append(controller("CronJob", "sweep", "tools", HOST_NET, labels=CHART))
+        cl.others["jobs"].append(controller("Job", "sweep-1", "tools", HOST_NET, owner={"kind": "CronJob", "name": "sweep"}))
+        # A Job naming a CronJob that isn't exempt (its own template is clean) is judged on its own.
+        cl.others["cronjobs"].append(controller("CronJob", "plain", "tools", {"containers": [{}]}))
+        cl.others["jobs"].append(controller("Job", "plain-1", "tools", HOST_NET, owner={"kind": "CronJob", "name": "plain"}))
+        code, c = check(cl)
+        self.assertEqual(sorted(f.split(" has ")[0] for f in c.findings), ["jobs tools/plain-1"], c.findings)
+
+    def test_only_a_replicaset_or_job_inherits_and_only_with_every_owner_exempt(self):
+        cl = Cluster()
+        cl.other_deployments.append(controller("Deployment", "app", "tools", {"containers": [{}]}, labels=CHART))
+        # Another kind owned by the chart's Deployment is judged on its own template.
+        cl.others["statefulsets"].append(controller("StatefulSet", "side", "tools", HOST_NET,
+                                                    owner={"kind": "Deployment", "name": "app"}))
+        # An exempt parent beside an owner that doesn't resolve passes on nothing.
+        rs = controller("ReplicaSet", "app-1", "tools", HOST_NET)
+        rs["metadata"]["ownerReferences"] = [{"kind": "Deployment", "name": "app"},
+                                             {"kind": "Deployment", "name": "gone", "uid": "u-gone"}]
+        cl.other_replicasets.append(rs)
+        # Beside it, a ReplicaSet whose only owner is the exempt parent passes.
+        cl.other_replicasets.append(controller("ReplicaSet", "app-2", "tools", HOST_NET,
+                                               owner={"kind": "Deployment", "name": "app"}))
+        code, c = check(cl)
+        self.assertEqual(sorted(f.split(" has ")[0] for f in c.findings),
+                         ["replicasets tools/app-1", "statefulsets tools/side"], c.findings)
+
+    def test_statefulset_and_job_templates_are_read(self):
+        cl = Cluster()
+        cl.others["statefulsets"].append(controller("StatefulSet", "store", "tools", {"hostIPC": True, "containers": [{}]}))
+        cl.others["jobs"].append(controller("Job", "once", "default", HOST_NET))
+        code, c = check(cl)
+        self.assertEqual(sorted(f.split(" has ")[0] for f in c.findings), ["jobs default/once", "statefulsets tools/store"],
+                         c.findings)
+
+    def test_gkes_label_is_not_reached_through_a_reference_without_a_uid(self):
+        gke_host = {"hostNetwork": True, "containers": [{"image": "gke.gcr.io/x:v1"}]}
+        ref = [{"kind": "DaemonSet", "name": "anetd", "uid": None}]
+        cl = Cluster()
+        # anetd without a uid too, so only the reference's missing uid can refuse it, not a mismatch.
+        cl.daemonsets[0]["metadata"]["uid"] = None
+        cl.all_pods.append({"metadata": {"name": "rider-x", "namespace": "kube-system", "ownerReferences": ref},
+                            "spec": gke_host})
+        cl.daemonsets.append(dict(controller("DaemonSet", "rider", "kube-system", gke_host),
+                                  metadata={"name": "rider", "namespace": "kube-system", "ownerReferences": ref}))
+        code, c = check(cl)
+        for prefix in ("pod kube-system/rider-x in a GKE namespace", "daemonsets kube-system/rider in a GKE namespace"):
+            with self.subTest(prefix=prefix):
+                self.assertTrue(any(f.startswith(prefix) for f in c.findings), c.findings)
+
     def test_a_daemonset_owned_by_gkes_own_daemonset_is_still_judged(self):
         # It names anetd with its real uid: check_daemonsets lets it through, the template check must not.
         cl = Cluster()
@@ -1014,9 +1163,11 @@ class ControllerTemplateTest(_MismatchBase):
         self.assert_mismatch(cl, "daemonsets kube-system/rider in a GKE namespace has a pod template")
 
     def test_a_controller_in_the_agent_namespace_is_left_to_check_namespace(self):
+        # Unlabelled, vouched for by the chart's Deployment: check_namespace passes it, and only the
+        # agent-namespace skip keeps the template check from reporting it.
         cl = Cluster()
-        cl.namespaced["deployments"].append(dict(labelled("in-ns", CHART), kind="Deployment",
-                                                 spec={"template": {"spec": HOST_NET}}))
+        cl.namespaced["deployments"].append(dict(labelled("in-ns", owner={"kind": "Deployment", "name": "litellm"}),
+                                                 kind="Deployment", spec={"template": {"spec": HOST_NET}}))
         code, c = check(cl)
         self.assertEqual((code, c.findings), (pc.EXIT_CLEAN, []))
 
