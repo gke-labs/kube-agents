@@ -40,6 +40,14 @@ client -- is BROKER_UNAVAILABLE, with the client's reason in parentheses. A
 registry whose entries were all dropped as unusable says so and names them,
 under NO_REGISTERED_REPO.
 
+A rate limit (FORGE_RATE_LIMITED) is asked about a second time before it is
+answered: the script waits RATE_LIMIT_WAIT_SECONDS and sends the same read
+once more, and the second answer is the one it prints, whatever it is. The
+wait happens only when it and a full second read still end inside
+RATE_LIMIT_DEADLINE_SECONDS of the script's start; otherwise, and when the
+second read is refused for rate limit too, the line is the BROKER_UNAVAILABLE
+one above, unchanged.
+
 With --list it prints both registries instead, for reading rather than
 gating: `managed_repos` (swept, audited, sent pull requests) and
 `context_repos` (read-only: declared intent and diagnosis, never written):
@@ -62,6 +70,7 @@ import argparse
 import json
 import subprocess
 import sys
+import time
 from urllib.parse import urlsplit
 from pathlib import Path
 
@@ -88,6 +97,23 @@ NOT_MANAGED_CODE = "REPOSITORY_NOT_MANAGED"
 GITHUB_REPOSITORY_DEPTH = 2
 
 REACH_TIMEOUT_SECONDS = 60
+# The forge's refusal for rate limit (providers/errors.py, HTTP 429). It needs
+# a wait and no person, so the read is sent once more before the answer is
+# BROKER_UNAVAILABLE, which blocks the card for a person's input. The refusal
+# carries no time to wait when it reaches the sandbox, so the wait is fixed:
+# one minute, what GitHub asks for a refusal that names no time, and the
+# broker's own first hold after one (forge_budget.REFUSAL_HOLD_SECONDS). One
+# more read and no more: each refused read lengthens the hold the broker puts
+# on its background jobs.
+RATE_LIMITED_CODE = "FORGE_RATE_LIMITED"
+RATE_LIMIT_WAIT_SECONDS = 60.0
+# The terminal tool kills a command at 180 s (the operator pins
+# terminal.timeout), and a script killed there leaves the reader a timeout in
+# place of the line. The wait starts only when it and a second read that runs
+# to REACH_TIMEOUT_SECONDS would still end inside this many seconds of the
+# script's start; credential_proxy_client.RETRY_DEADLINE_SECONDS is the same
+# margin under the same cap.
+RATE_LIMIT_DEADLINE_SECONDS = 170.0
 # This script ships in <profile>/scripts/; the version-control client in
 # <profile>/skills/version-control/scripts/.
 VCS_SCRIPT = Path(__file__).resolve().parents[1] / "skills" / "version-control" / "scripts" / "vcs.py"
@@ -111,14 +137,29 @@ STOP = (
 )
 
 
-def _reachable(repo: str) -> tuple[str, str]:
+def _reachable(repo: str, started: float) -> tuple[str, str]:
     """Whether the broker can read `repo` with the install's forge credential.
+
+    A refusal for rate limit is asked about once more after
+    RATE_LIMIT_WAIT_SECONDS, when that still fits the deadline counted from
+    `started` (a `time.monotonic` reading); the second answer stands.
+    """
+    if not VCS_SCRIPT.is_file():
+        return BROKER, f"the version-control client is missing at {VCS_SCRIPT}"
+    outcome, code, reason = _probe(repo)
+    ends_by = time.monotonic() - started + RATE_LIMIT_WAIT_SECONDS + REACH_TIMEOUT_SECONDS
+    if code == RATE_LIMITED_CODE and ends_by <= RATE_LIMIT_DEADLINE_SECONDS:
+        time.sleep(RATE_LIMIT_WAIT_SECONDS)
+        outcome, code, reason = _probe(repo)
+    return outcome, reason
+
+
+def _probe(repo: str) -> tuple[str, str, str]:
+    """One read of `repo` through the broker: the outcome, the refusal's code, and the reason.
 
     `capabilities` answers without the network, so the probe is a one-item
     proposal list, which the broker serves only by spending the credential.
     """
-    if not VCS_SCRIPT.is_file():
-        return BROKER, f"the version-control client is missing at {VCS_SCRIPT}"
     try:
         result = subprocess.run(
             [sys.executable, str(VCS_SCRIPT), "proposal", "list",
@@ -129,14 +170,14 @@ def _reachable(repo: str) -> tuple[str, str]:
             check=False,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
-        return BROKER, f"{type(exc).__name__} running the version-control client: {_one_line(str(exc))}"
+        return BROKER, "", f"{type(exc).__name__} running the version-control client: {_one_line(str(exc))}"
     if result.returncode == 0:
-        return OK, ""
+        return OK, "", ""
     code, message = _error_of(result)
     reason = f"{code}: {message}" if code else message
     if code == NOT_MANAGED_CODE:
-        return NOT_MANAGED, reason
-    return (REPOSITORY if code in REPOSITORY_CODES else BROKER), reason
+        return NOT_MANAGED, code, reason
+    return (REPOSITORY if code in REPOSITORY_CODES else BROKER), code, reason
 
 
 def _one_line(text: str) -> str:
@@ -258,6 +299,7 @@ def _unusable_entries() -> list[str]:
 
 def preflight(repo: str | None = None) -> tuple[int, str]:
     """The exit code and the one line to print."""
+    started = time.monotonic()
     try:
         repos = gitops_workspace.get_managed_repos()
     except Exception as exc:  # noqa: BLE001 - any failure to read is the same answer
@@ -279,7 +321,7 @@ def preflight(repo: str | None = None) -> tuple[int, str]:
     # From here on the name is the list's own spelling, which is what every
     # later gate (the broker, submit-suggestion) compares against.
     repo = registered
-    outcome, why = _reachable(repo)
+    outcome, why = _reachable(repo, started)
     if outcome == NOT_MANAGED:
         return EXIT_NO_REGISTERED_REPO, (
             f"NO_REGISTERED_REPO: the broker does not manage {repo} ({why}). "

@@ -54,6 +54,12 @@ from ..base import (
     batch_answer,
     listing,
     newest_update_first,
+    MAX_STATUS_ROWS,
+    STATUS_FAILURE,
+    STATUS_PENDING,
+    STATUS_SUCCESS,
+    commit_status_answer,
+    commit_status_unread,
 )
 from ..credentials import BEARER_GIT_USERNAME, Credential, NoCredential, StaticFileCredential
 from ..validate import (
@@ -77,6 +83,17 @@ from .errors import ERROR_OVERRIDES, GIT_REFUSED
 
 #: The REST API, relative to the host.
 REST = "rest/api/latest"
+
+#: The build statuses of a commit, relative to the host. Outside the REST API,
+#: and not under a repository: Data Center keys a build status by commit alone.
+BUILD_STATUS = "rest/build-status/1.0/commits"
+
+#: Data Center's build states as the broker's.
+STATUS_STATES = {
+    "SUCCESSFUL": STATUS_SUCCESS,
+    "INPROGRESS": STATUS_PENDING,
+    "FAILED": STATUS_FAILURE,
+}
 
 #: The servlet that answers the username of the authenticated caller as plain
 #: text. Outside the REST API, so the transport is rooted at the host.
@@ -667,6 +684,19 @@ class BitbucketDataCenterForge(Forge):
                 "description": description,
             }
         }
+
+    def commit_status_get(self, api: Callable, repo: str, payload: dict) -> dict[str, Any]:
+        """The build status under this context's key, of which a commit holds one."""
+        revision = validate_revision(payload.get("revision"), "revision")
+        context = validate_status_context(payload.get("context"))
+        rows, more = self._pages(api, f"{BUILD_STATUS}/{revision}", {}, MAX_STATUS_ROWS)
+        ours = [row for row in rows if row.get("key") == context]
+        if not ours:
+            if more:
+                raise commit_status_unread(self.name, revision)
+            return {"status": None}
+        newest = max(ours, key=lambda row: row["dateAdded"] if isinstance(row.get("dateAdded"), int) else 0)
+        return commit_status_answer(revision, context, newest.get("state"), STATUS_STATES, newest.get("description"))
 
     # -- the readings sweep's calls -------------------------------------------
 

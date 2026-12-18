@@ -21,6 +21,22 @@ import (
 	"github.com/gke-labs/kube-agents/a2a/lib"
 )
 
+// replayTimeout bounds one replayEvents read of a task's committed events.
+// replayPullExpiry and replayPullHeartbeat configure sub-second missing-
+// heartbeat detection on the ordered consumer's pull subscription so a
+// transient cross-route 503 triggers ErrNoHeartbeat and consumer reset in 1s
+// instead of waiting 2*5s past replayTimeout.
+const (
+	replayTimeout       = 10 * time.Second
+	replayPullExpiry    = time.Second
+	replayPullHeartbeat = 500 * time.Millisecond
+)
+
+// replayStreamHorizonHook, when set by a test, supplies the committed subject
+// count and sequence horizon in place of stream.Info so a test can hold the
+// consumer's replica behind the leader's horizon until the pull is parked.
+var replayStreamHorizonHook func(subject string) (want int, lastSeq uint64, ok bool)
+
 // The suite proves the adapter's half of the lifecycle conformance
 // assertions against a real embedded JetStream server and a stub harness
 // that speaks the stream-json contract: 9 (first event submitted), 10 (one
@@ -402,40 +418,101 @@ func foldTask(t *testing.T, c *lib.Client, addressee, taskID string) *lib.Task {
 	return task
 }
 
-// replayEvents reads the raw event envelopes in stream order.
+// replayEvents reads the raw event envelopes in stream order, snapshotting
+// the TASKS leader's committed count and sequence horizon first so an ordered
+// consumer placed on a lagging replica waits for committed entries instead of
+// returning short on a non-blocking fetch or transient cross-route 503.
 func replayEvents(t *testing.T, url, addressee, taskID string) []*lib.Envelope {
 	t.Helper()
-	nc, err := nats.Connect(url)
+	ctx, cancel := context.WithTimeout(context.Background(), replayTimeout)
+	defer cancel()
+	return replayEventsWith(t, ctx, url, addressee, taskID)
+}
+
+func replayEventsWith(t *testing.T, ctx context.Context, url, addressee, taskID string, natsOpts ...nats.Option) []*lib.Envelope {
+	t.Helper()
+	events, err := tryReplayEvents(ctx, url, addressee, taskID, natsOpts...)
 	if err != nil {
-		t.Fatalf("replay connect: %v", err)
+		t.Fatal(err)
+	}
+	return events
+}
+
+func tryReplayEvents(ctx context.Context, url, addressee, taskID string, natsOpts ...nats.Option) ([]*lib.Envelope, error) {
+	nc, err := nats.Connect(url, natsOpts...)
+	if err != nil {
+		return nil, fmt.Errorf("replay connect: %w", err)
 	}
 	defer nc.Close()
 	js, err := jetstream.New(nc)
 	if err != nil {
-		t.Fatalf("replay jetstream: %v", err)
+		return nil, fmt.Errorf("replay jetstream: %w", err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
+	subject := lib.TaskEventsSubject(addressee, taskID)
+	var (
+		want    int
+		lastSeq uint64
+		hooked  bool
+	)
+	if hook := replayStreamHorizonHook; hook != nil {
+		want, lastSeq, hooked = hook(subject)
+	}
+	if !hooked {
+		stream, err := js.Stream(ctx, lib.TasksStream)
+		if err != nil {
+			return nil, fmt.Errorf("replay stream: %w", err)
+		}
+		info, err := stream.Info(ctx, jetstream.WithSubjectFilter(subject))
+		if err != nil {
+			return nil, fmt.Errorf("replay stream info: %w", err)
+		}
+		want = int(info.State.Subjects[subject])
+		lastSeq = info.State.LastSeq
+	}
+	if want == 0 {
+		return nil, nil
+	}
 	cons, err := js.OrderedConsumer(ctx, lib.TasksStream, jetstream.OrderedConsumerConfig{
-		FilterSubjects: []string{lib.TaskEventsSubject(addressee, taskID)},
-		DeliverPolicy:  jetstream.DeliverAllPolicy,
+		FilterSubjects:    []string{subject},
+		DeliverPolicy:     jetstream.DeliverAllPolicy,
+		InactiveThreshold: lib.EphemeralConsumerInactiveThreshold,
 	})
 	if err != nil {
-		t.Fatalf("replay consumer: %v", err)
+		return nil, fmt.Errorf("replay consumer: %w", err)
 	}
-	batch, err := cons.FetchNoWait(1000)
+	it, err := cons.Messages(
+		jetstream.PullExpiry(replayPullExpiry),
+		jetstream.PullHeartbeat(replayPullHeartbeat),
+	)
 	if err != nil {
-		t.Fatalf("replay fetch: %v", err)
+		return nil, fmt.Errorf("replay messages: %w", err)
 	}
-	var events []*lib.Envelope
-	for msg := range batch.Messages() {
+	defer it.Stop()
+	stopWatch := context.AfterFunc(ctx, it.Stop)
+	defer stopWatch()
+	events := make([]*lib.Envelope, 0, want)
+	for len(events) < want {
+		msg, err := it.Next()
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, fmt.Errorf("replay events on %s (%d of %d): %w", subject, len(events), want, ctx.Err())
+			}
+			return nil, fmt.Errorf("replay next: %w", err)
+		}
+		meta, err := msg.Metadata()
+		if err != nil {
+			return nil, fmt.Errorf("replay metadata: %w", err)
+		}
+		if meta.Sequence.Stream > lastSeq {
+			break
+		}
 		env, err := lib.ParseEnvelope(msg.Data())
 		if err != nil {
-			t.Fatalf("replay parse: %v", err)
+			return nil, fmt.Errorf("replay parse: %w", err)
 		}
 		events = append(events, env)
 	}
-	return events
+	return events, nil
 }
 
 func statusOf(t *testing.T, env *lib.Envelope) lib.StatusUpdate {

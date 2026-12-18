@@ -3,7 +3,7 @@ remain on upstream registries when thirdPartyImageRegistry is unset/empty, even
 when imageRegistry is set (#3503).
 
 A custom first-party imageRegistry must not rewrite third-party images (LiteLLM,
-fluent-bit, the NATS bus's four, GitHub token minter, Hindsight) onto
+fluent-bit, the NATS bus's four, Hindsight) onto
 the first-party prefix, where an operator who only mirrored kube-agents images never
 mirrored them.
 
@@ -199,10 +199,6 @@ class ChartThirdPartyImageRegistryTest(unittest.TestCase):
             f"fluent-bit should not be rewritten to first-party mirror, got: {rendered_images}",
         )
         self.assertFalse(
-            any(img.startswith(f"{mirror}/github-token-minter") for img in rendered_images),
-            f"minter should not be rewritten to first-party mirror, got: {rendered_images}",
-        )
-        self.assertFalse(
             any(img.startswith(f"{mirror}/hindsight") for img in rendered_images),
             f"hindsight should not be rewritten to first-party mirror, got: {rendered_images}",
         )
@@ -220,7 +216,6 @@ class ChartThirdPartyImageRegistryTest(unittest.TestCase):
 
         self.assertTrue(any("ghcr.io/berriai/litellm" in img for img in rendered_images))
         self.assertTrue(any("docker.io/fluent/fluent-bit" in img for img in rendered_images))
-        self.assertTrue(any("github-token-minter-server" in img for img in rendered_images))
         self.assertTrue(any("hindsight-api" in img for img in rendered_images))
         self.assertTrue(any("pgvector" in img for img in rendered_images))
 

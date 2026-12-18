@@ -221,6 +221,16 @@ class ReleasePublishWorkflowTest(unittest.TestCase):
         step = self._step(_PUBLISH_JOB, "Package, Publish and Sign Helm Chart")
         self.assertEqual(step["env"]["GH_TOKEN"], "${{ secrets.GITHUB_TOKEN }}")
 
+    def test_buildx_and_the_ghcr_login_come_before_the_tag_step_that_stamps_digests(self):
+        """The tag step reads image digests with docker buildx imagetools from the
+        candidate registry (GHCR when CANDIDATE_REGISTRY_PREFIX is unset), so buildx
+        and the GHCR login must already be set up (#9408)."""
+        names = [step.get("name") for step in self.jobs[_PUBLISH_JOB]["steps"]]
+        tag = names.index("Create Git Tag")
+        self.assertEqual("true", self._step(_PUBLISH_JOB, "Create Git Tag")["env"]["RELEASE_STAMP_IMAGE_DIGESTS"])
+        self.assertLess(names.index("Set up Docker Buildx"), tag)
+        self.assertLess(names.index("Log in to GitHub Container Registry"), tag)
+
     def test_the_release_tag_and_github_release_use_release_bot_token(self):
         """Git tag and GitHub release creation require the release bot token to bypass rulesets."""
         tag_step = self._step(_PUBLISH_JOB, "Create Git Tag")
@@ -325,6 +335,39 @@ class RegistryWiringTest(unittest.TestCase):
 
     def test_the_job_may_mint_the_google_credential(self):
         self.assertEqual(self.job["permissions"]["id-token"], "write")
+
+
+
+class ValidatedListSignInTest(unittest.TestCase):
+    """The carry's sign-in: a failure means a release without a list, never a failed release."""
+
+    AUTH = "Authenticate to Google Cloud for the Validated Capabilities list"
+    LOGIN = "Make the Validated Capabilities credential the active account"
+    PACKAGE = "Package Release Bundle, Generate SBOMs & OpenVEX"
+
+    def setUp(self):
+        self.steps = _load()["jobs"][_PUBLISH_JOB]["steps"]
+        self.names = [step.get("name") for step in self.steps]
+
+    def _step(self, name):
+        return self.steps[self.names.index(name)]
+
+    def test_both_steps_come_before_the_packaging_that_reads_the_bucket(self):
+        package = self.names.index(self.PACKAGE)
+        self.assertLess(self.names.index(self.AUTH), self.names.index(self.LOGIN))
+        self.assertLess(self.names.index(self.LOGIN), package)
+
+    def test_neither_step_can_fail_the_release(self):
+        for name in (self.AUTH, self.LOGIN):
+            self.assertIs(self._step(name).get("continue-on-error"), True, name)
+
+    def test_the_login_runs_only_after_a_sign_in_that_succeeded(self):
+        auth_id = self._step(self.AUTH)["id"]
+        self.assertIn(f"steps.{auth_id}.outcome == 'success'", self._step(self.LOGIN)["if"])
+
+    def test_the_login_refuses_an_empty_credential_path(self):
+        # gcloud auth login with an empty --cred-file falls back to the interactive browser flow.
+        self.assertIn("${GOOGLE_GHA_CREDS_PATH:?", self._step(self.LOGIN)["run"])
 
 
 if __name__ == "__main__":

@@ -1,0 +1,323 @@
+# Copyright 2026 The Kubernetes Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""A click on an option of a planted triage report.
+
+A prompt whose first line is :data:`DIRECTIVE` plants a triage report on a new
+conversation through the plant route of the inject door. The harness reads the
+``messageId`` of the planted entry from the transcript. Then it sends the fixed
+option reply (``click:``) with that id as ``clicked``
+(``inject_transport.CLICKED_FIELD``), and the door delivers the turn as a click
+on the report (``docs/designs/inject-door-click.md``).
+
+The directive has two uses.
+
+A click with no task running
+----------------------------
+
+Without ``running:``, the click is the first turn of the conversation. It
+opens a task, and the harness follows that task and the cards of its session
+as it follows a reply under a pushed report. The case grades what the turn
+did. A click that starts no task is infrastructure.
+
+An optional ``confirm:`` is one more message. The harness sends it on the
+same conversation after the agent's answer to the click, as a person answers
+a question of that answer. The answer of that last turn is then the
+deliverable, and the wait for the cards comes after it. The harness records
+``pushed_report.CONFIRM_ENTRY`` between the two turns. A click turn that did
+not complete gets no ``confirm``: the run is the click turn, with that entry
+in ``error`` and an error that says so. ``confirm:`` beside ``running:`` is
+an authoring error.
+
+A click while a task runs
+-------------------------
+
+With ``running:``, the harness sends that ask first and reads the door until
+the read route shows its task at work. Then it sends the click. The gateway
+refuses an option click while a task runs: it posts a notice and starts
+nothing. The harness records two entries:
+
+- :data:`REFUSED_ENTRY` is ``completed`` when the door answers the click with
+  the code ``no-task`` and no task id, and the entries of that answer hold the
+  refusal notice and no acknowledgement of a steer. A typed message in place
+  of the click is a steer, so it fails this entry. An answer with the code
+  ``no-answer`` or ``queued`` fails it too.
+- :data:`NO_TASK_ENTRY` is ``completed`` when the transcript has no task entry
+  other than the task of ``running:``. The harness reads the transcript after
+  that task has ended.
+
+The ``running:`` ask must do its work in its own turn and for much longer than
+one read and one request take. A task of a card that the ask files is a second
+task entry, and the harness waits for no card of this use.
+
+If the task of ``running:`` ends before the click arrives, the click opens a
+turn. That is the right result for that order, and it is not the subject of
+the case. The harness reads the order from the transcript
+(:func:`ended_before_click`), stops the task that the click opened, and
+records the run as infrastructure. The same holds for an answer of
+``no-answer`` or ``queued`` in that order. A click that opened a task while
+the first task had not ended is graded: both entries are ``error``.
+
+Both uses record ``planted_report.PLANTED_ENTRY`` for the plant. The directive
+runs on the inject transport only.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
+
+from kube_agents_bench import inject_transport, planted_report, pushed_report
+
+if TYPE_CHECKING:
+    from devops_bench.agents import AgentResult
+
+__all__ = [
+    "DIRECTIVE",
+    "METADATA_KEY",
+    "NO_TASK_ENTRY",
+    "REFUSED_ENTRY",
+    "REFUSED_NOTICE",
+    "STEER_ACKS",
+    "Click",
+    "ended_before_click",
+    "is_option_click",
+    "merge",
+    "no_task_entry",
+    "parse",
+    "planted_entry",
+    "planted_message_id",
+    "refused_entry",
+]
+
+#: The first line of an option-click prompt. The ``key: value`` lines under it
+#: are its fields, each on one line. A blank line is skipped. Any other line
+#: is an authoring error.
+DIRECTIVE = "[bench:click-on-planted-report]"
+_FIELDS = ("report", "click", "running", "confirm")
+_REQUIRED_FIELDS = ("report", "click")
+#: The key of the click turn's answer in the metadata of a run with ``confirm:``.
+METADATA_KEY = "option_click"
+#: The trajectory entries of a click while a task runs.
+REFUSED_ENTRY = "harness_option_click_refused"
+NO_TASK_ENTRY = "harness_option_click_no_task"
+#: What the gateway posts when it refuses an option click while a task runs
+#: (``noticeOptionClickWhileRunning`` in ``a2a/gateway/profiles.go``), after
+#: its "not started" prefix. A test holds this text to the Go source.
+REFUSED_NOTICE = "a task is still running here; click the option again once it has finished"
+#: The gateway's two acknowledgements of a steer (``ackSteerQueued`` and
+#: ``ackSteerSession`` in ``a2a/gateway/gateway.go``). A test holds these
+#: texts to the Go source.
+STEER_ACKS = (
+    "✏️ got it, I'll take that next",
+    "✏️ steering sent — the worker picks it up at its next turn boundary if the task is still running",
+)
+#: The entry kinds whose text the conversation shows.
+_SHOWN_KINDS = (inject_transport.ENTRY_POST, inject_transport.ENTRY_EDIT)
+
+
+@dataclass(frozen=True)
+class Click:
+    """The fields of an option-click prompt. ``confirm`` is one more message,
+    sent after the agent's answer to the click; ``""`` sends none."""
+
+    report: str
+    click: str
+    running: str = ""
+    confirm: str = ""
+
+
+def is_option_click(prompt: str) -> bool:
+    """Whether the first line of ``prompt`` starts with :data:`DIRECTIVE`. A
+    line with fields after the directive is one here too, so :func:`parse`
+    refuses it and the text does not reach the agent."""
+    return prompt.strip().partition("\n")[0].startswith(DIRECTIVE)
+
+
+def parse(prompt: str) -> Click | None:
+    """The click that ``prompt`` describes, or ``None`` for another prompt.
+
+    Raises:
+        ValueError: A field is missing, repeated or empty; a line is not a
+            field; ``click`` is not a fixed option reply, which the door
+            refuses; or ``confirm`` stands beside ``running``, where the
+            gateway refuses the click and no answer waits for a message.
+    """
+    if not is_option_click(prompt):
+        return None
+    lines = prompt.strip().splitlines()
+    if lines[0].strip() != DIRECTIVE:
+        raise ValueError(f"{DIRECTIVE}: the directive must be alone on the first line")
+    fields: dict[str, str] = {}
+    for line in lines[1:]:
+        line = line.strip()
+        if not line:
+            continue
+        key, sep, value = line.partition(":")
+        key = key.strip()
+        if not sep or key not in _FIELDS:
+            raise ValueError(f"{DIRECTIVE}: {line!r} is not one of the fields {', '.join(_FIELDS)}")
+        if key in fields:
+            raise ValueError(f"{DIRECTIVE}: {key} is given twice")
+        fields[key] = value.strip()
+    if "report" in fields:
+        # One line of the prompt holds the report, as in a pushed-report replay.
+        fields["report"] = fields["report"].replace(pushed_report.REPORT_LINE_BREAK, "\n")
+    missing = [key for key in _REQUIRED_FIELDS if key not in fields]
+    if missing:
+        raise ValueError(f"{DIRECTIVE}: missing {', '.join(missing)}")
+    empty = [key for key, value in fields.items() if not value.strip()]
+    if empty:
+        raise ValueError(f"{DIRECTIVE}: {', '.join(empty)} is empty")
+    if not inject_transport.is_option_reply(fields["click"]):
+        raise ValueError(
+            f"{DIRECTIVE}: click must be a fixed option reply, 'apply' or 'apply Option <letter>', "
+            f"not {fields['click']!r}; the door refuses a click with another text"
+        )
+    if "confirm" in fields and "running" in fields:
+        raise ValueError(
+            f"{DIRECTIVE}: confirm and running are both given; a click while a task runs is refused, "
+            "so it has no answer to confirm"
+        )
+    return Click(**fields)
+
+
+def merge(
+    click: AgentResult,
+    confirm: AgentResult,
+    planted: dict[str, Any],
+    confirm_step: dict[str, Any],
+    *,
+    confirm_wait_covered_session: bool = False,
+) -> AgentResult:
+    """One result for the click turn and the ``confirm`` turn, graded on the
+    ``confirm`` turn's answer.
+
+    The trajectory is the plant's entry, the click turn's, ``confirm_step``
+    (``pushed_report.confirm_entry``), then the ``confirm`` turn's. The click
+    turn's answer is kept in metadata under :data:`METADATA_KEY`. Errors,
+    tokens and the no-worker-calls entries follow
+    :func:`pushed_report.fold_turns`.
+    """
+    merged = pushed_report.fold_turns(
+        click, confirm, [confirm_step], last_wait_covered_session=confirm_wait_covered_session
+    )
+    merged.trajectory.insert(0, planted)
+    merged.metadata[METADATA_KEY] = {
+        "click_final_message": str(click.metadata.get("final_message") or click.output),
+        "click_task_id": click.metadata.get("task_id"),
+    }
+    return merged
+
+
+def planted_message_id(entries: Any, root: str) -> str:
+    """The ``messageId`` of the transcript entry of the report planted under
+    ``root``, or ``""`` when ``entries`` shows none."""
+    for entry in entries or []:
+        if (
+            isinstance(entry, Mapping)
+            and entry.get(inject_transport.ENTRY_REPORT_FIELD) is True
+            and entry.get(inject_transport.ENTRY_REPLY_TO_FIELD) == root
+        ):
+            return str(entry.get("messageId") or "")
+    return ""
+
+
+def planted_entry(transport: str, conversation: str, root: str, message_id: str) -> dict[str, Any]:
+    """``planted_report.PLANTED_ENTRY`` for the plant, with the id that the click names."""
+    return {
+        "name": planted_report.PLANTED_ENTRY,
+        "args": {
+            "transport": transport,
+            "conversation": conversation,
+            "root": root,
+            "source": "planted",
+            "message_id": message_id,
+        },
+        "status": "completed",
+    }
+
+
+def _shown_texts(entries: Iterable[Any]) -> list[str]:
+    """The texts that the conversation shows in ``entries``. A relayed report is not one."""
+    return [
+        str(entry.get("text") or "")
+        for entry in entries
+        if isinstance(entry, Mapping)
+        and entry.get("kind") in _SHOWN_KINDS
+        and entry.get(inject_transport.ENTRY_REPORT_FIELD) is not True
+    ]
+
+
+def refused_entry(answer_entries: Iterable[Any], code: str, task_id: str) -> dict[str, Any]:
+    """:data:`REFUSED_ENTRY` for the door's answer to the click: its refusal
+    ``code``, its ``task_id`` and its entries."""
+    texts = _shown_texts(answer_entries)
+    noticed = any(REFUSED_NOTICE in text for text in texts)
+    steered = any(ack in text for ack in STEER_ACKS for text in texts)
+    args = {"code": code or None, "task_id": task_id or None, "refusal_notice": noticed, "steer_acknowledged": steered}
+    problems = []
+    if task_id:
+        problems.append(f"the click started task {task_id}")
+    elif code != inject_transport.REFUSAL_NO_TASK:
+        problems.append(f"the door answered with the code {code or 'none'!r}, not {inject_transport.REFUSAL_NO_TASK!r}")
+    if not noticed:
+        problems.append("the answer does not hold the refusal notice")
+    if steered:
+        problems.append("the answer holds the acknowledgement of a steer")
+    if problems:
+        return {"name": REFUSED_ENTRY, "args": args, "status": "error", "result": "; ".join(problems)}
+    return {"name": REFUSED_ENTRY, "args": args, "status": "completed", "result": "refused with the notice, and no steer"}
+
+
+def _task_seq(entries: Iterable[Any], kind: str, task_id: str) -> int | None:
+    """The sequence of the first ``kind`` entry of ``task_id``, or ``None``."""
+    for entry in entries:
+        if (
+            isinstance(entry, Mapping)
+            and entry.get("kind") == kind
+            and entry.get("taskId") == task_id
+            and isinstance(entry.get("seq"), int)
+        ):
+            return entry["seq"]
+    return None
+
+
+def ended_before_click(entries: Any, first_task: str, click_task: str) -> bool:
+    """Whether the transcript shows the end of ``first_task`` before the task
+    that the click opened. That order is not the subject of the case."""
+    entries = list(entries or [])
+    ended = _task_seq(entries, inject_transport.ENTRY_TERMINAL, first_task)
+    opened = _task_seq(entries, inject_transport.ENTRY_TASK, click_task)
+    return ended is not None and (opened is None or ended < opened)
+
+
+def no_task_entry(entries: Any, first_task: str) -> dict[str, Any]:
+    """:data:`NO_TASK_ENTRY` for the transcript after ``first_task`` has
+    ended: ``completed`` when no other task has an entry."""
+    others = sorted(
+        {
+            str(entry["taskId"])
+            for entry in entries or []
+            if isinstance(entry, Mapping)
+            and entry.get("kind") == inject_transport.ENTRY_TASK
+            and entry.get("taskId")
+            and entry.get("taskId") != first_task
+        }
+    )
+    args = {"first_task": first_task, "other_tasks": others}
+    if others:
+        why = f"the transcript has a task entry for {', '.join(others)}"
+        return {"name": NO_TASK_ENTRY, "args": args, "status": "error", "result": why}
+    return {"name": NO_TASK_ENTRY, "args": args, "status": "completed", "result": "no task entry for the click"}

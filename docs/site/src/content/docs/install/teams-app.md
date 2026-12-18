@@ -187,6 +187,11 @@ Issuing can take up to 60 minutes after the DNS record and the Gateway exist, an
 
 ## Without a public address (preview)
 
+:::caution[Preview]
+This feature is off unless you turn it on, and it can change or be removed in any release. See
+[Preview features](/kube-agents/reference/preview-features/).
+:::
+
 Microsoft can also hand the bot's messages over connections the install opens outward, which Microsoft calls socket mode. The install then needs no public host name, certificate or route for Teams. Socket mode is a public preview at Microsoft, which recommends the HTTPS endpoint for production, so it is a preview here too.
 
 Microsoft sets three limits on it. Socket mode is for newly created bots only. A bot published to the Teams Store must use an HTTPS endpoint. Microsoft may not have made socket mode available to your tenant yet.

@@ -13,6 +13,9 @@ reviewers:
       - dshnayder
       - bnaylor
       - haoxuw
+      - lapis2002
+      - stalhaali
+      - Fuxiao-Gao
     # Reviewers who are not root approvers. Prow takes their lgtm because
     # OWNERS lists them under `reviewers` (scripts/test_request_reviewers.py
     # pins that), but their approval cannot produce `approved`, so
@@ -21,11 +24,9 @@ reviewers:
     # approver's pull request, which needs lgtm alone. Any other pull request
     # takes approvers, enough to approve every changed file, at equal weight
     # otherwise. Someone who becomes a root
-    # approver moves to repository-owners; the same test pins that.
-    repository-reviewers:
-      - lapis2002
-      - stalhaali
-      - Fuxiao-Gao
+    # approver moves to repository-owners; the same test pins that. The group
+    # is empty today: add a reviewer who is not a root approver here.
+    repository-reviewers: []
     # Mirrors the eval-crew alias in OWNERS_ALIASES: only it can /approve a
     # change to hack/eval/presubmit-cases.txt, hack/eval/blocking-roster.txt
     # (#1546), the inject lane's exclusions and safeguards, the presubmit
