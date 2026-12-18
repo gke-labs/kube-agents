@@ -4228,6 +4228,9 @@ _TRIAGE_PR_CLAIM_LOCK = threading.Lock()
 # deadline keeps its thread until the forge answers, and a count that finds one
 # still running is uncounted rather than starting another.
 _TRIAGE_PR_COUNT_THREAD: Optional[threading.Thread] = None
+# Set by that thread once it has its answer: from then it is only exiting, and
+# a next count need not wait for it.
+_TRIAGE_PR_COUNT_DONE = threading.Event()
 _TRIAGE_PR_COUNT_THREAD_LOCK = threading.Lock()
 
 
@@ -4240,8 +4243,9 @@ def _open_triage_pull_request_branches(timeout: float) -> Optional[Set[str]]:
     forge call past the timeout is abandoned rather than waited on, and only
     one such thread runs at a time (_TRIAGE_PR_COUNT_THREAD).
     """
-    global _TRIAGE_PR_COUNT_THREAD
+    global _TRIAGE_PR_COUNT_THREAD, _TRIAGE_PR_COUNT_DONE
     answer: queue.Queue[tuple[bool, Any]] = queue.Queue(maxsize=1)
+    done = threading.Event()
 
     def _list() -> None:
         try:
@@ -4272,14 +4276,21 @@ def _open_triage_pull_request_branches(timeout: float) -> Optional[Set[str]]:
                         break
                 else:
                     raise RuntimeError(f"{repo} has more than {TRIAGE_PR_LIST_MAX_PAGES} pages of open proposals")
+            done.set()
             answer.put((True, branches))
         except Exception as exc:
+            done.set()
             answer.put((False, exc))
 
     with _TRIAGE_PR_COUNT_THREAD_LOCK:
-        if _TRIAGE_PR_COUNT_THREAD is not None and _TRIAGE_PR_COUNT_THREAD.is_alive():
+        if (
+            _TRIAGE_PR_COUNT_THREAD is not None
+            and _TRIAGE_PR_COUNT_THREAD.is_alive()
+            and not _TRIAGE_PR_COUNT_DONE.is_set()
+        ):
             logger.warning("Could not count the open triage pull requests: an earlier count is still waiting on the forge")
             return None
+        _TRIAGE_PR_COUNT_DONE = done
         _TRIAGE_PR_COUNT_THREAD = threading.Thread(target=_list, name="triage-pr-count", daemon=True)
         _TRIAGE_PR_COUNT_THREAD.start()
     try:

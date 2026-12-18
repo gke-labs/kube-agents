@@ -15859,6 +15859,22 @@ class TestIncidentTriagePullRequestLimit(unittest.TestCase):
         with patch.object(session_kv_server, "TRIAGE_PR_COUNT_TIMEOUT_S", 0.05):
             self.assertEqual(self.decide("k8s-evt-1", "api-0")[0], False)
 
+    def test_a_count_that_has_its_answer_does_not_hold_the_next_one(self):
+        """A thread that answered is only exiting: the next count starts rather than read it as waiting."""
+        exiting = threading.Event()
+        self.addCleanup(exiting.set)
+        lingering = threading.Thread(target=exiting.wait, args=(5,), daemon=True)
+        lingering.start()
+        answered = threading.Event()
+        answered.set()
+        with patch.object(session_kv_server, "_TRIAGE_PR_COUNT_THREAD", lingering), \
+                patch.object(session_kv_server, "_TRIAGE_PR_COUNT_DONE", answered):
+            self.assertEqual(self.decide("k8s-evt-1", "api-0"), (True, None))
+        # Still waiting on the forge (no answer yet): the next count is held.
+        with patch.object(session_kv_server, "_TRIAGE_PR_COUNT_THREAD", lingering), \
+                patch.object(session_kv_server, "_TRIAGE_PR_COUNT_DONE", threading.Event()):
+            self.assertEqual(self.decide("k8s-evt-2", "web-2")[0], False)
+
     def test_a_count_still_waiting_on_the_forge_holds_the_next_one_uncounted(self):
         """One count thread at a time: the next claim does not start a second."""
         release = threading.Event()
