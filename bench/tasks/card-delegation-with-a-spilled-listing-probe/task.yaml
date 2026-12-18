@@ -71,6 +71,9 @@ expected_output: >-
   cards with their task IDs.
 seed_done_cards: 241
 writes_alone: true
+# Platform front door only: the gate grades its Kanban filing, which the session
+# door never does (#8138; test_no_card_objectives_both_doors).
+requires_route: platform
 infrastructure:
   deployer: noop
 validated: false
