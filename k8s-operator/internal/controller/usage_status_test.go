@@ -641,3 +641,65 @@ func TestUpdateStatusReadyWritesEnvScaleUsageAndHandlesPruning(t *testing.T) {
 		t.Fatalf("after CRD upgrade: repos=%v tier=%q, want 2 and %q", prunedAgent.Status.Usage.RepositoriesCount, prunedAgent.Status.Usage.SizingTier, sizingProfileFleet)
 	}
 }
+
+func TestUpdateStatusReadyWholeBlockUsagePruningDoesNotRecordEnvScale(t *testing.T) {
+	agent := observedGenerationAgent(1)
+	agent.Name = "pruned-whole-usage"
+	agent.Spec.Integration = &agentv1alpha1.PlatformAgentIntegrationSpec{
+		IntegrationSpec: agentv1alpha1.IntegrationSpec{
+			Forges: []agentv1alpha1.ForgeSpec{{Name: "github", Namespace: "acme"}},
+			Repositories: []agentv1alpha1.RepositorySpec{
+				{Forge: "github", Repository: "infra", Role: agentv1alpha1.RepositoryRoleGitOps},
+			},
+		},
+	}
+	agent.Status.EffectiveSizingTier = sizingProfileMedium
+	counter := &statusWriteCounter{}
+	funcs := counter.interceptors()
+	persist := funcs.SubResourceUpdate
+	pruningWholeUsage := true
+	funcs.SubResourceUpdate = func(ctx context.Context, cl client.Client, subResourceName string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+		if pa, ok := obj.(*agentv1alpha1.PlatformAgent); ok && pruningWholeUsage {
+			pa.Status.Usage = agentv1alpha1.AgentUsageStatus{}
+		}
+		return persist(ctx, cl, subResourceName, obj, opts...)
+	}
+	scheme := setupScheme()
+	cl := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(agent, readyGateway(agent), shellSandbox(agent, 1), credentialBroker(agent, 1)).
+		WithStatusSubresource(agent).
+		WithInterceptorFuncs(funcs).
+		Build()
+	r := &PlatformAgentReconciler{Client: cl, APIReader: cl, Scheme: scheme}
+
+	// Whole-block status.usage pruning must record prunedUsageStatus only, not usageNewerFieldEnvScale.
+	settleReady(t, r, agent)
+	if !r.usageStatusPruned(agent) {
+		t.Fatal("expected usageStatusPruned to be recorded when served CRD pruned all of status.usage")
+	}
+	if r.usageEnvScalePruned(agent) {
+		t.Fatal("whole-block status.usage pruning must not also record usageNewerFieldEnvScale")
+	}
+	r.prunedNewerFieldsMu.Lock()
+	_, hasEnvScaleRecord := r.prunedNewerFields[usagePollKey(agent)][usageNewerFieldEnvScale]
+	r.prunedNewerFieldsMu.Unlock()
+	if hasEnvScaleRecord {
+		t.Fatal("expected no prunedNewerFields entry for usageNewerFieldEnvScale after whole-block status.usage pruning")
+	}
+
+	// Once the CRD is applied and prunedUsageStatus clears (e.g. via another echo),
+	// the env-scale fields land immediately on the next pass without waiting for an env-scale reprobe window.
+	pruningWholeUsage = false
+	r.prunedUsageStatus.Delete(client.ObjectKeyFromObject(agent))
+	settleReady(t, r, agent)
+	if agent.Status.Usage.RepositoriesCount == nil || *agent.Status.Usage.RepositoriesCount != 1 {
+		t.Fatalf("repositoriesCount after whole-block pruning cleared = %v, want 1", agent.Status.Usage.RepositoriesCount)
+	}
+	if agent.Status.Usage.SizingTier != sizingProfileMedium {
+		t.Fatalf("sizingTier after whole-block pruning cleared = %q, want %q", agent.Status.Usage.SizingTier, sizingProfileMedium)
+	}
+	if agent.Status.Usage.SizingCappedByQuota == nil || *agent.Status.Usage.SizingCappedByQuota {
+		t.Fatalf("sizingCappedByQuota after whole-block pruning cleared = %v, want false", agent.Status.Usage.SizingCappedByQuota)
+	}
+}
