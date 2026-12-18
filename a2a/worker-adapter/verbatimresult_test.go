@@ -414,6 +414,11 @@ const (
 	// TestTheChildsSealCommandIsTheOneTheWorkerReturnsVerbatim holds the
 	// prompt to it.
 	auditSealCmd = "python3 " + testAuditScript + " record --audit compliance-audit --file /tmp/fleet-audit-record.json --from-manifest /tmp/fleet-audit-manifest.json --cluster p1/us-central1/c1 --seal"
+	// auditCollectCmd is the seal that collects its own cluster (#10252,
+	// I-839): the form the prompts switch to a release after this one. Both
+	// qualify until then; the --from-manifest form goes a release after the
+	// switch, and its records vouch for nothing meanwhile (no stamp).
+	auditCollectCmd = "python3 " + testAuditScript + " record --audit compliance-audit --file /tmp/fleet-audit-record.json --collect --cluster p1/us-central1/c1 --seal"
 )
 
 // shippedVerbatim is the allowlist file the worker image ships.
@@ -437,11 +442,13 @@ func shippedVerbatim(t *testing.T) *VerbatimResults {
 func TestTheShippedAllowlistQualifiesOnlyTheExactSeal(t *testing.T) {
 	v := shippedVerbatim(t)
 	for name, cmd := range map[string]string{
-		"the drift record":         driftCmd,
-		"the retrospective review": retroCmd,
-		"the compliance seal":      auditSealCmd,
-		"the ai-security seal":     strings.Replace(auditSealCmd, "compliance-audit", "ai-security-audit", 1),
-		"a domain-scoped project":  strings.Replace(auditSealCmd, "p1/", "example.com:p1/", 1),
+		"the drift record":                driftCmd,
+		"the retrospective review":        retroCmd,
+		"the compliance seal":             auditSealCmd,
+		"the ai-security seal":            strings.Replace(auditSealCmd, "compliance-audit", "ai-security-audit", 1),
+		"a domain-scoped project":         strings.Replace(auditSealCmd, "p1/", "example.com:p1/", 1),
+		"the collecting seal":             auditCollectCmd,
+		"the collecting ai-security seal": strings.Replace(auditCollectCmd, "compliance-audit", "ai-security-audit", 1),
 	} {
 		got := v.match(cmd)
 		if got == nil {
@@ -466,6 +473,10 @@ func TestTheShippedAllowlistQualifiesOnlyTheExactSeal(t *testing.T) {
 		"a cluster with a slash":    strings.Replace(auditSealCmd, "p1/us-central1/c1", "p1/us-central1/c1/x", 1),
 		"the model's echo":          "echo " + testAuditPrefix + `{"digest":"0"}`,
 		"a printf of a record":      "printf '" + testAuditPrefix + "{}\\n'",
+		"collect and a manifest":    strings.Replace(auditCollectCmd, " --collect", " --collect --from-manifest /tmp/fleet-audit-manifest.json", 1),
+		"collect, another record":   strings.Replace(auditCollectCmd, "/tmp/fleet-audit-record.json", "/tmp/other.json", 1),
+		"collect without the file":  strings.Replace(auditCollectCmd, " --file /tmp/fleet-audit-record.json", "", 1),
+		"collect after the cluster": "python3 " + testAuditScript + " record --audit compliance-audit --file /tmp/fleet-audit-record.json --cluster p1/us-central1/c1 --collect --seal",
 	} {
 		if got := v.match(cmd); got != nil {
 			t.Errorf("%s: %q qualifies under %+v, want it not to", name, cmd, *got)
