@@ -84,13 +84,19 @@ func chatChannelOf(key string) string {
 type chatChannelState struct {
 	open bool
 	at   time.Time
+	// undated is set by a record that says the channel is private but not
+	// when (a zero OpenAt): it closes the channel whatever newer records
+	// say, so a record that lost its time can only hide titles.
+	undated bool
 }
 
 // chatChannelStates is each channel's open state as recs last saw it: the
 // Open of its record placed most recently, so a turn in a new thread of a
 // channel made private closes every older thread of it too. A tie reads as
-// not open. A channel with no turn since keeps its last state until its
-// records are reaped; the state is the records', so it survives a restart.
+// not open, and so does any record saying private with no time
+// (chatChannelState.undated). A channel with no turn since keeps its last
+// state until its records are reaped; the state is the records', so it
+// survives a restart.
 func chatChannelStates(recs []*SessionRecord) map[string]chatChannelState {
 	out := map[string]chatChannelState{}
 	for _, rec := range recs {
@@ -104,11 +110,14 @@ func chatChannelStates(recs []*SessionRecord) map[string]chatChannelState {
 		cur, seen := out[ch]
 		switch {
 		case !seen || rec.OpenAt.After(cur.at):
-			out[ch] = chatChannelState{open: rec.Open, at: rec.OpenAt}
+			cur.open, cur.at = rec.Open, rec.OpenAt
 		case rec.OpenAt.Equal(cur.at) && !rec.Open:
 			cur.open = false
-			out[ch] = cur
 		}
+		if !rec.Open && rec.OpenAt.IsZero() {
+			cur.undated = true
+		}
+		out[ch] = cur
 	}
 	return out
 }
@@ -121,7 +130,7 @@ func chatChannelOpen(rec *SessionRecord, states map[string]chatChannelState) boo
 	if !ok {
 		return rec.Open
 	}
-	return st.open
+	return st.open && !st.undated
 }
 
 // titleChatConversation gives a chat conversation that may carry a title

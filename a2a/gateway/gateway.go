@@ -267,8 +267,8 @@ func (g *Gateway) startFresh(ctx context.Context, rec *SessionRecord, promptID s
 // next message's mint would not put back: a "/session" opt-in where the default
 // route is not the session route, and a console conversation's owner (#9208),
 // whatever the route. The fresh record carries those, the conversation's kind
-// and where its adapter placed it (Channel, Open), and a new context, and
-// nothing else: not its title, which the next qualifying ask sets again.
+// and where its adapter placed it (Channel, Open, OpenAt), and a new context,
+// and nothing else: not its title, which the next qualifying ask sets again.
 // Without an owner kept, the next verified turn on the key, by anyone, would
 // own it. A record a racing message minted first is left as it is.
 func (g *Gateway) keepOptIn(ctx context.Context, old *SessionRecord) {
@@ -283,6 +283,7 @@ func (g *Gateway) keepOptIn(ctx context.Context, old *SessionRecord) {
 		Kind:         old.Kind,
 		Channel:      old.Channel,
 		Open:         old.Open,
+		OpenAt:       old.OpenAt,
 		LastActivity: time.Now().UTC(),
 		Owner:        old.Owner,
 	}

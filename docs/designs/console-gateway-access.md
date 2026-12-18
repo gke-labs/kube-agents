@@ -1180,6 +1180,8 @@ What a reviewer should weigh, stated without softening:
    signal to build on) are untitled while the gateway's `titlePrivateChannels` switch is off, its
    default until that is decided. A channel's state is the newest any of its threads' turns
    reported: a turn in a new thread of a channel made private hides every older thread's title.
+   `/new` keeps a thread's last word on its channel and when it was given, and a thread that says
+   private with no time keeps the channel closed.
    A channel with no turns since keeps its last known state until its records are reaped. A Slack
    `im` or `mpim`, a Google Chat `DIRECT_MESSAGE` or `GROUP_CHAT`, a Teams personal or group chat,
    a Discord DM, and anything an adapter can't place (a legacy Google Chat `ROOM`) never get one.
