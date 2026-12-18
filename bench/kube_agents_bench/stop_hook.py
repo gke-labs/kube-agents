@@ -52,8 +52,9 @@ before the stop lands has nothing mid-turn to stop: :data:`STOP_ENTRY` is
 
 :data:`CARD_WAIT_DIRECTIVE` stops a turn while it holds for the cards it
 filed (#5407). Console, MCP and A2A door turns hold until their cards settle
-(``waitsForCardsInTurn`` in ``a2a/hermes-bridge``), and inject turns no longer
-do, so this ask is sent through the gateway's A2A door, whatever the lane's
+(``waitsForCardsInTurn`` in ``a2a/hermes-bridge``), as does a session's single
+delegated child, and an inject turn on the platform agent no longer
+does, so this ask is sent through the gateway's A2A door, whatever the lane's
 ``AGENT_TRANSPORT`` (:mod:`a2a_door`). The stop is the door's ``tasks/cancel``
 on the task, which is how an A2A caller stops one. Once the harness sees a card
 on the board while the task is still ``working``, it sends the cancel; the

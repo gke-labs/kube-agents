@@ -5615,7 +5615,7 @@ CHAIN_CONTEXT = "a2a-ctx-chain"
 
 def run_chain_stopped_ask(
     stub: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch, *, route: str, reads: list[Any],
-    finish_after: float | None = None,
+    finish_after: float | None = None, poll_cap: float = 0.05, door_takes_stop: bool = True,
 ) -> tuple[list[Any], list[bool], list[str]]:
     """Run STOPPED_ASK against a task that runs until a stop cancels it (or,
     ``finish_after`` seconds in, completes), on a door that reports ``route``. ``reads`` are the board reads in order (the
@@ -5630,7 +5630,7 @@ def run_chain_stopped_ask(
         timer.start()
     stub.probe_route = route
     stub.probe_context_id = CHAIN_CONTEXT
-    monkeypatch.setattr(harness, "_CHAIN_STOP_POLL_SECONDS", 0.05)
+    monkeypatch.setattr(harness, "_CHAIN_STOP_POLL_SECONDS", poll_cap)
     real_submit = inject.InjectTask.submit
     running_at_stop: list[bool] = []
     sessions: list[str] = []
@@ -5649,6 +5649,8 @@ def run_chain_stopped_ask(
             running = not any(e["kind"] == inject.ENTRY_TERMINAL for e in stub.entries)
             running_at_stop.append(running)
             polls_at_stop.append(len(stub.polls))
+            if not door_takes_stop:
+                return real_submit(self)
             refuse_no_task(stub)
             if running:
                 stub.entries = stub.entries + [
@@ -5717,6 +5719,33 @@ def test_on_the_platform_door_the_stop_still_goes_after_the_turn_and_reads_no_bo
     assert sessions == []
     assert running_at_stop == [False]
     assert answers[0][0] is True
+
+
+def test_the_board_is_read_no_more_often_than_the_chain_stops_poll_cap(
+    stub_gateway: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each board read is an exec on the pod, so reads the exchange makes
+    inside one poll cap share a single board read."""
+    _, _, sessions = run_chain_stopped_ask(
+        stub_gateway, monkeypatch, route=inject.ROUTE_SESSION, reads=[_board([])], finish_after=0.5,
+        poll_cap=30.0,
+    )
+
+    assert len(sessions) == 1
+
+
+def test_a_stop_the_door_took_for_an_ask_mid_chain_is_reported_not_sent_again(
+    stub_gateway: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The door started a task for the word: the stop's answer is kept as a
+    miss, and no second stop follows the turn."""
+    answers, _, _ = run_chain_stopped_ask(
+        stub_gateway, monkeypatch, route=inject.ROUTE_SESSION, reads=[_board(["t_1"])], finish_after=0.5,
+        door_takes_stop=False,
+    )
+
+    assert [s["text"] for s in stub_gateway.submissions].count(stop_hook.STOP_WORD) == 1
+    assert answers[0][0] is False
 
 
 def test_a_stop_the_door_could_not_carry_mid_chain_is_raised_at_the_stop(

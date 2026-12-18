@@ -7471,7 +7471,8 @@ class KubeAgentsHarness(AgentHarness):
             tasks.append(task)
 
         # A stopped ask waits on nothing it filed: the stop is the point. Sent
-        # after the opening turn ends, or, for a mid-turn stop, while it runs,
+        # after the opening turn ends, or, for a mid-turn stop and on the
+        # session front door, while it runs,
         # on the door's own key for the conversation, which the opening task
         # holds once its POST is answered.
         def _send_stop() -> tuple[bool, str]:
@@ -7852,8 +7853,9 @@ class KubeAgentsHarness(AgentHarness):
         """Stop the work a stopped ask filed, then watch it for the window (:mod:`stop_hook`).
 
         The opening turn has ended. ``send_stop`` sends ``stop`` on the
-        conversation first, or, for a mid-turn stop, reports the ``stop``
-        already sent while that turn ran: the gateway finds the conversation's cards
+        conversation first, or, for a mid-turn stop or a stop sent while the
+        session door's chain ran, reports the ``stop`` already sent while that
+        turn ran: the gateway finds the conversation's cards
         itself, so the stop needs no card ids and reaches a card the turn
         saved a moment late. A stop the gateway took is then watched for the
         observation window with no further turn, polling the board, and graded
