@@ -4,8 +4,9 @@
 6.4's shared listing and section 7's incident pull request count are built, each less the parts
 section 15 lists, and so are the issue poll's
 walk and its one listing on the per-repository path (sections 7 and 6.3), the batch verb of section
-6.1, which no job calls yet,
-and the lag and listing-age series of section 9; nothing else in this document is. It extends
+6.1 with section 6.6's per-repository answers, which no job calls yet,
+the lag and listing-age series of section 9, and the web console of section 8, as section 8.1
+describes it; nothing else in this document is. It extends
 section 6 of [`version-control-support.md`](version-control-support.md), which
 owns the `forges` and `repositories` lists, and it changes five statements of
 [`proposal-outcome-readings.md`](proposal-outcome-readings.md), listed in section 6.4.
@@ -214,14 +215,14 @@ console would then fail to start. The chart renders that variable
 
 A console that has a Kubernetes client, which is the default
 (`webConsole.environment.enabled: true`), already reads the list from the PlatformAgent while it
-runs. This design has it read the list from there at start as well, and the chart stops rendering
-the variable for it. A console without a client (`webConsole.environment.enabled: false`) has no
+runs, on each request for the list. This design has it take the list from there only, and the chart
+stops rendering the variable for it. A console without a client (`webConsole.environment.enabled: false`) has no
 other source, so the chart keeps the variable for that setup only, and refuses to render a list
 too large for it with a message that names the setting.
 
-The web console also has two caps of 50 entries of its own, `maxGitOpsRepos` in
-`a2a/cmd/web-console/main.go` and `maxRepositoriesCount` in `repositories.go`. Section 8 raises
-both with the list.
+The web console had two caps of 50 entries of its own, one on the list read from the variable and
+one on a save. One constant of 2,000, `maxRepositoriesCount` in
+`a2a/cmd/web-console/repositories.go`, has replaced both (section 8.1).
 
 ## 5. One forge-call budget
 
@@ -424,8 +425,9 @@ REST calls.
 declared repositories and what it wants from each, in one of the shapes below. The provider
 answers it with as few combined requests as the forge's scoring allows, in batches whose size is
 a constant per provider and per shape, set under the measured cut-off (a refused request still
-costs a call). A provider without a combined request answers the same verb with one call per
-repository, so callers have one code path.
+costs a call). For every shape but `issues-unlabelled` a provider without a combined request
+answers the same verb with one call per repository, so callers have one code path; section 6.6
+has that one.
 
 Three rules keep it within what the broker already enforces:
 
@@ -434,8 +436,9 @@ Three rules keep it within what the broker already enforces:
   carries rows for those repositories only;
 - the token must be able to read every repository in a batch, so on GitHub a batch is one
   repository;
-- a request asks for one shape out of four: issues updated since a time, open issues carrying a
-  label, open proposals the install authored, or the head revision. The first three return a
+- a request asks for one shape out of five: issues updated since a time, open issues carrying a
+  label, open issues carrying none of a list of labels, open proposals the install authored, or
+  the head revision. The first four return a
   small fixed number of rows per repository (5 by default), most recently updated first. A
   repository's answer is complete when it holds fewer rows than the number asked for. When it
   holds exactly that number there may be more, and that repository gets one ordinary paged
@@ -446,6 +449,12 @@ The verb is `batch-list`
 answer). It is a library verb, served to the shell role alone, and every repository it names must
 be a managed one: no single-repository read but `snapshot` and `clone` serves a context or a
 project repository, so the verb does not either.
+
+One repository does not fail a request. A repository the forge has no answer for, because it is
+gone or the token cannot read it, is answered `missing: true` in its own entry, and the others
+answer. A caller that wants the saving alone sends `combined: "only"`, and a repository on a forge
+with no combined request is then answered `combined: false` at no forge call. Section 6.6 has the
+reasons and the upgrade order.
 
 ### 6.2 Using the "not modified" answer (GitHub)
 
@@ -516,6 +525,10 @@ with a row in the second gets one ordinary listing of its open issues in the sam
 resolver chooses from the whole set as it does today, and the repository keeps getting that
 listing for as long as the resolver leaves eligible issues there untaken. Which repositories those
 are is kept in the poll's position file, with each repository's time T (section 5).
+
+The batch verb has since gained a shape for the poll's second question itself, "open issues that
+carry none of the skip labels" (`issues-unlabelled`). Section 6.6 describes it. The poll does not
+call it yet.
 
 ### 6.4 Jobs that ask the same question share one answer
 
@@ -811,11 +824,107 @@ requests against 135, and at six runs an hour that is about 1.9 calls an hour fo
 Each shape is its own request: the issue shapes are sent by the poll in the agent, the proposal
 shape by the broker's refresh.
 
+### 6.6 What the batch verb needs before a job calls it
+
+The batch verb of section 6.1 was built with no caller. Four things stood between it and the
+first job. They are changed together, and no job is moved onto the verb in the same change.
+
+**One repository must not fail the request.** A combined request names up to 14 projects, and a
+job sends several in one broker request. Before, a project GitLab answered null for failed the
+whole request with a 404, after the earlier combined requests were spent. On an install with
+2,000 repositories one deleted project, or one the token lost access to, would have stopped every
+pass of every job that names it. Now that repository's entry is `missing: true` and the others
+answer. On the per-repository path the forge's not-found (404) and forbidden (403) answers become
+the same entry. A rate limit, a refused credential and a forge that does not answer still fail the
+whole request: the next repository would meet the same refusal, and the job has to wait, not skip.
+A job treats a missing entry as it treats a repository its per-repository call cannot read: it
+skips it in this pass and does not count it as a repository with nothing in it.
+
+The managed list still decides what may be named. The broker's HTTP layer refuses a name outside
+it before the verb is entered, with one answer for every such name, and asks no forge. `missing`
+is therefore never said of a repository outside the list, and it cannot be used to learn whether
+one exists.
+
+**The broker's own jobs could not send a combined request.** The readings sweep and the refresh
+of the shared listing reach a forge through a read transport of their own
+(`sweep_transport_for`), and it was built without the forge's GraphQL endpoint, so a combined
+request from a job would have been refused inside the broker. It is now built with the endpoint
+where the forge declares one: the same host, the same token, and the same CA and deadline
+settings as before. A forge that declares none (Gitea) is unchanged. GitHub's read transport is
+unchanged too: GitHub has no combined request.
+
+**A caller could not ask for the saving alone.** On a forge with no combined request the verb
+costs one call for each repository, which is what the job's own per-repository path costs. That
+path also pages, and is where the "not modified" answer of section 6.2 would save calls, so a job
+that calls the verb for every repository gains nothing there and can lose both. With `combined: "only"` in the request, a repository on such a
+forge is answered `combined: false` and the forge is not asked. The job then reads that
+repository as it does today.
+
+**The poll's second question had no shape.** The issue poll asks each repository for open issues
+that carry none of its skip labels: that is the new work (section 6.3). The four shapes could not
+ask it, so the poll would have needed one ordinary listing for every repository with activity.
+The new shape, `issues-unlabelled`, asks it: open issues carrying none of the labels in
+`excludeLabels` (1 to 10 names), most recently updated first, `rows` rows a repository. The poll
+learns for each repository whether such an issue exists, and gets the rows it ranks. On GitLab it
+is `issues(state: opened, not: {labelName: $labels})`, with the names sent as one variable.
+Measured on gitlab.com: an issue carrying any one of the names is left out, and a request scores
+as the other issue shapes do (3, plus 16 for each project, at 20 rows, with 1 to 10 names), so a
+combined request names 13 projects.
+
+Only a combined request answers this shape. GitHub's and Gitea's issue listings have no filter
+for "none of these labels", and a per-repository call that filtered in the broker could return a
+page with every row dropped, so the verb has no per-repository call for it. A forge with no
+combined request refuses the shape with 501 before any call; under `combined: "only"` its
+repositories are answered `combined: false`. The poll keeps its per-repository path there.
+
+A self-managed GitLab from before the negated label filter refuses the request when it checks
+it. The broker answers that with 501 `FORGE_FILTER_UNSUPPORTED`, a code of its own, so the poll
+can tell it from a rate limit or a refused credential, stop asking the shape of that forge, and
+list each repository as it does today.
+
+Limits:
+
+- A request that a forge refuses part of the way through returns none of the answers that came
+  before the refusal. A job that must not lose them names at most one combined request's worth of
+  repositories in a request (11 to 14 on GitLab, by shape).
+- `missing` does not say whether the repository is gone or unreadable. GitLab does not say, and a
+  forge's 404 for a private repository means either.
+- A request that names a GitLab too old for the new shape's filter is refused whole with its
+  own code (above), and the job reads those repositories one by one. The broker recognises that
+  refusal by the forge's wording, within the first five error strings the transport keeps of the
+  forge's answer (`_http_detail` in `providers/transport.py`). A filter error behind them is
+  answered as any refused combined request is, with 502 `FORGE_CALL_FAILED`: still the whole
+  request, and the job cannot tell it from another fault of the forge.
+- A combined request needs one token that reads every repository in it. Each provider that
+  declares a size holds one stored token for the whole forge, and the broker cuts requests within
+  one forge, so a request never spans two credentials.
+- `updated` in a batch row is to the second on GitLab, and to the millisecond in `issue-list` and
+  `proposal-list`. A job that compares a batch row with a kept row from the per-repository path
+  must compare times, not text. The place for that is the job's own comparison (the shared
+  listing's "changed since" check, the poll's `since`), in the change that moves the job.
+
+Upgrade order. The verb has no caller yet, so this change alone alters no job. For the changes
+that follow:
+
+- A new job on an older broker. The older broker ignores `combined` and has no `missing`. The job
+  tells by the answer: a broker that read `combined: "only"` sends it back at the top level of
+  the answer, and an older one does not. On the older broker every entry is still a correct
+  answer, each repository of a forge with no combined request cost one call, and a null project
+  fails the request with a 404 `REPOSITORY_NOT_FOUND`. The job falls back to its per-repository
+  path for that pass in both cases. The older broker does not know the new shape: it refuses an
+  `issues-unlabelled` request with a 400 that carries no code ("shape must be one of ..."), with
+  or without `combined: "only"`, and the job falls back to its per-repository path.
+- An older job on a new broker. No older job calls the verb.
+- The broker's own jobs run inside the broker image, so the read transport and the verb change
+  together there.
+- The operator, the console and the chart are not touched.
+
 ## 7. Each job after the change
 
 **Issue poll.** Every 10 minutes, priority 2, over the managed repositories, as section 6.3
 describes. On GitLab it is two batch shapes and a follow-up listing for each repository with new
-activity. Elsewhere it is one listing of open issues per repository, five repositories at a time,
+activity; section 6.6 adds a shape that asks the poll's second question directly, which the poll
+does not call yet. Elsewhere it is one listing of open issues per repository, five repositories at a time,
 with a saved position and a time limit of 8 minutes a run. At the measured 0.8 to 1.4 seconds a
 call that is 1,700 to 3,000 calls a run, so on such a forge the quota and not the clock sets the
 lag at 800. The walking run's timeout is a fixed 585 seconds (`RESOLVER_TIMEOUT_S`): that limit,
@@ -1122,6 +1231,46 @@ priority 4.
 **On-demand scans over every repository.** Unchanged in shape, priority 4, with a saved position.
 Named with a repository they are priority 1.
 
+**Post-merge follow-ups.** The `post-merge-check` job runs every 5 minutes. For a fix that merged on
+its own and is still broken it runs the step-down in the shell sandbox: a revert pull request and,
+with auto-merge on, a deny rule. A step-down that fails is run again on later runs, 5 attempts in
+all, and then the fix gets one comment that says the step-down stopped. Every failure used to count
+as an attempt. A forge that refused for rate limit for 20 minutes used all 5, and the revert was
+never opened.
+
+A rate-limit refusal no longer uses up an attempt. The step-down script answers
+`code: FORGE_RATE_LIMITED` when rate-limit refusals were the only failures of its run. The job reads
+the code, never the message text. It leaves the count of attempts as it was, keeps the answer in the
+record's `followup_detail` column, and runs the record again on the next run, 5 minutes later.
+Nothing is tried twice inside one run. The offer of auto-merge runs through the same code and follows
+the same rule.
+
+A refusal that carries a time to try again is honoured: the script answers it as `retryAt` (epoch
+seconds) and the job does not run the record before it. No refusal on this path carries a time
+today. Only the broker's hold names one (`retry_at`); the step-down's calls name no job, so they are
+priority 1 and the broker never holds them, and a refusal by the forge itself reaches the sandbox
+with the code and no time. Until the broker passes the forge's own wait on, the wait is the next
+run.
+
+Two rules keep the refused records from costing the others. A run acts on at most 20 records,
+newest first. Records whose last answer was a rate-limit refusal are run after all the others in the
+run, so they cannot fill the 20 ahead of an older record that would succeed. And after one
+follow-up is refused for rate limit, the other records of the same repository are not run in that
+run: they stay as they were, with no attempt counted, and the refusing forge gets one follow-up a
+repository a run. Each refusal by the forge makes the broker hold the background jobs for longer
+(section 5), so fewer refused calls also means a shorter hold. Two repositories that share one quota
+are still asked once each.
+
+The limits stay. A failure of any other kind, or a run with one rate-limit refusal and one other
+failure, counts as an attempt, and 5 of them end the step-down. An outcome more than 1 day old is
+given up with the comment whatever the count, so a forge that refuses all day costs at most 289
+runs for one fix. A time to try again that lies past that day does not move the day's end.
+
+No table changes and nothing is migrated. The agent image and the sandbox image can roll in either
+order. A sandbox script from before this change reports no code, so the job counts every failure
+as it did. A new sandbox script under an agent from before this change adds two keys the job does
+not read, and every failure counts as it did.
+
 **Preflight printout.** `gitops_preflight.py` prints the whole managed list in three places: the
 `REGISTERED:` line of its default form, the `(registered: ...)` part of the refusal that `--repo`
 gives for a name that is not registered, and the `MANAGED:` and `CONTEXT:` lines of `--list`. The
@@ -1136,9 +1285,110 @@ state from a recorded `--list` call today, so in the same build pull request it 
 from the default and `--repo` forms as well. This is a change to text the model reads, so that
 pull request carries an eval case (section 12).
 
+**Preflight and a rate limit.** `gitops_preflight.py --repo <name>` sends one read through the
+broker to learn whether the repository answers. The read names no job, so it is priority 1: the
+broker never holds it, and only the forge can refuse it for rate limit. Such a refusal used to end
+the check at once with the `BROKER_UNAVAILABLE` line, which tells the agent to block the card for
+a person's input, though a rate limit needs a wait and no person. The script now waits 60 seconds
+and sends the same read once more, and prints the line for the second answer, whatever that answer
+is. The refusal carries no time to wait when it reaches the sandbox, so the wait is fixed: 60
+seconds is what GitHub asks for a refusal that names no time, and it is the broker's first hold
+after one. There is one more read and never a third, because each refused read lengthens the hold
+the broker puts on priorities 2 to 4. The terminal tool ends a command at 180 seconds, so the wait
+starts only when it and a second read that takes its full 60 seconds would still end within 170
+seconds of the script's start; otherwise the script answers at once as before. No printed line and
+no instruction text changes. What stays as it was: a rate limit that lasts longer than the wait,
+such as a used-up hourly quota, still prints `BROKER_UNAVAILABLE` and blocks the card for a person.
+Ending that needs a new line and new instruction text, which the model reads, and so an eval case.
+The script runs from the sandbox image, so the change arrives with that image alone and needs no
+upgrade order. An install whose operator does not yet set the terminal's limit to 180 seconds runs
+its terminal at 60 seconds, and there a wait is cut by the terminal before the line prints.
+
+### Answers that print one row for each repository
+
+Some scripts print one row for each repository into text the model reads, the quiet repositories
+included. At 2,000 repositories that is tens to hundreds of kilobytes in one answer. It costs
+tokens, and the rows that matter are harder to find among the rest. One rule covers these answers:
+
+- A list of 50 repositories or fewer prints exactly what it printed before, byte for byte. The
+  number is a named constant in each script (`FULL_LIST_MOST`).
+- Over 50, every repository that needs attention is still printed, however many there are.
+  Nothing is capped, paged or dropped. Only the rows that say "nothing to do here" give way to one
+  count, with the totals beside it, for example "2,000 repositories checked, 120 need attention;
+  1,880 repositories checked and quiet".
+- `--all-repositories` prints every row as before, for when the agent or a person needs every name.
+- The script still checks every repository. Only the printed text changes.
+- A row counts as quiet only when it plainly says there is nothing to do. An error, a repository
+  that was skipped or not read, a warning and a partial read are all attention rows.
+- An answer a program parses is not changed unless every reader changes with it.
+
+The count is on the rows of the answer, not on the install's `managed_repos` length, so an answer
+that also covers context repositories counts those rows too.
+
+**Issue poll, the plain form.** `resolver.py poll` without `--walk` is what the
+`github-issue-resolver` skill has the model run. Its `NO_ISSUES` answer carried `managed_repos`,
+every name, and any answer carried `untracked_repos` when there were some: every repository on a
+forge with no issue tracker or no labels. Over 50 both are left out and `repository_summary` takes
+their place: `checked`, `need_attention`, `quiet`, `untracked`, and `line`, the same in words with
+the flag named. `unreachable_repos`, `refusals` and `errors` are attention rows and keep every entry, so an
+answer in which all 2,000 repositories refused is as long as before (about 310 KB). A quiet answer
+at 2,000 goes from about 60 KB to under 1 KB. The answer that found an issue never carried
+`managed_repos`; it gains the summary, about 400 bytes, and loses `untracked_repos`. That answer
+names one issue, and other repositories may hold more, so its summary does not call the others
+quiet: it has `not_named` where the other answers have `quiet`, and its line says they answered
+and may hold other open issues. The walking
+poll (`--walk`) is read by `github_scan_gate.py`, a program, which reads `status`,
+`unreachable_repos`, `walk` and the issue's fields; its answer is unchanged at any size. The skill
+text says what the summary is, that a count of quiet repositories is not a fault, and when to add
+the flag.
+
+Upgrade order for the poll: the model runs the script from the sandbox image and reads the skill
+text from the agent image. A newer sandbox with an older agent prints the summary to a model whose
+skill text does not describe it; `line` says what it is and names the flag. An older sandbox with
+a newer agent prints every name as before, and refuses `--all-repositories` as an unknown argument
+with exit 2, which the model reads as a usage error and can drop. Neither mix changes what the gate
+does.
+
+**Runbook lookup.** `runbook_lookup.py` prints, as JSON, one `searched_repos` row for each managed
+and context repository it searched: the name, the role, the pin, the revision read and the number
+of runbooks scanned, about 186 bytes a row. `decision_memory.py runbook` prints the same result.
+The model reads both; the instructions act on `status`, `matches`, `stale` and `warnings`, and a
+match carries its own repository and revision. Over 50 rows the printed `searched_repos` keeps
+only the rows that need attention, and `searched_repos_summary` (`searched`, `need_attention`,
+`quiet`, `line`) follows it. A row needs attention when it has no revision, which means the
+repository was not read, or when any warning contains its name, which covers a path that failed
+and a pin that was refused. The name is matched anywhere in the warning, so a repository whose
+name is part of another's is kept when in doubt. `matches`, `stale` and `warnings` are never
+shortened. A quiet answer at 2,000 goes from about 372 KB to under 1 KB; an answer in which every
+repository failed is as long as before (about 442 KB). The shortening is in the two command lines
+only: `lookup_runbooks()`, the function other code calls, returns every row, and `--markdown`
+never printed the rows. When the lookup moves to the kept folder of this section, a repository
+never yet downloaded is an attention row by the same rule, as long as it is listed without a
+revision or named in a warning.
+
+Upgrade order for the lookup: as for the poll, the model runs the sandbox image's copy of the
+script and reads the agent image's instruction text. A newer sandbox with an older agent prints
+the summary, and `line` explains it. An older sandbox with a newer agent prints every row and
+refuses `--all-repositories` as an unknown argument. The Cluster Agent runs the same script and
+its instructions do not mention `searched_repos`; `line` explains the count there too.
+
+**Left as they are.** `gitops_preflight.py` has its own step (the preflight printout above), and
+a program parses its `--list` lines. The fleet audit's `start` prints `context_repos`,
+`declared_intent_repos`, `declared_intent_searched`, `declared_intent_sources` and
+`declared_intent_unsearched`: these cover the GitOps repository and the context repositories, not
+the managed list, and the worker needs every row, because `finish` requires the document's
+`declared_intent_searched` to cover every repository `start` named that the harness did not read.
+The broker's answer to `identity` with no repository is the list of managed repositories itself,
+which is the question asked. The refusals that print the whole managed list when a named
+repository is not in it (`audit_report.py`, `pr_conversation.py`, `submit_suggestion.py`,
+`gitops_workspace.resolve_repo`, and `resolver.py`'s `claim` and `transition`) are not shortened here; they have no quiet rows to count and
+need the "first 50 names and the count" form the preflight step uses. The scan gate's chat
+warnings name only repositories with a fault.
+
 ## 8. The web console
 
-- `maxGitOpsRepos` and the cap in `repositories.go` go to the CRD's limit, read from one constant.
+- The console's two caps of 50, on the list read from `GITOPS_REPOS` and on a save, go to the CRD's
+  limit, read from one constant.
 - A console with a Kubernetes client reads its list from the PlatformAgent at start instead of
   from `GITOPS_REPOS`. The chart renders that variable only for a console without a client, and
   refuses a list too large for it (section 4).
@@ -1147,6 +1397,125 @@ pull request carries an eval case (section 12).
 - The repository page gets a search box that filters by name as the user types, and pages of 25
   with a selector for 25, 50 or 100. Both live in the page; there is no install setting.
 - A save still sends the whole list, so admission still sees the whole list.
+
+### 8.1 The web console as built
+
+The console is built for a list of 2,000 repositories: its constant is 2,000. The CRD's limit is 64
+today and section 4 names 800. Another open pull request (gke-labs/kube-agents#10181) proposes
+raising the CRD's limit to 2,000; that is not decided here. Whatever the CRD's limit becomes, up to
+2,000 the console is not the reason to stop lower.
+
+**Where the list comes from.** A console with a Kubernetes client
+(`webConsole.environment.enabled: true`, the default) reads the list from the PlatformAgent on each
+request, as it did before, and the chart no longer gives it `GITOPS_REPOS`. Its pod's environment
+is a few kilobytes at any list length. The console's ServiceAccount already had `get` and `patch`
+on the one PlatformAgent, so no RBAC rule changes. A console without a client still gets
+`GITOPS_REPOS`. The chart refuses to render a list whose JSON is over 131,000 bytes for it, because
+Linux does not start a process with one environment string over 131,072 bytes. The message names
+`webConsole.environment.enabled`.
+
+When the PlatformAgent cannot be read (it is missing, the answer is not JSON, the API server is
+down), the console keeps the last list it read, or the environment's list, or an empty one, and
+every list answer carries a `notice` that says the list could not be read, and `unread: true`.
+The notice is a fixed sentence; the error of the failed read, which names the API server's
+address, goes to the console's log only.
+The page shows the notice above the list. A change that starts from such a list would write it
+back and drop what it lacks, so none is made: connect and disconnect answer 503 `list_unread`, and
+the Configure dialog turns Save off. An entry of `GITOPS_REPOS` past the limit is not read, and the console logs the
+count. On a console without a client, where that variable is the list, the notice names the count
+too; a console with a client shows the PlatformAgent's list and no such notice.
+
+**The limit.** `maxRepositoriesCount` in `a2a/cmd/web-console/repositories.go` is the one number,
+2,000, and replaces both caps of 50. The console's role cannot read the CRD, so the console cannot
+learn the limit at run time. A test reads the chart's copy of the CRD and fails when the CRD's
+`maxItems` is higher than the constant. The list answer carries the limit as `max_repositories`, so
+the page holds no second copy. While the CRD's limit is lower than 2,000, the API server refuses a
+longer list and the console shows that refusal.
+
+**A save.** A save is one merge patch of the whole list, which the API server applies whole or not
+at all. The console never saves part of a list:
+
+| Case                                                                 | Answer                      | What the user reads                                                                                         |
+| -------------------------------------------------------------------- | --------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| More than 2,000 repositories, in the page                            | No request is sent          | "The list has 2001 repositories and at most 2000 can be saved. Remove 1 and save again. Nothing was saved." |
+| More than 2,000 repositories, at the API (save or connect)           | 400 `too_many_repositories` | The same count and limit, and "Nothing was saved."                                                          |
+| More than 16 forges in the body of a save, at the API                | 400 `too_many_forges`       | The count and the limit, and "Nothing was saved."                                                           |
+| A body over 3 MiB (3,145,728 bytes)                                  | 413 `request_too_large`     | The size limit, and "Nothing was saved."                                                                    |
+| The API server refuses the patch (CRD limit, admission, object size) | 422 `save_refused`          | "The cluster refused the repository list, so nothing was saved:" and the API server's own message           |
+| The PlatformAgent cannot be read for a connect or disconnect         | 503 `list_unread`           | "The repository list could not be read from the PlatformAgent, so it was not changed. Try again."           |
+
+The body limit of a save is 3 MiB, the most the API server takes as the body of one patch. A list
+that fills it could not be stored anyway, because an object is held to about 1.5 MiB, and the
+console reads the body whole before it counts the entries, so more room would only cost memory.
+2,000 entries with names of 1,000 characters fit. Other routes keep the 64 KiB limit. The entries
+are decoded one at a time and none past the limit is kept, so a body of a million empty entries
+is counted without the entries being held in memory. The forges a save names are read the same way, up to
+16, the CRD's limit on `spec.integration.forges`; the page sends back the forges the cluster declares, so it names no more. The API server's answers 400, 403, 413 and 422 are refusals; any other failure of the
+patch, a conflict or a throttled call among them, is answered 500 `patch_failed` with the error's
+text, which the page shows after "Failed to update repositories:". The console keeps the first 4 KiB of a
+failed call's answer, so of a longer refusal the user reads the start of the API server's message,
+followed by a note that it is shortened.
+
+A save used to write every repository's category into one annotation. It now writes only a
+category the user chose that the name does not already give. A reader infers the rest, as it
+already did for a repository with no entry, so an older console reads the new annotation
+correctly. At 2,000 repositories with names of 40 characters the old form took about 110 KiB of
+the 256 KiB an object's annotations may hold together, and more with longer names.
+
+**The list API.** `GET /api/repositories` with no parameter answers the whole list, which the
+Configure dialog needs for a save. With `page` (from 1), `page_size` (1 to 100, default 25) or `q`
+(at most 200 characters) it answers one page: the entries whose name contains `q`, compared without
+case, in the list's own order, with `total`, and under `page` the page number, the page size, the
+number of pages and the number of matches. A page number past the end gives the last page. A paged
+answer leaves out the Helm values text. `GET /api/insights`, which the page reads every 30 seconds,
+carries the first 50 entries and `repositories_total`. When the gitops repository is further down
+than 50, it is put first, because the page names it as the pull request target. A list of 50 or
+fewer is carried whole and in order.
+
+**The page.** The Repositories panel asks the server for one page at a time: a labelled search box,
+Previous and Next buttons, a status line ("Page 2 of 80 · 2000 repositories") and a selector for
+25, 50 or 100 a page. The Configure dialog reads the whole list once and keeps it in memory. It
+shows one page of rows with the same controls, writes each edit to the kept list at once, and a
+save sends the kept list, so a row that is not on screen is saved as it was read. When the whole
+list cannot be read, or the server could not read the PlatformAgent for it, the dialog says so
+and turns Save off, because a save from part of the list would remove the rest. The dialog takes "whole" from the list
+answer only: a short insights answer does not show it, because that answer is as short when the
+server could not read the PlatformAgent.
+
+This differs from the bullets at the top of section 8 in four points:
+
+- "The CRD's limit, read from one constant": the constant is the console's own number, 2,000, not
+  the CRD's limit, which the console cannot read (see "The limit" above).
+
+- "At start": the console reads the PlatformAgent on each list request, as it already did while
+  running, not once at start.
+- "800 entries": the body limit of a save is 3 MiB, as above, not a figure sized for 800 entries.
+- "Both live in the page": the panel's search and pages are done by the server, so the page never
+  holds 2,000 rendered rows. The dialog's are done in the page, because the dialog must hold the
+  whole list for the save.
+
+**What the console does not do.**
+
+- The search palette, the upgrade dialog and the target list of the Submit PR dialog read the 50
+  entries of the insights answer, where they read the whole list before. The palette does not find
+  a repository past those 50. The Submit PR dialog says how many more there are, and a repository
+  picked in the Repositories panel is added to it. The upgrade dialog offers the pull request
+  path only when one of those 50 is a gitops or managed repository.
+- Each list request reads the PlatformAgent from the API server; no read is skipped because of a
+  cached copy. The console keeps the last list it read only to serve it, with the notice, when a
+  read fails.
+- Saving from the split or monorepo layout replaces the list with that layout's one to three
+  repositories, as before.
+
+**Upgrade order.** The console's image and the chart ship together, and each mix works:
+
+| Console | Chart | What happens                                                                                                                                             |
+| ------- | ----- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| new     | old   | The chart still renders `GITOPS_REPOS`. The console prefers the PlatformAgent's list and uses the variable only while the PlatformAgent cannot be read.  |
+| old     | new   | With a client, the old console gets no variable and reads the PlatformAgent on each request, as it already did. It still refuses a save of more than 50. |
+| old     | old   | A list near 1,000 entries would make the variable too large for the pod to start. The CRD's limit keeps a list far below that until the limit rises.     |
+
+A console without a client behaves the same under both charts, up to the size the variable holds.
 
 ## 9. What an operator sees
 

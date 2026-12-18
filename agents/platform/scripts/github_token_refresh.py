@@ -107,6 +107,26 @@ SWEEP_FLAG = "--sweep"
 PRINT_WRITE_FLAG = "--print-write-token"
 HOST_FLAG = "--host"
 
+#: The flag with which the broker asks for the exit codes below. Without it,
+#: every failure ends with 1, so the shell sandbox, the gateway's forward and
+#: every other caller see the status they saw before the codes existed.
+#: `credential_proxy.FORGE_CLASS_EXIT_CODES_FLAG` is the same string, kept in
+#: step by `test_credential_proxy.py`.
+CLASS_EXIT_CODES_FLAG = "--class-exit-codes"
+
+#: With CLASS_EXIT_CODES_FLAG, the exit code of a mint that failed at a step
+#: the broker tells apart: no Google identity token, no HTTP answer from the
+#: token minter, a 4xx answer from it. The broker reads the step from the code
+#: and never from this script's text, which carries the minter's answer. Every
+#: other failure ends with 1, a 5xx answer after the retries included; 2 is
+#: argparse's. `credential_proxy.FORGE_HELPER_FAILURE_CLASSES` has the same
+#: numbers, kept in step by `test_credential_proxy.py`. A failure carries its
+#: code as the attribute `exit_code`; its type and its text stay as they were,
+#: because callers in this process log both.
+EXIT_NO_IDENTITY = 3
+EXIT_MINTER_UNREACHABLE = 4
+EXIT_MINTER_REFUSED = 5
+
 #: How long one Minty request may take, how long the CLI may take to install
 #: what Minty returned, and how long gcloud may take to print an identity token.
 MINTY_REQUEST_TIMEOUT_SECONDS = 5
@@ -597,20 +617,27 @@ def broker_oidc_token() -> str:
     external_account credential at all, so without it the co-located proxy can
     reach GCP but not GitHub. Then the metadata server directly, which is what
     every other placement runs on; gcloud last, for a host with neither.
+
+    A failure of any branch carries EXIT_NO_IDENTITY as its `exit_code`,
+    which `main` ends with when the broker asked for the class codes.
     """
-    oidc_token = wif_credentials.fetch_identity_token(TOKEN_BROKER_URL)
-    if oidc_token:
-        identity_note["minted"] = "through Workload Identity Federation"
-        log("Minted the broker OIDC token through Workload Identity Federation.")
-        return oidc_token
-    configured = next((name for name in CREDENTIAL_FILE_VARIABLES if os.environ.get(name)), "")
-    if configured:
-        # Whatever that file names is the identity, not the instance's; only
-        # gcloud reads it.
-        identity_note["fell_through"] = f"{configured} names a credential file"
-        log(f"{configured} names a credential file; asking gcloud for the identity token.")
-        return gcloud_identity_token(TOKEN_BROKER_URL)
-    return metadata_identity_token(TOKEN_BROKER_URL) or gcloud_identity_token(TOKEN_BROKER_URL)
+    try:
+        oidc_token = wif_credentials.fetch_identity_token(TOKEN_BROKER_URL)
+        if oidc_token:
+            identity_note["minted"] = "through Workload Identity Federation"
+            log("Minted the broker OIDC token through Workload Identity Federation.")
+            return oidc_token
+        configured = next((name for name in CREDENTIAL_FILE_VARIABLES if os.environ.get(name)), "")
+        if configured:
+            # Whatever that file names is the identity, not the instance's; only
+            # gcloud reads it.
+            identity_note["fell_through"] = f"{configured} names a credential file"
+            log(f"{configured} names a credential file; asking gcloud for the identity token.")
+            return gcloud_identity_token(TOKEN_BROKER_URL)
+        return metadata_identity_token(TOKEN_BROKER_URL) or gcloud_identity_token(TOKEN_BROKER_URL)
+    except Exception as exc:
+        exc.exit_code = EXIT_NO_IDENTITY
+        raise
 
 
 def request_minty_token(
@@ -682,9 +709,12 @@ def request_minty_token(
                     )
                     time.sleep(delay)
                     continue
-            raise RuntimeError(
+            failure = RuntimeError(
                 f"Minty returned error (HTTP {e.code}): {error_body}"
-            ) from e
+            )
+            if http.HTTPStatus.BAD_REQUEST <= e.code < http.HTTPStatus.INTERNAL_SERVER_ERROR:
+                failure.exit_code = EXIT_MINTER_REFUSED
+            raise failure from e
         except (
             urllib.error.URLError,
             TimeoutError,
@@ -699,9 +729,11 @@ def request_minty_token(
                 )
                 time.sleep(delay)
                 continue
-            raise RuntimeError(
+            failure = RuntimeError(
                 f"Failed to connect to Minty at {TOKEN_BROKER_URL}: {e}"
-            ) from e
+            )
+            failure.exit_code = EXIT_MINTER_UNREACHABLE
+            raise failure from e
         except Exception as e:
             raise RuntimeError(
                 f"Failed to connect to Minty at {TOKEN_BROKER_URL}: {e}"
@@ -1070,6 +1102,13 @@ def main():
         "Enterprise Server host, as JSON, installing nothing; the broker keeps it in memory",
     )
     parser.add_argument(HOST_FLAG, default="", help="the GitHub Enterprise Server host to mint for")
+    parser.add_argument(
+        CLASS_EXIT_CODES_FLAG,
+        action="store_true",
+        help="end a failed mint with the exit code of the step that failed "
+        "(no identity token, no answer of the minter, a 4xx answer) instead of 1; "
+        "the broker passes it",
+    )
     args = parser.parse_args()
     try:
         if args.print_write_token:
@@ -1088,7 +1127,7 @@ def main():
                 print(r)
     except Exception as e:
         log(f"FATAL: Failed to refresh git credentials: {e}")
-        sys.exit(1)
+        sys.exit(getattr(e, "exit_code", 1) if args.class_exit_codes else 1)
 
 
 if __name__ == "__main__":

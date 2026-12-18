@@ -13,7 +13,7 @@ This page is the canonical glossary for humans. The agents carry their own trimm
 
 ### Planning Agent
 
-The conversational front door shipped in `agents/chat/` — the `default` [Hermes profile](#hermes-profile), and the only profile that receives chat ingress (Google Chat / Slack). It works out what a request actually requires, then files that work as a [kanban card](#kanban-task-delegation) for the specialist that can execute it; the available specialists are injected into every turn by its `agent_roster` plugin, and the `router` MCP tool `list_agents` re-reads the same list on demand. Progress and results reach the thread on their own: the specialist's heartbeats and the card's completion post there directly, verbatim and without waking the front door, which is woken only when a card blocks or fails. It holds no infrastructure tools of its own: it can plan and delegate, not mutate. One profile receives chat ingress and it is this one, unless the experimental [`platformFrontDoor`](/kube-agents/operator/platformagent-crd/#platformfrontdoor) flag moves the gateway to the Platform Agent, in which case this persona sees no chat at all.
+The conversational front door shipped in `agents/chat/` — the `default` [Hermes profile](#hermes-profile), and the only profile that receives chat ingress (Google Chat, Slack and Microsoft Teams). It works out what a request actually requires, then files that work as a [kanban card](#kanban-task-delegation) for the specialist that can execute it; the available specialists are injected into every turn by its `agent_roster` plugin, and the `router` MCP tool `list_agents` re-reads the same list on demand. Progress and results reach the thread on their own: the specialist's heartbeats and the card's completion post there directly, verbatim and without waking the front door, which is woken only when a card blocks or fails. It holds no infrastructure tools of its own: it can plan and delegate, not mutate. One profile receives chat ingress and it is this one, unless the experimental [`platformFrontDoor`](/kube-agents/operator/platformagent-crd/#platformfrontdoor) flag moves the gateway to the Platform Agent, in which case this persona sees no chat at all.
 
 The source tree is `agents/chat/` and the Hermes profile is `default`; neither identifier carries the name. Chat Agent was the earlier name for the same component and still appears in parts of the tree this rename did not reach, including the CRD field descriptions `kubectl explain` prints.
 
@@ -82,7 +82,7 @@ The NATS JetStream server (`<name>-a2a-nats`) the A2A stack is built on. Chat me
 
 ### A2A gateway
 
-The `<name>-a2a-gateway` Deployment. It holds the chat backends (Google Chat and Slack, either or both), publishes each message as a task, posts the answer and the progress of any card back into the thread, and answers a few commands itself. It holds no model. [Conversations through the A2A gateway](/kube-agents/concepts/chatops/#conversations-through-the-a2a-gateway) describes what it does in a thread.
+The `<name>-a2a-gateway` Deployment. It holds the chat backends: Google Chat and Slack when enabled, and Microsoft Teams while the gateway serves it. It publishes each message as a task, posts the answer and the progress of any card back into the thread, and answers a few commands itself. It holds no model. [Conversations through the A2A gateway](/kube-agents/concepts/chatops/#conversations-through-the-a2a-gateway) describes what it does in a thread.
 
 ### Hermes bridge
 

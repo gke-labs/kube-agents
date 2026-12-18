@@ -461,7 +461,7 @@ func (a *GoogleChatAdapter) feedbackClick(ev *gchatEvent) string {
 		if a.rememberTap(message, chosen) {
 			layout := a.ratedLayout(snapshot, chosen)
 			if err := a.patchRating(message, layout); err != nil {
-				a.log.Warn("gchat: filling the tapped rating button failed; the rating is kept", "message", message, "err", err)
+				a.log.Warn("gchat: filling the tapped rating button failed; the rating is kept", "message", message, ratedLogKey(task), task, "err", err)
 			} else {
 				a.rememberLayout(message, layout)
 			}
