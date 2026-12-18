@@ -263,7 +263,7 @@ func (s *SlackAdapter) feedbackClick(p slackClickPayload, actionType, blockID, v
 		if err != nil {
 			// The modal says the answer is kept; with nothing kept it
 			// does not open.
-			s.log.Warn("slack: recording a rating failed", "channel", p.Channel.ID, "taskId", taskID, "err", err)
+			s.log.Warn("slack: recording a rating failed", "channel", p.Channel.ID, ratedLogKey(taskID), taskID, "err", err)
 			return
 		}
 		if value != FeedbackDown {
@@ -273,7 +273,7 @@ func (s *SlackAdapter) feedbackClick(p slackClickPayload, actionType, blockID, v
 		defer cancel()
 		meta := slackFeedbackMeta{Conversation: conversation, Task: taskID, Channel: p.Channel.ID, Thread: thread, Message: p.Message.TS}
 		if _, err := s.feedbackAPI.OpenViewContext(ctx, p.TriggerID, slackFeedbackModal(meta, recorder.KeptDays(), askKept)); err != nil {
-			s.log.Warn("slack: opening the feedback note failed; the 👎 is kept without one", "channel", p.Channel.ID, "err", err)
+			s.log.Warn("slack: opening the feedback note failed; the 👎 is kept without one", "channel", p.Channel.ID, ratedLogKey(taskID), taskID, "err", err)
 		}
 	})
 }
@@ -336,7 +336,7 @@ func (s *SlackAdapter) feedbackNote(raw json.RawMessage) {
 		// An empty note is still written: the thanks says the answer was
 		// kept, so it posts only once it is.
 		if err := recorder.Note(rating, note); err != nil {
-			s.log.Warn("slack: keeping a feedback note failed", "channel", meta.Channel, "taskId", meta.Task, "err", err)
+			s.log.Warn("slack: keeping a feedback note failed", "channel", meta.Channel, ratedLogKey(meta.Task), meta.Task, "err", err)
 			return
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), slackFeedbackDeadline)
@@ -346,7 +346,7 @@ func (s *SlackAdapter) feedbackNote(raw json.RawMessage) {
 			opts = append(opts, slack.MsgOptionTS(meta.Thread))
 		}
 		if _, err := s.feedbackAPI.PostEphemeralContext(ctx, meta.Channel, p.User.ID, opts...); err != nil {
-			s.log.Warn("slack: thanking a rater failed", "channel", meta.Channel, "err", err)
+			s.log.Warn("slack: thanking a rater failed", "channel", meta.Channel, ratedLogKey(meta.Task), meta.Task, "err", err)
 		}
 	})
 }

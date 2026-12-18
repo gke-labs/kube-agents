@@ -211,12 +211,12 @@ func (a *TeamsAdapter) rate(recorder FeedbackRecorder, r FeedbackRating, note st
 		r.Answer = rated.text
 	}
 	if _, err := recorder.Rate(r); err != nil {
-		a.log.Warn("teams answer rating was not kept", "conversation", r.Conversation, "taskId", r.TaskID, "err", err)
+		a.log.Warn("teams answer rating was not kept", "conversation", r.Conversation, ratedLogKey(r.TaskID), r.TaskID, "err", err)
 		return
 	}
 	if r.Rating == FeedbackDown && strings.TrimSpace(note) != "" {
 		if err := recorder.Note(r, note); err != nil {
-			a.log.Warn("teams answer rating note was not kept", "conversation", r.Conversation, "taskId", r.TaskID, "err", err)
+			a.log.Warn("teams answer rating note was not kept", "conversation", r.Conversation, ratedLogKey(r.TaskID), r.TaskID, "err", err)
 		}
 	}
 	if !held || rated.task != r.TaskID || rated.recorded {
@@ -242,7 +242,7 @@ func (a *TeamsAdapter) rate(recorder FeedbackRecorder, r FeedbackRating, note st
 	}
 	if teamsFitsCard(text, actions) {
 		if err := a.edit(r.Conversation, r.MessageID, text, actions); err != nil {
-			a.log.Warn("teams rated card was not redrawn", "conversation", r.Conversation, "err", err)
+			a.log.Warn("teams rated card was not redrawn", "conversation", r.Conversation, ratedLogKey(r.TaskID), r.TaskID, "err", err)
 			return
 		}
 		if laidOut {

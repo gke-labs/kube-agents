@@ -53,7 +53,13 @@ var agentScheduleCreatorPolicyFile = filepath.Join("..", "..", "config", "admiss
 // shippedCreatorPolicy is the policy and binding the source file ships.
 func shippedCreatorPolicy(t *testing.T) (*admissionregistrationv1.ValidatingAdmissionPolicy, *admissionregistrationv1.ValidatingAdmissionPolicyBinding) {
 	t.Helper()
-	raw, err := os.ReadFile(agentScheduleCreatorPolicyFile)
+	return creatorPolicyFromFile(t, agentScheduleCreatorPolicyFile)
+}
+
+// creatorPolicyFromFile is the policy and binding in path.
+func creatorPolicyFromFile(t *testing.T, path string) (*admissionregistrationv1.ValidatingAdmissionPolicy, *admissionregistrationv1.ValidatingAdmissionPolicyBinding) {
+	t.Helper()
+	raw, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -82,7 +88,7 @@ func shippedCreatorPolicy(t *testing.T) (*admissionregistrationv1.ValidatingAdmi
 		}
 	}
 	if policy == nil || binding == nil {
-		t.Fatalf("%s holds no policy and binding", agentScheduleCreatorPolicyFile)
+		t.Fatalf("%s holds no policy and binding", path)
 	}
 	policy.UID = testPolicyUID
 	return policy, binding
@@ -212,7 +218,9 @@ func TestALoosenedCreatorPolicyIsNotInPlace(t *testing.T) {
 		{"a rule removed", func(x pb) { x.p.Spec.Validations = x.p.Spec.Validations[:1] }},
 		{"a variable changed", func(x pb) { x.p.Spec.Variables[0].Expression = "[]" }},
 		{"a variable renamed", func(x pb) { x.p.Spec.Variables[3].Name = "unused" }},
-		{"params", func(x pb) { x.p.Spec.ParamKind = &admissionregistrationv1.ParamKind{APIVersion: "v1", Kind: "ConfigMap"} }},
+		{"params", func(x pb) {
+			x.p.Spec.ParamKind = &admissionregistrationv1.ParamKind{APIVersion: "v1", Kind: "ConfigMap"}
+		}},
 		{"binding names another policy", func(x pb) { x.b.Spec.PolicyName = "something-else" }},
 		{"binding warns only", func(x pb) {
 			x.b.Spec.ValidationActions = []admissionregistrationv1.ValidationAction{admissionregistrationv1.Warn}
@@ -263,7 +271,8 @@ func TestAUserScheduleIsAdmittedOnlyWithTheCreatorPolicyInPlace(t *testing.T) {
 			f := newScheduleFixture(t, userScheduleMut(true))
 			f.r.CreatorPolicySignalled = func() bool { return tc.signalled }
 			f.r.OperatorUsername = func(context.Context) (string, error) { return testOperatorUsername, nil }
-			f.r.APIReader = fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(tc.objects(t)...).Build()
+			objs := append(tc.objects(t), testRunners(f.key.Namespace))
+			f.r.APIReader = fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(objs...).Build()
 			f.at(t, hourAt(0, 45))
 			res := f.at(t, hourAt(1, 0))
 			cond := acceptedOf(t, f)
@@ -317,7 +326,6 @@ type failingReader struct {
 func (r failingReader) Get(context.Context, client.ObjectKey, client.Object, ...client.GetOption) error {
 	return r.err
 }
-
 
 // A creator counts only if it was written under the creator admission policy
 // in force (decided on #5624, 2026-12-01): its provenance names the live

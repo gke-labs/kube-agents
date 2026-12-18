@@ -163,6 +163,12 @@ func (p *BusStreamPoller) pollCapBucketFill(ctx context.Context, agent *agentv1a
 	if routes := capBucketRoutes(streams); len(routes) != 0 {
 		return p.setCondition(ctx, agent, capBucketRouteCondition(routes, capBucketAges(bucket.MaxAge, bound, driver)))
 	}
+	if bucket.SettingsUnread {
+		// Settings unknown: a Healthy or NearFull here would overwrite a
+		// SettingDrift the bucket may still have.
+		logf.FromContext(ctx).V(1).Info("could not read the cap bucket's settings from the bus's stream report; A2ACapBucketHealthy stands until a later poll", "agent", agent.Name)
+		return nil
+	}
 	if drift := capBucketSettingDrift(bucket, capBucketRenderedMaxBytes(agent)); len(drift) != 0 {
 		return p.setCondition(ctx, agent, capBucketSettingDriftCondition(drift, capBucketAges(bucket.MaxAge, bound, driver)))
 	}
@@ -353,11 +359,19 @@ func capBucketRenderedMaxBytes(agent *agentv1alpha1.PlatformAgent) int64 {
 // lost a fixed setting. It comes after a route (which the verifier also
 // refuses over, and which can put entries in the bucket) and before the
 // fill.
+//
+// A sealed stream can't be unsealed, so setting the others back leaves the
+// bucket refused: the message then names a new bucket as the way out.
 func capBucketSettingDriftCondition(drift []string, ages string) metav1.Condition {
+	fix := fmt.Sprintf("Set them back on the KV_%s stream.", a2aCapBucket)
+	if slices.Contains(drift, "sealed") {
+		fix = fmt.Sprintf("A sealed stream can't be unsealed, so setting the others back won't clear this: delete the KV_%s stream and let provisioning recreate the bucket. "+
+			"That drops every live capability, so in-flight tasks fail their next check.", a2aCapBucket)
+	}
 	return metav1.Condition{Type: capBucketConditionType, Status: metav1.ConditionFalse, Reason: capBucketReasonSettingDrift,
 		Message: fmt.Sprintf("The cap bucket's config has lost settings the provision Job gives it: %s. "+
 			"The capability verifier refuses every capability while it has, and reports not ready. "+
-			"Set them back on the KV_%s stream. %s", strings.Join(drift, ", "), a2aCapBucket, ages)}
+			"%s %s", strings.Join(drift, ", "), fix, ages)}
 }
 
 // capBucketFill is the fullest reading of the cap bucket among servers that

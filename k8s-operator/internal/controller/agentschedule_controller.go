@@ -85,6 +85,19 @@ const (
 	// agentScheduleEventRunNowIgnored: the Warning a not-admitted user
 	// schedule's run-now token gets (ignoreUserRunNow).
 	agentScheduleEventRunNowIgnored = "RunNowIgnored"
+	// agentScheduleEventRunStoredNoReport and
+	// agentScheduleEventRunHadNoClusterInScope: the Warnings a built-in run
+	// gets when the gateway fails it for storing no report (#9934), apart so
+	// they filter apart: the second is the install's scope holding no
+	// cluster, a configuration state rather than a run going wrong.
+	agentScheduleEventRunStoredNoReport      = "RunStoredNoReport"
+	agentScheduleEventRunHadNoClusterInScope = "RunHadNoClusterInScope"
+	// agentScheduleCauseNoStoredReport and agentScheduleCauseNoClusterInScope
+	// are the reasons the gateway fails such a run with (#7966, #9372). The
+	// modules can't import each other, so both hold their constants to
+	// a2a/lib/testdata/schedule-run-causes.json.
+	agentScheduleCauseNoStoredReport   = "no-stored-report"
+	agentScheduleCauseNoClusterInScope = "no-cluster-in-scope"
 	// agentScheduleReasonNeedsAdoption: a user schedule with no creator
 	// stamped on it (a migrated job, or one written around the broker), or a
 	// creator not written under the live creator policy (created-under-policy
@@ -282,6 +295,10 @@ func init() {
 // retry would count them again), and the run deadline its profile sets.
 type schedulePass struct {
 	metrics []prometheus.Counter
+	// events are the Warnings the pass decided on, sent like metrics once
+	// the status they describe is stored, so a write that fails and a pass
+	// that settles the run again don't send them twice.
+	events []func()
 	// activeDeadline is how long after submission a run may still be
 	// legitimately running: the profile's queue timeout, the Job's start
 	// and the profile's capped deadline.
@@ -307,7 +324,8 @@ func (p *schedulePass) count(c prometheus.Counter) { p.metrics = append(p.metric
 type AgentScheduleReconciler struct {
 	client.Client
 	Scheme *runtime.Scheme
-	// Recorder emits the schedule's Warnings (a run-now it ignores); nil
+	// Recorder emits the schedule's Warnings (a run-now it ignores, a run
+	// failed for storing no report); nil
 	// emits none.
 	Recorder  record.EventRecorder
 	Submitter ScheduleSubmitter
@@ -419,10 +437,15 @@ func agentScheduleOrigin(sched *agentv1alpha1.AgentSchedule, agent *agentv1alpha
 // built-in schedule (agentScheduleOrigin): a helper script runs with no model
 // in the loop, so only the operator may pick one, and the gateway, dispatcher
 // and worker each check the script again. Whether the profile lists the
-// script is accept()'s check, once it has read the profile.
+// script is accept()'s check, once it has read the profile. spec.writes is
+// held the same way: the operator alone copies write families to a built-in
+// (platformagent_unattended_writes.go), so any other schedule that carries
+// them is not accepted.
 func agentScheduleScriptProblem(sched *agentv1alpha1.AgentSchedule, origin string) string {
 	hasPrompt, hasScript := sched.Spec.Prompt != "", sched.Spec.Script != ""
 	switch {
+	case len(sched.Spec.Writes) > 0 && origin != agentv1alpha1.AgentScheduleOriginBuiltin:
+		return "spec.writes names write families, which only a built-in schedule the PlatformAgent renders may carry"
 	case hasPrompt == hasScript:
 		return "exactly one of spec.prompt and spec.script must be set"
 	case hasScript && (len(sched.Spec.Skills) > 0 || sched.Spec.MaxTurns != nil):
@@ -1003,10 +1026,32 @@ func (r *AgentScheduleReconciler) settle(pass *schedulePass, sched *agentv1alpha
 		}
 	}
 	pass.count(agentScheduleRunsTotal.WithLabelValues(sched.Name, strings.ToLower(outcome)))
+	r.warnNoReport(pass, sched, outcome, reason)
 	st.ActiveTaskID = ""
 	st.ActiveTaskStartedAt = nil
 	st.ActiveTaskDeadlineSeconds = nil
 	st.StoppedTaskID = ""
+}
+
+// warnNoReport queues a Warning on a built-in schedule whose run the gateway
+// failed for storing no report, naming the run. The status already says so
+// (lastReason); the Warning is what alerting and kubectl describe see.
+func (r *AgentScheduleReconciler) warnNoReport(pass *schedulePass, sched *agentv1alpha1.AgentSchedule, outcome, reason string) {
+	if r.Recorder == nil || outcome != agentv1alpha1.AgentScheduleOutcomeFailed || !positivelyBuiltin(sched, pass.origin) {
+		return
+	}
+	task := sched.Status.ActiveTaskID
+	var event, message string
+	switch reason {
+	case agentScheduleCauseNoStoredReport:
+		event, message = agentScheduleEventRunStoredNoReport, "run %s completed without storing its report, so it is recorded as Failed"
+	case agentScheduleCauseNoClusterInScope:
+		event, message = agentScheduleEventRunHadNoClusterInScope, "run %s stored no report because the install's scope holds no cluster; it is recorded as Failed"
+	default:
+		return
+	}
+	// Sent once the settled status is stored (writeStatus).
+	pass.events = append(pass.events, func() { r.Recorder.Eventf(sched, corev1.EventTypeWarning, event, message, task) })
 }
 
 // handleStop acts on a stop token the status hasn't handled yet. It reports
@@ -1225,7 +1270,7 @@ func (r *AgentScheduleReconciler) requeueAfter(sched *agentv1alpha1.AgentSchedul
 }
 
 // writeStatus stores the status and, once it is stored, the metrics the pass
-// counted for it.
+// counted for it and the Warnings it decided on.
 func (r *AgentScheduleReconciler) writeStatus(ctx context.Context, sched *agentv1alpha1.AgentSchedule, pass *schedulePass) error {
 	if equality.Semantic.DeepEqual(pass.stored, sched.Status) {
 		return nil
@@ -1238,6 +1283,10 @@ func (r *AgentScheduleReconciler) writeStatus(ctx context.Context, sched *agentv
 		c.Inc()
 	}
 	pass.metrics = nil
+	for _, e := range pass.events {
+		e()
+	}
+	pass.events = nil
 	return nil
 }
 
@@ -1282,8 +1331,9 @@ func (r *AgentScheduleReconciler) schedulesForProfile(ctx context.Context, obj c
 	return reqs
 }
 
-// schedulesInNamespace maps a PlatformAgent event to every schedule beside
-// it, so a schedule created before its install is accepted once it exists.
+// schedulesInNamespace maps a PlatformAgent or Tier event to every schedule
+// beside it: a schedule created before its install is accepted once it
+// exists, and a built-in schedule follows a change to its profile's Tier.
 func (r *AgentScheduleReconciler) schedulesInNamespace(ctx context.Context, obj client.Object) []reconcile.Request {
 	var list agentv1alpha1.AgentScheduleList
 	if err := r.List(ctx, &list, client.InNamespace(obj.GetNamespace())); err != nil {
@@ -1312,7 +1362,7 @@ func (r *AgentScheduleReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			r.Stopper = bus
 		}
 	}
-	return ctrl.NewControllerManagedBy(mgr).
+	bld := ctrl.NewControllerManagedBy(mgr).
 		For(&agentv1alpha1.AgentSchedule{}).
 		// Only spec changes matter here (a profile's tiers, an install
 		// appearing): status writes, which the operator makes often, don't
@@ -1325,9 +1375,20 @@ func (r *AgentScheduleReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		// one created, deleted, adopted (annotated) or re-timed re-queues the
 		// others. Status writes change none of these, so they don't fan out.
 		Watches(&agentv1alpha1.AgentSchedule{}, handler.EnqueueRequestsFromMapFunc(r.userSchedulesInNamespace),
-			builder.WithPredicates(predicate.Or(predicate.GenerationChangedPredicate{}, predicate.AnnotationChangedPredicate{}, predicate.LabelChangedPredicate{}))).
-		Named("agentschedule").
-		Complete(r)
+			builder.WithPredicates(predicate.Or(predicate.GenerationChangedPredicate{}, predicate.AnnotationChangedPredicate{}, predicate.LabelChangedPredicate{})))
+	// A built-in schedule is accepted by its profile's unattended-mode tier,
+	// read from the Tiers (renderedUnattendedTier, #9769): a Tier created,
+	// edited or deleted re-queues the schedules in its namespace, as it
+	// re-reconciles the profiles there. Registered under the AgentProfile
+	// controller's conditions: the role can read Tiers and the CRD is served.
+	tierGVK := agentv1alpha1.GroupVersion.WithKind("Tier")
+	if !r.TiersUnreadable && mgr.GetRESTMapper() != nil {
+		if _, err := mgr.GetRESTMapper().RESTMapping(tierGVK.GroupKind(), tierGVK.Version); err == nil {
+			bld = bld.Watches(&agentv1alpha1.Tier{}, handler.EnqueueRequestsFromMapFunc(r.schedulesInNamespace),
+				builder.WithPredicates(predicate.GenerationChangedPredicate{}))
+		}
+	}
+	return bld.Named("agentschedule").Complete(r)
 }
 
 // maxUserSchedules and userScheduleMinInterval are design section 6's limits
@@ -1353,16 +1414,6 @@ var (
 	shortestIntervalCache    sync.Map // expression -> time.Duration
 )
 
-// userScheduleProblem is a user schedule's Accepted reason and message:
-// NeedsAdoption with no creator in the gateway's form, UserLimitExceeded past the floor,
-// ProfileNotFound with no profile, CreatorPolicyMissing without the creator
-// admission policy in place, NeedsAdoption with a creator not written under
-// it (its provenance), UserLimitExceeded past the cap, and otherwise
-// admitted, which still reads UserSchedulesDeferred: the run's tier
-// is its creator's, resolved by the gateway when it fires, so no tier is
-// checked here, and the operator doesn't submit user schedules yet (the
-// gateway takes them since #5624's fire path). The checks before the cap make the schedule fully
-// admissible, so the cap compares it only with schedules as admissible.
 // renderedUnattendedTier is the unattended-mode tier the operator renders for
 // p, "" for none. A profile as stored carries no tier modes: p is narrowed as
 // its renderers narrow it (renderableAgentProfiles), against the Tier
@@ -1376,6 +1427,16 @@ func (r *AgentScheduleReconciler) renderedUnattendedTier(ctx context.Context, ag
 	return unattendedTierOf(&narrowed[0]), nil
 }
 
+// userScheduleProblem is a user schedule's Accepted reason and message:
+// NeedsAdoption with no creator in the gateway's form, UserLimitExceeded past the floor,
+// ProfileNotFound with no profile, CreatorPolicyMissing without the creator
+// admission policy in place, NeedsAdoption with a creator not written under
+// it (its provenance), UserLimitExceeded past the cap, and otherwise
+// admitted, which still reads UserSchedulesDeferred: the run's tier
+// is its creator's, resolved by the gateway when it fires, so no tier is
+// checked here, and the operator doesn't submit user schedules yet (the
+// gateway takes them since #5624's fire path). The checks before the cap make the schedule fully
+// admissible, so the cap compares it only with schedules as admissible.
 func (r *AgentScheduleReconciler) userScheduleProblem(ctx context.Context, sched *agentv1alpha1.AgentSchedule,
 	agent *agentv1alpha1.PlatformAgent, cronSched cron.Schedule) (string, string, error) {
 	if !hasUserScheduleCreator(sched) {

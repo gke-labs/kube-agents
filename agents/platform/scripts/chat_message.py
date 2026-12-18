@@ -20,7 +20,8 @@ Where the spec refuses what today clips, the emitter clips: the newest
 steps of each, and the first :data:`AFTER_MAX` ``after`` lines, which today
 leaves uncapped. A choice whose label or reply the gateway would act on as a
 command (:func:`command_word`) is left in ``detail`` instead of becoming a
-button. The shared cases in ``tests/conformance/chat/`` are the contract;
+button, and so is an answer's step or option that reads as a fixed option reply
+(:data:`FIXED_OPTION_REPLY`). The shared cases in ``tests/conformance/chat/`` are the contract;
 ``deploy/docker/patches/test_chat_conformance.py`` runs them.
 """
 
@@ -152,7 +153,7 @@ TRIAGE_LINK_LABEL = "{label} ↗"
 #: The failure reply's offer, ``slack_ux_failure.OFFER_LABEL``.
 OFFER_LABEL = "Try again"
 #: Opens the line that says, at the end of an answer's detail, a declared step too long for a
-#: button or holding a bracket (``slack_moments.refused_step``).
+#: button or holding a bracket (``slack_moments.refused_step``), or reading as a fixed option reply.
 REFUSED_STEP_LEAD = "Next step: "
 
 # --- the gateway's command words (a2a/lib/chattext/commands.go) ----------
@@ -456,6 +457,15 @@ def plan_text(title: str | None, rows: Sequence[Any]) -> str:
 # --- answers and reports ---------------------------------------------------
 
 
+def _offer_choice(label: str, primary: bool) -> dict | None:
+    """One option of an answer's offer as a choice, or None when it cannot be one: as
+    :func:`_choice`, and also when its label reads as a fixed option reply."""
+    choice = _choice(label, primary=primary)
+    if choice and FIXED_OPTION_REPLY.fullmatch(choice["text"]):
+        return None
+    return choice
+
+
 def answer_message(markdown: str) -> dict | None:
     """An answer laid out: its first sentence as the headline, the rest as the detail.
 
@@ -478,6 +488,12 @@ def answer_message(markdown: str) -> dict | None:
     end of the rest instead (:data:`REFUSED_STEP_LEAD`), so the offer is not lost
     with its line; a command word is not, since saying it would invite the typed
     command its button was refused to prevent.
+
+    A step that reads as a fixed option reply (:data:`FIXED_OPTION_REPLY`) is no
+    button either, as in the Go port (``a2a/lib/chatanswer``): a click on it would
+    arrive as a click on an incident option, and an answer is no triage of an
+    alert, so it has no such option. It is said in words, as a step too long for a
+    button is. An offer with such a label keeps the plain layout, as for a command.
     """
     step = _moments.next_step(markdown)[1]
     refused = _moments.refused_step(markdown)
@@ -491,12 +507,14 @@ def answer_message(markdown: str) -> dict | None:
     offered = _moments.answer_choices(text)
     if offered is not None:
         shown, folded, question, options = offered
-        choices = [_choice(label, primary=primary) for label, primary in options]
+        choices = [_offer_choice(label, primary) for label, primary in options]
         detail = "\n\n".join(part for part in (shown, question) if part)
         if all(choices) and len(detail) <= DETAIL_MAX:
             fold = {"title": FOLD_TITLE_DEFAULT, "text": folded} if folded else None
             return message(headline=headline, detail=detail, fold=fold, choices=choices)
     choice = _choice(step, next_step=True) if step else None
+    if choice and FIXED_OPTION_REPLY.fullmatch(choice["text"]):
+        choice, refused = None, choice["text"]
     choices = [choice] if choice else None
     refused = _line(_button_text(refused))
     if refused and not command_word(refused):

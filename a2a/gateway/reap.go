@@ -254,7 +254,7 @@ func (g *Gateway) boundAskCopyAt(ctx context.Context, rec *SessionRecord, now ti
 		if g.batchTextPast(*ref, now) {
 			if ref.BatchEnd.Unsent {
 				g.log.Warn("a batch child's end was never sent to its profile parent and is dropped at the ask bound; the parent's deadline bounds its wait",
-					"session", fresh.Key, "child", ref.ID, "parent", ref.ParentTaskID, "entry", ref.BatchIndex)
+					lib.LogKeyTask, ref.ID, correlationAttr(ref.CorrelationID), "session", fresh.Key, "child", ref.ID, "parent", ref.ParentTaskID, "entry", ref.BatchIndex)
 			}
 			ref.clearBatchText()
 			batchTextIDs = append(batchTextIDs, ref.ID)
@@ -280,7 +280,7 @@ func (g *Gateway) boundAskCopyAt(ctx context.Context, rec *SessionRecord, now ti
 		return
 	}
 	g.log.Info("ask bound: cleared copies past their TTL", "session", fresh.Key,
-		"taskId", askTaskID, "requesterTaskIds", requesterIDs, "sessionAuthors", sessionAuthorsCleared, "batchTextTaskIds", batchTextIDs)
+		otherTaskAttr(askTaskID), "requesterTaskIds", requesterIDs, "sessionAuthors", sessionAuthorsCleared, "batchTextTaskIds", batchTextIDs)
 }
 
 // batchTextPast reports a fan-out child's entry holding result text
@@ -789,11 +789,11 @@ func (g *Gateway) noticeNoFirstEvent(ctx context.Context, rec *SessionRecord) {
 	}
 	fresh.ActiveTask.NoFirstEventNoticeAt = time.Now().UTC()
 	if err := g.reg.Put(ctx, fresh); err != nil {
-		g.log.Error("no-first-event notice: record write failed", "conversation", fresh.Key, "err", err)
+		g.log.Error("no-first-event notice: record write failed", "conversation", fresh.Key, lib.LogKeyTask, active.TaskID, correlationAttr(active.CorrelationID), "err", err)
 		return
 	}
 	g.log.Info("no first event inside the grace; told the conversation",
-		"taskId", active.TaskID, "conversation", fresh.Key, "addressee", fresh.AddresseeFor(active.TaskID),
+		lib.LogKeyTask, active.TaskID, correlationAttr(active.CorrelationID), "conversation", fresh.Key, "addressee", fresh.AddresseeFor(active.TaskID),
 		"age", time.Since(active.SubmittedAt).Round(time.Second), "grace", g.cfg.FirstEventGrace)
 	// A child whose line says it's waiting gets that line closed instead,
 	// so no ⏳ is left on it (closeWaitingLine); otherwise the post.

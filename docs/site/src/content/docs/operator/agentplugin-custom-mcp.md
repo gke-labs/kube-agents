@@ -210,7 +210,7 @@ The sample handles a server that answers one request with one JSON object or wit
 
 ### 2. Build and push the image
 
-The image holds the plugin files at its root, as the images of the shipped plugins do. The base image must have a shell, because some clusters stage the files with an init container ([requirements](/kube-agents/operator/agentplugin-crd/#requirements--compatibility-gating)).
+The image holds the plugin files at its root, as the images of the shipped plugins do. Some clusters stage the files with an init container ([requirements](/kube-agents/operator/agentplugin-crd/#requirements--compatibility-gating)). That container runs a copier from the operator's image, so the plugin image needs no shell. The sample keeps a small base image that has one, because the operator stages with a shell script when it can't read its own image digest at startup.
 
 ```dockerfile
 FROM busybox:musl

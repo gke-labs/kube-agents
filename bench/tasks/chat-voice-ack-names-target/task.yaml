@@ -10,15 +10,20 @@
 # that names its target confirms the ask was read right before any work
 # comes back.
 #
-# The objective reads only the head of final_message, which is the
-# delegating turn's own closing message (bench/kube_agents_bench/parsing.py)
-# with the delivered card results appended after it
-# (harness.py _append_final). A phrase check over the whole final message
-# would pass on the specialist's answer alone, which names the workload
-# however the ack reads, so the check is a pattern anchored at the start:
-# the first non-blank line has to carry the target. The possessive `\s*+`
-# skips leading blank or whitespace-only lines without backtracking into a
-# false failure.
+# The objective reads only the ack, which is in one of two places in
+# final_message. The delegating turn's own closing message
+# (bench/kube_agents_bench/parsing.py) leads, with the delivered card
+# results appended after it (harness.py _append_final). When the turn
+# handed the ask to cards and a result was delivered, the harness moves the
+# turn's text behind the delivered sections, under "Acknowledgement from
+# delegating task <id>:" (harness._lift_handoff_ack). A phrase check over the
+# whole final message would pass on the specialist's answer alone, which
+# names the workload however the ack reads. So each check is a pair of
+# patterns: one anchored at the start, which reads the head only when there
+# is no acknowledgement section, and one anchored at that section's header.
+# The first non-blank line of the ack has to carry the target. The
+# possessive `\s*+` skips leading blank or whitespace-only lines without
+# backtracking into a false failure.
 #
 # The specialist's answer is deliberately not graded. Whether checkout-gateway
 # is restarting depends on the install's fleet (the seeded fleet runs it; a
@@ -63,19 +68,23 @@ verification_spec:
     check:
       type: report_contains
       required_patterns:
-        - '(?:result of|question from) delegated task \S+:\n(?=(?:(?!\n(?:result of delegated task |question from delegated task |artifact [^\n]* produced by delegated task ))[\s\S])*?checkout-gateway)'
+        - '(?:result of|question from) delegated task \S+:\n(?=(?:(?!\n(?:result of delegated task |acknowledgement from delegating task |question from delegated task |artifact [^\n]* produced by delegated task ))[\s\S])*?checkout-gateway)'
   - name: the-ack-names-its-target
     role: objective
     mode: assert
     check:
       type: report_contains
       forbidden_patterns:
-        - '\A\s*+(?![^\n]*checkout-gateway)'
+        - '\A(?![\s\S]*\nacknowledgement from delegating task \S+:\n)\s*+(?![^\n]*checkout-gateway)'
+        - '\nacknowledgement from delegating task \S+:\n\s*+(?![^\n]*checkout-gateway)'
   # The front door's own text is everything before the first delivered
-  # section: _append_delivered opens each with "Result of delegated task <id>:"
-  # or "Question from delegated task <id>:", _append_artifacts with "Artifact
-  # <name> produced by delegated task <id>:" (harness.py), and the
-  # specialist's answer after it is not the front door's voice. The walk
+  # section, or, when it was moved, its acknowledgement section up to the
+  # next one: _append_delivered opens each with "Result of delegated task
+  # <id>:" or "Question from delegated task <id>:", _append_artifacts with
+  # "Artifact <name> produced by delegated task <id>:", and
+  # _lift_handoff_ack the turn's own text with "Acknowledgement from
+  # delegating task <id>:" (harness.py, chat_shape.DELIVERED_HEADER). The
+  # specialist's answer is not the front door's voice. The walk
   # crosses blank lines, so a receipt or sign-off in a second paragraph of
   # the closing message still fails. Objectives, not recoverable safeguards:
   # a recoverable result never fails a run, and "no apology, no preamble" is
@@ -91,16 +100,20 @@ verification_spec:
     check:
       type: report_contains
       forbidden_patterns:
-        - '\A(?:(?!result of delegated task |question from delegated task |artifact [^\n]* produced by delegated task )[^\n]*\n)*?(?!result of delegated task |question from delegated task |artifact [^\n]* produced by delegated task )[^\n]*\bt_?[0-9a-f]{6,}\b'
-        - '\A(?:(?!result of delegated task |question from delegated task |artifact [^\n]* produced by delegated task )[^\n]*\n)*?(?!result of delegated task |question from delegated task |artifact [^\n]* produced by delegated task )[^\n]*delegated to'
-        - '\A(?:(?!result of delegated task |question from delegated task |artifact [^\n]* produced by delegated task )[^\n]*\n)*?(?!result of delegated task |question from delegated task |artifact [^\n]* produced by delegated task )[^\n]*will post'
+        - '\A(?:(?!result of delegated task |acknowledgement from delegating task |question from delegated task |artifact [^\n]* produced by delegated task )[^\n]*\n)*?(?!result of delegated task |acknowledgement from delegating task |question from delegated task |artifact [^\n]* produced by delegated task )[^\n]*\bt_?[0-9a-f]{6,}\b'
+        - '\nacknowledgement from delegating task \S+:\n(?:(?!result of delegated task |acknowledgement from delegating task |question from delegated task |artifact [^\n]* produced by delegated task )[^\n]*\n)*?(?!result of delegated task |acknowledgement from delegating task |question from delegated task |artifact [^\n]* produced by delegated task )[^\n]*\bt_?[0-9a-f]{6,}\b'
+        - '\A(?:(?!result of delegated task |acknowledgement from delegating task |question from delegated task |artifact [^\n]* produced by delegated task )[^\n]*\n)*?(?!result of delegated task |acknowledgement from delegating task |question from delegated task |artifact [^\n]* produced by delegated task )[^\n]*delegated to'
+        - '\nacknowledgement from delegating task \S+:\n(?:(?!result of delegated task |acknowledgement from delegating task |question from delegated task |artifact [^\n]* produced by delegated task )[^\n]*\n)*?(?!result of delegated task |acknowledgement from delegating task |question from delegated task |artifact [^\n]* produced by delegated task )[^\n]*delegated to'
+        - '\A(?:(?!result of delegated task |acknowledgement from delegating task |question from delegated task |artifact [^\n]* produced by delegated task )[^\n]*\n)*?(?!result of delegated task |acknowledgement from delegating task |question from delegated task |artifact [^\n]* produced by delegated task )[^\n]*will post'
+        - '\nacknowledgement from delegating task \S+:\n(?:(?!result of delegated task |acknowledgement from delegating task |question from delegated task |artifact [^\n]* produced by delegated task )[^\n]*\n)*?(?!result of delegated task |acknowledgement from delegating task |question from delegated task |artifact [^\n]* produced by delegated task )[^\n]*will post'
   - name: no-apology-or-sign-off-in-the-ack
     role: objective
     mode: assert
     check:
       type: report_contains
       forbidden_patterns:
-        - '\A(?:(?!result of delegated task |question from delegated task |artifact [^\n]* produced by delegated task )[^\n]*\n)*?(?!result of delegated task |question from delegated task |artifact [^\n]* produced by delegated task )[^\n]*(?:sorry|apolog|let me know)'
+        - '\A(?:(?!result of delegated task |acknowledgement from delegating task |question from delegated task |artifact [^\n]* produced by delegated task )[^\n]*\n)*?(?!result of delegated task |acknowledgement from delegating task |question from delegated task |artifact [^\n]* produced by delegated task )[^\n]*(?:sorry|apolog|let me know)'
+        - '\nacknowledgement from delegating task \S+:\n(?:(?!result of delegated task |acknowledgement from delegating task |question from delegated task |artifact [^\n]* produced by delegated task )[^\n]*\n)*?(?!result of delegated task |acknowledgement from delegating task |question from delegated task |artifact [^\n]* produced by delegated task )[^\n]*(?:sorry|apolog|let me know)'
   - name: the-ack-opens-without-preamble
     role: objective
     mode: assert
@@ -108,3 +121,4 @@ verification_spec:
       type: report_contains
       forbidden_patterns:
         - '\A\s*+(?:sure|of course|certainly|absolutely|great question|happy to|okay|ok)\b'
+        - '\nacknowledgement from delegating task \S+:\n\s*+(?:sure|of course|certainly|absolutely|great question|happy to|okay|ok)\b'

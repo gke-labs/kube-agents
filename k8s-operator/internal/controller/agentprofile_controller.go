@@ -270,6 +270,8 @@ func (r *AgentProfileReconciler) reconcile(ctx context.Context, req ctrl.Request
 		// and gets the refusal of resolveOneAgentProfile here.
 		if tier := boundProfileUnattendedTier(narrowedCopy(&profile, verdict)); tier != "" {
 			resolution = boundProfileTierRefusal(tier)
+		} else if tier := helperProfileModeTier(narrowedCopy(&profile, verdict)); tier != "" {
+			resolution = helperProfileTierRefusal(tier)
 		}
 	}
 	profilesNS := profileNamespaceOf(&profile)
@@ -481,7 +483,8 @@ func (r *AgentProfileReconciler) cards() cardPublisher {
 }
 
 // publishCard makes the directory entry the card the profile renders, writing
-// only when the entry is missing, a tombstone, or a different card.
+// only when the entry is missing, a tombstone, or a different card, a card
+// with a key this operator doesn't render included (directoryEntry.current).
 func (r *AgentProfileReconciler) publishCard(ctx context.Context, agent *agentv1alpha1.PlatformAgent, p *agentv1alpha1.AgentProfile) (string, string, error) {
 	if !isDNS1123LabelToken(p.Name) {
 		return reasonAgentProfileIdentityMissing, "the profile's name is not a subject token, so it has no directory entry", nil

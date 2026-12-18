@@ -162,7 +162,7 @@ func (g *Gateway) handleDelegateRequest(ctx context.Context, rec *SessionRecord,
 		parsed = err == nil
 	}
 
-	log := g.log.With("task", taskID, "session", session, "conversation", rec.Key)
+	log := g.log.With(lib.LogKeyTask, taskID, correlationAttr(parent.CorrelationID), "session", session, "conversation", rec.Key)
 	// The addressee is the session's to write and nothing upstream bounds
 	// its length (only the text has a cap), so the audit lines carry it cut
 	// to delegateAddresseeLogCap: a valid one is a single short name. A
@@ -202,7 +202,7 @@ func (g *Gateway) handleDelegateRequest(ctx context.Context, rec *SessionRecord,
 		round := startRound()
 		rec.markDelegationEnd(taskID, reason)
 		if err := withRetry(kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
-			g.log.Error("session record write failed after a delegation minted no child", "conversation", rec.Key, "err", err)
+			log.Error("session record write failed after a delegation minted no child", "err", err)
 		}
 		g.tellProfileParentNoChild(ctx, rec, session, taskID, reason, wireRound(round), false, false)
 	}
@@ -756,7 +756,7 @@ func (g *Gateway) mintBatch(ctx context.Context, rec *SessionRecord, taskID stri
 	if parent.BatchSize == 0 {
 		rec.setBatchSize(taskID, len(tasks))
 		if err := withRetry(kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
-			g.log.Error("session record write failed for a batch's plan; nothing minted", "conversation", rec.Key, "err", err)
+			log.Error("session record write failed for a batch's plan; nothing minted", "err", err)
 			rec.setBatchSize(taskID, 0)
 			noChild(notStartedEnd(whyBatchPlanUnwritten))
 			return
@@ -864,7 +864,7 @@ func (g *Gateway) withdrawBatch(ctx context.Context, rec *SessionRecord, taskID 
 	keep := rec.Tasks[:0]
 	for _, ref := range rec.Tasks {
 		if ref.Role == taskRoleChild && ref.ParentTaskID == taskID && roundOf(ref.BatchRound) == round && !kept[ref.ID] {
-			g.retireTaskRoute(ctx, ref.ID)
+			g.retireTaskRoute(ctx, ref.ID, ref.CorrelationID)
 			continue
 		}
 		keep = append(keep, ref)
@@ -893,11 +893,11 @@ func (g *Gateway) publishBatchCancel(ctx context.Context, rec *SessionRecord, re
 		lib.WithTo(lib.Party{Session: ref.Addressee}),
 		lib.WithAuthority(authority.Render(ref.Capability)))
 	if err != nil {
-		g.log.Error("cancel envelope build failed for "+what, "taskId", ref.ID, "err", err)
+		g.log.Error("cancel envelope build failed for "+what, lib.LogKeyTask, ref.ID, correlationAttr(ref.CorrelationID), "err", err)
 		return false
 	}
 	if err := g.client.Publish(ctx, lib.TaskInSubject(ref.Addressee, ref.ID), env); err != nil {
-		g.log.Error("cancel publish failed for "+what, "taskId", ref.ID, "err", err)
+		g.log.Error("cancel publish failed for "+what, lib.LogKeyTask, ref.ID, correlationAttr(ref.CorrelationID), "err", err)
 		return false
 	}
 	return true
@@ -926,7 +926,7 @@ func (g *Gateway) withdrawCutShortBatch(ctx context.Context, rec *SessionRecord,
 	rec.markDelegationEnd(taskID, notStartedEnd(whyBatchCutShort))
 	g.endWithdrawnProfileBatch(ctx, rec, taskID, parent.BatchSize, whyBatchCutShort, ended)
 	if err := withRetry(kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
-		g.log.Error("session record write failed after a cut-short batch was withdrawn", "conversation", rec.Key, "err", err)
+		log.Error("session record write failed after a cut-short batch was withdrawn", "err", err)
 	}
 	log.Warn("delegation batch withdrawn: it was cut short and could not be finished", "parent", taskID,
 		"minted", len(parent.Children), "tasks", parent.BatchSize, "kept", kept)
@@ -1409,7 +1409,7 @@ func (g *Gateway) liveChild(ctx context.Context, rec *SessionRecord) string {
 		}
 		key, err := g.lookupTaskSession(ctx, ref.ID)
 		if err != nil {
-			g.log.Error("task index lookup failed; counting the child as live", "taskId", ref.ID, "conversation", rec.Key, "err", err)
+			g.log.Error("task index lookup failed; counting the child as live", lib.LogKeyTask, ref.ID, correlationAttr(ref.CorrelationID), "conversation", rec.Key, "err", err)
 			return ref.ID
 		}
 		if key != "" {
@@ -1449,7 +1449,7 @@ func (g *Gateway) dropFailedChildren(ctx context.Context, rec *SessionRecord, ta
 			kept = append(kept, ref)
 			continue
 		}
-		g.retireTaskRoute(ctx, ref.ID)
+		g.retireTaskRoute(ctx, ref.ID, ref.CorrelationID)
 	}
 	rec.Tasks = kept
 	for i := range rec.Tasks {
@@ -1469,7 +1469,7 @@ func (g *Gateway) dropFailedWake(ctx context.Context, rec *SessionRecord, childI
 			kept = append(kept, ref)
 			continue
 		}
-		g.retireTaskRoute(ctx, ref.ID)
+		g.retireTaskRoute(ctx, ref.ID, ref.CorrelationID)
 	}
 	rec.Tasks = kept
 }
@@ -1513,7 +1513,7 @@ func (g *Gateway) flushNotices(conversation string, rs *relayState) {
 // a phrase for the chain root's terminal reason (observeChildEnd). A stop
 // the requester asked for reports false and no reason.
 func (g *Gateway) wakeSession(ctx context.Context, rec *SessionRecord, child TaskRef, state lib.TaskState, turns []string, result, reason string, resultPosted, cardsPending bool) (bool, string) {
-	log := g.log.With("child", child.ID, "conversation", rec.Key, "state", string(state))
+	log := g.log.With(lib.LogKeyTask, child.ID, correlationAttr(child.CorrelationID), "child", child.ID, "conversation", rec.Key, "state", string(state))
 	// The gateway published a cancel for the child: the human said stop,
 	// and whatever the executor answered with, waking the session would act
 	// against it. A canceled nobody asked for (a supervisor's) is a failure
@@ -1637,6 +1637,10 @@ func (g *Gateway) startWake(ctx context.Context, rec *SessionRecord, child, pare
 		// incarnation. So the wake's incarnation starts from the parent's
 		// set, taken before freshIncarnation rotates it away.
 		inherited, inheritedUnknown, inheritedSince := rec.sessionAuthorsOf()
+		// And the parent incarnation's tier stamp (SessionTier), which the
+		// wake keeps rather than stamps: it continues that turn, at its tier.
+		stamped := rec.SessionTierFor != "" && rec.SessionTierFor == rec.BusSession
+		inheritedTier := rec.SessionTier
 		// The cap holds and the previous pod is retired here; a refusal
 		// has posted the standard notice, and the child's result stands
 		// as relayed.
@@ -1645,6 +1649,9 @@ func (g *Gateway) startWake(ctx context.Context, rec *SessionRecord, child, pare
 			return false, "the session could not be started"
 		}
 		rec.seedSessionAuthors(inherited, inheritedUnknown, inheritedSince)
+		if stamped {
+			rec.SessionTier, rec.SessionTierFor = inheritedTier, rec.BusSession
+		}
 	}
 	// The wake is the delegating turn's successor: the chain's correlation
 	// id (a task spawned in service of another inherits it) and the child's
@@ -1806,15 +1813,15 @@ func (g *Gateway) tellProfileParentNoChild(ctx context.Context, rec *SessionReco
 	} else if parent.BatchSize > 0 || len(parent.Children) > 0 {
 		return
 	}
-	if !g.profileParentListens(ctx, &parent, "") {
+	if !g.profileParentListens(ctx, &parent, TaskRef{}) {
 		return
 	}
 	text := delegationRefusalText(reason)
 	if err := g.publishDelegationRefusal(ctx, rec, parent, lib.DelegationRefusal{Text: text, Round: round, Busy: busy}); err != nil {
-		g.log.Error("delegation refusal not delivered to its parent", "parent", parent.ID, "round", max(round, 1), "err", err)
+		g.log.Error("delegation refusal not delivered to its parent", lib.LogKeyTask, parent.ID, correlationAttr(parent.CorrelationID), "parent", parent.ID, "round", max(round, 1), "err", err)
 		return
 	}
-	g.log.Info("delegation refusal delivered to its parent", "parent", parent.ID, "round", max(round, 1))
+	g.log.Info("delegation refusal delivered to its parent", lib.LogKeyTask, parent.ID, correlationAttr(parent.CorrelationID), "parent", parent.ID, "round", max(round, 1))
 }
 
 // delegationRefusalText is the parent's line for a DelegationEnd reason:

@@ -17,6 +17,7 @@ func never() bool { return false }
 func is(v bool) func() bool { return func() bool { return v } }
 
 func TestABreakerOpensHoldsAndCloses(t *testing.T) {
+	t.Parallel()
 	b := newBreakers()
 	cfg := lib.DispatchConfig{BreakerThreshold: 2, BreakerCooldownSeconds: 60}
 	t0 := time.Unix(1_000_000, 0)
@@ -74,6 +75,7 @@ func TestABreakerOpensHoldsAndCloses(t *testing.T) {
 // task in flight, or an older submission waiting, a submission waits; with
 // neither, it is admitted. None of these is "open".
 func TestAHalfOpenBreakerTriesTheOldestOneAtATime(t *testing.T) {
+	t.Parallel()
 	b := newBreakers()
 	cfg := lib.DispatchConfig{BreakerThreshold: 1, BreakerCooldownSeconds: 60}
 	t0 := time.Unix(1_000_000, 0)
@@ -92,6 +94,7 @@ func TestAHalfOpenBreakerTriesTheOldestOneAtATime(t *testing.T) {
 // half open, a new submission is tried though that task still runs (a
 // parent waiting on its child, or a healthy long task).
 func TestAHalfOpenBreakerIsNotHeldByATaskRunningBeforeItOpened(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0", "tse-1", "tse-2")
 	b.ensure("tse", 3, 0, "read")
 	long := b.worker("tse", "read", "tse-0", answerAccept, time.Hour)
@@ -123,6 +126,7 @@ func TestAHalfOpenBreakerIsNotHeldByATaskRunningBeforeItOpened(t *testing.T) {
 // waiting over a cap (here a top task the profile's concurrency holds)
 // doesn't hold a child that would fit.
 func TestAnOlderSubmissionWaitingOverACapDoesNotHoldAHalfOpenBreaker(t *testing.T) {
+	t.Parallel()
 	d := bareDispatcher()
 	d.breakers = newBreakers()
 	t0 := time.Now()
@@ -150,6 +154,7 @@ func TestAnOlderSubmissionWaitingOverACapDoesNotHoldAHalfOpenBreaker(t *testing.
 // A probe belongs to the opening it was reserved under: once its breaker
 // closes and opens again, the old probe still running holds nothing.
 func TestAProbeOfAnEarlierOpeningDoesNotHoldTheBreaker(t *testing.T) {
+	t.Parallel()
 	d := bareDispatcher()
 	d.breakers = newBreakers()
 	cfg := lib.DispatchConfig{BreakerThreshold: 1, BreakerCooldownSeconds: 60}
@@ -171,6 +176,7 @@ func TestAProbeOfAnEarlierOpeningDoesNotHoldTheBreaker(t *testing.T) {
 // Health tells a breaker's hold from a cap stall, and lists a half-open
 // breaker, which holds submissions too.
 func TestHealthReportsABreakerHold(t *testing.T) {
+	t.Parallel()
 	d := bareDispatcher()
 	d.breakers = newBreakers()
 	t0 := d.now()
@@ -191,6 +197,7 @@ func TestHealthReportsABreakerHold(t *testing.T) {
 // keeps killing workers can't reset the breaker by stopping a task. The
 // next submission is then tried as the next probe, so the tier isn't stuck.
 func TestAStoppedProbeLeavesTheBreakerAsItWas(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0", "tse-1", "tse-2")
 	withStopStream(t, b)
 	b.ensure("tse", 2, 0, "read")
@@ -228,6 +235,7 @@ func TestAStoppedProbeLeavesTheBreakerAsItWas(t *testing.T) {
 // With no breaker on a (profile, tier), nothing is held there, so no
 // waiting entry is "older" (and the scan isn't paid on every admission).
 func TestNoBreakerMeansNothingIsOlder(t *testing.T) {
+	t.Parallel()
 	d := bareDispatcher()
 	d.breakers = newBreakers()
 	t0 := time.Now()
@@ -241,6 +249,7 @@ func TestNoBreakerMeansNothingIsOlder(t *testing.T) {
 // admitted; a child of any other task (here one serving another user
 // interaction) is held as a top task is.
 func TestAHalfOpenProbesChildRunsAndAStrangersChildWaits(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0", "tse-1", "tse-2")
 	b.ensure("tse", 3, 0, "read")
 	dead := b.worker("tse", "read", "tse-0", answerAccept, time.Hour)
@@ -297,6 +306,7 @@ func TestAHalfOpenProbesChildRunsAndAStrangersChildWaits(t *testing.T) {
 // silent since before the stop is past the silence threshold (a renewal and
 // a tick) when the grace ends, whatever renewSeconds is.
 func TestTheStopGraceCoversARenewal(t *testing.T) {
+	t.Parallel()
 	for _, c := range []struct {
 		renew, grace int
 		want         time.Duration
@@ -317,6 +327,7 @@ func TestTheStopGraceCoversARenewal(t *testing.T) {
 // worker dying after the stop still counts as an expiry and re-opens it, so
 // stopping each poisoned task can't hide the workers it kills.
 func TestAStoppedTaskEndingOnItsOwnLeavesTheBreakerAsItWas(t *testing.T) {
+	t.Parallel()
 	for name, c := range map[string]struct {
 		end          func(w *fakeWorker)
 		grace, lease int
@@ -388,6 +399,7 @@ func TestAStoppedTaskEndingOnItsOwnLeavesTheBreakerAsItWas(t *testing.T) {
 
 // A config that leaves the knobs at 0 takes the defaults.
 func TestBreakerDefaults(t *testing.T) {
+	t.Parallel()
 	if breakerThreshold(lib.DispatchConfig{}) != defaultBreakerThreshold || breakerCooldown(lib.DispatchConfig{}) != defaultBreakerCooldown {
 		t.Error("zero knobs did not take the defaults")
 	}
@@ -397,6 +409,7 @@ func TestBreakerDefaults(t *testing.T) {
 // threshold of 2. A third submission is held queued, not refused: no
 // terminal, shown waiting, and the breaker in health.
 func TestLeaseExpiriesOpenTheBreaker(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0", "tse-1")
 	b.ensure("tse", 2, 0, "read")
 	for _, pod := range []string{"tse-0", "tse-1"} {
@@ -429,6 +442,7 @@ func TestLeaseExpiriesOpenTheBreaker(t *testing.T) {
 
 // A task that runs to its end clears its (profile, tier)'s run of expiries.
 func TestAFinishedTaskClearsTheBreaker(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0")
 	b.ensure("tse", 1, 0, "read")
 	b.worker("tse", "read", "tse-0", answerAccept, 300*time.Millisecond)
@@ -448,6 +462,7 @@ func TestAFinishedTaskClearsTheBreaker(t *testing.T) {
 // refused) and runs once the first has finished. The task whose expiry
 // opened the breaker, submitted again under its id, is never run again.
 func TestAHalfOpenBreakerTriesTheOldestHeldTask(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0", "tse-1", "tse-2")
 	b.ensure("tse", 2, 0, "read")
 	dead := b.worker("tse", "read", "tse-0", answerAccept, time.Hour)
@@ -508,6 +523,7 @@ func (w *fakeWorker) startedTask(taskID string) bool {
 // A submission an open breaker holds still ends at its profile's queue
 // timeout, rejected queue-timeout, rather than waiting for ever.
 func TestAHeldSubmissionEndsAtItsQueueTimeout(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0")
 	b.ensure("tse", 1, 0, "read")
 	b.worker("tse", "read", "tse-0", answerAccept, time.Hour)
@@ -531,6 +547,7 @@ func TestAHeldSubmissionEndsAtItsQueueTimeout(t *testing.T) {
 // than serialising the tier until one. (A stopped probe is neutral:
 // TestAStoppedProbeLeavesTheBreakerAsItWas.)
 func TestAHalfOpenProbeEndingWithoutAWorkerLossClosesTheBreaker(t *testing.T) {
+	t.Parallel()
 	for name, end := range map[string]func(b *bus, ti *testInstall){
 		"deadline": func(_ *bus, ti *testInstall) {
 			ti.update(func(c *lib.DispatchConfig) { c.Profiles[0].ActiveDeadlineSeconds = 2 })

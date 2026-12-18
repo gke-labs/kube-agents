@@ -9,6 +9,7 @@ import json
 import math
 import os
 import hashlib
+import heapq
 import queue
 import random
 import re
@@ -33,7 +34,7 @@ from pathlib import Path
 
 import logging
 
-from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException
+from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Query
 from agent_common_server import _run_env, CONFIG_PATH, DOTENV_PATH
 import board_health_card
 import board_snapshot
@@ -199,6 +200,8 @@ CLEANUP_TTL_DAYS = int(os.getenv("SESSION_KV_CLEANUP_TTL_DAYS", "14"))
 INCIDENT_DB_TIMEOUT_SECONDS = 5.0
 # The report stored for one chat thread.
 INCIDENT_REPORT_QUERY = "SELECT report FROM incidents WHERE chat_id = ? AND thread_id = ?"
+# The same report with the source of its row, the name its writer gave.
+INCIDENT_REPORT_SOURCE_QUERY = "SELECT report, source FROM incidents WHERE chat_id = ? AND thread_id = ?"
 
 # The data volume warning. A full volume fails every kanban and session write
 # with a bare `disk I/O error` and nothing in chat says why, so this server, the
@@ -466,12 +469,35 @@ INCIDENT_TRIAGE_OPEN_PR_ON = "true"
 # number is no limit. Read per call, so a test can change it.
 INCIDENT_TRIAGE_MAX_OPEN_PR_ENV = "INCIDENT_TRIAGE_MAX_OPEN_PULL_REQUESTS"
 # A triage pull request is one whose source branch starts with
-# INCIDENT_PR_BRANCH_PREFIX. Counted with the forge's open list, a page of
-# TRIAGE_PR_LIST_PAGE_SIZE at a time, up to TRIAGE_PR_LIST_MAX_PAGES pages per
-# managed repository, within TRIAGE_PR_COUNT_TIMEOUT_S for the whole count.
-TRIAGE_PR_LIST_PAGE_SIZE = 100
-TRIAGE_PR_LIST_MAX_PAGES = 10
+# INCIDENT_PR_BRANCH_PREFIX. Counted from the broker's shared listing of the
+# install's own open proposals (TRIAGE_PR_LISTING_VERB, proposal_listing.py):
+# one read of what the broker keeps, no forge call, answered within
+# TRIAGE_PR_COUNT_TIMEOUT_S.
+TRIAGE_PR_LISTING_VERB = "proposal-listing"
 TRIAGE_PR_COUNT_TIMEOUT_S = 10.0
+# The listing's answer: one entry per managed repository, with its state. A
+# listed repository gives its rows and the time they were read, one the broker
+# cannot list gives the rows the broker last knew of it (state
+# TRIAGE_PR_LISTING_NONE; never listed since the broker started, only those of
+# the proposals the broker opened in it), and any other state leaves the count unknown.
+TRIAGE_PR_LISTING_REPOSITORIES_FIELD = "repositories"
+TRIAGE_PR_LISTING_REPOSITORY_FIELD = "repository"
+# The repository's own name on its forge, casefolded, as the broker parsed its
+# key: what a row of the repository's own carries as its source repository.
+TRIAGE_PR_LISTING_PATH_FIELD = "path"
+TRIAGE_PR_LISTING_STATE_FIELD = "state"
+TRIAGE_PR_LISTING_REASON_FIELD = "reason"
+TRIAGE_PR_LISTING_READ_AT_FIELD = "readAt"
+TRIAGE_PR_LISTING_PROPOSALS_FIELD = "proposals"
+TRIAGE_PR_LISTING_FAILURES_FIELD = "failures"
+TRIAGE_PR_LISTING_SOURCE_FIELD = "source"
+TRIAGE_PR_LISTING_SOURCE_REPO_FIELD = "sourceRepo"
+TRIAGE_PR_LISTING_LISTED = "listed"
+TRIAGE_PR_LISTING_NONE = "none"
+# The reason beside a listed repository whose rows are kept from before it
+# grew past what a refresh reads: no refresh replaces them.
+TRIAGE_PR_LISTING_TOO_MANY_OPEN = "too_many_open"
+TRIAGE_PR_LISTING_STAMP_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 # A branch a triage was routed to open counts from the routing on, before its
 # pull request exists: a node failure breaks many pods at once, and their
 # diagnoses finish minutes later. One reservation per triage and branch. It
@@ -479,14 +505,28 @@ TRIAGE_PR_COUNT_TIMEOUT_S = 10.0
 # when the triage's pull-request card (title TRIAGE_PR_CARD_TITLE_PREFIX) is
 # done or archived, when the triage does not start, or after
 # TRIAGE_PR_RESERVATION_MAX_S: for a card never filed, and for a card blocked,
-# or held behind a blocked triage card, that long.
+# or held behind a blocked triage card, that long. The time limit applies only
+# once every repository that has a listing was listed after the reservation was
+# made: until then a pull request it opened may be in a listing not yet read.
+# A listing kept through failed refreshes, or from before its repository grew
+# past what a refresh reads, is left out: the broker adds each pull request it
+# opens there to the kept rows.
 TRIAGE_PR_RESERVATION_MAX_S = 86400
+# The oldest listing of a repository the count accepts, sent as the verb's
+# TRIAGE_PR_LISTING_MAX_AGE_FIELD. A repository listed longer ago is answered
+# unknown, so the count is unknown. Tied to the reservation's time limit: every
+# listing the count reads is then newer than a reservation that has reached
+# the limit, so a listing that stopped refreshing cannot keep reservations past
+# it, nor release one on a settled card whose pull request it never read.
+TRIAGE_PR_LISTING_MAX_AGE_S = TRIAGE_PR_RESERVATION_MAX_S
+TRIAGE_PR_LISTING_MAX_AGE_FIELD = "maxAge"
 TRIAGE_PR_CARD_TITLE_PREFIX = "Open GitOps PR for "
 TRIAGE_PR_CARD_SETTLED_STATUSES = ("done", "archived")
-# When the open list cannot be read (a forge error, the timeout, more pages
-# than TRIAGE_PR_LIST_MAX_PAGES), the count is unknown. True treats it as at
-# the limit: a limit a forge outage could lift does not hold in an outage, and
-# a human can still `apply`.
+# When the listing cannot be read (the broker does not answer, the listing is
+# switched off, a repository's listing is unknown or older than
+# TRIAGE_PR_LISTING_MAX_AGE_S), the count is unknown. True
+# treats it as at the limit: a limit an outage could lift does not hold in an
+# outage, and a human can still `apply`.
 TRIAGE_PR_UNCOUNTED_AT_LIMIT = True
 # Posted in the alert's thread when the limit holds a triage's pull request back.
 TRIAGE_PR_CAP_NOTE = (
@@ -1330,6 +1370,11 @@ SECONDS_PER_MINUTE = 60
 # taking the whole server down with it.
 DEFAULT_TRIAGE_WATCHDOG_SECONDS = 3600
 TRIAGE_WATCHDOG_SECONDS = _alert_daily_limit("TRIAGE_WATCHDOG_SECONDS", DEFAULT_TRIAGE_WATCHDOG_SECONDS)
+DEFAULT_UNFILED_TRIAGE_RETRY_SECONDS = 300
+UNFILED_TRIAGE_RETRY_SECONDS = _alert_daily_limit("UNFILED_TRIAGE_RETRY_SECONDS", DEFAULT_UNFILED_TRIAGE_RETRY_SECONDS)
+DEFAULT_UNFILED_TRIAGE_MAX_RETRIES = 2
+UNFILED_TRIAGE_MAX_RETRIES = _alert_daily_limit("UNFILED_TRIAGE_MAX_RETRIES", DEFAULT_UNFILED_TRIAGE_MAX_RETRIES)
+UNFILED_TRIAGE_THREAD_NAME = "unfiled-triage-retry"
 # How long a quiet follow-up with no chat thread keeps waiting for the alert's
 # card, or for a board that would not answer, counted from the daemon's first
 # attempt (a 503 the watcher retries each sweep) before it is answered
@@ -1645,8 +1690,11 @@ DRIFT_BACKLOG_MAX_WAIT_TEXT = "30 minutes"
 # audit time each record carries, because Pub/Sub delivers in no order. With
 # no end seen it runs DRIFT_UPGRADE_WINDOW_SECONDS, above the ten minutes the
 # installer gives Helm. Outside a window a live `release` row is carded
-# whatever its principal's count. A `crd` row needs no window: the installer
-# applies the CRDs before Helm starts, by a gap with no bound.
+# whatever its principal's count. A `crd` row needs no window to be digested:
+# the installer applies the CRDs before Helm starts. It stays out of chat only
+# when an upgrade of its principal is seen that started at most
+# DRIFT_UPGRADE_WINDOW_SECONDS after the CRD was written and had not ended
+# when it was.
 DRIFT_OWN_RELEASE_KEY = "own_release"
 DRIFT_OWN_RELEASE_CRD = "crd"
 DRIFT_OWN_RELEASE_OBJECT = "release"
@@ -1705,6 +1753,13 @@ DRIFT_BACKLOG_CAUSE_TEXT = {
         "touched only kube-agents' own objects while a Helm upgrade by the same principal was under way",
     ),
 }
+# The causes a chat digest leaves out when the row rests on an upgrade of its
+# principal (DRIFT_UPGRADE_FIELD): writes to kube-agents' own objects inside the
+# principal's Helm upgrade, and writes to its own CRDs before or during one. A
+# CRD row with no upgrade seen is posted, as a person's hand write would be.
+# The rows left out are still marked digested, listed by the feed, and kept in
+# the board card that an install with no chat route files.
+DRIFT_BACKLOG_CHAT_QUIET_CAUSES = frozenset({DRIFT_CAUSE_CRD, DRIFT_CAUSE_UPGRADE})
 # The order the causes are listed in when a digest holds more than one: the
 # cause that needs a person first.
 DRIFT_BACKLOG_CAUSE_ORDER = (DRIFT_CAUSE_NO_UPGRADE, DRIFT_CAUSE_LATE, DRIFT_CAUSE_CRD, DRIFT_CAUSE_UPGRADE)
@@ -2107,20 +2162,43 @@ def init_db() -> None:
                 )
                 """
             )
-            # The fleet-audit run whose report each audit job last posted, so a
-            # run's report is posted once and a later run that never reached
-            # `finish` gets the not-finished notice instead of it.
+            # The fleet-audit run each audit job last posted for, by its report
+            # or by a failure notice, so a run's report is posted once and a
+            # later run that never reached `finish` gets the not-finished notice
+            # instead of it. `run` and `posted_at` are the last post of either
+            # kind; `report_run` and `report_posted_at` are the last report
+            # post, which a failure notice leaves in place, so a reader
+            # (bootstrap_delivery._relay_posts) can still tell that it posted.
+            # A row a failure notice created has `report_run` '' until a report
+            # posts; NULL marks a row from before these columns.
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS audit_report_runs (
-                    profile   TEXT NOT NULL,
-                    job_id    TEXT NOT NULL,
-                    run       TEXT NOT NULL,
-                    posted_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    profile          TEXT NOT NULL,
+                    job_id           TEXT NOT NULL,
+                    run              TEXT NOT NULL,
+                    posted_at        TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    report_run       TEXT,
+                    report_posted_at TIMESTAMP,
                     PRIMARY KEY (profile, job_id)
                 )
                 """
             )
+            # A database from before the report columns gains them NULL: its
+            # row's post cannot be told a report from a failure notice.
+            report_columns = {row[1] for row in conn.execute("PRAGMA table_info(audit_report_runs)")}
+            if "report_run" not in report_columns:
+                try:
+                    conn.execute("ALTER TABLE audit_report_runs ADD COLUMN report_run TEXT")
+                except sqlite3.OperationalError as exc:
+                    if _SQLITE_DUPLICATE_COLUMN_SUBSTR not in str(exc).lower():
+                        raise
+            if "report_posted_at" not in report_columns:
+                try:
+                    conn.execute("ALTER TABLE audit_report_runs ADD COLUMN report_posted_at TIMESTAMP")
+                except sqlite3.OperationalError as exc:
+                    if _SQLITE_DUPLICATE_COLUMN_SUBSTR not in str(exc).lower():
+                        raise
             # The failure each job last posted, and when, so a failure that
             # repeats is posted once: the next post is a different failure, or
             # the same one after a run that finished cleanly.
@@ -4136,84 +4214,130 @@ def _incident_triage_pull_request_limit() -> int:
     return _alert_daily_limit(INCIDENT_TRIAGE_MAX_OPEN_PR_ENV, 0)
 
 
-# Held from the count to the reservation, so triages that start together
-# (TRIAGE_START_WORKERS) count each other.
+# Held from the read of the listing to the reservation, so triages that start
+# together (TRIAGE_START_WORKERS) count each other and act on the listing in
+# the order they read it.
 _TRIAGE_PR_CLAIM_LOCK = threading.Lock()
-# The forge count's thread, at most one at a time: a count abandoned at its
-# deadline keeps its thread until the forge answers, and a count that finds one
-# still running is uncounted rather than starting another.
-_TRIAGE_PR_COUNT_THREAD: Optional[threading.Thread] = None
-_TRIAGE_PR_COUNT_THREAD_LOCK = threading.Lock()
 
 
-def _open_triage_pull_request_branches(timeout: float) -> Optional[Set[str]]:
-    """The source branches of the open triage pull requests in the managed repositories, or None when unknown.
+class _TriageListing(NamedTuple):
+    """What the shared listing says of the open triage pull requests."""
 
-    Unknown is any forge error, no answer within ``timeout``, a repository
-    with more than TRIAGE_PR_LIST_MAX_PAGES pages of open proposals, or an
-    earlier count still waiting on the forge. Read on a daemon thread, so a
-    forge call past the timeout is abandoned rather than waited on, and only
-    one such thread runs at a time (_TRIAGE_PR_COUNT_THREAD).
+    # The source branches of the open triage pull requests.
+    branches: Set[str]
+    # When the oldest listing among the listed repositories was read, in epoch
+    # seconds, leaving out a listing kept through failed refreshes or from
+    # before its repository grew past what a refresh reads; None when no
+    # repository has a listing that counts here.
+    oldest_read_at: Optional[float]
+
+
+def _triage_listing_same_repository(source_repo: str, here: str) -> bool:
+    """Whether a proposal's ``sourceRepo`` names the repository whose path on its forge is ``here``.
+
+    ``here`` is the path the broker names beside the repository's key, the
+    forge's own name for it, casefolded: the two are equal whole, whatever
+    URL registered the repository. Empty is a fork the forge did not name.
     """
-    global _TRIAGE_PR_COUNT_THREAD
-    answer: queue.Queue[tuple[bool, Any]] = queue.Queue(maxsize=1)
+    return bool(source_repo) and source_repo.casefold() == here.casefold()
 
-    def _list() -> None:
-        try:
-            import forge
 
-            branches: Set[str] = set()
-            for repo in gitops_workspace.get_managed_repos():
-                # A fork's proposal names its own repository in `sourceRepo`;
-                # only a branch on this repository is the install's.
-                here = "/".join(repo.casefold().split("/")[-2:])
-                for page in range(1, TRIAGE_PR_LIST_MAX_PAGES + 1):
-                    listing = forge.call(
-                        "proposal-list",
-                        {"state": PROPOSAL_OPEN_STATE, "limit": TRIAGE_PR_LIST_PAGE_SIZE, "page": page},
-                        repo,
-                        retry_transient=True,
-                    )
-                    for proposal in listing.get("proposals") or []:
-                        if not isinstance(proposal, dict):
-                            continue
-                        source = proposal.get("source")
-                        source_repo = str(proposal.get("sourceRepo") or "").casefold()
-                        if source_repo and "/".join(source_repo.split("/")[-2:]) != here:
-                            continue
-                        if isinstance(source, str) and source.startswith(INCIDENT_PR_BRANCH_PREFIX):
-                            branches.add(source)
-                    if not listing.get("truncated"):
-                        break
-                else:
-                    raise RuntimeError(f"{repo} has more than {TRIAGE_PR_LIST_MAX_PAGES} pages of open proposals")
-            answer.put((True, branches))
-        except Exception as exc:
-            answer.put((False, exc))
+def _open_triage_pull_request_branches(timeout: float) -> Optional[_TriageListing]:
+    """The open triage pull requests in the managed repositories, or None when unknown.
 
-    with _TRIAGE_PR_COUNT_THREAD_LOCK:
-        if _TRIAGE_PR_COUNT_THREAD is not None and _TRIAGE_PR_COUNT_THREAD.is_alive():
-            logger.warning("Could not count the open triage pull requests: an earlier count is still waiting on the forge")
-            return None
-        _TRIAGE_PR_COUNT_THREAD = threading.Thread(target=_list, name="triage-pr-count", daemon=True)
-        _TRIAGE_PR_COUNT_THREAD.start()
+    One read of the broker's shared listing, accepting no repository's listing
+    older than TRIAGE_PR_LISTING_MAX_AGE_S; no forge call.
+    Unknown is a broker that does not answer or refuses (the listing switched
+    off included; ``timeout`` bounds the wait on the sandbox hop only, and
+    with no sandbox the agent pod has no broker address, so the call fails at
+    once), an answer that is not the listing's
+    shape (a listed repository whose proposals are not a list of objects, or
+    whose source branch is not text, included), and any repository whose
+    listing is neither kept, and that new, nor counted at the rows the broker
+    last knew of it (a repository the broker cannot list; its rows count as a
+    listed repository's do, and it has no read time). A proposal the forge
+    named no source branch for is passed over. An incident branch that names
+    its source repository, in a repository the answer gives no path for (a
+    broker older than the path), also leaves the count unknown: nothing then
+    says whether the row is the install's own or a fork's.
+    """
     try:
-        ok, result = answer.get(timeout=timeout)
-    except queue.Empty:
-        logger.warning(f"Could not count the open triage pull requests within {timeout:.1f}s")
+        import forge
+
+        answer = forge.call_install(
+            TRIAGE_PR_LISTING_VERB, {TRIAGE_PR_LISTING_MAX_AGE_FIELD: TRIAGE_PR_LISTING_MAX_AGE_S}, timeout_s=timeout
+        )
+        repositories = answer.get(TRIAGE_PR_LISTING_REPOSITORIES_FIELD)
+        if not isinstance(repositories, list):
+            raise ValueError("the answer names no repositories")
+        branches: Set[str] = set()
+        read_ats = []
+        for entry in repositories:
+            if not isinstance(entry, dict):
+                raise ValueError("a repository's answer is not an object")
+            repo = str(entry.get(TRIAGE_PR_LISTING_REPOSITORY_FIELD) or "")
+            state = entry.get(TRIAGE_PR_LISTING_STATE_FIELD)
+            proposals = entry.get(TRIAGE_PR_LISTING_PROPOSALS_FIELD)
+            if state == TRIAGE_PR_LISTING_NONE:
+                # No listing: the rows are the last the broker knew, and a
+                # broker that names none holds none.
+                if proposals is None:
+                    continue
+            elif state != TRIAGE_PR_LISTING_LISTED:
+                raise ValueError(f"{repo} is {state} ({entry.get(TRIAGE_PR_LISTING_REASON_FIELD)})")
+            else:
+                read_at = datetime.strptime(
+                    str(entry.get(TRIAGE_PR_LISTING_READ_AT_FIELD)), TRIAGE_PR_LISTING_STAMP_FORMAT
+                ).replace(tzinfo=timezone.utc)
+                failures = entry.get(TRIAGE_PR_LISTING_FAILURES_FIELD)
+                failing = isinstance(failures, int) and not isinstance(failures, bool) and failures > 0
+                too_many = entry.get(TRIAGE_PR_LISTING_REASON_FIELD) == TRIAGE_PR_LISTING_TOO_MANY_OPEN
+                # A listing kept through failed refreshes, or from before its
+                # repository grew past what a refresh reads, is old for a
+                # reason of its own, and the broker still adds to it each pull
+                # request it opens there: its read time holds no other
+                # repository's reservation. Anything but a count of failures
+                # or that reason leaves the read time in.
+                if not (failing or too_many):
+                    read_ats.append(read_at.timestamp())
+            # A fork's proposal names its own repository in `sourceRepo`;
+            # only a branch on this repository is the install's.
+            here = entry.get(TRIAGE_PR_LISTING_PATH_FIELD)
+            if not isinstance(proposals, list):
+                raise ValueError(f"{repo} is {state} without a list of proposals")
+            for proposal in proposals:
+                if not isinstance(proposal, dict):
+                    raise ValueError(f"{repo} lists a proposal that is not an object")
+                source = proposal.get(TRIAGE_PR_LISTING_SOURCE_FIELD)
+                if source is None:
+                    # The forge named no branch for it: not a triage branch.
+                    continue
+                if not isinstance(source, str):
+                    # A row this reader cannot read may be a triage pull request.
+                    raise ValueError(f"{repo} lists a proposal whose source branch is not text")
+                source_repo = str(proposal.get(TRIAGE_PR_LISTING_SOURCE_REPO_FIELD) or "")
+                if not source.startswith(INCIDENT_PR_BRANCH_PREFIX) or not source_repo:
+                    continue
+                if not isinstance(here, str) or not here:
+                    raise ValueError(f"{repo} is answered without its path")
+                if _triage_listing_same_repository(source_repo, here):
+                    branches.add(source)
+    except Exception as exc:
+        logger.warning(f"Could not count the open triage pull requests: {exc!r}")
         return None
-    if not ok:
-        logger.warning(f"Could not count the open triage pull requests: {result!r}")
-        return None
-    return result
+    return _TriageListing(branches, min(read_ats) if read_ats else None)
 
 
 def _settled_triage_pull_request_sessions(session_ids: Sequence[str], listed_at: float) -> Set[str]:
     """Those of ``session_ids`` whose pull-request card is done or archived, and
-    opened no pull request after ``listed_at``, when the forge list was read.
+    opened no pull request after ``listed_at``, when the oldest listing was read.
 
     A card that opened one after that read keeps its reservation: the read did
     not see the pull request, so the reservation is what still counts it.
+    A listing kept through failed refreshes, or from before its repository
+    grew past what a refresh reads, is not among those listings
+    (_open_triage_pull_request_branches): the broker adds each pull request it
+    opens there to the kept rows, so the branch shows in them.
     Best-effort: a board that cannot be read settles none, so their
     reservations hold until the backstop.
     """
@@ -4245,33 +4369,51 @@ def _settled_triage_pull_request_sessions(session_ids: Sequence[str], listed_at:
 def _claim_triage_pull_request(session_id: str, payload: Dict[str, Any], limit: int) -> Optional[str]:
     """Reserve the incident's branch against ``limit``; None when reserved, else the note for its thread.
 
-    The count is the branches with an open triage pull request plus the
-    branches reserved and not yet released (TRIAGE_PR_RESERVATION_MAX_S says
-    when a reservation ends). An incident whose branch is already among them
+    The count is the branches with an open triage pull request in the shared
+    listing plus the branches reserved and not yet released
+    (TRIAGE_PR_RESERVATION_MAX_S says when a reservation ends). An incident
+    whose branch is already among them
     adds nothing, because its card revises that pull request, so it is always
     reserved.
     """
     branch = _incident_branch(session_id, payload)
-    # Read before the lock, so a slow forge does not hold the other starts.
-    # A pull request that opens after this read is still counted, through
-    # the reservation that routed it (_settled_triage_pull_request_sessions).
-    listed_at = time.time()
-    open_branches = _open_triage_pull_request_branches(TRIAGE_PR_COUNT_TIMEOUT_S)
-    if open_branches is None and TRIAGE_PR_UNCOUNTED_AT_LIMIT:
-        logger.warning(f"Triage {session_id} files no pull-request card: the open triage pull requests could not be counted")
-        return TRIAGE_PR_UNCOUNTED_NOTE.format(limit=limit)
+    # One claim at a time reads the listing and acts on it, so no claim
+    # releases a reservation or counts on an answer older than one another
+    # claim already acted on: a claim that read before a pull request opened
+    # and acted after another had released that pull request's reservation
+    # would count neither. A broker that does not answer holds each waiting
+    # start for up to TRIAGE_PR_COUNT_TIMEOUT_S for each claim ahead of it.
     with _TRIAGE_PR_CLAIM_LOCK:
+        # A pull request that opened after the oldest listing was read is
+        # still counted, through the reservation that routed it
+        # (_settled_triage_pull_request_sessions).
+        asked_at = time.time()
+        listing = _open_triage_pull_request_branches(TRIAGE_PR_COUNT_TIMEOUT_S)
+        open_branches = None if listing is None else listing.branches
+        # With no listing to be older than, a reservation is judged as of this read.
+        listed_at = (
+            asked_at if listing is None or listing.oldest_read_at is None else min(asked_at, listing.oldest_read_at)
+        )
+        if open_branches is None and TRIAGE_PR_UNCOUNTED_AT_LIMIT:
+            logger.warning(
+                f"Triage {session_id} files no pull-request card: the open triage pull requests could not be counted"
+            )
+            return TRIAGE_PR_UNCOUNTED_NOTE.format(limit=limit)
         try:
             with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=LEDGER_WRITE_TIMEOUT_S)) as conn:
                 now = time.time()
                 rows = conn.execute("SELECT branch, session_id, reserved_at FROM triage_pr_reservations").fetchall()
+                # A settled card's reservation ends early because what the
+                # broker answers holds its pull request: a listing read since
+                # then, or, in a repository the broker cannot list, the row
+                # the broker kept when it opened the pull request.
                 settled = _settled_triage_pull_request_sessions([row[1] for row in rows], listed_at)
                 released = [
                     (row[0], row[1])
                     for row in rows
                     if (open_branches is not None and row[0] in open_branches)
                     or row[1] in settled
-                    or now - float(row[2]) >= TRIAGE_PR_RESERVATION_MAX_S
+                    or (now - float(row[2]) >= TRIAGE_PR_RESERVATION_MAX_S and float(row[2]) <= listed_at)
                 ]
                 conn.executemany("DELETE FROM triage_pr_reservations WHERE branch = ? AND session_id = ?", released)
                 counted = set(open_branches or ()) | {row[0] for row in rows if (row[0], row[1]) not in released}
@@ -5305,6 +5447,8 @@ class _TriageStart(NamedTuple):
     event_row_id: Optional[int]
     notice: Optional[_TriageNotice]
     queued_at: float
+    unfiled_attempt: int = 0
+    open_pull_request: Optional[bool] = None
 
 
 class _TriageStartPool:
@@ -5397,7 +5541,11 @@ def _attempt_triage_start(start: _TriageStart) -> None:
     api_url = os.environ.get("PLATFORM_API_URL", PLATFORM_API_URL_DEFAULT)
     # The session lands on the default profile — the front door — which
     # delegates it to the failing cluster's own agent; see _build_agent_query.
-    open_pull_request, limit_note = _triage_pull_request_decision(start)
+    if start.unfiled_attempt == 0:
+        open_pull_request, limit_note = _triage_pull_request_decision(start)
+        start = start._replace(open_pull_request=open_pull_request)
+    else:
+        open_pull_request, limit_note = start.open_pull_request, None
     agent_query = _build_agent_query(start.payload, session_id, open_pull_request=open_pull_request)
     need_session = True
     recreated = False
@@ -5415,12 +5563,15 @@ def _attempt_triage_start(start: _TriageStart) -> None:
             need_session = False
             attempt = _start_agent_turn(api_url, session_id, agent_query, headers)
             if attempt.outcome in (START_OK, START_UNKNOWN):
-                # UNKNOWN: `/chat` was sent and not answered; the turn may be
-                # running, so it is neither retried nor reported as not started.
+                # UNKNOWN: `/chat` was sent and not answered; the turn may still
+                # be running, so it is not retried immediately in this loop nor
+                # reported as not started. `_schedule_unfiled_triage_check`
+                # re-queues it later if no kanban card is filed.
                 mark_triage_state(start.event_row_id, TRIAGE_STATE_STARTED)
                 logger.info(f"TRIAGE_STARTED session={session_id} answer={attempt.outcome} {attempt.detail}".rstrip())
                 if limit_note:
                     _post_triage_pull_request_note(start, limit_note)
+                _schedule_unfiled_triage_check(start)
                 return
             if attempt.detail == GATEWAY_SESSION_LOST:
                 if recreated:
@@ -6574,14 +6725,33 @@ def _last_posted_run(profile: str, job_id: str) -> str:
         return ""
 
 
-def _mark_run_posted(profile: str, job_id: str, run: str) -> None:
+def _mark_run_posted(profile: str, job_id: str, run: str, report: bool) -> None:
+    """Record that `run`'s record is posted: by its report when `report`, else by a failure notice.
+
+    A failure notice updates `run` and `posted_at`, keeping the last report post's columns; it writes
+    `report_run` '' (no report posted) on a row it creates or one from before the columns (NULL), whose
+    last post it has just replaced, so NULL is only ever a row whose last post may be a report.
+    """
     try:
         with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=AUDIT_RUNS_DB_TIMEOUT_S)) as conn:
             with conn:
-                conn.execute(
-                    "INSERT OR REPLACE INTO audit_report_runs (profile, job_id, run) VALUES (?, ?, ?)",
-                    (profile, job_id, run),
-                )
+                if report:
+                    conn.execute(
+                        "INSERT INTO audit_report_runs (profile, job_id, run, posted_at, report_run, report_posted_at) "
+                        "VALUES (?, ?, ?, CURRENT_TIMESTAMP, ?, CURRENT_TIMESTAMP) "
+                        "ON CONFLICT (profile, job_id) DO UPDATE SET run = excluded.run, "
+                        "posted_at = excluded.posted_at, report_run = excluded.report_run, "
+                        "report_posted_at = excluded.report_posted_at",
+                        (profile, job_id, run, run),
+                    )
+                else:
+                    conn.execute(
+                        "INSERT INTO audit_report_runs (profile, job_id, run, posted_at, report_run) "
+                        "VALUES (?, ?, ?, CURRENT_TIMESTAMP, '') "
+                        "ON CONFLICT (profile, job_id) DO UPDATE SET run = excluded.run, "
+                        "posted_at = excluded.posted_at, report_run = COALESCE(audit_report_runs.report_run, '')",
+                        (profile, job_id, run),
+                    )
     except Exception as exc:
         logger.error(f"Relay for {profile}/{job_id}: run {run} not marked posted: {exc!r}")
 
@@ -7216,7 +7386,7 @@ def submit_cron_report(request_data: Dict[str, Any]) -> Dict[str, str]:
         if _failure_already_posted(profile, job_id, failure.reason):
             # Posted once already, with no clean run since: the channel knows.
             if failure_run:
-                _mark_run_posted(profile, audit_job, failure_run)
+                _mark_run_posted(profile, audit_job, failure_run, report=False)
             logger.info(f"Relay for {profile}/{job_id}: the same failure was posted already; not posting it again")
             return {
                 "status": CRON_REPORT_SUPPRESSED,
@@ -7247,7 +7417,7 @@ def submit_cron_report(request_data: Dict[str, Any]) -> Dict[str, str]:
         raise HTTPException(status_code=502, detail=f"chat relay failed: {error}")
     if audit_run or failure_run:
         # Keyed by the same string `audit_chat_report` reads it back under.
-        _mark_run_posted(profile, audit_job, audit_run or failure_run)
+        _mark_run_posted(profile, audit_job, audit_run or failure_run, report=bool(audit_run))
     if failure is not None:
         _record_failure_posted(profile, job_id, failure.reason)
     # 200, because the report is in the channel and the run did its job. `relay`
@@ -7754,7 +7924,9 @@ def _drift_upgrades(rows: Sequence[Dict[str, Any]]) -> Dict[str, list[DriftUpgra
     did between the two upgrades.
     """
     waiting = {
-        row["principal"] for row in rows if _drift_row_payload(row).get(DRIFT_OWN_RELEASE_KEY) == DRIFT_OWN_RELEASE_OBJECT
+        row["principal"]
+        for row in rows
+        if _drift_row_payload(row).get(DRIFT_OWN_RELEASE_KEY) in (DRIFT_OWN_RELEASE_OBJECT, DRIFT_OWN_RELEASE_CRD)
     }
     if not waiting:
         return {}
@@ -7819,8 +7991,29 @@ def _drift_upgrade_of(row: Dict[str, Any], upgrades: Dict[str, list[DriftUpgrade
     return None
 
 
+def _drift_crd_upgrade_of(row: Dict[str, Any], upgrades: Dict[str, list[DriftUpgrade]]) -> Optional[DriftUpgrade]:
+    """The newest upgrade of the row's own principal that started at most
+    DRIFT_UPGRADE_WINDOW_SECONDS after the row's CRD write and had not ended when it was made.
+
+    The installer applies the CRDs before Helm starts, so the upgrade may start after the row,
+    but not long after: a CRD written by hand well before its principal's upgrade is not the
+    upgrade's. Late rows are matched the same way, since the detector often restarts during an
+    upgrade and delivers the installer's CRD writes late.
+    """
+    made = _drift_row_time(row)
+    if made is None:
+        return None
+    skew = timedelta(seconds=DRIFT_UPGRADE_SKEW_SECONDS)
+    lead = timedelta(seconds=DRIFT_UPGRADE_WINDOW_SECONDS)
+    for upgrade in upgrades.get(row["principal"], []):
+        if upgrade.started - lead - skew <= made <= upgrade.until + skew:
+            return upgrade
+    return None
+
+
 def _mark_drift_backlog_causes(rows: Sequence[Dict[str, Any]]) -> None:
-    """Write on each claimed row why it is in the digest route (DRIFT_CAUSE_FIELD)."""
+    """Write on each claimed row why it is in the digest route (DRIFT_CAUSE_FIELD),
+    and the upgrade it rests on (DRIFT_UPGRADE_FIELD) when one is seen."""
     upgrades = _drift_upgrades(rows)
     for row in rows:
         payload = _drift_row_payload(row)
@@ -7828,6 +8021,9 @@ def _mark_drift_backlog_causes(rows: Sequence[Dict[str, Any]]) -> None:
         upgrade = _drift_upgrade_of(row, upgrades) if kind == DRIFT_OWN_RELEASE_OBJECT else None
         if kind == DRIFT_OWN_RELEASE_CRD:
             row[DRIFT_CAUSE_FIELD] = DRIFT_CAUSE_CRD
+            crd_upgrade = _drift_crd_upgrade_of(row, upgrades)
+            if crd_upgrade is not None:
+                row[DRIFT_UPGRADE_FIELD] = crd_upgrade
         elif upgrade is not None:
             row[DRIFT_CAUSE_FIELD] = DRIFT_CAUSE_UPGRADE
             row[DRIFT_UPGRADE_FIELD] = upgrade
@@ -7875,6 +8071,16 @@ def _drift_backlog_summary(rows: Sequence[Dict[str, Any]], with_outcome: bool, r
     cause_lines = [f"{count} {reason}." for count, reason in causes]
     # The rows to review are of the cause listed first (DRIFT_BACKLOG_CAUSE_ORDER).
     return "\n".join([first, cause_lines[0], *review, *cause_lines[1:]])
+
+
+def _drift_backlog_chat_rows(rows: Sequence[Dict[str, Any]]) -> list[Dict[str, Any]]:
+    """The rows a chat digest posts: all but those of DRIFT_BACKLOG_CHAT_QUIET_CAUSES that rest on an upgrade."""
+    return [
+        row
+        for row in rows
+        if row.get(DRIFT_CAUSE_FIELD, DRIFT_CAUSE_LATE) not in DRIFT_BACKLOG_CHAT_QUIET_CAUSES
+        or row.get(DRIFT_UPGRADE_FIELD) is None
+    ]
 
 
 def _drift_review_rows(rows: Sequence[Dict[str, Any]]) -> list[Dict[str, Any]]:
@@ -7945,10 +8151,9 @@ def _drift_backlog_digest_text(rows: Sequence[Dict[str, Any]]) -> str:
     if len(others) > DRIFT_BACKLOG_MAX_OBJECTS:
         objects += f", and {len(others) - DRIFT_BACKLOG_MAX_OBJECTS} more"
     including = f"Including: {objects}\n" if others else ""
-    upgrades = "".join(f"{line}\n" for line in _drift_upgrade_lines(rows, shown))
+    # No upgrade line: the rows it would explain are left out of chat (DRIFT_BACKLOG_CHAT_QUIET_CAUSES).
     return (
         f"{DRIFT_BACKLOG_EMOJI} **Drift backlog:** {summary}\n"
-        f"{upgrades}"
         f"By principal: {principals}\n"
         f"{including}"
         f"Recorded {rows[0]['created_at']} to {rows[-1]['created_at']} UTC. The full list is the "
@@ -8225,7 +8430,9 @@ def _post_drift_backlog_digest() -> bool:
 
     Returns False when the post failed or another holder has the lease, so the
     worker waits DRIFT_BACKLOG_RETRY_SECONDS. An install with no chat route
-    files the digest as one board card instead (_file_drift_backlog_card).
+    files the digest as one board card instead (_file_drift_backlog_card). A
+    chat digest leaves out the rows of DRIFT_BACKLOG_CHAT_QUIET_CAUSES, and
+    posts nothing when no other row is left; every claimed row is marked.
     """
     global _drift_backlog_unfinished
     if _drift_backlog_unfinished is not None:
@@ -8259,12 +8466,19 @@ def _post_drift_backlog_digest() -> bool:
             outcome = DRIFT_BACKLOG_HEADLESS
             logger.info(f"Drift backlog card {task_id} filed for {len(rows)} record(s) (no chat route)")
             return True
-        message = _drift_backlog_digest_text(rows)
+        posted = _drift_backlog_chat_rows(rows)
+        if not posted:
+            outcome = DRIFT_BACKLOG_DIGESTED
+            logger.info(f"Drift backlog: {len(rows)} upgrade or CRD record(s) marked digested with no chat post")
+            return True
+        message = _drift_backlog_digest_text(posted)
         active = get_active_platform(platforms)
         for candidate in [active] + [p for p in platforms if p != active]:
             if _send_drift_backlog_digest(candidate, message):
                 outcome = DRIFT_BACKLOG_DIGESTED
-                logger.info(f"Drift backlog digest for {len(rows)} record(s) posted to '{candidate}'")
+                logger.info(
+                    f"Drift backlog digest for {len(posted)} of {len(rows)} record(s) posted to '{candidate}'"
+                )
                 return True
         logger.error(
             f"Drift backlog digest for {len(rows)} record(s) was not delivered to any enabled platform "
@@ -8983,6 +9197,83 @@ def _schedule_triage_watchdog(session_id: str, platform: str, chat_id: str, thre
     timer.start()
 
 
+def _check_unfiled_triage(start: _TriageStart) -> None:
+    """Re-queue an alert turn that started but filed no kanban card and posted no report.
+
+    Covers both dropped `/chat` turns (`START_UNKNOWN` on gateway restart/timeout)
+    and turn-1 malformed tool-call errors (`HTTP 200` with no `kanban_create`),
+    on headless/Web Console installs as well as chat-routed installs.
+    """
+    session_id = start.session_id
+    if _card_for_alert_session(session_id) is not None:
+        return
+    if start.notice and start.notice.thread_id:
+        chat_id = _thread_chat_id(start.notice.platform, start.notice.thread_id)
+        if _thread_has_report(chat_id, start.notice.thread_id):
+            return
+    if start.unfiled_attempt >= UNFILED_TRIAGE_MAX_RETRIES:
+        logger.error(
+            f"TRIAGE_UNFILED_EXHAUSTED session={session_id} attempts={start.unfiled_attempt}; "
+            "no kanban card was filed after bounded retries"
+        )
+        mark_triage_state(start.event_row_id, TRIAGE_STATE_ABORTED)
+        mark_triage_not_started(start.event_row_id)
+        _release_triage_pull_request(session_id)
+        return
+    next_attempt = start.unfiled_attempt + 1
+    logger.warning(
+        f"TRIAGE_UNFILED_RETRY session={session_id} attempt={next_attempt}/{UNFILED_TRIAGE_MAX_RETRIES} "
+        "no kanban card filed; re-queueing alert turn"
+    )
+    retry_start = start._replace(queued_at=time.monotonic(), unfiled_attempt=next_attempt)
+    _triage_start_pool().submit(_run_triage_start, retry_start)
+
+
+_unfiled_triage_lock = threading.Lock()
+_unfiled_triage_wake = threading.Event()
+_unfiled_triage_heap: list[tuple[float, int, _TriageStart]] = []
+_unfiled_triage_seq = 0
+_unfiled_triage_thread: Optional[threading.Thread] = None
+
+
+def _unfiled_triage_loop() -> None:
+    """Single bounded scheduler loop dispatching due `_check_unfiled_triage` checks."""
+    while True:
+        due: list[_TriageStart] = []
+        wait_s: Optional[float] = None
+        now = time.monotonic()
+        with _unfiled_triage_lock:
+            while _unfiled_triage_heap and _unfiled_triage_heap[0][0] <= now:
+                _, _, item = heapq.heappop(_unfiled_triage_heap)
+                due.append(item)
+            if _unfiled_triage_heap:
+                wait_s = max(_unfiled_triage_heap[0][0] - now, 0.0)
+            _unfiled_triage_wake.clear()
+        for item in due:
+            try:
+                _check_unfiled_triage(item)
+            except Exception:
+                logger.exception(f"Unfiled triage check raised for session {item.session_id}")
+        _unfiled_triage_wake.wait(timeout=wait_s)
+
+
+def _schedule_unfiled_triage_check(start: _TriageStart) -> None:
+    """Queue `start` on the single bounded unfiled-triage scheduler thread."""
+    global _unfiled_triage_seq, _unfiled_triage_thread
+    if UNFILED_TRIAGE_RETRY_SECONDS <= 0 or UNFILED_TRIAGE_MAX_RETRIES <= 0:
+        return
+    with _unfiled_triage_lock:
+        _unfiled_triage_seq += 1
+        heapq.heappush(_unfiled_triage_heap, (time.monotonic() + UNFILED_TRIAGE_RETRY_SECONDS, _unfiled_triage_seq, start))
+        _unfiled_triage_wake.set()
+        if _unfiled_triage_thread is not None and _unfiled_triage_thread.is_alive():
+            return
+        _unfiled_triage_thread = threading.Thread(
+            target=_unfiled_triage_loop, name=UNFILED_TRIAGE_THREAD_NAME, daemon=True
+        )
+        _unfiled_triage_thread.start()
+
+
 def _conversation_session_id(context_id: str) -> str:
     """The hermes-bridge's session id for a context id (apiSessionID in a2a/hermes-bridge/api.go)."""
     if len(context_id) <= CONVERSATION_CONTEXT_MAX_CHARS and CONVERSATION_SAFE_CONTEXT_RE.match(context_id):
@@ -9639,10 +9930,13 @@ def store_incident(body: Dict[str, Any]) -> Dict[str, str]:
     but only on a row the same source wrote: a row any other writer stored
     (a relayed cron report, a triage card's, any row from before the column,
     whose source is '') stays first-write-wins, and the answer says it was
-    kept. That is the A2A gateway's scheduled reports, which post into one
-    thread per schedule per UTC day and whose replies are answered with the
-    newest (a2a/hermes-bridge/report_incident.go, source ``a2a-schedule``).
-    Replace without a source is refused, so it can never reach the '' rows.
+    kept. That is the A2A gateway's posted reports, each under the source of
+    its kind (a2a/hermes-bridge/report_incident.go): a scheduled report under
+    ``a2a-schedule``, which posts into one thread per schedule per UTC day and
+    whose replies are answered with the newest; the report of an alert
+    route's run under ``a2a-alert``; a thread delivery's result under its own
+    source. Replace without a source is refused, so it can never reach the ''
+    rows.
     """
     chat_id, thread_id, report = body.get("chat_id"), body.get("thread_id"), body.get("report")
     if not (chat_id and thread_id and report):
@@ -9710,14 +10004,17 @@ def record_incident_apply(body: Dict[str, Any]) -> Dict[str, str]:
 
 @app.get("/v1/incidents/by-thread", dependencies=[Depends(verify_api_key)])
 def get_incident(chat_id: str, thread_id: str) -> Dict[str, str]:
+    """The report stored for a thread, with the writer's name on its row.
+
+    ``source`` is the row's source, the name its writer gave: '' for a row
+    whose writer named none (the relay's in-process write among them) and for
+    any row from before the column.
+    """
     with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=5.0)) as conn:
-        row = conn.execute(
-            "SELECT report FROM incidents WHERE chat_id = ? AND thread_id = ?",
-            (chat_id, thread_id),
-        ).fetchone()
+        row = conn.execute(INCIDENT_REPORT_SOURCE_QUERY, (chat_id, thread_id)).fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="no incident for thread")
-    return {"chat_id": chat_id, "thread_id": thread_id, "report": row[0]}
+    return {"chat_id": chat_id, "thread_id": thread_id, "report": row[0], "source": row[1]}
 
 
 @app.get("/v1/incidents/recent", dependencies=[Depends(verify_api_key)])
@@ -12183,11 +12480,40 @@ def _findings_write(operation, *args, **kwargs) -> Any:
     except findings_queue.FindingError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from None
     except findings_queue.FindingNotFound as exc:
+        if isinstance(exc, findings_queue.FindingOfOtherSource):
+            # The caller gets the answer of a row that is not there. The two
+            # values of this line are the row's own, read from the queue.
+            logger.warning(
+                "findings: a verb on %s was refused: the row is of source %s, and the caller named another source",
+                *exc.args,
+            )
         raise HTTPException(status_code=404, detail=f"no finding {exc.args[0]!r}") from None
     except sqlite3.OperationalError as exc:
         # `database is locked`, once the 5s budget is spent. Retryable, and 503
         # says so; a 500 would tell the caller its payload was the problem.
         raise HTTPException(status_code=503, detail=f"the findings queue is busy: {exc}") from None
+
+
+def _findings_held_source(source: list[str] = Query(default=[])) -> str | None:
+    """The one source a caller holds a verb with a finding id to, or None when it names none.
+
+    The state homes design (docs/designs/platform-as-profile-state-homes.md,
+    question 5) holds such a verb to the one source of its caller, with the
+    check in Session KV (`findings_queue._held_finding`). The caller names the
+    source as the query parameter `source`. The check holds a verb only when
+    its caller names a source. The write route of the broker is not built: it
+    has to name the source of the stream's row on each call, and the design's
+    findings listener, in front of these routes, has to pass the parameter.
+
+    Only the exact name `source` is read. A parameter of another name
+    (`Source`, `sources`) names no source, and the verb is then not held. A
+    `source` that is there two times is refused, so it does not matter which
+    of the two values a layer in front reads. An empty value goes to the
+    queue, which refuses it: an empty `source` does not turn the hold off.
+    """
+    if len(source) > 1:
+        raise HTTPException(status_code=HTTPStatus.BAD_REQUEST, detail="source is named more than one time")
+    return source[0] if source else None
 
 
 @app.post("/v1/findings", dependencies=[Depends(verify_findings_key)])
@@ -12274,11 +12600,14 @@ def get_findings(
 
 
 @app.post("/v1/findings/{finding_id}/surfaced", dependencies=[Depends(verify_findings_key)])
-def mark_finding_surfaced(finding_id: str, body: Dict[str, Any] | None = None) -> Dict[str, Any]:
+def mark_finding_surfaced(
+    finding_id: str, body: Dict[str, Any] | None = None, source: str | None = Depends(_findings_held_source)
+) -> Dict[str, Any]:
     """After the send. `publisher`, `added_class` and `run` are sent by a paced publisher alone (§7.2).
 
     The MCP tool sends none of them, so a finding a model names in answer to a pull
-    is counted as named but never as shown.
+    is counted as named but never as shown. `?source=<source>` holds the verb to a row of
+    that source (`_findings_held_source`).
     """
     body = body or {}
     return _findings_write(
@@ -12289,6 +12618,7 @@ def mark_finding_surfaced(finding_id: str, body: Dict[str, Any] | None = None) -
         str(body.get("publisher") or ""),
         str(body.get("added_class") or ""),
         str(body.get("run") or ""),
+        source=source,
     )
 
 
@@ -12304,9 +12634,14 @@ def get_finding_additions(day: str = "") -> Dict[str, Any]:
 
 
 @app.patch("/v1/findings/{finding_id}", dependencies=[Depends(verify_findings_key)])
-def patch_finding(finding_id: str, body: Dict[str, Any]) -> Dict[str, Any]:
-    """The three human transitions (§3.2), the early end of a snooze, and PR reconciliation."""
-    return _findings_write(findings_queue.patch_finding, finding_id, body)
+def patch_finding(
+    finding_id: str, body: Dict[str, Any], source: str | None = Depends(_findings_held_source)
+) -> Dict[str, Any]:
+    """The three human transitions (§3.2), the early end of a snooze, and PR reconciliation.
+
+    `?source=<source>` holds the verb to a row of that source (`_findings_held_source`).
+    """
+    return _findings_write(findings_queue.patch_finding, finding_id, body, source=source)
 
 
 @app.post("/v1/findings/expire-snoozes", dependencies=[Depends(verify_findings_key)])
@@ -12316,8 +12651,13 @@ def expire_finding_snoozes() -> Dict[str, Any]:
 
 
 @app.post("/v1/findings/{finding_id}/verified", dependencies=[Depends(verify_findings_key)])
-def record_finding_verification(finding_id: str, body: Dict[str, Any]) -> Dict[str, Any]:
-    """§7.4's three outcomes: still_failing, resolved, unverifiable."""
+def record_finding_verification(
+    finding_id: str, body: Dict[str, Any], source: str | None = Depends(_findings_held_source)
+) -> Dict[str, Any]:
+    """§7.4's three outcomes: still_failing, resolved, unverifiable.
+
+    `?source=<source>` holds the verb to a row of that source (`_findings_held_source`).
+    """
     return _findings_write(
         findings_queue.record_verification,
         finding_id,
@@ -12325,6 +12665,7 @@ def record_finding_verification(finding_id: str, body: Dict[str, Any]) -> Dict[s
         str(body.get("observed") or ""),
         body.get("rubric"),
         bool(body.get("object_missing")),
+        source=source,
     )
 
 

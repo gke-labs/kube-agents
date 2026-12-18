@@ -30,15 +30,12 @@ import (
 //   - it streams no thinking text (only a thinking token count), so it
 //     produces no EventThinking;
 //   - it reports no cost, so its telemetry carries no running total and the
-//     adapter publishes none, until #6808 takes the per-turn cost from
-//     LiteLLM through the loopback proxy (#6714);
+//     adapter publishes none;
 //   - result.usage is cumulative over the process, so the decoder reports
 //     each result's difference from the last.
 //
-// Its MCP configuration (#6712), permissions (#6711), workspace and HOME
-// isolation (#6710) and model routing (#6714) are other sub-issues of
-// #6707; until they land the driver configures no MCP server and prepares
-// nothing before a turn.
+// The driver configures no MCP server, no permissions, no workspace or HOME
+// isolation and no model routing, and prepares nothing before a turn.
 type agyDriver struct{}
 
 var _ Driver = agyDriver{}
@@ -102,7 +99,7 @@ func (agyDriver) PrepareTurn(context.Context, TurnDirs) error { return nil }
 
 // HoldsSteers is true: agy answers each stdin message as its own turn, and
 // holding a steer to the boundary is where PrepareTurn can act before the
-// next turn starts (#6710's per-turn workspace scrub).
+// next turn starts.
 func (agyDriver) HoldsSteers() bool { return true }
 
 // agyLine is the part of an agy stdout line the decoder reads.

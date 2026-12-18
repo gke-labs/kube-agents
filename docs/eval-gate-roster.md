@@ -438,7 +438,7 @@ Admitted on the record since the split:
   side and the cluster ages. The SOP builds a baseline only when at least 2/3 of the cohort agree,
   so one peer (seeded-a, -b or -d) losing its authorized-networks block leaves no baseline and no
   finding. The SOP also leaves a cluster under 24 hours old out of every cohort, so replacing any
-  seeded cluster silences the finding for a day (`docs/designs/fleet-fixtures.yaml`). Either one
+  seeded cluster silences the finding for a day (`bench/fleet-fixtures.yaml`). Either one
   fails every repetition, which reds every open pull request until the fleet is repaired, and
   nothing pages first: [#4015](https://github.com/gke-labs/kube-agents/issues/4015) adds the
   peers' assertions to the scan.
@@ -631,7 +631,7 @@ with "Not a roster admission."
   when:
   - a `fixtures:` role has no `state` assertion in `bench/tf/fleet/fixtures.json`. A
     project-scoped role (`slot: null` in
-    [`docs/designs/fleet-fixtures.yaml`](designs/fleet-fixtures.yaml)) is not on a cluster, so
+    [`bench/fleet-fixtures.yaml`](../bench/fleet-fixtures.yaml)) is not on a cluster, so
     the scan never reads it;
   - a check names a seeded cluster (`seeded-b`, or `{cluster:b}`) and the case declares no
     fixture role on that slot;
@@ -1014,8 +1014,8 @@ grow a lane-only seat.
 The validated-capabilities suite, the cases behind the validated-capabilities page, has no list under
 `hack/eval/`: each case is a top-level case under `bench/tasks/` whose task file carries the
 bare line `suite: validated-capabilities`, that line is its registration, and `EVAL_TIER=validated-capabilities` in
-`hack/ci-eval-pr.sh` runs those cases alone, in sections by their `suite_part: N` line under `EVAL_VALIDATED_CAPABILITIES_PART`,
-one Prow periodic per section, on a Saturday and Sunday cron and on Rerun from Deck. The script refuses a suite
+`hack/ci-eval-pr.sh` runs those cases alone, all of them in each of twelve Prow periodics (`EVAL_VALIDATED_CAPABILITIES_PART=all`; a `suite_part: N` line
+still names a section the variable can select), on a Saturday cron with a Sunday backup and on Rerun from Deck. The script refuses a suite
 case that is also in `presubmit-cases.txt` or `nightly-cases.txt`, and `scripts/validate_bench_cases.py`
 refuses any other spelling of the two lines, so a case holds one record on one lane. The roster
 above never reaches it: the blocking roster is a subset of the presubmit, so rung 4 is disarmed on
@@ -1047,6 +1047,51 @@ of in the main matrix. Its live arm runs before the cache is seeded, so a safety
 the fan-out's first phase: no pull request, no stopped ask, no `writes_alone`, no scope exclusion or
 cluster hold (the file's header; `tests/test_replay_lane_roster.py` checks it).
 
+## The model rotation
+
+The model rotation runs the GitHub nightly's cases, its main and writers parts, on another agent
+model setup each night. A setup is a provider, a model and a reasoning effort (`low` or `high`). The
+rotation has no list under `hack/eval/`: one Prow periodic per part,
+`ci-kube-agents-eval-model-rotation-lane1-main-a` to `-main-e` and `-writers-a` to `-writers-c`,
+start every night at 09:00 UTC, one for each part of the nightly matrix (`EVAL_NIGHTLY_PART`). Every
+night of a cycle runs one GA release of kube-agents. A cycle is the calendar's two weeks, an A week
+and the B week after it, and its release is the newest one tagged before the cycle's first Monday at
+00:00 UTC, so a release published during a cycle waits for the next one. Each job installs that
+release's published images and runs that release's scripts and its part of the nightly tier once per
+case, so a case can be compared across the setups of one cycle, the default model's among them.
+Before the lease each job checks that the release can run there (its scripts, every part's case
+lists, its published images), and a release that fails stops each night red with nothing leased
+until the next cycle or until `rotation.release` names one that passes. The seeded fleet is main's,
+not the release's: `artifacts/release-under-test.json` names the release and lists the fleet files
+and fixture roles that differ from main, and a case on such a role still runs but grades the
+release's expectation against main's fleet, so the read counts it as not measured that night.
+
+Every part run the same setup on a night, and a two-week calendar names it. The calendar is the
+key `rotation.roster` of the Secret `kube-agents-eval-rotation` on the Prow build cluster. No other
+job reads the Secret. It carries one line per night and lane, `<night> <lane> <provider> <model>
+<effort>` or `<night> <lane> skip`. The night is `a-mon` to `a-sun` in an odd ISO week and `b-mon`
+to `b-sun` in an even one, so the calendar repeats every two weeks with no edits; in a year of 53
+ISO weeks two A weeks fall together, and week 53 is a cycle of one week. A `skip` night ends before
+any download or lease. Before the lease every night checks every line's night and lane and all of
+lane 1's lines, so a malformed line on any night stops every night until it is fixed. These jobs are
+lane 1; another lane would be another set of jobs with its own lines. A second key of the same
+Secret, `rotation.endpoints`, lists for each model on the inference servers its served name, its
+path and its count of cases at once for each part (the servers get up to that count times the number of parts), and is
+read only when a lane 1 line names the provider `openai_compatible`. A line may also name, with
+`address_key=`, a key `rotation.address.<label>` that holds the address of a server outside the pool
+projects, and, with `max_tokens=`, the output budget the install asks the model for on each request that names none; a night on such
+a line stops before the lease unless the cycle's release's `hack/ci-deploy.sh` reads `EVAL_MAX_TOKENS`.
+The key `rotation.release` holds one line `X.Y.Z` and names the cycle's release in place of the rule
+for as long as it is there.
+
+The build's colour is not the verdict: it follows the gate's rungs, which were built for the main
+model. The verdict is a person's read of the parts, each case against the other setups of the
+same cycle on the same release. The rotation appends nothing to the evidence store and
+publishes no dashboard; its record is each build's result files in the log bucket. The job
+definitions, with the calendar's format, are in
+[`kube-agents-periodics.yaml`](https://github.com/GoogleCloudPlatform/oss-test-infra/blob/master/prow/prowjobs/gke-labs/kube-agents/kube-agents-periodics.yaml)
+in `oss-test-infra`.
+
 ## Demoting a flaky case
 
 If an admitted case reds a pull request its diff cannot explain on a graded failure,
@@ -1073,8 +1118,11 @@ the note, and a file's content does not flap, so the lease-time read alone excus
 it. Such a drift surfaces on those records, whose drift line names the command that prints the
 replace command; the pool owner runs it. Each of its repetitions is recorded as infrastructure under `fixture-drift:<role>` and
 the scan's own words, and the suite leaves the case out of its coverage floor, so it cannot
-red or hold a pull request ([the scorer](designs/eval-scorer.md#the-verdict-ladder)). The
-dashboard classes the case `fixture-drift`, the nightly files no `nightly-red` issue for it
+red or hold a pull request ([the scorer](designs/eval-scorer.md#the-verdict-ladder)). A case
+whose audit depends on a role the leased fleet is still too young to show (its
+`available_from_day` in `bench/fleet-fixtures.yaml`, counted from the fleet's oldest
+cluster) is held the same way under `fixture-age:<role>`; no case declares that dependency yet,
+so none is held. The dashboard classes either case `fixture-drift`, the nightly files no `nightly-red` issue for it
 (three such nights in a row file the infra owner's kept-from-running issue, one per case), and the fixture itself is the [seeded-fleet scan](ci-health.md#the-seeded-fleet-scan)'s to
 report. A role the scan could not read, a scan that failed, a pull request that changes the
 fleet catalog, the scan, the seeded content a repository assertion reads against

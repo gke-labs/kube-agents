@@ -53,6 +53,7 @@ func repoReadRunEnv(t *testing.T, optIn bool, tier, kind string, env *lib.Envelo
 // schedule's run) is read as below a scheduled run on its way in, so it gets
 // no repository-read credential; a person's child, through the same path, does.
 func TestAChildBelowATriggersRunGetsNoRepositoryReadCredentialEndToEnd(t *testing.T) {
+	t.Parallel()
 	for name, tc := range map[string]struct {
 		backend  string
 		repoRead bool
@@ -85,6 +86,7 @@ func TestAChildBelowATriggersRunGetsNoRepositoryReadCredentialEndToEnd(t *testin
 // token bound to the task, its pod, UID, profile and tier, expiring with the
 // bus credential, and the bus credential carries no repo_read.
 func TestAnOptedInReadTaskNamingNoClusterGetsARepositoryReadCredential(t *testing.T) {
+	t.Parallel()
 	for name, kind := range map[string]string{"a top-level task": lib.SubmitKindTop, "a child": lib.SubmitKindChild} {
 		t.Run(name, func(t *testing.T) {
 			w, pub, logs, b := repoReadRun(t, true, "read", kind, "", nil)
@@ -121,6 +123,7 @@ func TestAnOptedInReadTaskNamingNoClusterGetsARepositoryReadCredential(t *testin
 // interactive (which taskcred refuses beside repo_read) is logged as dropped
 // by its key, never a value.
 func TestAnOptedInInteractiveTurnGetsARepositoryReadCredentialWithTheRequester(t *testing.T) {
+	t.Parallel()
 	w, pub, logs, b := repoReadRun(t, true, "read", lib.SubmitKindTop, interactiveClaims, nil)
 	if ts := b.waitTerminal("task-1", 10*time.Second); ts.state != lib.StateCompleted {
 		t.Fatalf("terminal %+v", ts)
@@ -143,6 +146,7 @@ func TestAnOptedInInteractiveTurnGetsARepositoryReadCredentialWithTheRequester(t
 // Without the opt-in nothing changes: a read task naming no cluster gets no
 // proxy token, and a person's interactive turn still gets its claims-only one.
 func TestWithoutTheOptInAReadTaskNamingNoClusterGetsNoRepositoryReadCredential(t *testing.T) {
+	t.Parallel()
 	w, _, _, b := repoReadRun(t, false, "read", lib.SubmitKindTop, "", nil)
 	if ts := b.waitTerminal("task-1", 10*time.Second); ts.state != lib.StateCompleted {
 		t.Fatalf("terminal %+v", ts)
@@ -166,6 +170,7 @@ func TestWithoutTheOptInAReadTaskNamingNoClusterGetsNoRepositoryReadCredential(t
 // An opted-in profile's cluster task is minted as before: its proxy token
 // carries the cluster as its target and no repo_read.
 func TestAnOptedInClusterTaskKeepsItsTarget(t *testing.T) {
+	t.Parallel()
 	w, pub, _, b := repoReadRun(t, true, "read", lib.SubmitKindTop, "", clusterParams)
 	if ts := b.waitTerminal("task-1", 10*time.Second); ts.state != lib.StateCompleted {
 		t.Fatalf("terminal %+v", ts)
@@ -186,6 +191,7 @@ func TestAnOptedInClusterTaskKeepsItsTarget(t *testing.T) {
 // no cluster and no trigger, gets a repository-read token, and that token never carries a permit, even
 // for a task that asked for a change on a Job of its own.
 func TestTheRepositoryReadMintHoldsEveryGate(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0")
 	ti := oneProfile("tse", 2, "tse-0")
 	ti.pool.SetUID("tse", "read", "tse-0", "uid-0")

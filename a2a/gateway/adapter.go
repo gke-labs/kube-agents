@@ -35,6 +35,10 @@ type InboundMessage struct {
 	// carried none or the gateway checks none. AuthorID is then
 	// consolePersonPrefix plus it, so the turn's requester is that person.
 	ConsolePerson string
+	// ConsoleReplySubject is the reply subject a console turn frame named,
+	// already checked to be a2a.console.reply.<32 hex> (#9346). The gateway
+	// hands it to its ConsoleReplySink only once it admits the turn.
+	ConsoleReplySubject string
 	// MessageID is the backend-native message id, recorded against the
 	// correlationId in the ingress log so the audit chain runs chat message ->
 	// correlationId -> every hop -> change.
@@ -85,7 +89,8 @@ type InboundMessage struct {
 	// ReplyTo, when set, is the task whose stored report this message
 	// answers, carried on the submission as a replyTo part
 	// (lib.ReplyToPart). The console door sets it from its frame's replyTo,
-	// the inject door from its request's.
+	// the inject door from its request's, or from its record of the plant
+	// for a click (Click).
 	ReplyTo string
 
 	// Intent, when set, is a control action the backend expressed directly
@@ -113,7 +118,9 @@ type InboundMessage struct {
 	// join), not a message anything can be drawn on. A chain a click starts
 	// carries its mark on the conversation's previous ask instead (mark.go).
 	// False for a typed message, and for every backend but Slack, Google
-	// Chat and Teams.
+	// Chat, Teams and the inject door. The inject door sets it for a request
+	// that names a clicked planted report (injectRequest.Clicked), and sets
+	// ReplyTo to the root of that report.
 	Click bool
 	// GatewayPressOn is the message a press of a gateway-owned choice
 	// (chatmsg.Choice.Gateway) was made on, as the backend names it (the
@@ -131,6 +138,18 @@ type InboundMessage struct {
 	// posted as that message and no other, whatever the thread's newest is
 	// (relayedReport). Empty on every message that is not a choice click.
 	Clicked string
+	// NewestOnly, beside Click and Clicked, says that the clicked button
+	// carried the mark of a card held to its thread's newest report
+	// (chatmsg.Choice.NewestOnly), as the adapter read it from the click:
+	// Slack from the button's action id, Google Chat from the button's
+	// parameters. An option click with it starts its turn only while the
+	// report posted as the clicked message is the newest of the thread
+	// (routeTurn, heldClickRefusal). The mark is the click's own word, so it
+	// is never authority: forged, it only holds the click to the stricter
+	// rule, and left out, the click takes the rule of a click with no mark.
+	// False on a typed message, on a gateway-owned press, and on every
+	// backend but Slack and Google Chat.
+	NewestOnly bool
 	// Answer marks a typed message that answers a question the conversation
 	// has open (one the adapter laid out with choices). Like a click, it
 	// continues that ask's work rather than starting an ask of its own, so
@@ -292,7 +311,10 @@ type MarkObserver interface {
 // who answered, or titling the thread -- must not act for a sender the
 // gateway drops, and only the gateway holds the principal map. A verified
 // click on an incident option that the gateway refuses (a task is running,
-// a turn waits at the session cap, or the cap refuses the click's own turn)
+// a turn waits at the session cap, the cap refuses the click's own turn,
+// its turn would run on a session pod with no report kept for the clicked
+// message, or the click carries the mark of a card held to its thread's
+// newest report and the clicked message is not the post of that report)
 // is reported as dropped too: no turn
 // runs, so the clicked message must keep its buttons. Called once per
 // message, and again for each retry of a turn from the session cap's line,

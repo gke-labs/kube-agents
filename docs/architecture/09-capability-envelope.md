@@ -489,7 +489,8 @@ So the verifier accepts only a minter's write, and reports any such route:
   it from revision 1.
 - **Reported.** `A2ACapBucketHealthy` turns `False` with `UnprovisionedRoute` when the bus's stream
   report shows the bucket sourcing, mirroring, rewriting subjects or republishing, or another stream republishing onto
-  its subjects or mirroring or sourcing from the bucket.
+  its subjects or mirroring or sourcing from the bucket, and with `SettingDrift`, naming each setting, when the
+  report shows the bucket has lost one of the fixed settings the provisioning Job gives it.
 
 An entry such a route writes over a minted one at the same key (the bucket keeps one value per key)
 is refused, and so are references to the minted one: that fails closed.
@@ -512,7 +513,16 @@ re-marshal, and checks them against each listed key.
   any other place or spelling, is refused with "the entry's signature is not valid".
 
 A verifier from before signatures decodes the stored value with `json.Unmarshal`, which ignores the
-member, and resolves the same entry. Rotation is by deleting the Secret: the operator generates a new
+member, and resolves the same entry.
+
+The verifier takes at most two keys, so a rotation can overlap the current key with the one it
+replaces. The operator lists a second key when the Secret holds one in its previous or next slot
+(`cap-signing-previous-public`, `cap-signing-next-public`), in the order previous, current, next.
+Nothing writes those slots yet; the rotation that does comes in a later release, so an operator
+rolled back from it still lists both keys. Repairing a Secret whose seed is corrupt replaces it
+whole and clears both slots, so the new key is then the only one listed, as after deleting it.
+
+Rotation today is by deleting the Secret: the operator generates a new
 key on its next pass, the verifier rolls with the new public half, and the gateway's mounted file
 follows the Secret. Until both hold the new key, an entry signed with one key and checked against the
 other is refused, and so is an entry the old key signed once the verifier has rolled.

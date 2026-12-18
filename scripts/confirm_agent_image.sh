@@ -39,7 +39,9 @@
 # sandbox-credential-cleanup init container, the platform-agent-dashboard
 # container (on by default), the agent-api-auth sidecar and, for each enabled
 # AgentPlugin, either a stage-<plugin> init container or a plugin-<name> image
-# volume, depending on whether the cluster supports ImageVolumeSource. The credential
+# volume, depending on whether the cluster supports ImageVolumeSource. Ahead of
+# the stage-<plugin> containers it renders kube-agents-stager, on its own image
+# by digest, which is left out of the verdict (STAGER_CONTAINER). The credential
 # proxy is a Deployment of its own, which this script is not pointed at and so
 # does not cover, and neither is the shell sandbox StatefulSet. The proxy's
 # image reference is derived from resolveAgentImage's output, so it normally
@@ -195,6 +197,14 @@ readonly OPERATOR_DEPLOYMENT_SELECTOR="app.kubernetes.io/name=kube-agents-operat
 readonly OPERATOR_MANAGER_CONTAINER="manager"
 readonly CREDENTIAL_PROXY_IMAGE_ENV="CREDENTIAL_PROXY_IMAGE"
 readonly A2A_BRIDGE_IMAGE_ENV="A2A_BRIDGE_IMAGE"
+# The init container that installs the staging copier, which the operator
+# renders ahead of the stage-<plugin> containers once it knows its own image
+# (profilepod.StagerName). It runs the operator's own image by digest, which
+# has no tag and which no re-tag of the agent moves, so it is reported and left
+# out of the verdict. Only under that name and on that image: a container of
+# the name on any other release image is judged as before.
+readonly STAGER_CONTAINER="kube-agents-stager"
+readonly OPERATOR_IMAGE_NAME="k8s-operator"
 readonly OPERATOR_ENV_JSONPATH='{range .items[*]}{range .spec.template.spec.containers[?(@.name=="'"${OPERATOR_MANAGER_CONTAINER}"'")].env[*]}{.name}={.value}{"\n"}{end}{end}'
 
 stderr_file="$(mktemp)"
@@ -228,6 +238,15 @@ is_release_image() {
   segment="${segment##*/}"
   segment="${segment%%:*}"
   grep -qxF "$segment" <<<"$release_names"
+}
+
+# The operator's own image installing the staging copier, by container name
+# and the repository's trailing path segment (as is_release_image reads it).
+is_stager() {
+  local segment="${2%@*}"
+  segment="${segment##*/}"
+  segment="${segment%%:*}"
+  [ "$1" = "$STAGER_CONTAINER" ] && [ "$segment" = "$OPERATOR_IMAGE_NAME" ]
 }
 
 # A container the CR declares as a sidecar, by name.
@@ -331,6 +350,10 @@ inspect_template() {
     is_release_image "$image" || continue
     if is_foreign_plugin "$name"; then
       skipped="${skipped}  ${name}: ${image} (AgentPlugin of another Helm release)"$'\n'
+      continue
+    fi
+    if is_stager "$name" "$image"; then
+      skipped="${skipped}  ${name}: ${image} (the operator's own image, installing the staging copier; its reference is the operator's)"$'\n'
       continue
     fi
     if is_declared_sidecar "$name"; then

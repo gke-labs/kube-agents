@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -28,9 +29,28 @@ import (
 // connect to it.
 const DefaultSocketPath = "/var/run/credential-proxy/session-revocations.sock"
 
-// BusUser is this program's principal on the bus, and its inbox prefix. The
-// operator's sessionRevocationsIdentity spells the same name.
+// BusUser is the inbox owner InboxOwner falls back to when the broker
+// container carries no A2A_BUS_USER: under an operator older than the one that
+// renders it. The callout chooses this program's principal by its
+// ServiceAccount token, never by a name it sends, so the name only sets the
+// inbox prefix (lib.KSATokenNATSOptions), and nothing on this identity uses
+// its inbox: it makes no request (TestTheBrokerIdentityMakesNoInboxRequest).
+// The operator's broker identity is "broker" (brokerBusIdentity,
+// gke-labs/kube-agents#9149). The fallback keeps the older name for one
+// release, so a broker under an older operator dials with the prefix that
+// operator's map grants. Remove on or after 2026-12-17: from then the
+// fallback is "broker".
 const BusUser = "session-revocations"
+
+// InboxOwner is this program's inbox owner: A2A_BUS_USER, which the operator
+// writes into the broker container from the same constant as the broker's
+// identity-map entry, or BusUser when it is unset or not one subject token.
+func InboxOwner() string {
+	if u := strings.TrimSpace(os.Getenv(lib.EnvBusUser)); u != "" && lib.ValidSubjectToken(u) {
+		return u
+	}
+	return BusUser
+}
 
 const (
 	// confirmTimeout bounds the round trip that confirms the subscription.

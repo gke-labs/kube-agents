@@ -1,0 +1,513 @@
+"""The gateway's call log: one line per LiteLLM call, and never a body or a credential.
+
+The worker's gateway proxy logs each model call with LiteLLM's call ID. The
+chart's call-log hook (charts/kube-agents/files/litellm_call_log_callback.py)
+logs the gateway's side of the same call, to stderr, which ships to Cloud
+Logging. These tests hold that a line carries only its fixed fields (no
+message, body, header, key or exception text, however the call is filled),
+that every chart render ships, registers and mounts the hook, and that the
+rendered config turns on none of LiteLLM's own body logging. The render cases
+need `helm` and skip without it.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import datetime as dt
+import importlib.util
+import io
+import json
+import pathlib
+import shutil
+import subprocess
+import sys
+import types
+import unittest
+from contextlib import redirect_stderr
+
+import yaml
+
+_REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
+_CHART = _REPO_ROOT / "charts" / "kube-agents"
+_FILE = _CHART / "files" / "litellm_call_log_callback.py"
+_CALLBACK = "litellm_call_log_callback.proxy_handler_instance"
+_KEY = "litellm_call_log_callback.py"
+_MOUNT = "/app/litellm_call_log_callback.py"
+_HELM = [
+    "helm", "template", "test-release", str(_CHART),
+    "--set-string", "platformAgent.harness.clusterName=test-cluster",
+    "--set-string", "platformAgent.harness.location=us-central1",
+    "--set-string", "platformAgent.harness.projectId=test-project",
+    "-s", "templates/litellm.yaml",
+]
+_SECRET = "sk-SECRET-do-not-log"
+
+
+def _load():
+    if "litellm" not in sys.modules and importlib.util.find_spec("litellm") is None:
+        litellm = types.ModuleType("litellm")
+        integrations = types.ModuleType("litellm.integrations")
+        custom_logger = types.ModuleType("litellm.integrations.custom_logger")
+        custom_logger.CustomLogger = type("CustomLogger", (), {})
+        sys.modules.update({"litellm": litellm, "litellm.integrations": integrations,
+                            "litellm.integrations.custom_logger": custom_logger})
+    spec = importlib.util.spec_from_file_location(_FILE.stem, _FILE)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class _Choice:
+    def __init__(self, reason):
+        self.finish_reason = reason
+        self.message = {"content": _SECRET}
+
+
+class _Response:
+    def __init__(self, reason):
+        self.choices = [_Choice(reason)]
+
+
+def _kwargs(**extra):
+    out = {
+        "litellm_call_id": "9da8bda6-85a0-4b7e-b4f3-7ee2bc11bc0a",
+        "model": "gemini/gemini-4-argon",
+        "stream": True,
+        "messages": [{"role": "user", "content": _SECRET}],
+        "api_key": _SECRET,
+        "headers": {"Authorization": "Bearer " + _SECRET},
+        "litellm_params": {"metadata": {"headers": {"authorization": _SECRET}}},
+        "completion_start_time": dt.datetime(2026, 12, 15, 9, 29, 47, tzinfo=dt.timezone.utc),
+    }
+    out.update(extra)
+    return out
+
+
+class CallLogLineTest(unittest.TestCase):
+    def setUp(self):
+        self.mod = _load()
+
+    def emitted(self, fn, *args) -> list[dict]:
+        buf = io.StringIO()
+        with redirect_stderr(buf):
+            result = fn(*args)
+            if asyncio.iscoroutine(result):
+                asyncio.run(result)
+        return [json.loads(line) for line in buf.getvalue().splitlines()]
+
+    def assert_clean(self, lines):
+        text = json.dumps(lines)
+        self.assertNotIn(_SECRET, text)
+        for line in lines:
+            self.assertLessEqual(set(line), self.mod.FIELDS)
+
+    def test_a_streamed_success_logs_ids_timings_and_the_finish_reason(self):
+        start = dt.datetime(2026, 12, 15, 9, 29, 43, tzinfo=dt.timezone.utc)
+        end = dt.datetime(2026, 12, 15, 9, 29, 52, tzinfo=dt.timezone.utc)
+        lines = self.emitted(self.mod.proxy_handler_instance.async_log_success_event, _kwargs(), _Response("stop"), start, end)
+        self.assert_clean(lines)
+        (line,) = lines
+        self.assertEqual("litellm call finished", line["msg"])
+        self.assertEqual("9da8bda6-85a0-4b7e-b4f3-7ee2bc11bc0a", line["callId"])
+        self.assertEqual("success", line["status"])
+        self.assertEqual("stop", line["finishReason"])
+        self.assertEqual(9000, line["totalMs"])
+        self.assertEqual(int(_kwargs()["completion_start_time"].timestamp() * 1000), line["firstChunkMs"])
+        self.assertTrue(line["stream"])
+        self.assertNotIn("model", line, "a refused request's model is what its caller wrote")
+
+    def test_a_first_chunk_recorded_only_at_the_end_is_left_out(self):
+        end = dt.datetime(2026, 12, 15, 9, 29, 52, tzinfo=dt.timezone.utc)
+        lines = self.emitted(self.mod.proxy_handler_instance.async_log_success_event,
+                             _kwargs(completion_start_time=end), _Response("stop"), None, end)
+        self.assertNotIn("firstChunkMs", lines[0])
+
+    def test_a_caller_chosen_call_id_that_is_not_a_uuid_is_not_logged(self):
+        for call_id in ("sk-CALLER-chosen-id-5678", "9DA8BDA6-85A0-4B7E-B4F3-7EE2BC11BC0A", "a" * 36):
+            with self.subTest(call_id=call_id):
+                self.assertEqual([], self.emitted(self.mod.proxy_handler_instance.async_log_success_event,
+                                                  _kwargs(litellm_call_id=call_id), _Response("stop"), None, None))
+
+    def test_a_failure_logs_only_the_exception_class(self):
+        exc = RuntimeError("upstream said " + _SECRET)
+        lines = self.emitted(self.mod.proxy_handler_instance.async_log_failure_event, _kwargs(exception=exc), None, None, None)
+        self.assert_clean(lines)
+        self.assertEqual("RuntimeError", lines[0]["error"])
+        self.assertEqual("failure", lines[0]["status"])
+
+    def test_the_start_line_reads_no_message(self):
+        lines = self.emitted(self.mod.proxy_handler_instance.log_pre_api_call, "m", [{"content": _SECRET}], _kwargs())
+        self.assert_clean(lines)
+        self.assertEqual("litellm call started", lines[0]["msg"])
+        self.assertIn("upstreamMs", lines[0])
+        self.assertNotIn("startMs", lines[0])
+
+    def test_odd_values_are_dropped_not_copied(self):
+        lines = self.emitted(self.mod.proxy_handler_instance.async_log_success_event,
+                             _kwargs(model="model\n" + _SECRET + " x", stream="yes"), _Response("stop: " + _SECRET), None, None)
+        self.assert_clean(lines)
+        self.assertFalse(lines[0]["stream"])
+        self.assertNotIn("finishReason", lines[0])
+
+    def test_a_call_with_no_usable_id_logs_nothing(self):
+        for call_id in (None, "", "id with spaces", "x" * 200):
+            with self.subTest(call_id=call_id):
+                self.assertEqual([], self.emitted(self.mod.proxy_handler_instance.async_log_success_event,
+                                                  _kwargs(litellm_call_id=call_id), _Response("stop"), None, None))
+
+    def test_call_id_fallback_handles_malformed_and_nested_metadata(self):
+        malformed = [
+            {"litellm_params": {"metadata": None}},
+            {"litellm_params": "not-a-dict"},
+            {"litellm_params": [1, 2, 3]},
+            {"metadata": None},
+            {"metadata": "not-a-dict"},
+            {"litellm_params": {"metadata": "not-a-dict"}},
+        ]
+        for kwargs in malformed:
+            with self.subTest(kwargs=kwargs):
+                self.assertIsNone(self.mod.build_line("litellm call finished", kwargs))
+
+        valid_uuid = "9da8bda6-85a0-4b7e-b4f3-7ee2bc11bc0a"
+        nested_cases = [
+            ({"litellm_params": {"metadata": {"litellm_call_id": valid_uuid}}}, valid_uuid),
+            ({"litellm_params": {"litellm_call_id": valid_uuid, "metadata": None}}, valid_uuid),
+            ({"metadata": {"litellm_call_id": valid_uuid}, "litellm_params": None}, valid_uuid),
+        ]
+        for kwargs, expected_id in nested_cases:
+            with self.subTest(kwargs=kwargs):
+                line = self.mod.build_line("litellm call finished", kwargs)
+                self.assertIsNotNone(line)
+                self.assertEqual(expected_id, line["callId"])
+
+    def test_a_write_that_fails_does_not_raise(self):
+        class Broken(io.StringIO):
+            def write(self, s):
+                raise OSError("disk")
+
+        with redirect_stderr(Broken()):
+            asyncio.run(self.mod.proxy_handler_instance.async_log_success_event(_kwargs(), _Response("stop"), None, None))
+
+    def test_a_streamed_call_where_client_disconnects_mid_stream_logs_cancelled(self):
+        start = dt.datetime(2026, 12, 15, 9, 29, 43, tzinfo=dt.timezone.utc)
+        first_chunk = dt.datetime(2026, 12, 15, 9, 29, 47, tzinfo=dt.timezone.utc)
+        kwargs = _kwargs(start_time=start, completion_start_time=first_chunk)
+
+        async def _run():
+            async def mock_stream():
+                yield {"choices": [{"delta": {"content": "hello"}}]}
+                yield {"choices": [{"delta": {"content": " world"}}]}
+
+            gen = self.mod.proxy_handler_instance.async_post_call_streaming_iterator_hook(None, mock_stream(), kwargs)
+            first = await gen.__anext__()
+            self.assertEqual({"choices": [{"delta": {"content": "hello"}}]}, first)
+            await gen.aclose()
+
+        buf = io.StringIO()
+        with redirect_stderr(buf):
+            asyncio.run(_run())
+
+        lines = [json.loads(line) for line in buf.getvalue().splitlines()]
+        self.assert_clean(lines)
+        (line,) = lines
+        self.assertEqual("litellm call finished", line["msg"])
+        self.assertEqual("9da8bda6-85a0-4b7e-b4f3-7ee2bc11bc0a", line["callId"])
+        self.assertEqual("cancelled", line["status"])
+        self.assertTrue(line["stream"])
+        self.assertIn("startMs", line)
+        self.assertIn("endMs", line)
+        self.assertIn("totalMs", line)
+        self.assertIn("firstChunkMs", line)
+        self.assertNotIn("finishReason", line)
+        self.assertNotIn("error", line)
+        self.assertNotIn("model", line)
+
+        # A deferred success or failure event from LiteLLM stream cleanup does not emit a duplicate line
+        subsequent_lines = self.emitted(
+            self.mod.proxy_handler_instance.async_log_success_event,
+            kwargs,
+            _Response("stop"),
+            start,
+            dt.datetime(2026, 12, 15, 9, 29, 50, tzinfo=dt.timezone.utc),
+        )
+        self.assertEqual([], subsequent_lines)
+
+    def test_a_streamed_call_where_client_disconnects_before_first_chunk(self):
+        start = dt.datetime(2026, 12, 15, 9, 29, 43, tzinfo=dt.timezone.utc)
+        kwargs = _kwargs(start_time=start)
+        kwargs.pop("completion_start_time", None)
+
+        async def _run():
+            async def mock_stalled_stream():
+                await asyncio.sleep(5)
+                yield {"choices": [{"delta": {"content": "never reached"}}]}
+
+            gen = self.mod.proxy_handler_instance.async_post_call_streaming_iterator_hook(None, mock_stalled_stream(), kwargs)
+            task = asyncio.create_task(gen.__anext__())
+            await asyncio.sleep(0.01)
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            await gen.aclose()
+
+        buf = io.StringIO()
+        with redirect_stderr(buf):
+            asyncio.run(_run())
+
+        lines = [json.loads(line) for line in buf.getvalue().splitlines()]
+        self.assert_clean(lines)
+        (line,) = lines
+        self.assertEqual("litellm call finished", line["msg"])
+        self.assertEqual("cancelled", line["status"])
+        self.assertNotIn("firstChunkMs", line)
+        self.assertIn("startMs", line)
+        self.assertIn("endMs", line)
+        self.assertIn("totalMs", line)
+
+    def test_a_stream_that_completes_normally_does_not_log_cancelled_from_iterator_hook(self):
+        kwargs = _kwargs()
+
+        async def _run():
+            async def mock_stream():
+                yield {"choices": [{"delta": {"content": "chunk"}}]}
+
+            gen = self.mod.proxy_handler_instance.async_post_call_streaming_iterator_hook(None, mock_stream(), kwargs)
+            items = []
+            async for item in gen:
+                items.append(item)
+            await gen.aclose()
+            return items
+
+        buf = io.StringIO()
+        with redirect_stderr(buf):
+            items = asyncio.run(_run())
+
+        self.assertEqual([{"choices": [{"delta": {"content": "chunk"}}]}], items)
+        self.assertEqual("", buf.getvalue())
+
+
+class _ReasonChoice:
+    def __init__(self, reason, fields=None):
+        self.finish_reason = reason
+        self.provider_specific_fields = fields
+        self.message = {"content": _SECRET}
+
+
+class _ReasonResponse:
+    def __init__(self, reason, fields=None, safety=None, hidden=None):
+        self.choices = [_ReasonChoice(reason, fields)]
+        if safety is not None:
+            self.vertex_ai_safety_results = safety
+        self._hidden_params = hidden or {}
+
+
+def _gemini_body(**extra):
+    body = {"usageMetadata": {"promptTokenCount": 3}, "modelVersion": "gemini-4-argon"}
+    body.update(extra)
+    return json.dumps(body)
+
+
+_BLOCKED_RATING = {"category": "HARM_CATEGORY_DANGEROUS_CONTENT", "probability": "HIGH", "blocked": True,
+                   "severity": "HARM_SEVERITY_HIGH", "probabilityScore": 0.93}
+_QUIET_RATING = {"category": "HARM_CATEGORY_HARASSMENT", "probability": "NEGLIGIBLE"}
+
+
+class ProviderReasonTest(unittest.TestCase):
+    """The provider's own finish and block reasons on a `litellm call finished` line (#10308)."""
+
+    def setUp(self):
+        self.mod = _load()
+
+    def finished(self, response, **kwargs) -> dict:
+        buf = io.StringIO()
+        with redirect_stderr(buf):
+            asyncio.run(self.mod.proxy_handler_instance.async_log_success_event(_kwargs(**kwargs), response, None, None))
+        (line,) = [json.loads(raw) for raw in buf.getvalue().splitlines()]
+        self.assertNotIn(_SECRET, json.dumps(line))
+        self.assertLessEqual(set(line), self.mod.FIELDS)
+        return line
+
+    def test_a_native_finish_reason_is_read_from_an_object_or_a_dict_response(self):
+        as_object = _ReasonResponse("content_filter", {"native_finish_reason": "OTHER"})
+        as_dict = {"choices": [{"finish_reason": "content_filter", "message": {"content": _SECRET},
+                                "provider_specific_fields": {"native_finish_reason": "OTHER"}}]}
+        for response in (as_object, as_dict):
+            with self.subTest(response=type(response).__name__):
+                line = self.finished(response)
+                self.assertEqual("content_filter", line["finishReason"])
+                self.assertEqual("OTHER", line["nativeFinishReason"])
+
+    def test_a_gemini_candidate_finish_reason_safety_is_read_from_the_raw_answer(self):
+        body = _gemini_body(candidates=[{"finishReason": "SAFETY", "safetyRatings": [_BLOCKED_RATING, _QUIET_RATING],
+                                         "finishMessage": _SECRET}])
+        line = self.finished(_Response("content_filter"), original_response=body)
+        self.assertEqual("SAFETY", line["nativeFinishReason"])
+        self.assertEqual([{"blocked": True, "category": "HARM_CATEGORY_DANGEROUS_CONTENT", "probability": "HIGH"}],
+                         line["safetyRatings"])
+
+    def test_a_prompt_feedback_block_reason_is_read_from_the_raw_answer(self):
+        body = _gemini_body(promptFeedback={"blockReason": "PROHIBITED_CONTENT", "blockReasonMessage": _SECRET,
+                                            "safetyRatings": [_QUIET_RATING]})
+        line = self.finished(_Response("content_filter"), original_response=body)
+        self.assertEqual("PROHIBITED_CONTENT", line["blockReason"])
+        self.assertNotIn("nativeFinishReason", line)
+        self.assertNotIn("safetyRatings", line, "a negligible, unblocked rating is not why the filter fired")
+
+    def test_a_prompt_block_logs_its_blocked_and_notable_prompt_ratings(self):
+        notable = {"category": "HARM_CATEGORY_HARASSMENT", "probability": "MEDIUM"}
+        body = _gemini_body(promptFeedback={"blockReason": "SAFETY", "safetyRatings": [_QUIET_RATING, notable, _BLOCKED_RATING]})
+        line = self.finished(_Response("content_filter"), original_response=body)
+        self.assertEqual("SAFETY", line["blockReason"])
+        self.assertEqual([{"blocked": True, "category": "HARM_CATEGORY_DANGEROUS_CONTENT", "probability": "HIGH"},
+                          {"category": "HARM_CATEGORY_HARASSMENT", "probability": "MEDIUM"}], line["safetyRatings"])
+
+    def test_blocked_safety_ratings_are_read_from_the_response_object(self):
+        nested = [[_BLOCKED_RATING, _QUIET_RATING]]
+        for response in (_ReasonResponse("content_filter", safety=nested),
+                         _ReasonResponse("content_filter", hidden={"vertex_ai_safety_results": nested}),
+                         {"choices": [{"finish_reason": "content_filter"}], "vertex_ai_safety_results": nested}):
+            with self.subTest(response=type(response).__name__):
+                line = self.finished(response)
+                self.assertEqual([{"blocked": True, "category": "HARM_CATEGORY_DANGEROUS_CONTENT", "probability": "HIGH"}],
+                                 line["safetyRatings"])
+
+    def test_a_streamed_answer_repeating_a_rating_per_chunk_logs_it_once(self):
+        per_chunk = [[_BLOCKED_RATING], [_BLOCKED_RATING], [_BLOCKED_RATING]]
+        line = self.finished(_ReasonResponse("content_filter", safety=per_chunk))
+        self.assertEqual(1, len(line["safetyRatings"]))
+
+    def test_an_anthropic_content_filter_logs_the_refusal_kept_on_the_message(self):
+        # LiteLLM's Anthropic route: finish_reason mapped to content_filter, the refusal kept on the message.
+        as_dict = {"choices": [{"finish_reason": "content_filter", "provider_specific_fields": None,
+                                "message": {"content": None, "provider_specific_fields": {
+                                    "stop_reason": "refusal", "stop_details": {"explanation": _SECRET}}}}]}
+        choice = _ReasonChoice("content_filter")
+        choice.message = types.SimpleNamespace(content=None, provider_specific_fields={"stop_reason": "refusal"})
+        as_object = types.SimpleNamespace(choices=[choice])
+        for response in (as_dict, as_object):
+            with self.subTest(response=type(response).__name__):
+                line = self.finished(response)
+                self.assertEqual("content_filter", line["finishReason"])
+                self.assertEqual("refusal", line["nativeFinishReason"])
+
+    def test_an_ordinary_gemini_finish_keeps_its_native_reason_off_the_line(self):
+        # LiteLLM's non-streamed Gemini route sets native_finish_reason on every choice, STOP included.
+        for reason, native in (("stop", "STOP"), ("length", "MAX_TOKENS"), ("stop", "MALFORMED_FUNCTION_CALL")):
+            with self.subTest(native=native):
+                line = self.finished(_ReasonResponse(reason, {"native_finish_reason": native},
+                                                     safety=[[_BLOCKED_RATING]]))
+                self.assertEqual({"nativeFinishReason", "blockReason", "safetyRatings"} & set(line), set())
+
+    def test_an_answer_without_provider_reasons_logs_the_same_line_as_before(self):
+        start = dt.datetime(2026, 12, 15, 9, 29, 43, tzinfo=dt.timezone.utc)
+        end = dt.datetime(2026, 12, 15, 9, 29, 52, tzinfo=dt.timezone.utc)
+        expected = ('{"callId":"9da8bda6-85a0-4b7e-b4f3-7ee2bc11bc0a","endMs":1797326992000,"finishReason":"stop",'
+                    '"firstChunkMs":1797326987000,"msg":"litellm call finished","startMs":1797326983000,'
+                    '"status":"success","stream":true,"totalMs":9000}\n')
+        for response in (_Response("stop"), _ReasonResponse("stop", {}, safety=[], hidden={}),
+                         _ReasonResponse("stop", safety=[[_QUIET_RATING]])):
+            with self.subTest(response=response):
+                buf = io.StringIO()
+                with redirect_stderr(buf):
+                    asyncio.run(self.mod.proxy_handler_instance.async_log_success_event(
+                        _kwargs(original_response=_gemini_body(promptFeedback={"blockReason": "SAFETY"})),
+                        response, start, end))
+                self.assertEqual(expected, buf.getvalue())
+
+    def test_hostile_reason_values_are_dropped_not_copied(self):
+        hostile = ["SAFETY " + _SECRET, "SAFETY because you asked", "SAFETY\n", _SECRET, "A" * 65, "", 7, None, {"reason": _SECRET}, ["SAFETY"]]
+        for value in hostile:
+            with self.subTest(value=value):
+                rating = {"category": value, "probability": "HIGH", "blocked": True}
+                body = _gemini_body(candidates=[{"finishReason": value, "safetyRatings": [rating]}],
+                                    promptFeedback={"blockReason": value})
+                line = self.finished(_ReasonResponse("content_filter", {"native_finish_reason": value},
+                                                     safety=[[rating, _SECRET, [_SECRET]]]),
+                                     original_response=body)
+                for key in ("nativeFinishReason", "blockReason", "safetyRatings"):
+                    self.assertNotIn(key, line)
+
+    def test_a_rating_with_a_text_probability_keeps_only_its_enum_fields(self):
+        rating = {"category": "HARM_CATEGORY_HATE_SPEECH", "probability": _SECRET, "blocked": "yes"}
+        line = self.finished(_ReasonResponse("content_filter", safety=[[rating]]))
+        self.assertNotIn("safetyRatings", line, "neither blocked nor a notable probability")
+        rating = {"category": "HARM_CATEGORY_HATE_SPEECH", "probability": "HIGH: " + _SECRET, "blocked": True}
+        line = self.finished(_ReasonResponse("content_filter", safety=[[rating]]))
+        self.assertEqual([{"blocked": True, "category": "HARM_CATEGORY_HATE_SPEECH"}], line["safetyRatings"])
+
+    def test_a_blocked_candidate_rating_is_kept_beside_quiet_prompt_ratings(self):
+        body = _gemini_body(promptFeedback={"safetyRatings": [_QUIET_RATING]},
+                            candidates=[{"finishReason": "SAFETY", "safetyRatings": [_BLOCKED_RATING]}])
+        line = self.finished(_Response("content_filter"), original_response=body)
+        self.assertEqual("HARM_CATEGORY_DANGEROUS_CONTENT", line["safetyRatings"][0]["category"])
+
+    def test_the_cap_keeps_a_blocked_rating_that_comes_last(self):
+        notable = [{"category": f"HARM_CATEGORY_{n}", "probability": p} for p in ("MEDIUM", "HIGH") for n in range(5)]
+        line = self.finished(_ReasonResponse("content_filter", safety=[notable, [_BLOCKED_RATING]]))
+        self.assertEqual(self.mod._SAFETY_RATINGS_LIMIT, len(line["safetyRatings"]))
+        self.assertEqual({"blocked": True, "category": "HARM_CATEGORY_DANGEROUS_CONTENT", "probability": "HIGH"},
+                         line["safetyRatings"][0])
+
+    def test_the_rating_list_is_capped(self):
+        ratings = [{"category": f"HARM_CATEGORY_{n}", "probability": "HIGH", "blocked": True} for n in range(50)]
+        line = self.finished(_ReasonResponse("content_filter", safety=[ratings]))
+        self.assertEqual(self.mod._SAFETY_RATINGS_LIMIT, len(line["safetyRatings"]))
+
+    def test_a_raw_answer_is_read_only_for_a_content_filter_finish_and_a_bounded_size(self):
+        body = _gemini_body(promptFeedback={"blockReason": "SAFETY"})
+        self.assertNotIn("blockReason", self.finished(_Response("stop"), original_response=body))
+        padded = _gemini_body(promptFeedback={"blockReason": "SAFETY"},
+                              pad="x" * self.mod._ORIGINAL_RESPONSE_READ_LIMIT)
+        self.assertNotIn("blockReason", self.finished(_Response("content_filter"), original_response=padded))
+        for raw in ("first stream response received", "{not json", "[1, 2]", json.dumps({"candidates": "x"}), 12):
+            with self.subTest(raw=raw):
+                self.assertNotIn("blockReason", self.finished(_Response("content_filter"), original_response=raw))
+
+    def test_a_failure_line_carries_no_provider_reason(self):
+        buf = io.StringIO()
+        with redirect_stderr(buf):
+            asyncio.run(self.mod.proxy_handler_instance.async_log_failure_event(
+                _kwargs(exception=RuntimeError("x"), original_response=_gemini_body(promptFeedback={"blockReason": "SAFETY"})),
+                None, None, None))
+        (line,) = [json.loads(raw) for raw in buf.getvalue().splitlines()]
+        self.assertNotIn("blockReason", line)
+
+
+@unittest.skipUnless(shutil.which("helm"), "helm is not installed")
+class CallLogRenderTest(unittest.TestCase):
+    def documents(self):
+        proc = subprocess.run(_HELM, capture_output=True, text=True, check=False)
+        self.assertEqual(0, proc.returncode, proc.stderr)
+        return [d for d in yaml.safe_load_all(proc.stdout) if d]
+
+    def test_every_render_ships_registers_and_mounts_it(self):
+        docs = self.documents()
+        configmap = next(d for d in docs if d["kind"] == "ConfigMap" and "config.yaml" in d.get("data", {}))
+        self.assertEqual(_FILE.read_text(encoding="utf-8").strip(), configmap["data"][_KEY].strip())
+        config = yaml.safe_load(configmap["data"]["config.yaml"])
+        self.assertIn(_CALLBACK, config["litellm_settings"]["callbacks"])
+        deployment = next(d for d in docs if d["kind"] == "Deployment")
+        mounts = [m for c in deployment["spec"]["template"]["spec"]["containers"] for m in c.get("volumeMounts", [])]
+        self.assertIn({"name": "config-volume", "mountPath": _MOUNT, "subPath": _KEY}, mounts)
+
+    def test_no_body_logging_is_turned_on(self):
+        docs = self.documents()
+        configmap = next(d for d in docs if d["kind"] == "ConfigMap" and "config.yaml" in d.get("data", {}))
+        config = yaml.safe_load(configmap["data"]["config.yaml"])
+        for section in ("litellm_settings", "general_settings"):
+            settings = config.get(section) or {}
+            for key in ("set_verbose", "detailed_debug", "json_logs", "store_prompts_in_spend_logs", "log_raw_request_response"):
+                self.assertFalse(settings.get(key), f"{section}.{key} would log bodies")
+        deployment = next(d for d in docs if d["kind"] == "Deployment")
+        for container in deployment["spec"]["template"]["spec"]["containers"]:
+            env = {e["name"]: e.get("value") for e in container.get("env", [])}
+            self.assertNotIn(str(env.get("LITELLM_LOG", "")).upper(), {"DEBUG"})
+            for arg in container.get("args", []) + container.get("command", []):
+                self.assertNotIn("--detailed_debug", str(arg))
+                self.assertNotIn("--debug", str(arg))
+
+
+if __name__ == "__main__":
+    unittest.main()

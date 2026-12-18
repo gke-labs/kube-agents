@@ -22,6 +22,7 @@ import (
 // is confirmed with a claims-only proxy token bound to the task, its pod, UID,
 // profile and tier, expiring with the bus credential.
 func TestATopTurnNamingNoClusterGetsAClaimsOnlyCredential(t *testing.T) {
+	t.Parallel()
 	w, pub, logs, b := claimsRun(t, &fakeVerifier{}, "read", lib.SubmitKindTop, interactiveClaims, nil)
 	if ts := b.waitTerminal("task-1", 10*time.Second); ts.state != lib.StateCompleted {
 		t.Fatalf("terminal %+v", ts)
@@ -58,6 +59,7 @@ func TestATopTurnNamingNoClusterGetsAClaimsOnlyCredential(t *testing.T) {
 // (A2A_MINT_RUN_CLAIMS off, so the gateway sends none), the task is confirmed
 // as before, with no proxy token.
 func TestNoClaimsOnlyCredentialWithoutCheckedInteractiveClaims(t *testing.T) {
+	t.Parallel()
 	for name, tc := range map[string]struct {
 		v      *fakeVerifier
 		claims string
@@ -85,6 +87,7 @@ func TestNoClaimsOnlyCredentialWithoutCheckedInteractiveClaims(t *testing.T) {
 // interactive does. Admission already refuses an interactive child
 // (TestAChildClaimingInteractiveIsRefused); this holds the mint to it too.
 func TestAChildNeverGetsAClaimsOnlyCredential(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0")
 	ti := oneProfile("tse", 2, "tse-0")
 	ti.pool.SetUID("tse", "read", "tse-0", "uid-0")

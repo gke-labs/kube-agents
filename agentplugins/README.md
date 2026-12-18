@@ -38,9 +38,11 @@ establishes. Everything after that point is idempotent.
 ## Images
 
 A plugin image is built on `debian:trixie-slim` (pinned by immutable multi-arch digest in `images.json`),
-with that base's Debian packages upgraded and then a COPY of the plugin files. The Debian base provides the userland (`/bin/sh`,
-`cp`, `ls`) required by the staging init container on clusters where native `ImageVolumeSource`
-is unsupported (such as GKE Autopilot, where GKE Warden restricts raw image volume mounts). The
+with that base's Debian packages upgraded and then a COPY of the plugin files. On clusters where native `ImageVolumeSource`
+is unsupported (such as GKE Autopilot, where GKE Warden restricts raw image volume mounts) a staging init container
+copies the files into the agent pod. It runs the `stage` copier of the operator image, which needs nothing from the
+plugin image. The Debian base provides the userland (`/bin/sh`, `cp`, `ls`) for the shell script that an operator
+before the copier runs there, and that a newer operator runs when it could not read its own image digest at startup. The
 builder (Docker, or crane appending the plugin directory layer onto `debian:trixie-slim` to create a
 dual-layer image) is driven locally by [`lib/plugin_image.sh`](lib/plugin_image.sh) — shared by both
 installers. Nothing here submits a Cloud Build: that needs the API, the billing and a credential
