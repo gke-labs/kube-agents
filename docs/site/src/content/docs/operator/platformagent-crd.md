@@ -2111,15 +2111,23 @@ The operator only adds list entries to the `<agent>-gitops-state` ConfigMap: to 
 
 A `context` entry may not set `baseBranch`: the CRD refuses one, because a context repository is never written and its branch pin is the `ref` in the `<agent>-gitops-state` ConfigMap. The deprecated `github` alias has no place for a base, so pinning one takes `forges`/`repositories`.
 
-For each accepted `gitops` or `managed` repository that sets one, the operator adds an entry to `CREDENTIAL_PROXY_PINNED_BASES` in the credential broker's environment: a JSON array of `{"repository": "https://<host>/<path>", "branch": "<baseBranch>"}`, with the forge's canonical host (`github.com` for every GitHub spelling, `gitlab.com` for `www.gitlab.com`) and the path that forge reads, nested groups included on GitLab. With no base set the variable is not rendered.
+For each accepted `gitops` or `managed` repository that sets one, the operator adds an entry to the pinned-bases list: a JSON array of `{"repository": "https://<host>/<path>", "branch": "<baseBranch>"}`, with the forge's canonical host (`github.com` for every GitHub spelling, `gitlab.com` for `www.gitlab.com`) and the path that forge reads, nested groups included on GitLab.
+
+The operator writes the list to the `<agent>-credential-proxy-pinned-bases` ConfigMap as `pinned-bases.json` and mounts it read-only into the credential broker at `/etc/credential-proxy/pinned-bases.json`. `CREDENTIAL_PROXY_PINNED_BASES_FILE` in the broker's environment names the file, and `CREDENTIAL_PROXY_PINNED_BASES_SHA256` holds the SHA-256 of its content. The broker reads the file once, when it starts, and does not start if the file is missing, empty, holds no entry, does not parse, or does not hash to that value. With no base set there is no ConfigMap, and the broker gets neither the mount nor either variable; the operator deletes the ConfigMap when the last base is removed.
+
+The broker's environment also carries the list as `CREDENTIAL_PROXY_PINNED_BASES` while it is at most 64 KiB, for a broker image older than the operator, which reads only that variable. A longer list is in the file alone: the variable then holds a notice, which such an image refuses to start on. A later release drops the variable.
+
+A broker that is given the previous list, because its node has not yet received the changed ConfigMap, exits and restarts until it is given the current one. Its pod shows `CrashLoopBackOff` meanwhile, and its log names the start of the two digests.
+
+A ConfigMap holds 1 MiB. An entry is about 93 bytes and at most 486, so every list the CRD accepts fits. If a list were ever larger, the operator would leave the credential broker's Deployment as it is, record a `PinnedBasesOverLimit` Warning event on the PlatformAgent and fail the reconcile, and the running broker would keep the bases it has.
 
 The broker then refuses a pull request onto that repository that targets any other branch, a clone of it that names no branch checks the base out, and every pinned branch is refused a direct push on every repository. A repository is matched by host and path, so the same path on another host, or on another forge, is not pinned.
 
-The agent container and the shell sandbox get no copy, and `spec.deployment.env` can never set the variable. A `CREDENTIAL_PROXY_BASE_BRANCH` or `GITOPS_BASE_BRANCH` there still passes through: the broker refuses direct pushes to the branch it names but does not hold pull requests to it.
+The agent container and the shell sandbox get no copy, and `spec.deployment.env` can never set either variable. A `CREDENTIAL_PROXY_BASE_BRANCH` or `GITOPS_BASE_BRANCH` there still passes through: the broker refuses direct pushes to the branch it names but does not hold pull requests to it.
 
 The CRD schema holds the value to the branch names the broker accepts: up to 200 characters of letters, digits, `.`, `_`, `/` and `-`, starting with a letter or digit, not `HEAD`, with no `..`, `/.`, `//`, `@{` or `.lock/`, and no trailing `/`, `.` or `.lock`. A `refs/heads/` prefix is allowed, and what follows it must start with a letter or digit, not be `HEAD`, and not start with `refs/heads/` or `heads/`; a value may not start with `heads/`.
 
-So each base has one spelling, the one the broker targets and protects. Changing a base restarts the broker's pod and no other. The Helm chart key is `platformAgent.integration.repositories[].baseBranch`; because `helm upgrade` does not update CRDs, the chart refuses to render it against an installed CRD that lacks the field.
+So each base has one spelling, the one the broker targets and protects. Changing a base restarts the broker's pods and its exec tier's, and no other. The Helm chart key is `platformAgent.integration.repositories[].baseBranch`; because `helm upgrade` does not update CRDs, the chart refuses to render it against an installed CRD that lacks the field.
 
 ### `spec.integration.mcpServers`
 

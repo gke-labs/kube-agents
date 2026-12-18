@@ -360,6 +360,56 @@ class LeftoverTest(_MismatchBase):
                 code, c = check(cl)
                 self.assertEqual(code, want, c.findings)
 
+    def test_only_the_quoted_errors_first_line_says_absent(self):
+        # The offset, the spelling and the line are each pinned: a NOT_FOUND: in the prefix, without its colon, in
+        # another case, or on a line after the quoted error's ERROR: line is not the role absent; a WARNING: line
+        # before it does not hide it.
+        p = "kube-agents-evals-7"
+        prefix = (f"The platform agent GSA is bound to projects/{p}/roles/kubeAgentsCalendarModeAdvice on {p}, "
+                  "but the role could not be read (")
+        suffix = "), so the binding grants nothing"
+        for err, unread in (
+            ("ERROR: (gcloud.iam.roles.describe) NOT_FOUND: The role named x was not found.", False),
+            ("ERROR: (gcloud.iam.roles.describe) NOT_FOUND The role named x was not found.", True),
+            ("ERROR: (gcloud.iam.roles.describe) not_found: the role named x was not found.", True),
+            ("ERROR: (gcloud.iam.roles.describe) Not_Found: x", True),
+            ("ERROR: (gcloud.iam.roles.describe) INVALID_ARGUMENT: bad\ncaused by: NOT_FOUND: something else", True),
+            ("ERROR: (gcloud.iam.roles.describe) 404 the role was not found", True),
+            ("WARNING: This command is using service account impersonation.\n"
+             "ERROR: (gcloud.iam.roles.describe) NOT_FOUND: The role named x was not found.", False),
+            ("WARNING: Python 3.9 is deprecated.\nERROR: (gcloud.iam.roles.describe) INVALID_ARGUMENT: bad", True),
+        ):
+            with self.subTest(err=err):
+                self.assertEqual(pc.unreadable_role(prefix + err + suffix), unread)
+        # The search starts after the prefix: a prefix that carried the word reads nothing into it.
+        self.assertTrue(pc.unreadable_role(prefix.replace(f"on {p}", "on NOT_FOUND:") + "ERROR: INVALID_ARGUMENT: x" + suffix))
+
+    def test_the_unreadable_roles_finding_keeps_the_errors_status(self):
+        cl = Cluster()
+        cl.iam_exit = 1
+        detail = ("The platform agent GSA is bound to projects/kube-agents-evals-7/roles/kubeAgentsCalendarModeAdvice on "
+                  "kube-agents-evals-7, but the role could not be read (ERROR: (gcloud.iam.roles.describe) "
+                  "INVALID_ARGUMENT: the request was malformed), so the binding grants nothing")
+        cl.iam_report = iam_report("iam/platform-gsa/missing/calendar-mode-advice-role", details=[detail])
+        code, c = check(cl)
+        self.assertEqual(code, pc.EXIT_MISMATCH)
+        self.assertTrue(any("INVALID_ARGUMENT: the request was malformed" in f for f in c.findings), c.findings)
+
+    def test_every_account_slug_the_verifier_emits_is_ignorable_and_no_other_shape_is(self):
+        source = (pathlib.Path(__file__).resolve().parents[2] / "scripts" / "verify_ci_pool_project.py").read_text()
+        slugs = set(re.findall(r'"iam/([a-z0-9-]+)/(?:missing|absent|workload-identity)', source))
+        slugs |= set(re.search(r"^RUNNER_SLUGS = \{([^}]*)\}", source, re.MULTILINE).group(1).split('"')[1::2])
+        self.assertLessEqual({"platform-gsa", "litellm-gsa", "fleet-reader", "prow-runner", "nightly-runner"}, slugs)
+        for slug in sorted(slugs):
+            for suffix in ("missing", "missing/roles/x", "absent", "workload-identity"):
+                with self.subTest(slug=slug, suffix=suffix):
+                    self.assertTrue(pc.IAM_IGNORED_FINDING.match(f"iam/{slug}/{suffix}"))
+        for finding in ("iam/public/missing", "iam/Platform-GSA/missing", "iam/a b/missing", "iam//missing",
+                        "iam/a/b/missing", "iam/platform-gsa/extra/roles/x", "iam/platform-gsa/absent/x",
+                        "iam/platform-gsa/workload-identity/x", "iam/platform-gsa/missingx"):
+            with self.subTest(finding=finding):
+                self.assertIsNone(pc.IAM_IGNORED_FINDING.match(finding))
+
     def test_the_verifiers_unreadable_role_detail_matches(self):
         # Rebuild the detail from the verifier's own two f-string literals and run the pattern on it, so a change
         # to either line (the "(" that opens the quoted error included) fails here.
