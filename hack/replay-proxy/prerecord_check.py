@@ -28,9 +28,11 @@ and exits 1 when anything on it isn't what main declared or what GKE manages:
   a changed template back), or it runs only GKE's images and its owner chain
   reaches a controller with GKE's label. A controller with no pod yet (scaled to
   zero, a CronJob that hasn't fired, a DaemonSet that matches no node) can start
-  one during the run (#10392). Every controller's own template is read; a
-  ReplicaSet or Job whose Deployment or CronJob (matched by name and uid) is
-  reported too is left to that owner, so one leftover is one finding;
+  one during the run (#10392). Every controller's own template is read. A
+  ReplicaSet or Job whose every owner is its Deployment or CronJob (matched by
+  name and uid) and exempt itself, chart-labelled or a Reconcile-mode add-on in
+  GKE's namespaces, takes that exemption; one whose parent is reported is left
+  to it, so one leftover is one finding;
 - no pod outside it, whatever controls it, runs with the host's network, PID
   or IPC namespace, a hostPath volume, privileged, or with a capability that
   reaches other pods' traffic (ephemeral containers included), unless the
@@ -148,8 +150,9 @@ OWNER_RESOURCES = {
 # The controllers whose pod templates check_controller_templates reads, and
 # where each keeps its template.
 TEMPLATE_CONTROLLERS = ("deployments", "replicasets", "statefulsets", "daemonsets", "jobs", "cronjobs")
-# The owner whose template a controller's comes from, by resource: when both are
-# reported, the owned one is left out (check_controller_templates).
+# The owner whose template a controller's comes from, by resource: the owner
+# whose exemption it inherits, and when both are reported the owned one is left
+# out (check_controller_templates).
 TEMPLATE_PARENT = {"replicasets": "Deployment", "jobs": "CronJob"}
 # The add-on manager's mode in which it reconciles the object back to GKE's
 # manifest, template included; EnsureExists only creates it.
@@ -586,6 +589,36 @@ class Check:
             spec = ((spec.get("jobTemplate") or {}).get("spec")) or {}
         return spec.get("template") or {}
 
+    def template_exempt(self, obj: Dict[str, Any], ns: str) -> bool:
+        """A controller whose template passes whatever it holds: the chart's, or,
+        in GKE's namespaces, an add-on the add-on manager reconciles."""
+        if self.chart_owned(obj):
+            return True
+        labels = obj.get("metadata", {}).get("labels") or {}
+        return labels.get(GKE_ADDON_LABEL) == GKE_ADDON_RECONCILE and self.gke_namespace(ns)
+
+    def template_parents(self, kind: str, obj: Dict[str, Any], ns: str) -> List[Dict[str, Any]]:
+        """The Deployment or CronJob a ReplicaSet or Job names, resolved by name
+        and uid (TEMPLATE_PARENT); none for another kind or an unresolved one."""
+        parent_kind = TEMPLATE_PARENT.get(kind)
+        if not parent_kind:
+            return []
+        found = (self.resolve_owner(r, ns) for r in obj.get("metadata", {}).get("ownerReferences") or []
+                 if r.get("kind") == parent_kind)
+        return [p for p in found if p is not None]
+
+    def inherits_exemption(self, kind: str, obj: Dict[str, Any], ns: str) -> bool:
+        """Whether a ReplicaSet or Job takes its parent's exemption: every owner it
+        names is its template parent kind (TEMPLATE_PARENT), resolves by name and
+        uid, and is exempt itself (template_exempt), as vouched asks of every
+        owner."""
+        parent_kind = TEMPLATE_PARENT.get(kind)
+        refs = obj.get("metadata", {}).get("ownerReferences") or []
+        if not parent_kind or not refs or any(r.get("kind") != parent_kind for r in refs):
+            return False
+        parents = self.template_parents(kind, obj, ns)
+        return len(parents) == len(refs) and all(self.template_exempt(p, ns) for p in parents)
+
     def check_controller_templates(self) -> None:
         """Controllers outside the agent namespace whose pod template reaches the
         host, with a pod or not yet (#10392). Judged as check_host_pods judges a
@@ -593,9 +626,13 @@ class Check:
         add-on manager's label in Reconcile mode is GKE's whatever its images
         (GKE ships a few add-ons whose templates name images outside its
         registries, which the add-on manager would put back if changed). Every
-        controller's own template is judged, owned or not; a ReplicaSet or Job
-        is left out only when its Deployment or CronJob, matched by name and
-        uid, is reported too (TEMPLATE_PARENT)."""
+        controller's own template is judged, owned or not. A ReplicaSet or Job
+        whose every owner is its Deployment or CronJob (TEMPLATE_PARENT, matched
+        by name and uid) and exempt itself, chart-labelled or a Reconcile-mode
+        add-on, inherits that exemption (inherits_exemption): its template is
+        its parent's at some revision. One is
+        left out too when that parent is reported, so one leftover is one
+        finding."""
         owners = {(kind, o["metadata"].get("namespace", ""), o["metadata"]["name"]): o["metadata"]
                   for kind in set(OWNER_KINDS.values()) for o in self.listed_all(kind)}
         reported: Dict[Tuple[str, str, str], Tuple[Dict[str, Any], str]] = {}
@@ -607,12 +644,12 @@ class Check:
                     continue  # check_namespace's
                 template = self.pod_template(obj)
                 how = self.reaches_host(template)
-                if not how or self.chart_owned(obj):
+                if not how or self.template_exempt(obj, ns):
                     continue
+                if self.inherits_exemption(kind, obj, ns):
+                    continue  # its parent's exemption: the template is the parent's
                 if not self.gke_namespace(ns):
                     reported[(kind, ns, meta["name"])] = (obj, f"{kind} {ns}/{meta['name']} has a pod template with {how}")
-                    continue
-                if (meta.get("labels") or {}).get(GKE_ADDON_LABEL) == GKE_ADDON_RECONCILE:
                     continue
                 owner_kind = next(k for k, r in OWNER_KINDS.items() if r == kind)
                 as_pod = {"metadata": {"namespace": ns, "ownerReferences": [
@@ -623,10 +660,8 @@ class Check:
                         obj, f"{kind} {ns}/{meta['name']} in a GKE namespace has a pod template with {how} "
                              "and GKE doesn't manage it")
         for (kind, ns, _), (obj, finding) in reported.items():
-            parent_kind = TEMPLATE_PARENT.get(kind)
-            parents = [self.resolve_owner(r, ns) for r in obj["metadata"].get("ownerReferences") or []
-                       if parent_kind and r.get("kind") == parent_kind]
-            if any(p is not None and (OWNER_KINDS[parent_kind], ns, p["metadata"]["name"]) in reported for p in parents):
+            parents = self.template_parents(kind, obj, ns)
+            if any((OWNER_KINDS[TEMPLATE_PARENT[kind]], ns, p["metadata"]["name"]) in reported for p in parents):
                 continue  # one leftover, one finding: its owner's
             self.findings.append(finding)
 

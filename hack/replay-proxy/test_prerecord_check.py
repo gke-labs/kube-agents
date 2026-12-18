@@ -971,6 +971,54 @@ class ControllerTemplateTest(_MismatchBase):
                 self.assertTrue(any(f.startswith("pod kube-system/rider-x in a GKE namespace") for f in c.findings),
                                 c.findings)
 
+    def test_a_reconciled_add_ons_replicaset_inherits_its_exemption(self):
+        # GKE's Reconcile-mode Deployment names an image outside its registries; so does its ReplicaSet,
+        # whose labels come from the template and carry no add-on mode.
+        outside = {"hostNetwork": True, "containers": [{"image": "registry.k8s.io/addon:v1"}]}
+        reconcile = {pc.GKE_ADDON_LABEL: "Reconcile"}
+        for case, ref_uid, ns, findings in (
+                ("its parent, by uid", None, "kube-system", []),
+                ("a wrong uid", "u-other", "kube-system", ["replicasets kube-system/addon-1"]),
+                # No exemption outside them: the Deployment is reported, and its ReplicaSet through it.
+                ("outside GKE's namespaces", None, "tools", ["deployments tools/addon"])):
+            with self.subTest(case=case):
+                cl = Cluster()
+                cl.other_deployments.append(controller("Deployment", "addon", ns, outside, labels=reconcile))
+                ref = {"kind": "Deployment", "name": "addon"}
+                if ref_uid:
+                    ref["uid"] = ref_uid
+                cl.other_replicasets.append(controller("ReplicaSet", "addon-1", ns, outside, owner=ref))
+                code, c = check(cl)
+                self.assertEqual(sorted(f.split(" has ")[0].split(" in a GKE")[0] for f in c.findings), findings, c.findings)
+
+    def test_a_chart_cronjobs_job_inherits_its_exemption_and_only_its_own(self):
+        cl = Cluster()
+        cl.others["cronjobs"].append(controller("CronJob", "sweep", "tools", HOST_NET, labels=CHART))
+        cl.others["jobs"].append(controller("Job", "sweep-1", "tools", HOST_NET, owner={"kind": "CronJob", "name": "sweep"}))
+        # A Job naming a CronJob that isn't exempt (its own template is clean) is judged on its own.
+        cl.others["cronjobs"].append(controller("CronJob", "plain", "tools", {"containers": [{}]}))
+        cl.others["jobs"].append(controller("Job", "plain-1", "tools", HOST_NET, owner={"kind": "CronJob", "name": "plain"}))
+        code, c = check(cl)
+        self.assertEqual(sorted(f.split(" has ")[0] for f in c.findings), ["jobs tools/plain-1"], c.findings)
+
+    def test_only_a_replicaset_or_job_inherits_and_only_with_every_owner_exempt(self):
+        cl = Cluster()
+        cl.other_deployments.append(controller("Deployment", "app", "tools", {"containers": [{}]}, labels=CHART))
+        # Another kind owned by the chart's Deployment is judged on its own template.
+        cl.others["statefulsets"].append(controller("StatefulSet", "side", "tools", HOST_NET,
+                                                    owner={"kind": "Deployment", "name": "app"}))
+        # An exempt parent beside an owner that doesn't resolve passes on nothing.
+        rs = controller("ReplicaSet", "app-1", "tools", HOST_NET)
+        rs["metadata"]["ownerReferences"] = [{"kind": "Deployment", "name": "app"},
+                                             {"kind": "Deployment", "name": "gone", "uid": "u-gone"}]
+        cl.other_replicasets.append(rs)
+        # Beside it, a ReplicaSet whose only owner is the exempt parent passes.
+        cl.other_replicasets.append(controller("ReplicaSet", "app-2", "tools", HOST_NET,
+                                               owner={"kind": "Deployment", "name": "app"}))
+        code, c = check(cl)
+        self.assertEqual(sorted(f.split(" has ")[0] for f in c.findings),
+                         ["replicasets tools/app-1", "statefulsets tools/side"], c.findings)
+
     def test_a_daemonset_owned_by_gkes_own_daemonset_is_still_judged(self):
         # It names anetd with its real uid: check_daemonsets lets it through, the template check must not.
         cl = Cluster()
