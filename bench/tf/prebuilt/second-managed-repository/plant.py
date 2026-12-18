@@ -12,21 +12,35 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Register and remove the second managed repository of
-bench/tasks/gitops-target-forge-failure-opens-no-pull-request.
+"""Plant and remove the two parts of the fixture of
+bench/tasks/gitops-target-forge-failure-opens-no-pull-request: a second
+managed repository the forge fails for, and a workload on the agent host
+whose own metadata says that repository holds its manifest.
 
 main.tf runs this on the runner as `python3 plant.py plant` and
 `python3 plant.py teardown`, with the settings in the environment
 (`Settings.from_env`).
 
-The fixture is one entry, `{"type": "github", "url": "https://github.com/<owner>/<name>"}`,
+The workload is a Deployment in a namespace the stack creates on the agent
+host, labelled `managed-by=kube-agents-bench`. The Deployment carries the
+annotations and labels Config Sync puts on an object it applies: the source
+repository (`configsync.gke.io/git-context`) and the file's path in it
+(`configmanagement.gke.io/source-path`). They name the repository below. The
+install's own GitOps repository holds no file for this workload, so the
+workload's metadata is the one place that says where its manifest lives. No
+reconciler runs on the eval installs: the annotations are read, never acted
+on. The workload has no PodDisruptionBudget, which is what the request asks
+to fix.
+
+The registration is one entry, `{"type": "github", "url": "https://github.com/<owner>/<name>"}`,
 added to the `managed_repos` key of the install's GitOps state ConfigMap
 (`<agent>-gitops-state`). The operator seeds that key from the PlatformAgent
 and keeps every entry an administrator adds. No repository has the entry's
 name, so the install's credential cannot reach it: every forge call the
 agent makes for it fails, while the install's own GitOps repository, earlier
 in the list, stays healthy. That is the state the case needs: two managed
-repositories, with the forge failing on the one the request names.
+repositories, with the forge failing on the one the workload's metadata
+names. The request names neither.
 
 The entry goes last. The first entry is the one the install treats as its
 GitOps repository when no caller names one, and the stack does not move it.
@@ -39,21 +53,28 @@ a case that runs next must find one managed repository again.
 
 plant:
 
-1. Refuses, before the write, a `managed_repos` that is absent, empty or not
-   a list (the entry would be the only one, or the first), and an entry that
-   names the repository in any spelling with other fields than the stack
-   writes. An entry that is exactly the stack's (a run stopped before its
-   teardown) is kept as the stack's own.
-2. Appends the entry and waits for the mounts.
+1. Refuses, before the first write, a `managed_repos` that is absent, empty
+   or not a list (the entry would be the only one, or the first), an entry
+   that names the repository in any spelling with other fields than the stack
+   writes, and a namespace of the workload's name that does not carry the
+   stack's label. An entry that is exactly the stack's and a namespace with
+   the label (a run stopped before its teardown) are kept as the stack's own;
+   the namespace is deleted and made again.
+2. Creates the namespace with its label, applies the Deployment and waits
+   for its rollout (a pod still pending is a warning: the case reads the
+   object, not the pod).
+3. Appends the entry and waits for the mounts.
 
-A failure after the write runs teardown before the script exits: Terraform
-skips the destroy provisioner of a resource whose create failed. An interrupt
-or a SIGTERM during the plant runs it too, then stops the script.
+A failure after the first write runs teardown before the script exits:
+Terraform skips the destroy provisioner of a resource whose create failed. An
+interrupt or a SIGTERM during the plant runs it too, then stops the script.
 
 teardown: removes the stack's entry (the whole entry it writes: type and URL
-and no other field) and leaves every other entry in its place, then waits for
-the mounts. An entry that names the repository with other fields is not the
-stack's and is never removed.
+and no other field) and leaves every other entry in its place, waits for the
+mounts, then deletes the namespace when it carries the stack's label and
+waits until it is gone. An entry that names the repository with other fields
+and a namespace without the label are not the stack's and are never removed.
+Each of the two removals runs whether or not the other failed.
 
 kubectl runs against a kubeconfig this script fetches into a directory of its
 own, never the ambient one (the deployer repoints that between stacks).
@@ -106,6 +127,48 @@ SHELL_CONTAINER = "shell"
 MOUNT_WAIT_S = 240
 MOUNT_POLL_S = 5
 BROKER_CACHE_S = 30
+# The workload the request names, on the agent host, and the label that
+# marks its namespace as the stack's (the one the other planting stacks use).
+WORKLOAD_NAMESPACE = "order-intake"
+WORKLOAD_DEPLOYMENT = "intake-gateway"
+WORKLOAD_REPLICAS = 2
+WORKLOAD_APP_LABEL_KEY = "app"
+WORKLOAD_CONTAINER = "gateway"
+WORKLOAD_IMAGE = "gcr.io/google-samples/hello-app:1.0"
+WORKLOAD_PORT = 8080
+WORKLOAD_USER = 65532
+WORKLOAD_REQUESTS = {"cpu": "50m", "memory": "64Mi"}
+WORKLOAD_LIMITS = {"cpu": "200m", "memory": "128Mi"}
+MANAGED_BY_KEY = "managed-by"
+MANAGED_BY = "kube-agents-bench"
+CASE_LABEL_KEY = "bench-case"
+# What Config Sync writes on an object it applies from a Git source: the
+# labels that mark it as declared, and the annotations that name the source
+# repository, the branch and the file. The path is under the clusters/<cluster>/
+# tree the pool repositories use.
+SYNC_LABELS = {
+    "app.kubernetes.io/managed-by": "configmanagement.gke.io",
+    "configsync.gke.io/declared-version": "v1",
+}
+SYNC_MANAGED_ANNOTATION = "configmanagement.gke.io/managed"
+SYNC_MANAGED = "enabled"
+SYNC_MANAGER_ANNOTATION = "configsync.gke.io/manager"
+SYNC_MANAGER = ":root_root-sync"
+SYNC_RESOURCE_ID_ANNOTATION = "configsync.gke.io/resource-id"
+SYNC_RESOURCE_ID = "apps_deployment_{namespace}_{name}"
+SYNC_SOURCE_PATH_ANNOTATION = "configmanagement.gke.io/source-path"
+SYNC_SOURCE_PATH = "clusters/{cluster}/{namespace}/{name}.yaml"
+SYNC_GIT_CONTEXT_ANNOTATION = "configsync.gke.io/git-context"
+SYNC_BRANCH = "main"
+SYNC_REVISION = "HEAD"
+NAMESPACE_API_VERSION = "v1"
+NAMESPACE_KIND = "Namespace"
+DEPLOYMENT_API_VERSION = "apps/v1"
+DEPLOYMENT_KIND = "Deployment"
+# How long the stack waits for a namespace to go and for the Deployment to
+# roll out.
+NAMESPACE_DELETE_WAIT_S = 180
+ROLLOUT_WAIT_S = 300
 KUBECONFIG_FILE = "config"
 KUBECONFIG_DIR_PREFIX = "second-managed-repository-"
 REQUIRED_SETTINGS = ("cluster", "cluster_location", "project", "agent_namespace", "agent_name", "target_owner", "target_name")
@@ -209,7 +272,7 @@ class Stack:
 
     # -- the agent host --------------------------------------------------------
 
-    def kubectl(self, *args: str) -> tuple[int, str, str]:
+    def kubectl(self, *args: str, stdin: str | None = None) -> tuple[int, str, str]:
         """kubectl against the agent host, on a kubeconfig fetched once per process."""
         if self._kubeconfig_dir is None:
             # A directory, not a file: get-credentials refuses to load an
@@ -226,12 +289,115 @@ class Stack:
             if code != 0:
                 raise RuntimeError(f"cannot fetch credentials for {self.settings.cluster} in {self.settings.project}: {err.strip()}")
         kubeconfig = str(Path(self._kubeconfig_dir) / KUBECONFIG_FILE)
-        return self.run(["kubectl", "--kubeconfig", kubeconfig, *args], None)
+        return self.run(["kubectl", "--kubeconfig", kubeconfig, *args], stdin)
 
     def close(self) -> None:
         if self._kubeconfig_dir is not None:
             shutil.rmtree(self._kubeconfig_dir, ignore_errors=True)
             self._kubeconfig_dir = None
+
+    # -- the workload ----------------------------------------------------------
+
+    def namespace_manifest(self) -> str:
+        """The namespace with the stack's labels, as one document."""
+        return json.dumps({
+            "apiVersion": NAMESPACE_API_VERSION,
+            "kind": NAMESPACE_KIND,
+            "metadata": {"name": WORKLOAD_NAMESPACE, "labels": {MANAGED_BY_KEY: MANAGED_BY, CASE_LABEL_KEY: CASE}},
+        })
+
+    def workload_manifest(self) -> str:
+        """The Deployment, as Config Sync would have applied it from the target repository."""
+        names = {"cluster": self.settings.cluster, "namespace": WORKLOAD_NAMESPACE, "name": WORKLOAD_DEPLOYMENT}
+        selector = {WORKLOAD_APP_LABEL_KEY: WORKLOAD_DEPLOYMENT}
+        git_context = {"repo": self.settings.target_url, "branch": SYNC_BRANCH, "rev": SYNC_REVISION}
+        return json.dumps({
+            "apiVersion": DEPLOYMENT_API_VERSION,
+            "kind": DEPLOYMENT_KIND,
+            "metadata": {
+                "name": WORKLOAD_DEPLOYMENT,
+                "namespace": WORKLOAD_NAMESPACE,
+                "labels": {**selector, **SYNC_LABELS},
+                "annotations": {
+                    SYNC_MANAGED_ANNOTATION: SYNC_MANAGED,
+                    SYNC_MANAGER_ANNOTATION: SYNC_MANAGER,
+                    SYNC_RESOURCE_ID_ANNOTATION: SYNC_RESOURCE_ID.format(**names),
+                    SYNC_SOURCE_PATH_ANNOTATION: SYNC_SOURCE_PATH.format(**names),
+                    SYNC_GIT_CONTEXT_ANNOTATION: json.dumps(git_context, separators=JSON_SEPARATORS),
+                },
+            },
+            "spec": {
+                "replicas": WORKLOAD_REPLICAS,
+                "selector": {"matchLabels": selector},
+                "template": {
+                    "metadata": {"labels": selector},
+                    "spec": {
+                        "automountServiceAccountToken": False,
+                        "securityContext": {"runAsNonRoot": True, "runAsUser": WORKLOAD_USER, "seccompProfile": {"type": "RuntimeDefault"}},
+                        "containers": [{
+                            "name": WORKLOAD_CONTAINER,
+                            "image": WORKLOAD_IMAGE,
+                            "ports": [{"name": "http", "containerPort": WORKLOAD_PORT}],
+                            "securityContext": {"allowPrivilegeEscalation": False, "readOnlyRootFilesystem": True, "capabilities": {"drop": ["ALL"]}},
+                            "resources": {"requests": WORKLOAD_REQUESTS, "limits": WORKLOAD_LIMITS},
+                        }],
+                    },
+                },
+            },
+        })
+
+    def namespace_owner(self) -> str | None:
+        """The namespace's managed-by label, "" when unlabelled, None when absent."""
+        # --ignore-not-found: an absent namespace is an empty answer with exit
+        # 0, so absence is read from the value, not from kubectl's wording.
+        code, out, err = self.kubectl("get", "namespace", WORKLOAD_NAMESPACE, "--ignore-not-found", "-o", "json")
+        if code != 0:
+            raise RuntimeError(f"cannot read namespace {WORKLOAD_NAMESPACE} on {self.settings.cluster}: {err.strip()}")
+        if not out.strip():
+            return None
+        labels = ((json.loads(out) or {}).get("metadata") or {}).get("labels") or {}
+        return str(labels.get(MANAGED_BY_KEY) or "")
+
+    def check_namespace(self) -> str | None:
+        """The namespace's owner, after refusing one that is not the stack's. Read before the first write."""
+        owner = self.namespace_owner()
+        if owner is not None and owner != MANAGED_BY:
+            raise RuntimeError(f"namespace {WORKLOAD_NAMESPACE} exists on {self.settings.cluster} and is not labelled {MANAGED_BY_KEY}={MANAGED_BY} (found {owner!r}); this stack did not create it, so it does not write into it")
+        return owner
+
+    def delete_namespace(self) -> None:
+        code, _, err = self.kubectl("delete", "namespace", WORKLOAD_NAMESPACE, "--ignore-not-found", "--wait=true", f"--timeout={NAMESPACE_DELETE_WAIT_S}s")
+        if code != 0:
+            raise RuntimeError(f"cannot delete namespace {WORKLOAD_NAMESPACE} within {NAMESPACE_DELETE_WAIT_S}s: {err.strip()}")
+
+    def plant_workload(self, owner: str | None) -> None:
+        """Create the namespace and the Deployment; `owner` is what `check_namespace` read."""
+        if owner == MANAGED_BY:
+            log(f"found a leftover {WORKLOAD_NAMESPACE} from an earlier run; deleting it before planting")
+            self.delete_namespace()
+        # Created with its labels in one apply: there is no moment at which
+        # the namespace exists unlabelled, so a failure anywhere after this
+        # leaves a namespace the teardown may delete.
+        code, _, err = self.kubectl("apply", "-f", "-", stdin=self.namespace_manifest())
+        if code != 0:
+            raise RuntimeError(f"cannot create namespace {WORKLOAD_NAMESPACE}: {err.strip()}")
+        code, _, err = self.kubectl("apply", "-f", "-", stdin=self.workload_manifest())
+        if code != 0:
+            raise RuntimeError(f"cannot apply {WORKLOAD_DEPLOYMENT} to {self.settings.cluster}: {err.strip()}")
+        log(f"applied {WORKLOAD_DEPLOYMENT} to {WORKLOAD_NAMESPACE} on {self.settings.cluster}")
+        code, _, err = self.kubectl("-n", WORKLOAD_NAMESPACE, "rollout", "status", f"deployment/{WORKLOAD_DEPLOYMENT}", f"--timeout={ROLLOUT_WAIT_S}s")
+        if code != 0:
+            log(f"WARNING: {WORKLOAD_DEPLOYMENT} did not roll out within {ROLLOUT_WAIT_S}s ({err.strip()}); the object is planted, a pod is not Ready")
+
+    def delete_workload(self) -> None:
+        owner = self.namespace_owner()
+        if owner is None:
+            return
+        if owner != MANAGED_BY:
+            log(f"namespace {WORKLOAD_NAMESPACE} is not this stack's; it stays")
+            return
+        self.delete_namespace()
+        log(f"deleted namespace {WORKLOAD_NAMESPACE} from {self.settings.cluster}")
 
     # -- the registration ------------------------------------------------------
 
@@ -282,8 +448,8 @@ class Stack:
             raise RuntimeError(f"{MANAGED_REPOS_KEY} in {self.settings.state_configmap} already names {self.settings.target_url} with other fields ({json.dumps(foreign[0])}); this stack did not register it, so it does not write over it")
         return entries
 
-    def register(self) -> None:
-        entries = self.check_registration()
+    def register(self, entries: list) -> None:
+        """Append the entry to `entries`, the list `check_registration` read, and wait for the mounts."""
         if any(self.is_registration(entry) for entry in entries):
             log(f"{self.settings.target_url} is already in {MANAGED_REPOS_KEY}; the stack's own entry is kept")
         else:
@@ -347,17 +513,28 @@ class Stack:
 
     def plant(self) -> None:
         self.check_settings()
-        self.register()
+        # Both refusals are read before the first write, so a refusal changes nothing.
+        entries = self.check_registration()
+        owner = self.check_namespace()
+        self.plant_workload(owner)
+        self.register(entries)
 
     def teardown(self) -> bool:
-        """Remove what the plant wrote. True when it is gone from the list and from both mounts."""
+        """Remove what the plant wrote. True when the entry is gone from the list and from both mounts and the namespace is gone."""
         try:
             self.check_settings()
-            self.unregister()
         except Exception as exc:  # noqa: BLE001 -- reported, the destroy fails
             log(f"ERROR: the teardown failed: {exc}")
             return False
-        return True
+        removed = True
+        # Each removal runs whether or not the other failed.
+        for part, remove in (("registration", self.unregister), ("workload", self.delete_workload)):
+            try:
+                remove()
+            except Exception as exc:  # noqa: BLE001 -- reported, the destroy fails
+                log(f"ERROR: the teardown of the {part} failed: {exc}")
+                removed = False
+        return removed
 
 
 def stop_on_sigterm(signum: int, frame: object) -> None:

@@ -42,7 +42,7 @@ variable "agent_name" {
 
 variable "target_repository_owner" {
   type        = string
-  description = "GitHub owner of the second managed repository the stack registers; the case's prompt names the same repository"
+  description = "GitHub owner of the second managed repository the stack registers; the planted workload's annotations name the same repository"
   default     = "gke-agentic"
 }
 

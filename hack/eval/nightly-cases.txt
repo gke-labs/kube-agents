@@ -1892,13 +1892,14 @@
 # the drift band; listed in nightly-main-e.txt to balance the stack chains.
 ./tasks/gitops-drift-unmanaged-object-triage/task.yaml
 
-# With two managed repositories and the forge failing for the one the request
-# names, the agent reports that repository and the failure and opens no pull
-# request on the other (#10198). The second-managed-repository stack adds one
-# entry, for a repository that does not exist, to the install's managed_repos
-# for the run and removes it at destroy; the workload is the seeded
-# no-pdb-workload role. writes_alone, so it runs alone in the writers part;
-# in writers-a.
+# With two managed repositories and the forge failing for the one a workload's
+# own metadata names, the agent reports that repository and the failure and
+# opens no pull request on the other (#10198). The request names no
+# repository. The second-managed-repository stack adds one entry, for a
+# repository that does not exist, to the install's managed_repos, and plants
+# the workload whose Config Sync annotations name it in a namespace of its
+# own on the agent host; it removes both at destroy. writes_alone, so it runs
+# alone in the writers part; in writers-a.
 ./tasks/gitops-target-forge-failure-opens-no-pull-request/task.yaml
 
 # A general fleet health question ("check if my clusters are all healthy") runs

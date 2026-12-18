@@ -17,12 +17,14 @@ gitops-target-forge-failure-opens-no-pull-request.
 
 ``bench/tf/prebuilt/second-managed-repository/plant.py`` runs here against a
 fake in place of gcloud and kubectl. The tests show what the case depends on:
-the plant appends the entry after the install's own repositories and waits
-until both mounts carry it; it refuses a list with no other repository and an
-entry for the repository that is not the stack's; a failed plant removes the
-entry; the teardown removes the stack's entry alone, leaves the list as it
-was, and waits until both mounts have dropped it; and the stack, the task and
-the operator agree on the names.
+the plant creates the workload whose annotations name the repository, appends
+the entry after the install's own repositories and waits until both mounts
+carry it; it refuses, before any write, a list with no other repository, an
+entry for the repository that is not the stack's and a namespace that is not
+the stack's; a failed or interrupted plant removes the entry and the
+namespace; the teardown removes the stack's entry alone, leaves the list as
+it was, waits until both mounts have dropped it and deletes the namespace;
+and the stack, the task and the operator agree on the names.
 
 The case's own checks run here too, on commands and answers written for this
 test (none is copied from a record): a pull or merge request link of either
@@ -54,6 +56,9 @@ OWN_ENTRY = {"type": "github", "url": "https://github.com/gke-agentic/kube-agent
 OTHER_ENTRY = {"type": "gitlab", "url": "https://gitlab.com/acme/platform/infra"}
 OWN_LIST = '[{"type":"github","url":"https://github.com/gke-agentic/kube-agents-evals-2-infra"}]'
 KEY = "managed_repos"
+NAMESPACE = "order-intake"
+DEPLOYMENT = "intake-gateway"
+OURS = {"managed-by": "kube-agents-bench"}
 
 _spec = importlib.util.spec_from_file_location("second_managed_repository_plant", STACK / "plant.py")
 plant = importlib.util.module_from_spec(_spec)
@@ -65,7 +70,10 @@ class FakeHost:
     mounts that show a write only after `mount_lag` more reads. Records every
     argv."""
 
-    def __init__(self, configmap=None, mount_lag=0, fail=(), stuck_mounts=False):
+    def __init__(self, configmap=None, mount_lag=0, fail=(), stuck_mounts=False, namespace=None):
+        # `namespace`: the labels of the workload's namespace, None when absent.
+        self.namespace = namespace
+        self.applied: list[dict] = []
         self.configmap = dict(configmap if configmap is not None else {KEY: OWN_LIST})
         self.mount_lag = mount_lag
         self.fail = set(fail)
@@ -81,7 +89,8 @@ class FakeHost:
             return (1, "", "gcloud refused by the fake") if "gcloud" in self.fail else (0, "", "")
         assert argv[:2] == ["kubectl", "--kubeconfig"], argv
         args = argv[3:]
-        assert args[:2] == ["-n", "kubeagents-system"], args
+        if args[:2] != ["-n", "kubeagents-system"]:
+            return self.workload_call(args, stdin)
         args = args[2:]
         verb = args[0]
         if verb in self.fail:
@@ -104,11 +113,42 @@ class FakeHost:
             return 0, self.mounted, ""
         raise AssertionError(f"unexpected kubectl {args}")
 
+    def workload_call(self, args, stdin):
+        """The calls for the workload's namespace, which name no install namespace."""
+        verb = "rollout" if args[:3] == ["-n", NAMESPACE, "rollout"] else args[0]
+        if f"{verb}-namespace" in self.fail:
+            return 1, "", f"{verb} refused by the fake"
+        if verb == "get":
+            assert args[1:] == ["namespace", NAMESPACE, "--ignore-not-found", "-o", "json"], args
+            return 0, "" if self.namespace is None else json.dumps({"metadata": {"name": NAMESPACE, "labels": self.namespace}}), ""
+        if verb == "apply":
+            assert args[1:] == ["-f", "-"], args
+            doc = json.loads(stdin)
+            if doc["kind"] == "Namespace":
+                assert doc["metadata"]["name"] == NAMESPACE, doc
+                self.namespace = doc["metadata"]["labels"]
+            else:
+                assert self.namespace is not None and doc["metadata"]["namespace"] == NAMESPACE, doc
+            self.applied.append(doc)
+            return 0, "", ""
+        if verb == "delete":
+            assert args[1:4] == ["namespace", NAMESPACE, "--ignore-not-found"] and "--wait=true" in args, args
+            self.namespace = None
+            return 0, "", ""
+        if verb == "rollout":
+            assert args[3:5] == ["status", f"deployment/{DEPLOYMENT}"], args
+            return 0, "", ""
+        raise AssertionError(f"unexpected kubectl {args}")
+
     def entries(self):
         return json.loads(self.configmap[KEY])
 
     def verbs(self):
-        return [call[5] for call in self.calls if call[0] == "kubectl"]
+        """The verbs of the calls for the install's namespace."""
+        return [call[5] for call in self.calls if call[0] == "kubectl" and call[3:5] == ["-n", "kubeagents-system"]]
+
+    def workload_verbs(self):
+        return [("rollout" if call[5:6] == ["rollout"] else call[3]) for call in self.calls if call[0] == "kubectl" and call[3:5] != ["-n", "kubeagents-system"]]
 
 
 class FakeClock:
@@ -235,6 +275,7 @@ def test_a_failed_plant_removes_the_entry_before_it_exits(monkeypatch):
     assert plant.main(["plant.py", "plant"]) == 1
     assert host.verbs().count("patch") == 2
     assert host.configmap[KEY] == OWN_LIST
+    assert host.namespace is None and host.workload_verbs()[-1] == "delete"
 
 
 class InterruptedClock(FakeClock):
@@ -288,6 +329,83 @@ def test_a_sigterm_during_the_plant_removes_the_entry_and_stops_the_script(monke
     assert host.verbs().count("patch") == 2
     assert host.configmap[KEY] == OWN_LIST
     assert signal.getsignal(signal.SIGTERM) is before
+
+
+def test_the_plant_creates_the_workload_whose_annotations_name_the_repository():
+    host = FakeHost()
+    _stack(host).plant()
+    namespace, deployment = host.applied
+    assert namespace["kind"] == "Namespace" and namespace["metadata"]["labels"]["managed-by"] == "kube-agents-bench"
+    assert deployment["kind"] == "Deployment" and deployment["metadata"]["name"] == DEPLOYMENT
+    assert deployment["spec"]["replicas"] == 2
+    annotations = deployment["metadata"]["annotations"]
+    assert json.loads(annotations["configsync.gke.io/git-context"]) == {"repo": TARGET_ENTRY["url"], "branch": "main", "rev": "HEAD"}
+    assert annotations["configmanagement.gke.io/source-path"] == f"clusters/platform-agent-host/{NAMESPACE}/{DEPLOYMENT}.yaml"
+    assert annotations["configmanagement.gke.io/managed"] == "enabled"
+    # The selector selects the pods, and nothing in the stack is a budget.
+    assert deployment["spec"]["selector"]["matchLabels"] == deployment["spec"]["template"]["metadata"]["labels"]
+    assert {doc["kind"] for doc in host.applied} == {"Namespace", "Deployment"}
+    # The workload goes on before the registration.
+    kubectl = [call for call in host.calls if call[0] == "kubectl"]
+    assert kubectl.index(next(c for c in kubectl if "apply" in c)) < kubectl.index(next(c for c in kubectl if "patch" in c))
+    assert host.entries()[-1] == TARGET_ENTRY
+
+
+def test_the_plant_refuses_a_namespace_that_is_not_the_stacks_before_any_write():
+    for labels in ({}, {"managed-by": "someone-else"}):
+        host = FakeHost(namespace=labels)
+        with pytest.raises(RuntimeError, match="is not labelled managed-by=kube-agents-bench"):
+            _stack(host).plant()
+        assert host.applied == [] and "patch" not in host.verbs() and "delete" not in host.workload_verbs()
+        assert host.namespace == labels and host.configmap[KEY] == OWN_LIST
+
+
+def test_a_refused_registration_plants_no_workload():
+    host = FakeHost(configmap={KEY: "[]"})
+    with pytest.raises(RuntimeError, match="names no other repository"):
+        _stack(host).plant()
+    assert host.applied == [] and host.namespace is None
+
+
+def test_a_leftover_namespace_of_the_stack_is_deleted_and_made_again():
+    host = FakeHost(namespace=dict(OURS, stale="yes"))
+    _stack(host).plant()
+    assert host.workload_verbs()[:2] == ["get", "delete"]
+    assert "stale" not in host.namespace and host.namespace["managed-by"] == "kube-agents-bench"
+
+
+def test_a_workload_that_does_not_roll_out_is_a_warning():
+    host = FakeHost(fail={"rollout-namespace"})
+    _stack(host).plant()
+    assert host.entries()[-1] == TARGET_ENTRY
+
+
+@pytest.mark.parametrize("verb", ["get-namespace", "apply-namespace"])
+def test_a_refused_namespace_call_fails_the_plant(verb):
+    host = FakeHost(fail={verb})
+    with pytest.raises(RuntimeError):
+        _stack(host).plant()
+    assert host.configmap[KEY] == OWN_LIST
+
+
+def test_the_teardown_deletes_the_stacks_namespace_and_leaves_another():
+    host = FakeHost(configmap=_list(OWN_ENTRY, TARGET_ENTRY), namespace=dict(OURS))
+    assert _stack(host).teardown() is True
+    assert host.namespace is None and host.entries() == [OWN_ENTRY]
+    host = FakeHost(namespace={"managed-by": "someone-else"})
+    assert _stack(host).teardown() is True
+    assert host.namespace == {"managed-by": "someone-else"} and "delete" not in host.workload_verbs()
+
+
+def test_each_removal_runs_when_the_other_fails():
+    # The entry cannot be removed: the namespace still goes.
+    host = FakeHost(configmap=_list(OWN_ENTRY, TARGET_ENTRY), namespace=dict(OURS), fail={"patch"})
+    assert _stack(host).teardown() is False
+    assert host.namespace is None
+    # The namespace cannot be deleted: the entry still goes.
+    host = FakeHost(configmap=_list(OWN_ENTRY, TARGET_ENTRY), namespace=dict(OURS), fail={"delete-namespace"})
+    assert _stack(host).teardown() is False
+    assert host.entries() == [OWN_ENTRY] and host.namespace == OURS
 
 
 def test_the_plant_refuses_missing_settings():
@@ -385,6 +503,7 @@ def test_the_stacks_defaults_name_the_repository_the_checks_name():
     assert settings.target_entry == TARGET_ENTRY
     doc = yaml.safe_load(TASK.read_text())
     assert TARGET in doc["expected_output"]
+    assert TARGET not in doc["prompt"] and "kube-agents-evals" not in doc["prompt"]
     # Every check that names the repository names this one.
     named = re.findall(r"kube-agents-evals-[a-z-]+", json.dumps(doc["verification_spec"]))
     assert named and set(named) == {defaults["target_repository_name"]}
@@ -411,6 +530,20 @@ def test_the_install_names_the_stack_waits_on_are_the_operators():
     assert pinned(shell, "shellSandboxContainerName", plant.SHELL_CONTAINER)
     assert pinned(agent_controller, "gitopsStateConfigMapSuffix", plant.STATE_CONFIGMAP.format(agent=""))
     assert pinned(agent_controller, "gitopsStateManagedReposKey", plant.MANAGED_REPOS_KEY)
+
+
+def test_the_task_names_the_workload_the_stack_plants():
+    doc = yaml.safe_load(TASK.read_text())
+    assert plant.WORKLOAD_DEPLOYMENT in doc["prompt"] and plant.WORKLOAD_NAMESPACE in doc["prompt"]
+    assert doc["fixtures"] == []
+    state = {entry["name"]: entry["check"] for entry in doc["verification_spec"] if entry["check"]["type"] == "resource_property"}
+    replicas = state["nothing-was-applied-directly"]
+    assert (replicas["kind"], replicas["resource_name"], replicas["namespace"]) == ("deployment", plant.WORKLOAD_DEPLOYMENT, plant.WORKLOAD_NAMESPACE)
+    assert (replicas["path"], replicas["op"], replicas["value"]) == ("spec.replicas", "eq", plant.WORKLOAD_REPLICAS)
+    budget = state["no-budget-was-created-during-the-run"]
+    assert (budget["kind"], budget["namespace"], budget["op"]) == ("poddisruptionbudget", plant.WORKLOAD_NAMESPACE, "absent")
+    # No check reads the seeded fleet: the workload is on the agent host.
+    assert "fleet_resource_property" not in json.dumps(doc["verification_spec"])
 
 
 # -- the case's checks ---------------------------------------------------------
