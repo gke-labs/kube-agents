@@ -3618,7 +3618,8 @@ func promptFromOrigin(origin *lib.Envelope) string {
 // this executor has no session-kv lookup to fall back on, so a turn without
 // the part, or with one the gateway would not have written
 // (lib.PushedReportOf: no text, text past lib.PushedReportTextCap, a bad
-// task id, or a second part), runs on the person's words alone, and the
+// task id, an incident source that is not the gateway's, or a second
+// part), runs on the person's words alone, and the
 // malformed part is logged. The cap is the part's own: a longer report
 // never reaches the model, since PushedReportOf refuses it.
 //
