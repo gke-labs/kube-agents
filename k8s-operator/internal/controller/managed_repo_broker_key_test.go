@@ -100,6 +100,10 @@ func TestSameRepoToTheBroker(t *testing.T) {
 			declared: agentv1alpha1.ManagedRepoEntry{Type: "gitea", URL: "https://gitea.example.com/org/repo"}, want: true},
 		{name: "Bitbucket, a query", stored: agentv1alpha1.ManagedRepoEntry{Type: "bitbucket", URL: "https://bitbucket.org/Workspace/Repo?at=main"},
 			declared: agentv1alpha1.ManagedRepoEntry{Type: "bitbucket", URL: "https://bitbucket.org/workspace/repo"}, want: true},
+		// Not a row of the shared table: Python 3.12 reads this host as nothing,
+		// and the table is read on that Python too.
+		{name: "a bracketed host in the future address form with a capital V", stored: gitlab("https://[V2.gitlab.example.com]/group/project"),
+			declared: gitlab("https://v2.gitlab.example.com/group/project"), want: true},
 
 		// Entries the broker reads as another repository, or as nothing.
 		{name: "another repository", stored: github("https://github.com/test-org/infra-v2?tab=readme"), declared: infra},

@@ -676,13 +676,6 @@
       "key": "gitlab:v2.gitlab.example.com/group/project"
     },
     {
-      "name": "gitlab bracketed future address form in capitals",
-      "githubHost": "",
-      "type": "gitlab",
-      "url": "https://[V2.gitlab.example.com]/group/project",
-      "key": ""
-    },
-    {
       "name": "gitlab bracketed future address form without a dot",
       "githubHost": "",
       "type": "gitlab",
