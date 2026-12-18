@@ -58,6 +58,9 @@ const (
 )
 
 const (
+	// alertTriggerPrefix opens the name of an alert route's trigger,
+	// alert-webhook/<sender> (docs/designs/inbound-alert-webhook.md, section 7).
+	alertTriggerPrefix = "alert-webhook/"
 	// scheduledSilentMarker is the whole report of a run that found nothing.
 	scheduledSilentMarker = "[SILENT]"
 	// scheduledPostAttempts bounds the posts one run makes: a failed post
@@ -135,7 +138,9 @@ const (
 	// reason, when the run's schedule stores its report (expectsStoredReport),
 	// the run completed, and the report store holds no envelope that run
 	// wrote (storedReportFor's miss).
-	// It fits the AgentSchedule's run reason pattern.
+	// It fits the AgentSchedule's run reason pattern. The operator warns on
+	// both causes by name (#9934), so they are held, as its constants are, to
+	// a2a/lib/testdata/schedule-run-causes.json.
 	scheduledCauseNoStoredReport = "no-stored-report"
 	// scheduledCauseNoClusterInScope is the Cause in scheduledCauseNoStoredReport's
 	// place when the install's scope, as the gateway resolves it for the run's
@@ -274,7 +279,8 @@ func isScheduleConversation(key string) bool {
 
 // deliversRunReport reports whether a top-level run's terminal goes through
 // the scheduled delivery (deliverScheduledReport): every run of a schedule
-// trigger, and an event trigger's run that named a thread delivery, whose
+// trigger, an event trigger's run that named a thread delivery, and an alert
+// route's run that named a chat delivery (alertChatRun). An event run's
 // conversation is its own (trigger:<source>/<kind>/<token>) and posts
 // nothing by the ordinary paths (unpostableTrigger).
 func deliversRunReport(rec *SessionRecord, ref TaskRef) bool {
@@ -288,7 +294,26 @@ func deliversRunReport(rec *SessionRecord, ref TaskRef) bool {
 	if d == nil {
 		d = rec.Delivery
 	}
-	return d != nil && d.Mode == lib.ScheduleDeliveryThread
+	return (d != nil && d.Mode == lib.ScheduleDeliveryThread) || alertChatRun(rec, ref)
+}
+
+// alertChatRun reports whether ref is an alert route's run that named a chat
+// delivery (docs/designs/alert-route-chat-cards.md, "The thread of an
+// incident"): a run on an event trigger's own conversation whose trigger, as
+// the ingress recorded it on the run's entry, is alert-webhook/<sender>, and
+// whose delivery mode is chat. The run of another event kind with a chat
+// delivery is recorded and posts nothing, as before. The post is the text
+// of the result, in one thread for the job key (deliverScheduledReport),
+// and the delivery's record is kept in EVENT_REPORTS (deliveryStore).
+func alertChatRun(rec *SessionRecord, ref TaskRef) bool {
+	if !isEventConversation(rec.Key) || !strings.HasPrefix(scheduledRunTriggerName(ref), alertTriggerPrefix) {
+		return false
+	}
+	d := ref.Delivery
+	if d == nil {
+		d = rec.Delivery
+	}
+	return d != nil && d.Mode == lib.ScheduleDeliveryChat
 }
 
 // scheduledStatusFor is a new record's status for delivery d and whether the
@@ -337,10 +362,13 @@ type homePost struct {
 // chat.notify route (Notifier): homeChannel is the channel a home post goes
 // to now, "" for none (the route's notifyNoHome), and postHomeReport posts
 // text there. thread is "" for a new message, or the schedule's thread for
-// the UTC day (postScheduledReport, schedule_threads.go).
+// the UTC day (postScheduledReport, schedule_threads.go). incidentSource is
+// the incident source of the run that posted the report, which the post is
+// kept with for the reply under it (lib.PushedReport.IncidentSource): "" for
+// each post that is not an alert route's run.
 type homeReporter interface {
 	homeChannel() string
-	postHomeReport(ctx context.Context, home, thread, text string, chat json.RawMessage) (homePost, error)
+	postHomeReport(ctx context.Context, home, thread, text string, chat json.RawMessage, incidentSource string) (homePost, error)
 	// Backend is the route's platform, lib's NotifyPlatform name.
 	Backend() string
 }
@@ -436,8 +464,8 @@ func (g *Gateway) deliverScheduledReport(ctx context.Context, rec *SessionRecord
 	// (scheduledRunStatus), so the reader finds this record.
 	report.JobKey = scheduledRunJobKey(rec, taskID)
 	key := scheduledReportKey(report.JobKey, taskID)
-	logArgs := []any{"jobKey", report.JobKey, "taskId", taskID, "conversation", rec.Key}
-	store := g.scheduledStore(ctx)
+	logArgs := []any{"jobKey", report.JobKey, lib.LogKeyTask, taskID, correlationAttr(ref.CorrelationID), "conversation", rec.Key}
+	store := g.deliveryStore(ctx, rec, ref)
 
 	have, rev, err := store.get(key)
 	if err != nil {
@@ -549,10 +577,16 @@ func (g *Gateway) deliverScheduledReport(ctx context.Context, rec *SessionRecord
 	var post homePost
 	var postErr error
 	if d.Mode == lib.ScheduleDeliveryThread {
-		post, postErr = g.postThreadDelivery(postCtx, route.reporter, route.channel, *d, report)
+		post, postErr = g.postThreadDelivery(postCtx, route.reporter, route.channel, *d, report, ref.CorrelationID)
 	} else {
 		canWait := try.redeliverable && report.Attempts+1 < scheduledPostAttempts && try.delivery < scheduledPostAttempts
-		post, postErr = g.postScheduledReport(postCtx, route, report, canWait)
+		threadKey := route.threadKey(report.JobKey, report.FinishedAt)
+		if alertChatRun(rec, ref) {
+			// An alert route's chat delivery: one thread for the job key
+			// alone, with no date, so the posts of one incident share it.
+			threadKey = report.JobKey
+		}
+		post, postErr = g.postScheduledReport(postCtx, route, threadKey, report, ref.CorrelationID, canWait)
 	}
 	cancel()
 	report.Attempts++
@@ -630,6 +664,19 @@ type scheduledStore struct {
 
 func (g *Gateway) scheduledStore(ctx context.Context) scheduledStore {
 	return scheduledStore{g: g, ctx: context.WithoutCancel(ctx), bucket: lib.ScheduledReportsBucket}
+}
+
+// deliveryStore is the store of a run's delivery record: SCHEDULED_REPORTS,
+// or, for an alert route's chat delivery (alertChatRun), EVENT_REPORTS with
+// the same retries. An alert run so takes no room in the schedules' bucket
+// and no place in the scan of the console's #scheduled page, and its
+// delivery record is its event record (recordsEventRun).
+func (g *Gateway) deliveryStore(ctx context.Context, rec *SessionRecord, ref TaskRef) scheduledStore {
+	store := g.scheduledStore(ctx)
+	if alertChatRun(rec, ref) {
+		store.bucket = lib.EventReportsBucket
+	}
+	return store
 }
 
 func (st scheduledStore) do(f func(ctx context.Context, kv jetstream.KeyValue) error) error {
@@ -988,7 +1035,7 @@ func (g *Gateway) scopeHoldsNoCluster() bool {
 	if !idx.current || !freshWithin(doc.ResolvedAt, now, idx.bound) {
 		return false
 	}
-	listing, known := g.resolvedClusters(doc)
+	listing, known, _ := g.resolvedClusters(doc)
 	if !known {
 		return false
 	}
@@ -1083,15 +1130,16 @@ func (n *Notifier) homeChannel() string {
 // lands, with where it landed, or with why it did not. Queued behind the
 // route's other requests rather than posted here, since the worker alone
 // owns the route's state.
-func (n *Notifier) postHomeReport(ctx context.Context, home, thread, text string, chat json.RawMessage) (homePost, error) {
-	return n.postReport(ctx, home, thread, text, chat, false)
+func (n *Notifier) postHomeReport(ctx context.Context, home, thread, text string, chat json.RawMessage, incidentSource string) (homePost, error) {
+	return n.postReport(ctx, home, thread, text, chat, incidentSource, false)
 }
 
 // postReport is postHomeReport for home, or, with destination set, for a
 // schedule's destination, which the worker checks with the platform before
 // it posts (checkDestination). Either way the thread is held to the channel
-// being posted to.
-func (n *Notifier) postReport(ctx context.Context, home, thread, text string, chat json.RawMessage, destination bool) (homePost, error) {
+// being posted to, and the post that lands is kept with incidentSource
+// (keepHomeReport).
+func (n *Notifier) postReport(ctx context.Context, home, thread, text string, chat json.RawMessage, incidentSource string, destination bool) (homePost, error) {
 	answers := make(chan lib.NotifyReply, 1)
 	// A thread is held to the channel being posted to and put in the form the
 	// poster takes, as validate does for a chat.notify request's.
@@ -1127,7 +1175,7 @@ func (n *Notifier) postReport(ctx context.Context, home, thread, text string, ch
 			}
 			return homePost{}, &homePostError{text: r.Error, cause: cause}
 		}
-		n.keepHomeReport(home, r, text)
+		n.keepHomeReport(home, r, text, incidentSource)
 		return homePost{Platform: n.backend, ChatID: home, ThreadID: r.ThreadID, MessageID: r.MessageID}, nil
 	case <-ctx.Done():
 		return homePost{}, fmt.Errorf("%w: %w", errPostOutcomeUnknown, ctx.Err())
@@ -1171,7 +1219,9 @@ var errNotifyRouteUnavailable = errors.New("the notify route did not take the po
 // to carry once as a pushedReport part. A reply in the thread names no task, so
 // the thread's key is what finds it. Which executor reads the part is the
 // route's business (the hermes-bridge frames it; spec-chatops-gateway.md).
-func (n *Notifier) keepHomeReport(home string, r lib.NotifyReply, text string) {
+// incidentSource is the incident source of the run that posted the report,
+// which the part then carries (lib.PushedReport.IncidentSource).
+func (n *Notifier) keepHomeReport(home string, r lib.NotifyReply, text, incidentSource string) {
 	if r.MessageID == "" {
 		return
 	}
@@ -1180,7 +1230,7 @@ func (n *Notifier) keepHomeReport(home string, r lib.NotifyReply, text string) {
 		return
 	}
 	if keeper, ok := n.conv.(notifyReportKeeper); ok {
-		keeper.KeepReport(conversation, "", r.MessageID, text)
+		keeper.KeepReport(conversation, "", r.MessageID, text, incidentSource)
 	}
 }
 

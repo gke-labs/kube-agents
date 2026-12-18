@@ -25,6 +25,12 @@ import (
 // So the write is best effort. It is a create, so a redelivered terminal
 // meets its own record and stops, and a write that fails is logged and
 // dropped, never handed back to the relay.
+//
+// One event run has no record written from here: an alert route's chat
+// delivery (alertChatRun). Its delivery record, which deliverScheduledReport
+// writes before the post and updates with its outcome, is kept in this
+// bucket (deliveryStore) and is the run's event record, so alert runs
+// never fill SCHEDULED_REPORTS.
 
 // isEventConversation reports whether key is an event trigger's own
 // conversation: trigger:<source>/... for any source but schedule.
@@ -47,18 +53,21 @@ func (g *Gateway) eventStore(ctx context.Context) (scheduledStore, context.Cance
 // eventKVTimeout bounds an event record's write, read-back included.
 const eventKVTimeout = 2 * time.Second
 
-// recordsEventRun reports whether a run's end is kept in EVENT_REPORTS: a
-// top-level run on an event trigger's conversation that the gateway did not
-// cancel. A canceled run posts nothing anywhere, and its stop is its record,
-// as for a schedule's run.
+// recordsEventRun reports whether a run's end is written to EVENT_REPORTS
+// by recordEventReport: a top-level run on an event trigger's conversation
+// that the gateway did not cancel. A canceled run posts nothing anywhere,
+// and its stop is its record, as for a schedule's run. An alert route's
+// chat delivery is not written from here: its delivery record is in the
+// bucket already (deliveryStore), and a second write under the same key
+// would read as that record to a redelivered terminal.
 func recordsEventRun(rec *SessionRecord, ref TaskRef, muted bool) bool {
-	return isEventConversation(rec.Key) && ref.Role != taskRoleChild && !muted
+	return isEventConversation(rec.Key) && ref.Role != taskRoleChild && !muted && !alertChatRun(rec, ref)
 }
 
 // eventRecordedElsewhere is an event record's Status when the run's
-// delivery is the scheduled delivery's (deliversRunReport: a thread
-// delivery): the post, and its outcome, are on the run's record in
-// SCHEDULED_REPORTS under the same key.
+// delivery is the scheduled delivery's with its record in SCHEDULED_REPORTS
+// (a thread delivery): the post, and its outcome, are on the run's record
+// there under the same key.
 const eventRecordedElsewhere = "scheduled_delivery"
 
 // recordEventReport writes an event trigger's finished run to EVENT_REPORTS,
@@ -79,6 +88,8 @@ func (g *Gateway) recordEventReport(ctx context.Context, rec *SessionRecord, ref
 		TriggerName: scheduledRunTriggerName(ref), Status: scheduledLocal,
 	}
 	if deliversRunReport(rec, ref) {
+		// A thread delivery: recordsEventRun leaves an alert route's chat
+		// delivery, the other event run that is delivered, out of here.
 		report.Status = eventRecordedElsewhere
 	}
 	report.setRunOwner(ref)
@@ -91,8 +102,8 @@ func (g *Gateway) recordEventReport(ctx context.Context, rec *SessionRecord, ref
 	case err == nil:
 	case errors.Is(err, jetstream.ErrKeyExists) || isMintedAlready(err):
 		// A redelivered terminal: the run is already on record.
-		g.log.Debug("event report already recorded", "jobKey", report.JobKey, "taskId", taskID)
+		g.log.Debug("event report already recorded", "jobKey", report.JobKey, lib.LogKeyTask, taskID, correlationAttr(ref.CorrelationID))
 	default:
-		g.log.Warn("event report not recorded", "jobKey", report.JobKey, "taskId", taskID, "conversation", rec.Key, "err", err)
+		g.log.Warn("event report not recorded", "jobKey", report.JobKey, lib.LogKeyTask, taskID, correlationAttr(ref.CorrelationID), "conversation", rec.Key, "err", err)
 	}
 }

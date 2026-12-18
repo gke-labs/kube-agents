@@ -12,7 +12,7 @@ The Platform Agent talks to an LLM through a **Completions API** proxy so provid
 | You want                                                           | Use                                                               | Why                                                                                                                                                                                                            |
 | ------------------------------------------------------------------ | ----------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Fastest path with a hosted frontier model                          | **LiteLLM → Gemini** (default)                                    | One API key, no GPU node pool, no cluster egress beyond the LiteLLM pod.                                                                                                                                       |
-| Provider redundancy or A/B                                         | **LiteLLM → Gemini + Anthropic + OpenAI**                         | LiteLLM handles the router config; agent config is unchanged.                                                                                                                                                  |
+| Provider redundancy or A/B                                         | **LiteLLM → Gemini + Anthropic + OpenAI**                         | LiteLLM handles the router config; agent config is unchanged. The agent cannot see which provider answered ([fallbacks](#fallback-alias-and-parameter-dropping)).                                              |
 | Inference billed to your own GCP project                           | **LiteLLM → Vertex AI / Model Garden**                            | Workload Identity by default instead of an API key (or a SA key Secret); Gemini plus Model Garden publishers. See [below](#vertex-ai-and-model-garden).                                                        |
 | Free local prototyping with a consumer subscription                | **LiteLLM → ChatGPT subscription** (OAuth device flow)            | See [`examples/litellm-chatgpt-subscription/`](https://github.com/gke-labs/kube-agents/tree/main/examples/litellm-chatgpt-subscription).                                                                       |
 | Model traffic kept off hosted model providers                      | **LiteLLM → your OpenAI-compatible server** (`openai_compatible`) | vLLM, TGI or an internal gateway, in the cluster or on your network. Google APIs stay required. See [below](#openai-compatible-endpoints-self-hosted-or-private).                                              |
@@ -86,6 +86,8 @@ The chart is the only path that renders it: the kustomize dev copy above (`make 
 At the default of `0` nothing is rendered and the gateway config is what it was. The hosted providers above need no value: the agent's requests carry their own `max_tokens`, and a provider with its own output limit answers a value above it with an error rather than a truncated reply. A self-hosted backend such as vLLM, SGLang, TGI or llama.cpp admits a request only if the prompt and `max_tokens` together fit its served window. A request that asks for more output than the window holds is refused before the model runs. Set the value below that window, leaving the prompt the room it needs.
 
 The gateway supplies the value as a fallback default when a request omits `max_tokens`: LiteLLM lets a client-supplied `max_tokens` win over the one in `litellm_params`. The agent image pinned today (Hermes `v2026.9.14`) does not send `max_tokens` on agent turns, so this value is the one the agent's requests get, the same as a direct call to the gateway's `/v1/chat/completions` that omits the field. Images built on `v2026.8.19` and earlier sent their own `max_tokens` on every request; on those the client's value won for agent turns and only a request that omitted the field took the configured one.
+
+With `MODEL_PROVIDER=openai_compatible`, the [workers'](/kube-agents/operator/harnesses/) requests (AgentProfile workers and chat session pods, which run `core-agent`) arrive on LiteLLM's Gemini-native route, and its translation to chat completions does not pass this value on. Those requests ask the server for no output limit, so the served window alone bounds them.
 
 On non-adaptive Anthropic Claude models, LiteLLM maps `fallback.reasoningEffort` (`low`, `medium`, `high`) to `thinking.budget_tokens` (`1024`, `2048`, `4096`), and Anthropic requires `max_tokens > thinking.budget_tokens`. When setting `litellm.maxTokens` alongside `fallback.reasoningEffort` on a Claude model, set `maxTokens` strictly above that effort budget (for example, `> 4096` for `high`).
 
@@ -176,6 +178,7 @@ litellm_settings:
       "prometheus",
       "litellm_thinking_replay_callback.proxy_handler_instance",
       "litellm_cache_control_strip_callback.proxy_handler_instance",
+      "litellm_call_log_callback.proxy_handler_instance",
     ]
 router_settings:
   fallbacks:
@@ -187,7 +190,9 @@ The primary aliases keep the `thinking` key that a Gemini 2.5 or 3.x model gets 
 
 `litellm.dropParams: true` (or setting `litellm.fallback.reasoningEffort`) renders `drop_params: true`, which tells LiteLLM to drop a parameter the provider does not accept rather than fail the request (for example, `temperature != 1.0` when Anthropic Claude thinking is enabled). It drops silently. LiteLLM decides whether a model takes `reasoning_effort` from its model cost map, so on a model the map does not list, the effort can vanish from every request with no error. Check the model is in the map before you rely on the two together.
 
-A fallback is not silent. The gateway's reply carries `x-litellm-attempted-fallbacks` (how many fallbacks it tried), `x-litellm-model-group` (the alias that answered) and `x-litellm-attempted-retries`. With LiteLLM's log level at `INFO` the pod also logs `Falling back to model_group = <alias>` and `Successful fallback b/w models.`; the chart does not raise the level.
+A fallback shows in the gateway's reply headers: `x-litellm-attempted-fallbacks` (how many fallbacks it tried), `x-litellm-model-group` (the alias that answered) and `x-litellm-attempted-retries`. With LiteLLM's log level at `INFO` the pod also logs `Falling back to model_group = <alias>` and `Successful fallback b/w models.`; the chart does not raise the level. The model never sees these signals, so it continues the conversation as if the primary had answered.
+
+The fallback alias serves the primary's model at its own reasoning effort. The chart renders no fallback to a different model or server, no `default_fallbacks`, and no second deployment under one alias, which LiteLLM also retries on. The agent cannot see a fallback to another model. A fallback to a smaller model is a degraded mode: its tool calls can run but carry wrong values, such as schema placeholders and null object bodies, and the delegated worker still finishes with no error. Do not add such a fallback, or a second deployment under an alias, to the gateway's ConfigMap (`litellm-config`) by hand.
 
 ### Setting the reasoning effort
 
@@ -260,7 +265,7 @@ model_list:
       thinking: { "type": "enabled" }
 ```
 
-LiteLLM maps it to `includeThoughts` alone, with no `thinkingLevel` or `thinkingBudget`, so the model thinks as deeply as it did before and its thought summaries come back as `reasoning_content` beside the answer. The agent keeps them out of its replies. The agent's API answers with the reply text alone, and the Slack and Google Chat gateways never display reasoning. The agent image never uses the reasoning as a reply, which the harness would otherwise do for a turn that ends with reasoning and no answer, or a safety refusal that gives no explanation. `/reasoning show` answers that display is turned off, and a `show_reasoning` setting in the agent's config has no effect.
+LiteLLM maps it to `includeThoughts` alone, with no `thinkingLevel` or `thinkingBudget`, so the model thinks as deeply as it did before and its thought summaries come back as `reasoning_content` beside the answer. The agent keeps them out of its replies. The agent's API answers with the reply text alone, and the Slack, Google Chat and Microsoft Teams gateways never display reasoning. The agent image never uses the reasoning as a reply, which the harness would otherwise do for a turn that ends with reasoning and no answer, or a safety refusal that gives no explanation. `/reasoning show` answers that display is turned off, and a `show_reasoning` setting in the agent's config has no effect.
 
 No other model gets the key. LiteLLM refuses it on a model it does not treat as a reasoning model, such as `gemini-2.0-flash`, and on Claude it would turn thinking on. Setting `litellm.reasoningEffort` replaces it: LiteLLM asks for the thoughts with that value too, and refuses the two together on Gemini 3.x. A request that names its own `reasoning_effort` overrides it the same way. The kustomize dev copy does not render the key.
 
@@ -351,6 +356,14 @@ The same switch reaches the agent pod. The chart projects this rule file there a
 Each process reads the file once at start. A changed rule file reaches the gateway on its next roll. In the agent pod a long-lived process keeps the rules it started with while each new worker process reads the current file, so roll the pod to move them all. The image parses the file with the grammar it shipped with, so keep the chart and the agent image at one version when this switch is on. It does not touch chat egress.
 
 A rule that fails to load stops the gateway pod at startup rather than forwarding requests it has not redacted. The render fails on a name, action or source it does not accept. An exception inside the hook, including a refused request shape, fails that request. Each redacted request writes one line of substitution counts by rule name to the gateway pod's log, never the payload.
+
+### The call log
+
+The chart loads a call log on every install, which writes two kinds of JSON line to the gateway's log for each model call. `litellm call started` comes once for each attempt, with its time as `upstreamMs`: a retried call has more than one, and a request the gateway refuses before sending it has one too. `litellm call finished` comes when the call ends, with `status` `success`, `failure`, or `cancelled` (when a caller disconnects mid-stream), its start, first chunk and end times, and the answer's finish reason. A failure line also carries the exception's class name.
+
+A `content_filter` line also carries the provider's own reason, where LiteLLM kept it. `nativeFinishReason` is the provider's word, such as Gemini's `SAFETY` or `OTHER` or Anthropic's `refusal`. `blockReason` names a Gemini prompt block, and `safetyRatings` lists up to eight Gemini safety ratings that are blocked or rated medium or high. LiteLLM keeps no finish or block reason for a blocked Gemini answer that streamed, so that line carries at most its ratings.
+
+Each line carries LiteLLM's call ID as `callId`, logged only as LiteLLM's own UUID, and an agent worker's `gateway proxy: model call` line logs the same ID as `gatewayCallId`. No line carries a prompt, an answer, a model name, a header, a key or an error message. On the Gemini-native streaming route LiteLLM records the first chunk only at the end, so the line leaves `firstChunkMs` out there; a disconnect before the first chunk leaves it out too. A streamed call that stalls has `started` lines and no `finished` line, so the two logs together show which side lost the end. The kustomize dev copy does not load the call log.
 
 ### Pass-through trajectory logging
 
@@ -559,6 +572,8 @@ The gateway pod also sets `LITELLM_LOCAL_MODEL_COST_MAP=True` for this provider,
 kubectl create secret generic model-server-ca -n kubeagents-system --from-file=ca.crt=./ca.pem
 ```
 
+The [workers'](/kube-agents/operator/harnesses/) requests (AgentProfile workers and chat session pods, which run `core-agent`) come in on LiteLLM's Gemini-native route, which verifies the server against the public roots, not this bundle. So the workers can't reach a server behind a private CA yet; serve it with a public certificate, or in the cluster over plain HTTP.
+
 ### Egress to the server
 
 The gateway's NetworkPolicy (`litellm-policy`) allows DNS, HTTPS to public addresses, the metadata server and the telemetry collector, and none of the places a private server usually lives. The chart adds one egress rule, derived from `apiBase`:
@@ -584,6 +599,7 @@ A self-hosted server refuses a request whose prompt and `max_tokens` do not fit 
 
 - The kustomize dev copy (`make -C k8s-operator deploy-litellm`) does not carry the provider, the credentials Secret or the OAuth2 hook, and the admin console's provider catalog does not list it. Install through `install.sh`, the Terraform example or the chart.
 - The installer does not deploy a model server. The [vLLM example](#vllm-local-models) is one you apply yourself.
+- core-agent's Gemini-native requests reach the server through LiteLLM's translation to chat completions. When a stream ends, that translation drops any tool call whose arguments are not valid JSON, with no error, so the turn ends without the call. vLLM needs `--enable-auto-tool-choice` and a `--tool-call-parser` for tool calls at all.
 - A self-hosted model does not make the install offline. The agent still needs Google APIs, and some of its tools reach the internet on their own. [Security and IAM](/kube-agents/reference/security-and-iam/#egress-when-model-data-must-stay-off-hosted-providers) lists each destination, which ones are required, and how to turn off the rest. A fully disconnected cluster is not supported.
 
 ## vLLM (local models)
@@ -594,7 +610,7 @@ A self-hosted server refuses a request whose prompt and `max_tokens` do not fit 
 
 - [`examples/vllm-gemma/`](https://github.com/gke-labs/kube-agents/tree/main/examples/vllm-gemma) — Gemma 4 26B-A4B through vLLM's OpenAI-compatible server on two L4 GPUs, with a 128k-token context. Requires an accelerator node pool; the README gives the command. It runs in the release namespace, unlike the advice above; its README says what that means for the gateway's egress rule.
 
-To put the gateway in front of it, point `litellm.openaiCompatible.apiBase` at its Service, as [OpenAI-compatible endpoints](#openai-compatible-endpoints-self-hosted-or-private) describes; the example's README gives the values.
+To put the gateway in front of it, point `litellm.openaiCompatible.apiBase` at its Service, as [OpenAI-compatible endpoints](#openai-compatible-endpoints-self-hosted-or-private) describes; the example's README gives the values. Running the workers on it is a [Preview](/kube-agents/reference/preview-features/): [Self-hosted Gemma](/kube-agents/deploy/self-hosted-gemma/) has its known limitations.
 
 ## Inference replay
 

@@ -256,6 +256,9 @@ func TestOnlyTheExactStreamErrorLineReachesTheWorkerLog(t *testing.T) {
 		p + "5 ms; text secret B, thought 0 B, function call false, silent 0 ms\n",
 		p + "5 ms; text 1 B, thought 0 B, function call maybe, silent 0 ms\n",
 		p + "128265 ms; text 0 B, thought 3695 B, function call true, silent 120004 ms\n",
+		p + "125473 ms; text 183 B, thought 0 B, function call true, silent 120004 ms, finish STOP\n",
+		p + "9 ms; text 1 B, thought 0 B, function call false, silent 0 ms, finish stop\n",
+		p + "9 ms; text 1 B, thought 0 B, function call false, silent 0 ms, finish STOP and more\n",
 	} {
 		if _, err := r.Write([]byte(w)); err != nil {
 			t.Fatal(err)
@@ -270,9 +273,9 @@ func TestOnlyTheExactStreamErrorLineReachesTheWorkerLog(t *testing.T) {
 		if rec["task"] != "t1" {
 			t.Errorf("record %v has no task", rec)
 		}
-		got = append(got, fmt.Sprintf("%v/%v/%v/%v/%v", rec["afterMs"], rec["textBytes"], rec["thoughtBytes"], rec["functionCall"], rec["silentMs"]))
+		got = append(got, fmt.Sprintf("%v/%v/%v/%v/%v/%v", rec["afterMs"], rec["textBytes"], rec["thoughtBytes"], rec["functionCall"], rec["silentMs"], rec["finishReason"]))
 	}
-	if want := []string{"73226/65875/0/false/12", "128265/0/3695/true/120004"}; strings.Join(got, ",") != strings.Join(want, ",") {
+	if want := []string{"73226/65875/0/false/12/unknown", "128265/0/3695/true/120004/unknown", "125473/183/0/true/120004/STOP"}; strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Errorf("logged %q, want %q", got, want)
 	}
 	if strings.Contains(out.String(), "secret") || strings.Contains(out.String(), "model text") || strings.Contains(out.String(), "maybe") {

@@ -558,15 +558,15 @@ func TestAResolvedScopeWithoutItsMapForSizeIsWarnedOncePerDocument(t *testing.T)
 		return &resolvedScope{V: resolvedScopeVersion, State: resolvedScopeStateOK, ResolvedAt: at, ClustersOmitted: json.RawMessage(fmt.Sprint(n))}
 	}
 	const line = "resolved scope has no clusters map (omitted for size)"
-	g.warnClustersOmitted(omitted("2026-12-14T10:00:00Z", 3630))
-	g.warnClustersOmitted(omitted("2026-12-14T10:00:00Z", 3630))
+	g.warnClustersOmitted(omitted("2026-12-14T10:00:00Z", 3630), false)
+	g.warnClustersOmitted(omitted("2026-12-14T10:00:00Z", 3630), false)
 	if n := strings.Count(logs.String(), line); n != 1 {
 		t.Fatalf("warned %d times for one document, want once: %s", n, logs.String())
 	}
 	if !strings.Contains(logs.String(), "projectsOmitted=3630") {
 		t.Fatalf("warning lacks the count: %s", logs.String())
 	}
-	g.warnClustersOmitted(omitted("2026-12-14T10:15:00Z", 3631))
+	g.warnClustersOmitted(omitted("2026-12-14T10:15:00Z", 3631), false)
 	if n := strings.Count(logs.String(), line); n != 2 {
 		t.Fatalf("a new document warned %d times in all, want 2", n)
 	}
@@ -580,8 +580,10 @@ func TestAResolvedScopeWithoutItsMapForSizeIsWarnedOncePerDocument(t *testing.T)
 		{V: resolvedScopeVersion, State: resolvedScopeStateOK, ResolvedAt: "2026-12-14T10:30:00Z", Clusters: json.RawMessage(`{}`)},
 		{V: resolvedScopeVersion, State: resolvedScopeStateOK, ResolvedAt: "2026-12-14T10:45:00Z"},
 	} {
-		g.warnClustersOmitted(doc)
+		g.warnClustersOmitted(doc, false)
 	}
+	// A page the listings' own ConfigMap served isn't short of them (#9662).
+	g.warnClustersOmitted(omitted("2026-12-14T12:00:00Z", 3632), true)
 	if logs.String() != before {
 		t.Fatalf("a document without the mark warned: %s", strings.TrimPrefix(logs.String(), before))
 	}

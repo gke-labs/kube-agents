@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -34,7 +35,7 @@ func (f *threadedReporter) homeChannel() string { return "C0HOME" }
 
 func (f *threadedReporter) Backend() string { return lib.NotifyPlatformSlack }
 
-func (f *threadedReporter) postHomeReport(_ context.Context, home, thread, text string, _ json.RawMessage) (homePost, error) {
+func (f *threadedReporter) postHomeReport(_ context.Context, home, thread, text string, _ json.RawMessage, incidentSource string) (homePost, error) {
 	if thread == "" && f.hold != nil {
 		f.started <- struct{}{}
 		<-f.hold
@@ -80,6 +81,13 @@ func (r *incidentRecorder) all() []string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return append([]string(nil), r.kept...)
+}
+
+// keptSources is the source each kept report named, in the order of all.
+func (r *incidentRecorder) keptSources() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.sources...)
 }
 
 // testClock is a clock a test sets.
@@ -292,11 +300,11 @@ func TestPostHomeReportRepliesOnlyOnAHomeThread(t *testing.T) {
 	t.Cleanup(func() { close(n.jobs) })
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	post, err := n.postHomeReport(ctx, testHome, testHome+"/threads/t9", "In the thread.", nil)
+	post, err := n.postHomeReport(ctx, testHome, testHome+"/threads/t9", "In the thread.", nil, "")
 	if err != nil || post.ThreadID != testHome+"/threads/t9" {
 		t.Fatalf("post = %+v (%v)", post, err)
 	}
-	if _, err := n.postHomeReport(ctx, testHome, "spaces/OTHER/threads/t1", "Elsewhere.", nil); err == nil {
+	if _, err := n.postHomeReport(ctx, testHome, "spaces/OTHER/threads/t1", "Elsewhere.", nil, ""); err == nil {
 		t.Fatal("a thread outside the home space was replied on")
 	}
 	if got := p.all(); len(got) != 1 || got[0].thread != testHome+"/threads/t9" {
@@ -376,6 +384,41 @@ func TestALiveDayClaimIsWaitedOnAndNotTakenOver(t *testing.T) {
 	}
 }
 
+// TestAClaimWaitEndingInsideAReadIsHandedBack: the wait's time running out
+// inside a read of a claim already seen live is the wait ending, not the
+// store failing: the day is busy, as when the time runs out between two
+// reads, and the claim stands.
+func TestAClaimWaitEndingInsideAReadIsHandedBack(t *testing.T) {
+	t.Parallel()
+	r, _, clock, _ := threadRig(t)
+	key := scheduleThreadKey("compliance-audit", clock.now())
+	if _, err := putScheduleThread(r.g.threadStore(context.Background()), key,
+		ScheduleThread{Claim: "task-other", CreatedAt: clock.now()}, 0); err != nil {
+		t.Fatal(err)
+	}
+	// The first read finds the claim; the wait's context ends as the second
+	// read starts, so that read fails on it.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var reads atomic.Int32
+	r.g.scheduledKVHook = func(bucket string) {
+		if bucket == lib.ScheduleThreadsBucket && reads.Add(1) > 1 {
+			cancel()
+		}
+	}
+	thread, _, owned, err := r.g.dayThread(ctx, r.g.threadStore(ctx), key, "task-0000000000000062")
+	r.g.scheduledKVHook = nil
+	if !errors.Is(err, errThreadClaimBusy) {
+		t.Fatalf("a claim wait that ended inside a read: err = %v, want errThreadClaimBusy", err)
+	}
+	if owned || thread == nil || thread.Claim != "task-other" {
+		t.Fatalf("thread = %+v, owned = %v, want the live claim, not owned", thread, owned)
+	}
+	if got := dayThreadOf(t, r, clock.now()); got == nil || got.Claim != "task-other" {
+		t.Fatalf("the live claim was disturbed: %+v", got)
+	}
+}
+
 // TestASlowThreadStoreStillPostsTheReport: a thread store that is up but
 // slower than the thread's share of the post's time costs the thread, not
 // the report: the post goes out as a new message inside the post's time and
@@ -425,11 +468,11 @@ func TestARefusedThreadReplyOpensANewThread(t *testing.T) {
 // time.
 type unknownFirstPost struct{ threadedReporter }
 
-func (u *unknownFirstPost) postHomeReport(ctx context.Context, home, thread, text string, chat json.RawMessage) (homePost, error) {
+func (u *unknownFirstPost) postHomeReport(ctx context.Context, home, thread, text string, chat json.RawMessage, incidentSource string) (homePost, error) {
 	if thread == "" {
 		return homePost{}, fmt.Errorf("%w: test", errPostOutcomeUnknown)
 	}
-	return u.threadedReporter.postHomeReport(ctx, home, thread, text, chat)
+	return u.threadedReporter.postHomeReport(ctx, home, thread, text, chat, incidentSource)
 }
 
 // TestAFirstPostWithAnUnknownOutcomeKeepsTheClaim: a first post that may
@@ -617,5 +660,36 @@ func TestAPostedReportIsKeptAsAnIncidentOnlyWhereTheBridgeKeepsThem(t *testing.T
 	}
 	if got := incidents.all(); fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Fatalf("kept %q, want %q", got, want)
+	}
+}
+
+// TestAnAlertRunsReportIsKeptUnderTheAlertRunsSource: the report of an
+// alert route's run (its trigger is alert-webhook/<sender>) is kept under
+// the alert runs' incident source; the report of a schedule, of another
+// trigger and of a run with no trigger name keeps the source of a
+// scheduled report, which the keep writes as none.
+func TestAnAlertRunsReportIsKeptUnderTheAlertRunsSource(t *testing.T) {
+	t.Parallel()
+	r, _, _, incidents := threadRig(t)
+	post := homePost{Platform: lib.NotifyPlatformSlack, ChatID: "C0HOME", ThreadID: "1763100000.000100"}
+	cases := []struct{ trigger, source string }{
+		{alertTriggerPrefix + "pagerduty", lib.IncidentSourceAlert},
+		{lib.TriggerSourceSchedule + "/daily-audit", ""},
+		{"drift/config", ""},
+		{"not-" + alertTriggerPrefix + "pagerduty", ""},
+		{"", ""},
+	}
+	for _, c := range cases {
+		r.g.keepIncident(context.Background(), post, ScheduledReport{Text: "A report.", TriggerName: c.trigger}, nil)
+	}
+	incidents.mu.Lock()
+	defer incidents.mu.Unlock()
+	if len(incidents.sources) != len(cases) {
+		t.Fatalf("kept %d reports, want %d", len(incidents.sources), len(cases))
+	}
+	for i, c := range cases {
+		if incidents.sources[i] != c.source {
+			t.Errorf("trigger %q: kept under the source %q, want %q", c.trigger, incidents.sources[i], c.source)
+		}
 	}
 }

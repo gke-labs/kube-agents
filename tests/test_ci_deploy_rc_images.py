@@ -211,6 +211,10 @@ class PresubmitPathUnchangedTest(unittest.TestCase):
                 f"webConsole.image.repository={_AR_REPO}/web-console",
                 "--set-string",
                 f"webConsole.image.tag={_PRESUBMIT_TAG}",
+                "--set-string",
+                f"githubMinter.image.repository={_AR_REPO}/github-token-minter",
+                "--set-string",
+                f"githubMinter.image.tag={_PRESUBMIT_TAG}",
             ],
             "the presubmit's Helm image flags must name every image the run "
             "built: every pull request runs this path, and an image left off "

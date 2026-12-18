@@ -1,0 +1,12 @@
+Third-party C++, API proto, and Rust standard library license notices for Envoy (v1.39.6).
+
+LICENSE and NOTICE: Envoy's own license and notice files.
+third_party/: license and notice files extracted from the SHA-256-verified
+upstream archives pinned in Envoy's bazel/repository_locations.bzl and
+api/bazel/repository_locations.bzl (or fetched from the dependency's upstream
+release tag where the archive omits them, with every committed file verified
+by SHA-256 in MANIFEST.json) for the runtime libraries and API protos linked
+into the standard non-contrib Envoy release binary, plus third_party/rust_stdlib/
+for the Rust standard library and its Linux runtime dependency crates.
+rust/: license and notice files of the Rust crates linked into Envoy's builtin
+dynamic-module extensions, generated from Envoy's Cargo.lock during image build.

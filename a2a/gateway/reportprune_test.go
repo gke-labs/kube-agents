@@ -180,7 +180,7 @@ func TestAFailedBucketReadIsNotCachedAsAMiss(t *testing.T) {
 	store.rows = map[string]lib.ReportRecord{
 		addr.Key(): {Text: "back", Source: lib.ReportSourceRelay, PostedAt: clock.Add(-time.Hour), ChatID: addr.ChatID, ThreadID: addr.ThreadID},
 	}
-	if text, _, ok := p.latestOrStored(thread); !ok || text != "back" {
+	if text, _, ok := p.latestOrStored(thread); !ok || text.text != "back" {
 		t.Fatalf("after the bucket came back = %q %v, want the row: the failed read was cached as a miss", text, ok)
 	}
 }

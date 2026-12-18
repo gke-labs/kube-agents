@@ -169,7 +169,7 @@ class LockTest(unittest.TestCase):
 
 
 class QueueOrderTest(unittest.TestCase):
-    def queue(self, reps: int, block: str = "UNIT_QUEUE", requesting: str = "", deferred: str = "") -> list[tuple[int, int, int]]:
+    def queue(self, reps: int, block: str = "UNIT_QUEUE", requesting: str = "", deferred: str = "", own_reps: str = "") -> list[tuple[int, int, int]]:
         src = SCRIPT.read_text(encoding="utf-8")
         match = re.search(rf'^{block}="\$\(\n.*?^\)"$', src, re.DOTALL | re.MULTILINE)
         if match is None:  # pragma: no cover
@@ -183,6 +183,10 @@ class QueueOrderTest(unittest.TestCase):
                 lifted("unit_phase"),
                 lifted("case_repetitions"),
                 lifted("first_queued_rep"),
+                # own_reps stands in for a case_repetitions that gives one case
+                # its own count ("name=count").
+                (f'case_repetitions() {{ if [ "$1" = "{own_reps.split("=")[0]}" ]; then echo {own_reps.split("=")[-1]}; '
+                 'else echo "${EVAL_REPETITIONS}"; fi; }') if own_reps else "",
                 f"EVAL_REPETITIONS={reps}",
                 f'INJECT_LANE_REQUESTING="{requesting}"',
                 f'DEFERRED_CASES="{deferred}"',
@@ -225,6 +229,15 @@ class QueueOrderTest(unittest.TestCase):
         # decides what a cut-off writers night keeps.
         rows = self.queue(reps=3, block="UNIT_QUEUE_WRITERS", requesting="reliability-pdb-probe,compliance-rbac-overgrant")
         self.assertEqual([(r, i) for r, _, i in rows], [(1, 1), (2, 1), (3, 1), (1, 0), (2, 0), (3, 0)])
+
+
+    def test_a_writer_with_its_own_repetitions_launches_that_many(self):
+        # #9676: the writers queue counted EVAL_REPETITIONS while the launch line
+        # and grading counted case_repetitions, so a writer given 5 launched 3
+        # under "rep 1/5".
+        rows = self.queue(reps=3, block="UNIT_QUEUE_WRITERS", requesting="reliability-pdb-probe,compliance-rbac-overgrant",
+                          own_reps="compliance-rbac-overgrant=5")
+        self.assertEqual([(r, i) for r, _, i in rows], [(1, 1), (2, 1), (3, 1), (4, 1), (5, 1), (1, 0), (2, 0), (3, 0)])
 
 
 class DelegationCeilingTest(unittest.TestCase):
@@ -399,6 +412,7 @@ EVAL_CLUSTER_NAME=c; EVAL_DEFAULT_LOCATION=l; SEEDED_TASK_CLUSTER=; SEEDED_TASK_
             lifted_constant("EVAL_RUN_TAG_FILE"),
             lifted_constant("EVAL_WORKER_MEMORY_FILE"),
             lifted_constant("EVAL_PRIOR_PRS_FILE"),
+            lifted_constant("EVAL_SCRATCH_READS_FILE"),
             # The unit resolves the task file it hands the bench through
             # this helper (the inject lane's copy, or the file under
             # bench/tasks/); with no lane directory set it is the identity.
@@ -501,6 +515,21 @@ EVAL_CLUSTER_NAME=c; EVAL_DEFAULT_LOCATION=l; SEEDED_TASK_CLUSTER=; SEEDED_TASK_
             'echo "ran 1 task(s); results: ${RUNS}/run_${rep}/results.json"; }\n'
         )
         check = 'for r in 1 2 3; do echo "rep ${r}: $(cat "${RUNS}/run_${r}/prior_prs.json" 2>/dev/null || echo none)"; done'
+        result = self.run_reps(runs + bench, check)
+        self.assertIn('rep 1: {"v": 1}', result.stdout, result.stdout + result.stderr)
+        self.assertIn("rep 2: none", result.stdout)
+        self.assertIn('rep 3: {"v": 3}', result.stdout)
+
+    def test_the_scratch_reads_land_beside_each_repetitions_results(self):
+        """The same contract for KUBE_AGENTS_SCRATCH_READS_FILE, the run's record of
+        its reads of the sandbox's scratch directory (#9236)."""
+        runs = 'RUNS="$(mktemp -d)"; : > "${STATE_DIR}/case-x.rep2.scratch_reads.json"\n'
+        bench = (
+            'uv() { mkdir -p "${RUNS}/run_${rep}"; '
+            '[ "${rep}" = 2 ] || echo "{\\"v\\": ${rep}}" > "${KUBE_AGENTS_SCRATCH_READS_FILE}"; '
+            'echo "ran 1 task(s); results: ${RUNS}/run_${rep}/results.json"; }\n'
+        )
+        check = 'for r in 1 2 3; do echo "rep ${r}: $(cat "${RUNS}/run_${r}/scratch_reads.json" 2>/dev/null || echo none)"; done'
         result = self.run_reps(runs + bench, check)
         self.assertIn('rep 1: {"v": 1}', result.stdout, result.stdout + result.stderr)
         self.assertIn("rep 2: none", result.stdout)
@@ -1015,6 +1044,7 @@ class StateLockTest(unittest.TestCase):
                 lifted_constant("EVAL_RUN_TAG_FILE"),
                 lifted_constant("EVAL_WORKER_MEMORY_FILE"),
                 lifted_constant("EVAL_PRIOR_PRS_FILE"),
+                lifted_constant("EVAL_SCRATCH_READS_FILE"),
                 lifted("unit_task_path"),
                 lifted("finished_rep_count"),
                 lifted("case_repetitions"),
@@ -1063,6 +1093,7 @@ class StateLockTest(unittest.TestCase):
                 lifted_constant("EVAL_RUN_TAG_FILE"),
                 lifted_constant("EVAL_WORKER_MEMORY_FILE"),
                 lifted_constant("EVAL_PRIOR_PRS_FILE"),
+                lifted_constant("EVAL_SCRATCH_READS_FILE"),
                 lifted("unit_task_path"),
                 lifted("finished_rep_count"),
                 lifted("case_repetitions"),
@@ -1170,6 +1201,7 @@ class StateLockTest(unittest.TestCase):
                 lifted_constant("EVAL_RUN_TAG_FILE"),
                 lifted_constant("EVAL_WORKER_MEMORY_FILE"),
                 lifted_constant("EVAL_PRIOR_PRS_FILE"),
+                lifted_constant("EVAL_SCRATCH_READS_FILE"),
                 lifted("unit_task_path"),
                 lifted("finished_rep_count"),
                 lifted("case_repetitions"),
@@ -1235,6 +1267,7 @@ class StateLockTest(unittest.TestCase):
                 lifted_constant("EVAL_RUN_TAG_FILE"),
                 lifted_constant("EVAL_WORKER_MEMORY_FILE"),
                 lifted_constant("EVAL_PRIOR_PRS_FILE"),
+                lifted_constant("EVAL_SCRATCH_READS_FILE"),
                 lifted("unit_task_path"),
                 lifted("finished_rep_count"),
                 lifted("case_repetitions"),
