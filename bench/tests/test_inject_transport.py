@@ -5721,6 +5721,20 @@ def test_on_the_platform_door_the_stop_still_goes_after_the_turn_and_reads_no_bo
     assert answers[0][0] is True
 
 
+def test_a_chain_stop_caps_the_reads_until_it_goes(
+    stub_gateway: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A long poll would hold the stop up to 30 s past the card, so the
+    opening exchange's reads block at most the poll cap until it has gone."""
+    run_chain_stopped_ask(
+        stub_gateway, monkeypatch, route=inject.ROUTE_SESSION, reads=[_board([]), _board(["t_1"])], poll_cap=2.0,
+    )
+
+    before = stub_gateway.polls[: polls_at_stop[-1]]
+    opening = [p for p in before if p["probe"] and p["task"] == stub_gateway.task_id]
+    assert opening and all(p["wait"] <= 2 for p in opening)
+
+
 def test_the_board_is_read_no_more_often_than_the_chain_stops_poll_cap(
     stub_gateway: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch
 ) -> None:
