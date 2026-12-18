@@ -426,6 +426,10 @@ func TestTheCoreAgentHarnessIsolationCanary(t *testing.T) {
 		if runtime != "" && runtime != "runc" && runtime != "gvisor" {
 			t.Fatalf("%s=%q; want runc or gvisor", canaryRuntimeEnv, runtime)
 		}
+		// The guarded leg checks the shipped sweep, not TestMain's stubs: as
+		// the container's init it kills and reaps what turn one left, as the
+		// adapter does in a worker pod (#10542).
+		useRealProcessScope(t)
 		if err := ProtectProcess(); err != nil {
 			t.Fatal(err)
 		}
