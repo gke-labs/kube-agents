@@ -678,7 +678,7 @@ the role to the MCP pod's own ServiceAccount.
 And it admits the `profile` role, an AgentProfile worker's pod, for every verb
 only with a verified task credential. `ROLE_VCS_VERBS` gives it the reads
 (`clone`, `proposal-view`, `proposal-list`, `proposal-commits`, `branch-view`,
-`identity`, `issue-list`, `issue-view`) and three writes, `publish`,
+`identity`, `issue-list`, `issue-view`, `capabilities`) and three writes, `publish`,
 `proposal-create` and `proposal-update`, which also need the credential's
 `vcs:proposal-create` permit. Each write is held to the install's own work: a
 `platform-agent/` branch named bare, no branch carrying somebody else's open
@@ -687,7 +687,9 @@ repository, no label edit, and no branch at or below `platform-agent/schedule`. 
 qualifier of their own (plain words in `query`, no quote or backslash in a label name), and
 its `identity` with no repository answers the managed list's names (`{managedRepositories:
 [host/path, …]}`, the entries the managed check compares against, without their provider
-prefix), so a task that names no repository can find the one it may use.
+prefix), so a task that names no repository can find the one it may use. Its
+`capabilities` is held to the managed list, which no other caller's is: the dispatch
+resolves the repository and asks the list before the verb runs.
 Within that, each write reaches only what the same task
 made (#6400): a branch it published while the name was free on the remote, and a
 proposal it opened. A later task can't continue an earlier task's branch or proposal
@@ -3728,7 +3730,8 @@ case that will arrive first — are named in
 **Reads of repositories the install does not manage.** The broker refuses every
 verb but `capabilities` and `snapshot` at the route for a repository the install
 does not manage, reads included, so the managed list is a visibility control as
-well as a write one on every forge, whatever its credential strategy. A token an
+well as a write one on every forge, whatever its credential strategy. For a
+caller of the `profile` role it refuses `capabilities` there too. A token an
 administrator stored is one token for every repository it can see, so nothing
 downstream of the route would refuse on its behalf.
 
@@ -3797,7 +3800,8 @@ registered context repository inside the forge's `allowedPaths`. A forge without
 credential answers `NoCredential` and the clone proceeds as before.
 The write gate does not consult the context role, so a context repository stays refused
 by every `/v1/vcs` verb but `capabilities` and `snapshot`, and by the refresh
-route. A repository under `project_repos` is never managed, whatever else lists
+route; a `profile` caller's `capabilities` is refused for it too.
+A repository under `project_repos` is never managed, whatever else lists
 it, so the write gate refuses it too. Being never managed is about verbs alone: the
 gateway's project recall counts a project repository as visible when a
 project record cites it, because the planner, its only asker, reads it. Only the install's named planner profile

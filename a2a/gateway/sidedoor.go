@@ -283,6 +283,15 @@ func (s *sideDoorAdapter) MarkChanged(conversation, ask, settle string) {
 	}
 }
 
+// PostRefusal reaches the primary for its own conversations when it
+// implements ConsoleRefusalPoster; anything else takes a plain notice.
+func (s *sideDoorAdapter) PostRefusal(conversation, text, replySubject string) (string, error) {
+	if p, ok := s.primary.(ConsoleRefusalPoster); ok && s.doorFor(conversation) == nil {
+		return p.PostRefusal(conversation, text, replySubject)
+	}
+	return s.Post(conversation, text)
+}
+
 // PostTerminal reaches the primary for its own conversations when it
 // implements TerminalPoster; a door's conversations take no frames
 // (errNoTerminalFrames), and their callers read results through the

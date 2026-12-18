@@ -146,6 +146,19 @@ type PlatformAgentSchedulesSpec struct {
 	// +optional
 	SuspendAll bool `json:"suspendAll,omitempty"`
 
+	// HermesCron turns the agent image's Hermes cron off job by job (#5625):
+	// Enabled (the default; absent reads as Enabled) or Disabled. With
+	// Disabled in effect, every
+	// Hermes cron job that a live built-in AgentSchedule replaces yields to it;
+	// every other job, a person's own included, keeps running on Hermes cron.
+	// Disabled is refused until this release replaces the roster and this
+	// install runs the replacements; the HermesCron condition says what is
+	// missing. Once in effect it stays in effect. Enabled returns every job to
+	// Hermes cron, with its history intact.
+	// +kubebuilder:validation:Enum=Enabled;Disabled
+	// +optional
+	HermesCron string `json:"hermesCron,omitempty"`
+
 	// Overrides sets spec.suspend on built-in schedules, keyed on the
 	// schedule's rendered name: a canary (<name>-canary) and its live row
 	// are separate entries, so a suspend never carries from one phase to the

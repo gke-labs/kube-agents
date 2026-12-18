@@ -33,15 +33,23 @@
 // named get at the namespaced path only, and a cluster-scoped kind (Nodes,
 // Namespaces) at its cluster path only. The generator has one more consumer: cmd/kwok-seed
 // creates its Nodes, Pods and Events on a real API server for the scale lane
-// under tests/scale/kwok.
+// under tests/scale/kwok. The handler has one outside the tests:
+// cmd/kwok-fake-upstream serves one NewHandler on a loopback port as the
+// upstream of the k8s-api-proxy that lane's saturation sweep loads. That
+// command replays encoded pages from a cache of its own; this package keeps
+// none and compresses nothing, and every answer here is generated for its
+// request.
 //
 // What it does not do: a watch as PartialObjectMetadata (a list or a get
 // honours it; a watch sends full objects, which a metadata client refuses), a
 // get of a generated Event by name (only an Event AddEvent appended is found),
 // edges between the kinds (a Pod's owner ReplicaSet is not among the served
 // ReplicaSets, and no Service or PodDisruptionBudget selector matches a Pod),
-// selectors beyond `reason=<value>` on Events (every other
-// request sees every object in scope), writes (AddEvent is the one way an
+// field selectors on a list beyond `reason=<value>` on Events and
+// `metadata.name!=<value>` on any kind, at its cluster-wide or its namespaced
+// path, which leaves out the objects of that name (any other is refused with
+// a 400; label selectors, and a watch's field selector, are ignored and see
+// every object in scope), writes (AddEvent is the one way an
 // object appears after start), and any resource outside the registered kinds,
 // discovery endpoints, and the SelfSubjectAccessReview the event watcher's
 // preflight asks for, which is always allowed. Unlike the API server, `limit`
@@ -95,12 +103,20 @@ const (
 	paramTimeoutSeconds       = "timeoutSeconds"
 	paramTrue                 = "true"
 	paramFieldSelector        = "fieldSelector"
-	// fieldSelectorReason is the one field the fake's Events list selects on,
+	// fieldSelectorReason is the field the fake's Events list selects on,
 	// `reason`, with `=` or `==`, which the API server serves for Events and
 	// the watcher uses to put the autoscaler marks on record ahead of a paged
-	// list. Any other field, operator or compound selector is refused as the
-	// API server refuses an unsupported field label.
-	fieldSelectorReason  = "reason"
+	// list. Any other field but fieldSelectorName, and any other operator or
+	// compound selector, is refused as the API server refuses an unsupported
+	// field label.
+	fieldSelectorReason = "reason"
+	// fieldSelectorName is the other field a list selects on, for every
+	// kind and with `!=` alone: `metadata.name!=<value>` leaves out the
+	// objects of that name, as the API server does, and so every object when
+	// none has it. The scale lane's saturation sweep sends that form with a
+	// name of its own per caller, to keep the proxy from answering two
+	// callers out of one fetch.
+	fieldSelectorName    = "metadata.name"
 	retryAfterHeader     = "Retry-After"
 	resourceVersionBase  = 10
 	resourceVersionBits  = 64
@@ -149,8 +165,8 @@ const (
 var listOptionsKind = schema.GroupKind{Group: metav1.GroupName, Kind: "ListOptions"}
 
 // reasonSelector parses a list's field selector the way the API server does
-// and admits the one form the fake serves: a single requirement on the
-// Events `reason` field with `=` or `==`. It returns the value and true for
+// and admits the form the fake serves on a field of the object: a single
+// requirement on the Events `reason` field with `=` or `==`. It returns the value and true for
 // that form, false for no selector, and an error for anything else.
 func reasonSelector(res *kind, selector string) (string, bool, error) {
 	if selector == "" {
@@ -166,6 +182,48 @@ func reasonSelector(res *kind, selector string) (string, bool, error) {
 		return "", false, fmt.Errorf(unsupportedFieldSelectorFormat, selector)
 	}
 	return reqs[0].Value, true, nil
+}
+
+// nameExclusion reports whether selector is the one form the fake serves on
+// the name: a single `metadata.name!=<value>` requirement. It returns the
+// value and true for that form, and false for anything else, an unparsable
+// selector included, which reasonSelector then refuses.
+func nameExclusion(selector string) (string, bool) {
+	if selector == "" {
+		return "", false
+	}
+	parsed, err := fields.ParseSelector(selector)
+	if err != nil {
+		return "", false
+	}
+	reqs := parsed.Requirements()
+	if len(reqs) != 1 || reqs[0].Field != fieldSelectorName || reqs[0].Operator != selection.NotEquals {
+		return "", false
+	}
+	return reqs[0].Value, true
+}
+
+// listFilter is what a list's field selector keeps: nil for no selector,
+// else the test an object must pass to be in a page, for the two forms the
+// fake serves. Any other selector is an error.
+func listFilter(res *kind, selector string) (func(runtime.Object) bool, error) {
+	if excluded, ok := nameExclusion(selector); ok {
+		return func(obj runtime.Object) bool {
+			accessor, err := meta.Accessor(obj)
+			if err != nil {
+				panic(err)
+			}
+			return accessor.GetName() != excluded
+		}, nil
+	}
+	want, selected, err := reasonSelector(res, selector)
+	if err != nil || !selected {
+		return nil, err
+	}
+	return func(obj runtime.Object) bool {
+		ev, ok := obj.(*corev1.Event)
+		return ok && ev.Reason == want
+	}, nil
 }
 
 // Options configures a fake cluster.
@@ -843,7 +901,7 @@ func (s *Handler) serveList(res *kind, ns string, format wireFormat, w http.Resp
 	}
 
 	selector := q.Get(paramFieldSelector)
-	want, selected, err := reasonSelector(res, selector)
+	keep, err := listFilter(res, selector)
 	if err != nil {
 		// Refused before the count, as every other refusal is: Counts.Lists
 		// is the pages served.
@@ -854,7 +912,7 @@ func (s *Handler) serveList(res *kind, ns string, format wireFormat, w http.Resp
 	s.lists.Add(1)
 	lm := metav1.ListMeta{ResourceVersion: strconv.FormatInt(snap.version, resourceVersionBase)}
 	var items []runtime.Object
-	if selected || ns != "" {
+	if keep != nil || ns != "" {
 		// The page walks the snapshot from the token's start and keeps the
 		// matches, up to the limit; the next token starts after the last
 		// object examined, and a walk that reaches the end without filling
@@ -868,11 +926,8 @@ func (s *Handler) serveList(res *kind, ns string, format wireFormat, w http.Resp
 					continue
 				}
 			}
-			if selected {
-				ev, ok := obj.(*corev1.Event)
-				if !ok || ev.Reason != want {
-					continue
-				}
+			if keep != nil && !keep(obj) {
+				continue
 			}
 			items = append(items, obj)
 			if limit > 0 && int64(len(items)) == limit {

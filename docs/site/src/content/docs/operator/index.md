@@ -32,7 +32,7 @@ Custom resources in the `kubeagents.x-k8s.io/v1alpha1` API group:
 - **`Tier`** — names what a task may do at a tier. The operator renders every `Tier` into the tiers file the capability verifier, the gateway and the auth callout load, and an `AgentProfile` lists the tiers it runs at in `allowedTiers`; the PlatformAgent's `spec.tiers.membership` maps people to them. See [Tier CRD](/kube-agents/operator/tier-crd/).
 - **`AgentSchedule`** — runs a prompt, or a built-in schedule's helper script, on an `AgentProfile` on a cron schedule, each run an `Unattended` task. On by default (`operator.agentSchedules.enabled`); the one built-in schedule, the compliance-audit canary, renders only where the fleet-audit profile is enabled, and a user schedule doesn't fire yet. See [AgentSchedule CRD](/kube-agents/operator/agentschedule-crd/).
 - **`TeamBinding`** — lists the people of a team, and the team's namespaces on its clusters. Nothing reads it yet. See [TeamBinding CRD](/kube-agents/operator/teambinding-crd/).
-- **`ScheduleRunners`** — the operator's list, in each namespace with a PlatformAgent, of the gateways that may run a person's schedule now. The operator writes it; nothing else may. See [ScheduleRunners CRD](/kube-agents/operator/schedulerunners-crd/).
+- **`ScheduleRunners`** — the operator's list, in each namespace with a PlatformAgent, of the one A2A gateway that may write a person's schedules for them: the creator admission policy's param. The operator writes it; nothing else may. See [ScheduleRunners CRD](/kube-agents/operator/schedulerunners-crd/).
 
 The controller reconciles a `PlatformAgent` into:
 
@@ -134,7 +134,9 @@ Controls that must hold regardless are enforced in the render as well as at admi
 
 Such an entry can be stored when the webhook was off or unreachable, or before a release refused it.
 
-An update that leaves the spec unchanged is then admitted with a warning naming each such entry, so labels, annotations, finalizers and the operator's own writes still go through, and the condition naming the entry still reaches status. Any other refusal still refuses the update, including a second refusal on the same entry, and any change to the spec is checked in full. The spec is compared as the defaulting webhook leaves it, so a stored object that lacks a default still counts as unchanged.
+An update that leaves the spec unchanged is then admitted with a warning naming each such entry, so labels, annotations, finalizers and the operator's own writes still go through, and the condition naming the entry still reaches status. Any other refusal still refuses the update, including a second refusal on the same entry, and any change to the spec is checked in full.
+
+**An update that leaves the spec as it is stored is also admitted while another `PlatformAgent` exists.** One `PlatformAgent` per cluster is supported, and the webhook refuses a second on create and on any change to its spec. An update that leaves a stored agent's spec as it is, such as the operator's finalizer add, a label or an annotation, is admitted with a warning. The agent then reconciles and renders its workloads, and every `PlatformAgent` names the others on its `SinglePlatformAgent` condition. The spec is compared as the defaulting webhook leaves it, so a stored object that lacks a default still counts as unchanged.
 
 **The webhook server listens on port `10250`, not Kubebuilder's usual `9443`.** GKE creates one
 firewall rule from the control plane to the nodes, and it permits only `tcp:443` and `tcp:10250`. The

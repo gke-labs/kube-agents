@@ -1251,8 +1251,14 @@ func TestAFanOutsWakeClearsTheResultsFromTheRecord(t *testing.T) {
 	f := fanOut(t, r, spawn, conv, platformTask("one"), platformTask("two"))
 	completeTask(t, r.execFor(t, f.envs[0], targetPlatform), "one done")
 	childEndedLogged(t, r, f.kids[0].ID)
-	rec, _ := r.g.reg.Get(ctx, conv)
-	if ref, _ := rec.TaskRefFor(f.kids[0].ID); ref.BatchEnd == nil || ref.BatchEnd.Text != "one done" {
+	// The relay logs a child's end while it applies the batch and writes
+	// the record after the batch (#9971), so the record is read once the
+	// write has landed, not on the log line.
+	rec := waitForRecord(t, r, conv, "the first child's end on the record", func(rec *SessionRecord) bool {
+		ref, _ := rec.TaskRefFor(f.kids[0].ID)
+		return ref.BatchEnd != nil
+	})
+	if ref, _ := rec.TaskRefFor(f.kids[0].ID); ref.BatchEnd.Text != "one done" {
 		t.Fatalf("first child's end before the wake = %+v, want its result kept", ref.BatchEnd)
 	}
 	publishFinal(t, r, f.envs[1], targetPlatform, lib.StateFailed, "reason: quota - exceeded")

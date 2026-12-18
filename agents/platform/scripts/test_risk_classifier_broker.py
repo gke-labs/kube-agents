@@ -1433,7 +1433,11 @@ class RiskBrokerIntegrationTests(unittest.TestCase):
         for mode_name, has_labels, text_sets in (("text-labels", True, True), ("no-labels", False, False)):
             with self.subTest(mode=mode_name):
                 self.forge.labels = has_labels
-                self.forge.text_sets_labels = text_sets
+                # The broker reads the label answer of the class of the forge,
+                # so the answer is on the class to the end of the test.
+                answer_of_the_class = mock.patch.object(_FakeForge, "text_sets_labels", text_sets)
+                answer_of_the_class.start()
+                self.addCleanup(answer_of_the_class.stop)
                 self.forge.statuses.clear()
                 self.forge.label_adds.clear()
                 self.forge.ensured_labels.clear()
@@ -1469,7 +1473,34 @@ class RiskBrokerIntegrationTests(unittest.TestCase):
                 bound = broker._bind({"repository": "acme/infra"})
                 self.assertEqual(broker._drop_practice_label(bound, "platform-agent/status-only"), [110])
         self.forge.labels = True
-        self.forge.text_sets_labels = False
+
+    def test_a_carried_risk_label_comes_off_by_the_label_answer_of_the_class(self) -> None:
+        """`proposal_risk_label` reads `text_sets_labels` of the class of the forge: the object has the other answer."""
+        sha = self._push_branch(
+            "platform-agent/carried-label",
+            {"clusters/dev-c1/web.yaml": DEPLOY_V1.replace("replicas: 3", "replicas: 4")},
+        )
+        for of_the_class, removed in ((True, []), (False, [(111, ["risk:high"])])):
+            with self.subTest(of_the_class=of_the_class):
+                self.forge.text_sets_labels = not of_the_class
+                self.forge.label_removes.clear()
+                self.forge.proposals[111] = {
+                    "number": 111,
+                    "state": "open",
+                    "author": "kube-agents-bot",
+                    "source": "platform-agent/carried-label",
+                    "sourceRepo": "acme/infra",
+                    "sourceRevision": sha,
+                    "target": "main",
+                    "labels": ["risk:high"],
+                }
+                broker = self._make_broker(switch="on", auto_label_risk=True)
+                with (
+                    mock.patch.object(_FakeForge, "text_sets_labels", of_the_class),
+                    mock.patch.object(vcs_broker, "dial_allows_automerge", return_value=True),
+                ):
+                    self._risk_label(broker, 111)
+                self.assertEqual(removed, self.forge.label_removes)
 
     def test_pod_restarting_and_runtime_medium_edits_withheld_from_automerge(self) -> None:
         """Pod-restarting image/resource edits and runtime-risky medium edits never receive auto-merge."""

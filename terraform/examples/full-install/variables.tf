@@ -490,7 +490,7 @@ variable "image_pull_secrets" {
 }
 
 variable "third_party_image_registry" {
-  description = "Registry prefix for the images this project does not build (cert-manager, LiteLLM, fluent-bit, the NATS bus, the GitHub token minter, Hindsight). Empty leaves them on their upstream registries; set it to mirror third-party images."
+  description = "Registry prefix for the images this project does not build (cert-manager, LiteLLM, fluent-bit, the NATS bus, Hindsight). Empty leaves them on their upstream registries; set it to mirror third-party images."
   type        = string
   default     = ""
 }

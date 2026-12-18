@@ -97,6 +97,21 @@ const (
 	substrateAuditUIDKey        = "caller_uid"
 	substrateAuditPartKey       = "caller_partition"
 	substrateAuditAuthnKey      = "caller_authenticator"
+	// Where Substrate's egress gateway runs and the label of its pods
+	// (docs/guides/egress-credential-injection.md), under the label Kubernetes gives a
+	// namespace for its name.
+	substrateNamespaceNameLabel = "kubernetes.io/metadata.name"
+	substrateGatewayNamespace   = "ate-system"
+	substrateGatewayLabel       = "app"
+	substrateGatewayLabelValue  = "atenet-egress"
+	// The signer of the issuer's serving certificate (docs/guides/actor-jwts.md) and the
+	// selector Substrate's manifests/ate-install/ate-controller.yaml mounts its trust
+	// bundle with.
+	substrateIssuerSigner     = "servicedns.podcert.ate.dev/identity"
+	substrateBundleLabel      = "podcert.ate.dev/canarying"
+	substrateBundleLabelValue = "live"
+	// The policy type under which a NetworkPolicy's ingress rules isolate its pods.
+	substratePolicyTypeIngress = "Ingress"
 )
 
 // substrateLocalFlags are the flags whose values name the cluster the example runs in: the
@@ -277,6 +292,22 @@ func agentSubstrateContainer(t *testing.T) ([]exampleObject, examplePodSpec, exa
 		t.Fatalf("%s: want one workload with one container running the proxy, got %d workloads", agentSubstrateManifest, len(pods))
 	}
 	return objects, pods[0], pods[0].proxyContainers()[0]
+}
+
+// agentSubstrateWorkload returns the one document among objects whose pod template runs
+// the proxy: its namespace and its pods' labels are what the manifest's other objects name.
+func agentSubstrateWorkload(t *testing.T, objects []exampleObject) exampleObject {
+	t.Helper()
+	var workloads []exampleObject
+	for _, object := range objects {
+		if len(object.Spec.Template.Spec.proxyContainers()) > 0 {
+			workloads = append(workloads, object)
+		}
+	}
+	if len(workloads) != 1 {
+		t.Fatalf("%s: %d workloads run the proxy from a pod template, want one", agentSubstrateManifest, len(workloads))
+	}
+	return workloads[0]
 }
 
 // newSubstrateProxy builds the handler as the binary does, from the container args in the
@@ -588,15 +619,25 @@ type substrateEgressRule struct {
 }
 
 // substrateRuleFile is either file that holds the rule: the rules of a Substrate
-// EgressPolicy, or an AX Gateway.
+// EgressPolicy, which carry no atespace, or an AX Gateway, whose metadata.atespace is the
+// atespace of every task that binds it.
 type substrateRuleFile struct {
+	Metadata struct {
+		Atespace string `json:"atespace"`
+	} `json:"metadata"`
 	Rules []substrateEgressRule `json:"rules"`
 	Spec  struct {
 		Egress []substrateEgressRule `json:"egress"`
 	} `json:"spec"`
 }
 
-func substrateRules(t *testing.T, path string) []substrateEgressRule {
+// rules are the file's rules, in whichever form it holds them.
+func (f substrateRuleFile) rules() []substrateEgressRule {
+	return slices.Concat(f.Rules, f.Spec.Egress)
+}
+
+// substrateRuleDocument decodes the one document in path.
+func substrateRuleDocument(t *testing.T, path string) substrateRuleFile {
 	t.Helper()
 	f, err := os.Open(path)
 	if err != nil {
@@ -612,7 +653,7 @@ func substrateRules(t *testing.T, path string) []substrateEgressRule {
 	if err := decoder.Decode(&extra); !errors.Is(err, io.EOF) {
 		t.Fatalf("%s holds more than one document", path)
 	}
-	return slices.Concat(file.Rules, file.Spec.Egress)
+	return file
 }
 
 // substrateRBACObject holds what the consistency test reads of the manifest's RBAC.
@@ -654,14 +695,103 @@ func substrateRBACObjects(t *testing.T, path string) []substrateRBACObject {
 	}
 }
 
+// checkSubstrateSelectors fails unless the Service and the NetworkPolicy are in the
+// workload's namespace and select its pods by labels alone, the NetworkPolicy isolates
+// ingress, and its one ingress rule admits one source, the pods of Substrate's egress
+// gateway by namespace and by pod label together, on the proxy's serving port alone.
+func checkSubstrateSelectors(t *testing.T, objects []exampleObject, workload exampleObject, container exampleContainer, port int) {
+	t.Helper()
+	labels := workload.Spec.Template.Metadata.Labels
+	if len(labels) == 0 {
+		t.Fatalf("%s: the proxy's pod template has no labels", agentSubstrateManifest)
+	}
+	services, policies := 0, 0
+	for _, object := range objects {
+		switch object.Kind {
+		case exampleKindService:
+			services++
+			selects := maps.EqualFunc(object.Spec.Selector, labels, func(got any, want string) bool { return got == want })
+			if object.Metadata.Namespace != workload.Metadata.Namespace || !selects {
+				t.Errorf("Service %s/%s selects %v, want the proxy's pods %v in %s",
+					object.Metadata.Namespace, object.Metadata.Name, object.Spec.Selector, labels, workload.Metadata.Namespace)
+			}
+		case exampleKindPolicy:
+			policies++
+			if object.Metadata.Namespace != workload.Metadata.Namespace {
+				t.Errorf("NetworkPolicy namespace = %q, want the proxy's, %q", object.Metadata.Namespace, workload.Metadata.Namespace)
+			}
+			if selector := object.Spec.PodSelector; !selector.selectsExactly(labels) {
+				t.Errorf("NetworkPolicy podSelector = %+v, want the proxy's pod labels %v and no expression", selector, labels)
+			}
+			// Without Ingress among its types the policy does not isolate ingress at all.
+			if !slices.Contains(object.Spec.PolicyTypes, substratePolicyTypeIngress) {
+				t.Errorf("NetworkPolicy policyTypes = %q, want %q among them", object.Spec.PolicyTypes, substratePolicyTypeIngress)
+			}
+			if len(object.Spec.Ingress) != 1 {
+				t.Errorf("NetworkPolicy holds %d ingress rules, want one", len(object.Spec.Ingress))
+				continue
+			}
+			rule := object.Spec.Ingress[0]
+			if len(rule.Ports) != 1 || container.port(rule.Ports[0].Port) != port || rule.Ports[0].EndPort != nil {
+				t.Errorf("the ingress rule admits ports %+v, want only the proxy's serving port %d, with no endPort", rule.Ports, port)
+			}
+			// A rule with no from admits every source.
+			if len(rule.From) != 1 {
+				t.Errorf("the ingress rule names %d sources, want one", len(rule.From))
+				continue
+			}
+			// Both selectors in one entry: a namespace selector alone admits every pod of
+			// the namespace, a pod selector alone the labelled pods of the proxy's own.
+			source := rule.From[0]
+			wantNamespace := map[string]string{substrateNamespaceNameLabel: substrateGatewayNamespace}
+			if selector := source.NamespaceSelector; !selector.selectsExactly(wantNamespace) {
+				t.Errorf("the ingress rule's namespaceSelector = %+v, want %v and no expression", selector, wantNamespace)
+			}
+			wantPods := map[string]string{substrateGatewayLabel: substrateGatewayLabelValue}
+			if selector := source.PodSelector; !selector.selectsExactly(wantPods) {
+				t.Errorf("the ingress rule's podSelector = %+v, want %v and no expression", selector, wantPods)
+			}
+		}
+	}
+	if services != 1 || policies != 1 {
+		t.Errorf("%s holds %d Services and %d NetworkPolicies, want one of each", agentSubstrateManifest, services, policies)
+	}
+}
+
+// checkSubstrateIssuerBundle fails unless the file --jwt-ca-file names is written by one
+// ClusterTrustBundle projection, of the issuer's signer, with the label selector
+// Substrate's own controller uses. Without a label selector the projection matches no
+// bundle.
+func checkSubstrateIssuerBundle(t *testing.T, cfg proxyConfig, pod examplePodSpec, container exampleContainer) {
+	t.Helper()
+	volumeName, file, ok := container.mountedFile(cfg.jwtCAFile)
+	if !ok {
+		t.Fatalf("--jwt-ca-file=%q is under no volumeMount", cfg.jwtCAFile)
+	}
+	index := slices.IndexFunc(pod.Volumes, func(volume exampleVolume) bool { return volume.Name == volumeName })
+	if index < 0 || len(pod.Volumes[index].Projected.Sources) != 1 || pod.Volumes[index].Projected.Sources[0].ClusterTrustBundle == nil {
+		t.Fatalf("volume %q, which holds --jwt-ca-file, is not one clusterTrustBundle projection", volumeName)
+	}
+	bundle := pod.Volumes[index].Projected.Sources[0].ClusterTrustBundle
+	if bundle.SignerName != substrateIssuerSigner || bundle.Path != file {
+		t.Errorf("the trust bundle projection writes %q for signer %q, want %q for %q", bundle.Path, bundle.SignerName, file, substrateIssuerSigner)
+	}
+	want := map[string]string{substrateBundleLabel: substrateBundleLabelValue}
+	if selector := bundle.LabelSelector; !selector.selectsExactly(want) {
+		t.Errorf("the trust bundle projection's labelSelector = %+v, want %v and no expression", selector, want)
+	}
+}
+
 // What an admitted actor's authority rests on in the example, as the binary parses it and
 // as the manifest grants it: only a sub that starts with actor/ is admitted, and only from
 // the listed atespaces; the proxy runs in a mode that forwards no write, with Secret
-// redaction on; and the proxy's ServiceAccount, as which every actor's request goes
-// upstream, is bound to the view ClusterRole by one RoleBinding in one namespace, with no
-// ClusterRoleBinding and no Role of the example's own.
+// redaction on; the proxy's ServiceAccount, as which every actor's request goes upstream,
+// is the one its pod template names and is bound to the view ClusterRole by one
+// RoleBinding in one namespace, with no ClusterRoleBinding and no Role of the example's
+// own; the NetworkPolicy admits only the egress gateway's pods, on the serving port; and
+// the issuer's roots come from the trust bundle of the issuer's signer.
 func TestAgentSubstrateExampleAuthority(t *testing.T) {
-	_, _, container := agentSubstrateContainer(t)
+	objects, pod, container := agentSubstrateContainer(t)
 	cfg := startContainer(t, container)
 
 	if cfg.jwtRequiredSubPrefix != substrateActorSub {
@@ -706,11 +836,29 @@ func TestAgentSubstrateExampleAuthority(t *testing.T) {
 		binding.Subjects[0].Name != account.Metadata.Name || binding.Subjects[0].Namespace != account.Metadata.Namespace {
 		t.Errorf("the RoleBinding's subjects = %+v, want only the proxy's ServiceAccount %s/%s", binding.Subjects, account.Metadata.Namespace, account.Metadata.Name)
 	}
+	// The pod runs as the account the RoleBinding names, not as another the test did not read.
+	workload := agentSubstrateWorkload(t, objects)
+	if pod.ServiceAccountName != account.Metadata.Name || workload.Metadata.Namespace != account.Metadata.Namespace {
+		t.Errorf("the pod runs as ServiceAccount %s/%s, want the one the RoleBinding names, %s/%s",
+			workload.Metadata.Namespace, pod.ServiceAccountName, account.Metadata.Namespace, account.Metadata.Name)
+	}
+
+	checkSubstrateSelectors(t, objects, workload, container, servingPort(t, cfg))
+	checkSubstrateIssuerBundle(t, cfg, pod, container)
+}
+
+// The Agent Substrate manifest mounts every file its flags name, probes the binary's
+// health path, and uses one port for the listener, the container, the probes, the
+// Service's target and the NetworkPolicy.
+func TestAgentSubstrateManifestWiring(t *testing.T) {
+	objects, pod, container := agentSubstrateContainer(t)
+	checkManifestWiring(t, agentSubstrateManifest, objects, pod, container)
 }
 
 // The Agent Substrate example names the Service the same way in the kubeconfig, in both
-// forms of the egress rule and in the token's audience, mounts every file its flags name,
-// and its README lists the caller arguments exactly as the manifest passes them.
+// forms of the egress rule and in the token's audience, puts the AX Gateway in an atespace
+// the proxy admits, mounts every file its flags name, and its README lists the caller
+// arguments exactly as the manifest passes them.
 func TestAgentSubstrateExampleIsConsistent(t *testing.T) {
 	objects, pod, container := agentSubstrateContainer(t)
 	cfg := startContainer(t, container)
@@ -751,8 +899,15 @@ func TestAgentSubstrateExampleIsConsistent(t *testing.T) {
 		t.Errorf("kubeconfig token = %q, want %q", got, examplePlaceholder)
 	}
 
+	// AX's manifest guide: metadata.atespace is a resource's atespace, and a bound Gateway
+	// must exist in the task's atespace. So a task that binds this Gateway is an actor of
+	// the Gateway's atespace, which the proxy must list or it answers that actor 401.
+	if atespace := substrateRuleDocument(t, agentSubstrateAXGateway).Metadata.Atespace; !slices.Contains(splitList(cfg.jwtAllowedPartitions), atespace) {
+		t.Errorf("%s: metadata.atespace = %q, which is not in --jwt-allowed-partitions %q", agentSubstrateAXGateway, atespace, cfg.jwtAllowedPartitions)
+	}
+
 	for _, path := range []string{agentSubstrateRules, agentSubstrateAXGateway} {
-		rules := substrateRules(t, path)
+		rules := substrateRuleDocument(t, path).rules()
 		if len(rules) != 1 || rules[0].HTTPS == nil {
 			t.Errorf("%s: want one https rule, got %d rules", path, len(rules))
 			continue

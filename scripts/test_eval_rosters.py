@@ -1456,7 +1456,7 @@ class PresubmitWallTimeTest(unittest.TestCase):
         from unittest import mock
 
         sys.path.insert(0, str(REPO_ROOT / "bench"))
-        from kube_agents_bench import lane, stop_hook
+        from kube_agents_bench import board_seed, lane, stop_hook
 
         self.assertEqual(eval_rosters.STOP_DIRECTIVE, stop_hook.STOP_DIRECTIVE)
         self.assertEqual(eval_rosters.MID_TURN_DIRECTIVE, stop_hook.MID_TURN_DIRECTIVE)
@@ -1466,7 +1466,8 @@ class PresubmitWallTimeTest(unittest.TestCase):
         for case in eval_rosters.presubmit_cases() + eval_rosters.nightly_cases():
             with self.subTest(case=case):
                 doc = yaml.safe_load((REPO_ROOT / "bench" / "tasks" / case / "task.yaml").read_text(encoding="utf-8"))
-                self.assertEqual(eval_rosters.is_stopped_ask(case), stop_hook.is_stopped_ask(str(doc.get("prompt") or "")))
+                prompt = board_seed.without_directive(str(doc.get("prompt") or ""))
+                self.assertEqual(eval_rosters.is_stopped_ask(case), stop_hook.is_stopped_ask(prompt))
                 self.assertEqual(eval_rosters.runs_alone(case), lane.runs_alone(doc))
                 if eval_rosters.is_stopped_ask(case):
                     stopped.append(case)

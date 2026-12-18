@@ -2149,7 +2149,10 @@ def _ownership_broker(forge, viewer, repo=OWNED_REPO):
 # The profile role's version-control verbs (#3993), spelled out here rather
 # than read off the broker's table, so a change to either side is a red test.
 PROFILE_VCS_READS = frozenset(
-    {"clone", "proposal-view", "proposal-list", "proposal-commits", "branch-view", "identity", "issue-list", "issue-view"}
+    {
+        "clone", "proposal-view", "proposal-list", "proposal-commits", "branch-view", "identity", "issue-list",
+        "issue-view", "capabilities",
+    }
 )
 PROFILE_VCS_WRITES = frozenset({"publish", "proposal-create", "proposal-update"})
 PERMIT = CASES["a permit"]
@@ -2424,7 +2427,7 @@ class ProfileVcsRouteTest(unittest.TestCase):
         status, body = self.vcs_post("clone", VALID["token"])
         self.assertEqual((200, bundle), (status, body))
         self.assertEqual(
-            {"clone", "identity", "publish", "proposal-create", "proposal-update"},
+            {"clone", "identity", "capabilities", "publish", "proposal-create", "proposal-update"},
             set(PROFILE_VCS_READS | credential_proxy.PROFILE_PERMIT_GATED_VCS_VERBS) - credential_proxy.REDACTED_VCS_READ_VERBS,
         )
 
@@ -2819,7 +2822,6 @@ class ProfileVcsRouteTest(unittest.TestCase):
         others = sorted(vcs_broker.VCS_VERBS - PROFILE_VCS_READS - PROFILE_VCS_WRITES)
         self.assertIn("branch-delete", others)
         self.assertIn("snapshot", others)
-        self.assertIn("capabilities", others)
         for verb in others:
             with self.subTest(verb=verb):
                 self.reset()
@@ -4026,7 +4028,7 @@ class UnattendedWriteForgeRulesTest(unittest.TestCase):
     ``unattended_write_forge_refusal`` reads the forge of a repository and
     nothing else. A forge here is an object of an adapter class with no
     ``__init__`` run: the rule reads the class of the object, the name of that
-    class and one attribute.
+    class and one more attribute of that class.
     """
 
     refusal = staticmethod(credential_proxy.unattended_write_forge_refusal)
@@ -4068,8 +4070,9 @@ class UnattendedWriteForgeRulesTest(unittest.TestCase):
         for cls, forge in self.adapters():
             if cls.name in self.kinds:
                 continue
-            with self.subTest(kind=cls.name):
-                forge.text_sets_labels = False
+            # The rule reads the answer of the adapter class, so the plain
+            # "no" is on the class for the time of the call.
+            with self.subTest(kind=cls.name), mock.patch.object(cls, "text_sets_labels", False):
                 self.assertEqual(self.off_the_list, self.refusal(forge))
                 refused.append(cls.name)
         self.assertEqual(["gitlab", "gitea", "bitbucket", "bitbucket-datacenter"], refused)
@@ -4164,6 +4167,8 @@ class UnattendedWriteForgeRulesTest(unittest.TestCase):
                 self.assertEqual(self.unknown, self.refusal(other()))
 
     def test_only_a_plain_no_to_the_label_question_passes(self):
+        # The rule reads the answer of the adapter class, so the answer is on
+        # the class for the time of the call.
         for cls, forge in self.adapters():
             if cls.text_sets_labels is not False:
                 continue
@@ -4173,10 +4178,44 @@ class UnattendedWriteForgeRulesTest(unittest.TestCase):
             self.assertEqual(want, self.refusal(forge))
             for answer in (True, None, 0, "", "no", mock.Mock()):
                 with self.subTest(kind=cls.name, answer=repr(answer)):
-                    forge.text_sets_labels = answer
-                    self.assertEqual(self.label_text, self.refusal(forge))
-            forge.text_sets_labels = False
+                    with mock.patch.object(cls, "text_sets_labels", answer):
+                        self.assertEqual(self.label_text, self.refusal(forge))
             self.assertEqual(want, self.refusal(forge))
+
+    def test_the_label_answer_is_read_from_the_adapter_class(self):
+        # An object of an adapter class that has an answer of its own on it.
+        # The rule reads the answer of the class.
+        answers_of_the_classes = set()
+        for cls, forge in self.adapters():
+            own = cls.text_sets_labels
+            answers_of_the_classes.add(own)
+            # With a plain "no" of the class, a kind of the list passes and
+            # each other kind gets the answer of the list.
+            with_a_plain_no = None if cls.name in self.kinds else self.off_the_list
+            want = with_a_plain_no if own is False else self.label_text
+            for answer in (True, False, None, 0, "", "no"):
+                with self.subTest(kind=cls.name, answer_on_the_object=repr(answer)):
+                    forge.text_sets_labels = answer
+                    self.assertIs(cls, type(forge))
+                    self.assertIs(answer, forge.text_sets_labels)
+                    self.assertEqual(want, self.refusal(forge))
+            # The other direction: the class has the other answer for the
+            # time of the call, and the object has the adapter's answer.
+            other = own is False
+            with self.subTest(kind=cls.name, answer_on_the_class=repr(other)):
+                forge.text_sets_labels = own
+                with mock.patch.object(cls, "text_sets_labels", other):
+                    self.assertEqual(self.label_text if other else with_a_plain_no, self.refusal(forge))
+            # The rule reads no attribute of the object: the class has a
+            # __getattribute__ that raises for the time of the call.
+            def no_read(self, name):
+                raise AssertionError(f"the rule read {name!r} of the object")
+
+            with self.subTest(kind=cls.name, reads="none of the object"):
+                with mock.patch.object(cls, "__getattribute__", no_read):
+                    self.assertEqual(want, self.refusal(forge))
+        # The control: the adapters of the image give both answers.
+        self.assertEqual({True, False}, answers_of_the_classes)
 
     def test_nothing_calls_the_rule_yet(self):
         # A count of the call text in these two modules: a comment with that

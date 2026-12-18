@@ -20,13 +20,14 @@ import (
 )
 
 const (
-	fakeAddressee = "platform"
-	otherSession  = "session-x"
-	statusQuery   = "status?"
-	answerText    = "Three pods are crash-looping in `checkout`."
-	wakeAnswer    = "The cluster agent found the bad rollout."
-	forgedAnswer  = "FORGED: everything is fine."
-	ackText       = "checking the cluster."
+	fakeAddressee         = "platform"
+	otherSession          = "session-x"
+	statusQuery           = "status?"
+	answerText            = "Three pods are crash-looping in `checkout`."
+	wakeAnswer            = "The cluster agent found the bad rollout."
+	forgedAnswer          = "FORGED: everything is fine."
+	ackText               = "checking the cluster."
+	consumerCreateSubject = "$JS.API.CONSUMER.CREATE.>"
 )
 
 var fakeGateway = lib.Party{Session: gatewaySupervisor, AgentType: "a2a-gateway"}
@@ -1666,20 +1667,11 @@ func TestAwaitRunningTurnSupersedesAliasedDelegatedStepState(t *testing.T) {
 	publishStatus(t, js, "cluster-b", "task-deleg2", lib.StateCompleted, true)
 
 	// Count the reads (consumer creates) the second turn makes. The
-	// subscription is synchronous and flushed both ways (#8616): the flush
-	// after subscribing has the server hold the interest before the turn's
-	// first read, and the flush after the turn returns has every create the
-	// server routed before it queued on sub, so draining sub counts them all.
-	// A callback subscription without the flushes could miss a read made
-	// right after subscribing, or count one after the asserts had run.
-	sub, err := js.Conn().SubscribeSync("$JS.API.CONSUMER.CREATE.>")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = sub.Unsubscribe() }()
-	if err := js.Conn().Flush(); err != nil {
-		t.Fatal(err)
-	}
+	// subscription is flushed both ways (#8616): the flush after subscribing
+	// has the server hold the interest before the turn's first read, and the
+	// flush before draining has every create the server routed before it
+	// queued on the subscription, so draining it counts them all.
+	creates := watchSubject(t, js.Conn(), consumerCreateSubject)
 
 	// Send the second turn; awaitRunningTurn must settle the prior delegated turn cleanly.
 	res2 := callTool(t, s, ToolSendMessage, map[string]any{
@@ -1691,22 +1683,8 @@ func TestAwaitRunningTurnSupersedesAliasedDelegatedStepState(t *testing.T) {
 	}
 	mustContain(t, res2.Content[0].Text, fakeAddressee+"/task-root2", answerText)
 
-	if err := js.Conn().Flush(); err != nil {
-		t.Fatal(err)
-	}
 	var rootReads, c1Reads, c2Reads int
-	for {
-		n, _, err := sub.Pending()
-		if err != nil {
-			t.Fatal(err)
-		}
-		if n == 0 {
-			break
-		}
-		m, err := sub.NextMsg(time.Second)
-		if err != nil {
-			t.Fatal(err)
-		}
+	for _, m := range creates.drain(t) {
 		data := string(m.Data)
 		switch {
 		case strings.Contains(data, "task-root1"):
@@ -3624,28 +3602,14 @@ func TestAnAddressedTurnSkipsAnotherTurnsStatusLine(t *testing.T) {
 }
 
 // consumerCreates counts the reads (JetStream consumer creates) a test makes,
-// on a synchronous subscription flushed both ways, as #8616's fix does. The
-// flush when it subscribes has the server hold the interest before the code
-// under test makes its first read, and the flush in count has every create
-// the server routed before it queued on the subscription, so draining it
-// counts them all. A callback subscription without the flushes could miss a
-// read made right after subscribing, or count one after the assertion ran.
+// on a subjectWatch flushed both ways (#8616).
 type consumerCreates struct {
-	nc  *nats.Conn
-	sub *nats.Subscription
+	w *subjectWatch
 }
 
 func watchConsumerCreates(t *testing.T, nc *nats.Conn) *consumerCreates {
 	t.Helper()
-	sub, err := nc.SubscribeSync("$JS.API.CONSUMER.CREATE.>")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = sub.Unsubscribe() })
-	if err := nc.Flush(); err != nil {
-		t.Fatal(err)
-	}
-	return &consumerCreates{nc: nc, sub: sub}
+	return &consumerCreates{w: watchSubject(t, nc, consumerCreateSubject)}
 }
 
 // count drains every create routed so far and returns how many of their
@@ -3653,24 +3617,11 @@ func watchConsumerCreates(t *testing.T, nc *nats.Conn) *consumerCreates {
 // code under test.
 func (c *consumerCreates) count(t *testing.T, id string) int {
 	t.Helper()
-	if err := c.nc.Flush(); err != nil {
-		t.Fatal(err)
-	}
 	n := 0
-	for {
-		pending, _, err := c.sub.Pending()
-		if err != nil {
-			t.Fatal(err)
-		}
-		if pending == 0 {
-			return n
-		}
-		m, err := c.sub.NextMsg(time.Second)
-		if err != nil {
-			t.Fatal(err)
-		}
+	for _, m := range c.w.drain(t) {
 		if strings.Contains(string(m.Data), id) {
 			n++
 		}
 	}
+	return n
 }

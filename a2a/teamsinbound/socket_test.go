@@ -1295,6 +1295,7 @@ func TestAFrameOverTheLimitClosesTheSocketUnread(t *testing.T) {
 	case <-time.After(testWait):
 		t.Fatal("the socket stayed open after a frame over the limit")
 	}
+	next := r.socket()
 	if r.br.eventCount() != 0 {
 		t.Fatal("something from the oversize frame reached the broker")
 	}
@@ -1308,7 +1309,6 @@ func TestAFrameOverTheLimitClosesTheSocketUnread(t *testing.T) {
 		t.Fatalf("the log does not name the frame limit:\n%s", r.logs.String())
 	}
 	// A frame at the bound is read.
-	next := r.socket()
 	pad := maxFrameBytes - len(`{"type":6,"pad":""}`) - 1
 	next.sendText(`{"type":6,"pad":"` + strings.Repeat("x", pad) + `"}` + "\x1e")
 	next.activity("inv-after", envelopeFor(activityJSON(nil), nil))

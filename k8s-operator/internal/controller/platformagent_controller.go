@@ -1308,6 +1308,9 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// The pass's profile-namespace failures, for the ProfileNamespaceReady
 	// condition the status writers set (profile_namespace_condition.go).
 	ctx = withProfileNamespaceFailures(ctx)
+	// The cluster's other PlatformAgents, for the SinglePlatformAgent
+	// condition the status writers set (platformagent_single.go).
+	ctx = r.withPlatformAgentPeers(ctx, instance)
 	// The pass's foreign pod-template fields, for the ForeignPodTemplateFields
 	// condition the status writers set (foreign_template_fields.go).
 	ctx = withForeignTemplateFields(ctx)
@@ -1403,7 +1406,7 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// (schedule_runners.go), before any step that can fail or park the pass:
 	// a schedule reconcile reads it, and must not find a list that left out a
 	// gateway, or kept one whose agent is gone.
-	if err := r.reconcileScheduleRunners(ctx, instance.Namespace); err != nil {
+	if err := r.syncScheduleRunners(ctx, instance); err != nil {
 		return ctrl.Result{}, err
 	}
 
@@ -1678,6 +1681,12 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		return ctrl.Result{}, err
 	}
 
+	// The agent image's Hermes cron off-switch, before the render copy: the
+	// agent container's builder reads what it records
+	// (platformagent_hermes_cron.go).
+	if err := r.reconcileHermesCron(ctx, instance, resolveAgentImage(instance.Spec.Deployment, defaultPlatformAgentImage())); err != nil {
+		return ctrl.Result{}, err
+	}
 	// The per-tier identity switch, before the render copy: the gateway, broker
 	// and kube-proxy builders read the activation it records
 	// (platformagent_tier_identity.go).
@@ -2260,13 +2269,14 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 // usageStatusRequeue is how soon the steady-state requeue has to fire for the
 // pruned-status probe: the interval while a record is held for this CR, the
 // whole usage block's, status.busReplicas', status.inference's,
-// status.observedVersion's, status.universeDomain's, status.sizing's, or, on
-// the session route, status.effectiveSessionCap's (sessionCapStatusPruned) or
+// status.observedVersion's, status.universeDomain's, status.sizing's,
+// status.hermesCron's (hermesCronPruned), or, on the session route,
+// status.effectiveSessionCap's (sessionCapStatusPruned) or
 // status.effectiveWarmSessions' (sessionWarmStatusPruned). With no record it
 // returns the secret re-read's interval, the ceiling the caller already
 // applies, so the min it feeds leaves the caller's value alone.
 func (r *PlatformAgentReconciler) usageStatusRequeue(agent *agentv1alpha1.PlatformAgent) time.Duration {
-	if r.usageStatusPruned(agent) || r.busReplicasStatusPruned(agent) || r.inferencePruned(agent) || r.observedVersionPruned(agent) || r.universeDomainPruned(agent) || r.sizingStatusPruned(agent) || r.sessionCapStatusPruned(agent) || r.sessionWarmStatusPruned(agent) {
+	if r.usageStatusPruned(agent) || r.busReplicasStatusPruned(agent) || r.inferencePruned(agent) || r.observedVersionPruned(agent) || r.universeDomainPruned(agent) || r.sizingStatusPruned(agent) || r.sessionCapStatusPruned(agent) || r.sessionWarmStatusPruned(agent) || r.hermesCronPruned(agent) {
 		return usageStatusReprobeInterval
 	}
 	return secretEnvReprobeInterval
@@ -2300,7 +2310,13 @@ func (r *PlatformAgentReconciler) handleDeletion(ctx context.Context, agent *age
 		// first (its deletion timestamp leaves it out), so no run-now
 		// exemption outlives the agent; the last agent's pass deletes it.
 		if err := r.reconcileScheduleRunners(ctx, agent.Namespace); err != nil {
-			return ctrl.Result{}, err
+			// The CRD unserved or the grant missing never holds a deletion:
+			// there is no list to keep in place.
+			var blocked *scheduleRunnersBlockedError
+			if !goerrors.As(err, &blocked) {
+				return ctrl.Result{}, err
+			}
+			logf.FromContext(ctx).Error(err, "the ScheduleRunners list can't be written; deletion carries on")
 		}
 		// The self-check stops probing this agent's namespace and its profile
 		// namespace: once the agent is gone their RoleBindings may go too, and
@@ -6368,6 +6384,9 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 	r.recheckUnappliedForeignTemplateFields(ctx, agent)
 	foreignFieldsMsg := foreignTemplateFieldsFrom(ctx).message()
 	foreignFieldsUnchanged := foreignTemplateFieldsConditionCurrent(agent, foreignFieldsMsg, true)
+	// The cluster's other PlatformAgents, as this pass read them.
+	peers := platformAgentPeersFrom(ctx)
+	singlePlatformAgentUnchanged := singlePlatformAgentConditionCurrent(agent, peers)
 	// A held broker handoff, on the same terms: what this pass held, cleared
 	// by a full pass that held nothing.
 	handoffHeldMsg := credentialProxyHandoffHeldFrom(ctx).message()
@@ -6523,6 +6542,7 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 		containersDroppedUnchanged &&
 		profileNamespaceUnchanged &&
 		foreignFieldsUnchanged &&
+		singlePlatformAgentUnchanged &&
 		handoffHeldUnchanged &&
 		replicasLimitedUnchanged &&
 		minterNearLimitUnchanged &&
@@ -6614,6 +6634,7 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 	setHostPathDroppedCondition(agent, hostPathDroppedMsg, now, attachedPluginVols)
 	setContainersDroppedCondition(agent, containersDroppedMsg, now, attachedStaging)
 	setProfileNamespaceCondition(agent, profileNamespaceMsg, true, now)
+	setSinglePlatformAgentCondition(agent, peers, now)
 	setForeignTemplateFieldsCondition(agent, foreignFieldsMsg, true, now)
 	setCredentialProxyHandoffHeldCondition(agent, handoffHeldMsg, true, now)
 	setReplicasLimitedCondition(agent, replicasLimitedMsg, now)
@@ -8047,12 +8068,14 @@ func (r *PlatformAgentReconciler) updateStatusDegraded(ctx context.Context, agen
 	// Deployments' findings would replace the condition and drop the rest.
 	r.recheckUnappliedForeignTemplateFields(ctx, agent)
 	foreignFieldsMsg := foreignTemplateFieldsFrom(ctx).message()
+	peers := platformAgentPeersFrom(ctx)
 	// A held broker handoff, the same: a park writes it and never clears.
 	handoffHeldMsg := credentialProxyHandoffHeldFrom(ctx).message()
 	if degradedStatusCurrent(agent, reason, message, rendered, hostPathDroppedMsg, attachedPluginVols, containersDroppedMsg, attachedStaging, replicasLimitedMsg, dataVolumeMsg, dataVolumeKnown, execReady) &&
 		profileNamespaceConditionCurrent(agent, profileNamespaceMsg, false) &&
 		foreignTemplateFieldsConditionCurrent(agent, foreignFieldsMsg, false) &&
-		credentialProxyHandoffHeldConditionCurrent(agent, handoffHeldMsg, false) {
+		credentialProxyHandoffHeldConditionCurrent(agent, handoffHeldMsg, false) &&
+		singlePlatformAgentConditionCurrent(agent, peers) {
 		return nil
 	}
 
@@ -8062,7 +8085,8 @@ func (r *PlatformAgentReconciler) updateStatusDegraded(ctx context.Context, agen
 		return degradedStatusCurrent(live, reason, message, rendered, hostPathDroppedMsg, attachedPluginVols, containersDroppedMsg, attachedStaging, replicasLimitedMsg, dataVolumeMsg, dataVolumeKnown, execReady) &&
 			profileNamespaceConditionCurrent(live, profileNamespaceMsg, false) &&
 			foreignTemplateFieldsConditionCurrent(live, foreignFieldsMsg, false) &&
-			credentialProxyHandoffHeldConditionCurrent(live, handoffHeldMsg, false)
+			credentialProxyHandoffHeldConditionCurrent(live, handoffHeldMsg, false) &&
+			singlePlatformAgentConditionCurrent(live, peers)
 	}) {
 		return nil
 	}
@@ -8091,6 +8115,7 @@ func (r *PlatformAgentReconciler) updateStatusDegraded(ctx context.Context, agen
 	setProfileNamespaceCondition(agent, profileNamespaceMsg, false, now)
 	setForeignTemplateFieldsCondition(agent, foreignFieldsMsg, false, now)
 	setCredentialProxyHandoffHeldCondition(agent, handoffHeldMsg, false, now)
+	setSinglePlatformAgentCondition(agent, peers, now)
 	// Degraded is updateStatusReady's to rank, and a park returns before it
 	// runs; the poller-owned reasons (BusStreamsPresent / A2ABusStreamsMissing,
 	// SlackConnected / SlackConnectionFailed and A2ABusServersCurrent /
@@ -8211,7 +8236,11 @@ func (r *PlatformAgentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		// The A2A gateway's Lease, so a deletion is seen and the Lease
 		// recreated (ensureA2AGatewayLease). The cache holds only Leases
 		// carrying a2aGatewayLeaseLabel (ManagerCacheOptions).
-		Owns(&coordinationv1.Lease{}, builder.WithPredicates(a2aGatewayLeaseEvents))
+		Owns(&coordinationv1.Lease{}, builder.WithPredicates(a2aGatewayLeaseEvents)).
+		// Every other PlatformAgent, on a create, a delete or the start of a
+		// deletion, so each rewrites its SinglePlatformAgent condition.
+		Watches(&agentv1alpha1.PlatformAgent{}, handler.EnqueueRequestsFromMapFunc(enqueueOtherPlatformAgents(mgr.GetClient())),
+			builder.WithPredicates(platformAgentPeerEvents))
 
 	enqueueAgentsInNamespace := func(ctx context.Context, namespace string) []reconcile.Request {
 		var list agentv1alpha1.PlatformAgentList

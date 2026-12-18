@@ -332,6 +332,8 @@ type fakeAdapter struct {
 	// answers errNoTerminalFrames, as a chat backend would.
 	takesTerminals bool
 	terminals      []fakeTerminal
+	// refusalSubjects are the reply subjects PostRefusal was given.
+	refusalSubjects []string
 	// stopLines records every post and edit that carried OutMessage.Stop,
 	// a running task's live message; laidOut the messages whose current
 	// edit is a layout, so an edit back to text is recorded in chatEdits as
@@ -552,6 +554,16 @@ func (a *fakeAdapter) reactionCalls() []string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return append([]string(nil), a.reactions...)
+}
+
+// PostRefusal records a refused console frame's notice like a post, and the
+// reply subject it was sent to.
+func (a *fakeAdapter) PostRefusal(conversation, text, replySubject string) (string, error) {
+	id, err := a.Post(conversation, text)
+	a.mu.Lock()
+	a.refusalSubjects = append(a.refusalSubjects, replySubject)
+	a.mu.Unlock()
+	return id, err
 }
 
 func (a *fakeAdapter) PostTerminal(conversation string, t ConsoleTerminal) error {

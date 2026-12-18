@@ -20,7 +20,7 @@ eae3ba2e23f50c4f63e7fb86839c32d317ee5c9019a8fbdae1f5f359a57843c2  ./skills/gke-w
 c35c9f9f6718b9628a02ac8690d179a29ba1a61a1c65b1b7ccfa70e81e00b143  ./skills/pod-crashloop-oom/SKILL.md
 c7f9396fef5a415aa345e4e164be8d7472124e32af34b44b4c7d6429a94880d8  ./skills/pod-pending-scheduling/SKILL.md
 3882edc0a51f2363da7dd95bf5514696bd0ebc21a28adc2dd1e5d13617cdc82f  ./skills/service-connectivity/SKILL.md
-88f2151c4a221f4c6b06d69a31dba2de82bd6a9cdb7a5544cc16c93de602beb4  ./skills/version-control/SKILL.md
+d345e3517c4be66537cf773c2209490e5bcbd280b99dbc3cffef8bfb5a8f0d07  ./skills/version-control/SKILL.md
 772db736f38950b1eeb951ee00eb474b5293248d2fcd516c40b5433f12690703  ./skills/version-control/scripts/vcs.py
 c397f91e68d0ad01dda2722b0ea08daa2184cc79dfc8c52105c1408d2e58baf2  ./skills/workload-triage-scan/SKILL.md
 7df4645f87e111b88c9ae2054c552e6814951162a89a59226586a79f25a6dd9e  ./skills/workload-triage-scan/references/reporting.md

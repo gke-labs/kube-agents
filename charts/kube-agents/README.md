@@ -164,7 +164,7 @@ published chart, drop them and let `appVersion` pick the release.
 `global.imageRegistry` rewrites each image onto the prefix keeping the trailing
 name only, matching the flat layout `mirror-images` writes. Set
 `global.thirdPartyImageRegistry` to mirror third-party images (LiteLLM,
-fluent-bit, the NATS bus's four, the GitHub token minter, Hindsight); empty leaves them on their
+fluent-bit, the NATS bus's four, Hindsight); empty leaves them on their
 upstream registries.
 
 > **Breaking:** `global.thirdPartyImageRegistry` previously fell back to
@@ -307,7 +307,7 @@ operator as `A2A_NATS_HOP_IMAGES`, comma-separated `version=image` pairs, each
 image rendered like the four above but under the mirror as
 `<prefix>/<name>:<tag>`, the copy `make mirror-images` writes. An unset or empty
 list takes the chart's pins (`kube-agents.a2aBusHopImageDefaults`), which
-`make images-check` holds to `images.json`. The operator walks the bus through them, in order, to the nats pin. A list that leaves out or adds a version, or whose tag says another, isn't used, and the operator's own hops are: an `A2ABusHopImagesIgnored` Warning event says why, and so does the `A2ABusServerVersion` condition while the bus steps.
+`make images-check` holds to `images.json`. The operator walks the bus through them, in order, to the nats pin. A list that leaves out or adds a version, or whose tag says another, isn't used: a step whose image the StatefulSet already names keeps it when the list or the operator's registry path names its repository, and any other step takes the operator's own hop. An `A2ABusHopImagesIgnored` Warning event says why, and so does the `A2ABusServerVersion` condition while the bus steps.
 
 ### LiteLLM gateway
 
@@ -718,6 +718,13 @@ private key must be imported into that key (see the module README) before the
 Deployment passes its readiness probe. The chart never imports it;
 `install.sh --github-pem-path` does, or you import it yourself Ahead-Of-Time —
 see the [Token minter guide](https://gke-labs.github.io/kube-agents/deploy/token-minter/).
+
+The image is `github-token-minter`, which this project builds: minty compiled
+from upstream's source with newer Go modules than upstream's own image. It
+renders like the other first-party images: `githubMinter.image.tag` empty
+takes the operator image's tag, else the agent image's tag, else the chart's
+`appVersion`, and
+`global.imageRegistry` moves it to a mirror.
 
 When the GitHub forge in `platformAgent.integration.forges` is at a GitHub
 Enterprise Server host, the minter mints there, from the forge declaration
@@ -1607,6 +1614,17 @@ policy and its binding each time it reconciles a user schedule, and admits none
 while either is missing, loosened or exempts anyone but the operator itself, so with `admissionPolicy.enabled=false` or on
 Kubernetes 1.29 every user schedule reads `Accepted=False`
 (`CreatorPolicyMissing`).
+
+Another, `kube-agents-agentschedule-provenance`, is generated from
+`k8s-operator/config/admission/agentschedule-provenance-policy.yaml`. It lets
+only the operator's ServiceAccount create an `AgentSchedule` carrying the
+`kubeagents.x-k8s.io/migrated-from` label or the
+`kubeagents.x-k8s.io/migrated-job-id` annotation, and no update, the operator's
+included, may add, remove or change either. On a schedule carrying them, anyone
+but the operator may change nothing in its spec but `spec.suspend`, and only the
+operator or an admin may add or change `run-now`. A schedule without them is
+untouched. The marks name the Hermes cron job a migrated schedule came from; the
+import that writes them hasn't shipped yet.
 
 Another, `kube-agents-operator-rbac`, is generated from
 `k8s-operator/config/admission/operator-rbac-policy.yaml`. It holds the
