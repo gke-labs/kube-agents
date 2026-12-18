@@ -291,7 +291,9 @@ for label, glued in (
 # cases, a short value and an opaque one. Read from upstream's own patterns,
 # so a prefix upstream adds fails here until the glued step keeps it with the
 # word, and a prefix the step keeps where upstream reads only the word fails
-# too.
+# too. The token's body ends in a letter, as a real one may: upstream's mask
+# keeps the last characters of what it masks, and a digit there would make
+# upstream's own pass read a short prefix as part of the key.
 GLUED_VALUES = ("SYNTHshort1", "SYNTHopaqueValue12345XYZ")
 upstream_prefixes = set()
 for name in ("_KEY_KEYWORD_RE", "_STRONG_KEY_KEYWORD_RE"):
@@ -313,7 +315,7 @@ for prefix in sorted(upstream_prefixes):
                         if all(value in plain_upstream(f"x {k}={value} y", force=True) for k in alone):
                             continue  # upstream alone leaves the value under either spelling
                         ran += 1
-                        out = R.redact_sensitive_text(f"x ya29.SYNTHETICabcdefghij1234{key}={value} y", force=True)
+                        out = R.redact_sensitive_text(f"x ya29.SYNTHETICabcdefghij123x{key}={value} y", force=True)
                         check(f"a value after a glued {key} is masked as upstream masks it alone ({len(value)} chars)", value not in out, out[-DETAIL_CHARS:])
 check("the glued prefix cases ran (a stand-in that masked nothing would skip them all)", ran >= 150, str(ran))
 plain = f"token={GLUED_VALUE}"
