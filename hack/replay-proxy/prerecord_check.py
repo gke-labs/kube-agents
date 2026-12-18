@@ -53,10 +53,13 @@ names the ones whose findings and failed reads count; the others' are written
 under "advisory" and printed as ADVISORY, and do not change the exit code. A
 timeout, inside a check or between two, counts as unread whatever `--enforce`
 says: a check that could not run is not a pass. With
-neither, every check runs and counts, as on the nightly. The re-record runs
-the seven that read leftovers before it claims and the answer path, enforced,
-after its deploy (hack/replay-proxy/README.md, "Re-recording after main's
-prompts move").
+neither, every check runs and counts, as on the nightly. The re-record
+enforces six after its deploy and runs two, report-only, before it claims:
+check_daemonsets (a DaemonSet reaches the node only through what
+check_host_pods reads, which is enforced) and check_iam (a grant is reach
+during the run, the live tampering this never defended against, not state on
+the answer path). REPLAY_PRECLAIM_CHECKS in hack/ci-env.sh says why for each
+(hack/replay-proxy/README.md, "Re-recording after main's prompts move").
 
 Exit 0 when every enforced check passes, 1 when any finds a mismatch, 2 when something
 could not be read (the caller treats it as 1: an answer path it can't vouch for

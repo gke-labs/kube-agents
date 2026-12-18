@@ -395,7 +395,7 @@ def leftover_daemonset(cluster):
 
 
 class EnforceTest(unittest.TestCase):
-    """--checks and --enforce (I-871): the re-record enforces the answer path alone."""
+    """--checks and --enforce (I-871): the re-record enforces six checks and reports two."""
 
     def test_a_finding_in_a_check_that_is_not_enforced_is_advisory(self):
         code, c = check_with(leftover_daemonset(Cluster()), "--enforce", "check_answer_path")
@@ -434,7 +434,7 @@ class EnforceTest(unittest.TestCase):
         self.assertEqual((code, c.findings, c.unread), (pc.EXIT_CLEAN, [], []))
         self.assertEqual(len(c.advisory), 2)
 
-    def test_the_pre_claim_seven_never_read_the_answer_path(self):
+    def test_checks_that_leave_out_the_answer_path_never_read_it(self):
         cl = Cluster()
         cl.helm_exit = 1  # the answer path's read would fail
         code, c = check_with(cl, "--checks", ",".join(n for n in pc.CHECK_NAMES if n != "check_answer_path"), "--enforce", "none")
