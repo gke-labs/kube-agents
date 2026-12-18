@@ -95,7 +95,12 @@ class MockFleetRunnerTest(unittest.TestCase):
         known_json_fields = _fleet_config_keys()
         self.assertIn("pubsub_node_lease_ratio", known_json_fields)
 
-        for name, expected_clusters in [("small", 10), ("medium-250", 250), ("large-2500", 2500)]:
+        for name, expected_clusters in [
+            ("small", 10),
+            ("l3-enterprise", 60),
+            ("medium-250", 250),
+            ("large-2500", 2500),
+        ]:
             prof = mock_fleet.load_profile(name)
             self.assertEqual(prof.name, name)
             self.assertEqual(prof.fleet["clusters"], expected_clusters)

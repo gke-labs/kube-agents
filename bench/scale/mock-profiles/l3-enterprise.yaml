@@ -1,0 +1,34 @@
+name: l3-enterprise
+description: 60 clusters of 50 nodes, 28 node pools, 65 workloads and 500 pods, and 800 pull requests. The v1.0 L3 Enterprise envelope.
+fleet:
+  clusters: 60
+  nodes_per_cluster: 50
+  node_pools_per_cluster: 28
+  namespaces_per_cluster: 16
+  pods_per_cluster: 500
+  deployments_per_cluster: 50
+  stateful_sets_per_cluster: 5
+  daemon_sets_per_cluster: 5
+  cron_jobs_per_cluster: 5
+  services_per_cluster: 50
+  events_per_cluster: 200
+  github_repos: 1
+  github_open_issues_per_repo: 50
+  github_closed_issues_per_repo: 200
+  github_open_prs_per_repo: 100
+  github_closed_prs_per_repo: 700
+  github_comments_per_pr: 25
+  github_comments_per_ledger_issue: 250
+  pubsub_batch_bytes: 2097152
+  pubsub_node_lease_ratio: 0.99
+chaos:
+  throttle_every_n: 0
+thresholds:
+  tier1_stability:
+    max_restarts: 0
+    max_unmocked_egress: 0
+    max_watcher_rss_mib: 1024
+    max_kube_proxy_rss_mib: 768
+  tier2_latency:
+    max_watcher_sync_seconds: 60
+    max_paged_pod_walk_seconds: 15
