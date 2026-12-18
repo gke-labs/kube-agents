@@ -32,7 +32,7 @@ SKILLS = {
 }
 SHARED_START = "<!-- shared:reading-start -->"
 SHARED_END = "<!-- shared:reading-end -->"
-FLEET_FIXTURES = REPO_ROOT / "docs/designs/fleet-fixtures.yaml"
+FLEET_FIXTURES = REPO_ROOT / "bench/fleet-fixtures.yaml"
 SANDBOX_DOCKERFILE = REPO_ROOT / "deploy/sandbox/Dockerfile"
 LEEWAY_VERSION = "v0.1.9"
 

@@ -119,6 +119,10 @@ const (
 // its own servers; every other argument is the manifest's, unchanged.
 var substrateLocalFlags = []string{jwtIssuerFlag, jwtCAFileFlag, upstreamURLFlag, upstreamTokenFileFlag, upstreamCAFileFlag}
 
+// substrateReadmeFlags are the flags, beside the --jwt-* ones, that the example's README
+// lists with the value the manifest passes.
+var substrateReadmeFlags = []string{authModeFlag, partitionByCallerFlag, maxInFlightPerCallerFlag, maxLongRunningPerCallerFlag}
+
 // substrateIssuer stands in for Substrate's identity provider: it serves the discovery
 // document and the key set over TLS, with an ES256 and an RS256 key in the pool, and signs
 // tokens with either. served counts the requests its server got.
@@ -280,6 +284,9 @@ type substrateProxy struct {
 	audience string
 	// Two of the atespaces the example's --jwt-allowed-partitions admits.
 	teamA, teamB string
+	// The example's --max-in-flight-per-caller, --max-long-running-per-caller and
+	// --max-in-flight.
+	maxInFlightPerCaller, maxLongRunningPerCaller, maxInFlight int
 }
 
 // agentSubstrateContainer returns the documents of the example's manifest, and the pod
@@ -368,7 +375,10 @@ func newSubstrateProxy(t *testing.T) *substrateProxy {
 	if len(atespaces) < substrateMinAtespaces || slices.Contains(atespaces, substrateUnlisted) {
 		t.Fatalf("--jwt-allowed-partitions=%q, want at least %d atespaces and not %q", cfg.jwtAllowedPartitions, substrateMinAtespaces, substrateUnlisted)
 	}
-	return &substrateProxy{t: t, h: h, is: is, up: up, logs: logs, audience: audiences[0], teamA: atespaces[0], teamB: atespaces[1]}
+	return &substrateProxy{
+		t: t, h: h, is: is, up: up, logs: logs, audience: audiences[0], teamA: atespaces[0], teamB: atespaces[1],
+		maxInFlightPerCaller: cfg.maxInFlightPerCaller, maxLongRunningPerCaller: cfg.maxLongRunningPerCaller, maxInFlight: cfg.maxInFlight,
+	}
 }
 
 // actorToken is the ES256 token Substrate mints for an actor, for the proxy's audience.
@@ -858,7 +868,7 @@ func TestAgentSubstrateManifestWiring(t *testing.T) {
 // The Agent Substrate example names the Service the same way in the kubeconfig, in both
 // forms of the egress rule and in the token's audience, puts the AX Gateway in an atespace
 // the proxy admits, mounts every file its flags name, and its README lists the caller
-// arguments exactly as the manifest passes them.
+// and per-caller limit arguments exactly as the manifest passes them.
 func TestAgentSubstrateExampleIsConsistent(t *testing.T) {
 	objects, pod, container := agentSubstrateContainer(t)
 	cfg := startContainer(t, container)
@@ -944,7 +954,7 @@ func TestAgentSubstrateExampleIsConsistent(t *testing.T) {
 	listed := 0
 	for _, arg := range container.Args {
 		name := flagName(arg)
-		if name != authModeFlag && name != partitionByCallerFlag && !strings.HasPrefix(name, exampleJWTFlagPrefix) {
+		if !slices.Contains(substrateReadmeFlags, name) && !strings.HasPrefix(name, exampleJWTFlagPrefix) {
 			continue
 		}
 		listed++

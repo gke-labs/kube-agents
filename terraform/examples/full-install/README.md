@@ -1009,11 +1009,19 @@ purely configuration — the Slack app itself is a manual step (below).
   takes the drain, grant, and topic in `create_after` so the cluster stops emitting
   before they are destroyed. Raising `TF_VAR_stockout_pubsub_sink_drain_duration`
   also requires an apply (`upgrade.sh` or `lifecycle.sh apply`) before teardown so
-  `time_sleep` records the new `destroy_duration` in state. Because `install.sh` and
-  `upgrade.sh` regenerate `terraform.tfvars` wholesale, set
+  `time_sleep` records the new `destroy_duration` in state. The sink has the filter
+  of `agentplugins/gke-stockout-investigator/install.sh`: it exports the scale-up
+  failure entries that name the cluster, from the cluster autoscaler's visibility
+  log and from the synthetic `test-stockout` log.
+  `stockout_pubsub_sink_test_log_only = true` (default `false`) narrows it to the
+  `test-stockout` log alone, for a deployment that exercises the alert path with
+  synthetic alerts: no capacity failure of the cluster itself then starts an
+  investigation. Because `install.sh` and `upgrade.sh` regenerate
+  `terraform.tfvars` wholesale, set
   `TF_VAR_stockout_pubsub_sink_writer_identity_override`,
-  `TF_VAR_stockout_pubsub_sink_drain_duration`, or
-  `TF_VAR_stockout_pubsub_logging_identity_propagation_duration` in `install.env`
+  `TF_VAR_stockout_pubsub_sink_drain_duration`,
+  `TF_VAR_stockout_pubsub_logging_identity_propagation_duration`, or
+  `TF_VAR_stockout_pubsub_sink_test_log_only` in `install.env`
   rather than editing `terraform.tfvars` directly. Automatically enables the
   `pubsub-platform` adapter (`AgentPlugin/pubsubplatform`) for alert ingress.
 
@@ -1252,6 +1260,10 @@ leaves the ingress running, still exporting and still billing.
   page describes (`docs/site/src/content/docs/install/slack-app.md`), pass the
   tokens as `slack_bot_token` / `slack_app_token`, and set
   `slack_allowed_users` to Slack member IDs (`U0123ABCD`), not emails.
+
+### Changes the evaluation pool needs (`pool-reconcile-targets.json`)
+
+The maintainers' evaluation pool projects are installed from this directory once and never re-applied whole. `pool-reconcile-targets.json` lists the resource and module addresses `hack/pool_install_reconcile.py` applies to them afterwards, each with its reason and the change that added it. A change here that the pool needs adds its addresses to that file in the same pull request, and entries stay. A Helm release, a Kubernetes resource, the cluster and its node pools cannot be listed. `pool-reconcile-allow.json` lists the addresses that job may update in place: the cluster's ordering gate (`terraform_data.create_after`), and what a later change adds. [`docs/ci-pool-projects.md`](../../../docs/ci-pool-projects.md#64-the-pool-install-reconcile) has the rest. An install outside the pool reads neither file.
 
 ## Standalone use outside this repository
 

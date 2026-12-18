@@ -815,7 +815,7 @@ Late changes in the message get no triage turn, and the feed `GET /v1/intercepte
 
 One `kubectl` change is not in that rule: a change to a kube-agents CRD on an install that Helm made, as the installer does. The paragraphs below describe it.
 
-An upgrade of kube-agents changes its own objects while the drift detector reads, so those changes are not late. On an install that Helm made, they go to "Drift backlog" messages too and do not spend the budget. One upgrade usually makes two messages: one for the CRDs, which the installer applies first, and one for the other objects. A long upgrade can make more.
+An upgrade of kube-agents changes its own objects while the drift detector reads, so those changes are not late. On an install that Helm made, they do not spend the budget and post no message. The feed lists them with the status `backlog`. A "Drift backlog" message that holds other changes too lists only the others. On an install with no chat platform enabled, the board card lists them with the rest.
 
 This applies only while the same person has a Helm upgrade of kube-agents under way, and only to a change that is not made with `kubectl`. The change must be to one of these objects:
 
@@ -823,11 +823,13 @@ This applies only while the same person has a Helm upgrade of kube-agents under 
 - a cluster-wide access object or admission object named after the kube-agents Helm release
 - an object elsewhere that Helm marks as part of the release
 
-The message names that person, the Helm release and its revision.
+The board card names that person, the Helm release and its revision.
 
 Without a Helm upgrade, each such change gets a triage card, about one minute later than other changes. When the budget is spent, the message names the change on a "Review:" line.
 
-A change to a kube-agents CRD needs no Helm upgrade: it goes to the message when its person has three or more changes in the group, and it gets a triage card when the person has fewer. A change to the other kube-agents objects that is made without a Helm upgrade is not in that count. A delete gets a triage card. The detector of the release that is in service reads the upgrade, so the first upgrade to a release with this rule still gets a drift alert for each change.
+A change to a kube-agents CRD needs no Helm upgrade to skip its triage card. It goes to the digest when its person has three or more changes in the group, and gets a triage card when the person has fewer. It posts no message only when the same person's Helm upgrade of kube-agents is seen that started at most 15 minutes after the change and had not ended when it was made. The installer applies the CRDs just before Helm starts. Without such an upgrade, as with a change made by hand, the "Drift backlog" message lists it.
+
+A change to the other kube-agents objects that is made without a Helm upgrade is not in that count. A delete gets a triage card. The detector of the release that is in service reads the upgrade, so the first upgrade to a release with this rule still gets a drift alert for each change.
 
 Set a ceiling in one of these places:
 
@@ -927,7 +929,7 @@ A human still reviews and merges the pull request, and nothing is written to the
 
 If the watcher cannot read a pod's owner, StatefulSet, DaemonSet, Job and CronJob pods, and bare pods, each get a branch of their own, because the pod name alone cannot prove they belong to one workload. Each CronJob run is a separate Job, so it gets its own branch. With the fold on, a workload's repeat events inside the window start no triage, so they file no pull-request card either. The second card's result, the pull request URL, is posted in the same thread as the report.
 
-The setting has limits. Drift and controller-stall reports are not covered; they still wait for a reply. On Slack with `KAGE_SLACK_UX` on, the report's button for the recommended or single fix is left off when the report says that fix's pull request `is being opened automatically`; buttons for the other options stay. A typed `apply Option B` still works and opens its own pull request. Changing the value rolls the agent pod. The agent ignores the variable in its own `.env` file, so only the install can turn it on. It is an environment variable for now and can move to a `PlatformAgent` field once it has proven itself.
+The setting has limits. Drift and controller-stall reports are not covered; they still wait for a reply. On Slack with `KAGE_SLACK_UX` on, the report's button for the recommended or single fix is left off when the report says that fix's pull request `is being opened automatically`; buttons for the other options stay. A typed `apply Option B` still works and opens its own pull request. Changing the value rolls the agent pod. The agent ignores the variable in its own `.env` file, and the operator drops it and the limit below from an `AgentPlugin`'s `spec.env`, so only `spec.deployment.env` can turn it on. It is an environment variable for now and can move to a `PlatformAgent` field once it has proven itself.
 
 ### Limiting the open triage pull requests
 
@@ -939,9 +941,17 @@ platformAgent:
     incidentMaxOpenPullRequests: 5
 ```
 
-A triage whose pull request would pass the limit still runs, but its report asks for a reply, as without the setting, and a note in the alert's thread says that the limit held its pull request back. An incident whose branch already has a pull request is not held: its card revises that pull request. If the open pull requests cannot be counted, because the forge fails or does not answer in time, the triage is held the same way, with a note that says so. As with the switch, the agent ignores the variable in its own `.env` file.
+A triage whose pull request would pass the limit still runs, but its report asks for a reply, as without the setting, and a note in the alert's thread says that the limit held its pull request back. An incident whose branch already has a pull request is not held: its card revises that pull request. As with the switch, the agent ignores the variable in its own `.env` file.
 
-The limit counts triage pull requests only: the open pull requests whose branch starts with `platform-agent/incident-`, plus each triage routed to open one whose pull request does not exist yet. The count goes by that branch prefix alone, so a pull request opened by a reply counts only when its branch takes the prefix. A routed triage stops counting when its pull request opens (it then counts as open), when its pull-request card is `done` or `archived`, or after 24 hours. A card that is `blocked`, or waits behind a blocked triage card, keeps counting until then, because it can still open its pull request.
+If the open pull requests cannot be counted, the triage is held the same way, with a note that says so. The count reads the credential broker's kept listing of the install's open pull requests and makes no forge call of its own. The broker keeps that listing wherever its readings sweep runs, which is the default, and also when `INCIDENT_TRIAGE_OPEN_PULL_REQUEST` is on and a limit is set, and refreshes it every 10 minutes.
+
+The pull requests cannot be counted when the broker does not answer in time or when that listing is switched off. They also cannot be counted when the broker's listing of a repository is more than a day old, or when it has no listing for a repository and does not count it from what it last saw. `CREDENTIAL_PROXY_VCS_PROPOSAL_LISTING` set to `off` in `platformAgent.deployment.env` switches the listing off; with it off and a limit set, every triage's pull request is held.
+
+The broker counts a repository from what it last saw when the forge refuses to show it, or when its refreshes keep failing and it has no listing under a day old. It does so for up to a bounded share of the repositories. It counts the pull requests it last listed there and each one the agent opens there afterwards, so the count can be too high by one merged or closed meanwhile. A broker restart loses what it last saw: such a repository then counts as empty until it can be listed again. When a repository has been in that state for a day, the agent posts a notice in chat that asks an admin to correct it.
+
+The limit counts triage pull requests only: the open pull requests whose branch starts with `platform-agent/incident-`, plus each triage routed to open one whose pull request does not exist yet. The count covers the install's own pull requests with that branch prefix: one a person opened from such a branch does not count, and one opened by a reply counts only when its branch takes the prefix.
+
+A routed triage stops counting when its pull request opens (it then counts as open) or when its pull-request card is `done` or `archived`. After 24 hours it also stops, once the broker has read every repository again since the triage was routed. A repository whose refreshes are failing does not hold that up. A card that is `blocked`, or waits behind a blocked triage card, keeps counting until then, because it can still open its pull request.
 
 ## First-run onboarding
 
