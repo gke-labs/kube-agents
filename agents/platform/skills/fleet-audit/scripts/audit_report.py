@@ -23920,7 +23920,8 @@ WORKSPACE_GAP = "no candidate will carry a declaration: {why}"
 # remediation path clones, so the two never take each other's copy, and per
 # run (`this_run_id`, else this process), so a concurrent run of the same
 # audit never replaces a checkout another run is indexing.
-WORKSPACE_CLONE_KEY = "fleet-audit-declarations-{audit}-{run}"
+WORKSPACE_CLONE_KEY_PREFIX = "fleet-audit-declarations-{audit}-"
+WORKSPACE_CLONE_KEY = WORKSPACE_CLONE_KEY_PREFIX + "{run}"
 WORKSPACE_PID_RUN = "pid{pid}"
 # A run id goes into a directory name: anything but these characters becomes
 # `-`, and it is cut to this length.
@@ -24816,6 +24817,32 @@ def annotate_locations(document: dict, workspace: str) -> tuple[int, list[str]]:
     return annotated, view.gaps
 
 
+def discard_workspace(workspace: str, audit_id: str) -> None:
+    """Remove the checkout `workspace` cloned for this audit, once `assemble`
+    has indexed it, rather than leave it to the vcs client's TTL reaper.
+
+    Only a copy the vcs client recorded at `workspace`'s path, under this
+    audit's `workspace` key (WORKSPACE_CLONE_KEY_PREFIX), is discarded:
+    never a remediation branch's copy, and never a directory the client did
+    not make. A failure is logged; the document stands.
+    """
+    try:
+        import vcs_client
+
+        root = Path(workspace).resolve()
+        prefix = WORKSPACE_CLONE_KEY_PREFIX.format(audit=audit_id)
+        sessions = [
+            session
+            for session in vcs_client.all_sessions()
+            if vcs_client.key_of(session).startswith(prefix) and Path(str(session.get("path") or "")).resolve() == root
+        ]
+        for session in sessions:
+            vcs_client.discard(str(session.get("spec") or session["repo"]), key=vcs_client.key_of(session))
+            log(f"assemble: discarded {workspace}, the checkout `workspace` cloned; run `workspace` again to assemble again.")
+    except Exception as exc:  # noqa: BLE001 -- the document is written; the TTL reaper still removes the copy
+        log(f"WARNING: assemble: could not discard {workspace} ({type(exc).__name__}: {exc}); the vcs client's TTL reaper removes it later.")
+
+
 def handle_assemble(args: argparse.Namespace) -> None:
     """Write the findings document from the children's sealed records, or
     from a collector manifest, and its digest beside it."""
@@ -24869,6 +24896,9 @@ def handle_assemble(args: argparse.Namespace) -> None:
         log(f"assemble: {line}" if line.startswith("--own-records") else f"assemble: refused {line}")
     validate_findings(_with_pending_recommendations(document), audit_id)
     _write_assembled(out, document)
+    # After the write, so an assemble that fails can be run again on the same checkout.
+    if args.workspace:
+        discard_workspace(args.workspace, audit_id)
     pending = _pending_fills(document)
     log(
         f"assemble: wrote {out}: {len(document['scope']['clusters'])} clusters, "

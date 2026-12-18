@@ -402,6 +402,49 @@ class RecordsTest(unittest.TestCase):
         self.assertIn("is not under", stdout)
         self.assertIsNone(self.located(out)[f"Deployment/api@{name}"])
 
+    def cloned_checkout(self, key):
+        """gitops_checkout where `vcs_client.clone` would put it, with its session record."""
+        tree = self.gitops_checkout().rename(self.dir / vcs_client._slug("github", "acme/fleet", key))
+        vcs_client.save_session({"forge": "github", "repo": "acme/fleet", "spec": "acme/fleet", "branch": "main",
+                                 "key": key, "path": str(tree)})
+        return tree
+
+    def test_assemble_discards_the_workspace_checkout_once_it_is_indexed(self):
+        name = "acme-prod/us-east1/prod-a"
+        a = self.child_result(name, [self.workload_finding(name)])
+        tree = self.cloned_checkout(audit_report.WORKSPACE_CLONE_KEY.format(audit=AUDIT, run="task-1"))
+        rc, out, stdout, err = self.assemble_ws([(name, a)], tree)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(stdout, "")
+        self.assertIn("declaration", self.located(out)[f"Deployment/api@{name}"])
+        self.assertFalse(tree.exists())
+        self.assertEqual(vcs_client.all_sessions(), [])
+        self.assertIn(f"assemble: discarded {tree}", err)
+
+    def test_assemble_leaves_a_checkout_that_is_not_a_workspace_clone(self):
+        """A remediation branch's copy, or a tree with no session record, is never removed."""
+        name = "acme-prod/us-east1/prod-a"
+        a = self.child_result(name, [self.workload_finding(name)])
+        for tree in (self.cloned_checkout("fix/privileged-api"), self.gitops_checkout()):
+            with self.subTest(tree=tree.name):
+                rc, out, _, err = self.assemble_ws([(name, a)], tree)
+                self.assertEqual(rc, 0, err)
+                self.assertIn("declaration", self.located(out)[f"Deployment/api@{name}"])
+                self.assertTrue((tree / ".git").is_dir())
+                self.assertNotIn("discarded", err)
+
+    def test_a_discard_that_fails_still_assembles(self):
+        name = "acme-prod/us-east1/prod-a"
+        a = self.child_result(name, [self.workload_finding(name)])
+        tree = self.cloned_checkout(audit_report.WORKSPACE_CLONE_KEY.format(audit=AUDIT, run="task-1"))
+        with mock.patch.object(vcs_client, "discard", side_effect=OSError("read-only file system")):
+            rc, out, stdout, err = self.assemble_ws([(name, a)], tree)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(stdout, "")
+        self.assertIn("declaration", self.located(out)[f"Deployment/api@{name}"])
+        self.assertIn(f"could not discard {tree} (OSError: read-only file system)", err)
+        audit_report.check_assembled(str(out))
+
     def test_a_cluster_scoped_finding_gets_the_cluster_wide_directory(self):
         name = "acme-prod/us-east1/prod-a"
         scoped = finding(name, "")
