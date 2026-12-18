@@ -1,0 +1,90 @@
+/*
+Copyright 2026 The Kubernetes Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	"slices"
+	"testing"
+
+	corev1 "k8s.io/api/core/v1"
+
+	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
+)
+
+// TestMemoryDreamCanaryRow (#9951): the memory_dream sweep's port ships as a
+// canary on the helpers profile, running its script with no prompt.
+func TestMemoryDreamCanaryRow(t *testing.T) {
+	agent := &agentv1alpha1.PlatformAgent{}
+	r := memoryDreamRow(agent)
+	if r.Name != "memory-dream-canary" || !r.Canary {
+		t.Fatalf("row = %q (canary %v), want the canary memory-dream-canary", r.Name, r.Canary)
+	}
+	if r.Spec.ProfileRef.Name != helpersProfileName || r.Spec.Script != "memory-dream" || r.Spec.Prompt != "" {
+		t.Fatalf("spec = profile %q script %q prompt %q, want helpers running memory-dream with no prompt",
+			r.Spec.ProfileRef.Name, r.Spec.Script, r.Spec.Prompt)
+	}
+	found := false
+	for _, b := range builtinSchedules(agent) {
+		if b.Name == memoryDreamCanaryName {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("builtinSchedules does not render the memory-dream canary")
+	}
+}
+
+// TestMemoryDreamParametersCarryTheSweepsInterval: the canary decides on the
+// interval the Hermes sweep uses, read from the agent's own env; an unset,
+// malformed or secret-referenced value leaves the script's default.
+func TestMemoryDreamParametersCarryTheSweepsInterval(t *testing.T) {
+	withEnv := func(env ...corev1.EnvVar) *agentv1alpha1.PlatformAgent {
+		return &agentv1alpha1.PlatformAgent{Spec: agentv1alpha1.PlatformAgentSpec{Deployment: &agentv1alpha1.DeploymentSpec{Env: env}}}
+	}
+	cases := map[string]struct {
+		agent *agentv1alpha1.PlatformAgent
+		want  string
+	}{
+		"no deployment": {agent: &agentv1alpha1.PlatformAgent{}},
+		"unset":         {agent: withEnv()},
+		"set":           {agent: withEnv(corev1.EnvVar{Name: memoryDreamIntervalHoursEnv, Value: " 12 "}), want: "12"},
+		"malformed":     {agent: withEnv(corev1.EnvVar{Name: memoryDreamIntervalHoursEnv, Value: "daily"})},
+		"from a secret": {agent: withEnv(corev1.EnvVar{Name: memoryDreamIntervalHoursEnv, ValueFrom: &corev1.EnvVarSource{}})},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			got := memoryDreamParameters(c.agent)[memoryDreamIntervalHoursParameter]
+			if got != c.want {
+				t.Fatalf("interval_hours = %q, want %q", got, c.want)
+			}
+		})
+	}
+}
+
+// TestTheProfileGitopsStateKeysAreExactlyTodays (#9951): helper scripts read
+// the repo list from this copy, mounted on every profile worker. A key added
+// here reaches every worker, so it must be a deliberate change, made with a
+// look at what the helpers can then read.
+func TestTheProfileGitopsStateKeysAreExactlyTodays(t *testing.T) {
+	want := []string{gitopsStateContextReposKey, gitopsStateGitHubHostKey, gitopsStateGitOpsRepoKey, gitopsStateManagedReposKey}
+	got := slices.Clone(profileGitopsStateKeys)
+	slices.Sort(got)
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
+		t.Fatalf("profileGitopsStateKeys = %v, want exactly %v", got, want)
+	}
+}

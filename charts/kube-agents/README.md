@@ -2059,7 +2059,9 @@ Its allowlist is the chart's, not a value: each entry is a ported Hermes job's
 script, which a built-in schedule runs. The first is `feedback-prompt`, run by
 the `feedback-prompt-canary` built-in at 13:00 UTC daily, a shadow run of the
 feedback request that records its decision in the report store and posts
-nothing. Its persona is the `persona-helpers`
+nothing. The second is `memory-dream`, run hourly by the `memory-dream-canary`
+built-in, a shadow run of the decision-memory dream pass that records which
+managed repository a live run would dream for, and runs no curator command. Its persona is the `persona-helpers`
 image, built from `agents/helpers/persona`, which grants no tools and has no
 skills. It takes no target cluster; its parameters are the persona's fixed
 set of non-target inputs helper schedules pass (`dry_run`, `namespace`,

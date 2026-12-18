@@ -309,6 +309,8 @@ tests/test_optional_profiles.py holds the defaults here equal to values.yaml's. 
       required: false
     - name: delay
       required: false
+    - name: interval_hours
+      required: false
   {{- /* The helper scripts the profile may run (#5622), each a port of a
   Hermes job, copied into the worker image under /opt/kube-agents/scripts/
   (a2a/Dockerfile.worker) and run by a built-in schedule. Not a value: the
@@ -317,6 +319,9 @@ tests/test_optional_profiles.py holds the defaults here equal to values.yaml's. 
   scripts:
     - name: feedback-prompt
       path: /opt/kube-agents/scripts/helpers/feedback_prompt_row.py
+      timeoutSeconds: 300
+    - name: memory-dream
+      path: /opt/kube-agents/scripts/helpers/memory_dream_row.py
       timeoutSeconds: 300
   {{- include "kube-agents.helpersProfileTail" $hp }}
 {{- end }}
