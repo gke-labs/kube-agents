@@ -30,6 +30,7 @@ func publishHoldNotice(t *testing.T, js jetstream.JetStream, addressee, taskID s
 // deadline, which lets the conversation go, rather than reading a queued
 // task as running and refusing the conversation until the queue timeout.
 func TestAHeldTaskWithOnlyTheHoldNoticeIsNotFound(t *testing.T) {
+	t.Parallel()
 	url, js := testBus(t)
 	b := dial(t, url)
 	ref := TaskRef{Addressee: fakeAddressee, TaskID: "task-held"}

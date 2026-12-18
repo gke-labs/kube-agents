@@ -359,6 +359,13 @@ stops `install.sh` and `upgrade.sh` rather than write the keys empty. `API_SERVE
 once, when the configuration carries none and none can be recovered — not on every run,
 which used to replace the Secret and restart every pod holding it.
 
+After each fetch of the cluster's credentials, `install.sh`, `upgrade.sh` and `uninstall.sh`
+run `isolate_kubeconfig`, which copies this install's context into a private kubeconfig (mode
+0600, removed on exit) and points `KUBECONFIG` at it for the rest of the run, so switching the
+shared kubeconfig's context mid-run cannot send the run's `kubectl` or `helm` calls to another
+cluster. `upgrade.sh` stops when the context is missing after the fetch. An `upgrade.sh` run
+whose target revision predates the helper warns and follows the current context instead.
+
 ### The GitOps forge
 
 `GITOPS_FORGE` is `github` (the default), `gitlab`, `bitbucket` (Bitbucket Cloud) or
