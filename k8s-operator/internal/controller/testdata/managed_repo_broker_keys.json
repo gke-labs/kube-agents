@@ -583,6 +583,118 @@
       "type": "gitlab",
       "url": "https://[gitlab.com/group/project",
       "key": ""
+    },
+    {
+      "name": "github control character before the url",
+      "githubHost": "",
+      "type": "github",
+      "url": "\u0001https://github.com/test-org/infra",
+      "key": "github:github.com/test-org/infra"
+    },
+    {
+      "name": "github control character then a space before the url",
+      "githubHost": "",
+      "type": "github",
+      "url": "\u0001 https://github.com/test-org/infra",
+      "key": "github:github.com/test-org/infra"
+    },
+    {
+      "name": "github control character after the url",
+      "githubHost": "",
+      "type": "github",
+      "url": "https://github.com/test-org/infra\u0001",
+      "key": ""
+    },
+    {
+      "name": "github enterprise control character before the url",
+      "githubHost": "ghe.example.com",
+      "type": "github",
+      "url": "\u001bhttps://ghe.example.com/test-org/infra",
+      "key": "github:ghe.example.com/test-org/infra"
+    },
+    {
+      "name": "gitlab control character before the url",
+      "githubHost": "",
+      "type": "gitlab",
+      "url": "\u0001https://gitlab.com/group/sub/project",
+      "key": "gitlab:gitlab.com/group/sub/project"
+    },
+    {
+      "name": "gitlab null before the url",
+      "githubHost": "",
+      "type": "gitlab",
+      "url": "\u0000https://gitlab.example.com/group/project",
+      "key": "gitlab:gitlab.example.com/group/project"
+    },
+    {
+      "name": "gitlab control character before an scp remote",
+      "githubHost": "",
+      "type": "gitlab",
+      "url": "\u0001git@gitlab.com:group/project.git",
+      "key": "gitlab:gitlab.com/group/project"
+    },
+    {
+      "name": "gitlab bracketed host in the future address form",
+      "githubHost": "",
+      "type": "gitlab",
+      "url": "https://[v2.gitlab.example.com]/group/project",
+      "key": "gitlab:v2.gitlab.example.com/group/project"
+    },
+    {
+      "name": "gitlab bracketed future address form with a port and userinfo",
+      "githubHost": "",
+      "type": "gitlab",
+      "url": "https://git@[v2.GitLab.example.com]:8443/Group/Project.git",
+      "key": "gitlab:v2.gitlab.example.com/group/project"
+    },
+    {
+      "name": "gitlab bracketed future address form in capitals",
+      "githubHost": "",
+      "type": "gitlab",
+      "url": "https://[V2.gitlab.example.com]/group/project",
+      "key": ""
+    },
+    {
+      "name": "gitlab bracketed future address form without a dot",
+      "githubHost": "",
+      "type": "gitlab",
+      "url": "https://[v2gitlab]/group/project",
+      "key": ""
+    },
+    {
+      "name": "gitlab text after the closing bracket",
+      "githubHost": "",
+      "type": "gitlab",
+      "url": "https://[v2.gitlab.example.com]x/group/project",
+      "key": ""
+    },
+    {
+      "name": "gitlab text before the opening bracket",
+      "githubHost": "",
+      "type": "gitlab",
+      "url": "https://x[v2.gitlab.example.com]/group/project",
+      "key": ""
+    },
+    {
+      "name": "gitlab brackets in the userinfo of a future address form host",
+      "githubHost": "",
+      "type": "gitlab",
+      "url": "https://[a]@v2.gitlab.example.com/group/project",
+      "key": "gitlab:v2.gitlab.example.com/group/project"
+    },
+    {
+      "name": "gitlab brackets in the userinfo of another host",
+      "githubHost": "",
+      "type": "gitlab",
+      "url": "https://[a]@gitlab.example.com/group/project",
+      "key": ""
+    },
+    {
+      "name": "github enterprise bracketed host in the future address form",
+      "githubHost": "v2.ghe.example.com",
+      "type": "github",
+      "url": "https://[v2.ghe.example.com]/test-org/infra",
+      "key": "github:v2.ghe.example.com/test-org/infra"
     }
   ]
 }
