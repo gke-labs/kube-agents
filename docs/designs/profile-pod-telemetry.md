@@ -511,6 +511,11 @@ question gave this reason: the broker takes each key of the record from the veri
 credential ("The task keys"), so such a request has no key for a record. The question did not ask
 about a request that the broker refuses before a route with a verified credential.
 
+A request with a verified credential that the broker ends before a tool runs is outside the third
+line too, with one exception. A request that the route list of a verified task credential refuses
+has a broker audit record with the keys for the profile and the task, and with the rule that
+refused it. The security approver reviews the change that writes this record.
+
 What these lines need from other work: the broker lines and the log-read line change
 `credential_proxy.py`. The per-tool line
 of the hooks design ([`profile-worker-hooks.md`](profile-worker-hooks.md)) is in the adapter with
