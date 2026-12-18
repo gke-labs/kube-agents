@@ -8780,6 +8780,13 @@ class A3TheTaskPlaneSubjectSaysWhoWroteIt(unittest.TestCase):
             curator_lines("mapServesCurator"),
             "mapServesCurator no longer reads only the curator's plain identity",
         )
+        # One call site, the pod-connection branch above: not a session pod's,
+        # the dispatcher's or a task connection's.
+        callers = [(path.name, line) for path in sorted((h.REPO_ROOT / "a2a" / "authcallout").glob("*.go"))
+                   if not path.name.endswith("_test.go")
+                   for line in path.read_text(encoding="utf-8").splitlines()
+                   if "helpersCuratorGrants(" in line and "func helpersCuratorGrants" not in line]
+        self.assertEqual(1, len(callers), f"helpersCuratorGrants must have one call site, the pod branch; found {callers}")
         for constant, value in (("helpersCuratorProfile", '"helpers"'), ("curatorIdentityUser", '"curator"'),
                                 ("curatorQuerySubject", '"a2a.memory.query"'),
                                 ("curatorOutcomesSubject", '"a2a.topics.agent.platform.curator-outcomes"'),

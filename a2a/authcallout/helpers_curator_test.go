@@ -44,6 +44,8 @@ const (
 	tokenHelpers2 = "token-helpers-2"
 	tokenFleet    = "token-fleet"
 	tokenNearMiss = "token-helpers-x"
+	tokenAgentPod = "token-helpers-named-agent"
+	tokenCurPod   = "token-helpers-named-curator"
 )
 
 // helpersCuratorMap is a map with the helpers profile, two other profiles
@@ -55,6 +57,8 @@ func helpersCuratorMap(withCurator bool) string {
 		`{"serviceAccount": "` + fleetSA + `", "user": "profile-fleet-audit-unattended", "account": "APP", "narrowing": "profile", "profile": "fleet-audit", "tier": "unattended", "grants": {"publish": [], "subscribe": []}}`,
 		`{"serviceAccount": "` + nearMissSA + `", "user": "profile-helpers-x-unattended", "account": "APP", "narrowing": "profile", "profile": "helpers-x", "tier": "unattended", "grants": {"publish": [], "subscribe": []}}`,
 	}
+	// The agent's own identity, as the operator renders it: its replies are a2a.memory.reply.agent.>.
+	entries = append(entries, `{"serviceAccount": "system:serviceaccount:kubeagents-system:agent", "user": "agent", "account": "APP", "grants": {"publish": ["_INBOX.agent.>"], "subscribe": ["a2a.memory.reply.agent.>"]}}`)
 	if withCurator {
 		entries = append(entries, `{"serviceAccount": "system:serviceaccount:kubeagents-system:agent-curator", "user": "curator", "account": "APP", "grants": {"publish": ["_INBOX.curator.>"], "subscribe": ["a2a.memory.query"]}}`)
 	}
@@ -78,6 +82,8 @@ func helpersCuratorService(t *testing.T, withCurator bool, taskKeys ...string) *
 		tokenHelpers2: {ServiceAccount: helpersSA, PodName: helpersPod2, PodUID: "uid-h2"},
 		tokenFleet:    {ServiceAccount: fleetSA, PodName: "dispatch-fleet-xyz", PodUID: "uid-f"},
 		tokenNearMiss: {ServiceAccount: nearMissSA, PodName: "dispatch-near-xyz", PodUID: "uid-n"},
+		tokenAgentPod: {ServiceAccount: helpersSA, PodName: "agent", PodUID: "uid-ag"},
+		tokenCurPod:   {ServiceAccount: helpersSA, PodName: "curator", PodUID: "uid-cu"},
 	}, nil), testAudience)
 	if err != nil {
 		t.Fatal(err)
@@ -143,6 +149,21 @@ func TestNoCuratorSubjectWithoutTheCuratorOrOutsideHelpers(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestAHelpersPodNamedForAMapUserIsStillRefused: the curator grant is added
+// before the reserved-name check, which must still refuse a helpers pod named
+// for a user the map serves (the agent's replies are a2a.memory.reply.agent.>,
+// the curator's own inbox is its user's): no grant reaches such a pod.
+func TestAHelpersPodNamedForAMapUserIsStillRefused(t *testing.T) {
+	t.Parallel()
+	svc := helpersCuratorService(t, true)
+	// "agent" is a reserved principal in the rendered fixtures; "curator" is a user this map serves.
+	for _, token := range []string{tokenAgentPod, tokenCurPod} {
+		if _, err := svc.authorize(context.Background(), &jwt.AuthorizationRequestClaims{ConnectOptions: jwt.ConnectOptions{Token: token}}); err == nil {
+			t.Errorf("%s: a helpers pod named for a map user connected", token)
+		}
 	}
 }
 
