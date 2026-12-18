@@ -31,11 +31,18 @@ What is searched (``from``):
   opening task's window, each in its final edited text, with chunked messages
   rejoined as the gateway split them, then the opening's answer. Any of that
   text can match, the agent's own words included.
-- ``card``: only the text fallbacks of chat messages in the window that are
-  not the task's answer (the gateway's own laid-out messages, such as a
-  confirm card). The agent's answer and plain posts can't supply the match.
-  A gateway that posts a card as plain text with no chat entry leaves nothing
-  to match, so the case fails rather than reading the agent's words.
+- ``card``: only the gateway's own laid-out messages in the window that are
+  not the task's answer (:func:`card_texts`): each such chat message's text,
+  the replies its gateway-owned buttons send (``gateway: true``, a mark only
+  the gateway sets), and, after a gateway-owned chat message, the text card
+  the door posted in its place. The inject door draws no buttons, so a
+  confirm card is recorded as its chat entry (headline, fields, expiry, the
+  buttons carrying ``Confirm proposal <id>``) and then the gateway's text
+  card, a plain post that repeats that text and adds ``To confirm, reply
+  "Confirm proposal <code>"`` (``a2a/gateway/confirm.go``). A post counts as
+  that text card only when it is the next post after the chat entry and
+  starts with the chat entry's text. The agent's answer and its other posts
+  can't supply the match.
 
 A run where nothing usable is found, or the opening turn didn't complete,
 sends no reply and fails: :data:`ENTRY` is written in ``error`` with the
@@ -61,7 +68,7 @@ import re._parser as _re_parser  # the stdlib's own pattern parser, for the nest
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from kube_agents_bench.inject_transport import ENTRY_CHAT, ENTRY_EDIT
+from kube_agents_bench.inject_transport import ENTRY_EDIT
 
 if TYPE_CHECKING:
     from devops_bench.agents import AgentResult
@@ -82,6 +89,7 @@ __all__ = [
     "merge",
     "parse",
     "render",
+    "card_texts",
     "transcript",
 ]
 
@@ -108,6 +116,12 @@ METADATA_KEY = "templated_reply"
 # bound on what a pathological pattern can be run over.
 MAX_SEARCH_CHARS = 65536
 _REPEATS = (_re_parser.MAX_REPEAT, _re_parser.MIN_REPEAT, _re_parser.POSSESSIVE_REPEAT)
+# A chat message's buttons (kube-agents.chat/v1, ``a2a/lib/chatmsg``): each
+# button's reply, and the mark that the gateway owns its answer. Validate
+# refuses the mark on a message anyone else carries.
+_CHAT_CHOICES = "choices"
+_CHOICE_REPLY = "reply"
+_CHOICE_GATEWAY = "gateway"
 
 
 @dataclass(frozen=True)
@@ -142,6 +156,13 @@ def _has_nested_quantifier(items: Any, inside_repeat: bool = False) -> bool:
                 return True
         elif op in (_re_parser.ASSERT, _re_parser.ASSERT_NOT):
             if _has_nested_quantifier(av[1], inside_repeat):
+                return True
+        elif op == _re_parser.ATOMIC_GROUP:
+            if _has_nested_quantifier(av, inside_repeat):
+                return True
+        elif op == _re_parser.GROUPREF_EXISTS:
+            _, yes, no = av
+            if _has_nested_quantifier(yes, inside_repeat) or (no is not None and _has_nested_quantifier(no, inside_repeat)):
                 return True
     return False
 
@@ -202,6 +223,44 @@ def _final_texts(fold: Any) -> dict[str, str]:
     return out
 
 
+def _gateway_replies(chat: Any) -> list[str]:
+    """The replies of a chat message's gateway-owned buttons."""
+    choices = chat.get(_CHAT_CHOICES) if isinstance(chat, dict) else None
+    if not isinstance(choices, list):
+        return []
+    return [
+        str(choice[_CHOICE_REPLY])
+        for choice in choices
+        if isinstance(choice, dict) and choice.get(_CHOICE_GATEWAY) is True and choice.get(_CHOICE_REPLY)
+    ]
+
+
+def card_texts(fold: Any) -> list[str]:
+    """The window's gateway-laid-out text that ``from: card`` searches.
+
+    For each chat entry in the window that is not the task's answer: its text,
+    then the replies of its gateway-owned buttons. After a chat entry with any
+    gateway-owned button, the next post (by sequence) is the text card the
+    door posted in its place when it starts with the chat entry's text; it is
+    taken as posted, before any edit settles the card.
+    """
+    posts = sorted((p for p in getattr(fold, "posts", []) if isinstance(p.get("seq"), int)), key=lambda p: p["seq"])
+    out: list[str] = []
+    for chat in getattr(fold, "chats", []):
+        if not chat.get("inWindow") or str(chat.get("answerTo") or ""):
+            continue
+        text = str(chat.get("text") or "")
+        replies = _gateway_replies(chat.get("chat"))
+        out.append(text)
+        out.extend(replies)
+        if not replies or not text:
+            continue
+        following = next((p for p in posts if p["seq"] > chat.get("seq", -1)), None)
+        if following and following.get("inWindow") and str(following.get("text") or "").startswith(text):
+            out.append(str(following["text"]))
+    return [t for t in out if t]
+
+
 def transcript(fold: Any, answer: str, source: str = FROM_SHOWN) -> str:
     """The opening turn's text to search, per ``source`` (see the module docstring).
 
@@ -209,14 +268,12 @@ def transcript(fold: Any, answer: str, source: str = FROM_SHOWN) -> str:
     final edited text, joined as ``Fold.shown_posts`` joins them (a post that
     continues the one before is appended with no separator; a new message
     starts on its own line), then the chat entries' text fallbacks in the
-    window, then ``answer``. ``card``: only the window's chat entries that are
-    not the task's answer (``answerTo`` empty).
+    window, then ``answer``. ``card``: :func:`card_texts`.
     """
     edits = _final_texts(fold)
     chats = [c for c in getattr(fold, "chats", []) if c.get("inWindow")]
     if source == FROM_CARD:
-        cards = [str(c.get("text") or "") for c in chats if not str(c.get("answerTo") or "")]
-        return "\n".join(cards)[:MAX_SEARCH_CHARS]
+        return "\n".join(card_texts(fold))[:MAX_SEARCH_CHARS]
     texts: list[str] = []
     for post in fold.window_posts:
         text = edits.get(str(post.get("messageId") or ""), str(post.get("text") or ""))

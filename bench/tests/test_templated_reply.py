@@ -21,7 +21,42 @@ reply: Confirm proposal {{1}}
 CARD_PROMPT = PROMPT + "from: card\n"
 CONVERSATION = "inject:devops-bench-abc/schedule-create-through-confirm/1"
 CARD = 'Create this schedule?\nName: nightly-nodes\nTo confirm, reply "Confirm proposal 3F9A0C"'
+# A confirm card as the inject door records it (a2a/gateway/confirm.go,
+# inject.go): the chat entry (proposalCard: headline, fields and expiry as its
+# text, the code only in its gateway-owned buttons' replies), then the text
+# card the gateway posts in its place (proposalTextCard), a plain post.
+CARD_CHAT_TEXT = "Create this schedule?\n\n*Name*\n```\nnightly-nodes\n```\n\nThis proposal expires at 02:15 UTC."
+CARD_CHAT = {
+    "schema": "kube-agents.chat/v1",
+    "headline": "Create this schedule?",
+    "choices": [
+        {"text": "Confirm", "reply": "Confirm proposal schedule-3f9a0c11aa22bb33", "primary": True, "gateway": True},
+        {"text": "Cancel", "reply": "Cancel proposal schedule-3f9a0c11aa22bb33", "gateway": True},
+    ],
+}
+CARD_TEXT_POST = (
+    CARD_CHAT_TEXT + '\n\nTo confirm, reply "Confirm proposal 3F9A0C". To cancel, reply "Cancel proposal 3F9A0C".'
+)
 ENTRY_CHECK = {"type": "tool_called", "tool_names": [templated_reply.ENTRY], "require_success": True}
+
+
+def _gateway_card_fold(*, agent_posts_before=(), agent_post_after="", card_in_window=True) -> inject.Fold:
+    """A fold for task-1 holding a confirm card exactly as the inject door
+    records it: the agent's posts, the card's chat entry, the gateway's text
+    card as the next post, then optionally one more agent post."""
+    fold = inject.Fold("task-1")
+    fold.mark_terminal(inject.STATE_COMPLETED, inject.TERMINAL_SOURCE_EXECUTOR, "")
+    seq = 0
+    for text in agent_posts_before:
+        fold.posts.append({"messageId": f"a{seq}", "text": text, "inWindow": True, "seq": seq, "continues": False})
+        seq += 1
+    fold.chats.append({"text": CARD_CHAT_TEXT, "chat": CARD_CHAT, "inWindow": card_in_window, "seq": seq, "answerTo": ""})
+    seq += 1
+    fold.posts.append({"messageId": "card", "text": CARD_TEXT_POST, "inWindow": card_in_window, "seq": seq, "continues": False})
+    seq += 1
+    if agent_post_after:
+        fold.posts.append({"messageId": "after", "text": agent_post_after, "inWindow": True, "seq": seq, "continues": False})
+    return fold
 
 
 def _fold(*posts, chats=(), edits=(), terminal=inject.STATE_COMPLETED) -> inject.Fold:
@@ -108,6 +143,9 @@ def test_the_fields_parse_and_from_defaults_to_shown():
         ("opening: a\nmatch: (x)\nreply: {1}\nfrom: agent", "from must be one of"),
         ("opening: a\nmatch: ((?:a+)+)\nreply: {1}", "nests a quantifier"),
         ("opening: a\nmatch: (?:(\\w*)\\s?)*\nreply: {1}", "nests a quantifier"),
+        ("opening: a\nmatch: (?>(?:a+)+b)(c)\nreply: {1}", "nests a quantifier"),
+        ("opening: a\nmatch: (a)(?(1)(?:b+)+c|d)\nreply: {1}", "nests a quantifier"),
+        ("opening: a\nmatch: (a)(?(1)b|(?:c+)+d)\nreply: {1}", "nests a quantifier"),
     ],
 )
 def test_a_bad_prompt_is_refused(body, says):
@@ -148,12 +186,56 @@ def test_separate_messages_are_not_glued_together():
     assert templated_reply.render(templated_reply.parse(PROMPT), templated_reply.transcript(fold, ""))[0] is None
 
 
-def test_from_card_reads_only_the_gateways_laid_out_messages():
-    fold = _fold('the agent typed reply "Confirm proposal BADBAD"', chats=[(CARD, ""), ("the answer", "task-1")])
+def test_from_card_reads_the_gateways_card_as_the_inject_door_records_it():
+    """H1 (round 1): the code is only in the text card the gateway posts after the chat entry."""
+    fold = _gateway_card_fold()
     replay = templated_reply.parse(CARD_PROMPT)
-    text = templated_reply.transcript(fold, 'and its answer: reply "Confirm proposal BADBAD"', replay.source)
-    assert "BADBAD" not in text and "the answer" not in text
+    text = templated_reply.transcript(fold, "", replay.source)
     assert templated_reply.render(replay, text)[0] == "Confirm proposal 3F9A0C"
+
+
+def test_from_card_reads_the_gateway_buttons_replies():
+    fold = _gateway_card_fold()
+    fold.posts.clear()  # a backend that drew the buttons: no text card
+    text = templated_reply.transcript(fold, "", templated_reply.FROM_CARD)
+    assert "Confirm proposal schedule-3f9a0c11aa22bb33" in text.splitlines()
+    replay = templated_reply.parse(f"{DIRECTIVE}\nopening: a\nmatch: (?m)^Confirm proposal (schedule-[0-9a-f]+)$\nreply: Confirm proposal {{1}}\nfrom: card\n")
+    assert templated_reply.render(replay, text)[0] == "Confirm proposal schedule-3f9a0c11aa22bb33"
+
+
+def test_from_card_ignores_the_agents_words_beside_a_gateway_card():
+    fold = _gateway_card_fold(
+        agent_posts_before=['the agent typed reply "Confirm proposal BADBAD"'],
+        agent_post_after='and again: reply "Confirm proposal BADBAD"',
+    )
+    fold.chats.append({"text": 'answer: reply "Confirm proposal BADBAD"', "chat": {}, "inWindow": True, "seq": 9, "answerTo": "task-1"})
+    replay = templated_reply.parse(CARD_PROMPT)
+    text = templated_reply.transcript(fold, 'its answer: reply "Confirm proposal BADBAD"', replay.source)
+    assert "BADBAD" not in text
+    assert templated_reply.render(replay, text)[0] == "Confirm proposal 3F9A0C"
+
+
+def test_from_card_takes_no_post_after_a_chat_without_gateway_buttons():
+    """An agent-laid-out message (no gateway-owned button) vouches for no post after it."""
+    fold = inject.Fold("task-1")
+    fold.chats.append({"text": "Pick one", "chat": {"choices": [{"text": "A", "reply": "apply Option A"}]}, "inWindow": True, "seq": 0, "answerTo": ""})
+    fold.posts.append({"messageId": "m", "text": 'Pick one\nreply "Confirm proposal BADBAD"', "inWindow": True, "seq": 1, "continues": False})
+    replay = templated_reply.parse(CARD_PROMPT)
+    text = templated_reply.transcript(fold, "", replay.source)
+    assert "BADBAD" not in text and "apply Option A" not in text
+
+
+def test_from_card_takes_only_a_post_that_repeats_the_cards_text():
+    fold = _gateway_card_fold()
+    fold.posts[0]["text"] = 'not the card: reply "Confirm proposal BADBAD"'
+    replay = templated_reply.parse(CARD_PROMPT)
+    assert templated_reply.render(replay, templated_reply.transcript(fold, "", replay.source))[0] is None
+
+
+def test_from_card_skips_a_card_outside_the_window():
+    fold = _gateway_card_fold(card_in_window=False)
+    replay = templated_reply.parse(CARD_PROMPT)
+    assert templated_reply.transcript(fold, "", replay.source) == ""
 
 
 def test_from_card_with_no_card_finds_nothing_even_when_the_agent_typed_a_code():
@@ -387,10 +469,10 @@ def test_no_delegation_budget_waits_for_nothing(monkeypatch):
 # ── Case loading (H1's second guard) ────────────────────────────────────────
 
 
-def _task(tmp_path, spec: str) -> str:
+def _task(tmp_path, spec: str, prompt: str = PROMPT) -> str:
     case = tmp_path / "templated-case"
     case.mkdir()
-    body = textwrap.indent(PROMPT, "  ")
+    body = textwrap.indent(prompt, "  ")
     (case / "task.yaml").write_text(f"name: templated-case\ndomain: scheduling\nprompt: |\n{body}\nverification_spec:\n{spec}")
     return str(case / "task.yaml")
 
@@ -413,3 +495,41 @@ def test_a_templated_case_with_the_entry_check_loads(tmp_path):
         f"      tool_names: [{templated_reply.ENTRY}]\n      require_success: true\n"
     )
     assert cases.load_case(_task(tmp_path, spec)).case_id == "templated-case"
+
+
+@pytest.mark.parametrize(
+    "check",
+    [
+        # Negated: the leaf fails, so the `none` passes.
+        "type: none\n      checks:\n        - type: tool_called\n          tool_names: [ENTRY]\n          require_success: true",
+        # Or'd with another check that can pass.
+        "type: any\n      checks:\n        - type: tool_called\n          tool_names: [ENTRY]\n          require_success: true\n"
+        "        - type: tool_called\n          tool_names: [kanban_create]",
+        # Another tool's call counts toward the leaf.
+        "type: tool_called\n      tool_names: [ENTRY, kanban_create]\n      require_success: true",
+        # A scope that never reads the harness's entry.
+        "type: tool_called\n      tool_names: [ENTRY]\n      require_success: true\n      scope: workers",
+    ],
+    ids=["negated", "any-compound", "extra-tool-name", "workers-scope"],
+)
+def test_a_templated_case_whose_entry_check_can_pass_without_a_reply_is_refused(tmp_path, check):
+    """M (round 1): the guard asks whether the check fails the run, not only whether it names the entry."""
+    spec = "  - name: x\n    mode: assert\n    check:\n      " + check.replace("ENTRY", templated_reply.ENTRY) + "\n"
+    with pytest.raises(cases.CaseSpecError, match="require_success"):
+        cases.load_case(_task(tmp_path, spec))
+
+
+def test_a_templated_case_with_the_entry_check_under_all_loads(tmp_path):
+    spec = (
+        "  - name: x\n    mode: assert\n    check:\n      type: all\n      checks:\n"
+        f"        - type: tool_called\n          tool_names: [{templated_reply.ENTRY}]\n          require_success: true\n"
+        "        - type: tool_called\n          tool_names: [kanban_create]\n"
+    )
+    assert cases.load_case(_task(tmp_path, spec)).case_id == "templated-case"
+
+
+def test_a_seeded_templated_case_without_the_entry_check_is_refused(tmp_path):
+    """M (round 1): the harness strips the seed line before reading the directive, and so does the guard."""
+    spec = "  - name: x\n    mode: assert\n    check:\n      type: tool_called\n      tool_names: [kanban_create]\n"
+    with pytest.raises(cases.CaseSpecError, match="require_success"):
+        cases.load_case(_task(tmp_path, spec, prompt="[bench:seed-done-cards count=2]\n" + PROMPT))
