@@ -1277,9 +1277,10 @@ def build_run(
     attach_replay(parsed["tasks"], parsed["replay_cases"], read)
     result = finished.get("result")
 
-    # The suite's own verdict (module docstring): one read of the artifact,
-    # only for a build whose final line says NOT EVALUATED, and only
-    # recorded when the artifact agrees. A line without an agreeing file
+    # The suite's own verdict (module docstring): one read of the artifact
+    # for a build whose final line says NOT EVALUATED, recorded only when
+    # the artifact agrees, or for a red build (final line `Failed`), whose
+    # blocking rungs it records; a green build never reads it. A line without an agreeing file
     # is the plain RED the line's `Failed` word already says, with a
     # warning so a renamed artifact cannot silently turn every such run
     # back into a hard failure.

@@ -316,7 +316,7 @@ class DockerTransitiveNoticesTest(unittest.TestCase):
         mutations = {
             "missing GOSUMDB=off": text.replace("ENV GOSUMDB=off\n", "", 1),
             "missing identify_license build in watcher-builder": text.replace(
-                "    go -C /licenses build -o /usr/local/bin/identify_license github.com/google/licenseclassifier/v2/tools/identify_license\n",
+                "    go-fetch-retry go -C /licenses build -o /usr/local/bin/identify_license github.com/google/licenseclassifier/v2/tools/identify_license\n",
                 "    true\n",
                 1,
             ),

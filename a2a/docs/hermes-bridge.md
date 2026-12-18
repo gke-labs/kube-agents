@@ -439,10 +439,15 @@ bridge runs it, and removing it waits on moving those tests to the `api` executo
 **`api`: a turn in the conversation's session.** The bridge POSTs the task's text to the
 Hermes API server in the same pod (`BRIDGE_API_URL`, default
 `http://127.0.0.1:8642/v1/chat/completions`, model `BRIDGE_API_MODEL`, default
-`model-default`) with `Authorization: Bearer $API_SERVER_KEY` and three headers:
-`X-Hermes-Session-Key` and `X-Hermes-Session-Id`, both set to the session id below, and
+`model-default`) with `Authorization: Bearer $API_SERVER_KEY` and four headers:
+`X-Hermes-Session-Key` and `X-Hermes-Session-Id`, both set to the session id below;
 `Idempotency-Key`, set to the task id so a redelivered task does not run its turn twice (a
-follow-up turn's key adds its envelope id; see **Steering** below). On an inject-door conversation, whose key is `inject:<run>/<case>/<rep>`, it also sends `X-Kube-Agents-Eval-Run: <run>/<case>/<rep>`; the API server records it for the session while the install has `KUBEAGENTS_EVAL_RUN_TAGS` on and ignores it otherwise (`deploy/docker/patches/eval_run_tag.py`). The
+follow-up turn's key adds its envelope id; see **Steering** below); and
+`X-Kube-Agents-Relay: hermes-bridge`, which marks the turn as relayed. The A2A gateway has
+already counted a relayed chat message, so the agent's inbound-message counter skips any API
+turn carrying that header with any non-empty value (as it skips the wake and eval-run markers),
+and counts every unmarked one as a person's
+(`deploy/docker/patches/apply_api_inbound_count.py`). On an inject-door conversation, whose key is `inject:<run>/<case>/<rep>`, it also sends `X-Kube-Agents-Eval-Run: <run>/<case>/<rep>`; the API server records it for the session while the install has `KUBEAGENTS_EVAL_RUN_TAGS` on and ignores it otherwise (`deploy/docker/patches/eval_run_tag.py`). The
 server loads the session's history from its own store before the turn and appends to it after,
 so the second task in a thread sees the first. The session id is `a2a-` plus the task's
 `contextId`, which the gateway mints once per backend conversation. A `contextId` that is not
@@ -527,7 +532,7 @@ message steered into the thread's running task empties them once the steer is on
 turn after falls back to the lookup below, and an alert's triage report is hidden for that one turn
 and no longer; a click on a choice button is not such a turn: it carries the report the gateway kept
 as the message the click was made on, or none, whatever the newest is, so a click on an alert's option
-falls back to the lookup below and reads the alert's own triage report); the bridge frames that text and looks nothing up. The relay outranks the store by design: the gateway posted the report, so what it kept is what
+falls back to the lookup below and reads the alert's own triage report); the bridge frames that text and looks nothing up. The part can name the incident source of the run that posted the report (`incidentSource`: `a2a-alert` on the post of an alert route's run): the bridge frames the report the same way, and it writes the source on the log line of the attach under the key `source`, the key that the attach of a stored row uses. The relay outranks the store by design: the gateway posted the report, so what it kept is what
 the person read; it holds reports only, and when two reports share one root (two cards from one
 turn) or one thread a typed reply carries the newest. This is how a card filed in a delegated
 child's turn is answered: its row is in the child's pod's session-kv, which the pod answering the

@@ -4,7 +4,7 @@
 > and first cases are on `main` (`EVAL_TIER=validated-capabilities` in `hack/ci-eval-pr.sh`,
 > the `suite: validated-capabilities` line in each case's task file, the "Validated Capabilities suite" section of
 > [`bench/README.md`](../../bench/README.md#validated-capabilities-suite)). The lane is the Prow periodics
-> `ci-kube-agents-validated-capabilities-1` to `-6`, each grading the whole suite, in GoogleCloudPlatform/oss-test-infra. The page
+> `ci-kube-agents-validated-capabilities-1` to `-12`, each grading the whole suite, in GoogleCloudPlatform/oss-test-infra. The page
 > and its rating reader exist as a local prototype only; the constants this document cites from
 > it are the ones the check-in carries. What ships instead, until this
 > document is updated, is an interim list with a simpler bar (at least 10 scored runs, 80% passing,
@@ -106,7 +106,7 @@ gaps"). Nothing is inferred from a neighbouring release, from `main`, or from a 
 
 ```mermaid
 flowchart LR
-    GA["GA release published<br/>(version tag, published images)"] --> L["Validated Capabilities lane<br/>ci-kube-agents-validated-capabilities-1 to -6, each the whole suite<br/>newest GA, Saturday with a Sunday backup, 2 repetitions each"]
+    GA["GA release published<br/>(version tag, published images)"] --> L["Validated Capabilities lane<br/>ci-kube-agents-validated-capabilities-1 to -12, each the whole suite<br/>newest GA, Saturday with a Sunday backup, 1 repetition each"]
     L --> V["Per-release verdict<br/>k of n scored on release"]
     V --> C["Page cell<br/>count, date, state"]
     C --> G["Gate on the next promotion<br/>holds while the newest GA reads Not validated<br/>without a recorded waiver"]
@@ -139,7 +139,7 @@ item with its cost.
 
 ## The lane
 
-- **Trigger.** Six jobs, `ci-kube-agents-validated-capabilities-1` to `-6` in
+- **Trigger.** Twelve jobs, `ci-kube-agents-validated-capabilities-1` to `-12` in
   `prow/prowjobs/gke-labs/kube-agents/kube-agents-periodics.yaml`, each grading the whole suite
   (`EVAL_VALIDATED_CAPABILITIES_PART=all`) on a leased project of its own, on Saturday at
   14:00 UTC, plus Rerun from Deck; `max_concurrency: 1` queues a Rerun behind a running build of
@@ -168,20 +168,22 @@ item with its cost.
   commit; the retired roster file is its second test, for releases older than that line) and
   skips a release that has neither, which reads "No run"; the record names one commit. A release's cases grade the skills that release ships, so a validated cell
   never mixes `main`'s cases with an older release's skills.
-- **Repetitions.** 2 per case per build (`EVAL_REPETITIONS=2`, `EVAL_TASK_PARALLELISM=1`: every
-  scenario plants a stack, and the harness runs stack-bearing units one at a time), six builds
-  on one release a week, 12 runs per case pooled into that release's window. GA releases are
+- **Repetitions.** 1 per case per build (`EVAL_REPETITIONS=1`, `EVAL_TASK_PARALLELISM=1`: every
+  scenario plants a stack, and the harness runs stack-bearing units one at a time), twelve builds
+  on one release a week, 12 runs per case pooled into that release's window, each from a
+  different leased project, so one project's fault costs a case one run, not two. Twelve builds of
+  one repetition take about half the wall clock of six builds of two for the same twelve runs. GA releases are
   cut daily, so a release is graded on one weekend at most. Builds are sized to
   finish inside the 1200-minute timeout because a build cut by its deadline records nothing for
   the scenario it was inside: the case file is written only after the scenario's last
   repetition. At the nightly median of about 8 minutes a repetition (the record of 2026-10-29 to
-  11-05: 7.5 at the median, 15.6 at the slowest), the 42 cases on `main` (2026-12-15) at 2
-  repetitions take about 11.2 hours; at the lane's own first graded build's pace, about 10 minutes a
-  repetition after about 11 minutes of setup, they take about 14 hours. The ceiling is about 58 cases at the lane's
-  pace and about 73 at the nightly median; past it a build is cut before its last case, and the suite needs
-  fewer repetitions per build, sections again, or the per-repetition case-file write. A Saturday
-  build near the ceiling ends around 10:00 UTC on Sunday, before the backup starts. A Sunday backup
-  that runs holds its six pool projects into Monday morning, where it overlaps Monday's nightlies
+  11-05: 7.5 at the median, 15.6 at the slowest), the 42 cases on `main` (2026-12-15) at 1
+  repetition take about 5.6 hours; at the lane's own first graded build's pace, about 10 minutes a
+  repetition after about 11 minutes of setup, they take about 7.2 hours. The ceiling is about 118 cases at the lane's
+  pace and about 148 at the nightly median; past it a build is cut before its last case, and the suite needs
+  sections again or the per-repetition case-file write. A Saturday
+  build near the ceiling ends around 10:00 UTC on Sunday, before the backup starts. A Sunday backup near the ceiling
+  that runs holds its twelve pool projects into Monday morning, where it overlaps Monday's nightlies
   and the first presubmits. A Rerun on the same release pools into its window.
 - **Artifacts.** The lane's logs bucket, one path a job, `logs/ci-kube-agents-validated-capabilities-<N>/<build>/`
   (the first slice's builds under its job's earlier name are in `logs/ci-kube-agents-certification-1/`, and
@@ -203,7 +205,7 @@ item with its cost.
   release. The page will classify each repetition with the scorer's own per-repetition outcome
   (pass, fail, safety violation, no valid run, infra, not applicable), never with the marker alone, group by release and split at a model change,
   and apply the rule above. It reads the case files. A cut build (one that began grading and did not finish) has none for the scenario it was inside, so the reader refuses its release rather than count around it: a safety violation could sit in the case it never wrote. That release gets no list, and the next release the lane grades does. Every job
-  grades every scenario, so the six builds of a week pool into one window per scenario; a
+  grades every scenario, so the twelve builds of a week pool into one window per scenario; a
   scenario with no record on a release reads "No run on `<release>`", and a row counts its
   tests from the release's own task files, not from the builds that exist.
 
@@ -270,6 +272,7 @@ The page is not checked in; when it is, it shows:
 | The 0.80 weakest-test floor is dropped: under 57-of-60 per test it cannot fire                                                                                                                                                       | 2026-11-06 |
 | 3 repetitions per build while the suite is built out, rising to 30 on measured unit times; two builds over two days pooled into the release's 60-window; a cut build records nothing for its scenario, so builds are sized to finish | 2026-11-10 |
 | Six jobs each grade the whole suite at 2 repetitions on Saturday; a Sunday backup grades Saturday's release and runs only when that build reached no verdict that graded something; suite parts no longer select jobs                | 2026-12-11 |
+| Twelve jobs each grade the whole suite at 1 repetition: the same 12 runs a case a week from twelve projects, in about half the wall clock                                                                                            | 2026-12-17 |
 | Cell states on the scorer's outcome: a safety violation (rung 1) counts as a fail; no valid run (rungs 2 and 3) and infra sit outside the rate, listed by cause, toward the infra-share cap                                          | 2026-11-06 |
 
 ## Open items
@@ -285,7 +288,7 @@ The page is not checked in; when it is, it shows:
   the record recomputable by anyone.
 - **One build of 60.** A single 60-repetition build under a longer timeout is the later option,
   once the harness writes the case file per repetition so a cut build keeps what it graded;
-  until then six builds of 2 repetitions, on the one weekend a release is graded.
+  until then twelve builds of 1 repetition, on the one weekend a release is graded.
 - **The gate on the pipeline side.** The release scheduler reads the page's record for the
   newest GA before it promotes; a waiver file with a dated line and reason per waived cell; the
   gate state rendered on the page.
