@@ -28,11 +28,11 @@ import common.redactor as redactor_module  # noqa: E402
 # Four copies of one unit so `scales_linearly` splits a quarter cleanly.
 SCALES_LINEARLY_SAMPLE = "aaaa"
 # Interleaved (full, quarter) readings over three repetitions with one slow reading.
-# The first duration is scales_linearly's calibration timing (one call of the
-# quarter, which sets how many calls each timing makes); then full and quarter
-# in turn.
-SCALES_LINEARLY_LINEAR_SPIKE_DURATIONS = (1.0, 100.0, 1.0, 4.0, 1.0, 4.0, 1.0)
-SCALES_LINEARLY_QUADRATIC_SPIKE_DURATIONS = (1.0, 16.0, 10.0, 16.0, 1.0, 16.0, 1.0)
+# The first two durations are scales_linearly's calibration timings (one call
+# of the quarter, which sets how many calls each timing makes, and one of the
+# full text, which caps that count); then full and quarter in turn.
+SCALES_LINEARLY_LINEAR_SPIKE_DURATIONS = (1.0, 4.0, 100.0, 1.0, 4.0, 1.0, 4.0, 1.0)
+SCALES_LINEARLY_QUADRATIC_SPIKE_DURATIONS = (1.0, 16.0, 16.0, 10.0, 16.0, 1.0, 16.0, 1.0)
 # Short deadline and long sleep so `finishes_within` always kills the child first.
 SCALES_LINEARLY_DEADLINE_SECONDS = 0.05
 SCALES_LINEARLY_SLEEP_SECONDS = 60.0
@@ -876,9 +876,15 @@ def scales_linearly(call, text, *args, quarter=None, deadline=60.0, max_ratio=8.
 
     # Each timing runs the call often enough that the quarter's takes at
     # least MIN_TIMED_SECONDS, the same count for both sizes: a call of a
-    # millisecond or less would let one preemption decide the ratio.
+    # millisecond or less would let one preemption decide the ratio. The count
+    # is capped so the full text's timings together stay within half the
+    # deadline: a call worse than quadratic, or one that slows only above some
+    # size, would otherwise run here for many times the deadline with no limit,
+    # and the job's own timeout would fire instead of the test failing by name.
     once = timed(quarter, 1)
-    calls = max(1, math.ceil(MIN_TIMED_SECONDS / max(once, 1e-6)))
+    full_once = timed(text, 1)
+    calls = max(1, math.ceil(MIN_TIMED_SECONDS / max(once, MIN_MEASURABLE_SECONDS)))
+    calls = max(1, min(calls, math.floor(deadline / 2 / repetitions / max(full_once, MIN_MEASURABLE_SECONDS))))
     full, part = [], []
     for _ in range(repetitions):
         full.append(timed(text, calls))
@@ -886,8 +892,10 @@ def scales_linearly(call, text, *args, quarter=None, deadline=60.0, max_ratio=8.
     return min(full) / min(part) < max_ratio
 
 
-# How long one timing of scales_linearly's quarter runs at least.
+# How long one timing of scales_linearly's quarter runs at least, and the
+# shortest single timing it divides by (a faster call reads as this long).
 MIN_TIMED_SECONDS = 0.05
+MIN_MEASURABLE_SECONDS = 1e-6
 
 
 def wrapped(head, unit, count, tail=""):
@@ -1013,6 +1021,27 @@ class TestScalesLinearly(unittest.TestCase):
 
         self.assertTrue(scales_linearly(linear, SCALES_LINEARLY_SAMPLE, clock=clock))
         self.assertFalse(scales_linearly(quadratic, SCALES_LINEARLY_SAMPLE, clock=clock))
+
+
+    def test_a_slow_full_text_caps_the_repeat_count(self):
+        # The quarter alone would ask for many calls per timing; the full
+        # text's own time caps that, so a call far worse than quadratic still
+        # ends in the parent within the deadline's budget, failing by ratio.
+        now = 0.0
+        calls = 0
+
+        def clock():
+            return now
+
+        def worse_than_quadratic(text):
+            nonlocal now, calls
+            calls += 1
+            now += 5.0 if len(text) == len(SCALES_LINEARLY_SAMPLE) else 0.001
+
+        self.assertFalse(scales_linearly(worse_than_quadratic, SCALES_LINEARLY_SAMPLE, clock=clock, deadline=30.0))
+        # Two calibration calls, then three repetitions of one call on each
+        # size: the quarter's 0.001 s would have asked for 50 a timing.
+        self.assertEqual(calls, 2 + 3 * 2)
 
     def test_a_single_slow_reading_does_not_flip_the_verdict(self):
         def noop(_text):
