@@ -145,6 +145,9 @@ type stepEvent struct {
 	State  string `json:"state"`
 	Tool   string `json:"tool,omitempty"`
 	Skill  string `json:"skill,omitempty"`
+	// Door marks a row the console door built from a gateway step frame;
+	// under the door the page shows only these.
+	Door bool `json:"door,omitempty"`
 }
 
 type deltaEvent struct {

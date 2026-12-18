@@ -4717,6 +4717,7 @@
             detail: step.detail || "",
             state: step.state || "running",
             skill: step.skill || "",
+            door: step.door === true,
           });
           if (step.skill) {
             noteSkills(id, [step.skill], `step:${turn.startedAt}:${step.id}`);
@@ -5481,7 +5482,7 @@
           // an agent session runs on the agent API door, whose steps the
           // progress log replaces.
           const steps = (turn.steps || []).filter(
-            (s) => !gatewayDoor() || String(s.id).startsWith("door#"),
+            (s) => !gatewayDoor() || s.door,
           );
           const sig = JSON.stringify(steps);
           if (sig !== p.lastStepsSig) {

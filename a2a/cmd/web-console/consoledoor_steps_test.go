@@ -88,7 +88,7 @@ func TestADoorStepFrameIsOneStepEvent(t *testing.T) {
 	if got := strings.Join(names, ","); got != "status,status,step,reply" {
 		t.Fatalf("events = %s", got)
 	}
-	want := map[string]any{"id": "door#1", "kind": "tool", "title": "kubectl_get", "detail": "List pods in kube-system", "state": "done", "tool": "kubectl_get"}
+	want := map[string]any{"id": "door#1", "kind": "tool", "title": "kubectl_get", "detail": "List pods in kube-system", "state": "done", "tool": "kubectl_get", "door": true}
 	if fmt.Sprint(step) != fmt.Sprint(want) {
 		t.Fatalf("step = %v, want %v", step, want)
 	}
@@ -97,18 +97,20 @@ func TestADoorStepFrameIsOneStepEvent(t *testing.T) {
 	}
 }
 
-// A step naming another turn's frame is not this turn's; one naming no frame
-// is, as with status lines. Its detail is cut to a status line's length.
+// A step naming another turn's frame, or none, is not this turn's: the
+// gateway names the turn's frame on every step frame. Its detail is cut to a
+// status line's length.
 func TestADoorStepForAnotherTurnIsDropped(t *testing.T) {
 	long := strings.Repeat("x", statusLineRunes+40)
 	_, steps, _ := stepsOf(t, func(in consoleInFrame) []consoleOutFrame {
 		other := doorStep(in, "not_yours", "another turn's step", 0)
 		other.InReplyTo = "someone-elses-frame"
-		unnamed := doorStep(in, "kubectl_logs", long, 0)
+		unnamed := doorStep(in, "unnamed", "a step naming no frame", 0)
 		unnamed.InReplyTo = ""
 		return []consoleOutFrame{
 			other,
 			unnamed,
+			doorStep(in, "kubectl_logs", long, 0),
 			{MessageID: "r-1", Kind: "result", InReplyTo: in.MessageID, Text: "done"},
 		}
 	})
@@ -232,18 +234,17 @@ func pageStepsHarness(t *testing.T) string {
 const nowSeconds = () => 100; const renderMarkdown = (s) => s; const skillPillHtml = () => "";
 const el = () => ({ hidden: true, innerHTML: "", innerText: "", offsetWidth: 0, classList: { add() {}, remove() {} } });
 const p = { id: "s1", line: el(), stepsEl: el(), logEl: el(), streamEl: el(), lastStatus: "", lastStepsSig: "", lastLogSig: "", lastDelta: "" };
-const pending = { centre: p, side: null };
-` + pageJS(t, "escapeHtml", "renderStepsHtml", "formatStatusWithTimer", "statusChanged")
+const pending = { centre: p, side: null }; const noteSkills = () => {}; const refreshSkillsBars = () => {};
+` + pageJS(t, "escapeHtml", "renderStepsHtml", "formatStatusWithTimer", "statusChanged", "addStep")
 }
 
 // Under the console door the page shows a turn's steps again, beside its
 // progress log, and a step's text is never markup.
 func TestPageDoorTurnShowsItsSteps(t *testing.T) {
 	script := pageStepsHarness(t) + `
-inflight.s1 = { status: "working", startedAt: 90, lastEventAt: 99, deltaText: "", log: ["⏳ checking"],
-  steps: [{ id: "door#1", kind: "tool", title: "kubectl_get", detail: "<img src=x onerror=alert(1)>", state: "done" },
-    { id: "door#2", kind: "tool", title: "<img src=y onerror=alert(2)>", state: "done" }] };
-statusChanged("s1");
+inflight.s1 = { status: "working", startedAt: 90, lastEventAt: 99, deltaText: "", log: ["⏳ checking"], steps: [] };
+addStep("s1", { id: "door#1", kind: "tool", title: "kubectl_get", detail: "<img src=x onerror=alert(1)>", state: "done", door: true });
+addStep("s1", { id: "door#2", kind: "tool", title: "<img src=y onerror=alert(2)>", state: "done", door: true });
 console.log(JSON.stringify([p.stepsEl.hidden, p.logEl.hidden, p.stepsEl.innerHTML.includes("kubectl_get"),
   p.stepsEl.innerHTML.includes("<img"), p.stepsEl.innerHTML.includes("&lt;img src=x"), p.stepsEl.innerHTML.includes("&lt;img src=y")]));`
 	if got, want := runPageJS(t, script), "[false,false,true,false,true,true]"; got != want {
@@ -252,9 +253,10 @@ console.log(JSON.stringify([p.stepsEl.hidden, p.logEl.hidden, p.stepsEl.innerHTM
 	// With the console door on, a turn on an agent session still runs on the
 	// agent API door: its Hermes step rows stay hidden, as before #9350.
 	script = pageStepsHarness(t) + `
-inflight.s1 = { status: "working", startedAt: 90, lastEventAt: 99, deltaText: "", log: ["Running kubectl_get"],
-  steps: [{ id: "kubectl_get#1", kind: "tool", title: "Running kubectl_get", state: "running" }] };
-statusChanged("s1");
+inflight.s1 = { status: "working", startedAt: 90, lastEventAt: 99, deltaText: "", log: ["Running kubectl_get"], steps: [] };
+addStep("s1", { id: "kubectl_get#1", kind: "tool", title: "Running kubectl_get", state: "running", tool: "kubectl_get" });
+// A Hermes tool named "door" numbers its rows door#1 too.
+addStep("s1", { id: "door#1", kind: "tool", title: "Running door", state: "running", tool: "door" });
 console.log(JSON.stringify([p.stepsEl.hidden, p.stepsEl.innerHTML.includes("kubectl_get")]));`
 	if got, want := runPageJS(t, script), "[true,false]"; got != want {
 		t.Fatalf("agent session under the door: [steps hidden, rows rendered] = %s, want %s", got, want)

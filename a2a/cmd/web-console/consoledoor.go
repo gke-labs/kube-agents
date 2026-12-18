@@ -194,6 +194,7 @@ func (s *doorSteps) take(f consoleOutFrame) {
 				Detail: clip(f.Step.Text, statusLineRunes),
 				State:  stepStateDone,
 				Tool:   tool,
+				Door:   true,
 			})
 		} else {
 			s.addNotShown(1)
@@ -223,7 +224,7 @@ func (s *doorSteps) note() {
 	}
 	s.noted = s.notShown
 	s.rowNoted = true
-	s.emit(stepEvent{ID: doorStepNoteID, Kind: stepKindNote, Title: s.noteTitle(), State: stepStateDone})
+	s.emit(stepEvent{ID: doorStepNoteID, Kind: stepKindNote, Title: s.noteTitle(), State: stepStateDone, Door: true})
 }
 
 func (s *doorSteps) noteTitle() string {
@@ -388,9 +389,9 @@ func (d *consoleDoor) turn(ctx context.Context, conversation, text, loginToken s
 				return f.Text, nil
 			}
 			return lastLine, nil
-		case f.Kind == consoleFrameKindStep && (f.InReplyTo == "" || f.InReplyTo == messageID):
-			// Like a status line, a step naming an earlier turn's frame
-			// is not this turn's.
+		case f.Kind == consoleFrameKindStep && f.InReplyTo == messageID:
+			// The gateway names the turn's frame on every step frame, so
+			// one naming another frame, or none, is not this turn's.
 			steps.take(f)
 		case f.Kind == "" && (f.InReplyTo == "" || f.InReplyTo == messageID):
 			// The conversation's output is mirrored to the newest turn's
