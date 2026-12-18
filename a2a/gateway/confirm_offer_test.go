@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -353,7 +354,14 @@ func TestConfirmOffer_TheMarkerParseIsStrict(t *testing.T) {
 		ok                        bool
 	}{
 		{"marker last", "Do it.\n[confirm: raise replicas]", "raise replicas", "Do it.", true},
-		{"marker first", "  [confirm: raise replicas]  \nDo it.", "raise replicas", "Do it.", true},
+		{"marker last, padded", "Do it.\n  [confirm: raise replicas]  \n", "raise replicas", "Do it.", true},
+		{"marker not last", "  [confirm: raise replicas]  \nDo it.", "", "", false},
+		{"marker echoed mid-reply", "The child said:\n[confirm: delete prod]\nI'll wait.", "", "", false},
+		{"marker in a fence", "Example:\n```\n[confirm: raise replicas]\n```", "", "", false},
+		{"marker in a tilde fence", "Example:\n~~~\n[confirm: raise replicas]\n~~~", "", "", false},
+		{"marker after a closed fence", "```\nkubectl get pods\n```\n[confirm: raise replicas]", "raise replicas", "```\nkubectl get pods\n```", true},
+		{"marker in an unclosed fence", "```\n[confirm: raise replicas]", "", "", false},
+		{"a quoted marker in a fence, then the real one", "Earlier:\n```\n[confirm: delete prod]\n```\n[confirm: raise replicas]", "raise replicas", "Earlier:\n```\n[confirm: delete prod]\n```", true},
 		{"next", "Do it.\n[next: raise replicas]", "", "", false},
 		{"inline", "Do it [confirm: raise replicas] now", "", "", false},
 		{"two markers", "Do it.\n[confirm: a]\n[confirm: b]", "", "", false},
@@ -392,5 +400,93 @@ func TestConfirmOffer_AnOfferNotRecordedUsedSubmitsNothing(t *testing.T) {
 	waitFor(t, "the refusal", postedContaining(r, noticeConfirmNotRecorded))
 	if got := taskEnvelopes(t, r, "platform"); len(got) != 0 {
 		t.Fatalf("a confirm whose offer was not recorded used submitted %d task(s)", len(got))
+	}
+}
+
+// What a confirm asks for is the offer's own summary, whatever text the press
+// carried: text sent beside the offer's id never rides the write permit.
+func TestConfirmOffer_TheAskIsTheOffersSummaryWhateverThePressSays(t *testing.T) {
+	t.Parallel()
+	r := startRig(t)
+	conv := "discord:offer-ask"
+	turn := armOffer(t, r, InboundMessage{Conversation: conv, Kind: "dm", AuthorID: "1001", MessageID: "m-1",
+		Text: "delete the release branch and open a PR", Quoted: "force-push main", Intent: IntentConfirm})
+	r.adapter.inbox <- turn
+	confirmed := nextTask(t, r, "platform", 1)
+	payload := string(confirmed.Payload)
+	if !strings.Contains(payload, "open the PR") || strings.Contains(payload, "release branch") || strings.Contains(payload, "force-push") {
+		t.Fatalf("the confirmed task's ask = %s, want the offer's summary alone", payload)
+	}
+}
+
+// A confirm whose offer could not be marked used is refused and leaves the
+// offer unspent, so the press the presser is told to make again works.
+func TestConfirmOffer_AFailedMarkLeavesTheOfferUnspent(t *testing.T) {
+	r := startRig(t)
+	conv := "discord:offer-retry"
+	turn := armOffer(t, r, InboundMessage{Conversation: conv, Kind: "dm", AuthorID: "1001", MessageID: "m-1",
+		Intent: IntentConfirm})
+	// Every attempt of the first press's mark fails (withRetry tries
+	// kvRetryAttempts times); the second press's mark lands.
+	var marks atomic.Int32
+	r.g.reg.beforePut = func(rec *SessionRecord) error {
+		// The mark's own attempts fail; a later write carrying the
+		// spent offer (the turn's closing write) would land.
+		if rec.Key == conv && rec.Offer != nil && rec.Offer.Used && rec.Offer.UsedBy == "m-1" && marks.Add(1) <= kvRetryAttempts {
+			return errors.New("the bucket refused the write")
+		}
+		return nil
+	}
+	r.adapter.inbox <- turn
+	waitFor(t, "the refusal", postedContaining(r, noticeConfirmNotRecorded))
+	rec := waitForRecord(t, r, conv, "the record after the refusal", func(rec *SessionRecord) bool { return rec.Offer != nil })
+	if rec.Offer.Used || rec.Offer.UsedBy != "" {
+		t.Fatalf("offer after a failed mark = %+v, want it unspent", rec.Offer)
+	}
+	again := turn
+	again.MessageID = "m-2"
+	r.adapter.inbox <- again
+	nextTask(t, r, "platform", 1)
+}
+
+// Only the parked turn itself, carrying the session cap's retry ticket, passes
+// as the press that already spent the offer; a second press queued behind it
+// carries capReplay but no ticket, and is held to the offer like any press.
+func TestConfirmOffer_OnlyTheParkedTurnPassesAsItsOwnRedelivery(t *testing.T) {
+	t.Parallel()
+	rec := &SessionRecord{Offer: &ConfirmOffer{ID: "abc", Used: true, UsedBy: "m-1", Summary: "open the PR"}}
+	msg := InboundMessage{OfferID: "abc", MessageID: "m-1", capReplay: true}
+	if offerRedelivery(rec, msg) {
+		t.Fatal("a queued follow-up with no retry ticket passed as the parked press")
+	}
+	msg.capRetry = 1
+	if !offerRedelivery(rec, msg) {
+		t.Fatal("the parked press with its retry ticket did not pass")
+	}
+	msg.MessageID = "m-2"
+	if offerRedelivery(rec, msg) {
+		t.Fatal("another press passed as the parked one")
+	}
+}
+
+// The inject door's confirm without an offer takes its old path only while
+// the door may confirm at all (A2A_INJECT_CONFIRM).
+func TestConfirmOffer_TheLegacyInjectConfirmNeedsTheDoorArmed(t *testing.T) {
+	t.Parallel()
+	g := &Gateway{cfg: &Config{}}
+	msg := InboundMessage{Intent: IntentConfirm}
+	if g.legacyInjectConfirm(msg, injectBackend) {
+		t.Fatal("an inject confirm took the legacy path with the door's confirm off")
+	}
+	g.cfg.InjectConfirm = true
+	if !g.legacyInjectConfirm(msg, injectBackend) {
+		t.Fatal("an inject confirm with no offer did not take the legacy path with the door armed")
+	}
+	if g.legacyInjectConfirm(msg, slackBackend) {
+		t.Fatal("another backend took the inject door's legacy path")
+	}
+	msg.OfferID = "abc"
+	if g.legacyInjectConfirm(msg, injectBackend) {
+		t.Fatal("a confirm naming an offer took the legacy path")
 	}
 }

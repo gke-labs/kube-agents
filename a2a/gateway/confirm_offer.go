@@ -90,8 +90,9 @@ func (o *ConfirmOffer) live(now time.Time) bool {
 	return o != nil && !o.Used && now.Before(o.Expires)
 }
 
-// parseConfirmMarker finds the one offer a reply carries: a line that is
-// exactly `[confirm: <summary>]`, surrounding blanks aside. It returns the
+// parseConfirmMarker finds the one offer a reply carries: its last line,
+// outside any fenced block, exactly `[confirm: <summary>]`, surrounding
+// blanks aside. It returns the
 // summary and the reply with that line taken out, and false, with the reply
 // as it was, when there is no marker line, more than one, or one whose
 // summary is empty, longer than confirmOfferSummaryMax, or holds a control
@@ -101,9 +102,20 @@ func (o *ConfirmOffer) live(now time.Time) bool {
 func parseConfirmMarker(text string) (summary, rest string, ok bool) {
 	lines := strings.Split(text, "\n")
 	at := -1
+	fenced := false
+	last := -1
 	for i, line := range lines {
 		t := strings.TrimSpace(line)
-		if !strings.HasPrefix(t, confirmMarkerOpen) || !strings.HasSuffix(t, confirmMarkerClose) {
+		if strings.HasPrefix(t, "```") || strings.HasPrefix(t, "~~~") {
+			fenced = !fenced
+			last = i
+			continue
+		}
+		if t != "" {
+			last = i
+		}
+		// A line inside a fenced block is quoted text, never an offer.
+		if fenced || !strings.HasPrefix(t, confirmMarkerOpen) || !strings.HasSuffix(t, confirmMarkerClose) {
 			continue
 		}
 		if at >= 0 {
@@ -112,7 +124,9 @@ func parseConfirmMarker(text string) (summary, rest string, ok bool) {
 		at = i
 		summary = strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(t, confirmMarkerOpen), confirmMarkerClose))
 	}
-	if at < 0 || !offerSummaryWellFormed(summary) {
+	// The marker is the reply's last line: one echoed from a child's reply or
+	// fetched text in the middle of the answer is not the agent's offer.
+	if at < 0 || at != last || fenced || !offerSummaryWellFormed(summary) {
 		return "", text, false
 	}
 	rest = strings.Join(append(lines[:at:at], lines[at+1:]...), "\n")
@@ -230,24 +244,28 @@ func confirmRefusal(rec *SessionRecord, msg InboundMessage, presser TaskRequeste
 // rec's offer, delivered again by the session cap's line
 // (session_cap_queue.go): the turn was parked after its press was
 // recorded, and its retry is that turn, not a second press. Only the
-// gateway sets capReplay, never an adapter.
+// gateway sets capReplay and capRetry, never an adapter; capRetry, set on
+// the parked turn alone, keeps a second press queued behind it (which
+// carries capReplay but no retry ticket) from passing as the first.
 func offerRedelivery(rec *SessionRecord, msg InboundMessage) bool {
 	o := rec.Offer
-	return msg.capReplay && o != nil && o.Used && msg.OfferID == o.ID && msg.MessageID != "" && o.UsedBy == msg.MessageID
+	return msg.capReplay && msg.capRetry != 0 && o != nil && o.Used && msg.OfferID == o.ID && msg.MessageID != "" && o.UsedBy == msg.MessageID
 }
 
 // admitConfirm holds a confirm (IntentConfirm, from any backend but the
 // console's frame) to its offer, and reports whether its turn may go on.
 // Admitted, the offer is marked used and the record written before the
 // turn is submitted, so a double press can't confirm twice; a record that
-// does not take the write admits nothing. A confirm whose text is empty (a
-// button's press carries none) asks for the offer's summary. Refused,
+// does not take the write admits nothing, and leaves the offer unspent. The
+// confirm asks for the offer's summary, whatever text it carried
+// (askForOffer). Refused,
 // nothing is submitted and nothing steered: the presser is told
 // noticeConfirmRefused, privately where the backend can (tellsRefusedPresser,
 // as a refused Stop press is on Google Chat), and in a plain post
 // otherwise.
 func (g *Gateway) admitConfirm(ctx context.Context, rec *SessionRecord, msg *InboundMessage, backend string) bool {
 	if offerRedelivery(rec, *msg) {
+		askForOffer(msg, rec.Offer)
 		return true
 	}
 	presser := TaskRequester{Backend: backend, Subject: requesterSubject(g.ps, backend, msg.AuthorID)}
@@ -259,15 +277,15 @@ func (g *Gateway) admitConfirm(ctx context.Context, rec *SessionRecord, msg *Inb
 	offer := rec.Offer
 	offer.Used, offer.UsedBy = true, msg.MessageID
 	if err := withRetry(kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
-		// Left spent in memory: the turn's own write at its end may land
-		// it, and an offer spent without a turn fails closed.
+		// Not spent: the press is refused and the presser told to press
+		// again, so the record the turn writes at its end must not carry
+		// the offer as used.
+		offer.Used, offer.UsedBy = false, ""
 		g.log.Error("confirm refused: the offer could not be marked used", "conversation", rec.Key, "offer", offer.ID, "err", err)
 		g.tellConfirmRefused(rec.Key, *msg, backend, noticeTurnNotStarted+noticeConfirmNotRecorded)
 		return false
 	}
-	if strings.TrimSpace(msg.Text) == "" && msg.Quoted == "" {
-		msg.Text = offer.Summary
-	}
+	askForOffer(msg, offer)
 	// The offer's task is on the "confirm offer recorded" line, beside the
 	// offer id; the turn this admits logs its own task at ingress.
 	g.log.Info("confirm admitted", "backend", backend, "conversation", rec.Key, "offer", offer.ID)
@@ -294,6 +312,13 @@ func (g *Gateway) tellConfirmRefused(conversation string, msg InboundMessage, ba
 // takes only with A2A_INJECT_CONFIRM on an eval install. It keeps its old path
 // until a persona emits the offer marker (PR 3), which makes an offer id
 // required there; a confirm that names an offer is always held to it.
-func legacyInjectConfirm(msg InboundMessage, backend string) bool {
-	return backend == injectBackend && msg.OfferID == ""
+func (g *Gateway) legacyInjectConfirm(msg InboundMessage, backend string) bool {
+	return g.cfg.InjectConfirm && backend == injectBackend && msg.OfferID == ""
+}
+
+// askForOffer makes a confirm's ask the offer's own summary, whatever text or
+// quote the press carried: what the presser confirms is what the agent
+// offered, never other text sent beside the offer's id.
+func askForOffer(msg *InboundMessage, offer *ConfirmOffer) {
+	msg.Text, msg.Quoted = offer.Summary, ""
 }
