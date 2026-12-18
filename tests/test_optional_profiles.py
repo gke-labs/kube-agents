@@ -757,6 +757,16 @@ class HelmHelpersProfileTest(unittest.TestCase):
         self.assertNotIn("delegates", spec)
         self.assertNotIn("clusterRef", spec)
 
+    def test_the_worker_image_ships_the_curator_client_for_bus_scripts(self):
+        # A helpers script whose entry opts in to the bus (spec.scripts[].bus,
+        # #9951) runs the curator client from the worker's PATH: the tools
+        # image's a2a/cmd/curator, built in the worker's build stage, copied
+        # root-owned, and covered by the image's license notices.
+        dockerfile = (_REPO_ROOT / "a2a" / "Dockerfile.worker").read_text(encoding="utf-8")
+        self.assertIn('go build -trimpath -ldflags="-w -s" -o /out/curator ./cmd/curator', dockerfile)
+        self.assertIn("COPY --from=build /out/curator /usr/local/bin/curator\n", dockerfile)
+        self.assertRegex(dockerfile, r"notices\.sh save \. /out/licenses [^\n]*\./cmd/curator")
+
     @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
     def test_enabled_sets_scripts_only_and_no_value_turns_it_off(self):
         # scriptsOnly makes the gateway refuse a prompt task (a chat turn, a
