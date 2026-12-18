@@ -1,0 +1,404 @@
+"""Tests for cluster_set.py, the merges' reader of the scope's cluster set (#10284 step 4)."""
+
+import argparse
+import copy
+import json
+import sys
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import cluster_set  # noqa: E402
+
+# The Go lib's own marshalled set (a2a/lib/scope_cluster_set_fixture_test.go
+# holds it byte-stable), shared so the two languages can't drift apart.
+REPO_ROOT = Path(__file__).resolve().parents[5]
+SHARED_FIXTURE = REPO_ROOT / "a2a" / "lib" / "testdata" / "scope-cluster-set.json"
+
+AT = "2026-12-18T10:00:00Z"
+AT_TIME = datetime(2026, 12, 18, 10, 0, 0, tzinfo=timezone.utc)
+
+
+def a_set():
+    """A valid set, as a document, for the refusal cases to break one way each."""
+    return {
+        "projects": [
+            {"project": "team-a", "at": AT, "complete": True, "clusters": [["us-central1-a", "prod"], ["us-east1", "prod"]]},
+            {"project": "team-b", "at": "2026-12-18T09:45:00Z", "complete": False, "clusters": [["europe-west1", "edge"]]},
+            {"project": "team-c", "complete": False, "clusters": []},
+        ],
+        "notCarried": ["team-z"],
+    }
+
+
+class ClusterSetTestCase(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        self.n = 0
+
+    def write(self, content) -> str:
+        """content (bytes, str, or a document to encode) in a new file; its path."""
+        self.n += 1
+        path = self.dir / f"set-{self.n}.json"
+        if isinstance(content, bytes):
+            path.write_bytes(content)
+        elif isinstance(content, str):
+            path.write_text(content)
+        else:
+            path.write_text(json.dumps(content))
+        return str(path)
+
+    def load(self, content):
+        path = self.write(content)
+        return cluster_set.load(path, environ={cluster_set.ENV_VAR: path})
+
+    def loaded(self, content) -> "cluster_set.ClusterSet":
+        cs = self.load(content)
+        self.assertIsNotNone(cs, "a valid set was refused")
+        return cs
+
+
+class LoadTest(ClusterSetTestCase):
+    def test_accepts_the_go_libs_shared_fixture(self):
+        path = str(SHARED_FIXTURE)
+        cs = cluster_set.load(path, environ={cluster_set.ENV_VAR: path})
+        self.assertIsNotNone(cs)
+        billing = cs.status("billing-prod")
+        self.assertEqual(billing, cluster_set.ProjectStatus(True, frozenset({("us-central1", "payments")}), AT, ""))
+        self.assertEqual(cs.status("data-eng").reason, cluster_set.REASON_INCOMPLETE)
+        self.assertEqual(cs.status("ml-research"), cluster_set.ProjectStatus(False, frozenset(), None, cluster_set.REASON_INCOMPLETE))
+        self.assertEqual(len(cs.status("web-frontend").clusters), 3)
+        self.assertEqual(cs.status("legacy-batch").reason, cluster_set.REASON_NOT_CARRIED)
+
+    def test_accepts_the_edges_the_go_validator_accepts(self):
+        cases = {
+            "an empty set": {"projects": []},
+            "an unknown empty set": {"unknown": True, "projects": []},
+            "63-character names": {"projects": [{"project": "a" * 63, "at": AT, "complete": True, "clusters": [["b" * 63, "c" * 63]]}]},
+            "a null at, complete and notCarried, as Go reads them": {
+                "projects": [{"project": "p", "at": None, "complete": None, "clusters": []}],
+                "notCarried": None,
+                "unknown": None,
+            },
+            "an empty at with no clusters": {"projects": [{"project": "p", "at": "", "complete": False, "clusters": []}]},
+            "fields Go doesn't know": {"projects": [], "extra": 1},
+            "exactly the cluster cap": {
+                "projects": [{"project": "p", "at": AT, "complete": True, "clusters": [["l", f"c-{i}"] for i in range(cluster_set.MAX_CLUSTERS)]}]
+            },
+        }
+        for name, doc in cases.items():
+            with self.subTest(name):
+                self.assertIsNotNone(self.load(doc))
+
+    def test_refuses_each_shape_the_go_validator_refuses(self):
+        def broken(fn):
+            doc = a_set()
+            fn(doc)
+            return doc
+
+        def project(i, **kw):
+            def fn(doc):
+                doc["projects"][i].update(kw)
+
+            return fn
+
+        def drop(i, key):
+            def fn(doc):
+                del doc["projects"][i][key]
+
+            return fn
+
+        cases = {
+            "not an object": [],
+            "no projects list": {"notCarried": []},
+            "a null projects list": {"projects": None},
+            "projects not a list": {"projects": {"team-a": {}}},
+            "a project entry not an object": broken(lambda d: d["projects"].append("team-d")),
+            "a project name with capitals": broken(project(0, project="Team-a")),
+            "a project name with an underscore": broken(project(0, project="team_a")),
+            "a project name starting with a dash": broken(project(0, project="-team-a")),
+            "a project name ending with a dash": broken(project(0, project="team-a-")),
+            "an empty project name": broken(project(0, project="")),
+            "a 64-character project name": broken(project(0, project="a" * 64)),
+            "a non-string project name": broken(project(0, project=7)),
+            "no project name": broken(drop(0, "project")),
+            "a project listed twice": broken(lambda d: d["projects"].insert(1, copy.deepcopy(d["projects"][0]))),
+            "projects out of order": broken(lambda d: d["projects"].reverse()),
+            "an at with an offset": broken(project(0, at="2026-12-18T10:00:00+00:00")),
+            "an at with fractions": broken(project(0, at="2026-12-18T10:00:00.000Z")),
+            "an at with a space": broken(project(0, at="2026-12-18 10:00:00Z")),
+            "an at with a lowercase z": broken(project(0, at="2026-12-18T10:00:00z")),
+            "an at not zero-padded": broken(project(0, at="2026-12-8T10:00:00Z")),
+            "an at on a day that isn't": broken(project(0, at="2026-02-30T10:00:00Z")),
+            "an at at second 60": broken(project(0, at="2026-12-31T23:59:60Z")),
+            "a non-string at": broken(project(0, at=1766052000)),
+            "complete with no at": broken(drop(0, "at")),
+            "clusters with no at": broken(lambda d: d["projects"][1].pop("at")),
+            "clusters with an empty at": broken(project(1, at="")),
+            "complete not a bool": broken(project(0, complete="true")),
+            "complete as a number": broken(project(0, complete=1)),
+            "no clusters list": broken(drop(2, "clusters")),
+            "a null clusters list": broken(project(2, clusters=None)),
+            "clusters not a list": broken(project(2, clusters={})),
+            "a pair of three": broken(project(0, clusters=[["us-east1", "prod", "x"]])),
+            "a pair of one": broken(project(0, clusters=[["us-east1"]])),
+            "a null pair": broken(project(0, clusters=[None])),
+            "a pair as an object": broken(project(0, clusters=[{"location": "us-east1", "name": "prod"}])),
+            "a pair with a number": broken(project(0, clusters=[["us-east1", 5]])),
+            "a pair with a bad location": broken(project(0, clusters=[["US-EAST1", "prod"]])),
+            "a pair with a bad name": broken(project(0, clusters=[["us-east1", "prod_1"]])),
+            "a cluster listed twice in a project": broken(project(0, clusters=[["us-east1", "prod"], ["us-east1", "prod"]])),
+            "past the cluster cap": {
+                "projects": [
+                    {"project": "p", "at": AT, "complete": True, "clusters": [["l", f"c-{i}"] for i in range(600)]},
+                    {"project": "q", "at": AT, "complete": True, "clusters": [["l", f"c-{i}"] for i in range(cluster_set.MAX_CLUSTERS - 600 + 1)]},
+                ]
+            },
+            "notCarried not a list": broken(lambda d: d.update(notCarried="team-z")),
+            "a non-string notCarried": broken(lambda d: d.update(notCarried=[3])),
+            "a bad notCarried name": broken(lambda d: d.update(notCarried=["Team-Z"])),
+            "notCarried named twice": broken(lambda d: d.update(notCarried=["team-z", "team-z"])),
+            "notCarried also listed": broken(lambda d: d.update(notCarried=["team-z", "team-b"])),
+            "unknown not a bool": broken(lambda d: d.update(unknown="false")),
+            "not JSON": "{\"projects\": [",
+            "NaN, which isn't JSON": "{\"projects\": [], \"x\": NaN}",
+            "trailing data": json.dumps(a_set()) + " []",
+        }
+        for name, content in cases.items():
+            with self.subTest(name):
+                self.assertIsNone(self.load(content))
+
+    def test_refuses_a_file_not_utf_8(self):
+        # Go would read the byte as U+FFFD; refusing is the safe side, and the
+        # worker writes the gateway's own (UTF-8) JSON.
+        self.assertIsNone(self.load(b"{\"projects\": [], \"x\": \"\xff\"}"))
+
+    def test_refuses_a_file_over_256_kib(self):
+        doc = json.dumps({"projects": []})
+        at_cap = doc + " " * (cluster_set.MAX_BYTES - len(doc))
+        self.assertIsNotNone(self.load(at_cap))
+        self.assertIsNone(self.load(at_cap + " "))
+
+    def test_refuses_a_missing_or_unreadable_file(self):
+        missing = str(self.dir / "absent.json")
+        self.assertIsNone(cluster_set.load(missing, environ={cluster_set.ENV_VAR: missing}))
+        directory = str(self.dir)
+        self.assertIsNone(cluster_set.load(directory, environ={cluster_set.ENV_VAR: directory}))
+
+    def test_ignores_a_path_that_isnt_the_env_vars(self):
+        path = self.write(a_set())
+        other = self.write(a_set())
+        self.assertIsNotNone(cluster_set.load(path, environ={cluster_set.ENV_VAR: path}))
+        self.assertIsNone(cluster_set.load(path, environ={}), "no env var: a typed path doesn't count")
+        self.assertIsNone(cluster_set.load(path, environ={cluster_set.ENV_VAR: other}), "another file than the worker's")
+        self.assertIsNone(cluster_set.load(path, environ={cluster_set.ENV_VAR: ""}))
+        self.assertIsNone(cluster_set.load(None, environ={cluster_set.ENV_VAR: path}), "path unset")
+        self.assertIsNone(cluster_set.load("", environ={cluster_set.ENV_VAR: ""}))
+
+    def test_never_raises(self):
+        for path in (None, "", 5, b"/x", object()):
+            with self.subTest(path=path):
+                self.assertIsNone(cluster_set.load(path, environ={cluster_set.ENV_VAR: path}))
+        self.assertIsNone(cluster_set.load("x", environ=None))
+
+
+class AddArgumentTest(unittest.TestCase):
+    def test_adds_cluster_set_unset_by_default(self):
+        parser = argparse.ArgumentParser()
+        cluster_set.add_argument(parser)
+        self.assertIsNone(parser.parse_args([]).cluster_set)
+        self.assertEqual(parser.parse_args(["--cluster-set", "/w/set.json"]).cluster_set, "/w/set.json")
+
+
+class StatusTest(ClusterSetTestCase):
+    def test_complete_only_when_listed_complete(self):
+        cs = self.loaded(a_set())
+        self.assertEqual(
+            cs.status("team-a"),
+            cluster_set.ProjectStatus(True, frozenset({("us-central1-a", "prod"), ("us-east1", "prod")}), AT, ""),
+        )
+
+    def test_each_not_complete_case_with_its_reason(self):
+        cs = self.loaded(a_set())
+        cases = {
+            "absent": ("team-q", cluster_set.REASON_NOT_LISTED),
+            "not carried": ("team-z", cluster_set.REASON_NOT_CARRIED),
+            "complete false": ("team-b", cluster_set.REASON_INCOMPLETE),
+            "admitted with no listing": ("team-c", cluster_set.REASON_INCOMPLETE),
+        }
+        for name, (project, reason) in cases.items():
+            with self.subTest(name):
+                st = cs.status(project)
+                self.assertFalse(st.complete)
+                self.assertEqual(st.reason, reason)
+        self.assertEqual(cs.status("team-b").clusters, frozenset({("europe-west1", "edge")}))
+        self.assertEqual(cs.status("team-b").at, "2026-12-18T09:45:00Z")
+
+    def test_an_unknown_set_completes_nothing(self):
+        doc = a_set()
+        doc["unknown"] = True
+        cs = self.loaded(doc)
+        for project in ("team-a", "team-b", "team-q", "team-z"):
+            with self.subTest(project):
+                st = cs.status(project)
+                self.assertFalse(st.complete)
+                self.assertEqual(st.reason, cluster_set.REASON_NO_SET)
+
+    def test_stale_past_max_age(self):
+        cs = self.loaded(a_set())
+        st = cs.status("team-a", now=AT_TIME + timedelta(hours=2), max_age=timedelta(hours=1))
+        self.assertFalse(st.complete)
+        self.assertEqual(st.reason, cluster_set.REASON_STALE)
+        self.assertEqual(st.at, AT)
+        self.assertTrue(cs.status("team-a", now=AT_TIME + timedelta(days=30)).complete, "no max_age: no bound of its own")
+
+    def test_the_max_age_edge(self):
+        cs = self.loaded(a_set())
+        max_age = timedelta(minutes=40)
+        at_edge = cs.status("team-a", now=AT_TIME + max_age, max_age=max_age)
+        self.assertTrue(at_edge.complete, "exactly max_age old is not older than it")
+        past = cs.status("team-a", now=AT_TIME + max_age + timedelta(seconds=1), max_age=max_age)
+        self.assertEqual((past.complete, past.reason), (False, cluster_set.REASON_STALE))
+        self.assertEqual(
+            cs.covers("team-a", [("us-central1-a", "prod"), ("us-east1", "prod")], now=AT_TIME + max_age + timedelta(seconds=1), max_age=max_age),
+            (False, cluster_set.REASON_STALE),
+        )
+        self.assertEqual(
+            cs.covers("team-a", [("us-central1-a", "prod"), ("us-east1", "prod")], now=AT_TIME + max_age, max_age=max_age),
+            (True, ""),
+        )
+
+    def test_a_naive_now_reads_as_utc(self):
+        cs = self.loaded(a_set())
+        naive = datetime(2026, 12, 18, 10, 40, 1)
+        self.assertEqual(cs.status("team-a", now=naive, max_age=timedelta(minutes=40)).reason, cluster_set.REASON_STALE)
+
+
+class CoversTest(ClusterSetTestCase):
+    def test_a_complete_project_fully_collected(self):
+        cs = self.loaded(a_set())
+        self.assertEqual(cs.covers("team-a", [("us-east1", "prod"), ("us-central1-a", "prod")]), (True, ""))
+        self.assertEqual(cs.covers("team-a", (c for c in [["us-east1", "prod"], ["us-central1-a", "prod"]])), (True, ""))
+
+    def test_one_listed_cluster_not_collected(self):
+        cs = self.loaded(a_set())
+        ok, why = cs.covers("team-a", [("us-east1", "prod")])
+        self.assertFalse(ok)
+        self.assertTrue(why.startswith(cluster_set.REASON_NOT_DELEGATED), why)
+        self.assertIn("1 of 2", why)
+        self.assertEqual(cs.covers("team-a", [])[1], cluster_set.REASON_NOT_DELEGATED + " (2 of 2 missing)")
+
+    def test_extra_collected_clusters_are_allowed(self):
+        cs = self.loaded(a_set())
+        collected = [("us-east1", "prod"), ("us-central1-a", "prod"), ("us-west1", "new-since-listing")]
+        self.assertEqual(cs.covers("team-a", collected), (True, ""))
+
+    def test_an_absent_project_is_not_listed_and_never_raises(self):
+        cs = self.loaded(a_set())
+        self.assertEqual(cs.covers("team-q", [("us-east1", "prod")]), (False, cluster_set.REASON_NOT_LISTED))
+
+    def test_a_not_complete_project_gives_its_reason(self):
+        cs = self.loaded(a_set())
+        self.assertEqual(cs.covers("team-b", [("europe-west1", "edge")]), (False, cluster_set.REASON_INCOMPLETE))
+        self.assertEqual(cs.covers("team-z", []), (False, cluster_set.REASON_NOT_CARRIED))
+
+    def test_an_unknown_set_covers_nothing(self):
+        doc = a_set()
+        doc["unknown"] = True
+        cs = self.loaded(doc)
+        self.assertEqual(cs.covers("team-a", [("us-east1", "prod"), ("us-central1-a", "prod")]), (False, cluster_set.REASON_NO_SET))
+
+
+class CoversAllTest(ClusterSetTestCase):
+    def test_true_only_when_every_project_is_covered(self):
+        doc = a_set()
+        doc["projects"][1]["complete"] = True
+        cs = self.loaded(doc)
+        collected = {"team-a": [("us-east1", "prod"), ("us-central1-a", "prod")], "team-b": [("europe-west1", "edge")]}
+        self.assertEqual(cs.covers_all(collected, projects=["team-b", "team-a"]), (True, ""))
+
+    def test_names_the_first_failing_project_in_sorted_order(self):
+        cs = self.loaded(a_set())
+        collected = {"team-a": [("us-east1", "prod"), ("us-central1-a", "prod")]}
+        self.assertEqual(
+            cs.covers_all(collected, projects=["team-z", "team-q", "team-b", "team-a"]),
+            (False, f"team-b: {cluster_set.REASON_INCOMPLETE}"),
+        )
+        self.assertEqual(
+            cs.covers_all({}, projects=["team-c", "team-a"]),
+            (False, f"team-a: {cluster_set.REASON_NOT_DELEGATED} (2 of 2 missing)"),
+            "a project missing from the mapping has nothing collected",
+        )
+
+    def test_passes_max_age_through(self):
+        cs = self.loaded(a_set())
+        collected = {"team-a": [("us-east1", "prod"), ("us-central1-a", "prod")]}
+        self.assertEqual(
+            cs.covers_all(collected, projects=["team-a"], now=AT_TIME + timedelta(hours=1), max_age=timedelta(minutes=40)),
+            (False, f"team-a: {cluster_set.REASON_STALE}"),
+        )
+
+
+class LocationsNamedTest(ClusterSetTestCase):
+    def test_two_listed_clusters_of_one_name(self):
+        cs = self.loaded(a_set())
+        self.assertEqual(cs.locations_named("team-a", "prod"), frozenset({"us-central1-a", "us-east1"}))
+        self.assertEqual(cs.locations_named("team-a", "edge"), frozenset())
+
+    def test_one_listed_cluster_of_a_name(self):
+        path = str(SHARED_FIXTURE)
+        cs = cluster_set.load(path, environ={cluster_set.ENV_VAR: path})
+        self.assertEqual(cs.locations_named("web-frontend", "canary"), frozenset({"us-east1-b"}))
+        self.assertEqual(cs.locations_named("web-frontend", "web"), frozenset({"asia-east1", "us-central1"}))
+
+    def test_empty_unless_the_project_is_complete(self):
+        cs = self.loaded(a_set())
+        self.assertEqual(cs.locations_named("team-b", "edge"), frozenset(), "an incomplete list attributes nothing")
+        self.assertEqual(cs.locations_named("team-q", "prod"), frozenset())
+        doc = a_set()
+        doc["unknown"] = True
+        self.assertEqual(self.loaded(doc).locations_named("team-a", "prod"), frozenset())
+
+
+class JudgeableTest(ClusterSetTestCase):
+    def test_the_creation_time_rule(self):
+        cs = self.loaded(a_set())  # team-a's at is 2026-12-18T10:00:00Z
+        cases = {
+            "Z, before": ("2026-12-18T09:59:59Z", True),
+            "Z, equal": ("2026-12-18T10:00:00Z", False),
+            "Z, after": ("2026-12-18T10:00:01Z", False),
+            "lowercase t and z": ("2026-12-18t09:59:59z", True),
+            "fractions, before": ("2026-12-18T09:59:59.999999999Z", True),
+            "fractions, just after": ("2026-12-18T10:00:00.000000001Z", False),
+            "fractions, equal": ("2026-12-18T10:00:00.000Z", False),
+            "GCE's offset, before": ("2026-12-18T01:59:59.123-08:00", True),
+            "an offset, equal": ("2026-12-18T02:00:00-08:00", False),
+            "an offset, after": ("2026-12-18T02:00:00.001-08:00", False),
+            "a positive offset, before": ("2026-12-18T15:29:59+05:30", True),
+            "a previous day": ("2026-12-17T23:00:00Z", True),
+        }
+        for name, (created, want) in cases.items():
+            with self.subTest(name):
+                self.assertIs(cs.judgeable("team-a", created), want)
+
+    def test_unparsable_is_never_judgeable(self):
+        cs = self.loaded(a_set())
+        for created in ("", "yesterday", "2026-12-18T09:59:59", "2026-12-18 09:59:59Z", "2026-12-18T09:59:59+0800",
+                        "2026-12-18T9:59:59Z", "2026-02-30T09:59:59Z", "2026-12-18T09:59:59.Z", "1766052000", None, 1766052000):
+            with self.subTest(created=created):
+                self.assertIs(cs.judgeable("team-a", created), False)
+
+    def test_needs_the_projects_at(self):
+        cs = self.loaded(a_set())
+        self.assertIs(cs.judgeable("team-q", "2020-01-01T00:00:00Z"), False, "absent")
+        self.assertIs(cs.judgeable("team-c", "2020-01-01T00:00:00Z"), False, "listed with no at")
+        self.assertIs(cs.judgeable("team-z", "2020-01-01T00:00:00Z"), False, "not carried")
+
+
+if __name__ == "__main__":
+    unittest.main()
