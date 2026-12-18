@@ -2182,6 +2182,17 @@ class TestTaskCredential(SubmittedPayloadTestCase):
         self.assertEqual(credential_proxy.REPO_READ_VCS_VERBS, credential_proxy_client.REPO_READ_VCS_VERBS)
         self.assertEqual(credential_proxy.VCS_ROUTE_PREFIX, credential_proxy_client.VCS_ROUTE)
 
+    def test_the_findings_read_routes_are_the_brokers(self):
+        # The client sends a report credential on the routes on which the
+        # broker's gate passes one to its findings rule, and on no other
+        # findings path: each method, each pattern and its flags, in order.
+        import credential_proxy
+
+        def routes(module):
+            return [(method, pattern.pattern, pattern.flags) for method, pattern in module.FINDINGS_READ_ROUTES]
+
+        self.assertEqual(routes(credential_proxy), routes(credential_proxy_client))
+
     FINDINGS_READ_PATHS = (
         "/v1/findings/ranked",
         "/v1/findings",

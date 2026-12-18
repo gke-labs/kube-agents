@@ -441,9 +441,9 @@ leave open:
   no `proxyToken`, except an `unattended` task a trigger started (and a claims-only or
   repository-read one, below): it gets a report credential, a
   `proxyToken` with no cluster that carries the trigger. The broker admits a report credential to
-  the audit-report routes and refuses it on every other route, `/v1/exec` included (#5619). The one exception is the seven
+  the audit-report routes and refuses it on every other route, `/v1/exec` included (#5619). One exception is the seven
   version-control read verbs, for a schedule the broker's table (`REPORT_VCS_READ_SCHEDULES`) lists on its profile; the table
-  ships empty. The worker sends a report credential only on the audit-report routes, on those read verbs, on the three proposal write verbs (`publish`, `proposal-create`, `proposal-update`) and on the four read routes of the findings queue ([`platform-as-profile-state-homes.md`](platform-as-profile-state-homes.md), "Broker verbs"); the broker refuses it today on those write verbs and on those findings routes. Its other calls
+  ships empty. The other is the four read routes of the findings queue, for a run of a built-in schedule whose profile is on the broker's read allowlist, which is empty by default ([`platform-as-profile-state-homes.md`](platform-as-profile-state-homes.md), "How the broker holds a read"). The worker sends a report credential only on the audit-report routes, on those read verbs, on those findings routes and on the three proposal write verbs (`publish`, `proposal-create`, `proposal-update`), which the broker refuses for it today, so its other calls
   go as a task with no `proxyToken`'s do.
   Both verifiers, the broker and the kube-proxy gate also read one more `proxyToken` with no
   cluster, a claims-only credential: `requester` and `interactive`, no permit, trigger or
