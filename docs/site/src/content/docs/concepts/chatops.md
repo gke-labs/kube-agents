@@ -306,7 +306,7 @@ The lines a card does post name the agent working it when the card has one, such
 
 Two moments get a message of their own with the flag on.
 
-When a card opens a pull request on GitHub, or a merge request on gitlab.com or on the GitLab host of your GitOps repository or one of your managed repositories, the thread gets it beside a green side bar. The message has **Open PR** (**Open MR** for a merge request) and **Files changed** buttons, once per pull or merge request in each thread, until the agent restarts.
+When a card opens a pull request on GitHub or Bitbucket Cloud (bitbucket.org), the thread gets it beside a green side bar. So does a merge request on gitlab.com or on the GitLab host of your GitOps repository or one of your managed repositories. The message has **Open PR** (**Open MR** for a merge request) and **Files changed** buttons, once per pull or merge request in each thread, until the agent restarts.
 
 It is posted as soon as the card's worker opens it, whatever the card goes on to say about it, under the pull request's title. When the worker's line naming it reaches the thread in the same update, it is posted under that line instead. A pull request opened outside a card's work, such as by a scheduled audit, is posted only when a progress note or report says it was opened.
 
