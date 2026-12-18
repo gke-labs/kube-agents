@@ -1122,11 +1122,15 @@ def record_roots(git: Git) -> tuple[list[str], bool]:
     # text, in the frontmatter grammar, and comments. Anything else (another key, which the curator's decode
     # must still read; a key in another case, which it matches; a value it might decode otherwise or fail
     # on) makes the roots uncertain.
+    # A line break other than LF, even inside a comment, starts a line both readers read and the lines below
+    # never see, as in the frontmatter grammar.
+    if _FM_NOT_LF.search(text) or "\ufffd" in text:
+        return ["knowledge"], True
     lines = _fm_lines(text)
     if not lines:
         return ["knowledge"], False
     m = re.fullmatch(r"paths:(?: (.*))?", lines[0])
-    if "\r" in text or "\t" in text or "\ufffd" in text or not m:
+    if not m:
         return ["knowledge"], True
     value, body = _fm_uncomment(m.group(1)), lines[1:]
     if value is None and not body:

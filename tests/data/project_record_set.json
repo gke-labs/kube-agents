@@ -1273,30 +1273,6 @@
       ]
     },
     {
-      "name": "a U+2028 inside an intent.yaml comment",
-      "files": {
-        "docs/decisions/DEC-2026-002.md": "---\ntype: decision\nid: DEC-2026-002\ntitle: Pin\nstatus: active\ndate: '2026-12-01'\nscope:\n  paths:\n  - apps/**\nsources:\n- type: pr\n  ref: acme/gitops#297\n---\n\nBody.\n"
-      },
-      "indexed": {
-        "DEC-2026-002": [
-          "active"
-        ]
-      },
-      "intent": "# note paths: [docs/decisions]\n"
-    },
-    {
-      "name": "a CR inside an intent.yaml comment",
-      "files": {
-        "docs/decisions/DEC-2026-002.md": "---\ntype: decision\nid: DEC-2026-002\ntitle: Pin\nstatus: active\ndate: '2026-12-01'\nscope:\n  paths:\n  - apps/**\nsources:\n- type: pr\n  ref: acme/gitops#297\n---\n\nBody.\n"
-      },
-      "indexed": {
-        "DEC-2026-002": [
-          "active"
-        ]
-      },
-      "intent": "# note\rpaths: [docs/decisions]\n"
-    },
-    {
       "name": "an indented U+00A0 line continues the title, outside the grammar",
       "files": {
         "knowledge/decision/DEC-2026-001.md": "---\ntype: decision\nid: DEC-2026-001\ntitle: Pin\n   \nstatus: active\ndate: '2026-12-01'\nscope:\n  paths:\n  - apps/**\nsources:\n- type: pr\n  ref: acme/gitops#297\n---\n\nBody.\n"
@@ -1309,6 +1285,54 @@
       "uncertain": [
         "DEC-2026-001"
       ]
+    },
+    {
+      "name": "a CR inside an intent.yaml comment hides a paths key",
+      "files": {
+        "knowledge/custom/DEC-2026-002.md": "---\ntype: decision\nid: DEC-2026-002\ntitle: Pin\nstatus: active\ndate: '2026-12-01'\nscope:\n  paths:\n  - apps/**\nsources:\n- type: pr\n  ref: acme/gitops#297\n---\n\nBody.\n"
+      },
+      "intent": "# note\rpaths: [knowledge/custom]\n",
+      "indexed": {
+        "DEC-2026-002": [
+          "active"
+        ]
+      },
+      "unknown": true
+    },
+    {
+      "name": "a U+2028 inside an intent.yaml comment hides a paths key",
+      "files": {
+        "knowledge/custom/DEC-2026-002.md": "---\ntype: decision\nid: DEC-2026-002\ntitle: Pin\nstatus: active\ndate: '2026-12-01'\nscope:\n  paths:\n  - apps/**\nsources:\n- type: pr\n  ref: acme/gitops#297\n---\n\nBody.\n"
+      },
+      "intent": "# note paths: [knowledge/custom]\n",
+      "indexed": {
+        "DEC-2026-002": [
+          "active"
+        ]
+      },
+      "unknown": true
+    },
+    {
+      "name": "a U+0085 inside an intent.yaml comment hides a paths key",
+      "files": {
+        "knowledge/custom/DEC-2026-002.md": "---\ntype: decision\nid: DEC-2026-002\ntitle: Pin\nstatus: active\ndate: '2026-12-01'\nscope:\n  paths:\n  - apps/**\nsources:\n- type: pr\n  ref: acme/gitops#297\n---\n\nBody.\n"
+      },
+      "intent": "# notepaths: [knowledge/custom]\n",
+      "indexed": {
+        "DEC-2026-002": [
+          "active"
+        ]
+      },
+      "unknown": true
+    },
+    {
+      "name": "a U+2028 inside an intent.yaml comment hides an infinite number after paths",
+      "files": {
+        "knowledge/custom/DEC-2026-002.md": "---\ntype: decision\nid: DEC-2026-002\ntitle: Pin\nstatus: active\ndate: '2026-12-01'\nscope:\n  paths:\n  - apps/**\nsources:\n- type: pr\n  ref: acme/gitops#297\n---\n\nBody.\n"
+      },
+      "intent": "paths: [knowledge/custom]\n# note weight: .inf\n",
+      "indexed": {},
+      "unknown": true
     }
   ]
 }
