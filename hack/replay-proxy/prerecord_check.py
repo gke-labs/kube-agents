@@ -431,9 +431,7 @@ class Check:
     def check_namespace(self) -> None:
         ns = self.args.namespace
         for kind in NAMESPACED_KINDS:
-            objs = self.items(kind, namespace=ns)
-            self._listed[(kind, ns)] = objs  # resolve_owner reads the same list
-            for obj in objs:
+            for obj in self.listed(kind, ns):  # the list owner lookups read too
                 obj.setdefault("metadata", {}).setdefault("namespace", ns)
                 if not (self.chart_owned(obj) or self.vouched(obj, self.chart_owned)):
                     self.findings.append(f"{ns}/{kind}/{obj['metadata']['name']} is neither the chart's nor vouched for "
@@ -519,10 +517,13 @@ class Check:
         for _ in range(MAX_OWNER_HOPS):  # bounded, so a looping chain ends
             if not refs:
                 return False
-            ref = refs[0]
-            owner = owners.get((OWNER_KINDS.get(ref.get("kind", ""), ""), meta["namespace"], ref.get("name", "")))
-            if owner is None:
+            # Every owner named must exist with the uid the reference names;
+            # the chain is followed through the first.
+            found = [owners.get((OWNER_KINDS.get(r.get("kind", ""), ""), meta["namespace"], r.get("name", "")))
+                     for r in refs]
+            if any(o is None or not r.get("uid") or o.get("uid") != r["uid"] for o, r in zip(found, refs)):
                 return False
+            owner = found[0]
             if GKE_ADDON_LABEL in (owner.get("labels") or {}):
                 # A controller with GKE's label still runs only GKE's images;
                 # a container added to its template is not GKE's.
@@ -593,7 +594,8 @@ class Check:
                 if (meta.get("labels") or {}).get(GKE_ADDON_LABEL) == GKE_ADDON_RECONCILE:
                     continue
                 owner_kind = next(k for k, r in OWNER_KINDS.items() if r == kind)
-                as_pod = {"metadata": {"namespace": ns, "ownerReferences": [{"kind": owner_kind, "name": meta["name"]}]},
+                as_pod = {"metadata": {"namespace": ns, "ownerReferences": [
+                    {"kind": owner_kind, "name": meta["name"], "uid": meta.get("uid")}]},
                           "spec": template.get("spec") or {}}
                 if not self.gke_managed(as_pod, owners):
                     reported[(kind, ns, meta["name"])] = (
@@ -713,7 +715,7 @@ class Check:
             if decl is None or live["spec"].get("selector") != decl["spec"].get("selector") or ports(live) != ports(decl):
                 self.findings.append(f"{ns}/service/{name} differs from the release's manifest")
         pods_by_deploy: Dict[str, List[Dict[str, Any]]] = {}
-        replicasets = {rs["metadata"]["name"]: rs for rs in self.items("replicasets", namespace=ns)}
+        replicasets = {rs["metadata"]["name"]: rs for rs in self.listed("replicasets", ns)}
         for pod in self.items("pods", namespace=ns):
             for ref in pod["metadata"].get("ownerReferences") or []:
                 rs = replicasets.get(ref.get("name")) if ref.get("kind") == "ReplicaSet" else None

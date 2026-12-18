@@ -136,6 +136,11 @@ class Cluster:
             return self.iam_exit, "", ""
         raise AssertionError(f"unexpected command {cmd}")
 
+    def agent_replicasets(self):
+        """The answer path's ReplicaSets, then any a test adds, in the agent namespace."""
+        return [{"metadata": {"name": d + "-rs", "ownerReferences": [{"kind": "Deployment", "name": d}]}}
+                for d in pc.ANSWER_DEPLOYMENTS] + self.namespaced["replicasets"]
+
     def kubectl(self, cmd, stdin):
         argv = [a for a in cmd[1:] if not a.startswith("--request-timeout")]
         ns = argv[argv.index("-n") + 1] if "-n" in argv else None
@@ -161,14 +166,14 @@ class Cluster:
         elif verb[1] == "deployment":
             out = self.live[("Deployment", verb[2])]
         elif verb[1] == "replicasets" and "-A" in argv:
-            out = {"items": self.other_replicasets + self.others["replicasets"]}
+            out = {"items": [dict(r, metadata=dict(r["metadata"], namespace=NS)) for r in self.agent_replicasets()]
+                   + self.other_replicasets + self.others["replicasets"]}
         elif verb[1] in ("statefulsets", "jobs", "cronjobs") and "-A" in argv:
             out = {"items": self.others[verb[1]]}
         elif verb[1].endswith("." + pc.CR_GROUP):
             out = {"items": self.custom.get(verb[1], [])}
         elif verb[1] == "replicasets":
-            out = {"items": [{"metadata": {"name": d + "-rs", "ownerReferences": [{"kind": "Deployment", "name": d}]}}
-                             for d in pc.ANSWER_DEPLOYMENTS] + self.namespaced["replicasets"]}
+            out = {"items": self.agent_replicasets()}
         elif verb[1] == "endpointslices" and "-l" in argv:
             svc = argv[argv.index("-l") + 1].split("=", 1)[1]
             out = {"items": self.slices.get(svc, [])}
@@ -715,7 +720,7 @@ class OwnerVouchesTest(_MismatchBase):
 
     def test_the_platform_agent_vouches_for_what_the_operator_made(self):
         cl = Cluster()
-        cl.custom["platformagents." + pc.CR_GROUP] = [labelled("platform-agent", CHART, uid="u-pa")]
+        cl.custom["platformagents." + pc.CR_GROUP] = [labelled("platform-agent", CHART)]
         cl.custom["platformagents." + pc.CR_GROUP][0]["metadata"]["uid"] = "u-pa"
         cl.namespaced["statefulsets"].append(labelled("platform-agent-shell",
                                                       owner={"kind": "PlatformAgent", "name": "platform-agent", "uid": "u-pa"}))
@@ -727,6 +732,26 @@ class OwnerVouchesTest(_MismatchBase):
         cl.namespaced["replicasets"] = [labelled("a", owner={"kind": "ReplicaSet", "name": "b"}),
                                         labelled("b", owner={"kind": "ReplicaSet", "name": "a"})]
         self.assert_mismatch(cl, "kubeagents-system/replicasets/a")
+
+    def test_each_list_is_read_once(self):
+        # The NetworkPolicy's owner lookup reads deployments before check_namespace reaches them.
+        cl = Cluster()
+        cl.namespaced["networkpolicies"].append(labelled("litellm-egress", owner={"kind": "Deployment", "name": "litellm"}))
+        cl.other_deployments.append(controller("Deployment", "web", "tools", {"containers": [{}]}))
+        reads = []
+        original = cl.kubectl
+
+        def counting(cmd, stdin):
+            argv = [a for a in cmd[1:] if not a.startswith("--request-timeout")]
+            resource = argv[argv.index("get") + 1] if "get" in argv else ""
+            if resource.endswith("s") and "-l" not in argv:  # lists, not one object or a label query
+                reads.append((resource, argv[argv.index("-n") + 1] if "-n" in argv else "-A" if "-A" in argv else ""))
+            return original(cmd, stdin)
+        cl.kubectl = counting
+        code, c = check(cl)
+        self.assertEqual((code, c.findings), (pc.EXIT_CLEAN, []))
+        repeated = sorted({r for r in reads if reads.count(r) > 1 and r[0] != "pods"})
+        self.assertEqual(repeated, [], reads)
 
     def test_a_reference_without_a_uid_vouches_for_nothing(self):
         cl = Cluster()
@@ -847,6 +872,28 @@ class ControllerTemplateTest(_MismatchBase):
                 self.assertEqual(code, pc.EXIT_MISMATCH)
                 self.assertTrue(any(f.startswith("replicasets tools/benign-old has") for f in c.findings), c.findings)
                 self.assertTrue(any(f.startswith("cronjobs tools/sniffer has") for f in c.findings), c.findings)
+
+    def test_gkes_label_is_reached_only_through_owners_that_match_by_uid(self):
+        # GKE's images, a host template, and a first owner naming anetd with the wrong uid.
+        gke_host = {"hostNetwork": True, "containers": [{"image": "gke.gcr.io/x:v1"}]}
+        refs = {"wrong uid first": [{"kind": "DaemonSet", "name": "anetd", "uid": "u-bogus"}],
+                "a bogus second owner": [{"kind": "DaemonSet", "name": "anetd"},
+                                         {"kind": "Deployment", "name": "gone", "uid": "u-gone"}]}
+        for case, owner_refs in refs.items():
+            with self.subTest(case=case):
+                cl = Cluster()
+                ds = controller("DaemonSet", "rider", "kube-system", gke_host)
+                ds["metadata"]["ownerReferences"] = owner_refs
+                cl.daemonsets.append(ds)
+                code, c = check(cl)
+                self.assertTrue(any(f.startswith("daemonsets kube-system/rider in a GKE namespace") for f in c.findings),
+                                c.findings)
+                cl = Cluster()
+                cl.all_pods.append({"metadata": {"name": "rider-x", "namespace": "kube-system",
+                                                 "ownerReferences": owner_refs}, "spec": gke_host})
+                code, c = check(cl)
+                self.assertTrue(any(f.startswith("pod kube-system/rider-x in a GKE namespace") for f in c.findings),
+                                c.findings)
 
     def test_a_daemonset_owned_by_gkes_own_daemonset_is_still_judged(self):
         # It names anetd with its real uid: check_daemonsets lets it through, the template check must not.
