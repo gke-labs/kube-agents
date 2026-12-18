@@ -80,6 +80,9 @@ func consoleStepTurn(rec *SessionRecord, taskID string) (string, bool) {
 		return "", false
 	}
 	ref, ok := rec.TaskRefFor(taskID)
+	// AskMessageID is what leaves a child and a wake out: only a task with
+	// no role is ever given one (startTaskWith). The Role check is belt and
+	// braces.
 	if !ok || ref.Role != "" || ref.Canceled || ref.AskMessageID == "" {
 		return "", false
 	}
@@ -123,6 +126,10 @@ func (g *Gateway) consoleStepPacerFor(conversation, taskID, correlationID, inRep
 	if p, ok := g.consoleSteps[taskID]; ok {
 		return p
 	}
+	// Defence in depth: the relay's own route check (applyEvent's
+	// sessionForTask) drops a retired task's straggler before it gets here,
+	// so this holds for any other caller (TestAStragglerAfterRetireLeaves-
+	// NoPacer calls relayConsoleSteps directly).
 	if g.taskSessions[taskID] != conversation {
 		return nil
 	}
@@ -135,6 +142,12 @@ func (g *Gateway) consoleStepPacerFor(conversation, taskID, correlationID, inRep
 			g.log.Warn("console step frame failed", "conversation", conversation, lib.LogKeyTask, taskID, correlationAttr(correlationID), "err", err)
 		}
 	})
+	if g.consoleStepNow != nil {
+		p.now = g.consoleStepNow
+	}
+	if g.consoleStepAfter != nil {
+		p.after = g.consoleStepAfter
+	}
 	if g.consoleSteps == nil {
 		g.consoleSteps = map[string]*consoleStepPacer{}
 	}

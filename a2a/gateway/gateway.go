@@ -693,6 +693,10 @@ type Gateway struct {
 	// consoleStepInterval, when positive, stands in for
 	// consoleStepFrameInterval (tests only); set before Run.
 	consoleStepInterval time.Duration
+	// consoleStepNow and consoleStepAfter, when set, stand in for the
+	// pacers' clock and window timer (tests only); set before Run.
+	consoleStepNow   func() time.Time
+	consoleStepAfter func(time.Duration, func()) stepTimer
 	// consoleSteps, guarded by mu, paces each console turn's step frames,
 	// by task id (console_step_frames.go).
 	consoleSteps map[string]*consoleStepPacer

@@ -390,6 +390,20 @@ func TestAStepFramesTitleIsScrubbedAndCut(t *testing.T) {
 		t.Fatalf("the title was not scrubbed: %s", raw)
 	}
 
+	// The tool name is scrubbed the same way.
+	data, err := json.Marshal(map[string]string{"tool": token, "title": "x"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	step, ok = consoleStepOf(lib.ArtifactActivity, lib.Part{Kind: "data", Data: data})
+	if !ok {
+		t.Fatal("no step")
+	}
+	raw, _, got = stepFrameOnWire(t, step)
+	if strings.Contains(string(raw), token) || !strings.Contains(got["tool"].(string), "[redacted]") {
+		t.Fatalf("the tool name was not scrubbed: %s", raw)
+	}
+
 	long := strings.Repeat("x", lib.ConsoleReadRunStepTextMax+1)
 	step, ok = consoleStepOf(lib.ArtifactActivity, hermesActivityEntry(t, long))
 	if !ok {
@@ -789,5 +803,85 @@ func TestAStoppingGatewayDropsHeldSteps(t *testing.T) {
 	time.Sleep(2 * consoleStepFrameInterval)
 	if steps := r.adapter.stepPosts(); len(steps) != 1 {
 		t.Fatalf("step frames = %+v, want the first alone: the held step went out after Run returned", steps)
+	}
+}
+
+// Each way the gateway cancels a console turn's task drops the step its
+// pacer holds at once: the window's end, which comes before the executor's
+// canceled terminal, sends nothing.
+func TestEveryCancelOfAConsoleTurnDropsItsHeldStep(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		cancel func(g *Gateway, ctx context.Context, rec *SessionRecord, taskID string)
+	}{
+		{"cancelTaskVoiced", func(g *Gateway, ctx context.Context, rec *SessionRecord, taskID string) {
+			if !g.cancelTaskVoiced(ctx, rec, Authority{}, false) {
+				t.Fatal("the cancel was not sent")
+			}
+		}},
+		{"cancelNamedTask", func(g *Gateway, ctx context.Context, rec *SessionRecord, taskID string) {
+			g.cancelNamedTask(ctx, rec, taskID, Authority{})
+		}},
+		{"cancelTreeNode", func(g *Gateway, ctx context.Context, rec *SessionRecord, taskID string) {
+			ref, _ := rec.TaskRefFor(taskID)
+			g.cancelTreeNode(ctx, rec, ref, Authority{}, false)
+		}},
+		{"cancelWaitingProfileParents", func(g *Gateway, ctx context.Context, rec *SessionRecord, taskID string) {
+			// The turn's task as a profile task waiting on a child.
+			for i := range rec.Tasks {
+				if rec.Tasks[i].ID == taskID {
+					rec.Tasks[i].Tier = "read"
+				}
+			}
+			rec.Tasks = append(rec.Tasks, TaskRef{ID: "t-child", Addressee: "kube-helper", Tier: "read", Role: taskRoleChild, ParentTaskID: taskID})
+			g.cancelWaitingProfileParents(ctx, rec, "t-child", Authority{})
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			clock := newFakeStepClock()
+			r := startRigOn(t, startServer(t).ClientURL(), nil, nil, func(g *Gateway) {
+				g.consoleStepNow, g.consoleStepAfter = clock.Now, clock.after
+			})
+			r.adapter.setTakesTerminals()
+			r.adapter.roster = []string{consoleAuthor}
+			conv := "console:tab-" + strings.ToLower(c.name)
+			r.adapter.inbox <- InboundMessage{Conversation: conv, Kind: "dm", Backend: consoleBackend, AuthorID: consoleAuthor, MessageID: "m1", Text: "go"}
+			origin := r.awaitTask(t, "platform")
+			exec := r.execFor(t, origin, "platform")
+			ctx := context.Background()
+			for _, title := range []string{"shown", "held"} {
+				if err := exec.PublishArtifact(ctx, activityArtifact(t, "terminal", title)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			waitFor(t, "the held step", func() bool {
+				r.g.mu.Lock()
+				p := r.g.consoleSteps[origin.TaskID]
+				r.g.mu.Unlock()
+				if p == nil {
+					return false
+				}
+				p.mu.Lock()
+				defer p.mu.Unlock()
+				return p.pending != nil
+			})
+			l := r.g.lockSession(conv)
+			l.Lock()
+			rec, err := r.g.reg.Get(ctx, conv)
+			if err != nil || rec == nil {
+				l.Unlock()
+				t.Fatal(err)
+			}
+			c.cancel(r.g, ctx, rec, origin.TaskID)
+			if ref, _ := rec.TaskRefFor(origin.TaskID); !ref.Canceled {
+				l.Unlock()
+				t.Fatal("the task is not marked canceled")
+			}
+			l.Unlock()
+			clock.advance(2 * consoleStepFrameInterval)
+			if steps := r.adapter.stepPosts(); len(steps) != 1 || steps[0].Step == nil || steps[0].Step.Text != "shown" {
+				t.Fatalf("step frames = %+v, want the first alone: the held step went out after the stop", steps)
+			}
+		})
 	}
 }
