@@ -1970,7 +1970,9 @@ def _reporter_argv(project: str, spec: str, report: str, state_dir: str) -> list
     ]
 
 
-def collect_upgrade_blocked(project: str, entries: list[dict], *, run: RunFn, deadline: float | None = None, now: datetime | None = None) -> None:
+def collect_upgrade_blocked(
+    project: str, entries: list[dict], *, run: RunFn, deadline: float | None = None, now: datetime | None = None, stamp: bool = True
+) -> list[str]:
     """§3.11 over one project's collected entries, in place.
 
     Run by `collect_fleet` as the second phase, after every project's ten
@@ -2002,7 +2004,10 @@ def collect_upgrade_blocked(project: str, entries: list[dict], *, run: RunFn, de
     instant plus the project's place in the 3.11 queue, in seconds, so that
     next week's order among the projects served this run follows this run's
     order rather than the listing; a direct caller that passes none gets
-    the clock.
+    the clock. Returns the `<location>/<name>` of each cluster a reporter
+    run was started for. A cluster child passes `stamp=False`: it writes no
+    `last-run.json`, and the parent's merge stamps from what it returns
+    (`cluster_record`, `merge_records`).
     """
     collected = [e for e in entries if e.get("outcome") == OUTCOME_COLLECTED]
     behind: list[dict] = []
@@ -2036,11 +2041,12 @@ def collect_upgrade_blocked(project: str, entries: list[dict], *, run: RunFn, de
             entry.setdefault("checks_not_applicable", []).append({"check": UPGRADE_BLOCKED_CHECK, "reason": NOT_APPLICABLE_NO_TARGET_REASON})
         else:
             behind.append(entry)
+    started: list[str] = []
     if not behind:
-        return
+        return started
     scratch = _scratch_dir()
     state_dir = _state_dir(project)
-    stamp = (now or datetime.now(timezone.utc)).strftime(LAST_RUN_STAMP_FORMAT)
+    stamp_text = (now or datetime.now(timezone.utc)).strftime(LAST_RUN_STAMP_FORMAT)
     try:
         os.makedirs(scratch, exist_ok=True)
     except OSError as exc:
@@ -2051,7 +2057,7 @@ def collect_upgrade_blocked(project: str, entries: list[dict], *, run: RunFn, de
         log(f"{project}: cannot prepare {scratch} ({exc}); upgrade-blocked unavailable there")
         for entry in behind:
             _unevaluated(entry, UNEVALUATED_SCRATCH_FORMAT.format(path=scratch, error=str(exc)[:UNEVALUATED_REPORT_MESSAGE_CHARS]), ran=False)
-        return
+        return started
     # One reporter run per behind cluster, with `--cluster` naming it: the
     # reporter reads nothing else in the project, and the recorded command on
     # the entry is the invocation that graded it (and stays short however many
@@ -2107,8 +2113,9 @@ def collect_upgrade_blocked(project: str, entries: list[dict], *, run: RunFn, de
         # Stamped when the reporter was started, graded or not: a run that
         # fails every week still yields its turn. A cluster the budget skipped
         # keeps its stamp and leads next week.
-        last_run[spec] = stamp
+        last_run[spec] = stamp_text
         stamped = True
+        started.append(spec)
         try:
             _join_readiness(project, [entry], recorded, result, pending, output, timeout)
         except Exception as exc:  # noqa: BLE001 -- a malformed report must not cost the project its ten metadata checks or 3.12
@@ -2129,8 +2136,9 @@ def collect_upgrade_blocked(project: str, entries: list[dict], *, run: RunFn, de
             # outcome discards it, so no later run finds it.
             with contextlib.suppress(OSError):
                 os.unlink(pending)
-    if stamped:
+    if stamped and stamp:
         _write_last_run(state_dir, project, last_run)
+    return started
 
 
 def _join_readiness(project: str, behind: list[dict], argv: list[str], result: Run, report: str, output: str, timeout: int) -> None:
@@ -2869,12 +2877,14 @@ def collect_system_crd_webhooks(
             )
 
 
-def collect_project(project: str, *, run: RunFn, now: datetime) -> list[dict]:
+def collect_project(project: str, *, run: RunFn, now: datetime, only: tuple[str, str] | None = None) -> list[dict]:
     """The ten metadata checks over one project: `clusters list`, one
     `get-server-config` per location, and the per-cluster reads. 3.11 is not
     here; `collect_fleet` runs it as a second phase once every project's
     metadata is in, so a reporter can never hold a worker a project is
-    waiting for."""
+    waiting for. `only`, a `(location, name)`, is a cluster child's
+    (`cluster_record`): the listing is narrowed to that one cluster before
+    anything else is read, so the location, region and MIG reads are its own."""
     argv = ["gcloud", "container", "clusters", "list", "--project", project, "--format", "json"]
     parsed, result = run_and_gate(argv, run=run)
     if parsed is None:
@@ -2891,6 +2901,8 @@ def collect_project(project: str, *, run: RunFn, now: datetime) -> list[dict]:
         # document has to account for, and §6 turns that into a coverage gap.
         return [_gate_failed_project(project, f"clusters list rc={result.rc}: {_stderr_excerpt(result)}")]
     parsed = declared_scope.drop_excluded(project, parsed)
+    if only is not None:
+        parsed = [c for c in parsed if isinstance(c, dict) and ((c.get("location") or c.get("zone") or ""), c.get("name")) == only]
     # rc 0 and a warning that some zones did not answer: the clusters that came
     # back are collected, and the project also gets its `gate-failed` row, the
     # only thing that stops the missing ones reading as absent.
@@ -3072,6 +3084,28 @@ def collect_project(project: str, *, run: RunFn, now: datetime) -> list[dict]:
     return entries + shortfall
 
 
+def _upgrade_blocked_crashed(project: str, entries: list[dict], exc: BaseException) -> None:
+    """3.11 raised for `project`: every collected cluster it had not yet
+    disposed of is unevaluated, once. A declaration or a grade the crash left
+    behind stands, and no cluster is left without the check in any field."""
+    log(f"{project}: upgrade-blocked crashed ({exc!r}); unevaluated on the clusters it had not reached")
+    for entry in entries:
+        if entry.get("outcome") == OUTCOME_COLLECTED and not _has_disposition(entry):
+            _unevaluated(entry, UNEVALUATED_PHASE_CRASHED.format(error=type(exc).__name__), ran=False)
+
+
+def _system_crd_webhooks_crashed(project: str, entries: list[dict], exc: BaseException) -> None:
+    """3.13 raised for `project`: as `_upgrade_blocked_crashed`, for its check."""
+    log(f"{project}: {SYSTEM_CRD_WEBHOOK_CHECK} crashed ({exc!r}); unevaluated on the clusters it had not reached")
+    for entry in entries:
+        if entry.get("outcome") == OUTCOME_COLLECTED and not _has_check_disposition(entry, SYSTEM_CRD_WEBHOOK_CHECK):
+            _unevaluated_check(
+                entry,
+                SYSTEM_CRD_WEBHOOK_CHECK,
+                SYSTEM_CRD_UNEVALUATED_PHASE_CRASHED.format(error=type(exc).__name__),
+            )
+
+
 def collect_fleet(project: str | None = None, *, run: RunFn = default_run, max_workers: int | None = None, now: datetime | None = None) -> dict:
     max_workers = max_workers or broker_admission.sweep_width()
     now = now or datetime.now(timezone.utc)
@@ -3124,13 +3158,7 @@ def collect_fleet(project: str | None = None, *, run: RunFn = default_run, max_w
             try:
                 future.result()
             except Exception as exc:  # noqa: BLE001 -- 3.11 must not cost a project its other ten checks
-                log(f"{projects[index]}: upgrade-blocked crashed ({exc!r}); unevaluated on the clusters it had not reached")
-                # Every collected cluster 3.11 had not yet disposed of, once:
-                # a declaration or a grade the crash left behind stands, and
-                # no cluster is left without the check in any field.
-                for entry in results[index]:
-                    if entry.get("outcome") == OUTCOME_COLLECTED and not _has_disposition(entry):
-                        _unevaluated(entry, UNEVALUATED_PHASE_CRASHED.format(error=type(exc).__name__), ran=False)
+                _upgrade_blocked_crashed(projects[index], results[index], exc)
         # Phase 3: 3.13 (`upgrade-system-crd-webhook-block`) over every project's
         # collected clusters running or targeting GKE >= 1.35, reusing Phase 2's
         # least-recently-served project order so a tight budget rotates across weeks.
@@ -3143,14 +3171,7 @@ def collect_fleet(project: str | None = None, *, run: RunFn = default_run, max_w
             try:
                 future.result()
             except Exception as exc:  # noqa: BLE001 -- 3.13 must not cost a project its other twelve checks
-                log(f"{projects[index]}: {SYSTEM_CRD_WEBHOOK_CHECK} crashed ({exc!r}); unevaluated on the clusters it had not reached")
-                for entry in results[index]:
-                    if entry.get("outcome") == OUTCOME_COLLECTED and not _has_check_disposition(entry, SYSTEM_CRD_WEBHOOK_CHECK):
-                        _unevaluated_check(
-                            entry,
-                            SYSTEM_CRD_WEBHOOK_CHECK,
-                            SYSTEM_CRD_UNEVALUATED_PHASE_CRASHED.format(error=type(exc).__name__),
-                        )
+                _system_crd_webhooks_crashed(projects[index], results[index], exc)
 
     entries = [entry for group in results for entry in group]
     enrich_entries_with_diagnosis_insights(entries, run=run, deadline=deadline, max_workers=max_workers)
@@ -3502,13 +3523,144 @@ def _gate_failed_cluster(target: str, error: str) -> dict:
     return {"name": target, "project": project, "location": location, "outcome": OUTCOME_GATE_FAILED, "error": error[:ERROR_EXCERPT_CHARS]}
 
 
+
+# The underscored fields the per-cluster steps read and the sweep's
+# `attach_fleet_spread` drops; a child drops them once its own steps are done.
+_PER_CLUSTER_PRIVATE_FIELDS = ("_in_flight", "_channel", "_target_version", "_dns_endpoint")
+
+
+def _private_fields(entry: dict) -> dict | None:
+    """The inputs of the two fleet passes, taken off a collected entry, or
+    None for an entry the passes do not read. The entry is left as the sweep
+    prints it once the passes have run: no underscored field."""
+    if entry.get("outcome") != OUTCOME_COLLECTED:
+        return None
+    private = {key: str(entry.pop(f"_{key}", "") or "") for key in RECORD_PRIVATE_KEYS}
+    for key in _PER_CLUSTER_PRIVATE_FIELDS:
+        entry.pop(key, None)
+    return private
+
+
+def cluster_record(
+    project: str,
+    location: str,
+    cluster: str,
+    *,
+    run: RunFn = default_run,
+    now: datetime | None = None,
+    config_connector: str | bool = False,
+    started: float | None = None,
+) -> dict:
+    """One cluster's record, for the parent's merge (unsealed: `seal_record`).
+
+    The sweep's own steps for this cluster alone, in the sweep's order:
+    `collect_project` narrowed to it, 3.11's one reporter run (`stamp=False`:
+    the child writes no `last-run.json`), 3.13, the DiagnosisInsight
+    enrichment for its location, and, when `config_connector` is
+    `kcc_health.read_reason`'s answer, the Config Connector read `main` makes
+    after a sweep. Every step ends inside the child's own budget, measured
+    from `started` (`kcc_health.run_deadline`), not the sweep's fleet budgets:
+    one cluster has one reporter run, of at most `READINESS_TIMEOUT_S`. A
+    cluster the listing does not return, or a project whose listing fails, is
+    a record with no entry and the reason."""
+    started = time.monotonic() if started is None else started
+    now = now or datetime.now(timezone.utc)
+    deadline = kcc_health.run_deadline(started)
+    target = target_name(project, location, cluster)
+    body = _empty_record(project, target)
+    body["config_connector_read"] = config_connector
+    refused = declared_scope.override_error(project)
+    if refused:
+        body["error"] = refused[:ERROR_EXCERPT_CHARS]
+        return body
+    try:
+        entries = collect_project(project, run=run, now=now, only=(location, cluster))
+    except Exception as exc:  # noqa: BLE001 -- see crashed_entries
+        entries = crashed_entries(project, exc)
+    mine = [e for e in entries if e.get("name") == target]
+    if not mine:
+        # The project's own row, when its listing failed or came back short;
+        # a zone that did not answer is another cluster's loss when this one
+        # came back, and then this branch is not taken.
+        lost = next((e for e in entries if e.get("outcome") == OUTCOME_GATE_FAILED), None)
+        body["error"] = (lost["error"] if lost else f"`clusters list --project {project}` did not return {location}/{cluster}")[:ERROR_EXCERPT_CHARS]
+        return body
+    entry = mine[0]
+    try:
+        body["reporter_started"] = bool(collect_upgrade_blocked(project, [entry], run=run, deadline=deadline, now=now, stamp=False))
+    except Exception as exc:  # noqa: BLE001 -- 3.11 must not cost the cluster its other checks
+        _upgrade_blocked_crashed(project, [entry], exc)
+    try:
+        collect_system_crd_webhooks(project, [entry], run=run, deadline=deadline)
+    except Exception as exc:  # noqa: BLE001 -- 3.13 must not cost the cluster its other checks
+        _system_crd_webhooks_crashed(project, [entry], exc)
+    enrich_entries_with_diagnosis_insights([entry], run=run, deadline=deadline, max_workers=1)
+    if config_connector:
+        kcc_health.annotate_manifest({"clusters": [entry]}, deadline=deadline, mapper=map, kinds=kcc_health.CONTAINER_KINDS)
+    body["private"] = _private_fields(entry)
+    body["entry"] = entry
+    return body
+
+
+def _fitted_record(body: dict) -> tuple[dict, str]:
+    """A record over RECORD_MAX_CHARS cut to fit, and its line. The
+    candidates' `excerpt` text goes first, marked `excerpts_dropped`: the
+    manifest digest does not read it (manifest_delta.VOLATILE_CANDIDATE_KEYS),
+    and the merge restores nothing. Then the cluster's entry, as
+    RECORD_TOO_LARGE_ERROR, which the merge reports as the cluster's gap."""
+    fits = []
+    entry = body["entry"]
+    if isinstance(entry, dict) and entry.get("candidates"):
+        cut_entry = {**entry, "candidates": [{**c, "excerpt": ""} for c in entry["candidates"]]}
+        fits.append({**body, "entry": cut_entry, "excerpts_dropped": True})
+    fits.append({**body, "entry": None, "private": None, "reporter_started": False, "excerpts_dropped": False, "error": RECORD_TOO_LARGE_ERROR})
+    for candidate in fits:
+        line = seal_record(candidate)
+        if len(line) <= RECORD_MAX_CHARS:
+            return candidate, line
+    return fits[-1], seal_record(fits[-1])
+
+
+def _print_cluster_record(args: argparse.Namespace) -> int:
+    """`--cluster-record`: one cluster's record, printed by the process that
+    read it, so no file a model writes stands between the read and the line."""
+    started = time.monotonic()
+    # default_run read here, not bound at definition, so a test's patch holds.
+    body = cluster_record(
+        args.project, args.location, args.cluster, run=default_run,
+        config_connector=kcc_health.read_reason(args.config_connector, AUDIT_ID), started=started,
+    )
+    line = seal_record(body)
+    if len(line) > RECORD_MAX_CHARS:
+        log(
+            f"WARNING: {body['target']}: the record is {len(line)} characters, over the {RECORD_MAX_CHARS} a "
+            f"child's result carries; printing one cut to fit (excerpts first, then the entry)"
+        )
+        body, line = _fitted_record(body)
+    print(line)
+    if body["error"]:
+        log(f"WARNING: {body['error']}")
+        return 1
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--project", help="single project to audit (on an install with a declared scope, one the fleet_scope tool lists, passed with its collector_args); omit to sweep --scope-projects when given, else run §1's project discovery")
     fleet_scope_args.add_scope_arguments(parser)
     kcc_health.add_flag(parser)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--cluster-record", action="store_true", help="profile work: read the one cluster --project, --location and --cluster name and print its record for the parent's merge, instead of a manifest")
+    parser.add_argument("--location", help="with --cluster-record: the cluster's location")
+    parser.add_argument("--cluster", help="with --cluster-record: the cluster's name")
     args = parser.parse_args(argv)
+    if args.cluster_record and not (args.project and args.location and args.cluster):
+        parser.error("--cluster-record needs --project, --location and --cluster")
+    if (args.location or args.cluster) and not args.cluster_record:
+        parser.error("--location and --cluster go with --cluster-record")
     declared_scope.set(args.scope_projects, args.scope_unread, args.scope_exclude_clusters)
+    if args.cluster_record:
+        return _print_cluster_record(args)
     # The Config Connector reads below end inside a budget measured from here.
     started = time.monotonic()
     manifest = collect_fleet(args.project)

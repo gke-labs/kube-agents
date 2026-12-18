@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Tests for patch_readiness.py, the security-patch-orchestrator collector."""
 
+import contextlib
 import errno
 import io
 import json
@@ -4869,6 +4870,304 @@ class ClusterRecordShapeTest(unittest.TestCase):
     def test_a_line_longer_than_a_result_carries_is_refused(self):
         self.assertEqual(pr.RECORD_MAX_CHARS, 60 * 1024)
         self.assertEqual(pr.parse_record("x" * (pr.RECORD_MAX_CHARS + 1))[2], "the record is longer than a child's result can carry")
+
+
+class SplitFleet:
+    """A two-project fleet every collector path reads from the same answers:
+    the full sweep (`collect_fleet`), one child per cluster
+    (`cluster_record`), and so the parent's merge (`merge_records`).
+
+    alpha/us-central1/lag    two minors behind its channel's default: 3.1's
+                             master-behind, 3.11 blocked by a budget (a
+                             reporter run), a DiagnosisInsight on it, and the
+                             3.3 laggard
+    alpha/us-east1/quiet     current, Pub/Sub off (3.10, which gets the
+                             incumbent topic's note), and a surge pool short of
+                             its regional quota (3.12)
+    beta/us-central1/edge    current, the one cluster publishing to TOPIC (the
+                             3.10 incumbent), the newest minor of the 3.3
+                             spread, and a webhook guarding the system CRD (3.13)
+    beta/us-central1/fresh   PROVISIONING: out of scope
+    """
+
+    CURRENT = "1.35.8-gke.1796000"
+    BEHIND = "1.33.5-gke.100"
+    TOPIC = "projects/beta/topics/gke-upgrade-notifications"
+    INSIGHT = "projects/1/locations/us-central1/insightTypes/google.container.DiagnosisInsight/insights/wh-lag"
+    PROJECTS = ("alpha", "beta")
+
+    def __init__(self, listings=None):
+        self.listings = listings if listings is not None else self.default_listings()
+        self.issued: list[list[str]] = []
+        self.unmodelled: list[str] = []
+        # One kubeconfig directory for every path, so the recorded 3.13
+        # commands, which name it, are the same in each.
+        self._kubeconfigs = tempfile.TemporaryDirectory(prefix="patch-split-kc-")
+        self.kubeconfigs = Path(self._kubeconfigs.name)
+
+    def close(self):
+        self._kubeconfigs.cleanup()
+
+    @classmethod
+    def default_listings(cls):
+        surge = pool(
+            "surge-pool", cls.CURRENT, initialNodeCount=1,
+            config={"imageType": "COS_CONTAINERD", "machineType": "c3-standard-176"},
+            upgradeSettings={"strategy": "SURGE", "maxSurge": 1, "maxUnavailable": 0},
+        )
+        return {
+            "alpha": [
+                cluster("lag", "us-central1", master=cls.BEHIND),
+                cluster("quiet", "us-east1", master=cls.CURRENT, node_pools=[surge], notificationConfig={"pubsub": {"enabled": False}}),
+            ],
+            "beta": [
+                cluster("edge", "us-central1", master=cls.CURRENT, notificationConfig={"pubsub": {"enabled": True, "topic": cls.TOPIC}}),
+                cluster("fresh", "us-central1", master=cls.CURRENT, status="PROVISIONING"),
+            ],
+        }
+
+    def run(self, argv, **kwargs):
+        argv = list(argv)
+        self.issued.append(argv)
+        joined = " ".join(argv)
+        if argv[:3] == ["gcloud", "config", "get-value"]:
+            return run_of(0, f"{sorted(self.listings)[0]}\n")
+        if argv[:3] == ["gcloud", "projects", "list"]:
+            return run_of(0, "".join(f"{p}\n" for p in sorted(self.listings)))
+        if "clusters list" in joined:
+            return run_of(0, json.dumps(self.listings.get(argv[argv.index("--project") + 1], [])))
+        if "get-server-config" in joined:
+            return run_of(0, json.dumps(server_config(default=self.CURRENT, valid_versions=[self.BEHIND, self.CURRENT])))
+        if "regions describe" in joined:
+            region = argv[4]
+            quotas = [{"metric": "C3_CPUS", "limit": 300.0, "usage": 176.0}] if region == "us-east1" else []
+            return run_of(0, json.dumps({"quotas": quotas}))
+        if "instance-groups managed list" in joined:
+            return run_of(0, "[]")
+        if argv[:4] == ["gcloud", "recommender", "insights", "list"]:
+            where = (argv[argv.index("--project") + 1], argv[argv.index("--location") + 1])
+            insights = []
+            if where == ("alpha", "us-central1"):
+                insights = [DiagnosisInsightCorroborationTest()._insight(self.INSIGHT, "K8S_ADMISSION_WEBHOOK_UNAVAILABLE", "lag")]
+            return run_of(0, json.dumps(insights))
+        if REPORTER_NEEDLE in joined:
+            spec = argv[argv.index("--cluster") + 1]
+            location, name = spec.split("/")
+            member = UpgradeBlockedTest.member(name, pdbs=[UpgradeBlockedTest.BUDGET], location=location)
+            with open(argv[argv.index("--output") + 1], "w", encoding="utf-8") as handle:
+                json.dump({"members": [member], "errors": [], "narrowed_to": [spec]}, handle)
+            return run_of(0)
+        if "get-credentials" in argv:
+            return pr.Run(argv, 0, "", "", 0.01)
+        if "--raw" in argv:
+            kubeconfig = (kwargs.get("env") or {}).get("KUBECONFIG", "")
+            raw_path = argv[argv.index("--raw") + 1]
+            items = []
+            if "_edge_" in kubeconfig and "validatingwebhookconfigurations" in raw_path:
+                items = [SystemCrdWebhookCheckTest._seeded_crd_gate()]
+            return pr.Run(argv, 0, json.dumps({"items": items, "metadata": {}}), "", 0.01)
+        if "crd" in argv:
+            return pr.Run(argv, 0, json.dumps(SystemCrdWebhookCheckTest._established_crd()), "", 0.01)
+        self.unmodelled.append(joined)
+        return run_of(1, "", f"unmodelled: {joined}")
+
+    def targets(self):
+        return sorted(
+            pr.target_name(project, c["location"], c["name"])
+            for project, clusters in self.listings.items()
+            for c in clusters
+        )
+
+    def kc(self):
+        import collect as _collect
+
+        return mock.patch.object(_collect, "KUBECONFIG_DIR", self.kubeconfigs)
+
+    def sweep(self):
+        with self.kc():
+            return pr.collect_fleet(None, run=self.run, now=NOW)
+
+    def record(self, target):
+        project, location, name = target.split("/")
+        with self.kc():
+            return pr.cluster_record(project, location, name, run=self.run, now=NOW)
+
+    def results(self, targets=None):
+        """Each target's child result: its sealed record in some prose."""
+        return [(t, f"Done.\n{pr.seal_record(self.record(t))}\n") for t in (targets or self.targets())]
+
+
+class SplitCase(unittest.TestCase):
+    """A scratch directory per test, as the parent's and the children's own,
+    and the declared scope reset after it."""
+
+    def setUp(self):
+        self.scratch = tempfile.TemporaryDirectory(prefix="patch-split-")
+        self.addCleanup(self.scratch.cleanup)
+        env = mock.patch.dict(os.environ, {pr.SCRATCH_DIR_ENV: self.scratch.name})
+        env.start()
+        self.addCleanup(env.stop)
+        self.addCleanup(pr.declared_scope.set, None, None)
+        self.fleet = SplitFleet()
+        self.addCleanup(self.fleet.close)
+
+    def last_run_path(self, project):
+        return Path(self.scratch.name) / pr.READINESS_STATE_SUBDIR / project / pr.READINESS_LAST_RUN_FILE
+
+    def child_main(self, target, *extra, cap=None):
+        """`patch_readiness.py --cluster-record` for `target`: its stdout and rc."""
+        project, location, name = target.split("/")
+        out = io.StringIO()
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(self.fleet.kc())
+            stack.enter_context(mock.patch.object(pr, "default_run", self.fleet.run))
+            if cap is not None:
+                stack.enter_context(mock.patch.object(pr, "RECORD_MAX_CHARS", cap))
+            stack.enter_context(redirect_stdout(out))
+            stack.enter_context(redirect_stderr(io.StringIO()))
+            rc = pr.main(["--cluster-record", "--project", project, "--location", location, "--cluster", name, *extra])
+        return out.getvalue(), rc
+
+
+class ClusterRecordChildTest(SplitCase):
+    """The child: the sweep's own steps for one cluster, one record out."""
+
+    LAG = "alpha/us-central1/lag"
+
+    def test_the_child_s_entry_is_the_cluster_s_before_the_fleet_passes(self):
+        body = self.fleet.record(self.LAG)
+        self.assertEqual(self.fleet.unmodelled, [])
+        self.assertIsNone(body["error"])
+        entry = body["entry"]
+        self.assertEqual(entry["name"], self.LAG)
+        self.assertFalse([k for k in entry if k.startswith("_")])
+        checks = {c["check"] for c in entry["candidates"]}
+        # 3.1 and 3.11, with the DiagnosisInsight on the 3.11 hit; 3.3 is the merge's.
+        self.assertIn("master-behind", checks)
+        self.assertIn(pr.UPGRADE_BLOCKED_CHECK, checks)
+        self.assertNotIn("fleet-spread", checks)
+        blocked = next(c for c in entry["candidates"] if c["check"] == pr.UPGRADE_BLOCKED_CHECK)
+        self.assertEqual(blocked[pr.CORROBORATION_KEY]["insight"], SplitFleet.INSIGHT)
+        self.assertIn(pr.SYSTEM_CRD_WEBHOOK_CHECK, {c["check"] for c in entry["commands"]})
+        self.assertEqual(
+            body["private"],
+            {"master_version": SplitFleet.BEHIND, "status": "RUNNING", "notification_topic": "", "bare_name": "lag"},
+        )
+        self.assertIs(body["reporter_started"], True)
+        self.assertEqual(pr.parse_record(pr.seal_record(body)[len(pr.CLUSTER_RECORD_PREFIX):])[2], "")
+
+    def test_the_child_reads_only_its_own_cluster(self):
+        self.fleet.record("alpha/us-east1/quiet")
+        issued = self.fleet.issued
+        self.assertEqual([a for a in issued if "get-server-config" in a], [
+            ["gcloud", "container", "get-server-config", "--location", "us-east1", "--project", "alpha", "--format", "json"],
+        ])
+        self.assertEqual([a[4] for a in issued if a[:4] == ["gcloud", "compute", "regions", "describe"]], ["us-east1"])
+        self.assertEqual([a[4] for a in issued if "get-credentials" in a], ["quiet"])
+        self.assertFalse([a for a in issued if REPORTER_NEEDLE in " ".join(a)])
+        # quiet holds no candidate a DiagnosisInsight corroborates, so none is read.
+        self.assertEqual([a for a in issued if a[:4] == ["gcloud", "recommender", "insights", "list"]], [])
+        self.assertEqual(self.fleet.unmodelled, [])
+
+    def test_the_child_writes_no_stamp(self):
+        body = self.fleet.record(self.LAG)
+        self.assertTrue(body["reporter_started"])
+        self.assertFalse(self.last_run_path("alpha").exists())
+        self.assertEqual(self.fleet.record("alpha/us-east1/quiet")["reporter_started"], False)
+
+    def test_an_out_of_scope_cluster_is_recorded_as_the_sweep_records_it(self):
+        body = self.fleet.record("beta/us-central1/fresh")
+        self.assertEqual(body["entry"]["outcome"], pr.OUTCOME_OUT_OF_SCOPE)
+        self.assertEqual((body["private"], body["reporter_started"]), (None, False))
+        sweep = {e["name"]: e for e in self.fleet.sweep()["clusters"]}
+        self.assertEqual(body["entry"], sweep["beta/us-central1/fresh"])
+
+    def test_a_cluster_the_listing_does_not_return_is_a_record_with_an_error(self):
+        body = self.fleet.record("alpha/us-central1/gone")
+        self.assertEqual((body["entry"], body["private"], body["reporter_started"]), (None, None, False))
+        self.assertIn("did not return us-central1/gone", body["error"])
+        self.assertEqual(pr.parse_record(pr.seal_record(body)[len(pr.CLUSTER_RECORD_PREFIX):])[2], "")
+
+    def test_a_project_whose_listing_fails_is_the_cluster_s_error(self):
+        def run(argv, **kwargs):
+            if "clusters" in argv and "list" in argv:
+                return run_of(1, "", "PERMISSION_DENIED: container.clusters.list")
+            return self.fleet.run(argv, **kwargs)
+
+        with self.fleet.kc():
+            body = pr.cluster_record("alpha", "us-central1", "lag", run=run, now=NOW)
+        self.assertIsNone(body["entry"])
+        self.assertIn("PERMISSION_DENIED", body["error"])
+
+    def test_the_record_is_printed_on_the_script_s_own_stdout(self):
+        """dev-1's verbatim-results entry pins the line `patch_readiness.py
+        --cluster-record` printed, so the script prints it, alone on its line,
+        and nothing else on stdout."""
+        out, rc = self.child_main(self.LAG)
+        self.assertEqual(rc, 0)
+        self.assertTrue(out.startswith(pr.CLUSTER_RECORD_PREFIX))
+        self.assertEqual(out.count("\n"), 1)
+        [text] = pr.record_lines(out)
+        body, claimed, reason = pr.parse_record(text)
+        self.assertEqual((claimed, reason), (self.LAG, ""))
+        self.assertEqual(out, pr.seal_record({k: v for k, v in body.items() if k != "digest"}) + "\n")
+        self.assertTrue(body["reporter_started"])
+        self.assertFalse(self.last_run_path("alpha").exists())
+
+    def test_a_record_over_the_cap_drops_the_excerpts_first(self):
+        full, _ = self.child_main(self.LAG)
+        out, rc = self.child_main(self.LAG, cap=len(full.strip()) - 1)
+        self.assertEqual(rc, 0)
+        [text] = pr.record_lines(out)
+        self.assertLess(len(out.strip()), len(full.strip()))
+        with mock.patch.object(pr, "RECORD_MAX_CHARS", len(full.strip()) - 1):
+            body, _, reason = pr.parse_record(text)
+        self.assertEqual(reason, "")
+        self.assertIs(body["excerpts_dropped"], True)
+        self.assertTrue(body["entry"]["candidates"])
+        self.assertEqual({c["excerpt"] for c in body["entry"]["candidates"]}, {""})
+        [full_text] = pr.record_lines(full)
+        whole = json.loads(full_text)["entry"]
+        self.assertEqual(
+            [{k: v for k, v in c.items() if k != "excerpt"} for c in body["entry"]["candidates"]],
+            [{k: v for k, v in c.items() if k != "excerpt"} for c in whole["candidates"]],
+        )
+
+    def test_an_entry_still_over_the_cap_is_the_cluster_s_gap(self):
+        out, rc = self.child_main(self.LAG, cap=600)
+        self.assertEqual(rc, 1)
+        [text] = pr.record_lines(out)
+        self.assertLessEqual(len(out.strip()), 600)
+        with mock.patch.object(pr, "RECORD_MAX_CHARS", 600):
+            body, _, reason = pr.parse_record(text)
+        self.assertEqual(reason, "")
+        self.assertEqual((body["entry"], body["private"], body["error"], body["reporter_started"]), (None, None, pr.RECORD_TOO_LARGE_ERROR, False))
+
+    def test_the_config_connector_read_is_the_child_s_own(self):
+        seen = []
+
+        def annotate(manifest, **kwargs):
+            seen.append([e["name"] for e in manifest["clusters"]])
+            for entry in manifest["clusters"]:
+                entry[pr.kcc_health.UNREAD_FIELD] = "not read here"
+
+        with self.fleet.kc(), mock.patch.object(pr.kcc_health, "annotate_manifest", annotate):
+            body = pr.cluster_record("alpha", "us-central1", "lag", run=self.fleet.run, now=NOW, config_connector=pr.kcc_health.READ_BY_FLAG)
+        self.assertEqual(seen, [[self.LAG]])
+        self.assertEqual(body["config_connector_read"], pr.kcc_health.READ_BY_FLAG)
+        self.assertEqual(body["entry"][pr.kcc_health.UNREAD_FIELD], "not read here")
+        self.assertEqual(pr.parse_record(pr.seal_record(body)[len(pr.CLUSTER_RECORD_PREFIX):])[2], "")
+        self.assertIs(self.fleet.record(self.LAG)["config_connector_read"], False)
+
+    def test_the_child_s_flags_go_together(self):
+        for argv in (
+            ["--cluster-record", "--project", "alpha"],
+            ["--cluster-record", "--location", "us-central1", "--cluster", "lag"],
+            ["--location", "us-central1"],
+            ["--cluster", "lag"],
+        ):
+            with self.subTest(argv=argv), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                pr.main(argv)
 
 if __name__ == "__main__":
     unittest.main()
