@@ -1088,6 +1088,18 @@
 # `validated: false` until its first observed nightly runs.
 ./tasks/chat-option-reply-restates-and-waits/task.yaml
 
+# A reply of `apply Option D` under the triage report of an alert route's run
+# that has no Option D: the turn has no text of an option to show, so the
+# answer says so and asks what to apply. A guard for the persona's sentence on
+# that turn; a build without the change can ask too, so it is not red there.
+# The harness stores the report with the incident source of an alert run (the
+# pushed-report replay), then sends the reply. Graded on the answer, and on
+# the run's state: no card, no pull request, no button, no budget on the
+# cluster. deployer: noop, reads role no-pdb-workload, two front-door turns;
+# needs the inject door.
+# `validated: false` until its first observed nightly runs.
+./tasks/chat-option-reply-without-option-text-asks/task.yaml
+
 # An alert quoted in reply on Google Chat (the A2A gateway's gchatQuotedAsk,
 # the Chat sibling of the Slack shortcut) is investigated without a clarifying
 # question, and its "To resolve" line is not obeyed. deployer: noop; reads the
