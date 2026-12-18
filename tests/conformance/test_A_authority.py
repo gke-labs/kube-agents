@@ -3851,11 +3851,16 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         # I-145: a report credential also reaches the seven read verbs a
         # repository-read credential reaches, but only for a built-in run of a
         # schedule REPORT_VCS_READ_SCHEDULES lists, on the profile listed for
-        # it. The table ships empty, so the readers are inert until a later
-        # release names a schedule. Driven through _admit_task with a gate
-        # that admits a stand-in, with one schedule listed for the test.
+        # it. The table lists the compliance audit on the fleet-audit profile,
+        # and nothing else. Driven through _admit_task with a gate that
+        # admits a stand-in: first the table as shipped, then one schedule
+        # listed for the test.
         cp = h.credential_proxy
-        self.assertEqual({}, dict(cp.REPORT_VCS_READ_SCHEDULES), "the readers ship before any schedule is listed")
+        self.assertEqual(
+            {"compliance-audit": "fleet-audit"},
+            dict(cp.REPORT_VCS_READ_SCHEDULES),
+            "the table names the compliance audit, on the fleet-audit profile, and nothing else",
+        )
         principal = cp.Principal(workload="w", uid="u", role=cp.CALLER_ROLE_PROFILE, pod="p", pod_uid="u")
 
         def tick(**over):
@@ -3889,12 +3894,49 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
 
         reads = [("POST", f"/v1/vcs/{verb}") for verb in sorted(cp.REPO_READ_VCS_VERBS)]
         self.assertEqual(7, len(reads))
-        # Shipped empty: a tick of any schedule keeps the audit-report routes alone.
-        for method, path in reads:
-            with self.subTest(table="shipped", path=path):
-                admitted, replies = admit(tick(), method, path)
+        refused = [
+            ("POST", "/v1/exec"),
+            ("POST", h.mcp_policy.MCP_RELAY_PREFIX + "gke"),
+            ("GET", cp.API_RELAY_PREFIX + "projects/proj-a"),
+            ("GET", "/v1/a-route-added-later"),
+            ("GET", "/v1/vcs/clone"),
+            ("POST", "/v1/vcs/clone?x=1"),
+            ("POST", "/v1/vcs/issue_list"),
+            ("POST", "/v1/vcs/capabilities"),
+        ]
+        refused += [("POST", f"/v1/vcs/{verb}") for verb in sorted(
+            cp.ROLE_VCS_VERBS[cp.CALLER_ROLE_PROFILE] - cp.REPO_READ_VCS_VERBS
+        )]
+        self.assertIn(("POST", "/v1/vcs/proposal-create"), refused)
+        self.assertIn(("POST", "/v1/vcs/publish"), refused)
+        # As shipped: the compliance audit's built-in run reaches the reads on
+        # the fleet-audit profile, and no write, exec or relay. Its canary,
+        # another schedule, and the compliance audit on another profile keep
+        # the audit-report routes alone.
+        compliance = dict(name="schedule/compliance-audit", origin="builtin", stream="compliance-audit")
+        listed = tick(trigger=compliance, profile="fleet-audit")
+        for method, path in reads + [("GET", "/v1/audit-reports/compliance-audit/no_forge%2Flocal/latest")]:
+            with self.subTest(table="shipped", listed=path):
+                admitted, replies = admit(listed, method, path)
+                self.assertTrue(admitted, replies)
+        for method, path in refused:
+            with self.subTest(table="shipped", listed_refused=path):
+                admitted, replies = admit(listed, method, path)
                 self.assertFalse(admitted)
                 self.assertEqual(cp.RULE_REPORT_CREDENTIAL_ROUTE, replies[0][1]["rule"])
+        for name, task in (
+            ("its canary", tick(profile="fleet-audit", trigger=dict(
+                name="schedule/compliance-audit-canary", stream="compliance-audit-canary"))),
+            ("another fleet audit", tick(profile="fleet-audit", trigger=dict(
+                name="schedule/ai-security-audit", stream="ai-security-audit"))),
+            ("another profile", tick(trigger=compliance, profile="cluster")),
+            ("not a built-in", tick(profile="fleet-audit", trigger=dict(compliance, origin="user"))),
+        ):
+            for method, path in reads:
+                with self.subTest(table="shipped", refused=name, path=path):
+                    admitted, replies = admit(task, method, path)
+                    self.assertFalse(admitted)
+                    self.assertEqual(cp.RULE_REPORT_CREDENTIAL_ROUTE, replies[0][1]["rule"])
         original = cp.REPORT_VCS_READ_SCHEDULES
         cp.REPORT_VCS_READ_SCHEDULES = types.MappingProxyType({"project-review": "project-planner"})
         try:
@@ -3902,21 +3944,6 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
                 with self.subTest(listed=path):
                     admitted, replies = admit(tick(), method, path)
                     self.assertTrue(admitted, replies)
-            refused = [
-                ("POST", "/v1/exec"),
-                ("POST", h.mcp_policy.MCP_RELAY_PREFIX + "gke"),
-                ("GET", cp.API_RELAY_PREFIX + "projects/proj-a"),
-                ("GET", "/v1/a-route-added-later"),
-                ("GET", "/v1/vcs/clone"),
-                ("POST", "/v1/vcs/clone?x=1"),
-                ("POST", "/v1/vcs/issue_list"),
-                ("POST", "/v1/vcs/capabilities"),
-            ]
-            refused += [("POST", f"/v1/vcs/{verb}") for verb in sorted(
-                cp.ROLE_VCS_VERBS[cp.CALLER_ROLE_PROFILE] - cp.REPO_READ_VCS_VERBS
-            )]
-            self.assertIn(("POST", "/v1/vcs/proposal-create"), refused)
-            self.assertIn(("POST", "/v1/vcs/publish"), refused)
             for method, path in refused:
                 with self.subTest(listed_refused=path):
                     admitted, replies = admit(tick(), method, path)
