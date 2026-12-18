@@ -1194,8 +1194,10 @@ pod, where every opening typed turn carries the newest; a report the gateway sto
 bucket outlives a gateway restart
 (`taskId` absent; `spec-chatops-gateway.md`, "Proactive posts"). `incidentSource` is the incident
 source of the run that posted the report: `a2a-alert` (`lib.IncidentSourceAlert`) on the post of an
-alert route's run, and absent on each other report, from a gateway from before the field, and on a
-report that the gateway reads back from a row stored before the field (a row lives 14 days). The
+alert route's run, and on a report that the inject door planted with the mark of such a post
+(`alertRun`, `spec-chatops-gateway.md`). It is absent on each other report, from a gateway from
+before the field, and on a report that the gateway reads back from a row stored before the field
+(a row lives 14 days). The
 gateway keeps it with the report, in memory and on the stored row, so each turn that carries the
 report carries it. It is the word that the stored incident row of a new alert thread has, and the two
 can differ: a reply of an alert run in a thread recorded with no source, and a thread delivery of an

@@ -138,6 +138,12 @@ CANCEL_SUFFIX = "/cancel"
 # mints, and answers with that ``root`` (:mod:`planted_report`). A door without
 # the eval route answers the path as unknown.
 PLANT_REPORT_SUFFIX = "/plant-report"
+# The plant's optional mark (``plantReportRequest.AlertRun`` in
+# ``a2a/gateway/inject_plant.go``): with ``{PLANT_ALERT_RUN_FIELD: true}`` beside
+# the text, the door plants the report as the post of an alert route's run, and
+# its answer has the same field. A door from before the mark drops the key and
+# answers without it, so the answer says if the plant has the mark.
+PLANT_ALERT_RUN_FIELD = "alertRun"
 
 # The bearer credential the door requires on every request. There is no
 # unauthenticated mode: the gateway refuses to arm the door without a token,

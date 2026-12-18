@@ -175,6 +175,11 @@ door drops the key, and the click is then a typed turn, which is a steer while a
 report with no task running. Without `running:`, the click is the conversation's first turn, and its answer is the
 deliverable. Cards the conversation's session filed are then waited out before the checks run, as a first turn's
 are, and a click that starts no task is infrastructure.
+An optional `incident_source: a2a-alert` line plants the report as the post of an alert route's run: the gateway
+relays it with that incident source to a turn that the click opens, and the `harness_report_planted` entry names it
+(`incident_source`). The reader refuses any other value. A door from before the mark plants the report without it,
+and such a run is infrastructure. The line goes with `confirm:` and with `running:`; with `running:` the click opens
+no turn, so the mark shows on the entry alone.
 An optional `confirm:` line is one more message after the agent's answer to the click, as for a reply under a pushed
 report: the answer of that last turn is the deliverable, the wait for the cards comes after it, the harness writes
 `harness_confirm_sent` between the two turns, and a click turn that did not complete gets no `confirm:`. With
