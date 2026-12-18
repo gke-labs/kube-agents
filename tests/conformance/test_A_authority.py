@@ -3868,7 +3868,7 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         # names another job would admit that job. Other profiles' entries
         # aren't Hermes jobs and are held by their own tests.
         gates = (h.REPO_ROOT / "k8s-operator/internal/controller/platformagent_hermes_cron.go").read_text()
-        replaced = set(re.findall(r'^\t"([a-z0-9-]+)":\s*\{replaced: true\},', gates, re.MULTILINE))
+        replaced = set(re.findall(r'^\t"([a-z0-9-]+)":\s*\{[^}\n]*\breplaced: true\b[^}\n]*\},', gates, re.MULTILINE))
         self.assertIn("compliance-audit", replaced, "the gate table's shape changed; re-read it")
         for stream, profile in cp.REPORT_VCS_READ_SCHEDULES.items():
             if profile != "fleet-audit":
