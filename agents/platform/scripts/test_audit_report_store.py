@@ -792,6 +792,18 @@ class HardeningTests(StoreTestCase):
         self.assertIn(f"port {port}", "\n".join(logs.output))
         self.assertIn("another process", "\n".join(logs.output))
 
+    # The broker dials from a pod of its own, through the Service, so the listener
+    # must answer on the pod IP. A bind narrowed to loopback would start cleanly
+    # and leave the broker with a refused connection.
+    def test_the_listener_binds_every_interface_for_the_broker_in_another_pod(self) -> None:
+        self.assertEqual("0.0.0.0", store.LISTEN_HOST)
+        # Port 0: the kernel finds and binds a free port in one step, on the address of the listener.
+        sock = store.bind_listener(0)
+        self.addCleanup(sock.close)
+        host, port = sock.getsockname()
+        self.assertEqual(store.LISTEN_HOST, host)
+        self.assertGreater(port, 0)
+
 
 class JWKSFailureHoldTests(unittest.TestCase):
     def test_a_failed_fetch_is_held_then_retried(self) -> None:

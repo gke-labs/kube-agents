@@ -683,7 +683,7 @@ value) would open 4317/4318 to a namespace that cannot exist. Either way the exp
 is blocked, and either way the render is the place to say so.
 ```
 
-_inside the define, above:_ `{{- $collectorNamespaceValue := .Values.telemetry.collectorNamespace | toString | trim -}}`
+_inside the define, above:_ `{{- $collectorNamespaceValue := (.Values.telemetry | default dict).collectorNamespace | default "" | toString | trim -}}`
 
 ```text
 The value route gets the same validation: an invalid namespace would stand this check

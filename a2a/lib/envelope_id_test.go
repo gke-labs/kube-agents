@@ -10,6 +10,7 @@ import (
 var envelopeIDForm = regexp.MustCompile(`^env-[0-9a-f]{32}$`)
 
 func TestEnvelopeIDsComeFromCryptoRandLikeTheOtherIDs(t *testing.T) {
+	t.Parallel()
 	seen := map[string]bool{}
 	for i := 0; i < 1000; i++ {
 		env, err := NewMessageEnvelope(Party{Session: "gateway"}, NewTaskID(), NewContextID(), NewCorrelationID(), []byte(`{"role":"user","parts":[{"kind":"text","text":"hi"}],"messageId":"m"}`))
@@ -28,6 +29,7 @@ func TestEnvelopeIDsComeFromCryptoRandLikeTheOtherIDs(t *testing.T) {
 
 // WithEnvelopeID still sets the id a caller gives.
 func TestWithEnvelopeIDStillOverridesTheMintedID(t *testing.T) {
+	t.Parallel()
 	env, err := NewMessageEnvelope(Party{Session: "gateway"}, NewTaskID(), NewContextID(), NewCorrelationID(), []byte(`{"role":"user","parts":[{"kind":"text","text":"hi"}],"messageId":"m"}`), WithEnvelopeID("env-fixed"))
 	if err != nil {
 		t.Fatalf("NewMessageEnvelope: %v", err)

@@ -32,13 +32,24 @@ import (
 const (
 	// A2ABusTokenAudience is the audience every A2A bus token is bound to. The
 	// operator projects a ServiceAccount token for it into the platform-agent
-	// container, and the auth callout accepts no other
-	// audience. It lives here rather than in the controller because the
+	// container, and it is the auth callout's primary audience: the one an
+	// identity map entry naming no audience matches. It lives here rather than in the controller because the
 	// validating webhook needs the same value: a user-authored volume that
 	// projects a token for this audience under any name is the bus credential
 	// by another route, and BusCredentialRoutes below is what both halves of
 	// that reservation key on.
 	A2ABusTokenAudience = "a2a-bus"
+
+	// A2AAgentAPIAuthBusTokenAudience is the bus audience reserved for the
+	// gateway's agent-api-auth container. The callout keys its identity map
+	// on (ServiceAccount, audience), so a token for this audience resolves to
+	// an entry of its own rather than to the gateway pod's
+	// A2ABusTokenAudience entry, which any container given a bus-audience
+	// token would resolve to; mounted into agent-api-auth alone, it makes
+	// that container a principal apart from its neighbours. Reserved like A2ABusTokenAudience
+	// (BusCredentialRoutes below) so no CR volume projects it into another
+	// container. Nothing projects or maps it yet.
+	A2AAgentAPIAuthBusTokenAudience = "a2a-bus-agent-api-auth" // #nosec G101 -- Token audience name, not a credential
 
 	// WatcherTokenAudience is the audience the gateway's watchers present to
 	// the credential proxy for the watcher role.
@@ -180,7 +191,8 @@ func A2ANATSCASecretName(agentName string) string {
 
 // A2ACredentialSecretNames is every Secret the operator renders with a bus
 // credential in it, for a PlatformAgent of that name. The endings of these
-// names are the bus half of IsOperatorCredentialSecretName, the rule that
+// names are the bus forms of OperatorSecretNameForms, which
+// IsOperatorCredentialSecretName reads, the rule that
 // BusCredentialRoutes refuses a user volume by; a Secret added to the bus
 // render that carries a credential belongs here, or the rule does not cover
 // it.
@@ -208,15 +220,11 @@ func A2ACredentialSecretNames(agentName string) []string {
 
 // IsA2ACredentialSecretName reports whether name has the form of a Secret the
 // operator renders with a bus credential in it, for a PlatformAgent of any
-// name: a name and one of the endings of A2ACredentialSecretNames. It is the
-// bus half of IsOperatorCredentialSecretName.
+// name: a name and one of the endings of A2ACredentialSecretNames. It reads
+// the bus forms of OperatorSecretNameForms, as IsOperatorCredentialSecretName
+// does.
 func IsA2ACredentialSecretName(name string) bool {
-	for _, ending := range A2ACredentialSecretNames("") {
-		if len(name) > len(ending) && strings.HasSuffix(name, ending) {
-			return true
-		}
-	}
-	return false
+	return operatorSecretNameHasFamily(name, operatorSecretNameBus)
 }
 
 // inferenceKeySecretInfix sits between the agent's name and the class in an
@@ -231,14 +239,10 @@ const InferenceCallerKeysSecretName = "litellm-caller-keys" // #nosec G101 -- Se
 // operator writes the inference gateway's caller keys into, for a
 // PlatformAgent of any name: <name>-inference-key-<class>, each class's key (a
 // probe key among them), or the caller-key map. A caller is given its own
-// class's key by the operator's render alone. It is the inference half of
-// IsOperatorCredentialSecretName.
+// class's key by the operator's render alone. It reads the inference forms
+// of OperatorSecretNameForms, as IsOperatorCredentialSecretName does.
 func IsInferenceKeySecretName(name string) bool {
-	if name == InferenceCallerKeysSecretName {
-		return true
-	}
-	agent, class, found := strings.Cut(name, inferenceKeySecretInfix)
-	return found && agent != "" && class != ""
+	return operatorSecretNameHasFamily(name, operatorSecretNameInference)
 }
 
 // SensitiveEnvVars defines environment variables that are sensitive and cannot be
@@ -476,6 +480,11 @@ const (
 	// whose audience is WatcherTokenAudience: a valid watcher-role token for the
 	// credential proxy, under whatever volume name the CR chose.
 	BusCredentialRouteWatcherAudience BusCredentialRouteKind = "watcher-audience"
+	// BusCredentialRouteAgentAPIAuthAudience is a projected
+	// serviceAccountToken source whose audience is
+	// A2AAgentAPIAuthBusTokenAudience: a bus token for the principal the
+	// callout maps to the agent-api-auth container alone.
+	BusCredentialRouteAgentAPIAuthAudience BusCredentialRouteKind = "agent-api-auth-audience" // #nosec G101 -- route kind name, not a credential
 	// BusCredentialRouteSecret is a volume that mounts a Secret with the name of
 	// one that the operator writes for its own workloads
 	// (IsOperatorCredentialSecretName: the bus credentials and the inference
@@ -507,7 +516,8 @@ const BusCredentialRouteVolumeSource = -1
 // while the render strips it (see a2aStripBusCredentialSources in the
 // controller).
 //
-// Two routes. A projected serviceAccountToken for A2ABusTokenAudience is the
+// Two routes. A projected serviceAccountToken for A2ABusTokenAudience (or
+// A2AAgentAPIAuthBusTokenAudience, the agent-api-auth container's own) is the
 // token the platform-agent container presents, minted for the pod's
 // ServiceAccount, so the name on the volume changes nothing about what the
 // callout sees. The Secrets in A2ACredentialSecretNames need no token minting
@@ -561,6 +571,8 @@ func BusCredentialRoutes(v corev1.Volume) []BusCredentialRoute {
 					routes = append(routes, BusCredentialRoute{Kind: BusCredentialRouteAudience, Source: i})
 				case WatcherTokenAudience:
 					routes = append(routes, BusCredentialRoute{Kind: BusCredentialRouteWatcherAudience, Source: i})
+				case A2AAgentAPIAuthBusTokenAudience:
+					routes = append(routes, BusCredentialRoute{Kind: BusCredentialRouteAgentAPIAuthAudience, Source: i})
 				}
 			}
 			if src.Secret != nil && IsOperatorCredentialSecretName(src.Secret.Name) {
@@ -1809,8 +1821,8 @@ type DeploymentSpec struct {
 
 	// SidecarVolumes specifies custom volumes to mount for the sidecar containers.
 	// An entry is refused at admission if it takes a reserved volume name, or if
-	// its source is a ServiceAccount token projection for the "a2a-bus"
-	// audience, or a reference to a Secret with the name of one that the
+	// its source is a ServiceAccount token projection for the "a2a-bus" or
+	// "a2a-bus-agent-api-auth" audience, or a reference to a Secret with the name of one that the
 	// operator writes for its own workloads (the A2A bus credentials, the
 	// inference gateway's caller keys), as either a secret volume or a
 	// projected secret source. The
@@ -1833,8 +1845,8 @@ type DeploymentSpec struct {
 
 	// ExtraVolumes specifies custom volumes to mount for the main container.
 	// The same reserved names and reserved sources as SidecarVolumes are refused
-	// at admission -- a ServiceAccount token projection for the "a2a-bus"
-	// audience, or a reference to a Secret with the name of one that the
+	// at admission -- a ServiceAccount token projection for the "a2a-bus" or
+	// "a2a-bus-agent-api-auth" audience, or a reference to a Secret with the name of one that the
 	// operator writes for its own workloads (the A2A bus credentials, the
 	// inference gateway's caller keys) -- and dropped from the render on an
 	// install running the A2A surface.
@@ -3507,6 +3519,13 @@ type AgentStatus struct {
 	// the field, in which case the operator creates none.
 	// +optional
 	InferenceKeys *InferenceKeysStatus `json:"inferenceKeys,omitempty"`
+	// UnattendedWrites is the operator's record of
+	// spec.schedules.unattendedWrites: the version of the admission policy
+	// kube-agents-unattended-writes and of its binding that the operator
+	// read, and a mark for each entry of the list. The operator uses an entry
+	// only when its mark is checked. Only the operator writes this field.
+	// +optional
+	UnattendedWrites *UnattendedWritesStatus `json:"unattendedWrites,omitempty"`
 }
 
 // InferenceKeysStatus records the inference gateway caller-key Secrets, the
@@ -3638,11 +3657,10 @@ type BusMigrationStatus struct {
 	// +optional
 	Message string `json:"message,omitempty"`
 
-	// SettleTime is how long the one to three restore waited, from raising
-	// the last restored stream to three replicas, for every stream's replicas
-	// to be current and every restored durable consumer to answer from its
-	// leader, as a Go duration ("1.2s"). Set when a restore that succeeded
-	// reports it.
+	// SettleTime is the total post-raise wait across the one to three restore
+	// for each stream's replicas to be current at or above its snapshot's last
+	// sequence and its restored durable consumers to answer from their leaders,
+	// as a Go duration ("1.2s"). Set when a restore that succeeded reports it.
 	// +optional
 	SettleTime string `json:"settleTime,omitempty"`
 
@@ -3832,11 +3850,16 @@ type AgentUsageStatus struct {
 
 	// ChatMessagesInboundTotal is the cumulative count of chat messages that
 	// reached the gateway, from every platform it serves: Google Chat, Slack,
-	// Teams and its own API port alike. Counted at the gateway's dispatch
-	// hook, which Hermes runs after dropping its own internal events and
-	// before it checks the sender against the allowlist, so an unlisted
-	// user's message counts and nothing the gateway never hands to the hook
-	// does. Read every five minutes from the chat_metrics plugin's
+	// Teams and its own API port alike. A platform's message is counted at
+	// the gateway's dispatch hook, which Hermes runs after dropping its own
+	// internal events and before it checks the sender against the
+	// allowlist, so an unlisted user's message counts. A turn posted to the
+	// agent API's /v1/chat/completions, /v1/responses or /v1/runs counts
+	// once the server answers it below status 400, unless it carries a
+	// non-empty relay, wake or eval-run marker header, which turns a
+	// kube-agents component starts on its own, or relays after the A2A
+	// gateway counted them, carry. Other agent API routes do not count.
+	// Read every five minutes from the chat_metrics plugin's
 	// kubeagents_chat_messages_inbound_total on the platform-agent container
 	// of the gateway pod that runs Hermes (above one replica, the leader
 	// alone), summed across the pods that have led, and from the A2A

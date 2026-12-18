@@ -44,6 +44,9 @@ const (
 	// profileWorkerResetPathsEnv is lib.EnvProfileResetPaths: the
 	// directories the worker empties after every task.
 	profileWorkerResetPathsEnv = "A2A_PROFILE_RESET_PATHS"
+	// profileWorkerMCPServersOffEnv is lib.EnvProfileMCPServersOff: the
+	// broker MCP servers that are off for the profile, comma-separated.
+	profileWorkerMCPServersOffEnv = "A2A_PROFILE_MCP_SERVERS_OFF"
 	// profileWorkerDelegateToolEnv and profileWorkerDelegateToolOff are
 	// lib.EnvDelegateTool turned off, on the worker of a profile that
 	// doesn't delegate; profileWorkerDelegatesEnv is lib.EnvProfileDelegates,
@@ -121,7 +124,7 @@ const (
 	profileWorkerBrokerTokenExpiry = 3600
 
 	// profileWorkerImagePath is the worker image's PATH, which the tools'
-	// bin directories go in front of.
+	// bin directories go behind.
 	// /opt/credential-proxy/bin comes first (gcloud shim), followed by
 	// /usr/local/bin/kubectl (a2a/Dockerfile.worker), which routes through
 	// <agent>-kube-proxy when KUBE_PROXY_URL is set (withProfileWorkerKubeProxy)
@@ -609,8 +612,8 @@ func buildProfileWorkerPodSpec(agent *agentv1alpha1.PlatformAgent, profile *agen
 			corev1.EnvVar{Name: "A2A_HARNESS_UNISOLATED", Value: ""},
 		)
 	}
-	if rendered.PathPrefix != "" {
-		env = append(env, corev1.EnvVar{Name: "PATH", Value: rendered.PathPrefix + ":" + profileWorkerImagePath})
+	if rendered.PathSuffix != "" {
+		env = append(env, corev1.EnvVar{Name: "PATH", Value: profileWorkerImagePath + ":" + rendered.PathSuffix})
 	}
 	restart := corev1.RestartPolicyAlways
 	if mode == profileWorkerOneShot {
@@ -689,6 +692,12 @@ func buildProfileWorkerPodSpec(agent *agentv1alpha1.PlatformAgent, profile *agen
 		env = append(env, corev1.EnvVar{Name: coreAgentPersonaRequiredEnv, Value: "true"})
 		initContainers = append(append([]corev1.Container(nil), initContainers...), coreAgentPersonaRenderContainer(agent, profile, rendered))
 	}
+	// The worker leaves a persona's server with one of these brokers out of
+	// its turns, so no bridge starts for a server that is off for the
+	// profile. No item of spec.integration.mcpServers names a profile, so
+	// each code entry is off for each profile, also an entry that an item
+	// turns on for the broker.
+	env = append(env, corev1.EnvVar{Name: profileWorkerMCPServersOffEnv, Value: strings.Join(agentv1alpha1.ExternalMCPServerNames(), ",")})
 	// Every writable mount is emptied by the worker after each task, so one
 	// task's files never reach the next on a warm pod. The list is derived
 	// from the mounts, so a writable mount added later is on it too.

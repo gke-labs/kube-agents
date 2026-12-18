@@ -1,0 +1,75 @@
+# Rust crates resolved in Envoy's Cargo.lock (envoy-dynamic-modules-builtin-extensions)
+# that carry no root license file in their published .crate archive on crates.io,
+# and the license text(s) the image ships for each instead. Read by
+# hack/licenses/cargo_notices.py, following the strict version-pinning rules of
+# cargo-notice-exceptions.txt.
+#
+#   <crate>==<version> <path of its license text>
+#
+# Multiple lines for one <crate>==<version> copy each listed file into that
+# crate's notice directory. Each text under texts/ is copied from the release
+# tag or pinned VCS commit of the crate's upstream repository, with its SHA-256
+# recorded beside the URL.
+
+# https://github.com/jni-rs/jni-rs/blob/v0.22.4/LICENSE-APACHE
+# sha256 a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2
+# https://github.com/jni-rs/jni-rs/blob/v0.22.4/LICENSE-MIT
+# sha256 fea1d5bf3dd71605ce5d7d2ff695c1837e914c77195e523a86b5391716477960
+jni==0.22.4 texts/jni-rs/LICENSE-APACHE
+jni==0.22.4 texts/jni-rs/LICENSE-MIT
+jni-macros==0.22.4 texts/jni-rs/LICENSE-APACHE
+jni-macros==0.22.4 texts/jni-rs/LICENSE-MIT
+
+# https://github.com/jni-rs/jni-sys/blob/v0.4.1/LICENSE-APACHE
+# sha256 c6596eb7be8581c18be736c846fb9173b69eccf6ef94c5135893ec56bd92ba08
+# https://github.com/jni-rs/jni-sys/blob/v0.4.1/LICENSE-MIT
+# sha256 1d85bd754b04ceec93e98e890edd1fa3c6a22e81bcb32135806beeccefa51cd1
+jni-sys-macros==0.4.1 texts/jni-sys-macros/LICENSE-APACHE
+jni-sys-macros==0.4.1 texts/jni-sys-macros/LICENSE-MIT
+
+# https://github.com/rust-windowing/android-ndk-rs/blob/10f2ba388fca20f7349996ebae26ccda7a6fda5c/LICENSE-APACHE
+# sha256 c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4
+# https://github.com/rust-windowing/android-ndk-rs/blob/10f2ba388fca20f7349996ebae26ccda7a6fda5c/LICENSE-MIT
+# sha256 508a77d2e7b51d98adeed32648ad124b7b30241a8e70b2e72c99f92d8e5874d1
+ndk-context==0.1.1 texts/ndk-context/LICENSE-APACHE
+ndk-context==0.1.1 texts/ndk-context/LICENSE-MIT
+
+# License statement (r-efi ships AUTHORS only; no separate LICENSE file in repo)
+# https://github.com/r-efi/r-efi/blob/v6.0.0/README.md
+# sha256 420f65fec3ba2e89d49da51b222d2881d26959037a7b7d3794143db4bd4627b1
+r-efi==6.0.0 texts/r-efi/README.md
+
+# https://github.com/bytecodealliance/wasi-rs/blob/06ce201370fcde0d1b0d47cac8ecb1b0b312c9f9/LICENSE-APACHE
+# sha256 a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2
+# https://github.com/bytecodealliance/wasi-rs/blob/06ce201370fcde0d1b0d47cac8ecb1b0b312c9f9/LICENSE-Apache-2.0_WITH_LLVM-exception
+# sha256 268872b9816f90fd8e85db5a28d33f8150ebb8dd016653fb39ef1f94f2686bc5
+# https://github.com/bytecodealliance/wasi-rs/blob/06ce201370fcde0d1b0d47cac8ecb1b0b312c9f9/LICENSE-MIT
+# sha256 23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3
+wasip2==1.0.2+wasi-0.2.9 texts/wasi-rs/LICENSE-APACHE
+wasip2==1.0.2+wasi-0.2.9 texts/wasi-rs/LICENSE-Apache-2.0_WITH_LLVM-exception
+wasip2==1.0.2+wasi-0.2.9 texts/wasi-rs/LICENSE-MIT
+wasip3==0.4.0+wasi-0.3.0-rc-2026-01-06 texts/wasi-rs/LICENSE-APACHE
+wasip3==0.4.0+wasi-0.3.0-rc-2026-01-06 texts/wasi-rs/LICENSE-Apache-2.0_WITH_LLVM-exception
+wasip3==0.4.0+wasi-0.3.0-rc-2026-01-06 texts/wasi-rs/LICENSE-MIT
+
+# https://github.com/bytecodealliance/wasm-tools/blob/d4e317f22c3bace76cb3205003bcc34b4929037d/LICENSE-APACHE
+# sha256 a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2
+# https://github.com/bytecodealliance/wasm-tools/blob/d4e317f22c3bace76cb3205003bcc34b4929037d/LICENSE-Apache-2.0_WITH_LLVM-exception
+# sha256 268872b9816f90fd8e85db5a28d33f8150ebb8dd016653fb39ef1f94f2686bc5
+# https://github.com/bytecodealliance/wasm-tools/blob/d4e317f22c3bace76cb3205003bcc34b4929037d/LICENSE-MIT
+# sha256 23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3
+wasm-encoder==0.244.0 texts/wasm-tools/LICENSE-APACHE
+wasm-encoder==0.244.0 texts/wasm-tools/LICENSE-Apache-2.0_WITH_LLVM-exception
+wasm-encoder==0.244.0 texts/wasm-tools/LICENSE-MIT
+wasm-metadata==0.244.0 texts/wasm-tools/LICENSE-APACHE
+wasm-metadata==0.244.0 texts/wasm-tools/LICENSE-Apache-2.0_WITH_LLVM-exception
+wasm-metadata==0.244.0 texts/wasm-tools/LICENSE-MIT
+wasmparser==0.244.0 texts/wasm-tools/LICENSE-APACHE
+wasmparser==0.244.0 texts/wasm-tools/LICENSE-Apache-2.0_WITH_LLVM-exception
+wasmparser==0.244.0 texts/wasm-tools/LICENSE-MIT
+wit-component==0.244.0 texts/wasm-tools/LICENSE-APACHE
+wit-component==0.244.0 texts/wasm-tools/LICENSE-Apache-2.0_WITH_LLVM-exception
+wit-component==0.244.0 texts/wasm-tools/LICENSE-MIT
+wit-parser==0.244.0 texts/wasm-tools/LICENSE-APACHE
+wit-parser==0.244.0 texts/wasm-tools/LICENSE-Apache-2.0_WITH_LLVM-exception
+wit-parser==0.244.0 texts/wasm-tools/LICENSE-MIT

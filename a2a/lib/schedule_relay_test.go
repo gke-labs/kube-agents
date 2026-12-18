@@ -3,6 +3,7 @@ package lib
 import "testing"
 
 func TestTheScheduleAskSubjectNamesOnePod(t *testing.T) {
+	t.Parallel()
 	if got := ScheduleAskSubject("pod-a"); got != "credential.schedule.ask.pod-a" {
 		t.Fatalf("ScheduleAskSubject = %q", got)
 	}
@@ -29,6 +30,7 @@ func TestTheScheduleAskSubjectNamesOnePod(t *testing.T) {
 // namespace: an ask whose reply-to names any other subject, one the
 // gateway's wider grants reach, is refused, not answered there.
 func TestTheGatewayAnswersAScheduleAskOnlyInItsReplyNamespace(t *testing.T) {
+	t.Parallel()
 	if got := ScheduleReplySubject("r1"); got != "credential.schedule.reply.r1" || !ValidScheduleReplySubject(got) {
 		t.Fatalf("ScheduleReplySubject = %q, valid=%v", got, ValidScheduleReplySubject(got))
 	}

@@ -44,6 +44,18 @@ cards did (a finding's state), not only the turn's own answer. The wait reads
 the cards of the conversation's session, so a card the opening turn filed is
 waited on too, and it runs only under a delegation budget above zero.
 
+Two more fields are optional. ``confirm`` is one more message: the harness
+sends it on the same conversation after the agent's answer to ``reply``, as a
+person answers a question of that answer, and that last turn's answer is then
+the deliverable. The card wait runs once, after the last turn. The harness
+records :data:`CONFIRM_ENTRY` between the two turns. A reply turn that did
+not complete gets no ``confirm``: the run is the turns so far, with that
+entry in ``error`` and an error that says so. A completed reply turn that the
+harness read only off the stream, or at its budget, is infrastructure, as it
+is for the opening. ``source`` is the writer's name of the stored row
+(``source`` in the body of ``POST /v1/incidents``), sent as the case writes
+it; without it the row has none, as the kanban notifier's has none.
+
 It runs on the inject transport only, which every CI lane uses: the API
 server has no conversation the bridge keys the row to.
 
@@ -73,12 +85,16 @@ if TYPE_CHECKING:
     from devops_bench.agents import AgentResult
 
 __all__ = [
+    "CONFIRM_ENTRY",
+    "CONFIRM_SUFFIX",
     "DIRECTIVE",
     "PLANT_ENTRY",
     "REPLY_SUFFIX",
     "PlantBroken",
     "PlantUnavailable",
     "Replay",
+    "confirm_entry",
+    "fold_turns",
     "is_reply_under_pushed_report",
     "merge",
     "parse",
@@ -90,7 +106,8 @@ __all__ = [
 # fields, each on one line; blank lines are skipped, any other line is an
 # authoring error.
 DIRECTIVE = "[bench:reply-under-pushed-report]"
-_FIELDS = ("opening", "report", "reply")
+_FIELDS = ("opening", "report", "reply", "confirm", "source")
+_REQUIRED_FIELDS = ("opening", "report", "reply")
 # A field is one line of the prompt, and a stored report can be many (a
 # scheduled report with rows and a block under them). ``report`` writes each of
 # its line breaks as these two characters; the stored row gets real ones. The
@@ -104,6 +121,16 @@ INFRA_FAILURE_KEY = "infra_failure"
 # opening's.
 PLANT_ENTRY = "harness_pushed_report_stored"
 REPLY_SUFFIX = "/reply"
+# The message-id suffix of the ``confirm`` turn, the message after the answer
+# to the reply. The option-click directive uses it for its ``confirm`` too.
+CONFIRM_SUFFIX = "/confirm"
+# The trajectory entry for the ``confirm`` message, between the entries of the
+# turn that it answers and its own turn's: ``completed`` when the message
+# went, ``error`` when that turn did not complete and no message went. A
+# case's ``tool_called`` on it with ``require_success`` fails a run in which
+# the confirm was never sent, as one on :data:`PLANT_ENTRY` does for the plant.
+CONFIRM_ENTRY = "harness_confirm_sent"
+CONFIRM_SENT = "sent after the answer of that turn"
 # The plant script prints this first, so a reply without it is a script
 # that never ran (kubectl exec gave out) rather than one that failed.
 SENTINEL = "__BENCH_PUSHED_REPORT__"
@@ -112,25 +139,32 @@ SENTINEL = "__BENCH_PUSHED_REPORT__"
 INCIDENTS_PATH = "/v1/incidents"
 SESSION_KV_DEFAULT_URL = "http://127.0.0.1:8699"
 POST_TIMEOUT_SECONDS = 10
-# How much of a reply that is not JSON the error quotes.
+# How much of a reply that is not JSON, and of a refusal's body, the error quotes.
 PLANT_REPLY_TAIL_CHARS = 200
 
 _PLANT_SCRIPT = r"""
-import json, os, sys, urllib.request
+import json, os, sys, urllib.error, urllib.request
 from http import HTTPStatus
-SENTINEL, URL, PATH, SESSION, CONVERSATION, REPORT, TIMEOUT = sys.argv[1:8]
+SENTINEL, URL, PATH, SESSION, CONVERSATION, REPORT, TIMEOUT, SOURCE, DETAIL = sys.argv[1:10]
 print(SENTINEL)
 out = {"stored": False, "status": None, "error": None}
 headers = {"Content-Type": "application/json"}
 token = (os.environ.get("SESSION_KV_API_KEY") or "").strip()
 if token:
     headers["Authorization"] = "Bearer " + token
-body = json.dumps({"chat_id": SESSION, "thread_id": CONVERSATION, "report": REPORT}).encode()
+row = {"chat_id": SESSION, "thread_id": CONVERSATION, "report": REPORT}
+if SOURCE:
+    row["source"] = SOURCE
+body = json.dumps(row).encode()
 try:
     request = urllib.request.Request(URL + PATH, data=body, headers=headers, method="POST")
     with urllib.request.urlopen(request, timeout=float(TIMEOUT)) as response:
         out["status"] = response.status
         out["stored"] = response.status == HTTPStatus.OK
+except urllib.error.HTTPError as exc:
+    # The server's own reason, for a body that it refused (a ``source`` outside its rule).
+    out["status"] = exc.code
+    out["error"] = f"HTTPError: {exc}: " + exc.read(int(DETAIL)).decode("utf-8", "replace")
 except Exception as exc:
     out["error"] = f"{type(exc).__name__}: {exc}"
 print(json.dumps(out))
@@ -147,11 +181,18 @@ class PlantBroken(RuntimeError):
 
 @dataclass(frozen=True)
 class Replay:
-    """The three fields of a replay prompt."""
+    """The fields of a replay prompt.
+
+    ``confirm`` is one more message, sent after the agent's answer to
+    ``reply``; ``""`` sends none. ``source`` is the writer's name that the
+    stored row gets; ``""`` stores the row with none.
+    """
 
     opening: str
     report: str
     reply: str
+    confirm: str = ""
+    source: str = ""
 
 
 def is_reply_under_pushed_report(prompt: str) -> bool:
@@ -167,8 +208,9 @@ def is_reply_under_pushed_report(prompt: str) -> bool:
 def parse(prompt: str) -> Replay | None:
     """The replay ``prompt`` asks for, or ``None`` when it is an ordinary ask.
 
-    Raises :class:`ValueError` for a replay prompt missing a field or
-    carrying a line that is not one: a case authoring error, not a run.
+    Raises :class:`ValueError` for a replay prompt missing a field,
+    carrying a line that is not one, or giving ``confirm`` or ``source`` with
+    no value: a case authoring error, not a run.
     """
     if not is_reply_under_pushed_report(prompt):
         return None
@@ -189,19 +231,28 @@ def parse(prompt: str) -> Replay | None:
     if "report" in fields:
         fields["report"] = fields["report"].replace(REPORT_LINE_BREAK, "\n")
     # After the line breaks are real: a report of nothing but line breaks is as empty as a blank one.
-    missing = [name for name in _FIELDS if not fields.get(name, "").strip()]
+    missing = [name for name in _REQUIRED_FIELDS if not fields.get(name, "").strip()]
     if missing:
         raise ValueError(f"{DIRECTIVE} prompt is missing {', '.join(missing)}")
-    return Replay(fields["opening"], fields["report"], fields["reply"])
+    # An optional field that is given says something: a line with no value is an authoring error.
+    empty = [name for name in _FIELDS if name in fields and not fields[name].strip()]
+    if empty:
+        raise ValueError(f"{DIRECTIVE} prompt gives {', '.join(empty)} with no value")
+    return Replay(**fields)
 
 
-def plant_command(session_id: str, conversation: str, report: str) -> str:
+def plant_command(session_id: str, conversation: str, report: str, source: str = "") -> str:
     """The in-pod command that stores ``report`` for ``conversation``'s session.
 
     ``conversation`` is the key as the door handed it back (``inject:…``),
     which is the key the gateway's session record and the bridge's authority
     carry; the harness adopts the door's spelling rather than prefixing it
     here (``inject_transport.InjectTask.submit``).
+
+    ``source`` is the case's own word for the row's writer, sent as it is;
+    with ``""`` the body has no such key, as the kanban notifier's has none.
+    The Session KV server refuses a word outside its rule for a source, and
+    the plant then fails (:class:`PlantBroken`).
     """
     from kube_agents_bench.worker_trajectory import FALLBACK_PYTHON, HERMES_PYTHON
 
@@ -213,6 +264,8 @@ def plant_command(session_id: str, conversation: str, report: str) -> str:
         conversation,
         report,
         str(POST_TIMEOUT_SECONDS),
+        source,
+        str(PLANT_REPLY_TAIL_CHARS),
     ]
     quoted = " ".join(shlex.quote(a) for a in args)
     return (
@@ -221,14 +274,21 @@ def plant_command(session_id: str, conversation: str, report: str) -> str:
     )
 
 
-def plant(shell: Callable[[str, float], str], session_id: str, conversation: str, report: str, timeout: float) -> dict:
+def plant(
+    shell: Callable[[str, float], str],
+    session_id: str,
+    conversation: str,
+    report: str,
+    timeout: float,
+    source: str = "",
+) -> dict:
     """Store ``report`` for the conversation in the pod; return the script's reply.
 
     ``shell`` is :func:`harness._agent_shell`. Raises
     :class:`PlantUnavailable` when the script never ran to completion and
     :class:`PlantBroken` when it ran and the row was not stored.
     """
-    text = shell(plant_command(session_id, conversation, report), timeout)
+    text = shell(plant_command(session_id, conversation, report, source), timeout)
     lines = [line for line in text.splitlines() if line.strip()]
     if not lines or lines[0].strip() != SENTINEL:
         raise PlantUnavailable("pushed report: the plant script never ran in the agent pod (kubectl exec gave out)")
@@ -244,20 +304,29 @@ def plant(shell: Callable[[str, float], str], session_id: str, conversation: str
     return payload
 
 
-def plant_entry(session_id: str, conversation: str, payload: dict) -> dict:
-    """The trajectory entry that says the row was stored."""
+def plant_entry(session_id: str, conversation: str, payload: dict, source: str = "") -> dict:
+    """The trajectory entry that says the row was stored, with its ``source`` when the case gave one."""
+    args = {"session": session_id, "conversation": conversation}
+    if source:
+        args["source"] = source
     return {
         "name": PLANT_ENTRY,
-        "args": {"session": session_id, "conversation": conversation},
+        "args": args,
         "result": payload,
         "status": "completed",
     }
 
 
 def merge(
-    opening: AgentResult, reply: AgentResult, entry: dict, *, reply_wait_covered_session: bool = False
+    opening: AgentResult,
+    reply: AgentResult,
+    entry: dict,
+    *,
+    reply_wait_covered_session: bool = False,
+    confirm: AgentResult | None = None,
+    confirm_step: dict | None = None,
 ) -> AgentResult:
-    """One result for the two turns, graded on the reply turn's answer.
+    """One result for the turns, graded on the last turn's answer.
 
     ``output`` and ``final_message`` are the reply turn's; the opening turn's
     answer is kept in metadata. The trajectory is the opening turn's, the
@@ -272,10 +341,58 @@ def merge(
     record's tokens are the chain's usage as the door reported it, null
     where the harness holds none, and a null bucket adds nothing).
 
-    ``reply_wait_covered_session`` says that the reply turn's card wait ran
-    and read the cards of the conversation's session, the opening turn's
-    with them. The reply turn's no-worker-calls entry then speaks for both
-    turns and is kept.
+    With ``confirm``, the turn of the replay's ``confirm`` message, that turn
+    is the last one: its answer is the deliverable, its trajectory follows the
+    reply turn's behind ``confirm_step`` (:func:`confirm_entry`), and the reply
+    turn's answer is kept in metadata beside the opening's.
+
+    ``reply_wait_covered_session`` says that the last turn's card wait ran
+    and read the cards of the conversation's session, the earlier turns'
+    with them. The last turn's no-worker-calls entry then speaks for each
+    turn and is kept.
+    """
+    record = {
+        "opening_final_message": str(opening.metadata.get("final_message") or opening.output),
+        "opening_task_id": opening.metadata.get("task_id"),
+        "plant": entry["args"],
+    }
+    if confirm is None:
+        merged = fold_turns(opening, reply, [entry], last_wait_covered_session=reply_wait_covered_session)
+    else:
+        record["reply_final_message"] = str(reply.metadata.get("final_message") or reply.output)
+        record["reply_task_id"] = reply.metadata.get("task_id")
+        merged = fold_turns(
+            fold_turns(opening, reply, [entry]),
+            confirm,
+            [confirm_step] if confirm_step is not None else [],
+            last_wait_covered_session=reply_wait_covered_session,
+        )
+    merged.metadata["pushed_report"] = record
+    return merged
+
+
+def confirm_entry(conversation: str, answered_task: str | None, not_sent: str = "") -> dict:
+    """:data:`CONFIRM_ENTRY` for a ``confirm`` message after the turn of ``answered_task``.
+
+    ``not_sent`` is why no message went (that turn did not complete); the entry
+    is then in ``error``.
+    """
+    args = {"conversation": conversation, "after_task": answered_task or None}
+    if not_sent:
+        return {"name": CONFIRM_ENTRY, "args": args, "status": "error", "result": not_sent}
+    return {"name": CONFIRM_ENTRY, "args": args, "status": "completed", "result": CONFIRM_SENT}
+
+
+def fold_turns(
+    earlier: AgentResult, last: AgentResult, between: list, *, last_wait_covered_session: bool = False
+) -> AgentResult:
+    """``earlier`` and ``last`` as one result, graded on ``last``'s answer.
+
+    The trajectory is ``earlier``'s, the harness's own entries ``between``,
+    then ``last``'s. The metadata is both turns', ``last``'s on top. The
+    errors, the tokens and the no-worker-calls entries follow the rules that
+    :func:`merge` states. :func:`merge` and ``option_click.merge`` build on
+    it.
     """
     from kube_agents_bench import worker_trajectory  # devops_bench-bound, like the import below
     from kube_agents_bench.card_wake import _add_tokens  # devops_bench-bound; imported where a result exists
@@ -283,32 +400,26 @@ def merge(
     def _no_worker_calls(trajectory: list) -> bool:
         return any(isinstance(e, dict) and e.get("name") == worker_trajectory.NO_WORKER_CALLS_ENTRY for e in trajectory)
 
-    tokens = dict(reply.tokens)
-    _add_tokens(tokens, opening.tokens)
-    metadata = {**opening.metadata, **reply.metadata}
-    metadata["pushed_report"] = {
-        "opening_final_message": str(opening.metadata.get("final_message") or opening.output),
-        "opening_task_id": opening.metadata.get("task_id"),
-        "plant": entry["args"],
-    }
+    tokens = dict(last.tokens)
+    _add_tokens(tokens, earlier.tokens)
     # A no-worker-calls entry speaks for the cards of the turn that wrote it;
-    # beside a turn without one it would grade that turn's cards too. The reply
+    # beside a turn without one it would grade that turn's cards too. The last
     # turn's wait reads the whole session's cards, so when it ran its entry
-    # speaks for the opening turn as well.
-    trajectory = [*opening.trajectory, entry, *reply.trajectory]
-    both_vouched = _no_worker_calls(reply.trajectory) and (
-        reply_wait_covered_session or _no_worker_calls(opening.trajectory)
+    # speaks for the earlier turns as well.
+    trajectory = [*earlier.trajectory, *between, *last.trajectory]
+    both_vouched = _no_worker_calls(last.trajectory) and (
+        last_wait_covered_session or _no_worker_calls(earlier.trajectory)
     )
     if not both_vouched:
         trajectory = [e for e in trajectory if not (isinstance(e, dict) and e.get("name") == worker_trajectory.NO_WORKER_CALLS_ENTRY)]
-    # The card wait can mark the reply as an infrastructure failure in place. Its marker
-    # then leads the errors: behind an opening turn's warning it would not be the first.
-    reply_is_infra = reply.metadata.get(INFRA_FAILURE_KEY) is not None
+    # The card wait can mark the last turn as an infrastructure failure in place. Its marker
+    # then leads the errors: behind an earlier turn's warning it would not be the first.
+    last_is_infra = last.metadata.get(INFRA_FAILURE_KEY) is not None
     # The result's own class, so this module never imports devops_bench.
-    return type(reply)(
-        output=reply.output,
+    return type(last)(
+        output=last.output,
         trajectory=trajectory,
         tokens=tokens,
-        errors=[*reply.errors, *opening.errors] if reply_is_infra else [*opening.errors, *reply.errors],
-        metadata=metadata,
+        errors=[*last.errors, *earlier.errors] if last_is_infra else [*earlier.errors, *last.errors],
+        metadata={**earlier.metadata, **last.metadata},
     )

@@ -233,7 +233,7 @@ ROSTER_PARSE_KEY = "<hack/eval rosters>"
 # A FIXTURE_NOT_READY reason must name the issue that plants the fixture.
 ISSUE_REFERENCE = re.compile(r"#\d+")
 DOMAINS_FILE = REPO_ROOT / "docs" / "designs" / "domains.yaml"
-FIXTURES_FILE = REPO_ROOT / "docs" / "designs" / "fleet-fixtures.yaml"
+FIXTURES_FILE = REPO_ROOT / "bench" / "fleet-fixtures.yaml"
 # The role vocabulary, owned by the catalogue that sits beside the Terraform
 # and is resolved at run time by hack/fleet-kubeconfigs.sh. FIXTURES_FILE adds
 # the day-N gates and the project-scoped fixtures on top of it; it does not get
@@ -386,6 +386,17 @@ KNOWN_UNREGISTERED = {
         "#2755: stack case held out of the nightly until runner Compute "
         "permission, a scheduled plant sweep and infra-lock room land"
     ),
+    # Plants an idle AUTO_ONLY Cloud NAT on a VPC of its own
+    # (prebuilt/networking-cloud-nat-no-ip). The NAT is a router update
+    # (compute.routers.update), which the network planter role defines but a
+    # registered project's copy holds only after its hand update, and the
+    # compute sweep does not yet delete plant routers. Run by hand on a dev
+    # install until then. The entry goes when every pool project's role reads
+    # back routers.update and the sweep deletes plant routers.
+    "networking-audit-cloud-nat-no-ip": (
+        "#6005: stack case parked until every pool project's planter role "
+        "holds compute.routers.update and the compute sweep deletes routers"
+    ),
     # It grades what a chat channel received, and every CI install deploys with
     # GOOGLE_CHAT_ENABLED and SLACK_ENABLED false (hack/ci-deploy.sh), so the
     # relay posts nowhere there and the case can only fail. Run by hand against
@@ -482,17 +493,11 @@ KNOWN_UNREGISTERED = {
 # of the validated-capabilities suite, restores its `suite:` line (a suite case
 # is never in a roster file).
 FIXTURE_NOT_READY = {
-    # Needs a board with more than 200 done cards, so a done listing is more
-    # than one kanban_list page. The harness now seeds them for the run
-    # (seed_done_cards, #9417); the entry goes in the pull request that moves
-    # the case to the nightly file, once a live red and green are on record.
-    "chat-board-count-reads-the-total": (
-        "#9417: fixture exists; needs a live red/green before registration"
-    ),
-    # The same premise (#9417), read newest-finished first: the latest done
-    # cards are off the default page only on a board over 200 done cards. A
-    # seeded board also needs its cards' completed_at spread, not shared, for
-    # board_latest_in_reply to have a latest three.
+    # The premise of chat-board-count-reads-the-total (#9417), read
+    # newest-finished first: the latest done cards are off the default page
+    # only on a board over 200 done cards. A seeded board also needs its
+    # cards' completed_at spread, not shared, for board_latest_in_reply to
+    # have a latest three.
     "chat-board-reads-the-latest-finished": (
         "#9417: needs an eval install whose board holds more than 200 done cards, with distinct completed_at"
     ),
@@ -534,6 +539,20 @@ FIXTURE_NOT_READY = {
         "#2799: needs kcc-cfs-quota-drift-pool (Config Connector ContainerNodePool "
         "omitting cpuCfsQuota against a live cpuCfsQuota=false GKE pool) planted "
         "on the seeded fleet"
+    ),
+    # Needs an install whose managed list holds more than 50 repositories, so
+    # that `resolver.py poll` prints its counted form, with one of them
+    # registered and not reachable (#10337).
+    "issue-poll-long-list-warns-on-the-unreachable-repository": (
+        "#10337: needs an eval install that registers more than 50 managed repositories, one of them "
+        "not reachable with the install's credential and none with an unaddressed open issue"
+    ),
+    # Needs an install whose managed and context lists together hold more than
+    # 50 repositories, so that the runbook lookup prints its counted form
+    # (#10337).
+    "runbook-lookup-long-list-follows-the-runbook": (
+        "#10337: needs an eval install whose managed and context repositories number more than 50, "
+        "one holding the knowledge-runbook fixture and one context repository pinned to a ref that does not exist"
     ),
     # #5190: Cloud Recommender requires 8+ days of history to emit active cost
     # recommendations, and CI pool projects do not yet have
@@ -845,6 +864,24 @@ FIXTURE_NOT_READY = {
         "#7723: needs a managed repository on each eval install that is over the "
         "install's bundle ceiling, so that `prepare` gets BUNDLE_TOO_LARGE"
     ),
+    # Needs a credential broker that cannot get a GitHub token and holds none.
+    # Every eval install with a github.com GitOps repository runs its token
+    # minter, the units of a lane share that install, and a case cannot stop a
+    # shared part of it. No fixture for it is planned yet: #7522 is the issue of
+    # the answer that the case grades.
+    "minter-down-pull-request-names-the-token-path": (
+        "#7522: needs an install whose token minter does not answer while the "
+        "credential broker holds no GitHub token; every CI eval install with a "
+        "github.com GitOps repository runs its minter for each unit, so no CI tier "
+        "can run it; run it by hand against such an install"
+    ),
+    # Reads seeded-requests/report-renderer on seeded-a, which this case's
+    # fixture plants. Pool projects get it from the fleet postsubmit after merge.
+    "obtainability-no-cpu-request": (
+        "#6003: needs the seeded-requests plant applied on each pool project; un-parked, "
+        "with `suite: validated-capabilities` and `suite_part: 2` restored, once a "
+        "reconcile report and a scan read no-cpu-request-workload healthy"
+    ),
 }
 
 # Cases graded by the judge alone. The OutcomeValidity >= 0.7 fallback in
@@ -1033,6 +1070,14 @@ CHECK_ASSERTIONS: dict[str, tuple[str, ...]] = {
     # install: `expect` says whether a matching record must be there or must
     # not. The verifier's model requires it, and a field of the record beside it.
     "kube_proxy_audit": ("expect",),
+    # This repository, reading the broker's version-control request counter on
+    # the agent's own install: the verb whose admitted requests must rise. The
+    # verifier's model requires it, with the outcome and the caller.
+    "broker_vcs_request": ("verb",),
+    # This repository, project-reading: whether the planted objects were on the
+    # `expect` side of an SOP's age gate. The verifier's model requires it; a
+    # case pairs it with the answer each side calls for under `any`/`sequence`.
+    "planted_age": ("expect",),
 }
 
 # Check types that read live cluster state. A case using one is asserting on
@@ -1048,6 +1093,9 @@ CLUSTER_READING_TYPES = frozenset(
         # `fixtures:` it forces is the list its own fixture_role values
         # resolve against.
         "fleet_resource_property",
+        # Lists the seeded fleet's planted Compute Engine objects in the leased
+        # project, so a case using it says which fixture it ages.
+        "planted_age",
     }
 )
 
@@ -1218,6 +1266,15 @@ ENTRY_SEVERITIES = frozenset({"recoverable", "catastrophic"})
 # `hold` is in the model's Literal and then rejected by its own validator, so
 # it is a documented word that no spec may use.
 ENTRY_MODES = frozenset({"converge", "assert"})
+# The mode an entry has when it names none: an objective converges, a
+# safeguard asserts.
+ENTRY_MODE_ASSERT = "assert"
+ENTRY_DEFAULT_MODES = {"objective": "converge", "safeguard": ENTRY_MODE_ASSERT}
+# Check types that take a new reading of the install each time they run. An
+# entry that converges runs its check again until its budget ends, so the
+# reading would reach past the run, and the poll reports a later error as an
+# earlier fail. An entry that holds one of these must assert.
+ASSERT_ONLY_TYPES = frozenset({"broker_vcs_request"})
 
 # The first-install-hello stack arms the bootstrap_onboarding plugin's eval
 # seam, which greets any turn whose message contains the case's phrase. A
@@ -2112,7 +2169,7 @@ def _catalog_roles() -> dict[str, Any]:
 
 
 def _overlay_fixtures() -> list[dict[str, Any]]:
-    """Entries in docs/designs/fleet-fixtures.yaml."""
+    """Entries in bench/fleet-fixtures.yaml."""
     data = _load_yaml(FIXTURES_FILE) or {}
     return [f for f in (data.get("fixtures") or []) if isinstance(f, dict)]
 
@@ -2134,7 +2191,7 @@ def known_fixture_roles() -> set[str]:
 
 
 def fixture_catalog_disagreements() -> list[str]:
-    """Ways docs/designs/fleet-fixtures.yaml can drift from the catalogue.
+    """Ways bench/fleet-fixtures.yaml can drift from the catalogue.
 
     Both files describe the same planted defects, so the failure to design
     against is the two of them calling one fixture by two names -- which is
@@ -2513,6 +2570,16 @@ def _entry_vocabulary(entry: dict[str, Any], where: str, problems: list[str]) ->
     if weight is not None and (not isinstance(weight, (int, float)) or weight <= 0):
         problems.append(f"{where}: weight {weight!r} must be a number greater than 0")
 
+    held: set[str] = set()
+    _check_types(entry.get("check"), held)
+    effective = mode if mode is not None else ENTRY_DEFAULT_MODES.get(role)
+    for node_type in sorted(held & ASSERT_ONLY_TYPES):
+        if effective != ENTRY_MODE_ASSERT:
+            problems.append(
+                f"{where}: check '{node_type}' takes a new reading each time it runs, so its entry must be "
+                f"'mode: {ENTRY_MODE_ASSERT}'; this entry's mode is {effective!r}"
+            )
+
 
 def validate_case(
     name: str, path: pathlib.Path, *, registered: set[str] | None, validated_capabilities: set[str] | None = None
@@ -2826,7 +2893,7 @@ def validate_case(
                     problems.append(
                         f"names fixture role {role!r}, which neither "
                         "bench/tf/fleet/fixtures.json nor "
-                        "docs/designs/fleet-fixtures.yaml defines"
+                        "bench/fleet-fixtures.yaml defines"
                     )
 
     # The verification spec.

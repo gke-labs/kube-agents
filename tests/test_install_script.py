@@ -14155,7 +14155,7 @@ class ScopeCheckWiringTest(unittest.TestCase):
     def test_the_check_runs_after_a_fetch_and_before_the_summary_only_for_an_applying_run(self):
         ownership = self.text.index("check_service_account_ownership || exit 1\n  # For the same reason")
         gate = self.text.index('if [ "${TFVARS_CLUSTER_EXISTS:-false}" = "true" ] && [ "$PARAM_DRY_RUN" != "true" ] && [ "$PARAM_GENERATE_ONLY" != "true" ]; then')
-        fetch = self.text.index('gcloud container clusters get-credentials "$cluster_name" --location "$region" \\\n      --project "$project_id" $GKE_DNS_ENDPOINT_FLAG >/dev/null 2>&1 || true\n    refuse_apply_over_undeclared_scope')
+        fetch = self.text.index('gcloud container clusters get-credentials "$cluster_name" --location "$region" \\\n      --project "$project_id" $GKE_DNS_ENDPOINT_FLAG >/dev/null 2>&1 || true\n    isolate_kubeconfig || true\n    refuse_apply_over_undeclared_scope')
         check = self.text.index('refuse_apply_over_undeclared_scope "${NAMESPACE:-$DEFAULT_NAMESPACE}" || exit 1\n  fi\n')
         summary = self.text.index('print_step "11. Pre-Flight Configuration Summary"')
         self.assertLess(ownership, gate)
@@ -14985,7 +14985,7 @@ class EventWatcherSummaryTest(unittest.TestCase):
         self.assertIn("does not go to chat, and no triage starts. The count resets at 00:00 UTC.", out)
         self.assertIn(
             "Change a ceiling with ALERT_DAILY_LIMIT_CRITICAL, ALERT_DAILY_LIMIT_WARNING or ALERT_DAILY_LIMIT_DRIFT "
-            "in install.env: https://gke-labs.github.io/kube-agents/concepts/chatops/#daily-alert-ceiling",
+            "in install.env: https://kubeagents.dev/concepts/chatops/#daily-alert-ceiling",
             out,
         )
 
