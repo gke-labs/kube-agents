@@ -11860,7 +11860,7 @@ class A3AKeptRunsStepsAndResultPassTheShapeScrub(unittest.TestCase):
         answer = h.go_function_body(run, "keptRunAnswer")
         self.assertIn("step.Tool, _ = consoleStepText(s.Tool)\n", answer)
         self.assertIn("step.Text, step.Truncated = consoleStepText(s.Text)\n", answer)
-        self.assertIn("cutRunResult(scrubRunResult(r.Result), runStepsResultMax)", answer)
+        self.assertIn("run.Result = keptRunResult(scrubRunResult(r.Result).text)\n", answer)
 
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()

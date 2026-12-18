@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -78,7 +79,7 @@ func consoleRun(ctx context.Context, src consoleReportSource, runs consoleRunSou
 	if !consoleKeyToken(ask.JobKey) || !consoleKeyToken(ask.TaskID) {
 		return lib.ConsoleReadAnswer{Code: lib.ConsoleReadMalformed, Message: "the ask names no run"}
 	}
-	start, ok := parseConsoleRunCursor(ask.Before)
+	start, keptCursor, ok := parseConsoleRunCursor(ask.Before)
 	if !ok {
 		// A cursor the gateway didn't write is refused, never read as the
 		// first page: the console would show the run's start again as if it
@@ -94,11 +95,27 @@ func consoleRun(ctx context.Context, src consoleReportSource, runs consoleRunSou
 		return notFound
 	}
 	run := &lib.ConsoleRun{TaskID: rec.TaskID, State: string(rec.State)}
-	// gone answers a run TASKS has nothing for: from its kept record when
-	// there is a valid one, else expired.
+	// fromKept answers from the run's kept record, when there is a valid
+	// one.
+	fromKept := func() (lib.ConsoleReadAnswer, bool) {
+		stored, ok := keptRunRecord(ctx, src, kept, key, rec.TaskID)
+		if !ok {
+			return lib.ConsoleReadAnswer{}, false
+		}
+		// A TASKS cursor (the run was let go between two pages) counts
+		// other steps: the kept run starts over, from its first page, so
+		// its result and its gap are sent.
+		from := start
+		if !keptCursor {
+			from = 0
+		}
+		return keptRunAnswer(run, stored, from, from == 0), true
+	}
+	// gone answers a run TASKS has nothing for: from its kept record, else
+	// expired.
 	gone := func() lib.ConsoleReadAnswer {
-		if stored, ok := keptRunRecord(ctx, src, kept, key, rec.TaskID); ok {
-			return keptRunAnswer(run, stored, start, ask.Before == "")
+		if ans, ok := fromKept(); ok {
+			return ans
 		}
 		run.Expired = true
 		return lib.ConsoleReadAnswer{Run: run}
@@ -113,6 +130,22 @@ func consoleRun(ctx context.Context, src consoleReportSource, runs consoleRunSou
 	}
 	if err != nil {
 		return unavailable
+	}
+	if task != nil && task.SubmittedMissing {
+		// TASKS has lost the run's first events (its per-subject limit
+		// drops the oldest): the kept record, whose cut says where steps
+		// are missing, is the better answer when there is one. With none
+		// (the run still going, or its write failed) TASKS' partial run
+		// is the answer, as before, with no gap marked.
+		if ans, ok := fromKept(); ok {
+			return ans
+		}
+	}
+	if keptCursor {
+		// A kept run's cursor counts its kept steps, not TASKS' (a record
+		// written, and TASKS still holding the run on another replica's
+		// read, say): the run starts over from its first page.
+		start = 0
 	}
 	if task != nil && consoleRunState(task.State) {
 		// Only a state the protocol names: the fold copies an executor's
@@ -185,7 +218,7 @@ func keptRunAnswer(run *lib.ConsoleRun, r lib.ConsoleRunRecord, start int, first
 	}
 	budget := lib.ConsoleReadRunPageBytes
 	if first && r.Result != "" {
-		run.Result = cutRunResult(scrubRunResult(r.Result), runStepsResultMax)
+		run.Result = keptRunResult(scrubRunResult(r.Result).text)
 		budget -= len(run.Result)
 	}
 	// The kept steps don't change, so a cursor past their end is one this
@@ -198,19 +231,35 @@ func keptRunAnswer(run *lib.ConsoleRun, r lib.ConsoleRunRecord, start int, first
 	}
 	ans := lib.ConsoleReadAnswer{Run: run}
 	if next > 0 {
-		ans.More, ans.Next = true, consoleRunCursor(next)
+		ans.More, ans.Next = true, keptRunCursor(next)
 	}
 	return ans
+}
+
+// keptRunCutNote matches the note cutRunResult ends a cut result with.
+var keptRunCutNote = regexp.MustCompile(`\n\n\[result cut: \d+ bytes not kept\]$`)
+
+// keptRunResult is a kept result as scrubbed again, at most
+// runStepsResultMax: a scrub that grew it past the bound cuts it there with
+// no second note, keeping the writer's note when the stored result has one.
+func keptRunResult(result string) string {
+	if len(result) <= runStepsResultMax {
+		return result
+	}
+	note := keptRunCutNote.FindString(result)
+	body := result[:len(result)-len(note)]
+	return body[:runeStart(body, runStepsResultMax-len(note))] + note
 }
 
 // keptRunGapOn reports whether the page of n steps from start, of a run
 // with total kept steps, is the one the gap at at belongs to: half-open, so
 // a gap on a page boundary belongs to the page starting there, and a gap
 // after the last kept step to the last page (the only one when there are
-// no kept steps).
+// no kept steps). An empty page past the first, a cursor past the end, is
+// none's: the gap was sent on the last page that had steps.
 func keptRunGapOn(at, start, n, total int) bool {
 	if at == total {
-		return start+n == total
+		return start+n == total && (n > 0 || start == 0)
 	}
 	return start <= at && at < start+n
 }
@@ -276,27 +325,35 @@ func consoleRunState(s lib.TaskState) bool {
 	return false
 }
 
-// consoleRunCursor is the page cursor for step index n.
+// consoleRunCursor is the page cursor for step index n of a run read from
+// TASKS, and keptRunCursor of one read from its kept record.
 func consoleRunCursor(n int) string { return lib.ConsoleRunCursorPrefix + strconv.Itoa(n) }
+func keptRunCursor(n int) string    { return lib.ConsoleRunKeptCursorPrefix + strconv.Itoa(n) }
 
-// parseConsoleRunCursor reads a cursor consoleRunCursor wrote; "" is the
-// first page. A leading zero, a sign, zero, or anything that isn't a
-// decimal index is not one it wrote.
-func parseConsoleRunCursor(before string) (int, bool) {
+// parseConsoleRunCursor reads a cursor consoleRunCursor or keptRunCursor
+// wrote, and says which (kept); "" is the first page. A leading zero, a
+// sign, zero, or anything that isn't a decimal index is not one it wrote.
+func parseConsoleRunCursor(before string) (n int, kept bool, ok bool) {
 	if before == "" {
-		return 0, true
+		return 0, false, true
 	}
 	digits, ok := strings.CutPrefix(before, lib.ConsoleRunCursorPrefix)
-	if !ok || digits == "" || digits[0] == '0' || len(digits) > 9 {
-		return 0, false
+	if !ok {
+		if digits, ok = strings.CutPrefix(before, lib.ConsoleRunKeptCursorPrefix); !ok {
+			return 0, false, false
+		}
+		kept = true
+	}
+	if digits == "" || digits[0] == '0' || len(digits) > 9 {
+		return 0, false, false
 	}
 	for _, c := range digits {
 		if c < '0' || c > '9' {
-			return 0, false
+			return 0, false, false
 		}
 	}
 	n, err := strconv.Atoi(digits)
-	return n, err == nil && n > 0
+	return n, kept, err == nil && n > 0
 }
 
 // consoleKeyToken reports whether s can be one token of a report record's

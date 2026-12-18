@@ -56,16 +56,25 @@ const (
 
 	// ConsoleReadRunStepMax bounds the steps in one page of a run, and
 	// ConsoleReadRunStepTextMax each step's text; ConsoleReadRunPageBytes
-	// bounds a page's step text in all. JSON escaping can write a byte as
-	// six (\u003c), so 128KiB of text is at most 768KiB encoded, and a full
-	// page of steps' other fields stays well inside the bus's 1MiB message.
+	// bounds a page's step text in all, and on a kept run's first page the
+	// result's text with it (the result's bytes come out of the steps'
+	// share). JSON escaping can write a byte as six (\u003c), so 128KiB of
+	// text is at most 768KiB encoded, and a full page of steps' other fields
+	// stays well inside the bus's 1MiB message. A page always holds its
+	// first step, which can't take a page over: a kept result (at most
+	// 96KiB) leaves the steps at least 32KiB, and one step, its tool and
+	// its text, is at most 8KiB.
 	ConsoleReadRunStepMax     = 200
 	ConsoleReadRunStepTextMax = 4 << 10
 	ConsoleReadRunPageBytes   = 128 << 10
 	// ConsoleRunCursorPrefix versions a run page's cursor: "s1." and the
-	// index of the next step. The console only echoes back a next it was
-	// given.
-	ConsoleRunCursorPrefix = "s1."
+	// index of the next step, for a run read from TASKS.
+	// ConsoleRunKeptCursorPrefix is a run read from its kept record
+	// (ConsoleRunRecord): its index counts the kept steps. A cursor of the
+	// other kind than the answer's source restarts the run at its first
+	// page. The console only echoes back a next it was given.
+	ConsoleRunCursorPrefix     = "s1."
+	ConsoleRunKeptCursorPrefix = "k1."
 )
 
 // ConsoleReadOps are the asks the route answers.

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"testing"
 	"time"
@@ -411,5 +412,149 @@ func TestTheGatewayReadsAKeptRunOnTheBus(t *testing.T) {
 	}
 	if gone := consoleRun(ctx, src, runs, *crPerson("dave"), ask); gone.Code != "" || gone.Run == nil || !gone.Run.Expired {
 		t.Errorf("with no bucket = %+v, want expired", gone)
+	}
+}
+
+// A cursor past a kept run's end (only a forged one gets here) reads as the
+// end: no steps, no next, and no gap, which the last page with steps sent.
+func TestAKeptCursorPastTheEndReadsAsTheEnd(t *testing.T) {
+	reader, read := keptRig(t, "t-end")
+	reader.kept[lib.EventRunStepsBucket]["k8s-event.t-end"] = keptJSON(t, lib.ConsoleRunRecord{
+		V: 1, TaskID: "t-end", State: string(lib.StateCompleted), Steps: keptSteps(3), Cut: 5, CutAt: 3, Result: "r",
+	})
+	ans := read("k1.999")
+	if ans.Code != "" || ans.Run == nil || ans.Run.Expired || len(ans.Run.Steps) != 0 || ans.More || ans.Next != "" {
+		t.Fatalf("a kept cursor past the end = %+v, want the run with no steps and no next", ans)
+	}
+	if ans.Run.NotKept != nil || ans.Run.Result != "" {
+		t.Errorf("a page past the end = %+v, want no gap and no result", ans.Run)
+	}
+	if first := read(""); first.Run == nil || first.Run.NotKept == nil {
+		t.Errorf("the first page = %+v, want the gap after the last kept step", first.Run)
+	}
+}
+
+// A cursor of the other kind than the answer's source restarts the run at
+// its first page: a TASKS cursor on a kept run (TASKS let the run go
+// between two pages) gets the result and the gap, and a kept cursor on a
+// run TASKS holds starts at TASKS' first step.
+func TestACursorOfTheOtherKindRestartsTheRun(t *testing.T) {
+	reader, read := keptRig(t, "t-turn")
+	reader.kept[lib.EventRunStepsBucket]["k8s-event.t-turn"] = keptJSON(t, lib.ConsoleRunRecord{
+		V: 1, TaskID: "t-turn", State: string(lib.StateCompleted), Steps: keptSteps(lib.ConsoleReadRunStepMax + 5), Cut: 7, CutAt: 2, Result: "the result",
+	})
+	ans := read("s1.3")
+	if ans.Run == nil || len(ans.Run.Steps) == 0 || ans.Run.Steps[0].Text != "kept 0" || ans.Run.Result != "the result" || ans.Run.NotKept == nil {
+		t.Fatalf("a TASKS cursor on a kept run = %+v, want its first page with the result and the gap", ans.Run)
+	}
+	if !strings.HasPrefix(ans.Next, lib.ConsoleRunKeptCursorPrefix) {
+		t.Errorf("a kept run's next = %q, want the kept prefix", ans.Next)
+	}
+	if second := read(ans.Next); second.Run == nil || second.Run.Steps[0].Text != fmt.Sprintf("kept %d", lib.ConsoleReadRunStepMax) || second.Run.Result != "" {
+		t.Errorf("the kept next = %+v, want the second page", second.Run)
+	}
+
+	reader.runs["platform/t-turn"] = runEvents(t, "t-turn",
+		runItem{artifact: lib.ArtifactProgress, text: "live 0"}, runItem{artifact: lib.ArtifactProgress, text: "live 1"}, runItem{final: true})
+	live := read("k1.1")
+	if live.Run == nil || stepKinds(live.Run) != "progress::live 0 | progress::live 1" || live.Run.Result != "" || live.Run.NotKept != nil {
+		t.Errorf("a kept cursor on a run TASKS holds = %+v, want TASKS' first page", live.Run)
+	}
+	for _, bad := range []string{"k1.0", "k1.01", "k1.", "k1.-1", "k2.1"} {
+		if ans := read(bad); ans.Code != lib.ConsoleReadMalformed {
+			t.Errorf("cursor %q = %+v, want malformed", bad, ans)
+		}
+	}
+}
+
+// TASKS has lost the run's first events (it keeps its newest ones): the
+// kept record is the answer when there is one; with none, TASKS' partial
+// run is, as before, with no gap marked.
+func TestARunTasksHasLostTheHeadOfIsReadFromItsRecord(t *testing.T) {
+	reader, read := keptRig(t, "t-head")
+	events := runEvents(t, "t-head",
+		runItem{artifact: lib.ArtifactProgress, text: "lost"}, runItem{artifact: lib.ArtifactProgress, text: "live tail"}, runItem{final: true})
+	reader.runs["platform/t-head"] = events[2:]
+	if task, _ := lib.FoldTask("t-head", events[2:]); task == nil || !task.SubmittedMissing {
+		t.Fatal("the fixture's fold does not say its head is missing")
+	}
+	ans := read("")
+	if ans.Run == nil || stepKinds(ans.Run) != "progress::live tail" || ans.Run.NotKept != nil || ans.Run.Expired {
+		t.Fatalf("no record = %+v, want TASKS' partial run with no gap", ans.Run)
+	}
+	reader.kept[lib.EventRunStepsBucket]["k8s-event.t-head"] = keptJSON(t, lib.ConsoleRunRecord{
+		V: 1, TaskID: "t-head", State: string(lib.StateCompleted), Steps: keptSteps(2), Cut: 9, CutAt: 1, Result: "kept result",
+	})
+	ans = read("")
+	if ans.Run == nil || stepKinds(ans.Run) != "progress::kept 0 | progress::kept 1" || ans.Run.Result != "kept result" ||
+		ans.Run.NotKept == nil || *ans.Run.NotKept != (lib.ConsoleRunGap{At: 1, Count: 9}) {
+		t.Errorf("with a record = %+v, want the kept run and its gap", ans.Run)
+	}
+	// A whole TASKS history is still TASKS' answer, record or not.
+	reader.runs["platform/t-head"] = events
+	if ans := read(""); ans.Run == nil || stepKinds(ans.Run) != "progress::lost | progress::live tail" || ans.Run.Result != "" {
+		t.Errorf("a whole history = %+v, want TASKS' run", ans.Run)
+	}
+}
+
+// A kept result the scrub grows past the bound is cut there with no second
+// note, and the writer's note stays.
+func TestAKeptResultTheScrubGrowsIsCutWithNoSecondNote(t *testing.T) {
+	note := fmt.Sprintf(runStepsResultCutNote, 12345)
+	pair := "password=ab\n"
+	if grown := scrubRunResult(pair).text; len(grown) <= len(pair) {
+		t.Fatalf("the scrub does not grow %q (%q)", pair, grown)
+	}
+	body := strings.Repeat(pair, (runStepsResultMax-len(note))/len(pair))
+	for _, c := range []struct{ name, stored, note string }{
+		{"with the writer's note", body + note, note},
+		{"with none", body, ""},
+	} {
+		reader, read := keptRig(t, "t-grow")
+		reader.kept[lib.EventRunStepsBucket]["k8s-event.t-grow"] = keptJSON(t, lib.ConsoleRunRecord{V: 1, TaskID: "t-grow", Result: c.stored})
+		got := read("").Run.Result
+		if len(got) > runStepsResultMax || !strings.HasSuffix(got, c.note) || strings.Count(got, "[result cut:") != strings.Count(c.note, "[result cut:") {
+			t.Errorf("%s: result is %d bytes, ends %q, want at most %d and the stored note alone", c.name, len(got), got[max(len(got)-60, 0):], runStepsResultMax)
+		}
+		if strings.Contains(got, "=ab") {
+			t.Errorf("%s: the result is not scrubbed", c.name)
+		}
+	}
+}
+
+// A record's state the protocol doesn't name is not passed on (the report's
+// is), and a stored step's truncated mark stays.
+func TestAKeptRunsUnknownStateAndTruncatedStepAreHandled(t *testing.T) {
+	reader, read := keptRig(t, "t-odd")
+	reader.reports[lib.EventReportsBucket]["k8s-event.t-odd"].State = lib.StateFailed
+	reader.kept[lib.EventRunStepsBucket]["k8s-event.t-odd"] = keptJSON(t, lib.ConsoleRunRecord{
+		V: 1, TaskID: "t-odd", State: strings.Repeat("<", 100),
+		Steps: []lib.ConsoleStep{{Kind: lib.ConsoleStepProgress, Text: "cut short" + consoleRunTruncatedNote, Truncated: true}},
+	})
+	ans := read("")
+	if ans.Run == nil || ans.Run.State != string(lib.StateFailed) {
+		t.Fatalf("run = %+v, want the report's state", ans.Run)
+	}
+	if !ans.Run.Steps[0].Truncated {
+		t.Errorf("a stored truncated step = %+v, want truncated kept", ans.Run.Steps[0])
+	}
+}
+
+// A failed read of a bucket is logged at Warn once per bucket, then at
+// Debug.
+func TestAFailedRunStepsReadWarnsOncePerBucket(t *testing.T) {
+	g := &Gateway{}
+	for i, c := range []struct {
+		bucket string
+		want   slog.Level
+	}{
+		{lib.EventRunStepsBucket, slog.LevelWarn},
+		{lib.EventRunStepsBucket, slog.LevelDebug},
+		{lib.ScheduledRunStepsBucket, slog.LevelWarn},
+		{lib.EventRunStepsBucket, slog.LevelDebug},
+	} {
+		if got := g.runStepsReadLevel(c.bucket); got != c.want {
+			t.Errorf("read %d of %s logs at %v, want %v", i, c.bucket, got, c.want)
+		}
 	}
 }

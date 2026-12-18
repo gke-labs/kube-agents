@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"slices"
 	"strings"
 	"time"
@@ -126,6 +127,16 @@ func (s gatewayReportSource) Report(ctx context.Context, bucket, key string) (*S
 // costs the run op this long before it answers expired.
 const runStepsReadTimeout = 2 * time.Second
 
+// runStepsReadLevel is the level a failed read of bucket is logged at: Warn
+// the first time in this process, Debug after, so a grant the bus lacks
+// doesn't log on every expired run's read.
+func (g *Gateway) runStepsReadLevel(bucket string) slog.Level {
+	if _, warned := g.runStepsReadWarned.LoadOrStore(bucket, true); warned {
+		return slog.LevelDebug
+	}
+	return slog.LevelWarn
+}
+
 func (s gatewayReportSource) RunSteps(ctx context.Context, bucket, key string) (*lib.ConsoleRunRecord, error) {
 	ctx, cancel := context.WithTimeout(ctx, runStepsReadTimeout)
 	defer cancel()
@@ -146,7 +157,7 @@ func (s gatewayReportSource) RunSteps(ctx context.Context, bucket, key string) (
 		s.g.log.Debug("run steps not read: no bucket", "bucket", bucket, "key", key, "err", err)
 		return nil, err
 	default:
-		s.g.log.Warn("run steps not read; the run answers expired", "bucket", bucket, "key", key, "err", err)
+		s.g.log.Log(ctx, s.g.runStepsReadLevel(bucket), "run steps not read; the run answers expired", "bucket", bucket, "key", key, "err", err)
 		return nil, err
 	}
 	var r lib.ConsoleRunRecord
