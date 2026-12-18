@@ -284,8 +284,8 @@ For the text:
 
 4. The rows of the inventory that this page names give their destination (in the change that adds
    this page). With the answers to rows 5 and 6, the memory row and the summary of group (i) of
-   the inventory, and the comment "memory read-only" of the worked `platform` profile in
-   `spec-subagent-profiles.md`, say the result.
+   the inventory, and the toolsets comment of the worked `platform` profile in
+   `spec-subagent-profiles.md`, say the result (in the same change).
 
 ## What stays out
 

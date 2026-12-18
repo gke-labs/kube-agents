@@ -461,7 +461,7 @@ Destinations for the plugins and the AgentPlugin CRD (#6671), by hooks row:
 - `tool_call_audit`: rows 2 and 3 (decided), the per-tool record; row 4 (decided), the approval lines and the message line. How the record ships: #6674.
 - The AgentPlugin CRD: row 14 (decided), for each part. A skill: a persona artifact, after #6668. An ingress route or a platform adapter: the event-trigger path (#6528). `config`, `env` and a Secret: no counterpart. The plugin's own code: #1726.
 
-To move this group, needed: equivalents for memory recall, the plugin hooks (PR ledger, OTel, per-tool records), the chat/v1 presenter and rate-limit backoff. Everything else is specific to the current harness and not needed on a profile.
+To move this group, needed: equivalents for the plugin hooks (PR ledger, OTel, per-tool records), the chat/v1 presenter and rate-limit backoff, and the build of the equivalent for memory recall: runs row 6 is decided ("yes, for both banks"), and build item 3 of the runs design builds it. Everything else is specific to the current harness and not needed on a profile.
 
 ## (j) Operator-Rendered Infrastructure
 
