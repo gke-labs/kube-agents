@@ -679,10 +679,14 @@ type DispatchScript struct {
 	Bus bool `json:"bus,omitempty"`
 }
 
-// ScriptBusProfile is the one profile whose scripts may be handed the bus
-// (#9951): the auth callout grants the decision-memory curator's subjects to
-// this profile's pods alone (authcallout.helpersCuratorProfile).
-const ScriptBusProfile = "helpers"
+// ScriptBusProfile and ScriptBusTier are the one profile and tier whose
+// scripts may be handed the bus (#9951): the auth callout grants the
+// decision-memory curator's subjects to those pods alone
+// (authcallout.helpersCuratorProfile and helpersCuratorTier).
+const (
+	ScriptBusProfile = "helpers"
+	ScriptBusTier    = "unattended"
+)
 
 // DrainingTier is one tier a live profile drains, until Until.
 type DrainingTier struct {
