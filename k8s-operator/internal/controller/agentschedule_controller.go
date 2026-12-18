@@ -1282,8 +1282,9 @@ func (r *AgentScheduleReconciler) schedulesForProfile(ctx context.Context, obj c
 	return reqs
 }
 
-// schedulesInNamespace maps a PlatformAgent event to every schedule beside
-// it, so a schedule created before its install is accepted once it exists.
+// schedulesInNamespace maps a PlatformAgent or Tier event to every schedule
+// beside it: a schedule created before its install is accepted once it
+// exists, and a built-in schedule follows a change to its profile's Tier.
 func (r *AgentScheduleReconciler) schedulesInNamespace(ctx context.Context, obj client.Object) []reconcile.Request {
 	var list agentv1alpha1.AgentScheduleList
 	if err := r.List(ctx, &list, client.InNamespace(obj.GetNamespace())); err != nil {
