@@ -901,7 +901,10 @@ The two labels are the two people:
   falls through [`hack/OWNERS`](../hack/OWNERS), which sets `no_parent_owners` but names no
   reviewers, so a change to the two presubmit roster files alone takes its `lgtm` from anyone in the
   root lists as well as from `eval-crew`, while its `approved` stays `eval-crew`'s alone — the reason
-  the root approvers are repeated under `reviewers`. This is what the auto-requested human reviewer
+  the root approvers are repeated under `reviewers`. The same holds for the files the other
+  `eval-crew` filters fence, in [`scripts/OWNERS`](../scripts/OWNERS),
+  [`charts/kube-agents/files/OWNERS`](../charts/kube-agents/files/OWNERS) and
+  [`tests/OWNERS`](../tests/OWNERS). This is what the auto-requested human reviewer
   is being asked for. Prow does not take an `/lgtm` from the pull request's own author, so every
   change needs one other person from those lists however it is approved.
   `trusted_team_for_sticky_lgtm: Googlers` is configured, which means a push after the label lands
