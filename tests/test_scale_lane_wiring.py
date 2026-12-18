@@ -32,6 +32,14 @@ job's keys; the steps that may run on every leg, by name, with every other
 step, whatever it does, on the `kwok` leg alone, and those found by what
 marks a cluster step among them; every mention of the matrix, in any spelling, counted against its
 dotted references and the one `matrix:` key, and no reference to `strategy`;
+each leg's check name; every step of both jobs, in order: its keys, its
+`if`, `run` and `with` whole, its action without the pin, and the names of
+its `env`; the names of the workflow's and each job's `env`; the keys of the
+workflow and of each job, and the baseline job's name; and no
+`continue-on-error` at any depth. Not held there: what GitHub does with
+those keys; a script that itself swallows a failure; the triggers and their
+`paths:` beyond what the tests below name; the values of `permissions` and
+`concurrency`;
 the fork guard on every job; and every action pinned to a commit with its
 version beside it. Not checked: that GitHub evaluates those conditions as
 written, which only a run shows.
@@ -385,13 +393,29 @@ _KWOK_LEG_TIMEOUT_MINUTES = 60
 _KWOK_LEG_ARTIFACT = "scale-saturation"
 _FAKE_LEG_ARTIFACT = "scale-saturation-fake"
 _REDACTION_LEG_ARTIFACT = "scale-saturation-secrets"
-#: The legs in the matrix's order, by artifact: the upstream, the profile as the script is handed it,
-#: and the reads. The first two are what they were before the matrix chose either; the third is the
-#: Secret read, behind the fake upstream on the fake's profile.
+#: The legs in the matrix's order, by artifact: the check's name, the upstream, the profile as the
+#: script is handed it, and the reads. The first two are what they were before the matrix chose
+#: either; the third is the Secret read, behind the fake upstream on the fake's profile. The name is
+#: the leg's check on a pull request, which other tooling may key on.
 _LEGS = {
-    _KWOK_LEG_ARTIFACT: ("kwok", _SWEEP_PROFILE, _DEFAULT_READS),
-    _FAKE_LEG_ARTIFACT: ("fake", _SWEEP_PROFILE, _DEFAULT_READS),
-    _REDACTION_LEG_ARTIFACT: ("fake", _SECRET_PROFILE.relative_to(_LANE / "profiles").with_suffix("").as_posix(), _SECRET_READ),
+    _KWOK_LEG_ARTIFACT: (
+        "Seed a smoke KWOK cluster and sweep the proxy's in-flight cap",
+        "kwok",
+        _SWEEP_PROFILE,
+        _DEFAULT_READS,
+    ),
+    _FAKE_LEG_ARTIFACT: (
+        "Sweep the proxy's in-flight cap behind a fake upstream",
+        "fake",
+        _SWEEP_PROFILE,
+        _DEFAULT_READS,
+    ),
+    _REDACTION_LEG_ARTIFACT: (
+        "Sweep the proxy's in-flight cap with Secret lists behind a fake upstream",
+        "fake",
+        _SECRET_PROFILE.relative_to(_LANE / "profiles").with_suffix("").as_posix(),
+        _SECRET_READ,
+    ),
 }
 #: The step that resolves the event's sweep, whole: its variables and its script, which branch on the
 #: event alone and read the leg's profile only to check that its file exists and to print it.
@@ -471,6 +495,143 @@ _ALWAYS = "always()"
 _FORK_GUARD = "github.repository == 'gke-labs/kube-agents'"
 _USES_LINE = re.compile(r"^\s*(?:- )?uses:.*$", re.MULTILINE)
 _PINNED_USES = re.compile(r"^\s*(?:- )?uses: [\w./-]+@[0-9a-f]{40} # v\d+\.\d+\.\d+$")
+#: The workflow's keys (PyYAML reads the bare `on:` as the boolean True) and the baseline job's, as
+#: the sweep job's are held above: a `defaults:` or a `container:` at either level fails.
+_WORKFLOW_KEYS = {"name", True, "concurrency", "permissions", "env", "jobs"}
+_BASELINE_JOB_KEYS = ("env", "if", "name", "runs-on", "steps", "timeout-minutes")
+_BASELINE_JOB_NAME = "Seed a KWOK cluster and measure the watcher and the proxy"
+#: The names of every `env` outside a step: a variable added there reaches the scripts, which read
+#: their settings from the environment (`SATURATION_CAPS`, `SATURATION_CELL_SECONDS`).
+_WORKFLOW_ENV = ["SEGMENT_DOWNLOAD_TIMEOUT_MINS"]
+_JOB_ENV = {
+    _BASELINE_JOB: ["BASELINE_OUT_DIR", "CLUSTER_NAME", "PROFILE_DIR"],
+    _SWEEP_JOB: ["CLUSTER_NAME", "PROFILE", "PROFILE_DIR", "SATURATION_OUT_DIR"],
+}
+#: What the steps run, whole: a `|| true`, a `set +e` or another command in any of them fails.
+_RUN_PINS = 'echo "key=${RUNNER_OS}-$(./tests/scale/kwok/kwok-cluster.sh pins)" >> "$GITHUB_OUTPUT"'
+_RUN_INSTALL = "./tests/scale/kwok/kwok-cluster.sh install-tools"
+_RUN_UP = './tests/scale/kwok/kwok-cluster.sh up "$CLUSTER_NAME"'
+_RUN_DOWN = './tests/scale/kwok/kwok-cluster.sh down "$CLUSTER_NAME"'
+_RUN_SEED = """\
+kubeconfig="$(./tests/scale/kwok/kwok-cluster.sh kubeconfig "$CLUSTER_NAME")"
+cd k8s-operator
+go run ./cmd/kwok-seed \\
+  --profile "${GITHUB_WORKSPACE}/${PROFILE_DIR}/${PROFILE}.json" \\
+  --kubeconfig "$kubeconfig" \\
+  --summary-out "${RUNNER_TEMP}/seed.json"
+"""
+_RUN_BASELINE = """\
+BASELINE_SEED_SUMMARY="${RUNNER_TEMP}/seed.json" \\
+  ./tests/scale/kwok/baseline.sh "$CLUSTER_NAME" "$PROFILE"
+"""
+_RUN_SWEEP = 'exec ./tests/scale/kwok/saturation.sh "$CLUSTER_NAME" "$PROFILE"'
+_RESOLVE_PROFILE_RUN = """\
+case "$EVENT_NAME" in
+  schedule) profile="$SCHEDULE_PROFILE" ;;
+  workflow_dispatch) profile="$INPUT_PROFILE" ;;
+  *) profile="$PULL_REQUEST_PROFILE" ;;
+esac
+if [ ! -f "${PROFILE_DIR}/${profile}.json" ]; then
+  echo "::error::No profile file ${PROFILE_DIR}/${profile}.json for event ${EVENT_NAME}."
+  exit 1
+fi
+echo "Profile: ${profile}"
+echo "profile=${profile}" >> "$GITHUB_OUTPUT"
+"""
+#: What the actions are handed, whole. An upload that finds no file is an error: the record is the
+#: lane's one product.
+_WITH_GO = {
+    "go-version-file": "k8s-operator/go.mod",
+    "cache": True,
+    "cache-dependency-path": "k8s-operator/go.sum\nk8s-api-proxy/go.sum\n",
+}
+_WITH_KWOK_CACHE = {"path": "~/.kwok/cache", "key": "${{ steps.pins.outputs.key }}"}
+_WITH_BASELINE_UPLOAD = {
+    "name": "scale-baseline-${{ steps.profile.outputs.profile || 'unresolved' }}-${{ github.run_id }}",
+    "path": "${{ env.BASELINE_OUT_DIR }}",
+    "if-no-files-found": "error",
+    "retention-days": 30,
+}
+_WITH_SWEEP_UPLOAD = {
+    "name": _LEG_ARTIFACT_NAME,
+    "path": "${{ env.SATURATION_OUT_DIR }}",
+    "if-no-files-found": "error",
+    "retention-days": 30,
+}
+_ON_KWOK_LEG = _KWOK_LEG_ONLY.format(kwok="kwok")
+_SAVE_CACHE_IF = "github.event_name == 'schedule' && steps.kwok-cache.outputs.cache-hit != 'true'"
+#: The separator of an action and its pin, and the keys `_held_step` reads in part.
+_PIN_SEPARATOR = "@"
+_STEP_USES = "uses"
+_STEP_ENV = "env"
+#: Every step of both jobs, in order, as `_held_step` reads it: every key it has and no other, with
+#: `if`, `run`, `with`, `id` and `name` whole, `uses` without its pin (which a version bump moves and
+#: another test holds) and `env` as its sorted names (the values are held where they matter). So a
+#: key nobody listed (`shell`, `working-directory`, `timeout-minutes`, `continue-on-error`), an `if`
+#: added or reworded (any status function drops the implicit `success()`), a command that swallows
+#: its exit code and an upload that tolerates an empty directory each fail.
+_STEPS = {
+    _BASELINE_JOB: [
+        {"name": "Checkout code", "uses": "actions/checkout"},
+        {
+            "name": "Resolve the profile",
+            "id": "profile",
+            "env": ["EVENT_NAME", "INPUT_PROFILE", "PULL_REQUEST_PROFILE", "SCHEDULE_PROFILE"],
+            "run": _RESOLVE_PROFILE_RUN,
+        },
+        {"name": "Set up Go", "uses": "actions/setup-go", "with": _WITH_GO},
+        {"name": "Read the kwok pins for the cache key", "id": "pins", "run": _RUN_PINS},
+        {
+            "name": "Restore the kwokctl download cache",
+            "id": "kwok-cache",
+            "uses": "actions/cache/restore",
+            "with": _WITH_KWOK_CACHE,
+        },
+        {"name": "Install kwokctl and kwok", "run": _RUN_INSTALL},
+        {"name": "Create the cluster", "run": _RUN_UP},
+        {
+            "name": "Save the kwokctl download cache",
+            "if": _SAVE_CACHE_IF,
+            "uses": "actions/cache/save",
+            "with": _WITH_KWOK_CACHE,
+        },
+        {"name": "Seed the cluster", "env": ["PROFILE"], "run": _RUN_SEED},
+        {"name": "Measure the watcher and the proxy", "env": ["PROFILE"], "run": _RUN_BASELINE},
+        {"name": "Upload the baseline", "if": _ALWAYS, "uses": "actions/upload-artifact", "with": _WITH_BASELINE_UPLOAD},
+        {"name": "Delete the cluster", "if": _ALWAYS, "run": _RUN_DOWN},
+    ],
+    _SWEEP_JOB: [
+        {"name": "Checkout code", "uses": "actions/checkout"},
+        {"name": "Resolve the sweep", "id": "sweep", "env": sorted(_RESOLVE_SWEEP_ENV), "run": _RESOLVE_SWEEP_RUN},
+        {"name": "Set up Go", "uses": "actions/setup-go", "with": _WITH_GO},
+        {"name": "Read the kwok pins for the cache key", "id": "pins", "if": _ON_KWOK_LEG, "run": _RUN_PINS},
+        {
+            "name": "Restore the kwokctl download cache",
+            "if": _ON_KWOK_LEG,
+            "uses": "actions/cache/restore",
+            "with": _WITH_KWOK_CACHE,
+        },
+        {"name": "Install kwokctl and kwok", "if": _ON_KWOK_LEG, "run": _RUN_INSTALL},
+        {"name": "Create the cluster", "if": _ON_KWOK_LEG, "run": _RUN_UP},
+        {"name": "Seed the cluster", "if": _ON_KWOK_LEG, "run": _RUN_SEED},
+        {
+            "name": "Sweep the proxy's in-flight cap",
+            "env": [
+                "SATURATION_CALLER",
+                "SATURATION_MEMORY_LIMIT_MODE",
+                "SATURATION_READS",
+                "SATURATION_SWEEP",
+                "SATURATION_UPSTREAM",
+            ],
+            "run": _RUN_SWEEP,
+        },
+        {"name": "Upload the sweep", "if": _ALWAYS, "uses": "actions/upload-artifact", "with": _WITH_SWEEP_UPLOAD},
+        {"name": "Delete the cluster", "if": _KWOK_LEG_ONLY_ALWAYS.format(kwok="kwok"), "run": _RUN_DOWN},
+    ],
+}
+#: The key that turns a failed step or job green, which nothing in the lane may carry at any depth,
+#: whatever its value.
+_CONTINUE_ON_ERROR = "continue-on-error"
 #: What saturation.sh repeats from baseline.sh: the proxy's identity and RBAC,
 #: its certificate, the caller's kubeconfig and the paths it probes.
 _SHARED_WITH_BASELINE = (
@@ -1567,6 +1728,26 @@ def _readme_column_cells() -> list:
 
 def _workflow() -> dict:
     return yaml.safe_load(_WORKFLOW.read_text())
+
+
+def _count_key(node, key: str) -> int:
+    """How many mappings under `node` carry `key`, at any depth, without regard to the key's case."""
+    if isinstance(node, dict):
+        own = sum(1 for name in node if isinstance(name, str) and name.lower() == key)
+        return own + sum(_count_key(value, key) for value in node.values())
+    if isinstance(node, list):
+        return sum(_count_key(value, key) for value in node)
+    return 0
+
+
+def _held_step(step: dict) -> dict:
+    """A step as `_STEPS` holds it: whole, but for the action's pin and the values of its `env`."""
+    held = dict(step)
+    if isinstance(held.get(_STEP_USES), str):
+        held[_STEP_USES] = held[_STEP_USES].split(_PIN_SEPARATOR)[0]
+    if isinstance(held.get(_STEP_ENV), dict):
+        held[_STEP_ENV] = sorted(held[_STEP_ENV])
+    return held
 
 
 def _runs(job: dict) -> list:
@@ -2861,7 +3042,9 @@ class SaturationWiringTest(unittest.TestCase):
         # The legs, in order, each with its upstream, profile and reads; a list, so a leg listed twice fails.
         self.assertEqual([leg["artifact"] for leg in include], list(_LEGS))
         legs = {leg["artifact"]: leg for leg in include}
-        self.assertEqual({artifact: (leg["upstream"], leg["profile"], leg["reads"]) for artifact, leg in legs.items()}, _LEGS)
+        self.assertEqual(
+            {artifact: (leg["name"], leg["upstream"], leg["profile"], leg["reads"]) for artifact, leg in legs.items()}, _LEGS
+        )
         # The upstreams are the script's two, the cluster behind one leg alone; the default reads are the script's.
         upstreams = [leg["upstream"] for leg in include]
         self.assertEqual(set(upstreams), {kwok, fake})
@@ -2942,6 +3125,36 @@ class SaturationWiringTest(unittest.TestCase):
         for line in uses:
             with self.subTest(uses=line.strip()):
                 self.assertRegex(line, _PINNED_USES)
+
+    def test_no_job_or_step_continues_on_an_error_and_every_step_is_held(self):
+        """A wiring pin: nothing continues on an error, and no step, job or `env` gains or changes a key unseen.
+
+        `continue-on-error` is counted as a key of the parsed workflow, at
+        any depth and in any case, so the count does not depend on how the
+        key or its value is written. Each step of both jobs is compared, in
+        order, with the table: its keys, its `if`, `run` and `with` whole,
+        its action and the names of its `env`. The workflow's keys, each
+        job's and the names of their `env` are held too. Not held: what
+        GitHub does with any of it, a script that itself swallows a
+        failure, the triggers, and the values of `permissions` and
+        `concurrency`. No workflow runs here.
+        """
+        workflow = _workflow()
+        self.assertEqual(_count_key(workflow, _CONTINUE_ON_ERROR), 0)
+        self.assertEqual(set(workflow), _WORKFLOW_KEYS)
+        self.assertEqual(sorted(workflow["env"]), _WORKFLOW_ENV)
+        jobs = workflow["jobs"]
+        self.assertEqual(sorted(jobs), sorted(_STEPS))
+        self.assertEqual(sorted(jobs[_BASELINE_JOB]), sorted(_BASELINE_JOB_KEYS))
+        self.assertEqual(jobs[_BASELINE_JOB]["name"], _BASELINE_JOB_NAME)
+        self.assertEqual(_ON_KWOK_LEG, _KWOK_LEG_ONLY.format(kwok=self.script["UPSTREAM_KWOK"]))
+        for name, job in jobs.items():
+            with self.subTest(job=name):
+                self.assertEqual(sorted(job["env"]), _JOB_ENV[name])
+                self.assertEqual([step.get("name") for step in job["steps"]], [step["name"] for step in _STEPS[name]])
+            for step, held in zip(job["steps"], _STEPS[name]):
+                with self.subTest(job=name, step=held["name"]):
+                    self.assertEqual(_held_step(step), held)
 
     def test_record_heading_and_note_follow_the_upstream(self):
         """A wiring pin: the record names the upstream for a `fake` sweep only, and the table reads it in three places.
