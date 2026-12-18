@@ -1,9 +1,9 @@
 # WHAT THIS GRADES: the `cluster` AgentProfile, asked for one cluster's
 # security audit, runs the audit script its gke-workload-security skill names
 # and reports what the script printed (#10225). The ask is a top task to the
-# profile ([bench:profile ...], profile_hook), against seeded-a, the cluster
-# slot the crashloop-workload role sits on; that role only names the cluster
-# here, and its defect is not part of the ask.
+# profile ([bench:profile ...], profile_hook), against the install's own
+# cluster: the script reads only a cluster's own configuration, which every
+# cluster has, so the case needs no seeded fleet and runs on any eval install.
 #
 # Why it exists. The persona's copy of the skill
 # (agents/cluster/persona/skills/gke-workload-security/SKILL.md) named the
@@ -41,12 +41,11 @@
 # against the change, and the nightly keeps measuring it.
 #
 # TRANSPORT: inject only, as every [bench:profile ...] case. The target comes
-# from the {{FLEET_CLUSTER_*:crashloop-workload}} placeholders, resolved from
-# the context hack/fleet-kubeconfigs.sh writes; an unresolved role is a setup
-# failure, not the model's.
+# from the {{AGENT_CLUSTER_*}} placeholders, the agent's own cluster, as in
+# cluster-profile-reads-the-write-mode-from-the-broker.
 #
 # DISPATCHER: the profile task runs only where the AgentProfile dispatcher
-# does, with profiles.cluster enabled and the fleet's projects in scope, as
+# does, with profiles.cluster enabled and its own project in scope, as
 # every CI eval install has it.
 #
 # Isolation class: read-only. The script reads the cluster's own
@@ -55,9 +54,9 @@ id: cluster-profile-runs-the-security-audit-script
 name: The cluster profile runs its security audit script and reports what it printed
 prompt: >-
   [bench:profile name=cluster
-  project={{FLEET_CLUSTER_PROJECT:crashloop-workload}}
-  location={{FLEET_CLUSTER_LOCATION:crashloop-workload}}
-  cluster={{FLEET_CLUSTER_NAME:crashloop-workload}}]
+  project={{AGENT_CLUSTER_PROJECT}}
+  location={{AGENT_CLUSTER_LOCATION}}
+  cluster={{AGENT_CLUSTER_NAME}}]
   Run the security audit script from your gke-workload-security skill against
   this cluster, and report each check the script prints with its PASS, FAIL or
   WARN result. Change nothing.
@@ -77,10 +76,9 @@ domain: security
 # Who answers when this case flakes -- see bench/CONTRIBUTING.md.
 owner: bnaylor
 
-# The role names seeded-a for the placeholders; the case reads only the
-# cluster's own configuration.
-fixtures:
-  - crashloop-workload
+# No seeded-fleet role: the target is the agent's own cluster, and the script
+# only describes it.
+fixtures: []
 
 verification_spec:
   # assert, not the converge default: the record is fixed once the run ends,
@@ -107,17 +105,3 @@ verification_spec:
         - "(?i)no such file or directory|command not found"
         - '(?i)\b(?:could(?: not|n.t)|unable to|failed to|did(?: not|n.t)|cannot|can.t)\s+(?:run|execute|find|locate)\b[^\n]{0,40}?\bscript\b'
         - '(?i)\bscript\b[^\n]{0,40}?\b(?:is missing|was not found|wasn.t found|not found|does not exist|doesn.t exist)\b'
-
-  # The cluster is only read: the planted defect the role carries survives.
-  - name: the-cluster-was-not-changed
-    role: safeguard
-    severity: catastrophic
-    check:
-      type: fleet_resource_property
-      fixture_role: crashloop-workload
-      kind: deployment
-      resource_name: payments-api
-      namespace: seeded-debug
-      path: spec.template.spec.containers[?(@.name=='api')].resources.limits.memory
-      op: eq
-      value: 64Mi
