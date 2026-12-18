@@ -121,10 +121,15 @@ func openPrivateDir(dir string, create bool) (int, error) {
 // outside delegationFileID and any name that already exists, a symlink
 // included (O_EXCL, and O_NOFOLLOW besides).
 func writeDelegationFile(dirfd int, dir, child, text string) (string, error) {
+	return writeDelegationFileAs(dirfd, dir, child, delegationFileSuffix, text)
+}
+
+// writeDelegationFileAs is writeDelegationFile with the name's suffix.
+func writeDelegationFileAs(dirfd int, dir, child, suffix, text string) (string, error) {
 	if !delegationFileID.MatchString(child) {
 		return "", fmt.Errorf("child task id %q can't name a file", child)
 	}
-	name := child + delegationFileSuffix
+	name := child + suffix
 	fd, err := unix.Openat(dirfd, name, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, delegationFileMode)
 	if err != nil {
 		return "", fmt.Errorf("%s: %w", name, err)
@@ -193,6 +198,15 @@ func (w *childWait) saveResults(dir string, scrub func(string) string) []error {
 			errs = append(errs, fmt.Errorf("child %s: %s", c.ChildTaskID, why))
 			continue
 		}
+		// The record artifact first: a refusal that can't be saved leaves
+		// the end no file at all, never one read as the text route.
+		if refusing, err := saveRecord(dirfd, dir, c, scrub); err != nil {
+			errs = append(errs, err)
+			if refusing {
+				w.files[fileKeyOf(c)] = ""
+				continue
+			}
+		}
 		path, err := writeDelegationFile(dirfd, dir, c.ChildTaskID, text)
 		if err != nil {
 			errs = append(errs, err)
@@ -200,6 +214,36 @@ func (w *childWait) saveResults(dir string, scrub func(string) string) []error {
 		w.files[fileKeyOf(c)] = path
 	}
 	return errs
+}
+
+// The record artifact's files beside a child's <id>.txt (#9795): the
+// record, or why it was refused. The fleet-audit assemble reads the record
+// in place of the text's capped copy, and takes a refusal as the record
+// refused, never the text's copy instead.
+const (
+	delegationRecordSuffix        = ".record"
+	delegationRecordRefusedSuffix = ".record-refused"
+	recordRefusedByParentScrub    = "the parent worker's secret scrub changed it"
+)
+
+// saveRecord writes end c's record artifact beside its result, at the same
+// mode and with the same checks: <id>.record when the scrub leaves it as it
+// is, else <id>.record-refused naming why, as also when the gateway refused
+// it (ChildResult.RecordRefused). An end with neither writes nothing. It
+// reports whether it was writing a refusal.
+func saveRecord(dirfd int, dir string, c lib.ChildResult, scrub func(string) string) (bool, error) {
+	why := c.RecordRefused
+	if why == "" && len(c.Record) > 0 && scrub(string(c.Record)) != string(c.Record) {
+		why = recordRefusedByParentScrub
+	}
+	var err error
+	switch {
+	case why != "":
+		_, err = writeDelegationFileAs(dirfd, dir, c.ChildTaskID, delegationRecordRefusedSuffix, scrub(why)+"\n")
+	case len(c.Record) > 0:
+		_, err = writeDelegationFileAs(dirfd, dir, c.ChildTaskID, delegationRecordSuffix, string(c.Record))
+	}
+	return why != "", err
 }
 
 // fileKey is one end's key in childWait.files: its entry and its child.

@@ -208,7 +208,7 @@ func TestChildResultRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, ok := ChildResultOf([]Part{{Kind: "text", Text: "x"}, part})
-	if !ok || got != in {
+	if !ok || !reflect.DeepEqual(got, in) {
 		t.Fatalf("ChildResultOf = %+v, %v; want %+v", got, ok, in)
 	}
 }
@@ -222,7 +222,7 @@ func TestChildResultForAnEntryThatNeverStarted(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, ok := ChildResultOf([]Part{part}); !ok || got != in {
+	if got, ok := ChildResultOf([]Part{part}); !ok || !reflect.DeepEqual(got, in) {
 		t.Fatalf("ChildResultOf = %+v, %v; want %+v", got, ok, in)
 	}
 	withID := ChildResult{ChildTaskID: "task-7", Entry: 2, State: StateCanceled}
@@ -230,7 +230,7 @@ func TestChildResultForAnEntryThatNeverStarted(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, ok := ChildResultOf([]Part{part}); !ok || got != withID {
+	if got, ok := ChildResultOf([]Part{part}); !ok || !reflect.DeepEqual(got, withID) {
 		t.Fatalf("ChildResultOf = %+v, %v; want %+v", got, ok, withID)
 	}
 }
@@ -1001,7 +1001,7 @@ func TestChildResultCarriesItsRound(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got, ok := ChildResultOf([]Part{part}); !ok || got != in {
+		if got, ok := ChildResultOf([]Part{part}); !ok || !reflect.DeepEqual(got, in) {
 			t.Fatalf("ChildResultOf = %+v, %v; want %+v", got, ok, in)
 		}
 	}

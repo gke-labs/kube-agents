@@ -896,6 +896,10 @@ type BatchEnd struct {
 	// (healProfileBatch) and clears this, or the ask bound drops the end
 	// with its text past AskTTL (TaskRef.clearBatchText).
 	Unsent bool `json:"unsent,omitempty"`
+	// Record is the child's record artifact for a profile parent, sent with
+	// the end as it comes and never saved: an end the heal sends again goes
+	// without it, and the parent reads the text's capped record (#9795).
+	Record []byte `json:"-"`
 }
 
 // fanOut reports a turn whose request was a batch of two or more children.

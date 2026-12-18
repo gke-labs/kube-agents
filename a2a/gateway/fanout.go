@@ -209,6 +209,7 @@ func (g *Gateway) batchChildEnded(ctx context.Context, rec *SessionRecord, child
 		} else {
 			end.Unsent = true
 		}
+		end.Record = nil
 		rec.setBatchEnd(child.ID, &end)
 		left := rec.batchLeft(parent)
 		log.Info("fan-out child ended", "state", end.State, "left", left, "parent", "profile")

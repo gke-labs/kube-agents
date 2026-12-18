@@ -2269,7 +2269,9 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 		return Result{State: state}, a.finalize(state, unstructuredReasoningReason(a.harnessSession), "")
 	case sawResult && resultErr == "":
 		// A child that ran an allowlisted collector command returns the
-		// record that command printed, at the head of its result.
+		// record that command printed, at the head of its result, and the
+		// whole record its seal wrote as the record artifact, first.
+		a.publishRecord(a.verbatim.recordArtifact())
 		return a.completeWith(a.verbatim.compose(resultText))
 	case sawResult:
 		state := lib.StateFailed
@@ -2588,6 +2590,27 @@ func (a *adapter) publishResult(text string, layout bool) error {
 		}
 	}
 	return nil
+}
+
+// publishRecord publishes a child's record artifact (lib.ArtifactRecord,
+// #9795), scrubbed as the result is. A record the scrub changed goes as
+// changed, so the parent refuses it (its seal no longer holds) rather than
+// read the result's capped copy. Best-effort: the result carries the record
+// capped, which a parent reads when no artifact came.
+func (a *adapter) publishRecord(record []byte) {
+	if len(record) == 0 || a.failClosed() {
+		return
+	}
+	part, err := lib.RecordArtifactPart([]byte(a.scrub(string(record))))
+	if err != nil {
+		a.log.Warn("record artifact not published; the result carries the record capped", "err", err)
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), terminalPublishTimeout)
+	defer cancel()
+	if err := a.publishArtifactPartsAcked(ctx, lib.ArtifactRecord, []lib.Part{part}, false, true); err != nil {
+		a.log.Warn("record artifact not published; the result carries the record capped", "err", err)
+	}
 }
 
 // resultParts is the result's text as a person reads it and, with layout,
