@@ -1223,9 +1223,10 @@ SPLIT_WITHHELD_LIMITATION = (
 # §3.4 in split mode runs only the sub-rules that need no complete cluster list.
 SPLIT_DISK_LIMITATION = (
     "unattached-disk ran without the sub-rules that need the project's whole cluster list, because "
-    + SPLIT_INCOMPLETE_REASON + ": it skipped every disk a PersistentVolumeClaim created, even one "
-    "labelled for a cluster this run read, since a cluster of that name in another location may still "
-    "bind it; it gave no disk the 7-day floor for a cluster this "
+    + SPLIT_INCOMPLETE_REASON + ": it skipped every disk labelled for a cluster this run did not read, "
+    "and every disk a PersistentVolumeClaim created, even one labelled for a cluster this run read, "
+    "since a cluster it was not handed, or one of the same name in another location, may still bind "
+    "it; it gave no disk the 7-day floor for a cluster this "
     "project no longer runs, and judged no node boot disk."
 )
 # A read the merge's replay of the project half asks for and the
@@ -6006,9 +6007,9 @@ def check_unattached_disk(
         if unread_clusters and (owner in unread_clusters or (not owner and _pvc_origin(disk))):
             continue
         # Split mode skips every disk a PVC created, labelled or not: a cluster
-        # of the same name in another location may still bind it, and the
-        # label carries a name, never a location (I-845; the project's whole
-        # cluster list, #10284, restores the PVC disks).
+        # the parent never delegated, or one of the same name in another
+        # location, may still bind it, and the label carries a name, never a
+        # location. The project's whole cluster list (#10284) restores them.
         if read_clusters is not None and ((owner and owner not in read_clusters) or _pvc_origin(disk)):
             continue
         idle_since, idle_phrase = _idle_since(disk)
@@ -8288,7 +8289,8 @@ def _merged_project_entry(
     entry = collect_project_compute(
         project, False, facts, run=replay, now=datetime.fromisoformat(reads["now"]),
         known_clusters={name for name, _ in delegated}, clusters_read=len(delegated & collected),
-        unread_labels=_unread_labels(delegated, collected), read_clusters=frozenset(name for name, _ in collected),
+        unread_clusters=_unread_names(delegated, collected), unread_labels=_unread_labels(delegated, collected),
+        read_clusters=frozenset(name for name, _ in collected),
     )
     if entry and entry.get("outcome") == COLLECTED_OUTCOME:
         # The digest of each read's output as gcloud printed it, as the sweep records it.

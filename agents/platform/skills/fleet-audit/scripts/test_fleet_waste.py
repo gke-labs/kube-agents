@@ -5,6 +5,7 @@ import contextlib
 import inspect
 import io
 import json
+import re
 import shlex
 import subprocess
 import os
@@ -5576,10 +5577,10 @@ class UnattachedDiskTest(unittest.TestCase):
         self.assertEqual(len(fw.check_unattached_disk([disk], set(), now=NOW, unread_clusters=frozenset({"sick"}))), 1)
 
     def test_split_mode_skips_every_pvc_disk_even_one_labelled_for_a_read_cluster(self):
-        """I-845: a split run holds the clusters it was handed, never the
+        """A split run holds the clusters it was handed, never the
         project's whole list, and the label carries a name with no location.
         A same-named cluster elsewhere may still bind a PVC disk labelled for
-        a read one, so split mode judges no PVC disk at all (until #10284).
+        a read one, so split mode judges no PVC disk at all.
         A labelled disk no PVC created is still judged, and the sweep still
         judges the PVC disk."""
         pvc = self.disk()
@@ -5592,7 +5593,6 @@ class UnattachedDiskTest(unittest.TestCase):
         del plain["description"]
         self.assertEqual(len(fw.check_unattached_disk([plain], set(), now=NOW, read_clusters=read)), 1)
         self.assertEqual(len(fw.check_unattached_disk([pvc], set(), now=NOW, known_clusters={"c1"})), 1)
-        self.assertIn("even one labelled for a cluster this run read", fw.SPLIT_DISK_LIMITATION)
 
     def test_a_name_counts_as_unread_when_any_cluster_by_that_name_went_unread(self):
         """Two `prod` clusters in one project, one read: a disk labelled `prod`
@@ -10822,7 +10822,11 @@ def withheld(sweep):
         unevaluated.update({slug: fw.SPLIT_INCOMPLETE_REASON for slug in SPLIT_WITHHELD})
         entry["checks_unevaluated"] = [{"check": k, "reason": v} for k, v in sorted(unevaluated.items())]
         judged = "unattached-disk" in {c["check"] for c in entry["commands"]}
-        entry["limitations"] = fw.SPLIT_WITHHELD_LIMITATION + (" " + fw.SPLIT_DISK_LIMITATION if judged else "")
+        # A delegated cluster the run could not read keeps the sweep's own
+        # sentence naming it, which the merge writes too.
+        unread = re.search(r"unattached-disk skipped every disk that a PersistentVolumeClaim created .*? would read as abandoned\.", entry.get("limitations") or "")
+        entry["limitations"] = " ".join(
+            [fw.SPLIT_WITHHELD_LIMITATION] + ([unread.group(0)] if unread and judged else []) + ([fw.SPLIT_DISK_LIMITATION] if judged else []))
     return out
 
 
@@ -10921,6 +10925,22 @@ class ClusterRecordMergeTest(unittest.TestCase):
         disks = lambda entry: {c["object"] for c in entry["candidates"] if c["check"] == "unattached-disk"}
         self.assertIn("Disk/us-central1-a:c2-pvc", disks(whole["project/acme"]))
         self.assertNotIn("Disk/us-central1-a:c2-pvc", disks(by_name["project/acme"]))
+
+    def test_a_disk_labelled_for_a_name_one_unread_cluster_shares_is_skipped(self):
+        """Two delegated `c1`s, one read and one not: a disk labelled `c1`
+        that no PVC created may be the unread one's, so the merge skips it as
+        the sweep does, rather than judge it against the read one alone."""
+        twin = {"name": "c1", "location": "europe-west1", "status": "DEGRADED", "autopilot": {"enabled": False}}
+        fleet = WasteFleet(extra_clusters=[("acme", twin)])
+        fleet.compute["acme"]["disks"].append(
+            {"name": "c1-static", "zone": "us-central1-a", "sizeGb": "10", "type": "pd-standard", "creationTimestamp": "2020-01-01T00:00:00Z",
+             "labels": {fw.GKE_CLUSTER_LABEL: "c1"}})
+        direct, bodies = self.both(fleet)
+        merged = self.merge(self.results(bodies))
+        disks = lambda m: {c["object"] for e in m["clusters"] if e["name"] == "project/acme" for c in e["candidates"] if c["check"] == "unattached-disk"}
+        self.assertNotIn("Disk/us-central1-a:c1-static", disks(direct))
+        self.assertNotIn("Disk/us-central1-a:c1-static", disks(merged))
+        self.assertEqual(withheld(direct), comparable(merged))
 
     def test_split_mode_judges_no_disk_by_the_project_cluster_list(self):
         """A disk labelled for a cluster no child read could be bound by that
