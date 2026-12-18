@@ -17,6 +17,7 @@ import (
 
 	"github.com/gke-labs/kube-agents/a2a/capability"
 	"github.com/gke-labs/kube-agents/a2a/lib"
+	"github.com/gke-labs/kube-agents/a2a/lib/answerscrub"
 )
 
 // The task parameters that name a cluster target. A profile that declares all
@@ -1081,14 +1082,34 @@ func (g *Gateway) parentEnded(ctx context.Context, parent TaskRef) bool {
 	return key == ""
 }
 
+// childResultScrubMargin is how far past lib.ChildResultTextCap a child's text
+// is scrubbed before the cut (#9807): enough to hold a credential that
+// straddles the cap, a private-key block or a JWT, whole, so the cut never
+// splits one the scrub didn't see. When the text runs past the window, the
+// scrubbed window's last childResultScrubMargin bytes are dropped too, so a
+// credential the window's own edge cut short never reaches the parent, even
+// when masks earlier in the text shortened it.
+const childResultScrubMargin = 16 << 10
+
 // publishChildResult writes the childResult message on the parent's .in.
+//
+// The text goes through answerscrub.ScrubInline first, as defence in depth
+// behind the executor's own scrub (#9807): a credential an executor let
+// through is masked here before the parent's model reads it. The scrub runs
+// before the cut, over the part of the text that can survive it, and knows
+// nothing of sealed records: a sealed line it changes fails its digest at
+// the parent, which refuses the record (fail-closed). A changed text is
+// logged at Warn, naming the child and its profile, never the text.
 func (g *Gateway) publishChildResult(ctx context.Context, rec *SessionRecord, parent, child TaskRef, state lib.TaskState, result, reason string) error {
 	text := reason
 	if state == lib.StateCompleted {
 		text = result
 	}
-	if len(text) > lib.ChildResultTextCap {
-		text = truncateBytes(text, lib.ChildResultTextCap-len(childResultCutNote)) + childResultCutNote
+	text, scrubbed := childResultText(text)
+	if scrubbed {
+		g.log.Warn("child result scrubbed at the gateway: the executor's own scrub let a credential shape through",
+			"child", child.ID, "profile", child.Addressee, "parent", parent.ID, "state", string(state))
+		g.metrics.childResultScrubbed(scrubPathChildResult)
 	}
 	if g.childResultFails != nil && g.childResultFails() {
 		return errors.New("publish: failed by the test hook")
@@ -1118,6 +1139,90 @@ func (g *Gateway) publishChildResult(ctx context.Context, rec *SessionRecord, pa
 		return fmt.Errorf("publish: %w", err)
 	}
 	return nil
+}
+
+// childResultText is what of a child's result or reason the parent's .in
+// carries, and whether the scrub changed it (childResultTextWith with
+// answerscrub.ScrubInline).
+func childResultText(text string) (string, bool) {
+	return childResultTextWith(text, answerscrub.ScrubInline)
+}
+
+// childResultTextWith is childResultText with the scrub as a parameter, so
+// a test can see what it is handed. The text is cut to the part that can
+// survive the cut (lib.ChildResultTextCap plus childResultScrubMargin) and
+// scrubbed. When that cut took anything, the scrubbed window loses its last
+// childResultScrubMargin bytes and always ends in childResultCutNote, so a
+// scrub that shortened it can't let the window's edge through or hide that
+// the text was cut. A text that fits the window is relayed whole once
+// scrubbed, and cut with the note only if it is still over the cap.
+func childResultTextWith(text string, scrub func(string) string) (string, bool) {
+	window := truncateBytes(text, lib.ChildResultTextCap+childResultScrubMargin)
+	out := scrub(window)
+	scrubbed := out != window
+	cut := len(window) < len(text)
+	if cut {
+		out = truncateBytes(out, max(0, len(out)-childResultScrubMargin))
+	}
+	if cut || len(out) > lib.ChildResultTextCap {
+		out = truncateBytes(out, lib.ChildResultTextCap-len(childResultCutNote)) + childResultCutNote
+	}
+	return out, scrubbed
+}
+
+// wakeChildTexts is a child's result, reason and earlier turns' answers as a
+// session parent's wake carries them, and whether any the wake carries
+// changed: each scrubbed
+// as childResultTextWith scrubs a child's result, over lib.DelegateTextCap,
+// the most of it a wake can carry, plus childResultScrubMargin. A piece the
+// window cut loses the window's last childResultScrubMargin bytes and ends in
+// wakeTruncatedNote; fenceWakeBody cuts the rest to the wake's own budget.
+func wakeChildTexts(state lib.TaskState, result, reason string, turns []string) (string, string, []string, bool) {
+	piece := scrubWakePiece
+	// Both are scrubbed, but only the one wakeText carries counts: the
+	// other never reaches the parent, so a change to it is no signal.
+	result, resultChanged := piece(result)
+	reason, reasonChanged := piece(reason)
+	scrubbed := resultChanged
+	if wakeCarriesReason(state) {
+		scrubbed = reasonChanged
+	}
+	if len(turns) > 0 {
+		out := make([]string, len(turns))
+		for i, t := range turns {
+			var changed bool
+			out[i], changed = piece(t)
+			scrubbed = scrubbed || changed
+		}
+		turns = out
+	}
+	return result, reason, turns, scrubbed
+}
+
+// scrubWakePiece is one piece of a child's words as a session parent's wake
+// carries it, and whether the scrub changed it: scrubbed over
+// lib.DelegateTextCap, the most of it a wake can carry, plus
+// childResultScrubMargin. A piece the window cut loses the window's last
+// childResultScrubMargin bytes and ends in wakeTruncatedNote; the wake's own
+// cut (fenceWakeBody, cutBatchText) takes it to its budget.
+func scrubWakePiece(text string) (string, bool) {
+	window := truncateBytes(text, lib.DelegateTextCap+childResultScrubMargin)
+	out := answerscrub.ScrubInline(window)
+	changed := out != window
+	if len(window) < len(text) {
+		out = truncateBytes(out, max(0, len(out)-childResultScrubMargin)) + wakeTruncatedNote
+	}
+	return out, changed
+}
+
+// wakeCarriesReason is whether a wake for a child that ended in state
+// carries the child's reason rather than its result, as wakeText chooses.
+func wakeCarriesReason(state lib.TaskState) bool {
+	switch state {
+	case lib.StateFailed, lib.StateCanceled, lib.StateRejected:
+		return true
+	}
+	return false
 }
 
 // truncateBytes cuts s to at most n bytes without splitting a UTF-8 rune.

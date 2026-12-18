@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
+	"github.com/gke-labs/kube-agents/a2a/lib/answerscrub"
 	"github.com/gke-labs/kube-agents/a2a/lib/chatmsg"
 )
 
@@ -154,7 +155,10 @@ func batchWakeText(ask string, kids []TaskRef, audience wakeAudience, cards, may
 			end = *k.BatchEnd
 		}
 		asked = asked || end.State == lib.StateInputRequired
-		body := end.Text
+		// Scrubbed again, uncounted: an end a gateway from before #9807
+		// recorded holds its text raw. One this gateway recorded was
+		// scrubbed before its cut, and a second pass changes nothing.
+		body := answerscrub.ScrubInline(end.Text)
 		if strings.TrimSpace(body) == "" {
 			body = wakeBatchNoText
 		}
@@ -215,7 +219,15 @@ func (g *Gateway) batchChildEnded(ctx context.Context, rec *SessionRecord, child
 		}
 		return
 	}
-	end.Text = cutBatchText(end.Text, max(parent.BatchSize, len(parent.Children)), end.State == lib.StateInputRequired)
+	// The child's words reach the session's model in the batch's wake, so
+	// they're scrubbed first, as a single child's wake is (#9807).
+	text, scrubbed := scrubWakePiece(end.Text)
+	if scrubbed {
+		log.Warn("child result scrubbed at the gateway: the executor's own scrub let a credential shape through",
+			"profile", child.Addressee, "state", string(end.State), "path", scrubPathFanOut)
+		g.metrics.childResultScrubbed(scrubPathFanOut)
+	}
+	end.Text = cutBatchText(text, max(parent.BatchSize, len(parent.Children)), end.State == lib.StateInputRequired)
 	rec.setBatchEnd(child.ID, &end)
 	left := 0
 	if known {

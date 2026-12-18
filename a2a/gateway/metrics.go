@@ -71,6 +71,18 @@ const (
 	teamsIngressLagName     = "teams_ingress_lag_seconds"
 	chatMessagesName        = "chat_messages_total"
 	notifyMarksDroppedName  = "notify_marks_dropped_total"
+	// childResultsScrubbedName counts the child results the gateway's own
+	// scrub changed on their way to a parent (#9807), by path.
+	childResultsScrubbedName = "child_results_scrubbed_total"
+	// scrubPathChildResult, scrubPathWake, scrubPathFanOut and
+	// scrubPathPrimer are the scrub counter's path label: a profile
+	// parent's .in (publishChildResult), a session parent's wake
+	// (wakeSession), a fan-out's wake (batchChildEnded) and a re-spawned
+	// parent's rehydration primer (buildRehydrationPrimer).
+	scrubPathChildResult = "child_result"
+	scrubPathWake        = "wake"
+	scrubPathFanOut      = "fanout"
+	scrubPathPrimer      = "primer"
 	// messagesInboundName counts the chat messages the gateway accepted as
 	// turns, by platform: the next-mode half of status.usage's
 	// chatMessagesInboundTotal, which the chat_metrics plugin counts for the
@@ -273,6 +285,7 @@ var (
 	metricsRatings         = []string{FeedbackUp, FeedbackDown}
 	metricsAnswers         = []string{answerReply, answerCard}
 	metricsPostKinds       = []string{postKindAlert, postKindReport}
+	metricsScrubPaths      = []string{scrubPathChildResult, scrubPathWake, scrubPathFanOut, scrubPathPrimer}
 	// metricsRatedPlatforms are the backends that draw rating controls on
 	// the posts the agent makes on its own, each given a zero
 	// post_feedback_total series per rating and kind;
@@ -327,27 +340,28 @@ var (
 // asked for. A nil *Metrics is valid and counts nothing, so an adapter built
 // without one (a test, an embedder) needs no guard at each call.
 type Metrics struct {
-	registry            *prometheus.Registry
-	taskTerminals       *prometheus.CounterVec
-	gchatEventsReceived prometheus.Counter
-	gchatPulls          *prometheus.CounterVec
-	gchatAPIDuration    *prometheus.HistogramVec
-	gchatRateLimited    *prometheus.CounterVec
-	teamsEventsReceived prometheus.Counter
-	teamsPulls          *prometheus.CounterVec
-	teamsAPIDuration    *prometheus.HistogramVec
-	teamsRateLimited    *prometheus.CounterVec
-	teamsIngressLag     *prometheus.HistogramVec
-	chatMessages        *prometheus.CounterVec
-	notifyMarksDropped  prometheus.Counter
-	messagesInbound     *prometheus.CounterVec
-	answerFeedback      *prometheus.CounterVec
-	postFeedback        *prometheus.CounterVec
-	sessions            *prometheus.CounterVec
-	slackIngressLag     *prometheus.HistogramVec
-	slackAPIDuration    *prometheus.HistogramVec
-	slackFirstAckSecs   *prometheus.HistogramVec
-	slackRateLimited    *prometheus.CounterVec
+	registry             *prometheus.Registry
+	taskTerminals        *prometheus.CounterVec
+	gchatEventsReceived  prometheus.Counter
+	gchatPulls           *prometheus.CounterVec
+	gchatAPIDuration     *prometheus.HistogramVec
+	gchatRateLimited     *prometheus.CounterVec
+	teamsEventsReceived  prometheus.Counter
+	teamsPulls           *prometheus.CounterVec
+	teamsAPIDuration     *prometheus.HistogramVec
+	teamsRateLimited     *prometheus.CounterVec
+	teamsIngressLag      *prometheus.HistogramVec
+	chatMessages         *prometheus.CounterVec
+	notifyMarksDropped   prometheus.Counter
+	childResultsScrubbed *prometheus.CounterVec
+	messagesInbound      *prometheus.CounterVec
+	answerFeedback       *prometheus.CounterVec
+	postFeedback         *prometheus.CounterVec
+	sessions             *prometheus.CounterVec
+	slackIngressLag      *prometheus.HistogramVec
+	slackAPIDuration     *prometheus.HistogramVec
+	slackFirstAckSecs    *prometheus.HistogramVec
+	slackRateLimited     *prometheus.CounterVec
 	// processStart is processStartTimeName, set once in NewMetrics and constant
 	// for the life of the process by construction.
 	processStart prometheus.Gauge
@@ -576,6 +590,12 @@ func NewMetrics() *Metrics {
 			Name:      notifyMarksDroppedName,
 			Help:      "Conversation notify marks dropped because no chain could be named for them (the notify carried no update key bound to one) while a chain was running in the conversation.",
 		}),
+		childResultsScrubbed: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: metricsNamespace,
+			Subsystem: metricsSubsystem,
+			Name:      childResultsScrubbedName,
+			Help:      "Times the gateway's scrub changed a child's text on its way to a parent, by path: child_result (a profile parent's .in), wake (a session parent's wake), fanout (a fan-out's wake) or primer (a re-spawned parent's rehydration primer). Each scrub counts, so a resend, a heal or a replay of the same text counts again; a non-zero rate means an executor's own scrub let something through, or the two sides disagree on a rule.",
+		}, []string{"path"}),
 		messagesInbound: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Namespace: metricsNamespace,
 			Subsystem: metricsSubsystem,
@@ -651,9 +671,12 @@ func NewMetrics() *Metrics {
 		namesLoaded: prometheus.NewDesc(prometheus.BuildFQName(metricsNamespace, metricsSubsystem, profileNamesLoadedName), profileNamesLoadedHelp, nil, nil),
 		drops:       prometheus.NewDesc(prometheus.BuildFQName(metricsNamespace, metricsSubsystem, profileDropsName), profileDropsHelp, nil, nil),
 	}
-	m.registry.MustRegister(m.taskTerminals, m.gchatEventsReceived, m.gchatPulls, m.gchatAPIDuration, m.gchatRateLimited, m.teamsEventsReceived, m.teamsPulls, m.teamsAPIDuration, m.teamsRateLimited, m.teamsIngressLag, m.chatMessages, m.notifyMarksDropped, m.messagesInbound, m.answerFeedback, m.postFeedback, m.sessions, m.slackIngressLag, m.slackAPIDuration, m.slackFirstAckSecs, m.slackRateLimited, m.processStart, people, slackGauges, gate)
+	m.registry.MustRegister(m.taskTerminals, m.gchatEventsReceived, m.gchatPulls, m.gchatAPIDuration, m.gchatRateLimited, m.teamsEventsReceived, m.teamsPulls, m.teamsAPIDuration, m.teamsRateLimited, m.teamsIngressLag, m.chatMessages, m.notifyMarksDropped, m.childResultsScrubbed, m.messagesInbound, m.answerFeedback, m.postFeedback, m.sessions, m.slackIngressLag, m.slackAPIDuration, m.slackFirstAckSecs, m.slackRateLimited, m.processStart, people, slackGauges, gate)
 	for _, outcome := range metricsChatOutcomes {
 		m.chatMessages.WithLabelValues(outcome)
+	}
+	for _, path := range metricsScrubPaths {
+		m.childResultsScrubbed.WithLabelValues(path)
 	}
 	for _, platform := range append(append([]string(nil), metricsPlatforms...), metricsLabelOther) {
 		m.messagesInbound.WithLabelValues(platform)
@@ -796,6 +819,15 @@ func (m *Metrics) notifyMarkDropped() {
 		return
 	}
 	m.notifyMarksDropped.Inc()
+}
+
+// childResultScrubbed counts one child result the gateway's scrub changed,
+// under its path ("child_result" or "wake").
+func (m *Metrics) childResultScrubbed(path string) {
+	if m == nil {
+		return
+	}
+	m.childResultsScrubbed.WithLabelValues(path).Inc()
 }
 
 // messageInbound counts one accepted chat message under its platform.
