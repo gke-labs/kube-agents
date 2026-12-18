@@ -3746,7 +3746,30 @@ def _read_results(results: list[tuple[str, str]]) -> tuple[dict[str, dict], dict
     return good, refused, list(seen)
 
 
-def merge_records(results: list[tuple[str, str]], *, project: str | None = None) -> dict:
+def _write_back_stamps(good: dict[str, dict], targets: list[str], run_start: datetime) -> None:
+    """Stamp each cluster whose good record says 3.11 started a reporter run
+    for it: `run_start` plus its place in the delegation order, in seconds,
+    as the sweep stamps `now + rank`. The order is recomputed here, by
+    `delegation_order` over every target the parent delegated and the same
+    scratch, before anything is written, so the stamps do not depend on the
+    argv's order. A cluster whose child did not return, was refused, or
+    started no reporter keeps its stamp and goes first next run; a project
+    with nothing to stamp, or not in this run, is not written. Each project's
+    file is written whole and moved into place (`_write_last_run`)."""
+    stamps: dict[str, dict[str, str]] = {}
+    for rank, target in enumerate(delegation_order(targets)):
+        body = good.get(target)
+        if body is None or body["reporter_started"] is not True:
+            continue
+        project, location, name = target.split(QUALIFIED_TARGET_SEPARATOR)
+        if project not in stamps:
+            stamps[project] = _read_last_run(_state_dir(project), project)
+        stamps[project][CLUSTER_SPEC_FORMAT.format(location=location, name=name)] = (run_start + timedelta(seconds=rank)).strftime(LAST_RUN_STAMP_FORMAT)
+    for project, project_stamps in stamps.items():
+        _write_last_run(_state_dir(project), project, project_stamps)
+
+
+def merge_records(results: list[tuple[str, str]], *, project: str | None = None, run_start: datetime | None = None) -> dict:
     """The manifest a parent writes from its children's records.
 
     `results` pairs each cluster the parent delegated with that child's result
@@ -3759,7 +3782,13 @@ def merge_records(results: list[tuple[str, str]], *, project: str | None = None)
     `attach_fleet_spread` and `attach_incumbent_topic` run over them, as
     `collect_fleet` runs them after its sweep. The clusters are ordered by
     project, location and name, so two merges of the same records are the
-    same in any order; the scope row is the sweep's (`_merge_scope`)."""
+    same in any order; the scope row is the sweep's (`_merge_scope`).
+
+    It then writes the served order back into this scratch's `last-run.json`
+    files, from `run_start` (the parent's own start; the merge's when none
+    is given): `_write_back_stamps`. Only a merge writes stamps, so a run
+    whose merge never ran leaves every cluster its old one."""
+    run_start = run_start or datetime.now(timezone.utc)
     started_at = time.strftime(TIMESTAMP_FORMAT, time.gmtime())
     good, refused, targets = _read_results(results)
     entries: list[dict] = []
@@ -3806,6 +3835,7 @@ def merge_records(results: list[tuple[str, str]], *, project: str | None = None)
         )[:ERROR_EXCERPT_CHARS]
     reasons = sorted({body["config_connector_read"] for body in good.values() if body["config_connector_read"]})
     manifest[kcc_health.READ_STAMP_FIELD] = reasons[0] if reasons else False
+    _write_back_stamps(good, targets, run_start)
     return manifest
 
 
@@ -3887,7 +3917,7 @@ def main(argv: list[str] | None = None) -> int:
                 log(f"WARNING: {path}: {exc}")
                 text = ""
             results.append((target, text))
-        manifest = merge_records(results, project=args.project)
+        manifest = merge_records(results, project=args.project, run_start=run_start)
         print(json.dumps(manifest, indent=2))
         if manifest.get("error"):
             log(f"WARNING: {manifest['error']}")

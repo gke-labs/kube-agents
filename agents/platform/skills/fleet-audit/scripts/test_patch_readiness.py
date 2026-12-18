@@ -5479,5 +5479,106 @@ class DelegationOrderTest(SplitCase):
                 pr.main(argv)
             self.assertEqual(raised.exception.code, 2)
 
+
+def started_result(target, *, started=True):
+    """A child's result for `target` from a hand-built record (`record_body`)."""
+    return target, f"Done.\n{pr.seal_record(record_body(target, reporter_started=started))}\n"
+
+
+class MergeWriteBackTest(SplitCase):
+    """The merge's write-back: run_start plus each cluster's place in the
+    delegation order, for each cluster whose child started a reporter run."""
+
+    RUN_START = datetime(2026, 12, 18, 9, 0, 0, tzinfo=timezone.utc)
+    TARGETS = ["alpha/us-central1/a", "alpha/us-central1/b", "beta/us-east1/c", "beta/us-east1/d"]
+
+    def stamps(self, project, stamps):
+        path = self.last_run_path(project)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(stamps), encoding="utf-8")
+
+    def read(self, project):
+        path = self.last_run_path(project)
+        return json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
+
+    def at(self, seconds):
+        return (self.RUN_START + timedelta(seconds=seconds)).strftime(pr.LAST_RUN_STAMP_FORMAT)
+
+    def test_each_started_cluster_is_stamped_run_start_plus_its_rank(self):
+        self.stamps("alpha", {"us-central1/a": "2026-12-01T00:00:00Z", "us-central1/b": "2026-12-03T00:00:00Z"})
+        self.stamps("beta", {"us-east1/c": "2026-12-02T00:00:00Z"})
+        # Delegation order: d (never served), a, c, b.
+        self.assertEqual(pr.delegation_order(self.TARGETS), ["beta/us-east1/d", "alpha/us-central1/a", "beta/us-east1/c", "alpha/us-central1/b"])
+        pr.merge_records([started_result(t) for t in self.TARGETS], run_start=self.RUN_START)
+        self.assertEqual(self.read("alpha"), {"us-central1/a": self.at(1), "us-central1/b": self.at(3)})
+        self.assertEqual(self.read("beta"), {"us-east1/c": self.at(2), "us-east1/d": self.at(0)})
+        # The sweep's format, so next run's order and the carry read it as before.
+        datetime.strptime(self.read("beta")["us-east1/d"], pr.LAST_RUN_STAMP_FORMAT)
+
+    def test_only_a_returned_child_that_started_its_reporter_is_stamped(self):
+        before = {"us-central1/a": "2026-12-01T00:00:00Z", "us-central1/b": "2026-12-03T00:00:00Z"}
+        self.stamps("alpha", before)
+        self.stamps("beta", {"us-east1/c": "2026-12-02T00:00:00Z", "us-east1/d": "2026-12-04T00:00:00Z"})
+        results = [
+            started_result("alpha/us-central1/a", started=False),  # no reporter run
+            ("alpha/us-central1/b", "the child was refused"),  # no record
+            started_result("beta/us-east1/c"),
+            ("beta/us-east1/d", started_result("beta/us-east1/d")[1].replace('"reporter_started":true', '"reporter_started":false')),  # changed: refused
+        ]
+        order = pr.delegation_order([t for t, _ in results])
+        merged = by_target(pr.merge_records(results, run_start=self.RUN_START))
+        self.assertEqual(merged["beta/us-east1/d"]["outcome"], "gate-failed")
+        self.assertEqual(self.read("alpha"), before)
+        self.assertEqual(self.read("beta"), {"us-east1/c": self.at(order.index("beta/us-east1/c")), "us-east1/d": "2026-12-04T00:00:00Z"})
+
+    def test_a_shuffled_argv_gives_the_same_stamps(self):
+        import random
+
+        seen = []
+        for seed in range(4):
+            for project in ("alpha", "beta"):
+                path = self.last_run_path(project)
+                if path.exists():
+                    path.unlink()
+            self.stamps("alpha", {"us-central1/a": "2026-12-01T00:00:00Z"})
+            results = [started_result(t) for t in self.TARGETS]
+            random.Random(seed).shuffle(results)
+            pr.merge_records(results, run_start=self.RUN_START)
+            seen.append((self.read("alpha"), self.read("beta")))
+        self.assertEqual(len({json.dumps(s, sort_keys=True) for s in seen}), 1, seen)
+        self.assertEqual(sorted([*seen[0][0].values(), *seen[0][1].values()]), [self.at(i) for i in range(4)])
+
+    def test_a_project_not_in_this_run_is_untouched(self):
+        self.stamps("gamma", {"europe-west1/g": "2026-11-01T00:00:00Z"})
+        mtime = self.last_run_path("gamma").stat().st_mtime_ns
+        pr.merge_records([started_result(t) for t in self.TARGETS], run_start=self.RUN_START)
+        self.assertEqual(self.read("gamma"), {"europe-west1/g": "2026-11-01T00:00:00Z"})
+        self.assertEqual(self.last_run_path("gamma").stat().st_mtime_ns, mtime)
+
+    def test_a_project_with_no_started_cluster_is_not_written(self):
+        pr.merge_records([started_result("alpha/us-central1/a", started=False)], run_start=self.RUN_START)
+        self.assertIsNone(self.read("alpha"))
+
+    def test_run_start_defaults_to_the_merge_s_own_start(self):
+        before = datetime.now(timezone.utc).replace(microsecond=0)
+        pr.merge_records([started_result("alpha/us-central1/a")])
+        stamp = datetime.strptime(self.read("alpha")["us-central1/a"], pr.LAST_RUN_STAMP_FORMAT).replace(tzinfo=timezone.utc)
+        self.assertGreaterEqual(stamp, before)
+        self.assertLessEqual(stamp, datetime.now(timezone.utc) + timedelta(seconds=1))
+
+    def test_the_merge_command_prints_the_manifest_and_stamps_from_run_start(self):
+        paths = []
+        for target, text in (started_result(t) for t in self.TARGETS[:2]):
+            path = Path(self.scratch.name) / f"{target.replace('/', '_')}.txt"
+            path.write_text(text, encoding="utf-8")
+            paths.append(f"{target}={path}")
+        out = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(io.StringIO()):
+            rc = pr.main(["--merge-records", *paths, "--run-start", "2026-12-18T09:00:00Z", "--scope-projects", "alpha"])
+        self.assertEqual(rc, 0)
+        manifest = json.loads(out.getvalue())
+        self.assertEqual([e["name"] for e in manifest["clusters"]], self.TARGETS[:2])
+        self.assertEqual(self.read("alpha"), {"us-central1/a": self.at(0), "us-central1/b": self.at(1)})
+
 if __name__ == "__main__":
     unittest.main()
