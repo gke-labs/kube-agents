@@ -8126,7 +8126,7 @@ Mutation(
     ),
     Mutation(
         "A3-console-run-steps-unscrubbed",
-        "a2a/gateway/console_run.go",
+        "a2a/gateway/console_steps.go",
         ("\ttext = answerscrub.ScrubInline(text)\n", "\t_ = answerscrub.ScrubInline\n"),
         "test_A3_every_step_passes_the_shape_scrub",
         "drop the second scrub, since the executor scrubbed already -- a "
