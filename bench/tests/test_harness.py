@@ -8272,7 +8272,56 @@ def test_a_prompt_without_the_placeholders_is_left_alone_whatever_the_context():
     assert harness.expand_agent_cluster_placeholders("list the pods", "in-cluster") == ("list the pods", None)
 
 
-def test_the_placeholders_need_a_gke_context():
+def test_a_renamed_context_expands_from_its_kubeconfig_cluster_entry(monkeypatch):
+    seen = []
+
+    def entry(context):
+        seen.append(context)
+        return "gke_kagents-stg_us-central1_kube-agents-stg"
+
+    monkeypatch.setattr(harness, "_kubeconfig_context_cluster", entry)
+    expanded, problem = harness.expand_agent_cluster_placeholders(
+        "about {{AGENT_CLUSTER_NAME}} ({{AGENT_CLUSTER_PROJECT}}, {{AGENT_CLUSTER_LOCATION}})", "kube-agents-stg"
+    )
+    assert problem is None
+    assert expanded == "about kube-agents-stg (kagents-stg, us-central1)"
+    assert seen == ["kube-agents-stg"]
+
+
+def test_a_gke_context_is_not_looked_up_in_the_kubeconfig(monkeypatch):
+    monkeypatch.setattr(harness, "_kubeconfig_context_cluster", lambda c: pytest.fail("read the kubeconfig"))
+    assert harness.expand_agent_cluster_placeholders("{{AGENT_CLUSTER_NAME}}", "gke_p_l_c") == ("c", None)
+
+
+def test_the_kubeconfig_cluster_entry_is_read_for_the_named_context(monkeypatch):
+    calls = []
+
+    def run(cmd, **kwargs):
+        calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout="gke_p_l_c\n", stderr="")
+
+    monkeypatch.setattr(harness.subprocess, "run", run)
+    assert harness._kubeconfig_context_cluster("kube-agents-stg") == "gke_p_l_c"
+    assert calls[0][:3] == ["kubectl", "config", "view"]
+    assert calls[0][calls[0].index("--context") + 1] == "kube-agents-stg"
+
+
+def test_an_unread_kubeconfig_cluster_entry_is_none(monkeypatch):
+    monkeypatch.setattr(
+        harness.subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1, stdout="", stderr="no context")
+    )
+    assert harness._kubeconfig_context_cluster("missing") is None
+
+    def boom(cmd, **kw):
+        raise FileNotFoundError("kubectl")
+
+    monkeypatch.setattr(harness.subprocess, "run", boom)
+    assert harness._kubeconfig_context_cluster("any") is None
+
+
+def test_the_placeholders_need_a_gke_context(monkeypatch):
+    # A context with no gke_ cluster entry behind it: kind, in-cluster, unknown.
+    monkeypatch.setattr(harness, "_kubeconfig_context_cluster", lambda c: "kind-dev" if c == "kind-dev" else None)
     for context in (None, "", "in-cluster", "kind-dev", "gke_p_l"):
         expanded, problem = harness.expand_agent_cluster_placeholders("about {{AGENT_CLUSTER_NAME}}", context)
         assert problem is not None and "AGENT_CLUSTER_CONTEXT" in problem, context

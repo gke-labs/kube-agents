@@ -56,6 +56,15 @@ from kube_agents_bench import inject_transport as inject
 from kube_agents_bench import pushed_report, scoring, stop_hook
 from kube_agents_bench.harness import KubeAgentsHarness
 
+
+@pytest.fixture(autouse=True)
+def _no_session_opening_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests grade the door's fold, not the session pod's capture of
+    the opening turn, which ``test_session_trajectory.py`` covers: the
+    entry would exec into a session pod, or add an ``error`` entry for a
+    stub door that reports no route, to every record here."""
+    monkeypatch.setattr(harness, "_session_opening_entry", lambda exchange, session_capture: None)
+
 # The gateway's own placeholder, which the relay then edits in place. Spelled
 # here because the stub has to behave like the gateway, not because the
 # transport recognises it -- the whole point of the deliverable rule is that

@@ -204,6 +204,7 @@ from __future__ import annotations
 import atexit
 import concurrent.futures
 import fcntl
+import functools
 import http.client
 import hashlib
 import json
@@ -222,7 +223,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Callable, Collection, Iterator, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
@@ -3606,6 +3607,33 @@ _AGENT_CLUSTER_PLACEHOLDERS = (
     AGENT_CLUSTER_NAME_PLACEHOLDER,
 )
 _GKE_CONTEXT_PARTS = re.compile(r"gke_(?P<project>[^_]+)_(?P<location>[^_]+)_(?P<cluster>[^_]+)")
+# How long reading a renamed context's cluster entry from the kubeconfig may take.
+_KUBECONFIG_READ_TIMEOUT_S = 15
+# The cluster entry a kubeconfig context points at.
+_CONTEXT_CLUSTER_JSONPATH = "jsonpath={.contexts[0].context.cluster}"
+
+
+def _kubeconfig_context_cluster(context: str) -> str | None:
+    """The kubeconfig cluster entry ``context`` points at, or ``None`` when unread.
+
+    ``gcloud container clusters get-credentials`` names both the context and
+    the cluster entry ``gke_<project>_<location>_<cluster>``; renaming the
+    context (``kubectl config rename-context``) leaves the cluster entry's
+    name as it was, so a renamed context still says which cluster it reaches.
+    """
+    try:
+        proc = subprocess.run(
+            ["kubectl", "config", "view", "--minify", "--context", context, "-o", _CONTEXT_CLUSTER_JSONPATH],
+            capture_output=True,
+            text=True,
+            timeout=_KUBECONFIG_READ_TIMEOUT_S,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    return proc.stdout.strip() or None
 
 
 def expand_agent_cluster_placeholders(prompt: str, context: str | None) -> tuple[str, str | None]:
@@ -3613,18 +3641,23 @@ def expand_agent_cluster_placeholders(prompt: str, context: str | None) -> tuple
 
     A prompt that names none of the placeholders is returned as it is,
     whatever the context. One that names any needs ``context`` to be a GKE
-    kubectl context (``gke_<project>_<location>_<cluster>``); otherwise the
-    second value says why, and the caller records the run as a setup failure,
-    never as the model's.
+    kubectl context (``gke_<project>_<location>_<cluster>``), or a renamed one
+    whose kubeconfig cluster entry still has that form; otherwise the second
+    value says why, and the caller records the run as a setup failure, never
+    as the model's.
     """
     if not any(p in prompt for p in _AGENT_CLUSTER_PLACEHOLDERS):
         return prompt, None
-    match = _GKE_CONTEXT_PARTS.fullmatch((context or "").strip())
+    context = (context or "").strip()
+    match = _GKE_CONTEXT_PARTS.fullmatch(context)
+    if match is None and context:
+        match = _GKE_CONTEXT_PARTS.fullmatch(_kubeconfig_context_cluster(context) or "")
     if match is None:
         return prompt, (
             "the case prompt names the agent's cluster ({{AGENT_CLUSTER_*}}), but "
             f"AGENT_CLUSTER_CONTEXT is {'unset' if not context else repr(context)}, "
-            "not a gke_<project>_<location>_<cluster> context"
+            "neither a gke_<project>_<location>_<cluster> context nor one whose "
+            "kubeconfig cluster entry is"
         )
     return (
         prompt.replace(AGENT_CLUSTER_PROJECT_PLACEHOLDER, match["project"])
@@ -4496,7 +4529,9 @@ def _inject_tokens(
     return tokens
 
 
-def _fill_session_args(exchange: inject.Exchange) -> None:
+def _fill_session_args(
+    exchange: inject.Exchange, session_capture: Callable[[], session_trajectory.SessionCapture | None]
+) -> None:
     """Fill the turn's inputless activity parts from its session pod's capture.
 
     Only when a call part arrived without ``input`` (a gateway that strips
@@ -4514,7 +4549,8 @@ def _fill_session_args(exchange: inject.Exchange) -> None:
     the task (:func:`session_trajectory.unbound_pods`). The platform route has
     no session pod and reads nothing. A pod whose adapter has no capture, or a
     capture that disagrees with the parts, fills nothing
-    (:mod:`session_trajectory`).
+    (:mod:`session_trajectory`). ``session_capture`` reads it, once per turn
+    (:func:`_session_capture`).
     """
     fold = exchange.fold
     parts = fold.call_parts()
@@ -4527,11 +4563,61 @@ def _fill_session_args(exchange: inject.Exchange) -> None:
             fold.child_count,
         )
         return
-    for pod in _capture_pods(exchange.conversation):
+    captured = session_capture()
+    if captured is not None and captured.known:
+        fold.fill_inputs(session_trajectory.merge(parts, captured))
+
+
+def _session_capture(exchange: inject.Exchange) -> session_trajectory.SessionCapture | None:
+    """The turn's capture from the first session pod that holds it whole.
+
+    The pod the door named is asked first, then :func:`_capture_pods`'s. When
+    none holds the task whole, the last capture read that does not (so its
+    reason reaches the opening entry), or None when nothing was read.
+    """
+    fold = exchange.fold
+
+    def pods() -> Iterator[str]:
+        if fold.session_pod:
+            yield fold.session_pod
+        yield from (pod for pod in _capture_pods(exchange.conversation) if pod != fold.session_pod)
+
+    unknown: session_trajectory.SessionCapture | None = None
+    for pod in pods():
         captured = session_trajectory.capture(_kubectl_target(f"pod/{pod}"), exchange.task_id, _EXEC_TIMEOUT)
         if captured is not None and captured.known:
-            fold.fill_inputs(session_trajectory.merge(parts, captured))
-            return
+            return captured
+        unknown = captured or unknown
+    return unknown
+
+
+def _session_opening_entry(
+    exchange: inject.Exchange, session_capture: Callable[[], session_trajectory.SessionCapture | None]
+) -> dict[str, Any] | None:
+    """The opening turn's calls on a session turn, as one harness entry.
+
+    After a delegation the record's trace is the wake's, so what the session
+    ran before it handed the ask over is in no record. The session pod's
+    capture keeps it under the root task's id (:func:`_fill_session_args`
+    says why the parts can't be filled from it), and
+    :func:`session_trajectory.opening_entry` counts it: the calls before the
+    first ``delegate``, or every call of a turn that did not delegate, which
+    the capture itself tells apart, so the door's ``childCount`` is not
+    needed. Written for every turn that ran on a session pod (the door named
+    one, or reported the session route), from ``session_capture``
+    (:func:`_session_capture`). None for a turn the door said the
+    platform agent ran with no session pod. A door that reported neither
+    the route nor a pod, or no pod that holds the task, still gets the
+    entry, as ``error``, so a case grading it errors rather than fails.
+    """
+    fold = exchange.fold
+    if not exchange.task_id:
+        return None
+    if not fold.route and not fold.session_pod_reported:
+        return session_trajectory.opening_entry(exchange.task_id, None, session_trajectory.OPENING_NO_ROUTE)
+    if not fold.session_pod and fold.route != inject.ROUTE_SESSION:
+        return None
+    return session_trajectory.opening_entry(exchange.task_id, session_capture())
 
 
 def _capture_pods(conversation: str) -> list[str]:
@@ -4564,7 +4650,8 @@ def _inject_result(exchange: inject.Exchange, identity: dict[str, Any]) -> Agent
     ``tool_called`` checks with no ``result`` pattern aside then, or when
     the marker reports a loss). On the session route a call part that
     arrived without its input takes it from the session pod's own capture
-    (:func:`_fill_session_args`).
+    (:func:`_fill_session_args`), and a session turn gets one more entry,
+    its opening calls from the same capture (:func:`_session_opening_entry`).
     Tokens are the front door's usage as the probe reported it, null when
     the harness holds none (:func:`_inject_tokens`), and ``metadata`` says which
     buckets mean what and why they are null (:func:`_inject_tokens_note`).
@@ -4573,14 +4660,19 @@ def _inject_result(exchange: inject.Exchange, identity: dict[str, Any]) -> Agent
     stored beside the task id so the record joins to the gateway's ingress
     log.
     """
-    _fill_session_args(exchange)
+    # Both read the same capture, so it is fetched at most once: with no pod
+    # holding it, each fetch execs into every session pod.
+    session_capture = functools.cache(lambda: _session_capture(exchange))
+    _fill_session_args(exchange, session_capture)
+    opening = _session_opening_entry(exchange, session_capture)
     fold = exchange.fold
     return AgentResult(
         output=fold.deliverable,
         # The door's front door, when it reported one, as an entry the
         # scorer reads (inject.ROUTE_ENTRY): the record keeps no metadata.
         trajectory=list(fold.trajectory)
-        + ([{"name": inject.ROUTE_ENTRY, "args": {"route": fold.route}, "status": "completed"}] if fold.route else []),
+        + ([{"name": inject.ROUTE_ENTRY, "args": {"route": fold.route}, "status": "completed"}] if fold.route else [])
+        + ([opening] if opening else []),
         tokens=_inject_tokens(fold.usage, fold.child_usage, fold.usage_partial),
         errors=[],
         metadata={
