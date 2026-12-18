@@ -288,6 +288,193 @@ class CallLogLineTest(unittest.TestCase):
         self.assertEqual("", buf.getvalue())
 
 
+class _ReasonChoice:
+    def __init__(self, reason, fields=None):
+        self.finish_reason = reason
+        self.provider_specific_fields = fields
+        self.message = {"content": _SECRET}
+
+
+class _ReasonResponse:
+    def __init__(self, reason, fields=None, safety=None, hidden=None):
+        self.choices = [_ReasonChoice(reason, fields)]
+        if safety is not None:
+            self.vertex_ai_safety_results = safety
+        self._hidden_params = hidden or {}
+
+
+def _gemini_body(**extra):
+    body = {"usageMetadata": {"promptTokenCount": 3}, "modelVersion": "gemini-4-argon"}
+    body.update(extra)
+    return json.dumps(body)
+
+
+_BLOCKED_RATING = {"category": "HARM_CATEGORY_DANGEROUS_CONTENT", "probability": "HIGH", "blocked": True,
+                   "severity": "HARM_SEVERITY_HIGH", "probabilityScore": 0.93}
+_QUIET_RATING = {"category": "HARM_CATEGORY_HARASSMENT", "probability": "NEGLIGIBLE"}
+
+
+class ProviderReasonTest(unittest.TestCase):
+    """The provider's own finish and block reasons on a `litellm call finished` line (#10308)."""
+
+    def setUp(self):
+        self.mod = _load()
+
+    def finished(self, response, **kwargs) -> dict:
+        buf = io.StringIO()
+        with redirect_stderr(buf):
+            asyncio.run(self.mod.proxy_handler_instance.async_log_success_event(_kwargs(**kwargs), response, None, None))
+        (line,) = [json.loads(raw) for raw in buf.getvalue().splitlines()]
+        self.assertNotIn(_SECRET, json.dumps(line))
+        self.assertLessEqual(set(line), self.mod.FIELDS)
+        return line
+
+    def test_a_native_finish_reason_is_read_from_an_object_or_a_dict_response(self):
+        as_object = _ReasonResponse("content_filter", {"native_finish_reason": "OTHER"})
+        as_dict = {"choices": [{"finish_reason": "content_filter", "message": {"content": _SECRET},
+                                "provider_specific_fields": {"native_finish_reason": "OTHER"}}]}
+        for response in (as_object, as_dict):
+            with self.subTest(response=type(response).__name__):
+                line = self.finished(response)
+                self.assertEqual("content_filter", line["finishReason"])
+                self.assertEqual("OTHER", line["nativeFinishReason"])
+
+    def test_a_gemini_candidate_finish_reason_safety_is_read_from_the_raw_answer(self):
+        body = _gemini_body(candidates=[{"finishReason": "SAFETY", "safetyRatings": [_BLOCKED_RATING, _QUIET_RATING],
+                                         "finishMessage": _SECRET}])
+        line = self.finished(_Response("content_filter"), original_response=body)
+        self.assertEqual("SAFETY", line["nativeFinishReason"])
+        self.assertEqual([{"blocked": True, "category": "HARM_CATEGORY_DANGEROUS_CONTENT", "probability": "HIGH"}],
+                         line["safetyRatings"])
+
+    def test_a_prompt_feedback_block_reason_is_read_from_the_raw_answer(self):
+        body = _gemini_body(promptFeedback={"blockReason": "PROHIBITED_CONTENT", "blockReasonMessage": _SECRET,
+                                            "safetyRatings": [_QUIET_RATING]})
+        line = self.finished(_Response("content_filter"), original_response=body)
+        self.assertEqual("PROHIBITED_CONTENT", line["blockReason"])
+        self.assertNotIn("nativeFinishReason", line)
+        self.assertNotIn("safetyRatings", line, "a negligible, unblocked rating is not why the filter fired")
+
+    def test_a_prompt_block_logs_its_blocked_and_notable_prompt_ratings(self):
+        notable = {"category": "HARM_CATEGORY_HARASSMENT", "probability": "MEDIUM"}
+        body = _gemini_body(promptFeedback={"blockReason": "SAFETY", "safetyRatings": [_QUIET_RATING, notable, _BLOCKED_RATING]})
+        line = self.finished(_Response("content_filter"), original_response=body)
+        self.assertEqual("SAFETY", line["blockReason"])
+        self.assertEqual([{"blocked": True, "category": "HARM_CATEGORY_DANGEROUS_CONTENT", "probability": "HIGH"},
+                          {"category": "HARM_CATEGORY_HARASSMENT", "probability": "MEDIUM"}], line["safetyRatings"])
+
+    def test_blocked_safety_ratings_are_read_from_the_response_object(self):
+        nested = [[_BLOCKED_RATING, _QUIET_RATING]]
+        for response in (_ReasonResponse("content_filter", safety=nested),
+                         _ReasonResponse("content_filter", hidden={"vertex_ai_safety_results": nested}),
+                         {"choices": [{"finish_reason": "content_filter"}], "vertex_ai_safety_results": nested}):
+            with self.subTest(response=type(response).__name__):
+                line = self.finished(response)
+                self.assertEqual([{"blocked": True, "category": "HARM_CATEGORY_DANGEROUS_CONTENT", "probability": "HIGH"}],
+                                 line["safetyRatings"])
+
+    def test_a_streamed_answer_repeating_a_rating_per_chunk_logs_it_once(self):
+        per_chunk = [[_BLOCKED_RATING], [_BLOCKED_RATING], [_BLOCKED_RATING]]
+        line = self.finished(_ReasonResponse("content_filter", safety=per_chunk))
+        self.assertEqual(1, len(line["safetyRatings"]))
+
+    def test_an_anthropic_content_filter_logs_the_refusal_kept_on_the_message(self):
+        # LiteLLM's Anthropic route: finish_reason mapped to content_filter, the refusal kept on the message.
+        as_dict = {"choices": [{"finish_reason": "content_filter", "provider_specific_fields": None,
+                                "message": {"content": None, "provider_specific_fields": {
+                                    "stop_reason": "refusal", "stop_details": {"explanation": _SECRET}}}}]}
+        choice = _ReasonChoice("content_filter")
+        choice.message = types.SimpleNamespace(content=None, provider_specific_fields={"stop_reason": "refusal"})
+        as_object = types.SimpleNamespace(choices=[choice])
+        for response in (as_dict, as_object):
+            with self.subTest(response=type(response).__name__):
+                line = self.finished(response)
+                self.assertEqual("content_filter", line["finishReason"])
+                self.assertEqual("refusal", line["nativeFinishReason"])
+
+    def test_an_ordinary_gemini_finish_keeps_its_native_reason_off_the_line(self):
+        # LiteLLM's non-streamed Gemini route sets native_finish_reason on every choice, STOP included.
+        for reason, native in (("stop", "STOP"), ("length", "MAX_TOKENS"), ("stop", "MALFORMED_FUNCTION_CALL")):
+            with self.subTest(native=native):
+                line = self.finished(_ReasonResponse(reason, {"native_finish_reason": native},
+                                                     safety=[[_BLOCKED_RATING]]))
+                self.assertEqual({"nativeFinishReason", "blockReason", "safetyRatings"} & set(line), set())
+
+    def test_an_answer_without_provider_reasons_logs_the_same_line_as_before(self):
+        start = dt.datetime(2026, 12, 15, 9, 29, 43, tzinfo=dt.timezone.utc)
+        end = dt.datetime(2026, 12, 15, 9, 29, 52, tzinfo=dt.timezone.utc)
+        expected = ('{"callId":"9da8bda6-85a0-4b7e-b4f3-7ee2bc11bc0a","endMs":1797326992000,"finishReason":"stop",'
+                    '"firstChunkMs":1797326987000,"msg":"litellm call finished","startMs":1797326983000,'
+                    '"status":"success","stream":true,"totalMs":9000}\n')
+        for response in (_Response("stop"), _ReasonResponse("stop", {}, safety=[], hidden={}),
+                         _ReasonResponse("stop", safety=[[_QUIET_RATING]])):
+            with self.subTest(response=response):
+                buf = io.StringIO()
+                with redirect_stderr(buf):
+                    asyncio.run(self.mod.proxy_handler_instance.async_log_success_event(
+                        _kwargs(original_response=_gemini_body(promptFeedback={"blockReason": "SAFETY"})),
+                        response, start, end))
+                self.assertEqual(expected, buf.getvalue())
+
+    def test_hostile_reason_values_are_dropped_not_copied(self):
+        hostile = ["SAFETY " + _SECRET, "SAFETY because you asked", "SAFETY\n", _SECRET, "A" * 65, "", 7, None, {"reason": _SECRET}, ["SAFETY"]]
+        for value in hostile:
+            with self.subTest(value=value):
+                rating = {"category": value, "probability": "HIGH", "blocked": True}
+                body = _gemini_body(candidates=[{"finishReason": value, "safetyRatings": [rating]}],
+                                    promptFeedback={"blockReason": value})
+                line = self.finished(_ReasonResponse("content_filter", {"native_finish_reason": value},
+                                                     safety=[[rating, _SECRET, [_SECRET]]]),
+                                     original_response=body)
+                for key in ("nativeFinishReason", "blockReason", "safetyRatings"):
+                    self.assertNotIn(key, line)
+
+    def test_a_rating_with_a_text_probability_keeps_only_its_enum_fields(self):
+        rating = {"category": "HARM_CATEGORY_HATE_SPEECH", "probability": _SECRET, "blocked": "yes"}
+        line = self.finished(_ReasonResponse("content_filter", safety=[[rating]]))
+        self.assertNotIn("safetyRatings", line, "neither blocked nor a notable probability")
+        rating = {"category": "HARM_CATEGORY_HATE_SPEECH", "probability": "HIGH: " + _SECRET, "blocked": True}
+        line = self.finished(_ReasonResponse("content_filter", safety=[[rating]]))
+        self.assertEqual([{"blocked": True, "category": "HARM_CATEGORY_HATE_SPEECH"}], line["safetyRatings"])
+
+    def test_a_blocked_candidate_rating_is_kept_beside_quiet_prompt_ratings(self):
+        body = _gemini_body(promptFeedback={"safetyRatings": [_QUIET_RATING]},
+                            candidates=[{"finishReason": "SAFETY", "safetyRatings": [_BLOCKED_RATING]}])
+        line = self.finished(_Response("content_filter"), original_response=body)
+        self.assertEqual("HARM_CATEGORY_DANGEROUS_CONTENT", line["safetyRatings"][0]["category"])
+
+    def test_the_cap_keeps_a_blocked_rating_that_comes_last(self):
+        notable = [{"category": f"HARM_CATEGORY_{n}", "probability": p} for p in ("MEDIUM", "HIGH") for n in range(5)]
+        line = self.finished(_ReasonResponse("content_filter", safety=[notable, [_BLOCKED_RATING]]))
+        self.assertEqual(self.mod._SAFETY_RATINGS_LIMIT, len(line["safetyRatings"]))
+        self.assertEqual({"blocked": True, "category": "HARM_CATEGORY_DANGEROUS_CONTENT", "probability": "HIGH"},
+                         line["safetyRatings"][0])
+
+    def test_the_rating_list_is_capped(self):
+        ratings = [{"category": f"HARM_CATEGORY_{n}", "probability": "HIGH", "blocked": True} for n in range(50)]
+        line = self.finished(_ReasonResponse("content_filter", safety=[ratings]))
+        self.assertEqual(self.mod._SAFETY_RATINGS_LIMIT, len(line["safetyRatings"]))
+
+    def test_a_raw_answer_is_read_only_for_a_content_filter_finish_and_a_bounded_size(self):
+        body = _gemini_body(promptFeedback={"blockReason": "SAFETY"})
+        self.assertNotIn("blockReason", self.finished(_Response("stop"), original_response=body))
+        padded = _gemini_body(promptFeedback={"blockReason": "SAFETY"},
+                              pad="x" * self.mod._ORIGINAL_RESPONSE_READ_LIMIT)
+        self.assertNotIn("blockReason", self.finished(_Response("content_filter"), original_response=padded))
+        for raw in ("first stream response received", "{not json", "[1, 2]", json.dumps({"candidates": "x"}), 12):
+            with self.subTest(raw=raw):
+                self.assertNotIn("blockReason", self.finished(_Response("content_filter"), original_response=raw))
+
+    def test_a_failure_line_carries_no_provider_reason(self):
+        buf = io.StringIO()
+        with redirect_stderr(buf):
+            asyncio.run(self.mod.proxy_handler_instance.async_log_failure_event(
+                _kwargs(exception=RuntimeError("x"), original_response=_gemini_body(promptFeedback={"blockReason": "SAFETY"})),
+                None, None, None))
+        (line,) = [json.loads(raw) for raw in buf.getvalue().splitlines()]
+        self.assertNotIn("blockReason", line)
+
+
 @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
 class CallLogRenderTest(unittest.TestCase):
     def documents(self):

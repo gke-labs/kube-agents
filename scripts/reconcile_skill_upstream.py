@@ -30,9 +30,7 @@ Run: GITHUB_TOKEN=... python3 scripts/reconcile_skill_upstream.py --dry-run
 from __future__ import annotations
 
 import argparse
-import contextlib
 import datetime
-import io
 import os
 import re
 import sys
@@ -46,9 +44,7 @@ if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 
 import skill_overlay as overlay  # noqa: E402
-from github_api import CONNECTION_ERRORS, SERVER_ERROR_FLOOR, TRANSPORT_ERRORS  # noqa: E402
-from github_api import GitHubAPI as BaseGitHubAPI  # noqa: E402
-from github_api import is_refusal, log  # noqa: E402
+from github_api import TRANSPORT_ERRORS, DryRunWrite, GuardedGitHubAPI, Unanswered, is_refusal, log  # noqa: E402
 
 DEFAULT_REPO = "gke-labs/kube-agents"
 REPO_ENV = "GITHUB_REPOSITORY"
@@ -112,7 +108,6 @@ ISSUE_STATE_ALL = "all"
 CLOSE_COMPLETED = "completed"
 CLOSE_NOT_PLANNED = "not_planned"
 PULL_REQUEST_KEY = "pull_request"
-HTTP_GET = "GET"
 # GitHub answers 422 for a label that exists, and for an assignee that it refuses.
 UNPROCESSABLE = 422
 
@@ -185,49 +180,8 @@ REMOVED_BY = "The commit that removed the file: {commit_url}."
 REMOVED_BY_UNKNOWN = "The workflow could not read the commit that removed the file."
 
 
-class DryRunWrite(RuntimeError):
-    """A dry run tried a request that is not a GET."""
-
-
-class Unanswered(Exception):
-    """A request got a server error or no answer, so GitHub possibly did it. `cause` is the error."""
-
-    def __init__(self, cause):
-        super().__init__(str(cause))
-        self.cause = cause
-
-
-class GitHubAPI(BaseGitHubAPI):
-    def __init__(self, repo, token, dry_run=False, opener=urllib.request.urlopen, sleep=None):
-        extra = {} if sleep is None else {"sleep": sleep}
-        super().__init__(repo=repo, token=token, user_agent=USER_AGENT, opener=self._open, **extra)
-        self.dry_run = dry_run
-        self._send = opener
-        self._no_resend = False
-
-    def _open(self, request):
-        """Send one request and read its body inside the `_no_resend` guard.
-
-        While `_no_resend` is set, a server error or a lost answer (at `urlopen`
-        or during `response.read()`) ends the request: the shared client does
-        not send it again by itself."""
-        try:
-            with self._send(request) as response:
-                raw = response.read()
-            return contextlib.nullcontext(io.BytesIO(raw))
-        except urllib.error.HTTPError as error:
-            if self._no_resend and error.code >= SERVER_ERROR_FLOOR:
-                raise Unanswered(error) from error
-            raise
-        except CONNECTION_ERRORS as error:
-            if self._no_resend:
-                raise Unanswered(error) from error
-            raise
-
-    def request(self, method, path, payload=None, tolerate=()):
-        if self.dry_run and method != HTTP_GET:
-            raise DryRunWrite(f"a dry run does not send {method} {path}")
-        return super().request(method, path, payload, tolerate=tolerate)
+class GitHubAPI(GuardedGitHubAPI):
+    user_agent = USER_AGENT
 
     def labelled_issues(self):
         """Each issue with the label, open and closed, on all pages. The list endpoint also
