@@ -1231,8 +1231,10 @@ entry with neither fails the table's validation. The first and only entry so far
 - **Written before the run.** Each run (a model task's turn, or a script run) gets a fresh 0700
   directory, `<root>/declared-<random>/`, where `<root>` is the scratch mount (`/scratch`, or
   `A2A_DECLARED_FILE_ROOT`). Each file is created there with `O_EXCL|O_NOFOLLOW`, mode 0600, so an
-  existing name or a symlink is refused, and is made 0400 once written. The directory is removed when
-  the run ends, and a removal that fails is logged. Two runs never share a directory. A pod with no
+  existing name or a symlink is refused, and is made 0400 through the descriptor it was written
+  through. Once its files are written the directory is made 0500, so nothing can be created in it or
+  renamed over a file while the run lasts. At the run's end it is made 0700 again and removed, and a
+  removal that fails is logged. Two runs never share a directory. A pod with no
   root directory gets no files and no variables.
 - **Refusal and skew.** A part no entry names is ignored, so a worker older than a part skips it. A
   builder that refuses (no part, an invalid one, or two) writes nothing and exports nothing. A
@@ -1241,15 +1243,16 @@ entry with neither fails the table's validation. The first and only entry so far
 - **Which turns get a `tool-children` file.** Only a turn that meets all three of these:
   - it delegates: the delegate server the worker builds for it carries the submission's
     `delegateTargets` (`turnDelegateServer`, `a2a/worker-adapter/coreagent_mcp.go`);
-  - its profile is a shipped fleet-audit profile (`declaredFileProfiles`: `fleet-audit` and
-    `fleet-audit-project`), by the AgentProfile name the operator renders into the pod as `PROFILE`;
+  - its profile is the shipped fleet-audit profile (`declaredFileProfiles`: `fleet-audit` only, the
+    one name the chart reserves), by the AgentProfile name the operator renders into the pod as
+    `PROFILE`. #10297 adds `fleet-audit-project` together with reserving that name;
   - every MCP server the turn runs is one the image ships (`declaredFileShippedMCPServers`: today the
     worker's own delegate server, `a2a`), each named once. A user can make an AgentProfile with the
     same name, so the name alone isn't enough.
 
   Any other turn gets no file and no variable, and the worker logs the reason once when the
   submission carried a part it would have written.
-- **Who can read the set.** On a delegating turn of a shipped fleet-audit profile, all of that turn's
+- **Who can read the set.** On a delegating turn of the shipped fleet-audit profile, all of that turn's
   tool children can read it: the shell tool, our MCP stdio servers, hooks and sciontool. The
   variable goes into the harness's environment, and core-agent hands that environment, minus what
   the tool-child allowlist withholds, to every process a turn starts; the harness can't tell its
@@ -1265,12 +1268,16 @@ entry with neither fails the table's validation. The first and only entry so far
   shell, hooks, sciontool) can read the whole set, where before only the delegate server held one
   page of it.
 - **`script` scope.** The variable is added to the script's environment, beside the hand-off variables
-  and `KA_PARAM_<NAME>`, for a script run of the same allowlisted profiles (`declaredFileProfiles`).
+  and `KA_PARAM_<NAME>`, for a script run of the same allowlisted profile (`declaredFileProfiles`).
   A script's environment is exact, so no other process gets it.
 - **Threat scope.** The model runs in the same pod, likely as the same user. So the origin-only,
   write-before-run, env-named-path design guards against relay mix-ups and model-typed lists, not a
-  hostile agent in the pod that rewrites the file in place. The 0400 mode makes a careless write
-  fail, but an agent running as the same user can chmod it back.
+  hostile agent in the pod. The 0400 file in a 0500 directory makes a careless write, an in-place
+  rewrite (`sed -i`) or a rename over the file fail. A process running as the same user can still
+  chmod the directory back, and the model can set the variable itself when it invokes the merge.
+  That is by design.
+- **The value is a path, which the reader resolves again.** `/scratch` is a per-pod emptyDir owned by
+  the worker, so no other uid can swap a component of it.
 
 **Reply to.** A turn that answers a card's report carries `{"replyTo": {"taskId": "<task>"}}`: the
 gateway task whose turn filed the card, which the report's console frame named as `replyTo` (the
