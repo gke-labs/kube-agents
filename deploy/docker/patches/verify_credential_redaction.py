@@ -285,12 +285,14 @@ for label, glued in (
 ):
     out = R.redact_sensitive_text(glued, force=True)
     check(f"a value after a key glued to a real-length ya29. token is masked: {label}", GLUED_VALUE not in out, out[-DETAIL_CHARS:])
-# A short value after a glued key is masked wherever upstream alone masks it
-# under that key: every prefix upstream's key-word patterns name, before
-# ``key`` or ``token``, joined and separated, both cases. Read from upstream's
-# own patterns, so a prefix upstream adds fails here until the glued step
-# keeps it with the word.
-SHORT_VALUE = "SYNTHshort1"
+# A value after a glued key is masked wherever upstream alone masks it under
+# the whole key or under its last word: every prefix upstream's key-word
+# patterns name, before ``key`` or ``token``, joined and separated, three
+# cases, a short value and an opaque one. Read from upstream's own patterns,
+# so a prefix upstream adds fails here until the glued step keeps it with the
+# word, and a prefix the step keeps where upstream reads only the word fails
+# too.
+GLUED_VALUES = ("SYNTHshort1", "SYNTHopaqueValue12345XYZ")
 upstream_prefixes = set()
 for name in ("_KEY_KEYWORD_RE", "_STRONG_KEY_KEYWORD_RE"):
     pattern = getattr(R, name, None)
@@ -303,13 +305,17 @@ for prefix in sorted(upstream_prefixes):
     for word in ("token", "key"):
         for sep in ("_", "-", ""):
             for plural in ("", "s"):
-                for key in (f"{prefix}{sep}{word}{plural}", f"{prefix}{sep}{word}{plural}".upper()):
-                    if SHORT_VALUE in plain_upstream(f"x {key}={SHORT_VALUE} y", force=True):
-                        continue  # upstream alone leaves this key's short value
-                    ran += 1
-                    out = R.redact_sensitive_text(f"x ya29.SYNTHETICabcdefghij1234{key}={SHORT_VALUE} y", force=True)
-                    check(f"a short value after a glued {key} is masked as upstream masks it alone", SHORT_VALUE not in out, out[-DETAIL_CHARS:])
-check("the glued prefix cases ran (a stand-in that masked nothing would skip them all)", ran >= 60, str(ran))
+                lower = f"{prefix}{sep}{word}{plural}"
+                camel = f"{prefix}{sep}{word.capitalize()}{plural}"
+                for key in (lower, lower.upper(), camel):
+                    for value in GLUED_VALUES:
+                        alone = (key, key[len(key) - len(word) - len(plural) :])
+                        if all(value in plain_upstream(f"x {k}={value} y", force=True) for k in alone):
+                            continue  # upstream alone leaves the value under either spelling
+                        ran += 1
+                        out = R.redact_sensitive_text(f"x ya29.SYNTHETICabcdefghij1234{key}={value} y", force=True)
+                        check(f"a value after a glued {key} is masked as upstream masks it alone ({len(value)} chars)", value not in out, out[-DETAIL_CHARS:])
+check("the glued prefix cases ran (a stand-in that masked nothing would skip them all)", ran >= 150, str(ran))
 plain = f"token={GLUED_VALUE}"
 check(
     "a plain assignment is masked as plain upstream masks it",
