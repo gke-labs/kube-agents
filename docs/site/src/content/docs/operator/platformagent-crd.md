@@ -2117,6 +2117,8 @@ The operator writes the list to the `<agent>-credential-proxy-pinned-bases` Conf
 
 The broker's environment also carries the list as `CREDENTIAL_PROXY_PINNED_BASES` while it is at most 64 KiB, for a broker image older than the operator, which reads only that variable. A longer list is in the file alone: the variable then holds a notice, which such an image refuses to start on. A later release drops the variable.
 
+The ConfigMap's name is reserved for the operator. When a base is set, the operator takes over a ConfigMap of that name that the PlatformAgent does not control. It overwrites the `pinned-bases.json` key, makes the PlatformAgent its owner, and deletes it with the last base. A `PinnedBasesConfigMapTakenOver` Warning event on the PlatformAgent records the takeover. A ConfigMap of that name that another object controls is not taken over: the API server refuses the write, and the credential broker is not reconciled until that ConfigMap is removed.
+
 A broker that is given the previous list, because its node has not yet received the changed ConfigMap, exits and restarts until it is given the current one. Its pod shows `CrashLoopBackOff` meanwhile, and its log names the start of the two digests.
 
 A ConfigMap holds 1 MiB. An entry is about 93 bytes and at most 486, so every list the CRD accepts fits. If a list were ever larger, the operator would leave the credential broker's Deployment as it is, record a `PinnedBasesOverLimit` Warning event on the PlatformAgent and fail the reconcile, and the running broker would keep the bases it has.

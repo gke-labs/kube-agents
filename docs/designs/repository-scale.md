@@ -328,8 +328,15 @@ permission to write ConfigMaps in the agent's namespace covers the new object; n
 
 Two cases are left as they are:
 
-- A ConfigMap of this name that the PlatformAgent does not own is taken over when a base is set.
-  One is never deleted.
+- A ConfigMap of this name that the PlatformAgent does not control is taken over when a base is
+  set, because the name is reserved for the operator. Its `pinned-bases.json` key is overwritten
+  with the operator's list, a key the operator does not write stays, and the PlatformAgent becomes
+  its controller, so it is deleted with the last base like one the operator created. The operator
+  says so once for a takeover, after the apply: a `PinnedBasesConfigMapTakenOver` Warning event on the
+  PlatformAgent and a line in its log. A ConfigMap that has another controller owner is not taken
+  over: the API server refuses the apply, the broker's step of the reconcile fails until that
+  object is removed, and nothing is recorded as a takeover. With no base set, a ConfigMap the
+  PlatformAgent does not control is left alone.
 - When the last base is removed, the ConfigMap goes once both Deployments are applied without the
   mount, not once they have rolled. A pod of the old template that is replaced during a stalled
   rollout waits for the rollout to finish.
