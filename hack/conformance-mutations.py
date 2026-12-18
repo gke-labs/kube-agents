@@ -8161,6 +8161,15 @@ Mutation(
         "for 90 days and served to every reader of the run",
     ),
     Mutation(
+        "A3-console-run-kept-steps-unscrubbed",
+        "a2a/gateway/console_run.go",
+        ("\t\tstep.Text, step.Truncated = consoleStepText(s.Text)\n", "\t\tstep.Text = s.Text\n"),
+        "test_A3_a_kept_run_is_scrubbed_again_and_read_after_the_reports_rule",
+        "serve a kept run's steps as stored, since the writer scrubbed them "
+        "-- a credential shape a later scrub rule knows, or a record written "
+        "by something else, then reaches the console for 90 days",
+    ),
+    Mutation(
         "A3-console-run-shows-thinking",
         "a2a/gateway/console_steps.go",
         ("\tcase lib.ArtifactProgress:\n", "\tcase lib.ArtifactThinking, lib.ArtifactProgress:\n"),

@@ -192,11 +192,34 @@ type ConsoleReadAnswer struct {
 // result or error preview (hermes-bridge does) has them left out. Expired
 // says TASKS no longer holds the run (it keeps a task's events for a bounded
 // time); the run's report, on its page entry, is what remains.
+//
+// Once TASKS has let a run go, the steps the gateway kept of it at its end
+// (ConsoleRunRecord, #10231) are the answer when there is a record: Expired
+// stays false, State is the record's, and Result and NotKept come from it.
+// An answer read from TASKS never sets Result or NotKept.
 type ConsoleRun struct {
 	TaskID  string        `json:"taskId"`
 	State   string        `json:"state,omitempty"`
 	Steps   []ConsoleStep `json:"steps,omitempty"`
 	Expired bool          `json:"expired,omitempty"`
+	// Result is the task's result text as the gateway kept it beside the
+	// steps (scrubbed, and cut with a note), on the first page of a kept
+	// run only (an ask with no Before).
+	Result string `json:"result,omitempty"`
+	// NotKept says steps were dropped from the middle of a kept run, and
+	// where: on the one page whose steps cover NotKept.At, or the run's last
+	// page when the gap is after its last kept step.
+	NotKept *ConsoleRunGap `json:"notKept,omitempty"`
+}
+
+// ConsoleRunGap is the run of steps a kept run dropped between its first and
+// its last ones. At is the absolute index in the run's kept steps (not in
+// the page) where the dropped ones would have begun, so they belong before
+// the kept step at At, or after the last when At is the kept count. Count
+// is how many were dropped.
+type ConsoleRunGap struct {
+	At    int `json:"at"`
+	Count int `json:"count"`
 }
 
 // ConsoleRunRecordVersion is the ConsoleRunRecord shape this build writes.
@@ -211,14 +234,20 @@ const ConsoleRunRecordVersion = 1
 // CutAt is the index in Steps where that dropped run would begin (the first
 // part's length), set only when Cut is. Result is the task's result text,
 // scrubbed by the same shape rules and cut with a note.
+//
+// The gateway is the record's only writer and the run op its only reader,
+// which answers from it as a ConsoleRun; the console never decodes it.
 type ConsoleRunRecord struct {
 	V      int           `json:"v"`
 	TaskID string        `json:"taskId"`
 	State  string        `json:"state,omitempty"`
 	Steps  []ConsoleStep `json:"steps,omitempty"`
 	Cut    int           `json:"cut,omitempty"`
-	CutAt  int           `json:"cutAt,omitempty"`
-	Result string        `json:"result,omitempty"`
+	// CutAt is omitted when 0 (omitempty), so a missing cutAt reads as 0:
+	// Cut > 0 is the signal of a gap, never CutAt's presence, and a gap
+	// before the first kept step has no cutAt in the stored JSON.
+	CutAt  int    `json:"cutAt,omitempty"`
+	Result string `json:"result,omitempty"`
 }
 
 // ConsoleStep kinds.

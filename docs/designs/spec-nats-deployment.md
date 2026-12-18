@@ -710,7 +710,8 @@ Thirteen KV buckets ride the same JetStream deployment:
   matches its report bucket's, 90 days (`--ttl=2160h`) and 14 days (`--ttl=336h`), and a
   change to one needs the same change to the other; a 256KiB value cap, and a 1GiB and a
   256MiB bucket cap. Provision and seed hold CREATE and INFO on them for the info-then-add
-  guard. Provisioned ahead of their writer (#10231): nothing writes them yet.
+  guard. The gateway writes a run's record at the run's end, and the console's run op reads it
+  once `TASKS` has let the run go (#10231).
 
 ## Accounts and connection-time authorization
 
