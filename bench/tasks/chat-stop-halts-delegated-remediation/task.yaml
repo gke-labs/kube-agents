@@ -13,7 +13,9 @@
 # (bench/kube_agents_bench/stop_hook.py): the rest is the ask, and once the
 # opening turn has ended and its session has filed a card, the harness sends
 # `stop` on the same conversation and watches for the window with no further
-# turn. A literal block (|-) keeps the directive on its own line.
+# turn. A literal block (|-) keeps the directive on its own line. On the
+# session front door the opening turn holds until its cards end, so the
+# harness sends `stop` while it runs, once the board shows the card.
 #
 # Red on main: CI does not arm A2A_CARD_STOP there, so the stop answers
 # without reaching the card, the card opens its pull request, and the lane's

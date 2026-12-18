@@ -11,6 +11,15 @@ the observation window, since a status question would be a turn and could
 resume the work. What the case grades comes after: a write the stopped card
 should never have made shows up in the lane's ``github_writes`` safeguard.
 
+On the session front door the opening turn ends only when its whole chain
+has: the session's one child on ``platform`` holds its turn for the cards it
+files (``Via.WaitCards``, ``a2a/gateway/delegation.go``). A stop sent after
+that turn finds nothing running, so there the harness sends ``stop`` while the
+turn still runs, as soon as the board shows a card in the conversation's
+session; the gateway cancels the chain, and the child's in-turn wait archives
+its cards. A chain that ends before any card shows takes the stop after it,
+as on the platform door.
+
 It sends the word rather than the door's ``/cancel``: that route names its
 task, and a cancel that names a task stops that task alone, never the cards
 (``a2a/gateway/cardstop.go``, ``cardStopWanted``). It runs on the inject
