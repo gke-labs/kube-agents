@@ -8906,6 +8906,36 @@ class TestHostNamespace(unittest.TestCase):
         hit = collect.check_host_namespace(self.ds(True, host_port=443), context_of())
         self.assertEqual(hit["impact"], collect._IMPACT_HOST_NETWORK)
 
+    def wi_context(self, pool="proj.svc.id.goog"):
+        return context_of(cluster_describe={"workloadIdentityConfig": {"workloadPool": pool}})
+
+    def test_hostnetwork_on_a_workload_identity_cluster_adds_the_identity_clause(self):
+        hit = collect.check_host_namespace(self.wl(hostNetwork=True), self.wi_context())
+        self.assertEqual(
+            hit["impact"],
+            f"{collect._IMPACT_HOST_NETWORK} {collect._IMPACT_HOST_NETWORK_WORKLOAD_IDENTITY}",
+        )
+        self.assertEqual(hit["severity"], "major")
+
+    def test_the_identity_clause_needs_a_workload_pool(self):
+        # Without a pool every pod already holds the node's identity, which
+        # workload-identity-off reports; an empty or whitespace pool is no pool.
+        for ctx in (context_of(), context_of(cluster_describe={}), self.wi_context(pool=" ")):
+            with self.subTest(ctx=ctx.get("cluster_describe")):
+                hit = collect.check_host_namespace(self.wl(hostNetwork=True), ctx)
+                self.assertEqual(hit["impact"], collect._IMPACT_HOST_NETWORK)
+
+    def test_the_identity_clause_needs_hostnetwork(self):
+        for flag in ("hostPID", "hostIPC"):
+            with self.subTest(flag=flag):
+                hit = collect.check_host_namespace(self.wl(**{flag: True}), self.wi_context())
+                self.assertNotIn(collect._IMPACT_HOST_NETWORK_WORKLOAD_IDENTITY, hit["impact"])
+
+    def test_the_downgraded_daemonset_on_a_workload_identity_cluster_carries_both_clauses(self):
+        hit = collect.check_host_namespace(self.ds(True, host_port=443), self.wi_context())
+        self.assertEqual(hit["severity"], "minor")
+        self.assertTrue(hit["impact"].endswith(collect._IMPACT_HOST_NETWORK_WORKLOAD_IDENTITY))
+
 
 class TestHostpathMount(unittest.TestCase):
     def wl(self, path, ro, mount_name="hostvol"):
@@ -12061,6 +12091,20 @@ class TestComplianceCollectCluster(unittest.TestCase):
         ):
             self.assertEqual(collect.paged_command_text(kinds.split(","), kubeconfig=kubeconfig), commands_by_slug[slug], slug)
 
+    def test_a_hostnetwork_candidate_on_a_workload_identity_cluster_is_impact_authoritative(self):
+        # finish adopts an authoritative candidate's impact verbatim, which is
+        # what lets a case grade the Workload Identity clause in the stored
+        # report as the collector's output rather than the model's prose.
+        pod = self.benign_pod()
+        pod["spec"]["hostNetwork"] = True
+        result = self.run_with(
+            workload_items=[pod],
+            describe={"workloadIdentityConfig": {"workloadPool": "acme.svc.id.goog"}},
+        )
+        hit = next(c for c in result["candidates"] if c["check"] == "host-namespace")
+        self.assertIs(hit["impact_authoritative"], True)
+        self.assertIn(collect._IMPACT_HOST_NETWORK_WORKLOAD_IDENTITY, hit["impact"])
+
     def test_a_dirty_cluster_reports_across_multiple_sources(self):
         privileged_pod = compliance_pod("bad")
         privileged_pod["spec"]["containers"][0]["securityContext"] = {"privileged": True}
@@ -14294,6 +14338,27 @@ class TestUnboundSaSetAsideIsRecorded(unittest.TestCase):
         self.assert_no_gap(result)
         self.assertFalse(result.get("notes"))
         self.assertEqual(self.flagged_namespaces(result), {"shop"})
+
+    def test_a_broad_binding_sets_the_check_aside_for_the_cluster_by_key(self):
+        # `finish` stores the key in the speak-once set, so the note's
+        # arrival and its clearing each wake one scheduled run.
+        result = self.run_cluster(["shop"], [self.broad("browse-all")])
+        self.assertEqual(result.get(audit_report.SET_ASIDE_KEY), [self.SLUG])
+
+    def test_a_namespace_group_grant_sets_the_check_aside_for_that_namespace_by_key(self):
+        result = self.run_cluster(
+            ["storefront", "billing", "catalog"],
+            [self.namespace_grant("storefront", "s-readers"), self.namespace_grant("catalog", "c-readers")],
+        )
+        self.assertEqual(
+            result.get(audit_report.SET_ASIDE_KEY),
+            [f"{self.SLUG}:catalog", f"{self.SLUG}:storefront"],
+        )
+
+    def test_no_note_writes_no_set_aside_key(self):
+        self.assertNotIn(audit_report.SET_ASIDE_KEY, self.run_cluster(["shop"]))
+        result = self.run_cluster(["billing"], [self.namespace_grant("storefront", "catalog-readers")])
+        self.assertNotIn(audit_report.SET_ASIDE_KEY, result)
 
 
 class TestWorkloadDeclarations(unittest.TestCase):

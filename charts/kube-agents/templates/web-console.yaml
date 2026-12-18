@@ -71,6 +71,12 @@ see is refused here.
 {{- fail (printf "webConsole.gateway.ingressFrom: %q is the release's own namespace; name the namespace the ingress gateway's pods run in" .namespace) }}
 {{- end }}
 {{- end }}
+{{- /* The schema refuses a "$" too. A render that skips the schema is refused
+here, because the console cannot do it: Kubernetes rewrites the value first. */}}
+{{- $signOutUrl := toString ($gateway.signOutUrl | default "") }}
+{{- if contains "$" $signOutUrl }}
+{{- fail (printf "webConsole.gateway.signOutUrl: %q holds a \"$\"; Kubernetes expands $(NAME) in a container's environment, so the console could get another address than the one written. Write the dollar sign as %%24" $signOutUrl) }}
+{{- end }}
 {{- end }}
 {{- /*
 identityToken.jwks is the issuer's key set document as JSON text. Helm reads
@@ -173,6 +179,11 @@ spec:
             - name: GATEWAY_IDENTITY_TOKEN
               value: {{ toJson $identityToken | quote }}
             {{- end }}
+            {{- end }}
+            {{- /* Where the page's "Sign out" link goes; unset shows no link. */}}
+            {{- with ($gateway | default dict).signOutUrl }}
+            - name: GATEWAY_SIGN_OUT_URL
+              value: {{ . | quote }}
             {{- end }}
             - name: HERMES_URL
               value: {{ printf "http://%s.%s.svc.cluster.local:8642" $agentName .Release.Namespace | quote }}

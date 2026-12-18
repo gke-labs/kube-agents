@@ -45,7 +45,6 @@ const (
 	kubeProxyMetricsPortEnv              = "KUBE_PROXY_METRICS_PORT" // #nosec G101 -- Environment variable name, not a credential
 	kubeProxyImageEnvVar                 = "KUBE_PROXY_IMAGE"
 	kubeProxyRepositoryName              = "kube-proxy"
-	kubeProxyTLSSecretSuffix             = "-kube-proxy-tls" // #nosec G101 -- Secret name suffix, not a credential
 	kubeProxyCABundleSuffix              = "-kube-proxy-ca-bundle"
 	kubeProxyTLSVolumeName               = "kube-proxy-tls" // #nosec G101 -- Volume name, not a credential
 	kubeProxyTLSMountPath                = "/var/run/secrets/kubeagents/kube-proxy-tls"
@@ -121,7 +120,7 @@ func kubeProxyName(agent *agentv1alpha1.PlatformAgent) string {
 }
 
 func kubeProxyTLSSecretName(agent *agentv1alpha1.PlatformAgent) string {
-	return agent.Name + kubeProxyTLSSecretSuffix
+	return agentv1alpha1.KubeProxyTLSSecretName(agent.Name)
 }
 
 func kubeProxyCABundleName(agent *agentv1alpha1.PlatformAgent) string {

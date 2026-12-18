@@ -219,6 +219,15 @@ check runs once, because its failure is a test verdict. A new `docker/setup-buil
 `_EXEMPT_STEPS` with a reason; a retry that changes an input is named in `_RETRY_INPUT_OVERRIDES`. `python3 -m unittest tests.test_docker_build_retry` checks the
 shape.
 
+The agent sandbox, kube-proxy and operator Dockerfiles run their Go module fetches through
+`hack/go_fetch_retry.sh` (`/usr/local/bin/go-fetch-retry` in the image). It runs a fetch again, up
+to three times with a growing pause, when the Go module proxy or checksum database answers with a
+transient `stream error: ... INTERNAL_ERROR`, because Cloud Build and the GHCR publish have no step
+retry (#9932). It changes no verification setting. The sandbox's `yq-builder` stage goes without
+it, because that stage may take no file but its pins (`tests/test_sandbox_yq_from_source.py`), so its
+module proxy fetches stay exposed. `python3 -m unittest tests.test_go_fetch_retry` holds the helper's
+behaviour and checks that every other module fetch in those builds goes through it.
+
 `docs-deploy.yml` retries its `actions/deploy-pages` step with the same pause and retry steps,
 because the Pages service now and then refuses or times out a deployment that a later attempt
 completes. `python3 -m unittest tests.test_docs_deploy_retry` checks the shape.
@@ -906,7 +915,7 @@ The two labels are the two people:
   `bench/tasks/` fall through to the root approvers (#1546). What the fleet reconcile's requirements backfill grants every pool project
   is fenced the same way, to `eval-crew` alone with `no_parent_owners`: the requirement lists in `scripts/pool_requirements.py`
   ([`scripts/OWNERS`](../scripts/OWNERS)) and `hack/fleet_reconcile.py`, which applies them (`hack/OWNERS`;
-  [`ci-pool-projects.md`](ci-pool-projects.md) section 6.2). By the same file, a change to `scripts/release/openvex_statements.json`, the source of the OpenVEX statements a release signs, needs an approver from the
+  [`ci-pool-projects.md`](ci-pool-projects.md) section 6.2). So is what the pool install reconcile applies there (section 6.4): `scripts/pool_install_inputs.py` (`scripts/OWNERS`), `hack/pool_install_reconcile.py` (`hack/OWNERS`), and `pool-reconcile-targets.json` and `pool-reconcile-allow.json` under `terraform/examples/full-install/` ([its `OWNERS`](../terraform/examples/full-install/OWNERS)). By the same file, a change to `scripts/release/openvex_statements.json`, the source of the OpenVEX statements a release signs, needs an approver from the
   `security-approvers` alias; the rule and the alias themselves change with a root approver's approval, as the `eval-crew` ones do. The rest of `scripts/`, the pool verifier and the rest of `scripts/release/` included, falls through to the root approvers. An approver's
   "Approve" review sets both labels at once, which is why most pull requests here need exactly one
   review from one person (#1070). An approver's own pull request counts as self-approved, so a
