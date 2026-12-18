@@ -57,7 +57,7 @@ ARG HERMES_AGENT_TAG
 ARG HERMES_AGENT_IMAGE=nousresearch/hermes-agent
 ARG ENVOY_VERSION=v1.39.6@sha256:1fde8efee875e4e4f6a39a90fe49d9338e1caacce5762034ef9fb4bbb9ad6aed
 ARG ENVOY_IMAGE=envoyproxy/envoy
-ARG GH_VERSION=2.106.1
+ARG GH_VERSION=2.108.0
 ARG GOLANG_IMAGE=golang
 ARG GOLANG_VERSION=1.27.5-alpine@sha256:116c17d8c68fa18fe4d06e6701246279c4640780f2b45d91282fa33b3bc8e3b1
 # The credential-proxy image's base: the Python the inventory already pins for
@@ -82,7 +82,7 @@ ARG KUBE_AGENTS_VERSION=dev
 # you do. The form is fixed (YYYYMMDDTHHMMSSZ), and both Hermes stages that
 # read it fail the build on any other: hermes-pruned also reads it as the time
 # it gives every file the upgrade wrote.
-ARG DEBIAN_SNAPSHOT=20261209T120000Z
+ARG DEBIAN_SNAPSHOT=20261217T120000Z
 # Where that day is read from: the root that holds the `debian` and
 # `debian-security` archives by day, over https with the CA bundle the Hermes
 # image ships. A build that cannot reach snapshot.debian.org passes a mirror
@@ -113,14 +113,24 @@ FROM --platform=$BUILDPLATFORM ${GOLANG_IMAGE}:${GOLANG_VERSION} AS watcher-buil
 ENV GOTOOLCHAIN=local
 ARG TARGETOS
 ARG TARGETARCH
+# go-fetch-retry runs a module fetch again on a transient Go module service
+# error (hack/go_fetch_retry.sh); verification is unchanged. The workflow's
+# step retry does not help here: a failed RUN keeps no module, so the retry
+# starts the download again from nothing and can meet the same outage (#9952).
+COPY --chmod=0755 hack/go_fetch_retry.sh /usr/local/bin/go-fetch-retry
 # go-licenses and identify_license at the versions hack/licenses/go.mod pins,
 # ahead of the sources so the layer caches.
 COPY hack/licenses/go.mod hack/licenses/go.sum /licenses/
-RUN go -C /licenses build -o /usr/local/bin/go-licenses github.com/google/go-licenses/v2 && \
-    go -C /licenses build -o /usr/local/bin/identify_license github.com/google/licenseclassifier/v2/tools/identify_license
-WORKDIR /workspace
-COPY k8s-operator/ /workspace/k8s-operator/
+RUN go-fetch-retry go -C /licenses build -o /usr/local/bin/go-licenses github.com/google/go-licenses/v2 && \
+    go-fetch-retry go -C /licenses build -o /usr/local/bin/identify_license github.com/google/licenseclassifier/v2/tools/identify_license
 WORKDIR /workspace/k8s-operator
+# The modules, ahead of the sources: the layer caches across source edits, and
+# the fetch is the last step here that reaches the network. GOPROXY=off after it
+# makes a module the download missed fail the build, not fetch with no retry.
+COPY k8s-operator/go.mod k8s-operator/go.sum ./
+RUN go-fetch-retry go mod download
+ENV GOPROXY=off
+COPY k8s-operator/ /workspace/k8s-operator/
 # Two binaries, one stage and one RUN: both are peer processes that
 # start-services.sh launches inside the credential-proxy sidecar, both come out
 # of the k8s-operator module already copied above, and a second RUN would buy a
@@ -149,13 +159,18 @@ FROM --platform=$BUILDPLATFORM ${GOLANG_IMAGE}:${GOLANG_VERSION} AS a2a-builder
 ENV GOTOOLCHAIN=local
 ARG TARGETOS
 ARG TARGETARCH
+# The same module fetch retry as watcher-builder above, for the same reason.
+COPY --chmod=0755 hack/go_fetch_retry.sh /usr/local/bin/go-fetch-retry
 # go-licenses at the version hack/licenses/go.mod pins, ahead of the sources
 # so its layer caches.
 COPY hack/licenses/go.mod hack/licenses/go.sum /licenses/
-RUN go -C /licenses build -o /usr/local/bin/go-licenses github.com/google/go-licenses/v2
-WORKDIR /workspace
-COPY a2a/ /workspace/a2a/
+RUN go-fetch-retry go -C /licenses build -o /usr/local/bin/go-licenses github.com/google/go-licenses/v2
 WORKDIR /workspace/a2a
+# The modules ahead of the sources, then GOPROXY=off, as in watcher-builder.
+COPY a2a/go.mod a2a/go.sum ./
+RUN go-fetch-retry go mod download
+ENV GOPROXY=off
+COPY a2a/ /workspace/a2a/
 RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} \
     go build -ldflags="-w -s" -o /workspace/bin/a2a ./cmd/a2a/ && \
     CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} \
@@ -185,7 +200,7 @@ ENV GOSUMDB=off
 ARG TARGETOS
 ARG TARGETARCH
 ARG GH_VERSION
-ARG GH_MODULE_SUM=h1:DNKcQos5qj6y9pe9RcRvevnlBZEm0kThOoThZ2TW1S8=
+ARG GH_MODULE_SUM=h1:/ED1Ho3Yoc5dLgV23Me8G4KSsFOhIp0wovLgR7GyAng=
 COPY --from=watcher-builder /usr/local/bin/go-licenses /usr/local/bin/identify_license /usr/local/bin/
 RUN --mount=type=bind,source=hack/licenses,target=/mnt \
     set -eu; \
@@ -852,6 +867,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # with it, so the settings are the ones the install resolved. No step proves that the resolver then applied
 # the filter to each package: that needs a package newer than the filter,
 # which no build can count on.
+#
+# primp (brought by ddgs) ships no license file in its wheel metadata, so
+# hack/licenses/python-notice-exceptions.txt holds an exact version for it;
+# pinning primp here keeps both moving together instead of failing on the next
+# primp release that ages past the filter.
 RUN --mount=type=bind,source=deploy/docker/python-security-overrides.txt,target=/tmp/python-security-overrides.txt \
     --mount=type=bind,source=deploy/docker/python-excluded-packages.txt,target=/tmp/python-excluded-packages.txt \
     --mount=type=bind,source=deploy/docker/patches/apply_python_overrides.py,target=/tmp/apply_python_overrides.py \
@@ -871,6 +891,7 @@ RUN --mount=type=bind,source=deploy/docker/python-security-overrides.txt,target=
     opentelemetry-api \
     opentelemetry-sdk \
     opentelemetry-exporter-otlp-proto-http \
+    primp==2.0.2 \
     pysocks && \
     test -s /mnt/pyproject.toml && test ! -e /opt/hermes/pyproject.toml && \
     uv_settings="$(/usr/local/bin/uv pip install --show-settings --no-cache --python /opt/hermes/.venv/bin/python --directory /mnt --override /tmp/python-security-overrides.txt --excludes /tmp/python-excluded-packages.txt $(/opt/hermes/.venv/bin/python3 -B /tmp/apply_python_overrides.py unfiltered /tmp/python-security-overrides.txt) ddgs)" && \
@@ -2049,6 +2070,15 @@ RUN install -m 0644 /tmp/kanban-scheduling/kanban_priority.py /opt/hermes/hermes
 # the fix. See the module docstring in
 # deploy/docker/patches/apply_api_error_header_ctrl.py.
 #
+# api_inbound_count rides it too (#10207): the API server's turns never reach
+# pre_gateway_dispatch, where chat_metrics counts inbound messages, so an
+# install driven only through the agent API read as idle and the idle policy
+# hibernated its scheduled audits. One insertion in connect() wraps the
+# /v1/chat/completions, /v1/responses and /v1/runs handlers to count an
+# answered turn on the chat_metrics registry unless a relay, wake or eval-run
+# marker header rides it. See the module docstring in
+# deploy/docker/patches/apply_api_inbound_count.py.
+#
 # permission_refusal_stop rides it too (#1946, #1943): a worker refused a write
 # by the command policy kept trying the change another way until its step
 # budget ran out; the stock loop guardrails count identical retries and reset on
@@ -2160,6 +2190,8 @@ COPY deploy/docker/patches/apply_kanban_guardrail_exit.py \
      deploy/docker/patches/verify_api_failure_reason_header.py \
      deploy/docker/patches/apply_api_error_header_ctrl.py \
      deploy/docker/patches/verify_api_error_header_ctrl.py \
+     deploy/docker/patches/apply_api_inbound_count.py \
+     deploy/docker/patches/verify_api_inbound_count.py \
      deploy/docker/patches/apply_ssh_shared_master.py \
      deploy/docker/patches/verify_ssh_shared_master.py \
      deploy/docker/patches/apply_cluster_dns_not_local.py \
@@ -2185,6 +2217,7 @@ RUN /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/apply_state_db_sync
     /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/apply_quiet_rate_limit_exit.py /opt/hermes && \
     /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/apply_api_failure_reason_header.py /opt/hermes && \
     /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/apply_api_error_header_ctrl.py /opt/hermes && \
+    /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/apply_api_inbound_count.py /opt/hermes && \
     /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/apply_ssh_shared_master.py /opt/hermes && \
     /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/apply_cluster_dns_not_local.py /opt/hermes && \
     /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/apply_shutdown_diag_names.py /opt/hermes && \
@@ -2208,6 +2241,7 @@ RUN /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/apply_state_db_sync
     grep -q 'kube-agents patch: quiet_rate_limit_exit' /opt/hermes/cli.py && \
     grep -q 'kube-agents patch: api_failure_reason_header' /opt/hermes/gateway/platforms/api_server_openai_routes.py && \
     grep -q 'kube-agents patch: api_error_header_ctrl' /opt/hermes/gateway/platforms/api_server_openai_routes.py && \
+    grep -q 'kube-agents patch: api_inbound_count' /opt/hermes/gateway/platforms/api_server.py && \
     grep -q 'def close_master(self):' /opt/hermes/tools/environments/ssh.py && \
     grep -q '"ServerAliveInterval=15", "-o", "ServerAliveCountMax=3"' /opt/hermes/tools/environments/ssh.py && \
     grep -q 'kube-agents patch: cluster-dns-not-local' /opt/hermes/agent/model_metadata.py && \
@@ -2223,6 +2257,7 @@ RUN /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/apply_state_db_sync
     /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/verify_quiet_rate_limit_exit.py && \
     /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/verify_api_failure_reason_header.py && \
     /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/verify_api_error_header_ctrl.py && \
+    /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/verify_api_inbound_count.py && \
     /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/verify_ssh_shared_master.py && \
     /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/verify_cluster_dns_not_local.py && \
     /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/verify_shutdown_diag_names.py && \
@@ -3714,9 +3749,10 @@ ENV KUBE_AGENTS_VERSION=${KUBE_AGENTS_VERSION}
 #     in the image uses it (start-services names /usr/local/bin/python3). The
 #     end-to-end tests, scripts/exec_tunnel.py and the bench tools `kubectl
 #     exec` that path in a running container, on installs of either lineage.
-#   - curl and procps: feedback_summary.py reads the broker's /metrics with
-#     curl through `kubectl exec`, and start-services signals its supervisors'
-#     children with pkill.
+#   - procps: start-services signals its supervisors' children with pkill.
+#     curl is not kept: the build downloads with it, and the last RUN of
+#     this stage removes it. feedback_summary.py reads the broker's /metrics
+#     with python3 through `kubectl exec`.
 #   - /usr/local/bin/a2a, the A2A bus CLI. The image carried it by inheritance,
 #     and start-services is where a broker-side process that runs it starts.
 # What it drops: the agent entrypoint, the curator binary, the Hermes ENV and
@@ -3778,8 +3814,8 @@ ARG KUBECTL_VERSION=1.36.8
 ARG KUBECTL_SHA256_AMD64=ce77dd448bc306a1dee7b5913fa805b2dd1d6039340b8032b17be1b1c0c79f4d
 ARG KUBECTL_SHA256_ARM64=3ad73beb978d0457a1f5368c79dd8bbc0b2205bce24ed74c7a14c305bb7b7beb
 ARG GH_VERSION
-ARG GH_SHA256_AMD64=a59bff59fb9652db1047e4574d0cdfb8be907fbc46921edea60555b3a43abcf8
-ARG GH_SHA256_ARM64=082b4873a77da76115128a6e5ee1682bfdf18514068ab9023fd45cd1452e839a
+ARG GH_SHA256_AMD64=76a64c047e63e296c7dc193ec56918dd852b6da8f1dbeeab5e60eb1faed01b7f
+ARG GH_SHA256_ARM64=dc79baf37de1cd59e48ea51176ab2e2f86822da14fc1f7aec7a9c5f6792843ac
 # The license files of the software here that no Debian package brings, under
 # /usr/share/licenses/<name>. kubectl's are the LICENSES tree of
 # kubernetes.tar.gz, the small archive of the same release on dl.k8s.io, as in
@@ -3997,6 +4033,31 @@ RUN --mount=type=bind,source=hack/licenses,target=/mnt \
     test ! -e /tmp/envoy-Cargo.lock && \
     su -s /bin/sh hermes -c 'test -r /usr/share/licenses/gh/LICENSE && test -r /usr/share/licenses/gh/README && test -r /usr/share/licenses/gh/third_party/go/LICENSE && test -r /usr/share/src/gh/README && test -r /usr/share/licenses/envoy/LICENSE && test -r /usr/share/licenses/envoy/NOTICE && test -r /usr/share/licenses/envoy/README && test -r /usr/share/licenses/envoy/third_party/boringssl/LICENSE && test -r /usr/share/licenses/envoy/third_party/liburing/LICENSE && test -r /usr/share/licenses/envoy/third_party/tclap/COPYING && test -r /usr/share/licenses/envoy/third_party/rust_stdlib/COPYRIGHT && test -r /usr/share/licenses/envoy/rust/README && test -r /usr/share/src/envoy/README' && \
     python3 -c 'import glob, zipfile; bad = [z for z in sorted(glob.glob("/usr/share/src/gh/*.zip")) if zipfile.ZipFile(z).testzip() is not None]; assert not bad, bad'
+# curl goes after the last download above. Nothing in the image runs it:
+# start-services waits on /dev/tcp, and feedback_summary.py reads the broker's
+# /metrics with python3. libcurl4t64 is the library that only curl uses; git
+# has its own (libcurl3t64-gnutls). apt removes each package that depends on
+# one it removes, without a question, so the simulation first fails the build
+# if the removal would take a third package. The checks after the removal
+# fail the build if git or its HTTPS transport lost a library with it. The
+# files stay in the layers above; the image's filesystem and its package list
+# do not have them, which is what a scanner and a process in the container
+# read. The last RUN of the credential-proxy stage looks again, on the
+# filesystem that ships.
+RUN removed="$(apt-get -s purge curl libcurl4t64 | sed -n 's/^Purg \([^ ]*\).*/\1/p' | sort | tr '\n' ' ')" && \
+    if [ "${removed}" != "curl libcurl4t64 " ]; then \
+        echo "the removal of curl would remove: ${removed}" >&2; exit 1; \
+    fi && \
+    apt-get purge -y curl libcurl4t64 && \
+    if command -v curl >/dev/null 2>&1 || dpkg-query -W -f='${Status}\n' curl libcurl4t64 2>/dev/null | grep -q 'ok installed'; then \
+        echo "curl is still in the credential-proxy image" >&2; exit 1; \
+    fi && \
+    git --version >/dev/null && \
+    test -x /usr/lib/git-core/git-remote-https && \
+    libraries="$(ldd /usr/lib/git-core/git-remote-https)" && \
+    if printf '%s\n' "${libraries}" | grep 'not found' >&2; then \
+        echo "the HTTPS transport of git lost a library with curl" >&2; exit 1; \
+    fi
 COPY --chmod=0644 deploy/shared/envoy-credential-proxy.yaml /etc/envoy/envoy-credential-proxy.yaml
 COPY --chmod=0755 deploy/shared/start-services.sh /usr/local/bin/start-services
 # The kubectl cost gate's classifier and table: the shell sandbox's own
@@ -4069,7 +4130,10 @@ RUN leftover="$(find / -xdev \( -name uv.lock -o -name package-lock.json -o -nam
     { test -z "${leftover}" || { echo "a test of this repository is in the image: ${leftover}" >&2; exit 1; }; } && \
     leftover="$(find /usr/lib/google-cloud-sdk/platform/gsutil \( -type d \( -name tests -o -name test -o -name testdata -o -name tests_async -o -name system_tests \) -o -type f \( -name 'test_*.py' -o -name '*_test.py' -o -name conftest.py -o -name 'requirements*.txt' \) \) -print | head -n 5)" && \
     { test -z "${leftover}" || { echo "a test or requirements file of gsutil is in the image: ${leftover}" >&2; exit 1; }; } && \
-    test ! -e /usr/lib/google-cloud-sdk/platform/gsutil/gslib/commands/test.py
+    test ! -e /usr/lib/google-cloud-sdk/platform/gsutil/gslib/commands/test.py && \
+    if command -v curl >/dev/null 2>&1 || dpkg-query -W -f='${db:Status-Abbrev}${Package}\n' | grep -E '^ii +(curl|libcurl4.*)$' >&2; then \
+        echo "curl is in the credential-proxy image: proxy-tools removes it, and nothing in the container runs it" >&2; exit 1; \
+    fi
 
 USER 10000:10000
 

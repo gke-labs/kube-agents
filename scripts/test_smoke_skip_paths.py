@@ -74,6 +74,8 @@ NOT_READ = {
     "LICENSE": "ci-revalidate.sh names it in its inert-path regex",
     "OWNERS": "ci-revalidate.sh names it in its inert-path regex",
     "OWNERS_ALIASES": "ci-revalidate.sh names it in its inert-path regex",
+    "terraform/examples/full-install/pool-reconcile-targets.json": "scripts/pool_install_inputs.py names it for the pool install reconcile and the verifier's opt-in marker check; no presubmit runs either",
+    "terraform/examples/full-install/pool-reconcile-allow.json": "scripts/pool_install_inputs.py names it for the pool install reconcile and the verifier's opt-in marker check; no presubmit runs either",
 }
 #: `go build` never compiles these, and no Dockerfile the build names runs `go test`.
 GO_TEST_RE = re.compile(r"_test\.go$")

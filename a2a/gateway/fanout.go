@@ -184,7 +184,7 @@ func batchWakeText(ask string, kids []TaskRef, audience wakeAudience, cards, may
 // chain ends once, at the wake or at the last child when none runs, never at
 // the children before it.
 func (g *Gateway) batchChildEnded(ctx context.Context, rec *SessionRecord, child TaskRef, end BatchEnd, reason string) {
-	log := g.log.With("child", child.ID, "parent", child.ParentTaskID, "conversation", rec.Key)
+	log := g.log.With(lib.LogKeyTask, child.ID, correlationAttr(child.CorrelationID), "child", child.ID, "parent", child.ParentTaskID, "conversation", rec.Key)
 	if child.BatchEnd != nil {
 		log.Info("fan-out child's end was already recorded", "state", end.State, "recorded", child.BatchEnd.State)
 		return
@@ -388,7 +388,7 @@ func (g *Gateway) healFanOut(ctx context.Context, rec *SessionRecord, active *Ac
 	// task.
 	stream, streamErr := g.tasksStream(ctx)
 	if streamErr != nil {
-		g.log.Warn("heal: the tasks stream could not be read", "conversation", rec.Key, "err", streamErr)
+		g.log.Warn("heal: the tasks stream could not be read", "conversation", rec.Key, lib.LogKeyTask, parent.ID, correlationAttr(parent.CorrelationID), "err", streamErr)
 		return
 	}
 	if active.StatusMsgID != "" {
@@ -429,7 +429,7 @@ func (g *Gateway) healFanOut(ctx context.Context, rec *SessionRecord, active *Ac
 	}
 	if changed {
 		if err := withRetry(kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
-			g.log.Error("healed record write failed", "conversation", rec.Key, "err", err)
+			g.log.Error("healed record write failed", "conversation", rec.Key, lib.LogKeyTask, parent.ID, correlationAttr(parent.CorrelationID), "err", err)
 		}
 	}
 }
@@ -446,7 +446,7 @@ func (g *Gateway) healProfileBatch(ctx context.Context, rec *SessionRecord, pare
 	// stream that can't be read still lets the Unsent resends below run.
 	stream, streamErr := g.tasksStream(ctx)
 	if streamErr != nil {
-		g.log.Warn("heal: the tasks stream could not be read", "conversation", rec.Key, "err", streamErr)
+		g.log.Warn("heal: the tasks stream could not be read", "conversation", rec.Key, lib.LogKeyTask, parent.ID, correlationAttr(parent.CorrelationID), "err", streamErr)
 	}
 	var running []TaskRef
 	for _, kid := range rec.batchChildren(parent.ID) {
@@ -490,7 +490,7 @@ func (g *Gateway) healProfileBatch(ctx context.Context, rec *SessionRecord, pare
 	}
 	if changed {
 		if err := withRetry(kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
-			g.log.Error("healed record write failed", "conversation", rec.Key, "err", err)
+			g.log.Error("healed record write failed", "conversation", rec.Key, lib.LogKeyTask, parent.ID, correlationAttr(parent.CorrelationID), "err", err)
 		}
 	}
 }

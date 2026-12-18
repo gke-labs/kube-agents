@@ -2795,6 +2795,87 @@
                   >none</span
                 >
               </div>
+              <div
+                id="side-repos-notice"
+                role="status"
+                hidden
+                style="
+                  margin-bottom: 8px;
+                  padding: 8px 12px;
+                  border-radius: 6px;
+                  font-size: 12px;
+                  background: #fef7e0;
+                  color: #b06000;
+                  border: 1px solid #fdd663;
+                "
+              ></div>
+              <label
+                for="side-repos-search"
+                style="
+                  display: block;
+                  font-size: 11.5px;
+                  color: var(--text-sub);
+                  margin-bottom: 4px;
+                "
+                >Search repositories by name</label
+              >
+              <input
+                type="search"
+                class="skill-search-input"
+                id="side-repos-search"
+                placeholder="Part of a repository name…"
+                autocomplete="off"
+                maxlength="200"
+              />
+              <div
+                id="side-repos-pager"
+                style="
+                  display: flex;
+                  align-items: center;
+                  flex-wrap: wrap;
+                  gap: 6px;
+                  margin: 8px 0;
+                  font-size: 11.5px;
+                  color: var(--text-sub);
+                "
+              >
+                <button
+                  type="button"
+                  class="btn-msg-act"
+                  id="side-repos-prev"
+                  style="font-size: 11.5px; padding: 3px 10px"
+                >
+                  Previous
+                </button>
+                <button
+                  type="button"
+                  class="btn-msg-act"
+                  id="side-repos-next"
+                  style="font-size: 11.5px; padding: 3px 10px"
+                >
+                  Next
+                </button>
+                <span id="side-repos-page-status" role="status" aria-live="polite"></span>
+                <span
+                  style="
+                    margin-left: auto;
+                    display: inline-flex;
+                    align-items: center;
+                    gap: 6px;
+                  "
+                >
+                  <label for="side-repos-page-size">Per page</label>
+                  <select
+                    id="side-repos-page-size"
+                    class="input-box"
+                    style="font-size: 11.5px; padding: 3px 6px; width: 64px"
+                  >
+                    <option value="25" selected>25</option>
+                    <option value="50">50</option>
+                    <option value="100">100</option>
+                  </select>
+                </span>
+              </div>
               <div class="roster-list" id="side-repos-list"></div>
               <p class="about-caption" style="margin-top: 12px">
                 The <code>gitops</code> repository is the primary target where
@@ -3663,6 +3744,24 @@
               At most one repository may have role <code>gitops</code> (the
               primary remediation target).
             </p>
+            <label
+              for="repo-custom-search"
+              style="
+                display: block;
+                font-size: 11.5px;
+                color: var(--text-sub);
+                margin-bottom: 4px;
+              "
+              >Search repositories by name</label
+            >
+            <input
+              type="search"
+              class="skill-search-input"
+              id="repo-custom-search"
+              placeholder="Part of a repository name…"
+              autocomplete="off"
+              maxlength="200"
+            />
             <div
               id="repo-custom-rows"
               style="
@@ -3672,6 +3771,55 @@
                 margin-bottom: 8px;
               "
             ></div>
+            <div
+              id="repo-custom-pager"
+              style="
+                display: flex;
+                align-items: center;
+                flex-wrap: wrap;
+                gap: 6px;
+                margin: 8px 0;
+                font-size: 11.5px;
+                color: var(--text-sub);
+              "
+            >
+              <button
+                type="button"
+                class="btn-msg-act"
+                id="repo-custom-prev"
+                style="font-size: 11.5px; padding: 3px 10px"
+              >
+                Previous
+              </button>
+              <button
+                type="button"
+                class="btn-msg-act"
+                id="repo-custom-next"
+                style="font-size: 11.5px; padding: 3px 10px"
+              >
+                Next
+              </button>
+              <span id="repo-custom-page-status" role="status" aria-live="polite"></span>
+              <span
+                style="
+                  margin-left: auto;
+                  display: inline-flex;
+                  align-items: center;
+                  gap: 6px;
+                "
+              >
+                <label for="repo-custom-page-size">Per page</label>
+                <select
+                  id="repo-custom-page-size"
+                  class="input-box"
+                  style="font-size: 11.5px; padding: 3px 6px; width: 64px"
+                >
+                  <option value="25" selected>25</option>
+                  <option value="50">50</option>
+                  <option value="100">100</option>
+                </select>
+              </span>
+            </div>
             <button
               type="button"
               class="btn-msg-act"
@@ -3744,6 +3892,7 @@
           <!-- Status & Error Alert -->
           <div
             id="repos-status-alert"
+            role="alert"
             style="
               display: none;
               margin-bottom: 10px;
@@ -3954,9 +4103,10 @@
     </template>
 
     <script>
-      // Where the page was loaded from decides two things below: the text
-      // shown when the console does not answer, and whether an answer that is
-      // not the console's reloads the page.
+      // Where the page was loaded from decides three things below: the text
+      // shown when the console does not answer, whether an answer that is
+      // not the console's reloads the page, and whether the "Sign out" link
+      // is shown.
       const LOOPBACK_HOSTNAMES = ["localhost", "127.0.0.1", "[::1]"];
 
       // Through an ingress gateway, a request to the console's own routes can
@@ -5778,7 +5928,6 @@
         $("btn-roster").classList.toggle("active", mode === "roster");
         $("btn-repos").classList.toggle("active", mode === "repos");
         $("btn-about").classList.toggle("active", mode === "about");
-        if (mode === "repos") renderSideRepos();
       }
 
       function closeSide() {
@@ -7168,6 +7317,39 @@
         }
       }
 
+      // "Sign out" ends the ingress gateway's session at the address the
+      // install set (webConsole.gateway.signOutUrl): a path that starts with
+      // one slash, or an https URL, with no dollar sign. The https URL's host
+      // is DNS labels and its port, if any, is 1 to 65535. The server checks
+      // the value and the page checks it again. A port-forward has no such
+      // session, so a page on a loopback name shows no link.
+      const SIGN_OUT_URL_MAX = 2048;
+      const SIGN_OUT_URL_PATTERN =
+        /^(\/([A-Za-z0-9!"#%&'()*+,.:;<=>?@\[\]^_\x60{|}~-][A-Za-z0-9!"#%&'()*+,./:;<=>?@\[\]^_\x60{|}~-]*)?|https:\/\/[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*(:([1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?([/?#][A-Za-z0-9!"#%&'()*+,./:;<=>?@\[\]^_\x60{|}~-]*)?)$/;
+      function signOutHref(raw, hostname) {
+        if (typeof raw !== "string" || raw.length > SIGN_OUT_URL_MAX) return "";
+        if (LOOPBACK_HOSTNAMES.includes(hostname)) return "";
+        return SIGN_OUT_URL_PATTERN.test(raw) ? raw : "";
+      }
+      function showSignOut(raw) {
+        const href = signOutHref(raw, window.location.hostname);
+        let link = $("sign-out-link");
+        if (!href) {
+          if (link) link.remove();
+          return;
+        }
+        if (!link) {
+          link = document.createElement("a");
+          link.id = "sign-out-link";
+          link.className = "btn-secondary";
+          link.style.textDecoration = "none";
+          link.rel = "noopener noreferrer";
+          link.textContent = "Sign out";
+          document.querySelector(".header-actions").appendChild(link);
+        }
+        link.setAttribute("href", href);
+      }
+
       async function checkStatus() {
         const badge = $("agent-badge");
         const label = $("agent-status-text");
@@ -7175,6 +7357,7 @@
           const resp = await fetch("/api/status");
           const data = await readBody(resp);
           if (!resp.ok) throw new Error(data.detail || `HTTP ${resp.status}`);
+          showSignOut(data.sign_out_url);
           badge.title = data.agent ? data.agent.detail : "";
           if (data.agent && data.agent.healthy) {
             badge.className = "badge badge-green";
@@ -8095,6 +8278,7 @@
           if (emptyBtn) emptyBtn.addEventListener("click", openReposModal);
           return;
         }
+        const total = reposTotal();
         el.innerHTML = repos
           .map(
             (
@@ -8117,46 +8301,151 @@
       </div>`,
           )
           .join("");
-        renderSideRepos();
+        if (total > repos.length) {
+          el.innerHTML += `<p class="about-caption">Showing ${repos.length} of ${total} repositories. Open <b>Repositories</b> to search the whole list.</p>`;
+        }
+      }
+
+      // The insights answer carries the head of the list and its length; the
+      // rest is read in pages from /api/repositories.
+      function reposTotal() {
+        const repos = (lastInsights && lastInsights.repositories) || [];
+        const total = lastInsights && lastInsights.repositories_total;
+        return typeof total === "number" && total > repos.length
+          ? total
+          : repos.length;
       }
 
       function reposSummaryLine() {
         const repos = (lastInsights && lastInsights.repositories) || [];
         const g = repos.find((r) => r.role === "gitops");
         if (repos.length === 0) return "no GitOps repo registered";
-        return `${g ? g.repository : repos[0].repository}${repos.length > 1 ? ` +${repos.length - 1} more` : ""}`;
+        const total = reposTotal();
+        return `${g ? g.repository : repos[0].repository}${total > 1 ? ` +${total - 1} more` : ""}`;
       }
 
       let lastRepos = null;
+      // How many repositories a save's answer leaves in lastInsights until
+      // the next insights poll replaces them.
+      const REPO_PREVIEW_SIZE = 50;
+      const REPO_SEARCH_DELAY_MS = 200;
+      // The page of the Repositories panel, which the server cuts, and of
+      // the Configure dialog's custom list, which the page cuts from the
+      // whole list it holds for the save.
+      let sideReposView = { q: "", page: 1, size: 25, timer: null };
+      let sideReposSeq = 0;
+      let customRepoModel = [];
+      let customRepoView = { q: "", page: 1, size: 25, timer: null };
+
+      // One page of the entries whose name contains q, as indexes into list.
+      function repoListPage(list, q, number, size) {
+        const needle = (q || "").trim().toLowerCase();
+        const indexes = [];
+        list.forEach((r, i) => {
+          if (!needle || (r.repository || "").toLowerCase().includes(needle))
+            indexes.push(i);
+        });
+        const pages = Math.max(1, Math.ceil(indexes.length / size));
+        const page = Math.min(Math.max(1, number), pages);
+        return {
+          indexes: indexes.slice((page - 1) * size, page * size),
+          number: page,
+          pages: pages,
+          matched: indexes.length,
+        };
+      }
+
+      function repoPagerStatus(number, pages, matched, total, q) {
+        const count = (q || "").trim()
+          ? `${matched} of ${total} match`
+          : `${total} ${total === 1 ? "repository" : "repositories"}`;
+        return `Page ${number} of ${pages} · ${count}`;
+      }
+
+      function setRepoPager(prefix, number, pages, matched, total, q) {
+        const status = $(`${prefix}-page-status`);
+        if (status)
+          status.textContent = repoPagerStatus(
+            number,
+            pages,
+            matched,
+            total,
+            q,
+          );
+        const prev = $(`${prefix}-prev`);
+        if (prev) prev.disabled = number <= 1;
+        const next = $(`${prefix}-next`);
+        if (next) next.disabled = number >= pages;
+      }
+
+      // Empty when count repositories can be saved; max comes from the
+      // server, and with none known the server alone decides.
+      function repoLimitMessage(count, max) {
+        if (!max || count <= max) return "";
+        return `The list has ${count} repositories and at most ${max} can be saved. Remove ${count - max} and save again. Nothing was saved.`;
+      }
+
+      // Takes the list a save, a connect or a disconnect answered, and
+      // refreshes the Repositories panel once: through the insights read,
+      // whose answer renders the panel when it shows, or directly while no
+      // insights answer has been read yet. A caller does not render the
+      // panel itself, or one action would ask for the panel's page twice.
+      function adoptSavedRepos(data) {
+        lastRepos = data;
+        if (!lastInsights) {
+          if (pane.mode === "repos") renderSideRepos();
+          return;
+        }
+        const all = data.repositories || [];
+        lastInsights.repositories = all.slice(0, REPO_PREVIEW_SIZE);
+        lastInsights.repositories_total = all.length;
+        lastInsights.topology = data.topology;
+        // The server picks the entries the insights answer carries.
+        fetchInsights();
+      }
+
+      function sideReposURL() {
+        return `/api/repositories?page=${sideReposView.page}&page_size=${sideReposView.size}&q=${encodeURIComponent(sideReposView.q)}`;
+      }
 
       async function renderSideRepos() {
         const listEl = $("side-repos-list");
         const countEl = $("side-repos-count");
         const badgeEl = $("side-repos-topology-badge");
+        const noticeEl = $("side-repos-notice");
         if (!listEl) return;
 
-        let repos = (lastInsights && lastInsights.repositories) || [];
-        let topo = (lastInsights && lastInsights.topology) || "none";
-
-        if (repos.length === 0 && !lastRepos) {
-          try {
-            const res = await fetch("/api/repositories");
-            if (res.ok) {
-              const data = await res.json();
-              lastRepos = data;
-              repos = data.repositories || [];
-              topo = data.topology || "none";
-              if (lastInsights) {
-                lastInsights.repositories = repos;
-                lastInsights.topology = topo;
-              }
-            }
-          } catch (e) {
-            console.warn("Could not fetch /api/repositories:", e);
-          }
+        const seq = ++sideReposSeq;
+        let data = null;
+        try {
+          const res = await fetch(sideReposURL());
+          if (res.ok) data = await res.json();
+        } catch (e) {
+          console.warn("Could not fetch /api/repositories:", e);
+        }
+        // A later request, for a later keystroke or page, answers instead.
+        if (seq !== sideReposSeq) return;
+        if (!data || !data.page) {
+          listEl.innerHTML = `<div class="skill-card" role="alert" style="padding:12px;">The repository list could not be read. It is read again within half a minute.</div>`;
+          return;
+        }
+        const repos = data.repositories || [];
+        const topo = data.topology || "none";
+        sideReposView.page = data.page.number;
+        setRepoPager(
+          "side-repos",
+          data.page.number,
+          data.page.pages,
+          data.page.matched,
+          data.total,
+          sideReposView.q,
+        );
+        if (noticeEl) {
+          noticeEl.textContent = data.notice || "";
+          noticeEl.hidden = !data.notice;
         }
 
-        if (countEl) countEl.textContent = repos.length;
+        if (countEl) countEl.textContent = data.total;
         if (badgeEl) {
           badgeEl.textContent = topo;
           badgeEl.className =
@@ -8168,6 +8457,10 @@
                 : "badge-grey");
         }
 
+        if (repos.length === 0 && data.total > 0) {
+          listEl.innerHTML = `<div class="skill-card" style="border-style:dashed;padding:14px;text-align:center;font-size:12.5px;">No repository name contains <b>${escapeHtml(sideReposView.q)}</b>.</div>`;
+          return;
+        }
         if (repos.length === 0) {
           listEl.innerHTML = `<div class="skill-card" style="border-style:dashed;padding:14px;text-align:center;">
           <div style="font-size:13px;font-weight:600;color:var(--text);margin-bottom:4px;">No repositories connected</div>
@@ -8245,7 +8538,8 @@
         role = role || "managed";
         if (!lastRepos) {
           try {
-            const r = await fetch("/api/repositories");
+            // Only the forges are read from it, so one entry is asked for.
+            const r = await fetch("/api/repositories?page_size=1");
             if (r.ok) lastRepos = await r.json();
           } catch (e) {
             console.warn("Could not fetch /api/repositories:", e);
@@ -8282,12 +8576,7 @@
             );
           }
           const data = await res.json();
-          lastRepos = data;
-          if (lastInsights) {
-            lastInsights.repositories = data.repositories;
-            lastInsights.topology = data.topology;
-          }
-          renderSideRepos();
+          adoptSavedRepos(data);
           renderRepos();
           const input = $("quick-repo-input");
           if (input) input.value = "";
@@ -8322,12 +8611,7 @@
             );
           }
           const data = await res.json();
-          lastRepos = data;
-          if (lastInsights) {
-            lastInsights.repositories = data.repositories;
-            lastInsights.topology = data.topology;
-          }
-          renderSideRepos();
+          adoptSavedRepos(data);
           renderRepos();
         } catch (err) {
           alert("Could not disconnect repository: " + err.message);
@@ -8378,6 +8662,26 @@
               }
               select.appendChild(opt);
             });
+            // The list here is the head of a long one: a repository picked
+            // in the Repositories panel is added, and the rest is named.
+            if (
+              defaultRepo &&
+              !repos.some(
+                (r) => r.repository.toLowerCase() === defaultRepo.toLowerCase(),
+              )
+            ) {
+              const opt = document.createElement("option");
+              opt.value = defaultRepo;
+              opt.textContent = defaultRepo;
+              opt.selected = true;
+              select.appendChild(opt);
+            }
+            if (reposTotal() > repos.length) {
+              const more = document.createElement("option");
+              more.disabled = true;
+              more.textContent = `${reposTotal() - repos.length} more: find one in the Repositories panel and use its Submit PR`;
+              select.appendChild(more);
+            }
           }
         }
 
@@ -8606,33 +8910,22 @@
             });
           }
         } else if (activeReposTopology === "custom") {
-          const rows = document.querySelectorAll(".custom-repo-row");
-          rows.forEach((r) => {
-            const path = (
-              r.querySelector(".custom-repo-path")?.value || ""
-            ).trim();
+          // The whole list, of which the rows on screen are one page.
+          customRepoModel.forEach((m) => {
+            const path = (m.repository || "").trim();
             if (path) {
-              const role =
-                r.querySelector(".custom-repo-role")?.value || "managed";
-              const prov =
-                r.querySelector(".custom-repo-provider")?.value || "github";
+              const role = m.role || "managed";
+              const prov = m.provider || "github";
               list.push({
-                forge: resolveForgeName(
-                  prov,
-                  r.dataset.forge,
-                  r.dataset.forgeProvider,
-                ),
+                forge: resolveForgeName(prov, m.forge, m.forgeProvider),
                 provider: prov,
                 repository: path,
                 role: role,
                 base_branch:
                   role === "context" || role === "project"
                     ? ""
-                    : (
-                        r.querySelector(".custom-repo-branch")?.value || ""
-                      ).trim(),
-                category:
-                  r.querySelector(".custom-repo-cat")?.value || "custom",
+                    : (m.base_branch || "").trim(),
+                category: m.category || "custom",
               });
             }
           });
@@ -8675,7 +8968,66 @@
         codeEl.textContent = generateHelmYAMLFromList(list);
       }
 
-      function addCustomRepoRow(data = {}) {
+      // One entry of the custom list, holding what its row shows.
+      function customRepoEntry(data = {}) {
+        // Read-only roles: a context or project repository takes no base branch.
+        const isContext = data.role === "context" || data.role === "project";
+        return {
+          category: data.category || "iam",
+          role: data.role || "managed",
+          provider: data.provider || "github",
+          repository: data.repository || "",
+          base_branch: isContext ? "" : data.base_branch || "main",
+          forge: data.forge || "",
+          forgeProvider: data.provider || "",
+        };
+      }
+
+      // Adds a repository to the custom list and shows the page it is on.
+      function addCustomRepo(data = {}) {
+        customRepoModel.push(customRepoEntry(data));
+        // A search typed just before would otherwise page away from the new row.
+        clearTimeout(customRepoView.timer);
+        customRepoView.q = "";
+        const search = $("repo-custom-search");
+        if (search) search.value = "";
+        customRepoView.page = customRepoModel.length;
+        renderCustomRepoRows();
+        const paths = document.querySelectorAll(".custom-repo-path");
+        if (paths.length) paths[paths.length - 1].focus();
+      }
+
+      // Shows one page of the custom list. Rows off the page stay in
+      // customRepoModel and are saved as they are.
+      function renderCustomRepoRows() {
+        const container = $("repo-custom-rows");
+        if (!container) return;
+        const view = repoListPage(
+          customRepoModel,
+          customRepoView.q,
+          customRepoView.page,
+          customRepoView.size,
+        );
+        customRepoView.page = view.number;
+        container.replaceChildren();
+        view.indexes.forEach((i) => addCustomRepoRow(customRepoModel[i]));
+        if (view.indexes.length === 0 && customRepoModel.length > 0) {
+          container.textContent = `No repository name contains "${customRepoView.q}".`;
+        }
+        setRepoPager(
+          "repo-custom",
+          view.number,
+          view.pages,
+          view.matched,
+          customRepoModel.length,
+          customRepoView.q,
+        );
+        updateLiveHelmYAML();
+      }
+
+      // Renders the row of one customRepoModel entry; what is typed or
+      // picked in the row is written to the entry at once.
+      function addCustomRepoRow(data) {
         const container = $("repo-custom-rows");
         if (!container) return;
         const id = ++customRepoIndex;
@@ -8684,35 +9036,32 @@
         row.style.padding = "8px 10px";
         row.style.marginBottom = "4px";
         row.id = `custom-repo-row-${id}`;
-        row.dataset.forge = data.forge || "";
-        row.dataset.forgeProvider = data.provider || "";
-        // Read-only roles: a context or project repository takes no base branch.
         const isContext = data.role === "context" || data.role === "project";
         row.innerHTML = `
         <div style="display:grid;grid-template-columns:110px 100px 90px 1fr 100px 28px;gap:6px;align-items:center;">
-          <select class="input-box custom-repo-cat" style="padding:4px 6px;font-size:11.5px;">
+          <select class="input-box custom-repo-cat" aria-label="Category" style="padding:4px 6px;font-size:11.5px;">
             <option value="iam" ${data.category === "iam" ? "selected" : ""}>🛡️ IAM</option>
             <option value="infra" ${data.category === "infra" ? "selected" : ""}>🏗️ Infra</option>
             <option value="workloads" ${data.category === "workloads" ? "selected" : ""}>📦 Workloads</option>
             <option value="monorepo" ${data.category === "monorepo" ? "selected" : ""}>🌐 Monorepo</option>
             <option value="context" ${data.category === "context" ? "selected" : ""}>📄 Context</option>
           </select>
-          <select class="input-box custom-repo-role" style="padding:4px 6px;font-size:11.5px;">
+          <select class="input-box custom-repo-role" aria-label="Role" style="padding:4px 6px;font-size:11.5px;">
             <option value="gitops" ${data.role === "gitops" ? "selected" : ""}>gitops</option>
             <option value="managed" ${!data.role || data.role === "managed" ? "selected" : ""}>managed</option>
             <option value="context" ${data.role === "context" ? "selected" : ""}>context</option>
             <option value="project" ${data.role === "project" ? "selected" : ""}>project</option>
           </select>
-          <select class="input-box custom-repo-provider" style="padding:4px 6px;font-size:11.5px;">
+          <select class="input-box custom-repo-provider" aria-label="Provider" style="padding:4px 6px;font-size:11.5px;">
             <option value="github" ${!data.provider || data.provider === "github" ? "selected" : ""}>GitHub</option>
             <option value="gitlab" ${data.provider === "gitlab" ? "selected" : ""}>GitLab</option>
             <option value="gitea" ${data.provider === "gitea" ? "selected" : ""}>Gitea</option>
             <option value="bitbucket" ${data.provider === "bitbucket" ? "selected" : ""}>Bitbucket Cloud</option>
             <option value="bitbucket-datacenter" ${data.provider === "bitbucket-datacenter" ? "selected" : ""}>Bitbucket Data Center</option>
           </select>
-          <input type="text" class="input-box custom-repo-path" value="${escapeHtml(data.repository || "")}" placeholder="org/repo or URL" style="padding:4px 6px;font-size:11.5px;font-family:var(--font-mono);" />
-          <input type="text" class="input-box custom-repo-branch" value="${escapeHtml(isContext ? "" : data.base_branch || "main")}" placeholder="${isContext ? `n/a (${data.role})` : "main"}" ${isContext ? "disabled" : ""} style="padding:4px 6px;font-size:11.5px;font-family:var(--font-mono);" title="Base branch" />
-          <button type="button" class="btn-close" style="font-size:15px;line-height:1;width:24px;height:24px;" title="Remove repository">&times;</button>
+          <input type="text" class="input-box custom-repo-path" aria-label="Repository" value="${escapeHtml(data.repository || "")}" placeholder="org/repo or URL" style="padding:4px 6px;font-size:11.5px;font-family:var(--font-mono);" />
+          <input type="text" class="input-box custom-repo-branch" aria-label="Base branch" value="${escapeHtml(isContext ? "" : data.base_branch || "main")}" placeholder="${isContext ? `n/a (${data.role})` : "main"}" ${isContext ? "disabled" : ""} style="padding:4px 6px;font-size:11.5px;font-family:var(--font-mono);" title="Base branch" />
+          <button type="button" class="btn-close" style="font-size:15px;line-height:1;width:24px;height:24px;" title="Remove repository" aria-label="Remove repository">&times;</button>
         </div>
       `;
         const roleSelect = row.querySelector(".custom-repo-role");
@@ -8735,15 +9084,23 @@
           });
         }
         row.querySelector(".btn-close").addEventListener("click", () => {
-          row.remove();
-          updateLiveHelmYAML();
+          const at = customRepoModel.indexOf(data);
+          if (at >= 0) customRepoModel.splice(at, 1);
+          renderCustomRepoRows();
         });
+        const readRow = () => {
+          data.category = row.querySelector(".custom-repo-cat").value;
+          data.role = row.querySelector(".custom-repo-role").value;
+          data.provider = row.querySelector(".custom-repo-provider").value;
+          data.repository = row.querySelector(".custom-repo-path").value;
+          data.base_branch = row.querySelector(".custom-repo-branch").value;
+          updateLiveHelmYAML();
+        };
         row.querySelectorAll("input, select").forEach((inp) => {
-          inp.addEventListener("input", updateLiveHelmYAML);
-          inp.addEventListener("change", updateLiveHelmYAML);
+          inp.addEventListener("input", readRow);
+          inp.addEventListener("change", readRow);
         });
         container.appendChild(row);
-        updateLiveHelmYAML();
       }
 
       async function openReposModal() {
@@ -8760,6 +9117,12 @@
 
         let repos = (lastInsights && lastInsights.repositories) || [];
         let topo = "split";
+        // Whether repos is the whole list. A save sends what the dialog
+        // holds, so a dialog holding part of the list must not save. Only
+        // the list answer below says so: the insights answer is short both
+        // for a short list and for one the server could not read.
+        let whole = false;
+        let notice = "";
 
         try {
           const res = await fetch("/api/repositories");
@@ -8767,12 +9130,29 @@
             const data = await res.json();
             lastRepos = data;
             repos = data.repositories || repos;
+            // An answer the server could not read the PlatformAgent for is
+            // an older list or an empty one, not the whole list.
+            whole = !!data.repositories && !data.unread;
+            notice = data.notice || "";
             if (data.topology && data.topology !== "none") {
               topo = data.topology;
             }
           }
         } catch (e) {
           console.warn("Could not fetch /api/repositories:", e);
+        }
+        if (!whole) {
+          notice =
+            (notice ? notice + " " : "") +
+            "The whole repository list could not be read, so it cannot be changed here. Close this dialog and open it again.";
+          if (saveBtn) saveBtn.disabled = true;
+        }
+        if (notice && alertEl) {
+          alertEl.style.display = "block";
+          alertEl.style.background = "#fef7e0";
+          alertEl.style.color = "#b06000";
+          alertEl.style.border = "1px solid #fdd663";
+          alertEl.textContent = notice;
         }
 
         // Populate Split panel: each repository is assigned to at most one slot.
@@ -8867,19 +9247,23 @@
           (monoRepo && monoRepo.provider) || "";
 
         // Populate Custom panel
-        const customContainer = $("repo-custom-rows");
-        if (customContainer) customContainer.replaceChildren();
-        if (repos.length > 0) {
-          repos.forEach((r) => addCustomRepoRow(r));
-        } else {
-          addCustomRepoRow({
-            category: "infra",
-            role: "gitops",
-            provider: "github",
-            repository: "",
-            base_branch: "main",
-          });
+        customRepoModel = repos.map((r) => customRepoEntry(r));
+        if (repos.length === 0) {
+          customRepoModel.push(
+            customRepoEntry({
+              category: "infra",
+              role: "gitops",
+              provider: "github",
+              repository: "",
+              base_branch: "main",
+            }),
+          );
         }
+        customRepoView.q = "";
+        customRepoView.page = 1;
+        const customSearch = $("repo-custom-search");
+        if (customSearch) customSearch.value = "";
+        renderCustomRepoRows();
 
         setReposTopology(topo);
         $("repos-modal").hidden = false;
@@ -8906,6 +9290,21 @@
             alertEl.style.border = "1px solid #fad2cf";
             alertEl.textContent =
               "Please configure at least one repository before saving.";
+          }
+          return;
+        }
+
+        const overLimit = repoLimitMessage(
+          list.length,
+          lastRepos && lastRepos.max_repositories,
+        );
+        if (overLimit) {
+          if (alertEl) {
+            alertEl.style.display = "block";
+            alertEl.style.background = "#fce8e6";
+            alertEl.style.color = "#c5221f";
+            alertEl.style.border = "1px solid #fad2cf";
+            alertEl.textContent = overLimit;
           }
           return;
         }
@@ -8952,10 +9351,7 @@
             );
           }
           const data = await res.json();
-          lastRepos = data;
-          if (lastInsights) {
-            lastInsights.repositories = data.repositories || list;
-          }
+          adoptSavedRepos(data);
           renderRepos();
           if (alertEl) {
             alertEl.style.display = "block";
@@ -11605,9 +12001,41 @@
       $("chip-topo-custom").addEventListener("click", () =>
         setReposTopology("custom"),
       );
-      $("btn-add-custom-repo").addEventListener("click", () =>
-        addCustomRepoRow(),
-      );
+      $("btn-add-custom-repo").addEventListener("click", () => addCustomRepo());
+      // Search, page and page size of the Repositories panel and of the
+      // Configure dialog's custom list.
+      [
+        ["side-repos", sideReposView, renderSideRepos],
+        ["repo-custom", customRepoView, renderCustomRepoRows],
+      ].forEach(([prefix, view, render]) => {
+        const search = $(`${prefix}-search`);
+        if (search)
+          search.addEventListener("input", () => {
+            clearTimeout(view.timer);
+            view.timer = setTimeout(() => {
+              view.q = search.value.trim();
+              view.page = 1;
+              render();
+            }, REPO_SEARCH_DELAY_MS);
+          });
+        const step = (id, by) => {
+          const btn = $(id);
+          if (btn)
+            btn.addEventListener("click", () => {
+              view.page = Math.max(1, view.page + by);
+              render();
+            });
+        };
+        step(`${prefix}-prev`, -1);
+        step(`${prefix}-next`, 1);
+        const size = $(`${prefix}-page-size`);
+        if (size)
+          size.addEventListener("change", () => {
+            view.size = Number(size.value) || view.size;
+            view.page = 1;
+            render();
+          });
+      });
       $("repos-save-btn").addEventListener("click", saveRepositories);
       const copyHelmFn = () => {
         const yaml = generateHelmYAMLFromList(buildCurrentReposList());
