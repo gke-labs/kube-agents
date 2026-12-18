@@ -2,6 +2,7 @@ package taskgate
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -20,6 +21,10 @@ import (
 // operatorTierPermissionsFixture is the operator's render of tier-permissions.json, which
 // k8s-operator's TestTheTiersFileIsUnchangedByPermissions compares byte for byte.
 var operatorTierPermissionsFixture = filepath.Join("..", "..", "agents", "platform", "scripts", "testdata", "operator-tier-permissions.json")
+
+// malformedTierPermissionsFixture lists inputs both readers must refuse, each a "json"
+// text or "base64" bytes.
+var malformedTierPermissionsFixture = filepath.Join("..", "..", "agents", "platform", "scripts", "testdata", "malformed-tier-permissions.json")
 
 // testTierFile is a tier-permissions.json with testTier narrowed to reading pods (and
 // their logs) in the core group, plus a "locked" tier rendered deny-all.
@@ -245,27 +250,41 @@ func TestTheTierTableFollowsItsFile(t *testing.T) {
 	}
 }
 
+// Every input of the shared fixture is refused; the broker's test_tier_permissions.py
+// reads the same inputs and refuses each too, so the two readers agree on all of them.
 func TestTheTierTableIsReadStrictly(t *testing.T) {
-	for name, raw := range map[string]string{
-		"not JSON":         "{",
-		"no tiers list":    `{}`,
-		"an unknown field": `{"tiers":[],"extra":1}`,
-		"an unknown rule field": `{"tiers":[{"name":"a","hash":"h","kubernetes":{"rules":[
-			{"apiGroups":[""],"resources":["pods"],"verbs":["get"],"namespaces":["x"]}]}}]}`,
-		"a tier listed twice":         `{"tiers":[{"name":"a","hash":"h","kubernetes":{"rules":[]}},{"name":"a","hash":"h","kubernetes":{"rules":[]}}]}`,
-		"a tier with no name":         `{"tiers":[{"name":"","hash":"h","kubernetes":{"rules":[]}}]}`,
-		"trailing data":               `{"tiers":[]} {}`,
-		"a key in another case":       `{"tiers":[{"name":"x","Name":"y","hash":"h","kubernetes":{"rules":[]}}]}`,
-		"a key in another case alone": `{"Tiers":[]}`,
-		"a repeated key":              `{"tiers":[{"name":"x","name":"y","hash":"h","kubernetes":{"rules":[]}}]}`,
-		"a repeated rule key": `{"tiers":[{"name":"a","hash":"h","kubernetes":{"rules":[
-			{"apiGroups":[""],"resources":["pods"],"verbs":["get"],"verbs":["list"]}]}}]}`,
-		"a rule key in another case": `{"tiers":[{"name":"a","hash":"h","kubernetes":{"rules":[
-			{"apigroups":[""],"resources":["pods"],"verbs":["get"]}]}}]}`,
-	} {
-		if _, err := parseTierPermissions([]byte(raw)); err == nil {
-			t.Errorf("%s: parsed, want refused", name)
+	data, err := os.ReadFile(malformedTierPermissionsFixture)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cases []struct {
+		Why    string  `json:"why"`
+		JSON   *string `json:"json"`
+		Base64 []byte  `json:"base64"`
+	}
+	if err := json.Unmarshal(data, &cases); err != nil {
+		t.Fatal(err)
+	}
+	if len(cases) < 40 {
+		t.Fatalf("%d cases in the fixture, want the full set", len(cases))
+	}
+	for _, c := range cases {
+		raw := c.Base64
+		if c.JSON != nil {
+			raw = []byte(*c.JSON)
 		}
+		if _, err := parseTierPermissions(raw); err == nil {
+			t.Errorf("%s: parsed, want refused", c.Why)
+		}
+	}
+}
+
+func TestEveryFieldOfTheOperatorsShapeParses(t *testing.T) {
+	raw := `{"tiers":[{"name":"a","hash":"h","error":"e","kubernetes":{"rules":[{"apiGroups":[""],` +
+		`"resources":["pods"],"resourceNames":["web"],"verbs":["get"]}]}},{"name":"b"}]} ` + "\n"
+	entries, err := parseTierPermissions([]byte(raw))
+	if err != nil || len(entries) != 2 {
+		t.Fatalf("entries = %v, err = %v; want tiers a and b", entries, err)
 	}
 }
 

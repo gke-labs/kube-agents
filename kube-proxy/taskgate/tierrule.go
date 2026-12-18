@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log/slog"
 	"os"
@@ -15,6 +16,7 @@ import (
 	"slices"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gke-labs/kube-agents/k8s-api-proxy/pkg/k8sapiproxy"
 )
@@ -95,8 +97,9 @@ func tierFileChild(parent, key string) (string, bool) {
 	return "", false
 }
 
-// checkTierFileKeys walks raw's tokens and refuses a key outside tierFileKeys or one
-// repeated in its object.
+// checkTierFileKeys walks raw's tokens and refuses a key outside tierFileKeys, one
+// repeated in its object, and a null anywhere: Go's decoder takes null as an empty
+// object, list or string, where the broker's Python reader refuses it.
 func checkTierFileKeys(raw []byte) error {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	var walk func(kind string) error
@@ -104,6 +107,9 @@ func checkTierFileKeys(raw []byte) error {
 		tok, err := dec.Token()
 		if err != nil {
 			return err
+		}
+		if tok == nil {
+			return errors.New("null where the tier permissions file has a value")
 		}
 		switch tok {
 		case json.Delim('{'):
@@ -142,15 +148,14 @@ func checkTierFileKeys(raw []byte) error {
 	return walk("file")
 }
 
-// walkList reads a list (or any other value, which the struct decode refuses) with each
-// element read by elem.
+// walkList reads a list, each element read by elem, and refuses any other value.
 func walkList(dec *json.Decoder, elem func() error) error {
 	tok, err := dec.Token()
 	if err != nil {
 		return err
 	}
 	if tok != json.Delim('[') {
-		return nil
+		return errors.New("a list in the tier permissions file isn't a list")
 	}
 	return walkListBody(dec, elem)
 }
@@ -167,8 +172,13 @@ func walkListBody(dec *json.Decoder, elem func() error) error {
 
 // parseTierPermissions reads the file strictly: an unknown field may be a limit this
 // proxy doesn't know, and ignoring it could let a request through that the tier meant
-// to refuse. A tier listed twice is refused for the same reason.
+// to refuse. A tier listed twice is refused for the same reason. Invalid UTF-8, which
+// Go's decoder would read as U+FFFD, and anything after the object but whitespace are
+// refused too, as the broker's reader refuses them.
 func parseTierPermissions(raw []byte) (map[string]tierPermissionsEntry, error) {
+	if !utf8.Valid(raw) {
+		return nil, errors.New("the tier permissions file isn't valid UTF-8")
+	}
 	if err := checkTierFileKeys(raw); err != nil {
 		return nil, err
 	}
@@ -178,7 +188,7 @@ func parseTierPermissions(raw []byte) (map[string]tierPermissionsEntry, error) {
 	if err := dec.Decode(&f); err != nil {
 		return nil, err
 	}
-	if dec.More() {
+	if _, err := dec.Token(); err != io.EOF {
 		return nil, errors.New("trailing data after the tier permissions")
 	}
 	if f.Tiers == nil {

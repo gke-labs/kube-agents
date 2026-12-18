@@ -40,6 +40,9 @@ REMOVED_MESSAGE = (
 )
 FAILED_MESSAGE = "the tier permissions file couldn't be loaded; the last good one stays in effect"
 
+# How much of a load failure the warning quotes.
+FAILURE_LOG_LIMIT = 256
+
 
 @dataclass(frozen=True)
 class Decision:
@@ -59,6 +62,10 @@ FILE_KEYS = frozenset({"tiers"})
 TIER_KEYS = frozenset({"name", "hash", "error", "kubernetes"})
 KUBERNETES_KEYS = frozenset({"rules"})
 RULE_KEYS = frozenset({"apiGroups", "resources", "resourceNames", "verbs"})
+# kube-proxy decodes these as strings and these as lists of strings, so a value
+# of any other type, null included, fails its decode; here it raises.
+TIER_STRING_KEYS = ("name", "hash", "error")
+RULE_STRING_LIST_KEYS = ("apiGroups", "resources", "resourceNames", "verbs")
 
 
 def _no_repeated_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -68,6 +75,11 @@ def _no_repeated_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
             raise ValueError(f"key {key!r} is repeated")
         out[key] = value
     return out
+
+
+def _no_constant(name: str) -> object:
+    # json accepts NaN, Infinity and -Infinity; Go's decoder doesn't.
+    raise ValueError(f"{name} isn't JSON")
 
 
 def _object(value: object, keys: frozenset[str], what: str) -> dict:
@@ -83,18 +95,26 @@ def parse_tier_names(raw: bytes) -> frozenset[str]:
     """The names of the tiers the file lists, rules or deny-all alike.
 
     Raises ValueError for anything that isn't the operator's shape, read as
-    strictly as kube-proxy reads it: only the file's own keys, spelled exactly
-    and none repeated, a ``tiers`` list of objects each with a non-empty string
-    name, and no tier listed twice.
+    strictly as kube-proxy reads it: UTF-8 only, only the file's own keys,
+    spelled exactly and none repeated, a ``tiers`` list of objects each with a
+    non-empty string name, string ``hash`` and ``error``, rule fields that are
+    lists of strings, no null anywhere, no NaN or Infinity, and no tier listed
+    twice.
     """
-    data = _object(json.loads(raw, object_pairs_hook=_no_repeated_keys), FILE_KEYS, "the file")
+    text = raw.decode("utf-8")  # strict, as kube-proxy refuses invalid UTF-8
+    data = _object(
+        json.loads(text, object_pairs_hook=_no_repeated_keys, parse_constant=_no_constant), FILE_KEYS, "the file"
+    )
     if not isinstance(data.get("tiers"), list):
         raise ValueError('no "tiers" list')
     names = set()
     for entry in data["tiers"]:
         entry = _object(entry, TIER_KEYS, "a tier entry")
+        for key in TIER_STRING_KEYS:
+            if key in entry and not isinstance(entry[key], str):
+                raise ValueError(f"a tier entry's {key} isn't a string")
         name = entry.get("name")
-        if not isinstance(name, str) or not name:
+        if not name:
             raise ValueError("a tier entry with no name")
         if name in names:
             raise ValueError(f"tier {name!r} is listed twice")
@@ -105,7 +125,12 @@ def parse_tier_names(raw: bytes) -> frozenset[str]:
             if not isinstance(rules, list):
                 raise ValueError(f"tier {name!r}'s rules aren't a list")
             for rule in rules:
-                _object(rule, RULE_KEYS, f"a rule of tier {name!r}")
+                rule = _object(rule, RULE_KEYS, f"a rule of tier {name!r}")
+                for key in RULE_STRING_LIST_KEYS:
+                    if key in rule and not (
+                        isinstance(rule[key], list) and all(isinstance(item, str) for item in rule[key])
+                    ):
+                        raise ValueError(f"a rule of tier {name!r} has a {key} that isn't a list of strings")
     return frozenset(names)
 
 
@@ -168,7 +193,7 @@ class TierPermissions:
         failure = f"{type(exc).__name__}: {exc}"
         if failure != self._last_failure:
             self._last_failure = failure
-            LOGGER.warning("%s path=%s error=%s", FAILED_MESSAGE, self._path, failure[:256])
+            LOGGER.warning("%s path=%s error=%s", FAILED_MESSAGE, self._path, failure[:FAILURE_LOG_LIMIT])
 
     def decide(self, tier: str | None) -> Decision:
         """Whether a profile task at ``tier`` may run kubectl through the broker.

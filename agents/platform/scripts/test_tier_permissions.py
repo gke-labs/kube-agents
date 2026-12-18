@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import json
 import logging
 import os
 import shutil
@@ -14,6 +16,8 @@ import tier_permissions
 # The operator's render, which k8s-operator's TestTheTiersFileIsUnchangedByPermissions
 # compares byte for byte.
 OPERATOR_FIXTURE = Path(__file__).parent / "testdata" / "operator-tier-permissions.json"
+# Inputs both readers must refuse: each a "json" text or "base64" bytes.
+MALFORMED_FIXTURE = Path(__file__).parent / "testdata" / "malformed-tier-permissions.json"
 
 
 class TierPermissionsTest(unittest.TestCase):
@@ -33,19 +37,30 @@ class TierPermissionsTest(unittest.TestCase):
     def test_the_operators_file_parses(self):
         self.assertEqual(frozenset({"auditor", "sre"}), tier_permissions.parse_tier_names(OPERATOR_FIXTURE.read_bytes()))
 
-    def test_bad_shapes_are_refused(self):
-        for raw in (
-            b"{", b"[]", b"{}", b'{"tiers":{}}', b'{"tiers":[{}]}', b'{"tiers":[{"name":""}]}', b'{"tiers":[1]}',
-            b'{"tiers":[],"extra":1}',
-            b'{"Tiers":[]}',
-            b'{"tiers":[{"name":"x","Name":"y"}]}',
-            b'{"tiers":[{"name":"x","name":"y"}]}',
-            b'{"tiers":[{"name":"a"},{"name":"a"}]}',
-            b'{"tiers":[{"name":"a","kubernetes":{"rules":[{"apigroups":[""]}]}}]}',
-            b'{"tiers":[{"name":"a","kubernetes":{"rules":[],"namespaces":[]}}]}',
-        ):
-            with self.subTest(raw=raw), self.assertRaises(ValueError):
+    def test_malformed_files_are_refused(self):
+        # kube-proxy's TestTheTierTableIsReadStrictly reads the same inputs and
+        # refuses each, so the two readers agree on every one of them.
+        cases = json.loads(MALFORMED_FIXTURE.read_text(encoding="utf-8"))
+        self.assertGreater(len(cases), 40)
+        for case in cases:
+            raw = base64.b64decode(case["base64"]) if "base64" in case else case["json"].encode("utf-8")
+            with self.subTest(case["why"]), self.assertRaises(ValueError):
                 tier_permissions.parse_tier_names(raw)
+
+    def test_json_constants_are_refused_as_json(self):
+        # Every value has its type checked too, which would refuse a float, so
+        # this checks the parse itself refuses the constants, as Go's does.
+        for constant in ("NaN", "Infinity", "-Infinity"):
+            raw = ('{"tiers":[{"name":"read","hash":%s}]}' % constant).encode()
+            with self.subTest(constant), self.assertRaisesRegex(ValueError, f"^{constant} isn't JSON$"):
+                tier_permissions.parse_tier_names(raw)
+
+    def test_every_field_of_the_operators_shape_parses(self):
+        raw = (
+            b'{"tiers":[{"name":"a","hash":"h","error":"e","kubernetes":{"rules":[{"apiGroups":[""],'
+            b'"resources":["pods"],"resourceNames":["web"],"verbs":["get"]}]}},{"name":"b"}]}'
+        )
+        self.assertEqual(frozenset({"a", "b"}), tier_permissions.parse_tier_names(raw))
 
     def test_no_path_narrows_nothing(self):
         self.assertFalse(tier_permissions.TierPermissions("").decide("read").refused)
