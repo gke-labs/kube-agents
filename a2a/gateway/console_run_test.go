@@ -73,9 +73,9 @@ func stepKinds(run *lib.ConsoleRun) string {
 	return strings.Join(out, " | ")
 }
 
-// A run's steps come back in the order its executor published them: thinking,
-// a tool call by name and title, progress prose. The result and anything after
-// the final event are not steps.
+// A run's steps come back in the order its executor published them: a tool
+// call by name and title, progress prose. The model's thinking, the result and
+// anything after the final event are not steps.
 func TestARunsStepsComeInTheOrderTheyWerePublished(t *testing.T) {
 	keys := newCRKeys(t)
 	rec := crReport("compliance-audit", "t-run", "schedule/compliance-audit", lib.TriggerOriginBuiltin, time.Now())
@@ -95,7 +95,7 @@ func TestARunsStepsComeInTheOrderTheyWerePublished(t *testing.T) {
 	if ans.Code != "" || ans.Run == nil {
 		t.Fatalf("answer = %+v, want the run", ans)
 	}
-	want := "thinking::checking the pods first | tool:kubectl:kubectl get pods -A | progress::3 pods are pending"
+	want := "tool:kubectl:kubectl get pods -A | progress::3 pods are pending"
 	if got := stepKinds(ans.Run); got != want {
 		t.Errorf("steps = %q, want %q", got, want)
 	}
@@ -186,7 +186,7 @@ func TestAStepsCredentialComesBackScrubbed(t *testing.T) {
 	reader := fakeConsoleReader{
 		reports: map[string]map[string]*ScheduledReport{lib.EventReportsBucket: {"k8s-event.t-cred": rec}},
 		runs: map[string][]*lib.Envelope{"platform/t-cred": runEvents(t, "t-cred",
-			runItem{artifact: lib.ArtifactThinking, text: "the token is " + token},
+			runItem{artifact: lib.ArtifactProgress, text: "the token is " + token},
 			runItem{artifact: lib.ArtifactActivity, data: map[string]string{"tool": "terminal", "title": "curl -H 'Authorization: Bearer " + bearer + "' https://x"}},
 			runItem{artifact: lib.ArtifactProgress, text: "ran app --api-key=sk-live-abcdefghijklmnopqrstuvwx"},
 		)},
@@ -316,7 +316,8 @@ func TestTheGatewayReadsARunsStepsOnTheBus(t *testing.T) {
 	ctx := context.Background()
 	origin := &lib.Envelope{TaskID: "t-bus-run", ContextID: "ctx-bus-run", CorrelationID: "corr-bus-run"}
 	publishStatusMessage(t, r, origin, lib.StateSubmitted, false, nil)
-	publishArtifactUpdate(t, r, origin, lib.ArtifactThinking, []lib.Part{{Kind: "text", Text: "reading the event"}}, false, true)
+	publishArtifactUpdate(t, r, origin, lib.ArtifactThinking, []lib.Part{{Kind: "text", Text: "private reasoning"}}, false, true)
+	publishArtifactUpdate(t, r, origin, lib.ArtifactProgress, []lib.Part{{Kind: "text", Text: "reading the event"}}, false, true)
 	publishArtifactUpdate(t, r, origin, lib.ArtifactActivity, []lib.Part{activityDataPart(t, "kubectl", "kubectl describe pod web-0")}, false, true)
 	publishStatusMessage(t, r, origin, lib.StateCompleted, true, nil)
 	kv, err := r.client.KV(ctx, lib.EventReportsBucket)
@@ -338,7 +339,7 @@ func TestTheGatewayReadsARunsStepsOnTheBus(t *testing.T) {
 		ans = consoleRun(ctx, src, runs, person, lib.ConsoleReadAsk{Channel: lib.ConsoleReadAlerts, JobKey: "k8s-event", TaskID: "t-bus-run"})
 		return ans.Run != nil && len(ans.Run.Steps) == 2
 	})
-	if got := stepKinds(ans.Run); got != "thinking::reading the event | tool:kubectl:kubectl describe pod web-0" || ans.Run.State != string(lib.StateCompleted) {
+	if got := stepKinds(ans.Run); got != "progress::reading the event | tool:kubectl:kubectl describe pod web-0" || ans.Run.State != string(lib.StateCompleted) {
 		t.Errorf("run = %+v (%q)", ans.Run, got)
 	}
 	gone := consoleRun(ctx, src, runs, person, lib.ConsoleReadAsk{Channel: lib.ConsoleReadAlerts, JobKey: "k8s-event", TaskID: "t-bus-gone"})
@@ -433,5 +434,46 @@ func TestACursorPastTheEndReadsAsTheEndAndAnUnknownStateIsDropped(t *testing.T) 
 	}
 	if ans.Run != nil && ans.Run.State != string(lib.StateCompleted) {
 		t.Errorf("state = %q, want the record's, not the executor's unknown one", ans.Run.State)
+	}
+}
+
+// The model's thinking never reaches the run op's answer (#10231): not as a
+// step, not as another kind, and not its text inside any step, on any page.
+func TestARunsThinkingNeverReachesTheAnswer(t *testing.T) {
+	keys := newCRKeys(t)
+	rec := crReport("k8s-event", "t-think", "event-watcher/k8s-event", lib.TriggerOriginBuiltin, time.Now())
+	rec.Profile = "platform"
+	const secret = "private reasoning the console must not show"
+	items := []runItem{{artifact: lib.ArtifactThinking, text: secret}}
+	for i := 0; i < lib.ConsoleReadRunStepMax+3; i++ {
+		items = append(items,
+			runItem{artifact: lib.ArtifactThinking, text: secret},
+			runItem{artifact: lib.ArtifactProgress, text: fmt.Sprintf("step %d", i)},
+		)
+	}
+	reader := fakeConsoleReader{
+		reports: map[string]map[string]*ScheduledReport{lib.EventReportsBucket: {"k8s-event.t-think": rec}},
+		runs:    map[string][]*lib.Envelope{"platform/t-think": runEvents(t, "t-think", items...)},
+	}
+	before, pages, steps := "", 0, 0
+	for {
+		ans := consoleRead(context.Background(), keys.v, crPS, reader, lib.ConsoleReadRun, runAsk(t, keys.token(t, "dave", nil), lib.ConsoleReadAlerts, "k8s-event", "t-think", before))
+		if ans.Code != "" || ans.Run == nil {
+			t.Fatalf("answer = %+v, want the run", ans)
+		}
+		for _, s := range ans.Run.Steps {
+			if s.Kind == lib.ConsoleStepThinking || s.Kind != lib.ConsoleStepProgress || strings.Contains(s.Text, secret) {
+				t.Fatalf("step %+v carries the thinking", s)
+			}
+			steps++
+		}
+		pages++
+		if !ans.More {
+			break
+		}
+		before = ans.Next
+	}
+	if steps != lib.ConsoleReadRunStepMax+3 || pages < 2 {
+		t.Errorf("read %d steps over %d pages, want %d progress steps over at least 2", steps, pages, lib.ConsoleReadRunStepMax+3)
 	}
 }

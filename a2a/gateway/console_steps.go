@@ -17,22 +17,20 @@ import (
 // consoleRunTruncatedNote ends a step cut for the page.
 const consoleRunTruncatedNote = " [cut for the console]"
 
-// consoleStepOf is one artifact part as a step: thinking and progress text,
-// and an activity entry's tool and title. Every other artifact (the result,
-// usage, a turn marker) is not a step: the result is the report the page
-// already shows.
+// consoleStepOf is one artifact part as a step: progress text, and an
+// activity entry's tool and title. Every other artifact is not a step: the
+// model's thinking is never shown or kept (#10231 keeps it out of the stored
+// steps, and a run reads the same while TASKS still holds it), and the
+// result, usage and a turn marker are not steps (the result is the report the
+// page already shows).
 func consoleStepOf(artifact string, p lib.Part) (lib.ConsoleStep, bool) {
 	switch artifact {
-	case lib.ArtifactThinking, lib.ArtifactProgress:
+	case lib.ArtifactProgress:
 		text := strings.TrimSpace(p.Text)
 		if text == "" {
 			return lib.ConsoleStep{}, false
 		}
-		kind := lib.ConsoleStepThinking
-		if artifact == lib.ArtifactProgress {
-			kind = lib.ConsoleStepProgress
-		}
-		step := lib.ConsoleStep{Kind: kind}
+		step := lib.ConsoleStep{Kind: lib.ConsoleStepProgress}
 		step.Text, step.Truncated = consoleStepText(text)
 		return step, true
 	case lib.ArtifactActivity:
