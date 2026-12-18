@@ -103,8 +103,8 @@ const fleetAuditScripts = "/opt/kube-agents/scripts/fleet-audit/"
 
 // fleetAuditFinishSteps is the parent's route from a document source to `finish` (#9572): one
 // `assemble`, a `fill` per finding it lists, and `finish --assembled`, all on one findings path.
-// source is assemble's flag for what it builds from; finishFlag is the collector manifest
-// flag finish takes.
+// source is assemble's flag for what it builds from; finishFlag is finish's collector
+// manifest flag, or its waiver.
 func fleetAuditFinishSteps(audit, source, finishFlag string) string {
 	return "Then build the findings document with the skill's `audit_report.py`, on one findings path, `/tmp/findings-" + audit + ".json`: " +
 		"run `assemble --audit " + audit + " --out <that path> " + source + "` once, adding `--listing-unavailable <project id>` for each project the delegate tool names among the projects whose clusters are listed elsewhere; " +
@@ -114,7 +114,8 @@ func fleetAuditFinishSteps(audit, source, finishFlag string) string {
 }
 
 // collectorRecordWaiver is the collector canaries' finish flag: the parent holds no collector
-// manifest of its own, so it waives one, which publishes the run as partial, as on main.
+// manifest of its own, so it waives one, which publishes the run as partial, as a parent
+// with no manifest always has.
 const collectorRecordWaiver = "--no-collector-manifest \"the cluster tasks ran the collector; each collection reached this run as its child's sealed record\""
 
 // collectorChildRecordFile is a cluster child's record, which its seal creates exclusively, and

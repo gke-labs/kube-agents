@@ -266,6 +266,13 @@ class RecordsTest(unittest.TestCase):
             self.assertEqual(rc, 2, bad)
             self.assertIn("--record-file takes PROJECT/LOCATION/CLUSTER=PATH", err)
 
+    def test_a_record_file_pair_takes_a_domain_scoped_project(self):
+        # The seal's allowlisted --cluster takes one, so its pair must too.
+        pairs = audit_report.parse_record_file_pairs(["example.com:acme-prod/us-east1/prod-a=/tmp/x.txt"])
+        self.assertEqual(pairs, [("example.com:acme-prod/us-east1/prod-a", "/tmp/x.txt")])
+        with self.assertRaises(audit_report.ValidationError):
+            audit_report.parse_record_file_pairs([":acme-prod/us-east1/prod-a=/tmp/x.txt"])
+
     def test_a_delegated_cluster_with_no_saved_result_is_skipped(self):
         # A child that never started has no saved file: its pair names the
         # cluster with an empty path, and the cluster is listed as skipped.
@@ -932,6 +939,22 @@ class RecordsTest(unittest.TestCase):
         planted = self.dir / "planted.json"
         planted.write_text(json.dumps(audit_report.empty_record(AUDIT)))
         rc, out, err = self.seal_from_manifest(planted, manifest)
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(out, "")
+        self.assertIn("already exists", err)
+
+    def test_the_one_command_seal_run_again_prints_its_record_again(self):
+        # A model re-running the seal to see its output must not leave the
+        # worker's last run with no record.
+        manifest = self.child_manifest(candidates=self.candidates(2))
+        rec = self.dir / "again.json"
+        rc, first, err = self.seal_from_manifest(rec, manifest)
+        self.assertEqual(rc, 0, err)
+        rc, second, err = self.seal_from_manifest(rec, manifest)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(second, first)
+        # From another manifest, the file is not this call's: refused.
+        rc, out, err = self.seal_from_manifest(rec, self.child_manifest(candidates=self.candidates(3)))
         self.assertNotEqual(rc, 0)
         self.assertEqual(out, "")
         self.assertIn("already exists", err)
