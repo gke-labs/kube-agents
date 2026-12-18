@@ -90,7 +90,7 @@ TRACE_REDACTION_CONFIG_FILE = "trace-redaction.yaml"
 # LITELLM_KEY_VERSION, and with it every key: the whole cache misses once.
 NEUTRAL_FILE_SHA256 = {
     # general_settings.custom_auth: decides who may call, and never edits a request.
-    CALLER_AUTH_FILE: "cd2e1fc88b8d003221de0bedc519b9fc02b2ffc4447d51983ea1f07492fec4f8",
+    CALLER_AUTH_FILE: "bf76f6781ae66bc43c9cedf64eab4159c18ba98675af73ec90ca15e70bef382a",
     # A success/failure logger: writes a trace file after the call.
     TRACE_LOGGER_FILE: "64356c1649191f0ff51307c01b4362b3c60fd25fd6a20d3673e09a2e00468872",
 }
