@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -446,5 +447,36 @@ func TestTheRunsDirectoryIsReadOnlyUntilItEnds(t *testing.T) {
 	closeFiles()
 	if _, err := os.Stat(dir); !os.IsNotExist(err) {
 		t.Errorf("the run's end left its directory: %v", err)
+	}
+}
+
+// reservedProfileList finds the chart's reserved-profile names: the
+// `$reserved := list "..." ...` line that profiles.custom entries are held
+// off.
+var reservedProfileList = regexp.MustCompile(`\$reserved := list((?:\s+"[^"]+")+)`)
+
+// Every profile whose turns may get a declared file is a name the chart
+// reserves, so no profiles.custom entry can take it; the two lists can't
+// drift apart.
+func TestDeclaredFileProfilesAreReservedByTheChart(t *testing.T) {
+	src, err := os.ReadFile(filepath.Join("..", "..", "charts", "kube-agents", "templates", "profiles.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := reservedProfileList.FindSubmatch(src)
+	if m == nil {
+		t.Fatal("profiles.yaml has no $reserved list")
+	}
+	var reserved []string
+	for _, q := range regexp.MustCompile(`"([^"]+)"`).FindAllSubmatch(m[1], -1) {
+		reserved = append(reserved, string(q[1]))
+	}
+	if !slices.Contains(reserved, "fleet-audit") {
+		t.Fatalf("the parsed $reserved list %q lacks fleet-audit: the parse went blind", reserved)
+	}
+	for p := range declaredFileProfiles {
+		if !slices.Contains(reserved, p) {
+			t.Errorf("declaredFileProfiles holds %q, which the chart's $reserved list %q doesn't: reserve it there first", p, reserved)
+		}
 	}
 }

@@ -289,7 +289,7 @@ func withDeclaredEnv(entries []declaredFile, base, files []string) []string {
 }
 
 // declaredFileProfiles are the profiles whose turns may hand their tool
-// children a declared file: the shipped fleet-audit profiles, whose MCP
+// children a declared file: the shipped fleet-audit profile, whose MCP
 // servers are all the worker's own. The name is the AgentProfile's, as the
 // operator renders it into the pod (PROFILE), not anything a task or the
 // model says. A user can still make an AgentProfile of the same name, so a
@@ -297,8 +297,11 @@ func withDeclaredEnv(entries []declaredFile, base, files []string) []string {
 //
 // Only fleet-audit, the one whose name the chart reserves
 // (charts/kube-agents/templates/profiles.yaml's reserved list), so a
-// profiles.custom entry can't take it. #10297 adds fleet-audit-project
-// together with reserving that name.
+// profiles.custom entry can't take it (TestDeclaredFileProfilesAreReservedByTheChart).
+// fleet-audit-project joins with #6667 part 2, a parent delegating a project
+// child: until then it can't take a delegating turn, and the gateway attaches
+// scopeClusterSet only where the page goes, so the name would do nothing.
+// Whoever adds it reserves it in the chart too, or that test fails.
 var declaredFileProfiles = map[string]bool{"fleet-audit": true}
 
 // declaredFileShippedMCPServers are the MCP servers, by name, that the image

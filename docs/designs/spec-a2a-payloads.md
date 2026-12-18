@@ -1245,7 +1245,8 @@ entry with neither fails the table's validation. The first and only entry so far
     `delegateTargets` (`turnDelegateServer`, `a2a/worker-adapter/coreagent_mcp.go`);
   - its profile is the shipped fleet-audit profile (`declaredFileProfiles`: `fleet-audit` only, the
     one name the chart reserves), by the AgentProfile name the operator renders into the pod as
-    `PROFILE`. #10297 adds `fleet-audit-project` together with reserving that name;
+    `PROFILE`. A test holds the list to the chart's reserved names. `fleet-audit-project` joins with
+    #6667 part 2 (a parent delegating a project child), reserved in the chart at the same time;
   - every MCP server the turn runs is one the image ships (`declaredFileShippedMCPServers`: today the
     worker's own delegate server, `a2a`), each named once. A user can make an AgentProfile with the
     same name, so the name alone isn't enough.
