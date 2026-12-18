@@ -1833,7 +1833,9 @@ func (s *SlackAdapter) inboundEvent(ctx context.Context, m *slackevents.MessageE
 		// plain text they no longer recognize. Carries the same deliberate
 		// effect on normalize and the affordance matchers as the DM path.
 		Text: slackUnescaper.Replace(text),
-		// A public or private channel; a group DM (mpim) is not one.
+		// A public or private channel; a group DM (mpim) is not one. Only a
+		// public channel is open.
 		Channel: m.ChannelType == slackChannelTypeChannel || m.ChannelType == slackChannelTypePrivate,
+		Open:    m.ChannelType == slackChannelTypeChannel,
 	}, true
 }

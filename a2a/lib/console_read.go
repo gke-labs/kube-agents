@@ -10,8 +10,9 @@ import (
 
 // The console read route (#9208): the web console server asks the gateway for
 // one person's conversations, a conversation's metadata or its transcript,
-// and the gateway answers in a2a.console.reply.>, bounded by the person the
-// forwarded login token names. The web console's bus principal is the only
+// the report channels the person may read, or an install-wide metadata list
+// of chat conversations, and the gateway answers in a2a.console.reply.>, for
+// the person the forwarded login token names. The web console's bus principal is the only
 // publisher on the asks and holds no other read of the bus; every principal
 // that reads a2a.> is denied the asks, since each carries a login token.
 const (
@@ -34,8 +35,8 @@ const (
 	ConsoleReadAlerts    = "alerts"
 	// ConsoleReadChats lists the install's chat conversations (#10221):
 	// every Slack, Google Chat, Discord and Teams conversation the gateway
-	// holds a record for, whoever's, as metadata alone. The one op not
-	// bounded by the asker; none of its rows can be opened.
+	// holds a record for, whoever's, as metadata alone, to anyone whose
+	// login the gateway checks. None of its rows can be opened.
 	ConsoleReadChats = "chats"
 
 	// ConsoleReadMaxBytes bounds an ask: a login token and a conversation key.
@@ -183,11 +184,14 @@ type ConsoleConversation struct {
 	Turns        int       `json:"turns"`
 }
 
-// ConsoleChat is one chat conversation in the chats op's list. ID is opaque
-// and stable, derived from the conversation's key under the install's salt,
-// so it names no channel, thread, space or person and can't be turned back
-// into the key; no op takes it. Title is a group conversation's alone: a DM
-// is listed with its backend and time only.
+// ConsoleChat is one chat conversation in the chats op's list. ID is opaque,
+// derived from the conversation's key under the install's salt, so it names
+// no channel, thread, space or person and can't be turned back into the key;
+// no op takes it. A channel's ID is stable and its LastActivity exact. A
+// direct conversation's (a DM or a group DM) ID changes daily and its
+// LastActivity is cut to the hour. Title is set only for an open channel or
+// space conversation; a DM or group DM is listed with its backend, kind and
+// time only.
 type ConsoleChat struct {
 	ID string `json:"id"`
 	// Backend is slack, gchat, discord or teams.

@@ -188,18 +188,24 @@ type SessionRecord struct {
 	// read route lists to nobody.
 	Owner *TaskRequester `json:"owner,omitempty"`
 	// Title is a channel chat conversation's title (#10221): its first ask
-	// that started a task, through conversationTitle, written once and never
-	// changed (titleChatConversation). Empty on a DM or group DM (Channel
-	// false), on a console, trigger or door conversation, and on one whose
-	// asks so far sanitized to nothing. The console read route's chats op lists it; the record
-	// already keeps the ask itself (TaskRef.Request) for longer.
+	// that started a task, through chatTitleOf, written once per record and
+	// not changed by later asks (titleChatConversation). A record "/new" or
+	// the reap removes takes its title again from the next qualifying ask,
+	// as does a conversation from before the field. Empty on a DM or group
+	// DM (Channel false), on a channel that may not carry one (chatTitled),
+	// on a console, trigger or door conversation, and on one whose asks so
+	// far sanitized to nothing. The console read route's chats op lists it;
+	// the record already keeps the ask itself (TaskRef.Request) for longer.
 	Title string `json:"title,omitempty"`
 	// Channel says a turn's adapter placed the conversation in a channel
 	// or space (InboundMessage.Channel). Set by the first such turn and
 	// never cleared, since a key names one channel; false on a DM, a group
 	// DM, a conversation no adapter placed, and a record from before the
-	// field. Only a Channel conversation is titled or listed with a title.
+	// field. Open is the adapter's word, at the last turn that placed the
+	// conversation, that the channel is open (InboundMessage.Open). Which
+	// of them may be titled is chatTitled's.
 	Channel bool `json:"channel,omitempty"`
+	Open    bool `json:"open,omitempty"`
 	// SessionAuthors is everyone whose text was published to the
 	// incarnation SessionAuthorsFor names: each turn's requester and each
 	// steer author, stored as TaskRequester (hashed, never the id),

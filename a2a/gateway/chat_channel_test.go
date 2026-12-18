@@ -8,81 +8,122 @@ import (
 	"github.com/bwmarrin/discordgo"
 )
 
-// Each adapter's mark of a channel or space, which alone lets a conversation
-// carry a title (#10221): a DM and a group DM never do, and neither does a
-// conversation whose adapter can't tell.
+// Each adapter's marks of a channel or space and of an open one, which
+// decide whether a conversation carries a title (#10221): a DM and a group
+// DM never do, a private channel only with titlePrivateChannels on, and a
+// conversation whose adapter can't tell is taken as the narrower case.
 
-func TestSlackMarksOnlyChannelsAsChannels(t *testing.T) {
+// placed is how a conversation with msg's marks is titled: at the default
+// switch, and with private channels titled.
+type placed struct{ channel, open, titled, titledPrivate bool }
+
+func placedOf(msg InboundMessage) placed {
+	rec := &SessionRecord{Kind: msg.Kind}
+	noteChannel(rec, msg)
+	return placed{msg.Channel, msg.Open, chatTitledAt(rec, false), chatTitledAt(rec, true)}
+}
+
+var (
+	placedOpen    = placed{channel: true, open: true, titled: true, titledPrivate: true}
+	placedPrivate = placed{channel: true, titledPrivate: true}
+	placedDirect  = placed{}
+)
+
+func TestTheTitleSwitchIsOffByDefault(t *testing.T) {
+	if titlePrivateChannels {
+		t.Fatal("titlePrivateChannels is on: private channels' titles wait on a decision")
+	}
+}
+
+func TestSlackPlacesChannelsAndOpenChannels(t *testing.T) {
 	a := newTestSlackAdapter(&fakeSlackAPI{})
 	for _, c := range []struct {
 		name, channelType, channel, text string
-		want                             bool
+		want                             placed
 	}{
-		{"im", "im", "D1", "hello", false},
-		{"mpim", "mpim", "G1", "<@UBOT> hello", false},
-		{"public channel", "channel", "C1", "<@UBOT> hello", true},
-		{"private channel", "group", "G2", "<@UBOT> hello", true},
-		{"unknown channel type", "", "C2", "<@UBOT> hello", false},
+		{"im", "im", "D1", "hello", placedDirect},
+		{"mpim", "mpim", "G1", "<@UBOT> hello", placedDirect},
+		{"public channel", "channel", "C1", "<@UBOT> hello", placedOpen},
+		{"private channel", "group", "G2", "<@UBOT> hello", placedPrivate},
+		{"unknown channel type", "", "C2", "<@UBOT> hello", placedDirect},
 	} {
 		msg, ok := a.inbound(context.Background(), slackMsg(c.channelType, c.channel, "U1", c.text, "10.1", ""))
 		if !ok {
 			t.Fatalf("%s: not delivered", c.name)
 		}
-		if msg.Channel != c.want {
-			t.Errorf("%s: Channel = %v, want %v", c.name, msg.Channel, c.want)
+		if got := placedOf(msg); got != c.want {
+			t.Errorf("%s: %+v, want %+v", c.name, got, c.want)
 		}
 	}
 }
 
-func TestGchatMarksOnlySpacesAsChannels(t *testing.T) {
+func TestGchatPlacesSpacesAndOpenSpaces(t *testing.T) {
 	a := newTestGchatAdapter(t)
+	space := func(id, access string) *gchatEvent {
+		ev := gchatMsg("spaces/"+id, "SPACE", "THREADED_MESSAGES", "spaces/"+id+"/threads/T9", "spaces/"+id+"/messages/M3", "@Kage x", " x", "u1@example.com", "HUMAN")
+		ev.Space.AccessSettings.AccessState = access
+		return ev
+	}
 	legacyRoom := gchatMsg("spaces/R1", "", "", "spaces/R1/threads/T1", "spaces/R1/messages/M4", "@Kage x", " x", "u1@example.com", "HUMAN")
 	legacyRoom.Space.Type = "ROOM"
+	legacyRoom.Space.AccessSettings.AccessState = "DISCOVERABLE"
+	groupChat := gchatMsg("spaces/G1", "GROUP_CHAT", "", "", "spaces/G1/messages/M2", "@Kage x", " x", "u1@example.com", "HUMAN")
+	groupChat.Space.AccessSettings.AccessState = "DISCOVERABLE"
 	for _, c := range []struct {
 		name string
 		ev   *gchatEvent
-		want bool
+		want placed
 	}{
-		{"DIRECT_MESSAGE", gchatMsg("spaces/D1", "DIRECT_MESSAGE", "", "spaces/D1/threads/T1", "spaces/D1/messages/M1", "hi", "", "u1@example.com", "HUMAN"), false},
-		{"GROUP_CHAT", gchatMsg("spaces/G1", "GROUP_CHAT", "", "", "spaces/G1/messages/M2", "@Kage x", " x", "u1@example.com", "HUMAN"), false},
-		{"SPACE", gchatMsg("spaces/S1", "SPACE", "THREADED_MESSAGES", "spaces/S1/threads/T9", "spaces/S1/messages/M3", "@Kage x", " x", "u1@example.com", "HUMAN"), true},
-		{"legacy ROOM (a space or a group chat)", legacyRoom, false},
+		{"DIRECT_MESSAGE", gchatMsg("spaces/D1", "DIRECT_MESSAGE", "", "spaces/D1/threads/T1", "spaces/D1/messages/M1", "hi", "", "u1@example.com", "HUMAN"), placedDirect},
+		{"GROUP_CHAT, even marked discoverable", groupChat, placedDirect},
+		{"discoverable SPACE", space("S1", "DISCOVERABLE"), placedOpen},
+		{"private SPACE", space("S2", "PRIVATE"), placedPrivate},
+		{"SPACE with no access settings", space("S3", ""), placedPrivate},
+		{"legacy ROOM (a space or a group chat)", legacyRoom, placedDirect},
 	} {
 		msg, reason := a.classify(c.ev)
 		if reason != "" {
 			t.Fatalf("%s: refused: %s", c.name, reason)
 		}
-		if msg.Channel != c.want {
-			t.Errorf("%s: Channel = %v, want %v", c.name, msg.Channel, c.want)
+		if got := placedOf(msg); got != c.want {
+			t.Errorf("%s: %+v, want %+v", c.name, got, c.want)
 		}
 	}
 }
 
-func TestTeamsMarksOnlyChannelsAsChannels(t *testing.T) {
+func TestTeamsPlacesChannelsAndOpenChannels(t *testing.T) {
 	a := newTestTeamsAdapter(t, "http://relay.invalid", testTeamsTenant)
 	for i, c := range []struct {
-		name, conversationType, conversation string
-		want                                 bool
+		name, conversationType, conversation, membership string
+		want                                             placed
 	}{
-		{"channel", "channel", testTeamsChannel, true},
-		{"groupChat", "groupChat", "19:groupchat0123@thread.v2", false},
-		{"personal", "personal", testTeamsDM, false},
+		{"standard channel", "channel", testTeamsChannel, "standard", placedOpen},
+		{"private channel", "channel", testTeamsChannel, "private", placedPrivate},
+		{"shared channel", "channel", testTeamsChannel, "shared", placedPrivate},
+		{"channel with no membershipType", "channel", testTeamsChannel, "", placedPrivate},
+		{"groupChat", "groupChat", "19:groupchat0123@thread.v2", "standard", placedDirect},
+		{"personal", "personal", testTeamsDM, "", placedDirect},
 	} {
-		act := testTeamsActivity("f:ch"+string(rune('0'+i)), "<at>Kage</at> hello")
+		act := testTeamsActivity("f:ch"+string(rune('a'+i)), "<at>Kage</at> hello")
 		act["conversation"] = map[string]any{"id": c.conversation, "conversationType": c.conversationType, "tenantId": testTeamsTenant}
+		cd := map[string]any{"tenant": map[string]any{"id": testTeamsTenant}}
+		if c.membership != "" {
+			cd["channel"] = map[string]any{"id": "19:x@thread.tacv2", "membershipType": c.membership}
+		}
+		act["channelData"] = cd
 		msg, reason := a.classify(decodeTeamsActivity(t, act))
 		if reason != "" {
 			t.Fatalf("%s: refused: %s", c.name, reason)
 		}
-		if msg.Channel != c.want {
-			t.Errorf("%s: Channel = %v, want %v", c.name, msg.Channel, c.want)
+		if got := placedOf(msg); got != c.want {
+			t.Errorf("%s: %+v, want %+v", c.name, got, c.want)
 		}
 	}
 }
 
-// Discord: a message with a guild is in a guild channel or thread; one with
-// none is a DM, a group DM included.
-func TestDiscordMarksOnlyGuildChannelsAsChannels(t *testing.T) {
+// Discord: a message with a guild is in a guild channel or thread, never
+// known to be open; one with none is a DM, a group DM included.
+func TestDiscordPlacesGuildChannelsNeverOpen(t *testing.T) {
 	s, err := discordgo.New("Bot test")
 	if err != nil {
 		t.Fatal(err)
@@ -98,17 +139,17 @@ func TestDiscordMarksOnlyGuildChannelsAsChannels(t *testing.T) {
 	author := &discordgo.User{ID: "1001"}
 	for _, c := range []struct {
 		name, guild, channel string
-		want                 bool
+		want                 placed
 	}{
-		{"guild thread", "g1", "th1", true},
-		{"DM", "", "dm1", false},
+		{"guild thread", "g1", "th1", placedPrivate},
+		{"DM", "", "dm1", placedDirect},
 	} {
 		msg, ok := d.inbound(s, &discordgo.MessageCreate{Message: &discordgo.Message{ID: "m-" + c.channel, GuildID: c.guild, ChannelID: c.channel, Author: author, Content: "hello"}})
 		if !ok {
 			t.Fatalf("%s: not delivered", c.name)
 		}
-		if msg.Channel != c.want {
-			t.Errorf("%s: Channel = %v, want %v", c.name, msg.Channel, c.want)
+		if got := placedOf(msg); got != c.want {
+			t.Errorf("%s: %+v, want %+v", c.name, got, c.want)
 		}
 	}
 }

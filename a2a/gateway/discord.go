@@ -223,7 +223,8 @@ func (d *DiscordAdapter) inbound(s *discordgo.Session, m *discordgo.MessageCreat
 		MessageID:    m.ID,
 		Text:         text,
 		// A guild's channel or thread; a DM, a group DM included, has no
-		// guild.
+		// guild. Never Open: the message says nothing of who can see the
+		// channel.
 		Channel: !isDM,
 	}, true
 }

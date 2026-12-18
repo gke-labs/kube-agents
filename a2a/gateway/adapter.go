@@ -36,6 +36,13 @@ type InboundMessage struct {
 	// group chat), and wherever an adapter can't tell, so such a
 	// conversation is never titled (SessionRecord.Title).
 	Channel bool
+	// Open, beside Channel, says the platform positively marks the channel
+	// open to anyone in the workspace: a Slack public channel
+	// (channel_type channel), a Teams channel whose membershipType is
+	// standard, a Google Chat space whose accessState is DISCOVERABLE.
+	// False for a private channel, on Discord, which says nothing of it,
+	// and wherever the activity doesn't say. Read by chatTitled.
+	Open bool
 	// AuthorID is the sender id in the backend's own identity vocabulary.
 	AuthorID string
 	// ConsolePerson is the subject of the ingress login token a console

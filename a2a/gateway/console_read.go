@@ -24,11 +24,12 @@ import (
 // else owns or none owns, and an ask with no token setting all get a refusal
 // and nothing about any conversation.
 //
-// The one exception is the chats op (#10221): the install's chat
-// conversations, whoever's, listed to anyone whose token the gateway checks,
-// as metadata alone (consoleChats). Its rows can't be opened: the
-// conversation and transcript ops still take a console conversation the
-// asker owns, and nothing else.
+// Beside the asker's own console conversations, the route answers the report
+// channels the asker may read (scheduled, alerts: consoleReports) and an
+// install-wide metadata list of chat conversations (chats, #10221:
+// consoleChats), whoever's, to anyone whose token the gateway checks. A chats
+// row can't be opened: the conversation and transcript ops still take a
+// console conversation the asker owns, and nothing else.
 
 const (
 	consoleReadRetry   = 10 * time.Second
@@ -42,6 +43,12 @@ const (
 	// pseudonymPrefix starts every Pseudonymizer.Hash value; a chat id is
 	// the hex after it.
 	pseudonymPrefix = "hmac:"
+	// consoleChatDayLayout is the UTC date a direct conversation's chats id
+	// is keyed on, so the id changes daily (consoleChatRowID).
+	consoleChatDayLayout = "2006-01-02"
+	// consoleChatDirectPrecision is what a direct conversation's last
+	// activity is cut to in a chats row.
+	consoleChatDirectPrecision = time.Hour
 )
 
 var errConsoleReadRefused = errors.New("the server refused the console read subscription (permissions violation)")
@@ -187,7 +194,7 @@ func consoleRead(ctx context.Context, identity *identitytoken.Verifier, ps *Pseu
 		if err != nil {
 			return unavailable
 		}
-		return consoleChats(ps, recs, ask.Limit)
+		return consoleChats(ps, recs, ask.Limit, time.Now())
 	case lib.ConsoleReadConversations:
 		recs, err := r.Sessions(ctx)
 		if err != nil {
@@ -247,13 +254,23 @@ func consoleRead(ctx context.Context, identity *identitytoken.Verifier, ps *Pseu
 	return lib.ConsoleReadAnswer{Code: lib.ConsoleReadMalformed, Message: "not a console read op"}
 }
 
-// consoleChats is the chats op's page: the chat conversations among recs,
+// consoleChats is the chats op's page at now, at the title switch's
+// position (consoleChatsAt).
+func consoleChats(ps *Pseudonymizer, recs []*SessionRecord, limit int, now time.Time) lib.ConsoleReadAnswer {
+	return consoleChatsAt(ps, recs, limit, now, titlePrivateChannels)
+}
+
+// consoleChatsAt is the chats op's page: the chat conversations among recs,
 // most recently active first, at most limit (ConsoleReadListMax when zero or
-// past it). A row carries an opaque id, the backend, the kind, a channel
-// conversation's title and the last activity, and nothing else of the
-// record: no key, no requester, no turn and no text but the title. A DM's or
-// group DM's title is never listed, whatever its record holds.
-func consoleChats(ps *Pseudonymizer, recs []*SessionRecord, limit int) lib.ConsoleReadAnswer {
+// past it). A row carries an id, the backend, the kind, the last activity,
+// and a title only for a conversation that may show one (chatTitledAt), and
+// nothing else of the record: no key, no requester, no turn and no text but
+// the title. A direct conversation (a DM, or any conversation no adapter
+// placed in a channel, group DMs included) is listed with an id that changes
+// daily and its last activity to the hour, so its rows can't be followed
+// from day to day or timed to a message; a channel's id is stable and its
+// time exact.
+func consoleChatsAt(ps *Pseudonymizer, recs []*SessionRecord, limit int, now time.Time, privateChannels bool) lib.ConsoleReadAnswer {
 	out := []lib.ConsoleChat{}
 	for _, rec := range recs {
 		if rec == nil {
@@ -263,8 +280,11 @@ func consoleChats(ps *Pseudonymizer, recs []*SessionRecord, limit int) lib.Conso
 		if backend == "" {
 			continue
 		}
-		c := lib.ConsoleChat{ID: consoleChatID(ps, rec.Key), Backend: backend, Kind: rec.Kind, LastActivity: rec.LastActivity}
-		if chatTitled(rec) {
+		c := lib.ConsoleChat{ID: consoleChatRowID(ps, rec, now), Backend: backend, Kind: rec.Kind, LastActivity: rec.LastActivity}
+		if consoleChatDirect(rec) {
+			c.LastActivity = rec.LastActivity.UTC().Truncate(consoleChatDirectPrecision)
+		}
+		if chatTitledAt(rec, privateChannels) {
 			c.Title = rec.Title
 		}
 		out = append(out, c)
@@ -285,10 +305,26 @@ func consoleChats(ps *Pseudonymizer, recs []*SessionRecord, limit int) lib.Conso
 	return lib.ConsoleReadAnswer{Chats: out, More: more}
 }
 
-// consoleChatID is a chat conversation's id in the chats op: the hex of an
-// HMAC of the key under the install salt, the same keyed hash requester
-// subjects use, behind its own prefix. Stable while the salt is, and no
-// channel, thread or space id can be read back from it.
+// consoleChatDirect reports whether a chats row is a direct conversation's:
+// a DM, or one no adapter placed in a channel (a group DM).
+func consoleChatDirect(rec *SessionRecord) bool {
+	return rec.Kind == sessionKindDM || !rec.Channel
+}
+
+// consoleChatRowID is a chat conversation's id in the chats op: the hex of
+// an HMAC of its key under the install salt, the same keyed hash requester
+// subjects use, behind its own prefix (consoleChatID). A direct
+// conversation's is keyed on the UTC date at now as well, so it changes
+// daily. No channel, thread or space id can be read back from either.
+func consoleChatRowID(ps *Pseudonymizer, rec *SessionRecord, now time.Time) string {
+	if consoleChatDirect(rec) {
+		return consoleChatID(ps, rec.Key+":"+now.UTC().Format(consoleChatDayLayout))
+	}
+	return consoleChatID(ps, rec.Key)
+}
+
+// consoleChatID is the hex of the HMAC under the install salt of
+// "console-chat:" and what follows it.
 func consoleChatID(ps *Pseudonymizer, key string) string {
 	return strings.TrimPrefix(ps.Hash(consoleChatIDPrefix+key), pseudonymPrefix)
 }

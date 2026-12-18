@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 )
@@ -14,46 +15,57 @@ func TestOnlyAChannelChatConversationIsTitledAndOnlyOnce(t *testing.T) {
 	if got := conversationTitle(ask); got != want {
 		t.Fatalf("conversationTitle = %q, want %q", got, want)
 	}
+	// want is the title at the default switch (only open channels);
+	// private the title with titlePrivateChannels on.
 	for name, tc := range map[string]struct {
-		key, kind string
-		channel   bool
-		backend   string
-		want      string
+		key, kind     string
+		channel, open bool
+		backend       string
+		want, private string
 	}{
-		"slack channel":         {"slack:C1/1700000000.000100", "group", true, slackBackend, want},
-		"gchat space":           {"gchat:space/AAA/threads/t1", "group", true, gchatBackend, want},
-		"discord thread":        {"discord:g1/t1", "group", true, discordBackend, want},
-		"teams channel":         {"teams:19:abc/1", "group", true, teamsBackend, want},
-		"slack group DM (mpim)": {"slack:G1/1700000000.000100", "group", false, slackBackend, ""},
-		"gchat GROUP_CHAT":      {"gchat:space/GC1", "group", false, gchatBackend, ""},
-		"teams group chat":      {"teams:19:gc@thread.v2", "group", false, teamsBackend, ""},
-		"slack DM":              {"slack:D1/1700000000.000100", "dm", false, slackBackend, ""},
-		"DM marked a channel":   {"slack:D1/1700000000.000200", "dm", true, slackBackend, ""},
-		"gchat DM":              {"gchat:dm/AAA", "dm", false, gchatBackend, ""},
-		"console":               {"console:" + crTokenA, "dm", false, consoleBackend, ""},
-		"console as channel":    {"console:" + crTokenA, "group", true, consoleBackend, ""},
-		"trigger":               {"trigger:schedule/ns/nightly", "group", true, "trigger", ""},
-		"inject":                {"inject:run-1", "group", true, injectBackend, ""},
-		"a2a door":              {"a2a:ctx-1", "dm", false, a2aBackend, ""},
-		"door on chat key":      {"slack:C1/1", "group", true, injectBackend, ""},
-		"wrong chat prefix":     {"slack:C1/1", "group", true, gchatBackend, ""},
+		"slack public channel":   {"slack:C1/1700000000.000100", "group", true, true, slackBackend, want, want},
+		"slack private channel":  {"slack:G2/1700000000.000100", "group", true, false, slackBackend, "", want},
+		"gchat open space":       {"gchat:space/AAA/threads/t1", "group", true, true, gchatBackend, want, want},
+		"gchat private space":    {"gchat:space/BBB/threads/t1", "group", true, false, gchatBackend, "", want},
+		"discord thread":         {"discord:g1/t1", "group", true, false, discordBackend, "", want},
+		"teams standard channel": {"teams:19:abc/1", "group", true, true, teamsBackend, want, want},
+		"teams private channel":  {"teams:19:priv/1", "group", true, false, teamsBackend, "", want},
+		"slack group DM (mpim)":  {"slack:G1/1700000000.000100", "group", false, false, slackBackend, "", ""},
+		"gchat GROUP_CHAT":       {"gchat:space/GC1", "group", false, false, gchatBackend, "", ""},
+		"teams group chat":       {"teams:19:gc@thread.v2", "group", false, false, teamsBackend, "", ""},
+		"group DM marked open":   {"slack:G3/1700000000.000100", "group", false, true, slackBackend, "", ""},
+		"slack DM":               {"slack:D1/1700000000.000100", "dm", false, false, slackBackend, "", ""},
+		"DM marked a channel":    {"slack:D1/1700000000.000200", "dm", true, true, slackBackend, "", ""},
+		"gchat DM":               {"gchat:dm/AAA", "dm", false, false, gchatBackend, "", ""},
+		"console":                {"console:" + crTokenA, "dm", false, false, consoleBackend, "", ""},
+		"console as channel":     {"console:" + crTokenA, "group", true, true, consoleBackend, "", ""},
+		"trigger":                {"trigger:schedule/ns/nightly", "group", true, true, "trigger", "", ""},
+		"inject":                 {"inject:run-1", "group", true, true, injectBackend, "", ""},
+		"a2a door":               {"a2a:ctx-1", "dm", false, false, a2aBackend, "", ""},
+		"door on chat key":       {"slack:C1/1", "group", true, true, injectBackend, "", ""},
+		"wrong chat prefix":      {"slack:C1/1", "group", true, true, gchatBackend, "", ""},
 	} {
-		rec := &SessionRecord{Key: tc.key, Kind: tc.kind, Channel: tc.channel}
+		rec := &SessionRecord{Key: tc.key, Kind: tc.kind, Channel: tc.channel, Open: tc.open}
 		titleChatConversation(rec, tc.backend, ask)
 		if rec.Title != tc.want {
 			t.Errorf("%s: title %q, want %q", name, rec.Title, tc.want)
 		}
+		rec = &SessionRecord{Key: tc.key, Kind: tc.kind, Channel: tc.channel, Open: tc.open}
+		titleChatConversationAt(rec, tc.backend, ask, true)
+		if rec.Title != tc.private {
+			t.Errorf("%s, private channels titled: title %q, want %q", name, rec.Title, tc.private)
+		}
 	}
 
 	// Set once: a later ask keeps the first title.
-	rec := &SessionRecord{Key: "slack:C1/1", Kind: "group", Channel: true}
+	rec := &SessionRecord{Key: "slack:C1/1", Kind: "group", Channel: true, Open: true}
 	titleChatConversation(rec, slackBackend, ask)
 	titleChatConversation(rec, slackBackend, "something else entirely")
 	if rec.Title != want {
 		t.Errorf("after a second ask: title %q, want the first ask's %q", rec.Title, want)
 	}
 	// An ask that sanitizes to nothing leaves it for the next one.
-	rec = &SessionRecord{Key: "slack:C1/2", Kind: "group", Channel: true}
+	rec = &SessionRecord{Key: "slack:C1/2", Kind: "group", Channel: true, Open: true}
 	titleChatConversation(rec, slackBackend, "<https://example.com/x> <@U1>")
 	if rec.Title != "" {
 		t.Fatalf("an ask of a bare link and a mention titled %q", rec.Title)
@@ -72,12 +84,12 @@ func TestAGroupConversationIsTitledByItsFirstAdmittedAsk(t *testing.T) {
 	t.Parallel()
 	r := startRig(t)
 	conv := "discord:g1/t-title"
-	r.adapter.inbox <- InboundMessage{Conversation: conv, Kind: "group", Channel: true, AuthorID: "1001", MessageID: "m-0", Text: "stop"}
+	r.adapter.inbox <- InboundMessage{Conversation: conv, Kind: "group", Channel: true, Open: true, AuthorID: "1001", MessageID: "m-0", Text: "stop"}
 	rec := waitForRecord(t, r, conv, "the stop's record write", func(rec *SessionRecord) bool { return !rec.LastUserMessage.IsZero() })
 	if rec.Title != "" {
 		t.Fatalf("a stop with nothing running titled the conversation %q", rec.Title)
 	}
-	r.adapter.inbox <- InboundMessage{Conversation: conv, Kind: "group", Channel: true, AuthorID: "1001", MessageID: "m-1", Text: "how is the fleet? check every cluster"}
+	r.adapter.inbox <- InboundMessage{Conversation: conv, Kind: "group", Channel: true, Open: true, AuthorID: "1001", MessageID: "m-1", Text: "how is the fleet? check every cluster"}
 	r.awaitTask(t, "platform")
 	waitForRecord(t, r, conv, "the title from the first ask", func(rec *SessionRecord) bool { return rec.Title == "how is the fleet?" })
 }
@@ -87,7 +99,7 @@ func TestARefusedAskDoesNotTitleTheConversation(t *testing.T) {
 	r := startRig(t)
 	deleteCapBucket(t, r.url)
 	conv := "discord:g1/t-title-refused"
-	r.adapter.inbox <- InboundMessage{Conversation: conv, Kind: "group", Channel: true, AuthorID: "1001", MessageID: "m-1", Text: "do a thing"}
+	r.adapter.inbox <- InboundMessage{Conversation: conv, Kind: "group", Channel: true, Open: true, AuthorID: "1001", MessageID: "m-1", Text: "do a thing"}
 	// The refused turn's record write is its only one, after the refusal.
 	rec := waitForRecord(t, r, conv, "the refused turn's record write", func(rec *SessionRecord) bool { return !rec.LastUserMessage.IsZero() })
 	if len(rec.Tasks) != 0 {
@@ -104,9 +116,9 @@ func TestADMIsNeverTitled(t *testing.T) {
 	ctx := context.Background()
 	dm, group := "discord:dm/c-title", "discord:g1/t-title-beside"
 	r.adapter.inbox <- InboundMessage{Conversation: dm, Kind: "dm", AuthorID: "1001", MessageID: "m-1", Text: "my private question about payroll"}
-	r.adapter.inbox <- InboundMessage{Conversation: group, Kind: "group", Channel: true, AuthorID: "1001", MessageID: "m-2", Text: "a group question"}
-	// The group conversation beside it is titled, so the turn path ran.
-	waitForRecord(t, r, group, "the group's title", func(rec *SessionRecord) bool { return rec.Title == "a group question" })
+	r.adapter.inbox <- InboundMessage{Conversation: group, Kind: "group", Channel: true, Open: true, AuthorID: "1001", MessageID: "m-2", Text: "a group question"}
+	// The open channel conversation beside it is titled, so the turn path ran.
+	waitForRecord(t, r, group, "the channel's title", func(rec *SessionRecord) bool { return rec.Title == "a group question" })
 	waitForRecord(t, r, dm, "the DM's task", func(rec *SessionRecord) bool { return len(rec.Tasks) == 1 })
 	deadline := time.Now().Add(time.Second)
 	for time.Now().Before(deadline) {
@@ -129,8 +141,8 @@ func TestAGroupDMIsNeverTitled(t *testing.T) {
 	ctx := context.Background()
 	gdm, channel := "discord:g1/t-group-dm", "discord:g1/t-channel"
 	r.adapter.inbox <- InboundMessage{Conversation: gdm, Kind: "group", AuthorID: "1001", MessageID: "m-1", Text: "our private plans"}
-	r.adapter.inbox <- InboundMessage{Conversation: channel, Kind: "group", Channel: true, AuthorID: "1001", MessageID: "m-2", Text: "a channel question"}
-	waitForRecord(t, r, channel, "the channel's title", func(rec *SessionRecord) bool { return rec.Title == "a channel question" && rec.Channel })
+	r.adapter.inbox <- InboundMessage{Conversation: channel, Kind: "group", Channel: true, Open: true, AuthorID: "1001", MessageID: "m-2", Text: "a channel question"}
+	waitForRecord(t, r, channel, "the channel's title", func(rec *SessionRecord) bool { return rec.Title == "a channel question" && rec.Channel && rec.Open })
 	waitForRecord(t, r, gdm, "the group DM's task", func(rec *SessionRecord) bool { return len(rec.Tasks) == 1 })
 	deadline := time.Now().Add(time.Second)
 	for time.Now().Before(deadline) {
@@ -142,5 +154,92 @@ func TestAGroupDMIsNeverTitled(t *testing.T) {
 			t.Fatalf("a group DM was titled %q (channel %v)", rec.Title, rec.Channel)
 		}
 		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+// A title is the ask with the credential shapes the answer scrubber knows
+// taken out, whatever the sanitizer does to them.
+func TestAChatTitleCarriesNoCredential(t *testing.T) {
+	for name, tc := range map[string]struct{ ask, secret string }{
+		"AWS access key": {"why does AKIAIOSFODNN7EXAMPLE fail to list buckets? it worked", "AKIAIOSFODNN7EXAMPLE"},
+		"GitHub token":   {"is ghp_abcdefghijklmnopqrstuvwxyz0123456789 still valid? asking for CI", "ghp_abcdefghijklmnopqrstuvwxyz0123456789"},
+		"bearer string":  {"curl with Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ4In0.c2lnbmF0dXJlc2lnbmF0dXJl returns 401?", "eyJhbGciOiJIUzI1NiJ9"},
+	} {
+		rec := &SessionRecord{Key: "slack:C1/1", Kind: "group", Channel: true, Open: true}
+		titleChatConversation(rec, slackBackend, tc.ask)
+		if rec.Title == "" {
+			t.Errorf("%s: no title at all", name)
+		}
+		if strings.Contains(rec.Title, tc.secret) {
+			t.Errorf("%s: title %q holds the credential", name, rec.Title)
+		}
+	}
+	// A title with nothing to take out is the sanitizer's alone.
+	if got := chatTitleOf("restart the canary in prod"); got != "restart the canary in prod" {
+		t.Errorf("a plain ask became %q", got)
+	}
+}
+
+// Through the turn path, a click on an option and a message action start a
+// task but title nothing: their text is a button's, or someone else's
+// message quoted.
+func TestAClickOrAMessageActionDoesNotTitle(t *testing.T) {
+	t.Parallel()
+	r := startRig(t)
+	for _, msg := range []InboundMessage{
+		{Conversation: "discord:g1/t-click", Click: true, Text: "Restart the pod"},
+		{Conversation: "discord:g1/t-shortcut", Shortcut: true, Text: "about this message: the build broke"},
+	} {
+		msg.Kind, msg.Channel, msg.Open, msg.AuthorID, msg.MessageID = "group", true, true, "1001", "m-"+msg.Conversation
+		r.adapter.inbox <- msg
+		rec := waitForRecord(t, r, msg.Conversation, "the task of "+msg.Conversation, func(rec *SessionRecord) bool { return len(rec.Tasks) == 1 })
+		// The record write after the task is routeTurn's last; poll past it.
+		deadline := time.Now().Add(time.Second)
+		for time.Now().Before(deadline) {
+			if rec.Title != "" {
+				t.Fatalf("%s was titled %q", msg.Conversation, rec.Title)
+			}
+			time.Sleep(100 * time.Millisecond)
+			var err error
+			if rec, err = r.g.reg.Get(context.Background(), msg.Conversation); err != nil || rec == nil {
+				t.Fatalf("read %s: %v", msg.Conversation, err)
+			}
+		}
+	}
+}
+
+// "/new" on a conversation whose session opt-in it keeps carries where the
+// adapter placed it, and not its title.
+func TestKeepOptInCarriesTheChannelMarks(t *testing.T) {
+	t.Parallel()
+	r := startRig(t)
+	ctx := context.Background()
+	old := &SessionRecord{Key: "slack:C9/1", Kind: "group", Channel: true, Open: true, Title: "old title", SessionRouted: true, Addressee: "chat-abc", Profile: sessionProfile}
+	r.g.keepOptIn(ctx, old)
+	rec, err := r.g.reg.Get(ctx, old.Key)
+	if err != nil || rec == nil {
+		t.Fatalf("the kept record: %v %v", rec, err)
+	}
+	if !rec.Channel || !rec.Open || rec.Title != "" {
+		t.Errorf("kept record: channel %v open %v title %q, want the marks and no title", rec.Channel, rec.Open, rec.Title)
+	}
+}
+
+// noteChannel: a message that places the conversation marks it a channel for
+// good and says whether it is open now; one that places nothing changes
+// neither.
+func TestNoteChannelFollowsTheAdaptersWord(t *testing.T) {
+	rec := &SessionRecord{}
+	noteChannel(rec, InboundMessage{Channel: true, Open: true})
+	if !rec.Channel || !rec.Open {
+		t.Fatalf("after an open channel's message: %+v", rec)
+	}
+	noteChannel(rec, InboundMessage{Click: true})
+	if !rec.Channel || !rec.Open {
+		t.Fatalf("a click changed the marks: %+v", rec)
+	}
+	noteChannel(rec, InboundMessage{Channel: true})
+	if !rec.Channel || rec.Open {
+		t.Fatalf("after the channel was made private: %+v", rec)
 	}
 }

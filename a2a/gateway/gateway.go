@@ -266,10 +266,11 @@ func (g *Gateway) startFresh(ctx context.Context, rec *SessionRecord, promptID s
 // keepOptIn re-creates what startFresh's delete took with the record and the
 // next message's mint would not put back: a "/session" opt-in where the default
 // route is not the session route, and a console conversation's owner (#9208),
-// whatever the route. The fresh record carries those and a new context, and
-// nothing else; without an owner kept, the next verified turn on the key, by
-// anyone, would own it. A record a racing message minted first is left as it
-// is.
+// whatever the route. The fresh record carries those, the conversation's kind
+// and where its adapter placed it (Channel, Open), and a new context, and
+// nothing else: not its title, which the next qualifying ask sets again.
+// Without an owner kept, the next verified turn on the key, by anyone, would
+// own it. A record a racing message minted first is left as it is.
 func (g *Gateway) keepOptIn(ctx context.Context, old *SessionRecord) {
 	keepRoute := old.SessionRouted && !(g.spawner != nil && g.cfg.DefaultAddressee == RouteSession)
 	if !keepRoute && old.Owner == nil {
@@ -281,6 +282,7 @@ func (g *Gateway) keepOptIn(ctx context.Context, old *SessionRecord) {
 		Addressee:    g.cfg.DefaultAddressee,
 		Kind:         old.Kind,
 		Channel:      old.Channel,
+		Open:         old.Open,
 		LastActivity: time.Now().UTC(),
 		Owner:        old.Owner,
 	}
@@ -2008,9 +2010,7 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 	}
 	rec.LastActivity = time.Now().UTC()
 	rec.LastUserMessage = rec.LastActivity
-	if msg.Channel {
-		rec.Channel = true
-	}
+	noteChannel(rec, msg)
 
 	rosterIDs, rosterComplete, err := g.adapter.Roster(msg.Conversation)
 	if err != nil {
@@ -4683,11 +4683,12 @@ func (g *Gateway) startTask(ctx context.Context, rec *SessionRecord, msg Inbound
 		// A structured confirm action only: free text never sets it.
 		ChangeRequested: msg.Intent == IntentConfirm,
 	})
-	// A group chat conversation takes its title from the first ask that
+	// A channel chat conversation takes its title from the first ask that
 	// started a task, once the submission is on the bus: a turn refused on
 	// the way (by the router, a tier, the cap or a failed mint) titles
-	// nothing. A click's text is a button's, not an ask.
-	if taskID != "" && !msg.Click {
+	// nothing. A click's text is a button's, and a message action's is
+	// someone else's message quoted, not an ask.
+	if taskID != "" && !msg.Click && !msg.Shortcut {
 		titleChatConversation(rec, backend, msg.Text)
 	}
 	return taskID

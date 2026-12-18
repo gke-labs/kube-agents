@@ -190,6 +190,9 @@ const (
 	// gchatSpaceTypeSpace is a named space's spaceType. The legacy type
 	// ROOM covers a space and a group chat alike, so it places nothing.
 	gchatSpaceTypeSpace = "SPACE"
+	// gchatAccessDiscoverable is the accessState of a space anyone in the
+	// organization can find and join.
+	gchatAccessDiscoverable = "DISCOVERABLE"
 )
 
 // verifiedByFor names the mechanism that checked the requester at ingress
@@ -309,6 +312,12 @@ type gchatSpace struct {
 	Type                string `json:"type"`
 	SpaceType           string `json:"spaceType"`
 	SpaceThreadingState string `json:"spaceThreadingState"`
+	// AccessSettings says whether a space is discoverable to the
+	// organization; an event that leaves it out says nothing, and the
+	// space is not taken as open (InboundMessage.Open).
+	AccessSettings struct {
+		AccessState string `json:"accessState"`
+	} `json:"accessSettings"`
 }
 
 type gchatSender struct {
@@ -1515,6 +1524,7 @@ func (a *GoogleChatAdapter) classify(ev *gchatEvent) (InboundMessage, string) {
 		Conversation: gchatConversationID(ev.Space.Name, thread, kind),
 		Kind:         kind,
 		Channel:      ev.Space.SpaceType == gchatSpaceTypeSpace,
+		Open:         ev.Space.SpaceType == gchatSpaceTypeSpace && ev.Space.AccessSettings.AccessState == gchatAccessDiscoverable,
 		AuthorID:     sender.Email,
 		MessageID:    ev.Message.Name,
 		TopLevel:     kind == sessionKindDM && thread != "" && !ev.Message.ThreadReply,
