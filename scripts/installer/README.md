@@ -648,7 +648,8 @@ regenerates.
 `PLATFORM_AGENT_SIZING_PROFILE` is the `PlatformAgent`'s `spec.deployment.sizingProfile` preset
 (`auto`, `small`, `medium`, or `fleet`). Empty takes `DEFAULT_PLATFORM_AGENT_SIZING_PROFILE`
 (`auto`), which lets the operator step the credential proxy, `agent-api-auth` sidecar and
-shell sandbox up at 10 and 25 clusters under `ResourceQuota` and `LimitRange` admission checks.
+shell sandbox up as the fleet grows, under `ResourceQuota` and `LimitRange` admission checks
+(the thresholds are the tier table in `docs/site/src/content/docs/deploy/fleet-sizing.md`).
 Both `install.sh` (`--sizing-profile`; `--menu` refuses `--sizing-profile` and reads
 `PLATFORM_AGENT_SIZING_PROFILE` from `install.env`) and `upgrade.sh` (`--sizing-profile` across
 `--plan`, `full` and `harness`; `--upgrade-mode=operator` refuses `--sizing-profile`) validate it,

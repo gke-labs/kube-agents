@@ -868,7 +868,7 @@ Flags for AI Agents & Automation:
                                 namespace, so changing it is for CI and second installs
   --sizing-profile=PROFILE      PlatformAgent spec.deployment.sizingProfile preset:
                                 auto | small | medium | fleet (default: auto, which
-                                promotes at 10 and 25 clusters when namespace quota
+                                promotes as the fleet grows when namespace quota
                                 allows)
   --model-provider=PROVIDER     Model provider: gemini | vertex_ai | anthropic | openai |
                                 openai_compatible (a server speaking the OpenAI chat

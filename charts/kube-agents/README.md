@@ -1260,8 +1260,9 @@ predates the field.
 `platformAgent.deployment.sizingProfile` picks the preset the credential proxy,
 the `agent-api-auth` sidecar and the shell container start from, forwarded to the
 CR's `spec.deployment.sizingProfile` when set: `small` (the operator's defaults,
-and what an unset value means), `medium`, `fleet`, or `auto`, which sets a cluster-count
-floor (`medium` at 10, `fleet` at 25), promotes proactively when sustained utilization
+and what an unset value means), `medium`, `fleet`, or `auto`, which sets a floor from the
+fleet's shape (clusters, nodes, node pools, controllers, pods and open remediation pull
+requests; the sizing guide's tier table has the thresholds), promotes proactively when sustained utilization
 hits 75%, steps back on quota refusal or unschedulable surge pods, and steps down one
 tier at a time when shrinking dimensions remain at or below 55% of the lower row. The
 [`spec.deployment` section of the CRD reference](https://gke-labs.github.io/kube-agents/operator/platformagent-crd/#specdeployment)
