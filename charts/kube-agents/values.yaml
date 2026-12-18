@@ -2005,8 +2005,10 @@ platformAgent:
     # The preset the credential proxy, the agent-api-auth sidecar and the shell
     # container start from, forwarded to the CR as spec.deployment.sizingProfile
     # when set: small (the operator's defaults, and what an unset value means),
-    # medium, fleet, or auto, which sets a cluster-count floor (medium at 10
-    # clusters, fleet at 25) and steps up on sustained utilization (>= 75% for 5m)
+    # medium, fleet, or auto, which sets a floor from the fleet's shape
+    # (clusters, nodes, node pools, controllers, pods and open remediation pull
+    # requests; the sizing guide's tier table has the thresholds) and steps up on
+    # sustained utilization (>= 75% for 5m)
     # or steps down one tier at a time to the floor (<= 55% for 25m after a
     # 30m cooldown). Only auto enables active-standby RollingUpdate on
     # credential-proxy (default and fixed profiles keep Recreate). Under auto the

@@ -2214,7 +2214,7 @@ func (r *PlatformAgentReconciler) sizingAutoRequeue(agent *agentv1alpha1.Platfor
 // so the status is the record of what the pods run even when a later step of
 // the pass fails. An explicit profile sets its tier and manual trigger state.
 // Under auto, tier selection starts from the active/latched tier, enforces the
-// cluster-count floor, promotes to the lowest relieving tier when sustained
+// fleet-shape floor, promotes to the lowest relieving tier when sustained
 // utilization hits sizingStepUpThresholdPct, and steps down one tier at a time
 // after sizingTransitionCooldown when strictly shrinking observed dimensions
 // stay at or below sizingStepDownThresholdPct of tier - 1. Quota/LimitRange
