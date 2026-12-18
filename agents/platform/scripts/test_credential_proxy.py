@@ -6659,6 +6659,123 @@ class SnapshotRouteTest(unittest.TestCase):
                 self.assertEqual(refusal, (status, payload.get("code")))
                 self.assertEqual(([], [], []), (self.git, self.refreshed, self.minted))
 
+    NOT_MANAGED = (
+        HTTPStatus.FORBIDDEN,
+        {
+            "error": "this repository is not one the agent manages; register it in the gitops-state ConfigMap first",
+            "code": "REPOSITORY_NOT_MANAGED",
+        },
+    )
+
+    def post_verb(self, verb, body, principal=None, planner="", broker=None):
+        handler = CredentialProxyHandler.__new__(CredentialProxyHandler)
+        if principal is not None:
+            handler.principal = principal
+        handler.planner_profile = planner
+        handler.vcs = broker or self.broker()
+        handler.executor = self.executor
+        handler.max_request_bytes = 1 << 20
+        encoded = json.dumps(body).encode()
+        handler.headers = {"Content-Length": str(len(encoded))}
+        handler.rfile = io.BytesIO(encoded)
+        handler.path = f"/v1/vcs/{verb}"
+        replies = []
+        handler._json = lambda status, payload: replies.append((status, payload))
+        handler._handle_vcs_post()
+        return replies[0]
+
+    def forget_the_calls(self):
+        self.git.clear()
+        self.refreshed.clear()
+        self.minted.clear()
+
+    def test_a_role_selected_snapshot_runs_the_verb_with_the_roles_it_is_served_for(self):
+        # The dispatch hands a role-selected `snapshot` the roles that it
+        # serves such a caller for: managed, context and unregistered. Through
+        # the real dispatch and the real verb, for the shell and for a caller
+        # with no role: each role of the set presents the credential of that
+        # role, and lists that the verb cannot read are read as unregistered.
+        shell = credential_proxy.Principal(
+            workload="system:serviceaccount:ns:agent", uid="u", groups=(), role=credential_proxy.CALLER_ROLE_SHELL
+        )
+        body = {"repository": "https://github.com/acme/infra"}
+        key, repository = "github:github.com/acme/infra", ("github", "acme/infra")
+        basic = base64.b64encode(b"x-access-token:minted-read-token").decode("ascii")
+        read_config = (("http.https://github.com/.extraheader", f"AUTHORIZATION: basic {basic}"), self.HELPER_CLEARED)
+        for case, principal in (("the shell", shell), ("a caller with no role", None)):
+            for role, managed, context, readable, config, refreshed, minted in (
+                ("managed", {key}, set(), True, (), [repository], []),
+                ("context", set(), {key}, True, read_config, [], [repository]),
+                ("unregistered", set(), set(), True, (self.HELPER_CLEARED,), [], []),
+                ("lists that cannot be read", {key}, set(), False, (self.HELPER_CLEARED,), [], []),
+            ):
+                with self.subTest(case=case, role=role):
+                    self.forget_the_calls()
+                    self.managed, self.context, self.lists_readable = managed, context, readable
+                    status, payload = self.post_verb("snapshot", body, principal)
+                    self.assert_reached_the_clone(status, payload)
+                    self.assertEqual((config, refreshed, minted), (self.clone_config(), self.refreshed, self.minted))
+            # The verb holds the role that it reads to that set. The project
+            # role is outside it: the answer is the refusal of `clone` for an
+            # unregistered repository, and no credential is made current and
+            # no git command runs.
+            with self.subTest(case=case, role="project"):
+                self.forget_the_calls()
+                self.managed, self.context, self.lists_readable = {key}, set(), True
+                with mock.patch.object(credential_proxy, "repository_role", return_value=credential_proxy.ROLE_PROJECT):
+                    answer = self.post_verb("snapshot", body, principal)
+                self.assertEqual(self.NOT_MANAGED, answer)
+                self.assertEqual(([], [], []), (self.git, self.refreshed, self.minted))
+
+    def test_a_clone_runs_the_verb_with_the_roles_the_caller_is_admitted_for(self):
+        # The dispatch hands `clone` the roles that it admits the caller for:
+        # managed, and project when project_read_refusal admits the caller.
+        # Through the real dispatch and the real verb.
+        planner = "project-planner"
+        shell = credential_proxy.Principal(
+            workload="system:serviceaccount:ns:agent", uid="u", groups=(), role=credential_proxy.CALLER_ROLE_SHELL
+        )
+
+        def profile(name):
+            task = types.SimpleNamespace(task="task-1", expires=4_000_000_000, permits=frozenset(), profile=name)
+            return credential_proxy.Principal(
+                workload="w", uid="u", role=credential_proxy.CALLER_ROLE_PROFILE, pod="p", pod_uid="u", task=task
+            )
+
+        the_planner = "the planner's profile"
+        callers = (
+            ("the shell", shell),
+            ("a caller with no role", None),
+            ("another profile", profile("cluster-a")),
+            (the_planner, profile(planner)),
+        )
+        body = {"repository": "https://github.com/acme/infra"}
+        repository = ("github", "acme/infra")
+        self.managed = {"github:github.com/acme/infra"}
+        # A managed repository rides the managed credential for each caller.
+        for case, principal in callers:
+            with self.subTest(case=case, role="managed"):
+                self.forget_the_calls()
+                status, payload = self.post_verb("clone", body, principal, planner)
+                self.assert_reached_the_clone(status, payload)
+                self.assertEqual(([repository], []), (self.refreshed, self.minted))
+        # The verb holds the role that it reads to that set. For the planner's
+        # profile the project role is in the set, and the clone rides the
+        # read-only credential. For each other caller the answer is the
+        # refusal of an unregistered repository, and no credential is made
+        # current and no git command runs.
+        for case, principal in callers:
+            with self.subTest(case=case, role="project"):
+                self.forget_the_calls()
+                with mock.patch.object(credential_proxy, "repository_role", return_value=credential_proxy.ROLE_PROJECT):
+                    status, payload = self.post_verb("clone", body, principal, planner)
+                if case == the_planner:
+                    self.assert_reached_the_clone(status, payload)
+                    self.assertEqual(([], [repository]), (self.refreshed, self.minted))
+                else:
+                    self.assertEqual(self.NOT_MANAGED, (status, payload))
+                    self.assertEqual(([], [], []), (self.git, self.refreshed, self.minted))
+
     def gitlab_only(self):
         token = self.base / "token"
         token.write_text("glpat-SENTINEL-must-never-appear")
