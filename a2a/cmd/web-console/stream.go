@@ -260,7 +260,7 @@ func (s *server) streamFailure(streamCtx context.Context, err error, sid string)
 // openTurnStream starts a streamed turn. An error status arrives before the
 // stream starts, as JSON, and maps to the same errors runTurn returns.
 func (s *server) openTurnStream(ctx context.Context, sid, msg string) (*http.Response, error) {
-	resp, err := s.hermes(ctx, http.MethodPost, "/api/sessions/"+url.PathEscape(sid)+"/chat/stream", map[string]string{"message": msg})
+	resp, err := s.hermesPersonTurn(ctx, "/api/sessions/"+url.PathEscape(sid)+"/chat/stream", map[string]string{"message": msg})
 	if err != nil {
 		return nil, err
 	}

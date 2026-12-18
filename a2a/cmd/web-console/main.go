@@ -104,6 +104,14 @@ const (
 	defaultListenPort = "8080"
 	defaultHermesURL  = "http://127.0.0.1:8642"
 
+	// personTurnHeader marks a turn a person typed in the console. The
+	// gateway's API server counts a session chat turn as a person's inbound
+	// message only when it carries this header (apply_api_inbound_count.py),
+	// so the triage daemon and other machine posters on the same route never
+	// count. Self-asserted, like the gateway's other kube-agents headers.
+	personTurnHeader = "X-Kube-Agents-Person-Turn"
+	personTurnSource = "web-console"
+
 	envListenPort   = "PORT"
 	envHermesURL    = "HERMES_URL"
 	envAPIServerKey = "API_SERVER_KEY"
@@ -1255,7 +1263,7 @@ func (s *server) runTurn(ctx context.Context, sid, msg string) (string, error) {
 		beforeID = latest[len(latest)-1].ID
 	}
 
-	resp, err := s.hermes(ctx, http.MethodPost, "/api/sessions/"+url.PathEscape(sid)+"/chat", map[string]string{"message": msg})
+	resp, err := s.hermesPersonTurn(ctx, "/api/sessions/"+url.PathEscape(sid)+"/chat", map[string]string{"message": msg})
 	if err != nil {
 		return "", err
 	}
@@ -1506,6 +1514,15 @@ func isTerminalKanbanStatus(status string) bool {
 
 // hermes sends one request to the gateway with the API key attached.
 func (s *server) hermes(ctx context.Context, method, path string, body any) (*http.Response, error) {
+	return s.hermesWithHeader(ctx, method, path, body, nil)
+}
+
+// hermesPersonTurn posts a turn a person typed, marked with personTurnHeader.
+func (s *server) hermesPersonTurn(ctx context.Context, path string, body any) (*http.Response, error) {
+	return s.hermesWithHeader(ctx, http.MethodPost, path, body, http.Header{personTurnHeader: {personTurnSource}})
+}
+
+func (s *server) hermesWithHeader(ctx context.Context, method, path string, body any, header http.Header) (*http.Response, error) {
 	var reader io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
@@ -1520,6 +1537,11 @@ func (s *server) hermes(ctx context.Context, method, path string, body any) (*ht
 	}
 	if body != nil {
 		req.Header.Set("Content-Type", contentTypeJSON)
+	}
+	for name, values := range header {
+		for _, value := range values {
+			req.Header.Add(name, value)
+		}
 	}
 	if s.cfg.APIServerKey != "" {
 		req.Header.Set("Authorization", bearerPrefix+s.cfg.APIServerKey)
