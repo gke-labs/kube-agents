@@ -763,6 +763,16 @@ class SameNamedClustersTests(unittest.TestCase):
         self.assertEqual(self.posture(selected), inv.SCAN_SCOPE_LINE)
         self.assert_unchanged_for_the_worker(extracted, out, selected)
 
+    def test_two_coverage_rows_for_one_cluster_are_in_full_only_when_both_are(self):
+        # A cluster with its own card that the sweep audited too gets a row from each.
+        def row(scanned):
+            return {"project": "acme", "location": self.EU, "cluster": "prod", inv.SCANNED_IN_FULL: scanned}
+
+        for rows in ([row(False), row(True)], [row(True), row(False)]):
+            with self.subTest(rows=rows):
+                self.assertEqual(inv.cluster_list([], rows), [row(False)])
+        self.assertEqual(inv.cluster_list([], [row(True), row(True)]), [row(True)])
+
     def test_every_location_scanned_in_full_sends_the_complete_mark(self):
         self.two_prods("yes", "yes")
         self.extract()
