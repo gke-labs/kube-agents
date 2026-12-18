@@ -2464,6 +2464,22 @@ def cleanup_old_records(conn: sqlite3.Connection) -> None:
         logger.error(f"Failed to clean up old DB records: {exc}")
 
 
+_INSERT_INTERCEPTED_EVENT = (
+    "INSERT INTO intercepted_events "
+    "(cluster, namespace, workload, object_uid, object_kind, reason, message, severity, "
+    "occurrences, notified, session_id, duplicate_of, fold_key, workload_key, pull_request) "
+    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+)
+# The triage gate's admitted row: the same columns and its gate state, in one write.
+_INSERT_GATE_ADMITTED_EVENT = (
+    "INSERT INTO intercepted_events "
+    "(cluster, namespace, workload, object_uid, object_kind, reason, message, severity, "
+    "occurrences, notified, session_id, duplicate_of, fold_key, workload_key, pull_request, "
+    "triage_route, triage_state, gate_fingerprint, gate_record) "
+    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+)
+
+
 def record_intercepted_event(
     cluster: str,
     namespace: str,
@@ -2527,38 +2543,33 @@ def record_intercepted_event(
     leaves the row itself unbounded, and the row is what the shared session PVC
     has to hold once a storm is writing one per sighting.
     """
-    columns = (
-        "cluster, namespace, workload, object_uid, object_kind, reason, message, severity, "
-        "occurrences, notified, session_id, duplicate_of, fold_key, workload_key, pull_request"
+    values = (
+        cluster,
+        namespace,
+        workload,
+        object_uid,
+        object_kind,
+        reason,
+        message[:LEDGER_MESSAGE_MAX_CHARS],
+        severity,
+        int(occurrences),
+        1 if notified else 0,
+        session_id,
+        duplicate_of,
+        fold_key,
+        workload_key,
+        pull_request,
     )
-    gate_values: tuple = ()
-    if gate is not None:
-        columns += ", triage_route, triage_state, gate_fingerprint, gate_record"
-        gate_values = (TRIAGE_ROUTE_WATCHER, TRIAGE_STATE_GATE_ALLOWED, gate.fingerprint, gate.record)
     try:
         with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=5.0)) as conn:
             with conn:
-                cursor = conn.execute(
-                    f"INSERT INTO intercepted_events ({columns}) VALUES ({', '.join('?' * (15 + len(gate_values)))})",
-                    (
-                        cluster,
-                        namespace,
-                        workload,
-                        object_uid,
-                        object_kind,
-                        reason,
-                        message[:LEDGER_MESSAGE_MAX_CHARS],
-                        severity,
-                        int(occurrences),
-                        1 if notified else 0,
-                        session_id,
-                        duplicate_of,
-                        fold_key,
-                        workload_key,
-                        pull_request,
-                        *gate_values,
-                    ),
-                )
+                if gate is None:
+                    cursor = conn.execute(_INSERT_INTERCEPTED_EVENT, values)
+                else:
+                    cursor = conn.execute(
+                        _INSERT_GATE_ADMITTED_EVENT,
+                        (*values, TRIAGE_ROUTE_WATCHER, TRIAGE_STATE_GATE_ALLOWED, gate.fingerprint, gate.record),
+                    )
                 return cursor.lastrowid
     except Exception as exc:
         logger.error(f"Failed to record intercepted event for {namespace}/{workload}: {exc}")
