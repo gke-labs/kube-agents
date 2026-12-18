@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Report a newer release of the tool pins of the image Dockerfiles, with a patch file.
+"""Report a newer release of the tool pins of the image Dockerfiles and of Go, with a patch file.
 
 The tools are helm, yq and tofu (`deploy/sandbox/Dockerfile`) and gh
 (`deploy/docker/Dockerfile`). gh has five `ARG` lines: a version, the sha256
@@ -72,6 +72,28 @@ image-pin-report.yml reads with no credential. A version counts when it is a ver
 that the install line of the Dockerfile names (`595.0.0-0`). The index has no
 publish time, so the cooldown does not apply to gcloud: a newer version shows
 at once.
+
+The row `go` is the Go of the `toolchain` line of each go.mod (GO_MOD_FILES)
+and the pin of the Go builder image, `golang` of `images.json`, whose tag names
+the same patch. It is no tool of an `ARG` line, and the data for the issues
+never holds it. Its release list is the release history of go.dev
+(GO_RELEASES_URL), which gives the day of each release; the cooldown counts
+from the end of that day. The time that the Go module proxy gives for a
+toolchain is some days before the release, so it is not the clock. The cooldown
+is for the release of Go and not for the digest: upstream builds a tag again
+when packages of its base get fixes, and the bump takes the digest that the tag
+has at the read. When a newer
+patch can move, the script reads the tag of that patch from the tag page of
+Docker Hub (GO_TAG_URL), which gives the digest of the tag, and the manifest of
+that digest from mirror.gcr.io (GO_MIRROR_URL), the mirror that the presubmit
+build pulls `golang` from; the sha256 of that manifest must be the digest. A
+tag that is not there, or a digest that the mirror does not serve, shows as
+"not checked". So does a tree whose Go the script cannot read: a go.mod with no
+`toolchain` line, two Go versions, or a builder tag that names no patch with a
+digest. Each read is anonymous. The patch then holds the whole bump: the
+`toolchain` line of each go.mod, and the tag with its digest in each file that
+holds it (GO_PIN_FILES). The patch never moves a `*_MIN_GO_VERSION` line of a
+Dockerfile or a `_GO_FLOOR` constant of a test: a person raises a floor.
 
 kubectl is not in the patch: it has three copies, and a version change needs a
 cost table that a person measures. The report reads the copy of
@@ -289,6 +311,10 @@ PUBLISHED_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 DAY_FORMAT = "%Y-%m-%d"
 # The only scheme of a download, also after a redirect.
 DOWNLOAD_SCHEME = "https"
+# The header that each download sends: any media type. urllib sends no `Accept` header by
+# itself, and a registry answers such a request for the manifest of an image index with
+# status 404 (the read of GO_MIRROR_URL).
+ACCEPT_ANY = ("Accept", "*/*")
 # The time limit of one step of a download (connect, one read), and of one
 # whole download. A download takes seconds; the limits are a backstop.
 SOCKET_TIMEOUT_SECONDS = 60
@@ -332,10 +358,89 @@ SOURCE_FILE_SUMS = " The sum of each arch is the sha256 of `{file}` in `{checksu
 SOURCE_LICENSE_SUM = " `{arg}` is the sha256 of the license text of that repository at the tag `{tag}`."
 SOURCE_LINE = " `{version}` is a patch release on the line of the pin."
 NO_VALUE = "—"
+# The name of the row of Go. It is no entry of TOOLS: its pin is no `ARG` line of one
+# Dockerfile, and the data for the issues never holds it.
+GO_ROW = "go"
+# Each go.mod of the tree. The row of Go needs one `toolchain` line in each, all with one
+# Go; tests/test_go_toolchain_floor.py holds the go.mod files to one selected Go.
+# scripts/test_tool_pin_report.py holds this list to the tree.
+GO_MOD_FILES = (
+    "a2a/go.mod",
+    "deploy/github-token-minter/go.mod",
+    "hack/chart-release-size/go.mod",
+    "hack/ghes-proxy/go.mod",
+    "hack/licenses/go.mod",
+    "k8s-api-proxy/go.mod",
+    "k8s-operator/go.mod",
+    "kube-proxy/go.mod",
+    "mocks/fleet/go.mod",
+)
+# The `toolchain` line of a go.mod, and the line that the patch writes.
+GO_TOOLCHAIN_RE = re.compile(r"^toolchain go(\S+)$", re.MULTILINE)
+GO_TOOLCHAIN_LINE = "toolchain go{version}"
+# The inventory of the images, the key of its list, and the name of its entry for the Go
+# builder image. The `tag` of that entry is the pin text: a tag and the digest of the tag.
+GO_INVENTORY = "images.json"
+GO_INVENTORY_LIST = "images"
+GO_BUILDER_IMAGE = "golang"
+# Each file that holds the pin text of the Go builder image: the inventory, each Dockerfile
+# that builds with that image, and the generated page of the images.
+# scripts/test_tool_pin_report.py holds this list to the tree.
+GO_PIN_FILES = (
+    GO_INVENTORY,
+    "a2a/Dockerfile.authcallout",
+    "a2a/Dockerfile.dispatcher",
+    "a2a/Dockerfile.gateway",
+    "a2a/Dockerfile.hermes-bridge",
+    "a2a/Dockerfile.teams-inbound",
+    "a2a/Dockerfile.tools",
+    "a2a/Dockerfile.verifier",
+    "a2a/Dockerfile.web-console",
+    "a2a/Dockerfile.worker",
+    "deploy/docker/Dockerfile",
+    "deploy/github-token-minter/Dockerfile",
+    "deploy/k8s-api-proxy/Dockerfile",
+    "deploy/kube-proxy/Dockerfile",
+    "deploy/sandbox/Dockerfile",
+    "docs/site/src/content/docs/deploy/docker-images.md",
+    "hack/ghes-proxy/Dockerfile",
+    "k8s-operator/Dockerfile",
+    "mocks/fleet/Dockerfile",
+)
+# The digest of an image as a registry names it.
+DIGEST_PREFIX = "sha256:"
+DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}")
+# The pin text of the Go builder image: a Go patch, the suffix of the tag, and the digest of
+# the tag. The suffix has no part, one (`-alpine`) or more (`-bookworm-slim`); each part
+# starts with a letter, as in a version tag of scripts/image_pin_report.py. The suffix stays
+# in a bump.
+GO_PIN_RE = re.compile(rf"({NUMBER}(?:\.{NUMBER}){{2}})((?:-[A-Za-z][A-Za-z0-9.]*)*)@({DIGEST_RE.pattern})")
+GO_PIN_TEXT = "{version}{suffix}@{digest}"
+# The release history of Go, a page of go.dev. Each release has an anchor with its name,
+# then its name again and the day of the release (UTC has no part in it: the page gives a day).
+GO_RELEASES_URL = "https://go.dev/doc/devel/release"
+GO_RELEASE_RE = re.compile(rf'id="go({NUMBER}(?:\.{NUMBER})+)">\s*go\1\s*\(released ([0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}})\)')
+# The tag page of the Go builder image on Docker Hub: JSON with the `name` of the tag and the
+# `digest` of the tag. The read needs no token and is no pull of the registry.
+GO_TAG_URL = "https://hub.docker.com/v2/repositories/library/golang/tags/{tag}"
+GO_TAG_NAME_FIELD = "name"
+GO_TAG_DIGEST_FIELD = "digest"
+# The manifest of a digest of the Go builder image on the mirror that the presubmit build
+# pulls it from (docs/pull-request-workflow.md, Tool pins).
+GO_MIRROR_URL = "https://mirror.gcr.io/v2/library/golang/manifests/{digest}"
+# What the report says of the floors beside the row of Go.
+GO_FLOORS_NOTE = (
+    f"The row `{GO_ROW}` is the Go of the `toolchain` line of each go.mod and of the tag of the Go builder image "
+    f"(`{GO_BUILDER_IMAGE}` of `{GO_INVENTORY}`). Its bump is in the patch: each `toolchain` line, and the tag with "
+    "its digest in each file that holds it. That digest is from the tag page of Docker Hub, and the mirror that the "
+    "presubmit build pulls from serves the manifest of it. The patch moves no `*_MIN_GO_VERSION` line and no "
+    "`_GO_FLOOR` constant: a person raises a floor."
+)
 
 
 class PinFault(ValueError):
-    """A Dockerfile does not hold the ARG lines of a tool as the script reads them."""
+    """A Dockerfile does not hold the ARG lines of a tool as the script reads them, or the
+    tree does not hold the pin of Go as the script reads it."""
 
 
 def in_patch(tool):
@@ -516,11 +621,18 @@ class _HttpsRedirects(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
+def default_opener():
+    """The opener of a download: it follows a redirect only to https, and it sends ACCEPT_ANY."""
+    opener = urllib.request.build_opener(_HttpsRedirects)
+    opener.addheaders.append(ACCEPT_ANY)
+    return opener
+
+
 def fetch_https(url, opener=None):
     """The bytes of one address, with no credential. `opener` is the test seam of the limits.
     A fault raises (another scheme, a status that is not 200, a time or size limit)."""
     _require_https(url)
-    opener = opener or urllib.request.build_opener(_HttpsRedirects)
+    opener = opener or default_opener()
     deadline = time.monotonic() + DOWNLOAD_TIMEOUT_SECONDS
     chunks, size = [], 0
     with opener.open(url, timeout=SOCKET_TIMEOUT_SECONDS) as response:
@@ -672,16 +784,125 @@ def assess(tool, pin, releases_dir, now, skip_cooldown, fetch):
     return row
 
 
+def load_go_pin(texts):
+    """The pin of Go: the Go of the `toolchain` lines, the suffix of the builder tag and the
+    digest of that tag. `texts` holds the text of each file of GO_MOD_FILES and GO_PIN_FILES
+    by path. Each go.mod must have one `toolchain` line, all with one Go; the tag of the
+    builder image in the inventory must name that Go, with a digest; and each file of
+    GO_PIN_FILES must hold that pin text. A tree of another form raises PinFault."""
+    selected = set()
+    for path in GO_MOD_FILES:
+        found = GO_TOOLCHAIN_RE.findall(texts[path])
+        if len(found) != 1:
+            raise PinFault(f"{path} has {len(found)} lines `toolchain go<version>`; the report needs one")
+        selected.add(found[0])
+    if len(selected) != 1:
+        raise PinFault(f"the go.mod files select more than one Go: {', '.join(sorted(selected))}")
+    version = selected.pop()
+    try:
+        entries = json.loads(texts[GO_INVENTORY])[GO_INVENTORY_LIST]
+        tags = [entry["tag"] for entry in entries if entry["name"] == GO_BUILDER_IMAGE]
+    except (ValueError, KeyError, TypeError) as err:
+        raise PinFault(f"{GO_INVENTORY} is not the inventory of the images: {type(err).__name__}: {err}") from err
+    pin = GO_PIN_RE.fullmatch(tags[0]) if len(tags) == 1 and isinstance(tags[0], str) else None
+    if not pin or pin[1] != version:
+        raise PinFault(
+            f"the tag of `{GO_BUILDER_IMAGE}` in {GO_INVENTORY} is not `{version}<suffix>@<digest>`, with the Go of the `toolchain` lines"
+        )
+    for path in GO_PIN_FILES:
+        if pin[0] not in texts[path]:
+            raise PinFault(f"{path} does not hold the pin text of `{GO_BUILDER_IMAGE}`: {pin[0]}")
+    return {"version": version, "suffix": pin[2], "digest": pin[3]}
+
+
+def load_go_releases(page):
+    """The releases of the release history of Go, in the form of `load_releases`. The page
+    gives a day and no time, so the publish time is the end of that day: the cooldown is
+    never shorter than COOLDOWN_DAYS. A page of another form gives an empty list, which does
+    not hold the pin."""
+    releases = []
+    for version, day in GO_RELEASE_RE.findall(page):
+        end_of_day = datetime.datetime.strptime(day, DAY_FORMAT) + datetime.timedelta(days=1)
+        releases.append({"version": version, "key": version_key(version), "published_at": end_of_day.strftime(PUBLISHED_FORMAT)})
+    return releases
+
+
+def go_builder_digest(tag, fetch):
+    """The digest of a tag of the Go builder image. The tag page of Docker Hub names it, and
+    the mirror of the presubmit build must serve the manifest of that digest: the sha256 of
+    the answer of the mirror is the digest. A tag that is not there, a page of another form,
+    or a manifest that the mirror does not serve raises."""
+    page = json.loads(fetch(GO_TAG_URL.format(tag=tag)).decode("utf-8"))
+    if not isinstance(page, dict) or page.get(GO_TAG_NAME_FIELD) != tag:
+        raise ValueError(f"the tag page of Docker Hub is not the page of the tag {tag}")
+    digest = page.get(GO_TAG_DIGEST_FIELD)
+    if not isinstance(digest, str) or not DIGEST_RE.fullmatch(digest):
+        raise ValueError(f"the tag page of {tag} names no digest")
+    served = DIGEST_PREFIX + hashlib.sha256(fetch(GO_MIRROR_URL.format(digest=digest))).hexdigest()
+    if served != digest:
+        raise ValueError(f"the mirror does not serve the manifest of {digest}: the sha256 of its answer is {served}")
+    return digest
+
+
+def go_row(version, fault=None):
+    """The row of Go with nothing newer, in the form of `assess`: the Go of the pin, or None
+    with the `fault` of a tree whose Go the script cannot read."""
+    return {
+        "tool": GO_ROW,
+        "dockerfile": None,
+        "pin": version,
+        "move": None,
+        "by_hand": None,
+        "cooling": None,
+        "newer_line": None,
+        "not_checked": [fault] if fault else [],
+    }
+
+
+def assess_go(pin, now, skip_cooldown, fetch):
+    """The row of Go, in the form of `assess`. `pin` is the value of `load_go_pin`. A fault of
+    a read goes into the row and never out of this function. A move holds no ARG value: it
+    holds the new Go, and the old and the new pin text."""
+    row = go_row(pin["version"])
+    # Each guard is wide on purpose, as in `assess`: a read that fails must not end the run.
+    try:
+        releases = load_go_releases(fetch(GO_RELEASES_URL).decode("utf-8"))
+        version, row["cooling"], row["newer_line"] = choose(pin["version"], releases, now, skip_cooldown)
+    except Exception as err:
+        row["not_checked"].append(f"releases: {type(err).__name__}: {err}")
+        return row
+    if version:
+        try:
+            digest = go_builder_digest(version + pin["suffix"], fetch)
+            row["move"] = {
+                "version": version,
+                "pin_text": (
+                    GO_PIN_TEXT.format(version=pin["version"], suffix=pin["suffix"], digest=pin["digest"]),
+                    GO_PIN_TEXT.format(version=version, suffix=pin["suffix"], digest=digest),
+                ),
+            }
+        except Exception as err:
+            row["not_checked"].append(f"{version}: {type(err).__name__}: {err}")
+    return row
+
+
 def patch_text(texts, rows):
-    """One unified diff over each Dockerfile with a pin that moves, for `git apply` from the
-    repository root; "" when no pin moves. Only the ARG lines of such a tool change."""
+    """One unified diff over each file with a pin that moves, for `git apply` from the
+    repository root; "" when no pin moves. Only the ARG lines of such a tool change. For the
+    row of Go: the `toolchain` line of each go.mod, and the pin text of the Go builder image
+    in each file that holds it."""
     parts = []
     for path, old in texts.items():
         new = old
         for row in rows:
-            if row["move"] and row["dockerfile"] == path:
+            if row["move"] and row["tool"] != GO_ROW and row["dockerfile"] == path:
                 for name, value in row["move"]["values"].items():
                     new = _arg_line_re(name).sub(f"ARG {name}={value}", new)
+            if row["move"] and row["tool"] == GO_ROW:
+                if path in GO_MOD_FILES:
+                    new = GO_TOOLCHAIN_RE.sub(GO_TOOLCHAIN_LINE.format(version=row["move"]["version"]), new)
+                if path in GO_PIN_FILES:
+                    new = new.replace(*row["move"]["pin_text"])
         if new != old:
             parts.extend(
                 difflib.unified_diff(
@@ -725,8 +946,10 @@ def issue_data(rows, pin_values, skip_cooldown, now):
     come from. Also the tools of the patch that the run did not check, the time of the
     report, the sum over the pins that it read, and whether the cooldown was off, so that
     the issue script refuses old data, data of another tree, and a release that did not
-    keep the cooldown. The error text of a failed read stays out."""
+    keep the cooldown. The error text of a failed read stays out. The row of Go is no row
+    of a tool of TOOLS and is never in this data: its bump is in the patch only."""
     tools = {tool["name"]: tool for tool in TOOLS}
+    rows = [row for row in rows if row["tool"] in tools]
     records = []
     for row in rows:
         if not row["move"]:
@@ -766,7 +989,7 @@ def _cell_text(text):
 
 
 def render(rows, skip_cooldown, patch_name):
-    """The report as Markdown: the counts, the pins in the patch, and one table row for each tool."""
+    """The report as Markdown: the counts, the pins in the patch, and one table row for each tool and for Go."""
     counts = (
         f"{sum(bool(r['move']) for r in rows)} can move now, "
         f"{sum(bool(r['by_hand']) for r in rows)} to bump {BY_HAND}, "
@@ -785,7 +1008,7 @@ def render(rows, skip_cooldown, patch_name):
         patch = "In the patch: none. The run wrote no patch file."
     if skip_cooldown:
         cooldown = (
-            "The cooldown was off for this run (`--skip-cooldown`): the patch holds each tool of the patch "
+            "The cooldown was off for this run (`--skip-cooldown`): the patch holds each tool of the patch, and Go, "
             f"with a newer patch release. A release that is younger than {COOLDOWN_DAYS} days keeps its mark in the column "
             '"In the cooldown". Before you apply the patch, remove the part of a tool that must wait.'
         )
@@ -796,14 +1019,14 @@ def render(rows, skip_cooldown, patch_name):
     lines = [
         "## Tool pin report",
         "",
-        f"{len(rows)} tool pins of the image Dockerfiles: {counts}.",
+        f"{len(rows)} pins of the image Dockerfiles and of the go.mod files: {counts}.",
         "",
         patch,
         "",
         "This report changes no pin. A pin moves only to a newer release on its own line; a newer line "
         f"is for a person. {cooldown} Each sha256 in the patch is computed from the download and is in "
         "the checksum file of the release; the sum of a Go module (helm, yq, tofu, gh) is computed from the zip file of "
-        "the Go module proxy and is in the answer of the Go checksum database. These tools are never in "
+        f"the Go module proxy and is in the answer of the Go checksum database. {GO_FLOORS_NOTE} These tools are never in "
         f'the patch: {by_hand}. A newer release on the line of such a pin shows with "{BY_HAND}", and a '
         f"person bumps it. The cooldown does not apply to {no_cooldown}: its list has no publish time. "
         "The steps are in `docs/pull-request-workflow.md` (Tool pins).",
@@ -823,7 +1046,8 @@ def render(rows, skip_cooldown, patch_name):
             moves = f"`{r['by_hand']}` {BY_HAND}"
         cells = [
             f"`{r['tool']}`",
-            f"`{r['pin']}`",
+            # The row of Go has no pin when the script cannot read the Go of the tree.
+            f"`{r['pin']}`" if r["pin"] else NO_VALUE,
             moves,
             cooling,
             f"`{r['newer_line']}`" if r["newer_line"] else NO_VALUE,
@@ -863,6 +1087,18 @@ def main(argv=None, fetch=None, now=None):
         print(f"tool pin report: cannot read the pins: {err}", file=sys.stderr)
         return 1
     rows = [assess(tool, pins[tool["name"]], args.releases_dir, now, args.skip_cooldown, fetch) for tool in TOOLS]
+    # The files of Go are read apart: a tree whose Go the script cannot read (a go.mod with
+    # no `toolchain` line, a builder tag that names no patch) shows the row of Go as not
+    # checked, and each tool keeps its row.
+    try:
+        go_texts = {path: (args.root / path).read_text(encoding="utf-8") for path in (*GO_MOD_FILES, *GO_PIN_FILES)}
+        go_pin = load_go_pin(go_texts)
+    except (OSError, ValueError) as err:
+        rows.append(go_row(None, f"pin: {type(err).__name__}: {err}"))
+    else:
+        # A Dockerfile can hold a tool pin and the pin text of Go: the patch has one part for it.
+        texts = texts | go_texts
+        rows.append(assess_go(go_pin, now, args.skip_cooldown, fetch))
     patch = patch_text(texts, rows)
     if patch:
         args.patch_output.write_text(patch, encoding="utf-8")

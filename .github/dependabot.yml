@@ -50,6 +50,7 @@ updates:
       - "/hack/ghes-proxy"
       - "/hack/chart-release-size"
       - "/deploy/github-token-minter"
+      - "/mocks/fleet"
     schedule:
       interval: "weekly"
     cooldown:

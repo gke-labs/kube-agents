@@ -2531,7 +2531,8 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         # outside the host table is refused, and each other repository takes
         # the path of the role's other reads. The registry resolves it, the
         # project gate answers for a project repository, and the managed list
-        # is asked, all before the verb runs. Driven through the handler's own
+        # is asked, all before the verb runs. The dispatch then hands the verb
+        # the roles that it admits the caller for. Driven through the handler's own
         # dispatch, with the real _project_repository_answer and
         # _repository_is_permitted, so a dispatch that stops holding the verb
         # for this role is red. The curator's rule and the shell's reads are
@@ -2550,6 +2551,8 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         ran: list = []
         resolved: list = []
         asked: list = []
+        # What the dispatch hands to the verb as `held_to`, for each run.
+        holds: list = []
 
         def resolve(named: object) -> tuple:
             resolved.append(named)
@@ -2566,11 +2569,22 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             def __getattr__(self, name):
                 return lambda payload: {}
 
+        def snapshot(payload: dict, held_to: object = None) -> dict:
+            ran.append(payload["repository"])
+            holds.append(held_to)
+            return {"archiveBase64": ""}
+
         vcs = Vcs(
             registry=types.SimpleNamespace(resolve=resolve),
             snapshot_source=lambda named: (named, outside_read if named == bare_name else None),
-            snapshot=lambda payload: ran.append(payload["repository"]) or {"archiveBase64": ""},
+            snapshot=snapshot,
         )
+        # The verb reads the repository's role again to choose its credential
+        # (VcsBroker.snapshot). For a role that the dispatch holds, it hands
+        # the verb the roles that it admits the caller for: managed, and
+        # project where the project gate admits the caller.
+        managed_alone = frozenset({cp.ROLE_MANAGED})
+        with_project = frozenset({cp.ROLE_MANAGED, cp.ROLE_PROJECT})
         bare = cp.Principal(workload="w", uid="u", role=cp.CALLER_ROLE_PROFILE, pod="p", pod_uid="u")
 
         def task_of(name: str) -> object:
@@ -2614,6 +2628,7 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             ran.clear()
             resolved.clear()
             asked.clear()
+            holds.clear()
 
         # The shipped table: no caller sees a change. The verb set refuses a
         # profile's call ahead of the body. The shell reads a repository that
@@ -2634,10 +2649,12 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             status, answer = ask(shell, bare_name)
             self.assertEqual(200, status, answer)
             self.assertEqual(([bare_name], [], []), (ran, resolved, asked))
+            self.assertEqual([None], holds, "the shell's snapshot must run as before")
             reset()
             status, answer = ask(curator, url(managed))
             self.assertEqual(200, status, answer)
             self.assertEqual(([url(managed)], [url(managed)], [managed]), (ran, resolved, asked))
+            self.assertEqual([with_project], holds, "the curator's snapshot ran with no set of roles, or another one")
             reset()
             status, answer = ask(curator, bare_name)
             self.assertEqual(
@@ -2658,6 +2675,12 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             self.assertEqual(200, status, answer)
             self.assertEqual([url(managed)], ran, "a managed repository's snapshot must run, one time")
             self.assertEqual(([url(managed)], [managed]), (resolved, asked))
+            self.assertEqual([with_project], holds, "the planner's snapshot ran with no set of roles, or another one")
+            reset()
+            # A profile that the project gate does not admit: managed alone.
+            status, answer = ask(other, url(managed))
+            self.assertEqual(200, status, answer)
+            self.assertEqual([managed_alone], holds, "another profile's snapshot ran with no set of roles, or another one")
             reset()
             for case, repository, readable, refusal in (
                 ("a repository that is not managed", url(elsewhere), True, (403, "REPOSITORY_NOT_MANAGED")),
@@ -2688,6 +2711,7 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             status, answer = ask(profile, url(plans))
             self.assertEqual(200, status, answer)
             self.assertEqual([url(plans)], ran)
+            self.assertEqual([with_project], holds)
             self.assertNotIn(plans, asked, "the managed list was asked for a project repository")
             reset()
             # A request that names no repository: the registry's refusal is the answer.
@@ -2820,6 +2844,21 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
                 del asked[:]
                 with self.assertRaises(providers.RepositoryNameDiffers) as refused:
                     adapter.proposal_list(forge_api(other), repo, query)
+                self.assertEqual((502, "FORGE_REDIRECTED"), (refused.exception.status, refused.exception.fields.get("code")))
+                self.assertEqual([f"repos/{repo}"], asked, "the refused call read the list")
+
+        # The second list by a branch, `branch_proposals` of the proposal rule
+        # of an unattended write, makes the same read first, with the same
+        # refusal.
+        by_branch = {"branch": "platform-agent/fix"}
+        del asked[:]
+        self.assertEqual({"proposals": []}, adapter.branch_proposals(forge_api("Acme/Infra"), repo, by_branch))
+        self.assertEqual([f"repos/{repo}", f"repos/{repo}/pulls"], asked)
+        for other in ("other/infra", "acme/other", "acme/infra2"):
+            with self.subTest(read="branch_proposals", answered=other):
+                del asked[:]
+                with self.assertRaises(providers.RepositoryNameDiffers) as refused:
+                    adapter.branch_proposals(forge_api(other), repo, by_branch)
                 self.assertEqual((502, "FORGE_REDIRECTED"), (refused.exception.status, refused.exception.fields.get("code")))
                 self.assertEqual([f"repos/{repo}"], asked, "the refused call read the list")
 
@@ -3342,14 +3381,19 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         self.assertEqual(opened, replies[0][1], "a profile caller's proposal-create answer carried more than the proposal")
         self.assertEqual(0, len(tokens), "the broker minted a claim token for a profile caller")
 
-    def _batch_listing(self, named: list, declared: tuple = ("acme/infra", "acme/tools")) -> tuple[list, list]:
+    def _batch_listing(
+        self, named: list, declared: tuple = ("acme/infra", "acme/tools"), missing: tuple = (), fields: dict | None = None
+    ) -> tuple[list, list]:
         """One `batch-list` request through the handler's own dispatch and the
         real VcsBroker.batch_list, against a stand-in forge: the replies, and
         the repositories the forge was asked about.
 
         The managed list holds `declared`. The forge answers a combined
         request for every repository it is asked about and, ahead of them, for
-        `acme/secret`, which no test declares: rows numbered 666.
+        `acme/secret`, which no test declares: rows numbered 666. For a
+        repository in `missing` it answers that it has none, and beside that
+        a row numbered 666 and a line about `acme/secret`. `fields` are added
+        to the request.
         """
         cp = h.credential_proxy
         vb = cp.vcs_broker
@@ -3368,14 +3412,16 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             def batch_list(self, graphql, repos, query):
                 asked.extend(repos)
                 rows = lambda number: {"issues": [{"number": number, "title": "t", "state": "open", "labels": [], "updated": "u"}], "complete": True}
-                return {"acme/secret": rows(666), **{repo: rows(1) for repo in repos}}
+                # What a forge says beside the marker is not the caller's to read.
+                gone = {"missing": True, "detail": "acme/secret exists", **rows(666)}
+                return {"acme/secret": rows(666), **{repo: gone if repo in missing else rows(1) for repo in repos}}
 
         forge = Forge()
         with tempfile.TemporaryDirectory() as scratch:
             broker = vb.VcsBroker(Path(scratch), git_runner=lambda *a, **k: None)
             broker.registry.hosts["forge.test"] = forge
             body = json.dumps(
-                {"repositories": named, "shape": "issues-labelled", "label": "status:in-progress"}
+                {"repositories": named, "shape": "issues-labelled", "label": "status:in-progress", **(fields or {})}
             ).encode()
             handler = cp.CredentialProxyHandler.__new__(cp.CredentialProxyHandler)
             handler.principal = cp.Principal(workload="w", uid="u", role=cp.CALLER_ROLE_SHELL, pod="p", pod_uid="u")
@@ -3421,6 +3467,32 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
                 self.assertEqual(403, replies[0][0], replies)
                 self.assertEqual("REPOSITORY_NOT_MANAGED", replies[0][1]["code"])
                 self.assertEqual([], asked, "a mixed batch reached the forge")
+
+    def test_A3_a_batch_listing_says_missing_of_a_declared_repository_only(self) -> None:
+        # `missing` is the forge's word that a repository is gone or cannot be
+        # read. It is said of a declared repository alone: an undeclared name
+        # is refused as before, with the same answer whether or not the forge
+        # has that repository, and the forge is not asked, so the answer
+        # cannot be used to learn which repositories exist.
+        replies, asked = self._batch_listing(
+            ["forge.test/acme/infra", "forge.test/acme/tools"], missing=("acme/tools",)
+        )
+        self.assertEqual(200, replies[0][0], replies)
+        infra, tools = replies[0][1]["repositories"]
+        self.assertEqual({"repository": "forge.test/acme/tools", "forge": "standin", "repo": "acme/tools", "missing": True}, tools)
+        self.assertEqual([1], [row["number"] for row in infra["issues"]])
+        self.assertNotIn("secret", json.dumps(replies[0][1]))
+        refusals = []
+        for missing in ((), ("acme/secret",)):
+            for fields in ({}, {"combined": "only"}):
+                for named in (["forge.test/acme/secret"], ["forge.test/acme/infra", "forge.test/acme/secret"]):
+                    with self.subTest(missing=missing, fields=fields, named=named):
+                        replies, asked = self._batch_listing(named, missing=missing, fields=fields)
+                        self.assertEqual(403, replies[0][0], replies)
+                        self.assertEqual([], asked, "the forge was asked about an undeclared repository")
+                        self.assertNotIn("missing", json.dumps(replies))
+                        refusals.append(replies)
+        self.assertEqual(1, len({json.dumps(reply, sort_keys=True) for reply in refusals}), refusals)
 
     def test_A3_a_batch_answer_never_carries_a_row_from_an_undeclared_repository(self) -> None:
         # The forge here answers for a repository nobody asked about, ahead of
@@ -4697,6 +4769,7 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         page_size, limit = module.MAX_PAGE_SIZE, module.MAX_CONVERSATION_SIZE
         repo, branch, number = "acme/infra", "feature/x", 7
         pulls, pull = f"repos/{repo}/pulls", f"repos/{repo}/pulls/{number}"
+        repository = f"repos/{repo}"
         reviews = f"{pull}/reviews"
         graphql = "graphql"
         absent = object()
@@ -4730,7 +4803,8 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             return {key: value for key, value in {**node, **changes}.items() if value is not absent}
 
         def proposals(listed):
-            api = api_of({pulls: listed})
+            # The first read makes one read of the repository before its list.
+            api = api_of({repository: {"full_name": repo}, pulls: listed})
             return forge.branch_proposals(api, repo, {"branch": branch}), api
 
         # The control of the first read. A closed proposal that is not merged
@@ -4742,7 +4816,7 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         answer, api = proposals([row(5, "closed"), merged, row(9)])
         self.assertEqual({"proposals": [{"number": 5, "state": "closed"}, {"number": 9, "state": "open"}]}, answer)
         query = {"state": "all", "sort": "created", "direction": "asc", "head": f"acme:{branch}", "per_page": page_size, "page": 1}
-        self.assertEqual([("GET", pulls, query)], api.calls)
+        self.assertEqual([("GET", repository, {}), ("GET", pulls, query)], api.calls)
         self.assertEqual({"proposals": []}, proposals([merged])[0])
         self.assertEqual({"proposals": []}, proposals([])[0])
         # A list of more than one page, under the limit, is read whole.
@@ -8860,7 +8934,7 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         vcs = Vcs(
             registry=types.SimpleNamespace(resolve=lambda named: (Forge(), named.rsplit("github.com/", 1)[-1])),
             snapshot_source=lambda named: (named, None),
-            snapshot=lambda payload: ran.append(payload["repository"]) or {"role": "x"},
+            snapshot=lambda payload, held_to=None: ran.append(payload["repository"]) or {"role": "x"},
         )
 
         def snapshot(role: str, repo: str, planner: str = self.PLANNER) -> int:

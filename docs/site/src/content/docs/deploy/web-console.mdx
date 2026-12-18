@@ -181,6 +181,10 @@ Open **Repositories** in the header to view or update the `gitops`, `managed`, a
 
 You can connect or disconnect individual repositories, configure split or monorepo layouts, and copy the resulting Helm values YAML for your deployment pipeline. To turn a diagnosis into a code change, select **Propose PR** at the top of a **Threads** conversation or ask directly in chat. You can also select **Submit PR** in the **Repositories** drawer so the Planning Agent delegates a proposal to the Platform Agent to branch a connected repository and open a pull request.
 
+The drawer shows a long list one page at a time, 25, 50 or 100 repositories a page, and the search box finds repositories by part of their name. The configuration dialog pages and searches its rows the same way. A save sends the whole list, including the rows that are not on screen. The console saves at most 2,000 repositories, and the `PlatformAgent` resource has its own limit, which can be lower. When a list is over either limit, or the cluster refuses it for another reason, the dialog shows the reason and saves nothing.
+
+With `webConsole.environment.enabled` set to `false` the console cannot read the `PlatformAgent` resource, so the chart passes it the declared list in one environment variable. A list too long for that variable (about 131,000 bytes of JSON) fails the render with a message that names the setting.
+
 ## Check releases, patches, and send feedback
 
 When `webConsole.releaseCheck.enabled` is true (the default), the header badge compares your running `kube-agents` version against the latest GitHub release.
@@ -264,6 +268,22 @@ Set `requiredClaims` when the issuer is a general login system that signs a toke
 
 A refused token is HTTP 403 with the error `identity_token_refused`. When the console could not read the issuer's keys, the answer is HTTP 503 with `identity_token_unchecked`. Both messages name the setting, and the console never serves a listed host without the check.
 
+### Add a sign-out link
+
+`signOutUrl` is optional. With it, the console's header ends with a **Sign out** link to the address where your ingress gateway ends a person's session:
+
+```yaml
+webConsole:
+  gateway:
+    signOutUrl: /oauth2/sign_out
+```
+
+The value is a path that starts with one `/`, or an `https://` URL without user information, 2048 characters at most, with no space, backslash, `$` or non-ASCII character. The chart refuses anything else, and the console does not start on it. A `$` is refused because Kubernetes expands `$(NAME)` in a container's environment; write it as `%24`.
+
+In an `https://` URL the host is a host name or an IPv4 address with no trailing dot. Each of its labels is at most 63 letters, digits and `-`, and neither starts nor ends with `-`. A port, if there is one, is 1 to 65535 with no leading zero.
+
+The link is not shown on a port-forward, which has no session to end. The console holds no session of its own, so the link only opens that address.
+
 ### What to expect
 
 The console writes one log line for each request on a listed host: the method, the path, the host, the status and the peer address, and with `identityToken` the token's subject. Each refusal is logged with its reason. Without `identityToken` the console does not know who a request is from, so your ingress gateway's logs are the record of who used it. Port-forward requests are not logged.
@@ -284,6 +304,6 @@ On Kubernetes 1.30 and later, with `admissionPolicy.enabled` (the default), an a
 
 Because `kubectl port-forward` carries no end-user identity, the console has no login screen and runs every browser turn as the console itself. Port-forward access is governed by Kubernetes RBAC: opening the port-forward requires `pods/portforward` on the install namespace, which the built-in `edit` and `admin` roles grant alongside `pods/exec`. With `webConsole.gateway` set, your ingress gateway also decides who gets in, and every person it admits uses the same console.
 
-Anyone who can open the console can read `# alerts`, `# scheduled`, and threads started in the console, including replies posted to an incident thread from Slack or Google Chat. Conversations started directly in Slack, Google Chat, or the A2A bridge (`a2a-ctx-*`) are listed by title only in the left rail and cannot be opened.
+Anyone who can open the console can read `# alerts`, `# scheduled`, and threads started in the console, including replies posted to an incident thread from Slack or Google Chat. Conversations started directly in Slack, Google Chat, Microsoft Teams, or the A2A bridge (`a2a-ctx-*`) are listed by title only in the left rail and cannot be opened.
 
 **About this agent** shows the agent's Kubernetes service account alongside the Google Cloud service account and host-project roles passed into `webConsole.agentIdentity` at install time. It also renders the **Scoped Projects & Clusters** section from `/api/scope`, showing each project's discovery source, reconcile outcome, and onboarding remediation hints. The console does not read Cloud IAM policy bindings directly; host-project roles granted or removed later appear in the identity card only after the next install or upgrade updates the values.

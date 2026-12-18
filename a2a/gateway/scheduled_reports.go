@@ -362,10 +362,13 @@ type homePost struct {
 // chat.notify route (Notifier): homeChannel is the channel a home post goes
 // to now, "" for none (the route's notifyNoHome), and postHomeReport posts
 // text there. thread is "" for a new message, or the schedule's thread for
-// the UTC day (postScheduledReport, schedule_threads.go).
+// the UTC day (postScheduledReport, schedule_threads.go). incidentSource is
+// the incident source of the run that posted the report, which the post is
+// kept with for the reply under it (lib.PushedReport.IncidentSource): "" for
+// each post that is not an alert route's run.
 type homeReporter interface {
 	homeChannel() string
-	postHomeReport(ctx context.Context, home, thread, text string, chat json.RawMessage) (homePost, error)
+	postHomeReport(ctx context.Context, home, thread, text string, chat json.RawMessage, incidentSource string) (homePost, error)
 	// Backend is the route's platform, lib's NotifyPlatform name.
 	Backend() string
 }
@@ -1127,15 +1130,16 @@ func (n *Notifier) homeChannel() string {
 // lands, with where it landed, or with why it did not. Queued behind the
 // route's other requests rather than posted here, since the worker alone
 // owns the route's state.
-func (n *Notifier) postHomeReport(ctx context.Context, home, thread, text string, chat json.RawMessage) (homePost, error) {
-	return n.postReport(ctx, home, thread, text, chat, false)
+func (n *Notifier) postHomeReport(ctx context.Context, home, thread, text string, chat json.RawMessage, incidentSource string) (homePost, error) {
+	return n.postReport(ctx, home, thread, text, chat, incidentSource, false)
 }
 
 // postReport is postHomeReport for home, or, with destination set, for a
 // schedule's destination, which the worker checks with the platform before
 // it posts (checkDestination). Either way the thread is held to the channel
-// being posted to.
-func (n *Notifier) postReport(ctx context.Context, home, thread, text string, chat json.RawMessage, destination bool) (homePost, error) {
+// being posted to, and the post that lands is kept with incidentSource
+// (keepHomeReport).
+func (n *Notifier) postReport(ctx context.Context, home, thread, text string, chat json.RawMessage, incidentSource string, destination bool) (homePost, error) {
 	answers := make(chan lib.NotifyReply, 1)
 	// A thread is held to the channel being posted to and put in the form the
 	// poster takes, as validate does for a chat.notify request's.
@@ -1171,7 +1175,7 @@ func (n *Notifier) postReport(ctx context.Context, home, thread, text string, ch
 			}
 			return homePost{}, &homePostError{text: r.Error, cause: cause}
 		}
-		n.keepHomeReport(home, r, text)
+		n.keepHomeReport(home, r, text, incidentSource)
 		return homePost{Platform: n.backend, ChatID: home, ThreadID: r.ThreadID, MessageID: r.MessageID}, nil
 	case <-ctx.Done():
 		return homePost{}, fmt.Errorf("%w: %w", errPostOutcomeUnknown, ctx.Err())
@@ -1215,7 +1219,9 @@ var errNotifyRouteUnavailable = errors.New("the notify route did not take the po
 // to carry once as a pushedReport part. A reply in the thread names no task, so
 // the thread's key is what finds it. Which executor reads the part is the
 // route's business (the hermes-bridge frames it; spec-chatops-gateway.md).
-func (n *Notifier) keepHomeReport(home string, r lib.NotifyReply, text string) {
+// incidentSource is the incident source of the run that posted the report,
+// which the part then carries (lib.PushedReport.IncidentSource).
+func (n *Notifier) keepHomeReport(home string, r lib.NotifyReply, text, incidentSource string) {
 	if r.MessageID == "" {
 		return
 	}
@@ -1224,7 +1230,7 @@ func (n *Notifier) keepHomeReport(home string, r lib.NotifyReply, text string) {
 		return
 	}
 	if keeper, ok := n.conv.(notifyReportKeeper); ok {
-		keeper.KeepReport(conversation, "", r.MessageID, text)
+		keeper.KeepReport(conversation, "", r.MessageID, text, incidentSource)
 	}
 }
 

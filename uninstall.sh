@@ -148,6 +148,10 @@ cleanup() {
   if [ -n "$TEMP_REPO_DIR" ] && [ -d "$TEMP_REPO_DIR" ]; then
     rm -rf -- "$TEMP_REPO_DIR"
   fi
+  # write_tfvars_from_state pins the run to its cluster with a private kubeconfig.
+  if declare -F remove_run_kubeconfig >/dev/null; then
+    remove_run_kubeconfig
+  fi
 }
 # Known gap in the exit-code contract above, left in place deliberately. On
 # bash 3.2 a `set -u` abort reports $?=0 to this trap and does not fire the ERR

@@ -723,6 +723,15 @@ MUTATIONS: list[Mutation] = [
         "as the list with no branch does",
     ),
     Mutation(
+        "A3-github-branch-proposals-without-the-repository-read",
+        "agents/platform/scripts/providers/github/forge.py",
+        ("        if self.transport == TRANSPORT_THAT_FOLLOWS_A_REDIRECT:\n            self._require_the_named_repository(api, repo)\n",
+         "        if False:\n            self._require_the_named_repository(api, repo)\n"),
+        "test_A3_a_github_list_by_branch_reads_the_named_repository",
+        "list the proposals of a branch for the proposal rule with no read of "
+        "the repository first, as the read of the states of a proposal does",
+    ),
+    Mutation(
         "A3-github-branch-list-refusal-logged-at-a-publish",
         "agents/platform/scripts/vcs_broker.py",
         ("        except RepositoryNameDiffers:\n            raise\n", ""),
@@ -990,6 +999,15 @@ MUTATIONS: list[Mutation] = [
         "the name each was asked under, so an entry for another repository is handed to a caller",
     ),
     Mutation(
+        "A3-batch-missing-entry-carries-the-forges-answer",
+        "agents/platform/scripts/vcs_broker.py",
+        ('        if answer.get(BATCH_MISSING) is True:\n            return {BATCH_MISSING: True}\n',
+         '        if answer.get(BATCH_MISSING) is True:\n            return dict(answer)\n'),
+        "test_A3_a_batch_listing_says_missing_of_a_declared_repository_only",
+        "hand on what the forge sent for a repository it has no answer for, so "
+        "that a caller sees why -- and with it whatever else the forge put there",
+    ),
+    Mutation(
         "A3-proposal-listing-skips-the-managed-list-when-named",
         "agents/platform/scripts/credential_proxy.py",
         ('                every_managed = verb == vcs_broker.PROPOSAL_LISTING_VERB and not payload.get(vcs_broker.PROPOSAL_LISTING_REPOSITORY_FIELD)\n',
@@ -1001,8 +1019,8 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-proposal-listing-answers-every-kept-repository",
         "agents/platform/scripts/proposal_listing.py",
-        ('        tick = self._monotonic()\n        answers = []\n        with self._lock:\n            for key in managed:\n',
-         '        tick = self._monotonic()\n        answers = []\n        with self._lock:\n            for key in sorted(self._entries):\n'),
+        ('            exceeded = len(counted) > bound\n            for key in managed:\n',
+         '            exceeded = len(counted) > bound\n            for key in sorted(self._entries):\n'),
         "test_A3_the_proposal_listing_with_no_repository_answers_only_declared_repositories",
         "answer every repository the broker keeps a listing for, not the managed "
         "list read now, so a repository taken off the list is still served until its next refresh",
@@ -1077,6 +1095,16 @@ MUTATIONS: list[Mutation] = [
         "before, since snapshot is a read -- with the verb in the profile "
         "set, a profile task then reads a repository that nobody registered, "
         "and one outside the host table",
+    ),
+    Mutation(
+        "A3-held-snapshot-runs-with-no-set-of-roles",
+        "agents/platform/scripts/credential_proxy.py",
+        ('                    route = functools.partial(route, held_to=self._held_snapshot_roles(verb, role))\n',
+         '                    route = functools.partial(route)\n'),
+        "test_A3_a_profile_callers_snapshot_is_held_to_a_managed_repository",
+        "call the verb with the payload alone again, since the dispatch has "
+        "asked the lists for a held role -- the verb then chooses its "
+        "credential by the role that it reads, with no set to hold it to",
     ),
     Mutation(
         "A3-route-roles-as-a-string",

@@ -68,6 +68,9 @@ const (
 	// gatewayProxyMaxHeaderBytes bounds a request's headers. A model call's
 	// headers are a few short lines.
 	gatewayProxyMaxHeaderBytes = 64 << 10
+	// lastSuccessStatus is the highest 2xx status: headerFlusher flushes
+	// the headers of an answer from http.StatusOK up to it.
+	lastSuccessStatus = 299
 )
 
 // gatewayProxyPath is every path the proxy forwards: a model name, then one
@@ -286,7 +289,7 @@ func StartGatewayProxyWith(gateway string, log *slog.Logger, opts GatewayProxyOp
 		tm := &callTiming{start: time.Now()}
 		defer tm.log(callLog, r.URL.Path)
 		ctx = context.WithValue(ctx, timingKey{}, tm)
-		call.ServeHTTP(w, r.WithContext(ctx))
+		call.ServeHTTP(&headerFlusher{ResponseWriter: w}, r.WithContext(ctx))
 	})
 	srv := &http.Server{
 		Handler:           mux,
@@ -349,3 +352,27 @@ func (b *cappedBody) Read(p []byte) (int, error) {
 }
 
 func (b *cappedBody) Close() error { return b.r.Close() }
+
+// headerFlusher sends the status line and headers of a 2xx answer on the
+// generation path as soon as they are written, before ReverseProxy reads
+// the body. ReverseProxy leaves that first flush to a timer goroutine, so
+// when the answer check (gatewayproxy_answercheck.go) failed the first read,
+// the response could be aborted before the headers were ever sent: the
+// harness then saw the connection close before any answer, a plain EOF,
+// rather than an answer broken mid-stream, the unexpected EOF the check means
+// to give (#10003). The check watches only 2xx answers, so any other status,
+// the proxy's own 502 and 413 included, is written as before.
+type headerFlusher struct {
+	http.ResponseWriter
+}
+
+func (h *headerFlusher) WriteHeader(code int) {
+	h.ResponseWriter.WriteHeader(code)
+	if code >= http.StatusOK && code <= lastSuccessStatus {
+		_ = http.NewResponseController(h.ResponseWriter).Flush()
+	}
+}
+
+// Unwrap lets http.NewResponseController reach the server's writer, as
+// ReverseProxy's own flushes do.
+func (h *headerFlusher) Unwrap() http.ResponseWriter { return h.ResponseWriter }
