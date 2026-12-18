@@ -89,7 +89,7 @@ While the operator can't read tiers, the two tier-permission ConfigMaps and the 
 
 ## Mapping people to a tier
 
-The PlatformAgent's `spec.tiers.membership` lists the people whose profile tasks run at a tier other than `read`:
+The PlatformAgent's `spec.tiers.membership` lists the people whose profile tasks run at a tier other than `read`. [How permissions flow](/kube-agents/concepts/permissions/) shows where this lookup sits in a request's path.
 
 ```yaml
 spec:
