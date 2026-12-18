@@ -2347,7 +2347,13 @@ platformAgent:
   # same rule: public roots only (exempt *.gke.goog at the proxy) unless
   # trustCABundleForCloudAPIRelay is true. Those broker relays and the
   # fleet-Kubernetes watcher relay also require an http:// CONNECT proxy URL
-  # (not https://).
+  # (not https://). trustCABundleForCloudAPIRelay governs those relays' own
+  # connections only: the broker's token refresh uses the Google auth library,
+  # which trusts caBundleRef and follows the proxy (with
+  # security.workloadIdentityFederation set; with Workload Identity alone the
+  # token comes from the metadata server, which never goes to the proxy), and
+  # gcloud and kubectl that the broker runs for the agent trust caBundleRef by
+  # design.
   # Whoever holds the CA's private key can read and change requests from pods
   # that trust it. caBundleRef needs httpsProxy, and
   # trustCABundleForCloudAPIRelay needs caBundleRef. A pod reads the bundle

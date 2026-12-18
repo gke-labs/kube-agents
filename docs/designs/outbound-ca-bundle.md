@@ -72,7 +72,15 @@ read-only:
   the per-forge entries. `GoogleApiRelay` ignores `SSL_CERT_FILE` and verifies against the system
   public roots only unless the operator renders `CREDENTIAL_PROXY_CLOUD_API_RELAY_CA_BUNDLE`
   (reserved in `SensitiveEnvVars` and `mergeCredentialProxyEnv`) from
-  `spec.proxy.trustCABundleForCloudAPIRelay: true`.
+  `spec.proxy.trustCABundleForCloudAPIRelay: true`. That field governs the relay's own connections
+  and nothing else of the broker. The token the relay sends comes from
+  `GoogleApiRelay.authorization_header`, which refreshes through the Google auth library on
+  `requests`: it reads `REQUESTS_CA_BUNDLE` and the proxy variables. On an install with
+  `spec.security.workloadIdentityFederation`, the refresh is an HTTPS call to Google, so it goes
+  through the proxy and trusts the bundle whatever the field says, and a proxy that re-signs it can
+  read the token. On an install with Workload Identity alone, the token comes from the metadata
+  server, which is on `NO_PROXY` always. `gcloud` and `kubectl` under `/v1/exec` trust the bundle by
+  design: they are the child commands of the first sentence of this item.
 - The exec tier, the pods that run the brokered commands and `/v1/gcp/`, is a copy of the broker's
   Deployment with every Secret-backed volume dropped but two, kept by name. It keeps the proxy
   variables, the bundle's volume, and (when opted in) `CREDENTIAL_PROXY_CLOUD_API_RELAY_CA_BUNDLE`:

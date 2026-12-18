@@ -7237,6 +7237,13 @@ spec:
                         follows this field too: public roots only when false, and exempt
                         *.gke.goog at the proxy. A cluster reached by IP address keeps its own
                         CA whatever this field says.
+                        This field governs the relays' own connections only. The broker's token
+                        refresh uses the Google auth library, which trusts CABundleRef and
+                        follows the proxy variables: with spec.security.workloadIdentityFederation
+                        set, the refresh goes through the proxy whatever this field says. With
+                        Workload Identity alone, the token comes from the metadata server, which
+                        never goes to the proxy. gcloud and kubectl that the broker runs for the
+                        agent trust CABundleRef by design.
                         Needs caBundleRef.
                       type: boolean
                   type: object
