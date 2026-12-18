@@ -1238,7 +1238,7 @@ class PoolPressureJobOwnersContractTest(unittest.TestCase):
                 if hasattr(script, name):
                     owners.add(getattr(script, name))
         self.assertEqual(
-            {"fleet-reconcile", "ci-kube-agents-compute-sweep", "ci-kube-agents-pull-sweep"},
+            {"fleet-reconcile", "ci-kube-agents-compute-sweep", "ci-kube-agents-pull-sweep", "pool-install-reconcile"},
             owners,
             "the scripts this test expects to find; a new one is added to both sets",
         )

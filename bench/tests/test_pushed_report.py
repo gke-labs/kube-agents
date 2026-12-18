@@ -1078,6 +1078,66 @@ def test_with_a_confirm_the_card_wait_runs_once_and_after_the_last_turn(monkeypa
     assert got.output == "Opened the pull request."
 
 
+@pytest.mark.parametrize("covered", [True, False])
+def test_with_a_confirm_the_merge_learns_whether_the_last_wait_covered_the_session(monkeypatch, covered):
+    """The wait after the confirm turn says whether it read the cards of the
+    session, and the merge of the three turns gets that word. The record keeps
+    a no-worker-calls entry of the confirm turn only when the wait covered the
+    session. A replay that drops the word, or passes a fixed one, fails in one
+    of the two cases."""
+    from kube_agents_bench import worker_trajectory
+
+    marker = {"name": worker_trajectory.NO_WORKER_CALLS_ENTRY, "args": {}}
+
+    def fake_wait(self, result, session_id, *, delegation_timeout, poll_interval):
+        result.trajectory.append(marker)
+        return covered
+
+    monkeypatch.setattr(harness.KubeAgentsHarness, "_await_delegated_cards", fake_wait)
+    got, sent, _, _ = _run_with_confirm(
+        monkeypatch,
+        [_turn("ask", "task-2"), _turn("Opened the pull request.", "task-3")],
+        delegation_timeout=DELEGATION_BUDGET,
+        poll_interval=DELEGATION_POLL,
+    )
+    assert len(sent) == 2
+    assert not got.errors, got.errors
+    assert got.metadata["task_id"] == "task-3"
+    names = [e["name"] for e in got.trajectory]
+    assert names.count(worker_trajectory.NO_WORKER_CALLS_ENTRY) == (1 if covered else 0)
+
+
+def _refused(*reasons: str) -> AgentResult:
+    """A message that the door did not accept, for another cause than a steer."""
+    return AgentResult(
+        output="", trajectory=[], tokens={}, errors=list(reasons),
+        metadata={"outcome": inject.OUTCOME_NOT_ACCEPTED, "refusal": inject.REFUSAL_PUBLISH_FAILED},
+    )
+
+
+def test_a_refused_message_with_no_reason_is_infrastructure_and_its_text_names_the_message(monkeypatch):
+    """A refusal that is no steer is the door's, so the run is infrastructure
+    and the message is not sent again. With no reason from the door, the text
+    names the message that was refused: the reply, or the confirm."""
+    got, sent, _, _ = _run_with_confirm(monkeypatch, [_refused()])
+    assert len(sent) == 1
+    assert got.errors == [f"{harness.INFRA_FAILURE_MARKER}: {DIRECTIVE}: the reply was refused"]
+    assert CLEANED == []
+    got, sent, _, _ = _run_with_confirm(monkeypatch, [_turn("ask", "task-2"), _refused()])
+    assert len(sent) == 2
+    assert got.errors == [f"{harness.INFRA_FAILURE_MARKER}: {DIRECTIVE}: the confirm was refused"]
+    # The reply turn got no card wait, so the cards of its session are cleaned.
+    assert CLEANED == ["ctx-77"]
+
+
+def test_a_refused_message_with_reasons_gives_the_reasons_of_the_door(monkeypatch):
+    """The control of the test above: the reasons of the door are the text,
+    joined, and the words for a refusal with no reason are not added."""
+    got, sent, _, _ = _run_with_confirm(monkeypatch, [_turn("ask", "task-2"), _refused("the publish failed", "no lease")])
+    assert len(sent) == 2
+    assert got.errors == [f"{harness.INFRA_FAILURE_MARKER}: {DIRECTIVE}: the publish failed; no lease"]
+
+
 def test_the_replay_passes_the_source_of_the_case_to_the_plant(monkeypatch):
     conversation = "inject:devops-bench-abc/chat-reply-under-pushed-report/2"
     shells: list[str] = []
