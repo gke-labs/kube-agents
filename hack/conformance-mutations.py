@@ -2404,13 +2404,43 @@ MUTATIONS: list[Mutation] = [
         "let a source through when a list can't be read, since the other list "
         "was checked -- the unread list might not have named it",
     ),
+    # No mutation drops `a.projectOK &&` from the source check: the asker
+    # fills the project list only on a successful read, so removing the guard
+    # changes no behaviour and only the source-text assertion would notice.
     Mutation(
-        "A3-project-source-unreadable-project-list-trusted",
-        "a2a/gateway/project_recall.go",
-        ("a.projectOK && slices.Contains(a.project, key)", "slices.Contains(a.project, key)"),
+        "A3-project-list-read-leniently",
+        "a2a/memory/project_query_client.go",
+        ("\treturn parseProjectReposStrict(raw, configuredGitHubHost())\n}", "\tentries, _ := parseRepoStateEntries(raw)\n\treturn entries, nil\n}"),
         "test_A3_project_records_need_a_source_the_asker_can_see",
-        "check the project list's entries without asking whether it was read "
-        "-- the asker's list then speaks for a list that failed to load",
+        "read project_repos with the curator's parser, as the managed list is "
+        "read -- bare names and untyped entries then count as visible, though "
+        "the broker lets the planner read none of them",
+    ),
+    Mutation(
+        "A3-project-list-ignores-type",
+        "a2a/memory/project_query_client.go",
+        ("if repoType != githubRepoType || installHost != githubCanonicalHost {", "if installHost != githubCanonicalHost {"),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "count a project_repos entry whatever its type -- a github.com url "
+        "typed gitlab then counts, though the broker keys it where the "
+        "planner's GitHub read never asks",
+    ),
+    Mutation(
+        "A3-project-list-ignores-install-host",
+        "a2a/memory/project_query_client.go",
+        ("if repoType != githubRepoType || installHost != githubCanonicalHost {", "if repoType != githubRepoType {"),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "count github.com entries on a GitHub Enterprise install, where the "
+        "broker skips every one",
+    ),
+    Mutation(
+        "A3-project-list-github-host-not-mounted",
+        "k8s-operator/internal/controller/project_planner.go",
+        ("\t\t\t\t{Key: gitopsStateGitHubHostKey, Path: gitopsStateGitHubHostKey},\n", ""),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "leave github_host out of the gateway's mount -- the gateway then "
+        "reads every install as github.com and counts github.com entries an "
+        "enterprise install's broker skips",
     ),
     Mutation(
         "A3-project-source-project-list-not-mounted",

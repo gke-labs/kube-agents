@@ -193,7 +193,7 @@ by construction. Three interceptors run on each turn, ahead of the routing above
   ("🛑 canceled") whatever the task ended with; nor does its executor's terminal mark
   draw. The stop's own reply is the only output, with one exception: a task started
   with no rolling line at all (`TaskRef.Lineless`: its backend shows task status
-  itself, so a delegated child has none) has no line to close, so its terminal posts
+  itself, so every task there but a session turn and its single profile child has none) has no line to close, so its terminal posts
   its one "🛑 canceled", unless the stop answered for itself. A program's observer hears the
   chain end canceled and is handed no deliverable, and a console's terminal frame says
   canceled with no answer text.
@@ -287,7 +287,7 @@ not the whole output story: the gateway authors a small set of posts of its own.
 placeholder that opens a task ("submitted…", which becomes the rolling line the relay
 edits, posted and edited with `OutMessage.Stop` while the task runs so that a backend that
 draws a Stop control draws it there, which Google Chat does, below; none on a backend that shows a task's status itself, `StatusShower`, which is Slack with
-Agent Sessions, where a submission that never reached the bus is posted instead, except for a single child a session turn delegates to an AgentProfile, which keeps its line there too and closes it to the bare mark (#6532): that status never carries a profile worker's progress), the status card, the steer acknowledgement, the release line for a task that
+Agent Sessions, where a submission that never reached the bus is posted instead, except for a single child a session turn delegates to an AgentProfile, which keeps its line there too and closes it to the bare mark (#6532): that status never carries a profile worker's progress; and except for a top-level turn on the conversation's own session pod, neither a child nor a wake, which keeps its line there and closes it to the bare mark too, whether it answers or delegates (`sessionTurnKeepsLine`): the session posts nothing until its turn ends, and an opening turn that read before delegating left the thread with only Working… for most of a minute. That line shows the turn's state alone under every display mode (`fixedStatusLine`, recorded at start as `TaskRef.SessionLine`), since the session's progress is its model's prose. A turn that fails, is rejected or is canceled other than by its requester's stop still posts its end notice, which notifies where an edit doesn't, and its line closes to the end's glyph alone (`❌`, `🚫`, `🛑`) rather than a header repeating it; the requester's stop closes it to `🛑 **canceled**` with no post, as before. A submission that never reached the bus posts its notice beside the line closed to `❌` the same way, and a heal that finds the turn ended or never started posts its status card or never-started notice beside the line closed to the glyph (`⚠️` for one that never started). The first-event grace's notice posts too, and the line, while it still reads submitted, is edited to `⚠️`), the status card, the steer acknowledgement, the release line for a task that
 produced no first event inside the grace (its id and the grace; Session lifecycle
 below), the notice the reap scan posts once when that grace passes with no turn to
 carry the release line, and failure notices (a submission or steer that never reached the bus). All
@@ -643,7 +643,8 @@ parent's history entry and closes on the parent's own terminal, not the child's.
 line (`delegated to platform`, or `delegated N tasks to …`), isn't posted when every child it minted has its own line: that line
 already names the delegation, and the post led the room's reply ahead of an answer whose opening the person had fixed (#8908). A
 child with no line keeps the post, as the room's only sign of the delegation: on a `StatusShower` backend that is every child but a single
-profile child, and anywhere a child whose placeholder post failed. From the mint on,
+profile child, and anywhere a child whose placeholder post failed. On a `StatusShower` backend the session turn's own line closes to
+the bare mark on the turn's terminal either way, so a turn that delegated to platform there reads `✅` and then the hand-off post. From the mint on,
 the child is the conversation's active task: a follow-up steers it, `stop` cancels it, a status ask
 reports it. A heal releases the child from the conversation's active-task slot, and retires its
 route the same way a terminal would, in its two ordinary cases only: the child's terminal is on the
@@ -862,7 +863,10 @@ the image pull; every later turn pays the harness start as before. On the sessio
 leader gateway keeps `A2A_WARM_SESSIONS` warm pods (`spec.harness.tuning.warmSessions`, default 1,
 0 off; the operator renders the variable only where the install resolves to the session route,
 so on platform no warm pod runs), at most
-the cap less one and fewer while live sessions fill the cap (`a2a/gateway/warm_pool.go`). A warm
+the cap less one and fewer while live sessions fill the cap (`a2a/gateway/warm_pool.go`). It
+sizes the pool in a pass every 30 seconds and in one queued as soon as a turn claims a warm pod,
+so the replacement starts then; claims that land while a pass runs queue one more pass, not one
+each, and a claim's pass holds the same cap, count and lease checks as the timer's. A warm
 pod is the session pod `Spawn` builds, created through the same CREATE-only path and admission
 policy, with no task or conversation annotation and an `a2a.kubeagents.dev/warm` mark. It has a
 freshly minted name, never one `TASKS` holds anything for (a minted name can repeat an earlier
@@ -1202,7 +1206,8 @@ ever sees a task with no pod, so its submission ages out with the stream's reten
 named here rather than papered over. A human who waits rather than writes is told too: the reap scan
 posts one line once the grace has passed with nothing on the stream, naming the task and
 saying the next message starts a new task (a delegated child's line that carries the waiting
-notice above is closed in place instead). It marks the active-task record before it
+notice above is closed in place instead; a session turn's line on a `StatusShower` backend that
+still reads submitted is edited to `⚠️` beside the post). It marks the active-task record before it
 posts, so the line goes out at most once per task, across gateway restarts, and it
 releases nothing; the release stays with the next turn, which reads the stream again
 first. The line is for a placeholder somebody may still be watching, so it has a ceiling:
@@ -3224,7 +3229,7 @@ the label check included; anything else shows as written. Every field goes out a
 (`blocksMention`, the notify route's check), which the renderer no longer writes. The blocks go on
 the wire as the renderer wrote them, not through slack-go's types.
 With Agent Sessions wired (every Slack adapter the gateway builds) there is no live message in a
-Slack thread, since the adapter is a `StatusShower` for any conversation with a thread, except a single child a session turn delegates to an AgentProfile, which keeps its line (#6532); where a backend keeps one, the live message shows
+Slack thread, since the adapter is a `StatusShower` for any conversation with a thread, except a single child a session turn delegates to an AgentProfile, which keeps its line (#6532), and a top-level turn on the thread's own session pod, which keeps a line that shows its state alone, with no progress chat message (`fixedStatusLine`); on any other line a backend keeps, the live message shows
 the newest progress chat message under every display mode, and keeps it when the task ends, its text turning to the terminal line; a progress artifact without one turns
 the message back to text. A layout the backend refuses is not offered again until the progress
 chat message changes, and the Slack adapter's text `Edit` sends the blocks and side bar cleared,
