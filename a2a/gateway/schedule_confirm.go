@@ -526,7 +526,7 @@ func (g *Gateway) proposeScheduleWrite(ctx context.Context, call scheduleCall, a
 		case errors.As(err, &refused):
 			return scheduleRefused(lib.ScheduleCodeInvalid, refused.Reason)
 		default:
-			g.log.Warn("schedule proposal failed", "err", err, "conversation", call.conversation)
+			g.log.Warn("schedule proposal failed", lib.LogKeyTask, call.taskID, "err", err, "conversation", call.conversation)
 			return scheduleRefused(lib.ScheduleCodeNotAvailable, "the schedule could not be put to you to confirm just now; nothing was written")
 		}
 	}

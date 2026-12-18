@@ -370,7 +370,9 @@ func (g *Gateway) handleScheduleAsk(ctx context.Context, pod string, data []byte
 	if claims.Requester != nil {
 		requester = TaskRequester{Backend: claims.Requester.Backend, Subject: claims.Requester.Subject}
 	}
-	logArgs := []any{"jti", claims.ID, "requester", requester.Subject, "backend", requester.Backend, "pod", pod, "action", ask.Action}
+	// The caller's own task, from its verified credential: every line from
+	// here on is of that task's ask.
+	logArgs := []any{lib.LogKeyTask, claims.Task, "jti", claims.ID, "requester", requester.Subject, "backend", requester.Backend, "pod", pod, "action", ask.Action}
 	if reason := scheduleCallerRefusal(claims, pod); reason != "" {
 		g.log.Warn("schedule ask refused", append(logArgs, "reason", reason)...)
 		return scheduleRefused(lib.ScheduleCodeRefused, reason)
@@ -674,8 +676,8 @@ func (g *Gateway) scheduleAction(ctx context.Context, requester TaskRequester, a
 		if reason := scheduleRunAdmissionRefusal(u, g.cfg.CreatorPolicyUID); reason != "" {
 			return scheduleRefused(lib.ScheduleCodeRefused, reason)
 		}
-		if taskID, started, active := scheduleActiveRun(u, scheduleNow()); active {
-			return scheduleRefused(lib.ScheduleCodeRefused, scheduleRunActiveText(u.GetName(), taskID, started))
+		if running, started, active := scheduleActiveRun(u, scheduleNow()); active {
+			return scheduleRefused(lib.ScheduleCodeRefused, scheduleRunActiveText(u.GetName(), running, started))
 		}
 		annotations := u.GetAnnotations()
 		if annotations == nil {

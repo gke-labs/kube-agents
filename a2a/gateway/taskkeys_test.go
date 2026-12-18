@@ -990,6 +990,11 @@ func TestTheTaskKeysOfTheGatewaysLinesAreNamedAndTheLinesWithNoCorrelationIDAreA
 		// A proposal: Propose gets the task id and the conversation's key
 		// from its caller and reads no session record.
 		"confirm.go: Propose: proposal recorded",
+		// A schedule tool ask's lines, and a schedule proposal that failed:
+		// the caller's task id comes from its verified credential, and the
+		// ask reads no session record that holds a correlation id.
+		"schedule_confirm.go: proposeScheduleWrite: schedule proposal failed",
+		"schedule_writer.go: handleScheduleAsk: list",
 		// A trigger run's mint loop: the run's correlation id is minted with
 		// the run, after its grant.
 		"trigger_ingress.go: handleTriggerSubmit: trigger attempt write failed",
@@ -1108,6 +1113,9 @@ func TestTheTaskKeysOfTheGatewaysLinesAreNamedAndTheLinesWithNoCorrelationIDAreA
 		"session_cap_queue.go: routeParked: session cap: dropped a queued turn's retry: it has left the line",
 		"session_cap_queue.go: routeParked: session cap: queued turn stopped",
 		"trigger_ingress.go: handleTriggerSubmit: trigger run out of mint attempts",
+		// A schedule tool ask whose credential doesn't verify: no task id is
+		// known until it does.
+		"schedule_writer.go: handleScheduleAsk: schedule ask refused: the credential doesn't verify",
 		// A stop or a cancel that changes no task: the gateway or a door
 		// refuses it, or it names a task that the record does not hold (that
 		// id is under the key of another task).
