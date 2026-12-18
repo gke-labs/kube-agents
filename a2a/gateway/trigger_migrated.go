@@ -26,7 +26,9 @@ func (g *Gateway) migratedRunRefusal(ctx context.Context) (reason, detail string
 		return lib.TriggerRefusedTierNotAllowed, "a migrated schedule's run goes at unattended only while the gateway checks schedules (A2A_SCHEDULE_CHECK), and it doesn't"
 	}
 	if g.usage == nil {
-		return lib.TriggerRefusedUnavailable, "the gateway can't read its PlatformAgent, so it can't tell whether the provenance policy is in place"
+		// No reader at all is a misconfiguration (no PLATFORM_AGENT_NAME or
+		// owner Deployment), not a passing outage: refused, not retried.
+		return lib.TriggerRefusedTierNotAllowed, "the gateway has no PlatformAgent reader (set PLATFORM_AGENT_NAME or A2A_OWNER_DEPLOYMENT), so it can't tell whether the provenance policy is in place"
 	}
 	cr, err := g.usage.PlatformAgent(ctx)
 	if err != nil {

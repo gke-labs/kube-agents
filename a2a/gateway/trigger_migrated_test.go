@@ -114,7 +114,7 @@ func TestAMigratedRunNeedsTheProvenancePolicyInPlace(t *testing.T) {
 		"the condition Unknown":        {fakeUsageSource{cr: provenancePolicyCR("Unknown")}, lib.TriggerRefusedTierNotAllowed},
 		"no status":                    {fakeUsageSource{cr: map[string]any{}}, lib.TriggerRefusedTierNotAllowed},
 		"the PlatformAgent unreadable": {fakeUsageSource{err: errors.New("forbidden")}, lib.TriggerRefusedUnavailable},
-		"no PlatformAgent reader":      {nil, lib.TriggerRefusedUnavailable},
+		"no PlatformAgent reader":      {nil, lib.TriggerRefusedTierNotAllowed},
 	} {
 		t.Run(name, func(t *testing.T) {
 			tr := startMigratedRig(t, migratedSchedule())
@@ -202,6 +202,64 @@ func TestAPendingMigratedRunIsNotRepublishedAsABuiltInRun(t *testing.T) {
 	if again := tr.submit(t, "schedule", builtin); again.Refused == nil || again.Refused.Reason != lib.TriggerRefusedInvalid ||
 		!strings.Contains(again.Refused.Detail, "another origin") {
 		t.Fatalf("a pending migrated run retried as a built-in one = %+v, want invalid for another origin", again)
+	}
+	if n := len(tr.submissions()); n != 1 {
+		t.Fatalf("%d submissions, want the first alone", n)
+	}
+}
+
+// A pending migrated run's retry takes the provenance gate again: with the
+// policy no longer in place it is refused, and not published a second time.
+func TestAPendingMigratedRunIsRefusedOnceThePolicyIsNoLongerInPlace(t *testing.T) {
+	tr := startMigratedRig(t, migratedSchedule())
+	s := migratedSubmit()
+	if first := tr.submit(t, "schedule", s); first.Refused != nil {
+		t.Fatalf("refused: %+v", first.Refused)
+	}
+	waitFor(t, "the submission", func() bool { return len(tr.submissions()) == 1 })
+	ctx := context.Background()
+	rec, err := tr.g.reg.Get(ctx, "trigger:schedule/kubeagents-system/nightly-digest")
+	if err != nil || rec == nil || len(rec.TriggerRuns) != 1 {
+		t.Fatalf("record: %+v, %v", rec, err)
+	}
+	asStillPending(t, tr.g, &rec.TriggerRuns[0], s)
+	if err := tr.g.reg.Put(ctx, rec); err != nil {
+		t.Fatal(err)
+	}
+	tr.g.usage = fakeUsageSource{cr: provenancePolicyCR("False")}
+	if again := tr.submit(t, "schedule", s); again.Refused == nil || again.Refused.Reason != lib.TriggerRefusedTierNotAllowed {
+		t.Fatalf("a pending migrated run's retry with the policy gone = %+v, want tier_not_allowed", again)
+	}
+	if n := len(tr.submissions()); n != 1 {
+		t.Fatalf("%d submissions, want the first alone", n)
+	}
+}
+
+// A pending built-in run is never published for a migrated submission under
+// the same key, even when the schedule's view now says migrated.
+func TestAPendingBuiltInRunIsNotRepublishedAsAMigratedRun(t *testing.T) {
+	view := migratedSchedule()
+	view.Builtin, view.Migrated, view.Accepted = true, false, false
+	tr := startMigratedRig(t, view)
+	builtin := migratedSubmit()
+	builtin.Trigger.Origin, builtin.Trigger.Stream = lib.TriggerOriginBuiltin, "nightly-digest"
+	if first := tr.submit(t, "schedule", builtin); first.Refused != nil {
+		t.Fatalf("refused: %+v", first.Refused)
+	}
+	waitFor(t, "the submission", func() bool { return len(tr.submissions()) == 1 })
+	ctx := context.Background()
+	rec, err := tr.g.reg.Get(ctx, "trigger:schedule/kubeagents-system/nightly-digest")
+	if err != nil || rec == nil || len(rec.TriggerRuns) != 1 {
+		t.Fatalf("record: %+v, %v", rec, err)
+	}
+	asStillPending(t, tr.g, &rec.TriggerRuns[0], builtin)
+	if err := tr.g.reg.Put(ctx, rec); err != nil {
+		t.Fatal(err)
+	}
+	tr.g.schedules = settledSource(migratedSchedule())
+	if again := tr.submit(t, "schedule", migratedSubmit()); again.Refused == nil || again.Refused.Reason != lib.TriggerRefusedInvalid ||
+		!strings.Contains(again.Refused.Detail, "another origin") {
+		t.Fatalf("a pending built-in run retried as a migrated one = %+v, want invalid for another origin", again)
 	}
 	if n := len(tr.submissions()); n != 1 {
 		t.Fatalf("%d submissions, want the first alone", n)
