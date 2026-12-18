@@ -3,9 +3,11 @@
 > **STATUS: draft for a decision.** Nothing here ships. This is the design of
 > [#6666](https://github.com/gke-labs/kube-agents/issues/6666) for the epic
 > [#6526](https://github.com/gke-labs/kube-agents/issues/6526) (run the platform agent as an
-> AgentProfile). Each row below is a proposal. A row whose decider is the security approver changes a
-> route, a permission, a credential, a data flow between pods or what a pod holds, and it needs that
-> decision before any code. The other rows name their decider.
+> AgentProfile). Each row below is a proposal, unless the row says that it is decided. A row whose
+> decider is the security approver changes a route, a permission, a credential, a data flow between
+> pods or what a pod holds, and it needs that decision before any code. The other rows name their
+> decider. The security approver answered the five questions and the lane question on 2026-12-18;
+> "Questions" has each answer.
 
 The platform agent answers on the bus under the addressee `platform`. Three things tie that name to the
 agent's pod of today, and #6666 names each one: the name is reserved for the Hermes bridge, the gateway
@@ -20,11 +22,11 @@ to each of them when the platform persona runs as an AgentProfile.
   platform agent of today. When the bridge has no work left, ONE change, the cut-over, gives the name
   `platform` to the profile.
 - **Step 1 changes nothing that follows the name.** The reserve of the name, the bridge, the gateway's
-  special cases and the topics stay as they are. We propose a profile that is read-only, publishes no
-  topic and starts no child.
-- **One credential question is open for step 1.** On `main`, a task with no cluster target is no task of
-  its profile at the broker. So the profile reads the audit reports only with a credential for that
-  read (question 5).
+  special cases and the topics stay as they are. The profile is read-only, publishes no topic and
+  starts no child (questions 1 and 3).
+- **Step 1 has one new credential.** On `main`, a task with no cluster target is no task of its profile
+  at the broker. So the profile reads the audit reports only with a credential for that read. The
+  security approver approved it with terms (question 5).
 - **The cut-over is its own design.** This document fixes what it must hold. Its rows are written when
   the work list of the bridge is short.
 - **We propose that the operator stops the render of Hermes at the cut-over**, not before: until then
@@ -64,13 +66,13 @@ A row that names a piece of today says one of four things. **Stays**: the piece 
 | 4   | The Hermes bridge as the executor of the name: its name value (`a2a/cmd/hermes-bridge/main.go:63`, `a2a/hermes-bridge/bridge.go:310-312`, `k8s-operator/internal/controller/platformagent_a2a_identities.go:441`), its durable `bridge-platform` on `a2a.tasks.platform.*.in` and its publish grant on `a2a.tasks.platform.*.events` (`:464-465`, `:1359`)                                                                                                                                       | **Stays**. **Goes** with Hermes at the cut-over (row 16).                                                                                                                                                                                                                                                                                                                             | None now                                                                             |
 | 5   | The fixed route of the gateway for `platform`: the task goes on the addressee's `.in` subject with no tier, no card and no parameters, and its grant has the install's tier and scope (`a2a/gateway/profiles.go:208-211`, `:299-307`; `a2a/gateway/authority.go:248-253`)                                                                                                                                                                                                                        | **Stays** for the bridge. **Not needed** for the profile: its tasks take the ordinary profile route (item 3 of "What must hold").                                                                                                                                                                                                                                                     | None now; the cut-over design says what follows it                                   |
 | 6   | The default route: `platform` or `session`, and unset means `platform` (`k8s-operator/api/v1alpha1/common_types.go:1310-1313`, `:1552`; `a2a/gateway/config.go:1237`; the operator's fall back in `k8s-operator/internal/controller/platformagent_a2a_manifests.go:5990-6014`)                                                                                                                                                                                                                   | **Stays**. In step 1 a person reaches the profile through a client that names an agent (the console, the inject door) or through a session turn that delegates to its card. A default route that names a profile is blocker 9 of the inventory, not this design.                                                                                                                      | None (no change)                                                                     |
-| 7   | The rules that the gateway binds to the target `platform`: no DIRECTORY card, its own words for the target, and the delegate lists skip a card of that name (`a2a/gateway/delegatetargets.go:11-13`, `:117-118`, `:127`, `:245`); no profile parent (`a2a/gateway/delegation.go:567-571`); no wake (`:586-592`); no parameters (`:593-596`); a `platform` task is the parent of no delegation (`:218-232`); the allowed-users lists (`a2a/gateway/config.go:1328-1343`, `delegation.go:666-708`) | **Stay** with the name `platform`. Proposal for the interim profile: the callers of each ordinary read-only profile. While the profile reads the audit reports (rows 11 and 12), the allowed-users lists of `platform` also hold for it; question 2 asks which list holds at which door.                                                                                              | The security approver (question 2)                                                   |
-| 8   | The topics `a2a.topics.agent.platform.upgrade-readiness` and `a2a.topics.agent.platform.topology-skew`, which the identities `agent`, `provision` and `seed` publish (`platformagent_a2a_identities.go:1232-1237`, `:979-980`, `:1475-1476`)                                                                                                                                                                                                                                                     | **Stay** with their writers. Proposal: the interim profile publishes no topic. A group that moves a writer before the cut-over decides the topic name in its own design.                                                                                                                                                                                                              | The security approver (question 3)                                                   |
+| 7   | The rules that the gateway binds to the target `platform`: no DIRECTORY card, its own words for the target, and the delegate lists skip a card of that name (`a2a/gateway/delegatetargets.go:11-13`, `:117-118`, `:127`, `:245`); no profile parent (`a2a/gateway/delegation.go:567-571`); no wake (`:586-592`); no parameters (`:593-596`); a `platform` task is the parent of no delegation (`:218-232`); the allowed-users lists (`a2a/gateway/config.go:1328-1343`, `delegation.go:666-708`) | **Stay** with the name `platform`. Proposal for the interim profile: the callers of each ordinary read-only profile. While the profile reads the audit reports (rows 11 and 12), the allowed-users lists of `platform` also hold for it; question 2 asks which list holds at which door. Question 2 is decided on 2026-12-18: yes.                                                    | The security approver (question 2)                                                   |
+| 8   | The topics `a2a.topics.agent.platform.upgrade-readiness` and `a2a.topics.agent.platform.topology-skew`, which the identities `agent`, `provision` and `seed` publish (`platformagent_a2a_identities.go:1232-1237`, `:979-980`, `:1475-1476`)                                                                                                                                                                                                                                                     | **Stay** with their writers. Decided on 2026-12-18 (question 3): the interim profile publishes no topic. A group that moves a writer before the cut-over decides the topic name in its own design.                                                                                                                                                                                    | The security approver (question 3)                                                   |
 | 9   | The rule that a profile publishes below `agent.` only the topics of its own name: the operator (`agentprofile_identities.go:386-403`) and the auth callout (`a2a/authcallout/profile_narrowing.go:145-153`)                                                                                                                                                                                                                                                                                      | **Stays**, with no change.                                                                                                                                                                                                                                                                                                                                                            | None now; the cut-over design says what a profile of the name `platform` can publish |
-| 10  | NEW. The profile of step 1                                                                                                                                                                                                                                                                                                                                                                                                                                                                       | Proposal: the tier `read` only, no `publishTopics`, and `delegates` off. Its card declares no `cluster` parameter and the profile has no `clusterRef`, so the gateway gives a task no cluster target (`a2a/gateway/profiles.go:504-513`, `:859-871`) and the task carries no write permit (`a2a/dispatch/admission.go:119-121`).                                                      | The security approver (question 1)                                                   |
-| 11  | NEW. The reader list of the audit-report store. The operator renders it on each install as `fleet-audit,platform` (`k8s-operator/internal/controller/audit_report_store.go:109-118`, `:198-204`). A profile task on the list reads each stream; a task of another profile reads only the stream of its own schedule trigger, and with no trigger it is refused (`agents/platform/scripts/credential_proxy.py:5290-5358`)                                                                         | Proposal: the interim name joins the list only on an install that turns the profile on (row 13). The eval case of [#8171](https://github.com/gke-labs/kube-agents/issues/8171) asks a question with no trigger and reads the report records, so it depends on this entry and on row 12. The other way: no entry in step 1 (question 5 has what that saves).                           | The security approver (question 4)                                                   |
-| 12  | NEW. The broker credential of a task with no cluster target. The dispatcher mints one only as a report credential (the unattended tier with a trigger), as a repository-read credential, or as a claims-only credential for a top-level turn (`a2a/dispatch/dispatcher.go:1524-1535`). The broker treats a claims-only credential as no task (`credential_proxy.py:9065-9068`), so the entry of row 11 alone gives a task of the profile no read                                                 | Proposal: a top-level task at the tier `read` of a profile on the reader list gets a credential that the broker holds to the read routes of the audit-report store. The entry `platform` of today has the same open point at the cut-over. The other answers: later, with the cut-over design, or no, with another mechanism for the read (question 5).                               | The security approver (question 5)                                                   |
-| 13  | NEW. How the chart renders the profile                                                                                                                                                                                                                                                                                                                                                                                                                                                           | Proposal: it follows row 11. With the entry, the chart renders the profile from a values key of its own, off by default, and adds the name to its reserved list, as for `fleet-audit`. With no entry, a lane uses the chart's custom profiles (`profiles.yaml:453-514`) and the chart does not change.                                                                                | The lead of the epic                                                                 |
+| 10  | NEW. The profile of step 1                                                                                                                                                                                                                                                                                                                                                                                                                                                                       | Decided on 2026-12-18 (question 1): the tier `read` only, no `publishTopics`, and `delegates` off. Its card declares no `cluster` parameter and the profile has no `clusterRef`, so the gateway gives a task no cluster target (`a2a/gateway/profiles.go:504-513`, `:859-871`) and the task carries no write permit (`a2a/dispatch/admission.go:119-121`).                            | The security approver (question 1)                                                   |
+| 11  | NEW. The reader list of the audit-report store. The operator renders it on each install as `fleet-audit,platform` (`k8s-operator/internal/controller/audit_report_store.go:109-118`, `:198-204`). A profile task on the list reads each stream; a task of another profile reads only the stream of its own schedule trigger, and with no trigger it is refused (`agents/platform/scripts/credential_proxy.py:5290-5358`)                                                                         | Decided on 2026-12-18 (question 4): the interim name joins the list only on an install that turns the profile on (row 13), and the change that adds the entry reserves the name in the chart. The eval case of [#8171](https://github.com/gke-labs/kube-agents/issues/8171) asks a question with no trigger and reads the report records, so it depends on this entry and on row 12.  | The security approver (question 4)                                                   |
+| 12  | NEW. The broker credential of a task with no cluster target. The dispatcher mints one only as a report credential (the unattended tier with a trigger), as a repository-read credential, or as a claims-only credential for a top-level turn (`a2a/dispatch/dispatcher.go:1524-1535`). The broker treats a claims-only credential as no task (`credential_proxy.py:9065-9068`), so the entry of row 11 alone gives a task of the profile no read                                                 | Decided on 2026-12-18 (question 5): a top-level task at the tier `read` of a profile on the reader list gets a credential that the broker holds to the read routes of the audit-report store. It is a new credential shape and mint path, and the answer has its terms. The cut-over design says what the entry `platform` and this credential give the profile that takes the name.  | The security approver (question 5)                                                   |
+| 13  | NEW. How the chart renders the profile                                                                                                                                                                                                                                                                                                                                                                                                                                                           | Proposal: the chart renders the profile from a values key of its own, off by default. Decided on 2026-12-18 (a term of the answer to question 4): the change that adds the entry of row 11 adds the name to the chart's reserved list, as for `fleet-audit`.                                                                                                                          | The lead of the epic                                                                 |
 | 14  | NEW. The persona text                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | **Home**: a new persona folder beside the profile personas of today (`agents/<name>/persona/`), written from the platform's persona texts with the Hermes, kanban and Cluster Agent parts removed. The first release holds only what the case of #8171 needs.                                                                                                                         | The lead of the epic                                                                 |
 | 15  | NEW. The skills of the persona                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | **Home**: the persona image carries the skill of the first release, with copies of the shared libraries that its scripts import. Each other skill moves with the group of the inventory that owns its work. `a2a/persona/platform/` stays: it holds the bus skill of the agent's pod (`deploy/docker/Dockerfile:3213`).                                                               | The lead of the epic                                                                 |
 | 16  | NEW. When the operator stops the render of Hermes. The work on [#9808](https://github.com/gke-labs/kube-agents/issues/9808) (what stays operator-side) leaves this point to this design                                                                                                                                                                                                                                                                                                          | Proposal: at the cut-over, in this order: the work list of the bridge is empty; the bridge loses the name; the profile gets the name; then the operator renders the pod with no Hermes container. Between the second and the third step the gateway refuses a task to `platform` with a notice. The cut-over design says if the steps are one release or two, and who can start them. | The lead of the epic; the security approver for the permission rows of the cut-over  |
@@ -79,13 +81,17 @@ A row that names a piece of today says one of four things. **Stays**: the piece 
 
 ## Questions
 
-For the security approver. Each question has our recommendation and its reason. A recommendation is a
-proposal: the question stays open until the approver answers it in this document.
+For the security approver. Each question has our recommendation, its reason and the other answers, as
+we asked it. Each answer is of 2026-12-18. The answers to questions 1, 3, 4 and 5 and to the lane question are the words
+of the security approver in
+[the comment on #6526](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7848149689).
 
 1. Is the profile of step 1 read-only: the tier `read`, no `publishTopics`, `delegates` off, no `cluster`
    parameter and no `clusterRef`, so that no task of it carries a write permit (row 10)?
 
    Recommendation: yes. Reason: the first release holds one persona for one eval case.
+
+   Answer: "yes."
 
 2. Who can ask the interim profile, and which allowed-users list holds at each door that starts a task of
    it (row 7)?
@@ -98,9 +104,13 @@ proposal: the question stays open until the approver answers it in this document
    schedule. Reason: with questions 4 and 5, the interim profile is a profile that a person can ask and
    that reads each report stream.
 
+   Decided on 2026-12-18: yes. It is an answer of the security approver to the assignee of #6666.
+
 3. Does the interim profile publish a topic (row 8)?
 
    Recommendation: no. The two topics that the issue names keep the writers of today.
+
+   Answer: "no."
 
 4. Does the interim name join the reader list of the audit-report store (row 11)?
 
@@ -108,6 +118,9 @@ proposal: the question stays open until the approver answers it in this document
    profile on, so no install gets the entry by an upgrade alone (item 4). Reason: the case of #8171 is
    the reason for the first release. The entry has an effect only with question 5. With "no", the lane of
    the first release asks a question that needs no report store, and #8171 waits for the cut-over.
+
+   Answer: "yes, rendered only when the install turns the profile on, with `platform-persona` reserved
+   in the chart in the same change."
 
 5. Does a top-level task of a profile on the reader list, at the tier `read` and with no cluster target,
    get a broker credential for the read routes of the audit-report store (row 12)?
@@ -123,6 +136,18 @@ proposal: the question stays open until the approver answers it in this document
    for example a target for the task, as the project target of
    [`profile-reads-with-no-cluster.md`](profile-reads-with-no-cluster.md). We did not check if such a
    target fits this read.
+
+   Answer: "yes. This is a new credential shape and mint path, approved on these terms:
+
+   - read routes of the audit-report store only;
+   - top-level tasks only, nothing below a scheduled chain;
+   - no target, and never a permit;
+   - both verifiers refuse the claim if they don't know it;
+   - the broker side ships a release before the dispatcher mints it."
+
+The lane question. The case of #8171 runs on a lane that renders the profile under the name
+`platform-persona` (line 3 of the build list). We asked if that lane fits the case, with "yes" to
+questions 4 and 5, and we recommended yes. Answer: "yes."
 
 For the lead of the epic: the end of the interim name (row 18). For the owner of the
 operator: row 17.
@@ -160,8 +185,12 @@ becomes the build issues of #6666. Line 5 of "Done when" holds for each of lines
 
 1. Persona: the persona folder with the minimal persona and its skill (rows 14 and 15). Closes line 1.
 2. Operator, chart, gateway, dispatcher and broker: the entry of the reader list with its condition, the
-   credential of row 12, the lists of question 2, the values key and the reserved name, after the
-   answers to questions 1, 2, 4 and 5 (rows 7 and 10 to 13). Closes lines 2 and 3.
+   credential of row 12, the lists of question 2, the values key and the reserved name (rows 7 and 10
+   to 13). Terms of the answers bind this line. The broker side of the credential ships a release
+   before the dispatcher mints it, and the change that adds the entry reserves the name in the chart.
+   The build shows three more terms of the credential with a test each: "nothing below a scheduled
+   chain", "never a permit", and "both verifiers refuse the claim if they don't know it". Closes lines 2
+   and 3.
 3. Lane: one lane turns the profile on, and the case of #8171 runs there. Closes line 4.
 4. The cut-over design (rows 3 to 9, 11, 12 and 16 to 18). Closes line 6.
 
@@ -183,16 +212,15 @@ For the build of step 1, with code and tests on `main`:
 
 1. A persona folder for the profile is on `main`, and the persona format check (`a2a/cmd/persona`)
    passes for it.
-2. With "yes" to questions 4 and 5: the reader list names the interim name only on an install that turns
-   the profile on; a top-level task of the profile reads a report record, and its credential reaches no
-   other broker route; at each door, a requester outside the list that the answer to question 2 names
-   for that door starts no task of the profile and steers into no task of it. A test asserts each.
-3. With "yes" to question 4: the chart renders the profile only with its values key on, with the tier
-   `read`, no `delegates`, no `publishTopics`, no `cluster` parameter and no `clusterRef`, and it refuses
-   a custom profile of that name. A render test asserts each. With "no": the chart does not change, and
-   a lane renders the profile as a custom profile.
-4. One lane renders the profile. With "yes" to questions 4 and 5, the case of #8171 is registered there
-   with its red and green runs.
+2. The reader list names the interim name only on an install that turns the profile on; a top-level
+   task of the profile reads a report record, and its credential reaches no other broker route; at
+   each door, a requester outside the list that the answer to question 2 names for that door starts no
+   task of the profile and steers into no task of it. A test asserts each.
+3. The chart renders the profile only with its values key on, with the tier `read`, no `delegates`, no
+   `publishTopics`, no `cluster` parameter and no `clusterRef`, and it refuses a custom profile of that
+   name. A render test asserts each.
+4. One lane renders the profile, and the case of #8171 is registered there with its red and green
+   runs.
 5. The tests of today pass with no change: the refusal of a profile named `platform` (the CRD, the
    controller, the chart), the reserved addressees and the delegate lists.
 
@@ -205,6 +233,6 @@ For the design as a whole:
 Read on `main` at `13dd4021b`: each file and line that this document names.
 
 Not checked: what the case of #8171 needs beyond rows 11 and 12 (its skill, its tier and its scope); if
-the owner of #8171 accepts a lane under an interim name; if a custom profile of a lane can carry the
-persona image with no chart change beyond its values; if the gateway or the broker stops a confirmed
-change at the tier `read`; what the bus does to a live connection at a grant change. No test ran.
+the owner of #8171 accepts a lane under an interim name; if the gateway or the broker stops a confirmed
+change at the tier `read`; what the bus does to a live connection at a grant change; which two
+verifiers in the code the answer to question 5 means. No test ran.
