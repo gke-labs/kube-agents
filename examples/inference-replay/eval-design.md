@@ -728,7 +728,7 @@ the `litellm-config` ConfigMap itself (`hack/replay-proxy/litellm_key.py`) and k
   ever names them. The call-log hook is the one departure from keying by default: its source is
   out of the key whatever its bytes, so an edit to it costs no cache miss. Tests stand in for a
   pin: it overrides only LiteLLM's observe-only hooks, leaves every request, answer and stream chunk
-  it is handed as it was and in order, sets nothing on what it imports, and no keyed file imports
+  it is handed as it was and in order, changes nothing it imports, and no keyed file imports
   it. They catch the likely slips in a logger rather than everything Python can do, so an edit to
   it is still reviewed as a key change. Its callback's place among the callbacks stays keyed;
 - the image without its digest when its tag is a whole release version (`v?<major>.<minor>[.<patch>]`, optionally `-stable`). The version tag

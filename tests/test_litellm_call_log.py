@@ -612,60 +612,6 @@ class ObserveOnlyGuardTest(unittest.TestCase):
         with redirect_stderr(io.StringIO()):
             asyncio.run(run())
 
-    def test_the_module_never_writes_into_the_request_the_answer_or_the_messages(self):
-        tree = ast.parse(_FILE.read_text())
-
-        def base_name(node):
-            while isinstance(node, (ast.Subscript, ast.Attribute)):
-                node = node.value
-            return node.id if isinstance(node, ast.Name) else None
-
-        found = []
-        for node in ast.walk(tree):
-            targets = []
-            if isinstance(node, (ast.Assign, ast.Delete)):
-                targets = node.targets
-            elif isinstance(node, (ast.AugAssign, ast.AnnAssign)):
-                targets = [node.target]
-            for target in targets:
-                if isinstance(node, ast.AugAssign) and isinstance(target, ast.Name) and target.id in _PROTECTED_NAMES:
-                    found.append(f"line {node.lineno}: in-place {target.id} op=")
-                if isinstance(target, (ast.Subscript, ast.Attribute)) and base_name(target) in _PROTECTED_NAMES:
-                    found.append(f"line {node.lineno}: write into {base_name(target)}")
-            if isinstance(node, ast.Call):
-                func = node.func
-                if isinstance(func, ast.Attribute) and func.attr in _MUTATING_METHODS and base_name(func.value) in _PROTECTED_NAMES:
-                    found.append(f"line {node.lineno}: {base_name(func.value)}.{func.attr}()")
-                if isinstance(func, ast.Name) and func.id in _ATTRIBUTE_SETTERS and node.args and base_name(node.args[0]) in _PROTECTED_NAMES:
-                    found.append(f"line {node.lineno}: {func.id}({base_name(node.args[0])}, ...)")
-        self.assertEqual([], found)
-
-    def test_the_module_never_sets_an_attribute_of_what_it_imports(self):
-        # A module-level `litellm.modify_params = True` would change every
-        # request the proxy sends without touching a hook.
-        tree = ast.parse(_FILE.read_text())
-        imported = set()
-        for node in ast.walk(tree):
-            if isinstance(node, (ast.Import, ast.ImportFrom)):
-                imported |= {(alias.asname or alias.name).split(".")[0] for alias in node.names}
-
-        def base_name(node):
-            while isinstance(node, (ast.Subscript, ast.Attribute)):
-                node = node.value
-            return node.id if isinstance(node, ast.Name) else None
-
-        found = []
-        for node in ast.walk(tree):
-            targets = node.targets if isinstance(node, (ast.Assign, ast.Delete)) else (
-                [node.target] if isinstance(node, (ast.AugAssign, ast.AnnAssign)) else [])
-            for target in targets:
-                if isinstance(target, (ast.Subscript, ast.Attribute)) and base_name(target) in imported:
-                    found.append(f"line {node.lineno}: write into {base_name(target)}")
-            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in _ATTRIBUTE_SETTERS
-                    and node.args and base_name(node.args[0]) in imported):
-                found.append(f"line {node.lineno}: {node.func.id}({base_name(node.args[0])}, ...)")
-        self.assertEqual([], found)
-
     def test_no_hook_changes_what_it_is_handed(self):
         # The AST checks read names; this one runs every hook on nested,
         # LiteLLM-shaped objects and compares them before and after, so a write
@@ -678,13 +624,34 @@ class ObserveOnlyGuardTest(unittest.TestCase):
                 usage=SimpleNamespace(prompt_tokens=3, completion_tokens=2, total_tokens=5),
             )
 
+        def filtered():
+            # A content_filter answer carrying every field _provider_reasons reads.
+            return SimpleNamespace(
+                id="resp-2", model="gemini/gemini-4-argon",
+                choices=[SimpleNamespace(
+                    index=0, finish_reason="content_filter",
+                    provider_specific_fields={"native_finish_reason": "SAFETY"},
+                    message=SimpleNamespace(role="assistant", content="",
+                                            provider_specific_fields={"stop_reason": "refusal"}))],
+                # Not in sorted order, so a sort in place shows.
+                vertex_ai_safety_results=[[dict(_QUIET_RATING), dict(_BLOCKED_RATING)]],
+                _hidden_params={"vertex_ai_safety_results": [[dict(_BLOCKED_RATING)]]},
+            )
+
+        def filtered_dict():
+            return {"choices": [{"finish_reason": "content_filter", "message": {"content": ""},
+                                 "provider_specific_fields": {"native_finish_reason": "SAFETY"}}],
+                    "vertex_ai_safety_results": [[dict(_BLOCKED_RATING)]]}
+
         def chunk(text, finish=None):
             return SimpleNamespace(id="resp-1", choices=[SimpleNamespace(
                 index=0, finish_reason=finish, delta=SimpleNamespace(role="assistant", content=text))])
 
         def call_kwargs():
             return _kwargs(optional_params={"temperature": 1.0, "max_tokens": 64},
-                           original_response=json.dumps({"candidates": [{"finishReason": "STOP"}]}))
+                           original_response=_gemini_body(
+                               candidates=[{"finishReason": "SAFETY", "safetyRatings": [_QUIET_RATING, _BLOCKED_RATING]}],
+                               promptFeedback={"blockReason": "SAFETY", "safetyRatings": [_BLOCKED_RATING]}))
 
         logger = self.mod.proxy_handler_instance
         start = dt.datetime(2026, 12, 15, 9, 29, 46, tzinfo=dt.timezone.utc)
@@ -692,22 +659,34 @@ class ObserveOnlyGuardTest(unittest.TestCase):
 
         def check(name, run, *handed):
             before = _snapshot(handed)
-            with redirect_stderr(io.StringIO()):
+            buf = io.StringIO()
+            with redirect_stderr(buf):
                 run()
             self.assertEqual(before, _snapshot(handed), name)
+            return [json.loads(raw) for raw in buf.getvalue().splitlines()]
 
         kwargs, messages = call_kwargs(), [{"role": "user", "content": "q"}]
         check("log_pre_api_call", lambda: logger.log_pre_api_call("model-default", messages, kwargs), kwargs, messages)
-        kwargs, answer = call_kwargs(), response()
-        check("async_log_success_event",
-              lambda: asyncio.run(logger.async_log_success_event(kwargs, answer, start, end)), kwargs, answer)
+        for label, make in (("stop", response), ("content_filter", filtered), ("content_filter dict", filtered_dict)):
+            kwargs, answer = call_kwargs(), make()
+            (line,) = check(f"async_log_success_event ({label})",
+                            lambda: asyncio.run(logger.async_log_success_event(kwargs, answer, start, end)),
+                            kwargs, answer)
+            if label != "stop":
+                # The provider-reason path ran, so its reads were the ones compared.
+                self.assertEqual("SAFETY", line.get("nativeFinishReason"), label)
+                self.assertTrue(line.get("safetyRatings"), label)
         kwargs = call_kwargs()
         failure = RuntimeError("upstream failed")
         check("async_log_failure_event",
               lambda: asyncio.run(logger.async_log_failure_event(kwargs, failure, start, end)), kwargs)
 
-        for cancel in (False, True):
+        for cancel, logged in ((False, False), (True, False), (False, True), (True, True)):
             request_data = call_kwargs()
+            if logged:
+                # LiteLLM's logging object: the stream hook reads its start and first-chunk times.
+                request_data["litellm_logging_obj"] = SimpleNamespace(
+                    start_time=start, completion_start_time=None, model_call_details={"model": "model-default"})
             chunks = [chunk("a"), chunk("b"), chunk("", finish="stop")]
 
             async def stream():
@@ -723,8 +702,74 @@ class ObserveOnlyGuardTest(unittest.TestCase):
                     out = [item async for item in gen]
                     self.assertEqual([id(c) for c in chunks], [id(o) for o in out])
 
-            check(f"async_post_call_streaming_iterator_hook (cancel={cancel})",
+            check(f"async_post_call_streaming_iterator_hook (cancel={cancel}, logging object={logged})",
                   lambda: asyncio.run(run()), request_data, chunks)
+
+
+class ObserveOnlySourceTest(unittest.TestCase):
+    """The guard's static half: it reads the hook's source and never loads it, so
+    an edit fails here on the rule it breaks rather than on an import error."""
+
+    def setUp(self):
+        self.tree = ast.parse(_FILE.read_text())
+
+    def writes_into(self, names):
+        found = []
+        for node in ast.walk(self.tree):
+            for target in _flat_targets(node):
+                if isinstance(node, ast.AugAssign) and isinstance(target, ast.Name) and target.id in names:
+                    found.append(f"line {node.lineno}: in-place {target.id} op=")
+                if isinstance(target, (ast.Subscript, ast.Attribute)) and _base_name(target) in names:
+                    found.append(f"line {node.lineno}: write into {_base_name(target)}")
+            if isinstance(node, ast.Call):
+                func = node.func
+                if isinstance(func, ast.Attribute) and func.attr in _MUTATING_METHODS and _base_name(func.value) in names:
+                    found.append(f"line {node.lineno}: {_base_name(func.value)}...{func.attr}()")
+                if isinstance(func, ast.Name) and func.id in _ATTRIBUTE_SETTERS and node.args and _base_name(node.args[0]) in names:
+                    found.append(f"line {node.lineno}: {func.id}({_base_name(node.args[0])}, ...)")
+        return found
+
+    def test_the_module_never_writes_into_the_request_the_answer_or_the_messages(self):
+        self.assertEqual([], self.writes_into(_PROTECTED_NAMES))
+
+    def test_the_module_never_changes_what_it_imports(self):
+        # A module-level `litellm.modify_params = True` or
+        # `litellm.callbacks.append(...)` would change every request the proxy
+        # sends without touching a hook.
+        imported = set()
+        for node in ast.walk(self.tree):
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                imported |= {(alias.asname or alias.name).split(".")[0] for alias in node.names}
+        self.assertEqual([], self.writes_into(imported))
+
+
+def _base_name(node):
+    """The variable a subscript, attribute or call chain starts from: `kwargs` in `kwargs.get("p")["t"]`."""
+    while isinstance(node, (ast.Subscript, ast.Attribute, ast.Call)):
+        node = node.func if isinstance(node, ast.Call) else node.value
+    return node.id if isinstance(node, ast.Name) else None
+
+
+def _flat_targets(node):
+    """Every target a statement assigns, binds or deletes, tuple and list unpacking flattened."""
+    if isinstance(node, (ast.Assign, ast.Delete)):
+        pending = list(node.targets)
+    elif isinstance(node, (ast.AugAssign, ast.AnnAssign, ast.For, ast.AsyncFor, ast.NamedExpr)):
+        pending = [node.target]
+    elif isinstance(node, (ast.With, ast.AsyncWith)):
+        pending = [item.optional_vars for item in node.items if item.optional_vars is not None]
+    else:
+        return []
+    out = []
+    while pending:
+        target = pending.pop()
+        if isinstance(target, (ast.Tuple, ast.List)):
+            pending.extend(target.elts)
+        elif isinstance(target, ast.Starred):
+            pending.append(target.value)
+        else:
+            out.append(target)
+    return out
 
 
 def _snapshot(value):

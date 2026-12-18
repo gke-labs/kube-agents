@@ -29,7 +29,7 @@ whatever its bytes, so editing it moves no key. Tests stand in for the pin
 overrides only an allowlist of observe-only hooks; every hook, run on
 LiteLLM-shaped requests, answers and stream chunks, leaves them as they were and
 yields the same chunks in order; and the module writes into no argument it is
-handed and sets no attribute of a module it imports.
+handed and changes nothing in a module it imports.
 tests/test_litellm_replay_key.py fails if a keyed file imports a guarded one.
 These catch the edits likely to slip into a logger, not every way Python can
 reach the proxy, so a reviewer of a guarded file reads it as a key change
