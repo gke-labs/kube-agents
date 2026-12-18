@@ -378,20 +378,41 @@ class UnattendedWriteCodeownersRefusalTest(unittest.TestCase):
             "an answer that is a stand-in": mock.Mock(),
             "an answer that is a number": 7,
         }
+        # The rule reads the paths of the adapter class, so the answer is on
+        # the class for the time of the call. The answer is also on the
+        # object, which the rule does not read.
         for label, paths in answers.items():
             for kind in sorted(ADAPTERS):
                 with self.subTest(paths=label, kind=kind):
                     files = Files()
-                    self.assertEqual(self.kind, self.refusal(forge(kind, paths), LOGIN, files))
+                    with mock.patch.object(ADAPTERS[kind], "codeowners_paths", paths):
+                        self.assertEqual(self.kind, self.refusal(forge(kind, paths), LOGIN, files))
                     self.assertEqual([], files.read)
 
     def test_what_is_no_adapter_object_refuses(self):
         # The class of the forge must be exactly an adapter of the image, as
-        # the forge rule of the permit asks. Each object here has paths, so
-        # only its class refuses.
+        # the forge rule of the permit asks. The class test comes first: the
+        # rule reads no paths of an object here or of its class, also where
+        # the read raises.
         paths = self.paths["github"]
         subclasses = [type(f"Local{cls.__name__}", (cls,), {}) for cls in providers.AVAILABLE]
+
+        class PathsThatRaise:
+            @property
+            def codeowners_paths(self):
+                raise RuntimeError("the paths of an object that is no adapter object were read")
+
+        class KindWithPathsThatRaise(type):
+            @property
+            def codeowners_paths(cls):
+                raise RuntimeError("the paths of a class that is no adapter class were read")
+
+        class ClassPathsThatRaise(metaclass=KindWithPathsThatRaise):
+            pass
+
         not_known = {
+            "an object whose paths raise when they are read": PathsThatRaise(),
+            "an object of a class whose paths raise when they are read": ClassPathsThatRaise(),
             "a bare object with paths": types.SimpleNamespace(codeowners_paths=paths),
             "an object with a name and paths": types.SimpleNamespace(name="github", codeowners_paths=paths),
             "a stand-in": mock.Mock(codeowners_paths=paths),
@@ -412,8 +433,8 @@ class UnattendedWriteCodeownersRefusalTest(unittest.TestCase):
     def test_the_class_of_the_forge_is_compared_by_identity(self):
         # The class of the forge is compared by identity with each adapter
         # class: a class that is none of them is refused, whatever it has in
-        # common with one. Each object here has the adapter's paths, so only
-        # its class refuses.
+        # common with one. The class of each object here has the adapter's
+        # paths, so only the class test refuses.
         for adapter in providers.AVAILABLE:
             with self.subTest(kind=adapter.name):
                 metaclass = type(
@@ -441,18 +462,54 @@ class UnattendedWriteCodeownersRefusalTest(unittest.TestCase):
                 files = Files({path: f"* @{LOGIN}\n" for path in adapter.codeowners_paths})
                 self.assertEqual(self.kind, self.refusal(other(), LOGIN, files))
                 self.assertEqual([], files.read)
-                # An object of the base class of the adapters with the
-                # adapter's paths on it: its class is none of the adapters.
+                # An object of the base class of the adapters, with the
+                # adapter's paths on that class for the time of the call: its
+                # class is none of the adapters.
                 base = providers.Forge.__new__(providers.Forge)
-                base.codeowners_paths = adapter.codeowners_paths
                 self.assertTrue(issubclass(adapter, type(base)))
                 files = Files({path: f"* @{LOGIN}\n" for path in adapter.codeowners_paths})
-                self.assertEqual(self.kind, self.refusal(base, LOGIN, files))
+                with mock.patch.object(providers.Forge, "codeowners_paths", adapter.codeowners_paths):
+                    self.assertEqual(self.kind, self.refusal(base, LOGIN, files))
                 self.assertEqual([], files.read)
                 # The control: an object of the adapter class itself is read.
                 files = Files()
                 self.assertIsNone(self.refusal(forge(adapter.name), LOGIN, files))
                 self.assertEqual(list(adapter.codeowners_paths), files.read)
+
+    def test_the_paths_are_read_from_the_adapter_class(self):
+        # An object of an adapter class that has other paths on it. The rule
+        # reads each path of the class, and no other path.
+        other_paths = ("other/CODEOWNERS",)
+        for adapter in providers.AVAILABLE:
+            own = adapter.codeowners_paths
+            made = forge(adapter.name, other_paths)
+            self.assertIs(adapter, type(made))
+            self.assertEqual(other_paths, made.codeowners_paths)
+            self.assertTrue(set(own).isdisjoint(other_paths))
+            for path in own:
+                with self.subTest(kind=adapter.name, path=path):
+                    files = Files({path: f"* @{LOGIN}\n"})
+                    self.assertEqual(self.named.format(path=path), self.refusal(made, LOGIN, files))
+                    self.assertNotIn(other_paths[0], files.read)
+            with self.subTest(kind=adapter.name, files="none"):
+                files = Files()
+                self.assertIsNone(self.refusal(made, LOGIN, files))
+                self.assertEqual(list(own), files.read)
+            # The other direction: the class has no paths for the time of the
+            # call, and the object has the adapter's paths.
+            with self.subTest(kind=adapter.name, paths="on the object alone"):
+                files = Files({path: f"* @{LOGIN}\n" for path in own})
+                with mock.patch.object(adapter, "codeowners_paths", ()):
+                    self.assertEqual(self.kind, self.refusal(forge(adapter.name, own), LOGIN, files))
+                self.assertEqual([], files.read)
+            # A value on the object that the rule does not take as paths.
+            # The rule reads the paths of the class: with no file there, the
+            # object passes.
+            for label, value in {"an empty tuple": (), "a list": list(own), "a number": 7}.items():
+                with self.subTest(kind=adapter.name, value_on_the_object=label):
+                    files = Files()
+                    self.assertIsNone(self.refusal(forge(adapter.name, value), LOGIN, files))
+                    self.assertEqual(list(own), files.read)
 
     def test_a_stub_of_the_registry_refuses(self):
         # The registry gives a stub for a host that it has a name for and no
@@ -465,9 +522,10 @@ class UnattendedWriteCodeownersRefusalTest(unittest.TestCase):
                 files = Files()
                 self.assertEqual(self.kind, self.refusal(stub, LOGIN, files))
                 self.assertEqual([], files.read)
-                # With paths on the stub, its class still refuses.
-                stub.codeowners_paths = ADAPTERS[name].codeowners_paths
-                self.assertEqual(self.kind, self.refusal(stub, LOGIN, files))
+                # With the adapter's paths on the class of the stub, its class
+                # still refuses.
+                with mock.patch.object(providers.StubForge, "codeowners_paths", ADAPTERS[name].codeowners_paths):
+                    self.assertEqual(self.kind, self.refusal(stub, LOGIN, files))
                 self.assertEqual([], files.read)
 
     def test_nothing_calls_the_rule_yet(self):

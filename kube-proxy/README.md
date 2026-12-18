@@ -47,7 +47,9 @@ off.
 ### Who is gated
 
 Only callers the identity map names. A caller the proxy admits whose username is not a key of the
-map is not asked for a credential and is handled as `k8s-api-proxy` handles it. An empty map (`{}`)
+map is not asked for a credential and is handled as `k8s-api-proxy` handles it; the
+[caller contract](../k8s-api-proxy/README.md#what-the-proxy-holds-each-caller-to) sets the gated
+and ungated callers side by side. An empty map (`{}`)
 in the environment turns the gate off. A map read from a file keeps it on, with no workers (below).
 
 ### Who is admitted as a worker

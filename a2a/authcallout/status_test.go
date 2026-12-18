@@ -18,6 +18,7 @@ func get(t *testing.T, h http.Handler, path string) (int, string) {
 // The DoD item this endpoint exists for: the served map version has to be
 // checkable against the running system, not inferred from the rendered object.
 func TestStatusReportsTheServedVersionAndUsers(t *testing.T) {
+	t.Parallel()
 	s := quietStore()
 	if err := s.Update([]byte(mapWithVersion("abc123", "gateway"))); err != nil {
 		t.Fatalf("Update: %v", err)
@@ -51,6 +52,7 @@ func TestStatusReportsTheServedVersionAndUsers(t *testing.T) {
 // A half-landed re-render is visible: the status names the shard count and
 // what the set it holds is waiting on, while the served version stays.
 func TestStatusReportsWhatTheShardsAreWaitingOn(t *testing.T) {
+	t.Parallel()
 	s := shardedStore(t, 2)
 	if err := s.UpdateShard(0, []byte(shardDoc("v1", 0, 2, "gateway"))); err != nil {
 		t.Fatalf("UpdateShard: %v", err)
@@ -75,6 +77,7 @@ func TestStatusReportsWhatTheShardsAreWaitingOn(t *testing.T) {
 // rendered map", which is the only thing that makes BusCredentialsReady true
 // rather than hopeful. A callout with no map must fail it.
 func TestReadinessFailsUntilAMapIsServed(t *testing.T) {
+	t.Parallel()
 	s := quietStore()
 	h := StatusHandler(s, nil)
 
@@ -102,6 +105,7 @@ func TestReadinessFailsUntilAMapIsServed(t *testing.T) {
 // serving an older version than the operator rendered — otherwise looks exactly
 // like nothing having been rendered at all.
 func TestARefusedUpdateIsVisibleWhileStillServing(t *testing.T) {
+	t.Parallel()
 	s := quietStore()
 	if err := s.Update([]byte(mapWithVersion("good", "gateway"))); err != nil {
 		t.Fatalf("Update: %v", err)
@@ -131,6 +135,7 @@ func TestARefusedUpdateIsVisibleWhileStillServing(t *testing.T) {
 // should be taken out of the Service, not killed: restarting it throws away the
 // map it already had and cannot make the API server answer sooner.
 func TestLivenessDoesNotDependOnTheMap(t *testing.T) {
+	t.Parallel()
 	s := quietStore()
 	if code, _ := get(t, StatusHandler(s, nil), LivePath); code != http.StatusOK {
 		t.Errorf("liveness = %d with no map, want 200", code)
@@ -141,6 +146,7 @@ func TestLivenessDoesNotDependOnTheMap(t *testing.T) {
 // detached from the bus answers nothing, and answers it while holding a
 // perfectly good map -- so nothing about the map can report that state.
 func TestReadinessFailsWhenDetachedFromTheBusEvenWithAMap(t *testing.T) {
+	t.Parallel()
 	s := quietStore()
 	if err := s.Update([]byte(mapWithVersion("v9", "gateway"))); err != nil {
 		t.Fatalf("Update: %v", err)
@@ -174,6 +180,7 @@ func TestReadinessFailsWhenDetachedFromTheBusEvenWithAMap(t *testing.T) {
 // restart driven by the process exiting, not by the kubelet killing a pod
 // mid-TokenReview.
 func TestLivenessDoesNotDependOnTheBusEither(t *testing.T) {
+	t.Parallel()
 	s := quietStore()
 	h := StatusHandler(s, func() bool { return false })
 	if code, _ := get(t, h, LivePath); code != http.StatusOK {
@@ -184,6 +191,7 @@ func TestLivenessDoesNotDependOnTheBusEither(t *testing.T) {
 // With an expected version, a replica serving any other version is not
 // ready, and serving it, it is; without one, any map will do.
 func TestReadinessCanRequireTheExpectedMapVersion(t *testing.T) {
+	t.Parallel()
 	s := quietStore()
 	if err := s.Update([]byte(mapWithVersion("frozen1", "gateway"))); err != nil {
 		t.Fatal(err)
@@ -204,6 +212,7 @@ func TestReadinessCanRequireTheExpectedMapVersion(t *testing.T) {
 // probe failure during a startup where one shard's watch is forbidden or slow
 // points at that shard rather than at the network.
 func TestReadinessNamesTheShardsStillPending(t *testing.T) {
+	t.Parallel()
 	s := shardedStore(t, 2)
 	if err := s.UpdateShard(0, []byte(shardDoc("v1", 0, 2, "gateway"))); err != nil {
 		t.Fatalf("UpdateShard: %v", err)

@@ -16,18 +16,56 @@ and exits 1 when anything on it isn't what main declared or what GKE manages:
   GKE add-on manager's label with its Service in a GKE namespace);
 - kube-dns carries no stubDomains or upstreamNameservers;
 - the agent namespace holds no Service, EndpointSlice, NetworkPolicy, workload
-  or bare Pod the chart doesn't label or something else doesn't own;
-- every DaemonSet outside it is GKE's or owned;
-- no pod outside it and GKE's namespaces, whatever controls it, runs with
-  the host's network or PID namespace, privileged, or with a capability that
-  reaches other pods' traffic, unless the chart labels it;
+  or bare Pod the chart doesn't label or that no owner vouches for. An owner
+  vouches only when it exists, is of a kind this check knows (OWNER_RESOURCES),
+  has the uid the reference names, and itself passes: the chart labels it, or
+  an owner of its own vouches for it, within MAX_OWNER_HOPS (#10391);
+- every DaemonSet outside it is GKE's, the chart's, or vouched for the same way;
+- no controller outside it (Deployment, ReplicaSet, StatefulSet, DaemonSet, Job
+  or CronJob) has a pod template that reaches the host, by the rule for pods
+  below, unless the chart labels it or, in GKE's namespaces, GKE manages it: it
+  carries the add-on manager's label in Reconcile mode (the add-on manager puts
+  a changed template back), or it runs only GKE's images and its owner chain
+  reaches a controller with GKE's label. A controller with no pod yet (scaled to
+  zero, a CronJob that hasn't fired, a DaemonSet that matches no node) can start
+  one during the run (#10392). Every controller's own template is read; a
+  ReplicaSet or Job whose Deployment or CronJob (matched by name and uid) is
+  reported too is left to that owner, so one leftover is one finding;
+- no pod outside it, whatever controls it, runs with the host's network, PID
+  or IPC namespace, a hostPath volume, privileged, or with a capability that
+  reaches other pods' traffic (ephemeral containers included), unless the
+  chart labels it or, in GKE's namespaces (kube-system, gmp-system, and any
+  gke-* namespace carrying GKE's add-on label), GKE manages it: no ephemeral
+  container, and either its owner chain reaches a controller with GKE's add-on
+  label and it runs only GKE's images (gke.gcr.io or a regional gke-release
+  mirror), or it has the balloon pod's whole shape (balloon_shaped: kube-system,
+  host network only, no volumes or init containers, gke.gcr.io/pause running
+  /pause unprivileged), or it is a mirrored static pod running only GKE's images;
 - the project's Cloud DNS zones are the expected ones plus GKE's per-cluster zones;
-- the project's IAM passes scripts/verify_ci_pool_project.py's IAM check;
+- the project's IAM grants nothing beyond what scripts/verify_ci_pool_project.py's
+  IAM check allows: an extra, public or widened grant is a mismatch, read by its
+  finding id from the check's --report. A missing grant or a missing account, and
+  any finding the verifier calls lease-silent (LEASE_SILENT_FINDINGS), take
+  nothing from what a presubmit could reach and change no recorded answer, so
+  they are noted and written to the report under "ignored_iam", not counted. A
+  read the verifier reports as failed is a mismatch whatever sits beside it: a
+  policy it failed to read or parse ("Failed reading/parsing ..."), or a bound
+  calendar-mode role it could not read for any reason but NOT_FOUND. A failed
+  read of a service account's own policy, which checks only bindings this
+  ignores (its Workload Identity or token-creator ones), is filed under the
+  account's absent finding and ignored with it. A refused
+  or transient read is a note, as the verifier's exit 2 is. A report this
+  cannot read is a mismatch;
 - LiteLLM, the replay proxy, their ConfigMap and the two inference Services
   match the release's own manifest; each running pod of those Deployments runs
   the template's containers, and its image digest is the one pinned (LiteLLM)
   or the one the registry holds for the tag (the proxy); the Services'
   EndpointSlices point only at those pods.
+
+It bounds itself (--deadline-seconds) and, when the budget runs out or the
+caller's `timeout` sends SIGTERM (the first one; any later one is ignored),
+still prints and writes what it found and names the checks it did not run, or
+says it stopped between two checks.
 
 Exit 0 when every check passes, 1 when any finds a mismatch, 2 when something
 could not be read (the caller treats it as 1: an answer path it can't vouch for
@@ -39,10 +77,16 @@ while the night runs, nor against a cluster admin faking GKE's labels.
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
+import math
+import os
 import re
+import signal
 import subprocess
 import sys
+import tempfile
+import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 EXIT_CLEAN = 0
@@ -56,7 +100,8 @@ HELM_RELEASE_ANNOTATION = "meta.helm.sh/release-name"
 GKE_ADDON_LABEL = "addonmanager.kubernetes.io/mode"
 # Namespaces GKE runs its own add-ons in; a webhook carrying the add-on
 # manager's label must have its Service in one of these.
-GKE_NAMESPACE_RE = re.compile(r"^(kube-system|gmp-system|gke-[a-z0-9-]+)$")
+GKE_BASE_NAMESPACES = frozenset({"kube-system", "gmp-system"})
+GKE_NAMESPACE_RE = re.compile(r"^(" + "|".join(sorted(GKE_BASE_NAMESPACES)) + r"|gke-[a-z0-9-]+)$")
 # A webhook served by the control plane itself, as GKE's common webhooks are.
 LOCALHOST_URL_RE = re.compile(r"^https://localhost(:\d+)?(/|$)")
 # GKE's private zone for a cluster's Cloud DNS: gke-<cluster>-<8 hex>-dns.
@@ -69,16 +114,170 @@ ANSWER_DEPLOYMENTS = ("litellm", "inference-replay-shadow")
 ANSWER_CONFIGMAPS = ("litellm-config",)
 ANSWER_SERVICES = ("inference-gateway", "inference-gateway-upstream")
 DIGEST_RE = re.compile(r"@(sha256:[0-9a-f]{64})$")
+# What the kubelet stamps on the API copy of a static pod it runs.
+MIRROR_POD_ANNOTATION = "kubernetes.io/config.mirror"
+# Where GKE's add-on images come from: gke.gcr.io, or a regional mirror of
+# gke-release (us-central1-artifactregistry.gcr.io/gke-release/...).
+GKE_IMAGE_RE = re.compile(r"^(gke\.gcr\.io/|[a-z0-9-]+-artifactregistry\.gcr\.io/gke-release/)")
+# The one bare pod GKE runs on the pool's host clusters: the balloon pod, only
+# gke.gcr.io/pause running /pause. Pause has no shell, so on the host's network
+# it can do nothing; any other image or command in a bare pod is not GKE's.
+GKE_PAUSE_IMAGE = "gke.gcr.io/pause:"
+GKE_PAUSE_COMMANDS = ((), ("/pause",))
+BALLOON_NAMESPACE = "kube-system"
+# (GKE_BASE_NAMESPACES, above: the namespaces GKE always has. A gke-* namespace
+# counts as GKE's only when it carries GKE's add-on label: gke_namespace.)
+# How far up a pod's owner chain is followed (Pod -> ReplicaSet -> Deployment
+# is two hops; a chain longer than this, or one that loops, is not GKE's).
+MAX_OWNER_HOPS = 8
+# The controllers a pod's owner chain is followed through, by kind.
+OWNER_KINDS = {"ReplicaSet": "replicasets", "Deployment": "deployments", "DaemonSet": "daemonsets",
+               "StatefulSet": "statefulsets", "Job": "jobs", "CronJob": "cronjobs"}
+# Every owner kind an ownerReference may name and still vouch for an object
+# (#10391), by kind: the resource kubectl lists it as. All are namespaced, so an
+# owner is looked up in the object's own namespace. The operator stamps its
+# objects with the PlatformAgent as owner (and the litellm Deployment for its
+# NetworkPolicy); its other custom resources are listed in case it starts owning
+# objects through them. A kind not here, a cluster scoped one such as a
+# Namespace or a Node included, vouches for nothing.
+CR_GROUP = "kubeagents.x-k8s.io"
+OWNER_RESOURCES = {
+    **OWNER_KINDS, "Service": "services", "Pod": "pods",
+    **{k: f"{r}.{CR_GROUP}" for k, r in (
+        ("PlatformAgent", "platformagents"), ("AgentProfile", "agentprofiles"),
+        ("AgentSchedule", "agentschedules"), ("AgentPlugin", "agentplugins"),
+        ("DispatchJobTemplate", "dispatchjobtemplates"), ("ScheduleRunners", "schedulerunners"),
+        ("TeamBinding", "teambindings"), ("Tier", "tiers"))},
+}
+# The controllers whose pod templates check_controller_templates reads, and
+# where each keeps its template.
+TEMPLATE_CONTROLLERS = ("deployments", "replicasets", "statefulsets", "daemonsets", "jobs", "cronjobs")
+# The owner whose template a controller's comes from, by resource: when both are
+# reported, the owned one is left out (check_controller_templates).
+TEMPLATE_PARENT = {"replicasets": "Deployment", "jobs": "CronJob"}
+# The add-on manager's mode in which it reconciles the object back to GKE's
+# manifest, template included; EnsureExists only creates it.
+GKE_ADDON_RECONCILE = "Reconcile"
 # Capabilities that let a pod reach other pods' traffic or processes.
 HOST_REACHING_CAPABILITIES = frozenset({"NET_ADMIN", "NET_RAW", "SYS_ADMIN", "SYS_PTRACE", "ALL"})
 
 Runner = Callable[[Sequence[str], Optional[str]], Tuple[int, str, str]]
 
+# The verifier's --report (docs/ci-health.md, "The pool-state scan"): its IAM
+# check's record and the fields of each finding.
+IAM_CHECK_ID = "iam"
+IAM_REPORT_STATUS_FAIL = "fail"
+# IAM findings that only say a grant or an account is missing: they narrow what
+# a lease can reach, so they cannot be what a presubmit left behind to change an
+# answer. Everything else (extra, public, a custom role's permissions, a failed
+# check with no finding, an id this does not know) counts.
+# A read or parse the IAM check could not finish: the verifier writes it as a
+# detail and names no finding for it (verify_ci_pool_project.py's IAM check,
+# "Failed reading ..." / "Failed parsing ..."), and what it could not read --
+# the project policy, a service account's policy (a failed parse; a failed
+# read files under its absent finding), the calendar-mode role (a failed parse;
+# a failed read is IAM_UNREADABLE_ROLE_DETAIL's) -- is where an extra or
+# widened grant would show. Any such detail fails closed, whatever
+# the findings beside it are.
+IAM_UNFINISHED_DETAIL = re.compile(r"^Failed (?:reading|parsing)\b")
+# The calendar-mode role the GSA is bound to, read back with an error that is
+# neither a refusal nor transient: the verifier files it under the role's
+# missing finding (ignorable here) and quotes the error in this detail. Only a
+# NOT_FOUND is the role absent, a binding that grants nothing; any other error
+# left the role's permissions unread, so it fails closed like the others.
+IAM_UNREADABLE_ROLE_DETAIL = re.compile(r"^The platform agent GSA is bound to \S+ on \S+, but the role could not be read \(")
+# Searched only in the quoted error's first ERROR: line (its first line when
+# none starts so), after the prefix: the prefix carries the project id, which
+# can itself hold a word like 404; gcloud may write WARNING: lines first, and
+# puts the status on its ERROR: line, so a NOT_FOUND: on a later line (a cause
+# it quotes) is not the role's.
+IAM_ROLE_NOT_FOUND = re.compile(r"\bNOT_FOUND:")
+# How much of a verifier detail or unread entry a finding or note quotes:
+# enough for the calendar role's detail, whose prefix alone runs to about 150
+# characters, to keep the status of the error it quotes.
+IAM_QUOTE_CHARS = 600
+# The who-segment is an account's slug: never `public` (an allUsers or
+# allAuthenticatedUsers grant), whatever follows it.
+IAM_IGNORED_FINDING = re.compile(
+    r"^iam/(?!public/)[a-z0-9-]+/(?:missing(?:/.*)?|absent|workload-identity)$|^iam/fleet-reader/token-creator/[^/]+$"
+)
+
+
+def lease_silent_findings(verifier: str) -> frozenset:
+    """The verifier's LEASE_SILENT_FINDINGS, read from the module itself; empty when it cannot be loaded, which
+    only means fewer findings are ignored."""
+    try:
+        spec = importlib.util.spec_from_file_location("_prerecord_verifier", verifier)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return frozenset(getattr(module, "LEASE_SILENT_FINDINGS", frozenset()))
+    except TimedOut:
+        # The deadline or the caller's SIGTERM landed during the import: it must stop the run, not read as a
+        # verifier this cannot load.
+        raise
+    except Exception:  # noqa: BLE001 -- a verifier this cannot import ignores nothing extra
+        return frozenset()
+
+
+def unreadable_role(detail: str) -> bool:
+    """A bound calendar-mode role the verifier could not read, for any reason but the role being absent."""
+    m = IAM_UNREADABLE_ROLE_DETAIL.match(detail)
+    if not m:
+        return False
+    lines = detail[m.end():].split("\n")
+    status = next((line for line in lines if line.lstrip().startswith("ERROR:")), lines[0])
+    return not IAM_ROLE_NOT_FOUND.search(status)
+
+
+def iam_report_findings(
+    report_text: Optional[str], lease_silent: frozenset
+) -> Optional[Tuple[List[str], List[str], List[str], List[str]]]:
+    """(The IAM findings that count, the ones ignored, the details of reads the check could not finish, its unread
+    entries) from the verifier's --report, or None when the report is missing, malformed, or has no failing IAM
+    record with findings."""
+    try:
+        doc = json.loads(report_text or "")
+        record = doc["checks"][IAM_CHECK_ID]
+        if record["status"] != IAM_REPORT_STATUS_FAIL:
+            return None
+        ids = [f["id"] for f in record["findings"]]
+        details = [str(d) for d in record.get("details") or []]
+        unread = [str(u) for u in record.get("unread") or []]
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return None
+    if not ids or not all(isinstance(i, str) for i in ids):
+        return None
+    ignored = [i for i in ids if IAM_IGNORED_FINDING.match(i) or i in lease_silent]
+    unfinished = [d for d in details if IAM_UNFINISHED_DETAIL.match(d) or unreadable_role(d)]
+    return [i for i in ids if i not in ignored], ignored, unfinished, unread
+
+
+# The longest any one read may take, and the script's own budget unless
+# --deadline-seconds says otherwise: it bounds itself, so a host without
+# `timeout` still has a bound, and it stops in time to write its report.
+CALL_TIMEOUT_SECONDS = 120
+DEFAULT_DEADLINE_SECONDS = 170
+
+
+class TimedOut(Exception):
+    """The budget ran out, or the caller's `timeout` sent SIGTERM."""
+
+
+_DEADLINE = [float("inf")]
+
 
 def run(cmd: Sequence[str], stdin: Optional[str] = None) -> Tuple[int, str, str]:
+    left = _DEADLINE[0] - time.monotonic()
+    if left <= 0:
+        raise TimedOut("the budget ran out")
     try:
-        done = subprocess.run(list(cmd), input=stdin, capture_output=True, text=True, timeout=120)
-    except (OSError, subprocess.TimeoutExpired) as exc:
+        done = subprocess.run(list(cmd), input=stdin, capture_output=True, text=True,
+                              timeout=min(CALL_TIMEOUT_SECONDS, left))
+    except subprocess.TimeoutExpired as exc:
+        if _DEADLINE[0] - time.monotonic() <= 0:
+            raise TimedOut("the budget ran out") from exc
+        return 127, "", str(exc)
+    except OSError as exc:
         return 127, "", str(exc)
     return done.returncode, done.stdout, done.stderr
 
@@ -137,6 +336,10 @@ class Check:
         self.findings: List[str] = []
         self.unread: List[str] = []
         self.notes: List[str] = []
+        self.ignored_iam: List[str] = []
+        self._labelled_namespaces: Optional[set] = None
+        # (resource, namespace) -> the items there, read once each (owner lookups).
+        self._listed: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
 
     # --- reads -------------------------------------------------------------
     def kubectl_raw(self, *argv: str, namespace: Optional[str] = None, stdin: Optional[str] = None) -> str:
@@ -166,8 +369,19 @@ class Check:
         release = (meta.get("annotations") or {}).get(HELM_RELEASE_ANNOTATION)
         return labels.get(HELM_MANAGED_BY[0]) == HELM_MANAGED_BY[1] and release in self.args.releases
 
-    @staticmethod
-    def gke_webhook(cfg: Dict[str, Any]) -> bool:
+    def gke_namespace(self, ns: str) -> bool:
+        """kube-system and gmp-system, or a gke-* namespace carrying GKE's
+        add-on label, as every one GKE creates does. One rule for every check."""
+        if not GKE_NAMESPACE_RE.match(ns):
+            return False
+        if ns in GKE_BASE_NAMESPACES:
+            return True
+        if self._labelled_namespaces is None:  # read once, only when a gke-* namespace comes up
+            self._labelled_namespaces = {n["metadata"]["name"] for n in self.items("namespaces")
+                                         if GKE_ADDON_LABEL in (n["metadata"].get("labels") or {})}
+        return ns in self._labelled_namespaces
+
+    def gke_webhook(self, cfg: Dict[str, Any]) -> bool:
         hooks = cfg.get("webhooks") or []
         if not hooks:
             return False
@@ -176,11 +390,59 @@ class Check:
             return True
         labels = cfg.get("metadata", {}).get("labels") or {}
         return GKE_ADDON_LABEL in labels and all(
-            GKE_NAMESPACE_RE.match((c.get("service") or {}).get("namespace") or "") for c in configs)
+            self.gke_namespace((c.get("service") or {}).get("namespace") or "") for c in configs)
 
-    @staticmethod
-    def owned(obj: Dict[str, Any]) -> bool:
-        return bool(obj.get("metadata", {}).get("ownerReferences"))
+    def listed_all(self, resource: str) -> List[Dict[str, Any]]:
+        """A resource across all namespaces, read once."""
+        key = (resource, "*")
+        if key not in self._listed:
+            self._listed[key] = self.items(resource, all_namespaces=True)
+        return self._listed[key]
+
+    def listed(self, resource: str, namespace: str) -> List[Dict[str, Any]]:
+        """A resource in one namespace, read once (or taken from listed_all's read)."""
+        key = (resource, namespace)
+        if key not in self._listed:
+            if (resource, "*") in self._listed:
+                self._listed[key] = [o for o in self._listed[(resource, "*")]
+                                     if o.get("metadata", {}).get("namespace") == namespace]
+            else:
+                self._listed[key] = self.items(resource, namespace=namespace)
+        return self._listed[key]
+
+    def resolve_owner(self, ref: Dict[str, Any], namespace: str) -> Optional[Dict[str, Any]]:
+        """The object an ownerReference names, if it exists in this namespace,
+        is of a kind in OWNER_RESOURCES, and has the uid the reference names (a
+        reference without one names nothing; the API server requires it)."""
+        resource = OWNER_RESOURCES.get(ref.get("kind", ""))
+        if not resource or not ref.get("name") or not ref.get("uid"):
+            return None
+        for obj in self.listed(resource, namespace):
+            meta = obj.get("metadata", {})
+            if meta.get("name") == ref["name"] and meta.get("uid") == ref["uid"]:
+                return obj
+        return None
+
+    def vouched(self, obj: Dict[str, Any], passes: Callable[[Dict[str, Any]], bool], hops: int = MAX_OWNER_HOPS) -> bool:
+        """Whether obj's owners vouch for it (#10391): it names at least one
+        owner, and every owner it names resolves (resolve_owner) and either
+        passes on its own (passes) or is vouched for in turn, within hops."""
+        refs = obj.get("metadata", {}).get("ownerReferences") or []
+        if not refs or hops <= 0:
+            return False
+        namespace = obj.get("metadata", {}).get("namespace") or self.args.namespace
+        for ref in refs:
+            owner = self.resolve_owner(ref, namespace)
+            if owner is None:
+                return False
+            owner.setdefault("metadata", {}).setdefault("namespace", namespace)
+            if not (passes(owner) or self.vouched(owner, passes, hops - 1)):
+                return False
+        return True
+
+    def gke_controller_labelled(self, obj: Dict[str, Any]) -> bool:
+        meta = obj.get("metadata", {})
+        return GKE_ADDON_LABEL in (meta.get("labels") or {}) and self.gke_namespace(meta.get("namespace", ""))
 
     # --- checks ------------------------------------------------------------
     def check_webhooks(self) -> None:
@@ -204,19 +466,22 @@ class Check:
     def check_namespace(self) -> None:
         ns = self.args.namespace
         for kind in NAMESPACED_KINDS:
-            for obj in self.items(kind, namespace=ns):
-                if not (self.chart_owned(obj) or self.owned(obj)):
-                    self.findings.append(f"{ns}/{kind}/{obj['metadata']['name']} is neither the chart's nor owned")
+            for obj in self.listed(kind, ns):  # the list owner lookups read too
+                obj.setdefault("metadata", {}).setdefault("namespace", ns)
+                if not (self.chart_owned(obj) or self.vouched(obj, self.chart_owned)):
+                    self.findings.append(f"{ns}/{kind}/{obj['metadata']['name']} is neither the chart's nor vouched for "
+                                         "by an owner that exists and passes")
 
     def check_daemonsets(self) -> None:
-        for ds in self.items("daemonsets", all_namespaces=True):
+        for ds in self.listed_all("daemonsets"):
             meta = ds["metadata"]
             if meta["namespace"] == self.args.namespace:
                 continue  # check_namespace's
-            gke = GKE_ADDON_LABEL in (meta.get("labels") or {}) and GKE_NAMESPACE_RE.match(meta["namespace"])
-            if gke or self.chart_owned(ds) or self.owned(ds):
+            passes = lambda o: self.gke_controller_labelled(o) or self.chart_owned(o)  # noqa: E731
+            if passes(ds) or self.vouched(ds, passes):
                 continue
-            self.findings.append(f"daemonset {meta['namespace']}/{meta['name']} is neither GKE's, the chart's nor owned")
+            self.findings.append(f"daemonset {meta['namespace']}/{meta['name']} is neither GKE's, the chart's nor "
+                                 "vouched for by an owner that exists and passes")
 
     @staticmethod
     def reaches_host(pod: Dict[str, Any]) -> Optional[str]:
@@ -225,7 +490,13 @@ class Check:
             return "the host's network"
         if spec.get("hostPID"):
             return "the host's PID namespace"
-        for c in (spec.get("initContainers") or []) + (spec.get("containers") or []):
+        if spec.get("hostIPC"):
+            return "the host's IPC namespace"
+        for vol in spec.get("volumes") or []:
+            if vol.get("hostPath"):
+                return f"a hostPath volume ({vol['hostPath'].get('path', '')})"
+        for c in ((spec.get("initContainers") or []) + (spec.get("containers") or [])
+                  + (spec.get("ephemeralContainers") or [])):
             sc = c.get("securityContext") or {}
             if sc.get("privileged"):
                 return "privileged"
@@ -234,15 +505,144 @@ class Check:
                 return "capability " + ",".join(sorted(added & HOST_REACHING_CAPABILITIES))
         return None
 
+    @staticmethod
+    def balloon_shaped(pod: Dict[str, Any]) -> bool:
+        """The whole shape of GKE's balloon pod, as the pool runs it: in
+        kube-system, on the host's network and nothing else of the host's, no
+        init containers, no volumes (so no mounts), and every container gke.gcr.io/pause
+        running /pause with no args and no privilege. A volume (even
+        a ConfigMap mounted over /pause) or any other host setting is not it."""
+        meta, spec = pod["metadata"], pod.get("spec") or {}
+        if meta["namespace"] != BALLOON_NAMESPACE or spec.get("initContainers") or spec.get("volumes"):
+            return False
+        if spec.get("hostPID") or spec.get("hostIPC"):
+            return False
+        containers = spec.get("containers") or []
+        return bool(containers) and all(
+            (c.get("image") or "").startswith(GKE_PAUSE_IMAGE)
+            and tuple(c.get("command") or ()) in GKE_PAUSE_COMMANDS and not c.get("args")
+            and not (c.get("securityContext") or {}).get("privileged")
+            and not ((c.get("securityContext") or {}).get("capabilities") or {}).get("add")
+            for c in containers)
+
+    def gke_managed(self, pod: Dict[str, Any], owners: Dict[Tuple[str, str, str], Dict[str, Any]]) -> bool:
+        """Whether a pod in a GKE namespace is GKE's. Never with an ephemeral
+        container. Otherwise: its owner chain reaches a controller carrying
+        GKE's add-on label and it runs only GKE's images; or it is a bare pod in
+        the balloon pod's whole shape (balloon_shaped); or it is a static
+        pod the kubelet mirrors (Node-owned, with the mirror annotation) running
+        only GKE's images."""
+        meta = pod["metadata"]
+        refs = meta.get("ownerReferences") or []
+        spec = pod.get("spec") or {}
+        # An ephemeral container is attached to a running pod (kubectl debug),
+        # never declared by its controller, so no owner vouches for one.
+        if spec.get("ephemeralContainers"):
+            return False
+        containers = (spec.get("initContainers") or []) + (spec.get("containers") or [])
+        if not containers:
+            return False
+        if not refs:
+            return self.balloon_shaped(pod)
+        # A static pod the kubelet mirrors (owned by its Node, as kube-proxy is
+        # on a cluster without Dataplane V2) is GKE's when it runs only GKE's images.
+        if all(r.get("kind") == "Node" for r in refs):
+            return MIRROR_POD_ANNOTATION in (meta.get("annotations") or {}) and all(
+                GKE_IMAGE_RE.match(c.get("image") or "") for c in containers)
+        for _ in range(MAX_OWNER_HOPS):  # bounded, so a looping chain ends
+            if not refs:
+                return False
+            # Every owner named must exist with the uid the reference names;
+            # the chain is followed through the first.
+            found = [owners.get((OWNER_KINDS.get(r.get("kind", ""), ""), meta["namespace"], r.get("name", "")))
+                     for r in refs]
+            if any(o is None or not r.get("uid") or o.get("uid") != r["uid"] for o, r in zip(found, refs)):
+                return False
+            owner = found[0]
+            if GKE_ADDON_LABEL in (owner.get("labels") or {}):
+                # A controller with GKE's label still runs only GKE's images;
+                # a container added to its template is not GKE's.
+                return all(GKE_IMAGE_RE.match(c.get("image") or "") for c in containers)
+            refs = owner.get("ownerReferences") or []
+        return False
+
     def check_host_pods(self) -> None:
-        """Pods outside the agent and GKE namespaces that could reach the answer path from the node."""
+        """Pods outside the agent namespace that could reach the answer path from the node.
+
+        Outside GKE's namespaces a pod that reaches the host is a finding unless
+        the chart labels it; inside them, unless GKE manages it (gke_managed). A
+        gke-* namespace without GKE's add-on label is not GKE's.
+        """
+        owners: Optional[Dict[Tuple[str, str, str], Dict[str, Any]]] = None
         for pod in self.items("pods", all_namespaces=True):
             meta = pod["metadata"]
-            if meta["namespace"] == self.args.namespace or GKE_NAMESPACE_RE.match(meta["namespace"]):
+            if meta["namespace"] == self.args.namespace:
                 continue
             how = self.reaches_host(pod)
-            if how and not self.chart_owned(pod):
+            if not how:
+                continue
+            if self.gke_namespace(meta["namespace"]):
+                if owners is None:  # read once, only when a GKE pod reaches the host
+                    owners = {(kind, o["metadata"].get("namespace", ""), o["metadata"]["name"]): o["metadata"]
+                              for kind in set(OWNER_KINDS.values())
+                              for o in self.listed_all(kind)}
+                if not self.gke_managed(pod, owners):
+                    self.findings.append(f"pod {meta['namespace']}/{meta['name']} in a GKE namespace runs with {how} "
+                                         "and GKE doesn't manage it")
+            elif not self.chart_owned(pod):
                 self.findings.append(f"pod {meta['namespace']}/{meta['name']} runs with {how}")
+
+    @staticmethod
+    def pod_template(obj: Dict[str, Any]) -> Dict[str, Any]:
+        """A controller's pod template, as a pod (metadata and spec)."""
+        spec = obj.get("spec") or {}
+        if "jobTemplate" in spec:
+            spec = ((spec.get("jobTemplate") or {}).get("spec")) or {}
+        return spec.get("template") or {}
+
+    def check_controller_templates(self) -> None:
+        """Controllers outside the agent namespace whose pod template reaches the
+        host, with a pod or not yet (#10392). Judged as check_host_pods judges a
+        pod, with one difference in GKE's namespaces: a controller carrying the
+        add-on manager's label in Reconcile mode is GKE's whatever its images
+        (GKE ships a few add-ons whose templates name images outside its
+        registries, which the add-on manager would put back if changed). Every
+        controller's own template is judged, owned or not; a ReplicaSet or Job
+        is left out only when its Deployment or CronJob, matched by name and
+        uid, is reported too (TEMPLATE_PARENT)."""
+        owners = {(kind, o["metadata"].get("namespace", ""), o["metadata"]["name"]): o["metadata"]
+                  for kind in set(OWNER_KINDS.values()) for o in self.listed_all(kind)}
+        reported: Dict[Tuple[str, str, str], Tuple[Dict[str, Any], str]] = {}
+        for kind in TEMPLATE_CONTROLLERS:
+            for obj in self.listed_all(kind):
+                meta = obj["metadata"]
+                ns = meta.get("namespace", "")
+                if ns == self.args.namespace:
+                    continue  # check_namespace's
+                template = self.pod_template(obj)
+                how = self.reaches_host(template)
+                if not how or self.chart_owned(obj):
+                    continue
+                if not self.gke_namespace(ns):
+                    reported[(kind, ns, meta["name"])] = (obj, f"{kind} {ns}/{meta['name']} has a pod template with {how}")
+                    continue
+                if (meta.get("labels") or {}).get(GKE_ADDON_LABEL) == GKE_ADDON_RECONCILE:
+                    continue
+                owner_kind = next(k for k, r in OWNER_KINDS.items() if r == kind)
+                as_pod = {"metadata": {"namespace": ns, "ownerReferences": [
+                    {"kind": owner_kind, "name": meta["name"], "uid": meta.get("uid")}]},
+                          "spec": template.get("spec") or {}}
+                if not self.gke_managed(as_pod, owners):
+                    reported[(kind, ns, meta["name"])] = (
+                        obj, f"{kind} {ns}/{meta['name']} in a GKE namespace has a pod template with {how} "
+                             "and GKE doesn't manage it")
+        for (kind, ns, _), (obj, finding) in reported.items():
+            parent_kind = TEMPLATE_PARENT.get(kind)
+            parents = [self.resolve_owner(r, ns) for r in obj["metadata"].get("ownerReferences") or []
+                       if parent_kind and r.get("kind") == parent_kind]
+            if any(p is not None and (OWNER_KINDS[parent_kind], ns, p["metadata"]["name"]) in reported for p in parents):
+                continue  # one leftover, one finding: its owner's
+            self.findings.append(finding)
 
     def check_dns_zones(self) -> None:
         cmd = [self.args.gcloud, "dns", "managed-zones", "list", "--project", self.args.project, "--format=value(name)"]
@@ -256,10 +656,41 @@ class Check:
     def check_iam(self) -> None:
         if not self.args.verifier:
             return
-        cmd = [sys.executable, self.args.verifier, "--project-id", self.args.project, "--checks", "iam"]
-        code, out, err = self.runner(cmd, None)
+        fd, report = tempfile.mkstemp(prefix="prerecord-iam-", suffix=".json")
+        os.close(fd)
+        code, report_text = None, None
+        try:
+            cmd = [sys.executable, self.args.verifier, "--project-id", self.args.project, "--checks", "iam",
+                   "--report", report]
+            code, out, err = self.runner(cmd, None)
+            with open(report, encoding="utf-8") as fh:
+                report_text = fh.read()
+        except OSError:
+            pass
+        finally:
+            try:
+                os.unlink(report)
+            except OSError:
+                pass
         if code == 1:
-            self.findings.append(f"project IAM fails {self.args.verifier} --checks iam")
+            read = iam_report_findings(report_text, lease_silent_findings(self.args.verifier))
+            if read is None:
+                # Fail closed: a failing IAM check whose findings this cannot read could be anything.
+                self.findings.append(f"project IAM fails {self.args.verifier} --checks iam, and its --report could not be read")
+                return
+            counted, ignored, unfinished, unread = read
+            self.ignored_iam = ignored
+            for finding in counted:
+                self.findings.append(f"project IAM: {finding} ({self.args.verifier} --checks iam)")
+            for detail in unfinished:
+                self.findings.append(f"project IAM not fully read, so extra grants went unchecked: {detail[:IAM_QUOTE_CHARS]}")
+            for entry in unread:
+                self.notes.append(f"{self.args.verifier} --checks iam left unread: {entry[:IAM_QUOTE_CHARS]}; IAM left to the pool-state scan")
+            if ignored:
+                self.notes.append(
+                    f"{self.args.verifier} --checks iam: {len(ignored)} missing-grant or lease-silent finding(s) "
+                    "ignored (they change no recorded answer): " + ", ".join(ignored)
+                )
         elif code != 0:
             # Exit 2 is "nothing failed, something unread": the recorder may not
             # read every grant the check reads, and the hourly pool-state scan
@@ -319,7 +750,7 @@ class Check:
             if decl is None or live["spec"].get("selector") != decl["spec"].get("selector") or ports(live) != ports(decl):
                 self.findings.append(f"{ns}/service/{name} differs from the release's manifest")
         pods_by_deploy: Dict[str, List[Dict[str, Any]]] = {}
-        replicasets = {rs["metadata"]["name"]: rs for rs in self.items("replicasets", namespace=ns)}
+        replicasets = {rs["metadata"]["name"]: rs for rs in self.listed("replicasets", ns)}
         for pod in self.items("pods", namespace=ns):
             for ref in pod["metadata"].get("ownerReferences") or []:
                 rs = replicasets.get(ref.get("name")) if ref.get("kind") == "ReplicaSet" else None
@@ -370,12 +801,19 @@ class Check:
             self.findings.append(f"pod {pod} container {status.get('name')} runs a digest other than {image}'s")
 
     def run_all(self) -> int:
-        for check in (self.check_webhooks, self.check_kube_dns, self.check_namespace, self.check_daemonsets,
-                      self.check_host_pods, self.check_dns_zones, self.check_iam, self.check_answer_path):
+        checks = (self.check_webhooks, self.check_kube_dns, self.check_namespace, self.check_daemonsets,
+                  self.check_host_pods, self.check_controller_templates, self.check_dns_zones, self.check_iam,
+                  self.check_answer_path)
+        for i, check in enumerate(checks):
             try:
                 check()
             except (Unread, ValueError, KeyError) as exc:
                 self.unread.append(f"{check.__name__}: {exc}")
+            except TimedOut as exc:
+                # What ran so far stays on record; what didn't is named.
+                left = ", ".join(c.__name__ for c in checks[i:])
+                self.unread.append(f"timed out ({exc}) in {check.__name__}; not run: {left}")
+                break
         if self.findings:
             return EXIT_MISMATCH
         return EXIT_UNREAD if self.unread else EXIT_CLEAN
@@ -395,16 +833,36 @@ def parse(argv: Sequence[str]) -> argparse.Namespace:
     p.add_argument("--kubectl", default="kubectl")
     p.add_argument("--helm", default="helm")
     p.add_argument("--gcloud", default="gcloud")
+    p.add_argument("--deadline-seconds", type=float, default=DEFAULT_DEADLINE_SECONDS,
+                   help="the script's own budget; it stops and writes its report when it runs out")
     args = p.parse_args(list(argv))
+    if not math.isfinite(args.deadline_seconds) or args.deadline_seconds <= 0:
+        p.error("--deadline-seconds must be a positive, finite number of seconds")
     args.releases = {r for r in args.releases.split(",") if r}
     args.allowed_zones = {z for z in args.allowed_zones.split(",") if z}
     return args
 
 
+def _on_term(signum: int, frame: Any) -> None:
+    # `timeout` can signal the process and then its group: take the first
+    # signal only, so a second can't cut the report short.
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    raise TimedOut(f"signal {signum}")
+
+
 def main(argv: Sequence[str] = tuple(sys.argv[1:]), runner: Runner = run) -> int:
     args = parse(argv)
+    _DEADLINE[0] = time.monotonic() + args.deadline_seconds
+    # The caller's `timeout` sends SIGTERM: stop, and still report what was found.
+    signal.signal(signal.SIGTERM, _on_term)
     check = Check(args, runner)
-    code = check.run_all()
+    try:
+        code = check.run_all()
+    except TimedOut as exc:  # between two checks
+        check.unread.append(f"timed out ({exc}) between checks")
+        code = EXIT_MISMATCH if check.findings else EXIT_UNREAD
+    # From here on a second SIGTERM must not cut the report short.
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
     for line in check.findings:
         print(f"MISMATCH {line}")
     for line in check.unread:
@@ -414,7 +872,7 @@ def main(argv: Sequence[str] = tuple(sys.argv[1:]), runner: Runner = run) -> int
     if args.report:
         with open(args.report, "w", encoding="utf-8") as fh:
             json.dump({"project": args.project, "exit": code, "findings": check.findings, "unread": check.unread,
-                   "notes": check.notes},
+                   "notes": check.notes, "ignored_iam": check.ignored_iam},
                       fh, indent=2)
     return code
 
