@@ -1490,7 +1490,11 @@ class StoreKeyTest(unittest.TestCase):
         self.assertEqual(ar.STORE_PATH_SEPARATOR, credential_proxy.REPORT_STORE_PATH_SEPARATOR)
         self.assertEqual(ar.NO_FORGE_REPO, credential_proxy.REPORT_NO_FORGE_REPO)
         self.assertEqual(ar.REPORT_REPO_SEGMENT_RE.pattern, credential_proxy.REPORT_REPO_SEGMENT_RE.pattern)
-        self.assertEqual(task_credential.TRIGGER_ORIGINS, frozenset({credential_proxy.REPORT_TRIGGER_ORIGIN}))
+        # The report store takes the builtin origin alone, one of the origins the
+        # verifier knows; a migrated schedule's trigger (#9880) is never its.
+        self.assertEqual(credential_proxy.REPORT_TRIGGER_ORIGIN, task_credential.TRIGGER_ORIGIN_BUILTIN)
+        self.assertIn(credential_proxy.REPORT_TRIGGER_ORIGIN, task_credential.TRIGGER_ORIGINS)
+        self.assertNotEqual(credential_proxy.REPORT_TRIGGER_ORIGIN, task_credential.TRIGGER_ORIGIN_MIGRATED)
         self.assertEqual(task_credential.TRIGGER_SCHEDULE_SOURCE, credential_proxy.REPORT_TRIGGER_SCHEDULE_SOURCE)
         self.assertEqual("no_forge%2Flocal", credential_proxy.REPORT_NO_FORGE_STORE_KEY)
 
