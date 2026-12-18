@@ -3851,16 +3851,26 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         # I-145: a report credential also reaches the seven read verbs a
         # repository-read credential reaches, but only for a built-in run of a
         # schedule REPORT_VCS_READ_SCHEDULES lists, on the profile listed for
-        # it. The table lists the compliance audit on the fleet-audit profile,
-        # and nothing else. Driven through _admit_task with a gate that
+        # it. The table lists the compliance audit and the fleet-wide cost
+        # analysis on the fleet-audit profile, and nothing else. Driven through _admit_task with a gate that
         # admits a stand-in: first the table as shipped, then one schedule
         # listed for the test.
         cp = h.credential_proxy
         self.assertEqual(
-            {"compliance-audit": "fleet-audit"},
+            {"compliance-audit": "fleet-audit", "fleet-wide-cost-analysis": "fleet-audit"},
             dict(cp.REPORT_VCS_READ_SCHEDULES),
-            "the table names the compliance audit, on the fleet-audit profile, and nothing else",
+            "the table names the compliance audit and the cost analysis, on the fleet-audit profile, and nothing else",
         )
+        # Each key is its Hermes job's name, which the operator's gate row
+        # (hermesCronGates) and the built-in row that replaces the job carry:
+        # a key the flip's row doesn't carry would leave that run's reads
+        # refused, and one that names another job would admit that job.
+        gates = (h.REPO_ROOT / "k8s-operator/internal/controller/platformagent_hermes_cron.go").read_text()
+        replaced = set(re.findall(r'^\t"([a-z0-9-]+)":\s*\{replaced: true\},', gates, re.MULTILINE))
+        self.assertIn("compliance-audit", replaced, "the gate table's shape changed; re-read it")
+        for stream in cp.REPORT_VCS_READ_SCHEDULES:
+            with self.subTest(gate=stream):
+                self.assertIn(stream, replaced)
         principal = cp.Principal(workload="w", uid="u", role=cp.CALLER_ROLE_PROFILE, pod="p", pod_uid="u")
 
         def tick(**over):
@@ -3909,27 +3919,30 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         )]
         self.assertIn(("POST", "/v1/vcs/proposal-create"), refused)
         self.assertIn(("POST", "/v1/vcs/publish"), refused)
-        # As shipped: the compliance audit's built-in run reaches the reads on
-        # the fleet-audit profile, and no write, exec or relay. Its canary,
-        # another schedule, and the compliance audit on another profile keep
-        # the audit-report routes alone.
+        # As shipped: the compliance audit's and the cost analysis's built-in
+        # runs reach the reads on the fleet-audit profile, and no write, exec
+        # or relay. The canary, another schedule, and either audit on another
+        # profile keep the audit-report routes alone.
         compliance = dict(name="schedule/compliance-audit", origin="builtin", stream="compliance-audit")
-        listed = tick(trigger=compliance, profile="fleet-audit")
-        for method, path in reads + [("GET", "/v1/audit-reports/compliance-audit/no_forge%2Flocal/latest")]:
-            with self.subTest(table="shipped", listed=path):
-                admitted, replies = admit(listed, method, path)
-                self.assertTrue(admitted, replies)
-        for method, path in refused:
-            with self.subTest(table="shipped", listed_refused=path):
-                admitted, replies = admit(listed, method, path)
-                self.assertFalse(admitted)
-                self.assertEqual(cp.RULE_REPORT_CREDENTIAL_ROUTE, replies[0][1]["rule"])
+        cost = dict(name="schedule/fleet-wide-cost-analysis", origin="builtin", stream="fleet-wide-cost-analysis")
+        for audit in (compliance, cost):
+            listed = tick(trigger=audit, profile="fleet-audit")
+            for method, path in reads + [("GET", f"/v1/audit-reports/{audit['stream']}/no_forge%2Flocal/latest")]:
+                with self.subTest(table="shipped", audit=audit["stream"], listed=path):
+                    admitted, replies = admit(listed, method, path)
+                    self.assertTrue(admitted, replies)
+            for method, path in refused:
+                with self.subTest(table="shipped", audit=audit["stream"], listed_refused=path):
+                    admitted, replies = admit(listed, method, path)
+                    self.assertFalse(admitted)
+                    self.assertEqual(cp.RULE_REPORT_CREDENTIAL_ROUTE, replies[0][1]["rule"])
         for name, task in (
             ("its canary", tick(profile="fleet-audit", trigger=dict(
                 name="schedule/compliance-audit-canary", stream="compliance-audit-canary"))),
             ("another fleet audit", tick(profile="fleet-audit", trigger=dict(
                 name="schedule/ai-security-audit", stream="ai-security-audit"))),
             ("another profile", tick(trigger=compliance, profile="cluster")),
+            ("the cost analysis on another profile", tick(trigger=cost, profile="cluster")),
             ("not a built-in", tick(profile="fleet-audit", trigger=dict(compliance, origin="user"))),
         ):
             for method, path in reads:

@@ -5033,11 +5033,14 @@ REPORT_TRIGGER_SCHEDULE_SOURCE = "schedule"
 # on a project repository the planner-only gate (project_read_refusal) still
 # decides. Each fleet-audit built-in is listed, on the fleet-audit profile, as
 # its flip is prepared, in its own pull request a release before the flip.
-# Today it lists the compliance audit alone. Its canary
-# (compliance-audit-canary) isn't listed, so a canary run's report credential
-# keeps the audit-report routes alone.
+# Today it lists the compliance audit and the fleet-wide cost analysis, each
+# keyed on its Hermes job's name, which is the operator's gate row for it
+# (hermesCronGates). The compliance canary (compliance-audit-canary) isn't
+# listed, so a canary run's report credential keeps the audit-report routes
+# alone.
 REPORT_VCS_READ_SCHEDULES: Mapping[str, str] = types.MappingProxyType({
     "compliance-audit": "fleet-audit",
+    "fleet-wide-cost-analysis": "fleet-audit",
 })
 
 
