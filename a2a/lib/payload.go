@@ -1035,6 +1035,264 @@ func ScopeClustersOf(parts []Part) (ScopeClusters, bool, error) {
 	return *found, true, nil
 }
 
+// ScopeClusterSet is the scopeClusterSet data part: the per-project cluster
+// set a split audit's merge needs to judge the checks that want every
+// cluster of a project (#10284). The gateway builds it beside the
+// scopeClusters page, in the same pass, for the same parent and only where
+// the page goes, from the same listing and the same scope verdict; where the
+// page is one batch of targets, this is the whole set, bounded by
+// ScopeClusterSetMaxClusters and ScopeClusterSetMaxBytes.
+//
+// Projects is in strictly increasing project order. Each entry is a project the scope admits for
+// the parent: its clusters as [location, name] pairs (the publisher's own
+// listing shape, with excluded clusters dropped as the page drops them), the
+// listing's At in the publisher's time format (ScopeClusterSetTimeFormat),
+// and Complete. Complete is true only when the gateway can vouch that the
+// clusters are the project's whole set for this run: the publisher said the
+// listing was complete, it is within the resolved scope's freshness bound,
+// and nothing but an exclusion dropped a cluster. A project the scope admits
+// but no listing carries is an entry with no At, no clusters, and Complete
+// false. NotCarried names the projects left out whole because they didn't
+// fit the caps; a project there, or absent, is not complete.
+//
+// Unknown mirrors ScopeClusters.Unknown: the gateway has no listing to build
+// the set from (the resolved scope carries none), or the scope declares no
+// boundary, or the parent is scoped to one cluster. An empty set with
+// Unknown false says the gateway read a listing and nothing was admitted.
+//
+// The worker adapter writes it to a file named by KA_SCOPE_CLUSTER_SET_FILE
+// (worker-adapter/declaredfiles.go); no merge reads that file yet.
+type ScopeClusterSet struct {
+	Unknown    bool                     `json:"unknown,omitempty"`
+	Projects   []ScopeClusterSetProject `json:"projects"`
+	NotCarried []string                 `json:"notCarried,omitempty"`
+}
+
+// ScopeClusterSetProject is one project's entry in a scopeClusterSet.
+type ScopeClusterSetProject struct {
+	Project  string     `json:"project"`
+	At       string     `json:"at,omitempty"`
+	Complete bool       `json:"complete"`
+	Clusters [][]string `json:"clusters"`
+}
+
+// ScopeClusterSetMaxClusters is the most clusters one scopeClusterSet
+// carries across its projects, and ScopeClusterSetMaxBytes bounds the encoded
+// set (the part's value), both mirroring the sweep's bound. A reader refuses
+// a value past the byte bound before it decodes it. ScopeClusterSetTimeFormat
+// is an entry's `at`: the scope publisher's SNAPSHOT_TIME_FORMAT.
+const (
+	ScopeClusterSetMaxClusters = 1024
+	ScopeClusterSetMaxBytes    = 256 * 1024
+	ScopeClusterSetTimeFormat  = "2006-01-02T15:04:05Z"
+)
+
+const scopeClusterSetKey = "scopeClusterSet"
+
+// onValidateScopeClusterSet, when set (tests only), runs on each validation
+// of a scopeClusterSet, so a test can count them.
+var onValidateScopeClusterSet func()
+
+func validateScopeClusterSet(s ScopeClusterSet) error {
+	if onValidateScopeClusterSet != nil {
+		onValidateScopeClusterSet()
+	}
+	listed := make(map[string]bool, len(s.Projects))
+	total := 0
+	for i, p := range s.Projects {
+		if !validDNS1123Label(p.Project) {
+			return fmt.Errorf("scope cluster set: %q is not a project", p.Project)
+		}
+		if listed[p.Project] {
+			return fmt.Errorf("scope cluster set: project %q is listed twice", p.Project)
+		}
+		if i > 0 && p.Project < s.Projects[i-1].Project {
+			return fmt.Errorf("scope cluster set: project %q is out of project order", p.Project)
+		}
+		listed[p.Project] = true
+		if p.At != "" {
+			if at, err := time.Parse(ScopeClusterSetTimeFormat, p.At); err != nil || at.Format(ScopeClusterSetTimeFormat) != p.At {
+				return fmt.Errorf("scope cluster set: project %q's at %q is not the publisher's time", p.Project, p.At)
+			}
+		}
+		if p.At == "" && (p.Complete || len(p.Clusters) > 0) {
+			return fmt.Errorf("scope cluster set: project %q has clusters or is complete with no listing time", p.Project)
+		}
+		total += len(p.Clusters)
+		if total > ScopeClusterSetMaxClusters {
+			return fmt.Errorf("scope cluster set: more than %d clusters", ScopeClusterSetMaxClusters)
+		}
+		seen := make(map[[2]string]bool, len(p.Clusters))
+		for _, c := range p.Clusters {
+			if len(c) != 2 || !validDNS1123Label(c[0]) || !validDNS1123Label(c[1]) {
+				return fmt.Errorf("scope cluster set: %q in project %q is not a [location, name] pair", c, p.Project)
+			}
+			k := [2]string{c[0], c[1]}
+			if seen[k] {
+				return fmt.Errorf("scope cluster set: %s/%s is listed twice in project %q", c[0], c[1], p.Project)
+			}
+			seen[k] = true
+		}
+	}
+	notCarried := make(map[string]bool, len(s.NotCarried))
+	for _, p := range s.NotCarried {
+		if !validDNS1123Label(p) {
+			return fmt.Errorf("scope cluster set: not carried %q is not a project", p)
+		}
+		if notCarried[p] || listed[p] {
+			return fmt.Errorf("scope cluster set: not carried %q is named twice or also listed", p)
+		}
+		notCarried[p] = true
+	}
+	if raw, err := json.Marshal(s); err != nil || len(raw) > ScopeClusterSetMaxBytes {
+		return fmt.Errorf("scope cluster set: encoded past %d bytes", ScopeClusterSetMaxBytes)
+	}
+	return nil
+}
+
+// NewScopeClusterSet packs projects, in the order given, into a set under the
+// caps: each project is carried whole or named in NotCarried, never half
+// listed. A project that would take the set past ScopeClusterSetMaxClusters
+// or ScopeClusterSetMaxBytes goes to NotCarried, and a later one that still
+// fits is carried. The byte count is exact, and reserves room for every
+// project not yet carried to be named in NotCarried, so the set always fits.
+// It is an error when the projects' names alone don't fit, or the result
+// breaks a bound (a bad name, say).
+func NewScopeClusterSet(unknown bool, projects []ScopeClusterSetProject) (ScopeClusterSet, error) {
+	out := ScopeClusterSet{Unknown: unknown, Projects: []ScopeClusterSetProject{}}
+	entries := make([]int, len(projects))
+	names := make([]int, len(projects))
+	head, _ := json.Marshal(ScopeClusterSet{Unknown: unknown, Projects: []ScopeClusterSetProject{}})
+	// Every project starts named in NotCarried: `,"notCarried":[` + `]`.
+	const notCarriedKey = len(`,"notCarried":[]`)
+	size := len(head)
+	for i, p := range projects {
+		if p.Clusters == nil {
+			p.Clusters = [][]string{}
+		}
+		e, err := json.Marshal(p)
+		if err != nil {
+			return ScopeClusterSet{}, err
+		}
+		n, _ := json.Marshal(p.Project)
+		entries[i], names[i] = len(e), len(n)
+		size += names[i]
+		if i > 0 {
+			size++
+		}
+	}
+	if len(projects) > 0 {
+		size += notCarriedKey
+	}
+	if size > ScopeClusterSetMaxBytes {
+		return ScopeClusterSet{}, fmt.Errorf("scope cluster set: %d projects' names alone pass %d bytes", len(projects), ScopeClusterSetMaxBytes)
+	}
+	clusters, carried, named := 0, 0, len(projects)
+	in := make([]bool, len(projects))
+	for i, p := range projects {
+		// Carrying p moves it from NotCarried to Projects.
+		next := size - names[i] + entries[i]
+		if named > 1 {
+			next-- // one comma fewer among the names
+		} else {
+			next -= notCarriedKey // the names list goes
+		}
+		if carried > 0 {
+			next++ // one comma more among the entries
+		}
+		if clusters+len(p.Clusters) > ScopeClusterSetMaxClusters || next > ScopeClusterSetMaxBytes {
+			continue
+		}
+		if p.Clusters == nil {
+			p.Clusters = [][]string{}
+		}
+		out.Projects = append(out.Projects, p)
+		in[i] = true
+		size, clusters, carried, named = next, clusters+len(p.Clusters), carried+1, named-1
+	}
+	for i, p := range projects {
+		if !in[i] {
+			out.NotCarried = append(out.NotCarried, p.Project)
+		}
+	}
+	if err := validateScopeClusterSet(out); err != nil {
+		return ScopeClusterSet{}, err
+	}
+	return out, nil
+}
+
+// PackScopeClusterSetPart is NewScopeClusterSet(unknown, projects) as a data
+// part: the same bytes as ScopeClusterSetPart of that set, with the set
+// validated once, by NewScopeClusterSet, rather than again on the way out.
+func PackScopeClusterSetPart(unknown bool, projects []ScopeClusterSetProject) (Part, error) {
+	s, err := NewScopeClusterSet(unknown, projects)
+	if err != nil {
+		return Part{}, err
+	}
+	return scopeClusterSetPartOf(s)
+}
+
+// scopeClusterSetPartOf is s, already validated, as a data part.
+func scopeClusterSetPartOf(s ScopeClusterSet) (Part, error) {
+	data, err := json.Marshal(map[string]ScopeClusterSet{scopeClusterSetKey: s})
+	if err != nil {
+		return Part{}, err
+	}
+	return Part{Kind: "data", Data: data}, nil
+}
+
+// ScopeClusterSetPart is s as a data part, refused when s breaks the bounds.
+func ScopeClusterSetPart(s ScopeClusterSet) (Part, error) {
+	if s.Projects == nil {
+		s.Projects = []ScopeClusterSetProject{}
+	}
+	if err := validateScopeClusterSet(s); err != nil {
+		return Part{}, err
+	}
+	return scopeClusterSetPartOf(s)
+}
+
+// ScopeClusterSetOf finds the scopeClusterSet part among parts, by its own
+// key, so a reader of the parts before it never sees it. A value past
+// ScopeClusterSetMaxBytes is refused before it is decoded; a part that breaks
+// the bounds, or a second one, is an error, and the reader has no set (every
+// project reads as not complete).
+func ScopeClusterSetOf(parts []Part) (ScopeClusterSet, bool, error) {
+	var found *ScopeClusterSet
+	for _, p := range parts {
+		raw, ok := wrappedData(p, scopeClusterSetKey)
+		if !ok {
+			continue
+		}
+		if found != nil {
+			return ScopeClusterSet{}, true, errors.New("scope cluster set: more than one scopeClusterSet part")
+		}
+		if len(raw) > ScopeClusterSetMaxBytes {
+			return ScopeClusterSet{}, true, fmt.Errorf("scope cluster set: past %d bytes", ScopeClusterSetMaxBytes)
+		}
+		var s ScopeClusterSet
+		if err := json.Unmarshal(raw, &s); err != nil {
+			return ScopeClusterSet{}, true, fmt.Errorf("scope cluster set: %w", err)
+		}
+		if s.Projects == nil {
+			return ScopeClusterSet{}, true, errors.New("scope cluster set: the part carries no projects list")
+		}
+		for _, e := range s.Projects {
+			if e.Clusters == nil {
+				return ScopeClusterSet{}, true, fmt.Errorf("scope cluster set: project %q carries no clusters list", e.Project)
+			}
+		}
+		if err := validateScopeClusterSet(s); err != nil {
+			return ScopeClusterSet{}, true, err
+		}
+		found = &s
+	}
+	if found == nil {
+		return ScopeClusterSet{}, false, nil
+	}
+	return *found, true, nil
+}
+
 // ReplyTo is the replyTo data part: the task whose stored report this turn
 // answers (spec-a2a-payloads.md, "Task parameters and child results");
 // written by the gateway only.

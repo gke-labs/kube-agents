@@ -523,7 +523,12 @@ leave open:
 
   The script runs with no shell and a cleared environment. It gets the worker's `PATH`, `HOME` and three
   broker hand-off variables (`CREDENTIAL_PROXY_URL`, `CREDENTIAL_PROXY_TOKEN_FILE`,
-  `CREDENTIAL_PROXY_TASK_TOKEN_FILE`), plus the task's parameters as `KA_PARAM_<NAME>`. (A model
+  `CREDENTIAL_PROXY_TASK_TOKEN_FILE`), plus the task's parameters as `KA_PARAM_<NAME>`, and the
+  path of each declared-part file whose scope takes in scripts and whose entry allows the profile,
+  such as `KA_SCOPE_CLUSTER_SET_FILE` when the submission carries a valid `scopeClusterSet` and the
+  profile is the shipped fleet-audit profile (spec-a2a-payloads.md, "Declared-part files"): written
+  from the submission alone before the script starts, in a directory of the run's own, removed when
+  the run ends. (A model
   turn's harness, unlike a script, also gets a triggered task's stream and origin as
   `PROFILE_TRIGGER_STREAM` and `PROFILE_TRIGGER_ORIGIN`, read from the submission's authority block,
   which the dispatcher held to the grant; the broker still decides any report write from the signed

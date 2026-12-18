@@ -1168,6 +1168,125 @@ can't be read, gets an empty page with a known `count` of 0.
   (`lib.ScopeClustersOf`), and a worker that predates the part ignores it too: it reads text parts
   and its own data keys only.
 
+**Scope cluster set.** Beside the `scopeClusters` page, and only where the page goes (the same
+parents, from the same build), the gateway attaches
+`{"scopeClusterSet": {"unknown"?, "projects": [{"project", "at"?, "complete", "clusters": [[location, name], …]}, …], "notCarried"?: [project, …]}}`:
+the whole cluster set of each project the scope admits for that parent, for a split audit's merge
+to judge the checks that need every cluster of a project (#10284). It reads nothing the page doesn't.
+
+```json
+{"scopeClusterSet": {"projects": [
+  {"project": "team-a", "at": "2026-12-18T10:00:00Z", "complete": true, "clusters": [["us-central1-a", "prod"], ["us-east1", "web"]]},
+  {"project": "team-b", "at": "2026-12-18T09:45:00Z", "complete": false, "clusters": [["europe-west1", "edge"]]},
+  {"project": "team-d", "complete": false, "clusters": []}
+], "notCarried": ["team-z"]}}
+```
+
+- `projects` is in strictly increasing project order. Each entry's `clusters` are the ones the page would offer from
+  that project, every one rather than a page's worth: a cluster `exclude.clusters` names is dropped,
+  as on the page. `at` is the listing's own stamp in the publisher's time format
+  (`2006-01-02T15:04:05Z`). An entry whose `at` isn't exactly that (fractional seconds, say) is
+  listed as though no listing carried it, so one bad entry never costs the whole set.
+- `complete` is true only when all of these hold: the publisher's entry says `complete: true` with
+  no `missingLocations` (#10388), its `at` is within the resolved scope's freshness bound and not
+  ahead of the gateway's clock past the skew allowed, and the parent's scope holds the whole project
+  with no cluster dropped except by `exclude.clusters`. Otherwise it is false, and the clusters are
+  still listed. An entry from a publisher that writes no `complete` reads as not complete, as does
+  a malformed one. A project the scope admits but no listing carries, one the page names in
+  `unlistedProjects`, is an entry with no `at`, no clusters and `complete: false`. A complete
+  listing of no clusters is complete.
+- `notCarried` names projects left out whole because they didn't fit the caps: at most 1,024
+  clusters in all (`ScopeClusterSetMaxClusters`), and at most 256 KiB encoded
+  (`ScopeClusterSetMaxBytes`). Projects are carried in order, each one whole or not at all. A project
+  that doesn't fit goes to `notCarried`, and a later one that fits is still carried. A project in
+  `notCarried`, or absent from the set, is not complete.
+- `unknown` is set as the page's is: the gateway has no listing to build from (the set then names
+  every project in scope, none complete), or the scope declares no boundary. It is also set for a
+  parent scoped to one cluster, whose set is empty. An empty set with no `unknown` means the gateway
+  read a listing and the scope admitted nothing for that parent.
+- Under an unbounded scope, `unknown` comes with per-project entries that may be complete: only
+  projects with a listing are listed, so `unknown` there means the set of projects is open, not that
+  no project's clusters are known.
+- Names are DNS-1123 labels, projects are unique, a project lists a cluster at most once, and
+  `complete` or a non-empty `clusters` needs an `at`. A reader refuses a value past 256 KiB before
+  decoding it, and refuses a part that breaks these bounds, or a second part (`lib.ScopeClusterSetOf`).
+  Older readers select their parts by key, so they skip it.
+- **The worker writes it to a file, `KA_SCOPE_CLUSTER_SET_FILE`.** No merge reads it yet; each split
+  merge takes `--cluster-set "$KA_SCOPE_CLUSTER_SET_FILE"` in a later step. See "Declared-part
+  files" below.
+
+**Declared-part files.** Some parts are for a command the task runs, not for the model to read. The
+worker adapter keeps an allowlist of them (`declaredFiles`, `a2a/worker-adapter/declaredfiles.go`).
+Each entry has a file name, an environment variable, a scope, the profiles whose runs get it, and a
+builder that renders the file from the submission. The scope is `script`, `tool-children`, or both;
+there is no default, and an entry with neither fails the table's validation. An entry's profile set
+may be left unset, restricting nothing, only on a `script`-only entry; a `tool-children` entry
+reaches other processes, so it must name its profiles, which the validation checks. A test holds
+every named profile to the chart's reserved names. The first and only entry so far:
+
+| Part | Variable | File | Scope |
+|---|---|---|---|
+| `scopeClusterSet` | `KA_SCOPE_CLUSTER_SET_FILE` | `scope-cluster-set.json`: the part's value (`{"projects": [...], "notCarried"?: [...], "unknown"?: true}`) as canonical JSON | `tool-children` and `script` |
+
+- **Origin only.** A builder reads only the origin envelope: the submission the gateway published,
+  which the worker fetches before any model turn or script starts. Nothing later feeds it: not a
+  steered or follow-up message, a tool result, a delegated child's result, or model output.
+- **Written before the run.** Each run (a model task's turn, or a script run) gets a fresh 0700
+  directory, `<root>/declared-<random>/`, where `<root>` is the scratch mount (`/scratch`, or
+  `A2A_DECLARED_FILE_ROOT`). Each file is created there with `O_EXCL|O_NOFOLLOW`, mode 0600, so an
+  existing name or a symlink is refused, and is made 0400 through the descriptor it was written
+  through. Once its files are written the directory is made 0500, so nothing can be created in it or
+  renamed over a file while the run lasts. At the run's end it is made 0700 again and removed, and a
+  removal that fails is logged. Two runs never share a directory. A pod with no
+  root directory gets no files and no variables.
+- **Refusal and skew.** A part no entry names is ignored, so a worker older than a part skips it. A
+  builder that refuses (no part, an invalid one, or two) writes nothing and exports nothing. A
+  variable only ever names a file this run wrote: the same name in the pod's own environment is
+  dropped from the harness's, and a script's environment is an allowlist that carries none.
+- **Which turns get a `tool-children` file.** Only a turn that meets all three of these, the
+  profile check being each entry's own and the other two holding for every `tool-children` entry:
+  - it delegates: the delegate server the worker builds for it carries the submission's
+    `delegateTargets` (`turnDelegateServer`, `a2a/worker-adapter/coreagent_mcp.go`);
+  - its profile is one the entry names, by the AgentProfile name the operator renders into the pod
+    as `PROFILE`. The `scopeClusterSet` entry names the shipped fleet-audit profile
+    (`declaredFileProfiles`: `fleet-audit` only, the one name the chart reserves).
+    `fleet-audit-project` joins with #6667 part 2 (a parent delegating a project child), reserved
+    in the chart at the same time;
+  - every MCP server the turn runs is one the image ships (`declaredFileShippedMCPServers`: today the
+    worker's own delegate server, `a2a`), each named once. A user can make an AgentProfile with the
+    same name, so the name alone isn't enough.
+
+  Any other turn gets no file and no variable, and the worker logs the reason once when the
+  submission carried a part it would have written.
+- **Who can read the set.** On a delegating turn of the shipped fleet-audit profile, all of that turn's
+  tool children can read it: the shell tool, our MCP stdio servers, hooks and sciontool. The
+  variable goes into the harness's environment, and core-agent hands that environment, minus what
+  the tool-child allowlist withholds, to every process a turn starts; the harness can't tell its
+  shell from the rest, so the scope is named for what it reaches. No third-party MCP server ever
+  reads it, because a turn that runs one gets no file. A tool-children variable is on the tool-child
+  allowlist (`childenv.go`), and a script-only one, such as the script delegate's targets file, is
+  held off it, which the table's validation checks.
+- **No new data.** The file carries the parent's own scope to the parent's own processes. The gateway
+  already sends this parent the page from the same listing and verdict. The page reaches its delegate
+  MCP server as `A2A_SCOPE_CLUSTERS` (`turnDelegateServer`, `a2a/worker-adapter/coreagent_mcp.go`;
+  the variable is declared in `mcp.go`), and reaches the model in the delegate tool's description
+  (`scopeClustersDescription`, `mcp.go`). What is new is that the turn's other tool children (the
+  shell, hooks, sciontool) can read the whole set, where before only the delegate server held one
+  page of it.
+- **`script` scope.** The variable is added to the script's environment, beside the hand-off variables
+  and `KA_PARAM_<NAME>`, for a script run of a profile the entry allows: for `scopeClusterSet`, the
+  fleet-audit profile only, as for tool children. A `script`-only entry with no profile set (as
+  #9852's targets file will be) applies to a script run of any profile. A script's environment is
+  exact, so no other process gets it.
+- **Threat scope.** The model runs in the same pod, likely as the same user. So the origin-only,
+  write-before-run, env-named-path design guards against relay mix-ups and model-typed lists, not a
+  hostile agent in the pod. The 0400 file in a 0500 directory makes a careless write, an in-place
+  rewrite (`sed -i`) or a rename over the file fail. A process running as the same user can still
+  chmod the directory back, and the model can set the variable itself when it invokes the merge.
+  That is by design.
+- **The value is a path, which the reader resolves again.** `/scratch` is a per-pod emptyDir owned by
+  the worker, so no other uid can swap a component of it.
+
 **Reply to.** A turn that answers a card's report carries `{"replyTo": {"taskId": "<task>"}}`: the
 gateway task whose turn filed the card, which the report's console frame named as `replyTo` (the
 root of its chain when a delegated child filed it, so that card's row, keyed by the child's task, is

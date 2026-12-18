@@ -579,6 +579,16 @@ func (a *adapter) runScript(ctx context.Context, origin *lib.Envelope, originSeq
 	if err := a.publishStatusAcked(ctx, lib.StateWorking); err != nil {
 		return done(Result{State: lib.StateFailed}, fmt.Errorf("publish working: %w", err))
 	}
+	// The declared-part files whose scope takes in scripts, built from the
+	// origin envelope alone and written before the script starts, in a
+	// directory of this run's own that goes when the run returns. They are
+	// added to the environment scriptEnv built, an allowlist that carries no
+	// declared name of its own. Each entry only for its own profiles.
+	declEnv, closeDeclared := openDeclaredFiles(declaredFiles, origin, declaredScript, a.cfg.Profile, a.log)
+	defer closeDeclared()
+	run := *sr
+	run.env = append(slices.Clone(sr.env), declEnv...)
+	sr = &run
 	start := time.Now()
 	res := execScript(ctx, sr, scriptSignals{abandon: a.abandon, cancel: cancelCh, onAbandon: func(reason string) {
 		a.mu.Lock()

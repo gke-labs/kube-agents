@@ -320,7 +320,9 @@ func (g *Gateway) offeredScripts(rec *SessionRecord, parent TaskRef, c lib.Agent
 // task started from a turn (startTaskWith) and a scheduled run
 // (publishTriggerRun) read it, so they carry the same list. Beside it goes
 // the scopeClusters part, one page of the clusters a `cluster` child would
-// be accepted for (profileScopeClusters), under the same gate.
+// be accepted for (profileScopeClusters), under the same gate, and with the
+// page the scopeClusterSet part, the same scope's per-project cluster set
+// (scopeClusterSetParts).
 func (g *Gateway) profileTargetsParts(rec *SessionRecord, parent TaskRef, taskID string) []lib.Part {
 	if !g.profileDelegates(parent.Addressee) {
 		return nil
