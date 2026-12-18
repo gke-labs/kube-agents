@@ -91,8 +91,6 @@ type fakeConsoleReader struct {
 	reportErr  error
 	readErr    error
 	readErrKey string
-	// channels is each channel's stored open state (ChatChannels).
-	channels map[string]chatChannelWord
 }
 
 func (f fakeConsoleReader) ReportKeys(_ context.Context, bucket string) ([]reportKey, error) {
@@ -124,17 +122,6 @@ func (f fakeConsoleReader) Sessions(context.Context) ([]*SessionRecord, error) {
 }
 func (f fakeConsoleReader) Get(_ context.Context, key string) (*SessionRecord, error) {
 	return f.recs[key], nil
-}
-
-// ChatChannels serves the stored states of the channels asked for.
-func (f fakeConsoleReader) ChatChannels(_ context.Context, channels []string) map[string]chatChannelWord {
-	out := map[string]chatChannelWord{}
-	for _, ch := range channels {
-		if w, ok := f.channels[ch]; ok {
-			out[ch] = w
-		}
-	}
-	return out
 }
 
 // FreezeDirectChats serves the live aggregate: the fake stores nothing.
@@ -458,7 +445,7 @@ func TestTheTranscriptReadsARefusedHandOffAsTheStatusReadDoes(t *testing.T) {
 	if !ok {
 		t.Fatal("the record lost the turn")
 	}
-	st, err := gatewayConsoleReader{r.g, gatewayReportSource{r.g}, r.g.chatsStore()}.Probe(context.Background(), conv, origin.TaskID)
+	st, err := gatewayConsoleReader{r.g, gatewayReportSource{r.g}, kvDirectChatsFreezer{r.g.reg, r.g.log}}.Probe(context.Background(), conv, origin.TaskID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -530,8 +517,7 @@ func TestTheChatsOpListsChatConversationsAsMetadataAlone(t *testing.T) {
 	now := time.Now().UTC()
 	at := func(minutes int) time.Time { return now.Add(-time.Duration(minutes) * time.Minute) }
 	recs := chatsFixture(at)
-	all := slices.Collect(maps.Values(recs))
-	reader := fakeConsoleReader{recs: recs, channels: channelWordsOf(all...)}
+	reader := fakeConsoleReader{recs: recs}
 	alice := keys.token(t, "alice", nil)
 
 	ans := consoleRead(context.Background(), keys.v, crPS, reader, lib.ConsoleReadChats, crAsk(t, lib.ConsoleReadAsk{Token: alice}))
@@ -554,8 +540,9 @@ func TestTheChatsOpListsChatConversationsAsMetadataAlone(t *testing.T) {
 	// Every switch position: private channels' titles show with theirs on,
 	// a DM's or group DM's never; direct conversations get rows of their own
 	// with the aggregate switch off.
+	all := slices.Collect(maps.Values(recs))
 	for _, sw := range [][2]bool{{true, true}, {false, false}, {true, false}} {
-		checkChatsPage(t, consoleChatsAt(crPS, all, channelWordsOf(all...), 0, now, sw[0], sw[1]), recs, now, sw[0], sw[1])
+		checkChatsPage(t, consoleChatsAt(crPS, all, 0, now, sw[0], sw[1]), recs, now, sw[0], sw[1])
 	}
 
 	// limit and more.
@@ -614,7 +601,7 @@ func chatsFixture(at func(int) time.Time) map[string]*SessionRecord {
 	return map[string]*SessionRecord{
 		"slack:C0SECRET/1700000000.000100": {Key: "slack:C0SECRET/1700000000.000100", Kind: "group", Channel: true, Open: true, OpenAt: at(1), Title: "why is checkout failing?", LastActivity: at(1),
 			Owner: crPerson("bob"), Roster: []string{"hmac:roster"}, Tasks: []TaskRef{{ID: "t1", Request: "why is checkout failing? secret detail", Requester: crPerson("bob")}}},
-		"gchat:spaces/SPACESECRET/threads/T1": {Key: "gchat:spaces/SPACESECRET/threads/T1", Kind: "group", Channel: true, Open: true, OpenAt: at(2), Title: "restart the canary", LastActivity: at(2)},
+		"gchat:space/SPACESECRET/threads/T1": {Key: "gchat:space/SPACESECRET/threads/T1", Kind: "group", Channel: true, Open: true, OpenAt: at(2), Title: "restart the canary", LastActivity: at(2)},
 		// A DM whose record somehow holds a title: still listed without one.
 		// Direct conversations are an hour back and more, so the aggregate,
 		// which counts only those active before the current hour, has them.
@@ -659,7 +646,7 @@ func checkChatsPage(t *testing.T, ans lib.ConsoleReadAnswer, recs map[string]*Se
 	day := now.UTC().Format("2006-01-02")
 	channels := map[string]struct{ backend, title string }{
 		"slack:C0SECRET/1700000000.000100":    {"slack", "why is checkout failing?"},
-		"gchat:spaces/SPACESECRET/threads/T1": {"gchat", "restart the canary"},
+		"gchat:space/SPACESECRET/threads/T1":  {"gchat", "restart the canary"},
 		"discord:g1/thread9":                  {"discord", ""},
 		"teams:19:chan/1":                     {"teams", ""},
 		"slack:GPRIVSECRET/1700000000.000400": {"slack", ""},
@@ -747,7 +734,7 @@ func TestADirectChatRowsIDChangesDaily(t *testing.T) {
 	channel := &SessionRecord{Key: "slack:C1/1", Kind: "group", Channel: true, Open: true, Title: "t", LastActivity: last}
 	private := &SessionRecord{Key: "slack:G2/1", Kind: "group", Channel: true, LastActivity: last}
 	rowOf := func(now time.Time, rec *SessionRecord) lib.ConsoleChat {
-		for _, c := range consoleChatsAt(crPS, []*SessionRecord{dm, gdm, channel, private}, nil, 0, now, false, false).Chats {
+		for _, c := range consoleChatsAt(crPS, []*SessionRecord{dm, gdm, channel, private}, 0, now, false, false).Chats {
 			if c.ID == consoleChatRowID(crPS, rec, now) {
 				return c
 			}
@@ -783,7 +770,7 @@ func TestADirectChatRowsIDChangesDaily(t *testing.T) {
 
 // directAggregate is the slack aggregate direct row among recs at now.
 func directAggregate(recs []*SessionRecord, now time.Time) (lib.ConsoleChat, bool) {
-	for _, c := range consoleChats(crPS, recs, nil, 0, now).Chats {
+	for _, c := range consoleChats(crPS, recs, 0, now).Chats {
 		if c.ID == consoleChatHash(crPS, "console-chat-direct:slack") {
 			return c, true
 		}
@@ -901,7 +888,7 @@ func TestAnUnplacedChatIsInNoRowAndNoCount(t *testing.T) {
 	gdm := &SessionRecord{Key: "slack:G1/1", Kind: "group", GroupDM: true, LastActivity: last}
 	unplaced := &SessionRecord{Key: "slack:C9/1", Kind: "group", Title: "an old thread's ask", LastActivity: last}
 	for _, aggregate := range []bool{true, false} {
-		page := consoleChatsAt(crPS, []*SessionRecord{dm, gdm, unplaced}, nil, 0, now, false, aggregate).Chats
+		page := consoleChatsAt(crPS, []*SessionRecord{dm, gdm, unplaced}, 0, now, false, aggregate).Chats
 		for _, c := range page {
 			if c.ID == consoleChatID(crPS, unplaced.Key) || c.ID == consoleChatRowID(crPS, unplaced, now) || c.Title != "" {
 				t.Errorf("aggregate %v: the unplaced thread is listed: %+v", aggregate, c)
@@ -921,7 +908,7 @@ func TestAnUnplacedChatIsInNoRowAndNoCount(t *testing.T) {
 	// A turn that places it as a channel lists it.
 	noteChannelAt(unplaced, InboundMessage{Channel: true}, now)
 	found := false
-	for _, c := range consoleChats(crPS, []*SessionRecord{dm, gdm, unplaced}, nil, 0, now).Chats {
+	for _, c := range consoleChats(crPS, []*SessionRecord{dm, gdm, unplaced}, 0, now).Chats {
 		found = found || c.ID == consoleChatID(crPS, unplaced.Key)
 	}
 	if !found {
@@ -959,7 +946,7 @@ func TestAChannelMadePrivateHidesEveryThreadsTitle(t *testing.T) {
 		t.Fatalf("open channels untitled: %q %q", old.Title, other.Title)
 	}
 	titleOf := func(recs []*SessionRecord, rec *SessionRecord) string {
-		for _, c := range consoleChats(crPS, recs, channelWordsOf(recs...), 0, t0.Add(time.Hour)).Chats {
+		for _, c := range consoleChats(crPS, recs, 0, t0.Add(time.Hour)).Chats {
 			if c.ID == consoleChatID(crPS, rec.Key) {
 				return c.Title
 			}

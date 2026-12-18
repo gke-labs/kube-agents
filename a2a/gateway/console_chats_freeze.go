@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"slices"
 	"strings"
 	"time"
 
@@ -137,26 +136,11 @@ func (r *Registry) PruneDirectChats(ctx context.Context, backend string, hour ti
 	return nil
 }
 
-// kvDirectChatsFreezer is the chats op's consoleChatsSource over the
-// registry's bucket: the frozen direct aggregates and the channels' own
-// keys. A failure is logged here; the caller omits the backend's row, or
-// reads the channel closed.
-//
-// The hour's winning writer of a backend's aggregate also runs that
-// backend's channel key age prune (PruneChatChannels), deleting keys whose
-// word is older than channelMaxAge (chatChannelMaxAge of the SessionTTL;
-// zero is the default TTL's): at most one listing per backend per hour,
-// install-wide, on a path that already lists the bucket. A channel whose
-// key is pruned reads closed until its next placing turn.
+// kvDirectChatsFreezer is directChatsFreezer over the registry's bucket. A
+// failure is logged here; the caller omits the backend's row.
 type kvDirectChatsFreezer struct {
-	reg           *Registry
-	log           *slog.Logger
-	channelMaxAge time.Duration
-}
-
-// chatsStore is the chats op's source over this gateway's registry.
-func (g *Gateway) chatsStore() kvDirectChatsFreezer {
-	return kvDirectChatsFreezer{reg: g.reg, log: g.log, channelMaxAge: chatChannelMaxAge(g.cfg.SessionTTL)}
+	reg *Registry
+	log *slog.Logger
 }
 
 func (f kvDirectChatsFreezer) FreezeDirectChats(ctx context.Context, backend string, hour time.Time, live frozenDirectChats) (frozenDirectChats, error) {
@@ -169,32 +153,6 @@ func (f kvDirectChatsFreezer) FreezeDirectChats(ctx context.Context, backend str
 		if err := f.reg.PruneDirectChats(ctx, backend, hour); err != nil {
 			f.log.Warn("console chats: older direct aggregates not deleted; the next hour's write retries", "backend", backend, "err", err)
 		}
-		f.pruneChatChannels(ctx, backend, hour)
 	}
 	return v, nil
-}
-
-// pruneChatChannels runs backend's channel key age prune at hour, for the
-// backends that keep channel keys.
-func (f kvDirectChatsFreezer) pruneChatChannels(ctx context.Context, backend string, hour time.Time) {
-	if !slices.Contains(chatChannelKeyBackends, backend) {
-		return
-	}
-	maxAge := f.channelMaxAge
-	if maxAge <= 0 {
-		maxAge = chatChannelMaxAge(0)
-	}
-	if err := f.reg.PruneChatChannels(ctx, backend, hour, maxAge); err != nil {
-		f.log.Warn("console chats: old channel states not deleted; the next hour's write retries", "backend", backend, "err", err)
-	}
-}
-
-// ChatChannels reads channels' open states; a failed read is logged and
-// that channel reads closed.
-func (f kvDirectChatsFreezer) ChatChannels(ctx context.Context, channels []string) map[string]chatChannelWord {
-	words, errs := f.reg.ChatChannels(ctx, channels)
-	for _, err := range errs {
-		f.log.Warn("console chats: a channel's open state could not be read; its threads are listed untitled", "err", err)
-	}
-	return words
 }

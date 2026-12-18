@@ -60,7 +60,7 @@ func freezeLog() (*slog.Logger, *lockedBuffer) {
 func frozenPage(t *testing.T, reg *Registry, recs []*SessionRecord, now time.Time) []lib.ConsoleChat {
 	t.Helper()
 	log, _ := freezeLog()
-	return consoleChatsFrozen(context.Background(), kvDirectChatsFreezer{reg: reg, log: log}, crPS, recs, 0, now).Chats
+	return consoleChatsFrozen(context.Background(), kvDirectChatsFreezer{reg, log}, crPS, recs, 0, now).Chats
 }
 
 func directRow(page []lib.ConsoleChat, backend string) (lib.ConsoleChat, bool) {
@@ -206,7 +206,7 @@ func TestOlderHoursAggregatesAreDeleted(t *testing.T) {
 	t.Parallel()
 	b := startFreezeBus(t)
 	log, _ := freezeLog()
-	f := kvDirectChatsFreezer{reg: b.reg, log: log}
+	f := kvDirectChatsFreezer{b.reg, log}
 	ctx := context.Background()
 	if _, err := f.FreezeDirectChats(ctx, gchatBackend, freezeHour.Add(-5*time.Hour), frozenDirectChats{Count: 1}); err != nil {
 		t.Fatal(err)
@@ -233,9 +233,8 @@ func TestOlderHoursAggregatesAreDeleted(t *testing.T) {
 	}
 }
 
-// (e) The aggregates' keys, and the channels' own keys, sit outside every
-// session read: the scan, the busy count's watch and the reap pass neither
-// see them nor fail on them.
+// (e) The aggregates' keys sit outside every session read: the scan, the
+// busy count's watch and the reap pass neither see them nor fail on them.
 func TestSessionReadsNeverSeeTheFrozenAggregates(t *testing.T) {
 	t.Parallel()
 	b := startFreezeBus(t)
@@ -248,18 +247,12 @@ func TestSessionReadsNeverSeeTheFrozenAggregates(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// The channels' own keys (chat_channel_state.go) as well.
-	for _, ch := range []string{"slack:C1", "gchat:spaces/AAA"} {
-		if err := b.reg.NoteChatChannel(ctx, ch, chatChannelWord{Open: true, At: freezeHour}); err != nil {
-			t.Fatal(err)
-		}
-	}
 	keys, err := listSessionKeys(ctx, b.kv)
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, k := range keys {
-		if strings.HasPrefix(k, directChatsFreezePrefix) || strings.HasPrefix(k, chatChannelKeyPrefix) {
+		if strings.HasPrefix(k, directChatsFreezePrefix) {
 			t.Errorf("the session key listing holds %s", k)
 		}
 	}
@@ -277,7 +270,7 @@ func TestSessionReadsNeverSeeTheFrozenAggregates(t *testing.T) {
 }
 
 // (e) The reap pass, on a running gateway, reaps an idle record and leaves
-// the aggregates' keys and a channel's key as they were.
+// the aggregates' keys as they were.
 func TestTheReapLeavesTheFrozenAggregatesAlone(t *testing.T) {
 	t.Parallel()
 	r := startRig(t)
@@ -291,11 +284,6 @@ func TestTheReapLeavesTheFrozenAggregatesAlone(t *testing.T) {
 	}
 	hour := time.Now().UTC().Truncate(time.Hour)
 	if _, _, err := r.g.reg.FreezeDirectChats(ctx, slackBackend, hour, frozenDirectChats{Count: 1}); err != nil {
-		t.Fatal(err)
-	}
-	// A channel's key, its word as old as the reaped record: the reap
-	// neither visits nor deletes it.
-	if err := r.g.reg.NoteChatChannel(ctx, "slack:C1", chatChannelWord{At: stale}); err != nil {
 		t.Fatal(err)
 	}
 	var visited []string
@@ -319,9 +307,6 @@ func TestTheReapLeavesTheFrozenAggregatesAlone(t *testing.T) {
 	v, created, err := r.g.reg.FreezeDirectChats(ctx, slackBackend, hour, frozenDirectChats{Count: 9})
 	if err != nil || created || v.Count != 1 {
 		t.Errorf("after the reap the hour's aggregate = %+v created=%v %v, want the stored 1", v, created, err)
-	}
-	if words, errs := r.g.reg.ChatChannels(ctx, []string{"slack:C1"}); len(errs) != 0 || !words["slack:C1"].At.Equal(stale) {
-		t.Errorf("after the reap C1's key = %+v %v, want the stored word", words, errs)
 	}
 }
 
@@ -361,7 +346,7 @@ func TestAFreezeErrorOmitsTheRow(t *testing.T) {
 			return fail
 		}
 		log, buf := freezeLog()
-		page := consoleChatsFrozen(context.Background(), kvDirectChatsFreezer{reg: reg, log: log}, crPS, recs, 0, freezeHour.Add(time.Minute)).Chats
+		page := consoleChatsFrozen(context.Background(), kvDirectChatsFreezer{reg, log}, crPS, recs, 0, freezeHour.Add(time.Minute)).Chats
 		if row, ok := directRow(page, slackBackend); ok {
 			t.Errorf("%s fails: the direct row is served: %+v", name, row)
 		}
