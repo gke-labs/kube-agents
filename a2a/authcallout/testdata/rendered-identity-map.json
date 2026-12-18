@@ -1,5 +1,5 @@
 {
-  "version": "9333ed0da32b3484",
+  "version": "08df7d6f70db11b2",
   "shard": 0,
   "shards": 1,
   "identities": [
@@ -148,7 +148,8 @@
         ],
         "subscribe": [
           "credential.session.turnend",
-          "credential.schedule.reply.>"
+          "credential.schedule.reply.>",
+          "credential.task.end"
         ]
       }
     },
@@ -291,6 +292,7 @@
           "$JS.FC.KV_PROFILE_LEASES.>",
           "a2a.dispatch.*.*.*",
           "a2a.cap.verify.dispatcher",
+          "credential.task.end",
           "_INBOX.dispatcher.>"
         ],
         "subscribe": [

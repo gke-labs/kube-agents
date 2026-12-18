@@ -35,6 +35,13 @@ const (
 	// subscribes.
 	a2aSessionTurnEndSubject = "credential.session.turnend"
 
+	// a2aTaskCredentialEndSubject is lib.TaskCredentialEndSubject: the end
+	// of a task whose credential-proxy credential carries a write permit,
+	// and the dispatcher's heartbeat. Outside a2a.* as the session subject
+	// is. The dispatcher alone publishes it (dispatcherIdentity), and
+	// brokerBusIdentity alone subscribes.
+	a2aTaskCredentialEndSubject = "credential.task.end"
+
 	// lib.SessionTurnCredentialAskWildcard and
 	// lib.SessionTurnCredentialReplyWildcard (#7878): a session pod asks
 	// the gateway for the credential its turn's submission could not carry
@@ -80,14 +87,14 @@ const (
 // processes in the broker's container share it, each on a connection of its
 // own:
 //   - the revocation process (a2a session-revocations), which subscribes to
-//     the session turn-end subject;
+//     the session turn-end subject and the task credential end subject;
 //   - the schedule relay (cron epic #4685, piece 4), which publishes a
 //     schedule tool call on credential.schedule.ask.<pod> and reads the
 //     gateway's answer under credential.schedule.reply.>.
 //
 // So it publishes exactly the schedule asks and its own inbox, which nothing
-// reads, and subscribes to exactly the turn-end subject and the schedule
-// answers. No other identity reads the answers, and it subscribes to no inbox,
+// reads, and subscribes to exactly the turn-end subject, the task credential
+// end subject and the schedule answers. No other identity reads the answers, and it subscribes to no inbox,
 // so it waits on no reply in one. Core NATS
 // only: no JetStream subject on either side.
 //
@@ -99,7 +106,7 @@ func brokerBusIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentit
 		user:    a2aBrokerBusUser,
 		account: a2aAccountControl,
 		comment: "the broker's one bus identity: its session-credential revocation process, which " +
-			"subscribes to the session turn-end subject, and its schedule relay, which asks the " +
+			"subscribes to the session turn-end and task credential end subjects, and its schedule relay, which asks the " +
 			"gateway on credential.schedule.ask.* and reads the answers under " +
 			"credential.schedule.reply.>.",
 		auth:           a2aAuthCallout,
@@ -114,6 +121,7 @@ func brokerBusIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentit
 		subscribe: []string{
 			a2aSessionTurnEndSubject,
 			a2aScheduleReplyWildcard,
+			a2aTaskCredentialEndSubject,
 		},
 	}
 }

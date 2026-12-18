@@ -274,6 +274,9 @@ func buildA2ADispatcherNetworkPolicy(agent *agentv1alpha1.PlatformAgent) *networ
 //     subscribe on a2a.stop.<profile>.*, and a direct get of the same
 //     subjects on DISPATCH_STOPS to catch up after a restart. The gateway is
 //     their only writer.
+//   - a task credential's end (a2aTaskCredentialEndSubject): publish only,
+//     core NATS, outside a2a.*. The dispatcher mints the credentials and is
+//     the subject's one writer; brokerBusIdentity is its one reader.
 //
 // No subscribe on a2a.tasks.> or a2a.submit.>: it reads submissions only
 // through its durables, and never a task's .in or .events.
@@ -323,6 +326,7 @@ func dispatcherIdentity(agent *agentv1alpha1.PlatformAgent, ns string, profiles,
 			"$JS.FC."+leases+".>",
 			"a2a.dispatch.*.*.*",
 			"a2a.cap.verify."+a2aDispatcherUser,
+			a2aTaskCredentialEndSubject,
 			"_INBOX."+a2aDispatcherUser+".>",
 		),
 		subscribe: append(stops,

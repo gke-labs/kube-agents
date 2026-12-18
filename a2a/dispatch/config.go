@@ -145,6 +145,10 @@ type Config struct {
 	// they are minted, the callout's A2A_TASK_CREDENTIAL_MAX_LIFETIME. Zero
 	// means the callout's default.
 	TaskCredentialMaxLifetime time.Duration
+
+	// PodName is this dispatcher's pod name, the source of its task
+	// credential end heartbeat; empty is the host name.
+	PodName string
 }
 
 // DefaultConfig is every default.

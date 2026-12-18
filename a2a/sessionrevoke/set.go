@@ -11,6 +11,14 @@
 // ended while nobody was listening), only if its jti is not remembered as
 // ended, only while the gateway's heartbeat keeps arriving on the same
 // subject, and only while nothing has been dropped for want of room.
+//
+// The dispatcher publishes the end of a task whose credential-proxy
+// credential carries a write permit on lib.TaskCredentialEndSubject, with a
+// heartbeat of its own. A second set (NewTaskSet) holds those under the same
+// rules, and the check API answers for it under kind=task. The two sets
+// share the connection, so a disconnect or a slow-consumer drop is a gap in
+// both; a missing or stale heartbeat, or a new publisher, is a gap only in
+// the set whose subject it is on.
 package sessionrevoke
 
 import (
@@ -84,9 +92,37 @@ func CapFor(maxLifetime time.Duration) int {
 	return int(n)
 }
 
+// setKind names what a Set holds, in its errors and refusals.
+type setKind struct {
+	// ends is the subject's records ("session turn ends"), publisher the
+	// one process that publishes them ("gateway"), credential what a
+	// refusal refuses ("session credential"), and ended the reason an
+	// ended jti is refused.
+	ends, publisher, credential, ended string
+}
+
+var (
+	sessionKind = setKind{
+		ends:       "session turn ends",
+		publisher:  "gateway",
+		credential: "session credential",
+		ended:      "its turn has ended",
+	}
+	taskKind = setKind{
+		ends:       "task credential ends",
+		publisher:  "dispatcher",
+		credential: "task credential",
+		ended:      "its task has ended",
+	}
+)
+
 // Set is the ended credentials and the subscription's state. Safe for
-// concurrent use.
+// concurrent use. NewSet holds session turn ends (lib.SessionTurnEndSubject),
+// NewTaskSet task credential ends (lib.TaskCredentialEndSubject); the rules
+// are the same for both, each set with its own heartbeat and its own
+// confirmed-since time.
 type Set struct {
+	kind        setKind
 	mu          sync.Mutex
 	now         func() time.Time
 	maxLifetime time.Duration
@@ -129,7 +165,16 @@ func NewSet(maxLifetime time.Duration, now func() time.Time) *Set {
 	if now == nil {
 		now = time.Now
 	}
-	return &Set{now: now, maxLifetime: maxLifetime, cap: CapFor(maxLifetime), revoked: map[string]int64{}}
+	return &Set{kind: sessionKind, now: now, maxLifetime: maxLifetime, cap: CapFor(maxLifetime), revoked: map[string]int64{}}
+}
+
+// NewTaskSet is NewSet for task credential ends: the ends of tasks whose
+// credential-proxy credential carries a write permit, which the dispatcher
+// publishes with its own heartbeat (lib.TaskCredentialEndSubject).
+func NewTaskSet(maxLifetime time.Duration, now func() time.Time) *Set {
+	s := NewSet(maxLifetime, now)
+	s.kind = taskKind
+	return s
 }
 
 // Cap is the set's entry cap.
@@ -151,10 +196,21 @@ func (s *Set) Add(e lib.SessionTurnEnd) error {
 	if err := e.Validate(); err != nil {
 		return err
 	}
+	return s.add(e.JTI, e.Exp)
+}
+
+// AddTaskEnd is Add for a task credential's end.
+func (s *Set) AddTaskEnd(e lib.TaskCredentialEnd) error {
+	if err := e.Validate(); err != nil {
+		return err
+	}
+	return s.add(e.JTI, e.Exp)
+}
+
+func (s *Set) add(jti string, exp int64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.now()
-	exp := e.Exp
 	if limit := now.Add(s.maxLifetime + taskcred.Skew).Unix(); exp > limit {
 		exp = limit
 	}
@@ -162,9 +218,9 @@ func (s *Set) Add(e lib.SessionTurnEnd) error {
 	if forget < now.Unix() {
 		return nil
 	}
-	if old, ok := s.revoked[e.JTI]; ok {
+	if old, ok := s.revoked[jti]; ok {
 		if forget > old {
-			s.revoked[e.JTI] = forget
+			s.revoked[jti] = forget
 		}
 		return nil
 	}
@@ -175,10 +231,10 @@ func (s *Set) Add(e lib.SessionTurnEnd) error {
 		if forget > s.overflowUntil {
 			s.overflowUntil = forget
 		}
-		return fmt.Errorf("the revocation set is full (%d entries): every session credential is refused until %s",
-			s.cap, time.Unix(s.overflowUntil, 0).UTC().Format(time.RFC3339))
+		return fmt.Errorf("the revocation set is full (%d entries): every %s is refused until %s",
+			s.cap, s.kind.credential, time.Unix(s.overflowUntil, 0).UTC().Format(time.RFC3339))
 	}
-	s.revoked[e.JTI] = forget
+	s.revoked[jti] = forget
 	return nil
 }
 
@@ -247,6 +303,17 @@ func (s *Set) Confirm(epoch uint64) bool {
 // leader handover, a new term), since ends the old one sent may have been
 // lost on its way out.
 func (s *Set) Heartbeat(h lib.SessionTurnEndHeartbeat) bool {
+	return s.heartbeat(h.Publisher())
+}
+
+// HeartbeatTask is Heartbeat for the dispatcher's heartbeat on the task
+// credential end subject: the same rule, with the source its pod name and
+// the term its process start, so a dispatcher restart is a gap.
+func (s *Set) HeartbeatTask(h lib.TaskCredentialEndHeartbeat) bool {
+	return s.heartbeat(h.Publisher())
+}
+
+func (s *Set) heartbeat(publisher string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.connected {
@@ -257,7 +324,6 @@ func (s *Set) Heartbeat(h lib.SessionTurnEndHeartbeat) bool {
 	if s.heartbeatSeen {
 		last = s.lastHeartbeat
 	}
-	publisher := h.Publisher()
 	gap := now.Sub(last) > lib.SessionTurnEndHeartbeatStale ||
 		(s.heartbeatSeen && publisher != s.publisher)
 	if gap {
@@ -298,11 +364,11 @@ func (s *Set) Check(jti string, iat int64) (bool, string) {
 	now := s.now()
 	switch {
 	case !s.connected:
-		return false, "not subscribed to session turn ends"
+		return false, "not subscribed to " + s.kind.ends
 	case !s.heartbeatSeen:
-		return false, "no heartbeat from the gateway since subscribing to session turn ends"
+		return false, "no heartbeat from the " + s.kind.publisher + " since subscribing to " + s.kind.ends
 	case now.Sub(s.lastHeartbeat) > lib.SessionTurnEndHeartbeatStale:
-		return false, fmt.Sprintf("no heartbeat from the gateway for over %s", lib.SessionTurnEndHeartbeatStale)
+		return false, fmt.Sprintf("no heartbeat from the %s for over %s", s.kind.publisher, lib.SessionTurnEndHeartbeatStale)
 	case time.Unix(iat, 0).Before(s.connectedSince.Add(taskcred.Skew)):
 		// iat is the gateway's clock and connectedSince this process's, so
 		// the bar is taskcred.Skew past the confirmation: a gateway clock
@@ -311,12 +377,14 @@ func (s *Set) Check(jti string, iat int64) (bool, string) {
 		// after a (re)subscription are refused until the next turn mints
 		// one. iat is whole seconds, and refusing is the safe side of the
 		// rounding.
-		return false, "issued before the subscription to session turn ends was confirmed"
+		// For a task set the iat is the dispatcher's clock, and the bar is
+		// the same.
+		return false, "issued before the subscription to " + s.kind.ends + " was confirmed"
 	case now.Unix() <= s.overflowUntil:
-		return false, "the revocation set overflowed; every session credential is refused for now"
+		return false, "the revocation set overflowed; every " + s.kind.credential + " is refused for now"
 	}
 	if _, ok := s.revoked[jti]; ok {
-		return false, "its turn has ended"
+		return false, s.kind.ended
 	}
 	return true, ""
 }

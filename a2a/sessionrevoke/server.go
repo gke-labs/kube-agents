@@ -70,13 +70,29 @@ type checkAnswer struct {
 	Reason string `json:"reason,omitempty"`
 }
 
-// Handler serves the check API on set:
+// The check API's kinds: the session check, the default when the query names
+// none, and the task check.
+const (
+	KindSession = "session"
+	KindTask    = "task"
+)
+
+// Handler serves the check API on set, the session set, with no task set:
+// a task check is refused (HandlerFor).
+func Handler(set *Set) http.Handler { return HandlerFor(set, nil) }
+
+// HandlerFor serves the check API on session, the session turn ends, and
+// task, the task credential ends:
 //
-//	GET /check?jti=<jti>&iat=<unix seconds>  200 {"ok":true}, or 403 {"ok":false,"reason":...}
-//	GET /healthz                             200 while subscribed, 503 otherwise
+//	GET /check?jti=<jti>&iat=<unix seconds>            the session check: 200 {"ok":true}, or 403 {"ok":false,"reason":...}
+//	GET /check?kind=task&jti=<jti>&iat=<unix seconds>  the task check, answered the same way
+//	GET /healthz                                       200 while subscribed, 503 otherwise
 //
-// A malformed query is 400 and any other method 405, each with ok false.
-func Handler(set *Set) http.Handler {
+// kind=session is the session check too. Any other kind, or kind given more
+// than once, is 400; so is a malformed query. Any other method is 405. Each
+// refusal carries ok false. With task nil a task check is 403.
+func HandlerFor(session, task *Set) http.Handler {
+	set := session
 	mux := http.NewServeMux()
 	mux.HandleFunc("/check", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
@@ -84,13 +100,26 @@ func Handler(set *Set) http.Handler {
 			return
 		}
 		q := r.URL.Query()
+		check := set
+		switch kinds := q["kind"]; {
+		case len(kinds) == 0 || (len(kinds) == 1 && kinds[0] == KindSession):
+		case len(kinds) == 1 && kinds[0] == KindTask:
+			check = task
+		default:
+			answer(w, http.StatusBadRequest, false, "kind, if given, is session or task")
+			return
+		}
 		jti := q.Get("jti")
 		iat, err := strconv.ParseInt(q.Get("iat"), 10, 64)
 		if jti == "" || err != nil || iat <= 0 {
 			answer(w, http.StatusBadRequest, false, "jti and a positive integer iat are required")
 			return
 		}
-		if ok, reason := set.Check(jti, iat); !ok {
+		if check == nil {
+			answer(w, http.StatusForbidden, false, "task credential ends are not served here")
+			return
+		}
+		if ok, reason := check.Check(jti, iat); !ok {
 			answer(w, http.StatusForbidden, false, reason)
 			return
 		}
@@ -165,23 +194,34 @@ type Config struct {
 // headers on its socket.
 const readHeaderTimeout = 2 * time.Second
 
-// Run subscribes to session turn ends and serves the check API until ctx
-// ends or the bus connection closes for good. The set starts not connected,
-// so every check is refused until the subscription is confirmed and the
-// gateway's first heartbeat has arrived.
+// disconnected marks every set's subscription down.
+func disconnected(sets []*Set) {
+	for _, s := range sets {
+		s.Disconnected()
+	}
+}
+
+// Run subscribes to session turn ends and task credential ends and serves
+// the check API until ctx ends or the bus connection closes for good. Each
+// set starts not
+// connected, so every check is refused until the subscription is confirmed
+// and the first heartbeat on that set's subject has arrived: the gateway's
+// for the session check, the dispatcher's for the task check.
 func Run(ctx context.Context, cfg Config) error {
 	log := cfg.Log
 	if log == nil {
 		log = slog.Default()
 	}
 	set := NewSet(cfg.MaxLifetime, cfg.Now)
+	taskSet := NewTaskSet(cfg.MaxLifetime, cfg.Now)
+	sets := []*Set{set, taskSet}
 	log.Info("session revocations starting", "socket", cfg.Socket, "cap", set.Cap(), "maxLifetime", set.maxLifetime)
 
 	l, err := ListenSocket(cfg.Socket)
 	if err != nil {
 		return fmt.Errorf("listen on %s: %w", cfg.Socket, err)
 	}
-	srv := &http.Server{Handler: Handler(set), ReadHeaderTimeout: readHeaderTimeout}
+	srv := &http.Server{Handler: HandlerFor(set, taskSet), ReadHeaderTimeout: readHeaderTimeout}
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- srv.Serve(l) }()
 	defer func() {
@@ -199,14 +239,19 @@ func Run(ctx context.Context, cfg Config) error {
 		if !subscribed.Load() {
 			return
 		}
-		epoch := set.Epoch()
+		epochs := make([]uint64, len(sets))
+		for i, s := range sets {
+			epochs[i] = s.Epoch()
+		}
 		if err := nc.FlushTimeout(confirmTimeout); err != nil {
-			log.Warn("the subscription is not confirmed; session credentials stay refused", "err", err)
+			log.Warn("the subscription is not confirmed; session and task credentials stay refused", "err", err)
 			return
 		}
-		if set.Confirm(epoch) {
-			_, since := set.Connected()
-			log.Info("subscribed to session turn ends; credentials issued before now are refused", "since", since)
+		for i, s := range sets {
+			if s.Confirm(epochs[i]) {
+				_, since := s.Connected()
+				log.Info("subscribed to "+s.kind.ends+"; credentials issued before now are refused", "since", since)
+			}
 		}
 	}
 	opts := []nats.Option{
@@ -220,23 +265,26 @@ func Run(ctx context.Context, cfg Config) error {
 		nats.ReconnectJitter(reconnectJitter, reconnectJitterTLS),
 		nats.ConnectHandler(func(nc *nats.Conn) { go confirm(nc) }),
 		nats.DisconnectErrHandler(func(_ *nats.Conn, err error) {
-			set.Disconnected()
+			disconnected(sets)
 			log.Warn("disconnected from the bus; every session credential is refused until the subscription is confirmed again", "err", err)
 		}),
 		nats.ReconnectHandler(func(nc *nats.Conn) {
 			// A reconnect without a disconnect callback still starts a
 			// new epoch: nothing heard before it counts.
-			set.Disconnected()
+			disconnected(sets)
 			go confirm(nc)
 		}),
 		nats.ClosedHandler(func(_ *nats.Conn) {
-			set.Disconnected()
+			disconnected(sets)
 			close(closed)
 		}),
 		nats.ErrorHandler(func(_ *nats.Conn, _ *nats.Subscription, err error) {
 			if errors.Is(err, nats.ErrSlowConsumer) {
-				set.Gap()
-				log.Error("session turn ends were dropped; credentials issued before now are refused", "err", err)
+				// Either subscription's drop is taken as both sets' gap.
+				for _, s := range sets {
+					s.Gap()
+				}
+				log.Error("session turn ends or task credential ends were dropped; credentials issued before now are refused", "err", err)
 				return
 			}
 			log.Error("bus error", "err", err)
@@ -268,6 +316,26 @@ func Run(ctx context.Context, cfg Config) error {
 	}); err != nil {
 		return fmt.Errorf("subscribe to %s: %w", lib.SessionTurnEndSubject, err)
 	}
+	if _, err := nc.Subscribe(lib.TaskCredentialEndSubject, func(m *nats.Msg) {
+		rec, err := lib.ParseTaskCredentialEndRecord(m.Data)
+		if err != nil {
+			taskSet.Gap()
+			log.Error("a task credential end did not parse; task credentials issued before now are refused", "err", err)
+			return
+		}
+		if hb := rec.Heartbeat; hb != nil {
+			if taskSet.HeartbeatTask(*hb) {
+				log.Warn("the dispatcher's heartbeat resumed after a silence or came from another publisher; task credentials issued before now are refused",
+					"source", hb.Source, "term", hb.Term)
+			}
+			return
+		}
+		if err := taskSet.AddTaskEnd(*rec.End); err != nil {
+			log.Error("task credential end not kept", "jti", rec.End.JTI, "err", err)
+		}
+	}); err != nil {
+		return fmt.Errorf("subscribe to %s: %w", lib.TaskCredentialEndSubject, err)
+	}
 	subscribed.Store(true)
 	// The round trip goes out behind the SUB, so the server answering it
 	// holds the subscription. Not connected yet, the ConnectHandler
@@ -285,8 +353,10 @@ func Run(ctx context.Context, cfg Config) error {
 		case err := <-serveErr:
 			return fmt.Errorf("the check API stopped: %w", err)
 		case <-tick.C:
-			if n := set.Prune(); n > 0 {
-				log.Debug("forgot expired session turn ends", "forgot", n, "kept", set.Len())
+			for _, s := range sets {
+				if n := s.Prune(); n > 0 {
+					log.Debug("forgot expired "+s.kind.ends, "forgot", n, "kept", s.Len())
+				}
 			}
 		}
 	}

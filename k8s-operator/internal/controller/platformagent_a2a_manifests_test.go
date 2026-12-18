@@ -5125,6 +5125,11 @@ func grantNamespaceAllowed(g string) bool {
 	if g == a2aSessionTurnEndSubject {
 		return true
 	}
+	// A task credential's end, the same way: the dispatcher writes it and
+	// the broker's revocation process reads it.
+	if g == a2aTaskCredentialEndSubject {
+		return true
+	}
 	// A session pod's ask for its turn's credential and the gateway's answer
 	// (#7878), each admitted as one exact subject for the same reason: the
 	// gateway's two grants, and nothing else under credential. is a grant.
@@ -5170,8 +5175,12 @@ func TestGrantNamespaceCheckRefusesChatBeyondTheDoor(t *testing.T) {
 		// grow one: a sibling backend, a sibling verb, a suffix under a
 		// door subject, and the namespace wildcard.
 		{"chat.gchat.>", false},
-		// credential.* admits the five exact credential subjects alone.
+		// credential.* admits the six exact credential subjects alone.
 		{"credential.session.turnend", true},
+		{"credential.task.end", true},
+		{"credential.task.>", false},
+		{"credential.task.*", false},
+		{"credential.task.end.>", false},
 		{"credential.session.turn.*", true},
 		{"credential.session.turnreply.>", true},
 		{"credential.schedule.ask.*", true},

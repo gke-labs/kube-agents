@@ -3394,7 +3394,7 @@ apiVersion: v1
 data:
   identities.json: |
     {
-      "version": "de35b880e8718bd9",
+      "version": "27c33ccb735dbc39",
       "shard": 0,
       "shards": 1,
       "identities": [
@@ -3543,7 +3543,8 @@ data:
             ],
             "subscribe": [
               "credential.session.turnend",
-              "credential.schedule.reply.>"
+              "credential.schedule.reply.>",
+              "credential.task.end"
             ]
           }
         },
@@ -3686,6 +3687,7 @@ data:
               "$JS.FC.KV_PROFILE_LEASES.>",
               "a2a.dispatch.*.*.*",
               "a2a.cap.verify.dispatcher",
+              "credential.task.end",
               "_INBOX.dispatcher.>"
             ],
             "subscribe": [
@@ -3704,7 +3706,7 @@ metadata:
   annotations:
     kubeagents.x-k8s.io/a2a-authmap-shard: "0"
     kubeagents.x-k8s.io/a2a-authmap-shards: "1"
-    kubeagents.x-k8s.io/a2a-authmap-version: de35b880e8718bd9
+    kubeagents.x-k8s.io/a2a-authmap-version: 27c33ccb735dbc39
   labels:
     app.kubernetes.io/instance: kubeagents-system-platformagent
     app.kubernetes.io/managed-by: platformagent-controller
