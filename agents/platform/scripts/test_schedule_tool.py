@@ -114,6 +114,13 @@ class ScheduleToolReplyTest(unittest.TestCase):
                 self.assertIn(word, tool["description"])
             self.assertNotIn(schedule_tool.SCHEDULE_NOT_AVAILABLE, tool["description"])
 
+    def test_the_name_is_asked_for_every_action_but_list(self):
+        # create takes its name from the call (the gateway refuses one with
+        # none), so the schema never tells the model to leave it out.
+        description = schedule_tool.INPUT_SCHEMA["properties"]["name"]["description"]
+        self.assertEqual("The schedule's name, for every action but list.", description)
+        self.assertNotIn("create", description)
+
     def test_initialize_and_ping_are_answered(self):
         _, reply = schedule_tool.reply({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
         self.assertEqual("schedule", reply["result"]["serverInfo"]["name"])
@@ -767,6 +774,25 @@ class RelayedScheduleRouteTest(ProfileScheduleRouteTest):
                 self.relay(**kwargs)
                 self.assert_not_available(*self.call(tools_call(schedule_tool.TOOL_SCHEDULE, "list"), token=CLAIMS_ONLY["token"]))
 
+    def test_a_malformed_call_is_the_callers_input_not_the_tool_being_unavailable(self):
+        # The relay's 400 (too large, or an ask it can't parse) is the
+        # caller's malformed call, answered as such, never as the tool
+        # being unavailable.
+        self.relay(status=400, body=b'{"ok":false,"error":"the request is unreadable or too large"}')
+        status, body = self.call(tools_call(schedule_tool.TOOL_SCHEDULE, "list"), token=CLAIMS_ONLY["token"])
+        self.assertEqual(200, status, body)
+        self.assertEqual(schedule_tool.malformed(1), body)
+        self.assertTrue(body["result"]["content"][0]["text"].startswith(schedule_tool.SCHEDULE_INVALID + ":"), body)
+        # Arguments that aren't plain JSON are refused here, never sent.
+        stub = self.relay()
+        status, body = self.call(
+            tools_call(schedule_tool.TOOL_SCHEDULE, "create", name="daily", parameters={"n": float("nan")}),
+            token=CLAIMS_ONLY["token"],
+        )
+        self.assertEqual(200, status, body)
+        self.assertEqual(schedule_tool.malformed(1), body)
+        self.assertEqual([], stub.requests)
+
     def test_only_a_persons_own_turn_is_relayed(self):
         stub = self.relay()
         for token in (None, REQUESTER_ALONE["token"]):
@@ -831,9 +857,17 @@ class RelayedScheduleRouteTest(ProfileScheduleRouteTest):
             schedule_tool.RULE_UNANSWERED,
             self.audit_rule(tools_call(schedule_tool.TOOL_SCHEDULE, "list"), CLAIMS_ONLY["token"]),
         )
+        self.relay(status=400, body=b'{"ok":false}')
+        self.assertEqual(
+            schedule_tool.RULE_MALFORMED,
+            self.audit_rule(tools_call(schedule_tool.TOOL_SCHEDULE, "list"), CLAIMS_ONLY["token"]),
+        )
 
     def test_the_audit_rules_are_distinct(self):
-        rules = (schedule_tool.RULE_RELAYED, schedule_tool.RULE_TARGETED, schedule_tool.RULE_UNANSWERED)
+        rules = (
+            schedule_tool.RULE_RELAYED, schedule_tool.RULE_TARGETED, schedule_tool.RULE_UNANSWERED,
+            schedule_tool.RULE_MALFORMED,
+        )
         self.assertEqual(len(rules), len(set(rules)))
 
 

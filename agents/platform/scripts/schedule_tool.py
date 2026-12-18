@@ -100,7 +100,7 @@ INPUT_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
         "action": {"type": "string", "enum": list(VERBS), "description": "What to do."},
-        "name": {"type": "string", "description": "The schedule's name, for every action but list and create."},
+        "name": {"type": "string", "description": "The schedule's name, for every action but list."},
         "schedule": {"type": "string", "description": "A 5-field UTC cron expression, for create and update."},
         "prompt": {"type": "string", "description": "What each run is asked to do, for create and update."},
         "profileRef": {
@@ -262,6 +262,23 @@ SCHEDULE_TARGETED_TEXT = (
     "nothing was changed."
 )
 RULE_TARGETED = "schedule.targeted-credential"
+
+
+# A call the relay refused as malformed (its 400: arguments the bus ask can't
+# carry, too large, or not plain JSON, such as NaN), and one the broker can't
+# encode as plain JSON in the first place. It is the caller's input, not the
+# tool being unavailable, so it gets its own code and audit rule.
+SCHEDULE_INVALID = "SCHEDULE_INVALID"
+SCHEDULE_INVALID_TEXT = (
+    "The call's arguments couldn't be sent on: they are too large or aren't plain JSON "
+    "(no NaN or Infinity). Send the call again with plain values; nothing was changed."
+)
+RULE_MALFORMED = "schedule.malformed-call"
+
+
+def malformed(request_id: Any) -> dict[str, Any]:
+    """The tool result for a call whose arguments the relay refused or the broker can't encode."""
+    return answer(request_id, {"code": SCHEDULE_INVALID, "text": SCHEDULE_INVALID_TEXT})
 
 
 def targeted(request_id: Any) -> dict[str, Any]:

@@ -1983,6 +1983,9 @@ SCHEDULE_AUDIT_REFUSAL_RULES = frozenset(
         # the gateway's own answer, is a completed call.
         schedule_tool.RULE_TARGETED,
         schedule_tool.RULE_UNANSWERED,
+        # A call whose arguments the relay refused as malformed (its 400), or
+        # the broker couldn't encode as plain JSON: the caller's input.
+        schedule_tool.RULE_MALFORMED,
     }
 )
 # The broker's record of a profile task's version-control write: one log line
@@ -9247,19 +9250,36 @@ SCHEDULE_RELAY_TIMEOUT_SECONDS = 20.0
 SCHEDULE_RELAY_MAX_ANSWER_BYTES = 256 * 1024
 
 
+class _ScheduleRelayMalformed:
+    """The type of SCHEDULE_RELAY_MALFORMED."""
+
+
+# relay_schedule_call's answer for a call that is malformed: the broker can't
+# encode its arguments as plain JSON, or the relay answered 400.
+SCHEDULE_RELAY_MALFORMED = _ScheduleRelayMalformed()
+
+
 def relay_schedule_call(
     path: str, pod: str, credential: str, action: str, arguments: dict[str, Any], timeout: float
-) -> dict[str, Any] | None:
-    """The gateway's answer to one relayed schedule tool call, or None.
+) -> dict[str, Any] | _ScheduleRelayMalformed | None:
+    """The gateway's answer to one relayed schedule tool call, SCHEDULE_RELAY_MALFORMED, or None.
 
-    None for every way there is no answer: no socket, a timeout, a status other
-    than 200, or a body that isn't an answer (an object with a string code and
-    text). The caller answers None as the tool not being available.
+    SCHEDULE_RELAY_MALFORMED for a call that is the caller's malformed input:
+    arguments that aren't plain JSON (NaN or Infinity, which the relay's
+    decoder refuses), never sent, and a 400 from the relay (too large, or an
+    ask it can't parse). None for every way there is no answer: no socket, a
+    timeout, any other status than 200, or a body that isn't an answer (an
+    object with a string code and text). The caller answers None as the tool
+    not being available.
     """
-    body = json.dumps(
-        {"pod": pod, "ask": {"credential": credential, "action": action, "arguments": arguments}},
-        separators=(",", ":"),
-    ).encode("utf-8")
+    try:
+        body = json.dumps(
+            {"pod": pod, "ask": {"credential": credential, "action": action, "arguments": arguments}},
+            separators=(",", ":"),
+            allow_nan=False,
+        ).encode("utf-8")
+    except ValueError:
+        return SCHEDULE_RELAY_MALFORMED
     connection = _UnixHTTPConnection(path, timeout)
     try:
         connection.request("POST", "/schedule", body=body, headers={"Content-Type": "application/json"})
@@ -9270,6 +9290,8 @@ def relay_schedule_call(
         return None
     finally:
         connection.close()
+    if status == HTTPStatus.BAD_REQUEST:
+        return SCHEDULE_RELAY_MALFORMED
     if status != HTTPStatus.OK or len(data) > SCHEDULE_RELAY_MAX_ANSWER_BYTES:
         return None
     try:
@@ -23972,8 +23994,10 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
 
         The rule says who answered: schedule_tool.RULE_RELAYED for the
         gateway's answer, schedule_tool.RULE_TARGETED for a targeted
-        credential refused here, and schedule_tool.RULE_UNANSWERED when the
-        relay gave no answer.
+        credential refused here, schedule_tool.RULE_MALFORMED for a call
+        whose arguments the relay refused as malformed or the broker couldn't
+        encode, and schedule_tool.RULE_UNANSWERED when the relay gave no
+        answer.
 
         A call is relayed only when it's a `tools/call` of the tool with a
         valid action, and the caller's credential verified on this route as a
@@ -24003,7 +24027,9 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         answer = relay_schedule_call(
             self.schedule_relay_socket, principal.pod, values[0], action, arguments, SCHEDULE_RELAY_TIMEOUT_SECONDS
         )
-        if answer is None:
+        if answer is SCHEDULE_RELAY_MALFORMED:
+            return schedule_tool.RULE_MALFORMED, schedule_tool.malformed(message.get("id"))
+        if not isinstance(answer, dict):
             return schedule_tool.RULE_UNANSWERED, schedule_tool.not_available(message.get("id"))
         return schedule_tool.RULE_RELAYED, schedule_tool.answer(message.get("id"), answer)
 
