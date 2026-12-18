@@ -919,7 +919,7 @@ def record_meta(text: str | None, strict: bool = False) -> dict | str:
     if end < 0:
         return NO_FRONTMATTER
     # Nothing between the fences decodes to an empty record for the curator, which validation then refuses.
-    meta = {} if not rest[:end].strip() else load_mapping(rest[:end])
+    meta = {} if strict and not rest[:end].strip() else load_mapping(rest[:end])
     if meta is None:
         return UNREADABLE
     if strict and frontmatter_outside_grammar(rest[:end]):
@@ -1082,7 +1082,8 @@ class Git:
 
 def linked_on_the_way(git: Git, path: str) -> bool | None:
     """Whether any directory on ``path``'s way, or ``path`` itself, is a link (None: git couldn't say).
-    The curator reads a broker snapshot, whose unpack drops every link, so a path behind one holds nothing."""
+    The curator reads a broker snapshot, whose unpack drops every link, so record_set reads a path behind one as
+    holding nothing; the plan path still leaves such a path out, until #10408 reads plans."""
     parts = path.split("/")
     for i in range(1, len(parts) + 1):
         mode = git.mode("/".join(parts[:i]))
@@ -1097,6 +1098,36 @@ def linked_on_the_way(git: Git, path: str) -> bool | None:
 
 def record_roots(git: Git) -> tuple[list[str], bool]:
     """The knowledge roots the curator reads (a2a/memory/types.go intentRoots):
+    the paths .kube-agents/intent.yaml names, else knowledge; and whether that
+    couldn't be told for sure."""
+    intent_path = ".kube-agents/intent.yaml"
+    linked = linked_on_the_way(git, intent_path)
+    if linked is not False:
+        return ["knowledge"], True
+    found = git.entry(intent_path)
+    if found is None:
+        return ["knowledge"], True
+    mode, size = found
+    if mode in FILE_MODES and (size is None or size > RECORD_FILE_MAX_BYTES):
+        return ["knowledge"], True
+    text = git.read(intent_path) if mode in FILE_MODES else None
+    if mode in FILE_MODES and text is None:
+        return ["knowledge"], True
+    roots = []
+    intent = load_mapping(text)
+    if text is not None and intent is None and text.strip():
+        # The curator falls back to knowledge on a file it can't read too; this one may be one it can.
+        return ["knowledge"], True
+    if intent and isinstance(intent.get("paths"), list):
+        for raw in intent["paths"]:
+            clean = _plain(raw).strip("/") if isinstance(raw, str) else ""
+            if clean and clean != "." and ".." not in clean and clean not in roots:
+                roots.append(clean)
+    return roots or ["knowledge"], False
+
+
+def record_set_roots(git: Git) -> tuple[list[str], bool]:
+    """record_set's knowledge roots, as the curator reads them (a2a/memory/types.go intentRoots):
     the paths .kube-agents/intent.yaml names, else knowledge; and whether that
     couldn't be told for sure."""
     intent_path = ".kube-agents/intent.yaml"
@@ -1176,29 +1207,27 @@ def plan_folders(roots: list[str]) -> list[str]:
 
 def plan_files(git: Git) -> tuple[list[str], int]:
     """The plan files the curator reads, at most PLAN_FILES_MAX of them, and how
-    many the review left out: past the file count, or unreadable. A link or a file over 4 MiB holds
-    nothing: the snapshot drops it."""
+    many the review left out: past a bound, behind a link, or unreadable."""
     roots, uncertain = record_roots(git)
     found, left_out = [], int(uncertain)
     for folder in plan_folders(roots):
         linked = linked_on_the_way(git, folder)
-        if linked is None:
+        if linked is not False:
             left_out += 1
             continue
-        if linked or git.entry(folder) == ("", None):
-            continue  # no such folder in the snapshot: nothing to list
+        if git.entry(folder) == ("", None):
+            continue  # no such folder: nothing to list
         listed = git.files(folder)
         if listed is None:
             left_out += 1
             continue
-        files, _links = listed
+        files, links = listed
+        left_out += links
         for path, size in files:
             name = path.rsplit("/", 1)[-1]
             if not name.endswith(".md") or name.lower() in SKIP_RECORD_FILES or path in found:
                 continue
-            if size > RECORD_FILE_MAX_BYTES:
-                continue  # the snapshot drops it
-            if len(found) >= PLAN_FILES_MAX:
+            if size > RECORD_FILE_MAX_BYTES or len(found) >= PLAN_FILES_MAX:
                 left_out += 1
                 continue
             found.append(path)
@@ -1567,7 +1596,7 @@ def _meta_shaped(meta: dict) -> bool:
 def record_set(git: Git) -> RecordSet:
     """The decisions and lessons the curator indexes from this revision, by id."""
     found = RecordSet()
-    roots, uncertain = record_roots(git)
+    roots, uncertain = record_set_roots(git)
     # LoadRecords reads a root through filepath.Join, which cleans it (./knowledge is knowledge); not mirrored.
     if uncertain or any(posixpath.normpath(root) != root for root in roots):
         found.unknown = True
@@ -1677,7 +1706,6 @@ def plan_read(repo: Path | None, managed: list[str], forge: Forge, rev: str = "H
     evidence = Evidence(managed_names(managed), forge, deadline)
     try:
         git = git_for(repo, rev, deadline)
-        evidence.git = git
         paths, left_out = plan_files(git)
     except TooMany as exc:
         _log(f"{exc}; no plan was read")
@@ -1718,7 +1746,8 @@ def plan_read(repo: Path | None, managed: list[str], forge: Forge, rev: str = "H
             "unknown": sorted({ref for result, ref in items if result == GATE_UNKNOWN}),
         }
     if left_out:
-        _log(f"{left_out} plan files or folders past the bound of {PLAN_FILES_MAX} files, or unreadable, were not read")
+        _log(f"{left_out} plan files or folders past the bounds ({PLAN_FILES_MAX} files, {RECORD_FILE_MAX_BYTES} bytes each),"
+             " behind a link, or unreadable were not read")
     # Two files claiming one id: the review can't tell which the curator kept, so it reports neither.
     return {plan_id: result for plan_id, result in found.items() if seen[plan_id] == 1}, complete and not left_out
 

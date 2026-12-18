@@ -367,7 +367,7 @@ class TheOpenPhaseAndItsGate(PlanCase):
 class WhatTheCloneHolds(PlanCase):
     """Nothing in the clone can stop the run, and nothing unread reads as met."""
 
-    def test_a_linked_plan_file_or_folder_holds_no_plan_as_the_snapshot_drops_it(self):
+    def test_a_linked_plan_file_or_folder_is_not_read(self):
         outside = Path(self._tmp.name) / "outside"
         outside.mkdir()
         (outside / "PLN-2026-014.md").write_text(plan_text(), encoding="utf-8")
@@ -382,9 +382,9 @@ class WhatTheCloneHolds(PlanCase):
                 err = io.StringIO()
                 with redirect_stderr(err):
                     self.assertEqual(self.results(), {})
-                self.assertNotIn("plan files or folders", err.getvalue())
+                self.assertIn("behind a link", err.getvalue())
 
-    def test_a_linked_or_oversized_intent_file_reads_as_knowledge_as_the_snapshot_drops_it(self):
+    def test_a_linked_or_oversized_intent_file_is_logged(self):
         for name, setup in (("link", lambda r: (r / ".kube-agents").mkdir() or (r / ".kube-agents" / "intent.yaml").symlink_to("../x")),
                             ("big", lambda r: (r / ".kube-agents").mkdir() or (r / ".kube-agents" / "intent.yaml").write_text(
                                 "paths:\n- knowledge\n" + "#" * 600))):
@@ -398,8 +398,7 @@ class WhatTheCloneHolds(PlanCase):
                 err = io.StringIO()
                 with mock.patch.object(ps, "RECORD_FILE_MAX_BYTES", 600 if name == "big" else ps.RECORD_FILE_MAX_BYTES), redirect_stderr(err):
                     self.assertEqual(list(self.results(forge=FakeForge(BOTH_DONE))), ["PLN-2026-014"])
-                self.assertNotIn("plan files or folders", err.getvalue())
-                self.assertEqual(ps.record_roots(ps.Git(self.repo.root)), (["knowledge"], False))
+                self.assertIn("1 plan files or folders", err.getvalue())
 
     def test_an_intent_file_that_doesnt_load_is_knowledge_and_uncertain(self):
         # The curator falls back to knowledge on a file it can't decode; one this loader can't read may be one it can.
@@ -496,7 +495,7 @@ class WhatTheCloneHolds(PlanCase):
         err = io.StringIO()
         with mock.patch.object(ps, "PLAN_FILES_MAX", 1), mock.patch.object(ps, "RECORD_FILE_MAX_BYTES", 700), redirect_stderr(err):
             self.assertEqual(sorted(self.results()), ["PLN-2026-001"])
-        self.assertIn("1 plan files or folders past the bound of 1 files", err.getvalue())
+        self.assertIn("2 plan files or folders past the bounds", err.getvalue())
 
     def test_a_listing_or_read_git_couldnt_make_is_logged(self):
         self.repo.commit({PLAN_PATH: plan_text()}, NOW - timedelta(days=8))
@@ -538,12 +537,12 @@ class WhatTheCloneHolds(PlanCase):
 
 
 class TheRunIsBounded(PlanCase):
-    def test_a_plan_file_the_snapshot_drops_for_size_is_skipped(self):
+    def test_a_plan_file_past_the_size_bound_is_skipped(self):
         self.repo.commit({PLAN_PATH: plan_text(PR_ONLY) + "x" * 2000}, NOW - timedelta(days=8))
         err = io.StringIO()
         with mock.patch.object(ps, "RECORD_FILE_MAX_BYTES", 1500), redirect_stderr(err):
             self.assertEqual(self.results(forge=FakeForge(BOTH_DONE)), {})
-        self.assertNotIn("plan files or folders", err.getvalue())
+        self.assertIn("1 plan files or folders", err.getvalue())
 
     def test_the_budget_running_out_mid_read_stops_the_reads_without_a_crash(self):
         self.repo.commit({"knowledge/plan/PLN-2026-001.md": plan_text(PR_ONLY, plan_id="PLN-2026-001"),
@@ -876,6 +875,10 @@ class TheSaveRules(unittest.TestCase):
         ps.check_state(given())
 
 
+PLAN_PATH_DIFFERS = {"a list entry fails the whole file, which reads as knowledge",
+                     "a mapping entry fails the whole file, which reads as knowledge"}
+
+
 class ThePlanDirectoriesAreTheCuratorsTable(unittest.TestCase):
     """Every row of tests/data/plan_record_dirs.json, which the curator's planRecordDirs and
     decision_memory.py's _plan_record_dirs both run, read through a real clone's intent.yaml."""
@@ -891,8 +894,14 @@ class ThePlanDirectoriesAreTheCuratorsTable(unittest.TestCase):
                     files[".kube-agents/intent.yaml"] = row["intent"]
                 repo.commit(files, NOW - timedelta(days=8))
                 git = ps.Git(repo.root, "HEAD", ps.time.monotonic() + 60)
-                roots, _ = ps.record_roots(git)
+                roots, _ = ps.record_set_roots(git)
                 self.assertEqual(ps.plan_folders(roots), row["dirs"])
+                # plans still reads intent.yaml through #9697's loader until #10408; these rows are where it differs.
+                live = ps.plan_folders(ps.record_roots(git)[0])
+                if row["name"] in PLAN_PATH_DIFFERS:
+                    self.assertNotEqual(live, row["dirs"])
+                else:
+                    self.assertEqual(live, row["dirs"])
 
 
 class AnIntentRootTheCuratorMaySpellOtherwise(unittest.TestCase):
@@ -904,7 +913,7 @@ class AnIntentRootTheCuratorMaySpellOtherwise(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             repo = Repo(Path(tmp))
             repo.commit({".kube-agents/intent.yaml": intent}, NOW - timedelta(days=8))
-            return ps.record_roots(ps.Git(repo.root, "HEAD", ps.time.monotonic() + 60))
+            return ps.record_set_roots(ps.Git(repo.root, "HEAD", ps.time.monotonic() + 60))
 
     def test_a_number_bool_or_null_word_is_uncertain(self):
         for entry in ("1", "0x10", "1e3", "017", ".5", "-1", "yes", "On", "true", "null", "~", ".inf", "2026-01-01"):
