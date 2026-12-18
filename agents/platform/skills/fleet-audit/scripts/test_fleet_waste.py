@@ -6,6 +6,7 @@ import json
 import shlex
 import subprocess
 import os
+import re
 import sys
 import threading
 import unittest
@@ -59,6 +60,15 @@ def tearDownModule():
 _fleet_scope_args.SCOPE_DECLARED_FILE = "/nonexistent/kube-agents-sandbox/scope-declared"
 
 NOW = datetime(2026, 8, 1, tzinfo=timezone.utc)
+# The pod-usage reads' grouping, spelled out rather than read from the module
+# so a change to it fails here (#10271).
+POD_GROUP_BY = [
+    "resource.labels.namespace_name",
+    "resource.labels.pod_name",
+    "resource.labels.project_id",
+    "resource.labels.location",
+    "resource.labels.cluster_name",
+]
 
 
 def run_of(rc: int, stdout: str = "", stderr: str = "") -> fw.Run:
@@ -172,10 +182,20 @@ NO_USAGE = dict(cpu=[], mem=[])
 
 
 def requests_in_label(label):
-    """The query each `curl` in a Monitoring label sends, in `session.get`'s shape."""
+    """The query each `curl` in a Monitoring label sends, in `session.get`'s shape.
+
+    A label that binds its shared pairs once, `( set -- <pairs>; <curls> )`,
+    has them added to each `curl` that passes `"$@"`, as the shell would.
+    """
+    shared = []
+    if label.startswith("( set -- ") and label.endswith(" )"):
+        head, _, label = label[len("( set -- "):-len(" )")].partition("; ")
+        shared = shlex.split(head)
     requests = []
     for curl in label.split(" && "):
         words = shlex.split(curl)
+        if words and words[-1] == "$@":
+            words = [*words[:-1], *shared]
         params = {}
         for flag, value in zip(words, words[1:]):
             if flag in ("--data-urlencode", "-d"):
@@ -199,9 +219,9 @@ class MonitoringLabelTest(unittest.TestCase):
 
     def test_each_label_is_the_requests_the_collector_sent(self):
         peaks = FakeSession(cpu=[series_of("d", "p", 0.1)], mem=[series_of("d", "p", MIB)])
-        _, _, peaks_run = fw.fetch_usage_peaks("acme", "prod-usc1", session=peaks, now=NOW)
+        _, _, peaks_run = fw.fetch_usage_peaks("acme", "prod-usc1", location="us-central1", session=peaks, now=NOW)
         means = FakeSession(mem=[series_of("d", "p", MIB)])
-        _, _, means_run = fw.fetch_memory_means("acme", "prod-usc1", session=means, now=NOW)
+        _, _, means_run = fw.fetch_memory_means("acme", "prod-usc1", location="us-central1", session=means, now=NOW)
         lb = FakeLbSession(ingress=[lb_series("rule-a", 1)])
         _, lb_run = fw.fetch_lb_traffic("acme", FetchLbTrafficTest.RULES, session=lb, now=NOW)
         for label, session in ((peaks_run.argv[0], peaks), (means_run.argv[0], means), (lb_run.argv[0], lb)):
@@ -224,9 +244,203 @@ class MonitoringLabelTest(unittest.TestCase):
                 audit_report.validate_check_command(label, "scope.clusters[0]", "overrequest")
 
 
+# What the credential broker requires before it admits a profile task's
+# timeSeries read while a cluster is excluded (#10271), restated here as a
+# small checker so the collector's reads are held to the rule itself and not
+# to the strings this file expects.
+BROKER_RESOURCE_TYPES = ("k8s_container", "k8s_pod", "k8s_node", "k8s_cluster")
+BROKER_METRIC_PREFIXES = ("kubernetes.io/", "logging.googleapis.com/")
+BROKER_TARGET_LABELS = ("project_id", "location", "cluster_name")
+BROKER_FILTER_TERM_RE = re.compile(r'^([A-Za-z_][A-Za-z0-9_.]*)="([^"\\]*)"$')
+
+
+def broker_admits(params, *, project, location, cluster):
+    """`(True, "")` when the broker's excluded-cluster rule admits `params`,
+    else `(False, why)`."""
+    terms = {}
+    for term in params.get("filter", "").split(" AND "):
+        match = BROKER_FILTER_TERM_RE.match(term)
+        if not match:
+            return False, f"not a field=\"literal\" term: {term!r}"
+        field, value = match.groups()
+        if field in terms:
+            return False, f"{field} given twice"
+        terms[field] = value
+    target = {"project_id": project, "location": location, "cluster_name": cluster}
+    for label in BROKER_TARGET_LABELS:
+        if terms.get(f"resource.labels.{label}") != target[label]:
+            return False, f"resource.labels.{label} is not the target's"
+    if terms.get("resource.type") not in BROKER_RESOURCE_TYPES:
+        return False, f"resource.type {terms.get('resource.type')!r}"
+    if not terms.get("metric.type", "").startswith(BROKER_METRIC_PREFIXES):
+        return False, f"metric.type {terms.get('metric.type')!r}"
+    for prefix in ("aggregation", "secondaryAggregation"):
+        if params.get(f"{prefix}.crossSeriesReducer"):
+            fields = params.get(f"{prefix}.groupByFields") or []
+            fields = [fields] if isinstance(fields, str) else fields
+            missing = [label for label in BROKER_TARGET_LABELS if f"resource.labels.{label}" not in fields]
+            if missing:
+                return False, f"{prefix}.groupByFields lacks {missing}"
+    return True, ""
+
+
+class PodSeriesAdmissionTest(unittest.TestCase):
+    """The pod-usage reads are the ones the broker admits while a cluster is
+    excluded, so each must carry the target's three labels, a container
+    resource type and a grouping that keeps them (#10271)."""
+
+    PROJECT, LOCATION, CLUSTER = "acme", "us-central1", "prod-usc1"
+    TARGET_CLAUSE = (
+        'resource.type="k8s_container" AND resource.labels.project_id="acme" '
+        'AND resource.labels.location="us-central1" AND resource.labels.cluster_name="prod-usc1"'
+    )
+
+    def reads(self):
+        peaks = FakeSession(cpu=[series_of("d", "p", 0.1)], mem=[series_of("d", "p", MIB)])
+        _, _, peaks_run = fw.fetch_usage_peaks(self.PROJECT, self.CLUSTER, location=self.LOCATION, session=peaks, now=NOW)
+        means = FakeSession(mem=[series_of("d", "p", MIB)])
+        _, _, means_run = fw.fetch_memory_means(self.PROJECT, self.CLUSTER, location=self.LOCATION, session=means, now=NOW)
+        return peaks, peaks_run, means, means_run
+
+    def test_the_cpu_and_memory_filters_and_grouping_are_exact(self):
+        peaks, _, means, _ = self.reads()
+        cpu, mem = peaks.calls
+        self.assertEqual(cpu["filter"], f'metric.type="kubernetes.io/container/cpu/core_usage_time" AND {self.TARGET_CLAUSE}')
+        expected_mem = f'metric.type="kubernetes.io/container/memory/used_bytes" AND {self.TARGET_CLAUSE} AND metric.labels.memory_type="non-evictable"'
+        self.assertEqual(mem["filter"], expected_mem)
+        self.assertEqual(means.calls[0]["filter"], expected_mem)
+        for params in (cpu, mem, means.calls[0]):
+            self.assertEqual(params["aggregation.groupByFields"], POD_GROUP_BY)
+
+    def test_every_pod_read_and_its_label_pass_the_brokers_rule(self):
+        peaks, peaks_run, means, means_run = self.reads()
+        requests = [*peaks.calls, *means.calls, *requests_in_label(peaks_run.argv[0]), *requests_in_label(means_run.argv[0])]
+        self.assertEqual(len(requests), 6)
+        for params in requests:
+            with self.subTest(filter=params["filter"][:60]):
+                admitted, why = broker_admits(params, project=self.PROJECT, location=self.LOCATION, cluster=self.CLUSTER)
+                self.assertTrue(admitted, why)
+
+    def test_the_checker_is_not_vacuous(self):
+        # The old filter, another cluster, and the load-balancer read (which
+        # stays refused while a cluster is excluded) all fail it.
+        peaks, _, _, _ = self.reads()
+        cpu = peaks.calls[0]
+        old = {**cpu, "filter": 'metric.type="kubernetes.io/container/cpu/core_usage_time" AND resource.labels.cluster_name="prod-usc1" AND resource.labels.location="us-central1"'}
+        narrow = {**cpu, "aggregation.groupByFields": ["resource.labels.namespace_name", "resource.labels.pod_name"]}
+        lb = fw._lb_traffic_params(fw.LB_INGRESS_PACKETS_METRIC, start=NOW - timedelta(hours=1), now=NOW)
+        for params in (old, narrow, lb):
+            self.assertFalse(broker_admits(params, project=self.PROJECT, location=self.LOCATION, cluster=self.CLUSTER)[0])
+        self.assertFalse(broker_admits(cpu, project=self.PROJECT, location=self.LOCATION, cluster="other")[0])
+
+    def test_a_missing_location_refuses_the_read_and_sends_nothing(self):
+        # Not a filter without the clause: that would sum two same-named
+        # clusters' pods together, and the broker refuses it while excluded.
+        for location in (None, ""):
+            peaks, means = FakeSession(cpu=[series_of("d", "p", 1.0)], mem=[series_of("d", "p", MIB)]), FakeSession(mem=[series_of("d", "p", MIB)])
+            for fetch, session in ((fw.fetch_usage_peaks, peaks), (fw.fetch_memory_means, means)):
+                with self.subTest(fetch=fetch.__name__, location=location):
+                    result, available, run = fetch(self.PROJECT, self.CLUSTER, location=location, session=session, now=NOW)
+                    self.assertEqual((result, available, session.calls), ({}, False, []))
+                    self.assertEqual(run.rc, -1)
+                    self.assertIn("resource.labels.location", run.stderr)
+                    self.assertIn(self.CLUSTER, run.stderr)
+                    audit_report.validate_check_command(run.argv[0], "scope.clusters[0]", "overrequest")
+        with self.assertRaises(ValueError):
+            fw._cluster_filter(self.PROJECT, self.CLUSTER, None)
+
+    def test_the_location_is_a_required_argument(self):
+        for fetch in (fw.fetch_usage_peaks, fw.fetch_memory_means):
+            with self.subTest(fetch=fetch.__name__):
+                self.assertIs(inspect.signature(fetch).parameters["location"].default, inspect.Parameter.empty)
+
+
+class PodSeriesGroupingTest(unittest.TestCase):
+    """The three cluster labels in the grouping are constant within one
+    cluster's read, so they split no group: a pod's figure is the same sum it
+    was under `(namespace, pod)` alone, and the parse still keys it by those
+    two."""
+
+    PROJECT, LOCATION, CLUSTER = "acme", "us-central1", "prod-usc1"
+
+    class Grouping:
+        """A Monitoring stand-in that applies `REDUCE_SUM` over the requested
+        `groupByFields` to raw per-container series, all in one cluster, and
+        answers with only the grouped labels, as the API does."""
+
+        def __init__(self, raw):
+            self.raw, self.calls = raw, []
+
+        @staticmethod
+        def reduce(raw, fields):
+            keys = [field.removeprefix("resource.labels.") for field in fields]
+            sums = {}
+            for labels, value in raw:
+                group = tuple(labels[key] for key in keys)
+                sums[group] = sums.get(group, 0.0) + value
+            return [
+                {"resource": {"labels": dict(zip(keys, group))}, "points": [{"value": {"doubleValue": total}}]}
+                for group, total in sums.items()
+            ]
+
+        def get(self, url, params=None, timeout=None):
+            self.calls.append(dict(params or {}))
+            return FakeResponse(200, {"timeSeries": self.reduce(self.raw, params["aggregation.groupByFields"])})
+
+    def raw(self):
+        cluster = {"project_id": self.PROJECT, "location": self.LOCATION, "cluster_name": self.CLUSTER}
+        rows = [
+            ("default", "api-1", "app", 0.25), ("default", "api-1", "sidecar", 0.05),
+            ("default", "api-2", "app", 0.5),
+            ("batch", "api-1", "app", 1.0),  # the same pod name in another namespace
+        ]
+        return [({**cluster, "namespace_name": ns, "pod_name": pod, "container_name": c}, v) for ns, pod, c, v in rows]
+
+    def test_the_extra_labels_change_no_sum_and_the_parse_keys_by_namespace_and_pod(self):
+        session = self.Grouping(self.raw())
+        peaks, ok, _ = fw.fetch_usage_peaks(self.PROJECT, self.CLUSTER, location=self.LOCATION, session=session, now=NOW)
+        self.assertTrue(ok)
+        # The answer the parse read carried all five labels.
+        answer = self.Grouping.reduce(self.raw(), session.calls[0]["aggregation.groupByFields"])
+        self.assertEqual(set(answer[0]["resource"]["labels"]), {"namespace_name", "pod_name", "project_id", "location", "cluster_name"})
+        # The same per-pod sums the two-label grouping gives.
+        two = {
+            (s["resource"]["labels"]["namespace_name"], s["resource"]["labels"]["pod_name"]): s["points"][0]["value"]["doubleValue"]
+            for s in self.Grouping.reduce(self.raw(), ["resource.labels.namespace_name", "resource.labels.pod_name"])
+        }
+        self.assertEqual({key: cpu for key, (cpu, _) in peaks.items()}, two)
+        self.assertEqual(two, {("default", "api-1"): 0.3, ("default", "api-2"): 0.5, ("batch", "api-1"): 1.0})
+
+
+class SharedPairsLabelTest(unittest.TestCase):
+    """The pod-usage label binds its shared pairs once with `set --`; a shell
+    has to hand each `curl` the same arguments the parse above reads."""
+
+    def test_a_shell_passes_each_curl_its_own_and_the_shared_pairs(self):
+        session = FakeSession(cpu=[series_of("d", "p", 0.1)], mem=[series_of("d", "p", MIB)])
+        label = fw.fetch_usage_peaks("acme", "prod-usc1", location="us-central1", session=session, now=NOW)[2].argv[0]
+        self.assertTrue(label.startswith("( set -- -d "), label[:40])
+        stub = 'curl() { printf "%s\\n" "$@"; echo ---; }; gcloud() { echo TOKEN; }; '
+        for shell in ("sh", "bash", "zsh"):
+            if not any((Path(d) / shell).exists() for d in os.environ.get("PATH", "").split(os.pathsep)):
+                continue
+            with self.subTest(shell=shell):
+                out = subprocess.run([shell, "-c", stub + label], capture_output=True, text=True, check=True).stdout
+                calls = [words.strip("\n").split("\n") for words in out.split("---\n") if words.strip()]
+                self.assertEqual(len(calls), 2)
+                for words, sent in zip(calls, sent_without_paging(session.calls)):
+                    self.assertEqual(words[:4], ["-sG", "--oauth2-bearer", "TOKEN", fw.MONITORING_TIMESERIES_URL.format(project="acme")])
+                    pairs = words[5::2]
+                    got = {}
+                    for pair in pairs:
+                        key, _, item = pair.partition("=")
+                        got[key] = item if key not in got else [*(got[key] if isinstance(got[key], list) else [got[key]]), item]
+                    self.assertEqual(got, sent)
+
+
 class FetchUsagePeaksTest(unittest.TestCase):
     def fetch(self, session, **kwargs):
-        return fw.fetch_usage_peaks("acme", "prod-usc1", session=session, now=NOW, **kwargs)
+        return fw.fetch_usage_peaks("acme", "prod-usc1", session=session, now=NOW, **{"location": "us-central1", **kwargs})
 
     def test_cpu_and_memory_merge_into_one_peak_per_pod(self):
         session = FakeSession(
@@ -349,10 +563,7 @@ class FetchUsagePeaksTest(unittest.TestCase):
         self.assertEqual(params["secondaryAggregation.perSeriesAligner"], "ALIGN_MAX")
         self.assertEqual(params["secondaryAggregation.alignmentPeriod"], "86400s")
         self.assertEqual(params["aggregation.crossSeriesReducer"], "REDUCE_SUM")
-        self.assertEqual(
-            params["aggregation.groupByFields"],
-            ["resource.labels.namespace_name", "resource.labels.pod_name"],
-        )
+        self.assertEqual(params["aggregation.groupByFields"], POD_GROUP_BY)
         self.assertIn('resource.labels.cluster_name="prod-usc1"', params["filter"])
         self.assertEqual(params["interval.startTime"], "2026-07-31T00:00:00Z")
         self.assertEqual(params["interval.endTime"], "2026-08-01T00:00:00Z")
@@ -404,10 +615,10 @@ class FetchUsagePeaksTest(unittest.TestCase):
         # Two clusters named `prod-usc1` in one project, at different
         # locations, would otherwise have their pods' series summed together.
         session = FakeSession(cpu=[series_of("d", "p", 1.0)], mem=[series_of("d", "p", MIB)])
-        _, _, result = self.fetch(session, location="us-central1")
+        _, _, result = self.fetch(session, location="us-east1")
         for params in session.calls:
-            self.assertIn('resource.labels.location="us-central1"', params["filter"])
-        self.assertIn('resource.labels.location="us-central1"', result.argv[0])
+            self.assertIn('resource.labels.location="us-east1"', params["filter"])
+        self.assertIn('resource.labels.location="us-east1"', result.argv[0])
 
     def test_memory_excludes_page_cache_and_cpu_is_unfiltered(self):
         session = FakeSession(cpu=[series_of("d", "p", 1.0)], mem=[series_of("d", "p", MIB)])
@@ -419,7 +630,7 @@ class FetchUsagePeaksTest(unittest.TestCase):
 
 class FetchMemoryMeansTest(unittest.TestCase):
     def fetch(self, session, **kwargs):
-        return fw.fetch_memory_means("acme", "prod-usc1", session=session, now=NOW, **kwargs)
+        return fw.fetch_memory_means("acme", "prod-usc1", session=session, now=NOW, **{"location": "us-central1", **kwargs})
 
     def test_the_secondary_aligner_is_the_mean_and_the_primary_is_not(self):
         """The one line that separates this from `fetch_usage_peaks`.
@@ -2287,7 +2498,7 @@ class OverrequestTest(unittest.TestCase):
             cpu=[series_of("default", "api-1", *(12 * level for level in cpu_window))],
             mem=[series_of("default", "api-1", *(48 * 1024 * MIB * level for level in mem_window))],
         )
-        peaks, available, _ = fw.fetch_usage_peaks("acme", "prod-usc1", session=session, now=NOW)
+        peaks, available, _ = fw.fetch_usage_peaks("acme", "prod-usc1", location="us-central1", session=session, now=NOW)
         self.assertTrue(available)
         for call in session.calls:
             self.assertEqual(call["secondaryAggregation.perSeriesAligner"], fw.ALIGN_MAX)
