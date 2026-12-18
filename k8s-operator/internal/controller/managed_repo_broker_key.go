@@ -32,13 +32,15 @@ import (
 // compares these keys, because an entry the broker reads as a repository
 // grants the write whatever the operator's parser makes of its spelling.
 //
-// Two readings are left out, and such an entry has no key here: a host in
-// brackets (an IP literal) and a host that keeps a character outside ASCII
-// once lowercased. A declared forge host is a DNS name, so neither can equal
-// one, and leaving them out keeps Python's Unicode lowercasing out of Go.
+// Two readings are left out, and such an entry has no key here: a bracketed
+// host that is an IP address (`[::1]`) and a host that keeps a character
+// outside ASCII once lowercased. That keeps Python's address parser and its
+// Unicode lowercasing out of Go. A bracketed host in the other form urlsplit
+// reads, `[v<hex>.<name>]`, has its key.
 //
 // testdata/managed_repo_broker_keys.json holds the two copies together: this
-// package's test and tests/test_managed_repo_broker_keys.py both read it.
+// package's test and TestRepositoryKeysMatchTheOperator in
+// agents/platform/scripts/test_gitops_workspace.py both read it.
 const (
 	brokerKeyTypeSeparator   = ":"
 	brokerKeyPathSeparator   = "/"
@@ -51,12 +53,15 @@ const (
 	brokerKeyQuery       = "?"
 	brokerKeyUserinfoEnd = "@"
 	brokerKeyPortStart   = ":"
-	brokerKeyBrackets    = "[]"
-	// brokerKeyRemovedBytes are the characters Python's urlsplit drops from
-	// a URL before it reads it.
-	brokerKeyRemovedBytes = "\t\r\n"
-	brokerKeyGitSuffix    = ".git"
-	brokerKeyFlagPrefix   = "-"
+	brokerKeyBracketOpen = "["
+	brokerKeyBracketEnd  = "]"
+	// brokerKeyLastLeadingStripped is the last of the characters Python's
+	// urlsplit strips from the front of a URL, U+0000 to U+0020, and
+	// brokerKeyRemovedBytes the ones it then drops from anywhere in it.
+	brokerKeyLastLeadingStripped = ' '
+	brokerKeyRemovedBytes        = "\t\r\n"
+	brokerKeyGitSuffix           = ".git"
+	brokerKeyFlagPrefix          = "-"
 	// brokerKeyGitHubDepth is the depth of a GitHub path, owner/name, and
 	// brokerKeyMinDepth the fewest segments any forge's repository has.
 	brokerKeyGitHubDepth = 2
@@ -80,6 +85,9 @@ var (
 	// brokerKeyPort is gitops_workspace.py _PORT_RE: a URL, a bare
 	// `host:port/path` or an scp remote that names a port.
 	brokerKeyPort = regexp.MustCompile(`(?i)^(?:[a-z][a-z0-9+.-]*://(?:[^/@]+@)?[^/:]+:\p{Nd}+(?:/|$)|[^/@:]+:\p{Nd}+(?:/|$)|[^/@]+@[^/:]+:\p{Nd}+/[^/]+/)`)
+	// brokerKeyFutureAddress is the one bracketed host Python's urlsplit
+	// reads that is not an IP address (urllib.parse _check_bracketed_host).
+	brokerKeyFutureAddress = regexp.MustCompile(`^v[a-fA-F0-9]+\..+$`)
 	// brokerKeyTraversal are repo_ref.py TRAVERSAL_SEGMENTS.
 	brokerKeyTraversal = map[string]bool{".": true, "..": true, brokerKeyGitSuffix: true}
 	// brokerKeyKnownHosts are repo_ref.py KNOWN_HOSTS, the hosts a schemeless
@@ -135,18 +143,44 @@ func brokerTrimPath(path string) string {
 	return strings.Trim(path, brokerKeyPathSeparator)
 }
 
+// brokerNetlocHost is the host Python's urlsplit reads from the part of a URL
+// up to the first `/`, `?` or `#`: what follows the last `@`, without its
+// port. With a bracket in that part, the host is what the brackets hold, or
+// what stands before the first `:` when only the userinfo has brackets, and
+// it must be in the `v<hex>.<name>` form. ok is false where urlsplit raises
+// on a bracket, and for a bracketed IP address.
+func brokerNetlocHost(netloc string) (host string, ok bool) {
+	hostAndPort := netloc
+	if at := strings.LastIndex(netloc, brokerKeyUserinfoEnd); at >= 0 {
+		hostAndPort = netloc[at+len(brokerKeyUserinfoEnd):]
+	}
+	opens, ends := strings.Contains(netloc, brokerKeyBracketOpen), strings.Contains(netloc, brokerKeyBracketEnd)
+	if opens != ends {
+		return "", false
+	}
+	before, bracketed, bracket := strings.Cut(hostAndPort, brokerKeyBracketOpen)
+	if !bracket {
+		host, _, _ = strings.Cut(hostAndPort, brokerKeyPortStart)
+		return host, !opens || brokerKeyFutureAddress.MatchString(host)
+	}
+	host, port, _ := strings.Cut(bracketed, brokerKeyBracketEnd)
+	if before != "" || (port != "" && !strings.HasPrefix(port, brokerKeyPortStart)) {
+		return "", false
+	}
+	return host, brokerKeyFutureAddress.MatchString(host)
+}
+
 // brokerURLHostAndPath is the host and path Python's urlsplit reads from a
-// value that holds `://`: the scheme goes, the host is what follows the last
-// `@` of the part up to the first `/`, `?` or `#`, without its port, and the
-// path ends at the first `#` or `?`. ok is false where urlsplit raises, and
-// for any bracket in the host part.
+// value that holds `://`: the leading characters up to U+0020 and every tab,
+// CR and LF go, then the scheme, the host is brokerNetlocHost's, and the path
+// ends at the first `#` or `?`. ok is false where brokerNetlocHost's is.
 func brokerURLHostAndPath(text string) (host, path string, ok bool) {
 	url := strings.Map(func(r rune) rune {
 		if strings.ContainsRune(brokerKeyRemovedBytes, r) {
 			return -1
 		}
 		return r
-	}, text)
+	}, strings.TrimLeftFunc(text, func(r rune) bool { return r <= brokerKeyLastLeadingStripped }))
 	if scheme, rest, found := strings.Cut(url, brokerKeyPortStart); found && agentURLSchemeRegex.MatchString(scheme) {
 		url = rest
 	}
@@ -158,17 +192,11 @@ func brokerURLHostAndPath(text string) (host, path string, ok bool) {
 			end = len(url)
 		}
 		netloc, url = url[:end], url[end:]
-		if strings.ContainsAny(netloc, brokerKeyBrackets) {
-			return "", "", false
-		}
 	}
 	url, _, _ = strings.Cut(url, brokerKeyFragment)
 	url, _, _ = strings.Cut(url, brokerKeyQuery)
-	if at := strings.LastIndex(netloc, brokerKeyUserinfoEnd); at >= 0 {
-		netloc = netloc[at+len(brokerKeyUserinfoEnd):]
-	}
-	host, _, _ = strings.Cut(netloc, brokerKeyPortStart)
-	return host, url, true
+	host, ok = brokerNetlocHost(netloc)
+	return host, url, ok
 }
 
 // brokerParseRepoRef is repo_ref.py parse: a URL in any scheme, an scp-style
