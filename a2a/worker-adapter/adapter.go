@@ -1225,6 +1225,16 @@ func (a *adapter) run(ctx context.Context, origin *lib.Envelope, originSeq uint6
 		env = append(slices.Clone(base), EnvActiveSkillFile+"="+cfg.ActiveSkillFile)
 	}
 
+	// The declared-part files whose scope takes in tool children, built
+	// from the origin envelope alone and written before the harness starts,
+	// in a directory of this run's own that goes when the run returns. The
+	// harness hands its environment, filtered, to every tool child alike
+	// (declaredfiles.go). Any such name the pod's environment carries is
+	// dropped, so only a file this run wrote is ever named.
+	declEnv, closeDeclared := openDeclaredFiles(declaredFiles, origin, declaredToolChildren, log)
+	defer closeDeclared()
+	env = withDeclaredEnv(declaredFiles, env, declEnv)
+
 	// The listener is up before the harness starts, so the tool can never
 	// race it, and down when this task returns, so an ask from this task's
 	// harness can never be answered by the next task's turn. Under an
