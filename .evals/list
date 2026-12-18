@@ -1,0 +1,200 @@
+#!/bin/sh
+set -eu
+
+# Pure POSIX sh manifest generator covering all bench/tasks/* + gcp-smoke:
+#   - kind-kube-agents (+ cap2 + api): local noop tasks (no GCP fixtures)
+#   - gcp-fleet-noop:                  GCP seeded-fleet & GKE-context noop tasks
+#   - gcp-fleet-tofu:                  GCP deployer:tofu tasks (default + validated-capabilities)
+
+emit_tasks() {
+  mode="$1"
+  first=1
+  for task_yaml in bench/tasks/*/task.yaml; do
+    [ -f "$task_yaml" ] || continue
+    case_dir="${task_yaml%/task.yaml}"
+    case_id="${case_dir#bench/tasks/}"
+
+    # Dedicated evalSets handle cap2 and api transport cases.
+    case "$case_id" in
+      session-front-door-cap-busy-notice|chat-question-typed-answer-fresh-session)
+        continue
+        ;;
+    esac
+
+    is_noop=0
+    if grep -qE '^[[:space:]]*deployer:[[:space:]]*"?noop"?([[:space:]]|#|$)' "$task_yaml"; then
+      is_noop=1
+    fi
+    has_fixtures=0
+    if grep -qE '^[[:space:]]*fixtures:' "$task_yaml"; then
+      has_fixtures=1
+    fi
+    is_gcp_ctx=0
+    case "$case_id" in
+      profile-delegates-a-read-and-uses-it|session-delegates-to-the-profile-asked-for)
+        is_gcp_ctx=1
+        ;;
+    esac
+
+    bucket=""
+    cmd_script=""
+    timeout_s=""
+    if [ "$is_noop" = "1" ] && [ "$has_fixtures" = "0" ] && [ "$is_gcp_ctx" = "0" ]; then
+      bucket="kind"
+      cmd_script=".evals/run-kind-case.sh"
+      timeout_s="1200"
+    elif [ "$is_noop" = "1" ]; then
+      bucket="gcp-noop"
+      cmd_script=".evals/run-gcp-fleet-case.sh"
+      timeout_s="1800"
+    else
+      bucket="gcp-tofu"
+      cmd_script=".evals/run-gcp-fleet-case.sh"
+      timeout_s="2400"
+    fi
+
+    [ "$bucket" = "$mode" ] || continue
+
+    if [ "$first" = "1" ]; then
+      first=0
+      comma=""
+    else
+      comma=","
+    fi
+    cat <<EOF
+        ${comma}{
+          "id": "kube-agents/${case_id}",
+          "spec": "bench/tasks/${case_id}/task.yaml",
+          "command": ["bash", "${cmd_script}", "${case_id}"],
+          "timeoutSeconds": ${timeout_s}
+        }
+EOF
+  done
+}
+
+cat <<'EOF'
+{
+  "prebuilds": {
+    "kube-agents-images": {
+      "image": "ubuntu:24.04",
+      "command": ["bash", ".evals/build-images.sh"],
+      "timeoutSeconds": 3600,
+      "resources": [
+        {"type": "sandbox", "limits": {"cpu": "2", "memory": "4Gi"}},
+        {"type": "kind-cluster", "limits": {"cpu": "4", "memory": "12Gi"}}
+      ]
+    }
+  },
+  "evals": [
+    {
+      "id": "kube-agents/gcp-smoke",
+      "spec": "kube-agents/gcp-smoke",
+      "image": "gcr.io/google.com/cloudsdktool/google-cloud-cli:slim",
+      "command": ["bash", ".evals/run-gcp-case.sh", "gcp-smoke"],
+      "timeoutSeconds": 600,
+      "resources": [
+        {"type": "sandbox", "limits": {"cpu": "1", "memory": "2Gi"}},
+        {"type": "gcp-project"}
+      ]
+    }
+  ],
+  "evalSets": [
+    {
+      "name": "kind-kube-agents",
+      "image": "ubuntu:24.04",
+      "prebuild": "kube-agents-images",
+      "resources": [
+        {"type": "sandbox", "limits": {"cpu": "2", "memory": "4Gi"}},
+        {"type": "kind-cluster", "limits": {"cpu": "4", "memory": "10Gi"}}
+      ],
+      "setupCommand": ["bash", ".evals/setup-kind.sh"],
+      "setupTimeoutSeconds": 1800,
+      "resetCommand": ["bash", ".evals/reset-kind.sh"],
+      "resetTimeoutSeconds": 120,
+      "evals": [
+EOF
+emit_tasks "kind"
+cat <<'EOF'
+      ]
+    },
+    {
+      "name": "kind-kube-agents-cap2",
+      "image": "ubuntu:24.04",
+      "prebuild": "kube-agents-images",
+      "resources": [
+        {"type": "sandbox", "limits": {"cpu": "2", "memory": "4Gi"}},
+        {"type": "kind-cluster", "limits": {"cpu": "4", "memory": "10Gi"}}
+      ],
+      "setupCommand": ["env", "EVAL_MAX_SESSIONS=2", "bash", ".evals/setup-kind.sh"],
+      "setupTimeoutSeconds": 1800,
+      "resetCommand": ["bash", ".evals/reset-kind.sh"],
+      "resetTimeoutSeconds": 120,
+      "evals": [
+        {
+          "id": "kube-agents/session-front-door-cap-busy-notice",
+          "spec": "bench/tasks/session-front-door-cap-busy-notice/task.yaml",
+          "command": ["bash", ".evals/run-kind-case.sh", "session-front-door-cap-busy-notice"],
+          "timeoutSeconds": 1200
+        }
+      ]
+    },
+    {
+      "name": "kind-kube-agents-api",
+      "image": "ubuntu:24.04",
+      "prebuild": "kube-agents-images",
+      "resources": [
+        {"type": "sandbox", "limits": {"cpu": "2", "memory": "4Gi"}},
+        {"type": "kind-cluster", "limits": {"cpu": "4", "memory": "10Gi"}}
+      ],
+      "setupCommand": ["bash", ".evals/setup-kind.sh"],
+      "setupTimeoutSeconds": 1800,
+      "resetCommand": ["bash", ".evals/reset-kind.sh"],
+      "resetTimeoutSeconds": 120,
+      "evals": [
+        {
+          "id": "kube-agents/chat-question-typed-answer-fresh-session",
+          "spec": "bench/tasks/chat-question-typed-answer-fresh-session/task.yaml",
+          "command": ["env", "AGENT_TRANSPORT=api", "bash", ".evals/run-kind-case.sh", "chat-question-typed-answer-fresh-session"],
+          "timeoutSeconds": 1200
+        }
+      ]
+    },
+    {
+      "name": "gcp-fleet-noop",
+      "image": "gcr.io/google.com/cloudsdktool/google-cloud-cli:slim",
+      "prebuild": "kube-agents-images",
+      "resources": [
+        {"type": "sandbox", "limits": {"cpu": "2", "memory": "4Gi"}},
+        {"type": "gcp-project"}
+      ],
+      "setupCommand": ["bash", ".evals/setup-gcp-fleet.sh"],
+      "setupTimeoutSeconds": 3600,
+      "resetCommand": ["bash", ".evals/reset-gcp-fleet.sh"],
+      "resetTimeoutSeconds": 120,
+      "evals": [
+EOF
+emit_tasks "gcp-noop"
+cat <<'EOF'
+      ]
+    },
+    {
+      "name": "gcp-fleet-tofu",
+      "image": "gcr.io/google.com/cloudsdktool/google-cloud-cli:slim",
+      "prebuild": "kube-agents-images",
+      "resources": [
+        {"type": "sandbox", "limits": {"cpu": "2", "memory": "4Gi"}},
+        {"type": "gcp-project"}
+      ],
+      "setupCommand": ["bash", ".evals/setup-gcp-fleet.sh"],
+      "setupTimeoutSeconds": 3600,
+      "resetCommand": ["bash", ".evals/reset-gcp-fleet.sh"],
+      "resetTimeoutSeconds": 120,
+      "evals": [
+EOF
+emit_tasks "gcp-tofu"
+cat <<'EOF'
+      ]
+    }
+  ]
+}
+EOF
