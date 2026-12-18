@@ -21088,15 +21088,64 @@ def _shown_reconciler(candidate: dict) -> str:
     return RECONCILER_UNNAMED
 
 
-def route_evidence(manifest: dict | None) -> dict[str, RouteEvidence]:
+# What `finish` took off an assembled document's findings (LOCATION_KEY), by
+# finding id; set once per `finish`, as `_SWEEP_WAIVED` is.
+_ASSEMBLED_LOCATIONS: dict[str, dict] = {}
+
+
+def take_assembled_locations(findings: list[dict], *, assembled: bool) -> dict[str, dict]:
+    """Remove LOCATION_KEY from every finding, and return it by finding id
+    when the document is one `--assembled` vouches for; `{}` otherwise.
+
+    Removed in both cases: the key is not part of the published finding, and
+    a document `assemble` did not write could carry one its worker wrote.
+    """
+    taken: dict[str, dict] = {}
+    for finding in findings:
+        location = finding.pop(LOCATION_KEY, None) if isinstance(finding, dict) else None
+        if assembled and isinstance(location, dict):
+            taken[derive_finding_id(finding)] = location
+    return taken
+
+
+def set_assembled_locations(locations: dict[str, dict]) -> None:
+    """Record this `finish`'s assembled locations; set once per command."""
+    global _ASSEMBLED_LOCATIONS
+    _ASSEMBLED_LOCATIONS = dict(locations)
+
+
+def route_evidence(manifest: dict | None, locations: dict[str, dict] | None = None) -> dict[str, RouteEvidence]:
     """Finding id to the location fields of the candidate with that identity.
 
     The same join `adopt_collector_evidence` makes: a candidate keyed as the
     finding it vouches for. Only candidates that carry one of the fields are
     included.
+
+    `locations` is the second source, on the records route: what `assemble
+    --workspace` wrote from the parent's own checkout, by finding id
+    (`take_assembled_locations`). It carries only `declaration` and
+    `namespace_directory`. Not a partial manifest: nothing here feeds the
+    coverage or findings checks. Where a manifest candidate and an assembled
+    location name one finding, the candidate wins: the collector saw the
+    cluster as well as the repository, and adds the release and reconciler.
     """
     evidence: dict[str, RouteEvidence] = {}
+    for fid, location in (locations or {}).items():
+        directory = location.get("namespace_directory")
+        found = RouteEvidence(
+            declaration=_field_path(location, "declaration"),
+            release="",
+            renderer="",
+            namespace_directory=_field_path(location, "namespace_directory"),
+            namespace_source=str(directory.get("source") or "") if isinstance(directory, dict) else "",
+            reconciler="",
+        )
+        if found.declaration or found.namespace_directory:
+            evidence[fid] = found
     for entry, candidate in _candidates(manifest):
+        # The candidate wins even where it carries no field: the collector
+        # then resolved nothing, and that is its answer for this finding.
+        evidence.pop(_candidate_identity(entry, candidate), None)
         release = candidate.get("release_declaration")
         directory = candidate.get("namespace_directory")
         found = RouteEvidence(
@@ -21319,7 +21368,10 @@ def _cut_worker_note(body: str, tail: str, added: str, head: str = "") -> str | 
 
 
 def disclose_manual_remediation_routes(
-    findings: list[dict], manifest: dict | None, skip: set[str] | frozenset[str] = frozenset()
+    findings: list[dict],
+    manifest: dict | None,
+    skip: set[str] | frozenset[str] = frozenset(),
+    locations: dict[str, dict] | None = None,
 ) -> list[str]:
     """Add to each `manual` remediation where its fix belongs, as the collector
     found it. Returns the ids changed.
@@ -21348,6 +21400,10 @@ def disclose_manual_remediation_routes(
     `declaration` is not a claim that no file declares the object, so a note
     that says "not declared" would publish a claim that nobody measured.
 
+    On the records route there is no manifest; `locations` (by default what
+    this `finish` took off its assembled document) gives `declaration` and
+    `namespace_directory` from the parent's own checkout (`route_evidence`).
+
     A finding in `skip` gets no route note (`route_note_skip`): a fix that
     `finish` wrote, that the worker declined with a published reason, or that
     an open pull request carries. Only the route notes that its text copied
@@ -21366,7 +21422,7 @@ def disclose_manual_remediation_routes(
     The pass does not edit the worker's own words. A worker clause that
     contradicts a note stays, and the note beside it is the correction.
     """
-    evidence = route_evidence(manifest)
+    evidence = route_evidence(manifest, _ASSEMBLED_LOCATIONS if locations is None else locations)
     disclosed: list[str] = []
     for finding in findings:
         fid = str(finding.get("id", ""))
@@ -21406,8 +21462,9 @@ def disclose_manual_routes_and_log(
 ) -> None:
     """Add the route notes, and log each finding that changed.
 
-    A run with no manifest writes no route note, but it still removes the
-    route notes that a worker copied from an earlier ledger.
+    A run with no manifest and no assembled location writes no route note,
+    but it still removes the route notes that a worker copied from an
+    earlier ledger.
     """
     by_id = {str(finding.get("id", "")): finding for finding in findings}
     for fid in disclose_manual_remediation_routes(findings, manifest, skip):
@@ -28071,9 +28128,14 @@ def _finish(args: argparse.Namespace, audit_id: str) -> dict | None:
     # Read before the checks below tie this run to its `start`: a later
     # `start` can rewrite the run record while this run publishes.
     run_started = run_started_iso(audit_id, datetime.now(timezone.utc))
-    if getattr(args, "assembled", False):
+    assembled = bool(getattr(args, "assembled", False))
+    set_assembled_locations({})
+    if assembled:
         check_assembled(args.findings_file)
     data = load_findings(args.findings_file, audit_id, command="finish", expiry_day=run_start_day(audit_id))
+    # The route notes' second source (`route_evidence`), only from a document
+    # the check above vouches for, and off every published finding.
+    set_assembled_locations(take_assembled_locations(data["findings"], assembled=assembled))
     stale_since = findings_predate_run(args.findings_file, audit_id)
     if stale_since:
         raise ValidationError(

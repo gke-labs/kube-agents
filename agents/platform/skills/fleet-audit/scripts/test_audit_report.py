@@ -25103,6 +25103,48 @@ class TestManualRemediationRoutes(unittest.TestCase):
             "Make the change in the repository, not on the live object.)_",
         )
 
+    # The records route's second source (#10462): `assemble --workspace`'s locations.
+
+    def assembled(self, finding, location):
+        """`finding` as an assembled document carries it, taken off by `finish`."""
+        finding[audit_report.LOCATION_KEY] = location
+        taken = audit_report.take_assembled_locations([finding], assembled=True)
+        self.assertNotIn(audit_report.LOCATION_KEY, finding)
+        audit_report.set_assembled_locations(taken)
+        self.addCleanup(audit_report.set_assembled_locations, {})
+        return taken
+
+    def test_an_assembled_location_names_the_file_with_no_manifest(self):
+        finding = self.manual()
+        self.assembled(finding, {"declaration": {"path": "clusters/c1/web/a.yaml", "directory": "clusters/c1/web"}})
+        self.assertEqual(self.disclose(finding, None), ["a"])
+        self.assertIn("_(Declared in this repository at `clusters/c1/web/a.yaml`.", self.note(finding))
+
+    def test_an_assembled_namespace_directory_names_where_a_new_object_belongs(self):
+        finding = self.manual()
+        self.assembled(finding, {"namespace_directory": {"path": "clusters/c1/web", "source": "sibling"}})
+        self.assertEqual(self.disclose(finding, None), ["a"])
+        self.assertIn("_(A new object for this namespace belongs under `clusters/c1/web`.)_", self.note(finding))
+
+    def test_a_manifest_candidate_wins_over_an_assembled_location(self):
+        finding = self.manual()
+        self.assembled(finding, {"declaration": {"path": "clusters/c1/web/from-clone.yaml", "directory": "clusters/c1/web"}})
+        manifest = self.manifest(declaration={"path": "apps/web/a.yaml", "directory": "apps/web"})
+        self.disclose(finding, manifest)
+        self.assertIn("`apps/web/a.yaml`", self.note(finding))
+        self.assertNotIn("from-clone.yaml", self.note(finding))
+        # Also where the candidate resolved nothing: that is the collector's answer.
+        finding = self.manual()
+        self.assembled(finding, {"declaration": {"path": "clusters/c1/web/from-clone.yaml", "directory": "clusters/c1/web"}})
+        self.assertEqual(self.disclose(finding, self.manifest()), [])
+        self.assertEqual(self.note(finding), self.WORKER_NOTE)
+
+    def test_a_location_on_a_document_not_assembled_is_dropped_unread(self):
+        finding = self.manual()
+        finding[audit_report.LOCATION_KEY] = {"declaration": {"path": "clusters/c1/web/a.yaml", "directory": "clusters/c1/web"}}
+        self.assertEqual(audit_report.take_assembled_locations([finding], assembled=False), {})
+        self.assertNotIn(audit_report.LOCATION_KEY, finding)
+
     def test_a_chart_rendered_object_names_the_release_file_and_says_a_patch_can_be_reverted(self):
         finding = self.manual()
         manifest = self.manifest(release_declaration={"path": "argocd/apps/web.yaml", "renderer": "helm"})

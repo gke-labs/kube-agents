@@ -390,6 +390,30 @@ class RecordsTest(unittest.TestCase):
             with self.assertRaisesRegex(audit_report.ValidationError, "changed after `assemble` or `fill`"):
                 audit_report._finish(args, AUDIT)
 
+    def test_finish_takes_the_locations_off_an_assembled_document_only(self):
+        name = "acme-prod/us-east1/prod-a"
+        a = self.child_result(name, [self.workload_finding(name)])
+        _, out, _, _ = self.assemble_ws([(name, a)], self.gitops_checkout())
+        self.addCleanup(audit_report.set_assembled_locations, {})
+        sentinel = RuntimeError("after the locations were taken")
+        for assembled in (True, False):
+            with self.subTest(assembled=assembled):
+                loaded = json.loads(out.read_text())
+                args = argparse.Namespace(findings_file=str(out), assembled=assembled, dry_run=True, store_only=False,
+                                          scheduled=False, no_promote=False)
+                with mock.patch.object(audit_report, "run_started_iso", return_value=None), \
+                        mock.patch.object(audit_report, "load_findings", return_value=loaded), \
+                        mock.patch.object(audit_report, "findings_predate_run", side_effect=sentinel):
+                    with self.assertRaises(RuntimeError):
+                        audit_report._finish(args, AUDIT)
+                self.assertNotIn(audit_report.LOCATION_KEY, loaded["findings"][0])
+                taken = audit_report._ASSEMBLED_LOCATIONS
+                if assembled:
+                    fid = audit_report.derive_finding_id(loaded["findings"][0])
+                    self.assertEqual(taken[fid]["declaration"]["path"], "clusters/prod-a/apps/payments/deploy.yaml")
+                else:
+                    self.assertEqual(taken, {})
+
     # fill
 
     def test_fill_writes_one_recommendation_per_call_and_keeps_the_digest(self):
