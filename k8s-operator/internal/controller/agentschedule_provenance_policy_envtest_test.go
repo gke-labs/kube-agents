@@ -279,6 +279,56 @@ func TestTheProvenancePolicyKeepsAMigratedSchedulesMarksFixed(t *testing.T) {
 	s.Spec.Suspend = false
 	allowed(writer.Update(ctx, s), "another writer resuming a migrated schedule that keeps its wait annotation")
 
+	// The creator annotations on a marked schedule: only the operator adds,
+	// removes or changes them. The creator policy owns those keys; on a
+	// marked schedule, whether one names a creator decides its tier, so an
+	// adopted schedule (marks plus its adopter) must not lose them to anyone
+	// else. On an unmarked schedule this policy leaves them alone.
+	const creatorRefuse = "only the operator may add, remove or change a migrated AgentSchedule's creator annotations"
+	creatorAnn := map[string]string{
+		agentv1alpha1.AgentScheduleCreatedByBackendAnnotation:   "slack",
+		agentv1alpha1.AgentScheduleCreatedBySubjectAnnotation:   "hmac:0123456789abcdef0123456789abcdef",
+		agentv1alpha1.AgentScheduleCreatedUnderPolicyAnnotation: "a-policy-uid",
+	}
+	l, a = both()
+	for k, v := range creatorAnn {
+		a[k] = v
+	}
+	allowed(operator.Create(ctx, schedule("o-adopted", l, a, false)), "the operator's create of a marked schedule naming a creator")
+	for _, c := range []struct {
+		who    string
+		client client.Client
+	}{{"the import-named SA", importJob}, {"another writer", writer}, {"an admin", admin}} {
+		for k := range creatorAnn {
+			s := get(c.client, "o-adopted")
+			delete(s.Annotations, k)
+			refused(c.client.Update(ctx, s), creatorRefuse, c.who+" removing "+k+" from a marked schedule")
+			s = get(c.client, "o-adopted")
+			s.Annotations[k] = "changed"
+			refused(c.client.Update(ctx, s), creatorRefuse, c.who+" changing "+k+" on a marked schedule")
+			s = get(c.client, "j-ok")
+			s.Annotations[k] = creatorAnn[k]
+			refused(c.client.Update(ctx, s), creatorRefuse, c.who+" adding "+k+" to a marked schedule")
+		}
+	}
+	s = get(operator, "o-adopted")
+	delete(s.Annotations, agentv1alpha1.AgentScheduleCreatedUnderPolicyAnnotation)
+	allowed(operator.Update(ctx, s), "the operator removing a creator annotation from a marked schedule")
+	for k, v := range creatorAnn {
+		s = get(writer, "w-plain")
+		if s.Annotations == nil {
+			s.Annotations = map[string]string{}
+		}
+		s.Annotations[k] = v
+		allowed(writer.Update(ctx, s), "another writer adding "+k+" to an unmarked schedule")
+		s = get(writer, "w-plain")
+		s.Annotations[k] = "changed"
+		allowed(writer.Update(ctx, s), "another writer changing "+k+" on an unmarked schedule")
+		s = get(writer, "w-plain")
+		delete(s.Annotations, k)
+		allowed(writer.Update(ctx, s), "another writer removing "+k+" from an unmarked schedule")
+	}
+
 	// An update that leaves the marks alone passes: pausing a migrated
 	// schedule, or editing one without marks.
 	s = get(operator, "o-ok")

@@ -38,6 +38,13 @@
 #      only once a person adopts it, whatever its spec.suspend says; without this, anyone who can
 #      write the schedule could strip the annotation and resume the job at the profile's
 #      unattended tier.
+#   5. On a schedule that carries either mark (before the write), only the operator may add,
+#      remove or change the creator annotations (`kubeagents.x-k8s.io/created-by-backend`,
+#      `created-by-subject` and `created-under-policy`). The creator policy owns those keys and
+#      says who may write them on any schedule; this policy narrows that on marked schedules
+#      alone. There, whether the schedule names a creator decides its tier (with none, it runs as
+#      migrated, at the profile's unattended tier), so an adopted schedule, which keeps the marks
+#      and names its adopter, must not be turned back into a migrated one by removing them.
 #
 # Anything else passes: a schedule without the marks is untouched. Adopting a migrated schedule,
 # to run it at a person's tier (a later change), creates a new schedule through the schedule
@@ -85,6 +92,8 @@ spec:
       expression: "'kubeagents.x-k8s.io/migrated-job-id'"
     - name: waitAnnotations
       expression: "['kubeagents.x-k8s.io/migrated-paused', 'kubeagents.x-k8s.io/migrated-timezone', 'kubeagents.x-k8s.io/migrated-deliver']"
+    - name: creatorAnnotations
+      expression: "['kubeagents.x-k8s.io/created-by-backend', 'kubeagents.x-k8s.io/created-by-subject', 'kubeagents.x-k8s.io/created-under-policy']"
     - name: marked
       expression: >-
         variables.fromLabel in variables.newLabels || variables.jobAnnotation in variables.newAnnotations
@@ -131,6 +140,12 @@ spec:
           variables.waitAnnotations.all(k, (k in variables.newAnnotations) == (k in variables.oldAnnotations) &&
             (!(k in variables.newAnnotations) || variables.newAnnotations[k] == variables.oldAnnotations[k]))
       message: "kubeagents.x-k8s.io/migrated-paused, migrated-timezone and migrated-deliver are set only by the operator when it creates an AgentSchedule: no other create may carry them, and no update may add, remove or change them"
+      reason: Forbidden
+    - expression: >-
+        request.operation != 'UPDATE' || !variables.wasMarked || variables.isOperator ||
+          variables.creatorAnnotations.all(k, (k in variables.newAnnotations) == (k in variables.oldAnnotations) &&
+            (!(k in variables.newAnnotations) || variables.newAnnotations[k] == variables.oldAnnotations[k]))
+      message: "only the operator may add, remove or change a migrated AgentSchedule's creator annotations (kubeagents.x-k8s.io/created-by-backend, created-by-subject, created-under-policy)"
       reason: Forbidden
 ---
 apiVersion: admissionregistration.k8s.io/v1
