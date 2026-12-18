@@ -490,6 +490,18 @@ class EnforceTest(unittest.TestCase):
         self.assertEqual(c.run_all(), pc.EXIT_MISMATCH)
         self.assertEqual((c.findings, c.advisory), (["answer path: moved"], []))
 
+    def test_a_sigterm_right_after_a_check_returns_still_sorts_its_findings(self):
+        # The SIGTERM lands after check_daemonsets returned, before its results
+        # were sorted: main's between-checks path must still make them advisory.
+        c = pc.Check(pc.parse(["--project", "p", "--checks", "check_daemonsets", "--enforce", "none"]), Cluster())
+        c.findings.append("daemonset default/sniffer: leftover")
+        c._sorting = ("check_daemonsets", frozenset(), 0, 0)
+        c.finish_interrupted()
+        self.assertEqual(c.findings, [])
+        self.assertIn("check_daemonsets: daemonset default/sniffer: leftover", c.advisory)
+        c.finish_interrupted()  # nothing left to sort
+        self.assertEqual(c.advisory.count("check_daemonsets: daemonset default/sniffer: leftover"), 1)
+
     def test_checks_takes_no_none(self):
         # `--checks none` would run nothing and pass; only --enforce takes it.
         with self.assertRaises(SystemExit):

@@ -640,12 +640,21 @@ class Check:
         del self.findings[findings_before:]
         del self.unread[unread_before:]
 
+    def finish_interrupted(self) -> None:
+        """Sort the results of a check a between-checks timeout cut short of it."""
+        sorting, self._sorting = getattr(self, "_sorting", None), None
+        if sorting:
+            self._demote(*sorting)
+
     def run_all(self) -> int:
         selected = selected_checks(self.args)
         enforced = enforced_checks(self.args)
         checks = [getattr(self, name) for name in CHECK_NAMES if name in selected]
         for i, check in enumerate(checks):
             findings_before, unread_before = len(self.findings), len(self.unread)
+            # Kept until the check's results are sorted, so a SIGTERM that lands
+            # after check() returns still has them sorted (finish_interrupted).
+            self._sorting = (check.__name__, enforced, findings_before, unread_before)
             try:
                 check()
             except (Unread, ValueError, KeyError) as exc:
@@ -657,9 +666,11 @@ class Check:
                 # and the re-record gives its project back without a claim.
                 left = [c.__name__ for c in checks[i:]]
                 self._demote(check.__name__, enforced, findings_before, unread_before)
+                self._sorting = None
                 self.unread.append(f"timed out ({exc}) in {check.__name__}; not run: {', '.join(left)}")
                 break
             self._demote(check.__name__, enforced, findings_before, unread_before)
+            self._sorting = None
         if self.findings:
             return EXIT_MISMATCH
         return EXIT_UNREAD if self.unread else EXIT_CLEAN
@@ -747,6 +758,7 @@ def main(argv: Sequence[str] = tuple(sys.argv[1:]), runner: Runner = run) -> int
     try:
         code = check.run_all()
     except TimedOut as exc:  # between two checks
+        check.finish_interrupted()
         check.unread.append(f"timed out ({exc}) between checks")
         code = EXIT_MISMATCH if check.findings else EXIT_UNREAD
     # From here on a second SIGTERM must not cut the report short.
