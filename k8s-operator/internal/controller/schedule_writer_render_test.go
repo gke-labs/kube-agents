@@ -88,7 +88,13 @@ func TestTheScheduleWriterRendersOnlyWithRunClaims(t *testing.T) {
 			}
 		})
 	}
-	// Schedules off: no grant at all, run claims or not.
+	// Schedules off: no grant at all, run claims or not. The cluster view
+	// is on, so the writer would render (it does with schedules on, just
+	// above) and only the schedules switch takes the grant away.
+	t.Setenv(a2aSessionClusterViewEnvVar, "true")
+	if verbs := gatewayScheduleWriteVerbs(runClaimsTestAgent(ptr.To(true))); len(verbs) == 0 {
+		t.Fatal("with schedules on and the cluster view on the gateway writes no schedules; the check below would prove nothing")
+	}
 	t.Setenv(AgentSchedulesEnvVar, "false")
 	if verbs := gatewayScheduleWriteVerbs(runClaimsTestAgent(ptr.To(true))); len(verbs) != 0 {
 		t.Errorf("with AgentSchedules off the gateway still writes them: %v", verbs)
