@@ -49,9 +49,13 @@ RULE_ALIAS = "_kube_content_filter_retry_due"
 RETRY_ACTION = "retry"
 # The response check's verdict in the loop, and the actions that end the loop.
 CHECK_VERDICT = "_rc"
+# The refusal handler's verdict in the response check.
+REFUSAL_VERDICT = "_rv"
 VERDICT_ATTRIBUTE = "action"
 LOOP_ENDING_ACTIONS = frozenset({"return", "break"})
 SLOTS = "__slots__"
+# The dataclass decorator's keyword that gives a class slots.
+SLOTS_KEYWORD = "slots"
 
 
 def fail(msg: str) -> None:
@@ -136,7 +140,7 @@ def check_verdict_insert() -> None:
         return
     inserted = [
         n for n in ast.walk(function)
-        if isinstance(n, ast.If) and _compares_action(n.test, "_rv") == RETRY_ACTION
+        if isinstance(n, ast.If) and _compares_action(n.test, REFUSAL_VERDICT) == RETRY_ACTION
     ]
     if len(inserted) != 1:
         fail(f"expected one {RETRY_ACTION!r} branch in {CHECK_FUNCTION}, found {len(inserted)}")
@@ -176,7 +180,7 @@ def check_retry_state_takes_the_mark() -> None:
         return
     cls = classes[0]
     slotted = any(SLOTS in patchlib._stored(stmt) for stmt in cls.body) or any(
-        isinstance(dec, ast.Call) and any(k.arg == "slots" for k in dec.keywords) for dec in cls.decorator_list
+        isinstance(dec, ast.Call) and any(k.arg == SLOTS_KEYWORD for k in dec.keywords) for dec in cls.decorator_list
     )
     if slotted:
         fail(f"{RETRY_STATE_CLASS} has slots; the one-shot mark needs a field of its own")
