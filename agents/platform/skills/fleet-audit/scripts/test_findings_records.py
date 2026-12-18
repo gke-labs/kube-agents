@@ -621,6 +621,46 @@ class RecordsTest(unittest.TestCase):
         self.assertEqual(set(located.values()), {None})
         audit_report.check_assembled(str(self.dir / "findings.json"))
 
+    def test_finish_dry_run_turns_an_assembled_location_into_the_manual_route_note(self):
+        """End to end: `assemble --workspace`, then a real `finish --assembled --dry-run`
+        reading the document from disk, as the parent runs it."""
+        name = "acme-prod/us-east1/prod-a"
+        a = self.child_result(name, [self.workload_finding(name)])
+        _, out, _, err = self.assemble_ws([(name, a)], self.gitops_checkout())
+        noted = []
+        real = audit_report.disclose_manual_routes_and_log
+
+        def spy(findings, *args, **kwargs):
+            real(findings, *args, **kwargs)
+            noted.extend(findings)
+
+        argv = ["finish", "--audit", AUDIT, "--findings-file", str(out), "--assembled", "--dry-run",
+                "--no-collector-manifest", "the records route"]
+        with mock.patch.object(audit_report, "disclose_manual_routes_and_log", side_effect=spy), contextlib.chdir(self.dir):
+            rc, stdout, err = self.run_cmd(argv)
+        self.assertEqual(rc, 0, err)
+        [published] = noted
+        self.assertNotIn(audit_report.LOCATION_KEY, published)
+        self.assertEqual(published["remediation"]["note"], (
+            "Apply a default-deny NetworkPolicy.\n\n"
+            "_(Declared in this repository at `clusters/prod-a/apps/payments/deploy.yaml`. "
+            "Make the change in the repository, not on the live object.)_"))
+        self.assertIn(f"DRY RUN: {published['id']}: its manual remediation now names where the fix belongs", err)
+        self.assertNotIn(audit_report.LOCATION_KEY, stdout)
+
+    def test_assemble_from_a_manifest_with_a_workspace_writes_the_locations_too(self):
+        path, name = self.manifest_file()
+        checkout = git_checkout(self.dir / "gitops-manifest", {"clusters/prod-us-east/payments/deploy.yaml": (
+            "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: api\n  namespace: payments\n")})
+        out = self.dir / "findings.json"
+        rc, stdout, err = self.run_cmd(["assemble", "--audit", AUDIT, "--manifest-file", str(path),
+                                        "--workspace", str(checkout), "--out", str(out)])
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(stdout, "")
+        self.assertEqual(self.located(out), {f"Namespace/payments@{name}": {
+            "namespace_directory": {"path": "clusters/prod-us-east/payments", "source": "sibling"}}})
+        audit_report.check_assembled(str(out))
+
     def test_the_digest_covers_the_locations(self):
         name = "acme-prod/us-east1/prod-a"
         a = self.child_result(name, [self.workload_finding(name)])
