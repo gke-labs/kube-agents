@@ -1192,6 +1192,22 @@ func foldHandedOff(task *lib.Task) bool {
 	return art != nil && lastTextPart(art.Parts) == lib.HandoffCards
 }
 
+// foldCardsReported reports whether a folded task carries lib.ArtifactHandoff
+// with lib.HandoffCardsReported, for a terminal a replay found on the stream.
+func foldCardsReported(task *lib.Task) bool {
+	art := task.Artifact(lib.ArtifactHandoff)
+	return art != nil && lastTextPart(art.Parts) == lib.HandoffCardsReported
+}
+
+// cardsReportedPost reports whether a completed task's answer is left to its
+// cards' reports: a delegated child (taskRoleChild) whose executor said its
+// answer is the settled cards' reports alone (relayState.cardsReported),
+// which the kanban notifier posts into the conversation itself. Not on the
+// console, whose relay posts no deliverable anyway.
+func cardsReportedPost(rec *SessionRecord, ref TaskRef, rs *relayState) bool {
+	return rs.cardsReported && ref.Role == taskRoleChild && !isConsoleConversation(rec.Key)
+}
+
 // cardsPending reports whether a completed task's terminal mark signals that
 // asynchronous kanban cards are still running.
 func cardsPending(state lib.TaskState, terminal chatmsg.Reading) bool {
