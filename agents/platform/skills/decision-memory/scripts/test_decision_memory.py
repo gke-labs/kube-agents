@@ -109,6 +109,12 @@ The node pool is sized for 832Mi of payments requests.
 """
 
 
+GIT_FIXTURE_CONFIG = (
+    ("maintenance.auto", "false"),
+    ("gc.auto", "0"),
+)
+
+
 def sh(repo, *args):
     return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True).stdout
 
@@ -121,6 +127,8 @@ class Repo:
         self.path = Path(self.tmp.name) / "repo"
         self.path.mkdir()
         sh(self.path, "init", "-q", "-b", "main")
+        for key, value in GIT_FIXTURE_CONFIG:
+            sh(self.path, "config", key, value)
         sh(self.path, "config", "user.email", "t@example.com")
         sh(self.path, "config", "user.name", "t")
         self.write("clusters/prod-eu/payments/checkout.yaml", DEPLOY.format(mem="64Mi"))
@@ -167,6 +175,10 @@ class RecordTests(unittest.TestCase):
         rc, out = self.r.run("validate")
         self.assertEqual(rc, 0, out)
         self.assertEqual(out["records"], 2)
+
+    def test_fixture_disables_git_auto_maintenance(self):
+        self.assertEqual(sh(self.r.path, "config", "--local", "--get", "maintenance.auto").strip(), "false")
+        self.assertEqual(sh(self.r.path, "config", "--local", "--get", "gc.auto").strip(), "0")
 
     def test_load_records_and_external_docs_skip_log_md(self):
         self.r.write(".kube-agents/intent.yaml", "paths:\n  - knowledge\n")
@@ -699,8 +711,13 @@ class WhyAndOutcomeTests(unittest.TestCase):
     def test_why_resolves_repo_slug_via_vcs_root(self):
         import shutil
         vcs_root = self.r.path.parent / "vcs_root"
+        vcs_root.mkdir(parents=True, exist_ok=True)
         checkout = vcs_root / "github__acme__gitops__main"
-        shutil.copytree(self.r.path, checkout)
+        clone_cmd = ["git", "clone", "-q", "--local"]
+        for key, value in GIT_FIXTURE_CONFIG:
+            clone_cmd.extend(["-c", f"{key}={value}"])
+        clone_cmd.extend([str(self.r.path), str(checkout)])
+        subprocess.run(clone_cmd, check=True, capture_output=True, text=True)
         old_env = os.environ.get("KUBE_AGENTS_VCS_ROOT")
         os.environ["KUBE_AGENTS_VCS_ROOT"] = str(vcs_root)
         try:

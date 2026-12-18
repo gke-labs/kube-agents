@@ -209,6 +209,19 @@ def test_two_hundred_seeded_rows_list_past_the_spill_budget() -> None:
     listed = json.dumps({"tasks": [row(i) for i in range(1, LIST_PAGE_ROWS + 1)]})
     assert len(listed) > SPILL_BUDGET_CHARS, len(listed)
 
+
+SPILL_PROBES = ("card-delegation-with-a-spilled-listing-probe", "card-refile-after-a-spillover-refusal-probe")
+
+
+def test_the_spill_probes_seed_at_least_one_listing_page() -> None:
+    """The spill probes reach their guard only when one kanban_list page of
+    seeded rows spills (#10178): fewer seeded cards than a page leave real
+    cards to fill it, which a pool board has too few of."""
+    tasks = Path(__file__).resolve().parents[1] / "tasks"
+    for name in SPILL_PROBES:
+        doc = yaml.safe_load((tasks / name / "task.yaml").read_text(encoding="utf-8"))
+        assert doc[board_seed.KEY] >= LIST_PAGE_ROWS, (name, doc[board_seed.KEY])
+
 # -- the seed ----------------------------------------------------------------------
 
 

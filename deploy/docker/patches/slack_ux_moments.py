@@ -22,7 +22,8 @@ forge confirms the agent's own credential authored it, so the worker's
 wording decides nothing. :func:`pr_opened` reads a note or report
 saying a PR was opened, as the fallback for one opened any other way; the two
 share one record of what each thread was shown, so a PR posts once whichever
-path reaches it first. A GitLab merge request gets the same message, with
+path reaches it first. A Bitbucket Cloud pull request (bitbucket.org) gets the
+same message, with "Files changed" at its diff. A GitLab merge request gets the same message, with
 "Open MR" for its first button, when it is on gitlab.com or on the host of a
 GitLab entry in the mounted ``managed_repos`` file (the GitOps repository and
 the managed ones), which is read only for a text holding a merge request url.

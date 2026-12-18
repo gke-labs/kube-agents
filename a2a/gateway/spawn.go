@@ -1425,7 +1425,7 @@ func (g *Gateway) ensureSessionPod(ctx context.Context, rec *SessionRecord, task
 		// there is no primer for it to have missed.
 		rec.warmClaim = ""
 		if primer != "" {
-			g.log.Warn("a claimed warm pod has no primer, and this turn built one", "session", rec.Key, "pod", pod)
+			g.log.Warn("a claimed warm pod has no primer, and this turn built one", "session", rec.Key, "pod", pod, lib.LogKeyTask, taskID, correlationAttr(rec.correlationFor(taskID)))
 		}
 		rec.PodName = pod
 		rec.PodReuse = true
@@ -1435,7 +1435,7 @@ func (g *Gateway) ensureSessionPod(ctx context.Context, rec *SessionRecord, task
 	}
 	podName, err := g.spawner.Spawn(ctx, rec, taskID, primer, originSeq)
 	if err != nil {
-		g.log.Error("session pod spawn failed", "session", rec.Key, "err", err)
+		g.log.Error("session pod spawn failed", "session", rec.Key, lib.LogKeyTask, taskID, correlationAttr(rec.correlationFor(taskID)), "err", err)
 		// The task is already on the stream and no pod will ever run it.
 		// Left alone it is invisible to Sweep (which watches pods) and
 		// non-terminal for the whole retention window while the
