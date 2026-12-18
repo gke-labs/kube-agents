@@ -430,6 +430,9 @@ func TestTheCoreAgentHarnessIsolationCanary(t *testing.T) {
 		// the container's init it kills and reaps what turn one left, as the
 		// adapter does in a worker pod (#10542).
 		useRealProcessScope(t)
+		if why := processScopeIsReal(); why != "" {
+			t.Fatalf("the guarded leg would check a stubbed sweep: %s", why)
+		}
 		if err := ProtectProcess(); err != nil {
 			t.Fatal(err)
 		}
