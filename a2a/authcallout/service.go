@@ -672,6 +672,13 @@ func (s *Service) authorize(ctx context.Context, req *jwt.AuthorizationRequestCl
 				if err != nil {
 					return decision{}, fmt.Errorf("%s narrows on profile %q, but %w", att.ServiceAccount, id.Profile, err)
 				}
+				// The helpers profile's scripts reach the decision-memory
+				// curator, while it is rendered (#9951): never a task
+				// connection, never another profile.
+				if c, ok := helpersCuratorGrants(m, id.Profile, att.PodName); ok {
+					g.Publish = append(g.Publish, c.Publish...)
+					g.Subscribe = append(g.Subscribe, c.Subscribe...)
+				}
 				grants, user = g, att.PodName
 				break
 			}

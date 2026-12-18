@@ -8726,12 +8726,66 @@ class A3TheTaskPlaneSubjectSaysWhoWroteIt(unittest.TestCase):
                 "iferr!=nil{",
                 'returndecision{},fmt.Errorf("%snarrowsonprofile%q,but%w",att.ServiceAccount,id.Profile,err)',
                 "}",
+                "ifc,ok:=helpersCuratorGrants(m,id.Profile,att.PodName);ok{",
+                "g.Publish=append(g.Publish,c.Publish...)",
+                "g.Subscribe=append(g.Subscribe,c.Subscribe...)",
+                "}",
                 "grants,user=g,att.PodName",
                 "break",
             ],
             [squeeze(line) for line in branch.group(1).splitlines() if line.strip()],
-            "the pod-connection branch of authorize does more than pass on what profileGrants derived",
+            "the pod-connection branch of authorize does more than pass on what profileGrants derived, and the "
+            "helpers profile's curator subjects",
         )
+        # The one addition, closed too (#9951, Brian's I-879 decision): the helpers
+        # profile only, a single-token pod only, only while the map holds the
+        # curator's plain identity; the curator's two publish subjects and the
+        # pod's own reply prefix, and nothing else.
+        curator_src = h.text("a2a_helpers_curator")
+
+        def curator_lines(name: str) -> list[str]:
+            body = re.sub(r"//[^\n]*", "", h.go_function_body(curator_src, name))
+            return [squeeze(line) for line in body.splitlines() if line.strip()]
+
+        self.assertEqual(
+            [
+                "funchelpersCuratorGrants(m*IdentityMap,profile,podstring)(Grants,bool){",
+                "ifprofile!=helpersCuratorProfile||!lib.ValidSubjectToken(pod)||!mapServesCurator(m){",
+                "returnGrants{},false",
+                "}",
+                "returnGrants{",
+                "Publish:[]string{curatorQuerySubject,curatorOutcomesSubject},",
+                'Subscribe:[]string{curatorReplyPrefix+pod+".>"},',
+                "},true",
+                "}",
+            ],
+            curator_lines("helpersCuratorGrants"),
+            "helpersCuratorGrants is not the decided grant: the helpers profile, a single-token pod, the curator "
+            "rendered; two publish subjects and the pod's own reply prefix",
+        )
+        self.assertEqual(
+            [
+                "funcmapServesCurator(m*IdentityMap)bool{",
+                "ifm==nil{",
+                "returnfalse",
+                "}",
+                "for_,id:=rangem.Identities{",
+                'ifid.User==curatorIdentityUser&&id.Narrowing==""{',
+                "returntrue",
+                "}",
+                "}",
+                "returnfalse",
+                "}",
+            ],
+            curator_lines("mapServesCurator"),
+            "mapServesCurator no longer reads only the curator's plain identity",
+        )
+        for constant, value in (("helpersCuratorProfile", '"helpers"'), ("curatorIdentityUser", '"curator"'),
+                                ("curatorQuerySubject", '"a2a.memory.query"'),
+                                ("curatorOutcomesSubject", '"a2a.topics.agent.platform.curator-outcomes"'),
+                                ("curatorReplyPrefix", '"a2a.memory.reply."')):
+            self.assertRegex(curator_src, rf"(?m)^\s*{constant}\s*=\s*{re.escape(value)}\s*$",
+                             f"{constant} is not {value}")
         self.assertIn(
             "executorTaskGrants(profile, task, stem)", h.go_function_body(src, "profileTaskGrants"),
             "the task connection no longer derives one task's grants; a task then has no connection for its events",
