@@ -396,6 +396,18 @@ func TestAChildResultCarriesARecordOnlyOnACompletedEnd(t *testing.T) {
 	if err := json.Unmarshal(part.Data, &old); err != nil || old.ChildResult.Text != "t" {
 		t.Errorf("an older reader: %+v %v", old, err)
 	}
+	// Skew, new gateway and old parent: an end carrying the refusal reads as
+	// its text alone, the text route.
+	refused := base
+	refused.Record, refused.RecordRefused = nil, "the worker's secret scrub changed it"
+	part, err = lib.ChildResultPart(refused)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old.ChildResult.Text = ""
+	if err := json.Unmarshal(part.Data, &old); err != nil || old.ChildResult.Text != "t" {
+		t.Errorf("an older reader of a refusal: %+v %v", old, err)
+	}
 	for name, c := range map[string]lib.ChildResult{
 		"failed with a record":     {ChildTaskID: childIDA, State: lib.StateFailed, Text: "t", Record: []byte("r")},
 		"a record and a refusal":   {ChildTaskID: childIDA, State: lib.StateCompleted, Record: []byte("r"), RecordRefused: "x"},
