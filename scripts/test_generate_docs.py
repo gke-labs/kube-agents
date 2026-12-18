@@ -535,7 +535,7 @@ class CRDFieldBlocksTest(unittest.TestCase):
         body = generate_docs.gen_crd_fields("AgentPlugin")
         intro, tables = body.split("\n\n", 1)
         self.assertTrue(intro.startswith("Every field of the `AgentPlugin` resource's"), intro)
-        self.assertIn("[AgentPlugin CRD](/kube-agents/operator/agentplugin-crd/)", intro)
+        self.assertIn("[AgentPlugin CRD](/operator/agentplugin-crd/)", intro)
         self.assertIn("`kubectl explain agentplugin.spec.<field>`", intro)
         self.assertIn("(`agentplugin.status.<field>` for a row of the Status table)", intro)
         # The Constraints column leaves the CEL rules out, and the intro says so

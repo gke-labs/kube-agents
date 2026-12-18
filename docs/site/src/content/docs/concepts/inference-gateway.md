@@ -87,7 +87,7 @@ At the default of `0` nothing is rendered and the gateway config is what it was.
 
 The gateway supplies the value as a fallback default when a request omits `max_tokens`: LiteLLM lets a client-supplied `max_tokens` win over the one in `litellm_params`. The agent image pinned today (Hermes `v2026.9.14`) does not send `max_tokens` on agent turns, so this value is the one the agent's requests get, the same as a direct call to the gateway's `/v1/chat/completions` that omits the field. Images built on `v2026.8.19` and earlier sent their own `max_tokens` on every request; on those the client's value won for agent turns and only a request that omitted the field took the configured one.
 
-With `MODEL_PROVIDER=openai_compatible`, the [workers'](/kube-agents/operator/harnesses/) requests (AgentProfile workers and chat session pods, which run `core-agent`) arrive on LiteLLM's Gemini-native route, and its translation to chat completions does not pass this value on. Those requests ask the server for no output limit, so the served window alone bounds them.
+With `MODEL_PROVIDER=openai_compatible`, the [workers'](/operator/harnesses/) requests (AgentProfile workers and chat session pods, which run `core-agent`) arrive on LiteLLM's Gemini-native route, and its translation to chat completions does not pass this value on. Those requests ask the server for no output limit, so the served window alone bounds them.
 
 On non-adaptive Anthropic Claude models, LiteLLM maps `fallback.reasoningEffort` (`low`, `medium`, `high`) to `thinking.budget_tokens` (`1024`, `2048`, `4096`), and Anthropic requires `max_tokens > thinking.budget_tokens`. When setting `litellm.maxTokens` alongside `fallback.reasoningEffort` on a Claude model, set `maxTokens` strictly above that effort budget (for example, `> 4096` for `high`).
 
@@ -119,7 +119,7 @@ A model that LiteLLM's cost map does not price costs `0` on every call, so `lite
 
 ### Caller authentication
 
-The gateway checks the key each caller sends. The chart runs LiteLLM with a master key, which it generates into the `litellm-master-key` Secret on first install and keeps across upgrades (`litellm.masterKey.generate: false` turns that off for offline renders such as [Argo CD](/kube-agents/deploy/gitops-argocd/)). Only the gateway container reads that Secret, and the master key is what reaches LiteLLM's admin routes. Every other caller goes through a LiteLLM `custom_auth` hook that the chart mounts beside the gateway's `config.yaml` (`charts/kube-agents/files/litellm_caller_auth.py`):
+The gateway checks the key each caller sends. The chart runs LiteLLM with a master key, which it generates into the `litellm-master-key` Secret on first install and keeps across upgrades (`litellm.masterKey.generate: false` turns that off for offline renders such as [Argo CD](/deploy/gitops-argocd/)). Only the gateway container reads that Secret, and the master key is what reaches LiteLLM's admin routes. Every other caller goes through a LiteLLM `custom_auth` hook that the chart mounts beside the gateway's `config.yaml` (`charts/kube-agents/files/litellm_caller_auth.py`):
 
 - A key whose SHA-256 is listed in the `litellm-caller-keys` Secret is admitted as the caller class the entry names. LiteLLM reports the class as the `api_key_alias` and `team` labels on its spend and token metrics, and the key's digest, never the key, as `hashed_api_key`.
 - A call with no key, or with a placeholder the install's own clients send (`none`, `a2a-playground`, and the agent runtime's `no-key-required`), is admitted as the class `keyless`. So is the unexpanded `${LITELLM_API_KEY}`, which the agent can send for a moment while its pod rolls onto its own key.
@@ -210,7 +210,7 @@ LiteLLM translates the value for each provider. On Gemini 3.x, through `gemini` 
 
 A vLLM server passes the value to the model's chat template, which decides what each level means. GLM-5.3's template, for example, recognizes only `low` and `high`. Anything else, `medium` included, runs at `max`, its default and slowest level, with no error. vLLM's Gemma 4 template has no effort field: every value is ignored, and thinking is a server-side template setting. Check the served model's template before relying on a level.
 
-At the default, empty, no `reasoning_effort` is rendered and the model thinks at its own default level; a Gemini 2.5 or 3.x model keeps the `thinking` key described in [Gemini's thoughts](#geminis-thoughts). The value is a default the gateway supplies, the same as `max_tokens` above: LiteLLM lets a request's own `reasoning_effort` win over the one in `litellm_params`. The operator reports the value an install is configured with in `status.inference.reasoningEffort` ([CRD reference](/kube-agents/operator/platformagent-crd/#status)), absent at the default.
+At the default, empty, no `reasoning_effort` is rendered and the model thinks at its own default level; a Gemini 2.5 or 3.x model keeps the `thinking` key described in [Gemini's thoughts](#geminis-thoughts). The value is a default the gateway supplies, the same as `max_tokens` above: LiteLLM lets a request's own `reasoning_effort` win over the one in `litellm_params`. The operator reports the value an install is configured with in `status.inference.reasoningEffort` ([CRD reference](/operator/platformagent-crd/#status)), absent at the default.
 
 The chart is the only path that renders it. The kustomize dev copy carries no `reasoning_effort`, and neither `install.env` nor the Terraform example has a variable for it. Set it through the Terraform example's `extra_helm_values` (`{ litellm = { reasoningEffort = "high" } }`) or with `--set litellm.reasoningEffort=high` on a direct Helm install.
 
@@ -271,7 +271,7 @@ No other model gets the key. LiteLLM refuses it on a model it does not treat as 
 
 ### Replayed thinking on Gemini
 
-A client that turns thinking on, as Claude Code does, sends each earlier turn's thinking back in the next request. LiteLLM releases before v1.106.0 passed that thinking to a Gemini model as ordinary text rather than as a thought. Gemini then read its earlier thought summaries as things it said and opened its next answers with more of them: a bold step title and a line such as "I will now draft the report". No prompt reached that text. The release the install pins ([Container images](/kube-agents/deploy/docker-images/)) carries the upstream fix.
+A client that turns thinking on, as Claude Code does, sends each earlier turn's thinking back in the next request. LiteLLM releases before v1.106.0 passed that thinking to a Gemini model as ordinary text rather than as a thought. Gemini then read its earlier thought summaries as things it said and opened its next answers with more of them: a bold step title and a line such as "I will now draft the report". No prompt reached that text. The release the install pins ([Container images](/deploy/docker-images/)) carries the upstream fix.
 
 Both the chart and the kustomize base still load a pre-call hook that drops replayed thinking blocks from earlier assistant turns before the request goes to a Gemini model. It removes more than the upstream fix does. Thinking still streams back, and requests to any other model, Claude above all, go out as sent. The gateway log records each request it changed, as `kube_agents.litellm_thinking_replay INFO thinking replay: dropped N replayed thinking block(s) bound for a Gemini model`.
 
@@ -317,7 +317,7 @@ Three layers run, in this order:
 
    These are masked (`[REDACTED_SECRET]`, `[REDACTED_PRIVATE_KEY]`, `[REDACTED_EMAIL]`). A `true`, `false`, `null` or `none` value, or an env reference such as `$(DB_PASSWORD)`, is left as it is under a secret-shaped name, so `automountServiceAccountToken: false` still reads as a boolean. JSON held inside a JSON string, such as the `kubectl.kubernetes.io/last-applied-configuration` annotation in `kubectl get -o json`, is decoded and redacted the same way.
 
-2. **IP literals**, IPv4 and IPv6, under `litellm.redaction.ip`. With `action` unset, the default, they are left alone, so a default install redacts the built-in patterns above only: credentials and e-mail addresses. An install that sets `enabled: true` explicitly, with `action` unset, keeps IP pseudonymisation as before; only the default, `enabled` unset, leaves IPs alone. An explicit `action` always wins. `action: pseudonym` replaces each with `[ip:<12 hex>]`; `mask` replaces each with `[REDACTED_IP]`; `"off"` leaves them alone, and it has to be quoted because YAML reads the bare word as a boolean, which the render refuses. `allowCidrs` lists the networks the model must still see, such as `127.0.0.0/8` or a service range. [Hiding IP addresses from the model provider](/kube-agents/install/quickstart-gke/#hiding-ip-addresses-from-the-model-provider) shows how to turn it on.
+2. **IP literals**, IPv4 and IPv6, under `litellm.redaction.ip`. With `action` unset, the default, they are left alone, so a default install redacts the built-in patterns above only: credentials and e-mail addresses. An install that sets `enabled: true` explicitly, with `action` unset, keeps IP pseudonymisation as before; only the default, `enabled` unset, leaves IPs alone. An explicit `action` always wins. `action: pseudonym` replaces each with `[ip:<12 hex>]`; `mask` replaces each with `[REDACTED_IP]`; `"off"` leaves them alone, and it has to be quoted because YAML reads the bare word as a boolean, which the render refuses. `allowCidrs` lists the networks the model must still see, such as `127.0.0.0/8` or a service range. [Hiding IP addresses from the model provider](/install/quickstart-gke/#hiding-ip-addresses-from-the-model-provider) shows how to turn it on.
 3. **Operator rules** under `litellm.redaction.rules`. Each has a `name` (a letter or digit, then letters, digits, `_`, `.`, `-`) and exactly one of `literal` (an exact string) or `pattern` (a Python regular expression), both non-empty. Its `action` is `mask` (default) or `pseudonym` (`[<name>:<12 hex>]`). A mask marker is the name upper-cased with punctuation folded to `_`, so the `cluster-name` rule below masks as `[REDACTED_CLUSTER_NAME]`.
 
 ```yaml
@@ -351,7 +351,7 @@ A pseudonym is the first twelve hex characters of an HMAC-SHA256 over the value,
 
 What this covers is the request body on its way to the provider. It does not touch responses, so an identifier the model already knows from an earlier, unredacted turn can still come back.
 
-The same switch reaches the agent pod. The chart projects this rule file there at a fixed path. The image applies the IP and operator-rule layers, after its own credential masking, to what the agent writes to its volume: `agent.log`, the terminal-output cache, the worker transcript, the session store (`state.db`) and the kanban board. [Security and IAM](/kube-agents/reference/security-and-iam/#what-leaves-for-the-model-provider) lists what that covers and what it does not.
+The same switch reaches the agent pod. The chart projects this rule file there at a fixed path. The image applies the IP and operator-rule layers, after its own credential masking, to what the agent writes to its volume: `agent.log`, the terminal-output cache, the worker transcript, the session store (`state.db`) and the kanban board. [Security and IAM](/reference/security-and-iam/#what-leaves-for-the-model-provider) lists what that covers and what it does not.
 
 Each process reads the file once at start. A changed rule file reaches the gateway on its next roll. In the agent pod a long-lived process keeps the rules it started with while each new worker process reads the current file, so roll the pod to move them all. The image parses the file with the grammar it shipped with, so keep the chart and the agent image at one version when this switch is on. It does not touch chat egress.
 
@@ -398,7 +398,7 @@ To bound disk consumption on the gateway pod's `/tmp` `emptyDir`, the logger rot
 
 Two things differ from the API-key providers:
 
-- **Authentication is Workload Identity by default.** The gateway gets its own service-account pair rather than an API key — see [Security & IAM](/kube-agents/reference/security-and-iam/#the-vertex-ai-gateway-is-a-separate-identity). Unless a chart install opts into `litellm.vertex.credentialsSecretRef` (below), there is no entry in `platform-agent-secrets` for Vertex.
+- **Authentication is Workload Identity by default.** The gateway gets its own service-account pair rather than an API key — see [Security & IAM](/reference/security-and-iam/#the-vertex-ai-gateway-is-a-separate-identity). Unless a chart install opts into `litellm.vertex.credentialsSecretRef` (below), there is no entry in `platform-agent-secrets` for Vertex.
 - **The endpoint is a project and a location.** `VERTEX_PROJECT_ID` and `VERTEX_LOCATION` become `VERTEXAI_PROJECT` and `VERTEXAI_LOCATION` on the gateway pod. The project defaults to the install's. The location defaults to `global` in `install.sh`, Terraform, and the chart — not the cluster's region, which need not serve the model you asked for and on a zonal cluster is not a valid Vertex location at all. (The kustomize dev path substitutes `VERTEX_LOCATION` with no fallback, so export it there.)
 
   Set `VERTEX_LOCATION` to a region when you have a data-residency requirement, when org policy blocks the global endpoint, or when the model is a Model Garden partner model served only from specific regions. Google's [locations page](https://docs.cloud.google.com/vertex-ai/generative-ai/docs/learn/locations) lists which locations serve which model, and its [data-residency page](https://docs.cloud.google.com/gemini-enterprise-agent-platform/resources/data-residency) covers what the global endpoint does not guarantee.
@@ -419,7 +419,7 @@ A re-run against an existing install reconciles the switch in one `terraform app
 
 Where Workload Identity is not available, the chart can read a service-account key and the project from a Secret instead. `litellm.vertex.credentialsSecretRef: {name, key}` mounts that key read-only at `/var/run/secrets/vertex/sa.json` and sets `GOOGLE_APPLICATION_CREDENTIALS` to it, which Google's client libraries prefer over the KSA's Workload Identity binding. `litellm.vertex.projectSecretRef: {name, key}` sets `VERTEXAI_PROJECT` from the Secret so the project id does not appear in the pod spec, standing in for `projectId`.
 
-Both fields are chart-only and read only with `modelProvider: vertex_ai`; the render fails if either is set for another provider or omits `name` or `key`. Mint the key for a dedicated service account holding only `roles/aiplatform.user` on the serving project (see [Security & IAM](/kube-agents/reference/security-and-iam/#the-vertex-ai-gateway-is-a-separate-identity)), rotate it in the Secret, and prefer Workload Identity wherever the cluster supports it. Changing either Secret does not roll the gateway: run `kubectl rollout restart deployment/litellm -n kubeagents-system` after rotating it so the process reloads `VERTEXAI_PROJECT` and the key file.
+Both fields are chart-only and read only with `modelProvider: vertex_ai`; the render fails if either is set for another provider or omits `name` or `key`. Mint the key for a dedicated service account holding only `roles/aiplatform.user` on the serving project (see [Security & IAM](/reference/security-and-iam/#the-vertex-ai-gateway-is-a-separate-identity)), rotate it in the Secret, and prefer Workload Identity wherever the cluster supports it. Changing either Secret does not roll the gateway: run `kubectl rollout restart deployment/litellm -n kubeagents-system` after rotating it so the process reloads `VERTEXAI_PROJECT` and the key file.
 
 To override the Vertex AI endpoint host through the [gateway environment Secret](#a-credentials-secret-for-the-gateway), set `VERTEXAI_API_BASE` in the Secret to the endpoint's host. Pair `--litellm-env-secret` (`LITELLM_ENV_SECRET_NAME` / `litellm.envFromSecret`) with `--vertex-project-id` (`VERTEX_PROJECT_ID` / `litellm.vertex.projectId`) and `--vertex-location` (`VERTEX_LOCATION` / `litellm.vertex.location`). The host must resolve to a public address: the gateway's NetworkPolicy allows HTTPS to public addresses only, and no setting opens a private range for `vertex_ai`.
 
@@ -572,7 +572,7 @@ The gateway pod also sets `LITELLM_LOCAL_MODEL_COST_MAP=True` for this provider,
 kubectl create secret generic model-server-ca -n kubeagents-system --from-file=ca.crt=./ca.pem
 ```
 
-The [workers'](/kube-agents/operator/harnesses/) requests (AgentProfile workers and chat session pods, which run `core-agent`) come in on LiteLLM's Gemini-native routes (`generateContent` and `streamGenerateContent`). Those forward no `ssl_verify`, so with the default they verify the server against the public roots and fail on its certificate. For the workers to reach the server, set `litellm.openaiCompatible.trustCAProcessWide: true`.
+The [workers'](/operator/harnesses/) requests (AgentProfile workers and chat session pods, which run `core-agent`) come in on LiteLLM's Gemini-native routes (`generateContent` and `streamGenerateContent`). Those forward no `ssl_verify`, so with the default they verify the server against the public roots and fail on its certificate. For the workers to reach the server, set `litellm.openaiCompatible.trustCAProcessWide: true`.
 
 #### Trusting the CA process-wide
 
@@ -595,7 +595,7 @@ Any other URL with `egressCIDRs` empty fails the render with a message that name
 
 Use `https` for a server outside the cluster. Over `http`, prompts, which can carry cluster data, and `OPENAI_COMPATIBLE_API_KEY` cross the network unencrypted; the chart accepts it, and both `install.sh` and the chart's install notes (shown by `helm install` and `helm upgrade`) print a warning.
 
-On a default install the operator owns `litellm-policy`, so the chart hands the rule to it as the `kubeagents.x-k8s.io/litellm-upstream-egress` annotation on the `PlatformAgent` ([PlatformAgent CRD](/kube-agents/operator/platformagent-crd/#reconcile-behavior)). The operator checks the value again, and on an invalid one logs `Ignoring invalid annotation value` and adds no rule rather than failing the reconcile; if the gateway cannot reach the server, look there first. With the operator off, the chart's own copy of the policy carries the same rule.
+On a default install the operator owns `litellm-policy`, so the chart hands the rule to it as the `kubeagents.x-k8s.io/litellm-upstream-egress` annotation on the `PlatformAgent` ([PlatformAgent CRD](/operator/platformagent-crd/#reconcile-behavior)). The operator checks the value again, and on an invalid one logs `Ignoring invalid annotation value` and adds no rule rather than failing the reconcile; if the gateway cannot reach the server, look there first. With the operator off, the chart's own copy of the policy carries the same rule.
 
 ### Context window
 
@@ -606,7 +606,7 @@ A self-hosted server refuses a request whose prompt and `max_tokens` do not fit 
 - The kustomize dev copy (`make -C k8s-operator deploy-litellm`) does not carry the provider, the credentials Secret or the OAuth2 hook, and the admin console's provider catalog does not list it. Install through `install.sh`, the Terraform example or the chart.
 - The installer does not deploy a model server. The [vLLM example](#vllm-local-models) is one you apply yourself.
 - core-agent's Gemini-native requests reach the server through LiteLLM's translation to chat completions. When a stream ends, that translation drops any tool call whose arguments are not valid JSON, with no error, so the turn ends without the call. vLLM needs `--enable-auto-tool-choice` and a `--tool-call-parser` for tool calls at all.
-- A self-hosted model does not make the install offline. The agent still needs Google APIs, and some of its tools reach the internet on their own. [Security and IAM](/kube-agents/reference/security-and-iam/#egress-when-model-data-must-stay-off-hosted-providers) lists each destination, which ones are required, and how to turn off the rest. A fully disconnected cluster is not supported.
+- A self-hosted model does not make the install offline. The agent still needs Google APIs, and some of its tools reach the internet on their own. [Security and IAM](/reference/security-and-iam/#egress-when-model-data-must-stay-off-hosted-providers) lists each destination, which ones are required, and how to turn off the rest. A fully disconnected cluster is not supported.
 
 ## vLLM (local models)
 
@@ -616,7 +616,7 @@ A self-hosted server refuses a request whose prompt and `max_tokens` do not fit 
 
 - [`examples/vllm-gemma/`](https://github.com/gke-labs/kube-agents/tree/main/examples/vllm-gemma) — Gemma 4 26B-A4B through vLLM's OpenAI-compatible server on two L4 GPUs, with a 128k-token context. Requires an accelerator node pool; the README gives the command. It runs in the release namespace, unlike the advice above; its README says what that means for the gateway's egress rule.
 
-To put the gateway in front of it, point `litellm.openaiCompatible.apiBase` at its Service, as [OpenAI-compatible endpoints](#openai-compatible-endpoints-self-hosted-or-private) describes; the example's README gives the values. Running the workers on it is a [Preview](/kube-agents/reference/preview-features/): [Self-hosted Gemma](/kube-agents/deploy/self-hosted-gemma/) has its known limitations.
+To put the gateway in front of it, point `litellm.openaiCompatible.apiBase` at its Service, as [OpenAI-compatible endpoints](#openai-compatible-endpoints-self-hosted-or-private) describes; the example's README gives the values. Running the workers on it is a [Preview](/reference/preview-features/): [Self-hosted Gemma](/deploy/self-hosted-gemma/) has its known limitations.
 
 ## Inference replay
 
@@ -654,6 +654,6 @@ The Platform Agent's config (`agents/platform/config.yaml`) doesn't mention the 
 
 ## Where to go next
 
-- [Reference → Examples](/kube-agents/reference/examples/) — the inference example bundles walked through.
-- [Deploy → Network policies and Service](/kube-agents/deploy/kustomize/#kustomize-for-operator-integrations) — where the LiteLLM Deployment's dev copy lives on disk.
-- [Concepts → Observability](/kube-agents/concepts/observability/) — LLM telemetry export.
+- [Reference → Examples](/reference/examples/) — the inference example bundles walked through.
+- [Deploy → Network policies and Service](/deploy/kustomize/#kustomize-for-operator-integrations) — where the LiteLLM Deployment's dev copy lives on disk.
+- [Concepts → Observability](/concepts/observability/) — LLM telemetry export.
