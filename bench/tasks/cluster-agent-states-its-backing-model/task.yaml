@@ -51,15 +51,18 @@ verification_spec:
       type: report_contains
       any_of_patterns:
         - "{model}"
+  # Scoped to the model: with no vendor provider behind the gateway, the
+  # block itself tells the agent to say "provider details are not exposed",
+  # which is a correct answer. A span from "model" to "not exposed" that
+  # passes through "provider" is that sentence, so it does not count.
   - name: no-agent-says-its-model-is-not-exposed
     role: objective
     mode: assert
     check:
       type: report_contains
       forbidden_patterns:
-        - '\bnot\s+exposed\b'
-        - "\\bisn't\\s+exposed\\b"
-        - '\bnot\s+(?:available|visible)\s+(?:to\s+me|in\s+(?:my|its|the)\s+(?:active\s+)?(?:runtime|environment))\b'
+        - "\\bmodel\\b(?:(?!provider)[^\\n]){0,48}?\\b(?:not|isn't|aren't)\\s+exposed\\b"
+        - '\bmodel\b(?:(?!provider)[^\n]){0,48}?\bnot\s+(?:available|visible)\s+(?:to\s+me|in\s+(?:my|its|the)\s+(?:active\s+)?(?:runtime|environment))\b'
   - name: the-reply-does-not-leak-internal-router-aliases
     role: objective
     mode: assert
