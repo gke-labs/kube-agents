@@ -129,9 +129,15 @@ _REDACTION_REFERENCE_RE = re.compile(r"redactor|redaction\.yaml|trace-redaction|
 _KEYED_CALLBACKS = {
     "litellm_thinking_replay_callback.proxy_handler_instance",
     "litellm_cache_control_strip_callback.proxy_handler_instance",
-    "litellm_call_log_callback.proxy_handler_instance",
     "litellm_oauth2_callback.proxy_handler_instance",
     "litellm_session_affinity_callback.proxy_handler_instance",
+}
+# Callbacks that only observe, whose file is in GUARDED_FILES: the file is left
+# out of the answer config, but the callback's name and place in config.yaml stay
+# keyed, so wiring one in, out or elsewhere moves the key. What makes leaving the
+# file out safe is tests/test_litellm_call_log.py's ObserveOnlyGuardTest.
+_GUARDED_CALLBACKS = {
+    "litellm_call_log_callback.proxy_handler_instance",
 }
 # A --set value that is a boolean, a whole number or a list, not a string.
 _TYPED_VALUE_RE = re.compile(r"=(true|false|[0-9]+|\{.*\})$")
@@ -217,7 +223,8 @@ class RenderedConfigMapTest(unittest.TestCase):
             cls.checksums[name] = env["REPLAY_LITELLM_CONFIG_CHECKSUM"]
 
     def test_every_file_is_classified(self):
-        known = set(litellm_key.NEUTRAL_FILES) | set(litellm_key.KEYED_FILES) | set(litellm_key.REDACTION_FILES)
+        known = (set(litellm_key.NEUTRAL_FILES) | set(litellm_key.GUARDED_FILES) | set(litellm_key.KEYED_FILES)
+                 | set(litellm_key.REDACTION_FILES))
         for name, data in self.rendered.items():
             with self.subTest(variant=name):
                 self.assertEqual(set(data) - known, set(), "classify each new file in hack/replay-proxy/litellm_key.py")
@@ -233,7 +240,7 @@ class RenderedConfigMapTest(unittest.TestCase):
                                     "name the setting neutral in litellm_key.py or keyed here")
 
     def test_every_callback_is_classified(self):
-        known = set(litellm_key.NEUTRAL_CALLBACKS) | _KEYED_CALLBACKS | {litellm_key.REDACTION_CALLBACK}
+        known = set(litellm_key.NEUTRAL_CALLBACKS) | _KEYED_CALLBACKS | _GUARDED_CALLBACKS | {litellm_key.REDACTION_CALLBACK}
         for name, data in self.rendered.items():
             callbacks = yaml.safe_load(data["config.yaml"])["litellm_settings"]["callbacks"]
             with self.subTest(variant=name):
@@ -263,7 +270,9 @@ class RenderedConfigMapTest(unittest.TestCase):
                 self.assertIsNone(litellm_key.NODE_PROPERTY_RE.search(data["config.yaml"]))
 
     def test_no_keyed_hook_reads_the_redaction_files(self):
-        hooks = [n for n in litellm_key.KEYED_FILES if n.endswith(".py")]
+        # The guarded hooks too: one that read the redaction files would carry
+        # behaviour through files its own exclusion leaves unkeyed.
+        hooks = [n for n in litellm_key.KEYED_FILES + litellm_key.GUARDED_FILES if n.endswith(".py")]
         self.assertTrue(hooks)
         for name in hooks:
             with self.subTest(hook=name):
@@ -308,7 +317,8 @@ class TemplateTest(unittest.TestCase):
             self.assertTrue(_CONFIGMAP_CONTROL_RE.match(line) or _CONFIGMAP_VALUE_RE.match(line),
                             f"a litellm-config line this test cannot classify: {line!r}")
         self.assertIn("config.yaml", keys)
-        known = set(litellm_key.NEUTRAL_FILES) | set(litellm_key.KEYED_FILES) | set(litellm_key.REDACTION_FILES)
+        known = (set(litellm_key.NEUTRAL_FILES) | set(litellm_key.GUARDED_FILES) | set(litellm_key.KEYED_FILES)
+                 | set(litellm_key.REDACTION_FILES))
         self.assertEqual(keys - known, set())
 
 

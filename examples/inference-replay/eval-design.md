@@ -725,7 +725,11 @@ the `litellm-config` ConfigMap itself (`hack/replay-proxy/litellm_key.py`) and k
   classified is keyed too. Data files no pin can hold are always keyed: `redactor.py` and
   `redaction.yaml` through the redaction component while the hook is on and by their bytes
   otherwise, and the trace logger's rule file by its bytes. A test fails if a keyed hook's source
-  ever names them;
+  ever names them. The call-log hook is the one departure from that rule: its source is out of the
+  key whatever its bytes, so an edit to it costs no cache miss. Tests pin what the file may do
+  instead of its bytes (it overrides only LiteLLM's observe-only hooks, passes every stream chunk
+  through unchanged and in order, and never writes into the request, the response or the messages),
+  and its callback's place among the callbacks stays keyed;
 - the image without its digest when its tag is a whole release version (`v?<major>.<minor>[.<patch>]`, optionally `-stable`). The version tag
   stays in, since a LiteLLM release can translate a request to Gemini differently, and release tags
   are assumed never to move. A reference with no tag, a tag that moves by design (`latest`, `main`,

@@ -8,7 +8,8 @@ the chart mounts into the proxy pod (REPLAY_LITELLM_CONFIG_DIR):
 
 - the answer config: a hash of config.yaml with the neutral settings removed
   (NEUTRAL_CONFIG_PATHS, NEUTRAL_CALLBACKS) and of every other ConfigMap file
-  but the pinned neutral ones (NEUTRAL_FILE_SHA256); the redaction files are
+  but the pinned neutral ones (NEUTRAL_FILE_SHA256) and the guarded ones
+  (GUARDED_FILES); the redaction files are
   left out of it only while the hook is on, when the redaction component
   holds them;
 - the image without its digest when its tag names a release, so the LiteLLM
@@ -20,7 +21,16 @@ the chart mounts into the proxy pod (REPLAY_LITELLM_CONFIG_DIR):
 Deny by default: a file, a config.yaml setting or a callback is keyed unless
 it is named neutral here, and a neutral file is neutral only while its bytes
 are the ones it was classified as. A new hook, parameter or setting changes the
-key until someone classifies it. Anything this module cannot read with
+key until someone classifies it.
+
+One exception, by design: a GUARDED_FILES file is left out of the answer config
+whatever its bytes, so editing it moves no key. That holds only because tests
+pin what the file may do rather than its bytes (tests/test_litellm_call_log.py:
+the logger overrides exactly an allowlist of observe-only hooks, its stream hook
+yields each chunk object unchanged and in order, and the module never writes into
+the request, the response or the messages). Its callback's name and place among
+config.yaml's callbacks stay keyed, so wiring it in, out or elsewhere still
+moves the key. Anything this module cannot read with
 certainty (a YAML construct it does not follow, an anchor, alias, merge key or
 tag anywhere, a duplicate key, a missing directory, files that are not the ones the LiteLLM pods' checksum describes)
 falls back to the full key, and REPLAY_LITELLM_KEY=full selects that key
@@ -83,6 +93,7 @@ REDACTION_FILES = (REDACTION_HOOK_FILE, REDACTOR_FILE, REDACTION_CONFIG_FILE)
 CALLER_AUTH_FILE = "litellm_caller_auth.py"
 TRACE_LOGGER_FILE = "llm_trace_logger.py"
 TRACE_REDACTION_CONFIG_FILE = "trace-redaction.yaml"
+CALL_LOG_FILE = "litellm_call_log_callback.py"
 # ConfigMap files that cannot change what the model is asked or answers, each
 # neutral only while its sha256 is the one it was classified at; any other
 # bytes are keyed. tests/test_litellm_replay_key.py fails when the chart's copy
@@ -95,6 +106,16 @@ NEUTRAL_FILE_SHA256 = {
     TRACE_LOGGER_FILE: "64356c1649191f0ff51307c01b4362b3c60fd25fd6a20d3673e09a2e00468872",
 }
 NEUTRAL_FILES = tuple(NEUTRAL_FILE_SHA256)
+# ConfigMap files left out of the answer config whatever their bytes: a
+# departure from deny-by-default, so that editing an observe-only logger does
+# not empty the cache. Each one's behaviour is pinned by tests instead of its
+# bytes (see the module docstring); a file joins this tuple only with such guards.
+GUARDED_FILES = (
+    # Logs call IDs and timings; overrides only log_pre_api_call,
+    # async_log_success_event, async_log_failure_event and
+    # async_post_call_streaming_iterator_hook, which yields each chunk unchanged.
+    CALL_LOG_FILE,
+)
 # ConfigMap files known to be keyed, named only so the startup line can tell
 # them from a file this module has never seen (also keyed). The hooks edit the
 # request: thinking-replay drops Gemini thinking blocks, cache-control-strip
@@ -107,7 +128,6 @@ KEYED_FILES = (
     TRACE_REDACTION_CONFIG_FILE,
     "litellm_thinking_replay_callback.py",
     "litellm_cache_control_strip_callback.py",
-    "litellm_call_log_callback.py",
     "litellm_oauth2_callback.py",
     "litellm_session_affinity_callback.py",
 )
@@ -122,7 +142,7 @@ CHECKSUM_ORDER = (
     CONFIG_FILE,
     "litellm_thinking_replay_callback.py",
     "litellm_cache_control_strip_callback.py",
-    "litellm_call_log_callback.py",
+    CALL_LOG_FILE,
     CALLER_AUTH_FILE,
     REDACTION_CONFIG_FILE,
     TRACE_REDACTION_CONFIG_FILE,
@@ -568,9 +588,10 @@ def classify(files: Dict[str, bytes], image: str, checksum: str) -> LitellmKey:
         config = answer_config_yaml(files[CONFIG_FILE].decode(FILE_ENCODING), pinned)
     except (Unparsed, UnicodeDecodeError):
         return _full(FALLBACK_CONFIG_UNPARSED)
-    unknown = sorted(n for n in files if n not in NEUTRAL_FILES + KEYED_FILES + REDACTION_FILES)
+    unknown = sorted(n for n in files if n not in NEUTRAL_FILES + GUARDED_FILES + KEYED_FILES + REDACTION_FILES)
     redaction_active = config.redaction_position is not None or REDACTION_HOOK_FILE in files
     neutral_files = [n for n in NEUTRAL_FILE_SHA256 if n in files and n not in unpinned]
+    neutral_files += [n for n in GUARDED_FILES if n in files]
     # Everything else is keyed by its bytes: the redaction files and the trace
     # rule file too, with the hook off, since they are data no pin holds.
     hashed = {n: sha256_hex(files[n]) for n in files if n != CONFIG_FILE and n not in neutral_files}

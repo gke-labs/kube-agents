@@ -12,6 +12,7 @@ need `helm` and skip without it.
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import datetime as dt
 import importlib.util
@@ -511,3 +512,119 @@ class CallLogRenderTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# The replay key leaves litellm_call_log_callback.py out of the answer config
+# whatever its bytes (hack/replay-proxy/litellm_key.py, GUARDED_FILES). These
+# tests are what makes that safe: they pin what the logger may do, so a change
+# that lets it touch a request or an answer fails here instead of silently
+# changing answers the cache serves.
+_OBSERVE_ONLY_HOOKS = {
+    "log_pre_api_call",
+    "async_log_success_event",
+    "async_log_failure_event",
+    "async_post_call_streaming_iterator_hook",
+}
+# The arguments LiteLLM hands a callback that a write into would reach the
+# request, the answer or the messages.
+_PROTECTED_NAMES = {"kwargs", "request_data", "response_obj", "messages"}
+_MUTATING_METHODS = {"update", "pop", "popitem", "setdefault", "clear", "append", "extend", "insert", "remove",
+                     "sort", "reverse", "__setitem__", "__delitem__"}
+_ATTRIBUTE_SETTERS = {"setattr", "delattr"}
+
+
+class ObserveOnlyGuardTest(unittest.TestCase):
+    def setUp(self):
+        self.mod = _load()
+
+    def test_the_logger_overrides_exactly_the_observe_only_hooks(self):
+        # Any other hook (async_pre_call_hook, async_post_call_success_hook,
+        # async_post_call_streaming_hook, ...) can edit a request or an answer.
+        defined = {name for name, value in vars(self.mod.CallLogger).items()
+                   if callable(value) and not (name.startswith("__") and name.endswith("__"))}
+        self.assertEqual(_OBSERVE_ONLY_HOOKS, defined)
+
+    def test_the_stream_hook_yields_the_same_chunk_objects_in_order(self):
+        chunks = [{"choices": [{"delta": {"content": "a"}}]}, object(), ["third"]]
+
+        async def stream():
+            for chunk in chunks:
+                yield chunk
+
+        async def run():
+            gen = self.mod.proxy_handler_instance.async_post_call_streaming_iterator_hook(None, stream(), _kwargs())
+            return [item async for item in gen]
+
+        with redirect_stderr(io.StringIO()):
+            out = asyncio.run(run())
+        self.assertEqual(len(chunks), len(out))
+        for sent, got in zip(chunks, out):
+            self.assertIs(sent, got)
+
+    def test_the_stream_hook_passes_a_non_cancel_exception_through_unchanged(self):
+        boom = ValueError("upstream failed mid-stream")
+        first = {"choices": [{"delta": {"content": "a"}}]}
+
+        async def stream():
+            yield first
+            raise boom
+
+        async def run():
+            gen = self.mod.proxy_handler_instance.async_post_call_streaming_iterator_hook(None, stream(), _kwargs())
+            seen = []
+            with self.assertRaises(ValueError) as caught:
+                async for item in gen:
+                    seen.append(item)
+            return seen, caught.exception
+
+        buf = io.StringIO()
+        with redirect_stderr(buf):
+            seen, raised = asyncio.run(run())
+        self.assertEqual(1, len(seen))
+        self.assertIs(first, seen[0])
+        self.assertIs(boom, raised)
+        # Not a cancellation: no cancelled line from the stream hook.
+        self.assertEqual("", buf.getvalue())
+
+    def test_a_failure_building_the_cancel_line_does_not_replace_the_cancellation(self):
+        def broken(*args, **kwargs):
+            raise RuntimeError("cannot build the line")
+
+        async def stream():
+            yield {"choices": [{"delta": {"content": "a"}}]}
+            yield {"choices": [{"delta": {"content": "b"}}]}
+
+        async def run():
+            gen = self.mod.proxy_handler_instance.async_post_call_streaming_iterator_hook(None, stream(), _kwargs())
+            await gen.__anext__()
+            await gen.aclose()  # GeneratorExit must complete it, not a RuntimeError
+
+        self.mod.build_line = broken
+        with redirect_stderr(io.StringIO()):
+            asyncio.run(run())
+
+    def test_the_module_never_writes_into_the_request_the_answer_or_the_messages(self):
+        tree = ast.parse(_FILE.read_text())
+
+        def base_name(node):
+            while isinstance(node, (ast.Subscript, ast.Attribute)):
+                node = node.value
+            return node.id if isinstance(node, ast.Name) else None
+
+        found = []
+        for node in ast.walk(tree):
+            targets = []
+            if isinstance(node, (ast.Assign, ast.Delete)):
+                targets = node.targets
+            elif isinstance(node, (ast.AugAssign, ast.AnnAssign)):
+                targets = [node.target]
+            for target in targets:
+                if isinstance(target, (ast.Subscript, ast.Attribute)) and base_name(target) in _PROTECTED_NAMES:
+                    found.append(f"line {node.lineno}: write into {base_name(target)}")
+            if isinstance(node, ast.Call):
+                func = node.func
+                if isinstance(func, ast.Attribute) and func.attr in _MUTATING_METHODS and base_name(func.value) in _PROTECTED_NAMES:
+                    found.append(f"line {node.lineno}: {base_name(func.value)}.{func.attr}()")
+                if isinstance(func, ast.Name) and func.id in _ATTRIBUTE_SETTERS and node.args and base_name(node.args[0]) in _PROTECTED_NAMES:
+                    found.append(f"line {node.lineno}: {func.id}({base_name(node.args[0])}, ...)")
+        self.assertEqual([], found)
