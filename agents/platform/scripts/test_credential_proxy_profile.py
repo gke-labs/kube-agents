@@ -1986,9 +1986,11 @@ class ProfileRouteTableTest(unittest.TestCase):
         # permit-gated writes (#3993), the audit-report routes to the report
         # rules (#5619), the schedule tool's route to its fail-closed answer
         # (schedule_tool), the Cloud API relay to PROFILE_API_RELAY_RULES
-        # on the project of the task, and the sa-role-watch reads to that
-        # script's report credential (report_sa_role_watch_permits); every
-        # other route stays closed to the role.
+        # on the project of the task, the sa-role-watch reads to that
+        # script's report credential (report_sa_role_watch_permits), and the
+        # upgrade-readiness watch's reads to its own
+        # (report_upgrade_readiness_watch_permits); every other route stays
+        # closed to the role.
         reached = {
             "/v1/exec",
             credential_proxy.schedule_tool.SCHEDULE_ROUTE,
@@ -1997,6 +1999,7 @@ class ProfileRouteTableTest(unittest.TestCase):
             credential_proxy.AUDIT_REPORTS_PREFIX,
             credential_proxy.API_RELAY_PREFIX,
             credential_proxy.SA_ROLE_WATCH_PREFIX,
+            credential_proxy.UPGRADE_READINESS_WATCH_PREFIX,
         }
         for prefix, roles in credential_proxy.ROUTE_ROLES:
             with self.subTest(prefix=prefix):
