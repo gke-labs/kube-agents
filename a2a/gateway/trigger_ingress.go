@@ -366,15 +366,25 @@ func (g *Gateway) handleTriggerSubmit(ctx context.Context, subject string, data 
 			return g.triggerRefused(s.Trigger.Name, reason, detail)
 		}
 	}
-	// The tier the run goes at: unattended for a built-in schedule or an
-	// event, and for a user schedule (#5624) its creator's, resolved now by
-	// the lookup that person's own turn takes (tierFor), never unattended.
+	// The tier the run goes at: unattended for a built-in schedule, an event
+	// or a migrated schedule (#9880), and for a user schedule (#5624) its
+	// creator's, resolved now by the lookup that person's own turn takes
+	// (tierFor), never unattended.
 	// A creator with no identity the install still accepts
 	// (creatorAccepted) is refused, and not retried; nothing falls back to
 	// a wider tier.
 	tier := capability.TierUnattended
 	var creator *TaskRequester
 	user := s.Trigger.Origin == lib.TriggerOriginUser
+	// A migrated schedule's run (#9880) goes at unattended, as a built-in's
+	// does, with its own trigger and no run claims: the schedule check held
+	// it to an accepted, creatorless schedule with both provenance marks, and
+	// the PlatformAgent must say the provenance policy is in place now.
+	if s.Trigger.Origin == lib.TriggerOriginMigrated {
+		if reason, detail := g.migratedRunRefusal(ctx); reason != "" {
+			return g.triggerRefused(s.Trigger.Name, reason, detail)
+		}
+	}
 	if user {
 		// A user run carries its run claims, the scheduledRun marker the
 		// broker's scheduled-work rule reads above all, or it doesn't run:
@@ -442,7 +452,7 @@ func (g *Gateway) handleTriggerSubmit(ctx context.Context, subject string, data 
 		// now; if that isn't the tier recorded (their membership changed
 		// between attempts), the run is refused, never sent at the tier it
 		// held before. Nor is a run minted for one origin sent for another.
-		if user != (run.Creator != nil) {
+		if user != (run.Creator != nil) || (run.Trigger != nil && run.Trigger.Origin != s.Trigger.Origin) {
 			return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedInvalid, "the key's pending run was minted for another origin")
 		}
 		if user && (run.Tier != string(tier) || *run.Creator != *creator) {

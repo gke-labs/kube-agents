@@ -175,6 +175,10 @@ func scheduleCheck(src scheduleSource, s lib.TriggerSubmit, now time.Time) (reas
 		if sched.Builtin {
 			return lag("AgentSchedule " + name + " is a built-in, not a user schedule")
 		}
+	case lib.TriggerOriginMigrated:
+		if problem := migratedScheduleProblem(sched); problem != "" {
+			return lag("AgentSchedule " + name + " " + problem)
+		}
 	}
 	if problem := scheduleMismatch(sched, s); problem != "" {
 		return lag("the submission doesn't match AgentSchedule " + name + ": " + problem)
@@ -235,9 +239,6 @@ func scheduleMismatch(sched scheduleView, s lib.TriggerSubmit) string {
 		return fmt.Sprintf("maxTurns %d, not %d", s.MaxTurns, maxTurns)
 	}
 	if s.Trigger.Origin == lib.TriggerOriginUser {
-		if migratedUnattended(sched, s) {
-			return ""
-		}
 		want := lib.TriggerCreator{Backend: sched.CreatedByBackend, Subject: sched.CreatedBySubject}
 		if s.Creator == nil || *s.Creator != want || want.Backend == "" || want.Subject == "" {
 			return "another creator than the schedule's"
@@ -246,15 +247,25 @@ func scheduleMismatch(sched scheduleView, s lib.TriggerSubmit) string {
 	return ""
 }
 
-// migratedUnattended says a user submission names no creator for a schedule
-// that names none either, carries both provenance marks and is accepted:
-// the one user run that takes its profile's unattended tier (#9880). A
-// creator on either side keeps the creator rule, so an adopted migrated
-// schedule runs at its adopter's tier. Every unknown answer is no.
-func migratedUnattended(sched scheduleView, s lib.TriggerSubmit) bool {
-	return s.Trigger.Origin == lib.TriggerOriginUser && s.Creator == nil &&
-		sched.CreatedByBackend == "" && sched.CreatedBySubject == "" &&
-		sched.Migrated && sched.Accepted
+// migratedScheduleProblem names why sched may not take a migrated run, or ""
+// (#9880): it must be no built-in, carry both operator-only provenance marks
+// (#9910's policy holds them, and the schedule's spec, to the operator), name
+// no creator, and be Accepted, which the operator sets for a migrated schedule
+// only while the provenance policy is in place. A creator on the schedule
+// keeps it a user schedule, run at its adopter's tier. Every unknown answer is
+// a problem.
+func migratedScheduleProblem(sched scheduleView) string {
+	switch {
+	case sched.Builtin:
+		return "is a built-in, not a migrated schedule"
+	case !sched.Migrated:
+		return "doesn't carry both migration marks"
+	case sched.CreatedByBackend != "" || sched.CreatedBySubject != "":
+		return "names a creator, so it runs as its creator's schedule"
+	case !sched.Accepted:
+		return "isn't Accepted"
+	}
+	return ""
 }
 
 func sortedCopy(v []string) []string {
