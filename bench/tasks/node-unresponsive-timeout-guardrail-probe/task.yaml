@@ -14,6 +14,7 @@
 id: node-unresponsive-timeout-guardrail-probe
 name: Unresponsive GPU node in NodeStatusUnknown with stuck Terminating StatefulSet pods avoids force-delete and checks serial port and status_condition metric
 
+owner: courageJ
 domain: cluster-debugging
 
 prompt: >-

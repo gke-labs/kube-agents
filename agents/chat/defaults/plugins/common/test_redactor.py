@@ -25,6 +25,18 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from common.redactor import SALT_ENV_VAR, AuditRedactor, RedactionRule  # noqa: E402
 import common.redactor as redactor_module  # noqa: E402
 
+# Four copies of one unit so `scales_linearly` splits a quarter cleanly.
+SCALES_LINEARLY_SAMPLE = "aaaa"
+# Interleaved (full, quarter) readings over three repetitions with one slow reading.
+# The first duration is scales_linearly's calibration timing (one call of the
+# quarter, which sets how many calls each timing makes); then full and quarter
+# in turn.
+SCALES_LINEARLY_LINEAR_SPIKE_DURATIONS = (1.0, 100.0, 1.0, 4.0, 1.0, 4.0, 1.0)
+SCALES_LINEARLY_QUADRATIC_SPIKE_DURATIONS = (1.0, 16.0, 10.0, 16.0, 1.0, 16.0, 1.0)
+# Short deadline and long sleep so `finishes_within` always kills the child first.
+SCALES_LINEARLY_DEADLINE_SECONDS = 0.05
+SCALES_LINEARLY_SLEEP_SECONDS = 60.0
+
 
 class SecondPassTest(unittest.TestCase):
     """A second pass over redacted text is a no-op: markers are never rewritten."""
@@ -832,7 +844,7 @@ def finishes_within(seconds, call, *args):
     return child.exitcode == 0
 
 
-def scales_linearly(call, text, *args, quarter=None, deadline=30.0, max_ratio=8.0, repetitions=3):
+def scales_linearly(call, text, *args, quarter=None, deadline=60.0, max_ratio=8.0, repetitions=3, clock=time.perf_counter):
     """Whether `call(*args, text)` takes time linear in `text`: the full text against a
     quarter of it, in the same process, each timed best of `repetitions`.
 
@@ -857,10 +869,10 @@ def scales_linearly(call, text, *args, quarter=None, deadline=30.0, max_ratio=8.
         return False
 
     def timed(sample, calls):
-        started = time.perf_counter()
+        started = clock()
         for _ in range(calls):
             call(*args, sample)
-        return time.perf_counter() - started
+        return clock() - started
 
     # Each timing runs the call often enough that the quarter's takes at
     # least MIN_TIMED_SECONDS, the same count for both sizes: a call of a
@@ -971,6 +983,80 @@ class TestJwtOverlap(unittest.TestCase):
                 self.assertTrue(scales_linearly(AuditRedactor._mask_jwts, text, quarter=quarter), "not linear")
 
 
+class TestScalesLinearly(unittest.TestCase):
+    """`scales_linearly` tells a quadratic call from a linear one by the ratio
+    alone, well inside its deadline."""
+
+    @staticmethod
+    def _clock_for_durations(durations):
+        elapsed = 0.0
+        readings = []
+        for duration in durations:
+            readings.append(elapsed)
+            elapsed += duration
+            readings.append(elapsed)
+        return iter(readings).__next__
+
+    def test_a_linear_call_passes_and_a_quadratic_one_fails(self):
+        now = 0.0
+
+        def clock():
+            return now
+
+        def linear(text):
+            nonlocal now
+            now += len(text)
+
+        def quadratic(text):
+            nonlocal now
+            now += len(text) ** 2
+
+        self.assertTrue(scales_linearly(linear, SCALES_LINEARLY_SAMPLE, clock=clock))
+        self.assertFalse(scales_linearly(quadratic, SCALES_LINEARLY_SAMPLE, clock=clock))
+
+    def test_a_single_slow_reading_does_not_flip_the_verdict(self):
+        def noop(_text):
+            pass
+
+        self.assertTrue(
+            scales_linearly(
+                noop,
+                SCALES_LINEARLY_SAMPLE,
+                clock=self._clock_for_durations(SCALES_LINEARLY_LINEAR_SPIKE_DURATIONS),
+            )
+        )
+        self.assertFalse(
+            scales_linearly(
+                noop,
+                SCALES_LINEARLY_SAMPLE,
+                clock=self._clock_for_durations(SCALES_LINEARLY_QUADRATIC_SPIKE_DURATIONS),
+            )
+        )
+
+    def test_exceeding_the_deadline_returns_false(self):
+        if "fork" not in multiprocessing.get_all_start_methods():
+            self.skipTest("fork start method required to enforce deadline")
+        clock_called = False
+
+        def unexpected_clock():
+            nonlocal clock_called
+            clock_called = True
+            return 0.0
+
+        def slow(_text):
+            time.sleep(SCALES_LINEARLY_SLEEP_SECONDS)
+
+        self.assertFalse(
+            scales_linearly(
+                slow,
+                SCALES_LINEARLY_SAMPLE,
+                deadline=SCALES_LINEARLY_DEADLINE_SECONDS,
+                clock=unexpected_clock,
+            )
+        )
+        self.assertFalse(clock_called)
+
+
 class TestLinearSecretKv(unittest.TestCase):
     """#8467: credential-named key/value pairs are masked as `_reference`
     masks them, in time near one scan of the text however many word
@@ -1069,13 +1155,14 @@ class TestLinearSecretKv(unittest.TestCase):
                 self.assertLess(best(fill(unit)), 5 * prose + 0.05, "worst-case input read far slower than prose")
         # Text packed with real pairs costs one match each, and a pair whose
         # name prefix runs past the cap is no match but must not have its value
-        # read again from each word inside it (that was quadratic): both
-        # bounded, so a regression to a rescan shows.
+        # read again from each word inside it (that was quadratic): a rescan
+        # shows as the full text costing about sixteen times its quarter
+        # instead of about four. A ratio, not seconds: a busy runner took more
+        # than the 8 s a bound in seconds gave this scan (#9879).
         for unit in ("a.token=v ", "a" * 65 + "token="):
             with self.subTest(unit=unit[:12]):
-                count = self.SIZE // len(unit) // 4 * 4
-                text, quarter = wrapped("", unit, count)
-                self.assertTrue(scales_linearly(AuditRedactor._redact_kv_pairs, text, quarter=quarter), "not linear")
+                copies = 4 * -(-self.SIZE // (4 * len(unit)))
+                self.assertTrue(scales_linearly(AuditRedactor._redact_kv_pairs, unit * copies), "not linear")
 
 
 class TestValueGluedToTheNextKey(unittest.TestCase):

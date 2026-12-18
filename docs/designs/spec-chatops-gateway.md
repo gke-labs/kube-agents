@@ -1634,11 +1634,13 @@ not be silent about it.
   terminal cannot come. Everything else is a refusal, carried as a code the caller branches on
   rather than as prose it would have to match: `unverified-author` (the door's principal map does
   not carry the author, so the gateway dropped the message), `publish-failed`, `no-task` (a steer,
-  a status answer or a stop) and `no-answer` (the bound expired with the gateway visibly doing
+  a status answer, a stop or a refused option click) and `no-answer` (the bound expired with the gateway visibly doing
   nothing, or the door's own retention scrolled past the answer: more tasks than it keeps started
   on the conversation, or the conversation itself was evicted and minted again under the wait). A repeat of the same backend message id is answered with the same refusal, and the
   reply the conversation received is in the same payload. All four are infrastructure to the
-  harness: in none of them did an agent see the prompt.
+  harness: in none of them did an agent see the prompt. The exception is a `no-task` that a
+  directive of the harness requests: the `stop` of a stopped ask, and an option click that the
+  gateway refuses while a task runs. The harness grades that answer.
 
   A refusal is read off the end of the turn rather than guessed from the transcript. The gateway
   tells the adapter when an inbound turn finishes and when it drops a message
@@ -1757,9 +1759,31 @@ not be silent about it.
   beside the inject notify route, for an armed door alone. No other door or route can produce
   a planted report.
 
-A turn through the door carries no click mark and names no clicked message. A proposal for a
-turn that the door delivers as a click on a planted report is
-[`inject-door-click.md`](inject-door-click.md).
+The body of `POST /inject` may also carry `clicked`: the `messageId` of a report that the plant
+route planted on the same conversation. The door then delivers the turn as a click on that
+report: with the click mark, with `clicked` as the id of the clicked message, with the root of
+that planted report as the turn's `replyTo`, and with the text as it came. The door reads the
+root from its own record of its plants. The record is in memory, it ends with the door's copy of
+the conversation, and the door does not rebuild it after a restart of the gateway. From there the
+gateway treats the turn as it treats a click of a chat adapter ("Proactive posts"). The door
+refuses each of these with a 400 and its reason, before the turn reaches the gateway. The limits
+of the other fields answer first, as before: a text past the door's bound keeps its 413.
+
+- A `clicked` that names no report that the plant route planted on this conversation: an id that
+  the door does not hold, a message of another conversation, a post of a turn, and a post of the
+  notify route. The door keeps its record with its copy of the conversation. So it also refuses
+  a click on a plant after a restart of the gateway, and after it evicts the conversation. A
+  retry of a click after a restart is refused in the same way: this refusal comes before the
+  dedupe on the message id.
+- A `clicked` that is not well formed: the bounds of `messageId` apply.
+- `clicked` with `replyTo`, with `intent`, or with `profile` or `parameters`.
+- `clicked` with a text that is not a fixed option reply (`apply` or `apply Option <letter>`).
+
+A plant can be clicked more than one time. The door does not refuse a click on a plant that the
+plant route no longer keeps. On the platform route its turn carries no report; on the session
+route the gateway opens no turn for it, as for an option click in a chat thread with no kept
+report, and says so in the conversation ("Proactive posts"). A turn without `clicked` carries no
+click mark and names no clicked message. [`inject-door-click.md`](inject-door-click.md) has the design.
 
 All five adapter operations are implemented rather than a subset the session manager has to
 special-case. The session key is `inject:<key>`, `Kind` is `dm`, `Roster` is the requester alone
@@ -2438,7 +2462,7 @@ conversation, `lib.ThreadKeyedConversation`: a Slack, Google Chat or Teams threa
 `lib.threadKeyedPrefixes` lists, which a backend whose keys are threads joins; never a whole space or
 a thread-less DM) names no task and is kept under the key alone. Per conversation key its last eight
 reports in order (`pushedReportsPerConversation`), each with the text (cut to 64 KiB,
-`lib.PushedReportTextCap`, with a note) and, for a console report, the root of the task it reported on, over at most 1024
+`lib.PushedReportTextCap`, with a note), for a console report the root of the task it reported on, and for the post of an alert route's run the incident source of that run (`a2a-alert`, `lib.IncidentSourceAlert`; each other report has none), over at most 1024
 conversations (`pushedReportsConversationsMax`) and 32 MiB of text in all
 (`pushedReportsBytesMax`); past either bound the conversation least recently posted a report to is
 forgotten whole from memory (its stored row still serves it, below), so the cache holds at most 32 MiB or one conversation (the per-conversation bounds
@@ -2490,21 +2514,24 @@ bus (the session at work there answers it; a report kept since that task opened 
 either), so the next opening turn there is not under a report it was not about (the executor's
 session keeps what that turn was shown, and the next turn is as likely to be about the next report,
 or the alert the thread hangs under, as about this one; the bridge's own lookup serves it, as it did
-before); a turn naming none anywhere else carries nothing. A thread on its own session pod is the exception: every opening typed turn there carries the thread's newest report within 14 days, neither a turn nor a steer forgets it, and the pod frames a report it was already shown only once; a click there carries the report kept as its message and forgets nothing; with none kept, a click on an incident option opens no turn there, as above, and any other click carries none, as on the platform route. The gateway reads its memory alone for a click on either route, since a stored report names no message. The turn's submission gets it as a
+before); a turn naming none anywhere else carries nothing. A thread on its own session pod is the exception: every opening typed turn there carries the thread's newest report within 14 days, neither a turn nor a steer forgets it, and the pod frames a report it was already shown only once; a click there carries the report kept as its message and forgets nothing; with none kept, a click on an incident option opens no turn there, as above, and any other click carries none, as on the platform route. The gateway reads its memory alone for the report of a click in a chat thread on either route: a stored report is never the report that a click carries. A stored report names the message of its post, and the gateway reads that name for one check alone, the check of a click on a choice that carries the `newestOnly` mark (`chatmsg.Choice.NewestOnly`: the mark of a card held to its thread's newest report, which the gateway alone sets, and which the Slack and Google Chat adapters read back from the clicked button). A click with the mark whose reply is a fixed option reply opens its turn only when the clicked message is the post of the thread's newest report. The gateway reads its memory first: the report kept as the clicked message is the newest when no report was kept for the thread after it. The check goes by the thread's stored address, as the row does, so a report kept under another conversation key of the same thread counts too (a Google Chat thread of a home that is a DM space is kept under the space form of its key and clicked under the DM form); the report that the turn of the click carries is still read under the click's own key. With no report kept as the clicked message it reads the thread's stored row: a row that names the clicked message makes the click the newest report's, and a row that names another message makes it an older one's. One case overrules a row that names the clicked message: this gateway process kept a report for the thread that was posted after the row (a report whose row write failed). The gateway notes the posting time of the newest report that it kept for each thread, no forget drops that note, and a row posted before that time makes the click an older one's; a restart loses the note. With a newer report in the thread the gateway answers `⚠️ not started: the card you clicked is from an earlier report and a newer report is in this thread; use the buttons of the newest report, or say what to apply in your own words`; with no report to tie the click to (none kept as the clicked message, and no stored row within 14 days, a row that names no message, a failed read, or a gateway with no bucket) it answers `⚠️ not started: the card you clicked can no longer be acted on; say what to apply in your own words`. Either way no turn runs, nothing is queued, no session slot is taken, and the adapter hears that the click does not go on, so the message of a direct click keeps its buttons. This check comes ahead of the two refusals of an option click above, on either route. The retry of such a click from the session cap's line is refused with the same words in the two forms of a retry's refusal: on its queued notice, behind `🚦 **not started** — `, and, when the edit of the notice fails, in a post behind `🚦 not started: `; the message of that click lost its buttons when the click took its place in the line. A click that passes the check, and each click with no mark, follows the rules above unchanged. A click through the inject door names a root: the door sets the root of the clicked planted report as the turn's `replyTo`, and the turn carries the report kept on that root ("The inject backend"). The turn's submission gets it as a
 `pushedReport` part (`spec-a2a-payloads.md`), which the hermes-bridge frames ahead of the words on
 the platform route, the install's default, and the a2a-worker frames the same way on the session
 route (`lib.FrameReport`). Memory is the first read; each report is also
 stored in the gateway's `session-state` bucket under `report.<sha256 of chat id and thread id>`
 (`lib.ReportRecord`, at the addresses `lib.ReportAddresses` gives, which are the hermes-bridge's
 incident addresses): a thread's newest report at the thread's address, a console report at
-`(key, key#root)`. A read memory has nothing for falls back to the bucket, so a reply after a restart
+`(key, key#root)`. The row holds the incident source that the report was kept with
+(`incident_source`, beside `source`, which names the writer of the row), and the part of a turn
+carries it (`incidentSource`, `spec-a2a-payloads.md`), also for a report read back from the bucket. A read memory has nothing for falls back to the bucket, so a reply after a restart
 or a failover still carries its report, and the first opening turn in a thread after one carries the
 thread's newest report once (memory's note of what it forgot does not survive the process). Writes
 are fenced by the gateway term as session records are and replace only the relay's own rows; the
 active gateway prunes rows past 14 days (session-kv's incident retention) and the oldest past
 4096 rows or 32 MiB. A report the inject door's plant route planted stays in its own in-memory cache
 and is never stored: it is an eval's test plant, and must not outlive the run. A bucket error leaves
-the turn on memory alone, and a reply memory and the bucket miss falls back to the executor's own
+the turn on memory alone, but for the check of a click with the `newestOnly` mark, which a failed
+read refuses (above), and a reply memory and the bucket miss falls back to the executor's own
 lookup (`a2a/docs/hermes-bridge.md`).
 
 A notify is not a task. It mints no capability, starts no executor, opens no session and
@@ -3070,6 +3097,8 @@ the gateway's own checks decide: who may answer, a prompt still open, a reply it
 A message's choices are all the gateway's or none (`chatmsg.GatewayOwned`), so a mixed one
 isn't drawn. Only the gateway's own messages set it: `Validate` refuses it on a carried message. A gateway-owned press also names the message it was made on (`InboundMessage.GatewayPressOn`), and Google Chat's names its clicker (`Viewer`) for a private notice.
 
+**A choice held to its thread's newest report.** A choice marked `newestOnly` (`chatmsg.Choice.NewestOnly`) is a choice of a card whose click, when its reply is a fixed option reply, acts only while the report posted as the card's message is the newest report of its thread: the card of an alert run. A click on a marked choice with another reply is not held. The mark is a field of the message, so each render draws it again, the render of an edit too. Slack's action id ends in the mark, `kage.choice.<n>.newest`, and keeps the choice prefix, so the adapter reads the button as each other choice; Google Chat's button carries the parameter `newest=1`. The click reader of each of the two adapters gives the mark to the gateway on the turn (`InboundMessage.NewestOnly`), beside the id of the clicked message, and the rule for such a click is under "Proactive posts". Teams draws no mark, and a gateway-owned press does not read it. The mark rides in the button, so any click can carry it or leave it out, and it is never authority: with the mark a click is held to the stricter rule, and without it the click follows the rule of each click. Only the gateway sets it: `Validate` refuses it on a carried message. No post sets it today.
+
 **A press of a confirm card (scheduling section 6).** A message reading `Confirm proposal <id>` or `Cancel proposal <id>` (the card's buttons' replies), or the short typed form a text-only card asks for, is the gateway's and never a turn. It is answered after the sender is verified and before the session record is read: a press neither starts a session nor writes one, so a press on a card after `/new` does not bring back the record `/new` removed, and a conversation with a turn waiting at the session cap still has its press answered once. The stored proposal decides whether it counts: only its requester's press, on its own card, before it lapses. A stop withdraws the stopper's own open proposal, and `/new` withdraws every open proposal in the conversation.
 
 **Every armed backend in one gateway process.** Config lists the armed backends
@@ -3545,7 +3574,7 @@ as on Slack, under the ids of Teams's reactions reference (`teamsMarkReaction`);
 id or an ask with no message id calls nothing, and with the marks turned off
 (`A2A_TEAMS_MESSAGE_MARKS=false` on the operator, carried to the gateway; on otherwise) nothing is
 added or taken off, so a mark drawn before the switch went off stays on its message. A turn that files cards keeps its mark past the
-acknowledgement on Slack only (`cardsMark`), so on Teams the kind comes off at the acknowledgement,
+acknowledgement on Slack only, with `KAGE_SLACK_UX` on (`cardsMark`), so on Teams the kind comes off at the acknowledgement,
 is drawn again by the mark the cards' plan notify carries (`notifyMarker`), and comes off when the
 cards settle it. Teams answers a repeated add or
 remove without an error, and a failed call is logged while the mark state still advances
@@ -3778,7 +3807,7 @@ task runs is not steered into it: the console's human and its MCP server publish
 author, so the gateway refuses every steer into a change-requested task and tells the tab to stop
 it and confirm again. The adapter posts the gateway's
 own notices back as `{"messageId","text","edit"}` on
-`chat.console.<token>.out`. A profile task's status line also names its task and profile
+`chat.console.<token>.out`. A turn frame may also name `replySubject`, `a2a.console.reply.<32 lowercase hex>` and nothing else (#9346). Once the gateway admits the turn (after the conversation's owner check, so on an owned conversation only the owner's turns count), the adapter publishes every frame of that conversation to it as well as to `.out`, until the next admitted turn names another or none (a stop or a status ask included), or two hours pass; a session-cap retry leaves it unless the retry claims the conversation. A refused frame's notice goes to `.out` and to that frame's own reply subject, never to the current one, so an owner's stream carries no one else's refusals. An unowned conversation is the shared read-tier principal's, whose output any console reader already sees on `.out`; a reply subject there is a mirror that hides nothing, and it is how a turn with no login token (a port-forward) gets its answer. Anything other than that shape is ignored and logged. The mapping is the leader's, in memory: a restart or a lease handover drops it. The web console, whose bus identity can't read `.out`, names a random one on every frame and reads anything it missed through the read route; only it subscribes to `a2a.console.reply.>`. A chain's one terminal frame (`kind: result`) also names the inbound frame whose turn started it (`inReplyTo`, the root's recorded `messageId`, never caller text), so a client takes the one result that answers its own frame whatever the chain's shape: a delegation, a wake carrying the answer, or cards. An older gateway leaves it off. A profile task's status line also names its task and profile
 (`taskId`, `addressee`), since a console client can't see the profile's submission on
 `a2a.submit`. A top-level profile task's line also names the inbound frame whose turn started it
 (`inReplyTo`), and a client takes only the line that answers its own frame as its turn's task. A

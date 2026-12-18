@@ -10,6 +10,7 @@ import (
 // still arrive: entries younger than the retention floor are kept even when
 // the set is over capacity.
 func TestDedupSet_RetentionFloorBeatsCapacity(t *testing.T) {
+	t.Parallel()
 	d := newDedupSetWithRetention(2, time.Hour)
 	for i := 0; i < 10; i++ {
 		if !d.add(fmt.Sprintf("env-%d", i)) {
@@ -26,6 +27,7 @@ func TestDedupSet_RetentionFloorBeatsCapacity(t *testing.T) {
 
 // Once past the retention floor, capacity wins and old entries fall out.
 func TestDedupSet_EvictsAgedEntries(t *testing.T) {
+	t.Parallel()
 	d := newDedupSetWithRetention(2, 0)
 	d.add("a")
 	d.add("b")
