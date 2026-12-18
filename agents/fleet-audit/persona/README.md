@@ -38,7 +38,7 @@ The parent passes `--scope-projects` and `--scope-unread` (`project=outcome` ent
 Split mode withholds what it can't judge from the clusters it was handed, which may not be all of a project's. A child lists only its own cluster, and the parent's list may be short:
 
 - `idle-address` and `orphan-lb` are always unevaluated, because they clear an address or a forwarding rule against every cluster's Services.
-- `unattached-disk` runs without the dead-cluster floor and node boot-disk judgments, and skips every disk a PersistentVolumeClaim created unless the disk is labelled for a cluster the run read. The entry's limitations say so.
+- `unattached-disk` runs without the dead-cluster floor and node boot-disk judgments, and skips every disk a PersistentVolumeClaim created, even one labelled for a cluster the run read, because a cluster of that name in another location may still bind it (restored once the run has the project's whole cluster list, #10284). The entry's limitations say so.
 - `registry-no-cleanup` runs as in the sweep.
 - No candidate carries a repository declaration: a child has no GitOps workspace, so `--merge-records` refuses `--workspace`.
 - A recommender query outside the project child's location is a note on the project's entry, not a corroboration.

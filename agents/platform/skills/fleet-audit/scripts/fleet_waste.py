@@ -1223,8 +1223,9 @@ SPLIT_WITHHELD_LIMITATION = (
 # §3.4 in split mode runs only the sub-rules that need no complete cluster list.
 SPLIT_DISK_LIMITATION = (
     "unattached-disk ran without the sub-rules that need the project's whole cluster list, because "
-    + SPLIT_INCOMPLETE_REASON + ": it skipped every disk a PersistentVolumeClaim created unless the "
-    "disk is labelled for a cluster this run read, gave no disk the 7-day floor for a cluster this "
+    + SPLIT_INCOMPLETE_REASON + ": it skipped every disk a PersistentVolumeClaim created, even one "
+    "labelled for a cluster this run read, since a cluster of that name in another location may still "
+    "bind it; it gave no disk the 7-day floor for a cluster this "
     "project no longer runs, and judged no node boot disk."
 )
 # A read the merge's replay of the project half asks for and the
@@ -5976,7 +5977,8 @@ def check_unattached_disk(
     """`read_clusters` is split mode's (a merge of cluster records): the
     clusters whose PersistentVolumes this run holds, with no list of the rest.
     Every other cluster may still bind a disk, so a disk labelled for any
-    other, and an unlabelled one a PVC created, is skipped; and with no
+    other is skipped, and so is every disk a PVC created, whatever its label:
+    a same-named cluster in another location may hold it. And with no
     project list nothing can be shown gone, so no disk gets the dead-cluster
     floor and no node boot disk is judged.
 
@@ -6003,7 +6005,11 @@ def check_unattached_disk(
             continue
         if unread_clusters and (owner in unread_clusters or (not owner and _pvc_origin(disk))):
             continue
-        if read_clusters is not None and ((owner and owner not in read_clusters) or (not owner and _pvc_origin(disk))):
+        # Split mode skips every disk a PVC created, labelled or not: a cluster
+        # of the same name in another location may still bind it, and the
+        # label carries a name, never a location (I-845; the project's whole
+        # cluster list, #10284, restores the PVC disks).
+        if read_clusters is not None and ((owner and owner not in read_clusters) or _pvc_origin(disk)):
             continue
         idle_since, idle_phrase = _idle_since(disk)
         age = _age_days(idle_since, now=now)

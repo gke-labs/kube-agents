@@ -5575,6 +5575,25 @@ class UnattachedDiskTest(unittest.TestCase):
         disk["labels"] = {fw.GKE_CLUSTER_LABEL: "healthy"}
         self.assertEqual(len(fw.check_unattached_disk([disk], set(), now=NOW, unread_clusters=frozenset({"sick"}))), 1)
 
+    def test_split_mode_skips_every_pvc_disk_even_one_labelled_for_a_read_cluster(self):
+        """I-845: a split run holds the clusters it was handed, never the
+        project's whole list, and the label carries a name with no location.
+        A same-named cluster elsewhere may still bind a PVC disk labelled for
+        a read one, so split mode judges no PVC disk at all (until #10284).
+        A labelled disk no PVC created is still judged, and the sweep still
+        judges the PVC disk."""
+        pvc = self.disk()
+        pvc["labels"] = {fw.GKE_CLUSTER_LABEL: "c1"}
+        pvc["description"] = json.dumps({"kubernetes.io/created-for/pvc/name": "data"})
+        read = frozenset({"c1"})
+        self.assertEqual(fw.check_unattached_disk([pvc], set(), now=NOW, read_clusters=read), [])
+        self.assertEqual(fw.check_unattached_disk([dict(pvc, labels={})], set(), now=NOW, read_clusters=read), [])
+        plain = dict(pvc)
+        del plain["description"]
+        self.assertEqual(len(fw.check_unattached_disk([plain], set(), now=NOW, read_clusters=read)), 1)
+        self.assertEqual(len(fw.check_unattached_disk([pvc], set(), now=NOW, known_clusters={"c1"})), 1)
+        self.assertIn("even one labelled for a cluster this run read", fw.SPLIT_DISK_LIMITATION)
+
     def test_a_name_counts_as_unread_when_any_cluster_by_that_name_went_unread(self):
         """Two `prod` clusters in one project, one read: a disk labelled `prod`
         may be the unread one's, so the name is unread."""
