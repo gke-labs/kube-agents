@@ -930,18 +930,14 @@ def _frontmatter_head(text: str) -> str:
 MERGED = "merged"  # frontmatter outside the grammar (frontmatter_outside_grammar): the review isn't sure of it
 
 
-def _yaml_marks(head: str) -> tuple[bool, bool]:
-    """(an explicit tag, a plain << key) in the YAML events; (True, True) when it won't parse."""
+def _yaml_tagged(head: str) -> bool:
+    """An explicit tag in the YAML events; True when it won't parse."""
     import yaml  # noqa: PLC0415
 
-    tagged = merged = False
     try:
-        for event in yaml.parse(head, Loader=_no_alias_loader()):
-            tagged = tagged or getattr(event, "tag", None) is not None
-            merged = merged or (isinstance(event, yaml.ScalarEvent) and event.style is None and event.value == "<<")
-    except Exception:  # noqa: BLE001 -- what won't parse is neither plain nor settled
-        return True, True
-    return tagged, merged
+        return any(getattr(event, "tag", None) is not None for event in yaml.parse(head, Loader=_no_alias_loader()))
+    except Exception:  # noqa: BLE001 -- what won't parse is not settled
+        return True
 
 
 # RecordMeta's json tags (a2a/memory/types.go; a test holds the two equal).
@@ -1141,11 +1137,6 @@ def record_roots(git: Git) -> tuple[list[str], bool]:
         if clean and clean != "." and ".." not in clean and clean not in roots:
             roots.append(clean)
     return roots or ["knowledge"], False
-
-
-# Plain scalar text that sigs.k8s.io/yaml may read as something other than that text: anything
-# number-led, .inf and .nan, and YAML 1.1's bool and null words. A quoted one is text to both, but the loader
-# here can't tell them apart, so either counts as uncertain.
 
 
 def strip_knowledge_leaf(root: str) -> str:
@@ -1468,7 +1459,7 @@ class RecordSet:
         escape), every id is."""
         self.uncertain.update(id_.upper() for id_ in re.findall(RECORD_ID_IN_TEXT_RE.pattern, path.rsplit("/", 1)[-1], re.I))
         parsed = record_meta(text)
-        if isinstance(parsed, dict) and not _yaml_marks(_frontmatter_head(text))[0]:
+        if isinstance(parsed, dict) and not _yaml_tagged(_frontmatter_head(text)):
             # It loads: the ids are in its scalars as the parser decodes them (escapes and all), read from
             # the events so a value a merge key brings in counts too, though the loader drops it.
             scalars = _yaml_scalars(_frontmatter_head(text))

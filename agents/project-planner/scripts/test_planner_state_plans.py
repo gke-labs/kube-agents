@@ -772,6 +772,7 @@ class TheValidatorAgrees(unittest.TestCase):
         tags = [re.fullmatch(r'[A-Z]\w* +[^`]+`json:"([a-z_]+)(?:,omitempty)?" yaml:"\1(?:,omitempty)?"`', field) for field in fields]
         self.assertTrue(all(tags), [field for field, tag in zip(fields, tags) if not tag])
         self.assertEqual(ps.RECORD_META_KEYS, tuple(tag.group(1) for tag in tags))
+        self.assertEqual(ps._FM_KNOWN, set(ps.RECORD_META_KEYS))
 
 
 def given(plans=None, **over):
@@ -948,6 +949,16 @@ class AnIntentRootGitCantTakeIsLeftOut(unittest.TestCase):
                 files, left_out = ps.plan_files(ps.Git(repo.root, "HEAD", ps.time.monotonic() + 60))
                 self.assertEqual(files, [PLAN_PATH])
                 self.assertGreaterEqual(left_out, 1)
+
+    def test_a_path_no_argv_can_carry_reads_as_unreadable(self):
+        # intent.yaml's one shape refuses such a root before git is asked, so the guard is held here directly.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Repo(Path(tmp))
+            repo.commit({PLAN_PATH: plan_text()}, NOW)
+            git = ps.Git(repo.root, "HEAD", ps.time.monotonic() + 60)
+            for bad in ("a\0b", "x\ud800"):
+                with self.subTest(path=bad):
+                    self.assertIsNone(git.read(bad))
 
 
 class TheGitReadsAreNotRepeated(unittest.TestCase):
