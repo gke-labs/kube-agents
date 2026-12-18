@@ -1157,8 +1157,8 @@ What a reviewer should weigh, stated without softening:
    gets the install's Slack, Google Chat, Discord and Teams conversations, whoever's, most
    recently active first, at most 100 a page with `more`. A channel conversation's row has a
    stable id (an HMAC of the conversation key under the install salt, so no channel, thread or
-   space id), the platform, the kind and its exact last activity, and a title only for an open
-   channel or space. Direct conversations (DMs, and group DMs an adapter placed as one) get no
+   space id), the platform, the kind and its exact last activity, and no title for now (below).
+   Direct conversations (DMs, and group DMs an adapter placed as one) get no
    rows of their own by default: each platform gets one `dm` row with an id fixed per platform,
    their `count`, and the latest one's activity to the hour. Both are frozen once per UTC hour.
    The first read of the hour computes them: the count is of direct conversations whose record
@@ -1183,11 +1183,20 @@ What a reviewer should weigh, stated without softening:
    in no row and no count until a turn places it. The gateway's `aggregateDirectChats`
    switch, on until that is decided, can list them one by one instead, each with an id that
    changes daily and its time to the UTC day; such rows can still be followed from day to day by
-   their times. No row carries a key, a requester, a turn count or text other than a title, and
-   none can be opened: `conversation` and `transcript` still take only a console conversation the
+   their times. No row carries a key, a requester, a turn count or any text, and none can be
+   opened: `conversation` and `transcript` still take only a console conversation the
    asker owns.
 
-   The title is stored on the conversation's record from its first ask that started a task
+   **Channel rows are listed without titles for now**, and no turn stores one: titles wait for a
+   design that confirms a channel's openness at read time. The open state the gateway reads off
+   its records rests on the newest evidence it holds, and evidence that is lost (a record deleted
+   or reaped, a turn delivered late) can leave a channel made private reading open. A title an
+   earlier build stored stays on its record, unlisted. The gateway's `titleOpenChannels` switch
+   holds titles off; everything in the rest of this item is the title machinery behind it, kept
+   and tested with titles on, and none of it runs while the switch is off. The places the
+   adapters read (below) are still recorded on each turn.
+
+   With titles on, the title is stored on the conversation's record from its first ask that started a task
    (not a click or a message action), through the Slack thread title's sanitizer. An ask that the
    answer scrubber touches gives no title, nor does one holding a long token of mixed case and
    digits, every combining mark (nonspacing, spacing and enclosing) taken out first; a later

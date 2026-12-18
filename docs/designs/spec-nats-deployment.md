@@ -552,9 +552,10 @@ Eleven KV buckets ride the same JetStream deployment:
 - `runtime-state` - which agents are alive, what is in flight. Runtime state does not
   belong in git, and this is where it goes instead.
 - `session-state` - the gateway's session registry (session key, `contextId`, current
-  pod, roster, the active task's bounded ask echo and a chat conversation's stored title,
-  a prefix of its first ask kept for the record's life - user content, deliberately; the
-  gateway design owns the content-vs-identifier rule), and under `refused.<backend>.` the
+  pod, roster, the active task's bounded ask echo and room for a chat conversation's title,
+  a prefix of its first ask kept for the record's life, which no turn stores while channel
+  titles are off - user content, deliberately; the gateway design owns the
+  content-vs-identifier rule), and under `refused.<backend>.` the
   home posts the chat.notify route refused for want of a home channel (agent output, bounded
   in count and age; the gateway design's "Proactive posts"), and under
   `console.chats-direct.<platform>.<hour>` the console's hourly direct-chat aggregate (a count
