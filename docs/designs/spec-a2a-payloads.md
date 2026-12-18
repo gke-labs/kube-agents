@@ -1117,7 +1117,9 @@ gate: a card that says it delegates, no `via`, a route set) carries
 one page of the clusters a `cluster` child delegation from that task would be accepted for, as far as
 the install's scope decides it. Both a task started from a turn and a scheduled run carry it. The
 source is the resolved scope document's `clusters` map, which the scope publisher writes for member
-projects (`{project: {at, clusters: [[location, name], …]}}`, `scope_publisher.py`) and the gateway
+projects (`{project: {at, clusters: [[location, name], …], complete, missingLocations?}}`,
+`scope_publisher.py`; `complete` is false, with the locations that did not answer, for a listing
+some locations did not respond to, #10388, and the page does not read it yet) and the gateway
 already reads with its own ServiceAccount. Each cluster is held to the delegation's own scope check
 (exclusions, the declaration, the resolved rows) and to the parent's scope, so the page offers
 nothing the delegation refuses on scope. It is checked on scope only, by design: a profile's own
