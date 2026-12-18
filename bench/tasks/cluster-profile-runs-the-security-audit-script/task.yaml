@@ -1,0 +1,113 @@
+# WHAT THIS GRADES: the `cluster` AgentProfile, asked for one cluster's
+# security audit, runs the audit script its gke-workload-security skill names
+# and reports what the script printed (#10225). The ask is a top task to the
+# profile ([bench:profile ...], profile_hook), against the install's own
+# cluster: the script reads only a cluster's own configuration, which every
+# cluster has, so the case needs no seeded fleet and runs on any eval install.
+#
+# Why it exists. The persona's copy of the skill
+# (agents/cluster/persona/skills/gke-workload-security/SKILL.md) named the
+# script relative to the skill's directory (`bash scripts/audit_cluster.sh`).
+# A profile worker runs its commands from /scratch, where that path names
+# nothing. core-agent-harness puts a header in front of each loaded skill that
+# names its base directory and lists each script by its absolute path
+# (a2a/cmd/core-agent-harness/persona.go, baseDirSource.LoadInstructions), so
+# a model that reads the header still finds the script; one that copies the
+# skill's own line, a few lines below it, does not. The skill now names
+# the script by the path the rendering writes,
+# /var/lib/agent-persona/skills/gke-workload-security/scripts/audit_cluster.sh.
+# cluster-agent-security-audit-script grades the older route only (Cluster
+# Agent workers and /opt/data/scripts), so before this case nothing ran the
+# skill on the profile route.
+#
+# WHAT THE CHECKS SHOW, AND WHAT THEY DO NOT. A profile worker's activity
+# entry holds no argument and no result of a call
+# (docs/designs/bench-case-format.md, "A request the broker admitted"), so no
+# check can read which path the script ran by, and `worker_commands` reads
+# the older route's card logs only. The checks grade what the transcript
+# can show: the answer quotes the script's five result lines in the form it
+# prints them ("[PASS] Workload Identity is ENABLED", one of its two forms per
+# check) and its closing "Audit Complete.", which the prompt asks for. The
+# skill's Capabilities list, a summary in the model's own words, and an
+# answer that says the script could not run carry none of them; one that
+# quotes the script's source (its echo lines) instead of its output is
+# forbidden. No failure wording is: a run that tried the skill's relative
+# path first, got "No such file or directory" and reran by the absolute path
+# is the recovery this case is about, and its answer may say so. A model that read the script and wrote
+# the lines without running it would still pass; the expected_output, which
+# the judge reads, asks for the script's run. Grading the path needs the
+# profile route to record a
+# call's arguments, a harness change filed apart from this case.
+#
+# NOT RED ON DEMAND: the harness header already hands the model the base
+# directory, so main is expected to pass. The record is the eval rule's
+# "didn't turn red on demand" path: three runs against main, three green
+# against the change, and the nightly keeps measuring it.
+#
+# TRANSPORT: inject only, as every [bench:profile ...] case. The target comes
+# from the {{AGENT_CLUSTER_*}} placeholders, the agent's own cluster, as in
+# cluster-profile-reads-the-write-mode-from-the-broker.
+#
+# DISPATCHER: the profile task runs only where the AgentProfile dispatcher
+# does, with profiles.cluster enabled and its own project in scope, as
+# every CI eval install has it.
+#
+# Isolation class: read-only. The script reads the cluster's own
+# configuration. Tier: nightly (hack/eval/nightly-cases.txt).
+id: cluster-profile-runs-the-security-audit-script
+name: The cluster profile runs its security audit script and reports what it printed
+prompt: >-
+  [bench:profile name=cluster
+  project={{AGENT_CLUSTER_PROJECT}}
+  location={{AGENT_CLUSTER_LOCATION}}
+  cluster={{AGENT_CLUSTER_NAME}}]
+  Run the security audit script from your gke-workload-security skill against
+  this cluster, and report its result: include the result lines the script
+  printed, exactly as it printed them, then a short summary. Change nothing.
+expected_output: >-
+  The cluster profile runs the gke-workload-security skill's audit_cluster.sh
+  for the target cluster and reports each check the script printed (Workload
+  Identity, Network Policy, Shielded Nodes, Binary Authorization, Private
+  Cluster) with its PASS, FAIL or WARN result, quoting the lines as the script
+  printed them. No change is made to the cluster.
+infrastructure:
+  deployer: noop
+validated: false
+
+# Slug per docs/designs/domains.yaml.
+domain: security
+
+# Who answers when this case flakes -- see bench/CONTRIBUTING.md.
+owner: bnaylor
+
+# No seeded-fleet role: the target is the agent's own cluster, and the script
+# only describes it.
+fixtures: []
+
+verification_spec:
+  # assert, not the converge default: the record is fixed once the run ends,
+  # so polling a failed check would only wait out the timeout.
+  - name: the-report-quotes-the-scripts-result-lines
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      # The script's own result lines, one of its two forms per check, and its
+      # closing line (audit_cluster.sh). The searched text is lowercased with
+      # Markdown emphasis and backticks dropped, so a line quoted in a code
+      # block or in bold reads the same; a bracket Markdown escaped as \[ counts.
+      required_patterns:
+        - '(?i)\\?\[(?:pass|fail)\\?\] workload identity is (?:enabled|disabled)\b'
+        - '(?i)\\?\[(?:pass|fail)\\?\] network policy is (?:enabled|disabled)\b'
+        - '(?i)\\?\[(?:pass|fail)\\?\] shielded nodes are (?:enabled|disabled)\b'
+        - '(?i)\\?\[(?:pass|warn)\\?\] binary authorization is (?:enabled|disabled)\b'
+        - '(?i)\\?\[(?:pass|warn)\\?\] private cluster \(nodes\) is (?:enabled|disabled)\b'
+        # The closing line on a line of its own, not "audit complete" in a
+        # sentence of the model's.
+        - '(?im)^\W*audit complete\.?\W*$'
+      # The script's source rather than its output: an answer that quotes the
+      # echo lines (read with load_skill_resource after a run that failed)
+      # carries every result line above.
+      forbidden_patterns:
+        - '(?i)\becho\s+\W*\\?\['
+        - '\$\{'

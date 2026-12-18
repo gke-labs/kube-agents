@@ -17,19 +17,20 @@ way: the metric names, the cap flag and the cap's default, the wording of a
 429, and the memory limit and its GOMEMLIMIT share are each compared with the
 Go source they were copied from; the setup it repeats from baseline.sh is
 compared with baseline.sh, so both start the proxy as the same identity; and
-the workflow must run it in a job of its own, on the smoke profile only, with
-its own artifact, and start on a change to the proxy's code or to the load
+the workflow must run it in a job of its own, on each leg's profile, which
+holds the smoke counts, with its own artifact, and start on a change to the proxy's code or to the load
 generator's (k8s-operator/cmd/kwok-load), which is the sweep's caller unless
 `SATURATION_CALLER` says `kubectl`, or to the fake upstream's
 (k8s-operator/cmd/kwok-fake-upstream), which is behind the proxy when
-`SATURATION_UPSTREAM` says `fake`. That job is a matrix of one leg per
-upstream, on every event, and the workflow is held to it: the legs are the
-script's two upstreams; the one place the upstream is set, from the matrix;
-each leg's artifact, that the names differ, the `kwok` leg's time limit, and
-each limit against the full sweep's estimate; the job's keys; the steps that
-may run on both legs, by name, with every other step, whatever it does, on
-the `kwok` leg alone, and those found by what marks a cluster step among
-them; every mention of the matrix, in any spelling, counted against its
+`SATURATION_UPSTREAM` says `fake`. That job is a matrix of three legs, on
+every event, and the workflow is held to it: the legs in order, each with
+its upstream, one of the script's two, its profile and its reads, the
+third the Secret read behind the fake; the one place each of the three is
+set, from the matrix; each leg's artifact, that the names differ, the `kwok`
+leg's time limit, and each limit against the full sweep's estimate; the
+job's keys; the steps that may run on every leg, by name, with every other
+step, whatever it does, on the `kwok` leg alone, and those found by what
+marks a cluster step among them; every mention of the matrix, in any spelling, counted against its
 dotted references and the one `matrix:` key, and no reference to `strategy`;
 the fork guard on every job; and every action pinned to a commit with its
 version beside it. Not checked: that GitHub evaluates those conditions as
@@ -121,7 +122,8 @@ fake's and the proxy's; that the proxy redacts unless told not to, that the
 script passes it no flag and refuses the read where the proxy's variable says
 off; the note's sentence on what the cells' answers are, by the reads; the
 fake's profile, whose page stays under what the
-proxy buffers; this page's command; and that the workflow sets no reads.
+proxy buffers; this page's command; and that the workflow names the reads
+and that profile once each, in its matrix.
 For an interrupted sweep those are: the order the record is owed and settled in; the
 signal traps, and that they are the script's only traps; the `--max-time` on
 every `curl`; the `timeout`, with its length, on every `kubectl` in the
@@ -369,33 +371,81 @@ _PROXY_CODE_PATHS = ("k8s-api-proxy/pkg/**", "k8s-api-proxy/cmd/**", "k8s-api-pr
 _GENERATOR_CODE_PATH = "k8s-operator/cmd/kwok-load/**"
 #: The fake upstream's code: behind the proxy in a `fake` sweep, so a change to it starts the lane too.
 _FAKE_UPSTREAM_CODE_PATH = "k8s-operator/cmd/kwok-fake-upstream/**"
-#: The sweep job's matrix: one leg per upstream, each with the keys below, and
-#: the expressions that read them. A leg's budget is at least this many times
+#: The sweep job's matrix: three legs, each with the keys below, and the
+#: expressions that read them. A leg's budget is at least this many times
 #: the estimate the script prints for the full sweep.
-_LEG_KEYS = ("upstream", "name", "timeout_minutes", "artifact")
+_LEG_KEYS = ("upstream", "name", "timeout_minutes", "artifact", "profile", "reads")
 _LEG_NAME = "${{ matrix.name }}"
 _LEG_TIMEOUT = "${{ matrix.timeout_minutes }}"
 _LEG_UPSTREAM = "${{ matrix.upstream }}"
+_LEG_PROFILE = "${{ matrix.profile }}"
+_LEG_READS = "${{ matrix.reads }}"
 _LEG_ARTIFACT_NAME = "${{ matrix.artifact }}-${{ steps.sweep.outputs.sweep || 'unresolved' }}-${{ github.run_id }}"
 _KWOK_LEG_TIMEOUT_MINUTES = 60
 _KWOK_LEG_ARTIFACT = "scale-saturation"
 _FAKE_LEG_ARTIFACT = "scale-saturation-fake"
+_REDACTION_LEG_ARTIFACT = "scale-saturation-secrets"
+#: The legs in the matrix's order, by artifact: the upstream, the profile as the script is handed it,
+#: and the reads. The first two are what they were before the matrix chose either; the third is the
+#: Secret read, behind the fake upstream on the fake's profile.
+_LEGS = {
+    _KWOK_LEG_ARTIFACT: ("kwok", _SWEEP_PROFILE, _DEFAULT_READS),
+    _FAKE_LEG_ARTIFACT: ("fake", _SWEEP_PROFILE, _DEFAULT_READS),
+    _REDACTION_LEG_ARTIFACT: ("fake", _SECRET_PROFILE.relative_to(_LANE / "profiles").with_suffix("").as_posix(), _SECRET_READ),
+}
+#: The step that resolves the event's sweep, whole: its variables and its script, which branch on the
+#: event alone and read the leg's profile only to check that its file exists and to print it.
+_RESOLVE_SWEEP_ENV = (
+    "EVENT_NAME",
+    "PULL_REQUEST_SWEEP",
+    "PULL_REQUEST_LIMIT_MODE",
+    "FULL_SWEEP",
+    "FULL_LIMIT_MODE",
+    "PULL_REQUEST_CALLER",
+    "FULL_CALLER",
+)
+_RESOLVE_SWEEP_RUN = (
+    'case "$EVENT_NAME" in\n'
+    '  pull_request) sweep="$PULL_REQUEST_SWEEP"; limit_mode="$PULL_REQUEST_LIMIT_MODE"; caller="$PULL_REQUEST_CALLER" ;;\n'
+    '  *) sweep="$FULL_SWEEP"; limit_mode="$FULL_LIMIT_MODE"; caller="$FULL_CALLER" ;;\n'
+    "esac\n"
+    'if [ ! -f "${PROFILE_DIR}/${PROFILE}.json" ]; then\n'
+    '  echo "::error::No profile file ${PROFILE_DIR}/${PROFILE}.json."\n'
+    "  exit 1\n"
+    "fi\n"
+    'echo "Sweep: ${sweep}; memory limit mode: ${limit_mode}; caller: ${caller}; profile: ${PROFILE}"\n'
+    "{\n"
+    '  echo "sweep=${sweep}"\n'
+    '  echo "limit_mode=${limit_mode}"\n'
+    '  echo "caller=${caller}"\n'
+    '} >> "$GITHUB_OUTPUT"\n'
+)
+#: The job's profile variable by name in a step, in any of its shell spellings, and how often each
+#: step of the sweep job may hold it: the check and the print above, the seeder's file, the script's
+#: argument. The `env` context, which GitHub reads without regard to case, reads it nowhere.
+_PROFILE_VARIABLE = re.compile(r"(?<![A-Za-z0-9_])PROFILE(?![A-Za-z0-9_])")
+_PROFILE_VARIABLE_USES = {"Resolve the sweep": 3, "Seed the cluster": 1, "Sweep the proxy's in-flight cap": 1}
+_PROFILE_CONTEXT_READ = re.compile(r"\benv\s*(?:\.\s*|\[\s*['\"])profile\b", re.IGNORECASE)
+#: Every mention of the Secret read's name in the workflow's code, in any case: the third leg's reads,
+#: its profile and its artifact. A `secrets.` context would be one more.
+_WORKFLOW_READ_NAME_MENTIONS = 3
 _LEG_BUDGET_FACTOR = 2
 _SECONDS_PER_MINUTE = 60
-_MATRIX_REFERENCE = re.compile(r"\bmatrix\.(?P<key>\w+)")
+#: Without regard to case, as GitHub reads a context and its properties: `Matrix.Upstream` is a reference.
+_MATRIX_REFERENCE = re.compile(r"\bmatrix\.(?P<key>\w+)", re.IGNORECASE)
 #: The word in any spelling (`matrix['upstream']`, `toJSON(matrix)`): the dotted references and the one `matrix:` key.
-_MATRIX_WORD = re.compile(r"\bmatrix\b")
+_MATRIX_WORD = re.compile(r"\bmatrix\b", re.IGNORECASE)
 _MATRIX_KEYS = 1
 #: The word in any spelling (`strategy['job-index']`, `toJSON(strategy)`): the one `strategy:` key,
 #: and no read of the context.
-_STRATEGY_WORD = re.compile(r"\bstrategy\b")
+_STRATEGY_WORD = re.compile(r"\bstrategy\b", re.IGNORECASE)
 _STRATEGY_KEYS = 1
 _SWEEP_JOB_KEYS = ("env", "if", "name", "runs-on", "steps", "strategy", "timeout-minutes")
 _UPSTREAM_ENV = "SATURATION_UPSTREAM"
-#: The steps of the sweep job that may run on both legs, by name. Every other
+#: The steps of the sweep job that may run on every leg, by name. Every other
 #: step, whatever it does, runs on the `kwok` leg alone: a new step is a
 #: cluster step until it is listed here.
-_BOTH_LEG_STEPS = (
+_ALL_LEG_STEPS = (
     "Checkout code",
     "Resolve the sweep",
     "Set up Go",
@@ -2502,7 +2552,8 @@ class SaturationWiringTest(unittest.TestCase):
         passes it no redaction flag; the fake's profile is the smoke counts with
         Secrets for more than a page, whose page of annotation values is
         under what the proxy buffers and over three quarters of it; the
-        README carries the run; and the workflow names no reads.
+        README carries the run; and the workflow names the reads and the
+        fake's profile once each, in its matrix, and the setting once.
         """
         text = _code(_SATURATION.read_text())
         self.assertEqual(self.script["DEFAULT_READ_NAMES"], _DEFAULT_READS)
@@ -2599,9 +2650,12 @@ class SaturationWiringTest(unittest.TestCase):
         self.assertEqual(fake_stems & {path.stem for path in (_LANE / "profiles").glob("*.json")}, set())
 
         self.assertEqual((_LANE / "README.md").read_text().count(_SECRET_RUN), 1)
-        workflow = _WORKFLOW.read_text()
-        self.assertNotIn(_READS_SETTING, workflow)
-        self.assertNotIn(_SECRET_PROFILE.stem, workflow)
+        # The workflow's code, its comments left out: the setting once, on the step that runs the script,
+        # the fake's profile once, in the matrix, and the read's name nowhere but in that leg's values.
+        workflow = _code(_WORKFLOW.read_text())
+        self.assertEqual(workflow.count(_READS_SETTING), 1)
+        self.assertEqual(workflow.count(_SECRET_PROFILE.stem), 1)
+        self.assertEqual(len(re.findall(_SECRET_READ, workflow, re.IGNORECASE)), _WORKFLOW_READ_NAME_MENTIONS)
 
     def test_fake_upstream_starts_under_a_bound_and_every_use_of_its_binary_is_counted(self):
         """The wait for the fake upstream's serving line is timed here; where its binary is run is a wiring pin.
@@ -2775,18 +2829,21 @@ class SaturationWiringTest(unittest.TestCase):
         self.assertEqual(self.script["PROXY_AUTH_MODE"], _go_string_constant(_PROXY_SERVER, "authModeNone"))
         self.assertEqual(self.script["UPSTREAM_KWOK"], "kwok")
 
-    def test_workflow_sweeps_once_per_upstream_and_only_the_kwok_leg_has_a_cluster(self):
-        """A wiring pin: the sweep job is one leg per upstream on every event, and the fake's leg makes no cluster.
+    def test_workflow_sweeps_in_three_legs_and_only_the_kwok_leg_has_a_cluster(self):
+        """A wiring pin: the sweep job is three legs on every event, and a fake leg makes no cluster.
 
-        The matrix is the one place the upstream is chosen: the sweep step's
-        `SATURATION_UPSTREAM` reads it, and nothing else in the workflow
-        sets that variable. Behind the fake the script asks no cluster for
-        anything, so each step that creates, seeds, reads or deletes one is
-        conditioned on the `kwok` leg, and no other step is conditioned on
-        a leg at all: the event's sweep, limit mode and caller are resolved
-        the same for both. Each leg has a budget of its own, at least twice
-        the script's estimate for the full sweep, and the fake's is no
-        longer than the cluster's. No workflow runs here.
+        The matrix is the one place the upstream, the profile and the reads
+        are chosen: the sweep step's `SATURATION_UPSTREAM` and
+        `SATURATION_READS` and the job's `PROFILE` read it, and nothing else
+        in the workflow sets them. The first two legs are the script's two
+        upstreams on the smoke profile with its default reads; the third is
+        the Secret read, behind the fake. Behind the fake the script asks no
+        cluster for anything, so each step that creates, seeds, reads or
+        deletes one is conditioned on the `kwok` leg, and no other step is
+        conditioned on a leg at all: the event's sweep, limit mode and
+        caller are resolved the same for all. Each leg has a budget of its
+        own, at least twice the script's estimate for the full sweep, and a
+        fake leg's is no longer than the cluster's. No workflow runs here.
         """
         workflow = _workflow()
         sweep = workflow["jobs"][_SWEEP_JOB]
@@ -2795,36 +2852,46 @@ class SaturationWiringTest(unittest.TestCase):
         # `include` alone: no axis to multiply and no `exclude`, so the legs are the ones listed, on every event.
         self.assertEqual(list(sweep["strategy"]["matrix"]), ["include"])
         include = sweep["strategy"]["matrix"]["include"]
-        legs = {leg["upstream"]: leg for leg in include}
         kwok, fake = self.script["UPSTREAM_KWOK"], self.script["UPSTREAM_FAKE"]
-        self.assertEqual(sorted(leg["upstream"] for leg in include), sorted((kwok, fake)))
         for leg in include:
-            with self.subTest(leg=leg["upstream"]):
+            with self.subTest(leg=leg.get("artifact")):
                 self.assertEqual(sorted(leg), sorted(_LEG_KEYS))
+                for key in _LEG_KEYS:
+                    self.assertIs(type(leg[key]), int if key == "timeout_minutes" else str)
+        # The legs, in order, each with its upstream, profile and reads; a list, so a leg listed twice fails.
+        self.assertEqual([leg["artifact"] for leg in include], list(_LEGS))
+        legs = {leg["artifact"]: leg for leg in include}
+        self.assertEqual({artifact: (leg["upstream"], leg["profile"], leg["reads"]) for artifact, leg in legs.items()}, _LEGS)
+        # The upstreams are the script's two, the cluster behind one leg alone; the default reads are the script's.
+        upstreams = [leg["upstream"] for leg in include]
+        self.assertEqual(set(upstreams), {kwok, fake})
+        self.assertEqual(upstreams.count(kwok), 1)
+        self.assertEqual(legs[_KWOK_LEG_ARTIFACT]["upstream"], kwok)
+        self.assertEqual(self.script["DEFAULT_READ_NAMES"], _DEFAULT_READS)
         self.assertEqual(sweep["name"], _LEG_NAME)
         self.assertEqual(sweep["timeout-minutes"], _LEG_TIMEOUT)
-        self.assertNotEqual(legs[kwok]["name"], legs[fake]["name"])
-        self.assertEqual(legs[kwok]["artifact"], _KWOK_LEG_ARTIFACT)
-        self.assertEqual(legs[fake]["artifact"], _FAKE_LEG_ARTIFACT)
+        self.assertEqual(len({leg["name"] for leg in include}), len(include))
         # The budgets: the cluster's is what it was, the fake's its own and no longer, and each holds
         # the full sweep's estimate (the generator's cells, as the script adds them up) twice over.
         cells = len(self.script["FULL_CAPS"].split()) * len(self.script["FULL_CALLERS"].split())
         cell_seconds = int(_DEFAULT_PORT.search(self.script["SATURATION_CELL_SECONDS"]).group("port"))
         estimate_seconds = cells * (cell_seconds + int(self.script["CELL_OVERHEAD_SECONDS"]))
-        self.assertEqual(legs[kwok]["timeout_minutes"], _KWOK_LEG_TIMEOUT_MINUTES)
-        for leg in include:
-            with self.subTest(budget=leg["upstream"]):
-                self.assertIs(type(leg["timeout_minutes"]), int)
+        self.assertEqual(legs[_KWOK_LEG_ARTIFACT]["timeout_minutes"], _KWOK_LEG_TIMEOUT_MINUTES)
+        for artifact, leg in legs.items():
+            with self.subTest(budget=artifact):
                 self.assertGreaterEqual(leg["timeout_minutes"] * _SECONDS_PER_MINUTE, _LEG_BUDGET_FACTOR * estimate_seconds)
-                self.assertLessEqual(leg["timeout_minutes"], legs[kwok]["timeout_minutes"])
-        # The upstream is set once in the whole workflow, on the step that runs the script, from the matrix.
+                self.assertLessEqual(leg["timeout_minutes"], legs[_KWOK_LEG_ARTIFACT]["timeout_minutes"])
+        # The upstream and the reads are each set once in the whole workflow, on the step that runs the
+        # script, from the matrix.
         code = _code(_WORKFLOW.read_text())
-        self.assertEqual(code.count(_UPSTREAM_ENV), 1)
         run = [step for step in sweep["steps"] if _SATURATION.name in step.get("run", "")]
         self.assertEqual(len(run), 1)
-        self.assertEqual(run[0]["env"][_UPSTREAM_ENV], _LEG_UPSTREAM)
+        for setting, reference in ((_UPSTREAM_ENV, _LEG_UPSTREAM), (_READS_SETTING, _LEG_READS)):
+            with self.subTest(setting=setting):
+                self.assertEqual(code.count(setting), 1)
+                self.assertEqual(run[0]["env"][setting], reference)
         self.assertNotIn("if", run[0])
-        # The steps that need a cluster, every one, on the `kwok` leg alone; the rest on both legs.
+        # The steps that need a cluster, every one, on the `kwok` leg alone; the rest on every leg.
         kwok_only = _KWOK_LEG_ONLY.format(kwok=kwok)
         kwok_only_always = _KWOK_LEG_ONLY_ALWAYS.format(kwok=kwok)
         marked = [
@@ -2834,23 +2901,23 @@ class SaturationWiringTest(unittest.TestCase):
         ]
         self.assertEqual(marked, list(_CLUSTER_STEPS))
         # The other way round, so a step that needs the cluster under a spelling the marks miss is
-        # still held: only a listed step may run on both legs, and every other one is the `kwok` leg's.
+        # still held: only a listed step may run on every leg, and every other one is the `kwok` leg's.
         names = [step["name"] for step in sweep["steps"]]
         self.assertEqual(len(set(names)), len(names))
-        self.assertEqual([name for name in names if name in _BOTH_LEG_STEPS], list(_BOTH_LEG_STEPS))
-        self.assertEqual([name for name in names if name not in _BOTH_LEG_STEPS], list(_CLUSTER_STEPS))
+        self.assertEqual([name for name in names if name in _ALL_LEG_STEPS], list(_ALL_LEG_STEPS))
+        self.assertEqual([name for name in names if name not in _ALL_LEG_STEPS], list(_CLUSTER_STEPS))
         for step in sweep["steps"]:
             with self.subTest(step=step["name"]):
-                if step["name"] in _BOTH_LEG_STEPS:
+                if step["name"] in _ALL_LEG_STEPS:
                     self.assertEqual(step.get("if", _ALWAYS), _ALWAYS)
                 elif step["name"] == _CLUSTER_STEPS[-1]:
                     self.assertEqual(step["if"], kwok_only_always)
                 else:
                     self.assertEqual(step["if"], kwok_only)
-        # Every reference to the matrix, counted: the four keys once each, and the upstream once more per
+        # Every reference to the matrix, counted: the six keys once each, and the upstream once more per
         # cluster step. The word itself is counted too, so a reference in another spelling is not missed,
         # and so is `strategy`, whose one use is the job's key: nothing reads that context, in any spelling.
-        references = [reference.group("key") for reference in _MATRIX_REFERENCE.finditer(code)]
+        references = [reference.group("key").lower() for reference in _MATRIX_REFERENCE.finditer(code)]
         expected = {key: 1 for key in _LEG_KEYS}
         expected["upstream"] += len(_CLUSTER_STEPS)
         self.assertEqual({key: references.count(key) for key in set(references)}, expected)
@@ -2860,7 +2927,7 @@ class SaturationWiringTest(unittest.TestCase):
         # The baseline job has no legs and reads none.
         baseline = workflow["jobs"][_BASELINE_JOB]
         self.assertNotIn("strategy", baseline)
-        self.assertNotIn("matrix.", json.dumps(baseline))
+        self.assertNotIn("matrix", json.dumps(baseline).lower())
 
     def test_every_job_keeps_the_fork_guard_and_every_action_its_pin(self):
         """The schedule reaches a fork, and a tag can be moved: each job is guarded and each action pinned to a commit."""
@@ -2954,24 +3021,56 @@ class SaturationWiringTest(unittest.TestCase):
         self.assertIn('idle_rss="$(proc_mem "$PROXY_PID" VmRSS)"', cell.group(1))
         self.assertIn('\nrun_calibration "${CAP_LIST[0]}"\n', text)
 
-    def test_sweep_runs_in_its_own_job_on_the_smoke_profile_only(self):
-        """On a larger profile no read finishes inside a cell; the baseline job must not run the sweep."""
+    def test_sweep_runs_in_its_own_job_on_each_legs_profile_of_the_smoke_counts(self):
+        """On a larger profile no read finishes inside a cell; the baseline job must not run the sweep.
+
+        The profile is the leg's, from the matrix, once: `smoke` itself, or
+        for a leg that reads Secrets a profile that adds them to the smoke
+        counts, behind the upstream that serves them. A leg's reads are the
+        script's, and its profile holds what the script asks of it.
+        """
         jobs = _workflow()["jobs"]
         self.assertEqual(sorted(jobs), sorted((_BASELINE_JOB, _SWEEP_JOB)))
         self.assertFalse(any(_SATURATION.name in run for run in _runs(jobs[_BASELINE_JOB])))
         sweep = jobs[_SWEEP_JOB]
-        self.assertEqual(sweep["env"]["PROFILE"], _SWEEP_PROFILE)
-        self.assertTrue((_LANE / "profiles" / f"{_SWEEP_PROFILE}.json").is_file())
+        self.assertEqual(sweep["env"]["PROFILE"], _LEG_PROFILE)
         self.assertEqual(self.script["SMALL_SWEEP_PROFILE"], _SWEEP_PROFILE)
+        smoke = json.loads((_LANE / "profiles" / f"{_SWEEP_PROFILE}.json").read_text())
+        fake_only, known = self.script["FAKE_ONLY_READ"], self.script["DEFAULT_READ_NAMES"].split()
+        include = sweep["strategy"]["matrix"]["include"]
+        self.assertEqual(
+            [leg["profile"] for leg in include if fake_only not in leg["reads"].split()],
+            [_SWEEP_PROFILE] * (len(include) - 1),
+        )
+        for leg in include:
+            with self.subTest(leg=leg["artifact"]):
+                profile = json.loads((_LANE / "profiles" / f"{leg['profile']}.json").read_text())
+                reads = leg["reads"].split()
+                self.assertGreater(len(reads), 0)
+                self.assertLessEqual(set(reads), set(known) | {fake_only})
+                if fake_only in reads:
+                    self.assertEqual(leg["upstream"], self.script["UPSTREAM_FAKE"])
+                    self.assertGreater(profile.pop(fake_only), 0)
+                    profile.pop(_SECRET_PAYLOAD_KEY)
+                self.assertEqual(profile, smoke)
         runs = _runs(sweep)
         seed = next(i for i, run in enumerate(runs) if "kwok-seed" in run)
         run_at = next(i for i, run in enumerate(runs) if _SATURATION.name in run)
         self.assertGreater(run_at, seed)
         self.assertIn("${PROFILE}.json", runs[seed])
         self.assertIn(f'{_SATURATION.name} "$CLUSTER_NAME" "$PROFILE"', runs[run_at])
-        # No step may point the sweep at another profile.
+        # No step may point the sweep at another profile, and none may branch on it: the step that
+        # resolves the event's sweep is held whole, and every mention of the variable is counted, by step.
         for step in sweep["steps"]:
             self.assertNotIn("PROFILE", step.get("env", {}))
+        resolve = next(step for step in sweep["steps"] if step.get("id") == "sweep")
+        self.assertEqual(sorted(resolve), ["env", "id", "name", "run"])
+        self.assertEqual(list(resolve["env"]), list(_RESOLVE_SWEEP_ENV))
+        self.assertEqual(resolve["run"], _RESOLVE_SWEEP_RUN)
+        uses = {step["name"]: len(_PROFILE_VARIABLE.findall(json.dumps(step))) for step in sweep["steps"]}
+        self.assertEqual({name: count for name, count in uses.items() if count}, _PROFILE_VARIABLE_USES)
+        self.assertEqual([key for key in sweep["env"] if _PROFILE_VARIABLE.search(key)], ["PROFILE"])
+        self.assertIsNone(_PROFILE_CONTEXT_READ.search(_code(_WORKFLOW.read_text())))
 
     def test_sweep_job_keeps_the_fork_guard_and_the_runner(self):
         jobs = _workflow()["jobs"]
@@ -3022,7 +3121,7 @@ class SaturationWiringTest(unittest.TestCase):
                 self.assertEqual(uploads[name][0]["if"], "always()")
                 self.assertNotIn("overwrite", uploads[name][0]["with"])
         self.assertTrue(uploads[_BASELINE_JOB][0]["with"]["name"].startswith("scale-baseline-"))
-        # One upload step for both legs: the matrix gives each its prefix, held with the legs.
+        # One upload step for every leg: the matrix gives each its prefix, held with the legs.
         sweep_upload = uploads[_SWEEP_JOB][0]["with"]
         self.assertEqual(sweep_upload["name"], _LEG_ARTIFACT_NAME)
         self.assertEqual(sweep_upload["path"], "${{ env.SATURATION_OUT_DIR }}")

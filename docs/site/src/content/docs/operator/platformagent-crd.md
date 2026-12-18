@@ -1855,9 +1855,17 @@ spec:
       - name: <built-in AgentSchedule>
         families: [proposal]
         setBy: admin@example.com
+        repositories:
+          - forge: github
+            host: github.com
+            path: <organisation>/<repository>
 ```
 
 `name` is the schedule's rendered name. `families` lists the write families the schedule asks for: `proposal` is the one family, and an empty list opts into nothing. `setBy` is the user name of the account that applies the entry, as the API server authenticates it. With Helm, that is the account that runs Helm. The list holds at most 64 entries and is separate from `overrides` and `destinations`: an entry neither suspends nor resumes a schedule.
+
+`repositories` lists the repositories that the schedule's unattended runs reach. Each item names three things. `forge` is the name of a forge that the PlatformAgent declares: the `name` of an entry of [`spec.integration.forges`](#specintegrationforges), or `github` where the PlatformAgent declares its forge with the `spec.integration.github` alias. The Helm chart renders one plain GitHub forge at github.com as that alias, so the name there is `github`, whatever name the values give the forge.
+
+`host` is the hostname of that forge; write it out also where the forge leaves its host to the provider's default. `path` is the repository's path on that host: two or more segments, such as an organisation and a name. An entry holds at most 32 repositories, and an entry with no list reaches no repository. The list gives no permit in this release.
 
 An entry gives no permit in this release. The operator cuts each entry to the families its built-in takes, and no built-in that ships takes one. So it copies nothing to the schedule's `spec.writes`, and nothing mints a write credential from the list.
 
@@ -1867,7 +1875,7 @@ The [`BuiltinSchedules`](#status) condition reports these with the reason `Unatt
 - a canary (`<name>-canary`);
 - a family the schedule's built-in does not take.
 
-The `kube-agents-unattended-writes` [admission policy](/kube-agents/reference/security-and-iam/#the-admission-policy-on-the-unattended-writes-list) holds `setBy`. It refuses a write that adds or changes an entry whose `setBy` is not the requester's user name, and the message names the entry, its `setBy` and the requester. An entry equal to the stored one passes for every requester, so a pipeline can send an unchanged list again. The web console can change no entry.
+The `kube-agents-unattended-writes` [admission policy](/kube-agents/reference/security-and-iam/#the-admission-policy-on-the-unattended-writes-list) holds `setBy`. It refuses a write that adds or changes an entry whose `setBy` is not the requester's user name, and the message names the entry, its `setBy` and the requester. An entry equal to the stored one passes for every requester, so a pipeline can send an unchanged list again. The policy compares `repositories` as one list: one item more or less, another value in an item, or another order of the items is a change of the entry. The web console can change no entry.
 
 The operator uses an entry only when it saw the entry arrive while that policy and its binding were in the cluster. Each time it reconciles the built-in schedules, it reads the policy and the binding and compares each one with the copy that the operator ships. It keeps a record in `status.unattendedWrites`: the version of the policy and of the binding that it read, and for each entry a digest and a mark, `checked` or `unchecked`. The record is `settled` when the operator read those versions for at least one minute. It copies only a `checked` entry to `spec.writes`.
 
@@ -1882,9 +1890,13 @@ An entry is `unchecked` when:
 - the policy or its binding changed, or was removed and applied again, between two passes of the operator. An upgrade to a release that changes the policy makes each entry `unchecked`;
 - the operator's record was lost, as after a rollback to a release before this field.
 
-A mark does not go back to `checked`. To use an `unchecked` entry, remove it, wait until the `BuiltinSchedules` condition does not name it and `status.unattendedWrites.settled` is true, and set it again from the account that `setBy` names. A change of the name, of `setBy` or of the families of an entry makes it a new entry for the record. The condition names each `unchecked` entry, and says why.
+A mark does not go back to `checked`. To use an `unchecked` entry, remove it, wait until the `BuiltinSchedules` condition does not name it and `status.unattendedWrites.settled` is true, and set it again from the account that `setBy` names. A change of the name, of `setBy`, of the families or of the repositories of an entry makes it a new entry for the record. The condition names each `unchecked` entry, and says why.
 
 A rollback to a release before this field applies the older CRD, and the first write of the `PlatformAgent` under it drops the stored list and the operator's record. After the next upgrade, remove each entry that is in the list, and set it again after `status.unattendedWrites.settled` is true.
+
+A rollback to a release that has the list and not `repositories` applies that release's CRD, which does not store the key. An entry has no repositories after the first write under it. After the next upgrade, set each entry again with its repositories.
+
+If only the operator image goes back, the CRD and the policy of the newer release stay in the cluster. The policy then refuses that operator's update of a `PlatformAgent` whose entry has repositories, and a delete of that `PlatformAgent` does not end. First remove `repositories` from each entry, from the account that `setBy` names, or remove the entry.
 
 A second admission policy, `kube-agents-unattended-writes-record`, holds the operator's record where the chart installs it. It refuses a status write of an account other than the operator's that adds, changes or removes `status.unattendedWrites`. The operator does not read this second policy; [its section](/kube-agents/reference/security-and-iam/#the-admission-policy-on-the-unattended-writes-list) says what it leaves out.
 
@@ -2099,15 +2111,23 @@ The operator only adds list entries to the `<agent>-gitops-state` ConfigMap: to 
 
 A `context` entry may not set `baseBranch`: the CRD refuses one, because a context repository is never written and its branch pin is the `ref` in the `<agent>-gitops-state` ConfigMap. The deprecated `github` alias has no place for a base, so pinning one takes `forges`/`repositories`.
 
-For each accepted `gitops` or `managed` repository that sets one, the operator adds an entry to `CREDENTIAL_PROXY_PINNED_BASES` in the credential broker's environment: a JSON array of `{"repository": "https://<host>/<path>", "branch": "<baseBranch>"}`, with the forge's canonical host (`github.com` for every GitHub spelling, `gitlab.com` for `www.gitlab.com`) and the path that forge reads, nested groups included on GitLab. With no base set the variable is not rendered.
+For each accepted `gitops` or `managed` repository that sets one, the operator adds an entry to the pinned-bases list: a JSON array of `{"repository": "https://<host>/<path>", "branch": "<baseBranch>"}`, with the forge's canonical host (`github.com` for every GitHub spelling, `gitlab.com` for `www.gitlab.com`) and the path that forge reads, nested groups included on GitLab.
+
+The operator writes the list to the `<agent>-credential-proxy-pinned-bases` ConfigMap as `pinned-bases.json` and mounts it read-only into the credential broker at `/etc/credential-proxy/pinned-bases.json`. `CREDENTIAL_PROXY_PINNED_BASES_FILE` in the broker's environment names the file, and `CREDENTIAL_PROXY_PINNED_BASES_SHA256` holds the SHA-256 of its content. The broker reads the file once, when it starts, and does not start if the file is missing, empty, holds no entry, does not parse, or does not hash to that value. With no base set there is no ConfigMap, and the broker gets neither the mount nor either variable; the operator deletes the ConfigMap when the last base is removed.
+
+The broker's environment also carries the list as `CREDENTIAL_PROXY_PINNED_BASES` while it is at most 64 KiB, for a broker image older than the operator, which reads only that variable. A longer list is in the file alone: the variable then holds a notice, which such an image refuses to start on. A later release drops the variable.
+
+A broker that is given the previous list, because its node has not yet received the changed ConfigMap, exits and restarts until it is given the current one. Its pod shows `CrashLoopBackOff` meanwhile, and its log names the start of the two digests.
+
+A ConfigMap holds 1 MiB. An entry is about 93 bytes and at most 486, so every list the CRD accepts fits. If a list were ever larger, the operator would leave the credential broker's Deployment as it is, record a `PinnedBasesOverLimit` Warning event on the PlatformAgent and fail the reconcile, and the running broker would keep the bases it has.
 
 The broker then refuses a pull request onto that repository that targets any other branch, a clone of it that names no branch checks the base out, and every pinned branch is refused a direct push on every repository. A repository is matched by host and path, so the same path on another host, or on another forge, is not pinned.
 
-The agent container and the shell sandbox get no copy, and `spec.deployment.env` can never set the variable. A `CREDENTIAL_PROXY_BASE_BRANCH` or `GITOPS_BASE_BRANCH` there still passes through: the broker refuses direct pushes to the branch it names but does not hold pull requests to it.
+The agent container and the shell sandbox get no copy, and `spec.deployment.env` can never set either variable. A `CREDENTIAL_PROXY_BASE_BRANCH` or `GITOPS_BASE_BRANCH` there still passes through: the broker refuses direct pushes to the branch it names but does not hold pull requests to it.
 
 The CRD schema holds the value to the branch names the broker accepts: up to 200 characters of letters, digits, `.`, `_`, `/` and `-`, starting with a letter or digit, not `HEAD`, with no `..`, `/.`, `//`, `@{` or `.lock/`, and no trailing `/`, `.` or `.lock`. A `refs/heads/` prefix is allowed, and what follows it must start with a letter or digit, not be `HEAD`, and not start with `refs/heads/` or `heads/`; a value may not start with `heads/`.
 
-So each base has one spelling, the one the broker targets and protects. Changing a base restarts the broker's pod and no other. The Helm chart key is `platformAgent.integration.repositories[].baseBranch`; because `helm upgrade` does not update CRDs, the chart refuses to render it against an installed CRD that lacks the field.
+So each base has one spelling, the one the broker targets and protects. Changing a base restarts the broker's pods and its exec tier's, and no other. The Helm chart key is `platformAgent.integration.repositories[].baseBranch`; because `helm upgrade` does not update CRDs, the chart refuses to render it against an installed CRD that lacks the field.
 
 ### `spec.integration.mcpServers`
 
