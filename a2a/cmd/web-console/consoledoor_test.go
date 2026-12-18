@@ -144,6 +144,30 @@ func TestADoorTurnToASilentGatewayEndsWithAClearError(t *testing.T) {
 	}
 }
 
+// A connection closed before the first frame (the door drained at
+// shutdown) is the door's failure, not a silent gateway: the page must not
+// blame an older or stopped gateway for it.
+func TestADoorTurnWhoseConnectionClosesIsNotASilentGateway(t *testing.T) {
+	s := startDoorServer(t)
+	d := testDoor(t, s.ClientURL())
+	d.firstFrame = 10 * time.Second
+	go func() {
+		time.Sleep(200 * time.Millisecond)
+		d.nc.Close()
+	}()
+	start := time.Now()
+	_, err := d.turn(context.Background(), "0123456789abcdef0123456789abcdef", "hello", "", func(string) {}, nil)
+	if err == nil || errors.Is(err, errConsoleDoorSilent) {
+		t.Fatalf("err = %v, want the connection's own error, not errConsoleDoorSilent", err)
+	}
+	if !errors.Is(err, nats.ErrConnectionClosed) {
+		t.Errorf("err = %v, want it to wrap nats.ErrConnectionClosed", err)
+	}
+	if took := time.Since(start); took > 5*time.Second {
+		t.Fatalf("the closed turn took %v, want it to end when the connection closed", took)
+	}
+}
+
 // With the console door on, a streamed turn goes to the gateway, not the
 // agent API door: its conversation is the page's session id less the
 // prefix, its status lines are status events, its answer the reply. Hermes

@@ -201,16 +201,18 @@ func (d *consoleDoor) turn(ctx context.Context, conversation, text, loginToken s
 			if ctx.Err() != nil {
 				return "", ctx.Err()
 			}
+			// Only a wait that ran out is the gateway's silence; a closed
+			// connection or a bad subscription is the door's own failure.
+			if !errors.Is(err, context.DeadlineExceeded) {
+				return "", fmt.Errorf("console door: %w", err)
+			}
 			if !seen {
 				return "", errConsoleDoorSilent
 			}
-			if errors.Is(err, context.DeadlineExceeded) {
-				if tick != nil {
-					tick()
-				}
-				continue
+			if tick != nil {
+				tick()
 			}
-			return "", fmt.Errorf("console door: %w", err)
+			continue
 		}
 		seen = true
 		var f consoleOutFrame
