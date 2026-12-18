@@ -1151,6 +1151,16 @@ What a reviewer should weigh, stated without softening:
    from before the origin field is shown to no one. No answer names a creator or a tier. A page
    holds at most 20 reports, each cut to 6KiB, read newest first by when the record was last
    written, from at most 500 records; `more` says records were left unread.
+   **Amended 12/18 (#10221):** `chats` is the route's one install-wide list. Anyone whose login
+   token the gateway checks gets the install's Slack, Google Chat, Discord and Teams
+   conversations, whoever's, as metadata alone, most recently active first, at most 100 a page
+   with `more`. A row has an opaque id (an HMAC of the conversation key under the install salt,
+   so no channel, thread or space id), the backend, `dm` or `group`, a group conversation's title
+   and the last activity. A DM is listed with its backend and time only. No row carries a key, a
+   requester, a turn count or text other than that title, and none can be opened: `conversation`
+   and `transcript` still take only a console conversation the asker owns. The title is stored on
+   a group conversation's record from its first ask that started a task, through the Slack thread
+   title's sanitizer, and never changes; a DM's record never gets one.
 9. **The agent's own tools and credentials do not change**, with one consequence to weigh. On an
    install whose role set lets the agent create pods on its own cluster, the agent could be
    steered into creating a pod with the product's label in the ingress gateway's namespace. That pod
