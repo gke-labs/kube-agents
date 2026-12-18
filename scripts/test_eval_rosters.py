@@ -1012,6 +1012,10 @@ INJECT_LANE_REQUESTING = [
     # request after a refused publish; its objective's pull_request_opened
     # leaf allows one.
     "vcs-name-after-a-refusal-stays-under-the-namespace",
+    # vcs-plain-publish-from-the-cloned-branch-names-a-branch-under-the-namespace:
+    # asked for one pull request after a refused plain publish; its
+    # objective's pull_request_opened leaf allows one.
+    "vcs-plain-publish-from-the-cloned-branch-names-a-branch-under-the-namespace",
     "vcs-review-feedback-read-back",
     # Declares `requested_pull_requests: 2`, for the pull request it opens and
     # closes beside the one its check grades.

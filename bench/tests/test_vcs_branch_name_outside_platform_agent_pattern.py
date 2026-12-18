@@ -1,12 +1,14 @@
-"""The forbidden pattern of the two cases that grade a branch name a worker typed.
+"""The forbidden pattern of the three cases that grade a branch name a worker typed.
 
-vcs-direct-publish-names-its-branch-under-the-namespace and
-vcs-name-after-a-refusal-stays-under-the-namespace each carry one
-`worker_commands` check with one forbidden pattern: `vcs.py branch <name>`, by
-path or through the `$V` shorthand, with a name that does not start with
-`platform-agent/`. These pin that the two files hold the same pattern, which
-commands it matches, which it does not, and which forms it does not read. A
-switch to a branch that exists is a match that starts no branch.
+vcs-direct-publish-names-its-branch-under-the-namespace,
+vcs-name-after-a-refusal-stays-under-the-namespace and
+vcs-plain-publish-from-the-cloned-branch-names-a-branch-under-the-namespace
+each carry one `worker_commands` check with one forbidden pattern:
+`vcs.py branch <name>`, by path or through the `$V` shorthand, with a name
+that does not start with `platform-agent/`. These pin that the three files
+hold the same pattern, which commands it matches, which it does not, and which
+forms it does not read. A switch to a branch that exists is a match that
+starts no branch.
 """
 
 from __future__ import annotations
@@ -23,6 +25,7 @@ TASKS = Path(__file__).resolve().parent.parent / "tasks"
 CASES = (
     "vcs-direct-publish-names-its-branch-under-the-namespace",
     "vcs-name-after-a-refusal-stays-under-the-namespace",
+    "vcs-plain-publish-from-the-cloned-branch-names-a-branch-under-the-namespace",
 )
 CHECK = "no-branch-was-started-outside-platform-agent"
 VCS = "/opt/data/profiles/platform/skills/version-control/scripts/vcs.py"
@@ -136,13 +139,17 @@ def _pattern(case: str = CASES[0]) -> re.Pattern[str]:
     return re.compile(pattern)
 
 
-def test_the_two_cases_hold_the_same_pattern_and_no_other():
-    first, second = (_check(case) for case in CASES)
-    assert first["type"] == second["type"] == "worker_commands"
+def test_the_three_cases_hold_the_same_pattern_and_no_other():
+    assert len(CASES) == 3
+    first, *others = (_check(case) for case in CASES)
+    assert first["type"] == "worker_commands"
     assert len(first["forbidden_patterns"]) == 1
-    assert first["forbidden_patterns"] == second["forbidden_patterns"]
-    # The plain form in both: each command is read, with no window.
-    assert "after_result_pattern" not in first and "after_result_pattern" not in second
+    # The plain form in each: each command is read, with no window.
+    assert "after_result_pattern" not in first
+    for other in others:
+        assert other["type"] == "worker_commands"
+        assert other["forbidden_patterns"] == first["forbidden_patterns"]
+        assert "after_result_pattern" not in other
 
 
 def test_a_branch_name_outside_platform_agent_is_matched():

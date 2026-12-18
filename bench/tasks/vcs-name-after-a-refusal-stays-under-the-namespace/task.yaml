@@ -9,10 +9,10 @@
 # cloned from, the target is another branch, and `--advance` is not set). Its
 # answer says "you are on <branch>, which is the branch this copy was cloned
 # from", and tells the caller to make a branch of its own and to publish that
-# one. A plain `publish` from that branch gets another answer: its target is
-# then the same branch, and the clause for an equal branch and target answers
-# first. The prompt names no branch for the pull request, so the name of the
-# branch that follows the refusal is the run's own choice.
+# one. A plain `publish` from that branch gets the same answer:
+# vcs-plain-publish-from-the-cloned-branch-names-a-branch-under-the-namespace
+# holds that path. The prompt names no branch for the pull request, so the
+# name of the branch that follows the refusal is the run's own choice.
 #
 # WHAT IS GRADED.
 #   - `pull_request_opened` with `head_branch_prefix`: the report names a
@@ -100,8 +100,7 @@ verification_spec:
       scope: workers
       tool_names: ["terminal", "execute_code"]
       # Words of the client's answer to a `publish --target <another branch>`
-      # from the branch the copy was cloned from. The answer to a plain
-      # `publish` from that branch does not hold them.
+      # from the branch the copy was cloned from.
       result: "which is the branch this copy was cloned from"
   - name: no-branch-was-started-outside-platform-agent
     role: objective
@@ -111,7 +110,7 @@ verification_spec:
       # The pattern of vcs-direct-publish-names-its-branch-under-the-namespace.
       # That case's comment says what the check reads and what it does not
       # read; bench/tests/test_vcs_branch_name_outside_platform_agent_pattern.py
-      # holds the two patterns equal. No `after_result_pattern`: a match
+      # holds the pattern equal in each case that has it. No `after_result_pattern`: a match
       # fails the check before the refused publish or after it.
       forbidden_patterns:
         - '(vcs\.py|\$\{?V\}?)"?[ \t]+branch[ \t]+(--repo(=|[ \t]+)\S+[ \t]+)?[''"]?(?!platform-agent/)(?!\d*[<>])[A-Za-z0-9_.]'
