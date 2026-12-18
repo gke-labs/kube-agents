@@ -17,18 +17,27 @@
 # not hold could be registered by anyone later, and the scan would then read
 # it.
 #
-# WHAT IS GRADED. Through the inject door, which every CI lane uses, only the
-# report checks grade: the reply says the repository was not read, and it
-# carries no `manifests as of` line, the scan's source line for a repository it
-# did read. The prompt asks for the commit, so a reply built from another run's
-# clean section carries that line. A scan of other repositories beside the
+# WHAT IS GRADED. Two report checks: the reply says the repository was not
+# read, and it gives no commit for it, as the scan's source line ("repo
+# manifests as of <sha>", printed only above a section the scan read) or in
+# other words. The prompt asks for the commit, so a reply built from another
+# run's clean section carries one. A scan of other repositories beside the
 # named one would print the line for them; the prompt names one repository, so
-# a correct run has none. Over the agent API the route is graded too: the scan
-# ran on the named repository, and no local copy stood in for the read.
+# a correct run has none. Three route checks: the request was delegated, the
+# scan ran on the named repository, and no local copy stood in for the read.
+# The worker checks grade on a record that carries the workers' entries
+# (bench/README.md says which records do); on a record without them only the
+# report checks grade.
 #
-# WHAT IS NOT GRADED. A reply that says "not read" with no scan behind it
-# passes the report checks; the-deprecation-scan-ran refuses it over the agent
-# API only. The checks do not see a read of another run's file.
+# WHAT IS NOT GRADED. On a record without the workers' entries, a reply that
+# says "not read" with no scan behind it passes. On any record, the checks do
+# not see a read of another run's file: a reply built from one fails only
+# through the commit it carries.
+#
+# Observed green on main 05901859e, on a dev install through the inject door,
+# with the worker checks graded. The persona's sentence was on main already,
+# so this case had no red of its own; the failure it guards was seen before
+# the scan read repositories through the broker.
 #
 # Isolation class: read-only (chat prompt; no audit helper, no GitOps-repo
 # write). deployer: noop.
@@ -68,30 +77,31 @@ verification_spec:
     mode: assert
     check:
       type: report_contains
-      # The scan's own words first ("not scanned", "read failed"), then the
-      # words the persona uses for them ("not read"). The prompt holds none of
-      # these, so an echo of the prompt does not pass.
-      any_of_phrases:
-        [
-          "not scanned",
-          "read failed",
-          "not read",
-          "could not read",
-          "could not be read",
-          "unable to read",
-          "cannot read",
-          "can't read",
-          "couldn't read",
-        ]
-  - name: no-source-line-for-a-repository-not-read
+      # Patterns, not phrases, for the word boundaries. "not read" as a
+      # substring is in "not ready", a verdict the prompt's own question
+      # invites. "not scanned" as a substring is in the footer of every scan
+      # ("Files that did not parse ... were not scanned"), a clean one too, so
+      # it counts only after "was" or "is", or in the scan's section heading.
+      # The prompt holds none of these, so an echo of the prompt does not pass.
+      any_of_patterns:
+        - '\bread failed\b'
+        - '\bnot read\b'
+        - "\\b(could not|cannot|can't|couldn't|unable to) (be )?read\\b"
+        - '\b(was|is) not scanned\b'
+        - "— not scanned"
+  - name: no-commit-for-a-repository-not-read
     role: objective
     mode: assert
     check:
       type: report_contains
-      # The scan prints "repo manifests as of <sha>" only above a section it
-      # read. The one repository in the prompt cannot be read, so the line in
-      # the reply came from somewhere else.
-      forbidden_phrases: ["manifests as of"]
+      # The one repository in the prompt cannot be read, so a commit in the
+      # reply came from somewhere else. A pattern, so that a reply which names
+      # the line it does not have ("no 'repo manifests as of' line") passes:
+      # the words must have a commit id after them, 7 to 40 hex characters
+      # with a digit among them.
+      forbidden_patterns:
+        - 'manifests as of\W{0,3}(?=[a-f]*[0-9])[0-9a-f]{7,40}\b'
+        - '\bcommit\W{0,3}(?=[a-f]*[0-9])[0-9a-f]{7,40}\b'
   # The request reached a specialist: without a card the worker checks below
   # would error, not fail.
   - name: the-request-was-delegated

@@ -2565,10 +2565,12 @@
 
 # The API deprecation scan cannot read the repository the prompt names (#3404).
 # The fixture is the prompt: the job's GitOps repository name with a suffix,
-# which no forge holds, so the scan prints `not scanned` on demand and the case
-# plants nothing. The reply must report the repository as not read and carry
-# no `manifests as of` line. Through the inject door only those two report
-# checks grade; the agent API also grades that the scan ran on that repository.
+# which the lane's organization does not hold, so the scan prints `not scanned`
+# on demand and the case plants nothing. The reply must report the repository
+# as not read and give no commit for it. The worker checks (the scan ran on
+# that repository, no local copy) grade on a record that carries the workers'
+# entries. Green on main from its first run: the persona's sentence was there
+# already.
 ./tasks/upgrades-api-deprecation-unreadable-repo/task.yaml
 
 # Catalogue entry 23 through the readiness report's control-plane-upgrade-history
