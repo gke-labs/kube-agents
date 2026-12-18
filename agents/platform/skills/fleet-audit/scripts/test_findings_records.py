@@ -296,7 +296,7 @@ class RecordsTest(unittest.TestCase):
     # assemble --workspace (#10462)
 
     def gitops_checkout(self):
-        return git_checkout(self.dir / "gitops", {
+        return git_checkout(Path(tempfile.mkdtemp(dir=self.dir, prefix="gitops-")), {
             "clusters/prod-a/apps/payments/deploy.yaml": (
                 "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: api\n  namespace: payments\n"
             ),
@@ -358,7 +358,10 @@ class RecordsTest(unittest.TestCase):
                     "namespace_directory": {"path": "clusters/prod-a/apps/payments", "source": "cluster"}}
                 self.assertEqual(self.located(out)[f"Namespace/web@{name}"], expected)
                 self.assertNotIn("forged.yaml", out.read_text())
-                self.assertIn(f"{audit_report.LOCATION_KEY} was dropped", err)
+                # Once per record, as a drop, never as a refusal: the cluster was inspected.
+                self.assertEqual(err.count(f"carried {audit_report.LOCATION_KEY}, which was dropped"), 1)
+                self.assertIn("assemble: dropped ", err)
+                self.assertNotIn("assemble: refused", err)
 
     def test_an_unusable_workspace_prints_a_gap_line_and_annotates_nothing(self):
         name = "acme-prod/us-east1/prod-a"
@@ -373,6 +376,115 @@ class RecordsTest(unittest.TestCase):
                 self.assertEqual(rc, 0, err)
                 self.assertEqual(stdout, f"no candidate will carry a declaration: --workspace {workspace} is not a git checkout\n")
                 self.assertIsNone(self.located(out)[f"Deployment/api@{name}"])
+
+    def test_a_cluster_scoped_finding_gets_the_cluster_wide_directory(self):
+        name = "acme-prod/us-east1/prod-a"
+        scoped = finding(name, "")
+        scoped.update(check="cluster-admin-binding", object="ClusterRole/foo", title="Cluster admin")
+        a = self.child_result(name, [scoped])
+        rc, out, _, err = self.assemble_ws([(name, a)], self.gitops_checkout())
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.located(out)[f"ClusterRole/foo@{name}"],
+                         {"namespace_directory": {"path": "clusters/prod-a/apps/payments", "source": "cluster"}})
+
+    def assemble_over(self, extra, name="acme-prod/us-east1/prod-a"):
+        """assemble --workspace over gitops_checkout plus `extra(root)`'s changes, with one
+        workload finding on prod-a and one on prod-b; (rc, located, stdout, err, document text)."""
+        b_name = "acme-prod/us-east1/prod-b"
+        root = self.gitops_checkout()
+        git_checkout(root, {"clusters/prod-b/web/deploy.yaml": (
+            "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: api\n  namespace: payments\n")})
+        extra(root)
+        for stale in self.dir.glob("rec-*.json"):
+            stale.unlink()
+        a = self.child_result(name, [self.workload_finding(name)])
+        b = self.child_result(b_name, [self.workload_finding(b_name)])
+        rc, out, stdout, err = self.assemble_ws([(name, a), (b_name, b)], root)
+        return rc, self.located(out), stdout, err, out.read_text()
+
+    def test_a_link_out_of_the_checkout_is_never_read_and_costs_its_cluster(self):
+        outside = self.dir / "outside-secret-target.yaml"
+        outside.write_text(
+            "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: api\n  namespace: payments\n"
+            "# MARKER-7f3c2e-never-read\n", encoding="utf-8")
+        reads = []
+        real_open = open
+
+        def watch_open(path, *a, **kw):
+            reads.append(str(path))
+            return real_open(path, *a, **kw)
+
+        def extra(root):
+            (root / "clusters/prod-a/apps/payments/evil.yaml").symlink_to(outside)
+            (root / "clusters/prod-a/zero.yaml").symlink_to("/dev/zero")
+
+        with mock.patch("builtins.open", side_effect=watch_open):
+            rc, located, stdout, err, text = self.assemble_over(extra)
+        self.assertEqual(rc, 0, err)
+        for output in (stdout, err, text):
+            self.assertNotIn("MARKER-7f3c2e", output)
+            self.assertNotIn(str(outside), output)
+            self.assertNotIn("outside-secret-target", output)
+        self.assertFalse(any("outside-secret-target" in r or r == "/dev/zero" for r in reads), reads)
+        # prod-a's tree is withheld whole; prod-b keeps its declaration, but no
+        # namespace directory is answered anywhere.
+        self.assertIsNone(located["Deployment/api@acme-prod/us-east1/prod-a"])
+        self.assertEqual(located["Deployment/api@acme-prod/us-east1/prod-b"], {
+            "declaration": {"path": "clusters/prod-b/web/deploy.yaml", "directory": "clusters/prod-b/web"}})
+        self.assertIn("no candidate will carry a declaration: clusters/prod-a/apps/payments/evil.yaml was left out", stdout)
+        self.assertIn("no candidate on cluster prod-a will carry a declaration", stdout)
+        self.assertIn("clusters/prod-a/zero.yaml was left out", stdout)
+
+    def test_links_into_git_or_through_a_link_and_special_files_are_left_out(self):
+        cases = {
+            "into .git": lambda root: (root / "clusters/prod-a/apps/payments/cfg.yaml").symlink_to("../../../../.git/config"),
+            "through a link": lambda root: (
+                (root / "clusters/prod-a/alias").symlink_to("apps"),
+                (root / "clusters/prod-a/apps/payments/via.yaml").symlink_to("../../alias/payments/deploy.yaml"),
+            ),
+            "a FIFO": lambda root: os.mkfifo(root / "clusters/prod-a/apps/payments/pipe.yaml"),
+        }
+        for label, extra in cases.items():
+            with self.subTest(label):
+                rc, located, stdout, err, _ = self.assemble_over(extra)
+                self.assertEqual(rc, 0, err)
+                self.assertIn("was left out of the index", stdout)
+                self.assertIsNone(located["Deployment/api@acme-prod/us-east1/prod-a"])
+                self.assertIn("declaration", located["Deployment/api@acme-prod/us-east1/prod-b"])
+
+    def test_a_link_inside_the_checkout_is_read_as_the_file_it_names(self):
+        def extra(root):
+            (root / "clusters/prod-b/web/deploy.yaml").unlink()
+            (root / "clusters/prod-b/web/deploy.yaml").symlink_to("../shared.yaml")
+            (root / "clusters/prod-b/shared.yaml").write_text(
+                "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: api\n  namespace: payments\n", encoding="utf-8")
+
+        rc, located, stdout, err, _ = self.assemble_over(extra)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(stdout, "")
+        # Two files now declare it (the link and its target): the index refuses to choose.
+        self.assertNotIn("declaration", located["Deployment/api@acme-prod/us-east1/prod-b"] or {})
+        self.assertIn("declaration", located["Deployment/api@acme-prod/us-east1/prod-a"])
+
+    def test_more_yaml_than_the_collector_indexes_annotates_nothing(self):
+        collect = audit_report._collect_module()
+        with mock.patch.object(collect, "MIRROR_MAX_FILES", 2):
+            rc, located, stdout, err, _ = self.assemble_over(lambda root: None)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(stdout, "no candidate will carry a declaration: the checkout holds more YAML than the collector "
+                                 "indexes (2 files)\n")
+        self.assertEqual(set(located.values()), {None})
+
+    def test_a_file_nested_past_the_recursion_limit_annotates_nothing_and_assembles(self):
+        def extra(root):
+            (root / "clusters/prod-a/deep.yaml").write_text("[" * 20000 + "]" * 20000, encoding="utf-8")
+
+        rc, located, stdout, err, _ = self.assemble_over(extra)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(stdout, "no candidate will carry a declaration: the checkout's indexes could not be built "
+                                 "(RecursionError)\n")
+        self.assertEqual(set(located.values()), {None})
+        audit_report.check_assembled(str(self.dir / "findings.json"))
 
     def test_the_digest_covers_the_locations(self):
         name = "acme-prod/us-east1/prod-a"

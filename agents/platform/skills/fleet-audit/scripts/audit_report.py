@@ -71,6 +71,7 @@ import re
 import secrets
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -23943,9 +23944,14 @@ WORKSPACE_MAX_BYTES = 128 << 20
 # vouches for.
 LOCATION_KEY = "gitops_location"
 LOCATION_DROPPED_TEXT = (
-    "a finding's {key} was dropped: only the parent's own checkout (`assemble --workspace`) writes it"
+    "{count} finding(s) carried {key}, which was dropped: only the parent's own checkout "
+    "(`assemble --workspace`) writes it"
 )
 WORKSPACE_NOT_A_CHECKOUT_WHY = "--workspace {path} is not a git checkout"
+# Why `_checkout_view` left an entry of the checkout out of the index.
+WORKSPACE_LINK_REASON = "a link out of the tree, into .git, or through another link"
+WORKSPACE_SPECIAL_REASON = "not a regular file"
+WORKSPACE_DANGLING_REASON = "a link to a file the index dropped"
 WORKSPACE_OVERSIZED_WHY = (
     "the checkout of {repo} is {size} bytes, over WORKSPACE_MAX_BYTES ({limit} bytes); it was removed "
     "(the broker's own limit is {knob})"
@@ -24256,9 +24262,10 @@ def assemble_document(
         if record is None:
             refused.append(f"{path}: {reason[:RECORD_REASON_CHARS]}")
             continue
-        for finding in record["findings"]:
-            if isinstance(finding, dict) and finding.pop(LOCATION_KEY, None) is not None:
-                refused.append(f"{path}: {LOCATION_DROPPED_TEXT.format(key=LOCATION_KEY)}")
+        # Not a refusal: the record and its cluster stand, without the key.
+        carried = sum(1 for f in record["findings"] if isinstance(f, dict) and f.pop(LOCATION_KEY, None) is not None)
+        if carried:
+            log(f"assemble: dropped {path}: {LOCATION_DROPPED_TEXT.format(count=carried, key=LOCATION_KEY)}")
         accepted.append((path, names[0], record))
     for _, _, record in accepted:
         for part in RECORD_PARTS:
@@ -24609,36 +24616,176 @@ def _collect_module():
     return collect
 
 
-def annotate_locations(document: dict, workspace: str) -> tuple[int, str]:
+class _CheckoutView(NamedTuple):
+    """What `_checkout_view` copied: the directory to index (None when the
+    checkout can't be indexed at all) and one line per gap."""
+
+    tree: Path | None
+    gaps: list[str]
+
+
+def _link_target(root: Path, link: Path) -> str | None:
+    """The checkout-relative path a link names, or None when the snapshot
+    would not follow it: out of the tree, into `.git`, or through another
+    link. Read with `readlink` and `lstat` only; nothing is opened."""
+    target = Path(os.path.normpath(os.path.join(link.parent, os.readlink(link))))
+    try:
+        relative = target.relative_to(root)
+    except ValueError:
+        return None
+    if not relative.parts or GIT_DIR_NAME in relative.parts:
+        return None
+    current = root
+    for part in relative.parts:
+        current = current / part
+        if current.is_symlink():
+            return None
+    return relative.as_posix()
+
+
+def _checkout_view(collect, root: Path, dest: Path) -> _CheckoutView:
+    """Copy the YAML the indexes read from the checkout at `root` into `dest`,
+    as collect.py's `broker_mirror` lays out a snapshot, so a clone is read
+    as the broker's snapshot would be.
+
+    A clone keeps what the snapshot leaves out: a link out of the tree, into
+    `.git` or through another link, and a special file (a FIFO, a device).
+    Each is skipped without being opened. Its region follows `broker_mirror`'s
+    rule: a YAML-named entry under `clusters/<c>/` drops that cluster's YAML,
+    a link into a dropped file drops its own region too, and any entry left
+    out withholds every release and namespace answer
+    (MIRROR_RELEASES_WITHHELD_MARKER). A link inside the tree is copied as the
+    file it names. More YAML than MIRROR_MAX_FILES, or more bytes than
+    WORKSPACE_MAX_BYTES, indexes nothing.
+    """
+    left_out: dict[str, str] = {}
+    files: dict[str, str] = {}
+    links: dict[str, str] = {}
+    for directory, subdirs, names in os.walk(root):
+        here = Path(directory)
+        if GIT_DIR_NAME in subdirs:
+            # Packed objects, not manifests; workload_declarations skips them too.
+            subdirs.remove(GIT_DIR_NAME)
+        for name in list(subdirs):
+            path = here / name
+            if path.is_symlink():
+                # os.walk does not enter it; one the snapshot won't follow is left out.
+                subdirs.remove(name)
+                if _link_target(root, path) is None:
+                    left_out[path.relative_to(root).as_posix()] = WORKSPACE_LINK_REASON
+        for name in names:
+            path = here / name
+            relative = path.relative_to(root).as_posix()
+            mode = path.lstat().st_mode
+            if stat.S_ISLNK(mode):
+                target = _link_target(root, path)
+                if target is None:
+                    left_out[relative] = WORKSPACE_LINK_REASON
+                elif collect._mirrored(name):
+                    links[relative] = target
+            elif collect._mirrored(name):
+                if stat.S_ISREG(mode):
+                    files[relative] = relative
+                else:
+                    left_out[relative] = WORKSPACE_SPECIAL_REASON
+    for relative, target in list(links.items()):
+        if target in links or target in left_out:
+            continue
+        target_path = root / target
+        if not target_path.exists():
+            # A link with no target in the repository costs nothing: a clone reads it the same way.
+            del links[relative]
+        elif not stat.S_ISREG(target_path.lstat().st_mode):
+            del links[relative]
+            left_out[relative] = WORKSPACE_SPECIAL_REASON
+    withheld = {relative for relative in left_out if collect._mirrored(relative)}
+    clusters = {collect._cluster_tree(f"{relative}/-") for relative in withheld} - {None}
+    while True:
+        dangling = {
+            relative
+            for relative, target in links.items()
+            if relative not in left_out and (target in left_out or collect._cluster_tree(target) in clusters)
+        }
+        for relative in dangling:
+            left_out[relative] = WORKSPACE_DANGLING_REASON
+            links.pop(relative)
+        added = {collect._cluster_tree(relative) for relative in dangling} - {None} - clusters
+        if not added:
+            break
+        clusters |= added
+    kept = {**files, **links}
+    kept = {relative: source for relative, source in kept.items() if collect._cluster_tree(relative) not in clusters}
+    gaps = []
+    for relative in sorted(left_out):
+        # A YAML-named entry (a dropped link into a dropped file is one) costs its cluster's tree.
+        region = collect._cluster_tree(f"{relative}/-") if collect._mirrored(relative) else None
+        costs = [f"no candidate on cluster {region} will carry a declaration"] if region else []
+        costs.append("no candidate will carry a namespace_directory")
+        gaps.append(f"{relative} was left out of the index ({left_out[relative]}); " + ", and ".join(costs))
+    if len(kept) > collect.MIRROR_MAX_FILES:
+        return _CheckoutView(None, [f"the checkout holds more YAML than the collector indexes ({collect.MIRROR_MAX_FILES} files)"])
+    copied = 0
+    for relative, source in sorted(kept.items()):
+        copied += (root / source).lstat().st_size
+        if copied > WORKSPACE_MAX_BYTES:
+            return _CheckoutView(None, [f"the checkout's YAML is over WORKSPACE_MAX_BYTES ({WORKSPACE_MAX_BYTES} bytes)"])
+        (dest / relative).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(root / source, dest / relative, follow_symlinks=False)
+    if left_out:
+        marker = dest / collect.MIRROR_RELEASES_WITHHELD_MARKER
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.touch()
+    if clusters:
+        marker = dest / collect.MIRROR_CLUSTERS_WITHHELD_MARKER
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text("".join(f"{c}\n" for c in sorted(clusters)), encoding="utf-8")
+    return _CheckoutView(dest, gaps)
+
+
+def annotate_locations(document: dict, workspace: str) -> tuple[int, list[str]]:
     """Write LOCATION_KEY on each finding of `document` whose object the
     checkout at `workspace` declares, in place, with the collector's own
-    indexes. The count annotated, and why nothing was when the checkout
-    can't be used.
+    indexes. The count annotated, and one line per gap: why nothing was
+    annotated, or which region of the checkout was left out.
+
+    The indexes read a copy of the checkout's YAML (`_checkout_view`), never
+    the checkout itself. Any failure while building them (a file nested past
+    the recursion limit, say) annotates nothing: the locations are optional.
 
     `declaration` and `namespace_directory` are computed as collect.py's
     `emit()` computes them, keyed by the cluster's GKE name (the last segment
     of `<project>/<location>/<cluster>`), which is what the repository's
-    `clusters/<name>/` tree is named for. `release_declaration` and
+    `clusters/<name>/` tree is named for; a finding with no namespace looks up
+    the cluster-wide directory, as `emit()` does. `release_declaration` and
     `reconciler` are left out: each needs a fact only the cluster shows (the
     release that installed the workload, the controller holding its spec),
     and a finding in a record carries neither.
     """
     root = Path(workspace)
     if not (root / GIT_DIR_NAME).exists():
-        return 0, WORKSPACE_NOT_A_CHECKOUT_WHY.format(path=workspace)
+        return 0, [WORKSPACE_NOT_A_CHECKOUT_WHY.format(path=workspace)]
+    root = root.resolve()
     try:
         collect = _collect_module()
     except Exception as exc:  # noqa: BLE001 -- the locations are optional; the document is not
-        return 0, f"collect.py's indexes could not be imported ({type(exc).__name__}: {exc})"
-    declarations = collect.workload_declarations(root)
-    releases = collect.release_declarations(root)
-    namespaces = collect.namespace_directories(declarations, releases, root)
+        return 0, [f"collect.py's indexes could not be imported ({type(exc).__name__}: {exc})"]
+    try:
+        with tempfile.TemporaryDirectory(prefix=collect.MIRROR_DIR_PREFIX) as holder:
+            view = _checkout_view(collect, root, Path(holder) / collect.MIRROR_TREE_NAME)
+            if view.tree is None:
+                return 0, view.gaps
+            declarations = collect.workload_declarations(view.tree)
+            releases = collect.release_declarations(view.tree)
+            namespaces = collect.namespace_directories(declarations, releases, view.tree)
+    except Exception as exc:  # noqa: BLE001 -- the locations are optional; the document is not
+        return 0, [f"the checkout's indexes could not be built ({type(exc).__name__})"]
     annotated = 0
     for finding in document.get("findings") or []:
         if not isinstance(finding, dict):
             continue
         cluster, namespace, obj = (finding.get(field) for field in ("cluster", "namespace", "object"))
-        if not all(isinstance(value, str) and value for value in (cluster, namespace, obj)):
+        namespace = namespace if namespace is not None else ""
+        if not (isinstance(cluster, str) and cluster and isinstance(obj, str) and obj and isinstance(namespace, str)):
             continue
         name = cluster.rsplit(QUALIFIED_TARGET_SEPARATOR, 1)[-1]
         location = {}
@@ -24651,7 +24798,7 @@ def annotate_locations(document: dict, workspace: str) -> tuple[int, str]:
         if location:
             finding[LOCATION_KEY] = location
             annotated += 1
-    return annotated, ""
+    return annotated, view.gaps
 
 
 def handle_assemble(args: argparse.Namespace) -> None:
@@ -24697,13 +24844,12 @@ def handle_assemble(args: argparse.Namespace) -> None:
     # Before the digest is written, so `finish --assembled` vouches for the
     # locations as for the rest of the document.
     if args.workspace:
-        annotated, why = annotate_locations(document, args.workspace)
-        if why:
+        annotated, gaps = annotate_locations(document, args.workspace)
+        for why in gaps:
             line = WORKSPACE_GAP.format(why=why)
             log(f"assemble: {line}")
             sys.stdout.write(line + "\n")
-        else:
-            log(f"assemble: {annotated} finding(s) carry where {args.workspace} declares them.")
+        log(f"assemble: {annotated} finding(s) carry where {args.workspace} declares them.")
     for line in refused:
         log(f"assemble: {line}" if line.startswith("--own-records") else f"assemble: refused {line}")
     validate_findings(_with_pending_recommendations(document), audit_id)
