@@ -6281,7 +6281,7 @@ class NextSlackGatewaySettingsRefusalTest(unittest.TestCase):
     - a comma-separated SLACK_BOT_TOKEN list makes the Slack backend fail
       at connect."""
 
-    _DOC = "https://gke-labs.github.io/kube-agents/install/slack-app/#allowed-users"
+    _DOC = "https://kubeagents.dev/install/slack-app/#allowed-users"
     _TOKEN = "xoxb-1-secretpart"
 
     def _run(self, slack="true", chat="false", allowlist="", home="", token="", flags=False, cwd=None):

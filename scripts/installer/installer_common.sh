@@ -374,10 +374,10 @@ readonly PLATFORM_AGENT_MODE_LIST_JSONPATH='{range .items[*]}{.metadata.namespac
 PLATFORM_AGENT_MODE_PINNED="false"
 # The Slack app setup page's allowlist section, which says how to find a
 # member ID; refuse_slack_gateway_settings points at it.
-readonly SLACK_ALLOWLIST_DOC="https://gke-labs.github.io/kube-agents/install/slack-app/#allowed-users"
+readonly SLACK_ALLOWLIST_DOC="https://kubeagents.dev/install/slack-app/#allowed-users"
 # The same page's home channel section, which gateway_home_channel_unset_remedy
 # points at.
-readonly SLACK_HOME_CHANNEL_DOC="https://gke-labs.github.io/kube-agents/install/slack-app/#home-channel"
+readonly SLACK_HOME_CHANNEL_DOC="https://kubeagents.dev/install/slack-app/#home-channel"
 # A Slack home channel the A2A gateway arms its notify route on: a public
 # (C...) or private (G...) channel id, the prefix letter then two or more of
 # A-Z0-9. This mirrors the gateway's slackIsHomeChannelID, which is
