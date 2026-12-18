@@ -211,18 +211,61 @@ def test_two_hundred_seeded_rows_list_past_the_spill_budget() -> None:
 
 
 
+def _module_constant(src: str, name: str) -> Any:
+    """The value a module-level assignment gives ``name`` in Python source,
+    plain (``X = ...``) or annotated (``X: int = ...``), read with ast rather
+    than imported: a literal, or Hermes' ``tuple("a b ...".split())`` field
+    list. Anything else, or no such assignment, raises."""
+    import ast
+
+    for node in ast.parse(src).body:
+        if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == name for t in node.targets):
+            value = node.value
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == name and node.value:
+            value = node.value
+        else:
+            continue
+        if (isinstance(value, ast.Call) and isinstance(value.func, ast.Name) and value.func.id == "tuple"
+                and len(value.args) == 1 and isinstance(value.args[0], ast.Call)
+                and isinstance(value.args[0].func, ast.Attribute) and value.args[0].func.attr == "split"
+                and not value.args[0].args and isinstance(value.args[0].func.value, ast.Constant)
+                and isinstance(value.args[0].func.value.value, str)):
+            return tuple(value.args[0].func.value.value.split())
+        return ast.literal_eval(value)
+    raise LookupError(f"no module-level assignment to {name}")
+
+
+@pytest.mark.parametrize(
+    ("src", "want"),
+    [
+        ("KANBAN_LIST_MAX_LIMIT = 200\n", 200),
+        ("KANBAN_LIST_MAX_LIMIT: int = 200\n", 200),
+        ("KANBAN_LIST_MAX_LIMIT = 200_000\n", 200_000),
+        ('_TASK_SUMMARY_FIELDS = tuple(\n    "id title "\n    "status".split())\n', ("id", "title", "status")),
+    ],
+)
+def test_a_module_constant_is_read_whole(src: str, want: Any) -> None:
+    """Read as Python, not matched as text: 200_000 is not 200, and an
+    annotated assignment is still found."""
+    assert _module_constant(src, src.split("=")[0].split(":")[0].strip()) == want
+
+
+@pytest.mark.parametrize("src", ["KANBAN_LIST_MAX_LIMIT = 200 * 2\n", "OTHER = 200\n"])
+def test_a_module_constant_that_is_not_a_literal_or_is_missing_raises(src: str) -> None:
+    with pytest.raises((ValueError, LookupError)):
+        _module_constant(src, "KANBAN_LIST_MAX_LIMIT")
+
+
 @pytest.mark.skipif(not os.environ.get("HERMES_SOURCE"), reason="HERMES_SOURCE names no Hermes checkout")
 def test_the_listing_constants_are_the_pinned_hermes() -> None:
     """LIST_PAGE_ROWS and TASK_SUMMARY_FIELDS are what the Hermes checkout's
     kanban_list uses: its page cap and its row fields, read from the source
-    rather than imported. SPILL_BUDGET_CHARS stays the budget as documented."""
-    import re
-
+    with ast rather than imported. SPILL_BUDGET_CHARS stays the budget as
+    documented."""
     src = (Path(os.environ["HERMES_SOURCE"]) / "tools" / "kanban_tools.py").read_text(encoding="utf-8")
-    cap = re.search(r"^KANBAN_LIST_MAX_LIMIT\s*=\s*(\d+)", src, re.M)
-    assert cap and int(cap.group(1)) == LIST_PAGE_ROWS
-    fields = re.search(r"^_TASK_SUMMARY_FIELDS\s*=\s*tuple\(\s*((?:\"[^\"]*\"\s*)+)\.split\(\)\)", src, re.M)
-    assert fields and "".join(re.findall(r'"([^"]*)"', fields.group(1))).split() == TASK_SUMMARY_FIELDS
+    assert _module_constant(src, "KANBAN_LIST_MAX_LIMIT") == LIST_PAGE_ROWS
+    assert list(_module_constant(src, "_TASK_SUMMARY_FIELDS")) == TASK_SUMMARY_FIELDS
+
 
 SPILL_PROBES = ("card-delegation-with-a-spilled-listing-probe", "card-refile-after-a-spillover-refusal-probe")
 
