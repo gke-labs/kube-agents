@@ -79,7 +79,10 @@
       "files": {
         "knowledge/decision/DEC-2026-001.md": "---\ntype: decision\nid: DEC-2026-001\ntitle: Pin the base image\nstatus: active\ndate: '2026-12-01'\nscope:\n  paths:\n  - apps/**\nsources:\n- acme/gitops#297\n---\n\nBody.\n"
       },
-      "indexed": {}
+      "indexed": {},
+      "uncertain": [
+        "DEC-2026-001"
+      ]
     },
     {
       "name": "a superseded record without superseded_by is not indexed",
@@ -97,14 +100,20 @@
         "DEC-2026-001": [
           "active"
         ]
-      }
+      },
+      "uncertain": [
+        "DEC-2026-001"
+      ]
     },
     {
       "name": "a title that is a list fails the decode",
       "files": {
         "knowledge/decision/DEC-2026-001.md": "---\ntype: decision\nid: DEC-2026-001\ntitle: [a, b]\nstatus: active\ndate: '2026-12-01'\nscope:\n  paths:\n  - apps/**\nsources:\n- type: pr\n  ref: acme/gitops#297\n---\n\nBody.\n"
       },
-      "indexed": {}
+      "indexed": {},
+      "uncertain": [
+        "DEC-2026-001"
+      ]
     },
     {
       "name": "superseded_by that is a number is set",
@@ -115,7 +124,10 @@
         "DEC-2026-001": [
           "superseded"
         ]
-      }
+      },
+      "uncertain": [
+        "DEC-2026-001"
+      ]
     },
     {
       "name": "a scope path that is a number decodes as its text",
@@ -126,7 +138,10 @@
         "DEC-2026-001": [
           "active"
         ]
-      }
+      },
+      "uncertain": [
+        "DEC-2026-001"
+      ]
     },
     {
       "name": "a malformed id is not indexed",
@@ -239,7 +254,7 @@
       }
     },
     {
-      "name": "an external doc named for an id holds it against a later full record",
+      "name": "a full record keeps its id against a doc named for it in a later folder",
       "files": {
         "adr/DEC-2026-005-notes.md": "# Notes\n",
         "docs/adr/0002-x.md": "---\ntype: decision\nid: DEC-2026-005\ntitle: Pin the base image\nstatus: active\ndate: '2026-12-01'\nscope:\n  paths:\n  - apps/**\nsources:\n- type: pr\n  ref: acme/gitops#297\n---\n\nBody.\n"
@@ -248,15 +263,21 @@
         "DEC-2026-005": [
           "active"
         ]
-      }
+      },
+      "uncertain": [
+        "DEC-2026-005"
+      ]
     },
     {
-      "name": "an external doc named for an id holds it against a later full record (later folder)",
+      "name": "a doc named for an id in an earlier folder holds it against a later full record",
       "files": {
         "docs/adr/DEC-2026-005-notes.md": "# Notes\n",
         "adr/0002-x.md": "---\ntype: decision\nid: DEC-2026-005\ntitle: Pin the base image\nstatus: active\ndate: '2026-12-01'\nscope:\n  paths:\n  - apps/**\nsources:\n- type: pr\n  ref: acme/gitops#297\n---\n\nBody.\n"
       },
-      "indexed": {}
+      "indexed": {},
+      "uncertain": [
+        "DEC-2026-005"
+      ]
     },
     {
       "name": "an external template and a 0000 file are skipped",
@@ -293,7 +314,10 @@
       "files": {
         "knowledge/decision/DEC-2026-001.md": "---\ntype: decision\nid: DEC-2026-001\ntitle: Pin the base image\nstatus: active\ndate: '2026-12-01'\nscope:\n  paths:\n  - apps/**\nsources:\n  type: pr\n  ref: acme/gitops#297\n---\n\nBody.\n"
       },
-      "indexed": {}
+      "indexed": {},
+      "uncertain": [
+        "DEC-2026-001"
+      ]
     },
     {
       "name": "an upper-case .MD file is admitted but never loaded",
@@ -309,7 +333,8 @@
       "files": {
         "knowledge/decision/DEC-2026-001.md": "---\ntype: decision\nid: DEC-2026-001\ntitle: Pin the base image\nstatus: active\ndate: '2026-12-01'\nscope:\n  paths:\n  - apps/**\nsources:\n- type: pr\n  ref: acme/gitops#297\n---\n\nBody.\n"
       },
-      "indexed": {}
+      "indexed": {},
+      "unknown": true
     },
     {
       "name": "a record in a plan folder that is also a record root",
@@ -582,7 +607,10 @@
       "files": {
         "knowledge/lessons/LES-2026-003.md": "---\ntype: lesson\nid: LES-2026-003\ntitle: Pin the base image\nstatus: active\ndate: '2026-12-01'\nscope:\n  paths:\n  - apps/**\nevidence:\n  rejected_proposals: none\n  pull_request: acme/gitops#350\nsources:\n- type: pr\n  ref: acme/gitops#297\n---\n\nBody.\n"
       },
-      "indexed": {}
+      "indexed": {},
+      "uncertain": [
+        "LES-2026-003"
+      ]
     },
     {
       "name": "an evidence field holding a number decodes as its text",
@@ -593,7 +621,10 @@
         "LES-2026-003": [
           "active"
         ]
-      }
+      },
+      "uncertain": [
+        "LES-2026-003"
+      ]
     },
     {
       "name": "an external doc's id of . is no id, so its file name's id is claimed",
@@ -601,7 +632,10 @@
         "docs/adr/DEC-2026-005-notes.md": "---\nid: \".\"\n---\n# Notes\n",
         "docs/decisions/0002-x.md": "---\ntype: decision\nid: DEC-2026-005\ntitle: Pin the base image\nstatus: active\ndate: '2026-12-01'\nscope:\n  paths:\n  - apps/**\nsources:\n- type: pr\n  ref: acme/gitops#297\n---\n\nBody.\n"
       },
-      "indexed": {}
+      "indexed": {},
+      "uncertain": [
+        "DEC-2026-005"
+      ]
     },
     {
       "name": "a record in a file named .md",
@@ -623,7 +657,10 @@
         "DEC-2026-001": [
           "active"
         ]
-      }
+      },
+      "uncertain": [
+        "DEC-2026-001"
+      ]
     },
     {
       "name": "a lone CR after the opening fence",
@@ -644,7 +681,347 @@
       "files": {
         "knowledge/lessons/LES-2026-003.md": "---\ntype: lesson\nid: LES-2026-003\ntitle: Pin the base image\nstatus: active\ndate: '2026-12-01'\nscope:\n  paths:\n  - apps/**\nevidence:\n  pull_request: [acme/gitops#350]\nsources:\n- type: pr\n  ref: acme/gitops#297\n---\n\nBody.\n"
       },
+      "indexed": {},
+      "uncertain": [
+        "LES-2026-003"
+      ]
+    },
+    {
+      "name": "an unknown evidence key holding a list is outside the grammar",
+      "files": {
+        "knowledge/decision/DEC-2026-001.md": "---\ntype: decision\nid: DEC-2026-001\ntitle: Pin\nstatus: active\ndate: '2026-12-01'\nscope:\n  paths:\n  - apps/**\nsources:\n- type: pr\n  ref: acme/gitops#297\nevidence:\n  links:\n  - a\n---\n\nBody.\n"
+      },
+      "indexed": {
+        "DEC-2026-001": [
+          "active"
+        ]
+      },
+      "uncertain": [
+        "DEC-2026-001"
+      ]
+    },
+    {
+      "name": "an unknown guard key is outside the grammar",
+      "files": {
+        "knowledge/decision/DEC-2026-001.md": "---\ntype: decision\nid: DEC-2026-001\ntitle: Pin\nstatus: active\ndate: '2026-12-01'\nscope:\n  paths:\n  - apps/**\nsources:\n- type: pr\n  ref: acme/gitops#297\nguard:\n  tags:\n  - prod\n---\n\nBody.\n"
+      },
+      "indexed": {
+        "DEC-2026-001": [
+          "active"
+        ]
+      },
+      "uncertain": [
+        "DEC-2026-001"
+      ]
+    },
+    {
+      "name": "a document-start line after the fence is outside the grammar",
+      "files": {
+        "knowledge/decision/pin-image.md": "---\n---\ntype: decision\nid: DEC-2026-001\ntitle: !!str Pin\nstatus: active\ndate: '2026-12-01'\nscope:\n  paths:\n  - apps/**\nsources:\n- type: pr\n  ref: acme/gitops#297\n---\n"
+      },
+      "indexed": {
+        "DEC-2026-001": [
+          "active"
+        ]
+      },
+      "unknown": true
+    },
+    {
+      "name": "intent.yaml with an earlier paths spelling the curator fails on",
+      "files": {
+        "docs/decision/DEC-2026-001.md": "---\ntype: decision\nid: DEC-2026-001\ntitle: Pin\nstatus: active\ndate: '2026-12-01'\nscope:\n  paths:\n  - apps/**\nsources:\n- type: pr\n  ref: acme/gitops#297\n---\n\nBody.\n",
+        "knowledge/decision/DEC-2026-002.md": "---\ntype: decision\nid: DEC-2026-002\ntitle: Pin\nstatus: active\ndate: '2026-12-01'\nscope:\n  paths:\n  - apps/**\nsources:\n- type: pr\n  ref: acme/gitops#297\n---\n\nBody.\n"
+      },
+      "intent": "PATHS: none\npaths:\n- docs\n",
+      "indexed": {
+        "DEC-2026-002": [
+          "active"
+        ]
+      },
+      "unknown": true
+    },
+    {
+      "name": "an external doc whose fallback slices a CRLF fence past the next line",
+      "files": {
+        "docs/adr/0001-note.md": "---\r\n---\nid: DEC-2026-005\n---\n",
+        "docs/rfcs/0002-real.md": "---\ntype: decision\nid: DEC-2026-005\ntitle: Pin\nstatus: active\ndate: '2026-12-01'\nscope:\n  paths:\n  - apps/**\nsources:\n- type: pr\n  ref: acme/gitops#297\n---\n\nBody.\n"
+      },
+      "indexed": {},
+      "uncertain": [
+        "DEC-2026-005"
+      ]
+    },
+    {
+      "name": "a surrogate-pair escape is outside the grammar",
+      "files": {
+        "knowledge/decision/DEC-2026-001.md": "---\ntype: decision\nid: DEC-2026-001\ntitle: \"Pin \\ud83d\\udd12\"\nstatus: active\ndate: '2026-12-01'\nscope:\n  paths:\n  - apps/**\nsources:\n- type: pr\n  ref: acme/gitops#297\n---\n\nBody.\n"
+      },
+      "indexed": {},
+      "uncertain": [
+        "DEC-2026-001"
+      ]
+    },
+    {
+      "name": "an external doc whose id is n, a bool to the curator",
+      "files": {
+        "docs/adr/DEC-2026-005.md": "---\nid: n\ntitle: Draft\n---\n",
+        "docs/rfcs/0002-real.md": "---\ntype: decision\nid: DEC-2026-005\ntitle: Pin\nstatus: active\ndate: '2026-12-01'\nscope:\n  paths:\n  - apps/**\nsources:\n- type: pr\n  ref: acme/gitops#297\n---\n\nBody.\n"
+      },
+      "indexed": {},
+      "uncertain": [
+        "DEC-2026-005"
+      ]
+    },
+    {
+      "name": "an external doc whose id is 08, a number to the curator",
+      "files": {
+        "docs/adr/DEC-2026-005.md": "---\nid: 08\ntitle: Draft\n---\n",
+        "docs/rfcs/0002-real.md": "---\ntype: decision\nid: DEC-2026-005\ntitle: Pin\nstatus: active\ndate: '2026-12-01'\nscope:\n  paths:\n  - apps/**\nsources:\n- type: pr\n  ref: acme/gitops#297\n---\n\nBody.\n"
+      },
+      "indexed": {},
+      "uncertain": [
+        "DEC-2026-005"
+      ]
+    },
+    {
+      "name": "an active lesson's pull request of a space is set",
+      "files": {
+        "knowledge/lesson/LES-2026-001.md": "---\ntype: lesson\nid: LES-2026-001\ntitle: Learn\nstatus: active\ndate: '2026-12-01'\nscope:\n  paths:\n  - apps/**\nsources:\n- type: pr\n  ref: acme/gitops#297\nevidence:\n  pull_request: \" \"\n---\n\nBody.\n"
+      },
+      "indexed": {
+        "LES-2026-001": [
+          "active"
+        ]
+      }
+    },
+    {
+      "name": "a key spelled null is outside the grammar",
+      "files": {
+        "knowledge/decision/a.md": "---\ntype: decision\nid: DEC-2026-001\ntitle: Pin the base image\nstatus: active\ndate: 2026-12-01\nscope:\n  paths:\n  - apps/**\nsources:\n- type: pr\n  ref: acme/gitops#297\nnull: a\n---\n\nBody.\n"
+      },
+      "indexed": {},
+      "uncertain": [
+        "DEC-2026-001"
+      ]
+    },
+    {
+      "name": "an extra key holding text or a list of text is read",
+      "files": {
+        "knowledge/decision/DEC-2026-001.md": "---\ntype: decision\nid: DEC-2026-001\ntitle: Pin the base image\nstatus: active\ndate: 2026-12-01\nscope:\n  paths:\n  - apps/**\nsources:\n- type: pr\n  ref: acme/gitops#297\nmanaged-by: kube-agents-bench\ntags: [pdb, order-api]\n---\n\nBody.\n"
+      },
+      "indexed": {
+        "DEC-2026-001": [
+          "active"
+        ]
+      }
+    },
+    {
+      "name": "an extra key holding a date is outside the grammar",
+      "files": {
+        "knowledge/decision/DEC-2026-001.md": "---\ntype: decision\nid: DEC-2026-001\ntitle: Pin the base image\nstatus: active\ndate: 2026-12-01\nscope:\n  paths:\n  - apps/**\nsources:\n- type: pr\n  ref: acme/gitops#297\nreviewed: 2026-02-30\n---\n\nBody.\n"
+      },
+      "indexed": {
+        "DEC-2026-001": [
+          "active"
+        ]
+      },
+      "uncertain": [
+        "DEC-2026-001"
+      ]
+    },
+    {
+      "name": "a guard of rule and severity is read",
+      "files": {
+        "knowledge/decision/DEC-2026-001.md": "---\ntype: decision\nid: DEC-2026-001\ntitle: Pin the base image\nstatus: active\ndate: 2026-12-01\nscope:\n  paths:\n  - apps/**\nsources:\n- type: pr\n  ref: acme/gitops#297\nguard:\n  rule: Keep it\n  severity: warn\n---\n\nBody.\n"
+      },
+      "indexed": {
+        "DEC-2026-001": [
+          "active"
+        ]
+      }
+    },
+    {
+      "name": "a flow list and a trailing comment are read",
+      "files": {
+        "knowledge/decision/DEC-2026-001.md": "---\ntype: decision\nid: DEC-2026-001\ntitle: Pin the base image\nstatus: active\ndate: 2026-12-01\nscope:\n  paths: [apps/**, 'clusters/*']  # both\nsources:\n- type: pr\n  ref: acme/gitops#297\n---\n\nBody.\n"
+      },
+      "indexed": {
+        "DEC-2026-001": [
+          "active"
+        ]
+      }
+    },
+    {
+      "name": "a json.dumps title with a \\u escape is read",
+      "files": {
+        "knowledge/decision/DEC-2026-001.md": "---\ntype: decision\nid: DEC-2026-001\ntitle: \"Pin the caf\\u00e9 image\"\nstatus: active\ndate: 2026-12-01\nscope:\n  paths:\n  - apps/**\nsources:\n- type: pr\n  ref: acme/gitops#297\n---\n\nBody.\n"
+      },
+      "indexed": {
+        "DEC-2026-001": [
+          "active"
+        ]
+      }
+    },
+    {
+      "name": "an id of 80 characters is read",
+      "files": {
+        "knowledge/decision/DEC-2026-002.md": "---\ntype: decision\nid: DEC-2026-11111111111111111111111111111111111111111111111111111111111111111111111\ntitle: Pin the base image\nstatus: active\ndate: 2026-12-01\nscope:\n  paths:\n  - apps/**\nsources:\n- type: pr\n  ref: acme/gitops#297\n---\n\nBody.\n"
+      },
+      "indexed": {
+        "DEC-2026-11111111111111111111111111111111111111111111111111111111111111111111111": [
+          "active"
+        ]
+      }
+    },
+    {
+      "name": "an id of 81 characters is outside the grammar",
+      "files": {
+        "knowledge/decision/DEC-2026-002.md": "---\ntype: decision\nid: DEC-2026-111111111111111111111111111111111111111111111111111111111111111111111111\ntitle: Pin the base image\nstatus: active\ndate: 2026-12-01\nscope:\n  paths:\n  - apps/**\nsources:\n- type: pr\n  ref: acme/gitops#297\n---\n\nBody.\n"
+      },
+      "indexed": {
+        "DEC-2026-002": [
+          "active"
+        ]
+      },
+      "uncertain": [
+        "DEC-2026-002",
+        "DEC-2026-111111111111111111111111111111111111111111111111111111111111111111111111"
+      ]
+    },
+    {
+      "name": "an external doc's id of .. is no id, so its file name's id is claimed",
+      "files": {
+        "docs/adr/DEC-2026-005.md": "---\nid: ..\ntitle: Draft\n---\n",
+        "docs/rfcs/0002-real.md": "---\ntype: decision\nid: DEC-2026-005\ntitle: Pin the base image\nstatus: active\ndate: 2026-12-01\nscope:\n  paths:\n  - apps/**\nsources:\n- type: pr\n  ref: acme/gitops#297\n---\n\nBody.\n"
+      },
+      "indexed": {},
+      "uncertain": [
+        "DEC-2026-005"
+      ]
+    },
+    {
+      "name": "a record file named ..md is loaded",
+      "files": {
+        "knowledge/decision/..md": "---\ntype: decision\nid: DEC-2026-001\ntitle: Pin the base image\nstatus: active\ndate: 2026-12-01\nscope:\n  paths:\n  - apps/**\nsources:\n- type: pr\n  ref: acme/gitops#297\n---\n\nBody.\n"
+      },
+      "indexed": {
+        "DEC-2026-001": [
+          "active"
+        ]
+      }
+    },
+    {
+      "name": "a line of U+00A0 after untrusted continues its value, which the curator can't decode",
+      "files": {
+        "knowledge/decision/DEC-2026-001.md": "---\ntype: decision\nid: DEC-2026-001\ntitle: Pin the base image\nstatus: active\nuntrusted: true\n   \ndate: 2026-12-01\nscope:\n  paths:\n  - apps/**\nsources:\n- type: pr\n  ref: acme/gitops#297\n---\n\nBody.\n"
+      },
+      "indexed": {},
+      "uncertain": [
+        "DEC-2026-001"
+      ]
+    },
+    {
+      "name": "a line of U+3000 after untrusted continues its value",
+      "files": {
+        "knowledge/decision/DEC-2026-001.md": "---\ntype: decision\nid: DEC-2026-001\ntitle: Pin the base image\nstatus: active\nuntrusted: true\n 　\ndate: 2026-12-01\nscope:\n  paths:\n  - apps/**\nsources:\n- type: pr\n  ref: acme/gitops#297\n---\n\nBody.\n"
+      },
+      "indexed": {},
+      "uncertain": [
+        "DEC-2026-001"
+      ]
+    },
+    {
+      "name": "evidence that is text through a U+00A0 line fails the curator's decode",
+      "files": {
+        "knowledge/decision/DEC-2026-001.md": "---\ntype: decision\nid: DEC-2026-001\ntitle: Pin the base image\nstatus: active\ndate: 2026-12-01\nscope:\n  paths:\n  - apps/**\nsources:\n- type: pr\n  ref: acme/gitops#297\nevidence:\n   \n---\n\nBody.\n"
+      },
+      "indexed": {},
+      "uncertain": [
+        "DEC-2026-001"
+      ]
+    },
+    {
+      "name": "an external doc whose evidence is text through a U+00A0 line",
+      "files": {
+        "docs/adr/DEC-2026-001.md": "---\ntype: decision\nid: DEC-2026-001\ntitle: Pin the base image\nstatus: active\ndate: 2026-12-01\nscope:\n  paths:\n  - apps/**\nsources:\n- type: pr\n  ref: acme/gitops#297\nevidence:\n   \n---\n\nBody.\n"
+      },
+      "indexed": {},
+      "uncertain": [
+        "DEC-2026-001"
+      ]
+    },
+    {
+      "name": "untrusted: true with a U+00A0 before a comment is text",
+      "files": {
+        "knowledge/decision/DEC-2026-001.md": "---\ntype: decision\nid: DEC-2026-001\ntitle: Pin the base image\nstatus: active\ndate: 2026-12-01\nuntrusted: true  # c\nscope:\n  paths:\n  - apps/**\nsources:\n- type: pr\n  ref: acme/gitops#297\n---\n\nBody.\n"
+      },
+      "indexed": {},
+      "uncertain": [
+        "DEC-2026-001"
+      ]
+    },
+    {
+      "name": "a knowledge copy the curator can't decode holds no id against an external doc",
+      "files": {
+        "knowledge/decision/DEC-2026-001.md": "---\ntype: decision\nid: DEC-2026-001\ntitle: Pin the base image\nstatus: active\ndate: 2026-12-01\nsources:\n- type: pr\n  ref: acme/gitops#297\nevidence:\n   \n---\n\nBody.\n",
+        "docs/adr/DEC-2026-001.md": "---\ntype: decision\nid: DEC-2026-001\ntitle: Pin the base image\nstatus: active\ndate: 2026-12-01\nscope:\n  paths:\n  - apps/**\nsources:\n- type: pr\n  ref: acme/gitops#297\n---\n\nBody.\n"
+      },
+      "indexed": {
+        "DEC-2026-001": [
+          "active"
+        ]
+      },
+      "uncertain": [
+        "DEC-2026-001"
+      ]
+    },
+    {
+      "name": "a scope that is text through a U+00A0 line",
+      "files": {
+        "knowledge/decision/DEC-2026-001.md": "---\ntype: decision\nid: DEC-2026-001\ntitle: Pin the base image\nstatus: active\ndate: 2026-12-01\nscope:\n   \nsources:\n- type: pr\n  ref: acme/gitops#297\n---\n\nBody.\n"
+      },
+      "indexed": {},
+      "uncertain": [
+        "DEC-2026-001"
+      ]
+    },
+    {
+      "name": "a file named İndex.md is index.md to the curator, and skipped",
+      "files": {
+        "knowledge/decision/İndex.md": "---\ntype: decision\nid: DEC-2026-001\ntitle: Pin the base image\nstatus: active\ndate: 2026-12-01\nscope:\n  paths:\n  - apps/**\nsources:\n- type: pr\n  ref: acme/gitops#297\n---\n\nBody.\n"
+      },
       "indexed": {}
+    },
+    {
+      "name": "an external doc named İndex.md is skipped",
+      "files": {
+        "docs/adr/İndex.md": "---\ntype: decision\nid: DEC-2026-001\ntitle: Pin the base image\nstatus: active\ndate: 2026-12-01\nscope:\n  paths:\n  - apps/**\nsources:\n- type: pr\n  ref: acme/gitops#297\n---\n\nBody.\n"
+      },
+      "indexed": {}
+    },
+    {
+      "name": "a skipped İndex.md holds no id against an external doc",
+      "files": {
+        "knowledge/decision/İndex.md": "---\ntype: decision\nid: DEC-2026-001\ntitle: Pin\nstatus: active\n---\n\nBody.\n",
+        "docs/adr/DEC-2026-001.md": "---\ntype: decision\nid: DEC-2026-001\ntitle: Pin the base image\nstatus: active\ndate: 2026-12-01\nscope:\n  paths:\n  - apps/**\nsources:\n- type: pr\n  ref: acme/gitops#297\n---\n\nBody.\n"
+      },
+      "indexed": {
+        "DEC-2026-001": [
+          "active"
+        ]
+      }
+    },
+    {
+      "name": "a skipped external İndex.md claims no id",
+      "files": {
+        "docs/adr/İndex.md": "---\ntype: decision\nid: DEC-2026-001\ntitle: Pin the base image\nstatus: retired\ndate: 2026-12-01\nscope:\n  paths:\n  - apps/**\nsources:\n- type: pr\n  ref: acme/gitops#297\n---\n\nBody.\n",
+        "docs/adrs/DEC-2026-001.md": "---\ntype: decision\nid: DEC-2026-001\ntitle: Pin the base image\nstatus: active\ndate: 2026-12-01\nscope:\n  paths:\n  - apps/**\nsources:\n- type: pr\n  ref: acme/gitops#297\n---\n\nBody.\n"
+      },
+      "indexed": {
+        "DEC-2026-001": [
+          "active"
+        ]
+      }
     }
   ]
 }

@@ -649,6 +649,249 @@ def load_mapping(text: str | None) -> dict | None:
     return loaded if isinstance(loaded, dict) else None
 
 
+# The frontmatter the review is sure of: a line grammar it owns, not a mirror of either YAML reader. A file
+# inside it reads the same in PyYAML and in the curator's sigs.k8s.io/yaml (go-yaml v2, YAML 1.1): block
+# mappings and lists, one-line flow lists, RecordMeta's keys and lower-case extra keys, scalars no YAML 1.1
+# resolver reads as other than text, double-quoted text with escapes both read alike, single-quoted text,
+# and comments. Outside it, the file's ids are uncertain (RecordSet.unsure). What proposal writes is inside.
+
+_FM_ID = r"(?:DEC|LES)-[0-9]{4}-[0-9]{3,71}"  # reSafeDocRecordID keeps 80 characters; a longer id is renamed
+_FM_ODD = "\\x00-\\x1f\\x7f-\\x9f\\u2028\\u2029\\ufeff\\ufffe\\uffff\\ud800-\\udfff"
+# \" \\ and \t, and \u for a printable code point from U+00A0 on that isn't a line or paragraph separator,
+# the byte-order mark, a surrogate, U+FFFE or U+FFFF: both readers decode these alike. json.dumps writes only these.
+_FM_DQ_ESC = (r'\\["\\t]|\\u(?:00[a-fA-F][0-9a-fA-F]|0[1-9a-fA-F][0-9a-fA-F]{2}|1[0-9a-fA-F]{3}'
+              r'|20[013-9a-fA-F][0-9a-fA-F]|202[0-7a-fA-F]|2[1-9a-fA-F][0-9a-fA-F]{2}|[3-9a-cA-C][0-9a-fA-F]{3}'
+              r'|[eE][0-9a-fA-F]{3}|[fF][0-9a-dA-D][0-9a-fA-F]{2}|[fF][eE][0-9a-eA-E][0-9a-fA-F]|[fF][eE][fF][0-9a-eA-E]'
+              r'|[fF][fF][0-9a-eA-E][0-9a-fA-F]|[fF][fF][fF][0-9a-dA-D])')
+_FM_DQ = re.compile(rf'"(?:[^"\\{_FM_ODD}]|{_FM_DQ_ESC})*"')
+_FM_SQ = re.compile(rf"'(?:[^'{_FM_ODD}]|'')*'")
+_FM_PLAIN = re.compile(rf"[A-Za-z0-9/.(][^{_FM_ODD}]*")
+# In a flow list, no ":" or "?" either: older readers part on a colon inside a flow scalar.
+_FM_FLOW_PLAIN = re.compile(rf"[A-Za-z0-9/.(][^{_FM_ODD},:?\[\]{{}}]*")
+# Anything a YAML 1.1 resolver could read as other than text.
+_FM_NOT_TEXT = re.compile(
+    r"(?:y|Y|yes|Yes|YES|n|N|no|No|NO|true|True|TRUE|false|False|FALSE|on|On|ON|off|Off|OFF"
+    r"|~|null|Null|NULL|=|<<"
+    r"|[-+]?\.(?:inf|Inf|INF|nan|NaN|NAN)"
+    r"|[-+]?[0-9.][0-9a-fA-FxXoObB_.:eE+-]*"
+    r"|[0-9]{4}-[0-9]{1,2}-[0-9]{1,2}(?:[Tt ].*)?)")
+
+
+def _fm_plain_ok(v: str, pattern=_FM_PLAIN) -> bool:
+    return (bool(pattern.fullmatch(v)) and ": " not in v and " #" not in v and not v.endswith((":", " "))
+            and not _FM_NOT_TEXT.fullmatch(v))
+
+
+def _fm_text(v: str) -> bool:
+    return bool(_FM_DQ.fullmatch(v) or _FM_SQ.fullmatch(v)) or _fm_plain_ok(v)
+
+
+def _fm_uncomment(v: str | None) -> str | None:
+    """The value with a trailing comment dropped, as both readers drop it."""
+    if v is None:
+        return None
+    m = _FM_DQ.match(v) or _FM_SQ.match(v)
+    if m:
+        rest = v[m.end():]
+        return m.group(0) if re.fullmatch(r"(?: +#.*)?", rest) else v
+    if v.startswith("#"):
+        return None
+    cut = v.find(" #")
+    return v[:cut].rstrip(" ") if cut >= 0 else v
+
+
+def _fm_token(v: str) -> bool:
+    return bool(re.fullmatch(r"[a-z][a-z0-9_-]*", v)) and not _FM_NOT_TEXT.fullmatch(v)
+
+
+def _fm_date(v: str) -> bool:
+    return bool(re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}|'[0-9]{4}-[0-9]{2}-[0-9]{2}'|\"[0-9]{4}-[0-9]{2}-[0-9]{2}\"", v))
+
+
+def _fm_rid(v: str) -> bool:
+    return bool(re.fullmatch(rf"{_FM_ID}|'{_FM_ID}'|\"{_FM_ID}\"", v))
+
+
+def _fm_flow(v: str, item) -> bool:
+    """A one-line flow list of items, or []."""
+    if not (v.startswith("[") and v.endswith("]")):
+        return False
+    inner = v[1:-1].strip(" ")
+    if not inner:
+        return True
+    parts, i = [], 0
+    while True:
+        m = _FM_DQ.match(inner, i) or _FM_SQ.match(inner, i)
+        if m:
+            parts.append(m.group(0)); j = m.end()
+        else:
+            j = inner.find(",", i)
+            j = len(inner) if j < 0 else j
+            part = inner[i:j].strip(" ")
+            if not _fm_plain_ok(part, _FM_FLOW_PLAIN):
+                return False
+            parts.append(part)
+        rest = inner[j:]
+        if not rest.strip(" "):
+            break
+        sep = re.match(r" *, *", rest)
+        if not sep or sep.end() == len(rest):
+            return False
+        i = j + sep.end()
+    return all(item(p) for p in parts)
+
+
+_FM_SCALARS = {"type": lambda v: v in ("decision", "lesson"), "id": _fm_rid, "title": _fm_text,
+               "status": lambda v: _fm_token(v) or v in ('""', "''"),
+               "date": _fm_date, "superseded_by": lambda v: _fm_rid(v) or v in ('""', "''"),
+               "untrusted": lambda v: v in ("true", "false"), "repo": _fm_text, "role": _fm_token}
+_FM_BLOCKS = {"scope", "sources", "evidence", "supersedes", "guard"}
+_FM_SCOPE_KEYS = {"paths", "resources", "clusters", "checks"}
+_FM_EXTRA_KEY = re.compile(r"[a-z][a-z0-9_-]*")
+_FM_KNOWN = set(_FM_SCALARS) | _FM_BLOCKS | {"declares", "intent", "phases"}  # RECORD_META_KEYS, a test holds
+
+
+def _fm_lines(head: str) -> list[str]:
+    # Blank means spaces only: YAML's white space is space and tab, so a line of U+00A0 or U+3000 is text to
+    # both readers (a value's continuation), never a blank line.
+    return [ln for ln in head.split("\n") if ln.strip(" ") and not re.fullmatch(r" *#.*", ln)]
+
+
+def frontmatter_outside_grammar(head: str) -> str:
+    """"" when every line of the frontmatter fits the grammar, else the first reason it doesn't."""
+    if "\r" in head or "\t" in head:
+        return "CR or tab"
+    lines = _fm_lines(head)
+    seen, i = set(), 0
+    while i < len(lines):
+        ln = lines[i]
+        m = re.fullmatch(r"([a-zA-Z_][^:]*):(?: (.*))?", ln)
+        if not m:
+            return f"top line: {ln[:60]!r}"
+        key, val = m.group(1), _fm_uncomment(m.group(2))
+        if key in seen:
+            return f"duplicate {key}"
+        seen.add(key)
+        if key not in _FM_KNOWN and go_fold(key) in _FM_KNOWN:
+            return f"key case {key}"
+        i += 1
+        body = []
+        while i < len(lines) and lines[i].startswith((" ", "-")):
+            body.append(lines[i]); i += 1
+        if key in _FM_SCALARS:
+            if body or val is None or not _FM_SCALARS[key](val):
+                return f"{key} value {val!r}"
+        elif key in _FM_BLOCKS:
+            why = {"scope": _fm_scope, "sources": _fm_sources, "evidence": _fm_evidence, "supersedes": _fm_supersedes,
+                   "guard": _fm_guard}[key](val, body)
+            if why:
+                return f"{key}: {why}"
+        elif key in ("declares", "intent", "phases"):
+            return key
+        elif _FM_EXTRA_KEY.fullmatch(key) and not _FM_NOT_TEXT.fullmatch(key):  # a key such as null or y is no text key
+            if not _fm_text_list(val, body, 0) and (body or val is None or not _fm_text(val)):
+                return f"extra {key} value"
+        else:
+            return f"key {key!r}"
+    return ""
+
+
+def _fm_text_list(val, body, indent, item=_fm_text) -> bool:
+    """A flow list on the key's line, or a block list at indent or indent+2."""
+    if val is not None:
+        return not body and _fm_flow(val, item)
+    if not body:
+        return False
+    pre = re.match(r" *", body[0]).group(0)
+    if len(pre) not in (indent, indent + 2):
+        return False
+    for ln in body:
+        if not ln.startswith(pre + "- "):
+            return False
+        v = _fm_uncomment(ln[len(pre) + 2:])
+        if v is None or not item(v):
+            return False
+    return True
+
+
+def _fm_submap(body, allowed=None):
+    """(key, value, body) for each two-space key of a block mapping, or None."""
+    out, i, seen = [], 0, set()
+    while i < len(body):
+        m = re.fullmatch(r"  ([a-z_]+):(?: (.*))?", body[i])
+        if not m or m.group(1) in seen or _FM_NOT_TEXT.fullmatch(m.group(1)) or (allowed is not None and m.group(1) not in allowed):
+            return None
+        seen.add(m.group(1)); i += 1
+        sub = []
+        while i < len(body) and not re.match(r"  [a-z_]+:", body[i]):
+            sub.append(body[i]); i += 1
+        out.append((m.group(1), _fm_uncomment(m.group(2)), sub))
+    return out
+
+
+def _fm_scope(val, body):
+    if val is not None:
+        return "" if val == "{}" and not body else "inline"
+    parts = _fm_submap(body, _FM_SCOPE_KEYS)
+    if parts is None:
+        return "keys"
+    for k, v, sub in parts:
+        if not _fm_text_list(v, sub, 2):
+            return f"{k} items"
+    return ""
+
+
+def _fm_sources(val, body):
+    if val is not None or not body:
+        return "shape"
+    pre = re.match(r" *", body[0]).group(0)
+    if len(pre) not in (0, 2):
+        return "indent"
+    i = 0
+    while i < len(body):
+        m = re.fullmatch(re.escape(pre) + r"- type: (.*)", body[i])
+        t = _fm_uncomment(m.group(1)) if m else None
+        if t is None or not _fm_token(t):
+            return f"line {body[i][:50]!r}"
+        r = re.fullmatch(re.escape(pre) + r"  ref: (.*)", body[i + 1]) if i + 1 < len(body) else None
+        ref = _fm_uncomment(r.group(1)) if r else None
+        if ref is None or not _fm_text(ref):
+            return "ref"
+        i += 2
+    return ""
+
+
+def _fm_evidence(val, body):
+    if val is not None:
+        return "inline"
+    parts = _fm_submap(body)
+    if parts is None:
+        return "keys"
+    for k, v, sub in parts:
+        if k == "rejected_proposals":
+            if not _fm_text_list(v, sub, 2):
+                return "rejected_proposals items"
+        elif sub or v is None or not _fm_text(v):
+            return f"{k} value"
+    return ""
+
+
+def _fm_guard(val, body):
+    if val is not None:
+        return "inline"
+    parts = _fm_submap(body, {"rule", "severity"})
+    if parts is None:
+        return "keys"
+    for k, v, sub in parts:
+        if sub or v is None or not _fm_text(v):
+            return f"{k} value"
+    return ""
+
+
+def _fm_supersedes(val, body):
+    return "" if _fm_text_list(val, body, 0, _fm_rid) else "items"
+
+
 # What a record file's text is to the review.
 NO_FRONTMATTER = "no-frontmatter"   # the curator skips it too
 UNREADABLE = "unreadable"           # it has frontmatter the review couldn't load: maybe a record the curator reads
@@ -671,7 +914,7 @@ def record_meta(text: str | None, strict: bool = False) -> dict | str:
     meta = {} if not rest[:end].strip() else load_mapping(rest[:end])
     if meta is None:
         return UNREADABLE
-    if strict and (record_keys_merge(meta) or not _plain_frontmatter(rest[:end], meta)):
+    if strict and frontmatter_outside_grammar(rest[:end]):
         return MERGED
     return as_curator_keys(meta)
 
@@ -682,32 +925,7 @@ def _frontmatter_head(text: str) -> str:
     return trimmed[4:].split("\n---", 1)[0] if trimmed.startswith("---") else ""
 
 
-MERGED = "merged"  # frontmatter outside the plain form the review reads as the curator does (_plain_frontmatter)
-RECORD_ID_TEXT_MAX = 80  # reSafeDocRecordID: a longer id is renamed by the loaders
-_MAPPING_FIELDS = ("scope", "guard", "evidence")
-
-
-def _plain_frontmatter(head: str, meta: dict) -> bool:
-    """Whether a record's frontmatter is in the plain form whose reading here matches the curator's.
-    Outside it the two YAML readers part ways in ways not worth mirroring one by one: a merge key
-    (sigs.k8s.io/yaml lets it override earlier keys), a tag, a null key or an infinite or NaN
-    number (no JSON form, so the curator's decode fails), a top-level field in another case (the
-    external doc fallback matches keys exactly), and an id too long for the loaders to keep."""
-    if not _untagged_and_unmerged(head):
-        return False
-    for key in meta:
-        folded = go_fold(key)
-        if folded in RECORD_META_KEYS and key != folded:
-            return False
-    if isinstance(meta.get("id"), str) and len(meta["id"]) > RECORD_ID_TEXT_MAX:
-        return False
-    return _json_shaped(meta)
-
-
-def _untagged_and_unmerged(head: str) -> bool:
-    """No explicit tag and no plain << merge key, read from the YAML events: a "!" or "<<" inside
-    quoted text is text."""
-    return _yaml_marks(head) == (False, False)
+MERGED = "merged"  # frontmatter outside the grammar (frontmatter_outside_grammar): the review isn't sure of it
 
 
 def _yaml_marks(head: str) -> tuple[bool, bool]:
@@ -722,24 +940,6 @@ def _yaml_marks(head: str) -> tuple[bool, bool]:
     except Exception:  # noqa: BLE001 -- what won't parse is neither plain nor settled
         return True, True
     return tagged, merged
-
-
-def _json_shaped(value: Any, depth: int = 0) -> bool:
-    if depth > 32:
-        return False
-    if isinstance(value, float):
-        return value == value and value not in (float("inf"), float("-inf"))
-    if isinstance(value, dict):
-        return all(key is not None and _json_shaped(v, depth + 1) for key, v in value.items())
-    if isinstance(value, list):
-        return all(_json_shaped(v, depth + 1) for v in value)
-    return True
-
-
-def record_keys_merge(meta: dict) -> bool:
-    """Whether two top-level keys fold to one of RecordMeta's mapping fields (Scope and scope)."""
-    folded = [go_fold(key) for key in meta]
-    return any(folded.count(name) > 1 for name in _MAPPING_FIELDS)
 
 
 # RecordMeta's json tags (a2a/memory/types.go; a test holds the two equal).
@@ -912,40 +1112,38 @@ def record_roots(git: Git) -> tuple[list[str], bool]:
     text = git.read(intent_path) if mode in FILE_MODES else None
     if mode in FILE_MODES and text is None:
         return ["knowledge"], True
-    roots = []
-    intent = load_mapping(text)
-    if text is not None and intent is None and text.strip():
-        # The curator falls back to knowledge on a file it can't read too; this one may be one it can.
-        return ["knowledge"], True
-    if intent is not None and ("\ufffd" in text or not _untagged_and_unmerged(text) or not _json_shaped(intent)):
-        # Bytes that aren't UTF-8, a tag, a merge key (the curator lets it override paths), or a value with no
-        # JSON form (its decode fails, so it reads knowledge): the two readers may not agree on the roots.
-        return ["knowledge"], True
-    # intentRootsFromYAML's struct field has no json tag, so its JSON decode takes any case of "paths",
-    # the last spelling in byte order winning.
-    spellings = sorted((key for key in (intent or {}) if go_fold(key) == "paths"), key=lambda key: key.encode("utf-8", "surrogatepass"))
-    paths = intent[spellings[-1]] if spellings else None
-    # The curator decodes paths into []string through JSON: an entry that is a list or a mapping
-    # fails the whole file, which reads as knowledge, and a plain scalar YAML 1.1 reads as a number,
-    # a bool or a null becomes Go's spelling of it (0x10 is "16", yes is "true"). That spelling isn't
-    # mirrored here, so such an entry makes the roots uncertain.
-    if not isinstance(paths, list) or any(isinstance(raw, (list, dict)) for raw in paths):
+    if text is None or not text.strip():
         return ["knowledge"], False
-    uncertain = False
+    # The review is sure of one shape, the one intent files are written in: a `paths` key holding a list of
+    # text, in the frontmatter grammar, and comments. Anything else (another key, which the curator's decode
+    # must still read; a key in another case, which it matches; a value it might decode otherwise or fail
+    # on) makes the roots uncertain.
+    lines = _fm_lines(text)
+    if not lines:
+        return ["knowledge"], False
+    m = re.fullmatch(r"paths:(?: (.*))?", lines[0])
+    if "\r" in text or "\t" in text or "\ufffd" in text or not m:
+        return ["knowledge"], True
+    value, body = _fm_uncomment(m.group(1)), lines[1:]
+    if value is None and not body:
+        return ["knowledge"], False  # paths: with nothing is null, which reads knowledge
+    if not _fm_text_list(value, body, 0):
+        return ["knowledge"], True
+    intent = load_mapping(text)
+    paths = intent.get("paths") if isinstance(intent, dict) else None
+    if not isinstance(paths, list) or not all(isinstance(raw, str) for raw in paths):
+        return ["knowledge"], True
+    roots = []
     for raw in paths:
-        if raw is not None and not (isinstance(raw, str) and not _GO_YAML_NON_STRING.fullmatch(raw.strip())):
-            uncertain = True
-            continue
-        clean = _plain(raw).strip("/") if isinstance(raw, str) else ""
+        clean = _plain(raw).strip("/")
         if clean and clean != "." and ".." not in clean and clean not in roots:
             roots.append(clean)
-    return roots or ["knowledge"], uncertain
+    return roots or ["knowledge"], False
 
 
 # Plain scalar text that sigs.k8s.io/yaml may read as something other than that text: anything
 # number-led, .inf and .nan, and YAML 1.1's bool and null words. A quoted one is text to both, but the loader
 # here can't tell them apart, so either counts as uncertain.
-_GO_YAML_NON_STRING = re.compile(r"(?i)[-+0-9].*|\.[0-9].*|[-+]?\.(inf|nan)|y|n|yes|no|on|off|true|false|null|~")
 
 
 def strip_knowledge_leaf(root: str) -> str:
@@ -1173,7 +1371,6 @@ RECORD_STATUSES = ("proposed", "active", "rejected", "superseded", "retired")
 # Below the snapshot's 32 MiB, with room for what else it carries: past it, nothing is certain.
 RECORD_BYTES_MAX = 24 << 20
 # RecordMeta's text fields, which a value of another type fails to decode, dropping the file.
-_RECORD_TEXT_KEYS = ("type", "id", "title", "status", "date", "repo", "role", "superseded_by")
 
 
 def _go_ext(path: str) -> str:
@@ -1191,7 +1388,7 @@ def snapshot_admits(path: str, plan_dirs: frozenset = frozenset()) -> bool:
         return False
     if path == ".kube-agents/intent.yaml":
         return True
-    ext = _go_ext(path).lower()
+    ext = go_lower(_go_ext(path))
     if path.startswith("knowledge/") and ext in (".md", ".yaml", ".yml"):
         return True
     if ext != ".md":
@@ -1277,13 +1474,29 @@ class RecordSet:
                 self.uncertain.update(RECORD_ID_IN_TEXT_RE.findall("\n".join(scalars)))
                 self.uncertain.update(RECORD_ID_IN_TEXT_RE.findall(_frontmatter_head(text)))
                 return
-        head = None if text is None else text.split("\n---", 1)[0]
+        head = None if text is None else _frontmatter_head(text)
         # It doesn't load, or it is tagged (a tag such as !!binary spells an id the loader shows otherwise):
         # with an escape or a tag, any id may be in it.
         if head is None or "\\" in head or "!" in head or "\ufffd" in head:
             self.unknown = True
             return
         self.uncertain.update(RECORD_ID_IN_TEXT_RE.findall(head))
+
+    def unsure_doc(self, text: str, path: str) -> None:
+        """An external doc that isn't a full record: the ids its file name, or its frontmatter as either of the
+        curator's readers slices it, could give; every id when an escape, a tag or bytes that weren't UTF-8 could
+        spell one otherwise."""
+        self.uncertain.update(id_.upper() for id_ in re.findall(RECORD_ID_IN_TEXT_RE.pattern, path.rsplit("/", 1)[-1], re.I))
+        heads = [_frontmatter_head(text)]
+        if text.startswith("---\r\n"):
+            heads.append(text[5:].split("\n---", 1)[0])  # the fallback's slice drops the CR's newline too
+        elif text.startswith("---\n"):
+            heads.append(text[4:].split("\n---", 1)[0])
+        for head in heads:
+            if "\\" in head or "!" in head or "\ufffd" in head:
+                self.unknown = True
+                return
+            self.uncertain.update(id_.upper() for id_ in re.findall(RECORD_ID_IN_TEXT_RE.pattern, head, re.I))
 
     def active(self, ref: str) -> str:
         """record-active for ref: met while every copy is active, not met while none is or there's none."""
@@ -1307,62 +1520,6 @@ def _yaml_scalars(head: str) -> list[str] | None:
         return None
 
 
-# RecordEvidence's one []string field. Its other fields, and RecordGuard's rule and severity, are strings;
-# RecordScope's four are []string, and a key a struct doesn't name is ignored (a2a/memory/types.go).
-_STRING_LIST_FIELDS = (("evidence", "rejected_proposals"),)
-
-
-def _record_text_problem(meta: dict) -> str:
-    """Why the curator's decode would drop this frontmatter, or "": a text field that isn't text, or a
-    nested field of a type its struct doesn't take. "?" when the review can't tell."""
-    for key in _RECORD_TEXT_KEYS:
-        if isinstance(meta.get(key), (list, dict)):
-            return "type"  # a scalar decodes as its text (sigs.k8s.io/yaml reads the target type), a list or mapping doesn't
-    if isinstance(meta.get("untrusted"), str):
-        return "?"  # y, n and their capitals are bools to the curator's YAML 1.1, text to this loader
-    if meta.get("untrusted") is not None and not isinstance(meta.get("untrusted"), bool):
-        return "type"
-    for key, fields in (("scope", ("paths", "resources", "clusters", "checks")), ("evidence", None), ("guard", None)):
-        value = meta.get(key)
-        if value is None:
-            continue
-        if not isinstance(value, dict):
-            return "type"
-        for name, item in value.items():
-            if item is None or (key == "guard" and name == "expect"):
-                continue  # guard.expect is a struct, which record_problems leaves unsettled
-            if (key, name) in _STRING_LIST_FIELDS or (key == "scope" and name in fields):
-                if not (isinstance(item, list) and not any(isinstance(v, (list, dict)) for v in item)):
-                    return "type"  # a []string field: a list of scalars decodes, anything else fails
-            elif isinstance(item, (list, dict)) and key != "scope":
-                return "type"  # a string field takes a scalar as its text, never a list or mapping
-    if meta.get("supersedes") is not None and not (isinstance(meta["supersedes"], list) and not any(isinstance(v, (list, dict)) for v in meta["supersedes"])):
-        return "type"
-    if meta.get("declares") is not None and not isinstance(meta["declares"], list):
-        return "type"
-    if meta.get("declares"):
-        return "?"  # normalizeDeclaresIntoMeta turns declares into scope and a guard, which isn't mirrored
-    for key in ("scope", "guard", "evidence", "sources"):
-        value = meta.get(key)
-        for item in (value if isinstance(value, list) else [value]):
-            # The curator's JSON decode matches a nested key by case-folded name; only the exact one is read here.
-            if isinstance(item, dict) and any(go_fold(name) != name for name in item):
-                return "?"
-    if _holds_tagged(meta):
-        return "?"  # binary, set or ordered-map tags load as values the curator's decode reads otherwise
-    return ""
-
-
-def _holds_tagged(value: Any, depth: int = 0) -> bool:
-    if isinstance(value, (bytes, bytearray, set, frozenset, tuple)) or depth > 32:
-        return True
-    if isinstance(value, dict):
-        return any(_holds_tagged(v, depth + 1) for v in value.values())
-    if isinstance(value, list):
-        return any(_holds_tagged(v, depth + 1) for v in value)
-    return False
-
-
 def _go_has_text(value: Any, trim: bool = True) -> bool:
     """Whether a string field the curator decodes value into is non-empty: a number, bool or date
     becomes its text, which never is."""
@@ -1375,7 +1532,7 @@ def _go_has_text(value: Any, trim: bool = True) -> bool:
 
 def record_problems(meta: dict) -> list[str]:
     """ValidateRecord for a decision or lesson as a project record (types.go), the source check included.
-    "?" means a check the review doesn't mirror."""
+    Only frontmatter inside the grammar reaches it, so every value is text, a list of text, or a bool."""
     errs = []
     raw_status = meta.get("status")
     status = "active" if raw_status in (None, "") else raw_status
@@ -1393,9 +1550,7 @@ def record_problems(meta: dict) -> list[str]:
     guard = meta.get("guard") or {}
     if guard.get("severity") not in (None, "", "block", "warn", "info"):
         errs.append("guard")
-    if guard.get("expect") is not None:
-        errs.append("?")
-    if meta.get("type") == "lesson" and status == "active" and not _go_has_text((meta.get("evidence") or {}).get("pull_request")):
+    if meta.get("type") == "lesson" and status == "active" and not _go_has_text((meta.get("evidence") or {}).get("pull_request"), trim=False):
         errs.append("evidence")
     if status == "superseded" and not _go_has_text(meta.get("superseded_by"), trim=False):
         errs.append("superseded_by")
@@ -1406,20 +1561,20 @@ def record_problems(meta: dict) -> list[str]:
     return errs
 
 
-# reExternalDocID, the id a doc's file name gives it when its frontmatter gives none.
-_EXTERNAL_DOC_ID_RE = re.compile(r"(?i)\b(DEC-[0-9]{4}-[0-9]{3,}|LES-[0-9]{4}-[0-9]{3,}|ADR-[0-9]{1,5}|RFC-[0-9]{1,5}|RUN-[0-9]{1,5}"
-                                 r"|BP-[0-9]{1,5}|TEN-[0-9]{1,5}|MET-[0-9]{1,5}|ESC-[0-9]{1,5}|OBS-[0-9]{1,5})\b", re.ASCII)
-_SAFE_DOC_ID_RE = re.compile(r"[A-Za-z0-9_.-]{1,80}")
+def go_lower(text: str) -> str:
+    """strings.ToLower: each code point by its simple lowercase mapping. str.lower uses the full mapping,
+    which differs only for U+0130 (Go gives "i", Python "i" and a combining dot above)."""
+    return text.replace("\u0130", "i").lower()
 
 
-def _external_doc_claim(meta: dict | None, path: str) -> str:
-    """The id parseExternalDocRecord gives a doc that isn't a full record: its frontmatter's, else
-    the decision or lesson id in its file name."""
-    # isValidDocRecordID: the safe pattern, and never "." or "..".
-    if meta and isinstance(meta.get("id"), str) and _go_trim(meta["id"]) not in (".", "..") and _SAFE_DOC_ID_RE.fullmatch(_go_trim(meta["id"])):
-        return _go_trim(meta["id"])
-    found = _EXTERNAL_DOC_ID_RE.search(path.rsplit("/", 1)[-1].rsplit(".", 1)[0])
-    return found.group(1).upper() if found else ""
+def _meta_shaped(meta: dict) -> bool:
+    """The value types RecordMeta's fields take, for what record_problems reads: a belt to the grammar's
+    braces, so a value of another type is never read as one the curator decodes."""
+    return (all(isinstance(meta.get(k), (str, type(None))) for k in ("type", "id", "title", "status", "date", "repo", "role", "superseded_by"))
+            and isinstance(meta.get("untrusted"), (bool, type(None)))
+            and all(isinstance(meta.get(k), (dict, type(None))) for k in ("scope", "evidence", "guard"))
+            and isinstance(meta.get("sources"), (list, type(None)))
+            and all(isinstance(src, dict) for src in meta.get("sources") or []))
 
 
 def record_set(git: Git) -> RecordSet:
@@ -1458,7 +1613,7 @@ def record_set(git: Git) -> RecordSet:
             return []
         out = []
         for path, size in sorted(listed[0]):
-            name = path.rsplit("/", 1)[-1].lower()
+            name = go_lower(path.rsplit("/", 1)[-1])
             # LoadRecords and the doc loader take a ".md" suffix as written: a.MD is admitted, never loaded.
             if not path.endswith(".md") or name in SKIP_RECORD_FILES or not snapshot_admits(path, plan_dirs):
                 continue
@@ -1488,18 +1643,12 @@ def record_set(git: Git) -> RecordSet:
                 meta = UNREADABLE  # git's bytes weren't UTF-8 (read with replacement), which the curator's decode refuses
             if meta == NO_FRONTMATTER:
                 continue  # ParseRecord refuses it
-            if not isinstance(meta, dict):
+            if not isinstance(meta, dict) or not _meta_shaped(meta):
                 found.unsure(text, path)
                 continue
-            problem = _record_text_problem(meta)
-            if problem == "type":
-                continue  # the curator's decode fails, and LoadRecords skips the file
             if isinstance(meta.get("id"), str):
                 loaded_ids.add(meta["id"])
-            errs = record_problems(meta) if not problem else ["?"]
-            if "?" in errs:
-                found.unsure(text, path)
-            elif not errs:
+            if not record_problems(meta):
                 index(meta)
     # loadExternalDocRecordsFromRoots: a doc that reads as a full record keeps its id, and is skipped
     # when an earlier record or doc has it; any other doc takes an id from its frontmatter or file
@@ -1509,23 +1658,9 @@ def record_set(git: Git) -> RecordSet:
             meta = record_meta(text, strict=True)
             if isinstance(meta, dict) and "\ufffd" in _frontmatter_head(text):
                 meta = UNREADABLE
-            if text.startswith("\ufeff") and not (isinstance(meta, dict) and not _record_text_problem(meta) and not record_problems(meta)):
-                # parseExternalDocRecord's fallback for a doc that isn't a full record keeps the BOM, so its
-                # frontmatter isn't read there: whichever id the doc claims can't be told.
-                for candidate in (_external_doc_claim(meta if isinstance(meta, dict) else None, path), _external_doc_claim(None, path)):
-                    if candidate:
-                        found.uncertain.add(candidate)
-                        loaded_ids.add(candidate)
-                continue
-            if meta in (UNREADABLE, MERGED) or (isinstance(meta, dict) and _record_text_problem(meta) == "?"):
-                found.unsure(text, path)
-                continue
-            full = isinstance(meta, dict) and not _record_text_problem(meta)
+            full = isinstance(meta, dict) and _meta_shaped(meta)
             errs = record_problems(meta) if full else ["not a record"]
-            if "?" in errs:
-                found.unsure(text, path)
-                continue
-            project = full and isinstance(meta.get("role"), str) and meta["role"] == "project"
+            project = full and meta.get("role") == "project"
             if full and not [e for e in errs if e != "sources" or project]:
                 if meta["id"] in loaded_ids:
                     continue
@@ -1533,11 +1668,11 @@ def record_set(git: Git) -> RecordSet:
                 if not errs:
                     index(meta)
                 continue
-            claimed = _external_doc_claim(meta if isinstance(meta, dict) else None, path)
-            if claimed and isinstance(meta, dict) and meta.get("id") is not None and not isinstance(meta["id"], str):
-                found.uncertain.add(claimed)  # the curator claims the id's text, which the review doesn't spell
-            if claimed:
-                loaded_ids.add(claimed)  # a frontmatter id already held is skipped, which holds it all the same
+            # Any other doc takes the id parseExternalDocRecord's fallback finds in its frontmatter, else its
+            # file name's. That fallback is a third reader (exact keys, its own fence slicing, a BOM kept),
+            # not mirrored: every id the doc could name there, and its file name's, is uncertain.
+            found.unsure_doc(text, path)
+            loaded_ids.update(found.uncertain)
     return found
 
 

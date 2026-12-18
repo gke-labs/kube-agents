@@ -859,8 +859,9 @@ class ThePlanDirectoriesAreTheCuratorsTable(unittest.TestCase):
 
 
 class AnIntentRootTheCuratorMaySpellOtherwise(unittest.TestCase):
-    """The curator reads paths through JSON, so a plain scalar YAML 1.1 reads as a number, a bool or a
-    null comes out in Go's spelling (0x10 is "16", yes is "true"). Such a root is uncertain here."""
+    """The review is sure of intent.yaml in one shape: a paths list of text, in the frontmatter grammar,
+    and comments. Anything else may read otherwise to the curator (a YAML 1.1 number, bool or null in Go's
+    spelling, a decode that fails and reads knowledge), so the roots are uncertain."""
 
     def roots(self, intent):
         with tempfile.TemporaryDirectory() as tmp:
@@ -869,27 +870,26 @@ class AnIntentRootTheCuratorMaySpellOtherwise(unittest.TestCase):
             return ps.record_roots(ps.Git(repo.root, "HEAD", ps.time.monotonic() + 60))
 
     def test_a_number_bool_or_null_word_is_uncertain(self):
-        for entry in ("1", "0x10", "1e3", "017", ".5", "-1", "yes", "On", "true", "'null'"):
+        for entry in ("1", "0x10", "1e3", "017", ".5", "-1", "yes", "On", "true", "null", "~", ".inf", "2026-01-01"):
             with self.subTest(entry=entry):
-                self.assertEqual(self.roots(f"paths:\n- {entry}\n- docs\n"), (["docs"], True))
-        # .inf has no JSON form: the curator's decode fails and it reads knowledge.
-        self.assertEqual(self.roots("paths:\n- .inf\n- docs\n"), (["knowledge"], True))
+                self.assertEqual(self.roots(f"paths:\n- {entry}\n- docs\n"), (["knowledge"], True))
+        self.assertEqual(self.roots("paths:\n-\n- docs\n"), (["knowledge"], True))
 
-    def test_an_intent_file_the_two_readers_may_read_apart_is_uncertain(self):
+    def test_an_intent_file_outside_the_one_shape_is_uncertain(self):
         for text in ("paths: [knowledge]\n<<: {paths: [records]}\n", "paths: [docs]\nweight: .inf\n",
-                     "paths: [docs]\nnotes: {~: a}\n", "paths: !!seq [docs]\n", "paths: [docs]\nnote: caf\ufffd\n"):
+                     "paths: [docs]\nnotes: {~: a}\n", "paths: !!seq [docs]\n", "paths: [docs]\nnote: caf\ufffd\n",
+                     "Paths: [docs]\n", "PATHS: none\npaths: [docs]\n", "paths: [docs]\nnote: a\n", "paths: docs\n",
+                     "paths: [docs]\npaths: [records]\n", "paths:\r\n- docs\r\n", "paths:\n  - [docs]\n"):
             with self.subTest(text=text):
                 self.assertEqual(self.roots(text), (["knowledge"], True))
-        self.assertEqual(self.roots('paths: [docs]\nnote: "a ! and << in text"\n'), (["docs"], False))
 
-    def test_plain_path_text_is_certain(self):
-        for entry in ("docs", "docs/v2", "'docs'", "knowledge/decisions", ".kube-agents", "a1"):
-            with self.subTest(entry=entry):
-                self.assertFalse(self.roots(f"paths:\n- {entry}\n")[1])
-
-    def test_a_null_entry_is_skipped_as_the_curator_skips_it(self):
-        self.assertEqual(self.roots("paths:\n- null\n- docs\n"), (["docs"], False))
-        self.assertEqual(self.roots("paths:\n-\n- docs\n"), (["docs"], False))
+    def test_the_one_shape_is_certain(self):
+        for text, roots in (("paths:\n- docs\n", ["docs"]), ("paths:\n  - docs\n  - records\n", ["docs", "records"]),
+                            ("paths: [docs, 'null']\n", ["docs", "null"]), ('paths: ["docs"]  # a ! and << in a comment\n', ["docs"]),
+                            ("# roots\npaths:\n- knowledge/decisions\n", ["knowledge/decisions"]), ("paths:\n- .kube-agents\n", [".kube-agents"]),
+                            ("paths:\n", ["knowledge"]), ("paths: []\n", ["knowledge"]), ("# nothing\n", ["knowledge"]), ("", ["knowledge"])):
+            with self.subTest(text=text):
+                self.assertEqual(self.roots(text), (roots, False))
 
 
 class AnIntentRootGitCantTakeIsLeftOut(unittest.TestCase):
