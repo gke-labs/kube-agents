@@ -351,7 +351,7 @@ What the operator renders per profile, as built (amended 10/6):
   failing it for everyone.
 - Per-task credentials (#3889). A worker gets two connections. Its pod connection,
   which presents the ServiceAccount token alone, gets the dispatch subjects, its inbox and
-  its topics, and no task subject. On the `helpers` profile only, while the map the callout
+  its topics, and no task subject. On the `helpers` profile's `unattended` tier only, while the map the callout
   serves holds the curator's own identity (the operator writes it only when it renders the
   curator), the pod connection also gets the curator's subjects: publish on `a2a.memory.query`
   and `a2a.topics.agent.platform.curator-outcomes`, and subscribe on
