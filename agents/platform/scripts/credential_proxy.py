@@ -9762,6 +9762,7 @@ class _UnixHTTPConnection(http.client.HTTPConnection):
 
 def _ask_revocations(
     path: str, fields: Mapping[str, str], timeout: float, what: str, jti: str, refused: type[Exception],
+    kind: str | None = None,
 ) -> None:
     """Return if the revocation process answers 200 ``{"ok": true}`` to ``/check?<fields>``; raise ``refused`` otherwise.
 
@@ -9791,7 +9792,10 @@ def _ask_revocations(
         answer = None
     if isinstance(answer, dict) and isinstance(answer.get("reason"), str):
         reason = answer["reason"][:SESSION_REVOCATIONS_MAX_REASON_CHARS]
-    if status != HTTPStatus.OK or not isinstance(answer, dict) or answer.get("ok") is not True:
+    # A kind the caller asked about must come back in the answer: a process
+    # that predates the kind answers as the session check does, with none.
+    kind_answered = kind is None or (isinstance(answer, dict) and answer.get("kind") == kind)
+    if status != HTTPStatus.OK or not isinstance(answer, dict) or answer.get("ok") is not True or not kind_answered:
         detail = f": {reason}" if reason else f" (status {status})"
         raise refused(f"the {what} credential is revoked or cannot be checked{detail} (jti {jti})")
 
@@ -9819,6 +9823,7 @@ def check_task_revocation(path: str, jti: str, issued_at: int, timeout: float) -
         "task",
         jti,
         TaskCredentialEnded,
+        kind=TASK_REVOCATIONS_KIND,
     )
 
 

@@ -500,6 +500,10 @@ class SessionGateEnvironmentTest(unittest.TestCase):
 
 
 
+# The task check's ok answer echoes its kind (#10497's revocation process).
+TASK_OK = b'{"ok":true,"kind":"task"}'
+
+
 class TaskEndCheckTest(unittest.TestCase):
     """The task check (check_task_revocation) for a profile caller's credential that carries a permit.
 
@@ -509,6 +513,7 @@ class TaskEndCheckTest(unittest.TestCase):
 
     def setUp(self):
         self.revocations = FakeRevocations.start(self)
+        self.revocations.answer = (200, TASK_OK)
         self.task_ends = True
         self.socket_path = None
         self.timeout = 1.0
@@ -586,7 +591,7 @@ class TaskEndCheckTest(unittest.TestCase):
         for case in (PERMIT, UNATTENDED):
             with self.subTest(case=case["name"]):
                 self.revocations.requests.clear()
-                self.revocations.answer = (200, b'{"ok":true}')
+                self.revocations.answer = (200, TASK_OK)
                 status, body = self.kubectl(case)
                 self.assertEqual(200, status, body)
                 self.assertEqual(1, len(self.revocations.requests))
@@ -609,13 +614,21 @@ class TaskEndCheckTest(unittest.TestCase):
         self.executor.calls.clear()
         self.assert_ended(*self.kubectl(PERMIT))
 
+    def test_an_ok_without_the_task_kind_is_refused(self):
+        # A process that predates kind=task answers as the session check does,
+        # with no kind: that's no task answer.
+        for body in (b'{"ok":true}', b'{"ok":true,"kind":"session"}', b'{"ok":true,"kind":"Task"}', b'{"ok":true,"kind":null}'):
+            with self.subTest(body=body):
+                self.revocations.answer = (200, body)
+                self.assert_ended(*self.kubectl(PERMIT))
+
     def test_a_refusal_while_the_process_catches_up_is_for_that_request_only(self):
         # During start-up the process refuses (not caught up yet). Nothing is
         # remembered: the same credential is admitted on retry once the process
         # answers ok.
         self.revocations.answer = (403, b'{"ok":false,"reason":"the dispatcher has not been heard for long enough"}')
         self.assert_ended(*self.kubectl(PERMIT))
-        self.revocations.answer = (200, b'{"ok":true}')
+        self.revocations.answer = (200, TASK_OK)
         self.executor.calls.clear()
         status, body = self.kubectl(PERMIT)
         self.assertEqual(200, status, body)
