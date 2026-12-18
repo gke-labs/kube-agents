@@ -288,3 +288,12 @@ func (g *Gateway) tellConfirmRefused(conversation string, msg InboundMessage, ba
 	}
 	g.post(conversation, text)
 }
+
+// legacyInjectConfirm reports an inject door confirm that names no offer: the
+// eval harness's confirm as it was before offers (#4429 PR 1), which the door
+// takes only with A2A_INJECT_CONFIRM on an eval install. It keeps its old path
+// until a persona emits the offer marker (PR 3), which makes an offer id
+// required there; a confirm that names an offer is always held to it.
+func legacyInjectConfirm(msg InboundMessage, backend string) bool {
+	return backend == injectBackend && msg.OfferID == ""
+}

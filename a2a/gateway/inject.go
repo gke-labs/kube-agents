@@ -403,8 +403,10 @@ type injectRequest struct {
 	Intent string `json:"intent,omitempty"`
 	// OfferID names the offer a confirm approves (InboundMessage.OfferID):
 	// the conversation's live offer, which the read route reports
-	// (probeReport.OfferID). Required with intent "confirm", refused
-	// without it; a confirm naming an id that is not the conversation's
+	// (probeReport.OfferID). Optional with intent "confirm" until a persona
+	// emits the offer marker (#4429 PR 3): without it the confirm takes
+	// its old path (legacyInjectConfirm); with it, a confirm naming an id
+	// that is not the conversation's
 	// live offer, or from an author who is not a requester of the
 	// conversation, is refused by the gateway with nothing started
 	// (injectRefusalNoTask). Held to an offer id's shape here.
@@ -952,9 +954,6 @@ func offerIDWellFormed(id string) bool {
 	}
 	return true
 }
-
-// injectConfirmNoOfferError is the 400 for intent "confirm" with no offerId.
-const injectConfirmNoOfferError = `intent "confirm" needs offerId: a confirm approves the change the conversation's agent offered, named by the id the read route reports`
 
 // injectConfirmOffError is the 400 for intent "confirm" on a door not armed
 // to take it.
@@ -1797,10 +1796,6 @@ func (a *InjectAdapter) handleInject(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Intent == IntentConfirm && !a.allowConfirm {
 		injectError(w, http.StatusBadRequest, injectConfirmOffError)
-		return
-	}
-	if req.Intent == IntentConfirm && req.OfferID == "" {
-		injectError(w, http.StatusBadRequest, injectConfirmNoOfferError)
 		return
 	}
 	if req.OfferID != "" && req.Intent != IntentConfirm {

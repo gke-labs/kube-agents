@@ -248,8 +248,9 @@ func TestConfirmOffer_ANewerOfferReplacesTheOlder(t *testing.T) {
 	})
 }
 
-// The inject door's confirm needs an offer id: none, or one not shaped as
-// the gateway mints them, is a 400; a well-formed id that is not the
+// The inject door's confirm may name an offer id: none keeps the eval
+// harness's old path until a persona emits the marker; one not shaped as the
+// gateway mints them is a 400; a well-formed id that is not the
 // conversation's offer is refused with no task; the live offer's id is
 // admitted, and the read route reports it until it is used.
 func TestConfirmOffer_TheInjectDoorsConfirmNamesItsOffer(t *testing.T) {
@@ -270,8 +271,10 @@ func TestConfirmOffer_TheInjectDoorsConfirmNamesItsOffer(t *testing.T) {
 	confirm := func(conv, offer, id string) injectRequest {
 		return injectRequest{Conversation: conv, Author: injectTestAuthor, Text: "open the PR", Intent: IntentConfirm, OfferID: offer, MessageID: id}
 	}
-	if code, _, raw := post(confirm("c-no-offer", "", "")); code != http.StatusBadRequest || !strings.Contains(raw, "offerId") {
-		t.Fatalf("confirm without offerId = %d %s, want 400 naming offerId", code, raw)
+	// Without an offer id the confirm keeps its pre-offer path for the eval
+	// harness (legacyInjectConfirm) until a persona emits the marker.
+	if code, _, raw := post(confirm("c-no-offer", "", "")); code == http.StatusBadRequest {
+		t.Fatalf("confirm without offerId = %d %s, want its old path, not a 400", code, raw)
 	}
 	if code, _, raw := post(confirm("c-bad-offer", "not-an-id", "")); code != http.StatusBadRequest {
 		t.Fatalf("confirm with a malformed offerId = %d %s, want 400", code, raw)
