@@ -137,7 +137,7 @@ The console pod runs on the standard runtime, so `kubectl port-forward` works ev
 
 When the Event Watcher hands a Kubernetes warning event to the agent, the incident appears in `# alerts`. The Planning Agent opens a kanban card for the cluster's specialist agent. Once the investigation finishes, the diagnosis lands in the incident thread with an **`A2A report`** card tag (live delegated replies in **Threads** first appear as **`Specialist report`**, and render as **`A2A report`** on reload).
 
-When `# alerts` has no open incidents, the empty state shows **Kubernetes Event Watcher** readiness and the next scheduled daily fleet audit run time (`06:20`–`09:20 UTC`). Select **Run on-demand health check now** to start an immediate posture check in **Threads**. The `# scheduled` channel is reserved for daily scheduled checks once scheduled report relay creates gateway sessions.
+When `# alerts` has no open incidents, the empty state shows **Kubernetes Event Watcher** readiness and the next scheduled daily fleet audit run time (`06:20`–`09:20 UTC`). Select **Run on-demand health check now** to start an immediate posture check in **Threads**. Completed scheduled checks and daily audits appear in `# scheduled`, including on installs without Slack or Google Chat.
 
 ![Web console alerts feed and incident thread pane](../../../assets/web-console/web-console-alerts-thread.png)
 

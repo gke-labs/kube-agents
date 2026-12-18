@@ -1078,3 +1078,22 @@ func TestHomeChannelRefusedReasonsMatchTheGatewaysVocabulary(t *testing.T) {
 		t.Errorf("the gateway writes refusal words %q, homeChannelRefusedReasons maps %q: a word on one side only renders as %q or is never written", gateway, operator, homeChannelRefusedUnknown)
 	}
 }
+
+func TestChatIntegrationEnabledEnv(t *testing.T) {
+	// Web-console-only install (no chat integration): CHAT_INTEGRATION_ENABLED must be absent.
+	noChat := gchatTestAgent("next", false)
+	noChatPod := buildPodTemplateSpec(noChat, "h", "h", "h", "h", nil, renderOptions{})
+	if ev, ok := envMapOf(brokerContainerNamed(noChatPod.Spec.Containers, "platform-agent").Env)[chatIntegrationEnabledEnvVar]; ok {
+		t.Errorf("web-console-only install rendered %s=%q, want absent", chatIntegrationEnabledEnvVar, ev.Value)
+	}
+
+	// Chat-enabled install with malformed homeChannel: A2A_NOTIFY_CONVERSATIONS is
+	// omitted, but CHAT_INTEGRATION_ENABLED=true must still be rendered.
+	malformed := gchatTestAgent("next", true)
+	malformed.Spec.Integration.GoogleChat.HomeChannel = "#not-a-valid-space"
+	malformedPod := buildPodTemplateSpec(malformed, "h", "h", "h", "h", nil, renderOptions{})
+	env := envMapOf(brokerContainerNamed(malformedPod.Spec.Containers, "platform-agent").Env)
+	if ev, ok := env[chatIntegrationEnabledEnvVar]; !ok || ev.Value != "true" {
+		t.Errorf("chat-enabled install with malformed homeChannel rendered %s=%q (present=%v), want \"true\"", chatIntegrationEnabledEnvVar, ev.Value, ok)
+	}
+}
