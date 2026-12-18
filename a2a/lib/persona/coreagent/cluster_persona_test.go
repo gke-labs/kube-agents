@@ -261,7 +261,8 @@ const getCredentialsLine = "gcloud container clusters get-credentials <cluster_n
 
 // allowedSkillEdits is every way a persona skill may differ from its source:
 // no credential fetching, no kanban reporting, "card" read as "request", and
-// skill-relative script paths. Any other divergence fails
+// the persona's script paths (skill-relative in two skills, #10414; the
+// rendered path in gke-workload-security, #10225). Any other divergence fails
 // TestTheClusterPersonaSkillsMatchTheirSources.
 var (
 	allowedSkillEdits = map[string][]skillEdit{

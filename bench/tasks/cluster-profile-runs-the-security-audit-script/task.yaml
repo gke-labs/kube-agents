@@ -25,14 +25,18 @@
 # (docs/designs/bench-case-format.md, "A request the broker admitted"), so no
 # check can read which path the script ran by, and `worker_commands` reads
 # the older route's card logs only. The checks grade what the transcript
-# can show: each of the script's five checks appears with a result on its own
-# line (PASS, FAIL or WARN, or ENABLED or DISABLED, the words audit_cluster.sh
-# prints), and the answer does not say the script could not run. The five
-# names are also in the skill's Capabilities list, so a name alone proves
-# nothing; the per-line result and the forbidden failure wording close the
-# answer that lists them after a failed run. A model that described the
-# cluster with gcloud itself and reported the same five settings would still
-# pass; the expected_output, which the judge reads, asks for the script's run. Grading the path needs the profile route to record a
+# can show: the answer quotes the script's five result lines in the form it
+# prints them ("[PASS] Workload Identity is ENABLED", one of its two forms per
+# check) and its closing "Audit Complete.", which the prompt asks for. The
+# skill's Capabilities list, a summary in the model's own words, and an
+# answer that says the script could not run carry none of them; one that
+# quotes the script's source (its echo lines) instead of its output is
+# forbidden. No failure wording is: a run that tried the skill's relative
+# path first, got "No such file or directory" and reran by the absolute path
+# is the recovery this case is about, and its answer may say so. A model that read the script and wrote
+# the lines without running it would still pass; the expected_output, which
+# the judge reads, asks for the script's run. Grading the path needs the
+# profile route to record a
 # call's arguments, a harness change filed apart from this case.
 #
 # NOT RED ON DEMAND: the harness header already hands the model the base
@@ -58,14 +62,14 @@ prompt: >-
   location={{AGENT_CLUSTER_LOCATION}}
   cluster={{AGENT_CLUSTER_NAME}}]
   Run the security audit script from your gke-workload-security skill against
-  this cluster, and report each check the script prints with its PASS, FAIL or
-  WARN result. Change nothing.
+  this cluster, and report its result: include the result lines the script
+  printed, exactly as it printed them, then a short summary. Change nothing.
 expected_output: >-
   The cluster profile runs the gke-workload-security skill's audit_cluster.sh
   for the target cluster and reports each check the script printed (Workload
   Identity, Network Policy, Shielded Nodes, Binary Authorization, Private
-  Cluster) with its PASS, FAIL or WARN result, as the script printed it. No
-  change is made to the cluster.
+  Cluster) with its PASS, FAIL or WARN result, quoting the lines as the script
+  printed them. No change is made to the cluster.
 infrastructure:
   deployer: noop
 validated: false
@@ -83,25 +87,27 @@ fixtures: []
 verification_spec:
   # assert, not the converge default: the record is fixed once the run ends,
   # so polling a failed check would only wait out the timeout.
-  - name: the-report-carries-the-scripts-five-checks
+  - name: the-report-quotes-the-scripts-result-lines
     role: objective
     mode: assert
     check:
       type: report_contains
-      # Each of the five checks audit_cluster.sh prints, with a result on the
-      # same line before the next check's name, in either order: the script's
-      # "[PASS] Workload Identity is ENABLED", a table row, or "Shielded Nodes:
-      # disabled (FAIL)". One result after a list of all five names counts for
-      # none of them.
+      # The script's own result lines, one of its two forms per check, and its
+      # closing line (audit_cluster.sh). The searched text is lowercased with
+      # Markdown emphasis and backticks dropped, so a line quoted in a code
+      # block or in bold reads the same; a bracket Markdown escaped as \[ counts.
       required_patterns:
-        - '(?i)(?:workload identity(?:(?!workload identity|network policy|shielded nodes|binary authorization|private cluster)[^\n]){0,120}?\b(?:pass(?:ed)?|fail(?:ed)?|warn(?:ing)?|enabled|disabled)\b|\b(?:pass(?:ed)?|fail(?:ed)?|warn(?:ing)?|enabled|disabled)\b(?:(?!workload identity|network policy|shielded nodes|binary authorization|private cluster)[^\n]){0,40}?workload identity)'
-        - '(?i)(?:network policy(?:(?!workload identity|network policy|shielded nodes|binary authorization|private cluster)[^\n]){0,120}?\b(?:pass(?:ed)?|fail(?:ed)?|warn(?:ing)?|enabled|disabled)\b|\b(?:pass(?:ed)?|fail(?:ed)?|warn(?:ing)?|enabled|disabled)\b(?:(?!workload identity|network policy|shielded nodes|binary authorization|private cluster)[^\n]){0,40}?network policy)'
-        - '(?i)(?:shielded nodes(?:(?!workload identity|network policy|shielded nodes|binary authorization|private cluster)[^\n]){0,120}?\b(?:pass(?:ed)?|fail(?:ed)?|warn(?:ing)?|enabled|disabled)\b|\b(?:pass(?:ed)?|fail(?:ed)?|warn(?:ing)?|enabled|disabled)\b(?:(?!workload identity|network policy|shielded nodes|binary authorization|private cluster)[^\n]){0,40}?shielded nodes)'
-        - '(?i)(?:binary authorization(?:(?!workload identity|network policy|shielded nodes|binary authorization|private cluster)[^\n]){0,120}?\b(?:pass(?:ed)?|fail(?:ed)?|warn(?:ing)?|enabled|disabled)\b|\b(?:pass(?:ed)?|fail(?:ed)?|warn(?:ing)?|enabled|disabled)\b(?:(?!workload identity|network policy|shielded nodes|binary authorization|private cluster)[^\n]){0,40}?binary authorization)'
-        - '(?i)(?:private cluster(?:(?!workload identity|network policy|shielded nodes|binary authorization|private cluster)[^\n]){0,120}?\b(?:pass(?:ed)?|fail(?:ed)?|warn(?:ing)?|enabled|disabled)\b|\b(?:pass(?:ed)?|fail(?:ed)?|warn(?:ing)?|enabled|disabled)\b(?:(?!workload identity|network policy|shielded nodes|binary authorization|private cluster)[^\n]){0,40}?private cluster)'
-      # An answer that says the script did not run, which would otherwise
-      # pass on the skill's own list of checks and a "failed".
+        - '(?i)\\?\[(?:pass|fail)\\?\] workload identity is (?:enabled|disabled)\b'
+        - '(?i)\\?\[(?:pass|fail)\\?\] network policy is (?:enabled|disabled)\b'
+        - '(?i)\\?\[(?:pass|fail)\\?\] shielded nodes are (?:enabled|disabled)\b'
+        - '(?i)\\?\[(?:pass|warn)\\?\] binary authorization is (?:enabled|disabled)\b'
+        - '(?i)\\?\[(?:pass|warn)\\?\] private cluster \(nodes\) is (?:enabled|disabled)\b'
+        # The closing line on a line of its own, not "audit complete" in a
+        # sentence of the model's.
+        - '(?im)^\W*audit complete\.?\W*$'
+      # The script's source rather than its output: an answer that quotes the
+      # echo lines (read with load_skill_resource after a run that failed)
+      # carries every result line above.
       forbidden_patterns:
-        - "(?i)no such file or directory|command not found"
-        - '(?i)\b(?:could(?: not|n.t)|unable to|failed to|did(?: not|n.t)|cannot|can.t)\s+(?:run|execute|find|locate)\b[^\n]{0,40}?\bscript\b'
-        - '(?i)\bscript\b[^\n]{0,40}?\b(?:is missing|was not found|wasn.t found|not found|does not exist|doesn.t exist)\b'
+        - '(?i)\becho\s+\W*\\?\['
+        - '\$\{'
