@@ -917,7 +917,11 @@ The two labels are the two people:
   [`hack/OWNERS`](../hack/OWNERS) for the presubmit eval rosters (`hack/eval/presubmit-cases.txt` and `hack/eval/blocking-roster.txt`),
   the inject lane's exclusions and safeguards under `hack/eval/`, and `hack/replay-proxy/`, with [`OWNERS_ALIASES`](../OWNERS_ALIASES) expanding `eval-crew`. The last names only
   `eval-crew` and sets `no_parent_owners`, so a root approver's `/approve` does not clear a change
-  to what the presubmit runs, what blocks, or what replay serves ([`eval-gate-roster.md`](eval-gate-roster.md)); the nightly file and the case directories under
+  to what the presubmit runs, what blocks, or what replay serves ([`eval-gate-roster.md`](eval-gate-roster.md)).
+  The call-log hook, which the replay key leaves out whatever its bytes, is fenced the same way:
+  `charts/kube-agents/files/litellm_call_log_callback.py` ([its `OWNERS`](../charts/kube-agents/files/OWNERS))
+  and the tests that guard it, `tests/test_litellm_call_log.py` and `tests/test_litellm_replay_key.py`
+  ([`tests/OWNERS`](../tests/OWNERS)); the nightly file and the case directories under
   `bench/tasks/` fall through to the root approvers (#1546). What the fleet reconcile's requirements backfill grants every pool project
   is fenced the same way, to `eval-crew` alone with `no_parent_owners`: the requirement lists in `scripts/pool_requirements.py`
   ([`scripts/OWNERS`](../scripts/OWNERS)) and `hack/fleet_reconcile.py`, which applies them (`hack/OWNERS`;
