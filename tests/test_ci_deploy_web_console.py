@@ -323,6 +323,9 @@ class SourcePinsTest(unittest.TestCase):
         header, _, value = consts["WEB_CONSOLE_HEADER"].partition(": ")
         self.assertEqual(header, go_constant(_CONSOLE_MAIN, "consoleHeader"))
         self.assertEqual(value, go_constant(_CONSOLE_MAIN, "consoleHeaderValue"))
+        relay, _, relay_value = consts["WEB_CONSOLE_RELAY_HEADER"].partition(": ")
+        self.assertEqual(relay, go_constant(_CONSOLE_MAIN, "relayHeader"))
+        self.assertTrue(relay_value.strip(), "the gateway counts a turn whose relay mark is blank")
         self.assertEqual(consts["WEB_CONSOLE_SESSION_ID_PREFIX"], go_constant(_CONSOLE_MAIN, "sessionIDPrefix"))
         self.assertIn("[0-9a-f]{32}$", main_go, "sessionIDPattern: 32 hex digits, which 16 random bytes give")
         self.assertEqual(consts["WEB_CONSOLE_SESSION_ID_HEX_BYTES"], "16")
@@ -528,6 +531,10 @@ class GateTest(unittest.TestCase):
         self.assertIn(f"✓ deployment/{_CONSOLE_NAME} rolled out", result.stdout)
         self.assertIn("every read route answered 200 with a JSON object", result.stdout)
         self.assertIn("/api/chat answered the turn on session web-console-", result.stdout)
+        chats = [headers for method, path, headers in self.requests if (method, path) == ("POST", "/api/chat")]
+        self.assertTrue(chats)
+        for headers in chats:
+            self.assertEqual("ci-deploy", headers.get("X-Kube-Agents-Relay"), "the deploy's turn must carry the relay mark")
         self.assertIn("shows the user and assistant rows", result.stdout)
         self.assertRegex(result.stdout, r"✓ web console verified in \d+s \(attempt 1/5; platform-agent is Ready: Reconciled: all workloads ready\)")
         # The rollout gate, then one tunnel to the console's Service.

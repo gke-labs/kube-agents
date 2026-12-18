@@ -111,6 +111,11 @@ const (
 	// count. Self-asserted, like the gateway's other kube-agents headers.
 	personTurnHeader = "X-Kube-Agents-Person-Turn"
 	personTurnSource = "web-console"
+	// relayHeader is the gateway's machine-turn mark. A caller that scripts a
+	// turn through the console (the CI deploy's probe) sends it, and the
+	// console passes it on beside its person mark; the gateway does not count
+	// a turn that carries both.
+	relayHeader = "X-Kube-Agents-Relay"
 
 	envListenPort   = "PORT"
 	envHermesURL    = "HERMES_URL"
@@ -1011,7 +1016,8 @@ func (s *server) handleChat(w http.ResponseWriter, r *http.Request) {
 
 	ctx, cancel := context.WithTimeout(r.Context(), turnTimeout)
 	defer cancel()
-	reply, err := s.runTurn(ctx, sid, msg)
+	relay := strings.TrimSpace(r.Header.Get(relayHeader))
+	reply, err := s.runTurn(ctx, sid, msg, relay)
 	if errors.Is(err, errSessionNotFound) && !agentSession {
 		// The agent pod's session store does not have this ID, for instance
 		// after the pod was replaced. Recreate it and run the turn once more.
@@ -1021,7 +1027,7 @@ func (s *server) handleChat(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		created = true
-		reply, err = s.runTurn(ctx, sid, msg)
+		reply, err = s.runTurn(ctx, sid, msg, relay)
 	}
 	if err != nil {
 		status, body := turnFailure(ctx, err, sid)
@@ -1257,13 +1263,13 @@ func (s *server) createSession(parent context.Context, sid string) error {
 // or more kanban_create cards on the session, runTurn waits for those cards to
 // reach a terminal status and returns the completed card report (or a
 // subsequent assistant synthesis message) instead of the routing stub.
-func (s *server) runTurn(ctx context.Context, sid, msg string) (string, error) {
+func (s *server) runTurn(ctx context.Context, sid, msg, relay string) (string, error) {
 	var beforeID int64
 	if latest, failure := s.fetchMessagesPage(ctx, fmt.Sprintf("/api/sessions/%s/messages?order=latest&limit=1&offset=0", url.PathEscape(sid))); failure == nil && len(latest) > 0 {
 		beforeID = latest[len(latest)-1].ID
 	}
 
-	resp, err := s.hermesPersonTurn(ctx, "/api/sessions/"+url.PathEscape(sid)+"/chat", map[string]string{"message": msg})
+	resp, err := s.hermesPersonTurn(ctx, "/api/sessions/"+url.PathEscape(sid)+"/chat", map[string]string{"message": msg}, relay)
 	if err != nil {
 		return "", err
 	}
@@ -1517,9 +1523,14 @@ func (s *server) hermes(ctx context.Context, method, path string, body any) (*ht
 	return s.hermesWithHeader(ctx, method, path, body, nil)
 }
 
-// hermesPersonTurn posts a turn a person typed, marked with personTurnHeader.
-func (s *server) hermesPersonTurn(ctx context.Context, path string, body any) (*http.Response, error) {
-	return s.hermesWithHeader(ctx, http.MethodPost, path, body, http.Header{personTurnHeader: {personTurnSource}})
+// hermesPersonTurn posts a turn typed into the console, marked with
+// personTurnHeader, and with the caller's relay mark when it sent one.
+func (s *server) hermesPersonTurn(ctx context.Context, path string, body any, relay string) (*http.Response, error) {
+	header := http.Header{personTurnHeader: {personTurnSource}}
+	if relay != "" {
+		header.Set(relayHeader, relay)
+	}
+	return s.hermesWithHeader(ctx, http.MethodPost, path, body, header)
 }
 
 func (s *server) hermesWithHeader(ctx context.Context, method, path string, body any, header http.Header) (*http.Response, error) {

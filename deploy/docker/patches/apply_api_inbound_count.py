@@ -29,10 +29,12 @@ the web console sends a person's turns there, and so do machine posters (the
 session-KV triage daemon, the pubsub adapter). A turn answered below 400 that
 carries a non-empty ``X-Kube-Agents-Person-Turn`` (the web console sets
 ``web-console``) is recorded under ``api_server`` like an agent-API turn, since
-it reaches the same port; one without it is not counted, so a machine poster that forgets
-a marker can never read as a person. The header is self-asserted, like the
-others: anyone holding the API key could set it, and the most it does is keep
-an install's audits running. The helper is appended to the module; the marker
+it reaches the same port; one without it is not counted, so a machine poster
+that forgets a marker can never read as a person. A script that sends a turn
+through the console (the CI deploy's probe) sends ``X-Kube-Agents-Relay``, which
+the console passes on beside its person mark, and a turn carrying both is not
+counted. The header is self-asserted, like the others: anyone holding the API
+key could set it, and the most it does is keep an install's audits running. The helper is appended to the module; the marker
 is the trailing comment on the inserted line.
 """
 
