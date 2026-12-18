@@ -116,7 +116,7 @@ const texts = (box) => box.children.map((c) => c.textContent || (c.children || [
 
   // showReportPost mounts the steps under the report and loads them.
   answers = [{ body: { available: true, steps: [
-    { kind: "thinking", text: "<b>reading</b>" }, { kind: "tool", tool: "kubectl", text: "kubectl get pods" }, { kind: "future", text: "x" }],
+    { kind: "progress", text: "<b>reading</b>" }, { kind: "tool", tool: "kubectl", text: "kubectl get pods" }, { kind: "future", text: "x" }],
     more: true, next: "s1.3" } }];
   showReportPost(post);
   if (side.children.length !== 2 || side.children[0].className !== "message") out.push("side holds " + side.children.length);
@@ -124,7 +124,7 @@ const texts = (box) => box.children.map((c) => c.textContent || (c.children || [
   if (texts(box) !== "Loading the run's steps…") out.push("before the answer: " + texts(box));
   await tick(); await tick();
   if (asked[0] !== "/api/channels/scheduled/posts/task%2F9/steps?jobKey=daily-audit") out.push("asked " + asked[0]);
-  if (texts(box) !== "Steps|thinking:<b>reading</b>|kubectl:kubectl get pods|future:x|Show more steps") out.push("drew " + texts(box));
+  if (texts(box) !== "Steps|progress:<b>reading</b>|kubectl:kubectl get pods|future:x|Show more steps") out.push("drew " + texts(box));
 
   // A double click on more asks once; a failed page leaves a retry, not the dead button.
   answers = [{ ok: false, status: 503, body: { error: "gateway_unavailable" } }];
