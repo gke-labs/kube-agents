@@ -23916,17 +23916,24 @@ RECORD_SPLIT_HINT = (
 # without the locations, as a collector run without `--workspace` does.
 WORKSPACE_GAP = "no candidate will carry a declaration: {why}"
 # The vcs client's session key for the checkout, apart from any branch the
-# remediation path clones, so the two never take each other's copy.
-WORKSPACE_CLONE_KEY = "fleet-audit-declarations-{audit}"
+# remediation path clones, so the two never take each other's copy, and per
+# run (`this_run_id`, else this process), so a concurrent run of the same
+# audit never replaces a checkout another run is indexing.
+WORKSPACE_CLONE_KEY = "fleet-audit-declarations-{audit}-{run}"
+WORKSPACE_PID_RUN = "pid{pid}"
+# A run id goes into a directory name: anything but these characters becomes
+# `-`, and it is cut to this length.
+WORKSPACE_RUN_UNSAFE = re.compile(r"[^A-Za-z0-9._-]")
+WORKSPACE_RUN_MAX_CHARS = 64
 # The most the checkout may hold on disk, history included. `vcs_client.clone`
 # takes no size argument, so the checkout is measured after it lands and
 # discarded when over. Twice the collector's mirror bound (collect.py's
-# MIRROR_MAX_BYTES) because a clone carries its history beside the tree.
+# MIRROR_MAX_BYTES) because a clone carries its history beside the tree; a
+# literal because collect.py is imported only on first use, and a test holds
+# it to that bound. The broker's refusal code for a clone over its own ceiling
+# and the knob that raises it are collect.py's (CLONE_TOO_LARGE_CODE,
+# BROKER_MAX_CLONE_BYTES_ENV), named in the gap line as `broker_mirror` names it.
 WORKSPACE_MAX_BYTES = 128 << 20
-# The broker's refusal code for a clone over its own ceiling, and the knob that
-# raises it, named in the gap line as collect.py's `broker_mirror` names it.
-CLONE_TOO_LARGE_CODE = "CLONE_TOO_LARGE"
-BROKER_MAX_CLONE_BYTES_ENV = "CREDENTIAL_PROXY_MAX_CLONE_BYTES"
 # The key `assemble --workspace` writes on a finding of the assembled document:
 # where the parent's own checkout declares the finding's object
 # (`declaration`) and where a new object for its namespace belongs
@@ -23941,7 +23948,7 @@ LOCATION_DROPPED_TEXT = (
 WORKSPACE_NOT_A_CHECKOUT_WHY = "--workspace {path} is not a git checkout"
 WORKSPACE_OVERSIZED_WHY = (
     "the checkout of {repo} is {size} bytes, over WORKSPACE_MAX_BYTES ({limit} bytes); it was removed "
-    f"(the broker's own limit is {BROKER_MAX_CLONE_BYTES_ENV})"
+    "(the broker's own limit is {knob})"
 )
 
 
@@ -24754,6 +24761,17 @@ def _tree_bytes(root: Path) -> int:
     return total
 
 
+def _workspace_run(audit_id: str) -> str:
+    """This run's part of the checkout's key: its run id, made safe for a
+    directory name, or this process's id when the run can't be told."""
+    try:
+        run = this_run_id(audit_id)
+    except Exception:  # noqa: BLE001 -- an unknown run falls back to this process
+        run = None
+    safe = WORKSPACE_RUN_UNSAFE.sub("-", str(run or ""))[:WORKSPACE_RUN_MAX_CHARS]
+    return safe or WORKSPACE_PID_RUN.format(pid=os.getpid())
+
+
 def declarations_workspace(audit_id: str) -> tuple[str, str]:
     """The parent's checkout of the run's GitOps repository, as `(path, "")`,
     or `("", why)` when there is none to give.
@@ -24774,16 +24792,20 @@ def declarations_workspace(audit_id: str) -> tuple[str, str]:
         import vcs_client
     except ImportError as exc:
         return "", f"the vcs client is not importable here ({exc})"
+    try:
+        collect = _collect_module()
+    except Exception as exc:  # noqa: BLE001 -- without its indexes a checkout is of no use
+        return "", f"collect.py's indexes could not be imported ({type(exc).__name__}: {exc})"
     if not proxy_endpoint():
         return "", f"CREDENTIAL_PROXY_URL is unset, so {repo} cannot be cloned"
-    key = WORKSPACE_CLONE_KEY.format(audit=audit_id)
+    key = WORKSPACE_CLONE_KEY.format(audit=audit_id, run=_workspace_run(audit_id))
     try:
         # `force`: the copy under this key is only ever this command's, and it
         # never holds a commit.
         cloned = vcs_client.clone(repo, force=True, key=key)
     except vcs_client.VcsError as exc:
-        if exc.code == CLONE_TOO_LARGE_CODE:
-            return "", f"the broker refused to clone {repo} as too large; raise {BROKER_MAX_CLONE_BYTES_ENV} on the broker"
+        if exc.code == collect.CLONE_TOO_LARGE_CODE:
+            return "", f"the broker refused to clone {repo} as too large; raise {collect.BROKER_MAX_CLONE_BYTES_ENV} on the broker"
         code = f" [{exc.code}]" if exc.code else ""
         return "", f"the broker did not clone {repo}{code}: {exc}"
     except OSError as exc:
@@ -24798,7 +24820,9 @@ def declarations_workspace(audit_id: str) -> tuple[str, str]:
             vcs_client.discard(repo, key=key)
         except (vcs_client.VcsError, OSError):
             shutil.rmtree(path, ignore_errors=True)
-        return "", WORKSPACE_OVERSIZED_WHY.format(repo=repo, size=size, limit=WORKSPACE_MAX_BYTES)
+        return "", WORKSPACE_OVERSIZED_WHY.format(
+            repo=repo, size=size, limit=WORKSPACE_MAX_BYTES, knob=collect.BROKER_MAX_CLONE_BYTES_ENV
+        )
     return str(path), ""
 
 
@@ -30459,7 +30483,7 @@ def build_parser() -> argparse.ArgumentParser:
     assemble_parser.add_argument(
         "--workspace",
         metavar="PATH",
-        help="The checkout `workspace` printed (#10462): each finding whose object it declares gets "
+        help="The checkout `workspace` printed: each finding whose object it declares gets "
         f"`{LOCATION_KEY}`, which `finish` turns into the manual remediation's location note. Pass "
         "nothing when `workspace` printed a gap line.",
     )
@@ -30482,7 +30506,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     workspace_parser = subparsers.add_parser(
         "workspace",
-        help="Clone the run's GitOps repository for `assemble --workspace` (#10462) and print its path, "
+        help="Clone the run's GitOps repository for `assemble --workspace` and print its path, "
         "or one `no candidate will carry a declaration: <why>` line; exit 0 either way.",
     )
     workspace_parser.add_argument("--audit", required=True, help="Audit id.")

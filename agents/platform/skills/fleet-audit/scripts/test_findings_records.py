@@ -1162,7 +1162,9 @@ class WorkspaceTest(unittest.TestCase):
         patches = [
             mock.patch.object(audit_report, "read_run_record", side_effect=lambda audit_id, repo=None: self.record),
             mock.patch.dict(os.environ, {"CREDENTIAL_PROXY_URL": "http://broker.invalid"}),
+            mock.patch.object(audit_report, "this_run_id", side_effect=lambda audit_id: self.run_id),
         ]
+        self.run_id = "task-1"
         for patch in patches:
             patch.start()
             self.addCleanup(patch.stop)
@@ -1198,7 +1200,30 @@ class WorkspaceTest(unittest.TestCase):
         self.assertEqual(out, f"{self.dir / 'vcs' / 'copy'}\n")
         self.assertTrue((Path(out.strip()) / ".git").is_dir())
         # The run's recorded repository, under a key of its own, never a branch.
-        self.assertEqual(calls, [("acme/fleet", True, f"fleet-audit-declarations-{AUDIT}")])
+        self.assertEqual(calls, [("acme/fleet", True, f"fleet-audit-declarations-{AUDIT}-task-1")])
+
+    def test_two_runs_of_one_audit_get_their_own_checkouts(self):
+        """A concurrent run of the same audit never replaces the checkout another is indexing."""
+        paths = []
+
+        def clone(repository, branch=None, *, force=False, key=None):
+            tree = git_checkout(self.dir / "vcs" / key, {"clusters/prod-a/app.yaml": "kind: ConfigMap\n"})
+            return {"path": str(tree), "repo": repository}
+
+        for run_id in ("task-a", "cron/run b", None):
+            self.run_id = run_id
+            with mock.patch.object(vcs_client, "clone", side_effect=clone):
+                rc, out, err = self.run_workspace()
+            self.assertEqual(rc, 0, err)
+            paths.append(out.strip())
+        self.assertEqual(len(set(paths)), 3)
+        self.assertTrue(paths[1].endswith("-cron-run-b"))
+        # No run id: this process's.
+        self.assertTrue(paths[2].endswith(f"-pid{os.getpid()}"))
+
+    def test_the_size_bound_is_twice_the_collectors_mirror_bound(self):
+        collect = audit_report._collect_module()
+        self.assertEqual(audit_report.WORKSPACE_MAX_BYTES, 2 * collect.MIRROR_MAX_BYTES)
 
     def test_no_forge_is_a_gap_and_clones_nothing(self):
         self.record = {"repo": audit_report.NO_FORGE_REPO, "context_repos": []}
@@ -1229,7 +1254,7 @@ class WorkspaceTest(unittest.TestCase):
         self.assert_gap(rc, out, "[CALLER_VERB_FORBIDDEN]")
 
     def test_the_broker_refusing_a_clone_as_too_large_names_its_knob(self):
-        refused = vcs_client.VcsError("too large", code=audit_report.CLONE_TOO_LARGE_CODE)
+        refused = vcs_client.VcsError("too large", code=audit_report._collect_module().CLONE_TOO_LARGE_CODE)
         with mock.patch.object(vcs_client, "clone", side_effect=refused):
             rc, out, _ = self.run_workspace()
         self.assert_gap(rc, out, "CREDENTIAL_PROXY_MAX_CLONE_BYTES")
