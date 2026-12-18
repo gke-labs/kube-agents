@@ -10,10 +10,18 @@ per project, whether the set is complete and whether the parent collected a
 valid record from every listed cluster.
 
 Only the worker-written file counts: `load` takes a path (the collector's
---cluster-set) and reads it only when it is the path the environment names,
-so a typed list or any other file is ignored. The file is held to the same
-shape checks as the Go validator (validateScopeClusterSet), and anything else
-reads as no set. Standard library only; it never raises on bad input.
+--cluster-set) and reads it only when it is the absolute path the environment
+names, so a typed list or any other file is ignored. The file is held to the
+same shape checks as the Go validator (validateScopeClusterSet), and anything
+else reads as no set. Standard library only; it never raises on bad input.
+
+That env-path check guards against accidents (a typed list, a wrong file),
+not integrity. The merge runs in the agent's own shell as the same user, so
+the agent can set KA_SCOPE_CLUSTER_SET_FILE itself, and no owner or mode
+check on the file can tell the worker's file from the agent's. A forged set
+could turn unevaluated checks into evaluated ones; but the same agent could
+equally fabricate the merge's manifest, so this adds no power beyond that.
+#10400's threat scope applies.
 
 The pattern each merge follows:
 
@@ -30,7 +38,7 @@ import json
 import os
 import re
 import stat
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
@@ -46,6 +54,10 @@ REASON_NOT_LISTED = "the scope's cluster list doesn't include this project"
 REASON_NOT_CARRIED = "this project didn't fit the cluster set's cap"
 REASON_INCOMPLETE = "this project's cluster listing is incomplete"
 REASON_STALE = "this project's cluster listing is older than this check allows"
+# An `at` this far past the caller's `now` reads as stale: a publisher clock
+# ahead of ours can't make a listing look fresher than it is.
+CLOCK_SKEW_ALLOWANCE = timedelta(minutes=5)
+
 REASON_NO_PROJECTS = "no projects to judge the fleet over"
 REASON_NOT_DELEGATED = "not every listed cluster of this project returned a record"
 REASON_TOO_NEW = "created after the cluster list was read, so too new to judge against it"
@@ -92,16 +104,36 @@ def _parse_rfc3339(s: object) -> datetime | None:
     m = _RFC3339_RE.fullmatch(s)
     if not m:
         return None
-    year, month, day, hour, minute, second, frac, z, sign, oh, om = m.groups()
+    year, month, day, hour, minute, second, _frac, z, sign, oh, om = m.groups()
     try:
-        # Fractions past microseconds are truncated: that can only move a time
-        # earlier by under a microsecond, never across a whole-second `at`.
-        micro = int((frac or "0")[:6].ljust(6, "0"))
+        # Fractions are matched and dropped: that moves a time earlier by under
+        # a second, never across the whole-second `at` it is compared with.
         offset = timedelta(0) if z else (1 if sign == "+" else -1) * timedelta(hours=int(oh), minutes=int(om))
         tz = timezone(offset)
-        return datetime(int(year), int(month), int(day), int(hour), int(minute), int(second), micro, tzinfo=tz)
+        return datetime(int(year), int(month), int(day), int(hour), int(minute), int(second), tzinfo=tz)
     except ValueError:
         return None
+
+
+def _after(t: datetime, now: datetime, allowance: timedelta) -> bool:
+    """t later than now + allowance; a sum past the calendar is no bound."""
+    try:
+        return t > now + allowance
+    except OverflowError:
+        return False
+
+
+def _pairs(collected: Iterable[Sequence[str]]) -> frozenset[tuple[str, str]]:
+    """collected as (location, name) tuples; TypeError for anything but
+    2-sequences of str (a string, None, a 3-tuple, a set)."""
+    out = set()
+    for c in collected:
+        if isinstance(c, (str, bytes)) or not isinstance(c, Sequence) or len(c) != 2:
+            raise TypeError(f"collected cluster {c!r} is not a (location, name) pair")
+        if not isinstance(c[0], str) or not isinstance(c[1], str):
+            raise TypeError(f"collected cluster {c!r} is not a pair of strings")
+        out.add((c[0], c[1]))
+    return frozenset(out)
 
 
 @dataclass(frozen=True)
@@ -150,12 +182,15 @@ class ClusterSet:
 
     def status(self, project: str, *, now: datetime | None = None, max_age: timedelta | None = None) -> ProjectStatus:
         """complete only when the set lists the project with complete true (and,
-        when max_age is given, its `at` is no older than now - max_age).
+        when max_age is given, its `at` is no older than now - max_age; and,
+        when now is given, its `at` is no later than now +
+        CLOCK_SKEW_ALLOWANCE).
         Not complete, with its REASON_*: the whole set unknown (REASON_NO_SET),
         on notCarried, absent (REASON_NOT_LISTED), complete false, or older
-        than max_age (REASON_STALE). max_age None adds no bound beyond the
-        gateway's own freshness guarantee. A naive `now` is a caller bug:
-        TypeError."""
+        than max_age or too far in the future (REASON_STALE). max_age None
+        adds no bound beyond the gateway's own freshness guarantee; a bound
+        that overflows the calendar (timedelta.max, say) is no bound. A naive
+        `now` is a caller bug: TypeError."""
         if now is not None and (now.tzinfo is None or now.utcoffset() is None):
             raise TypeError("now must be timezone-aware")
         e = self._projects.get(project)
@@ -169,10 +204,17 @@ class ClusterSet:
             return ProjectStatus(False, frozenset(), None, REASON_NOT_LISTED)
         if not e.complete:
             return ProjectStatus(False, clusters, at, REASON_INCOMPLETE)
+        listed = _parse_at(at)
+        if now is not None and _after(listed, now, CLOCK_SKEW_ALLOWANCE):
+            return ProjectStatus(False, clusters, at, REASON_STALE)
         if max_age is not None:
             if now is None:
                 now = datetime.now(timezone.utc)
-            if _parse_at(at) < now - max_age:
+            try:
+                stale = listed < now - max_age
+            except OverflowError:
+                stale = False
+            if stale:
                 return ProjectStatus(False, clusters, at, REASON_STALE)
         return ProjectStatus(True, clusters, at, "")
 
@@ -187,14 +229,15 @@ class ClusterSet:
         """True only when status(project) is complete and every listed cluster
         is in `collected`: the (location, name) of each cluster whose record
         is valid and was collected (a gate-failed, refused or entry-less
-        record doesn't count). Collected clusters the list doesn't name are
+        record doesn't count), each a 2-sequence of str; anything else is a
+        caller bug: TypeError. Collected clusters the list doesn't name are
         allowed: they only add evidence. Otherwise False and the reason: the
         status's REASON_* (REASON_NOT_LISTED for an absent project), or
         REASON_NOT_DELEGATED followed by "(N of M missing)"."""
+        have = _pairs(collected)
         st = self.status(project, now=now, max_age=max_age)
         if not st.complete:
             return False, st.reason
-        have = {tuple(c) for c in collected}
         missing = len(st.clusters - have)
         if missing:
             return False, f"{REASON_NOT_DELEGATED} ({missing} of {len(st.clusters)} missing)"
@@ -215,16 +258,18 @@ class ClusterSet:
         REASON_NO_PROJECTS for no projects, or "{project}: {reason}" for the
         first notCarried project, else the first failing project, in sorted
         order. A project missing from collected_by_project has nothing
-        collected."""
+        collected. A malformed collected entry raises TypeError, as in covers().
+        """
+        wanted = sorted(set(projects))
+        collected = {p: _pairs(collected_by_project.get(p, ())) for p in wanted}
         if self._unknown:
             return False, REASON_NO_SET
-        wanted = sorted(set(projects))
         if not wanted:
             return False, REASON_NO_PROJECTS
         if self._not_carried:
             return False, f"{min(self._not_carried)}: {REASON_NOT_CARRIED}"
         for project in wanted:
-            ok, why = self.covers(project, collected_by_project.get(project, ()), now=now, max_age=max_age)
+            ok, why = self.covers(project, collected[project], now=now, max_age=max_age)
             if not ok:
                 return False, f"{project}: {why}"
         return True, ""
@@ -238,14 +283,15 @@ class ClusterSet:
             return frozenset()
         return frozenset(loc for loc, n in st.clusters if n == name)
 
-    def judgeable(self, project: str, created: str) -> bool:
+    def judgeable(self, project: str, created: str, *, now: datetime | None = None) -> bool:
         """The creation-time rule (#10284 option C): a resource is judged
         against the list only when created strictly before the project's `at`.
         `created` is RFC 3339, with fractional seconds and any offset as GCE
         returns it, or the set's own Z form; the two compare in UTC. False
-        unless the set is known and status(project) is complete, and False
-        when `created` doesn't parse."""
-        st = self.status(project)
+        unless the set is known and status(project, now=now) is complete (so,
+        with `now`, False when the project's `at` is past now +
+        CLOCK_SKEW_ALLOWANCE), and False when `created` doesn't parse."""
+        st = self.status(project, now=now)
         if not st.complete:
             return False
         e = self._projects[project]
@@ -265,8 +311,10 @@ def add_argument(parser: argparse.ArgumentParser) -> None:
 
 def load(path: str | None, *, environ: Mapping[str, str] = os.environ) -> ClusterSet | None:
     """The set at path, or None.
-    None when: path is unset; path != environ[ENV_VAR] (only the worker-written
-    file counts, so a typed list or another file is ignored); the file is
+    None when: path is unset or relative; path != environ[ENV_VAR] (only the
+    worker-written file counts, so a typed list or another file is ignored:
+    a guard against accidents, not integrity, since the agent's shell can set
+    the variable itself; see the module docstring); the file is
     unreadable, over 256 KiB, not JSON, or fails the same shape checks as the
     Go validator (DNS-1123 names, unique projects in increasing order, no
     duplicate cluster in a project, `at` exactly %Y-%m-%dT%H:%M:%SZ,
@@ -275,7 +323,7 @@ def load(path: str | None, *, environ: Mapping[str, str] = os.environ) -> Cluste
     key but the ones the gateway writes. A FIFO, a symlink or anything but a
     regular file is not read. Never raises."""
     try:
-        if not isinstance(path, str) or not path or path != environ.get(ENV_VAR):
+        if not isinstance(path, str) or not os.path.isabs(path) or path != environ.get(ENV_VAR):
             return None
         # Non-blocking, so a FIFO can't hold the open; no symlink as the last
         # component; and only a regular file is read.
@@ -286,17 +334,12 @@ def load(path: str | None, *, environ: Mapping[str, str] = os.environ) -> Cluste
             raw = f.read(MAX_BYTES + 1)
         if len(raw) > MAX_BYTES:
             return None
-        cs = _validated(json.loads(raw.decode("utf-8"), parse_constant=_not_json))
+        cs = _validated(json.loads(raw.decode("utf-8")))
         if cs is None or cs._marshalled_size() > MAX_BYTES:
             return None
         return cs
     except Exception:  # noqa: BLE001 - any failure reads as no set
         return None
-
-
-def _not_json(token: str) -> object:
-    """NaN and Infinity, which Python's json reads and Go's (and JSON) don't."""
-    raise ValueError(f"{token} is not JSON")
 
 
 def _validated(doc: object) -> ClusterSet | None:

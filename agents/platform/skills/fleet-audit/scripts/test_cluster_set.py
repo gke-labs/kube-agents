@@ -287,6 +287,15 @@ class LoadTest(ClusterSetTestCase):
         self.assertIsNone(cluster_set.load(None, environ={cluster_set.ENV_VAR: path}), "path unset")
         self.assertIsNone(cluster_set.load("", environ={cluster_set.ENV_VAR: ""}))
 
+    def test_refuses_a_relative_path(self):
+        self.write(a_set())
+        cwd = os.getcwd()
+        os.chdir(self.dir)
+        self.addCleanup(os.chdir, cwd)
+        self.assertIsNone(cluster_set.load("set-1.json", environ={cluster_set.ENV_VAR: "set-1.json"}))
+        self.assertIsNone(cluster_set.load("./set-1.json", environ={cluster_set.ENV_VAR: "./set-1.json"}))
+        self.assertIsNotNone(cluster_set.load(str(self.dir / "set-1.json"), environ={cluster_set.ENV_VAR: str(self.dir / "set-1.json")}))
+
     def test_never_raises(self):
         for path in (None, "", 5, b"/x", object()):
             with self.subTest(path=path):
@@ -360,6 +369,25 @@ class StatusTest(ClusterSetTestCase):
             (True, ""),
         )
 
+    def test_a_future_at_past_the_clock_skew_allowance_is_stale(self):
+        cs = self.loaded(a_set())
+        allowance = cluster_set.CLOCK_SKEW_ALLOWANCE
+        self.assertEqual(allowance, timedelta(minutes=5))
+        self.assertTrue(cs.status("team-a", now=AT_TIME - allowance).complete, "exactly the allowance ahead")
+        past = cs.status("team-a", now=AT_TIME - allowance - timedelta(seconds=1))
+        self.assertEqual((past.complete, past.reason), (False, cluster_set.REASON_STALE), "with no max_age")
+        past = cs.status("team-a", now=AT_TIME - allowance - timedelta(seconds=1), max_age=timedelta(hours=1))
+        self.assertEqual(past.reason, cluster_set.REASON_STALE)
+        self.assertTrue(cs.status("team-a").complete, "no now: no future check")
+
+    def test_an_overflowing_bound_is_no_bound(self):
+        cs = self.loaded(a_set())
+        self.assertTrue(cs.status("team-a", now=AT_TIME, max_age=timedelta.max).complete)
+        self.assertTrue(cs.status("team-a", max_age=timedelta.max).complete)
+        self.assertTrue(cs.status("team-a", now=datetime.max.replace(tzinfo=timezone.utc)).complete)
+        long_ago = datetime.min.replace(tzinfo=timezone.utc) + timedelta(days=1)
+        self.assertEqual(cs.status("team-a", now=long_ago, max_age=timedelta.max).reason, cluster_set.REASON_STALE, "at is in its future")
+
     def test_a_naive_now_is_a_caller_bug(self):
         cs = self.loaded(a_set())
         naive = datetime(2026, 12, 18, 10, 40, 1)
@@ -390,6 +418,18 @@ class CoversTest(ClusterSetTestCase):
         doc = a_set()
         doc["projects"].append({"project": "team-e", "at": AT, "complete": True, "clusters": []})
         self.assertEqual(self.loaded(doc).covers("team-e", []), (True, ""))
+
+    def test_collected_takes_only_pairs_of_strings(self):
+        cs = self.loaded(a_set())
+        for bad in (["us-east1"], ["ab"], [None], [("us-east1", "prod", "x")], [("us-east1", 1)], [b"ab"], "us", None, [{"us-east1", "prod"}]):
+            with self.subTest(collected=bad):
+                with self.assertRaises(TypeError):
+                    cs.covers("team-a", bad)
+                with self.assertRaises(TypeError, msg="even for a project that isn't complete"):
+                    cs.covers("team-b", bad)
+                with self.assertRaises(TypeError):
+                    cs.covers_all({"team-a": bad}, projects=["team-a"])
+        self.assertEqual(cs.covers("team-a", [["us-east1", "prod"], ("us-central1-a", "prod")]), (True, ""), "lists and tuples")
 
     def test_extra_collected_clusters_are_allowed(self):
         cs = self.loaded(a_set())
@@ -529,6 +569,14 @@ class JudgeableTest(ClusterSetTestCase):
         doc = a_set()
         doc["unknown"] = True
         self.assertIs(self.loaded(doc).judgeable("team-a", "2020-01-01T00:00:00Z"), False, "an unknown set")
+
+    def test_a_future_at_past_the_allowance_is_not_judgeable(self):
+        cs = self.loaded(a_set())
+        allowance = cluster_set.CLOCK_SKEW_ALLOWANCE
+        before = "2026-12-18T09:00:00Z"
+        self.assertIs(cs.judgeable("team-a", before, now=AT_TIME - allowance), True, "exactly the allowance ahead")
+        self.assertIs(cs.judgeable("team-a", before, now=AT_TIME - allowance - timedelta(seconds=1)), False)
+        self.assertIs(cs.judgeable("team-a", before), True, "no now: no future check")
 
     def test_needs_the_projects_at(self):
         cs = self.loaded(a_set())
