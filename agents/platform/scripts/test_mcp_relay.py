@@ -1064,8 +1064,12 @@ class McpRelayOverTheSocketTest(unittest.TestCase):
             ("a complete message", whole),
         ):
             with self.subTest(name):
-                with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
+                with (
+                    mock.patch.object(mcp_policy, "parse", wraps=mcp_policy.parse) as parse,
+                    self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs,
+                ):
                     status, _, body = self._post_and_end(sent, len(sent) + 100)
+                parse.assert_not_called()
                 self.assertEqual(400, status, body)
                 self.assertEqual({"error": "the request body did not arrive"}, json.loads(body))
                 self.assertEqual([], self.upstream_requests)
@@ -1081,8 +1085,12 @@ class McpRelayOverTheSocketTest(unittest.TestCase):
 
     def test_a_body_of_its_whole_content_length_is_served_as_before(self):
         whole = json.dumps(tools_call("get_cluster")).encode()
-        with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
+        with (
+            mock.patch.object(mcp_policy, "parse", wraps=mcp_policy.parse) as parse,
+            self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs,
+        ):
             status, _, body = self._post_and_end(whole, len(whole))
+        parse.assert_called_once_with(whole)
         self.assertEqual(200, status, body)
         self.assertEqual(self.reply["body"], body)
         self.assertEqual([whole], [json.dumps(json.loads(request[3])).encode() for request in self.upstream_requests])
