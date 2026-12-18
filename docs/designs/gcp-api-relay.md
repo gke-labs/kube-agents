@@ -159,20 +159,20 @@ it saw must be what is forwarded; the query check is also what keeps a byte`http
    no body goes to such a caller with no `Content-Type`. What the
    broker answers on its own account, each with a `code` the caller can branch on:
 
-   | Condition                                                                              | Status | `code`                         |
-   | -------------------------------------------------------------------------------------- | ------ | ------------------------------ |
-   | Upstream body over `API_RELAY_MAX_RESPONSE_BYTES`                                      | 502    | `UPSTREAM_RESPONSE_TOO_LARGE`  |
-   | Upstream answered 3xx (redirects are never followed)                                   | 502    | `UPSTREAM_REDIRECTED`          |
-   | A body in a content coding, for a caller of `REDACTED_OUTPUT_ROLES`                    | 502    | `UPSTREAM_UNEXPECTED`          |
-   | A body of a type other than JSON, for a caller of `REDACTED_OUTPUT_ROLES`              | 502    | `UPSTREAM_UNEXPECTED`          |
-   | Upstream unreachable, the connect or TLS handshake failed, or the exchange failed      | 502    | `UPSTREAM_UNAVAILABLE`         |
-   | Proxied TLS verification failed against public roots (re-signing proxy without opt-in) | 502    | `UPSTREAM_TLS_VERIFY_FAILED`   |
-   | Upstream closed before delivering the bytes its `Content-Length` announced             | 502    | `UPSTREAM_TRUNCATED`           |
-   | `API_RELAY_DEADLINE_S` passed after the connect                                        | 504    | `UPSTREAM_TIMEOUT`             |
-   | The broker could not obtain its own credential                                         | 503    | `RELAY_CREDENTIAL_UNAVAILABLE` |
-   | No relay armed on the handler (only a test reaches this)                               | 503    | `API_RELAY_DISABLED`           |
-   | A projected route's 2xx body the projection cannot read                                | 502    | `UPSTREAM_UNEXPECTED`          |
-   | A body that `redact_reply_body` cannot process                                         | 502    | `UPSTREAM_UNEXPECTED`          |
+   | Condition                                                                                                                                                                          | Status | `code`                         |
+   | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------ | ------------------------------ |
+   | Upstream body over `API_RELAY_MAX_RESPONSE_BYTES`                                                                                                                                  | 502    | `UPSTREAM_RESPONSE_TOO_LARGE`  |
+   | Upstream answered 3xx (redirects are never followed)                                                                                                                               | 502    | `UPSTREAM_REDIRECTED`          |
+   | A body in a content coding, for a caller of `REDACTED_OUTPUT_ROLES`                                                                                                                | 502    | `UPSTREAM_UNEXPECTED`          |
+   | A body of a type other than JSON, for a caller of `REDACTED_OUTPUT_ROLES`                                                                                                          | 502    | `UPSTREAM_UNEXPECTED`          |
+   | Upstream unreachable, the connect or TLS handshake failed, or the exchange failed                                                                                                  | 502    | `UPSTREAM_UNAVAILABLE`         |
+   | Proxied TLS verification failed against public roots (re-signing proxy without opt-in, or with an opt-in bundle that did not load; `/v1/k8s/` answers the same for a DNS endpoint) | 502    | `UPSTREAM_TLS_VERIFY_FAILED`   |
+   | Upstream closed before delivering the bytes its `Content-Length` announced                                                                                                         | 502    | `UPSTREAM_TRUNCATED`           |
+   | `API_RELAY_DEADLINE_S` passed after the connect                                                                                                                                    | 504    | `UPSTREAM_TIMEOUT`             |
+   | The broker could not obtain its own credential                                                                                                                                     | 503    | `RELAY_CREDENTIAL_UNAVAILABLE` |
+   | No relay armed on the handler (only a test reaches this)                                                                                                                           | 503    | `API_RELAY_DISABLED`           |
+   | A projected route's 2xx body the projection cannot read                                                                                                                            | 502    | `UPSTREAM_UNEXPECTED`          |
+   | A body that `redact_reply_body` cannot process                                                                                                                                     | 502    | `UPSTREAM_UNEXPECTED`          |
 
    The over-cap remedy is a smaller `pageSize`, which every listed endpoint supports; the
    message says so.
