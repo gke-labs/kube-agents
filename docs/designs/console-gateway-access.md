@@ -1158,9 +1158,16 @@ What a reviewer should weigh, stated without softening:
    recently active first, at most 100 a page with `more`. A channel conversation's row has a
    stable id (an HMAC of the conversation key under the install salt, so no channel, thread or
    space id), the platform, the kind and its exact last activity, and a title only for an open
-   channel or space. Direct conversations (DMs and group DMs) get no rows of their own by
-   default: each platform with any gets one `dm` row with an id fixed per platform, their
-   `count`, and the latest one's activity to the hour. The gateway's `aggregateDirectChats`
+   channel or space. Direct conversations (DMs, and group DMs an adapter placed as one) get no
+   rows of their own by default: each platform gets one `dm` row with an id fixed per platform,
+   their `count`, and the latest one's activity to the hour. Both are taken only over direct
+   conversations last active before the current UTC hour began. Cutting the time to the hour
+   would not be enough alone, since the count would move the minute a DM started; this way a new
+   DM shows only once the hour turns, and a poller learns of it nothing finer than the hour. A
+   direct conversation active again this hour drops out of the row until the hour turns. A
+   conversation no adapter has placed, neither a channel nor known to be direct (one from before
+   this change with no turn since, or a Slack thread the message shortcut could not place), is
+   in no row and no count until a turn places it. The gateway's `aggregateDirectChats`
    switch, on until that is decided, can list them one by one instead, each with an id that
    changes daily and its time to the UTC day; such rows can still be followed from day to day by
    their times. No row carries a key, a requester, a turn count or text other than a title, and
@@ -1170,16 +1177,23 @@ What a reviewer should weigh, stated without softening:
    The title is stored on the conversation's record from its first ask that started a task
    (not a click or a message action), through the Slack thread title's sanitizer. An ask that the
    answer scrubber touches gives no title, nor does one holding a long token of mixed case and
-   digits, combining marks taken out first; a later clean ask can title the conversation. Later
+   digits, every combining mark (nonspacing, spacing and enclosing) taken out first; a later
+   clean ask can title the conversation. Later
    asks don't change a title; a record `/new` or the idle prune removes is titled again by its
    next qualifying ask, and a conversation from before this change by its next qualifying ask
    after the upgrade. Each adapter reads the conversation's place off the platform. A Slack
-   public channel and a Google Chat `SPACE` discoverable to the whole organization (`accessState`
-   `DISCOVERABLE`, `audience` `audiences/default`) are open, and titled. A Slack private channel,
+   public channel and a Google Chat `SPACE` discoverable to the org-default audience
+   (`accessState` `DISCOVERABLE`, `audience` `audiences/default`, the organization's default
+   target audience, which an admin can narrow) are open, and titled. The Slack message shortcut
+   reads the place from `conversations.info`: open only where Slack says the channel is public;
+   with no answer, a `C…` channel is taken as private and a `G…` one, which may be a group DM, is
+   left unplaced. A Slack private channel,
    any other Google Chat space, and every Teams and Discord channel (neither platform gives a
    signal to build on) are untitled while the gateway's `titlePrivateChannels` switch is off, its
    default until that is decided. A channel's state is the newest any of its threads' turns
-   reported: a turn in a new thread of a channel made private hides every older thread's title.
+   reported, by when the platform says the turn was sent (a Slack `ts`, a Google Chat
+   `createTime`; the gateway's clock where there is none): a turn in a new thread of a channel
+   made private hides every older thread's title, and a turn delivered late reopens nothing.
    `/new` keeps a thread's last word on its channel and when it was given, and a thread that says
    private with no time keeps the channel closed.
    A channel with no turns since keeps its last known state until its records are reaped. A Slack
