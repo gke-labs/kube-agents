@@ -156,10 +156,15 @@ def _documents(text: str) -> list[tuple[tuple[str, str, str, str] | None, str]] 
     identities = [_identity(root, lines) for root in roots]
     if UNREADABLE in identities:
         return None
-    # Blank lines around a document are the file's, not the object's: an object
-    # moved to the end of another file, or left after a deleted neighbour's
-    # `---`, is the same object.
-    return [(identity, "\n".join(lines[start:end]).strip("\n").rstrip()) for identity, (start, end) in zip(identities, spans)]
+    # Blank lines around a document, spaces on them or not, are the file's, not
+    # the object's: an object moved to the end of another file, or left after a
+    # deleted neighbour's `---`, is the same object.
+    def text_of(start: int, end: int) -> str:
+        while start < end and not lines[start].strip():
+            start += 1
+        return "\n".join(lines[start:end]).rstrip()
+
+    return [(identity, text_of(start, end)) for identity, (start, end) in zip(identities, spans)]
 
 
 def kustomize_patch_paths(text: str) -> set[str] | None:

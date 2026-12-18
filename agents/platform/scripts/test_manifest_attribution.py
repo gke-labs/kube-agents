@@ -176,6 +176,13 @@ class EditedObjects(unittest.TestCase):
         next one, which are the file's, not the object's."""
         self.assertEqual(m.stamp("---\n\n" + PDB, m.objects_in(KCC + "---\n" + PDB)), "---\n\n" + PDB)
 
+    def test_a_blank_line_of_spaces_above_an_object_is_the_files(self):
+        """The head drops the line with the deleted neighbour, or keeps one the
+        base does not have."""
+        for base, head in ((KCC + "---\n  \n" + PDB, PDB), (KCC + "---\n" + PDB, "---\n  \n" + PDB)):
+            with self.subTest(base=base, head=head):
+                self.assertEqual(m.stamp(head, m.objects_in(base)), head)
+
     def test_the_module_imports_without_pyyaml(self):
         import subprocess
 
