@@ -1167,8 +1167,9 @@ What a reviewer should weigh, stated without softening:
    activity into a later hour, the activity before that, so a DM active again this hour still
    gives its earlier time. A new DM, or a new turn in an old one, shows only once the hour turns,
    and a poller learns of it nothing finer than the hour. A record without those times (from
-   before this change, or rewritten by a gateway rolled back past it) counts, and gives no time. A
-   conversation no adapter has placed, neither a channel nor known to be direct (one from before
+   before this change, or rewritten by a gateway rolled back past it) counts, and gives no time;
+   when no counted record has activity before the hour, the row's `lastActivity` is the zero time
+   (`0001-01-01T00:00:00Z`). A conversation no adapter has placed, neither a channel nor known to be direct (one from before
    this change with no turn since, or a Slack thread the message shortcut could not place), is
    in no row and no count until a turn places it. The gateway's `aggregateDirectChats`
    switch, on until that is decided, can list them one by one instead, each with an id that
@@ -1188,9 +1189,12 @@ What a reviewer should weigh, stated without softening:
    public channel and a Google Chat `SPACE` discoverable to the org-default audience
    (`accessState` `DISCOVERABLE`, `audience` `audiences/default`, the organization's default
    target audience, which an admin can narrow) are open, and titled. The Slack message shortcut
-   reads the place from `conversations.info`: open only where Slack says the channel is public;
-   with no answer, a `C…` channel is taken as private and a `G…` one, which may be a group DM, is
-   left unplaced. A Slack private channel,
+   reads the place from `conversations.info`: open only where Slack says the channel is public,
+   dated when the gateway places the turn, since Slack answers for the time of the read; with no
+   answer, a `C…` channel is taken as private, dated by the shortcut's `action_ts`, and a `G…` one,
+   which may be a group DM, is left unplaced. A later turn's own placement replaces the
+   shortcut's guess: a turn read as a group DM clears a record's channel marks, and one read as a
+   channel clears its group DM mark. A Slack private channel,
    any other Google Chat space, and every Teams and Discord channel (neither platform gives a
    signal to build on) are untitled while the gateway's `titlePrivateChannels` switch is off, its
    default until that is decided. A channel's state is the newest any of its threads' turns
@@ -1198,7 +1202,10 @@ What a reviewer should weigh, stated without softening:
    `createTime`; the gateway's clock where there is none): a turn in a new thread of a channel
    made private hides every older thread's title, and a turn delivered late reopens nothing.
    `/new` keeps a thread's last word on its channel and when it was given, and a thread that says
-   private with no time keeps the channel closed.
+   private with no time keeps the channel closed. So does a thread of the channel with no channel
+   mark that was active after the newest thread that saw it open: a gateway rolled back past this
+   change rewrites a record without its marks, and that thread's turn may have seen the channel
+   made private.
    A channel with no turns since keeps its last known state until its records are reaped. A Slack
    `im` or `mpim`, a Google Chat `DIRECT_MESSAGE` or `GROUP_CHAT`, a Teams personal or group chat,
    a Discord DM, and anything an adapter can't place (a legacy Google Chat `ROOM`) never get one.

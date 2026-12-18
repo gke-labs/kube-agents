@@ -191,6 +191,10 @@ type ConsoleConversation struct {
 // only for an open channel or space. Direct conversations (DMs and group
 // DMs) are listed by default as one row per backend: Kind dm, an ID fixed
 // per backend, Count of them, and the latest one's LastActivity to the hour.
+// A record without activity times (written before them, or rewritten by an
+// older gateway) counts but gives no time, so the row's LastActivity is the
+// zero time (0001-01-01T00:00:00Z) when no counted record has activity
+// before the hour.
 // Where the gateway lists them one by one instead, a row's ID changes daily
 // and its LastActivity is cut to the UTC day, and it has no Title.
 type ConsoleChat struct {
