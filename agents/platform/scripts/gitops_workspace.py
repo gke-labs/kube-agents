@@ -1506,6 +1506,37 @@ def get_managed_repo_keys() -> list[str]:
     return _repository_keys(get_managed_repo_entries(), MANAGED_REPOS_KEY)
 
 
+def managed_repo_key(repo: str, entries: list[dict[str, str]] | None = None) -> str | None:
+    """The `get_managed_repo_keys` key of the managed repository `repo` names, else None.
+
+    `repo` is a name or a URL in any spelling `_repository_keys` reads: the
+    list's own name, a bare GitHub `owner/name`, `host/path`, a clone URL. It
+    does not say which forge it is on, so it is keyed once as each type the
+    list registers, and the key that the list holds is the answer. Two
+    spellings name one managed repository when their keys are equal. `entries`
+    is `get_managed_repo_entries` when the caller has read it already; a list
+    that cannot be read raises as that read does.
+    """
+    if entries is None:
+        entries = get_managed_repo_entries()
+    managed = _repository_keys(entries, MANAGED_REPOS_KEY)
+    kinds = dict.fromkeys(str(entry.get("type") or "") for entry in entries)
+    # `_repository_keys` warns about an entry it skips. Here the entry is the
+    # caller's spelling tried as a type, not a registration, so a skip is
+    # only "not this type" and the warning would name a registration fault.
+    was_disabled, LOGGER.disabled = LOGGER.disabled, True
+    try:
+        for kind in kinds:
+            if not kind:
+                continue
+            for key in _repository_keys([{"url": repo, "type": kind}], MANAGED_REPOS_KEY):
+                if key in managed:
+                    return key
+    finally:
+        LOGGER.disabled = was_disabled
+    return None
+
+
 def get_context_repo_keys() -> list[str]:
     """The `context_repos` entries of every forge, as `host/path` keys."""
     return _repository_keys(get_context_repo_entries(), CONTEXT_REPOS_KEY)

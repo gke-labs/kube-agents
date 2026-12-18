@@ -619,6 +619,27 @@ class ForgeCallTest(unittest.TestCase):
         self.assertIn("RemoteDisconnected", said)
 
 
+class UnreachableManagedRepositoryTest(unittest.TestCase):
+    def test_the_stop_is_the_preflights_word_for_word(self):
+        import gitops_preflight
+
+        self.assertEqual(gitops_preflight.STOP, vcs_client.STOP)
+        self.assertEqual(gitops_preflight.REPOSITORY_CODES, vcs_client.UNREACHABLE_CODES - {"GIT_FAILED"})
+
+    def test_a_refusal_it_does_not_change_is_the_same_object(self):
+        refusal = vcs_client.VcsError("vcs clone failed", code="GIT_FAILED")
+        with mock.patch("gitops_workspace.mounted_repo_entries", return_value=[]):
+            self.assertIs(refusal, vcs_client.unreachable_managed_repository("acme/fleet", refusal))
+
+    def test_the_stop_keeps_the_refusals_code_detail_and_revision(self):
+        refusal = vcs_client.VcsError("vcs snapshot failed", code="GIT_FAILED", detail="d", revision="abc")
+        entries = [{"type": "github", "url": "https://github.com/acme/fleet"}]
+        with mock.patch("gitops_workspace.mounted_repo_entries", return_value=entries):
+            stop = vcs_client.unreachable_managed_repository("acme/fleet", refusal)
+        self.assertEqual(("GIT_FAILED", "d", "abc"), (stop.code, stop.detail, stop.revision))
+        self.assertTrue(str(stop).startswith("REPO_UNREACHABLE: acme/fleet: "), str(stop))
+
+
 class ProposalOpenedRecordTest(unittest.TestCase):
     """`call()` writes one stderr record per proposal the broker opened, and nothing else."""
 

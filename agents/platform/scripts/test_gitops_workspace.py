@@ -1254,6 +1254,47 @@ class TestRepositoryKeys(unittest.TestCase):
             )
 
 
+class TestManagedRepoKey(unittest.TestCase):
+    """Which managed repository a name or a URL names, in any spelling."""
+
+    ENTRIES = [
+        {"type": "github", "url": "https://github.com/acme/fleet"},
+        {"type": "gitlab", "url": "https://gitlab.com/acme/platform/infra"},
+    ]
+
+    def key(self, repo):
+        return gitops_workspace.managed_repo_key(repo, self.ENTRIES)
+
+    def test_every_spelling_of_a_managed_repository_has_its_key(self):
+        for spelling in (
+            "acme/fleet", "Acme/Fleet", "github.com/acme/fleet", "https://github.com/acme/fleet.git",
+            "git@github.com:acme/fleet.git",
+        ):
+            with self.subTest(spelling=spelling):
+                self.assertEqual("github:github.com/acme/fleet", self.key(spelling))
+        for spelling in ("gitlab.com/acme/platform/infra", "https://gitlab.com/acme/platform/infra.git"):
+            with self.subTest(spelling=spelling):
+                self.assertEqual("gitlab:gitlab.com/acme/platform/infra", self.key(spelling))
+
+    def test_a_repository_the_list_does_not_hold_has_none(self):
+        for spelling in ("acme/other", "https://github.com/elsewhere/fleet", "gitlab.com/acme/fleet", "", "nonsense"):
+            with self.subTest(spelling=spelling):
+                self.assertIsNone(self.key(spelling))
+
+    def test_an_empty_list_holds_nothing(self):
+        self.assertIsNone(gitops_workspace.managed_repo_key("acme/fleet", []))
+
+    def test_trying_a_spelling_as_each_type_warns_about_no_registration(self):
+        with self.assertNoLogs(gitops_workspace.LOGGER, level="WARNING"):
+            self.key("gitlab.com/acme/platform/infra")
+            self.key("acme/other")
+        self.assertFalse(gitops_workspace.LOGGER.disabled)
+
+    def test_the_list_is_read_when_the_caller_did_not(self):
+        with patch.object(gitops_workspace, "get_managed_repo_entries", return_value=self.ENTRIES):
+            self.assertEqual("github:github.com/acme/fleet", gitops_workspace.managed_repo_key("acme/fleet"))
+
+
 class TestContextRepos(WorkspaceTestCase):
     """`context_repos` is a second key in the same ConfigMap, and a different list.
 

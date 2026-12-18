@@ -269,7 +269,10 @@ def clone_content(args) -> int:
                     "Name a --prefix to take part of the tree."
                 ) from exc
             if exc.code != PATH_NOT_FOUND or not paths:
-                raise
+                stop = vcs_client.unreachable_managed_repository(args.repo, exc)
+                if stop is exc:
+                    raise
+                raise stop from exc
             # The prefix names nothing at this revision: an empty copy of it,
             # as a listing of the prefix would have been. The refusal carries
             # the revision the broker read, so the caller still has the commit.

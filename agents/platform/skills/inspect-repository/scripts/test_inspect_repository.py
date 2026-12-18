@@ -102,5 +102,59 @@ class ContentModeTest(unittest.TestCase):
         self.assertEqual(list(inspect_repository.staging_root().iterdir()), [])
 
 
+
+class CloneOfAManagedRepositoryThatCannotBeReadTest(unittest.TestCase):
+    """The snapshot the broker fails for a managed repository names it and says to stop."""
+
+    MANAGED = [{"type": "github", "url": f"https://github.com/{REPO}"}]
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp_path = Path(tmp.name)
+        self.refusal = vcs_client.VcsError("vcs snapshot failed", code="GIT_FAILED")
+        import gitops_workspace
+
+        for patcher in (
+            patch.object(vcs_client, "snapshot", self.failing_snapshot),
+            patch.object(gitops_workspace, "mounted_repo_entries", lambda key: self.MANAGED if key == "managed_repos" else []),
+            patch.dict(os.environ, {
+                "CREDENTIAL_PROXY_URL": "http://127.0.0.1:8765",
+                "PLATFORM_AGENT_HOME": str(self.tmp_path / "home"),
+            }),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def failing_snapshot(self, repository, ref=None, paths=None, *, into, max_bytes, max_files):
+        raise self.refusal
+
+    def run_main(self, repo: str) -> tuple[int, dict]:
+        err = io.StringIO()
+        argv = ["inspect_repository.py", "clone", "--repo", repo, "--into", str(self.tmp_path / "copy")]
+        with patch.object(inspect_repository.sys, "argv", argv), contextlib.redirect_stderr(err):
+            code = inspect_repository.main()
+        return code, json.loads(err.getvalue())
+
+    def test_the_answer_names_the_repository_and_says_stop(self):
+        code, answer = self.run_main(REPO)
+        self.assertEqual(1, code)
+        self.assertEqual("GIT_FAILED", answer["code"])
+        self.assertTrue(answer["error"].startswith(f"REPO_UNREACHABLE: {REPO}: "), answer)
+        self.assertIn("(GIT_FAILED: vcs snapshot failed)", answer["error"])
+        self.assertIn("do not open it on another repository", answer["error"])
+        self.assertTrue(answer["error"].endswith(vcs_client.STOP), answer)
+
+    def test_a_repository_that_is_not_managed_fails_as_it_did(self):
+        code, answer = self.run_main("kubernetes-sigs/kustomize")
+        self.assertEqual((1, {"error": "vcs snapshot failed", "code": "GIT_FAILED"}), (code, answer))
+
+    def test_a_snapshot_over_the_cap_still_names_the_way_round(self):
+        self.refusal = vcs_client.VcsError("too large", code=vcs_client.SNAPSHOT_TOO_LARGE)
+        _, answer = self.run_main(REPO)
+        self.assertEqual("too large", answer["error"])
+        self.assertIn("--prefix", answer["hint"])
+
+
 if __name__ == "__main__":
     unittest.main()
