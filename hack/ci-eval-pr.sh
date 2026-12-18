@@ -5044,7 +5044,9 @@ infra_lock_exempt() { # <task-name>
 # unchanged-manifest-digest's and audit-chat-report's cases each write an
 # entry of it, and run in different shards of the nightly's main part
 # instead (scripts/test_ci_eval_nightly.py), with no lock between those
-# stacks in a run of every case on one install. "builtin-schedule-run-now" is
+# stacks in a run of every case on one install. The audit-chat-report case in
+# the validated-capabilities suite runs on that lane, where it is the only
+# case that writes the roster. "builtin-schedule-run-now" is
 # that stack's state file (.bench-builtin-schedule-run-now.json), which each
 # apply removes first and whose fire time the grade reads as its clock; every
 # case on that stack, or on a stack that calls it as a module
