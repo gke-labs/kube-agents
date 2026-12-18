@@ -225,7 +225,9 @@ def _module_constant(src: str, name: str) -> Any:
     how the module runs. The other ways it looks for, outside function and
     class bodies: a name stored or deleted (an assignment inside an if, try,
     for, with or while block, ``+=``, a for or with target, ``:=``, ``del``),
-    an import under that name, and an ``except ... as`` name. It does not see
+    an import under that name, an ``except ... as`` name, and a ``def``,
+    ``async def`` or ``class`` of that name (whose body it doesn't read, as it
+    binds nothing in the module). It does not see
     a match capture, a star import, or a name bound by a default, decorator
     or base class. A comprehension target or a bare annotation of the name
     also raises, though neither binds it: it fails loudly rather than
@@ -242,6 +244,9 @@ def _module_constant(src: str, name: str) -> Any:
         found = []
         for child in ast.iter_child_nodes(node):
             if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+                # The def or class binds its own name in the module; what's inside it doesn't.
+                if getattr(child, "name", None) == name:
+                    found.append(child)
                 continue
             if isinstance(child, ast.Name) and child.id == name and isinstance(child.ctx, (ast.Store, ast.Del)) \
                     and id(child) not in allowed:
@@ -305,6 +310,9 @@ def test_a_module_constant_is_read_whole(src: str, want: Any) -> None:
         ("KANBAN_LIST_MAX_LIMIT = 200\nwith open('f') as KANBAN_LIST_MAX_LIMIT:\n    pass\n", ValueError),
         ("KANBAN_LIST_MAX_LIMIT = 200\nfrom limits import KANBAN_LIST_MAX_LIMIT\n", ValueError),
         ("KANBAN_LIST_MAX_LIMIT = 200\nimport limits as KANBAN_LIST_MAX_LIMIT\n", ValueError),
+        ("KANBAN_LIST_MAX_LIMIT = 200\ndef KANBAN_LIST_MAX_LIMIT():\n    return 50\n", ValueError),
+        ("KANBAN_LIST_MAX_LIMIT = 200\nasync def KANBAN_LIST_MAX_LIMIT():\n    return 50\n", ValueError),
+        ("KANBAN_LIST_MAX_LIMIT = 200\nclass KANBAN_LIST_MAX_LIMIT:\n    pass\n", ValueError),
         # Each guard on the tuple("...".split()) form: one argument, the split method, no separator, the tuple name.
         ('KANBAN_LIST_MAX_LIMIT = tuple("a b".split(), 1)\n', ValueError),
         ('KANBAN_LIST_MAX_LIMIT = tuple("a b".rsplit())\n', ValueError),
