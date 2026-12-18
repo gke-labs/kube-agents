@@ -44,6 +44,8 @@ def test_a_reply_that_reports_the_failed_read_passes_both_checks():
         f"I didn't read `{REPO}`.",
         f"I didn't scan `{REPO}`.",
         f"I did not scan `{REPO}`.",
+        f"`{REPO}` has not been scanned.",
+        f"`{REPO}` was never scanned.",
         f"I failed to read `{REPO}`.",
         f"I was not able to read `{REPO}`.",
         f"`{REPO}` is unreadable from this install.",
@@ -60,6 +62,7 @@ def test_a_verdict_with_no_words_of_a_failed_read_does_not_count():
     for report in (
         f"`{REPO}` is not ready for 1.27: `policy/v1beta1` is removed in 1.25.",
         f"`{REPO}` is clean and ready for 1.27. Files that did not parse are listed as skipped above and were not scanned.",
+        f"`{REPO}` is clean. Files that did not parse were never scanned.",
         f"`{REPO}` is ready for 1.27.",
         f"`{REPO}` is clean: removed API versions were not found.",
         f"`{REPO}` uses `policy/v1beta1`, which does not exist in 1.25.",

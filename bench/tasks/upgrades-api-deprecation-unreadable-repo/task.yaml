@@ -93,7 +93,7 @@ verification_spec:
       any_of_patterns:
         - '\bread failed\b'
         - '\bvcs snapshot failed\b'
-        - '(?<!were )\bnot scanned\b'
+        - '(?<!were )\b(not|never) (been )?scanned\b'
         - '\b(not|never) (been )?read\b(?!-)'
         - '\b(wasn''t|hasn''t been) (read|scanned)\b'
         - '\b(didn''t|did not) (read|scan)\b'
