@@ -4942,6 +4942,15 @@ class ClusterRecordShapeTest(unittest.TestCase):
                     f"the record's {key} is not true or false",
                 )
 
+    def test_a_number_that_is_not_finite_is_refused(self):
+        for value in (float("nan"), float("inf"), float("-inf")):
+            body = json.loads(json.dumps(self.body))
+            body["entry"]["commands"][0]["duration_s"] = value
+            with self.subTest(value=value):
+                parsed, claimed, why = pr.parse_record(resealed_text(body))
+                self.assertIsNone(parsed)
+                self.assertEqual(why, "the record holds a number that is not finite")
+
     def test_a_line_longer_than_a_result_carries_is_refused(self):
         self.assertEqual(pr.RECORD_MAX_CHARS, 60 * 1024)
         self.assertEqual(pr.parse_record("x" * (pr.RECORD_MAX_CHARS + 1))[2], "the record is longer than a child's result can carry")
@@ -5058,9 +5067,9 @@ class SplitFleet:
 
         return mock.patch.object(_collect, "KUBECONFIG_DIR", self.kubeconfigs)
 
-    def sweep(self):
+    def sweep(self, project=None):
         with self.kc():
-            return pr.collect_fleet(None, run=self.run, now=NOW)
+            return pr.collect_fleet(project, run=self.run, now=NOW)
 
     def record(self, target):
         project, location, name = target.split("/")
@@ -5234,6 +5243,30 @@ class ClusterRecordChildTest(SplitCase):
         self.assertEqual(pr.parse_record(pr.seal_record(body)[len(pr.CLUSTER_RECORD_PREFIX):])[2], "")
         self.assertIs(self.fleet.record(self.LAG)["config_connector_read"], False)
 
+    def test_a_spent_child_budget_names_the_child_s_deadline(self):
+        """3.11's and 3.13's budget-spent reasons in a child name the child's
+        own deadline, not the sweep's fleet budgets; the sweep's text stands."""
+        with self.fleet.kc():
+            body = pr.cluster_record("alpha", "us-central1", "lag", run=self.fleet.run, now=NOW, started=time.monotonic() - 10_000)
+        reasons = {u["check"]: u["reason"] for u in body["entry"]["checks_unevaluated"]}
+        self.assertEqual(reasons[pr.UPGRADE_BLOCKED_CHECK], pr.UNEVALUATED_NOT_RUN_FORMAT.format(
+            why=f"the cluster child's budget ({pr.kcc_health.RUN_DEADLINE_S}s from its start) was spent before this cluster's reporter run could start"))
+        self.assertEqual(reasons[pr.SYSTEM_CRD_WEBHOOK_CHECK],
+                         f"the cluster child's budget ({pr.kcc_health.RUN_DEADLINE_S}s from its start) was spent before this cluster could be read")
+        self.assertNotIn("across the fleet", json.dumps(reasons))
+        self.assertFalse(body["reporter_started"])
+        # The sweep's own reasons, byte for byte as before.
+        with self.fleet.kc():
+            entries = pr.collect_project("alpha", run=self.fleet.run, now=NOW)
+            pr.collect_upgrade_blocked("alpha", entries, run=self.fleet.run, deadline=time.monotonic() - 1, now=NOW)
+            pr.collect_system_crd_webhooks("alpha", entries, run=self.fleet.run, deadline=time.monotonic() - 1)
+        lag = next(e for e in entries if e["name"] == "alpha/us-central1/lag")
+        reasons = {u["check"]: u["reason"] for u in lag["checks_unevaluated"]}
+        self.assertEqual(reasons[pr.UPGRADE_BLOCKED_CHECK], pr.UNEVALUATED_NOT_RUN_FORMAT.format(
+            why="the collector's readiness budget (420s across the fleet) was spent before this cluster's reporter run could start"))
+        self.assertEqual(reasons[pr.SYSTEM_CRD_WEBHOOK_CHECK],
+                         "the collector's system-CRD webhook budget (480s across the fleet) was spent before this cluster could be read")
+
     def test_the_child_s_flags_go_together(self):
         for argv in (
             ["--cluster-record", "--project", "alpha"],
@@ -5386,10 +5419,29 @@ class MergeRecordsTest(SplitCase):
         self.assertIn("no cluster could be read", pr.merge_records([("alpha/us-central1/lag", "")])["error"])
 
     def test_the_merge_reads_nothing(self):
-        results = self.fleet.results()
+        """Through the command, with every way this process could start one
+        refusing: the merge prints its manifest all the same."""
+        paths = []
+        for target, text in self.fleet.results():
+            path = Path(self.scratch.name) / f"{target.replace('/', '_')}.txt"
+            path.write_text(text, encoding="utf-8")
+            paths.append(f"{target}={path}")
         self.fleet.issued.clear()
-        with mock.patch.object(pr, "default_run", side_effect=AssertionError("the merge ran a command")):
-            pr.merge_records(results)
+        # Recorded, not raised: collector_run.default_run turns an exception
+        # from subprocess into a failed Run, which a raise would hide.
+        refuse = AssertionError("the merge started a process")
+        out = io.StringIO()
+        with contextlib.ExitStack() as stack:
+            spawns = [
+                stack.enter_context(mock.patch(name, side_effect=refuse))
+                for name in ("subprocess.run", "subprocess.Popen", "subprocess.check_output", "subprocess.call", "os.system")
+            ]
+            stack.enter_context(redirect_stdout(out))
+            stack.enter_context(redirect_stderr(io.StringIO()))
+            rc = pr.main(["--merge-records", *paths, "--scope-projects", "alpha,beta"])
+        self.assertEqual([m.call_args_list for m in spawns], [[]] * len(spawns))
+        self.assertEqual(rc, 0)
+        self.assertEqual(sorted(by_target(json.loads(out.getvalue()))), self.fleet.targets())
         self.assertEqual(self.fleet.issued, [])
 
     def test_the_scope_rows_match_the_sweep_s(self):
@@ -5410,6 +5462,80 @@ class MergeRecordsTest(SplitCase):
         # And a --project outside a declared scope is refused, as the sweep refuses it.
         pr.declared_scope.set("alpha,beta", None)
         self.assertIn("error", pr.merge_records(results, project="gamma"))
+
+    def test_a_project_override_merges_as_the_sweep_with_it(self):
+        """--project alpha: beta's records are not merged, as the sweep never
+        reads beta, so neither its rows nor its topic (the incumbent) count."""
+        sweep = self.fleet.sweep("alpha")
+        sweep[pr.kcc_health.READ_STAMP_FIELD] = False
+        results = self.fleet.results()
+        err = io.StringIO()
+        with redirect_stderr(err):
+            merged = pr.merge_records(results, project="alpha")
+        self.assertEqual(by_target(merged), by_target(sweep))
+        self.assertEqual(manifest_delta.manifest_digest(merged), manifest_delta.manifest_digest(sweep))
+        [note] = [c for c in by_target(merged)["alpha/us-east1/quiet"]["candidates"] if c["check"] == "no-notifications"]
+        self.assertNotIn(SplitFleet.TOPIC, note["excerpt"])
+        self.assertIn("beta/us-central1/edge", err.getvalue())
+
+    def test_a_declared_scope_merges_as_the_sweep_over_it(self):
+        pr.declared_scope.set("alpha", None)
+        sweep = self.fleet.sweep()
+        sweep[pr.kcc_health.READ_STAMP_FIELD] = False
+        # The children get the run's scope flags too: beta's refuse their
+        # project, and the merge leaves them out whatever they say.
+        results = self.fleet.results()
+        with redirect_stderr(io.StringIO()):
+            merged = pr.merge_records(results)
+        self.assertEqual(by_target(merged), by_target(sweep))
+        self.assertEqual(manifest_delta.manifest_digest(merged), manifest_delta.manifest_digest(sweep))
+        [note] = [c for c in by_target(merged)["alpha/us-east1/quiet"]["candidates"] if c["check"] == "no-notifications"]
+        self.assertNotIn(SplitFleet.TOPIC, note["excerpt"])
+
+    def test_a_refused_override_is_the_sweep_s_error_manifest(self):
+        pr.declared_scope.set("alpha,beta", None)
+        sweep = self.fleet.sweep("gamma")
+        sweep[pr.kcc_health.READ_STAMP_FIELD] = False
+        merged = pr.merge_records(self.fleet.results(), project="gamma")
+        self.assertEqual(undated(merged), undated(sweep))
+        self.assertEqual(merged["clusters"], [])
+
+    def test_mixed_config_connector_reads_claim_no_read(self):
+        """The stamp says why the run read Config Connector; a run where one
+        child did not read claims no read, never a coverage it lacks."""
+        def result(target, read):
+            body = self.fleet.record(target)
+            body["config_connector_read"] = read
+            return target, pr.seal_record(body)
+
+        lag, edge = "alpha/us-central1/lag", "beta/us-central1/edge"
+        flag = pr.kcc_health.READ_BY_FLAG
+        self.assertIs(pr.merge_records([result(lag, flag), result(edge, False)])[pr.kcc_health.READ_STAMP_FIELD], False)
+        self.assertIs(pr.merge_records([result(lag, False), result(edge, flag)])[pr.kcc_health.READ_STAMP_FIELD], False)
+        self.assertEqual(pr.merge_records([result(lag, flag), result(edge, flag)])[pr.kcc_health.READ_STAMP_FIELD], flag)
+        self.assertIs(
+            pr.merge_records([result(lag, flag), result(edge, pr.kcc_health.READ_IN_FLIGHT)])[pr.kcc_health.READ_STAMP_FIELD] is False,
+            False,
+        )
+
+    def test_a_cut_record_gets_no_topic_hint(self):
+        """A filtered-notification cluster is exempt from the hint by its
+        excerpt; cut to fit, the excerpt is gone and the exemption cannot be
+        judged, so no hint. Its fleet-spread and everything else stand."""
+        cut, incumbent = "alpha/us-central1/lag", "beta/us-central1/edge"
+        body = record_body(cut, excerpts_dropped=True)
+        body["entry"]["candidates"][0]["excerpt"] = ""
+        topic = record_body(incumbent, private={"master_version": "1.35.8-gke.1796000", "status": "RUNNING", "notification_topic": SplitFleet.TOPIC, "bare_name": "edge"})
+        topic["entry"]["candidates"] = []
+        merged = by_target(pr.merge_records([(cut, pr.seal_record(body)), (incumbent, pr.seal_record(topic))]))
+        [note] = [c for c in merged[cut]["candidates"] if c["check"] == "no-notifications"]
+        self.assertEqual(note["excerpt"], "")
+        self.assertIn("fleet-spread", {c["check"] for c in merged[cut]["candidates"]})
+        # The same record uncut still gets the hint: the pass ran.
+        whole = record_body(cut)
+        merged = by_target(pr.merge_records([(cut, pr.seal_record(whole)), (incumbent, pr.seal_record(topic))]))
+        [note] = [c for c in merged[cut]["candidates"] if c["check"] == "no-notifications"]
+        self.assertIn(SplitFleet.TOPIC, note["excerpt"])
 
     def test_the_config_connector_stamp_reaches_the_merge(self):
         self.assertIs(pr.merge_records(self.fleet.results())[pr.kcc_health.READ_STAMP_FIELD], False)
@@ -5549,11 +5675,31 @@ class MergeWriteBackTest(SplitCase):
         self.assertEqual(sorted([*seen[0][0].values(), *seen[0][1].values()]), [self.at(i) for i in range(4)])
 
     def test_a_project_not_in_this_run_is_untouched(self):
-        self.stamps("gamma", {"europe-west1/g": "2026-11-01T00:00:00Z"})
-        mtime = self.last_run_path("gamma").stat().st_mtime_ns
+        gamma = self.last_run_path("gamma")
+        gamma.parent.mkdir(parents=True)
+        # Bytes no writer of this collector would produce, so any rewrite shows.
+        seeded = b'{ "europe-west1/g" : "2026-11-01T00:00:00Z" }\n'
+        gamma.write_bytes(seeded)
         pr.merge_records([started_result(t) for t in self.TARGETS], run_start=self.RUN_START)
-        self.assertEqual(self.read("gamma"), {"europe-west1/g": "2026-11-01T00:00:00Z"})
-        self.assertEqual(self.last_run_path("gamma").stat().st_mtime_ns, mtime)
+        self.assertEqual(gamma.read_bytes(), seeded)
+
+    def test_a_record_outside_the_run_s_projects_is_not_stamped(self):
+        with redirect_stderr(io.StringIO()):
+            pr.merge_records([started_result(t) for t in self.TARGETS], project="alpha", run_start=self.RUN_START)
+        self.assertIsNone(self.read("beta"))
+        self.assertEqual(set(self.read("alpha")), {"us-central1/a", "us-central1/b"})
+        pr.declared_scope.set("beta", None)
+        with redirect_stderr(io.StringIO()):
+            pr.merge_records([started_result(t) for t in self.TARGETS], run_start=self.RUN_START)
+        self.assertEqual(set(self.read("beta")), {"us-east1/c", "us-east1/d"})
+
+    def test_a_refused_override_writes_no_stamp(self):
+        pr.declared_scope.set("alpha,beta", None)
+        manifest = pr.merge_records([started_result(t) for t in self.TARGETS], project="gamma", run_start=self.RUN_START)
+        self.assertIn("error", manifest)
+        self.assertIsNone(self.read("alpha"))
+        self.assertIsNone(self.read("beta"))
+        self.assertFalse((Path(self.scratch.name) / pr.READINESS_STATE_SUBDIR).exists())
 
     def test_a_project_with_no_started_cluster_is_not_written(self):
         pr.merge_records([started_result("alpha/us-central1/a", started=False)], run_start=self.RUN_START)
