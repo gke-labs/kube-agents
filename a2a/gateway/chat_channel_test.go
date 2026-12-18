@@ -3,8 +3,10 @@ package gateway
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"testing"
+	"time"
 
 	"github.com/bwmarrin/discordgo"
 	"github.com/slack-go/slack"
@@ -219,5 +221,44 @@ func TestSlackShortcutPlacesChannelsAndOpenChannels(t *testing.T) {
 	turns := runShortcut(a, shortcutPayload(t, "D9", "directmessage", "200.8", alertMessage()))
 	if len(turns) != 1 || placedOf(turns[0]) != placedDirect {
 		t.Errorf("a shortcut in the bot's DM: %+v, want one direct turn", turns)
+	}
+}
+
+// conversations.info says a channel's state at the read, not at the click:
+// a shortcut placed from it is dated when the turn is placed, so a stale
+// action_ts can't lose to a newer open record and leave a channel made
+// private open. The id-only guess, which knows nothing past the click, is
+// dated by action_ts.
+func TestSlackShortcutPlacedByInfoIsDatedAtTheRead(t *testing.T) {
+	t0 := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
+	// action_ts an hour before the open record's state time.
+	actionTS := fmt.Sprintf("%d.000100", t0.Add(-time.Hour).Unix())
+	api := &fakeSlackAPI{conversations: map[string]*slack.Channel{"C1": {}}}
+	api.conversations["C1"].IsChannel, api.conversations["C1"].IsPrivate, api.conversations["C1"].IsMember = true, true, true
+	a, _ := newShortcutAdapter(api)
+	turns := runShortcut(a, shortcutPayload(t, "C1", "oncall", actionTS, alertMessage()))
+	if len(turns) != 1 {
+		t.Fatalf("turns = %+v, want one", turns)
+	}
+	if !turns[0].SentAt.IsZero() {
+		t.Errorf("a shortcut placed by conversations.info is dated %v, want undated", turns[0].SentAt)
+	}
+	open := &SessionRecord{Key: "slack:C1/50.1", Kind: "group", Channel: true, Open: true, OpenAt: t0, Title: "how is the canary?", LastActivity: t0}
+	closed := &SessionRecord{Key: turns[0].Conversation, Kind: turns[0].Kind, LastActivity: t0.Add(5 * time.Minute)}
+	noteChannelAt(closed, turns[0], t0.Add(5*time.Minute))
+	for _, c := range consoleChats(crPS, []*SessionRecord{open, closed}, 0, t0.Add(time.Hour)).Chats {
+		if c.Title != "" {
+			t.Errorf("after a shortcut read C1 private, %q is listed", c.Title)
+		}
+	}
+	// With nothing read, the guess is dated by action_ts.
+	api = &fakeSlackAPI{conversationErr: errors.New("ratelimited")}
+	a, _ = newShortcutAdapter(api)
+	turns = runShortcut(a, shortcutPayload(t, "C2", "oncall", actionTS, alertMessage()))
+	if len(turns) != 1 {
+		t.Fatalf("turns = %+v, want one", turns)
+	}
+	if want := slackTSPrecise(actionTS); !turns[0].SentAt.Equal(want) {
+		t.Errorf("an id-only shortcut is dated %v, want its action_ts %v", turns[0].SentAt, want)
 	}
 }

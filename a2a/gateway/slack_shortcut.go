@@ -326,11 +326,9 @@ func (s *SlackAdapter) shortcut(ctx context.Context, raw json.RawMessage, handle
 		Channel:      placed.channel,
 		Open:         placed.open,
 		GroupDM:      placed.groupDM,
-		// action_ts is when the member used the shortcut: the newest the
-		// shortcut knows of the channel's state.
-		SentAt:    slackTSPrecise(p.ActionTS),
-		AuthorID:  author,
-		MessageID: p.Message.TS,
+		SentAt:       placed.sentAt(p.ActionTS),
+		AuthorID:     author,
+		MessageID:    p.Message.TS,
 		Text: fmt.Sprintf(slackShortcutAsk, slackShortcutWhere(p.Channel.Name),
 			shortcutAskQuoted(s.shortcutAuthor(ctx, p.Message), quoted)),
 		Shortcut: true,
@@ -389,8 +387,23 @@ func (s *SlackAdapter) shortcutUnreachable(ctx context.Context, channel, name st
 }
 
 // slackShortcutPlaced is where a shortcut's conversation is, as far as the
-// shortcut can prove it (InboundMessage.Channel, Open, GroupDM).
-type slackShortcutPlaced struct{ channel, open, groupDM bool }
+// shortcut can prove it (InboundMessage.Channel, Open, GroupDM). fromInfo
+// says conversations.info placed it, which reports the channel's state as
+// of the read.
+type slackShortcutPlaced struct{ channel, open, groupDM, fromInfo bool }
+
+// sentAt is the time a shortcut's placement is dated by (InboundMessage.SentAt).
+// conversations.info says the channel's state at the read, not at the click,
+// so a placement it gave is left undated and noteChannel dates it at now: a
+// stale action_ts would lose to a newer open record and leave a channel made
+// private open. The id-only guess knows nothing past the click, so it is
+// dated by action_ts, when the member used the shortcut.
+func (p slackShortcutPlaced) sentAt(actionTS string) time.Time {
+	if p.fromInfo {
+		return time.Time{}
+	}
+	return slackTSPrecise(actionTS)
+}
 
 // slackShortcutPlacement places a shortcut's conversation from what
 // conversations.info said of it (info), or, when it said nothing, from the
@@ -405,11 +418,11 @@ func slackShortcutPlacement(id, name string, info *slack.Channel) slackShortcutP
 	case strings.HasPrefix(id, slackDMChannelPrefix):
 		return slackShortcutPlaced{}
 	case info != nil && info.IsIM:
-		return slackShortcutPlaced{}
+		return slackShortcutPlaced{fromInfo: true}
 	case info != nil && info.IsMpIM:
-		return slackShortcutPlaced{groupDM: true}
+		return slackShortcutPlaced{groupDM: true, fromInfo: true}
 	case info != nil && (info.IsChannel || info.IsGroup || info.IsPrivate):
-		return slackShortcutPlaced{channel: true, open: info.IsChannel && !info.IsGroup && !info.IsPrivate}
+		return slackShortcutPlaced{channel: true, open: info.IsChannel && !info.IsGroup && !info.IsPrivate, fromInfo: true}
 	case strings.HasPrefix(name, slackGroupDMNamePrefix):
 		return slackShortcutPlaced{}
 	case strings.HasPrefix(id, slackChannelIDPrefix):
