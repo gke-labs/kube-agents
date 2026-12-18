@@ -8919,6 +8919,37 @@ Mutation(
         "credential subject, the turn-credential answers' family included",
     ),
     Mutation(
+        "A3-task-end-reader-gated-on-the-session-view",
+        "k8s-operator/internal/controller/credential_proxy_manifests.go",
+        ("\tif credentialProxyRevocationsProcessEnabled(agent, profiles) {\n\t\twithCredentialProxySessionRevocations(",
+         "\tif credentialProxySessionRevocationsEnabled(agent, profiles) {\n\t\twithCredentialProxySessionRevocations("),
+        "test_A3_the_task_end_reader_and_grant_render_whenever_task_signing_is_on",
+        "mount the revocation process's bus token only where session credentials "
+        "are on, as before the task half. A broker verifying task credentials "
+        "without the session view then runs a process that cannot reach the bus, "
+        "and a permit-bearing credential outlives its task",
+    ),
+    Mutation(
+        "A3-task-end-half-needs-the-session-view",
+        "k8s-operator/internal/controller/credential_proxy_session_revocations.go",
+        ('\treturn profiles.enabled() && profiles.TaskSigningPublic != ""',
+         '\treturn profiles.enabled() && profiles.TaskSigningPublic != "" && profiles.SessionSigningPublic != ""'),
+        "test_A3_the_task_end_reader_and_grant_render_whenever_task_signing_is_on",
+        "run the task half only beside the session half, one switch fewer. A "
+        "broker without the session view then never hears a task's end",
+    ),
+    Mutation(
+        "A3-task-end-read-left-out-of-the-profiles-map",
+        "a2a/authcallout/testdata/rendered-identity-map-profiles.json",
+        ('          "credential.schedule.reply.>",\n          "credential.task.end"\n',
+         '          "credential.schedule.reply.>"\n'),
+        "test_A3_the_rendered_maps_grant_the_task_end_read_with_profiles_alone",
+        "render the map without the broker's task credential end read, the "
+        "subject the session half never needed. A broker verifying task "
+        "credentials is then refused the subscription, and no task's end "
+        "reaches it",
+    ),
+    Mutation(
         "A3-broker-bus-user-not-rendered",
         "k8s-operator/internal/controller/credential_proxy_session_revocations.go",
         ("\t\t{Name: a2aBusUserEnv, Value: a2aBrokerBusUser},\n", ""),

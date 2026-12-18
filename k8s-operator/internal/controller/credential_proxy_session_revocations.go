@@ -17,6 +17,8 @@ limitations under the License.
 package controller
 
 import (
+	"slices"
+
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/utils/ptr"
 
@@ -76,6 +78,11 @@ const (
 	// credentials, absent everywhere else.
 	credentialProxySessionRevocationsEnvVar = "A2A_SESSION_REVOCATIONS" // #nosec G101 -- Environment variable name, not hardcoded credentials
 
+	// credentialProxyTaskRevocationsEnvVar tells start-services.sh to run the
+	// revocation process's task half: "1" on a broker that verifies task
+	// credentials, absent everywhere else.
+	credentialProxyTaskRevocationsEnvVar = "A2A_TASK_REVOCATIONS" // #nosec G101 -- Environment variable name, not hardcoded credentials
+
 	// credentialProxyNATSURLEnvVar is the bus address the revocation process
 	// dials (NATS_URL, as every bus client reads it).
 	credentialProxyNATSURLEnvVar = "NATS_URL" // #nosec G101 -- Environment variable name, not hardcoded credentials
@@ -87,14 +94,15 @@ const (
 // processes in the broker's container share it, each on a connection of its
 // own:
 //   - the revocation process (a2a session-revocations), which subscribes to
-//     the session turn-end subject and the task credential end subject;
+//     the session turn-end subject, and, where the broker verifies task
+//     credentials, the task credential end subject (withBrokerTaskEnds);
 //   - the schedule relay (cron epic #4685, piece 4), which publishes a
 //     schedule tool call on credential.schedule.ask.<pod> and reads the
 //     gateway's answer under credential.schedule.reply.>.
 //
 // So it publishes exactly the schedule asks and its own inbox, which nothing
-// reads, and subscribes to exactly the turn-end subject, the task credential
-// end subject and the schedule answers. No other identity reads the answers, and it subscribes to no inbox,
+// reads, and subscribes to exactly the turn-end subject and the schedule
+// answers, and the task credential end subject where it is rendered. No other identity reads the answers, and it subscribes to no inbox,
 // so it waits on no reply in one. Core NATS
 // only: no JetStream subject on either side.
 //
@@ -106,7 +114,7 @@ func brokerBusIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentit
 		user:    a2aBrokerBusUser,
 		account: a2aAccountControl,
 		comment: "the broker's one bus identity: its session-credential revocation process, which " +
-			"subscribes to the session turn-end and task credential end subjects, and its schedule relay, which asks the " +
+			"subscribes to the session turn-end subject, and its schedule relay, which asks the " +
 			"gateway on credential.schedule.ask.* and reads the answers under " +
 			"credential.schedule.reply.>.",
 		auth:           a2aAuthCallout,
@@ -121,7 +129,6 @@ func brokerBusIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentit
 		subscribe: []string{
 			a2aSessionTurnEndSubject,
 			a2aScheduleReplyWildcard,
-			a2aTaskCredentialEndSubject,
 		},
 	}
 }
@@ -168,6 +175,48 @@ func brokerBusIdentityFor(agent *agentv1alpha1.PlatformAgent, ns string) (a2aIde
 // (credentialProxySessionSigningEnv).
 func credentialProxySessionRevocationsEnabled(agent *agentv1alpha1.PlatformAgent, profiles credentialProxyProfileConfig) bool {
 	return a2aSessionClusterViewEnabled(agent) && profiles.SessionSigningPublic != ""
+}
+
+// credentialProxyTaskRevocationsEnabled says the broker runs the revocation
+// process's task half: exactly when it verifies task credentials, its profile
+// role with the task-signing public key (profileRoleEnv). The profile role's
+// callers are the callout map's profile entries (brokerProfileIdentities), so
+// the map grants the broker the task credential end subject on the same
+// condition (withBrokerTaskEnds).
+func credentialProxyTaskRevocationsEnabled(profiles credentialProxyProfileConfig) bool {
+	return profiles.enabled() && profiles.TaskSigningPublic != ""
+}
+
+// credentialProxyRevocationsProcessEnabled says the broker runs the
+// revocation process at all: for session credentials, task credentials, or
+// both.
+func credentialProxyRevocationsProcessEnabled(agent *agentv1alpha1.PlatformAgent, profiles credentialProxyProfileConfig) bool {
+	return credentialProxySessionRevocationsEnabled(agent, profiles) || credentialProxyTaskRevocationsEnabled(profiles)
+}
+
+// credentialProxyTaskRevocationsEnv is the task half's switch, and, on a
+// broker without the session half, the bus environment the session half
+// renders (credentialProxySessionRevocationsEnv) less its switch.
+func credentialProxyTaskRevocationsEnv(agent *agentv1alpha1.PlatformAgent, profiles credentialProxyProfileConfig) []corev1.EnvVar {
+	if !credentialProxyTaskRevocationsEnabled(profiles) {
+		return nil
+	}
+	env := []corev1.EnvVar{{Name: credentialProxyTaskRevocationsEnvVar, Value: "1"}}
+	if !credentialProxySessionRevocationsEnabled(agent, profiles) {
+		env = append(env, credentialProxySessionRevocationsEnv(agent)[1:]...)
+	}
+	return env
+}
+
+// withBrokerTaskEnds grants the broker identity the task credential end
+// subject when the map carries a profile entry, the broker's profile callers
+// (credentialProxyTaskRevocationsEnabled).
+func withBrokerTaskEnds(id a2aIdentity, profileEntries bool) a2aIdentity {
+	if id.user != a2aBrokerBusUser || !profileEntries {
+		return id
+	}
+	id.subscribe = append(slices.Clone(id.subscribe), a2aTaskCredentialEndSubject)
+	return id
 }
 
 // credentialProxySessionRevocationsEnv is what the revocation process reads

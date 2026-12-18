@@ -11761,3 +11761,76 @@ class A3TheConsoleReportChannelsShowOnlyWhatTheAskerMayRead(unittest.TestCase):
 
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()
+
+
+class A3TheTaskEndReaderRendersWithTaskSigning(unittest.TestCase):
+    """The broker's task credential end reader renders whenever task signing is on.
+
+    A task credential that carries a permit stops being honoured once its task
+    ends only if the broker's revocation process hears the dispatcher's end on
+    `credential.task.end`. So the process, and the broker identity's subscribe
+    grant on that subject, render whenever the broker verifies task
+    credentials (its profile role with the task-signing key), whatever the
+    session view, and not otherwise. The grant follows the callout map's
+    profile entries, which are the broker's profile callers.
+    """
+
+    _DIR = "k8s-operator/internal/controller/"
+    _FIXTURES = "a2a/authcallout/testdata/"
+
+    def _src(self, name: str) -> str:
+        return (h.REPO_ROOT / (self._DIR + name)).read_text()
+
+    def test_A3_the_task_end_reader_and_grant_render_whenever_task_signing_is_on(self) -> None:
+        revocations = self._src("credential_proxy_session_revocations.go")
+        enabled = h.go_function_body(revocations, "credentialProxyTaskRevocationsEnabled")
+        self.assertIn('return profiles.enabled() && profiles.TaskSigningPublic != ""', enabled,
+                      "the task half is not gated on the broker verifying task credentials")
+        self.assertNotIn("Session", enabled, "the task half is gated on the session view")
+        process = h.go_function_body(revocations, "credentialProxyRevocationsProcessEnabled")
+        self.assertIn(
+            "return credentialProxySessionRevocationsEnabled(agent, profiles) || credentialProxyTaskRevocationsEnabled(profiles)",
+            process,
+            "the process does not run for task credentials alone",
+        )
+        broker = self._src("credential_proxy_manifests.go")
+        self.assertIn(
+            "if credentialProxyRevocationsProcessEnabled(agent, profiles) {\n\t\twithCredentialProxySessionRevocations(",
+            broker,
+            "the bus token and CA are not mounted whenever the process runs",
+        )
+        manifests = self._src("platformagent_manifests.go")
+        self.assertIn("envVars = append(envVars, credentialProxyTaskRevocationsEnv(agent, profiles)...)", manifests,
+                      "the broker does not carry the task half's environment")
+        task_env = h.go_function_body(revocations, "credentialProxyTaskRevocationsEnv")
+        self.assertIn("if !credentialProxyTaskRevocationsEnabled(profiles) {\n\t\treturn nil", task_env)
+        self.assertIn("{Name: credentialProxyTaskRevocationsEnvVar, Value: \"1\"}", task_env)
+        # The grant: the map adds it to the broker exactly when it carries a
+        # profile entry, the entries the broker's profile callers come from.
+        authmap = h.go_function_body(self._src("platformagent_a2a_authmap.go"), "renderA2AAuthMapHeld")
+        self.assertIn("profileEntries := len(agentProfileMapEntries(agent, profiles)) > 0", authmap)
+        self.assertIn("id = withBrokerTaskEnds(id, profileEntries)", authmap)
+        callers = h.go_function_body(self._src("credential_proxy_profiles.go"), "brokerProfileIdentities")
+        self.assertIn("agentProfileMapEntries(agent, profiles)", callers,
+                      "the broker's profile callers no longer come from the map's profile entries")
+        grant = h.go_function_body(revocations, "withBrokerTaskEnds")
+        self.assertIn("if id.user != a2aBrokerBusUser || !profileEntries {\n\t\treturn id", grant)
+        self.assertIn("append(slices.Clone(id.subscribe), a2aTaskCredentialEndSubject)", grant)
+        self.assertIn('a2aTaskCredentialEndSubject = "credential.task.end"', revocations)
+
+    def test_A3_the_rendered_maps_grant_the_task_end_read_with_profiles_alone(self) -> None:
+        seen = {True: 0, False: 0}
+        for path in sorted((h.REPO_ROOT / self._FIXTURES).glob("rendered-identity-map*.json")):
+            identities = json.loads(path.read_text())["identities"]
+            profiles = any(i.get("narrowing") == "profile" for i in identities)
+            for entry in identities:
+                reads = "credential.task.end" in ((entry.get("grants") or {}).get("subscribe") or [])
+                if entry["user"] == "broker":
+                    seen[profiles] += 1
+                    want = ["credential.session.turnend", "credential.schedule.reply.>"]
+                    if profiles:
+                        want.append("credential.task.end")
+                    self.assertEqual(want, (entry.get("grants") or {}).get("subscribe"), f"{path.name}: the broker's subscribe grants")
+                else:
+                    self.assertFalse(reads, f"{path.name}: {entry['user']} may read credential.task.end")
+        self.assertTrue(seen[True] and seen[False], f"the fixtures lack a map with or without profile entries: {seen}")

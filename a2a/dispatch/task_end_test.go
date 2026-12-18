@@ -92,7 +92,7 @@ func permitTaskEnd(t *testing.T, jobs JobRunner) (taskcred.Claims, *taskEndsHear
 		t.Fatalf("%d confirms, want one", len(confirms))
 	}
 	proxy := verifyAs(t, confirms[0].ProxyToken, pub, taskcred.AudienceCredentialProxy)
-	if !writePermit(proxy.Permits) {
+	if !carriesAnyPermit(proxy.Permits) {
 		t.Fatalf("the proxy credential carries no write permit: %v", proxy.Permits)
 	}
 	waitFor(t, 5*time.Second, "the task credential end", func() bool { return len(heard.endList()) > 0 })

@@ -375,6 +375,12 @@ type Dispatcher struct {
 	publishTaskEndHeartbeat func(source string, term uint64, now time.Time) error
 	taskEndHeartbeatEvery   time.Duration
 	taskEndTerm             uint64
+	// firstBeat is when this term's first heartbeat reached the server
+	// (Unix nanoseconds, 0 before), and permitHold how long after it a
+	// permit-carrying task waits (permitHeld; zero is
+	// permitHoldAfterFirstBeat; tests shorten it).
+	firstBeat  atomic.Int64
+	permitHold time.Duration
 }
 
 // regrantSlot is one connection's regrant state.
@@ -964,6 +970,16 @@ func (d *Dispatcher) handle(ctx context.Context, del lib.Delivery) {
 		d.clearWaiting(hk)
 		d.dropUnstartedJob(ctx, log, hk)
 		d.reject(ctx, log, del, hk, ref)
+		return
+	}
+
+	// A task whose credential would carry a permit waits out the start of
+	// this dispatcher's term (permitHeld), as a held-back one does: queued,
+	// asked about again after the retry delay.
+	if d.permitHeld(carriesPermit(adm.changeRequested, adm.cluster), d.now()) {
+		d.noteWaiting(hk, del.Received(), waitPermitHold)
+		log.Debug("held at this dispatcher's start; the submission stays queued", "reason", waitPermitHold)
+		_ = del.Nak(d.cfg.RetryDelay)
 		return
 	}
 

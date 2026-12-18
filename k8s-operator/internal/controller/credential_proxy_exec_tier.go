@@ -202,6 +202,7 @@ var credentialProxyExecTierEnvDropped = map[string]bool{
 	// start-services.sh runs it in the broker role only, and an exec pod
 	// carries no bus token for it.
 	credentialProxySessionRevocationsEnvVar: true,
+	credentialProxyTaskRevocationsEnvVar:    true,
 	credentialProxyNATSURLEnvVar:            true,
 	a2aNATSCAFileEnv:                        true,
 	a2aBusUserEnv:                           true,

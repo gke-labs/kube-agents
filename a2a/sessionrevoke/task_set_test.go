@@ -1,11 +1,14 @@
 package sessionrevoke
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -431,5 +434,118 @@ func TestRunABusRestartIsATaskGap(t *testing.T) {
 	})
 	if code, a := checkTask(t, cl, "probe", issued); code != http.StatusForbidden || a.OK {
 		t.Fatalf("a task credential issued before the reconnect: %d %+v", code, a)
+	}
+}
+
+// A slow-consumer drop gaps the set whose subscription dropped, alone; a
+// drop the client names no subscription for gaps every set.
+func TestASlowConsumerDropGapsItsOwnSet(t *testing.T) {
+	for _, dropped := range []string{"session", "task", "unknown"} {
+		t.Run(dropped, func(t *testing.T) {
+			c := newClock()
+			session := NewSet(time.Hour, c.now)
+			task := NewTaskSet(time.Hour, c.now)
+			session.Confirm(session.Epoch())
+			task.Confirm(task.Epoch())
+			for i := 0; i < 8; i++ {
+				c.advance(lib.SessionTurnEndHeartbeatInterval)
+				session.Heartbeat(testBeat)
+				task.HeartbeatTask(taskBeat)
+			}
+			sessionSub, taskSub := &nats.Subscription{}, &nats.Subscription{}
+			subs := &subscriptions{all: []*Set{session, task}}
+			subs.add(sessionSub, session)
+			subs.add(taskSub, task)
+			iat := c.now().Unix()
+			c.advance(time.Second)
+			switch dropped {
+			case "session":
+				subs.dropped(sessionSub)
+			case "task":
+				subs.dropped(taskSub)
+			default:
+				subs.dropped(nil)
+			}
+			sessionOK, _ := session.Check("j", iat)
+			taskOK, _ := task.Check("j", iat)
+			if wantSession := dropped == "task"; sessionOK != wantSession {
+				t.Errorf("session check %v, want %v", sessionOK, wantSession)
+			}
+			if wantTask := dropped == "session"; taskOK != wantTask {
+				t.Errorf("task check %v, want %v", taskOK, wantTask)
+			}
+		})
+	}
+}
+
+// startRunWith is startRun with the config edited.
+func startRunWith(t *testing.T, url string, edit func(*Config)) *http.Client {
+	t.Helper()
+	sock := filepath.Join(t.TempDir(), "r.sock")
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	cfg := Config{
+		URL: url, Socket: sock, MaxLifetime: time.Hour,
+		NATSOptions: []nats.Option{nats.ReconnectWait(50 * time.Millisecond), nats.ReconnectJitter(0, 0)},
+		Log:         slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	edit(&cfg)
+	go func() { done <- Run(ctx, cfg) }()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+	return socketClient(sock)
+}
+
+// With the session half off, the session check is refused as with no
+// process at all, the task check answers, and /healthz follows the task
+// subscription. Both halves off is refused.
+func TestRunWithTheTaskHalfAlone(t *testing.T) {
+	srv := startServer(t, -1)
+	t.Cleanup(srv.Shutdown)
+	url := srv.ClientURL()
+	heartbeats(t, url, "gateway-0", 1)
+	taskHeartbeats(t, url, "dispatcher-0", 1)
+	cl := startRunWith(t, url, func(c *Config) { c.SkipSession = true })
+	waitUntil(t, "the task check passes", func() bool {
+		code, _ := checkTask(t, cl, "probe", freshIAT())
+		return code == http.StatusOK
+	})
+	if code, a := check(t, cl, "probe", freshIAT()); code != http.StatusForbidden || a.OK {
+		t.Fatalf("the session check with the session half off: %d %+v", code, a)
+	}
+	resp, err := cl.Get("http://unix/healthz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("healthz %d", resp.StatusCode)
+	}
+	if err := Run(context.Background(), Config{URL: url, Socket: filepath.Join(t.TempDir(), "x.sock"), SkipSession: true, SkipTask: true}); err == nil {
+		t.Fatal("both halves off was accepted")
+	}
+}
+
+// The handler with no session set refuses the session check.
+func TestHandlerWithNoSessionSet(t *testing.T) {
+	c := newClock()
+	task := NewTaskSet(time.Hour, c.now)
+	task.Confirm(task.Epoch())
+	for i := 0; i < 8; i++ {
+		c.advance(lib.SessionTurnEndHeartbeatInterval)
+		task.HeartbeatTask(taskBeat)
+	}
+	h := HandlerFor(nil, task)
+	iat := c.now().Unix()
+	if code, a := getKind(t, h, fmt.Sprintf("jti=j&iat=%d", iat)); code != http.StatusForbidden || a.OK {
+		t.Errorf("session check: %d %+v", code, a)
+	}
+	if code, a := getKind(t, h, fmt.Sprintf("kind=task&jti=j&iat=%d", iat)); code != http.StatusOK || !a.OK {
+		t.Errorf("task check: %d %+v", code, a)
+	}
+	if code, a := get(t, h, http.MethodGet, "/healthz"); code != http.StatusOK || !a.OK {
+		t.Errorf("healthz: %d %+v", code, a)
 	}
 }

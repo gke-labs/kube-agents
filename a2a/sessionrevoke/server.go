@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -82,7 +83,7 @@ const (
 func Handler(set *Set) http.Handler { return HandlerFor(set, nil) }
 
 // HandlerFor serves the check API on session, the session turn ends, and
-// task, the task credential ends:
+// task, the task credential ends, either of which may be nil:
 //
 //	GET /check?jti=<jti>&iat=<unix seconds>            the session check: 200 {"ok":true}, or 403 {"ok":false,"reason":...}
 //	GET /check?kind=task&jti=<jti>&iat=<unix seconds>  the task check, answered the same way
@@ -90,7 +91,9 @@ func Handler(set *Set) http.Handler { return HandlerFor(set, nil) }
 //
 // kind=session is the session check too. Any other kind, or kind given more
 // than once, is 400; so is a malformed query. Any other method is 405. Each
-// refusal carries ok false. With task nil a task check is 403.
+// refusal carries ok false. A check of a nil set is 403, as a check with
+// nothing listening on the socket is refused; /healthz reads the first set
+// that is not nil.
 func HandlerFor(session, task *Set) http.Handler {
 	set := session
 	mux := http.NewServeMux()
@@ -116,7 +119,7 @@ func HandlerFor(session, task *Set) http.Handler {
 			return
 		}
 		if check == nil {
-			answer(w, http.StatusForbidden, false, "task credential ends are not served here")
+			answer(w, http.StatusForbidden, false, "not served by this revocation process")
 			return
 		}
 		if ok, reason := check.Check(jti, iat); !ok {
@@ -130,8 +133,16 @@ func HandlerFor(session, task *Set) http.Handler {
 			answer(w, http.StatusMethodNotAllowed, false, "GET only")
 			return
 		}
-		if ok, _ := set.Connected(); !ok {
-			answer(w, http.StatusServiceUnavailable, false, "not subscribed to session turn ends")
+		health := set
+		if health == nil {
+			health = task
+		}
+		if health == nil {
+			answer(w, http.StatusServiceUnavailable, false, "not subscribed")
+			return
+		}
+		if ok, _ := health.Connected(); !ok {
+			answer(w, http.StatusServiceUnavailable, false, "not subscribed to "+health.kind.ends)
 			return
 		}
 		answer(w, http.StatusOK, true, "")
@@ -188,6 +199,42 @@ type Config struct {
 	Log         *slog.Logger
 	// Now is the clock (nil is time.Now).
 	Now func() time.Time
+	// SkipSession leaves out the session turn ends: no subscription, and
+	// the session check is refused, as with no process at all. SkipTask
+	// leaves out the task credential ends the same way. Not both.
+	SkipSession, SkipTask bool
+}
+
+// subscriptions maps each subscription to the set it feeds, so a
+// slow-consumer drop gaps that set alone.
+type subscriptions struct {
+	mu    sync.Mutex
+	bySub map[*nats.Subscription]*Set
+	all   []*Set
+}
+
+func (s *subscriptions) add(sub *nats.Subscription, set *Set) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.bySub == nil {
+		s.bySub = map[*nats.Subscription]*Set{}
+	}
+	s.bySub[sub] = set
+}
+
+// dropped gaps the set sub feeds, or every set when sub is not one of
+// them (nil, or not yet recorded).
+func (s *subscriptions) dropped(sub *nats.Subscription) {
+	s.mu.Lock()
+	set := s.bySub[sub]
+	s.mu.Unlock()
+	if set != nil {
+		set.Gap()
+		return
+	}
+	for _, set := range s.all {
+		set.Gap()
+	}
 }
 
 // readHeaderTimeout bounds how long the check API waits for a request's
@@ -212,10 +259,22 @@ func Run(ctx context.Context, cfg Config) error {
 	if log == nil {
 		log = slog.Default()
 	}
-	set := NewSet(cfg.MaxLifetime, cfg.Now)
-	taskSet := NewTaskSet(cfg.MaxLifetime, cfg.Now)
-	sets := []*Set{set, taskSet}
-	log.Info("session revocations starting", "socket", cfg.Socket, "cap", set.Cap(), "maxLifetime", set.maxLifetime)
+	if cfg.SkipSession && cfg.SkipTask {
+		return errors.New("neither session turn ends nor task credential ends are on")
+	}
+	var set, taskSet *Set
+	var sets []*Set
+	if !cfg.SkipSession {
+		set = NewSet(cfg.MaxLifetime, cfg.Now)
+		sets = append(sets, set)
+	}
+	if !cfg.SkipTask {
+		taskSet = NewTaskSet(cfg.MaxLifetime, cfg.Now)
+		sets = append(sets, taskSet)
+	}
+	subs := &subscriptions{all: sets}
+	log.Info("session revocations starting", "socket", cfg.Socket, "cap", sets[0].Cap(), "maxLifetime", sets[0].maxLifetime,
+		"session", set != nil, "task", taskSet != nil)
 
 	l, err := ListenSocket(cfg.Socket)
 	if err != nil {
@@ -278,13 +337,14 @@ func Run(ctx context.Context, cfg Config) error {
 			disconnected(sets)
 			close(closed)
 		}),
-		nats.ErrorHandler(func(_ *nats.Conn, _ *nats.Subscription, err error) {
+		nats.ErrorHandler(func(_ *nats.Conn, sub *nats.Subscription, err error) {
 			if errors.Is(err, nats.ErrSlowConsumer) {
-				// Either subscription's drop is taken as both sets' gap.
-				for _, s := range sets {
-					s.Gap()
+				subs.dropped(sub)
+				subject := ""
+				if sub != nil {
+					subject = sub.Subject
 				}
-				log.Error("session turn ends or task credential ends were dropped; credentials issued before now are refused", "err", err)
+				log.Error("records were dropped; credentials issued before now are refused", "subject", subject, "err", err)
 				return
 			}
 			log.Error("bus error", "err", err)
@@ -295,46 +355,54 @@ func Run(ctx context.Context, cfg Config) error {
 		return fmt.Errorf("connect to the bus: %w", err)
 	}
 	defer nc.Close()
-	if _, err := nc.Subscribe(lib.SessionTurnEndSubject, func(m *nats.Msg) {
-		rec, err := lib.ParseSessionTurnEndRecord(m.Data)
-		if err != nil {
-			// A record that cannot be read may be an end that mattered.
-			set.Gap()
-			log.Error("a session turn end did not parse; credentials issued before now are refused", "err", err)
-			return
-		}
-		if hb := rec.Heartbeat; hb != nil {
-			if set.Heartbeat(*hb) {
-				log.Warn("the gateway's heartbeat resumed after a silence or came from another publisher; credentials issued before now are refused",
-					"source", hb.Source, "term", hb.Term)
+	if set != nil {
+		sub, err := nc.Subscribe(lib.SessionTurnEndSubject, func(m *nats.Msg) {
+			rec, err := lib.ParseSessionTurnEndRecord(m.Data)
+			if err != nil {
+				// A record that cannot be read may be an end that mattered.
+				set.Gap()
+				log.Error("a session turn end did not parse; credentials issued before now are refused", "err", err)
+				return
 			}
-			return
+			if hb := rec.Heartbeat; hb != nil {
+				if set.Heartbeat(*hb) {
+					log.Warn("the gateway's heartbeat resumed after a silence or came from another publisher; credentials issued before now are refused",
+						"source", hb.Source, "term", hb.Term)
+				}
+				return
+			}
+			if err := set.Add(*rec.End); err != nil {
+				log.Error("session turn end not kept", "jti", rec.End.JTI, "err", err)
+			}
+		})
+		if err != nil {
+			return fmt.Errorf("subscribe to %s: %w", lib.SessionTurnEndSubject, err)
 		}
-		if err := set.Add(*rec.End); err != nil {
-			log.Error("session turn end not kept", "jti", rec.End.JTI, "err", err)
-		}
-	}); err != nil {
-		return fmt.Errorf("subscribe to %s: %w", lib.SessionTurnEndSubject, err)
+		subs.add(sub, set)
 	}
-	if _, err := nc.Subscribe(lib.TaskCredentialEndSubject, func(m *nats.Msg) {
-		rec, err := lib.ParseTaskCredentialEndRecord(m.Data)
-		if err != nil {
-			taskSet.Gap()
-			log.Error("a task credential end did not parse; task credentials issued before now are refused", "err", err)
-			return
-		}
-		if hb := rec.Heartbeat; hb != nil {
-			if taskSet.HeartbeatTask(*hb) {
-				log.Warn("the dispatcher's heartbeat resumed after a silence or came from another publisher; task credentials issued before now are refused",
-					"source", hb.Source, "term", hb.Term)
+	if taskSet != nil {
+		sub, err := nc.Subscribe(lib.TaskCredentialEndSubject, func(m *nats.Msg) {
+			rec, err := lib.ParseTaskCredentialEndRecord(m.Data)
+			if err != nil {
+				taskSet.Gap()
+				log.Error("a task credential end did not parse; task credentials issued before now are refused", "err", err)
+				return
 			}
-			return
+			if hb := rec.Heartbeat; hb != nil {
+				if taskSet.HeartbeatTask(*hb) {
+					log.Warn("the dispatcher's heartbeat resumed after a silence or came from another publisher; task credentials issued before now are refused",
+						"source", hb.Source, "term", hb.Term)
+				}
+				return
+			}
+			if err := taskSet.AddTaskEnd(*rec.End); err != nil {
+				log.Error("task credential end not kept", "jti", rec.End.JTI, "err", err)
+			}
+		})
+		if err != nil {
+			return fmt.Errorf("subscribe to %s: %w", lib.TaskCredentialEndSubject, err)
 		}
-		if err := taskSet.AddTaskEnd(*rec.End); err != nil {
-			log.Error("task credential end not kept", "jti", rec.End.JTI, "err", err)
-		}
-	}); err != nil {
-		return fmt.Errorf("subscribe to %s: %w", lib.TaskCredentialEndSubject, err)
+		subs.add(sub, taskSet)
 	}
 	subscribed.Store(true)
 	// The round trip goes out behind the SUB, so the server answering it

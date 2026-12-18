@@ -24,17 +24,26 @@ const natsURLEnv = "NATS_URL"
 // projected bus token and answers credential_proxy.py's SessionTurnGate on a
 // unix socket.
 //
+// -session (on by default) and -task (off by default) choose the subjects:
+// start-services.sh passes -task where the broker verifies task credentials,
+// and -session=false where it verifies no session credential.
+//
 // Environment: NATS_URL (required), NATS_CA_FILE, A2A_BUS_TOKEN_FILE
 // (default lib.BusTokenPath) and A2A_TASK_CREDENTIAL_MAX_LIFETIME, the
 // lifetime ceiling the broker holds a session credential to.
 func runSessionRevocations(args []string) error {
 	fs := flag.NewFlagSet("session-revocations", flag.ContinueOnError)
 	socket := fs.String("socket", sessionrevoke.DefaultSocketPath, "the check API's unix socket")
+	session := fs.Bool("session", true, "subscribe to session turn ends and answer the session check")
+	task := fs.Bool("task", false, "subscribe to task credential ends and answer the task check")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() != 0 {
 		return fmt.Errorf("session-revocations: unexpected arguments %q", fs.Args())
+	}
+	if !*session && !*task {
+		return fmt.Errorf("session-revocations: -session and -task are both off")
 	}
 	url := os.Getenv(natsURLEnv)
 	if url == "" {
@@ -62,5 +71,7 @@ func runSessionRevocations(args []string) error {
 		MaxLifetime: maxLifetime,
 		NATSOptions: append(tokenOpts, lib.TLSOptions()...),
 		Log:         slog.New(slog.NewJSONHandler(os.Stderr, nil)),
+		SkipSession: !*session,
+		SkipTask:    !*task,
 	})
 }

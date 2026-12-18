@@ -96,9 +96,15 @@ func assertBrokerRenamedNotWidened(t *testing.T, m *IdentityMap, before Identity
 	want.User = brokerUserNow
 	want.Grants.Publish = rename(before.Grants.Publish)
 	want.Grants.Subscribe = rename(before.Grants.Subscribe)
-	// Since the rename, the entry has gained exactly one grant: the task
-	// credential end subject, for the same revocation process.
-	want.Grants.Subscribe = append(want.Grants.Subscribe, lib.TaskCredentialEndSubject)
+	// Since the rename, the entry has gained exactly one grant, on a map
+	// with a profile entry: the task credential end subject, for the same
+	// revocation process.
+	for _, id := range m.Identities {
+		if id.Narrowing == NarrowingProfile {
+			want.Grants.Subscribe = append(want.Grants.Subscribe, lib.TaskCredentialEndSubject)
+			break
+		}
+	}
 	got, _ := json.Marshal(now)
 	wanted, _ := json.Marshal(want)
 	if string(got) != string(wanted) {

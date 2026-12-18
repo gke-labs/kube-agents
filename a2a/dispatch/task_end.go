@@ -5,7 +5,6 @@ import (
 	"errors"
 	"log/slog"
 	"os"
-	"slices"
 	"sync"
 	"time"
 
@@ -78,24 +77,25 @@ func (d *Dispatcher) sendTaskEndHeartbeat(source string, term uint64, now time.T
 	return d.bus.PublishTaskCredentialEndHeartbeat(source, term, now)
 }
 
-// writePermit reports whether permits holds a write permit.
-func writePermit(permits []taskcred.Permit) bool {
-	return slices.Contains(permits, taskcred.PermitVCSProposalCreate) ||
-		slices.Contains(permits, taskcred.PermitVCSUnattendedWrite)
+// carriesAnyPermit reports whether a credential's permits name any permit:
+// every permit, today's and any later one, has its end published.
+func carriesAnyPermit(permits []taskcred.Permit) bool {
+	return len(permits) > 0
 }
 
 // noteProxyCredential records the credential-proxy credential just minted
-// for h, as read back: its jti, and its end when it carries a write permit.
+// for h, as read back: its jti, and its end when it carries a permit. A
+// re-mint (the next pod tried) replaces both.
 func (h *holding) noteProxyCredential(back taskcred.Claims) {
 	h.proxyJTI = back.ID
 	h.proxyEnd = nil
-	if writePermit(back.Permits) {
+	if carriesAnyPermit(back.Permits) {
 		h.proxyEnd = &taskCredentialEnd{jti: back.ID, exp: back.Expires}
 	}
 }
 
 // publishTaskCredentialEnd publishes the end of h's credential-proxy
-// credential when it carries a write permit, at most once per holding. A
+// credential when it carries a permit, at most once per holding. A
 // credential already past its expiry and the skew needs no end. A publish
 // that fails is kept and tried again by the heartbeat loop, which publishes
 // no heartbeat until it lands.
@@ -173,6 +173,9 @@ func (d *Dispatcher) taskEndHeartbeatLoop(ctx context.Context) {
 			err = errTaskEndsPending
 		} else {
 			err = d.sendTaskEndHeartbeat(source, d.taskEndTerm, d.now())
+			if err == nil {
+				d.firstBeat.CompareAndSwap(0, d.now().UnixNano())
+			}
 		}
 		switch {
 		case err != nil && !failing:
@@ -194,3 +197,34 @@ func (d *Dispatcher) taskEndHeartbeatLoop(ctx context.Context) {
 }
 
 var errTaskEndsPending = errors.New("task credential ends are waiting to be published")
+
+// waitPermitHold is why a submission held by permitHeld is shown waiting.
+const waitPermitHold = "permit-hold"
+
+// permitHoldAfterFirstBeat is how long after this term's first heartbeat
+// reached the server a permit-carrying credential may be minted:
+// taskcred.Skew, the bar the revocation process holds a credential's iat to
+// past the mark a new term sets, and a second more, since iat is whole
+// seconds and the mark is set when the heartbeat arrives, after the server
+// confirms it.
+const permitHoldAfterFirstBeat = taskcred.Skew + time.Second
+
+// permitHeld reports whether a task whose credential would carry a permit
+// waits before it is offered: from this process's start until
+// permitHoldAfterFirstBeat past its first heartbeat, so the credential's iat
+// clears the revocation process's mark for this term. Without a signing key
+// nothing is minted and nothing waits; a task with no permit never waits.
+func (d *Dispatcher) permitHeld(permit bool, now time.Time) bool {
+	if !permit || d.mint == nil {
+		return false
+	}
+	first := d.firstBeat.Load()
+	if first == 0 {
+		return true
+	}
+	hold := d.permitHold
+	if hold == 0 {
+		hold = permitHoldAfterFirstBeat
+	}
+	return now.Before(time.Unix(0, first).Add(hold))
+}

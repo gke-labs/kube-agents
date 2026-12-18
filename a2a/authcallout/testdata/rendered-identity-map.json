@@ -1,5 +1,5 @@
 {
-  "version": "08df7d6f70db11b2",
+  "version": "f2680d45df961f51",
   "shard": 0,
   "shards": 1,
   "identities": [
@@ -148,8 +148,7 @@
         ],
         "subscribe": [
           "credential.session.turnend",
-          "credential.schedule.reply.>",
-          "credential.task.end"
+          "credential.schedule.reply.>"
         ]
       }
     },

@@ -278,7 +278,9 @@ func renderA2AAuthMapHeld(agent *agentv1alpha1.PlatformAgent, profiles, dispatch
 		ids, profiles = busMigrationFrozenIdentities(agent), nil
 	}
 	gatewayDenyProfiles, _ := dispatcherGrantNames(agent, profiles, draining)
+	profileEntries := len(agentProfileMapEntries(agent, profiles)) > 0
 	for _, id := range ids {
+		id = withBrokerTaskEnds(id, profileEntries)
 		if id.user == a2aGatewayUser {
 			// nats.conf's per-profile supervisor deny, from the same
 			// names (gatewayCalloutEntry).
