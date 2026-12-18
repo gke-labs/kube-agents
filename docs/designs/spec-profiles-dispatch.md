@@ -525,7 +525,8 @@ leave open:
   broker hand-off variables (`CREDENTIAL_PROXY_URL`, `CREDENTIAL_PROXY_TOKEN_FILE`,
   `CREDENTIAL_PROXY_TASK_TOKEN_FILE`), plus the task's parameters as `KA_PARAM_<NAME>`, and the
   path of each declared-part file whose scope takes in scripts, such as `KA_SCOPE_CLUSTER_SET_FILE`
-  when the submission carries a valid `scopeClusterSet` (spec-a2a-payloads.md, "Declared-part
+  when the submission carries a valid `scopeClusterSet` and the profile is a shipped fleet-audit
+  profile (spec-a2a-payloads.md, "Declared-part
   files"): written from the submission alone before the script starts, in a 0700 directory of the
   run's own, removed when the run ends. (A model
   turn's harness, unlike a script, also gets a triggered task's stream and origin as

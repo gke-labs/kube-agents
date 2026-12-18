@@ -1238,21 +1238,35 @@ entry with neither fails the table's validation. The first and only entry so far
   builder that refuses (no part, an invalid one, or two) writes nothing and exports nothing. A
   variable only ever names a file this run wrote: the same name in the pod's own environment is
   dropped from the harness's, and a script's environment is an allowlist that carries none.
-- **`tool-children` means every tool child.** The variable goes into the harness's environment, and
-  core-agent hands that environment, minus what the tool-child allowlist withholds, to every process
-  a turn starts: the shell tool, MCP stdio servers, hooks and sciontool alike. The harness can't tell
-  its shell from the rest, so the scope is named for what it reaches. A tool-children variable is on
-  that allowlist (`childenv.go`), and a script-only one, such as the script delegate's targets file,
-  is held off it, which the table's validation checks.
+- **Which turns get a `tool-children` file.** Only a turn that meets all three of these:
+  - it delegates: the delegate server the worker builds for it carries the submission's
+    `delegateTargets` (`turnDelegateServer`, `a2a/worker-adapter/coreagent_mcp.go`);
+  - its profile is a shipped fleet-audit profile (`declaredFileProfiles`: `fleet-audit` and
+    `fleet-audit-project`), by the AgentProfile name the operator renders into the pod as `PROFILE`;
+  - every MCP server the turn runs is one the image ships (`declaredFileShippedMCPServers`: today the
+    worker's own delegate server, `a2a`), each named once. A user can make an AgentProfile with the
+    same name, so the name alone isn't enough.
+
+  Any other turn gets no file and no variable, and the worker logs the reason once when the
+  submission carried a part it would have written.
+- **Who can read the set.** On a delegating turn of a shipped fleet-audit profile, all of that turn's
+  tool children can read it: the shell tool, our MCP stdio servers, hooks and sciontool. The
+  variable goes into the harness's environment, and core-agent hands that environment, minus what
+  the tool-child allowlist withholds, to every process a turn starts; the harness can't tell its
+  shell from the rest, so the scope is named for what it reaches. No third-party MCP server ever
+  reads it, because a turn that runs one gets no file. A tool-children variable is on the tool-child
+  allowlist (`childenv.go`), and a script-only one, such as the script delegate's targets file, is
+  held off it, which the table's validation checks.
 - **No new data.** The file carries the parent's own scope to the parent's own processes. The gateway
   already sends this parent the page from the same listing and verdict. The page reaches its delegate
   MCP server as `A2A_SCOPE_CLUSTERS` (`turnDelegateServer`, `a2a/worker-adapter/coreagent_mcp.go`;
   the variable is declared in `mcp.go`), and reaches the model in the delegate tool's description
-  (`scopeClustersDescription`, `mcp.go`). What is new is the reach within the pod: the persona's
-  other MCP stdio servers, hooks and sciontool can read the whole set, where before only the delegate
-  server held one page of it.
+  (`scopeClustersDescription`, `mcp.go`). What is new is that the turn's other tool children (the
+  shell, hooks, sciontool) can read the whole set, where before only the delegate server held one
+  page of it.
 - **`script` scope.** The variable is added to the script's environment, beside the hand-off variables
-  and `KA_PARAM_<NAME>`.
+  and `KA_PARAM_<NAME>`, for a script run of the same allowlisted profiles (`declaredFileProfiles`).
+  A script's environment is exact, so no other process gets it.
 - **Threat scope.** The model runs in the same pod, likely as the same user. So the origin-only,
   write-before-run, env-named-path design guards against relay mix-ups and model-typed lists, not a
   hostile agent in the pod that rewrites the file in place. The 0400 mode makes a careless write
