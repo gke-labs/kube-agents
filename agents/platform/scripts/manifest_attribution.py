@@ -47,6 +47,8 @@ KUSTOMIZE_GROUP = "kustomize.config.k8s.io"
 KUSTOMIZATION_FILENAMES = frozenset({"kustomization.yaml", "kustomization.yml", "Kustomization"})
 MANIFEST_SUFFIXES = (".yaml", ".yml")
 LIST_KIND_SUFFIX = "List"
+# A list kind holds its objects here; a custom kind that only ends in `List` does not.
+LIST_ITEMS_FIELD = ["items"]
 SWITCH_ENV = "KUBEAGENTS_GITOPS_ATTRIBUTION"
 SWITCH_OFF = "false"
 # yaml_edit's refusal for a key that is not there, which this module answers
@@ -111,6 +113,16 @@ def _string_at(root: yaml_edit.Node, lines: list[str], path: list[str]) -> objec
     return raw
 
 
+def _has_key(root: yaml_edit.Node, path: list[str]) -> bool:
+    """Whether `path` is there, null or not; a walk refused for any reason but a
+    missing key counts as there."""
+    try:
+        node, _ = yaml_edit._walk(root, path)
+    except yaml_edit.RefusedEdit as refused:
+        return refused.reason != PATH_MISSING
+    return node is not None
+
+
 def _identity(root: yaml_edit.Node, lines: list[str]) -> object:
     """`(group, kind, namespace, name)` of the document `root`, None for a document
     this module leaves alone, or UNREADABLE when its identity cannot be read."""
@@ -122,7 +134,7 @@ def _identity(root: yaml_edit.Node, lines: list[str]) -> object:
     if not (api_version and kind and name):
         return None
     group = api_version.rpartition("/")[0]
-    if kind.endswith(LIST_KIND_SUFFIX) or group == KUSTOMIZE_GROUP:
+    if (kind.endswith(LIST_KIND_SUFFIX) and _has_key(root, LIST_ITEMS_FIELD)) or group == KUSTOMIZE_GROUP:
         return None
     namespace = _string_at(root, lines, NAMESPACE_FIELD)
     if namespace is UNREADABLE:
@@ -245,7 +257,8 @@ def stamp(
     is new. `moved` holds the identities the change removed from other files:
     such an object may be the same live object, so it is never new and gets the
     annotation. A document whose keys cannot be read, or whose key cannot be
-    added exactly, is left as it was, and `log` is told.
+    added exactly, is left as it was, and `log` is told. A file yaml_edit
+    refuses (see :func:`refuses`) is returned as it is.
     """
     for index, (identity, document) in enumerate(_documents(text) or []):
         if identity is None or existing.get(identity) == document:

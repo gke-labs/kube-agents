@@ -24,6 +24,7 @@ import importlib.util
 import io
 import argparse
 import json
+import errno
 import os
 import re
 import shutil
@@ -127,6 +128,11 @@ spec:
           image: web:1
 """
 #: A new object the attribution tests add beside it.
+# The tail of submit's one line naming the files the attribution step does not edit.
+LEFT_AS_WRITTEN = (
+    "files the step leaves as written (templates, anchors, aliases, tags, flow-style metadata, "
+    "no Kubernetes object, or an identity that does not read as one string)"
+)
 ATTRIBUTION_PDB = """\
 apiVersion: policy/v1
 kind: PodDisruptionBudget
@@ -1874,6 +1880,7 @@ class SubmitSuggestionTestCase(unittest.TestCase):
         published = self.published("b/web.yaml")
         self.assertIn("app.kubernetes.io/created-by: kube-agents", published)
         self.assertNotIn("assisted-by", published)
+        self.assertIn(f"Attribution keys not added to a/web.yaml: {LEFT_AS_WRITTEN}", self.logged)
 
     def test_a_file_whose_base_is_refused_gets_no_keys(self):
         """The base's objects are unknown, so none of the head's is new."""
@@ -1886,6 +1893,77 @@ class SubmitSuggestionTestCase(unittest.TestCase):
         published = self.published("web.yaml")
         self.assertNotIn("created-by", published)
         self.assertNotIn("assisted-by", published)
+        self.assertIn(f"Attribution keys not added to web.yaml: {LEFT_AS_WRITTEN}", self.logged)
+
+    def test_an_error_in_the_attribution_step_publishes_the_change_without_keys(self):
+        """A kustomization file nested past the YAML reader's recursion limit, in
+        a directory the change does not touch, raises RecursionError."""
+        (self.origin / "other").mkdir()
+        (self.origin / "other" / "kustomization.yaml").write_text("resources: " + "[" * 1000 + "]" * 1000 + "\n")
+        git(self.origin, "add", "other")
+        git(self.origin, "commit", "--quiet", "-m", "deep")
+        self.seed_deployment()
+        prepared = self.prepare()
+        edited = ATTRIBUTION_DEPLOYMENT.replace("replicas: 2", "replicas: 3")
+        (Path(prepared["workspace"]) / "web.yaml").write_text(edited)
+        self.run_subject("submit", "--branch", "platform-agent/scale-web", "--title", "t", "--body", "b")
+        self.assertEqual(self.published("web.yaml"), edited)
+        self.assertTrue([line for line in self.logged if line.startswith("Attribution keys not added: RecursionError: ")])
+
+    def test_an_error_while_stamping_leaves_no_key_on_disk(self):
+        """Every file is stamped before any is written: an error on the second
+        file leaves the first as the agent wrote it, with nothing to commit."""
+        self.seed_deployment()
+        prepared = self.prepare()
+        workspace = Path(prepared["workspace"])
+        edited = ATTRIBUTION_DEPLOYMENT.replace("replicas: 2", "replicas: 3")
+        (workspace / "web.yaml").write_text(edited)
+        (workspace / "web-pdb.yaml").write_text(ATTRIBUTION_PDB)
+        vcs_client.local(vcs_client.resolve_session("acme/infra"), ["add", "--", "web-pdb.yaml"], "add")
+        stamp = submit_suggestion.manifest_attribution.stamp
+        seen = []
+
+        def second_fails(text, *args, **kwargs):
+            seen.append(text)
+            if len(seen) == 2:
+                raise RecursionError("maximum recursion depth exceeded")
+            return stamp(text, *args, **kwargs)
+
+        with mock.patch.object(submit_suggestion.manifest_attribution, "stamp", side_effect=second_fails):
+            self.run_subject("submit", "--branch", "platform-agent/scale-web", "--title", "t", "--body", "b")
+        self.assertEqual(len(seen), 2)
+        self.assertEqual((workspace / "web-pdb.yaml").read_text(), ATTRIBUTION_PDB)
+        self.assertEqual(self.published("web-pdb.yaml"), ATTRIBUTION_PDB)
+        self.assertEqual(self.published("web.yaml"), edited)
+
+    def test_a_write_that_fails_puts_back_the_files_written_before_it(self):
+        """A full disk truncates the second file and fails: both files go back
+        to what the agent wrote, and the copy has nothing left to commit."""
+        self.seed_deployment()
+        prepared = self.prepare()
+        workspace = Path(prepared["workspace"])
+        edited = ATTRIBUTION_DEPLOYMENT.replace("replicas: 2", "replicas: 3")
+        (workspace / "web.yaml").write_text(edited)
+        (workspace / "web-pdb.yaml").write_text(ATTRIBUTION_PDB)
+        vcs_client.local(vcs_client.resolve_session("acme/infra"), ["add", "--", "web-pdb.yaml"], "add")
+        write_bytes = Path.write_bytes
+        failed = []
+
+        def full_disk(path, data):
+            if path.name == "web.yaml" and not failed:
+                failed.append(path)
+                write_bytes(path, data[: len(data) // 2])
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return write_bytes(path, data)
+
+        with mock.patch.object(Path, "write_bytes", full_disk):
+            self.run_subject("submit", "--branch", "platform-agent/scale-web", "--title", "t", "--body", "b")
+        self.assertTrue(failed)
+        self.assertEqual((workspace / "web-pdb.yaml").read_text(), ATTRIBUTION_PDB)
+        self.assertEqual((workspace / "web.yaml").read_text(), edited)
+        self.assertEqual(git(workspace, "status", "--porcelain").stdout, "")
+        self.assertEqual(self.published("web.yaml"), edited)
+        self.assertTrue([line for line in self.logged if line.startswith("Attribution keys not added: OSError: ")])
 
     def test_submit_adds_no_keys_on_an_install_that_turned_them_off(self):
         self.seed_deployment()

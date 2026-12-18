@@ -745,6 +745,8 @@ def attribute_changes(session: dict, base: str) -> list[str]:
     manifests = [(status, path) for status, path in manifests if not layout.is_patch(path)]
     bases: dict = {}
     heads: dict = {}
+    # Files yaml_edit refuses, at the head or in the version they replace.
+    left_as_written: list[str] = []
     for status, path in manifests:
         try:
             if status in BASE_SIDE_STATUSES:
@@ -758,6 +760,7 @@ def attribute_changes(session: dict, base: str) -> list[str]:
                 # A base yaml_edit refuses has unknown objects, not none, so
                 # the file is left without keys.
                 if manifest_attribution.refuses(before_text):
+                    left_as_written.append(path)
                     continue
                 bases[path] = manifest_attribution.objects_in(before_text)
             target = tree / path
@@ -779,18 +782,38 @@ def attribute_changes(session: dict, base: str) -> list[str]:
             continue
         still = manifest_attribution.objects_in(heads.get(path))
         moved.update(identity for identity in objects if identity not in still)
-    stamped = []
+    attributed: dict[str, str] = {}
     for status, path in manifests:
         if path not in heads or (status in BASE_SIDE_STATUSES and path not in bases):
             continue
-        text = heads[path]
-        attributed = manifest_attribution.stamp(
-            text, bases.get(path, {}), log=lambda line, path=path: log(f"{path}: {line}"), moved=frozenset(moved)
+        if manifest_attribution.refuses(heads[path]):
+            left_as_written.append(path)
+            continue
+        text = manifest_attribution.stamp(
+            heads[path], bases.get(path, {}), log=lambda line, path=path: log(f"{path}: {line}"), moved=frozenset(moved)
         )
-        if attributed != text:
-            (tree / path).write_bytes(attributed.encode("utf-8"))
-            stamped.append(path)
-    return stamped
+        if text != heads[path]:
+            attributed[path] = text
+    if left_as_written:
+        log(
+            f"Attribution keys not added to {', '.join(left_as_written)}: files the step leaves as written "
+            "(templates, anchors, aliases, tags, flow-style metadata, no Kubernetes object, "
+            "or an identity that does not read as one string)"
+        )
+    # Written only once every file is stamped. A write that fails puts back the
+    # files this wrote, the failed one included, so no key stays on disk.
+    attempted: list[str] = []
+    try:
+        for path, text in attributed.items():
+            attempted.append(path)
+            (tree / path).write_bytes(text.encode("utf-8"))
+    except OSError:
+        for path in attempted:
+            original = heads[path].encode("utf-8")
+            if (tree / path).read_bytes() != original:
+                (tree / path).write_bytes(original)
+        raise
+    return list(attributed)
 
 
 def handle_submit(args) -> int:
@@ -975,7 +998,11 @@ def handle_submit(args) -> int:
     # After the caller's changes are a revision and before anything else can
     # refuse: a refusal here would leave the keys on disk, and the retry would
     # read them as the caller's own uncommitted change.
-    stamped = attribute_changes(session, base)
+    try:
+        stamped = attribute_changes(session, base)
+    except Exception as failed:  # noqa: BLE001 - the keys never block a pull request
+        log(f"Attribution keys not added: {type(failed).__name__}: {failed}")
+        stamped = []
     if stamped:
         log(f"Added kube-agents attribution keys to {len(stamped)} file(s): {', '.join(stamped)}")
         vcs_client.commit(ATTRIBUTION_COMMIT_MESSAGE, paths=stamped, spec=repo, key=copy_key)

@@ -142,6 +142,11 @@ class NewObjects(unittest.TestCase):
         out = m.stamp(KCC, {})
         self.assertEqual(added(KCC, out), [(0, *ANNOTATION, "kube-agents")])
 
+    def test_a_custom_kind_that_ends_in_list_without_items_is_an_object(self):
+        text = "apiVersion: networking.example.com/v1\nkind: IPAllowList\nmetadata:\n  name: office\nspec:\n  cidrs: []\n"
+        out = m.stamp(text, {})
+        self.assertEqual(added(text, out), [(0, *LABEL, "kube-agents")])
+
 
 class EditedObjects(unittest.TestCase):
     def test_an_edited_object_gets_the_annotation_in_top_level_metadata_only(self):
@@ -217,6 +222,7 @@ class LeftAlone(unittest.TestCase):
 
     def test_a_refused_file_is_unknown_rather_than_empty(self):
         self.assertTrue(m.refuses(PDB.replace("namespace: shop", "namespace: &ns shop\n  x: *ns")))
+        self.assertTrue(m.refuses(PDB.replace("namespace: shop", "namespace: no")))  # reads as a boolean
         self.assertFalse(m.refuses(PDB))
         self.assertFalse(m.refuses("# only a comment\n"))
 
