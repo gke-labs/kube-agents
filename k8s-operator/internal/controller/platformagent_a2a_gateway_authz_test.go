@@ -453,10 +453,19 @@ func TestGatewayJetStreamGrantOnARealServer(t *testing.T) {
 		// written through the data plane, never edited as a stream.
 		{"$JS.API.STREAM.PURGE." + a2aKVStreamPrefix + a2aSessionStateBucket, ""},
 		{"$JS.API.STREAM.DELETE." + a2aKVStreamPrefix + a2aSessionStateBucket, ""},
-		// The run-steps buckets are read by key: no consumer, no purge.
+		// The run-steps buckets are read by key: no consumer and no API
+		// purge, delete, update or message delete (the data plane's rollup
+		// header is the gateway's own write path, as on every bucket it writes).
 		{"$JS.API.CONSUMER.CREATE." + a2aKVStreamPrefix + a2aScheduledRunStepsBucket + ".peek", `{"stream_name":"KV_SCHEDULED_RUN_STEPS","config":{"name":"peek","deliver_subject":"_INBOX.gateway.peek"}}`},
 		{"$JS.API.CONSUMER.CREATE." + a2aKVStreamPrefix + a2aEventRunStepsBucket + ".peek", `{"stream_name":"KV_EVENT_RUN_STEPS","config":{"name":"peek","deliver_subject":"_INBOX.gateway.peek"}}`},
 		{"$JS.API.STREAM.PURGE." + a2aKVStreamPrefix + a2aScheduledRunStepsBucket, ""},
+		{"$JS.API.STREAM.DELETE." + a2aKVStreamPrefix + a2aScheduledRunStepsBucket, ""},
+		{"$JS.API.STREAM.UPDATE." + a2aKVStreamPrefix + a2aScheduledRunStepsBucket, ""},
+		{"$JS.API.STREAM.MSG.DELETE." + a2aKVStreamPrefix + a2aScheduledRunStepsBucket, ""},
+		{"$JS.API.STREAM.PURGE." + a2aKVStreamPrefix + a2aEventRunStepsBucket, ""},
+		{"$JS.API.STREAM.DELETE." + a2aKVStreamPrefix + a2aEventRunStepsBucket, ""},
+		{"$JS.API.STREAM.UPDATE." + a2aKVStreamPrefix + a2aEventRunStepsBucket, ""},
+		{"$JS.API.STREAM.MSG.DELETE." + a2aKVStreamPrefix + a2aEventRunStepsBucket, ""},
 		// Account discovery and enumeration.
 		{"$JS.API.INFO", ""},
 		{"$JS.API.STREAM.NAMES", ""},
