@@ -317,6 +317,40 @@ class GcloudConfinementTest(unittest.TestCase):
         project = task_confinement.project_target_from_claims("proj-a")
         confine(["gcloud", "compute", "regions", "describe", "us-east1"], None, project)
 
+    def test_a_location_in_a_resource_path_is_held_as_a_flag_is(self):
+        zonal = ClusterTarget(project="proj-a", location="us-central1-a", cluster="cluster-z")
+        own = "https://compute.googleapis.com/compute/v1/projects/proj-a/zones/us-central1-a/instances/vm1"
+        confine(["gcloud", "compute", "instances", "describe", own], None, zonal)
+        for argv in (
+            ["gcloud", "compute", "instances", "describe",
+             "https://compute.googleapis.com/compute/v1/projects/proj-a/zones/us-east1-b/instances/vm1"],
+            ["gcloud", "compute", "instances", "get-serial-port-output", "projects/proj-a/zones/us-east1-b/instances/vm1"],
+            ["gcloud", "compute", "disks", "describe", "zones/us-central1-b/disks/d1"],
+            ["gcloud", "compute", "addresses", "describe", "projects/proj-a/regions/us-east1/addresses/a1"],
+        ):
+            with self.subTest(argv=argv):
+                self.assertIn("names a location in a resource path", self.refused(argv, zonal))
+        # A regional target holds a zone in a path to itself, as it does a --zone flag.
+        self.refused(["gcloud", "compute", "instances", "describe", "zones/us-central1-a/instances/vm1"])
+        # The recommender's containment holds in a path as in its flag.
+        confine(["gcloud", "recommender", "recommendations", "list", "--recommender=r", "--location=us-central1-a",
+                 "--filter=zones/us-central1-b"], None, TARGET)
+        self.refused(["gcloud", "recommender", "recommendations", "list", "--recommender=r", "--location=us-central1-a",
+                      "--filter=zones/us-east1-b"])
+        # A project task names any location of its project, as before.
+        project = task_confinement.project_target_from_claims("proj-a")
+        confine(["gcloud", "compute", "instances", "get-serial-port-output", "projects/proj-a/zones/us-east1-b/instances/vm1"],
+                None, project)
+
+    def test_the_capacity_location_policy_names_zones_of_the_clusters_region(self):
+        zonal = ClusterTarget(project="proj-a", location="us-central1-a", cluster="cluster-z")
+        base = ["gcloud", "beta", "compute", "advice", "calendar-mode", "--region=us-central1"]
+        confine([*base, "--location-policy=us-central1-a=ALLOW,us-central1-b=DENY"], None, zonal)
+        confine([*base, "--location-policy=us-central1-f=ALLOW"], None, TARGET)
+        for policy in ("us-east1-b=ALLOW", "us-central1-a=ALLOW,us-east1-b=ALLOW", "us-central1=ALLOW", "=ALLOW"):
+            with self.subTest(policy=policy):
+                self.assertIn("--location-policy names zone", self.refused([*base, f"--location-policy={policy}"], zonal))
+
     def test_the_plural_location_flags_are_refused_for_a_cluster_task(self):
         for argv in (
             ["gcloud", "compute", "machine-types", "list", "--zones=us-central1-a"],

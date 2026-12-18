@@ -98,7 +98,12 @@ lists as a known limit rather than pretending to cover:
     (``GCLOUD_REGION_OF_ZONE_COMMANDS``, ``GCLOUD_ZONE_OF_REGION_COMMANDS``).
     Containment applies only where both are of the public region or zone
     form. A region positional (``compute regions describe``) must be the
-    target's region, and ``--zones`` and ``--regions`` are refused;
+    target's region, a ``zones/`` or ``regions/`` segment of a resource path
+    is held as a location flag is, a capacity ``--location-policy`` names
+    only zones of the target's region, and ``--zones`` and ``--regions`` are
+    refused. A read with no location (an aggregated list) is not held to
+    the target's location; the project and the broker identity's IAM bound
+    it;
   * what a permitted read returns is bounded by the broker identity's IAM, as
     it always was; this narrows which project and cluster a profile names, and
     the IAM grant is still the outer bound;
@@ -219,6 +224,12 @@ GCLOUD_REGION_OF_ZONE_COMMANDS = frozenset({
 GCLOUD_ZONE_OF_REGION_COMMANDS = frozenset({("recommender", "recommendations", "list")})
 # A Compute Engine region (`us-central1`) and zone (`us-central1-a`). A
 # location of any other form is held to exact equality, never contained.
+# A zone or region segment of a resource path: a self-link
+# (`.../zones/us-east1-b/instances/vm`) or a relative name. `locations/`
+# segments aren't read: a metrics scope's name is `locations/global/...`.
+_EMBEDDED_LOCATION = re.compile(r"(?:^|/)(?:zones|regions)/([^/\s,;'\"()\]]+)")
+# Capacity advice's zone policy, `ZONE=ALLOW|DENY,...`.
+GCLOUD_LOCATION_POLICY_FLAG = "--location-policy"
 _REGION_FORM = re.compile(r"\A[a-z]+-[a-z]+[0-9]+\Z")
 _ZONE_FORM = re.compile(r"\A([a-z]+-[a-z]+[0-9]+)-[a-z]\Z")
 GCLOUD_CLUSTER_FLAG = "--cluster"
@@ -814,6 +825,29 @@ def _contained_hint(command: tuple[str, ...], target: "ClusterTarget") -> str:
     return ""
 
 
+def _check_embedded_location(value: str, command: tuple[str, ...], target: "ClusterTarget", where: str) -> None:
+    """A zone or region in a resource path (a self-link, a relative name) is held as a location flag is."""
+    for location in _EMBEDDED_LOCATION.findall(value):
+        if location != target.location and not _location_contained(command, location, target):
+            raise ConfinementRefusal(
+                f"{where} names a location in a resource path; a profile task for cluster {target.cluster} "
+                f"reaches only its location, {target.location}{_contained_hint(command, target)}"
+            )
+
+
+def _check_location_policy(value: str, target: "ClusterTarget") -> None:
+    """Each zone a --location-policy names must be in the target's region."""
+    region = _region_of(target.location)
+    for entry in value.split(","):
+        zone = entry.split("=", 1)[0]
+        match = _ZONE_FORM.match(zone)
+        if region is None or match is None or match.group(1) != region:
+            raise ConfinementRefusal(
+                f"--location-policy names zone {zone[:64]}; a profile task for cluster {target.cluster} "
+                "names only zones of its own region" + (f", {region}" if region else "")
+            )
+
+
 def _region_of(location: str) -> str | None:
     """The region a region or zone of the public form is in, else None."""
     if _REGION_FORM.match(location):
@@ -1064,9 +1098,16 @@ def _confine_gcloud(argv: list[str], kubeconfig_context: str | None, target: Tar
                 raise ConfinementRefusal(f"the cluster must be this task's cluster, {target.cluster}")
     for word in words:
         _check_embedded(word, target, "an argument")
+        if not project_task:
+            _check_embedded_location(word, command, target, "an argument")
     for name, value in flags:
         if value:
             _check_embedded(value, target, name)
+            if not project_task:
+                _check_embedded_location(value, command, target, name)
+    if not project_task:
+        for value in (value for name, value in flags if name == GCLOUD_LOCATION_POLICY_FLAG):
+            _check_location_policy(value or "", target)
 
     # Unconditional: every credentialed call names the target's project,
     # never the broker's default project (the bootstrap set gcloud's to the
