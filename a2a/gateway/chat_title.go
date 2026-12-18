@@ -49,13 +49,15 @@ func chatBackendOf(key string) string {
 
 // noteChannel records on rec where msg's adapter placed the conversation. A
 // message whose adapter read the channel's type (InboundMessage.Channel)
-// marks it a channel for good, since a key names one channel, and says
-// whether it is open as of when the message was sent (InboundMessage.SentAt,
-// or now where the adapter gives none): a channel made private stops being
-// listed with its title, and a turn sent before the record's state time
-// changes nothing of it. A message the adapter read as a group DM
-// (InboundMessage.GroupDM) marks it one for good. A message that places
-// nothing (a click, a press, a DM) leaves every mark as it was.
+// marks it a channel, clearing any group DM mark, and says whether it is
+// open as of when the message was sent (InboundMessage.SentAt, or now where
+// the adapter gives none): a channel made private stops being listed with
+// its title, and a turn sent before the record's state time changes nothing
+// of it. A message the adapter read as a group DM (InboundMessage.GroupDM)
+// marks it one and clears its channel marks (Channel, Open, OpenAt), so a
+// wrong guess, such as an id-only shortcut's, is undone by the next real
+// turn. A message that places nothing (a click, a press, a DM) leaves every
+// mark as it was.
 func noteChannel(rec *SessionRecord, msg InboundMessage) {
 	noteChannelAt(rec, msg, time.Now().UTC())
 }
@@ -64,13 +66,17 @@ func noteChannel(rec *SessionRecord, msg InboundMessage) {
 // or now when it has none or names a time after now.
 func noteChannelAt(rec *SessionRecord, msg InboundMessage, now time.Time) {
 	if msg.GroupDM && !msg.Channel {
+		// A real turn's platform data beats an earlier guess (an id-only
+		// shortcut's C… id taken for a channel): the record is a group DM
+		// and no channel's witness.
 		rec.GroupDM = true
+		rec.Channel, rec.Open, rec.OpenAt = false, false, time.Time{}
 		return
 	}
 	if !msg.Channel {
 		return
 	}
-	rec.Channel = true
+	rec.Channel, rec.GroupDM = true, false
 	at := now
 	if !msg.SentAt.IsZero() && msg.SentAt.Before(now) {
 		at = msg.SentAt.UTC()

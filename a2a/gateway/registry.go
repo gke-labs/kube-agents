@@ -210,10 +210,10 @@ type SessionRecord struct {
 	// the record already keeps the ask itself (TaskRef.Request) for longer.
 	Title string `json:"title,omitempty"`
 	// Channel says a turn's adapter placed the conversation in a channel
-	// or space (InboundMessage.Channel). Set by the first such turn and
-	// never cleared, since a key names one channel; false on a DM, a group
-	// DM, a conversation no adapter placed, and a record from before the
-	// field. Open is the adapter's word, at the last turn that placed the
+	// or space (InboundMessage.Channel). Set by such a turn and cleared
+	// only by a later turn that reads it as a group DM (noteChannel), which
+	// undoes a wrong guess; false on a DM, a group DM, a conversation no
+	// adapter placed, and a record from before the field. Open is the adapter's word, at the last turn that placed the
 	// conversation, that the channel is open (InboundMessage.Open). Which
 	// of them may be titled is chatTitled's.
 	// OpenAt is when a placing turn last set Open: the chats op takes the
@@ -221,8 +221,8 @@ type SessionRecord struct {
 	// (chatChannelStates), so a channel made private, seen on a turn in any
 	// of its threads, hides every thread's title.
 	// GroupDM says a turn's adapter read the conversation as a group
-	// direct conversation (InboundMessage.GroupDM), set by the first such
-	// turn and never cleared. A record with none of Channel, GroupDM and
+	// direct conversation (InboundMessage.GroupDM), set by such a turn and
+	// cleared by a later turn that reads it as a channel (noteChannel). A record with none of Channel, GroupDM and
 	// Kind "dm" is unplaced: the chats op lists it in no row and counts it
 	// in no aggregate until a turn places it.
 	Channel bool      `json:"channel,omitempty"`

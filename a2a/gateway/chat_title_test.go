@@ -408,3 +408,25 @@ func TestARecordStrippedByAnOlderGatewayKeepsItsChannelClosed(t *testing.T) {
 	}
 }
 
+// A real turn's platform data undoes the shortcut's id-only guess: a turn
+// that reads the conversation as a group DM clears its channel marks, and
+// one that reads it as a channel clears its group DM mark.
+func TestATurnsPlacementReplacesAnEarlierGuess(t *testing.T) {
+	t0 := time.Date(2026, 12, 18, 9, 0, 0, 0, time.UTC)
+	rec := &SessionRecord{Key: "slack:C4/100.1", Kind: "group"}
+	noteChannelAt(rec, InboundMessage{Channel: true, Open: true, SentAt: t0}, t0)
+	noteChannelAt(rec, InboundMessage{GroupDM: true}, t0.Add(time.Minute))
+	if rec.Channel || rec.Open || !rec.OpenAt.IsZero() || !rec.GroupDM {
+		t.Errorf("after a group DM's turn: channel %v open %v at %v group DM %v, want a group DM and no channel marks", rec.Channel, rec.Open, rec.OpenAt, rec.GroupDM)
+	}
+	if !consoleChatDirect(rec) {
+		t.Error("after a group DM's turn, the record is not listed as direct")
+	}
+	noteChannelAt(rec, InboundMessage{Channel: true, SentAt: t0.Add(2 * time.Minute)}, t0.Add(2*time.Minute))
+	if !rec.Channel || rec.Open || rec.GroupDM {
+		t.Errorf("after a private channel's turn: channel %v open %v group DM %v, want a private channel and no group DM mark", rec.Channel, rec.Open, rec.GroupDM)
+	}
+	if consoleChatDirect(rec) {
+		t.Error("after a channel's turn, the record is still listed as direct")
+	}
+}
