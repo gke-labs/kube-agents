@@ -9,6 +9,7 @@ import json
 import math
 import os
 import hashlib
+import heapq
 import queue
 import random
 import re
@@ -1369,6 +1370,11 @@ SECONDS_PER_MINUTE = 60
 # taking the whole server down with it.
 DEFAULT_TRIAGE_WATCHDOG_SECONDS = 3600
 TRIAGE_WATCHDOG_SECONDS = _alert_daily_limit("TRIAGE_WATCHDOG_SECONDS", DEFAULT_TRIAGE_WATCHDOG_SECONDS)
+DEFAULT_UNFILED_TRIAGE_RETRY_SECONDS = 300
+UNFILED_TRIAGE_RETRY_SECONDS = _alert_daily_limit("UNFILED_TRIAGE_RETRY_SECONDS", DEFAULT_UNFILED_TRIAGE_RETRY_SECONDS)
+DEFAULT_UNFILED_TRIAGE_MAX_RETRIES = 2
+UNFILED_TRIAGE_MAX_RETRIES = _alert_daily_limit("UNFILED_TRIAGE_MAX_RETRIES", DEFAULT_UNFILED_TRIAGE_MAX_RETRIES)
+UNFILED_TRIAGE_THREAD_NAME = "unfiled-triage-retry"
 # How long a quiet follow-up with no chat thread keeps waiting for the alert's
 # card, or for a board that would not answer, counted from the daemon's first
 # attempt (a 503 the watcher retries each sweep) before it is answered
@@ -1684,8 +1690,11 @@ DRIFT_BACKLOG_MAX_WAIT_TEXT = "30 minutes"
 # audit time each record carries, because Pub/Sub delivers in no order. With
 # no end seen it runs DRIFT_UPGRADE_WINDOW_SECONDS, above the ten minutes the
 # installer gives Helm. Outside a window a live `release` row is carded
-# whatever its principal's count. A `crd` row needs no window: the installer
-# applies the CRDs before Helm starts, by a gap with no bound.
+# whatever its principal's count. A `crd` row needs no window to be digested:
+# the installer applies the CRDs before Helm starts. It stays out of chat only
+# when an upgrade of its principal is seen that started at most
+# DRIFT_UPGRADE_WINDOW_SECONDS after the CRD was written and had not ended
+# when it was.
 DRIFT_OWN_RELEASE_KEY = "own_release"
 DRIFT_OWN_RELEASE_CRD = "crd"
 DRIFT_OWN_RELEASE_OBJECT = "release"
@@ -1744,6 +1753,13 @@ DRIFT_BACKLOG_CAUSE_TEXT = {
         "touched only kube-agents' own objects while a Helm upgrade by the same principal was under way",
     ),
 }
+# The causes a chat digest leaves out when the row rests on an upgrade of its
+# principal (DRIFT_UPGRADE_FIELD): writes to kube-agents' own objects inside the
+# principal's Helm upgrade, and writes to its own CRDs before or during one. A
+# CRD row with no upgrade seen is posted, as a person's hand write would be.
+# The rows left out are still marked digested, listed by the feed, and kept in
+# the board card that an install with no chat route files.
+DRIFT_BACKLOG_CHAT_QUIET_CAUSES = frozenset({DRIFT_CAUSE_CRD, DRIFT_CAUSE_UPGRADE})
 # The order the causes are listed in when a digest holds more than one: the
 # cause that needs a person first.
 DRIFT_BACKLOG_CAUSE_ORDER = (DRIFT_CAUSE_NO_UPGRADE, DRIFT_CAUSE_LATE, DRIFT_CAUSE_CRD, DRIFT_CAUSE_UPGRADE)
@@ -5431,6 +5447,8 @@ class _TriageStart(NamedTuple):
     event_row_id: Optional[int]
     notice: Optional[_TriageNotice]
     queued_at: float
+    unfiled_attempt: int = 0
+    open_pull_request: Optional[bool] = None
 
 
 class _TriageStartPool:
@@ -5523,7 +5541,11 @@ def _attempt_triage_start(start: _TriageStart) -> None:
     api_url = os.environ.get("PLATFORM_API_URL", PLATFORM_API_URL_DEFAULT)
     # The session lands on the default profile — the front door — which
     # delegates it to the failing cluster's own agent; see _build_agent_query.
-    open_pull_request, limit_note = _triage_pull_request_decision(start)
+    if start.unfiled_attempt == 0:
+        open_pull_request, limit_note = _triage_pull_request_decision(start)
+        start = start._replace(open_pull_request=open_pull_request)
+    else:
+        open_pull_request, limit_note = start.open_pull_request, None
     agent_query = _build_agent_query(start.payload, session_id, open_pull_request=open_pull_request)
     need_session = True
     recreated = False
@@ -5541,12 +5563,15 @@ def _attempt_triage_start(start: _TriageStart) -> None:
             need_session = False
             attempt = _start_agent_turn(api_url, session_id, agent_query, headers)
             if attempt.outcome in (START_OK, START_UNKNOWN):
-                # UNKNOWN: `/chat` was sent and not answered; the turn may be
-                # running, so it is neither retried nor reported as not started.
+                # UNKNOWN: `/chat` was sent and not answered; the turn may still
+                # be running, so it is not retried immediately in this loop nor
+                # reported as not started. `_schedule_unfiled_triage_check`
+                # re-queues it later if no kanban card is filed.
                 mark_triage_state(start.event_row_id, TRIAGE_STATE_STARTED)
                 logger.info(f"TRIAGE_STARTED session={session_id} answer={attempt.outcome} {attempt.detail}".rstrip())
                 if limit_note:
                     _post_triage_pull_request_note(start, limit_note)
+                _schedule_unfiled_triage_check(start)
                 return
             if attempt.detail == GATEWAY_SESSION_LOST:
                 if recreated:
@@ -7899,7 +7924,9 @@ def _drift_upgrades(rows: Sequence[Dict[str, Any]]) -> Dict[str, list[DriftUpgra
     did between the two upgrades.
     """
     waiting = {
-        row["principal"] for row in rows if _drift_row_payload(row).get(DRIFT_OWN_RELEASE_KEY) == DRIFT_OWN_RELEASE_OBJECT
+        row["principal"]
+        for row in rows
+        if _drift_row_payload(row).get(DRIFT_OWN_RELEASE_KEY) in (DRIFT_OWN_RELEASE_OBJECT, DRIFT_OWN_RELEASE_CRD)
     }
     if not waiting:
         return {}
@@ -7964,8 +7991,29 @@ def _drift_upgrade_of(row: Dict[str, Any], upgrades: Dict[str, list[DriftUpgrade
     return None
 
 
+def _drift_crd_upgrade_of(row: Dict[str, Any], upgrades: Dict[str, list[DriftUpgrade]]) -> Optional[DriftUpgrade]:
+    """The newest upgrade of the row's own principal that started at most
+    DRIFT_UPGRADE_WINDOW_SECONDS after the row's CRD write and had not ended when it was made.
+
+    The installer applies the CRDs before Helm starts, so the upgrade may start after the row,
+    but not long after: a CRD written by hand well before its principal's upgrade is not the
+    upgrade's. Late rows are matched the same way, since the detector often restarts during an
+    upgrade and delivers the installer's CRD writes late.
+    """
+    made = _drift_row_time(row)
+    if made is None:
+        return None
+    skew = timedelta(seconds=DRIFT_UPGRADE_SKEW_SECONDS)
+    lead = timedelta(seconds=DRIFT_UPGRADE_WINDOW_SECONDS)
+    for upgrade in upgrades.get(row["principal"], []):
+        if upgrade.started - lead - skew <= made <= upgrade.until + skew:
+            return upgrade
+    return None
+
+
 def _mark_drift_backlog_causes(rows: Sequence[Dict[str, Any]]) -> None:
-    """Write on each claimed row why it is in the digest route (DRIFT_CAUSE_FIELD)."""
+    """Write on each claimed row why it is in the digest route (DRIFT_CAUSE_FIELD),
+    and the upgrade it rests on (DRIFT_UPGRADE_FIELD) when one is seen."""
     upgrades = _drift_upgrades(rows)
     for row in rows:
         payload = _drift_row_payload(row)
@@ -7973,6 +8021,9 @@ def _mark_drift_backlog_causes(rows: Sequence[Dict[str, Any]]) -> None:
         upgrade = _drift_upgrade_of(row, upgrades) if kind == DRIFT_OWN_RELEASE_OBJECT else None
         if kind == DRIFT_OWN_RELEASE_CRD:
             row[DRIFT_CAUSE_FIELD] = DRIFT_CAUSE_CRD
+            crd_upgrade = _drift_crd_upgrade_of(row, upgrades)
+            if crd_upgrade is not None:
+                row[DRIFT_UPGRADE_FIELD] = crd_upgrade
         elif upgrade is not None:
             row[DRIFT_CAUSE_FIELD] = DRIFT_CAUSE_UPGRADE
             row[DRIFT_UPGRADE_FIELD] = upgrade
@@ -8020,6 +8071,16 @@ def _drift_backlog_summary(rows: Sequence[Dict[str, Any]], with_outcome: bool, r
     cause_lines = [f"{count} {reason}." for count, reason in causes]
     # The rows to review are of the cause listed first (DRIFT_BACKLOG_CAUSE_ORDER).
     return "\n".join([first, cause_lines[0], *review, *cause_lines[1:]])
+
+
+def _drift_backlog_chat_rows(rows: Sequence[Dict[str, Any]]) -> list[Dict[str, Any]]:
+    """The rows a chat digest posts: all but those of DRIFT_BACKLOG_CHAT_QUIET_CAUSES that rest on an upgrade."""
+    return [
+        row
+        for row in rows
+        if row.get(DRIFT_CAUSE_FIELD, DRIFT_CAUSE_LATE) not in DRIFT_BACKLOG_CHAT_QUIET_CAUSES
+        or row.get(DRIFT_UPGRADE_FIELD) is None
+    ]
 
 
 def _drift_review_rows(rows: Sequence[Dict[str, Any]]) -> list[Dict[str, Any]]:
@@ -8090,10 +8151,9 @@ def _drift_backlog_digest_text(rows: Sequence[Dict[str, Any]]) -> str:
     if len(others) > DRIFT_BACKLOG_MAX_OBJECTS:
         objects += f", and {len(others) - DRIFT_BACKLOG_MAX_OBJECTS} more"
     including = f"Including: {objects}\n" if others else ""
-    upgrades = "".join(f"{line}\n" for line in _drift_upgrade_lines(rows, shown))
+    # No upgrade line: the rows it would explain are left out of chat (DRIFT_BACKLOG_CHAT_QUIET_CAUSES).
     return (
         f"{DRIFT_BACKLOG_EMOJI} **Drift backlog:** {summary}\n"
-        f"{upgrades}"
         f"By principal: {principals}\n"
         f"{including}"
         f"Recorded {rows[0]['created_at']} to {rows[-1]['created_at']} UTC. The full list is the "
@@ -8370,7 +8430,9 @@ def _post_drift_backlog_digest() -> bool:
 
     Returns False when the post failed or another holder has the lease, so the
     worker waits DRIFT_BACKLOG_RETRY_SECONDS. An install with no chat route
-    files the digest as one board card instead (_file_drift_backlog_card).
+    files the digest as one board card instead (_file_drift_backlog_card). A
+    chat digest leaves out the rows of DRIFT_BACKLOG_CHAT_QUIET_CAUSES, and
+    posts nothing when no other row is left; every claimed row is marked.
     """
     global _drift_backlog_unfinished
     if _drift_backlog_unfinished is not None:
@@ -8404,12 +8466,19 @@ def _post_drift_backlog_digest() -> bool:
             outcome = DRIFT_BACKLOG_HEADLESS
             logger.info(f"Drift backlog card {task_id} filed for {len(rows)} record(s) (no chat route)")
             return True
-        message = _drift_backlog_digest_text(rows)
+        posted = _drift_backlog_chat_rows(rows)
+        if not posted:
+            outcome = DRIFT_BACKLOG_DIGESTED
+            logger.info(f"Drift backlog: {len(rows)} upgrade or CRD record(s) marked digested with no chat post")
+            return True
+        message = _drift_backlog_digest_text(posted)
         active = get_active_platform(platforms)
         for candidate in [active] + [p for p in platforms if p != active]:
             if _send_drift_backlog_digest(candidate, message):
                 outcome = DRIFT_BACKLOG_DIGESTED
-                logger.info(f"Drift backlog digest for {len(rows)} record(s) posted to '{candidate}'")
+                logger.info(
+                    f"Drift backlog digest for {len(posted)} of {len(rows)} record(s) posted to '{candidate}'"
+                )
                 return True
         logger.error(
             f"Drift backlog digest for {len(rows)} record(s) was not delivered to any enabled platform "
@@ -9126,6 +9195,83 @@ def _schedule_triage_watchdog(session_id: str, platform: str, chat_id: str, thre
     timer = threading.Timer(TRIAGE_WATCHDOG_SECONDS, _triage_watchdog, args=(session_id, platform, chat_id, thread_id))
     timer.daemon = True
     timer.start()
+
+
+def _check_unfiled_triage(start: _TriageStart) -> None:
+    """Re-queue an alert turn that started but filed no kanban card and posted no report.
+
+    Covers both dropped `/chat` turns (`START_UNKNOWN` on gateway restart/timeout)
+    and turn-1 malformed tool-call errors (`HTTP 200` with no `kanban_create`),
+    on headless/Web Console installs as well as chat-routed installs.
+    """
+    session_id = start.session_id
+    if _card_for_alert_session(session_id) is not None:
+        return
+    if start.notice and start.notice.thread_id:
+        chat_id = _thread_chat_id(start.notice.platform, start.notice.thread_id)
+        if _thread_has_report(chat_id, start.notice.thread_id):
+            return
+    if start.unfiled_attempt >= UNFILED_TRIAGE_MAX_RETRIES:
+        logger.error(
+            f"TRIAGE_UNFILED_EXHAUSTED session={session_id} attempts={start.unfiled_attempt}; "
+            "no kanban card was filed after bounded retries"
+        )
+        mark_triage_state(start.event_row_id, TRIAGE_STATE_ABORTED)
+        mark_triage_not_started(start.event_row_id)
+        _release_triage_pull_request(session_id)
+        return
+    next_attempt = start.unfiled_attempt + 1
+    logger.warning(
+        f"TRIAGE_UNFILED_RETRY session={session_id} attempt={next_attempt}/{UNFILED_TRIAGE_MAX_RETRIES} "
+        "no kanban card filed; re-queueing alert turn"
+    )
+    retry_start = start._replace(queued_at=time.monotonic(), unfiled_attempt=next_attempt)
+    _triage_start_pool().submit(_run_triage_start, retry_start)
+
+
+_unfiled_triage_lock = threading.Lock()
+_unfiled_triage_wake = threading.Event()
+_unfiled_triage_heap: list[tuple[float, int, _TriageStart]] = []
+_unfiled_triage_seq = 0
+_unfiled_triage_thread: Optional[threading.Thread] = None
+
+
+def _unfiled_triage_loop() -> None:
+    """Single bounded scheduler loop dispatching due `_check_unfiled_triage` checks."""
+    while True:
+        due: list[_TriageStart] = []
+        wait_s: Optional[float] = None
+        now = time.monotonic()
+        with _unfiled_triage_lock:
+            while _unfiled_triage_heap and _unfiled_triage_heap[0][0] <= now:
+                _, _, item = heapq.heappop(_unfiled_triage_heap)
+                due.append(item)
+            if _unfiled_triage_heap:
+                wait_s = max(_unfiled_triage_heap[0][0] - now, 0.0)
+            _unfiled_triage_wake.clear()
+        for item in due:
+            try:
+                _check_unfiled_triage(item)
+            except Exception:
+                logger.exception(f"Unfiled triage check raised for session {item.session_id}")
+        _unfiled_triage_wake.wait(timeout=wait_s)
+
+
+def _schedule_unfiled_triage_check(start: _TriageStart) -> None:
+    """Queue `start` on the single bounded unfiled-triage scheduler thread."""
+    global _unfiled_triage_seq, _unfiled_triage_thread
+    if UNFILED_TRIAGE_RETRY_SECONDS <= 0 or UNFILED_TRIAGE_MAX_RETRIES <= 0:
+        return
+    with _unfiled_triage_lock:
+        _unfiled_triage_seq += 1
+        heapq.heappush(_unfiled_triage_heap, (time.monotonic() + UNFILED_TRIAGE_RETRY_SECONDS, _unfiled_triage_seq, start))
+        _unfiled_triage_wake.set()
+        if _unfiled_triage_thread is not None and _unfiled_triage_thread.is_alive():
+            return
+        _unfiled_triage_thread = threading.Thread(
+            target=_unfiled_triage_loop, name=UNFILED_TRIAGE_THREAD_NAME, daemon=True
+        )
+        _unfiled_triage_thread.start()
 
 
 def _conversation_session_id(context_id: str) -> str:

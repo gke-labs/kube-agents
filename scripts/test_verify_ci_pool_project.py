@@ -6061,6 +6061,7 @@ class RunnerNetworkRoleMatchesGrantersTest(unittest.TestCase):
         self.assertEqual(
             checker.RUNNER_NETWORK_PERMISSIONS,
             {f"compute.{kind}.{verb}" for kind in ("networks", "subnetworks", "routers") for verb in ("create", "delete", "get", "use")}
+            | {"compute.routers.update"}
             | {"compute.addresses.createInternal", "compute.addresses.delete", "compute.addresses.deleteInternal"}
             | {"compute.regionOperations.get", "compute.globalOperations.get"},
         )
