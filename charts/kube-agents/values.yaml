@@ -39,6 +39,9 @@
 # PlatformAgent's spec.schedules.unattendedWrites carries the requester's user name in
 # setBy, and the web console changes no entry. The operator uses an entry of that list
 # only when it saw the entry arrive while this policy was in the cluster as it ships.
+# And templates/unattended-writes-record-admission-policy.yaml: only the operator's
+# ServiceAccount adds, changes or removes the PlatformAgent's status.unattendedWrites, the
+# operator's record of that list.
 #
 # What the policies do and do not enforce is in the header of
 # templates/agent-rbac-admission-policy.yaml. Read it before relying on them:
@@ -548,8 +551,10 @@ litellm:
   # router_settings.fallbacks entry for every primary alias. A fallback is
   # visible in the x-litellm-attempted-fallbacks response header. The fallback
   # alias carries this reasoning_effort and never the Gemini thinking key, which
-  # the primary aliases keep. Chart-only; the kustomize dev base carries no such
-  # key.
+  # the primary aliases keep. It always serves the primary's model: no value
+  # here renders a fallback to another model, which the agent cannot see, or
+  # to a smaller one, a degraded mode (site: inference-gateway page, "Fallback
+  # alias and parameter dropping"). Chart-only; the kustomize dev base carries no such key.
   fallback:
     modelName: ""
     reasoningEffort: ""
@@ -2731,7 +2736,10 @@ webConsole:
   # creates. The console discards the counted list items; the only names
   # GET /api/environment returns are the install's AgentProfile entries and
   # the kube-agents Helm release, its namespace and the owning Argo CD
-  # Application.
+  # Application. The console also reads its repository list from the
+  # PlatformAgent. With false it cannot, so the chart passes it the list under
+  # platformAgent.integration in one environment variable, and refuses to
+  # render a list over 131000 bytes of JSON, which that variable cannot hold.
   environment:
     enabled: true
   # "Polish with Gemini" in the feedback form: POST /api/assist sends the

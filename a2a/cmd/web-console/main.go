@@ -140,9 +140,10 @@ const (
 	// chart from platformAgent.integration. The page lists them as the
 	// targets the agent can open pull requests on; nothing here grants
 	// access, the credential proxy does.
+	// The chart renders it only for a console with no Kubernetes client
+	// (webConsole.environment.enabled false). A console with one reads the
+	// list from the PlatformAgent and uses this only until that read works.
 	envGitOpsRepos = "GITOPS_REPOS"
-	// maxGitOpsRepos bounds the list read from the environment.
-	maxGitOpsRepos = 50
 	// The Bitbucket providers repositoryURL browses on their own rules:
 	// Bitbucket Cloud on bitbucket.org, and Data Center, which has no default
 	// host, on its project and repository path.
@@ -283,6 +284,9 @@ type config struct {
 	AgentRoles       []string
 	ChatPlatform     string
 	Repositories     []repositoryInfo
+	// RepositoriesCut is how many entries of GITOPS_REPOS lay past
+	// maxRepositoriesCount and were not read.
+	RepositoriesCut int
 
 	// What GET /api/environment reports about the install; see environment.go.
 	ChartVersion      string
@@ -327,7 +331,6 @@ func loadConfig() config {
 		AgentGSA:         os.Getenv(envAgentGSA),
 		AgentRoles:       splitList(os.Getenv(envAgentRoles), agentRolesSeparator),
 		ChatPlatform:     strings.TrimSpace(os.Getenv(envChatPlatform)),
-		Repositories:     parseRepositories(os.Getenv(envGitOpsRepos)),
 
 		ChartVersion:      strings.TrimSpace(os.Getenv(envKubeAgentsChartVersion)),
 		AppVersion:        strings.TrimSpace(os.Getenv(envKubeAgentsAppVersion)),
@@ -342,6 +345,7 @@ func loadConfig() config {
 		ReleaseRepo:   envOr(envReleaseRepo, defaultReleaseRepo),
 		GitHubAPIBase: gitHubAPIBase,
 	}
+	cfg.Repositories, cfg.RepositoriesCut = parseRepositories(os.Getenv(envGitOpsRepos))
 	if !releaseRepoPat.MatchString(cfg.ReleaseRepo) {
 		log.Printf(logPrefix+"%s=%q is not owner/name; using %s", envReleaseRepo, cfg.ReleaseRepo, defaultReleaseRepo)
 		cfg.ReleaseRepo = defaultReleaseRepo
@@ -369,21 +373,28 @@ func transportWithCA(ca []byte) http.RoundTripper {
 }
 
 // parseRepositories reads GITOPS_REPOS. A malformed value yields an empty
-// list and a log line, never a crash: the list is informational.
-func parseRepositories(raw string) []repositoryInfo {
+// list and a log line, never a crash: the list is informational. It reads
+// maxRepositoriesCount entries and returns how many more the value held, so
+// the cut is logged here and shown on the page.
+func parseRepositories(raw string) ([]repositoryInfo, int) {
 	out := []repositoryInfo{}
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
-		return out
+		return out, 0
 	}
 	var listed []repositoryInfo
 	if err := json.Unmarshal([]byte(raw), &listed); err != nil {
 		log.Printf(logPrefix+"%s is not a JSON list of repositories; ignoring it: %v", envGitOpsRepos, err)
-		return out
+		return out, 0
 	}
+	cut := 0
 	for _, r := range listed {
 		r.Repository = strings.TrimSpace(r.Repository)
 		if r.Repository == "" {
+			continue
+		}
+		if len(out) >= maxRepositoriesCount {
+			cut++
 			continue
 		}
 		if r.Provider == "" {
@@ -399,11 +410,11 @@ func parseRepositories(raw string) []repositoryInfo {
 			r.URL = repositoryURL(r)
 		}
 		out = append(out, r)
-		if len(out) >= maxGitOpsRepos {
-			break
-		}
 	}
-	return out
+	if cut > 0 {
+		log.Printf(logPrefix+"%s holds %d repositories more than the %d the console reads; they are not shown", envGitOpsRepos, cut, maxRepositoriesCount)
+	}
+	return out, cut
 }
 
 // repositoryURL is the browse URL for a repository the chart declared, in
@@ -569,6 +580,11 @@ type server struct {
 	cachedRepos    []repositoryInfo
 	cachedTopology string
 	cachedForges   []forgeInfo
+	// cachedNotice says why the cached list may be incomplete or out of
+	// date; empty when it is the PlatformAgent's list as last read.
+	cachedNotice string
+	// cachedUnread is true while the last read of the PlatformAgent failed.
+	cachedUnread bool
 
 	// patchesMu guards the dynamically loaded / updated applied PRs & patches.
 	patchesMu        sync.RWMutex

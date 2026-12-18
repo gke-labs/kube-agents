@@ -23,6 +23,9 @@ type incidentStore struct {
 	mu      sync.Mutex
 	srv     *httptest.Server
 	reports map[[2]string]string
+	// sources is the source of a report's row, by the key of reports; a
+	// report with none is answered with no source.
+	sources map[[2]string]string
 	status  int // forced on every GET when non-zero
 	gets    []incidentGet
 	// applies are the bodies of each POST to incidentApplyPath, and
@@ -79,6 +82,7 @@ func newIncidentStore(t *testing.T, reports map[[2]string]string) *incidentStore
 		s.gets = append(s.gets, get)
 		status := s.status
 		report, ok := s.reports[[2]string{get.chatID, get.threadID}]
+		source := s.sources[[2]string{get.chatID, get.threadID}]
 		s.mu.Unlock()
 		if status != 0 {
 			w.WriteHeader(status)
@@ -90,7 +94,11 @@ func newIncidentStore(t *testing.T, reports map[[2]string]string) *incidentStore
 			_, _ = io.WriteString(w, `{"detail":"no incident for thread"}`)
 			return
 		}
-		_ = json.NewEncoder(w).Encode(map[string]string{"chat_id": get.chatID, "thread_id": get.threadID, "report": report})
+		answer := map[string]string{"chat_id": get.chatID, "thread_id": get.threadID, "report": report}
+		if source != "" {
+			answer["source"] = source
+		}
+		_ = json.NewEncoder(w).Encode(answer)
 	}))
 	t.Cleanup(s.srv.Close)
 	return s

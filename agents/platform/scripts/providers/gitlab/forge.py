@@ -39,7 +39,12 @@ import repo_ref
 from ..base import (
     BATCH_HEAD_REVISION,
     BATCH_ISSUES_LABELLED,
+    BATCH_EXCLUDE_LABELS_FIELD,
+    BATCH_FILTER_UNSUPPORTED_CODE,
+    BATCH_FILTER_UNSUPPORTED_STATUS,
+    BATCH_ISSUES_UNLABELLED,
     BATCH_ISSUES_UPDATED,
+    BATCH_MISSING,
     BATCH_PROPOSALS_OPEN,
     COLLABORATION_VERBS,
     TALLY_TOTAL,
@@ -171,6 +176,9 @@ BATCH_SELECTIONS = {
     BATCH_ISSUES_LABELLED: (
         f"issues(state: opened, labelName: $label, sort: UPDATED_DESC, first: $rows) {{ {_BATCH_ISSUE_FIELDS} }}"
     ),
+    BATCH_ISSUES_UNLABELLED: (
+        f"issues(state: opened, not: {{labelName: $labels}}, sort: UPDATED_DESC, first: $rows) {{ {_BATCH_ISSUE_FIELDS} }}"
+    ),
     BATCH_PROPOSALS_OPEN: (
         "mergeRequests(state: opened, authorUsername: $author, sort: UPDATED_DESC, first: $rows) "
         "{ nodes { iid updatedAt sourceBranch sourceProjectId targetProjectId labels { nodes { title } } } }"
@@ -180,6 +188,8 @@ BATCH_SELECTIONS = {
 BATCH_VARIABLES = {
     BATCH_ISSUES_UPDATED: {"since": "Time", "rows": "Int"},
     BATCH_ISSUES_LABELLED: {"label": "[String]", "rows": "Int"},
+    # The negated filter takes `[String!]`; GitLab refuses `[String]` there.
+    BATCH_ISSUES_UNLABELLED: {"labels": "[String!]", "rows": "Int"},
     BATCH_PROPOSALS_OPEN: {"author": "String", "rows": "Int"},
     BATCH_HEAD_REVISION: {},
 }
@@ -187,15 +197,33 @@ BATCH_VARIABLES = {
 #: that scores over 250 (200 without a token). At `BATCH_ROWS_MAX` rows a
 #: request scores 3, plus for each project 16 for an issue shape, 19 for open
 #: merge requests and 15 for the head revision (measured on gitlab.com). These
-#: sizes keep a request near 210.
+#: sizes keep a request near 210. The negated label filter of
+#: `issues-unlabelled` scores as the other issue shapes do, with 1 to 10 labels.
 BATCH_SIZES = {
     BATCH_ISSUES_UPDATED: 13,
     BATCH_ISSUES_LABELLED: 13,
+    BATCH_ISSUES_UNLABELLED: 13,
     BATCH_PROPOSALS_OPEN: 11,
     BATCH_HEAD_REVISION: 14,
 }
 #: The alias a project is asked under in a combined request, by its position.
 BATCH_ALIAS = "r{index}"
+#: What GitLab's GraphQL validation says of a request whose argument, input
+#: field or variable type this instance does not have, matched in the
+#: transport's refusal. An instance from before the negated label filter
+#: answers the `issues-unlabelled` request with one of them.
+BATCH_FILTER_REFUSED_CODE = "FORGE_CALL_FAILED"
+BATCH_FILTER_REFUSED_MARKERS = ("doesn't accept argument", "mismatch on variable $labels")
+BATCH_FILTER_UNSUPPORTED_TEXT = (
+    "This GitLab does not take the label filter of the {shape} shape in a combined request, "
+    "so `batch-list` cannot ask it that shape. Nothing is wrong with the credential or the "
+    "rate limit, and a retry gets the same answer. List each repository's issues with "
+    "`issue-list` and its `excludeLabels`."
+)
+#: The fault when a combined answer holds nothing, or no project, under an alias.
+BATCH_UNANSWERED_TEXT = "GitLab's answer to a combined request left out a project the request named"
+BATCH_UNANSWERED_STATUS = 502
+BATCH_UNANSWERED_CODE = "FORGE_CALL_FAILED"
 
 #: How an author's merge requests are asked for: every state, newest activity
 #: first, as GitHub's search is asked.
@@ -898,6 +926,27 @@ class GitLabForge(Forge):
     # -- the batch listing -------------------------------------------------------
 
     def batch_list(self, graphql: Callable, repos: Sequence[str], query: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+        try:
+            return self._batch_combined(graphql, repos, query)
+        except WorkspaceError as refused:
+            shape = query["shape"]
+            said = str(refused)
+            if (
+                shape != BATCH_ISSUES_UNLABELLED
+                or refused.fields.get("code") != BATCH_FILTER_REFUSED_CODE
+                or not any(marker in said for marker in BATCH_FILTER_REFUSED_MARKERS)
+            ):
+                raise
+            # An instance that does not have the filter refuses the request
+            # at validation, whichever projects it names.
+            raise WorkspaceError(
+                BATCH_FILTER_UNSUPPORTED_TEXT.format(shape=shape),
+                status=BATCH_FILTER_UNSUPPORTED_STATUS,
+                code=BATCH_FILTER_UNSUPPORTED_CODE,
+                shape=shape,
+            ) from refused
+
+    def _batch_combined(self, graphql: Callable, repos: Sequence[str], query: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
         shape = query["shape"]
         variables: dict[str, Any] = {}
         if "since" in BATCH_VARIABLES[shape]:
@@ -905,6 +954,9 @@ class GitLabForge(Forge):
         if "label" in BATCH_VARIABLES[shape]:
             # GitLab reads `None` and `Any` here as keywords, as the REST filter does.
             variables["label"] = _filter_labels([query["label"]])
+        if "labels" in BATCH_VARIABLES[shape]:
+            # Names travel as a variable. `None` and `Any` are refused here as in the other filter.
+            variables["labels"] = _filter_labels(query[BATCH_EXCLUDE_LABELS_FIELD])
         if "author" in BATCH_VARIABLES[shape]:
             variables["author"] = validate_login(query.get("author"))
         if "rows" in BATCH_VARIABLES[shape]:
@@ -922,15 +974,19 @@ class GitLabForge(Forge):
         # Read by the alias each project was asked under: a key the answer
         # carries beside them is never read.
         for index, repo in enumerate(repos):
-            project = data.get(BATCH_ALIAS.format(index=index)) if isinstance(data, dict) else None
-            if not isinstance(project, dict):
+            alias = BATCH_ALIAS.format(index=index)
+            project = data.get(alias) if isinstance(data, dict) else None
+            if project is None and isinstance(data, dict) and alias in data:
                 # GitLab answers null for a project that does not exist and for
-                # one the token cannot read, alike.
+                # one the token cannot read, alike. That project's answer says
+                # so, and the others of the request still answer.
+                answers[repo] = {BATCH_MISSING: True}
+                continue
+            if not isinstance(project, dict):
+                # No answer under the alias, or one that is no project: the
+                # request was not answered as asked.
                 raise WorkspaceError(
-                    f"GitLab has no project {repo}, or this credential cannot read it",
-                    status=404,
-                    code="REPOSITORY_NOT_FOUND",
-                    repository=repo,
+                    BATCH_UNANSWERED_TEXT, status=BATCH_UNANSWERED_STATUS, code=BATCH_UNANSWERED_CODE
                 )
             answers[repo] = self._batch_project(project, repo, query)
         return answers

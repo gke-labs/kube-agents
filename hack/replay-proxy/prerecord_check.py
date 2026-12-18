@@ -29,7 +29,16 @@ and exits 1 when anything on it isn't what main declared or what GKE manages:
   host network only, no volumes or init containers, gke.gcr.io/pause running
   /pause unprivileged), or it is a mirrored static pod running only GKE's images;
 - the project's Cloud DNS zones are the expected ones plus GKE's per-cluster zones;
-- the project's IAM passes scripts/verify_ci_pool_project.py's IAM check;
+- the project's IAM grants nothing beyond what scripts/verify_ci_pool_project.py's
+  IAM check allows: an extra, public or widened grant is a mismatch, read by its
+  finding id from the check's --report. A missing grant or a missing account, and
+  any finding the verifier calls lease-silent (LEASE_SILENT_FINDINGS), take
+  nothing from what a presubmit could reach and change no recorded answer, so
+  they are noted and written to the report under "ignored_iam", not counted. A
+  read the IAM check could not finish is a mismatch whatever sits beside it: a
+  policy it failed to read or parse, or a bound calendar-mode role it could not
+  read for any reason but NOT_FOUND. A refused or transient read is a note, as
+  the verifier's exit 2 is. A report this cannot read is a mismatch;
 - LiteLLM, the replay proxy, their ConfigMap and the two inference Services
   match the release's own manifest; each running pod of those Deployments runs
   the template's containers, and its image digest is the one pinned (LiteLLM)
@@ -51,12 +60,15 @@ while the night runs, nor against a cluster admin faking GKE's labels.
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import math
+import os
 import re
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -108,6 +120,84 @@ OWNER_KINDS = {"ReplicaSet": "replicasets", "Deployment": "deployments", "Daemon
 HOST_REACHING_CAPABILITIES = frozenset({"NET_ADMIN", "NET_RAW", "SYS_ADMIN", "SYS_PTRACE", "ALL"})
 
 Runner = Callable[[Sequence[str], Optional[str]], Tuple[int, str, str]]
+
+# The verifier's --report (docs/ci-health.md, "The pool-state scan"): its IAM
+# check's record and the fields of each finding.
+IAM_CHECK_ID = "iam"
+IAM_REPORT_STATUS_FAIL = "fail"
+# IAM findings that only say a grant or an account is missing: they narrow what
+# a lease can reach, so they cannot be what a presubmit left behind to change an
+# answer. Everything else (extra, public, a custom role's permissions, a failed
+# check with no finding, an id this does not know) counts.
+# A read or parse the IAM check could not finish: the verifier writes it as a
+# detail and names no finding for it (verify_ci_pool_project.py's IAM check,
+# "Failed reading ..." / "Failed parsing ..."), and what it could not read --
+# the project policy, a GSA's policy, the calendar-mode role (a failed parse;
+# a failed read is IAM_UNREADABLE_ROLE_DETAIL's) -- is where an extra or
+# widened grant would show. Any such detail fails closed, whatever
+# the findings beside it are.
+IAM_UNFINISHED_DETAIL = re.compile(r"^Failed (?:reading|parsing)\b")
+# The calendar-mode role the GSA is bound to, read back with an error that is
+# neither a refusal nor transient: the verifier files it under the role's
+# missing finding (ignorable here) and quotes the error in this detail. Only a
+# NOT_FOUND is the role absent, a binding that grants nothing; any other error
+# left the role's permissions unread, so it fails closed like the others.
+IAM_UNREADABLE_ROLE_DETAIL = re.compile(r"^The platform agent GSA is bound to \S+ on \S+, but the role could not be read \(")
+# Searched only in the quoted error, after the prefix: the prefix carries the
+# project id, which can itself hold a word like 404.
+IAM_ROLE_NOT_FOUND = re.compile(r"\bNOT_FOUND:")
+# How much of a verifier detail or unread entry a finding or note quotes.
+IAM_QUOTE_CHARS = 200
+# The who-segment is an account's slug: never `public` (an allUsers or
+# allAuthenticatedUsers grant), whatever follows it.
+IAM_IGNORED_FINDING = re.compile(
+    r"^iam/(?!public/)[a-z0-9-]+/(?:missing(?:/.*)?|absent|workload-identity)$|^iam/fleet-reader/token-creator/[^/]+$"
+)
+
+
+def lease_silent_findings(verifier: str) -> frozenset:
+    """The verifier's LEASE_SILENT_FINDINGS, read from the module itself; empty when it cannot be loaded, which
+    only means fewer findings are ignored."""
+    try:
+        spec = importlib.util.spec_from_file_location("_prerecord_verifier", verifier)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return frozenset(getattr(module, "LEASE_SILENT_FINDINGS", frozenset()))
+    except TimedOut:
+        # The deadline or the caller's SIGTERM landed during the import: it must stop the run, not read as a
+        # verifier this cannot load.
+        raise
+    except Exception:  # noqa: BLE001 -- a verifier this cannot import ignores nothing extra
+        return frozenset()
+
+
+def unreadable_role(detail: str) -> bool:
+    """A bound calendar-mode role the verifier could not read, for any reason but the role being absent."""
+    m = IAM_UNREADABLE_ROLE_DETAIL.match(detail)
+    return bool(m) and not IAM_ROLE_NOT_FOUND.search(detail, m.end())
+
+
+def iam_report_findings(
+    report_text: Optional[str], lease_silent: frozenset
+) -> Optional[Tuple[List[str], List[str], List[str], List[str]]]:
+    """(The IAM findings that count, the ones ignored, the details of reads the check could not finish, its unread
+    entries) from the verifier's --report, or None when the report is missing, malformed, or has no failing IAM
+    record with findings."""
+    try:
+        doc = json.loads(report_text or "")
+        record = doc["checks"][IAM_CHECK_ID]
+        if record["status"] != IAM_REPORT_STATUS_FAIL:
+            return None
+        ids = [f["id"] for f in record["findings"]]
+        details = [str(d) for d in record.get("details") or []]
+        unread = [str(u) for u in record.get("unread") or []]
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return None
+    if not ids or not all(isinstance(i, str) for i in ids):
+        return None
+    ignored = [i for i in ids if IAM_IGNORED_FINDING.match(i) or i in lease_silent]
+    unfinished = [d for d in details if IAM_UNFINISHED_DETAIL.match(d) or unreadable_role(d)]
+    return [i for i in ids if i not in ignored], ignored, unfinished, unread
 
 
 # The longest any one read may take, and the script's own budget unless
@@ -194,6 +284,7 @@ class Check:
         self.findings: List[str] = []
         self.unread: List[str] = []
         self.notes: List[str] = []
+        self.ignored_iam: List[str] = []
         self._labelled_namespaces: Optional[set] = None
 
     # --- reads -------------------------------------------------------------
@@ -405,10 +496,41 @@ class Check:
     def check_iam(self) -> None:
         if not self.args.verifier:
             return
-        cmd = [sys.executable, self.args.verifier, "--project-id", self.args.project, "--checks", "iam"]
-        code, out, err = self.runner(cmd, None)
+        fd, report = tempfile.mkstemp(prefix="prerecord-iam-", suffix=".json")
+        os.close(fd)
+        code, report_text = None, None
+        try:
+            cmd = [sys.executable, self.args.verifier, "--project-id", self.args.project, "--checks", "iam",
+                   "--report", report]
+            code, out, err = self.runner(cmd, None)
+            with open(report, encoding="utf-8") as fh:
+                report_text = fh.read()
+        except OSError:
+            pass
+        finally:
+            try:
+                os.unlink(report)
+            except OSError:
+                pass
         if code == 1:
-            self.findings.append(f"project IAM fails {self.args.verifier} --checks iam")
+            read = iam_report_findings(report_text, lease_silent_findings(self.args.verifier))
+            if read is None:
+                # Fail closed: a failing IAM check whose findings this cannot read could be anything.
+                self.findings.append(f"project IAM fails {self.args.verifier} --checks iam, and its --report could not be read")
+                return
+            counted, ignored, unfinished, unread = read
+            self.ignored_iam = ignored
+            for finding in counted:
+                self.findings.append(f"project IAM: {finding} ({self.args.verifier} --checks iam)")
+            for detail in unfinished:
+                self.findings.append(f"project IAM not fully read, so extra grants went unchecked: {detail[:IAM_QUOTE_CHARS]}")
+            for entry in unread:
+                self.notes.append(f"{self.args.verifier} --checks iam left unread: {entry[:IAM_QUOTE_CHARS]}; IAM left to the pool-state scan")
+            if ignored:
+                self.notes.append(
+                    f"{self.args.verifier} --checks iam: {len(ignored)} missing-grant or lease-silent finding(s) "
+                    "ignored (they change no recorded answer): " + ", ".join(ignored)
+                )
         elif code != 0:
             # Exit 2 is "nothing failed, something unread": the recorder may not
             # read every grant the check reads, and the hourly pool-state scan
@@ -589,7 +711,7 @@ def main(argv: Sequence[str] = tuple(sys.argv[1:]), runner: Runner = run) -> int
     if args.report:
         with open(args.report, "w", encoding="utf-8") as fh:
             json.dump({"project": args.project, "exit": code, "findings": check.findings, "unread": check.unread,
-                   "notes": check.notes},
+                   "notes": check.notes, "ignored_iam": check.ignored_iam},
                       fh, indent=2)
     return code
 

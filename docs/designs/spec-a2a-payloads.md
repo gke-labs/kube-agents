@@ -806,6 +806,8 @@ A fixed option reply is exactly `apply` or `apply Option <letter>`, with one cap
 
 A choice may also carry `next: true`, which marks a finished answer's optional next step: a click arrives as the `choices` rule says, but nothing waits on it, so a renderer never reads a typed reply as its answer. A choice's `gateway` mark, which hands its press to the gateway unclaimed (#8959), is set by the gateway alone: a message that carries it is refused. A choice whose `text` or `reply` reads as a gateway confirm card's answer (`confirm proposal` or `cancel proposal`, case aside, alone or followed by more) is refused too: only the gateway's own card offers one ([scheduling section 6](scheduling-on-profiles.md#6-user-created-schedules)).
 
+A choice's `newestOnly` mark, which holds a click on it whose reply is a fixed option reply to the newest report of its thread ([spec-chatops-gateway.md](spec-chatops-gateway.md), "Proactive posts"), is set by the gateway alone as well: a message that carries it is refused.
+
 Block order is fixed so every renderer agrees: headline and note, detail, rows, after, fold,
 then the buttons, choices before links. In `progress` the `plan` follows the headline and
 takes the place of the rows. The caps on headline, row text and row detail, button
@@ -1179,7 +1181,7 @@ a reader that finds a part breaking that, or two parts, ignores them (`lib.Reply
 report up by the conversation alone.
 
 **Pushed report.** A turn under a report the gateway's notify route posted into the conversation
-carries `{"pushedReport": {"taskId"?, "text"}}`: the report's text, kept by the gateway from the
+carries `{"pushedReport": {"taskId"?, "text", "incidentSource"?}}`: the report's text, kept by the gateway from the
 report it posted (a post the kanban notifier marks as a card's report, `report`, naming its task
 with `reply_to` on a console post, or a scheduled run's report the gateway posted into the home
 channel; `spec-chatops-gateway.md`, "Proactive posts"), and, for a console
@@ -1190,13 +1192,24 @@ Google Chat or Teams thread key, `lib.ThreadKeyedConversation`), which names no 
 report kept for the thread's key, after which the gateway forgets the reports that turn read, except on a thread with its own session
 pod, where every opening typed turn carries the newest; a report the gateway stored in its session-state
 bucket outlives a gateway restart
-(`taskId` absent; `spec-chatops-gateway.md`, "Proactive posts"). A click on a choice button that
+(`taskId` absent; `spec-chatops-gateway.md`, "Proactive posts"). `incidentSource` is the incident
+source of the run that posted the report: `a2a-alert` (`lib.IncidentSourceAlert`) on the post of an
+alert route's run, and absent on each other report, from a gateway from before the field, and on a
+report that the gateway reads back from a row stored before the field (a row lives 14 days). The
+gateway keeps it with the report, in memory and on the stored row, so each turn that carries the
+report carries it. It is the word that the stored incident row of a new alert thread has, and the two
+can differ: a reply of an alert run in a thread recorded with no source, and a thread delivery of an
+alert run, are stored under another source and relayed with `a2a-alert`. So an absent field does
+not say that the report is no alert run's. A reader frames the text the same
+way with or without it; the hermes-bridge writes it on the log line of the attach. A click on a choice button that
 opens a turn in a chat thread carries the report kept as the message the click was made on, or no
 part, whatever the thread's newest is, on either route; the gateway reads its memory alone for
-such a click, since a stored report names no message. A click through the inject door names a
+the report of such a click. A stored report names the message of its post, and the gateway reads
+that name only for the check of a click with the `newestOnly` mark (`spec-chatops-gateway.md`,
+"Proactive posts"). A click through the inject door names a
 root (`replyTo`, which the door sets from the clicked planted report) and carries the report
 kept on that root. With no report kept as that message, a click whose
-text is a fixed option reply opens a turn on the platform route alone: the turn carries no part, and
+text is a fixed option reply opens a turn, after that check, on the platform route alone: the turn carries no part, and
 the bridge looks the report up; with none stored for the thread the turn carries the fixed option
 reply alone. On the session route the gateway opens no turn for that click and says so in the thread
 (`spec-chatops-gateway.md`, "Proactive posts"): it opens the turn of an option click there only
@@ -1208,7 +1221,8 @@ the text as it frames a report it looked up, untrusted and ahead of the words, a
 (`a2a/docs/hermes-bridge.md`); the a2a-worker (the session route) frames it the same way
 (`lib.FrameReport`) on the task's opening prompt. `text` is at most 64 KiB
 (`lib.PushedReportTextCap`), cut by the gateway with a note; a part with no text, text past the cap,
-a task id that is not a subject token, or a second part is ignored (`lib.PushedReportOf`) and the
+a task id that is not a subject token, an incident source that is not one of the gateway's
+(`lib.ValidKeptIncidentSource`), or a second part is ignored (`lib.PushedReportOf`) and the
 bridge looks the report up instead, while the worker, which has no lookup, runs the turn on the
 words alone. Only the gateway writes it; it is the gateway's own relay, not the sender's text.
 

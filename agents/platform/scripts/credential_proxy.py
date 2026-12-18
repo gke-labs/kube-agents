@@ -1920,7 +1920,9 @@ TOOL_EXECUTION_AUDIT_EVENT = "tool_execution_audit"
 # says the read was forwarded, and the upstream's HTTP status is beside it.
 # The version-control route, the MCP relay, the audit-report store and the
 # schedule tool's route use them too, each for its own outcomes
-# (VCS_AUDIT_STATUSES, `audit_report_audit_status`, SCHEDULE_AUDIT_REFUSAL_RULES).
+# (VCS_AUDIT_STATUSES, `audit_report_audit_status`, SCHEDULE_AUDIT_REFUSAL_RULES),
+# and the refusal line of a task credential's route list is `blocked`
+# (ROUTE_POLICY_AUDIT_TOOL).
 AUDIT_STATUS_STARTED = "started"
 AUDIT_STATUS_COMPLETED = "completed"
 AUDIT_STATUS_BLOCKED = "blocked"
@@ -1949,7 +1951,8 @@ AUDIT_STATUS_BUSY = "busy"
 # started, the trigger's name and its origin. Each value is a claim of the
 # caller's verified task credential, never a value of the request. The exec
 # route, the Cloud API relay, the version-control route, the MCP relay, the
-# audit-report store and the schedule tool's route write them. A caller with
+# audit-report store and the schedule tool's route write them, and so does the
+# refusal line of a task credential's route list. A caller with
 # no task gets none: one with no credential, and one whose credential is
 # claims-only, which ProfileTaskGate.admit admits as no task.
 TASK_AUDIT_TASK_KEY = "task"
@@ -1958,6 +1961,12 @@ TASK_AUDIT_PROFILE_KEY = "profile"
 TASK_AUDIT_TIER_KEY = "tier"
 TASK_AUDIT_TRIGGER_KEY = "trigger"
 TASK_AUDIT_TRIGGER_ORIGIN_KEY = "triggerOrigin"
+# The end of the line of a request that stalled before its response
+# (`_log_socket_timeout`), for a caller with a verified task: the
+# task, under the name it has in an audit record. A log line, and no record.
+# The task is the last word of the line; the request line before it is caller
+# text.
+STALLED_REQUEST_TASK_SUFFIX = f" {TASK_AUDIT_TASK_KEY}=%s"
 # The version-control route's audit vocabulary: one record for each request,
 # written after the dispatch answered. The tool is one fixed word, the
 # subcommand is the verb's label (`_vcs_verb_label`), and the status is the
@@ -1991,6 +2000,11 @@ SCHEDULE_AUDIT_TOOL = "schedule"
 SCHEDULE_AUDIT_REFUSAL_RULES = frozenset(
     {schedule_tool.RULE_NOT_AVAILABLE, schedule_tool.RULE_TOOL, schedule_tool.RULE_METHOD, schedule_tool.RULE_UNREADABLE}
 )
+# The audit vocabulary of a request that the route list of a verified task
+# credential refuses (`_admit_task`): the tool is one fixed word, and the
+# subcommand is LABEL_OTHER, since the request reaches no route. The record is
+# `blocked` and names the rule of the list.
+ROUTE_POLICY_AUDIT_TOOL = "route-policy"
 # The broker's record of a profile task's version-control write: one log line
 # for each write verb of PROFILE_PERMIT_GATED_VCS_VERBS that succeeds, with these
 # fields in its `audit` mapping (`profile_write_record`). It is a log line and
@@ -3492,7 +3506,9 @@ def vcs_snapshot_is_managed_only(role: str, verb: str) -> bool:
     for two roles: it refuses a ``snapshot`` whose source is outside the host
     table, and it sends the rest on the resolve path, where the project gate
     answers for a project repository (``project_read_refusal``) and the
-    managed list for each other one. The two roles are the curator, whose
+    managed list for each other one. It also hands the verb the roles that
+    it admits the caller for (``_held_snapshot_roles``), and the verb holds
+    its own role read to them. The two roles are the curator, whose
     rule this is, and the profile role. The answer is no for each other role,
     and for each other verb whatever the role, so a role-selected verb that is
     added later is not held by this answer. ``_validate_role_vcs_verbs`` asks
@@ -6121,7 +6137,8 @@ def repository_role(repository: str, forge: providers.Forge | None = None) -> st
     project_read_refusal, whatever else lists it. Then managed wins. A repository in both lists is one the install writes to, and
     the write path must see it exactly as it would without the second entry.
     Consulted by the vcs `snapshot` verb to decide what credential a clone
-    gets, and by nothing that gates a write:
+    gets (and, for a caller that the dispatch holds the verb for, whether
+    the verb serves the repository), and by nothing that gates a write:
     `repository_is_managed` stays the only question `commit`, `push`, the API
     routes and the refresh route ask, and `ROLE_CONTEXT` is not an answer any
     of them accepts.
@@ -13666,6 +13683,33 @@ FORGE_WRITE_TOKEN_REUSE_SECONDS = 30 * 60
 # otherwise push the one line that says what happened out of the log.
 FORGE_HELPER_LOG_DETAIL_CHARS = 1000
 
+# Which step of a mint failed, by the helper's exit code: no Google identity
+# token, no HTTP answer from the token minter, a 4xx answer from it. Read from
+# the exit code and never from the helper's text, which carries the minter's
+# answer. A timeout, a 5xx answer after the helper's retries and every other
+# exit code are FORGE_HELPER_FAILURE_UNKNOWN. The numbers are
+# `github_token_refresh.EXIT_NO_IDENTITY`, `EXIT_MINTER_UNREACHABLE` and
+# `EXIT_MINTER_REFUSED`, kept in step by test for FORGE_READ_ONLY_FLAG's
+# reason; the helper of another forge that ends with one of them gets its
+# class. The class is the field FORGE_HELPER_FAILURE_CLASS_KEY of the broker's
+# log line, whose message stays as its readers match it, and the attribute
+# `failure_class` of the exception; no response carries it.
+FORGE_HELPER_FAILURE_CLASSES = {
+    3: "no-identity",
+    4: "minter-unreachable",
+    5: "minter-refused",
+}
+FORGE_HELPER_FAILURE_UNKNOWN = "unknown"
+FORGE_HELPER_FAILURE_CLASS_KEY = "failure_class"
+
+# The flag with which the broker asks a helper for those exit codes, the first
+# argument of each run. A helper ends with them only when asked, so the status
+# of a run that the broker did not start (the shell sandbox, the gateway's
+# forward) stays as it was. `github_token_refresh.CLASS_EXIT_CODES_FLAG` is the
+# same string, kept in step by test for FORGE_READ_ONLY_FLAG's reason; the
+# helper of another forge takes the flag too.
+FORGE_CLASS_EXIT_CODES_FLAG = "--class-exit-codes"
+
 # What may be spliced into that filename. Closed, anchored and lowercase: a
 # provider name reaching a path is the one place a forge's own string could
 # become a directory traversal.
@@ -17478,22 +17522,38 @@ class CommandExecutor:
         mint, one per clone, asks for no such line. Redacted before it is
         bounded, so a token cut in half by the slice is not what survives.
         `action` names the operation in the log line and the exception.
+
+        The helper is asked for its class exit codes
+        (FORGE_CLASS_EXIT_CODES_FLAG). A failure's class
+        (FORGE_HELPER_FAILURE_CLASSES) is a field of the log
+        line, beside a message that reads as before, and is on the exception
+        as `failure_class`, so the failure memo of `_refresh_under_lock` hands
+        it on with the failure. The exception's type and text are the same
+        for every class: both reach responses.
         """
         if not helper.is_file():
             raise RuntimeError(f"no credential refresh helper for {provider}")
-        result = self.execute_internal([str(helper), *arguments])
+        result = self.execute_internal([str(helper), FORGE_CLASS_EXIT_CODES_FLAG, *arguments])
         detail = redact_credentials(result.stderr.strip())[-FORGE_HELPER_LOG_DETAIL_CHARS:]
         if result.exit_code != 0:
+            failure_class = FORGE_HELPER_FAILURE_CLASSES.get(
+                result.exit_code, FORGE_HELPER_FAILURE_UNKNOWN
+            )
             LOGGER.warning(
                 "%s %s exited %d%s",
                 provider,
                 action,
                 result.exit_code,
                 f": {detail}" if detail else "",
+                extra={AUDIT_EXTRA_KEY: {FORGE_HELPER_FAILURE_CLASS_KEY: failure_class}},
             )
-            if result.timed_out:
-                raise TimeoutError(f"{action} timed out")
-            raise RuntimeError(f"{action} failed")
+            failure = (
+                TimeoutError(f"{action} timed out")
+                if result.timed_out
+                else RuntimeError(f"{action} failed")
+            )
+            failure.failure_class = failure_class
+            raise failure
         if log_success and detail:
             LOGGER.info("%s %s: %s", provider, action, detail)
         return result
@@ -18794,6 +18854,7 @@ def sweep_transport_for(
             max_bytes=executor.max_output_bytes,
             whoami_route=forge.whoami_route,
             whoami_graphql=forge.whoami_graphql,
+            graphql_url=getattr(forge, "graphql_url", ""),
             opener=opener,
             outer_deadline=executor.request_deadline,
             ca_file=forge.ca_file,
@@ -19182,7 +19243,9 @@ def _log_socket_timeout(handler: BaseHTTPRequestHandler, message: str, args: tup
     the response is cut, and the warning says so and names the request.
     Otherwise a request, or part of one, arrived and stalled
     before its response was on the wire; it went unanswered, and is a warning
-    naming it, with the bytes of it that arrived. requestline is the stdlib's
+    naming it, with the bytes of it that arrived, and with the task of a
+    caller with a verified task (task_audit_keys;
+    STALLED_REQUEST_TASK_SUFFIX). requestline is the stdlib's
     copy of the request line, caller text, sanitised as log_message sanitises
     it, and empty when the stall came inside the line: the credentialed
     handler clears it before each request line is read, since the stdlib
@@ -19202,11 +19265,13 @@ def _log_socket_timeout(handler: BaseHTTPRequestHandler, message: str, args: tup
             kind,
         )
     elif getattr(handler, "raw_requestline", b"") or received:
+        task = task_audit_keys(getattr(handler, "principal", None)).get(TASK_AUDIT_TASK_KEY, "")
         LOGGER.warning(
-            "request stalled before its response requestline=%s received_bytes=%d type=%s",
+            "request stalled before its response requestline=%s received_bytes=%d type=%s%s",
             *_sanitized_log_args((getattr(handler, "requestline", ""),)),
             received,
             kind,
+            STALLED_REQUEST_TASK_SUFFIX % task if task else "",
         )
     else:
         LOGGER.debug("connection closed idle type=%s", kind)
@@ -21190,7 +21255,9 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         A repository-read credential likewise to REPO_READ_CREDENTIAL_ROUTES,
         with ``caller.repo-read-credential-route``, and a credential with a
         namespace target to NAMESPACE_CREDENTIAL_ROUTES, with
-        ``caller.namespace-credential-route``.
+        ``caller.namespace-credential-route``. The line of each of these three
+        refusals carries the tool-execution audit mapping with the rule and
+        the task keys of the credential (`_route_policy_audit`).
         """
         values = self.headers.get_all(TASK_CREDENTIAL_HEADER) or []
         try:
@@ -21237,6 +21304,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 _sanitize_for_logging(self.command),
                 _sanitize_for_logging(self.path),
                 _sanitize_for_logging(self.principal.describe(), max_length=PRINCIPAL_LOG_LENGTH),
+                extra=self._route_policy_audit(RULE_REPORT_CREDENTIAL_ROUTE),
             )
             self._json(
                 HTTPStatus.FORBIDDEN,
@@ -21256,6 +21324,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 _sanitize_for_logging(self.command),
                 _sanitize_for_logging(self.path),
                 _sanitize_for_logging(self.principal.describe(), max_length=PRINCIPAL_LOG_LENGTH),
+                extra=self._route_policy_audit(RULE_REPO_READ_CREDENTIAL_ROUTE),
             )
             self._json(
                 HTTPStatus.FORBIDDEN,
@@ -21276,6 +21345,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 _sanitize_for_logging(self.command),
                 _sanitize_for_logging(self.path),
                 _sanitize_for_logging(self.principal.describe(), max_length=PRINCIPAL_LOG_LENGTH),
+                extra=self._route_policy_audit(RULE_NAMESPACE_CREDENTIAL_ROUTE),
             )
             self._json(
                 HTTPStatus.FORBIDDEN,
@@ -21424,6 +21494,24 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         self._json(HTTPStatus.OK, {PROFILE_IDENTITY_MANAGED_KEY: names})
         return TOOL_STATUS_SUCCESS
 
+    def _project_read_rule(self, verb: str, role: Any) -> str | None:
+        """project_read_refusal for this request's caller: the rule it breaks, or None."""
+        task = getattr(self.principal, "task", None) if role == CALLER_ROLE_PROFILE else None
+        profile = getattr(task, "profile", None) if task is not None else None
+        return project_read_refusal(role, profile, self.planner_profile, verb)
+
+    def _held_snapshot_roles(self, verb: str, role: Any) -> frozenset[str]:
+        """The repository roles that the dispatch admits a held `snapshot` for.
+
+        For a role that vcs_snapshot_is_managed_only names: managed, and
+        project when project_read_refusal admits the caller. The verb reads
+        the role again to choose its credential, and it is held there to this
+        set (`VcsBroker.snapshot`).
+        """
+        if self._project_read_rule(verb, role) is None:
+            return frozenset({ROLE_MANAGED, ROLE_PROJECT})
+        return frozenset({ROLE_MANAGED})
+
     def _project_repository_answer(
         self, verb: str, role: Any, repository: str, forge: Any, role_selected: bool = False
     ) -> str | None:
@@ -21457,10 +21545,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 {"error": "the repository lists could not be read", "code": "REPOSITORY_LISTS_UNAVAILABLE"},
             )
             return TOOL_STATUS_ERROR
-        principal = self.principal
-        task = getattr(principal, "task", None) if role == CALLER_ROLE_PROFILE else None
-        profile = getattr(task, "profile", None) if task is not None else None
-        rule = project_read_refusal(role, profile, self.planner_profile, verb)
+        rule = self._project_read_rule(verb, role)
         if rule is None:
             return PROJECT_ADMITTED
         LOGGER.info("vcs %s refused on a project repository rule=%s", verb, rule)
@@ -21801,6 +21886,10 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         )
         record.update(task_audit_keys(principal))
         return {AUDIT_EXTRA_KEY: record}
+
+    def _route_policy_audit(self, rule: str) -> dict[str, Any]:
+        """The `extra` of the record of a request that a credential's route list refuses: blocked, with ``rule`` and the task keys."""
+        return self._task_audit(AUDIT_STATUS_BLOCKED, str(uuid.uuid4()), ROUTE_POLICY_AUDIT_TOOL, LABEL_OTHER, rule=rule)
 
     def _audit_report_audit(self, status_word: str) -> dict[str, Any]:
         """The `extra` of a store request's audit record: its own request id and closed labels alone."""
@@ -24032,7 +24121,9 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         of the message, and the passthrough of status and body, with
         `tools/list` cut down to the table. Two audit lines per request, as the
         Cloud API relay writes them: one before the decision and one verdict
-        (rejected, blocked, completed for a forwarded answer, or failed). Each
+        (rejected, blocked, completed for a forwarded answer, failed, or
+        abandoned for a body that stalls past the read deadline or a
+        connection that resets). Each
         carries the tool-execution audit mapping with the caller's task keys
         (`_task_audit`), under MCP_RELAY_AUDIT_TOOL and the server's name when
         the table has it, else LABEL_OTHER. The lines that count a redacted or
@@ -24087,7 +24178,18 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 {"error": "MCP request is empty or exceeds the configured size limit"},
             )
             return
-        message = mcp_policy.parse(self.rfile.read(content_length))
+        try:
+            raw = self.rfile.read(content_length)
+        except OSError:
+            # The body stalled past the request's read deadline, or the peer
+            # reset. The connection is the server's to close; the request
+            # gets its verdict record.
+            LOGGER.warning(
+                "mcp abandoned request_id=%s reason=body", request_id,
+                extra=audit(AUDIT_STATUS_ABANDONED),
+            )
+            raise
+        message = mcp_policy.parse(raw)
         decision, offered = mcp_relay_decision(principal, server_name, message)
         if decision.allowed:
             decision = self._mcp_exclusion_decision(server_name, message) or decision
@@ -25512,6 +25614,9 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                             },
                         )
                         return TOOL_STATUS_BLOCKED
+                    # The verb reads the role again to choose its credential:
+                    # it holds that read to the roles this caller is admitted for.
+                    route = functools.partial(route, held_to=self._held_snapshot_roles(verb, role))
                 # `proposal-listing` with no repository answers every managed
                 # repository's kept listing from memory: the names are the
                 # broker's own managed list, no repository is resolved and no
