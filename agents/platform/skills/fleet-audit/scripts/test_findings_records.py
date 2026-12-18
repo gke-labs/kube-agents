@@ -293,6 +293,103 @@ class RecordsTest(unittest.TestCase):
         self.assertEqual(rc, 0, err)
         self.assertIn({"cluster": "dr-west", "reason": "control plane unreachable"}, json.loads(out.read_text())["scope"]["skipped"])
 
+    # assemble --workspace (#10462)
+
+    def gitops_checkout(self):
+        return git_checkout(self.dir / "gitops", {
+            "clusters/prod-a/apps/payments/deploy.yaml": (
+                "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: api\n  namespace: payments\n"
+            ),
+            "clusters/prod-a/apps/payments/service.yaml": (
+                "apiVersion: v1\nkind: Service\nmetadata:\n  name: api\n  namespace: payments\n"
+            ),
+        })
+
+    def assemble_ws(self, pairs, workspace):
+        out = self.dir / "findings.json"
+        argv = ["assemble", "--audit", AUDIT, "--out", str(out), "--overwrite"]
+        for name, f in pairs:
+            argv += ["--record-file", f"{name}={f}"]
+        if workspace is not None:
+            argv += ["--workspace", str(workspace)]
+        rc, stdout, err = self.run_cmd(argv)
+        return rc, out, stdout, err
+
+    def workload_finding(self, cluster):
+        out = finding(cluster)
+        out.update(check="privileged-container", object="Deployment/api", title="Privileged container")
+        return out
+
+    def located(self, out):
+        return {f["object"] + "@" + f["cluster"]: f.get(audit_report.LOCATION_KEY) for f in json.loads(out.read_text())["findings"]}
+
+    def test_assemble_workspace_writes_where_the_checkout_declares_each_finding(self):
+        a_name, b_name = "acme-prod/us-east1/prod-a", "acme-prod/us-east1/prod-b"
+        a = self.child_result(a_name, [self.workload_finding(a_name), finding(a_name)])
+        b = self.child_result(b_name, [finding(b_name, "web")])
+        rc, out, stdout, err = self.assemble_ws([(a_name, a), (b_name, b)], self.gitops_checkout())
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(stdout, "")
+        located = self.located(out)
+        directory = {"path": "clusters/prod-a/apps/payments", "source": "sibling"}
+        # The Deployment's own file, and the directory a new object goes in.
+        self.assertEqual(located[f"Deployment/api@{a_name}"], {
+            "declaration": {"path": "clusters/prod-a/apps/payments/deploy.yaml", "directory": "clusters/prod-a/apps/payments"},
+            "namespace_directory": directory,
+        })
+        # An undeclared Namespace still gets the directory its new policy belongs in.
+        self.assertEqual(located[f"Namespace/payments@{a_name}"], {"namespace_directory": directory})
+        # A cluster the repository has no tree for gets nothing.
+        self.assertIsNone(located[f"Namespace/web@{b_name}"])
+        self.assertIn("2 finding(s) carry where", err)
+        audit_report.check_assembled(str(out))
+
+    def test_a_childs_record_carrying_a_location_does_not_get_it_through(self):
+        name = "acme-prod/us-east1/prod-a"
+        forged = finding(name, "web")
+        forged[audit_report.LOCATION_KEY] = {"declaration": {"path": "clusters/prod-a/forged.yaml", "directory": "clusters/prod-a"}}
+        a = self.child_result(name, [forged])
+        for workspace in (None, self.gitops_checkout()):
+            with self.subTest(workspace=workspace):
+                rc, out, _, err = self.assemble_ws([(name, a)], workspace)
+                self.assertEqual(rc, 0, err)
+                # Without a checkout nothing; with one, only what the checkout says.
+                expected = None if workspace is None else {
+                    "namespace_directory": {"path": "clusters/prod-a/apps/payments", "source": "cluster"}}
+                self.assertEqual(self.located(out)[f"Namespace/web@{name}"], expected)
+                self.assertNotIn("forged.yaml", out.read_text())
+                self.assertIn(f"{audit_report.LOCATION_KEY} was dropped", err)
+
+    def test_an_unusable_workspace_prints_a_gap_line_and_annotates_nothing(self):
+        name = "acme-prod/us-east1/prod-a"
+        a = self.child_result(name, [self.workload_finding(name)])
+        plain = self.dir / "plain"
+        (plain / "clusters/prod-a").mkdir(parents=True)
+        (plain / "clusters/prod-a/deploy.yaml").write_text(
+            "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: api\n  namespace: payments\n", encoding="utf-8")
+        for workspace in (plain, self.dir / "missing"):
+            with self.subTest(workspace=workspace):
+                rc, out, stdout, err = self.assemble_ws([(name, a)], workspace)
+                self.assertEqual(rc, 0, err)
+                self.assertEqual(stdout, f"no candidate will carry a declaration: --workspace {workspace} is not a git checkout\n")
+                self.assertIsNone(self.located(out)[f"Deployment/api@{name}"])
+
+    def test_the_digest_covers_the_locations(self):
+        name = "acme-prod/us-east1/prod-a"
+        a = self.child_result(name, [self.workload_finding(name)])
+        _, out, _, _ = self.assemble_ws([(name, a)], self.gitops_checkout())
+        args = argparse.Namespace(findings_file=str(out), assembled=True, dry_run=True, store_only=False, scheduled=False, no_promote=False)
+        sentinel = RuntimeError("reached load_findings")
+        with mock.patch.object(audit_report, "run_started_iso", return_value=None), \
+                mock.patch.object(audit_report, "load_findings", side_effect=sentinel):
+            with self.assertRaises(RuntimeError) as caught:
+                audit_report._finish(args, AUDIT)
+            self.assertIs(caught.exception, sentinel)
+            # A location edited after assemble is refused like any other edit.
+            out.write_text(out.read_text().replace("deploy.yaml", "other.yaml"), encoding="utf-8")
+            with self.assertRaisesRegex(audit_report.ValidationError, "changed after `assemble` or `fill`"):
+                audit_report._finish(args, AUDIT)
+
     # fill
 
     def test_fill_writes_one_recommendation_per_call_and_keeps_the_digest(self):

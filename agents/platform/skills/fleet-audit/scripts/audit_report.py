@@ -23870,6 +23870,18 @@ WORKSPACE_MAX_BYTES = 128 << 20
 # raises it, named in the gap line as collect.py's `broker_mirror` names it.
 CLONE_TOO_LARGE_CODE = "CLONE_TOO_LARGE"
 BROKER_MAX_CLONE_BYTES_ENV = "CREDENTIAL_PROXY_MAX_CLONE_BYTES"
+# The key `assemble --workspace` writes on a finding of the assembled document:
+# where the parent's own checkout declares the finding's object
+# (`declaration`) and where a new object for its namespace belongs
+# (`namespace_directory`), each as the collector's candidate carries it. Only
+# `assemble` writes it, before the digest: a child's record that carries it
+# has it dropped, and `finish` reads it only from a document `--assembled`
+# vouches for.
+LOCATION_KEY = "gitops_location"
+LOCATION_DROPPED_TEXT = (
+    "a finding's {key} was dropped: only the parent's own checkout (`assemble --workspace`) writes it"
+)
+WORKSPACE_NOT_A_CHECKOUT_WHY = "--workspace {path} is not a git checkout"
 WORKSPACE_OVERSIZED_WHY = (
     "the checkout of {repo} is {size} bytes, over WORKSPACE_MAX_BYTES ({limit} bytes); it was removed "
     f"(the broker's own limit is {BROKER_MAX_CLONE_BYTES_ENV})"
@@ -24180,6 +24192,9 @@ def assemble_document(
         if record is None:
             refused.append(f"{path}: {reason[:RECORD_REASON_CHARS]}")
             continue
+        for finding in record["findings"]:
+            if isinstance(finding, dict) and finding.pop(LOCATION_KEY, None) is not None:
+                refused.append(f"{path}: {LOCATION_DROPPED_TEXT.format(key=LOCATION_KEY)}")
         accepted.append((path, names[0], record))
     for _, _, record in accepted:
         for part in RECORD_PARTS:
@@ -24520,6 +24535,61 @@ def _record_and_seal_from_manifest(args: argparse.Namespace, audit_id: str) -> N
     sys.stdout.write(line + "\n")
 
 
+def _collect_module():
+    """collect.py beside this file, imported on first use, as `_manifest_delta` is."""
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import collect
+
+    return collect
+
+
+def annotate_locations(document: dict, workspace: str) -> tuple[int, str]:
+    """Write LOCATION_KEY on each finding of `document` whose object the
+    checkout at `workspace` declares, in place, with the collector's own
+    indexes. The count annotated, and why nothing was when the checkout
+    can't be used.
+
+    `declaration` and `namespace_directory` are computed as collect.py's
+    `emit()` computes them, keyed by the cluster's GKE name (the last segment
+    of `<project>/<location>/<cluster>`), which is what the repository's
+    `clusters/<name>/` tree is named for. `release_declaration` and
+    `reconciler` are left out: each needs a fact only the cluster shows (the
+    release that installed the workload, the controller holding its spec),
+    and a finding in a record carries neither.
+    """
+    root = Path(workspace)
+    if not (root / GIT_DIR_NAME).exists():
+        return 0, WORKSPACE_NOT_A_CHECKOUT_WHY.format(path=workspace)
+    try:
+        collect = _collect_module()
+    except Exception as exc:  # noqa: BLE001 -- the locations are optional; the document is not
+        return 0, f"collect.py's indexes could not be imported ({type(exc).__name__}: {exc})"
+    declarations = collect.workload_declarations(root)
+    releases = collect.release_declarations(root)
+    namespaces = collect.namespace_directories(declarations, releases, root)
+    annotated = 0
+    for finding in document.get("findings") or []:
+        if not isinstance(finding, dict):
+            continue
+        cluster, namespace, obj = (finding.get(field) for field in ("cluster", "namespace", "object"))
+        if not all(isinstance(value, str) and value for value in (cluster, namespace, obj)):
+            continue
+        name = cluster.rsplit(QUALIFIED_TARGET_SEPARATOR, 1)[-1]
+        location = {}
+        declaration = collect.declaration_for(declarations, name, namespace, obj)
+        if declaration:
+            location["declaration"] = declaration
+        directory = namespaces.get((name, namespace)) or namespaces.get((name, collect.NAMESPACE_KEY_ANY))
+        if directory:
+            location["namespace_directory"] = directory
+        if location:
+            finding[LOCATION_KEY] = location
+            annotated += 1
+    return annotated, ""
+
+
 def handle_assemble(args: argparse.Namespace) -> None:
     """Write the findings document from the children's sealed records, or
     from a collector manifest, and its digest beside it."""
@@ -24560,6 +24630,16 @@ def handle_assemble(args: argparse.Namespace) -> None:
                 results.append((target, path, f"(unreadable: {exc})"))
         document, refused = assemble_document(results, own, audit_id)
     add_listing_unavailable(document, unlisted, more)
+    # Before the digest is written, so `finish --assembled` vouches for the
+    # locations as for the rest of the document.
+    if args.workspace:
+        annotated, why = annotate_locations(document, args.workspace)
+        if why:
+            line = WORKSPACE_GAP.format(why=why)
+            log(f"assemble: {line}")
+            sys.stdout.write(line + "\n")
+        else:
+            log(f"assemble: {annotated} finding(s) carry where {args.workspace} declares them.")
     for line in refused:
         log(f"assemble: {line}" if line.startswith("--own-records") else f"assemble: refused {line}")
     validate_findings(_with_pending_recommendations(document), audit_id)
@@ -30314,6 +30394,13 @@ def build_parser() -> argparse.ArgumentParser:
         "named in the gap beside the --listing-unavailable projects.",
     )
     assemble_parser.add_argument("--own-records", metavar="PATH", help="The parent's own working record (skipped, declared, resolved, searched), built with `record`.")
+    assemble_parser.add_argument(
+        "--workspace",
+        metavar="PATH",
+        help="The checkout `workspace` printed (#10462): each finding whose object it declares gets "
+        f"`{LOCATION_KEY}`, which `finish` turns into the manual remediation's location note. Pass "
+        "nothing when `workspace` printed a gap line.",
+    )
     assemble_parser.add_argument("--out", default=None, help="Write here rather than to the run's findings path.")
     assemble_parser.add_argument("--overwrite", action="store_true", help="Replace an assembled document whose recommendations `fill` already wrote.")
 
