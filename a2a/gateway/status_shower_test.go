@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
 	"github.com/gke-labs/kube-agents/a2a/lib/chatmsg"
@@ -323,14 +324,381 @@ func TestAPlatformChildGetsNoLineOnAStatusShowingBackend(t *testing.T) {
 		ref, ok := rec.TaskRefFor(rec.ActiveTask.TaskID)
 		return ok && ref.Role == taskRoleWake
 	})
-	for _, p := range r.adapter.postTexts() {
-		if strings.Contains(p, "submitted") {
-			t.Fatalf("posts = %q, want no line for a platform child", r.adapter.postTexts())
+	// The session turn's own line (sessionTurnKeepsLine) is the one line:
+	// the child posts none and no edit lands on any other message.
+	line := r.adapter.postsContaining("submitted")
+	if len(line) != 1 {
+		t.Fatalf("posts = %q, want the session turn's line alone, none for a platform child", r.adapter.postTexts())
+	}
+	for _, e := range r.adapter.editsCopy() {
+		if e.MessageID != line[0].MessageID {
+			t.Fatalf("edit %q on %s, want edits on the session turn's line %s alone", e.Text, e.MessageID, line[0].MessageID)
 		}
 	}
-	for _, e := range r.adapter.editTexts() {
-		if strings.Contains(e, "working") {
-			t.Fatalf("edits = %q, want no line for a platform child", r.adapter.editTexts())
+}
+
+// postsContaining is every post whose text contains needle, in order.
+func (a *fakeAdapter) postsContaining(needle string) []fakePost {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	var out []fakePost
+	for _, p := range a.posts {
+		if strings.Contains(p.Text, needle) {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// editsCopy is every edit the adapter received, in order.
+func (a *fakeAdapter) editsCopy() []fakePost {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return append([]fakePost(nil), a.edits...)
+}
+
+// A turn on the conversation's own session pod keeps its rolling line on a
+// backend that shows task status itself (#10339): it is posted before the
+// submission reaches the bus, so the room sees the ask taken while the
+// session reads, moves with the turn's events, and closes to the bare mark
+// once the answer posts. The answer is posted once, below the line, and the
+// line is edited in place, never posted again.
+func TestASessionTurnKeepsItsLineOnAStatusShowingBackend(t *testing.T) {
+	t.Parallel()
+	r, spawn := statusShowingProfileRig(t)
+	ctx := context.Background()
+	exec, _, _ := sessionTurn(t, r, spawn, "discord:g1/t-session-line", "is prod safe to upgrade?")
+	// On the room before the session's first event: sessionTurn returns once
+	// the submission is on the bus, and the line is posted before that.
+	line := r.adapter.postsContaining("⏳ submitted…")
+	if len(line) != 1 {
+		t.Fatalf("posts = %q, want the session turn's line posted as it started", r.adapter.postTexts())
+	}
+	id := line[0].MessageID
+	waitFor(t, "the session turn's line at working", func() bool {
+		for _, e := range r.adapter.editsOf(id) {
+			if strings.Contains(e, "working") {
+				return true
+			}
+		}
+		return false
+	})
+	if err := exec.PublishArtifact(ctx, lib.Artifact{Name: lib.ArtifactResult, Parts: []lib.Part{{Kind: "text", Text: "prod is safe to upgrade"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := exec.PublishStatus(ctx, lib.StateCompleted, true); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the line closed to the bare mark", func() bool {
+		return slices.Contains(r.adapter.editsOf(id), lineDoneMark)
+	})
+	if answers := r.adapter.postsContaining("prod is safe to upgrade"); len(answers) != 1 || answers[0].MessageID == id {
+		t.Fatalf("posts = %q, want the answer posted once, apart from the line", r.adapter.postTexts())
+	}
+	if posts := r.adapter.postTexts(); len(posts) != 2 {
+		t.Fatalf("posts = %q, want the line and the answer alone", posts)
+	}
+	for _, e := range r.adapter.editsCopy() {
+		if e.MessageID != id || strings.Contains(e.Text, "completed") {
+			t.Fatalf("edits = %q, want edits on the line alone, closed to %q", r.adapter.editTexts(), lineDoneMark)
+		}
+	}
+}
+
+// A session turn that delegates to a profile closes its line to the bare
+// mark when it ends, and the child posts a line of its own, so its hand-off
+// line ("delegated to prod-east") still isn't posted (handOffOnly, #8908).
+func TestASessionTurnsLineClosesWhenItDelegatesOnAStatusShowingBackend(t *testing.T) {
+	t.Parallel()
+	r, spawn := statusShowingProfileRig(t)
+	ctx := context.Background()
+	exec, _, _ := sessionTurn(t, r, spawn, "discord:g1/t-session-handoff", "is prod safe to upgrade?")
+	line := r.adapter.postsContaining("⏳ submitted…")
+	if len(line) != 1 {
+		t.Fatalf("posts = %q, want the session turn's line", r.adapter.postTexts())
+	}
+	id := line[0].MessageID
+	if err := exec.PublishArtifact(ctx, delegateArtifactWithParameters(t, "prod-east", "check prod's upgrade", targetParams("p1", "us-east1", "prod"))); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the child's line", postedContaining(r, "(delegated to prod-east)"))
+	if err := exec.PublishArtifact(ctx, lib.Artifact{ArtifactID: "a-r", Name: lib.ArtifactResult, Parts: []lib.Part{{Kind: "text", Text: "delegated to prod-east"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := exec.PublishStatus(ctx, lib.StateCompleted, true); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the hand-off line held back", loggedContaining(r, "hand-off line not posted"))
+	waitFor(t, "the session turn's line closed to the bare mark", func() bool {
+		return slices.Contains(r.adapter.editsOf(id), lineDoneMark)
+	})
+	for _, p := range r.adapter.postTexts() {
+		if strings.TrimSpace(p) == "delegated to prod-east" {
+			t.Fatalf("posts = %q, want no hand-off line: the child's line names the delegation", r.adapter.postTexts())
+		}
+	}
+	child := r.adapter.postsContaining("(delegated to prod-east)")
+	if len(child) != 1 || child[0].MessageID == id {
+		t.Fatalf("posts = %q, want one line for the child, apart from the session turn's", r.adapter.postTexts())
+	}
+	for _, e := range r.adapter.editsOf(id) {
+		if strings.Contains(e, "completed") || strings.Contains(e, "delegated") {
+			t.Fatalf("session line edits = %q, want it closed to %q", r.adapter.editsOf(id), lineDoneMark)
+		}
+	}
+}
+
+// Which tasks keep a line as session turns where the backend shows task
+// status itself: a top-level turn on the conversation's own session pod, and
+// nothing else.
+func TestOnlyATurnOnTheOwnSessionPodKeepsASessionLine(t *testing.T) {
+	t.Parallel()
+	route := &profileRoute{Profile: "prod-east"}
+	for _, tc := range []struct {
+		name string
+		ts   taskStart
+		own  bool
+		want bool
+	}{
+		{"a person's turn on the session pod", taskStart{}, true, true},
+		{"a turn to the platform agent", taskStart{}, false, false},
+		{"a top-level profile task", taskStart{Route: route}, false, false},
+		{"a wake", taskStart{Role: taskRoleWake, ParentTaskID: "t-session"}, true, false},
+		{"a child to platform", taskStart{Role: taskRoleChild, ParentTaskID: "t-session"}, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := sessionTurnKeepsLine(tc.ts, tc.own); got != tc.want {
+				t.Fatalf("sessionTurnKeepsLine = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// Under the debug display mode, which a Slack-only install runs (the
+// operator sets the mode only with Google Chat on), a session turn's line
+// still shows its state alone: the session's progress is its model's prose,
+// and the line is edited on a change of state, not on each progress piece.
+func TestASessionTurnsLineShowsNoProgressInDebugMode(t *testing.T) {
+	t.Parallel()
+	r, spawn := statusShowingProfileRig(t)
+	r.g.cfg.DisplayMode = displayModeDebug
+	ctx := context.Background()
+	exec, _, _ := sessionTurn(t, r, spawn, "discord:g1/t-session-debug", "is prod safe to upgrade?")
+	line := r.adapter.postsContaining("⏳ submitted…")
+	if len(line) != 1 {
+		t.Fatalf("posts = %q, want the session turn's line", r.adapter.postTexts())
+	}
+	id := line[0].MessageID
+	waitFor(t, "the line at working", func() bool { return len(r.adapter.editsOf(id)) > 0 })
+	for _, text := range []string{"I'll read the cluster first", "Handing this to the cluster agent"} {
+		if err := exec.PublishArtifact(ctx, lib.Artifact{Name: lib.ArtifactProgress, Parts: []lib.Part{{Kind: "text", Text: text}}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := exec.PublishArtifact(ctx, lib.Artifact{Name: lib.ArtifactResult, Parts: []lib.Part{{Kind: "text", Text: "prod is safe to upgrade"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := exec.PublishStatus(ctx, lib.StateCompleted, true); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the line closed to the bare mark", func() bool {
+		return slices.Contains(r.adapter.editsOf(id), lineDoneMark)
+	})
+	if got, want := r.adapter.editsOf(id), []string{statusLine(lib.StateWorking, ""), lineDoneMark}; !slices.Equal(got, want) {
+		t.Fatalf("line edits = %q, want %q: the state alone, once per change", got, want)
+	}
+}
+
+// sessionLineRig starts a session turn on a status-showing backend and
+// returns its executor and its line's message id.
+func sessionLineRig(t *testing.T, conv string) (*rig, *lib.TaskExecution, string) {
+	t.Helper()
+	r, exec, id, _ := sessionLineRigTask(t, conv)
+	return r, exec, id
+}
+
+// sessionLineRigTask is sessionLineRig with the turn's task id.
+func sessionLineRigTask(t *testing.T, conv string) (*rig, *lib.TaskExecution, string, string) {
+	t.Helper()
+	r, spawn := statusShowingProfileRig(t)
+	exec, origin, _ := sessionTurn(t, r, spawn, conv, "is prod safe to upgrade?")
+	line := r.adapter.postsContaining("⏳ submitted…")
+	if len(line) != 1 {
+		t.Fatalf("posts = %q, want the session turn's line", r.adapter.postTexts())
+	}
+	id := line[0].MessageID
+	waitFor(t, "the line at working", func() bool { return len(r.adapter.editsOf(id)) > 0 })
+	return r, exec, id, origin.TaskID
+}
+
+// A session turn's end that isn't an answer posts its notice on its own, as
+// before the turn had a line, so it notifies (an edit raises none), and the
+// line closes to the end's glyph alone rather than repeating the notice
+// above it.
+func TestASessionTurnsFailureAndRejectionPostTheirNoticeAndCloseTheLineToTheGlyph(t *testing.T) {
+	t.Parallel()
+	for _, state := range []lib.TaskState{lib.StateFailed, lib.StateRejected} {
+		t.Run(string(state), func(t *testing.T) {
+			t.Parallel()
+			r, exec, id := sessionLineRig(t, "discord:g1/t-session-"+string(state))
+			if err := exec.PublishStatus(context.Background(), state, true); err != nil {
+				t.Fatal(err)
+			}
+			notice := terminalNotice(state, "")
+			waitFor(t, "the notice posted", postedContaining(r, notice))
+			waitFor(t, "the line closed to the glyph", func() bool {
+				return slices.Contains(r.adapter.editsOf(id), terminalGlyph(state))
+			})
+			if n := len(r.adapter.postsContaining(notice)); n != 1 {
+				t.Fatalf("posts = %q, want the notice once", r.adapter.postTexts())
+			}
+			for _, e := range r.adapter.editsOf(id) {
+				if strings.Contains(e, string(state)) {
+					t.Fatalf("line edits = %q, want no %s header above the notice", r.adapter.editsOf(id), state)
+				}
+			}
+		})
+	}
+}
+
+// The failure's notice posts whether or not the line's closing edit lands:
+// it never waits on the line.
+func TestASessionTurnsFailureNoticePostsWhenTheLineEditFails(t *testing.T) {
+	t.Parallel()
+	r, exec, id := sessionLineRig(t, "discord:g1/t-session-edit-fails")
+	r.adapter.mu.Lock()
+	r.adapter.failEdits = 1
+	r.adapter.mu.Unlock()
+	if err := exec.PublishStatus(context.Background(), lib.StateFailed, true); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the notice posted", postedContaining(r, terminalNotice(lib.StateFailed, "")))
+	if slices.Contains(r.adapter.editsOf(id), terminalGlyph(lib.StateFailed)) {
+		t.Fatalf("line edits = %q, want the closing edit lost", r.adapter.editsOf(id))
+	}
+}
+
+// A session turn that delegated and then failed closes its line from the
+// parent's entry, where the line moved when the child took the
+// conversation, to the glyph, and posts its notice.
+func TestASessionTurnThatFailsAfterDelegatingClosesItsLineToTheGlyph(t *testing.T) {
+	t.Parallel()
+	r, exec, id := sessionLineRig(t, "discord:g1/t-session-delegated-fails")
+	ctx := context.Background()
+	if err := exec.PublishArtifact(ctx, delegateArtifactWithParameters(t, "prod-east", "check prod", targetParams("p1", "us-east1", "prod"))); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the child's line", postedContaining(r, "(delegated to prod-east)"))
+	if err := exec.PublishStatus(ctx, lib.StateFailed, true); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the notice posted", postedContaining(r, terminalNotice(lib.StateFailed, "")))
+	waitFor(t, "the session line closed to the glyph", func() bool {
+		return slices.Contains(r.adapter.editsOf(id), terminalGlyph(lib.StateFailed))
+	})
+}
+
+// The requester's stop keeps its end: the line closes to "🛑 canceled" and
+// the terminal posts no second "canceled" beside it.
+func TestARequesterStopClosesASessionTurnsLineAsBefore(t *testing.T) {
+	t.Parallel()
+	conv := "discord:g1/t-session-stop"
+	r, exec, id, taskID := sessionLineRigTask(t, conv)
+	r.adapter.inbox <- InboundMessage{Conversation: conv, Kind: "group", AuthorID: "1001", MessageID: "stop-1", Text: "stop"}
+	waitForRecord(t, r, conv, "the turn stopped", func(rec *SessionRecord) bool {
+		ref, ok := rec.TaskRefFor(taskID)
+		return ok && ref.Canceled
+	})
+	if err := exec.PublishStatus(context.Background(), lib.StateCanceled, true); err != nil {
+		t.Fatal(err)
+	}
+	closed := terminalLine(lib.StateCanceled, "")
+	waitFor(t, "the line closed canceled", func() bool {
+		return slices.Contains(r.adapter.editsOf(id), closed)
+	})
+	if got := r.adapter.postsContaining(terminalNotice(lib.StateCanceled, "")); len(got) != 0 {
+		t.Fatalf("posts = %q, want no canceled notice beside the line", r.adapter.postTexts())
+	}
+}
+
+// Past the first-event grace with nothing on its stream (a pod that never
+// started), the never-started notice posts on its own, and a session turn's
+// line closes to its glyph, so no ⏳ is left above it.
+func TestTheGraceClosesASessionTurnsLineToTheGlyph(t *testing.T) {
+	t.Parallel()
+	r, _ := statusShowingProfileRig(t)
+	ctx := context.Background()
+	conv := "discord:g1/t-session-grace"
+	rec := seedTasklessDelegate(t, r, conv, startedNoticeAge)
+	rec.ActiveTask.StatusMsgID = "msg-session-grace"
+	rec.Tasks[0].StartedAt = time.Now().Add(-startedNoticeAge).UTC()
+	rec.Tasks[0].SessionLine = true
+	if err := r.g.reg.Put(ctx, rec); err != nil {
+		t.Fatal(err)
+	}
+	r.g.mu.Lock()
+	r.g.relays["task-never"] = &relayState{}
+	r.g.mu.Unlock()
+	r.g.reapOnce(ctx)
+	if edits := r.adapter.editsOf("msg-session-grace"); !slices.Equal(edits, []string{lineNotStartedMark}) {
+		t.Fatalf("line edits = %q, want the line closed to %q", edits, lineNotStartedMark)
+	}
+	if got := noticePosts(r.adapter, "task-never"); len(got) != 1 {
+		t.Fatalf("posts = %q, want the never-started notice posted once", r.adapter.postTexts())
+	}
+}
+
+// A profile task's line that closes after its own child took the
+// conversation (the line kept on the parent's entry) closes to the bare
+// mark on a backend that shows task status itself, as it does from the
+// active task, not to a "completed" header. A chat thread never reaches
+// this today (a profile child can't delegate while it is itself the
+// thread's live child), so the record is seeded.
+func TestAProfileParentsLineClosesToTheBareMarkOnAStatusShowingBackend(t *testing.T) {
+	t.Parallel()
+	r, _ := statusShowingProfileRig(t)
+	ctx := context.Background()
+	conv := "discord:g1/t-profile-parent-line"
+	note := "(delegated to prod-east)"
+	rec := &SessionRecord{
+		Key: conv, ContextID: "ctx-profile-parent", Kind: "group", LastActivity: time.Now().UTC(),
+		BusSession: "chat-otter-1", Addressee: "prod-west",
+		ActiveTask: &ActiveTask{TaskID: "task-grandchild", CorrelationID: "corr-pp", SubmittedAt: time.Now().UTC()},
+		Tasks: []TaskRef{
+			{ID: "task-session", Addressee: "chat-otter-1", Requester: &TaskRequester{Backend: "discord", Subject: "s"}, Children: []string{"task-pp"}},
+			{ID: "task-pp", Addressee: "prod-east", Tier: "read", Role: taskRoleChild, ParentTaskID: "task-session",
+				StatusMsgID: "msg-pp", LineNote: note, Children: []string{"task-grandchild"}},
+			{ID: "task-grandchild", Addressee: "prod-west", Tier: "read", Role: taskRoleChild, ParentTaskID: "task-pp", Lineless: true},
+		},
+	}
+	if err := r.g.reg.Put(ctx, rec); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.g.reg.IndexTask(ctx, "task-pp", conv); err != nil {
+		t.Fatal(err)
+	}
+	payload, err := messagePayload("compare", "task-pp", rec.ContextID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	origin, err := lib.NewMessageEnvelope(gatewayParty, "task-pp", rec.ContextID, "corr-pp", payload, lib.WithTo(lib.Party{Session: "prod-east"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pexec := r.execFor(t, origin, "prod-east")
+	if err := pexec.PublishArtifact(ctx, lib.Artifact{Name: lib.ArtifactResult, Parts: []lib.Part{{Kind: "text", Text: "prod and west match"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := pexec.PublishStatus(ctx, lib.StateCompleted, true); err != nil {
+		t.Fatal(err)
+	}
+	closed := withLineNote(lineDoneMark, note)
+	waitFor(t, "the profile task's line closed to the bare mark", func() bool {
+		return slices.Contains(r.adapter.editsOf("msg-pp"), closed)
+	})
+	for _, e := range r.adapter.editsOf("msg-pp") {
+		if strings.Contains(e, "completed") {
+			t.Fatalf("line edits = %q, want it closed to %q", r.adapter.editsOf("msg-pp"), closed)
 		}
 	}
 }

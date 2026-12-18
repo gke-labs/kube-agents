@@ -2823,7 +2823,9 @@ func (g *Gateway) healActiveTask(ctx context.Context, rec *SessionRecord) {
 			if healedTask != nil {
 				state = healedTask.State
 			}
-			g.editLine(rec.Key, active.StatusMsgID, withLineNote(terminalLine(state, ""), active.LineNote), "")
+			// The bare mark for a completed task on a backend that shows task
+			// status itself, as the relay closes the line there.
+			g.editLine(rec.Key, active.StatusMsgID, withLineNote(doneTerminalLine(state, "", g.showsTaskStatus(rec.Key)), active.LineNote), "")
 		}
 		g.releaseEndedTask(ctx, rec, active)
 		// The same rule as relayTerminal's, for the same terminal reaching
@@ -4659,6 +4661,18 @@ func childKeepsLine(rec *SessionRecord, ts taskStart) bool {
 	return ok && parent.Tier == ""
 }
 
+// sessionTurnKeepsLine reports whether a task keeps its rolling line on a
+// backend that shows task status itself (StatusShower): a top-level turn on
+// the conversation's own session pod (ownSession), neither a child nor a
+// wake (#10339). The backend's own status is all such a turn shows, and the
+// session posts nothing until its turn ends: an opening turn that reads
+// before it delegates left the room with no reply for most of a minute. A
+// turn to the platform agent keeps the platform's own status, and a wake is
+// left lineless: it follows a child whose line the room has just watched.
+func sessionTurnKeepsLine(ts taskStart, ownSession bool) bool {
+	return ownSession && ts.Role == "" && ts.Route == nil
+}
+
 // startTask opens a turn for a human message, and returns its task id once
 // the submission is on the bus, "" otherwise (startTaskWith).
 func (g *Gateway) startTask(ctx context.Context, rec *SessionRecord, msg InboundMessage, backend, principal string, authority Authority, route *profileRoute) string {
@@ -4949,8 +4963,11 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	// Placeholder first, so the rolling line exists before the first event
 	// can arrive (the demo posts one while the pod cold-starts; same idea).
 	// None on a backend that shows the task's status itself (StatusShower),
-	// except for a task delegated to a profile (childKeepsLine).
-	statusMsgID, lineless := "", g.showsTaskStatus(rec.Key) && !childKeepsLine(rec, ts)
+	// except for a task delegated to a profile (childKeepsLine) and a turn
+	// on the conversation's own session pod (sessionTurnKeepsLine).
+	showsStatus := g.showsTaskStatus(rec.Key)
+	sessionLine := showsStatus && sessionTurnKeepsLine(ts, ownSession)
+	statusMsgID, lineless := "", showsStatus && !childKeepsLine(rec, ts) && !sessionLine
 	// A trigger's conversation has no chat backend: no placeholder there
 	// (unpostableTrigger), for a child or a wake started on its record.
 	if !lineless && !g.unpostableTrigger(rec.Key) {
@@ -5022,6 +5039,7 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	}
 	ref.BatchIndex, ref.Target, ref.BatchRound = ts.BatchIndex, ts.Target, ts.BatchRound
 	ref.Lineless = lineless
+	ref.SessionLine = sessionLine
 	if ts.Role == "" {
 		ref.Request = capAsk(strings.TrimSpace(ts.Text))
 		// The message the chain's mark is drawn on (mark.go).

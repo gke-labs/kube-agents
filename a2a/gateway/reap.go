@@ -29,6 +29,10 @@ const (
 // nobody has spoken since: the task id, the grace, and what the next
 // message will do. Nothing is released here (noticeNoFirstEvent says why),
 // so the line hedges on a start that is merely late.
+// lineNotStartedMark is a session turn's line beside the no-first-event
+// notice (markSessionLineNotStarted): the notice's glyph alone.
+const lineNotStartedMark = "⚠️"
+
 const noFirstEventNotice = "⚠️ task `%s` has produced nothing on its event stream in %s; unless it starts first, your next message here starts a new task instead of going to it"
 
 // reapLoop enforces the idle TTL — a session nobody has written to for the
@@ -800,5 +804,29 @@ func (g *Gateway) noticeNoFirstEvent(ctx context.Context, rec *SessionRecord) {
 	if g.closeWaitingLine(fresh) {
 		return
 	}
+	g.markSessionLineNotStarted(fresh)
 	g.post(fresh.Key, fmt.Sprintf(noFirstEventNotice, active.TaskID, g.cfg.FirstEventGrace))
+}
+
+// markSessionLineNotStarted edits the active task's line to lineNotStartedMark
+// beside the no-first-event notice, which posts on its own so it notifies,
+// when that line is a session turn's on a backend that shows task status
+// itself (fixedStatusLine) and still reads submitted: no ⏳ is left above
+// the notice, and the line doesn't repeat it. As closeWaitingLine does, it
+// marks the line shown, so the relay's own submitted render doesn't replace
+// it, and the task's first event does. Callers hold the conversation's
+// session lock.
+func (g *Gateway) markSessionLineNotStarted(rec *SessionRecord) {
+	active := rec.ActiveTask
+	if active == nil || active.StatusMsgID == "" || active.Detached || active.LineClosed || !g.fixedStatusLine(rec, active.TaskID) {
+		return
+	}
+	rs, still := g.lineStillWaiting(active.TaskID)
+	if !still {
+		return
+	}
+	if g.editLine(rec.Key, active.StatusMsgID, lineNotStartedMark, active.TaskID) {
+		rs.lastLine = lineNotStartedMark
+		rs.busyShown = true
+	}
 }
