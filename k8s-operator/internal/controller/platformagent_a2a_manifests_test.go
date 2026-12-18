@@ -3901,6 +3901,9 @@ func TestGatewayHoldsNoWholesaleJetStreamAPI(t *testing.T) {
 		"$KV.SCHEDULE_PROPOSALS.>",
 		// An event trigger's finished runs.
 		"$KV.EVENT_REPORTS.>",
+		// A schedule's and an event trigger's finished runs' steps.
+		"$KV.SCHEDULED_RUN_STEPS.>",
+		"$KV.EVENT_RUN_STEPS.>",
 		"chat.console.*.out",
 		"chat.notify.reply.agent.>",
 		// The mint, and the whole of it: one token under `root`, which is
@@ -4088,6 +4091,12 @@ func TestGatewayHoldsNoWholesaleJetStreamAPI(t *testing.T) {
 		"$JS.API.DIRECT.GET." + a2aKVStreamPrefix + a2aEventReportsBucket + ".>":      true,
 		"$JS.API.CONSUMER.CREATE." + a2aKVStreamPrefix + a2aEventReportsBucket + ".>": true,
 		"$JS.API.CONSUMER.DELETE." + a2aKVStreamPrefix + a2aEventReportsBucket + ".*": true,
+		// A schedule's and an event trigger's finished runs' steps: bind
+		// and read one record by key, no consumer.
+		"$JS.API.STREAM.INFO." + a2aKVStreamPrefix + a2aScheduledRunStepsBucket:       true,
+		"$JS.API.DIRECT.GET." + a2aKVStreamPrefix + a2aScheduledRunStepsBucket + ".>": true,
+		"$JS.API.STREAM.INFO." + a2aKVStreamPrefix + a2aEventRunStepsBucket:           true,
+		"$JS.API.DIRECT.GET." + a2aKVStreamPrefix + a2aEventRunStepsBucket + ".>":     true,
 		// The bind on its own pre-created relay (#4173), by exact name.
 		"$JS.API.CONSUMER.INFO." + a2aTasksStream + ".gateway-relay": true,
 	}
@@ -4219,7 +4228,7 @@ func TestGatewayGrantNamesTheBucketItsDataPlaneWritesTo(t *testing.T) {
 	grants := a2aGrantSubjects(t, conf, "gateway", "publish")
 
 	known := []string{a2aTasksStream}
-	for _, bucket := range []string{a2aSessionStateBucket, a2aFeedbackBucket, a2aPeopleBucket, a2aScheduledReportsBucket, a2aScheduleThreadsBucket, a2aNotifyThreadsBucket, a2aScheduleProposalsBucket, a2aEventReportsBucket} {
+	for _, bucket := range []string{a2aSessionStateBucket, a2aFeedbackBucket, a2aPeopleBucket, a2aScheduledReportsBucket, a2aScheduleThreadsBucket, a2aNotifyThreadsBucket, a2aScheduleProposalsBucket, a2aEventReportsBucket, a2aScheduledRunStepsBucket, a2aEventRunStepsBucket} {
 		dataPlane := "$KV." + bucket + ".>"
 		if !slices.Contains(grants, dataPlane) {
 			t.Errorf("the gateway's publish list has no %q; its JetStream grants name bucket %q, so the two no longer describe one bucket",
@@ -4741,6 +4750,10 @@ func TestEveryNATSUserGrantIsEnumeratedAndStreamScoped(t *testing.T) {
 				a2aKVStreamPrefix + a2aScheduleProposalsBucket: {"KV", "STREAM.INFO", "DIRECT.GET"},
 				// An event trigger's finished runs: the same five.
 				a2aKVStreamPrefix + a2aEventReportsBucket: {"KV", "STREAM.INFO", "DIRECT.GET", "CONSUMER.CREATE", "CONSUMER.DELETE"},
+				// A schedule's and an event trigger's finished runs'
+				// steps: bind, read by key and write, the same three.
+				a2aKVStreamPrefix + a2aScheduledRunStepsBucket: {"KV", "STREAM.INFO", "DIRECT.GET"},
+				a2aKVStreamPrefix + a2aEventRunStepsBucket:     {"KV", "STREAM.INFO", "DIRECT.GET"},
 				// Minting, and only minting. The grant is
 				// `$KV.cap.root.*` -- the root namespace, one token
 				// deep, so one request id and no reach into the hop

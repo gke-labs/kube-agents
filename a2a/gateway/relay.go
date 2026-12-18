@@ -1424,6 +1424,15 @@ func (g *Gateway) relayTerminal(ctx context.Context, rec *SessionRecord, rs *rel
 	if recordsEventRun(rec, ref, muted) {
 		g.recordEventReport(ctx, rec, ref, taskID, s, result)
 	}
+	// A run with a report record keeps its steps as long (#10231): written
+	// off this path, best effort, once the report is settled. A delivery
+	// handed back for another try returned above. A redelivered terminal
+	// whose report was already settled gets here too: the write is a
+	// create, so it stops on the record an earlier pass wrote, or writes
+	// the one an earlier pass failed to.
+	if keepsRunSteps(rec, ref, muted) {
+		g.recordRunSteps(rec, ref, taskID, s, result)
+	}
 
 	// The terminal's chat message is its mark alone, with no fallback; a
 	// terminal without one takes the default (applyTerminalMark), drawn below
