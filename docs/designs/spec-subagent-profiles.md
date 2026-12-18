@@ -806,9 +806,9 @@ spec:
   persona:
     image: <registry>/kube-agents/persona-platform:2026.08
     # /files: persona.yaml, instructions.md (with the governance SOPs), the platform skills, mcp.yaml
-    # (toolsets: mcp-gke, mcp-developer_knowledge; no memory toolset: the gateway attaches the
-    # recalled shared records to a task in an untrusted-data block, row 6 of
-    # profile-worker-runs-writes-recall.md)
+    # (toolsets: mcp-gke, mcp-developer_knowledge; memory: no recall tool, the gateway attaches
+    # recalled shared records in an untrusted-data block to the tasks that row 6 of
+    # profile-worker-runs-writes-recall.md names)
   harness:
     image: <registry>/kube-agents/agent-worker:2026.08
     model: model-default
