@@ -20551,6 +20551,27 @@ class TestBootDiskLogThroughput(unittest.TestCase):
         }
         self.assertEqual(collect.check_boot_disk_log_throughput(ctx_deleted_longer), [])
 
+    def test_the_cluster_reads_are_ones_the_broker_admits_while_a_cluster_is_excluded(self):
+        # monitoring_exclusion holds a profile task's timeSeries read to an
+        # anchored filter and a reducer grouped by the three cluster labels.
+        # The gce_instance disk read has no cluster label and stays refused.
+        import urllib.parse
+
+        import monitoring_exclusion
+        session = self.FakeMonitoringSession()
+        collect._read_boot_disk_monitoring("acme", "prod-a", "us-central1", {"node-a"}, session=session)
+        checked = 0
+        for params in session.params_seen:
+            query = urllib.parse.urlencode(params, doseq=True)
+            if collect.DISK_WRITE_BYTES_METRIC in params["filter"]:
+                with self.assertRaises(monitoring_exclusion.Unanchored):
+                    monitoring_exclusion.rebuilt_query(query, "acme", "us-central1", "prod-a")
+                continue
+            with self.subTest(filter=params["filter"]):
+                monitoring_exclusion.rebuilt_query(query, "acme", "us-central1", "prod-a")
+                checked += 1
+        self.assertEqual(2, checked)
+
     def test_partial_disk_metrics_with_failed_logging_fallback_fails_closed(self):
         # Pool A node has a disk_write_mb_s reading, Pool B node does not;
         # when the logging fallback fails, `_read_boot_disk_monitoring` must

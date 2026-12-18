@@ -7325,11 +7325,27 @@ class LogVolumeTest(unittest.TestCase):
         self.assertEqual((before["interval.startTime"], before["interval.endTime"]), ("2026-09-29T03:27:00Z", "2026-10-06T03:27:00Z"))
         self.assertEqual((after["interval.startTime"], after["interval.endTime"]), ("2026-10-06T03:35:00Z", "2026-10-13T03:35:00Z"))
         self.assertEqual(before["aggregation.alignmentPeriod"], "604800s")
-        self.assertEqual(before["aggregation.groupByFields"], ["resource.labels.namespace_name", "resource.labels.container_name"])
+        self.assertEqual(before["aggregation.groupByFields"], [
+            "resource.labels.namespace_name", "resource.labels.container_name",
+            "resource.labels.project_id", "resource.labels.location", "resource.labels.cluster_name",
+        ])
         self.assertIn('resource.labels.cluster_name="seeded-a"', before["filter"])
         self.assertTrue(volume["after_complete"])
         self.assertGreater(volume["before_total"], 0)
         self.assertGreater(volume["after_total"], 0)
+
+    def test_the_log_volume_read_is_one_the_broker_admits_while_a_cluster_is_excluded(self):
+        # monitoring_exclusion holds a profile task's timeSeries read to an
+        # anchored filter and a reducer grouped by the three cluster labels.
+        import urllib.parse
+
+        import monitoring_exclusion
+        session = FakeSession()
+        ur.fetch_log_volume(session, PROJECT, "seeded-a", LOCATION, *WINDOW, now=LATER)
+        for _, params, _ in session.calls:
+            with self.subTest(start=params["interval.startTime"]):
+                query = urllib.parse.urlencode(params, doseq=True)
+                monitoring_exclusion.rebuilt_query(query, PROJECT, LOCATION, "seeded-a")
 
     def test_an_incomplete_after_week_is_clamped_to_now_and_breaches_nothing(self):
         now = WINDOW[1] + timedelta(days=2)
