@@ -23948,6 +23948,7 @@ LOCATION_DROPPED_TEXT = (
     "(`assemble --workspace`) writes it"
 )
 WORKSPACE_NOT_A_CHECKOUT_WHY = "--workspace {path} is not a git checkout"
+WORKSPACE_OUTSIDE_ROOT_WHY = "--workspace {path} is not under {root}, where `workspace` clones; pass the path it printed"
 # Why `_checkout_view` left an entry of the checkout out of the index.
 WORKSPACE_LINK_REASON = "a link out of the tree, into .git, or through another link"
 WORKSPACE_SPECIAL_REASON = "not a regular file"
@@ -24750,6 +24751,9 @@ def annotate_locations(document: dict, workspace: str) -> tuple[int, list[str]]:
     indexes. The count annotated, and one line per gap: why nothing was
     annotated, or which region of the checkout was left out.
 
+    Only a checkout under the vcs client's scratch root (`vcs_client.ROOT`,
+    where `workspace` clones) is read; any other path annotates nothing.
+
     The indexes read a copy of the checkout's YAML (`_checkout_view`), never
     the checkout itself. Any failure while building them (a file nested past
     the recursion limit, say) annotates nothing: the locations are optional.
@@ -24763,10 +24767,19 @@ def annotate_locations(document: dict, workspace: str) -> tuple[int, list[str]]:
     release that installed the workload, the controller holding its spec),
     and a finding in a record carries neither.
     """
-    root = Path(workspace)
+    try:
+        import vcs_client
+    except ImportError as exc:
+        return 0, [f"the vcs client is not importable here ({exc})"]
+    # Only where `workspace` clones: a path anywhere else is not the run's
+    # checkout of its GitOps repository, and is not read. Resolved first, so
+    # a link under the root that names a tree elsewhere is refused too.
+    root = Path(workspace).resolve()
+    scratch = Path(vcs_client.ROOT).resolve()
+    if scratch not in root.parents:
+        return 0, [WORKSPACE_OUTSIDE_ROOT_WHY.format(path=workspace, root=vcs_client.ROOT)]
     if not (root / GIT_DIR_NAME).exists():
         return 0, [WORKSPACE_NOT_A_CHECKOUT_WHY.format(path=workspace)]
-    root = root.resolve()
     try:
         collect = _collect_module()
     except Exception as exc:  # noqa: BLE001 -- the locations are optional; the document is not

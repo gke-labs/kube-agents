@@ -62,6 +62,12 @@ class RecordsTest(unittest.TestCase):
     def setUp(self):
         self.dir = Path(tempfile.mkdtemp())
         self.addCleanup(lambda: __import__("shutil").rmtree(self.dir, ignore_errors=True))
+        # `assemble --workspace` reads only a checkout under the vcs client's
+        # scratch root, where `workspace` clones; here, this test's directory.
+        for name, value in (("ROOT", self.dir), ("SESSIONS", self.dir / ".sessions")):
+            patch = mock.patch.object(vcs_client, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
 
     def run_cmd(self, argv, stdin=None):
         """`audit_report.main(argv)` with `stdin` as JSON on stdin; (rc, stdout, stderr)."""
@@ -376,6 +382,25 @@ class RecordsTest(unittest.TestCase):
                 self.assertEqual(rc, 0, err)
                 self.assertEqual(stdout, f"no candidate will carry a declaration: --workspace {workspace} is not a git checkout\n")
                 self.assertIsNone(self.located(out)[f"Deployment/api@{name}"])
+
+    def test_a_workspace_outside_the_vcs_scratch_root_annotates_nothing(self):
+        name = "acme-prod/us-east1/prod-a"
+        a = self.child_result(name, [self.workload_finding(name)])
+        checkout = self.gitops_checkout()
+        with mock.patch.object(vcs_client, "ROOT", self.dir / "vcs"):
+            rc, out, stdout, err = self.assemble_ws([(name, a)], checkout)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(stdout, f"no candidate will carry a declaration: --workspace {checkout} is not under "
+                                 f"{self.dir / 'vcs'}, where `workspace` clones; pass the path it printed\n")
+        self.assertIsNone(self.located(out)[f"Deployment/api@{name}"])
+        # Not even through a link that sits under the root.
+        (self.dir / "vcs").mkdir()
+        (self.dir / "vcs" / "alias").symlink_to(checkout)
+        with mock.patch.object(vcs_client, "ROOT", self.dir / "vcs"):
+            rc, out, stdout, err = self.assemble_ws([(name, a)], self.dir / "vcs" / "alias")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("is not under", stdout)
+        self.assertIsNone(self.located(out)[f"Deployment/api@{name}"])
 
     def test_a_cluster_scoped_finding_gets_the_cluster_wide_directory(self):
         name = "acme-prod/us-east1/prod-a"
