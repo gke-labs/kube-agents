@@ -115,6 +115,8 @@ class TurnRetryState:
 '''
 
 SLOTTED_RETRY_STATE_STUB = RETRY_STATE_STUB.replace("@dataclass\n", "@dataclass(slots=True)\n")
+FROZEN_RETRY_STATE_STUB = RETRY_STATE_STUB.replace("@dataclass\n", "@dataclass(frozen=True)\n")
+UNSLOTTED_RETRY_STATE_STUB = RETRY_STATE_STUB.replace("@dataclass\n", "@dataclass(slots=False)\n")
 
 
 class _Response:
@@ -352,10 +354,33 @@ class VerifierTest(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertTrue(any("re-derive what a 'continue' verdict does" in f for f in failures), failures)
 
-    def test_a_slotted_retry_state_fails(self):
-        rc, failures = run_verifier(stage(retry_state=SLOTTED_RETRY_STATE_STUB))
-        self.assertEqual(rc, 1)
-        self.assertTrue(any("has slots" in f for f in failures), failures)
+    def test_a_loop_with_another_shape_of_verdict_read_fails(self):
+        shapes = {
+            "an else": ('            return None\n    return None\n', '            return None\n        else:\n            break\n    return None\n'),
+            "a compound test": ('if _rc.action == "break":', 'if _rc.action == "break" or _rc.action == "continue":'),
+            "a membership test": ('if _rc.action == "break":', 'if _rc.action in ("break", "continue"):'),
+            "an extra reversed test": (
+                '        if _rc.action == "break":',
+                '        if "continue" == _rc.action:\n            return None\n        if _rc.action == "break":',
+            ),
+        }
+        for name, (old, new) in shapes.items():
+            root = stage()
+            path = root / LOOP_RELATIVE
+            self.assertIn(old, path.read_text(), name)
+            path.write_text(path.read_text().replace(old, new))
+            rc, failures = run_verifier(root)
+            self.assertEqual(rc, 1, name)
+            self.assertTrue(any("re-derive what a 'continue' verdict does" in f for f in failures), (name, failures))
+
+    def test_a_retry_state_that_refuses_the_mark_fails(self):
+        for name, stub in (("slots", SLOTTED_RETRY_STATE_STUB), ("frozen", FROZEN_RETRY_STATE_STUB)):
+            rc, failures = run_verifier(stage(retry_state=stub))
+            self.assertEqual(rc, 1, name)
+            self.assertTrue(any("does not take the one-shot mark" in f for f in failures), (name, failures))
+
+    def test_a_retry_state_that_says_no_slots_passes(self):
+        self.assertEqual(run_verifier(stage(retry_state=UNSLOTTED_RETRY_STATE_STUB)), (0, []))
 
 
 if __name__ == "__main__":

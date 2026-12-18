@@ -14,9 +14,12 @@ tree with ``ast``:
   here and not as a ``NameError`` in a running turn;
 - ``_run_api_retry_loop`` still ends the loop on the response check's
   ``"return"`` and ``"break"`` only, so a ``"continue"`` verdict sends the
-  call again;
-- ``TurnRetryState`` still takes a new attribute (no ``__slots__``), which is
-  where the one-shot mark sits.
+  call again. Every read of the check's verdict there must be ``.result`` or
+  the whole test of an ``if`` with no ``else`` that compares ``.action``
+  with one of those two by ``==``; any other shape fails, to be read;
+- a ``TurnRetryState()`` made the way the loop makes it still takes the
+  one-shot mark: the class is loaded from the patched tree and the mark set
+  on an instance, so slots, a frozen dataclass or a ``__setattr__`` all fail.
 
 Usage::
 
@@ -26,6 +29,7 @@ Usage::
 from __future__ import annotations
 
 import ast
+import importlib.util
 import os
 import sys
 from pathlib import Path
@@ -53,9 +57,11 @@ CHECK_VERDICT = "_rc"
 REFUSAL_VERDICT = "_rv"
 VERDICT_ATTRIBUTE = "action"
 LOOP_ENDING_ACTIONS = frozenset({"return", "break"})
-SLOTS = "__slots__"
-# The dataclass decorator's keyword that gives a class slots.
-SLOTS_KEYWORD = "slots"
+VERDICT_RESULT = "result"
+MARK_ATTRIBUTE_CONSTANT = "RETRIED_ATTRIBUTE"
+# Names the two files are loaded under; never imported by anything else.
+RETRY_STATE_MODULE = "_kube_verify_turn_retry_state"
+RULE_MODULE = "_kube_verify_content_filter_retry"
 
 
 def fail(msg: str) -> None:
@@ -150,6 +156,10 @@ def check_verdict_insert() -> None:
         fail(f"the retry branch in {CHECK_FUNCTION} reads unbound {names}")
 
 
+def _is_verdict(node: ast.AST) -> bool:
+    return isinstance(node, ast.Name) and node.id == CHECK_VERDICT and isinstance(node.ctx, ast.Load)
+
+
 def check_loop_sends_again() -> None:
     tree = _parse(LOOP_FILE)
     if tree is None:
@@ -159,31 +169,71 @@ def check_loop_sends_again() -> None:
         return
     if not any(isinstance(n, ast.While) for n in function.body):
         fail(f"{LOOP_FUNCTION} is no longer a while loop; re-derive how a retry sends the call again")
-    actions = {
-        action for n in ast.walk(function)
-        if isinstance(n, ast.If) and (action := _compares_action(n.test, CHECK_VERDICT)) is not None
-    }
+    reads = sum(1 for n in ast.walk(function) if _is_verdict(n))
+    results = sum(
+        1 for n in ast.walk(function)
+        if isinstance(n, ast.Attribute) and n.attr == VERDICT_RESULT and _is_verdict(n.value)
+    )
+    branches = [
+        n for n in ast.walk(function)
+        if isinstance(n, ast.If) and _compares_action(n.test, CHECK_VERDICT) is not None
+    ]
+    actions = {_compares_action(n.test, CHECK_VERDICT) for n in branches}
     if actions != LOOP_ENDING_ACTIONS:
         fail(
             f"{LOOP_FUNCTION} acts on the response check's {sorted(actions)}, "
             f"{sorted(LOOP_ENDING_ACTIONS)} expected; re-derive what a 'continue' verdict does"
         )
+    if any(n.orelse for n in branches):
+        fail(f"{LOOP_FUNCTION} has an else on a verdict branch; re-derive what a 'continue' verdict does")
+    if reads != results + len(branches):
+        fail(
+            f"{LOOP_FUNCTION} reads the response check's verdict {reads} times, of which "
+            f"{results + len(branches)} are a result or a plain == branch; "
+            f"read the others and re-derive what a 'continue' verdict does"
+        )
+
+
+def _load(relative: str, name: str) -> object | None:
+    """The module at ``relative`` in the patched tree, loaded under a private name."""
+    path = HERMES / relative
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        fail(f"{relative} does not load")
+        return None
+    module = importlib.util.module_from_spec(spec)
+    # dataclasses reads sys.modules[cls.__module__] while it builds a class.
+    sys.modules[name] = module
+    sys.path.insert(0, str(HERMES))
+    try:
+        spec.loader.exec_module(module)
+    except Exception as exc:  # noqa: BLE001 -- any failure to load is the finding
+        fail(f"{relative} does not load: {exc!r}")
+        return None
+    finally:
+        sys.path.remove(str(HERMES))
+        sys.modules.pop(name, None)
+    return module
 
 
 def check_retry_state_takes_the_mark() -> None:
-    tree = _parse(RETRY_STATE_FILE)
-    if tree is None:
+    rule = _load(RULE_FILE, RULE_MODULE)
+    state = _load(RETRY_STATE_FILE, RETRY_STATE_MODULE)
+    if rule is None or state is None:
         return
-    classes = [n for n in ast.walk(tree) if isinstance(n, ast.ClassDef) and n.name == RETRY_STATE_CLASS]
-    if len(classes) != 1:
-        fail(f"expected one {RETRY_STATE_CLASS} in {RETRY_STATE_FILE}, found {len(classes)}")
+    mark = getattr(rule, MARK_ATTRIBUTE_CONSTANT, None)
+    cls = getattr(state, RETRY_STATE_CLASS, None)
+    if not isinstance(mark, str) or cls is None:
+        fail(f"{RULE_FILE} names no mark or {RETRY_STATE_FILE} has no {RETRY_STATE_CLASS}")
         return
-    cls = classes[0]
-    slotted = any(SLOTS in patchlib._stored(stmt) for stmt in cls.body) or any(
-        isinstance(dec, ast.Call) and any(k.arg == SLOTS_KEYWORD for k in dec.keywords) for dec in cls.decorator_list
-    )
-    if slotted:
-        fail(f"{RETRY_STATE_CLASS} has slots; the one-shot mark needs a field of its own")
+    try:
+        instance = cls()
+        setattr(instance, mark, True)
+    except Exception as exc:  # noqa: BLE001 -- any refusal of the mark is the finding
+        fail(f"a new {RETRY_STATE_CLASS}() does not take the one-shot mark ({exc!r}); it needs a field of its own")
+        return
+    if getattr(instance, mark, False) is not True:
+        fail(f"a new {RETRY_STATE_CLASS}() does not keep the one-shot mark; it needs a field of its own")
 
 
 def main() -> int:
