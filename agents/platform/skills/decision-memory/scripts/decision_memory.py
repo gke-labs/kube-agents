@@ -4136,6 +4136,9 @@ def cmd_runbook(a) -> Dict[str, Any]:
         )
     except ValueError as exc:
         return {"error": str(exc), "exit_code": runbook_lookup.EXIT_INVALID_ARGS}
+    if not getattr(a, "all_repositories", False):
+        # Over a long list the quiet repositories are counted, not listed.
+        result = runbook_lookup.summarize_searched_repos(result)
     result["markdown"] = runbook_lookup.render_markdown(result)
     return result
 
@@ -4192,6 +4195,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--limit", type=int, default=DEFAULT_RUNBOOK_LIMIT)
     p.add_argument("--as-of", default=None, help="Optional UTC date override (YYYY-MM-DD)")
     p.add_argument("--markdown", action="store_true", help="print only the markdown summary")
+    p.add_argument("--all-repositories", action="store_true",
+                   help="print a searched_repos row for every repository, however many were searched")
     p = sub.add_parser("from-outcome")
     p.add_argument("outcome", help="outcome JSON file")
     p.add_argument("--write", action="store_true")

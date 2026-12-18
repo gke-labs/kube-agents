@@ -498,6 +498,15 @@ _MID_TURN_POLL_SECONDS = 1.0
 # many times in all, this long apart.
 _PUSHED_REPLY_ATTEMPTS = 3
 _PUSHED_REPLY_RETRY_SECONDS = 10.0
+# The words of a follow-up message's failure texts: what the message is, and
+# the turn whose record the relay holds while it absorbs the message.
+_MESSAGE_REPLY = "reply"
+_MESSAGE_CONFIRM = "confirm"
+_TURN_OPENING = "opening"
+_TURN_REPLY = "reply"
+_TURN_CLICK = "click"
+# How a turn "ended" in an error text when its record names no terminal state and no outcome.
+_NO_TERMINAL = "without a terminal"
 # No wait for delegated cards: the default of a replay driven without a delegation budget.
 _NO_DELEGATION_WAIT = 0.0
 
@@ -5239,7 +5248,9 @@ class KubeAgentsHarness(AgentHarness):
 
         Without ``running:`` the click is the turn that the case grades. The
         harness follows it as an opening turn. Then it waits for the cards of
-        the session, as for a reply under a pushed report.
+        the session, as for a reply under a pushed report. With ``confirm:``
+        it sends that message after the click turn (:meth:`_send_confirm_turn`),
+        waits for the cards after it, and the case grades that last turn.
 
         With ``running:`` the harness sends that ask first and reads the door
         until its task is at work. Then it sends the click, follows the first
@@ -5316,15 +5327,34 @@ class KubeAgentsHarness(AgentHarness):
                 # No task started: infrastructure, or the run's own error.
                 return result
             context_id = str(result.metadata.get("context_id") or "")
+            confirm: AgentResult | None = None
+            confirm_step: dict | None = None
+            if click.confirm:
+                confirm, failure, confirm_step = self._send_confirm_turn(
+                    result, result, conversation, context_id, click.confirm, directive,
+                    _TURN_CLICK, _PUSHED_REPLY_RETRY_SECONDS,
+                )
+                if failure is not None:
+                    return failure
+            last = result if confirm is None else confirm
             session_id = board.api_session_id(context_id) if context_id else ""
+            covered_session = False
             if session_id and delegation_timeout > _NO_DELEGATION_WAIT:
                 try:
-                    self._await_delegated_cards(
-                        result, session_id, delegation_timeout=delegation_timeout, poll_interval=poll_interval
+                    covered_session = self._await_delegated_cards(
+                        last, session_id, delegation_timeout=delegation_timeout, poll_interval=poll_interval
                     )
                 except _DelegationTransportExhausted as exc:
                     return _infra_failure(str(exc))
+            if confirm is not None:
+                return option_click.merge(
+                    result, confirm, planted, confirm_step, confirm_wait_covered_session=covered_session
+                )
             result.trajectory.insert(0, planted)
+            if confirm_step is not None:
+                # No confirm went: the entry says so in ``error``, behind the click turn's entries.
+                result.trajectory.append(confirm_step)
+                result.errors.append(confirm_step["result"])
             return result
 
         author = os.environ.get("AGENT_INJECT_AUTHOR", inject.DEFAULT_AUTHOR)
@@ -6615,6 +6645,10 @@ class KubeAgentsHarness(AgentHarness):
         read it while they still ran. The wait reads the cards of the
         conversation's session, so a card the opening turn filed is waited on
         too; a session that filed none waits for nothing.
+
+        A replay with ``confirm`` gets one more message after the reply turn
+        (:meth:`_send_confirm_turn`); the card wait then follows that last
+        turn, and the run is graded on its answer.
         """
         if exchange.fold.terminal != inject.STATE_COMPLETED:
             opening.errors.append(
@@ -6636,32 +6670,113 @@ class KubeAgentsHarness(AgentHarness):
             )
         try:
             payload = pushed_report.plant(
-                _agent_shell, session_id, exchange.conversation, replay.report, _EXEC_TIMEOUT
+                _agent_shell, session_id, exchange.conversation, replay.report, _EXEC_TIMEOUT, replay.source
             )
         except pushed_report.PlantUnavailable as exc:
             return _infra_failure(str(exc))
         except pushed_report.PlantBroken as exc:
             return AgentResult.errored(str(exc))
-        entry = pushed_report.plant_entry(session_id, exchange.conversation, payload)
+        entry = pushed_report.plant_entry(session_id, exchange.conversation, payload, replay.source)
         reply, failure = self._send_reply_turn(
             opening, exchange, replay.reply, pushed_report.DIRECTIVE, pushed_report.REPLY_SUFFIX, retry_seconds
         )
         if failure is not None:
             return failure
+        confirm: AgentResult | None = None
+        confirm_step: dict | None = None
+        if replay.confirm:
+            confirm, failure, confirm_step = self._send_confirm_turn(
+                opening, reply, exchange.conversation, context_id, replay.confirm, pushed_report.DIRECTIVE,
+                _TURN_REPLY, retry_seconds,
+            )
+            if failure is not None:
+                return failure
+        last = reply if confirm is None else confirm
         # True once the wait found the session's cards and settled them: its
-        # no-worker-calls entry then speaks for the opening turn's cards too.
+        # no-worker-calls entry then speaks for the earlier turns' cards too.
         covered_session = False
         if delegation_timeout > _NO_DELEGATION_WAIT:
             try:
                 covered_session = self._await_delegated_cards(
-                    reply,
+                    last,
                     session_id,
                     delegation_timeout=delegation_timeout,
                     poll_interval=poll_interval,
                 )
             except _DelegationTransportExhausted as exc:
                 return _infra_failure(str(exc))
-        return pushed_report.merge(opening, reply, entry, reply_wait_covered_session=covered_session)
+        if confirm is not None:
+            return pushed_report.merge(
+                opening, reply, entry, reply_wait_covered_session=covered_session,
+                confirm=confirm, confirm_step=confirm_step,
+            )
+        merged = pushed_report.merge(opening, reply, entry, reply_wait_covered_session=covered_session)
+        if confirm_step is not None:
+            # No confirm went: the entry says so in ``error``, behind the reply turn's entries.
+            merged.trajectory.append(confirm_step)
+            merged.errors.append(confirm_step["result"])
+        return merged
+
+    def _send_confirm_turn(
+        self,
+        first: AgentResult,
+        answered: AgentResult,
+        conversation: str,
+        context_id: str,
+        text: str,
+        directive: str,
+        turn: str,
+        retry_seconds: float,
+    ) -> tuple[AgentResult | None, AgentResult | None, dict | None]:
+        """Send a directive's ``confirm`` message after ``answered``, the turn whose answer it answers.
+
+        ``first`` is the run's first turn on the conversation, whose identity
+        triple the message takes, as a reply does (:meth:`_send_reply_turn`).
+        ``turn`` names the answered turn in the texts (:data:`_TURN_REPLY` or
+        :data:`_TURN_CLICK`).
+
+        Returns ``(confirm, None, step)`` for the turn of the message, with
+        ``step`` the ``completed`` :data:`pushed_report.CONFIRM_ENTRY`;
+        ``(None, None, step)`` when the message was not sent because the
+        answered turn ended other than ``completed``, with ``step`` that entry
+        in ``error``: the run is then the turns so far; or ``(None, failure,
+        None)`` for the run's infrastructure failure. The gates are an idle
+        replay's for a middle turn (:meth:`_reply_after_idle`): a completed
+        turn that the harness read only off the stream, or at its budget, is
+        infrastructure, because the message cannot be sent on a record the
+        relay still holds.
+
+        The answered turn got no card wait, because that wait follows the
+        last turn. So before an infrastructure failure is returned, the cards
+        that the conversation's session filed are archived and purged
+        (:meth:`_clean_session_cards`), as the card wait does when it gives
+        up: they would else stay on the shared board behind a run that is not
+        graded.
+        """
+        answered_task = str(answered.metadata.get("task_id") or "")
+        terminal = answered.metadata.get("terminal_state")
+        if terminal != inject.STATE_COMPLETED:
+            ended = terminal or answered.metadata.get("outcome") or _NO_TERMINAL
+            why = f"{directive}: the {turn} turn ended {ended}, so no confirm was sent"
+            return None, None, pushed_report.confirm_entry(conversation, answered_task, why)
+        if answered.metadata.get("outcome") != inject.OUTCOME_TERMINAL:
+            self._clean_session_cards(context_id)
+            return (
+                None,
+                _infra_failure(
+                    f"{directive}: the {turn} turn on {conversation} completed but its exchange ended "
+                    f"{answered.metadata.get('outcome')}, so the confirm could not be sent on its record"
+                ),
+                None,
+            )
+        confirm, failure = self._send_follow_up_turn(
+            first, conversation, text, directive, pushed_report.CONFIRM_SUFFIX, retry_seconds,
+            what=_MESSAGE_CONFIRM, holder=turn,
+        )
+        if failure is not None:
+            self._clean_session_cards(context_id)
+            return None, failure, None
+        return confirm, None, pushed_report.confirm_entry(conversation, answered_task)
 
     def _send_reply_turn(
         self,
@@ -6684,15 +6799,37 @@ class KubeAgentsHarness(AgentHarness):
         a reply still refused after that is infrastructure, as is any other
         refusal and a reply whose exchange was lost in transport.
         """
+        return self._send_follow_up_turn(opening, exchange.conversation, text, directive, suffix_base, retry_seconds)
+
+    def _send_follow_up_turn(
+        self,
+        earlier: AgentResult,
+        conversation: str,
+        text: str,
+        directive: str,
+        suffix_base: str,
+        retry_seconds: float,
+        *,
+        what: str = _MESSAGE_REPLY,
+        holder: str = _TURN_OPENING,
+    ) -> tuple[AgentResult | None, AgentResult | None]:
+        """Send one more message on ``conversation``, after a turn of this run that ended there.
+
+        The body of :meth:`_send_reply_turn`, for a caller that holds the
+        conversation's key and no exchange. ``earlier`` is a turn of the run
+        on that conversation; the message takes its identity triple. ``what``
+        names the message in the failure texts and ``holder`` the turn whose
+        record the relay holds; the defaults give a reply's texts.
+        """
         for attempt in range(1, _PUSHED_REPLY_ATTEMPTS + 1):
             suffix = suffix_base if attempt == 1 else f"{suffix_base}-{attempt}"
             reply = self._execute_inject(
                 text,
                 follow_up=_InjectFollowUp(
-                    conversation=exchange.conversation,
-                    run_id=str(opening.metadata.get("run_id") or ""),
-                    case_id=str(opening.metadata.get("case_id") or ""),
-                    repetition=str(opening.metadata.get("repetition") or ""),
+                    conversation=conversation,
+                    run_id=str(earlier.metadata.get("run_id") or ""),
+                    case_id=str(earlier.metadata.get("case_id") or ""),
+                    repetition=str(earlier.metadata.get("repetition") or ""),
                     suffix=suffix,
                 ),
             )
@@ -6703,9 +6840,10 @@ class KubeAgentsHarness(AgentHarness):
             if not absorbed:
                 break
             _log.warning(
-                "%s: the reply on %s was absorbed as a steer (attempt %d/%d)",
+                "%s: the %s on %s was absorbed as a steer (attempt %d/%d)",
                 directive,
-                exchange.conversation,
+                what,
+                conversation,
                 attempt,
                 _PUSHED_REPLY_ATTEMPTS,
             )
@@ -6713,12 +6851,12 @@ class KubeAgentsHarness(AgentHarness):
                 time.sleep(retry_seconds)
         else:
             return None, _infra_failure(
-                f"{directive}: the reply on {exchange.conversation} was absorbed as a "
-                f"steer {_PUSHED_REPLY_ATTEMPTS} times; the relay never released the opening task's record"
+                f"{directive}: the {what} on {conversation} was absorbed as a "
+                f"steer {_PUSHED_REPLY_ATTEMPTS} times; the relay never released the {holder} task's record"
             )
         if reply.metadata.get("outcome") == inject.OUTCOME_NOT_ACCEPTED:
             # Any other refusal: the door, not the agent.
-            return None, _infra_failure(f"{directive}: {'; '.join(reply.errors) or 'the reply was refused'}")
+            return None, _infra_failure(f"{directive}: {'; '.join(reply.errors) or f'the {what} was refused'}")
         if reply.metadata.get("infra_failure") is not None:
             # The reply's exchange was lost in transport or classified as
             # infrastructure by the door's read: the run is that failure, as
