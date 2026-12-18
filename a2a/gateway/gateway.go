@@ -667,6 +667,11 @@ type Gateway struct {
 	warmMu       sync.Mutex
 	warmClaiming map[string]bool
 	warmDeleting map[string]bool
+	// warmKick queues one pass of the pool when a turn claims a warm pod
+	// (kickWarmPool), so the replacement starts then rather than on the
+	// next tick. It holds one, so a burst of claims is one pass.
+	warmKickOnce sync.Once
+	warmKick     chan struct{}
 	// warmMint, when set, mints the warm pool's pod names in place of
 	// mintSessionName: a test hook, so a name TASKS holds can be minted on
 	// purpose.
