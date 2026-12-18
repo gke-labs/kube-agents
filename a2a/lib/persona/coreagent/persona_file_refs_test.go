@@ -31,8 +31,9 @@ var (
 // names that tool. A script under scripts/ is exempt from that last check: the
 // skill runs it with the shell from the skill's base directory, which the
 // harness gives when it loads the skill (core-agent-harness's
-// skillBaseDirPrefix), rather than reading it, and the cluster persona's
-// scripts are written that way.
+// skillBaseDirPrefix), rather than reading it, and two of the cluster
+// persona's skills write theirs that way (#10414); gke-workload-security names
+// its script by its path under personaRenderedDir (#10225).
 //
 // Each error names the rendered file and its line there, a few lines below
 // the source's where the rendering adds a header.
