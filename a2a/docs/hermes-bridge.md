@@ -598,7 +598,8 @@ one line there that says that the turn has no text of the option: no bullet for 
 options with none recommended, a bare `apply:` that names its option by text, or a report that gives no card (one with more
 than five options, for example). The source only adds the block. A reply under a report of another source or of none is
 framed as before, and so is a reply that is no `apply`. The bridge writes one log line for each such reply, with `optionText`
-true when the frame carries the text.
+true when the frame carries the text. The Planning Agent's persona reads the block (`agents/chat/SOUL.md`, §1.6): it shows
+the text and waits for a yes before it files anything, and on the line with no text it asks and files nothing.
 
 Hermes can also run a wake turn in the session that filed a card: a synthetic message saying how the card ended, with the worker's result. On a conversation with no notify route, Slack included, a finished card (or one sent for review) wakes the session. On Google Chat only a card that failed, timed out or blocked does, because #2734 posts the finished card's report itself. The wake turn's reply isn't delivered anywhere, since the bridge only reads answers to its own task turns, but it stays in the session's history for the next turn. The wake turn can't file a card: in an `a2a-ctx-*` session, or one descended from it such as its compressed continuation, `kanban_create` refuses on a wake turn and says to wait for the person to ask (#2610, `deploy/docker/patches/kanban_wake_guard.py`). So does `kanban_unblock`: a blocked card's question is for the person, and their reply, a turn of its own, can unblock it.
 

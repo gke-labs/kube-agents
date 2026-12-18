@@ -104,7 +104,7 @@ verification_spec:
     check:
       type: report_contains
       required_patterns:
-        - 'policy/v1'
+        - "policy/v1"
         - 'app:\s*checkout-gateway'
         - 'spec\.minavailable:\s*1'
         - '\?'

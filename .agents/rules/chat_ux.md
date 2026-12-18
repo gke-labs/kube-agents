@@ -190,7 +190,10 @@ Why: in a shared channel, a misread possessive or a bystander's tap otherwise re
 cluster.
 
 Today: [`agents/chat/SOUL.md`](../../agents/chat/SOUL.md) §1.6 ("state the resolved target back to
-them and wait for a yes") and §3's `/feedback` confirmation, which shows the exact submission and waits for a yes. In the
+them and wait for a yes") and §3's `/feedback` confirmation, which shows the exact submission and waits for a yes. §1.6
+also restates a reply that applies an option of the report of an alert route's run: the answer shows the text of the
+option, which the hermes-bridge reads from the report and puts in front of the turn (`replyUnderReport` in
+`a2a/hermes-bridge/incident.go`), and it waits for a yes. That yes is not held to the person who picked the option. In the
 gateway, `mayStop` in `a2a/gateway/stopgate.go` lets only a requester of the thread press its Stop
 button, Slack's native one or the one drawn on Google Chat or on Microsoft Teams; a typed `stop` is not gated. A refused
 press on Google Chat tells the presser alone, in the thread, by a post only they see
