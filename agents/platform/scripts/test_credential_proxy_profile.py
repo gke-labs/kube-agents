@@ -250,6 +250,85 @@ class GcloudConfinementTest(unittest.TestCase):
         self.assertIn("--cluster", self.refused(["gcloud", "container", "node-pools", "list", "--cluster=cluster-b", "--location=us-central1"]))
         confine(["gcloud", "container", "node-pools", "list", "--cluster=cluster-a", "--location=us-central1"], None, TARGET)
 
+    def test_capacity_advice_may_name_a_zonal_clusters_region(self):
+        zonal = ClusterTarget(project="proj-a", location="us-central1-a", cluster="cluster-z")
+        for verb in ("capacity-history", "capacity", "calendar-mode"):
+            with self.subTest(verb=verb):
+                confine(["gcloud", "beta", "compute", "advice", verb, "--region=us-central1"], None, zonal)
+                # Another region, a sibling zone, and another region's zone stay refused.
+                self.assertIn("or its region, us-central1",
+                              self.refused(["gcloud", "beta", "compute", "advice", verb, "--region=us-east1"], zonal))
+                self.refused(["gcloud", "beta", "compute", "advice", verb, "--zone=us-central1-b"], zonal)
+                self.refused(["gcloud", "beta", "compute", "advice", verb, "--region=us-east1-b"], zonal)
+        # A regional cluster's advice names its own region, as before, and no zone.
+        confine(["gcloud", "beta", "compute", "advice", "capacity-history", "--region=us-central1"], None, TARGET)
+        self.refused(["gcloud", "beta", "compute", "advice", "capacity-history", "--zone=us-central1-a"])
+
+    def test_the_recommender_may_name_a_zone_of_a_regional_clusters_region(self):
+        base = ["gcloud", "recommender", "recommendations", "list", "--recommender=google.compute.instance.IdleResourceRecommender"]
+        confine([*base, "--location=us-central1-a"], None, TARGET)
+        confine([*base, "--location=us-central1-f"], None, TARGET)
+        confine([*base, "--location=us-central1"], None, TARGET)
+        self.assertIn("or a zone of it", self.refused([*base, "--location=us-east1-b"]))
+        self.refused([*base, "--location=us-central10-a"])
+        self.refused([*base, "--location=global"])
+        # Region to zone only: a zonal cluster's task can't name its region.
+        zonal = ClusterTarget(project="proj-a", location="us-central1-a", cluster="cluster-z")
+        confine([*base, "--location=us-central1-a"], None, zonal)
+        self.refused([*base, "--location=us-central1"], zonal)
+        self.refused([*base, "--location=us-central1-b"], zonal)
+        # The insights read keeps exact equality.
+        self.refused(["gcloud", "recommender", "insights", "list", "--insight-type=x", "--location=us-central1-a"])
+
+    def test_containment_reaches_no_other_read(self):
+        for argv in (
+            ["gcloud", "compute", "instances", "list", "--zone=us-central1-a"],
+            ["gcloud", "compute", "disks", "list", "--zone=us-central1-b"],
+            ["gcloud", "container", "operations", "list", "--location=us-central1-a"],
+            ["gcloud", "compute", "machine-types", "list", "--zone=us-central1-c"],
+        ):
+            with self.subTest(argv=argv):
+                self.refused(argv)
+
+    def test_containment_needs_the_public_location_forms(self):
+        odd = ClusterTarget(project="proj-a", location="u-central-a", cluster="cluster-o")
+        base = ["gcloud", "recommender", "recommendations", "list", "--recommender=r"]
+        confine([*base, "--location=u-central-a"], None, odd)
+        self.refused([*base, "--location=u-central-a-b"], odd)
+        self.refused(["gcloud", "beta", "compute", "advice", "capacity-history", "--region=u-central"], odd)
+        self.refused([*base, "--location=US-CENTRAL1-A"])
+        self.refused([*base, "--location=us-central1-a "])
+        self.refused([*base, "--location=regions/us-central1-a"])
+        # A zone is its region and one letter.
+        self.refused([*base, "--location=us-central1-ab"])
+        self.refused([*base, "--location=us-central1-a-b"])
+
+    def test_a_region_positional_is_the_clusters_region(self):
+        confine(["gcloud", "compute", "regions", "describe", "us-central1", "--format=json(quotas)"], None, TARGET)
+        zonal = ClusterTarget(project="proj-a", location="us-central1-a", cluster="cluster-z")
+        confine(["gcloud", "compute", "regions", "describe", "us-central1"], None, zonal)
+        for region in ("us-east1", "us-central1-a", "https://compute.googleapis.com/compute/v1/projects/proj-a/regions/us-east1",
+                       "projects/proj-a/regions/us-central1", "US-CENTRAL1"):
+            with self.subTest(region=region):
+                self.assertIn("reaches only its own region", self.refused(["gcloud", "compute", "regions", "describe", region]))
+        odd = ClusterTarget(project="proj-a", location="u-central-a", cluster="cluster-o")
+        self.refused(["gcloud", "compute", "regions", "describe", "u-central-a"], odd)
+        # A project task names any region of its project, as before.
+        project = task_confinement.project_target_from_claims("proj-a")
+        confine(["gcloud", "compute", "regions", "describe", "us-east1"], None, project)
+
+    def test_the_plural_location_flags_are_refused_for_a_cluster_task(self):
+        for argv in (
+            ["gcloud", "compute", "machine-types", "list", "--zones=us-central1-a"],
+            ["gcloud", "compute", "machine-types", "list", "--zones", "us-central1-a,us-central1-b"],
+            ["gcloud", "compute", "routers", "list", "--regions=us-central1"],
+            ["gcloud", "compute", "instances", "list", "--zones=us-central1-a"],
+        ):
+            with self.subTest(argv=argv):
+                self.assertIn("names several locations", self.refused(argv))
+        project = task_confinement.project_target_from_claims("proj-a")
+        confine(["gcloud", "compute", "machine-types", "list", "--zones=us-central1-a"], None, project)
+
     def test_project_less_reads_are_refused(self):
         for argv in (
             ["gcloud", "projects", "list"],
