@@ -275,17 +275,17 @@ type ScheduleTaskStopper interface {
 
 // The skip reasons and run outcomes the metrics carry.
 const (
-	agentScheduleSkipSuspended           = "suspended"
-	agentScheduleSkipAlreadyRunning      = "already_running"
-	agentScheduleSkipMissedWindow        = "missed_window"
-	agentScheduleSkipGatewayUnavailable  = "gateway_unavailable"
-	agentScheduleSkipRateLimited         = "rate_limited"
-	agentScheduleSkipRefused             = "refused"
+	agentScheduleSkipSuspended          = "suspended"
+	agentScheduleSkipAlreadyRunning     = "already_running"
+	agentScheduleSkipMissedWindow       = "missed_window"
+	agentScheduleSkipGatewayUnavailable = "gateway_unavailable"
+	agentScheduleSkipRateLimited        = "rate_limited"
+	agentScheduleSkipRefused            = "refused"
 	// agentScheduleSkipProvenanceChanged: a migrated run not submitted
 	// because the check just before the submit (migratedStillAdmitted)
 	// failed: the provenance policy gone or loosened since the pass's
 	// admission.
-	agentScheduleSkipProvenanceChanged = "provenance_changed"
+	agentScheduleSkipProvenanceChanged   = "provenance_changed"
 	agentScheduleSkipCreatorUnauthorized = "creator_unauthorized"
 	agentScheduleSkipRunClaimsOff        = "run_claims_off"
 	agentScheduleRunSubmitted            = "submitted"
