@@ -39,7 +39,9 @@ For a caller the identity map names as a worker, a request is forwarded only whe
   the cluster the request addresses. A request path with no `/clusters/<id>` prefix is refused: with
   a default cluster it never matches a task's target, without one it is an invalid route;
 - it is not a read of a pod's `log` subresource in the profile namespace or the platform namespace
-  (the log read rule, under Configuration).
+  (the log read rule, under Configuration);
+- when the worker's tier has its own permissions, one of the tier's rules covers it (the tier
+  permission rule, under Configuration).
 
 The header is stripped before a request is forwarded, for every caller, whether the gate is on or
 off.
@@ -84,8 +86,10 @@ The profile audience needs `token-review` in `--auth-mode`. With the gate on, an
 Once, when a request starts. A watch, a log follow or an upgraded connection opened under one task
 keeps streaming after its credential expires and after the pod moves on to another task. The
 component that attaches the credential must close the worker's connections when a task ends.
-The exception is a worker that leaves the identity map: when the map comes from a file, the reload
-that drops it closes its streams ([below](#the-identity-map-from-a-file)).
+There are two exceptions. A worker that leaves the identity map: when the map comes from a file, the
+reload that drops it closes its streams ([below](#the-identity-map-from-a-file)). And a worker whose
+tier's permissions change: the reload of the tier permissions file that changes them closes the
+streams of that tier's workers (the tier permission rule, under Configuration).
 
 ### What answers before the gate
 
@@ -182,6 +186,16 @@ namespace) and in the platform namespace, as the broker refuses a worker's `kube
 A log read in another namespace passes, and so does every other read. With the variable unset,
 blank or not a namespace name, the gate cannot name the platform namespace: it starts, logs a
 warning once, and refuses every worker log read.
+
+One more turns on the tier permission rule: `KUBE_PROXY_TIER_PERMISSIONS_FILE` names the
+operator's `tier-permissions.json`, the Tier resources' read rules (`taskgate/tierrule.go`). A
+request from a worker whose tier the file lists passes only if one of the tier's rules covers its
+verb, API group, resource and, where the rule names objects, its object; a tier rendered deny-all
+refuses every request. A tier the file doesn't list is unchanged. The file is checked every second.
+A missing file narrows no tier. One that can't be read or parsed keeps the table last loaded, and
+with none loaded yet every worker request is refused. The file is read strictly, as the broker reads
+it: valid UTF-8, the operator's keys spelled exactly and none repeated, each value of its type and
+none null, nothing after the object.
 
 The gate is off by default: with `CREDENTIAL_PROXY_PROFILE_IDENTITIES` unset, blank or `{}` (and no
 identity file, below), the binary behaves as `k8s-api-proxy` does and reads none of the other eight, so a profile audience set

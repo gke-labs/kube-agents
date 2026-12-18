@@ -63,7 +63,7 @@ The credential broker only sees a `kubectl` command line, not the requests it ma
 
 A tier's rules don't cover Cloud Logging. A task can still read container logs there (`gcloud logging read`), within what the install's Cloud Logging access already allows.
 
-**When a change takes effect.** The kubelet updates a mounted ConfigMap within a minute or two, and both readers check the file every second. When a tier's rules change, kube-proxy closes the watches and log follows that tier's tasks have open, so nothing opened under the old rules keeps streaming. The task's `kubectl` opens them again under the new rules.
+**When a change takes effect.** The kubelet updates a mounted ConfigMap within a minute or two. kube-proxy checks the file every second, and the broker checks it each time a profile task runs `kubectl`. When a tier's rules change, kube-proxy closes the watches and log follows that tier's tasks have open, so nothing opened under the old rules keeps streaming. The task's `kubectl` opens them again under the new rules.
 
 If `<agent>-a2a-tier-permissions` is deleted, every tier goes back to the default read policy until the operator renders it again. That's never wider than what tasks could already read, and kube-proxy and the broker each log it once. While the file is there but can't be read, both refuse every profile task's Kubernetes reads. A file read earlier stays in effect instead, if there is one.
 
