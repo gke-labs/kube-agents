@@ -3243,6 +3243,265 @@ def candidate_summary(manifest: dict) -> list[str]:
     ]
 
 
+
+# --------------------------------------------------------------------------- #
+# Profile work: a cluster child's record, the parent's merge and the served
+# order (#10293)
+# --------------------------------------------------------------------------- #
+#
+# On the fleet-audit profile no task reads the whole fleet. Each `cluster`
+# child runs the sweep's own per-cluster steps for its one cluster, in the
+# sweep's order (`cluster_record`): `collect_project` narrowed to it, 3.11's
+# one reporter run, 3.13, the DiagnosisInsight enrichment and the Config
+# Connector read. It prints one sealed record (`--cluster-record`) on this
+# script's own stdout: the entry the sweep would hold for the cluster before
+# its two fleet passes, and the private fields those passes read. The parent
+# (`--merge-records`) reads nothing from the fleet: it puts the private
+# fields back, runs `attach_fleet_spread` (3.3) and `attach_incumbent_topic`
+# (3.10's fleet topic) as the sweep does, and prints the sweep's manifest, so
+# `audit_report.py precheck` and `finish --manifest-file` read it unchanged.
+# fleet_drift.py's and fleet_stockout.py's splits are the pattern.
+#
+# The served order is the parent's. A child writes no stamp, and its record
+# carries none: only `reporter_started`, whether 3.11 started a reporter run
+# for its cluster. The child points the reporter at its own scratch state
+# directory, and whatever `last-run.json` it leaves there is ignored. Before
+# it delegates, the parent asks `--delegation-order` for its targets oldest
+# stamp first, from the `last-run.json` files `start` restored from the
+# carry; after the merge it writes each started cluster's stamp back into
+# them (`merge_records`), which is what the next carry saves.
+
+CLUSTER_RECORD_KIND = "fleet-patch-cluster-record"
+CLUSTER_RECORD_VERSION = 1
+# The line a record is printed on starts with this, so a parent finds it in a
+# child's result whatever prose surrounds it.
+CLUSTER_RECORD_PREFIX = "FLEET_PATCH_RECORD "
+# The longest record line a child prints and a parent reads. The gateway cuts
+# a child's whole result at 64 KiB, and the record shares that result with the
+# child's own prose and the worker's framing, so the line is held to 60 KiB to
+# leave room for them (fleet_stockout.RECORD_MAX_CHARS).
+RECORD_MAX_CHARS = 60 * 1024
+RECORD_TOO_LARGE_ERROR = "record too large"
+# `<project>/<location>/<cluster>`, each segment a DNS-1123 label, as
+# fleet_drift.RECORD_TARGET holds it.
+_RECORD_LABEL = r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?"
+RECORD_TARGET = re.compile(rf"\A(?:[a-z0-9.-]+:)?{_RECORD_LABEL}/{_RECORD_LABEL}/{_RECORD_LABEL}\Z")
+# The keys a record holds, besides its digest.
+RECORD_KEYS = frozenset({
+    "kind", "version", "checks_revision", "target", "project", "error", "entry", "private",
+    "reporter_started", "excerpts_dropped", "config_connector_read",
+})
+# The inputs of the two fleet passes, as a collected entry's underscored
+# fields hold them in the sweep (`collect_project`): `private[key]` goes back
+# on the entry as `_<key>` before `attach_fleet_spread` and
+# `attach_incumbent_topic` run, and they pop them as in the sweep.
+RECORD_PRIVATE_KEYS = ("master_version", "status", "notification_topic", "bare_name")
+RECORD_OUTCOMES = frozenset({OUTCOME_COLLECTED, OUTCOME_OUT_OF_SCOPE})
+RECORD_COMMAND_KEYS = frozenset({"check", "command", "rc", "duration_s", "output_sha256"})
+RECORD_CANDIDATE_KEYS = frozenset({
+    "check", "namespace", "object", "severity", "excerpt", "impact", "impact_authoritative", "needs_triage", CORROBORATION_KEY,
+})
+RECORD_KCC_FIELDS = (kcc_health.UNREADY_FIELD, kcc_health.UNREAD_FIELD, kcc_health.KINDS_READ_FIELD)
+RECORD_ENTRY_KEYS = frozenset({
+    "name", "project", "location", "autopilot", "outcome", "commands", "candidates", "checks_not_applicable",
+    "checks_unevaluated", DIAGNOSIS_INSIGHT_NOTES_KEY, kcc_health.CLUSTER_STATUS_FIELD, kcc_health.ADDON_FIELD, *RECORD_KCC_FIELDS,
+})
+RECORD_NOT_COLLECTED_ENTRY_KEYS = frozenset({"name", "project", "location", "autopilot", "outcome", "error"})
+RECORD_KCC_REASONS = (kcc_health.READ_BY_FLAG, kcc_health.READ_IN_FLIGHT)
+
+
+def _canonical(value: object) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+
+
+def record_digest(body: dict) -> str:
+    """sha256 of a record's canonical JSON, its digest left out."""
+    return hashlib.sha256(_canonical({k: v for k, v in body.items() if k != "digest"}).encode()).hexdigest()
+
+
+def seal_record(body: dict) -> str:
+    """The record's line: the prefix, then its canonical JSON with its digest."""
+    sealed = dict(body)
+    sealed["digest"] = record_digest(body)
+    return CLUSTER_RECORD_PREFIX + _canonical(sealed)
+
+
+def record_lines(text: str) -> list[str]:
+    """Each record's JSON in a child's result, found by its prefix."""
+    out = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith(CLUSTER_RECORD_PREFIX):
+            out.append(stripped[len(CLUSTER_RECORD_PREFIX):])
+    return out
+
+
+def _empty_record(project: str, target: str) -> dict:
+    return {
+        "kind": CLUSTER_RECORD_KIND,
+        "version": CLUSTER_RECORD_VERSION,
+        "checks_revision": CHECKS_REVISION,
+        "target": target,
+        "project": project,
+        "error": None,
+        "entry": None,
+        "private": None,
+        "reporter_started": False,
+        "excerpts_dropped": False,
+        "config_connector_read": False,
+    }
+
+
+def _strs(value: object) -> bool:
+    return isinstance(value, list) and all(isinstance(s, str) for s in value)
+
+
+def _dicts(value: object) -> bool:
+    return isinstance(value, list) and all(isinstance(d, dict) for d in value)
+
+
+def _is_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+# The type of each Config Connector field a record's entry carries.
+_RECORD_KCC_VALUES = {
+    kcc_health.UNREADY_FIELD: _dicts,
+    kcc_health.UNREAD_FIELD: lambda v: isinstance(v, str),
+    kcc_health.KINDS_READ_FIELD: _strs,
+}
+
+
+def parse_record(text: str) -> tuple[dict | None, str, str]:
+    """A record line's body, the target it claims, and why it was refused.
+
+    The body is None when the record is refused; the claimed target is "" when
+    even that can't be read. Nothing in a refused record is merged."""
+    if len(text) > RECORD_MAX_CHARS:
+        return None, "", "the record is longer than a child's result can carry"
+    try:
+        body = json.loads(text)
+    except (ValueError, RecursionError):
+        return None, "", "the record is not JSON"
+    if not isinstance(body, dict):
+        return None, "", "the record is not a JSON object"
+    target = body.get("target")
+    claimed = target if isinstance(target, str) and RECORD_TARGET.match(target) else ""
+    if body.get("kind") != CLUSTER_RECORD_KIND or body.get("version") != CLUSTER_RECORD_VERSION:
+        return None, claimed, "the record is not a version-1 fleet-patch cluster record"
+    if set(body) != RECORD_KEYS | {"digest"}:
+        return None, claimed, "the record's keys are not a cluster record's"
+    if body.get("digest") != record_digest(body):
+        return None, claimed, "the record failed its digest check (changed or cut short on the way)"
+    if body["checks_revision"] != CHECKS_REVISION:
+        return None, claimed, f"the record was collected by collector revision {str(body['checks_revision'])[:REVISION_DIGEST_CHARS]}, not this one"
+    problem = _record_shape_problem(body, claimed)
+    if problem:
+        return None, claimed, problem
+    return body, claimed, ""
+
+
+def _entry_problem(entry: object, claimed: str, project: str, location: str) -> str:
+    """Why a record's entry is not one `collect_project` and the per-cluster
+    steps after it would write for `claimed`, or ""."""
+    if not isinstance(entry, dict):
+        return "the record's entry is not an object"
+    if (entry.get("name"), entry.get("project"), entry.get("location")) != (claimed, project, location):
+        return "the record's entry is not its target"
+    for key in ("autopilot", kcc_health.ADDON_FIELD):
+        if key in entry and not isinstance(entry[key], bool):
+            return f"the record's entry has a {key} that is not true or false"
+    outcome = entry.get("outcome")
+    if outcome not in RECORD_OUTCOMES:
+        return "the record's entry has an outcome the collector doesn't give"
+    if outcome != OUTCOME_COLLECTED:
+        if set(entry) - RECORD_NOT_COLLECTED_ENTRY_KEYS or not isinstance(entry.get("error"), str):
+            return "the record's uncollected entry is not the shape the collector gives one"
+        return ""
+    if set(entry) - RECORD_ENTRY_KEYS:
+        return "the record's entry carries fields an entry doesn't"
+    candidates, commands = entry.get("candidates"), entry.get("commands")
+    if not _dicts(candidates) or not _dicts(commands):
+        return "the record's entry has candidates or commands that are not lists of objects"
+    for c in candidates:
+        if c.get("check") not in IMPACT or set(c) - RECORD_CANDIDATE_KEYS:
+            return "the record's entry has a candidate for no check of this audit"
+        if not all(isinstance(c.get(k), str) for k in ("namespace", "object", "severity", "excerpt")):
+            return "the record's entry has a candidate whose fields are not text"
+        if "impact" in c and not isinstance(c["impact"], str):
+            return "the record's entry has a candidate whose fields are not text"
+        if c.get("needs_triage") is not None and not isinstance(c["needs_triage"], str):
+            return "the record's entry has a candidate whose triage is not text"
+        if "impact_authoritative" in c and not isinstance(c["impact_authoritative"], bool):
+            return "the record's entry has a candidate whose impact mark is not true or false"
+        if CORROBORATION_KEY in c and not isinstance(c[CORROBORATION_KEY], (dict, list)):
+            return "the record's entry has a candidate whose corroboration is not the collector's shape"
+    for cmd in commands:
+        if set(cmd) - RECORD_COMMAND_KEYS or not (isinstance(cmd.get("check"), str) and isinstance(cmd.get("command"), str) and _is_int(cmd.get("rc"))):
+            return "the record's entry has a command that is not the collector's shape"
+    for key in ("checks_not_applicable", "checks_unevaluated"):
+        if key in entry and not (_dicts(entry[key]) and all(isinstance(d.get("check"), str) and isinstance(d.get("reason"), str) for d in entry[key])):
+            return f"the record's entry has a {key} that is not a list of checks with reasons"
+    for key in (DIAGNOSIS_INSIGHT_NOTES_KEY, kcc_health.CLUSTER_STATUS_FIELD):
+        if key in entry and not isinstance(entry[key], str):
+            return f"the record's entry has {key} that is not text"
+    if not all(_RECORD_KCC_VALUES[k](entry[k]) for k in RECORD_KCC_FIELDS if k in entry):
+        return "the record's Config Connector read holds a value of the wrong type"
+    return ""
+
+
+def _private_problem(private: object, collected: bool, name: str) -> str:
+    """Why a record's private fields can't go back on its entry, or "". Only
+    a collected entry carries them, as only a collected entry is in the
+    sweep's fleet passes."""
+    if not collected:
+        return "" if private is None else "the record's private fields are not the collector's shape"
+    if not isinstance(private, dict) or set(private) != set(RECORD_PRIVATE_KEYS):
+        return "the record's private fields are not the collector's shape"
+    if not all(isinstance(private[key], str) for key in RECORD_PRIVATE_KEYS):
+        return "the record's private fields are not text"
+    if private["bare_name"] != name:
+        return "the record's private fields are not its cluster's"
+    return ""
+
+
+def _record_shape_problem(body: dict, claimed: str) -> str:
+    """Why a record whose digest holds can't be merged, or "".
+
+    A digest proves only that the record arrived as some writer sealed it;
+    these hold what a record may say about its cluster."""
+    if not claimed:
+        return "the record names no cluster"
+    project, location, name = claimed.split(QUALIFIED_TARGET_SEPARATOR)
+    if body["project"] != project:
+        return "the record's project is not its target's"
+    if body["error"] is not None and not isinstance(body["error"], str):
+        return "the record's error is not text"
+    for key in ("reporter_started", "excerpts_dropped"):
+        if not isinstance(body[key], bool):
+            return f"the record's {key} is not true or false"
+    entry = body["entry"]
+    if entry is None:
+        if not body["error"]:
+            return "the record holds no cluster and says no reason"
+    elif problem := _entry_problem(entry, claimed, project, location):
+        return problem
+    collected = isinstance(entry, dict) and entry.get("outcome") == OUTCOME_COLLECTED
+    if problem := _private_problem(body["private"], collected, name):
+        return problem
+    if body["reporter_started"] and not collected:
+        return "the record says a reporter started for a cluster it did not collect"
+    read = body["config_connector_read"]
+    if not (read is False or (isinstance(read, str) and read in RECORD_KCC_REASONS)):
+        return "the record's Config Connector read reason is not one the collector gives"
+    return ""
+
+
+def _gate_failed_cluster(target: str, error: str) -> dict:
+    project, location, _ = target.split(QUALIFIED_TARGET_SEPARATOR)
+    return {"name": target, "project": project, "location": location, "outcome": OUTCOME_GATE_FAILED, "error": error[:ERROR_EXCERPT_CHARS]}
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--project", help="single project to audit (on an install with a declared scope, one the fleet_scope tool lists, passed with its collector_args); omit to sweep --scope-projects when given, else run §1's project discovery")

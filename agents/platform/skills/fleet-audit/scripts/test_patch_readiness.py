@@ -4686,5 +4686,189 @@ class DiagnosisInsightCorroborationTest(unittest.TestCase):
             [pool_b_insight["name"], webhook_insight["name"]],
         )
 
+
+# --------------------------------------------------------------------------- #
+# Profile work: the cluster child's record, the parent's merge and the served
+# order (#10293).
+# --------------------------------------------------------------------------- #
+
+
+def record_body(target="alpha/us-central1/lag", **changes):
+    """A cluster record's body as a child would build it, by hand: one
+    collected entry, its private fields, and the reporter started."""
+    project, location, name = target.split("/")
+    entry = {
+        "name": target,
+        "project": project,
+        "location": location,
+        "autopilot": False,
+        "outcome": pr.OUTCOME_COLLECTED,
+        "commands": [{"check": "no-channel", "command": "gcloud container clusters list", "rc": 0, "duration_s": 0.01, "output_sha256": "ab"}],
+        "candidates": [
+            {
+                "check": "no-notifications", "namespace": "", "object": f"Cluster/{name}", "severity": pr.SEVERITY["no-notifications"],
+                "excerpt": "notificationConfig.pubsub.enabled absent", "impact": pr.IMPACT["no-notifications"],
+                "impact_authoritative": False, "needs_triage": None,
+            }
+        ],
+        "cluster_status": "RUNNING",
+    }
+    body = {
+        "kind": "fleet-patch-cluster-record",
+        "version": 1,
+        "checks_revision": pr.CHECKS_REVISION,
+        "target": target,
+        "project": project,
+        "error": None,
+        "entry": entry,
+        "private": {"master_version": "1.33.5-gke.100", "status": "RUNNING", "notification_topic": "", "bare_name": name},
+        "reporter_started": True,
+        "excerpts_dropped": False,
+        "config_connector_read": False,
+    }
+    body.update(changes)
+    return body
+
+
+def resealed_text(body):
+    """A body sealed as a writer would, without the line's prefix."""
+    return pr.seal_record(body)[len(pr.CLUSTER_RECORD_PREFIX):]
+
+
+class ClusterRecordShapeTest(unittest.TestCase):
+    """A child's record: sealed with its own digest, exact in its keys, and
+    refused whole when any part of it is not what the collector writes."""
+
+    TARGET = "alpha/us-central1/lag"
+
+    def setUp(self):
+        self.body = record_body(self.TARGET)
+        self.line = pr.seal_record(self.body)
+
+    def test_a_record_round_trips(self):
+        [text] = pr.record_lines(f"Done.\n  {self.line}  \nmore prose")
+        body, claimed, reason = pr.parse_record(text)
+        self.assertEqual(reason, "")
+        self.assertEqual(claimed, self.TARGET)
+        self.assertEqual({k: v for k, v in body.items() if k != "digest"}, self.body)
+        self.assertEqual(body["digest"], pr.record_digest(self.body))
+
+    def test_the_record_holds_exactly_its_keys(self):
+        self.assertTrue(self.line.startswith("FLEET_PATCH_RECORD {"))
+        body = json.loads(self.line[len(pr.CLUSTER_RECORD_PREFIX):])
+        self.assertEqual(
+            set(body),
+            {
+                "kind", "version", "checks_revision", "target", "project", "error", "entry", "private",
+                "reporter_started", "excerpts_dropped", "config_connector_read", "digest",
+            },
+        )
+        self.assertEqual(set(body), pr.RECORD_KEYS | {"digest"})
+        self.assertEqual((body["kind"], body["version"]), ("fleet-patch-cluster-record", 1))
+        self.assertEqual(set(body["private"]), {"master_version", "status", "notification_topic", "bare_name"})
+        # No stamp: the served order is the parent's to write.
+        self.assertNotIn("last_run", self.line)
+        self.assertNotIn("started_at", self.line)
+
+    def test_a_changed_record_fails_its_digest(self):
+        body = json.loads(self.line[len(pr.CLUSTER_RECORD_PREFIX):])
+        body["reporter_started"] = False
+        body2, _, reason = pr.parse_record(json.dumps(body))
+        self.assertIsNone(body2)
+        self.assertIn("digest", reason)
+        self.assertEqual(pr.parse_record(self.line[len(pr.CLUSTER_RECORD_PREFIX):-5])[2], "the record is not JSON")
+
+    def test_a_key_more_or_less_is_refused_even_resealed(self):
+        for change in ("extra", "missing"):
+            body = dict(self.body)
+            if change == "extra":
+                body["last_run"] = "2026-12-18T00:00:00Z"
+            else:
+                del body["reporter_started"]
+            with self.subTest(change=change):
+                self.assertEqual(pr.parse_record(resealed_text(body))[2], "the record's keys are not a cluster record's")
+
+    def test_another_kind_or_version_is_refused(self):
+        for change in ({"kind": "fleet-stockout-cluster-record"}, {"version": 2}):
+            with self.subTest(change=change):
+                self.assertEqual(
+                    pr.parse_record(resealed_text(record_body(self.TARGET, **change)))[2],
+                    "the record is not a version-1 fleet-patch cluster record",
+                )
+
+    def test_a_reseal_that_misnames_its_cluster_or_revision_is_refused(self):
+        def refused(change):
+            body = json.loads(json.dumps(self.body))
+            change(body)
+            parsed, _, why = pr.parse_record(resealed_text(body))
+            self.assertIsNone(parsed)
+            return why
+
+        cases = {
+            "target": (lambda b: b.update(target="Not A Target"), "the record names no cluster"),
+            "entry name": (lambda b: b["entry"].update(name="alpha/us-central1/other"), "the record's entry is not its target"),
+            "entry project": (lambda b: b["entry"].update(project="beta"), "the record's entry is not its target"),
+            "entry location": (lambda b: b["entry"].update(location="us-east1"), "the record's entry is not its target"),
+            "body project": (lambda b: b.update(project="beta"), "the record's project is not its target's"),
+            "private bare name": (lambda b: b["private"].update(bare_name="other"), "the record's private fields are not its cluster's"),
+            "no cluster, no reason": (lambda b: b.update(entry=None, private=None, reporter_started=False), "the record holds no cluster and says no reason"),
+            "entry field": (lambda b: b["entry"].update(_master_version="1.30.0"), "the record's entry carries fields an entry doesn't"),
+            "candidate check": (
+                lambda b: b["entry"]["candidates"].append({"check": "nope", "namespace": "", "object": "x", "severity": "major", "excerpt": "x"}),
+                "the record's entry has a candidate for no check of this audit",
+            ),
+            "candidate excerpt": (lambda b: b["entry"]["candidates"][0].update(excerpt=7), "the record's entry has a candidate whose fields are not text"),
+            "outcome": (lambda b: b["entry"].update(outcome="gate-failed"), "the record's entry has an outcome the collector doesn't give"),
+            "kcc reason": (lambda b: b.update(config_connector_read="always"), "the record's Config Connector read reason is not one the collector gives"),
+        }
+        for name, (change, reason) in cases.items():
+            with self.subTest(name):
+                self.assertEqual(refused(change), reason)
+        why = refused(lambda b: b.update(checks_revision="0" * 12))
+        self.assertTrue(why.startswith("the record was collected by collector revision 000000000000"), why)
+
+    def test_private_fields_of_the_wrong_type_are_refused(self):
+        for key in ("master_version", "status", "notification_topic", "bare_name"):
+            for bad in (None, 7, ["1.30"], True):
+                body = json.loads(json.dumps(self.body))
+                body["private"][key] = bad
+                with self.subTest(key=key, bad=bad):
+                    parsed, _, why = pr.parse_record(resealed_text(body))
+                    self.assertIsNone(parsed)
+                    self.assertEqual(why, "the record's private fields are not text")
+        for name, private in {"a key short": {"master_version": "1.30.0", "status": "RUNNING", "bare_name": "lag"}, "not an object": "1.30.0", "none": None}.items():
+            with self.subTest(name):
+                self.assertEqual(
+                    pr.parse_record(resealed_text(record_body(self.TARGET, private=private)))[2],
+                    "the record's private fields are not the collector's shape",
+                )
+
+    def test_an_uncollected_cluster_carries_no_private_fields_and_started_no_reporter(self):
+        out = {"name": self.TARGET, "project": "alpha", "location": "us-central1", "autopilot": False, "outcome": "out-of-scope", "error": "status=PROVISIONING"}
+        ok = record_body(self.TARGET, entry=out, private=None, reporter_started=False)
+        self.assertEqual(pr.parse_record(resealed_text(ok))[2], "")
+        self.assertEqual(
+            pr.parse_record(resealed_text({**ok, "private": self.body["private"]}))[2],
+            "the record's private fields are not the collector's shape",
+        )
+        self.assertEqual(
+            pr.parse_record(resealed_text({**ok, "reporter_started": True}))[2],
+            "the record says a reporter started for a cluster it did not collect",
+        )
+        failed = record_body(self.TARGET, entry=None, private=None, reporter_started=False, error="clusters list rc=1")
+        self.assertEqual(pr.parse_record(resealed_text(failed))[2], "")
+
+    def test_the_markers_are_true_or_false(self):
+        for key in ("reporter_started", "excerpts_dropped"):
+            with self.subTest(key=key):
+                self.assertEqual(
+                    pr.parse_record(resealed_text(record_body(self.TARGET, **{key: 1})))[2],
+                    f"the record's {key} is not true or false",
+                )
+
+    def test_a_line_longer_than_a_result_carries_is_refused(self):
+        self.assertEqual(pr.RECORD_MAX_CHARS, 60 * 1024)
+        self.assertEqual(pr.parse_record("x" * (pr.RECORD_MAX_CHARS + 1))[2], "the record is longer than a child's result can carry")
+
 if __name__ == "__main__":
     unittest.main()
