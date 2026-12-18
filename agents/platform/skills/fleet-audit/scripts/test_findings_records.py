@@ -524,6 +524,16 @@ class RecordsTest(unittest.TestCase):
                 (root / "clusters/prod-a/apps/payments/via.yaml").symlink_to("../../alias/payments/deploy.yaml"),
             ),
             "a FIFO": lambda root: os.mkfifo(root / "clusters/prod-a/apps/payments/pipe.yaml"),
+            # The snapshot refuses an absolute target even when it names a file in the tree.
+            "absolute": lambda root: (root / "clusters/prod-a/apps/payments/abs.yaml").symlink_to(
+                root.resolve() / "clusters/prod-a/apps/payments/deploy.yaml"),
+            # A lexical normpath drops `alias/..`; the snapshot walks it and meets the link.
+            "a .. through a link": lambda root: (
+                (root / "clusters/prod-a/alias").symlink_to("apps"),
+                (root / "clusters/prod-a/apps/payments/via.yaml").symlink_to("../../alias/../apps/payments/deploy.yaml"),
+            ),
+            # `.git` as a case-insensitive file system would open it.
+            "into .Git": lambda root: (root / "clusters/prod-a/apps/payments/cfg.yaml").symlink_to("../../../../.Git/config"),
         }
         for label, extra in cases.items():
             with self.subTest(label):
@@ -532,6 +542,19 @@ class RecordsTest(unittest.TestCase):
                 self.assertIn("was left out of the index", stdout)
                 self.assertIsNone(located["Deployment/api@acme-prod/us-east1/prod-a"])
                 self.assertIn("declaration", located["Deployment/api@acme-prod/us-east1/prod-b"])
+
+    def test_a_link_to_a_link_inside_the_checkout_is_read_as_the_file_at_its_end(self):
+        """The snapshot keeps a link whose last component is another link, as a clone does."""
+        def extra(root):
+            (root / "clusters/prod-b/web/deploy.yaml").rename(root / "clusters/prod-b/shared.txt")
+            (root / "clusters/prod-b/web/deploy.yaml").symlink_to("hop")
+            (root / "clusters/prod-b/web/hop").symlink_to("../shared.txt")
+
+        rc, located, stdout, err, _ = self.assemble_over(extra)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(stdout, "")
+        self.assertEqual(located["Deployment/api@acme-prod/us-east1/prod-b"]["declaration"],
+                         {"path": "clusters/prod-b/web/deploy.yaml", "directory": "clusters/prod-b/web"})
 
     def test_a_link_inside_the_checkout_is_read_as_the_file_it_names(self):
         def extra(root):

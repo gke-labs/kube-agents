@@ -24626,87 +24626,109 @@ class _CheckoutView(NamedTuple):
     gaps: list[str]
 
 
-def _link_target(root: Path, link: Path) -> str | None:
+def _link_target(vcs_client, root: Path, link: Path, links: set[str]) -> str | None:
     """The checkout-relative path a link names, or None when the snapshot
-    would not follow it: out of the tree, into `.git`, or through another
-    link. Read with `readlink` and `lstat` only; nothing is opened."""
-    target = Path(os.path.normpath(os.path.join(link.parent, os.readlink(link))))
-    try:
-        relative = target.relative_to(root)
-    except ValueError:
+    would not follow it: an absolute or empty target, one out of the tree,
+    one into `.git` (folded, as `vcs_client._is_dotgit` folds it), or one
+    whose walk passes through another link (`links`, every link in the
+    checkout). Walked one component at a time with the snapshot's own
+    `vcs_client._resolve_link`, so `alias/..` through a link is refused
+    where a lexical normpath would drop it. Read with `readlink` only;
+    nothing is opened."""
+    target = os.readlink(link)
+    if not target or target.startswith("/"):
         return None
-    if not relative.parts or GIT_DIR_NAME in relative.parts:
+    start = list(link.parent.relative_to(root).parts)
+    resolved, _reason = vcs_client._resolve_link(start, target, links)
+    if not resolved or any(vcs_client._is_dotgit(part) for part in resolved):
         return None
-    current = root
-    for part in relative.parts:
-        current = current / part
-        if current.is_symlink():
-            return None
-    return relative.as_posix()
+    return "/".join(resolved)
 
 
-def _checkout_view(collect, root: Path, dest: Path) -> _CheckoutView:
+def _checkout_view(collect, vcs_client, root: Path, dest: Path) -> _CheckoutView:
     """Copy the YAML the indexes read from the checkout at `root` into `dest`,
     as collect.py's `broker_mirror` lays out a snapshot, so a clone is read
     as the broker's snapshot would be.
 
-    A clone keeps what the snapshot leaves out: a link out of the tree, into
-    `.git` or through another link, and a special file (a FIFO, a device).
-    Each is skipped without being opened. Its region follows `broker_mirror`'s
-    rule: a YAML-named entry under `clusters/<c>/` drops that cluster's YAML,
-    a link into a dropped file drops its own region too, and any entry left
+    A clone keeps what the snapshot leaves out: a link the snapshot will not
+    follow (`_link_target`), and a special file (a FIFO, a device). Each is
+    skipped without being opened. Its region follows `broker_mirror`'s rule:
+    a YAML-named entry under `clusters/<c>/` drops that cluster's YAML, a
+    link into a dropped file drops its own region too, and any entry left
     out withholds every release and namespace answer
-    (MIRROR_RELEASES_WITHHELD_MARKER). A link inside the tree is copied as the
-    file it names. More YAML than MIRROR_MAX_FILES, or more bytes than
-    WORKSPACE_MAX_BYTES, indexes nothing.
+    (MIRROR_RELEASES_WITHHELD_MARKER). A link inside the tree, or a chain of
+    them, is copied as the file at its end. More YAML than MIRROR_MAX_FILES,
+    or more bytes than WORKSPACE_MAX_BYTES, indexes nothing.
     """
     left_out: dict[str, str] = {}
     files: dict[str, str] = {}
-    links: dict[str, str] = {}
+    # Every link in the checkout, as the snapshot collects them before it
+    # resolves any: whether a walk passes through one does not depend on order.
+    every_link: list[Path] = []
     for directory, subdirs, names in os.walk(root):
         here = Path(directory)
-        if GIT_DIR_NAME in subdirs:
+        for name in [name for name in subdirs if vcs_client._is_dotgit(name)]:
             # Packed objects, not manifests; workload_declarations skips them too.
-            subdirs.remove(GIT_DIR_NAME)
+            subdirs.remove(name)
         for name in list(subdirs):
-            path = here / name
-            if path.is_symlink():
-                # os.walk does not enter it; one the snapshot won't follow is left out.
+            if (here / name).is_symlink():
+                # os.walk does not enter it.
                 subdirs.remove(name)
-                if _link_target(root, path) is None:
-                    left_out[path.relative_to(root).as_posix()] = WORKSPACE_LINK_REASON
+                every_link.append(here / name)
         for name in names:
             path = here / name
             relative = path.relative_to(root).as_posix()
             mode = path.lstat().st_mode
             if stat.S_ISLNK(mode):
-                target = _link_target(root, path)
-                if target is None:
-                    left_out[relative] = WORKSPACE_LINK_REASON
-                elif collect._mirrored(name):
-                    links[relative] = target
+                every_link.append(path)
             elif collect._mirrored(name):
                 if stat.S_ISREG(mode):
                     files[relative] = relative
                 else:
                     left_out[relative] = WORKSPACE_SPECIAL_REASON
-    for relative, target in list(links.items()):
-        if target in links or target in left_out:
+    link_names = {path.relative_to(root).as_posix() for path in every_link}
+    targets: dict[str, str] = {}
+    for path in every_link:
+        relative = path.relative_to(root).as_posix()
+        target = _link_target(vcs_client, root, path, link_names)
+        if target is None:
+            left_out[relative] = WORKSPACE_LINK_REASON
+        else:
+            targets[relative] = target
+
+    def under_left_out(path: str) -> bool:
+        return any(path == entry or path.startswith(entry + "/") for entry in left_out)
+
+    # Each YAML-named link the snapshot keeps, with the paths its chain of
+    # links passes on the way to the file at its end (the last).
+    links: dict[str, list[str]] = {}
+    for relative, target in targets.items():
+        if not collect._mirrored(relative):
             continue
-        target_path = root / target
-        if not target_path.exists():
-            # A link with no target in the repository costs nothing: a clone reads it the same way.
-            del links[relative]
-        elif not stat.S_ISREG(target_path.lstat().st_mode):
-            del links[relative]
+        chain = [target]
+        while chain[-1] in targets and chain[-1] not in chain[:-1] and chain[-1] != relative:
+            chain.append(targets[chain[-1]])
+        end = chain[-1]
+        if under_left_out(end) or any(under_left_out(hop) for hop in chain):
+            # Charged below, as a link into a dropped entry.
+            links[relative] = chain
+        elif end in targets or end == relative or end in link_names or not (root / end).exists():
+            # A cycle, or no target in the repository: a clone reads it the
+            # same way, so it costs nothing.
+            continue
+        elif not stat.S_ISREG((root / end).lstat().st_mode):
             left_out[relative] = WORKSPACE_SPECIAL_REASON
+        else:
+            links[relative] = chain
     withheld = {relative for relative in left_out if collect._mirrored(relative)}
     clusters = {collect._cluster_tree(f"{relative}/-") for relative in withheld} - {None}
     while True:
+        # A hop the mirror drops: one left out, or a YAML-named one in a dropped cluster.
         dangling = {
             relative
-            for relative, target in links.items()
-            if relative not in left_out and (target in left_out or collect._cluster_tree(target) in clusters)
+            for relative, chain in links.items()
+            if relative not in left_out
+            and any(under_left_out(hop) or (collect._mirrored(hop) and collect._cluster_tree(hop) in clusters) for hop in chain)
         }
         for relative in dangling:
             left_out[relative] = WORKSPACE_DANGLING_REASON
@@ -24715,6 +24737,7 @@ def _checkout_view(collect, root: Path, dest: Path) -> _CheckoutView:
         if not added:
             break
         clusters |= added
+    links = {relative: chain[-1] for relative, chain in links.items()}
     kept = {**files, **links}
     kept = {relative: source for relative, source in kept.items() if collect._cluster_tree(relative) not in clusters}
     gaps = []
@@ -24787,7 +24810,7 @@ def annotate_locations(document: dict, workspace: str) -> tuple[int, list[str]]:
         return 0, [f"collect.py's indexes could not be imported ({type(exc).__name__}: {exc})"]
     try:
         with tempfile.TemporaryDirectory(prefix=collect.MIRROR_DIR_PREFIX) as holder:
-            view = _checkout_view(collect, root, Path(holder) / collect.MIRROR_TREE_NAME)
+            view = _checkout_view(collect, vcs_client, root, Path(holder) / collect.MIRROR_TREE_NAME)
             if view.tree is None:
                 return 0, view.gaps
             declarations = collect.workload_declarations(view.tree)
