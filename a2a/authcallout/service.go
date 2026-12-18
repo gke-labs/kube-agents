@@ -675,7 +675,7 @@ func (s *Service) authorize(ctx context.Context, req *jwt.AuthorizationRequestCl
 				// The helpers profile's scripts reach the decision-memory
 				// curator, while it is rendered (#9951): never a task
 				// connection, never another profile.
-				if c, ok := helpersCuratorGrants(m, id.Profile, att.PodName); ok {
+				if c, ok := helpersCuratorGrants(m, id.Profile, id.Tier, att.PodName); ok {
 					g.Publish = append(g.Publish, c.Publish...)
 					g.Subscribe = append(g.Subscribe, c.Subscribe...)
 				}

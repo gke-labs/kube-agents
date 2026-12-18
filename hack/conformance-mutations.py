@@ -9322,6 +9322,14 @@ Mutation(
         "grant the reply prefix to a pod name that isn't one subject token, so 'a' covers 'a.b''s replies",
     ),
     Mutation(
+        'A3-helpers-curator-grant-to-every-tier',
+        'a2a/authcallout/helpers_curator.go',
+        ('|| tier != helpersCuratorTier ',
+         ''),
+        'test_A3_a_profile_pods_own_connection_holds_no_task_subject',
+        "grant the curator subjects to every tier of the helpers profile, not its unattended tier only",
+    ),
+    Mutation(
         "A3-session-gains-publish-on-anothers-in-subject",
         "a2a/authcallout/session.go",
         ('\tg.Publish = append(g.Publish, inbox)\n\treturn g, nil\n}',

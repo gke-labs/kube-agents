@@ -31,6 +31,9 @@ const (
 	// helpersCuratorProfile is the one profile whose pods get the curator
 	// subjects: the profile the operator renders for helper scripts.
 	helpersCuratorProfile = "helpers"
+	// helpersCuratorTier is the one tier of it that gets them: the tier a
+	// helper schedule's script runs on (the chart's only allowedTiers entry).
+	helpersCuratorTier = "unattended"
 	// curatorIdentityUser is the curator's own bus user, which the operator
 	// writes into the map only while it renders the curator (a2aCuratorUser,
 	// under a2aCuratorEnabled). Its presence is the grant's condition.
@@ -43,16 +46,16 @@ const (
 	curatorReplyPrefix = "a2a.memory.reply."
 )
 
-// helpersCuratorGrants is what a helpers-profile pod connection gets beyond
-// profileGrants: the curator's query and outcome subjects to publish on, and
+// helpersCuratorGrants is what a helpers-profile pod connection on its
+// unattended tier gets beyond profileGrants: the curator's query and outcome subjects to publish on, and
 // replies on its own prefix only. Nothing for any other profile, nothing
 // while the served map holds no curator identity (the operator renders the
 // curator, and so writes that identity, only when the curator is on), and
 // nothing when the pod name isn't one subject token, so the reply prefix can
 // never cover another pod's replies ("a" would otherwise match "a.b"'s).
 // Brian's decision on #9951 (I-879).
-func helpersCuratorGrants(m *IdentityMap, profile, pod string) (Grants, bool) {
-	if profile != helpersCuratorProfile || !lib.ValidSubjectToken(pod) || !mapServesCurator(m) {
+func helpersCuratorGrants(m *IdentityMap, profile, tier, pod string) (Grants, bool) {
+	if profile != helpersCuratorProfile || tier != helpersCuratorTier || !lib.ValidSubjectToken(pod) || !mapServesCurator(m) {
 		return Grants{}, false
 	}
 	return Grants{

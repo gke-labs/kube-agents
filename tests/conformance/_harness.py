@@ -965,7 +965,7 @@ SOURCES: dict[str, Source] = {
             ") authorize(",
             'if taskToken == "" {',
             "profileGrants(id.Profile, id.Tier, att.PodName, topics)",
-            "helpersCuratorGrants(m, id.Profile, att.PodName)",
+            "helpersCuratorGrants(m, id.Profile, id.Tier, att.PodName)",
         ),
     ),
     # The helpers profile's curator subjects (#9951, Brian's I-879 decision):

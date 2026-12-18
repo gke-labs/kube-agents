@@ -200,18 +200,24 @@ func TestTheCuratorGrantNeedsASingleTokenPodAndThePlainCuratorEntry(t *testing.T
 		t.Fatal(err)
 	}
 	for _, pod := range []string{"", "a.b", "a*", "a>", "a b", ">", "*"} {
-		if g, ok := helpersCuratorGrants(m, "helpers", pod); ok || len(g.Publish)+len(g.Subscribe) != 0 {
+		if g, ok := helpersCuratorGrants(m, "helpers", "unattended", pod); ok || len(g.Publish)+len(g.Subscribe) != 0 {
 			t.Errorf("pod %q got %+v", pod, g)
 		}
 	}
-	if _, ok := helpersCuratorGrants(m, "helpers", helpersPod); !ok {
+	if _, ok := helpersCuratorGrants(m, "helpers", "unattended", helpersPod); !ok {
 		t.Fatal("a valid pod got no grant")
 	}
+	// The unattended tier only: any other tier of helpers gets nothing.
+	for _, tier := range []string{"read", "write", "", "Unattended"} {
+		if _, ok := helpersCuratorGrants(m, "helpers", tier, helpersPod); ok {
+			t.Errorf("tier %q got the curator subjects", tier)
+		}
+	}
 	narrowed := &IdentityMap{Identities: []Identity{{User: "curator", Narrowing: NarrowingProfile}}}
-	if _, ok := helpersCuratorGrants(narrowed, "helpers", helpersPod); ok {
+	if _, ok := helpersCuratorGrants(narrowed, "helpers", "unattended", helpersPod); ok {
 		t.Error("a narrowed entry named curator granted the curator subjects")
 	}
-	if _, ok := helpersCuratorGrants(nil, "helpers", helpersPod); ok {
+	if _, ok := helpersCuratorGrants(nil, "helpers", "unattended", helpersPod); ok {
 		t.Error("no map granted the curator subjects")
 	}
 }

@@ -8726,7 +8726,7 @@ class A3TheTaskPlaneSubjectSaysWhoWroteIt(unittest.TestCase):
                 "iferr!=nil{",
                 'returndecision{},fmt.Errorf("%snarrowsonprofile%q,but%w",att.ServiceAccount,id.Profile,err)',
                 "}",
-                "ifc,ok:=helpersCuratorGrants(m,id.Profile,att.PodName);ok{",
+                "ifc,ok:=helpersCuratorGrants(m,id.Profile,id.Tier,att.PodName);ok{",
                 "g.Publish=append(g.Publish,c.Publish...)",
                 "g.Subscribe=append(g.Subscribe,c.Subscribe...)",
                 "}",
@@ -8749,8 +8749,8 @@ class A3TheTaskPlaneSubjectSaysWhoWroteIt(unittest.TestCase):
 
         self.assertEqual(
             [
-                "funchelpersCuratorGrants(m*IdentityMap,profile,podstring)(Grants,bool){",
-                "ifprofile!=helpersCuratorProfile||!lib.ValidSubjectToken(pod)||!mapServesCurator(m){",
+                "funchelpersCuratorGrants(m*IdentityMap,profile,tier,podstring)(Grants,bool){",
+                "ifprofile!=helpersCuratorProfile||tier!=helpersCuratorTier||!lib.ValidSubjectToken(pod)||!mapServesCurator(m){",
                 "returnGrants{},false",
                 "}",
                 "returnGrants{",
@@ -8787,7 +8787,8 @@ class A3TheTaskPlaneSubjectSaysWhoWroteIt(unittest.TestCase):
                    for line in path.read_text(encoding="utf-8").splitlines()
                    if "helpersCuratorGrants(" in line and "func helpersCuratorGrants" not in line]
         self.assertEqual(1, len(callers), f"helpersCuratorGrants must have one call site, the pod branch; found {callers}")
-        for constant, value in (("helpersCuratorProfile", '"helpers"'), ("curatorIdentityUser", '"curator"'),
+        for constant, value in (("helpersCuratorProfile", '"helpers"'), ("helpersCuratorTier", '"unattended"'),
+                                ("curatorIdentityUser", '"curator"'),
                                 ("curatorQuerySubject", '"a2a.memory.query"'),
                                 ("curatorOutcomesSubject", '"a2a.topics.agent.platform.curator-outcomes"'),
                                 ("curatorReplyPrefix", '"a2a.memory.reply."')):
