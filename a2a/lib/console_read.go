@@ -32,8 +32,13 @@ const (
 	// #scheduled channel, and an event trigger's runs, for #alerts.
 	ConsoleReadScheduled = "scheduled"
 	ConsoleReadAlerts    = "alerts"
+	// ConsoleReadRun answers one unattended run's steps (#10222): the run a
+	// report page listed, named by its channel, job key and task id, read
+	// back from TASKS under the same rule the page used for its report.
+	ConsoleReadRun = "run"
 
-	// ConsoleReadMaxBytes bounds an ask: a login token and a conversation key.
+	// ConsoleReadMaxBytes bounds an ask: a login token and either a
+	// conversation key or a run's channel, job key, task id and page cursor.
 	ConsoleReadMaxBytes = 32 << 10
 	// ConsoleTurnReplyTokenLen is the length of a console turn's reply
 	// token: 32 lowercase hex digits, 128 random bits the web console mints
@@ -48,10 +53,32 @@ const (
 	// even at JSON escaping's worst, stays under the bus's 1MiB message.
 	ConsoleReadReportMax     = 20
 	ConsoleReadReportTextMax = 6 << 10
+
+	// ConsoleReadRunStepMax bounds the steps in one page of a run, and
+	// ConsoleReadRunStepTextMax each step's text; ConsoleReadRunPageBytes
+	// bounds a page's step text in all, and on a kept run's first page the
+	// result's text with it (the result's bytes come out of the steps'
+	// share). JSON escaping can write a byte as six (\u003c), so 128KiB of
+	// text is at most 768KiB encoded, and a full page of steps' other fields
+	// stays well inside the bus's 1MiB message. A page always holds its
+	// first step, which can't take a page over: a kept result (at most
+	// 96KiB) leaves the steps at least 32KiB, and one step, its tool and
+	// its text, is at most 8KiB.
+	ConsoleReadRunStepMax     = 200
+	ConsoleReadRunStepTextMax = 4 << 10
+	ConsoleReadRunPageBytes   = 128 << 10
+	// ConsoleRunCursorPrefix versions a run page's cursor: "s1." and the
+	// index of the next step, for a run read from TASKS.
+	// ConsoleRunKeptCursorPrefix is a run read from its kept record
+	// (ConsoleRunRecord): its index counts the kept steps. A cursor of the
+	// other kind than the answer's source restarts the run at its first
+	// page. The console only echoes back a next it was given.
+	ConsoleRunCursorPrefix     = "s1."
+	ConsoleRunKeptCursorPrefix = "k1."
 )
 
 // ConsoleReadOps are the asks the route answers.
-var ConsoleReadOps = []string{ConsoleReadConversations, ConsoleReadConversation, ConsoleReadTranscript, ConsoleReadScheduled, ConsoleReadAlerts}
+var ConsoleReadOps = []string{ConsoleReadConversations, ConsoleReadConversation, ConsoleReadTranscript, ConsoleReadScheduled, ConsoleReadAlerts, ConsoleReadRun}
 
 // ParseConsoleReadSubject returns the op an ask's subject names.
 func ParseConsoleReadSubject(subject string) (string, error) {
@@ -116,6 +143,16 @@ type ConsoleReadAsk struct {
 	// ConsoleReadListMax is ConsoleReadListMax. For the scheduled and
 	// alerts ops the bound is ConsoleReadReportMax.
 	Limit int `json:"limit,omitempty"`
+	// Channel, JobKey and TaskID name one run for the run op: the report
+	// channel it was listed in (scheduled or alerts) and the jobKey and
+	// taskId its page entry carried. The asker never names where the run's
+	// events are; the gateway reads that off the run's own report record.
+	Channel string `json:"channel,omitempty"`
+	JobKey  string `json:"jobKey,omitempty"`
+	TaskID  string `json:"taskId,omitempty"`
+	// Before continues a run's page where the last one stopped: the next
+	// of the answer before it, echoed back unchanged.
+	Before string `json:"before,omitempty"`
 }
 
 // ConsoleReadCode classifies a refusal, so the console can say what to do.
@@ -146,9 +183,105 @@ type ConsoleReadAnswer struct {
 	Reports       []ConsoleReport          `json:"reports,omitempty"`
 	// More says a report page stopped with records left unread: at its
 	// limit, or at the gateway's scan bound, so older reports may exist.
-	// There is no next-page cursor yet; the console's paging (#9347) adds
-	// one.
+	// A report page has no next-page cursor yet; the console's paging
+	// (#9347) adds one. For the run op, More says the run has steps past
+	// this page, and Next is where they start.
 	More bool `json:"more,omitempty"`
+	// Run is the run op's answer.
+	Run *ConsoleRun `json:"run,omitempty"`
+	// Next is where the next page starts, set exactly when More is, for the
+	// run op: the console sends it back as Before.
+	Next string `json:"next,omitempty"`
+}
+
+// ConsoleRun is one unattended run's steps, oldest first, as its executor
+// published them on TASKS: the model's progress prose, and each tool call by
+// its tool and title. Never its thinking. The gateway takes nothing else from an
+// activity entry: an executor that also publishes a call's input shape or a
+// result or error preview (hermes-bridge does) has them left out. Expired
+// says TASKS no longer holds the run (it keeps a task's events for a bounded
+// time); the run's report, on its page entry, is what remains.
+//
+// Once TASKS has let a run go, the steps the gateway kept of it at its end
+// (ConsoleRunRecord, #10231) are the answer when there is a record: Expired
+// stays false, State is the record's, and Result and NotKept come from it.
+// An answer read from TASKS never sets Result or NotKept.
+type ConsoleRun struct {
+	TaskID  string        `json:"taskId"`
+	State   string        `json:"state,omitempty"`
+	Steps   []ConsoleStep `json:"steps,omitempty"`
+	Expired bool          `json:"expired,omitempty"`
+	// Result is the task's result text as the gateway kept it beside the
+	// steps (scrubbed, and cut with a note), on the first page of a kept
+	// run only (an ask with no Before).
+	Result string `json:"result,omitempty"`
+	// NotKept says steps were dropped from the middle of a kept run, and
+	// where: on the one page whose steps cover NotKept.At, or the run's last
+	// page when the gap is after its last kept step.
+	NotKept *ConsoleRunGap `json:"notKept,omitempty"`
+	// Restarted says this page is the run's first again although the ask
+	// named a later one: its cursor counted the other source's steps (TASKS
+	// let the run go between two pages, or the other way round). The console
+	// appends pages, so it redraws the run from this page instead.
+	Restarted bool `json:"restarted,omitempty"`
+}
+
+// ConsoleRunGap is the run of steps a kept run dropped between its first and
+// its last ones. At is the absolute index in the run's kept steps (not in
+// the page) where the dropped ones would have begun, so they belong before
+// the kept step at At, or after the last when At is the kept count. Count
+// is how many were dropped.
+type ConsoleRunGap struct {
+	At    int `json:"at"`
+	Count int `json:"count"`
+}
+
+// ConsoleRunRecordVersion is the ConsoleRunRecord shape this build writes.
+const ConsoleRunRecordVersion = 1
+
+// ConsoleRunRecord is one unattended run's steps as the gateway keeps them in
+// ScheduledRunStepsBucket or EventRunStepsBucket (#10231), under the run's
+// report key, so the console can show a run after TASKS has aged its events
+// out. Steps are the run op's (ConsoleStep: progress prose, a tool call's
+// tool and title; never thinking), scrubbed and cut alike. A long run keeps
+// its first and last steps; Cut counts the ones dropped between them, and
+// CutAt is the index in Steps where that dropped run would begin (the first
+// part's length), set only when Cut is. Result is the task's result text,
+// scrubbed by the same shape rules and cut with a note.
+//
+// The gateway is the record's only writer and the run op its only reader,
+// which answers from it as a ConsoleRun; the console never decodes it.
+type ConsoleRunRecord struct {
+	V      int           `json:"v"`
+	TaskID string        `json:"taskId"`
+	State  string        `json:"state,omitempty"`
+	Steps  []ConsoleStep `json:"steps,omitempty"`
+	Cut    int           `json:"cut,omitempty"`
+	// CutAt is omitted when 0 (omitempty), so a missing cutAt reads as 0:
+	// Cut > 0 is the signal of a gap, never CutAt's presence, and a gap
+	// before the first kept step has no cutAt in the stored JSON.
+	CutAt  int    `json:"cutAt,omitempty"`
+	Result string `json:"result,omitempty"`
+}
+
+// ConsoleStep kinds.
+const (
+	// ConsoleStepThinking is a kind the run op no longer sends (the model's
+	// thinking is not shown); kept so a reader built against it still compiles.
+	ConsoleStepThinking = "thinking"
+	ConsoleStepProgress = "progress"
+	ConsoleStepTool     = "tool"
+)
+
+// ConsoleStep is one step of a run. Tool is the tool's name for a tool
+// step; Text is the prose or the tool call's title.
+// Truncated says Text was cut at ConsoleReadRunStepTextMax.
+type ConsoleStep struct {
+	Kind      string    `json:"kind"`
+	At        time.Time `json:"at,omitzero"`
+	Tool      string    `json:"tool,omitempty"`
+	Text      string    `json:"text,omitempty"`
+	Truncated bool      `json:"truncated,omitempty"`
 }
 
 // ConsoleReport is one unattended run's report, newest first in a page. It
