@@ -96,7 +96,8 @@ Every CI lane, the blocking presubmit and the nightlies, grades the install thro
 gateway's inject door, so that is the lane a case goes red or green on, and it is the harness's
 default transport: with `AGENT_TRANSPORT` unset a local run takes the same door, and needs
 `AGENT_INJECT_TOKEN`, from the `token` key of the `platform-agent-a2a-inject` Secret in the same
-namespace (without it every run is recorded as infrastructure, and the error says so).
+namespace (without it every run that would take the door is recorded as infrastructure, and the
+error says so).
 `PLATFORM_AGENT_TOKEN` is still read by the card-wake replay, whose turns go to the agent API on
 every transport. A case on `hack/eval/inject-lane-exclusions.txt` runs on no CI lane until it is
 moved off that list; run it over the agent API with `AGENT_TRANSPORT=api`, and say so in the pull

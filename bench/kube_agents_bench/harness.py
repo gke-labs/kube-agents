@@ -149,9 +149,11 @@ it reads):
         holder again on every respawn, so a standby's 503 is retried against
         the replica serving the door.
     AGENT_INJECT_TOKEN: The door's bearer token, required. With
-        ``AGENT_TRANSPORT`` unset and this unset too, every run is refused as
-        infrastructure before it contacts the install, with a message naming
-        both variables (:func:`_default_transport_refusal`). The operator
+        ``AGENT_TRANSPORT`` unset and this unset too, a run that would take
+        the default transport is refused as infrastructure before it contacts
+        the install, with a message naming both variables
+        (:func:`_default_transport_refusal`); a card-wake replay, a card-wait
+        ask and a door ask, which never use this token, are not. The operator
         renders it into the ``<agent>-a2a-inject`` Secret under its eval
         flag, and this is read the way the presubmit reads the agent's own
         key out of ``platform-agent-secrets``::
@@ -4105,17 +4107,45 @@ def _agent_transport() -> str:
     return os.environ.get("AGENT_TRANSPORT", DEFAULT_TRANSPORT)
 
 
-def _default_transport_refusal() -> str | None:
-    """Why a run on the default transport cannot start, or ``None`` when it can.
+def _skips_agent_transport(prompt: str) -> bool:
+    """Whether :meth:`KubeAgentsHarness._execute` sends ``prompt`` by a fixed
+    path whatever ``AGENT_TRANSPORT`` says: a card-wake replay (the agent API,
+    ``PLATFORM_AGENT_TOKEN``), a card-wait stopped ask or a door ask (the A2A
+    door, ``AGENT_A2A_DOOR_TOKEN``). A seed directive is looked through to the
+    ask after it. A prompt whose directive does not parse is not one of these:
+    it errors on its own path, and no turn is sent.
+    """
+    if board_seed.is_seed_ask(prompt):
+        try:
+            ask = board_seed.parse(prompt)
+        except ValueError:
+            return False
+        if ask is None:
+            return False
+        prompt = ask.prompt
+    try:
+        if card_wake.parse(prompt) is not None:
+            return True
+    except ValueError:
+        return False
+    return stop_hook.is_card_wait(prompt) or a2a_door.is_door_ask(prompt)
 
-    Only when ``AGENT_TRANSPORT`` is unset (#10235): the default is the inject
-    door, whose one setting without a default is ``AGENT_INJECT_TOKEN``. A run
-    that named its transport is left to that transport's own checks. Without
-    this, a run that leaned on the old ``api`` default would contact the
-    install (the purge floor, a seeded board, a throwaway profile) before the
-    inject path refused it for the token.
+
+def _default_transport_refusal(prompt: str) -> str | None:
+    """Why ``prompt`` cannot start on the default transport, or ``None`` when it can.
+
+    Only when ``AGENT_TRANSPORT`` is unset (#10235) and the prompt takes that
+    transport: the default is the inject door, whose one setting without a
+    default is ``AGENT_INJECT_TOKEN``. A run that named its transport is left
+    to that transport's own checks, and a prompt sent by a fixed path
+    (:func:`_skips_agent_transport`) to the checks of that path. Without this,
+    a run that leaned on the old ``api`` default would contact the install
+    (the purge floor, a seeded board, a throwaway profile) before the inject
+    path refused it for the token.
     """
     if "AGENT_TRANSPORT" in os.environ or os.environ.get("AGENT_INJECT_TOKEN", "").strip():
+        return None
+    if _skips_agent_transport(prompt):
         return None
     secret = os.environ.get("AGENT_SERVICE_NAME", _DEFAULT_AGENT_SERVICE_NAME) + _INJECT_TOKEN_SECRET_SUFFIX
     namespace = os.environ.get("AGENT_NAMESPACE", _DEFAULT_AGENT_NAMESPACE)
@@ -5008,13 +5038,14 @@ class KubeAgentsHarness(AgentHarness):
         A prompt opening with ``[bench:seed-done-cards count=<n>]`` seeds the
         board first (:meth:`_run_with_seeded_board`). Before anything else,
         every run tears down the cards an earlier run in this process seeded,
-        which that run left on the board for its own grading. Then a run on
-        the default transport without the inject door's token is refused as
-        infrastructure (:func:`_default_transport_refusal`), before anything
-        reaches the install.
+        which that run left on the board for its own grading. Then a prompt
+        that would take the default transport without the inject door's token
+        is refused as infrastructure (:func:`_default_transport_refusal`),
+        before anything reaches the install; a card-wake replay, a card-wait
+        ask and a door ask go by their own paths and are not refused.
         """
         board_seed.teardown_pending(_log.warning)
-        refusal = _default_transport_refusal()
+        refusal = _default_transport_refusal(prompt)
         if refusal is not None:
             # Before anything reaches the install: no seeded board, profile or
             # purge floor for a run that cannot send its prompt.

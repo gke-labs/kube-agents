@@ -117,7 +117,7 @@ JUDGE_PROVIDER=<provider> JUDGE_MODEL=<model> \
   uv run devops-bench ./tasks/<id> --agent-type kubeagents
 ```
 
-A local run takes the `inject` transport by default, the path every CI lane grades and every user's message takes ([Transports](#transports)). It needs an install with the inject door armed and `AGENT_INJECT_TOKEN`: with `AGENT_TRANSPORT` unset and no token, every run is recorded as infrastructure before it reaches the install, and the error names `AGENT_INJECT_TOKEN`, the Secret to read it from, and `AGENT_TRANSPORT=api`. To run on the agent API door instead, on an install without the inject door, set `AGENT_TRANSPORT=api` and export `PLATFORM_AGENT_TOKEN` as above. That transport is kept only until the card-wake replay, the scale and sized-fleet tooling and the gitops pilot move to `inject`, and goes with the API door.
+A local run takes the `inject` transport by default, the path every CI lane grades and every user's message takes ([Transports](#transports)). It needs an install with the inject door armed and `AGENT_INJECT_TOKEN`: with `AGENT_TRANSPORT` unset and no token, every run that would take that transport is recorded as infrastructure before it reaches the install (a card-wake replay, a card-wait stopped ask and a door ask go by their own paths and are not), and the error names `AGENT_INJECT_TOKEN`, the Secret to read it from, and `AGENT_TRANSPORT=api`. To run on the agent API door instead, on an install without the inject door, set `AGENT_TRANSPORT=api` and export `PLATFORM_AGENT_TOKEN` as above. That transport is kept only until the card-wake replay, the scale and sized-fleet tooling and the gitops pilot move to `inject`, and goes with the API door.
 
 A run on the default measures some things differently from a run on `api`:
 
@@ -403,6 +403,8 @@ remain separate transport Scenarios.
 Tasks that provision infrastructure name their OpenTofu stack relative to `BENCH_TF_ROOT`; point it at a stack directory in this repo so the eval never depends on stacks bundled with the library:
 
 ```bash
+export AGENT_INJECT_TOKEN=$(kubectl get secret platform-agent-a2a-inject -n <namespace> \
+  -o jsonpath='{.data.token}' | base64 --decode)
 AGENT_CLUSTER_CONTEXT=gke_<project>_<location>_<agent-cluster> \
   PROJECT_ID=<project> CLUSTER_NAME=<task-cluster> \
   BENCH_TF_ROOT=./tf uv run devops-bench ./tasks --agent-type kubeagents

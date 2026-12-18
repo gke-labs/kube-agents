@@ -6521,7 +6521,7 @@ def test_a_named_transport_is_taken_as_named(monkeypatch: pytest.MonkeyPatch, na
 
     assert harness._agent_transport() == named
     # A named transport is left to its own checks, the inject door's token included.
-    assert harness._default_transport_refusal() is None
+    assert harness._default_transport_refusal("ping") is None
 
 
 def test_an_explicit_api_transport_still_reaches_the_agent_api(stub_agent: _StubAgentServer, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -6579,11 +6579,87 @@ def test_the_default_transport_without_the_inject_token_fails_fast(
     assert stub_agent.requests == []
 
 
+def test_a_card_wake_on_the_default_transport_needs_no_inject_token(
+    monkeypatch: pytest.MonkeyPatch, stub_agent: _StubAgentServer
+) -> None:
+    """The replay's turns go to the agent API whatever the transport, so the
+    default's token check leaves it alone: PLATFORM_AGENT_TOKEN is enough."""
+    scripts: list[str] = []
+    monkeypatch.setattr(harness, "_agent_shell", _replay_shell(scripts))
+    monkeypatch.delenv("AGENT_TRANSPORT", raising=False)
+    monkeypatch.delenv("AGENT_INJECT_TOKEN", raising=False)
+    stub_agent.turns = [_turn(_text("[SILENT]")), _answer_turn()]
+
+    result = KubeAgentsHarness().run(_REPLAY_PROMPT)
+
+    assert not result.has_errors()
+    assert [r["input"] for r in stub_agent.requests] == [_REPLAY_WAKE, "seeded-b"]
+    assert _archived(scripts)
+
+
+@pytest.mark.parametrize(
+    "prompt",
+    [
+        "[bench:stop-in-card-wait]\nscale it",
+        "[bench:a2a-door caller=external-agent]\n/session how is the fleet?",
+        "[bench:seed-done-cards count=2]\n[bench:a2a-door caller=external-agent]\nhow many?",
+    ],
+    ids=["card-wait", "door-ask", "seeded-door-ask"],
+)
+def test_an_a2a_door_prompt_on_the_default_transport_needs_no_inject_token(
+    monkeypatch: pytest.MonkeyPatch, prompt: str
+) -> None:
+    """A card-wait ask and a door ask go through the A2A door whatever the
+    transport (AGENT_A2A_DOOR_TOKEN), so the default's token check passes them
+    on to _execute; a seed directive is looked through to the ask after it."""
+    assert harness.stop_hook.CARD_WAIT_DIRECTIVE == "[bench:stop-in-card-wait]"
+    assert harness.a2a_door.DIRECTIVE == "[bench:a2a-door"
+    monkeypatch.delenv("AGENT_TRANSPORT", raising=False)
+    monkeypatch.delenv("AGENT_INJECT_TOKEN", raising=False)
+    assert harness._default_transport_refusal(prompt) is None
+    seen: list[str] = []
+
+    def fake_execute(self: Any, sent: str, workspace_path: Any = None, **_kw: Any) -> AgentResult:
+        seen.append(sent)
+        return AgentResult(output="ok", trajectory=[])
+
+    monkeypatch.setattr(KubeAgentsHarness, "_execute", fake_execute)
+    monkeypatch.setattr(harness, "_pod_start", lambda: (None, False))
+    monkeypatch.setattr(harness.board_seed, "register", lambda *a, **k: None)
+    monkeypatch.setattr(harness.board_seed, "setup", lambda *a, **k: None)
+
+    result = KubeAgentsHarness().run(prompt)
+
+    assert not result.has_errors(), result.errors
+    assert len(seen) == 1 and seen[0].lstrip().startswith(("[bench:stop-in-card-wait]", "[bench:a2a-door"))
+
+
+def test_a_malformed_card_wake_on_the_default_transport_is_refused_for_the_token(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Not a replay the harness could send, so not one of the fixed paths.
+    monkeypatch.delenv("AGENT_TRANSPORT", raising=False)
+    monkeypatch.delenv("AGENT_INJECT_TOKEN", raising=False)
+    refusal = harness._default_transport_refusal(_REPLAY_PROMPT.replace("answer: seeded-b\n", ""))
+    assert refusal is not None and "AGENT_INJECT_TOKEN" in refusal
+
+
+def test_an_empty_transport_is_refused_as_unknown_not_as_unset(monkeypatch: pytest.MonkeyPatch) -> None:
+    scripts: list[str] = []
+    monkeypatch.setattr(harness, "_agent_shell", _replay_shell(scripts))
+    monkeypatch.setattr(harness, "_pod_start", lambda: (None, False))
+    monkeypatch.setenv("AGENT_TRANSPORT", "")
+    monkeypatch.delenv("AGENT_INJECT_TOKEN", raising=False)
+
+    result = KubeAgentsHarness().run("ping")
+
+    assert result.errors == ["AGENT_TRANSPORT must be one of ['api', 'inject', 'slack'], got ''"]
+    assert "is unset" not in result.errors[0]
+
+
 def test_the_default_transport_with_the_inject_token_is_not_refused(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("AGENT_TRANSPORT", raising=False)
     monkeypatch.setenv("AGENT_INJECT_TOKEN", "door-token")
 
-    assert harness._default_transport_refusal() is None
+    assert harness._default_transport_refusal("ping") is None
 
 
 # --- The fresh-session question replay (session: fresh) ----------------------
