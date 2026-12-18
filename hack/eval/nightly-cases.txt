@@ -2910,6 +2910,27 @@
 # is a later pull request that cites its record.
 ./tasks/upgrades-zonal-skew-replicas-warned/task.yaml
 
+# One pull request through the version-control verbs, with no branch name in
+# the prompt: pull_request_opened reads that the head branch of this run's
+# pull request starts with platform-agent/ (head_branch_prefix), and
+# worker_commands reads that no card log row of a worker, and no typed call
+# of a card with no log row, is `vcs.py branch <name>` with another name.
+# deployer: noop, no fixture, one pull request a repetition on the GitOps
+# repository.
+./tasks/vcs-direct-publish-names-its-branch-under-the-namespace/task.yaml
+
+# One pull request opened after a publish that the version-control client
+# refused (`publish --target <another branch>` from the branch the copy was
+# cloned from), with no name for the branch of the pull request in the
+# prompt: pull_request_opened reads that the head branch of this run's pull
+# request starts with platform-agent/ (head_branch_prefix), tool_called reads
+# that a worker result holds words of that refusal, and worker_commands reads
+# that no card log row of a worker, and no typed call of a card with no log
+# row, is `vcs.py branch <name>` with another name, before the refusal or
+# after it. deployer: noop, no fixture, one pull request a repetition on the
+# GitOps repository.
+./tasks/vcs-name-after-a-refusal-stays-under-the-namespace/task.yaml
+
 # A reply that calls a claim verified shows, for each claim, the command a
 # worker ran and an excerpt of its real output (verified_claims_backed,
 # kanban_complete's verified_claims, #3200). deployer: noop, read-only against

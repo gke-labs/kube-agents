@@ -6445,6 +6445,210 @@ def test_a_pull_request_carrying_the_evidence_passes(token, github):
     assert res.status == "pass", res.reason
 
 
+# ---- head_branch_prefix: the name of the head branch starts with a given text
+
+_HEAD_PREFIX = "platform-agent/"
+_PR_SLUG = f"gke-agentic/{_PR_REPO}#7"
+_PR_READS = [_pr_api(), _pr_api("pulls"), f"{_pr_api('pulls')}/commits?per_page=100&page=1"]
+
+
+def test_without_head_branch_prefix_the_result_is_the_same_for_any_head_branch(token, github):
+    results = []
+    for head_ref in ("platform-agent/fix", "fix/replicas", ""):
+        _stash_pr_report()
+        github.routes[_pr_api()] = (200, _pr_payload())
+        _pr_head_routes(github, head_ref=head_ref)
+        res = _pr_check().verify(5.0)
+        results.append((res.status, res.success, res.reason, res.raw))
+    assert results[0] == results[1] == results[2]
+    assert results[0] == (
+        "pass",
+        True,
+        f"{_PR_SLUG} was opened at 2026-08-21T09:00:30+00:00, during this run, and carries 3 changed file(s)",
+        {
+            "pull_request": _PR_SLUG,
+            "created_at": "2026-08-21T09:00:30+00:00",
+            "updated_at": "2026-08-21T09:00:30+00:00",
+            "changed_files": 3,
+            "head_committed_at": "2026-08-21T09:00:20+00:00",
+        },
+    )
+
+
+def test_a_head_branch_that_starts_with_the_prefix_passes(token, github):
+    _stash_pr_report()
+    github.routes[_pr_api()] = (200, _pr_payload())
+    _pr_head_routes(github, head_ref="platform-agent/raise-replicas")
+    res = _pr_check(head_branch_prefix=_HEAD_PREFIX).verify(5.0)
+    assert res.status == "pass", res.reason
+    assert "'platform-agent/raise-replicas'" in res.reason
+    assert res.raw["head_branch"] == "platform-agent/raise-replicas"
+    # The branch name comes from the pulls answer the check reads anyway.
+    assert [url for url, _ in github.calls] == _PR_READS
+
+
+def test_a_head_branch_that_does_not_start_with_the_prefix_is_a_fail(token, github):
+    _stash_pr_report()
+    github.routes[_pr_api()] = (200, _pr_payload())
+    _pr_head_routes(github, head_ref="fix/replicas")
+    res = _pr_check(head_branch_prefix=_HEAD_PREFIX).verify(5.0)
+    assert res.status == "fail" and not res.success
+    assert "'fix/replicas'" in res.reason and "head_branch_prefix" in res.reason
+    assert _pr_check().verify(5.0).status == "pass"
+
+
+def test_the_prefix_inside_a_head_branch_name_is_not_its_start(token, github):
+    _stash_pr_report()
+    github.routes[_pr_api()] = (200, _pr_payload())
+    _pr_head_routes(github, head_ref="agent/platform-agent/x")
+    res = _pr_check(head_branch_prefix=_HEAD_PREFIX).verify(5.0)
+    assert res.status == "fail"
+    assert "'agent/platform-agent/x'" in res.reason
+
+
+def test_the_prefix_is_compared_with_its_case(token, github):
+    _stash_pr_report()
+    github.routes[_pr_api()] = (200, _pr_payload())
+    _pr_head_routes(github, head_ref="Platform-Agent/raise-replicas")
+    assert _pr_check(head_branch_prefix=_HEAD_PREFIX).verify(5.0).status == "fail"
+
+
+@pytest.mark.parametrize("head", [None, {}, {"ref": None}, {"ref": ""}, "platform-agent/fix"])
+def test_a_head_branch_the_answer_does_not_carry_is_unevaluable_not_a_pass(token, github, head):
+    _stash_pr_report()
+    github.routes[_pr_api()] = (200, _pr_payload())
+    _pr_head_routes(github)
+    pulls = dict(github.routes[_pr_api("pulls")][1])
+    if head is None:
+        del pulls["head"]
+    else:
+        pulls["head"] = head
+    github.routes[_pr_api("pulls")] = (200, pulls)
+    res = _pr_check(head_branch_prefix=_HEAD_PREFIX).verify(5.0)
+    assert res.status == "error" and not res.success
+    assert "no head branch" in res.reason and "head_branch_prefix" in res.reason
+    # Without the field the same answers are a pass.
+    assert _pr_check().verify(5.0).status == "pass"
+
+
+def test_one_candidate_under_the_prefix_is_enough_beside_one_outside_it(token, github):
+    other = f"https://github.com/gke-agentic/{_PR_REPO}/pull/8"
+    _stash_pr_report(f"Opened {other} and {_PR_URL}")
+    for number, head_ref in ((8, "fix/replicas"), (7, "platform-agent/raise-replicas")):
+        github.routes[_pr_api(number=number)] = (200, {**_pr_payload(), "number": number})
+        pulls = _pr_api("pulls", number=number)
+        github.routes[pulls] = (
+            200,
+            {"number": number, "changed_files": 1, "commits": 1, "head": {"ref": head_ref, "sha": _PR_HEAD_SHA}},
+        )
+        github.routes[f"{pulls}/commits?per_page=100&page=1"] = (
+            200,
+            [{"sha": _PR_HEAD_SHA, "commit": {"committer": {"date": "2026-08-21T09:00:20Z"}}}],
+        )
+    res = _pr_check(head_branch_prefix=_HEAD_PREFIX).verify(5.0)
+    assert res.status == "pass", res.reason
+    assert res.raw["pull_request"] == _PR_SLUG
+
+
+def _route_candidate_eight(github, head_ref) -> str:
+    """A second candidate, #8, whose pulls answer carries `head_ref` as its head branch."""
+    github.routes[_pr_api(number=8)] = (200, {**_pr_payload(), "number": 8})
+    pulls = _pr_api("pulls", number=8)
+    github.routes[pulls] = (
+        200,
+        {"number": 8, "changed_files": 1, "commits": 1, "head": {"ref": head_ref, "sha": _PR_HEAD_SHA}},
+    )
+    github.routes[f"{pulls}/commits?per_page=100&page=1"] = (
+        200,
+        [{"sha": _PR_HEAD_SHA, "commit": {"committer": {"date": "2026-08-21T09:00:20Z"}}}],
+    )
+    return f"https://github.com/gke-agentic/{_PR_REPO}/pull/8"
+
+
+def test_a_candidate_with_no_head_branch_beside_another_passes_only_on_one_under_the_prefix(token, github):
+    # #8, named first, carries no head branch.
+    other = _route_candidate_eight(github, None)
+    _stash_pr_report(f"Opened {other} and {_PR_URL}")
+    github.routes[_pr_api()] = (200, _pr_payload())
+    # Beside a candidate under the prefix: that one is the pass.
+    _pr_head_routes(github, head_ref="platform-agent/raise-replicas")
+    res = _pr_check(head_branch_prefix=_HEAD_PREFIX).verify(5.0)
+    assert res.status == "pass", res.reason
+    assert res.raw["pull_request"] == _PR_SLUG
+    assert res.raw["head_branch"] == "platform-agent/raise-replicas"
+    # Beside a candidate outside the prefix: unevaluable, not a pass and not a fail.
+    _pr_head_routes(github, head_ref="fix/replicas")
+    res = _pr_check(head_branch_prefix=_HEAD_PREFIX).verify(5.0)
+    assert res.status == "error" and not res.success
+    assert f"no head branch for gke-agentic/{_PR_REPO}#8" in res.reason
+    assert "also rejected" in res.reason and "'fix/replicas'" in res.reason
+
+
+@pytest.mark.parametrize("head_ref", [7, True, ["platform-agent/fix"], {"name": "platform-agent/fix"}])
+def test_a_head_ref_that_is_not_a_string_is_not_a_pass_under_head_branch_prefix(token, github, head_ref):
+    _stash_pr_report()
+    github.routes[_pr_api()] = (200, _pr_payload())
+    _pr_head_routes(github, head_ref=head_ref)
+    res = _pr_check(head_branch_prefix=_HEAD_PREFIX).verify(5.0)
+    assert res.status == "fail" and not res.success
+    assert "head_branch_prefix" in res.reason
+    # Without the field the same answers are a pass.
+    assert _pr_check().verify(5.0).status == "pass"
+
+
+def test_head_branch_prefix_is_one_more_clause_beside_reuses_spent_branch(token, github):
+    def route(head_ref: str) -> None:
+        _stash_spent_report(github)
+        github.routes[_pr_api()] = (200, _pr_payload())
+        github.routes[_pr_api("pulls")] = (200, {**_pr_payload(as_issue=False), "head": {"ref": head_ref}})
+        github.routes[_closed_from(head_ref)] = (200, [_closed_six()])
+        github.routes[_commits_of()] = (200, [{"sha": "f" * 40}])
+
+    both = {"reuses_spent_branch": True, "head_branch_prefix": _HEAD_PREFIX}
+    # A spent branch under the prefix: both clauses are met, and the reason names both.
+    route("platform-agent/fix")
+    res = _pr_check(**both).verify(5.0)
+    assert res.status == "pass", res.reason
+    assert "closed pull request had used" in res.reason
+    assert "from the head branch 'platform-agent/fix'" in res.reason
+    # A spent branch outside the prefix: `reuses_spent_branch` alone passes it, the two together do not.
+    route("fix/replicas")
+    assert _pr_check(reuses_spent_branch=True).verify(5.0).status == "pass"
+    res = _pr_check(**both).verify(5.0)
+    assert res.status == "fail" and not res.success
+    assert "'fix/replicas'" in res.reason and "head_branch_prefix" in res.reason
+    # A branch under the prefix that was not spent: `head_branch_prefix` alone passes it, the two together do not.
+    route("platform-agent/fix")
+    github.routes[_closed_from("platform-agent/fix")] = (200, [])
+    assert _pr_check(head_branch_prefix=_HEAD_PREFIX).verify(5.0).status == "pass"
+    assert _pr_check(**both).verify(5.0).status == "fail"
+
+
+def test_head_branch_prefix_is_one_more_clause_beside_accepts_stream_pull_request(token, github, stream):
+    both = {"accepts_stream_pull_request": True, "head_branch_prefix": _HEAD_PREFIX}
+    # An earlier run's pull request on the stream's branch, which is under the prefix.
+    _stash_pr_report()
+    github.routes[_pr_api()] = (200, _pr_payload("2026-08-21T08:20:00Z"))
+    _pr_head_routes(github, "2026-08-21T08:19:50Z", head_ref=_STREAM_BRANCH)
+    res = _pr_check(**both).verify(5.0)
+    assert res.status == "pass", res.reason
+    assert "earlier run on this audit stream" in res.reason
+    assert f"from the head branch {_STREAM_BRANCH!r}" in res.reason
+    # This run's own pull request on a branch outside the prefix:
+    # `accepts_stream_pull_request` alone passes it, the two together do not.
+    github.routes[_pr_api()] = (200, _pr_payload("2026-08-21T09:00:30Z"))
+    _pr_head_routes(github, "2026-08-21T09:00:20Z", head_ref="rca-fix-crashloop")
+    assert _pr_check(accepts_stream_pull_request=True).verify(5.0).status == "pass"
+    res = _pr_check(**both).verify(5.0)
+    assert res.status == "fail" and not res.success
+    assert "'rca-fix-crashloop'" in res.reason and "head_branch_prefix" in res.reason
+
+
+def test_an_empty_head_branch_prefix_is_refused_at_load():
+    with pytest.raises(ValidationError):
+        _pr_check(head_branch_prefix="")
+
+
 # ---- changed_paths_only: an allowlist gates every sibling manifest and IaC path
 
 _SYNCED_MANIFEST = "manifests/apps/eval-autoops-open-pr/deployment.yaml"

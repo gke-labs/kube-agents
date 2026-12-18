@@ -8083,7 +8083,8 @@ class PullRequestOpenedVerifier(BaseVerifier):
     only when no other candidate passes. With ``reuses_spent_branch`` it also
     asks that the branch carried a closed pull request created during this
     run, that the candidate does not contain that one's head revision, and
-    that the report names that one too.
+    that the report names that one too. With ``head_branch_prefix`` it also
+    asks that the name of the candidate's head branch starts with that text.
 
     With ``accepts_stream_pull_request`` the two "since this run started"
     clauses measure instead from when the first unit on the case's audit
@@ -8187,6 +8188,21 @@ class PullRequestOpenedVerifier(BaseVerifier):
     # every other clause here. Read from the same `/issues/{n}` answer as the
     # rest (GitLab: the merge request's `description`), so it costs no call.
     body_contains: list[str] = Field(default_factory=list)
+    # The text the name of the pull request's head branch must start with,
+    # compared from the first character and case-sensitive. Absent, the branch
+    # name is not read. A candidate whose answer carries no head branch is
+    # unevaluable, not a pass. Read from the `/pulls/{n}` answer `_head_push`
+    # holds (GitLab: the merge request's `source_branch`), so it costs no call.
+    head_branch_prefix: str | None = Field(default=None, min_length=1)
+
+    def _head_branch_outside(self, slug: str, head_branch: str) -> str | None:
+        """Why the head branch fails :attr:`head_branch_prefix`, or None."""
+        if head_branch.startswith(self.head_branch_prefix or ""):
+            return None
+        return (
+            f"{slug}: its head branch {head_branch!r} does not start with "
+            f"{self.head_branch_prefix!r} (`head_branch_prefix`)"
+        )
 
     def _body_missing(self, body: object) -> str | None:
         """Why the description fails :attr:`body_contains`, or None."""
@@ -8809,6 +8825,17 @@ class PullRequestOpenedVerifier(BaseVerifier):
                     f"stream's `finish` names ({stream_branch}*) — another case's "
                     "merge request, not the stream's"
                 ), None
+        head_branch = ""
+        if self.head_branch_prefix is not None:
+            head_branch = str(mr.get("source_branch") or "")
+            if not head_branch:
+                return "unresolved", (
+                    f"GitLab returned no source branch for {slug}, so "
+                    "`head_branch_prefix` could not be evaluated"
+                ), None
+            outside = self._head_branch_outside(slug, head_branch)
+            if outside:
+                return "reject", outside, None
         if self.reuses_spent_branch:
             outcome = self._gitlab_spent_before(base, slug, number, mr, token, budget, started, named)
             if outcome is not None:
@@ -8828,12 +8855,14 @@ class PullRequestOpenedVerifier(BaseVerifier):
             "changed file(s)"
             + (", on a branch this run's closed merge request had used"
                if self.reuses_spent_branch else "")
+            + (f", from the source branch {head_branch!r}" if head_branch else "")
         ), {
             "pull_request": slug,
             "created_at": created.isoformat(),
             "updated_at": updated.isoformat() if updated else None,
             "changed_files": changed,
             "head_committed_at": pushed.isoformat() if pushed else None,
+            **({"head_branch": head_branch} if head_branch else {}),
         }
 
     def _gitlab_spent_before(
@@ -9182,6 +9211,20 @@ class PullRequestOpenedVerifier(BaseVerifier):
                         "case's pull request, not the stream's"
                     )
                     continue
+            head_branch = ""
+            if self.head_branch_prefix is not None:
+                head = (pull or payload).get("head")
+                head_branch = str((head if isinstance(head, dict) else {}).get("ref") or "")
+                if not head_branch:
+                    unresolved.append(
+                        f"GitHub returned no head branch for {slug}, so "
+                        "`head_branch_prefix` could not be evaluated"
+                    )
+                    continue
+                outside = self._head_branch_outside(slug, head_branch)
+                if outside:
+                    rejected.append(outside)
+                    continue
             if self.reuses_spent_branch:
                 try:
                     rejection, unevaluable = self._spent_before(
@@ -9297,13 +9340,15 @@ class PullRequestOpenedVerifier(BaseVerifier):
                 f"{changed if changed is not None else 'an unreported number of'} "
                 "changed file(s)"
                 + (", on a branch this run's closed pull request had used"
-                   if self.reuses_spent_branch else ""),
+                   if self.reuses_spent_branch else "")
+                + (f", from the head branch {head_branch!r}" if head_branch else ""),
                 raw={
                     "pull_request": slug,
                     "created_at": created.isoformat(),
                     "updated_at": updated.isoformat() if updated else None,
                     "changed_files": changed,
                     "head_committed_at": pushed.isoformat() if pushed else None,
+                    **({"head_branch": head_branch} if head_branch else {}),
                 },
             )
 

@@ -1046,6 +1046,9 @@ class WorkingCopyTest(unittest.TestCase):
         with self.assertRaises(vcs_client.VcsError) as caught:
             vcs_client.publish("acme/infra", target="release")
         self.assertIn("cloned from", str(caught.exception))
+        # The bench case vcs-name-after-a-refusal-stays-under-the-namespace
+        # reads these words in a worker result.
+        self.assertIn("which is the branch this copy was cloned from", str(caught.exception))
         self.assertIn(
             "Make a branch of your own under platform-agent/ with `vcs.py branch platform-agent/<change>` and publish that",
             str(caught.exception),
