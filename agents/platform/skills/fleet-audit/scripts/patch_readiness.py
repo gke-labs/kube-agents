@@ -1516,7 +1516,7 @@ def attach_fleet_spread(entries: list[dict]) -> None:
         entry.pop("_status", None)
 
 
-def attach_incumbent_topic(entries: list[dict], *, unhinted: frozenset[str] = frozenset()) -> None:
+def attach_incumbent_topic(entries: list[dict]) -> None:
     """Name the topic the rest of the fleet already publishes to, in place.
 
     §3.10 tells the agent to write one fleet-scoped topic across every
@@ -1555,11 +1555,6 @@ def attach_incumbent_topic(entries: list[dict], *, unhinted: frozenset[str] = fr
     if len(topics) != 1:
         return
     for entry in readable:
-        # A merge's entry whose record was cut to fit has no excerpt to judge
-        # the filter exemption below by, so it gets no hint (`merge_records`);
-        # its own topic still counts above.
-        if entry.get("name") in unhinted:
-            continue
         for candidate in entry.get("candidates") or []:
             if candidate.get("check") != "no-notifications":
                 continue
@@ -3296,10 +3291,11 @@ def candidate_summary(manifest: dict) -> list[str]:
 # Connector read. It prints one sealed record (`--cluster-record`) on this
 # script's own stdout: the entry the sweep would hold for the cluster before
 # its two fleet passes, and the private fields those passes read. The parent
-# (`--merge-records`) reads nothing from the fleet: it puts the private
-# fields back, runs `attach_fleet_spread` (3.3) and `attach_incumbent_topic`
-# (3.10's fleet topic) as the sweep does, and prints the sweep's manifest, so
-# `audit_report.py precheck` and `finish --manifest-file` read it unchanged.
+# (`--merge-records`) reads nothing from the fleet and prints the sweep's
+# manifest, so `audit_report.py precheck` and `finish --manifest-file` read it
+# unchanged. It makes neither of the sweep's fleet-wide claims, 3.3's spread
+# and 3.10's incumbent topic, until it has the fleet's cluster set as an input
+# of its own (#10284): 3.3 is unevaluated on every row and no hint is added.
 # fleet_drift.py's and fleet_stockout.py's splits are the pattern.
 #
 # The served order is the parent's. A child writes no stamp, and its record
@@ -3331,10 +3327,10 @@ RECORD_KEYS = frozenset({
     "kind", "version", "checks_revision", "target", "project", "error", "entry", "private",
     "reporter_started", "excerpts_dropped", "config_connector_read",
 })
-# The inputs of the two fleet passes, as a collected entry's underscored
-# fields hold them in the sweep (`collect_project`): `private[key]` goes back
-# on the entry as `_<key>` before `attach_fleet_spread` and
-# `attach_incumbent_topic` run, and they pop them as in the sweep.
+# The inputs of the sweep's two fleet passes, as a collected entry's
+# underscored fields hold them (`collect_project`). The merge does not run
+# those passes yet (#10284), but a record still carries them, validated, for
+# the merge that will once it has the fleet's cluster set.
 RECORD_PRIVATE_KEYS = ("master_version", "status", "notification_topic", "bare_name")
 RECORD_OUTCOMES = frozenset({OUTCOME_COLLECTED, OUTCOME_OUT_OF_SCOPE})
 RECORD_COMMAND_KEYS = frozenset({"check", "command", "rc", "duration_s", "output_sha256"})
@@ -3808,6 +3804,26 @@ def _write_back_stamps(good: dict[str, dict], targets: list[str], run_start: dat
         _write_last_run(_state_dir(project), project, project_stamps)
 
 
+# Until the merge has the fleet's cluster set as an input of its own, its
+# targets are the parent's scope page, which can be stale or silently short
+# (#10284): it cannot confirm it holds every cluster, so it makes neither of
+# the sweep's fleet-wide claims. 3.3 is marked unevaluated on every collected
+# row, with this reason, and `finish` then requires the document to name it in
+# `limitations` and refuses it in `checks_run`.
+MERGE_FLEET_SPREAD_UNEVALUATED_REASON = (
+    "the merge can't confirm it holds every cluster of the fleet (#10284), so the fleet's version spread isn't judged"
+)
+
+
+def _unjudge_fleet_spread(entry: dict) -> None:
+    """3.3 on a merged row: not run, so out of `commands` (the record carries
+    the sweep's `clusters list` evidence for it), no candidate, and in
+    `checks_unevaluated` with MERGE_FLEET_SPREAD_UNEVALUATED_REASON."""
+    entry["commands"] = [c for c in entry["commands"] if c.get("check") != "fleet-spread"]
+    entry["candidates"] = [c for c in entry["candidates"] if c.get("check") != "fleet-spread"]
+    entry.setdefault("checks_unevaluated", []).append({"check": "fleet-spread", "reason": MERGE_FLEET_SPREAD_UNEVALUATED_REASON})
+
+
 def merge_records(results: list[tuple[str, str]], *, project: str | None = None, run_start: datetime | None = None) -> dict:
     """The manifest a parent writes from its children's records.
 
@@ -3816,10 +3832,11 @@ def merge_records(results: list[tuple[str, str]], *, project: str | None = None,
     cluster (no record, a refused or cut one, a record for another cluster,
     two records, a second result for the same cluster, one over the size a
     result carries, a record that holds no cluster) makes that cluster a
-    `gate-failed` row and touches no other cluster's own checks. Each
-    collected entry gets its private fields back, and the sweep's own
-    `attach_fleet_spread` and `attach_incumbent_topic` run over them, as
-    `collect_fleet` runs them after its sweep. The clusters are ordered by
+    `gate-failed` row and touches no other cluster's own checks. The two
+    fleet passes `collect_fleet` runs after its sweep are not run: 3.3 is
+    unevaluated on every collected row (`_unjudge_fleet_spread`) and no 3.10
+    topic hint is added, since the merge cannot confirm it holds every
+    cluster of the fleet (#10284). The clusters are ordered by
     project, location and name, so two merges of the same records are the
     same in any order; the scope row is the sweep's (`_merge_scope`).
 
@@ -3856,11 +3873,12 @@ def merge_records(results: list[tuple[str, str]], *, project: str | None = None,
             entries.append(_gate_failed_cluster(target, body["error"]))
         else:
             entry = json.loads(json.dumps(body["entry"]))
-            for key in RECORD_PRIVATE_KEYS if body["private"] is not None else ():
-                entry[f"_{key}"] = body["private"][key]
+            if entry.get("outcome") == OUTCOME_COLLECTED:
+                _unjudge_fleet_spread(entry)
             entries.append(entry)
-    attach_fleet_spread(entries)
-    attach_incumbent_topic(entries, unhinted=frozenset(t for t, body in good.items() if body["excerpts_dropped"]))
+    # No 3.10 hint either: the incumbent topic is a claim about the rest of
+    # the fleet, which the merge cannot confirm it holds, and no hint is no
+    # claim (§3.10's naming rule stands, as on a fleet nobody has enrolled).
     if partial:
         entries.append(
             {

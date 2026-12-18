@@ -5286,6 +5286,40 @@ def undated(manifest):
     return {k: v for k, v in manifest.items() if k not in ("started_at", "finished_at")}
 
 
+# What `attach_incumbent_topic` appends to a no-notifications excerpt.
+TOPIC_HINT_MARK = "; other clusters in this fleet publish upgrade notifications to "
+
+
+def without_fleet_claims(manifest):
+    """`manifest` with the two fleet-wide claims a merge does not make taken
+    out of every row (#10284): 3.3's fleet-spread (its candidate, its
+    command, and the merge's checks_unevaluated entry for it) and 3.10's
+    incumbent-topic hint. Everything else is compared as it stands."""
+    out = json.loads(json.dumps(manifest))
+    for entry in out["clusters"]:
+        if entry.get("outcome") != pr.OUTCOME_COLLECTED:
+            continue
+        entry["candidates"] = [c for c in entry["candidates"] if c["check"] != "fleet-spread"]
+        for candidate in entry["candidates"]:
+            if candidate["check"] == "no-notifications":
+                candidate["excerpt"] = candidate["excerpt"].split(TOPIC_HINT_MARK)[0]
+        entry["commands"] = [c for c in entry["commands"] if c["check"] != "fleet-spread"]
+        if "checks_unevaluated" in entry:
+            entry["checks_unevaluated"] = [u for u in entry["checks_unevaluated"] if u["check"] != "fleet-spread"]
+            if not entry["checks_unevaluated"]:
+                del entry["checks_unevaluated"]
+    return out
+
+
+def same_but_fleet_claims(test, merged, sweep):
+    """The merge equals the sweep but for the two fleet-wide claims, rows and digest."""
+    test.assertEqual(by_target(without_fleet_claims(merged)), by_target(without_fleet_claims(sweep)))
+    test.assertEqual(
+        manifest_delta.manifest_digest(without_fleet_claims(merged)),
+        manifest_delta.manifest_digest(without_fleet_claims(sweep)),
+    )
+
+
 class MergeRecordsTest(SplitCase):
     """The parent's merge: the sweep's manifest from its children's records,
     with both fleet passes rebuilt over them."""
@@ -5302,24 +5336,36 @@ class MergeRecordsTest(SplitCase):
         self.assertEqual(self.fleet.unmodelled, [])
         self.assertNotIn("error", merged)
         self.assertEqual(set(merged), set(sweep))
-        self.assertEqual(by_target(merged), by_target(sweep))
-        self.assertEqual(manifest_delta.manifest_digest(merged), manifest_delta.manifest_digest(sweep))
+        # Equal but for the two fleet-wide claims the merge does not make.
+        same_but_fleet_claims(self, merged, sweep)
         self.assertEqual(
             {k: v for k, v in undated(merged).items() if k != "clusters"},
             {k: v for k, v in undated(sweep).items() if k != "clusters"},
         )
-        # The fixture exercises what it says, on the rows the merge wrote.
+        # Those two differences, stated: the sweep files the spread and the
+        # hint, the merge marks the spread unevaluated and hints nothing.
+        swept = by_target(sweep)
+        self.assertIn("fleet-spread", {c["check"] for c in swept["alpha/us-central1/lag"]["candidates"]})
+        swept_note = next(c for c in swept["alpha/us-east1/quiet"]["candidates"] if c["check"] == "no-notifications")
+        self.assertIn(SplitFleet.TOPIC, swept_note["excerpt"])
         got = by_target(merged)
+        for name, entry in got.items():
+            if entry["outcome"] != pr.OUTCOME_COLLECTED:
+                continue
+            with self.subTest(name=name):
+                self.assertIn({"check": "fleet-spread", "reason": pr.MERGE_FLEET_SPREAD_UNEVALUATED_REASON}, entry["checks_unevaluated"])
+                self.assertNotIn("fleet-spread", {c["check"] for c in entry["commands"]})
+                self.assertNotIn("fleet-spread", {c["check"] for c in entry["candidates"]})
+        self.assertNotIn(TOPIC_HINT_MARK, json.dumps(merged))
+        # The fixture exercises what it says, on the rows the merge wrote.
         filed = {(name, c["check"], c["object"]) for name, e in got.items() for c in e.get("candidates", [])}
-        self.assertIn(("alpha/us-central1/lag", "fleet-spread", "Cluster/lag"), filed)
         self.assertIn(("alpha/us-central1/lag", "master-behind", "Cluster/lag"), filed)
         self.assertIn(("alpha/us-central1/lag", pr.UPGRADE_BLOCKED_CHECK, "Cluster/lag"), filed)
         self.assertIn(("alpha/us-east1/quiet", "no-notifications", "Cluster/quiet"), filed)
         self.assertIn(("alpha/us-east1/quiet", pr.SURGE_QUOTA_CHECK, "NodePool/surge-pool"), filed)
         self.assertIn(("beta/us-central1/edge", pr.SYSTEM_CRD_WEBHOOK_CHECK, "ValidatingWebhookConfiguration/seeded-crd-gate"), filed)
-        notified = next(c for c in got["alpha/us-east1/quiet"]["candidates"] if c["check"] == "no-notifications")
-        self.assertIn(SplitFleet.TOPIC, notified["excerpt"])
         self.assertEqual(got["beta/us-central1/fresh"]["outcome"], pr.OUTCOME_OUT_OF_SCOPE)
+        self.assertNotIn("checks_unevaluated", got["beta/us-central1/fresh"])
         self.assertNotIn('"_', json.dumps(merged))
 
     def test_the_digest_is_the_same_over_shuffled_record_orders(self):
@@ -5340,25 +5386,65 @@ class MergeRecordsTest(SplitCase):
                 self.assertEqual(undated(again), undated(first))
                 self.assertEqual(manifest_delta.manifest_digest(again), manifest_delta.manifest_digest(first))
 
-    def test_the_spread_is_found_when_its_laggard_and_newest_are_in_different_records(self):
-        """lag (1.33) is in alpha's record, edge (1.35) in beta's: only a merge
-        that runs attach_fleet_spread over both finds the two-minor spread."""
-        merged = by_target(pr.merge_records(self.fleet.results(["alpha/us-central1/lag", "beta/us-central1/edge"])))
-        spread = [c for c in merged["alpha/us-central1/lag"]["candidates"] if c["check"] == "fleet-spread"]
-        self.assertEqual(len(spread), 1)
-        self.assertIn("1.33–1.35", spread[0]["excerpt"])
-        self.assertFalse([c for c in merged["beta/us-central1/edge"]["candidates"] if c["check"] == "fleet-spread"])
-        # With the newest cluster's record missing, there is no spread to find.
-        alone = by_target(pr.merge_records(self.fleet.results(["alpha/us-central1/lag"])))
-        self.assertFalse([c for c in alone["alpha/us-central1/lag"]["candidates"] if c["check"] == "fleet-spread"])
+    def test_the_merge_marks_fleet_spread_unevaluated_with_the_reason(self):
+        """lag (1.33) and edge (1.35) span two minors, which the sweep files as
+        3.3. The merge cannot confirm it holds every cluster of the fleet
+        (#10284), so it files no spread finding and records none as run: it
+        marks the check unevaluated on every collected row, with the reason."""
+        merged = by_target(pr.merge_records(self.fleet.results(["alpha/us-central1/lag", "beta/us-central1/edge", "beta/us-central1/fresh"])))
+        for name in ("alpha/us-central1/lag", "beta/us-central1/edge"):
+            with self.subTest(name=name):
+                entry = merged[name]
+                self.assertFalse([c for c in entry["candidates"] if c["check"] == "fleet-spread"])
+                self.assertFalse([c for c in entry["commands"] if c["check"] == "fleet-spread"])
+                self.assertEqual(
+                    [u for u in entry["checks_unevaluated"] if u["check"] == "fleet-spread"],
+                    [{"check": "fleet-spread", "reason": pr.MERGE_FLEET_SPREAD_UNEVALUATED_REASON}],
+                )
+        self.assertIn("#10284", pr.MERGE_FLEET_SPREAD_UNEVALUATED_REASON)
+        # A row the merge did not collect carries no check at all.
+        self.assertNotIn("checks_unevaluated", merged["beta/us-central1/fresh"])
+        gone = by_target(pr.merge_records([("alpha/us-central1/lag", "")]))
+        self.assertEqual(gone["alpha/us-central1/lag"]["outcome"], "gate-failed")
+        self.assertNotIn("checks_unevaluated", gone["alpha/us-central1/lag"])
 
-    def test_the_topic_note_is_found_when_the_incumbent_is_another_record(self):
+    def test_the_merge_attaches_no_topic_hint(self):
+        """edge publishes to TOPIC and quiet has Pub/Sub off: the sweep names
+        TOPIC on quiet's finding, the merge names nothing, whole or cut."""
         merged = by_target(pr.merge_records(self.fleet.results(["alpha/us-east1/quiet", "beta/us-central1/edge"])))
+        child = self.fleet.record("alpha/us-east1/quiet")
         [note] = [c for c in merged["alpha/us-east1/quiet"]["candidates"] if c["check"] == "no-notifications"]
-        self.assertIn(f"publish upgrade notifications to {SplitFleet.TOPIC}", note["excerpt"])
-        alone = by_target(pr.merge_records(self.fleet.results(["alpha/us-east1/quiet"])))
-        [bare] = [c for c in alone["alpha/us-east1/quiet"]["candidates"] if c["check"] == "no-notifications"]
-        self.assertNotIn("publish upgrade notifications", bare["excerpt"])
+        [recorded] = [c for c in child["entry"]["candidates"] if c["check"] == "no-notifications"]
+        self.assertEqual(note["excerpt"], recorded["excerpt"])
+        self.assertNotIn(TOPIC_HINT_MARK, json.dumps(merged))
+        cut, incumbent = "alpha/us-central1/lag", "beta/us-central1/edge"
+        body = record_body(cut, excerpts_dropped=True)
+        body["entry"]["candidates"][0]["excerpt"] = ""
+        topic = record_body(incumbent, private={"master_version": "1.35.8-gke.1796000", "status": "RUNNING", "notification_topic": SplitFleet.TOPIC, "bare_name": "edge"})
+        topic["entry"]["candidates"] = []
+        merged = by_target(pr.merge_records([(cut, pr.seal_record(body)), (incumbent, pr.seal_record(topic))]))
+        [note] = [c for c in merged[cut]["candidates"] if c["check"] == "no-notifications"]
+        self.assertEqual(note["excerpt"], "")
+        # A topic of the wrong shape is still refused in a record.
+        topic["private"]["notification_topic"] = "gke-upgrade-notifications"
+        refused = by_target(pr.merge_records([(incumbent, pr.seal_record(topic))]))
+        self.assertEqual(refused[incumbent]["error"], "the record's notification topic is not a Pub/Sub topic path")
+
+    def test_the_merged_manifest_passes_audit_report_s_cross_check(self):
+        """fleet-spread in checks_unevaluated is the manifest's own field for
+        a check that did not run: the draft names it in `limitations` and
+        `cross_check_manifest` takes it; a document that claims it ran is refused."""
+        self.scoped()
+        merged = pr.merge_records(self.fleet.results())
+        draft = audit_report.draft_findings(merged, pr.AUDIT_ID)
+        audit_report.cross_check_manifest(draft, merged)  # must not raise
+        lag = next(c for c in draft["scope"]["clusters"] if c["name"] == "alpha/us-central1/lag")
+        self.assertIn("fleet-spread", lag["limitations"])
+        claimed = json.loads(json.dumps(draft))
+        lag = next(c for c in claimed["scope"]["clusters"] if c["name"] == "alpha/us-central1/lag")
+        lag["checks_run"] = [*lag.get("checks_run", []), {"check": "fleet-spread", "command": "gcloud container clusters list"}]
+        with self.assertRaises(audit_report.ValidationError):
+            audit_report.cross_check_manifest(claimed, merged)
 
     def test_one_bad_child_touches_only_its_own_row(self):
         self.scoped()
@@ -5372,14 +5458,7 @@ class MergeRecordsTest(SplitCase):
         })
         for name in set(good) - {"beta/us-central1/edge"}:
             with self.subTest(name=name):
-                if name == "alpha/us-east1/quiet":
-                    # edge was the incumbent: without it no topic is named.
-                    self.assertEqual(
-                        [c for c in merged[name]["candidates"] if c["check"] != "no-notifications"],
-                        [c for c in good[name]["candidates"] if c["check"] != "no-notifications"],
-                    )
-                else:
-                    self.assertEqual(merged[name], good[name])
+                self.assertEqual(merged[name], good[name])
 
     def test_one_bad_child_off_the_fleet_passes_touches_only_its_own_row(self):
         """A child whose cluster feeds neither fleet pass: every other row is
@@ -5472,8 +5551,7 @@ class MergeRecordsTest(SplitCase):
         err = io.StringIO()
         with redirect_stderr(err):
             merged = pr.merge_records(results, project="alpha")
-        self.assertEqual(by_target(merged), by_target(sweep))
-        self.assertEqual(manifest_delta.manifest_digest(merged), manifest_delta.manifest_digest(sweep))
+        same_but_fleet_claims(self, merged, sweep)
         [note] = [c for c in by_target(merged)["alpha/us-east1/quiet"]["candidates"] if c["check"] == "no-notifications"]
         self.assertNotIn(SplitFleet.TOPIC, note["excerpt"])
         self.assertIn("beta/us-central1/edge", err.getvalue())
@@ -5487,8 +5565,7 @@ class MergeRecordsTest(SplitCase):
         results = self.fleet.results()
         with redirect_stderr(io.StringIO()):
             merged = pr.merge_records(results)
-        self.assertEqual(by_target(merged), by_target(sweep))
-        self.assertEqual(manifest_delta.manifest_digest(merged), manifest_delta.manifest_digest(sweep))
+        same_but_fleet_claims(self, merged, sweep)
         [note] = [c for c in by_target(merged)["alpha/us-east1/quiet"]["candidates"] if c["check"] == "no-notifications"]
         self.assertNotIn(SplitFleet.TOPIC, note["excerpt"])
 
@@ -5509,8 +5586,7 @@ class MergeRecordsTest(SplitCase):
         pr.declared_scope.set("alpha,beta", None, exclude)
         with redirect_stderr(io.StringIO()):
             merged = pr.merge_records(results)
-        self.assertEqual(by_target(merged), by_target(sweep))
-        self.assertEqual(manifest_delta.manifest_digest(merged), manifest_delta.manifest_digest(sweep))
+        same_but_fleet_claims(self, merged, sweep)
         self.assertNotIn(lag, by_target(merged))
         self.assertFalse(self.last_run_path("alpha").exists() and "us-central1/lag" in json.loads(self.last_run_path("alpha").read_text()))
 
@@ -5539,25 +5615,6 @@ class MergeRecordsTest(SplitCase):
             pr.merge_records([result(lag, flag), result(edge, pr.kcc_health.READ_IN_FLIGHT)])[pr.kcc_health.READ_STAMP_FIELD] is False,
             False,
         )
-
-    def test_a_cut_record_gets_no_topic_hint(self):
-        """A filtered-notification cluster is exempt from the hint by its
-        excerpt; cut to fit, the excerpt is gone and the exemption cannot be
-        judged, so no hint. Its fleet-spread and everything else stand."""
-        cut, incumbent = "alpha/us-central1/lag", "beta/us-central1/edge"
-        body = record_body(cut, excerpts_dropped=True)
-        body["entry"]["candidates"][0]["excerpt"] = ""
-        topic = record_body(incumbent, private={"master_version": "1.35.8-gke.1796000", "status": "RUNNING", "notification_topic": SplitFleet.TOPIC, "bare_name": "edge"})
-        topic["entry"]["candidates"] = []
-        merged = by_target(pr.merge_records([(cut, pr.seal_record(body)), (incumbent, pr.seal_record(topic))]))
-        [note] = [c for c in merged[cut]["candidates"] if c["check"] == "no-notifications"]
-        self.assertEqual(note["excerpt"], "")
-        self.assertIn("fleet-spread", {c["check"] for c in merged[cut]["candidates"]})
-        # The same record uncut still gets the hint: the pass ran.
-        whole = record_body(cut)
-        merged = by_target(pr.merge_records([(cut, pr.seal_record(whole)), (incumbent, pr.seal_record(topic))]))
-        [note] = [c for c in merged[cut]["candidates"] if c["check"] == "no-notifications"]
-        self.assertIn(SplitFleet.TOPIC, note["excerpt"])
 
     def test_the_config_connector_stamp_reaches_the_merge(self):
         self.assertIs(pr.merge_records(self.fleet.results())[pr.kcc_health.READ_STAMP_FIELD], False)
@@ -5775,15 +5832,20 @@ class MergeSizeTest(SplitCase):
         results = [(t, cut if t == lag else r) for t, r in self.fleet.results()]
         with mock.patch.object(pr, "RECORD_MAX_CHARS", len(full.strip()) - 1):
             merged = pr.merge_records(results)
-        got, want = by_target(merged)[lag], by_target(sweep)[lag]
-        self.assertEqual(manifest_delta.manifest_digest(merged), manifest_delta.manifest_digest(sweep))
+        # The digest, not the rows: the cut child ran without the scope flags,
+        # so its recorded reporter command differs, which the digest ignores.
+        self.assertEqual(
+            manifest_delta.manifest_digest(without_fleet_claims(merged)),
+            manifest_delta.manifest_digest(without_fleet_claims(sweep)),
+        )
+        got, want = without_fleet_claims(merged), without_fleet_claims(sweep)
+        got, want = by_target(got)[lag], by_target(want)[lag]
         self.assertEqual(got["outcome"], "collected")
         self.assertEqual(
             [{k: v for k, v in c.items() if k != "excerpt"} for c in got["candidates"]],
             [{k: v for k, v in c.items() if k != "excerpt"} for c in want["candidates"]],
         )
-        # The merge's own fleet-spread excerpt is the merge's, not the child's.
-        self.assertEqual({c["check"] for c in got["candidates"] if c["excerpt"]}, {"fleet-spread"})
+        self.assertEqual({c["check"] for c in got["candidates"] if c["excerpt"]}, set())
 
 
 class ServedOrderCarryTest(SplitCase):
