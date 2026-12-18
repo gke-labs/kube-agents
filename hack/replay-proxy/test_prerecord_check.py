@@ -813,7 +813,9 @@ class OwnerVouchesTest(_MismatchBase):
         code, c = check(cl)
         self.assertEqual((code, c.findings), (pc.EXIT_CLEAN, []))
         repeated = sorted({r for r in reads if reads.count(r) > 1})
-        self.assertEqual(repeated, [], reads)
+        # The answer path reads its pods and ReplicaSets again on purpose (test_a_pod_replaced_mid_run_...).
+        self.assertEqual(repeated, [("pods", NS), ("replicasets", NS)], reads)
+        self.assertEqual([r for r in reads if r in repeated].count(("pods", NS)), 2, reads)
 
     def test_every_owner_named_must_vouch(self):
         # One good owner beside one that doesn't exist: the object isn't vouched for.
@@ -872,6 +874,23 @@ class OwnerVouchesTest(_MismatchBase):
         code, c = check(cl)
         self.assertIn("daemonset tools/sneaky is neither GKE's, the chart's nor vouched for by an owner that exists and "
                       "passes (owner Deployment/nope doesn't exist in tools with the uid named)", c.findings)
+
+    def test_a_pod_replaced_mid_run_is_read_by_the_answer_path(self):
+        # The proxy's pod is replaced from its ReplicaSet after check_namespace read the namespace; the
+        # EndpointSlice now names the new pod. The answer path must see the new pod, not the earlier list.
+        cl = Cluster()
+        args = pc.parse(["--project", "p", "--verifier", "v.py"])
+        c = pc.Check(args, cl)
+        original = c.check_dns_zones
+
+        def replace_then_read():
+            old = cl.pods[1]
+            cl.pods[1] = dict(old, metadata=dict(old["metadata"], name="proxy-2"))
+            cl.slices["inference-gateway"][0]["endpoints"][0]["targetRef"]["name"] = "proxy-2"
+            original()
+        c.check_dns_zones = replace_then_read
+        code = c.run_all()
+        self.assertEqual((code, c.findings), (pc.EXIT_CLEAN, []))
 
     def test_a_reference_without_a_uid_vouches_for_nothing(self):
         cl = Cluster()

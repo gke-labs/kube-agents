@@ -400,10 +400,13 @@ class Check:
             self._listed[key] = self.items(resource, all_namespaces=True)
         return self._listed[key]
 
-    def listed(self, resource: str, namespace: str) -> List[Dict[str, Any]]:
-        """A resource in one namespace, read once (or taken from listed_all's read)."""
+    def listed(self, resource: str, namespace: str, fresh: bool = False) -> List[Dict[str, Any]]:
+        """A resource in one namespace, read once (or taken from listed_all's
+        read). fresh reads it again and keeps that read."""
         key = (resource, namespace)
-        if key not in self._listed:
+        if fresh:
+            self._listed[key] = self.items(resource, namespace=namespace)
+        elif key not in self._listed:
             if (resource, "*") in self._listed:
                 self._listed[key] = [o for o in self._listed[(resource, "*")]
                                      if o.get("metadata", {}).get("namespace") == namespace]
@@ -797,8 +800,11 @@ class Check:
             if decl is None or live["spec"].get("selector") != decl["spec"].get("selector") or ports(live) != ports(decl):
                 self.findings.append(f"{ns}/service/{name} differs from the release's manifest")
         pods_by_deploy: Dict[str, List[Dict[str, Any]]] = {}
-        replicasets = {rs["metadata"]["name"]: rs for rs in self.listed("replicasets", ns)}
-        for pod in self.listed("pods", ns):
+        # Read again, not taken from check_namespace's read several checks back:
+        # a pod replaced since (an eviction, a rollout settling) would otherwise
+        # be missing here while its EndpointSlice, read below, names it.
+        replicasets = {rs["metadata"]["name"]: rs for rs in self.listed("replicasets", ns, fresh=True)}
+        for pod in self.listed("pods", ns, fresh=True):
             for ref in pod["metadata"].get("ownerReferences") or []:
                 rs = replicasets.get(ref.get("name")) if ref.get("kind") == "ReplicaSet" else None
                 for rs_ref in (rs or {}).get("metadata", {}).get("ownerReferences") or []:
