@@ -286,6 +286,51 @@ func TestTheDispatchConfigCarriesAProfilesScripts(t *testing.T) {
 	}
 }
 
+// spec.scripts[].bus reaches the dispatch config on the helpers profile
+// alone (#9951): the auth callout grants the curator's subjects to helpers
+// pods only, so an opt-in on any other profile is dropped here, and the
+// worker drops it again. Off, the field is omitted, so a dispatcher or worker
+// from before it reads the same config.
+func TestTheDispatchConfigCarriesTheBusOptInOnHelpersOnly(t *testing.T) {
+	agent := a2aTestAgent()
+	optIn := func(p *agentv1alpha1.AgentProfile) {
+		p.Spec.Scripts = []agentv1alpha1.AgentProfileScript{
+			{Name: "memory-dream", Path: agentv1alpha1.AgentProfileScriptRoot + "helpers/memory_dream_row.py", TimeoutSeconds: 300, Bus: true},
+			{Name: "feedback-prompt", Path: agentv1alpha1.AgentProfileScriptRoot + "helpers/feedback_prompt_row.py", TimeoutSeconds: 300},
+		}
+	}
+	profiles := []agentv1alpha1.AgentProfile{
+		testAgentProfile(agent.Namespace, "helpers", optIn),
+		testAgentProfile(agent.Namespace, "fleet-audit", optIn),
+		testAgentProfile(agent.Namespace, "helpers-x", optIn),
+	}
+	cfg, err := desiredDispatchConfig(agent, profiles)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range cfg.Profiles {
+		want := map[string]bool{"memory-dream": p.Name == "helpers", "feedback-prompt": false}
+		if len(p.Scripts) != len(want) {
+			t.Fatalf("%s: scripts %+v", p.Name, p.Scripts)
+		}
+		for _, sc := range p.Scripts {
+			if sc.Bus != want[sc.Name] {
+				t.Errorf("%s/%s: bus %v, want %v", p.Name, sc.Name, sc.Bus, want[sc.Name])
+			}
+		}
+	}
+	raw, err := json.Marshal(a2aDispatchScript{Name: "s", Path: agentv1alpha1.AgentProfileScriptRoot + "s.py", TimeoutSeconds: 60})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "bus") {
+		t.Errorf("a script without the opt-in renders %s", raw)
+	}
+	if a2aScriptBusProfile != "helpers" {
+		t.Errorf("a2aScriptBusProfile is %q; the callout grants the curator's subjects to helpers only", a2aScriptBusProfile)
+	}
+}
+
 // spec.scriptsOnly reaches the dispatch config as written, so the dispatcher
 // refuses a submission naming no script even when the gateway that sent it
 // read no card saying so (#5622). It isn't inferred from spec.scripts either

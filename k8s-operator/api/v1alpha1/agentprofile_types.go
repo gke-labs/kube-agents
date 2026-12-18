@@ -292,6 +292,15 @@ type AgentProfileScript struct {
 	// +kubebuilder:validation:Minimum=1
 	// +required
 	TimeoutSeconds int32 `json:"timeoutSeconds"`
+
+	// Bus, true, hands the script its worker's own bus connection settings:
+	// the bus URL and CA, the pod's bus token path, and the pod name as the
+	// bus user (#9951). It is honoured only on the helpers profile, whose pods
+	// the auth callout grants the decision-memory curator's subjects while
+	// the curator is rendered; on any other profile it is ignored. Absent or
+	// false, the script gets no bus setting.
+	// +optional
+	Bus bool `json:"bus,omitempty"`
 }
 
 // AgentProfilePersona is the persona artifact.
