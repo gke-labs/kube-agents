@@ -12,8 +12,8 @@ import (
 // carry a title (#10221). Off, only a conversation its adapter positively
 // knows to be open (SessionRecord.Open: a Slack public channel, a Google
 // Chat space discoverable to the org-default audience) is titled and listed
-// with its title, while its channel's newest known state is open too
-// (chatChannelStates); a private channel or space, or one whose openness the
+// with its title, while its channel's own key reads open too
+// (chatChannelTitled); a private channel or space, or one whose openness the
 // platform doesn't say (every Teams and Discord channel), stays untitled.
 // On, every channel and space conversation is. A DM or group DM is never titled either way. Off until
 // the decision on private channels' titles is made.
@@ -51,41 +51,47 @@ func chatBackendOf(key string) string {
 // message whose adapter read the channel's type (InboundMessage.Channel)
 // marks it a channel, clearing any group DM mark, and says whether it is
 // open as of when the message was sent (InboundMessage.SentAt, or now where
-// the adapter gives none): a channel made private stops being listed with
-// its title, and a turn sent before the record's state time changes nothing
-// of it. A message the adapter read as a group DM (InboundMessage.GroupDM)
-// marks it one and clears its channel marks (Channel, Open, OpenAt), so a
-// wrong guess, such as an id-only shortcut's, is undone by the next real
-// turn. A message that places nothing (a click, a press, a DM) leaves every
-// mark as it was.
-func noteChannel(rec *SessionRecord, msg InboundMessage) {
-	noteChannelAt(rec, msg, time.Now().UTC())
+// the adapter gives none): a turn sent before the record's state time
+// changes nothing of it. A message the adapter read as a group DM
+// (InboundMessage.GroupDM) marks it one and clears its channel marks
+// (Channel, Open, OpenAt), so a wrong guess, such as an id-only shortcut's,
+// is undone by the next real turn. A message that places nothing (a click, a
+// press, a DM) leaves every mark as it was.
+//
+// It returns the turn's word on its channel, dated as OpenAt would be, and
+// whether the turn placed the conversation in a channel at all: the caller
+// stores that word on the channel's own key (Gateway.noteChatChannel), which
+// alone says whether the channel is open for the chats op's titles.
+func noteChannel(rec *SessionRecord, msg InboundMessage) (chatChannelWord, bool) {
+	return noteChannelAt(rec, msg, time.Now().UTC())
 }
 
 // noteChannelAt is noteChannel at now: OpenAt records the message's SentAt,
 // or now when it has none or names a time after now.
-func noteChannelAt(rec *SessionRecord, msg InboundMessage, now time.Time) {
+func noteChannelAt(rec *SessionRecord, msg InboundMessage, now time.Time) (chatChannelWord, bool) {
 	if msg.GroupDM && !msg.Channel {
 		// A real turn's platform data beats an earlier guess (an id-only
 		// shortcut's C… id taken for a channel): the record is a group DM
 		// and no channel's witness.
 		rec.GroupDM = true
 		rec.Channel, rec.Open, rec.OpenAt = false, false, time.Time{}
-		return
+		return chatChannelWord{}, false
 	}
 	if !msg.Channel {
-		return
+		return chatChannelWord{}, false
 	}
 	rec.Channel, rec.GroupDM = true, false
 	at := now
 	if !msg.SentAt.IsZero() && msg.SentAt.Before(now) {
 		at = msg.SentAt.UTC()
 	}
+	word := chatChannelWord{Open: msg.Open, At: at}
 	if !rec.OpenAt.IsZero() && at.Before(rec.OpenAt) {
-		return
+		return word, true
 	}
 	rec.Open = msg.Open
 	rec.OpenAt = at
+	return word, true
 }
 
 // chatChannelOf names the channel or space a chat conversation is a thread
@@ -101,88 +107,48 @@ func chatChannelOf(key string) string {
 	return ""
 }
 
-// chatChannelState is the newest word a placing turn gave on one channel.
-type chatChannelState struct {
-	open bool
-	at   time.Time
-	// undated is set by a record that says the channel is private but not
-	// when (a zero OpenAt): it closes the channel whatever newer records
-	// say, so a record that lost its time can only hide titles.
-	undated bool
-}
-
-// chatChannelStates is each channel's open state as recs last saw it: the
-// Open of its record placed most recently, so a turn in a new thread of a
-// channel made private closes every older thread of it too. A tie reads as
-// not open, and so does any record saying private with no time
-// (chatChannelState.undated). A channel with no turn since keeps its last
-// state until its records are reaped; the state is the records', so it
-// survives a restart.
-//
-// A record of the channel with no Channel mark that was active after the
-// newest open witness's OpenAt is an undated private witness too. This
-// gateway marks every record it places in a channel, so such a record is one
-// an older gateway rewrote whole, dropping Channel, Open and OpenAt (after a
-// rollback), or one no turn has placed yet: either way its turn may have
-// seen the channel private, and an older open witness must not reopen it.
-// A DM's key names no channel (chatChannelOf), so a DM never counts.
-func chatChannelStates(recs []*SessionRecord) map[string]chatChannelState {
-	out := map[string]chatChannelState{}
-	newestOpen := map[string]time.Time{}
+// chatChannelUnmarked is, per channel, the latest activity of its records
+// with no Channel mark. This gateway marks every record it places in a
+// channel, so such a record is one an older gateway rewrote whole, dropping
+// Channel, Open and OpenAt (after a rollback), or one no turn has placed
+// yet: either way its turn may have seen the channel private and written no
+// key, so a channel's key older than that activity can't say it is open
+// (chatChannelTitled). A DM's key names no channel (chatChannelOf), so a DM
+// never counts.
+func chatChannelUnmarked(recs []*SessionRecord) map[string]time.Time {
+	out := map[string]time.Time{}
 	for _, rec := range recs {
-		if rec == nil || !rec.Channel {
+		if rec == nil || rec.Channel {
 			continue
 		}
 		ch := chatChannelOf(rec.Key)
 		if ch == "" {
 			continue
 		}
-		cur, seen := out[ch]
-		switch {
-		case !seen || rec.OpenAt.After(cur.at):
-			cur.open, cur.at = rec.Open, rec.OpenAt
-		case rec.OpenAt.Equal(cur.at) && !rec.Open:
-			cur.open = false
+		if rec.LastActivity.After(out[ch]) {
+			out[ch] = rec.LastActivity
 		}
-		if !rec.Open && rec.OpenAt.IsZero() {
-			cur.undated = true
-		}
-		if at, ok := newestOpen[ch]; rec.Open && (!ok || rec.OpenAt.After(at)) {
-			newestOpen[ch] = rec.OpenAt
-		}
-		out[ch] = cur
-	}
-	for _, rec := range recs {
-		if rec == nil || rec.Channel {
-			continue
-		}
-		ch := chatChannelOf(rec.Key)
-		at, ok := newestOpen[ch]
-		if ch == "" || !ok || !rec.LastActivity.After(at) {
-			continue
-		}
-		cur := out[ch]
-		cur.undated = true
-		out[ch] = cur
 	}
 	return out
 }
 
-// chatChannelOpen reports whether rec's channel, as states last saw it, is
-// open; a conversation whose channel the gateway can't name answers for
-// itself.
-func chatChannelOpen(rec *SessionRecord, states map[string]chatChannelState) bool {
-	st, ok := states[chatChannelOf(rec.Key)]
-	if !ok {
-		return rec.Open
+// chatChannelTitled reports whether a conversation of channel ch may show
+// its title at the default switch: the channel's key reads open with a time
+// (words, read by ChatChannels) and no record of the channel without channel
+// marks was active after that time (unmarked). No key, one that couldn't be
+// read, and a channel the gateway can't name all read closed.
+func chatChannelTitled(ch string, words map[string]chatChannelWord, unmarked map[string]time.Time) bool {
+	if ch == "" {
+		return false
 	}
-	return st.open && !st.undated
+	w, ok := words[ch]
+	return ok && w.Open && !w.At.IsZero() && !unmarked[ch].After(w.At)
 }
 
 // titleChatConversation gives a chat conversation that may carry a title
 // (chatTitled) its title from ask, a turn of backend's that has just started
 // a task, when it has none yet. That turn has just placed the conversation
-// (noteChannel), so rec.Open is its channel's newest known state. A DM or a
+// (noteChannel), so rec.Open is what that turn saw of its channel. A DM or a
 // group DM is never titled: its first words would otherwise reach every
 // console reader through the chats op. An ask that sanitizes to "", or that
 // may hold a credential (chatTitleOf), leaves it for a later ask to title.

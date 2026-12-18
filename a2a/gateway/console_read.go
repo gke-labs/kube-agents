@@ -165,8 +165,23 @@ type consoleReader interface {
 	Probe(ctx context.Context, key, taskID string) (ConversationState, error)
 	// The report channels' reads (consoleReports).
 	consoleReportSource
-	// The chats op's hourly direct aggregates (consoleChatsFrozen).
+	// The chats op's hourly direct aggregates and its channels' open
+	// states (consoleChatsFrozen).
+	consoleChatsSource
+}
+
+// consoleChatsSource is what the chats op reads beside the records: each
+// backend's frozen direct aggregate and the open state of the channels on
+// its page.
+type consoleChatsSource interface {
 	directChatsFreezer
+	chatChannelReader
+}
+
+// chatChannelReader reads channels' open states from their own keys
+// (Registry.ChatChannels). A channel with no entry reads closed.
+type chatChannelReader interface {
+	ChatChannels(ctx context.Context, channels []string) map[string]chatChannelWord
 }
 
 // directChatsFreezer stores and serves each backend's direct aggregate for an
@@ -193,7 +208,7 @@ func (r gatewayConsoleReader) Probe(ctx context.Context, key, taskID string) (Co
 }
 
 func (g *Gateway) handleConsoleRead(ctx context.Context, op string, data []byte) lib.ConsoleReadAnswer {
-	return consoleRead(ctx, g.consoleIdentity, g.ps, gatewayConsoleReader{g, gatewayReportSource{g}, kvDirectChatsFreezer{g.reg, g.log}}, op, data)
+	return consoleRead(ctx, g.consoleIdentity, g.ps, gatewayConsoleReader{g, gatewayReportSource{g}, g.chatsStore()}, op, data)
 }
 
 // consoleRead answers one ask. The person is the token's, checked here; the
@@ -289,20 +304,24 @@ func consoleRead(ctx context.Context, identity *identitytoken.Verifier, ps *Pseu
 }
 
 // consoleChats is the chats op's page at now, at the switches' positions,
-// with the direct aggregates as computed now, not frozen (consoleChatsAt).
-func consoleChats(ps *Pseudonymizer, recs []*SessionRecord, limit int, now time.Time) lib.ConsoleReadAnswer {
-	return consoleChatsAt(ps, recs, limit, now, titlePrivateChannels, aggregateDirectChats)
+// with the channels' open states words and the direct aggregates as
+// computed now, not frozen (consoleChatsAt).
+func consoleChats(ps *Pseudonymizer, recs []*SessionRecord, words map[string]chatChannelWord, limit int, now time.Time) lib.ConsoleReadAnswer {
+	return consoleChatsAt(ps, recs, words, limit, now, titlePrivateChannels, aggregateDirectChats)
 }
 
 // consoleChatsFrozen is the chats op's page at now, at the switches'
 // positions, with each backend's direct aggregate the one f serves for the
-// hour now is in: a backend whose hour holds no direct conversation has no
-// row, and one whose freeze fails has none either.
-func consoleChatsFrozen(ctx context.Context, f directChatsFreezer, ps *Pseudonymizer, recs []*SessionRecord, limit int, now time.Time) lib.ConsoleReadAnswer {
+// hour now is in (a backend whose hour holds no direct conversation has no
+// row, and one whose freeze fails has none either) and the open states f
+// reads for the channels on the page.
+func consoleChatsFrozen(ctx context.Context, f consoleChatsSource, ps *Pseudonymizer, recs []*SessionRecord, limit int, now time.Time) lib.ConsoleReadAnswer {
 	hour := now.UTC().Truncate(consoleChatAggregatePrecision)
 	return consoleChatsPage(ps, recs, limit, now, titlePrivateChannels, aggregateDirectChats, func(backend string, live frozenDirectChats) (frozenDirectChats, bool) {
 		v, err := f.FreezeDirectChats(ctx, backend, hour, live)
 		return v, err == nil
+	}, func(channels []string) map[string]chatChannelWord {
+		return f.ChatChannels(ctx, channels)
 	})
 }
 
@@ -310,8 +329,8 @@ func consoleChatsFrozen(ctx context.Context, f directChatsFreezer, ps *Pseudonym
 // most recently active first, at most limit (ConsoleReadListMax when zero or
 // past it). A channel conversation's row carries a stable id, the backend,
 // the kind, its exact last activity, and a title only when it may show one
-// (chatTitledAt) and its channel, as the newest placing turn in any of the
-// channel's threads saw it, is open too (chatChannelStates). Direct
+// (chatTitledAt) and, with private channels untitled, its channel's own key
+// (words) reads open too (chatChannelTitled). Direct
 // conversations (consoleChatDirect) are listed as aggregateDirect says; the
 // aggregate is computed here from the records as they are now, with the
 // gates of the hour now is in, and not frozen (consoleChatsFrozen is). A
@@ -319,22 +338,29 @@ func consoleChatsFrozen(ctx context.Context, f directChatsFreezer, ps *Pseudonym
 // record from before the marks, say) is in no row and no count until a turn
 // places it. No row carries anything else of a record: no key, no
 // requester, no turn and no text but a title.
-func consoleChatsAt(ps *Pseudonymizer, recs []*SessionRecord, limit int, now time.Time, privateChannels, aggregateDirect bool) lib.ConsoleReadAnswer {
-	return consoleChatsPage(ps, recs, limit, now, privateChannels, aggregateDirect, nil)
+func consoleChatsAt(ps *Pseudonymizer, recs []*SessionRecord, words map[string]chatChannelWord, limit int, now time.Time, privateChannels, aggregateDirect bool) lib.ConsoleReadAnswer {
+	return consoleChatsPage(ps, recs, limit, now, privateChannels, aggregateDirect, nil, func([]string) map[string]chatChannelWord { return words })
 }
 
 // consoleDirectFreeze is the hour's value of a backend's direct aggregate
 // given the one computed now, and whether there is one to serve.
 type consoleDirectFreeze func(backend string, live frozenDirectChats) (frozenDirectChats, bool)
 
+// consoleChatChannels reads the open states of the given channels.
+type consoleChatChannels func(channels []string) map[string]chatChannelWord
+
 // consoleChatsPage is consoleChatsAt with, when freeze is set and aggregate
 // is on, every chat backend's aggregate replaced by the hour's frozen value,
 // a zero count included, so a backend with no row at the hour's first read
-// gets none until the hour turns.
-func consoleChatsPage(ps *Pseudonymizer, recs []*SessionRecord, limit int, now time.Time, privateChannels, aggregateDirect bool, freeze consoleDirectFreeze) lib.ConsoleReadAnswer {
-	states := chatChannelStates(recs)
+// gets none until the hour turns. The page is cut first; channels then reads
+// the states of the channels its titled rows are threads of, and of no
+// other.
+func consoleChatsPage(ps *Pseudonymizer, recs []*SessionRecord, limit int, now time.Time, privateChannels, aggregateDirect bool, freeze consoleDirectFreeze, channels consoleChatChannels) lib.ConsoleReadAnswer {
 	hour := now.UTC().Truncate(consoleChatAggregatePrecision)
 	out := []lib.ConsoleChat{}
+	// titled holds, by row id, each channel row's record that may carry a
+	// title (chatTitledAt), for the title pass after the cut.
+	titled := map[string]*SessionRecord{}
 	direct := map[string]*lib.ConsoleChat{}
 	for _, rec := range recs {
 		if rec == nil {
@@ -370,8 +396,8 @@ func consoleChatsPage(ps *Pseudonymizer, recs []*SessionRecord, limit int, now t
 			continue
 		}
 		c := lib.ConsoleChat{ID: consoleChatRowID(ps, rec, now), Backend: backend, Kind: rec.Kind, LastActivity: rec.LastActivity}
-		if chatTitledAt(rec, privateChannels) && (privateChannels || chatChannelOpen(rec, states)) {
-			c.Title = rec.Title
+		if rec.Title != "" && chatTitledAt(rec, privateChannels) {
+			titled[c.ID] = rec
 		}
 		out = append(out, c)
 	}
@@ -406,7 +432,41 @@ func consoleChatsPage(ps *Pseudonymizer, recs []*SessionRecord, limit int, now t
 	if more {
 		out = out[:limit]
 	}
+	consoleChatTitles(out, titled, recs, privateChannels, channels)
 	return lib.ConsoleReadAnswer{Chats: out, More: more}
+}
+
+// consoleChatTitles sets the title of each row of page whose record may
+// carry one (titled): with privateChannels on, every such row; off, only a
+// row whose channel's key reads open (chatChannelTitled), the keys read
+// for those rows' channels alone.
+func consoleChatTitles(page []lib.ConsoleChat, titled map[string]*SessionRecord, recs []*SessionRecord, privateChannels bool, channels consoleChatChannels) {
+	if privateChannels {
+		for i := range page {
+			if rec := titled[page[i].ID]; rec != nil {
+				page[i].Title = rec.Title
+			}
+		}
+		return
+	}
+	var want []string
+	for _, c := range page {
+		if rec := titled[c.ID]; rec != nil {
+			if ch := chatChannelOf(rec.Key); ch != "" && !slices.Contains(want, ch) {
+				want = append(want, ch)
+			}
+		}
+	}
+	if len(want) == 0 || channels == nil {
+		return
+	}
+	words := channels(want)
+	unmarked := chatChannelUnmarked(recs)
+	for i := range page {
+		if rec := titled[page[i].ID]; rec != nil && chatChannelTitled(chatChannelOf(rec.Key), words, unmarked) {
+			page[i].Title = rec.Title
+		}
+	}
 }
 
 // consoleChatDirect reports whether a chats row is a direct conversation's:

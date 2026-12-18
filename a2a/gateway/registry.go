@@ -216,10 +216,11 @@ type SessionRecord struct {
 	// adapter placed, and a record from before the field. Open is the adapter's word, at the last turn that placed the
 	// conversation, that the channel is open (InboundMessage.Open). Which
 	// of them may be titled is chatTitled's.
-	// OpenAt is when a placing turn last set Open: the chats op takes the
-	// newest of a channel's records as that channel's state
-	// (chatChannelStates), so a channel made private, seen on a turn in any
-	// of its threads, hides every thread's title.
+	// OpenAt is when a placing turn last set Open. The chats op takes a
+	// channel's state from the channel's own key (chat_channel_state.go),
+	// which every placing turn writes as well, not from these fields, so a
+	// channel made private, seen on a turn in any of its threads, hides
+	// every thread's title whichever records are deleted later.
 	// GroupDM says a turn's adapter read the conversation as a group
 	// direct conversation (InboundMessage.GroupDM), set by such a turn and
 	// cleared by a later turn that reads it as a channel (noteChannel). A record with none of Channel, GroupDM and

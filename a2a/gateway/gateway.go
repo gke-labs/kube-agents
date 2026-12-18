@@ -221,9 +221,12 @@ func (g *Gateway) expireFreshPrompt(ctx context.Context, key string) {
 // says yes: with no session task running, it retires the pod (as /session
 // off does) and the record (as the reaper does for an expired one), so the
 // next message mints a fresh record, with a new context and no history for
-// the next pod's primer. The prompt at promptID is edited to the outcome. It
-// reports whether the record is gone; a task started meanwhile is refused
-// and nothing changes.
+// the next pod's primer; where keepOptIn puts back an opt-in or an owner,
+// the next message finds that fresh record instead, with its new context.
+// The channel's open state for the chats op lives on the channel's own key
+// (chat_channel_state.go), which this leaves as it is. The prompt at
+// promptID is edited to the outcome. It reports whether the record is gone;
+// a task started meanwhile is refused and nothing changes.
 func (g *Gateway) startFresh(ctx context.Context, rec *SessionRecord, promptID string) bool {
 	say := func(text string) {
 		if promptID == "" || !g.editLine(rec.Key, promptID, text, "") {
@@ -265,21 +268,17 @@ func (g *Gateway) startFresh(ctx context.Context, rec *SessionRecord, promptID s
 
 // keepOptIn re-creates what startFresh's delete took with the record and the
 // next message's mint would not put back: a "/session" opt-in where the default
-// route is not the session route, a console conversation's owner (#9208),
-// whatever the route, and a channel thread's word that its channel is private
-// (privateChannelWitness). The fresh record carries those, the conversation's
-// kind and where its adapter placed it (Channel, Open, OpenAt, GroupDM), its
+// route is not the session route, and a console conversation's owner (#9208),
+// whatever the route. The fresh record carries those, the conversation's kind
+// and where its adapter placed it (Channel, Open, OpenAt, GroupDM), its
 // creation and activity times (CreatedAt, PrevActivity, LastActivity
 // touched now), and a new context,
 // and nothing else: not its title, which the next qualifying ask sets again.
 // Without an owner kept, the next verified turn on the key, by anyone, would
-// own it; without the private word kept, an older thread of the channel that
-// saw it open would be its newest witness again and list its title. A record
-// kept for the private word alone is routed as the next message's mint would
-// route it. A record a racing message minted first is left as it is.
+// own it. A record a racing message minted first is left as it is.
 func (g *Gateway) keepOptIn(ctx context.Context, old *SessionRecord) {
 	keepRoute := old.SessionRouted && !(g.spawner != nil && g.cfg.DefaultAddressee == RouteSession)
-	if !keepRoute && old.Owner == nil && !privateChannelWitness(old) {
+	if !keepRoute && old.Owner == nil {
 		return
 	}
 	rec := &SessionRecord{
@@ -308,18 +307,8 @@ func (g *Gateway) keepOptIn(ctx context.Context, old *SessionRecord) {
 		rec.SessionRouted, rec.Profile = true, sessionProfile
 	}
 	if err := g.reg.Create(ctx, rec); err != nil {
-		g.log.Warn("fresh conversation: session route opt-in, owner or private channel mark not kept", "conversation", old.Key, "err", err)
+		g.log.Warn("fresh conversation: session route opt-in or owner not kept", "conversation", old.Key, "err", err)
 	}
-}
-
-// privateChannelWitness reports whether rec is a channel thread's record
-// whose last placing turn saw its channel private (chatChannelStates reads
-// it): dropping it could leave an older thread that saw the channel open as
-// the channel's newest witness. A record saying open needs no keeping, as
-// dropping an open word can only close a channel, nor does one whose key
-// names no channel the gateway reads (chatChannelOf).
-func privateChannelWitness(rec *SessionRecord) bool {
-	return rec.Channel && !rec.Open && chatChannelOf(rec.Key) != ""
 }
 
 // noticeFreshConversation answers "/new" (alias "/reset") on the session
@@ -2031,7 +2020,9 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 	}
 	rec.touch(time.Now())
 	rec.LastUserMessage = rec.LastActivity
-	noteChannel(rec, msg)
+	if word, placed := noteChannel(rec, msg); placed {
+		g.noteChatChannel(ctx, rec.Key, word)
+	}
 
 	rosterIDs, rosterComplete, err := g.adapter.Roster(msg.Conversation)
 	if err != nil {

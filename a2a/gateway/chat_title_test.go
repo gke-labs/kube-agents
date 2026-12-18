@@ -238,91 +238,6 @@ func TestKeepOptInCarriesTheChannelMarks(t *testing.T) {
 	}
 }
 
-// "/new" on a thread whose last turn saw its channel private keeps that word
-// and its time, so an older thread of the channel that saw it open stays
-// listed without its title.
-func TestNewOnAThreadThatSawItsChannelPrivateKeepsItClosed(t *testing.T) {
-	t.Parallel()
-	r := startRig(t)
-	ctx := context.Background()
-	t0 := time.Date(2026, 12, 18, 9, 0, 0, 0, time.UTC)
-	open := &SessionRecord{Key: "slack:C5/100.1", Kind: "group", Channel: true, Open: true, OpenAt: t0, Title: "how is the canary?", LastActivity: t0}
-	closed := &SessionRecord{Key: "slack:C5/200.1", Kind: "group", Channel: true, OpenAt: t0.Add(time.Minute), SessionRouted: true, Addressee: "chat-abc", Profile: sessionProfile, LastActivity: t0.Add(time.Minute)}
-	r.g.keepOptIn(ctx, closed)
-	kept, err := r.g.reg.Get(ctx, closed.Key)
-	if err != nil || kept == nil {
-		t.Fatalf("the kept record: %v %v", kept, err)
-	}
-	for _, c := range consoleChats(crPS, []*SessionRecord{open, kept}, 0, t0.Add(time.Hour)).Chats {
-		if c.ID == consoleChatID(crPS, open.Key) && c.Title != "" {
-			t.Fatalf("after /new on the thread that saw C5 private, the open thread lists %q", c.Title)
-		}
-	}
-}
-
-// "/new" on an ordinary thread (no opt-in, no owner) whose record is the only
-// one saying its channel went private keeps that word: otherwise an older
-// thread that saw the channel open would be its newest witness again, and its
-// title would be listed until a later turn in the channel placed a record.
-func TestNewOnAnOrdinaryThreadKeepsItsChannelsPrivateWord(t *testing.T) {
-	t.Parallel()
-	r := startRig(t)
-	ctx := context.Background()
-	t0 := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
-	open := &SessionRecord{Key: "slack:C7/100.1", ContextID: "ctx-a", Kind: "group", Channel: true, Open: true, OpenAt: t0, Title: "how is the canary?", LastActivity: t0, CreatedAt: t0}
-	closed := &SessionRecord{Key: "slack:C7/200.1", ContextID: "ctx-b", Kind: "group", Channel: true, OpenAt: t0.Add(time.Minute), LastActivity: t0.Add(time.Minute), CreatedAt: t0.Add(time.Minute)}
-	for _, rec := range []*SessionRecord{open, closed} {
-		if err := r.g.reg.Create(ctx, rec); err != nil {
-			t.Fatalf("seed %s: %v", rec.Key, err)
-		}
-	}
-	if !r.g.startFresh(ctx, closed, "") {
-		t.Fatal("/new on the private thread did not start fresh")
-	}
-	recs, err := r.g.reg.Sessions(ctx)
-	if err != nil {
-		t.Fatalf("sessions: %v", err)
-	}
-	for _, c := range consoleChats(crPS, recs, 0, time.Now()).Chats {
-		if c.ID == consoleChatID(crPS, open.Key) && c.Title != "" {
-			t.Fatalf("after /new on the thread that saw C7 private, the open thread lists %q", c.Title)
-		}
-	}
-	kept, err := r.g.reg.Get(ctx, closed.Key)
-	if err != nil || kept == nil {
-		t.Fatalf("after /new the private thread has no record (%v): its private word went with it", err)
-	}
-	if !kept.Channel || kept.Open || !kept.OpenAt.Equal(closed.OpenAt) || kept.ContextID == closed.ContextID || kept.SessionRouted {
-		t.Errorf("kept record %+v: want the private mark and its time, a new context, and the mint's route", kept)
-	}
-}
-
-// A record that says its channel is private with no time closes the channel
-// whatever newer records say: a lost time can only hide titles.
-func TestAnUndatedPrivateRecordClosesItsChannel(t *testing.T) {
-	t0 := time.Date(2026, 12, 18, 9, 0, 0, 0, time.UTC)
-	open := &SessionRecord{Key: "slack:C6/100.1", Kind: "group", Channel: true, Open: true, OpenAt: t0, Title: "is the queue draining?", LastActivity: t0}
-	undated := &SessionRecord{Key: "slack:C6/50.1", Kind: "group", Channel: true}
-	for _, recs := range [][]*SessionRecord{{open, undated}, {undated, open}} {
-		for _, c := range consoleChats(crPS, recs, 0, t0.Add(time.Hour)).Chats {
-			if c.ID == consoleChatID(crPS, open.Key) && c.Title != "" {
-				t.Errorf("beside an undated private record, the open thread lists %q", c.Title)
-			}
-		}
-	}
-	// An undated record of another channel closes nothing here.
-	elsewhere := &SessionRecord{Key: "slack:C7/50.1", Kind: "group", Channel: true}
-	found := false
-	for _, c := range consoleChats(crPS, []*SessionRecord{open, elsewhere}, 0, t0.Add(time.Hour)).Chats {
-		if c.ID == consoleChatID(crPS, open.Key) {
-			found = c.Title == open.Title
-		}
-	}
-	if !found {
-		t.Error("an undated record of another channel hid this one's title")
-	}
-}
-
 // noteChannel: a message that places the conversation marks it a channel for
 // good and says whether it is open now; one that places nothing changes
 // neither.
@@ -372,7 +287,7 @@ func TestALateTurnDoesNotReopenAChannelMadePrivate(t *testing.T) {
 	if !late.OpenAt.Equal(t0.Add(time.Minute).Add(100 * time.Microsecond)) {
 		t.Errorf("the late turn's state time %v, want when it was sent", late.OpenAt)
 	}
-	for _, c := range consoleChats(crPS, []*SessionRecord{open, closed, late}, 0, t0.Add(time.Hour)).Chats {
+	for _, c := range consoleChats(crPS, []*SessionRecord{open, closed, late}, channelWordsOf(open, closed, late), 0, t0.Add(time.Hour)).Chats {
 		if c.Title != "" {
 			t.Errorf("after a late turn sent before C3 went private, %q is listed", c.Title)
 		}
@@ -416,7 +331,7 @@ func TestARecordStrippedByAnOlderGatewayKeepsItsChannelClosed(t *testing.T) {
 	t0 := time.Date(2026, 12, 18, 9, 0, 0, 0, time.UTC)
 	open := &SessionRecord{Key: "slack:C8/100.1", Kind: "group", Channel: true, Open: true, OpenAt: t0, Title: "is the rollout stuck?", LastActivity: t0}
 	title := func(recs ...*SessionRecord) string {
-		for _, c := range consoleChats(crPS, recs, 0, t0.Add(2*time.Hour)).Chats {
+		for _, c := range consoleChats(crPS, recs, channelWordsOf(recs...), 0, t0.Add(2*time.Hour)).Chats {
 			if c.ID == consoleChatID(crPS, open.Key) {
 				return c.Title
 			}
