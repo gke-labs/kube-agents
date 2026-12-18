@@ -27,6 +27,7 @@ var (
 const (
 	repoTopologyAnnotation = "kubeagents.x-k8s.io/repository-topology"
 	repoMetadataAnnotation = "kubeagents.x-k8s.io/repository-metadata"
+	reposCacheTTL          = 10 * time.Second
 
 	categoryMonorepo  = "monorepo"
 	categoryInfra     = "infra"
@@ -219,6 +220,14 @@ func generateHelmValuesYAML(forges []forgeInfo, repos []repositoryInfo) string {
 }
 
 func (s *server) currentRepositories(ctx context.Context) []repositoryInfo {
+	return s.readRepositories(ctx, false)
+}
+
+func (s *server) currentRepositoriesFresh(ctx context.Context) []repositoryInfo {
+	return s.readRepositories(ctx, true)
+}
+
+func (s *server) readRepositories(ctx context.Context, forceRefresh bool) []repositoryInfo {
 	if s.kube == nil {
 		s.reposMu.RLock()
 		if s.cachedRepos != nil {
@@ -228,7 +237,7 @@ func (s *server) currentRepositories(ctx context.Context) []repositoryInfo {
 		s.reposMu.RUnlock()
 	}
 
-	s.refreshRepositoriesFromCluster(ctx)
+	s.refreshRepositories(ctx, forceRefresh)
 
 	s.reposMu.RLock()
 	defer s.reposMu.RUnlock()
@@ -242,9 +251,19 @@ func (s *server) currentRepositories(ctx context.Context) []repositoryInfo {
 }
 
 func (s *server) refreshRepositoriesFromCluster(ctx context.Context) {
+	s.refreshRepositories(ctx, false)
+}
+
+func (s *server) refreshRepositories(ctx context.Context, force bool) {
 	s.reposMu.Lock()
 	defer s.reposMu.Unlock()
 	if s.kube == nil && s.cachedRepos != nil {
+		return
+	}
+	s.channelCacheMu.Lock()
+	cacheOn := s.channelCacheEnabled
+	s.channelCacheMu.Unlock()
+	if !force && cacheOn && s.cachedRepos != nil && !s.reposCachedAt.IsZero() && time.Since(s.reposCachedAt) < reposCacheTTL {
 		return
 	}
 
@@ -354,6 +373,7 @@ func (s *server) refreshRepositoriesFromCluster(ctx context.Context) {
 	s.cachedRepos = repos
 	s.cachedTopology = topology
 	s.cachedForges = forges
+	s.reposCachedAt = time.Now()
 }
 
 func (s *server) handleRepositoriesGet(w http.ResponseWriter, r *http.Request) {
@@ -709,6 +729,7 @@ func (s *server) saveRepositoriesToCluster(ctx context.Context, topology string,
 	s.cachedRepos = validatedRepos
 	s.cachedTopology = topology
 	s.cachedForges = forgesList
+	s.reposCachedAt = time.Now()
 	s.reposMu.Unlock()
 	return forgesList, nil
 }
@@ -739,7 +760,7 @@ func (s *server) handleRepositoriesConnect(w http.ResponseWriter, r *http.Reques
 	ctx, cancel := context.WithTimeout(r.Context(), repositoriesTimeout)
 	defer cancel()
 
-	existing := s.currentRepositories(ctx)
+	existing := s.currentRepositoriesFresh(ctx)
 	existingList := make([]repositoryInfo, len(existing))
 	copy(existingList, existing)
 
@@ -943,7 +964,7 @@ func (s *server) handleRepositoriesDisconnect(w http.ResponseWriter, r *http.Req
 	ctx, cancel := context.WithTimeout(r.Context(), repositoriesTimeout)
 	defer cancel()
 
-	existing := s.currentRepositories(ctx)
+	existing := s.currentRepositoriesFresh(ctx)
 	newList := make([]repositoryInfo, 0, len(existing))
 	for _, er := range existing {
 		if !strings.EqualFold(er.Repository, repoName) {
