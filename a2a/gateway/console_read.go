@@ -60,7 +60,12 @@ const (
 // conversations (DMs, and group DMs an adapter placed as such), until that
 // is decided. On, the default, they get no rows of their own: one row per
 // backend says how many there are (Count) and when the latest was active, to
-// the hour, under an id fixed per backend. Off, each gets its
+// the hour, under an id fixed per backend. Both are taken only over direct
+// conversations last active before the start of the current UTC hour, so a
+// new DM shows only once the hour has turned and a poller learns of it
+// nothing finer than the hour; the cut of the time alone would not do that,
+// since the count moves the minute a DM starts. A conversation active again
+// this hour leaves the aggregate until the hour turns. Off, each gets its
 // own row with an id that changes daily and its last activity to the UTC
 // day; such rows can still be followed from one day to the next by their
 // times.
@@ -281,13 +286,15 @@ func consoleChats(ps *Pseudonymizer, recs []*SessionRecord, limit int, now time.
 // the kind, its exact last activity, and a title only when it may show one
 // (chatTitledAt) and its channel, as the newest placing turn in any of the
 // channel's threads saw it, is open too (chatChannelStates). Direct
-// conversations (consoleChatDirect) are listed as aggregateDirect says. A
+// conversations (consoleChatDirect) are listed as aggregateDirect says; the
+// aggregate counts only those last active before the hour now is in. A
 // conversation no adapter placed (neither a channel nor known direct: a
 // record from before the marks, say) is in no row and no count until a turn
 // places it. No row carries anything else of a record: no key, no
 // requester, no turn and no text but a title.
 func consoleChatsAt(ps *Pseudonymizer, recs []*SessionRecord, limit int, now time.Time, privateChannels, aggregateDirect bool) lib.ConsoleReadAnswer {
 	states := chatChannelStates(recs)
+	hour := now.UTC().Truncate(consoleChatAggregatePrecision)
 	out := []lib.ConsoleChat{}
 	direct := map[string]*lib.ConsoleChat{}
 	for _, rec := range recs {
@@ -302,6 +309,9 @@ func consoleChatsAt(ps *Pseudonymizer, recs []*SessionRecord, limit int, now tim
 			if !aggregateDirect {
 				out = append(out, lib.ConsoleChat{ID: consoleChatRowID(ps, rec, now), Backend: backend, Kind: rec.Kind,
 					LastActivity: rec.LastActivity.UTC().Truncate(consoleChatDirectPrecision)})
+				continue
+			}
+			if !rec.LastActivity.Before(hour) {
 				continue
 			}
 			agg := direct[backend]

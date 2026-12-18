@@ -598,6 +598,8 @@ func chatsFixture(at func(int) time.Time) map[string]*SessionRecord {
 			Owner: crPerson("bob"), Roster: []string{"hmac:roster"}, Tasks: []TaskRef{{ID: "t1", Request: "why is checkout failing? secret detail", Requester: crPerson("bob")}}},
 		"gchat:space/SPACESECRET/threads/T1": {Key: "gchat:space/SPACESECRET/threads/T1", Kind: "group", Channel: true, Open: true, OpenAt: at(2), Title: "restart the canary", LastActivity: at(2)},
 		// A DM whose record somehow holds a title: still listed without one.
+		// Direct conversations are an hour back and more, so the aggregate,
+		// which counts only those active before the current hour, has them.
 		"slack:DSECRET/1700000000.000200": {Key: "slack:DSECRET/1700000000.000200", Kind: "dm", Channel: true, Open: true, Title: "my payroll question", LastActivity: at(63)},
 		"discord:g1/thread9":              {Key: "discord:g1/thread9", Kind: "group", Channel: true, LastActivity: at(4)},
 		// A Teams channel and a private Slack channel titled while private
@@ -758,6 +760,42 @@ func TestADirectChatRowsIDChangesDaily(t *testing.T) {
 		if !a.LastActivity.Equal(last) {
 			t.Errorf("%s: last activity %v, want it exact", rec.Key, a.LastActivity)
 		}
+	}
+}
+
+// The aggregate direct row counts only conversations last active before the
+// current UTC hour began: a DM started at 14:37 moves neither its count nor
+// its time until 15:00, so a poller learns of it nothing finer than the
+// hour.
+func TestTheDirectAggregateWaitsForTheHourToTurn(t *testing.T) {
+	old := &SessionRecord{Key: "slack:D1/1", Kind: "dm", LastActivity: time.Date(2026, 12, 18, 13, 10, 0, 0, time.UTC)}
+	fresh := &SessionRecord{Key: "slack:D2/1", Kind: "dm", LastActivity: time.Date(2026, 12, 18, 14, 37, 12, 0, time.UTC)}
+	aggregate := func(now time.Time) (lib.ConsoleChat, bool) {
+		for _, c := range consoleChats(crPS, []*SessionRecord{old, fresh}, 0, now).Chats {
+			if c.ID == consoleChatHash(crPS, "console-chat-direct:slack") {
+				return c, true
+			}
+		}
+		return lib.ConsoleChat{}, false
+	}
+	hour13 := time.Date(2026, 12, 18, 13, 0, 0, 0, time.UTC)
+	for _, now := range []time.Time{
+		time.Date(2026, 12, 18, 14, 36, 0, 0, time.UTC),
+		time.Date(2026, 12, 18, 14, 37, 13, 0, time.UTC),
+		time.Date(2026, 12, 18, 14, 59, 59, 0, time.UTC),
+	} {
+		c, ok := aggregate(now)
+		if !ok || c.Count != 1 || !c.LastActivity.Equal(hour13) {
+			t.Errorf("at %v: %+v (found %v), want count 1, latest 13:00", now.Format("15:04:05"), c, ok)
+		}
+	}
+	c, ok := aggregate(time.Date(2026, 12, 18, 15, 0, 0, 0, time.UTC))
+	if !ok || c.Count != 2 || !c.LastActivity.Equal(hour13.Add(time.Hour)) {
+		t.Errorf("at 15:00: %+v (found %v), want count 2, latest 14:00", c, ok)
+	}
+	// With every direct conversation active this hour, there is no row yet.
+	if _, ok := aggregate(time.Date(2026, 12, 18, 13, 30, 0, 0, time.UTC)); ok {
+		t.Error("at 13:30 the 13:10 DM already has an aggregate row")
 	}
 }
 
