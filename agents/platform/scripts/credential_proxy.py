@@ -4406,6 +4406,11 @@ ROUTE_ROLES: tuple[tuple[str, tuple[str, ...]], ...] = (
     # credential of that script on the helpers profile alone
     # (report_sa_role_watch_permits, _handle_sa_role_watch).
     (credential_proxy_client.SA_ROLE_WATCH_ROUTE_PREFIX, (CALLER_ROLE_PROFILE,)),
+    # The upgrade-readiness watch's two reads (I-757), the same way: the
+    # profile role's alone, and within it a report credential of that script
+    # on the helpers profile alone (report_upgrade_readiness_watch_permits,
+    # _handle_upgrade_readiness_watch).
+    (credential_proxy_client.UPGRADE_READINESS_WATCH_ROUTE_PREFIX, (CALLER_ROLE_PROFILE,)),
     # The watchers' Google calls: theirs alone. The Hermes container beside
     # them holds the chat token and cannot present this one.
     (watcher_policy.WATCHER_GCP_PREFIX, (CALLER_ROLE_WATCHER,)),
@@ -5155,22 +5160,40 @@ def sa_role_watch_reader(run: Callable[[list[str], int], "ExecutionResult"], ns:
             return len(argv) == 5 and SA_ROLE_WATCH_PROJECT_RE.fullmatch(argv[3]) is not None
         return False
 
+    return helper_reader(run, allowed)
+
+
+# The helpers profile's script reads share their read loop and their plain
+# failures: each script's reader only says which fixed argvs its routes need.
+# HelperReadFailed is the failure for every such read; its text is a plain
+# SA_ROLE_WATCH_READ_* answer, never a command's output.
+HelperReadFailed = SaRoleWatchReadFailed
+
+
+def helper_reader(run: Callable[[list[str], int], "ExecutionResult"], allowed: Callable[[list[str]], bool]) -> Callable[..., Any]:
+    """A JSON reader on the broker's own commands, answering only argvs ``allowed`` admits.
+
+    ``run`` runs a fixed argv with its bound (CommandExecutor.execute_helper_read).
+    Any other argv, a failure, a timeout, a cut answer or one that isn't JSON
+    raises HelperReadFailed with a plain text.
+    """
+
     def read(argv: list[str], *, timeout: float = SA_ROLE_WATCH_READ_TIMEOUT_SECONDS) -> Any:  # noqa: ARG001 - the broker's bound
         argv = [str(word) for word in argv]
         if not allowed(argv):
-            raise SaRoleWatchReadFailed(SA_ROLE_WATCH_READ_FAILED)
+            raise HelperReadFailed(SA_ROLE_WATCH_READ_FAILED)
         try:
             result = run(argv, SA_ROLE_WATCH_READ_TIMEOUT_SECONDS)
         except Exception as exc:  # noqa: BLE001 - every failure is one plain answer
-            raise SaRoleWatchReadFailed(SA_ROLE_WATCH_READ_FAILED) from exc
+            raise HelperReadFailed(SA_ROLE_WATCH_READ_FAILED) from exc
         if result.timed_out:
-            raise SaRoleWatchReadFailed(SA_ROLE_WATCH_READ_TIMED_OUT)
+            raise HelperReadFailed(SA_ROLE_WATCH_READ_TIMED_OUT)
         if result.exit_code != 0 or result.truncated or getattr(result, "abandoned", False):
-            raise SaRoleWatchReadFailed(SA_ROLE_WATCH_READ_FAILED)
+            raise HelperReadFailed(SA_ROLE_WATCH_READ_FAILED)
         try:
             return json.loads(result.stdout or "null")
         except (ValueError, RecursionError) as exc:
-            raise SaRoleWatchReadFailed(SA_ROLE_WATCH_READ_FAILED) from exc
+            raise HelperReadFailed(SA_ROLE_WATCH_READ_FAILED) from exc
 
     return read
 
@@ -5245,6 +5268,242 @@ def sa_role_watch_answer(route: str, project: str | None, ns: str, read: Callabl
         policy = read(["gcloud", "projects", "get-iam-policy", project, "--format=json"])
         return sa_role_watch_policy_view(policy, emails)
     raise SaRoleWatchReadFailed(SA_ROLE_WATCH_READ_FAILED)
+
+# The upgrade-readiness watch's reads (#5622, I-757): the helpers profile runs
+# upgrade_readiness_watch.py as a script, on a report credential, which names
+# no target and so can't use /v1/exec. Two GETs: the projects the broker
+# derives for the watch, and one of those projects' version table, each run by
+# the broker itself with a fixed argv on its own credential. The table is
+# project-level control-plane metadata (`container clusters list` and the
+# release channels of each location it lists), never an in-cluster read, so a
+# cluster the scope excludes is still graded, as the Hermes job grades it.
+# Admitted only by report_upgrade_readiness_watch_permits
+# (_handle_upgrade_readiness_watch).
+UPGRADE_READINESS_WATCH_SCRIPT = "upgrade-readiness-watch"
+UPGRADE_READINESS_WATCH_PROFILE = "helpers"
+# The routes' switch: they answer only while this is "1". The chart sets it on
+# the broker where it renders the helpers script-paths admission policy, as it
+# sets SA_ROLE_WATCH_ROUTES_ENV (kube-agents.helpersScriptPinShips).
+UPGRADE_READINESS_WATCH_ROUTES_ENV = "CREDENTIAL_PROXY_UPGRADE_READINESS_WATCH_ROUTES"
+UPGRADE_READINESS_WATCH_ROUTES_ON = "1"
+UPGRADE_READINESS_WATCH_PREFIX = credential_proxy_client.UPGRADE_READINESS_WATCH_ROUTE_PREFIX
+UPGRADE_READINESS_WATCH_PROJECTS_ROUTE = credential_proxy_client.UPGRADE_READINESS_WATCH_PROJECTS_ROUTE
+UPGRADE_READINESS_WATCH_VERSIONS_ROUTE = credential_proxy_client.UPGRADE_READINESS_WATCH_VERSIONS_ROUTE
+# A project id, the only value the versions route's one query parameter takes:
+# a plain or domain-scoped id, never a number (the route resolves none; a
+# number the scope names is listed as not checked by the projects route).
+UPGRADE_READINESS_WATCH_PROJECT_RE = re.compile(r"(?:[a-z0-9][a-z0-9.-]{0,62}:)?[a-z][a-z0-9-]{0,62}")
+_UPGRADE_READINESS_WATCH_PROJECT_QUERY_RE = re.compile(
+    re.escape(credential_proxy_client.UPGRADE_READINESS_WATCH_PROJECT_QUERY)
+    + "=("
+    + UPGRADE_READINESS_WATCH_PROJECT_RE.pattern
+    + ")"
+)
+# A GKE location (a zone or a region), as a listed cluster's must be to be read.
+UPGRADE_READINESS_WATCH_LOCATION_RE = re.compile(r"[a-z]+-[a-z]+[0-9]+(?:-[a-z])?")
+# The resolved scope the scope publisher writes: a ConfigMap named for the
+# PlatformAgent, and its one key.
+UPGRADE_READINESS_WATCH_RESOLVED_SCOPE_SUFFIX = "-resolved-scope"
+UPGRADE_READINESS_WATCH_RESOLVED_SCOPE_KEY = "resolved-scope.json"
+UPGRADE_READINESS_WATCH_RESOLVED_SCOPE_VERSION = 1
+UPGRADE_READINESS_WATCH_RESOLVED_SCOPE_OK = "ok"
+UPGRADE_READINESS_WATCH_NUMBER_NOT_CHECKED = "a project number: the route reads projects by id"
+UPGRADE_READINESS_WATCH_PROJECT_REFUSED = "the project is not one the broker derives for the watch"
+RULE_UPGRADE_READINESS_WATCH_ROUTE = "caller.upgrade-readiness-watch-route"
+RULE_UPGRADE_READINESS_WATCH_PROJECT = "upgrade-readiness-watch.project"
+# What the versions route keeps of each listed cluster, and of a location's
+# server config: what the watch's version table reads (SA_ROLE_WATCH_PLATFORM_AGENT_FIELDS' shape).
+UPGRADE_READINESS_WATCH_CLUSTER_FIELDS: Mapping[str, Any] = types.MappingProxyType({
+    "name": True,
+    "location": True,
+    "status": True,
+    "currentMasterVersion": True,
+    "currentNodeVersion": True,
+    "releaseChannel": {"channel": True},
+    "autopilot": {"enabled": True},
+    "nodePools": [{"name": True, "version": True, "status": True}],
+})
+UPGRADE_READINESS_WATCH_SERVER_CONFIG_FIELDS: Mapping[str, Any] = types.MappingProxyType({
+    "defaultClusterVersion": True,
+    "channels": [{"channel": True, "defaultVersion": True, "validVersions": [True]}],
+})
+
+
+def upgrade_readiness_watch_route(path: str) -> tuple[str, str | None] | None:
+    """(the route, the project) of a raw request path, or None for any other path.
+
+    The projects route is matched whole, with no query; the versions route
+    only with ``?project=<id>`` and nothing else.
+    """
+    route, sep, query = path.partition("?")
+    if route == UPGRADE_READINESS_WATCH_PROJECTS_ROUTE:
+        return (route, None) if not sep else None
+    if route == UPGRADE_READINESS_WATCH_VERSIONS_ROUTE and sep:
+        match = _UPGRADE_READINESS_WATCH_PROJECT_QUERY_RE.fullmatch(query)
+        if match:
+            return route, match.group(1)
+    return None
+
+
+def upgrade_readiness_watch_routes_on() -> bool:
+    """Whether the upgrade-readiness watch's routes are switched on (UPGRADE_READINESS_WATCH_ROUTES_ENV is exactly "1")."""
+    return os.environ.get(UPGRADE_READINESS_WATCH_ROUTES_ENV, "") == UPGRADE_READINESS_WATCH_ROUTES_ON
+
+
+def report_upgrade_readiness_watch_permits(task: Any, method: str, path: str) -> bool:
+    """Whether a report credential may make this upgrade-readiness watch read.
+
+    Its trigger must be of origin builtin and name the script
+    UPGRADE_READINESS_WATCH_SCRIPT, its profile must be
+    UPGRADE_READINESS_WATCH_PROFILE, and the request a GET of one of the two
+    routes, matched whole (upgrade_readiness_watch_route). None is permitted
+    while the routes' switch is not on.
+    """
+    if not upgrade_readiness_watch_routes_on():
+        return False
+    trigger = getattr(task, "trigger", None)
+    origin = getattr(trigger, "origin", "") if trigger is not None else ""
+    if origin != REPORT_TRIGGER_ORIGIN or getattr(trigger, "script", "") != UPGRADE_READINESS_WATCH_SCRIPT:
+        return False
+    if (getattr(task, "profile", None) or "") != UPGRADE_READINESS_WATCH_PROFILE:
+        return False
+    return method == "GET" and upgrade_readiness_watch_route(path) is not None
+
+
+def upgrade_readiness_watch_reader(run: Callable[[list[str], int], "ExecutionResult"], ns: str) -> Callable[..., Any]:
+    """A reader for the watch's reads, on the broker's own commands (helper_reader).
+
+    It answers the argvs those reads send and only those: the PlatformAgents
+    in ``ns``, the resolved-scope ConfigMap named for one in ``ns`` (none
+    there reads as None), one
+    project's cluster list, and one location's server config in one project.
+    """
+
+    def allowed(argv: list[str]) -> bool:
+        if argv[-2:] != ["-o", "json"] and argv[-1:] != ["--format=json"]:
+            return False
+        if argv[:3] == ["kubectl", "get", "platformagents.kubeagents.x-k8s.io"]:
+            return argv[3:] == ["-n", ns, "-o", "json"]
+        if argv[:3] == ["kubectl", "get", "configmap"]:
+            return (
+                argv[4:] == ["-n", ns, "--ignore-not-found", "-o", "json"]
+                and argv[3].endswith(UPGRADE_READINESS_WATCH_RESOLVED_SCOPE_SUFFIX)
+                and SA_ROLE_WATCH_OBJECT_NAME_RE.fullmatch(argv[3]) is not None
+            )
+        if argv[:4] == ["gcloud", "container", "clusters", "list"]:
+            return (
+                len(argv) == 6
+                and argv[4].startswith("--project=")
+                and UPGRADE_READINESS_WATCH_PROJECT_RE.fullmatch(argv[4].removeprefix("--project=")) is not None
+            )
+        if argv[:3] == ["gcloud", "container", "get-server-config"]:
+            return (
+                len(argv) == 6
+                and argv[3].startswith("--location=")
+                and UPGRADE_READINESS_WATCH_LOCATION_RE.fullmatch(argv[3].removeprefix("--location=")) is not None
+                and argv[4].startswith("--project=")
+                and UPGRADE_READINESS_WATCH_PROJECT_RE.fullmatch(argv[4].removeprefix("--project=")) is not None
+            )
+        return False
+
+    return helper_reader(run, allowed)
+
+
+def upgrade_readiness_watch_projects(ns: str, read: Callable[..., Any]) -> tuple[list[str], list[dict]]:
+    """(the projects the watch reads, the ones it can't and why), derived here.
+
+    The union, as the watch's own roster has it on an operator install: the
+    management project the PlatformAgent names (spec.harness.projectId), the
+    projects scope.json declares, and the member projects of the resolved
+    scope the scope publisher wrote. Declared and member projects that an
+    exclude.projects entry matches are left out; the management project never
+    is. A member the resolved document itself excludes is left out only while
+    the document is ok. A project given by number is not read: it is listed as
+    not checked, with UPGRADE_READINESS_WATCH_NUMBER_NOT_CHECKED.
+    """
+    policy = scope_policy
+    agent = read_one_platform_agent(ns, read)
+    management = sa_role_watch_management_project(agent)
+    scope_file = os.getenv(policy.SCOPE_FILE_ENV, "")
+    declared: frozenset[str] = frozenset()
+    excludes: tuple[str, ...] = ()
+    if scope_file:
+        try:
+            declaration = policy.load_declaration(scope_file)
+        except (OSError, ValueError) as exc:
+            raise HelperReadFailed(SA_ROLE_WATCH_READ_FAILED) from exc
+        declared, excludes = declaration.projects, declaration.exclude_projects
+    name = ((agent.get("metadata") or {}).get("name") or "") if isinstance(agent, dict) else ""
+    if not SA_ROLE_WATCH_OBJECT_NAME_RE.fullmatch(name):
+        raise HelperReadFailed(SA_ROLE_WATCH_READ_FAILED)
+    # No such ConfigMap (no scope publisher yet, or no scope) reads as no
+    # members: --ignore-not-found prints nothing, which reads as None.
+    configmap = read(["kubectl", "get", "configmap", name + UPGRADE_READINESS_WATCH_RESOLVED_SCOPE_SUFFIX, "-n", ns, "--ignore-not-found", "-o", "json"])
+    members: set[str] = set()
+    raw = ((configmap.get("data") or {}).get(UPGRADE_READINESS_WATCH_RESOLVED_SCOPE_KEY) if isinstance(configmap, dict) else None) or ""
+    if raw:
+        try:
+            document = json.loads(raw)
+        except (ValueError, RecursionError) as exc:
+            raise HelperReadFailed(SA_ROLE_WATCH_READ_FAILED) from exc
+        rows = document.get("projects") if isinstance(document, dict) else None
+        if isinstance(document, dict) and document.get("v") == UPGRADE_READINESS_WATCH_RESOLVED_SCOPE_VERSION and isinstance(rows, list):
+            resolved_out = set()
+            if document.get("state") == UPGRADE_READINESS_WATCH_RESOLVED_SCOPE_OK:
+                resolved_out = {str(p) for p in document.get("excludedProjects") or [] if isinstance(p, str)}
+            for row in rows:
+                project = row.get("id") if isinstance(row, dict) else None
+                if isinstance(project, str) and project and project not in resolved_out:
+                    members.add(project)
+    wanted = {management} | {p for p in (declared | members) if not policy._excluded_by(p, excludes)}
+    projects, not_checked = [], []
+    for project in sorted(wanted):
+        if project.isdigit():
+            not_checked.append({"project": project, "reason": UPGRADE_READINESS_WATCH_NUMBER_NOT_CHECKED})
+        elif UPGRADE_READINESS_WATCH_PROJECT_RE.fullmatch(project):
+            projects.append(project)
+    return projects, not_checked
+
+
+def read_one_platform_agent(ns: str, read: Callable[..., Any]) -> dict:
+    """The install's PlatformAgent in ``ns`` (one per cluster; the first listed)."""
+    listed = read(["kubectl", "get", "platformagents.kubeagents.x-k8s.io", "-n", ns, "-o", "json"])
+    items = (listed.get("items") if isinstance(listed, dict) else None) or []
+    if not items or not isinstance(items[0], dict):
+        raise HelperReadFailed(SA_ROLE_WATCH_READ_FAILED)
+    return items[0]
+
+
+class UpgradeReadinessWatchProjectRefused(Exception):
+    """The versions route was asked for a project the derivation doesn't name."""
+
+
+def upgrade_readiness_watch_answer(route: str, project: str | None, ns: str, read: Callable[..., Any]) -> dict:
+    """The body of one upgrade-readiness watch read (upgrade_readiness_watch_route's route and project)."""
+    projects, not_checked = upgrade_readiness_watch_projects(ns, read)
+    if route == UPGRADE_READINESS_WATCH_PROJECTS_ROUTE:
+        return {"projects": projects, "notChecked": not_checked}
+    if route == UPGRADE_READINESS_WATCH_VERSIONS_ROUTE and project:
+        if project not in projects:
+            raise UpgradeReadinessWatchProjectRefused(project)
+        listed = read(["gcloud", "container", "clusters", "list", f"--project={project}", "--format=json"])
+        clusters = [
+            sa_role_watch_cut(cluster, UPGRADE_READINESS_WATCH_CLUSTER_FIELDS)
+            for cluster in (listed if isinstance(listed, list) else [])
+            if isinstance(cluster, dict)
+        ]
+        locations: dict[str, Any] = {}
+        for cluster in clusters:
+            location = cluster.get("location") if isinstance(cluster, dict) else None
+            if not isinstance(location, str) or location in locations:
+                continue
+            if not UPGRADE_READINESS_WATCH_LOCATION_RE.fullmatch(location):
+                raise HelperReadFailed(SA_ROLE_WATCH_READ_FAILED)
+            config = read(["gcloud", "container", "get-server-config", f"--location={location}", f"--project={project}", "--format=json"])
+            locations[location] = sa_role_watch_cut(config, UPGRADE_READINESS_WATCH_SERVER_CONFIG_FIELDS)
+        return {"project": project, "clusters": clusters, "locations": locations}
+    raise HelperReadFailed(SA_ROLE_WATCH_READ_FAILED)
+
 
 # Each refusal's rule, one per condition, so a 403 says which one failed.
 RULE_REPORT_ROLE = "audit-report.role"
@@ -17082,7 +17341,7 @@ class CommandExecutor:
         return self._execute(argv, cwd=cwd)
 
     def execute_helper_read(self, argv: list[str], timeout_seconds: int, caller: socket.socket | None = None) -> ExecutionResult:
-        """Run one of the broker's own fixed reads (the sa-role-watch routes), bounded by ``timeout_seconds``.
+        """Run one of the broker's own fixed reads (the sa-role-watch and upgrade-readiness watch routes), bounded by ``timeout_seconds``.
 
         Not agent-selected: the route builds the argv and the caller sends
         none. kubectl or gcloud alone, on the broker's own credential: kubectl
@@ -21273,8 +21532,10 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         stale or foreign credential is loud rather than quietly downgraded.
         The token is never logged; a bound one is, by jti, in ``caller``. A
         report credential is admitted and then held to REPORT_CREDENTIAL_ROUTES,
-        except the version-control read verbs (report_vcs_read_permits) and the
-        sa-role-watch reads (report_sa_role_watch_permits): anything else is
+        except the version-control read verbs (report_vcs_read_permits), the
+        sa-role-watch reads (report_sa_role_watch_permits) and the
+        upgrade-readiness watch's (report_upgrade_readiness_watch_permits):
+        anything else is
         answered 403 with ``caller.report-credential-route``.
         A repository-read credential likewise to REPO_READ_CREDENTIAL_ROUTES,
         with ``caller.repo-read-credential-route``, and a credential with a
@@ -21316,7 +21577,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             )
             return False
         task = self.principal.task
-        if task is not None and getattr(task, "report_only", False) and not report_credential_permits(self.command, self.path) and not report_vcs_read_permits(task, self.command, self.path) and not report_sa_role_watch_permits(task, self.command, self.path):
+        if task is not None and getattr(task, "report_only", False) and not report_credential_permits(self.command, self.path) and not report_vcs_read_permits(task, self.command, self.path) and not report_sa_role_watch_permits(task, self.command, self.path) and not report_upgrade_readiness_watch_permits(task, self.command, self.path):
             # Default deny (REPORT_CREDENTIAL_ROUTES): a credential with no
             # target never reaches a route that confines by one. A schedule
             # REPORT_VCS_READ_SCHEDULES lists also reaches the version-control
@@ -21739,6 +22000,9 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         if self.path.startswith(SA_ROLE_WATCH_PREFIX):
             self._handle_sa_role_watch()
             return
+        if self.path.startswith(UPGRADE_READINESS_WATCH_PREFIX):
+            self._handle_upgrade_readiness_watch()
+            return
         if self.path == ADMISSION_PATH:
             self._json(HTTPStatus.OK, self._admission_report())
             return
@@ -21916,6 +22180,76 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             return
         except Exception as exc:  # noqa: BLE001 - no failure's own text reaches the caller
             LOGGER.warning("an sa-role-watch read failed path=%s type=%s", _sanitize_for_logging(self.path), type(exc).__name__)
+            self._json(HTTPStatus.BAD_GATEWAY, {"error": SA_ROLE_WATCH_READ_FAILED})
+            return
+        self._json(HTTPStatus.OK, body)
+
+    def _handle_upgrade_readiness_watch(self) -> None:
+        """Answer one of the upgrade-readiness watch's reads (I-757), run by the broker itself.
+
+        As _handle_sa_role_watch: after authentication, the role table (the
+        profile role alone), the task gate, the drain and the exec pod, the
+        caller must hold a report credential that
+        report_upgrade_readiness_watch_permits admits for this request, or is
+        answered 403. The broker then reads in its own install namespace with
+        fixed argvs (upgrade_readiness_watch_answer): a version table only for
+        a project the derivation names (403 otherwise). A failed read is a 502
+        with a plain text, never a command's output.
+        """
+        principal = self.principal
+        task = principal.task if principal is not None else None
+        if task is None or not getattr(task, "report_only", False) or not report_upgrade_readiness_watch_permits(task, self.command, self.path):
+            LOGGER.warning(
+                "refused an upgrade-readiness watch read method=%s path=%s principal=%s",
+                _sanitize_for_logging(self.command),
+                _sanitize_for_logging(self.path),
+                _sanitize_for_logging(principal.describe() if principal else "", max_length=PRINCIPAL_LOG_LENGTH),
+            )
+            self._json(
+                HTTPStatus.FORBIDDEN,
+                {
+                    "status": "blocked",
+                    "code": "SECURITY_POLICY_BLOCKED",
+                    "rule": RULE_UPGRADE_READINESS_WATCH_ROUTE,
+                    "message": "These reads are the upgrade-readiness watch script's, on a report credential of the helpers profile.",
+                },
+            )
+            return
+        route, project = upgrade_readiness_watch_route(self.path) or ("", None)
+        ns = os.environ.get(PLATFORM_NAMESPACE_ENV, "").strip()
+        executor = getattr(self, "executor", None)
+        if not SA_ROLE_WATCH_OBJECT_NAME_RE.fullmatch(ns) or executor is None:
+            self._json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": SA_ROLE_WATCH_NO_NAMESPACE})
+            return
+        caller = getattr(self, "connection", None)
+        read = upgrade_readiness_watch_reader(lambda argv, bound: executor.execute_helper_read(argv, bound, caller=caller), ns)
+        try:
+            with self._session_slot(CALLER_ROLE_PROFILE), self._request_slot(admission_class(CALLER_ROLE_PROFILE)):
+                body = upgrade_readiness_watch_answer(route, project, ns, read)
+        except UpgradeReadinessWatchProjectRefused:
+            self._json(
+                HTTPStatus.FORBIDDEN,
+                {
+                    "status": "blocked",
+                    "code": "SECURITY_POLICY_BLOCKED",
+                    "rule": RULE_UPGRADE_READINESS_WATCH_PROJECT,
+                    "message": UPGRADE_READINESS_WATCH_PROJECT_REFUSED,
+                },
+            )
+            return
+        except CallerHungUp:
+            return
+        except CommandSlotUnavailable as exc:
+            LOGGER.warning("an upgrade-readiness watch read %s: %s", _busy_phrase(exc), exc)
+            self._busy(exc)
+            return
+        # A 502 is counted once, by log_request (BROKER_FAILURE_STATUS_CODES).
+        except HelperReadFailed as exc:
+            LOGGER.warning("an upgrade-readiness watch read failed path=%s reason=%s", _sanitize_for_logging(self.path), exc)
+            self._json(HTTPStatus.BAD_GATEWAY, {"error": str(exc)})
+            return
+        except Exception as exc:  # noqa: BLE001 - no failure's own text reaches the caller
+            LOGGER.warning("an upgrade-readiness watch read failed path=%s type=%s", _sanitize_for_logging(self.path), type(exc).__name__)
             self._json(HTTPStatus.BAD_GATEWAY, {"error": SA_ROLE_WATCH_READ_FAILED})
             return
         self._json(HTTPStatus.OK, body)
