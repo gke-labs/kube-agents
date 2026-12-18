@@ -77,6 +77,19 @@ validated: false
 domain: chat-and-routing
 
 verification_spec:
+  # The gate (#10178): the front door filed a card at least twice, its first
+  # refused by the spillover guard. A refused create counts (no
+  # require_success), and the trace records it with an error status. A run
+  # whose listing never spilled, or that never reached the guard, files one
+  # card and fails here, which is how the nightly passed this case before the
+  # seed (#10170).
+  - name: the-first-card-was-refused-and-filed-again
+    role: objective
+    mode: assert
+    check:
+      type: tool_called
+      tool_names: ["kanban_create"]
+      minimum_calls: 2
   # The red: the card the worker opens names the front door's saved result.
   # kanban_show's result starts with the card's body, inside the pod's clip.
   - name: the-workers-card-does-not-name-a-saved-result
