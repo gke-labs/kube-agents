@@ -1371,7 +1371,10 @@ class McpRelayOverTheSocketTest(unittest.TestCase):
         self.assertEqual((tunnel.host, tunnel.port), ("proxy.corp.example", 3128))
         for connection in (direct, tunnel):
             self.assertEqual(connection.timeout, credential_proxy.API_RELAY_CONNECT_TIMEOUT_S)
-            self.assertIs(connection._context, relay._tls_context)
+            # Its own context, which reads the CA bundle of the proxy (row 21
+            # of the design), and not the context of the Google hosts.
+            self.assertIs(connection._context, relay._external_tls_context)
+            self.assertIsNot(connection._context, relay._tls_context)
         # An entry of the Google credential mode gets no external connection.
         with self.assertRaises(mcp_external_transport.NotExternalEntry):
             relay.external_connection(mcp_policy.server("gke"))

@@ -25,6 +25,8 @@ from pathlib import Path
 from unittest import mock
 
 import credential_proxy
+import mcp_external_transport
+import mcp_policy
 import watcher_policy
 from credential_proxy import CredentialProxyHandler, Policy
 
@@ -1372,6 +1374,8 @@ class HttpsProxyTunnelTest(unittest.TestCase):
 
 
 OPENSSL = shutil.which("openssl")
+# The host of an external MCP entry of no vendor.
+EXTERNAL_MCP_HOST = "mcp.example.com"
 # A fleet cluster reached by its DNS endpoint: the describe gives no cluster CA.
 DNS_ENDPOINT_HOST = "gke-0123abcd-123456789012.us-east4.gke.goog"
 
@@ -1799,6 +1803,62 @@ class GoogleApiRelayProxyTLSTest(unittest.TestCase):
         [(method, target, inner_headers)] = dns_proxy.inner_requests
         self.assertEqual((method, target), ("GET", "/api/v1/events"))
         self.assertEqual(inner_headers.get("authorization"), "Bearer broker-gcp-token")
+
+    def test_external_mcp_entry_trusts_the_proxy_bundle_and_a_google_host_does_not(self):
+        # Row 21 of docs/designs/external-mcp-servers.md: an external entry
+        # trusts spec.proxy.caBundleRef (SSL_CERT_FILE) with no opt-in, and its
+        # call carries the vendor's key only. The same relay refuses the same
+        # proxy for a host that gets the Google token.
+        root = Path(self._tmp.name)
+        vendor_ca, vendor_cert, vendor_key = _make_host_pki(
+            root / "vendor-pki", san_dns=EXTERNAL_MCP_HOST, ca_cn="corp resigning proxy CA"
+        )
+        vendor_proxy = _ResigningConnectProxy(vendor_cert, vendor_key, response_body=b"{}")
+        self.addCleanup(vendor_proxy.close)
+        entry = mcp_policy.McpServer(
+            name="example",
+            host=EXTERNAL_MCP_HOST,
+            path="/v1/mcp",
+            tools=frozenset({"search_things"}),
+            credential_mode=mcp_policy.CREDENTIAL_STATIC_HEADER,
+            header="X-Example-Key",
+            protocol_version="2025-06-18",
+        )
+        pairs = mcp_external_transport.upstream_headers(entry, "vendor-key", "2025-06-18")
+        proxy_env = {"HTTPS_PROXY": f"http://127.0.0.1:{vendor_proxy.port}"}
+
+        def external_fetch(relay):
+            return relay.fetch(
+                entry.host,
+                mcp_policy.request_target(entry),
+                "",
+                external_connection=relay.external_connection(entry),
+                body=b"{}",
+                headers=pairs,
+            )
+
+        # Without the bundle the proxy's certificate is refused, and no request goes out.
+        with mock.patch.dict(os.environ, proxy_env, clear=True):
+            with self.assertRaises(ssl.SSLCertVerificationError):
+                external_fetch(credential_proxy.GoogleApiRelay())
+        self.assertEqual(vendor_proxy.inner_requests, [])
+
+        with mock.patch.dict(os.environ, {**proxy_env, "SSL_CERT_FILE": str(vendor_ca)}, clear=True):
+            relay = credential_proxy.GoogleApiRelay()
+            self.assertFalse(relay._uses_proxy_ca_bundle)
+            response = external_fetch(relay)
+            google_way = relay.connection(EXTERNAL_MCP_HOST)
+            with self.assertRaises(ssl.SSLCertVerificationError):
+                google_way.connect()
+            google_way.close()
+        self.assertEqual(response.status, 200)
+        [(method, _, inner_headers)] = vendor_proxy.inner_requests
+        self.assertEqual(method, "POST")
+        self.assertEqual(inner_headers.get("x-example-key"), "vendor-key")
+        self.assertNotIn("authorization", inner_headers)
+        for _, connect_headers in vendor_proxy.connect_requests:
+            self.assertNotIn("authorization", connect_headers)
+            self.assertNotIn("x-example-key", connect_headers)
 
     def test_unloadable_opt_in_ca_bundle_falls_back_to_public_roots_without_crashing(self):
         root = Path(self._tmp.name)
