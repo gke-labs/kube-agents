@@ -18,7 +18,7 @@ written; the bundle also requires `httpsProxy`, because a proxy for plain HTTP a
 nothing.
 
 The pods that trust it are the ones the proxy setting reaches: the credential broker, the A2A
-gateway, the Teams inbound receiver, LiteLLM, `kube-proxy` ([`kube-proxy`](#kube-proxy)) and, where the install has one, the GitHub token minter. The agent container gets nothing, as with the proxy variables. Those pods trust it for outbound calls beside the public CAs, with one explicit exception on the credential broker: the broker's Google API relays (`GoogleApiRelay`, serving `/v1/gcp/`, `/v1/mcp/`, `/v1/watcher/gcp/`, `/v1/pubsub/gcp/`, and `/v1/k8s/` endpoint discovery) verify against the public roots only by default and ignore `SSL_CERT_FILE`, so a re-signing proxy must exempt `*.googleapis.com` (or the install's custom universe domain) unless the admin opts in with `spec.proxy.trustCABundleForCloudAPIRelay: true` (which exposes the relay's Google access token to the proxy). The bundle is added to the public CAs, so a host on `noProxy` that shows a public certificate keeps working.
+gateway, the Teams inbound receiver, LiteLLM, `kube-proxy` ([`kube-proxy`](#kube-proxy)) and, where the install has one, the GitHub token minter. The agent container gets nothing, as with the proxy variables. Those pods trust it for outbound calls beside the public CAs, with one explicit exception on the credential broker: the broker's Google API relays (`GoogleApiRelay`, serving `/v1/gcp/`, `/v1/mcp/`, `/v1/watcher/gcp/`, `/v1/pubsub/gcp/`, and `/v1/k8s/` endpoint discovery) verify against the public roots only by default and ignore `SSL_CERT_FILE`, so a re-signing proxy must exempt `*.googleapis.com` (or the install's custom universe domain) unless the admin opts in with `spec.proxy.trustCABundleForCloudAPIRelay: true` (which exposes the relay's Google access token to the proxy). The broker's fleet-Kubernetes relay (`/v1/k8s/`) to a cluster reached by its DNS endpoint carries the same token with no cluster CA to pin, so it uses the same context: public roots only (exempt `*.gke.goog`) unless that field is `true`. The bundle is added to the public CAs, so a host on `noProxy` that shows a public certificate keeps working.
 
 An install that sets no bundle renders the same objects as before.
 
@@ -111,10 +111,14 @@ fleet control planes. It takes both `spec.proxy` and the bundle:
 The bundle does not fix one case. `kube-proxy`, the broker's `kubectl`, and the broker's
 fleet-Kubernetes watcher relay (`/v1/k8s/`) reach a fleet cluster's API server by its DNS endpoint
 or by an IP address. `kube-proxy` reaches the install's own cluster the same way when the agent
-names it by its `gke_` ID, so what follows holds for it too. By DNS endpoint, the server's
-certificate is checked against the system roots, which the bundle adds to. By IP address, it is
-checked against that cluster's own CA, so behind a proxy that re-signs HTTPS the call fails
-whatever the bundle holds.
+names it by its `gke_` ID, so what follows holds for it too. By DNS endpoint, `kube-proxy` and
+the broker's `kubectl` check the server's certificate against the system roots, which the bundle
+adds to. The broker's watcher relay does not: its request carries the broker's Google access token,
+so by DNS endpoint it checks against the public roots only, and against the bundle only when
+`spec.proxy.trustCABundleForCloudAPIRelay` is `true`
+(`CredentialProxyHandler._watcher_k8s_connection`). By IP address, each of the three checks against
+that cluster's own CA, so behind a proxy that re-signs HTTPS the call fails whatever the bundle
+holds.
 
 To resolve it, the address is listed in `spec.proxy.noProxy`, so the call skips the proxy and
 sees the cluster's own certificate. This needs nothing outside the install, it is the setting the

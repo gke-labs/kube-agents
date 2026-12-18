@@ -18,6 +18,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import types
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -77,6 +78,15 @@ SETTLE_S = 0.5
 UNREAD_STREAM_CHUNK = b"a" * (64 * 1024)
 # Captured before any test points the seam at a fake.
 REAL_K8S_CONNECTION = CredentialProxyHandler._watcher_k8s_connection
+
+
+def _real_k8s_connection(host, ca_pem, relay=None):
+    """The real connection builder, on a stand-in handler that holds only the relay.
+
+    A DNS endpoint (an empty `ca_pem`) takes its TLS context from the relay.
+    """
+    handler = types.SimpleNamespace(api_relay=relay if relay is not None else credential_proxy.GoogleApiRelay())
+    return REAL_K8S_CONNECTION(handler, host, ca_pem)
 
 
 class WatcherRelayOverTheSocketTest(unittest.TestCase):
@@ -1136,7 +1146,11 @@ class HttpsProxyTunnelTest(unittest.TestCase):
 
     def test_watcher_k8s_connection_tunnels_when_https_proxy_is_set(self):
         with mock.patch.dict(os.environ, {"HTTPS_PROXY": "http://proxy.corp.example:3128"}, clear=True):
-            conn = REAL_K8S_CONNECTION(None, "fleet-a.example.internal", "")
+            relay = credential_proxy.GoogleApiRelay()
+            conn = _real_k8s_connection("fleet-a.example.internal", "", relay)
+        # A DNS endpoint has no cluster CA: the context is the relay's own, not
+        # a new one per request that would read SSL_CERT_FILE.
+        self.assertIs(conn._context, relay._tls_context)
         self.assertEqual(conn.host, "proxy.corp.example")
         self.assertEqual(conn.port, 3128)
         self.assertEqual(conn._tunnel_host, "fleet-a.example.internal")
@@ -1183,7 +1197,7 @@ class HttpsProxyTunnelTest(unittest.TestCase):
         relay = credential_proxy.GoogleApiRelay()
         with mock.patch.dict(os.environ, {}, clear=True):
             api_conn = relay.connection("container.googleapis.com")
-            k8s_conn = REAL_K8S_CONNECTION(None, "fleet-a.example.internal", "")
+            k8s_conn = _real_k8s_connection("fleet-a.example.internal", "")
         self.assertEqual(api_conn.host, "container.googleapis.com")
         self.assertEqual(api_conn.port, 443)
         self.assertIsNone(api_conn._tunnel_host)
@@ -1201,12 +1215,12 @@ class HttpsProxyTunnelTest(unittest.TestCase):
             }
             with mock.patch.dict(os.environ, env, clear=True):
                 api_conn = relay.connection("container.googleapis.com")
-                k8s_dns_conn = REAL_K8S_CONNECTION(None, "fleet-a.example.internal", "")
-                k8s_cidr_conn = REAL_K8S_CONNECTION(None, "10.1.2.3", "")
-                k8s_v6_bracket_conn = REAL_K8S_CONNECTION(None, "fd00::1", "")
-                k8s_v6_expanded_conn = REAL_K8S_CONNECTION(None, "fd00::2", "")
-                k8s_v6_loopback_conn = REAL_K8S_CONNECTION(None, "[::1]", "")
-                k8s_v6_cidr_conn = REAL_K8S_CONNECTION(None, "fd01::42", "")
+                k8s_dns_conn = _real_k8s_connection("fleet-a.example.internal", "")
+                k8s_cidr_conn = _real_k8s_connection("10.1.2.3", "")
+                k8s_v6_bracket_conn = _real_k8s_connection("fd00::1", "")
+                k8s_v6_expanded_conn = _real_k8s_connection("fd00::2", "")
+                k8s_v6_loopback_conn = _real_k8s_connection("[::1]", "")
+                k8s_v6_cidr_conn = _real_k8s_connection("fd01::42", "")
                 non_matching_conn = relay.connection("notgoogleapis.com")
             for conn, expected_host in (
                 (api_conn, "container.googleapis.com"),
@@ -1305,7 +1319,7 @@ class HttpsProxyTunnelTest(unittest.TestCase):
                     {"HTTPS_PROXY": f"http://127.0.0.1:{proxy_port}"},
                     clear=True,
                 ):
-                    conn = REAL_K8S_CONNECTION(None, target, "")
+                    conn = _real_k8s_connection(target, "")
                     try:
                         with self.assertRaises(OSError):
                             conn.connect()
@@ -1358,6 +1372,8 @@ class HttpsProxyTunnelTest(unittest.TestCase):
 
 
 OPENSSL = shutil.which("openssl")
+# A fleet cluster reached by its DNS endpoint: the describe gives no cluster CA.
+DNS_ENDPOINT_HOST = "gke-0123abcd-123456789012.us-east4.gke.goog"
 
 
 def _make_host_pki(root: Path, *, san_dns: str, ca_cn: str = "test resigning proxy CA") -> tuple[Path, Path, Path]:
@@ -1668,7 +1684,7 @@ class GoogleApiRelayProxyTLSTest(unittest.TestCase):
             credential_proxy.CLOUD_API_RELAY_CA_BUNDLE_ENV: str(resign_ca),
         }
         with mock.patch.dict(os.environ, env, clear=True):
-            conn = REAL_K8S_CONNECTION(None, "fleet-a.example.internal", cluster_ca_pem)
+            conn = _real_k8s_connection("fleet-a.example.internal", cluster_ca_pem)
             with self.assertRaises(ssl.SSLCertVerificationError):
                 conn.connect()
             conn.close()
@@ -1681,7 +1697,7 @@ class GoogleApiRelayProxyTLSTest(unittest.TestCase):
         self.addCleanup(cluster_proxy.close)
         env["HTTPS_PROXY"] = f"http://127.0.0.1:{cluster_proxy.port}"
         with mock.patch.dict(os.environ, env, clear=True):
-            conn = REAL_K8S_CONNECTION(None, "fleet-a.example.internal", cluster_ca_pem)
+            conn = _real_k8s_connection("fleet-a.example.internal", cluster_ca_pem)
             try:
                 conn.request("GET", "/api/v1/events", headers={"Authorization": "Bearer k8s-token"})
                 resp = conn.getresponse()
@@ -1692,6 +1708,97 @@ class GoogleApiRelayProxyTLSTest(unittest.TestCase):
         self.assertEqual(len(cluster_proxy.connect_requests), 1)
         self.assertNotIn("authorization", cluster_proxy.connect_requests[0][1])
         self.assertEqual(len(cluster_proxy.inner_requests), 1)
+
+    def _arm_watcher_k8s_route(self, host: str) -> tuple[str, str, str]:
+        """Point `/v1/k8s/` at a DNS endpoint (`host`, no cluster CA) for a watcher caller."""
+        saved = [
+            (name, name in CredentialProxyHandler.__dict__, CredentialProxyHandler.__dict__.get(name))
+            for name in ("watcher_endpoints", "_watcher_k8s_connection")
+        ]
+
+        def restore() -> None:
+            for name, had, value in saved:
+                if had:
+                    setattr(CredentialProxyHandler, name, value)
+                elif name in CredentialProxyHandler.__dict__:
+                    delattr(CredentialProxyHandler, name)
+
+        self.addCleanup(restore)
+
+        class _WatcherAuth:
+            def authenticate(self, authorization):
+                return credential_proxy.Principal(workload=CALLER, role=credential_proxy.CALLER_ROLE_WATCHER)
+
+        key = ("kagents-dev", "us-east4", "fleet-a")
+        CredentialProxyHandler.authenticator = _WatcherAuth()
+        CredentialProxyHandler._watcher_k8s_connection = REAL_K8S_CONNECTION
+        # The describe is cached with an empty CA: what a DNS endpoint resolves to.
+        CredentialProxyHandler.watcher_endpoints = {key: (time.monotonic() + 300, host, "")}
+        return key
+
+    def _dns_endpoint_proxy(self) -> tuple["_ResigningConnectProxy", Path]:
+        """A proxy that re-signs the DNS endpoint's certificate, and its CA file."""
+        pki = Path(self._tmp.name) / "dns-endpoint-pki"
+        proxy_ca, dns_cert, dns_key = _make_host_pki(pki, san_dns=DNS_ENDPOINT_HOST, ca_cn="corp resigning proxy CA")
+        dns_proxy = _ResigningConnectProxy(dns_cert, dns_key, response_body=b'{"kind":"EventList"}')
+        self.addCleanup(dns_proxy.close)
+        return dns_proxy, proxy_ca
+
+    def test_watcher_k8s_dns_endpoint_refuses_resigning_proxy_when_opt_in_unset(self):
+        # A DNS endpoint has no cluster CA to pin, and the request carries the
+        # broker's Google token. With SSL_CERT_FILE holding the proxy's CA and
+        # the opt-in unset, the proxy that re-signs TLS is refused before any
+        # request: the token never enters a tunnel the proxy can read.
+        dns_proxy, proxy_ca = self._dns_endpoint_proxy()
+        bundle = Path(self._tmp.name) / "dns-endpoint-bundle.pem"
+        system_bundle = Path(credential_proxy.SYSTEM_CA_BUNDLE_PATH)
+        system_pem = system_bundle.read_text(encoding="utf-8") if system_bundle.is_file() else ""
+        bundle.write_text(system_pem + "\n" + proxy_ca.read_text(encoding="utf-8"), encoding="utf-8")
+        proxy_url = f"http://127.0.0.1:{dns_proxy.port}"
+        key = self._arm_watcher_k8s_route(DNS_ENDPOINT_HOST)
+        env = {
+            "HTTPS_PROXY": proxy_url,
+            "SSL_CERT_FILE": str(bundle),
+            "CREDENTIAL_PROXY_OUTBOUND_CA_BUNDLE": str(bundle),
+        }
+        with mock.patch.dict(os.environ, env, clear=True):
+            relay = credential_proxy.GoogleApiRelay()
+            relay.authorization_header = lambda: "Bearer broker-gcp-token"
+            CredentialProxyHandler.api_relay = relay
+            with self.assertLogs(credential_proxy.LOGGER, level="DEBUG") as logs:
+                status, body = self._broker_get("/v1/k8s/kagents-dev/us-east4/fleet-a/api/v1/events")
+        self.assertEqual(status, 502, body)
+        self.assertEqual(len(dns_proxy.connect_requests), 1)
+        req_line, connect_headers = dns_proxy.connect_requests[0]
+        self.assertTrue(req_line.startswith(f"CONNECT {DNS_ENDPOINT_HOST}:443 HTTP/1."), req_line)
+        self.assertNotIn("authorization", connect_headers)
+        self.assertEqual(dns_proxy.inner_requests, [])
+        self.assertNotIn(key, CredentialProxyHandler.watcher_endpoints)
+        all_logs = "\n".join(logs.output)
+        self.assertNotIn(proxy_url, all_logs)
+        self.assertNotIn(f"127.0.0.1:{dns_proxy.port}", all_logs)
+        self.assertNotIn("broker-gcp-token", all_logs)
+
+    def test_watcher_k8s_dns_endpoint_succeeds_through_resigning_proxy_when_opt_in_set(self):
+        dns_proxy, proxy_ca = self._dns_endpoint_proxy()
+        self._arm_watcher_k8s_route(DNS_ENDPOINT_HOST)
+        env = {
+            "HTTPS_PROXY": f"http://127.0.0.1:{dns_proxy.port}",
+            "SSL_CERT_FILE": str(proxy_ca),
+            credential_proxy.CLOUD_API_RELAY_CA_BUNDLE_ENV: str(proxy_ca),
+        }
+        with mock.patch.dict(os.environ, env, clear=True):
+            relay = credential_proxy.GoogleApiRelay()
+            relay.authorization_header = lambda: "Bearer broker-gcp-token"
+            CredentialProxyHandler.api_relay = relay
+            status, body = self._broker_get("/v1/k8s/kagents-dev/us-east4/fleet-a/api/v1/events")
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body, {"kind": "EventList"})
+        self.assertEqual(len(dns_proxy.connect_requests), 1)
+        self.assertNotIn("authorization", dns_proxy.connect_requests[0][1])
+        [(method, target, inner_headers)] = dns_proxy.inner_requests
+        self.assertEqual((method, target), ("GET", "/api/v1/events"))
+        self.assertEqual(inner_headers.get("authorization"), "Bearer broker-gcp-token")
 
     def test_unloadable_opt_in_ca_bundle_falls_back_to_public_roots_without_crashing(self):
         root = Path(self._tmp.name)
