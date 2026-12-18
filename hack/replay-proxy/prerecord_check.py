@@ -84,6 +84,14 @@ EXIT_CLEAN = 0
 EXIT_MISMATCH = 1
 EXIT_UNREAD = 2
 
+# The checks by name, in the order they run: the names `--checks` and `--enforce` take.
+CHECK_NAMES = (
+    "check_webhooks", "check_kube_dns", "check_namespace", "check_daemonsets",
+    "check_host_pods", "check_dns_zones", "check_iam", "check_answer_path",
+)
+CHECK_ALL = "all"
+CHECK_NONE = "none"
+
 CHART_PART_OF = "app.kubernetes.io/part-of"
 CHART_PART_OF_VALUE = "kube-agents"
 HELM_MANAGED_BY = ("app.kubernetes.io/managed-by", "Helm")
@@ -674,15 +682,6 @@ class Check:
         if self.findings:
             return EXIT_MISMATCH
         return EXIT_UNREAD if self.unread else EXIT_CLEAN
-
-
-# The checks by name, in the order they run: the names `--checks` and `--enforce` take.
-CHECK_NAMES = (
-    "check_webhooks", "check_kube_dns", "check_namespace", "check_daemonsets",
-    "check_host_pods", "check_dns_zones", "check_iam", "check_answer_path",
-)
-CHECK_ALL = "all"
-CHECK_NONE = "none"
 
 
 def _check_list(value: str) -> frozenset:
