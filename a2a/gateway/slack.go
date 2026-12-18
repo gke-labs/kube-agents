@@ -533,7 +533,8 @@ func (s *SlackAdapter) expireMark(key string) {
 // ShowsTaskStatus is the StatusShower answer: with Agent Sessions wired the
 // thread's Working… status, the ask's reaction and the plan rows are the
 // task's status, so the relay posts no rolling line, except for a child
-// delegated to an AgentProfile (childKeepsLine, #6532). An adapter built
+// delegated to an AgentProfile (childKeepsLine, #6532) and a turn on the
+// thread's own session pod (sessionTurnKeepsLine). An adapter built
 // without them (a test that fakes no sessions API) keeps the line, and so
 // does a conversation with no thread (a legacy top-level DM key), which
 // gets no Agent Session.
@@ -1143,7 +1144,7 @@ func (s *SlackAdapter) EditMessage(conversation, messageID string, m OutMessage)
 	if m.Feedback != "" && errors.Is(err, ErrLayoutRefused) {
 		// The rating controls must not cost the edit its layout, or the
 		// keyed edit its message: the same edit once more without them.
-		s.log.Warn("slack: a rated edit was refused; editing without the rating controls", "channel", channel, "err", err)
+		s.log.Warn("slack: a rated edit was refused; editing without the rating controls", "channel", channel, ratedLogKey(m.Feedback), m.Feedback, "err", err)
 		m.Feedback = ""
 		err = s.editMessage(channel, conversation, messageID, m)
 	}
