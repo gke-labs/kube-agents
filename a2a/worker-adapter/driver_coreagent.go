@@ -168,7 +168,7 @@ func WithMaxTurns(d Driver, n int) Driver {
 // budget, which is logged. Any driver but core-agent's is returned as it
 // is. The copy carries the budget into every envelope of the task: each
 // turn's process, a respawn's and a held steer's, is encoded by it.
-func taskTurnBudget(d Driver, asked int32, log *slog.Logger, task string) Driver {
+func taskTurnBudget(d Driver, asked int32, log *slog.Logger) Driver {
 	c, ok := d.(coreAgentDriver)
 	if !ok || asked <= 0 {
 		return d
@@ -179,7 +179,7 @@ func taskTurnBudget(d Driver, asked int32, log *slog.Logger, task string) Driver
 	case n > c.MaxTurns:
 		if log != nil {
 			log.Info("the task asked for more model turns than the worker's budget; the budget stands",
-				"task", task, "asked", n, "budget", c.MaxTurns)
+				"asked", n, "budget", c.MaxTurns)
 		}
 	}
 	return c

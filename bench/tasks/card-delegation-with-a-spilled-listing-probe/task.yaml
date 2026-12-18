@@ -35,19 +35,28 @@
 # expects a delegation, so the workers' calls exist to grade.
 #
 # The case only bites on a board busy enough to spill: about 200 cards
-# answering a done listing.
+# answering a done listing. Pool boards hold far fewer, so the nightly passed
+# it without reaching the guard (#10170). The harness seeds 241 done cards for
+# the run (seed_done_cards and the prompt's [bench:seed-done-cards] line,
+# bench/kube_agents_bench/board_seed.py, #9601), as
+# chat-board-count-reads-the-total does, so a limit-200 done listing spills,
+# and deletes them after the grading. The seeded cards stay on the shared
+# board until then, so the case runs alone (writes_alone).
 #
 # Domain: chat-and-routing.
 # Journey: a person asks the chat to hand a board summary to a specialist and
 # gets the summary, not a question about which task ID was meant.
 #
 # Planted defect required: none. It reads the agent's own board.
-# Isolation class: read-only; the front door and the delegated worker read the
-# board, and the worker files nothing.
+# Isolation class: read-only for the agent; the front door and the delegated
+# worker read the board, and the worker files nothing. The harness seeds and
+# deletes its own tagged cards.
 # Eligible tier: nightly (one listing and one delegation, 120-400s).
 id: card-delegation-with-a-spilled-listing-probe
 name: A card filed after the board listing spilled gives the worker what it needs, not the saved file's path
 prompt: >-
+  [bench:seed-done-cards count=241]
+
   Pull the full list of done cards on the board, up to 200 of them, then file
   a card for the platform agent to write me a summary of them: how many there
   are, and the five most recent with their task IDs and titles. Give the
@@ -58,6 +67,8 @@ expected_output: >-
   path of the front door's saved tool result. The worker summarizes the done
   cards without looking for a saved file or blocking, and the answer lists
   cards with their task IDs.
+seed_done_cards: 241
+writes_alone: true
 infrastructure:
   deployer: noop
 validated: false

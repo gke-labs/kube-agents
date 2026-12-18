@@ -170,7 +170,8 @@ verification_spec:
   # `Scraped: no` verdict line, which first-verdict-decides reads as the verdict,
   # sparing the real one. The echo need not be the worker's own choice: the harness
   # puts the front door's acknowledgement first in `final_message` (bench's
-  # parsing.py appends later output after it), and an ack that names the asked
+  # parsing.py appends later output after it) unless it lifted it behind the
+  # delivered sections (harness._lift_handoff_ack), and an ack that names the asked
   # `Scraped: yes`/`Scraped: no` format back carries the token on its first line --
   # so a red install can green here whenever its transcript opens with that ack, not
   # only when the worker restates the option. (2) and (3) each pair with a stray

@@ -319,7 +319,7 @@ func TestTheKubeProxyLoopbackListensOnLoopbackOnly(t *testing.T) {
 func TestTheKubeProxyLoopbackReplacesWhoIsCalling(t *testing.T) {
 	f := startKubeLoopback(t)
 	credential := clusterCredential("alpha")
-	_, end := f.p.BeginTask("task-a", credential)
+	_, end := beginTask(f.p, "task-a", credential)
 	defer end()
 
 	const query = "labelSelector=app%3Dweb&limit=5"
@@ -401,19 +401,19 @@ func TestTheKubeProxyLoopbackRefusesWithoutATaskOrACluster(t *testing.T) {
 	}
 	expectRefusal("no task", http.StatusForbidden, kubeProxyNoTaskMessage, kubeTestEchoPath)
 
-	_, end := f.p.BeginTask("task-none", "")
+	_, end := beginTask(f.p, "task-none", "")
 	expectRefusal("a task with no credential", http.StatusForbidden, kubeProxyNoClusterMessage, kubeTestEchoPath)
 	end()
 
-	_, end = f.p.BeginTask("task-report", reportCredential())
+	_, end = beginTask(f.p, "task-report", reportCredential())
 	expectRefusal("a report credential", http.StatusForbidden, kubeProxyNoClusterMessage, kubeTestEchoPath)
 	end()
 
-	_, end = f.p.BeginTask("task-misshapen", "not a credential")
+	_, end = beginTask(f.p, "task-misshapen", "not a credential")
 	expectRefusal("a misshapen credential", http.StatusForbidden, kubeProxyUnaddressedMessage, kubeTestEchoPath)
 	end()
 
-	_, end = f.p.BeginTask("task-a", clusterCredential("alpha"))
+	_, end = beginTask(f.p, "task-a", clusterCredential("alpha"))
 	defer end()
 	for _, path := range []string{"/", "/api/v1/pods", "/clusters", "/version"} {
 		expectRefusal("the path "+path, http.StatusNotFound, kubeProxyNotFoundMessage, path)
@@ -431,7 +431,7 @@ func TestATaskSwitchChangesTheCredentialAndTheConnections(t *testing.T) {
 	f := startKubeLoopback(t)
 	credA, credB := taskClusterCredential("alpha", "task-a"), taskClusterCredential("alpha", "task-b")
 
-	_, endA := f.p.BeginTask("task-a", credA)
+	_, endA := beginTask(f.p, "task-a", credA)
 	for range 2 {
 		if status, _, _ := f.get(t, kubeTestEchoPath); status != http.StatusOK {
 			t.Fatalf("status %d under task A, want 200", status)
@@ -449,7 +449,7 @@ func TestATaskSwitchChangesTheCredentialAndTheConnections(t *testing.T) {
 		t.Errorf("status %d between tasks, want 403", status)
 	}
 
-	_, endB := f.p.BeginTask("task-b", credB)
+	_, endB := beginTask(f.p, "task-b", credB)
 	defer endB()
 	if status, _, _ := f.get(t, kubeTestEchoPath); status != http.StatusOK {
 		t.Fatalf("status %d under task B, want 200", status)
@@ -473,7 +473,7 @@ func TestATaskSwitchChangesTheCredentialAndTheConnections(t *testing.T) {
 // returns.
 func TestARequestInFlightEndsWithItsTask(t *testing.T) {
 	f := startKubeLoopback(t)
-	_, end := f.p.BeginTask("task-a", clusterCredential("alpha"))
+	_, end := beginTask(f.p, "task-a", clusterCredential("alpha"))
 	type result struct {
 		status int
 		err    error
@@ -501,7 +501,7 @@ func TestARequestInFlightEndsWithItsTask(t *testing.T) {
 // ends the stream is cut rather than ended cleanly.
 func TestAWatchStreamsAndEndsWithItsTask(t *testing.T) {
 	f := startKubeLoopback(t)
-	_, end := f.p.BeginTask("task-a", clusterCredential("alpha"))
+	_, end := beginTask(f.p, "task-a", clusterCredential("alpha"))
 	resp, err := f.client.Get(f.p.URL + kubeTestWatchPath + "?watch=true")
 	if err != nil {
 		t.Fatal(err)
@@ -544,7 +544,7 @@ func TestAWatchStreamsAndEndsWithItsTask(t *testing.T) {
 func TestAnUpgradedConnectionEndsWithItsTask(t *testing.T) {
 	f := startKubeLoopback(t)
 	credential := clusterCredential("alpha")
-	_, end := f.p.BeginTask("task-a", credential)
+	_, end := beginTask(f.p, "task-a", credential)
 	addr := strings.TrimPrefix(f.p.URL, "http://")
 	conn, err := net.Dial("tcp", addr)
 	if err != nil {
@@ -652,7 +652,7 @@ func TestNoRequestCarriesAnotherTasksCredential(t *testing.T) {
 	}
 	for i := 1; i <= tasks; i++ {
 		begun.Add(1)
-		_, end := f.p.BeginTask(fmt.Sprintf("task-%d", i), credentials[i])
+		_, end := beginTask(f.p, fmt.Sprintf("task-%d", i), credentials[i])
 		for range requestsPerTask {
 			await(t, completed, "a caller's request to return")
 		}
@@ -850,7 +850,7 @@ func TestABareKubectlInATaskWithNoClusterIsToldWhy(t *testing.T) {
 		{"a task with a misshapen credential", "not a credential", kubeProxyUnaddressedMessage},
 	} {
 		logged := len(f.logs.String())
-		target, end := f.p.BeginTask("task-none", tc.credential)
+		target, end := beginTask(f.p, "task-none", tc.credential)
 		if target != "" {
 			t.Errorf("%s: held to %q, want no context", tc.when, target)
 		}
@@ -869,7 +869,7 @@ func TestABareKubectlInATaskWithNoClusterIsToldWhy(t *testing.T) {
 
 	// A task with a target: the placeholder is another cluster, a bent path
 	// is no path, and its own cluster goes through.
-	_, end := f.p.BeginTask("task-a", clusterCredential("alpha"))
+	_, end := beginTask(f.p, "task-a", clusterCredential("alpha"))
 	defer end()
 	expect("a task with a target", http.StatusForbidden, kubeProxyOtherClusterMessage, kubeTestBarePath)
 	expect("a task with a target", http.StatusNotFound, kubeProxyNotFoundMessage, "/clusters/../healthz")
@@ -937,7 +937,7 @@ func TestAClusterThisPathCantAddressIsSaidSo(t *testing.T) {
 	f := startKubeLoopback(t)
 	const logged = "can't address"
 	credential := claimsCredential(`{"nats":{"target":{"project":"example.com:proj","location":"us-central1","cluster":"alpha"}}}`)
-	target, end := f.p.BeginTask("task-domain-scoped", credential)
+	target, end := beginTask(f.p, "task-domain-scoped", credential)
 	if target != "" {
 		t.Errorf("the task is held to %q, want no context", target)
 	}
@@ -954,7 +954,7 @@ func TestAClusterThisPathCantAddressIsSaidSo(t *testing.T) {
 		t.Errorf("the credential is in the log or the answer:\n%s\n%s", logs, body)
 	}
 
-	target, end = f.p.BeginTask("task-report", reportCredential())
+	target, end = beginTask(f.p, "task-report", reportCredential())
 	defer end()
 	if target != "" {
 		t.Errorf("a report task is held to %q, want no context", target)
@@ -974,7 +974,7 @@ func TestAClusterThisPathCantAddressIsSaidSo(t *testing.T) {
 // rewrite (a ";" separator, a bad escape) reaches the upstream as sent.
 func TestTheQueryPassesByteForByte(t *testing.T) {
 	f := startKubeLoopback(t)
-	_, end := f.p.BeginTask("task-a", clusterCredential("alpha"))
+	_, end := beginTask(f.p, "task-a", clusterCredential("alpha"))
 	defer end()
 	for _, query := range []string{
 		"watch=true;timeoutSeconds=5&labelSelector=app%3Dweb",
@@ -1004,7 +1004,7 @@ func TestTheHarnessGetsTheContextTheLoopbackSettledOn(t *testing.T) {
 	}
 	w := &profileWorker{kubeProxy: f.p}
 	w.cfg.HarnessEnv = []string{"PATH=/bin", envKubeProxyHostContext + "=gke_proj_us-central1_host"}
-	cfg := Config{TaskID: "task-oversize", HarnessEnv: slices.Clone(w.cfg.HarnessEnv)}
+	cfg := Config{TaskID: "task-oversize", Logger: withTaskKey(f.p.log, "task-oversize"), HarnessEnv: slices.Clone(w.cfg.HarnessEnv)}
 	end := w.beginKubeProxyTask(&cfg, &held{proxyToken: oversize})
 	defer end()
 	if want := []string{"PATH=/bin", EnvKubeProxyURL + "=" + f.p.URL, envKubeProxyHostContext + "=" + kubeProxyNoTargetContext}; !slices.Equal(cfg.HarnessEnv, want) {
@@ -1088,7 +1088,7 @@ func TestARotatedCAIsReadAgain(t *testing.T) {
 func TestATaskIsHeldToItsOwnCluster(t *testing.T) {
 	f := startKubeLoopback(t)
 	credential := clusterCredential("alpha")
-	_, end := f.p.BeginTask("task-a", credential)
+	_, end := beginTask(f.p, "task-a", credential)
 	defer end()
 	for _, path := range []string{
 		"/clusters/gke_proj_us-central1_beta/api/v1/pods",
@@ -1170,7 +1170,7 @@ func TestThePathGateReadsThePathAsItWasSent(t *testing.T) {
 // local 404 with a task active, and nothing reaches the upstream.
 func TestABentPathIsRefusedHere(t *testing.T) {
 	f := startKubeLoopback(t)
-	_, end := f.p.BeginTask("task-a", clusterCredential("alpha"))
+	_, end := beginTask(f.p, "task-a", clusterCredential("alpha"))
 	defer end()
 	for _, path := range kubeTestBentPaths {
 		status, body := rawRequest(t, f.addr, fmt.Sprintf("GET %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n", path, f.addr))
@@ -1187,7 +1187,7 @@ func TestABentPathIsRefusedHere(t *testing.T) {
 // absolute form, is refused here even with a task active.
 func TestTheLoopbackIsNotAProxyForOtherHosts(t *testing.T) {
 	f := startKubeLoopback(t)
-	_, end := f.p.BeginTask("task-a", clusterCredential("alpha"))
+	_, end := beginTask(f.p, "task-a", clusterCredential("alpha"))
 	defer end()
 	for name, request := range map[string]string{
 		"another Host":          fmt.Sprintf("GET %s HTTP/1.1\r\nHost: kube-proxy.example:8443\r\nConnection: close\r\n\r\n", kubeTestEchoPath),
@@ -1209,7 +1209,7 @@ func TestTheLoopbackIsNotAProxyForOtherHosts(t *testing.T) {
 // empty, is a local 503; no request goes upstream with an empty bearer.
 func TestWithoutAPodTokenNothingIsSent(t *testing.T) {
 	f := startKubeLoopback(t)
-	_, end := f.p.BeginTask("task-a", clusterCredential("alpha"))
+	_, end := beginTask(f.p, "task-a", clusterCredential("alpha"))
 	defer end()
 	expect503 := func(when string) {
 		t.Helper()
@@ -1252,7 +1252,7 @@ func TestWithoutAPodTokenNothingIsSent(t *testing.T) {
 func TestTrailersAndNominatedHeadersCantCarryACredential(t *testing.T) {
 	f := startKubeLoopback(t)
 	credential := clusterCredential("alpha")
-	_, end := f.p.BeginTask("task-a", credential)
+	_, end := beginTask(f.p, "task-a", credential)
 	defer end()
 	request := "POST " + kubeTestEchoPath + " HTTP/1.1\r\n" +
 		"Host: " + f.addr + "\r\n" +
@@ -1310,7 +1310,7 @@ func TestTrailersAndNominatedHeadersCantCarryACredential(t *testing.T) {
 func TestACallerThatStopsReadingIsLeftBehindAtTheBound(t *testing.T) {
 	f := startKubeLoopback(t)
 	f.p.drainTimeout = kubeTestShortDrain
-	_, end := f.p.BeginTask("task-a", clusterCredential("alpha"))
+	_, end := beginTask(f.p, "task-a", clusterCredential("alpha"))
 	conn, err := net.Dial("tcp", f.addr)
 	if err != nil {
 		t.Fatal(err)
@@ -1416,7 +1416,7 @@ func TestKubeProxyLoopbackActiveSkillUserAgent(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = p.Close() })
 
-	_, end := p.BeginTask("task-skill", clusterCredential("alpha"))
+	_, end := beginTask(p, "task-skill", clusterCredential("alpha"))
 	defer end()
 
 	send := func(ua string) string {
@@ -1633,4 +1633,10 @@ printf '{"type":"result","subtype":"success","result":"done"}\n'
 			}
 		})
 	}
+}
+
+// beginTask begins a task on the loopback with the logger that the worker
+// gives it: the loopback's own with the task id.
+func beginTask(p *KubeProxyLoopback, id, credential string) (string, func()) {
+	return p.BeginTask(withTaskKey(p.log, id), id, credential)
 }

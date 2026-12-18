@@ -83,13 +83,14 @@ func (g *Gateway) livePodReusable(ctx context.Context, rec *SessionRecord) bool 
 
 // nextIncarnation readies the record for a new task on the session route: the
 // live pod when it can take it (reuseLivePod), a fresh incarnation otherwise
-// (freshIncarnation, which holds the cap and retires the old pod). refused,
-// asked first with whether the turn is bound for a fresh pod, may refuse the
-// turn before anything changes (sessionTierRefusalAhead); nil refuses
-// nothing. False means the turn was refused and a post has said so.
-func (g *Gateway) nextIncarnation(ctx context.Context, rec *SessionRecord, refused func(fresh bool) bool) bool {
-	reuse := g.livePodReusable(ctx, rec)
-	if refused != nil && refused(!reuse) {
+// (freshIncarnation, which holds the cap and retires the old pod). gate,
+// when set, is the person's turn: the live pod is reused only at the tier
+// it is stamped with (podFits), and the turn may be refused, given whether
+// it is bound for a fresh pod, before anything changes (refused). False
+// means the turn was refused and a post has said so.
+func (g *Gateway) nextIncarnation(ctx context.Context, rec *SessionRecord, gate *sessionTurnGate) bool {
+	reuse := g.livePodReusable(ctx, rec) && (gate == nil || gate.podFits())
+	if gate != nil && gate.refused(!reuse) {
 		return false
 	}
 	if reuse {
@@ -245,12 +246,12 @@ func (g *Gateway) retireOverdue(ctx context.Context, key string) {
 		return
 	}
 	if err != nil && !isTaskNotFound(err) {
-		g.log.Error("overdue check: replay failed; retrying next pass", "task", active.TaskID, "err", err)
+		g.log.Error("overdue check: replay failed; retrying next pass", lib.LogKeyTask, active.TaskID, correlationAttr(active.CorrelationID), "err", err)
 		return
 	}
 	if err := g.publishSupervisorTerminal(ctx, rec.BusSession, active.TaskID, rec.ContextID, active.CorrelationID,
 		lib.StateFailed, noteTaskOverdue); err != nil {
-		g.log.Error("overdue check: supervisor terminal failed; keeping the pod", "task", active.TaskID, "err", err)
+		g.log.Error("overdue check: supervisor terminal failed; keeping the pod", lib.LogKeyTask, active.TaskID, correlationAttr(active.CorrelationID), "err", err)
 		return
 	}
 	// Unmarked whatever the delete does: the adapter is wedged, and a pod
@@ -267,7 +268,7 @@ func (g *Gateway) retireOverdue(ctx context.Context, key string) {
 		// at the next turn.
 		g.log.Error("overdue check: pod delete failed; unmarked for reuse, the reap retires it once idle", "pod", rec.PodName, "err", err)
 	} else {
-		g.log.Warn("overdue check: closed a wedged task and retired its pod", "task", active.TaskID, "pod", rec.PodName,
+		g.log.Warn("overdue check: closed a wedged task and retired its pod", lib.LogKeyTask, active.TaskID, correlationAttr(active.CorrelationID), "pod", rec.PodName,
 			"age", time.Since(active.SubmittedAt).Round(time.Second))
 		rec.PodName = ""
 		g.kickCapQueue()
