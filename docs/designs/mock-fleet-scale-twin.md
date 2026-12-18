@@ -132,4 +132,4 @@ The mock fleet, the mock LLM, the three profiles, the manifests and the runner e
 
 - `github_repos` in a profile is accepted but the GitHub stub does not read it: it answers for any owner and repository name.
 - The twin measures control-plane, proxy, watcher, and forge-client behavior, not real GKE control-plane scheduling latency or real kubelet throughput.
-- Python's standard-library `http.client.HTTPSConnection` does not read `HTTPS_PROXY` automatically; running `credential_proxy.py` against `mock-egress-proxy` without transparent cluster egress interception requires explicit CONNECT tunneling (`set_tunnel`).
+- The Google API relays of `credential_proxy.py` and its fleet-Kubernetes relay read `HTTPS_PROXY` and ask the proxy for a `CONNECT` tunnel. They verify a Google host and a DNS endpoint against the public roots only, so against `mock-egress-proxy`, which terminates TLS with its own CA, they need `spec.proxy.caBundleRef` with `spec.proxy.trustCABundleForCloudAPIRelay: true`. No run has put those relays through the mock.
