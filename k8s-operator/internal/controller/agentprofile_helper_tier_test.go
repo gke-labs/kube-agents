@@ -47,8 +47,8 @@ func TestAHelperProfileWithACustomUnattendedModeTierNeedsScriptsOnly(t *testing.
 		{"two Tiers of the unattended mode", "helpers", false, []string{"read", "nightly", "weekly"}, "nightly"},
 		{"with scriptsOnly", "helpers", true, []string{"read", "nightly"}, ""},
 		// The CRD and its ratchet hold the built-in name: a helper profile an
-		// earlier chart rendered with unattended and no scriptsOnly stays.
-		{"the built-in name, left to the CRD", "helpers", false, []string{"read", "unattended"}, ""},
+		// earlier chart rendered with unattended and no scriptsOnly stays served.
+		{"an older chart's helpers profile: the built-in name, no scriptsOnly", "helpers", false, []string{"read", "unattended"}, ""},
 		{"a Tier of the interactive mode", "helpers", false, []string{"read", "oncall"}, ""},
 		{"control: another profile with that Tier", "cluster", false, []string{"read", "nightly"}, ""},
 	} {
@@ -62,6 +62,9 @@ func TestAHelperProfileWithACustomUnattendedModeTierNeedsScriptsOnly(t *testing.
 			if c.refused == "" {
 				if r.refused != nil {
 					t.Fatalf("refused: %v; want it rendered", r.refused)
+				}
+				if len(r.identities) == 0 {
+					t.Fatalf("rendered with no identities; want the profile served")
 				}
 				return
 			}
