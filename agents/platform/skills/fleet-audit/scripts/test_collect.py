@@ -8906,6 +8906,36 @@ class TestHostNamespace(unittest.TestCase):
         hit = collect.check_host_namespace(self.ds(True, host_port=443), context_of())
         self.assertEqual(hit["impact"], collect._IMPACT_HOST_NETWORK)
 
+    def wi_context(self, pool="proj.svc.id.goog"):
+        return context_of(cluster_describe={"workloadIdentityConfig": {"workloadPool": pool}})
+
+    def test_hostnetwork_on_a_workload_identity_cluster_adds_the_identity_clause(self):
+        hit = collect.check_host_namespace(self.wl(hostNetwork=True), self.wi_context())
+        self.assertEqual(
+            hit["impact"],
+            f"{collect._IMPACT_HOST_NETWORK} {collect._IMPACT_HOST_NETWORK_WORKLOAD_IDENTITY}",
+        )
+        self.assertEqual(hit["severity"], "major")
+
+    def test_the_identity_clause_needs_a_workload_pool(self):
+        # Without a pool every pod already holds the node's identity, which
+        # workload-identity-off reports; an empty or whitespace pool is no pool.
+        for ctx in (context_of(), context_of(cluster_describe={}), self.wi_context(pool=" ")):
+            with self.subTest(ctx=ctx.get("cluster_describe")):
+                hit = collect.check_host_namespace(self.wl(hostNetwork=True), ctx)
+                self.assertEqual(hit["impact"], collect._IMPACT_HOST_NETWORK)
+
+    def test_the_identity_clause_needs_hostnetwork(self):
+        for flag in ("hostPID", "hostIPC"):
+            with self.subTest(flag=flag):
+                hit = collect.check_host_namespace(self.wl(**{flag: True}), self.wi_context())
+                self.assertNotIn(collect._IMPACT_HOST_NETWORK_WORKLOAD_IDENTITY, hit["impact"])
+
+    def test_the_downgraded_daemonset_on_a_workload_identity_cluster_carries_both_clauses(self):
+        hit = collect.check_host_namespace(self.ds(True, host_port=443), self.wi_context())
+        self.assertEqual(hit["severity"], "minor")
+        self.assertTrue(hit["impact"].endswith(collect._IMPACT_HOST_NETWORK_WORKLOAD_IDENTITY))
+
 
 class TestHostpathMount(unittest.TestCase):
     def wl(self, path, ro, mount_name="hostvol"):
@@ -12061,6 +12091,20 @@ class TestComplianceCollectCluster(unittest.TestCase):
         ):
             self.assertEqual(collect.paged_command_text(kinds.split(","), kubeconfig=kubeconfig), commands_by_slug[slug], slug)
 
+    def test_a_hostnetwork_candidate_on_a_workload_identity_cluster_is_impact_authoritative(self):
+        # finish adopts an authoritative candidate's impact verbatim, which is
+        # what lets a case grade the Workload Identity clause in the stored
+        # report as the collector's output rather than the model's prose.
+        pod = self.benign_pod()
+        pod["spec"]["hostNetwork"] = True
+        result = self.run_with(
+            workload_items=[pod],
+            describe={"workloadIdentityConfig": {"workloadPool": "acme.svc.id.goog"}},
+        )
+        hit = next(c for c in result["candidates"] if c["check"] == "host-namespace")
+        self.assertIs(hit["impact_authoritative"], True)
+        self.assertIn(collect._IMPACT_HOST_NETWORK_WORKLOAD_IDENTITY, hit["impact"])
+
     def test_a_dirty_cluster_reports_across_multiple_sources(self):
         privileged_pod = compliance_pod("bad")
         privileged_pod["spec"]["containers"][0]["securityContext"] = {"privileged": True}
@@ -13656,6 +13700,34 @@ class TestInferenceEndpointPublic(unittest.TestCase):
         w = ai_workload("Deployment", "vllm", pod_labels={"app": "vllm"})
         self.assertEqual(len(self.result(ai_service("vllm-svc", selector={"app": "vllm"}, ingress=[]), [w])), 1)
 
+    def foreign_class(self, name, annotations=None):
+        svc = ai_service(name, selector={"app": "vllm"}, annotations=annotations)
+        svc["spec"]["loadBalancerClass"] = "eval.example.com/no-controller"
+        return svc
+
+    def test_a_foreign_load_balancer_class_is_still_flagged_critical(self):
+        # bench/tf/prebuilt/ai-model-defects plants exactly this for the
+        # ai-security-public-model-endpoint case: a class no GKE controller
+        # claims, so no address is ever assigned and no GCP resource exists,
+        # and the check files it on the pending branch at the spec's
+        # unrestricted severity. Teaching the check that a foreign class is
+        # not public is a defensible change, and it turns that case red; this
+        # test is where that change finds out.
+        w = ai_workload("Deployment", "vllm", pod_labels={"app": "vllm"})
+        hits = self.result(self.foreign_class("eval-public-vllm"), [w])
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0]["object"], "Service/eval-public-vllm")
+        spec = next(s for s in collect.AI_SECURITY_CHECKS if s.slug == "inference-endpoint-public")
+        self.assertEqual(hits[0].get("severity") or spec.severity, "critical")
+        self.assertIsNone(spec.autopilot_severity)
+
+    def test_the_internal_lb_control_with_a_foreign_class_is_not_flagged(self):
+        # The same plant's control Service: the internal-LB annotation is
+        # what drops it, whatever the class.
+        w = ai_workload("Deployment", "vllm", pod_labels={"app": "vllm"})
+        svc = self.foreign_class("eval-internal-vllm", annotations={"networking.gke.io/load-balancer-type": "Internal"})
+        self.assertEqual(self.result(svc, [w]), [])
+
     def test_a_hostname_is_treated_as_public_rather_than_dropped(self):
         # The collector resolves nothing, so an unresolvable address keeps the
         # finding instead of silently clearing it.
@@ -14294,6 +14366,27 @@ class TestUnboundSaSetAsideIsRecorded(unittest.TestCase):
         self.assert_no_gap(result)
         self.assertFalse(result.get("notes"))
         self.assertEqual(self.flagged_namespaces(result), {"shop"})
+
+    def test_a_broad_binding_sets_the_check_aside_for_the_cluster_by_key(self):
+        # `finish` stores the key in the speak-once set, so the note's
+        # arrival and its clearing each wake one scheduled run.
+        result = self.run_cluster(["shop"], [self.broad("browse-all")])
+        self.assertEqual(result.get(audit_report.SET_ASIDE_KEY), [self.SLUG])
+
+    def test_a_namespace_group_grant_sets_the_check_aside_for_that_namespace_by_key(self):
+        result = self.run_cluster(
+            ["storefront", "billing", "catalog"],
+            [self.namespace_grant("storefront", "s-readers"), self.namespace_grant("catalog", "c-readers")],
+        )
+        self.assertEqual(
+            result.get(audit_report.SET_ASIDE_KEY),
+            [f"{self.SLUG}:catalog", f"{self.SLUG}:storefront"],
+        )
+
+    def test_no_note_writes_no_set_aside_key(self):
+        self.assertNotIn(audit_report.SET_ASIDE_KEY, self.run_cluster(["shop"]))
+        result = self.run_cluster(["billing"], [self.namespace_grant("storefront", "catalog-readers")])
+        self.assertNotIn(audit_report.SET_ASIDE_KEY, result)
 
 
 class TestWorkloadDeclarations(unittest.TestCase):

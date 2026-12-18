@@ -4,12 +4,15 @@ Run: python3 -m unittest discover -s hack/replay-proxy -p 'test_*.py'
 
 Every read goes through a fake runner holding one clean cluster, which each
 test spoils in one place; what the real cluster prints is what the scan of the
-pool's host clusters read for this change (GKE's webhooks, add-on DaemonSets and
-per-cluster DNS zones).
+pool's host clusters read (GKE's webhooks, add-on DaemonSets and per-cluster DNS
+zones; the gke-* namespaces' add-on label, the balloon pod's shape, and GKE's
+image registries: gke.gcr.io and regional gke-release mirrors, read read-only on
+all 36 readable pool host clusters, 2026-12-15).
 """
 
 import copy
 import json
+import pathlib
 import unittest
 
 import prerecord_check as pc
@@ -78,15 +81,29 @@ class Cluster:
         self.daemonsets = [dict(labelled("anetd", {pc.GKE_ADDON_LABEL: "Reconcile"}), metadata={
             "name": "anetd", "namespace": "kube-system", "labels": {pc.GKE_ADDON_LABEL: "Reconcile"}})]
         self.zones = ["eval-internal", "gke-platform-agent-host-2d9f4197-dns"]
+        self.other_replicasets = []
+        self.other_deployments = []
+        # gke-* namespaces GKE creates carry its add-on label; kube-system doesn't.
+        self.namespaces = [{"metadata": {"name": n, "labels": l}} for n, l in (
+            ("kube-system", {}), ("gke-managed-system", {pc.GKE_ADDON_LABEL: "Reconcile"}),
+            ("gke-gmp-system", {pc.GKE_ADDON_LABEL: "Reconcile"}),
+            ("gke-zzz", {}), ("default", {}), ("tools", {}), (NS, CHART))]
         # Every pod on the cluster: GKE's host-network add-ons, the chart's
         # shell (added capabilities, in the agent namespace), an ordinary pod.
         self.all_pods = [
-            {"metadata": {"name": "anetd-x", "namespace": "kube-system"}, "spec": {"hostNetwork": True}},
+            {"metadata": {"name": "anetd-x", "namespace": "kube-system",
+                          "ownerReferences": [{"kind": "DaemonSet", "name": "anetd"}]},
+             "spec": {"hostNetwork": True, "containers": [{"image": "gke.gcr.io/anetd:v1"}]}},
+            # GKE's balloon pod: bare, on the host's network, gke.gcr.io/pause running /pause.
+            {"metadata": {"name": "gke-system-balloon-pod-x", "namespace": "kube-system"},
+             "spec": {"hostNetwork": True, "containers": [{"image": "gke.gcr.io/pause:3.6"}]}},
             {"metadata": {"name": "platform-agent-shell-0", "namespace": NS, "labels": CHART},
              "spec": {"containers": [{"securityContext": {"capabilities": {"add": ["CHOWN"]}}}]}},
             {"metadata": {"name": "relay", "namespace": "default"}, "spec": {"containers": [{}]}},
         ]
         self.iam_exit = 0
+        # What the verifier writes to --report: a dict, raw text, or None for nothing written.
+        self.iam_report = None
         self.helm_exit = 0
         self.registry_digest = PROXY_DIGEST
         self.pods = [pod("litellm-1", "litellm", LITELLM_IMAGE, env, "sha256:" + "a" * 64),
@@ -106,6 +123,10 @@ class Cluster:
         if cmd[1:4] == ["artifacts", "docker", "images"]:
             return (0, self.registry_digest + "\n", "") if self.registry_digest else (1, "", "not found")
         if "--checks" in cmd:
+            if self.iam_report is not None and "--report" in cmd:
+                text = self.iam_report if isinstance(self.iam_report, str) else json.dumps(self.iam_report)
+                with open(cmd[cmd.index("--report") + 1], "w", encoding="utf-8") as fh:
+                    fh.write(text)
             return self.iam_exit, "", ""
         raise AssertionError(f"unexpected command {cmd}")
 
@@ -131,7 +152,7 @@ class Cluster:
             out = self.live[("Deployment", verb[2])]
         elif verb[1] == "replicasets":
             out = {"items": [{"metadata": {"name": d + "-rs", "ownerReferences": [{"kind": "Deployment", "name": d}]}}
-                             for d in pc.ANSWER_DEPLOYMENTS]}
+                             for d in pc.ANSWER_DEPLOYMENTS] + self.other_replicasets}
         elif verb[1] == "endpointslices" and "-l" in argv:
             svc = argv[argv.index("-l") + 1].split("=", 1)[1]
             out = {"items": self.slices.get(svc, [])}
@@ -139,6 +160,10 @@ class Cluster:
             out = {"items": self.daemonsets}
         elif verb[1] == "pods" and "-A" in argv:
             out = {"items": self.all_pods}
+        elif verb[1] == "namespaces":
+            out = {"items": self.namespaces}
+        elif verb[1] == "deployments" and "-A" in argv:
+            out = {"items": self.namespaced["deployments"] + self.other_deployments}
         elif verb[1] == "pods" and ns == NS:
             # The namespace sweep and the answer-path read ask for the same list.
             out = {"items": self.pods + self.namespaced["pods"]}
@@ -147,6 +172,12 @@ class Cluster:
         if out is None:
             raise AssertionError(f"unexpected kubectl {argv}")
         return 0, json.dumps(out), ""
+
+
+def iam_report(*finding_ids, details=(), unread=()):
+    """The verifier's --report with a failing IAM record naming these findings."""
+    record = {"status": "fail", "findings": [{"id": i} for i in finding_ids], "details": list(details), "unread": list(unread)}
+    return {"schema_version": 1, "project": "p", "checks": {"iam": record}}
 
 
 def check(cluster, verifier="v.py"):
@@ -211,6 +242,95 @@ class LeftoverTest(_MismatchBase):
         cl = Cluster()
         cl.iam_exit = 1
         self.assert_mismatch(cl, "IAM")
+
+    def test_missing_grants_alone_pass_and_are_kept_in_the_report(self):
+        # #9927's network-planter role, not yet granted everywhere: a missing grant changes no recorded answer.
+        cl = Cluster()
+        cl.iam_exit = 1
+        cl.iam_report = iam_report("iam/eval-runner/missing/network-planter-role", "iam/platform-gsa/missing/roles/viewer",
+                                   "iam/litellm-gsa/absent", "iam/platform-gsa/workload-identity",
+                                   "iam/fleet-reader/token-creator/the-eval-runner")
+        code, c = check(cl)
+        self.assertEqual((code, c.findings), (pc.EXIT_CLEAN, []))
+        self.assertEqual(len(c.ignored_iam), 5)
+        self.assertTrue(any("ignored" in note for note in c.notes))
+
+    def test_an_extra_public_or_widened_grant_is_still_a_mismatch(self):
+        for finding in ("iam/platform-gsa/extra/roles/editor", "iam/public/roles/viewer",
+                        "iam/platform-gsa/calendar-mode-advice-role/permissions", "iam/failed", "iam/something/new"):
+            with self.subTest(finding=finding):
+                cl = Cluster()
+                cl.iam_exit = 1
+                cl.iam_report = iam_report("iam/eval-runner/missing/network-planter-role", finding)
+                code, c = check(cl)
+                self.assertEqual(code, pc.EXIT_MISMATCH)
+                self.assertEqual(c.findings, [f"project IAM: {finding} (v.py --checks iam)"])
+                self.assertEqual(c.ignored_iam, ["iam/eval-runner/missing/network-planter-role"])
+
+    def test_an_iam_report_it_cannot_read_fails_closed(self):
+        for report in ("{not json", {"checks": {}}, {"checks": {"iam": {"status": "fail", "findings": []}}},
+                       {"checks": {"iam": {"status": "fail", "findings": [{"observed": "no id"}]}}}, None):
+            with self.subTest(report=report):
+                cl = Cluster()
+                cl.iam_exit = 1
+                cl.iam_report = report
+                code, c = check(cl)
+                self.assertEqual(code, pc.EXIT_MISMATCH)
+                self.assertTrue(any("could not be read" in f for f in c.findings), c.findings)
+
+    def test_lease_silent_findings_are_ignored(self):
+        counted, ignored, _, _ = pc.iam_report_findings(json.dumps(iam_report("iam/odd/lease-silent", "iam/public/roles/x")),
+                                                        frozenset({"iam/odd/lease-silent"}))
+        self.assertEqual((counted, ignored), (["iam/public/roles/x"], ["iam/odd/lease-silent"]))
+
+    def test_a_policy_it_could_not_read_fails_closed_beside_ignored_findings(self):
+        # The verifier names no finding for a read or parse it could not finish; the grants that would show an
+        # extra or widened binding went unread, so the ignorable finding beside it does not make the run clean.
+        for detail in ("Failed reading the IAM policy for p: permission denied", "Failed parsing the IAM policy for p: bad json",
+                       "Failed parsing roles/x on p: oops"):
+            with self.subTest(detail=detail):
+                cl = Cluster()
+                cl.iam_exit = 1
+                cl.iam_report = iam_report("iam/platform-gsa/workload-identity", details=["some aggregate line", detail])
+                code, c = check(cl)
+                self.assertEqual(code, pc.EXIT_MISMATCH)
+                self.assertTrue(any("not fully read" in f for f in c.findings), c.findings)
+
+    def test_an_unread_iam_read_beside_ignored_findings_is_noted(self):
+        cl = Cluster()
+        cl.iam_exit = 1
+        cl.iam_report = iam_report("iam/platform-gsa/workload-identity", unread=["the project policy read timed out"])
+        code, c = check(cl)
+        self.assertEqual((code, c.findings), (pc.EXIT_CLEAN, []))
+        self.assertTrue(any("left unread" in note for note in c.notes), c.notes)
+
+    def test_the_verifiers_unfinished_read_details_match(self):
+        # The fail-closed rule reads the verifier's own wording; this holds the two in step.
+        source = (pathlib.Path(__file__).resolve().parents[2] / "scripts" / "verify_ci_pool_project.py").read_text()
+        for phrase in ('f"Failed reading the IAM policy for', 'f"Failed parsing the IAM policy for', 'f"Failed parsing policy for',
+                       'f"Failed parsing {calendar_mode_role} on'):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, source)
+                self.assertTrue(pc.IAM_UNFINISHED_DETAIL.match(phrase[2:]))
+
+    def test_a_timeout_during_the_verifier_import_stops_the_run(self):
+        # The deadline or SIGTERM raises TimedOut wherever it lands; the import must not swallow it.
+        original = pc.importlib.util.spec_from_file_location
+
+        def interrupted(*args, **kwargs):
+            raise pc.TimedOut("signal 15")
+
+        pc.importlib.util.spec_from_file_location = interrupted
+        try:
+            with self.assertRaises(pc.TimedOut):
+                pc.lease_silent_findings("v.py")
+        finally:
+            pc.importlib.util.spec_from_file_location = original
+
+    def test_the_verifiers_lease_silent_set_loads(self):
+        verifier = pathlib.Path(__file__).resolve().parents[2] / "scripts" / "verify_ci_pool_project.py"
+        self.assertIn("iam/compute-sweeper/missing", pc.lease_silent_findings(str(verifier)))
+        self.assertEqual(pc.lease_silent_findings("/nonexistent/verifier.py"), frozenset())
 
     def test_an_iam_check_it_cannot_finish_is_only_a_note(self):
         cl = Cluster()
@@ -315,6 +435,332 @@ class HostPodTest(_MismatchBase):
     def test_gkes_host_network_pods_and_the_charts_own_are_not_mismatches(self):
         code, c = check(Cluster())
         self.assertEqual((code, c.findings), (pc.EXIT_CLEAN, []))
+
+
+class HostReachTest(_MismatchBase):
+    def test_host_ipc_and_privileged_ephemeral_containers_are_mismatches(self):
+        for spec, how in (({"hostIPC": True}, "IPC"),
+                          ({"ephemeralContainers": [{"securityContext": {"privileged": True}}]}, "privileged")):
+            with self.subTest(how=how):
+                cl = Cluster()
+                cl.all_pods.append({"metadata": {"name": "dbg", "namespace": "tools"}, "spec": spec})
+                self.assert_mismatch(cl, how)
+
+    def test_the_charts_own_host_network_pod_outside_the_namespace_passes(self):
+        # Pins the chart exception: without it this pod is a finding.
+        cl = Cluster()
+        cl.all_pods.append({"metadata": {"name": "chart-hostnet", "namespace": "kube-agents-extra", "labels": CHART},
+                            "spec": {"hostNetwork": True}})
+        code, c = check(cl)
+        self.assertEqual((code, c.findings), (pc.EXIT_CLEAN, []))
+
+    def test_a_net_admin_pod_inside_the_agent_namespace_is_left_to_its_own_check(self):
+        # Pins the agent-namespace skip: an owned, unlabelled NET_ADMIN pod
+        # there is check_namespace's business, not a host-reaching finding.
+        cl = Cluster()
+        cl.all_pods.append({"metadata": {"name": "op-made", "namespace": NS,
+                                         "ownerReferences": [{"kind": "Job", "name": "j"}]},
+                            "spec": {"containers": [{"securityContext": {"capabilities": {"add": ["NET_ADMIN"]}}}]}})
+        code, c = check(cl)
+        self.assertEqual((code, c.findings), (pc.EXIT_CLEAN, []))
+
+
+def gke_deployment_pod(cl, name, image, deploy_labels=None, rs_refs=None):
+    """A host-network pod in kube-system, owned through a ReplicaSet by a Deployment."""
+    cl.other_replicasets.append({"metadata": {"name": name + "-rs", "namespace": "kube-system", "labels": {},
+                                              "ownerReferences": rs_refs if rs_refs is not None
+                                              else [{"kind": "Deployment", "name": name}]}})
+    cl.other_deployments.append({"metadata": {"name": name, "namespace": "kube-system",
+                                              "labels": {pc.GKE_ADDON_LABEL: "Reconcile"} if deploy_labels is None
+                                              else deploy_labels}})
+    cl.all_pods.append({"metadata": {"name": name + "-x", "namespace": "kube-system",
+                                     "ownerReferences": [{"kind": "ReplicaSet", "name": name + "-rs"}]},
+                        "spec": {"hostNetwork": True, "containers": [{"image": image}]}})
+
+
+class GkeOwnerChainTest(_MismatchBase):
+    GKE_IMAGE = "us-central1-artifactregistry.gcr.io/gke-release/kube-dns:v1"
+
+    def test_a_pod_whose_deployment_carries_gkes_label_two_hops_up_passes(self):
+        cl = Cluster()
+        gke_deployment_pod(cl, "kube-dns", self.GKE_IMAGE)
+        code, c = check(cl)
+        self.assertEqual((code, c.findings), (pc.EXIT_CLEAN, []))
+
+    def test_a_container_added_to_gkes_controller_is_not_gkes(self):
+        cl = Cluster()
+        gke_deployment_pod(cl, "kube-dns", "evil/sniffer")
+        self.assert_mismatch(cl, "kube-system/kube-dns-x")
+
+    def test_an_owner_chain_that_loops_is_not_gkes(self):
+        cl = Cluster()
+        gke_deployment_pod(cl, "loop", self.GKE_IMAGE, deploy_labels={},
+                           rs_refs=[{"kind": "ReplicaSet", "name": "loop-rs"}])
+        self.assert_mismatch(cl, "kube-system/loop-x")
+
+    def test_a_pod_owned_by_a_node_and_a_controller_is_not_a_static_pod(self):
+        cl = Cluster()
+        cl.all_pods.append({"metadata": {"name": "mixed-owner", "namespace": "kube-system",
+                                         "annotations": {pc.MIRROR_POD_ANNOTATION: "a"},
+                                         "ownerReferences": [{"kind": "Node", "name": "n"},
+                                                             {"kind": "ReplicaSet", "name": "nope"}]},
+                            "spec": {"hostNetwork": True, "containers": [{"image": "gke.gcr.io/x:1"}]}})
+        self.assert_mismatch(cl, "kube-system/mixed-owner")
+
+    def balloon(self, **spec):
+        base = {"hostNetwork": True, "containers": [{"image": "gke.gcr.io/pause:3.6", "command": ["/pause"]}]}
+        base.update(spec)
+        return {"metadata": {"name": "balloon-like", "namespace": spec.pop("_ns", "kube-system")}, "spec": base}
+
+    def test_a_pause_pod_with_a_volume_mounted_over_its_binary_is_not_gkes(self):
+        # A ConfigMap mounted over /pause (subPath, mode 0755) runs any binary.
+        cl = Cluster()
+        pod = self.balloon(volumes=[{"name": "bin", "configMap": {"name": "x", "defaultMode": 493}}])
+        pod["spec"]["containers"][0]["volumeMounts"] = [{"name": "bin", "mountPath": "/pause", "subPath": "pause"}]
+        cl.all_pods.append(pod)
+        self.assert_mismatch(cl, "kube-system/balloon-like")
+
+    def test_a_pause_pod_with_any_host_setting_beyond_the_network_is_not_gkes(self):
+        for name, spec, container in (
+                ("privileged", {}, {"securityContext": {"privileged": True}}),
+                ("capability", {}, {"securityContext": {"capabilities": {"add": ["NET_ADMIN"]}}}),
+                ("hostPID", {"hostPID": True}, {}),
+                ("hostIPC", {"hostIPC": True}, {}),
+                ("hostPath", {"volumes": [{"name": "h", "hostPath": {"path": "/"}}]}, {}),
+                ("init container", {"initContainers": [{"image": "gke.gcr.io/pause:3.6"}]}, {})):
+            with self.subTest(name=name):
+                cl = Cluster()
+                pod = self.balloon(**spec)
+                pod["spec"]["containers"][0].update(container)
+                cl.all_pods.append(pod)
+                self.assert_mismatch(cl, "kube-system/balloon-like")
+
+    def test_a_balloon_shaped_pod_outside_kube_system_is_not_gkes(self):
+        cl = Cluster()
+        pod = self.balloon()
+        pod["metadata"]["namespace"] = "gke-managed-system"
+        cl.all_pods.append(pod)
+        self.assert_mismatch(cl, "gke-managed-system/balloon-like")
+
+    def test_a_balloon_shaped_pod_with_args_is_not_gkes(self):
+        cl = Cluster()
+        cl.all_pods.append({"metadata": {"name": "pause-args", "namespace": "kube-system"},
+                            "spec": {"hostNetwork": True,
+                                     "containers": [{"image": "gke.gcr.io/pause:3.6", "args": ["--x"]}]}})
+        self.assert_mismatch(cl, "kube-system/pause-args")
+
+
+class GkeNamespaceRuleTest(_MismatchBase):
+    def test_a_labelled_namespace_not_named_gke_is_judged_by_the_chart_rule(self):
+        # Whatever order the pods come in: kube-system's first, then tools'.
+        cl = Cluster()
+        cl.namespaces.append({"metadata": {"name": "zz-tools", "labels": {pc.GKE_ADDON_LABEL: "Reconcile"}}})
+        cl.all_pods.append({"metadata": {"name": "p", "namespace": "zz-tools"},
+                            "spec": {"hostNetwork": True, "containers": [{"image": "gke.gcr.io/pause:3.6"}]}})
+        self.assert_mismatch(cl, "zz-tools/p runs with")
+
+    def test_a_daemonset_in_an_unlabelled_gke_named_namespace_is_not_gkes(self):
+        cl = Cluster()
+        cl.daemonsets.append({"metadata": {"name": "ds", "namespace": "gke-zzz", "labels": {pc.GKE_ADDON_LABEL: "Reconcile"}}})
+        self.assert_mismatch(cl, "gke-zzz/ds")
+
+
+class GkeNamespaceTest(_MismatchBase):
+    def test_a_host_network_deployment_in_kube_system_is_a_mismatch(self):
+        # Its ReplicaSet exists and is owned, but nothing in the chain carries
+        # GKE's add-on label.
+        cl = Cluster()
+        cl.other_replicasets.append({"metadata": {"name": "sniff", "namespace": "kube-system", "labels": {},
+                                                  "ownerReferences": [{"kind": "Deployment", "name": "sniff"}]}})
+        cl.all_pods.append({"metadata": {"name": "sniff-abc", "namespace": "kube-system",
+                                         "ownerReferences": [{"kind": "ReplicaSet", "name": "sniff"}]},
+                            "spec": {"hostNetwork": True, "containers": [{"image": "busybox"}]}})
+        self.assert_mismatch(cl, "kube-system/sniff-abc in a GKE namespace")
+
+    def test_a_bare_privileged_pod_in_a_gke_named_namespace_is_a_mismatch(self):
+        cl = Cluster()
+        cl.all_pods.append({"metadata": {"name": "p", "namespace": "gke-zzz"},
+                            "spec": {"containers": [{"image": "busybox", "securityContext": {"privileged": True}}]}})
+        self.assert_mismatch(cl, "gke-zzz/p")
+
+    def test_a_bare_pod_with_any_image_outside_gkes_registry_is_a_mismatch(self):
+        cl = Cluster()
+        cl.all_pods.append({"metadata": {"name": "mixed", "namespace": "kube-system"},
+                            "spec": {"hostNetwork": True, "containers": [{"image": "gke.gcr.io/pause:3.6"},
+                                                                         {"image": "evil/sniffer"}]}})
+        self.assert_mismatch(cl, "kube-system/mixed")
+
+    def test_a_static_pod_running_gkes_images_passes_and_one_running_others_does_not(self):
+        node = [{"kind": "Node", "name": "gke-node-1"}]
+        cl = Cluster()
+        mirror = {pc.MIRROR_POD_ANNOTATION: "abc"}
+        cl.all_pods.append({"metadata": {"name": "kube-proxy-gke-node-1", "namespace": "kube-system", "ownerReferences": node,
+                                         "annotations": mirror},
+                            "spec": {"hostNetwork": True, "containers": [{"image": "gke.gcr.io/kube-proxy-amd64:v1.33"}]}})
+        code, c = check(cl)
+        self.assertEqual((code, c.findings), (pc.EXIT_CLEAN, []))
+        cl.all_pods.append({"metadata": {"name": "static-sniffer", "namespace": "kube-system", "ownerReferences": node,
+                                         "annotations": mirror},
+                            "spec": {"hostNetwork": True, "containers": [{"image": "evil/sniffer"}]}})
+        self.assert_mismatch(cl, "kube-system/static-sniffer")
+
+    def test_a_bare_pod_running_another_gke_image_or_command_is_a_mismatch(self):
+        # Only the balloon pod's shape passes: gke.gcr.io/pause running /pause.
+        for name, container in (("proxy-image", {"image": "gke.gcr.io/kube-proxy-amd64:v1.33"}),
+                                ("pause-with-shell", {"image": "gke.gcr.io/pause:3.6", "command": ["/bin/sh", "-c", "x"]})):
+            with self.subTest(name=name):
+                cl = Cluster()
+                cl.all_pods.append({"metadata": {"name": name, "namespace": "kube-system"},
+                                    "spec": {"hostNetwork": True, "containers": [container]}})
+                self.assert_mismatch(cl, f"kube-system/{name}")
+
+    def test_a_node_owned_pod_without_the_mirror_annotation_is_a_mismatch(self):
+        cl = Cluster()
+        cl.all_pods.append({"metadata": {"name": "fake-static", "namespace": "kube-system",
+                                         "ownerReferences": [{"kind": "Node", "name": "n"}]},
+                            "spec": {"hostNetwork": True, "containers": [{"image": "gke.gcr.io/kube-proxy-amd64:v1"}]}})
+        self.assert_mismatch(cl, "kube-system/fake-static")
+
+    def test_an_ephemeral_container_on_an_addon_pod_is_a_mismatch(self):
+        cl = Cluster()
+        pod = copy.deepcopy(cl.all_pods[0])  # anetd, owned by GKE's add-on DaemonSet
+        pod["metadata"]["name"] = "anetd-debugged"
+        pod["spec"]["ephemeralContainers"] = [{"image": "busybox"}]
+        cl.all_pods.append(pod)
+        self.assert_mismatch(cl, "kube-system/anetd-debugged")
+
+    def test_a_gke_named_namespace_without_gkes_label_is_not_gkes(self):
+        # A balloon-shaped pod passes in kube-system but not in a look-alike namespace.
+        cl = Cluster()
+        cl.all_pods.append({"metadata": {"name": "lookalike", "namespace": "gke-zzz"},
+                            "spec": {"hostNetwork": True, "containers": [{"image": "gke.gcr.io/pause:3.6"}]}})
+        self.assert_mismatch(cl, "gke-zzz/lookalike")
+
+    def test_gkes_daemonset_pods_and_balloon_pod_pass(self):
+        code, c = check(Cluster())
+        self.assertEqual((code, c.findings), (pc.EXIT_CLEAN, []))
+
+
+class HostPathTest(_MismatchBase):
+    def test_any_host_path_volume_outside_gkes_namespaces_is_a_mismatch(self):
+        for path in ("/", "/var/log", "/tmp/x"):
+            with self.subTest(path=path):
+                cl = Cluster()
+                cl.all_pods.append({"metadata": {"name": "mount", "namespace": "default"},
+                                    "spec": {"volumes": [{"name": "h", "hostPath": {"path": path}}]}})
+                self.assert_mismatch(cl, f"hostPath volume ({path})")
+
+
+class TimeoutTest(unittest.TestCase):
+    def setUp(self):
+        # pc.main installs a SIGTERM handler and sets a deadline for the whole
+        # process; put both back so no later test or the runner inherits them.
+        import signal
+        self.addCleanup(signal.signal, signal.SIGTERM, signal.getsignal(signal.SIGTERM))
+        self.addCleanup(pc._DEADLINE.__setitem__, 0, pc._DEADLINE[0])
+
+    def test_a_timeout_between_checks_still_reports(self):
+        import contextlib, io, os, tempfile
+        report = os.path.join(tempfile.mkdtemp(), "r.json")
+        original = pc.Check.run_all
+
+        def run_all(self):
+            self.findings.append("found before the cut")
+            raise pc.TimedOut("signal 15")
+        pc.Check.run_all = run_all
+        self.addCleanup(setattr, pc.Check, "run_all", original)
+        with contextlib.redirect_stdout(io.StringIO()):
+            code = pc.main(["--project", "p", "--report", report], Cluster())
+        out = json.load(open(report))
+        self.assertEqual(code, pc.EXIT_MISMATCH)
+        self.assertEqual(out["findings"], ["found before the cut"])
+        self.assertTrue(any("between checks" in u for u in out["unread"]), out)
+
+    def test_a_call_that_outlasts_the_budget_becomes_a_timeout(self):
+        import time
+        pc._DEADLINE[0] = time.monotonic() + 0.5
+        with self.assertRaises(pc.TimedOut):
+            pc.run(["sleep", "5"])
+
+    def test_the_first_sigterm_ignores_any_second_one(self):
+        import signal
+        signal.signal(signal.SIGTERM, pc._on_term)
+        with self.assertRaises(pc.TimedOut):
+            pc._on_term(signal.SIGTERM, None)
+        self.assertIs(signal.getsignal(signal.SIGTERM), signal.SIG_IGN)
+
+    def test_a_non_finite_or_non_positive_deadline_is_refused(self):
+        import contextlib, io
+        for bad in ("nan", "inf", "0", "-5"):
+            with self.subTest(bad=bad), self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                pc.parse(["--project", "p", "--deadline-seconds", bad])
+
+    def test_a_check_cut_short_still_reports_what_it_found_and_what_it_didnt_run(self):
+        import os, tempfile
+        cl = Cluster()
+        cl.webhooks.append(labelled("rewrite-proxy", webhooks=[{"clientConfig": {"service": {"namespace": "default", "name": "x"}}}]))
+
+        def runner(cmd, stdin=None):
+            if list(cmd)[:3] == ["gcloud", "dns", "managed-zones"]:
+                raise pc.TimedOut("the budget ran out")
+            return cl(cmd, stdin)
+
+        report = os.path.join(tempfile.mkdtemp(), "r.json")
+        import contextlib, io
+        with contextlib.redirect_stdout(io.StringIO()):
+            code = pc.main(["--project", "p", "--report", report], runner)
+        out = json.load(open(report))
+        self.assertEqual(code, pc.EXIT_MISMATCH)
+        self.assertTrue(any("rewrite-proxy" in f for f in out["findings"]), out)
+        self.assertTrue(any("timed out" in u and "check_dns_zones" in u and "check_answer_path" in u
+                            for u in out["unread"]), out)
+
+    def _script(self, *extra):
+        import os, subprocess, sys, tempfile
+        d = tempfile.mkdtemp()
+        slow = os.path.join(d, "kubectl")
+        self.started = os.path.join(d, "started")
+        with open(slow, "w") as fh:
+            fh.write(f"#!/bin/sh\ntouch {self.started}\nexec sleep 30\n")
+        os.chmod(slow, 0o755)
+        report = os.path.join(d, "r.json")
+        here = os.path.dirname(os.path.abspath(__file__))
+        proc = subprocess.Popen([sys.executable, os.path.join(here, "prerecord_check.py"), "--project", "p",
+                                 "--kubectl", slow, "--report", report, *extra],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        return proc, report
+
+    def test_it_bounds_itself_without_an_outer_timeout(self):
+        import time
+        start = time.monotonic()
+        proc, report = self._script("--deadline-seconds", "2")
+        proc.communicate(timeout=20)
+        self.assertLess(time.monotonic() - start, 10)
+        self.assertEqual(proc.returncode, pc.EXIT_UNREAD)
+        self.assertTrue(any("timed out" in u for u in json.load(open(report))["unread"]))
+
+    def test_sigterm_is_ignored_once_the_checks_are_done(self):
+        # So a second signal can't cut the report short while it is written.
+        import os, signal, tempfile
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)  # setUp restores what was there
+        import contextlib, io
+        with contextlib.redirect_stdout(io.StringIO()):
+            pc.main(["--project", "p", "--report", os.path.join(tempfile.mkdtemp(), "r.json")], Cluster())
+        self.assertIs(signal.getsignal(signal.SIGTERM), signal.SIG_IGN)
+
+    def test_sigterm_from_the_callers_timeout_still_writes_the_report(self):
+        import signal, time
+        import os
+        proc, report = self._script("--deadline-seconds", "100")
+        # Signal once the check is running (its first read has started), not
+        # after a fixed sleep a slow host could outlast.
+        deadline = time.monotonic() + 30
+        while not os.path.exists(self.started) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        proc.send_signal(signal.SIGTERM)
+        out, _ = proc.communicate(timeout=20)
+        self.assertEqual(proc.returncode, pc.EXIT_UNREAD)
+        self.assertTrue(any("signal 15" in u for u in json.load(open(report))["unread"]), out)
 
 
 class UnreadTest(unittest.TestCase):

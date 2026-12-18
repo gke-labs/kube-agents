@@ -113,6 +113,46 @@ the weights files before it, leave no room for it. A slot whose
 key has no answer that arrived (left out, expired, or never written) is
 removed too, so no pointer names a key the pod has no answer for.
 
+Once the plan is made, the served objects it chose (answers, alternates,
+slots, variants) come from bundles where one may give them
+(publish_cache.RECORD_BUNDLE). Only the bundles of the records the plan reads
+are candidates, newest record first, and a bundle may give an object only
+when its record gives it the same size and slot target the plan took it at,
+and, for anything but an alternate, only when its build is a graded one, as
+the plan takes those objects from graded builds alone. A bundle is
+downloaded only when it may give a planned object no bundle before it gives.
+One that does not arrive is `missing`. One that arrives but is not the size
+or sha256 its record gives (an innocent cause: a write-once copy found its
+name taken, so the record describes the recorder's own file), or that a
+local write fails while taking apart, is `unusable`. Either way its objects
+are downloaded one by one. A bundle that matches its sha256 is then checked
+whole, and refuses the whole download on a defect its writer made. It is
+first decompressed into a file, and set aside as `unusable` the moment it
+passes the most write_bundle could write for the members its record lists
+(decompressed_cap(): per member a header, a PAX header and its data in
+whole blocks, then the end blocks, padded to tar's record size); the header
+scan and tarfile read only that bounded file, so what they hold in memory is
+bounded whatever a header claims. Each bundle's download and decompressed
+copy are deleted once it is taken apart or set aside. Then (scan_bundle_headers(),
+bundle_member_problem()): anything but NUL after a PAX header's records, a
+metadata header over
+BUNDLE_META_MAX_BYTES, more members or more data than its record lists, a
+size not in octal, an archive that does not decompress or ends inside a
+member; a tar header type publishing never writes (only a per-member PAX
+header carrying `path` alone, and regular files, pass); a member that is a
+link, not a regular file, sparse, carries a PAX key but `path`, is
+absolute, has a `..` segment, is outside the cache layout under a normalizer
+version, is not in the record's list, is in the archive twice, or is another
+size than the record gives; or a record
+listing a member it does not confirm. Only planned members are taken out,
+never over an existing file or through a link, and each is then costed and
+checked exactly as a single download is; a slot from a bundle that names
+another answer than its record's is downloaded on its own instead. An object
+no bundle may give and every stored message is downloaded on its own. The
+summary's `bundles` counts the bundles fetched, their bytes, the objects
+taken from them, the planned served objects downloaded on their own
+(`fallback_objects`), and the bundles `missing` and `unusable`.
+
 Only the nightly runner can create objects in the bucket (docs/ci-pool-projects.md,
 "The replay cache bucket"). Object keys are still checked before anything
 becomes a local path: every listed key must be a record at
@@ -152,6 +192,20 @@ other cases' included; the proxy serves only the listed cases' requests
 widens what is served. A build none of whose records lists a run of a listed
 case is left out even when another case's run there produced the same answer.
 
+`--no-messages` (a pull request's replay too) downloads no stored message.
+A presubmit serves only the listed cases and has no use for a miss's
+closest-earlier-request snippets, while messages are about a third of a
+night's objects and the copy's time grows with the object count. Each one
+the fetch would have planned is counted once in `messages_not_fetched`, never
+in `left_out` (nothing ran out of room; one only an ungraded build confirmed
+stays in `ungraded_build`), and the messages budget's disk is 0.
+The proxy still logs every miss, with no saved snippet or signature beside
+it. Stored messages also answer one serving check: an answer slot whose entry
+was recorded before entries began to note `earlier_answers_silent` reads them
+to see the recorded request's earlier answers were silent, and without them
+refuses the slot (`recorded_history_unknown`) and the request goes live. Entries recorded since carry the note, so that loss ends once the
+bucket's lifecycle (CACHE_LIFECYCLE_DAYS) has replaced the older entries.
+
 `--print-commit` downloads nothing but records, and prints the commit the
 newest recording night ran (each record's `job.commit`, publish_cache.py), so
 the lane's Prow job can check it out before anything else runs and replay the
@@ -175,7 +229,9 @@ two), it takes the night with the most jobs, the older on a tie, and the
 summary says `no_majority`. A build whose newest record lists no
 graded run (`runs` empty: one not yet past its first verdict, or a lane that
 grades no case on this matrix, such as the Slack nightly) never sets the
-night, here or in `--night-out`; its runs are fetched as before.
+night, here or in `--night-out`; its runs are fetched as before. Nor does a
+build of the re-record job (RERECORD_JOB_NAME), whatever hour it ran: it is
+fetched, and each such build pools on its own as `uncompared`.
 A build's records all name its job, so it reads the newest record of each
 build; only when the night's builds name more
 than one commit does it read all their records, and print the commit whose
@@ -223,16 +279,20 @@ from __future__ import annotations
 
 import argparse
 import calendar
+import contextlib
+import gzip
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
+import zlib
 from dataclasses import dataclass, field
-from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Callable, Collection, Dict, List, Optional, Sequence, Set, Tuple
 
 import collect_shadow
 import normalizer
@@ -275,6 +335,14 @@ NIGHT_SPAN_HOURS = 4.0
 # cover more than this share of the anchor night's (covers_most()), and then
 # only by the roots of the anchor's builds of those jobs.
 NIGHT_ROSTER_SHARE = 0.5
+# The re-record job's Prow name (hack/replay-proxy/README.md, "Re-recording after
+# main's prompts move"; hack/ci-env.sh's REPLAY_RERECORD_JOB_NAME and
+# rerecord_gate.py read this one). Its builds record the presubmit replay cases
+# at any hour, so they never join or form a night (newest_night()) and
+# prefer_anchor() pools each on its own as uncompared: a re-record whose first
+# record lands within NIGHT_SPAN_HOURS of the nightly's shards would otherwise
+# chain into their night, become anchor answers and give it a second commit.
+RERECORD_JOB_NAME = "ci-kube-agents-replay-rerecord"
 # --print-commit's staging: each build's newest record, then a contested night's records.
 NEWEST_RECORDS_DIR = "newest"
 NIGHT_RECORDS_DIR = "night"
@@ -383,6 +451,68 @@ ANCHOR_PREFERRED = "anchor_preferred"
 SUMMARY_ANCHOR_MISSING_RESTORED = "anchor_missing_restored"
 # Where those are staged on download, apart from the planned alternates.
 RESTORED_DIR = "restored"
+# Bundles (publish_cache.RECORD_BUNDLE): where they are downloaded, and where
+# their planned members are taken out before land() moves them into the cache.
+BUNDLES_STAGE_DIR = "bundles"
+BUNDLED_STAGE_DIR = "bundled"
+# Summary field: the bundles downloaded and their bytes, the objects taken
+# from them, the planned served objects no bundle covered and so downloaded
+# one by one, the bundles chosen that did not arrive, and those that arrived
+# unusable: not the size or sha256 their record gives (a write-once copy that
+# found the name taken), or a local write that failed while taking them apart.
+# The objects of a missing or unusable bundle are downloaded one by one.
+SUMMARY_BUNDLES = "bundles"
+BUNDLES_FETCHED = "fetched"
+BUNDLES_BYTES = "bytes"
+BUNDLES_OBJECTS = "objects"
+BUNDLES_FALLBACK = "fallback_objects"
+BUNDLES_MISSING = "missing"
+BUNDLES_UNUSABLE = "unusable"
+# A bundle member's name: `<normalizer version>/<object name>`.
+BUNDLE_MEMBER_RE = re.compile(rf"^([0-9a-f]{{16}}){re.escape(P.BUNDLE_MEMBER_SEPARATOR)}(.+)\Z", re.DOTALL)
+# The member types a bundle may hold: regular files alone.
+BUNDLE_FILE_TYPES = (tarfile.REGTYPE, tarfile.AREGTYPE)
+PARENT_SEGMENT = ".."
+# The only PAX key a bundle member may carry: publish_cache.write_bundle's
+# names are longer than a tar header holds, so tarfile writes `path`. No
+# member nears 8 GiB, so none needs `size`, which would also override the
+# size its header gives.
+BUNDLE_PAX_KEYS = frozenset({"path"})
+# A tar header block, and the only header types write_bundle emits: a
+# per-member PAX header, and regular files as REGTYPE. Not the old type NUL
+# (AREGTYPE): tarfile reads one whose name ends in `/` as a directory and
+# skips none of the blocks this scan skips as its data.
+TAR_BLOCK_BYTES = 512
+TAR_PAX_TYPE = tarfile.XHDTYPE
+TAR_ALLOWED_TYPES = (tarfile.XHDTYPE, tarfile.REGTYPE)
+# A PAX record: `<length> <key>=<value>\n`, the length counting the whole record.
+PAX_LENGTH_SEPARATOR = b" "
+PAX_KEY_SEPARATOR = b"="
+PAX_RECORD_END = b"\n"
+TAR_SIZE_FIELD = slice(124, 136)
+TAR_TYPE_FIELD = slice(156, 157)
+TAR_BASE256_FLAG = 0x80
+# tarfile decodes a numeric header field as ASCII before reading it (tarfile.nts).
+TAR_FIELD_ENCODING = "ascii"
+OCTAL = 8
+# The largest metadata header a bundle may carry: a PAX `path` for the
+# longest cache name is under 300 bytes.
+BUNDLE_META_MAX_BYTES = 4096
+SKIP_CHUNK_BYTES = 1024 * 1024
+# The most a bundle can decompress to as publish_cache.write_bundle writes it:
+# per member its header, a PAX header for its long name (a header block and
+# one block of records), and its data in whole blocks; then the end-of-archive
+# blocks, the whole padded to tarfile's record size.
+TAR_PAX_HEADER_BYTES = 2 * TAR_BLOCK_BYTES
+TAR_END_BYTES = 2 * TAR_BLOCK_BYTES
+TAR_RECORD_BYTES = tarfile.RECORDSIZE
+# Where a bundle is decompressed to, beside the download, before anything parses it.
+DECOMPRESSED_SUFFIX = ".tar"
+# A failure reading a downloaded bundle that says the archive itself is
+# broken (it matched its sha256, so its writer made it so), not a local fault.
+ARCHIVE_ERRORS = (gzip.BadGzipFile, EOFError, zlib.error, tarfile.TarError)
+# Summary field under --no-messages: the stored messages the kept builds confirmed and the fetch did not download.
+SUMMARY_MESSAGES_NOT_FETCHED = "messages_not_fetched"
 
 Run = Callable[..., Optional[subprocess.CompletedProcess]]
 
@@ -485,6 +615,189 @@ class Refused(Exception):
     """A key or name outside the layout: the download stops whole."""
 
 
+@dataclass
+class Bundle:
+    """One record's bundle (publish_cache.RECORD_BUNDLE), as the fetch checks it against the record."""
+
+    key: str
+    # The build whose record names it: objects other than alternates come only from the plan's graded builds.
+    build: str
+    sha256: str
+    bytes: int
+    # Member name -> (size, slot target) as the record gives that object.
+    members: Dict[str, Tuple[int, str]]
+
+
+def tar_size(field: bytes) -> int:
+    """A tar header's size field, read exactly as tarfile.nti reads it; Refused on a negative size or none.
+
+    tarfile cuts the field at its first NUL, then reads the rest, stripped,
+    as an octal integer; reading it any other way (a NUL before the digits)
+    would skip blocks tarfile parses as headers.
+    """
+    text = field.split(b"\0", 1)[0]
+    try:
+        size = int(text.decode(TAR_FIELD_ENCODING).strip() or "0", OCTAL)
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise Refused("a bundle member's size is not octal") from exc
+    if size < 0:
+        raise Refused("a bundle member's size is negative")
+    return size
+
+
+def decompressed_cap(sizes: Sequence[int]) -> int:
+    """The most a bundle of members of these sizes decompresses to, as write_bundle writes it."""
+    body = sum(TAR_BLOCK_BYTES + TAR_PAX_HEADER_BYTES + -(-size // TAR_BLOCK_BYTES) * TAR_BLOCK_BYTES
+               for size in sizes) + TAR_END_BYTES
+    return -(-body // TAR_RECORD_BYTES) * TAR_RECORD_BYTES
+
+
+def decompress_bounded(path: str, into: str, cap: int) -> bool:
+    """Decompress the gzip at `path` into `into`; False, stopping there, the moment it passes `cap` bytes.
+
+    The header scan and tarfile then read only this bounded file, so neither
+    can be made to hold more than the record allows in memory, whatever a
+    header claims. Past the cap the bundle is unusable rather than refused:
+    the cap has no slack, so a writer emitting one block more than today's
+    would otherwise refuse every fetch.
+    """
+    written = 0
+    with gzip.open(path, "rb") as stream, open(into, "wb") as out:
+        while True:
+            chunk = stream.read(min(SKIP_CHUNK_BYTES, cap - written + 1))
+            if not chunk:
+                return True
+            written += len(chunk)
+            if written > cap:
+                return False
+            out.write(chunk)
+
+
+def pax_keys(payload: bytes) -> Set[str]:
+    """The keys of a PAX header's records; Refused when a record is not in the format."""
+    keys: Set[str] = set()
+    pos = 0
+    while pos < len(payload):
+        space = payload.find(PAX_LENGTH_SEPARATOR, pos)
+        digits = payload[pos:space] if space > pos else b""
+        if not digits.isdigit():
+            raise Refused("a bundle's PAX header is not in the format")
+        length = int(digits)
+        record = payload[pos:pos + length]
+        if length <= space - pos + 1 or len(record) != length or not record.endswith(PAX_RECORD_END):
+            raise Refused("a bundle's PAX header is not in the format")
+        key, separator, _ = record[space - pos + 1:-1].partition(PAX_KEY_SEPARATOR)
+        if not separator or not key:
+            raise Refused("a bundle's PAX header is not in the format")
+        keys.add(key.decode(TEXT_ENCODING, "replace"))
+        pos += length
+    return keys
+
+
+def scan_bundle_headers(path: str, members: int, payload: int) -> None:
+    """Read a bundle's raw tar headers before tarfile parses them; Refused on one tarfile should never see.
+
+    Only the header types write_bundle emits pass (a per-member PAX header,
+    regular files): a global PAX header, a GNU long name or sparse header, a
+    link or anything else is refused, as is a PAX header larger than
+    BUNDLE_META_MAX_BYTES, out of its format, or with a key other than
+    `path` (a `size` would make tarfile read the next member at another
+    size than this scan does), or not followed by a member header. Sizes are
+    read as tarfile reads them (tar_size()). Refused too on a size in
+    base-256, negative or not in octal, more members than its record lists, member data larger in sum
+    than the sizes its record gives, or an archive that ends inside a header
+    or a member: tarfile reads a metadata header whole into memory and walks
+    every member. A PAX header's block must be NUL after its records, since
+    tarfile reads the whole block and would apply a record hidden there.
+    `path` is the decompressed tar (decompress_bounded()).
+    """
+    count = total = 0
+    # A PAX header read whose member header has not come yet: tarfile reads
+    # the next header for it recursively, so a run of them must not pass.
+    pending_pax = False
+    with open(path, "rb") as stream:
+        while True:
+            header = stream.read(TAR_BLOCK_BYTES)
+            if len(header) < TAR_BLOCK_BYTES:
+                raise Refused("a bundle ends inside a tar header")
+            if not header.strip(b"\0"):
+                if pending_pax:
+                    raise Refused("a bundle's PAX header is not followed by a member")
+                return
+            kind = header[TAR_TYPE_FIELD]
+            if kind not in TAR_ALLOWED_TYPES:
+                raise Refused("a bundle holds a tar header type publishing never writes")
+            field = header[TAR_SIZE_FIELD]
+            if field[0] & TAR_BASE256_FLAG:
+                raise Refused("a bundle member's size is in base-256")
+            size = tar_size(field)
+            if kind == TAR_PAX_TYPE:
+                if pending_pax:
+                    raise Refused("a bundle's PAX header is not followed by a member")
+                pending_pax = True
+                if size > BUNDLE_META_MAX_BYTES:
+                    raise Refused("a bundle member's metadata header is too large")
+                data = stream.read(size)
+                if len(data) < size:
+                    raise Refused("a bundle ends inside a member")
+                if pax_keys(data) - BUNDLE_PAX_KEYS:
+                    raise Refused("a bundle's PAX header carries a key other than path")
+                padding = stream.read(-size % TAR_BLOCK_BYTES)
+                if len(padding) < -size % TAR_BLOCK_BYTES:
+                    raise Refused("a bundle ends inside a member")
+                if padding.strip(b"\0"):
+                    raise Refused("a bundle's PAX header has more than NUL after its records")
+                size = 0
+            else:
+                pending_pax = False
+                count += 1
+                total += size
+                if count > members:
+                    raise Refused("a bundle holds more members than its record lists")
+                if total > payload:
+                    raise Refused("a bundle holds more data than its record gives")
+                size = -(-size // TAR_BLOCK_BYTES) * TAR_BLOCK_BYTES
+            left = size
+            while left:
+                chunk = stream.read(min(left, SKIP_CHUNK_BYTES))
+                if not chunk:
+                    raise Refused("a bundle ends inside a member")
+                left -= len(chunk)
+
+
+def bundle_member_problem(member: tarfile.TarInfo, listed: Dict[str, Tuple[int, str]], seen: Set[str]) -> str:
+    """Why a bundle member refuses the download, or empty when it may be read.
+
+    A member must be a regular file (no link, directory, device or sparse
+    file), carry no PAX key but `path`, be named relative and
+    without a `..` segment, in the cache layout under a normalizer version,
+    listed once in its record's bundle, and the size the record gives that
+    object.
+    """
+    if member.issym() or member.islnk():
+        return "a bundle member is a link"
+    if member.type not in BUNDLE_FILE_TYPES:
+        return "a bundle member is not a regular file"
+    if member.issparse():
+        return "a bundle member is a sparse file"
+    if set(member.pax_headers) - BUNDLE_PAX_KEYS:
+        return "a bundle member carries a PAX key other than path"
+    if os.path.isabs(member.name):
+        return "a bundle member is named by an absolute path"
+    if PARENT_SEGMENT in member.name.split(P.BUNDLE_MEMBER_SEPARATOR):
+        return "a bundle member's name climbs out of the cache"
+    match = BUNDLE_MEMBER_RE.match(member.name)
+    if not match or not P.OBJECT_NAME_RE.match(match.group(2)):
+        return "a bundle member is outside the cache layout"
+    if member.name not in listed:
+        return "a bundle member is not in its record's list"
+    if member.name in seen:
+        return "a bundle member is in the bundle twice"
+    if member.size != listed[member.name][0]:
+        return "a bundle member is not the size its record gives"
+    return ""
+
+
 class ListFailed(Exception):
     """The records could not be listed; `args[0]` is the failure's class, never gcloud's own text."""
 
@@ -525,6 +838,16 @@ class Fetched:
     night_rules: List[NightRule] = field(default_factory=list)
     # Alternates the rule left out that arrived after all, their key having no other (_restore_missing).
     restored: int = 0
+    # Bundles (SUMMARY_BUNDLES): downloaded, their bytes, the objects taken from them, chosen but absent.
+    bundles_fetched: int = 0
+    bundle_bytes: int = 0
+    bundled_objects: int = 0
+    bundles_missing: int = 0
+    bundles_unusable: int = 0
+    # Planned served objects (publish_cache.BUNDLED_KINDS) downloaded one by one: no bundle had them.
+    fallback_objects: int = 0
+    # --no-messages: the stored messages the kept builds confirmed, each counted once, not downloaded.
+    messages_not_fetched: int = 0
 
     def count(self, table: Dict[str, int], kind: str, n: int = 1) -> None:
         table[kind] = table.get(kind, 0) + n
@@ -596,6 +919,11 @@ def graded(record: Dict[str, object]) -> bool:
     return isinstance(runs, list) and len(runs) > 0
 
 
+def rerecords(builds, names: Dict[str, str]) -> Set[str]:
+    """The builds among `builds` whose newest record names the re-record job (RERECORD_JOB_NAME)."""
+    return {b for b in builds if names.get(b, "") == RERECORD_JOB_NAME}
+
+
 def nights_of(builds, started: Dict[str, float]) -> List[List[str]]:
     """`builds` by start, split wherever two starts are more than NIGHT_SPAN_HOURS apart."""
     nights: List[List[str]] = []
@@ -649,6 +977,8 @@ def newest_night(started: Dict[str, float], commits: Dict[str, str],
     lacked, so a lane held on an older night says why, and whether no night
     had most of the roster.
     """
+    skipped = rerecords(commits, names)
+    commits = {b: c for b, c in commits.items() if b not in skipped}
     if not commits:
         return [], {}, 0, [], [], False
     nights = nights_of(commits, started)
@@ -680,14 +1010,17 @@ def new_roots(counts: Dict[str, int], other: Dict[str, int]) -> Set[str]:
 
 def prefer_anchor(anchor: Sequence[str], started: Dict[str, float], produced_by: Dict[str, Set[Tuple[str, str]]],
                   counted: Dict[str, Dict[Tuple[str, str], int]], roots: Dict[str, Optional[Dict[str, int]]],
-                  names: Dict[str, str]) -> Tuple[Dict[str, Set[Tuple[str, str]]], List[NightRule], Set[Tuple[str, str]]]:
+                  names: Dict[str, str], rerecord_builds: Collection[str] = ()
+                  ) -> Tuple[Dict[str, Set[Tuple[str, str]]], List[NightRule], Set[Tuple[str, str]]]:
     """Each night's answers kept or left out against the anchor night's (module docstring, gke-labs/kube-agents#7881).
 
     `anchor` is the night newest_night() chose; `produced_by` and `counted`
     are fetch()'s, per build; `roots` is each build's newest in-window
     record's root counts (publish_cache.RECORD_ROOT_COUNTS), None for a record
     without them; `names` the job each graded build names, as newest_night()
-    reads them. The other builds that produced anything split into nights
+    reads them; `rerecord_builds` the builds any in-window record of names the
+    re-record job, since one whose newest record is ungraded is not in
+    `names`. The other builds that produced anything split into nights
     as nights_of() splits them. A night is compared only when its jobs cover
     more than half of the anchor night's (covers_most(), the share
     newest_night() chooses by): a one-shard rerun, or an older night partly
@@ -719,15 +1052,19 @@ def prefer_anchor(anchor: Sequence[str], started: Dict[str, float], produced_by:
     its weight away.
     """
     anchor_builds = [b for b in anchor if b in produced_by]
-    others = nights_of([b for b, pairs in produced_by.items() if pairs and b not in anchor_builds], started)
-    rules = [NightRule(builds=sorted(night)) for night in others]
+    # A re-record forms no night: each pools on its own, uncompared, however close to a night it ran.
+    candidates = [b for b, pairs in produced_by.items() if pairs and b not in anchor_builds]
+    alone = sorted(rerecords(candidates, names) | {b for b in candidates if b in rerecord_builds})
+    others = nights_of([b for b, pairs in produced_by.items() if pairs and b not in anchor_builds and b not in alone],
+                       started)
+    rules = [NightRule(builds=sorted(night)) for night in others] + [NightRule(builds=[b]) for b in alone]
     if not anchor_builds or any(roots.get(b) is None for b in anchor_builds):
         return produced_by, rules, set()
     anchor_jobs = night_jobs(anchor, names)
     anchor_pairs = {pair for b in anchor_builds for pair in produced_by[b] if counted.get(b, {}).get(pair, 1) > 0}
     anchor_keys = {fingerprint for fingerprint, _ in anchor_pairs}
     kept = {build: set(pairs) for build, pairs in produced_by.items()}
-    for night, rule in zip(others, rules):
+    for night, rule in zip(others, rules[:len(others)]):
         jobs = night_jobs(night, names)
         if not covers_most(jobs, anchor_jobs) or any(roots.get(b) is None for b in night):
             continue
@@ -785,8 +1122,10 @@ class Fetcher:
                  max_bytes: int = DEFAULT_MAX_BYTES, max_message_bytes: int = DEFAULT_MAX_MESSAGE_BYTES,
                  clock: Callable[[], float] = time.time,
                  mode: str = P.MODE_NEXT, forge: str = P.DEFAULT_FORGE, ancestry: Optional[Ancestry] = None,
-                 cases: Optional[Sequence[str]] = None):
+                 cases: Optional[Sequence[str]] = None, no_messages: bool = False):
         self.bucket = bucket
+        # --no-messages: no stored message is downloaded, whatever --max-message-bytes allows.
+        self.no_messages = no_messages
         # --cases: objects come only from builds that graded one of these; None takes every build.
         self.cases = frozenset(cases) if cases is not None else None
         # --ancestor-of: the night is chosen among builds whose commit this says is an ancestor.
@@ -845,7 +1184,10 @@ class Fetcher:
         """(name, bytes, slot target) of every object a record confirms at a version (default this one); Refused on any outside the layout."""
         out = []
         objects = (record.get(P.RECORD_OBJECTS) or {}) if isinstance(record.get(P.RECORD_OBJECTS), dict) else {}
-        for item in objects.get(self.version if version is None else version) or []:
+        items = objects.get(self.version if version is None else version) or []
+        if not isinstance(items, list):
+            raise Refused("a record's objects at a version are not a list")
+        for item in items:
             name = item.get(P.OBJECT_NAME) if isinstance(item, dict) else None
             size = item.get(P.OBJECT_BYTES) if isinstance(item, dict) else None
             if not isinstance(name, str) or not P.OBJECT_NAME_RE.match(name):
@@ -954,7 +1296,15 @@ class Fetcher:
         A copy lands every object in one directory by its base name, which is
         unique within a build only, so keys whose names collide go in later copies.
         """
-        out: Dict[str, object] = {}
+        return {key: P.read_json(path) for key, path in self._download_keys("fetch_records", keys, stage).items()}
+
+    def _download_keys(self, kind: str, keys: Sequence[str], stage: str) -> Dict[str, str]:
+        """Download keys under replay-cache/ into `stage`; returns where each would land (it may not have).
+
+        A copy lands every object in one directory by its base name, so keys
+        whose base names collide go in later copies.
+        """
+        out: Dict[str, str] = {}
         pending = list(keys)
         copy = 0
         while pending:
@@ -969,10 +1319,150 @@ class Fetcher:
                     names.add(name)
                     batch.append(key)
             into = os.path.join(stage, str(copy))
-            self._download("fetch_records", [f"gs://{self.bucket}/{CACHE_ROOT}/{k}" for k in batch], into)
+            self._download(kind, [f"gs://{self.bucket}/{CACHE_ROOT}/{k}" for k in batch], into)
             for key in batch:
-                out[key] = P.read_json(os.path.join(into, os.path.basename(key)))
+                out[key] = os.path.join(into, os.path.basename(key))
             pending, copy = rest, copy + 1
+        return out
+
+    def _bundle(self, record: Dict[str, object], build: str) -> Optional[Bundle]:
+        """A record's bundle (publish_cache.RECORD_BUNDLE), or None for a record without one.
+
+        Refused when the field is there but not in its shape, or lists a
+        member its record does not confirm: the writer is then not the code
+        this reads. The key is built from the record's own build, never read.
+        """
+        bundle = record.get(P.RECORD_BUNDLE)
+        if bundle is None:
+            return None
+        if not isinstance(bundle, dict):
+            raise Refused("a record's bundle is not a map")
+        name, sha, size, members = (bundle.get(P.BUNDLE_NAME), bundle.get(P.BUNDLE_SHA256),
+                                    bundle.get(P.BUNDLE_BYTES), bundle.get(P.BUNDLE_MEMBERS))
+        if not isinstance(name, str) or not P.BUNDLE_NAME_RE.match(name) or not isinstance(sha, str) \
+                or not P.SHA256_RE.match(sha) or not isinstance(size, int) or isinstance(size, bool) or size < 0 \
+                or not isinstance(members, list):
+            raise Refused("a record's bundle is not in its shape")
+        objects = record.get(P.RECORD_OBJECTS)
+        described = {P.bundle_member(version, item_name): (item_size, target)
+                     for version in (objects if isinstance(objects, dict) else {})
+                     for item_name, item_size, target in self._confirmed(record, version)}
+        listed: Dict[str, Tuple[int, str]] = {}
+        for member in members:
+            if not isinstance(member, str) or member not in described:
+                raise Refused("a record's bundle lists an object the record does not confirm")
+            listed[member] = described[member]
+        return Bundle(key=f"{P.BUNDLES_DIR}/{build}/{name}", build=build, sha256=sha, bytes=size, members=listed)
+
+    def _open_bundle(self, path: str, bundle: Bundle, wanted: Set[str], into: str) -> Optional[Dict[str, str]]:
+        """Check a downloaded bundle whole, then take out the members in `wanted`; returns member -> local path.
+
+        None when the bundle is unusable: not the size or sha256 its record
+        gives (an innocent cause: a write-once copy that found its name taken
+        left another file there), or a local write failing while taking it
+        apart, or one decompressing past decompressed_cap(); whatever it wrote
+        is removed, and its objects are then downloaded one by one. Refused
+        only for a defect inside an archive that matches its sha256
+        (scan_bundle_headers(), bundle_member_problem(), or one that does not
+        decompress): its writer made it so. The download and its decompressed
+        copy are deleted before this returns, so staging holds one
+        decompressed bundle at a time.
+        """
+        out: Dict[str, str] = {}
+        tar = path + DECOMPRESSED_SUFFIX
+        try:
+            if os.path.getsize(path) != bundle.bytes or P.file_sha256(path) != bundle.sha256:
+                return None
+            if not decompress_bounded(path, tar, decompressed_cap([size for size, _ in bundle.members.values()])):
+                return None
+            scan_bundle_headers(tar, len(bundle.members), sum(size for size, _ in bundle.members.values()))
+            with tarfile.open(tar, mode="r:") as archive:
+                members = archive.getmembers()
+                seen: Set[str] = set()
+                for member in members:
+                    problem = bundle_member_problem(member, bundle.members, seen)
+                    if problem:
+                        raise Refused(problem)
+                    seen.add(member.name)
+                for member in members:
+                    if member.name not in wanted:
+                        continue
+                    target = os.path.join(into, member.name)
+                    os.makedirs(os.path.dirname(target), exist_ok=True)
+                    source = archive.extractfile(member)
+                    if source is None:
+                        continue
+                    with source, os.fdopen(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                                                   P.BUNDLE_MEMBER_MODE), "wb") as handle:
+                        out[member.name] = target
+                        shutil.copyfileobj(source, handle)
+        except (*ARCHIVE_ERRORS, RecursionError, MemoryError, ValueError) as exc:
+            # Whatever the scan missed that tarfile cannot parse is a defect of the archive, never a crash:
+            # the decompression bound caps the file, not the size a header makes tarfile ask to read.
+            raise Refused("a bundle could not be read") from exc
+        except OSError:
+            for written in out.values():
+                with contextlib.suppress(OSError):
+                    os.remove(written)
+            return None
+        finally:
+            for staged in (tar, path):
+                with contextlib.suppress(OSError):
+                    os.remove(staged)
+        return out
+
+    def _fetch_bundles(self, bundles: Sequence[Bundle], planned: Dict[str, Tuple[int, str]],
+                       also: Dict[str, Tuple[int, str]], graded_builds: Set[str], stage: str,
+                       result: Fetched) -> Dict[str, str]:
+        """Download the bundles covering `planned` and take out the members they may give.
+
+        `bundles` are the selected records', newest first; `planned` and
+        `also` (alternates prefer_anchor() left out, which may be restored)
+        map object names at this version to the (size, slot target) the plan
+        took them at. A bundle may give an object only when its record gives
+        the same size and target, and, for anything but an alternate, only
+        when its build is one the plan takes such objects from (a graded
+        build). A bundle is downloaded when it may give a planned object no
+        bundle before it gives. Returns object name -> local path for every
+        member taken out; the rest are downloaded one by one. A bundle that
+        does not arrive is counted `missing`, one that arrives unusable
+        (_open_bundle()) `unusable`.
+        """
+        def gives(bundle: Bundle, name: str, want: Tuple[int, str]) -> bool:
+            if P.alternate_parts(name) is None and bundle.build not in graded_builds:
+                return False
+            return bundle.members.get(P.bundle_member(self.version, name)) == want
+
+        uncovered = dict(planned)
+        chosen: List[Bundle] = []
+        for bundle in bundles:
+            covers = [name for name, want in uncovered.items() if gives(bundle, name, want)]
+            if covers:
+                chosen.append(bundle)
+                for name in covers:
+                    del uncovered[name]
+        if not chosen:
+            return {}
+        paths = self._download_keys("fetch_bundles", [b.key for b in chosen], os.path.join(stage, BUNDLES_STAGE_DIR))
+        out: Dict[str, str] = {}
+        remaining = {**also, **planned}
+        for bundle in chosen:
+            path = paths[bundle.key]
+            if not os.path.isfile(path) or os.path.islink(path):
+                result.bundles_missing += 1
+                continue
+            wanted = {P.bundle_member(self.version, name) for name, want in remaining.items()
+                      if gives(bundle, name, want)}
+            taken = self._open_bundle(path, bundle, wanted, os.path.join(stage, BUNDLED_STAGE_DIR))
+            if taken is None:
+                result.bundles_unusable += 1
+                continue
+            result.bundles_fetched += 1
+            result.bundle_bytes += bundle.bytes
+            for member, local in taken.items():
+                name = BUNDLE_MEMBER_RE.match(member).group(2)  # type: ignore[union-attr]
+                remaining.pop(name, None)
+                out[name] = local
         return out
 
     def _checked(self, record: Dict[str, object]) -> str:
@@ -1210,6 +1700,8 @@ class Fetcher:
             started.setdefault(RECORD_KEY_RE.match(key).group(1), created)  # type: ignore[union-attr]
         commits: Dict[str, str] = {}
         names: Dict[str, str] = {}
+        # Builds any in-window record of names the re-record job, graded or not (prefer_anchor()).
+        rerecord_builds: Set[str] = set()
         keys = [key for created, key in listed if created >= now - self.max_age_seconds]
         # Each build's newest in-window record, as night_commit() reads it: only it can set the night.
         newest_key: Dict[str, str] = {}
@@ -1267,6 +1759,8 @@ class Fetcher:
             counted: Dict[str, Dict[Tuple[str, str], int]] = {}
             # Every alternate an in-window record confirmed, decided once all are read.
             alternates: Dict[str, Tuple[str, int, str]] = {}
+            # The bundles of the records whose objects are taken, newest first.
+            bundles: List[Bundle] = []
             # Newest first, so what the bound leaves out is the oldest.
             for key in reversed(keys):
                 build = RECORD_KEY_RE.match(key).group(1)  # type: ignore[union-attr]
@@ -1285,12 +1779,15 @@ class Fetcher:
                 produced = self._produced(record)
                 counts = self._produced_counts(record)
                 self._root_counts(record)
+                bundle = self._bundle(record, build)
                 if not self._same_job(record):
                     result.other_job_records += 1
                     continue
                 # The anchor night and the comparison with it read every build
                 # of the lane's job and forge; --cases narrows only what is fetched, below.
                 produced_by.setdefault(build, set()).update(produced, counts)
+                if self._job_name(record) == RERECORD_JOB_NAME:
+                    rerecord_builds.add(build)
                 for pair, count in counts.items():
                     counted.setdefault(build, {}).setdefault(pair, count)  # newest record first
                 # An ungraded build's runs and alternates still count; the night skips it.
@@ -1307,6 +1804,8 @@ class Fetcher:
                 if self.cases is not None and build not in kept:
                     result.other_case_records += 1
                     continue
+                if bundle is not None:
+                    bundles.append(bundle)
                 for item in items:
                     if P.alternate_parts(item[0]) is not None:
                         alternates.setdefault(item[0], item)
@@ -1317,6 +1816,12 @@ class Fetcher:
             for name in ungraded:
                 if name not in confirmed:
                     result.count(result.ungraded_build, name.partition("/")[0])
+            if self.no_messages:
+                # What the plan would have weighed against --max-message-bytes, each name once.
+                unfetched = [name for name in confirmed if name.partition("/")[0] == P.MESSAGES]
+                for name in unfetched:
+                    del confirmed[name]
+                result.messages_not_fetched = len(unfetched)
             if self.ancestry is not None:
                 commits = ancestor_builds(commits, self.ancestry)[0]
             result.night_builds, result.night_commit_builds, *_ = newest_night(started, commits, names)
@@ -1325,7 +1830,8 @@ class Fetcher:
             # only one they let in can be one the rule left out.
             produced_all = produced_by
             produced_by, result.night_rules, preferred = prefer_anchor(
-                result.night_builds, started, produced_all, counted, self._newest_roots(newest_key, stage), names)
+                result.night_builds, started, produced_all, counted, self._newest_roots(newest_key, stage), names,
+                rerecord_builds)
             if self.cases is not None:
                 produced_all, produced_by, preferred = only_cases(kept, produced_all, produced_by, counted,
                                                                   result.night_rules)
@@ -1358,6 +1864,14 @@ class Fetcher:
                     admit((fingerprint, answer), (name, UNKNOWN_SIZE, ""))
             result.objects = len(confirmed)
             chosen = self._plan(list(confirmed.values()), result, produced_by, counted)
+            # What replay serves comes from the bundles that hold it where one
+            # does (publish_cache.RECORD_BUNDLE), each object costed and
+            # checked by land() as a single download would be; the rest, and
+            # every stored message, one by one.
+            bundled = self._fetch_bundles(
+                bundles, {name: (size, target) for kind in P.BUNDLED_KINDS for name, size, target in chosen[kind]},
+                {name: (size, target) for items in left_out_by_key.values() for name, size, target in items},
+                graded_builds, stage, result)
             prefix = P.cache_prefix(self.bucket, self.version)
             # Per budget (budget_of), at the real sizes.
             used: Dict[str, int] = {BUDGET_SERVED: 0, BUDGET_MESSAGES: 0}
@@ -1369,10 +1883,37 @@ class Fetcher:
             def land(kind: str, items: Sequence[Tuple[str, int, str]], into: str) -> Tuple[List[str], List[str]]:
                 """Download `items` of `kind` into `into` and move each that fits into the cache.
 
-                Returns the names moved, and every name that arrived (moved, or removed for room or a wrong target).
+                An item a bundle gave is taken from it; one that then fails a
+                check of its content (a slot naming another answer than its
+                record's) is downloaded on its own instead. Returns the names
+                moved, and every name that arrived (moved, or removed for room
+                or a wrong target).
                 """
                 budget = budget_of(kind)
-                self._download("fetch_objects", [f"{prefix}/{name}" for name, _, _ in items], into)
+                os.makedirs(into, exist_ok=True)
+                single = []
+                from_bundle: Set[str] = set()
+                for name, _, _ in items:
+                    if name in bundled:
+                        shutil.move(bundled.pop(name), os.path.join(into, os.path.basename(name)))
+                        from_bundle.add(name)
+                    else:
+                        single.append(name)
+                if single:
+                    self._download("fetch_objects", [f"{prefix}/{name}" for name in single], into)
+                retry = []
+                for name, _, target in items:
+                    got = os.path.join(into, os.path.basename(name))
+                    if name in from_bundle and kind == P.SLOTS and os.path.isfile(got) \
+                            and P.read_json(got) != target:
+                        os.remove(got)
+                        from_bundle.discard(name)
+                        retry.append(name)
+                if retry:
+                    self._download("fetch_objects", [f"{prefix}/{name}" for name in retry], into)
+                result.bundled_objects += len(from_bundle)
+                if kind in P.BUNDLED_KINDS:
+                    result.fallback_objects += len(single) + len(retry)
                 moved: List[str] = []
                 arrived: List[str] = []
                 for name, _, target in items:
@@ -1484,7 +2025,7 @@ def default_run(kind: str, cmd: Sequence[str], timeout: float, input: Optional[b
     # `cp --continue-on-error` exits non-zero when it skipped an object, and
     # `ls` when it matched nothing; the caller reads both from the status and
     # stderr (Fetcher.listed tells an empty bucket from a failed listing).
-    if proc.returncode != 0 and kind not in ("fetch_records", "fetch_objects", "list_records"):
+    if proc.returncode != 0 and kind not in ("fetch_records", "fetch_objects", "fetch_bundles", "list_records"):
         return None
     return proc
 
@@ -1548,7 +2089,7 @@ def print_commit(fetcher: Fetcher) -> int:
     return 0
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
+def main(argv: Optional[Sequence[str]] = None, clock: Callable[[], float] = time.time) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     parser.add_argument("--bucket", required=True)
     parser.add_argument("--dest", default="", help="the cache directory to fill (replay_cache.py's layout)")
@@ -1570,6 +2111,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--repo", default=os.curdir, help="the git repository --ancestor-of is resolved in")
     parser.add_argument("--cases", default=None,
                         help="comma-separated case ids: fetch only from builds that graded one of them")
+    parser.add_argument("--no-messages", action="store_true",
+                        help="download no stored message (a miss's snippets only); counted as messages_not_fetched")
     args = parser.parse_args(argv)
     if not args.print_commit and not args.dest:
         parser.error("--dest is required unless --print-commit")
@@ -1578,6 +2121,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         parser.error(f"--cases names no case, or one that is not a case id: {args.cases!r}")
     if cases is not None and args.print_commit:
         parser.error("--cases is for a fetch, not --print-commit")
+    if args.no_messages and args.print_commit:
+        parser.error("--no-messages is for a fetch, not --print-commit")
     summary: Dict[str, object] = {"event": "fetch", "version": args.version}
     if not P.valid_bucket(args.bucket) or not P.NORMALIZER_VERSION_RE.match(args.version):
         summary["error"] = "bad_arguments"
@@ -1595,7 +2140,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     fetcher = Fetcher(bucket=args.bucket, version=args.version, run=default_run,
                       max_age_hours=args.max_age_hours, max_bytes=args.max_bytes,
                       max_message_bytes=args.max_message_bytes,
-                      mode=job[P.JOB_MODE], forge=job[P.JOB_FORGE], ancestry=ancestry, cases=cases)
+                      mode=job[P.JOB_MODE], forge=job[P.JOB_FORGE], ancestry=ancestry, cases=cases, clock=clock,
+                      no_messages=args.no_messages)
     if args.print_commit:
         return print_commit(fetcher)
     try:
@@ -1622,8 +2168,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if cases is not None:
         summary.update(cases=sorted(cases), case_builds=len(result.case_builds),
                        other_case_records=result.other_case_records)
+    if args.no_messages:
+        summary[SUMMARY_MESSAGES_NOT_FETCHED] = result.messages_not_fetched
     summary[SUMMARY_NIGHTS] = nights_summary(result)
     summary[SUMMARY_ANCHOR_MISSING_RESTORED] = result.restored
+    summary[SUMMARY_BUNDLES] = {BUNDLES_FETCHED: result.bundles_fetched, BUNDLES_BYTES: result.bundle_bytes,
+                                BUNDLES_OBJECTS: result.bundled_objects, BUNDLES_FALLBACK: result.fallback_objects,
+                                BUNDLES_MISSING: result.bundles_missing, BUNDLES_UNUSABLE: result.bundles_unusable}
     print(json.dumps(summary, sort_keys=True))
     return 0 if answers_arrived(args.dest) else 1
 

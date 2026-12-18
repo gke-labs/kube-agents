@@ -6,7 +6,10 @@ apiVersion: ax.io/v1alpha1
 kind: Gateway
 metadata:
   name: k8s-api-proxy-gw
-  atespace: default
+  # The atespace of the tasks that bind this Gateway: AX's manifest guide says the bound
+  # Gateway must exist in the task's atespace. It must be one of the proxy's
+  # --jwt-allowed-partitions in proxy.yaml, or the proxy answers those tasks 401.
+  atespace: team-a
 spec:
   egress:
     - https:

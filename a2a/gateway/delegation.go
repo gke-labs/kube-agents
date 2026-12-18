@@ -202,7 +202,7 @@ func (g *Gateway) handleDelegateRequest(ctx context.Context, rec *SessionRecord,
 		round := startRound()
 		rec.markDelegationEnd(taskID, reason)
 		if err := withRetry(kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
-			g.log.Error("session record write failed after a delegation minted no child", "conversation", rec.Key, "err", err)
+			log.Error("session record write failed after a delegation minted no child", "err", err)
 		}
 		g.tellProfileParentNoChild(ctx, rec, session, taskID, reason, wireRound(round), false, false)
 	}
@@ -757,7 +757,7 @@ func (g *Gateway) mintBatch(ctx context.Context, rec *SessionRecord, taskID stri
 	if parent.BatchSize == 0 {
 		rec.setBatchSize(taskID, len(tasks))
 		if err := withRetry(kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
-			g.log.Error("session record write failed for a batch's plan; nothing minted", "conversation", rec.Key, "err", err)
+			log.Error("session record write failed for a batch's plan; nothing minted", "err", err)
 			rec.setBatchSize(taskID, 0)
 			noChild(notStartedEnd(whyBatchPlanUnwritten))
 			return
@@ -927,7 +927,7 @@ func (g *Gateway) withdrawCutShortBatch(ctx context.Context, rec *SessionRecord,
 	rec.markDelegationEnd(taskID, notStartedEnd(whyBatchCutShort))
 	g.endWithdrawnProfileBatch(ctx, rec, taskID, parent.BatchSize, whyBatchCutShort, ended)
 	if err := withRetry(kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
-		g.log.Error("session record write failed after a cut-short batch was withdrawn", "conversation", rec.Key, "err", err)
+		log.Error("session record write failed after a cut-short batch was withdrawn", "err", err)
 	}
 	log.Warn("delegation batch withdrawn: it was cut short and could not be finished", "parent", taskID,
 		"minted", len(parent.Children), "tasks", parent.BatchSize, "kept", kept)
@@ -1514,7 +1514,7 @@ func (g *Gateway) flushNotices(conversation string, rs *relayState) {
 // a phrase for the chain root's terminal reason (observeChildEnd). A stop
 // the requester asked for reports false and no reason.
 func (g *Gateway) wakeSession(ctx context.Context, rec *SessionRecord, child TaskRef, state lib.TaskState, turns []string, result, reason string, resultPosted, cardsPending bool) (bool, string) {
-	log := g.log.With("child", child.ID, "conversation", rec.Key, "state", string(state))
+	log := g.log.With(lib.LogKeyTask, child.ID, correlationAttr(child.CorrelationID), "child", child.ID, "conversation", rec.Key, "state", string(state))
 	// The gateway published a cancel for the child: the human said stop,
 	// and whatever the executor answered with, waking the session would act
 	// against it. A canceled nobody asked for (a supervisor's) is a failure
@@ -1814,15 +1814,15 @@ func (g *Gateway) tellProfileParentNoChild(ctx context.Context, rec *SessionReco
 	} else if parent.BatchSize > 0 || len(parent.Children) > 0 {
 		return
 	}
-	if !g.profileParentListens(ctx, &parent, "") {
+	if !g.profileParentListens(ctx, &parent, TaskRef{}) {
 		return
 	}
 	text := delegationRefusalText(reason)
 	if err := g.publishDelegationRefusal(ctx, rec, parent, lib.DelegationRefusal{Text: text, Round: round, Busy: busy}); err != nil {
-		g.log.Error("delegation refusal not delivered to its parent", "parent", parent.ID, "round", max(round, 1), "err", err)
+		g.log.Error("delegation refusal not delivered to its parent", lib.LogKeyTask, parent.ID, correlationAttr(parent.CorrelationID), "parent", parent.ID, "round", max(round, 1), "err", err)
 		return
 	}
-	g.log.Info("delegation refusal delivered to its parent", "parent", parent.ID, "round", max(round, 1))
+	g.log.Info("delegation refusal delivered to its parent", lib.LogKeyTask, parent.ID, correlationAttr(parent.CorrelationID), "parent", parent.ID, "round", max(round, 1))
 }
 
 // delegationRefusalText is the parent's line for a DelegationEnd reason:

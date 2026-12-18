@@ -15,6 +15,7 @@ import (
 // process" error, so lib declares the number; this holds it to the
 // server's own identifier at the version the module builds against.
 func TestTheDuplicateInProcessCodeIsTheServers(t *testing.T) {
+	t.Parallel()
 	if got, want := uint16(jsErrCodeDuplicateInProcess), uint16(server.JSStreamDuplicateMessageConflict); got != want {
 		t.Fatalf("jsErrCodeDuplicateInProcess = %d, the server's JSStreamDuplicateMessageConflict is %d", got, want)
 	}
@@ -25,6 +26,7 @@ func TestTheDuplicateInProcessCodeIsTheServers(t *testing.T) {
 // begins only on a connected connection, so the buffer refuses one only when
 // the connection drops between that check and the write.
 func TestWhichPublishErrorsAreSentAgain(t *testing.T) {
+	t.Parallel()
 	wrapped := func(err error) error { return fmt.Errorf("publish a2a.tasks.x.y.events: %w", err) }
 	api := func(code jetstream.ErrorCode) error {
 		return wrapped(fmt.Errorf("nats: %w", &jetstream.APIError{Code: 409, ErrorCode: code}))

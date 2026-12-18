@@ -84,7 +84,7 @@ func TestAHopImageWithAnUnknownServerIsKept(t *testing.T) {
 	}
 }
 
-// A hop list that names other versions is ignored for the operator's own:
+// A hop list that names other versions is ignored:
 // a Warning says so once, and a stuck step's message names it and why.
 func TestARejectedHopListIsReportedOnceAndNamedWhenStuck(t *testing.T) {
 	rig := newWalkRig(t, 3, "2.11.17", busWalkImage21117, recJSON("2.11.17"))
@@ -96,7 +96,7 @@ func TestARejectedHopListIsReportedOnceAndNamedWhenStuck(t *testing.T) {
 	if g.version.reason != a2aBusVersionReasonHopStuck {
 		t.Fatalf("guard = %+v, want HopStuck", g)
 	}
-	for _, want := range []string{a2aNATSHopImagesEnvVar, "was ignored", "lists 2 versions", "the operator's own hops"} {
+	for _, want := range []string{a2aNATSHopImagesEnvVar, "was ignored", "lists 2 versions", "the image the StatefulSet names for a step is kept"} {
 		if !strings.Contains(g.version.message, want) {
 			t.Errorf("HopStuck message lacks %q: %s", want, g.version.message)
 		}
@@ -254,5 +254,93 @@ func TestTheIgnoredHopListWarningIsPerPlatformAgent(t *testing.T) {
 	r.forgetA2ABusWalk(a)
 	if _, ok := r.busHopsIgnoredWarned.Load(a.UID); ok {
 		t.Error("forgetting the walk kept the ignored-list warning")
+	}
+}
+
+// A mirrored bus running a step, with A2A_NATS_HOP_IMAGES ignored, keeps the
+// image it runs: the operator's own hop for that version, a Docker Hub image
+// an air-gapped install can't pull, would roll servers that run onto it.
+func TestAnIgnoredHopListDoesntRespellARunningMirroredStep(t *testing.T) {
+	running := "mirror.example/x/nats-hop-2-12-15:2.12.15-alpine"
+	rig := newWalkRig(t, 3, "2.12.15", running, recJSON("2.12.15"))
+	t.Setenv(a2aNATSImageEnvVar, hopRenderMirrorPin)
+	t.Setenv(a2aNATSHopImagesEnvVar, "2.11.17=mirror.example/x/nats-hop-2-11-17:2.11.17-alpine,2.14.10=mirror.example/x/nats-hop-2-14-10:2.14.10-alpine")
+	for i := 0; i < 3; i++ {
+		if g := rig.reconcile(); g.image != running {
+			t.Fatalf("pass %d: guard = %+v, want the running %s kept", i, g, running)
+		}
+	}
+}
+
+// With the list ignored, a step the StatefulSet doesn't name yet (it still
+// names the previous version mid-roll) takes the operator's own hop, as
+// before: there is no image of that version to keep.
+func TestAnIgnoredHopListStillRendersTheOperatorsHopForANewStep(t *testing.T) {
+	running := "mirror.example/x/nats-hop-2-11-17:2.11.17-alpine"
+	rig := newWalkRig(t, 3, "2.11.17", running, recJSON("2.12.15"))
+	t.Setenv(a2aNATSImageEnvVar, hopRenderMirrorPin)
+	t.Setenv(a2aNATSHopImagesEnvVar, "2.11.17="+running)
+	if g := rig.reconcile(); g.image != busWalkImage21215 {
+		t.Fatalf("guard = %+v, want the operator's own 2.12.15 hop %s", g, busWalkImage21215)
+	}
+}
+
+// An ignored list keeps only a running image the list itself, or the
+// operator's own registry, names: one edited onto the StatefulSet from
+// elsewhere is replaced, as with a list that reads.
+func TestAnIgnoredHopListDoesntKeepAForeignStepImage(t *testing.T) {
+	foreign := "evil.example/nats:2.12.15-alpine"
+	rig := newWalkRig(t, 3, "2.12.15", foreign, recJSON("2.12.15"))
+	t.Setenv(a2aNATSImageEnvVar, hopRenderMirrorPin)
+	t.Setenv(a2aNATSHopImagesEnvVar, "2.11.17=mirror.example/x/nats-hop-2-11-17:2.11.17-alpine,2.14.10=mirror.example/x/nats-hop-2-14-10:2.14.10-alpine")
+	if g := rig.reconcile(); g.image == foreign {
+		t.Fatalf("guard = %+v, want the foreign %s replaced", g, foreign)
+	}
+}
+
+// The last step renders the operator's own image: an ignored list doesn't
+// make the walk keep another image of that version.
+func TestAnIgnoredHopListDoesntKeepAnImageOnTheLastStep(t *testing.T) {
+	other := "mirror.example/x/nats-hop-2-14-10:2.14.10-alpine"
+	rig := newWalkRig(t, 3, "2.14.10", other, recJSON("2.14.10"))
+	t.Setenv(a2aNATSImageEnvVar, hopRenderMirrorPin)
+	t.Setenv(a2aNATSHopImagesEnvVar, "2.11.17=mirror.example/x/nats-hop-2-11-17:2.11.17-alpine,2.14.10="+other)
+	v, _ := parseA2ABusServerVersion("2.14.10")
+	rig.poller.r.busWalkProgress.Store(rig.agent().UID, &a2aBusWalkProgress{Hop: v, Stepped: true, StepAt: rig.clock})
+	if g := rig.reconcile(); g.image == other {
+		t.Fatalf("guard = %+v, want the operator's own image, not %s", g, other)
+	}
+}
+
+// The ignored-list Warning says running step images are kept.
+func TestTheIgnoredHopListNoteSaysRunningImagesAreKept(t *testing.T) {
+	if msg := a2aBusHopsIgnoredNote(errors.New("x")); !strings.Contains(msg, "the image the StatefulSet names for a step is kept when the list or the operator's registry names its repository") {
+		t.Errorf("note = %q, want it to say which running image is kept", msg)
+	}
+}
+
+// With a hop list that reads, an image of the step's version edited into the
+// StatefulSet from a foreign repository isn't kept: the step's entry is
+// rendered. Only an ignored list keeps whatever runs.
+func TestAValidHopListStillReplacesAForeignStepImage(t *testing.T) {
+	foreign := "registry.example/y/nats:2.12.15-alpine"
+	rig := newWalkRig(t, 3, "2.12.15", foreign, recJSON("2.12.15"))
+	t.Setenv(a2aNATSImageEnvVar, hopRenderMirrorPin)
+	t.Setenv(a2aNATSHopImagesEnvVar, hopRenderList("mirror.example/x/nats-hop-2-12-15:2.12.15-alpine"))
+	if g := rig.reconcile(); g.image != "mirror.example/x/nats-hop-2-12-15:2.12.15-alpine" {
+		t.Fatalf("guard = %+v, want the step's entry rendered over the foreign %s", g, foreign)
+	}
+}
+
+// The operator's registry path keeps only images directly under it, as the
+// chart and make mirror-images lay out hop images: one nested deeper is
+// someone else's, and is replaced while the list is ignored.
+func TestAnIgnoredHopListDoesntKeepAnImageNestedUnderTheRegistryPath(t *testing.T) {
+	nested := "mirror.example/x/other/nats:2.12.15-alpine"
+	rig := newWalkRig(t, 3, "2.12.15", nested, recJSON("2.12.15"))
+	t.Setenv(a2aNATSImageEnvVar, hopRenderMirrorPin)
+	t.Setenv(a2aNATSHopImagesEnvVar, "2.11.17=mirror.example/x/nats-hop-2-11-17:2.11.17-alpine,2.14.10=mirror.example/x/nats-hop-2-14-10:2.14.10-alpine")
+	if g := rig.reconcile(); g.image == nested {
+		t.Fatalf("guard = %+v, want the nested %s replaced", g, nested)
 	}
 }
