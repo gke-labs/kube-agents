@@ -374,10 +374,14 @@ spec:
                         description: |-
                           Bus, true, hands the script its worker's own bus connection settings:
                           the bus URL and CA, the pod's bus token path, and the pod name as the
-                          bus user (#9951). It is honoured only on the helpers profile, whose pods
-                          the auth callout grants the decision-memory curator's subjects while
-                          the curator is rendered; on any other profile it is ignored. Absent or
-                          false, the script gets no bus setting.
+                          bus user (#9951), so the curator client in the worker image can
+                          connect as the pod. It is honoured only on the helpers profile's
+                          unattended tier, whose pods the auth callout grants the decision-memory
+                          curator's subjects while the curator is rendered; elsewhere it is
+                          ignored. It is a convenience, not a boundary: a script runs as the
+                          worker's user and can read the pod's bus token either way, and what the
+                          pod's connection may do is the callout's grant. Unrelated to spec.bus,
+                          the profile's topic grants.
                         type: boolean
                       name:
                         description: |-

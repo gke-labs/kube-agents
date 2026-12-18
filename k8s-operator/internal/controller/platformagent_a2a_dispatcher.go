@@ -766,14 +766,11 @@ type a2aDispatchScript struct {
 	Name           string `json:"name"`
 	Path           string `json:"path"`
 	TimeoutSeconds int    `json:"timeoutSeconds"`
-	// Bus is spec.scripts[].bus, rendered only on a2aScriptBusProfile.
+	// Bus is spec.scripts[].bus, rendered only on the helpers profile
+	// (helpersProfileName, lib.ScriptBusProfile): the auth callout grants the
+	// decision-memory curator's subjects to its pods alone (#9951).
 	Bus bool `json:"bus,omitempty"`
 }
-
-// a2aScriptBusProfile is lib.ScriptBusProfile: the one profile whose
-// scripts' bus opt-in is rendered (#9951). The auth callout grants the
-// decision-memory curator's subjects to this profile's pods alone.
-const a2aScriptBusProfile = "helpers"
 
 // a2aDrainingTier is lib.DrainingTier.
 type a2aDrainingTier struct {
@@ -934,7 +931,7 @@ func dispatchProfileEntry(agent *agentv1alpha1.PlatformAgent, p *agentv1alpha1.A
 	for _, sc := range p.Spec.Scripts {
 		dp.Scripts = append(dp.Scripts, a2aDispatchScript{Name: sc.Name, Path: sc.Path,
 			TimeoutSeconds: min(int(sc.TimeoutSeconds), dp.ActiveDeadlineSeconds),
-			Bus:            sc.Bus && p.Name == a2aScriptBusProfile})
+			Bus:            sc.Bus && p.Name == helpersProfileName})
 	}
 	drains, ending := drainingTiersOf(p), endingTiersOf(p)
 	for _, tier := range p.AllowedTierList() {

@@ -308,6 +308,9 @@ func TestTheDispatchConfigCarriesTheBusOptInOnHelpersOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if len(cfg.Profiles) != len(profiles) {
+		t.Fatalf("rendered %d profiles, want %d", len(cfg.Profiles), len(profiles))
+	}
 	for _, p := range cfg.Profiles {
 		want := map[string]bool{"memory-dream": p.Name == "helpers", "feedback-prompt": false}
 		if len(p.Scripts) != len(want) {
@@ -326,8 +329,17 @@ func TestTheDispatchConfigCarriesTheBusOptInOnHelpersOnly(t *testing.T) {
 	if strings.Contains(string(raw), "bus") {
 		t.Errorf("a script without the opt-in renders %s", raw)
 	}
-	if a2aScriptBusProfile != "helpers" {
-		t.Errorf("a2aScriptBusProfile is %q; the callout grants the curator's subjects to helpers only", a2aScriptBusProfile)
+	// The worker decodes the key as "bus" (lib.DispatchScript); a renamed tag
+	// on either side would leave every opt-in off.
+	on, err := json.Marshal(a2aDispatchScript{Name: "s", Path: agentv1alpha1.AgentProfileScriptRoot + "s.py", TimeoutSeconds: 60, Bus: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(on), `"bus":true`) {
+		t.Errorf("an opted-in script renders %s, without \"bus\":true", on)
+	}
+	if helpersProfileName != "helpers" {
+		t.Errorf("helpersProfileName is %q; the callout grants the curator's subjects to helpers only", helpersProfileName)
 	}
 }
 
