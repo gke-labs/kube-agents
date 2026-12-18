@@ -1663,6 +1663,9 @@ def publish(
     pinned = session.get("baseBranch")
     off_base_copy = not target and not advance and pinned and session["branch"] != pinned
     target = target or session["branch"]
+    # The two texts below offer `--advance` only for a copy that was cloned of
+    # a branch under `AGENT_BRANCH_PREFIX`.
+    cloned_under_prefix = session["branch"].startswith(AGENT_BRANCH_PREFIX)
     count = unpublished_revisions(session, branch)
     if count == 0:
         raise VcsError(
@@ -1677,12 +1680,13 @@ def publish(
         # what is actually wrong.
         # The `--advance` way on is offered only while the copy is still on
         # the branch it was cloned of: a branch of the caller's own has no open
-        # proposal to add a round to, and the broker would refuse it.
+        # proposal to add a round to, and the broker would refuse it. And only
+        # when that branch is under `AGENT_BRANCH_PREFIX`.
         advance_hint = (
             f" -- or, if you cloned {session['branch']} to add to the proposal "
             "already open on it, say so with `--advance` and name that "
             "proposal's base as `--target`"
-            if branch == session["branch"]
+            if branch == session["branch"] and cloned_under_prefix
             else ""
         )
         raise VcsError(
@@ -1694,14 +1698,8 @@ def publish(
     # Both of these come after the count, not before: on the shared branch with
     # nothing committed, "there is nothing to publish" is the more specific of
     # the two true things and the one that says what to do next.
-    if branch == target:
-        raise VcsError(
-            f"branch and target are both {branch}, so this would write the "
-            "revisions straight onto the branch they are meant to be proposed "
-            "for. Name the branch this work merges into as the target."
-        )
     if branch == session["branch"] and not advance:
-        # This clause, not the one above, is what caught the real case. `branch
+        # This clause, not the one below, is what caught the real case. `branch
         # == target` alone was defeated by `--target <anything else>` while
         # still standing on the branch the copy was cloned from -- seen live: a
         # worker cloned a non-default branch, committed on it, published with
@@ -1711,16 +1709,37 @@ def publish(
         # (`clonedFrom` below) and refuses the remote's default branch on its
         # own.
         #
+        # It answers before `branch == target`, so a `publish` with no target
+        # from the branch the copy was cloned from reads this text too, when
+        # the off-base clause above did not answer: its target is that same
+        # branch.
+        #
         # `advance` is the one way past it, and it is a different sentence
         # rather than a louder one: the copy was cloned *of* a proposal branch
-        # so that this publish could add to it. Nothing else is waived.
+        # so that this publish could add to it. Nothing else is waived. The
+        # text offers it only for a copy cloned of a branch under
+        # `AGENT_BRANCH_PREFIX`.
+        advance_offer = (
+            " -- or, if you "
+            "cloned this branch to add to the proposal already on it, say so "
+            "with `--advance`"
+            if cloned_under_prefix
+            else ""
+        )
         raise VcsError(
             f"you are on {branch}, which is the branch this copy was cloned "
             "from, so this would write to it directly. Make a branch of your "
             f"own under {AGENT_BRANCH_PREFIX} with `vcs.py branch {AGENT_BRANCH_PREFIX}<change>` "
-            "and publish that -- or, if you "
-            "cloned this branch to add to the proposal already on it, say so "
-            "with `--advance`."
+            f"and publish that{advance_offer}."
+        )
+    if branch == target:
+        # Behind the clause above, this one answers two calls: `--advance` on
+        # the cloned branch with no other target, and a branch of the caller's
+        # own with itself as the target.
+        raise VcsError(
+            f"branch and target are both {branch}, so this would write the "
+            "revisions straight onto the branch they are meant to be proposed "
+            "for. Name the branch this work merges into as the target."
         )
 
     ws_path = Path(session["path"])
