@@ -552,6 +552,8 @@ class GkeAndCmekTest(unittest.TestCase):
                 checker.FINDING_COMPUTE_SWEEPER_MISSING,
                 checker.FINDING_DNS_API,
                 checker.FINDING_PLATFORM_CALENDAR_MODE_ROLE,
+                "iam/prow-runner/missing/network-planter-role",
+                "iam/nightly-runner/missing/network-planter-role",
             })
             | checker.FORGE_FINDINGS
             | {checker.FINDING_CONFIG_MANAGEMENT_API, checker.FINDING_FLEET_RECONCILER_GKEHUB}
@@ -4520,6 +4522,7 @@ class IamGrantsTest(unittest.TestCase):
         bot_roles=None,
         reconciler_roles=None,
         compute_sweep_role=True,
+        network_role_holders=None,
         conditional_roles=(),
         extra_bindings=(),
     ):
@@ -4549,6 +4552,10 @@ class IamGrantsTest(unittest.TestCase):
         if compute_sweep_role:
             role = checker.COMPUTE_SWEEP_ROLE_TEMPLATE.format(project_id=project_id)
             bindings.append({"role": role, "members": [checker.COMPUTE_SWEEP_MEMBER]})
+        holders = [checker.PROW_RUNNER_MEMBER, checker.NIGHTLY_RUNNER_MEMBER] if network_role_holders is None else network_role_holders
+        if holders:
+            role = checker.RUNNER_NETWORK_ROLE_TEMPLATE.format(project_id=project_id)
+            bindings.append({"role": role, "members": list(holders)})
         bindings += [
             {
                 "role": r,
@@ -4671,6 +4678,66 @@ class IamGrantsTest(unittest.TestCase):
         self.assertTrue(create.startswith(f"gcloud iam roles create {checker.COMPUTE_SWEEP_ROLE_ID} --project={project} "), create)
         self.assertIn(f"--permissions={','.join(sorted(checker.COMPUTE_SWEEP_PERMISSIONS))} ", create)
         self.assertEqual(bind, checker._project_binding(project, checker.COMPUTE_SWEEP_MEMBER, role))
+
+    def _run_iam(self, project_policy, project="kube-agents-evals-3"):
+        with mock.patch.object(checker, "run_cmd") as run:
+            run.side_effect = [
+                _ok(self._wi_policy(project)),
+                _ok(self._litellm_wi_policy(project)),
+                project_policy,
+                _ok(self._fleet_reader_policy()),
+                _ok(_calendar_role(project)),
+            ]
+            result = checker.check_iam_and_service_accounts(project, "123456")
+        result.status = "PASS" if result.passed else "FAIL"
+        return result
+
+    def test_a_runner_without_the_network_planter_role_fails_and_names_the_one_off_grant(self):
+        project = "kube-agents-evals-3"
+        role = f"projects/{project}/roles/{checker.RUNNER_NETWORK_ROLE_ID}"
+        for holders, slugs, members in (
+            ([checker.NIGHTLY_RUNNER_MEMBER], ["prow-runner"], [checker.PROW_RUNNER_MEMBER]),
+            ([checker.PROW_RUNNER_MEMBER], ["nightly-runner"], [checker.NIGHTLY_RUNNER_MEMBER]),
+            ([], ["prow-runner", "nightly-runner"], [checker.PROW_RUNNER_MEMBER, checker.NIGHTLY_RUNNER_MEMBER]),
+        ):
+            with self.subTest(slugs=slugs):
+                result = self._run_iam(_ok(self._project_policy(network_role_holders=holders)))
+                self.assertEqual(result.status, "FAIL")
+                ids = [f.id for f in result.findings]
+                self.assertEqual(ids, [f"iam/{slug}/missing/network-planter-role" for slug in slugs])
+                for finding_id in ids:
+                    self.assertIn(finding_id, checker.LEASE_SILENT_FINDINGS)
+                for finding, member in zip(result.findings, members):
+                    ensure, bind = finding.repair.split("\n")
+                    role_id = checker.RUNNER_NETWORK_ROLE_ID
+                    permissions = ",".join(sorted(checker.RUNNER_NETWORK_PERMISSIONS))
+                    undelete, describe_or_create, update = ensure.split("; ")
+                    self.assertTrue(undelete.startswith(f"gcloud iam roles undelete {role_id} --project={project} "), undelete)
+                    self.assertTrue(describe_or_create.startswith(f"gcloud iam roles describe {role_id} --project={project} "), describe_or_create)
+                    self.assertIn(f"|| gcloud iam roles create {role_id} --project={project} ", describe_or_create)
+                    self.assertIn(f"--permissions={permissions} ", describe_or_create)
+                    self.assertTrue(update.startswith(f"gcloud iam roles update {role_id} --project={project} "), update)
+                    self.assertIn(f"--permissions={permissions} ", update)
+                    self.assertEqual(bind, checker._project_binding(project, member, role))
+
+    def test_the_network_planter_role_must_be_this_projects_own_and_not_conditional(self):
+        project = "kube-agents-evals-3"
+        both = [checker.PROW_RUNNER_MEMBER, checker.NIGHTLY_RUNNER_MEMBER]
+        foreign = {"role": f"projects/kube-agents-evals-4/roles/{checker.RUNNER_NETWORK_ROLE_ID}", "members": both}
+        wide = {"role": "roles/compute.networkAdmin", "members": both}
+        conditional = {
+            "role": checker.RUNNER_NETWORK_ROLE_TEMPLATE.format(project_id=project),
+            "members": both,
+            "condition": {"title": "expires", "expression": "request.time < timestamp('2020-01-01T00:00:00Z')"},
+        }
+        result = self._run_iam(
+            _ok(self._project_policy(network_role_holders=[], extra_bindings=(foreign, wide, conditional)))
+        )
+        self.assertEqual(result.status, "FAIL")
+        self.assertEqual(
+            [f.id for f in result.findings],
+            ["iam/prow-runner/missing/network-planter-role", "iam/nightly-runner/missing/network-planter-role"],
+        )
 
     def test_the_compute_sweeper_role_must_be_this_projects_own(self):
         # The custom role is project-level: the same id bound from another
@@ -5951,6 +6018,54 @@ class ComputeSweeperGrantMatchesGrantersTest(unittest.TestCase):
         self.assertIn(f'--role="projects/${{PROJECT_ID}}/roles/{checker.COMPUTE_SWEEP_ROLE_ID}"', block)
 
 
+class RunnerNetworkRoleMatchesGrantersTest(unittest.TestCase):
+    """The runners' network planter role must be the same in the verifier, the provisioning script and the runbook."""
+
+    def _assigned(self, script, name):
+        found = re.search(rf'^readonly {name}="([^"]+)"$', script, re.MULTILINE)
+        self.assertIsNotNone(found, f"{name} in provision_ci_pool_project.sh")
+        return found.group(1)
+
+    def test_matches_the_provisioning_script(self):
+        script = (checker._ROOT / "scripts" / "provision_ci_pool_project.sh").read_text()
+        self.assertEqual(self._assigned(script, "RUNNER_NETWORK_ROLE_ID"), checker.RUNNER_NETWORK_ROLE_ID)
+        self.assertEqual(self._assigned(script, "RUNNER_NETWORK_ROLE_TITLE"), checker.RUNNER_NETWORK_ROLE_TITLE)
+        self.assertEqual(self._assigned(script, "RUNNER_NETWORK_ROLE_STAGE"), checker.RUNNER_NETWORK_ROLE_STAGE)
+        self.assertEqual(set(self._assigned(script, "RUNNER_NETWORK_PERMISSIONS").split(",")), checker.RUNNER_NETWORK_PERMISSIONS)
+        self.assertIn('--permissions="${RUNNER_NETWORK_PERMISSIONS}"', script)
+        self.assertIn('for member in "${PROW_RUNNER_SA}" "${NIGHTLY_RUNNER_SA}"; do\n  gcloud projects add-iam-policy-binding "${PROJECT_ID}" \\\n    --member="${member}" \\\n    --role="projects/${PROJECT_ID}/roles/${RUNNER_NETWORK_ROLE_ID}"', script)
+
+    def test_matches_the_repair_block_on_the_prerequisites_page(self):
+        page = (checker._ROOT / "docs" / "ci-pool-projects.md").read_text()
+        create = re.search(
+            rf"```bash\n((?:(?!```).)*?gcloud iam roles undelete {checker.RUNNER_NETWORK_ROLE_ID} .*?)\n\s*```", page, re.S
+        )
+        self.assertIsNotNone(create, "the hand repair in docs/ci-pool-projects.md section 3")
+        block = create.group(1)
+        for verb in ("describe", "create", "update"):
+            self.assertIn(f"gcloud iam roles {verb} {checker.RUNNER_NETWORK_ROLE_ID} ", block)
+        granted = re.findall(r"--permissions=([\w.,]+)", block)
+        self.assertEqual(len(granted), 2, "one on create, one on update")
+        for each in granted:
+            self.assertEqual(set(each.split(",")), checker.RUNNER_NETWORK_PERMISSIONS)
+        # The block runs on its own, so it reads both members itself.
+        for name in ("PROW_RUNNER_SA", "NIGHTLY_RUNNER_SA"):
+            self.assertIn(f'{name}="$(sed -n \'s/^{name}="\\(.*\\)"$/\\1/p\' scripts/provision_ci_pool_project.sh)"', block)
+        self.assertIn('for member in "${PROW_RUNNER_SA}" "${NIGHTLY_RUNNER_SA}"; do', block)
+        self.assertIn('--member="${member}"', block)
+        self.assertIn(f'--title="{checker.RUNNER_NETWORK_ROLE_TITLE}"', block)
+        self.assertIn(f"--stage={checker.RUNNER_NETWORK_ROLE_STAGE}", block)
+        self.assertIn(f'--role="projects/${{PROJECT_ID}}/roles/{checker.RUNNER_NETWORK_ROLE_ID}"', block)
+
+    def test_is_exactly_the_approved_set_and_no_wider(self):
+        self.assertEqual(
+            checker.RUNNER_NETWORK_PERMISSIONS,
+            {f"compute.{kind}.{verb}" for kind in ("networks", "subnetworks", "routers") for verb in ("create", "delete", "get", "use")}
+            | {"compute.addresses.createInternal", "compute.addresses.delete", "compute.addresses.deleteInternal"}
+            | {"compute.regionOperations.get", "compute.globalOperations.get"},
+        )
+
+
 class RequiredApisMatchEnableSitesTest(unittest.TestCase):
     """REQUIRED_APIS must equal what the two enabling sites enable.
 
@@ -6337,6 +6452,7 @@ class RunChecksTest(unittest.TestCase):
              mock.patch.object(checker, "check_post_merge_sync", return_value=checker.CheckResult("pm", True)), \
              mock.patch.object(checker, "check_forge_pieces", return_value=checker.CheckResult("fp", True)), \
              mock.patch.object(checker, "check_drift_audit_ingress", return_value=checker.CheckResult("di", True)), \
+             mock.patch.object(checker, "check_pool_install_reconcile", return_value=checker.CheckResult("pi", True)), \
              mock.patch.object(checker, "check_token_minter", return_value=checker.CheckResult("k", True)):
             results = checker.run_checks("kube-agents-evals-3")
         # IAM, Artifact Registry and the warm-cache readers all need the
@@ -6367,6 +6483,7 @@ class RunChecksTest(unittest.TestCase):
              mock.patch.object(checker, "check_post_merge_sync", return_value=checker.CheckResult("pm", True)), \
              mock.patch.object(checker, "check_forge_pieces", return_value=checker.CheckResult("fp", True)), \
              mock.patch.object(checker, "check_drift_audit_ingress", return_value=checker.CheckResult("di", True)), \
+             mock.patch.object(checker, "check_pool_install_reconcile", return_value=checker.CheckResult("pi", True)), \
              mock.patch.object(checker, "check_token_minter", return_value=checker.CheckResult("k", True)):
             results = checker.run_checks("kube-agents-evals-6")
         dependent = [c for c in results if c.name in
@@ -6384,7 +6501,7 @@ class ChecksSelectionTest(unittest.TestCase):
     def _mocks(self):
         return {
             name: mock.patch.object(checker, name, return_value=checker.CheckResult(name, True))
-            for name in ("check_codebase_mapping", "check_gke_and_state", "check_seeded_fleet_fixtures", "check_github_repo_and_app", "check_gitops_default_branch", "check_gitops_declaration", "check_gitops_workload_manifest", "check_gitlab_workload_manifest", "check_ledger_read_credential", "check_gemini_api_key", "check_post_merge_sync", "check_warm_cache_readers", "check_forge_pieces", "check_drift_audit_ingress")
+            for name in ("check_codebase_mapping", "check_gke_and_state", "check_seeded_fleet_fixtures", "check_github_repo_and_app", "check_gitops_default_branch", "check_gitops_declaration", "check_gitops_workload_manifest", "check_gitlab_workload_manifest", "check_ledger_read_credential", "check_gemini_api_key", "check_post_merge_sync", "check_warm_cache_readers", "check_forge_pieces", "check_drift_audit_ingress", "check_pool_install_reconcile", "check_pool_install_marker")
         }
 
     def test_parse_checks_orders_and_refuses_unknown_ids(self):
@@ -6410,7 +6527,7 @@ class ChecksSelectionTest(unittest.TestCase):
         # run_checks and verify_project used to each compute "every check", and
         # differed by the KMS half, so a --report's key set depended on whether
         # the toolchain check passed.
-        self.assertEqual(set(checker.DEFAULT_CHECKS), set(checker.CHECK_IDS) - {checker.CHECK_TOKEN_MINTER_KMS, checker.CHECK_GITLAB_WORKLOAD_MANIFEST, checker.CHECK_POST_MERGE_SYNC})
+        self.assertEqual(set(checker.DEFAULT_CHECKS), set(checker.CHECK_IDS) - {checker.CHECK_TOKEN_MINTER_KMS, checker.CHECK_GITLAB_WORKLOAD_MANIFEST, checker.CHECK_POST_MERGE_SYNC, checker.CHECK_POOL_INSTALL_RECONCILE, checker.CHECK_POOL_INSTALL_MARKER})
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "report.json"
             with mock.patch.object(checker, "check_toolchain", return_value=["gcloud has no active credential"]), mock.patch("builtins.print"):
@@ -6423,6 +6540,11 @@ class ChecksSelectionTest(unittest.TestCase):
 
     def test_only_the_selected_checks_run_and_the_default_is_every_check_once(self):
         mocks = self._mocks()
+        # Started here: the statement below is at Python's limit of nested blocks.
+        pool_install = mocks["check_pool_install_reconcile"].start()
+        self.addCleanup(mocks["check_pool_install_reconcile"].stop)
+        pool_marker = mocks["check_pool_install_marker"].start()
+        self.addCleanup(mocks["check_pool_install_marker"].stop)
         with mock.patch.object(checker, "check_project_and_apis", return_value=("123", checker.CheckResult("p", True))) as apis, \
              mock.patch.object(checker, "check_iam_and_service_accounts", return_value=checker.CheckResult("i", True)) as iam, \
              mock.patch.object(checker, "check_artifact_registry", return_value=checker.CheckResult("a", True)) as ar, \
@@ -6433,6 +6555,8 @@ class ChecksSelectionTest(unittest.TestCase):
              mock.patch.object(checker, "run_cmd", side_effect=AssertionError("a check ran a real command")):
             results = checker.run_checks("kube-agents-evals-3", checks=list(checker.POOL_STATE_CHECKS))
             drift_ingress.assert_called_once_with("kube-agents-evals-3")
+            pool_install.assert_called_once_with("kube-agents-evals-3")
+            pool_marker.assert_not_called()
             self.assertEqual(warm.call_count, 0, "the warm-cache check is not in the scan's set")
             branch.assert_called_once_with("kube-agents-evals-3")
             forge.assert_called_once_with("kube-agents-evals-3", "us-central1")
@@ -6444,7 +6568,7 @@ class ChecksSelectionTest(unittest.TestCase):
                 "kube-agents-evals-3", checker.DEFAULT_GITHUB_APP_ID, "us-central1", probe_app=False, key_version=checker.MINTER_APPS[0].key_version
             )
             everything = checker.run_checks("kube-agents-evals-3")
-            self.assertEqual([r.check_id for r in everything], [c for c in checker.CHECK_IDS if c not in (checker.CHECK_TOKEN_MINTER_KMS, checker.CHECK_GITLAB_WORKLOAD_MANIFEST, checker.CHECK_POST_MERGE_SYNC)])
+            self.assertEqual([r.check_id for r in everything], [c for c in checker.CHECK_IDS if c not in (checker.CHECK_TOKEN_MINTER_KMS, checker.CHECK_GITLAB_WORKLOAD_MANIFEST, checker.CHECK_POST_MERGE_SYNC, checker.CHECK_POOL_INSTALL_RECONCILE, checker.CHECK_POOL_INSTALL_MARKER)])
             self.assertEqual(
                 minter.call_args_list[-1],
                 mock.call("kube-agents-evals-3", checker.DEFAULT_GITHUB_APP_ID, "us-central1", key_version=checker.MINTER_APPS[0].key_version),
@@ -6552,6 +6676,7 @@ class ReportDocumentTest(unittest.TestCase):
              mock.patch.object(checker, "check_gemini_api_key", return_value=checker.CheckResult("gk", True)), \
              mock.patch.object(checker, "check_post_merge_sync", return_value=checker.CheckResult("pm", True)), \
              mock.patch.object(checker, "check_drift_audit_ingress", return_value=checker.CheckResult("di", True)), \
+             mock.patch.object(checker, "check_pool_install_reconcile", return_value=checker.CheckResult("pi", True)), \
              mock.patch.object(checker, "check_token_minter", return_value=checker.CheckResult("k", True)):
             results = checker.run_checks("kube-agents-evals-3", checks=list(checker.POOL_STATE_CHECKS), deadline=time.monotonic() + 60)
         self.assertEqual(iam.call_count, 1)
@@ -7785,7 +7910,235 @@ class DriftAuditIngressTest(unittest.TestCase):
         for role in checker.DRIFT_INGRESS_DETECTOR_ROLES:
             self.assertIn(f'"{role}"', module, role)
         provision = (root / "scripts" / "provision_ci_pool_project.sh").read_text()
-        self.assertIn('drift_pubsub_topic_publishers = ["${PROW_RUNNER_SA}", "${NIGHTLY_RUNNER_SA}"]', provision)
+        # The provisioner writes its tfvars from scripts/pool_install_inputs.py.
+        self.assertIn('python3 "${REPO_ROOT}/scripts/pool_install_inputs.py"', provision)
+        self.assertEqual(checker.pool_install_inputs.inputs("p")["drift_pubsub_topic_publishers"], list(checker.DRIFT_INGRESS_TOPIC_PUBLISHERS))
+
+
+class PoolInstallReconcileCheckTest(unittest.TestCase):
+    """check_pool_install_reconcile and check_pool_install_marker: the
+    reconciler's exact roles and the marker, each finding a warning on a
+    check that never fails."""
+
+    PROJECT = "kube-agents-evals-3"
+    NOW = 1_800_000_000.0
+
+    def _run(self, roles=None, marker="current", check="roles", changed_days_ago=10, policy_err=None, marker_err="ERROR: (gcloud.storage.cat) The following URLs matched no objects or files", conditional=()):
+        roles = checker.POOL_INSTALL_RECONCILER_ROLES if roles is None else roles
+        bindings = [{"role": role, "members": [checker.POOL_INSTALL_RECONCILER_MEMBER]} for role in sorted(roles)]
+        bindings.extend({"role": role, "members": [checker.POOL_INSTALL_RECONCILER_MEMBER], "condition": {"title": "until 2030"}} for role in conditional)
+        bindings.append({"role": "roles/owner", "members": ["user:someone@example.com"], "condition": {"title": "until 2030"}})
+        bindings.append({"role": "roles/editor", "members": ["user:someone@example.com"]})
+        if marker == "current":
+            marker = json.dumps({"schema_version": 1, "targets_hash": checker.pool_install_inputs.targets_hash(self.PROJECT)})
+
+        def run_cmd(cmd, *args, **kwargs):
+            if cmd[:3] == ["gcloud", "projects", "get-iam-policy"]:
+                return _fail(policy_err) if policy_err else _ok(json.dumps({"bindings": bindings}))
+            if cmd[:3] == ["gcloud", "storage", "cat"]:
+                self.assertEqual(cmd[3], f"gs://{self.PROJECT}-tf-state/full-install/applied.json")
+                return _fail(marker_err) if marker is None else _ok(marker)
+            if cmd[0] == "git":
+                pathspec = cmd[cmd.index("--") + 1:]
+                self.assertEqual(pathspec, checker.pool_install_inputs.tree_pathspecs(), "the grace clock reads the files the hash covers, and no other")
+                return _fail("not a git repository") if changed_days_ago is None else _ok(f"{int(self.NOW - changed_days_ago * 86400)}\n")
+            raise AssertionError(f"unexpected command: {cmd}")
+
+        with mock.patch.object(checker, "run_cmd", side_effect=run_cmd):
+            if check == "marker":
+                return checker.check_pool_install_marker(self.PROJECT, now=self.NOW)
+            return checker.check_pool_install_reconcile(self.PROJECT)
+
+    def test_the_listed_roles_and_a_current_marker_pass_clean(self):
+        for check, message in (("roles", "Reconciler roles as listed"), ("marker", "Marker current")):
+            result = self._run(check=check)
+            self.assertTrue(result.passed)
+            self.assertEqual((result.warnings, result.findings), ([], []))
+            self.assertEqual(result.message, message)
+            self.assertIs(result.read, True)
+
+    def test_each_check_makes_its_own_read_only(self):
+        seen = []
+
+        def run_cmd(cmd, *args, **kwargs):
+            seen.append(cmd[:3])
+            return _ok("{}")
+
+        with mock.patch.object(checker, "run_cmd", side_effect=run_cmd):
+            checker.check_pool_install_reconcile(self.PROJECT)
+            self.assertEqual(seen, [["gcloud", "projects", "get-iam-policy"]], "the scan's role check reads no object in the state bucket")
+
+    def test_a_missing_role_is_a_warning_with_its_grant_and_never_a_failure(self):
+        result = self._run(roles=checker.POOL_INSTALL_RECONCILER_ROLES - {"roles/pubsub.admin"})
+        self.assertTrue(result.passed, "the grants are made after this check merges, so it must not read as drift on every project")
+        self.assertEqual(
+            {f.id: f.repair for f in result.findings},
+            {"iam/pool-install-reconciler/missing/roles/pubsub.admin": checker._project_binding(self.PROJECT, checker.POOL_INSTALL_RECONCILER_MEMBER, "roles/pubsub.admin")},
+        )
+        self.assertEqual(len(result.warnings), 1)
+        self.assertNotIsInstance(result.warnings[0], checker.Unread)
+        self.assertEqual(checker.report_status(result), checker.REPORT_STATUS_PASS)
+
+    def test_no_grant_at_all_names_every_role_and_still_passes(self):
+        result = self._run(roles=set())
+        self.assertTrue(result.passed)
+        self.assertEqual({f.id for f in result.findings}, {f"iam/pool-install-reconciler/missing/{role}" for role in checker.POOL_INSTALL_RECONCILER_ROLES})
+
+    def test_an_extra_role_is_a_warning_with_its_removal(self):
+        result = self._run(roles=checker.POOL_INSTALL_RECONCILER_ROLES | {"roles/container.admin"})
+        self.assertTrue(result.passed)
+        self.assertEqual([f.id for f in result.findings], ["iam/pool-install-reconciler/extra/roles/container.admin"])
+        self.assertEqual(result.findings[0].repair, checker._project_binding(self.PROJECT, checker.POOL_INSTALL_RECONCILER_MEMBER, "roles/container.admin", remove=True))
+
+    def test_a_conditional_extra_role_is_a_warning_too(self):
+        result = self._run(conditional=["roles/owner"])
+        self.assertTrue(result.passed)
+        self.assertEqual([f.id for f in result.findings], ["iam/pool-install-reconciler/extra/roles/owner"])
+
+    def test_a_conditional_grant_of_a_listed_role_is_missing_and_not_extra(self):
+        result = self._run(roles=checker.POOL_INSTALL_RECONCILER_ROLES - {"roles/pubsub.admin"}, conditional=["roles/pubsub.admin"])
+        self.assertTrue(result.passed)
+        self.assertEqual([f.id for f in result.findings], ["iam/pool-install-reconciler/missing/roles/pubsub.admin"])
+
+    def test_a_missing_marker_warns_only_after_two_daily_passes(self):
+        fresh = self._run(check="marker", marker=None, changed_days_ago=1)
+        self.assertEqual((fresh.passed, fresh.warnings, fresh.findings), (True, [], []))
+        stale = self._run(check="marker", marker=None, changed_days_ago=3)
+        self.assertTrue(stale.passed)
+        self.assertEqual([f.id for f in stale.findings], [checker.FINDING_POOL_INSTALL_MARKER_MISSING])
+        unknown = self._run(check="marker", marker=None, changed_days_ago=None)
+        self.assertEqual([f.id for f in unknown.findings], [checker.FINDING_POOL_INSTALL_MARKER_MISSING], "git could not say when the targets changed")
+
+    def test_a_marker_behind_warns_only_after_two_daily_passes(self):
+        behind = json.dumps({"schema_version": 1, "targets_hash": "an older hash"})
+        self.assertEqual(self._run(check="marker", marker=behind, changed_days_ago=1).findings, [])
+        current = checker.pool_install_inputs.targets_hash(self.PROJECT)
+        no_schema = json.dumps({"targets_hash": current})
+        other_schema = json.dumps({"schema_version": 2, "targets_hash": current})
+        for body in (behind, "not json", "[]", no_schema, other_schema):
+            stale = self._run(check="marker", marker=body, changed_days_ago=3)
+            self.assertTrue(stale.passed)
+            self.assertEqual([f.id for f in stale.findings], [checker.FINDING_POOL_INSTALL_MARKER_BEHIND], body)
+
+    def test_a_refused_read_is_unread_and_not_a_finding(self):
+        for result in (
+            self._run(check="marker", marker=None, marker_err="ERROR: (gcloud.storage.cat) HTTPError 403: caller does not have storage.objects.get access"),
+            self._run(policy_err="ERROR: (gcloud.projects.get-iam-policy) PERMISSION_DENIED"),
+        ):
+            self.assertEqual(result.findings, [])
+            self.assertEqual([type(w) for w in result.warnings], [checker.Unread])
+            self.assertEqual((result.passed, result.message, result.read), (True, "Not checked", False))
+            self.assertEqual(checker.report_status(result), checker.REPORT_STATUS_UNCHECKED)
+
+    def test_the_marker_is_behind_once_a_tracked_install_file_changes(self):
+        # A marker written at another tree: a change inside a listed target.
+        old = checker.pool_install_inputs.targets_hash(self.PROJECT, tree="0" * 64)
+        self.assertNotEqual(old, checker.pool_install_inputs.targets_hash(self.PROJECT))
+        stale = self._run(check="marker", marker=json.dumps({"schema_version": 1, "targets_hash": old}), changed_days_ago=3)
+        self.assertEqual([f.id for f in stale.findings], [checker.FINDING_POOL_INSTALL_MARKER_BEHIND])
+        with mock.patch.object(checker.pool_install_inputs, "targets_hash", side_effect=checker.pool_install_inputs.TreeError("git ls-tree HEAD exited 128")):
+            unread = self._run(check="marker", marker=json.dumps({"schema_version": 1, "targets_hash": old}))
+        self.assertEqual((unread.passed, unread.message, unread.read, unread.findings), (True, "Not checked", False, []))
+        self.assertEqual([type(w) for w in unread.warnings], [checker.Unread])
+
+    def test_a_readme_only_commit_under_the_stack_does_not_move_the_clock(self):
+        inputs = checker.pool_install_inputs
+        stack = Path(inputs.STACK_SUBDIR)
+
+        def git(repo, *args, when=None):
+            env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.com", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.com")
+            if when is not None:
+                env.update(GIT_AUTHOR_DATE=f"{when} +0000", GIT_COMMITTER_DATE=f"{when} +0000")
+            subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, env=env)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / stack).mkdir(parents=True)
+            git(repo, "init", "-q")
+            (repo / stack / "main.tf").write_text("# stack\n")
+            (repo / stack / inputs.TARGETS_FILE_NAME).write_text("[]\n")
+            git(repo, "add", ".")
+            git(repo, "commit", "-q", "-m", "stack", when=1_700_000_000)
+            with mock.patch.object(inputs, "REPO_ROOT", repo), mock.patch.object(checker, "_ROOT", repo):
+                self.assertEqual(checker._pool_install_inputs_changed_at(), 1_700_000_000.0)
+                (repo / stack / "README.md").write_text("words\n")
+                git(repo, "add", ".")
+                git(repo, "commit", "-q", "-m", "readme", when=1_700_500_000)
+                self.assertEqual(checker._pool_install_inputs_changed_at(), 1_700_000_000.0, "a README is not in the hash, so it does not restart the grace")
+                (repo / stack / "main.tf").write_text("# stack, changed\n")
+                git(repo, "add", ".")
+                git(repo, "commit", "-q", "-m", "tf", when=1_700_900_000)
+                self.assertEqual(checker._pool_install_inputs_changed_at(), 1_700_900_000.0)
+                # A terraform test file is in no plan and not in the hash.
+                (repo / stack / "tftests").mkdir()
+                (repo / stack / "tftests" / "x.tftest.hcl").write_text("run {}\n")
+                git(repo, "add", ".")
+                git(repo, "commit", "-q", "-m", "tftest", when=1_701_000_000)
+                self.assertEqual(checker._pool_install_inputs_changed_at(), 1_700_900_000.0)
+                # A commit that only deletes a covered file moves the hash, and the clock.
+                (repo / stack / "extra.tf").write_text("# extra\n")
+                git(repo, "add", ".")
+                git(repo, "commit", "-q", "-m", "extra", when=1_701_100_000)
+                before = inputs.tree_hash(subprocess.run(["git", "-C", str(repo), *inputs.ls_tree_args("HEAD")], capture_output=True, text=True, check=True).stdout)
+                git(repo, "rm", "-q", str(stack / "extra.tf"))
+                git(repo, "commit", "-q", "-m", "delete only", when=1_701_200_000)
+                after = inputs.tree_hash(subprocess.run(["git", "-C", str(repo), *inputs.ls_tree_args("HEAD")], capture_output=True, text=True, check=True).stdout)
+                self.assertNotEqual(before, after)
+                self.assertEqual(checker._pool_install_inputs_changed_at(), 1_701_200_000.0, "a deletion-only commit restarts the grace")
+                (repo / stack / "README.md").write_text("more words\n")
+                git(repo, "add", ".")
+                git(repo, "commit", "-q", "-m", "readme again", when=1_701_300_000)
+                self.assertEqual(checker._pool_install_inputs_changed_at(), 1_701_200_000.0)
+            with mock.patch.object(checker, "_ROOT", repo / "absent"):
+                self.assertIsNone(checker._pool_install_inputs_changed_at(), "git cannot say")
+
+    def test_the_role_check_is_in_the_scan_and_the_marker_check_is_hand_run_only(self):
+        self.assertIn(checker.CHECK_POOL_INSTALL_RECONCILE, checker.POOL_STATE_CHECKS)
+        self.assertNotIn(checker.CHECK_POOL_INSTALL_MARKER, checker.POOL_STATE_CHECKS, "the scan's identity cannot read an object in the state bucket")
+        for check in (checker.CHECK_POOL_INSTALL_RECONCILE, checker.CHECK_POOL_INSTALL_MARKER):
+            self.assertNotIn(check, checker.DEFAULT_CHECKS)
+        self.assertEqual(checker.parse_checks("pool_install_reconcile,pool_install_marker"), ["pool_install_reconcile", "pool_install_marker"])
+
+    def test_the_marker_and_the_identity_are_the_reconciles(self):
+        script = (checker._ROOT / "hack" / "pool_install_reconcile.py").read_text()
+        self.assertIn('MARKER_OBJECT_TEMPLATE = "%s"' % checker.POOL_INSTALL_MARKER_OBJECT_TEMPLATE.replace("{project_id}", "{project}"), script)
+        self.assertIn('MARKER_KEY_HASH = "%s"' % checker.POOL_INSTALL_MARKER_HASH_KEY, script)
+        self.assertIn('MARKER_KEY_SCHEMA = "%s"' % checker.POOL_INSTALL_MARKER_SCHEMA_KEY, script)
+        self.assertIn("MARKER_SCHEMA_VERSION = %d" % checker.POOL_INSTALL_MARKER_SCHEMA_VERSION, script)
+        for path in checker.pool_install_inputs.TREE_PATHS:
+            self.assertTrue((checker._ROOT / path).exists(), path)
+
+
+class PoolInstallReconcilerRolesMatchGrantersTest(unittest.TestCase):
+    """POOL_INSTALL_RECONCILER_ROLES and its member must equal the provisioning loop and the runbook's block."""
+
+    _VAR = "POOL_INSTALL_RECONCILER_SA"
+
+    def _loop_roles(self, text, what):
+        loops = [m for m in re.finditer(r"for role in(.*?);\s*do(.*?)done", text, re.S) if self._VAR in m.group(2)]
+        self.assertEqual(len(loops), 1, f"expected exactly one pool install reconciler grant loop in {what}")
+        return set(re.findall(r"roles/[\w.]+", loops[0].group(1)))
+
+    def _bucket_grants(self, text):
+        self.assertRegex(text, rf'--member="\$\{{{self._VAR}\}}" \\?\s*--role={re.escape(checker.POOL_INSTALL_RECONCILER_BUCKET_LIST_ROLE)} \\?\s*--condition=None')
+        self.assertRegex(text, rf'--member="\$\{{{self._VAR}\}}" \\?\s*--role={re.escape(checker.POOL_INSTALL_RECONCILER_BUCKET_ROLE)} \\\s*--condition="expression=resource\.name\.startsWith\([^)]*/objects/{re.escape(checker.POOL_INSTALL_RECONCILER_STATE_PREFIX)}')
+
+    def test_matches_the_loop_the_provisioning_script_runs(self):
+        script = (checker._ROOT / "scripts" / "provision_ci_pool_project.sh").read_text()
+        self.assertEqual(self._loop_roles(script, "provision_ci_pool_project.sh"), checker.POOL_INSTALL_RECONCILER_ROLES)
+        self.assertEqual(re.search(rf'^{self._VAR}="([^"]+)"$', script, re.MULTILINE).group(1), checker.POOL_INSTALL_RECONCILER_MEMBER)
+        self._bucket_grants(script)
+
+    def test_matches_the_block_on_the_prerequisites_page(self):
+        page = (checker._ROOT / "docs" / "ci-pool-projects.md").read_text()
+        self.assertEqual(self._loop_roles(page, "docs/ci-pool-projects.md"), checker.POOL_INSTALL_RECONCILER_ROLES)
+        self._bucket_grants(page)
+
+    def test_the_identity_holds_no_cluster_api_or_secret_role(self):
+        for role in checker.POOL_INSTALL_RECONCILER_ROLES:
+            self.assertNotRegex(role, r"roles/(container\.(admin|developer|clusterAdmin)|secretmanager\.|owner|editor|resourcemanager\.projectIamAdmin)", role)
+        self.assertNotEqual(checker.POOL_INSTALL_RECONCILER_MEMBER, checker.FLEET_RECONCILER_MEMBER)
+        self.assertNotEqual(checker.POOL_INSTALL_RECONCILER_STATE_PREFIX, checker.FLEET_RECONCILER_STATE_PREFIX)
 
 
 if __name__ == "__main__":

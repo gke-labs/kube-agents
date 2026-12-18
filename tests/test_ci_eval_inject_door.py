@@ -28,6 +28,7 @@ import unittest
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 _CI_EVAL = _REPO_ROOT / "hack" / "ci-eval-pr.sh"
 _A2A_MANIFESTS = _REPO_ROOT / "k8s-operator" / "internal" / "controller" / "platformagent_a2a_manifests.go"
+_API_SECRET_NAMES = _REPO_ROOT / "k8s-operator" / "api" / "v1alpha1" / "operator_secret_names.go"
 _HARNESS = _REPO_ROOT / "bench" / "kube_agents_bench" / "harness.py"
 
 _SECTION = (r"^# 4\. Token & Model Configuration\n.*?", r"^export JUDGE_API_KEY=")
@@ -287,8 +288,14 @@ class EveryRunGoesThroughTheDoorTest(unittest.TestCase):
     def test_the_a2a_door_secret_names_are_the_operators_and_the_harnesss(self) -> None:
         c = constants()
         self.assertEqual(c["EVAL_A2A_DOOR_TOKEN_SECRET_SUFFIX"], "-a2a-door")
-        # The operator names the door's Secret with a2aDoorName.
-        self.assertIn('return agent.Name + "-a2a-door"', text(_A2A_MANIFESTS))
+        # The operator names the door's Secret with a2aDoorName, which builds the
+        # name from the one list of its Secret name forms in the API package.
+        self.assertIn("return agentv1alpha1.A2ADoorName(agent.Name)", text(_A2A_MANIFESTS))
+        self.assertRegex(
+            text(_API_SECRET_NAMES),
+            r"func A2ADoorName\(agentName string\) string\s*{\s*return agentName \+ a2aDoorNameSuffix",
+        )
+        self.assertRegex(text(_API_SECRET_NAMES), r'(?m)^\s*a2aDoorNameSuffix\s*=\s*"-a2a-door"')
         self.assertEqual(c["EVAL_A2A_DOOR_TOKEN_SECRET_KEY"], "token")
 
     def test_the_inject_tunnels_base_is_the_harnesss_variable_and_clear_of_the_api_range(self) -> None:
@@ -327,9 +334,19 @@ class EveryRunGoesThroughTheDoorTest(unittest.TestCase):
         self.assertEqual(consts["EVAL_INJECT_TOKEN_SECRET_SUFFIX"], python_constant("_INJECT_TOKEN_SECRET_SUFFIX"))
         self.assertEqual(consts["EVAL_INJECT_TOKEN_SECRET_KEY"], python_constant("_INJECT_TOKEN_SECRET_KEY"))
         self.assertEqual(consts["EVAL_INJECT_TOKEN_SECRET_KEY"], go_constant("a2aInjectTokenKey"))
+        # The operator builds the name from the one list of its Secret name forms
+        # in the API package.
         self.assertRegex(
             text(_A2A_MANIFESTS),
-            rf'func a2aInjectName\(.*\) string\s*{{\s*return agent\.Name \+ "{re.escape(consts["EVAL_INJECT_TOKEN_SECRET_SUFFIX"])}"',
+            r"func a2aInjectName\(.*\) string\s*{\s*return agentv1alpha1\.A2AInjectName\(agent\.Name\)",
+        )
+        self.assertRegex(
+            text(_API_SECRET_NAMES),
+            r"func A2AInjectName\(agentName string\) string\s*{\s*return agentName \+ a2aInjectNameSuffix",
+        )
+        self.assertRegex(
+            text(_API_SECRET_NAMES),
+            rf'(?m)^\s*a2aInjectNameSuffix\s*=\s*"{re.escape(consts["EVAL_INJECT_TOKEN_SECRET_SUFFIX"])}"',
         )
         # The harness reads the token from AGENT_INJECT_TOKEN and the switch from AGENT_TRANSPORT.
         harness = text(_HARNESS)

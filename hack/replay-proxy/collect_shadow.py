@@ -1192,7 +1192,9 @@ def make_publisher(args: argparse.Namespace, collector: "Collector"):
     return publish_cache.Publisher(keep_dir=args.keep_dir, verdicts_dir=args.verdicts_dir,
                                    bucket=args.publish_bucket, build=args.build, run=collector.run,
                                    env=GCLOUD_ENV, emit=collector.emit,
-                                   job=publish_cache.job_identity(args.job_name, args.forge, args.commit))
+                                   job=publish_cache.job_identity(args.job_name, args.forge, args.commit),
+                                   time_left=lambda: None if collector.deadline is None
+                                   else collector.deadline - collector.clock())
 
 
 def make_lane_report(args: argparse.Namespace) -> Optional[Callable[[str], Optional[str]]]:
