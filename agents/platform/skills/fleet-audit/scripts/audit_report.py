@@ -24651,9 +24651,11 @@ def _checkout_view(collect, vcs_client, root: Path, dest: Path) -> _CheckoutView
     as the broker's snapshot would be.
 
     A clone keeps what the snapshot leaves out: a link the snapshot will not
-    follow (`_link_target`), and a special file (a FIFO, a device). Each is
-    skipped without being opened. Its region follows `broker_mirror`'s rule:
-    a YAML-named entry under `clusters/<c>/` drops that cluster's YAML, a
+    follow (`_link_target`), a directory laid out as a bare repository (the
+    snapshot's own test, BARE_LAYOUT_SKIPPED), and a special file (a FIFO, a
+    device). Each is skipped without being opened. Its region follows
+    `broker_mirror`'s rule: a YAML-named entry or a bare layout under
+    `clusters/<c>/` drops that cluster's YAML, a
     link into a dropped file drops its own region too, and any entry left
     out withholds every release and namespace answer
     (MIRROR_RELEASES_WITHHELD_MARKER). A link inside the tree, or a chain of
@@ -24665,28 +24667,45 @@ def _checkout_view(collect, vcs_client, root: Path, dest: Path) -> _CheckoutView
     # Every link in the checkout, as the snapshot collects them before it
     # resolves any: whether a walk passes through one does not depend on order.
     every_link: list[Path] = []
+    # Links inside a bare-repository layout: never written, but still links
+    # another link's walk can pass through, as in the snapshot.
+    bare_links: list[Path] = []
+    bare: list[Path] = []
     for directory, subdirs, names in os.walk(root):
         here = Path(directory)
         for name in [name for name in subdirs if vcs_client._is_dotgit(name)]:
             # Packed objects, not manifests; workload_declarations skips them too.
             subdirs.remove(name)
+        # The snapshot's test for a directory git would discover as a bare
+        # repository (`_check_snapshot_members`): it skips every entry in it.
+        held = {vcs_client._fold(name) for name in (*subdirs, *names)}
+        in_bare = any(here == layout or layout in here.parents for layout in bare)
+        if not in_bare and vcs_client.GIT_DIR_HEAD in held and (
+            {vcs_client.GIT_DIR_OBJECTS, vcs_client.GIT_DIR_REFS} <= held or vcs_client.GIT_DIR_COMMONDIR in held
+        ):
+            bare.append(here)
+            left_out[here.relative_to(root).as_posix()] = vcs_client.BARE_LAYOUT_SKIPPED
+            in_bare = True
         for name in list(subdirs):
             if (here / name).is_symlink():
                 # os.walk does not enter it.
                 subdirs.remove(name)
-                every_link.append(here / name)
+                (bare_links if in_bare else every_link).append(here / name)
         for name in names:
             path = here / name
             relative = path.relative_to(root).as_posix()
             mode = path.lstat().st_mode
-            if stat.S_ISLNK(mode):
+            if in_bare:
+                if stat.S_ISLNK(mode):
+                    bare_links.append(path)
+            elif stat.S_ISLNK(mode):
                 every_link.append(path)
             elif collect._mirrored(name):
                 if stat.S_ISREG(mode):
                     files[relative] = relative
                 else:
                     left_out[relative] = WORKSPACE_SPECIAL_REASON
-    link_names = {path.relative_to(root).as_posix() for path in every_link}
+    link_names = {path.relative_to(root).as_posix() for path in (*every_link, *bare_links)}
     targets: dict[str, str] = {}
     for path in every_link:
         relative = path.relative_to(root).as_posix()
@@ -24720,7 +24739,12 @@ def _checkout_view(collect, vcs_client, root: Path, dest: Path) -> _CheckoutView
             left_out[relative] = WORKSPACE_SPECIAL_REASON
         else:
             links[relative] = chain
-    withheld = {relative for relative in left_out if collect._mirrored(relative)}
+    # A YAML-named entry or a bare layout could each have held a declaration (`broker_mirror`).
+    withheld = {
+        relative
+        for relative, reason in left_out.items()
+        if collect._mirrored(relative) or reason == vcs_client.BARE_LAYOUT_SKIPPED
+    }
     clusters = {collect._cluster_tree(f"{relative}/-") for relative in withheld} - {None}
     while True:
         # A hop the mirror drops: one left out, or a YAML-named one in a dropped cluster.
@@ -24742,8 +24766,9 @@ def _checkout_view(collect, vcs_client, root: Path, dest: Path) -> _CheckoutView
     kept = {relative: source for relative, source in kept.items() if collect._cluster_tree(relative) not in clusters}
     gaps = []
     for relative in sorted(left_out):
-        # A YAML-named entry (a dropped link into a dropped file is one) costs its cluster's tree.
-        region = collect._cluster_tree(f"{relative}/-") if collect._mirrored(relative) else None
+        # A YAML-named entry (a dropped link into a dropped file is one) or a
+        # bare layout costs its cluster's tree.
+        region = collect._cluster_tree(f"{relative}/-") if collect._mirrored(relative) or relative in withheld else None
         # Repository names go out quoted (JSON): a file name can hold a newline,
         # which unquoted would forge a line of stdout, such as a checkout path.
         costs = [f"no candidate on cluster {json.dumps(region)} will carry a declaration"] if region else []

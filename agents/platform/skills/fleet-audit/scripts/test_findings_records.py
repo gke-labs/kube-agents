@@ -543,6 +543,37 @@ class RecordsTest(unittest.TestCase):
                 self.assertIsNone(located["Deployment/api@acme-prod/us-east1/prod-a"])
                 self.assertIn("declaration", located["Deployment/api@acme-prod/us-east1/prod-b"])
 
+    def bare_fixture(self, root):
+        """A directory laid out as a bare repository under prod-a, holding YAML."""
+        bare = root / "clusters/prod-a/fixture"
+        (bare / "objects").mkdir(parents=True)
+        (bare / "refs").mkdir()
+        (bare / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+        (bare / "objects/other.yaml").write_text(
+            "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: other\n  namespace: payments\n", encoding="utf-8")
+
+    def test_a_bare_repository_layout_is_left_out_and_costs_its_cluster(self):
+        rc, located, stdout, err, _ = self.assemble_over(self.bare_fixture)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(stdout.splitlines(), [
+            'no candidate will carry a declaration: "clusters/prod-a/fixture" was left out of the index '
+            f"({vcs_client.BARE_LAYOUT_SKIPPED}); no candidate on cluster \"prod-a\" will carry a declaration, "
+            "and no candidate will carry a namespace_directory"])
+        self.assertIsNone(located["Deployment/api@acme-prod/us-east1/prod-a"])
+        self.assertEqual(located["Deployment/api@acme-prod/us-east1/prod-b"], {
+            "declaration": {"path": "clusters/prod-b/web/deploy.yaml", "directory": "clusters/prod-b/web"}})
+
+    def test_a_link_into_a_bare_repository_layout_costs_its_own_cluster(self):
+        def extra(root):
+            self.bare_fixture(root)
+            (root / "clusters/prod-b/web/other.yaml").symlink_to("../../prod-a/fixture/objects/other.yaml")
+
+        rc, located, stdout, err, _ = self.assemble_over(extra)
+        self.assertEqual(rc, 0, err)
+        self.assertIn('"clusters/prod-b/web/other.yaml" was left out of the index (a link to a file the index dropped); '
+                      'no candidate on cluster "prod-b" will carry a declaration', stdout)
+        self.assertEqual(set(located.values()), {None})
+
     def test_a_link_to_a_link_inside_the_checkout_is_read_as_the_file_at_its_end(self):
         """The snapshot keeps a link whose last component is another link, as a clone does."""
         def extra(root):
