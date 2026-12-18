@@ -132,6 +132,17 @@ type SessionRecord struct {
 	Addressee    string    `json:"addressee"`
 	Kind         string    `json:"kind"`
 	LastActivity time.Time `json:"lastActivity"`
+	// PrevActivity is LastActivity as it stood before an update moved it
+	// into a later UTC hour (touch), zero before any such update and on a
+	// record written by a gateway without the field. With it the console
+	// read route's chats op knows a direct conversation's last activity
+	// before the current hour even once it is active again this hour
+	// (consoleChatBeforeHour).
+	PrevActivity time.Time `json:"prevActivity,omitzero"`
+	// CreatedAt is when the record was first written (mintSession), carried
+	// by "/new" (keepOptIn); zero on a record from before the field. The
+	// chats op counts a direct conversation only from the hour after it.
+	CreatedAt time.Time `json:"createdAt,omitzero"`
 	// LastUserMessage is when someone in the conversation last wrote to it:
 	// every verified turn, and nothing an executor or the gateway does. It
 	// is the idle clock the reap and the cap eviction read (idleSince),
@@ -381,6 +392,16 @@ func (r *TriggerRunRequest) apply(s lib.TriggerSubmit) lib.TriggerSubmit {
 	s.ActiveDeadlineSeconds, s.MaxTurns = r.ActiveDeadlineSeconds, r.MaxTurns
 	s.Trigger.Stream = r.Stream
 	return s
+}
+
+// touch sets LastActivity to now, keeping the old value in PrevActivity
+// when now is in a later UTC hour than it.
+func (rec *SessionRecord) touch(now time.Time) {
+	now = now.UTC()
+	if !rec.LastActivity.IsZero() && now.Truncate(time.Hour).After(rec.LastActivity.UTC().Truncate(time.Hour)) {
+		rec.PrevActivity = rec.LastActivity
+	}
+	rec.LastActivity = now
 }
 
 // idleSince is when the conversation went quiet: its last user message, or,

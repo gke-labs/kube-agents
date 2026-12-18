@@ -763,39 +763,112 @@ func TestADirectChatRowsIDChangesDaily(t *testing.T) {
 	}
 }
 
-// The aggregate direct row counts only conversations last active before the
-// current UTC hour began: a DM started at 14:37 moves neither its count nor
-// its time until 15:00, so a poller learns of it nothing finer than the
-// hour.
-func TestTheDirectAggregateWaitsForTheHourToTurn(t *testing.T) {
-	old := &SessionRecord{Key: "slack:D1/1", Kind: "dm", LastActivity: time.Date(2026, 12, 18, 13, 10, 0, 0, time.UTC)}
-	fresh := &SessionRecord{Key: "slack:D2/1", Kind: "dm", LastActivity: time.Date(2026, 12, 18, 14, 37, 12, 0, time.UTC)}
-	aggregate := func(now time.Time) (lib.ConsoleChat, bool) {
-		for _, c := range consoleChats(crPS, []*SessionRecord{old, fresh}, 0, now).Chats {
-			if c.ID == consoleChatHash(crPS, "console-chat-direct:slack") {
-				return c, true
-			}
-		}
-		return lib.ConsoleChat{}, false
-	}
-	hour13 := time.Date(2026, 12, 18, 13, 0, 0, 0, time.UTC)
-	for _, now := range []time.Time{
-		time.Date(2026, 12, 18, 14, 36, 0, 0, time.UTC),
-		time.Date(2026, 12, 18, 14, 37, 13, 0, time.UTC),
-		time.Date(2026, 12, 18, 14, 59, 59, 0, time.UTC),
-	} {
-		c, ok := aggregate(now)
-		if !ok || c.Count != 1 || !c.LastActivity.Equal(hour13) {
-			t.Errorf("at %v: %+v (found %v), want count 1, latest 13:00", now.Format("15:04:05"), c, ok)
+// directAggregate is the slack aggregate direct row among recs at now.
+func directAggregate(recs []*SessionRecord, now time.Time) (lib.ConsoleChat, bool) {
+	for _, c := range consoleChats(crPS, recs, 0, now).Chats {
+		if c.ID == consoleChatHash(crPS, "console-chat-direct:slack") {
+			return c, true
 		}
 	}
-	c, ok := aggregate(time.Date(2026, 12, 18, 15, 0, 0, 0, time.UTC))
-	if !ok || c.Count != 2 || !c.LastActivity.Equal(hour13.Add(time.Hour)) {
-		t.Errorf("at 15:00: %+v (found %v), want count 2, latest 14:00", c, ok)
+	return lib.ConsoleChat{}, false
+}
+
+// within is every time from..to a poller might ask at, to the second.
+func within(from, to time.Time) []time.Time {
+	out := []time.Time{from}
+	for t := from.Truncate(time.Minute).Add(time.Minute); t.Before(to); t = t.Add(time.Minute) {
+		out = append(out, t)
 	}
-	// With every direct conversation active this hour, there is no row yet.
-	if _, ok := aggregate(time.Date(2026, 12, 18, 13, 30, 0, 0, time.UTC)); ok {
-		t.Error("at 13:30 the 13:10 DM already has an aggregate row")
+	return append(out, to)
+}
+
+// The aggregate direct row is a snapshot at the start of the current UTC
+// hour: a DM started at 14:37 moves neither its count nor its time until
+// 15:00, so a poller learns of it nothing finer than the hour.
+func TestANewDMChangesNoAggregateUntilTheHourTurns(t *testing.T) {
+	day := func(h, m, s int) time.Time { return time.Date(2026, 12, 18, h, m, s, 0, time.UTC) }
+	old := &SessionRecord{Key: "slack:D1/1", Kind: "dm", CreatedAt: day(8, 0, 0)}
+	old.touch(day(13, 10, 0))
+	recs := []*SessionRecord{old}
+	check := func(now time.Time, count int, latest time.Time) {
+		t.Helper()
+		c, ok := directAggregate(recs, now)
+		if !ok || c.Count != count || !c.LastActivity.Equal(latest) {
+			t.Errorf("at %v: %+v (found %v), want count %d, latest %v", now.Format("15:04:05"), c, ok, count, latest.Format("15:04"))
+		}
+	}
+	check(day(14, 36, 0), 1, day(13, 0, 0))
+	// The new DM's record, as mintSession writes it, and its turns.
+	fresh := &SessionRecord{Key: "slack:D2/1", Kind: "dm", LastActivity: day(14, 37, 12)}
+	fresh.CreatedAt = fresh.LastActivity
+	recs = append(recs, fresh)
+	for _, now := range within(day(14, 37, 13), day(14, 59, 59)) {
+		if now.Minute() == 50 {
+			fresh.touch(now)
+		}
+		check(now, 1, day(13, 0, 0))
+	}
+	check(day(15, 0, 0), 2, day(14, 0, 0))
+}
+
+// A DM counted since before the hour that is active again at 14:37 keeps
+// the count and the 09:00 it had until 15:00, then shows 14:00.
+func TestAReturningDMChangesNoAggregateUntilTheHourTurns(t *testing.T) {
+	day := func(h, m, s int) time.Time { return time.Date(2026, 12, 18, h, m, s, 0, time.UTC) }
+	rec := &SessionRecord{Key: "slack:D1/1", Kind: "dm", CreatedAt: day(8, 0, 0)}
+	rec.touch(day(9, 20, 0))
+	recs := []*SessionRecord{rec}
+	if c, ok := directAggregate(recs, day(14, 30, 0)); !ok || c.Count != 1 || !c.LastActivity.Equal(day(9, 0, 0)) {
+		t.Fatalf("before the turn: %+v (found %v), want count 1, latest 09:00", c, ok)
+	}
+	rec.touch(day(14, 37, 0))
+	for _, now := range within(day(14, 37, 0), day(14, 59, 59)) {
+		if now.Minute() == 45 {
+			rec.touch(now)
+		}
+		if c, ok := directAggregate(recs, now); !ok || c.Count != 1 || !c.LastActivity.Equal(day(9, 0, 0)) {
+			t.Errorf("at %v: %+v (found %v), want count 1, latest 09:00", now.Format("15:04:05"), c, ok)
+		}
+	}
+	if c, ok := directAggregate(recs, day(15, 0, 0)); !ok || c.Count != 1 || !c.LastActivity.Equal(day(14, 0, 0)) {
+		t.Errorf("at 15:00: %+v (found %v), want count 1, latest 14:00", c, ok)
+	}
+}
+
+// A record without the snapshot fields (from before them, or rewritten by a
+// gateway rolled back to one without them) active this hour still counts,
+// and gives the latest time nothing.
+func TestARecordWithoutTheSnapshotFieldsCountsWithNoTime(t *testing.T) {
+	day := func(h, m int) time.Time { return time.Date(2026, 12, 18, h, m, 0, 0, time.UTC) }
+	bare := &SessionRecord{Key: "slack:D1/1", Kind: "dm", LastActivity: day(14, 37)}
+	c, ok := directAggregate([]*SessionRecord{bare}, day(14, 40))
+	if !ok || c.Count != 1 || !c.LastActivity.IsZero() {
+		t.Errorf("alone: %+v (found %v), want count 1 and no time", c, ok)
+	}
+	other := &SessionRecord{Key: "slack:D2/1", Kind: "dm", CreatedAt: day(8, 0), LastActivity: day(11, 5)}
+	c, ok = directAggregate([]*SessionRecord{bare, other}, day(14, 40))
+	if !ok || c.Count != 2 || !c.LastActivity.Equal(day(11, 0)) {
+		t.Errorf("beside a DM last active at 11:05: %+v (found %v), want count 2, latest 11:00", c, ok)
+	}
+}
+
+// touch keeps the activity an update moves into a later hour, and not one
+// within the same hour.
+func TestTouchKeepsTheActivityOfAnEarlierHour(t *testing.T) {
+	day := func(h, m int) time.Time { return time.Date(2026, 12, 18, h, m, 0, 0, time.UTC) }
+	rec := &SessionRecord{}
+	rec.touch(day(9, 20))
+	if !rec.PrevActivity.IsZero() {
+		t.Fatalf("the first touch kept %v", rec.PrevActivity)
+	}
+	rec.touch(day(9, 50))
+	if !rec.PrevActivity.IsZero() || !rec.LastActivity.Equal(day(9, 50)) {
+		t.Fatalf("a touch within the hour: %+v", rec)
+	}
+	rec.touch(day(14, 37))
+	rec.touch(day(14, 55))
+	if !rec.PrevActivity.Equal(day(9, 50)) || !rec.LastActivity.Equal(day(14, 55)) {
+		t.Fatalf("after 14:37 and 14:55: prev %v last %v, want 09:50 and 14:55", rec.PrevActivity, rec.LastActivity)
 	}
 }
 
@@ -900,5 +973,24 @@ func TestAChannelMadePrivateHidesEveryThreadsTitle(t *testing.T) {
 	place(again, "channel", "C7", "300.1", t0.Add(2*time.Minute))
 	if got := titleOf(append(recs, again), old); got != old.Title {
 		t.Errorf("after C7 opened again, its old thread lists %q", got)
+	}
+}
+
+// The first write of a conversation's record stamps when it was created,
+// which later turns don't move.
+func TestAMintedRecordCarriesItsCreationTime(t *testing.T) {
+	t.Parallel()
+	r := startRig(t)
+	before := time.Now().UTC()
+	r.adapter.inbox <- InboundMessage{Conversation: "discord:@me/dm-created", Kind: "dm", AuthorID: "1001", MessageID: "m-c1", Text: "hello"}
+	rec := waitForRecord(t, r, "discord:@me/dm-created", "the minted record", func(rec *SessionRecord) bool { return len(rec.Tasks) == 1 })
+	if rec.CreatedAt.Before(before) || rec.CreatedAt.After(rec.LastActivity) {
+		t.Fatalf("created %v, want from %v to its last activity %v", rec.CreatedAt, before, rec.LastActivity)
+	}
+	created, first := rec.CreatedAt, rec.LastUserMessage
+	r.adapter.inbox <- InboundMessage{Conversation: "discord:@me/dm-created", Kind: "dm", AuthorID: "1001", MessageID: "m-c2", Text: "again"}
+	rec = waitForRecord(t, r, "discord:@me/dm-created", "the second message", func(rec *SessionRecord) bool { return rec.LastUserMessage.After(first) })
+	if !rec.CreatedAt.Equal(created) {
+		t.Errorf("a later turn moved the creation time from %v to %v", created, rec.CreatedAt)
 	}
 }

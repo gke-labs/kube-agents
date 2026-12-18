@@ -267,7 +267,9 @@ func (g *Gateway) startFresh(ctx context.Context, rec *SessionRecord, promptID s
 // next message's mint would not put back: a "/session" opt-in where the default
 // route is not the session route, and a console conversation's owner (#9208),
 // whatever the route. The fresh record carries those, the conversation's kind
-// and where its adapter placed it (Channel, Open, OpenAt, GroupDM), and a new context,
+// and where its adapter placed it (Channel, Open, OpenAt, GroupDM), its
+// creation and activity times (CreatedAt, PrevActivity, LastActivity
+// touched now), and a new context,
 // and nothing else: not its title, which the next qualifying ask sets again.
 // Without an owner kept, the next verified turn on the key, by anyone, would
 // own it. A record a racing message minted first is left as it is.
@@ -285,9 +287,12 @@ func (g *Gateway) keepOptIn(ctx context.Context, old *SessionRecord) {
 		Open:         old.Open,
 		OpenAt:       old.OpenAt,
 		GroupDM:      old.GroupDM,
-		LastActivity: time.Now().UTC(),
+		LastActivity: old.LastActivity,
+		PrevActivity: old.PrevActivity,
+		CreatedAt:    old.CreatedAt,
 		Owner:        old.Owner,
 	}
+	rec.touch(time.Now())
 	switch {
 	case keepRoute:
 		rec.Addressee, rec.SessionRouted, rec.Profile = old.Addressee, true, old.Profile
@@ -2010,7 +2015,7 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 		}
 		g.takeConsoleReply(rec, msg, !hadOwner && rec.Owner != nil)
 	}
-	rec.LastActivity = time.Now().UTC()
+	rec.touch(time.Now())
 	rec.LastUserMessage = rec.LastActivity
 	noteChannel(rec, msg)
 
@@ -2839,7 +2844,7 @@ func (g *Gateway) healActiveTask(ctx context.Context, rec *SessionRecord) {
 		// healed thread went quiet the moment its lost answer was posted.
 		if healedSource == TerminalFromExecutor {
 			now := time.Now().UTC()
-			rec.LastActivity = now
+			rec.touch(now)
 			rec.LastTaskActivity = now
 		}
 		// A child's terminal found on the stream wakes the session as the
@@ -4461,6 +4466,7 @@ func (g *Gateway) mintSession(ctx context.Context, msg InboundMessage) (*Session
 		Kind:         msg.Kind,
 		LastActivity: time.Now().UTC(),
 	}
+	rec.CreatedAt = rec.LastActivity
 	// The W4 switch: with spawning armed and the route set to "session",
 	// the conversation gets its own executor. The bus session name is
 	// minted per incarnation (spawn time), not here — reaping and

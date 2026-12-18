@@ -222,11 +222,16 @@ func TestKeepOptInCarriesTheChannelMarks(t *testing.T) {
 	r := startRig(t)
 	ctx := context.Background()
 	openAt := time.Date(2026, 12, 18, 9, 0, 0, 0, time.UTC)
-	old := &SessionRecord{Key: "slack:C9/1", Kind: "group", Channel: true, Open: true, OpenAt: openAt, Title: "old title", SessionRouted: true, Addressee: "chat-abc", Profile: sessionProfile}
+	created, last := openAt.Add(-48*time.Hour), openAt.Add(-24*time.Hour)
+	old := &SessionRecord{Key: "slack:C9/1", Kind: "group", Channel: true, Open: true, OpenAt: openAt, Title: "old title", SessionRouted: true, Addressee: "chat-abc", Profile: sessionProfile,
+		CreatedAt: created, LastActivity: last}
 	r.g.keepOptIn(ctx, old)
 	rec, err := r.g.reg.Get(ctx, old.Key)
 	if err != nil || rec == nil {
 		t.Fatalf("the kept record: %v %v", rec, err)
+	}
+	if !rec.CreatedAt.Equal(created) || !rec.PrevActivity.Equal(last) || !rec.LastActivity.After(last) {
+		t.Errorf("kept record: created %v, prev %v, last %v; want its creation kept and its last activity as the previous", rec.CreatedAt, rec.PrevActivity, rec.LastActivity)
 	}
 	if !rec.Channel || !rec.Open || !rec.OpenAt.Equal(openAt) || rec.Title != "" {
 		t.Errorf("kept record: channel %v open %v at %v, title %q, want the marks, their time and no title", rec.Channel, rec.Open, rec.OpenAt, rec.Title)

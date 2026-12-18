@@ -60,12 +60,13 @@ const (
 // conversations (DMs, and group DMs an adapter placed as such), until that
 // is decided. On, the default, they get no rows of their own: one row per
 // backend says how many there are (Count) and when the latest was active, to
-// the hour, under an id fixed per backend. Both are taken only over direct
-// conversations last active before the start of the current UTC hour, so a
-// new DM shows only once the hour has turned and a poller learns of it
-// nothing finer than the hour; the cut of the time alone would not do that,
-// since the count moves the minute a DM starts. A conversation active again
-// this hour leaves the aggregate until the hour turns. Off, each gets its
+// the hour, under an id fixed per backend. Both are a snapshot at the start
+// of the current UTC hour, so neither changes between hour boundaries: the
+// count is of direct conversations created before it (SessionRecord.CreatedAt;
+// one from before that field counts), and the time is the latest activity
+// any had before it (consoleChatBeforeHour). A new DM, or a new turn in an
+// old one, shows only once the hour turns, and a poller learns of it nothing
+// finer than the hour. Off, each gets its
 // own row with an id that changes daily and its last activity to the UTC
 // day; such rows can still be followed from one day to the next by their
 // times.
@@ -287,7 +288,7 @@ func consoleChats(ps *Pseudonymizer, recs []*SessionRecord, limit int, now time.
 // (chatTitledAt) and its channel, as the newest placing turn in any of the
 // channel's threads saw it, is open too (chatChannelStates). Direct
 // conversations (consoleChatDirect) are listed as aggregateDirect says; the
-// aggregate counts only those last active before the hour now is in. A
+// aggregate is the snapshot at the start of the hour now is in. A
 // conversation no adapter placed (neither a channel nor known direct: a
 // record from before the marks, say) is in no row and no count until a turn
 // places it. No row carries anything else of a record: no key, no
@@ -311,7 +312,7 @@ func consoleChatsAt(ps *Pseudonymizer, recs []*SessionRecord, limit int, now tim
 					LastActivity: rec.LastActivity.UTC().Truncate(consoleChatDirectPrecision)})
 				continue
 			}
-			if !rec.LastActivity.Before(hour) {
+			if !rec.CreatedAt.IsZero() && !rec.CreatedAt.Before(hour) {
 				continue
 			}
 			agg := direct[backend]
@@ -320,8 +321,10 @@ func consoleChatsAt(ps *Pseudonymizer, recs []*SessionRecord, limit int, now tim
 				direct[backend] = agg
 			}
 			agg.Count++
-			if t := rec.LastActivity.UTC().Truncate(consoleChatAggregatePrecision); t.After(agg.LastActivity) {
-				agg.LastActivity = t
+			if before := consoleChatBeforeHour(rec, hour); !before.IsZero() {
+				if t := before.UTC().Truncate(consoleChatAggregatePrecision); t.After(agg.LastActivity) {
+					agg.LastActivity = t
+				}
 			}
 			continue
 		}
@@ -359,6 +362,21 @@ func consoleChatsAt(ps *Pseudonymizer, recs []*SessionRecord, limit int, now tim
 // neither this nor a channel's, and is not listed.
 func consoleChatDirect(rec *SessionRecord) bool {
 	return rec.Kind == sessionKindDM || (rec.GroupDM && !rec.Channel)
+}
+
+// consoleChatBeforeHour is rec's last activity before hour, the start of
+// the current UTC hour: LastActivity when it is before hour, else the
+// activity an update moving it into a later hour kept (PrevActivity), or
+// zero for none known. A record whose PrevActivity a gateway without the
+// field dropped gives none: it still counts, with no time.
+func consoleChatBeforeHour(rec *SessionRecord, hour time.Time) time.Time {
+	if rec.LastActivity.Before(hour) {
+		return rec.LastActivity
+	}
+	if rec.PrevActivity.Before(hour) {
+		return rec.PrevActivity
+	}
+	return time.Time{}
 }
 
 // consoleChatRowID is a conversation's own id in the chats op: the hex of an
