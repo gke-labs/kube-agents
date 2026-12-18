@@ -724,6 +724,11 @@ type TaskRef struct {
 	// no line to close at 🛑, so its terminal posts its one "🛑 canceled"
 	// (relayTerminal). Entries written before it read false, as before.
 	Lineless bool `json:"lineless,omitempty"`
+	// SessionLine marks a session turn that keeps its rolling line on a
+	// backend that shows task status itself (sessionTurnKeepsLine): the
+	// line shows the turn's state alone and ends on the end's glyph
+	// (fixedStatusLine). Recorded at start, so the relay never re-derives it.
+	SessionLine bool `json:"sessionLine,omitempty"`
 	// LineNote is the task's "(delegated to <addressee>)" note, kept on
 	// the entry so a batch child, an ending parent (relayTerminal), or a
 	// profile parent restored after its child ends (deliverChildResult)
