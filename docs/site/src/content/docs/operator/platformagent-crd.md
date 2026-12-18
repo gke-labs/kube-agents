@@ -1886,6 +1886,8 @@ A mark does not go back to `checked`. To use an `unchecked` entry, remove it, wa
 
 A rollback to a release before this field applies the older CRD, and the first write of the `PlatformAgent` under it drops the stored list and the operator's record. After the next upgrade, remove each entry that is in the list, and set it again after `status.unattendedWrites.settled` is true.
 
+A second admission policy, `kube-agents-unattended-writes-record`, holds the operator's record where the chart installs it. It refuses a status write of an account other than the operator's that adds, changes or removes `status.unattendedWrites`. The operator does not read this second policy; [its section](/kube-agents/reference/security-and-iam/#the-admission-policy-on-the-unattended-writes-list) says what it leaves out.
+
 ## `spec.integration`
 
 Enables external integrations. Only the enabled ones need to be present.
@@ -2121,7 +2123,11 @@ The API server refuses another `name` or `site`: the host that gets the credenti
 
 `credentialsRef` may not name the Secret of a forge's `credentialsRef`. It may not name a Secret whose name ends with `-a2a-nats-creds`, `-a2a-nats-config`, `-a2a-callout-keys`, `-a2a-nats-tls`, `-a2a-nats-ca`, `-a2a-task-signing-key`, `-a2a-session-signing-key`, `-a2a-cap-signing-key`, `-a2a-mcp-token`, `-a2a-inject`, `-a2a-door`, `-kube-proxy-tls`, `-credential-proxy-control` or `-profile-identities`. Nor may it name `litellm-caller-keys`, or a Secret of the form `<name>-inference-key-<class>` or `<name>-bus-run-<run>`. The operator writes its credential Secrets under these name forms: the A2A bus Secrets, the tokens of the A2A MCP server and the two A2A doors, the kube-proxy's serving key, the broker's control token, and the inference gateway's caller keys. `<name>-profile-identities` is the Secret with the profile identity map, which the credential broker and `kube-proxy` mount. `<name>-bus-run-<run>` is the Secret of a bus migration run.
 
-A Secret of your own with such a name is refused too. The admission webhook refuses such an item. On an install without the webhook the operator leaves the item out, mounts nothing for it, and writes an `IntegrationWarning` Event on the resource.
+A Secret of your own with such a name is refused too.
+
+`credentialsRef` may name the shared credentials Secret `platform-agent-secrets`, so you can keep the key of an external MCP server there. It may not name one of the keys that the chart and the operator use in that Secret: `API_SERVER_KEY`, `SESSION_KV_API_KEY`, `SESSION_KV_SALT`, `SANDBOX_SSH_PRIVATE_KEY`, `SANDBOX_SSH_PUBLIC_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENAI_API_KEY`, `OPENAI_COMPATIBLE_API_KEY`, `SLACK_BOT_TOKEN`, `SLACK_APP_TOKEN`, `TEAMS_APP_ID` and `TEAMS_APP_PASSWORD`. The rule reads that Secret by its default name: it does not cover a shared credentials Secret that an install renders under another name.
+
+The admission webhook refuses an item that one of these rules names. On an install without the webhook the operator leaves the item out, mounts nothing for it, and writes an `IntegrationWarning` Event on the resource.
 
 The operator mounts the one key into the stateful credential broker's pod only, at `/var/run/kube-agents/external-mcp-credentials/<name>/credential`. It also gives that broker the list of the servers that are on, in the file that `EXTERNAL_MCP_SERVERS_CONFIG` names. The broker's exec tier, the agent's pod and the shell sandbox get neither. The mount is optional, so a Secret that does not exist yet does not stop the broker, and a change of the Secret needs no restart.
 
