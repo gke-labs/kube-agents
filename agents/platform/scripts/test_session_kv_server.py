@@ -17794,6 +17794,36 @@ class TestTriageGate(unittest.TestCase):
         with closing_db() as conn:
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM intercepted_events WHERE workload = 'typed-svc'").fetchone()[0], 0)
 
+    def test_a_row_whose_every_later_write_fails_is_still_one_the_gate_finds(self):
+        # Contention from the row's insert on: every later write of the call
+        # fails, the release included. The row must still be one the replay and
+        # the sweep find, not an anchor with no gate state that folds the retry.
+        real_connect = sqlite3.connect
+        inserted = []
+
+        def connect(*args, **kwargs):
+            if inserted:
+                raise sqlite3.OperationalError("database is locked")
+            conn = real_connect(*args, **kwargs)
+            conn.set_trace_callback(
+                lambda q: inserted.append(q) if q.lstrip().upper().startswith("INSERT INTO INTERCEPTED_EVENTS") else None
+            )
+            return conn
+
+        payload = self._event(name="locked-svc")
+        with patch.object(session_kv_server.sqlite3, "connect", side_effect=connect):
+            resp = self._gate(payload)
+        self.assertEqual(resp.status_code, 503)
+        with closing_db() as conn:
+            row = conn.execute("SELECT MAX(id) FROM intercepted_events WHERE workload = 'locked-svc'").fetchone()[0]
+        route, state, _, fold_key, _ = self._row(row)
+        self.assertEqual((route, state), ("watcher", session_kv_server.TRIAGE_STATE_GATE_ALLOWED), (route, state, fold_key))
+        retry = self._gate(payload)
+        self.assertEqual((retry.status_code, retry.json().get("detail")), (503, {"reason": "deciding"}), retry.text)
+        self._age(row, 16)
+        session_kv_server._expire_waiting_gate_rows()
+        self.assertEqual(len(self.pool.starts), 1)
+
     def test_an_admitted_row_is_written_allowed_in_its_one_insert(self):
         # No write between the row and its gate state: the row's first write
         # already carries the route, state, fingerprint and pending record.
