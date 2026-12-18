@@ -33,8 +33,8 @@ step, whatever it does, on the `kwok` leg alone, and those found by what
 marks a cluster step among them; every mention of the matrix, in any spelling, counted against its
 dotted references and the one `matrix:` key, and no reference to `strategy`;
 each leg's check name; every step of both jobs, in order: its keys, its
-`if`, `run` and `with` whole, its action without the pin, and the names of
-its `env`; the names of the workflow's and each job's `env`; the keys of the
+`if`, `run`, `with` and `env` whole, and its action without the pin; the
+workflow's and each job's `env`, whole; the keys of the
 workflow and of each job, and the baseline job's name; and no
 `continue-on-error` at any depth. Not held there: what GitHub does with
 those keys; a script that itself swallows a failure; the triggers and their
@@ -500,12 +500,48 @@ _PINNED_USES = re.compile(r"^\s*(?:- )?uses: [\w./-]+@[0-9a-f]{40} # v\d+\.\d+\.
 _WORKFLOW_KEYS = {"name", True, "concurrency", "permissions", "env", "jobs"}
 _BASELINE_JOB_KEYS = ("env", "if", "name", "runs-on", "steps", "timeout-minutes")
 _BASELINE_JOB_NAME = "Seed a KWOK cluster and measure the watcher and the proxy"
-#: The names of every `env` outside a step: a variable added there reaches the scripts, which read
-#: their settings from the environment (`SATURATION_CAPS`, `SATURATION_CELL_SECONDS`).
-_WORKFLOW_ENV = ["SEGMENT_DOWNLOAD_TIMEOUT_MINS"]
+#: Every `env` outside a step, whole: a variable added there reaches the scripts, which read their
+#: settings from the environment (`SATURATION_CAPS`, `SATURATION_CELL_SECONDS`), and a value changed
+#: moves the cluster's name, the profiles' directory or the directory the artifact is uploaded from.
+_WORKFLOW_ENV = {"SEGMENT_DOWNLOAD_TIMEOUT_MINS": "1"}
 _JOB_ENV = {
-    _BASELINE_JOB: ["BASELINE_OUT_DIR", "CLUSTER_NAME", "PROFILE_DIR"],
-    _SWEEP_JOB: ["CLUSTER_NAME", "PROFILE", "PROFILE_DIR", "SATURATION_OUT_DIR"],
+    _BASELINE_JOB: {
+        "CLUSTER_NAME": "scale",
+        "PROFILE_DIR": "tests/scale/kwok/profiles",
+        "BASELINE_OUT_DIR": "tests/scale/kwok/results",
+    },
+    _SWEEP_JOB: {
+        "CLUSTER_NAME": "saturation",
+        "PROFILE_DIR": "tests/scale/kwok/profiles",
+        "PROFILE": _LEG_PROFILE,
+        "SATURATION_OUT_DIR": "tests/scale/kwok/results",
+    },
+}
+#: The `env` of the steps, whole: the event each resolving step branches on and what each branch
+#: yields, the profile the baseline's steps are handed, and the sweep's settings.
+_EVENT_NAME = "${{ github.event_name }}"
+_RESOLVE_PROFILE_ENV = {
+    "EVENT_NAME": _EVENT_NAME,
+    "INPUT_PROFILE": "${{ inputs.profile }}",
+    "SCHEDULE_PROFILE": "large-cluster",
+    "PULL_REQUEST_PROFILE": "smoke",
+}
+_BASELINE_PROFILE_ENV = {"PROFILE": "${{ steps.profile.outputs.profile }}"}
+_RESOLVE_SWEEP_ENV_HELD = {
+    "EVENT_NAME": _EVENT_NAME,
+    "PULL_REQUEST_SWEEP": "small",
+    "PULL_REQUEST_LIMIT_MODE": "cgroup",
+    "FULL_SWEEP": "full",
+    "FULL_LIMIT_MODE": "auto",
+    "PULL_REQUEST_CALLER": "generator",
+    "FULL_CALLER": "generator",
+}
+_SWEEP_STEP_ENV = {
+    "SATURATION_SWEEP": "${{ steps.sweep.outputs.sweep }}",
+    "SATURATION_MEMORY_LIMIT_MODE": "${{ steps.sweep.outputs.limit_mode }}",
+    "SATURATION_CALLER": "${{ steps.sweep.outputs.caller }}",
+    _UPSTREAM_ENV: _LEG_UPSTREAM,
+    _READS_SETTING: _LEG_READS,
 }
 #: What the steps run, whole: a `|| true`, a `set +e` or another command in any of them fails.
 _RUN_PINS = 'echo "key=${RUNNER_OS}-$(./tests/scale/kwok/kwok-cluster.sh pins)" >> "$GITHUB_OUTPUT"'
@@ -560,13 +596,12 @@ _WITH_SWEEP_UPLOAD = {
 }
 _ON_KWOK_LEG = _KWOK_LEG_ONLY.format(kwok="kwok")
 _SAVE_CACHE_IF = "github.event_name == 'schedule' && steps.kwok-cache.outputs.cache-hit != 'true'"
-#: The separator of an action and its pin, and the keys `_held_step` reads in part.
+#: The separator of an action and its pin, and the key `_held_step` reads in part.
 _PIN_SEPARATOR = "@"
 _STEP_USES = "uses"
-_STEP_ENV = "env"
 #: Every step of both jobs, in order, as `_held_step` reads it: every key it has and no other, with
-#: `if`, `run`, `with`, `id` and `name` whole, `uses` without its pin (which a version bump moves and
-#: another test holds) and `env` as its sorted names (the values are held where they matter). So a
+#: `if`, `run`, `with`, `env`, `id` and `name` whole, and `uses` without its pin (which a version
+#: bump moves and another test holds). So a variable given another value, a
 #: key nobody listed (`shell`, `working-directory`, `timeout-minutes`, `continue-on-error`), an `if`
 #: added or reworded (any status function drops the implicit `success()`), a command that swallows
 #: its exit code and an upload that tolerates an empty directory each fail.
@@ -576,7 +611,7 @@ _STEPS = {
         {
             "name": "Resolve the profile",
             "id": "profile",
-            "env": ["EVENT_NAME", "INPUT_PROFILE", "PULL_REQUEST_PROFILE", "SCHEDULE_PROFILE"],
+            "env": _RESOLVE_PROFILE_ENV,
             "run": _RESOLVE_PROFILE_RUN,
         },
         {"name": "Set up Go", "uses": "actions/setup-go", "with": _WITH_GO},
@@ -595,14 +630,14 @@ _STEPS = {
             "uses": "actions/cache/save",
             "with": _WITH_KWOK_CACHE,
         },
-        {"name": "Seed the cluster", "env": ["PROFILE"], "run": _RUN_SEED},
-        {"name": "Measure the watcher and the proxy", "env": ["PROFILE"], "run": _RUN_BASELINE},
+        {"name": "Seed the cluster", "env": _BASELINE_PROFILE_ENV, "run": _RUN_SEED},
+        {"name": "Measure the watcher and the proxy", "env": _BASELINE_PROFILE_ENV, "run": _RUN_BASELINE},
         {"name": "Upload the baseline", "if": _ALWAYS, "uses": "actions/upload-artifact", "with": _WITH_BASELINE_UPLOAD},
         {"name": "Delete the cluster", "if": _ALWAYS, "run": _RUN_DOWN},
     ],
     _SWEEP_JOB: [
         {"name": "Checkout code", "uses": "actions/checkout"},
-        {"name": "Resolve the sweep", "id": "sweep", "env": sorted(_RESOLVE_SWEEP_ENV), "run": _RESOLVE_SWEEP_RUN},
+        {"name": "Resolve the sweep", "id": "sweep", "env": _RESOLVE_SWEEP_ENV_HELD, "run": _RESOLVE_SWEEP_RUN},
         {"name": "Set up Go", "uses": "actions/setup-go", "with": _WITH_GO},
         {"name": "Read the kwok pins for the cache key", "id": "pins", "if": _ON_KWOK_LEG, "run": _RUN_PINS},
         {
@@ -614,17 +649,7 @@ _STEPS = {
         {"name": "Install kwokctl and kwok", "if": _ON_KWOK_LEG, "run": _RUN_INSTALL},
         {"name": "Create the cluster", "if": _ON_KWOK_LEG, "run": _RUN_UP},
         {"name": "Seed the cluster", "if": _ON_KWOK_LEG, "run": _RUN_SEED},
-        {
-            "name": "Sweep the proxy's in-flight cap",
-            "env": [
-                "SATURATION_CALLER",
-                "SATURATION_MEMORY_LIMIT_MODE",
-                "SATURATION_READS",
-                "SATURATION_SWEEP",
-                "SATURATION_UPSTREAM",
-            ],
-            "run": _RUN_SWEEP,
-        },
+        {"name": "Sweep the proxy's in-flight cap", "env": _SWEEP_STEP_ENV, "run": _RUN_SWEEP},
         {"name": "Upload the sweep", "if": _ALWAYS, "uses": "actions/upload-artifact", "with": _WITH_SWEEP_UPLOAD},
         {"name": "Delete the cluster", "if": _KWOK_LEG_ONLY_ALWAYS.format(kwok="kwok"), "run": _RUN_DOWN},
     ],
@@ -1741,12 +1766,10 @@ def _count_key(node, key: str) -> int:
 
 
 def _held_step(step: dict) -> dict:
-    """A step as `_STEPS` holds it: whole, but for the action's pin and the values of its `env`."""
+    """A step as `_STEPS` holds it: whole, but for the action's pin."""
     held = dict(step)
     if isinstance(held.get(_STEP_USES), str):
         held[_STEP_USES] = held[_STEP_USES].split(_PIN_SEPARATOR)[0]
-    if isinstance(held.get(_STEP_ENV), dict):
-        held[_STEP_ENV] = sorted(held[_STEP_ENV])
     return held
 
 
@@ -3127,14 +3150,14 @@ class SaturationWiringTest(unittest.TestCase):
                 self.assertRegex(line, _PINNED_USES)
 
     def test_no_job_or_step_continues_on_an_error_and_every_step_is_held(self):
-        """A wiring pin: nothing continues on an error, and no step, job or `env` gains or changes a key unseen.
+        """A wiring pin: nothing continues on an error, and no step, job or `env` gains a key or changes a value unseen.
 
         `continue-on-error` is counted as a key of the parsed workflow, at
         any depth and in any case, so the count does not depend on how the
         key or its value is written. Each step of both jobs is compared, in
-        order, with the table: its keys, its `if`, `run` and `with` whole,
-        its action and the names of its `env`. The workflow's keys, each
-        job's and the names of their `env` are held too. Not held: what
+        order, with the table: its keys, its `if`, `run`, `with` and `env`
+        whole, and its action. The workflow's keys, each job's, and the
+        `env` of both, names and values, are held too. Not held: what
         GitHub does with any of it, a script that itself swallows a
         failure, the triggers, and the values of `permissions` and
         `concurrency`. No workflow runs here.
@@ -3142,7 +3165,7 @@ class SaturationWiringTest(unittest.TestCase):
         workflow = _workflow()
         self.assertEqual(_count_key(workflow, _CONTINUE_ON_ERROR), 0)
         self.assertEqual(set(workflow), _WORKFLOW_KEYS)
-        self.assertEqual(sorted(workflow["env"]), _WORKFLOW_ENV)
+        self.assertEqual(workflow["env"], _WORKFLOW_ENV)
         jobs = workflow["jobs"]
         self.assertEqual(sorted(jobs), sorted(_STEPS))
         self.assertEqual(sorted(jobs[_BASELINE_JOB]), sorted(_BASELINE_JOB_KEYS))
@@ -3150,7 +3173,7 @@ class SaturationWiringTest(unittest.TestCase):
         self.assertEqual(_ON_KWOK_LEG, _KWOK_LEG_ONLY.format(kwok=self.script["UPSTREAM_KWOK"]))
         for name, job in jobs.items():
             with self.subTest(job=name):
-                self.assertEqual(sorted(job["env"]), _JOB_ENV[name])
+                self.assertEqual(job["env"], _JOB_ENV[name])
                 self.assertEqual([step.get("name") for step in job["steps"]], [step["name"] for step in _STEPS[name]])
             for step, held in zip(job["steps"], _STEPS[name]):
                 with self.subTest(job=name, step=held["name"]):
