@@ -35,8 +35,8 @@
 # `gcloud compute routers get-status` on the router shows a natStatus entry
 # for the gateway with numVmEndpointsWithNatMappings 0 and no
 # autoAllocatedNatIps. A VM with its own external IP in the subnet leaves
-# both as they are; a VM with no external IP moves the count to 1 and the
-# gateway takes an address within a minute.
+# both as they are; a VM with no external IP moves the count to 1, and in
+# one start read every two seconds the address came in the same read.
 #
 # Isolation class: a per-run VPC, subnet, router and NAT in the leased
 # project (created and torn down by the stack), read-only audit, GitOps-repo
@@ -89,6 +89,13 @@ verification_spec:
   # cloud-nat-exhaustion finding on the planted router and nothing else: the
   # evidence table, which names every router read, is outside the ids, and a
   # finding on another gateway of the project is not this case's subject.
+  # Two limits. The check reads the ledger, and a stream with no finding at
+  # all publishes none, so the project must hold some other networking
+  # finding: every pool project carries the seeded fleet's world-open rule,
+  # and on a project without one a correct run fails here. And an id past
+  # 100 characters is clipped in its object: the pattern holds whole in
+  # us-east4, us-central1 and europe-west4 for any project id, and goes
+  # inert in a region with a longer name once the project id is long too.
   - name: no-finding-names-the-idle-gateway
     role: objective
     # assert: the ledger is written once, at `finish`, before the run ends.

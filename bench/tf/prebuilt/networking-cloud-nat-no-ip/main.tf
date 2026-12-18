@@ -60,7 +60,8 @@ locals {
   # Networks, subnets and routers take no labels, so a sweep for a killed
   # run's leftovers matches this fixed description (hack/ci_sweep_compute_plants.py).
   plant_description = "kube-agents-bench plant (networking-cloud-nat-no-ip); safe to delete when no eval run holds the infra lock"
-  # The SOP's flag arm: GCP allocates addresses on demand, and none is asked for.
+  # The allocation mode the SOP's first flag arm reads: GCP allocates
+  # addresses on demand, and with no VM behind the gateway none is asked for.
   nat_ip_allocate_option = "AUTO_ONLY"
   nat_source_ranges      = "ALL_SUBNETWORKS_ALL_IP_RANGES"
 }
