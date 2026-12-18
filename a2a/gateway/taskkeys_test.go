@@ -519,15 +519,17 @@ type logCall struct {
 // has reports whether the call passes key.
 func (c logCall) has(key string) bool { return slices.Contains(c.keys, key) }
 
-// logCalls reads the package's non-test source and returns its logCalls,
-// and the position of each use of lib.LogKeyCorrelationID outside
-// correlationAttr. A call of correlationAttr or of otherTaskAttr among keys
-// and values is one argument, the attribute, named by its function.
+// logCalls reads the non-test Go source of dir (the package's own is ".")
+// and returns its logCalls, and the position of each use of
+// lib.LogKeyCorrelationID outside correlationAttr. A call of correlationAttr
+// or of otherTaskAttr among keys and values is one argument, the attribute,
+// named by its function.
 //
 // faults is each place that the read finds where a logger in a variable
 // named log, in a function that names a task id, can come from another
 // source than a With that passes the task id: an assignment or a var
-// declaration of log with another value, a range clause or a parameter of a
+// declaration of log with another value or with none of its own (no value,
+// or more names than values), a range clause or a parameter of a
 // function literal with the name log, and a call that hands a parameter
 // named log of such a function another value than a variable named log (of a
 // function that names a task id, or one that the caller makes only with such
@@ -535,9 +537,9 @@ func (c logCall) has(key string) bool { return slices.Contains(c.keys, key) }
 // does not name as a line (InfoContext, WarnContext, ErrorContext,
 // DebugContext, LogAttrs). The read is by name: a function is its name, with
 // no receiver.
-func logCalls(t *testing.T) (calls []logCall, plain, faults []string) {
+func logCalls(t *testing.T, dir string) (calls []logCall, plain, faults []string) {
 	t.Helper()
-	entries, err := os.ReadDir(".")
+	entries, err := os.ReadDir(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -626,7 +628,7 @@ func logCalls(t *testing.T) (calls []logCall, plain, faults []string) {
 		if !strings.HasSuffix(file, ".go") || strings.HasSuffix(file, "_test.go") {
 			continue
 		}
-		parsed, err := parser.ParseFile(fset, file, nil, 0)
+		parsed, err := parser.ParseFile(fset, filepath.Join(dir, file), nil, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -685,8 +687,25 @@ func logCalls(t *testing.T) (calls []logCall, plain, faults []string) {
 			// The variables of the function whose values are []any literals
 			// that pass the task id, and appends to the variable itself. A
 			// variable is its name: the read does not know a second variable
-			// of the same name in a closure.
+			// of the same name in a closure. A name that gets a value that
+			// the function does not write is no such variable: a parameter or
+			// a result of the function or of a function literal, a range
+			// variable, and a var declaration with no value of its own.
 			taskLists := map[string]bool{}
+			// declared marks each name of the parameters or of the results
+			// of a signature.
+			declared := func(fields *ast.FieldList) {
+				if fields == nil {
+					return
+				}
+				for _, field := range fields.List {
+					for _, v := range field.Names {
+						taskLists[v.Name] = false
+					}
+				}
+			}
+			declared(fn.Type.Params)
+			declared(fn.Type.Results)
 			// Whether the function makes a logger in a variable named log,
 			// and each value of that variable is a With that passes the task id.
 			makesLog, logHasTask := false, true
@@ -733,15 +752,24 @@ func logCalls(t *testing.T) (calls []logCall, plain, faults []string) {
 					}
 				case *ast.ValueSpec:
 					for i, v := range x.Names {
+						var value ast.Expr
 						if len(x.Values) == len(x.Names) {
-							assign(v.Pos(), v.Name, x.Values[i])
+							value = x.Values[i]
 						}
+						assign(v.Pos(), v.Name, value)
 					}
 				case *ast.RangeStmt:
+					for _, bound := range []ast.Expr{x.Key, x.Value} {
+						if v, ok := bound.(*ast.Ident); ok {
+							taskLists[v.Name] = false
+						}
+					}
 					if name(x.Key) == "log" || name(x.Value) == "log" {
 						fault(x.Pos(), "a range clause makes a variable named log; the rule does not read its logger")
 					}
 				case *ast.FuncLit:
+					declared(x.Type.Params)
+					declared(x.Type.Results)
 					for _, field := range x.Type.Params.List {
 						for _, param := range field.Names {
 							if param.Name == "log" {
@@ -906,6 +934,9 @@ func logCalls(t *testing.T) (calls []logCall, plain, faults []string) {
 //     Context form or of LogAttrs fails the test. The reader does not see
 //     a logger method that is used as a value, a line whose message is the
 //     word With, list or append, and a function literal at package level.
+//     A parameter, a result, a range variable and a var declaration with no
+//     value of its own are no list variable with the task id, also when a
+//     branch gives the name such a literal.
 func TestTheTaskKeysOfTheGatewaysLinesAreNamedAndTheLinesWithNoCorrelationIDAreAClosedList(t *testing.T) {
 	const task, rated, correlation = "lib.LogKeyTask", "ratedLogKey()", "correlationAttr()"
 	wantSources := []string{
@@ -1108,7 +1139,7 @@ func TestTheTaskKeysOfTheGatewaysLinesAreNamedAndTheLinesWithNoCorrelationIDAreA
 		"spawn.go: sweepOnce: sweep: warm claim not dropped; the pool's pass drops it",
 	}
 
-	calls, plain, faults := logCalls(t)
+	calls, plain, faults := logCalls(t, ".")
 	for _, pos := range plain {
 		t.Errorf("%s: lib.LogKeyCorrelationID is used outside correlationAttr; a line takes its correlationId through correlationAttr", pos)
 	}
@@ -1214,5 +1245,66 @@ func TestTheTaskKeysOfTheGatewaysLinesAreNamedAndTheLinesWithNoCorrelationIDAreA
 	slices.Sort(wantOfATaskIDFunc)
 	if !slices.Equal(gotOfATaskIDFunc, wantOfATaskIDFunc) {
 		t.Errorf("lines of a function that names a task id that pass no task id and are in no other list:\n got %q\nwant %q", gotOfATaskIDFunc, wantOfATaskIDFunc)
+	}
+}
+
+// The read of logCalls holds a variable that gets a value that its function
+// does not write. A list has the task id only when each value of its
+// variable is a []any literal with the task id: a parameter and a result of
+// the function or of a function literal, a range variable and a var
+// declaration with no value are no such variable, also when a branch gives
+// the name such a literal. A var declaration of a variable named log is a
+// fault when it has no value or more names than values.
+func TestTheSourceReadHoldsAVariableThatItsFunctionDoesNotFill(t *testing.T) {
+	const (
+		// One branch gives the list the task id; the other keeps its value.
+		branch = "\tif len(keys) == 0 {\n\t\tkeys = []any{lib.LogKeyTask, taskID}\n\t}\n"
+		line   = "\tg.log.Info(\"a line\", keys...)\n"
+		with   = "g.log.With(lib.LogKeyTask, taskID)"
+	)
+	for _, tc := range []struct {
+		name, src   string
+		listHasTask bool // of the line "a line"
+		faults      int
+	}{
+		{name: "a list from a literal with the task id", listHasTask: true,
+			src: "func (g *Gateway) f(taskID string) {\n\tkeys := []any{lib.LogKeyTask, taskID}\n" + line + "}\n"},
+		{name: "a list from a var declaration with such a literal", listHasTask: true,
+			src: "func (g *Gateway) f(taskID string) {\n\tvar keys = []any{lib.LogKeyTask, taskID}\n" + line + "}\n"},
+		{name: "a list from a var declaration with no value",
+			src: "func (g *Gateway) f(taskID string) {\n\tvar keys []any\n" + branch + line + "}\n"},
+		{name: "a list that is a parameter of the function",
+			src: "func (g *Gateway) f(taskID string, keys []any) {\n" + branch + line + "}\n"},
+		{name: "a list that is a result of the function",
+			src: "func (g *Gateway) f(taskID string) (keys []any) {\n" + branch + line + "\treturn keys\n}\n"},
+		{name: "a list that is a parameter of a function literal",
+			src: "func (g *Gateway) f(taskID string) {\n\t_ = func(keys []any) {\n" + branch + line + "\t}\n}\n"},
+		{name: "a list that is a result of a function literal",
+			src: "func (g *Gateway) f(taskID string) {\n\t_ = func() (keys []any) {\n" + branch + line + "\t\treturn keys\n\t}\n}\n"},
+		{name: "a list that is a range variable",
+			src: "func (g *Gateway) f(taskID string, lists [][]any) {\n\tfor _, keys := range lists {\n" + branch + line + "\t}\n}\n"},
+		{name: "a logger from a var declaration with a With that has the task id",
+			src: "func (g *Gateway) f(taskID string) {\n\tvar log = " + with + "\n\tlog.Info(\"a line\")\n}\n"},
+		{name: "a logger from a var declaration with more names than values", faults: 1,
+			src: "func (g *Gateway) f(taskID string) {\n\tvar log, err = g.logger(taskID)\n\tlog.Info(\"a line\", \"err\", err)\n}\n"},
+		{name: "a logger from a var declaration with no value", faults: 1,
+			src: "func (g *Gateway) f(taskID string) {\n\tvar log *slog.Logger\n\tlog = " + with + "\n\tlog.Info(\"a line\")\n}\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "f.go"), []byte("package gateway\n\n"+tc.src), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			calls, _, faults := logCalls(t, dir)
+			var lines []logCall
+			for _, c := range calls {
+				if c.name == "f.go: f: a line" {
+					lines = append(lines, c)
+				}
+			}
+			if len(lines) != 1 || lines[0].listHasTask != tc.listHasTask || len(faults) != tc.faults {
+				t.Errorf("the read of\n%s\nhas the lines %+v and the faults %q; want one line with listHasTask %v and %d faults", tc.src, lines, faults, tc.listHasTask, tc.faults)
+			}
+		})
 	}
 }
