@@ -5477,7 +5477,12 @@
             void p.line.offsetWidth;
             p.line.classList.add("status-in");
           }
-          const steps = turn.steps || [];
+          // Under the console door only the door's own rows show: a turn on
+          // an agent session runs on the agent API door, whose steps the
+          // progress log replaces.
+          const steps = (turn.steps || []).filter(
+            (s) => !gatewayDoor() || String(s.id).startsWith("door#"),
+          );
           const sig = JSON.stringify(steps);
           if (sig !== p.lastStepsSig) {
             p.lastStepsSig = sig;

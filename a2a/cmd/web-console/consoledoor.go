@@ -76,6 +76,10 @@ const (
 	// doorStepNoteOne and doorStepNoteMany title the note row.
 	doorStepNoteOne  = "1 more step not shown"
 	doorStepNoteMany = "%d more steps not shown"
+	// doorStepsNotShownFrameMax caps one frame's count of steps not shown,
+	// and doorStepsNotShownMax the turn's total, so no count overflows.
+	doorStepsNotShownFrameMax = 1_000_000
+	doorStepsNotShownMax      = 1_000_000_000
 )
 
 // errConsoleDoorSilent is a turn the gateway never answered on its reply
@@ -116,6 +120,36 @@ type consoleOutFrame struct {
 	StepsNotShown int               `json:"stepsNotShown,omitempty"`
 }
 
+// UnmarshalJSON decodes a frame with its step fields apart, so a step or
+// stepsNotShown of the wrong type drops only that field, never the frame:
+// a result, notice or refused frame carrying one still ends its turn.
+func (f *consoleOutFrame) UnmarshalJSON(b []byte) error {
+	type plain consoleOutFrame
+	var aux struct {
+		plain
+		Step          json.RawMessage `json:"step"`
+		StepsNotShown json.RawMessage `json:"stepsNotShown"`
+	}
+	if err := json.Unmarshal(b, &aux); err != nil {
+		return err
+	}
+	*f = consoleOutFrame(aux.plain)
+	f.Step, f.StepsNotShown = nil, 0
+	if len(aux.Step) > 0 {
+		var st *consoleFrameStep
+		if json.Unmarshal(aux.Step, &st) == nil {
+			f.Step = st
+		}
+	}
+	if len(aux.StepsNotShown) > 0 {
+		var n int
+		if json.Unmarshal(aux.StepsNotShown, &n) == nil {
+			f.StepsNotShown = n
+		}
+	}
+	return nil
+}
+
 // consoleFrameStep is the part of a step frame's step the console reads: the
 // tool and the gateway's scrubbed title of the call.
 type consoleFrameStep struct {
@@ -127,14 +161,17 @@ type consoleFrameStep struct {
 // doorSteps turns a door turn's step frames into the page's step rows. It
 // shows at most maxStepsPerTurn, whatever the gateway sends, and keeps one
 // note row counting the steps not shown: the ones the gateway coalesced away
-// (stepsNotShown) and the ones over this cap. While under the cap the note is
-// sent as the count changes; over it, once at the first drop and once more
-// when the turn ends, so a flood of frames is not a flood of events.
+// (stepsNotShown) and the ones over this cap. The note is sent when its count
+// changed, at most once per row shown and once at the first drop over the
+// cap; the final count is sent when the turn ends. So a flood of frames is
+// not a flood of events.
 type doorSteps struct {
 	send     func(stepEvent)
 	shown    int
 	notShown int
 	noted    int
+	// rowNoted is whether the note has been sent since the last row.
+	rowNoted bool
 	capped   bool
 }
 
@@ -144,6 +181,7 @@ func (s *doorSteps) take(f consoleOutFrame) {
 	if f.Step != nil && f.Step.Kind == consoleStepKindTool {
 		if s.shown < maxStepsPerTurn {
 			s.shown++
+			s.rowNoted = false
 			tool := clip(f.Step.Tool, statusFragmentRunes)
 			title := tool
 			if title == "" {
@@ -158,17 +196,22 @@ func (s *doorSteps) take(f consoleOutFrame) {
 				Tool:   tool,
 			})
 		} else {
-			s.notShown++
+			s.addNotShown(1)
 			firstDrop = !s.capped
 			s.capped = true
 		}
 	}
 	if f.StepsNotShown > 0 {
-		s.notShown += f.StepsNotShown
+		s.addNotShown(min(f.StepsNotShown, doorStepsNotShownFrameMax))
 	}
-	if !s.capped || firstDrop {
+	if !s.rowNoted || firstDrop {
 		s.note()
 	}
+}
+
+// addNotShown adds n to the count of steps not shown, saturating.
+func (s *doorSteps) addNotShown(n int) {
+	s.notShown = min(s.notShown+n, doorStepsNotShownMax)
 }
 
 // flush sends the note's final count, if it is not on the page yet.
@@ -179,6 +222,7 @@ func (s *doorSteps) note() {
 		return
 	}
 	s.noted = s.notShown
+	s.rowNoted = true
 	s.emit(stepEvent{ID: doorStepNoteID, Kind: stepKindNote, Title: s.noteTitle(), State: stepStateDone})
 }
 
