@@ -16,6 +16,8 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -592,5 +594,137 @@ func TestReconcileReportsManagedReposTheSpecDoesNotDeclare(t *testing.T) {
 	}
 	if cond := meta.FindStatusCondition(reconcile().Status.Conditions, managedReposNotDeclaredConditionType); cond != nil {
 		t.Errorf("%s = %v after the entry was removed, expected it absent", managedReposNotDeclaredConditionType, cond)
+	}
+}
+
+// A stored entry in a spelling the credential broker reads and the operator's
+// own parser refuses is the declared repository all the same: declared
+// context, it leaves managed_repos with its Event, and declared managed, the
+// condition does not call it undeclared.
+func TestASpellingOnlyTheBrokerReadsIsTheDeclaredRepository(t *testing.T) {
+	if !declaredContextLeavesManagedRepos {
+		t.Skip("declaredContextLeavesManagedRepos is false: nothing is removed")
+	}
+	for _, spelling := range []string{
+		"https://github.com/test-org/%s?tab=readme",
+		"https://github.com/test-org/%s#readme",
+		"user:x@github.com:test-org/%s.git",
+		"git+ssh://github.com/test-org/%s",
+	} {
+		t.Run(spelling, func(t *testing.T) {
+			agent := declaredReposAgent("spelled",
+				declaredRepo("infra", agentv1alpha1.RepositoryRoleGitOps),
+				declaredRepo("apps", agentv1alpha1.RepositoryRoleManaged),
+				declaredRepo("docs", agentv1alpha1.RepositoryRoleContext))
+			stored, err := json.Marshal([]agentv1alpha1.ManagedRepoEntry{
+				{Type: "github", URL: "https://github.com/test-org/infra"},
+				{Type: "github", URL: fmt.Sprintf(spelling, "docs")},
+				{Type: "github", URL: fmt.Sprintf(spelling, "apps")},
+				// Read by the broker as another repository: it stays, and is named.
+				{Type: "github", URL: fmt.Sprintf(spelling, "docs-v2")},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			scheme := setupScheme()
+			cm := &corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{Name: "spelled-gitops-state", Namespace: agent.Namespace},
+				Data:       map[string]string{"managed_repos": string(stored)},
+			}
+			recorder := record.NewFakeRecorder(4)
+			r := &PlatformAgentReconciler{
+				Client:   fake.NewClientBuilder().WithScheme(scheme).WithObjects(agent, cm).Build(),
+				Scheme:   scheme,
+				Recorder: recorder,
+			}
+			if err := r.reconcileGitopsStateConfigMap(context.Background(), agent); err != nil {
+				t.Fatalf("reconcileGitopsStateConfigMap() = %v", err)
+			}
+			got := &corev1.ConfigMap{}
+			if err := r.Get(context.Background(), client.ObjectKeyFromObject(cm), got); err != nil {
+				t.Fatal(err)
+			}
+			kept, err := json.Marshal([]agentv1alpha1.ManagedRepoEntry{
+				{Type: "github", URL: "https://github.com/test-org/infra"},
+				{Type: "github", URL: fmt.Sprintf(spelling, "apps")},
+				{Type: "github", URL: fmt.Sprintf(spelling, "docs-v2")},
+				// The add path compares as the operator's parser reads, so it
+				// seeds the declared spelling beside the stored one.
+				{Type: "github", URL: "https://github.com/test-org/apps"},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Data["managed_repos"] != string(kept) {
+				t.Errorf("managed_repos = %s, expected %s", got.Data["managed_repos"], kept)
+			}
+			select {
+			case event := <-recorder.Events:
+				if !strings.Contains(event, "ManagedRepositoryRemoved") || !strings.Contains(event, "(managed_repos[1])") {
+					t.Errorf("event = %q, expected one ManagedRepositoryRemoved naming managed_repos[1]", event)
+				}
+			default:
+				t.Error("no Event for the removed entry")
+			}
+			// The condition agrees with the removal, before it and after it:
+			// only the entry that is another repository is undeclared.
+			for name, list := range map[string]string{"as stored": string(stored), "as written": got.Data["managed_repos"]} {
+				msg, known := managedReposNotDeclaredMessage(agent, cm.Name, list)
+				if !known || !strings.Contains(msg, "holds 1 managed_repos entry that") {
+					t.Errorf("%s: message = %q, known = %v; expected the one entry the spec does not declare", name, msg, known)
+				}
+			}
+			if msg, _ := managedReposNotDeclaredMessage(agent, cm.Name, got.Data["managed_repos"]); !strings.Contains(msg, ": managed_repos[2]. ") {
+				t.Errorf("message = %q, expected it to name managed_repos[2]", msg)
+			}
+		})
+	}
+}
+
+// The removal reads every forge's entry as the broker does, on the install's
+// GitHub host, and leaves an entry the broker reads as another repository.
+func TestTheRemovalReadsEachForgeAsTheBrokerDoes(t *testing.T) {
+	if !declaredContextLeavesManagedRepos {
+		t.Skip("declaredContextLeavesManagedRepos is false: nothing is removed")
+	}
+	tests := []struct {
+		name        string
+		githubHost  string
+		context     string
+		stored      string
+		wantRemoved bool
+	}{
+		{name: "GitLab subgroup project, a query", context: `{"type":"gitlab","url":"https://gitlab.com/group/sub/project"}`,
+			stored: `{"type":"gitlab","url":"https://gitlab.com/Group/Sub/Project?ref=main"}`, wantRemoved: true},
+		{name: "self-managed GitLab, another scheme", context: `{"type":"gitlab","url":"https://gitlab.example.com/group/project"}`,
+			stored: `{"type":"gitlab","url":"git+ssh://gitlab.example.com/group/project"}`, wantRemoved: true},
+		{name: "GitHub Enterprise Server, a fragment", githubHost: "ghe.example.com", context: `{"type":"github","url":"https://ghe.example.com/test-org/infra"}`,
+			stored: `{"type":"github","url":"https://ghe.example.com/test-org/infra#readme"}`, wantRemoved: true},
+		{name: "the parent of a GitLab subgroup project stays", context: `{"type":"gitlab","url":"https://gitlab.com/group/sub/project"}`,
+			stored: `{"type":"gitlab","url":"https://gitlab.com/group/sub?ref=main"}`},
+		{name: "another type stays", context: `{"type":"gitlab","url":"https://gitlab.com/group/project"}`,
+			stored: `{"type":"gitea","url":"https://gitlab.com/group/project?ref=main"}`},
+		{name: "github.com stays on a GitHub Enterprise Server install", githubHost: "ghe.example.com", context: `{"type":"github","url":"https://ghe.example.com/test-org/infra"}`,
+			stored: `{"type":"github","url":"https://github.com/test-org/infra?tab=readme"}`},
+		{name: "a GitHub Enterprise Server host stays on a github.com install", context: `{"type":"github","url":"https://github.com/test-org/infra"}`,
+			stored: `{"type":"github","url":"https://ghe.example.com/test-org/infra?tab=readme"}`},
+		{name: "a longer path stays", context: `{"type":"github","url":"https://github.com/test-org/infra"}`,
+			stored: `{"type":"github","url":"https://github.com/test-org/infra/tree?tab=readme"}`},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			seed := map[string]string{"managed_repos": `[]`, "context_repos": "[" + tc.context + "]"}
+			if tc.githubHost != "" {
+				seed["github_host"] = tc.githubHost
+			}
+			stored := "[" + tc.stored + "]"
+			got, removed := managedReposWithoutDeclaredContext(stored, seed)
+			if tc.wantRemoved && (got != `[]` || len(removed) != 1 || removed[0] != 0) {
+				t.Errorf("got %s with positions %v, expected the entry removed", got, removed)
+			}
+			if !tc.wantRemoved && (got != stored || removed != nil) {
+				t.Errorf("got %s with positions %v, expected the list as stored", got, removed)
+			}
+		})
 	}
 }

@@ -78,23 +78,29 @@ const (
 )
 
 // sameRepoToTheBroker reports whether a stored entry and a declared one name
-// one repository as the credential broker's write gate reads them: the gate
-// lowercases the host and the path, so a stored `Org/Infra` admits a write to
-// `org/infra`. sameManagedRepo compares the path exactly, because the add
-// path must seed the declared spelling beside another case; a removal that
-// compared exactly would leave such an entry writable.
-func sameRepoToTheBroker(stored, declared agentv1alpha1.ManagedRepoEntry) bool {
+// one repository as the credential broker's write gate reads them, on an
+// install whose GitHub host is githubHost. The gate keys an entry by
+// brokerRepoKey, lowercased and in a wider syntax than sameManagedRepo's
+// parser reads, so a stored `Org/Infra` or `.../infra?tab=readme` admits a
+// write to `org/infra`. sameManagedRepo stays as it is, because the add path
+// must seed the declared spelling beside another one; a removal that used it
+// alone would leave such an entry writable.
+func sameRepoToTheBroker(stored, declared agentv1alpha1.ManagedRepoEntry, githubHost string) bool {
 	if sameManagedRepo(stored, declared) {
 		return true
 	}
-	stored.URL, declared.URL = strings.ToLower(stored.URL), strings.ToLower(declared.URL)
-	return sameManagedRepo(stored, declared)
+	storedKey, read := brokerRepoKey(stored, githubHost)
+	if !read {
+		return false
+	}
+	declaredKey, read := brokerRepoKey(declared, githubHost)
+	return read && storedKey == declaredKey
 }
 
 // namesAnyRepo reports whether stored names one of declared's repositories.
-func namesAnyRepo(stored agentv1alpha1.ManagedRepoEntry, declared []agentv1alpha1.ManagedRepoEntry) bool {
+func namesAnyRepo(stored agentv1alpha1.ManagedRepoEntry, declared []agentv1alpha1.ManagedRepoEntry, githubHost string) bool {
 	for _, d := range declared {
-		if sameRepoToTheBroker(stored, d) {
+		if sameRepoToTheBroker(stored, d, githubHost) {
 			return true
 		}
 	}
@@ -128,6 +134,7 @@ func managedReposWithoutDeclaredContext(stored string, seed map[string]string) (
 	if err := json.Unmarshal([]byte(stored), &raw); err != nil {
 		return stored, nil
 	}
+	githubHost := seed[gitopsStateGitHubHostKey]
 	var removed []int
 	kept := make([]json.RawMessage, 0, len(raw))
 	for position, item := range raw {
@@ -137,7 +144,7 @@ func managedReposWithoutDeclaredContext(stored string, seed map[string]string) (
 		if err := json.Unmarshal(item, &entry); err == nil {
 			trimmed := agentv1alpha1.ManagedRepoEntry{Type: strings.TrimSpace(entry.Type), URL: strings.TrimSpace(entry.URL)}
 			if trimmed.Type != "" && trimmed.URL != "" &&
-				namesAnyRepo(trimmed, declaredContext) && !namesAnyRepo(trimmed, declaredManaged) {
+				namesAnyRepo(trimmed, declaredContext, githubHost) && !namesAnyRepo(trimmed, declaredManaged, githubHost) {
 				removed = append(removed, position)
 				continue
 			}
@@ -242,14 +249,15 @@ func managedReposNotDeclaredMessage(agent *agentv1alpha1.PlatformAgent, configMa
 			declared = append(declared, entry)
 		}
 	}
-	stored, _ = managedReposWithoutDeclaredContext(stored, buildGitopsStateConfigMap(agent).Data)
+	seed := buildGitopsStateConfigMap(agent).Data
+	stored, _ = managedReposWithoutDeclaredContext(stored, seed)
 	entries, positions, err := parseManagedRepoEntriesAt(stored)
 	if err != nil {
 		return "", false
 	}
 	var undeclared []int
 	for i, entry := range entries {
-		if !namesAnyRepo(entry, declared) {
+		if !namesAnyRepo(entry, declared, seed[gitopsStateGitHubHostKey]) {
 			undeclared = append(undeclared, positions[i])
 		}
 	}
