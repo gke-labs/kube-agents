@@ -95,11 +95,12 @@ var reportTokens = []ReportToken{
 // optionBlockTokens are the two tags of the option block, matched in any
 // case. The option's text is third-party text like the report, and one of
 // these inside it could close the block above the user's line, and one of
-// these inside a report could pass for the block. The list is apart from
-// reportTokens, which stays the hook's.
+// these inside a report could pass for the block. The replacement does not
+// hold the name of the block, which the persona reads. The list is apart
+// from reportTokens, which stays the hook's.
 var optionBlockTokens = []ReportToken{
-	{regexp.MustCompile(`(?i)</chosen_option`), "[/chosen_option_tag"},
-	{regexp.MustCompile(`(?i)<chosen_option`), "[chosen_option_tag"},
+	{regexp.MustCompile(`(?i)</chosen_option`), "[/option_block_tag"},
+	{regexp.MustCompile(`(?i)<chosen_option`), "[option_block_tag"},
 }
 
 // ReportTokens is a copy of the token list NeutralizeReport applies, in

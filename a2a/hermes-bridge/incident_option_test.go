@@ -64,6 +64,9 @@ func TestReplyUnderReport_EachClass(t *testing.T) {
 		// The letter names the option, also when the text behind it is of another option: the person
 		// reads the text of the block before the yes.
 		{"a letter with the title of another option behind it", incidentApplyReport, lib.IncidentSourceAlert, "apply B: Raise the memory limit to 128Mi", optionBlockB},
+		// A yes that repeats the pick is an apply too: the bridge cannot tell it from a first pick, so
+		// the turn carries the block again. The persona reads such a reply as the yes.
+		{"a yes that repeats the pick", incidentApplyReport, lib.IncidentSourceAlert, "yes, apply Option B", optionBlockB},
 		{"a question behind a letter", incidentApplyReport, lib.IncidentSourceAlert, "apply B: will it restart the pods?", ""},
 		{"a report with no source", incidentApplyReport, "", "apply Option B", ""},
 		{"a scheduled report", incidentApplyReport, lib.IncidentSourceSchedule, "apply Option B", ""},

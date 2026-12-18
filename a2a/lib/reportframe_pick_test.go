@@ -60,6 +60,11 @@ func TestFrameReportPick_BluntsTheTagsOfTheBlock(t *testing.T) {
 	if n := strings.Count(strings.ToLower(got), "</chosen_option"); n != 1 {
 		t.Errorf("%d closing tags of the block, want 1:\n%q", n, got)
 	}
+	// A blunted tag does not keep the name of the block: the name is in the two real tags, and in
+	// no other place of the turn.
+	if n := strings.Count(strings.ToLower(got), "chosen_option"); n != 2 {
+		t.Errorf("the name of the block is in the turn %d times, want 2 (the two tags):\n%q", n, got)
+	}
 	if n := strings.Count(got, "<untrusted_report>") + strings.Count(got, "</untrusted_report>"); n != 2 {
 		t.Errorf("%d tags of the report frame, want 2:\n%q", n, got)
 	}
