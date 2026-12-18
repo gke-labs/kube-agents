@@ -23864,6 +23864,12 @@ RECORD_LEFT_OUT_TEXT = (
     "{by_severity} findings were left out of this cluster's findings record, over its size cap (by check: {checks})"
 )
 RECORD_LEFT_OUT_RESERVE = 2 * 1024
+# The seal's record file, which the child's worker attaches as an artifact
+# beside its result and the gateway relays to the parent (#9795): the bus's
+# 1 MiB message less room for its framing. The text route's RECORD_MAX_BYTES
+# stays the floor: an older parent reads only that.
+RECORD_ARTIFACT_MAX_BYTES = 512 * 1024
+RECORD_OVER_ARTIFACT_CAP_TEXT = "the record is over the {cap} KiB artifact cap, so it is the severity-filled text-route record"
 # Marks an excerpt or impact `record --from-manifest` cut to fit one item.
 RECORD_CUT_MARK = " [cut to fit the findings record]"
 RECORD_SPLIT_HINT = (
@@ -24076,35 +24082,35 @@ def add_record_item(record: dict, part: str, item: object) -> dict:
     return out
 
 
-def seal_record(record: dict) -> str:
+def seal_record(record: dict, cap: int = RECORD_MAX_BYTES) -> str:
     """The record as one line to print as the child's result."""
     body = {**record, "digest": _record_digest(record)}
     line = RECORD_PREFIX + _record_canonical(body)
     size = len(line.encode("utf-8"))
-    if size > RECORD_MAX_BYTES:
+    if size > cap:
         raise ValidationError(
-            f"the sealed record is {size} bytes, over the {RECORD_MAX_BYTES}-byte cap a child's result carries. "
+            f"the sealed record is {size} bytes, over the {cap}-byte cap a child's result carries. "
             "Shorten excerpts and notes to what shows each problem, then seal again."
         )
     return line
 
 
-def parse_record(text: str, audit_id: str) -> tuple[dict | None, str]:
+def parse_record(text: str, audit_id: str, cap: int = RECORD_MAX_BYTES) -> tuple[dict | None, str]:
     """A child's saved result's sealed record, or why it is refused. Nothing
     in the text raises out of here: a shape not foreseen refuses the record."""
     try:
-        return _parse_record(text, audit_id)
+        return _parse_record(text, audit_id, cap)
     except Exception as exc:  # noqa: BLE001 - any shape refuses its own record
         return None, f"the record could not be read ({type(exc).__name__})"
 
 
-def _parse_record(text: str, audit_id: str) -> tuple[dict | None, str]:
+def _parse_record(text: str, audit_id: str, cap: int = RECORD_MAX_BYTES) -> tuple[dict | None, str]:
     lines = [line.strip()[len(RECORD_PREFIX):] for line in text.splitlines() if line.strip().startswith(RECORD_PREFIX)]
     if not lines:
         return None, "the child's result carried no findings record"
     if len(lines) > 1:
         return None, f"the child's result carried {len(lines)} findings records, not one"
-    if len(lines[0].encode("utf-8")) > RECORD_MAX_BYTES:
+    if len(lines[0].encode("utf-8")) > cap:
         return None, "the record is over the size cap"
     try:
         body = json.loads(lines[0])
@@ -24139,8 +24145,51 @@ def parse_record_file_pairs(pairs: list[str]) -> list[tuple[str, str]]:
     return out
 
 
+# The parent's worker saves a child's relayed record artifact beside its
+# result (#9795): `<child task id>.record`, or `<child task id>.record-refused`
+# holding why not, when a scrub changed it on the way. Absent both, the
+# child's result is read as before: the text route, which an older child,
+# gateway or parent worker leaves as the only one.
+RECORD_ARTIFACT_SUFFIX = ".record"
+RECORD_ARTIFACT_REFUSED_SUFFIX = ".record-refused"
+RECORD_ARTIFACT_REFUSED_TEXT = "its record artifact was refused on the way: {reason}"
+
+
+class SavedResult(NamedTuple):
+    """One delegated cluster's saved result as `assemble` reads it."""
+
+    cluster: str
+    path: str
+    text: str
+    cap: int = RECORD_MAX_BYTES
+    refused: str = ""  # why the parent's worker refused the record artifact, or ""
+
+
+def _saved_result(target: str, path: str) -> SavedResult:
+    """One `--record-file` pair read: the record artifact saved beside the
+    result when there is one, its refusal when the parent's worker refused
+    it, else the result itself (the text route)."""
+    saved = Path(path)
+    if saved.suffix == ".txt":
+        stem = saved.with_suffix("")
+        refused = stem.with_name(stem.name + RECORD_ARTIFACT_REFUSED_SUFFIX)
+        artifact = stem.with_name(stem.name + RECORD_ARTIFACT_SUFFIX)
+        try:
+            if refused.is_file():
+                reason = refused.read_text(encoding="utf-8", errors="replace").strip() or "no reason given"
+                return SavedResult(target, str(refused), "", refused=reason)
+            if artifact.is_file():
+                return SavedResult(target, str(artifact), artifact.read_text(encoding="utf-8"), RECORD_ARTIFACT_MAX_BYTES)
+        except (OSError, UnicodeDecodeError) as exc:
+            return SavedResult(target, str(artifact), "", refused=f"it could not be read ({type(exc).__name__})")
+    try:
+        return SavedResult(target, path, saved.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError) as exc:
+        return SavedResult(target, path, f"(unreadable: {exc})")
+
+
 def assemble_document(
-    results: list[tuple[str, str, str]], own: dict | None, audit_id: str, collected: set[str] | None = None
+    results: list[tuple], own: dict | None, audit_id: str, collected: set[str] | None = None
 ) -> tuple[dict, list[str]]:
     """The findings document merged from the children's saved results
     (`(cluster, path, text)`, one per delegated cluster) and the parent's own
@@ -24157,16 +24206,22 @@ def assemble_document(
     merged = empty_record(audit_id)
     refused: list[str] = []
     accepted: list[tuple[str, str, dict]] = []
-    expected = list(dict.fromkeys(target for target, _, _ in results))
+    results = [r if isinstance(r, SavedResult) else SavedResult(*r) for r in results]
+    expected = list(dict.fromkeys(r.cluster for r in results))
     claims: dict[str, int] = {}
-    for target, _, _ in results:
-        claims[target] = claims.get(target, 0) + 1
+    for r in results:
+        claims[r.cluster] = claims.get(r.cluster, 0) + 1
     contested = {target for target, n in claims.items() if n > 1}
-    for target, path, text in results:
+    for target, path, text, cap, artifact_refused in results:
         if target in contested:
             refused.append(f"{path}: {RECORD_CONTESTED_TEXT.format(cluster=target[:80])}")
             continue
-        record, reason = parse_record(text, audit_id)
+        if artifact_refused:
+            # Never the text route instead: the record that reached the
+            # parent was changed on the way, so its cluster is not inspected.
+            record, reason = None, RECORD_ARTIFACT_REFUSED_TEXT.format(reason=artifact_refused)
+        else:
+            record, reason = parse_record(text, audit_id, cap)
         if record is not None:
             try:
                 validate_record(record, audit_id)
@@ -24587,7 +24642,7 @@ def _fit_item(finding: dict) -> dict | None:
     return None
 
 
-def record_from_manifest(record: dict, manifest: dict, cluster: str, audit_id: str) -> dict:
+def record_from_manifest(record: dict, manifest: dict, cluster: str, audit_id: str, cap: int = RECORD_MAX_BYTES) -> dict:
     """A copy of `record` with what the collector found on `cluster`, drafted
     as `draft` drafts it: its scope entry and one finding per candidate, each
     recommendation left for the parent's `fill`, or the cluster as skipped
@@ -24624,15 +24679,15 @@ def record_from_manifest(record: dict, manifest: dict, cluster: str, audit_id: s
     for part, items in (("clusters", document["scope"]["clusters"]), ("skipped", document["scope"]["skipped"])):
         for item in items:
             out = add_record_item(out, part, item)
-    if _sealed_size(out) > RECORD_MAX_BYTES:
+    if _sealed_size(out) > cap:
         raise ValidationError(
-            f"--from-manifest: {cluster[:80]!r}'s scope entry alone is over the {RECORD_MAX_BYTES}-byte sealed record cap"
+            f"--from-manifest: {cluster[:80]!r}'s scope entry alone is over the {cap}-byte sealed record cap"
         )
     findings = sorted(document["findings"], key=lambda f: SEVERITY_RANK.get(str(f.get("severity")), len(SEVERITIES)))
     left_out: dict[str, int] = {}
     left_out_severity: dict[str, int] = {}
     # Room for the limitation that counts what is left out.
-    budget = RECORD_MAX_BYTES - RECORD_LEFT_OUT_RESERVE
+    budget = cap - RECORD_LEFT_OUT_RESERVE
     commands = _record_commands(out["clusters"])
     for drafted in findings:
         finding = _fit_item(compact_record_finding(_redacted_candidate(drafted), commands))
@@ -24717,19 +24772,44 @@ def _seal_from_manifest(args: argparse.Namespace, audit_id: str, manifest: dict,
     """Draft the record of `args.cluster` from `manifest`, create `--file`
     exclusively, and print the record sealed; stamped as collected by
     `record --collect` when `collected_at` is given."""
-    record = record_from_manifest(empty_record(audit_id), manifest, args.cluster, audit_id)
-    validate_record(record, audit_id)
-    if collected_at is not None:
-        record[RECORD_COLLECTED_BY_KEY] = RECORD_COLLECTED_BY
-        record[RECORD_COLLECTED_AT_KEY] = collected_at
-    line = seal_record(record)
+    def drafted(cap: int) -> dict:
+        record = record_from_manifest(empty_record(audit_id), manifest, args.cluster, audit_id, cap)
+        validate_record(record, audit_id)
+        if collected_at is not None:
+            record[RECORD_COLLECTED_BY_KEY] = RECORD_COLLECTED_BY
+            record[RECORD_COLLECTED_AT_KEY] = collected_at
+        return record
+
+    # The text route's record, which stdout carries for the worker to return
+    # (and an older parent to read), and the file's, which the worker attaches
+    # whole (#9795): every finding when the cluster fits the artifact cap,
+    # else the same severity-filled record, saying why, never one cut short.
+    text = drafted(RECORD_MAX_BYTES)
+    full = drafted(RECORD_ARTIFACT_MAX_BYTES)
+    if _record_left_out(full):
+        _add_record_limitation(text, RECORD_OVER_ARTIFACT_CAP_TEXT.format(cap=RECORD_ARTIFACT_MAX_BYTES // 1024))
+        full = text
+    line = seal_record(text)
+    file_line = line if full is text else seal_record(full, RECORD_ARTIFACT_MAX_BYTES)
     try:
         fd = os.open(args.file, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     except FileExistsError as exc:
         raise ValidationError(f"--file: {args.file} already exists; the sealed record is created by this command alone") from exc
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        fh.write(json.dumps(record, indent=2) + "\n")
+        fh.write(file_line + "\n")
     sys.stdout.write(line + "\n")
+
+
+def _record_left_out(record: dict) -> bool:
+    """Whether drafting `record` left findings out over its cap."""
+    marker = RECORD_LEFT_OUT_TEXT.split("{by_severity}", 1)[1].split("{checks}", 1)[0]
+    return any(marker in str(e.get("limitations") or "") for e in record["clusters"])
+
+
+def _add_record_limitation(record: dict, text: str) -> None:
+    if record["clusters"]:
+        entry = record["clusters"][-1]
+        entry["limitations"] = "; ".join(p for p in (str(entry.get("limitations") or "").strip(), text) if p)
 
 
 COLLECTOR_SCRIPT = "collect.py"
@@ -24829,10 +24909,7 @@ def handle_assemble(args: argparse.Namespace) -> None:
             if not path:
                 results.append((target, f"{target} (no saved result)", ""))
                 continue
-            try:
-                results.append((target, path, Path(path).read_text(encoding="utf-8")))
-            except (OSError, UnicodeDecodeError) as exc:
-                results.append((target, path, f"(unreadable: {exc})"))
+            results.append(_saved_result(target, path))
         document, refused = assemble_document(results, own, audit_id, collected)
     add_listing_unavailable(document, unlisted, more)
     for line in refused:
