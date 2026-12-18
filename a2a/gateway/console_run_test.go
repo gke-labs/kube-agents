@@ -175,7 +175,7 @@ func TestARunTasksNoLongerHoldsIsExpired(t *testing.T) {
 }
 
 // Every step passes the answer scrub's shape rules on the way out, a second
-// pass after the executor's: a credential in thinking, prose or a tool title
+// pass after the executor's: a credential in prose or a tool title
 // comes back redacted.
 func TestAStepsCredentialComesBackScrubbed(t *testing.T) {
 	keys := newCRKeys(t)
