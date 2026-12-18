@@ -785,7 +785,7 @@ listing as `unchanged_paths` and `changed_paths_only`, with the same permission 
 `content` lists assertions over what the pull request writes, for a case whose answer is an object
 with particular fields rather than any change at all: the `ContainerCluster` a provisioning request
 should add, carrying both beta APIs, with every node pool it adds off E2. Each entry names `paths`
-(`fnmatch` globs over the files the pull request adds; a removed file is skipped, and any other file a glob names is an error, below), an
+(`fnmatch` globs over the files the pull request adds or modifies; a removed file is skipped, and any other file a glob names is an error, below), an
 optional `kind`, an optional dotted `field` that steps through lists
 (`spec.enableK8sBetaApis.enabledApis`; a key holding dots is bracketed,
 `spec.nodeConfig.labels["ate.dev/substrate-version"]`), an `op`, a `value` for the ops that compare,
@@ -821,12 +821,11 @@ and a `quantifier` of `all` (the default) or `any` over the documents kept.
   needs it. A quoted number (`"1"`) reads as the number, though the API server refuses it.
 - Every op but `absent` fails when no matching file holds such a document, so a case cannot pass on
   an object nobody added.
-- Only files the pull request adds are read, whole from the files listing's patch, which needs
-  only `pull_requests: read`. A glob that names any other file (modified, renamed), or an added
-  file GitHub left no patch for (large or binary), makes the check an error naming it: reading that
-  file needs a `/contents` read, which the check does not make yet (the grading mint carries
-  `contents: read` since #5519). A case asserting over an edit to an existing file (a node pool
-  resize in Terraform, say) needs that read added to the check first.
+- A file the pull request adds is read whole from the files listing's patch, which needs only
+  `pull_requests: read`; a modified file is read whole at the head through `/contents`, which needs
+  `contents: read`, and the grading mint carries both. A glob that names any other file (renamed,
+  copied), an added file GitHub left no patch for (large or binary), or a modified file `/contents`
+  does not return makes the check an error naming it.
 - GitHub only: on a GitLab merge request a check with `content`, `unchanged_paths`, `changed_paths_only` or `removed_paths` is an error, not a pass.
 
 ```yaml
