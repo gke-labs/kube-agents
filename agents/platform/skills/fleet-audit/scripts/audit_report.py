@@ -23850,6 +23850,30 @@ RECORD_SPLIT_HINT = (
     "Split it: give a long scope entry's checks_run over more `record --scope` calls for the same "
     "cluster (each extends the last), and keep each finding's excerpt to what shows the problem."
 )
+# `workspace` (#10462): the parent's own read-only checkout of the run's GitOps
+# repository, which `assemble --workspace` indexes for where each finding's
+# object is declared. The cluster children cannot read repositories, so on the
+# records route this checkout is the only source of those locations.
+#
+# Every failure is one line on stdout in this form, exit 0: the run goes on
+# without the locations, as a collector run without `--workspace` does.
+WORKSPACE_GAP = "no candidate will carry a declaration: {why}"
+# The vcs client's session key for the checkout, apart from any branch the
+# remediation path clones, so the two never take each other's copy.
+WORKSPACE_CLONE_KEY = "fleet-audit-declarations-{audit}"
+# The most the checkout may hold on disk, history included. `vcs_client.clone`
+# takes no size argument, so the checkout is measured after it lands and
+# discarded when over. Twice the collector's mirror bound (collect.py's
+# MIRROR_MAX_BYTES) because a clone carries its history beside the tree.
+WORKSPACE_MAX_BYTES = 128 << 20
+# The broker's refusal code for a clone over its own ceiling, and the knob that
+# raises it, named in the gap line as collect.py's `broker_mirror` names it.
+CLONE_TOO_LARGE_CODE = "CLONE_TOO_LARGE"
+BROKER_MAX_CLONE_BYTES_ENV = "CREDENTIAL_PROXY_MAX_CLONE_BYTES"
+WORKSPACE_OVERSIZED_WHY = (
+    "the checkout of {repo} is {size} bytes, over WORKSPACE_MAX_BYTES ({limit} bytes); it was removed "
+    f"(the broker's own limit is {BROKER_MAX_CLONE_BYTES_ENV})"
+)
 
 
 def _record_canonical(value: object) -> str:
@@ -24580,6 +24604,82 @@ def handle_fill(args: argparse.Namespace) -> None:
     _write_assembled(Path(path), document)
     pending = _pending_fills(document)
     log(f"fill: {args.finding} filled. " + (f"Still to fill: {', '.join(pending)}" if pending else "Every finding is filled; run `finish --assembled`."))
+
+
+def _tree_bytes(root: Path) -> int:
+    """The bytes the regular files under `root` hold, links not followed."""
+    total = 0
+    for directory, _subdirs, names in os.walk(root):
+        for name in names:
+            path = Path(directory, name)
+            if not path.is_symlink():
+                total += path.stat().st_size
+    return total
+
+
+def declarations_workspace(audit_id: str) -> tuple[str, str]:
+    """The parent's checkout of the run's GitOps repository, as `(path, "")`,
+    or `("", why)` when there is none to give.
+
+    The repository is the one `start` recorded for this run. The broker
+    decides whether this run's credential may clone it: a refusal is a gap,
+    never something to work around. The checkout lands under the vcs client's
+    scratch root, never in the remediation workspace, whose every file
+    `finish` would publish as a fix.
+    """
+    record = read_run_record(audit_id)
+    if record is None:
+        return "", "this run has no run record to read its GitOps repository from; run `start` first"
+    repo = str(record.get("repo") or "")
+    if repo == NO_FORGE_REPO:
+        return "", "no GitOps repository is connected to this run"
+    try:
+        import vcs_client
+    except ImportError as exc:
+        return "", f"the vcs client is not importable here ({exc})"
+    if not proxy_endpoint():
+        return "", f"CREDENTIAL_PROXY_URL is unset, so {repo} cannot be cloned"
+    key = WORKSPACE_CLONE_KEY.format(audit=audit_id)
+    try:
+        # `force`: the copy under this key is only ever this command's, and it
+        # never holds a commit.
+        cloned = vcs_client.clone(repo, force=True, key=key)
+    except vcs_client.VcsError as exc:
+        if exc.code == CLONE_TOO_LARGE_CODE:
+            return "", f"the broker refused to clone {repo} as too large; raise {BROKER_MAX_CLONE_BYTES_ENV} on the broker"
+        code = f" [{exc.code}]" if exc.code else ""
+        return "", f"the broker did not clone {repo}{code}: {exc}"
+    except OSError as exc:
+        return "", f"cloning {repo} failed: {exc}"
+    path = Path(str(cloned.get("path") or ""))
+    try:
+        size = _tree_bytes(path)
+    except OSError as exc:
+        return "", f"the checkout of {repo} could not be measured: {exc}"
+    if size > WORKSPACE_MAX_BYTES:
+        try:
+            vcs_client.discard(repo, key=key)
+        except (vcs_client.VcsError, OSError):
+            shutil.rmtree(path, ignore_errors=True)
+        return "", WORKSPACE_OVERSIZED_WHY.format(repo=repo, size=size, limit=WORKSPACE_MAX_BYTES)
+    return str(path), ""
+
+
+def handle_workspace(args: argparse.Namespace) -> None:
+    """Print the parent's checkout of the GitOps repository, or one gap line.
+
+    Exit 0 either way: the locations it feeds are optional, and the run must
+    not stop for want of them.
+    """
+    audit_id = validate_audit_id(args.audit)
+    path, why = declarations_workspace(audit_id)
+    if path:
+        log(f"workspace: cloned the GitOps repository to {path}; pass it to `assemble --workspace`.")
+        sys.stdout.write(path + "\n")
+        return
+    line = WORKSPACE_GAP.format(why=why)
+    log(f"workspace: {line}")
+    sys.stdout.write(line + "\n")
 
 
 def handle_grep(args: argparse.Namespace) -> None:
@@ -30231,6 +30331,13 @@ def build_parser() -> argparse.ArgumentParser:
     fill_parser.add_argument("--remediation-note", default=None)
     fill_parser.add_argument("--findings-file", default=None, help="The assembled document, if not at the run's findings path.")
 
+    workspace_parser = subparsers.add_parser(
+        "workspace",
+        help="Clone the run's GitOps repository for `assemble --workspace` (#10462) and print its path, "
+        "or one `no candidate will carry a declaration: <why>` line; exit 0 either way.",
+    )
+    workspace_parser.add_argument("--audit", required=True, help="Audit id.")
+
     list_parser = subparsers.add_parser(
         "list",
         help="Name the files in a snapshot of the repository, so a remediation path can be "
@@ -30351,6 +30458,8 @@ def main(argv: list[str] | None = None) -> int:
             handle_assemble(args)
         elif args.subcommand == "fill":
             handle_fill(args)
+        elif args.subcommand == "workspace":
+            handle_workspace(args)
         elif args.subcommand == "precheck":
             handle_precheck(args)
         elif args.subcommand == "remediate":

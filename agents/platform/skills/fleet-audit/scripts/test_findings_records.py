@@ -10,6 +10,8 @@ import argparse
 import contextlib
 import io
 import json
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -20,6 +22,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "scripts"))
 
 import audit_report  # noqa: E402
+import vcs_client  # noqa: E402
 
 AUDIT = "compliance-audit"
 
@@ -1011,6 +1014,120 @@ class RecordsTest(unittest.TestCase):
         rc, _, err = self.run_cmd(["record", "--audit", AUDIT, "--file", str(self.dir / "r.json"), "--from-manifest", str(self.child_manifest())])
         self.assertEqual(rc, 2)
         self.assertIn("--from-manifest and --cluster go together", err)
+
+
+
+def git_checkout(root, files):
+    """A real git repository at `root` holding `files` (path -> text), committed."""
+    root.mkdir(parents=True, exist_ok=True)
+    for rel, text in files.items():
+        target = root / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8")
+    env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
+           "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid"}
+    for argv in (["init", "-q"], ["add", "-A"], ["commit", "-q", "-m", "init"]):
+        subprocess.run(["git", *argv], cwd=root, check=True, env=env, capture_output=True)
+    return root
+
+
+class WorkspaceTest(unittest.TestCase):
+    """`workspace` (#10462): the parent's checkout for `assemble --workspace`."""
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.dir, ignore_errors=True))
+        self.record = {"repo": "acme/fleet", "context_repos": []}
+        patches = [
+            mock.patch.object(audit_report, "read_run_record", side_effect=lambda audit_id, repo=None: self.record),
+            mock.patch.dict(os.environ, {"CREDENTIAL_PROXY_URL": "http://broker.invalid"}),
+        ]
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def run_workspace(self):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = audit_report.main(["workspace", "--audit", AUDIT])
+        return rc, out.getvalue(), err.getvalue()
+
+    def stub_clone(self, files=None):
+        calls = []
+
+        def clone(repository, branch=None, *, force=False, key=None):
+            calls.append((repository, force, key))
+            tree = git_checkout(self.dir / "vcs" / "copy", files or {"clusters/prod-a/app.yaml": "kind: ConfigMap\n"})
+            return {"path": str(tree), "repo": repository}
+
+        return clone, calls
+
+    def assert_gap(self, rc, out, why):
+        self.assertEqual(rc, 0)
+        lines = out.splitlines()
+        self.assertEqual(len(lines), 1, out)
+        self.assertTrue(lines[0].startswith("no candidate will carry a declaration: "), out)
+        self.assertIn(why, lines[0])
+
+    def test_prints_the_path_of_the_checkout_the_client_made(self):
+        clone, calls = self.stub_clone()
+        with mock.patch.object(vcs_client, "clone", side_effect=clone):
+            rc, out, err = self.run_workspace()
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out, f"{self.dir / 'vcs' / 'copy'}\n")
+        self.assertTrue((Path(out.strip()) / ".git").is_dir())
+        # The run's recorded repository, under a key of its own, never a branch.
+        self.assertEqual(calls, [("acme/fleet", True, f"fleet-audit-declarations-{AUDIT}")])
+
+    def test_no_forge_is_a_gap_and_clones_nothing(self):
+        self.record = {"repo": audit_report.NO_FORGE_REPO, "context_repos": []}
+        with mock.patch.object(vcs_client, "clone", side_effect=AssertionError("cloned")):
+            rc, out, _ = self.run_workspace()
+        self.assert_gap(rc, out, "no GitOps repository is connected")
+
+    def test_no_run_record_is_a_gap(self):
+        self.record = None
+        rc, out, _ = self.run_workspace()
+        self.assert_gap(rc, out, "run `start` first")
+
+    def test_an_unset_broker_is_a_gap(self):
+        with mock.patch.dict(os.environ, {"CREDENTIAL_PROXY_URL": ""}), \
+                mock.patch.object(vcs_client, "clone", side_effect=AssertionError("cloned")):
+            rc, out, _ = self.run_workspace()
+        self.assert_gap(rc, out, "CREDENTIAL_PROXY_URL is unset")
+
+    def test_a_client_that_will_not_import_is_a_gap(self):
+        with mock.patch.dict(sys.modules, {"vcs_client": None}):
+            rc, out, _ = self.run_workspace()
+        self.assert_gap(rc, out, "the vcs client is not importable")
+
+    def test_the_broker_refusing_the_clone_is_a_gap(self):
+        refused = vcs_client.VcsError("this caller may not use clone", code="CALLER_VERB_FORBIDDEN")
+        with mock.patch.object(vcs_client, "clone", side_effect=refused):
+            rc, out, _ = self.run_workspace()
+        self.assert_gap(rc, out, "[CALLER_VERB_FORBIDDEN]")
+
+    def test_the_broker_refusing_a_clone_as_too_large_names_its_knob(self):
+        refused = vcs_client.VcsError("too large", code=audit_report.CLONE_TOO_LARGE_CODE)
+        with mock.patch.object(vcs_client, "clone", side_effect=refused):
+            rc, out, _ = self.run_workspace()
+        self.assert_gap(rc, out, "CREDENTIAL_PROXY_MAX_CLONE_BYTES")
+
+    def test_a_checkout_over_the_bound_is_removed_and_is_a_gap(self):
+        clone, _ = self.stub_clone({"clusters/prod-a/big.yaml": "x" * 4096})
+        with mock.patch.object(vcs_client, "clone", side_effect=clone), \
+                mock.patch.object(vcs_client, "discard", side_effect=vcs_client.VcsError("no session")), \
+                mock.patch.object(audit_report, "WORKSPACE_MAX_BYTES", 1024):
+            rc, out, _ = self.run_workspace()
+        self.assert_gap(rc, out, "over WORKSPACE_MAX_BYTES (1024 bytes)")
+        self.assertIn("CREDENTIAL_PROXY_MAX_CLONE_BYTES", out)
+        self.assertFalse((self.dir / "vcs" / "copy").exists())
+
+    def test_any_other_client_failure_is_a_gap(self):
+        for error in (vcs_client.VcsError("the broker could not be reached"), OSError("disk full")):
+            with self.subTest(error=error), mock.patch.object(vcs_client, "clone", side_effect=error):
+                rc, out, _ = self.run_workspace()
+                self.assert_gap(rc, out, str(error))
 
 
 if __name__ == "__main__":
