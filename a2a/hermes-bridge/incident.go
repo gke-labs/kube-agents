@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
+	"github.com/gke-labs/kube-agents/a2a/lib/chatanswer"
 )
 
 // A pushed report, attached to the reply under it. The relay
@@ -36,6 +37,9 @@ const (
 	// or the one the gateway relayed (lib.PushedReport.IncidentSource). One
 	// key, so a reader of the log finds the source on either path.
 	incidentSourceLogKey = "source"
+	// optionTextLogKey is the key of the log line for an option reply under
+	// the report of an alert run: whether the frame carries the option's text.
+	optionTextLogKey = "optionText"
 	// incidentPath is session-kv's lookup, by the chat and thread a report
 	// was stored against.
 	incidentPath = "/v1/incidents/by-thread"
@@ -205,7 +209,7 @@ func (b *Bridge) attachPushedReport(ctx context.Context, sessionID string, env *
 		if lib.IsIncidentApply(prompt, report.Text) {
 			b.recordIncidentApply(ctx, env, sessionID, key)
 		}
-		return incidentReply(report.Text, prompt)
+		return b.replyUnderReport(env, report.Text, report.IncidentSource, prompt)
 	}
 	if b.cfg.RouteURL == "" || strings.TrimSpace(b.cfg.RouteKey) == "" {
 		return prompt
@@ -226,9 +230,35 @@ func (b *Bridge) attachPushedReport(ctx context.Context, sessionID string, env *
 		if lib.IsIncidentApply(prompt, incident.report) {
 			b.recordIncidentApply(ctx, env, sessionID, key)
 		}
-		return incidentReply(incident.report, prompt)
+		return b.replyUnderReport(env, incident.report, incident.source, prompt)
 	}
 	return prompt
+}
+
+// replyUnderReport is prompt with report framed ahead of it (incidentReply).
+// When the report is the post of an alert route's run (source is
+// lib.IncidentSourceAlert) and prompt applies one of its options
+// (lib.IsIncidentApply), the frame also carries the text of that option
+// (lib.FrameReportPick): the reply names a letter and no other detail, and
+// the persona shows the person the text and waits for a yes
+// (agents/chat/SOUL.md). A fixed reader takes the text
+// (chatanswer.TriageOptionOf); where it finds no option for the reply, the
+// frame says that the turn has no text of the option. The source only adds
+// this: a report of any other source, and an absent source, is framed as
+// before.
+func (b *Bridge) replyUnderReport(env *lib.Envelope, report, source, prompt string) string {
+	if source != lib.IncidentSourceAlert || !lib.IsIncidentApply(prompt, report) {
+		return incidentReply(report, prompt)
+	}
+	var pick *lib.OptionPick
+	if letter, ok := lib.IncidentApplyOption(prompt, report); ok {
+		if option, ok := chatanswer.TriageOptionOf(report, letter); ok {
+			pick = &lib.OptionPick{Letter: option.Letter, Text: option.Text, Recommended: letter == "" && option.Letter != ""}
+		}
+	}
+	b.cfg.Logger.Info("option reply framed under the report of an alert run",
+		"task", env.TaskID, optionTextLogKey, pick != nil)
+	return lib.FrameReportPick(report, pick, prompt)
 }
 
 // relayedReport is the report the gateway put on the submission, when it

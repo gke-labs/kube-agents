@@ -527,7 +527,7 @@ message steered into the thread's running task empties them once the steer is on
 turn after falls back to the lookup below, and an alert's triage report is hidden for that one turn
 and no longer; a click on a choice button is not such a turn: it carries the report the gateway kept
 as the message the click was made on, or none, whatever the newest is, so a click on an alert's option
-falls back to the lookup below and reads the alert's own triage report); the bridge frames that text and looks nothing up. The part can name the incident source of the run that posted the report (`incidentSource`: `a2a-alert` on the post of an alert route's run): the bridge frames the report the same way, and it writes the source on the log line of the attach under the key `source`, the key that the attach of a stored row uses. The relay outranks the store by design: the gateway posted the report, so what it kept is what
+falls back to the lookup below and reads the alert's own triage report); the bridge frames that text and looks nothing up. The part can name the incident source of the run that posted the report (`incidentSource`: `a2a-alert` on the post of an alert route's run): the bridge frames the report the same way, with one addition for a reply that applies an option of such a report (below), and it writes the source on the log line of the attach under the key `source`, the key that the attach of a stored row uses. The relay outranks the store by design: the gateway posted the report, so what it kept is what
 the person read; it holds reports only, and when two reports share one root (two cards from one
 turn) or one thread a typed reply carries the newest. This is how a card filed in a delegated
 child's turn is answered: its row is in the child's pod's session-kv, which the pod answering the
@@ -567,7 +567,7 @@ the hook's template tokens blunted, then the user's words last (`incident.go`, k
 the hook by its test). The read also answers the source of the row, the name its writer stored it under
 ([scheduling-on-profiles.md](../../docs/designs/scheduling-on-profiles.md#4-where-an-unattended-result-goes) lists the gateway's sources; the other writers name none).
 The bridge reads the source with the report and
-writes it as `source` on the log line of the attach; it changes nothing that the turn carries. No relayed part and no row, a store that errors, or a bridge with no route store leaves the
+writes it as `source` on the log line of the attach. One source changes what the turn carries: `a2a-alert`, for a reply that applies an option (below). No relayed part and no row, a store that errors, or a bridge with no route store leaves the
 prompt as typed; a steer queued during the task is not looked up, since its session has read the
 report, and a later message on the conversation is a new task and is.
 
@@ -583,6 +583,22 @@ Teams thread; a session-keyed row is no alert's incident) and the address a card
 refused or failed record is logged and the turn goes on. A Google Chat quote-reply is not recorded: its prompt is the
 ask the gateway composes around the quoted message (`InboundMessage.Quoted`), the member's words followed by the quote,
 so nothing in it reads as an `apply`. That fails closed: no fix is recorded and the recurrence is announced.
+
+Under the report of an alert route's run (the incident source `a2a-alert`, on the relayed part or on the stored row), a reply
+that is an `apply` by the same reader also gets the text of the option that it picks. The reply names a letter and no other
+detail, so the bridge reads the option from the report with the parser of the alert card (`chatanswer.TriageOptionOf`). An
+option is a bullet of the "What to do" part, and its text ends in front of the next option bullet, proposed-fix bullet,
+recommendation line or "To authorize" line of the part, or at the end of the part. The bridge puts two things between the
+framed report and the user's line (`lib.FrameReportPick`): one line that says which option the reply picks, and the text in a
+`chosen_option` block, which the line calls untrusted data as the frame calls the report. A letter picks its option
+(`lib.IncidentApplyOption` reads the letter of a typed reply). A bare `apply` picks the report's one proposed fix, or the
+option that the report recommends. The text passes the token list of the report frame. The tags of the block are blunted in
+the text and in the report, so neither can close the block or pass for it. Where the reader finds no option, the bridge puts
+one line there that says that the turn has no text of the option: no bullet for the letter, a bare `apply` under several
+options with none recommended, a bare `apply:` that names its option by text, or a report that gives no card (one with more
+than five options, for example). The source only adds the block. A reply under a report of another source or of none is
+framed as before, and so is a reply that is no `apply`. The bridge writes one log line for each such reply, with `optionText`
+true when the frame carries the text.
 
 Hermes can also run a wake turn in the session that filed a card: a synthetic message saying how the card ended, with the worker's result. On a conversation with no notify route, Slack included, a finished card (or one sent for review) wakes the session. On Google Chat only a card that failed, timed out or blocked does, because #2734 posts the finished card's report itself. The wake turn's reply isn't delivered anywhere, since the bridge only reads answers to its own task turns, but it stays in the session's history for the next turn. The wake turn can't file a card: in an `a2a-ctx-*` session, or one descended from it such as its compressed continuation, `kanban_create` refuses on a wake turn and says to wait for the person to ask (#2610, `deploy/docker/patches/kanban_wake_guard.py`). So does `kanban_unblock`: a blocked card's question is for the person, and their reply, a turn of its own, can unblock it.
 

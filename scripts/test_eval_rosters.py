@@ -983,6 +983,11 @@ INJECT_LANE_REQUESTING = [
     # objective's pull_request_opened leaf allows one.
     "platform-agent-pdb-pull-request",
     "rca-remediation-pr",
+    # remediation-alert-option-reply-opens-on-yes: a yes to the restated
+    # Option B under the stored triage report of an alert route's run opens
+    # the pull request for that option; its pull_request_opened leaf allows
+    # one.
+    "remediation-alert-option-reply-opens-on-yes",
     # remediation-triage-option-reply-opens-that-option: a reply of
     # `apply Option B` under a stored triage report opens the pull request
     # for that option; its pull_request_opened leaf allows one.

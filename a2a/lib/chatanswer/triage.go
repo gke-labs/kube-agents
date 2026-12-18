@@ -170,11 +170,13 @@ func (t triage) equal(o triage) bool {
 // prose is the lines of the body outside a fenced block, as the pass over the
 // whole report read each line; indented is whether one of them was an
 // indentedFence line in the report, before the body lost the lead of its
-// first line.
+// first line. rows is each line of the body in order, fenced lines included,
+// with whether it is prose.
 type triageSection struct {
 	heading, body string
 	prose         []string
 	indented      bool
+	rows          []triageRow
 }
 
 // triageRow is one line under a heading, and whether the pass over the report
@@ -220,6 +222,7 @@ func triagePart(heading string, rows []triageRow) triageSection {
 	lines := strings.Split(pyStrip(strings.Join(raw, "\n")), "\n")
 	s := triageSection{heading: heading, body: strings.Join(lines, "\n")}
 	for i, r := range rows {
+		s.rows = append(s.rows, triageRow{lines[i], r.outside})
 		if !r.outside {
 			continue
 		}

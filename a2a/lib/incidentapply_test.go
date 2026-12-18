@@ -70,6 +70,82 @@ func TestIsIncidentApplyRefusesAQuestionTheReportAsks(t *testing.T) {
 	}
 }
 
+// The option that an apply names: its letter as a capital, "" for a bare
+// apply, and none for a reply that is no apply or that names its option by
+// text alone.
+func TestIncidentApplyOption(t *testing.T) {
+	t.Parallel()
+	reports := readApplyCases(t).Reports
+	for _, c := range []struct {
+		text, report, letter string
+		ok                   bool
+	}{
+		{"apply", "buttons", "", true},
+		{"Apply.", "buttons", "", true},
+		{"please apply", "buttons", "", true},
+		{"apply please", "buttons", "", true},
+		{"apply ty", "buttons", "", true},
+		{"apply Option B", "buttons", "B", true},
+		{"yes, apply Option B", "buttons", "B", true},
+		{"ok apply b, thanks", "buttons", "B", true},
+		{"apply option c thanks", "buttons", "C", true},
+		{"~not that one~ apply Option B", "buttons", "B", true},
+		// Text behind a letter: the letter names the option.
+		{"apply Option B: Restore the secret", "buttons", "B", true},
+		{"apply b: restore  the *secret*.", "buttons", "B", true},
+		// Text behind a bare apply names the option, and no letter does.
+		{"apply: Restore the secret", "buttons", "", false},
+		// The letters that the pattern takes for a letter in any case.
+		{"apply ı", "buttons", "I", true},
+		{"apply İ", "buttons", "I", true},
+		{"apply K", "buttons", "K", true},
+		{"apply ſ", "buttons", "S", true},
+		// An option led by its label.
+		{"Restore the secret — apply Option B", "buttons", "B", true},
+		{"Restore the secret — apply", "proposed_fix", "", true},
+		// No apply.
+		{"apply the change", "buttons", "", false},
+		{"apply B: will it restart the pods?", "buttons", "", false},
+		{"what does Option B do?", "buttons", "", false},
+	} {
+		report, ok := reports[c.report]
+		if !ok {
+			t.Fatalf("case %q names report %q, which the table does not hold", c.text, c.report)
+		}
+		if letter, ok := IncidentApplyOption(c.text, report); letter != c.letter || ok != c.ok {
+			t.Errorf("IncidentApplyOption(%q) on the %s report = %q, %v; want %q, %v", c.text, c.report, letter, ok, c.letter, c.ok)
+		}
+	}
+}
+
+// On each reply of the shared table, a reply that is no apply names no
+// option, and a named letter is one capital A to Z.
+func TestIncidentApplyOptionOnTheSharedTable(t *testing.T) {
+	t.Parallel()
+	table := readApplyCases(t)
+	named := 0
+	for _, c := range table.Cases {
+		report := table.Reports[c.Report]
+		letter, ok := IncidentApplyOption(c.Text, report)
+		if !IsIncidentApply(c.Text, report) {
+			if ok {
+				t.Errorf("IncidentApplyOption(%q) on the %s report names an option, and the reply is no apply", c.Text, c.Report)
+			}
+			continue
+		}
+		if !ok {
+			continue
+		}
+		named++
+		if letter != "" && (len(letter) != 1 || letter[0] < 'A' || letter[0] > 'Z') {
+			t.Errorf("IncidentApplyOption(%q) on the %s report = %q, want one capital letter", c.Text, c.Report, letter)
+		}
+	}
+	if named == 0 {
+		t.Fatal("no reply of the table names an option; the test read nothing")
+	}
+}
+
 // pythonSpace is every character Python's `\s` matches in a str pattern,
 // read from CPython 3.13 (Unicode 15.1) over the whole code space.
 var pythonSpace = []rune{
