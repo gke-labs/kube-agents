@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -700,5 +701,84 @@ func TestAProfileParentsLineClosesToTheBareMarkOnAStatusShowingBackend(t *testin
 		if strings.Contains(e, "completed") {
 			t.Fatalf("line edits = %q, want it closed to %q", r.adapter.editsOf("msg-pp"), closed)
 		}
+	}
+}
+
+// A session turn whose submission never reaches the bus posts the bus
+// failure on its own, so it notifies, and its line closes to the glyph, as
+// the turn's other ends do on a backend that shows task status itself.
+func TestASessionTurnsBusFailurePostsItsNoticeAndClosesTheLineToTheGlyph(t *testing.T) {
+	t.Parallel()
+	r, _ := statusShowingProfileRig(t)
+	deleteTasksStream(t, r.url)
+	r.adapter.inbox <- InboundMessage{Conversation: "discord:g1/t-session-no-bus", Kind: "group", AuthorID: "1001", MessageID: "nb-1", Text: "/session is prod safe to upgrade?"}
+	waitFor(t, "the bus failure posted", postedContaining(r, noticeBusUnreachable))
+	line := r.adapter.postsContaining("⏳ submitted…")
+	if len(line) != 1 {
+		t.Fatalf("posts = %q, want the session turn's line", r.adapter.postTexts())
+	}
+	id := line[0].MessageID
+	waitFor(t, "the line closed to the glyph", func() bool {
+		return slices.Contains(r.adapter.editsOf(id), terminalGlyph(lib.StateFailed))
+	})
+	if got := r.adapter.editsOf(id); !slices.Equal(got, []string{terminalGlyph(lib.StateFailed)}) {
+		t.Fatalf("line edits = %q, want the glyph alone, the notice posted apart", got)
+	}
+}
+
+// A session turn's failure the relay never delivered, found by the heal on
+// the next message, closes the line to the glyph beside the status card the
+// heal posts, not to a "failed" header above it.
+func TestTheHealClosesASessionTurnsFailedLineToTheGlyph(t *testing.T) {
+	t.Parallel()
+	conv := "discord:g1/t-session-heal-failed"
+	r, exec, id, taskID := sessionLineRigTask(t, conv)
+	ctx := context.Background()
+	if err := exec.PublishStatus(ctx, lib.StateFailed, true); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the relay closed the line", func() bool {
+		return slices.Contains(r.adapter.editsOf(id), terminalGlyph(lib.StateFailed))
+	})
+	waitIdle(t, r, conv)
+	// The record as a relay that missed the terminal leaves it.
+	rec, err := r.g.reg.Get(ctx, conv)
+	if err != nil || rec == nil {
+		t.Fatal(err)
+	}
+	rec.ActiveTask = &ActiveTask{TaskID: taskID, StatusMsgID: id, SubmittedAt: time.Now().UTC()}
+	if err := r.g.reg.Put(ctx, rec); err != nil {
+		t.Fatal(err)
+	}
+	before := len(r.adapter.editsOf(id))
+	r.adapter.inbox <- InboundMessage{Conversation: conv, Kind: "group", AuthorID: "1001", MessageID: "heal-1", Text: "and now?"}
+	waitFor(t, "the heal's status card", postedContaining(r, "task `"+taskID+"` is **failed**"))
+	waitFor(t, "the heal closed the line", func() bool { return len(r.adapter.editsOf(id)) > before })
+	for _, e := range r.adapter.editsOf(id) {
+		if strings.Contains(e, string(lib.StateFailed)) {
+			t.Fatalf("line edits = %q, want it closed to %q", r.adapter.editsOf(id), terminalGlyph(lib.StateFailed))
+		}
+	}
+}
+
+// A session turn that never started, released by the heal on the next
+// message, closes its line to the never-started mark beside the notice, as
+// the reap's does, not to a "failed" header.
+func TestTheHealClosesANeverStartedSessionTurnsLineToItsMark(t *testing.T) {
+	t.Parallel()
+	r, _ := statusShowingProfileRig(t)
+	ctx := context.Background()
+	conv := "discord:g1/t-session-heal-never"
+	rec := seedTasklessDelegate(t, r, conv, defaultFirstEventGrace+time.Minute)
+	rec.ActiveTask.StatusMsgID = "msg-session-heal-never"
+	rec.Tasks[0].SessionLine = true
+	if err := r.g.reg.Put(ctx, rec); err != nil {
+		t.Fatal(err)
+	}
+	r.adapter.inbox <- InboundMessage{Conversation: conv, Kind: "group", AuthorID: "1001", MessageID: "heal-never-1", Text: "anyone there?"}
+	waitFor(t, "the never-started notice", postedContaining(r, fmt.Sprintf(neverStartedNotice, "task-never", r.g.cfg.FirstEventGrace)))
+	waitFor(t, "the line closed", func() bool { return len(r.adapter.editsOf("msg-session-heal-never")) > 0 })
+	if got := r.adapter.editsOf("msg-session-heal-never"); !slices.Equal(got, []string{lineNotStartedMark}) {
+		t.Fatalf("line edits = %q, want it closed to %q", got, lineNotStartedMark)
 	}
 }

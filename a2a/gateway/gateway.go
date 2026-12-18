@@ -386,7 +386,8 @@ var errTermBusGaveUp = errors.New("the bus didn't answer")
 var ErrTermBusLost = fmt.Errorf("%w: its connection to the bus was down mid-term", ErrLeadershipLost)
 
 // noticeBusUnreachable says a task's publish failed: on its rolling line, or
-// posted when the backend keeps none (StatusShower).
+// posted when the backend keeps none (StatusShower) or the line is a session
+// turn's there (sessionTurnKeepsLine).
 const noticeBusUnreachable = "❌ could not reach the bus; try again"
 
 // turnTimeout bounds one handler turn — an inbound message or a relay
@@ -2824,8 +2825,16 @@ func (g *Gateway) healActiveTask(ctx context.Context, rec *SessionRecord) {
 				state = healedTask.State
 			}
 			// The bare mark for a completed task on a backend that shows task
-			// status itself, as the relay closes the line there.
-			g.editLine(rec.Key, active.StatusMsgID, withLineNote(doneTerminalLine(state, "", g.showsTaskStatus(rec.Key)), active.LineNote), "")
+			// status itself, as the relay closes the line there; a session
+			// turn's line there (fixedStatusLine) closes to the glyph alone,
+			// beside the card or notice posted above, and to the reap's
+			// lineNotStartedMark for a task that never started.
+			fixed := g.fixedStatusLine(rec, active.TaskID)
+			line := lineEndText(state, "", g.showsTaskStatus(rec.Key), fixed)
+			if fixed && healedSource == TerminalNeverStarted {
+				line = lineNotStartedMark
+			}
+			g.editLine(rec.Key, active.StatusMsgID, withLineNote(line, active.LineNote), "")
 		}
 		g.releaseEndedTask(ctx, rec, active)
 		// The same rule as relayTerminal's, for the same terminal reaching
@@ -5129,9 +5138,19 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	}
 	if err != nil {
 		g.log.Error("task publish failed", lib.LogKeyTask, taskID, correlationAttr(correlationID), "err", err)
-		if statusMsgID != "" {
+		switch {
+		case sessionLine:
+			// A session turn's line on a backend that shows task status
+			// itself closes to the glyph, and the notice posts on its own,
+			// so it notifies, as the turn's other ends do there; it posts
+			// whether or not the line was.
+			if statusMsgID != "" {
+				g.editLine(rec.Key, statusMsgID, terminalGlyph(lib.StateFailed), "")
+			}
+			g.post(rec.Key, noticeBusUnreachable)
+		case statusMsgID != "":
 			_ = g.adapter.Edit(rec.Key, statusMsgID, noticeBusUnreachable)
-		} else if lineless {
+		case lineless:
 			// No line to put it on, and nothing else would say the ask
 			// went nowhere.
 			g.post(rec.Key, noticeBusUnreachable)

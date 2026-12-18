@@ -29,11 +29,11 @@ const (
 // nobody has spoken since: the task id, the grace, and what the next
 // message will do. Nothing is released here (noticeNoFirstEvent says why),
 // so the line hedges on a start that is merely late.
+const noFirstEventNotice = "⚠️ task `%s` has produced nothing on its event stream in %s; unless it starts first, your next message here starts a new task instead of going to it"
+
 // lineNotStartedMark is a session turn's line beside the no-first-event
 // notice (markSessionLineNotStarted): the notice's glyph alone.
 const lineNotStartedMark = "⚠️"
-
-const noFirstEventNotice = "⚠️ task `%s` has produced nothing on its event stream in %s; unless it starts first, your next message here starts a new task instead of going to it"
 
 // reapLoop enforces the idle TTL — a session nobody has written to for the
 // TTL loses its pod — the overdue bound on a reused pod's running task
