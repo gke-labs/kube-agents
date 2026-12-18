@@ -1103,6 +1103,13 @@ const childResultScrubMargin = 16 << 10
 // nothing of sealed records: a sealed line it changes fails its digest at
 // the parent, which refuses the record (fail-closed). A changed text is
 // logged at Warn, naming the child and its profile, never the text.
+//
+// A completed child's record artifact (#9795) goes beside the text as
+// Record when the same scrub leaves it as it is (childRecord), and as
+// RecordRefused, a fixed reason, when the scrub would change it or the
+// child's worker refused it. An end over childResultRecordBudget with it
+// goes without it, and an end the bus refuses with it is sent again without
+// it, so the parent always gets the end; its text's record is capped.
 func (g *Gateway) publishChildResult(ctx context.Context, rec *SessionRecord, parent, child TaskRef, state lib.TaskState, result, reason string, record relayedRecord) error {
 	text := reason
 	if state == lib.StateCompleted {

@@ -9,6 +9,13 @@ package workeradapter
 // report's header. The file adds no authority: it holds what the model
 // already reads. The collectors still check each record's seal.
 //
+// An end carrying the child's whole record (lib.ChildResult.Record, #9795)
+// also gets <id>.record beside it, written first: more than the turn shows,
+// since the turn quotes the text's capped record, but only what the child's
+// worker and the gateway relayed unchanged by their scrubs, and this
+// worker's scrub would not change. A refused record gets <id>.record-refused
+// with the reason instead (saveRecord).
+//
 // The filename is the gateway-issued child task id, held to
 // delegationFileID; anything else gets no file. The directory is reached
 // without following a symlink at any component, created private when
@@ -153,7 +160,8 @@ func writeDelegationFileAs(dirfd int, dir, child, suffix, text string) (string, 
 // end naming a child already written gets no file of its own (O_EXCL): no
 // path line ever names bytes another end's report carries. Empty dir writes
 // nothing. It returns the failures, for the log; an end that fails just gets
-// no path line.
+// no path line. Each end's record file, or its refusal, is written before its
+// result file (saveRecord).
 func (w *childWait) saveResults(dir string, scrub func(string) string) []error {
 	if dir == "" || len(w.got) == 0 {
 		return nil
@@ -199,7 +207,8 @@ func (w *childWait) saveResults(dir string, scrub func(string) string) []error {
 			continue
 		}
 		// The record artifact first: a refusal that can't be saved leaves
-		// the end no file at all, never one read as the text route.
+		// the end no file at all, never one read as the text route without
+		// the refusal's limitation.
 		if refusing, err := saveRecord(dirfd, dir, c, scrub); err != nil {
 			errs = append(errs, err)
 			if refusing {
@@ -218,8 +227,8 @@ func (w *childWait) saveResults(dir string, scrub func(string) string) []error {
 
 // The record artifact's files beside a child's <id>.txt (#9795): the
 // record, or why it was refused. The fleet-audit assemble reads the record
-// in place of the text's capped copy, and takes a refusal as the record
-// refused, never the text's copy instead.
+// in place of the text's capped copy, and on a refusal reads the text's
+// capped record with a fixed limitation saying the whole record was refused.
 const (
 	delegationRecordSuffix        = ".record"
 	delegationRecordRefusedSuffix = ".record-refused"

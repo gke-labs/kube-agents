@@ -23796,8 +23796,9 @@ RECORD_ITEM_MAX_BYTES = 8 * 1024
 # under it with room for the reply's other lines. A real CI cluster (30-39
 # candidates, about 550 bytes a finding after compaction, an 8 KiB scope
 # entry) needs about 27 KiB; a busier one fills by severity and counts the
-# rest. Carrying records through the store, not the reply, is the fix that
-# scales (#9572).
+# rest. The seal's --file carries the whole record, up to
+# RECORD_ARTIFACT_MAX_BYTES, which the worker attaches beside the result as
+# the record artifact and the parent saves beside it (#9795).
 RECORD_MAX_BYTES = 48 * 1024
 # The document parts a record carries, in the order the document lists them.
 RECORD_PARTS = ("clusters", "skipped", "findings", "declared", "resolved_because", "declared_intent_searched")
@@ -24172,14 +24173,15 @@ class SavedResult(NamedTuple):
     path: str
     text: str
     cap: int = RECORD_MAX_BYTES
-    refused: str = ""  # why the parent's worker refused the record artifact, or ""
+    refused: str = ""  # why the record artifact was refused on the way (child's worker, gateway or parent's worker), or ""
     text_route: str = ""  # with an artifact, the result it was saved beside
 
 
 def _saved_result(target: str, path: str) -> SavedResult:
     """One `--record-file` pair read: the record artifact saved beside the
-    result when there is one, its refusal when the parent's worker refused
-    it, else the result itself (the text route)."""
+    result when there is one, its refusal when it was refused on the way
+    (by the child's worker, the gateway or the parent's worker), else the
+    result itself (the text route)."""
     saved = Path(path)
     if saved.suffix == ".txt":
         stem = saved.with_suffix("")
@@ -30620,7 +30622,12 @@ def build_parser() -> argparse.ArgumentParser:
         "working record --file, or print the record sealed with --seal as the task's result.",
     )
     record_parser.add_argument("--audit", required=True, help="Audit id.")
-    record_parser.add_argument("--file", required=True, help="The working record, created on the first item.")
+    record_parser.add_argument(
+        "--file",
+        required=True,
+        help="The working record, created on the first item. With --seal and --from-manifest or --collect, the "
+        "sealed whole record (up to 512 KiB), which the worker attaches as the record artifact.",
+    )
     record_item = record_parser.add_mutually_exclusive_group()
     record_item.add_argument("--scope", action="store_true", help="One cluster's scope entry; a second for the same cluster adds checks.")
     record_item.add_argument("--finding", action="store_true", help="One finding, after its cluster's scope entry.")
@@ -30631,8 +30638,9 @@ def build_parser() -> argparse.ArgumentParser:
     record_parser.add_argument(
         "--seal",
         action="store_true",
-        help="Print the record as one sealed line, the task's result. With --from-manifest, a cluster child's one "
-        "command: draft the record, create --file (refused if it exists) and print it sealed.",
+        help="Print the record as one sealed line, the task's result. With --from-manifest or --collect, a cluster "
+        "child's one command: draft the record, create --file (refused if it exists) holding it whole, and print "
+        "it sealed within the result's cap, then a second line with --file's sha256.",
     )
     record_item.add_argument(
         "--from-manifest",

@@ -1255,9 +1255,11 @@ type ChildResult struct {
 	// relays it, at most ChildRecordCap bytes, on a completed end only. A
 	// parent that doesn't know the field reads Text alone, as before (#9795).
 	Record []byte `json:"record,omitempty"`
-	// RecordRefused, instead of Record, is why the gateway didn't relay the
-	// child's record artifact: its scrub changed it. A parent that reads it
-	// takes the child's record as refused, never its Text's capped copy.
+	// RecordRefused, instead of Record, is why the child's record artifact
+	// wasn't relayed: the child's worker or the gateway refused it because a
+	// scrub would change it. A parent that reads it saves the refusal, and
+	// the fleet-audit assemble reads the Text's capped record with a fixed
+	// limitation saying the whole record was refused.
 	RecordRefused string `json:"recordRefused,omitempty"`
 }
 

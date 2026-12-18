@@ -1,8 +1,8 @@
 package workeradapter
 
 // Verbatim collector records (#5620). A fleet-audit child runs one collector
-// command and returns the one line it prints, a sealed record its parent
-// merges. Its model relays that line in its own reply, and a model can't
+// command and returns the record line it prints, a sealed record its parent
+// merges (the fleet-audit seal also prints its record file's digest line). Its model relays that line in its own reply, and a model can't
 // retype kilobytes of opaque text verbatim: live runs saw the line dropped,
 // and changed inside so it no longer decoded. The parent's worker already
 // saves each child's end as it arrives (delegationfiles.go); this is the
@@ -30,22 +30,26 @@ package workeradapter
 // carries. After a qualifying call whose stdout printed the record and the
 // file's digest line, the worker reads that one file once, with the checks
 // recordFile lists, and keeps it only when those bytes hash to the digest;
-// the adapter publishes it as the record artifact (lib.ArtifactRecord),
-// scrubbed as the result is. That guards against a stale or mismatched
-// file. Any other outcome attaches nothing, and the parent reads the
-// result's capped record as before.
+// the adapter publishes it as the record artifact (lib.ArtifactRecord) when
+// the scrub would leave it as it is, and a content-free refusal part in its
+// place when it wouldn't (publishRecord). That guards against a stale or
+// mismatched file. Any other outcome attaches nothing, and the parent reads
+// the result's capped record as before.
 //
 // This guards against relay corruption, not a hostile agent: the agent runs
 // in the same pod with a writable home, and could make an allowlisted command
 // print what it likes, as it could always write any line in its own reply.
 // The collector's seal is a digest, not a signature, either way.
 //
-// Nothing here widens what reaches the parent. The record is text the child's
-// own tool printed and the model already read. The result still goes through
-// the child's scrub (publishResult), and the parent's delivery still cuts it at
+// The result's record is text the child's own tool printed and the model
+// already read. The result still goes through the child's scrub
+// (publishResult), and the parent's delivery still cuts it at
 // lib.ChildResultTextCap and scrubs it before it saves the file or shows it
-// (childwait.go, delegationfiles.go). The collectors still check each record's
-// seal, slice and cluster.
+// (childwait.go, delegationfiles.go). The record artifact carries more, up
+// to lib.ChildRecordCap, from a file the model may not have read whole, and
+// is not cut: it reaches the parent only when neither the child's worker's
+// scrub, nor the gateway's, nor the parent's would change it. The collectors
+// still check each record's seal, slice and cluster.
 
 import (
 	"bytes"
@@ -397,7 +401,10 @@ func (c *verbatimCapture) logMatch(named, cmd *VerbatimCommand, reason string) {
 // code (any: a collector prints a record naming its own read error and exits
 // 1) and didn't time out, its output wasn't cut, and exactly one such line
 // is there. Any other result of
-// an allowlisted call leaves no record, so the last run decides.
+// an allowlisted call leaves no record, so the last run decides. For an
+// entry with a File, a call whose arguments named it and whose stdout also
+// had exactly one whole digest line keeps the file as the record artifact
+// when recordFile reads it and it hashes to that digest.
 func (c *verbatimCapture) ended(ev Event) {
 	if c == nil {
 		return
