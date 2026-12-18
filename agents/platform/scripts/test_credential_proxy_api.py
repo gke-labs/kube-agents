@@ -838,6 +838,7 @@ class AgentAPIProxyTest(unittest.TestCase):
 
     def test_a_body_shorter_than_its_content_length_is_400_and_is_not_forwarded(self):
         for name, sent in (
+            ("no bytes", b""),
             ("bytes that are no JSON object", b'{"input": '),
             ("a complete JSON object", b'{"input": "hello"}'),
         ):
