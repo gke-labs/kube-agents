@@ -386,31 +386,55 @@ cap (`ok`), at most one worker (`elevated`), or no worker (`critical`, a sampler
 or headroom under one 512 MiB worker reserve). A reading that admits less than the last decision,
 or the same, decides at once. A reading that admits more is classified again with 256 MiB
 (`HYSTERESIS_BAND_MIB`, half a worker reserve) taken off its headroom, and the tick admits what
-that reading admits, never less than the last decision. At the default 4,096 MiB budget the
+that reading admits, never less than the last decision. The band covers the two steps between the
+decisions, from no worker to one and from one to the headroom cap; past them, the cap of one worker
+per 512 MiB of headroom follows each reading with no band. At the default 4,096 MiB budget the
 dispatcher stops admitting below 512 MiB of headroom and admits again from 768 MiB. It turns
 `elevated` below 15% free, 614.4 MiB, and returns to `ok` from 871 MiB. From just under one
 reserve, the exit of one idle worker, about 430 MiB, clears the band.
 
 A hold lasts at most 30 s from its first tick (`HYSTERESIS_HOLD_SECONDS`, six ticks at the 5 s
-interval); the first tick after that decides on its reading alone. Without the limit, a working set
-inside the band holds until a worker exits. With no worker left to exit, as with an idle set near a
-line or coordinators that wait on their children, the dispatcher would then admit nothing until the
-gateway restarts. The limit is measured in seconds because the wake nudge and a second board each
-add ticks. A tick that decides on its reading ends the hold, so a reading that falls back under the
-line starts the next hold from zero.
+interval); after that, the first tick whose reading admits more decides on its reading alone.
+Without the limit, a working set inside the band holds until a worker exits. With no worker left to
+exit, as with an idle set near a line or coordinators that wait on their children, the dispatcher
+would then admit nothing until the gateway restarts. The limit is measured in seconds because the
+wake nudge and a second board each add ticks. A reading that falls back to the last decision keeps
+the hold's start while it stays within one band under the line, where the band added to its
+headroom would admit more. Restarting the hold at each such dip lets noise across the line hold the
+decision for as long as the noise lasts, and the queue bound never refuses a coordinator's
+children, so they would wait without a reply. A deeper reading, a reading that admits less than the
+last decision, or one the band clears ends the hold.
 
-A held `ok` reading reaches upstream's guard as `elevated`, so the tick spawns at most one worker
-and counts as limited, which lets it refuse a card past the queue bound as any limited tick does; a
-hold at no worker sets the headroom cap to zero. Both log lines name the band, and the pressure
-line gives the hold's age. The last decision lives in the gateway process: a restart starts without
-one, a tick that failed closed counts as one that admitted no worker, and a tick decided on
-upstream's `/proc/meminfo` reading clears it. A tick at a full slot cap reads no sample and leaves
-the decision as it was.
+A held `ok` reading reaches upstream's guard as `elevated`, so the tick spawns at most one worker; a
+hold at no worker sets the headroom cap to zero. A held tick refuses no card. Its record still says
+it is limited, but `tick_was_limited` answers no for it, because its reading would have spawned a
+card the tick cannot name. The refusal waits for the first tick that decides on its reading, so a
+hold delays a refusal and never causes one, at any queue bound down to the 10 s floor. Capping the
+hold at half the bound was the alternative; it shortens the hysteresis on an install with a short
+bound and still refuses, during the hold, a card that waited before the hold began.
+
+The pressure line of a held tick names the band and the hold's age; the headroom line names the
+band only on a hold at no worker, the one hold that changes the cap. The last decision lives in the
+gateway process: a restart starts without one, a tick that failed closed counts as one that
+admitted no worker, and a tick decided on upstream's `/proc/meminfo` reading clears it. A tick at a
+full slot cap reads no sample and leaves the decision as it was.
+
+A change that lets a tick spawn when its cap is zero, such as a drain slot borrowed from the
+container's hard limit while coordinators wait on their children, must tell a hold from an
+exhausted budget. It reads the headroom, `budget - usage` against one worker reserve, or it runs
+before the hold sets the cap to zero. A held tick has at least one reserve of headroom, so it
+borrows no slot; a check on the cap alone turns every hold at no worker with a waiting coordinator
+into a burst.
+
 [`test_kanban_admission.py`](../../deploy/docker/patches/test_kanban_admission.py) drives the two
 patched calls over seeded random memory curves near each line: no tick admits more than its own
 reading, no hold outlasts the limit, and between steps a decision reverses on the next tick only
-where a hold ran out. The seed's curves reverse 28 times in 36,000 ticks, and 742 times with the
-band at zero.
+where a hold ran out. The seed's curves reverse 88 times in 36,000 ticks, and 742 times with the
+band at zero. A second set reads ±30 MiB of noise around the one-reserve line after a tick that
+admitted no worker, and checks that from any reading that admits, an admission follows within the
+hold and the longest run of readings that admit none. Around 505 MiB free at 4,096 MiB, the first
+admission comes at a median of 50 s (p90 70 s); with the hold restarted at every dip, the median
+was 2,595 s and 19 of 200 runs admitted nothing in 10,000 s.
 
 ## What later stages add
 

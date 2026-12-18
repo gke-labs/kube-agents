@@ -816,12 +816,16 @@ A tick admits one new worker per 512 MiB of headroom under the budget: from an i
 the larger. To admit more, raise the request, not the limit: under node pressure the kubelet evicts
 the pod once its working set passes the request ([`admission`](#specharnesstuning)).
 
-A tick admits more workers than the tick before it only when the headroom clears the threshold by
-256 MiB. At the default budget the dispatcher stops admitting below 512 MiB of headroom and admits
-again from 768 MiB, so a reading near a threshold does not admit and refuse on alternate ticks. This
-hold lasts at most 30 seconds. After that the reading alone decides, so a working set that stays
-less than 256 MiB past a threshold still gets workers. On a held tick, the `kanban admission:`
-pressure line names the band and how long the hold has run.
+Two steps wait for the headroom to clear their threshold by 256 MiB: from admitting no worker to
+admitting one, and from one worker to the headroom cap. At the default budget the dispatcher stops
+admitting below 512 MiB of headroom and admits again from 768 MiB, so a reading near a threshold
+does not admit and refuse on alternate ticks. Past those steps, the headroom cap of one worker per
+512 MiB follows each reading with no band.
+
+A hold lasts at most 30 seconds. After that, the first reading that allows a worker decides, so a
+working set near a threshold still gets workers. A held tick refuses no card for capacity; only a
+tick that decides on its reading does. On a held tick, the `kanban admission:` pressure line names
+the band and how long the hold has run.
 
 [`docs/designs/safe-throttling.md`](https://github.com/gke-labs/kube-agents/blob/main/docs/designs/safe-throttling.md)
 is the design for admission by memory beside this count: a pressure guard on the container's own
