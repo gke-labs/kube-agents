@@ -46,7 +46,6 @@ import re
 import subprocess
 import sys
 from pathlib import Path, PurePosixPath
-from typing import NamedTuple
 
 # Append global scripts path to allow importing the shared helpers
 sys.path.append("/opt/defaults/scripts")
@@ -80,8 +79,8 @@ DECISION_MEMORY_DIRS = vcs_client.DECISION_MEMORY_DIRS
 DECISION_MEMORY_SCRIPT_REL = vcs_client.DECISION_MEMORY_SCRIPT_REL
 DECISION_MEMORY_HEADING = vcs_client.DECISION_MEMORY_HEADING
 DECISION_MEMORY_VALID_EXIT_CODES = vcs_client.DECISION_MEMORY_VALID_EXIT_CODES
-# The message of the revision that records attribution keys alone, when the
-# caller had already committed every change of its own (manifest_attribution).
+# The message of the revision that records the attribution keys alone, after
+# the caller's own changes are a revision (manifest_attribution).
 ATTRIBUTION_COMMIT_MESSAGE = "chore: add kube-agents attribution metadata"
 # `git diff --name-status` statuses whose base-side file declared objects.
 BASE_SIDE_STATUSES = ("M", "D", "T")
@@ -89,34 +88,23 @@ BASE_SIDE_STATUSES = ("M", "D", "T")
 HEAD_SIDE_STATUSES = ("A", "M", "T")
 
 
-class KustomizeLayout(NamedTuple):
-    """What the kustomization files of the working copy and the base say."""
-
-    # Every file a kustomization file lists as a patch.
-    patches: frozenset
-    # Directories holding a kustomization file this cannot read. Such a file
-    # may list a patch anywhere (`../patches/web.yaml`), so any file may be one.
-    unreadable: frozenset
-
-    def is_patch(self, path: str) -> bool:
-        """Whether `path` is, or may be, a patch file."""
-        return bool(self.unreadable) or path in self.patches
-
-
-def _kustomize_layout(tree: Path, against: str, base_side: list[str]) -> KustomizeLayout:
+def _kustomize_patches(tree: Path, against: str, base_side: list[str]) -> frozenset | None:
     """The patch files of the working copy and of `against`, so a patch file
-    the change deletes is still known as one. Each
-    listed path is resolved against the directory of the file that lists it.
-    `base_side` names the kustomization files the change modifies or removes:
-    every other one reads the same at `against` as in the working copy."""
+    the change deletes is still known as one; None when a kustomization file
+    cannot be listed or read, because such a file may list a patch anywhere
+    (`../patches/web.yaml`), so any file may be one. Each listed path is
+    resolved against the directory of the file that lists it. `base_side`
+    names the kustomization files the change modifies or removes: every other
+    one reads the same at `against` as in the working copy."""
     patches: set[str] = set()
-    unreadable: set[str] = set()
+    readable = True
 
     def read(directory: str, text: str | None, where: str) -> None:
+        nonlocal readable
         listed = None if text is None else manifest_attribution.kustomize_patch_paths(text)
         if listed is None:
             log(f"Attribution keys not added: cannot read the kustomization file in {directory or '.'} {where}")
-            unreadable.add(directory)
+            readable = False
             return
         patches.update(posixpath.normpath(posixpath.join(directory, patch)) for patch in listed)
 
@@ -141,8 +129,8 @@ def _kustomize_layout(tree: Path, against: str, base_side: list[str]) -> Kustomi
         read(posixpath.dirname(path), text, f"at {against}")
     if working.returncode != 0:
         log("Attribution keys not added: cannot list the kustomization files")
-        unreadable.add("")
-    return KustomizeLayout(frozenset(patches), frozenset(unreadable))
+        readable = False
+    return frozenset(patches) if readable else None
 
 
 def _short_branch(branch: str) -> str:
@@ -741,8 +729,8 @@ def attribute_changes(session: dict, base: str) -> list[str]:
         for status, path in changes
         if status in BASE_SIDE_STATUSES and PurePosixPath(path).name in manifest_attribution.KUSTOMIZATION_FILENAMES
     ]
-    layout = _kustomize_layout(tree, against, base_side)
-    manifests = [(status, path) for status, path in manifests if not layout.is_patch(path)]
+    patches = _kustomize_patches(tree, against, base_side)
+    manifests = [(status, path) for status, path in manifests if patches is not None and path not in patches]
     bases: dict = {}
     heads: dict = {}
     # Files yaml_edit refuses, at the head or in the version they replace.
