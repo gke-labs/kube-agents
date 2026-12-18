@@ -397,6 +397,12 @@ class SpawnTest(ListFixture):
         self.list({"yield": []})
         self.assertEqual(self.due([{"id": "paused", "enabled": False}, {"id": "x", "enabled": False, "disabled_by": "someone"}]), [])
 
+    def test_a_mark_on_a_job_still_yielded_but_no_longer_marked_is_not_due(self):
+        # The scan takes the yield branch for it and leaves the mark alone, so
+        # a tick would have nothing to do; the mark lifts at the next start.
+        self.list({"yield": ["stall-watch"], "mark": []})
+        self.assertEqual(self.due([{"id": "stall-watch", **MARK, "next_run_at": "2099-01-01T00:00:00+00:00"}]), [])
+
 
 if __name__ == "__main__":
     unittest.main()

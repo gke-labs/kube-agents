@@ -486,9 +486,11 @@ def yield_mark_holds(job_id: str) -> bool:
 
 def yield_mark_lift_pending(job_id: str) -> bool:
     """Whether a job carrying the mark is due to have it lifted in the running
-    pod: the operator's list can be read and no longer marks it. Exactly when
-    the due scan's lift (cron_off_gate._reenable_unmarked) acts, so a tick
-    spawned for it has work to do; an unreadable or absent list never lifts."""
+    pod: the operator's list can be read and neither yields nor marks it.
+    Exactly when the due scan's lift (cron_off_gate._reenable_unmarked) acts,
+    which only a job the list doesn't yield reaches, so a tick spawned for it
+    has work to do; an unreadable or absent list never lifts, and a job still
+    yielded keeps its mark until the entrypoint's lift at the next start."""
     gate = load_yield_gate()
     if gate is None:
         return False
@@ -496,7 +498,7 @@ def yield_mark_lift_pending(job_id: str) -> bool:
         listed = gate.read_yield_list()
     except Exception:  # noqa: BLE001 - the reader never raises; a spawn filter must not either
         return False
-    return listed.active and job_id not in listed.mark_ids
+    return listed.active and job_id not in listed.yield_ids and job_id not in listed.mark_ids
 
 
 def _yield_marked(job: object) -> bool:
