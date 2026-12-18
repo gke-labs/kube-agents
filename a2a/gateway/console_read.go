@@ -167,6 +167,9 @@ type consoleReader interface {
 	consoleReportSource
 	// The chats op's hourly direct aggregates (consoleChatsFrozen).
 	directChatsFreezer
+	// channelTitles is whether the chats op lists channel titles
+	// (Gateway.channelTitles).
+	channelTitles() bool
 }
 
 // directChatsFreezer stores and serves each backend's direct aggregate for an
@@ -188,6 +191,7 @@ func (r gatewayConsoleReader) Sessions(ctx context.Context) ([]*SessionRecord, e
 func (r gatewayConsoleReader) Get(ctx context.Context, key string) (*SessionRecord, error) {
 	return r.g.reg.Get(ctx, key)
 }
+func (r gatewayConsoleReader) channelTitles() bool { return r.g.channelTitles }
 func (r gatewayConsoleReader) Probe(ctx context.Context, key, taskID string) (ConversationState, error) {
 	return r.g.probeConversation(ctx, key, taskID)
 }
@@ -228,7 +232,7 @@ func consoleRead(ctx context.Context, identity *identitytoken.Verifier, ps *Pseu
 		if err != nil {
 			return unavailable
 		}
-		return consoleChatsFrozen(ctx, r, ps, recs, ask.Limit, time.Now())
+		return consoleChatsFrozen(ctx, r, ps, recs, ask.Limit, time.Now(), r.channelTitles())
 	case lib.ConsoleReadConversations:
 		recs, err := r.Sessions(ctx)
 		if err != nil {
@@ -288,19 +292,21 @@ func consoleRead(ctx context.Context, identity *identitytoken.Verifier, ps *Pseu
 	return lib.ConsoleReadAnswer{Code: lib.ConsoleReadMalformed, Message: "not a console read op"}
 }
 
-// consoleChats is the chats op's page at now, at the switches' positions,
-// with the direct aggregates as computed now, not frozen (consoleChatsAt).
-func consoleChats(ps *Pseudonymizer, recs []*SessionRecord, limit int, now time.Time) lib.ConsoleReadAnswer {
-	return consoleChatsAt(ps, recs, limit, now, titlePrivateChannels, aggregateDirectChats)
+// consoleChats is the chats op's page at now, at the switches' positions
+// with channel titles as titles says, with the direct aggregates as
+// computed now, not frozen (consoleChatsAt).
+func consoleChats(ps *Pseudonymizer, recs []*SessionRecord, limit int, now time.Time, titles bool) lib.ConsoleReadAnswer {
+	return consoleChatsAt(ps, recs, limit, now, titles, titlePrivateChannels, aggregateDirectChats)
 }
 
 // consoleChatsFrozen is the chats op's page at now, at the switches'
 // positions, with each backend's direct aggregate the one f serves for the
 // hour now is in: a backend whose hour holds no direct conversation has no
-// row, and one whose freeze fails has none either.
-func consoleChatsFrozen(ctx context.Context, f directChatsFreezer, ps *Pseudonymizer, recs []*SessionRecord, limit int, now time.Time) lib.ConsoleReadAnswer {
+// row, and one whose freeze fails has none either. Channel rows carry
+// titles only with titles on (Gateway.channelTitles).
+func consoleChatsFrozen(ctx context.Context, f directChatsFreezer, ps *Pseudonymizer, recs []*SessionRecord, limit int, now time.Time, titles bool) lib.ConsoleReadAnswer {
 	hour := now.UTC().Truncate(consoleChatAggregatePrecision)
-	return consoleChatsPage(ps, recs, limit, now, titlePrivateChannels, aggregateDirectChats, func(backend string, live frozenDirectChats) (frozenDirectChats, bool) {
+	return consoleChatsPage(ps, recs, limit, now, titles, titlePrivateChannels, aggregateDirectChats, func(backend string, live frozenDirectChats) (frozenDirectChats, bool) {
 		v, err := f.FreezeDirectChats(ctx, backend, hour, live)
 		return v, err == nil
 	})
@@ -309,9 +315,10 @@ func consoleChatsFrozen(ctx context.Context, f directChatsFreezer, ps *Pseudonym
 // consoleChatsAt is the chats op's page: the chat conversations among recs,
 // most recently active first, at most limit (ConsoleReadListMax when zero or
 // past it). A channel conversation's row carries a stable id, the backend,
-// the kind, its exact last activity, and a title only when it may show one
-// (chatTitledAt) and its channel, as the newest placing turn in any of the
-// channel's threads saw it, is open too (chatChannelStates). Direct
+// the kind, its exact last activity, and, with titles on, a title only when
+// it may show one (chatTitledAt) and its channel, as the newest placing turn
+// in any of the channel's threads saw it, is open too (chatChannelStates).
+// Direct
 // conversations (consoleChatDirect) are listed as aggregateDirect says; the
 // aggregate is computed here from the records as they are now, with the
 // gates of the hour now is in, and not frozen (consoleChatsFrozen is). A
@@ -319,8 +326,8 @@ func consoleChatsFrozen(ctx context.Context, f directChatsFreezer, ps *Pseudonym
 // record from before the marks, say) is in no row and no count until a turn
 // places it. No row carries anything else of a record: no key, no
 // requester, no turn and no text but a title.
-func consoleChatsAt(ps *Pseudonymizer, recs []*SessionRecord, limit int, now time.Time, privateChannels, aggregateDirect bool) lib.ConsoleReadAnswer {
-	return consoleChatsPage(ps, recs, limit, now, privateChannels, aggregateDirect, nil)
+func consoleChatsAt(ps *Pseudonymizer, recs []*SessionRecord, limit int, now time.Time, titles, privateChannels, aggregateDirect bool) lib.ConsoleReadAnswer {
+	return consoleChatsPage(ps, recs, limit, now, titles, privateChannels, aggregateDirect, nil)
 }
 
 // consoleDirectFreeze is the hour's value of a backend's direct aggregate
@@ -331,7 +338,7 @@ type consoleDirectFreeze func(backend string, live frozenDirectChats) (frozenDir
 // is on, every chat backend's aggregate replaced by the hour's frozen value,
 // a zero count included, so a backend with no row at the hour's first read
 // gets none until the hour turns.
-func consoleChatsPage(ps *Pseudonymizer, recs []*SessionRecord, limit int, now time.Time, privateChannels, aggregateDirect bool, freeze consoleDirectFreeze) lib.ConsoleReadAnswer {
+func consoleChatsPage(ps *Pseudonymizer, recs []*SessionRecord, limit int, now time.Time, titles, privateChannels, aggregateDirect bool, freeze consoleDirectFreeze) lib.ConsoleReadAnswer {
 	states := chatChannelStates(recs)
 	hour := now.UTC().Truncate(consoleChatAggregatePrecision)
 	out := []lib.ConsoleChat{}
@@ -370,7 +377,7 @@ func consoleChatsPage(ps *Pseudonymizer, recs []*SessionRecord, limit int, now t
 			continue
 		}
 		c := lib.ConsoleChat{ID: consoleChatRowID(ps, rec, now), Backend: backend, Kind: rec.Kind, LastActivity: rec.LastActivity}
-		if chatTitledAt(rec, privateChannels) && (privateChannels || chatChannelOpen(rec, states)) {
+		if titles && chatTitledAt(rec, privateChannels) && (privateChannels || chatChannelOpen(rec, states)) {
 			c.Title = rec.Title
 		}
 		out = append(out, c)

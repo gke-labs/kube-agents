@@ -60,7 +60,7 @@ func freezeLog() (*slog.Logger, *lockedBuffer) {
 func frozenPage(t *testing.T, reg *Registry, recs []*SessionRecord, now time.Time) []lib.ConsoleChat {
 	t.Helper()
 	log, _ := freezeLog()
-	return consoleChatsFrozen(context.Background(), kvDirectChatsFreezer{reg, log}, crPS, recs, 0, now).Chats
+	return consoleChatsFrozen(context.Background(), kvDirectChatsFreezer{reg, log}, crPS, recs, 0, now, true).Chats
 }
 
 func directRow(page []lib.ConsoleChat, backend string) (lib.ConsoleChat, bool) {
@@ -346,7 +346,7 @@ func TestAFreezeErrorOmitsTheRow(t *testing.T) {
 			return fail
 		}
 		log, buf := freezeLog()
-		page := consoleChatsFrozen(context.Background(), kvDirectChatsFreezer{reg, log}, crPS, recs, 0, freezeHour.Add(time.Minute)).Chats
+		page := consoleChatsFrozen(context.Background(), kvDirectChatsFreezer{reg, log}, crPS, recs, 0, freezeHour.Add(time.Minute), true).Chats
 		if row, ok := directRow(page, slackBackend); ok {
 			t.Errorf("%s fails: the direct row is served: %+v", name, row)
 		}

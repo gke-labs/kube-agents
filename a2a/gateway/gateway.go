@@ -266,8 +266,9 @@ func (g *Gateway) startFresh(ctx context.Context, rec *SessionRecord, promptID s
 // keepOptIn re-creates what startFresh's delete took with the record and the
 // next message's mint would not put back: a "/session" opt-in where the default
 // route is not the session route, a console conversation's owner (#9208),
-// whatever the route, and a channel thread's word that its channel is private
-// (privateChannelWitness). The fresh record carries those, the conversation's
+// whatever the route, and, with channel titles on (channelTitles), a channel
+// thread's word that its channel is private (privateChannelWitness): only
+// titles read that word. The fresh record carries those, the conversation's
 // kind and where its adapter placed it (Channel, Open, OpenAt, GroupDM), its
 // creation and activity times (CreatedAt, PrevActivity, LastActivity
 // touched now), and a new context,
@@ -279,7 +280,7 @@ func (g *Gateway) startFresh(ctx context.Context, rec *SessionRecord, promptID s
 // route it. A record a racing message minted first is left as it is.
 func (g *Gateway) keepOptIn(ctx context.Context, old *SessionRecord) {
 	keepRoute := old.SessionRouted && !(g.spawner != nil && g.cfg.DefaultAddressee == RouteSession)
-	if !keepRoute && old.Owner == nil && !privateChannelWitness(old) {
+	if !keepRoute && old.Owner == nil && !(g.channelTitles && privateChannelWitness(old)) {
 		return
 	}
 	rec := &SessionRecord{
@@ -516,6 +517,11 @@ func SupervisorAgreement(cfg *Config) lib.AgreementPolicy {
 
 // Gateway wires the adapter, the session manager, and the bus client.
 type Gateway struct {
+	// channelTitles is whether this gateway titles channel conversations
+	// and lists their titles in the console chats op: channelTitlesDefault
+	// (off) in production. A test turns it on before Run to exercise the
+	// title machinery.
+	channelTitles bool
 	// profiles is the AgentProfiles this gateway can address, kept from
 	// their cards on DIRECTORY (startProfileDirectory).
 	profiles *profileDirectory
@@ -1073,6 +1079,7 @@ func New(o Options) (*Gateway, error) {
 		return nil, err
 	}
 	g := &Gateway{
+		channelTitles:    channelTitlesDefault,
 		turnBudget:       turnTimeout,
 		cfg:              o.Config,
 		client:           o.Client,
@@ -4711,7 +4718,7 @@ func (g *Gateway) startTask(ctx context.Context, rec *SessionRecord, msg Inbound
 	// nothing. A click's text is a button's, and a message action's is
 	// someone else's message quoted, not an ask.
 	if taskID != "" && !msg.Click && !msg.Shortcut {
-		titleChatConversation(rec, backend, msg.Text)
+		titleChatConversation(rec, backend, msg.Text, g.channelTitles)
 	}
 	return taskID
 }

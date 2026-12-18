@@ -9,6 +9,14 @@ import (
 
 // A chat conversation's stored title (#10221).
 
+// startTitlesRig is startRig with channel titles on (Gateway.channelTitles),
+// set before Run, for the cases that exercise the title machinery that
+// production runs with off.
+func startTitlesRig(t *testing.T) *rig {
+	t.Helper()
+	return startRigOn(t, startServer(t).ClientURL(), nil, nil, func(g *Gateway) { g.channelTitles = true })
+}
+
 func TestOnlyAChannelChatConversationIsTitledAndOnlyOnce(t *testing.T) {
 	const ask = "<@U1> why is checkout failing? it was fine yesterday"
 	const want = "why is checkout failing?"
@@ -46,7 +54,7 @@ func TestOnlyAChannelChatConversationIsTitledAndOnlyOnce(t *testing.T) {
 		"wrong chat prefix":      {"slack:C1/1", "group", true, true, gchatBackend, "", ""},
 	} {
 		rec := &SessionRecord{Key: tc.key, Kind: tc.kind, Channel: tc.channel, Open: tc.open}
-		titleChatConversation(rec, tc.backend, ask)
+		titleChatConversation(rec, tc.backend, ask, true)
 		if rec.Title != tc.want {
 			t.Errorf("%s: title %q, want %q", name, rec.Title, tc.want)
 		}
@@ -59,18 +67,18 @@ func TestOnlyAChannelChatConversationIsTitledAndOnlyOnce(t *testing.T) {
 
 	// Set once: a later ask keeps the first title.
 	rec := &SessionRecord{Key: "slack:C1/1", Kind: "group", Channel: true, Open: true}
-	titleChatConversation(rec, slackBackend, ask)
-	titleChatConversation(rec, slackBackend, "something else entirely")
+	titleChatConversation(rec, slackBackend, ask, true)
+	titleChatConversation(rec, slackBackend, "something else entirely", true)
 	if rec.Title != want {
 		t.Errorf("after a second ask: title %q, want the first ask's %q", rec.Title, want)
 	}
 	// An ask that sanitizes to nothing leaves it for the next one.
 	rec = &SessionRecord{Key: "slack:C1/2", Kind: "group", Channel: true, Open: true}
-	titleChatConversation(rec, slackBackend, "<https://example.com/x> <@U1>")
+	titleChatConversation(rec, slackBackend, "<https://example.com/x> <@U1>", true)
 	if rec.Title != "" {
 		t.Fatalf("an ask of a bare link and a mention titled %q", rec.Title)
 	}
-	titleChatConversation(rec, slackBackend, "restart the canary")
+	titleChatConversation(rec, slackBackend, "restart the canary", true)
 	if rec.Title != "restart the canary" {
 		t.Errorf("the next ask titled %q, want %q", rec.Title, "restart the canary")
 	}
@@ -82,7 +90,7 @@ func TestOnlyAChannelChatConversationIsTitledAndOnlyOnce(t *testing.T) {
 // for what a real adapter reads off the platform.
 func TestAGroupConversationIsTitledByItsFirstAdmittedAsk(t *testing.T) {
 	t.Parallel()
-	r := startRig(t)
+	r := startTitlesRig(t)
 	conv := "discord:g1/t-title"
 	r.adapter.inbox <- InboundMessage{Conversation: conv, Kind: "group", Channel: true, Open: true, AuthorID: "1001", MessageID: "m-0", Text: "stop"}
 	rec := waitForRecord(t, r, conv, "the stop's record write", func(rec *SessionRecord) bool { return !rec.LastUserMessage.IsZero() })
@@ -96,7 +104,7 @@ func TestAGroupConversationIsTitledByItsFirstAdmittedAsk(t *testing.T) {
 
 func TestARefusedAskDoesNotTitleTheConversation(t *testing.T) {
 	t.Parallel()
-	r := startRig(t)
+	r := startTitlesRig(t)
 	deleteCapBucket(t, r.url)
 	conv := "discord:g1/t-title-refused"
 	r.adapter.inbox <- InboundMessage{Conversation: conv, Kind: "group", Channel: true, Open: true, AuthorID: "1001", MessageID: "m-1", Text: "do a thing"}
@@ -112,7 +120,7 @@ func TestARefusedAskDoesNotTitleTheConversation(t *testing.T) {
 
 func TestADMIsNeverTitled(t *testing.T) {
 	t.Parallel()
-	r := startRig(t)
+	r := startTitlesRig(t)
 	ctx := context.Background()
 	dm, group := "discord:dm/c-title", "discord:g1/t-title-beside"
 	r.adapter.inbox <- InboundMessage{Conversation: dm, Kind: "dm", AuthorID: "1001", MessageID: "m-1", Text: "my private question about payroll"}
@@ -137,7 +145,7 @@ func TestADMIsNeverTitled(t *testing.T) {
 // path it is never titled, beside a channel conversation that is.
 func TestAGroupDMIsNeverTitled(t *testing.T) {
 	t.Parallel()
-	r := startRig(t)
+	r := startTitlesRig(t)
 	ctx := context.Background()
 	gdm, channel := "discord:g1/t-group-dm", "discord:g1/t-channel"
 	r.adapter.inbox <- InboundMessage{Conversation: gdm, Kind: "group", AuthorID: "1001", MessageID: "m-1", Text: "our private plans"}
@@ -176,11 +184,11 @@ func TestAnAskThatMayHoldACredentialGivesNoTitle(t *testing.T) {
 		"full-width key": "why does ＡＫＩＡＩＯＳＦＯＤＮＮ７ＥＸＡＭＰＬＥ fail to list buckets?",
 	} {
 		rec := &SessionRecord{Key: "slack:C1/1", Kind: "group", Channel: true, Open: true}
-		titleChatConversation(rec, slackBackend, ask)
+		titleChatConversation(rec, slackBackend, ask, true)
 		if rec.Title != "" {
 			t.Errorf("%s: titled %q", name, rec.Title)
 		}
-		titleChatConversation(rec, slackBackend, "restart the canary in prod")
+		titleChatConversation(rec, slackBackend, "restart the canary in prod", true)
 		if rec.Title != "restart the canary in prod" {
 			t.Errorf("%s: the clean ask after it titled %q", name, rec.Title)
 		}
@@ -192,7 +200,7 @@ func TestAnAskThatMayHoldACredentialGivesNoTitle(t *testing.T) {
 // message quoted.
 func TestAClickOrAMessageActionDoesNotTitle(t *testing.T) {
 	t.Parallel()
-	r := startRig(t)
+	r := startTitlesRig(t)
 	for _, msg := range []InboundMessage{
 		{Conversation: "discord:g1/t-click", Click: true, Text: "Restart the pod"},
 		{Conversation: "discord:g1/t-shortcut", Shortcut: true, Text: "about this message: the build broke"},
@@ -243,7 +251,7 @@ func TestKeepOptInCarriesTheChannelMarks(t *testing.T) {
 // listed without its title.
 func TestNewOnAThreadThatSawItsChannelPrivateKeepsItClosed(t *testing.T) {
 	t.Parallel()
-	r := startRig(t)
+	r := startTitlesRig(t)
 	ctx := context.Background()
 	t0 := time.Date(2026, 12, 18, 9, 0, 0, 0, time.UTC)
 	open := &SessionRecord{Key: "slack:C5/100.1", Kind: "group", Channel: true, Open: true, OpenAt: t0, Title: "how is the canary?", LastActivity: t0}
@@ -253,7 +261,7 @@ func TestNewOnAThreadThatSawItsChannelPrivateKeepsItClosed(t *testing.T) {
 	if err != nil || kept == nil {
 		t.Fatalf("the kept record: %v %v", kept, err)
 	}
-	for _, c := range consoleChats(crPS, []*SessionRecord{open, kept}, 0, t0.Add(time.Hour)).Chats {
+	for _, c := range consoleChats(crPS, []*SessionRecord{open, kept}, 0, t0.Add(time.Hour), true).Chats {
 		if c.ID == consoleChatID(crPS, open.Key) && c.Title != "" {
 			t.Fatalf("after /new on the thread that saw C5 private, the open thread lists %q", c.Title)
 		}
@@ -266,7 +274,7 @@ func TestNewOnAThreadThatSawItsChannelPrivateKeepsItClosed(t *testing.T) {
 // title would be listed until a later turn in the channel placed a record.
 func TestNewOnAnOrdinaryThreadKeepsItsChannelsPrivateWord(t *testing.T) {
 	t.Parallel()
-	r := startRig(t)
+	r := startTitlesRig(t)
 	ctx := context.Background()
 	t0 := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
 	open := &SessionRecord{Key: "slack:C7/100.1", ContextID: "ctx-a", Kind: "group", Channel: true, Open: true, OpenAt: t0, Title: "how is the canary?", LastActivity: t0, CreatedAt: t0}
@@ -283,7 +291,7 @@ func TestNewOnAnOrdinaryThreadKeepsItsChannelsPrivateWord(t *testing.T) {
 	if err != nil {
 		t.Fatalf("sessions: %v", err)
 	}
-	for _, c := range consoleChats(crPS, recs, 0, time.Now()).Chats {
+	for _, c := range consoleChats(crPS, recs, 0, time.Now(), true).Chats {
 		if c.ID == consoleChatID(crPS, open.Key) && c.Title != "" {
 			t.Fatalf("after /new on the thread that saw C7 private, the open thread lists %q", c.Title)
 		}
@@ -304,7 +312,7 @@ func TestAnUndatedPrivateRecordClosesItsChannel(t *testing.T) {
 	open := &SessionRecord{Key: "slack:C6/100.1", Kind: "group", Channel: true, Open: true, OpenAt: t0, Title: "is the queue draining?", LastActivity: t0}
 	undated := &SessionRecord{Key: "slack:C6/50.1", Kind: "group", Channel: true}
 	for _, recs := range [][]*SessionRecord{{open, undated}, {undated, open}} {
-		for _, c := range consoleChats(crPS, recs, 0, t0.Add(time.Hour)).Chats {
+		for _, c := range consoleChats(crPS, recs, 0, t0.Add(time.Hour), true).Chats {
 			if c.ID == consoleChatID(crPS, open.Key) && c.Title != "" {
 				t.Errorf("beside an undated private record, the open thread lists %q", c.Title)
 			}
@@ -313,7 +321,7 @@ func TestAnUndatedPrivateRecordClosesItsChannel(t *testing.T) {
 	// An undated record of another channel closes nothing here.
 	elsewhere := &SessionRecord{Key: "slack:C7/50.1", Kind: "group", Channel: true}
 	found := false
-	for _, c := range consoleChats(crPS, []*SessionRecord{open, elsewhere}, 0, t0.Add(time.Hour)).Chats {
+	for _, c := range consoleChats(crPS, []*SessionRecord{open, elsewhere}, 0, t0.Add(time.Hour), true).Chats {
 		if c.ID == consoleChatID(crPS, open.Key) {
 			found = c.Title == open.Title
 		}
@@ -372,7 +380,7 @@ func TestALateTurnDoesNotReopenAChannelMadePrivate(t *testing.T) {
 	if !late.OpenAt.Equal(t0.Add(time.Minute).Add(100 * time.Microsecond)) {
 		t.Errorf("the late turn's state time %v, want when it was sent", late.OpenAt)
 	}
-	for _, c := range consoleChats(crPS, []*SessionRecord{open, closed, late}, 0, t0.Add(time.Hour)).Chats {
+	for _, c := range consoleChats(crPS, []*SessionRecord{open, closed, late}, 0, t0.Add(time.Hour), true).Chats {
 		if c.Title != "" {
 			t.Errorf("after a late turn sent before C3 went private, %q is listed", c.Title)
 		}
@@ -416,7 +424,7 @@ func TestARecordStrippedByAnOlderGatewayKeepsItsChannelClosed(t *testing.T) {
 	t0 := time.Date(2026, 12, 18, 9, 0, 0, 0, time.UTC)
 	open := &SessionRecord{Key: "slack:C8/100.1", Kind: "group", Channel: true, Open: true, OpenAt: t0, Title: "is the rollout stuck?", LastActivity: t0}
 	title := func(recs ...*SessionRecord) string {
-		for _, c := range consoleChats(crPS, recs, 0, t0.Add(2*time.Hour)).Chats {
+		for _, c := range consoleChats(crPS, recs, 0, t0.Add(2*time.Hour), true).Chats {
 			if c.ID == consoleChatID(crPS, open.Key) {
 				return c.Title
 			}

@@ -246,7 +246,7 @@ func TestSlackShortcutPlacedByInfoIsDatedAtTheRead(t *testing.T) {
 	open := &SessionRecord{Key: "slack:C1/50.1", Kind: "group", Channel: true, Open: true, OpenAt: t0, Title: "how is the canary?", LastActivity: t0}
 	closed := &SessionRecord{Key: turns[0].Conversation, Kind: turns[0].Kind, LastActivity: t0.Add(5 * time.Minute)}
 	noteChannelAt(closed, turns[0], t0.Add(5*time.Minute))
-	for _, c := range consoleChats(crPS, []*SessionRecord{open, closed}, 0, t0.Add(time.Hour)).Chats {
+	for _, c := range consoleChats(crPS, []*SessionRecord{open, closed}, 0, t0.Add(time.Hour), true).Chats {
 		if c.Title != "" {
 			t.Errorf("after a shortcut read C1 private, %q is listed", c.Title)
 		}

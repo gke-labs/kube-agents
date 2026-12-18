@@ -91,7 +91,11 @@ type fakeConsoleReader struct {
 	reportErr  error
 	readErr    error
 	readErrKey string
+	// titles turns channel titles on (Gateway.channelTitles).
+	titles bool
 }
+
+func (f fakeConsoleReader) channelTitles() bool { return f.titles }
 
 func (f fakeConsoleReader) ReportKeys(_ context.Context, bucket string) ([]reportKey, error) {
 	if f.reportErr != nil {
@@ -517,7 +521,7 @@ func TestTheChatsOpListsChatConversationsAsMetadataAlone(t *testing.T) {
 	now := time.Now().UTC()
 	at := func(minutes int) time.Time { return now.Add(-time.Duration(minutes) * time.Minute) }
 	recs := chatsFixture(at)
-	reader := fakeConsoleReader{recs: recs}
+	reader := fakeConsoleReader{recs: recs, titles: true}
 	alice := keys.token(t, "alice", nil)
 
 	ans := consoleRead(context.Background(), keys.v, crPS, reader, lib.ConsoleReadChats, crAsk(t, lib.ConsoleReadAsk{Token: alice}))
@@ -542,7 +546,7 @@ func TestTheChatsOpListsChatConversationsAsMetadataAlone(t *testing.T) {
 	// with the aggregate switch off.
 	all := slices.Collect(maps.Values(recs))
 	for _, sw := range [][2]bool{{true, true}, {false, false}, {true, false}} {
-		checkChatsPage(t, consoleChatsAt(crPS, all, 0, now, sw[0], sw[1]), recs, now, sw[0], sw[1])
+		checkChatsPage(t, consoleChatsAt(crPS, all, 0, now, true, sw[0], sw[1]), recs, now, sw[0], sw[1])
 	}
 
 	// limit and more.
@@ -572,7 +576,7 @@ func TestTheChatsOpListsChatConversationsAsMetadataAlone(t *testing.T) {
 func TestTheChatsOpRefusesWithoutAGoodToken(t *testing.T) {
 	keys := newCRKeys(t)
 	other := newCRKeys(t)
-	reader := fakeConsoleReader{recs: map[string]*SessionRecord{
+	reader := fakeConsoleReader{titles: true, recs: map[string]*SessionRecord{
 		"slack:C1/1": {Key: "slack:C1/1", Kind: "group", Channel: true, Open: true, Title: "a title", LastActivity: time.Now()},
 	}}
 	for name, tc := range map[string]struct {
@@ -734,7 +738,7 @@ func TestADirectChatRowsIDChangesDaily(t *testing.T) {
 	channel := &SessionRecord{Key: "slack:C1/1", Kind: "group", Channel: true, Open: true, Title: "t", LastActivity: last}
 	private := &SessionRecord{Key: "slack:G2/1", Kind: "group", Channel: true, LastActivity: last}
 	rowOf := func(now time.Time, rec *SessionRecord) lib.ConsoleChat {
-		for _, c := range consoleChatsAt(crPS, []*SessionRecord{dm, gdm, channel, private}, 0, now, false, false).Chats {
+		for _, c := range consoleChatsAt(crPS, []*SessionRecord{dm, gdm, channel, private}, 0, now, true, false, false).Chats {
 			if c.ID == consoleChatRowID(crPS, rec, now) {
 				return c
 			}
@@ -770,7 +774,7 @@ func TestADirectChatRowsIDChangesDaily(t *testing.T) {
 
 // directAggregate is the slack aggregate direct row among recs at now.
 func directAggregate(recs []*SessionRecord, now time.Time) (lib.ConsoleChat, bool) {
-	for _, c := range consoleChats(crPS, recs, 0, now).Chats {
+	for _, c := range consoleChats(crPS, recs, 0, now, true).Chats {
 		if c.ID == consoleChatHash(crPS, "console-chat-direct:slack") {
 			return c, true
 		}
@@ -888,7 +892,7 @@ func TestAnUnplacedChatIsInNoRowAndNoCount(t *testing.T) {
 	gdm := &SessionRecord{Key: "slack:G1/1", Kind: "group", GroupDM: true, LastActivity: last}
 	unplaced := &SessionRecord{Key: "slack:C9/1", Kind: "group", Title: "an old thread's ask", LastActivity: last}
 	for _, aggregate := range []bool{true, false} {
-		page := consoleChatsAt(crPS, []*SessionRecord{dm, gdm, unplaced}, 0, now, false, aggregate).Chats
+		page := consoleChatsAt(crPS, []*SessionRecord{dm, gdm, unplaced}, 0, now, true, false, aggregate).Chats
 		for _, c := range page {
 			if c.ID == consoleChatID(crPS, unplaced.Key) || c.ID == consoleChatRowID(crPS, unplaced, now) || c.Title != "" {
 				t.Errorf("aggregate %v: the unplaced thread is listed: %+v", aggregate, c)
@@ -908,7 +912,7 @@ func TestAnUnplacedChatIsInNoRowAndNoCount(t *testing.T) {
 	// A turn that places it as a channel lists it.
 	noteChannelAt(unplaced, InboundMessage{Channel: true}, now)
 	found := false
-	for _, c := range consoleChats(crPS, []*SessionRecord{dm, gdm, unplaced}, 0, now).Chats {
+	for _, c := range consoleChats(crPS, []*SessionRecord{dm, gdm, unplaced}, 0, now, true).Chats {
 		found = found || c.ID == consoleChatID(crPS, unplaced.Key)
 	}
 	if !found {
@@ -946,7 +950,7 @@ func TestAChannelMadePrivateHidesEveryThreadsTitle(t *testing.T) {
 		t.Fatalf("open channels untitled: %q %q", old.Title, other.Title)
 	}
 	titleOf := func(recs []*SessionRecord, rec *SessionRecord) string {
-		for _, c := range consoleChats(crPS, recs, 0, t0.Add(time.Hour)).Chats {
+		for _, c := range consoleChats(crPS, recs, 0, t0.Add(time.Hour), true).Chats {
 			if c.ID == consoleChatID(crPS, rec.Key) {
 				return c.Title
 			}

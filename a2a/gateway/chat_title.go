@@ -16,8 +16,26 @@ import (
 // (chatChannelStates); a private channel or space, or one whose openness the
 // platform doesn't say (every Teams and Discord channel), stays untitled.
 // On, every channel and space conversation is. A DM or group DM is never titled either way. Off until
-// the decision on private channels' titles is made.
+// the decision on private channels' titles is made. Both apply only with
+// channel titles on (titleOpenChannels).
 const titlePrivateChannels = false
+
+// titleOpenChannels is the switch for channel titles as a whole, the
+// production value of Gateway.channelTitles (channelTitlesDefault). Off, no
+// channel conversation is titled or listed with a title, open or not: the
+// open state the gateway reads off its records rests on the newest evidence
+// it holds, and evidence that is lost (a record deleted or reaped, a turn
+// delivered late) can leave a channel made private reading open. On, titles
+// follow titlePrivateChannels and the channel's newest known state
+// (chatChannelStates). Off until titles have a design that confirms a
+// channel's openness at read time.
+const titleOpenChannels = false
+
+// channelTitlesDefault is whether a gateway titles channel conversations
+// and lists their titles: on with either switch. New sets
+// Gateway.channelTitles from it; tests turn titles on per gateway, never by
+// a package-level switch.
+const channelTitlesDefault = titleOpenChannels || titlePrivateChannels
 
 // chatTitleTokenMinRunes is the length from which a run of non-space
 // characters mixing upper case, lower case and digits reads as a credential
@@ -186,7 +204,11 @@ func chatChannelOpen(rec *SessionRecord, states map[string]chatChannelState) boo
 // group DM is never titled: its first words would otherwise reach every
 // console reader through the chats op. An ask that sanitizes to "", or that
 // may hold a credential (chatTitleOf), leaves it for a later ask to title.
-func titleChatConversation(rec *SessionRecord, backend, ask string) {
+// With titles off (Gateway.channelTitles) nothing is titled.
+func titleChatConversation(rec *SessionRecord, backend, ask string, titles bool) {
+	if !titles {
+		return
+	}
 	titleChatConversationAt(rec, backend, ask, titlePrivateChannels)
 }
 
