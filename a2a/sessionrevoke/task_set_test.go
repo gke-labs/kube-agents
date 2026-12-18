@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -547,5 +548,44 @@ func TestHandlerWithNoSessionSet(t *testing.T) {
 	}
 	if code, a := get(t, h, http.MethodGet, "/healthz"); code != http.StatusOK || !a.OK {
 		t.Errorf("healthz: %d %+v", code, a)
+	}
+}
+
+// The task check's ok answer echoes its kind; the session check's ok
+// answer is byte for byte what it was, with no kind; a refusal carries none.
+func TestTheTaskAnswerEchoesItsKind(t *testing.T) {
+	c := newClock()
+	session := NewSet(time.Hour, c.now)
+	task := NewTaskSet(time.Hour, c.now)
+	session.Confirm(session.Epoch())
+	task.Confirm(task.Epoch())
+	for i := 0; i < 8; i++ {
+		c.advance(lib.SessionTurnEndHeartbeatInterval)
+		session.Heartbeat(testBeat)
+		task.HeartbeatTask(taskBeat)
+	}
+	iat := c.now().Unix()
+	if err := task.AddTaskEnd(lib.TaskCredentialEnd{JTI: "ended", Exp: c.now().Add(time.Minute).Unix()}); err != nil {
+		t.Fatal(err)
+	}
+	h := HandlerFor(session, task)
+	body := func(query string) (int, string) {
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/check?"+query, nil))
+		return rr.Code, rr.Body.String()
+	}
+	for _, tc := range []struct {
+		query string
+		code  int
+		body  string
+	}{
+		{fmt.Sprintf("jti=j&iat=%d", iat), http.StatusOK, "{\"ok\":true}\n"},
+		{fmt.Sprintf("kind=session&jti=j&iat=%d", iat), http.StatusOK, "{\"ok\":true}\n"},
+		{fmt.Sprintf("kind=task&jti=j&iat=%d", iat), http.StatusOK, "{\"ok\":true,\"kind\":\"task\"}\n"},
+		{fmt.Sprintf("kind=task&jti=ended&iat=%d", iat), http.StatusForbidden, "{\"ok\":false,\"reason\":\"its task has ended\"}\n"},
+	} {
+		if code, got := body(tc.query); code != tc.code || got != tc.body {
+			t.Errorf("%s: %d %q, want %d %q", tc.query, code, got, tc.code, tc.body)
+		}
 	}
 }

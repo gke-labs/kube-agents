@@ -69,6 +69,10 @@ const (
 type checkAnswer struct {
 	OK     bool   `json:"ok"`
 	Reason string `json:"reason,omitempty"`
+	// Kind is set on the task check's ok answer alone, so a caller can tell
+	// it from the answer of a process that predates kind=task, which answers
+	// every check as a session one. The session answer carries none.
+	Kind string `json:"kind,omitempty"`
 }
 
 // The check API's kinds: the session check, the default when the query names
@@ -103,11 +107,11 @@ func HandlerFor(session, task *Set) http.Handler {
 			return
 		}
 		q := r.URL.Query()
-		check := set
+		check, isTask := set, false
 		switch kinds := q["kind"]; {
 		case len(kinds) == 0 || (len(kinds) == 1 && kinds[0] == KindSession):
 		case len(kinds) == 1 && kinds[0] == KindTask:
-			check = task
+			check, isTask = task, true
 		default:
 			answer(w, http.StatusBadRequest, false, "kind, if given, is session or task")
 			return
@@ -124,6 +128,10 @@ func HandlerFor(session, task *Set) http.Handler {
 		}
 		if ok, reason := check.Check(jti, iat); !ok {
 			answer(w, http.StatusForbidden, false, reason)
+			return
+		}
+		if isTask {
+			writeAnswer(w, http.StatusOK, checkAnswer{OK: true, Kind: KindTask})
 			return
 		}
 		answer(w, http.StatusOK, true, "")
@@ -151,10 +159,14 @@ func HandlerFor(session, task *Set) http.Handler {
 }
 
 func answer(w http.ResponseWriter, status int, ok bool, reason string) {
+	writeAnswer(w, status, checkAnswer{OK: ok, Reason: reason})
+}
+
+func writeAnswer(w http.ResponseWriter, status int, a checkAnswer) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(checkAnswer{OK: ok, Reason: reason})
+	_ = json.NewEncoder(w).Encode(a)
 }
 
 // ListenSocket listens on a unix socket at path, created 0600: the umask is
