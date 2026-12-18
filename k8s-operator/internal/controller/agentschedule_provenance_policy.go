@@ -87,13 +87,14 @@ var agentScheduleProvenancePolicyVariables = [][2]string{
 	{"fromLabel", "'" + MigratedFromLabel + "'"},
 	{"jobAnnotation", "'" + MigratedJobIDAnnotation + "'"},
 	{"waitAnnotations", "['" + MigratedPausedAnnotation + "', '" + MigratedTimezoneAnnotation + "', '" + MigratedDeliverAnnotation + "']"},
+	{"creatorAnnotations", "['" + agentv1alpha1.AgentScheduleCreatedByBackendAnnotation + "', '" + agentv1alpha1.AgentScheduleCreatedBySubjectAnnotation + "', '" + agentv1alpha1.AgentScheduleCreatedUnderPolicyAnnotation + "']"},
 	{"marked", "variables.fromLabel in variables.newLabels || variables.jobAnnotation in variables.newAnnotations"},
 	{"wasMarked", "variables.fromLabel in variables.oldLabels || variables.jobAnnotation in variables.oldAnnotations"},
 	{"specChanged", "request.operation == 'UPDATE' && !(object.spec.all(k, k == 'suspend' || (k in oldObject.spec && object.spec[k] == oldObject.spec[k])) && oldObject.spec.all(k, k == 'suspend' || k in object.spec))"},
 	{provenancePolicyOperatorVariable, ""},
 }
 
-// agentScheduleProvenancePolicyValidations are the policy's five rules, as
+// agentScheduleProvenancePolicyValidations are the policy's six rules, as
 // the source file spells them.
 var agentScheduleProvenancePolicyValidations = []string{
 	"request.operation != 'CREATE' || !variables.marked || variables.isOperator",
@@ -107,6 +108,9 @@ var agentScheduleProvenancePolicyValidations = []string{
 		"variables.newAnnotations['kubeagents.x-k8s.io/run-now'] == variables.oldAnnotations['kubeagents.x-k8s.io/run-now'])",
 	"request.operation == 'CREATE' ? (variables.isOperator || !variables.waitAnnotations.exists(k, k in variables.newAnnotations)) : " +
 		"variables.waitAnnotations.all(k, (k in variables.newAnnotations) == (k in variables.oldAnnotations) && " +
+		"(!(k in variables.newAnnotations) || variables.newAnnotations[k] == variables.oldAnnotations[k]))",
+	"request.operation != 'UPDATE' || !variables.wasMarked || variables.isOperator || " +
+		"variables.creatorAnnotations.all(k, (k in variables.newAnnotations) == (k in variables.oldAnnotations) && " +
 		"(!(k in variables.newAnnotations) || variables.newAnnotations[k] == variables.oldAnnotations[k]))",
 }
 
