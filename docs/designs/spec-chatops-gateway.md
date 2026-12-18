@@ -2467,7 +2467,7 @@ conversation, `lib.ThreadKeyedConversation`: a Slack, Google Chat or Teams threa
 `lib.threadKeyedPrefixes` lists, which a backend whose keys are threads joins; never a whole space or
 a thread-less DM) names no task and is kept under the key alone. Per conversation key its last eight
 reports in order (`pushedReportsPerConversation`), each with the text (cut to 64 KiB,
-`lib.PushedReportTextCap`, with a note) and, for a console report, the root of the task it reported on, over at most 1024
+`lib.PushedReportTextCap`, with a note), for a console report the root of the task it reported on, and for the post of an alert route's run the incident source of that run (`a2a-alert`, `lib.IncidentSourceAlert`; each other report has none), over at most 1024
 conversations (`pushedReportsConversationsMax`) and 32 MiB of text in all
 (`pushedReportsBytesMax`); past either bound the conversation least recently posted a report to is
 forgotten whole from memory (its stored row still serves it, below), so the cache holds at most 32 MiB or one conversation (the per-conversation bounds
@@ -2526,7 +2526,9 @@ route (`lib.FrameReport`). Memory is the first read; each report is also
 stored in the gateway's `session-state` bucket under `report.<sha256 of chat id and thread id>`
 (`lib.ReportRecord`, at the addresses `lib.ReportAddresses` gives, which are the hermes-bridge's
 incident addresses): a thread's newest report at the thread's address, a console report at
-`(key, key#root)`. A read memory has nothing for falls back to the bucket, so a reply after a restart
+`(key, key#root)`. The row holds the incident source that the report was kept with
+(`incident_source`, beside `source`, which names the writer of the row), and the part of a turn
+carries it (`incidentSource`, `spec-a2a-payloads.md`), also for a report read back from the bucket. A read memory has nothing for falls back to the bucket, so a reply after a restart
 or a failover still carries its report, and the first opening turn in a thread after one carries the
 thread's newest report once (memory's note of what it forgot does not survive the process). Writes
 are fenced by the gateway term as session records are and replace only the relay's own rows; the

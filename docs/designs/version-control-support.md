@@ -3368,7 +3368,7 @@ already have instead:
 | fleet audit: a harness close       | `audit:stale-closed`, added before the close | `<!-- audit:stale-closed -->`, added to the description before the close                                          |
 | fleet audit: severity              | `severity:<level>`                           | none; the description and the ledger give the severity                                                            |
 | pull-request conversation: opt out | `agent:ignore`                               | `agent:ignore` on a line of its own in the description                                                            |
-| issue resolver                     | claim labels on issues                       | not run; the repository is named in `untracked_repos`                                                             |
+| issue resolver                     | claim labels on issues                       | not run; the repository is named in `untracked_repos`, or counted in `repository_summary` over 50 repositories    |
 
 A marker in a description counts only on a proposal that this install opened,
 from a branch in the repository itself. Anybody who can open a proposal can
@@ -3469,7 +3469,8 @@ log channel is the whole report: the alert line says `ledger=log-only`, and the
 watch reports no fault. It asks `capabilities` only after a ledger call fails,
 so a forge with a tracker makes the same calls as before. The issue resolver
 polls issues only. It names a repository on such a forge in `untracked_repos`,
-not as a refusal.
+not as a refusal. A plain poll over more than 50 repositories counts them in
+`repository_summary` instead of naming them.
 
 Jira is the issue tracker that most Bitbucket installs have. It stays a separate
 design ([Not every provider is a forge](#not-every-provider-is-a-forge)).
