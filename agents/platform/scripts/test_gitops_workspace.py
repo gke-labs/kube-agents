@@ -29,6 +29,11 @@ import no_live_kubectl  # noqa: E402
 import vcs_client  # noqa: E402
 
 LEASE = "compliance-audit"
+# Spellings of a repository entry and the key each has, shared with the
+# operator's TestBrokerRepoKeyMatchesTheSharedCases.
+BROKER_KEY_CASES = (
+    Path(__file__).resolve().parents[3] / "k8s-operator" / "internal" / "controller" / "testdata" / "managed_repo_broker_keys.json"
+)
 
 
 def setUpModule():
@@ -1252,6 +1257,27 @@ class TestRepositoryKeys(unittest.TestCase):
                     ]
                 ),
             )
+
+
+class TestRepositoryKeysMatchTheOperator(WorkspaceTestCase):
+    """The operator removes a `managed_repos` entry by a Go copy of these keys (`brokerRepoKey`).
+
+    Both read one table, so neither side's syntax can change alone.
+    """
+
+    def test_every_shared_case_has_the_key_the_table_records(self):
+        table = json.loads(BROKER_KEY_CASES.read_text(encoding="utf-8"))["cases"]
+        self.assertTrue(table)
+        for row, case in enumerate(table):
+            with self.subTest(case=case["name"]):
+                state = self.tmp_path / str(row)
+                state.mkdir()
+                if case["githubHost"]:
+                    (state / "github_host").write_text(case["githubHost"], encoding="utf-8")
+                entries = gitops_workspace._parse_repos_json(json.dumps([{"type": case["type"], "url": case["url"]}]))
+                with patch.dict(os.environ, {"GITOPS_STATE_PATH": str(state / "managed_repos")}):
+                    keys = gitops_workspace._repository_keys(entries, "managed_repos")
+                self.assertEqual([case["key"]] if case["key"] else [], keys)
 
 
 class TestContextRepos(WorkspaceTestCase):
