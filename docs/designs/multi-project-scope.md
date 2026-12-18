@@ -414,8 +414,11 @@ the management project and the explicit projects the reconcile keeps (not exclud
 cap): the publisher lists those after every member probe, for the map alone, and they still get
 no row. Since #10388 each entry also says whether its listing was complete:
 `"complete": true`, or `"complete": false` with `"missingLocations"`, the sorted locations a
-`clusters list` that exited 0 said did not respond (gcloud's "did not respond" warning, or the
-relay's `missingZones`); the clusters it did list are published all the same. An entry with no
+`clusters list` that exited 0 said did not respond; the clusters it did list are published all
+the same. The publisher lists through `rec._list_project`, gcloud through the broker's
+`/v1/exec`, and reads that from gcloud's "did not respond" warning on stderr. The reconcile,
+which lists through the broker's GKE relay first, reads the relay's `missingZones` too, and logs
+the silent locations it creates nothing for. An entry with no
 `complete`, as a publisher from before #10388 wrote it, is not known complete, and readers that
 predate the field ignore it. A probe that fails keeps the previous entry, `at` and completeness
 included, and never writes an empty list for a project it could not read. The `projects` rows don't change with it. The map counts toward the 900 KiB budget, but it is

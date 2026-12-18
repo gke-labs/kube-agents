@@ -292,8 +292,11 @@ _API_DISABLED_MARKERS = ("SERVICE_DISABLED", "accessNotConfigured", "API has not
 # the same list). The fleet-audit collectors read the same marker (fleet_drift.py's
 # ZONE_TIMEOUT_MARKER). The relay's answer carries the API's own `missingZones` instead.
 ZONE_TIMEOUT_MARKER = "did not respond"
-# A GKE location in that warning: a region (us-east1) or a zone (us-central1-b).
-_LOCATION_IN_WARNING = re.compile(r"\b[a-z][a-z0-9]*(?:-[a-z0-9]+)+\b")
+# A GKE location in that warning, and nothing else: a region, `<area>-<direction><n>`
+# (us-central1, europe-west1, northamerica-northeast1, me-central2), or one of its zones, the
+# region and `-<letter>` (us-central1-b). A token of any other shape after the marker, a path or
+# a word, is not read as a location.
+_LOCATION_IN_WARNING = re.compile(r"(?<![\w./-])[a-z]+-[a-z]+[0-9]+(?:-[a-z])?(?![\w/-])")
 
 
 class ClusterListing(tuple):
@@ -316,15 +319,21 @@ class ClusterListing(tuple):
 
 
 def _missing_locations(stderr: str | None) -> tuple[str, ...] | None:
-    """The locations gcloud's stderr says did not answer, or None when it says none failed."""
+    """The locations gcloud's stderr says did not answer, or None when it says none failed.
+
+    Any line with the marker makes the listing incomplete; only location-shaped tokens after
+    it are named, so a "did not respond" line that names none is incomplete with () (unknown).
+    """
     lines = [line for line in (stderr or "").splitlines() if ZONE_TIMEOUT_MARKER in line]
     if not lines:
         return None
     named: set[str] = set()
     for line in lines:
         _, _, after = line.partition(ZONE_TIMEOUT_MARKER)
-        named.update(_LOCATION_IN_WARNING.findall(after.split("List results")[0]))
+        named.update(_LOCATION_IN_WARNING.findall(after))
     return tuple(sorted(named))
+
+
 # The runner the scope lookups' gcloud goes through (`_run`). None is `sandbox_exec.run`, the
 # reconcile's own route through the shell sandbox. The scope publisher (scope_publisher.py), a
 # Job with no sandbox, sets its broker runner here before its first lookup. Read at call time,
@@ -669,9 +678,8 @@ def _read_list(project: str, row) -> tuple[list | None, str]:
     says which locations did not answer."""
     row = _check_relay_answer(row)
     if row.get("status") == 200 and isinstance(row.get("clusters"), list):
-        missing = [z for z in row.get("missingZones") or [] if isinstance(z, str)]
         return ClusterListing([(project, name, location) for name, location in row["clusters"]], OUTCOME_OK,
-                              missing or None)
+                              _relay_missing_zones(row.get("missingZones")))
     if not row.get("status"):
         log(f"listing clusters in {project} got no HTTP answer ({OUTCOME_UNREACHABLE}; skipping create for it "
             f"this run): {json.dumps(row.get('error') or {})[:LOG_ROW_PREVIEW_CHARS]}")
@@ -680,6 +688,18 @@ def _read_list(project: str, row) -> tuple[list | None, str]:
     outcome = _classify_list_failure(text)
     log(f"listing clusters in {project} failed ({outcome}; skipping create for it this run): {text}")
     return None, outcome
+
+
+def _relay_missing_zones(missing) -> tuple[str, ...] | None:
+    """The relay's `missingZones` as `missing_locations`: None when it is absent or empty, the
+    zones when it is a list of strings, and () for any other value. The relay said something was
+    missing but not readably where, so the listing is incomplete with its locations unknown;
+    a string is never split into characters, and a list with a non-string never reads complete."""
+    if missing is None:
+        return None
+    if isinstance(missing, list) and all(isinstance(z, str) for z in missing):
+        return tuple(missing) or None
+    return ()
 
 
 def _read_get(project: str, location: str, cluster: str, row) -> bool | None:

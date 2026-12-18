@@ -455,6 +455,21 @@ class IncompleteListingTest(unittest.TestCase):
         listing = self._listed("WARNING: zone did not respond\n")
         self.assertEqual((), listing.missing_locations)
 
+    def test_only_location_shaped_tokens_after_the_marker_are_read(self):
+        # Another "did not respond" warning is still read as incomplete, but nothing after the
+        # marker that is not a GCP location is taken for one (review L2).
+        metadata = "WARNING: The metadata server did not respond; using cached creds in /tmp/gcloud-config.\n"
+        self.assertEqual((), self._listed(metadata).missing_locations)
+        lowercase = "WARNING: The following zones did not respond: us-central1-b. list results may be incomplete-ish.\n"
+        self.assertEqual(("us-central1-b",), self._listed(lowercase).missing_locations)
+
+    def test_the_location_shape_takes_real_regions_and_zones(self):
+        names = ("us-central1", "us-central1-b", "europe-west1", "europe-west1-c", "northamerica-northeast1",
+                 "northamerica-northeast1-a", "me-central2", "me-central2-b", "asia-southeast1", "us-east5-a",
+                 "southamerica-east1", "africa-south1-c")
+        stderr = f"WARNING: The following zones did not respond: {', '.join(names)}. List results may be incomplete.\n"
+        self.assertEqual(tuple(sorted(names)), self._listed(stderr).missing_locations)
+
     def test_an_unrelated_warning_or_none_is_a_complete_listing(self):
         for stderr in ("", None, "WARNING: Accessing a Kubernetes Engine cluster requires the kubernetes "
                        "commandline client [kubectl].\n"):
@@ -469,6 +484,16 @@ class IncompleteListingTest(unittest.TestCase):
         for row in ({"status": 200, "clusters": [], "missingZones": []}, {"status": 200, "clusters": []}):
             with self.subTest(row=row):
                 self.assertIsNone(rec._read_list("p", row).missing_locations)
+
+    def test_a_malformed_missing_zones_is_incomplete_with_unknown_locations(self):
+        # The relay said something about missing zones that can't be read: not complete, and no
+        # location made up from a string's characters (review L1).
+        for missing in ("us-central1-b", [1, 2], ["us-central1-b", 3], {"zone": "us-central1-b"}, 7):
+            with self.subTest(missing=missing):
+                listing = rec._read_list("p", {"status": 200, "clusters": [["a", "us-central1-a"]],
+                                               "missingZones": missing})
+                self.assertEqual(([("p", "a", "us-central1-a")], rec.OUTCOME_OK), listing)
+                self.assertEqual((), listing.missing_locations)
 
     def test_the_create_pass_creates_what_came_back_and_logs_the_silent_locations(self):
         created: list = []

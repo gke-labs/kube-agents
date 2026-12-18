@@ -1051,6 +1051,26 @@ class BuildDocumentTest(unittest.TestCase):
         self.assertEqual({p: r["outcome"] for p, r in self._rows(document).items()},
                          {"a-denied": "denied", "b-ok": "ok", "c-lost": "ok"})
 
+    def test_the_recovery_pass_carries_completeness_as_the_first_pass_does(self):
+        # c-lost's first probe is refused and probed again in the recovery pass; its entry says
+        # what that second listing said about completeness, as b-ok's says what its first did.
+        warning = "WARNING: The following zones did not respond: us-east1-b. List results may be incomplete.\n"
+        broker = FakeBroker(assets={FOLDER_A: ["b-ok", "c-lost", "d-whole"]},
+                            warnings={"b-ok": warning, "c-lost": warning})
+        with mock.patch.object(pub, "log") as logged:
+            document, _ = self._build_through_client(
+                broker, {}, _scope(folders=["111111111111"]),
+                flip_on=lambda argv: self._is_probe(argv) and "c-lost" in argv)
+        self.assertEqual(1, self._recoveries(logged))
+        # Its first probe was refused before the broker answered it, so its entry is the recovery pass's listing.
+        self.assertEqual(1, sum(1 for argv in broker.calls if self._is_probe(argv) and "c-lost" in argv))
+        incomplete = {"at": document["resolvedAt"], "clusters": [["us-central1", "prod"]], "complete": False,
+                      "missingLocations": ["us-east1-b"]}
+        self.assertEqual(document["clusters"]["b-ok"], incomplete)
+        self.assertEqual(document["clusters"]["c-lost"], incomplete)
+        self.assertEqual(document["clusters"]["d-whole"],
+                         {"at": document["resolvedAt"], "clusters": [["us-central1", "prod"]], "complete": True})
+
     def test_the_recovery_pass_starts_no_wait_of_its_own(self):
         # A source the broker no longer declares (the edit removed it) is refused in the
         # recovery pass: it is answered at once, not waited for.
