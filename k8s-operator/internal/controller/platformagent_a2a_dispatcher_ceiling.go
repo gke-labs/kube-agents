@@ -75,12 +75,14 @@ const dispatcherCeilingWarnPercent = 80
 // a2aDispatcherWarnBytes is that share of the identity's ceiling.
 const a2aDispatcherWarnBytes = a2aDispatcherCeilingBytes * dispatcherCeilingWarnPercent / 100
 
-// a2aDispatcherDrainingReserve is what the profile cut leaves for the
-// grants of profiles that have left and still drain, with bucketed grants
-// off: two subjects and a stop subscription each, about 250 bytes, so room
-// for some 130 at once. Past it the entry can still overflow, which the map's
-// own check catches. With bucketed grants on, a draining profile adds only
-// its name.
+// a2aDispatcherDrainingReserve is what the profile cut leaves, in each of the
+// two budgets, for profiles that have left and still drain. In the identity
+// entry, with bucketed grants off, each takes two subjects and a stop
+// subscription, about 250 bytes, so room for some 130 at once; with them on,
+// only its name. The dispatch config holds back the same reserve for the
+// draining profiles' entries (a2aDispatchConfigProfileBudget). Past it either
+// can still overflow: the map's own check catches the entry, and
+// a2aDispatcherCeiling's measure of the config catches the config.
 const a2aDispatcherDrainingReserve = 32 * 1024
 
 // a2aDispatcherProfileBudget is what the live profiles' share may come to.
