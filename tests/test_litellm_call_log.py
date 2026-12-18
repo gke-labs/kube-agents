@@ -823,6 +823,18 @@ class ObserveOnlySourceTest(unittest.TestCase):
             "import litellm\nlist.append(litellm.callbacks, object())\n",
             "import litellm, operator\noperator.setitem(vars(litellm), 'modify_params', True)\n",
             "import litellm\nobject.__setattr__(litellm, 'modify_params', True)\n",
+            "import litellm\nlocal = []\n_cb = local if False else litellm.callbacks\n_cb.append(object())\n",
+            "import litellm\n_cb = litellm.callbacks or []\n_cb.append(object())\n",
+            "import litellm\nfallback = None\n_l = fallback or litellm\n_l.modify_params = True\n",
+            "import contextlib, litellm\nwith contextlib.nullcontext(litellm) as _l:\n    _l.modify_params = True\n",
+            "from importlib import import_module\nimport_module('litellm').modify_params = True\n",
+            "__import__(name='litellm').modify_params = True\n",
+            "import importlib\nimportlib.import_module(name='litellm').modify_params = True\n",
+            "import litellm\nfirst, *_ = litellm.callbacks\nfirst.modify_params = True\n",
+            "import litellm\n*_l, = (litellm,)\n_l[0].modify_params = True\n",
+            "import litellm\n(_l,), _x = (litellm,), 1\n_l.modify_params = True\n",
+            "import contextlib, litellm\nwith contextlib.nullcontext(litellm) as (_l, _x):\n    _l.modify_params = True\n",
+            "import contextlib, litellm\nwith contextlib.nullcontext(enter_result=litellm) as _l:\n    _l.modify_params = True\n",
         ):
             with self.subTest(source=source):
                 self.tree = ast.parse(source)
@@ -851,54 +863,80 @@ def _base_name(node):
 
 
 def _imported_module(call):
-    """The top-level module `__import__("m.x")` or `importlib.import_module("m.x")` loads: "m"; else None."""
+    """The top-level module `__import__("m.x")` or `import_module("m.x")` loads, the
+    name given by position or as `name=`: "m"; else None."""
     func = call.func
-    dynamic = (isinstance(func, ast.Name) and func.id == "__import__") or (
+    dynamic = (isinstance(func, ast.Name) and func.id in ("__import__", "import_module")) or (
         isinstance(func, ast.Attribute) and func.attr == "import_module")
-    if dynamic and call.args and isinstance(call.args[0], ast.Constant) and isinstance(call.args[0].value, str):
-        return call.args[0].value.split(".")[0]
+    if not dynamic:
+        return None
+    named = call.args[0] if call.args else next((k.value for k in call.keywords if k.arg == "name"), None)
+    if isinstance(named, ast.Constant) and isinstance(named.value, str):
+        return named.value.split(".")[0]
     return None
 
 
-def _alias_source(value):
-    """The name a value is taken straight from, `litellm` in `litellm.callbacks` or `vars(litellm)`; else None.
+def _alias_sources(value):
+    """The names a value may be taken straight from: `litellm` in `litellm.callbacks`,
+    `vars(litellm)`, `x if c else litellm`, `fallback or litellm` or `(litellm, 1)`.
 
-    A call's result is a new value, except an import call's, `vars(x)`'s and `getattr(x, ...)`'s.
+    A call's result is a new value, except an import call's, `vars(x)`'s and
+    `getattr(x, ...)`'s. Both branches of a conditional and every operand of
+    `and`/`or` count, and so does every element of a tuple, list or starred value.
     """
+    if value is None:
+        return set()
     if isinstance(value, (ast.Name, ast.Attribute, ast.Subscript)):
-        return _base_name(value)
+        return {_base_name(value)} - {None}
     if isinstance(value, ast.IfExp):
-        return _alias_source(value.body) or _alias_source(value.orelse)
+        return _alias_sources(value.body) | _alias_sources(value.orelse)
+    if isinstance(value, ast.BoolOp):
+        return set().union(*(_alias_sources(v) for v in value.values))
+    if isinstance(value, (ast.Tuple, ast.List, ast.Set)):
+        return set().union(*(_alias_sources(v) for v in value.elts)) if value.elts else set()
+    if isinstance(value, ast.Starred):
+        return _alias_sources(value.value)
     if isinstance(value, ast.Call):
         if _imported_module(value):
-            return _imported_module(value)
+            return {_imported_module(value)}
         if isinstance(value.func, ast.Name) and value.func.id in ("vars", "getattr") and value.args:
-            return _base_name(value)
-    return None
+            return {_base_name(value)} - {None}
+    return set()
+
+
+def _target_names(target):
+    """Every name a target binds, through tuple, list and starred unpacking."""
+    if isinstance(target, ast.Name):
+        return {target.id}
+    if isinstance(target, (ast.Tuple, ast.List)):
+        return set().union(*(_target_names(t) for t in target.elts)) if target.elts else set()
+    if isinstance(target, ast.Starred):
+        return _target_names(target.value)
+    return set()
 
 
 def _bound_from(node, names):
-    """The names a statement binds straight from one of names: assignments, tuple
-    unpacking against a tuple, and for and with targets."""
+    """The names a statement binds from a value that may be one of names: assignments,
+    for targets and with targets. When any source matches, every name the target binds
+    counts, unpacked or not: it fails closed."""
     bound = set()
     if isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)):
         targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-        for target in targets:
-            if isinstance(target, ast.Name) and _alias_source(node.value) in names:
-                bound.add(target.id)
-            elif isinstance(target, (ast.Tuple, ast.List)) and isinstance(node.value, (ast.Tuple, ast.List)):
-                bound |= {t.id for t, v in zip(target.elts, node.value.elts)
-                          if isinstance(t, ast.Name) and _alias_source(v) in names}
+        if _alias_sources(node.value) & names:
+            for target in targets:
+                bound |= _target_names(target)
     elif isinstance(node, (ast.For, ast.AsyncFor)):
-        sources = node.iter.elts if isinstance(node.iter, (ast.Tuple, ast.List, ast.Set)) else [node.iter]
-        if any(_alias_source(v) in names for v in sources):
-            bound |= {t.id for t in _flat_targets(node) if isinstance(t, ast.Name)}
+        if _alias_sources(node.iter) & names:
+            bound |= _target_names(node.target)
     elif isinstance(node, (ast.With, ast.AsyncWith)):
         for item in node.items:
             context = item.context_expr
-            args = context.args if isinstance(context, ast.Call) else [context]
-            if isinstance(item.optional_vars, ast.Name) and any(_alias_source(a) in names for a in args):
-                bound.add(item.optional_vars.id)
+            sources = _alias_sources(context)
+            if isinstance(context, ast.Call):
+                for arg in list(context.args) + [k.value for k in context.keywords]:
+                    sources |= _alias_sources(arg)
+            if item.optional_vars is not None and sources & names:
+                bound |= _target_names(item.optional_vars)
     return bound
 
 
