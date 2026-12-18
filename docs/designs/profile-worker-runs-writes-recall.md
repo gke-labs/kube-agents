@@ -5,9 +5,11 @@ the epic #6526. The platform agent has a `terminal` tool with a long timeout and
 mode, the file tools `write_file` and `patch`, a web search, and a memory provider with two recall
 tools. This page says what a profile worker gets for each, and it answers open questions 1 and 2
 of [`platform-as-profile-inventory.md`](platform-as-profile-inventory.md). Two rows of
-[Decisions](#decisions) are for the security approver: row 5 (its build item turns a granted web
-search on under a model alias) and row 6 (memory recall). Rows 1 to 4 change no route, no
-permission, no credential and no data flow, and take a default that this page records.
+[Decisions](#decisions) were for the security approver: row 5 (its build item turns a granted
+web search on under a model alias) and row 6 (memory recall). Both have the answer of 2026-12-18
+([the comment](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7848149689)),
+and this page holds its words. Rows 1 to 4 change no route, no permission, no credential and no
+data flow, and take a default that this page records.
 
 Related designs: [`spec-subagent-profiles.md`](spec-subagent-profiles.md) (the profile and its
 limits), [`memory.md`](memory.md) (the memory service and its curator),
@@ -117,7 +119,8 @@ The harness of a profile worker is `core-agent` (`a2a/go.mod:9`).
 ## Decisions
 
 "Decider: none" marks a row that changes nothing in the product: the page records what exists
-and a default. Rows 5 and 6 wait for the answer of the security approver.
+and a default. Rows 5 and 6 have the answer of the security approver of 2026-12-18; the text
+below the table has its words.
 
 | #   | Item                                                           | Proposal for a profile worker                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | Where it is, its default, what a task gets                                                                                                                                                                                                                                                                                                           | Decider                                                                                                                                                                                                                                 |
 | --- | -------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -125,8 +128,8 @@ and a default. Rows 5 and 6 wait for the answer of the security approver.
 | 2   | A background run (`background: true`)                          | No background mode; the need has an equivalent. Two platform prompts use `background: true`, each for a fleet command that outlasts the 600 seconds foreground maximum of `terminal`. The shell of a profile has no such maximum, so the same command runs in one foreground call with a larger `timeout_seconds`, inside the task deadline. A process that outlives its turn is what the worker removes on purpose.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       | Nothing new. A text that moves from a platform SOP does not tell the model to start a background run (build item 1).                                                                                                                                                                                                                                 | none                                                                                                                                                                                                                                    |
 | 3   | A write built-in (`write_file`, `patch`)                       | Not needed. No platform skill, SOP or cron prompt tells the model to use `write_file`, and the one use of `patch` has a short script beside it. A task with `shell` writes files with shell commands; a task with no `shell` has no need to write a file. A write that must last goes through a version-control verb of the broker, not through a file tool.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               | The work directory `/scratch` and `/tmp`, with a granted `shell`; the gate refuses a write target that it can see in another place. The worker empties each writable mount after each task.                                                                                                                                                          | none                                                                                                                                                                                                                                    |
 | 4   | Open question 1: the six Hermes tools                          | Answer: the repository cannot list the bundle, and this design does not need the list. The tree shows `execute_code` (a patch blocks it on cron runs) and `delegate_task` (the kanban patches), and the toolsets `todo` and `session_search` (the Chat Agent turns them off by name). It names the `send_message` tool module of Hermes in the chat adapter (`deploy/docker/plugins/chat/adapter.py:474`) and `clarify` in a click handler (`deploy/docker/patches/slack_ux_clicks.py:12`). No platform skill, SOP or cron prompt tells the model to use one of the six, so a profile worker needs none of the six.                                                                                                                                                                                                                                                                                                                                                                                                                        | Nothing. Delegation of a profile is a task on the bus (group (k) of the inventory), and a post to chat is group (d).                                                                                                                                                                                                                                 | none                                                                                                                                                                                                                                    |
-| 5   | Open question 2: `web_search` from a profile                   | Answer: the egress of the pod does not block it, because the model provider runs the search. On a default install it still does not run: each profile of the chart has the model alias `model-default`, and `core-agent` drops the search for a name that it does not know. The prompts of the platform agent tell the model to use the search, so the grant must work under the alias before a profile takes that work (build item 2). For the security approver, one yes or no: after build item 2, a turn of a persona that grants `web_search` sends the queries that the model chose to the search of the model provider, with no gate on a call. On a default install no profile turn sends one today. It is another search than the one of the platform agent: the server-side search of the model provider in place of DuckDuckGo, with no cap for a turn (a cap is decided as not needed now, #7392) and no plugin hook. Its results are web content that nobody checked, in a turn that can hold a shell and broker credentials. | The persona grant `web_search` (the `cluster` and `tse` personas have it). Default after build item 2: on for a persona that grants it, when the route behind the alias offers a search.                                                                                                                                                             | The answer to the question: none. Build item 2: the security approver. The code is `a2a/cmd/core-agent-harness`, of the area "Agent-to-agent bus" (`a2a/`, [`ownership.md`](../ownership.md)), and the module `core-agent` that it uses |
-| 6   | Memory recall (#10210): `memory_recall`, `memory_reflect`      | An equivalent through the gateway; no route and no grant for the worker pod. (a) A worker pod does not dial the memory service: the memory design rules that out. (b) For a task that the gateway sends to a profile that the install names, the gateway recalls the shared records that answer the question of the task. It attaches them as a text part inside an untrusted-data block (build item 3). That is the carrier of the project recall for the project planner profile; the rules of that recall for the filter and for the tasks do not carry over as they are (below the table). The shared records are of two banks, the `scope:shared` entries of `kube-agents-memory` and the decision records of `kube-agents-decisions`; each bank has a boundary change of its own (below the table). (c) The topic grant for `shared.blueprint` is no equivalent: no tool of a worker reads a topic. (d) The read-only query of the curator for a profile, which `memory.md` proposes, stays a proposal of that design.               | A setting of the install that names the profile; build item 3 gives its place. Default: off. A task gets the records at its start, as quoted data, and has no recall tool during the task. A choice of this proposal: with no Hindsight-backed memory on the install, the gateway attaches nothing, as the platform agent has no recall there today. | The security approver                                                                                                                                                                                                                   |
+| 5   | Open question 2: `web_search` from a profile                   | Answer: the egress of the pod does not block it, because the model provider runs the search. On a default install it still does not run: each profile of the chart has the model alias `model-default`, and `core-agent` drops the search for a name that it does not know. The prompts of the platform agent tell the model to use the search, so the grant must work under the alias before a profile takes that work (build item 2). The security approver said yes on 2026-12-18, with three conditions (they are in build item 2). After build item 2, a turn of a persona that grants `web_search` sends the queries that the model chose to the search of the model provider, with no gate on a call. It is another search than the one of the platform agent: the server-side search of the model provider in place of DuckDuckGo, with no cap for a turn (a cap is decided as not needed now, #7392) and no plugin hook. Its results are web content that nobody checked, in a turn that can hold a shell and broker credentials. | The persona grant `web_search` (the `cluster` and `tse` personas have it). Default after build item 2: on for a persona that grants it, when the route behind the alias offers a search.                                                                                                                                                             | The answer to the question: none. Build item 2: the security approver. The code is `a2a/cmd/core-agent-harness`, of the area "Agent-to-agent bus" (`a2a/`, [`ownership.md`](../ownership.md)), and the module `core-agent` that it uses |
+| 6   | Memory recall (#10210): `memory_recall`, `memory_reflect`      | An equivalent through the gateway; no route and no grant for the worker pod. (a) A worker pod does not dial the memory service: the memory design rules that out. (b) For a task that the gateway sends to a profile that the install names, the gateway recalls the shared records that answer the question of the task. It attaches them as a text part inside an untrusted-data block (build item 3). That is the carrier of the project recall for the project planner profile. The shared records are of two banks, the `scope:shared` entries of `kube-agents-memory` and the decision records of `kube-agents-decisions`. The security approver said yes for both banks and decided the way to each bank, the filter and the tasks (below the table). A task that carries a write permit gets no recall for now. (c) The topic grant for `shared.blueprint` is no equivalent: no tool of a worker reads a topic. (d) The read-only query of the curator for a profile, which `memory.md` proposes, stays a proposal of that design. | A setting of the install that names the profile; build item 3 gives its place. Default: off. A task gets the records at its start, as quoted data, and has no recall tool during the task. A choice of this proposal: with no Hindsight-backed memory on the install, the gateway attaches nothing, as the platform agent has no recall there today. | The security approver: yes, on 2026-12-18                                                                                                                                                                                               |
 
 Why row 6 proposes the gateway. The platform agent got its read because the need stayed without
 one: "withholding it did not stop this agent needing the corpus", and "a specialist with no
@@ -147,15 +150,21 @@ from the worker", and a search in the turn covers only the items that were deliv
 the first half of that shape and differs in three points: the records are a text part inside an
 untrusted-data block, the worker registers no memory tool, and there is no write.
 
-Three things that row 6 leaves open. The project recall has a rule for the first two
-(`a2a/gateway/project_recall.go`), and the security approver decides them with the row.
+Three things that row 6 left open, with the answer of the security approver to each one
+([the comment](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7848149689) of
+2026-12-18). The project recall has a rule for the first two (`a2a/gateway/project_recall.go`).
 
 - **The filter.** The project recall keeps a record only when the asker could already see each
   of its sources, and it drops a record with no source (`project_recall.go:118-134`). The
   `scope:shared` entries come from chat and have no typed sources, so that check would drop each
   of them. The platform agent reads them today by the tag `scope:shared` alone, and it gets the
-  decision records by the shared query of the curator. Which filter the gateway uses for each
-  bank is open.
+  decision records by the shared query of the curator. The answer for the bank
+  `kube-agents-memory`, where the proposal was the tag `scope:shared` alone, read-only, and
+  never a `user:<id>` entry: "the tag alone. The `scope:shared` filter is fixed in code,
+  read-only, and never returns a `user:<id>` entry. Since Hindsight has no per-caller auth, that
+  filter is the only control, so it gets a conformance row and a mutation." The answer for the
+  bank `kube-agents-decisions`, where the question was if the gateway may use the filter of the
+  shared query of the curator with no new filter: "yes."
 - **The tasks.** The project recall runs only for a task that the gateway itself sent to the
   named profile, with the grant that the gateway minted, and never for a child below a schedule
   (`project_recall.go:70-91`); a child of the turn of a person gets the records. The memory
@@ -163,41 +172,52 @@ Three things that row 6 leaves open. The project recall has a rule for the first
   run with no person gets "Shared memory only", and "a task delegated to a profile" gets "No
   conversational memory at all" (`a2a/usermemory/scope.go:80-87`; no code calls that package
   yet). The platform agent has its read in each turn today. So two rules of the tree meet here.
-  Which tasks of a named profile get the shared recall is open: a delegated child, a scheduled
-  run, a task with no grant of the gateway.
+  The answer: "yes, as you recommend. `kube-agents-memory`: the session route's rule (a
+  delegated task gets none; a scheduled run gets shared entries only), plus shared entries for a
+  task the gateway sent to the named profile at the root. Decision records: the identity rule as
+  it is."
 - **Where the text can go.** A recalled record is in the context of the model. So it can reach
   each output of the task: its result and what is posted from it, and a proposal that the
   profile publishes through the broker. The platform agent has the read and its outputs in one
   pod today. The dispatch design has a rule for a profile task: "A task treats recalled memory as
   untrusted context, and an Unattended task never proposes a change on the strength of memory
-  alone" (`spec-profiles-dispatch.md:134-136`).
+  alone" (`spec-profiles-dispatch.md:134-136`). The answer: "the design sentence is enough, with
+  one addition. Recalled text goes in an untrusted-data block. A task carrying a write permit
+  gets no recall until the permit's own design has looked at it." This page reads "the permit's
+  own design" as the write-permit design
+  ([`unattended-write-permit.md`](unattended-write-permit.md), #6672).
 
-What build item 3 adds to the product, for the answer to row 6. The build has a boundary change
-for each bank that it recalls, and the security approver decides which reads the gateway gets.
+What build item 3 adds to the product. The build has a boundary change for each bank that it
+recalls. The answer of the security approver in the same comment is "yes, for both banks", and
+it names the way to each bank.
 
 - **The `scope:shared` entries of `kube-agents-memory`.** The curator does not serve this bank:
   its query refuses each bank but `kube-agents-decisions` and the bank that its own config names
   (`a2a/memory/curator.go:3030-3045`). On a Hindsight-backed install the operator gives the
   gateway the address of Hindsight and an egress rule to it, for the per-user memory of the
   session route (`k8s-operator/internal/controller/platformagent_a2a_manifests.go:8168-8183`,
-  `platformagent_a2a_gateway_egress.go:93-99`). No code of the gateway reads Hindsight in this
-  tree, so on this path the build adds a Hindsight read to the gateway. It adds no route and no
-  grant. Hindsight has no per-caller auth (`a2a/memory/types.go:41-42`), so the split between the
-  `scope:shared` entries and the `user:<id>` entries of that bank then rests on the tag filter of
-  the gateway alone. The other way, through the curator, widens the bank rule of its query.
+  `platformagent_a2a_gateway_egress.go:93-99`). A search of the Go code under `a2a/` finds the
+  name of that address in the curator alone, so on this path the build adds a Hindsight read to
+  the gateway. It adds no route and no grant. Hindsight has no per-caller auth
+  (`a2a/memory/types.go:41-42`), so the split between the `scope:shared` entries and the
+  `user:<id>` entries of that bank then rests on the tag filter of the gateway alone. The
+  answer: "`scope:shared` comes through the gateway's existing memory egress, with no new route
+  or grant." So the build takes this path.
 - **The decision records of `kube-agents-decisions`.** The curator serves them on the shared
   query, which is for the `agent` principal alone. The gateway is in the bus account TRUSTED, and
   the curator is in APP. The project query is the only service that APP exports to TRUSTED, and
   the curator answers it "from the project bank alone"
   (`k8s-operator/internal/controller/platformagent_a2a_identities.go:362-367`,
-  `platformagent_a2a_manifests.go:1797-1803`). So the gateway reaches these records by one of
-  three ways: a second service export of APP; a project query that also answers decision records;
-  or a read of the bank on the Hindsight path above. The first ends the rule that APP has one
-  service export. The second ends the rule that the project query answers from the project bank
-  alone. The third takes the curator out of the path.
+  `platformagent_a2a_manifests.go:1797-1803`). This page named three ways for the gateway to
+  these records: a second service export of APP; a project query that also answers decision
+  records; or a read of the bank on the Hindsight path above. The answer: "For the decision
+  records, please take the second way in the design: the curator's project query also answers
+  decision records. That keeps the curator the only reader of that bank, and needs no new
+  grant." So the project query also answers decision records, and the rule that it answers from
+  the project bank alone ends. The first way and the third way are no part of the proposal.
 
-Beside that, the build adds a setting that names the profile and one more text part in a task. A
-build with one bank alone is a smaller answer to row 6: the platform agent gets both today.
+Beside that, the build adds a setting that names the profile and one more text part in a task.
+The build recalls both banks, as the platform agent gets both today.
 
 The CR field `spec.harness.memory` chooses the memory provider today: "Only a Hindsight-backed
 provider reaches the specialist profiles, and only read-only"
@@ -225,19 +245,23 @@ profile worker, and build item 3 follows.
    `a2a/cmd/core-agent-harness`), which the area "Agent-to-agent bus" owns: a turn whose policy
    grants `web_search` sends the search when the route behind the alias of the profile offers it.
    Two ways are open for the owner: the profile names the model of the route, or the harness gets
-   one setting that says that the route offers a search. With a test for the alias. It starts
-   after the yes of the security approver on row 5. Closes line 2.
+   one setting that says that the route offers a search. With a test for the alias. The answer
+   of the security approver of 2026-12-18 is "yes, with conditions", and each condition is a
+   part of this item: "Only personas that already grant `web_search`." "Results are labelled as
+   untrusted content." "The build records a per-turn search count, so it's visible the way the
+   current tool loop's cap is." Closes line 2.
 3. **Shared recall through the gateway.** The gateway, the curator and the operator
    (`a2a/gateway`, `a2a/memory`, `k8s-operator`): for a task that the gateway sends to the
    profile that the install names, the gateway recalls the shared records and attaches the kept
    ones as a text part inside an untrusted-data block. The model is the project recall
-   (`a2a/gateway/project_recall.go`). The banks that it recalls, and the way to each one, are the
-   answer of the security approver to row 6 (the text below the table names the ways). It starts
-   after that answer. Closes line 3.
+   (`a2a/gateway/project_recall.go`). The banks, the way to each one, the filter and the tasks
+   are the answer of the security approver to row 6 (the text below the Decisions table has its
+   words). Three terms of that answer are parts of this item: the `scope:shared` filter is fixed
+   in code and gets a conformance row and a mutation; the recalled text goes into an
+   untrusted-data block; and a task that carries a write permit gets no recall until the
+   write-permit design has looked at it. Closes line 3.
 
-Rows 2, 3 and 4 have no build work. If the security approver answers row 6 with "a route", the
-build is the proposal of `memory.md` (a query subject for the caller and a reply subject of its
-own), and it belongs to the memory design.
+Rows 2, 3 and 4 have no build work.
 
 ## Done when
 
@@ -247,12 +271,14 @@ For the build (code and tests on `main`):
    `timeout_seconds` for a long command and tells no background run.
 2. A profile with the model alias of the install and a persona that grants `web_search` sends
    the search to the model route, with a test of the harness for the alias and a test that a
-   persona with no grant sends none.
+   persona with no grant sends none. The results are labelled as untrusted content, and the
+   build records the search count of each turn.
 3. A task that the gateway sends to the profile that the install names for shared recall carries
    the shared records as a text part inside an untrusted-data block. The tests show it for that
    profile, show that a task of another profile carries none, and show that a refusal, a timeout
-   or a backend that is off attaches nothing. A worker pod has no memory grant and no egress to
-   the memory service.
+   or a backend that is off attaches nothing. A task that carries a write permit carries none.
+   The `scope:shared` filter has a conformance row and a mutation. A worker pod has no memory
+   grant and no egress to the memory service.
 
 For the text:
 
@@ -310,6 +336,8 @@ Not checked:
   Hindsight-backed memory.
 - If `core-agent` has a setting that turns the search on for a model name that it does not know
   (build item 2 names two ways and picks none).
+- How the harness labels the results of a search that the model provider runs, and where it
+  counts the searches of a turn. Build item 2 decides both.
 - Each platform prompt for a background run or a file tool: this page quotes the places that tell
   one, from a search of `agents/platform/` for `background`, `write_file` and `patch`. It did not
   read the prompts of `agents/chat/` or of an AgentPlugin.
