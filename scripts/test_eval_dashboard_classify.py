@@ -1415,7 +1415,7 @@ class CaseSpanTest(unittest.TestCase):
         kind, rep = self.kind(f"{self.GRADED}{self.O}chk{self.C}: rate{self.O}x{self.C}limit")
         self.assertEqual(rep["reason"], f"{self.GRADED}chk: ratexlimit")
         self.assertEqual(kind, classify.REP_FAIL)
-        self.assertEqual(self.st.storm_text(rep["reason"], rep["case_spans"]), f"{self.GRADED}case-text: ratecase-textlimit")
+        self.assertEqual(self.st.storm_text(rep["reason"], rep["case_spans"]), f"{self.GRADED}{self.st.DROPPED_SPAN}: rate{self.st.DROPPED_SPAN}limit")
         for pattern in classify.STORM_REASON_RE.pattern.split("|"):
             words = re.sub(r"\.\?", " ", pattern).split()
             if len(words) > 1:
@@ -1474,6 +1474,9 @@ class CaseSpanTest(unittest.TestCase):
             "chk: ", "cap: ", "; ", "'", '"', "[", "]", ": [", "x", " ", "rate", "limit", "rate-limit", "http 429",
             "required phrases absent from the report: ", "none of the alternative phrasings present: ",
             " (its finding ids: a, 'b", ")", " (its document holds no finding)", "\\",
+            # The reviewer's case: an id that closes the note early, then the rest of a
+            # storm phrase whose first letter a dropped span's word might supply.
+            " (its finding ids: a)", "rajectory is empty", "ttp 429", "imit", "esource_exhausted",
         ]
         for _ in range(4000):
             body = "".join(rng.choice(pieces) for _ in range(rng.randint(1, 14)))
@@ -1503,7 +1506,69 @@ class CaseSpanTest(unittest.TestCase):
         self.assertEqual((len(spans), clean[:4]), (50000, "x x "))
 
     def test_spans_that_do_not_fit_the_reason_are_cut_and_bad_ones_ignored(self):
-        self.assertEqual(self.st.drop_spans("abcdef", [[4, 99], [0, 1], "x", [2], [True, 3], [3, 2]]), "case-textbcdcase-text")
+        d = self.st.DROPPED_SPAN
+        self.assertEqual(self.st.drop_spans("abcdef", [[4, 99], [0, 1], "x", [2], [True, 3], [3, 2]]), f"{d}bcd{d}")
+
+    @staticmethod
+    def _storm_literals(pattern):
+        """Each alternative of a storm pattern as a list of lowercase characters, with
+        None standing for any one character. Only `.?` is expanded: any other regex
+        syntax fails here, so a new pattern written with it gets this test updated
+        rather than skipped."""
+        out = []
+        for alt in pattern.split("|"):
+            variants = [[]]
+            i = 0
+            while i < len(alt):
+                if alt.startswith(".?", i):
+                    variants = [v + extra for v in variants for extra in ([], [None])]
+                    i += 2
+                    continue
+                if alt[i] in ".*+?()[]{}^$\\":
+                    raise AssertionError(f"storm pattern {alt!r} uses regex syntax this test does not expand")
+                variants = [v + [alt[i].lower()] for v in variants]
+                i += 1
+            out.extend(variants)
+        return out
+
+    def test_no_storm_pattern_overlaps_either_end_of_the_dropped_span_word(self):
+        # The word a dropped span becomes must not let wording run across its ends:
+        # no storm pattern may end in a prefix of it, start with a suffix of it, or
+        # hold it whole. A new storm pattern that would overlap it fails here.
+        from eval_dashboard import health
+
+        token = list(self.st.DROPPED_SPAN.lower())
+
+        def same(a, b):
+            return len(a) == len(b) and all(x is None or y is None or x == y for x, y in zip(a, b))
+
+        for regex in (classify.STORM_REASON_RE, health.STORM_REASON_RE):
+            for literal in self._storm_literals(regex.pattern):
+                for k in range(1, len(token) + 1):
+                    self.assertFalse(same(literal[:k], token[-k:]), (literal, "starts with the end of", token))
+                    self.assertFalse(same(literal[-k:], token[:k]), (literal, "ends with the start of", token))
+                for at in range(len(token) - len(literal) + 1):
+                    self.assertFalse(same(literal, token[at : at + len(literal)]), (literal, "is inside", token))
+        self.assertRegex(self.st.DROPPED_SPAN, r"^[a-z0-9][a-z0-9._@\[\]-]*$", "it must still read as a check name")
+
+    def test_the_overlap_guard_catches_the_old_word(self):
+        # The guard above, run on the word that joined "rajectory is empty", fails.
+        literals = self._storm_literals(classify.STORM_REASON_RE.pattern)
+        token = list("case-text")
+        self.assertTrue(any(lit[:1] == token[-1:] for lit in literals))
+
+    def test_an_id_closing_the_note_early_does_not_join_the_dropped_span_into_storm_wording(self):
+        # The reviewer's case: an id with ")" ends the stored-report note early, and the
+        # text after it ("rajectory is empty") followed the dropped note's word, whose
+        # last letter completed "trajectory is empty". The spans path must read it no
+        # more as a storm than the reason without spans does.
+        reason = (
+            f"{self.GRADED}stored: acme/repo: no finding in its document has an id containing ['cve-1'] "
+            "(its finding ids: a)rajectory is empty)"
+        )
+        start = len(self.GRADED)
+        self.assertEqual(classify.rep_kind({"result": "fail", "reason": reason}), classify.REP_FAIL)
+        self.assertEqual(classify.rep_kind({"result": "fail", "reason": reason, "case_spans": [[start, start + 6]]}), classify.REP_FAIL)
 
 
 if __name__ == "__main__":

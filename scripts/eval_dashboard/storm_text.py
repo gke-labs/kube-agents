@@ -58,8 +58,13 @@ CASE_SPAN_OPEN = "\u27e6"
 CASE_SPAN_CLOSE = "\u27e7"
 # What a dropped span becomes in the text the storm wording is read in. It is a
 # word, so text on either side never joins into a pattern (`rate.?limit` allows one
-# character between its words).
-DROPPED_SPAN = "case-text"
+# character between its words), and it still reads as a check name. No storm
+# pattern can overlap either of its ends: no pattern ends in a prefix of it or
+# starts with a suffix of it, so it can't finish wording text before it began or
+# start wording text after it ends (`case-text` once joined a following
+# `rajectory is empty`). test_eval_dashboard_classify holds this for every storm
+# pattern, so a new pattern that would overlap it fails there.
+DROPPED_SPAN = "case-words"
 
 
 def split_marks(text: str) -> tuple[str, list[list[int]]]:
