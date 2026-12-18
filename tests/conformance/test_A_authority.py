@@ -3930,7 +3930,8 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
                 self.assertEqual(cp.RULE_REPORT_CREDENTIAL_ROUTE, replies[0][1]["rule"])
 
         # The reader runs the pinned argvs alone.
-        read = cp.upgrade_readiness_watch_reader(lambda argv, bound: self.fail(f"ran {argv}"), ns)
+        attempted: list = []
+        read = cp.upgrade_readiness_watch_reader(lambda argv, bound: attempted.append(argv), ns)
         for argv in (
             ["kubectl", "get", "configmap", "other-config", "-n", ns, "--ignore-not-found", "-o", "json"],
             ["kubectl", "get", "secrets", "-n", ns, "-o", "json"],
@@ -3939,6 +3940,7 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             with self.subTest(argv=argv):
                 with self.assertRaises(cp.HelperReadFailed):
                     read(argv)
+        self.assertEqual([], attempted, "the reader ran an argv outside its allowlist")
 
         # The route itself, behind the gate.
         cluster = {
