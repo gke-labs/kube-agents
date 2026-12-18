@@ -814,6 +814,21 @@ class OwnerVouchesTest(_MismatchBase):
         repeated = sorted({r for r in reads if reads.count(r) > 1 and r[0] != "pods"})
         self.assertEqual(repeated, [], reads)
 
+    def test_every_owner_named_must_vouch(self):
+        # One good owner beside one that doesn't exist: the object isn't vouched for.
+        cl = Cluster()
+        cl.namespaced["deployments"].append(labelled("leftover"))
+        cl.namespaced["deployments"][-1]["metadata"]["ownerReferences"] = [
+            {"kind": "Deployment", "name": pc.ANSWER_DEPLOYMENTS[0]},
+            {"kind": "Deployment", "name": "gone", "uid": "u-gone"}]
+        self.assert_mismatch(cl, "kubeagents-system/deployments/leftover")
+        cl = Cluster()
+        cl.namespaced["deployments"].append(labelled("kept"))
+        cl.namespaced["deployments"][-1]["metadata"]["ownerReferences"] = [
+            {"kind": "Deployment", "name": d} for d in pc.ANSWER_DEPLOYMENTS]
+        code, c = check(cl)
+        self.assertEqual((code, c.findings), (pc.EXIT_CLEAN, []))
+
     def test_a_reference_without_a_uid_vouches_for_nothing(self):
         cl = Cluster()
         self._leftover(cl, {"kind": "Deployment", "name": pc.ANSWER_DEPLOYMENTS[0], "uid": None})
