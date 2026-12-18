@@ -60,12 +60,15 @@ const (
 // conversations (DMs, and group DMs an adapter placed as such), until that
 // is decided. On, the default, they get no rows of their own: one row per
 // backend says how many there are (Count) and when the latest was active, to
-// the hour, under an id fixed per backend. Both are a snapshot at the start
-// of the current UTC hour, so neither changes between hour boundaries: the
-// count is of direct conversations created before it (SessionRecord.CreatedAt;
-// one from before that field counts), and the time is the latest activity
-// any had before it (consoleChatBeforeHour). A new DM, or a new turn in an
-// old one, shows only once the hour turns, and a poller learns of it nothing
+// the hour, under an id fixed per backend. The first read of each UTC hour
+// computes both, counting direct conversations created before the hour
+// (SessionRecord.CreatedAt; one from before that field counts) and taking
+// the latest activity any had before it (consoleChatBeforeHour), and stores
+// them in the session-state bucket (console_chats_freeze.go). Every read
+// until the hour turns, on any replica, serves the stored values, whatever
+// happens to the records meanwhile: a DM deleted, or a conversation marked
+// direct, changes the row only in the next hour. A read that can't read or
+// store the hour's values omits that backend's row. A poller learns nothing
 // finer than the hour. Off, each gets its
 // own row with an id that changes daily and its last activity to the UTC
 // day; such rows can still be followed from one day to the next by their
@@ -162,11 +165,21 @@ type consoleReader interface {
 	Probe(ctx context.Context, key, taskID string) (ConversationState, error)
 	// The report channels' reads (consoleReports).
 	consoleReportSource
+	// The chats op's hourly direct aggregates (consoleChatsFrozen).
+	directChatsFreezer
+}
+
+// directChatsFreezer stores and serves each backend's direct aggregate for an
+// hour (Registry.FreezeDirectChats): the stored value when the hour has one,
+// else live, stored. An error means neither is served.
+type directChatsFreezer interface {
+	FreezeDirectChats(ctx context.Context, backend string, hour time.Time, live frozenDirectChats) (frozenDirectChats, error)
 }
 
 type gatewayConsoleReader struct {
 	g *Gateway
 	gatewayReportSource
+	kvDirectChatsFreezer
 }
 
 func (r gatewayConsoleReader) Sessions(ctx context.Context) ([]*SessionRecord, error) {
@@ -180,7 +193,7 @@ func (r gatewayConsoleReader) Probe(ctx context.Context, key, taskID string) (Co
 }
 
 func (g *Gateway) handleConsoleRead(ctx context.Context, op string, data []byte) lib.ConsoleReadAnswer {
-	return consoleRead(ctx, g.consoleIdentity, g.ps, gatewayConsoleReader{g, gatewayReportSource{g}}, op, data)
+	return consoleRead(ctx, g.consoleIdentity, g.ps, gatewayConsoleReader{g, gatewayReportSource{g}, kvDirectChatsFreezer{g.reg, g.log}}, op, data)
 }
 
 // consoleRead answers one ask. The person is the token's, checked here; the
@@ -215,7 +228,7 @@ func consoleRead(ctx context.Context, identity *identitytoken.Verifier, ps *Pseu
 		if err != nil {
 			return unavailable
 		}
-		return consoleChats(ps, recs, ask.Limit, time.Now())
+		return consoleChatsFrozen(ctx, r, ps, recs, ask.Limit, time.Now())
 	case lib.ConsoleReadConversations:
 		recs, err := r.Sessions(ctx)
 		if err != nil {
@@ -275,10 +288,22 @@ func consoleRead(ctx context.Context, identity *identitytoken.Verifier, ps *Pseu
 	return lib.ConsoleReadAnswer{Code: lib.ConsoleReadMalformed, Message: "not a console read op"}
 }
 
-// consoleChats is the chats op's page at now, at the switches' positions
-// (consoleChatsAt).
+// consoleChats is the chats op's page at now, at the switches' positions,
+// with the direct aggregates as computed now, not frozen (consoleChatsAt).
 func consoleChats(ps *Pseudonymizer, recs []*SessionRecord, limit int, now time.Time) lib.ConsoleReadAnswer {
 	return consoleChatsAt(ps, recs, limit, now, titlePrivateChannels, aggregateDirectChats)
+}
+
+// consoleChatsFrozen is the chats op's page at now, at the switches'
+// positions, with each backend's direct aggregate the one f serves for the
+// hour now is in: a backend whose hour holds no direct conversation has no
+// row, and one whose freeze fails has none either.
+func consoleChatsFrozen(ctx context.Context, f directChatsFreezer, ps *Pseudonymizer, recs []*SessionRecord, limit int, now time.Time) lib.ConsoleReadAnswer {
+	hour := now.UTC().Truncate(consoleChatAggregatePrecision)
+	return consoleChatsPage(ps, recs, limit, now, titlePrivateChannels, aggregateDirectChats, func(backend string, live frozenDirectChats) (frozenDirectChats, bool) {
+		v, err := f.FreezeDirectChats(ctx, backend, hour, live)
+		return v, err == nil
+	})
 }
 
 // consoleChatsAt is the chats op's page: the chat conversations among recs,
@@ -288,12 +313,25 @@ func consoleChats(ps *Pseudonymizer, recs []*SessionRecord, limit int, now time.
 // (chatTitledAt) and its channel, as the newest placing turn in any of the
 // channel's threads saw it, is open too (chatChannelStates). Direct
 // conversations (consoleChatDirect) are listed as aggregateDirect says; the
-// aggregate is the snapshot at the start of the hour now is in. A
+// aggregate is computed here from the records as they are now, with the
+// gates of the hour now is in, and not frozen (consoleChatsFrozen is). A
 // conversation no adapter placed (neither a channel nor known direct: a
 // record from before the marks, say) is in no row and no count until a turn
 // places it. No row carries anything else of a record: no key, no
 // requester, no turn and no text but a title.
 func consoleChatsAt(ps *Pseudonymizer, recs []*SessionRecord, limit int, now time.Time, privateChannels, aggregateDirect bool) lib.ConsoleReadAnswer {
+	return consoleChatsPage(ps, recs, limit, now, privateChannels, aggregateDirect, nil)
+}
+
+// consoleDirectFreeze is the hour's value of a backend's direct aggregate
+// given the one computed now, and whether there is one to serve.
+type consoleDirectFreeze func(backend string, live frozenDirectChats) (frozenDirectChats, bool)
+
+// consoleChatsPage is consoleChatsAt with, when freeze is set and aggregate
+// is on, every chat backend's aggregate replaced by the hour's frozen value,
+// a zero count included, so a backend with no row at the hour's first read
+// gets none until the hour turns.
+func consoleChatsPage(ps *Pseudonymizer, recs []*SessionRecord, limit int, now time.Time, privateChannels, aggregateDirect bool, freeze consoleDirectFreeze) lib.ConsoleReadAnswer {
 	states := chatChannelStates(recs)
 	hour := now.UTC().Truncate(consoleChatAggregatePrecision)
 	out := []lib.ConsoleChat{}
@@ -336,6 +374,21 @@ func consoleChatsAt(ps *Pseudonymizer, recs []*SessionRecord, limit int, now tim
 			c.Title = rec.Title
 		}
 		out = append(out, c)
+	}
+	if aggregateDirect && freeze != nil {
+		for _, b := range chatKeyBackends {
+			live := frozenDirectChats{}
+			if agg := direct[b.backend]; agg != nil {
+				live = frozenDirectChats{Count: agg.Count, Latest: agg.LastActivity}
+			}
+			delete(direct, b.backend)
+			v, ok := freeze(b.backend, live)
+			if !ok || v.Count <= 0 {
+				continue
+			}
+			direct[b.backend] = &lib.ConsoleChat{ID: consoleChatHash(ps, consoleChatDirectIDPrefix+b.backend), Backend: b.backend, Kind: sessionKindDM,
+				Count: v.Count, LastActivity: v.Latest.UTC()}
+		}
 	}
 	for _, agg := range direct {
 		out = append(out, *agg)

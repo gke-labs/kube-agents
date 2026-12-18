@@ -123,6 +123,11 @@ func (f fakeConsoleReader) Sessions(context.Context) ([]*SessionRecord, error) {
 func (f fakeConsoleReader) Get(_ context.Context, key string) (*SessionRecord, error) {
 	return f.recs[key], nil
 }
+
+// FreezeDirectChats serves the live aggregate: the fake stores nothing.
+func (f fakeConsoleReader) FreezeDirectChats(_ context.Context, _ string, _ time.Time, live frozenDirectChats) (frozenDirectChats, error) {
+	return live, nil
+}
 func (f fakeConsoleReader) Probe(_ context.Context, _ string, id string) (ConversationState, error) {
 	return f.states[id], nil
 }
@@ -440,7 +445,7 @@ func TestTheTranscriptReadsARefusedHandOffAsTheStatusReadDoes(t *testing.T) {
 	if !ok {
 		t.Fatal("the record lost the turn")
 	}
-	st, err := gatewayConsoleReader{r.g, gatewayReportSource{r.g}}.Probe(context.Background(), conv, origin.TaskID)
+	st, err := gatewayConsoleReader{r.g, gatewayReportSource{r.g}, kvDirectChatsFreezer{r.g.reg, r.g.log}}.Probe(context.Background(), conv, origin.TaskID)
 	if err != nil {
 		t.Fatal(err)
 	}
