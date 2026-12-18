@@ -7388,10 +7388,13 @@ UNIT_QUEUE="$(
     fi
   done | sort -k2,2rn -k3,3n -k1,1n
 )"
+# The writers queue counts its repetitions as the other queues, the launch line
+# and grading do (case_repetitions), so a writer with its own count launches it
+# rather than EVAL_REPETITIONS under a log that says otherwise (#9676).
 UNIT_QUEUE_WRITERS="$(
   for i in "${!TASK_NAMES[@]}"; do
     if [ "$(unit_phase "${TASK_NAMES[i]}")" = "1" ]; then
-      for REP in $(seq 1 "${EVAL_REPETITIONS}"); do
+      for REP in $(seq "$(first_queued_rep "${TASK_NAMES[i]}")" "$(case_repetitions "${TASK_NAMES[i]}")"); do
         printf '%s %s %s\n' "${REP}" "$(unit_cost_hint "${TASK_NAMES[i]}")" "$i"
       done
     fi
