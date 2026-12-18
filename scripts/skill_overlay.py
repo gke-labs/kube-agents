@@ -68,7 +68,6 @@ UPSTREAM_FETCH_BACKOFF_MULTIPLIER = 2
 # Lowercase substrings of git/curl stderr that indicate a transient transport failure rather
 # than a permanent error such as an unknown ref.
 TRANSIENT_GIT_ERROR_MARKERS = (
-    "unable to access",
     "failed to connect",
     "could not connect",
     "could not resolve host",
@@ -81,11 +80,17 @@ TRANSIENT_GIT_ERROR_MARKERS = (
     "send failure",
     "broken pipe",
     "unexpected disconnect",
-    "ssl",
-    "tls",
+    "ssl_connect",
+    "ssl_read",
+    "ssl_write",
+    "tls handshake",
+    "gnutls_handshake",
+    "schannel",
     "returned error: 5",
     "http 5",
-    "429",
+    "returned error: 429",
+    "http 429",
+    "too many requests",
 )
 LOCK_NAME = "upstream.lock"
 LOCK_COMMIT_KEY = "commit"

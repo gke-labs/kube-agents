@@ -912,15 +912,55 @@ class Retry(unittest.TestCase):
         self.assertEqual(sleeps, [5, 10, 20])
 
     def test_non_transient_git_error_fails_fast_without_sleeping(self):
-        sleeps = []
-        permanent = _completed(128, stderr=b"fatal: repository 'https://example.invalid/repo.git/' not found\n")
-        with mock.patch.object(self.tool.subprocess, "run", return_value=permanent) as run_mock:
-            with self.assertRaises(self.tool.OverlayError) as ctx:
-                self.tool.git_with_retry(["fetch", "origin"], cwd=HERE, sleep=sleeps.append)
+        for stderr in (
+            b"fatal: repository 'https://example.invalid/repo.git/' not found\n",
+            b"fatal: unable to access 'https://github.com/google/skills.git/': "
+            b"The requested URL returned error: 403\n",
+            b"fatal: repository 'https://example.invalid/tls-ssl-429.git/' not found\n",
+        ):
+            with self.subTest(stderr=stderr):
+                sleeps = []
+                permanent = _completed(128, stderr=stderr)
+                with mock.patch.object(self.tool.subprocess, "run", return_value=permanent) as run_mock:
+                    with self.assertRaises(self.tool.OverlayError):
+                        self.tool.git_with_retry(["fetch", "origin"], cwd=HERE, sleep=sleeps.append)
+                self.assertEqual(run_mock.call_count, 1)
+                self.assertEqual(sleeps, [])
 
-        self.assertIn("not found", str(ctx.exception))
-        self.assertEqual(run_mock.call_count, 1)
-        self.assertEqual(sleeps, [])
+    def test_transient_http_429_and_tls_handshake_markers(self):
+        for stderr in (
+            "fatal: unable to access 'https://github.com/google/skills.git/': "
+            "The requested URL returned error: 429",
+            "fatal: unable to access 'https://github.com/google/skills.git/': "
+            "gnutls_handshake() failed: The TLS connection was non-properly terminated.",
+            "fatal: unable to access 'https://github.com/google/skills.git/': "
+            "OpenSSL SSL_connect: Connection reset by peer",
+        ):
+            with self.subTest(stderr=stderr):
+                self.assertTrue(self.tool.is_transient_git_error(stderr))
+
+    def test_resolve_fails_fast_on_nonexistent_ref_containing_429_or_tls(self):
+        for ref in ("9a429b1c2d3e", "gke-tls-policy"):
+            with self.subTest(ref=ref):
+                fetch_calls = []
+
+                def fake_run(cmd, **_kw):
+                    if cmd[1] == "rev-parse":
+                        return _completed(1)
+                    if cmd[1] == "fetch":
+                        fetch_calls.append(cmd)
+                        return _completed(128, stderr=f"fatal: couldn't find remote ref {ref}\n".encode())
+                    raise AssertionError(f"unexpected git command: {cmd}")
+
+                sleeps = []
+                with mock.patch.object(self.tool.subprocess, "run", side_effect=fake_run), \
+                     mock.patch.object(self.tool.time, "sleep", side_effect=sleeps.append):
+                    with self.assertRaises(self.tool.OverlayError) as ctx:
+                        self.tool.resolve(HERE, ref)
+
+                self.assertIn(f"upstream has no commit or ref {ref!r}", str(ctx.exception))
+                self.assertEqual(len(fetch_calls), 1)
+                self.assertEqual(sleeps, [])
 
     def test_resolve_retries_transient_fetch_and_succeeds(self):
         commit = "a" * 40
