@@ -181,6 +181,10 @@ Open **Repositories** in the header to view or update the `gitops`, `managed`, a
 
 You can connect or disconnect individual repositories, configure split or monorepo layouts, and copy the resulting Helm values YAML for your deployment pipeline. To turn a diagnosis into a code change, select **Propose PR** at the top of a **Threads** conversation or ask directly in chat. You can also select **Submit PR** in the **Repositories** drawer so the Planning Agent delegates a proposal to the Platform Agent to branch a connected repository and open a pull request.
 
+The drawer shows a long list one page at a time, 25, 50 or 100 repositories a page, and the search box finds repositories by part of their name. The configuration dialog pages and searches its rows the same way. A save sends the whole list, including the rows that are not on screen. The console saves at most 2,000 repositories, and the `PlatformAgent` resource has its own limit, which can be lower. When a list is over either limit, or the cluster refuses it for another reason, the dialog shows the reason and saves nothing.
+
+With `webConsole.environment.enabled` set to `false` the console cannot read the `PlatformAgent` resource, so the chart passes it the declared list in one environment variable. A list too long for that variable (about 131,000 bytes of JSON) fails the render with a message that names the setting.
+
 ## Check releases, patches, and send feedback
 
 When `webConsole.releaseCheck.enabled` is true (the default), the header badge compares your running `kube-agents` version against the latest GitHub release.
