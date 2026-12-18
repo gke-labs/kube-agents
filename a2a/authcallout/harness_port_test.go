@@ -23,6 +23,7 @@ import (
 const renderedMonitorPort = 8222
 
 func TestTheHarnessStartsWhileTheRenderedMonitorPortIsTaken(t *testing.T) {
+	t.Parallel()
 	rendered, err := os.ReadFile("testdata/rendered-nats.conf")
 	if err != nil {
 		t.Fatalf("reading the operator's rendered nats.conf: %v", err)

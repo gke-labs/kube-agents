@@ -37,7 +37,8 @@ const ScheduledReportsBucket = "SCHEDULED_REPORTS"
 // posts into for one UTC day, keyed <jobKey>.<YYYY-MM-DD> in the home channel
 // and, in a schedule's destination, the same with a digest of the platform
 // and channel after it
-// (docs/designs/scheduling-on-profiles.md section 4, item 3). Provisioned by
+// (docs/designs/scheduling-on-profiles.md section 4, item 3), and the thread
+// of an alert route's run, keyed <jobKey> alone (item 6). Provisioned by
 // the deployment with a 48-hour max age, so a day's entry outlives its day
 // and then goes; kept in the bucket rather than in memory so a gateway
 // failover keeps posting into the same thread. The gateway's user is the
@@ -63,7 +64,9 @@ const ScheduleProposalsBucket = "SCHEDULE_PROPOSALS"
 // <jobKey>.<taskID> like ScheduledReportsBucket and holding the same record
 // (a2a/gateway/event_reports.go). It is its own bucket so a burst of event
 // runs can fill it without refusing a schedule's record: both are
-// discard=new. Provisioned by the deployment with a 14-day max age; the
+// discard=new. The delivery record of an alert route's chat delivery is kept
+// here too, for the same reason, and the delivery updates it in place.
+// Provisioned by the deployment with a 14-day max age; the
 // gateway's user is the only reader and writer.
 const EventReportsBucket = "EVENT_REPORTS"
 

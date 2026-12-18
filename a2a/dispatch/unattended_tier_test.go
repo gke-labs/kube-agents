@@ -9,6 +9,7 @@ import (
 // A profile's own unattended-mode tier (a Tier resource, #3659) is on the
 // unattended side for that profile only; the built-in stays unattended for all.
 func TestAProfilesOwnUnattendedTierIsUnattendedForItAlone(t *testing.T) {
+	t.Parallel()
 	c := DefaultConfig()
 	nightly := lib.DispatchProfile{Name: "tse", Tiers: []string{"read", "nightly"}, UnattendedTier: "nightly"}
 	other := lib.DispatchProfile{Name: "aud", Tiers: []string{"read", "nightly"}}
@@ -34,6 +35,7 @@ func TestAProfilesOwnUnattendedTierIsUnattendedForItAlone(t *testing.T) {
 // it, so its mode can't be told and the Job must still be deleted (#3659). A
 // listed interactive tier never has one.
 func TestATierDroppedFromItsProfileMayStillHaveAJob(t *testing.T) {
+	t.Parallel()
 	c := DefaultConfig()
 	dropped := lib.DispatchProfile{Name: "tse", Tiers: []string{"read"}}
 	for _, tc := range []struct {
@@ -53,6 +55,7 @@ func TestATierDroppedFromItsProfileMayStillHaveAJob(t *testing.T) {
 // A draining unattended-mode tier stays on the unattended side for the tasks
 // it still holds; a draining interactive one doesn't.
 func TestADrainingUnattendedTierStaysUnattended(t *testing.T) {
+	t.Parallel()
 	c := DefaultConfig()
 	prof := lib.DispatchProfile{Name: "tse", Tiers: []string{"read", "weekly"}, UnattendedTier: "weekly",
 		DrainingTiers: []lib.DrainingTier{{Tier: "nightly", Mode: "unattended"}, {Tier: "oncall", Mode: "interactive"}}}
