@@ -1,10 +1,11 @@
 """The chart renders `spec.schedules` from `platformAgent.schedules`, as written.
 
 Unset renders nothing, so every built-in schedule follows its shipped default.
-The block, `suspendAll` and `destinations` sit behind the shared CRD guard,
-because an installed CRD that predates one would prune it while the release
-record keeps it: a pruned `suspendAll` leaves every job running, and a pruned
-`destinations` leaves every report in the home channel. `lookup` is empty under
+The block, `suspendAll`, `destinations` and `unattendedWrites` sit behind the
+shared CRD guard, because an installed CRD that predates one would prune it
+while the release record keeps it: a pruned `suspendAll` leaves every job
+running, a pruned `destinations` leaves every report in the home channel, and a
+pruned `unattendedWrites` opts no schedule in. `lookup` is empty under
 `helm template`, so the guards are pinned as text; the render tests need a helm
 binary.
 
@@ -33,10 +34,13 @@ _SUSPEND_ALL_GUARD = ('include "kube-agents.crdFieldGuard" (dict "value" "platfo
                       '"path" (list "schedules") "field" "suspendAll")')
 _DESTINATIONS_GUARD = ('include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.schedules.destinations" '
                        '"path" (list "schedules") "field" "destinations")')
+_UNATTENDED_WRITES_GUARD = ('include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.schedules.unattendedWrites" '
+                            '"path" (list "schedules") "field" "unattendedWrites")')
 _SCHEDULES = {
     "suspendAll": True,
     "overrides": [{"name": "compliance-audit", "suspend": False}],
     "destinations": [{"name": "compliance-audit", "slack": "C0123ABCD", "googleChat": "spaces/AAAAexample"}],
+    "unattendedWrites": [{"name": "compliance-audit", "families": ["proposal"], "setBy": "admin@example.com"}],
 }
 
 
@@ -48,6 +52,9 @@ class SchedulesGuardTest(unittest.TestCase):
 
     def test_destinations_is_guarded_by_the_shared_crd_guard(self):
         self.assertIn(_DESTINATIONS_GUARD, _TEMPLATE.read_text(encoding="utf-8"))
+
+    def test_unattended_writes_is_guarded_by_the_shared_crd_guard(self):
+        self.assertIn(_UNATTENDED_WRITES_GUARD, _TEMPLATE.read_text(encoding="utf-8"))
 
     def test_the_chart_default_sets_nothing(self):
         values = yaml.safe_load((_CHART / "values.yaml").read_text())

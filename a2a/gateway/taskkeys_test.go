@@ -359,13 +359,147 @@ func TestTheIDOfAnotherTaskHasItsOwnKeyAndAnEmptyIDHasNone(t *testing.T) {
 	}
 }
 
+// A line on a child's event carries the child's id as the task of the line,
+// with the correlation id of the child's entry, each one time, beside the
+// keys child and parent. A line that has no child task to name, and a line
+// on the parent's own event, carry the parent's id and correlation id.
+func TestTheLinesOfAChildTaskCarryTheTaskKeysOneTime(t *testing.T) {
+	t.Parallel()
+	logs := &syncBuffer{}
+	r := startRigWithLogger(t, func(c *Config) { c.AskTTL = time.Minute }, slog.New(slog.NewJSONHandler(logs, nil)))
+	ctx := context.Background()
+	const conv, addressee = "discord:g1/thread-child-lines", "prod-east"
+	parent := TaskRef{ID: "task-parent", CorrelationID: "corr-parent", Tier: "read", Addressee: addressee, Attribution: []byte(`{}`)}
+	// kid is a child of the parent with its own id and correlation id.
+	kid := func(name string, entry int) TaskRef {
+		return TaskRef{ID: "task-" + name, CorrelationID: "corr-" + name, Role: taskRoleChild, ParentTaskID: parent.ID, BatchIndex: entry}
+	}
+	child, withdrawn, unsent := kid("child", 1), kid("withdrawn", 4), kid("unsent", 5)
+	entry := TaskRef{BatchIndex: 2} // a batch entry that never became a task
+	rec := &SessionRecord{Key: conv, Tasks: []TaskRef{parent, child}}
+
+	// The logger of a fan-out child's end.
+	recorded := child
+	recorded.BatchEnd = &BatchEnd{State: lib.StateCompleted}
+	r.g.batchChildEnded(ctx, rec, recorded, BatchEnd{State: lib.StateCompleted}, "")
+	// The logger of a single child's wake.
+	stopped := child
+	stopped.Canceled = true
+	r.g.wakeSession(ctx, rec, stopped, lib.StateCanceled, nil, "", "", false, false)
+	// A result that a parent no longer reads: with a child, and with none.
+	unread := parent
+	unread.endedUnread = true
+	r.g.profileParentListens(ctx, &unread, child)
+	r.g.profileParentListens(ctx, &unread, TaskRef{})
+	canceled := parent
+	canceled.Canceled = true
+	r.g.profileParentListens(ctx, &canceled, child)
+	r.g.profileParentListens(ctx, &canceled, TaskRef{})
+	// A result that could not be sent: of a child, of an entry with no task,
+	// and the end of a withdrawn batch after its retries.
+	r.g.childResultFails = func() bool { return true }
+	r.g.sendChildResult(ctx, rec, parent, child, lib.StateCompleted, "done", "")
+	r.g.sendChildResult(ctx, rec, parent, entry, lib.StateFailed, "", "withdrawn")
+	r.g.sendWithdrawnEnd(ctx, rec, parent, withdrawn, lib.StateFailed, "", "withdrawn")
+	// An ended profile task whose attribution is unreadable.
+	orphaned := parent
+	orphaned.Attribution = nil
+	orphaned.Children = []string{"task-gone"}
+	r.g.cancelOrphanedChildren(ctx, &SessionRecord{Key: conv, Tasks: []TaskRef{orphaned}}, parent.ID)
+	// A parent whose index entry cannot be read.
+	gone, cancel := context.WithCancel(ctx)
+	cancel()
+	r.g.parentEnded(gone, parent)
+	// A batch child's end that was never sent, past the ask bound.
+	unsent.StartedAt = time.Now().Add(-time.Hour)
+	unsent.BatchEnd = &BatchEnd{State: lib.StateFailed, Unsent: true}
+	stored := &SessionRecord{Key: conv + "-unsent", Tasks: []TaskRef{parent, unsent}}
+	if err := r.g.reg.Put(ctx, stored); err != nil {
+		t.Fatal(err)
+	}
+	r.g.boundAskCopyAt(ctx, stored, time.Now())
+	// A refusal for a profile parent that still reads: sent or not, the line is the parent's.
+	if err := r.g.reg.IndexTask(ctx, parent.ID, conv); err != nil {
+		t.Fatal(err)
+	}
+	r.g.tellProfileParentNoChild(ctx, rec, addressee, parent.ID, "refused", 1, false, false)
+
+	const (
+		alreadyRecorded = "fan-out child's end was already recorded"
+		noWake          = "no wake: the child was stopped by its requester"
+		parentEnded     = "child result not delivered: the parent has ended (its terminal is on the stream, not yet handled)"
+		parentCanceled  = "child result not delivered: the parent is cancelled or has ended"
+		notDelivered    = "child result not delivered"
+		endNotDelivered = "a withdrawn batch's end was not delivered after retries; the parent's deadline bounds its wait"
+		noAttribution   = "an ended profile task's attribution is unreadable; its children's cancels carry no authority, their stop records still go"
+		indexUnreadable = "parent task index unreadable"
+		endDropped      = "a batch child's end was never sent to its profile parent and is dropped at the ask bound; the parent's deadline bounds its wait"
+		refusalSent     = "delegation refusal delivered to its parent"
+		refusalNotSent  = "delegation refusal not delivered to its parent"
+	)
+	// Each line of the task with this message has the task's own correlation
+	// id, and the count of such lines is the wanted one.
+	for _, want := range []struct {
+		of    TaskRef
+		msg   string
+		lines int
+	}{
+		{child, alreadyRecorded, 1}, {child, noWake, 1}, {child, parentEnded, 1}, {child, parentCanceled, 1}, {child, notDelivered, 1},
+		{withdrawn, notDelivered, kvRetryAttempts}, {withdrawn, endNotDelivered, 1}, {unsent, endDropped, 1},
+		{parent, parentEnded, 1}, {parent, parentCanceled, 1}, {parent, notDelivered, 1}, {parent, noAttribution, 1}, {parent, indexUnreadable, 1},
+	} {
+		lines := taskLines(t, logs, want.of.ID)[want.msg]
+		if len(lines) != want.lines {
+			t.Errorf("%d lines %q of %s, want %d: %v", len(lines), want.msg, want.of.ID, want.lines, lines)
+		}
+		for _, line := range lines {
+			if line[lib.LogKeyCorrelationID] != want.of.CorrelationID {
+				t.Errorf("%q of %s: correlationId = %v, want %s (line %v)", want.msg, want.of.ID, line[lib.LogKeyCorrelationID], want.of.CorrelationID, line)
+			}
+			// The relation keys stay: a child's line names the child under
+			// child too, and a line with no child task has that key with no id.
+			if wantChild := map[bool]string{true: want.of.ID, false: ""}[want.of.Role == taskRoleChild]; line["child"] != nil && line["child"] != wantChild {
+				t.Errorf("%q of %s: child = %v, want %q (line %v)", want.msg, want.of.ID, line["child"], wantChild, line)
+			}
+		}
+	}
+	ofParent := taskLines(t, logs, parent.ID)
+	refusal := append(ofParent[refusalSent], ofParent[refusalNotSent]...)
+	if len(refusal) != 1 || refusal[0][lib.LogKeyCorrelationID] != parent.CorrelationID || refusal[0]["parent"] != parent.ID {
+		t.Errorf("the refusal's line of the parent: %v, want one with the parent's keys", refusal)
+	}
+}
+
+// The line of an acknowledgement edit that does not land carries the id of
+// the task whose line it is and the correlation id that its caller holds for
+// the task, each one time.
+func TestTheLineOfAFailedAcknowledgementEditCarriesTheTaskKeysOneTime(t *testing.T) {
+	t.Parallel()
+	logs := &syncBuffer{}
+	r := startRigWithLogger(t, nil, slog.New(slog.NewJSONHandler(logs, nil)))
+	const conv, taskID, correlation = "discord:g1/thread-ack-keys", "task-ack-keys", "corr-ack-keys"
+	r.adapter.mu.Lock()
+	r.adapter.failEdits = 1
+	r.adapter.mu.Unlock()
+	if r.g.answerOnLine(conv, "line-1", OutMessage{Text: "acknowledged"}, taskID, correlation) {
+		t.Fatal("the edit landed; the test needs one that fails")
+	}
+	const failed = "editing the acknowledgement onto the task's line failed; posting it"
+	lines := taskLines(t, logs, taskID)[failed]
+	if len(lines) != 1 || lines[0][lib.LogKeyCorrelationID] != correlation || lines[0]["conversation"] != conv {
+		t.Errorf("the %q lines of %s = %v, want one with %s = %s", failed, taskID, lines, lib.LogKeyCorrelationID, correlation)
+	}
+}
+
 // logCall is one place of the package's source that passes log keys: a line
 // (Info, Warn, Error, Debug, Log), a logger made with With, a []any list of
 // keys and values, or an append to such a list.
 type logCall struct {
-	name  string   // "<file>: <function>: <message>", or With, list, append for the message
-	onLog bool     // a line on a variable named log: a logger handed down
-	keys  []string // as the source names them: lib.LogKeyTask, ratedLogKey(), correlationAttr(), otherTaskAttr(), or a literal with its quotes
+	fn     string   // the function that holds the call, also for a call in a closure of it
+	name   string   // "<file>: <function>: <message>", or With, list, append for the message
+	onLog  bool     // a line on a variable named log: a logger handed down
+	spread bool     // a line that takes its keys as a list: keys...
+	keys   []string // as the source names them: lib.LogKeyTask, ratedLogKey(), correlationAttr(), otherTaskAttr(), or a literal with its quotes
 	// The source of the value of each correlationAttr of the call: the
 	// function of a call, the root identifier of a field, the name of a
 	// variable, or a literal with its quotes.
@@ -477,12 +611,12 @@ func logCalls(t *testing.T) (calls []logCall, plain []string) {
 				switch x := n.(type) {
 				case *ast.CompositeLit:
 					if list, ok := x.Type.(*ast.ArrayType); ok && name(list.Elt) == "any" {
-						c := logCall{name: in + "list", pos: fset.Position(x.Pos()).String()}
+						c := logCall{fn: fn.Name.Name, name: in + "list", pos: fset.Position(x.Pos()).String()}
 						pairs(&c, x.Elts, 0)
 						calls = append(calls, c)
 					}
 				case *ast.CallExpr:
-					c := logCall{pos: fset.Position(x.Pos()).String()}
+					c := logCall{fn: fn.Name.Name, pos: fset.Position(x.Pos()).String()}
 					if name(x.Fun) == "append" {
 						c.name = in + "append"
 						pairs(&c, x.Args, 1)
@@ -513,6 +647,7 @@ func logCalls(t *testing.T) (calls []logCall, plain []string) {
 					if recv, ok := sel.X.(*ast.Ident); ok && recv.Name == "log" {
 						c.onLog = true
 					}
+					c.spread = x.Ellipsis.IsValid()
 					// A line is named by its message: a string literal, or the constant that holds it.
 					msg := name(x.Args[msgAt])
 					if lit, ok := x.Args[msgAt].(*ast.BasicLit); ok && lit.Kind == token.STRING {
@@ -554,7 +689,27 @@ func logCalls(t *testing.T) (calls []logCall, plain []string) {
 //   - the argument of a correlationAttr comes from the gateway's own
 //     records: the closed list of sources. The rule reads names: it sees a
 //     new source (an envelope, a request body) by its identifier or its
-//     function, and a literal; it does not follow a parameter to its callers.
+//     function, and a literal; it does not follow a parameter to its callers;
+//   - each line, logger and list that names a child or a parent of a task
+//     (the keys "child" and "parent") passes the task id too, but for the
+//     closed list of lists. The rule reads the keys of each line, of each
+//     With and of each list by itself. It does not see a line on a logger
+//     handed down (a variable named log), also when the With of that logger
+//     names no task, and it does not see a pair that a helper function
+//     gets as its arguments;
+//   - each line of the functions that the test names (each one works on one
+//     task: it delegates for it, starts, steers, cancels, stops, heals or
+//     wakes it, or writes a notice on its line) passes the task id, but for
+//     the closed list of lines, and each logger that such a function makes
+//     with With passes it too. A line of such a function with a message
+//     that is no string literal and no constant, which the closed list
+//     cannot name, fails the test when it passes no task id. The rule does
+//     not read a line on a logger handed down (a variable named log), and a
+//     line that takes its keys as a list (keys...). The names are a list of
+//     this test, not each function of the package that holds a task id;
+//   - the lines of other functions that the design lists with no task id
+//     are in the source under their names, and pass no task id. The test
+//     does not see a new line of those functions.
 func TestTheTaskKeysOfTheGatewaysLinesAreNamedAndTheLinesWithNoCorrelationIDAreAClosedList(t *testing.T) {
 	const task, rated, correlation = "lib.LogKeyTask", "ratedLogKey()", "correlationAttr()"
 	wantSources := []string{
@@ -625,12 +780,98 @@ func TestTheTaskKeysOfTheGatewaysLinesAreNamedAndTheLinesWithNoCorrelationIDAreA
 		"teams_feedback.go: rate: teams answer rating was not kept",
 	}
 
+	// A line, a logger or a list that names a child or a parent of a task
+	// and passes no task id. Each one is a list of a line on the logger of
+	// the task that delegates, which has the task id.
+	wantRelationOnly := []string{
+		"delegation.go: handleDelegateRequest: append",
+		"delegation.go: handleDelegateRequest: list",
+		"delegation.go: mintBatch: list",
+	}
+
+	// Functions that work on one task and hold its id. The list is the
+	// functions that a read of the gateway's lines for a task found; it is
+	// not each such function of the package.
+	taskFuncs := []string{
+		// A delegation of the task, and the mint and the withdrawal of its batch.
+		"handleDelegateRequest", "mintBatch", "withdrawCutShortBatch",
+		// The start, the steer and the cancel of a task.
+		"startTaskWith", "steerTask", "cancelTaskVoiced",
+		// The start and the end of a card stop's control task.
+		"stopCardsAs", "cardStopTimedOut", "expireCardStop",
+		// The heal of the task that holds the conversation, and of its batch.
+		"healActiveTask", "healFanOut", "healProfileBatch", "healBatchChild",
+		// The end of a child, and the wake that it starts.
+		"batchChildEnded", "wakeBatch", "wakeSession", "wakeParent", "startWake",
+		// A write on the task's line in the chat, and the count for its
+		// busy notice.
+		"answerOnLine", "noticeChildWaiting", "noticeProfileFull", "noticeNoFirstEvent", "tellRefusedOnLine", "fixedRouteAhead",
+	}
+	// The lines of those functions that pass no task id.
+	wantNoTask := []string{
+		// The turn is refused before the gateway records or publishes its
+		// task.
+		"gateway.go: startTaskWith: session turn refused: the thread's authors are at different tiers",
+		// The write after the heal of the tasks that a stop cancelled: it
+		// is for each of them, before the task that holds the conversation
+		// is read.
+		"gateway.go: healActiveTask: healed record write failed",
+	}
+	// The lines of other functions that the design lists with no task id
+	// (docs/designs/profile-pod-telemetry.md, "The task keys").
+	wantOfNoOneTask := []string{
+		// A turn is refused before a task exists for it.
+		"gateway.go: refused: session turn refused: the thread's authors are at different tiers",
+		"gateway.go: routeTurn: profile task refused",
+		// A board press of a chat adapter is for each task of its row: the
+		// ids are under the key "tasks".
+		"gchat_board.go: runBoardTap: gchat: board tap",
+		"slack_board.go: runBoardTap: slack: board tap",
+		"teams_board.go: runBoardPress: teams: board press",
+		// The relay's lines for a batch of events of one conversation,
+		// which can hold events of more than one task: the key is "session".
+		"relay.go: relayBatch: relay: record changed since the batch read it; the newer record kept, this batch's changes to it not stored",
+		"relay.go: relayBatch: relay: record write fenced by a newer term; batch given back",
+		"relay.go: relayBatch: relay: session record retired; dropping batch",
+		"relay.go: relayBatch: relay: session record unavailable; giving the batch back",
+		"relay.go: relayBatch: relay: session record write failed",
+		"relay.go: relayBatch: relay: stop drain timed out; batch left for the next gateway",
+		"relay.go: relayBatch: relay: stop drain timed out; batch left for the next gateway",
+	}
+
 	calls, plain := logCalls(t)
 	for _, pos := range plain {
 		t.Errorf("%s: lib.LogKeyCorrelationID is used outside correlationAttr; a line takes its correlationId through correlationAttr", pos)
 	}
-	var gotLines, gotSources []string
+	var gotLines, gotSources, gotRelationOnly, gotNoTask, gotOfNoOneTask []string
 	for _, c := range calls {
+		// A name is "<file>: <function>: <message>"; With, list and append
+		// in the place of the message are no line, and a line whose message
+		// the reader cannot name has no name.
+		if !c.has(task) && !c.has(rated) {
+			inTaskFunc := slices.Contains(taskFuncs, c.fn)
+			switch parts := strings.SplitN(c.name, ": ", 3); {
+			case len(parts) == 3 && parts[2] == "With":
+				if inTaskFunc {
+					t.Errorf("%s: a logger of a function that works on one task has no task id", c.pos)
+				}
+			case len(parts) == 3 && (parts[2] == "list" || parts[2] == "append"):
+			case c.name == "":
+				if inTaskFunc && !c.onLog && !c.spread {
+					t.Errorf("%s: a line of a function that works on one task passes no task id, and its message is no string literal and no constant; the closed list cannot name it", c.pos)
+				}
+			default:
+				if inTaskFunc && !c.onLog && !c.spread {
+					gotNoTask = append(gotNoTask, c.name)
+				}
+				if slices.Contains(wantOfNoOneTask, c.name) {
+					gotOfNoOneTask = append(gotOfNoOneTask, c.name)
+				}
+			}
+		}
+		if (c.has(`"child"`) || c.has(`"parent"`)) && !c.onLog && !c.has(task) {
+			gotRelationOnly = append(gotRelationOnly, c.name)
+		}
 		for _, literal := range []string{`"task"`, `"taskId"`, `"correlationId"`} {
 			if c.has(literal) {
 				t.Errorf("%s: the key %s is a string literal; use the constant of lib", c.pos, literal)
@@ -667,5 +908,20 @@ func TestTheTaskKeysOfTheGatewaysLinesAreNamedAndTheLinesWithNoCorrelationIDAreA
 	slices.Sort(wantSources)
 	if !slices.Equal(gotSources, wantSources) {
 		t.Errorf("sources of a correlationId value:\n got %q\nwant %q", gotSources, wantSources)
+	}
+	slices.Sort(gotRelationOnly)
+	slices.Sort(wantRelationOnly)
+	if !slices.Equal(gotRelationOnly, wantRelationOnly) {
+		t.Errorf("places that name a child or a parent and pass no task id:\n got %q\nwant %q", gotRelationOnly, wantRelationOnly)
+	}
+	slices.Sort(gotNoTask)
+	slices.Sort(wantNoTask)
+	if !slices.Equal(gotNoTask, wantNoTask) {
+		t.Errorf("lines of a function that works on one task that pass no task id:\n got %q\nwant %q", gotNoTask, wantNoTask)
+	}
+	slices.Sort(gotOfNoOneTask)
+	slices.Sort(wantOfNoOneTask)
+	if !slices.Equal(gotOfNoOneTask, wantOfNoOneTask) {
+		t.Errorf("lines that the design lists with no task id, as the source has them with no task id:\n got %q\nwant %q", gotOfNoOneTask, wantOfNoOneTask)
 	}
 }

@@ -2107,6 +2107,19 @@ MORE_NOTES_ROW = "…and {more} more; the stored report carries every full note"
 # entry for one of them (`refuse_resolved_over_notes`), because the run did
 # not see the finding go away.
 NOTED_OBJECTS_KEY = "noted_objects"
+# A collected target's manifest entry may also list, as strings, one key per
+# check and scope a check set aside for a lasting reason (`<check>` for the
+# target, `<check>:<namespace>` for one namespace), written beside the note
+# that says so. Resolution-neutral: unlike `noted_objects`, nothing here holds
+# a finding open or refuses a `resolved_because`. `finish` adds each key to
+# the speak-once set (`speak_once_ids`), so a set-aside that appears or clears
+# wakes one scheduled run.
+SET_ASIDE_KEY = "set_aside"
+# How a set-aside key is spelled in the speak-once set: the prefix, then the
+# target's name and the key joined by the separator. A ledger id
+# (`FINDING_ID_RE`) never contains the separator, so the two cannot collide.
+SET_ASIDE_ID_PREFIX = "set-aside/"
+SET_ASIDE_ID_SEPARATOR = "/"
 # The key a held entry carries when it is held because a note names its
 # object, not because the collector still flags it (`collector_held_entries`).
 NOTED_HELD_KEY = "noted"
@@ -8831,6 +8844,34 @@ def noted_ids(manifest: dict | None) -> set[str]:
     return {published_id(identity) for _entry, identity, _command in _noted_objects(manifest)}
 
 
+def set_aside_ids(manifest: dict | None) -> set[str]:
+    """The speak-once spelling of every key a collected target lists under
+    `set_aside`: `set-aside/<target>/<key>`.
+
+    A set-aside is a check the collector set aside for a lasting reason and
+    said so in the target's note. Unlike a noted object it holds no finding
+    open, so neither `noted_ids` nor `refuse_resolved_over_notes` reads it;
+    it only joins the speak-once set (`speak_once_ids`).
+    """
+    ids = set()
+    for entry in _manifest_clusters(manifest):
+        if entry.get("outcome") != MANIFEST_OUTCOME_COLLECTED:
+            continue
+        name = str(entry.get("name") or "")
+        keys = entry.get(SET_ASIDE_KEY)
+        for key in keys if isinstance(keys, list) else []:
+            if isinstance(key, str) and key.strip():
+                ids.add(f"{SET_ASIDE_ID_PREFIX}{name}{SET_ASIDE_ID_SEPARATOR}{key.strip()}")
+    return ids
+
+
+def speak_once_ids(manifest: dict | None) -> set[str]:
+    """The set a scheduled run compares with the last scheduled run's
+    (`noted_set_changed`) and stores for the next: the noted objects'
+    ledger ids and the set-aside keys (`set_aside_ids`)."""
+    return noted_ids(manifest) | set_aside_ids(manifest)
+
+
 def refuse_resolved_over_notes(data: dict, manifest: dict | None) -> None:
     """Refuse a `resolved_because` entry for an object a target's note names.
 
@@ -10722,15 +10763,17 @@ def scheduled_noted_baseline(memory: dict | None) -> list[str] | None:
 
 
 def noted_set_changed(noted: set[str], memory: dict | None) -> bool:
-    """Whether this run's set of noted objects is news to the channel.
+    """Whether this run's speak-once set (`speak_once_ids`: noted objects and
+    set-aside keys) is news to the channel.
 
     The channel hears a noted object once: on the run where its note first
     names it, and once more on the run where it clears. Between those runs
     the set is the last scheduled run's set, and the notes alone do not keep
     a scheduled run from `[SILENT]` — a fleet with one long-lived noted VM
     would otherwise wake the channel every morning. The comparison is on the
-    objects' ledger ids (`noted_ids`), never on the note text: a reworded
-    note about the same objects is not a change.
+    objects' ledger ids (`noted_ids`) and the set-aside keys
+    (`set_aside_ids`), never on the note text: a reworded note about the
+    same objects is not a change.
 
     With no record of the last scheduled run's set (None — a lost store, or
     a record from before the key), a run with a noted object speaks, and a
@@ -10773,7 +10816,16 @@ def noted_cleared_ids(noted: set[str], memory: dict | None) -> list[str]:
     the notes list names only what is still noted — so the chat report and
     the summaries name these under `VISIBLE_AGAIN_LEAD`, and the JSON line
     carries them under `NOTED_CLEARED_KEY`."""
-    return sorted(set(scheduled_noted_baseline(memory) or []) - set(noted))
+    return noted_cleared_against(noted, scheduled_noted_baseline(memory))
+
+
+def noted_cleared_against(noted: set[str], baseline: list[str] | None) -> list[str]:
+    """`noted_cleared_ids` against a baseline list already in hand. A cleared
+    set-aside key (`set_aside_ids`) names no object, so it is left out: the
+    run speaks for it, and no object is called visible again."""
+    return sorted(
+        fid for fid in set(baseline or []) - set(noted) if not fid.startswith(SET_ASIDE_ID_PREFIX)
+    )
 
 
 def first_stored_record(directory, trusted: Callable[[dict], bool]) -> dict | None:
@@ -26267,12 +26319,13 @@ def _finish_without_forge(
     ids_moved = scheduled and (
         scheduled_ids is None or set(stored_ids) != set(scheduled_ids)
     )
-    # The set of noted objects speaks once when it changes, against the last
-    # scheduled run's set (`noted_set_changed`); an unchanged noted object
-    # does not wake the channel.
+    # The speak-once set (noted objects and set-aside keys) speaks once when
+    # it changes, against the last scheduled run's set (`noted_set_changed`);
+    # an unchanged one does not wake the channel.
     noted = noted_ids(manifest)
-    noted_moved = noted_set_changed(noted, record)
-    noted_cleared = noted_cleared_ids(noted, record) if noted_moved else []
+    speak_once = speak_once_ids(manifest)
+    noted_moved = noted_set_changed(speak_once, record)
+    noted_cleared = noted_cleared_ids(speak_once, record) if noted_moved else []
     # An id that left under a gap is not resolved. An id that an on-demand
     # run with full coverage resolved is resolved, also when this run has a gap.
     since_scheduled = since_last_scheduled(
@@ -26359,7 +26412,7 @@ def _finish_without_forge(
         scheduled=scheduled,
         scheduled_coverage_gaps=next_scheduled_value(scheduled, gaps, scheduled_gaps_baseline(record)),
         scheduled_published_ids=next_scheduled_value(scheduled, stored_ids, scheduled_ids),
-        scheduled_noted_ids=next_scheduled_value(scheduled, noted, scheduled_noted_baseline(record)),
+        scheduled_noted_ids=next_scheduled_value(scheduled, speak_once, scheduled_noted_baseline(record)),
         not_rechecked=unread_entries,
         started_at=run_started,
     )
@@ -26874,12 +26927,13 @@ def _finish_store_ledger(
     # a scheduled run speaks.
     scheduled_memory = memory if memory else ({} if delta_known else None)
     scheduled_ids = scheduled_published_baseline(scheduled_memory)
-    # The set of noted objects speaks once when it changes, against the last
-    # scheduled run's set (`noted_set_changed`); an unchanged noted object
-    # does not wake the channel.
+    # The speak-once set (noted objects and set-aside keys) speaks once when
+    # it changes, against the last scheduled run's set (`noted_set_changed`);
+    # an unchanged one does not wake the channel.
     noted = noted_ids(manifest)
-    noted_moved = noted_set_changed(noted, scheduled_memory)
-    noted_cleared = noted_cleared_ids(noted, scheduled_memory) if noted_moved else []
+    speak_once = speak_once_ids(manifest)
+    noted_moved = noted_set_changed(speak_once, scheduled_memory)
+    noted_cleared = noted_cleared_ids(speak_once, scheduled_memory) if noted_moved else []
     # As on the forge path, an id stays under `reported_under_gap` until a run
     # publishes it again or a run with full coverage does not find it.
     if gaps or stale_scheme:
@@ -27188,7 +27242,7 @@ def _finish_store_ledger(
         scheduled_coverage_gaps=next_scheduled_value(scheduled, gaps, scheduled_gaps_baseline(memory)),
         scheduled_published_ids=next_scheduled_ids,
         scheduled_noted_ids=next_scheduled_value(
-            scheduled, noted, scheduled_noted_baseline(scheduled_memory)
+            scheduled, speak_once, scheduled_noted_baseline(scheduled_memory)
         ),
         scheduled_reported_under_gap=next_scheduled_reported,
         not_rechecked=not_rechecked,
@@ -28584,20 +28638,21 @@ def _finish(args: argparse.Namespace, audit_id: str) -> dict | None:
     # The partial all-clear comment goes on the issue, which every run
     # writes to, so it compares with the last stored run of either kind.
     coverage_moved_on_issue = coverage_changed(gaps, memory)
-    # Whether the set of noted objects changed since the last scheduled run.
-    # Both silence verdicts below use it: the set speaks once when it changes
-    # (`noted_set_changed`) — a new noted object, or one whose note cleared —
-    # and an unchanged noted object does not wake the channel. The notes
+    # Whether the speak-once set (`speak_once_ids`: the noted objects and the
+    # set-aside keys) changed since the last scheduled run. Both silence
+    # verdicts below use it: the set speaks once when it changes
+    # (`noted_set_changed`) — a new noted object or set-aside, or one that
+    # cleared — and an unchanged one does not wake the channel. The notes
     # themselves stay on the JSON line, the ledger and the stored report on
     # every run.
-    noted = noted_ids(manifest)
     # Against the run's first read on a later `finish` of the same run or
     # its re-run after a death (`run_noted_baseline`): the earlier `finish`
     # stored this run's set, and reading it back would drop the change and
     # the Visible-again line.
     noted_baseline = run_noted_baseline(baseline, scheduled_memory)
-    noted_moved = noted_set_changed_against(noted, noted_baseline)
-    noted_cleared = sorted(set(noted_baseline or []) - noted) if noted_moved else []
+    speak_once = speak_once_ids(manifest)
+    noted_moved = noted_set_changed_against(speak_once, noted_baseline)
+    noted_cleared = noted_cleared_against(speak_once, noted_baseline) if noted_moved else []
     # A gap holds `resolved` at 0, so a finding that the stored run listed
     # and this run does not publish would leave the ledger with nothing said.
     # Such a run speaks, also when its gaps did not change. Published means
@@ -29353,7 +29408,7 @@ def _finish(args: argparse.Namespace, audit_id: str) -> dict | None:
                 else next_scheduled_ids
             ),
             scheduled_noted_ids=next_scheduled_value(
-                scheduled, noted, scheduled_noted_baseline(scheduled_memory)
+                scheduled, speak_once, scheduled_noted_baseline(scheduled_memory)
             ),
             scheduled_reported_under_gap=next_scheduled_reported,
             open_issue_number=open_issue,
@@ -29934,7 +29989,7 @@ def _finish(args: argparse.Namespace, audit_id: str) -> dict | None:
         scheduled_coverage_gaps=next_scheduled_value(scheduled, gaps, scheduled_gaps_baseline(memory)),
         scheduled_published_ids=next_scheduled_ids,
         scheduled_noted_ids=next_scheduled_value(
-            scheduled, noted, scheduled_noted_baseline(scheduled_memory)
+            scheduled, speak_once, scheduled_noted_baseline(scheduled_memory)
         ),
         scheduled_reported_under_gap=next_scheduled_reported,
         # Their places, which the note and id-only tiers do not render.

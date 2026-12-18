@@ -1,21 +1,37 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
+	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 var (
 	validBaseBranchPattern      = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/-]*$`)
 	validRefsHeadsPrefixPattern = regexp.MustCompile(`^refs/heads/[A-Za-z0-9]`)
 	validForgeNamePattern       = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]*[a-z0-9])?$`)
-	allowedForgeProviders       = map[string]bool{
+	// refusalStatuses are the API server's answers that refuse a patch for
+	// what it holds: invalid against the CRD (422), denied by an admission
+	// rule (400, 403, 422) or too large (413). Any other failure, a conflict
+	// or a throttled call among them, is answered 500 patch_failed with the
+	// error's text.
+	refusalStatuses = map[int]bool{
+		http.StatusBadRequest:            true,
+		http.StatusForbidden:             true,
+		http.StatusRequestEntityTooLarge: true,
+		http.StatusUnprocessableEntity:   true,
+	}
+	allowedForgeProviders = map[string]bool{
 		"github":               true,
 		"gitlab":               true,
 		"gitea":                true,
@@ -41,9 +57,80 @@ const (
 	// The provider a forge with no provider reads as.
 	defaultForgeProvider = "github"
 
-	maxRepositoriesCount = 50
-	maxBaseBranchLength  = 200
-	repositoriesTimeout  = 10 * time.Second
+	// maxRepositoriesCount is the most repositories the console reads from
+	// GITOPS_REPOS or saves. It is the console's own number, not the CRD's:
+	// the PlatformAgent CRD puts its own limit on
+	// spec.integration.repositories (MaxItems on Repositories in
+	// k8s-operator/api/v1alpha1), which the console's role cannot read.
+	// TestTheConsoleLimitCoversTheCRDs holds this number at or above the
+	// CRD's. While the CRD's limit is lower, the API server refuses a longer
+	// list and the save reports that refusal.
+	maxRepositoriesCount = 2000
+	// maxForgesCount is the most forges a save's body names. It equals the
+	// CRD's limit on spec.integration.forges (MaxItems on Forges), and the
+	// page sends back the forges the cluster declares, so a real save names
+	// no more. TestTheConsoleLimitCoversTheCRDs holds it at or above the
+	// CRD's.
+	maxForgesCount      = 16
+	maxBaseBranchLength = 200
+	repositoriesTimeout = 10 * time.Second
+
+	// maxRepositoriesBodyBytes is the body limit of a save: 3 MiB, the most
+	// the API server takes as the body of one patch. A list that fills it
+	// could not be stored anyway (an object is held to about 1.5 MiB), and
+	// the body is read whole before its entries are counted, so more room
+	// would only cost memory. 2,000 entries with names of 1,000 characters
+	// fit.
+	maxRepositoriesBodyBytes = 3 << 20
+
+	// GET /api/repositories answers one page when the request names any of
+	// these parameters, and the whole list when it names none.
+	repositoriesParamPage     = "page"
+	repositoriesParamPageSize = "page_size"
+	repositoriesParamQuery    = "q"
+	// defaultRepositoriesPageSize and maxRepositoriesPageSize bound one
+	// page; the page offers 25, 50 and 100.
+	defaultRepositoriesPageSize = 25
+	maxRepositoriesPageSize     = 100
+	// maxRepositoriesQueryLength bounds the search text, which travels in
+	// the URL, in characters: the page's search boxes take as many.
+	maxRepositoriesQueryLength = 200
+	// insightsRepositoriesPreview is how many repositories GET /api/insights
+	// carries. The page polls that route, so it gets the head of the list
+	// and the total, and reads the rest in pages.
+	insightsRepositoriesPreview = 50
+
+	roleGitOps = "gitops"
+
+	// The error codes of a save or a change that was not made.
+	errCodeTooManyRepositories = "too_many_repositories"
+	errCodeTooManyForges       = "too_many_forges"
+	errCodeRequestTooLarge     = "request_too_large"
+	errCodeSaveRefused         = "save_refused"
+	errCodeListUnread          = "list_unread"
+
+	// What a refused save tells the user. Each says that nothing was saved:
+	// a save is one merge patch, which the API server applies whole or not
+	// at all.
+	tooManyRepositoriesDetail = "The list has %d repositories and at most %d can be saved. Nothing was saved."
+	tooManyForgesDetail       = "The save names %d forges and at most %d can be saved. Nothing was saved."
+	saveBodyTooLargeDetail    = "The repository list is larger than the %d bytes one save may carry. Nothing was saved."
+	saveRefusedDetail         = "The cluster refused the repository list, so nothing was saved: %s"
+	listUnreadDetail          = "The repository list could not be read from the PlatformAgent, so it was not changed. Try again."
+	// The notice carries no detail of the failed read: the error names the
+	// API server's address, which goes to the log only.
+	listNotReadNotice = "The repository list could not be read from the PlatformAgent. What is shown may be out of date."
+	// What refusalMessage puts after a reason the error text holds only the
+	// start of.
+	refusalShortenedMark = " ... (the cluster's message is longer; it is shortened here)"
+	// upstreamStatusPrefix is how doJSON starts the error of a failed call,
+	// and statusMessageKey how a Status object's message starts in its JSON.
+	upstreamStatusPrefix = "HTTP %d: "
+	statusMessageKey     = `"message":"`
+	// maxCutEscapeBytes is the longest piece a cut can leave unfinished at
+	// the end of a JSON string: an escape of the form \uXXXX.
+	maxCutEscapeBytes = 6
+	listCutNotice     = "The list given to the console at start holds %d more repositories than the %d it reads; those are not shown."
 )
 
 type forgeInfo struct {
@@ -54,16 +141,138 @@ type forgeInfo struct {
 }
 
 type repositoriesResponse struct {
-	Topology       string           `json:"topology"`
-	Repositories   []repositoryInfo `json:"repositories"`
-	Forges         []forgeInfo      `json:"forges"`
-	HelmValuesYAML string           `json:"helm_values_yaml"`
+	Topology     string           `json:"topology"`
+	Repositories []repositoryInfo `json:"repositories"`
+	Forges       []forgeInfo      `json:"forges"`
+	// HelmValuesYAML covers the whole list, and a paged answer leaves it out.
+	HelmValuesYAML string `json:"helm_values_yaml,omitempty"`
+	// Total is the length of the whole list, whatever part Repositories
+	// holds, and MaxRepositories the most a save takes.
+	Total           int `json:"total"`
+	MaxRepositories int `json:"max_repositories"`
+	// Page is set on a paged answer.
+	Page *repositoriesPage `json:"page,omitempty"`
+	// Notice says why the list may be incomplete or out of date.
+	Notice string `json:"notice,omitempty"`
+	// Unread is true when the PlatformAgent could not be read for this
+	// answer, so the list is an older one, the environment's or empty. The
+	// page does not offer a save from such a list.
+	Unread bool `json:"unread,omitempty"`
+}
+
+// repositoriesPage describes the page a paged answer holds: its number
+// (from 1), its size, how many entries matched the search and how many pages
+// they make.
+type repositoriesPage struct {
+	Number  int    `json:"number"`
+	Size    int    `json:"size"`
+	Pages   int    `json:"pages"`
+	Matched int    `json:"matched"`
+	Query   string `json:"query"`
+}
+
+// repositoriesPageQuery is a request for one page.
+type repositoriesPageQuery struct {
+	Number int
+	Size   int
+	Query  string
+}
+
+// clusterRefusalError is a save the API server refused for what it holds:
+// the list is over the CRD's limit, an admission rule denied it, or the
+// object would be too large (refusalStatuses).
+type clusterRefusalError struct {
+	status  int
+	message string
+}
+
+func (e *clusterRefusalError) Error() string {
+	return fmt.Sprintf("HTTP %d: %s", e.status, e.message)
 }
 
 type repositoriesSetRequest struct {
-	Topology     string           `json:"topology"`
-	Repositories []repositoryInfo `json:"repositories"`
-	Forges       []forgeInfo      `json:"forges,omitempty"`
+	Topology     string         `json:"topology"`
+	Repositories repositoryList `json:"repositories"`
+	Forges       forgeList      `json:"forges,omitempty"`
+}
+
+// repositoryList and forgeList are the lists of a save's body. Each is read
+// one entry at a time and holds no entry past its limit: a body within the
+// size limit can spell millions of empty entries, which must not be built in
+// memory before they are counted.
+type (
+	repositoryList []repositoryInfo
+	forgeList      []forgeInfo
+)
+
+// tooManyRepositoriesError is a save's list longer than the console takes.
+type tooManyRepositoriesError struct{ count int }
+
+func (e *tooManyRepositoriesError) Error() string {
+	return fmt.Sprintf(tooManyRepositoriesDetail, e.count, maxRepositoriesCount)
+}
+
+// tooManyForgesError is a save that names more forges than the console takes.
+type tooManyForgesError struct{ count int }
+
+func (e *tooManyForgesError) Error() string {
+	return fmt.Sprintf(tooManyForgesDetail, e.count, maxForgesCount)
+}
+
+func (l *repositoryList) UnmarshalJSON(raw []byte) error {
+	entries, count, err := decodeListUpTo[repositoryInfo](raw, maxRepositoriesCount, "repositories")
+	if err != nil {
+		return err
+	}
+	if count > maxRepositoriesCount {
+		return &tooManyRepositoriesError{count: count}
+	}
+	*l = entries
+	return nil
+}
+
+func (l *forgeList) UnmarshalJSON(raw []byte) error {
+	entries, count, err := decodeListUpTo[forgeInfo](raw, maxForgesCount, "forges")
+	if err != nil {
+		return err
+	}
+	if count > maxForgesCount {
+		return &tooManyForgesError{count: count}
+	}
+	*l = entries
+	return nil
+}
+
+// decodeListUpTo reads the JSON list raw, the value of the field name, one
+// entry at a time. It returns the first limit entries and how many the list
+// holds; the entries past limit are counted and not kept. A JSON null is no
+// list and no entries.
+func decodeListUpTo[T any](raw []byte, limit int, name string) ([]T, int, error) {
+	if string(bytes.TrimSpace(raw)) == "null" {
+		return nil, 0, nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('[') {
+		return nil, 0, fmt.Errorf("%s is not a list", name)
+	}
+	out := []T{}
+	count := 0
+	for dec.More() {
+		count++
+		if count > limit {
+			var skipped struct{}
+			if err := dec.Decode(&skipped); err != nil {
+				return nil, 0, err
+			}
+			continue
+		}
+		var entry T
+		if err := dec.Decode(&entry); err != nil {
+			return nil, 0, err
+		}
+		out = append(out, entry)
+	}
+	return out, count, nil
 }
 
 type platformAgentRepoSpec struct {
@@ -219,26 +428,59 @@ func generateHelmValuesYAML(forges []forgeInfo, repos []repositoryInfo) string {
 }
 
 func (s *server) currentRepositories(ctx context.Context) []repositoryInfo {
-	if s.kube == nil {
-		s.reposMu.RLock()
-		if s.cachedRepos != nil {
-			defer s.reposMu.RUnlock()
-			return s.cachedRepos
-		}
-		s.reposMu.RUnlock()
-	}
+	repos, _ := s.readRepositories(ctx)
+	return repos
+}
 
-	s.refreshRepositoriesFromCluster(ctx)
+// readRepositories is the current list and whether the PlatformAgent could
+// not be read for it.
+func (s *server) readRepositories(ctx context.Context) (repos []repositoryInfo, unread bool) {
+	state := s.readRepositoriesState(ctx)
+	return state.repos, state.unread
+}
+
+// repositoriesState is the list with everything an answer says about it.
+type repositoriesState struct {
+	repos    []repositoryInfo
+	topology string
+	forges   []forgeInfo
+	notice   string
+	unread   bool
+}
+
+// readRepositoriesState reads the list again and returns it with its
+// topology, forges, notice and unread mark, all taken under one hold of the
+// lock so that they describe the same read. Taken under two holds, another
+// request's read between them pairs one read's list with the other's mark:
+// an empty list from a failed read then answers as a list that was read,
+// and the page offers a save from it.
+func (s *server) readRepositoriesState(ctx context.Context) repositoriesState {
+	if s.kube != nil || !s.hasCachedRepositories() {
+		s.refreshRepositoriesFromCluster(ctx)
+	}
 
 	s.reposMu.RLock()
 	defer s.reposMu.RUnlock()
-	if s.cachedRepos != nil {
-		return s.cachedRepos
+	state := repositoriesState{
+		repos:    s.cachedRepos,
+		topology: s.cachedTopology,
+		forges:   s.cachedForges,
+		notice:   s.cachedNotice,
+		unread:   s.cachedUnread,
 	}
-	if s.cfg.Repositories != nil {
-		return s.cfg.Repositories
+	if state.repos == nil {
+		state.repos = s.cfg.Repositories
 	}
-	return []repositoryInfo{}
+	if state.repos == nil {
+		state.repos = []repositoryInfo{}
+	}
+	return state
+}
+
+func (s *server) hasCachedRepositories() bool {
+	s.reposMu.RLock()
+	defer s.reposMu.RUnlock()
+	return s.cachedRepos != nil
 }
 
 func (s *server) refreshRepositoriesFromCluster(ctx context.Context) {
@@ -251,6 +493,10 @@ func (s *server) refreshRepositoriesFromCluster(ctx context.Context) {
 	repos := s.cfg.Repositories
 	if repos == nil {
 		repos = []repositoryInfo{}
+	}
+	notice, unread := "", false
+	if s.cfg.RepositoriesCut > 0 {
+		notice = fmt.Sprintf(listCutNotice, s.cfg.RepositoriesCut, maxRepositoriesCount)
 	}
 	explicitTopology := ""
 	forges := []forgeInfo{{Name: "github", Provider: "github"}}
@@ -334,9 +580,17 @@ func (s *server) refreshRepositoriesFromCluster(ctx context.Context) {
 					}
 				}
 				repos = crRepos
+				notice = ""
 			}
-		} else if s.cachedRepos != nil {
-			return
+		} else {
+			// The list is not shown as empty or stale without saying so.
+			log.Printf(logPrefix+"could not read the repository list from the PlatformAgent: %v", err)
+			notice = listNotReadNotice
+			unread = true
+			if s.cachedRepos != nil {
+				s.cachedNotice, s.cachedUnread = notice, true
+				return
+			}
 		}
 	}
 
@@ -354,41 +608,226 @@ func (s *server) refreshRepositoriesFromCluster(ctx context.Context) {
 	s.cachedRepos = repos
 	s.cachedTopology = topology
 	s.cachedForges = forges
+	s.cachedNotice, s.cachedUnread = notice, unread
+}
+
+// repositoriesToChange is the current list for a change that starts from it
+// (connect, disconnect). ok is false when the PlatformAgent could not be
+// read just now: the list in hand is then an older one or an empty one, and
+// writing it back would drop every repository it lacks.
+func (s *server) repositoriesToChange(ctx context.Context) (repos []repositoryInfo, ok bool) {
+	repos, unread := s.readRepositories(ctx)
+	return repos, !unread
+}
+
+// parseRepositoriesPageQuery reads the paging parameters of a list request.
+// paged is false when the request names none of them.
+func parseRepositoriesPageQuery(values url.Values) (query repositoriesPageQuery, paged bool, err error) {
+	query = repositoriesPageQuery{Number: 1, Size: defaultRepositoriesPageSize}
+	for _, name := range []string{repositoriesParamPage, repositoriesParamPageSize, repositoriesParamQuery} {
+		if values.Has(name) {
+			paged = true
+		}
+	}
+	if raw := values.Get(repositoriesParamPage); raw != "" {
+		if query.Number, err = strconv.Atoi(raw); err != nil || query.Number < 1 {
+			return query, paged, fmt.Errorf("%s must be a whole number from 1", repositoriesParamPage)
+		}
+	}
+	if raw := values.Get(repositoriesParamPageSize); raw != "" {
+		if query.Size, err = strconv.Atoi(raw); err != nil || query.Size < 1 || query.Size > maxRepositoriesPageSize {
+			return query, paged, fmt.Errorf("%s must be a whole number from 1 to %d", repositoriesParamPageSize, maxRepositoriesPageSize)
+		}
+	}
+	query.Query = strings.TrimSpace(values.Get(repositoriesParamQuery))
+	if utf8.RuneCountInString(query.Query) > maxRepositoriesQueryLength {
+		return query, paged, fmt.Errorf("%s may hold at most %d characters", repositoriesParamQuery, maxRepositoriesQueryLength)
+	}
+	return query, paged, nil
+}
+
+// pageOfRepositories returns one page of the repositories whose name
+// contains the search text, compared without case, in the list's own order.
+// A page number past the end gives the last page, so a list that shrank
+// under the reader still shows something.
+func pageOfRepositories(repos []repositoryInfo, query repositoriesPageQuery) ([]repositoryInfo, repositoriesPage) {
+	matched := repos
+	if query.Query != "" {
+		needle := strings.ToLower(query.Query)
+		matched = make([]repositoryInfo, 0, len(repos))
+		for _, r := range repos {
+			if strings.Contains(strings.ToLower(r.Repository), needle) {
+				matched = append(matched, r)
+			}
+		}
+	}
+	pages := (len(matched) + query.Size - 1) / query.Size
+	if pages < 1 {
+		pages = 1
+	}
+	number := query.Number
+	if number > pages {
+		number = pages
+	}
+	start := (number - 1) * query.Size
+	end := start + query.Size
+	if end > len(matched) {
+		end = len(matched)
+	}
+	items := make([]repositoryInfo, end-start)
+	copy(items, matched[start:end])
+	return items, repositoriesPage{Number: number, Size: query.Size, Pages: pages, Matched: len(matched), Query: query.Query}
+}
+
+// repositoriesPreview is the head of the list for GET /api/insights: the
+// list as it is when it fits, and otherwise its first entries with the
+// gitops repository moved to the front when it sits further down, because
+// the page names that one as the pull request target.
+func repositoriesPreview(repos []repositoryInfo) []repositoryInfo {
+	if len(repos) <= insightsRepositoriesPreview {
+		return repos
+	}
+	preview := make([]repositoryInfo, 0, insightsRepositoriesPreview)
+	for i, r := range repos {
+		if r.Role == roleGitOps && i >= insightsRepositoriesPreview {
+			preview = append(preview, r)
+			break
+		}
+	}
+	return append(preview, repos[:insightsRepositoriesPreview-len(preview)]...)
 }
 
 func (s *server) handleRepositoriesGet(w http.ResponseWriter, r *http.Request) {
+	query, paged, err := parseRepositoriesPageQuery(r.URL.Query())
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_page", "The list request is not valid: "+err.Error()+".")
+		return
+	}
+
 	ctx, cancel := context.WithTimeout(r.Context(), repositoriesTimeout)
 	defer cancel()
 
-	repos := s.currentRepositories(ctx)
-
-	s.reposMu.RLock()
-	topology := s.cachedTopology
-	forges := s.cachedForges
-	s.reposMu.RUnlock()
+	state := s.readRepositoriesState(ctx)
+	repos, topology, forges := state.repos, state.topology, state.forges
+	notice, unread := state.notice, state.unread
 
 	if forges == nil {
 		forges = []forgeInfo{{Name: "github", Provider: "github"}}
 	}
 
-	writeJSON(w, http.StatusOK, repositoriesResponse{
-		Topology:       topology,
-		Repositories:   repos,
-		Forges:         forges,
-		HelmValuesYAML: generateHelmValuesYAML(forges, repos),
-	})
+	res := repositoriesResponse{
+		Topology:        topology,
+		Repositories:    repos,
+		Forges:          forges,
+		Total:           len(repos),
+		MaxRepositories: maxRepositoriesCount,
+		Notice:          notice,
+		Unread:          unread,
+	}
+	if paged {
+		items, page := pageOfRepositories(repos, query)
+		res.Repositories, res.Page = items, &page
+	} else {
+		res.HelmValuesYAML = generateHelmValuesYAML(forges, repos)
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+// decodeRepositoriesSave reads a save's body into req. It answers the
+// request and returns false when the body is too large or is not JSON.
+func decodeRepositoriesSave(w http.ResponseWriter, r *http.Request, req any) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, maxRepositoriesBodyBytes)
+	if err := json.NewDecoder(r.Body).Decode(req); err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			writeError(w, http.StatusRequestEntityTooLarge, errCodeRequestTooLarge, fmt.Sprintf(saveBodyTooLargeDetail, maxRepositoriesBodyBytes))
+			return false
+		}
+		var tooMany *tooManyRepositoriesError
+		if errors.As(err, &tooMany) {
+			writeError(w, http.StatusBadRequest, errCodeTooManyRepositories, tooMany.Error())
+			return false
+		}
+		var tooManyForges *tooManyForgesError
+		if errors.As(err, &tooManyForges) {
+			writeError(w, http.StatusBadRequest, errCodeTooManyForges, tooManyForges.Error())
+			return false
+		}
+		writeError(w, http.StatusBadRequest, "invalid_json", "Request body is not valid JSON.")
+		return false
+	}
+	return true
+}
+
+// writeSaveError answers a save the cluster did not take. A refusal carries
+// the API server's own reason; anything else is a failure, with what the
+// handler says of it.
+func writeSaveError(w http.ResponseWriter, err error, failure string) {
+	var refusal *clusterRefusalError
+	if errors.As(err, &refusal) {
+		writeError(w, http.StatusUnprocessableEntity, errCodeSaveRefused, fmt.Sprintf(saveRefusedDetail, refusal.message))
+		return
+	}
+	writeError(w, http.StatusInternalServerError, "patch_failed", fmt.Sprintf(failure, err))
+}
+
+// refusalMessage is the reason in a failed API call's error text: the
+// message of the Status object the API server answered with. The error keeps
+// only the start of a long answer (maxUpstreamErrorBytes), so the Status
+// object may be cut; then the reason is what the cut left of its message,
+// marked as shortened. With no Status object it is the answer's text.
+func refusalMessage(status int, err error) string {
+	text := strings.TrimPrefix(err.Error(), fmt.Sprintf(upstreamStatusPrefix, status))
+	at := strings.Index(text, "{")
+	if at < 0 {
+		return text
+	}
+	var parsed struct {
+		Message string `json:"message"`
+	}
+	if json.Unmarshal([]byte(text[at:]), &parsed) == nil && parsed.Message != "" {
+		return parsed.Message
+	}
+	if start := strings.Index(text, statusMessageKey); start >= 0 {
+		if message, whole := jsonStringStart(text[start+len(statusMessageKey):]); message != "" {
+			if whole {
+				return message
+			}
+			return message + refusalShortenedMark
+		}
+	}
+	return text
+}
+
+// jsonStringStart reads the JSON string whose text after the opening quote
+// is raw, which may end before the closing quote. It returns the string, or
+// as much of it as raw holds, and whether the closing quote was there.
+func jsonStringStart(raw string) (string, bool) {
+	end, whole := len(raw), false
+	for i := 0; i < len(raw); i++ {
+		if raw[i] == '"' {
+			end, whole = i, true
+			break
+		}
+		if raw[i] == '\\' {
+			i++
+		}
+	}
+	// A cut can fall inside an escape or inside a character of several
+	// bytes; drop bytes from the end until what is left reads as a string.
+	for dropped := 0; dropped <= maxCutEscapeBytes && end >= 0; dropped, end = dropped+1, end-1 {
+		var out string
+		if json.Unmarshal([]byte(`"`+raw[:end]+`"`), &out) == nil && utf8.ValidString(raw[:end]) {
+			return out, whole
+		}
+		whole = false
+	}
+	return "", false
 }
 
 func (s *server) handleRepositoriesSet(w http.ResponseWriter, r *http.Request) {
-	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
 	var req repositoriesSetRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_json", "Request body is not valid JSON.")
-		return
-	}
-
-	if len(req.Repositories) > maxRepositoriesCount {
-		writeError(w, http.StatusBadRequest, "too_many_repositories", fmt.Sprintf("At most %d repositories may be configured.", maxRepositoriesCount))
+	if !decodeRepositoriesSave(w, r, &req) {
 		return
 	}
 
@@ -557,16 +996,24 @@ func (s *server) handleRepositoriesSet(w http.ResponseWriter, r *http.Request) {
 	saved, err := s.saveRepositoriesToCluster(ctx, topology, validatedRepos, forgesList, categories)
 	if err != nil {
 		log.Printf(logPrefix+"could not patch PlatformAgent repositories: %v", err)
-		writeError(w, http.StatusInternalServerError, "patch_failed", fmt.Sprintf("Failed to update PlatformAgent in cluster: %v", err))
+		writeSaveError(w, err, "Failed to update PlatformAgent in cluster: %v")
 		return
 	}
 
-	writeJSON(w, http.StatusOK, repositoriesResponse{
-		Topology:       topology,
-		Repositories:   validatedRepos,
-		Forges:         saved,
-		HelmValuesYAML: generateHelmValuesYAML(saved, validatedRepos),
-	})
+	writeJSON(w, http.StatusOK, savedRepositoriesResponse(topology, validatedRepos, saved))
+}
+
+// savedRepositoriesResponse is the answer to a save that went through: the
+// whole list as saved.
+func savedRepositoriesResponse(topology string, repos []repositoryInfo, forges []forgeInfo) repositoriesResponse {
+	return repositoriesResponse{
+		Topology:        topology,
+		Repositories:    repos,
+		Forges:          forges,
+		HelmValuesYAML:  generateHelmValuesYAML(forges, repos),
+		Total:           len(repos),
+		MaxRepositories: maxRepositoriesCount,
+	}
 }
 
 // saveRepositoriesToCluster patches the PlatformAgent and returns the forges
@@ -678,7 +1125,16 @@ func (s *server) saveRepositoriesToCluster(ctx context.Context, topology string,
 			mergedRepos = append(mergedRepos, rm)
 		}
 
-		metadataJSON, _ := json.Marshal(repoMetadataPayload{Categories: categories})
+		// Only a category the name does not already give is written. A
+		// reader infers the rest, and the annotation stays well under the
+		// 256 KiB all of an object's annotations may take together.
+		chosen := make(map[string]string)
+		for _, vr := range validatedRepos {
+			if cat := categories[vr.Repository]; cat != "" && cat != inferCategory(vr.Repository, vr.Role) {
+				chosen[vr.Repository] = cat
+			}
+		}
+		metadataJSON, _ := json.Marshal(repoMetadataPayload{Categories: chosen})
 
 		integrationPatch := map[string]any{
 			"forges":       mergedForges,
@@ -700,7 +1156,10 @@ func (s *server) saveRepositoriesToCluster(ctx context.Context, topology string,
 			},
 		}
 
-		if _, err := s.kube.doJSON(ctx, http.MethodPatch, path, patch, nil); err != nil {
+		if status, err := s.kube.doJSON(ctx, http.MethodPatch, path, patch, nil); err != nil {
+			if refusalStatuses[status] {
+				return nil, &clusterRefusalError{status: status, message: refusalMessage(status, err)}
+			}
 			return nil, err
 		}
 	}
@@ -709,6 +1168,7 @@ func (s *server) saveRepositoriesToCluster(ctx context.Context, topology string,
 	s.cachedRepos = validatedRepos
 	s.cachedTopology = topology
 	s.cachedForges = forgesList
+	s.cachedNotice, s.cachedUnread = "", false
 	s.reposMu.Unlock()
 	return forgesList, nil
 }
@@ -739,7 +1199,11 @@ func (s *server) handleRepositoriesConnect(w http.ResponseWriter, r *http.Reques
 	ctx, cancel := context.WithTimeout(r.Context(), repositoriesTimeout)
 	defer cancel()
 
-	existing := s.currentRepositories(ctx)
+	existing, ok := s.repositoriesToChange(ctx)
+	if !ok {
+		writeError(w, http.StatusServiceUnavailable, errCodeListUnread, listUnreadDetail)
+		return
+	}
 	existingList := make([]repositoryInfo, len(existing))
 	copy(existingList, existing)
 
@@ -888,6 +1352,10 @@ func (s *server) handleRepositoriesConnect(w http.ResponseWriter, r *http.Reques
 		newInfo.URL = repositoryURL(newInfo)
 		existingList = append(existingList, newInfo)
 	}
+	if len(existingList) > maxRepositoriesCount {
+		writeError(w, http.StatusBadRequest, errCodeTooManyRepositories, fmt.Sprintf(tooManyRepositoriesDetail, len(existingList), maxRepositoriesCount))
+		return
+	}
 
 	hasForge := false
 	for _, f := range forges {
@@ -910,16 +1378,11 @@ func (s *server) handleRepositoriesConnect(w http.ResponseWriter, r *http.Reques
 	saved, err := s.saveRepositoriesToCluster(ctx, topology, existingList, forges, categories)
 	if err != nil {
 		log.Printf(logPrefix+"could not connect repository: %v", err)
-		writeError(w, http.StatusInternalServerError, "patch_failed", fmt.Sprintf("Failed to update repositories: %v", err))
+		writeSaveError(w, err, "Failed to update repositories: %v")
 		return
 	}
 
-	writeJSON(w, http.StatusOK, repositoriesResponse{
-		Topology:       topology,
-		Repositories:   existingList,
-		Forges:         saved,
-		HelmValuesYAML: generateHelmValuesYAML(saved, existingList),
-	})
+	writeJSON(w, http.StatusOK, savedRepositoriesResponse(topology, existingList, saved))
 }
 
 type repoDisconnectRequest struct {
@@ -943,7 +1406,11 @@ func (s *server) handleRepositoriesDisconnect(w http.ResponseWriter, r *http.Req
 	ctx, cancel := context.WithTimeout(r.Context(), repositoriesTimeout)
 	defer cancel()
 
-	existing := s.currentRepositories(ctx)
+	existing, ok := s.repositoriesToChange(ctx)
+	if !ok {
+		writeError(w, http.StatusServiceUnavailable, errCodeListUnread, listUnreadDetail)
+		return
+	}
 	newList := make([]repositoryInfo, 0, len(existing))
 	for _, er := range existing {
 		if !strings.EqualFold(er.Repository, repoName) {
@@ -965,16 +1432,11 @@ func (s *server) handleRepositoriesDisconnect(w http.ResponseWriter, r *http.Req
 	saved, err := s.saveRepositoriesToCluster(ctx, topology, newList, forges, categories)
 	if err != nil {
 		log.Printf(logPrefix+"could not disconnect repository: %v", err)
-		writeError(w, http.StatusInternalServerError, "patch_failed", fmt.Sprintf("Failed to update repositories: %v", err))
+		writeSaveError(w, err, "Failed to update repositories: %v")
 		return
 	}
 
-	writeJSON(w, http.StatusOK, repositoriesResponse{
-		Topology:       topology,
-		Repositories:   newList,
-		Forges:         saved,
-		HelmValuesYAML: generateHelmValuesYAML(saved, newList),
-	})
+	writeJSON(w, http.StatusOK, savedRepositoriesResponse(topology, newList, saved))
 }
 
 type repoProposePRRequest struct {
