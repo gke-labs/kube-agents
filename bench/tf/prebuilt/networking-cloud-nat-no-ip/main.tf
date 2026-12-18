@@ -12,12 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Plants a Cloud NAT gateway that holds no external IP, for the networking
-# audit's check 2.2 (cloud-nat-exhaustion, gcp_networking_fabric_sop.md),
-# whose first flag arm is a gateway that is AUTO_ONLY with no auto-allocated
-# external IP at all. A dedicated VPC holds one /29 subnet, a Cloud Router
-# and an AUTO_ONLY NAT over every range in the VPC. No VM sits behind it, so
-# GCP allocates it no address, and `routers get-status` reports none. The
+# Plants an idle Cloud NAT gateway, which holds no external IP, for the
+# networking audit's check 2.2 (cloud-nat-exhaustion,
+# gcp_networking_fabric_sop.md), whose first flag arm is a gateway that is
+# AUTO_ONLY with VMs behind it and no auto-allocated external IP: the plant
+# is the healthy look-alike the check must leave alone. A dedicated VPC
+# holds one /29 subnet, a Cloud Router and an AUTO_ONLY NAT over every range
+# in the VPC. No VM sits behind it, so GCP allocates it no address, and
+# `routers get-status` reports none and counts no VM endpoint. The
 # stack applies in about a minute and costs nothing while it stands:
 # Cloud NAT bills per VM behind the gateway, and a router alone is free.
 #
@@ -27,9 +29,9 @@
 #
 # A VPC of its own rather than the default network: a NAT on the default
 # network would serve the host cluster's and the seeded fleet's nodes that
-# have no external address, and would draw an address for them. A standing
-# NAT would also fire 2.2 in every networking audit the project runs, which
-# is why this is a per-run plant and not a fleet one.
+# have no external address, and would draw an address for them. It is a
+# per-run plant: the stack owns everything the case reads and leaves nothing
+# standing in the project.
 #
 # The CI runners create the network, subnet and router through their network
 # planter role (RUNNER_NETWORK_PERMISSIONS in scripts/verify_ci_pool_project.py);
