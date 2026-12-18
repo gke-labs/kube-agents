@@ -32,15 +32,19 @@ import (
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
 
-// The dispatcher's identity-map entry names every profile durable it reads,
-// so it grows with the profile count, and one entry can't be split across
-// shards: past a shard's budget its ConfigMap is one the API server refuses.
-// Until the callout derives those grants per connection
-// (gke-labs/kube-agents#5381), the operator binds profiles oldest first only
-// while the entry fits (refuseOverDispatcherCeiling), refuses the newer ones,
-// and reports where the entry stands. Past the budget anyway, which only the
-// draining profiles' grants can do, it runs no dispatcher rather than write a
-// map it can't apply.
+// Two budgets bound the profiles the dispatcher serves: its identity-map
+// entry's and its dispatch config's. With bucketed grants (#5381, on unless
+// A2A_DISPATCHER_BUCKETED_GRANTS is "false"), the entry narrows on
+// "dispatcher" and is a fixed size whatever the profile count, so only the
+// dispatch config, which grows by about 207 B a profile (#5479), cuts. With
+// bucketed grants off, the entry names every profile durable it reads, so it
+// grows with the profile count, and one entry can't be split across shards:
+// past a shard's budget its ConfigMap is one the API server refuses. Either
+// way the operator binds profiles oldest first only while both fit
+// (refuseOverDispatcherCeiling), refuses the newer ones, and reports where
+// they stand. Past the budget anyway, which only the draining profiles'
+// grants can do, it runs no dispatcher rather than write a map it can't
+// apply.
 const (
 	dispatcherCeilingCondition = "DispatcherCeiling"
 
@@ -49,7 +53,8 @@ const (
 	dispatcherCeilingReasonRefused = "ProfilesRefused"
 	dispatcherCeilingReasonOver    = "OverBudget"
 
-	// dispatcherCeilingIssue is the change that lifts the identity ceiling.
+	// dispatcherCeilingIssue is the change that lifted the identity ceiling
+	// with bucketed grants; the condition names it when they are off.
 	dispatcherCeilingIssue = "gke-labs/kube-agents#5381"
 	// dispatchConfigCeilingIssue is the change that lifts the dispatch
 	// config's.
