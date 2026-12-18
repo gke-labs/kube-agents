@@ -447,11 +447,17 @@ func TestACursorOfTheOtherKindRestartsTheRun(t *testing.T) {
 	if ans.Run == nil || len(ans.Run.Steps) == 0 || ans.Run.Steps[0].Text != "kept 0" || ans.Run.Result != "the result" || ans.Run.NotKept == nil {
 		t.Fatalf("a TASKS cursor on a kept run = %+v, want its first page with the result and the gap", ans.Run)
 	}
+	if !ans.Run.Restarted {
+		t.Errorf("a TASKS cursor on a kept run says nothing of the restart: the console would append the first page again")
+	}
 	if !strings.HasPrefix(ans.Next, lib.ConsoleRunKeptCursorPrefix) {
 		t.Errorf("a kept run's next = %q, want the kept prefix", ans.Next)
 	}
-	if second := read(ans.Next); second.Run == nil || second.Run.Steps[0].Text != fmt.Sprintf("kept %d", lib.ConsoleReadRunStepMax) || second.Run.Result != "" {
-		t.Errorf("the kept next = %+v, want the second page", second.Run)
+	if second := read(ans.Next); second.Run == nil || second.Run.Steps[0].Text != fmt.Sprintf("kept %d", lib.ConsoleReadRunStepMax) || second.Run.Result != "" || second.Run.Restarted {
+		t.Errorf("the kept next = %+v, want the second page, not a restart", second.Run)
+	}
+	if first := read(""); first.Run == nil || first.Run.Restarted {
+		t.Errorf("a kept run's first page asked for as such = %+v, want no restart flag", first.Run)
 	}
 
 	reader.runs["platform/t-turn"] = runEvents(t, "t-turn",
@@ -459,6 +465,12 @@ func TestACursorOfTheOtherKindRestartsTheRun(t *testing.T) {
 	live := read("k1.1")
 	if live.Run == nil || stepKinds(live.Run) != "progress::live 0 | progress::live 1" || live.Run.Result != "" || live.Run.NotKept != nil {
 		t.Errorf("a kept cursor on a run TASKS holds = %+v, want TASKS' first page", live.Run)
+	}
+	if !live.Run.Restarted {
+		t.Errorf("a kept cursor on a run TASKS holds says nothing of the restart")
+	}
+	if first := read(""); first.Run == nil || first.Run.Restarted {
+		t.Errorf("TASKS' first page asked for as such = %+v, want no restart flag", first.Run)
 	}
 	for _, bad := range []string{"k1.0", "k1.01", "k1.", "k1.-1", "k2.1"} {
 		if ans := read(bad); ans.Code != lib.ConsoleReadMalformed {

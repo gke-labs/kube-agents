@@ -219,6 +219,11 @@ type ConsoleRun struct {
 	// where: on the one page whose steps cover NotKept.At, or the run's last
 	// page when the gap is after its last kept step.
 	NotKept *ConsoleRunGap `json:"notKept,omitempty"`
+	// Restarted says this page is the run's first again although the ask
+	// named a later one: its cursor counted the other source's steps (TASKS
+	// let the run go between two pages, or the other way round). The console
+	// appends pages, so it redraws the run from this page instead.
+	Restarted bool `json:"restarted,omitempty"`
 }
 
 // ConsoleRunGap is the run of steps a kept run dropped between its first and

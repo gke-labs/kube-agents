@@ -8170,6 +8170,15 @@ Mutation(
         "by something else, then reaches the console for 90 days",
     ),
     Mutation(
+        "A3-console-run-kept-result-unscrubbed",
+        "a2a/gateway/console_run.go",
+        ("\t\trun.Result = keptRunResult(scrubRunResult(r.Result).text)\n", "\t\trun.Result = keptRunResult(r.Result)\n"),
+        "test_A3_a_kept_run_is_scrubbed_again_and_read_after_the_reports_rule",
+        "serve a kept run's result as stored, since the writer scrubbed it "
+        "-- a credential shape a later scrub rule knows then reaches the "
+        "console for 90 days",
+    ),
+    Mutation(
         "A3-console-run-shows-thinking",
         "a2a/gateway/console_steps.go",
         ("\tcase lib.ArtifactProgress:\n", "\tcase lib.ArtifactThinking, lib.ArtifactProgress:\n"),

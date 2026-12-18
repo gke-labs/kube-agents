@@ -106,8 +106,10 @@ func consoleRun(ctx context.Context, src consoleReportSource, runs consoleRunSou
 		// other steps: the kept run starts over, from its first page, so
 		// its result and its gap are sent.
 		from := start
-		if !keptCursor {
+		if !keptCursor && ask.Before != "" {
 			from = 0
+			// The console appends pages: it must redraw this run from here.
+			run.Restarted = true
 		}
 		return keptRunAnswer(run, stored, from, from == 0), true
 	}
@@ -144,8 +146,10 @@ func consoleRun(ctx context.Context, src consoleReportSource, runs consoleRunSou
 	if keptCursor {
 		// A kept run's cursor counts its kept steps, not TASKS' (a record
 		// written, and TASKS still holding the run on another replica's
-		// read, say): the run starts over from its first page.
+		// read, say): the run starts over from its first page, and the
+		// console, which appends pages, is told to redraw it.
 		start = 0
+		run.Restarted = true
 	}
 	if task != nil && consoleRunState(task.State) {
 		// Only a state the protocol names: the fold copies an executor's
