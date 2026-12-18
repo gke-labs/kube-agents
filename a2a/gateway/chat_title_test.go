@@ -368,3 +368,43 @@ func TestGchatTurnCarriesItsCreateTime(t *testing.T) {
 		t.Errorf("SentAt %v, want %v", msg.SentAt, want)
 	}
 }
+
+// After a rollback, an older gateway rewrites a record whole and drops its
+// Channel, Open and OpenAt. Rolled forward, that record, active after the
+// newest open witness's time, is an undated private witness: its turn may
+// have seen the channel made private, so an older open thread stays
+// untitled. One active before the witness, a DM, or one of another channel
+// closes nothing.
+func TestARecordStrippedByAnOlderGatewayKeepsItsChannelClosed(t *testing.T) {
+	t0 := time.Date(2026, 12, 18, 9, 0, 0, 0, time.UTC)
+	open := &SessionRecord{Key: "slack:C8/100.1", Kind: "group", Channel: true, Open: true, OpenAt: t0, Title: "is the rollout stuck?", LastActivity: t0}
+	title := func(recs ...*SessionRecord) string {
+		for _, c := range consoleChats(crPS, recs, 0, t0.Add(2*time.Hour)).Chats {
+			if c.ID == consoleChatID(crPS, open.Key) {
+				return c.Title
+			}
+		}
+		t.Fatalf("the open thread is not listed among %d records", len(recs))
+		return ""
+	}
+	stripped := &SessionRecord{Key: "slack:C8/200.1", Kind: "group", LastActivity: t0.Add(time.Hour)}
+	for _, recs := range [][]*SessionRecord{{open, stripped}, {stripped, open}} {
+		if got := title(recs...); got != "" {
+			t.Errorf("beside a record of C8 stripped of its marks and active after the open witness, the open thread lists %q", got)
+		}
+	}
+	for _, c := range []struct {
+		name string
+		rec  *SessionRecord
+	}{
+		{"stripped, active before the witness", &SessionRecord{Key: "slack:C8/50.1", Kind: "group", LastActivity: t0.Add(-time.Hour)}},
+		{"a DM", &SessionRecord{Key: slackDMPrefix + "D8", Kind: "dm", LastActivity: t0.Add(time.Hour)}},
+		{"another channel's", &SessionRecord{Key: "slack:C9/200.1", Kind: "group", LastActivity: t0.Add(time.Hour)}},
+		{"placed open by this gateway", &SessionRecord{Key: "slack:C8/300.1", Kind: "group", Channel: true, Open: true, OpenAt: t0.Add(time.Hour), LastActivity: t0.Add(time.Hour)}},
+	} {
+		if got := title(open, c.rec); got != open.Title {
+			t.Errorf("%s: the open thread lists %q, want %q", c.name, got, open.Title)
+		}
+	}
+}
+

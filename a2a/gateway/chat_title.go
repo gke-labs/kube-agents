@@ -112,8 +112,17 @@ type chatChannelState struct {
 // (chatChannelState.undated). A channel with no turn since keeps its last
 // state until its records are reaped; the state is the records', so it
 // survives a restart.
+//
+// A record of the channel with no Channel mark that was active after the
+// newest open witness's OpenAt is an undated private witness too. This
+// gateway marks every record it places in a channel, so such a record is one
+// an older gateway rewrote whole, dropping Channel, Open and OpenAt (after a
+// rollback), or one no turn has placed yet: either way its turn may have
+// seen the channel private, and an older open witness must not reopen it.
+// A DM's key names no channel (chatChannelOf), so a DM never counts.
 func chatChannelStates(recs []*SessionRecord) map[string]chatChannelState {
 	out := map[string]chatChannelState{}
+	newestOpen := map[string]time.Time{}
 	for _, rec := range recs {
 		if rec == nil || !rec.Channel {
 			continue
@@ -132,6 +141,22 @@ func chatChannelStates(recs []*SessionRecord) map[string]chatChannelState {
 		if !rec.Open && rec.OpenAt.IsZero() {
 			cur.undated = true
 		}
+		if at, ok := newestOpen[ch]; rec.Open && (!ok || rec.OpenAt.After(at)) {
+			newestOpen[ch] = rec.OpenAt
+		}
+		out[ch] = cur
+	}
+	for _, rec := range recs {
+		if rec == nil || rec.Channel {
+			continue
+		}
+		ch := chatChannelOf(rec.Key)
+		at, ok := newestOpen[ch]
+		if ch == "" || !ok || !rec.LastActivity.After(at) {
+			continue
+		}
+		cur := out[ch]
+		cur.undated = true
 		out[ch] = cur
 	}
 	return out
