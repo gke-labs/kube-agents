@@ -53,11 +53,12 @@ const migratedPausedReason = "it was paused in Hermes; adopt it to run it"
 const migratedDeliverShown = 120
 
 // scheduleTriggerOriginMigrated is the trigger origin an admitted migrated
-// schedule is submitted under (a2a/lib.TriggerOriginMigrated): the gateway
-// mints it as a trigger at its profile's unattended tier, with no run claims,
-// no report stream and no script, and admits it only for a schedule that
-// carries both marks, names no creator, reads Accepted=True, and whose
-// PlatformAgent reads ProvenancePolicy=True.
+// schedule is submitted under: a2a/lib.TriggerOriginMigrated, added by the
+// gateway's half of #9880 (a separate change), which mints it as a trigger at
+// the profile's unattended tier with no run claims, report stream or script,
+// and admits it only for a schedule that carries both marks, names no
+// creator, reads Accepted=True, and whose PlatformAgent reads
+// ProvenancePolicy=True. A gateway without that origin refuses each run.
 const scheduleTriggerOriginMigrated = "migrated"
 
 // provenancePolicyEnforcementLag is how long after the provenance policy and
