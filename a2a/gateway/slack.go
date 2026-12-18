@@ -1838,5 +1838,6 @@ func (s *SlackAdapter) inboundEvent(ctx context.Context, m *slackevents.MessageE
 		Channel: m.ChannelType == slackChannelTypeChannel || m.ChannelType == slackChannelTypePrivate,
 		Open:    m.ChannelType == slackChannelTypeChannel,
 		GroupDM: m.ChannelType == slackChannelTypeMpIM,
+		SentAt:  slackTSPrecise(m.TimeStamp),
 	}, true
 }

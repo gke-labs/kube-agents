@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 )
@@ -296,5 +297,69 @@ func TestNoteChannelFollowsTheAdaptersWord(t *testing.T) {
 	noteChannel(rec, InboundMessage{Channel: true})
 	if !rec.Channel || rec.Open {
 		t.Fatalf("after the channel was made private: %+v", rec)
+	}
+}
+
+// A placing turn's state time is when the platform says it was sent, not
+// when the gateway got to it: a turn sent before a newer one saw the channel
+// made private, delivered late, reopens nothing, on its own record or in a
+// new thread of the channel.
+func TestALateTurnDoesNotReopenAChannelMadePrivate(t *testing.T) {
+	a := newTestSlackAdapter(&fakeSlackAPI{})
+	t0 := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
+	ts := func(at time.Time) string { return fmt.Sprintf("%d.000100", at.Unix()) }
+	place := func(rec *SessionRecord, channelType, sent string, processed time.Time) {
+		msg, ok := a.inbound(context.Background(), slackMsg(channelType, "C3", "U1", "<@UBOT> hello", sent, ""))
+		if !ok {
+			t.Fatalf("%s at %s: not delivered", channelType, sent)
+		}
+		if msg.SentAt.IsZero() {
+			t.Fatalf("a Slack message's SentAt is unset: %+v", msg)
+		}
+		rec.Key, rec.Kind, rec.LastActivity = msg.Conversation, msg.Kind, processed
+		noteChannelAt(rec, msg, processed)
+	}
+	open := &SessionRecord{}
+	place(open, "channel", ts(t0), t0.Add(time.Second))
+	titleChatConversationAt(open, slackBackend, "how is the canary doing?", false)
+	closed := &SessionRecord{}
+	place(closed, "group", ts(t0.Add(2*time.Minute)), t0.Add(2*time.Minute+time.Second))
+	// Sent at +1m, while C3 was still public, and processed at +5m.
+	late := &SessionRecord{}
+	place(late, "channel", ts(t0.Add(time.Minute)), t0.Add(5*time.Minute))
+	if !late.OpenAt.Equal(t0.Add(time.Minute).Add(100 * time.Microsecond)) {
+		t.Errorf("the late turn's state time %v, want when it was sent", late.OpenAt)
+	}
+	for _, c := range consoleChats(crPS, []*SessionRecord{open, closed, late}, 0, t0.Add(time.Hour)).Chats {
+		if c.Title != "" {
+			t.Errorf("after a late turn sent before C3 went private, %q is listed", c.Title)
+		}
+	}
+	// On the record that already saw the channel private, the late turn
+	// changes nothing.
+	msg, _ := a.inbound(context.Background(), slackMsg("channel", "C3", "U1", "<@UBOT> hi", ts(t0.Add(time.Minute)), ""))
+	noteChannelAt(closed, msg, t0.Add(6*time.Minute))
+	if closed.Open || !closed.OpenAt.Equal(t0.Add(2*time.Minute).Add(100*time.Microsecond)) {
+		t.Errorf("a late older turn rewrote the record's state: open %v at %v", closed.Open, closed.OpenAt)
+	}
+	// A message with no send time, or one after now, is placed at now.
+	rec := &SessionRecord{}
+	noteChannelAt(rec, InboundMessage{Channel: true, Open: true, SentAt: t0.Add(time.Hour)}, t0)
+	if !rec.OpenAt.Equal(t0) {
+		t.Errorf("a send time after now gave state time %v, want now", rec.OpenAt)
+	}
+}
+
+// Google Chat's message createTime is the turn's send time.
+func TestGchatTurnCarriesItsCreateTime(t *testing.T) {
+	a := newTestGchatAdapter(t)
+	ev := gchatMsg("spaces/S1", "SPACE", "THREADED_MESSAGES", "spaces/S1/threads/T9", "spaces/S1/messages/M9", "@Kage x", " x", "u1@example.com", "HUMAN")
+	ev.Message.CreateTime = "2026-12-18T10:01:02.345678Z"
+	msg, reason := a.classify(ev)
+	if reason != "" {
+		t.Fatalf("refused: %s", reason)
+	}
+	if want := time.Date(2026, 12, 18, 10, 1, 2, 345678000, time.UTC); !msg.SentAt.Equal(want) {
+		t.Errorf("SentAt %v, want %v", msg.SentAt, want)
 	}
 }

@@ -50,6 +50,12 @@ type InboundMessage struct {
 	// console read route's chats op counts as direct (consoleChatDirect);
 	// a conversation with neither, nor Channel, is unplaced and not listed.
 	GroupDM bool
+	// SentAt is when the platform says the message was sent (a Slack
+	// message's ts, a Google Chat message's createTime), or zero where the
+	// adapter has none. A placing turn's state time (SessionRecord.OpenAt)
+	// is taken from it, so a turn delivered late can't reopen a channel a
+	// newer turn saw made private.
+	SentAt time.Time
 	// AuthorID is the sender id in the backend's own identity vocabulary.
 	AuthorID string
 	// ConsolePerson is the subject of the ingress login token a console

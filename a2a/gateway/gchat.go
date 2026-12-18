@@ -355,6 +355,10 @@ type gchatMessage struct {
 	// that does not support reply threading.
 	ThreadReply bool        `json:"threadReply"`
 	Sender      gchatSender `json:"sender"`
+	// CreateTime is when Chat says the message was created (RFC 3339),
+	// what a placing turn's state time is taken from
+	// (InboundMessage.SentAt); empty or unreadable reads as unknown.
+	CreateTime string `json:"createTime"`
 	// AccessoryWidgets are the buttons under the message, as a click event
 	// carries the clicked message (gchat_clicks.go).
 	AccessoryWidgets []gchatAccessoryWidget `json:"accessoryWidgets"`
@@ -428,6 +432,16 @@ type gchatEvent struct {
 	shape string
 	// click is set on a CARD_CLICKED event (gchat_clicks.go).
 	click *gchatClick
+}
+
+// gchatCreateTime is a message's createTime as a time, or zero when it is
+// empty or not RFC 3339.
+func gchatCreateTime(s string) time.Time {
+	t, err := time.Parse(time.RFC3339Nano, s)
+	if err != nil {
+		return time.Time{}
+	}
+	return t.UTC()
 }
 
 // gchatWireEvent is the union of both wire shapes as JSON sees them.
@@ -1530,6 +1544,7 @@ func (a *GoogleChatAdapter) classify(ev *gchatEvent) (InboundMessage, string) {
 		Channel:      ev.Space.SpaceType == gchatSpaceTypeSpace,
 		Open:         gchatOpenSpace(ev.Space),
 		GroupDM:      ev.Space.SpaceType == gchatSpaceTypeGroupChat,
+		SentAt:       gchatCreateTime(ev.Message.CreateTime),
 		AuthorID:     sender.Email,
 		MessageID:    ev.Message.Name,
 		TopLevel:     kind == sessionKindDM && thread != "" && !ev.Message.ThreadReply,

@@ -326,8 +326,11 @@ func (s *SlackAdapter) shortcut(ctx context.Context, raw json.RawMessage, handle
 		Channel:      placed.channel,
 		Open:         placed.open,
 		GroupDM:      placed.groupDM,
-		AuthorID:     author,
-		MessageID:    p.Message.TS,
+		// action_ts is when the member used the shortcut: the newest the
+		// shortcut knows of the channel's state.
+		SentAt:    slackTSPrecise(p.ActionTS),
+		AuthorID:  author,
+		MessageID: p.Message.TS,
 		Text: fmt.Sprintf(slackShortcutAsk, slackShortcutWhere(p.Channel.Name),
 			shortcutAskQuoted(s.shortcutAuthor(ctx, p.Message), quoted)),
 		Shortcut: true,

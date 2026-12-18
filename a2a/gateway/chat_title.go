@@ -50,15 +50,18 @@ func chatBackendOf(key string) string {
 // noteChannel records on rec where msg's adapter placed the conversation. A
 // message whose adapter read the channel's type (InboundMessage.Channel)
 // marks it a channel for good, since a key names one channel, and says
-// whether it is open now: a channel made private stops being listed with
-// its title. A message the adapter read as a group DM
+// whether it is open as of when the message was sent (InboundMessage.SentAt,
+// or now where the adapter gives none): a channel made private stops being
+// listed with its title, and a turn sent before the record's state time
+// changes nothing of it. A message the adapter read as a group DM
 // (InboundMessage.GroupDM) marks it one for good. A message that places
 // nothing (a click, a press, a DM) leaves every mark as it was.
 func noteChannel(rec *SessionRecord, msg InboundMessage) {
 	noteChannelAt(rec, msg, time.Now().UTC())
 }
 
-// noteChannelAt is noteChannel at now, which OpenAt records.
+// noteChannelAt is noteChannel at now: OpenAt records the message's SentAt,
+// or now when it has none or names a time after now.
 func noteChannelAt(rec *SessionRecord, msg InboundMessage, now time.Time) {
 	if msg.GroupDM && !msg.Channel {
 		rec.GroupDM = true
@@ -68,8 +71,15 @@ func noteChannelAt(rec *SessionRecord, msg InboundMessage, now time.Time) {
 		return
 	}
 	rec.Channel = true
+	at := now
+	if !msg.SentAt.IsZero() && msg.SentAt.Before(now) {
+		at = msg.SentAt.UTC()
+	}
+	if !rec.OpenAt.IsZero() && at.Before(rec.OpenAt) {
+		return
+	}
 	rec.Open = msg.Open
-	rec.OpenAt = now
+	rec.OpenAt = at
 }
 
 // chatChannelOf names the channel or space a chat conversation is a thread
