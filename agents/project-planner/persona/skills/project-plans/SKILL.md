@@ -19,7 +19,7 @@ Use the phases the person names, in their order: "staging then prod" is two. Whe
 
 - `{"kind": "pr-merged", "ref": "owner/repo#N"}`: a pull request is merged.
 - `{"kind": "issue-closed", "ref": "owner/repo#N"}`: an issue is closed.
-- `{"kind": "record-active", "ref": "DEC-YYYY-NNN"}`: a decision or lesson is in force. The review reads it met only for a record the curator indexes as active (`status: active`, or no status; a status written `accepted`, `approved` or `stable` isn't indexed). A record whose frontmatter isn't in the form `record-proposal` writes reads unknown, so cite one of those only when nothing else fits.
+- `{"kind": "record-active", "ref": "DEC-YYYY-NNN"}`: a decision or lesson is in force.
 - `{"kind": "quiet-for", "days": N, "cites": "owner/repo#N"}`: N days (1 to 365) pass, counted from when the phase was approved, with no new active lesson merged in that time whose `sources` cite exactly that issue or pull request. It's a quiet spell for the problem the cited item is about: the problem coming back would be recorded as a lesson citing it. Comments or activity on the item itself don't count.
 
 A gate states what must be true before the phase counts as done, so the next one can start. Pick items a person could check: the pull request that ships the phase, or a quiet spell on the issue the fix answers. Cite only pull requests and issues you opened in step 1, or ones the person named, and only decision or lesson records you read in the project repository. Never invent a number. When a phase has no pull request yet, gate it on a quiet spell that cites the source the problem is recorded against, and say so in the body.

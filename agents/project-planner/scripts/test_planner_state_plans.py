@@ -252,7 +252,8 @@ class TheOpenPhaseAndItsGate(PlanCase):
         self.repo.commit({PLAN_PATH: plan_text(phases)}, NOW - timedelta(days=7))
         self.assertEqual(self.one(forge=FakeForge({(ps.GATE_PR_MERGED, "github.com/acme/gitops", 310): "merged"}))["gate"], "met")
 
-    def test_record_active_is_read_and_quiet_for_is_unknown_and_reads_no_history(self):
+    def test_record_active_and_quiet_for_are_unknown_and_read_no_records_or_history(self):
+        # record-active waits for a curator-side listing (#10456): even an active lesson in the repository is not read.
         phases = [("staging", True, ["  - kind: pr-merged\n    ref: acme/gitops#310\n",
                                       "  - kind: record-active\n    ref: LES-2026-020\n",
                                       "  - kind: quiet-for\n    days: 7\n    cites: acme/gitops#301\n"])]
@@ -266,20 +267,9 @@ class TheOpenPhaseAndItsGate(PlanCase):
 
         forge = FakeForge(MERGED_310)
         result = ps.plan_results(self.repo.root, MANAGED, forge, git_for=Spy)["PLN-2026-014"]
-        self.assertEqual((result["gate"], result["met"], result["unknown"]), ("unknown", 2, ["acme/gitops#301"]))
+        self.assertEqual((result["gate"], result["met"], result["unknown"]), ("unknown", 1, ["LES-2026-020", "acme/gitops#301"]))
         self.assertEqual(forge.calls, [(ps.GATE_PR_MERGED, "github.com/acme/gitops", 310)])
         self.assertFalse([a for a in reads if a[0] == "log"], reads)
-
-    def test_records_are_read_only_when_a_record_active_item_asks(self):
-        self.repo.commit({PLAN_PATH: plan_text(PR_ONLY), "knowledge/lesson/LES-2026-020.md": active_lesson()}, NOW - timedelta(days=30))
-        reads = []
-
-        class Spy(ps.Git):
-            def _run(self, *args):
-                reads.append(args)
-                return super()._run(*args)
-
-        ps.plan_results(self.repo.root, MANAGED, FakeForge(MERGED_310), git_for=Spy)
         self.assertFalse([a for a in reads if any("lesson" in str(x) for x in a)], reads)
 
     def test_not_met_outranks_unknown(self):

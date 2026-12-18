@@ -486,11 +486,13 @@ def proposal(kind: str, record_id: str, title: str, sources: list[dict], managed
 # The digest reports a plan only when that result changed since the last run,
 # by id, phase and gate items' refs: never the plan's own text.
 #
-# This version reads pr-merged, issue-closed and record-active items. A
-# record-active item reads the decisions and lessons the curator indexes from
-# the same revision (record_set). A quiet-for item is unknown: the project
-# repository's history isn't read here yet, so nothing it says can make a gate
-# read met.
+# This version reads pr-merged and issue-closed items. A record-active item is
+# unknown: reading it from the project repository's record files would re-parse
+# their frontmatter, which can't be kept equal to the curator's decode, so it
+# waits for a curator-side listing of what the index holds (#10456). record_set
+# below mirrors the curator's record loaders for that work and its shared table.
+# A quiet-for item is unknown too: the project repository's history isn't read
+# here yet, so nothing it says can make a gate read met.
 #
 # Everything is read from git objects at one revision of the clone (the
 # default branch the review cloned), never from its working tree: a link in
@@ -1289,19 +1291,6 @@ class Evidence:
         self.managed, self.forge, self.deadline = managed, forge, deadline
         self._states: dict[tuple[str, str], str | None] = {}
         self.git: Git | None = None
-        self._records: RecordSet | None = None
-
-    def records(self) -> RecordSet:
-        """The indexed decisions and lessons, read once a run and only when a record-active item asks."""
-        if self._records is None:
-            try:
-                self._records = record_set(self.git) if self.git is not None else None
-            except TooMany as exc:
-                _log(f"{exc}; record-active items are unknown")
-            if self._records is None:
-                self._records = RecordSet()
-                self._records.unknown = True
-        return self._records
 
     def state(self, kind: str, ref: str, repo: str) -> str | None:
         if (kind, ref) not in self._states:
@@ -1320,9 +1309,7 @@ class Evidence:
         """One gate item's result and the ref the digest names it by."""
         kind = _plain(item.get("kind"))
         ref = _plain(item.get("cites") if kind == GATE_QUIET_FOR else item.get("ref"))
-        if kind == GATE_RECORD_ACTIVE:
-            return self.records().active(ref), ref
-        # quiet-for is not read here yet: the history it needs comes in its own change.
+        # record-active and quiet-for are not read here yet: each comes in its own change (#10456 for record-active).
         repo = self.managed.get(ref.partition("#")[0].lower())
         if kind not in (GATE_PR_MERGED, GATE_ISSUE_CLOSED) or repo is None:
             return GATE_UNKNOWN, ref
