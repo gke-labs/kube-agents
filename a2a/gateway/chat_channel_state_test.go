@@ -273,8 +273,20 @@ func TestAFailedRevisionCheckLeavesTheStoredWord(t *testing.T) {
 	if err := reg.NoteChatChannel(ctx, "slack:C4", chatChannelWord{At: t0.Add(time.Minute)}); err == nil {
 		t.Fatal("a write that never passed its revision check reported success")
 	}
-	if words, _ := b.reg.ChatChannels(ctx, []string{"slack:C4"}); words["slack:C4"] != (chatChannelWord{Open: true, At: t0}) {
-		t.Errorf("after the failed write C4's key = %+v, want the stored word", words["slack:C4"])
+	// The private word wasn't stored, so the older open word must not stand:
+	// the key is dropped and C4 reads closed.
+	if words, _ := b.reg.ChatChannels(ctx, []string{"slack:C4"}); words["slack:C4"].Open {
+		t.Errorf("after a failed private write C4's key still reads open: %+v", words["slack:C4"])
+	}
+	// A failed open word leaves the stored word as it was.
+	if err := b.reg.NoteChatChannel(ctx, "slack:C6", chatChannelWord{At: t0}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.NoteChatChannel(ctx, "slack:C6", chatChannelWord{Open: true, At: t0.Add(time.Minute)}); err == nil {
+		t.Fatal("a write that never passed its revision check reported success")
+	}
+	if words, _ := b.reg.ChatChannels(ctx, []string{"slack:C6"}); words["slack:C6"] != (chatChannelWord{At: t0}) {
+		t.Errorf("after a failed open write C6's key = %+v, want the stored private word", words["slack:C6"])
 	}
 	log, buf := freezeLog()
 	(&Gateway{reg: reg, log: log}).noteChatChannel(ctx, "slack:C4/1.1", chatChannelWord{At: t0.Add(time.Minute)})
@@ -477,5 +489,25 @@ func TestTheAgePruneRemovesOnlyOldChannelKeys(t *testing.T) {
 	}
 	if got, want := stored(), []string{"gchat:spaces/KEEP", "slack:CNEW"}; !slices.Equal(got, want) {
 		t.Errorf("after gchat's freeze the channel keys = %v, want %v", got, want)
+	}
+}
+
+// A record that saw its channel private after the key's open word closes the
+// channel, should that word still stand (its write and the key's drop both
+// failed).
+func TestAPrivateRecordNewerThanTheKeyClosesTheChannel(t *testing.T) {
+	t0 := time.Date(2026, 12, 18, 9, 0, 0, 0, time.UTC)
+	words := map[string]chatChannelWord{"slack:C9": {Open: true, At: t0}}
+	open := &SessionRecord{Key: "slack:C9/1.1", Kind: "group", Channel: true, Open: true, OpenAt: t0, LastActivity: t0}
+	if !chatChannelTitled("slack:C9", words, chatChannelUnmarked([]*SessionRecord{open})) {
+		t.Fatal("an open key with only open records should title")
+	}
+	private := &SessionRecord{Key: "slack:C9/2.2", Kind: "group", Channel: true, OpenAt: t0.Add(time.Minute), LastActivity: t0.Add(time.Minute)}
+	if chatChannelTitled("slack:C9", words, chatChannelUnmarked([]*SessionRecord{open, private})) {
+		t.Error("a private record newer than the key's open word left the channel titled")
+	}
+	older := &SessionRecord{Key: "slack:C9/3.3", Kind: "group", Channel: true, OpenAt: t0.Add(-time.Minute), LastActivity: t0.Add(-time.Minute)}
+	if !chatChannelTitled("slack:C9", words, chatChannelUnmarked([]*SessionRecord{open, older})) {
+		t.Error("a private record older than the key's open word closed the channel")
 	}
 }
