@@ -1672,6 +1672,14 @@ class GoogleApiRelayProxyTLSTest(unittest.TestCase):
             with self.assertLogs(credential_proxy.LOGGER, level="DEBUG") as logs:
                 status, body = self._broker_get("/v1/k8s/kagents-dev/us-east4/fleet-a/api/v1/events")
         self.assertEqual(status, 502, body)
+        # The clear error of the Cloud API relay, with the wildcard of this host.
+        self.assertEqual(body["code"], credential_proxy.API_RELAY_TLS_VERIFY_FAILED_CODE)
+        self.assertTrue(
+            body["error"].startswith(f"TLS certificate verification for {DNS_ENDPOINT_HOST} "), body["error"]
+        )
+        self.assertIn("*.us-east4.gke.goog", body["error"])
+        self.assertIn(credential_proxy.API_RELAY_OPT_IN_FIELD, body["error"])
+        self.assertNotIn(str(dns_proxy.port), body["error"])
         self.assertEqual(len(dns_proxy.connect_requests), 1)
         req_line, connect_headers = dns_proxy.connect_requests[0]
         self.assertTrue(req_line.startswith(f"CONNECT {DNS_ENDPOINT_HOST}:443 HTTP/1."), req_line)
@@ -1704,6 +1712,25 @@ class GoogleApiRelayProxyTLSTest(unittest.TestCase):
         self.assertEqual((method, target), ("GET", "/api/v1/events"))
         self.assertEqual(inner_headers.get("authorization"), "Bearer broker-gcp-token")
 
+    def test_watcher_k8s_pinned_ca_behind_resigning_proxy_keeps_the_generic_failure(self):
+        # An IP endpoint pins the cluster's CA. The opt-in is no remedy for it,
+        # so the route does not answer with the text that names the opt-in.
+        root = Path(self._tmp.name)
+        cluster_ca, _, _ = _make_host_pki(root / "pinned-cluster-pki", san_dns=DNS_ENDPOINT_HOST, ca_cn="cluster CA")
+        dns_proxy, _ = self._dns_endpoint_proxy()
+        key = self._arm_watcher_k8s_route(DNS_ENDPOINT_HOST)
+        CredentialProxyHandler.watcher_endpoints[key] = (
+            time.monotonic() + 300, DNS_ENDPOINT_HOST, cluster_ca.read_text(encoding="utf-8"),
+        )
+        with mock.patch.dict(os.environ, {"HTTPS_PROXY": f"http://127.0.0.1:{dns_proxy.port}"}, clear=True):
+            relay = credential_proxy.GoogleApiRelay()
+            relay.authorization_header = lambda: "Bearer broker-gcp-token"
+            CredentialProxyHandler.api_relay = relay
+            status, body = self._broker_get("/v1/k8s/kagents-dev/us-east4/fleet-a/api/v1/events")
+        self.assertEqual(status, 502, body)
+        self.assertEqual(body["code"], "UPSTREAM_UNAVAILABLE")
+        self.assertEqual(dns_proxy.inner_requests, [])
+
     def test_external_mcp_entry_trusts_the_proxy_bundle_and_a_google_host_does_not(self):
         # Row 21 of docs/designs/external-mcp-servers.md: an external entry
         # trusts spec.proxy.caBundleRef (SSL_CERT_FILE) with no opt-in, and its
@@ -1727,13 +1754,14 @@ class GoogleApiRelayProxyTLSTest(unittest.TestCase):
         pairs = mcp_external_transport.upstream_headers(entry, "vendor-key", "2025-06-18")
         proxy_env = {"HTTPS_PROXY": f"http://127.0.0.1:{vendor_proxy.port}"}
 
+        # No body: the loopback proxy answers after the header block and closes,
+        # and a body it did not read would reset the connection under the reply.
         def external_fetch(relay):
             return relay.fetch(
                 entry.host,
                 mcp_policy.request_target(entry),
                 "",
                 external_connection=relay.external_connection(entry),
-                body=b"{}",
                 headers=pairs,
             )
 
@@ -1753,7 +1781,7 @@ class GoogleApiRelayProxyTLSTest(unittest.TestCase):
             google_way.close()
         self.assertEqual(response.status, 200)
         [(method, _, inner_headers)] = vendor_proxy.inner_requests
-        self.assertEqual(method, "POST")
+        self.assertEqual(method, "GET")
         self.assertEqual(inner_headers.get("x-example-key"), "vendor-key")
         self.assertNotIn("authorization", inner_headers)
         for _, connect_headers in vendor_proxy.connect_requests:
@@ -1787,6 +1815,13 @@ class GoogleApiRelayProxyTLSTest(unittest.TestCase):
                     )
                 self.assertEqual(status, 502, body)
                 self.assertEqual(body["code"], credential_proxy.API_RELAY_TLS_VERIFY_FAILED_CODE)
+                # The opt-in is set: the text names the bundle that did not
+                # load, and does not tell the admin to set the field.
+                self.assertTrue(relay._proxy_ca_bundle_unloadable)
+                self.assertIn("could not be loaded", body["error"])
+                self.assertIn(f"{credential_proxy.API_RELAY_OPT_IN_FIELD} is set", body["error"])
+                self.assertNotIn("or set", body["error"])
+                self.assertIn("*.googleapis.com", body["error"])
                 self.assertEqual(self.proxy.inner_requests, [])
 
     def test_billing_export_surfaces_tls_verify_failed_behind_resigning_proxy(self):

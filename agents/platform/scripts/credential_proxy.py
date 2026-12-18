@@ -1053,6 +1053,26 @@ CLOUD_API_RELAY_CA_BUNDLE_ENV = "CREDENTIAL_PROXY_CLOUD_API_RELAY_CA_BUNDLE"
 API_RELAY_TLS_VERIFY_FAILED_CODE = "UPSTREAM_TLS_VERIFY_FAILED"
 API_RELAY_OPT_IN_FIELD = "spec.proxy.trustCABundleForCloudAPIRelay"
 API_RELAY_EXEMPT_WILDCARD = "*.googleapis.com"
+# The text of the 502 UPSTREAM_TLS_VERIFY_FAILED: `{host}` is the upstream,
+# `{exempt}` the wildcard to exempt at the proxy, `{field}` the opt-in. It
+# names no proxy address. The first is for an install with the opt-in unset.
+# The second is for an install that set the opt-in and whose bundle did not
+# load: "set the field" is no remedy there.
+API_RELAY_TLS_INSPECTION_MESSAGE = (
+    "TLS certificate verification for {host} failed against the public roots "
+    "through the HTTPS proxy; the proxy appears to be re-signing TLS traffic. "
+    "Exempt {exempt} from TLS inspection at the proxy, or set "
+    "{field}: true to trust spec.proxy.caBundleRef for the "
+    "Cloud API relay (which lets the proxy read the relay's access token)."
+)
+API_RELAY_TLS_INSPECTION_BUNDLE_UNLOADABLE_MESSAGE = (
+    "TLS certificate verification for {host} failed against the public roots "
+    "through the HTTPS proxy; the proxy appears to be re-signing TLS traffic. "
+    "{field} is set, but the CA bundle of spec.proxy.caBundleRef could not be loaded, "
+    "so the relay verifies against the public roots only. Check that the Secret holds "
+    "PEM certificates and restart the credential broker, or exempt {exempt} from TLS "
+    "inspection at the proxy."
+)
 # OpenSSL X509_V_ERR_* verify codes indicating an unknown/rejected CA issuer
 # chain (distinct from hostname/IP mismatch 62/64 or certificate expiry 9/10).
 X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT = 2
@@ -11592,6 +11612,8 @@ class GoogleApiRelay:
         # CLOUD_API_RELAY_CA_BUNDLE_ENV from spec.proxy.trustCABundleForCloudAPIRelay.
         resolved_ca_file = os.environ.get(CLOUD_API_RELAY_CA_BUNDLE_ENV, "").strip()
         self._uses_proxy_ca_bundle = False
+        # The opt-in is set and its bundle did not load: the 502 then says so.
+        self._proxy_ca_bundle_unloadable = False
         if resolved_ca_file:
             try:
                 self._tls_context = ssl.create_default_context(cafile=resolved_ca_file)
@@ -11606,6 +11628,7 @@ class GoogleApiRelay:
                     type(exc).__name__,
                 )
                 self._tls_context = _public_roots_ssl_context()
+                self._proxy_ca_bundle_unloadable = True
         else:
             self._tls_context = _public_roots_ssl_context()
         # The context for an external MCP entry (`external_connection`). It is
@@ -11653,6 +11676,31 @@ class GoogleApiRelay:
         carries the same token through the same proxy as a Cloud API call.
         """
         return self._tls_context
+
+    def proxy_tls_inspection_error(
+        self, connection: http.client.HTTPConnection, host: str, exc: ssl.SSLCertVerificationError
+    ) -> ApiRelayProxyTLSInspectionError | None:
+        """The clear error for `exc`, or None when `exc` is not a proxy that re-signs TLS.
+
+        It is one when the connection went through the proxy tunnel on this
+        relay's context, the relay does not trust the bundle of the proxy, and
+        OpenSSL refused the issuer of the chain. A wrong name, an expired
+        certificate and a direct connection stay the generic failure.
+        """
+        if (
+            not getattr(connection, API_RELAY_PROXIED_ATTR, False)
+            or self._uses_proxy_ca_bundle
+            or exc.verify_code not in API_RELAY_UNKNOWN_ISSUER_VERIFY_CODES
+        ):
+            return None
+        template = (
+            API_RELAY_TLS_INSPECTION_BUNDLE_UNLOADABLE_MESSAGE
+            if self._proxy_ca_bundle_unloadable
+            else API_RELAY_TLS_INSPECTION_MESSAGE
+        )
+        return ApiRelayProxyTLSInspectionError(
+            template.format(host=host, exempt=_tls_inspection_exempt_pattern(host), field=API_RELAY_OPT_IN_FIELD)
+        )
 
     def connection(self, host: str) -> http.client.HTTPConnection:
         """A fresh TLS connection to `host`, with the connect bounded."""
@@ -11741,19 +11789,9 @@ class GoogleApiRelay:
                     f"connect to {host} did not complete in {API_RELAY_CONNECT_TIMEOUT_S}s"
                 ) from exc
             except ssl.SSLCertVerificationError as exc:
-                if (
-                    getattr(connection, API_RELAY_PROXIED_ATTR, False)
-                    and not self._uses_proxy_ca_bundle
-                    and exc.verify_code in API_RELAY_UNKNOWN_ISSUER_VERIFY_CODES
-                ):
-                    exempt = _tls_inspection_exempt_pattern(host)
-                    raise ApiRelayProxyTLSInspectionError(
-                        f"TLS certificate verification for {host} failed against the public roots "
-                        f"through the HTTPS proxy; the proxy appears to be re-signing TLS traffic. "
-                        f"Exempt {exempt} from TLS inspection at the proxy, or set "
-                        f"{API_RELAY_OPT_IN_FIELD}: true to trust spec.proxy.caBundleRef for the "
-                        f"Cloud API relay (which lets the proxy read the relay's access token)."
-                    ) from exc
+                inspection = self.proxy_tls_inspection_error(connection, host, exc)
+                if inspection is not None:
+                    raise inspection from exc
                 raise
             # http.client's timeout is per socket operation, not total. The
             # deadline is applied by re-arming the socket before each read
@@ -25712,6 +25750,20 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 raise ApiRelayConnectTimeout(
                     f"connect to {host} did not complete in {API_RELAY_CONNECT_TIMEOUT_S}s"
                 ) from exc
+            except ssl.SSLCertVerificationError as exc:
+                # A DNS endpoint (no cluster CA) is on the relay's context, so
+                # a proxy that re-signs TLS gets the relay's clear error. A
+                # pinned cluster CA does not: the opt-in is no remedy for it,
+                # and a rotated CA fails the same way.
+                relay = self.api_relay
+                inspection = (
+                    relay.proxy_tls_inspection_error(connection, host, exc)
+                    if relay is not None and not ca_pem
+                    else None
+                )
+                if inspection is not None:
+                    raise inspection from exc
+                raise
             sock = connection.sock
             sock.settimeout(
                 WATCHER_WATCH_READ_TIMEOUT_S if watching else GoogleApiRelay._remaining(deadline)
@@ -25888,6 +25940,25 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                         HTTPStatus.GATEWAY_TIMEOUT,
                         {"error": WATCHER_K8S_TIMEOUT_ERROR, "code": WATCHER_K8S_TIMEOUT_CODE},
                     )
+        except ApiRelayProxyTLSInspectionError as exc:
+            # Raised by the connect, so nothing is answered yet and the API
+            # server sent nothing. The text is the broker's own: it names the
+            # host and the field, never the proxy. The cached address is
+            # forgotten as for any failed connect.
+            LOGGER.warning(
+                "watcher k8s upstream TLS verification failed request_id=%s host=%s reason=%s",
+                request_id,
+                host,
+                exc,
+            )
+            key = (target["project"], target["location"], target["cluster"])
+            with self.watcher_endpoints_lock:
+                self.watcher_endpoints.pop(key, None)
+            with contextlib.suppress(OSError):
+                self._json(
+                    HTTPStatus.BAD_GATEWAY,
+                    {"error": str(exc), "code": API_RELAY_TLS_VERIFY_FAILED_CODE},
+                )
         except (OSError, http.client.HTTPException) as exc:
             # Before our status line, an answer, and the cached address is
             # forgotten in case it is what failed: only when the API server's
