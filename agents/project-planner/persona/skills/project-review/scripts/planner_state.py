@@ -655,9 +655,9 @@ def load_mapping(text: str | None) -> dict | None:
 
 # The frontmatter the review is sure of: a line grammar it owns, not a mirror of either YAML reader. A file
 # inside it reads the same in PyYAML and in the curator's sigs.k8s.io/yaml (go-yaml v2, YAML 1.1): block
-# mappings and lists, one-line flow lists, RecordMeta's keys and lower-case extra keys, scalars no YAML 1.1
-# resolver reads as other than text, double-quoted text with escapes both read alike, single-quoted text,
-# and comments. Outside it, the file's ids are uncertain (RecordSet.unsure). What proposal writes is inside.
+# mappings and lists, one-line flow lists, RecordMeta's keys but declares, intent and phases, lower-case extra
+# keys, scalars no YAML 1.1 resolver reads as other than text, double-quoted text with escapes both read
+# alike, single-quoted text, and comments. Outside it, the file's ids are uncertain (RecordSet.unsure). What proposal writes is inside.
 
 _FM_ID = r"(?:DEC|LES)-[0-9]{4}-[0-9]{3,71}"  # reSafeDocRecordID keeps 80 characters; a longer id is renamed
 _FM_ODD = "\\x00-\\x1f\\x7f-\\x9f\\u2028\\u2029\\ufeff\\ufffe\\uffff\\ud800-\\udfff"
@@ -902,7 +902,8 @@ UNREADABLE = "unreadable"           # it has frontmatter the review couldn't loa
 def record_meta(text: str | None, strict: bool = False) -> dict | str:
     """A record file's frontmatter as the curator's ParseRecord finds it
     (a2a/memory/types.go: a leading BOM dropped, `---` and a newline first,
-    the frontmatter up to the next newline-`---`), else NO_FRONTMATTER or UNREADABLE."""
+    the frontmatter up to the next newline-`---`), else NO_FRONTMATTER or UNREADABLE, or MERGED when strict
+    and the frontmatter is outside the grammar."""
     if text is None:
         return UNREADABLE
     trimmed = text[1:] if text.startswith("\ufeff") else text
@@ -1363,7 +1364,6 @@ RECORD_ID_IN_TEXT_RE = re.compile(r"(?:DEC|LES)-[0-9]{4}-[0-9]{3,}")
 RECORD_STATUSES = ("proposed", "active", "rejected", "superseded", "retired")
 # Below the snapshot's 32 MiB, with room for what else it carries: past it, nothing is certain.
 RECORD_BYTES_MAX = 24 << 20
-# RecordMeta's text fields, which a value of another type fails to decode, dropping the file.
 
 
 def _go_ext(path: str) -> str:
