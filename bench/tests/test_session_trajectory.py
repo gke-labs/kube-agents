@@ -529,6 +529,59 @@ def test_an_opening_no_pod_holds_is_recorded_as_an_error(monkeypatch: pytest.Mon
     assert entry["status"] == "error" and entry["result"]["reason"] == session_trajectory.OPENING_UNKNOWN
 
 
+def no_call_exchange() -> inject.Exchange:
+    """A session turn that answered with no call: no child, an empty trace,
+    and a named pod whose adapter, which registers a task on its first call,
+    knows nothing of it."""
+    exchange = delegated_exchange(child_count=0)
+    exchange.fold.note_activity([], 0, 0)
+    return exchange
+
+
+@pytest.mark.parametrize("case", [GUARD_CASE, VERSION_GUARD_CASE])
+def test_a_session_turn_with_no_call_counts_zero_and_fails_the_guards(monkeypatch: pytest.MonkeyPatch, case: str) -> None:
+    monkeypatch.setattr(harness, "_capture_pods", lambda conversation: [])
+    monkeypatch.setattr(session_trajectory.subprocess, "run", PodRun({POD: reply_of(capture_doc([], known=False))}))
+    [entry] = openings(harness._inject_result(no_call_exchange(), {}))
+    assert entry["status"] == "completed"
+    assert entry["args"] == {"calls_before_delegate": 0, "reads_before_delegate": 0, "delegated": False}
+    assert _grade(_case_check(case, "the-opening-turn-reads-and-keeps-the-ask"), entry) == "fail"
+
+
+def _with_parts(exchange: inject.Exchange) -> None:
+    exchange.fold.note_activity([{**p, "input": {}} for p in STRIPPED_PARTS], 0, 0)
+
+
+@pytest.mark.parametrize(
+    "spoil",
+    [
+        _with_parts,
+        lambda e: setattr(e.fold, "child_count", None),
+        lambda e: setattr(e.fold, "child_count", 1),
+        lambda e: setattr(e.fold, "activity", None),
+        lambda e: e.fold.note_trace_stale(),
+        lambda e: setattr(e.fold, "activity_dropped", 1),
+        lambda e: setattr(e.fold, "activity_malformed", 1),
+        lambda e: setattr(e.fold, "session_pod", None),
+    ],
+    ids=["calls-shown", "children-unreported", "delegated", "no-trace", "stale", "dropped", "malformed", "no-named-pod"],
+)
+def test_an_unknown_opening_stays_an_error_unless_the_door_shows_no_call(monkeypatch: pytest.MonkeyPatch, spoil: Any) -> None:
+    monkeypatch.setattr(harness, "_capture_pods", lambda conversation: [POD])
+    monkeypatch.setattr(session_trajectory.subprocess, "run", PodRun({POD: reply_of(capture_doc([], known=False))}))
+    exchange = no_call_exchange()
+    spoil(exchange)
+    [entry] = openings(harness._inject_result(exchange, {}))
+    assert entry["status"] == "error" and entry["result"]["reason"] == session_trajectory.OPENING_UNKNOWN
+
+
+def test_an_unread_capture_of_a_turn_with_no_call_stays_an_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(harness, "_capture_pods", lambda conversation: [])
+    monkeypatch.setattr(session_trajectory.subprocess, "run", PodRun({}))
+    [entry] = openings(harness._inject_result(no_call_exchange(), {}))
+    assert entry["status"] == "error" and entry["result"]["reason"] == session_trajectory.OPENING_UNREAD
+
+
 def test_a_session_turn_that_did_not_delegate_records_its_calls(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(harness, "_capture_pods", lambda conversation: [])
     run = PodRun({POD: reply_of(capture_doc([{"seq": 1, "tool": "Skill"}, {"seq": 2, "tool": "Bash"}]))})

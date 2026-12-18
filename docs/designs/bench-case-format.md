@@ -783,6 +783,8 @@ call, on a turn that did not delegate), `reads_before_delegate` (the shell calls
 `session_tools.SHELL_TOOL_NAMES`) and `delegated`, each read by a `tool_called` leaf's `arguments`
 pattern as its string (`"True"`). A capture no pod holds whole, or a door that reported neither the
 front door nor a session pod, writes the entry with its arguments withheld, so such a leaf errors.
+The adapter keeps no capture of a turn that made no call, so a turn on the pod the door named that
+minted no child and whose door trace is whole and empty counts zero calls instead.
 And `report_contains` defaults to `scope: final`, the answer the user receives. `full`
 also matches a phrase the agent merely quoted in progress chatter, which passes a
 required phrase that was never reported and false-fails a forbidden one that only appears

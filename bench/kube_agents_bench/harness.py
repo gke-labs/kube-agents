@@ -4608,7 +4608,10 @@ def _session_opening_entry(
     (:func:`_session_capture`). None for a turn the door said the
     platform agent ran with no session pod. A door that reported neither
     the route nor a pod, or no pod that holds the task, still gets the
-    entry, as ``error``, so a case grading it errors rather than fails.
+    entry, as ``error``, so a case grading it errors rather than fails;
+    except a turn with no call at all, which no pod holds: when the door
+    named the pod, minted no child and showed a whole, empty trace, the
+    entry counts zero calls.
     """
     fold = exchange.fold
     if not exchange.task_id:
@@ -4617,7 +4620,17 @@ def _session_opening_entry(
         return session_trajectory.opening_entry(exchange.task_id, None, session_trajectory.OPENING_NO_ROUTE)
     if not fold.session_pod and fold.route != inject.ROUTE_SESSION:
         return None
-    return session_trajectory.opening_entry(exchange.task_id, session_capture())
+    captured = session_capture()
+    # The adapter registers a task on its first call (TrajectoryStore.Record),
+    # so the pod that ran a turn with no call knows nothing of it. On a turn
+    # that minted no child the door's trace is that turn's own, and a whole,
+    # current, empty one says it made none: count it as an empty capture.
+    door_saw_no_call = fold.child_count == 0 and fold.activity == [] and not (
+        fold.activity_stale or fold.activity_dropped or fold.activity_malformed
+    )
+    if captured is not None and not captured.known and fold.session_pod and door_saw_no_call:
+        captured = session_trajectory.SessionCapture(task=exchange.task_id, known=True)
+    return session_trajectory.opening_entry(exchange.task_id, captured)
 
 
 def _capture_pods(conversation: str) -> list[str]:
