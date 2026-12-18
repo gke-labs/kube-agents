@@ -8,31 +8,37 @@ import (
 
 // A chat conversation's stored title (#10221).
 
-func TestOnlyAGroupChatConversationIsTitledAndOnlyOnce(t *testing.T) {
+func TestOnlyAChannelChatConversationIsTitledAndOnlyOnce(t *testing.T) {
 	const ask = "<@U1> why is checkout failing? it was fine yesterday"
 	const want = "why is checkout failing?"
 	if got := conversationTitle(ask); got != want {
 		t.Fatalf("conversationTitle = %q, want %q", got, want)
 	}
 	for name, tc := range map[string]struct {
-		key, kind, backend string
-		want               string
+		key, kind string
+		channel   bool
+		backend   string
+		want      string
 	}{
-		"slack group":       {"slack:C1/1700000000.000100", "group", slackBackend, want},
-		"gchat space":       {"gchat:space/AAA/threads/t1", "group", gchatBackend, want},
-		"discord thread":    {"discord:g1/t1", "group", discordBackend, want},
-		"teams channel":     {"teams:19:abc/1", "group", teamsBackend, want},
-		"slack DM":          {"slack:D1/1700000000.000100", "dm", slackBackend, ""},
-		"gchat DM":          {"gchat:dm/AAA", "dm", gchatBackend, ""},
-		"console":           {"console:" + crTokenA, "dm", consoleBackend, ""},
-		"console as group":  {"console:" + crTokenA, "group", consoleBackend, ""},
-		"trigger":           {"trigger:schedule/ns/nightly", "group", "trigger", ""},
-		"inject":            {"inject:run-1", "group", injectBackend, ""},
-		"a2a door":          {"a2a:ctx-1", "dm", a2aBackend, ""},
-		"door on chat key":  {"slack:C1/1", "group", injectBackend, ""},
-		"wrong chat prefix": {"slack:C1/1", "group", gchatBackend, ""},
+		"slack channel":         {"slack:C1/1700000000.000100", "group", true, slackBackend, want},
+		"gchat space":           {"gchat:space/AAA/threads/t1", "group", true, gchatBackend, want},
+		"discord thread":        {"discord:g1/t1", "group", true, discordBackend, want},
+		"teams channel":         {"teams:19:abc/1", "group", true, teamsBackend, want},
+		"slack group DM (mpim)": {"slack:G1/1700000000.000100", "group", false, slackBackend, ""},
+		"gchat GROUP_CHAT":      {"gchat:space/GC1", "group", false, gchatBackend, ""},
+		"teams group chat":      {"teams:19:gc@thread.v2", "group", false, teamsBackend, ""},
+		"slack DM":              {"slack:D1/1700000000.000100", "dm", false, slackBackend, ""},
+		"DM marked a channel":   {"slack:D1/1700000000.000200", "dm", true, slackBackend, ""},
+		"gchat DM":              {"gchat:dm/AAA", "dm", false, gchatBackend, ""},
+		"console":               {"console:" + crTokenA, "dm", false, consoleBackend, ""},
+		"console as channel":    {"console:" + crTokenA, "group", true, consoleBackend, ""},
+		"trigger":               {"trigger:schedule/ns/nightly", "group", true, "trigger", ""},
+		"inject":                {"inject:run-1", "group", true, injectBackend, ""},
+		"a2a door":              {"a2a:ctx-1", "dm", false, a2aBackend, ""},
+		"door on chat key":      {"slack:C1/1", "group", true, injectBackend, ""},
+		"wrong chat prefix":     {"slack:C1/1", "group", true, gchatBackend, ""},
 	} {
-		rec := &SessionRecord{Key: tc.key, Kind: tc.kind}
+		rec := &SessionRecord{Key: tc.key, Kind: tc.kind, Channel: tc.channel}
 		titleChatConversation(rec, tc.backend, ask)
 		if rec.Title != tc.want {
 			t.Errorf("%s: title %q, want %q", name, rec.Title, tc.want)
@@ -40,14 +46,14 @@ func TestOnlyAGroupChatConversationIsTitledAndOnlyOnce(t *testing.T) {
 	}
 
 	// Set once: a later ask keeps the first title.
-	rec := &SessionRecord{Key: "slack:C1/1", Kind: "group"}
+	rec := &SessionRecord{Key: "slack:C1/1", Kind: "group", Channel: true}
 	titleChatConversation(rec, slackBackend, ask)
 	titleChatConversation(rec, slackBackend, "something else entirely")
 	if rec.Title != want {
 		t.Errorf("after a second ask: title %q, want the first ask's %q", rec.Title, want)
 	}
 	// An ask that sanitizes to nothing leaves it for the next one.
-	rec = &SessionRecord{Key: "slack:C1/2", Kind: "group"}
+	rec = &SessionRecord{Key: "slack:C1/2", Kind: "group", Channel: true}
 	titleChatConversation(rec, slackBackend, "<https://example.com/x> <@U1>")
 	if rec.Title != "" {
 		t.Fatalf("an ask of a bare link and a mention titled %q", rec.Title)
@@ -60,16 +66,18 @@ func TestOnlyAGroupChatConversationIsTitledAndOnlyOnce(t *testing.T) {
 
 // Through the turn path: a stop with nothing running and a refused ask
 // title nothing; the first ask that starts a task titles the conversation.
+// The rig's adapter hands its messages over as written, so Channel stands
+// for what a real adapter reads off the platform.
 func TestAGroupConversationIsTitledByItsFirstAdmittedAsk(t *testing.T) {
 	t.Parallel()
 	r := startRig(t)
 	conv := "discord:g1/t-title"
-	r.adapter.inbox <- InboundMessage{Conversation: conv, Kind: "group", AuthorID: "1001", MessageID: "m-0", Text: "stop"}
+	r.adapter.inbox <- InboundMessage{Conversation: conv, Kind: "group", Channel: true, AuthorID: "1001", MessageID: "m-0", Text: "stop"}
 	rec := waitForRecord(t, r, conv, "the stop's record write", func(rec *SessionRecord) bool { return !rec.LastUserMessage.IsZero() })
 	if rec.Title != "" {
 		t.Fatalf("a stop with nothing running titled the conversation %q", rec.Title)
 	}
-	r.adapter.inbox <- InboundMessage{Conversation: conv, Kind: "group", AuthorID: "1001", MessageID: "m-1", Text: "how is the fleet? check every cluster"}
+	r.adapter.inbox <- InboundMessage{Conversation: conv, Kind: "group", Channel: true, AuthorID: "1001", MessageID: "m-1", Text: "how is the fleet? check every cluster"}
 	r.awaitTask(t, "platform")
 	waitForRecord(t, r, conv, "the title from the first ask", func(rec *SessionRecord) bool { return rec.Title == "how is the fleet?" })
 }
@@ -79,7 +87,7 @@ func TestARefusedAskDoesNotTitleTheConversation(t *testing.T) {
 	r := startRig(t)
 	deleteCapBucket(t, r.url)
 	conv := "discord:g1/t-title-refused"
-	r.adapter.inbox <- InboundMessage{Conversation: conv, Kind: "group", AuthorID: "1001", MessageID: "m-1", Text: "do a thing"}
+	r.adapter.inbox <- InboundMessage{Conversation: conv, Kind: "group", Channel: true, AuthorID: "1001", MessageID: "m-1", Text: "do a thing"}
 	// The refused turn's record write is its only one, after the refusal.
 	rec := waitForRecord(t, r, conv, "the refused turn's record write", func(rec *SessionRecord) bool { return !rec.LastUserMessage.IsZero() })
 	if len(rec.Tasks) != 0 {
@@ -96,7 +104,7 @@ func TestADMIsNeverTitled(t *testing.T) {
 	ctx := context.Background()
 	dm, group := "discord:dm/c-title", "discord:g1/t-title-beside"
 	r.adapter.inbox <- InboundMessage{Conversation: dm, Kind: "dm", AuthorID: "1001", MessageID: "m-1", Text: "my private question about payroll"}
-	r.adapter.inbox <- InboundMessage{Conversation: group, Kind: "group", AuthorID: "1001", MessageID: "m-2", Text: "a group question"}
+	r.adapter.inbox <- InboundMessage{Conversation: group, Kind: "group", Channel: true, AuthorID: "1001", MessageID: "m-2", Text: "a group question"}
 	// The group conversation beside it is titled, so the turn path ran.
 	waitForRecord(t, r, group, "the group's title", func(rec *SessionRecord) bool { return rec.Title == "a group question" })
 	waitForRecord(t, r, dm, "the DM's task", func(rec *SessionRecord) bool { return len(rec.Tasks) == 1 })
@@ -108,6 +116,30 @@ func TestADMIsNeverTitled(t *testing.T) {
 		}
 		if rec.Title != "" {
 			t.Fatalf("a DM was titled %q", rec.Title)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+// A group DM arrives with Kind "group" but no Channel mark: through the turn
+// path it is never titled, beside a channel conversation that is.
+func TestAGroupDMIsNeverTitled(t *testing.T) {
+	t.Parallel()
+	r := startRig(t)
+	ctx := context.Background()
+	gdm, channel := "discord:g1/t-group-dm", "discord:g1/t-channel"
+	r.adapter.inbox <- InboundMessage{Conversation: gdm, Kind: "group", AuthorID: "1001", MessageID: "m-1", Text: "our private plans"}
+	r.adapter.inbox <- InboundMessage{Conversation: channel, Kind: "group", Channel: true, AuthorID: "1001", MessageID: "m-2", Text: "a channel question"}
+	waitForRecord(t, r, channel, "the channel's title", func(rec *SessionRecord) bool { return rec.Title == "a channel question" && rec.Channel })
+	waitForRecord(t, r, gdm, "the group DM's task", func(rec *SessionRecord) bool { return len(rec.Tasks) == 1 })
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		rec, err := r.g.reg.Get(ctx, gdm)
+		if err != nil || rec == nil {
+			t.Fatalf("read the group DM's record: %v", err)
+		}
+		if rec.Title != "" || rec.Channel {
+			t.Fatalf("a group DM was titled %q (channel %v)", rec.Title, rec.Channel)
 		}
 		time.Sleep(100 * time.Millisecond)
 	}

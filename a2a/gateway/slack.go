@@ -161,6 +161,8 @@ const (
 	// slackChannelTypeChannel is a public channel's channel_type; a home
 	// channel is never a DM.
 	slackChannelTypeChannel = "channel"
+	// slackChannelTypePrivate is a private channel's channel_type.
+	slackChannelTypePrivate = "group"
 )
 
 // Slack token prefixes, checked at construction so a swapped pair fails at
@@ -1831,5 +1833,7 @@ func (s *SlackAdapter) inboundEvent(ctx context.Context, m *slackevents.MessageE
 		// plain text they no longer recognize. Carries the same deliberate
 		// effect on normalize and the affordance matchers as the DM path.
 		Text: slackUnescaper.Replace(text),
+		// A public or private channel; a group DM (mpim) is not one.
+		Channel: m.ChannelType == slackChannelTypeChannel || m.ChannelType == slackChannelTypePrivate,
 	}, true
 }

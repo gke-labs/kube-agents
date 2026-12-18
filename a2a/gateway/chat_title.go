@@ -24,17 +24,24 @@ func chatBackendOf(key string) string {
 	return ""
 }
 
-// titleChatConversation gives a group chat conversation its title from ask,
-// a turn of backend's that has just started a task, when it has none yet. A
-// DM is never titled: its first words would otherwise reach every console
-// reader through the chats op. An ask that sanitizes to "" leaves it for a
-// later ask to title.
+// titleChatConversation gives a channel chat conversation its title from
+// ask, a turn of backend's that has just started a task, when it has none
+// yet. A DM or a group DM is never titled: its first words would otherwise
+// reach every console reader through the chats op. An ask that sanitizes to
+// "" leaves it for a later ask to title.
 func titleChatConversation(rec *SessionRecord, backend, ask string) {
-	if rec == nil || rec.Title != "" || rec.Kind == sessionKindDM {
+	if rec == nil || rec.Title != "" || !chatTitled(rec) {
 		return
 	}
 	if b := chatBackendOf(rec.Key); b == "" || b != backend {
 		return
 	}
 	rec.Title = conversationTitle(ask)
+}
+
+// chatTitled reports whether a conversation may carry and show a title: one
+// an adapter placed in a channel or space, and never a DM, whatever else the
+// record says.
+func chatTitled(rec *SessionRecord) bool {
+	return rec.Channel && rec.Kind != sessionKindDM
 }

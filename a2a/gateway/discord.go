@@ -222,6 +222,9 @@ func (d *DiscordAdapter) inbound(s *discordgo.Session, m *discordgo.MessageCreat
 		AuthorID:     m.Author.ID,
 		MessageID:    m.ID,
 		Text:         text,
+		// A guild's channel or thread; a DM, a group DM included, has no
+		// guild.
+		Channel: !isDM,
 	}, true
 }
 

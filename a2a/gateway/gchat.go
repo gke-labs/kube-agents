@@ -186,6 +186,10 @@ const (
 	gchatLegacySpaceTypeDM   = "DM"
 	gchatSpaceTypeGroupChat  = "GROUP_CHAT"
 	gchatThreadingUnthreaded = "UNTHREADED_MESSAGES"
+
+	// gchatSpaceTypeSpace is a named space's spaceType. The legacy type
+	// ROOM covers a space and a group chat alike, so it places nothing.
+	gchatSpaceTypeSpace = "SPACE"
 )
 
 // verifiedByFor names the mechanism that checked the requester at ingress
@@ -1510,6 +1514,7 @@ func (a *GoogleChatAdapter) classify(ev *gchatEvent) (InboundMessage, string) {
 	msg := InboundMessage{
 		Conversation: gchatConversationID(ev.Space.Name, thread, kind),
 		Kind:         kind,
+		Channel:      ev.Space.SpaceType == gchatSpaceTypeSpace,
 		AuthorID:     sender.Email,
 		MessageID:    ev.Message.Name,
 		TopLevel:     kind == sessionKindDM && thread != "" && !ev.Message.ThreadReply,

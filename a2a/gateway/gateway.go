@@ -280,6 +280,7 @@ func (g *Gateway) keepOptIn(ctx context.Context, old *SessionRecord) {
 		ContextID:    "ctx-" + randHex(contextIDHexWidth),
 		Addressee:    g.cfg.DefaultAddressee,
 		Kind:         old.Kind,
+		Channel:      old.Channel,
 		LastActivity: time.Now().UTC(),
 		Owner:        old.Owner,
 	}
@@ -2007,6 +2008,9 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 	}
 	rec.LastActivity = time.Now().UTC()
 	rec.LastUserMessage = rec.LastActivity
+	if msg.Channel {
+		rec.Channel = true
+	}
 
 	rosterIDs, rosterComplete, err := g.adapter.Roster(msg.Conversation)
 	if err != nil {

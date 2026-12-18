@@ -249,10 +249,10 @@ func consoleRead(ctx context.Context, identity *identitytoken.Verifier, ps *Pseu
 
 // consoleChats is the chats op's page: the chat conversations among recs,
 // most recently active first, at most limit (ConsoleReadListMax when zero or
-// past it). A row carries an opaque id, the backend, the kind, a group's
-// title and the last activity, and nothing else of the record: no key, no
-// requester, no turn and no text but the title. A DM's title is never
-// listed, whatever its record holds.
+// past it). A row carries an opaque id, the backend, the kind, a channel
+// conversation's title and the last activity, and nothing else of the
+// record: no key, no requester, no turn and no text but the title. A DM's or
+// group DM's title is never listed, whatever its record holds.
 func consoleChats(ps *Pseudonymizer, recs []*SessionRecord, limit int) lib.ConsoleReadAnswer {
 	out := []lib.ConsoleChat{}
 	for _, rec := range recs {
@@ -264,7 +264,7 @@ func consoleChats(ps *Pseudonymizer, recs []*SessionRecord, limit int) lib.Conso
 			continue
 		}
 		c := lib.ConsoleChat{ID: consoleChatID(ps, rec.Key), Backend: backend, Kind: rec.Kind, LastActivity: rec.LastActivity}
-		if rec.Kind != sessionKindDM {
+		if chatTitled(rec) {
 			c.Title = rec.Title
 		}
 		out = append(out, c)

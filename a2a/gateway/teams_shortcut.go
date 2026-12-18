@@ -207,6 +207,7 @@ func (a *TeamsAdapter) classifyShortcut(act *teamsActivity, conversation, kind s
 	msg := InboundMessage{
 		Conversation: teamsConversationID(conversation),
 		Kind:         kind,
+		Channel:      strings.EqualFold(act.Conversation.ConversationType, teamsConversationChannel),
 		AuthorID:     author,
 		MessageID:    m.ID,
 		Text:         fmt.Sprintf(teamsShortcutAsk, shortcutAskQuoted(teamsShortcutPoster(m), teamsShortcutQuoted(m))),

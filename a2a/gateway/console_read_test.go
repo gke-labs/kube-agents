@@ -502,20 +502,25 @@ func TestTheConsoleReadRouteAnswersOnlyTheReplyNamespace(t *testing.T) {
 }
 
 // The chats op (#10221): any checked login lists the install's chat
-// conversations, newest first, by an opaque id, with a group's title and a
-// DM's none, and can open none of them.
+// conversations, newest first, by an opaque id, with a channel's title and
+// a DM's or group DM's none, and can open none of them.
 func TestTheChatsOpListsChatConversationsAsMetadataAlone(t *testing.T) {
 	keys := newCRKeys(t)
 	now := time.Now().UTC()
 	at := func(minutes int) time.Time { return now.Add(-time.Duration(minutes) * time.Minute) }
 	recs := map[string]*SessionRecord{
-		"slack:C0SECRET/1700000000.000100": {Key: "slack:C0SECRET/1700000000.000100", Kind: "group", Title: "why is checkout failing?", LastActivity: at(1),
+		"slack:C0SECRET/1700000000.000100": {Key: "slack:C0SECRET/1700000000.000100", Kind: "group", Channel: true, Title: "why is checkout failing?", LastActivity: at(1),
 			Owner: crPerson("bob"), Roster: []string{"hmac:roster"}, Tasks: []TaskRef{{ID: "t1", Request: "why is checkout failing? secret detail", Requester: crPerson("bob")}}},
-		"gchat:space/SPACESECRET/threads/T1": {Key: "gchat:space/SPACESECRET/threads/T1", Kind: "group", Title: "restart the canary", LastActivity: at(2)},
+		"gchat:space/SPACESECRET/threads/T1": {Key: "gchat:space/SPACESECRET/threads/T1", Kind: "group", Channel: true, Title: "restart the canary", LastActivity: at(2)},
 		// A DM whose record somehow holds a title: still listed without one.
-		"slack:DSECRET/1700000000.000200": {Key: "slack:DSECRET/1700000000.000200", Kind: "dm", Title: "my payroll question", LastActivity: at(3)},
-		"discord:g1/thread9":              {Key: "discord:g1/thread9", Kind: "group", LastActivity: at(4)},
-		"teams:19:chan/1":                 {Key: "teams:19:chan/1", Kind: "group", Title: "teams ask", LastActivity: at(5)},
+		"slack:DSECRET/1700000000.000200": {Key: "slack:DSECRET/1700000000.000200", Kind: "dm", Channel: true, Title: "my payroll question", LastActivity: at(3)},
+		"discord:g1/thread9":              {Key: "discord:g1/thread9", Kind: "group", Channel: true, LastActivity: at(4)},
+		"teams:19:chan/1":                 {Key: "teams:19:chan/1", Kind: "group", Channel: true, Title: "teams ask", LastActivity: at(5)},
+		// Group DMs (Kind group, no Channel mark) whose records somehow
+		// hold a title: listed without one too.
+		"slack:GMPIMSECRET/1700000000.000300": {Key: "slack:GMPIMSECRET/1700000000.000300", Kind: "group", Title: "mpim salary talk", LastActivity: at(6)},
+		"gchat:space/GROUPCHATSECRET":         {Key: "gchat:space/GROUPCHATSECRET", Kind: "group", Title: "group chat gossip", LastActivity: at(7)},
+		"teams:19:gcsecret@thread.v2":         {Key: "teams:19:gcsecret@thread.v2", Kind: "group", Title: "teams group chat", LastActivity: at(8)},
 		// Not chat conversations: never listed.
 		"console:" + crTokenA:         {Key: "console:" + crTokenA, Kind: "dm", Owner: crPerson("alice"), LastActivity: now},
 		"trigger:schedule/ns/nightly": {Key: "trigger:schedule/ns/nightly", Kind: "group", LastActivity: now},
@@ -535,6 +540,9 @@ func TestTheChatsOpListsChatConversationsAsMetadataAlone(t *testing.T) {
 		{"slack:DSECRET/1700000000.000200", "slack", "dm", ""},
 		{"discord:g1/thread9", "discord", "group", ""},
 		{"teams:19:chan/1", "teams", "group", "teams ask"},
+		{"slack:GMPIMSECRET/1700000000.000300", "slack", "group", ""},
+		{"gchat:space/GROUPCHATSECRET", "gchat", "group", ""},
+		{"teams:19:gcsecret@thread.v2", "teams", "group", ""},
 	}
 	if len(ans.Chats) != len(want) {
 		t.Fatalf("alice's chats = %+v, want the %d chat conversations alone", ans.Chats, len(want))
@@ -549,7 +557,7 @@ func TestTheChatsOpListsChatConversationsAsMetadataAlone(t *testing.T) {
 		}
 	}
 	raw, _ := json.Marshal(ans)
-	for _, leak := range []string{"SECRET", "C0", "thread9", "19:chan", "payroll", "secret detail", "hmac:", crTokenA, "nightly", "run-1", "ctx-1", `"turns"`, `"key"`} {
+	for _, leak := range []string{"SECRET", "C0", "thread9", "19:chan", "payroll", "salary", "gossip", "teams group chat", "secret detail", "hmac:", crTokenA, "nightly", "run-1", "ctx-1", `"turns"`, `"key"`} {
 		if strings.Contains(string(raw), leak) {
 			t.Errorf("the chats answer holds %q: %s", leak, raw)
 		}

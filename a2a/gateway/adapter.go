@@ -28,6 +28,14 @@ type InboundMessage struct {
 	Conversation string
 	// Kind is "dm" or "group".
 	Kind string
+	// Channel marks a message in a channel or space a member joins as a
+	// room rather than a direct conversation, as the adapter read it from
+	// the platform: a Slack public or private channel, a Google Chat space
+	// (spaceType SPACE), a Teams channel, a Discord guild channel. False
+	// for a DM, a group DM (Slack mpim, Google Chat GROUP_CHAT, a Teams
+	// group chat), and wherever an adapter can't tell, so such a
+	// conversation is never titled (SessionRecord.Title).
+	Channel bool
 	// AuthorID is the sender id in the backend's own identity vocabulary.
 	AuthorID string
 	// ConsolePerson is the subject of the ingress login token a console

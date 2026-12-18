@@ -561,6 +561,8 @@ func (a *TeamsAdapter) classify(act *teamsActivity) (InboundMessage, string) {
 		AuthorID:     author,
 		MessageID:    act.ID,
 		Text:         text,
+		// A team channel; a group chat is not one.
+		Channel: strings.EqualFold(act.Conversation.ConversationType, teamsConversationChannel),
 	}, ""
 }
 
