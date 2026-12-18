@@ -845,9 +845,9 @@ class TheSaveRules(unittest.TestCase):
         report = ps.plans_report({}, {**MET, **other}, complete=False)
         self.assertEqual((report["changed"], report["lines"]), ([], []))
         # It saw one, now not met: that one is reported and saved as read; the unseen one is kept, never a line.
-        report = ps.plans_report(found(gate="not met", met=1), {**MET, **other}, complete=False)
+        report = ps.plans_report(found(gate="not-met", met=1), {**MET, **other}, complete=False)
         self.assertEqual(report["changed"], ["PLN-2026-014"])
-        self.assertEqual(report["plans"], {"PLN-2026-014": {"phase": 1, "gate": "not met"}, **other})
+        self.assertEqual(report["plans"], {"PLN-2026-014": {"phase": 1, "gate": "not-met"}, **other})
         self.assertEqual(len(report["lines"]), 1)
         self.assertNotIn("PLN-2026-015", report["lines"][0])
         # A complete read drops a plan it didn't see.
