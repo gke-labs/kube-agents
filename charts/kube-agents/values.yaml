@@ -2748,7 +2748,10 @@ webConsole:
   # creates. The console discards the counted list items; the only names
   # GET /api/environment returns are the install's AgentProfile entries and
   # the kube-agents Helm release, its namespace and the owning Argo CD
-  # Application.
+  # Application. The console also reads its repository list from the
+  # PlatformAgent. With false it cannot, so the chart passes it the list under
+  # platformAgent.integration in one environment variable, and refuses to
+  # render a list over 131000 bytes of JSON, which that variable cannot hold.
   environment:
     enabled: true
   # "Polish with Gemini" in the feedback form: POST /api/assist sends the

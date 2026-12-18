@@ -1092,6 +1092,15 @@ func ReplyToOf(parts []Part) (ReplyTo, bool, error) {
 type PushedReport struct {
 	TaskID string `json:"taskId,omitempty"`
 	Text   string `json:"text"`
+	// IncidentSource is the incident source of the run that posted the
+	// report: IncidentSourceAlert for the post of an alert route's run.
+	// Empty for each other report, from a gateway from before the field,
+	// and for a report that the gateway reads back from a row stored before
+	// the field. It is the word that the stored incident row of a new alert
+	// thread has (IncidentKeep.Source), but the two can differ: a reply in a
+	// thread recorded with no source, and a thread delivery, are stored
+	// under another source and still relayed with this one.
+	IncidentSource string `json:"incidentSource,omitempty"`
 }
 
 // PushedReportTextCap bounds PushedReport.Text in bytes; the gateway cuts a
@@ -1101,7 +1110,9 @@ const PushedReportTextCap = 64 * 1024
 const pushedReportKey = "pushedReport"
 
 // PushedReportPart is r as a data part, refused with no text, text past
-// PushedReportTextCap, or a task id that is not a subject token.
+// PushedReportTextCap, a task id that is not a subject token, or an
+// incident source that is not one a keep of the gateway may name
+// (ValidKeptIncidentSource).
 func PushedReportPart(r PushedReport) (Part, error) {
 	if err := validatePushedReport(r); err != nil {
 		return Part{}, err
@@ -1122,6 +1133,9 @@ func validatePushedReport(r PushedReport) error {
 	}
 	if r.TaskID != "" && !ValidSubjectToken(r.TaskID) {
 		return fmt.Errorf("pushed report: %q is not a task id", r.TaskID)
+	}
+	if r.IncidentSource != "" && !ValidKeptIncidentSource(r.IncidentSource) {
+		return fmt.Errorf("pushed report: %q is not an incident source of the gateway", r.IncidentSource)
 	}
 	return nil
 }
