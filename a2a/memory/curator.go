@@ -2927,7 +2927,7 @@ func (c *Curator) handleQueryMsg(ctx context.Context, msg *nats.Msg, expectedSub
 		respondInReplyNamespace(msg, raw)
 		return
 	}
-	if (req.Action == "propose" || req.Action == "resolve") && expectedSubj != SubjectMemoryQuery {
+	if act := strings.ToLower(strings.TrimSpace(req.Action)); (act == "propose" || act == "resolve") && expectedSubj != SubjectMemoryQuery {
 		resp := MemoryQueryResponse{
 			Schema: MemoryQueryReplySchema,
 			Error:  fmt.Sprintf("action %q is restricted to %s", req.Action, SubjectMemoryQuery),
