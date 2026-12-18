@@ -12,13 +12,20 @@ diary, so the canary and the Hermes sweep never do the same work twice.
 
 The due rule is the Hermes sweep's (`sweep_memory_dream`): a repository never
 dreamed comes first, then the one whose last dream is oldest, once the
-interval has passed; at most one repository a run.
+interval has passed. The sweep takes one repository a 10-minute tick; this
+row runs hourly and takes up to six, the same throughput. Two divergences,
+both shadow-only: the canary records a decision as a dream (the sweep moves
+its cursor only after a dream succeeds), and it does not model the sweep's
+curator-on-the-bus gate or its no-responders backoff, since it calls no
+curator. It does honour the sweep's off switch (`enabled`).
 
 Its inputs are task parameters (`KA_PARAM_<NAME>`), set by the operator:
 - `dry_run`: a canary's run. A live run is refused here: it needs the curator
   bus grant, which a later release adds with the live row.
 - `interval_hours`: hours between two dreams of one repository, clamped to
   [1, 168] as the Hermes sweep clamps it; unset or malformed is 24.
+- `enabled`: "false" (the agent's `DECISION_MEMORY_DREAM`) turns dreams off, as
+  it turns the sweep off: the run decides nothing and writes nothing.
 
 Its state is one record a run in the audit-report store (#5619), under its own
 schedule's stream, through the broker's report routes, as
@@ -31,6 +38,7 @@ can move the other's cursor. The state holds, per repository, when its last
 from __future__ import annotations
 
 import json
+import math
 import os
 import sys
 from datetime import datetime, timezone
@@ -45,6 +53,10 @@ WORKER_REPORT_SCRIPTS = "/opt/kube-agents/scripts/fleet-audit"
 PARAM_PREFIX = "KA_PARAM_"
 DRY_RUN_PARAM = "DRY_RUN"
 INTERVAL_HOURS_PARAM = "INTERVAL_HOURS"
+ENABLED_PARAM = "ENABLED"
+# The Hermes sweep turns dreams off only on an explicit false (github_scan_gate.py
+# _memory_dream_enabled, _FALSY_ENV_VALUES), held equal by the tests.
+ENABLED_FALSE = frozenset({"0", "false", "no", "off", "disabled"})
 # Unset, empty or an explicit false is a live run; the operator's canary rows set "true".
 DRY_RUN_FALSE = frozenset({"", "false", "0", "no", "off"})
 
@@ -53,7 +65,12 @@ DRY_RUN_FALSE = frozenset({"", "false", "0", "no", "off"})
 DEFAULT_INTERVAL_HOURS = 24
 MIN_INTERVAL_HOURS = 1
 MAX_INTERVAL_HOURS = 168
-MAX_REPOS_PER_RUN = 1
+# The Hermes sweep dreams for one repository a 10-minute tick; this row runs
+# hourly, so it decides for up to six a run: the same throughput, so its record
+# keeps pace with the sweep's (MAX_DREAM_REPOS_PER_TICK times six ticks).
+HERMES_REPOS_PER_TICK = 1
+HERMES_TICKS_PER_RUN = 6
+MAX_REPOS_PER_RUN = HERMES_REPOS_PER_TICK * HERMES_TICKS_PER_RUN
 
 SILENT = "[SILENT]"
 LOG_PREFIX = "memory_dream_row"
@@ -92,7 +109,8 @@ def decide(previous: dict | None, repos: list[str], now: float, interval: int) -
     order; then those whose last dream is at least `interval` old, oldest
     first. At most MAX_REPOS_PER_RUN are chosen, and each chosen one's
     `last_dream_at` becomes `now`. A repository no longer managed drops out
-    of the state; a malformed entry reads as never dreamed.
+    of the state; a malformed or non-finite entry reads as never dreamed, and
+    one ahead of now as not yet due.
     """
     before = (previous or {}).get(STATE_REPOS) if isinstance(previous, dict) else None
     before = before if isinstance(before, dict) else {}
@@ -101,8 +119,9 @@ def decide(previous: dict | None, repos: list[str], now: float, interval: int) -
     for index, repo in enumerate(repos):
         entry = before.get(repo)
         last = entry.get(STATE_LAST_DREAM_AT) if isinstance(entry, dict) else None
-        if isinstance(last, (int, float)) and not isinstance(last, bool) and last <= now:
+        if isinstance(last, (int, float)) and not isinstance(last, bool) and math.isfinite(last):
             kept[repo] = {STATE_LAST_DREAM_AT: int(last)}
+            # A time ahead of now (clock skew) is not yet due, as the sweep reads it.
             if now - last >= interval:
                 due.append((1, float(last), index, repo))
         else:
@@ -130,20 +149,18 @@ def managed_repos(state_dir: str = GITOPS_STATE_DIR) -> list[str]:
     (copyProfileGitopsState, #7639), with no credential in a URL and no project
     repository. Three answers are told apart, so a shadow record never shows a
     false "nothing due":
-    - no mount (an operator without the copy) or an empty one (a pod started
-      before the first copy, which kubelet projects as only its `..data`
-      entries): ReposUnavailable, before gitops_workspace is called at all,
-      since with no mount it would fall back to kubectl;
+    - no mount (an operator without the copy): ReposUnavailable, before
+      gitops_workspace is called at all, since with no mount it would fall
+      back to kubectl;
     - a list the operator could not copy (its unusable sentinel), or any
       other refusal from gitops_workspace: ReposUnavailable;
-    - a parsed list, possibly empty: the list.
+    - a parsed list, possibly empty: the list. A mount with no managed_repos
+      key reads as empty, as gitops_workspace reads it: an install with no
+      repository registered, which the copy writes empty. A pod started before
+      the first copy reads the same, for at most one run.
     """
-    try:
-        entries = [name for name in os.listdir(state_dir) if not name.startswith(".")]
-    except OSError:
-        raise ReposUnavailable(f"no gitops state is mounted at {state_dir}") from None
-    if not entries:
-        raise ReposUnavailable(f"the gitops state at {state_dir} is empty: not copied yet")
+    if not os.path.isdir(state_dir):
+        raise ReposUnavailable(f"no gitops state is mounted at {state_dir}")
     if WORKER_REPORT_SCRIPTS not in sys.path:
         sys.path.insert(0, WORKER_REPORT_SCRIPTS)
     import gitops_workspace  # noqa: PLC0415 -- the worker image's, in the fleet-audit directory
@@ -181,22 +198,34 @@ class Store:
         self.client, self.stream, self.repo, self.run, self.errors = client, stream, repo, run, errors
 
     def current(self) -> dict | None:
-        """The state of the run `latest` names, or None when there is no `latest` or no such state."""
+        """The state of the run `latest` names, or None when there is no `latest` yet.
+
+        As feedback_prompt_row.py reads its own: only through `latest`, which only
+        this schedule's runs write, and a state that is gone, not JSON or another
+        version is an error, never a fresh start that would re-decide every
+        repository.
+        """
         rs = _report_status()
+        stamp = f"{rs.REPORT_WRITER_BUILTIN}:{self.stream}:"
         try:
-            run = self.client.latest_run(self.stream, self.repo)
-            if not run:
+            writer = self.client.latest_writer(self.stream, self.repo)
+            if writer is None:
                 return None
+            if not writer.startswith(stamp):
+                raise StoreError(f"latest was written by {writer!r}, not this schedule's run")
+            run = writer[len(stamp):]
             data = self.client.read_run_record(rs.STATE_RECORD_PREFIX, self.stream, self.repo, run)
-        except self.errors as exc:
-            raise StoreError(f"the store could not be read: {exc}") from None
+        except (*self.errors, ValueError) as exc:
+            raise StoreError(f"the state could not be read: {exc}") from None
         if data is None:
-            return None
+            raise StoreError(f"latest names {run}, whose state-{run} is gone")
         try:
-            state = json.loads(data)
-        except ValueError:
-            return None
-        return state if isinstance(state, dict) and state.get("v") == STATE_VERSION else None
+            state = json.loads(data.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            raise StoreError(f"state-{run} is not JSON") from None
+        if not isinstance(state, dict) or state.get("v") != STATE_VERSION:
+            raise StoreError(f"state-{run} is not a version-{STATE_VERSION} state")
+        return state
 
     def save(self, state: dict, now: datetime) -> None:
         """Ring entry, state, latest: in that order."""
@@ -252,6 +281,10 @@ def main(store_factory: Callable[[], Store] = open_store, repos_source: Callable
         # The live row, with the curator bus grant it needs, is a later release (#9951).
         _log("a live run needs the curator bus grant, which this release does not carry; refusing.")
         return 1
+    if (param(ENABLED_PARAM) or "").strip().lower() in ENABLED_FALSE:
+        out.write(SILENT + "\n")
+        out.flush()
+        return 0
     when = clock() if clock is not None else datetime.now(timezone.utc)
     try:
         repos = repos_source()

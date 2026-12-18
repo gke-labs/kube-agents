@@ -25,10 +25,12 @@ DAY = 24 * 3600
 
 class DecideTest(unittest.TestCase):
     def test_a_repository_never_dreamed_comes_first_in_list_order(self):
-        chosen, state = row.decide(None, ["acme/a", "acme/b"], NOW.timestamp(), DAY)
-        self.assertEqual(chosen, ["acme/a"])
-        self.assertEqual(state["repos"], {"acme/a": {"last_dream_at": int(NOW.timestamp())}})
-        self.assertEqual(state["selected"], ["acme/a"])
+        now = NOW.timestamp()
+        previous = {"v": 1, "repos": {"acme/old": {"last_dream_at": now - DAY - 999}}}
+        chosen, state = row.decide(previous, ["acme/old", "acme/a", "acme/b"], now, DAY)
+        self.assertEqual(chosen, ["acme/a", "acme/b", "acme/old"], "never-dreamed first, in list order")
+        self.assertEqual(state["repos"]["acme/a"], {"last_dream_at": int(now)})
+        self.assertEqual(state["selected"], chosen)
 
     def test_then_the_oldest_past_the_interval(self):
         now = NOW.timestamp()
@@ -36,8 +38,8 @@ class DecideTest(unittest.TestCase):
                                       "acme/b": {"last_dream_at": now - DAY - 500},
                                       "acme/c": {"last_dream_at": now - 60}}}
         chosen, state = row.decide(previous, ["acme/a", "acme/b", "acme/c"], now, DAY)
-        self.assertEqual(chosen, ["acme/b"])
-        self.assertEqual(state["repos"]["acme/a"]["last_dream_at"], int(now - DAY - 10), "an unchosen one keeps its time")
+        self.assertEqual(chosen, ["acme/b", "acme/a"], "oldest first; one inside the interval waits")
+        self.assertEqual(state["repos"]["acme/c"]["last_dream_at"], int(now - 60), "an unchosen one keeps its time")
 
     def test_nothing_is_due_inside_the_interval(self):
         now = NOW.timestamp()
@@ -54,14 +56,24 @@ class DecideTest(unittest.TestCase):
 
     def test_a_malformed_or_future_entry_reads_as_never_dreamed(self):
         now = NOW.timestamp()
-        for entry in ("x", {"last_dream_at": "yesterday"}, {"last_dream_at": True}, {"last_dream_at": now + 3600}):
+        for entry in ("x", {"last_dream_at": "yesterday"}, {"last_dream_at": True}):
             with self.subTest(entry=entry):
                 chosen, _ = row.decide({"v": 1, "repos": {"acme/a": entry}}, ["acme/a"], now, DAY)
                 self.assertEqual(chosen, ["acme/a"])
 
-    def test_at_most_one_repository_a_run(self):
-        chosen, _ = row.decide(None, [f"acme/r{i}" for i in range(5)], NOW.timestamp(), DAY)
-        self.assertEqual(len(chosen), row.MAX_REPOS_PER_RUN)
+    def test_at_most_the_hourly_cap_a_run(self):
+        chosen, _ = row.decide(None, [f"acme/r{i}" for i in range(10)], NOW.timestamp(), DAY)
+        self.assertEqual(chosen, [f"acme/r{i}" for i in range(6)])
+        self.assertEqual(row.MAX_REPOS_PER_RUN, 6, "six 10-minute Hermes ticks an hour, one repository each")
+
+    def test_a_future_time_is_not_yet_due_and_a_non_finite_one_is_never_dreamed(self):
+        now = NOW.timestamp()
+        chosen, state = row.decide({"v": 1, "repos": {"acme/a": {"last_dream_at": now + 3600}}}, ["acme/a"], now, DAY)
+        self.assertEqual(chosen, [])
+        for value in (float("-inf"), float("inf"), float("nan")):
+            with self.subTest(value=value):
+                chosen, _ = row.decide({"v": 1, "repos": {"acme/a": {"last_dream_at": value}}}, ["acme/a"], now, DAY)
+                self.assertEqual(chosen, ["acme/a"])
 
 
 class IntervalTest(unittest.TestCase):
@@ -72,13 +84,19 @@ class IntervalTest(unittest.TestCase):
         self.assertEqual(row.interval_seconds("500"), 168 * 3600)
         self.assertEqual(row.interval_seconds(" 12 "), 12 * 3600)
 
+    def test_the_off_values_are_the_hermes_sweeps(self):
+        source = (HERE / "github_scan_gate.py").read_text()
+        found = re.findall(r'^_FALSY_ENV_VALUES = frozenset\(\{([^}]*)\}\)', source, re.M)
+        self.assertEqual(len(found), 1)
+        self.assertEqual(set(re.findall(r'"([^"]+)"', found[0])), set(row.ENABLED_FALSE))
+
     def test_the_bounds_are_the_hermes_sweeps(self):
         # Read from github_scan_gate's source rather than imported: it is heavy to import.
         source = (HERE / "github_scan_gate.py").read_text()
         for name, value in (("DEFAULT_DREAM_INTERVAL_HOURS", row.DEFAULT_INTERVAL_HOURS),
                             ("MIN_DREAM_INTERVAL_HOURS", row.MIN_INTERVAL_HOURS),
                             ("MAX_DREAM_INTERVAL_HOURS", row.MAX_INTERVAL_HOURS),
-                            ("MAX_DREAM_REPOS_PER_TICK", row.MAX_REPOS_PER_RUN)):
+                            ("MAX_DREAM_REPOS_PER_TICK", row.HERMES_REPOS_PER_TICK)):
             with self.subTest(name=name):
                 self.assertEqual(re.findall(rf"^{name} = (\d+)$", source, re.M), [str(value)])
 
@@ -99,14 +117,27 @@ class ManagedReposTest(unittest.TestCase):
         self.addCleanup(path.stop)
 
     def test_no_mount_is_unavailable_and_never_reaches_gitops_workspace(self):
-        with mock.patch.object(subprocess, "run", side_effect=AssertionError("kubectl fallback")):
+        # Without the mount, gitops_workspace would fall back to kubectl: the
+        # script must decide before calling it, not let the fallback fail.
+        import gitops_workspace
+        with mock.patch.object(gitops_workspace, "get_managed_repos") as read, \
+                mock.patch.object(subprocess, "run") as run:
             with self.assertRaises(row.ReposUnavailable):
                 row.managed_repos(str(self.state))
+        read.assert_not_called()
+        run.assert_not_called()
 
-    def test_an_empty_mount_is_unavailable(self):
-        # What kubelet projects before the first copy: only its dot entries.
+    def test_an_empty_mount_is_nothing_managed(self):
+        # What kubelet projects for an empty copy (an install with no repository
+        # registered): only its dot entries. Known-empty, as gitops_workspace reads it.
         (self.state / "..2026_12_18").mkdir(parents=True)
         os.symlink("..2026_12_18", self.state / "..data")
+        with mock.patch.object(subprocess, "run", side_effect=AssertionError("kubectl fallback")):
+            self.assertEqual(row.managed_repos(str(self.state)), [])
+
+    def test_a_list_of_unserved_forges_only_is_unavailable(self):
+        self.state.mkdir()
+        (self.state / "managed_repos").write_text(json.dumps([{"type": "no-such-forge", "url": "https://x.example/a/b"}]))
         with self.assertRaises(row.ReposUnavailable):
             row.managed_repos(str(self.state))
 
@@ -127,6 +158,64 @@ class ManagedReposTest(unittest.TestCase):
         (self.state / "managed_repos").write_text(json.dumps(
             [{"type": "github", "url": "https://github.com/acme/infra"}]))
         self.assertEqual(row.managed_repos(str(self.state)), ["acme/infra"])
+
+
+class RealApiClient:
+    """Only BrokerReportStore's real method names: a call to any other fails."""
+
+    def __init__(self, writer=None, record=None):
+        self.writer, self.record, self.writes = writer, record, []
+
+    def latest_writer(self, stream, repo):
+        return self.writer
+
+    def read_run_record(self, prefix, stream, repo, run):
+        return self.record
+
+    def write_run(self, stream, repo, name, data):
+        self.writes.append(("ring", name))
+
+    def write_run_record(self, prefix, stream, repo, run, data):
+        self.writes.append(("state", run))
+
+    def write_latest(self, stream, repo, data):
+        self.writes.append(("latest",))
+
+
+class StoreTest(unittest.TestCase):
+    def setUp(self):
+        sys.path.insert(0, str(HERE.parent / "skills" / "fleet-audit" / "scripts"))
+        self.addCleanup(sys.path.remove, str(HERE.parent / "skills" / "fleet-audit" / "scripts"))
+        p = mock.patch.object(row, "WORKER_REPORT_SCRIPTS", str(HERE.parent / "skills" / "fleet-audit" / "scripts"))
+        p.start()
+        self.addCleanup(p.stop)
+        self.rs = row._report_status()
+        self.stamp = f"{self.rs.REPORT_WRITER_BUILTIN}:memory-dream-canary:"
+
+    def test_the_client_methods_used_exist_on_the_real_store(self):
+        for name in ("latest_writer", "read_run_record", "write_run", "write_run_record", "write_latest"):
+            self.assertTrue(callable(getattr(self.rs.BrokerReportStore, name, None)), name)
+
+    def test_no_latest_is_a_fresh_start(self):
+        self.assertIsNone(row.Store(RealApiClient(), "memory-dream-canary", "k", "r1").current())
+
+    def test_the_state_latest_names_is_read(self):
+        state = {"v": 1, "repos": {}, "selected": []}
+        client = RealApiClient(self.stamp + "r0", json.dumps(state).encode())
+        self.assertEqual(row.Store(client, "memory-dream-canary", "k", "r1").current(), state)
+
+    def test_a_damaged_state_is_an_error_never_a_fresh_start(self):
+        for writer, record in ((self.stamp + "r0", None), (self.stamp + "r0", b"not json"),
+                               (self.stamp + "r0", json.dumps({"v": 9}).encode()), ("someone-else:x:r0", b"{}")):
+            with self.subTest(writer=writer, record=record):
+                with self.assertRaises(row.StoreError):
+                    row.Store(RealApiClient(writer, record), "memory-dream-canary", "k", "r1").current()
+
+    def test_save_writes_ring_state_then_latest(self):
+        client = RealApiClient()
+        with mock.patch.dict(os.environ, {"KA_PARAM_DRY_RUN": "true"}):
+            row.Store(client, "memory-dream-canary", "k", "r1").save({"v": 1}, NOW)
+        self.assertEqual([w[0] for w in client.writes], ["ring", "state", "latest"])
 
 
 class FakeStore:
@@ -160,6 +249,27 @@ class MainTest(unittest.TestCase):
                 mock.patch("socket.socket", side_effect=AssertionError("opened a socket")):
             code, out, _ = self._run({"KA_PARAM_DRY_RUN": "true"})
         self.assertEqual((code, out), (0, "[SILENT]\n"), "the only output is the silent marker")
+
+    def test_dreams_turned_off_decide_nothing_and_write_nothing(self):
+        for value in ("false", "off", "disabled", "0"):
+            with self.subTest(value=value):
+                code, out, store = self._run({"KA_PARAM_DRY_RUN": "true", "KA_PARAM_ENABLED": value},
+                                             repos=lambda: self.fail("read the repos"))
+                self.assertEqual((code, out, store.saved), (0, "[SILENT]\n", []))
+
+    def test_a_canary_run_with_the_real_store_api_runs_no_curator_command(self):
+        # Through the real Store against a client with only the broker store's
+        # methods, with every process and socket failing.
+        client = RealApiClient()
+        store = row.Store(client, "memory-dream-canary", "k", "r1")
+        with mock.patch.object(row, "_report_status", return_value=mock.Mock(
+                REPORT_WRITER_BUILTIN="builtin", STATE_RECORD_PREFIX="state-", SHADOW_KEY="shadow")), \
+                mock.patch.object(subprocess, "run", side_effect=AssertionError("ran a process")), \
+                mock.patch.object(subprocess, "Popen", side_effect=AssertionError("ran a process")), \
+                mock.patch("socket.socket", side_effect=AssertionError("opened a socket")):
+            code, out, _ = self._run({"KA_PARAM_DRY_RUN": "true"}, store=store)
+        self.assertEqual((code, out), (0, "[SILENT]\n"))
+        self.assertEqual([w[0] for w in client.writes], ["ring", "state", "latest"])
 
     def test_a_live_run_is_refused_without_reading_or_writing(self):
         store = FakeStore()

@@ -64,6 +64,12 @@ func TestMemoryDreamParametersCarryTheSweepsInterval(t *testing.T) {
 		"set":           {agent: withEnv(corev1.EnvVar{Name: memoryDreamIntervalHoursEnv, Value: " 12 "}), want: "12"},
 		"malformed":     {agent: withEnv(corev1.EnvVar{Name: memoryDreamIntervalHoursEnv, Value: "daily"})},
 		"from a secret": {agent: withEnv(corev1.EnvVar{Name: memoryDreamIntervalHoursEnv, ValueFrom: &corev1.EnvVarSource{}})},
+		"the last entry wins, as in the container": {agent: withEnv(
+			corev1.EnvVar{Name: memoryDreamIntervalHoursEnv, Value: "6"},
+			corev1.EnvVar{Name: memoryDreamIntervalHoursEnv, Value: "48"}), want: "48"},
+		"a later valueFrom hides an earlier literal": {agent: withEnv(
+			corev1.EnvVar{Name: memoryDreamIntervalHoursEnv, Value: "6"},
+			corev1.EnvVar{Name: memoryDreamIntervalHoursEnv, ValueFrom: &corev1.EnvVarSource{}})},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -72,6 +78,19 @@ func TestMemoryDreamParametersCarryTheSweepsInterval(t *testing.T) {
 				t.Fatalf("interval_hours = %q, want %q", got, c.want)
 			}
 		})
+	}
+}
+
+// TestMemoryDreamIsOffWhereTheSweepIsOff: DECISION_MEMORY_DREAM's off values
+// (github_scan_gate.py _FALSY_ENV_VALUES) turn the canary off too; any other
+// value, or none, leaves it on.
+func TestMemoryDreamIsOffWhereTheSweepIsOff(t *testing.T) {
+	for value, want := range map[string]string{"false": "false", " OFF ": "false", "disabled": "false", "0": "false", "no": "false", "true": "", "yes": "", "": ""} {
+		agent := &agentv1alpha1.PlatformAgent{Spec: agentv1alpha1.PlatformAgentSpec{Deployment: &agentv1alpha1.DeploymentSpec{
+			Env: []corev1.EnvVar{{Name: memoryDreamEnabledEnv, Value: value}}}}}
+		if got := memoryDreamParameters(agent)[memoryDreamEnabledParameter]; got != want {
+			t.Errorf("DECISION_MEMORY_DREAM=%q: enabled = %q, want %q", value, got, want)
+		}
 	}
 }
 

@@ -2066,7 +2066,8 @@ image, built from `agents/helpers/persona`, which grants no tools and has no
 skills. It takes no target cluster; its parameters are the persona's fixed
 set of non-target inputs helper schedules pass (`dry_run`, `namespace`,
 `management_project`, `min_age_minutes`, leeway-watch's thresholds, and
-feedback-prompt's `installed_at`, `enabled` and `delay`), all optional. `profiles.helpers.{description,persona.image,harness,allowedTiers,lifecycle,concurrency,resources}`
+feedback-prompt's `installed_at`, `enabled` and `delay`, and memory-dream's
+`interval_hours`), all optional. `profiles.helpers.{description,persona.image,harness,allowedTiers,lifecycle,concurrency,resources}`
 control its spec. Its one tier is `unattended`, the tier a helper schedule runs
 at. It always sets `scriptsOnly`, which isn't a value: the gateway refuses a
 prompt task on it (a chat turn, a model child, a schedule's prompt run).

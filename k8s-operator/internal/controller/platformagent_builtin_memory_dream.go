@@ -20,6 +20,8 @@ import (
 	"strconv"
 	"strings"
 
+	corev1 "k8s.io/api/core/v1"
+
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
 
@@ -32,9 +34,9 @@ import (
 // grant, replaces the sweep in a later release.
 const (
 	memoryDreamCanaryName = "memory-dream" + builtinCanarySuffix
-	// Hourly: the Hermes sweep looks every 10 minutes but dreams for at most
-	// one repository a pass, at most once a day each, so an hourly shadow
-	// pass sees the same decisions without the extra runs.
+	// Hourly, deciding for up to six repositories a run (memory_dream_row.py
+	// MAX_REPOS_PER_RUN): the Hermes sweep dreams for one a 10-minute tick, so
+	// the canary keeps the same throughput with a sixth of the runs.
 	memoryDreamSchedule = "23 * * * *"
 	memoryDreamScript   = "memory-dream"
 
@@ -43,6 +45,10 @@ const (
 	// DECISION_MEMORY_DREAM_INTERVAL_HOURS), read from the agent's
 	// spec.deployment.env so the canary decides on the interval the sweep uses.
 	memoryDreamIntervalHoursEnv = "DECISION_MEMORY_DREAM_INTERVAL_HOURS"
+	// The sweep's off switch (github_scan_gate.py DECISION_MEMORY_DREAM), carried
+	// as the persona's shared `enabled` parameter.
+	memoryDreamEnabledParameter = "enabled"
+	memoryDreamEnabledEnv       = "DECISION_MEMORY_DREAM"
 )
 
 func memoryDreamRow(agent *agentv1alpha1.PlatformAgent) builtinSchedule {
@@ -58,20 +64,37 @@ func memoryDreamRow(agent *agentv1alpha1.PlatformAgent) builtinSchedule {
 	}
 }
 
-// memoryDreamParameters carries the agent's dream interval when it sets one
-// that reads as a whole number; the script clamps it as the sweep does, and
-// leaves an unset or malformed one at the sweep's default.
+// memoryDreamParameters carries the agent's dream settings, read as the
+// container reads its env: the last entry of a name wins, and one whose last
+// entry is a valueFrom is left out (the script then takes its default).
+// interval_hours goes on only when it reads as a whole number; the script
+// clamps it as the sweep does. enabled is "false" when DECISION_MEMORY_DREAM
+// is one of the sweep's off values, so the canary is off where the sweep is.
 func memoryDreamParameters(agent *agentv1alpha1.PlatformAgent) map[string]string {
 	if agent.Spec.Deployment == nil {
 		return nil
 	}
-	for _, v := range agent.Spec.Deployment.Env {
-		if v.ValueFrom != nil || v.Name != memoryDreamIntervalHoursEnv {
-			continue
-		}
-		if hours, err := strconv.Atoi(strings.TrimSpace(v.Value)); err == nil {
-			return map[string]string{memoryDreamIntervalHoursParameter: strconv.Itoa(hours)}
+	last := map[string]*corev1.EnvVar{}
+	for i := range agent.Spec.Deployment.Env {
+		v := &agent.Spec.Deployment.Env[i]
+		if v.Name == memoryDreamIntervalHoursEnv || v.Name == memoryDreamEnabledEnv {
+			last[v.Name] = v
 		}
 	}
-	return nil
+	params := map[string]string{}
+	if v := last[memoryDreamIntervalHoursEnv]; v != nil && v.ValueFrom == nil {
+		if hours, err := strconv.Atoi(strings.TrimSpace(v.Value)); err == nil {
+			params[memoryDreamIntervalHoursParameter] = strconv.Itoa(hours)
+		}
+	}
+	if v := last[memoryDreamEnabledEnv]; v != nil && v.ValueFrom == nil {
+		switch strings.ToLower(strings.TrimSpace(v.Value)) {
+		case "0", "false", "no", "off", "disabled":
+			params[memoryDreamEnabledParameter] = "false"
+		}
+	}
+	if len(params) == 0 {
+		return nil
+	}
+	return params
 }
