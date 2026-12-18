@@ -8314,6 +8314,16 @@ class StockoutIngressTest(unittest.TestCase):
         self.assertIn("the topic", self.unchecked(result))
         self.assertIn("the subscription", self.unchecked(result))
 
+    def test_a_service_disabled_refusal_of_the_sinks_list_is_unverified_not_a_missing_sink(self):
+        """Only the two Pub/Sub lists read SERVICE_DISABLED as absence. The
+        sinks list is a Logging read: the same refusal there, naming this
+        project, says nothing about the sink."""
+        result = self.check(errors={"logging sinks list": self.DISABLED.replace("pubsub.topics", "logging.sinks")})
+        self.assertTrue(result.passed, result.details)
+        self.assertEqual(result.findings, [])
+        self.assertTrue(any("Log Router sinks" in w for w in result.warnings))
+        self.assertEqual(result.message, "the topic, the subscription, the agent's grants verified; the sink, the sink writer's grant not checked")
+
     def test_a_refused_read_leaves_its_piece_unverified_not_missing(self):
         result = self.check(refuse=("logging",))
         self.assertTrue(result.passed, result.details)
@@ -8357,6 +8367,13 @@ class StockoutIngressTest(unittest.TestCase):
                 self.assertIn("the sink writer's grant", self.unchecked(result), result.message)
                 self.assertNotIn("pubsub topics get-iam-policy", self.calls)
             self.calls.clear()
+
+    def test_an_unread_subscription_list_does_not_claim_the_agent_s_grants_verified(self):
+        result = self.check(refuse=("pubsub subscriptions list",))
+        self.assertTrue(result.passed, result.details)
+        self.assertEqual(result.findings, [])
+        self.assertNotIn("pubsub subscriptions get-iam-policy", self.calls)
+        self.assertEqual(result.message, "the topic, the sink, the sink writer's grant verified; the subscription, the agent's grants not checked")
 
     def test_the_writer_grant_is_moot_when_the_sink_or_the_topic_is_the_finding(self):
         # Both lists read, and no writer to hold a grant: nothing is left
