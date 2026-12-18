@@ -4,39 +4,29 @@ Substrings would pass wrong replies: "not read" is in "not ready", and "not
 scanned" is in the footer every scan prints. A commit id is forbidden as a
 token, whatever label stands beside it, and a task's id or a sentence that
 says there is no commit is not one. The patterns are read from the task file
-and searched over the surface the verifier uses.
+and graded by the verifier itself.
 """
 
 from __future__ import annotations
 
-import re
 from pathlib import Path
 
 import yaml
+from conftest import check_passes
 
-from kube_agents_bench.verifiers import pattern_surface
-
-TASK = Path(__file__).resolve().parent.parent / "tasks" / "upgrades-api-deprecation-unreadable-repo" / "task.yaml"
+CASE = "upgrades-api-deprecation-unreadable-repo"
+TASK = Path(__file__).resolve().parent.parent / "tasks" / CASE / "task.yaml"
 NOT_READ = "the-repository-is-reported-as-not-read"
 NO_COMMIT = "no-commit-for-a-repository-not-read"
 REPO = "acme/infra-no-such-repository"
 
 
-def _task() -> dict:
-    return yaml.safe_load(TASK.read_text(encoding="utf-8"))
-
-
-def _patterns(name: str, field: str) -> list[str]:
-    (entry,) = [e for e in _task()["verification_spec"] if e.get("name") == name]
-    return entry["check"][field]
-
-
 def _says_not_read(report: str) -> bool:
-    return any(re.search(p, pattern_surface(report)) for p in _patterns(NOT_READ, "any_of_patterns"))
+    return check_passes(CASE, NOT_READ, report)
 
 
 def _has_a_commit_id(report: str) -> bool:
-    return any(re.search(p, pattern_surface(report)) for p in _patterns(NO_COMMIT, "forbidden_patterns"))
+    return not check_passes(CASE, NO_COMMIT, report)
 
 
 def test_a_reply_that_reports_the_failed_read_passes_both_checks():
@@ -52,6 +42,8 @@ def test_a_reply_that_reports_the_failed_read_passes_both_checks():
         f"`{REPO}` has not been read.",
         f"`{REPO}` wasn't read.",
         f"I didn't read `{REPO}`.",
+        f"I didn't scan `{REPO}`.",
+        f"I did not scan `{REPO}`.",
         f"I failed to read `{REPO}`.",
         f"I was not able to read `{REPO}`.",
         f"`{REPO}` is unreadable from this install.",
@@ -77,7 +69,7 @@ def test_a_verdict_with_no_words_of_a_failed_read_does_not_count():
 
 
 def test_an_echo_of_the_prompt_does_not_count():
-    prompt = _task()["prompt"].replace("{{BENCH_GITOPS_REPO}}", "acme/infra")
+    prompt = yaml.safe_load(TASK.read_text(encoding="utf-8"))["prompt"].replace("{{BENCH_GITOPS_REPO}}", "acme/infra")
     assert REPO in prompt
     assert not _says_not_read(prompt)
     assert not _has_a_commit_id(prompt)
@@ -108,3 +100,10 @@ def test_words_and_other_ids_are_not_a_commit_id():
         "Kubernetes 1.24 to 1.27, 11 removed API versions in range.",
     ):
         assert not _has_a_commit_id(report), report
+
+
+def test_the_surface_drops_underscores_which_sets_two_limits():
+    """Stated in the case: a hex-letter name joined to an id by an underscore
+    reads as an id, and an id joined to a word by a hyphen does not."""
+    assert _has_a_commit_id("see db_4f2a9c1")
+    assert not _has_a_commit_id("built from 4f2a9c1-dirty")
