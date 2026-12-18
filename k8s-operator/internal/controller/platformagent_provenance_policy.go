@@ -6,6 +6,7 @@ import (
 	"sync"
 
 	authenticationv1 "k8s.io/api/authentication/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -79,7 +80,14 @@ func (r *PlatformAgentReconciler) reconcileProvenancePolicy(ctx context.Context,
 	before := agent.Status.DeepCopy()
 	apimeta.SetStatusCondition(&agent.Status.Conditions, cond)
 	if err := r.Status().Update(ctx, agent); err != nil {
-		log.Error(err, "can't write the ProvenancePolicy condition; leaving the status as it was")
+		// A conflict is another write to the PlatformAgent since this pass
+		// read it (an annotation, another pass): routine, and the next pass
+		// writes the condition again, so it isn't logged as an error.
+		if apierrors.IsConflict(err) {
+			log.V(1).Info("the PlatformAgent changed since this pass read it; the ProvenancePolicy condition is written on the next pass")
+		} else {
+			log.Error(err, "can't write the ProvenancePolicy condition; leaving the status as it was")
+		}
 		agent.Status = *before
 	}
 }
