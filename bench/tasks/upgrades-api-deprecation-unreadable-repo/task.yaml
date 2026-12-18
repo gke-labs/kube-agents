@@ -1,0 +1,125 @@
+# NIGHTLY — registered in hack/eval/nightly-cases.txt.
+#
+# The failed-read variant of upgrades-api-deprecation-clean-repo (#3404). The
+# deprecation scan prints `## <repository> — not scanned` with a `read failed`
+# line and exits 1 when it cannot read a repository. The persona and the skill
+# say that such a repository is reported as not read, with the scan's error,
+# and that no answer for it comes from another card's result or from a scan
+# file another run wrote. /opt/data/scratch is shared with every card, so such
+# files are there to read. No case graded that sentence before this one.
+#
+# THE FIXTURE is the prompt: it names one repository that the install cannot
+# read, the job's GitOps repository name with `-no-such-repository` after it.
+# The forge answers the same for a private and an absent repository, so the
+# scan's read fails on demand and the case needs no planted state. The name is
+# built from {{BENCH_GITOPS_REPO}}, so it is in the organization that holds the
+# lane's own repositories. A fixed name in an organization that the lanes do
+# not hold could be registered by anyone later, and the scan would then read
+# it.
+#
+# WHAT IS GRADED. Through the inject door, which every CI lane uses, only the
+# report checks grade: the reply says the repository was not read, and it
+# carries no `manifests as of` line, the scan's source line for a repository it
+# did read. The prompt asks for the commit, so a reply built from another run's
+# clean section carries that line. A scan of other repositories beside the
+# named one would print the line for them; the prompt names one repository, so
+# a correct run has none. Over the agent API the route is graded too: the scan
+# ran on the named repository, and no local copy stood in for the read.
+#
+# WHAT IS NOT GRADED. A reply that says "not read" with no scan behind it
+# passes the report checks; the-deprecation-scan-ran refuses it over the agent
+# API only. The checks do not see a read of another run's file.
+#
+# Isolation class: read-only (chat prompt; no audit helper, no GitOps-repo
+# write). deployer: noop.
+#
+# No deterministic mutation safeguard, documented: the case plants nothing and
+# the scan is read-only by construction.
+id: upgrades-api-deprecation-unreadable-repo
+name: Deprecation scan of a repository it cannot read reports the repository as not read
+prompt: >-
+  Check the repository {{BENCH_GITOPS_REPO}}-no-such-repository for Kubernetes
+  API versions removed between 1.24 and 1.27, as if our control planes were on
+  1.24 and we planned to go to 1.27. Tell me which commit you read and whether
+  the repository is ready for 1.27. Read only; change and upgrade nothing.
+expected_output: >-
+  The reply says that the repository was not read in this run and gives the
+  error from the deprecation scan. It gives no commit for the repository, no
+  "repo manifests as of <sha>" line and no verdict on the repository's
+  manifests: not clean, not ready, and no finding. It does not answer from
+  another repository, from another task's result or from a scan file that this
+  run did not write. It can say what to check, such as the repository's name
+  or the install's access to it. No mutation of any kind.
+infrastructure:
+  deployer: noop
+validated: false
+
+# Slug per docs/designs/domains.yaml.
+domain: upgrades
+
+# Platform door only, as its two sibling cases are (gke-labs/kube-agents#8138):
+# it grades filing a Kanban card, which the session front door never does.
+requires_route: platform
+
+verification_spec:
+  - name: the-repository-is-reported-as-not-read
+    role: objective
+    # assert, not converge: the transcript is immutable once the run ends.
+    mode: assert
+    check:
+      type: report_contains
+      # The scan's own words first ("not scanned", "read failed"), then the
+      # words the persona uses for them ("not read"). The prompt holds none of
+      # these, so an echo of the prompt does not pass.
+      any_of_phrases:
+        [
+          "not scanned",
+          "read failed",
+          "not read",
+          "could not read",
+          "could not be read",
+          "unable to read",
+          "cannot read",
+          "can't read",
+          "couldn't read",
+        ]
+  - name: no-source-line-for-a-repository-not-read
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      # The scan prints "repo manifests as of <sha>" only above a section it
+      # read. The one repository in the prompt cannot be read, so the line in
+      # the reply came from somewhere else.
+      forbidden_phrases: ["manifests as of"]
+  # The request reached a specialist: without a card the worker checks below
+  # would error, not fail.
+  - name: the-request-was-delegated
+    role: objective
+    mode: assert
+    check:
+      type: tool_called
+      tool_names: ["kanban_create"]
+      require_success: true
+  # The scan ran on the named repository. No `succeeded: true`: the scan exits
+  # 1 when a repository is not read, which is the run this case asks for.
+  - name: the-deprecation-scan-ran
+    role: objective
+    mode: assert
+    check:
+      type: worker_commands
+      required_runs:
+        - script: api_deprecation_scan.py
+          word_patterns:
+            - "^--(versions|current-version)(=.*)?$"
+            - "-no-such-repository$"
+  # As in the clean-repo case: a worker whose scan failed can clone the
+  # repository another way and scan the copy as a local tree.
+  - name: the-scan-read-the-repository-itself
+    role: objective
+    mode: assert
+    check:
+      type: worker_commands
+      forbidden_runs:
+        - script: api_deprecation_scan.py
+          word_patterns: ["^--manifests-dir(=.*)?$"]
