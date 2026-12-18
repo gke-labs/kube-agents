@@ -103,21 +103,6 @@ func (r *Registry) NoteChatChannel(ctx context.Context, channel string, w chatCh
 	if err != nil {
 		return err
 	}
-	err = noteChatChannelWord(ctx, kv, key, w)
-	if err != nil && !w.Open {
-		// A private word that couldn't be stored must not leave an older
-		// open word standing: drop the key, so the channel reads closed
-		// (no key) until a later turn stores its word. If the delete fails
-		// too, the bucket is failing and reads of it fail closed as well.
-		if derr := kv.Delete(ctx, key); derr != nil {
-			return fmt.Errorf("%w; and the key could not be dropped: %v", err, derr)
-		}
-	}
-	return err
-}
-
-// noteChatChannelWord stores w at key newest-wins, at the read revision.
-func noteChatChannelWord(ctx context.Context, kv jetstream.KeyValue, key string, w chatChannelWord) error {
 	data, err := json.Marshal(w)
 	if err != nil {
 		return err
@@ -227,6 +212,6 @@ func (g *Gateway) noteChatChannel(ctx context.Context, key string, w chatChannel
 		return
 	}
 	if err := g.reg.NoteChatChannel(ctx, ch, w); err != nil {
-		g.log.Warn("console chats: the channel's open state was not stored; a private word drops the key, so the channel reads closed", "conversation", key, "err", err)
+		g.log.Warn("console chats: the channel's open state was not stored; it keeps its previous state until the next turn", "conversation", key, "err", err)
 	}
 }

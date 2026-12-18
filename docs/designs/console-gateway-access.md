@@ -1216,14 +1216,14 @@ What a reviewer should weigh, stated without softening:
    `ts`, a Google Chat `createTime`; the gateway's clock where there is none) winning, with a
    conditional write retried a few times on a conflict; a tie reads private. So a turn in a new
    thread of a channel made private hides every older thread's title, and a turn delivered late
-   reopens nothing. A write that fails is logged and the turn goes on; a private word that
-   can't be stored drops the key, so the channel reads closed until its next turn. `/new` and the idle prune delete a thread's record and never
+   reopens nothing. A write that fails is logged and the turn goes on; the channel keeps its
+   stored state until its next turn. `/new` and the idle prune delete a thread's record and never
    the channel's key, so removing the thread that saw the channel private reopens nothing. The
    hour's first direct-aggregate write per platform also deletes that platform's channel keys
    whose state is older than four session TTLs (28 days at the default), which only closes the
    channel until its next turn. A read takes the keys of the channels on its page. A thread is
    titled only while its channel's key says open and no thread of the channel with no channel
-   mark was active, and no thread saw the channel private, after the key's time: a gateway rolled back past this change writes no key and
+   mark was active after the key's time: a gateway rolled back past this change writes no key and
    rewrites a record without its marks, and that thread's turn may have seen the channel made
    private. No key, or a key that can't be read or decoded, reads closed. After the upgrade every
    channel is untitled until its next turn writes its key. A rolled-back gateway ignores the keys

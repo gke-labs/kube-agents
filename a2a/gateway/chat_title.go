@@ -118,27 +118,15 @@ func chatChannelOf(key string) string {
 func chatChannelUnmarked(recs []*SessionRecord) map[string]time.Time {
 	out := map[string]time.Time{}
 	for _, rec := range recs {
-		if rec == nil {
+		if rec == nil || rec.Channel {
 			continue
 		}
 		ch := chatChannelOf(rec.Key)
 		if ch == "" {
 			continue
 		}
-		// A record with no channel marks (stripped by an older gateway)
-		// closes the channel from its last activity. A record that saw the
-		// channel private closes it from when it did: the second gate,
-		// should the channel's key still hold an older open word because
-		// the private word's write and the key's drop both failed.
-		at := time.Time{}
-		switch {
-		case !rec.Channel:
-			at = rec.LastActivity
-		case !rec.Open:
-			at = rec.OpenAt
-		}
-		if at.After(out[ch]) {
-			out[ch] = at
+		if rec.LastActivity.After(out[ch]) {
+			out[ch] = rec.LastActivity
 		}
 	}
 	return out
