@@ -32,6 +32,7 @@ GO_LIST_PATHS_OPEN = "var fleetShapeListPaths = []fleetShapeListPath{"
 GO_LIST_PATHS_CLOSE = "}"
 GO_DESCRIBE_FIELDS_OPEN = "var describeClusterFields = []googleapi.Field{"
 GO_MASTER_AUTH_FIELD_PREFIX = "masterAuth/"
+GO_NODE_POOL_FIELD_PREFIX = "nodePools/"
 GO_COMMENT = re.compile(r"//.*$", re.MULTILINE)
 # One struct literal and its trailing comma; the fields inside are split on
 # commas, which no field value here carries.
@@ -219,11 +220,12 @@ class FleetShapeCountListParity(unittest.TestCase):
             go_fields.add(match.group(1))
         broker_fields = set(watcher_policy.CLUSTER_FIELDS) | {
             f"{GO_MASTER_AUTH_FIELD_PREFIX}{name}" for name in watcher_policy.CLUSTER_MASTER_AUTH_FIELDS
-        }
+        } | {f"{GO_NODE_POOL_FIELD_PREFIX}{name}" for name in watcher_policy.CLUSTER_NODE_POOL_FIELDS}
         self.assertEqual(
             go_fields,
             broker_fields,
-            "endpoint.go describeClusterFields drifted from watcher_policy CLUSTER_FIELDS + CLUSTER_MASTER_AUTH_FIELDS",
+            "endpoint.go describeClusterFields drifted from watcher_policy CLUSTER_FIELDS + "
+            "CLUSTER_MASTER_AUTH_FIELDS + CLUSTER_NODE_POOL_FIELDS",
         )
 
 
