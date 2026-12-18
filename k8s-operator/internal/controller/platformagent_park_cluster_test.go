@@ -599,3 +599,60 @@ func TestTheNamespaceParkMessageNamesAClusterPark(t *testing.T) {
 		t.Errorf("with the namespace's oldest parked in the cluster: %q", msg)
 	}
 }
+
+// warmPool is a warm-pool Deployment of agent's in its profile namespace, as
+// the pool render leaves it: no owner reference, the agent's labels and the
+// worker component, and one running pod.
+func warmPool(agent *agentv1alpha1.PlatformAgent, name string, replicas int32) (*appsv1.Deployment, *corev1.Pod) {
+	d := ownedDeployment(agent, name, replicas)
+	d.Namespace, d.OwnerReferences = profileNamespaceName(agent), nil
+	d.Labels = a2aLabels(agent, agentProfileWorkerComponent)
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name + "-abc", Namespace: d.Namespace, Labels: d.Spec.Selector.MatchLabels}}
+	return d, pod
+}
+
+// A cluster park scales the parked agent's warm pools in its profile
+// namespace to zero, and its RBAC stays until their pods are gone too: the
+// workers hold bus and broker credentials. A pool there without its labels,
+// and the active agent's pool in its own profile namespace, keep their
+// replicas.
+func TestAClusterParkScalesItsWarmPoolsAndWaitsForTheirPods(t *testing.T) {
+	older, newer := clusterParkPair("team-b")
+	mine, theirs := clusterParkObjectsOf(newer, 1), clusterParkObjectsOf(older, 1)
+	pool, poolPod := warmPool(newer, "test-agent-pool-helpers", 2)
+	activePool, activePoolPod := warmPool(older, "test-agent-pool-helpers", 3)
+	stranger, _ := warmPool(newer, "someone-elses-pool", 1)
+	stranger.Labels = map[string]string{a2aComponentLabel: agentProfileWorkerComponent}
+	objs := append([]client.Object{older, pool, poolPod, activePool, activePoolPod, stranger}, append(mine.all(), theirs.all()...)...)
+	r, cl := newSplitReconciler(t, newer, objs...)
+	activeBefore := resourceVersions(t, cl, append(theirs.all(), activePool, activePoolPod))
+	if err := cl.Delete(context.Background(), mine.pod); err != nil {
+		t.Fatal(err)
+	}
+	windDownPasses(t, r, newer, 2)
+	if n, _ := deploymentReplicas(t, cl, pool.Namespace, pool.Name); n != 0 {
+		t.Errorf("the parked agent's warm pool is at %d replicas, want 0", n)
+	}
+	if n, _ := deploymentReplicas(t, cl, stranger.Namespace, stranger.Name); n != 1 {
+		t.Errorf("a pool without the parked agent's labels was scaled to %d", n)
+	}
+	for _, obj := range mine.rbac() {
+		if !objectExists(t, cl, obj) {
+			t.Errorf("the parked agent's %T %s went while a warm-pool pod was still running", obj, obj.GetName())
+		}
+	}
+	if c := readyOf(t, cl, newer); c == nil || !strings.Contains(c.Message, "1 of its pods are still terminating") {
+		t.Errorf("Ready = %+v, want the warm-pool pod counted as still terminating", c)
+	}
+
+	if err := cl.Delete(context.Background(), poolPod); err != nil {
+		t.Fatal(err)
+	}
+	windDownPasses(t, r, newer, 1)
+	for _, obj := range mine.rbac() {
+		if objectExists(t, cl, obj) {
+			t.Errorf("the parked agent's %T %s is still there once its warm pool is gone", obj, obj.GetName())
+		}
+	}
+	assertUntouched(t, cl, append(theirs.all(), activePool, activePoolPod), activeBefore)
+}

@@ -2468,8 +2468,9 @@ Deleting the active agent promotes the next oldest one in the namespace: its nex
 
 `AnotherPlatformAgentInCluster` means an older PlatformAgent exists in another namespace. One PlatformAgent per cluster is supported. The cluster's oldest one (the earliest `metadata.creationTimestamp`, then the lowest namespace/name) is the active agent. A newer one that is the oldest in its own namespace is parked under this reason; one beside an older agent in its namespace is parked under `AnotherPlatformAgentInNamespace` instead. A parked agent:
 
-- renders nothing new and, a minute after it is parked, scales its Deployments and StatefulSets to zero and deletes its Jobs;
-- once its pods are gone, removes its RBAC, and keeps its namespace's network fences and its profile quota (a park beside an older agent in the same namespace removes those too, because that agent's fences cover the shared namespace);
+- renders nothing new and, a minute after it is parked, scales its Deployments and StatefulSets and its warm pools in its profile namespace to zero, and deletes its Jobs;
+- once its pods are gone, its warm pools' pods included, removes its RBAC;
+- keeps its namespace's network fences and its profile quota: only its workloads and RBAC go. A park beside an older agent in the same namespace removes those too, because that agent's fences cover the shared namespace;
 - binds no AgentProfile and fires no AgentSchedule in its namespace;
 - stays parked while the active agent is being deleted, and the message names the finalizers it waits on.
 

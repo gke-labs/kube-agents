@@ -22,7 +22,9 @@ import (
 	"fmt"
 	"strings"
 
+	appsv1 "k8s.io/api/apps/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
@@ -61,13 +63,14 @@ func (r *PlatformAgentReconciler) parkInCluster(ctx context.Context, agent, acti
 
 // parkedInClusterHolds is what a PlatformAgent parked in the cluster does
 // with what it already runs, as its status says it.
-const parkedInClusterHolds = "this one renders nothing new and scales what it already runs to zero; once its pods are gone its RBAC is removed, and its namespace keeps its network fences and profile quota"
+const parkedInClusterHolds = "this one renders nothing new and scales what it already runs to zero, its warm pools included; once their pods are gone its RBAC is removed, and its namespace keeps its network fences and profile quota"
 
 // holdParkedInCluster winds down a PlatformAgent parked by an older one in
 // another namespace, as a park in its own namespace does (parkIfNotActive):
 // after parkSettle from the first pass that found it parked, it scales its
 // Deployments and StatefulSets to zero and deletes its Jobs and bus migration
-// pods (windDownParkedAgent), and once their pods are gone it removes its RBAC
+// pods (windDownParkedAgent), scales its warm pools in its profile namespace
+// to zero (windDownParkedProfilePools), and once their pods are gone it removes its RBAC
 // (removeParkedAgentRBAC). others are the agents parked behind it in its own
 // namespace, for the shared-name guard (parkedAgentMayTouch). It returns how
 // many of its pods are left.
@@ -96,6 +99,11 @@ func (r *PlatformAgentReconciler) holdParkedInCluster(ctx context.Context, agent
 	if err != nil {
 		return ctrl.Result{}, 0, errors.Join(err, guardErr)
 	}
+	poolPods, err := r.windDownParkedProfilePools(ctx, agent)
+	if err != nil {
+		return ctrl.Result{}, 0, errors.Join(err, guardErr)
+	}
+	podsLeft += poolPods
 	if podsLeft > 0 {
 		return ctrl.Result{RequeueAfter: parkWindDownRequeue}, podsLeft, guardErr
 	}
@@ -103,6 +111,39 @@ func (r *PlatformAgentReconciler) holdParkedInCluster(ctx context.Context, agent
 		return ctrl.Result{}, 0, errors.Join(err, guardErr)
 	}
 	return ctrl.Result{RequeueAfter: parkRequeue}, 0, guardErr
+}
+
+// windDownParkedProfilePools scales a cluster-parked agent's warm pools to
+// zero and returns how many of their pods are left. The pools are Deployments
+// in its profile namespace with no owner reference (another namespace from the
+// agent's), so each is matched by this agent's labels and the worker
+// component (agentLabelsMarkComponent), as deleteProfilePoolsExcept does.
+// The workers hold bus and broker credentials, so their pods count toward
+// the wind-down: the agent's RBAC stays until they are gone. Read uncached:
+// the profile namespace's Deployments aren't in the manager's cache.
+func (r *PlatformAgentReconciler) windDownParkedProfilePools(ctx context.Context, agent *agentv1alpha1.PlatformAgent) (int, error) {
+	profileNS := profileNamespaceName(agent)
+	var pools appsv1.DeploymentList
+	if err := r.a2aReader().List(ctx, &pools, client.InNamespace(profileNS),
+		client.MatchingLabels{a2aComponentLabel: agentProfileWorkerComponent}); err != nil {
+		return 0, fmt.Errorf("list the warm pools of parked PlatformAgent %s/%s: %w", agent.Namespace, agent.Name, err)
+	}
+	pods := 0
+	for i := range pools.Items {
+		pool := &pools.Items[i]
+		if !agentLabelsMarkComponent(pool, agent, agentProfileWorkerComponent) {
+			continue
+		}
+		if err := r.scaleToZero(ctx, pool, pool.Spec.Replicas); err != nil {
+			return 0, err
+		}
+		n, err := r.podsSelectedBy(ctx, profileNS, pool.Spec.Selector)
+		if err != nil {
+			return 0, err
+		}
+		pods += n
+	}
+	return pods, nil
 }
 
 // parkedInClusterMessage says which agent is active and what this one does,
