@@ -1920,7 +1920,9 @@ TOOL_EXECUTION_AUDIT_EVENT = "tool_execution_audit"
 # says the read was forwarded, and the upstream's HTTP status is beside it.
 # The version-control route, the MCP relay, the audit-report store and the
 # schedule tool's route use them too, each for its own outcomes
-# (VCS_AUDIT_STATUSES, `audit_report_audit_status`, SCHEDULE_AUDIT_REFUSAL_RULES).
+# (VCS_AUDIT_STATUSES, `audit_report_audit_status`, SCHEDULE_AUDIT_REFUSAL_RULES),
+# and the refusal line of a task credential's route list is `blocked`
+# (ROUTE_POLICY_AUDIT_TOOL).
 AUDIT_STATUS_STARTED = "started"
 AUDIT_STATUS_COMPLETED = "completed"
 AUDIT_STATUS_BLOCKED = "blocked"
@@ -1949,15 +1951,22 @@ AUDIT_STATUS_BUSY = "busy"
 # started, the trigger's name and its origin. Each value is a claim of the
 # caller's verified task credential, never a value of the request. The exec
 # route, the Cloud API relay, the version-control route, the MCP relay, the
-# audit-report store and the schedule tool's route write them. A caller with
-# no task gets none: one with no credential, and one whose credential is
-# claims-only, which ProfileTaskGate.admit admits as no task.
+# audit-report store, the schedule tool's route and the findings read routes
+# write them, and so does the refusal line of a task credential's route list.
+# A caller with no task gets none: one with no credential, and one whose
+# credential is claims-only, which ProfileTaskGate.admit admits as no task.
 TASK_AUDIT_TASK_KEY = "task"
 TASK_AUDIT_CREDENTIAL_ID_KEY = "jti"
 TASK_AUDIT_PROFILE_KEY = "profile"
 TASK_AUDIT_TIER_KEY = "tier"
 TASK_AUDIT_TRIGGER_KEY = "trigger"
 TASK_AUDIT_TRIGGER_ORIGIN_KEY = "triggerOrigin"
+# The end of the line of a request that stalled before its response
+# (`_log_socket_timeout`), for a caller with a verified task: the
+# task, under the name it has in an audit record. A log line, and no record.
+# The task is the last word of the line; the request line before it is caller
+# text.
+STALLED_REQUEST_TASK_SUFFIX = f" {TASK_AUDIT_TASK_KEY}=%s"
 # The version-control route's audit vocabulary: one record for each request,
 # written after the dispatch answered. The tool is one fixed word, the
 # subcommand is the verb's label (`_vcs_verb_label`), and the status is the
@@ -1991,6 +2000,11 @@ SCHEDULE_AUDIT_TOOL = "schedule"
 SCHEDULE_AUDIT_REFUSAL_RULES = frozenset(
     {schedule_tool.RULE_NOT_AVAILABLE, schedule_tool.RULE_TOOL, schedule_tool.RULE_METHOD, schedule_tool.RULE_UNREADABLE}
 )
+# The audit vocabulary of a request that the route list of a verified task
+# credential refuses (`_admit_task`): the tool is one fixed word, and the
+# subcommand is LABEL_OTHER, since the request reaches no route. The record is
+# `blocked` and names the rule of the list.
+ROUTE_POLICY_AUDIT_TOOL = "route-policy"
 # The broker's record of a profile task's version-control write: one log line
 # for each write verb of PROFILE_PERMIT_GATED_VCS_VERBS that succeeds, with these
 # fields in its `audit` mapping (`profile_write_record`). It is a log line and
@@ -3492,7 +3506,9 @@ def vcs_snapshot_is_managed_only(role: str, verb: str) -> bool:
     for two roles: it refuses a ``snapshot`` whose source is outside the host
     table, and it sends the rest on the resolve path, where the project gate
     answers for a project repository (``project_read_refusal``) and the
-    managed list for each other one. The two roles are the curator, whose
+    managed list for each other one. It also hands the verb the roles that
+    it admits the caller for (``_held_snapshot_roles``), and the verb holds
+    its own role read to them. The two roles are the curator, whose
     rule this is, and the profile role. The answer is no for each other role,
     and for each other verb whatever the role, so a role-selected verb that is
     added later is not held by this answer. ``_validate_role_vcs_verbs`` asks
@@ -3970,8 +3986,8 @@ def findings_queue_write_canary_refusal(trigger: Any) -> str | None:
     passes a trigger that binds none); and a row for the stream in the table
     of streams that names the verb.
 
-    Nothing calls this yet. The broker has no route to the findings queue; the
-    change that adds the write route asks this ahead of the table of streams.
+    Nothing calls this yet. The broker has no write route to the findings queue;
+    the change that adds the write route asks this ahead of the table of streams.
     """
     name = getattr(trigger, "name", None)
     bound = getattr(trigger, "stream", "")
@@ -4387,13 +4403,26 @@ def session_kubectl_flag_refusal(role: str, argv: list[str]) -> str | None:
 # other names because ROUTE_ROLES spells it.
 AUDIT_REPORTS_PREFIX = "/v1/audit-reports"
 
+# The findings read routes (docs/designs/platform-as-profile-state-homes.md,
+# "How the broker holds a read"): the list route is this path exactly, and the
+# three other read routes are below it. Here because ROUTE_ROLES spells it.
+FINDINGS_PREFIX = "/v1/findings"
+
+
+def is_findings_path(path: str) -> bool:
+    """Whether the path part of ``path`` (the text in front of a query) is FINDINGS_PREFIX or below it."""
+    part = path.split("?", 1)[0]
+    return part == FINDINGS_PREFIX or part.startswith(FINDINGS_PREFIX + "/")
+
 
 # Which role each route demands. Checked by prefix, so the trailing slash on
 # the three families is load-bearing: without it "/v1/chatter" would match
-# "/v1/chat" and inherit its rule. AUDIT_REPORTS_PREFIX is the one entry with
-# neither a trailing slash nor an exact path: it names the stream list itself
-# and every path below it, so it matches on equality or on the prefix plus "/"
-# (_route_matches), and "/v1/audit-reportsx" is not one of its routes.
+# "/v1/chat" and inherit its rule. AUDIT_REPORTS_PREFIX is one of the two
+# entries with neither a trailing slash nor an exact path: it names the stream
+# list itself and every path below it, so it matches on equality or on the
+# prefix plus "/" (_route_matches), and "/v1/audit-reportsx" is not one of its
+# routes. FINDINGS_PREFIX is the other, matched the same way on the path part
+# of a request.
 #
 # A route absent from this table is reachable by any authenticated caller.
 # That is the right default for the two that are: /healthz, which the readiness
@@ -4458,8 +4487,9 @@ ROUTE_ROLES: tuple[tuple[str, tuple[str, ...]], ...] = (
     # here and falls back to four (broker_admission.sweep_width).
     (ADMISSION_PATH, (CALLER_ROLE_SHELL,)),
     # The profile role reaches this route, the MCP relay's profile set, the
-    # version-control routes (#4458), the audit-report store and the Cloud API
-    # relay's profile set: the watcher and Pub/Sub routes stay closed to it.
+    # version-control routes (#4458), the audit-report store, the findings
+    # read routes and the Cloud API relay's profile set: the watcher and
+    # Pub/Sub routes stay closed to it.
     # The scope role reaches it alone too (scope_policy).
     ("/v1/exec", (CALLER_ROLE_SHELL, CALLER_ROLE_SESSION, CALLER_ROLE_PROFILE, CALLER_ROLE_SCOPE)),
     # The feedback form verb: the sandbox's one way to file a report about
@@ -4500,6 +4530,12 @@ ROUTE_ROLES: tuple[tuple[str, tuple[str, ...]], ...] = (
     # itself, matched whole or with "/" after it (_route_matches), and the
     # handler answers 404 to anything REPORT_CREDENTIAL_ROUTES does not match.
     (AUDIT_REPORTS_PREFIX, (CALLER_ROLE_SHELL, CALLER_ROLE_PROFILE, CALLER_ROLE_A2A_REPORTS)),
+    # The findings read routes, relayed to the findings listener on the
+    # gateway pod. The profile role alone, and findings_read_permitted decides
+    # each read. No trailing slash: the list route is the prefix itself. The
+    # entry matches the path part of a request (_route_matches), so the list
+    # route with a query is under it too.
+    (FINDINGS_PREFIX, (CALLER_ROLE_PROFILE,)),
     # The watchers' Google calls: theirs alone. The Hermes container beside
     # them holds the chat token and cannot present this one.
     (watcher_policy.WATCHER_GCP_PREFIX, (CALLER_ROLE_WATCHER,)),
@@ -4657,12 +4693,16 @@ _validate_route_roles(ROUTE_ROLES)
 def _route_matches(path: str, prefix: str) -> bool:
     """Whether ``path`` is under the ROUTE_ROLES entry ``prefix``: a prefix match,
     except AUDIT_REPORTS_PREFIX, which matches itself and the paths below it,
-    and the schedule tool's route, which matches itself alone.
+    FINDINGS_PREFIX, which matches the same on the path part of a request (a
+    query is not read), and the schedule tool's route, which matches itself
+    alone.
 
     _validate_route_roles' shadowing check stays a plain prefix test: it is the
     stricter of the two, so an entry it passes is reachable under either."""
     if prefix == AUDIT_REPORTS_PREFIX:
         return path == prefix or path.startswith(prefix + "/")
+    if prefix == FINDINGS_PREFIX:
+        return is_findings_path(path)
     if prefix == schedule_tool.SCHEDULE_ROUTE:
         return schedule_tool.is_route(path)
     return path.startswith(prefix)
@@ -4805,7 +4845,9 @@ REPORT_STORE_KEY_SEGMENT = 4
 # refused on every route not listed here, by ``report_credential_permits``,
 # before any route runs; a route added to the broker later is refused to it
 # until it is added here by name. Matched whole against the raw request path:
-# no query string, no trailing slash, no extra segment.
+# no query string, no trailing slash, no extra segment. The findings read
+# routes are the one other list at the same gate (FINDINGS_READ_ROUTES, with
+# their own permit function).
 REPORT_CREDENTIAL_ROUTES: tuple[tuple[str, re.Pattern[str]], ...] = (
     # The streams the store holds, for report_status and report_query.
     ("GET", re.compile(AUDIT_REPORTS_PREFIX)),
@@ -5358,6 +5400,151 @@ def report_own_stream_read_refusal(
     return None
 
 
+# -- Who may read the findings queue ------------------------------------------
+#
+# docs/designs/platform-as-profile-state-homes.md, "How the broker holds a
+# read". The four read routes of the findings queue on FINDINGS_PREFIX, relayed
+# to the findings listener (findings_listener.py). They are a list of their
+# own with a permit function of their own, at the gate of a report credential
+# (_admit_task). No write route of the queue is here.
+
+# A publisher name, in the listener's segment form
+# (findings_listener.SEGMENT_RE): it has no "%" and no "/".
+_FINDINGS_PUBLISHER = r"[a-z0-9](?:[a-z0-9._-]{0,98}[a-z0-9])?"
+FINDINGS_LIST_ROUTE = FINDINGS_PREFIX
+FINDINGS_RANKED_ROUTE = f"{FINDINGS_PREFIX}/ranked"
+FINDINGS_ADDITIONS_ROUTE = f"{FINDINGS_PREFIX}/additions"
+FINDINGS_PUBLICATION_ROUTE = f"{FINDINGS_PREFIX}/publication"
+# Every (method, path) of a findings read, and nothing else. Matched whole
+# against the path part of a request: no trailing slash, no extra segment.
+FINDINGS_READ_ROUTES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("GET", re.compile(re.escape(FINDINGS_RANKED_ROUTE))),
+    ("GET", re.compile(re.escape(FINDINGS_LIST_ROUTE))),
+    ("GET", re.compile(re.escape(FINDINGS_ADDITIONS_ROUTE))),
+    ("GET", re.compile(f"{re.escape(FINDINGS_PUBLICATION_ROUTE)}/{_FINDINGS_PUBLISHER}")),
+)
+# The audit vocabulary of a findings read: the tool is one fixed word, and the
+# subcommand is the word of the read route, in the order of
+# FINDINGS_READ_ROUTES, else LABEL_OTHER (`findings_read_audit_subcommand`).
+# The status comes from the HTTP status of the answer, as for the audit-report
+# store (`audit_report_audit_status`).
+FINDINGS_AUDIT_TOOL = "findings"
+FINDINGS_AUDIT_SUBCOMMANDS = ("ranked", "list", "additions", "publication")
+# The query parameters that a read route takes, each at most one time: those
+# of the listener for the same route (findings_listener.ROUTES; a test holds
+# them equal). A route with no entry takes none.
+FINDINGS_READ_QUERY: Mapping[str, tuple[str, ...]] = types.MappingProxyType({
+    FINDINGS_LIST_ROUTE: ("cluster", "state", "severity", "limit", "project", "check_prefix"),
+    FINDINGS_ADDITIONS_ROUTE: ("day",),
+})
+# The listener's cap on a query (findings_listener.QUERY_MAX_BYTES).
+FINDINGS_QUERY_MAX_BYTES = 2048
+
+# Each condition of the full read has a rule of its own for the case that it
+# does not hold, so a 403 says which one.
+RULE_FINDINGS_ROLE = "findings.role"
+RULE_FINDINGS_NO_TASK = "findings.no-task-credential"
+# A task with a target has no full read, and nor has a task that holds no
+# report credential.
+RULE_FINDINGS_TASK_TARGET = "findings.task-target"
+RULE_FINDINGS_TRIGGER_ORIGIN = "findings.trigger-origin"
+# No stream, or a name that is not ``schedule/<stream>``.
+RULE_FINDINGS_TRIGGER_STREAM = "findings.trigger-stream"
+# A profile that the read allowlist does not name.
+RULE_FINDINGS_PROFILE = "findings.profile"
+# The read allowlist: the AgentProfiles whose built-in scheduled runs read the
+# findings queue, comma-separated. A setting of the install: in the design the
+# operator renders it and reserves the name; the operator's part is a separate
+# change. Unset or empty: no profile task reads findings.
+FINDINGS_READ_PROFILES_ENV = "CREDENTIAL_PROXY_FINDINGS_READ_PROFILES"
+# The longest DNS-1123 label, which a profile name is.
+FINDINGS_PROFILE_NAME_MAX = 63
+
+
+def findings_read_permits(method: str, path: str) -> bool:
+    """Whether this request is one of FINDINGS_READ_ROUTES. The path part is matched whole; the query is not read."""
+    part = path.split("?", 1)[0]
+    return any(method == allowed and pattern.fullmatch(part) for allowed, pattern in FINDINGS_READ_ROUTES)
+
+
+def findings_read_audit_subcommand(method: str, path: str) -> str:
+    """The subcommand label of a findings request's audit record: the word of its read route, else LABEL_OTHER.
+
+    A word of FINDINGS_AUDIT_SUBCOMMANDS, never a text of the path.
+    """
+    part = path.split("?", 1)[0]
+    for (allowed, pattern), word in zip(FINDINGS_READ_ROUTES, FINDINGS_AUDIT_SUBCOMMANDS):
+        if method == allowed and pattern.fullmatch(part):
+            return word
+    return LABEL_OTHER
+
+
+def findings_read_permitted(role: Any, task: Any, allowlist: frozenset[str]) -> str | None:
+    """The rule a findings read breaks, or None for the full read.
+
+    The full read, and no smaller read, when each of these holds:
+
+    - the caller has the profile role;
+    - its task holds a report credential (``task`` is the claims of the
+      credential, None for a caller with no task);
+    - the trigger has the origin builtin, a stream, and the name
+      ``schedule/<stream>``;
+    - the profile of the task is in ``allowlist`` (FINDINGS_READ_PROFILES_ENV).
+
+    A task with a target has no full read. An event trigger with a report
+    credential gets no read. A claim that cannot be read is refused, never
+    defaulted. No I/O.
+    """
+    if role != CALLER_ROLE_PROFILE:
+        return RULE_FINDINGS_ROLE
+    if task is None:
+        return RULE_FINDINGS_NO_TASK
+    # Claims with no ``target`` field are not claims with no target.
+    if getattr(task, "report_only", False) is not True or getattr(task, "target", True) is not None:
+        return RULE_FINDINGS_TASK_TARGET
+    trigger = getattr(task, "trigger", None)
+    if trigger is None or getattr(trigger, "origin", None) != REPORT_TRIGGER_ORIGIN:
+        return RULE_FINDINGS_TRIGGER_ORIGIN
+    stream = getattr(trigger, "stream", None)
+    if (
+        not isinstance(stream, str)
+        or not stream
+        or getattr(trigger, "name", None) != f"{REPORT_TRIGGER_SCHEDULE_SOURCE}/{stream}"
+    ):
+        return RULE_FINDINGS_TRIGGER_STREAM
+    if not _report_profile_permitted(getattr(task, "profile", None), allowlist):
+        return RULE_FINDINGS_PROFILE
+    return None
+
+
+def findings_read_target(path: str) -> str | None:
+    """The path and query to relay for a request that findings_read_permits admits, or None.
+
+    None for a query that holds a parameter that the route does not take, or
+    a parameter two times, and for a query over the listener's cap, as it
+    came or as it is built again. The query is built again from the
+    parameters of the route, as the listener does
+    (findings_listener.admitted_query).
+    """
+    part, _, raw_query = path.partition("?")
+    if not raw_query:
+        return part
+    if len(raw_query) > FINDINGS_QUERY_MAX_BYTES or not raw_query.isascii():
+        return None
+    try:
+        pairs = urllib.parse.parse_qsl(raw_query, keep_blank_values=True, strict_parsing=True)
+    except ValueError:
+        return None
+    names = [name for name, _ in pairs]
+    if len(set(names)) != len(names) or not set(names) <= set(FINDINGS_READ_QUERY.get(part, ())):
+        return None
+    query = urllib.parse.urlencode(pairs)
+    # The listener measures its cap on the query that it gets.
+    if len(query) > FINDINGS_QUERY_MAX_BYTES:
+        return None
+    return part + "?" + query
+
+
 def report_write_permitted(
     role: Any,
     profile: Any,
@@ -5811,6 +5998,296 @@ def report_store_from_env(role: str) -> ReportStoreRelay | None:
     return relay
 
 
+def findings_read_profiles_from_env() -> frozenset[str]:
+    """FINDINGS_READ_PROFILES_ENV's profiles, parsed as the report list is: a name that is not a DNS-1123 label is dropped."""
+    names = set()
+    for raw in os.environ.get(FINDINGS_READ_PROFILES_ENV, "").split(","):
+        name = raw.strip()
+        if not name:
+            continue
+        if not re.fullmatch(_REPORT_AUDIT_ID, name) or len(name) > FINDINGS_PROFILE_NAME_MAX:
+            LOGGER.warning(
+                "ignoring a findings read profile that is not a DNS-1123 label env=%s", FINDINGS_READ_PROFILES_ENV
+            )
+            continue
+        names.add(name)
+    return frozenset(names)
+
+
+# -- The findings relay --------------------------------------------------------
+#
+# The broker's client for the findings listener, with three rules
+# (docs/designs/platform-as-profile-state-homes.md, "How the broker holds a
+# read"). When one of the three does not hold, the relay is not configured and
+# sends nothing.
+#
+# 1. The path of the token file is this constant. No environment name gives it.
+FINDINGS_LISTENER_TOKEN_FILE = "/var/run/secrets/kubeagents/findings-listener/token"  # noqa: S105 - a path
+# 2. The relay sends only a token of this audience (findings_listener.AUDIENCE).
+FINDINGS_LISTENER_AUDIENCE = "kubeagents-findings-listener"
+# 3. The address has one form: a Service in the namespace of the install, on
+#    the listener's port (findings_listener.LISTEN_PORT). In the design the
+#    operator renders the address of the listener's Service under this name
+#    and reserves the name; the operator's part is a separate change.
+FINDINGS_LISTENER_URL_ENV = "FINDINGS_LISTENER_URL"
+FINDINGS_LISTENER_PORT = 8701
+_FINDINGS_DNS_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+FINDINGS_LISTENER_URL_RE = re.compile(
+    rf"http://(?P<host>{_FINDINGS_DNS_LABEL}\.(?P<namespace>{_FINDINGS_DNS_LABEL})\.svc):{FINDINGS_LISTENER_PORT}"
+)
+# The namespace of the broker's own pod, which is the namespace of the
+# install: the file of the pod's ServiceAccount volume.
+BROKER_NAMESPACE_FILE = "/var/run/secrets/kubernetes.io/serviceaccount/namespace"
+# The three parts of a JSON Web Token; the claims are the second.
+JWT_PART_COUNT = 3
+JWT_CLAIMS_PART = 1
+JWT_AUDIENCE_CLAIM = "aud"
+BASE64_QUANTUM = 4
+# The lowest and the highest character of a token: printable ASCII, no space.
+TOKEN_CHAR_MIN = 0x21
+TOKEN_CHAR_MAX = 0x7E
+# More than a projected ServiceAccount token has; a longer file holds no token.
+FINDINGS_LISTENER_TOKEN_MAX_CHARS = 16384
+# One list answer is at most the listener's cap (findings_listener.ANSWER_MAX_BYTES).
+FINDINGS_ANSWER_MAX_BYTES = 8 << 20
+FINDINGS_RELAY_READ_CHUNK_BYTES = 65536
+# Longer than the listener's own forward (findings_listener.FORWARD_TIMEOUT_SECONDS),
+# so that its answer for a Session KV that does not answer comes back.
+FINDINGS_RELAY_TIMEOUT_SECONDS = 20.0
+# The whole relay, connect to last byte.
+FINDINGS_RELAY_DEADLINE_SECONDS = 25.0
+# The first number above the HTTP status codes.
+FINDINGS_RELAY_STATUS_END = 600
+# What the broker answers for a findings read that is not relayed, or whose
+# relay failed. Nothing of the listener's answer is in them.
+FINDINGS_READ_REFUSED_MESSAGE = "This caller may not read the findings queue."
+FINDINGS_QUERY_REFUSED_CODE = "FINDINGS_QUERY_REFUSED"
+FINDINGS_QUERY_REFUSED_MESSAGE = "a query parameter that this findings route does not take, or one twice"
+FINDINGS_LISTENER_UNCONFIGURED_CODE = "FINDINGS_LISTENER_UNCONFIGURED"
+FINDINGS_LISTENER_UNCONFIGURED_MESSAGE = "the findings listener is not configured on this broker"
+FINDINGS_LISTENER_TIMEOUT_CODE = "FINDINGS_LISTENER_TIMEOUT"
+FINDINGS_LISTENER_TIMEOUT_MESSAGE = "the findings listener did not answer in time"
+FINDINGS_LISTENER_FAILED_CODE = "FINDINGS_LISTENER_FAILED"
+FINDINGS_LISTENER_FAILED_MESSAGE = "the findings listener failed"
+# The lines of a findings read: the outcome on the route's line, and the count
+# of redacted shapes. Never the token or a body.
+FINDINGS_READ_LOG = "findings-read %s path=%s principal=%s status=%d outcome=%s"
+FINDINGS_READ_REDACTED_LOG = "findings read redacted shapes=%d"
+FINDINGS_READ_UNREADABLE_LOG = "findings answer unreadable type=%s"
+FINDINGS_RELAY_NOT_CONFIGURED_LOG = "the findings relay is not configured: %s"
+FINDINGS_LISTENER_TIMED_OUT_LOG = "the findings listener timed out: %s"
+FINDINGS_LISTENER_FAILED_LOG = "the findings listener failed: %s"
+# The outcome word on the route's line, for each answer that is not a refusal
+# of the rule (that line carries the rule id).
+FINDINGS_OUTCOME_NO_ROUTE = "no-such-route"
+FINDINGS_OUTCOME_QUERY_REFUSED = "query-refused"
+FINDINGS_OUTCOME_NOT_CONFIGURED = "relay-not-configured"
+FINDINGS_OUTCOME_TIMED_OUT = "listener-timed-out"
+FINDINGS_OUTCOME_FAILED = "listener-failed"
+FINDINGS_OUTCOME_UNREADABLE = "unreadable"
+FINDINGS_OUTCOME_RELAYED = "relayed"
+# The one request of the relay: its method, and the two headers that it sends.
+FINDINGS_RELAY_METHOD = "GET"
+FINDINGS_RELAY_AUTHORIZATION_HEADER = "Authorization"
+FINDINGS_RELAY_AUTHORIZATION_VALUE = "Bearer {token}"
+FINDINGS_RELAY_ACCEPT_HEADER = "Accept"
+
+
+class FindingsRelayNotConfigured(Exception):
+    """One of the three rules of the relay does not hold; nothing was sent."""
+
+
+class FindingsRelayTimeout(Exception):
+    """The listener did not answer in time."""
+
+
+class FindingsRelayFault(Exception):
+    """The listener did not answer, refused the broker's token, answered a redirect or no HTTP status, or answered over the size cap."""
+
+
+def token_audiences(token: str) -> tuple[str, ...] | None:
+    """The audiences that a JSON Web Token names, or None for a token that cannot be read.
+
+    Read from the claims with no check of the signature: this tells the relay
+    which service a token is for, and it authenticates nothing.
+    """
+    parts = token.split(".")
+    if len(parts) != JWT_PART_COUNT:
+        return None
+    encoded = parts[JWT_CLAIMS_PART]
+    try:
+        claims = json.loads(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % BASE64_QUANTUM)))
+    except (ValueError, RecursionError):
+        return None
+    audience = claims.get(JWT_AUDIENCE_CLAIM) if isinstance(claims, dict) else None
+    if isinstance(audience, str):
+        return (audience,)
+    if isinstance(audience, list) and all(isinstance(name, str) for name in audience):
+        return tuple(audience)
+    return None
+
+
+def findings_listener_address(url: str, namespace: str) -> tuple[str, int] | None:
+    """The (host, port) of ``url`` when it has the one form of the listener's address, else None.
+
+    The form is ``http://<service>.<namespace>.svc:8701`` and nothing else: no
+    path, no query, no user. ``namespace`` is the namespace of the broker's
+    own pod; a URL in another namespace does not have the form.
+    """
+    match = FINDINGS_LISTENER_URL_RE.fullmatch(url)
+    if match is None or not namespace or match.group("namespace") != namespace:
+        return None
+    return match.group("host"), FINDINGS_LISTENER_PORT
+
+
+def broker_namespace() -> str:
+    """The namespace of the broker's own pod (BROKER_NAMESPACE_FILE), or "" when the file cannot be read."""
+    try:
+        with open(BROKER_NAMESPACE_FILE, encoding="utf-8") as handle:
+            return handle.read().strip()
+    except (OSError, UnicodeDecodeError):
+        return ""
+
+
+@dataclass(frozen=True)
+class FindingsRelay:
+    """The broker's client for the findings listener (findings_listener.py).
+
+    It presents the broker's projected token for the listener, read from
+    ``token_file`` on every call and never kept. The token and the answers are
+    never logged. ``token_file`` is a field for the tests: the broker builds
+    the relay with its default (findings_relay_from_env).
+    """
+
+    host: str
+    port: int
+    token_file: str = FINDINGS_LISTENER_TOKEN_FILE
+    timeout: float = FINDINGS_RELAY_TIMEOUT_SECONDS
+    deadline: float = FINDINGS_RELAY_DEADLINE_SECONDS
+
+    def _token(self) -> str:
+        """The token to send: a token of the listener's audience and no other, or FindingsRelayNotConfigured."""
+        try:
+            with open(self.token_file, encoding="utf-8") as handle:
+                text = handle.read(FINDINGS_LISTENER_TOKEN_MAX_CHARS + 1)
+        except (OSError, UnicodeDecodeError) as exc:
+            raise FindingsRelayNotConfigured(f"the token for the listener could not be read ({type(exc).__name__})") from None
+        # One token of printable characters and nothing else: a file with a
+        # second line, a space or a control character holds no token to send.
+        # The cap is on what the file holds, before the blanks at its ends go:
+        # under the cap the whole file is read, so no line stays unseen.
+        token = text.strip()
+        if (
+            not token
+            or len(text) > FINDINGS_LISTENER_TOKEN_MAX_CHARS
+            or any(ord(ch) < TOKEN_CHAR_MIN or ord(ch) > TOKEN_CHAR_MAX for ch in token)
+        ):
+            raise FindingsRelayNotConfigured("the token file for the listener holds no token")
+        if token_audiences(token) != (FINDINGS_LISTENER_AUDIENCE,):
+            raise FindingsRelayNotConfigured("the token at the listener's token path is not a token of the listener's audience")
+        return token
+
+    def read(self, target: str) -> tuple[int, bytes]:
+        """Send one GET on and return the listener's (status, body).
+
+        The headers are built here, so nothing of the caller's request reaches
+        the listener but ``target`` (findings_read_target).
+
+        Raises FindingsRelayNotConfigured when the token is not one to send;
+        FindingsRelayTimeout when a read times out or the whole exchange
+        outlasts ``deadline``; and FindingsRelayFault on a connection error,
+        an answer over FINDINGS_ANSWER_MAX_BYTES, an answer that ends before
+        its length, a redirect, a status outside 200 to 599, or a 401 or 403:
+        the last two are the listener refusing the broker, not the caller.
+        """
+        token = self._token()
+        headers = {
+            FINDINGS_RELAY_AUTHORIZATION_HEADER: FINDINGS_RELAY_AUTHORIZATION_VALUE.format(token=token),
+            FINDINGS_RELAY_ACCEPT_HEADER: API_RELAY_ACCEPT,
+        }
+        connection = http.client.HTTPConnection(self.host, self.port, timeout=min(self.timeout, self.deadline))
+        expired = threading.Event()
+        # The socket of the request. For an answer that ends with the
+        # connection, the connection object gives its socket to the response
+        # and holds none, so the timer keeps the socket here.
+        sent_on: list[socket.socket] = []
+
+        def expire() -> None:
+            expired.set()
+            sock = connection.sock or (sent_on[0] if sent_on else None)
+            if sock is not None:
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+        timer = threading.Timer(self.deadline, expire)
+        timer.daemon = True
+        timer.start()
+        payload = bytearray()
+        try:
+            connection.request(FINDINGS_RELAY_METHOD, target, headers=headers)
+            if connection.sock is not None:
+                sent_on.append(connection.sock)
+            response = connection.getresponse()
+            status = response.status
+            while len(payload) <= FINDINGS_ANSWER_MAX_BYTES:
+                chunk = response.read1(FINDINGS_RELAY_READ_CHUNK_BYTES)
+                if not chunk:
+                    break
+                payload += chunk
+            # The bytes that the listener's Content-Length still owes.
+            owed = response.length
+        except TimeoutError:
+            raise FindingsRelayTimeout("a read from the listener timed out") from None
+        except (OSError, http.client.HTTPException) as exc:
+            if expired.is_set():
+                raise FindingsRelayTimeout(f"the listener did not answer within {self.deadline:g}s") from None
+            raise FindingsRelayFault(f"the listener did not answer ({type(exc).__name__})") from None
+        finally:
+            timer.cancel()
+            connection.close()
+        if expired.is_set():
+            # The shutdown can end a read as a clean end of file: never pass a
+            # body cut short by the deadline on as the listener's answer.
+            raise FindingsRelayTimeout(f"the listener did not answer within {self.deadline:g}s")
+        if len(payload) > FINDINGS_ANSWER_MAX_BYTES:
+            raise FindingsRelayFault("the listener's answer is over the size cap")
+        if owed:
+            # A body that ends before its length is no answer to pass on.
+            raise FindingsRelayFault("the listener's answer ended before its length")
+        if status in (HTTPStatus.UNAUTHORIZED, HTTPStatus.FORBIDDEN):
+            raise FindingsRelayFault(f"the listener refused the broker's token (status {status})")
+        if not HTTPStatus.OK <= status < FINDINGS_RELAY_STATUS_END or (
+            HTTPStatus.MULTIPLE_CHOICES <= status < HTTPStatus.BAD_REQUEST
+        ):
+            # The listener answers no redirect and no status outside 200 to 599.
+            raise FindingsRelayFault(f"the listener answered status {status}")
+        return status, bytes(payload)
+
+
+def findings_relay_from_env(role: str) -> FindingsRelay | None:
+    """The findings relay that the environment configures, or None.
+
+    None on an exec pod, with no address, and with an address that does not
+    have the one form (findings_listener_address). The environment gives the
+    address and nothing else: the token path is FINDINGS_LISTENER_TOKEN_FILE.
+    """
+    if role == EXEC_ROLE:
+        return None
+    url = os.environ.get(FINDINGS_LISTENER_URL_ENV, "").strip()
+    if not url:
+        return None
+    address = findings_listener_address(url, broker_namespace())
+    if address is None:
+        LOGGER.warning(
+            "the findings relay is not configured: %s does not have the one form of the listener's address",
+            FINDINGS_LISTENER_URL_ENV,
+        )
+        return None
+    return FindingsRelay(*address)
+
+
 def is_audit_report_path(path: str) -> bool:
     """Whether ``path`` is the store's: the stream list, or anything below it."""
     return path == AUDIT_REPORTS_PREFIX or path.startswith(AUDIT_REPORTS_PREFIX + "/")
@@ -6121,7 +6598,8 @@ def repository_role(repository: str, forge: providers.Forge | None = None) -> st
     project_read_refusal, whatever else lists it. Then managed wins. A repository in both lists is one the install writes to, and
     the write path must see it exactly as it would without the second entry.
     Consulted by the vcs `snapshot` verb to decide what credential a clone
-    gets, and by nothing that gates a write:
+    gets (and, for a caller that the dispatch holds the verb for, whether
+    the verb serves the repository), and by nothing that gates a write:
     `repository_is_managed` stays the only question `commit`, `push`, the API
     routes and the refresh route ask, and `ROLE_CONTEXT` is not an answer any
     of them accepts.
@@ -8940,7 +9418,8 @@ TASK_CREDENTIAL_MAX_LIFETIME_ENV = "A2A_TASK_CREDENTIAL_MAX_LIFETIME"
 # the log read rule (withhold_own_logs), except a local-only-shaped
 # command the read-only policy refuses, which carries a denylist or policy rule.
 RULE_TASK_CREDENTIAL = "caller.task-credential"
-# A report credential on a route outside REPORT_CREDENTIAL_ROUTES.
+# A report credential on a route outside REPORT_CREDENTIAL_ROUTES and
+# FINDINGS_READ_ROUTES.
 RULE_REPORT_CREDENTIAL_ROUTE = "caller.report-credential-route"
 # A repository-read credential on a route outside REPO_READ_CREDENTIAL_ROUTES.
 RULE_REPO_READ_CREDENTIAL_ROUTE = "caller.repo-read-credential-route"
@@ -9015,7 +9494,8 @@ class ProfileTaskGate:
         GKE context could name. A project target (#6667) is admitted with a
         ``task_confinement.ProjectTarget``. A report
         credential (no target, ``report_only``) is admitted with no
-        ``task_target``; the handler holds it to REPORT_CREDENTIAL_ROUTES. A
+        ``task_target``; the handler holds it to REPORT_CREDENTIAL_ROUTES and,
+        for a findings read, to FINDINGS_READ_ROUTES. A
         repository-read credential (no target, ``repo_read_only``, #8290) is
         admitted the same way, and the handler holds it to
         REPO_READ_CREDENTIAL_ROUTES. A credential whose target names a cluster
@@ -13666,6 +14146,33 @@ FORGE_WRITE_TOKEN_REUSE_SECONDS = 30 * 60
 # otherwise push the one line that says what happened out of the log.
 FORGE_HELPER_LOG_DETAIL_CHARS = 1000
 
+# Which step of a mint failed, by the helper's exit code: no Google identity
+# token, no HTTP answer from the token minter, a 4xx answer from it. Read from
+# the exit code and never from the helper's text, which carries the minter's
+# answer. A timeout, a 5xx answer after the helper's retries and every other
+# exit code are FORGE_HELPER_FAILURE_UNKNOWN. The numbers are
+# `github_token_refresh.EXIT_NO_IDENTITY`, `EXIT_MINTER_UNREACHABLE` and
+# `EXIT_MINTER_REFUSED`, kept in step by test for FORGE_READ_ONLY_FLAG's
+# reason; the helper of another forge that ends with one of them gets its
+# class. The class is the field FORGE_HELPER_FAILURE_CLASS_KEY of the broker's
+# log line, whose message stays as its readers match it, and the attribute
+# `failure_class` of the exception; no response carries it.
+FORGE_HELPER_FAILURE_CLASSES = {
+    3: "no-identity",
+    4: "minter-unreachable",
+    5: "minter-refused",
+}
+FORGE_HELPER_FAILURE_UNKNOWN = "unknown"
+FORGE_HELPER_FAILURE_CLASS_KEY = "failure_class"
+
+# The flag with which the broker asks a helper for those exit codes, the first
+# argument of each run. A helper ends with them only when asked, so the status
+# of a run that the broker did not start (the shell sandbox, the gateway's
+# forward) stays as it was. `github_token_refresh.CLASS_EXIT_CODES_FLAG` is the
+# same string, kept in step by test for FORGE_READ_ONLY_FLAG's reason; the
+# helper of another forge takes the flag too.
+FORGE_CLASS_EXIT_CODES_FLAG = "--class-exit-codes"
+
 # What may be spliced into that filename. Closed, anchored and lowercase: a
 # provider name reaching a path is the one place a forge's own string could
 # become a directory traversal.
@@ -17478,22 +17985,38 @@ class CommandExecutor:
         mint, one per clone, asks for no such line. Redacted before it is
         bounded, so a token cut in half by the slice is not what survives.
         `action` names the operation in the log line and the exception.
+
+        The helper is asked for its class exit codes
+        (FORGE_CLASS_EXIT_CODES_FLAG). A failure's class
+        (FORGE_HELPER_FAILURE_CLASSES) is a field of the log
+        line, beside a message that reads as before, and is on the exception
+        as `failure_class`, so the failure memo of `_refresh_under_lock` hands
+        it on with the failure. The exception's type and text are the same
+        for every class: both reach responses.
         """
         if not helper.is_file():
             raise RuntimeError(f"no credential refresh helper for {provider}")
-        result = self.execute_internal([str(helper), *arguments])
+        result = self.execute_internal([str(helper), FORGE_CLASS_EXIT_CODES_FLAG, *arguments])
         detail = redact_credentials(result.stderr.strip())[-FORGE_HELPER_LOG_DETAIL_CHARS:]
         if result.exit_code != 0:
+            failure_class = FORGE_HELPER_FAILURE_CLASSES.get(
+                result.exit_code, FORGE_HELPER_FAILURE_UNKNOWN
+            )
             LOGGER.warning(
                 "%s %s exited %d%s",
                 provider,
                 action,
                 result.exit_code,
                 f": {detail}" if detail else "",
+                extra={AUDIT_EXTRA_KEY: {FORGE_HELPER_FAILURE_CLASS_KEY: failure_class}},
             )
-            if result.timed_out:
-                raise TimeoutError(f"{action} timed out")
-            raise RuntimeError(f"{action} failed")
+            failure = (
+                TimeoutError(f"{action} timed out")
+                if result.timed_out
+                else RuntimeError(f"{action} failed")
+            )
+            failure.failure_class = failure_class
+            raise failure
         if log_success and detail:
             LOGGER.info("%s %s: %s", provider, action, detail)
         return result
@@ -19183,7 +19706,9 @@ def _log_socket_timeout(handler: BaseHTTPRequestHandler, message: str, args: tup
     the response is cut, and the warning says so and names the request.
     Otherwise a request, or part of one, arrived and stalled
     before its response was on the wire; it went unanswered, and is a warning
-    naming it, with the bytes of it that arrived. requestline is the stdlib's
+    naming it, with the bytes of it that arrived, and with the task of a
+    caller with a verified task (task_audit_keys;
+    STALLED_REQUEST_TASK_SUFFIX). requestline is the stdlib's
     copy of the request line, caller text, sanitised as log_message sanitises
     it, and empty when the stall came inside the line: the credentialed
     handler clears it before each request line is read, since the stdlib
@@ -19203,11 +19728,13 @@ def _log_socket_timeout(handler: BaseHTTPRequestHandler, message: str, args: tup
             kind,
         )
     elif getattr(handler, "raw_requestline", b"") or received:
+        task = task_audit_keys(getattr(handler, "principal", None)).get(TASK_AUDIT_TASK_KEY, "")
         LOGGER.warning(
-            "request stalled before its response requestline=%s received_bytes=%d type=%s",
+            "request stalled before its response requestline=%s received_bytes=%d type=%s%s",
             *_sanitized_log_args((getattr(handler, "requestline", ""),)),
             received,
             kind,
+            STALLED_REQUEST_TASK_SUFFIX % task if task else "",
         )
     else:
         LOGGER.debug("connection closed idle type=%s", kind)
@@ -21097,6 +21624,14 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
     # stream; with it set, any other profile's builtin-scheduled task reaches
     # its own schedule's stream alone. Empty: no profile task reads or writes it.
     report_profiles: frozenset[str] = frozenset()
+    # The findings relay, set by serve() from FINDINGS_LISTENER_URL; None (no
+    # address, an address of another form, a test that has not set it) answers
+    # a permitted findings read 503. An exec pod has none either, and answers
+    # each findings path 404 ahead of this (exec_pod_serves).
+    findings_relay: FindingsRelay | None = None
+    # FINDINGS_READ_PROFILES_ENV, set by serve(): the profiles whose built-in
+    # scheduled runs read the findings queue. Empty: no profile task reads it.
+    findings_read_profiles: frozenset[str] = frozenset()
     # PLANNER_PROFILE_ENV, set by serve(): the one profile whose tasks read a
     # `project_repos` repository. Empty: none does.
     planner_profile: str = ""
@@ -21186,12 +21721,15 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         commands; one with a credential that fails is refused whole, so a
         stale or foreign credential is loud rather than quietly downgraded.
         The token is never logged; a bound one is, by jti, in ``caller``. A
-        report credential is admitted and then held to REPORT_CREDENTIAL_ROUTES:
+        report credential is admitted and then held to REPORT_CREDENTIAL_ROUTES
+        and, for a findings read, to FINDINGS_READ_ROUTES:
         anything else is answered 403 with ``caller.report-credential-route``.
         A repository-read credential likewise to REPO_READ_CREDENTIAL_ROUTES,
         with ``caller.repo-read-credential-route``, and a credential with a
         namespace target to NAMESPACE_CREDENTIAL_ROUTES, with
-        ``caller.namespace-credential-route``.
+        ``caller.namespace-credential-route``. The line of each of these three
+        refusals carries the tool-execution audit mapping with the rule and
+        the task keys of the credential (`_route_policy_audit`).
         """
         values = self.headers.get_all(TASK_CREDENTIAL_HEADER) or []
         try:
@@ -21228,16 +21766,19 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             )
             return False
         task = self.principal.task
-        if task is not None and getattr(task, "report_only", False) and not report_credential_permits(self.command, self.path) and not report_vcs_read_permits(task, self.command, self.path):
+        if task is not None and getattr(task, "report_only", False) and not report_credential_permits(self.command, self.path) and not report_vcs_read_permits(task, self.command, self.path) and not findings_read_permits(self.command, self.path):
             # Default deny (REPORT_CREDENTIAL_ROUTES): a credential with no
             # target never reaches a route that confines by one. A schedule
             # REPORT_VCS_READ_SCHEDULES lists also reaches the version-control
-            # read verbs (I-145).
+            # read verbs (I-145). A report credential also passes on a findings
+            # read route (FINDINGS_READ_ROUTES), where findings_read_permitted
+            # decides the read.
             LOGGER.warning(
                 "refused a report credential outside the audit-report routes method=%s path=%s principal=%s",
                 _sanitize_for_logging(self.command),
                 _sanitize_for_logging(self.path),
                 _sanitize_for_logging(self.principal.describe(), max_length=PRINCIPAL_LOG_LENGTH),
+                extra=self._route_policy_audit(RULE_REPORT_CREDENTIAL_ROUTE),
             )
             self._json(
                 HTTPStatus.FORBIDDEN,
@@ -21257,6 +21798,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 _sanitize_for_logging(self.command),
                 _sanitize_for_logging(self.path),
                 _sanitize_for_logging(self.principal.describe(), max_length=PRINCIPAL_LOG_LENGTH),
+                extra=self._route_policy_audit(RULE_REPO_READ_CREDENTIAL_ROUTE),
             )
             self._json(
                 HTTPStatus.FORBIDDEN,
@@ -21277,6 +21819,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 _sanitize_for_logging(self.command),
                 _sanitize_for_logging(self.path),
                 _sanitize_for_logging(self.principal.describe(), max_length=PRINCIPAL_LOG_LENGTH),
+                extra=self._route_policy_audit(RULE_NAMESPACE_CREDENTIAL_ROUTE),
             )
             self._json(
                 HTTPStatus.FORBIDDEN,
@@ -21425,6 +21968,24 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         self._json(HTTPStatus.OK, {PROFILE_IDENTITY_MANAGED_KEY: names})
         return TOOL_STATUS_SUCCESS
 
+    def _project_read_rule(self, verb: str, role: Any) -> str | None:
+        """project_read_refusal for this request's caller: the rule it breaks, or None."""
+        task = getattr(self.principal, "task", None) if role == CALLER_ROLE_PROFILE else None
+        profile = getattr(task, "profile", None) if task is not None else None
+        return project_read_refusal(role, profile, self.planner_profile, verb)
+
+    def _held_snapshot_roles(self, verb: str, role: Any) -> frozenset[str]:
+        """The repository roles that the dispatch admits a held `snapshot` for.
+
+        For a role that vcs_snapshot_is_managed_only names: managed, and
+        project when project_read_refusal admits the caller. The verb reads
+        the role again to choose its credential, and it is held there to this
+        set (`VcsBroker.snapshot`).
+        """
+        if self._project_read_rule(verb, role) is None:
+            return frozenset({ROLE_MANAGED, ROLE_PROJECT})
+        return frozenset({ROLE_MANAGED})
+
     def _project_repository_answer(
         self, verb: str, role: Any, repository: str, forge: Any, role_selected: bool = False
     ) -> str | None:
@@ -21458,10 +22019,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 {"error": "the repository lists could not be read", "code": "REPOSITORY_LISTS_UNAVAILABLE"},
             )
             return TOOL_STATUS_ERROR
-        principal = self.principal
-        task = getattr(principal, "task", None) if role == CALLER_ROLE_PROFILE else None
-        profile = getattr(task, "profile", None) if task is not None else None
-        rule = project_read_refusal(role, profile, self.planner_profile, verb)
+        rule = self._project_read_rule(verb, role)
         if rule is None:
             return PROJECT_ADMITTED
         LOGGER.info("vcs %s refused on a project repository rule=%s", verb, rule)
@@ -21647,6 +22205,9 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         if is_audit_report_path(self.path):
             self._handle_audit_reports()
             return
+        if is_findings_path(self.path):
+            self._handle_findings_read()
+            return
         if self.path == ADMISSION_PATH:
             self._json(HTTPStatus.OK, self._admission_report())
             return
@@ -21802,6 +22363,10 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         )
         record.update(task_audit_keys(principal))
         return {AUDIT_EXTRA_KEY: record}
+
+    def _route_policy_audit(self, rule: str) -> dict[str, Any]:
+        """The `extra` of the record of a request that a credential's route list refuses: blocked, with ``rule`` and the task keys."""
+        return self._task_audit(AUDIT_STATUS_BLOCKED, str(uuid.uuid4()), ROUTE_POLICY_AUDIT_TOOL, LABEL_OTHER, rule=rule)
 
     def _audit_report_audit(self, status_word: str) -> dict[str, Any]:
         """The `extra` of a store request's audit record: its own request id and closed labels alone."""
@@ -22227,6 +22792,112 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         except OSError as exc:
             LOGGER.warning("response not delivered status=%d bytes=%d type=%s", int(status), len(payload), type(exc).__name__)
             self.close_connection = True
+
+    def _log_findings_read(self, status: int, outcome: str, rule: str | None = None) -> None:
+        # The method, the path, the caller and the status: never the token or a body.
+        # The line is the route's tool-execution audit record: its own request
+        # id, closed labels, the rule of a refusal, and the task keys of the
+        # caller's verified credential (`_task_audit`).
+        LOGGER.info(
+            FINDINGS_READ_LOG,
+            _sanitize_for_logging(self.command),
+            _sanitize_for_logging(self.path),
+            _sanitize_for_logging(self.principal.describe() if self.principal else "", max_length=PRINCIPAL_LOG_LENGTH),
+            int(status),
+            outcome,
+            extra=self._task_audit(
+                audit_report_audit_status(int(status)), str(uuid.uuid4()), FINDINGS_AUDIT_TOOL,
+                findings_read_audit_subcommand(self.command, self.path), rule=rule,
+            ),
+        )
+
+    def _handle_findings_read(self) -> None:
+        """Decide one findings read and relay it to the listener.
+
+        After authentication, the role table, the gate of the task
+        credential, the drain and the exec pod. In order: the path part must
+        be one of FINDINGS_READ_ROUTES whole (else 404); the caller must pass
+        findings_read_permitted (else 403 with the rule); the query must hold
+        only the parameters of the route, each one time (else 400); the relay
+        must be configured (else 503). Only then is anything sent to the
+        listener, whose status and body come back. Nothing is relayed on a
+        refusal. The body goes back redacted, as a report read does; one that
+        `redact_reply_body` cannot process is the broker's own 502.
+        """
+        if not findings_read_permits(self.command, self.path):
+            self._log_findings_read(HTTPStatus.NOT_FOUND, FINDINGS_OUTCOME_NO_ROUTE)
+            self._json(HTTPStatus.NOT_FOUND, {"status": "not_found"})
+            return
+        principal = self.principal
+        role = getattr(principal, "role", None)
+        task = getattr(principal, "task", None) if role == CALLER_ROLE_PROFILE else None
+        rule = findings_read_permitted(role, task, self.findings_read_profiles)
+        if rule is not None:
+            self._log_findings_read(HTTPStatus.FORBIDDEN, rule, rule=rule)
+            self._json(
+                HTTPStatus.FORBIDDEN,
+                {
+                    "status": API_RELAY_REFUSED_STATUS,
+                    "code": credential_proxy_client.SECURITY_POLICY_BLOCKED_CODE,
+                    "rule": rule,
+                    "message": FINDINGS_READ_REFUSED_MESSAGE,
+                },
+            )
+            return
+        target = findings_read_target(self.path)
+        if target is None:
+            self._log_findings_read(HTTPStatus.BAD_REQUEST, FINDINGS_OUTCOME_QUERY_REFUSED)
+            self._json(
+                HTTPStatus.BAD_REQUEST,
+                {"error": FINDINGS_QUERY_REFUSED_MESSAGE, "code": FINDINGS_QUERY_REFUSED_CODE},
+            )
+            return
+        relay = self.findings_relay
+        try:
+            if relay is None:
+                raise FindingsRelayNotConfigured("no address of the listener")
+            status, payload = relay.read(target)
+        except FindingsRelayNotConfigured as exc:
+            LOGGER.warning(FINDINGS_RELAY_NOT_CONFIGURED_LOG, exc)
+            self._log_findings_read(HTTPStatus.SERVICE_UNAVAILABLE, FINDINGS_OUTCOME_NOT_CONFIGURED)
+            self._json(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                {"error": FINDINGS_LISTENER_UNCONFIGURED_MESSAGE, "code": FINDINGS_LISTENER_UNCONFIGURED_CODE},
+            )
+            return
+        except FindingsRelayTimeout as exc:
+            LOGGER.warning(FINDINGS_LISTENER_TIMED_OUT_LOG, exc)
+            self._log_findings_read(HTTPStatus.GATEWAY_TIMEOUT, FINDINGS_OUTCOME_TIMED_OUT)
+            self._json(
+                HTTPStatus.GATEWAY_TIMEOUT,
+                {"error": FINDINGS_LISTENER_TIMEOUT_MESSAGE, "code": FINDINGS_LISTENER_TIMEOUT_CODE},
+            )
+            return
+        except FindingsRelayFault as exc:
+            LOGGER.warning(FINDINGS_LISTENER_FAILED_LOG, exc)
+            self._log_findings_read(HTTPStatus.BAD_GATEWAY, FINDINGS_OUTCOME_FAILED)
+            self._json(
+                HTTPStatus.BAD_GATEWAY,
+                {"error": FINDINGS_LISTENER_FAILED_MESSAGE, "code": FINDINGS_LISTENER_FAILED_CODE},
+            )
+            return
+        try:
+            # A finding holds text that a profile caller reads back as tool
+            # output: the same redaction as a report read.
+            payload, redacted = redact_reply_body(payload, role, REDACTED_REPORT_READ_ROLES)
+        except Exception as exc:  # noqa: BLE001 - every failure is the one answer
+            # The type alone: the message can carry text of a finding.
+            LOGGER.warning(FINDINGS_READ_UNREADABLE_LOG, type(exc).__name__)
+            self._log_findings_read(HTTPStatus.BAD_GATEWAY, FINDINGS_OUTCOME_UNREADABLE)
+            self._json(
+                HTTPStatus.BAD_GATEWAY,
+                {"error": FINDINGS_LISTENER_FAILED_MESSAGE, "code": FINDINGS_LISTENER_FAILED_CODE},
+            )
+            return
+        if redacted:
+            LOGGER.info(FINDINGS_READ_REDACTED_LOG, redacted)
+        self._log_findings_read(status, FINDINGS_OUTCOME_RELAYED)
+        self._write_audit_report_answer(status, payload)
 
     def do_POST(self) -> None:  # noqa: N802
         principal = self._authenticated()
@@ -24033,7 +24704,9 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         of the message, and the passthrough of status and body, with
         `tools/list` cut down to the table. Two audit lines per request, as the
         Cloud API relay writes them: one before the decision and one verdict
-        (rejected, blocked, completed for a forwarded answer, or failed). Each
+        (rejected, blocked, completed for a forwarded answer, failed, or
+        abandoned for a body that stalls past the read deadline or a
+        connection that resets). Each
         carries the tool-execution audit mapping with the caller's task keys
         (`_task_audit`), under MCP_RELAY_AUDIT_TOOL and the server's name when
         the table has it, else LABEL_OTHER. The lines that count a redacted or
@@ -24088,7 +24761,18 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 {"error": "MCP request is empty or exceeds the configured size limit"},
             )
             return
-        message = mcp_policy.parse(self.rfile.read(content_length))
+        try:
+            raw = self.rfile.read(content_length)
+        except OSError:
+            # The body stalled past the request's read deadline, or the peer
+            # reset. The connection is the server's to close; the request
+            # gets its verdict record.
+            LOGGER.warning(
+                "mcp abandoned request_id=%s reason=body", request_id,
+                extra=audit(AUDIT_STATUS_ABANDONED),
+            )
+            raise
+        message = mcp_policy.parse(raw)
         decision, offered = mcp_relay_decision(principal, server_name, message)
         if decision.allowed:
             decision = self._mcp_exclusion_decision(server_name, message) or decision
@@ -25513,6 +26197,9 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                             },
                         )
                         return TOOL_STATUS_BLOCKED
+                    # The verb reads the role again to choose its credential:
+                    # it holds that read to the roles this caller is admitted for.
+                    route = functools.partial(route, held_to=self._held_snapshot_roles(verb, role))
                 # `proposal-listing` with no repository answers every managed
                 # repository's kept listing from memory: the names are the
                 # broker's own managed list, no repository is resolved and no
@@ -26875,6 +27562,10 @@ def serve(args: argparse.Namespace) -> None:
     # that predates it.
     CredentialProxyHandler.report_store = report_store_from_env(role)
     CredentialProxyHandler.report_profiles = report_profiles_from_env()
+    # The findings read: no relay on an exec pod, with no address, or with an
+    # address of another form; an unset or empty allowlist admits no read.
+    CredentialProxyHandler.findings_relay = findings_relay_from_env(role)
+    CredentialProxyHandler.findings_read_profiles = findings_read_profiles_from_env()
     CredentialProxyHandler.planner_profile = planner_profile_from_env()
     if reachable_off_pod(args) and not CredentialProxyHandler.authenticator.authenticates:
         # A listener the cluster can reach, with no authentication, hands the

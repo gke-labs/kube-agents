@@ -3368,7 +3368,7 @@ already have instead:
 | fleet audit: a harness close       | `audit:stale-closed`, added before the close | `<!-- audit:stale-closed -->`, added to the description before the close                                          |
 | fleet audit: severity              | `severity:<level>`                           | none; the description and the ledger give the severity                                                            |
 | pull-request conversation: opt out | `agent:ignore`                               | `agent:ignore` on a line of its own in the description                                                            |
-| issue resolver                     | claim labels on issues                       | not run; the repository is named in `untracked_repos`                                                             |
+| issue resolver                     | claim labels on issues                       | not run; the repository is named in `untracked_repos`, or counted in `repository_summary` over 50 repositories    |
 
 A marker in a description counts only on a proposal that this install opened,
 from a branch in the repository itself. Anybody who can open a proposal can
@@ -3469,7 +3469,8 @@ log channel is the whole report: the alert line says `ledger=log-only`, and the
 watch reports no fault. It asks `capabilities` only after a ledger call fails,
 so a forge with a tracker makes the same calls as before. The issue resolver
 polls issues only. It names a repository on such a forge in `untracked_repos`,
-not as a refusal.
+not as a refusal. A plain poll over more than 50 repositories counts them in
+`repository_summary` instead of naming them.
 
 Jira is the issue tracker that most Bitbucket installs have. It stays a separate
 design ([Not every provider is a forge](#not-every-provider-is-a-forge)).
@@ -3894,7 +3895,13 @@ credential-less clone, because the broker can't tell whether the repository
 is one only the planner may read. A ConfigMap with no `project_repos` key is an
 empty list, not an unreadable one. Nothing writes the key yet. `clone` reads
 the role again to choose its credential and fails closed the same way: an
-unreadable list is a 503, and a repository on no list is refused. A project
+unreadable list is a 503, and a repository on no list is refused. For the
+curator's `snapshot` the route asks the lists first, as for `clone`, and hands
+the verb the roles that it admits the caller for: managed, and project where the
+project gate admits the caller. The verb then holds the role that it reads to
+that set, as `clone` does: an unreadable list is a 503
+(`REPOSITORY_LISTS_UNAVAILABLE`), and a role outside the set is refused as a
+repository on no list (`REPOSITORY_NOT_MANAGED`). A project
 repository's `PATH_NOT_FOUND` and `SNAPSHOT_TOO_LARGE` refusals carry
 `"role": "project"`, so the curator indexes none of them.
 

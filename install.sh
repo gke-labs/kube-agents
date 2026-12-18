@@ -3685,6 +3685,8 @@ source_provisioning_helpers() {
   SCRIPT_DIR="${repo_dir}/scripts/installer"
   # shellcheck source=/dev/null
   source "$helper_script"
+  # The run's private kubeconfig (isolate_kubeconfig) goes when the run does.
+  trap remove_run_kubeconfig EXIT
   # gke_dns_endpoint_flag, for the credentials fetch before the health checks.
   # shellcheck source=/dev/null
   source "${SCRIPT_DIR}/gke_dns_endpoint.sh"
@@ -7115,6 +7117,8 @@ run_menu_system() {
   fi
   # shellcheck disable=SC1090
   source "$helper_script"
+  # The run's private kubeconfig (isolate_kubeconfig) goes when the run does.
+  trap remove_run_kubeconfig EXIT
 
   # install.env is already loaded at startup; re-apply it here so the panel
   # always opens on the operator's own input, whatever the sourced helpers
@@ -7390,7 +7394,7 @@ run_menu_system() {
           install_env_before="$(umask 077; mktemp "${TMPDIR:-/tmp}/kube-agents-install-env.XXXXXX")"
           # Armed before the write, so a failed write leaves no copy either.
           # shellcheck disable=SC2064 # expand now: the local is gone at exit.
-          trap "rm -f $(printf '%q' "$install_env_before")" EXIT
+          trap "rm -f $(printf '%q' "$install_env_before"); remove_run_kubeconfig" EXIT
           cat "$INSTALL_ENV_FILE" >"$install_env_before"
         fi
 
@@ -7475,7 +7479,7 @@ run_menu_system() {
             # removes a half-written .tmp), before the copy is let go.
             (umask 077; cat "$install_env_before" >"${INSTALL_ENV_FILE}.tmp")
             mv -f "${INSTALL_ENV_FILE}.tmp" "$INSTALL_ENV_FILE"
-            trap - EXIT
+            trap remove_run_kubeconfig EXIT
             rm -f "$install_env_before"
             print_info "${INSTALL_ENV_FILE} is put back as it was before this Save & Apply."
           fi
@@ -7484,7 +7488,7 @@ run_menu_system() {
         fi
         if [ -n "$install_env_before" ]; then
           rm -f "$install_env_before"
-          trap - EXIT
+          trap remove_run_kubeconfig EXIT
         fi
         # A provider or minter switch is where a new fixed-name GSA is first
         # planned on an existing install, so the 409 check runs here too.
@@ -7499,6 +7503,7 @@ run_menu_system() {
         # shellcheck disable=SC2086
         gcloud container clusters get-credentials "$cluster_name" --location "$REGION" \
           --project "$PROJECT_ID" $GKE_DNS_ENDPOINT_FLAG >/dev/null 2>&1 || true
+        isolate_kubeconfig || true
         refuse_apply_over_undeclared_scope "${NAMESPACE:-$DEFAULT_NAMESPACE}" || exit 1
         # A live GitHub minter this render would destroy (#3075), or a GitOps
         # repository it would drop beside a minter this install did not make.
@@ -9375,6 +9380,7 @@ main() {
     # shellcheck disable=SC2086
     gcloud container clusters get-credentials "$cluster_name" --location "$region" \
       --project "$project_id" $GKE_DNS_ENDPOINT_FLAG >/dev/null 2>&1 || true
+    isolate_kubeconfig || true
     refuse_apply_over_undeclared_scope "${NAMESPACE:-$DEFAULT_NAMESPACE}" || exit 1
   fi
   # A live GitHub minter this render would destroy (#3075): an install.env
@@ -9836,6 +9842,8 @@ main() {
   # shellcheck disable=SC2086
   gcloud container clusters get-credentials "$cluster_name" --location "$region" \
     --project "$project_id" $GKE_DNS_ENDPOINT_FLAG >/dev/null
+  # On failure the check below names the context kubectl would have used.
+  isolate_kubeconfig || true
   local expected_ctx
   expected_ctx="$(gke_context_name)"
   local current_ctx

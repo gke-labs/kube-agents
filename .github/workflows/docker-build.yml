@@ -58,7 +58,9 @@ jobs:
     # RUN that failed. A real build break fails both attempts and the job. The
     # one exception is Go module fetches, which Cloud Build and the GHCR publish
     # also run with no step retry: hack/go_fetch_retry.sh retries those inside the
-    # sandbox, kube-proxy and operator Dockerfiles (#9932).
+    # sandbox, kube-proxy and operator Dockerfiles (#9932) and the two Go build
+    # stages of deploy/docker/Dockerfile (#9952). A failed RUN keeps no module, so
+    # the step retry downloads them all again and can meet the same outage.
     #
     # The in-image gate check runs once: its RUN is a behavioural test whose
     # intermittent failure flaky-check-notify.yml must still see. A mirror error

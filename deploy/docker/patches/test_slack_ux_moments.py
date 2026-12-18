@@ -379,6 +379,16 @@ class PrEventTest(unittest.TestCase):
         self.assertIn("I opened merge request !12 in infra.", adapter.posts[0]["text"])
         self.assertEqual([b["text"]["text"] for b in _buttons(_shown(adapter.posts[0]))], ["Open MR ↗", "Files changed ↗"])
 
+    def test_a_bitbucket_cloud_pull_request_posts_with_a_diff_button(self):
+        adapter = _Adapter()
+        pr = "https://bitbucket.org/acme/infra/pull-requests/12"
+        self.assertTrue(_run(runtime.pr_event(adapter, SUB, {"url": pr, "number": 12, "title": "Bump"})))
+        self.assertFalse(_run(runtime.pr_opened(adapter, SUB, f"Opened {pr}")))
+        [post] = adapter.posts
+        self.assertIn("I opened PR #12 in infra. It's yours to review.", post["text"])
+        self.assertEqual([b["text"]["text"] for b in _buttons(_shown(post))], ["Open PR ↗", "Files changed ↗"])
+        self.assertEqual([b["url"] for b in _buttons(_shown(post))], [pr, pr + "/diff"])
+
     def test_the_event_and_the_prose_fallback_post_a_pr_once_whichever_comes_first(self):
         adapter = _Adapter()
         self.assertTrue(_run(runtime.pr_event(adapter, SUB, self.EVENT, self.NOTE)))
