@@ -690,6 +690,12 @@ type Gateway struct {
 	capKick         chan struct{}
 	capWaitOverride atomic.Int64
 	capPollOverride atomic.Int64
+	// consoleStepInterval, when positive, stands in for
+	// consoleStepFrameInterval (tests only); set before Run.
+	consoleStepInterval time.Duration
+	// consoleSteps, guarded by mu, paces each console turn's step frames,
+	// by task id (console_step_frames.go).
+	consoleSteps map[string]*consoleStepPacer
 	// reapCursor tracks the scan position in session-state across reap passes,
 	// so a scan that hits reapPassTimeout resumes from where it left off
 	// rather than restarting from the beginning.
@@ -3867,6 +3873,9 @@ func (g *Gateway) consoleFrame(rec *SessionRecord, taskID string, state lib.Task
 	if !isConsoleConversation(rec.Key) {
 		return
 	}
+	// The task's last step frame goes out before its end, and none after;
+	// a canceled task's is dropped, as everything else it wrote is.
+	g.closeConsoleSteps(taskID, state != lib.StateCanceled)
 	delivered, ok := g.consoleResults.take(taskID)
 	// The chain's mark is on its root's entry (TaskRef.CardsPending), taken
 	// here once; the caller writes the record.

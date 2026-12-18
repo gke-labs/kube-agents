@@ -1185,7 +1185,11 @@ func (g *Gateway) applyArtifact(ctx context.Context, rec *SessionRecord, rs *rel
 		// A request to the gateway, never rendered to chat.
 		rs.sawDelegate = true
 		g.handleDelegateRequest(ctx, rec, subject, taskID, a.Artifact.Parts)
-	case lib.ArtifactThinking, lib.ArtifactActivity:
+	case lib.ArtifactActivity:
+		// Never rendered to chat. A console turn's own task's tool steps
+		// go out as step frames (console_step_frames.go).
+		g.relayConsoleSteps(rec, taskID, a.Artifact.Parts)
+	case lib.ArtifactThinking:
 		// Debug/audit views only; never rendered to chat.
 	}
 }
@@ -2149,6 +2153,7 @@ func (g *Gateway) lookupTaskSession(ctx context.Context, taskID string) (string,
 // in-memory and KV task index, once the task has ended for the gateway. A
 // straggler for it then finds no route and is dropped.
 func (g *Gateway) retireTaskRoute(ctx context.Context, taskID, correlationID string) {
+	g.forgetConsoleSteps(taskID)
 	g.mu.Lock()
 	delete(g.relays, taskID)
 	delete(g.taskSessions, taskID)

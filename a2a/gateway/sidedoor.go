@@ -618,6 +618,20 @@ func (s *sideDoorAdapter) SetFeedbackRecorder(r FeedbackRecorder) {
 	}
 }
 
+// PostStep reaches the primary for its own conversations when it implements
+// ConsoleStepPoster; a door's conversations take no step frames
+// (errNoTerminalFrames).
+func (s *sideDoorAdapter) PostStep(conversation string, st ConsoleStepOut) error {
+	if s.doorFor(conversation) != nil {
+		return errNoTerminalFrames
+	}
+	poster, ok := s.primary.(ConsoleStepPoster)
+	if !ok {
+		return errNoTerminalFrames
+	}
+	return poster.PostStep(conversation, st)
+}
+
 // PostTurnEnd reaches the primary for its own conversations when it ends
 // console turns (ConsoleTurnEnder); a door's conversation has nothing to end.
 func (s *sideDoorAdapter) PostTurnEnd(conversation, inReplyTo, replySubject string) error {

@@ -529,6 +529,21 @@ func (m *MultiAdapter) SetFeedbackRecorder(r FeedbackRecorder) {
 	}
 }
 
+// PostStep goes to the backend that owns the conversation
+// (ConsoleStepPoster); one that does not implement it answers
+// errNoTerminalFrames, which the caller treats as nothing to do.
+func (m *MultiAdapter) PostStep(conversation string, st ConsoleStepOut) error {
+	a, err := m.pick(conversation)
+	if err != nil {
+		return err
+	}
+	poster, ok := a.(ConsoleStepPoster)
+	if !ok {
+		return errNoTerminalFrames
+	}
+	return poster.PostStep(conversation, st)
+}
+
 // PostTurnEnd goes to the backend that owns the conversation, when it ends
 // console turns (ConsoleTurnEnder); any other backend has nothing to end.
 func (m *MultiAdapter) PostTurnEnd(conversation, inReplyTo, replySubject string) error {

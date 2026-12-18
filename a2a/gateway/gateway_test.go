@@ -332,6 +332,9 @@ type fakeAdapter struct {
 	// answers errNoTerminalFrames, as a chat backend would.
 	takesTerminals bool
 	terminals      []fakeTerminal
+	// steps are the step frames PostStep was given, each with how many
+	// terminal frames were out before it.
+	steps []fakeStep
 	// refusalSubjects are the reply subjects PostRefusal was given.
 	refusalSubjects []string
 	// refusalReplyTos are the refused frames' ids PostRefusal was given.
@@ -599,6 +602,26 @@ func (a *fakeAdapter) PostTerminal(conversation string, t ConsoleTerminal) error
 	}
 	a.terminals = append(a.terminals, fakeTerminal{conversation, t})
 	return nil
+}
+
+type fakeStep struct {
+	Conversation string
+	ConsoleStepOut
+	TerminalsBefore int
+}
+
+// PostStep records a step frame and where it fell among the terminal frames.
+func (a *fakeAdapter) PostStep(conversation string, s ConsoleStepOut) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.steps = append(a.steps, fakeStep{Conversation: conversation, ConsoleStepOut: s, TerminalsBefore: len(a.terminals)})
+	return nil
+}
+
+func (a *fakeAdapter) stepPosts() []fakeStep {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return append([]fakeStep(nil), a.steps...)
 }
 
 func (a *fakeAdapter) setTakesTerminals() {
