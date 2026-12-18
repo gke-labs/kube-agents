@@ -81,11 +81,9 @@ which nobody wants from a busy channel.
 
 Session state lives in a NATS KV bucket, keyed by session key (the bucket also holds the
 gateway's kept refused home posts under `refused.<backend>.`, bounded in count and age,
-"Proactive posts" below, the console's hourly direct-chat aggregate under
-`console.chats-direct.<platform>.<hour>`, a count and an hour per platform, and each Slack
-channel's or Google Chat space's open state under `console.chat-channel.<platform>.<channel>`,
-whether it is open and since when, no names, both the console access design's): `contextId`,
-current pod
+"Proactive posts" below, and the console's hourly direct-chat aggregate under
+`console.chats-direct.<platform>.<hour>`, a count and an hour per platform, the console access
+design's): `contextId`, current pod
 name, bus session name, last-activity timestamp, roster, the task history with each
 task's own addressee (session addressees rotate per incarnation, so a straggler's
 replay must use the addressee its subjects carried, not the record's current one), and

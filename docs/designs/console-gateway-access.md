@@ -1207,29 +1207,20 @@ What a reviewer should weigh, stated without softening:
    any other Google Chat space, and every Teams and Discord channel (neither platform gives a
    signal to build on) are untitled while the gateway's `titlePrivateChannels` switch is off, its
    default until that is decided. A channel made private after a thread was titled keeps the
-   title on that thread's record, but it is not listed. A channel's state lives in a key of its
-   own in the session-state bucket, not on any thread's record:
-   `console.chat-channel.<platform>.<id>`, the Slack channel id or the Google Chat `spaces/…`
-   name in unpadded base64url, holding only whether the channel is open and when (no title, name
-   or thread). Only Slack channels and Google Chat spaces get one. Every turn that places a
-   thread in a channel writes it, the newest by when the platform says the turn was sent (a Slack
-   `ts`, a Google Chat `createTime`; the gateway's clock where there is none) winning, with a
-   conditional write retried a few times on a conflict; a tie reads private. So a turn in a new
-   thread of a channel made private hides every older thread's title, and a turn delivered late
-   reopens nothing. A write that fails is logged and the turn goes on; the channel keeps its
-   stored state until its next turn. `/new` and the idle prune delete a thread's record and never
-   the channel's key, so removing the thread that saw the channel private reopens nothing. The
-   hour's first direct-aggregate write per platform also deletes that platform's channel keys
-   whose state is older than four session TTLs (28 days at the default), which only closes the
-   channel until its next turn. A read takes the keys of the channels on its page. A thread is
-   titled only while its channel's key says open and no thread of the channel with no channel
-   mark was active after the key's time: a gateway rolled back past this change writes no key and
-   rewrites a record without its marks, and that thread's turn may have seen the channel made
-   private. No key, or a key that can't be read or decoded, reads closed. After the upgrade every
-   channel is untitled until its next turn writes its key. A rolled-back gateway ignores the keys
-   and lists by its own rule. A Slack `im` or `mpim`, a Google Chat `DIRECT_MESSAGE` or
-   `GROUP_CHAT`, a Teams personal or group chat, a Discord DM, and anything an adapter can't place
-   (a legacy Google Chat `ROOM`) are never titled.
+   title on that thread's record, but it is not listed. A channel's state is the newest any of its threads' turns
+   reported, by when the platform says the turn was sent (a Slack `ts`, a Google Chat
+   `createTime`; the gateway's clock where there is none): a turn in a new thread of a channel
+   made private hides every older thread's title, and a turn delivered late reopens nothing.
+   `/new` on a thread whose last turn saw its channel private keeps that word and its time on a
+   fresh record, with no title and the route the next message would get; one that saw it open is
+   dropped as before, which can only close the channel. A thread that says
+   private with no time keeps the channel closed. So does a thread of the channel with no channel
+   mark that was active after the newest thread that saw it open: a gateway rolled back past this
+   change rewrites a record without its marks, and that thread's turn may have seen the channel
+   made private.
+   A channel with no turns since keeps its last known state until its records are reaped. A Slack
+   `im` or `mpim`, a Google Chat `DIRECT_MESSAGE` or `GROUP_CHAT`, a Teams personal or group chat,
+   a Discord DM, and anything an adapter can't place (a legacy Google Chat `ROOM`) never get one.
 
 9. **The agent's own tools and credentials do not change**, with one consequence to weigh. On an
    install whose role set lets the agent create pods on its own cluster, the agent could be
