@@ -177,8 +177,9 @@ func (g *Gateway) answersWholeOnLine(conversation string, m OutMessage) bool {
 // none. It reports whether the line carries the acknowledgement. An edit that does
 // not land (a refused layout retries as text first, as a refused post does)
 // posts m as postMessage would, without a layout the edit already had
-// refused, and reports false, so the caller makes the terminal edit.
-func (g *Gateway) answerOnLine(conversation, messageID string, m OutMessage) bool {
+// refused, and reports false, so the caller makes the terminal edit. taskID
+// and correlationID name the task of the line on the log line of such an edit.
+func (g *Gateway) answerOnLine(conversation, messageID string, m OutMessage, taskID, correlationID string) bool {
 	if m.Chat != nil && strings.TrimSpace(m.Text) != "" {
 		err := g.adapter.EditMessage(conversation, messageID, OutMessage{Text: m.Text, Chat: m.Chat, Feedback: m.Feedback})
 		if g.chatOutcome(conversation, err) {
@@ -189,7 +190,7 @@ func (g *Gateway) answerOnLine(conversation, messageID string, m OutMessage) boo
 		}
 	}
 	if err := g.adapter.EditMessage(conversation, messageID, OutMessage{Text: m.Text, Feedback: m.Feedback}); err != nil {
-		g.log.Warn("editing the acknowledgement onto the task's line failed; posting it", "conversation", conversation, "err", err)
+		g.log.Warn("editing the acknowledgement onto the task's line failed; posting it", "conversation", conversation, lib.LogKeyTask, taskID, correlationAttr(correlationID), "err", err)
 		g.postMessage(conversation, m)
 		return false
 	}

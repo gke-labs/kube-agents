@@ -6380,7 +6380,13 @@ spec:
                               -a2a-session-signing-key, -a2a-cap-signing-key, -a2a-mcp-token, -a2a-inject, -a2a-door,
                               -kube-proxy-tls, -credential-proxy-control or -profile-identities, a
                               name of the form <name>-inference-key-<class> or <name>-bus-run-<run>,
-                              and litellm-caller-keys. The operator leaves such an item out.
+                              and litellm-caller-keys. It may name the shared credentials Secret
+                              platform-agent-secrets, but none of these keys of it: API_SERVER_KEY,
+                              SESSION_KV_API_KEY, SESSION_KV_SALT, SANDBOX_SSH_PRIVATE_KEY,
+                              SANDBOX_SSH_PUBLIC_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY,
+                              OPENAI_API_KEY, OPENAI_COMPATIBLE_API_KEY, SLACK_BOT_TOKEN,
+                              SLACK_APP_TOKEN, TEAMS_APP_ID and TEAMS_APP_PASSWORD. The operator
+                              leaves such an item out.
                             properties:
                               key:
                                 description: Key is the Secret key that holds the credential.
@@ -8998,11 +9004,16 @@ spec:
                       description: |-
                         ChatMessagesInboundTotal is the cumulative count of chat messages that
                         reached the gateway, from every platform it serves: Google Chat, Slack,
-                        Teams and its own API port alike. Counted at the gateway's dispatch
-                        hook, which Hermes runs after dropping its own internal events and
-                        before it checks the sender against the allowlist, so an unlisted
-                        user's message counts and nothing the gateway never hands to the hook
-                        does. Read every five minutes from the chat_metrics plugin's
+                        Teams and its own API port alike. A platform's message is counted at
+                        the gateway's dispatch hook, which Hermes runs after dropping its own
+                        internal events and before it checks the sender against the
+                        allowlist, so an unlisted user's message counts. A turn posted to the
+                        agent API's /v1/chat/completions, /v1/responses or /v1/runs counts
+                        once the server answers it below status 400, unless it carries a
+                        non-empty relay, wake or eval-run marker header, which turns a
+                        kube-agents component starts on its own, or relays after the A2A
+                        gateway counted them, carry. Other agent API routes do not count.
+                        Read every five minutes from the chat_metrics plugin's
                         kubeagents_chat_messages_inbound_total on the platform-agent container
                         of the gateway pod that runs Hermes (above one replica, the leader
                         alone), summed across the pods that have led, and from the A2A
