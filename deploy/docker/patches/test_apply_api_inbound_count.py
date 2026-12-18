@@ -267,6 +267,10 @@ class ContractTest(unittest.TestCase):
         self.assertEqual(verify.PERSON_TURN_HEADER, PERSON_TURN_HEADER)
         self.assertEqual(verify.PERSON_TURN_PLATFORM, PERSON_TURN_PLATFORM)
 
+    def test_the_web_console_forwards_the_relay_header(self):
+        source = (REPO / "a2a" / "cmd" / "web-console" / "main.go").read_text()
+        self.assertRegex(source, rf'relayHeader\s*=\s*"{re.escape(RELAY_HEADER)}"')
+
     def test_the_web_console_sends_the_person_turn_header(self):
         source = (REPO / "a2a" / "cmd" / "web-console" / "main.go").read_text()
         self.assertRegex(source, rf'personTurnHeader\s*=\s*"{re.escape(PERSON_TURN_HEADER)}"')

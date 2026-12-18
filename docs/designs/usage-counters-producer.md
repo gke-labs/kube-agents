@@ -189,7 +189,7 @@ same routes without it, so a machine poster that forgets a marker never reads as
 script that sends a turn through the console itself, as the CI deploy's probe does, sends
 `X-Kube-Agents-Relay`; the console passes it on beside its person mark, and a turn carrying both
 is not counted. The header is self-asserted; the most a forged one does is keep an install's
-audits running.
+model-run cron jobs running.
 
 The same watcher body carries the data volume pair, which the poll projects outside
 `status.usage`, into `status.storageStatus.capacityBytes` and `freeBytes` and the

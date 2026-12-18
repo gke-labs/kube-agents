@@ -34,7 +34,7 @@ that forgets a marker can never read as a person. A script that sends a turn
 through the console (the CI deploy's probe) sends ``X-Kube-Agents-Relay``, which
 the console passes on beside its person mark, and a turn carrying both is not
 counted. The header is self-asserted, like the others: anyone holding the API
-key could set it, and the most it does is keep an install's audits running. The helper is appended to the module; the marker
+key could set it, and the most it does is keep an install's model-run cron jobs running. The helper is appended to the module; the marker
 is the trailing comment on the inserted line.
 """
 
@@ -57,7 +57,7 @@ ROUTES_REPLACEMENT = ROUTES_ANCHOR + (
 
 # Headers whose presence, with any non-empty value, marks a turn no person sent:
 # the relay mark (the hermes-bridge sends `hermes-bridge`, hack/ci-deploy.sh's
-# connectivity ping `ci-deploy`), a Hermes wake self-post (kanban_wake_guard.py's
+# connectivity ping and hack/web-console-probe.sh's console turns `ci-deploy`), a Hermes wake self-post (kanban_wake_guard.py's
 # WAKE_HEADER) and an eval harness turn (eval_run_tag.py's header).
 RELAY_HEADER = "X-Kube-Agents-Relay"
 WAKE_HEADER = "X-Kube-Agents-Wake-Turn"
