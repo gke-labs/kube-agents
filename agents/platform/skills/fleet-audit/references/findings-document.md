@@ -273,6 +273,10 @@ field, and publishes nothing:
   goes into a code block: your first code block and all text after it go, and the text before the
   block is cut. When the route notes still do not fit, the location note goes first; the reconciler
   note always stays. A `--dry-run` can leave out a note the real run adds. Do not copy these notes into your `note`.
+  On a document that `assemble --workspace` built, with no collector candidate for the finding,
+  the location note comes from the checkout `workspace` cloned instead: the `declaration` file or
+  the `namespace_directory`, never a `release_declaration` or a `reconciler`, which only the
+  cluster shows. A collector candidate for the same finding wins.
 
 ### Scope, skipped, and limitations
 
