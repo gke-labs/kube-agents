@@ -1022,6 +1022,185 @@
           "active"
         ]
       }
+    },
+    {
+      "name": "a repeated top-level key is outside the grammar",
+      "files": {
+        "knowledge/decision/DEC-2026-001.md": "---\ntype: decision\nid: DEC-2026-001\ntitle: Pin\nstatus: active\nstatus: retired\ndate: '2026-12-01'\nscope:\n  paths:\n  - apps/**\nsources:\n- type: pr\n  ref: acme/gitops#297\n---\n\nBody.\n"
+      },
+      "indexed": {
+        "DEC-2026-001": [
+          "retired"
+        ]
+      },
+      "uncertain": [
+        "DEC-2026-001"
+      ]
+    },
+    {
+      "name": "a repeated scope is outside the grammar",
+      "files": {
+        "knowledge/decision/DEC-2026-001.md": "---\ntype: decision\nid: DEC-2026-001\ntitle: Pin\nstatus: active\ndate: '2026-12-01'\nscope:\n  paths:\n  - apps/**\nsources:\n- type: pr\n  ref: acme/gitops#297\nscope:\n  paths:\n  - b/**\n---\n\nBody.\n"
+      },
+      "indexed": {
+        "DEC-2026-001": [
+          "active"
+        ]
+      },
+      "uncertain": [
+        "DEC-2026-001"
+      ]
+    },
+    {
+      "name": "a colon in a flow list item is outside the grammar",
+      "files": {
+        "knowledge/decision/DEC-2026-001.md": "---\ntype: decision\nid: DEC-2026-001\ntitle: Pin\nstatus: active\ndate: '2026-12-01'\nscope:\n  checks: [a:b]\nsources:\n- type: pr\n  ref: acme/gitops#297\n---\n\nBody.\n"
+      },
+      "indexed": {
+        "DEC-2026-001": [
+          "active"
+        ]
+      },
+      "uncertain": [
+        "DEC-2026-001"
+      ]
+    },
+    {
+      "name": "a CR before a line's newline is outside the grammar",
+      "files": {
+        "knowledge/decision/DEC-2026-001.md": "---\ntype: decision\nid: DEC-2026-001\ntitle: Pin\r\nstatus: active\ndate: '2026-12-01'\nscope:\n  paths:\n  - apps/**\nsources:\n- type: pr\n  ref: acme/gitops#297\n---\n\nBody.\n"
+      },
+      "indexed": {
+        "DEC-2026-001": [
+          "active"
+        ]
+      },
+      "uncertain": [
+        "DEC-2026-001"
+      ]
+    },
+    {
+      "name": "a lone CR inside a value is outside the grammar",
+      "files": {
+        "knowledge/decision/DEC-2026-001.md": "---\ntype: decision\nid: DEC-2026-001\ntitle: Pin\rstatus: retired\nstatus: active\ndate: '2026-12-01'\nscope:\n  paths:\n  - apps/**\nsources:\n- type: pr\n  ref: acme/gitops#297\n---\n\nBody.\n"
+      },
+      "indexed": {
+        "DEC-2026-001": [
+          "active"
+        ]
+      },
+      "uncertain": [
+        "DEC-2026-001"
+      ]
+    },
+    {
+      "name": "a known key in another case is outside the grammar",
+      "files": {
+        "knowledge/decision/DEC-2026-001.md": "---\ntype: decision\nid: DEC-2026-001\ntitle: Pin\nstatus: active\ndate: '2026-12-01'\nScope:\n  paths:\n  - apps/**\nsources:\n- type: pr\n  ref: acme/gitops#297\n---\n\nBody.\n"
+      },
+      "indexed": {
+        "DEC-2026-001": [
+          "active"
+        ]
+      },
+      "uncertain": [
+        "DEC-2026-001"
+      ]
+    },
+    {
+      "name": "a line of U+00A0 inside the frontmatter is outside the grammar",
+      "files": {
+        "knowledge/decision/DEC-2026-001.md": "---\ntype: decision\nid: DEC-2026-001\ntitle: Pin\n \nstatus: active\ndate: '2026-12-01'\nscope:\n  paths:\n  - apps/**\nsources:\n- type: pr\n  ref: acme/gitops#297\n---\n\nBody.\n"
+      },
+      "indexed": {},
+      "uncertain": [
+        "DEC-2026-001"
+      ]
+    },
+    {
+      "name": "a CR in a comment line is outside the grammar",
+      "files": {
+        "knowledge/decision/DEC-2026-001.md": "---\ntype: decision\nid: DEC-2026-001\ntitle: Pin\nstatus: active\ndate: '2026-12-01'\nscope:\n  paths:\n  - apps/**\nsources:\n- type: pr\n  ref: acme/gitops#297\n# note\rsuperseded_by: DEC-2026-002\n---\n\nBody.\n"
+      },
+      "indexed": {
+        "DEC-2026-001": [
+          "active"
+        ]
+      },
+      "uncertain": [
+        "DEC-2026-001",
+        "DEC-2026-002"
+      ]
+    },
+    {
+      "name": "a line of U+0085 is outside the grammar",
+      "files": {
+        "knowledge/decision/DEC-2026-001.md": "---\ntype: decision\nid: DEC-2026-001\ntitle: Pin\n\nstatus: active\ndate: '2026-12-01'\nscope:\n  paths:\n  - apps/**\nsources:\n- type: pr\n  ref: acme/gitops#297\n---\n\nBody.\n"
+      },
+      "indexed": {
+        "DEC-2026-001": [
+          "active"
+        ]
+      },
+      "uncertain": [
+        "DEC-2026-001"
+      ]
+    },
+    {
+      "name": "a type other than decision or lesson is outside the grammar, and not indexed",
+      "files": {
+        "knowledge/decision/DEC-2026-001.md": "---\ntype: note\nid: DEC-2026-001\ntitle: Pin\nstatus: active\ndate: '2026-12-01'\nscope:\n  paths:\n  - apps/**\nsources:\n- type: pr\n  ref: acme/gitops#297\n---\n\nBody.\n"
+      },
+      "indexed": {},
+      "uncertain": [
+        "DEC-2026-001"
+      ]
+    },
+    {
+      "name": "a status outside the five is not indexed",
+      "files": {
+        "knowledge/decision/DEC-2026-001.md": "---\ntype: decision\nid: DEC-2026-001\ntitle: Pin\nstatus: done\ndate: '2026-12-01'\nscope:\n  paths:\n  - apps/**\nsources:\n- type: pr\n  ref: acme/gitops#297\n---\n\nBody.\n"
+      },
+      "indexed": {}
+    },
+    {
+      "name": "an empty title is not indexed",
+      "files": {
+        "knowledge/decision/DEC-2026-001.md": "---\ntype: decision\nid: DEC-2026-001\ntitle: ''\nstatus: active\ndate: '2026-12-01'\nscope:\n  paths:\n  - apps/**\nsources:\n- type: pr\n  ref: acme/gitops#297\n---\n\nBody.\n"
+      },
+      "indexed": {}
+    },
+    {
+      "name": "a guard severity outside block, warn and info is not indexed",
+      "files": {
+        "knowledge/decision/DEC-2026-001.md": "---\ntype: decision\nid: DEC-2026-001\ntitle: Pin\nstatus: active\ndate: '2026-12-01'\nscope:\n  paths:\n  - apps/**\nsources:\n- type: pr\n  ref: acme/gitops#297\nguard:\n  rule: no-latest\n  severity: fatal\n---\n\nBody.\n"
+      },
+      "indexed": {}
+    },
+    {
+      "name": "an active lesson without a pull request is not indexed",
+      "files": {
+        "knowledge/lesson/LES-2026-001.md": "---\ntype: lesson\nid: LES-2026-001\ntitle: Pin\nstatus: active\ndate: '2026-12-01'\nscope:\n  paths:\n  - apps/**\nsources:\n- type: pr\n  ref: acme/gitops#297\n---\n\nBody.\n"
+      },
+      "indexed": {}
+    },
+    {
+      "name": "an active lesson with a pull request is indexed",
+      "files": {
+        "knowledge/lesson/LES-2026-001.md": "---\ntype: lesson\nid: LES-2026-001\ntitle: Pin\nstatus: active\ndate: '2026-12-01'\nscope:\n  paths:\n  - apps/**\nsources:\n- type: pr\n  ref: acme/gitops#297\nevidence:\n  pull_request: acme/gitops#297\n---\n\nBody.\n"
+      },
+      "indexed": {
+        "LES-2026-001": [
+          "active"
+        ]
+      }
+    },
+    {
+      "name": "a record with no type is not indexed",
+      "files": {
+        "knowledge/decision/DEC-2026-001.md": "---\nid: DEC-2026-001\ntitle: Pin\nstatus: active\ndate: '2026-12-01'\nscope:\n  paths:\n  - apps/**\nsources:\n- type: pr\n  ref: acme/gitops#297\n---\n\nBody.\n"
+      },
+      "indexed": {}
     }
   ]
 }

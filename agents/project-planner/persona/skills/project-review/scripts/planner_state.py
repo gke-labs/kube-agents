@@ -776,8 +776,6 @@ def frontmatter_outside_grammar(head: str) -> str:
         if key in seen:
             return f"duplicate {key}"
         seen.add(key)
-        if key not in _FM_KNOWN and go_fold(key) in _FM_KNOWN:
-            return f"key case {key}"
         i += 1
         body = []
         while i < len(lines) and lines[i].startswith((" ", "-")):
