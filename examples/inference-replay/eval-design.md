@@ -720,12 +720,17 @@ the `litellm-config` ConfigMap itself (`hack/replay-proxy/litellm_key.py`) and k
   a stream LiteLLM cuts off still reaches the client, and what LiteLLM sends after a fallback in the
   middle of a stream hasn't been ruled out, so they stay keyed;
 - the source of every ConfigMap file except the caller-auth hook and the trace logger, each neutral
-  only while its sha256 is the one it was classified at. The thinking-replay and cache-marker hooks
+  only while its sha256 is the one it was classified at, and the call-log hook (below). The thinking-replay and cache-marker hooks
   rewrite requests, the OAuth2 and session-affinity hooks write into them, and a file nobody has
   classified is keyed too. Data files no pin can hold are always keyed: `redactor.py` and
   `redaction.yaml` through the redaction component while the hook is on and by their bytes
   otherwise, and the trace logger's rule file by its bytes. A test fails if a keyed hook's source
-  ever names them;
+  ever names them. The call-log hook is the one departure from keying by default: its source is
+  out of the key whatever its bytes, so an edit to it costs no cache miss. Tests stand in for a
+  pin: it overrides only LiteLLM's observe-only hooks, leaves every request, answer and stream chunk
+  it is handed as it was and in order, changes nothing it imports, and no keyed file imports
+  it. They catch the likely slips in a logger rather than everything Python can do, so an edit to
+  it is still reviewed as a key change. Its callback's place among the callbacks stays keyed;
 - the image without its digest when its tag is a whole release version (`v?<major>.<minor>[.<patch>]`, optionally `-stable`). The version tag
   stays in, since a LiteLLM release can translate a request to Gemini differently, and release tags
   are assumed never to move. A reference with no tag, a tag that moves by design (`latest`, `main`,
