@@ -21,7 +21,8 @@ package gateway
 //
 // Slack, Google Chat and Teams draw a Confirm control under the reply that
 // made the offer, and Discord reads a typed "confirm" (confirm_control.go);
-// no persona writes the marker yet, so nothing a person uses changes. The
+// the cluster persona writes the marker when it proposes a change it did not
+// publish (agents/cluster/persona/instructions.md §2). The
 // console's confirm frame (chat.console.<token>.confirm) keeps its path and
 // is not held to an offer (#8812 removes it); the inject door's confirm names its
 // offer (injectRequest.OfferID), which its read route reports
@@ -363,8 +364,10 @@ func (g *Gateway) tellConfirmRefused(conversation string, msg InboundMessage, ba
 // legacyInjectConfirm reports an inject door confirm that names no offer: the
 // eval harness's confirm as it was before offers (#4429 PR 1), which the door
 // takes only with A2A_INJECT_CONFIRM on an eval install. It keeps its old path
-// until a persona emits the offer marker (PR 3), which makes an offer id
-// required there; a confirm that names an offer is always held to it.
+// for the eval case that confirms without an offer
+// (cluster-profile-confirmed-pdb-pull-request) until a follow-up to the
+// persona's marker (#4429 PR 3) makes an offer id required there; a confirm
+// that names an offer is always held to it.
 func (g *Gateway) legacyInjectConfirm(msg InboundMessage, backend string) bool {
 	return g.cfg.InjectConfirm && backend == injectBackend && msg.OfferID == ""
 }

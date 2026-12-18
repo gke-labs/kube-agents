@@ -403,8 +403,8 @@ type injectRequest struct {
 	Intent string `json:"intent,omitempty"`
 	// OfferID names the offer a confirm approves (InboundMessage.OfferID):
 	// the conversation's live offer, which the read route reports
-	// (probeReport.OfferID). Optional with intent "confirm" until a persona
-	// emits the offer marker (#4429 PR 3): without it the confirm takes
+	// (probeReport.OfferID). Optional with intent "confirm" until a follow-up
+	// to the persona's offer marker (#4429 PR 3): without it the confirm takes
 	// its old path (legacyInjectConfirm); with it, a confirm naming an id
 	// that is not the conversation's
 	// live offer, or from an author who is not a requester of the

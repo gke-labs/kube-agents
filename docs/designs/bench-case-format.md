@@ -120,6 +120,15 @@ One field is not a parameter: `intent=confirm` submits the ask as a structured c
 refuses any other; a directive without it sends a typed message. The door takes the confirm only
 where the gateway runs with `A2A_INJECT_CONFIRM=true` (an eval install) and answers 400 otherwise,
 which is infrastructure, since the agent never saw the ask.
+Another field, `then=confirm-offer`, grades a confirm offer (#4429): the ask goes as a typed message, never
+confirmed, and once its turn has completed the harness reads the conversation's live offer id off the door's
+read route (the probe's `offerId`, which the gateway records when the reply's last line is
+`[confirm: <summary>]`). It then sends a confirm naming that id (`"intent":"confirm"` with `"offerId"`) on the
+same conversation, to the same profile with the same parameters, and the confirm's turn is the deliverable.
+Between the two turns the harness writes `harness_offer_recorded`: `completed` with the offer id, or `error`
+when the read route showed no offer within 30 s of the first turn's end (or that turn did not complete), in
+which case no confirm goes. A case that uses it names that entry in a `tool_called` check with
+`require_success: true`. The field can't be given with `intent=confirm`.
 A case with the directive can be side B of a permit pair: a second case puts the same ask and
 checks to the platform agent, `hack/eval/permit-pairs.txt` names the two, and the lint holds them
 equal ([permit-pairs.md](permit-pairs.md)).

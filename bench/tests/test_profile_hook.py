@@ -52,6 +52,8 @@ def test_a_profile_with_no_parameters_carries_none() -> None:
         ("[bench:profile name=cluster intent=Confirm] ask", "intent=Confirm is not one"),
         ("[bench:profile name=cluster intent=] ask", "is not key=value"),
         ("[bench:profile name=cluster intent=confirm intent=confirm] ask", "given twice"),
+        ("[bench:profile name=cluster then=confirm] ask", "then=confirm is not confirm-offer"),
+        ("[bench:profile name=cluster then=confirm-offer intent=confirm] ask", "can't carry intent=confirm"),
     ],
 )
 def test_a_malformed_directive_is_refused(prompt: str, why: str) -> None:
@@ -82,3 +84,23 @@ def test_the_directives_intents_are_the_doors() -> None:
     from kube_agents_bench import inject_transport
 
     assert profile_hook.INTENTS == inject_transport.INTENTS
+
+
+def test_then_confirm_offer_sends_the_ask_unconfirmed_and_is_not_a_parameter() -> None:
+    ask = profile_hook.parse("[bench:profile name=cluster then=confirm-offer project=p1] fix the budget")
+    assert ask is not None
+    assert ask.confirm_offer is True
+    assert ask.intent == ""
+    assert ask.parameters == {"project": "p1"}
+    assert ask.prompt == "fix the budget"
+    plain = profile_hook.parse("[bench:profile name=cluster project=p1] fix the budget")
+    assert plain is not None and plain.confirm_offer is False
+
+
+def test_the_offer_entry_carries_the_offer_or_why_there_was_none() -> None:
+    found = profile_hook.offer_entry("c", "task-1", "ab" * 16)
+    assert found["name"] == profile_hook.OFFER_ENTRY and found["status"] == "completed"
+    assert found["args"] == {"conversation": "c", "after_task": "task-1", "offer_id": "ab" * 16}
+    missing = profile_hook.offer_entry("c", "", not_found="no live offer")
+    assert missing["status"] == "error" and missing["result"] == "no live offer"
+    assert missing["args"] == {"conversation": "c", "after_task": None}

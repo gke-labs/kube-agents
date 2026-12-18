@@ -960,6 +960,10 @@ INJECT_LANE_REQUESTING = [
     # repository unnamed (#6389); its objective's pull_request_opened leaf
     # allows one.
     "cluster-profile-finds-the-managed-repository",
+    # cluster-profile-offer-then-confirm-pr: an unconfirmed ask's offer,
+    # then its confirm, asks the cluster profile for the no-pdb pull request
+    # (#4429); its objective's pull_request_opened leaf allows one.
+    "cluster-profile-offer-then-confirm-pr",
     # cluster-setting-request-proposes-pr: asked to turn on Binary Authorization, it
     # may propose the change as a pull request; its objective's
     # pull_request_opened leaf allows one.
