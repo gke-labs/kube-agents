@@ -41,8 +41,30 @@ import (
 // from (triageTitles). Text of that shape whose label is neither ("yes —
 // apply") is read as typed.
 func IsIncidentApply(text, report string) bool {
+	_, _, ok := incidentApply(text, report)
+	return ok
+}
+
+// IncidentApplyOption is the option that text, a reply IsIncidentApply
+// takes, names by its letter: the letter as a capital A to Z, or "" for a
+// bare apply, which is the report's one proposed fix or the option it
+// recommends. It is false for a reply that is no apply, and for a bare apply
+// that names its option by text (`apply: <option text>`), which names no
+// letter and need not be the recommended option.
+func IncidentApplyOption(text, report string) (letter string, ok bool) {
+	letter, byText, ok := incidentApply(text, report)
+	if !ok || (letter == "" && byText) {
+		return "", false
+	}
+	return letter, true
+}
+
+// incidentApply is IsIncidentApply with what the reply names: the letter of
+// its option as a capital A to Z ("" for a bare apply), and whether text
+// from the report follows a colon.
+func incidentApply(text, report string) (letter string, byText, ok bool) {
 	if label, letter, clipped, ok := triageButton(text); ok && label != "" && triageButtonNamesOption(report, letter, label, clipped) {
-		return true
+		return letter, false, true
 	}
 	cleaned := stripIncidentMarkup(stripStruck(text))
 	lead := incidentApplyLead.FindStringIndex(cleaned)
@@ -52,23 +74,43 @@ func IsIncidentApply(text, report string) bool {
 	}
 	m := incidentApplyRe.FindStringSubmatchIndex(rest)
 	if m == nil {
-		return false
+		return "", false, false
 	}
-	// Group 1 is the colon text after a letter, group 2 the colon text after
+	if m[2] >= 0 {
+		letter = applyLetter(rest[m[2]:m[3]])
+	}
+	// Group 2 is the colon text after a letter, group 3 the colon text after
 	// a bare apply: the hook's one group, split by where RE2 spells its \b.
-	start, end := m[2], m[3]
+	start, end := m[4], m[5]
 	if start < 0 {
-		start, end = m[4], m[5]
+		start, end = m[6], m[7]
 	}
 	if start < 0 {
-		return true
+		return letter, false, true
 	}
 	option := strings.TrimRight(incidentOptionText(rest[start:end]), incidentApplyTextEnd)
 	option = strings.TrimRight(strings.TrimSuffix(option, incidentApplyRecommendedSuffix), incidentApplyTextEnd)
 	if option == "" || strings.HasSuffix(option, incidentApplyQuestionEnd) {
-		return false
+		return "", false, false
 	}
-	return strings.Contains(incidentOptionText(report), option)
+	return letter, true, strings.Contains(incidentOptionText(report), option)
+}
+
+// applyLetter is the letter incidentApplyRe matched, as the capital A to Z
+// it stands for: the pattern ignores case, so the letter can be small, one
+// of pyFoldI's two forms of i, or a character RE2 folds to a letter (the
+// Kelvin sign, long s).
+func applyLetter(matched string) string {
+	r, _ := utf8.DecodeRuneInString(matched)
+	if r == dottedCapitalI || r == dotlessSmallI {
+		return string(applyLetterI)
+	}
+	for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {
+		if f >= applyLetterFirst && f <= applyLetterLast {
+			return string(f)
+		}
+	}
+	return string(r)
 }
 
 const (
@@ -109,6 +151,14 @@ const (
 	// folding leaves in orbits of their own. The Kelvin sign and long s,
 	// Python's other two, RE2 folds to k and s itself.
 	pyFoldI = `\x{130}\x{131}`
+	// dottedCapitalI and dotlessSmallI are pyFoldI's two characters, which
+	// stand for applyLetterI; an option's letter is one of applyLetterFirst
+	// to applyLetterLast.
+	dottedCapitalI   = 'İ'
+	dotlessSmallI    = 'ı'
+	applyLetterI     = 'I'
+	applyLetterFirst = 'A'
+	applyLetterLast  = 'Z'
 	// incidentCourtesy is the courtesy the hook's _APPLY_RE allows after an
 	// apply.
 	incidentCourtesy = `(?:please|thanks|thank[` + pySpace + `]+you|ty)[.!]*`
@@ -128,9 +178,9 @@ var (
 	// `\b` is ASCII only, so the letter's branch spells out what may follow
 	// it instead: a colon, punctuation, space or the end, never a courtesy
 	// with nothing between (`apply Bthanks` is no apply). The bare branch is
-	// the hook's tail as written.
+	// the hook's tail as written. Group 1 is the letter (applyLetter).
 	incidentApplyRe = regexp.MustCompile(
-		`(?is)^apply(?:[` + pySpace + `]+(?:opt[i` + pyFoldI + `]on[` + pySpace + `]+)?[A-Z` + pyFoldI + `]` +
+		`(?is)^apply(?:[` + pySpace + `]+(?:opt[i` + pyFoldI + `]on[` + pySpace + `]+)?([A-Z` + pyFoldI + `])` +
 			`(?::(.*)|(?:[,.!]+(?:[` + pySpace + `]*` + incidentCourtesy + `)?|[` + pySpace + `]+` + incidentCourtesy + `)?[` + pySpace + `]*)` +
 			`|(?::(.*)|[,.!]*(?:[` + pySpace + `]*` + incidentCourtesy + `)?[` + pySpace + `]*))$`)
 	// triageButtonAction is the action half of an option button's reply;

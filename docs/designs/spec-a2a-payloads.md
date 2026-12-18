@@ -1201,7 +1201,8 @@ report carries it. It is the word that the stored incident row of a new alert th
 can differ: a reply of an alert run in a thread recorded with no source, and a thread delivery of an
 alert run, are stored under another source and relayed with `a2a-alert`. So an absent field does
 not say that the report is no alert run's. A reader frames the text the same
-way with or without it; the hermes-bridge writes it on the log line of the attach. A click on a choice button that
+way with or without it, with one exception: under `a2a-alert` the hermes-bridge adds the text of the option that an `apply`
+reply picks (`a2a/docs/hermes-bridge.md`). The hermes-bridge writes the field on the log line of the attach. A click on a choice button that
 opens a turn in a chat thread carries the report kept as the message the click was made on, or no
 part, whatever the thread's newest is, on either route; the gateway reads its memory alone for
 the report of such a click. A stored report names the message of its post, and the gateway reads
@@ -1219,7 +1220,7 @@ and no report kept on its root: its turn opens on the platform route with no par
 session route the gateway opens no turn for it. The hermes-bridge (the platform route, the install's default) frames
 the text as it frames a report it looked up, untrusted and ahead of the words, and skips the lookup
 (`a2a/docs/hermes-bridge.md`); the a2a-worker (the session route) frames it the same way
-(`lib.FrameReport`) on the task's opening prompt. `text` is at most 64 KiB
+(`lib.FrameReport`) on the task's opening prompt, with no text of a picked option. `text` is at most 64 KiB
 (`lib.PushedReportTextCap`), cut by the gateway with a note; a part with no text, text past the cap,
 a task id that is not a subject token, an incident source that is not one of the gateway's
 (`lib.ValidKeptIncidentSource`), or a second part is ignored (`lib.PushedReportOf`) and the
