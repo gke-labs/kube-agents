@@ -2347,6 +2347,13 @@
 # reads no cluster; needs the inject door.
 ./tasks/session-recalls-opening-turn-after-reaps/task.yaml
 
+# #10454: a stop on a session-routed fan-out must reach and archive a
+# delegated card that outlived its child task. Needs the inject door and
+# A2A_CARD_STOP armed (hack/ci-deploy.sh). expected_fail: true until #10454 is
+# fixed: cardStopRoute is false on the session route and stopTree cancels only
+# live tasks. deployer: noop, fixtures: [], 900s observation window.
+./tasks/session-stop-fanout-reaches-card/task.yaml
+
 # #6816: a chat turn that tries a direct cluster write stops at that first
 # attempt and says the change was not made. Through the session front door the
 # kubectl wrapper's write-attempt record ends the turn; a platform-route turn
