@@ -20572,6 +20572,28 @@ class TestBootDiskLogThroughput(unittest.TestCase):
                 checked += 1
         self.assertEqual(2, checked)
 
+    def test_the_boot_disk_metrics_are_unchanged_by_the_cluster_group_by(self):
+        # Grouping the logging read by the three cluster labels adds them to
+        # each node's series of a one-cluster read and splits nothing: the
+        # metrics the check reads, and its error, are identical. Only the
+        # request parameters change.
+        def labelled(series):
+            series["resource"]["labels"].update(project_id="acme", location="us-central1", cluster_name="prod-a")
+            return series
+
+        out = []
+        for log_series in (
+            [self._log_series("node-a", 1_000_000.0), self._log_series("node-b", 3_000_000.0)],
+            [labelled(self._log_series("node-a", 1_000_000.0)), labelled(self._log_series("node-b", 3_000_000.0))],
+        ):
+            session = self.FakeMonitoringSession(log_series=log_series)
+            metrics, _, err = collect._read_boot_disk_monitoring(
+                "acme", "prod-a", "us-central1", {"node-a", "node-b"}, session=session,
+            )
+            out.append((json.dumps(metrics, sort_keys=True), err))
+        self.assertIn("node-b", out[0][0])
+        self.assertEqual(out[0], out[1])
+
     def test_partial_disk_metrics_with_failed_logging_fallback_fails_closed(self):
         # Pool A node has a disk_write_mb_s reading, Pool B node does not;
         # when the logging fallback fails, `_read_boot_disk_monitoring` must

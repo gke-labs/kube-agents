@@ -7347,6 +7347,29 @@ class LogVolumeTest(unittest.TestCase):
                 query = urllib.parse.urlencode(params, doseq=True)
                 monitoring_exclusion.rebuilt_query(query, PROJECT, LOCATION, "seeded-a")
 
+    def test_the_printed_log_volume_is_unchanged_by_the_cluster_group_by(self):
+        # Grouping by the three cluster labels adds them to each series of a
+        # one-cluster read and splits nothing: the rows the gate prints, and
+        # the totals, are byte-identical. Only the request parameters change.
+        class Labelled(FakeSession):
+            def get(self, url, params=None, timeout=None):
+                answer = super().get(url, params, timeout)
+                body = json.loads(answer.text)
+                for series in body["timeSeries"]:
+                    series["resource"]["labels"].update(project_id=PROJECT, location=LOCATION, cluster_name="seeded-a")
+                return FakeResponse(200, json.dumps(body))
+
+        printed = []
+        for session in (FakeSession(scale={("kube-system", "fluentbit-gke"): 5}),
+                        Labelled(scale={("kube-system", "fluentbit-gke"): 5})):
+            volume = ur.fetch_log_volume(session, PROJECT, "seeded-a", LOCATION, *WINDOW, now=LATER)
+            gate = {"verdict": ur.GATE_RISK, "reasons": ["r"], "first_start": volume["first_start"],
+                    "last_end": volume["last_end"], "after_complete_at": volume["after_end"],
+                    "after_complete": volume["after_complete"], "log_volume": volume}
+            printed.append(("\n".join(ur._gate_lines(gate)), {k: v for k, v in volume.items() if k != "requests"}))
+        self.assertTrue(printed[0][1]["rows"])
+        self.assertEqual(printed[0], printed[1])
+
     def test_an_incomplete_after_week_is_clamped_to_now_and_breaches_nothing(self):
         now = WINDOW[1] + timedelta(days=2)
         volume = ur.fetch_log_volume(FakeSession(scale={KONNECTIVITY: 10}), PROJECT, "seeded-a", LOCATION, *WINDOW, now=now)
