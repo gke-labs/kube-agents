@@ -5772,12 +5772,9 @@ func TestProposeAndResolveAreRefusedOnAnExtraQuerySubjectInAnyCase(t *testing.T)
 	defer cur.Stop()
 
 	for _, action := range []string{"propose", "resolve", "PROPOSE", "Resolve", " propose ", "rEsOlVe"} {
-		resp, replied, err := requestMemoryQuerySubject(ctx, client, extra, MemoryQueryRequest{Action: action, Repo: "acme/gitops"})
-		if err != nil && !strings.Contains(err.Error(), "restricted to "+SubjectMemoryQuery) {
-			t.Fatalf("%q: %v", action, err)
-		}
-		if err == nil && (!replied || !strings.Contains(resp.Error, "restricted to "+SubjectMemoryQuery)) {
-			t.Errorf("%q on %s: want a refusal naming %s, got replied=%v %+v", action, extra, SubjectMemoryQuery, replied, resp)
+		_, replied, err := requestMemoryQuerySubject(ctx, client, extra, MemoryQueryRequest{Action: action, Repo: "acme/gitops"})
+		if !replied || err == nil || !strings.Contains(err.Error(), "restricted to "+SubjectMemoryQuery) {
+			t.Errorf("%q on %s: want a refusal naming %s, got replied=%v err=%v", action, extra, SubjectMemoryQuery, replied, err)
 		}
 	}
 }
