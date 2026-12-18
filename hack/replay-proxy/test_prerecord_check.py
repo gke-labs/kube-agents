@@ -860,6 +860,13 @@ class OwnerVouchesTest(_MismatchBase):
                 self.assertEqual(len(hits), 1, c.findings)
                 self.assertTrue(hits[0].endswith(reason), hits[0])
         cl = Cluster()
+        self._leftover(cl, {"kind": "Deployment", "name": "x\nReplay proxy: clean" + "y" * 200, "uid": "u-x"})
+        code, c = check(cl)
+        hit = next(f for f in c.findings if f.startswith("kubeagents-system/deployments/leftover "))
+        self.assertNotIn("\n", hit)
+        shown = "x?Replay proxy: clean"
+        self.assertIn(f"owner Deployment/{shown}{'y' * (pc.OWNER_NAME_CHARS - len(shown))}... doesn't exist", hit)
+        cl = Cluster()
         cl.daemonsets.append({"metadata": {"name": "sneaky", "namespace": "tools",
                                            "ownerReferences": [{"kind": "Deployment", "name": "nope"}]}})
         code, c = check(cl)
@@ -1068,6 +1075,8 @@ class ControllerTemplateTest(_MismatchBase):
         gke_host = {"hostNetwork": True, "containers": [{"image": "gke.gcr.io/x:v1"}]}
         ref = [{"kind": "DaemonSet", "name": "anetd", "uid": None}]
         cl = Cluster()
+        # anetd without a uid too, so only the reference's missing uid can refuse it, not a mismatch.
+        cl.daemonsets[0]["metadata"]["uid"] = None
         cl.all_pods.append({"metadata": {"name": "rider-x", "namespace": "kube-system", "ownerReferences": ref},
                             "spec": gke_host})
         cl.daemonsets.append(dict(controller("DaemonSet", "rider", "kube-system", gke_host),

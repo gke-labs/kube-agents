@@ -255,6 +255,18 @@ class TimedOut(Exception):
 _DEADLINE = [float("inf")]
 
 
+# How much of a name from an ownerReference a finding quotes. The API server
+# checks only that the field is set, so a name can be long or hold a newline.
+OWNER_NAME_CHARS = 80
+
+
+def printable(value: Any) -> str:
+    """A name from an object, safe for a one-line finding: control characters
+    become "?", and it is cut at OWNER_NAME_CHARS."""
+    text = "".join(ch if ch.isprintable() else "?" for ch in str(value))
+    return text if len(text) <= OWNER_NAME_CHARS else text[:OWNER_NAME_CHARS] + "..."
+
+
 def run(cmd: Sequence[str], stdin: Optional[str] = None) -> Tuple[int, str, str]:
     left = _DEADLINE[0] - time.monotonic()
     if left <= 0:
@@ -412,15 +424,12 @@ class Check:
                 return obj
         return None
 
-    def vouched(self, obj: Dict[str, Any], passes: Callable[[Dict[str, Any]], bool], hops: int = MAX_OWNER_HOPS) -> bool:
-        """Whether obj's owners vouch for it (#10391): it names at least one
-        owner, and every owner it names resolves (resolve_owner) and either
-        passes on its own (passes) or is vouched for in turn, within hops."""
-        return self.not_vouched(obj, passes, hops) is None
-
     def not_vouched(self, obj: Dict[str, Any], passes: Callable[[Dict[str, Any]], bool],
                     hops: int = MAX_OWNER_HOPS) -> Optional[str]:
-        """Why obj's owners don't vouch for it (vouched), for the finding; None when they do."""
+        """Why obj's owners don't vouch for it (#10391), for the finding; None
+        when they do: it names at least one owner, and every owner it names
+        resolves (resolve_owner) and either passes on its own (passes) or is
+        vouched for in turn, within hops."""
         refs = obj.get("metadata", {}).get("ownerReferences") or []
         if not refs:
             return "it names no owner"
@@ -428,7 +437,7 @@ class Check:
             return f"its owner chain is longer than {MAX_OWNER_HOPS}"
         namespace = obj.get("metadata", {}).get("namespace") or self.args.namespace
         for ref in refs:
-            named = f"{ref.get('kind', '')}/{ref.get('name', '')}"
+            named = f"{printable(ref.get('kind', ''))}/{printable(ref.get('name', ''))}"
             owner = self.resolve_owner(ref, namespace)
             if owner is None:
                 if ref.get("kind", "") not in OWNER_RESOURCES:
@@ -627,8 +636,8 @@ class Check:
     def inherits_exemption(self, kind: str, obj: Dict[str, Any], ns: str) -> bool:
         """Whether a ReplicaSet or Job takes its parent's exemption: every owner it
         names is its template parent kind (TEMPLATE_PARENT), resolves by name and
-        uid, and is exempt itself (template_exempt), as vouched asks of every
-        owner."""
+        uid, and is exempt itself (template_exempt), as not_vouched asks of
+        every owner."""
         parent_kind = TEMPLATE_PARENT.get(kind)
         refs = obj.get("metadata", {}).get("ownerReferences") or []
         if not parent_kind or not refs or any(r.get("kind") != parent_kind for r in refs):
