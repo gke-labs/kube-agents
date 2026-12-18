@@ -119,7 +119,8 @@ itself and the stage fires at once. Only the recorded card counts: a card under 
 the hand-off did not file is one it archives as stale, so before the hand-off has recorded anything
 the stage waits for the fallback. A card a person may still unblock waits for the fallback too,
 but a `blocked` card whose `block_kind` is `capacity`, kanban admission's refusal, counts as settled:
-nothing unblocks it, so the fallback would only delay the audits. The
+the install could not take it, and waiting gains nothing unless a person retries it. One retried
+after the audits start runs beside them, as it would after the fallback. The
 scan marker is read with the hand-off's own reader (`read_scan_marker`), which refuses a marker with
 no readable `task_id` as the hand-off does, and the sweep and its cluster cards with its own board
 read (`read_board`); a board that cannot be read, or that does not have the sweep, is waited on.

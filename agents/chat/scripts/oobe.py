@@ -23,9 +23,9 @@ that chat, and a failed run with its stderr. So the other three stages write to
 rather than raised: neither may post, or change delivery's exit.
 
 The first-run audits stage fires when the ranking card the hand-off recorded for the scan has
-finished, or kanban admission blocked it with kind ``capacity``, read through the hand-off's own reads (``bootstrap_handoff``). It
-does not wait for delivery, which needs a human message, and it does not look for
-the report file, which is on the sandbox's volume when the sandbox is on. A scan
+finished, or kanban admission blocked it with kind ``capacity``, read through the hand-off's own
+reads (``bootstrap_handoff``). It does not wait for delivery, which needs a human message, and it
+does not look for the report file, which is on the sandbox's volume when the sandbox is on. A scan
 that has not settled by the hand-off's own deadline plus ``RANKING_ALLOWANCE_SECONDS``
 after its sweep was filed fires anyway.
 
@@ -117,8 +117,11 @@ PAUSED_STATE = "paused"
 # unblock a card, and the fallback covers one nobody does.
 FINISHED_STATUSES = bootstrap_handoff.SWEEP_FINISHED + (bootstrap_handoff.ARCHIVED,)
 # Except a card kanban admission refused (deploy/docker/patches/kanban_admission.py, CAPACITY_KIND):
-# nothing unblocks it, so the fallback would only delay the audits. Hermes keeps tasks.block_kind
-# across an unblock and overwrites it on the next block, so it is read only on a blocked card.
+# the install could not take it, and waiting gains nothing unless a person retries it; one retried
+# after the audits start runs beside them, as after the fallback. Hermes keeps tasks.block_kind
+# across an unblock and block_task overwrites it, so it is read only on a blocked card; the circuit
+# breaker's block leaves it as it was, so a retried capacity card that then trips the breaker
+# also counts.
 CAPACITY_BLOCK_KIND = "capacity"
 BLOCK_KIND_COLUMN = "block_kind"
 
