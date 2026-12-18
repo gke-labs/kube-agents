@@ -15,7 +15,8 @@ const (
 	// read whole: a long JWT's first parts, or a PEM block, included.
 	childResultScrubMargin = 16 << 10
 	// childScrubbedWarning is the Warn a changed text logs. It names the
-	// child, its profile, the parent, the state and the route, never the text.
+	// child (as the line's task, with its correlationId), its profile, the
+	// parent, the state and the route, never the text.
 	childScrubbedWarning = "child result scrubbed at the gateway: the executor's own scrub let a credential shape through"
 )
 
@@ -63,7 +64,7 @@ func capWithNote(out string, cut bool, capBytes int, note string) string {
 // noteChildScrubbed logs childScrubbedWarning for a child's text the scrub
 // changed on route path, and counts it there.
 func (g *Gateway) noteChildScrubbed(path string, child TaskRef, parentID string, state lib.TaskState) {
-	g.log.Warn(childScrubbedWarning,
+	g.log.Warn(childScrubbedWarning, lib.LogKeyTask, child.ID, correlationAttr(child.CorrelationID),
 		"child", child.ID, "profile", child.Addressee, "parent", parentID, "state", string(state), "path", path)
 	g.metrics.childResultScrubbed(path)
 }
