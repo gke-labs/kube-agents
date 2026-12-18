@@ -3109,8 +3109,9 @@ CALLER_ROLE_CURATOR = "curator"
 # platform agent's own shell keeps the full list: its upgrade-readiness watch
 # grades an excluded cluster's versions from it, as the exclusion's docs say.
 # The watch's own broker route (upgrade_readiness_watch_answer) gives a
-# helpers-profile run of that script the same unfiltered list, cut to names,
-# locations and versions, by the broker's fixed argv rather than this relay.
+# helpers-profile run of that script the same unfiltered list, cut to its
+# version fields (UPGRADE_READINESS_WATCH_CLUSTER_FIELDS, names included), by
+# the broker's fixed argv rather than this relay.
 # The scope role is left out too: its lookups are the reconcile's own, matched
 # token for token (scope_policy.SHAPES), and the reconcile leaves excluded
 # clusters out by itself.
@@ -5312,9 +5313,21 @@ UPGRADE_READINESS_WATCH_RESOLVED_SCOPE_VERSION = 1
 UPGRADE_READINESS_WATCH_RESOLVED_SCOPE_OK = "ok"
 UPGRADE_READINESS_WATCH_NUMBER_NOT_CHECKED = "a project number: the route reads projects by id"
 UPGRADE_READINESS_WATCH_ID_NOT_CHECKED = "not a project id the route reads"
-# A location's server config the versions route could not read, or a listed
-# location it does not read: that location alone, with its clusters still listed.
+# How much of a not-checked value the projects route echoes, and the characters
+# it keeps (any other is "?"): the value comes from scope.json or the resolved
+# scope, so it is bounded before it reaches a script's report.
+UPGRADE_READINESS_WATCH_ECHO_LENGTH = 64
+_UPGRADE_READINESS_WATCH_ECHO_DROP_RE = re.compile(r"[^A-Za-z0-9._:-]")
+# Why the projects route can't vouch for the scope's member projects
+# ("membersNotRead"): each names a whole gap, which a not-checked row can't.
+UPGRADE_READINESS_WATCH_MEMBERS_UNREADABLE = "the resolved scope is not a document the route reads, so no member project is listed"
+UPGRADE_READINESS_WATCH_MEMBERS_NOT_OK = "the resolved scope's state is not ok, so its member projects may be incomplete"
+UPGRADE_READINESS_WATCH_MEMBERS_ROW_WITHOUT_ID = "a resolved-scope row names no project id, so that member is not listed"
+UPGRADE_READINESS_WATCH_MEMBERS_MISSING = "no resolved scope, so the member projects of the scope's folders, organizations and other sources are not listed"
+# A listed location the versions route does not read (not a GKE zone or
+# region), or does not reach because an earlier location's read timed out.
 UPGRADE_READINESS_WATCH_LOCATION_NOT_READ = "a location the route does not read"
+UPGRADE_READINESS_WATCH_LOCATION_SKIPPED = "not read: an earlier location's read timed out"
 UPGRADE_READINESS_WATCH_PROJECT_REFUSED = "the project is not one the broker derives for the watch"
 RULE_UPGRADE_READINESS_WATCH_ROUTE = "caller.upgrade-readiness-watch-route"
 RULE_UPGRADE_READINESS_WATCH_PROJECT = "upgrade-readiness-watch.project"
@@ -5332,6 +5345,8 @@ UPGRADE_READINESS_WATCH_CLUSTER_FIELDS: Mapping[str, Any] = types.MappingProxyTy
 })
 UPGRADE_READINESS_WATCH_SERVER_CONFIG_FIELDS: Mapping[str, Any] = types.MappingProxyType({
     "defaultClusterVersion": True,
+    "validMasterVersions": [True],
+    "validNodeVersions": [True],
     "channels": [{"channel": True, "defaultVersion": True, "validVersions": [True]}],
 })
 
@@ -5416,8 +5431,8 @@ def upgrade_readiness_watch_reader(run: Callable[[list[str], int], "ExecutionRes
     return helper_reader(run, allowed)
 
 
-def upgrade_readiness_watch_projects(ns: str, read: Callable[..., Any]) -> tuple[list[str], list[dict]]:
-    """(the projects the watch reads, the ones it can't and why), derived here.
+def upgrade_readiness_watch_projects(ns: str, read: Callable[..., Any]) -> tuple[list[str], list[dict], str | None]:
+    """(the projects the watch reads, the ones it can't and why, why the members can't be vouched for), derived here.
 
     The union, as the watch's own roster has it on an operator install: the
     management project the PlatformAgent names (spec.harness.projectId), the
@@ -5427,7 +5442,11 @@ def upgrade_readiness_watch_projects(ns: str, read: Callable[..., Any]) -> tuple
     is. A member the resolved document itself excludes is left out only while
     the document is ok. A project given by number, or by a value that is not a
     project id, is not read: it is listed as not checked, with
-    UPGRADE_READINESS_WATCH_NUMBER_NOT_CHECKED or UPGRADE_READINESS_WATCH_ID_NOT_CHECKED.
+    UPGRADE_READINESS_WATCH_NUMBER_NOT_CHECKED or UPGRADE_READINESS_WATCH_ID_NOT_CHECKED,
+    its value bounded (UPGRADE_READINESS_WATCH_ECHO_LENGTH). A gap in the
+    members as a whole (a document the route can't read, one whose state is not
+    ok, a row with no id, or none where the scope names more than projects) is
+    the third value, and None when there is none.
     """
     policy = scope_policy
     agent = read_one_platform_agent(ns, read)
@@ -5448,7 +5467,10 @@ def upgrade_readiness_watch_projects(ns: str, read: Callable[..., Any]) -> tuple
     # members: --ignore-not-found prints nothing, which reads as None.
     configmap = read(["kubectl", "get", "configmap", name + UPGRADE_READINESS_WATCH_RESOLVED_SCOPE_SUFFIX, "-n", ns, "--ignore-not-found", "-o", "json"])
     members: set[str] = set()
+    members_gap: str | None = None
     raw = ((configmap.get("data") or {}).get(UPGRADE_READINESS_WATCH_RESOLVED_SCOPE_KEY) if isinstance(configmap, dict) else None) or ""
+    if not raw and scope_file and (declaration.folders or declaration.organizations or declaration.shared_vpc_hosts or declaration.metrics_scopes):
+        members_gap = UPGRADE_READINESS_WATCH_MEMBERS_MISSING
     if raw:
         try:
             document = json.loads(raw)
@@ -5459,10 +5481,16 @@ def upgrade_readiness_watch_projects(ns: str, read: Callable[..., Any]) -> tuple
             resolved_out = set()
             if document.get("state") == UPGRADE_READINESS_WATCH_RESOLVED_SCOPE_OK:
                 resolved_out = {str(p) for p in document.get("excludedProjects") or [] if isinstance(p, str)}
+            else:
+                members_gap = UPGRADE_READINESS_WATCH_MEMBERS_NOT_OK
             for row in rows:
                 project = row.get("id") if isinstance(row, dict) else None
-                if isinstance(project, str) and project and project not in resolved_out:
+                if not isinstance(project, str) or not project:
+                    members_gap = members_gap or UPGRADE_READINESS_WATCH_MEMBERS_ROW_WITHOUT_ID
+                elif project not in resolved_out:
                     members.add(project)
+        else:
+            members_gap = UPGRADE_READINESS_WATCH_MEMBERS_UNREADABLE
     wanted = {management} | {p for p in (declared | members) if not policy._excluded_by(p, excludes)}
     projects, not_checked = [], []
     for project in sorted(wanted):
@@ -5473,8 +5501,9 @@ def upgrade_readiness_watch_projects(ns: str, read: Callable[..., Any]) -> tuple
         else:
             # Listed, never dropped: a script on this route must not show full
             # coverage while a declared project goes ungraded.
-            not_checked.append({"project": project, "reason": UPGRADE_READINESS_WATCH_ID_NOT_CHECKED})
-    return projects, not_checked
+            echoed = _UPGRADE_READINESS_WATCH_ECHO_DROP_RE.sub("?", project[:UPGRADE_READINESS_WATCH_ECHO_LENGTH])
+            not_checked.append({"project": echoed, "reason": UPGRADE_READINESS_WATCH_ID_NOT_CHECKED})
+    return projects, not_checked, members_gap
 
 
 def read_one_platform_agent(ns: str, read: Callable[..., Any]) -> dict:
@@ -5492,9 +5521,9 @@ class UpgradeReadinessWatchProjectRefused(Exception):
 
 def upgrade_readiness_watch_answer(route: str, project: str | None, ns: str, read: Callable[..., Any]) -> dict:
     """The body of one upgrade-readiness watch read (upgrade_readiness_watch_route's route and project)."""
-    projects, not_checked = upgrade_readiness_watch_projects(ns, read)
+    projects, not_checked, members_gap = upgrade_readiness_watch_projects(ns, read)
     if route == UPGRADE_READINESS_WATCH_PROJECTS_ROUTE:
-        return {"projects": projects, "notChecked": not_checked}
+        return {"projects": projects, "notChecked": not_checked, "membersNotRead": members_gap}
     if route == UPGRADE_READINESS_WATCH_VERSIONS_ROUTE and project:
         if project not in projects:
             raise UpgradeReadinessWatchProjectRefused(project)
@@ -5505,6 +5534,7 @@ def upgrade_readiness_watch_answer(route: str, project: str | None, ns: str, rea
             if isinstance(cluster, dict)
         ]
         locations: dict[str, Any] = {}
+        timed_out = False
         for cluster in clusters:
             location = cluster.get("location") if isinstance(cluster, dict) else None
             if not isinstance(location, str) or location in locations:
@@ -5514,12 +5544,22 @@ def upgrade_readiness_watch_answer(route: str, project: str | None, ns: str, rea
             if not UPGRADE_READINESS_WATCH_LOCATION_RE.fullmatch(location):
                 locations[location] = {"error": UPGRADE_READINESS_WATCH_LOCATION_NOT_READ}
                 continue
+            if timed_out:
+                # A read that timed out has spent the request's time (or its
+                # caller is gone): the rest are listed, not run.
+                locations[location] = {"error": UPGRADE_READINESS_WATCH_LOCATION_SKIPPED}
+                continue
             try:
                 config = read(["gcloud", "container", "get-server-config", f"--location={location}", f"--project={project}", "--format=json"])
             except HelperReadFailed as exc:
+                LOGGER.warning("an upgrade-readiness watch server-config read failed location=%s reason=%s", location, exc)
                 locations[location] = {"error": str(exc)}
+                timed_out = str(exc) == SA_ROLE_WATCH_READ_TIMED_OUT
                 continue
-            locations[location] = sa_role_watch_cut(config, UPGRADE_READINESS_WATCH_SERVER_CONFIG_FIELDS)
+            cut = sa_role_watch_cut(config, UPGRADE_READINESS_WATCH_SERVER_CONFIG_FIELDS)
+            # A config that is not an object, or keeps none of the fields, is a
+            # failed read: the answer has a version table or an error, nothing else.
+            locations[location] = cut if isinstance(cut, dict) and cut else {"error": SA_ROLE_WATCH_READ_FAILED}
         return {"project": project, "clusters": clusters, "locations": locations}
     raise HelperReadFailed(SA_ROLE_WATCH_READ_FAILED)
 
@@ -22212,8 +22252,10 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         report_upgrade_readiness_watch_permits admits for this request, or is
         answered 403. The broker then reads in its own install namespace with
         fixed argvs (upgrade_readiness_watch_answer): a version table only for
-        a project the derivation names (403 otherwise). A failed read is a 502
-        with a plain text, never a command's output.
+        a project the derivation names (403 otherwise). A failed derivation or
+        cluster-list read is a 502 with a plain text, never a command's
+        output; one location's failed server-config read is an error in that
+        location of a 200.
         """
         principal = self.principal
         task = principal.task if principal is not None else None

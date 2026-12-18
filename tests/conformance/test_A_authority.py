@@ -3987,7 +3987,7 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             scope.write_text(json.dumps({"exclude": {"projects": ["excluded-*"]}}), encoding="utf-8")
             with mock.patch.dict("os.environ", {cp.scope_policy.SCOPE_FILE_ENV: str(scope)}):
                 status, body = serve(tick(), projects)
-                self.assertEqual((200, {"projects": ["member-proj", "mgmt-proj"], "notChecked": []}), (status, body))
+                self.assertEqual((200, {"projects": ["member-proj", "mgmt-proj"], "notChecked": [], "membersNotRead": None}), (status, body))
                 for project in ("other-proj", "excluded-proj"):
                     with self.subTest(outside=project):
                         status, body = serve(tick(), versions + project)
