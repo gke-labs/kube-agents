@@ -11752,6 +11752,7 @@ class A3AConsoleRunIsReadOnlyUnderItsReportsRule(unittest.TestCase):
 
     _READ = "a2a/gateway/console_read.go"
     _RUN = "a2a/gateway/console_run.go"
+    _STEPS = "a2a/gateway/console_steps.go"
     _LIB = "a2a/lib/console_read.go"
 
     def test_A3_the_run_read_takes_the_routes_token_check(self) -> None:
@@ -11780,7 +11781,7 @@ class A3AConsoleRunIsReadOnlyUnderItsReportsRule(unittest.TestCase):
             self.assertNotIn(field, ask, f"the ask must not carry a {field}")
 
     def test_A3_every_step_passes_the_shape_scrub(self) -> None:
-        src = (h.REPO_ROOT / self._RUN).read_text()
+        src = (h.REPO_ROOT / self._STEPS).read_text()
         self.assertIn("text = answerscrub.ScrubInline(text)", h.go_function_body(src, "consoleStepText"))
         step = h.go_function_body(src, "consoleStepOf")
         self.assertEqual(step.count("consoleStepText("), 3, "the thinking or prose, the tool, and the title")

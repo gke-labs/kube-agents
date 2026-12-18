@@ -5,10 +5,8 @@ import (
 	"encoding/json"
 	"strconv"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
-	"github.com/gke-labs/kube-agents/a2a/lib/answerscrub"
 )
 
 // The console's run op (#10222): one unattended run's steps, for the post a
@@ -43,9 +41,6 @@ type consoleRunSource interface {
 func (r gatewayConsoleReader) RunEvents(ctx context.Context, addressee, taskID string) (*lib.Task, []*lib.Envelope, error) {
 	return r.g.client.TasksGetEvents(ctx, addressee, taskID)
 }
-
-// consoleRunTruncatedNote ends a step cut for the page.
-const consoleRunTruncatedNote = " [cut for the console]"
 
 // consoleRun answers the run op for person.
 func consoleRun(ctx context.Context, src consoleReportSource, runs consoleRunSource, person TaskRequester, ask lib.ConsoleReadAsk) lib.ConsoleReadAnswer {
@@ -143,57 +138,6 @@ func consoleRunSteps(events []*lib.Envelope) []lib.ConsoleStep {
 		}
 	}
 	return out
-}
-
-// consoleStepOf is one artifact part as a step: thinking and progress text,
-// and an activity entry's tool and title. Every other artifact (the result,
-// usage, a turn marker) is not a step: the result is the report the page
-// already shows.
-func consoleStepOf(artifact string, p lib.Part) (lib.ConsoleStep, bool) {
-	switch artifact {
-	case lib.ArtifactThinking, lib.ArtifactProgress:
-		text := strings.TrimSpace(p.Text)
-		if text == "" {
-			return lib.ConsoleStep{}, false
-		}
-		kind := lib.ConsoleStepThinking
-		if artifact == lib.ArtifactProgress {
-			kind = lib.ConsoleStepProgress
-		}
-		step := lib.ConsoleStep{Kind: kind}
-		step.Text, step.Truncated = consoleStepText(text)
-		return step, true
-	case lib.ArtifactActivity:
-		if len(p.Data) == 0 {
-			return lib.ConsoleStep{}, false
-		}
-		var entry struct {
-			Tool  string `json:"tool"`
-			Title string `json:"title"`
-		}
-		if json.Unmarshal(p.Data, &entry) != nil || (entry.Tool == "" && entry.Title == "") {
-			return lib.ConsoleStep{}, false
-		}
-		step := lib.ConsoleStep{Kind: lib.ConsoleStepTool}
-		step.Tool, _ = consoleStepText(strings.TrimSpace(entry.Tool))
-		step.Text, step.Truncated = consoleStepText(strings.TrimSpace(entry.Title))
-		return step, true
-	}
-	return lib.ConsoleStep{}, false
-}
-
-// consoleStepText scrubs a step's text by the answer scrub's shape rules and
-// cuts it to the page's bound.
-func consoleStepText(text string) (string, bool) {
-	text = answerscrub.ScrubInline(text)
-	if len(text) <= lib.ConsoleReadRunStepTextMax {
-		return text, false
-	}
-	end := lib.ConsoleReadRunStepTextMax - len(consoleRunTruncatedNote)
-	for end > 0 && !utf8.RuneStart(text[end]) {
-		end--
-	}
-	return text[:end] + consoleRunTruncatedNote, true
 }
 
 // consoleRunPage is the steps from start that fit one page, and the index of
