@@ -317,6 +317,25 @@ class SessionRouteTest(unittest.TestCase):
                 self.revocations.answer = (status, body)
                 self.assert_refused(*self.post(token=SESSION["token"]))
 
+    def test_the_session_refusals_say_what_they_always_said(self):
+        # The session check's messages, pinned: the shared client
+        # (_ask_revocations) must keep them word for word.
+        path = self.revocations.server_address
+        self.revocations.answer = (200, b'{"ok":false,"reason":"its turn has ended"}')
+        with self.assertRaises(credential_proxy.TaskCredentialRefused) as refused:
+            credential_proxy.check_session_revocation(path, "j1", 1, 1.0)
+        self.assertEqual("the session credential is revoked or cannot be checked: its turn has ended (jti j1)",
+                         str(refused.exception))
+        self.revocations.answer = (500, b"boom")
+        with self.assertRaises(credential_proxy.TaskCredentialRefused) as refused:
+            credential_proxy.check_session_revocation(path, "j2", 1, 1.0)
+        self.assertEqual("the session credential is revoked or cannot be checked (status 500) (jti j2)",
+                         str(refused.exception))
+        with self.assertRaises(credential_proxy.TaskCredentialRefused) as refused:
+            credential_proxy.check_session_revocation(path + ".absent", "j3", 1, 1.0)
+        self.assertRegex(str(refused.exception), r"^the session revocation check did not answer \(\w+\) \(jti j3\)$")
+        self.assertNotIsInstance(refused.exception, credential_proxy.TaskCredentialEnded)
+
     def test_no_socket_refuses_the_credential(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -479,8 +498,6 @@ class SessionGateEnvironmentTest(unittest.TestCase):
         self.assertEqual(task_credential.SESSION_SIGNING_KEYS_ENV, credential_proxy.SESSION_SIGNING_KEYS_ENV)
 
 
-if __name__ == "__main__":
-    unittest.main()
 
 
 class TaskEndCheckTest(unittest.TestCase):
@@ -664,3 +681,7 @@ class TaskEndCheckEnvironmentTest(unittest.TestCase):
         for value in ("", "0", "true", "yes", " 1"):
             with self.subTest(value=value):
                 self.assertFalse(self.build(A2A_TASK_REVOCATIONS=value).task_ends)
+
+
+if __name__ == "__main__":
+    unittest.main()
