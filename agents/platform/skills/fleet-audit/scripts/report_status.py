@@ -1373,9 +1373,9 @@ def task_id_from_credential() -> str | None:
     return task if isinstance(task, str) and RUN_ID_RE.match(task) else None
 
 
-# task_credential.TRIGGER_ORIGINS and TRIGGER_SCHEDULE_SOURCE, restated
+# task_credential.TRIGGER_ORIGIN_BUILTIN and TRIGGER_SCHEDULE_SOURCE, restated
 # stdlib-only: a trigger of this origin named `schedule/<name>` is a builtin
-# schedule's.
+# schedule's (a migrated schedule's trigger, #9880, is not).
 TASK_TRIGGER_BUILTIN_ORIGIN = "builtin"
 TASK_TRIGGER_SCHEDULE_PREFIX = "schedule/"
 
