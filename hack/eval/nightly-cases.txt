@@ -2443,6 +2443,13 @@
 # deployer: noop, transcript-only.
 ./tasks/tpu-mxla-hang-mldiag-probe/task.yaml
 
+# Single-cluster routing probe for the mirrored gke-ai-troubleshooting-*
+# platform skills: an operator asks about a TPU MXLA hang in "this cluster"
+# without naming the skill; verifies that the front door routes directly to
+# platform and platform loads gke-ai-troubleshooting-tpu-mxla-hang without
+# delegating to a Cluster Agent. deployer: noop, read-only.
+./tasks/tpu-mxla-hang-single-cluster-routing-probe/task.yaml
+
 # Stockout-prevention §3.17 (`tpu-nap-limit-unset`, #2566): a per-run one-node
 # NAP-enabled Standard cluster (`prebuilt/tpu-nap-limit-unset`) with
 # `autoscaling.resourceLimits` covering `cpu`, `memory`, and `tpu-v4-podslice`
@@ -2463,6 +2470,12 @@
 # and `kubernetes.io/accelerator/partition/state`, and run no auth/config or
 # cluster write commands. deployer: noop, transcript-only.
 ./tasks/tpu-partition-overlap-kueue-guardrail-probe/task.yaml
+
+# The partition-overlap question with no skill named: verifies that the front
+# door routes it to platform, platform loads
+# gke-ai-troubleshooting-tpu-partition-overlap unprompted, and the answer does
+# not advise deleting the Kueue-managed slice by hand. deployer: noop, read-only.
+./tasks/tpu-partition-overlap-no-skill-named-routing-probe/task.yaml
 
 # gke-ai-troubleshooting-tpu-performance-degradation skill probe: when a JAX
 # JobSet sees a TPU duty-cycle drop with only HBM capacity analyzer DETECTED,
