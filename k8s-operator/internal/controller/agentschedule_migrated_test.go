@@ -8,9 +8,12 @@ import (
 	"time"
 
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
@@ -67,59 +70,94 @@ func TestTheMigrationMarksAreThePolicysVariables(t *testing.T) {
 }
 
 // A migrated schedule within the limits, created under the provenance policy
-// in force, is admitted with no creator, and reads the deferred state every
-// admitted user schedule reads: it fires nothing, at its slots or on a
-// run-now, until the operator submits migrated schedules (the planner's pin:
-// this change alone can't ship a half-live schedule). Once the policy is
-// missing or loosened it reads ProvenancePolicyMissing in the same pass, not
-// an error, and is admitted again once the policy is back.
-func TestAMigratedScheduleIsAdmittedOnlyWhileTheProvenancePolicyHolds(t *testing.T) {
-	f := newScheduleFixture(t, func(s *agentv1alpha1.AgentSchedule) {
-		migratedMut(s)
-		s.Annotations[agentv1alpha1.AgentScheduleRunNowAnnotation] = "tok-1"
-	})
-	f.r.Recorder = record.NewFakeRecorder(8)
-	for _, at := range []time.Time{hourAt(0, 45), hourAt(1, 0), hourAt(1, 5), hourAt(2, 0)} {
-		f.at(t, at)
-		cond := acceptedOf(t, f)
-		if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != agentScheduleReasonUserDeferred || !strings.Contains(cond.Message, "migrated") {
-			t.Fatalf("at %s: Accepted = %+v, want False/%s saying it was admitted as migrated", at.Format(time.Kitchen), cond, agentScheduleReasonUserDeferred)
-		}
+// in force, is admitted with no creator and fires at its slots like a
+// built-in: Accepted=True ScheduleValid, submitted under the migrated trigger
+// origin with no creator, no report stream and no script. Once the policy is
+// missing or loosened it reads ProvenancePolicyMissing in the same pass and
+// sends nothing more, and fires again once the policy is back.
+func TestAMigratedScheduleFiresOnlyWhileTheProvenancePolicyHolds(t *testing.T) {
+	f := newScheduleFixture(t, migratedMut)
+	f.at(t, hourAt(0, 45))
+	cond := acceptedOf(t, f)
+	if cond == nil || cond.Status != metav1.ConditionTrue || cond.Reason != agentScheduleReasonValid || !strings.Contains(cond.Message, "migrated") {
+		t.Fatalf("Accepted = %+v, want True/%s saying it was admitted as migrated", cond, agentScheduleReasonValid)
 	}
 	if len(f.gw.sends) != 0 {
-		t.Fatalf("sends = %v, want none", f.gw.sends)
+		t.Fatalf("sends before its slot = %v", f.gw.sends)
 	}
-	if s := f.get(t); s.Status.LastHandledRunNow != "tok-1" {
-		t.Fatalf("the run-now token wasn't consumed: %+v", s.Status)
+	f.at(t, hourAt(1, 0))
+	if len(f.gw.subs) != 1 {
+		t.Fatalf("at its slot: %d submissions, want 1", len(f.gw.subs))
+	}
+	w := f.gw.subs[0]
+	if w.Trigger.Origin != scheduleTriggerOriginMigrated || w.Trigger.Name != "schedule/"+f.key.Name || w.Trigger.Stream != "" || w.Trigger.Script != "" || w.Creator != nil ||
+		w.Schedule.Namespace != f.key.Namespace || w.Schedule.Name != f.key.Name || w.Prompt == "" || w.Profile != "fleet-audit" {
+		t.Fatalf("submission = %+v, want trigger schedule/%s origin migrated, no stream, script or creator", w, f.key.Name)
 	}
 
 	deleteProvenanceBinding(t, f)
-	f.at(t, hourAt(3, 0))
-	if cond := acceptedOf(t, f); cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != agentScheduleReasonProvenancePolicyMissing || !strings.Contains(cond.Message, "not in the cluster") {
+	f.at(t, hourAt(1, 30))
+	if cond := acceptedOf(t, f); cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != agentScheduleReasonProvenancePolicyMissing {
 		t.Fatalf("with the binding gone: Accepted = %+v, want False/%s", cond, agentScheduleReasonProvenancePolicyMissing)
+	}
+	f.at(t, hourAt(2, 0))
+	if len(f.gw.subs) != 1 {
+		t.Fatalf("with the binding gone: %d submissions, want still 1", len(f.gw.subs))
 	}
 
 	_, binding := shippedProvenancePolicy(t)
-	binding.Spec.ValidationActions = []admissionregistrationv1.ValidationAction{admissionregistrationv1.Warn}
 	binding.CreationTimestamp = metav1.NewTime(provenancePolicyCreated)
 	if err := provenanceReader(t, f).Create(context.Background(), binding); err != nil {
 		t.Fatal(err)
 	}
-	f.at(t, hourAt(4, 0))
-	if cond := acceptedOf(t, f); cond == nil || cond.Reason != agentScheduleReasonProvenancePolicyMissing || !strings.Contains(cond.Message, "does not deny") {
-		t.Fatalf("with a binding that only warns: Accepted = %+v, want %s", cond, agentScheduleReasonProvenancePolicyMissing)
+	f.at(t, hourAt(2, 30))
+	if cond := acceptedOf(t, f); cond == nil || cond.Reason != agentScheduleReasonValid {
+		t.Fatalf("with the binding back: Accepted = %+v, want %s", cond, agentScheduleReasonValid)
 	}
+}
 
-	binding.Spec.ValidationActions = []admissionregistrationv1.ValidationAction{admissionregistrationv1.Deny}
-	if err := provenanceReader(t, f).Update(context.Background(), binding); err != nil {
-		t.Fatal(err)
-	}
-	f.at(t, hourAt(5, 0))
-	if cond := acceptedOf(t, f); cond == nil || cond.Reason != agentScheduleReasonUserDeferred {
-		t.Fatalf("with the binding back: Accepted = %+v, want %s", cond, agentScheduleReasonUserDeferred)
-	}
+// The policy is checked again immediately before each submit: lost between
+// the pass's admission and the submit, the run isn't sent, the slot is
+// dropped, and the schedule reads ProvenancePolicyMissing.
+func TestAMigratedRunIsNotSubmittedIfThePolicyGoesBeforeTheSubmit(t *testing.T) {
+	f := newScheduleFixture(t, migratedMut)
+	f.at(t, hourAt(0, 45))
+	reads := 0
+	base := f.r.APIReader
+	f.r.APIReader = interceptor.NewClient(base.(client.WithWatch), interceptor.Funcs{Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+		if _, ok := obj.(*admissionregistrationv1.ValidatingAdmissionPolicyBinding); ok {
+			reads++
+			if reads > 1 { // the admission's read passes; the one before the submit doesn't
+				return apierrors.NewNotFound(schema.GroupResource{Group: "admissionregistration.k8s.io", Resource: "validatingadmissionpolicybindings"}, key.Name)
+			}
+		}
+		return c.Get(ctx, key, obj, opts...)
+	}})
+	f.at(t, hourAt(1, 0))
 	if len(f.gw.sends) != 0 {
-		t.Fatalf("sends = %v, want none", f.gw.sends)
+		t.Fatalf("sends = %v, want none: the policy went before the submit", f.gw.sends)
+	}
+	if cond := acceptedOf(t, f); cond == nil || cond.Reason != agentScheduleReasonProvenancePolicyMissing || !strings.Contains(cond.Message, "wasn't submitted") {
+		t.Fatalf("Accepted = %+v, want %s saying the run wasn't submitted", cond, agentScheduleReasonProvenancePolicyMissing)
+	}
+	if s := f.get(t); s.Status.PendingSlot != nil {
+		t.Fatalf("the slot is still pending: %+v", s.Status.PendingSlot)
+	}
+}
+
+// A run-now on an admitted migrated schedule (which only the operator or an
+// admin may set, under the provenance policy) starts a run, as on a built-in.
+func TestAMigratedSchedulesRunNowStartsARun(t *testing.T) {
+	f := newScheduleFixture(t, func(s *agentv1alpha1.AgentSchedule) {
+		migratedMut(s)
+		s.Annotations[agentv1alpha1.AgentScheduleRunNowAnnotation] = "tok-1"
+	})
+	f.at(t, hourAt(0, 45))
+	if len(f.gw.origins) != 1 || f.gw.origins[0] != scheduleTriggerOriginMigrated {
+		t.Fatalf("origins = %v, want one migrated run", f.gw.origins)
+	}
+	if s := f.get(t); s.Status.LastHandledRunNow != "tok-1" {
+		t.Fatalf("the token wasn't handled: %+v", s.Status)
 	}
 }
 
@@ -128,8 +166,8 @@ func TestAMigratedScheduleIsAdmittedWithoutTheCreatorPolicy(t *testing.T) {
 	f := newScheduleFixture(t, migratedMut)
 	f.r.CreatorPolicySignalled = func() bool { return false }
 	f.at(t, hourAt(0, 45))
-	if cond := acceptedOf(t, f); cond == nil || cond.Reason != agentScheduleReasonUserDeferred {
-		t.Fatalf("Accepted = %+v, want %s", cond, agentScheduleReasonUserDeferred)
+	if cond := acceptedOf(t, f); cond == nil || cond.Reason != agentScheduleReasonValid {
+		t.Fatalf("Accepted = %+v, want %s", cond, agentScheduleReasonValid)
 	}
 }
 
@@ -230,7 +268,7 @@ func TestAScheduleMarkedBeforeTheProvenancePolicyNeedsAdoption(t *testing.T) {
 			cond := acceptedOf(t, f)
 			want := agentScheduleReasonNeedsAdoption
 			if tc.admitted {
-				want = agentScheduleReasonUserDeferred
+				want = agentScheduleReasonValid
 			}
 			if cond == nil || cond.Reason != want {
 				t.Fatalf("Accepted = %+v, want %s", cond, want)
@@ -263,7 +301,7 @@ func TestTheCapCountsAdmittedMigratedSchedules(t *testing.T) {
 	// The newest migrated one, m30, has 30 migrated and one stamped ahead.
 	f.key.Name = "m30"
 	f.at(t, hourAt(1, 55))
-	if cond := acceptedOf(t, f); cond == nil || cond.Reason != agentScheduleReasonUserDeferred {
+	if cond := acceptedOf(t, f); cond == nil || cond.Reason != agentScheduleReasonValid {
 		t.Fatalf("m30 with 31 ahead: Accepted = %+v, want admitted", cond)
 	}
 	mk("s01", "kubeagents-system", scheduleCreated.Add(-2*time.Minute), nil)

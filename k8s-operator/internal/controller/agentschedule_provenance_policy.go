@@ -52,6 +52,14 @@ const migratedPausedReason = "it was paused in Hermes; adopt it to run it"
 // condition message: the value is the agent's to write.
 const migratedDeliverShown = 120
 
+// scheduleTriggerOriginMigrated is the trigger origin an admitted migrated
+// schedule is submitted under (a2a/lib.TriggerOriginMigrated): the gateway
+// mints it as a trigger at its profile's unattended tier, with no run claims,
+// no report stream and no script, and admits it only for a schedule that
+// carries both marks, names no creator, reads Accepted=True, and whose
+// PlatformAgent reads ProvenancePolicy=True.
+const scheduleTriggerOriginMigrated = "migrated"
+
 // provenancePolicyEnforcementLag is how long after the provenance policy and
 // its binding are created that a schedule must have been created to count as
 // created under them: the API server starts enforcing a new policy a moment
