@@ -5580,5 +5580,140 @@ class MergeWriteBackTest(SplitCase):
         self.assertEqual([e["name"] for e in manifest["clusters"]], self.TARGETS[:2])
         self.assertEqual(self.read("alpha"), {"us-central1/a": self.at(0), "us-central1/b": self.at(1)})
 
+
+class MergeSizeTest(SplitCase):
+    """The size budget: what the fixture's records weigh, and a record cut to
+    fit still merging to the sweep's digest."""
+
+    def test_the_largest_fixture_record_is_well_under_the_cap(self):
+        self.fleet.listings["alpha"].append(cluster("gone", "us-central1", status="ERROR"))
+        sizes = {target: len(pr.seal_record(self.fleet.record(target))) for target in self.fleet.targets()}
+        self.assertLess(max(sizes.values()), pr.RECORD_MAX_CHARS // 4, sizes)
+
+    def test_a_record_cut_to_fit_still_merges_to_the_sweep_s_digest(self):
+        """excerpts_dropped: the candidates' excerpt text goes first, which
+        manifest_delta does not digest, and the merge restores nothing."""
+        pr.declared_scope.set(",".join(SplitFleet.PROJECTS), None)
+        sweep = self.fleet.sweep()
+        sweep[pr.kcc_health.READ_STAMP_FIELD] = False
+        lag = "alpha/us-central1/lag"
+        full, _ = self.child_main(lag)
+        cut, rc = self.child_main(lag, cap=len(full.strip()) - 1)
+        self.assertEqual(rc, 0)
+        [text] = pr.record_lines(cut)
+        self.assertIs(json.loads(text)["excerpts_dropped"], True)
+        # The child's own main set its (absent) scope flags; the parent's are the sweep's.
+        pr.declared_scope.set(",".join(SplitFleet.PROJECTS), None)
+        results = [(t, cut if t == lag else r) for t, r in self.fleet.results()]
+        with mock.patch.object(pr, "RECORD_MAX_CHARS", len(full.strip()) - 1):
+            merged = pr.merge_records(results)
+        got, want = by_target(merged)[lag], by_target(sweep)[lag]
+        self.assertEqual(manifest_delta.manifest_digest(merged), manifest_delta.manifest_digest(sweep))
+        self.assertEqual(got["outcome"], "collected")
+        self.assertEqual(
+            [{k: v for k, v in c.items() if k != "excerpt"} for c in got["candidates"]],
+            [{k: v for k, v in c.items() if k != "excerpt"} for c in want["candidates"]],
+        )
+        # The merge's own fleet-spread excerpt is the merge's, not the child's.
+        self.assertEqual({c["check"] for c in got["candidates"] if c["excerpt"]}, {"fleet-spread"})
+
+
+class ServedOrderCarryTest(SplitCase):
+    """The served order across two scheduled runs on profile work, through the
+    real carry (`audit_report._save_carry` / `_restore_carry`, #7466): run 2's
+    carry holds run 2's stamps for the clusters run 2 served, and run 1's for
+    the one whose run-2 child did not return."""
+
+    A, B, C = "alpha/us-central1/a", "alpha/us-central1/b", "beta/us-east1/c"
+
+    def setUp(self):
+        super().setUp()
+        import report_status
+        import test_run_carry
+
+        self.store = test_run_carry.FakeStore()
+        self.task = "task-run1"
+        for patcher in (
+            mock.patch.object(audit_report, "SCRATCH_DIR", self.scratch.name),
+            mock.patch.object(audit_report, "log", lambda *a, **k: None),
+            mock.patch.object(audit_report, "_report_store_client", lambda: self.store),
+            mock.patch.object(audit_report, "shadow_store_repo", lambda audit_id: "acme/fleet"),
+            mock.patch.object(report_status, "task_id_from_credential", lambda: self.task),
+            mock.patch.object(report_status, "task_trigger_stream", lambda: pr.AUDIT_ID),
+            mock.patch.object(report_status, "current_run_record", self.current_record),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        self.run1_start, self.run2_start = now - timedelta(days=7), now - timedelta(hours=1)
+
+    def current_record(self, store, prefix, stream, repo):
+        """The stream's current state record: the last one written."""
+        if not self.store.writes:
+            return None
+        key = self.store.writes[-1]
+        return key[2], self.store.records[key]
+
+    @staticmethod
+    def stamp(start, rank):
+        return (start + timedelta(seconds=rank)).strftime(pr.LAST_RUN_STAMP_FORMAT)
+
+    def published(self):
+        return {"status": "ok", audit_report.RUN_SCHEDULED_KEY: True, "finished_at": "2026-12-18T11:59:00Z"}
+
+    def saved_last_run(self):
+        import report_status
+
+        return json.loads(self.store.records[self.store.writes[-1]])["carry"][report_status.CARRY_READINESS_LAST_RUN]
+
+    def new_task(self, task):
+        """The next task: a fresh scratch, as a profile worker empties it."""
+        for path in sorted(Path(self.scratch.name).rglob("*"), reverse=True):
+            path.unlink() if path.is_file() else path.rmdir()
+        self.task = task
+
+    def run1(self):
+        audit_report._restore_carry(pr.AUDIT_ID)
+        order = pr.delegation_order([self.C, self.B, self.A])
+        self.assertEqual(order, [self.A, self.B, self.C])
+        # a's child never returned: no record for it.
+        pr.merge_records([(self.A, ""), started_result(self.B), started_result(self.C)], run_start=self.run1_start)
+        audit_report._save_carry(pr.AUDIT_ID, self.published())
+        self.assertEqual(self.saved_last_run(), {
+            "alpha": {"us-central1/b": self.stamp(self.run1_start, 1)},
+            "beta": {"us-east1/c": self.stamp(self.run1_start, 2)},
+        })
+
+    def test_run_2_s_carry_holds_run_2_s_stamps_and_run_1_s_for_an_unreturned_child(self):
+        self.run1()
+        self.new_task("task-run2")
+        audit_report._restore_carry(pr.AUDIT_ID)
+        # Run 2 delegates from run 1's stamps: a (never served) first, then b, then c.
+        order = pr.delegation_order([self.C, self.A, self.B])
+        self.assertEqual(order, [self.A, self.B, self.C])
+        # c's child does not return this time.
+        pr.merge_records([started_result(self.A), started_result(self.B), (self.C, "")], run_start=self.run2_start)
+        audit_report._save_carry(pr.AUDIT_ID, self.published())
+        self.assertEqual(self.saved_last_run(), {
+            "alpha": {"us-central1/a": self.stamp(self.run2_start, 0), "us-central1/b": self.stamp(self.run2_start, 1)},
+            "beta": {"us-east1/c": self.stamp(self.run1_start, 2)},
+        })
+        # And run 3 would start with c, the one run 2 did not serve.
+        self.new_task("task-run3")
+        audit_report._restore_carry(pr.AUDIT_ID)
+        self.assertEqual(pr.delegation_order([self.A, self.B, self.C]), [self.C, self.A, self.B])
+
+    def test_a_run_whose_merge_never_ran_leaves_run_1_s_stamps(self):
+        self.run1()
+        self.new_task("task-run2")
+        audit_report._restore_carry(pr.AUDIT_ID)
+        pr.delegation_order([self.A, self.B, self.C])
+        audit_report._save_carry(pr.AUDIT_ID, self.published())
+        self.assertEqual(self.store.writes[-1][2], "task-run2")
+        self.assertEqual(self.saved_last_run(), {
+            "alpha": {"us-central1/b": self.stamp(self.run1_start, 1)},
+            "beta": {"us-east1/c": self.stamp(self.run1_start, 2)},
+        })
+
 if __name__ == "__main__":
     unittest.main()
