@@ -2442,7 +2442,7 @@ main() {
   # And the image check, on every run: a kept tag moves no tag, but a full
   # apply renders the registry from the configuration, and that can move. A
   # plan and a full apply render REGISTRY_PREFIX; operator and harness keep the
-  # registry the install serves and move the tag. A plan applies nothing, so
+  # registry the install serves for the image they move, and move the tag. A plan applies nothing, so
   # the check speaks there and does not refuse. Guarded: an older target's
   # installer_common.sh lacks it.
   if [ "$PARAM_SKIP_IMAGE_CHECK" = "true" ]; then
@@ -2453,7 +2453,7 @@ main() {
       image_check_mode="$IMAGE_CHECK_MODE_WARN"
     elif [ "$PARAM_UPGRADE_MODE" != "full" ]; then
       local served_registry=""
-      served_registry="$(running_image_registry "$target_namespace")"
+      served_registry="$(running_image_registry "$target_namespace" "$PARAM_UPGRADE_MODE")"
       image_check_registry="${served_registry:-$image_check_registry}"
     fi
     check_target_images_exist "$repo_dir" "$image_check_registry" "$PARAM_IMAGE_TAG" "$target_namespace" "$image_check_mode" || exit 1

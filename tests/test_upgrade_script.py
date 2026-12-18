@@ -4915,7 +4915,7 @@ class TargetImageCheckWiringTest(unittest.TestCase):
         script = (
             f'KUBE_AGENTS_SOURCE_ONLY=true source "{_UPGRADE_SH}"\n'
             f'source "{_REPO_ROOT}/scripts/installer/installer_common.sh"\n'
-            f'running_image_registry() {{ echo "{served}"; }}\n{checks[check]}\n'
+            f'running_image_registry() {{ echo "ASKED_SERVED $*" >&2; echo "{served}"; }}\n{checks[check]}\n'
             "trap 'echo \"GATE=$UPGRADE_APPLY_STARTED\"' EXIT\n"
             f'PARAM_UPGRADE_MODE={mode}; PARAM_PLAN={plan}; PARAM_SKIP_IMAGE_CHECK={skip}; PARAM_IMAGE_TAG=1.2.3\n'
             f'REGISTRY_PREFIX="{registry_prefix}"; DEFAULT_REGISTRY_PREFIX=default.example.com/kube-agents\n'
@@ -4951,6 +4951,8 @@ class TargetImageCheckWiringTest(unittest.TestCase):
             with self.subTest(mode=mode):
                 proc = self._run(mode=mode, check="passes", registry_prefix="mirror.example.com/x")
                 self.assertIn("CHECK /tree served.example.com/kube-agents 1.2.3 kube-agents refuse\n", proc.stdout, proc.stderr)
+                # The mode goes with the question: operator mode reads the operator Deployment.
+                self.assertIn(f"ASKED_SERVED kube-agents {mode}\n", proc.stderr)
         # An install whose registry cannot be read falls back to the configuration's.
         proc = self._run(mode="operator", check="passes", registry_prefix="mirror.example.com/x", served="")
         self.assertIn("CHECK /tree mirror.example.com/x 1.2.3 kube-agents refuse\n", proc.stdout, proc.stderr)

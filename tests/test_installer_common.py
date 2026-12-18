@@ -7670,10 +7670,6 @@ exit 1
         )
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class TargetImageCheckTest(unittest.TestCase):
     """check_target_images_exist: before an upgrade's first write, the registry
     is asked for each first-party image of the target tree's images.json at the
@@ -7806,6 +7802,42 @@ class TargetImageCheckTest(unittest.TestCase):
         self.assertNotIn("does not hold", proc.stdout)
         self.assertIn(f"\n    {self._PREFIX}/k8s-operator:{self._TAG}\n", proc.stdout)
 
+    def test_no_answer_with_unreadable_workloads_says_the_workloads_were_not_read(self):
+        proc = self._run(self._all("present", **{"github-token-minter": "error"}), kubectl="fails")
+        self.assertIn("rc=0", proc.stdout, proc.stderr)
+        self.assertIn("did not answer for these images", proc.stdout)
+        self.assertIn("the workloads in namespace kube-agents could not be read", proc.stdout)
+        self.assertNotIn("which this install uses.", proc.stdout)
+        self.assertIn(f"\n    {self._PREFIX}/github-token-minter:{self._TAG}\n", proc.stdout)
+
+    def test_the_served_registry_is_read_off_the_deployment_the_mode_moves(self):
+        kubectl = (
+            "#!/usr/bin/env bash\n"
+            'case "$*" in\n'
+            '  *"deployment kube-agents-controller-manager "*\'@.name=="manager"\'*) echo "operator.example.com/x/k8s-operator:1" ;;\n'
+            '  *"deployment platform-agent-gateway "*\'@.name=="platform-agent"\'*) echo "agent.example.com:5000/y/platform-agent:1" ;;\n'
+            "  *) exit 1 ;;\n"
+            "esac\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir = pathlib.Path(tmp) / "bin"
+            bin_dir.mkdir()
+            (bin_dir / "kubectl").write_text(kubectl)
+            (bin_dir / "kubectl").chmod(0o755)
+            script = (
+                f'source "{_INSTALLER_COMMON}"\n'
+                'for mode in operator harness full ""; do echo "$mode=$(running_image_registry kube-agents "$mode")"; done\n'
+                'echo "tag=$(running_image_tag kube-agents)"\n'
+            )
+            proc = subprocess.run(["bash", "-c", script], capture_output=True, text=True,
+                                  env=get_isolated_test_env(bin_dir=bin_dir), cwd=str(_REPO_ROOT))
+        self.assertEqual(
+            proc.stdout.splitlines(),
+            ["operator=operator.example.com/x", "harness=agent.example.com:5000/y", "full=agent.example.com:5000/y",
+             "=agent.example.com:5000/y", "tag=1"],
+            proc.stderr,
+        )
+
     def test_warn_mode_reports_and_the_summary_says_it_again(self):
         proc = self._run(self._all("present", **{"k8s-operator": "absent"}), mode="warn", summary=True)
         self.assertIn("rc=0", proc.stdout, proc.stderr)
@@ -7866,3 +7898,7 @@ class TargetImageCheckTest(unittest.TestCase):
         # The library's `set -euo pipefail` stays in its own shell.
         self.assertNotIn("e", proc.stdout.splitlines()[3].split("=")[1])
         self.assertEqual(proc.stderr, "")
+
+
+if __name__ == "__main__":
+    unittest.main()

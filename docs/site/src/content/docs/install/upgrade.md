@@ -1149,12 +1149,13 @@ Terraform apply itself, so a full upgrade it stops has already applied the new r
 - **The registry does not hold an image the install uses.** Before the Secret backfills, the run
   asks the registry for each image this project builds, at the target tag, in every mode. A full
   upgrade and `--plan` ask `REGISTRY_PREFIX` (or `ghcr.io/gke-labs/kube-agents`); the operator and
-  harness modes ask the registry the install serves. The run stops and lists each missing
-  reference when the registry says an image is not there and a workload or kube-agents resource in
-  the install's namespace names it. It also stops when an image is missing and those workloads
-  cannot be read. Copy the images to the registry first (`make mirror-images` copies a release to
-  a mirror), or point `REGISTRY_PREFIX` at the registry that holds them.
+  harness modes ask the registry the install serves for the image they move: the operator's, or
+  the agent's. The run stops and lists each missing reference when the registry says an image is
+  not there and a workload or kube-agents resource in the install's namespace names it. It also
+  stops when an image is missing and those workloads cannot be read.
 
+  Copy the images to the registry first (`make mirror-images` copies a release to a mirror), or
+  point `REGISTRY_PREFIX` at the registry that holds them.
   `--plan` warns instead, and says so again after the plan. A missing image that the install does
   not name is a warning. So is a registry the run cannot ask: it reads GHCR without a login,
   Artifact Registry with your `gcloud` login, and no other registry. `--skip-image-check` turns

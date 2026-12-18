@@ -604,9 +604,13 @@ readonly IMAGE_CHECK_LIST_INDENT="    "
 # answer costs the run seconds and then reads as "could not ask".
 readonly IMAGE_CHECK_CONNECT_TIMEOUT="10"
 readonly IMAGE_CHECK_REQUEST_TIMEOUT="30"
-# The agent container's image on the agent Deployment, which running_image_tag
-# and running_image_registry read.
-readonly RUNNING_AGENT_IMAGE_JSONPATH='{.spec.template.spec.containers[?(@.name=="platform-agent")].image}'
+# The image of one named container of a Deployment (running_deployment_image),
+# and the operator Deployment's container it is read for beside the agent's
+# (PLATFORM_AGENT_CONTAINER, above).
+readonly RUNNING_IMAGE_JSONPATH_FORMAT='{.spec.template.spec.containers[?(@.name=="%s")].image}'
+readonly KUBE_AGENTS_OPERATOR_CONTAINER="manager"
+# The upgrade mode that moves the operator image and leaves the agent's.
+readonly IMAGE_CHECK_OPERATOR_MODE="operator"
 
 # Suffix appended when deriving Google Chat Pub/Sub subscription name from a custom topic (#1397).
 readonly CHAT_SUBSCRIPTION_SUFFIX="-sub"
@@ -4867,7 +4871,7 @@ report_cluster_sizing_guidance() {
 # version — on a scheduled apply, silently.
 running_image_tag() {
   local image=""
-  image="$(running_agent_image "${1:-$DEFAULT_NAMESPACE}")"
+  image="$(running_deployment_image "${1:-$DEFAULT_NAMESPACE}" "${PLATFORM_AGENT_DEPLOYMENT}" "${PLATFORM_AGENT_CONTAINER}")"
   [ -n "${image}" ] || return 0
   # Everything after the last colon, unless that colon belongs to a registry
   # port (no slash may follow it).
@@ -4877,24 +4881,33 @@ running_image_tag() {
   esac
 }
 
-# The image of the agent container on the agent Deployment; empty when it
+# The image of container $3 on Deployment $2 in namespace $1; empty when it
 # cannot be read.
-running_agent_image() {
-  local namespace="${1:-$DEFAULT_NAMESPACE}" image=""
+running_deployment_image() {
+  local namespace="$1" deployment="$2" container="$3" image="" jsonpath=""
   command -v kubectl >/dev/null 2>&1 || return 0
-  if ! image="$(trap - ERR; kubectl get deployment "${PLATFORM_AGENT_DEPLOYMENT}" -n "${namespace}" \
-    -o jsonpath="${RUNNING_AGENT_IMAGE_JSONPATH}" 2>/dev/null)"; then
+  # The format is the constant's: the container name is its one argument.
+  # shellcheck disable=SC2059
+  jsonpath="$(printf "${RUNNING_IMAGE_JSONPATH_FORMAT}" "${container}")"
+  if ! image="$(trap - ERR; kubectl get deployment "${deployment}" -n "${namespace}" \
+    -o jsonpath="${jsonpath}" 2>/dev/null)"; then
     return 0
   fi
   printf '%s\n' "${image}"
 }
 
-# The registry prefix an install is currently serving, read off the agent
-# Deployment as running_image_tag reads the tag: the image without its last
-# path segment. Empty when it cannot be read.
+# The registry prefix an install is currently serving for the images upgrade
+# mode $2 moves: the image without its last path segment, read off the operator
+# Deployment in operator mode and off the agent Deployment otherwise. The chart
+# takes the two repositories as separate values, so they can differ. Empty when
+# it cannot be read.
 running_image_registry() {
-  local image=""
-  image="$(running_agent_image "${1:-$DEFAULT_NAMESPACE}")"
+  local namespace="${1:-$DEFAULT_NAMESPACE}" image=""
+  if [ "${2:-}" = "$IMAGE_CHECK_OPERATOR_MODE" ]; then
+    image="$(running_deployment_image "$namespace" "${KUBE_AGENTS_OPERATOR_DEPLOYMENT}" "${KUBE_AGENTS_OPERATOR_CONTAINER}")"
+  else
+    image="$(running_deployment_image "$namespace" "${PLATFORM_AGENT_DEPLOYMENT}" "${PLATFORM_AGENT_CONTAINER}")"
+  fi
   case "${image}" in
     */*) printf '%s\n' "${image%/*}" ;;
   esac
@@ -5028,7 +5041,10 @@ check_target_images_exist() {
       no_reply_used="${no_reply_used} ${name}"
     fi
   done
-  if [ -n "$no_reply_used" ]; then
+  if [ -n "$no_reply_used" ] && [ "$references_read" = "false" ]; then
+    print_warning "${prefix} did not answer for these images at ${tag}, and the workloads in namespace ${namespace} could not be read to tell which of them this install uses. The upgrade goes on; make sure the registry holds the ones it uses:"
+    target_image_lines "$prefix" "$tag" "$no_reply_used"
+  elif [ -n "$no_reply_used" ]; then
     print_warning "${prefix} did not answer for these images at ${tag}, which this install uses. The upgrade goes on; make sure the registry holds them:"
     target_image_lines "$prefix" "$tag" "$no_reply_used"
   fi
