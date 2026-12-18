@@ -692,6 +692,18 @@ func logCalls(t *testing.T, dir string) (calls []logCall, plain, faults []string
 			// a result of the function or of a function literal, a range
 			// variable, and a var declaration with no value of its own.
 			taskLists := map[string]bool{}
+			// Whether the function makes a logger in a variable named log,
+			// and each value of that variable is a With that passes the task id.
+			makesLog, logHasTask := false, true
+			// notFilled marks a name that gets a value that the function
+			// does not write: it is no list with the task id, and the name
+			// log is no logger that the function makes only with such a With.
+			notFilled := func(v string) {
+				taskLists[v] = false
+				if v == "log" {
+					logHasTask = false
+				}
+			}
 			// declared marks each name of the parameters or of the results
 			// of a signature.
 			declared := func(fields *ast.FieldList) {
@@ -700,15 +712,12 @@ func logCalls(t *testing.T, dir string) (calls []logCall, plain, faults []string
 				}
 				for _, field := range fields.List {
 					for _, v := range field.Names {
-						taskLists[v.Name] = false
+						notFilled(v.Name)
 					}
 				}
 			}
 			declared(fn.Type.Params)
 			declared(fn.Type.Results)
-			// Whether the function makes a logger in a variable named log,
-			// and each value of that variable is a With that passes the task id.
-			makesLog, logHasTask := false, true
 			fault := func(at token.Pos, what string) {
 				if namesTaskID[fn] {
 					faults = append(faults, fset.Position(at).String()+": "+what)
@@ -761,7 +770,7 @@ func logCalls(t *testing.T, dir string) (calls []logCall, plain, faults []string
 				case *ast.RangeStmt:
 					for _, bound := range []ast.Expr{x.Key, x.Value} {
 						if v, ok := bound.(*ast.Ident); ok {
-							taskLists[v.Name] = false
+							notFilled(v.Name)
 						}
 					}
 					if name(x.Key) == "log" || name(x.Value) == "log" {
@@ -1254,13 +1263,21 @@ func TestTheTaskKeysOfTheGatewaysLinesAreNamedAndTheLinesWithNoCorrelationIDAreA
 // the function or of a function literal, a range variable and a var
 // declaration with no value are no such variable, also when a branch gives
 // the name such a literal. A var declaration of a variable named log is a
-// fault when it has no value or more names than values.
+// fault when it has no value or more names than values. A logger that a
+// caller with no task id of its own hands to a function that names a task id
+// is a fault when it is a parameter or a result of the caller or of a
+// function literal, or a range variable, also when a branch gives it a With
+// with the task id.
 func TestTheSourceReadHoldsAVariableThatItsFunctionDoesNotFill(t *testing.T) {
 	const (
 		// One branch gives the list the task id; the other keeps its value.
 		branch = "\tif len(keys) == 0 {\n\t\tkeys = []any{lib.LogKeyTask, taskID}\n\t}\n"
 		line   = "\tg.log.Info(\"a line\", keys...)\n"
 		with   = "g.log.With(lib.LogKeyTask, taskID)"
+		// A function that names a task id and takes its logger from a caller.
+		held = "func (g *Gateway) held(taskID string, log *slog.Logger) {\n\tlog.Info(\"its line\")\n}\n"
+		// One branch gives the logger the task id; then the caller hands it down.
+		hand = "\tif id != \"\" {\n\t\tlog = g.log.With(lib.LogKeyTask, id)\n\t}\n\tg.held(id, log)\n\tlog.Info(\"a line\")\n"
 	)
 	for _, tc := range []struct {
 		name, src   string
@@ -1289,6 +1306,18 @@ func TestTheSourceReadHoldsAVariableThatItsFunctionDoesNotFill(t *testing.T) {
 			src: "func (g *Gateway) f(taskID string) {\n\tvar log, err = g.logger(taskID)\n\tlog.Info(\"a line\", \"err\", err)\n}\n"},
 		{name: "a logger from a var declaration with no value", faults: 1,
 			src: "func (g *Gateway) f(taskID string) {\n\tvar log *slog.Logger\n\tlog = " + with + "\n\tlog.Info(\"a line\")\n}\n"},
+		{name: "a handed-down logger that the caller makes with a With that has the task id",
+			src: held + "func (g *Gateway) f(id string) {\n\tlog := g.log.With(lib.LogKeyTask, id)\n\tg.held(id, log)\n\tlog.Info(\"a line\")\n}\n"},
+		{name: "a handed-down logger that is a parameter of the caller", faults: 1,
+			src: held + "func (g *Gateway) f(id string, log *slog.Logger) {\n" + hand + "}\n"},
+		{name: "a handed-down logger that is a result of the caller", faults: 1,
+			src: held + "func (g *Gateway) f(id string) (log *slog.Logger) {\n" + hand + "\treturn log\n}\n"},
+		{name: "a handed-down logger that is a parameter of a function literal", faults: 1,
+			src: held + "func (g *Gateway) f(id string) {\n\t_ = func(log *slog.Logger) {\n" + hand + "\t}\n}\n"},
+		{name: "a handed-down logger that is a result of a function literal", faults: 1,
+			src: held + "func (g *Gateway) f(id string) {\n\t_ = func() (log *slog.Logger) {\n" + hand + "\t\treturn log\n\t}\n}\n"},
+		{name: "a handed-down logger that is a range variable", faults: 1,
+			src: held + "func (g *Gateway) f(id string, logs []*slog.Logger) {\n\tfor _, log := range logs {\n" + hand + "\t}\n}\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
