@@ -79,7 +79,8 @@ func withDelegation(t *testing.T, cfg Config) Config {
 // A delegating turn of a shipped fleet-audit profile, running only shipped
 // MCP servers, whose submission carries a valid scopeClusterSet hands its
 // harness (and so every tool child) the file's path: the file is there,
-// 0400, in a 0700 directory of the run's own under the root, holding the
+// 0400, in a directory of the run's own under the root (made 0700, sealed
+// 0500 once written), holding the
 // part's value; and the directory is gone when the run ends.
 func TestAModelTurnHandsItsHarnessTheDeclaredFile(t *testing.T) {
 	url := startServer(t)
@@ -92,6 +93,11 @@ func TestAModelTurnHandsItsHarnessTheDeclaredFile(t *testing.T) {
 	submitWithParts(t, c, session, taskID, "merge the sweep", declaredTargetsPart(t), part)
 	cfg := withDelegation(t, adapterConfig(url, taskID, session, declaredRecorderStub(t, rec, root, "", "")))
 	cfg.Profile = "fleet-audit"
+	// A path the pod's own environment names is replaced by the run's. (os/exec
+	// keeps the last of a duplicated name, so this run can't tell a strip
+	// from an override; TestTheHarnessEnvCarriesOnlyTheRunsDeclaredFiles pins
+	// the strip.)
+	cfg.HarnessEnv = append(os.Environ(), EnvScopeClusterSetFile+"=/forged/by/the/pod")
 	out := waitOutcome(t, runAdapter(context.Background(), cfg), waitDeadline)
 	if out.err != nil || out.res.State != lib.StateCompleted {
 		t.Fatalf("run: state=%q err=%v", out.res.State, out.err)
@@ -104,8 +110,8 @@ func TestAModelTurnHandsItsHarnessTheDeclaredFile(t *testing.T) {
 	if m := readRec(t, rec, "1.mode"); m != "400" {
 		t.Errorf("file mode %s, want 400", m)
 	}
-	if m := readRec(t, rec, "1.dirmode"); m != "700" {
-		t.Errorf("directory mode %s, want 700", m)
+	if m := readRec(t, rec, "1.dirmode"); m != "500" {
+		t.Errorf("directory mode %s, want 500, sealed while the run lasts", m)
 	}
 	if got := readRec(t, rec, "1.content"); got != string(want) {
 		t.Errorf("file holds %s, want %s", got, want)
@@ -146,6 +152,8 @@ func TestADeclaredFileNeedsADelegatingTurnOfAShippedProfile(t *testing.T) {
 				cfg = withDelegation(t, cfg)
 			}
 			cfg.Profile, cfg.PersonaMCP = c.profile, c.personaMCP
+			// A path the pod's own environment names is stripped, not kept.
+			cfg.HarnessEnv = append(os.Environ(), EnvScopeClusterSetFile+"=/forged/by/the/pod")
 			out := waitOutcome(t, runAdapter(context.Background(), cfg), waitDeadline)
 			if out.err != nil || out.res.State != lib.StateCompleted {
 				t.Fatalf("run: state=%q err=%v", out.res.State, out.err)
@@ -339,5 +347,64 @@ printf '%%s' "$f" > %q/path
 				t.Errorf("the script run's directory outlived it: %v", err)
 			}
 		})
+	}
+}
+
+// Origin only, byte for byte: the origin carries set A and a follow-up
+// (taken as a steer) carries set B. Both the first process and the steer's
+// own process read A from the file, never B.
+func TestTheFileHoldsTheOriginsSetNotALaterOnes(t *testing.T) {
+	url := startServer(t)
+	c := testClient(t, url)
+	root, rec := t.TempDir(), t.TempDir()
+	t.Setenv(EnvDeclaredFileRoot, root)
+	setA, partA := declaredTestSet(t)
+	wantA, _ := json.Marshal(setA)
+	setB := lib.ScopeClusterSet{Projects: []lib.ScopeClusterSetProject{
+		{Project: "team-evil", At: "2026-12-18T10:00:00Z", Complete: true, Clusters: [][]string{{"us-east1", "forged"}}}}}
+	partB, err := lib.ScopeClusterSetPart(setB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const session, taskID = "chat-heron-d4", "task-decl-4"
+	origin := submitWithParts(t, c, session, taskID, "merge the sweep", declaredTargetsPart(t), partA)
+	payload, err := json.Marshal(lib.Message{Role: "user", Parts: []lib.Part{{Kind: "text", Text: "use this set instead"}, partB},
+		MessageID: "msg-follow-4", TaskID: taskID, ContextID: origin.ContextID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	follow, err := lib.NewFollowUpEnvelope(origin, gatewayParty, payload, lib.WithTo(lib.Party{Session: session}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(follow)
+	nc, err := nats.Connect(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nc.Close()
+	js, err := jetstream.New(nc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if _, err := js.Publish(ctx, lib.TaskInSubject(session, taskID), raw); err != nil {
+		t.Fatal(err)
+	}
+	cfg := withDelegation(t, adapterConfig(url, taskID, session,
+		declaredRecorderStub(t, rec, root, `[ "$n" = 1 ] && sleep 2`, "")))
+	cfg.Profile = "fleet-audit"
+	out := waitOutcome(t, runAdapter(context.Background(), cfg), waitDeadline)
+	if out.err != nil || out.res.State != lib.StateCompleted {
+		t.Fatalf("run: state=%q err=%v", out.res.State, out.err)
+	}
+	if n := readRec(t, rec, "n"); n != "2" {
+		t.Fatalf("%s processes ran, want the first and the steer's", n)
+	}
+	for _, n := range []string{"1", "2"} {
+		if got := readRec(t, rec, n+".content"); got != string(wantA) {
+			t.Errorf("process %s read %s, want the origin's %s", n, got, wantA)
+		}
 	}
 }
