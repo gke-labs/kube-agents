@@ -17,6 +17,12 @@ tree with ``ast``:
   call again. Every read of the check's verdict there must be ``.result`` or
   the whole test of an ``if`` with no ``else`` that compares ``.action``
   with one of those two by ``==``; any other shape fails, to be read;
+- the mark still bounds the retry, which spends no ``retry_count``: the tree
+  makes a ``TurnRetryState()`` in one place, in the function that calls
+  ``_run_api_retry_loop`` and before that call, nothing else stores ``_retry``,
+  and no dataclass but the loop's own state has a ``_retry`` field for
+  ``_run_phase`` to copy back. A bump that makes a new state inside the
+  retry loop would let a call that stays blocked be sent without limit;
 - a ``TurnRetryState()`` made the way the loop makes it still takes the
   one-shot mark: the class is loaded from the patched tree and the mark set
   on an instance, so slots, a frozen dataclass or a ``__setattr__`` all fail.
@@ -49,6 +55,11 @@ REFUSAL_FUNCTION = "handle_content_policy_refusal"
 CHECK_FUNCTION = "check_api_response"
 LOOP_FUNCTION = "_run_api_retry_loop"
 RETRY_STATE_CLASS = "TurnRetryState"
+RETRY_STATE_FIELD = "_retry"
+# The one dataclass that may hold the retry state: the loop's own locals.
+LOOP_STATE_CLASS = "_LoopState"
+SCANNED_ROOT_FILES = ("run_agent.py",)
+SCANNED_DIR = "agent"
 RULE_ALIAS = "_kube_content_filter_retry_due"
 RETRY_ACTION = "retry"
 # The response check's verdict in the loop, and the actions that end the loop.
@@ -194,6 +205,94 @@ def check_loop_sends_again() -> None:
         )
 
 
+def _scanned_trees() -> list[tuple[str, ast.Module]]:
+    files = [f for f in SCANNED_ROOT_FILES if (HERMES / f).is_file()] + sorted(
+        str(path.relative_to(HERMES)) for path in (HERMES / SCANNED_DIR).rglob("*.py")
+    )
+    trees = []
+    for relative in files:
+        tree = _parse(relative)
+        if tree is not None:
+            trees.append((relative, tree))
+    return trees
+
+
+def _calls(node: ast.AST, name: str) -> list[ast.Call]:
+    return [
+        n for n in ast.walk(node)
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == name
+    ]
+
+
+def _stores_retry_state(node: ast.AST) -> list[ast.AST]:
+    """Statements under ``node`` that store an attribute or a name called ``_retry``."""
+    found = []
+    for stmt in ast.walk(node):
+        if not isinstance(stmt, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+            continue
+        targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+        for target in targets:
+            for leaf in ast.walk(target):
+                named = leaf.attr if isinstance(leaf, ast.Attribute) else getattr(leaf, "id", None)
+                if named == RETRY_STATE_FIELD and isinstance(getattr(leaf, "ctx", None), ast.Store):
+                    found.append(stmt)
+    return found
+
+
+def check_retry_state_is_made_once_per_call() -> None:
+    makes: list[tuple[str, ast.Module, ast.Call]] = []
+    trees = _scanned_trees()
+    for relative, tree in trees:
+        makes.extend((relative, tree, call) for call in _calls(tree, RETRY_STATE_CLASS))
+        for cls in (n for n in ast.walk(tree) if isinstance(n, ast.ClassDef)):
+            fields = [
+                stmt for stmt in cls.body
+                if isinstance(stmt, ast.AnnAssign)
+                and isinstance(stmt.target, ast.Name)
+                and stmt.target.id == RETRY_STATE_FIELD
+            ]
+            if fields and not (relative == LOOP_FILE and cls.name == LOOP_STATE_CLASS):
+                fail(
+                    f"{relative}: class {cls.name} has a {RETRY_STATE_FIELD} field; a verdict that carries one "
+                    f"replaces the call's retry state, so re-derive what bounds the retry"
+                )
+    if len(makes) != 1 or makes[0][0] != LOOP_FILE:
+        where = sorted(f"{relative}:{call.lineno}" for relative, _tree, call in makes)
+        fail(f"expected one {RETRY_STATE_CLASS}() call, in {LOOP_FILE}; found {where}")
+        return
+    _relative, tree, make = makes[0]
+    # The innermost function that holds the call: ast.walk reaches an outer def before the ones inside it.
+    holders = [
+        n for n in ast.walk(tree)
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and any(c is make for c in ast.walk(n))
+    ]
+    holder = holders[-1] if holders else None
+    runs = _calls(holder, LOOP_FUNCTION) if holder is not None else []
+    if holder is None or holder.name == LOOP_FUNCTION or not any(run.lineno > make.lineno for run in runs):
+        fail(
+            f"{RETRY_STATE_CLASS}() is not made in the function that calls {LOOP_FUNCTION}, before the call "
+            f"(it is in {getattr(holder, 'name', 'no function')}); a state made inside the retry loop "
+            f"does not bound the retry, so re-derive what does"
+        )
+    made_in = next(stmt for stmt in ast.walk(tree) if isinstance(stmt, ast.Assign) and any(n is make for n in ast.walk(stmt.value)))
+    for relative, scanned in trees:
+        for stmt in _stores_retry_state(scanned):
+            if stmt is made_in or (relative == LOOP_FILE and _is_loop_state_default(scanned, stmt)):
+                continue
+            fail(
+                f"{relative}:{stmt.lineno} stores {RETRY_STATE_FIELD}; the retry state must be made once "
+                f"per model call, so re-derive what bounds the retry"
+            )
+
+
+def _is_loop_state_default(tree: ast.Module, stmt: ast.AST) -> bool:
+    """Whether ``stmt`` is the ``_retry`` field declaration of the loop's own state class."""
+    return any(
+        isinstance(cls, ast.ClassDef) and cls.name == LOOP_STATE_CLASS and stmt in cls.body
+        for cls in ast.walk(tree)
+    )
+
+
 def _load(relative: str, name: str) -> object | None:
     """The module at ``relative`` in the patched tree, loaded under a private name."""
     path = HERMES / relative
@@ -241,6 +340,7 @@ def main() -> int:
     check_refusal_insert()
     check_verdict_insert()
     check_loop_sends_again()
+    check_retry_state_is_made_once_per_call()
     check_retry_state_takes_the_mark()
     if FAILURES:
         for f in FAILURES:

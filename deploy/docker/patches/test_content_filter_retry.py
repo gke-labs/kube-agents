@@ -91,7 +91,19 @@ def check_api_response(agent, *, response, _retry, active_system_prompt):
     return _verdict("break")  # an answer the turn goes on with
 '''
 
-LOOP_STUB = '''from agent.turn_response_check import check_api_response
+LOOP_STUB = '''from dataclasses import dataclass
+from typing import Any
+
+from agent.turn_response_check import check_api_response
+from agent.turn_retry_state import TurnRetryState
+
+
+@dataclass
+class _LoopState:
+    retry_count: int = 0
+    max_retries: int = 3
+    _retry: Any = None
+    response: Any = None
 
 
 def _run_api_retry_loop(agent, s):
@@ -104,6 +116,14 @@ def _run_api_retry_loop(agent, s):
         if _rc.action == "break":
             return None
     return None
+
+
+def _run_conversation_turn(agent):
+    s = _LoopState()
+    while True:
+        s.retry_count, s._retry = 0, TurnRetryState()
+        early_result = _run_api_retry_loop(agent, s)
+        return early_result, s
 '''
 
 RETRY_STATE_STUB = '''from dataclasses import dataclass
@@ -372,6 +392,40 @@ class VerifierTest(unittest.TestCase):
             rc, failures = run_verifier(root)
             self.assertEqual(rc, 1, name)
             self.assertTrue(any("re-derive what a 'continue' verdict does" in f for f in failures), (name, failures))
+
+    def test_a_retry_state_made_inside_the_retry_loop_fails(self):
+        root = stage()
+        path = root / LOOP_RELATIVE
+        source = path.read_text()
+        source = source.replace("s.retry_count, s._retry = 0, TurnRetryState()", "s.retry_count = 0")
+        source = source.replace(
+            "    while s.retry_count < s.max_retries:\n",
+            "    while s.retry_count < s.max_retries:\n        s._retry = TurnRetryState()\n",
+        )
+        path.write_text(source)
+        rc, failures = run_verifier(root)
+        self.assertEqual(rc, 1)
+        self.assertTrue(any("a state made inside the retry loop does not bound the retry" in f for f in failures), failures)
+
+    def test_a_second_place_that_makes_or_stores_the_retry_state_fails(self):
+        for name, addition, expected in (
+            ("a second constructor call", "\n\ndef _restart(s):\n    return TurnRetryState()\n", "expected one TurnRetryState() call"),
+            ("a second store", "\n\ndef _restart(s, other):\n    s._retry = other\n", "stores _retry"),
+        ):
+            root = stage()
+            path = root / LOOP_RELATIVE
+            path.write_text(path.read_text() + addition)
+            rc, failures = run_verifier(root)
+            self.assertEqual(rc, 1, name)
+            self.assertTrue(any(expected in f for f in failures), (name, failures))
+
+    def test_a_verdict_that_carries_a_retry_state_fails(self):
+        root = stage()
+        path = root / RESPONSE_CHECK_RELATIVE
+        path.write_text(path.read_text().replace("    result: Optional[dict] = None\n", "    result: Optional[dict] = None\n    _retry: Any = None\n"))
+        rc, failures = run_verifier(root)
+        self.assertEqual(rc, 1)
+        self.assertTrue(any("class ResponseCheckVerdict has a _retry field" in f for f in failures), failures)
 
     def test_a_retry_state_that_refuses_the_mark_fails(self):
         for name, stub in (("slots", SLOTTED_RETRY_STATE_STUB), ("frozen", FROZEN_RETRY_STATE_STUB)):

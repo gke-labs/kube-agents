@@ -2136,7 +2136,10 @@ RUN install -m 0644 /tmp/kanban-scheduling/kanban_priority.py /opt/hermes/hermes
 # dispatcher; a cron run is not, so a first-run audit that hit one such call
 # filed no report. The call is now sent once more, once per model call, when
 # the answer has no text and no fallback provider is waiting; a second such
-# answer fails the turn as before. The rule is hermes_cli/content_filter_retry.py,
+# answer fails the turn as before. A block by a guardrail the deployer
+# configured, or a refusal with no text, reaches Hermes as the same finish and
+# gets the same one retry: the same filter runs again, the cost is one extra
+# call, and a second block shows the same failure. The rule is hermes_cli/content_filter_retry.py,
 # copied in below. See the module docstrings in
 # deploy/docker/patches/content_filter_retry.py and
 # deploy/docker/patches/apply_content_filter_retry.py.

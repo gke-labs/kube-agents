@@ -26,7 +26,14 @@ fails with the same error and text as before. The cost of a block that is
 deterministic is therefore one more model call, with no wait.
 
 The rule does not read the provider's block category: the gateway does not
-always have one (LiteLLM drops it from a streamed answer).
+always have one (LiteLLM drops it from a streamed answer). So it covers every
+answer that reaches Hermes as ``content_filter`` with no text: a provider's
+own filter, a guardrail the deployer configured (Hermes maps Bedrock's
+``guardrail_intervened`` to the same finish), and a model refusal that carries
+no text. Each gets the same one retry. The retry goes through the same filter
+or guardrail again, so an answer that comes back has passed it; it is not a
+way around a block. The cost is one extra call, and a second block shows the
+same failure as before.
 
 Installed by ``apply_content_filter_retry.py``.
 """
