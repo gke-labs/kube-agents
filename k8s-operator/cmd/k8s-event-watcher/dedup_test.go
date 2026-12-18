@@ -485,19 +485,26 @@ func TestDedupRestorePreservesLRUOrder(t *testing.T) {
 	}
 }
 
-func TestDedupCapAndO1Scaling(t *testing.T) {
+// TestDedupCapHoldsUnderChurn pins the cap's value and that a stream of
+// distinct keys past it leaves the cache at the cap with the newest keys. It
+// says nothing about what an eviction costs: TestDedupEvictionReadsTheListFront
+// is the test the old full-map scan fails.
+func TestDedupCapHoldsUnderChurn(t *testing.T) {
 	c, err := newDedupCache(5*time.Minute, "")
 	if err != nil {
 		t.Fatalf("newDedupCache: %v", err)
 	}
-	if c.max != 100_000 {
-		t.Fatalf("default maxDedupEntries = %d; want 100000", c.max)
+	// The cap is the steady-state size of every watched cluster's cache, so
+	// raising it is a fleet memory decision: this literal makes that a
+	// deliberate edit.
+	if c.max != 10_000 {
+		t.Fatalf("default maxDedupEntries = %d; want 10000", c.max)
 	}
 
-	totalEvents := 150_000
+	totalEvents := 15_000
 	if testing.Short() {
-		c.max = 5_000
-		totalEvents = 10_000
+		c.max = 1_000
+		totalEvents = 2_000
 	}
 
 	base := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
@@ -523,4 +530,44 @@ func TestDedupCapAndO1Scaling(t *testing.T) {
 	if _, ok := c.entries[lastKey]; !ok {
 		t.Fatalf("expected %+v to remain in cache", lastKey)
 	}
+}
+
+// TestDedupEvictionReadsTheListFront is the constant-time claim as an
+// assertion: an eviction removes the key at the front of the list and reads no
+// other entry. The entry at the back is given the oldest LastSeen in the
+// cache, which no caller can do; an eviction that scanned the map for the
+// lowest LastSeen, as the cache did before the list, removes that entry and
+// fails here.
+func TestDedupEvictionReadsTheListFront(t *testing.T) {
+	c, err := newDedupCache(10*time.Minute, "")
+	if err != nil {
+		t.Fatalf("newDedupCache: %v", err)
+	}
+	c.max = 3
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	c.now = func() time.Time { return now }
+
+	front := EventKey{UID: "pod-front", Reason: "OOMKilled"}
+	middle := EventKey{UID: "pod-middle", Reason: "OOMKilled"}
+	back := EventKey{UID: "pod-back", Reason: "OOMKilled"}
+	for _, k := range []EventKey{front, middle, back} {
+		c.Observe(k, "", now)
+		now = now.Add(time.Minute)
+	}
+	c.mu.Lock()
+	c.entries[back].LastSeen = c.entries[front].LastSeen.Add(-time.Hour)
+	c.mu.Unlock()
+
+	c.Observe(EventKey{UID: "pod-new", Reason: "OOMKilled"}, "", now)
+
+	if _, ok := c.entries[front]; ok {
+		t.Errorf("the key at the front of the list survived the eviction")
+	}
+	if _, ok := c.entries[back]; !ok {
+		t.Errorf("the eviction removed the entry with the lowest LastSeen, not the list front: it scanned the map")
+	}
+	if _, ok := c.entries[middle]; !ok {
+		t.Errorf("the eviction removed more than the list front")
+	}
+	assertDedupLRUInvariants(t, c)
 }

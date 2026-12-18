@@ -119,9 +119,11 @@ const (
 
 // dedupCache is an in-memory store that suppresses repeat alerts for the same failure
 // within a rolling time window (e.g., 5 minutes). To prevent the program from running out
-// of memory, the cache is limited to a maximum of 100,000 active incidents. If this limit
+// of memory, the cache is limited to a maximum of 10,000 active incidents. If this limit
 // is reached, the oldest (least recently seen) incidents are automatically evicted in O(1)
-// to make room.
+// to make room. Nothing sweeps expired entries, so a busy cluster's cache fills to the
+// limit and stays there: the limit is the steady-state size of every cluster's cache, and
+// the fleet holds one cache per cluster.
 type dedupCache struct {
 	mu sync.Mutex
 	// writeMu serialises Snapshot's encode-write-rename: the snapshot loop and
@@ -136,7 +138,7 @@ type dedupCache struct {
 	now         func() time.Time
 }
 
-const maxDedupEntries = 100_000
+const maxDedupEntries = 10_000
 
 // newDedupCache constructs a new deduplication cache with a rolling window.
 func newDedupCache(window time.Duration, persistPath string) (*dedupCache, error) {
