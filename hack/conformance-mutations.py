@@ -3411,6 +3411,15 @@ MUTATIONS: list[Mutation] = [
         "relay a timeSeries answer whole while the install excludes a cluster",
     ),
     Mutation(
+        "A3-profile-descriptors-answer-not-cut",
+        "agents/platform/scripts/credential_proxy.py",
+        ('    if rule_id == monitoring_exclusion.METRIC_DESCRIPTORS_RULE:\n        return target, None\n',
+         '    if rule_id == monitoring_exclusion.METRIC_DESCRIPTORS_RULE:\n        return None, None\n'),
+        "test_A3_a_profile_timeseries_answer_keeps_only_its_clusters_series",
+        "relay the metric descriptors whole while the install excludes a cluster, "
+        "so a workload metric's name from an excluded cluster reaches the task",
+    ),
+    Mutation(
         "A3-profile-timeseries-answer-passes-an-unlabelled-series",
         "agents/platform/scripts/monitoring_exclusion.py",
         ('    if not isinstance(labels, dict):\n        return False\n',

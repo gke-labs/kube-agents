@@ -6907,6 +6907,20 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         ):
             with self.subTest(case=case):
                 self.assertEqual(expected, cp.profile_answer_refusal(principal, rule, exclusions)[1][0])
+        # The metric descriptors are cut to Google's own metrics: a descriptor a
+        # workload's first write created names that workload's metric.
+        descriptors = "gcp.api.monitoring.metricdescriptors-list"
+        self.assertEqual(
+            (self.TARGET, None),
+            cp.profile_answer_refusal(principal, descriptors, self._relay_exclusions(excluded=(other,))),
+        )
+        listed = json.dumps({"metricDescriptors": [
+            {"type": "kubernetes.io/container/cpu/core_usage_time"}, {"type": "prometheus.googleapis.com/app/gauge"},
+        ]}).encode()
+        self.assertEqual(
+            [{"type": "kubernetes.io/container/cpu/core_usage_time"}],
+            json.loads(cp.monitoring_exclusion.filtered_descriptors(listed))["metricDescriptors"],
+        )
         # A Trace read that an exclusion met mid-read has no filter: refused.
         self.assertEqual(
             (cp.scope_exclude.RULE_EXCLUDED_CLUSTER, cp.PROFILE_API_RELAY_UNFILTERED),
