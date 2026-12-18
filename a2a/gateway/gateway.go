@@ -2351,6 +2351,12 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 		// the running task was granted: refused rather than steered in as
 		// text that asks for a change the task has no permit to make.
 		g.post(rec.Key, noticeTurnNotStarted+noticeConfirmWhileRunning)
+	case msg.Intent == IntentConfirm && backend != consoleBackend && !g.admitConfirm(ctx, rec, &msg, backend):
+		// A confirm grants a write permit, so it must name the
+		// conversation's live offer and come from a requester of the
+		// thread (confirm_offer.go); admitted, its offer is spent before
+		// the turn below is submitted. Refused, nothing is submitted or
+		// steered. The console's confirm frame keeps its own path (#8812).
 	case active != nil && !active.Detached && rec.fanOutPending(active.TaskID):
 		// Text while a batch runs steers nothing: a session's turn that
 		// asked has ended, a profile parent is waiting on its children,
@@ -3059,6 +3065,9 @@ func (g *Gateway) baseConversationState() ConversationState {
 // so neither can drift from the other.
 func (g *Gateway) probeRecord(ctx context.Context, rec *SessionRecord, taskID string, state ConversationState) (ConversationState, error) {
 	state.ContextID = rec.ContextID
+	if rec.Offer.live(time.Now()) {
+		state.OfferID = rec.Offer.ID
+	}
 	active := rec.ActiveTask
 	if taskID == "" {
 		if active == nil {

@@ -77,6 +77,14 @@ func mayStop(rec *SessionRecord, backend string, author TaskRequester) bool {
 	if stopGatedBackends[backend] == nil || cannotTellWhoAsked(rec) {
 		return true
 	}
+	return isRequester(rec, author)
+}
+
+// isRequester reports whether author is a requester rec holds: a recorded
+// task's requester or one of its steer authors, or one of the session's
+// authors. It is the people half of mayStop and of mayConfirm, which differ
+// only in what they do when the record cannot tell who asked.
+func isRequester(rec *SessionRecord, author TaskRequester) bool {
 	if author.Subject == "" {
 		return false
 	}
