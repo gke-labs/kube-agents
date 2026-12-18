@@ -23,6 +23,12 @@ import (
 // the ask names in a2a.console.reply.>. A refused or unchecked token, an ask naming a conversation someone
 // else owns or none owns, and an ask with no token setting all get a refusal
 // and nothing about any conversation.
+//
+// The one exception is the chats op (#10221): the install's chat
+// conversations, whoever's, listed to anyone whose token the gateway checks,
+// as metadata alone (consoleChats). Its rows can't be opened: the
+// conversation and transcript ops still take a console conversation the
+// asker owns, and nothing else.
 
 const (
 	consoleReadRetry   = 10 * time.Second
@@ -30,6 +36,12 @@ const (
 	// consoleReadInFlight bounds the asks handled at once; past it an ask
 	// is answered unavailable rather than queued behind a TASKS read.
 	consoleReadInFlight = 16
+	// consoleChatIDPrefix separates the chats op's ids from every other
+	// value the install salt is used on.
+	consoleChatIDPrefix = "console-chat:"
+	// pseudonymPrefix starts every Pseudonymizer.Hash value; a chat id is
+	// the hex after it.
+	pseudonymPrefix = "hmac:"
 )
 
 var errConsoleReadRefused = errors.New("the server refused the console read subscription (permissions violation)")
@@ -170,6 +182,12 @@ func consoleRead(ctx context.Context, identity *identitytoken.Verifier, ps *Pseu
 	switch op {
 	case lib.ConsoleReadScheduled, lib.ConsoleReadAlerts:
 		return consoleReports(ctx, r, person, op, ask.Limit)
+	case lib.ConsoleReadChats:
+		recs, err := r.Sessions(ctx)
+		if err != nil {
+			return unavailable
+		}
+		return consoleChats(ps, recs, ask.Limit)
 	case lib.ConsoleReadConversations:
 		recs, err := r.Sessions(ctx)
 		if err != nil {
@@ -227,6 +245,52 @@ func consoleRead(ctx context.Context, identity *identitytoken.Verifier, ps *Pseu
 		return lib.ConsoleReadAnswer{Transcript: entries}
 	}
 	return lib.ConsoleReadAnswer{Code: lib.ConsoleReadMalformed, Message: "not a console read op"}
+}
+
+// consoleChats is the chats op's page: the chat conversations among recs,
+// most recently active first, at most limit (ConsoleReadListMax when zero or
+// past it). A row carries an opaque id, the backend, the kind, a group's
+// title and the last activity, and nothing else of the record: no key, no
+// requester, no turn and no text but the title. A DM's title is never
+// listed, whatever its record holds.
+func consoleChats(ps *Pseudonymizer, recs []*SessionRecord, limit int) lib.ConsoleReadAnswer {
+	out := []lib.ConsoleChat{}
+	for _, rec := range recs {
+		if rec == nil {
+			continue
+		}
+		backend := chatBackendOf(rec.Key)
+		if backend == "" {
+			continue
+		}
+		c := lib.ConsoleChat{ID: consoleChatID(ps, rec.Key), Backend: backend, Kind: rec.Kind, LastActivity: rec.LastActivity}
+		if rec.Kind != sessionKindDM {
+			c.Title = rec.Title
+		}
+		out = append(out, c)
+	}
+	slices.SortFunc(out, func(a, b lib.ConsoleChat) int {
+		if c := b.LastActivity.Compare(a.LastActivity); c != 0 {
+			return c
+		}
+		return strings.Compare(a.ID, b.ID)
+	})
+	if limit <= 0 || limit > lib.ConsoleReadListMax {
+		limit = lib.ConsoleReadListMax
+	}
+	more := len(out) > limit
+	if more {
+		out = out[:limit]
+	}
+	return lib.ConsoleReadAnswer{Chats: out, More: more}
+}
+
+// consoleChatID is a chat conversation's id in the chats op: the hex of an
+// HMAC of the key under the install salt, the same keyed hash requester
+// subjects use, behind its own prefix. Stable while the salt is, and no
+// channel, thread or space id can be read back from it.
+func consoleChatID(ps *Pseudonymizer, key string) string {
+	return strings.TrimPrefix(ps.Hash(consoleChatIDPrefix+key), pseudonymPrefix)
 }
 
 func consoleConversationOf(rec *SessionRecord) lib.ConsoleConversation {

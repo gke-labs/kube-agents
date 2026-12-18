@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"log/slog"
 	"math/big"
+	"strings"
 	"testing"
 	"time"
 
@@ -344,7 +345,7 @@ func TestAConsoleReadAskNamingAnotherReplySubjectIsDropped(t *testing.T) {
 		}
 	}
 	for subject, want := range map[string]bool{
-		"a2a.console.read.conversations": true, "a2a.console.read.transcript": true,
+		"a2a.console.read.conversations": true, "a2a.console.read.transcript": true, "a2a.console.read.chats": true,
 		"a2a.console.read.other": false, "a2a.console.read.conversations.x": false, "a2a.console.reply.r1": false,
 	} {
 		if _, err := lib.ParseConsoleReadSubject(subject); (err == nil) != want {
@@ -497,5 +498,110 @@ func TestTheConsoleReadRouteAnswersOnlyTheReplyNamespace(t *testing.T) {
 	}
 	if m, err := bad.NextMsg(time.Second); err == nil {
 		t.Fatalf("an ask naming chat.console.*.out was answered there: %s", m.Data)
+	}
+}
+
+// The chats op (#10221): any checked login lists the install's chat
+// conversations, newest first, by an opaque id, with a group's title and a
+// DM's none, and can open none of them.
+func TestTheChatsOpListsChatConversationsAsMetadataAlone(t *testing.T) {
+	keys := newCRKeys(t)
+	now := time.Now().UTC()
+	at := func(minutes int) time.Time { return now.Add(-time.Duration(minutes) * time.Minute) }
+	recs := map[string]*SessionRecord{
+		"slack:C0SECRET/1700000000.000100": {Key: "slack:C0SECRET/1700000000.000100", Kind: "group", Title: "why is checkout failing?", LastActivity: at(1),
+			Owner: crPerson("bob"), Roster: []string{"hmac:roster"}, Tasks: []TaskRef{{ID: "t1", Request: "why is checkout failing? secret detail", Requester: crPerson("bob")}}},
+		"gchat:space/SPACESECRET/threads/T1": {Key: "gchat:space/SPACESECRET/threads/T1", Kind: "group", Title: "restart the canary", LastActivity: at(2)},
+		// A DM whose record somehow holds a title: still listed without one.
+		"slack:DSECRET/1700000000.000200": {Key: "slack:DSECRET/1700000000.000200", Kind: "dm", Title: "my payroll question", LastActivity: at(3)},
+		"discord:g1/thread9":              {Key: "discord:g1/thread9", Kind: "group", LastActivity: at(4)},
+		"teams:19:chan/1":                 {Key: "teams:19:chan/1", Kind: "group", Title: "teams ask", LastActivity: at(5)},
+		// Not chat conversations: never listed.
+		"console:" + crTokenA:         {Key: "console:" + crTokenA, Kind: "dm", Owner: crPerson("alice"), LastActivity: now},
+		"trigger:schedule/ns/nightly": {Key: "trigger:schedule/ns/nightly", Kind: "group", LastActivity: now},
+		"inject:run-1":                {Key: "inject:run-1", Kind: "dm", LastActivity: now},
+		"a2a:ctx-1":                   {Key: "a2a:ctx-1", Kind: "dm", LastActivity: now},
+	}
+	reader := fakeConsoleReader{recs: recs}
+	alice := keys.token(t, "alice", nil)
+
+	ans := consoleRead(context.Background(), keys.v, crPS, reader, lib.ConsoleReadChats, crAsk(t, lib.ConsoleReadAsk{Token: alice}))
+	if ans.Code != "" || ans.More {
+		t.Fatalf("alice's chats = %+v, want a full page", ans)
+	}
+	want := []struct{ key, backend, kind, title string }{
+		{"slack:C0SECRET/1700000000.000100", "slack", "group", "why is checkout failing?"},
+		{"gchat:space/SPACESECRET/threads/T1", "gchat", "group", "restart the canary"},
+		{"slack:DSECRET/1700000000.000200", "slack", "dm", ""},
+		{"discord:g1/thread9", "discord", "group", ""},
+		{"teams:19:chan/1", "teams", "group", "teams ask"},
+	}
+	if len(ans.Chats) != len(want) {
+		t.Fatalf("alice's chats = %+v, want the %d chat conversations alone", ans.Chats, len(want))
+	}
+	for i, w := range want {
+		c := ans.Chats[i]
+		if c.Backend != w.backend || c.Kind != w.kind || c.Title != w.title || !c.LastActivity.Equal(recs[w.key].LastActivity) {
+			t.Errorf("row %d = %+v, want %s %s %q", i, c, w.backend, w.kind, w.title)
+		}
+		if len(c.ID) != 32 || strings.Trim(c.ID, "0123456789abcdef") != "" || c.ID != consoleChatID(crPS, w.key) {
+			t.Errorf("row %d id %q, want 32 lowercase hex derived from its key", i, c.ID)
+		}
+	}
+	raw, _ := json.Marshal(ans)
+	for _, leak := range []string{"SECRET", "C0", "thread9", "19:chan", "payroll", "secret detail", "hmac:", crTokenA, "nightly", "run-1", "ctx-1", `"turns"`, `"key"`} {
+		if strings.Contains(string(raw), leak) {
+			t.Errorf("the chats answer holds %q: %s", leak, raw)
+		}
+	}
+	// Stable across reads, and the same for every reader.
+	bob := keys.token(t, "bob", nil)
+	again := consoleRead(context.Background(), keys.v, crPS, reader, lib.ConsoleReadChats, crAsk(t, lib.ConsoleReadAsk{Token: bob}))
+	if len(again.Chats) != len(ans.Chats) || again.Chats[0].ID != ans.Chats[0].ID {
+		t.Errorf("bob's chats = %+v, want alice's list with the same ids", again.Chats)
+	}
+
+	// limit and more.
+	ans = consoleRead(context.Background(), keys.v, crPS, reader, lib.ConsoleReadChats, crAsk(t, lib.ConsoleReadAsk{Token: alice, Limit: 2}))
+	if len(ans.Chats) != 2 || !ans.More || ans.Chats[0].Backend != "slack" || ans.Chats[1].Backend != "gchat" {
+		t.Errorf("a page of 2 = %+v, want the two newest and more", ans)
+	}
+	ans = consoleRead(context.Background(), keys.v, crPS, reader, lib.ConsoleReadChats, crAsk(t, lib.ConsoleReadAsk{Token: alice, Limit: len(want)}))
+	if len(ans.Chats) != len(want) || ans.More {
+		t.Errorf("a page exactly as long as the list = %d rows, more=%v, want all and no more", len(ans.Chats), ans.More)
+	}
+
+	// The rows can't be opened: conversation and transcript still refuse a
+	// chat key, its owner's ask included.
+	for _, who := range []string{alice, bob} {
+		for _, op := range []string{lib.ConsoleReadConversation, lib.ConsoleReadTranscript} {
+			for _, conv := range []string{"slack:C0SECRET/1700000000.000100", consoleChatID(crPS, "slack:C0SECRET/1700000000.000100")} {
+				ans = consoleRead(context.Background(), keys.v, crPS, reader, op, crAsk(t, lib.ConsoleReadAsk{Token: who, Conversation: conv}))
+				if ans.Code == "" || ans.Conversation != nil || ans.Transcript != nil {
+					t.Errorf("%s on %q = %+v, want a refusal and nothing else", op, conv, ans)
+				}
+			}
+		}
+	}
+}
+
+func TestTheChatsOpRefusesWithoutAGoodToken(t *testing.T) {
+	keys := newCRKeys(t)
+	other := newCRKeys(t)
+	reader := fakeConsoleReader{recs: map[string]*SessionRecord{
+		"slack:C1/1": {Key: "slack:C1/1", Kind: "group", Title: "a title", LastActivity: time.Now()},
+	}}
+	for name, tc := range map[string]struct {
+		v   *identitytoken.Verifier
+		tok string
+	}{
+		"no identity verifier": {nil, keys.token(t, "alice", nil)},
+		"forged":               {keys.v, other.token(t, "alice", nil)},
+		"no token":             {keys.v, ""},
+	} {
+		ans := consoleRead(context.Background(), tc.v, crPS, reader, lib.ConsoleReadChats, crAsk(t, lib.ConsoleReadAsk{Token: tc.tok}))
+		if ans.Code != lib.ConsoleReadRefused || ans.Chats != nil {
+			t.Errorf("%s: %+v, want refused and no chats", name, ans)
+		}
 	}
 }

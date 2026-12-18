@@ -32,6 +32,11 @@ const (
 	// #scheduled channel, and an event trigger's runs, for #alerts.
 	ConsoleReadScheduled = "scheduled"
 	ConsoleReadAlerts    = "alerts"
+	// ConsoleReadChats lists the install's chat conversations (#10221):
+	// every Slack, Google Chat, Discord and Teams conversation the gateway
+	// holds a record for, whoever's, as metadata alone. The one op not
+	// bounded by the asker; none of its rows can be opened.
+	ConsoleReadChats = "chats"
 
 	// ConsoleReadMaxBytes bounds an ask: a login token and a conversation key.
 	ConsoleReadMaxBytes = 32 << 10
@@ -51,7 +56,7 @@ const (
 )
 
 // ConsoleReadOps are the asks the route answers.
-var ConsoleReadOps = []string{ConsoleReadConversations, ConsoleReadConversation, ConsoleReadTranscript, ConsoleReadScheduled, ConsoleReadAlerts}
+var ConsoleReadOps = []string{ConsoleReadConversations, ConsoleReadConversation, ConsoleReadTranscript, ConsoleReadScheduled, ConsoleReadAlerts, ConsoleReadChats}
 
 // ParseConsoleReadSubject returns the op an ask's subject names.
 func ParseConsoleReadSubject(subject string) (string, error) {
@@ -112,7 +117,7 @@ type ConsoleReadAsk struct {
 	// Conversation names one conversation, console:<token>, for the
 	// conversation and transcript ops.
 	Conversation string `json:"conversation,omitempty"`
-	// Limit bounds the conversations op; zero or more than
+	// Limit bounds the conversations and chats ops; zero or more than
 	// ConsoleReadListMax is ConsoleReadListMax. For the scheduled and
 	// alerts ops the bound is ConsoleReadReportMax.
 	Limit int `json:"limit,omitempty"`
@@ -144,8 +149,10 @@ type ConsoleReadAnswer struct {
 	Conversation  *ConsoleConversation     `json:"conversation,omitempty"`
 	Transcript    []ConsoleTranscriptEntry `json:"transcript,omitempty"`
 	Reports       []ConsoleReport          `json:"reports,omitempty"`
-	// More says a report page stopped with records left unread: at its
-	// limit, or at the gateway's scan bound, so older reports may exist.
+	Chats         []ConsoleChat            `json:"chats,omitempty"`
+	// More says a report or chats page stopped with records left unread: at
+	// its limit, or, for reports, at the gateway's scan bound, so older ones
+	// may exist.
 	// There is no next-page cursor yet; the console's paging (#9347) adds
 	// one.
 	More bool `json:"more,omitempty"`
@@ -174,6 +181,21 @@ type ConsoleConversation struct {
 	Key          string    `json:"key"`
 	LastActivity time.Time `json:"lastActivity"`
 	Turns        int       `json:"turns"`
+}
+
+// ConsoleChat is one chat conversation in the chats op's list. ID is opaque
+// and stable, derived from the conversation's key under the install's salt,
+// so it names no channel, thread, space or person and can't be turned back
+// into the key; no op takes it. Title is a group conversation's alone: a DM
+// is listed with its backend and time only.
+type ConsoleChat struct {
+	ID string `json:"id"`
+	// Backend is slack, gchat, discord or teams.
+	Backend string `json:"backend"`
+	// Kind is dm or group.
+	Kind         string    `json:"kind,omitempty"`
+	Title        string    `json:"title,omitempty"`
+	LastActivity time.Time `json:"lastActivity"`
 }
 
 // ConsoleTranscriptEntry is one turn: what was asked and what came back.
