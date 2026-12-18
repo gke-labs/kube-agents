@@ -817,17 +817,19 @@ class AgentAPIProxyTest(unittest.TestCase):
         self.assertIn(b"401", status)
         self.assertEqual("", self.received_authorization)
 
-    def _post_and_end(self, sent, announced):
+    def _post_and_end(self, sent, announced, framing=None):
         """POST the bytes `sent` with the external key under a Content-Length of `announced`, then end the send side.
 
+        `framing` gives the header lines for the body in place of that one Content-Length.
         Returns (status, reply body).
         """
+        lines = framing or (f"Content-Length: {announced}",)
         request = (
             b"POST /v1/responses HTTP/1.1\r\n"
             b"Host: 127.0.0.1\r\n"
             b"Authorization: Bearer external-secret\r\n"
             b"Content-Type: application/json\r\n"
-            b"Content-Length: " + str(announced).encode() + b"\r\n\r\n"
+            + "\r\n".join(lines).encode("ascii") + b"\r\n\r\n"
         ) + sent
         with socket.create_connection(("127.0.0.1", self.proxy.server_port), timeout=10) as client:
             client.sendall(request)
@@ -867,6 +869,45 @@ class AgentAPIProxyTest(unittest.TestCase):
         self.assertEqual(b"proxied", body)
         self.assertEqual("Bearer internal-sentinel", self.received_authorization)
         self.assertEqual([whole], self.received_bodies)
+
+    def test_content_length_values_that_are_not_one_number_are_400_and_are_not_forwarded(self):
+        whole = b'{"input": "hello"}'
+        length = f"Content-Length: {len(whole)}"
+        for name, framing in (
+            ("two values that disagree", (length, f"Content-Length: {len(whole) + 100}")),
+            ("a later value that is no number", (length, "Content-Length: abc")),
+        ):
+            with self.subTest(name):
+                with mock.patch.object(
+                    AgentAPIProxyHandler,
+                    "_bridge_session_body_candidates",
+                    wraps=AgentAPIProxyHandler._bridge_session_body_candidates,
+                ) as body_candidates:
+                    status, _ = self._post_and_end(whole, None, framing=framing)
+                body_candidates.assert_not_called()
+                self.assertEqual(400, status)
+                self.assertEqual("", self.received_authorization)
+                self.assertEqual([], self.received_bodies)
+
+    def test_the_same_content_length_two_times_is_forwarded_as_before(self):
+        whole = b'{"input": "hello"}'
+        length = f"Content-Length: {len(whole)}"
+        status, body = self._post_and_end(whole, None, framing=(length, length))
+        self.assertEqual(200, status)
+        self.assertEqual(b"proxied", body)
+        self.assertEqual([whole], self.received_bodies)
+
+    def test_a_first_content_length_that_was_refused_before_keeps_its_answer_with_a_second_one(self):
+        whole = b'{"input": "hello"}'
+        length = f"Content-Length: {len(whole)}"
+        for name, first, expected_status in (
+            ("no number", "Content-Length: abc", 400),
+            ("a negative number", "Content-Length: -1", 413),
+        ):
+            with self.subTest(name):
+                status, _ = self._post_and_end(whole, None, framing=(first, length))
+                self.assertEqual(expected_status, status)
+                self.assertEqual([], self.received_bodies)
 
     def test_rejection_reaches_a_client_that_closed_mid_body(self):
         # Announce a body, send a fraction of it, then half-close. The drain

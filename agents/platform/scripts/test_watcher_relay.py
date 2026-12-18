@@ -315,14 +315,15 @@ class WatcherRelayOverTheSocketTest(unittest.TestCase):
         self.assertEqual(json.loads(body)["error"], "invalid content length")
         self.assertEqual(self.google_requests, [])
 
-    def _post_and_end(self, path, sent, announced, token="watcher-token"):
+    def _post_and_end(self, path, sent, announced, token="watcher-token", framing=None):
         """POST the bytes `sent` under a Content-Length of `announced`, then end the send side.
 
+        `framing` gives the header lines for the body in place of that one Content-Length.
         Returns (status, reply body).
         """
         head = "\r\n".join((
             f"POST {path} HTTP/1.1", "Host: broker", f"Authorization: Bearer {token}",
-            "Content-Type: application/json", f"Content-Length: {announced}",
+            "Content-Type: application/json", *(framing or (f"Content-Length: {announced}",)),
         ))
         with socket.create_connection(("127.0.0.1", self.server.server_address[1]), timeout=10) as sock:
             sock.sendall(head.encode("ascii") + b"\r\n\r\n" + sent)
@@ -364,6 +365,55 @@ class WatcherRelayOverTheSocketTest(unittest.TestCase):
         self.assertEqual(evaluate.call_args.args[3], whole)
         [(method, upstream_path, _, forwarded)] = self.google_requests
         self.assertEqual((method, upstream_path, forwarded), ("POST", f"/v1/{SUB}:pull", whole))
+
+    def test_a_post_with_no_one_content_length_is_400_and_is_not_forwarded(self):
+        path = f"/v1/watcher/gcp/pubsub.googleapis.com/v1/{SUB}:pull"
+        whole = b'{"maxMessages":10}'
+        chunked = b"%x\r\n%s\r\n0\r\n\r\n" % (len(whole), whole)
+        length = f"Content-Length: {len(whole)}"
+        for name, framing, sent in (
+            ("a Transfer-Encoding with no Content-Length", ("Transfer-Encoding: chunked",), chunked),
+            ("a Transfer-Encoding with a Content-Length",
+             ("Transfer-Encoding: chunked", f"Content-Length: {len(chunked)}"), chunked),
+            ("two Content-Length values that disagree", (length, f"Content-Length: {len(whole) + 100}"), whole),
+            ("a later Content-Length that is no number", (length, "Content-Length: abc"), whole),
+        ):
+            with self.subTest(name):
+                with (
+                    mock.patch.object(watcher_policy, "evaluate_gcp", wraps=watcher_policy.evaluate_gcp) as evaluate,
+                    self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs,
+                ):
+                    status, body = self._post_and_end(path, sent, None, framing=framing)
+                evaluate.assert_not_called()
+                self.assertEqual(status, 400, body)
+                self.assertEqual(json.loads(body), {"error": "the request body has no usable Content-Length"})
+                self.assertEqual(self.google_requests, [])
+                rejected = [line for line in logs.output if "watcher gcp rejected request_id=" in line]
+                self.assertEqual(len(rejected), 1, logs.output)
+                self.assertTrue(rejected[0].endswith(" reason=content-length"), rejected[0])
+
+    def test_a_post_with_the_same_content_length_two_times_is_forwarded_as_before(self):
+        path = f"/v1/watcher/gcp/pubsub.googleapis.com/v1/{SUB}:pull"
+        whole = b'{"maxMessages":10}'
+        length = f"Content-Length: {len(whole)}"
+        status, body = self._post_and_end(path, whole, None, framing=(length, length))
+        self.assertEqual(status, 200, body)
+        [(method, _, _, forwarded)] = self.google_requests
+        self.assertEqual((method, forwarded), ("POST", whole))
+
+    def test_a_first_content_length_that_was_refused_before_keeps_its_answer_with_a_second_one(self):
+        path = f"/v1/watcher/gcp/pubsub.googleapis.com/v1/{SUB}:pull"
+        whole = b'{"maxMessages":10}'
+        length = f"Content-Length: {len(whole)}"
+        for name, first, expected_status, expected_error in (
+            ("no number", "Content-Length: abc", 400, "invalid content length"),
+            ("a negative number", "Content-Length: -1", 413, "request body too large"),
+        ):
+            with self.subTest(name):
+                status, body = self._post_and_end(path, whole, None, framing=(first, length))
+                self.assertEqual(status, expected_status, body)
+                self.assertEqual(json.loads(body), {"error": expected_error})
+                self.assertEqual(self.google_requests, [])
 
     def test_a_query_outside_the_cloud_relays_shape_or_cap_is_refused(self):
         base = "/v1/watcher/gcp/container.googleapis.com/v1/projects/kagents-dev/locations/us-east4/clusters/fleet-a"

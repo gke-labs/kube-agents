@@ -1112,6 +1112,10 @@ WATCHER_GCP_CONTENT_TYPE = "application/json"
 # Pub/Sub relay to a POST whose body is shorter than its Content-Length. The
 # Cloud API relay answers the same text.
 WATCHER_GCP_BODY_NOT_ARRIVED = "the request body did not arrive"
+# The `error` text of the same two relays' answer to a POST that has a
+# Transfer-Encoding, or whose Content-Length values are not one number. The
+# Cloud API relay answers the same text.
+WATCHER_GCP_BODY_NO_USABLE_LENGTH = "the request body has no usable Content-Length"
 WATCHER_K8S_TIMEOUT_CODE = "UPSTREAM_TIMEOUT"
 WATCHER_K8S_TIMEOUT_ERROR = "the API server did not answer within the relay deadline"
 WATCHER_K8S_UNRELAYABLE_CODE = "UPSTREAM_UNRELAYABLE"
@@ -10019,7 +10023,7 @@ class AgentAPIProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             self._drain_request_body()
             self.send_error(HTTPStatus.FORBIDDEN)
             return
-        # The three refusals below cannot drain -- see _drain_request_body -- so a
+        # The four refusals below cannot drain -- see _drain_request_body -- so a
         # caller that sent a body may read the close before the response. They are
         # answers to a malformed or oversized request, where the framing is already
         # in doubt; the 401 above is the one a working client hits by holding the
@@ -10034,6 +10038,16 @@ class AgentAPIProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             return
         if content_length < 0 or content_length > self.max_request_bytes:
             self.send_error(HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+            return
+        # The rule of the Cloud API relay's request parser for the length
+        # headers: each Content-Length value is a number, and the values are
+        # one number. No body is read for a request that has more than one.
+        try:
+            lengths = {int(value) for value in self.headers.get_all("Content-Length") or ["0"]}
+        except ValueError:
+            lengths = set()
+        if len(lengths) != 1:
+            self.send_error(HTTPStatus.BAD_REQUEST)
             return
         body = self.rfile.read(content_length) if content_length else None
         if body is not None and len(body) < content_length:
@@ -24501,6 +24515,13 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             if length < 0 or length > self.max_request_bytes:
                 LOGGER.warning("%s rejected request_id=%s reason=content-length", label, request_id)
                 self._json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": "request body too large"})
+                return
+            if getattr(self, "_body_length", None) is None:
+                # The length `parse_request` framed the request with: None for
+                # a Transfer-Encoding, and for Content-Length values that are
+                # not one number. No body is read.
+                LOGGER.warning("%s rejected request_id=%s reason=content-length", label, request_id)
+                self._json(HTTPStatus.BAD_REQUEST, {"error": WATCHER_GCP_BODY_NO_USABLE_LENGTH})
                 return
             body = self.rfile.read(length)
             if len(body) < length:
