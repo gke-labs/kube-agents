@@ -175,7 +175,9 @@ var hermesCronMigrationInRelease = false
 
 // hermesCronMarkerSince is the first release whose agent image honours the
 // yield mark (#9913: the cron syncs keep a marked job off while the list marks
-// it). "" until that release is known: nothing is marked.
+// it). "" until that release is known: nothing is marked. Set it only once
+// #10537 has landed: until a marked job's recorded enabled is refreshed, an
+// in-process lift can give back a stale one.
 var hermesCronMarkerSince = ""
 
 // hermesCronThisRelease is this operator's release: the tag of OPERATOR_IMAGE,
