@@ -583,17 +583,12 @@ func (a *adapter) runScript(ctx context.Context, origin *lib.Envelope, originSeq
 	// origin envelope alone and written before the script starts, in a
 	// directory of this run's own that goes when the run returns. They are
 	// added to the environment scriptEnv built, an allowlist that carries no
-	// declared name of its own. Only the profiles a model turn's files are
-	// held to get them (declaredFileProfiles), for the same reach.
-	if declaredFileProfiles[a.cfg.Profile] {
-		declEnv, closeDeclared := openDeclaredFiles(declaredFiles, origin, declaredScript, a.log)
-		defer closeDeclared()
-		run := *sr
-		run.env = append(slices.Clone(sr.env), declEnv...)
-		sr = &run
-	} else if wouldDeclare(declaredFiles, origin, declaredScript) {
-		a.log.Info("declared-part files left out of this script run", "reason", fmt.Sprintf("profile %q is not one whose declared files are allowed", a.cfg.Profile))
-	}
+	// declared name of its own. Each entry only for its own profiles.
+	declEnv, closeDeclared := openDeclaredFiles(declaredFiles, origin, declaredScript, a.cfg.Profile, a.log)
+	defer closeDeclared()
+	run := *sr
+	run.env = append(slices.Clone(sr.env), declEnv...)
+	sr = &run
 	start := time.Now()
 	res := execScript(ctx, sr, scriptSignals{abandon: a.abandon, cancel: cancelCh, onAbandon: func(reason string) {
 		a.mu.Lock()

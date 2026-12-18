@@ -86,26 +86,35 @@ const (
 )
 
 // declaredFile is one allowlisted entry: the file's name in the run's
-// directory, the variable naming its path, where that variable goes, and
-// the builder that renders the file from the origin envelope, or says there
-// is nothing to write.
+// directory, the variable naming its path, where that variable goes, the
+// profiles whose runs get it, and the builder that renders the file from
+// the origin envelope, or says there is nothing to write. A nil profiles
+// set restricts nothing, which only a script-only entry may have: a
+// tool-children entry reaches other processes, so it names its profiles.
 type declaredFile struct {
-	name  string
-	env   string
-	scope declaredScope
-	build func(origin *lib.Envelope) ([]byte, bool)
+	name     string
+	env      string
+	scope    declaredScope
+	profiles map[string]bool
+	build    func(origin *lib.Envelope) ([]byte, bool)
+}
+
+// allows reports whether a run of profile gets e.
+func (e declaredFile) allows(profile string) bool {
+	return e.profiles == nil || e.profiles[profile]
 }
 
 // declaredFiles is the allowlist. A part no entry builds from is ignored.
 var declaredFiles = []declaredFile{
-	{name: "scope-cluster-set.json", env: EnvScopeClusterSetFile, scope: declaredToolChildren | declaredScript, build: scopeClusterSetFile},
+	{name: "scope-cluster-set.json", env: EnvScopeClusterSetFile, scope: declaredToolChildren | declaredScript, profiles: declaredFileProfiles, build: scopeClusterSetFile},
 }
 
 // validateDeclaredFiles holds each entry to a plain file name, an env name,
 // a builder and a known, non-empty scope, with no name used twice. A
 // tool-children entry's variable must pass the tool-child allowlist, or it
-// never arrives; a script-only entry's must be withheld from tool children,
-// so it can't reach them by way of the pod's environment.
+// never arrives, and the entry must name its profiles; a script-only
+// entry's must be withheld from tool children, so it can't reach them by
+// way of the pod's environment.
 func validateDeclaredFiles(entries []declaredFile) error {
 	names, envs := map[string]bool{}, map[string]bool{}
 	for _, e := range entries {
@@ -126,6 +135,8 @@ func validateDeclaredFiles(entries []declaredFile) error {
 			return fmt.Errorf("declared file %q is for tool children, but the tool-child allowlist withholds %s", e.name, e.env)
 		case e.scope&declaredToolChildren == 0 && !Withheld(e.env):
 			return fmt.Errorf("declared file %q is script-only, but tool children would get %s", e.name, e.env)
+		case e.scope&declaredToolChildren != 0 && len(e.profiles) == 0:
+			return fmt.Errorf("declared file %q is for tool children, which reach other processes, but names no profiles", e.name)
 		}
 		names[e.name], envs[e.env] = true, true
 	}
@@ -220,20 +231,20 @@ func declaredFileRoot() string {
 }
 
 // openDeclaredFiles writes one run's declared files: each entry in scope
-// whose builder accepts origin, in a fresh 0700 directory of the run's own
+// that allows profile and whose builder accepts origin, in a fresh 0700 directory of the run's own
 // under declaredFileRoot. It returns the NAME=path entries for the files it
 // wrote, and the close that removes the directory when the run ends,
 // logging a removal that fails. Nothing to write makes no directory; an
 // entry that can't be written is logged and not named, so no variable ever
 // names a file that isn't there.
-func openDeclaredFiles(entries []declaredFile, origin *lib.Envelope, scope declaredScope, log *slog.Logger) ([]string, func()) {
+func openDeclaredFiles(entries []declaredFile, origin *lib.Envelope, scope declaredScope, profile string, log *slog.Logger) ([]string, func()) {
 	type built struct {
 		e    declaredFile
 		data []byte
 	}
 	var todo []built
 	for _, e := range entries {
-		if e.scope&scope == 0 {
+		if e.scope&scope == 0 || !e.allows(profile) {
 			continue
 		}
 		if data, ok := e.build(origin); ok {
@@ -288,9 +299,9 @@ func withDeclaredEnv(entries []declaredFile, base, files []string) []string {
 	return append(out, files...)
 }
 
-// declaredFileProfiles are the profiles whose turns may hand their tool
-// children a declared file: the shipped fleet-audit profile, whose MCP
-// servers are all the worker's own. The name is the AgentProfile's, as the
+// declaredFileProfiles are the profiles the scopeClusterSet entry is held
+// to, for tool children and scripts alike: the shipped fleet-audit profile,
+// whose MCP servers are all the worker's own. The name is the AgentProfile's, as the
 // operator renders it into the pod (PROFILE), not anything a task or the
 // model says. A user can still make an AgentProfile of the same name, so a
 // turn must also run only shipped MCP servers (declaredFileShippedMCPServers).
@@ -319,16 +330,14 @@ func delegatesWithTargets(ds *persona.MCPServer) bool {
 }
 
 // declaredToolChildrenRefusal is why a turn's tool children get no declared
-// file, or "" when they may: the turn delegates (delegatesWithTargets), its
-// profile is in declaredFileProfiles, and every MCP server it runs (the
-// persona's, then the delegate server, as coreAgentTurnMCP lists them) is a
-// shipped one, each named once.
-func declaredToolChildrenRefusal(profile string, ds *persona.MCPServer, personaMCP []persona.MCPServer) string {
+// file, whatever the entry, or "" when they may: the turn delegates
+// (delegatesWithTargets), and every MCP server it runs (the persona's, then
+// the delegate server, as coreAgentTurnMCP lists them) is a shipped one,
+// each named once. Each entry's own profiles are checked besides
+// (declaredFile.allows).
+func declaredToolChildrenRefusal(ds *persona.MCPServer, personaMCP []persona.MCPServer) string {
 	if !delegatesWithTargets(ds) {
 		return "the turn does not delegate"
-	}
-	if !declaredFileProfiles[profile] {
-		return fmt.Sprintf("profile %q is not one whose MCP servers are all shipped", profile)
 	}
 	seen := map[string]bool{}
 	for _, s := range coreAgentTurnMCP(personaMCP, ds) {
@@ -340,11 +349,12 @@ func declaredToolChildrenRefusal(profile string, ds *persona.MCPServer, personaM
 	return ""
 }
 
-// wouldDeclare reports whether origin carries a part an entry in scope would
-// write, so a refusal is logged only where it costs a file.
-func wouldDeclare(entries []declaredFile, origin *lib.Envelope, scope declaredScope) bool {
+// wouldDeclare reports whether origin carries a part an entry in scope that
+// allows profile would write, so a refusal is logged only where it costs a
+// file.
+func wouldDeclare(entries []declaredFile, origin *lib.Envelope, scope declaredScope, profile string) bool {
 	for _, e := range entries {
-		if e.scope&scope != 0 {
+		if e.scope&scope != 0 && e.allows(profile) {
 			if _, ok := e.build(origin); ok {
 				return true
 			}

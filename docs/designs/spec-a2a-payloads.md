@@ -1217,9 +1217,12 @@ to judge the checks that need every cluster of a project (#10284). It reads noth
 
 **Declared-part files.** Some parts are for a command the task runs, not for the model to read. The
 worker adapter keeps an allowlist of them (`declaredFiles`, `a2a/worker-adapter/declaredfiles.go`).
-Each entry has a file name, an environment variable, a scope, and a builder that renders the file
-from the submission. The scope is `script`, `tool-children`, or both; there is no default, and an
-entry with neither fails the table's validation. The first and only entry so far:
+Each entry has a file name, an environment variable, a scope, the profiles whose runs get it, and a
+builder that renders the file from the submission. The scope is `script`, `tool-children`, or both;
+there is no default, and an entry with neither fails the table's validation. An entry's profile set
+may be left unset, restricting nothing, only on a `script`-only entry; a `tool-children` entry
+reaches other processes, so it must name its profiles, which the validation checks. A test holds
+every named profile to the chart's reserved names. The first and only entry so far:
 
 | Part | Variable | File | Scope |
 |---|---|---|---|
@@ -1240,13 +1243,15 @@ entry with neither fails the table's validation. The first and only entry so far
   builder that refuses (no part, an invalid one, or two) writes nothing and exports nothing. A
   variable only ever names a file this run wrote: the same name in the pod's own environment is
   dropped from the harness's, and a script's environment is an allowlist that carries none.
-- **Which turns get a `tool-children` file.** Only a turn that meets all three of these:
+- **Which turns get a `tool-children` file.** Only a turn that meets all three of these, the
+  profile check being each entry's own and the other two holding for every `tool-children` entry:
   - it delegates: the delegate server the worker builds for it carries the submission's
     `delegateTargets` (`turnDelegateServer`, `a2a/worker-adapter/coreagent_mcp.go`);
-  - its profile is the shipped fleet-audit profile (`declaredFileProfiles`: `fleet-audit` only, the
-    one name the chart reserves), by the AgentProfile name the operator renders into the pod as
-    `PROFILE`. A test holds the list to the chart's reserved names. `fleet-audit-project` joins with
-    #6667 part 2 (a parent delegating a project child), reserved in the chart at the same time;
+  - its profile is one the entry names, by the AgentProfile name the operator renders into the pod
+    as `PROFILE`. The `scopeClusterSet` entry names the shipped fleet-audit profile
+    (`declaredFileProfiles`: `fleet-audit` only, the one name the chart reserves).
+    `fleet-audit-project` joins with #6667 part 2 (a parent delegating a project child), reserved
+    in the chart at the same time;
   - every MCP server the turn runs is one the image ships (`declaredFileShippedMCPServers`: today the
     worker's own delegate server, `a2a`), each named once. A user can make an AgentProfile with the
     same name, so the name alone isn't enough.
@@ -1269,8 +1274,10 @@ entry with neither fails the table's validation. The first and only entry so far
   shell, hooks, sciontool) can read the whole set, where before only the delegate server held one
   page of it.
 - **`script` scope.** The variable is added to the script's environment, beside the hand-off variables
-  and `KA_PARAM_<NAME>`, for a script run of the same allowlisted profile (`declaredFileProfiles`).
-  A script's environment is exact, so no other process gets it.
+  and `KA_PARAM_<NAME>`, for a script run of a profile the entry allows: for `scopeClusterSet`, the
+  fleet-audit profile only, as for tool children. A `script`-only entry with no profile set (as
+  #9852's targets file will be) applies to a script run of any profile. A script's environment is
+  exact, so no other process gets it.
 - **Threat scope.** The model runs in the same pod, likely as the same user. So the origin-only,
   write-before-run, env-named-path design guards against relay mix-ups and model-typed lists, not a
   hostile agent in the pod. The 0400 file in a 0500 directory makes a careless write, an in-place

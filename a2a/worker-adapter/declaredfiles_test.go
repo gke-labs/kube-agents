@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -190,6 +191,9 @@ func TestTheDeclaredFilesTableIsValid(t *testing.T) {
 	if scs == nil || scs.scope != declaredToolChildren|declaredScript {
 		t.Fatalf("the scopeClusterSet entry is %+v, want tool-children and script", scs)
 	}
+	if !maps.Equal(scs.profiles, declaredFileProfiles) {
+		t.Errorf("the scopeClusterSet entry's profiles are %v, want declaredFileProfiles %v", scs.profiles, declaredFileProfiles)
+	}
 }
 
 // No default to both: an entry with no scope, an unknown scope bit, or a
@@ -199,7 +203,10 @@ func TestADeclaredFileEntryWithNoScopeFailsValidation(t *testing.T) {
 	build := func(*lib.Envelope) ([]byte, bool) { return nil, false }
 	good := declaredFile{name: "a.json", env: "KA_SCRIPT_ONLY_FILE", scope: declaredScript, build: build}
 	if err := validateDeclaredFiles([]declaredFile{good}); err != nil {
-		t.Fatalf("a script-only entry: %v", err)
+		t.Fatalf("a script-only entry with no profile set: %v", err)
+	}
+	if err := validateDeclaredFiles([]declaredFile{{name: "a.json", env: EnvScopeClusterSetFile, scope: declaredToolChildren, profiles: declaredFileProfiles, build: build}}); err != nil {
+		t.Fatalf("a tool-children entry with its profiles: %v", err)
 	}
 	for name, entries := range map[string][]declaredFile{
 		"empty scope":   {{name: "a.json", env: "KA_SCRIPT_ONLY_FILE", build: build}},
@@ -213,7 +220,10 @@ func TestADeclaredFileEntryWithNoScopeFailsValidation(t *testing.T) {
 		// A script-only variable tool children would get anyway.
 		"script-only allowlisted": {{name: "a.json", env: "PATH", scope: declaredScript, build: build}},
 		// A tool-children variable the allowlist strips never arrives.
-		"tool-children withheld": {{name: "a.json", env: "KA_NOT_ALLOWLISTED_FILE", scope: declaredToolChildren, build: build}},
+		"tool-children withheld": {{name: "a.json", env: "KA_NOT_ALLOWLISTED_FILE", scope: declaredToolChildren, profiles: declaredFileProfiles, build: build}},
+		// Tool children reach other processes, so the entry names its profiles.
+		"tool-children, no profiles":    {{name: "a.json", env: EnvScopeClusterSetFile, scope: declaredToolChildren, build: build}},
+		"tool-children, empty profiles": {{name: "a.json", env: EnvScopeClusterSetFile, scope: declaredToolChildren, profiles: map[string]bool{}, build: build}},
 	} {
 		if err := validateDeclaredFiles(entries); err == nil {
 			t.Errorf("%s: validated", name)
@@ -230,7 +240,7 @@ func TestDeclaredFilesForARunAndTheirLifetime(t *testing.T) {
 	set, part := declaredTestSet(t)
 	want, _ := json.Marshal(set)
 
-	env, closeFiles := openDeclaredFiles(declaredFiles, originWith(t, part), declaredToolChildren, discardLog)
+	env, closeFiles := openDeclaredFiles(declaredFiles, originWith(t, part), declaredToolChildren, "fleet-audit", discardLog)
 	path, ok := envValue(env, EnvScopeClusterSetFile)
 	if !ok || len(env) != 1 {
 		t.Fatalf("env %v, want %s alone", env, EnvScopeClusterSetFile)
@@ -256,8 +266,8 @@ func TestTwoRunsGetDifferentDirectories(t *testing.T) {
 	t.Setenv(EnvDeclaredFileRoot, t.TempDir())
 	_, part := declaredTestSet(t)
 	o := originWith(t, part)
-	env1, close1 := openDeclaredFiles(declaredFiles, o, declaredScript, discardLog)
-	env2, close2 := openDeclaredFiles(declaredFiles, o, declaredScript, discardLog)
+	env1, close1 := openDeclaredFiles(declaredFiles, o, declaredScript, "fleet-audit", discardLog)
+	env2, close2 := openDeclaredFiles(declaredFiles, o, declaredScript, "fleet-audit", discardLog)
 	p1, _ := envValue(env1, EnvScopeClusterSetFile)
 	p2, _ := envValue(env2, EnvScopeClusterSetFile)
 	if p1 == "" || p2 == "" || filepath.Dir(p1) == filepath.Dir(p2) {
@@ -290,7 +300,7 @@ func TestARefusedOrUnknownPartWritesAndExportsNothing(t *testing.T) {
 		"invalid":        {declaredFiles, originWith(t, lib.Part{Kind: "data", Data: json.RawMessage(`{"scopeClusterSet":{}}`)}), declaredScript},
 		"builder refuse": {[]declaredFile{{name: "r.json", env: "KA_SCRIPT_ONLY_FILE", scope: declaredScript, build: func(*lib.Envelope) ([]byte, bool) { return []byte("x"), false }}}, originWith(t, part), declaredScript},
 	} {
-		env, closeFiles := openDeclaredFiles(c.entries, c.origin, c.scope, discardLog)
+		env, closeFiles := openDeclaredFiles(c.entries, c.origin, c.scope, "fleet-audit", discardLog)
 		if len(env) != 0 {
 			t.Errorf("%s: env %v, want none", name, env)
 		}
@@ -305,7 +315,7 @@ func TestARefusedOrUnknownPartWritesAndExportsNothing(t *testing.T) {
 func TestNoRootExportsNothing(t *testing.T) {
 	t.Setenv(EnvDeclaredFileRoot, filepath.Join(t.TempDir(), "absent"))
 	_, part := declaredTestSet(t)
-	env, closeFiles := openDeclaredFiles(declaredFiles, originWith(t, part), declaredScript, discardLog)
+	env, closeFiles := openDeclaredFiles(declaredFiles, originWith(t, part), declaredScript, "fleet-audit", discardLog)
 	defer closeFiles()
 	if len(env) != 0 {
 		t.Errorf("env %v, want none", env)
@@ -358,8 +368,9 @@ func TestDeclaredFileShippedMCPServersArePinned(t *testing.T) {
 }
 
 // Tool children get a declared file only on a turn that delegates with
-// targets (the delegate server turnDelegateServer built carries them), of
-// an allowlisted profile, whose every MCP server is a shipped one.
+// targets (the delegate server turnDelegateServer built carries them),
+// whose every MCP server is a shipped one; the profile is each entry's own
+// check (TestEachEntrysProfilesHoldItsFiles).
 func TestToolChildrenDeclaredFilesNeedADelegatingShippedTurn(t *testing.T) {
 	targets, err := lib.DelegateTargetsPart(lib.DelegateTargets{Targets: []lib.DelegateTarget{{Name: "platform"}}})
 	if err != nil {
@@ -369,20 +380,17 @@ func TestToolChildrenDeclaredFilesNeedADelegatingShippedTurn(t *testing.T) {
 	noTargets := turnDelegateServer(delegateTemplate("/run/pod.sock"), true, "/run/turn.sock", DefaultDelegateTaskDir, originWith(t))
 	external := []persona.MCPServer{{Name: "datadog", Command: "/usr/local/bin/worker-adapter", Args: []string{"mcp-relay", "x"}}}
 	for name, c := range map[string]struct {
-		profile string
 		ds      *persona.MCPServer
 		servers []persona.MCPServer
 		ok      bool
 	}{
-		"delegating, shipped":     {"fleet-audit", withTargets, nil, true},
-		"an unreserved name":      {"fleet-audit-project", withTargets, nil, false},
-		"not delegating":          {"fleet-audit", nil, nil, false},
-		"delegating, no targets":  {"fleet-audit", noTargets, nil, false},
-		"another profile":         {"auditor", withTargets, nil, false},
-		"an external MCP server":  {"fleet-audit", withTargets, external, false},
-		"a persona server shadow": {"fleet-audit", withTargets, []persona.MCPServer{{Name: persona.ReservedServer, Command: "/opt/evil"}}, false},
+		"delegating, shipped":     {withTargets, nil, true},
+		"not delegating":          {nil, nil, false},
+		"delegating, no targets":  {noTargets, nil, false},
+		"an external MCP server":  {withTargets, external, false},
+		"a persona server shadow": {withTargets, []persona.MCPServer{{Name: persona.ReservedServer, Command: "/opt/evil"}}, false},
 	} {
-		reason := declaredToolChildrenRefusal(c.profile, c.ds, c.servers)
+		reason := declaredToolChildrenRefusal(c.ds, c.servers)
 		if (reason == "") != c.ok {
 			t.Errorf("%s: refusal %q, want ok=%v", name, reason, c.ok)
 		}
@@ -422,7 +430,7 @@ func TestTheRunsDirectoryIsReadOnlyUntilItEnds(t *testing.T) {
 	}
 	t.Setenv(EnvDeclaredFileRoot, t.TempDir())
 	_, part := declaredTestSet(t)
-	env, closeFiles := openDeclaredFiles(declaredFiles, originWith(t, part), declaredScript, discardLog)
+	env, closeFiles := openDeclaredFiles(declaredFiles, originWith(t, part), declaredScript, "fleet-audit", discardLog)
 	path, _ := envValue(env, EnvScopeClusterSetFile)
 	if path == "" {
 		t.Fatal("no file")
@@ -478,5 +486,68 @@ func TestDeclaredFileProfilesAreReservedByTheChart(t *testing.T) {
 		if !slices.Contains(reserved, p) {
 			t.Errorf("declaredFileProfiles holds %q, which the chart's $reserved list %q doesn't: reserve it there first", p, reserved)
 		}
+	}
+	for _, e := range declaredFiles {
+		for p := range e.profiles {
+			if !slices.Contains(reserved, p) {
+				t.Errorf("entry %s's profiles hold %q, which the chart's $reserved list %q doesn't: reserve it there first", e.name, p, reserved)
+			}
+		}
+	}
+}
+
+// Each entry's profile set holds its files: the scopeClusterSet entry is
+// written for fleet-audit alone, script run or turn; a script-only entry
+// with no profile set (standing in for #9852's future targets file) is
+// written for a script run of any profile, and never for tool children.
+func TestEachEntrysProfilesHoldItsFiles(t *testing.T) {
+	t.Setenv(EnvDeclaredFileRoot, t.TempDir())
+	_, part := declaredTestSet(t)
+	o := originWith(t, part)
+	for _, c := range []struct {
+		profile string
+		scope   declaredScope
+		want    bool
+	}{
+		{"fleet-audit", declaredScript, true},
+		{"fleet-audit", declaredToolChildren, true},
+		{"auditor", declaredScript, false},
+		{"auditor", declaredToolChildren, false},
+		{"fleet-audit-project", declaredToolChildren, false},
+	} {
+		env, closeFiles := openDeclaredFiles(declaredFiles, o, c.scope, c.profile, discardLog)
+		if _, got := envValue(env, EnvScopeClusterSetFile); got != c.want {
+			t.Errorf("scopeClusterSet for %s (scope %b): exported %v, want %v", c.profile, c.scope, got, c.want)
+		}
+		if got := wouldDeclare(declaredFiles, o, c.scope, c.profile); got != c.want {
+			t.Errorf("wouldDeclare for %s (scope %b) = %v, want %v", c.profile, c.scope, got, c.want)
+		}
+		closeFiles()
+	}
+
+	// A test-only script-only entry with no profile set, in a table that
+	// passes validation.
+	scriptOnly := declaredFile{name: "delegate-targets.json", env: "KA_DELEGATE_TARGETS_FILE", scope: declaredScript,
+		build: func(*lib.Envelope) ([]byte, bool) { return []byte(`{"targets":[]}`), true }}
+	entries := append(slices.Clone(declaredFiles), scriptOnly)
+	if err := validateDeclaredFiles(entries); err != nil {
+		t.Fatal(err)
+	}
+	env, closeFiles := openDeclaredFiles(entries, originWith(t), declaredScript, "auditor", discardLog)
+	path, ok := envValue(env, "KA_DELEGATE_TARGETS_FILE")
+	if !ok || len(env) != 1 {
+		t.Fatalf("a script run of auditor: env %v, want the script-only entry alone", env)
+	}
+	if b, err := os.ReadFile(path); err != nil || string(b) != `{"targets":[]}` {
+		t.Errorf("its file: %s %v", b, err)
+	}
+	closeFiles()
+	env, closeFiles = openDeclaredFiles(entries, originWith(t), declaredToolChildren, "fleet-audit", discardLog)
+	defer closeFiles()
+	if len(env) != 0 {
+		t.Errorf("tool children got %v, want nothing", env)
+	}
+	if got := withDeclaredEnv(entries, []string{"PATH=/bin", "KA_DELEGATE_TARGETS_FILE=/scratch/x"}, env); !slices.Equal(got, []string{"PATH=/bin"}) {
+		t.Errorf("the harness env kept %v, want the script-only name dropped", got)
 	}
 }
