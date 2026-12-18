@@ -158,13 +158,14 @@ func titleChatConversationAt(rec *SessionRecord, backend, ask string, privateCha
 // chatTitleOf is the title an ask gives, or "" when the ask may hold a
 // credential: an ask that the answer scrubber touches gives no title, nor
 // one whose title it touches (the sanitizer can join what it split), nor one
-// holding a long mixed token (chatTitleToken). Combining marks are taken out
-// first, so one hidden inside a key can't keep the scrubber from seeing it.
+// holding a long mixed token (chatTitleToken). Every combining mark
+// (unicode.M: nonspacing, spacing and enclosing) is taken out first, so one
+// hidden inside a key can't keep the scrubber from seeing it.
 // No title is ever a redacted one, and a later clean ask can title the
 // conversation.
 func chatTitleOf(ask string) string {
 	ask = strings.Map(func(r rune) rune {
-		if unicode.Is(unicode.Mn, r) {
+		if unicode.Is(unicode.M, r) {
 			return -1
 		}
 		return r

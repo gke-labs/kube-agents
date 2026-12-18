@@ -168,6 +168,8 @@ func TestAnAskThatMayHoldACredentialGivesNoTitle(t *testing.T) {
 		"password phrase":        "my password is hunter2-Correct-Horse why does login fail?",
 		"Basic auth header":      "curl -H 'Authorization: Basic dXNlcjpwYXNzd29yZA==' returns 401?",
 		"combining mark in key":  "why does AKIAIOSF\u0301ODNN7EXAMPLE fail to list buckets?",
+		"spacing mark in key":    "check AKIA\u0903IOSFODNN7EXAMPLE please",
+		"enclosing mark in key":  "check AKIA\u20DDIOSFODNN7EXAMPLE please",
 		// Full-width forms the scrubber doesn't read in the ask, which the
 		// sanitizer's NFKC turns into a key it does read in the title.
 		"full-width key": "why does ＡＫＩＡＩＯＳＦＯＤＮＮ７ＥＸＡＭＰＬＥ fail to list buckets?",
