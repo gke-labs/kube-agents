@@ -8237,6 +8237,7 @@ spec:
                             enum:
                               - gchat
                               - slack
+                              - teams
                               - discord
                               - a2a-google
                               - a2a-entra
@@ -8251,7 +8252,12 @@ spec:
                               User is the person's id on that backend: their email on Google Chat
                               (compared without case) and on a2a-google (as their Google token
                               carries it), their Entra object id on a2a-entra (as their Entra token
-                              carries it), their user id on Slack or Discord.
+                              carries it) and on Microsoft Teams (compared without case), their user
+                              id on Slack or Discord. A Teams entry covers Teams chat only: a person
+                              who also calls the a2a door needs an a2a-entra entry too. It matches
+                              the id the Teams turn is attributed to: the Entra object id, unless
+                              the Teams allowlist names the person by Bot Framework user id. List
+                              the object id.
                             maxLength: 128
                             minLength: 1
                             pattern: ^[^,=\s\v\x85\p{Z}]+$
