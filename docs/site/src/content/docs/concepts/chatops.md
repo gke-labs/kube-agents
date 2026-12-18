@@ -815,7 +815,7 @@ Late changes in the message get no triage turn, and the feed `GET /v1/intercepte
 
 One `kubectl` change is not in that rule: a change to a kube-agents CRD on an install that Helm made, as the installer does. The paragraphs below describe it.
 
-An upgrade of kube-agents changes its own objects while the drift detector reads, so those changes are not late. On an install that Helm made, they go to "Drift backlog" messages too and do not spend the budget. One upgrade usually makes two messages: one for the CRDs, which the installer applies first, and one for the other objects. A long upgrade can make more.
+An upgrade of kube-agents changes its own objects while the drift detector reads, so those changes are not late. On an install that Helm made, they do not spend the budget and post no message. The feed lists them with the status `backlog`. A "Drift backlog" message that holds other changes too lists only the others. On an install with no chat platform enabled, the board card lists them with the rest.
 
 This applies only while the same person has a Helm upgrade of kube-agents under way, and only to a change that is not made with `kubectl`. The change must be to one of these objects:
 
@@ -823,11 +823,13 @@ This applies only while the same person has a Helm upgrade of kube-agents under 
 - a cluster-wide access object or admission object named after the kube-agents Helm release
 - an object elsewhere that Helm marks as part of the release
 
-The message names that person, the Helm release and its revision.
+The board card names that person, the Helm release and its revision.
 
 Without a Helm upgrade, each such change gets a triage card, about one minute later than other changes. When the budget is spent, the message names the change on a "Review:" line.
 
-A change to a kube-agents CRD needs no Helm upgrade: it goes to the message when its person has three or more changes in the group, and it gets a triage card when the person has fewer. A change to the other kube-agents objects that is made without a Helm upgrade is not in that count. A delete gets a triage card. The detector of the release that is in service reads the upgrade, so the first upgrade to a release with this rule still gets a drift alert for each change.
+A change to a kube-agents CRD needs no Helm upgrade to skip its triage card. It goes to the digest when its person has three or more changes in the group, and gets a triage card when the person has fewer. It posts no message only when the same person's Helm upgrade of kube-agents is seen that started at most 15 minutes after the change and had not ended when it was made. The installer applies the CRDs just before Helm starts. Without such an upgrade, as with a change made by hand, the "Drift backlog" message lists it.
+
+A change to the other kube-agents objects that is made without a Helm upgrade is not in that count. A delete gets a triage card. The detector of the release that is in service reads the upgrade, so the first upgrade to a release with this rule still gets a drift alert for each change.
 
 Set a ceiling in one of these places:
 
@@ -969,7 +971,7 @@ On a fresh install the first chat interaction gets a guided onboarding instead o
 
   It closes the report with a short note on the fleet audits: what the first-run stage did (the audits are running, which started as part of onboarding, named by area, which did not and why, or why it started none). An audit that finished before anyone opened the chat had no home channel to post its summary to. So the note names every shipped fleet audit that ran since the scan began and whose summary was not posted, however its run started, and gives a request you can send to see those reports. With the card, the note is a separate message after it. It claims the delivery atomically first, so overlapping runs can't post the report twice.
 
-- **The first-run audits stage** runs four of the fleet audits and then the upgrade retrospective once, one after another (`fleet-wide-cost-analysis`, `compliance-audit`, `obtainability-audit`, `stockout-prevention`, `upgrade-retrospective`). It starts as soon as the scan's ranking card has finished and none of the four is already running. If that never happens, it starts at a fallback of 90 minutes or more after the sweep was filed (longer for a larger fleet). So their first ledger issues arrive soon after the scan rather than at the next scheduled run. An audit that already completed a scheduled run since the scan began is not run again. It does not wait for a human.
+- **The first-run audits stage** runs four of the fleet audits and then the upgrade retrospective once, one after another (`fleet-wide-cost-analysis`, `compliance-audit`, `obtainability-audit`, `stockout-prevention`, `upgrade-retrospective`). It starts as soon as the scan's ranking card has finished, or the install refused it for capacity, and none of the four is already running. If that never happens, it starts at a fallback of 90 minutes or more after the sweep was filed (longer for a larger fleet). So their first ledger issues arrive soon after the scan rather than at the next scheduled run. An audit that already completed a scheduled run since the scan began is not run again. It does not wait for a human.
 
   On an install with no GitOps repository, each audit keeps its report in the report store, and a run that changed something posts a summary that says no GitOps repository is connected. It records what it started in `/opt/data/.oobe_audits_fired`. Once the stage is done, no lost first-run summary is still to re-send, and the report was delivered about a quarter of an hour ago, `oobe` removes itself. The design is [`docs/designs/oobe.md`](https://github.com/gke-labs/kube-agents/blob/main/docs/designs/oobe.md).
 
