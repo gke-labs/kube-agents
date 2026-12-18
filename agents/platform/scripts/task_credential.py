@@ -910,6 +910,9 @@ def _run_claims(
         raise TaskCredentialError("task credential is interactive and names a scheduled run")
     if scheduled_run is not None and trigger is not None:
         raise TaskCredentialError("task credential names both a scheduled run and a trigger")
+    if requester is not None and trigger is not None and trigger.origin == TRIGGER_ORIGIN_MIGRATED:
+        # A migrated schedule's run carries no run claims (#9880).
+        raise TaskCredentialError("task credential names a requester beside a migrated trigger")
     if (interactive or scheduled_run is not None) and nats.get("tier") == REPORT_TIER:
         raise TaskCredentialError(f"task credential is interactive or names a scheduled run at tier {REPORT_TIER!r}")
     return requester, interactive, scheduled_run

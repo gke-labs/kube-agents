@@ -311,6 +311,9 @@ func (e Entry) Validate() error {
 		return refuse("entry is interactive at the unattended tier")
 	case e.ScheduledRun != nil && e.Trigger != nil:
 		return refuse("entry names both a scheduled run and a trigger")
+	// A migrated schedule's run carries no run claims at all (#9880).
+	case e.Requester != nil && e.Trigger != nil && e.Trigger.Origin == lib.TriggerOriginMigrated:
+		return refuse("entry names a requester beside a migrated trigger")
 	case e.ScheduledRun != nil && !t.verbs[e.Tier].has(VerbTaskExecute):
 		return refuse("entry names a scheduled run at the unattended tier")
 	case e.Requester != nil && e.Requester.validate() != nil:
