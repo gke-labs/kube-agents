@@ -25088,7 +25088,7 @@ class TestManualRemediationRoutes(unittest.TestCase):
         return finding
 
     def disclose(self, finding, manifest, skip=frozenset()):
-        return audit_report.disclose_manual_remediation_routes([finding], manifest, skip)
+        return audit_report.disclose_manual_remediation_routes([finding], manifest, skip, getattr(self, "locations", None))
 
     def note(self, finding):
         return finding["remediation"]["note"]
@@ -25110,9 +25110,20 @@ class TestManualRemediationRoutes(unittest.TestCase):
         finding[audit_report.LOCATION_KEY] = location
         taken = audit_report.take_assembled_locations([finding], assembled=True)
         self.assertNotIn(audit_report.LOCATION_KEY, finding)
-        audit_report.set_assembled_locations(taken)
-        self.addCleanup(audit_report.set_assembled_locations, {})
+        self.locations = taken
         return taken
+
+    def test_the_logging_pass_hands_its_locations_to_the_notes(self):
+        finding = self.manual()
+        taken = self.assembled(finding, {"declaration": {"path": "clusters/c1/web/a.yaml", "directory": "clusters/c1/web"}})
+        with patch.object(audit_report, "log") as logged:
+            audit_report.disclose_manual_routes_and_log([finding], None, set(), locations=taken)
+        self.assertIn("_(Declared in this repository at `clusters/c1/web/a.yaml`.", self.note(finding))
+        logged.assert_called_once_with("a: its manual remediation now names where the fix belongs, from the collector.")
+        # Without them, nothing: the pass reads no state a previous command left.
+        other = self.manual()
+        audit_report.disclose_manual_routes_and_log([other], None, set())
+        self.assertEqual(self.note(other), self.WORKER_NOTE)
 
     def test_an_assembled_location_names_the_file_with_no_manifest(self):
         finding = self.manual()

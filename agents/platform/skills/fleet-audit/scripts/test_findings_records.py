@@ -641,20 +641,27 @@ class RecordsTest(unittest.TestCase):
         name = "acme-prod/us-east1/prod-a"
         a = self.child_result(name, [self.workload_finding(name)])
         _, out, _, _ = self.assemble_ws([(name, a)], self.gitops_checkout())
-        self.addCleanup(audit_report.set_assembled_locations, {})
         sentinel = RuntimeError("after the locations were taken")
+        real_take = audit_report.take_assembled_locations
         for assembled in (True, False):
             with self.subTest(assembled=assembled):
                 loaded = json.loads(out.read_text())
                 args = argparse.Namespace(findings_file=str(out), assembled=assembled, dry_run=True, store_only=False,
                                           scheduled=False, no_promote=False)
+                returned = []
+
+                def take(findings, *, assembled):
+                    returned.append(real_take(findings, assembled=assembled))
+                    return returned[-1]
+
                 with mock.patch.object(audit_report, "run_started_iso", return_value=None), \
                         mock.patch.object(audit_report, "load_findings", return_value=loaded), \
+                        mock.patch.object(audit_report, "take_assembled_locations", side_effect=take), \
                         mock.patch.object(audit_report, "findings_predate_run", side_effect=sentinel):
                     with self.assertRaises(RuntimeError):
                         audit_report._finish(args, AUDIT)
                 self.assertNotIn(audit_report.LOCATION_KEY, loaded["findings"][0])
-                taken = audit_report._ASSEMBLED_LOCATIONS
+                [taken] = returned
                 if assembled:
                     fid = audit_report.derive_finding_id(loaded["findings"][0])
                     self.assertEqual(taken[fid]["declaration"]["path"], "clusters/prod-a/apps/payments/deploy.yaml")

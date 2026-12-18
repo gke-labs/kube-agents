@@ -21089,11 +21089,6 @@ def _shown_reconciler(candidate: dict) -> str:
     return RECONCILER_UNNAMED
 
 
-# What `finish` took off an assembled document's findings (LOCATION_KEY), by
-# finding id; set once per `finish`, as `_SWEEP_WAIVED` is.
-_ASSEMBLED_LOCATIONS: dict[str, dict] = {}
-
-
 def take_assembled_locations(findings: list[dict], *, assembled: bool) -> dict[str, dict]:
     """Remove LOCATION_KEY from every finding, and return it by finding id
     when the document is one `--assembled` vouches for; `{}` otherwise.
@@ -21107,12 +21102,6 @@ def take_assembled_locations(findings: list[dict], *, assembled: bool) -> dict[s
         if assembled and isinstance(location, dict):
             taken[derive_finding_id(finding)] = location
     return taken
-
-
-def set_assembled_locations(locations: dict[str, dict]) -> None:
-    """Record this `finish`'s assembled locations; set once per command."""
-    global _ASSEMBLED_LOCATIONS
-    _ASSEMBLED_LOCATIONS = dict(locations)
 
 
 def route_evidence(manifest: dict | None, locations: dict[str, dict] | None = None) -> dict[str, RouteEvidence]:
@@ -21401,9 +21390,10 @@ def disclose_manual_remediation_routes(
     `declaration` is not a claim that no file declares the object, so a note
     that says "not declared" would publish a claim that nobody measured.
 
-    On the records route there is no manifest; `locations` (by default what
-    this `finish` took off its assembled document) gives `declaration` and
-    `namespace_directory` from the parent's own checkout (`route_evidence`).
+    On the records route there is no manifest; `locations` (what this
+    `finish` took off its assembled document, `take_assembled_locations`)
+    gives `declaration` and `namespace_directory` from the parent's own
+    checkout (`route_evidence`).
 
     A finding in `skip` gets no route note (`route_note_skip`): a fix that
     `finish` wrote, that the worker declined with a published reason, or that
@@ -21423,7 +21413,7 @@ def disclose_manual_remediation_routes(
     The pass does not edit the worker's own words. A worker clause that
     contradicts a note stays, and the note beside it is the correction.
     """
-    evidence = route_evidence(manifest, _ASSEMBLED_LOCATIONS if locations is None else locations)
+    evidence = route_evidence(manifest, locations)
     disclosed: list[str] = []
     for finding in findings:
         fid = str(finding.get("id", ""))
@@ -21459,7 +21449,11 @@ def disclose_manual_remediation_routes(
 
 
 def disclose_manual_routes_and_log(
-    findings: list[dict], manifest: dict | None, skip: set[str] | frozenset[str], prefix: str = ""
+    findings: list[dict],
+    manifest: dict | None,
+    skip: set[str] | frozenset[str],
+    prefix: str = "",
+    locations: dict[str, dict] | None = None,
 ) -> None:
     """Add the route notes, and log each finding that changed.
 
@@ -21468,7 +21462,7 @@ def disclose_manual_routes_and_log(
     earlier ledger.
     """
     by_id = {str(finding.get("id", "")): finding for finding in findings}
-    for fid in disclose_manual_remediation_routes(findings, manifest, skip):
+    for fid in disclose_manual_remediation_routes(findings, manifest, skip, locations):
         note = str((by_id[fid].get("remediation") or {}).get("note") or "")
         if ROUTE_NOTE_PATTERN.search(note):
             log(f"{prefix}{fid}: its manual remediation now names where the fix belongs, from the collector.")
@@ -25145,6 +25139,7 @@ def _handle_finish_dry_run(
     manifest: dict | None = None,
     waiver: str = "",
     record: dict | None = None,
+    locations: dict[str, dict] | None = None,
 ) -> None:
     noun = _proposal_noun(_dry_run_repo(audit_id, repo))
     findings = list(data["findings"])
@@ -25215,6 +25210,7 @@ def _handle_finish_dry_run(
         if findings and manifest is not None
         else set(),
         prefix="DRY RUN: ",
+        locations=locations,
     )
     disclose_stalled_kcc_and_log(
         findings,
@@ -26913,6 +26909,7 @@ def _plan_remediation_files(
     listing_may_refuse: bool = False,
     kcc_index: dict[KccKey, KccDeclaration] | None = None,
     requested_at: dict[str, str] | None = None,
+    locations: dict[str, dict] | None = None,
 ) -> _FixPlan:
     """`finish`'s last step before it publishes: refuse an unwritten fix, then write the fixes it derives.
 
@@ -27037,6 +27034,7 @@ def _plan_remediation_files(
         findings,
         manifest,
         route_note_skip(unwritten, declines, planned, pr_carried_fixes(promised, degraded, audit_id, remediation_prs)),
+        locations=locations,
     )
     # The same place, for the same reason: a `manifest` fix whose file
     # declares an object Config Connector does not apply says so on both
@@ -27072,6 +27070,7 @@ def _finish_store_ledger(
     timers: Callable[[], dict],
     scheduled: bool = False,
     kcc_index: dict[KccKey, KccDeclaration] | None = None,
+    locations: dict[str, dict] | None = None,
 ) -> dict | None:
     """Keep the ledger in the report store and chat, and open the fixes on the forge.
 
@@ -27115,7 +27114,7 @@ def _finish_store_ledger(
         audit_id, repo, args, data, findings,
         manifest=manifest, record=record, root=root, probe=probe,
         promised=promised, degraded=degraded, unlisted=unlisted,
-        listing_may_refuse=True, kcc_index=kcc_index,
+        listing_may_refuse=True, kcc_index=kcc_index, locations=locations,
     )
     remediation_prs, sweep_on = fix_plan.remediation_prs, fix_plan.sweep_on
     # A refused listing leaves the fixes unknown: this run opens, syncs and
@@ -28394,13 +28393,12 @@ def _finish(args: argparse.Namespace, audit_id: str) -> dict | None:
     # `start` can rewrite the run record while this run publishes.
     run_started = run_started_iso(audit_id, datetime.now(timezone.utc))
     assembled = bool(getattr(args, "assembled", False))
-    set_assembled_locations({})
     if assembled:
         check_assembled(args.findings_file)
     data = load_findings(args.findings_file, audit_id, command="finish", expiry_day=run_start_day(audit_id))
     # The route notes' second source (`route_evidence`), only from a document
     # the check above vouches for, and off every published finding.
-    set_assembled_locations(take_assembled_locations(data["findings"], assembled=assembled))
+    locations = take_assembled_locations(data["findings"], assembled=assembled)
     stale_since = findings_predate_run(args.findings_file, audit_id)
     if stale_since:
         raise ValidationError(
@@ -28593,7 +28591,7 @@ def _finish(args: argparse.Namespace, audit_id: str) -> dict | None:
 
     if args.dry_run:
         _handle_finish_dry_run(
-            audit_id, data, now, repo=opt_repo, manifest=manifest, waiver=waiver, record=record
+            audit_id, data, now, repo=opt_repo, manifest=manifest, waiver=waiver, record=record, locations=locations
         )
         return
 
@@ -28827,6 +28825,7 @@ def _finish(args: argparse.Namespace, audit_id: str) -> dict | None:
             timers=timer_payload,
             scheduled=scheduled,
             kcc_index=kcc_index,
+            locations=locations,
         )
     existing_issue, existing_url, existing_body, existing_title = find_existing_issue(
         repo, audit_id
@@ -29185,6 +29184,7 @@ def _finish(args: argparse.Namespace, audit_id: str) -> dict | None:
         manifest=manifest, record=record, root=root, probe=probe,
         promised=promised, degraded=degraded, unlisted=unlisted, kcc_index=kcc_index,
         requested_at=remediate_request_times(early_comments or []),
+        locations=locations,
     )
     remediation_prs, sweep_on = fix_plan.remediation_prs, fix_plan.sweep_on
     unlinked_paths, file_url, file_ref = fix_plan.unlinked_paths, fix_plan.file_url, fix_plan.file_ref
