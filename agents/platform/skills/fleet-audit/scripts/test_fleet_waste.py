@@ -412,6 +412,191 @@ class PodSeriesGroupingTest(unittest.TestCase):
         self.assertEqual(two, {("default", "api-1"): 0.3, ("default", "api-2"): 0.5, ("batch", "api-1"): 1.0})
 
 
+# The pod-usage grouping before #10271: a pod's series carried its namespace
+# and name and nothing else.
+OLD_POD_GROUP_BY = ["resource.labels.namespace_name", "resource.labels.pod_name"]
+
+
+class PodUsageAnswer:
+    """A Cloud Monitoring stand-in for one cluster's pod-usage reads.
+
+    Answers each read from fixed per-pod figures, picked by the metric and, for
+    memory, the secondary aligner (`ALIGN_MAX` the peak, `ALIGN_MEAN` the
+    mean). `cluster` is the `(project_id, location, cluster_name)` the series
+    also carry, as the five-label grouping returns them; `None` answers with
+    `namespace_name` and `pod_name` only, as the two-label grouping did.
+    """
+
+    def __init__(self, cpu, mem_peak, mem_mean, *, cluster=None):
+        self.cpu, self.mem_peak, self.mem_mean, self.cluster = cpu, mem_peak, mem_mean, cluster
+        self.calls = []
+
+    def series(self, figures):
+        extra = {} if self.cluster is None else dict(zip(("project_id", "location", "cluster_name"), self.cluster))
+        return [
+            {"resource": {"labels": {"namespace_name": ns, "pod_name": pod, **extra}}, "points": [{"value": {"doubleValue": v}}]}
+            for (ns, pod), v in figures.items()
+        ]
+
+    def get(self, url, params=None, timeout=None):
+        self.calls.append(dict(params or {}))
+        if fw.CPU_METRIC in params["filter"]:
+            figures = self.cpu
+        elif params["secondaryAggregation.perSeriesAligner"] == fw.ALIGN_MEAN:
+            figures = self.mem_mean
+        else:
+            figures = self.mem_peak
+        return FakeResponse(200, {"timeSeries": self.series(figures)})
+
+
+def printed_waste_manifest(session, dump_items, kubeconfig_dir, *, project="acme", location="us-central1", cluster="prod-usc1"):
+    """What `fleet_waste.py --project <project>` prints for a fleet of one
+    cluster, with `session` as Cloud Monitoring and `dump_items` as its
+    objects. The clock and the durations are pinned, and the kubeconfig
+    directory is the caller's, so two runs that saw the same thing in the same
+    directory print the same bytes."""
+    import contextlib
+    import io
+    import time as _time
+
+    clusters_json = json.dumps([{"name": cluster, "location": location, "status": "RUNNING"}])
+
+    def run(argv, **kwargs):
+        if argv[:3] == ["gcloud", "container", "clusters"] and "list" in argv:
+            return run_of(0, clusters_json)
+        if "get-credentials" in argv:
+            return run_of(0)
+        if argv[:2] == ["kubectl", "get"]:
+            return run_of(0, json.dumps(dump_of(*dump_items)))
+        if argv[:2] in (["gcloud", "compute"], ["gcloud", "artifacts"]) or argv[:3] == ["gcloud", "container", "node-pools"]:
+            return run_of(0, "[]")
+        return run_of(0, "")
+
+    real_collect_fleet = fw.collect_fleet
+    epoch = _time.gmtime(0)
+    out = io.StringIO()
+    with patch.object(fw, "KUBECONFIG_DIR", Path(kubeconfig_dir)), \
+            patch.object(fw, "collect_fleet", lambda p, workspace=None: real_collect_fleet(p, run=run, session=session, now=NOW, workspace=workspace)), \
+            patch.object(fw.time, "gmtime", return_value=epoch), \
+            patch.object(fw.time, "monotonic", return_value=0.0), \
+            contextlib.redirect_stdout(out):
+        rc = fw.main(["--project", project])
+    return rc, out.getvalue()
+
+
+class PrintedManifestAcrossGroupingTest(unittest.TestCase):
+    """The pod-usage reads group on the cluster's project, location and name as
+    well as the pod's two labels (#10271), so every series in the answer now
+    carries five labels. None of the three reaches the model: the manifest the
+    collector prints for a cluster is the same bytes whichever answer it read,
+    and differs from the old request shape's only in the command labels, which
+    spell the request rather than report the answer."""
+
+    PROJECT, LOCATION, CLUSTER = "acme", "us-central1", "prod-usc1"
+    CPU = {("default", "api-1"): 0.1, ("hello-world", "hello-world-7d9f8c6b45-1"): 0.0021, ("kubeagents-system", "litellm-1"): 0.05}
+    MEM_PEAK = {("default", "api-1"): 100.0 * MIB, ("hello-world", "hello-world-7d9f8c6b45-1"): 6.0 * MIB, ("kubeagents-system", "litellm-1"): 1100.0 * MIB}
+    MEM_MEAN = {("default", "api-1"): 80.0 * MIB, ("hello-world", "hello-world-7d9f8c6b45-1"): 5.0 * MIB, ("kubeagents-system", "litellm-1"): 973.0 * MIB}
+
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.kubeconfig_dir = tmp.name
+
+    def dump(self):
+        """An over-requested, an idle and an under-requested workload, so the
+        peaks, the means and the excerpts built from them are all printed."""
+        idle = IdleWorkloadTest()
+        return [
+            OverrequestTest().deployment_pod(cpu_req="3", mem_req="6Gi"),
+            idle.pod(), obj("Deployment", "hello-world", ns=idle.NS, **{"spec.replicas": 1}),
+            UnderrequestTest().pod(name="litellm-1"),
+        ]
+
+    def printed(self, *, cluster_labels):
+        session = PodUsageAnswer(
+            self.CPU, self.MEM_PEAK, self.MEM_MEAN,
+            cluster=(self.PROJECT, self.LOCATION, self.CLUSTER) if cluster_labels else None,
+        )
+        rc, text = printed_waste_manifest(session, self.dump(), self.kubeconfig_dir, project=self.PROJECT, location=self.LOCATION, cluster=self.CLUSTER)
+        self.assertEqual(rc, 0, text[-2000:])
+        return text, session
+
+    @staticmethod
+    def old_request_shape():
+        """The pod-usage request as main sent it before #10271: a filter of the
+        cluster's name and location only, the two-label grouping, and a label
+        that spells each `curl` in full. Reconstructed by patching the three
+        places the new shape lives; the parse and everything after it are this
+        file's."""
+        def old_filter(project, cluster, location):
+            return f'resource.labels.cluster_name="{cluster}" AND resource.labels.location="{location}"'
+
+        real_command = fw._monitoring_command
+        return [
+            patch.object(fw, "POD_GROUP_BY_FIELDS", OLD_POD_GROUP_BY),
+            patch.object(fw, "_cluster_filter", old_filter),
+            patch.object(fw, "_monitoring_command", lambda project, requests, bind_shared=False: real_command(project, requests)),
+        ]
+
+    @staticmethod
+    def without_command_labels(text):
+        manifest = json.loads(text)
+        for entry in manifest["clusters"]:
+            for record in entry.get("commands") or []:
+                record["command"] = ""
+        return manifest
+
+    def test_the_extra_labels_print_the_same_bytes(self):
+        old_answer, _ = self.printed(cluster_labels=False)
+        new_answer, session = self.printed(cluster_labels=True)
+        # The reads did ask for the five labels and the answer did carry them.
+        self.assertEqual(session.calls[0]["aggregation.groupByFields"], POD_GROUP_BY)
+        self.assertEqual(set(session.series(self.CPU)[0]["resource"]["labels"]), {"namespace_name", "pod_name", "project_id", "location", "cluster_name"})
+        self.assertEqual(new_answer, old_answer)
+        # Not vacuous: the usage the answer carried reached the printed figures.
+        entry = next(c for c in json.loads(old_answer)["clusters"] if c["name"] == f"{self.PROJECT}/{self.LOCATION}/{self.CLUSTER}")
+        self.assertLessEqual({"overrequest", "idle-workload", "underrequest"}, {c["check"] for c in entry["candidates"]})
+        self.assertIn("190% of request", next(c for c in entry["candidates"] if c["check"] == "underrequest")["excerpt"])
+
+    def test_only_the_command_labels_differ_from_the_old_request_shape(self):
+        new_text, _ = self.printed(cluster_labels=True)
+        patches = self.old_request_shape()
+        for p in patches:
+            p.start()
+        try:
+            old_text, old_session = self.printed(cluster_labels=False)
+        finally:
+            for p in reversed(patches):
+                p.stop()
+        self.assertEqual(old_session.calls[0]["aggregation.groupByFields"], OLD_POD_GROUP_BY)
+        self.assertNotIn("resource.type", old_session.calls[0]["filter"])
+        self.assertNotEqual(new_text, old_text)
+        self.assertEqual(self.without_command_labels(new_text), self.without_command_labels(old_text))
+        # The labels that differ are the two pod-usage reads' (the peaks behind
+        # three checks, the means behind one), and nothing else's.
+        def labels(text):
+            return [(r["check"], r["command"]) for c in json.loads(text)["clusters"] for r in c.get("commands") or []]
+
+        changed = [(check, o, n) for (check, o), (_, n) in zip(labels(old_text), labels(new_text)) if o != n]
+        self.assertEqual(sorted(check for check, _, _ in changed), ["idle-workload", "overrequest", "underrequest", "unsized-workload"])
+        for _, old, new in changed:
+            self.assertIn(fw.MONITORING_TIMESERIES_URL.format(project=self.PROJECT), old)
+            self.assertNotIn('resource.type="k8s_container"', old)
+            self.assertIn('resource.type="k8s_container"', new)
+        # The output digests stand in for the parsed answer, not the request,
+        # so they hold. So does the digest `manifest_delta` compares runs by,
+        # which leaves command strings out; it does read `checks_revision`, the
+        # digest of fleet_waste.py, which is one file here and moves on any
+        # edit to it.
+        import manifest_delta
+
+        def digests(text):
+            return [r["output_sha256"] for c in json.loads(text)["clusters"] for r in c.get("commands") or []]
+
+        self.assertEqual(digests(new_text), digests(old_text))
+        self.assertEqual(manifest_delta.manifest_digest(json.loads(new_text)), manifest_delta.manifest_digest(json.loads(old_text)))
+
+
 class SharedPairsLabelTest(unittest.TestCase):
     """The pod-usage label binds its shared pairs once with `set --`; a shell
     has to hand each `curl` the same arguments the parse above reads."""
