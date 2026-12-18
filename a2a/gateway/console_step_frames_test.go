@@ -526,9 +526,10 @@ func TestANonConsoleTurnPublishesNoStepFrames(t *testing.T) {
 	}
 }
 
-// Only a console turn's own task gets step frames: not a delegated child's
-// or a wake's, not a task addressed to a session pod, not a task the
-// gateway canceled, and not one no console frame started (a scheduled run).
+// Only a console turn's own task gets step frames, whether it went to the
+// platform agent, a profile or the conversation's session pod: not a
+// delegated child's or a wake's, not a task the gateway canceled, and not
+// one no console frame started (a scheduled run).
 func TestOnlyAConsoleTurnsOwnTaskGetsStepFrames(t *testing.T) {
 	const conv = "console:tab-own"
 	rec := &SessionRecord{Key: conv, Addressee: "platform", BusSession: "sess-abc", Tasks: []TaskRef{
@@ -540,7 +541,7 @@ func TestOnlyAConsoleTurnsOwnTaskGetsStepFrames(t *testing.T) {
 		{ID: "t-canceled", Addressee: "platform", AskMessageID: "m4", Canceled: true},
 		{ID: "t-scheduled", Addressee: "platform"},
 	}}
-	want := map[string]string{"t-top": "m1", "t-profile": "m2"}
+	want := map[string]string{"t-top": "m1", "t-profile": "m2", "t-session": "m3"}
 	for _, ref := range rec.Tasks {
 		ask, ok := consoleStepTurn(rec, ref.ID)
 		if w, should := want[ref.ID]; ok != should || ask != w {
@@ -586,5 +587,30 @@ func TestTheMuxAndTheSideDoorForwardAStepFrame(t *testing.T) {
 	}
 	if err := sp.PostStep("inject:x", ConsoleStepOut{Step: &step}); !errors.Is(err, errNoTerminalFrames) {
 		t.Errorf("a door's conversation: %v", err)
+	}
+}
+
+// On the session route (defaultRoute: session) a console turn's task goes to
+// the conversation's own session pod, and is still the turn's own task: its
+// tool steps become step frames naming the turn.
+func TestAConsoleTurnOnASessionPodGetsStepFrames(t *testing.T) {
+	r, spawn := startRigWithSpawnerRoute(t, RouteSession)
+	r.adapter.setTakesTerminals()
+	r.adapter.roster = []string{consoleAuthor}
+	conv := "console:tab-session"
+	r.adapter.inbox <- InboundMessage{Conversation: conv, Kind: "dm", Backend: consoleBackend, AuthorID: consoleAuthor, MessageID: "m1", Text: "how is the fleet"}
+	waitFor(t, "spawn", func() bool { return len(spawn.calls()) > 0 })
+	session := spawn.calls()[0].Session
+	origin := r.awaitTask(t, session)
+	exec := r.execFor(t, origin, session)
+	if err := exec.PublishArtifact(context.Background(), activityArtifact(t, "terminal", "kubectl get pods")); err != nil {
+		t.Fatal(err)
+	}
+	completeTask(t, exec, "fine")
+	waitFor(t, "the terminal frame", func() bool { return len(r.adapter.terminalPosts()) == 1 })
+	steps := r.adapter.stepPosts()
+	if len(steps) != 1 || steps[0].Step == nil || steps[0].Step.Text != "kubectl get pods" ||
+		steps[0].InReplyTo != "m1" || steps[0].TaskID != origin.TaskID || steps[0].TerminalsBefore != 0 {
+		t.Fatalf("step frames = %+v, want the session pod's one step, naming the turn, before its end", steps)
 	}
 }

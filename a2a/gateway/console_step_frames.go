@@ -70,20 +70,17 @@ func (a *ConsoleAdapter) PostStep(conversation string, s ConsoleStepOut) error {
 
 // consoleStepTurn reports whether taskID's steps go out as step frames, and
 // the inbound frame they answer: the task a console frame started itself,
-// addressed to platform or a profile. A delegated child's and a wake's are
-// not (only the turn's own task, #9350), nor a task on a session pod, one
-// the gateway canceled, or one no console frame started (a scheduled run,
-// a click that continued no ask), which has no frame to name.
+// wherever it went (the platform agent, a profile, the conversation's
+// session pod). A delegated child's and a wake's are not (only the turn's
+// own task, #9350), nor one the gateway canceled, or one no console frame
+// started (a scheduled run, a click that continued no ask), which has no
+// frame to name.
 func consoleStepTurn(rec *SessionRecord, taskID string) (string, bool) {
 	if rec == nil || !isConsoleConversation(rec.Key) {
 		return "", false
 	}
 	ref, ok := rec.TaskRefFor(taskID)
 	if !ok || ref.Role != "" || ref.Canceled || ref.AskMessageID == "" {
-		return "", false
-	}
-	if ref.Tier == "" && ref.Addressee != targetPlatform {
-		// Neither a profile's nor the platform agent's: a session pod's.
 		return "", false
 	}
 	return ref.AskMessageID, true
