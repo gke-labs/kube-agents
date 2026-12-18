@@ -1,13 +1,13 @@
 ---
 title: ChatOps
-description: Google Chat and Slack are the primary interfaces to the harness. Both terminate at the Planning Agent front door, which delegates to the Platform Agent.
+description: Google Chat, Slack and Microsoft Teams are the primary interfaces to the harness. All three terminate at the Planning Agent front door, which delegates to the Platform Agent.
 sidebar:
   order: 3
 ---
 
-Chat is the harness's primary interface — for requests from humans and for the unprompted messages the harness raises itself ([Proactive alerts](#proactive-alerts-both-channels)). The interactive channels shipping today are **Google Chat** (the reference channel; enable with the installer's `--enable-google-chat`) and **Slack** (enable it in the installer's chat menu, or with `--enable-slack`). Both are opt-in and default to disabled. An experimental **Microsoft Teams** Bot Framework outbound relay (`spec.integration.teams`, [below](#microsoft-teams)) also ships: it delivers the agent's replies and posts, and an inbound receiver, off by default, takes the messages people type in Teams ([Microsoft Teams app setup](/kube-agents/install/teams-app/)). Proactive alerts and reports reach a Teams home while the A2A gateway serves Teams, which is the default.
+Chat is the harness's primary interface — for requests from humans and for the unprompted messages the harness raises itself ([Proactive alerts](#proactive-alerts)). The interactive channels shipping today are **Google Chat** (the reference channel; enable with the installer's `--enable-google-chat`), **Slack** (enable it in the installer's chat menu, or with `--enable-slack`) and **Microsoft Teams** (enable it with `spec.integration.teams.enabled`, [below](#microsoft-teams)). All three are opt-in and default to disabled. On Teams, a Bot Framework outbound relay delivers the agent's replies and posts, and an inbound receiver, off by default, takes the messages people type in Teams ([Microsoft Teams app setup](/kube-agents/install/teams-app/)). Proactive alerts and reports reach a Teams home while the A2A gateway serves Teams.
 
-Both channels terminate at the **Planning Agent** — the `default` Hermes profile in the agent pod, and the only profile that receives chat ingress. It knows which specialists exist because the roster is injected into every turn by the `agent_roster` plugin (its `router` MCP tool `list_agents` re-reads the same list on demand). It files the work as a card on the shared **kanban board** (`kanban_create`), assigned to the specialist that can execute it. Results come back on their own: the gateway posts each completed card's answer into the thread verbatim, and the Planning Agent handles the hand-off and anything that blocks or fails.
+All three channels terminate at the **Planning Agent** — the `default` Hermes profile in the agent pod, and the only profile that receives chat ingress. It knows which specialists exist because the roster is injected into every turn by the `agent_roster` plugin (its `router` MCP tool `list_agents` re-reads the same list on demand). It files the work as a card on the shared **kanban board** (`kanban_create`), assigned to the specialist that can execute it. Results come back on their own: the gateway posts each completed card's answer into the thread verbatim, and the Planning Agent handles the hand-off and anything that blocks or fails.
 
 The [Platform Agent](/kube-agents/concepts/platform-agent/) does the actual infrastructure work as a delegated kanban worker, and per-cluster [Cluster Agents](/kube-agents/concepts/cluster-agents/) handle single-cluster runtime debugging; neither receives chat directly. A user still sees a single conversational agent regardless of channel — the delegation is visible only as progress updates in the thread. The design of record for this coordination model is [`docs/designs/agent-communication.md`](https://github.com/gke-labs/kube-agents/blob/main/docs/designs/agent-communication.md).
 
@@ -24,6 +24,18 @@ platformAgent:
 Google Chat terminates at the A2A gateway: the Chat app, topic and subscription, pulled through the credential broker by the gateway, with the `allowedUsers` list deciding who is answered. Proactive alerts and scheduled reports reach the [home channel](#home-channel) through the gateway. The gateway posts them there as new threads or as replies in those threads. A reply a person types in one of those threads starts a new conversation rather than continuing the investigation that raised the alert.
 
 The reports of the cards a triage files reach the alert's thread the same way, and so do the answers of the cards the agent files for a question you asked it in chat. They post in the thread or DM you asked in, whether or not a home channel is configured (a home channel that is set but is not a space name turns this off too). Either way there are two differences from delivery through a Hermes chat platform. A card's progress is one plan message the gateway edits in place with `KAGE_SLACK_UX` on, and a message per note with it off. A file the card produced is not attached. The design of record is [`docs/designs/spec-chatops-gateway.md`](https://github.com/gke-labs/kube-agents/blob/main/docs/designs/spec-chatops-gateway.md).
+
+## Verified combinations
+
+Each cell names the starting points checked by hand on release 0.60.0: a typed request or an alert, through the investigation, to one pull or merge request that the agent opened and a person merged. "Not verified" means not tested, not known to fail.
+
+| Chat interface  | GitHub (github.com)  | GitLab (gitlab.com)  | Bitbucket Cloud |
+| --------------- | -------------------- | -------------------- | --------------- |
+| Slack           | Typed request, alert | Typed request, alert | Typed request   |
+| Google Chat     | Typed request, alert | Not verified         | Not verified    |
+| Microsoft Teams | Typed request, alert | Not verified         | Not verified    |
+
+These runs used only the hosted forges: GitHub Enterprise Server, self-managed GitLab, Bitbucket Data Center and Gitea were not part of them.
 
 ## Google Chat
 
@@ -583,7 +595,7 @@ kubectl exec -n kubeagents-system deploy/<name>-a2a-gateway -- \
 
 For an alert or report, `transcript.md` holds the post and says nobody asked, and the draft's prompt names the trigger to plant instead of a question.
 
-To turn it off, set `spec.integration.slack.answerFeedback: false` or `spec.integration.googleChat.answerFeedback: false` in the `PlatformAgent` CR, or the chart's `platformAgent.integration.<slack|googleChat>.answerFeedback`. On an install made with `install.sh`, put that value in a `TF_VAR_extra_helm_values` line in `install.env`, for example `TF_VAR_extra_helm_values='{platformAgent={integration={googleChat={answerFeedback=false}}}}'`. Answers, alerts and reports then carry no buttons and nothing is kept. With both platforms on, either field turns it off on both. Tapping a button already posted counts nothing, keeps nothing and opens no box; Slack still highlights the tapped button. Ratings kept before you turned it off stay until the bucket drops them.
+To turn it off, set `spec.integration.slack.answerFeedback: false` or `spec.integration.googleChat.answerFeedback: false` in the `PlatformAgent` CR, or the chart's `platformAgent.integration.<slack|googleChat>.answerFeedback`. On an install made with `install.sh`, put that value in a `TF_VAR_extra_helm_values` line in `install.env`, for example `TF_VAR_extra_helm_values='{platformAgent={integration={googleChat={answerFeedback=false}}}}'`. Answers, alerts and reports then carry no buttons and nothing is kept. With more than one platform on the gateway, either field turns it off on all of them. Tapping a button already posted counts nothing, keeps nothing and opens no box; Slack still highlights the tapped button. Ratings kept before you turned it off stay until the bucket drops them.
 
 On Microsoft Teams, set `spec.integration.teams.answerFeedback: false`. `A2A_TEAMS_ANSWER_FEEDBACK=false` on the operator, through the chart's `operator.extraEnv`, turns it off too. Each is the same one switch as the two fields above: it turns feedback off on every platform the install has, not on Teams alone. On a Teams card already posted, the 👎 form still unfolds, and Send keeps nothing.
 
@@ -685,7 +697,7 @@ To turn the record off, set `spec.telemetry.peopleSeen: false` in the `PlatformA
 
 ## How a chat question is answered
 
-A message from Google Chat or Slack reaches the A2A gateway rather than a listener in the agent pod. The Planning Agent still answers it, and still hands cluster work to a specialist as a kanban card. What the gateway changes is how the message reaches the Planning Agent, over the message bus, and how the card's answer gets back to the thread, through the gateway. Setting up the Slack app for the gateway is covered in [Slack app setup](/kube-agents/install/slack-app/).
+A message from Google Chat or Slack, or from Microsoft Teams while the A2A gateway serves it, reaches the A2A gateway rather than a listener in the agent pod. The Planning Agent still answers it, and still hands cluster work to a specialist as a kanban card. What the gateway changes is how the message reaches the Planning Agent, over the message bus, and how the card's answer gets back to the thread, through the gateway. Setting up the Slack app for the gateway is covered in [Slack app setup](/kube-agents/install/slack-app/).
 
 The commands below assume the default resource names (`platform-agent`) and the `kubeagents-system` namespace. The gateway logs one JSON object per line.
 
@@ -734,7 +746,7 @@ The session pods that [Security and IAM](/kube-agents/reference/security-and-iam
 
 ## Microsoft Teams
 
-An experimental Microsoft Teams Bot Framework relay (`spec.integration.teams`) connects the A2A gateway, or on the Hermes path the Hermes gateway, to `/v1/chat/teams/*` on the credential broker. The broker holds `TEAMS_APP_ID` and `TEAMS_APP_PASSWORD`, mints and caches Microsoft Entra OAuth 2.0 `client_credentials` tokens, and enforces optional single-tenant isolation (`TEAMS_TENANT_ID`). Outbound calls on `/v1/chat/teams/api` are restricted to `POST v3/conversations/<id>/activities`, plus `PUT` on one `activities/<id>` for the gateway's status line (excluding `/activities/history`), on official Bot Framework hosts (`smba.trafficmanager.net` and `*.botframework.com`, with query strings, fragments, and HTTP redirects refused). The same hosts take `PUT` and `DELETE` on one activity's `reactions/<reaction>`, for the bot's own reaction on your message. `POST v3/conversations` opens a one-to-one chat with one person, held to the install's tenant, and needs a tenant set.
+A Microsoft Teams Bot Framework relay (`spec.integration.teams`) connects the A2A gateway, or on the Hermes path the Hermes gateway, to `/v1/chat/teams/*` on the credential broker. The broker holds `TEAMS_APP_ID` and `TEAMS_APP_PASSWORD`, mints and caches Microsoft Entra OAuth 2.0 `client_credentials` tokens, and enforces optional single-tenant isolation (`TEAMS_TENANT_ID`). Outbound calls on `/v1/chat/teams/api` are restricted to `POST v3/conversations/<id>/activities`, plus `PUT` on one `activities/<id>` for the gateway's status line (excluding `/activities/history`), on official Bot Framework hosts (`smba.trafficmanager.net` and `*.botframework.com`, with query strings, fragments, and HTTP redirects refused). The same hosts take `PUT` and `DELETE` on one activity's `reactions/<reaction>`, for the bot's own reaction on your message. `POST v3/conversations` opens a one-to-one chat with one person, held to the install's tenant, and needs a tenant set.
 
 The broker also relays `GET v3/conversations/<id>/pagedmembers`, which reads one conversation's members. It returns member ids and whether there are more, never names or emails.
 
@@ -744,7 +756,7 @@ Where the gateway makes this read, it needs the bot in the conversation. A perso
 
 The in-pod event queue (`/v1/chat/teams/events`, `/ack`, `/nack`) is wired between its consumer and the credential broker. The consumer is the A2A gateway, or on the Hermes path the Hermes gateway, and it, not the broker, applies the user allowlist (`allowedUsers` / `allowAllUsers`). List users by Entra ID Object ID (`from.aadObjectId`) or `from.id`: an inbound Teams activity carries no UPN or email, so such entries match no one, and display names are never matched.
 
-Proactive alerts and the default scheduled reports ([below](#proactive-alerts-both-channels)) go to Google Chat and Slack, and to the Teams home channel while the A2A gateway serves Teams. On the Hermes path, a cron job whose `deliver` names `teams` posts its report to the Teams home channel (`TEAMS_HOME_CHANNEL`, rendered from `homeChannel`).
+Proactive alerts and the default scheduled reports ([below](#proactive-alerts)) go to Google Chat and Slack, and to the Teams home channel while the A2A gateway serves Teams. On the Hermes path, a cron job whose `deliver` names `teams` posts its report to the Teams home channel (`TEAMS_HOME_CHANNEL`, rendered from `homeChannel`).
 
 Where the gateway serves Teams, the home channel is `spec.integration.teams.homeChannel`. It must be a conversation ID (`19:...` for a channel or group chat, `a:...` for a personal chat), never a channel thread. With it set to something else the agent posts nothing to Teams unprompted, and its card reports into Teams conversations stop too. With it empty, the PlatformAgent carries the [`HomeChannelUnset`](/kube-agents/operator/platformagent-crd/#status) condition. The gateway then keeps the posts it refused, up to fifty for thirty days, and posts one digest into the channel once it is set. It refuses and keeps them only when no platform on the gateway has a home channel.
 
@@ -752,9 +764,9 @@ The A2A chat gateway consumes that queue instead of the Hermes adapter unless `s
 
 What this means for an evaluator: enabling `spec.integration.teams` alone gives you the outbound half. Alerts and scheduled reports post to the Teams home channel, as Adaptive Cards by default. A message typed in Teams reaches the agent only with the inbound receiver on (`spec.integration.teams.inbound.enabled`, with `tenantId`). The operator then runs a pod that accepts the requests Microsoft delivers for the bot, verifies Microsoft's signature on each one, and hands the message to the install. You expose its Service with your own Ingress and TLS certificate and register that address as the bot's messaging endpoint; [Microsoft Teams app setup](/kube-agents/install/teams-app/) walks through it, and through a [preview](/kube-agents/reference/preview-features/) that needs no public address.
 
-## Proactive alerts (both channels)
+## Proactive alerts
 
-The harness doesn't only reply to messages. A cluster event posted to the in-pod triage endpoint (`inject_message` in [`agents/platform/scripts/session_kv_server.py`](https://github.com/gke-labs/kube-agents/blob/main/agents/platform/scripts/session_kv_server.py)) opens a thread unprompted: it posts the alert first, then runs the triage turn in the thread that alert created. If the agent gateway cannot start that turn, even after retries, a notice in the thread says that triage did not start, whether the alert comes back, and that you can ask about it there ([details](https://github.com/gke-labs/kube-agents/blob/main/agents/platform/docs/session_management.md#when-a-triage-cannot-start)). On Slack and on Google Chat, the triage then [edits the alert itself](#buttons) through the gateway.
+The harness doesn't only reply to messages. A cluster event posted to the in-pod triage endpoint (`inject_message` in [`agents/platform/scripts/session_kv_server.py`](https://github.com/gke-labs/kube-agents/blob/main/agents/platform/scripts/session_kv_server.py)) opens a thread unprompted: it posts the alert first, then runs the triage turn in the thread that alert created. If the agent gateway cannot start that turn, even after retries, a notice in the thread says that triage did not start, whether the alert comes back, and that you can ask about it there ([details](https://github.com/gke-labs/kube-agents/blob/main/agents/platform/docs/session_management.md#when-a-triage-cannot-start)). On Slack, on Google Chat, and on Microsoft Teams while the gateway serves it, the triage then [edits the alert itself](#buttons) through the gateway.
 
 The first-run inventory report arrives the same way, into the thread `bootstrap_onboarding` bound, when that first message comes within a day of the sweep. After that the report is an issue in the GitOps repository when it is on GitHub, or else in the install's one managed GitHub repository. One line linking it goes to the home channel, kept for the digest while none is set.
 
@@ -766,7 +778,7 @@ When no card can be built, the report is posted as text, reshaped with a headlin
 - **Slack**: to `SLACK_HOME_CHANNEL`.
 - **Microsoft Teams**, where the gateway serves it: to the conversation `spec.integration.teams.homeChannel` names.
 
-An alert goes to **one** of them, not both: it opens a thread that the triage turn then replies into, and a thread belongs to a single platform. The agent picks one platform for the alert among the platforms that have a home channel: one whose home channel is configured before one whose home the gateway learned, and Google Chat before Slack when both are alike. With none, the gateway keeps it for the digest on the first platform.
+An alert goes to **one** of them, not to each: it opens a thread that the triage turn then replies into, and a thread belongs to a single platform. The agent picks one platform for the alert among the platforms that have a home channel: one whose home channel is configured before one whose home the gateway learned. When they are alike, the order is Google Chat, Slack, Microsoft Teams. With none, the gateway keeps it for the digest on the first platform.
 
 A scheduled report has no such constraint. The default jobs' `deliver: chat` relays it to every enabled platform among Google Chat and Slack, and to Microsoft Teams while the gateway serves it. On the Hermes path a job whose `deliver` names `teams` posts to the Teams home channel instead. [The relay design](https://github.com/gke-labs/kube-agents/blob/main/docs/designs/cron-report-relay.md) is canonical for both rules.
 
@@ -815,7 +827,7 @@ Late changes in the message get no triage turn, and the feed `GET /v1/intercepte
 
 One `kubectl` change is not in that rule: a change to a kube-agents CRD on an install that Helm made, as the installer does. The paragraphs below describe it.
 
-An upgrade of kube-agents changes its own objects while the drift detector reads, so those changes are not late. On an install that Helm made, they go to "Drift backlog" messages too and do not spend the budget. One upgrade usually makes two messages: one for the CRDs, which the installer applies first, and one for the other objects. A long upgrade can make more.
+An upgrade of kube-agents changes its own objects while the drift detector reads, so those changes are not late. On an install that Helm made, they do not spend the budget and post no message. The feed lists them with the status `backlog`. A "Drift backlog" message that holds other changes too lists only the others. On an install with no chat platform enabled, the board card lists them with the rest.
 
 This applies only while the same person has a Helm upgrade of kube-agents under way, and only to a change that is not made with `kubectl`. The change must be to one of these objects:
 
@@ -823,11 +835,13 @@ This applies only while the same person has a Helm upgrade of kube-agents under 
 - a cluster-wide access object or admission object named after the kube-agents Helm release
 - an object elsewhere that Helm marks as part of the release
 
-The message names that person, the Helm release and its revision.
+The board card names that person, the Helm release and its revision.
 
 Without a Helm upgrade, each such change gets a triage card, about one minute later than other changes. When the budget is spent, the message names the change on a "Review:" line.
 
-A change to a kube-agents CRD needs no Helm upgrade: it goes to the message when its person has three or more changes in the group, and it gets a triage card when the person has fewer. A change to the other kube-agents objects that is made without a Helm upgrade is not in that count. A delete gets a triage card. The detector of the release that is in service reads the upgrade, so the first upgrade to a release with this rule still gets a drift alert for each change.
+A change to a kube-agents CRD needs no Helm upgrade to skip its triage card. It goes to the digest when its person has three or more changes in the group, and gets a triage card when the person has fewer. It posts no message only when the same person's Helm upgrade of kube-agents is seen that started at most 15 minutes after the change and had not ended when it was made. The installer applies the CRDs just before Helm starts. Without such an upgrade, as with a change made by hand, the "Drift backlog" message lists it.
+
+A change to the other kube-agents objects that is made without a Helm upgrade is not in that count. A delete gets a triage card. The detector of the release that is in service reads the upgrade, so the first upgrade to a release with this rule still gets a drift alert for each change.
 
 Set a ceiling in one of these places:
 
@@ -927,7 +941,7 @@ A human still reviews and merges the pull request, and nothing is written to the
 
 If the watcher cannot read a pod's owner, StatefulSet, DaemonSet, Job and CronJob pods, and bare pods, each get a branch of their own, because the pod name alone cannot prove they belong to one workload. Each CronJob run is a separate Job, so it gets its own branch. With the fold on, a workload's repeat events inside the window start no triage, so they file no pull-request card either. The second card's result, the pull request URL, is posted in the same thread as the report.
 
-The setting has limits. Drift and controller-stall reports are not covered; they still wait for a reply. On Slack with `KAGE_SLACK_UX` on, the report's button for the recommended or single fix is left off when the report says that fix's pull request `is being opened automatically`; buttons for the other options stay. A typed `apply Option B` still works and opens its own pull request. Changing the value rolls the agent pod. The agent ignores the variable in its own `.env` file, so only the install can turn it on. It is an environment variable for now and can move to a `PlatformAgent` field once it has proven itself.
+The setting has limits. Drift and controller-stall reports are not covered; they still wait for a reply. On Slack with `KAGE_SLACK_UX` on, the report's button for the recommended or single fix is left off when the report says that fix's pull request `is being opened automatically`; buttons for the other options stay. A typed `apply Option B` still works and opens its own pull request. Changing the value rolls the agent pod. The agent ignores the variable in its own `.env` file, and the operator drops it and the limit below from an `AgentPlugin`'s `spec.env`, so only `spec.deployment.env` can turn it on. It is an environment variable for now and can move to a `PlatformAgent` field once it has proven itself.
 
 ### Limiting the open triage pull requests
 
@@ -939,9 +953,17 @@ platformAgent:
     incidentMaxOpenPullRequests: 5
 ```
 
-A triage whose pull request would pass the limit still runs, but its report asks for a reply, as without the setting, and a note in the alert's thread says that the limit held its pull request back. An incident whose branch already has a pull request is not held: its card revises that pull request. If the open pull requests cannot be counted, because the forge fails or does not answer in time, the triage is held the same way, with a note that says so. As with the switch, the agent ignores the variable in its own `.env` file.
+A triage whose pull request would pass the limit still runs, but its report asks for a reply, as without the setting, and a note in the alert's thread says that the limit held its pull request back. An incident whose branch already has a pull request is not held: its card revises that pull request. As with the switch, the agent ignores the variable in its own `.env` file.
 
-The limit counts triage pull requests only: the open pull requests whose branch starts with `platform-agent/incident-`, plus each triage routed to open one whose pull request does not exist yet. The count goes by that branch prefix alone, so a pull request opened by a reply counts only when its branch takes the prefix. A routed triage stops counting when its pull request opens (it then counts as open), when its pull-request card is `done` or `archived`, or after 24 hours. A card that is `blocked`, or waits behind a blocked triage card, keeps counting until then, because it can still open its pull request.
+If the open pull requests cannot be counted, the triage is held the same way, with a note that says so. The count reads the credential broker's kept listing of the install's open pull requests and makes no forge call of its own. The broker keeps that listing wherever its readings sweep runs, which is the default, and also when `INCIDENT_TRIAGE_OPEN_PULL_REQUEST` is on and a limit is set, and refreshes it every 10 minutes.
+
+The pull requests cannot be counted when the broker does not answer in time or when that listing is switched off. They also cannot be counted when the broker's listing of a repository is more than a day old, or when it has no listing for a repository and does not count it from what it last saw. `CREDENTIAL_PROXY_VCS_PROPOSAL_LISTING` set to `off` in `platformAgent.deployment.env` switches the listing off; with it off and a limit set, every triage's pull request is held.
+
+The broker counts a repository from what it last saw when the forge refuses to show it, or when its refreshes keep failing and it has no listing under a day old. It does so for up to a bounded share of the repositories. It counts the pull requests it last listed there and each one the agent opens there afterwards, so the count can be too high by one merged or closed meanwhile. A broker restart loses what it last saw: such a repository then counts as empty until it can be listed again. When a repository has been in that state for a day, the agent posts a notice in chat that asks an admin to correct it.
+
+The limit counts triage pull requests only: the open pull requests whose branch starts with `platform-agent/incident-`, plus each triage routed to open one whose pull request does not exist yet. The count covers the install's own pull requests with that branch prefix: one a person opened from such a branch does not count, and one opened by a reply counts only when its branch takes the prefix.
+
+A routed triage stops counting when its pull request opens (it then counts as open) or when its pull-request card is `done` or `archived`. After 24 hours it also stops, once the broker has read every repository again since the triage was routed. A repository whose refreshes are failing does not hold that up. A card that is `blocked`, or waits behind a blocked triage card, keeps counting until then, because it can still open its pull request.
 
 ## First-run onboarding
 
@@ -961,7 +983,7 @@ On a fresh install the first chat interaction gets a guided onboarding instead o
 
   It closes the report with a short note on the fleet audits: what the first-run stage did (the audits are running, which started as part of onboarding, named by area, which did not and why, or why it started none). An audit that finished before anyone opened the chat had no home channel to post its summary to. So the note names every shipped fleet audit that ran since the scan began and whose summary was not posted, however its run started, and gives a request you can send to see those reports. With the card, the note is a separate message after it. It claims the delivery atomically first, so overlapping runs can't post the report twice.
 
-- **The first-run audits stage** runs four of the fleet audits and then the upgrade retrospective once, one after another (`fleet-wide-cost-analysis`, `compliance-audit`, `obtainability-audit`, `stockout-prevention`, `upgrade-retrospective`). It starts as soon as the scan's ranking card has finished and none of the four is already running. If that never happens, it starts at a fallback of 90 minutes or more after the sweep was filed (longer for a larger fleet). So their first ledger issues arrive soon after the scan rather than at the next scheduled run. An audit that already completed a scheduled run since the scan began is not run again. It does not wait for a human.
+- **The first-run audits stage** runs four of the fleet audits and then the upgrade retrospective once, one after another (`fleet-wide-cost-analysis`, `compliance-audit`, `obtainability-audit`, `stockout-prevention`, `upgrade-retrospective`). It starts as soon as the scan's ranking card has finished, or the install refused it for capacity, and none of the four is already running. If that never happens, it starts at a fallback of 90 minutes or more after the sweep was filed (longer for a larger fleet). So their first ledger issues arrive soon after the scan rather than at the next scheduled run. An audit that already completed a scheduled run since the scan began is not run again. It does not wait for a human.
 
   On an install with no GitOps repository, each audit keeps its report in the report store, and a run that changed something posts a summary that says no GitOps repository is connected. It records what it started in `/opt/data/.oobe_audits_fired`. Once the stage is done, no lost first-run summary is still to re-send, and the report was delivered about a quarter of an hour ago, `oobe` removes itself. The design is [`docs/designs/oobe.md`](https://github.com/gke-labs/kube-agents/blob/main/docs/designs/oobe.md).
 
@@ -981,7 +1003,7 @@ The job fires every minute (`* * * * *`, see [Autonomous watchdogs](/kube-agents
 
 ## When no chat platform is enabled
 
-Both channels are opt-in and default to disabled, so an install that enabled neither has no chat to talk to. It also carries the [`NoChatPlatform`](/kube-agents/operator/platformagent-crd/#status) condition, which says where its findings go. The A2A gateway still runs, on its console door alone, which the [MCP server](/kube-agents/reference/a2a-mcp/) uses. The [web console](/kube-agents/deploy/web-console/) is the browser way in, turned on with `install.sh --enable-web-console`; its channels also show event triage and scheduled checks. The Hermes CLI above is another way in, and the installer prints these two commands when you choose "None" at its chat prompt and again when it finishes:
+All three channels are opt-in and default to disabled, so an install that enabled none has no chat to talk to. It also carries the [`NoChatPlatform`](/kube-agents/operator/platformagent-crd/#status) condition, which says where its findings go. The A2A gateway still runs, on its console door alone, which the [MCP server](/kube-agents/reference/a2a-mcp/) uses. The [web console](/kube-agents/deploy/web-console/) is the browser way in, turned on with `install.sh --enable-web-console`; its channels also show event triage and scheduled checks. The Hermes CLI above is another way in, and the installer prints these two commands when you choose "None" at its chat prompt and again when it finishes:
 
 ```bash
 gcloud container clusters get-credentials <cluster> --location <region> --project <project> --dns-endpoint

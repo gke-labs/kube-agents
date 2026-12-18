@@ -32,6 +32,11 @@
 #     (admissionPolicy.teamBindingPrincipals) in place of the source's empty list.
 #   - templates/tier-permissions-admission-policy.yaml is config/admission/tier-permissions-policy.yaml
 #     under the admission values gate, with no substitution.
+#   - templates/unattended-writes-admission-policy.yaml is config/admission/unattended-writes-policy.yaml,
+#     likewise.
+#   - templates/unattended-writes-record-admission-policy.yaml is
+#     config/admission/unattended-writes-record-policy.yaml under the admission values gate, with
+#     the operator's ServiceAccount name in its chart form, as for the AgentSchedule builtin policy.
 #   - templates/operator-webhooks.yaml is hand-maintained (the chart adds values gates and
 #     the cert-manager objects), so it is compared rather than rewritten:
 #     hack/check_chart_webhooks.py renders it and diffs the webhooks and Service
@@ -78,6 +83,10 @@ readonly TEAMBINDING_VAP_SRC=k8s-operator/config/admission/teambinding-policy.ya
 readonly TEAMBINDING_VAP_TPL=charts/kube-agents/templates/teambinding-admission-policy.yaml
 readonly TIER_PERMISSIONS_VAP_SRC=k8s-operator/config/admission/tier-permissions-policy.yaml
 readonly TIER_PERMISSIONS_VAP_TPL=charts/kube-agents/templates/tier-permissions-admission-policy.yaml
+readonly UNATTENDED_WRITES_VAP_SRC=k8s-operator/config/admission/unattended-writes-policy.yaml
+readonly UNATTENDED_WRITES_VAP_TPL=charts/kube-agents/templates/unattended-writes-admission-policy.yaml
+readonly UNATTENDED_WRITES_RECORD_VAP_SRC=k8s-operator/config/admission/unattended-writes-record-policy.yaml
+readonly UNATTENDED_WRITES_RECORD_VAP_TPL=charts/kube-agents/templates/unattended-writes-record-admission-policy.yaml
 # The first line of the chart's copy: the admission values gate, on Kubernetes >= 1.30.
 readonly TEAMBINDING_VAP_GATE='{{- if and .Values.admissionPolicy.enabled (semverCompare ">=1.30.0-0" .Capabilities.KubeVersion.Version) }}'
 # The line of the source that holds its empty list of principals, and the line the chart's copy
@@ -288,6 +297,47 @@ if $check; then
   rm -f "$tmp"
 else
   mv "$tmp" "$TIER_PERMISSIONS_VAP_TPL"
+fi
+
+# The unattended writes policy: the tier permissions policy's gate, with no substitution.
+[[ -f "$UNATTENDED_WRITES_VAP_SRC" ]] || fail "admission policy source missing: $UNATTENDED_WRITES_VAP_SRC"
+tmp=$(mktemp)
+{
+  echo '{{- if and .Values.admissionPolicy.enabled (semverCompare ">=1.30.0-0" .Capabilities.KubeVersion.Version) }}'
+  echo "# GENERATED from $UNATTENDED_WRITES_VAP_SRC — do not edit by hand; run \`make chart-sync\`."
+  echo '# See values.yaml (admissionPolicy) for the gate. The semverCompare half keeps a 1.29 cluster,'
+  echo '# where ValidatingAdmissionPolicy is not v1 yet, installable. Where it is skipped, the operator'
+  echo '# uses no entry of spec.schedules.unattendedWrites.'
+  cat "$UNATTENDED_WRITES_VAP_SRC"
+  echo '{{- end }}'
+} >"$tmp"
+
+if $check; then
+  diff -u "$UNATTENDED_WRITES_VAP_TPL" "$tmp" >&2 || { rm -f "$tmp"; fail "chart admission policy out of date vs $UNATTENDED_WRITES_VAP_SRC"; }
+  rm -f "$tmp"
+else
+  mv "$tmp" "$UNATTENDED_WRITES_VAP_TPL"
+fi
+
+# The policy on the unattended writes record: the AgentSchedule builtin policy's gate, and its
+# one substitution, since it leaves the operator out of its match by name.
+[[ -f "$UNATTENDED_WRITES_RECORD_VAP_SRC" ]] || fail "admission policy source missing: $UNATTENDED_WRITES_RECORD_VAP_SRC"
+tmp=$(mktemp)
+{
+  echo '{{- if and .Values.admissionPolicy.enabled (semverCompare ">=1.30.0-0" .Capabilities.KubeVersion.Version) }}'
+  echo "# GENERATED from $UNATTENDED_WRITES_RECORD_VAP_SRC — do not edit by hand; run \`make chart-sync\`."
+  echo '# See values.yaml (admissionPolicy) for the gate. The semverCompare half keeps a 1.29 cluster,'
+  echo '# where ValidatingAdmissionPolicy is not v1 yet, installable. Where it is skipped, nothing'
+  echo '# holds status.unattendedWrites to the operator but RBAC.'
+  sed "s|'system:serviceaccount:kubeagents-system:kube-agents-operator-sa'|'system:serviceaccount:{{ .Release.Namespace }}:{{ .Release.Name }}-operator-sa'|" "$UNATTENDED_WRITES_RECORD_VAP_SRC"
+  echo '{{- end }}'
+} >"$tmp"
+
+if $check; then
+  diff -u "$UNATTENDED_WRITES_RECORD_VAP_TPL" "$tmp" >&2 || { rm -f "$tmp"; fail "chart admission policy out of date vs $UNATTENDED_WRITES_RECORD_VAP_SRC"; }
+  rm -f "$tmp"
+else
+  mv "$tmp" "$UNATTENDED_WRITES_RECORD_VAP_TPL"
 fi
 
 # The AgentSchedule provenance policy: the agent RBAC policy's gate, and one substitution: the

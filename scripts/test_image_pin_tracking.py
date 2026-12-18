@@ -434,6 +434,16 @@ class GuardTest(TrackingCase):
                 call()
         self.assertEqual(self.github.calls, [])
 
+    def test_each_request_names_the_user_agent_of_this_script(self):
+        agents = []
+
+        def opener(request):
+            agents.append(request.get_header("User-agent"))
+            return self.github.opener(request)
+
+        tracking.GitHubAPI(REPO, "t", opener=opener).labelled_issues()
+        self.assertEqual(agents, ["kube-agents-image-pin-tracking"])
+
     def test_a_run_that_writes_needs_the_ref_main(self):
         for ref in ("refs/heads/a-branch", "refs/pull/5/merge", ""):
             code, _, err = self.run_tracking(self.data(self.alpha), ref=ref)
