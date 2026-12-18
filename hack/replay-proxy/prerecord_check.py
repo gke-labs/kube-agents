@@ -416,18 +416,33 @@ class Check:
         """Whether obj's owners vouch for it (#10391): it names at least one
         owner, and every owner it names resolves (resolve_owner) and either
         passes on its own (passes) or is vouched for in turn, within hops."""
+        return self.not_vouched(obj, passes, hops) is None
+
+    def not_vouched(self, obj: Dict[str, Any], passes: Callable[[Dict[str, Any]], bool],
+                    hops: int = MAX_OWNER_HOPS) -> Optional[str]:
+        """Why obj's owners don't vouch for it (vouched), for the finding; None when they do."""
         refs = obj.get("metadata", {}).get("ownerReferences") or []
-        if not refs or hops <= 0:
-            return False
+        if not refs:
+            return "it names no owner"
+        if hops <= 0:
+            return f"its owner chain is longer than {MAX_OWNER_HOPS}"
         namespace = obj.get("metadata", {}).get("namespace") or self.args.namespace
         for ref in refs:
+            named = f"{ref.get('kind', '')}/{ref.get('name', '')}"
             owner = self.resolve_owner(ref, namespace)
             if owner is None:
-                return False
+                if ref.get("kind", "") not in OWNER_RESOURCES:
+                    return f"owner {named} is not a kind that vouches"
+                if not ref.get("uid"):
+                    return f"owner {named} is named without a uid"
+                return f"owner {named} doesn't exist in {namespace} with the uid named"
             owner.setdefault("metadata", {}).setdefault("namespace", namespace)
-            if not (passes(owner) or self.vouched(owner, passes, hops - 1)):
-                return False
-        return True
+            if passes(owner):
+                continue
+            why = self.not_vouched(owner, passes, hops - 1)
+            if why is not None:
+                return f"owner {named} doesn't pass: {why}"
+        return None
 
     def gke_controller_labelled(self, obj: Dict[str, Any]) -> bool:
         meta = obj.get("metadata", {})
@@ -457,9 +472,10 @@ class Check:
         for kind in NAMESPACED_KINDS:
             for obj in self.listed(kind, ns):  # the list owner lookups read too
                 obj.setdefault("metadata", {}).setdefault("namespace", ns)
-                if not (self.chart_owned(obj) or self.vouched(obj, self.chart_owned)):
+                why = None if self.chart_owned(obj) else self.not_vouched(obj, self.chart_owned)
+                if why is not None:
                     self.findings.append(f"{ns}/{kind}/{obj['metadata']['name']} is neither the chart's nor vouched for "
-                                         "by an owner that exists and passes")
+                                         f"by an owner that exists and passes ({why})")
 
     def check_daemonsets(self) -> None:
         for ds in self.listed_all("daemonsets"):
@@ -467,10 +483,11 @@ class Check:
             if meta["namespace"] == self.args.namespace:
                 continue  # check_namespace's
             passes = lambda o: self.gke_controller_labelled(o) or self.chart_owned(o)  # noqa: E731
-            if passes(ds) or self.vouched(ds, passes):
+            why = None if passes(ds) else self.not_vouched(ds, passes)
+            if why is None:
                 continue
             self.findings.append(f"daemonset {meta['namespace']}/{meta['name']} is neither GKE's, the chart's nor "
-                                 "vouched for by an owner that exists and passes")
+                                 f"vouched for by an owner that exists and passes ({why})")
 
     @staticmethod
     def reaches_host(pod: Dict[str, Any]) -> Optional[str]:

@@ -841,6 +841,31 @@ class OwnerVouchesTest(_MismatchBase):
         code, c = check(cl)
         self.assertEqual((code, c.findings), (pc.EXIT_CLEAN, []))
 
+    def test_the_finding_names_the_owner_that_failed_and_why(self):
+        for case, owner, reason in (
+                ("no owner", None, "(it names no owner)"),
+                ("missing", {"kind": "Deployment", "name": "gone", "uid": "u-gone"},
+                 "(owner Deployment/gone doesn't exist in kubeagents-system with the uid named)"),
+                ("unknown kind", {"kind": "Node", "name": "n", "uid": "u-n"}, "(owner Node/n is not a kind that vouches)"),
+                ("no uid", {"kind": "Deployment", "name": "litellm", "uid": None},
+                 "(owner Deployment/litellm is named without a uid)"),
+                ("an owner that fails", {"kind": "Service", "name": "stray"},
+                 "(owner Service/stray doesn't pass: it names no owner)")):
+            with self.subTest(case=case):
+                cl = Cluster()
+                cl.namespaced["services"].append(labelled("stray"))
+                self._leftover(cl, owner)
+                code, c = check(cl)
+                hits = [f for f in c.findings if f.startswith("kubeagents-system/deployments/leftover ")]
+                self.assertEqual(len(hits), 1, c.findings)
+                self.assertTrue(hits[0].endswith(reason), hits[0])
+        cl = Cluster()
+        cl.daemonsets.append({"metadata": {"name": "sneaky", "namespace": "tools",
+                                           "ownerReferences": [{"kind": "Deployment", "name": "nope"}]}})
+        code, c = check(cl)
+        self.assertIn("daemonset tools/sneaky is neither GKE's, the chart's nor vouched for by an owner that exists and "
+                      "passes (owner Deployment/nope doesn't exist in tools with the uid named)", c.findings)
+
     def test_a_reference_without_a_uid_vouches_for_nothing(self):
         cl = Cluster()
         self._leftover(cl, {"kind": "Deployment", "name": pc.ANSWER_DEPLOYMENTS[0], "uid": None})
