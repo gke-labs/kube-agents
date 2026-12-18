@@ -449,7 +449,8 @@ def clear_spent_branch(repo: str, branch: str, spent: dict, in_the_way: str, bas
         raise ValueError(
             f"{spent_named}. This install's broker cannot yet say whether the "
             f"repository still holds the branch ({unserved.code}), so the name "
-            "may be in the way. Submit this one under a branch name the "
+            "may be in the way. Submit this one under a branch name under "
+            f"{vcs_client.AGENT_BRANCH_PREFIX} that the "
             "repository has not used, or retry once the credential proxy is "
             "updated."
         ) from unserved
@@ -488,7 +489,8 @@ def clear_spent_branch(repo: str, branch: str, spent: dict, in_the_way: str, bas
             f"{revision[:12]}, so a change cut fresh from '{base}' does not build "
             "on it and publishing it would be refused as BRANCH_DIVERGED; "
             f"deleting the spent branch was refused ({refused.code or 'error'}: "
-            f"{refused}). Submit this one under a branch name the repository has "
+            f"{refused}). Submit this one under a branch name under "
+            f"{vcs_client.AGENT_BRANCH_PREFIX} that the repository has "
             "not used: the derived name is a default, not a requirement."
         ) from refused
     if not (answer.get("branch") or {}).get("deleted"):
@@ -755,7 +757,7 @@ def handle_submit(args) -> int:
             "nothing here to submit. If it was closed, this branch is spent: "
             "publishing from a copy taken of it needs the proposal that is "
             "gone, and --base does not get past that. Run `prepare` again for "
-            "a branch name the repository has not used, remake the change "
+            f"a branch name under {vcs_client.AGENT_BRANCH_PREFIX} that the repository has not used, remake the change "
             "there and submit that."
         )
     if args.keep_description:

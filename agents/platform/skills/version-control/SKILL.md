@@ -150,7 +150,7 @@ copy you mean.** The refusal names the paths.
 ## Write
 
 ```bash
-python3 $V branch  fix/replicas
+python3 $V branch  platform-agent/raise-replicas
 # edit files under the path `clone` printed, then:
 python3 $V commit  inventory/clusters.yaml -m 'raise replicas to 5'
 python3 $V publish
@@ -198,10 +198,13 @@ python3 $V proposal comment 17 --body 'Rebased on main.'
   working copy has no remote on purpose, and the local git cannot speak the wire
   protocol in any case. Revisions go up through `publish` and come down through
   `clone`. Local git is for reading and committing, nothing else.
-- **Start a branch before you commit.** `clone` leaves you on the shared branch,
-  and publishing that branch is refused: revisions reach a repository through a
-  branch of your own and a proposal onto the shared one. `vcs.py branch <name>`
-  or `git switch -c <name>` (the local git) before the first commit.
+- **Start a branch under `platform-agent/` before you commit.** `clone` leaves
+  you on the shared branch, and publishing that branch is refused: revisions
+  reach a repository through a branch of your own and a proposal onto the
+  shared one. Name the branch `platform-agent/<change>`:
+  `vcs.py branch platform-agent/<change>` or
+  `git switch -c platform-agent/<change>` (the local git) before the first
+  commit. `publish` takes a branch under `platform-agent/` only.
 - **`publish` can be refused, and the refusal is the answer.**
   `NOT_FAST_FORWARD` and `BRANCH_DIVERGED` mean your revisions do not build on
   what the remote has; `BASE_MOVED` means the target branch was rewritten (or,
@@ -213,16 +216,18 @@ python3 $V proposal comment 17 --body 'Rebased on main.'
   `--branch` comes down on. An ordinary push to the target by
   somebody else is _not_ refused: your proposal simply opens with a base behind
   the tip, which is a rebase on the forge and not a problem here. Do not try to
-  force any of them. `BRANCH_DIVERGED` on a `platform-agent/` name whose last
+  force any of them. `BRANCH_OUTSIDE_NAMESPACE` means the branch name does not start with
+  `platform-agent/`: start a branch under `platform-agent/` from where you are
+  (`vcs.py branch platform-agent/<change>`) and publish that one. `BRANCH_DIVERGED` on a `platform-agent/` name whose last
   proposal was closed or squash-merged is a spent branch in the way:
   `remote-branch view` reads its revision and `remote-branch delete` clears it.
   That delete refuses with `BRANCH_NOT_OURS` (not under `platform-agent/`, or
   the closed proposal is not this install's, or it has carried a full page of
   proposals, too many to read, or an open proposal targets it), `OPEN_PROPOSAL`, `NOT_SPENT` (it holds revisions
-  no proposal carried); treat each as somebody's work — pick another name or
+  no proposal carried); treat each as somebody's work — pick another name under `platform-agent/` or
   report it. `DELETE_REFUSED` means the remote itself refuses
   the delete (a branch rule, a hook, or a credential without the right); it
-  answers every attempt alike, so pick another name or report it too. Never open and close a proposal on a branch to make
+  answers every attempt alike, so pick another name under `platform-agent/` or report it too. Never open and close a proposal on a branch to make
   it deletable: the delete reads that proposal as proof the branch is yours. `BRANCH_MOVED` means it moved since you read it:
   view it again, and delete only if it is still spent.
   `PROTECTED_BRANCH` is never yours to clear. `FORGE_CALL_FAILED` and

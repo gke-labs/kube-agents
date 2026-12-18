@@ -2633,7 +2633,7 @@ class VcsBroker:
             raise WorkspaceError(
                 f"{branch} is the branch this copy was cloned from, so this "
                 "publish would write to it directly. Publish a branch of your "
-                "own and open a proposal onto it.",
+                f"own under {AGENT_BRANCH_PREFIX} and open a proposal onto it.",
                 status=409,
                 code="CLONED_BRANCH",
             )
@@ -2650,7 +2650,7 @@ class VcsBroker:
             raise WorkspaceError(
                 f"branch and target are both {branch}, so this publish would "
                 "write to the branch it was cloned from. Publish a branch of "
-                "your own and open a proposal onto this one.",
+                f"your own under {AGENT_BRANCH_PREFIX} and open a proposal onto this one.",
                 status=409,
                 code="TARGET_IS_BRANCH",
             )
@@ -2691,7 +2691,7 @@ class VcsBroker:
             git(root, "remote", "add", "origin", bound.forge.clone_url(bound.repo))
             self._refuse_protected(
                 git, root, branch,
-                "Publish a branch of your own and open a proposal onto it.",
+                f"Publish a branch of your own under {AGENT_BRANCH_PREFIX} and open a proposal onto it.",
             )
             if advance:
                 # The waived refusal, checked against the forge rather than
@@ -3849,7 +3849,7 @@ class VcsBroker:
                 f"`advance` says {branch} is a proposal branch this copy was "
                 "cloned in order to add to, but no open proposal on this "
                 "repository has it as its source. Publish a branch of your own "
-                "and open a proposal onto it.",
+                f"under {AGENT_BRANCH_PREFIX} and open a proposal onto it.",
                 status=409,
                 code="CLONED_BRANCH",
             )
@@ -3895,7 +3895,7 @@ class VcsBroker:
                 f"cloned in order to add to, but the open proposal on it is "
                 f"{named}'s, not this install's ({viewer}). Adding to it moves "
                 "a branch whose proposal this install does not own. Publish a "
-                "branch of your own and open a proposal onto it.",
+                f"branch of your own under {AGENT_BRANCH_PREFIX} and open a proposal onto it.",
                 status=409,
                 code="CLONED_BRANCH",
             )

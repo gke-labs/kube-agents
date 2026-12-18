@@ -1200,6 +1200,10 @@ class RepositoryVerbTest(unittest.TestCase):
             )
         self.assertEqual(caught.exception.status, 409)
         self.assertEqual(caught.exception.fields.get("code"), "TARGET_IS_BRANCH")
+        self.assertIn(
+            "Publish a branch of your own under platform-agent/ and open a proposal onto this one.",
+            str(caught.exception),
+        )
         self.assertEqual(self.remote_tip("main"), answer["revision"])
         self.assertEqual(list(self.scratch.iterdir()), [])
 
@@ -1229,6 +1233,10 @@ class RepositoryVerbTest(unittest.TestCase):
             )
         self.assertEqual(caught.exception.status, 409)
         self.assertEqual(caught.exception.fields.get("code"), "PROTECTED_BRANCH")
+        self.assertIn(
+            "Publish a branch of your own under platform-agent/ and open a proposal onto it.",
+            str(caught.exception),
+        )
         self.assertEqual(self.remote_tip("main"), answer["revision"])
         self.assertEqual(list(self.scratch.iterdir()), [])
 
@@ -1339,6 +1347,10 @@ class RepositoryVerbTest(unittest.TestCase):
             )
         self.assertEqual(caught.exception.status, 409)
         self.assertEqual(caught.exception.fields.get("code"), "CLONED_BRANCH")
+        self.assertIn(
+            "Publish a branch of your own under platform-agent/ and open a proposal onto it.",
+            str(caught.exception),
+        )
 
     def test_publish_still_reaches_a_non_default_branch_of_the_callers_own(self):
         # The guard is about the default branch only; a topic branch that
@@ -1417,6 +1429,10 @@ class RepositoryVerbTest(unittest.TestCase):
                 }
             )
         self.assertEqual(caught.exception.fields.get("code"), "CLONED_BRANCH")
+        self.assertIn(
+            "Publish a branch of your own under platform-agent/ and open a proposal onto it.",
+            str(caught.exception),
+        )
         self.assertEqual(forge.listed[0]["source"], "release-1.2")
         self.assertEqual(self.remote_tip("release-1.2"), self.origin_head)
 
@@ -1484,6 +1500,10 @@ class RepositoryVerbTest(unittest.TestCase):
         self.assertEqual(caught.exception.fields.get("code"), "CLONED_BRANCH")
         self.assertIn("a-colleague", str(caught.exception))
         self.assertIn("kube-agents[bot]", str(caught.exception))
+        self.assertIn(
+            "Publish a branch of your own under platform-agent/ and open a proposal onto it.",
+            str(caught.exception),
+        )
         self.assertEqual(self.remote_tip("release-1.2"), self.origin_head)
 
     def test_advance_is_honoured_when_the_open_proposal_is_the_installs_own(self):

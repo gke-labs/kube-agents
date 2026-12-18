@@ -102,6 +102,11 @@ SNAPSHOT_TOO_LARGE = "SNAPSHOT_TOO_LARGE"
 SNAPSHOT_TOO_MANY_FILES = "SNAPSHOT_TOO_MANY_FILES"
 DESTINATION_NOT_EMPTY = "DESTINATION_NOT_EMPTY"
 
+# The namespace that the broker takes a `publish` under
+# (`vcs_broker.AGENT_BRANCH_PREFIX`; the broker is not importable here). The
+# refusal texts of this side name it, so that the next name is under it.
+AGENT_BRANCH_PREFIX = "platform-agent/"
+
 # The name a path component must never fold to: a `.git` written into the
 # sandbox is a repository config some later git would read.
 DOTGIT = ".git"
@@ -1712,7 +1717,8 @@ def publish(
         raise VcsError(
             f"you are on {branch}, which is the branch this copy was cloned "
             "from, so this would write to it directly. Make a branch of your "
-            "own with `vcs.py branch <name>` and publish that -- or, if you "
+            f"own under {AGENT_BRANCH_PREFIX} with `vcs.py branch {AGENT_BRANCH_PREFIX}<change>` "
+            "and publish that -- or, if you "
             "cloned this branch to add to the proposal already on it, say so "
             "with `--advance`."
         )

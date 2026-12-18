@@ -572,6 +572,7 @@ class SubmitSuggestionTestCase(unittest.TestCase):
             self.prepare(branch)
         self.assertIn("NOT_SPENT", str(caught.exception))
         self.assertIn("has not used", str(caught.exception))
+        self.assertIn("a branch name under platform-agent/ that the repository has not used", str(caught.exception))
         self.assertEqual(list(vcs_client.ROOT.glob("*/.git")), [])
         with self.assertRaises(vcs_client.VcsError):
             vcs_client.resolve_session("acme/infra", key=branch)
@@ -879,6 +880,7 @@ class SubmitSuggestionTestCase(unittest.TestCase):
             self.prepare(branch)
         self.assertIn("BROKER_ROUTE_UNSUPPORTED", str(caught.exception))
         self.assertIn("has not used", str(caught.exception))
+        self.assertIn("a branch name under platform-agent/ that the repository has not used", str(caught.exception))
         self.assertEqual(self.broker.payloads("branch-delete"), [])
 
     def test_a_repository_that_deletes_merged_branches_can_reuse_the_name(self):
@@ -1685,6 +1687,7 @@ class SubmitSuggestionTestCase(unittest.TestCase):
             self.run_subject("submit", "--branch", branch, "--title", "second", "--body", "two")
         said = str(caught.exception)
         self.assertIn("no proposal is open", said)
+        self.assertIn("a branch name under platform-agent/ that the repository has not used", said)
         self.assertNotIn("SECURITY REFUSAL", said)
         self.assertEqual(len(self.broker.payloads("proposal-create")), 1)
 
@@ -1806,6 +1809,9 @@ class SubmitSuggestionTestCase(unittest.TestCase):
         import vcs_broker
 
         self.assertEqual(submit_suggestion.DRAFT_NOT_MADE_CODE, vcs_broker.DRAFT_NOT_MADE_CODE)
+
+    def test_the_branch_prefix_of_the_client_is_the_brokers(self):
+        self.assertEqual(vcs_client.AGENT_BRANCH_PREFIX, vcs_broker.AGENT_BRANCH_PREFIX)
 
     def test_a_create_that_fails_for_another_reason_is_not_swallowed(self):
         prepared = self.prepare()

@@ -32,7 +32,7 @@ Every subcommand prints one JSON object on stdout.
     vcs.py clone https://github.com/acme/infra
     vcs.py log -n 20 -- inventory/clusters.yaml
     vcs.py annotate scripts/rotate-keys.sh
-    vcs.py branch fix/replicas
+    vcs.py branch platform-agent/raise-replicas
     vcs.py commit inventory/clusters.yaml -m 'raise replicas to 5'
     vcs.py publish
     vcs.py proposal create --title 'Raise replicas' --body 'Evening peak headroom.'
