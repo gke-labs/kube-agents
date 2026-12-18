@@ -862,7 +862,10 @@ the image pull; every later turn pays the harness start as before. On the sessio
 leader gateway keeps `A2A_WARM_SESSIONS` warm pods (`spec.harness.tuning.warmSessions`, default 1,
 0 off; the operator renders the variable only where the install resolves to the session route,
 so on platform no warm pod runs), at most
-the cap less one and fewer while live sessions fill the cap (`a2a/gateway/warm_pool.go`). A warm
+the cap less one and fewer while live sessions fill the cap (`a2a/gateway/warm_pool.go`). It
+sizes the pool in a pass every 30 seconds and in one queued as soon as a turn claims a warm pod,
+so the replacement starts then; claims that land while a pass runs queue one more pass, not one
+each, and a claim's pass holds the same cap, count and lease checks as the timer's. A warm
 pod is the session pod `Spawn` builds, created through the same CREATE-only path and admission
 policy, with no task or conversation annotation and an `a2a.kubeagents.dev/warm` mark. It has a
 freshly minted name, never one `TASKS` holds anything for (a minted name can repeat an earlier
