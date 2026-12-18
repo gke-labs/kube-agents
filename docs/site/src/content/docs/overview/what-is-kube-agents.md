@@ -18,21 +18,21 @@ Underneath all three goals is a single foundation: your team stays in control. k
 Connecting an LLM to Slack or Google Chat is easy. Keeping an operations agent safe and useful in production is hard for three reasons:
 
 - **Production safety.** One bad command can take down a cluster, and an automated agent can run it fast. kube-agents enforces wire-level read-only Kubernetes access with Secrets redacted. It runs commands in a credentialless shell sandbox and proposes every fix as a reviewed pull request.
-- **Keeping know-how current.** GKE APIs, release channels, and best practices change constantly. A home-built agent's prompts go stale unless a team maintains and tests them. kube-agents ships a curated [Skill catalog](/kube-agents/skills/) kept current in the open and tested against hands-on failure scenarios (`devops-bench`).
+- **Keeping know-how current.** GKE APIs, release channels, and best practices change constantly. A home-built agent's prompts go stale unless a team maintains and tests them. kube-agents ships a curated [Skill catalog](/skills/) kept current in the open and tested against hands-on failure scenarios (`devops-bench`).
 - **Accountability.** Engineers are accountable for production uptime. kube-agents never applies changes behind your back and attaches the exact reproducible read commands to every finding so your team can verify every claim.
 
 ## Urgent care vs. preventive fleet care
 
 Teams often ask why an always-on cluster agent matters when engineers already use IDE or CLI coding agents (such as Antigravity or Claude Code). Think of the two as **urgent care** and **preventive care**: they solve different halves of operations and work best together.
 
-| Dimension             | Coding agents (urgent care)                                                                     | kube-agents (preventive fleet care)                                                                                       |
-| :-------------------- | :---------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------ |
-| **When it runs**      | On-demand sessions triggered by an engineer for an incident, ticket, or feature; stops on exit. | 24/7 inside your cluster across scheduled [watchdogs](/kube-agents/reference/cron-jobs/), stall sweeps, and event triage. |
-| **State and memory**  | Scoped to the active branch, pasted logs, and current window.                                   | Longitudinal fleet record: standing audit ledgers, peer-cluster drift baselines, upgrade retros, and curated Git memory.  |
-| **Security boundary** | Usually runs with the engineer's workstation shell, local `kubeconfig`, and personal tokens.    | Isolated read-only Kubernetes proxy (Secrets redacted), credentialless sandbox, brokered tokens, and PR-only writes.      |
-| **Primary strength**  | Inner-loop code authoring, refactoring, and acute break-fix.                                    | Continuous GKE fleet checks backed by the [Skill catalog](/kube-agents/skills/) and `devops-bench` failure scenarios.     |
+| Dimension             | Coding agents (urgent care)                                                                     | kube-agents (preventive fleet care)                                                                                      |
+| :-------------------- | :---------------------------------------------------------------------------------------------- | :----------------------------------------------------------------------------------------------------------------------- |
+| **When it runs**      | On-demand sessions triggered by an engineer for an incident, ticket, or feature; stops on exit. | 24/7 inside your cluster across scheduled [watchdogs](/reference/cron-jobs/), stall sweeps, and event triage.            |
+| **State and memory**  | Scoped to the active branch, pasted logs, and current window.                                   | Longitudinal fleet record: standing audit ledgers, peer-cluster drift baselines, upgrade retros, and curated Git memory. |
+| **Security boundary** | Usually runs with the engineer's workstation shell, local `kubeconfig`, and personal tokens.    | Isolated read-only Kubernetes proxy (Secrets redacted), credentialless sandbox, brokered tokens, and PR-only writes.     |
+| **Primary strength**  | Inner-loop code authoring, refactoring, and acute break-fix.                                    | Continuous GKE fleet checks backed by the [Skill catalog](/skills/) and `devops-bench` failure scenarios.                |
 
-**Better together via MCP:** Engineers can keep using their preferred IDE or CLI coding agent and connect it to kube-agents' A2A MCP server (enabled by default; disable with `operator.mcpServer.enabled: false`). The MCP pod holds no forge credentials and operates within the install's read-only cluster and PR-only GitOps posture. See [Using kube-agents over MCP](/kube-agents/install/mcp/).
+**Better together via MCP:** Engineers can keep using their preferred IDE or CLI coding agent and connect it to kube-agents' A2A MCP server (enabled by default; disable with `operator.mcpServer.enabled: false`). The MCP pod holds no forge credentials and operates within the install's read-only cluster and PR-only GitOps posture. See [Using kube-agents over MCP](/install/mcp/).
 
 ## What installs on your cluster
 
@@ -45,8 +45,8 @@ kube-agents installs into a single `kubeagents-system` namespace and co-exists a
 
 ## Where to go next
 
-- [Architecture](/kube-agents/overview/architecture/) — request flows, pod topology, and deployment footprint.
-- [Models, cost, and BYOT](/kube-agents/overview/models-and-cost/) — supported model providers, prompt caching, and spend caps.
-- [Trust, security, and autonomy](/kube-agents/overview/trust-and-autonomy/) — read-only boundaries, `devops-bench` exams, three autonomy levels, and two-layer memory.
-- [A day with kube-agents](/kube-agents/overview/day-in-the-life/) — from hour-one scan to day-one audits and pull requests.
-- [Agent access to clusters that are not GKE](/kube-agents/reference/non-gke-clusters/) — what needs GKE or Google Cloud today when managing non-GKE clusters.
+- [Architecture](/overview/architecture/) — request flows, pod topology, and deployment footprint.
+- [Models, cost, and BYOT](/overview/models-and-cost/) — supported model providers, prompt caching, and spend caps.
+- [Trust, security, and autonomy](/overview/trust-and-autonomy/) — read-only boundaries, `devops-bench` exams, three autonomy levels, and two-layer memory.
+- [A day with kube-agents](/overview/day-in-the-life/) — from hour-one scan to day-one audits and pull requests.
+- [Agent access to clusters that are not GKE](/reference/non-gke-clusters/) — what needs GKE or Google Cloud today when managing non-GKE clusters.
