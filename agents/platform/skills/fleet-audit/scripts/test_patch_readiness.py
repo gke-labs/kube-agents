@@ -5492,6 +5492,28 @@ class MergeRecordsTest(SplitCase):
         [note] = [c for c in by_target(merged)["alpha/us-east1/quiet"]["candidates"] if c["check"] == "no-notifications"]
         self.assertNotIn(SplitFleet.TOPIC, note["excerpt"])
 
+    def test_an_excluded_cluster_merges_as_the_sweep_drops_it(self):
+        """--scope-exclude-clusters: the sweep drops the cluster from its
+        listing (`declared_scope.drop_excluded`), so it has no row at all; the
+        merge leaves out its target and record alike, and stamps nothing for it."""
+        lag = "alpha/us-central1/lag"
+        exclude = pr.fleet_scope_args.format_cluster_ref(*lag.split("/"))
+        pr.declared_scope.set("alpha,beta", None, exclude)
+        sweep = self.fleet.sweep()
+        sweep[pr.kcc_health.READ_STAMP_FIELD] = False
+        self.assertNotIn(lag, by_target(sweep))
+        # Whatever the child said, the one for lag included: it read lag unexcluded.
+        pr.declared_scope.set("alpha,beta", None)
+        results = self.fleet.results()
+        self.assertTrue(self.fleet.record(lag)["reporter_started"])
+        pr.declared_scope.set("alpha,beta", None, exclude)
+        with redirect_stderr(io.StringIO()):
+            merged = pr.merge_records(results)
+        self.assertEqual(by_target(merged), by_target(sweep))
+        self.assertEqual(manifest_delta.manifest_digest(merged), manifest_delta.manifest_digest(sweep))
+        self.assertNotIn(lag, by_target(merged))
+        self.assertFalse(self.last_run_path("alpha").exists() and "us-central1/lag" in json.loads(self.last_run_path("alpha").read_text()))
+
     def test_a_refused_override_is_the_sweep_s_error_manifest(self):
         pr.declared_scope.set("alpha,beta", None)
         sweep = self.fleet.sweep("gamma")

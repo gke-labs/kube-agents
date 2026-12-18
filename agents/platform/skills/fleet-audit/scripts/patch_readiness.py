@@ -3837,6 +3837,15 @@ def merge_records(results: list[tuple[str, str]], *, project: str | None = None,
         if outside and not error:
             log(f"WARNING: not merged, outside this run's projects: {', '.join(sorted(dict.fromkeys(outside)))}")
         results = [(t, text) for t, text in results if t.split(QUALIFIED_TARGET_SEPARATOR)[0] in projects]
+    if declared_scope.excluded_clusters:
+        # --scope-exclude-clusters: the sweep drops these from its listing
+        # before reading anything (`declared_scope.drop_excluded`), so they
+        # have no row; the merge leaves out their targets and records alike,
+        # and stamps nothing for them.
+        excluded = [t for t, _ in results if tuple(t.split(QUALIFIED_TARGET_SEPARATOR)) in declared_scope.excluded_clusters]
+        if excluded:
+            log(f"not merged, excluded by --scope-exclude-clusters: {', '.join(sorted(dict.fromkeys(excluded)))}")
+        results = [(t, text) for t, text in results if tuple(t.split(QUALIFIED_TARGET_SEPARATOR)) not in declared_scope.excluded_clusters]
     good, refused, targets = _read_results(results)
     entries: list[dict] = []
     for target in sorted(targets, key=_target_sort_key):
