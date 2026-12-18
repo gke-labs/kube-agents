@@ -76,6 +76,7 @@ func (p *cutProxy) pause()  { p.mu.Lock(); p.paused = true; p.mu.Unlock(); p.cut
 func (p *cutProxy) resume() { p.mu.Lock(); p.paused = false; p.mu.Unlock() }
 
 func TestHeldStopWhileReconnectingHandsBackAtOnce(t *testing.T) {
+	t.Parallel()
 	h, _ := newHeldHarness(t, "reconnstop")
 	h.ensure(1, time.Minute)
 	target := h.url[len("nats://"):]
@@ -158,6 +159,7 @@ func TestHeldStopWhileReconnectingHandsBackAtOnce(t *testing.T) {
 // The same, but the reconnect lands inside Stop's drain window, before the
 // server prunes the stopped pull's waiting request.
 func TestHeldStopJustBeforeAReconnectHandsBackAtOnce(t *testing.T) {
+	t.Parallel()
 	h, _ := newHeldHarness(t, "reconnfast")
 	h.ensure(1, time.Minute)
 	target := h.url[len("nats://"):]
@@ -268,6 +270,7 @@ func waitUnregistered(t *testing.T, c *Client, s *durableSub) {
 // A rebind that lands after Stop pulls a pending task on its fresh consume
 // context; the stopped branch must hand it back, not drop it.
 func TestHeldRebindAfterStopHandsBackTheInFlightTask(t *testing.T) {
+	t.Parallel()
 	h, first := newHeldHarness(t, "rebindback")
 	h.ensure(1, time.Minute)
 	second, err := Connect(h.ctx, h.url, WithName("second"))
@@ -329,6 +332,7 @@ func TestHeldRebindAfterStopHandsBackTheInFlightTask(t *testing.T) {
 // context, cancel the handlers only once it is drained, and the held task
 // must reach the next holder at once.
 func TestHeldRebindDuringStopDrainCancelsAfterTheNewContextDrains(t *testing.T) {
+	t.Parallel()
 	h, first := newHeldHarness(t, "rebinddrain")
 	h.ensure(1, time.Minute)
 	second, err := Connect(h.ctx, h.url, WithName("second"))

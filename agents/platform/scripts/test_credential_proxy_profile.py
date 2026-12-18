@@ -21,7 +21,9 @@ import os
 import re
 import select
 import socket
+import struct
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -2000,15 +2002,17 @@ class ProfileRouteTableTest(unittest.TestCase):
         # its handler (#3658), the version-control routes to the reads and the
         # permit-gated writes (#3993), the audit-report routes to the report
         # rules (#5619), the schedule tool's route to its fail-closed answer
-        # (schedule_tool), and the Cloud API relay to PROFILE_API_RELAY_RULES
-        # on the project of the task; every other route stays closed to the
-        # role.
+        # (schedule_tool), the Cloud API relay to PROFILE_API_RELAY_RULES
+        # on the project of the task, and the findings read routes to the
+        # findings read rule (findings_read_permitted); every other route
+        # stays closed to the role.
         reached = {
             "/v1/exec",
             credential_proxy.schedule_tool.SCHEDULE_ROUTE,
             credential_proxy.mcp_policy.MCP_RELAY_PREFIX,
             "/v1/vcs/",
             credential_proxy.AUDIT_REPORTS_PREFIX,
+            credential_proxy.FINDINGS_PREFIX,
             credential_proxy.API_RELAY_PREFIX,
         }
         for prefix, roles in credential_proxy.ROUTE_ROLES:
@@ -3894,9 +3898,15 @@ class ReportCredentialTest(unittest.TestCase):
         paths = broker_route_paths()
         self.assertIn("/v1/exec", paths)
         self.assertIn(credential_proxy.mcp_policy.MCP_RELAY_PREFIX + "x", paths)
+        self.assertIn(credential_proxy.FINDINGS_PREFIX, paths)
         for path in paths:
             for method in ("GET", "POST"):
                 if credential_proxy.report_credential_permits(method, path):
+                    continue
+                # The gate also lets a report credential pass on a findings
+                # read route, where the findings rule decides
+                # (test_findings_read_routes).
+                if credential_proxy.findings_read_permits(method, path):
                     continue
                 with self.subTest(method=method, path=path):
                     status, body = self.request(method, path)
@@ -3915,7 +3925,7 @@ class ReportCredentialTest(unittest.TestCase):
         # The mutant: a route added to the broker later, with no allowlist
         # entry, is refused to a report credential without any change here.
         for method, path in (
-            ("GET", "/v1/findings"),
+            ("GET", "/v1/findings/a-route-added-later"),
             ("POST", "/v1/findings"),
             ("GET", "/v1/a-route-added-later"),
             ("POST", "/v1/audit-reports"),
@@ -4567,14 +4577,17 @@ class UnattendedWriteForgeRulesTest(unittest.TestCase):
 
 
 class TaskKeysOnTheAuditRecordTest(unittest.TestCase):
-    """The task keys on the audit record of five broker routes that the profile role reaches (#6674).
+    """The task keys on the audit record of each broker route that the profile role reaches (#6674).
 
-    The sixth route of the role, the Cloud API relay, writes no task keys.
     Real fixture credentials through the real gate, end to end over HTTP. Each
     record of a request is read: the one before the decision, where the route
     writes one, and the verdict. This server has no version control and the
     schedule tool is off, so those two routes answer a fault and a refusal;
     ProfileVcsRouteTest and test_schedule_tool.py hold their other answers.
+    The Cloud API relay is off too, so a read that passes its checks answers a
+    fault; test_credential_proxy_profile_relay.py holds a forwarded read. The
+    rule of the findings read refuses each credential of this test;
+    test_findings_read_routes.py holds a relayed read.
     """
 
     _restore = staticmethod(ProfileRouteTest._restore)
@@ -4597,10 +4610,23 @@ class TaskKeysOnTheAuditRecordTest(unittest.TestCase):
              "params": {"name": "schedule", "arguments": {"action": "list"}}},
             "schedule",
         ),
+        "relay": (
+            "GET",
+            f"{credential_proxy.API_RELAY_PREFIX}monitoring.googleapis.com/v3/projects/{TARGET.project}/timeSeries",
+            {}, "gcp-api",
+        ),
+        "findings": ("GET", f"{credential_proxy.FINDINGS_PREFIX}/ranked", {}, "findings"),
     }
 
     def setUp(self):
         ProfileRouteTest.setUp(self)
+        self.addCleanup(
+            self._restore, "universe_domain", "universe_domain" in CredentialProxyHandler.__dict__,
+            CredentialProxyHandler.__dict__.get("universe_domain"),
+        )
+        # Not from the environment of the machine that runs the test: the
+        # relay's policy reads it.
+        CredentialProxyHandler.universe_domain = credential_proxy.credential_proxy_client.DEFAULT_UNIVERSE_DOMAIN
         self.audits = audit_records(self)
 
     def send(self, route, token, forged=False):
@@ -4638,11 +4664,12 @@ class TaskKeysOnTheAuditRecordTest(unittest.TestCase):
                     self.assertEqual(POD, audit["pod"])
 
     def test_each_record_of_a_request_has_the_keys(self):
-        # The exec route and the MCP relay write one record before the
-        # decision and one verdict; each other route writes its one line.
+        # The exec route, the MCP relay and the Cloud API relay write one
+        # record before the decision and one verdict; each other route writes
+        # its one line.
         expected = {
             "exec": ["started", "completed"], "vcs": ["failed"], "mcp": ["started", "failed"], "store": 1,
-            "schedule": ["blocked"],
+            "schedule": ["blocked"], "relay": ["started", "failed"], "findings": ["blocked"],
         }
         self.assertEqual(set(self.ROUTES), set(expected))
         for route, statuses in expected.items():
@@ -4678,7 +4705,7 @@ class TaskKeysOnTheAuditRecordTest(unittest.TestCase):
         CredentialProxyHandler.authenticator = _StubAuthenticator(
             credential_proxy.Principal(workload="system:serviceaccount:ns:agent", uid="u", role=credential_proxy.CALLER_ROLE_SHELL)
         )
-        for route in ("exec", "vcs", "store"):
+        for route in ("exec", "vcs", "store", "relay"):
             with self.subTest(route=route):
                 for audit in self.send(route, None):
                     self.assertEqual({}, task_keys_of(audit))
@@ -4738,6 +4765,258 @@ class TaskKeysOnTheAuditRecordTest(unittest.TestCase):
                     self.assertNotIn(case["token"], text)
         self.assertEqual([], self.audits.pairs)
         self.assertEqual([], self.executor.calls)
+
+
+class RoutePolicyRefusalRecordTest(unittest.TestCase):
+    """The audit record of a request that the route list of a verified credential refuses (#6674).
+
+    A report credential, a repository-read credential and a credential with a
+    namespace target, each through the real gate over HTTP, on a route that
+    its list does not hold. The refusal line carries the tool-execution audit
+    mapping: the tool `route-policy`, blocked, the rule of the list, and the
+    task keys of the credential.
+    """
+
+    _restore = staticmethod(ProfileRouteTest._restore)
+    set_gate = ProfileRouteTest.set_gate
+    retarget = NamespaceCredentialTest.retarget
+
+    # The credential kind: the class whose setUp admits it, its fixture, the
+    # rule of its route list, and the task keys that its record holds.
+    KINDS = {
+        "report": (
+            ReportCredentialTest, REPORT, credential_proxy.RULE_REPORT_CREDENTIAL_ROUTE,
+            {"task", "jti", "profile", "tier", "trigger", "triggerOrigin"},
+        ),
+        "repository-read": (
+            RepoReadCredentialTest, REPO_READ, credential_proxy.RULE_REPO_READ_CREDENTIAL_ROUTE,
+            {"task", "jti", "profile", "tier"},
+        ),
+        "namespace": (
+            NamespaceCredentialTest, VALID, credential_proxy.RULE_NAMESPACE_CREDENTIAL_ROUTE,
+            {"task", "jti", "profile", "tier"},
+        ),
+    }
+    # A route that none of the three lists holds, with text of the caller in its query.
+    REFUSED_REQUEST = ("POST", "/v1/exec?task=forged-task", {"argv": ["kubectl", "get", "pods"]})
+
+    def start(self, kind):
+        """Start the server that admits ``kind``'s credential; its fixture, its rule and its key names."""
+        admits, case, rule, keys = self.KINDS[kind]
+        admits.setUp(self)
+        self.audits = audit_records(self)
+        return case, rule, keys
+
+    def assert_one_record(self, kind):
+        case, rule, keys = self.start(kind)
+        method, path, payload = self.REFUSED_REQUEST
+        status = forged_request(self.server.server_port, method, path, case["token"], payload)
+        self.assertEqual(403, status)
+        audits = [audit for _, audit in self.audits.pairs]
+        self.assertEqual(1, len(audits), self.audits.pairs)
+        audit = audits[0]
+        self.assertEqual(
+            ("route-policy", "other", "blocked", rule),
+            (audit["tool"], audit["subcommand"], audit["status"], audit.get("rule")),
+        )
+        self.assertTrue(audit["request_id"])
+        # The keys of the verified credential, and nothing of the request.
+        self.assertEqual(keys, set(task_keys_of(audit)))
+        self.assertEqual(expected_task_keys(case), task_keys_of(audit))
+        self.assertNotIn("forged", json.dumps(audit).lower())
+        self.assertEqual([], self.executor.calls)
+        # The record is on the refusal line: one line, with the method and the path.
+        lines = [record for record in self.records if '"route-policy"' in record]
+        self.assertEqual(1, len(lines), self.records)
+        self.assertIn(f"method={method} path={path} ", lines[0])
+        self.assertNotIn(case["token"], "\n".join(self.records))
+
+    def test_a_report_credential_outside_its_routes_leaves_one_record(self):
+        self.assert_one_record("report")
+
+    def test_a_repository_read_credential_outside_its_routes_leaves_one_record(self):
+        self.assert_one_record("repository-read")
+
+    def test_a_credential_with_a_namespace_target_outside_its_route_leaves_one_record(self):
+        self.assert_one_record("namespace")
+
+    def test_a_request_that_the_list_holds_leaves_no_such_record(self):
+        # The route writes its own record; the list refused nothing.
+        requests = {
+            "report": ("GET", "/v1/audit-reports"),
+            "repository-read": ("POST", "/v1/vcs/proposal-list"),
+            "namespace": ("POST", DOCUMENTATION_RELAY),
+        }
+        for kind, (method, path) in requests.items():
+            with self.subTest(kind):
+                case, rule, _ = self.start(kind)
+                _, body = ReportCredentialTest.request(self, method, path, token=case["token"])
+                self.assertNotEqual(rule, body.get("rule"), body)
+                self.assertEqual([], [audit for _, audit in self.audits.pairs if audit["tool"] == "route-policy"])
+
+    def test_a_caller_with_no_task_credential_leaves_no_such_record(self):
+        # No credential, no list: the request goes on to its route.
+        self.start("report")
+        ReportCredentialTest.request(self, "POST", "/v1/exec", token=None)
+        self.assertEqual([], [audit for _, audit in self.audits.pairs if audit["tool"] == "route-policy"])
+
+
+# The read window of a stalled request in RequestBodyThatDoesNotArriveTest, and
+# the far backstop of its waits. The window holds the whole request, so it is
+# longer than a loaded runner needs to read a head that is already in the socket.
+STALL_WINDOW_SECONDS = 2.0
+STALL_BACKSTOP_SECONDS = 60
+STALL_POLL_SECONDS = 0.05
+ANNOUNCED_BODY_BYTES = 1000
+STALLED_LINE = "request stalled before its response "
+
+
+class RequestBodyThatDoesNotArriveTest(unittest.TestCase):
+    """A request of a profile task whose body stalls, or whose connection resets (#6674).
+
+    The MCP relay writes the verdict record of the request, and the line that
+    says that a request stalled names the task of the caller as its last word.
+    """
+
+    _restore = staticmethod(ProfileRouteTest._restore)
+    set_gate = ProfileRouteTest.set_gate
+
+    # The routes that read a body under the read window of the request.
+    ROUTES = {
+        "exec": "/v1/exec",
+        "schedule": credential_proxy.schedule_tool.SCHEDULE_ROUTE,
+        "mcp": DOCUMENTATION_RELAY,
+    }
+
+    def setUp(self):
+        ProfileRouteTest.setUp(self)
+        self.audits = audit_records(self)
+
+    def short_window(self):
+        """Give each request from now on the short read window."""
+        window = mock.patch.object(credential_proxy, "KEEPALIVE_IDLE_SECONDS", STALL_WINDOW_SECONDS)
+        window.start()
+        self.addCleanup(window.stop)
+
+    def head(self, path, token):
+        """The request line and the headers of a POST that announces a body, with no end of the head."""
+        lines = [
+            f"POST {path} HTTP/1.1", "Host: 127.0.0.1", "Content-Type: application/json",
+            f"Content-Length: {ANNOUNCED_BODY_BYTES}",
+        ]
+        if token is not None:
+            lines.append(f"{credential_proxy.TASK_CREDENTIAL_HEADER}: {token}")
+        return ("\r\n".join(lines) + "\r\n").encode("ascii")
+
+    def connect(self):
+        peer = socket.create_connection(("127.0.0.1", self.server.server_port), timeout=STALL_BACKSTOP_SECONDS)
+        self.addCleanup(peer.close)
+        return peer
+
+    def send_part(self, path, token):
+        """Send the head of a POST that announces a body, and the first bytes of that body; the open socket."""
+        peer = self.connect()
+        peer.sendall(self.head(path, token) + b'\r\n{"jsonrpc": ')
+        return peer
+
+    def wait_for(self, found, what):
+        deadline = time.monotonic() + STALL_BACKSTOP_SECONDS
+        while not found():
+            if time.monotonic() > deadline:
+                self.fail(f"{what} did not arrive: {self.records}")
+            time.sleep(STALL_POLL_SECONDS)
+        return found()
+
+    def stalled(self):
+        return [record for record in self.records if record.startswith(STALLED_LINE)]
+
+    def the_stalled_line(self, send):
+        """The one line that says that a request stalled, after ``send`` sent a part of a request."""
+        self.short_window()
+        del self.records[:]
+        send()
+        lines = self.wait_for(self.stalled, "the stalled line")
+        self.assertEqual(1, len(lines), self.records)
+        return lines[0]
+
+    def mcp_audits(self):
+        return [audit for _, audit in self.audits.pairs if audit["tool"] == "mcp"]
+
+    def test_the_stalled_line_names_the_task_of_the_caller(self):
+        task = SCHEDULED["claims"]["task"]
+        for route, path in self.ROUTES.items():
+            with self.subTest(route=route):
+                line = self.the_stalled_line(lambda: self.send_part(path, SCHEDULED["token"]))
+                # A log line alone: its last word is the task, and it has no mapping.
+                self.assertTrue(line.endswith(f" type=TimeoutError task={task} {{}}"), line)
+                self.assertNotIn(SCHEDULED["token"], "\n".join(self.records))
+
+    def test_the_stalled_line_of_a_caller_with_no_task_has_no_task(self):
+        for route, path in self.ROUTES.items():
+            with self.subTest(route=route):
+                line = self.the_stalled_line(lambda: self.send_part(path, None))
+                self.assertNotIn("task=", line)
+                self.assertTrue(line.endswith(" type=TimeoutError {}"), line)
+
+    def test_text_of_the_request_line_is_not_the_last_word_of_the_line(self):
+        # The request line is the caller's text. The task that the broker
+        # verified is the last word, and a caller with no task has none there.
+        path = f"{DOCUMENTATION_RELAY}?task=task-9"
+        line = self.the_stalled_line(lambda: self.send_part(path, None))
+        self.assertIn(f"requestline=POST {path} HTTP/1.1 ", line)
+        self.assertTrue(line.endswith(" type=TimeoutError {}"), line)
+        line = self.the_stalled_line(lambda: self.send_part(path, SCHEDULED["token"]))
+        self.assertTrue(line.endswith(f" type=TimeoutError task={SCHEDULED['claims']['task']} {{}}"), line)
+
+    def test_a_request_that_stalls_inside_its_head_has_no_task(self):
+        # The broker reads the task credential after the head is whole.
+        line = self.the_stalled_line(lambda: self.connect().sendall(self.head("/v1/exec", SCHEDULED["token"])))
+        self.assertNotIn("task=", line)
+
+    def test_a_later_request_of_the_connection_has_no_task_of_an_earlier_one(self):
+        # One write holds the whole first request, with the task credential,
+        # and the head of a second request with none, so no idle wait is
+        # between the two. The second request stalls inside its head.
+        body = json.dumps({"argv": ["kubectl", "get", "pods"]}).encode("utf-8")
+        first = "\r\n".join([
+            "POST /v1/exec HTTP/1.1", "Host: 127.0.0.1", "Content-Type: application/json",
+            f"Content-Length: {len(body)}", f"{credential_proxy.TASK_CREDENTIAL_HEADER}: {SCHEDULED['token']}",
+        ]).encode("ascii") + b"\r\n\r\n" + body
+        before = len(self.audits.pairs)
+        line = self.the_stalled_line(lambda: self.connect().sendall(first + self.head("/v1/exec", None)))
+        # The broker served the first request for the task, on the same connection.
+        served = [audit for _, audit in self.audits.pairs[before:] if task_keys_of(audit)]
+        self.assertTrue(served, self.audits.pairs)
+        self.assertEqual(expected_task_keys(SCHEDULED), task_keys_of(served[0]))
+        self.assertNotIn("task=", line)
+        self.assertTrue(line.endswith(" type=TimeoutError {}"), line)
+
+    def test_the_mcp_relay_writes_its_verdict_record_when_the_body_stalls(self):
+        # The stalled line follows the route's last record, so each record of
+        # the request is in the log when the line is.
+        for name, token, keys in (
+            ("a task", SCHEDULED["token"], expected_task_keys(SCHEDULED)),
+            ("no task credential", None, {}),
+        ):
+            with self.subTest(name):
+                before = len(self.audits.pairs)
+                self.the_stalled_line(lambda: self.send_part(DOCUMENTATION_RELAY, token))
+                audits = [audit for _, audit in self.audits.pairs[before:] if audit["tool"] == "mcp"]
+                self.assertEqual(["started", "abandoned"], [audit["status"] for audit in audits], self.audits.pairs)
+                self.assertEqual(1, len({audit["request_id"] for audit in audits}))
+                for audit in audits:
+                    self.assertEqual(keys, task_keys_of(audit))
+
+    def test_the_mcp_relay_writes_its_verdict_record_when_the_peer_resets(self):
+        # The default read window: it does not end inside this test.
+        peer = self.send_part(DOCUMENTATION_RELAY, SCHEDULED["token"])
+        self.wait_for(self.mcp_audits, "the started record")
+        # The peer resets the connection.
+        peer.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        peer.close()
+        audits = self.wait_for(lambda: self.mcp_audits()[1:], "the verdict record")
+        self.assertEqual(["abandoned"], [audit["status"] for audit in audits], self.audits.pairs)
+        self.assertEqual(expected_task_keys(SCHEDULED), task_keys_of(audits[0]))
 
 
 UNATTENDED = CASES["the unattended permit, a builtin schedule trigger with a stream"]

@@ -2300,11 +2300,15 @@ func a2aNATSConfigSecretName(agent *agentv1alpha1.PlatformAgent) string {
 // inject door renders. One name for all four: they exist together, go
 // together, and naming them apart would only make the teardown list harder to
 // read.
-func a2aInjectName(agent *agentv1alpha1.PlatformAgent) string { return agent.Name + "-a2a-inject" }
+func a2aInjectName(agent *agentv1alpha1.PlatformAgent) string {
+	return agentv1alpha1.A2AInjectName(agent.Name)
+}
 
 // a2aDoorName is the same four for the A2A door. Its own name, not the inject
 // door's, so each door's objects come and go with its own flag.
-func a2aDoorName(agent *agentv1alpha1.PlatformAgent) string { return agent.Name + "-a2a-door" }
+func a2aDoorName(agent *agentv1alpha1.PlatformAgent) string {
+	return agentv1alpha1.A2ADoorName(agent.Name)
+}
 
 // a2aGatewayNetpolName is the gateway's own fence, the one no door flag
 // decides: it comes and goes with the gateway Deployment
@@ -8793,11 +8797,16 @@ func (r *PlatformAgentReconciler) reconcileA2ANetworkFences(ctx context.Context,
 	// be a window in which deleting the fence sticks. Keyed on the
 	// dispatcher's Deployment, read from the cache (an Owns() kind); on the
 	// first render it is absent here and reconcileA2ADispatcherHolding writes
-	// the fence ahead of the Deployment, only when this pass did not.
-	if err := r.Get(ctx, types.NamespacedName{Name: a2aDispatcherName(agent), Namespace: agent.Namespace}, &appsv1.Deployment{}); err == nil {
+	// the fence ahead of the Deployment, only when this pass did not. Only a
+	// dispatcher this agent controls, as for the gateway: fencing a Deployment
+	// of this name another agent controls would confine its pods with this
+	// one's dispatcher policy.
+	dispatcherDep := &appsv1.Deployment{}
+	switch err := r.Get(ctx, types.NamespacedName{Name: a2aDispatcherName(agent), Namespace: agent.Namespace}, dispatcherDep); {
+	case err == nil && metav1.IsControlledBy(dispatcherDep, agent):
 		fences = append(fences, buildA2ADispatcherNetworkPolicy(agent))
 		dispatcherFenced = true
-	} else if !errors.IsNotFound(err) {
+	case err != nil && !errors.IsNotFound(err):
 		return false, false, false, err
 	}
 	for _, np := range fences {

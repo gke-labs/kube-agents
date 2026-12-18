@@ -1,0 +1,17 @@
+# Third-party license files embedded inside reachable uv workspace crates
+# (which have no `source` field in Cargo.lock and therefore are not fetched by
+# cargo_notices.py). Fetched at the installed uv release tag in
+# deploy/docker/Dockerfile and verified against these pinned SHA-256 digests
+# (matching uv 0.13.13; bump alongside UV_CARGO_LOCK_SHA256 if upstream changes).
+#
+#   <sha256> <repo-relative-path> <dest-relative-path-under-/usr/share/licenses/uv/workspace/>
+
+b40930bbcf80744c86c46a12bc9da056641d722716c378f5659b9e555ef833e1 crates/uv-build-frontend/src/pipreqs/LICENSE uv-build-frontend/pipreqs/LICENSE
+b1cf7d681f2b87b1f8b34bb672407d408f4c53a22c7145e7b126dc13816b0231 crates/uv-extract/src/vendor/LICENSE uv-extract/vendor/LICENSE
+cd34bce7d85e332b01956deffe29ee74bfb2c02eccf0ee67ff48aaaafb507df1 crates/uv-netrc/LICENSE uv-netrc/LICENSE
+a6cba85bc92e0cff7a450b1d873c0eaa2e9fc96bf472df0247a26bec77bf3ff9 crates/uv-pep440/License-Apache uv-pep440/License-Apache
+349881bddbe385d3febd5ab50e36ea781aefee73bda4b0610918fe73fda29322 crates/uv-pep440/License-BSD uv-pep440/License-BSD
+a6cba85bc92e0cff7a450b1d873c0eaa2e9fc96bf472df0247a26bec77bf3ff9 crates/uv-pep508/License-Apache uv-pep508/License-Apache
+349881bddbe385d3febd5ab50e36ea781aefee73bda4b0610918fe73fda29322 crates/uv-pep508/License-BSD uv-pep508/License-BSD
+0d542e0c8804e39aa7f37eb00da5a762149dc682d7829451287e11b938e94594 crates/uv-python-interpreter/python/packaging/LICENSE.APACHE uv-python-interpreter/packaging/LICENSE.APACHE
+b70e7e9b742f1cc6f948b34c16aa39ffece94196364bc88ff0d2180f0028fac5 crates/uv-python-interpreter/python/packaging/LICENSE.BSD uv-python-interpreter/packaging/LICENSE.BSD

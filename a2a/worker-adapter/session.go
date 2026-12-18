@@ -542,12 +542,13 @@ func (w *taskWatcher) take(msg jetstream.Msg) (*lib.Envelope, uint64, bool, erro
 	// the gateway can publish here, so this is a protocol error, surfaced
 	// and skipped, like a to/addressee mismatch.
 	if msg.Subject() != lib.TaskInSubject(w.addr, env.TaskID) {
-		w.log.Error("task watcher skipping a submission whose task id disagrees with its subject",
+		w.subjectLog(msg.Subject()).Error("task watcher skipping a submission whose task id disagrees with its subject",
 			"subject", msg.Subject(), logKeyOtherTask, env.TaskID)
 		return nil, 0, false, nil
 	}
 	if env.To != nil && env.To.Session != w.addr {
-		w.log.Error("task watcher skipping a to/addressee mismatch", "subject", msg.Subject(), "to", env.To.Session)
+		// The envelope's task id is the subject's here.
+		withEnvelopeKeys(w.subjectLog(msg.Subject()), env).Error("task watcher skipping a to/addressee mismatch", "subject", msg.Subject(), "to", env.To.Session)
 		return nil, 0, false, nil
 	}
 	w.handled[env.TaskID] = true
@@ -558,6 +559,17 @@ func (w *taskWatcher) take(msg jetstream.Msg) (*lib.Envelope, uint64, bool, erro
 	return env, seq, true, nil
 }
 
+// subjectLog is the watcher's logger with the id of the task that subject
+// names, for a line about one message on that subject. The watcher holds no
+// envelope that it can trust there, so the logger has no key of one. A
+// subject that names no task gives the watcher's own logger.
+func (w *taskWatcher) subjectLog(subject string) *slog.Logger {
+	if _, taskID, _, ok := lib.ParseTaskSubject(subject); ok {
+		return withTaskKey(w.log, taskID)
+	}
+	return w.log
+}
+
 // unreadable decides a message take cannot read. On a task this pod has run
 // it is a late steer or cancel, skipped. Otherwise it may be a new task's
 // submission, and the next message on its subject could be a steer that
@@ -566,7 +578,7 @@ func (w *taskWatcher) take(msg jetstream.Msg) (*lib.Envelope, uint64, bool, erro
 func (w *taskWatcher) unreadable(subject, what string, cause error) error {
 	_, taskID, _, ok := lib.ParseTaskSubject(subject)
 	if ok && w.handled[taskID] {
-		w.log.Error("task watcher skipping "+what+" for a task it has run", "subject", subject, "err", cause)
+		w.subjectLog(subject).Error("task watcher skipping "+what+" for a task it has run", "subject", subject, "err", cause)
 		return nil
 	}
 	if ok {

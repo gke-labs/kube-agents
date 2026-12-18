@@ -1,0 +1,12 @@
+[
+  {
+    "address": "module.gke_cluster.terraform_data.create_after",
+    "why": "the host cluster's ordering gate: it holds only the ids of the ingress resources and talks to no API, and it is updated in place whenever a listed ingress resource is created",
+    "standing": true
+  },
+  {
+    "address": "module.drift_pubsub[0].google_logging_project_sink.drift_audit",
+    "why": "the drift audit sink: an in-place update brings it to what main defines, which is how a filter change on main reaches the pool",
+    "standing": true
+  }
+]
