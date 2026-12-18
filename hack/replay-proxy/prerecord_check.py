@@ -17,8 +17,21 @@ and exits 1 when anything on it isn't what main declared or what GKE manages:
   GKE add-on manager's label with its Service in a GKE namespace);
 - kube-dns carries no stubDomains or upstreamNameservers;
 - the agent namespace holds no Service, EndpointSlice, NetworkPolicy, workload
-  or bare Pod the chart doesn't label or something else doesn't own;
-- every DaemonSet outside it is GKE's or owned;
+  or bare Pod the chart doesn't label or that no owner vouches for. An owner
+  vouches only when it exists, is of a kind this check knows (OWNER_RESOURCES),
+  has the uid the reference names, and itself passes: the chart labels it, or
+  an owner of its own vouches for it, within MAX_OWNER_HOPS (#10391);
+- every DaemonSet outside it is GKE's, the chart's, or vouched for the same way;
+- no controller outside it (Deployment, ReplicaSet, StatefulSet, DaemonSet, Job
+  or CronJob) has a pod template that reaches the host, by the rule for pods
+  below, unless the chart labels it or, in GKE's namespaces, GKE manages it: it
+  carries the add-on manager's label in Reconcile mode (the add-on manager puts
+  a changed template back), or it runs only GKE's images and its owner chain
+  reaches a controller with GKE's label. A controller with no pod yet (scaled to
+  zero, a CronJob that hasn't fired, a DaemonSet that matches no node) can start
+  one during the run (#10392). Every controller's own template is read; a
+  ReplicaSet or Job whose Deployment or CronJob (matched by name and uid) is
+  reported too is left to that owner, so one leftover is one finding;
 - no pod outside it, whatever controls it, runs with the host's network, PID
   or IPC namespace, a hostPath volume, privileged, or with a capability that
   reaches other pods' traffic (ephemeral containers included), unless the
@@ -57,7 +70,7 @@ under "advisory" and printed as ADVISORY, and do not change the exit code. A
 timeout, inside a check or between two, counts as unread whatever `--enforce`
 says: a check that could not run is not a pass. With
 neither, every check runs and counts, as on the nightly. The re-record
-enforces seven after its deploy and runs check_iam, report-only, before it
+enforces eight after its deploy and runs check_iam, report-only, before it
 claims: a grant is reach during the run, the live tampering this never
 defended against, not state on the answer path. REPLAY_PRECLAIM_CHECKS in
 hack/ci-env.sh says why for each
@@ -92,7 +105,7 @@ EXIT_UNREAD = 2
 # The checks by name, in the order they run: the names `--checks` and `--enforce` take.
 CHECK_NAMES = (
     "check_webhooks", "check_kube_dns", "check_namespace", "check_daemonsets",
-    "check_host_pods", "check_dns_zones", "check_iam", "check_answer_path",
+    "check_host_pods", "check_controller_templates", "check_dns_zones", "check_iam", "check_answer_path",
 )
 CHECK_ALL = "all"
 CHECK_NONE = "none"
@@ -137,6 +150,31 @@ MAX_OWNER_HOPS = 8
 # The controllers a pod's owner chain is followed through, by kind.
 OWNER_KINDS = {"ReplicaSet": "replicasets", "Deployment": "deployments", "DaemonSet": "daemonsets",
                "StatefulSet": "statefulsets", "Job": "jobs", "CronJob": "cronjobs"}
+# Every owner kind an ownerReference may name and still vouch for an object
+# (#10391), by kind: the resource kubectl lists it as. All are namespaced, so an
+# owner is looked up in the object's own namespace. The operator stamps its
+# objects with the PlatformAgent as owner (and the litellm Deployment for its
+# NetworkPolicy); its other custom resources are listed in case it starts owning
+# objects through them. A kind not here, a cluster scoped one such as a
+# Namespace or a Node included, vouches for nothing.
+CR_GROUP = "kubeagents.x-k8s.io"
+OWNER_RESOURCES = {
+    **OWNER_KINDS, "Service": "services", "Pod": "pods",
+    **{k: f"{r}.{CR_GROUP}" for k, r in (
+        ("PlatformAgent", "platformagents"), ("AgentProfile", "agentprofiles"),
+        ("AgentSchedule", "agentschedules"), ("AgentPlugin", "agentplugins"),
+        ("DispatchJobTemplate", "dispatchjobtemplates"), ("ScheduleRunners", "schedulerunners"),
+        ("TeamBinding", "teambindings"), ("Tier", "tiers"))},
+}
+# The controllers whose pod templates check_controller_templates reads, and
+# where each keeps its template.
+TEMPLATE_CONTROLLERS = ("deployments", "replicasets", "statefulsets", "daemonsets", "jobs", "cronjobs")
+# The owner whose template a controller's comes from, by resource: when both are
+# reported, the owned one is left out (check_controller_templates).
+TEMPLATE_PARENT = {"replicasets": "Deployment", "jobs": "CronJob"}
+# The add-on manager's mode in which it reconciles the object back to GKE's
+# manifest, template included; EnsureExists only creates it.
+GKE_ADDON_RECONCILE = "Reconcile"
 # Capabilities that let a pod reach other pods' traffic or processes.
 HOST_REACHING_CAPABILITIES = frozenset({"NET_ADMIN", "NET_RAW", "SYS_ADMIN", "SYS_PTRACE", "ALL"})
 
@@ -308,6 +346,8 @@ class Check:
         self.ignored_iam: List[str] = []
         self.advisory: List[str] = []
         self._labelled_namespaces: Optional[set] = None
+        # (resource, namespace) -> the items there, read once each (owner lookups).
+        self._listed: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
 
     # --- reads -------------------------------------------------------------
     def kubectl_raw(self, *argv: str, namespace: Optional[str] = None, stdin: Optional[str] = None) -> str:
@@ -360,9 +400,57 @@ class Check:
         return GKE_ADDON_LABEL in labels and all(
             self.gke_namespace((c.get("service") or {}).get("namespace") or "") for c in configs)
 
-    @staticmethod
-    def owned(obj: Dict[str, Any]) -> bool:
-        return bool(obj.get("metadata", {}).get("ownerReferences"))
+    def listed_all(self, resource: str) -> List[Dict[str, Any]]:
+        """A resource across all namespaces, read once."""
+        key = (resource, "*")
+        if key not in self._listed:
+            self._listed[key] = self.items(resource, all_namespaces=True)
+        return self._listed[key]
+
+    def listed(self, resource: str, namespace: str) -> List[Dict[str, Any]]:
+        """A resource in one namespace, read once (or taken from listed_all's read)."""
+        key = (resource, namespace)
+        if key not in self._listed:
+            if (resource, "*") in self._listed:
+                self._listed[key] = [o for o in self._listed[(resource, "*")]
+                                     if o.get("metadata", {}).get("namespace") == namespace]
+            else:
+                self._listed[key] = self.items(resource, namespace=namespace)
+        return self._listed[key]
+
+    def resolve_owner(self, ref: Dict[str, Any], namespace: str) -> Optional[Dict[str, Any]]:
+        """The object an ownerReference names, if it exists in this namespace,
+        is of a kind in OWNER_RESOURCES, and has the uid the reference names (a
+        reference without one names nothing; the API server requires it)."""
+        resource = OWNER_RESOURCES.get(ref.get("kind", ""))
+        if not resource or not ref.get("name") or not ref.get("uid"):
+            return None
+        for obj in self.listed(resource, namespace):
+            meta = obj.get("metadata", {})
+            if meta.get("name") == ref["name"] and meta.get("uid") == ref["uid"]:
+                return obj
+        return None
+
+    def vouched(self, obj: Dict[str, Any], passes: Callable[[Dict[str, Any]], bool], hops: int = MAX_OWNER_HOPS) -> bool:
+        """Whether obj's owners vouch for it (#10391): it names at least one
+        owner, and every owner it names resolves (resolve_owner) and either
+        passes on its own (passes) or is vouched for in turn, within hops."""
+        refs = obj.get("metadata", {}).get("ownerReferences") or []
+        if not refs or hops <= 0:
+            return False
+        namespace = obj.get("metadata", {}).get("namespace") or self.args.namespace
+        for ref in refs:
+            owner = self.resolve_owner(ref, namespace)
+            if owner is None:
+                return False
+            owner.setdefault("metadata", {}).setdefault("namespace", namespace)
+            if not (passes(owner) or self.vouched(owner, passes, hops - 1)):
+                return False
+        return True
+
+    def gke_controller_labelled(self, obj: Dict[str, Any]) -> bool:
+        meta = obj.get("metadata", {})
+        return GKE_ADDON_LABEL in (meta.get("labels") or {}) and self.gke_namespace(meta.get("namespace", ""))
 
     # --- checks ------------------------------------------------------------
     def check_webhooks(self) -> None:
@@ -386,19 +474,22 @@ class Check:
     def check_namespace(self) -> None:
         ns = self.args.namespace
         for kind in NAMESPACED_KINDS:
-            for obj in self.items(kind, namespace=ns):
-                if not (self.chart_owned(obj) or self.owned(obj)):
-                    self.findings.append(f"{ns}/{kind}/{obj['metadata']['name']} is neither the chart's nor owned")
+            for obj in self.listed(kind, ns):  # the list owner lookups read too
+                obj.setdefault("metadata", {}).setdefault("namespace", ns)
+                if not (self.chart_owned(obj) or self.vouched(obj, self.chart_owned)):
+                    self.findings.append(f"{ns}/{kind}/{obj['metadata']['name']} is neither the chart's nor vouched for "
+                                         "by an owner that exists and passes")
 
     def check_daemonsets(self) -> None:
-        for ds in self.items("daemonsets", all_namespaces=True):
+        for ds in self.listed_all("daemonsets"):
             meta = ds["metadata"]
             if meta["namespace"] == self.args.namespace:
                 continue  # check_namespace's
-            gke = GKE_ADDON_LABEL in (meta.get("labels") or {}) and self.gke_namespace(meta["namespace"])
-            if gke or self.chart_owned(ds) or self.owned(ds):
+            passes = lambda o: self.gke_controller_labelled(o) or self.chart_owned(o)  # noqa: E731
+            if passes(ds) or self.vouched(ds, passes):
                 continue
-            self.findings.append(f"daemonset {meta['namespace']}/{meta['name']} is neither GKE's, the chart's nor owned")
+            self.findings.append(f"daemonset {meta['namespace']}/{meta['name']} is neither GKE's, the chart's nor "
+                                 "vouched for by an owner that exists and passes")
 
     @staticmethod
     def reaches_host(pod: Dict[str, Any]) -> Optional[str]:
@@ -469,10 +560,13 @@ class Check:
         for _ in range(MAX_OWNER_HOPS):  # bounded, so a looping chain ends
             if not refs:
                 return False
-            ref = refs[0]
-            owner = owners.get((OWNER_KINDS.get(ref.get("kind", ""), ""), meta["namespace"], ref.get("name", "")))
-            if owner is None:
+            # Every owner named must exist with the uid the reference names;
+            # the chain is followed through the first.
+            found = [owners.get((OWNER_KINDS.get(r.get("kind", ""), ""), meta["namespace"], r.get("name", "")))
+                     for r in refs]
+            if any(o is None or not r.get("uid") or o.get("uid") != r["uid"] for o, r in zip(found, refs)):
                 return False
+            owner = found[0]
             if GKE_ADDON_LABEL in (owner.get("labels") or {}):
                 # A controller with GKE's label still runs only GKE's images;
                 # a container added to its template is not GKE's.
@@ -499,12 +593,64 @@ class Check:
                 if owners is None:  # read once, only when a GKE pod reaches the host
                     owners = {(kind, o["metadata"].get("namespace", ""), o["metadata"]["name"]): o["metadata"]
                               for kind in set(OWNER_KINDS.values())
-                              for o in self.items(kind, all_namespaces=True)}
+                              for o in self.listed_all(kind)}
                 if not self.gke_managed(pod, owners):
                     self.findings.append(f"pod {meta['namespace']}/{meta['name']} in a GKE namespace runs with {how} "
                                          "and GKE doesn't manage it")
             elif not self.chart_owned(pod):
                 self.findings.append(f"pod {meta['namespace']}/{meta['name']} runs with {how}")
+
+    @staticmethod
+    def pod_template(obj: Dict[str, Any]) -> Dict[str, Any]:
+        """A controller's pod template, as a pod (metadata and spec)."""
+        spec = obj.get("spec") or {}
+        if "jobTemplate" in spec:
+            spec = ((spec.get("jobTemplate") or {}).get("spec")) or {}
+        return spec.get("template") or {}
+
+    def check_controller_templates(self) -> None:
+        """Controllers outside the agent namespace whose pod template reaches the
+        host, with a pod or not yet (#10392). Judged as check_host_pods judges a
+        pod, with one difference in GKE's namespaces: a controller carrying the
+        add-on manager's label in Reconcile mode is GKE's whatever its images
+        (GKE ships a few add-ons whose templates name images outside its
+        registries, which the add-on manager would put back if changed). Every
+        controller's own template is judged, owned or not; a ReplicaSet or Job
+        is left out only when its Deployment or CronJob, matched by name and
+        uid, is reported too (TEMPLATE_PARENT)."""
+        owners = {(kind, o["metadata"].get("namespace", ""), o["metadata"]["name"]): o["metadata"]
+                  for kind in set(OWNER_KINDS.values()) for o in self.listed_all(kind)}
+        reported: Dict[Tuple[str, str, str], Tuple[Dict[str, Any], str]] = {}
+        for kind in TEMPLATE_CONTROLLERS:
+            for obj in self.listed_all(kind):
+                meta = obj["metadata"]
+                ns = meta.get("namespace", "")
+                if ns == self.args.namespace:
+                    continue  # check_namespace's
+                template = self.pod_template(obj)
+                how = self.reaches_host(template)
+                if not how or self.chart_owned(obj):
+                    continue
+                if not self.gke_namespace(ns):
+                    reported[(kind, ns, meta["name"])] = (obj, f"{kind} {ns}/{meta['name']} has a pod template with {how}")
+                    continue
+                if (meta.get("labels") or {}).get(GKE_ADDON_LABEL) == GKE_ADDON_RECONCILE:
+                    continue
+                owner_kind = next(k for k, r in OWNER_KINDS.items() if r == kind)
+                as_pod = {"metadata": {"namespace": ns, "ownerReferences": [
+                    {"kind": owner_kind, "name": meta["name"], "uid": meta.get("uid")}]},
+                          "spec": template.get("spec") or {}}
+                if not self.gke_managed(as_pod, owners):
+                    reported[(kind, ns, meta["name"])] = (
+                        obj, f"{kind} {ns}/{meta['name']} in a GKE namespace has a pod template with {how} "
+                             "and GKE doesn't manage it")
+        for (kind, ns, _), (obj, finding) in reported.items():
+            parent_kind = TEMPLATE_PARENT.get(kind)
+            parents = [self.resolve_owner(r, ns) for r in obj["metadata"].get("ownerReferences") or []
+                       if parent_kind and r.get("kind") == parent_kind]
+            if any(p is not None and (OWNER_KINDS[parent_kind], ns, p["metadata"]["name"]) in reported for p in parents):
+                continue  # one leftover, one finding: its owner's
+            self.findings.append(finding)
 
     def check_dns_zones(self) -> None:
         cmd = [self.args.gcloud, "dns", "managed-zones", "list", "--project", self.args.project, "--format=value(name)"]
@@ -612,7 +758,7 @@ class Check:
             if decl is None or live["spec"].get("selector") != decl["spec"].get("selector") or ports(live) != ports(decl):
                 self.findings.append(f"{ns}/service/{name} differs from the release's manifest")
         pods_by_deploy: Dict[str, List[Dict[str, Any]]] = {}
-        replicasets = {rs["metadata"]["name"]: rs for rs in self.items("replicasets", namespace=ns)}
+        replicasets = {rs["metadata"]["name"]: rs for rs in self.listed("replicasets", ns)}
         for pod in self.items("pods", namespace=ns):
             for ref in pod["metadata"].get("ownerReferences") or []:
                 rs = replicasets.get(ref.get("name")) if ref.get("kind") == "ReplicaSet" else None

@@ -596,13 +596,15 @@ readonly REPLAY_PRERECORD_REPORT="replay-prerecord-check.json"
 # redirect the in-cluster name the proxy reaches LiteLLM by, over plain HTTP),
 # the agent namespace, host-reaching pods and DaemonSets (sit beside or under
 # the proxy's traffic and process; a DaemonSet that matches no node yet has no
-# pod for check_host_pods to read, but gets one on the next node), and the
-# answer path itself. Before it claims it runs the one that can't, report-only
+# pod for check_host_pods to read, but gets one on the next node), controllers
+# whose pod template reaches the host (a Deployment at zero replicas or a
+# CronJob that hasn't fired starts such a pod during the run), and the answer
+# path itself. Before it claims it runs the one that can't, report-only
 # (replay_preclaim_check, hack/ci-replay-preclaim-check.sh): an IAM grant is
 # reach during the run, the live tampering the check never defended against,
 # not state on the answer path.
 readonly REPLAY_PRECLAIM_CHECKS="check_iam"
-readonly REPLAY_RERECORD_POSTDEPLOY_CHECKS="check_webhooks,check_kube_dns,check_namespace,check_daemonsets,check_host_pods,check_dns_zones,check_answer_path"
+readonly REPLAY_RERECORD_POSTDEPLOY_CHECKS="check_webhooks,check_kube_dns,check_namespace,check_daemonsets,check_host_pods,check_controller_templates,check_dns_zones,check_answer_path"
 readonly REPLAY_PRECLAIM_REPORT="replay-preclaim-check.json"
 # A pool project's check takes about half a minute; the cap keeps a hung read
 # off the shard's critical path.

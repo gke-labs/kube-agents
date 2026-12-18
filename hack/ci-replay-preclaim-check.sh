@@ -5,7 +5,7 @@
 # leftovers can't change a recorded answer (REPLAY_PRECLAIM_CHECKS: IAM),
 # report-only. Exits non-zero only when the check could not run, so the periodic releases its lease without a
 # claim; a finding never stops the tick. A timeout is a check that could not
-# run, so it stops the tick too. The other seven are enforced after the deploy
+# run, so it stops the tick too. The other eight are enforced after the deploy
 # (ci-env.sh, _replay_prerecord_check).
 set -euo pipefail
 
