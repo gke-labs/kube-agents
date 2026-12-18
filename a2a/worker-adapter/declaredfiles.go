@@ -13,6 +13,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
+	"github.com/gke-labs/kube-agents/a2a/lib/persona"
 )
 
 // Declared-part files (#10284). Some data parts the gateway puts on a
@@ -265,4 +266,61 @@ func withDeclaredEnv(entries []declaredFile, base, files []string) []string {
 		return slices.ContainsFunc(entries, func(e declaredFile) bool { return e.env == name })
 	})
 	return append(out, files...)
+}
+
+// declaredFileProfiles are the profiles whose turns may hand their tool
+// children a declared file: the shipped fleet-audit profiles, whose MCP
+// servers are all the worker's own. The name is the AgentProfile's, as the
+// operator renders it into the pod (PROFILE), not anything a task or the
+// model says. A user can still make an AgentProfile of the same name, so a
+// turn must also run only shipped MCP servers (declaredFileShippedMCPServers).
+var declaredFileProfiles = map[string]bool{"fleet-audit": true, "fleet-audit-project": true}
+
+// declaredFileShippedMCPServers are the MCP servers, by name, that the image
+// ships and a turn may run while its tool children get a declared file: the
+// worker's own delegate server (persona.ReservedServer, which no persona may
+// declare). A turn with any other server, a broker relay to an external
+// server included, gets none.
+var declaredFileShippedMCPServers = []string{persona.ReservedServer}
+
+// delegatesWithTargets reports whether ds, the turn's delegate server as
+// turnDelegateServer built it, is there and carries the submission's
+// delegateTargets: the turn delegates.
+func delegatesWithTargets(ds *persona.MCPServer) bool {
+	return ds != nil && ds.Env[EnvDelegateTargets] != ""
+}
+
+// declaredToolChildrenRefusal is why a turn's tool children get no declared
+// file, or "" when they may: the turn delegates (delegatesWithTargets), its
+// profile is in declaredFileProfiles, and every MCP server it runs (the
+// persona's, then the delegate server, as coreAgentTurnMCP lists them) is a
+// shipped one, each named once.
+func declaredToolChildrenRefusal(profile string, ds *persona.MCPServer, personaMCP []persona.MCPServer) string {
+	if !delegatesWithTargets(ds) {
+		return "the turn does not delegate"
+	}
+	if !declaredFileProfiles[profile] {
+		return fmt.Sprintf("profile %q is not one whose MCP servers are all shipped", profile)
+	}
+	seen := map[string]bool{}
+	for _, s := range coreAgentTurnMCP(personaMCP, ds) {
+		if !slices.Contains(declaredFileShippedMCPServers, s.Name) || seen[s.Name] {
+			return fmt.Sprintf("the turn runs MCP server %q, which is not one the image ships", s.Name)
+		}
+		seen[s.Name] = true
+	}
+	return ""
+}
+
+// wouldDeclare reports whether origin carries a part an entry in scope would
+// write, so a refusal is logged only where it costs a file.
+func wouldDeclare(entries []declaredFile, origin *lib.Envelope, scope declaredScope) bool {
+	for _, e := range entries {
+		if e.scope&scope != 0 {
+			if _, ok := e.build(origin); ok {
+				return true
+			}
+		}
+	}
+	return false
 }

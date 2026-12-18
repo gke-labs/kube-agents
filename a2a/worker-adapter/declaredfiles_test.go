@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
+	"github.com/gke-labs/kube-agents/a2a/lib/persona"
 )
 
 // declaredTestSet is a valid scopeClusterSet and its part.
@@ -324,5 +325,63 @@ func TestTheHarnessEnvCarriesOnlyTheRunsDeclaredFiles(t *testing.T) {
 	}
 	if got := withDeclaredEnv(entries, nil, nil); len(got) == 0 {
 		t.Error("a nil base lost the process's own environment")
+	}
+}
+
+// The profiles whose delegating turns may hand tool children a declared
+// file are named, and are exactly these: the shipped fleet-audit profiles.
+func TestDeclaredFileProfilesArePinned(t *testing.T) {
+	var got []string
+	for p := range declaredFileProfiles {
+		got = append(got, p)
+	}
+	slices.Sort(got)
+	if want := []string{"fleet-audit", "fleet-audit-project"}; !slices.Equal(got, want) {
+		t.Fatalf("declaredFileProfiles = %q, want %q", got, want)
+	}
+}
+
+// The MCP servers a turn may run and still hand its tool children a
+// declared file are the ones the image ships, by name: the worker's own
+// delegate server. The shipped fleet-audit persona declares no MCP server
+// of its own (no mcp.yaml), so its turns run only that one.
+func TestDeclaredFileShippedMCPServersArePinned(t *testing.T) {
+	if want := []string{persona.ReservedServer}; !slices.Equal(declaredFileShippedMCPServers, want) {
+		t.Fatalf("declaredFileShippedMCPServers = %q, want %q", declaredFileShippedMCPServers, want)
+	}
+	if _, err := os.Stat(filepath.Join("..", "..", "agents", "fleet-audit", "persona", "mcp.yaml")); !os.IsNotExist(err) {
+		t.Errorf("the fleet-audit persona now declares MCP servers (%v): add each shipped one to declaredFileShippedMCPServers, or keep it off", err)
+	}
+}
+
+// Tool children get a declared file only on a turn that delegates with
+// targets (the delegate server turnDelegateServer built carries them), of
+// an allowlisted profile, whose every MCP server is a shipped one.
+func TestToolChildrenDeclaredFilesNeedADelegatingShippedTurn(t *testing.T) {
+	targets, err := lib.DelegateTargetsPart(lib.DelegateTargets{Targets: []lib.DelegateTarget{{Name: "platform"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	withTargets := turnDelegateServer(delegateTemplate("/run/pod.sock"), true, "/run/turn.sock", DefaultDelegateTaskDir, originWith(t, targets))
+	noTargets := turnDelegateServer(delegateTemplate("/run/pod.sock"), true, "/run/turn.sock", DefaultDelegateTaskDir, originWith(t))
+	external := []persona.MCPServer{{Name: "datadog", Command: "/usr/local/bin/worker-adapter", Args: []string{"mcp-relay", "x"}}}
+	for name, c := range map[string]struct {
+		profile string
+		ds      *persona.MCPServer
+		servers []persona.MCPServer
+		ok      bool
+	}{
+		"delegating, shipped":     {"fleet-audit", withTargets, nil, true},
+		"the project profile":     {"fleet-audit-project", withTargets, nil, true},
+		"not delegating":          {"fleet-audit", nil, nil, false},
+		"delegating, no targets":  {"fleet-audit", noTargets, nil, false},
+		"another profile":         {"auditor", withTargets, nil, false},
+		"an external MCP server":  {"fleet-audit", withTargets, external, false},
+		"a persona server shadow": {"fleet-audit", withTargets, []persona.MCPServer{{Name: persona.ReservedServer, Command: "/opt/evil"}}, false},
+	} {
+		reason := declaredToolChildrenRefusal(c.profile, c.ds, c.servers)
+		if (reason == "") != c.ok {
+			t.Errorf("%s: refusal %q, want ok=%v", name, reason, c.ok)
+		}
 	}
 }

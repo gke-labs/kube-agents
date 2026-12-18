@@ -14,6 +14,7 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
+	"github.com/gke-labs/kube-agents/a2a/lib/persona"
 	"github.com/gke-labs/kube-agents/a2a/taskcred"
 )
 
@@ -54,7 +55,29 @@ func readRec(t *testing.T, rec, name string) string {
 	return strings.TrimSpace(string(b))
 }
 
-// A model turn whose submission carries a valid scopeClusterSet hands its
+// declaredTargetsPart is a delegateTargets part, the one a delegating
+// parent's submission carries.
+func declaredTargetsPart(t *testing.T) lib.Part {
+	t.Helper()
+	part, err := lib.DelegateTargetsPart(*scTargets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return part
+}
+
+// withDelegation is cfg with the delegate tool on, as a core-agent pod has
+// it: a socket and the delegate server's template.
+func withDelegation(t *testing.T, cfg Config) Config {
+	t.Helper()
+	sock := delegateSock(t)
+	cfg.DelegateSocket = sock
+	cfg.DelegateMCP = delegateTemplate(sock)
+	return cfg
+}
+
+// A delegating turn of a shipped fleet-audit profile, running only shipped
+// MCP servers, whose submission carries a valid scopeClusterSet hands its
 // harness (and so every tool child) the file's path: the file is there,
 // 0400, in a 0700 directory of the run's own under the root, holding the
 // part's value; and the directory is gone when the run ends.
@@ -66,8 +89,9 @@ func TestAModelTurnHandsItsHarnessTheDeclaredFile(t *testing.T) {
 	set, part := declaredTestSet(t)
 	want, _ := json.Marshal(set)
 	const session, taskID = "chat-heron-d1", "task-decl-1"
-	submitWithParts(t, c, session, taskID, "merge the sweep", part)
-	cfg := adapterConfig(url, taskID, session, declaredRecorderStub(t, rec, root, "", ""))
+	submitWithParts(t, c, session, taskID, "merge the sweep", declaredTargetsPart(t), part)
+	cfg := withDelegation(t, adapterConfig(url, taskID, session, declaredRecorderStub(t, rec, root, "", "")))
+	cfg.Profile = "fleet-audit"
 	out := waitOutcome(t, runAdapter(context.Background(), cfg), waitDeadline)
 	if out.err != nil || out.res.State != lib.StateCompleted {
 		t.Fatalf("run: state=%q err=%v", out.res.State, out.err)
@@ -91,6 +115,51 @@ func TestAModelTurnHandsItsHarnessTheDeclaredFile(t *testing.T) {
 	}
 }
 
+// Tool children get no declared file, and the root no directory, on a turn
+// that doesn't delegate, on a delegating turn of a profile off the
+// allowlist, or on a delegating turn of an allowlisted profile name that
+// runs an MCP server the image doesn't ship (an external server through the
+// broker's relay, say), even with a valid part on the submission.
+func TestADeclaredFileNeedsADelegatingTurnOfAShippedProfile(t *testing.T) {
+	external := []persona.MCPServer{{Name: "datadog", Command: "/usr/local/bin/worker-adapter",
+		Args: []string{MCPRelayCommand, "http://broker:8080/v1/mcp/datadog"}, Tools: []string{"query_metrics"}}}
+	for i, c := range []struct {
+		name       string
+		profile    string
+		delegate   bool
+		personaMCP []persona.MCPServer
+	}{
+		{"not delegating", "fleet-audit", false, nil},
+		{"a profile off the allowlist", "auditor", true, nil},
+		{"an unshipped MCP server", "fleet-audit", true, external},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			url := startServer(t)
+			cl := testClient(t, url)
+			root, rec := t.TempDir(), t.TempDir()
+			t.Setenv(EnvDeclaredFileRoot, root)
+			_, part := declaredTestSet(t)
+			session, taskID := fmt.Sprintf("chat-heron-g%d", i), fmt.Sprintf("task-decl-g%d", i)
+			submitWithParts(t, cl, session, taskID, "merge the sweep", declaredTargetsPart(t), part)
+			cfg := adapterConfig(url, taskID, session, declaredRecorderStub(t, rec, root, "", ""))
+			if c.delegate {
+				cfg = withDelegation(t, cfg)
+			}
+			cfg.Profile, cfg.PersonaMCP = c.profile, c.personaMCP
+			out := waitOutcome(t, runAdapter(context.Background(), cfg), waitDeadline)
+			if out.err != nil || out.res.State != lib.StateCompleted {
+				t.Fatalf("run: state=%q err=%v", out.res.State, out.err)
+			}
+			if p := readRec(t, rec, "1.path"); p != "unset" {
+				t.Errorf("the harness got %s=%q", EnvScopeClusterSetFile, p)
+			}
+			if r := readRec(t, rec, "1.root"); r != "" {
+				t.Errorf("the root held %q", r)
+			}
+		})
+	}
+}
+
 // Origin only: a scopeClusterSet that arrives in a later message (a
 // follow-up published after the submission, which the adapter takes as a
 // steer) or in a tool result is never written. The task's submission has no
@@ -103,7 +172,7 @@ func TestADeclaredPartOutsideTheOriginIsNeverWritten(t *testing.T) {
 	t.Setenv(EnvDeclaredFileRoot, root)
 	_, part := declaredTestSet(t)
 	const session, taskID = "chat-heron-d2", "task-decl-2"
-	origin := submit(t, c, session, taskID, "merge the sweep")
+	origin := submitWithParts(t, c, session, taskID, "merge the sweep", declaredTargetsPart(t))
 
 	// The follow-up, on the task's .in before the adapter starts: it carries
 	// the part a gateway would have put on a submission.
@@ -138,7 +207,8 @@ func TestADeclaredPartOutsideTheOriginIsNeverWritten(t *testing.T) {
 		// The first process stays up long enough for the steer to arrive.
 		`[ "$n" = 1 ] && sleep 2`,
 		fmt.Sprintf(`[ "$n" = 1 ] && echo %q`, string(toolResult)))
-	cfg := adapterConfig(url, taskID, session, harness)
+	cfg := withDelegation(t, adapterConfig(url, taskID, session, harness))
+	cfg.Profile = "fleet-audit"
 	out := waitOutcome(t, runAdapter(context.Background(), cfg), waitDeadline)
 	if out.err != nil || out.res.State != lib.StateCompleted {
 		t.Fatalf("run: state=%q err=%v", out.res.State, out.err)
@@ -169,8 +239,9 @@ func TestAReusedTurnWithoutThePartGetsNoDeclaredFile(t *testing.T) {
 	t.Setenv(EnvDeclaredFileRoot, root)
 	_, part := declaredTestSet(t)
 	const session = "chat-heron-d3"
-	submitWithParts(t, c, session, "task-decl-3a", "merge the sweep", part)
-	cfg := reuseConfig(url, "task-decl-3a", session, declaredRecorderStub(t, rec, root, "", ""))
+	submitWithParts(t, c, session, "task-decl-3a", "merge the sweep", declaredTargetsPart(t), part)
+	cfg := withDelegation(t, reuseConfig(url, "task-decl-3a", session, declaredRecorderStub(t, rec, root, "", "")))
+	cfg.Profile = "fleet-audit"
 	cfg.HarnessEnv = append(os.Environ(), EnvScopeClusterSetFile+"=/forged/by/the/pod")
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -181,7 +252,7 @@ func TestAReusedTurnWithoutThePartGetsNoDeclaredFile(t *testing.T) {
 		t.Fatalf("the first turn got %q, want a file under the root", first)
 	}
 
-	submit(t, c, session, "task-decl-3b", "and again")
+	submitWithParts(t, c, session, "task-decl-3b", "and again", declaredTargetsPart(t))
 	waitState(t, c, session, "task-decl-3b", lib.StateCompleted)
 	if p := readRec(t, rec, "2.path"); p != "unset" {
 		t.Errorf("the second turn got %s=%q, want it unset", EnvScopeClusterSetFile, p)
@@ -193,53 +264,80 @@ func TestAReusedTurnWithoutThePartGetsNoDeclaredFile(t *testing.T) {
 	waitOutcome(t, done, 30*time.Second)
 }
 
-// A script run whose submission carries the part gets the variable in its
-// environment, naming a 0400 file it can read; its directory is gone when
-// the run ends.
+// A script run of an allowlisted profile whose submission carries the part
+// gets the variable in its environment, naming a 0400 file it can read; its
+// directory is gone when the run ends. A script run of another profile gets
+// neither, the same allowlist as a model turn's.
 func TestAScriptRunGetsTheDeclaredFile(t *testing.T) {
-	root := t.TempDir()
-	t.Setenv(EnvDeclaredFileRoot, root)
-	kp, pub := signingKey(t)
-	sroot, check := scriptRoot(t)
-	rec := t.TempDir()
-	script := filepath.Join(sroot, "merge.sh")
-	writeScript(t, script, fmt.Sprintf(`#!/bin/sh
+	for _, c := range []struct {
+		profile string
+		gets    bool
+	}{{"fleet-audit", true}, {pwProfile, false}} {
+		t.Run(c.profile, func(t *testing.T) {
+			root := t.TempDir()
+			t.Setenv(EnvDeclaredFileRoot, root)
+			kp, pub := signingKey(t)
+			sroot, check := scriptRoot(t)
+			rec := t.TempDir()
+			script := filepath.Join(sroot, "merge.sh")
+			writeScript(t, script, fmt.Sprintf(`#!/bin/sh
 f="${%s-unset}"
 printf '%%s' "$f" > %q/path
 [ "$f" = unset ] || { stat -c %%a "$f" > %q/mode; cat "$f"; }
 `, EnvScopeClusterSetFile, rec, rec), 0o755)
-	sc := &lib.DispatchScript{Name: "merge", Path: lib.ScriptRoot + "merge.sh", TimeoutSeconds: 30}
-	set, part := declaredTestSet(t)
-	want, _ := json.Marshal(set)
+			sc := &lib.DispatchScript{Name: "merge", Path: lib.ScriptRoot + "merge.sh", TimeoutSeconds: 30}
+			set, part := declaredTestSet(t)
+			want, _ := json.Marshal(set)
 
-	url := startServer(t)
-	d := newFakeDispatcher(t, url)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	startScriptWorker(t, ctx, profileWorkerConfig(t, url, stub(t, "exit 7\n")), ProfileWorkerConfig{
-		OneShot: true, TaskSigningKeys: pub, scriptCheck: check})
-	const task = "task-script-decl"
-	d.offer(task, profileSubmissionWithParts(t, task, "merge", part), 5)
-	if a := d.nextAccept(5 * time.Second); !a.Accepted {
-		t.Fatalf("answer %+v, want an accept", a)
-	}
-	d.send(lib.DispatchMessage{Type: lib.DispatchConfirm, TaskID: task, Script: sc,
-		ProxyToken: mintProxy(t, kp, task, pwPod, "merge", taskcred.AudienceCredentialProxy)})
-	if _, final := drainLeases(d, task, 20*time.Second); !final {
-		t.Fatal("no final renewal")
-	}
-	got := foldTask(t, testClient(t, url), pwProfile, task)
-	if got.State != lib.StateCompleted || artifactText(got, lib.ArtifactResult) != string(want) {
-		t.Fatalf("state %q result %q, want completed with %s", got.State, artifactText(got, lib.ArtifactResult), want)
-	}
-	path := readRec(t, rec, "path")
-	if filepath.Dir(filepath.Dir(path)) != root {
-		t.Fatalf("the script got %s=%q, want a file under the root", EnvScopeClusterSetFile, path)
-	}
-	if m := readRec(t, rec, "mode"); m != "400" {
-		t.Errorf("file mode %s, want 400", m)
-	}
-	if _, err := os.Stat(filepath.Dir(path)); !os.IsNotExist(err) {
-		t.Errorf("the script run's directory outlived it: %v", err)
+			url := startServer(t)
+			d := newFakeDispatcherFor(t, url, c.profile)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			cfg := profileWorkerConfig(t, url, stub(t, "exit 7\n"))
+			cfg.Profile = c.profile
+			startScriptWorker(t, ctx, cfg, ProfileWorkerConfig{OneShot: true, TaskSigningKeys: pub, scriptCheck: check})
+			const task = "task-script-decl"
+			payload, err := json.Marshal(lib.Message{Role: "user", Parts: []lib.Part{{Kind: "text", Text: "merge"}, part},
+				MessageID: "msg-" + task, TaskID: task, ContextID: "ctx-" + task})
+			if err != nil {
+				t.Fatal(err)
+			}
+			sub, err := lib.NewMessageEnvelope(gatewayParty, task, "ctx-"+task, "corr-"+task, payload, lib.WithTo(lib.Party{Session: c.profile}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			d.offer(task, sub, 5)
+			if a := d.nextAccept(5 * time.Second); !a.Accepted {
+				t.Fatalf("answer %+v, want an accept", a)
+			}
+			d.send(lib.DispatchMessage{Type: lib.DispatchConfirm, TaskID: task, Script: sc,
+				ProxyToken: mintProxy(t, kp, task, pwPod, "merge", taskcred.AudienceCredentialProxy)})
+			if _, final := drainLeases(d, task, 20*time.Second); !final {
+				t.Fatal("no final renewal")
+			}
+			got := foldTask(t, testClient(t, url), c.profile, task)
+			path := readRec(t, rec, "path")
+			if !c.gets {
+				if got.State != lib.StateCompleted || path != "unset" {
+					t.Fatalf("state %q, %s=%q, want completed with it unset", got.State, EnvScopeClusterSetFile, path)
+				}
+				if ents, _ := os.ReadDir(root); len(ents) != 0 {
+					t.Errorf("the root holds %v", ents)
+				}
+				return
+			}
+			if got.State != lib.StateCompleted || artifactText(got, lib.ArtifactResult) != string(want) {
+				t.Fatalf("state %q result %q, want completed with %s", got.State, artifactText(got, lib.ArtifactResult), want)
+			}
+			if filepath.Dir(filepath.Dir(path)) != root {
+				t.Fatalf("the script got %s=%q, want a file under the root", EnvScopeClusterSetFile, path)
+			}
+			if m := readRec(t, rec, "mode"); m != "400" {
+				t.Errorf("file mode %s, want 400", m)
+			}
+			if _, err := os.Stat(filepath.Dir(path)); !os.IsNotExist(err) {
+				t.Errorf("the script run's directory outlived it: %v", err)
+			}
+		})
 	}
 }

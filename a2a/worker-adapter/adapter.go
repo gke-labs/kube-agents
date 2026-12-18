@@ -1229,10 +1229,20 @@ func (a *adapter) run(ctx context.Context, origin *lib.Envelope, originSeq uint6
 	// from the origin envelope alone and written before the harness starts,
 	// in a directory of this run's own that goes when the run returns. The
 	// harness hands its environment, filtered, to every tool child alike
-	// (declaredfiles.go). Any such name the pod's environment carries is
-	// dropped, so only a file this run wrote is ever named.
-	declEnv, closeDeclared := openDeclaredFiles(declaredFiles, origin, declaredToolChildren, log)
-	defer closeDeclared()
+	// (declaredfiles.go), so only a delegating turn of a shipped fleet-audit
+	// profile whose every MCP server is shipped gets them
+	// (declaredToolChildrenRefusal). Any such name the pod's environment
+	// carries is dropped, so only a file this run wrote is ever named.
+	var declEnv []string
+	if reason := declaredToolChildrenRefusal(cfg.Profile, ds, cfg.PersonaMCP); reason != "" {
+		if wouldDeclare(declaredFiles, origin, declaredToolChildren) {
+			log.Info("declared-part files left out of this turn", "reason", reason)
+		}
+	} else {
+		var closeDeclared func()
+		declEnv, closeDeclared = openDeclaredFiles(declaredFiles, origin, declaredToolChildren, log)
+		defer closeDeclared()
+	}
 	env = withDeclaredEnv(declaredFiles, env, declEnv)
 
 	// The listener is up before the harness starts, so the tool can never
