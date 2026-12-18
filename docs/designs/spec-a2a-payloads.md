@@ -1211,8 +1211,52 @@ to judge the checks that need every cluster of a project (#10284). It reads noth
   `complete` or a non-empty `clusters` needs an `at`. A reader refuses a value past 256 KiB before
   decoding it, and refuses a part that breaks these bounds, or a second part (`lib.ScopeClusterSetOf`).
   Older readers select their parts by key, so they skip it.
-- **Nothing reads it yet.** A later step has the worker adapter write it to a file for the parent's
-  merge.
+- **The worker writes it to a file, `KA_SCOPE_CLUSTER_SET_FILE`.** No merge reads it yet; each split
+  merge takes `--cluster-set "$KA_SCOPE_CLUSTER_SET_FILE"` in a later step. See "Declared-part
+  files" below.
+
+**Declared-part files.** Some parts are for a command the task runs, not for the model to read. The
+worker adapter keeps an allowlist of them (`declaredFiles`, `a2a/worker-adapter/declaredfiles.go`).
+Each entry has a file name, an environment variable, a scope, and a builder that renders the file
+from the submission. The scope is `script`, `tool-children`, or both; there is no default, and an
+entry with neither fails the table's validation. The first and only entry so far:
+
+| Part | Variable | File | Scope |
+|---|---|---|---|
+| `scopeClusterSet` | `KA_SCOPE_CLUSTER_SET_FILE` | `scope-cluster-set.json`: the part's value (`{"projects": [...], "notCarried"?: [...], "unknown"?: true}`) as canonical JSON | `tool-children` and `script` |
+
+- **Origin only.** A builder reads only the origin envelope: the submission the gateway published,
+  which the worker fetches before any model turn or script starts. Nothing later feeds it: not a
+  steered or follow-up message, a tool result, a delegated child's result, or model output.
+- **Written before the run.** Each run (a model task's turn, or a script run) gets a fresh 0700
+  directory, `<root>/declared-<random>/`, where `<root>` is the scratch mount (`/scratch`, or
+  `A2A_DECLARED_FILE_ROOT`). Each file is created there with `O_EXCL|O_NOFOLLOW`, mode 0600, so an
+  existing name or a symlink is refused, and is made 0400 once written. The directory is removed when
+  the run ends, and a removal that fails is logged. Two runs never share a directory. A pod with no
+  root directory gets no files and no variables.
+- **Refusal and skew.** A part no entry names is ignored, so a worker older than a part skips it. A
+  builder that refuses (no part, an invalid one, or two) writes nothing and exports nothing. A
+  variable only ever names a file this run wrote: the same name in the pod's own environment is
+  dropped from the harness's, and a script's environment is an allowlist that carries none.
+- **`tool-children` means every tool child.** The variable goes into the harness's environment, and
+  core-agent hands that environment, minus what the tool-child allowlist withholds, to every process
+  a turn starts: the shell tool, MCP stdio servers, hooks and sciontool alike. The harness can't tell
+  its shell from the rest, so the scope is named for what it reaches. A tool-children variable is on
+  that allowlist (`childenv.go`), and a script-only one, such as the script delegate's targets file,
+  is held off it, which the table's validation checks.
+- **No new data.** The file carries the parent's own scope to the parent's own processes. The gateway
+  already sends this parent the page from the same listing and verdict. The page reaches its delegate
+  MCP server as `A2A_SCOPE_CLUSTERS` (`turnDelegateServer`, `a2a/worker-adapter/coreagent_mcp.go`;
+  the variable is declared in `mcp.go`), and reaches the model in the delegate tool's description
+  (`scopeClustersDescription`, `mcp.go`). What is new is the reach within the pod: the persona's
+  other MCP stdio servers, hooks and sciontool can read the whole set, where before only the delegate
+  server held one page of it.
+- **`script` scope.** The variable is added to the script's environment, beside the hand-off variables
+  and `KA_PARAM_<NAME>`.
+- **Threat scope.** The model runs in the same pod, likely as the same user. So the origin-only,
+  write-before-run, env-named-path design guards against relay mix-ups and model-typed lists, not a
+  hostile agent in the pod that rewrites the file in place. The 0400 mode makes a careless write
+  fail, but an agent running as the same user can chmod it back.
 
 **Reply to.** A turn that answers a card's report carries `{"replyTo": {"taskId": "<task>"}}`: the
 gateway task whose turn filed the card, which the report's console frame named as `replyTo` (the
