@@ -75,10 +75,10 @@ readonly NP_ENFORCEMENT_ABSENT_ACCEPTED="absent-accepted"
 readonly ALERT_DAILY_LIMIT_DEFAULT_CRITICAL=10
 readonly ALERT_DAILY_LIMIT_DEFAULT_WARNING=5
 readonly ALERT_DAILY_LIMIT_DEFAULT_DRIFT=20
-readonly ALERT_DAILY_LIMIT_DOCS_URL="https://gke-labs.github.io/kube-agents/concepts/chatops/#daily-alert-ceiling"
+readonly ALERT_DAILY_LIMIT_DOCS_URL="https://kubeagents.dev/concepts/chatops/#daily-alert-ceiling"
 # Where the closing summary sends an operator whose Helm values open the web
 # console to an ingress gateway. The installer does not read those values.
-readonly WEB_CONSOLE_GATEWAY_DOCS_URL="https://gke-labs.github.io/kube-agents/deploy/web-console/#open-it-to-an-ingress-gateway"
+readonly WEB_CONSOLE_GATEWAY_DOCS_URL="https://kubeagents.dev/deploy/web-console/#open-it-to-an-ingress-gateway"
 # What the closing summary reads from the first PlatformAgent of the
 # namespace, with | between the fields: its name,
 # spec.harness.eventWatcher.enabled, spec.harness.driftDetector.enabled, the
@@ -1071,7 +1071,7 @@ Flags for AI Agents & Automation:
                                 proxy)
   --third-party-registry-prefix=PATH
                                 Registry path holding the mirrored third-party images
-                                (LiteLLM, fluent-bit, the NATS bus, the GitHub token minter,
+                                (LiteLLM, fluent-bit, the NATS bus,
                                 Hindsight).
                                 Unset, they stay on their upstream registries --
                                 --registry-prefix deliberately does not cover them.
@@ -3685,6 +3685,8 @@ source_provisioning_helpers() {
   SCRIPT_DIR="${repo_dir}/scripts/installer"
   # shellcheck source=/dev/null
   source "$helper_script"
+  # The run's private kubeconfig (isolate_kubeconfig) goes when the run does.
+  trap remove_run_kubeconfig EXIT
   # gke_dns_endpoint_flag, for the credentials fetch before the health checks.
   # shellcheck source=/dev/null
   source "${SCRIPT_DIR}/gke_dns_endpoint.sh"
@@ -7115,6 +7117,8 @@ run_menu_system() {
   fi
   # shellcheck disable=SC1090
   source "$helper_script"
+  # The run's private kubeconfig (isolate_kubeconfig) goes when the run does.
+  trap remove_run_kubeconfig EXIT
 
   # install.env is already loaded at startup; re-apply it here so the panel
   # always opens on the operator's own input, whatever the sourced helpers
@@ -7390,7 +7394,7 @@ run_menu_system() {
           install_env_before="$(umask 077; mktemp "${TMPDIR:-/tmp}/kube-agents-install-env.XXXXXX")"
           # Armed before the write, so a failed write leaves no copy either.
           # shellcheck disable=SC2064 # expand now: the local is gone at exit.
-          trap "rm -f $(printf '%q' "$install_env_before")" EXIT
+          trap "rm -f $(printf '%q' "$install_env_before"); remove_run_kubeconfig" EXIT
           cat "$INSTALL_ENV_FILE" >"$install_env_before"
         fi
 
@@ -7475,7 +7479,7 @@ run_menu_system() {
             # removes a half-written .tmp), before the copy is let go.
             (umask 077; cat "$install_env_before" >"${INSTALL_ENV_FILE}.tmp")
             mv -f "${INSTALL_ENV_FILE}.tmp" "$INSTALL_ENV_FILE"
-            trap - EXIT
+            trap remove_run_kubeconfig EXIT
             rm -f "$install_env_before"
             print_info "${INSTALL_ENV_FILE} is put back as it was before this Save & Apply."
           fi
@@ -7484,7 +7488,7 @@ run_menu_system() {
         fi
         if [ -n "$install_env_before" ]; then
           rm -f "$install_env_before"
-          trap - EXIT
+          trap remove_run_kubeconfig EXIT
         fi
         # A provider or minter switch is where a new fixed-name GSA is first
         # planned on an existing install, so the 409 check runs here too.
@@ -7499,6 +7503,7 @@ run_menu_system() {
         # shellcheck disable=SC2086
         gcloud container clusters get-credentials "$cluster_name" --location "$REGION" \
           --project "$PROJECT_ID" $GKE_DNS_ENDPOINT_FLAG >/dev/null 2>&1 || true
+        isolate_kubeconfig || true
         refuse_apply_over_undeclared_scope "${NAMESPACE:-$DEFAULT_NAMESPACE}" || exit 1
         # A live GitHub minter this render would destroy (#3075), or a GitOps
         # repository it would drop beside a minter this install did not make.
@@ -9375,6 +9380,7 @@ main() {
     # shellcheck disable=SC2086
     gcloud container clusters get-credentials "$cluster_name" --location "$region" \
       --project "$project_id" $GKE_DNS_ENDPOINT_FLAG >/dev/null 2>&1 || true
+    isolate_kubeconfig || true
     refuse_apply_over_undeclared_scope "${NAMESPACE:-$DEFAULT_NAMESPACE}" || exit 1
   fi
   # A live GitHub minter this render would destroy (#3075): an install.env
@@ -9531,7 +9537,7 @@ main() {
   # the cluster already built.
   if [ "$registry_prefix" != "$DEFAULT_REGISTRY_PREFIX" ] || [ -n "$third_party_registry_prefix" ]; then
     echo -e "  • ${C_CYAN}Container Registry:${C_RESET} ${registry_prefix}"
-    echo -e "  • ${C_CYAN}Third-Party Images:${C_RESET} ${third_party_registry_prefix:-upstream registries (quay.io, ghcr.io, docker.io, us-docker.pkg.dev)}"
+    echo -e "  • ${C_CYAN}Third-Party Images:${C_RESET} ${third_party_registry_prefix:-upstream registries (quay.io, ghcr.io, docker.io)}"
   fi
   if gitops_forge_uses_token "${PARAM_GITOPS_FORGE:-github}" && [ -n "$github_repo" ]; then
     echo -e "  • ${C_CYAN}GitOps Infrastructure Repo:${C_RESET} $(GITOPS_FORGE="$PARAM_GITOPS_FORGE" GITOPS_HOST="$PARAM_GITOPS_HOST" GITOPS_REPO="$github_repo" gitops_repo_url) ($(gitops_forge_label "$PARAM_GITOPS_FORGE"); token in Secret ${PARAM_GITLAB_TOKEN_SECRET})"
@@ -9836,6 +9842,8 @@ main() {
   # shellcheck disable=SC2086
   gcloud container clusters get-credentials "$cluster_name" --location "$region" \
     --project "$project_id" $GKE_DNS_ENDPOINT_FLAG >/dev/null
+  # On failure the check below names the context kubectl would have used.
+  isolate_kubeconfig || true
   local expected_ctx
   expected_ctx="$(gke_context_name)"
   local current_ctx

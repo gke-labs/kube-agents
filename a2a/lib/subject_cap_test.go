@@ -60,6 +60,7 @@ func provisionCappedTasksStream(t *testing.T, url string, perSubject int64) {
 // gone — the history no longer opens at `submitted`, and SubmittedMissing says
 // so, so a caller can tell a truncated replay from a complete one.
 func TestAPerSubjectCapEvictsTheHeadAndTheFoldReportsIt(t *testing.T) {
+	t.Parallel()
 	s := startServer(t)
 	provisionCappedTasksStream(t, clientURL(s), 2)
 
@@ -121,6 +122,7 @@ func replayLog(t *testing.T, url string) (*Client, *logCapture) {
 // an uncapped stream replay whole, and SubmittedMissing stays false. Without
 // this, a SubmittedMissing that was true unconditionally would pass.
 func TestAnUncappedReplayKeepsItsHead(t *testing.T) {
+	t.Parallel()
 	s := startServer(t)
 	provisionTasksStream(t, clientURL(s))
 
@@ -149,6 +151,7 @@ func TestAnUncappedReplayKeepsItsHead(t *testing.T) {
 
 // The two edges the field has to get right on its own, without a server.
 func TestSubmittedMissingEdges(t *testing.T) {
+	t.Parallel()
 	statusEnv := func(state TaskState, final bool) *Envelope {
 		t.Helper()
 		payload, err := json.Marshal(StatusUpdate{

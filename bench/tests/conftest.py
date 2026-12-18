@@ -36,7 +36,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from kube_agents_bench import harness
+from kube_agents_bench import broker_vcs_request, harness
 
 #: The variables that select and configure a forge: GitLab, a GitHub
 #: Enterprise Server host, another GitHub API root, a private CA, the renewed
@@ -155,6 +155,24 @@ def real_agent_shell(monkeypatch, no_cluster_exec) -> None:
     """The module's own `_agent_shell`, for a test that stubs the `subprocess`
     call below it."""
     monkeypatch.setattr(harness, "_agent_shell", _REAL_AGENT_SHELL)
+
+
+@pytest.fixture(autouse=True)
+def no_broker_first_reading(monkeypatch) -> list[str]:
+    """No test reads the broker's counter through the harness.
+    `KubeAgentsHarness.run` takes that reading before a profile ask
+    (`broker_vcs_request.first_reading`), which starts `kubectl`. Each test gets
+    a stand-in that takes no reading, as the harness takes none for any other
+    prompt. Returns the prompts that would have got a reading. A test of the
+    reading itself calls the module's own function, which it imports by name."""
+    prompts: list[str] = []
+
+    def _record(prompt: str) -> None:
+        prompts.append(prompt)
+        return None
+
+    monkeypatch.setattr(broker_vcs_request, "first_reading", _record)
+    return prompts
 
 
 @pytest.fixture(scope="session")

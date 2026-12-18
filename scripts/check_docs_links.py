@@ -15,9 +15,9 @@ Scope is deliberately narrow and offline:
   not enough, because generated or ignored files exist in a local clone but
   not in a fresh checkout or on GitHub;
 * ``http(s)``, ``mailto:`` and protocol-relative links are not fetched,
-  except published URLs for this site (``https://gke-labs.github.io/kube-agents/...``),
+  except published URLs for this site (``https://kubeagents.dev/...``),
   which resolve locally like site routes;
-* site-absolute routes (``/kube-agents/...``) and published site URLs are
+* site-absolute routes (``/...``) and published site URLs are
   resolved offline against git-tracked pages under
   ``docs/site/src/content/docs/``, git-tracked static assets under
   ``docs/site/public/``, and redirects declared in
@@ -41,7 +41,7 @@ Scope is deliberately narrow and offline:
   written, whose target is no longer a page the rule reads, or whose anchor
   now resolves fails the check until it is dropped;
 * a ``docs/designs/...`` or ``docs/architecture/...`` path, or a published
-  site URL (``https://gke-labs.github.io/kube-agents/...``), written inside a
+  site URL (``https://kubeagents.dev/...``), written inside a
   code or configuration file (the ``CODE_GLOBS`` below: Python, Go, shell,
   Dockerfiles, YAML, Terraform, TypeScript) is resolved locally: citations
   must be git-tracked from the repository root, and published site URLs must
@@ -66,8 +66,8 @@ Scope is deliberately narrow and offline:
   families in ``LINK_EXEMPT_FAMILY_GLOBS``, which a reader reaches by
   browsing the directory and which no page links one by one, and every
   design document a code file cites. From there, reach follows links: a
-  relative link, a site route (``/kube-agents/...``), a published site URL
-  (``https://gke-labs.github.io/kube-agents/...``), or a repository blob
+  relative link, a site route (``/...``), a published site URL
+  (``https://kubeagents.dev/...``), or a repository blob
   URL (the form the generated skill catalogue uses; the URL itself is not
   fetched or validated), however the link is written -- a Markdown link, a
   reference-style definition, an autolink, or an HTML or JSX ``href``
@@ -115,8 +115,14 @@ CODE_GLOBS = ("*.py", "*.go", "*.sh", "*Dockerfile*", "*.yaml", "*.yml", "*.tf",
 # The docs site's dependency tree carries its own Markdown and scripts.
 VENDORED_DIR = "node_modules"
 # Markdown that is not a document: each append.md is the tail scripts/skill_overlay.py appends to
-# a shipped SKILL.md, so its links resolve from that skill's directory, and they are checked there.
-MARKDOWN_FRAGMENTS = (":(exclude)agents/platform/skill-overlays/*/append.md",)
+# a shipped SKILL.md, so its links resolve from that skill's directory, and they are checked there;
+# hack/licenses/envoy/ and hack/licenses/texts/ hold verbatim upstream third-party license and
+# notice texts shipped into container images whose relative links belong to upstream repositories.
+MARKDOWN_FRAGMENTS = (
+    ":(exclude)agents/platform/skill-overlays/*/append.md",
+    ":(exclude)hack/licenses/envoy/**",
+    ":(exclude)hack/licenses/texts/**",
+)
 
 # `[text](target)` and `![alt](target)` alike; both are checked. A title after
 # the target, in each spelling CommonMark admits. An image wrapped in a link,
@@ -130,7 +136,7 @@ IMAGE_RE = rf"!\[[^\]]*\]\(\s*[^)\s]+(?:\s+{LINK_TITLE_RE})?\s*\)"
 LINK_RE = re.compile(rf"!?\[[^\]]*\]{LINK_DESTINATION_RE}")
 LINKED_IMAGE_RE = re.compile(rf"\[{IMAGE_RE}\]{LINK_DESTINATION_RE}")
 # The other ways a document links another, read for the same two rules. An
-# HTML or JSX `href` attribute: `<LinkCard href="/kube-agents/..."/>` is how
+# HTML or JSX `href` attribute: `<LinkCard href="/..."/>` is how
 # the site's hub pages link their sections, and `<a href>` reads the same; an
 # `href={expression}` names no file and is skipped. A reference-style
 # definition, `[label]: target`, alone on its line with at most a title
@@ -313,9 +319,9 @@ SITE_AUTOGENERATE_RE = re.compile(rf"autogenerate:\s*\{{[^}}]*?\bdirectory:\s*{J
 SITE_SIDEBAR_LINK_RE = re.compile(rf"\blink:\s*{JS_QUOTED_VALUE_RE}")
 SITE_SIDEBAR_SLUG_RE = re.compile(rf"\bslug:\s*{JS_QUOTED_VALUE_RE}")
 SITE_SIDEBAR_SHORTHAND_RE = re.compile(rf"(?<=[\[,])\s*{JS_QUOTED_VALUE_RE}\s*(?=[,\]])")
-SITE_ROUTE_BASE = "/kube-agents"  # the Astro `base`
-SITE_ROUTE_PREFIX = f"{SITE_ROUTE_BASE}/"  # a sidebar `link:` omits it
-SITE_PUBLISHED_URL = "https://gke-labs.github.io/kube-agents"  # `site` + `base` in astro.config.mjs
+SITE_ROUTE_BASE = "/"  # the Astro `base` (root custom domain)
+SITE_ROUTE_PREFIX = "/"  # site-absolute routes start with `/`
+SITE_PUBLISHED_URL = "https://kubeagents.dev"  # `site` + `base` in astro.config.mjs
 SITE_PUBLISHED_URL_PREFIX = f"{SITE_PUBLISHED_URL}/"
 SITE_ROUTE_SEPARATOR = "/"  # a `link:` value starts with it; a slug is wrapped in it to make a route
 SITE_ROUTE_BOUNDARIES = (SITE_ROUTE_SEPARATOR, "#", "?")
@@ -733,22 +739,21 @@ def site_page(path: Path) -> bool:
 
 def is_site_target(target: str) -> bool:
     """Whether ``target`` names a route on the published docs site (site-absolute or full URL)."""
-    for base in (SITE_ROUTE_BASE, SITE_PUBLISHED_URL):
-        if target == base or (target.startswith(base) and target[len(base)] in SITE_ROUTE_BOUNDARIES):
-            return True
-    return False
+    if target.startswith(SITE_ROUTE_PREFIX) and not target.startswith("//"):
+        return True
+    return target == SITE_PUBLISHED_URL or (
+        target.startswith(SITE_PUBLISHED_URL)
+        and target[len(SITE_PUBLISHED_URL)] in SITE_ROUTE_BOUNDARIES
+    )
 
 
 def site_route_stem(route: str) -> str:
     """The normalized route path under the site root (``""`` for the home page)."""
     stem = file_part(route)
-    for base, prefix in ((SITE_PUBLISHED_URL, SITE_PUBLISHED_URL_PREFIX), (SITE_ROUTE_BASE, SITE_ROUTE_PREFIX)):
-        if stem == base:
-            stem = ""
-            break
-        if stem.startswith(prefix):
-            stem = stem[len(prefix) :]
-            break
+    if stem == SITE_PUBLISHED_URL:
+        stem = ""
+    elif stem.startswith(SITE_PUBLISHED_URL_PREFIX):
+        stem = stem[len(SITE_PUBLISHED_URL_PREFIX) :]
     return stem.strip(SITE_ROUTE_SEPARATOR)
 
 

@@ -20,6 +20,7 @@ MOCK_REQUIRED_RELEASE_IMAGES = [
     "credential-proxy",
     "kube-proxy",
     "k8s-api-proxy",
+    "github-token-minter",
     "agent-sandbox",
     "replay-proxy",
     "pubsub-platform",

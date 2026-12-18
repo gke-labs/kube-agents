@@ -416,8 +416,8 @@ func buildA2AVerifierNetworkPolicy(agent *agentv1alpha1.PlatformAgent, dnsCluste
 // reconcile of the CR from then on — the fences and the provision Job after
 // this step included.
 //
-// capSigningPublic is the capability-signing public key, which the verifier
-// checks an entry's signature against (platformagent_a2a_capsigningkey.go).
+// capSigningPublic is the capability-signing public key list, which the
+// verifier checks an entry's signature against (a2aCapSigningKeyList).
 func (r *PlatformAgentReconciler) reconcileA2AVerifier(ctx context.Context, agent *agentv1alpha1.PlatformAgent, capSigningPublic string) error {
 	dep := buildA2AVerifierDeployment(agent)
 	withA2ACapSigningPublicKeys(&dep.Spec.Template.Spec, a2aVerifierContainerName, capSigningPublic)

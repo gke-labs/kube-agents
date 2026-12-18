@@ -37,7 +37,7 @@ when the work it produces belongs elsewhere.
 
 The adapter runs in the gateway Pod, which holds no Google credential of its own, and pulls through
 the credential broker's Pub/Sub relay; the site's
-[credential isolation](https://gke-labs.github.io/kube-agents/reference/credential-isolation/) page
+[credential isolation](https://kubeagents.dev/reference/credential-isolation/) page
 owns that boundary. What this plugin needs from an install: the operator fills `PUBSUB_RELAY_URL`
 on the gateway and the subscription set on the broker once at least one route names a subscription
 the operator can qualify (a full `projects/<project>/subscriptions/<name>` path, or a short
@@ -56,10 +56,13 @@ same pair on it.
 A route is one subscription plus the rules for what to do with its messages. Consumers
 configure them under `platforms.pubsub.extra.subscriptions.<route>` in their own
 `AgentPlugin` — see [the stockout investigator's chart](../gke-stockout-investigator/templates/agentplugin.yaml)
-for a worked example.
+for a worked example. A route of your own also names its `sender`: with none it still runs in
+this release and gets a warning at startup, and a later release starts no run for it (see
+[the sender of a route](files/platforms/pubsub/README.md#the-sender-of-a-route)).
 
 | Key                  | Effect                                                                        |
 | -------------------- | ----------------------------------------------------------------------------- |
+| `sender`             | Name of the system that sends the route's alerts                              |
 | `filter`             | Boolean expression over payload paths; a message that fails it is dropped     |
 | `threshold_count`    | Ignore until this many matching messages arrive inside the window             |
 | `deduplicate_fields` | Paths whose values identify one incident; repeats are suppressed              |

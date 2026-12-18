@@ -117,7 +117,10 @@ sweep in `.bootstrap_handoff_filed`; when that card is `done`, `failed`, `cancel
 When the record says no cluster was audited (`task_id=none`), the hand-off has written the report
 itself and the stage fires at once. Only the recorded card counts: a card under the ranking key that
 the hand-off did not file is one it archives as stale, so before the hand-off has recorded anything
-the stage waits for the fallback. A card a person may still unblock waits for the fallback too. The
+the stage waits for the fallback. A card a person may still unblock waits for the fallback too,
+but a `blocked` card whose `block_kind` is `capacity`, kanban admission's refusal, counts as settled:
+the install could not take it, and waiting gains nothing unless a person retries it. One retried
+after the audits start runs beside them, as it would after the fallback. The
 scan marker is read with the hand-off's own reader (`read_scan_marker`), which refuses a marker with
 no readable `task_id` as the hand-off does, and the sweep and its cluster cards with its own board
 read (`read_board`); a board that cannot be read, or that does not have the sweep, is waited on.
@@ -291,7 +294,7 @@ times. It rides with the audits stage, whose eval case covers both.
 | No GitOps repository   | Reports stay in the report store, the first report included when nobody has spoken and no managed GitHub repository can hold it; a run that changed something posts a summary saying no GitOps repository is connected. A week after the sweep the retire renames that first report to `INVENTORY.delivered.md` where it was read, as a delivery does                              | None, or for ledger issues, re-run the installer with `--gitops-org` and `--gitops-repo` (INSTALL.md) |
 | No home channel        | Ledger issues and PRs in the repository; the first report names each unposted audit, and a first-run audit's summary is posted once a channel is projected (§7); when nobody has spoken for a day the first report is itself a ledger issue (GitHub only), linked by one line the gateway keeps for its digest (sent only where a platform's home posts route through the gateway) | Set one (`/sethome`)                                                                                  |
 | Sweep stuck            | Audits start at the fallback                                                                                                                                                                                                                                                                                                                                                       | As today for the report                                                                               |
-| Ranking card blocked   | Audits start at the fallback, unless someone unblocks the card first                                                                                                                                                                                                                                                                                                               | As today for the report                                                                               |
+| Ranking card blocked   | Audits start at the fallback, unless someone unblocks the card first; a card refused for capacity lets them start at once                                                                                                                                                                                                                                                          | As today for the report                                                                               |
 
 ## 7. Not in this design
 
