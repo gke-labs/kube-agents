@@ -5,6 +5,7 @@ A live run against a real Hindsight is opt-in: set DECISION_MEMORY_LIVE_URL.
 """
 
 import ast
+import datetime
 import io
 import json
 import os
@@ -1506,6 +1507,50 @@ class IndexTests(unittest.TestCase):
         )
 
 
+class FakeClock:
+    """Stands in for decision_memory's ``time`` module; ``monotonic`` reads ``now``."""
+
+    def __init__(self):
+        self.now = 0.0
+
+    def monotonic(self):
+        return self.now
+
+
+class FakeVcsClient:
+    """Answers the vcs_client verbs bootstrap's walk sends, and records them.
+
+    With a ``clock``, each ``proposal-view`` moves it on by ``view_seconds``.
+    """
+
+    def __init__(self, proposals, clock=None, view_seconds=0):
+        self.proposals = proposals
+        self.clock = clock
+        self.view_seconds = view_seconds
+        self.calls = []
+
+    def forge(self, verb, payload, repository=None, **_):
+        self.calls.append((verb, payload))
+        if verb == "proposal-list":
+            return {"proposals": self.proposals, "truncated": False}
+        if verb == "issue-list":
+            return {"issues": []}
+        if verb == "proposal-view":
+            if self.clock is not None:
+                self.clock.now += self.view_seconds
+            return {"comments": [{"author": "reviewer", "body": "Rejected: over the ceiling."}], "diff": ""}
+        if verb == "identity":
+            return {"identity": {"canWrite": True}}
+        raise AssertionError(f"unexpected verb {verb}")
+
+    def viewed(self):
+        return [payload["number"] for verb, payload in self.calls if verb == "proposal-view"]
+
+
+def days_ago(days):
+    return (datetime.date.today() - datetime.timedelta(days=days)).isoformat()
+
+
 class MultiForgeTests(unittest.TestCase):
     def setUp(self):
         self.r = Repo()
@@ -1627,6 +1672,46 @@ class MultiForgeTests(unittest.TestCase):
         self.assertIn("clusters/prod-eu/payments/namespace-quota.yaml", dec.scope["paths"])
         self.assertEqual(dec.guard["severity"], "warn")
         self.assertIn("!15", str(dec.evidence.get("breaking_pr", "")))
+
+    def test_bootstrap_views_no_closed_proposal_outside_since(self):
+        forge = FakeVcsClient([
+            {"number": 1, "title": "feat: raise the quota", "state": "closed", "created": days_ago(3 * 365), "body": ""},
+            {"number": 2, "title": "feat: raise the quota again", "state": "closed", "created": days_ago(30), "body": ""},
+            {"number": 3, "title": "feat: an undated proposal", "state": "closed", "body": ""},
+        ])
+        with mock.patch.object(dm, "_load_vcs_client", return_value=forge):
+            rc, out = self.r.run("bootstrap", "--github-repo", "acme/gitops", "--since", "2y", "--no-llm")
+        self.assertEqual(rc, 0)
+        self.assertEqual(forge.viewed(), [2, 3])
+        self.assertEqual(out["prs_scanned"], 2)
+        self.assertEqual(out["triage"]["routine"], 2)
+
+    def test_walk_lists_every_proposal_and_views_none_past_its_deadline(self):
+        forge = FakeVcsClient([
+            {"number": 2, "title": "feat: raise the quota", "state": "closed", "created": days_ago(30), "body": ""},
+        ])
+        with mock.patch.object(dm, "_load_vcs_client", return_value=forge):
+            prs, issues = dm._vcs_fetch_all(self.r.path, "acme/gitops", deadline=float("-inf"))
+        self.assertEqual(forge.viewed(), [])
+        self.assertEqual([p["number"] for p in prs], [2])
+        self.assertEqual(issues, [])
+
+    def test_bootstrap_stops_viewing_and_recording_at_one_deadline(self):
+        clock = FakeClock()
+        forge = FakeVcsClient(
+            [
+                {"number": 2, "title": "feat: raise the quota", "state": "closed", "created": days_ago(30), "body": ""},
+                {"number": 3, "title": "feat: raise the quota again", "state": "closed", "created": days_ago(20), "body": ""},
+            ],
+            clock=clock,
+            view_seconds=61,
+        )
+        with mock.patch.object(dm, "_load_vcs_client", return_value=forge), mock.patch.object(dm, "time", clock):
+            rc, out = self.r.run("bootstrap", "--github-repo", "acme/gitops", "--budget-minutes", "1", "--no-llm")
+        self.assertEqual(rc, 0)
+        self.assertEqual(forge.viewed(), [2])
+        self.assertEqual(out["prs_scanned"], 2)
+        self.assertEqual(out["triage"], {"revert-lesson": 0, "decision": 0, "superseded": 0, "routine": 0})
 
 
 class FakeLLM(BaseHTTPRequestHandler):

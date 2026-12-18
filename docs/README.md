@@ -110,8 +110,8 @@ kube-agents/
 ```
 
 The published documentation site is built from `docs/site/src/content/docs/`
-and served from GitHub Pages at <https://gke-labs.github.io/kube-agents/>
-(Astro `base: '/kube-agents'`).
+and served from GitHub Pages at <https://kubeagents.dev/>
+(Astro `base: '/'`).
 
 ## 2. Canonical homes, generated regions, and identifier sources
 
@@ -163,8 +163,8 @@ CI enforcement: `make docs-check` runs the same checks as
   `scripts/install_footprint.py` renders from the chart.
 - `docs-check-links` — `scripts/check_docs_links.py` and
   `scripts/check_okf_knowledge.py`; relative links, site-absolute routes
-  (`/kube-agents/...`), and published site URLs
-  (`https://gke-labs.github.io/kube-agents/...`) must resolve to **git-tracked**
+  (`/...`), and published site URLs
+  (`https://kubeagents.dev/...`) must resolve to **git-tracked**
   targets (pages under `docs/site/src/content/docs/`, static assets under
   `docs/site/public/`, or redirects declared in `docs/site/astro.config.mjs`); a
   `#fragment` on a relative link, a same-page link, a site route, or a published
