@@ -9,7 +9,8 @@ problem carries one identity whichever path found it.
 
 The run is started once, on a session-route install's first boot, by the operator's built-in
 `onboarding-canary` schedule. While it is a canary it is a shadow run: it stores its report and writes
-nothing else. Asked for again later, it is the on-demand route (section 6).
+nothing else. No chat or planner route asks for it on demand: a `run-now` an admin sets on that
+schedule runs it again, as the same shadow run.
 
 ---
 
@@ -54,37 +55,50 @@ run the merge again to get a different answer.
 
 Each check is decided by the collector, on the reads named. The collector's severity is the finding's,
 on the findings document's scale: a pod on a static Google Cloud key is `critical`, as the compliance
-audit grades the same class; an added capability is `major`; every other check is `minor`.
+audit grades the same class; an added capability is `major`; every other check is `minor`. Each
+finding's `object` is `Kind/name`: `NodePool/<pool>` for 4.7, the workload by its kind
+(`Deployment/web`, `Job/web`) for a workload check, `Namespace/<namespace>` for 4.2 and
+`Cluster/<cluster>` for the rest.
 
 #### 4.1 Missing startup probe (`probes-startup`)
+
 A workload with a container that has no `startupProbe`. Workload dump.
 
 #### 4.2 No ResourceQuota or LimitRange (`no-resourcequota`)
-A non-system namespace with neither. Namespace dump.
+
+A non-system namespace missing a ResourceQuota, a LimitRange, or both. Namespace dump.
 
 #### 4.3 Writable root filesystem (`readonly-root-fs`)
+
 A workload with a container that does not set `readOnlyRootFilesystem: true`. Workload dump.
 
 #### 4.4 Shielded Nodes off (`shielded-nodes`)
+
 A Standard cluster without Shielded GKE Nodes; not applicable on Autopilot. Cluster description.
 
 #### 4.5 Dataplane V2 off (`datapath-provider`)
+
 A cluster not on Dataplane V2. Cluster description.
 
 #### 4.6 Managed Service for Prometheus off (`managed-prometheus`)
+
 A cluster without Managed Service for Prometheus. Cluster description.
 
 #### 4.7 Node auto-upgrade off (`no-autoupgrade`)
+
 A Standard cluster node pool with auto-upgrade off; not applicable on Autopilot. Cluster description.
 
 #### 4.8 Pods on static Google Cloud keys (`static-sa-key`)
+
 A workload that sets `GOOGLE_APPLICATION_CREDENTIALS`. Workload dump.
 
 #### 4.9 Added capabilities (`added-capabilities`)
+
 A workload whose container adds a capability other than `SYS_ADMIN`, which the compliance audit owns
 as a privileged container. Workload dump.
 
 #### 4.10 No OpenTelemetry collector reachable (`no-otel-collector`)
+
 No managed or self-hosted OpenTelemetry collector on the cluster. Cluster description and workload
 dump.
 
@@ -134,10 +148,11 @@ refusal naming that reason, and you write nothing for them.
 out of `scope.clusters`, or a `checks_run` entry the manifest did not record at `rc == 0`, is refused.
 `partial` is true when any cluster is in `scope.skipped` or carries a `limitations` note.
 
-- **The first-boot run** always reaches `finish`, and a clean fleet is still a report: it is the
+- **Every run** reaches `finish`, and a clean fleet is still a report: on the first boot it is the
   install's first look at its clusters.
-- **An on-demand run is never silent.** Someone asked; answer with the stored report's headline and
-  its most severe findings by cluster and object, whatever `silent_ok` says.
+- **There is no on-demand run.** Nothing asks for onboarding in chat; a run-now set by hand on the
+  schedule is the same shadow run, which stores its report and posts nothing, whatever `silent_ok`
+  says.
 
 ---
 
