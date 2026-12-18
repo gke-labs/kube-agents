@@ -24956,7 +24956,9 @@ def declarations_workspace(audit_id: str) -> tuple[str, str]:
             return "", f"the broker refused to clone {repo} as too large; raise {collect.BROKER_MAX_CLONE_BYTES_ENV} on the broker"
         code = f" [{exc.code}]" if exc.code else ""
         return "", f"the broker did not clone {repo}{code}: {exc}"
-    except OSError as exc:
+    except (OSError, subprocess.SubprocessError) as exc:
+        # The client runs the sandbox's git with check=True and a timeout:
+        # CalledProcessError and TimeoutExpired are SubprocessErrors.
         return "", f"cloning {repo} failed: {exc}"
     path = Path(str(cloned.get("path") or ""))
     try:

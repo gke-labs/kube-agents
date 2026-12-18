@@ -1400,6 +1400,14 @@ class WorkspaceTest(unittest.TestCase):
                 rc, out, _ = self.run_workspace()
                 self.assert_gap(rc, out, str(error))
 
+    def test_the_local_git_failing_is_a_gap(self):
+        """`vcs_client.clone` runs the sandbox's git with check=True and a timeout."""
+        for error in (subprocess.CalledProcessError(128, ["git", "clone"], stderr="fatal: bad bundle"),
+                      subprocess.TimeoutExpired(["git", "clone"], 600)):
+            with self.subTest(error=type(error).__name__), mock.patch.object(vcs_client, "clone", side_effect=error):
+                rc, out, _ = self.run_workspace()
+                self.assert_gap(rc, out, f"cloning acme/fleet failed: {error}")
+
 
 if __name__ == "__main__":
     unittest.main()
