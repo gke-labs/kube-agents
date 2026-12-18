@@ -5924,6 +5924,10 @@ unit_cost_hint() {
     # four namespaces and at most one CRD on the host. Unmeasured: priced at
     # the audit band.
     security-serviceentry-host-collision) echo 900 ;;
+    # The full compliance audit with its ledger write, after the stack creates
+    # a one-node Standard cluster of its own, and before it destroys it. A
+    # repetition on a dev install took 23 to 26 minutes, over three.
+    security-workload-identity-off-baseline | security-legacy-metadata-baseline) echo 1600 ;;
     # The full compliance audit with its ledger write (#6004), after a plant of
     # one Deployment in its own namespace on the host. Unmeasured: priced at
     # the audit band.
