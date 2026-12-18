@@ -1025,7 +1025,7 @@ The Kubernetes Operator requires `cert-manager` (version `1.13.0+`) to generate 
   ```bash
   helm repo add jetstack https://charts.jetstack.io
   helm repo update
-  helm install cert-manager jetstack/cert-manager --version v1.21.3 \
+  helm install cert-manager jetstack/cert-manager --version v1.21.4 \
     --namespace cert-manager \
     --create-namespace \
     --set crds.enabled=true
@@ -1038,7 +1038,7 @@ The Kubernetes Operator requires `cert-manager` (version `1.13.0+`) to generate 
   ```bash
   helm repo add jetstack https://charts.jetstack.io
   helm repo update
-  helm install cert-manager jetstack/cert-manager --version v1.21.3 \
+  helm install cert-manager jetstack/cert-manager --version v1.21.4 \
     --namespace cert-manager \
     --create-namespace \
     --set crds.enabled=true \

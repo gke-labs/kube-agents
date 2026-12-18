@@ -2549,3 +2549,18 @@ class TestGetContextRepoSpecs(WorkspaceTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestGitHubRegistrationSlugsTheGatewayMirrors(unittest.TestCase):
+    """The broker column of tests/data/github_registration_slugs.json. The
+    gateway reads the same rows (a2a/memory/broker_github_slug_test.go), so a
+    change to how the broker keys a github entry fails one side until both
+    agree on which repositories the planner may cite."""
+
+    def test_extract_github_slug_matches_every_row(self):
+        path = Path(__file__).resolve().parents[3] / "tests" / "data" / "github_registration_slugs.json"
+        cases = json.loads(path.read_text(encoding="utf-8"))["cases"]
+        self.assertGreater(len(cases), 20)
+        for case in cases:
+            with self.subTest(url=case["url"]):
+                self.assertEqual(gitops_workspace.extract_github_slug(case["url"]), case["broker"])
