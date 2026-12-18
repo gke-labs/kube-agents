@@ -1675,6 +1675,11 @@ func (g *Gateway) relayTerminal(ctx context.Context, rec *SessionRecord, rs *rel
 	// and is dropped rather than re-rendered (assertion 10 lives in the lib
 	// and the fold; the gateway's job is only to never replay the result at
 	// the room).
+	// The task's held step frame goes out before the route (and its
+	// pacer) goes, or is dropped for a canceled task.
+	if isConsoleConversation(rec.Key) {
+		g.closeConsoleSteps(taskID, endState != lib.StateCanceled)
+	}
 	g.retireTaskRoute(ctx, taskID, ref.CorrelationID)
 	rec.setStopPending(taskID, false)
 	rec.setCancelUnsent(taskID, false)
@@ -2153,7 +2158,6 @@ func (g *Gateway) lookupTaskSession(ctx context.Context, taskID string) (string,
 // in-memory and KV task index, once the task has ended for the gateway. A
 // straggler for it then finds no route and is dropped.
 func (g *Gateway) retireTaskRoute(ctx context.Context, taskID, correlationID string) {
-	g.forgetConsoleSteps(taskID)
 	g.mu.Lock()
 	delete(g.relays, taskID)
 	delete(g.taskSessions, taskID)
@@ -2161,6 +2165,8 @@ func (g *Gateway) retireTaskRoute(ctx context.Context, taskID, correlationID str
 	if err := g.reg.DropTask(ctx, taskID); err != nil {
 		g.log.Warn("relay: task index cleanup failed", lib.LogKeyTask, taskID, correlationAttr(correlationID), "err", err)
 	}
+	// After the route is gone, so no step makes a pacer behind it.
+	g.forgetConsoleSteps(taskID)
 }
 
 // withRetry runs f up to n times with a short linear-backoff pause. A

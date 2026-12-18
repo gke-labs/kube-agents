@@ -104,20 +104,27 @@ func (g *Gateway) relayConsoleSteps(rec *SessionRecord, taskID string, parts []l
 			continue
 		}
 		if pacer == nil {
-			pacer = g.consoleStepPacerFor(rec.Key, taskID, rec.correlationFor(taskID), inReplyTo, poster)
+			if pacer = g.consoleStepPacerFor(rec.Key, taskID, rec.correlationFor(taskID), inReplyTo, poster); pacer == nil {
+				return
+			}
 		}
 		pacer.add(step)
 	}
 }
 
-// consoleStepPacerFor is taskID's pacer, made on first use. It stays, closed,
-// after the task's end until its route is retired, so a straggler starts no
-// fresh one.
+// consoleStepPacerFor is taskID's pacer, made on first use while the task's
+// route is live (a retired task's straggler makes none, so nothing is left
+// that the retire would have deleted), or nil. Once the turn's terminal frame
+// is out its entry stays, closed, until the route retires, so a later step
+// starts no fresh one.
 func (g *Gateway) consoleStepPacerFor(conversation, taskID, correlationID, inReplyTo string, poster ConsoleStepPoster) *consoleStepPacer {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if p, ok := g.consoleSteps[taskID]; ok {
 		return p
+	}
+	if g.taskSessions[taskID] != conversation {
+		return nil
 	}
 	interval := consoleStepFrameInterval
 	if g.consoleStepInterval > 0 {
@@ -135,29 +142,67 @@ func (g *Gateway) consoleStepPacerFor(conversation, taskID, correlationID, inRep
 	return p
 }
 
-// closeConsoleSteps ends taskID's step frames: a step still waiting goes out
-// now when flush is set (before the turn's terminal frame), and is dropped
-// otherwise. Once it returns, no step frame of the task goes out.
+// closeConsoleSteps ends taskID's step frames at the turn's end: a step
+// still waiting goes out now when flush is set (before the terminal frame),
+// and is dropped otherwise. A task with no pacer and a live route gets a
+// closed one, so no step of it goes out after its end while the route stays
+// (the heal, a chain's end under its root); the retire deletes it. A retired
+// task gets none, since nothing would delete it and a straggler makes no
+// pacer anyway. Once it returns, no step frame of the task goes out.
 func (g *Gateway) closeConsoleSteps(taskID string, flush bool) {
+	g.mu.Lock()
+	p, ok := g.consoleSteps[taskID]
+	if !ok && g.taskSessions[taskID] == "" {
+		g.mu.Unlock()
+		return
+	}
+	if !ok {
+		p = newConsoleStepPacer(0, 0, nil)
+		p.closed = true
+		if g.consoleSteps == nil {
+			g.consoleSteps = map[string]*consoleStepPacer{}
+		}
+		g.consoleSteps[taskID] = p
+	}
+	g.mu.Unlock()
+	p.close(flush)
+}
+
+// dropConsoleSteps drops the step taskID's pacer holds, if it has one, when
+// the gateway cancels the task: nothing a canceled task wrote reaches the
+// conversation. The entry stays, closed, until the route retires.
+func (g *Gateway) dropConsoleSteps(taskID string) {
 	g.mu.Lock()
 	p := g.consoleSteps[taskID]
 	g.mu.Unlock()
 	if p != nil {
-		p.close(flush)
+		p.close(false)
 	}
 }
 
-// forgetConsoleSteps closes taskID's pacer and drops it, once the task's
-// route is retired. A step it still holds goes out: a route retired before
-// the chain's end (a delegating turn's own end) is not the turn's end, and
-// past the turn's end the terminal frame's close has already run.
+// forgetConsoleSteps closes taskID's pacer, dropping what it holds, and
+// deletes it, once the task's route is retired. A turn's own end has closed
+// it already (relayTerminal, consoleFrame), flushing or not as its end says;
+// any other retire is a cancel, a withdrawal or a cleanup, which drops.
 func (g *Gateway) forgetConsoleSteps(taskID string) {
 	g.mu.Lock()
 	p := g.consoleSteps[taskID]
 	delete(g.consoleSteps, taskID)
 	g.mu.Unlock()
 	if p != nil {
-		p.close(true)
+		p.close(false)
+	}
+}
+
+// drainConsoleSteps closes every pacer, dropping what each holds, as the
+// gateway stops: no window timer publishes after Run returns.
+func (g *Gateway) drainConsoleSteps() {
+	g.mu.Lock()
+	pacers := g.consoleSteps
+	g.consoleSteps = nil
+	g.mu.Unlock()
+	for _, p := range pacers {
+		p.close(false)
 	}
 }
 

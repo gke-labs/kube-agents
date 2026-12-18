@@ -21,9 +21,14 @@ type fakeStepClock struct {
 	mu     sync.Mutex
 	now    time.Time
 	timers []*fakeStepTimer
+	// fireOnStop makes Stop lose the race with a timer already falling due,
+	// as a real one can: the timer's func starts on its own goroutine and
+	// Stop reports false.
+	fireOnStop bool
 }
 
 type fakeStepTimer struct {
+	clock          *fakeStepClock
 	at             time.Time
 	f              func()
 	fired, stopped bool
@@ -42,13 +47,20 @@ func (c *fakeStepClock) Now() time.Time {
 func (c *fakeStepClock) after(d time.Duration, f func()) stepTimer {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	t := &fakeStepTimer{at: c.now.Add(d), f: f}
+	t := &fakeStepTimer{clock: c, at: c.now.Add(d), f: f}
 	c.timers = append(c.timers, t)
 	return t
 }
 
 func (t *fakeStepTimer) Stop() bool {
+	t.clock.mu.Lock()
+	defer t.clock.mu.Unlock()
 	if t.fired || t.stopped {
+		return false
+	}
+	if t.clock.fireOnStop {
+		t.fired = true
+		go t.f()
 		return false
 	}
 	t.stopped = true
@@ -612,5 +624,170 @@ func TestAConsoleTurnOnASessionPodGetsStepFrames(t *testing.T) {
 	if len(steps) != 1 || steps[0].Step == nil || steps[0].Step.Text != "kubectl get pods" ||
 		steps[0].InReplyTo != "m1" || steps[0].TaskID != origin.TaskID || steps[0].TerminalsBefore != 0 {
 		t.Fatalf("step frames = %+v, want the session pod's one step, naming the turn, before its end", steps)
+	}
+}
+
+// A close that drops, racing a window timer that already fell due and waits
+// on the pacer's lock, sends nothing: the timer finds the pacer closed.
+func TestADroppingCloseBeatsATimerAlreadyFiring(t *testing.T) {
+	clock, sink := newFakeStepClock(), &stepSink{}
+	p := fakePacer(clock, sink)
+	p.add(toolStep(0))
+	p.add(toolStep(1))
+	clock.mu.Lock()
+	clock.fireOnStop = true
+	clock.mu.Unlock()
+	p.close(false)
+	if got := sink.got(); len(got) != 1 {
+		t.Fatalf("frames = %+v, want the first step alone", got)
+	}
+}
+
+// liveRoute gives taskID a route to conv, as starting the task does.
+func liveRoute(r *rig, taskID, conv string) {
+	r.g.mu.Lock()
+	r.g.taskSessions[taskID] = conv
+	r.g.mu.Unlock()
+}
+
+func pacerLeft(r *rig, taskID string) bool {
+	r.g.mu.Lock()
+	defer r.g.mu.Unlock()
+	_, ok := r.g.consoleSteps[taskID]
+	return ok
+}
+
+// A turn's terminal frame sends the step it held first; a canceled turn's
+// drops it. Either way no later step goes out, the route still live.
+func TestATurnsEndFrameFlushesItsHeldStepOrDropsACanceledOne(t *testing.T) {
+	for _, state := range []lib.TaskState{lib.StateCompleted, lib.StateCanceled} {
+		t.Run(string(state), func(t *testing.T) {
+			r := startStepRig(t, time.Hour)
+			conv := "console:tab-end"
+			rec := &SessionRecord{Key: conv, Addressee: "platform", Tasks: []TaskRef{{ID: "t-1", Addressee: "platform", AskMessageID: "m1"}}}
+			liveRoute(r, "t-1", conv)
+			r.g.relayConsoleSteps(rec, "t-1", activityArtifact(t, "terminal", "first").Parts)
+			r.g.relayConsoleSteps(rec, "t-1", activityArtifact(t, "terminal", "held").Parts)
+			r.g.consoleFrame(rec, "t-1", state, TerminalFromExecutor, "")
+			r.g.relayConsoleSteps(rec, "t-1", activityArtifact(t, "terminal", "late").Parts)
+			steps := r.adapter.stepPosts()
+			want := []string{"first", "held"}
+			if state == lib.StateCanceled {
+				want = want[:1]
+			}
+			if len(steps) != len(want) {
+				t.Fatalf("step frames = %+v, want %v", steps, want)
+			}
+			for i, s := range steps {
+				if s.Step == nil || s.Step.Text != want[i] || s.TerminalsBefore != 0 {
+					t.Fatalf("step frame %d = %+v, want %q before the end", i, s, want[i])
+				}
+			}
+		})
+	}
+}
+
+// A turn ended before any step arrived (the heal, a chain's end under its
+// root) takes no step after its terminal frame, the route still live.
+func TestATurnEndedBeforeAnyStepTakesNoLaterStep(t *testing.T) {
+	r := startStepRig(t, time.Millisecond)
+	conv := "console:tab-heal"
+	rec := &SessionRecord{Key: conv, Addressee: "platform", Tasks: []TaskRef{{ID: "t-1", Addressee: "platform", AskMessageID: "m1"}}}
+	liveRoute(r, "t-1", conv)
+	r.g.consoleFrame(rec, "t-1", lib.StateFailed, TerminalFromGateway, "")
+	r.g.relayConsoleSteps(rec, "t-1", activityArtifact(t, "terminal", "late").Parts)
+	if steps := r.adapter.stepPosts(); len(steps) != 0 {
+		t.Fatalf("step frames after the turn's end: %+v", steps)
+	}
+	r.g.retireTaskRoute(context.Background(), "t-1", "")
+	if pacerLeft(r, "t-1") {
+		t.Fatal("the ended turn's entry outlived its route")
+	}
+}
+
+// A task's pacer goes with its route, and a straggler after the retire makes
+// none.
+func TestAStragglerAfterRetireLeavesNoPacer(t *testing.T) {
+	r := startStepRig(t, time.Millisecond)
+	conv := "console:tab-ret"
+	rec := &SessionRecord{Key: conv, Addressee: "platform", Tasks: []TaskRef{{ID: "t-2", Addressee: "platform", AskMessageID: "m1"}}}
+	liveRoute(r, "t-2", conv)
+	r.g.relayConsoleSteps(rec, "t-2", activityArtifact(t, "terminal", "x").Parts)
+	if !pacerLeft(r, "t-2") {
+		t.Fatal("no pacer for a live turn's step")
+	}
+	r.g.retireTaskRoute(context.Background(), "t-2", "")
+	if pacerLeft(r, "t-2") {
+		t.Fatal("the pacer outlived the route")
+	}
+	r.g.relayConsoleSteps(rec, "t-2", activityArtifact(t, "terminal", "y").Parts)
+	if pacerLeft(r, "t-2") {
+		t.Fatal("a retired task's straggler made a pacer that nothing deletes")
+	}
+	if steps := r.adapter.stepPosts(); len(steps) != 1 {
+		t.Fatalf("step frames = %+v, want the one before the retire", steps)
+	}
+}
+
+// A turn the gateway stops drops the step it held: nothing of it goes out
+// after the cancel, its terminal included.
+func TestAStoppedConsoleTurnsHeldStepNeverGoesOut(t *testing.T) {
+	r := startStepRig(t, time.Hour)
+	conv := "console:tab-cancel"
+	r.adapter.inbox <- InboundMessage{Conversation: conv, Kind: "dm", Backend: consoleBackend, AuthorID: consoleAuthor, MessageID: "m1", Text: "go"}
+	origin := r.awaitTask(t, "platform")
+	exec := r.execFor(t, origin, "platform")
+	ctx := context.Background()
+	for _, title := range []string{"a", "b", "c-held"} {
+		if err := exec.PublishArtifact(ctx, activityArtifact(t, "terminal", title)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A marker after the steps: once its line shows, the relay has taken them.
+	if err := exec.PublishArtifact(ctx, lib.Artifact{Name: lib.ArtifactProgress, Parts: []lib.Part{{Kind: "text", Text: "steps taken"}}}); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the steps relayed", func() bool {
+		return slices.ContainsFunc(r.adapter.editTexts(), func(s string) bool { return strings.Contains(s, "steps taken") }) && len(r.adapter.stepPosts()) == 1
+	})
+	l := r.g.lockSession(conv)
+	l.Lock()
+	rec, err := r.g.reg.Get(ctx, conv)
+	if err != nil || rec == nil {
+		l.Unlock()
+		t.Fatal(err)
+	}
+	r.g.cancelTask(ctx, rec, Authority{})
+	_ = r.g.reg.Put(ctx, rec)
+	l.Unlock()
+	if err := exec.PublishStatus(ctx, lib.StateCanceled, true); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the terminal frame", func() bool { return len(r.adapter.terminalPosts()) == 1 })
+	if steps := r.adapter.stepPosts(); len(steps) != 1 {
+		t.Fatalf("step frames = %+v, want the first alone: the held step went out after the stop", steps)
+	}
+	if pacerLeft(r, origin.TaskID) {
+		t.Fatal("the stopped turn's pacer outlived its route")
+	}
+}
+
+// A stopping gateway drops every held step: nothing goes out after Run
+// returns.
+func TestAStoppingGatewayDropsHeldSteps(t *testing.T) {
+	r, _ := startRigWithSpawnerRoute(t, "platform")
+	conv := "console:tab-stop"
+	rec := &SessionRecord{Key: conv, Addressee: "platform", Tasks: []TaskRef{{ID: "t-3", Addressee: "platform", AskMessageID: "m1"}}}
+	liveRoute(r, "t-3", conv)
+	r.g.relayConsoleSteps(rec, "t-3", activityArtifact(t, "terminal", "first").Parts)
+	r.g.relayConsoleSteps(rec, "t-3", activityArtifact(t, "terminal", "held").Parts)
+	r.stop()
+	<-r.ran
+	if pacerLeft(r, "t-3") {
+		t.Fatal("a pacer outlived the run")
+	}
+	time.Sleep(2 * consoleStepFrameInterval)
+	if steps := r.adapter.stepPosts(); len(steps) != 1 {
+		t.Fatalf("step frames = %+v, want the first alone: the held step went out after Run returned", steps)
 	}
 }

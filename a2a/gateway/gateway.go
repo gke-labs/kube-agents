@@ -1435,6 +1435,8 @@ func (g *Gateway) RunWith(ctx context.Context, o RunOptions) error {
 		// was not started while the adapter can still post.
 		g.refuseParkedAtStop()
 		g.relayInFlight.drain(drain)
+		// No batch renders past the drain, so no pacer starts after it.
+		g.drainConsoleSteps()
 		if sub != nil {
 			sub.Stop()
 		}
@@ -5443,6 +5445,7 @@ func (g *Gateway) cancelTaskVoiced(ctx context.Context, rec *SessionRecord, auth
 	// residue; replaying the in subject for the cancel envelope is the
 	// close if it ever bites.
 	rec.MarkCanceled(active.TaskID)
+	g.dropConsoleSteps(active.TaskID)
 	if quiet {
 		rec.markQuietCancel(active.TaskID)
 	} else {
@@ -5508,6 +5511,7 @@ func (g *Gateway) cancelNamedTask(ctx context.Context, rec *SessionRecord, taskI
 		return
 	}
 	rec.MarkCanceled(taskID)
+	g.dropConsoleSteps(taskID)
 	// And its stop record, for a task submitted to an AgentProfile: the
 	// heal released it, so the dispatcher may still hold the submission
 	// queued, and the cancel on .in is not something it reads.

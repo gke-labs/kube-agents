@@ -120,6 +120,7 @@ func (g *Gateway) cancelTreeNode(ctx context.Context, rec *SessionRecord, ref Ta
 		g.log.Info("stop: canceled a task in the tree", lib.LogKeyTask, ref.ID, correlationAttr(ref.CorrelationID), "conversation", rec.Key, "addressee", addressee)
 	}
 	rec.MarkCanceled(ref.ID)
+	g.dropConsoleSteps(ref.ID)
 	rec.setCancelUnsent(ref.ID, err != nil)
 	// Pending is set only once the cancel is on the bus, as withdrawBatch and
 	// resendUnsentCancels do: a task whose cancel never went out must not be
