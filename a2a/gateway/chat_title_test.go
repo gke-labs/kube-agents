@@ -260,6 +260,43 @@ func TestNewOnAThreadThatSawItsChannelPrivateKeepsItClosed(t *testing.T) {
 	}
 }
 
+// "/new" on an ordinary thread (no opt-in, no owner) whose record is the only
+// one saying its channel went private keeps that word: otherwise an older
+// thread that saw the channel open would be its newest witness again, and its
+// title would be listed until a later turn in the channel placed a record.
+func TestNewOnAnOrdinaryThreadKeepsItsChannelsPrivateWord(t *testing.T) {
+	t.Parallel()
+	r := startRig(t)
+	ctx := context.Background()
+	t0 := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
+	open := &SessionRecord{Key: "slack:C7/100.1", ContextID: "ctx-a", Kind: "group", Channel: true, Open: true, OpenAt: t0, Title: "how is the canary?", LastActivity: t0, CreatedAt: t0}
+	closed := &SessionRecord{Key: "slack:C7/200.1", ContextID: "ctx-b", Kind: "group", Channel: true, OpenAt: t0.Add(time.Minute), LastActivity: t0.Add(time.Minute), CreatedAt: t0.Add(time.Minute)}
+	for _, rec := range []*SessionRecord{open, closed} {
+		if err := r.g.reg.Create(ctx, rec); err != nil {
+			t.Fatalf("seed %s: %v", rec.Key, err)
+		}
+	}
+	if !r.g.startFresh(ctx, closed, "") {
+		t.Fatal("/new on the private thread did not start fresh")
+	}
+	recs, err := r.g.reg.Sessions(ctx)
+	if err != nil {
+		t.Fatalf("sessions: %v", err)
+	}
+	for _, c := range consoleChats(crPS, recs, 0, time.Now()).Chats {
+		if c.ID == consoleChatID(crPS, open.Key) && c.Title != "" {
+			t.Fatalf("after /new on the thread that saw C7 private, the open thread lists %q", c.Title)
+		}
+	}
+	kept, err := r.g.reg.Get(ctx, closed.Key)
+	if err != nil || kept == nil {
+		t.Fatalf("after /new the private thread has no record (%v): its private word went with it", err)
+	}
+	if !kept.Channel || kept.Open || !kept.OpenAt.Equal(closed.OpenAt) || kept.ContextID == closed.ContextID || kept.SessionRouted {
+		t.Errorf("kept record %+v: want the private mark and its time, a new context, and the mint's route", kept)
+	}
+}
+
 // A record that says its channel is private with no time closes the channel
 // whatever newer records say: a lost time can only hide titles.
 func TestAnUndatedPrivateRecordClosesItsChannel(t *testing.T) {
