@@ -10,6 +10,7 @@ at the fake and the token fixed.
 import http.client
 import json
 import os
+import socket
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -141,6 +142,57 @@ class PlatformPubsubRelayOverTheSocketTest(unittest.TestCase):
         self.assertEqual(headers["Authorization"], "Bearer broker-token")
         self.assertEqual(sent, b'{"maxMessages":10}')
         self.assertEqual(self.upstream_hosts, ["pubsub.googleapis.com"])
+
+    def _post_and_end(self, path, sent, announced, token="chat-token"):
+        """POST the bytes `sent` under a Content-Length of `announced`, then end the send side.
+
+        Returns (status, reply body).
+        """
+        head = "\r\n".join((
+            f"POST {path} HTTP/1.1", "Host: broker", f"Authorization: Bearer {token}",
+            "Content-Type: application/json", f"Content-Length: {announced}",
+        ))
+        with socket.create_connection(("127.0.0.1", self.server.server_address[1]), timeout=10) as sock:
+            sock.sendall(head.encode("ascii") + b"\r\n\r\n" + sent)
+            sock.shutdown(socket.SHUT_WR)
+            response = http.client.HTTPResponse(sock)
+            response.begin()
+            return response.status, response.read()
+
+    def test_a_post_body_shorter_than_its_content_length_is_400_and_is_not_forwarded(self):
+        for name, sent in (
+            ("no bytes", b""),
+            ("bytes that are no JSON object", b'{"maxMessages": '),
+            ("a complete JSON object", b'{"maxMessages":10}'),
+        ):
+            with self.subTest(name):
+                with (
+                    mock.patch.object(
+                        watcher_policy, "evaluate_pubsub", wraps=watcher_policy.evaluate_pubsub
+                    ) as evaluate,
+                    self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs,
+                ):
+                    status, body = self._post_and_end(PULL, sent, len(sent) + 100)
+                evaluate.assert_not_called()
+                self.assertEqual(status, 400, body)
+                self.assertEqual(json.loads(body), {"error": "the request body did not arrive"})
+                self.assertEqual(self.google_requests, [])
+                self.assertEqual(self.upstream_hosts, [])
+                rejected = [line for line in logs.output if "platform pubsub rejected request_id=" in line]
+                self.assertEqual(len(rejected), 1, logs.output)
+                self.assertTrue(rejected[0].endswith(" reason=body"), rejected[0])
+                self.assertFalse(any("platform pubsub blocked" in line for line in logs.output), logs.output)
+
+    def test_a_post_body_of_its_whole_content_length_is_forwarded_as_before(self):
+        whole = b'{"maxMessages":10}'
+        with mock.patch.object(watcher_policy, "evaluate_pubsub", wraps=watcher_policy.evaluate_pubsub) as evaluate:
+            status, body = self._post_and_end(PULL, whole, len(whole))
+        self.assertEqual(status, 200, body)
+        self.assertEqual(json.loads(body)["receivedMessages"][0]["ackId"], "ack-1")
+        self.assertEqual(evaluate.call_count, 1)
+        self.assertEqual(evaluate.call_args.args[3], whole)
+        [(method, upstream_path, _, forwarded)] = self.google_requests
+        self.assertEqual((method, upstream_path, forwarded), ("POST", f"/v1/{ALERTS}:pull", whole))
 
     def test_acknowledge_modify_ack_deadline_and_get_are_forwarded_on_every_listed_subscription(self):
         for sub in (ALERTS, SECOND):

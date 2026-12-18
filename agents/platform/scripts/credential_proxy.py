@@ -1108,6 +1108,10 @@ WATCHER_K8S_ACCEPT_SHAPE = re.compile(r"^[\x20-\x7e]{1,256}\Z")
 # rather than relayed in part.
 WATCHER_POD_METADATA_MAX_BYTES = 1 << 20
 WATCHER_GCP_CONTENT_TYPE = "application/json"
+# The `error` text of the answer of the watcher relay and of the platform
+# Pub/Sub relay to a POST whose body is shorter than its Content-Length. The
+# Cloud API relay answers the same text.
+WATCHER_GCP_BODY_NOT_ARRIVED = "the request body did not arrive"
 WATCHER_K8S_TIMEOUT_CODE = "UPSTREAM_TIMEOUT"
 WATCHER_K8S_TIMEOUT_ERROR = "the API server did not answer within the relay deadline"
 WATCHER_K8S_UNRELAYABLE_CODE = "UPSTREAM_UNRELAYABLE"
@@ -10032,6 +10036,11 @@ class AgentAPIProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             self.send_error(HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
             return
         body = self.rfile.read(content_length) if content_length else None
+        if body is not None and len(body) < content_length:
+            # The read ended before the announced length. The bytes that
+            # arrived are not parsed and not forwarded.
+            self.send_error(HTTPStatus.BAD_REQUEST)
+            return
         if body:
             refused, body_candidates = self._bridge_session_body_candidates(body)
             if refused:
@@ -24494,6 +24503,12 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 self._json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": "request body too large"})
                 return
             body = self.rfile.read(length)
+            if len(body) < length:
+                # The read ended before the announced length. The bytes that
+                # arrived go to no check and to no upstream.
+                LOGGER.warning("%s rejected request_id=%s reason=body", label, request_id)
+                self._json(HTTPStatus.BAD_REQUEST, {"error": WATCHER_GCP_BODY_NOT_ARRIVED})
+                return
         # The Cloud API relay's own checks on the query too: its shape and its
         # length cap, before the key check below narrows it to two keys.
         problem = api_relay_target_problem(host, path, parts.query)
