@@ -412,12 +412,13 @@ A held `ok` reading reaches upstream's guard as `elevated`, so the tick spawns a
 hold at no worker sets the headroom cap to zero. A held tick refuses no card. Its record still says
 it is limited, but `tick_was_limited` answers no for it, because its reading would have spawned a
 card the tick cannot name. So no tick refuses a card that its own reading would have spawned, at
-any queue bound down to the 10 s floor. A tick inside the hold whose reading decides, a dip under
-the line, refuses an overdue card as any limited tick does. A card the hold kept waiting can
-therefore be refused at such a dip, where without the band it would have spawned on the tick the
-hold began; at the 600 s default, only a card that had already waited almost that long. Capping
-the hold at half the bound was the alternative; it shortens the hysteresis on an install with a
-short bound, and its held ticks refuse cards their own readings would have spawned.
+any queue bound down to the 10 s floor. A tick the hysteresis did not hold refuses an overdue card
+as any limited tick does: a dip under the line inside the hold, a tick that ends the hold, or a tick
+at a full slot cap. A hold can therefore carry a card past the bound, to be refused by such a tick
+where without the band it could have spawned in time; at the 600 s default, only a card that had
+already waited almost that long when the hold began. Capping the hold at half the bound was the
+alternative; it shortens the hysteresis on an install with a short bound, and its held ticks refuse
+cards their own readings would have spawned.
 
 The pressure line of a held tick names the band and the hold's age; the headroom line names the
 band only on a hold at no worker, the one hold that changes the cap. The last decision lives in the

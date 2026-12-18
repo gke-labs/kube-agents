@@ -824,9 +824,10 @@ admitting on alternate ticks. Past those steps, the headroom cap of one worker p
 each reading with no band.
 
 The dispatcher holds its last decision for at most 30 seconds. After that, the first reading that
-allows a worker decides, so a working set near a threshold still gets workers. A held tick refuses no card for capacity; only a
-tick that decides on its reading does. On a held tick, the `kanban admission:` pressure line names
-the band and how long the hold has run.
+allows a worker decides, so a working set near a threshold still gets workers. A held tick refuses
+no card for its wait, but a later tick can refuse a card that the hold kept waiting past
+`queueBoundSeconds`. On a held tick, the `kanban admission:` pressure line names the band and how
+long the hold has run.
 
 [`docs/designs/safe-throttling.md`](https://github.com/gke-labs/kube-agents/blob/main/docs/designs/safe-throttling.md)
 is the design for admission by memory beside this count: a pressure guard on the container's own

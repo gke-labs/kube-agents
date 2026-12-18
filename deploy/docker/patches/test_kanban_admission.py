@@ -1671,7 +1671,7 @@ class HysteresisTest(unittest.TestCase):
             res, settings=bound, sample_fn=lambda budget: sample(budget, used_mib), engine=FakeEngine(), now=now,
         )
         spawn_budget = admission.cap_spawn_budget(res, 1 if level == "elevated" else SLOTS)
-        spawned = [tid for tid, in conn.execute("SELECT id FROM tasks WHERE status = 'ready'")][:spawn_budget]
+        spawned = [tid for tid, in conn.execute("SELECT id FROM tasks WHERE status = 'ready' ORDER BY id")][:spawn_budget]
         conn.executemany("UPDATE tasks SET status = 'running' WHERE id = ?", [(tid,) for tid in spawned])
         limited = admission.tick_was_limited(res, spawn_budget=spawn_budget, spawned=len(spawned))
         refused = admission.refuse_overdue_ready(
@@ -1716,6 +1716,29 @@ class HysteresisTest(unittest.TestCase):
             tick(3796, budget_mib=4096, now=-5)
             spawned, refused, _ = self.tick_and_refuse(conn, bound, 0, 3576)
         self.assertEqual((spawned, refused), (["t_card"], []))
+
+    def test_the_tick_that_ends_a_hold_refuses_a_card_the_hold_kept_waiting(self):
+        """A hold can carry a card past the bound: the tick that ends it decides
+        on its reading, spawns one card at a headroom cap of one and refuses the
+        other; without the band both spawn before the bound."""
+        bound = settings(memory_budget_mib=4096, queue_bound_seconds=10)
+        conn = board()
+        ready(conn, "t_a")
+        ready(conn, "t_b")
+        tick(3796, budget_mib=4096, now=-5)  # 300 MiB free: no worker
+        for now in range(0, 30, 5):  # 700 MiB free: held at no worker
+            self.assertEqual(self.tick_and_refuse(conn, bound, now, 3396)[:2], ([], []), now)
+        spawned, refused, record = self.tick_and_refuse(conn, bound, 30, 3396)
+        self.assertEqual((spawned, refused, record["held"]), (["t_a"], ["t_b"], False))
+
+        admission._last_decision = None
+        conn = board()
+        ready(conn, "t_a")
+        ready(conn, "t_b")
+        with mock.patch.object(admission, "HYSTERESIS_BAND_MIB", 0):
+            tick(3796, budget_mib=4096, now=-5)
+            outcomes = [self.tick_and_refuse(conn, bound, now, 3396)[:2] for now in (0, 5)]
+        self.assertEqual(outcomes, [(["t_a"], []), (["t_b"], [])])
 
     def test_a_working_set_that_stays_inside_the_band_spawns_again_once_the_hold_ends(self):
         # Coordinators that wait on their children hold 3,536 MiB of the 4,096 MiB budget:

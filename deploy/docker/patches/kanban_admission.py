@@ -43,7 +43,7 @@ Three admission decisions, each a function the dispatcher patch
   the ready loop never reached is asked the first four. Nor a child of a
   request already running: its wait belongs to the coordinator the thread is
   subscribed to. Nor on a tick the hysteresis held: the refusal waits for a
-  tick that decides on its reading.
+  tick it did not hold.
 
 A ``capacity`` block carries one sentence of cause and the options, so the
 front door can answer with the alternatives instead of retrying. Every log
@@ -940,9 +940,10 @@ def tick_was_limited(result: Any, *, spawn_budget: Optional[int], spawned: int) 
     per-class reservation held back is a quota case, excluded from the
     refusal rather than a cause of it. A tick the hysteresis held is never
     limited: its reading would have spawned a card the tick cannot name, so
-    no tick refuses a card its own reading would have spawned. A tick inside
-    the hold whose reading decides (a dip under the line) is limited as any
-    other, so a card the hold kept waiting can be refused there.
+    no tick refuses a card its own reading would have spawned. A tick the
+    hysteresis did not hold is limited as any other, a dip inside the hold
+    and the tick that ends it among them, so a card the hold kept waiting can
+    be refused there.
     """
     record = getattr(result, RESULT_ATTR, None)
     if isinstance(record, Mapping) and record.get(RECORD_HELD):
