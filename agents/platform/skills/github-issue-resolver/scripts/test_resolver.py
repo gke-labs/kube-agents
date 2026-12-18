@@ -1770,7 +1770,7 @@ def _repos(count):
 
 def _listed(forge):
     """The repositories whose open issues a poll listed, in call order."""
-    return [payload["repository"] for payload in forge.payloads("issue-list") if "excludeLabels" in payload]
+    return [payload["repository"] for payload in forge.payloads("issue-list") if "labels" not in payload]
 
 
 class HoldingForge(FakeForge):
@@ -1824,6 +1824,7 @@ class WalkingPollTest(ResolverTest):
         grace=(NO_DEADLINE, NO_DEADLINE),
         turn="",
         unfinished=None,
+        large=None,
     ):
         args = argparse.Namespace(
             walk=True,
@@ -1832,6 +1833,7 @@ class WalkingPollTest(ResolverTest):
             behind=json.dumps(behind) if behind else "",
             turn=turn,
             unfinished=json.dumps(unfinished) if unfinished else "",
+            large=json.dumps(large) if large else "",
         )
         with contextlib.ExitStack() as stack:
             if clock is not None:
@@ -1932,7 +1934,7 @@ class WalkingPollTest(ResolverTest):
 
         def tick(verb, repo, count):
             if verb == "issue-list":
-                clock.now += seconds / 2
+                clock.now += seconds
             return False
 
         forge.hold = tick
@@ -2026,8 +2028,8 @@ class WalkingPollTest(ResolverTest):
     def test_a_hold_part_of_the_way_keeps_what_was_seen_and_stops_before_the_held_repository(self):
         forge = HoldingForge(
             issues={"org/r00": [issue(4)], "org/r03": [issue(1, labels=["priority:p0"])]},
-            # Two calls a repository: the fifth call is the sweep of `org/r02`.
-            hold=lambda verb, repo, count: count >= 4,
+            # One call a repository: the third call is the listing of `org/r02`.
+            hold=lambda verb, repo, count: count >= 2,
         )
         payload, _ = self.walk(forge=forge, repos=_repos(5), at_a_time=1)
         self.assertEqual(payload["status"], "FOUND")
@@ -2047,10 +2049,15 @@ class WalkingPollTest(ResolverTest):
         self.assertEqual(_listed(forge), ["org/r00", "org/r01"])
 
     def test_a_hold_on_the_listing_after_a_sweep_that_went_through_leaves_the_repository_unfinished(self):
-        forge = HoldingForge(hold=lambda verb, repo, count: repo == "org/r01" and count == 3)
+        # `org/r01` answers a full page, so its sweep and its filtered listing follow: the fourth call.
+        forge = HoldingForge(
+            issues={"org/r01": [issue(number) for number in range(1, 101)]},
+            hold=lambda verb, repo, count: repo == "org/r01" and count == 3,
+        )
         payload, _ = self.walk(forge=forge, repos=_repos(3), at_a_time=1)
         self.assertEqual((payload["walk"]["behind"], payload["walk"]["held_at"]), ({"org": ["org/r01", "org/r02"]}, "org/r01"))
-        self.assertEqual(_listed(forge), ["org/r00"])
+        self.assertEqual(payload["status"], "NO_ISSUES")
+        self.assertEqual([sorted(set(sent) - {"repository", "state", "limit"}) for sent in forge.payloads("issue-list")], [["onePage"], ["onePage"], ["labels"]])
 
     def test_a_hold_on_a_stale_claim_s_escalation_leaves_the_repository_unfinished(self):
         stale = issue(4, labels=["status:in-progress"], updated="2020-01-01T00:00:00Z")
@@ -2064,7 +2071,8 @@ class WalkingPollTest(ResolverTest):
                     (payload["walk"]["behind"], payload["walk"]["stopped"], payload["walk"]["held_at"]),
                     ({"org": ["org/r00", "org/r01"]}, "held", "org/r00"),
                 )
-                self.assertEqual(_listed(forge), [])
+                # Its one listing was answered; the walk did not go on to the next repository.
+                self.assertEqual(_listed(forge), ["org/r00"])
 
     def test_a_hold_inside_a_group_of_five_finishes_only_the_repositories_before_it(self):
         forge = HoldingForge(
@@ -2342,7 +2350,7 @@ class WalkingPollTest(ResolverTest):
 
         def slow(verb, repo, count):
             if verb == "issue-list":
-                clock.now += 50
+                clock.now += 100
             return False
 
         first = {}
@@ -2506,6 +2514,53 @@ class WalkingPollTest(ResolverTest):
             },
         )
         self.assertEqual((payload["status"], payload["repository"]), ("FOUND", "org/r03"))
+
+    def test_a_large_repository_s_visits_are_counted_only_when_a_visit_listed_it(self):
+        forge = self._hanging("org/r02")
+        large = {"org/r01": 2, "org/r02": 3, "org/r06": 4}
+        with self.left_behind(forge):
+            payload, _ = self.walk(forge=forge, repos=_repos(8), run_seconds=1, grace=(0.3, 0.6), large=large)
+        self.assertEqual((payload["walk"]["unfinished"], payload["walk"]["seen"]), (["org/r02"], 4))
+        # One was listed, one's visit did not end, and the run did not reach the third.
+        self.assertEqual(payload["walk"]["large"], {"org/r01": 3, "org/r02": 3, "org/r06": 4})
+
+    def test_a_visit_that_ends_after_the_walk_left_it_changes_no_large_count(self):
+        """A large repository's visit ends after its wait and before the report: its count is as handed."""
+        repos = [f"o{owner:02d}/r{index}" for owner in range(6) for index in range(5)]
+        late, last = "o01/r2", repos[-1]
+        whole, full = [issue(n) for n in range(1, 50)], [issue(n) for n in range(1, 101)]
+        test_at = resolver.POLL_LARGE_TEST_EVERY - 1
+        visit = resolver._visit
+        for name, visits, rows, listings in (
+            ("kept: no count", 2, whole, 2),
+            ("tested and whole: not forgotten", test_at, whole, 1),
+            ("tested and not whole: not counted from 0", test_at, full, 3),
+        ):
+            with self.subTest(case=name):
+                forge = self._hanging(late, issues={late: rows})
+                ended = threading.Event()
+
+                def visit_and_tell(repo, walking, forge=forge, ended=ended):
+                    if repo == last:
+                        # The walk is at its last repository: the visit it left ends now, before the report.
+                        forge.release.set()
+                        self.assertTrue(ended.wait(10))
+                    try:
+                        return visit(repo, walking)
+                    finally:
+                        if repo == late:
+                            ended.set()
+
+                with self.left_behind(forge), mock.patch.object(resolver, "_visit", visit_and_tell):
+                    payload, _ = self.walk(
+                        forge=forge, repos=repos, run_seconds=2, grace=(0.3, 0.6), large={late: visits, "o05/r0": 1}
+                    )
+                    # Ended inside the run, not at the test's release of what the run left behind.
+                    self.assertTrue(ended.is_set())
+                self.assertEqual(payload["walk"]["unfinished"], [late])
+                # The visit made every call of its kind, and its repository's count did not move; one that was listed did.
+                self.assertEqual(len([sent for sent in forge.payloads("issue-list") if sent["repository"] == late]), listings)
+                self.assertEqual(payload["walk"]["large"], {late: visits, "o05/r0": 2})
 
     # -- a repository whose visit does not end ---------------------------------
 
@@ -3042,7 +3097,7 @@ class WalkingPollTest(ResolverTest):
         self.assertEqual(payload["unreachable_repos"], repos)
         self.assertEqual(
             payload["walk"],
-            {"after": "b/1", "behind": {}, "finished": 4, "seen": 4, "of": 4, "stopped": "", "held_at": ""},
+            {"after": "b/1", "behind": {}, "finished": 4, "seen": 4, "of": 4, "stopped": "", "held_at": "", "large": dict.fromkeys(repos, 0)},
         )
         self.assertEqual(sorted(p["repository"] for p in forge.payloads("issue-list") if "labels" in p), repos)
         # No tracker anywhere: each repository named once.
@@ -3189,7 +3244,7 @@ class WalkingPollTest(ResolverTest):
             with self.subTest(repo=name):
                 self.assertEqual(
                     [verb for verb, payload in forge.calls if payload["repository"] == name],
-                    ["issue-list", "issue-comment", "issue-update", "issue-list"],
+                    ["issue-list", "issue-comment", "issue-update"],
                 )
 
     def test_the_answer_does_not_depend_on_which_repository_answers_first(self):
@@ -3215,7 +3270,17 @@ class WalkingPollTest(ResolverTest):
         # run: the walk does not wait on it, and comes back when it comes round.
         self.assertEqual(
             payload["walk"],
-            {"after": "org/r04", "behind": {}, "finished": 5, "seen": 5, "of": 5, "stopped": "", "held_at": ""},
+            {
+                "after": "org/r04",
+                "behind": {},
+                "finished": 5,
+                "seen": 5,
+                "of": 5,
+                "stopped": "",
+                "held_at": "",
+                # Its one listing was refused: the two calls decide it, this run and the next.
+                "large": {"org/r01": 0},
+            },
         )
         self.assertIn("org/r01: FORGE_NOT_FOUND", self.stderr)
 
@@ -3242,7 +3307,8 @@ class WalkingPollTest(ResolverTest):
     def test_every_repository_seen_refusing_is_an_error_with_today_s_reason(self):
         # A run its time limit stopped, with no rate-limit answer in it.
         clock = _Clock()
-        forge = self._ticking(clock, 100, refuse={"org/r00": "FORGE_UNAUTHENTICATED", "org/r01": "FORGE_UNAUTHENTICATED"})
+        # A repository that refuses takes three listings: 100 seconds in all.
+        forge = self._ticking(clock, 100 / 3, refuse={"org/r00": "FORGE_UNAUTHENTICATED", "org/r01": "FORGE_UNAUTHENTICATED"})
         payload, code = self.walk(forge=forge, repos=_repos(4), run_seconds=150, clock=clock, at_a_time=1)
         self.assertEqual(payload["walk"]["stopped"], "time")
         self.assertEqual(code, 1)
@@ -3254,7 +3320,8 @@ class WalkingPollTest(ResolverTest):
         # Two repositories refuse for different reasons and the limit passes
         # before the other two are reached: the fault speaks for the two only.
         clock = _Clock()
-        forge = self._ticking(clock, 100, refuse={"org/r00": "FORGE_NOT_FOUND", "org/r01": "FORGE_CALL_FAILED"})
+        # A repository that refuses takes three listings: 100 seconds in all.
+        forge = self._ticking(clock, 100 / 3, refuse={"org/r00": "FORGE_NOT_FOUND", "org/r01": "FORGE_CALL_FAILED"})
         payload, code = self.walk(forge=forge, repos=_repos(4), run_seconds=150, clock=clock, at_a_time=1)
         self.assertEqual(code, 1)
         self.assertEqual((payload["status"], payload["reason"]), ("ERROR", "REPO_UNREACHABLE"))
@@ -3282,7 +3349,7 @@ class WalkingPollTest(ResolverTest):
 
         class SlowForge(NoIssueTrackerForge):
             def __call__(self, verb, payload, job=""):
-                if verb == "issue-list" and "excludeLabels" in payload:
+                if verb == "issue-list" and ("excludeLabels" in payload or payload["repository"] == "bb/infra"):
                     clock.now += 100
                 return super().__call__(verb, payload, job)
 
@@ -3349,7 +3416,8 @@ class WalkingPollTest(ResolverTest):
         self.assertEqual((code, payload["error"]), (1, "every managed repository refused the listing"))
         # A partial run counts the names, not the entries.
         clock = _Clock()
-        forge = self._ticking(clock, 100, refuse={"org/a": "FORGE_NOT_FOUND", "org/b": "FORGE_CALL_FAILED"})
+        # A repository that refuses takes three listings: 100 seconds in all.
+        forge = self._ticking(clock, 100 / 3, refuse={"org/a": "FORGE_NOT_FOUND", "org/b": "FORGE_CALL_FAILED"})
         payload, code = self.walk(
             forge=forge, repos=("org/a", "org/b", "org/a", "org/c", "org/d"), run_seconds=150, clock=clock, at_a_time=1
         )
@@ -3425,7 +3493,7 @@ class WalkingPollTest(ResolverTest):
         )
         payload, _ = self.walk(forge=forge, repos=_repos(3))
         self.assertEqual(payload["status"], "FOUND")
-        # Every verb the walking poll has: both listings, the escalation's
+        # Every verb the walking poll has: the listing, the escalation's
         # comment and label move, and the capabilities question.
         self.assertEqual(set(forge.verbs()), {"issue-list", "issue-comment", "issue-update", "capabilities"})
         self.assertEqual(len(forge.jobs), len(forge.calls))
@@ -3441,7 +3509,7 @@ class WalkingPollTest(ResolverTest):
 
         def vcs_call(endpoint, verb, payload, job=""):
             sent.append((verb, payload.get("repository"), job))
-            return {"issues": []}
+            return {"issues": [], "truncated": False}
 
         with mock.patch.object(credential_proxy_client, "vcs_call", vcs_call), \
              mock.patch.dict(os.environ, {vcs_client.BROKER_ENDPOINT_VAR: "http://broker.invalid"}), \
@@ -3451,7 +3519,7 @@ class WalkingPollTest(ResolverTest):
             resolver.handle_poll(argparse.Namespace(walk=True, after="", run_seconds=480))
             walked, sent[:] = list(sent), []
             resolver.handle_poll(argparse.Namespace())
-        self.assertEqual(walked, [("issue-list", "acme/toolkit", "issue-poll")] * 2)
+        self.assertEqual(walked, [("issue-list", "acme/toolkit", "issue-poll")])
         self.assertEqual(sent, [("issue-list", "acme/toolkit", "")] * 2)
 
     def test_a_plain_poll_and_the_model_s_own_verbs_name_no_job(self):
@@ -3765,18 +3833,26 @@ class PollPassThroughTest(ResolverTest):
                     repos=repos,
                 )
                 self.assertEqual(code, golden["code"])
+                # A refused one listing is not the answer: the plain poll's two calls follow it.
+                refused = name in ("refused", "codeless")
                 self.assertEqual(
                     payload.pop("walk"),
-                    {"after": repos[0], "behind": {}, "finished": 1, "seen": 1, "of": 1, "stopped": "", "held_at": ""},
+                    {
+                        **{"after": repos[0], "behind": {}, "finished": 1, "seen": 1, "of": 1, "stopped": "", "held_at": ""},
+                        **({"large": dict.fromkeys(repos, 0)} if refused else {}),
+                    },
                 )
-                # The plain poll's answer and calls, less the chosen issue's comments.
+                # The plain poll's answer, less the chosen issue's comments.
                 plain = json.loads(golden["stdout"])
                 plain.pop("comments", None)
                 plain.pop("comments_truncated", None)
                 self.assertEqual(payload, plain)
+                # One listing in place of the plain poll's two, and its escalation calls.
+                one = ["issue-list", {"state": "open", "limit": 100, "onePage": True, "repository": repos[0]}]
                 self.assertEqual(
                     [[verb, sent] for verb, sent in forge.calls],
-                    [call for call in golden["calls"] if call[0] != "issue-view"],
+                    [one]
+                    + [call for call in golden["calls"] if call[0] != "issue-view" and (refused or call[0] != "issue-list")],
                 )
                 self.assertEqual(
                     {job for (verb, _), job in zip(forge.calls, forge.jobs) if verb != "issue-update"}, {"issue-poll"}
@@ -3814,6 +3890,622 @@ class PollPassThroughTest(ResolverTest):
             with self.subTest(word=word):
                 self.assertNotIn(word, skill)
                 self.assertNotIn(word, out.getvalue())
+
+
+class MixedRowsForge(FakeForge):
+    """`FakeForge` whose rows include pull requests (`pull=True`), answered as the GitHub provider answers.
+
+    `onePage` is the first `limit` open rows with the pull requests dropped,
+    truncated when those rows fill the page. A filtered listing reads issues
+    only, and matches a label whatever its case, as GitHub's filter does. For a
+    repository in `unlisted` every listing but the one with an exclusion is
+    refused: on GitHub that one is the search, another endpoint.
+    """
+
+    def __init__(self, *args, unlisted=(), **kwargs):
+        super().__init__(*args, **kwargs)
+        self.unlisted = set(unlisted)
+
+    def _issue_list(self, repo, payload):
+        if repo in self.unlisted and "excludeLabels" not in payload:
+            raise vcs_client.VcsError(f"the forge refused issue-list on {repo}", code="FORGE_CALL_FAILED")
+        rows = [row for row in self._rows(repo) if row["state"] == "open"]
+        limit = payload["limit"]
+        if payload.get("onePage"):
+            page = rows[:limit]
+            found = [dict(row) for row in page if not row.get("pull")]
+            return {"issues": found, "count": len(found), "truncated": len(page) >= limit}
+        want = {name.casefold() for name in payload.get("labels") or []}
+        skip = {name.casefold() for name in payload.get("excludeLabels") or []}
+        found = []
+        for row in rows:
+            held = {name.casefold() for name in row["labels"]}
+            if not row.get("pull") and not (want - held) and not (skip & held):
+                found.append(dict(row))
+        found = found[:limit]
+        return {"issues": found, "count": len(found), "truncated": len(found) >= limit}
+
+
+def _mixed_rows(count, last):
+    """`count` rows, newest first: pull requests and plain issues in turn, then `last`, the oldest."""
+    rows = [
+        issue(1000 + index, pull=index % 2 == 0, labels=["priority:p0"] if index % 2 == 0 else [])
+        for index in range(count - 1)
+    ]
+    return rows + [last]
+
+
+class OneListingTest(ResolverTest):
+    """A walking poll lists a repository once; a truncated answer takes the plain poll's two calls."""
+
+    STALE = {"labels": ["status:in-progress"], "updated": "2020-01-01T00:00:00Z"}
+    OLDEST_P0 = issue(7, labels=["priority:critical"], created="2026-01-01T00:00:00Z")
+    # Name -> (the rows of each repository, how many `issue-list` calls each takes from a walking poll).
+    # The scenarios in which every listing of `org/a` but the filtered one is refused.
+    UNLISTED = {"the first call refused": {"org/a"}, "the first call refused, nothing to choose": {"org/a"}}
+    SCENARIOS = {
+        "quiet": ({"org/a": []}, {"org/a": 1}),
+        "pull requests are not issues": (
+            {"org/a": [issue(5, pull=True, labels=["blocker"], created="2020-01-01T00:00:00Z"), issue(6)]},
+            {"org/a": 1},
+        ),
+        "only pull requests": ({"org/a": [issue(5, pull=True, labels=["blocker"])]}, {"org/a": 1}),
+        "skip labels and claims": (
+            {
+                "org/a": [
+                    issue(1, labels=["priority:p0", "agent:ignore"]),
+                    issue(2, labels=["priority:p0", "status:in-progress"], updated="2999-01-01T00:00:00Z"),
+                    issue(3, labels=["priority:p0", "status:escalation-needed"]),
+                    issue(4, labels=["priority:p0", "status:resolved"]),
+                    issue(5, labels=["priority:p0", "agent:audit"]),
+                    issue(6, labels=["priority:p0", "agent:delivery-watch"]),
+                    issue(8, labels=["priority:p0", "agent:onboarding"]),
+                    issue(9, labels=["bug"], created="2026-09-01T00:00:00Z"),
+                    issue(10, labels=["bug"], created="2026-02-01T00:00:00Z"),
+                    issue(11, labels=["documentation"], created="2020-01-01T00:00:00Z"),
+                ]
+            },
+            {"org/a": 1},
+        ),
+        "a stale claim is released and not chosen": (
+            {"org/a": [issue(4, **STALE), issue(8)], "org/b": [issue(3, **{**STALE, "labels": ["blocker", "status:in-progress"]})]},
+            {"org/a": 1, "org/b": 1},
+        ),
+        "labels in another case": (
+            {
+                "org/a": [
+                    issue(1, labels=["Priority:P0", "Agent:IGNORE"]),
+                    issue(2, labels=["STATUS:In-Progress", "blocker"], updated="2020-01-01T00:00:00Z"),
+                    issue(3, labels=["Status:in-progress", "blocker"], updated="2999-01-01T00:00:00Z"),
+                    issue(4, labels=["AGENT:Audit", "blocker"]),
+                    issue(5, labels=["Bug"]),
+                    issue(6),
+                ]
+            },
+            {"org/a": 1},
+        ),
+        "the first call refused": ({"org/a": [issue(6), issue(4, **STALE)], "org/b": [issue(9)]}, {"org/a": 3, "org/b": 1}),
+        "the first call refused, nothing to choose": ({"org/a": []}, {"org/a": 3}),
+        "nothing but claims": ({"org/a": [issue(2, labels=["status:in-progress"], updated="2999-01-01T00:00:00Z")]}, {"org/a": 1}),
+        "99 rows": ({"org/a": _mixed_rows(99, OLDEST_P0)}, {"org/a": 1}),
+        "100 rows": ({"org/a": _mixed_rows(100, OLDEST_P0)}, {"org/a": 3}),
+        "101 rows": ({"org/a": _mixed_rows(101, OLDEST_P0)}, {"org/a": 3}),
+        "an issue and a stale claim behind a page of pull requests": (
+            {"org/a": [issue(1000 + n, pull=True) for n in range(100)] + [issue(4, **STALE), dict(OLDEST_P0)]},
+            {"org/a": 3},
+        ),
+        "100 issues and more": ({"org/a": [issue(n, created=f"2026-01-01T00:{n % 60:02d}:00Z") for n in range(1, 131)]}, {"org/a": 3}),
+        "a large repository beside small ones": (
+            {"org/a": [issue(6)], "org/b": _mixed_rows(120, OLDEST_P0), "org/c": [issue(2, labels=["priority:p1"])]},
+            {"org/a": 1, "org/b": 3, "org/c": 1},
+        ),
+    }
+
+    def _both(self, name):
+        """The plain poll and the walking poll over the same rows: each one's answer and forge."""
+        rows, _ = self.SCENARIOS[name]
+        repos = sorted(rows)
+        unlisted = self.UNLISTED.get(name, ())
+        plain_forge, walking_forge = MixedRowsForge(issues=rows, unlisted=unlisted), MixedRowsForge(issues=rows, unlisted=unlisted)
+        plain, plain_code = self.poll(forge=plain_forge, repos=repos)
+        walked, walked_code = self.drive(
+            resolver.handle_poll, argparse.Namespace(walk=True, after="", run_seconds=480), forge=walking_forge, repos=repos
+        )
+        self.assertEqual((plain_code, walked_code), (None, None))
+        return plain, plain_forge, walked, walking_forge
+
+    def _walk(self, forge, repos=("acme/toolkit",), large=None):
+        """One walking run over `repos`, handed `large` as the gate hands it; its answer."""
+        args = argparse.Namespace(walk=True, after="", run_seconds=480, large=json.dumps(large) if large is not None else "")
+        payload, code = self.drive(resolver.handle_poll, args, forge=forge, repos=list(repos))
+        self.assertIsNone(code)
+        return payload
+
+    @staticmethod
+    def _kinds(forge, repo="acme/toolkit"):
+        """Which listing each `issue-list` call of `repo` was, in order."""
+        return [
+            "one" if "onePage" in sent else "claims" if "labels" in sent else "filtered"
+            for sent in forge.payloads("issue-list")
+            if sent["repository"] == repo
+        ]
+
+    def test_one_listing_chooses_what_the_two_calls_choose(self):
+        for name in self.SCENARIOS:
+            with self.subTest(scenario=name):
+                plain, plain_forge, walked, walking_forge = self._both(name)
+                plain.pop("comments", None)
+                plain.pop("comments_truncated", None)
+                walk = walked.pop("walk")
+                self.assertEqual(walk["finished"], len(plain_forge.issues))
+                self.assertEqual(walked, plain)
+                # And the same stale claims were released, with the same comment.
+                self.assertEqual(walking_forge.issues, plain_forge.issues)
+                bodies = lambda forge: {key: [said["body"] for said in thread] for key, thread in forge.comments.items()}
+                self.assertEqual(bodies(walking_forge), bodies(plain_forge))
+                # The repositories whose listing was truncated are reported, and no other.
+                rows, listings = self.SCENARIOS[name]
+                self.assertEqual(walk.get("large", {}), {repo: 0 for repo in rows if listings[repo] > 1})
+                # A run handed every repository as large chooses the same, with the plain poll's calls.
+                handed_forge = MixedRowsForge(issues=rows, unlisted=self.UNLISTED.get(name, ()))
+                handed = self._walk(handed_forge, sorted(rows), large=sorted(rows))
+                handed.pop("walk")
+                self.assertEqual(handed, plain)
+                self.assertEqual(handed_forge.issues, plain_forge.issues)
+                self.assertEqual(
+                    sorted(handed_forge.payloads("issue-list"), key=json.dumps),
+                    sorted(plain_forge.payloads("issue-list"), key=json.dumps),
+                )
+
+    # -- a repository kept as large ----------------------------------------------
+
+    def test_a_truncated_repository_is_reported_and_takes_two_calls_from_the_next_run(self):
+        rows = [issue(number) for number in range(1, 131)]
+        forge = MixedRowsForge(issues={"acme/toolkit": rows})
+        first = self._walk(forge)
+        self.assertEqual(first["walk"]["large"], {"acme/toolkit": 0})
+        self.assertEqual(self._kinds(forge), ["one", "claims", "filtered"])
+        forge = MixedRowsForge(issues={"acme/toolkit": rows})
+        second = self._walk(forge, large=first["walk"]["large"])
+        self.assertEqual(self._kinds(forge), ["claims", "filtered"])
+        # Kept, with the visit counted.
+        self.assertEqual(second["walk"]["large"], {"acme/toolkit": 1})
+        self.assertEqual((second["status"], second["issue_number"]), (first["status"], first["issue_number"]))
+
+    def _visits(self, rows, runs, large=None, forge_class=MixedRowsForge):
+        """`runs` walking runs over one repository, each handed what the one before reported: each run's listings and report."""
+        kinds, reports = [], []
+        for _ in range(runs):
+            forge = forge_class(issues={"acme/toolkit": rows})
+            large = self._walk(forge, large=large)["walk"].get("large")
+            kinds.append(self._kinds(forge))
+            reports.append(large)
+        return kinds, reports
+
+    def test_a_page_of_pull_requests_takes_the_one_listing_again_on_every_sixth_visit_only(self):
+        self.assertEqual(resolver.POLL_LARGE_TEST_EVERY, 6)
+        # Few issues, and a page of open pull requests in front of them: both filtered calls are short every time.
+        rows = [issue(1000 + n, pull=True) for n in range(100)] + [issue(4), issue(5)]
+        kinds, reports = self._visits(rows, 13)
+        self.assertEqual([len(visit) for visit in kinds], [3, 2, 2, 2, 2, 2, 3, 2, 2, 2, 2, 2, 3])
+        tested, two = ["one", "claims", "filtered"], ["claims", "filtered"]
+        self.assertEqual(kinds, [tested, two, two, two, two, two] * 2 + [tested])
+        self.assertEqual(reports, [{"acme/toolkit": visits} for visits in [0, 1, 2, 3, 4, 5] * 2 + [0]])
+
+    def test_short_filtered_calls_alone_do_not_forget_it(self):
+        claim = {"labels": ["status:in-progress"], "updated": "2999-01-01T00:00:00Z"}
+        for name, rows in (
+            ("both short", [issue(n) for n in range(1, 60)] + [issue(n, **claim) for n in range(60, 100)]),
+            ("quiet", []),
+            ("the filtered listing full", [issue(n) for n in range(1, 101)]),
+        ):
+            for visits in range(resolver.POLL_LARGE_TEST_EVERY - 1):
+                with self.subTest(case=name, visits=visits):
+                    forge = FakeForge(issues={"acme/toolkit": rows})
+                    payload = self._walk(forge, large={"acme/toolkit": visits})
+                    self.assertEqual(self._kinds(forge), ["claims", "filtered"])
+                    self.assertEqual(payload["walk"]["large"], {"acme/toolkit": visits + 1})
+
+    def test_it_is_forgotten_when_the_test_listing_is_whole_and_that_visit_is_one_call(self):
+        claim = {"labels": ["status:in-progress"], "updated": "2999-01-01T00:00:00Z"}
+        stale = {"labels": ["status:in-progress"], "updated": "2020-01-01T00:00:00Z"}
+        rows = [issue(n) for n in range(1, 60)] + [issue(n, **claim) for n in range(60, 99)] + [issue(99, **stale)]
+        forge = FakeForge(issues={"acme/toolkit": rows})
+        plain, _ = self.poll(forge=FakeForge(issues={"acme/toolkit": [dict(row) for row in rows]}))
+        payload = self._walk(forge, large={"acme/toolkit": resolver.POLL_LARGE_TEST_EVERY - 1})
+        self.assertEqual(self._kinds(forge), ["one"])
+        self.assertNotIn("large", payload["walk"])
+        # The one listing's answer is the visit's: the plain poll's choice, and the stale claim released.
+        self.assertEqual((payload["status"], payload["issue_number"]), (plain["status"], plain["issue_number"]))
+        self.assertEqual(forge._find("acme/toolkit", 99)["labels"], ["status:escalation-needed"])
+        # The run after it is handed none and takes the one listing.
+        forge = FakeForge(issues={"acme/toolkit": rows})
+        self._walk(forge, large=payload["walk"].get("large"))
+        self.assertEqual(self._kinds(forge), ["one"])
+
+    def test_a_repository_that_shrinks_is_forgotten_at_its_next_test_and_not_before(self):
+        kinds, reports = self._visits([issue(n) for n in range(1, 50)], 7, large={"acme/toolkit": 0}, forge_class=FakeForge)
+        self.assertEqual([len(visit) for visit in kinds], [2, 2, 2, 2, 2, 1, 1])
+        self.assertEqual(reports, [{"acme/toolkit": visits} for visits in (1, 2, 3, 4, 5)] + [None, None])
+
+    def test_a_test_listing_that_is_not_whole_starts_the_count_again(self):
+        for name, rows in (
+            ("100 issues", [issue(n) for n in range(1, 101)]),
+            ("a page of pull requests", [issue(1000 + n, pull=True) for n in range(100)] + [issue(4)]),
+        ):
+            with self.subTest(case=name):
+                forge = MixedRowsForge(issues={"acme/toolkit": rows})
+                payload = self._walk(forge, large={"acme/toolkit": resolver.POLL_LARGE_TEST_EVERY - 1})
+                self.assertEqual(self._kinds(forge), ["one", "claims", "filtered"])
+                self.assertEqual(payload["walk"]["large"], {"acme/toolkit": 0})
+
+    def test_a_refused_test_listing_falls_back_to_the_two_calls_and_a_rate_limited_one_is_tried_again(self):
+        due = resolver.POLL_LARGE_TEST_EVERY - 1
+        # Refused for anything but rate limit: the two calls answer this visit, and the count starts again.
+        rows = {"org/a": [issue(6)]}
+        forge = MixedRowsForge(issues=rows, unlisted={"org/a"})
+        payload = self._walk(forge, repos=("org/a",), large={"org/a": due})
+        self.assertEqual(self._kinds(forge, "org/a"), ["one", "claims", "filtered"])
+        self.assertEqual((payload["status"], payload["issue_number"]), ("FOUND", 6))
+        self.assertEqual(payload["walk"]["large"], {"org/a": 0})
+        # Every listing refused: the same three calls, kept, counted again from none.
+        forge = FakeForge(refuse={"issue-list": "FORGE_NOT_FOUND"})
+        payload, _ = self.drive(
+            resolver.handle_poll,
+            argparse.Namespace(walk=True, after="", run_seconds=480, large=json.dumps({"acme/toolkit": due})),
+            forge=forge,
+        )
+        self.assertEqual(self._kinds(forge), ["one", "claims", "filtered"])
+        self.assertEqual(payload["walk"]["large"], {"acme/toolkit": 0})
+        # Rate limited: one call, the visit is held, and the test is still due at the next visit.
+        forge = FakeForge(refuse={"issue-list": "FORGE_RATE_LIMITED"})
+        payload, _ = self.drive(
+            resolver.handle_poll,
+            argparse.Namespace(walk=True, after="", run_seconds=480, large=json.dumps({"acme/toolkit": due})),
+            forge=forge,
+        )
+        self.assertEqual(self._kinds(forge), ["one"])
+        self.assertEqual(payload["walk"]["large"], {"acme/toolkit": due})
+        self.assertEqual(payload["walk"]["seen"], 0)
+
+    def test_a_visit_that_did_not_list_it_keeps_it_and_does_not_count(self):
+        for refuse in ({"issue-list": "FORGE_RATE_LIMITED"}, {"issue-list": "FORGE_NOT_FOUND"}):
+            for visits in (0, 3):
+                with self.subTest(refuse=refuse, visits=visits):
+                    forge = FakeForge(refuse=refuse)
+                    payload, _ = self.drive(
+                        resolver.handle_poll,
+                        argparse.Namespace(walk=True, after="", run_seconds=480, large=json.dumps({"acme/toolkit": visits})),
+                        forge=forge,
+                    )
+                    self.assertNotIn("one", self._kinds(forge))
+                    self.assertEqual(payload["walk"]["large"], {"acme/toolkit": visits})
+
+    # -- a repository with no issue tracker is not large -------------------------
+
+    def _run(self, forge, repos=("ws/infra",), large=None):
+        """One walking run as a process of its own, so `capabilities` is asked again: its answer, whatever it exits with."""
+        resolver._NO_TRACKER.clear()
+        self.addCleanup(resolver._NO_TRACKER.clear)
+        args = argparse.Namespace(walk=True, after="", run_seconds=480, large=json.dumps(large) if large is not None else "")
+        payload, _ = self.drive(resolver.handle_poll, args, forge=forge, repos=list(repos))
+        return payload
+
+    @staticmethod
+    def _calls(forge, repo="ws/infra"):
+        """Every call of `repo`, in order, with the job it named: a listing by which one it was, any other by its verb."""
+        return [
+            (("one" if "onePage" in sent else "claims" if "labels" in sent else "filtered") if verb == "issue-list" else verb, job)
+            for (verb, sent), job in zip(forge.calls, forge.jobs)
+            if sent["repository"] == repo
+        ]
+
+    def _verbs(self, forge, repo="ws/infra"):
+        return [name for name, _ in self._calls(forge, repo)]
+
+    def test_a_repository_with_no_tracker_handed_as_large_is_forgotten_at_that_visit(self):
+        for visits in range(resolver.POLL_LARGE_TEST_EVERY):
+            with self.subTest(visits=visits):
+                forge = NoIssueTrackerForge({"ws/infra"})
+                payload = self._run(forge, large={"ws/infra": visits})
+                self.assertEqual((payload["status"], payload["untracked_repos"]), ("NO_ISSUES", ["ws/infra"]))
+                tested = visits == resolver.POLL_LARGE_TEST_EVERY - 1
+                self.assertEqual(self._verbs(forge), ["one", "capabilities"] if tested else ["claims", "capabilities", "filtered"])
+                self.assertNotIn("large", payload["walk"])
+                # The run after it is handed none: the one listing and the question, two calls.
+                forge = NoIssueTrackerForge({"ws/infra"})
+                payload = self._run(forge, large=payload["walk"].get("large"))
+                self.assertEqual(self._verbs(forge), ["one", "capabilities"])
+                self.assertNotIn("large", payload["walk"])
+
+    def test_a_broker_out_of_reach_keeps_a_repository_with_no_tracker_for_one_visit_only(self):
+        forge = FakeForge(refuse={"issue-list": None})
+        first = self._run(forge)
+        # Every listing refused: the fault answer, and it carries what the gate saves.
+        self.assertEqual((first["status"], first["reason"]), ("ERROR", resolver.BROKER_UNREACHABLE))
+        self.assertEqual(self._verbs(forge), ["one", "claims", "filtered"])
+        self.assertEqual(first["walk"]["large"], {"ws/infra": 0})
+        forge = NoIssueTrackerForge({"ws/infra"})
+        second = self._run(forge, large=first["walk"]["large"])
+        self.assertEqual(self._verbs(forge), ["claims", "capabilities", "filtered"])
+        self.assertEqual(second["untracked_repos"], ["ws/infra"])
+        self.assertNotIn("large", second["walk"])
+        forge = NoIssueTrackerForge({"ws/infra"})
+        self._run(forge, large=second["walk"].get("large"))
+        self.assertEqual(self._verbs(forge), ["one", "capabilities"])
+
+    def test_capabilities_that_could_not_be_read_keep_a_repository_with_no_tracker_until_they_are_read(self):
+        class Unread(NoIssueTrackerForge):
+            """`capabilities` refused for the first `unread` calls."""
+
+            unread = 0
+
+            def __call__(self, verb, payload, job=""):
+                if verb == "capabilities" and self.unread:
+                    self.unread -= 1
+                    self.calls.append((verb, payload))
+                    self.jobs.append(job)
+                    raise vcs_client.VcsError("no answer", code="FORGE_CALL_FAILED")
+                return super().__call__(verb, payload, job)
+
+        # Read at the second asking, in the same visit: named untracked, and not kept.
+        forge = Unread({"ws/infra"})
+        forge.unread = 1
+        payload = self._run(forge)
+        self.assertEqual(self._verbs(forge), ["one", "capabilities", "claims", "capabilities", "filtered"])
+        self.assertEqual(payload["untracked_repos"], ["ws/infra"])
+        self.assertNotIn("large", payload["walk"])
+        # Not read in the whole run: the refusal stands, and the repository is kept as any refused one is.
+        forge = Unread({"ws/infra"})
+        forge.unread = 99
+        first = self._run(forge)
+        self.assertEqual((first["status"], first["reason"]), ("ERROR", "FORGE_UNSUPPORTED"))
+        self.assertEqual(first["walk"]["large"], {"ws/infra": 0})
+        # Read in the next run: forgotten there, and the run after takes two calls.
+        forge = Unread({"ws/infra"})
+        second = self._run(forge, large=first["walk"]["large"])
+        self.assertEqual(self._verbs(forge), ["claims", "capabilities", "filtered"])
+        self.assertEqual(second["untracked_repos"], ["ws/infra"])
+        self.assertNotIn("large", second["walk"])
+        forge = Unread({"ws/infra"})
+        self._run(forge, large=second["walk"].get("large"))
+        self.assertEqual(self._verbs(forge), ["one", "capabilities"])
+
+    def test_a_large_repository_whose_tracker_is_turned_off_is_forgotten(self):
+        rows = {"ws/infra": [issue(number) for number in range(1, 131)]}
+        first = self._run(MixedRowsForge(issues=rows))
+        second = self._run(MixedRowsForge(issues=rows), large=first["walk"]["large"])
+        self.assertEqual(second["walk"]["large"], {"ws/infra": 1})
+        forge = NoIssueTrackerForge({"ws/infra"})
+        third = self._run(forge, large=second["walk"]["large"])
+        self.assertEqual(self._verbs(forge), ["claims", "capabilities", "filtered"])
+        self.assertEqual(third["untracked_repos"], ["ws/infra"])
+        self.assertNotIn("large", third["walk"])
+
+        class TurnedOffAfterTheListing(NoIssueTrackerForge):
+            """The one listing answers a full page; every call after it finds no tracker."""
+
+            def __call__(self, verb, payload, job=""):
+                if "onePage" in payload:
+                    self.calls.append((verb, payload))
+                    self.jobs.append(job)
+                    return {"issues": [issue(number) for number in range(1, 101)], "count": 100, "truncated": True}
+                return super().__call__(verb, payload, job)
+
+        # Turned off between the one listing and the two calls, on a first visit and on a test visit.
+        for large in (None, {"ws/infra": resolver.POLL_LARGE_TEST_EVERY - 1}):
+            with self.subTest(large=large):
+                forge = TurnedOffAfterTheListing({"ws/infra"})
+                payload = self._run(forge, large=large)
+                self.assertEqual(self._verbs(forge), ["one", "claims", "capabilities", "filtered"])
+                self.assertEqual(payload["untracked_repos"], ["ws/infra"])
+                self.assertNotIn("large", payload["walk"])
+
+    def test_repositories_with_no_tracker_do_not_hold_the_places_of_large_ones(self):
+        untracked = [f"a/r{index:02d}" for index in range(resolver.POLL_LARGE_MOST)]
+        repos = untracked + ["z/big"]
+        rows = {"z/big": [issue(number) for number in range(1, 131)]}
+        forge = NoIssueTrackerForge(set(untracked), issues=rows)
+        # Every place handed to one with no tracker, as a file saved before could hold them.
+        first = self._run(forge, repos, large=dict.fromkeys(untracked, 0))
+        self.assertEqual(first["untracked_repos"], untracked)
+        self.assertEqual(first["walk"]["large"], {"z/big": 0})
+        self.assertEqual(self._verbs(forge, "z/big"), ["one", "claims", "filtered"])
+        forge = NoIssueTrackerForge(set(untracked), issues=rows)
+        second = self._run(forge, repos, large=first["walk"]["large"])
+        self.assertEqual(second["walk"]["large"], {"z/big": 1})
+        self.assertEqual(self._verbs(forge, "z/big"), ["claims", "filtered"])
+        self.assertEqual({tuple(self._verbs(forge, repo)) for repo in untracked}, {("one", "capabilities")})
+
+    def test_every_call_of_a_one_listing_visit_and_of_a_fall_back_visit_names_the_issue_poll(self):
+        """Each call in order with its job; the label move after an escalation's comment alone names none."""
+        poll = resolver.FORGE_JOB_ISSUE_POLL
+        stale = issue(4, **self.STALE)
+        escalation = [("issue-comment", poll), ("issue-update", "")]
+        full = [dict(stale)] + [issue(number) for number in range(10, 140)]
+        for name, forge, large, calls in (
+            ("one listing", MixedRowsForge(issues={"ws/infra": [dict(stale), issue(7)]}), None, [("one", poll)] + escalation),
+            (
+                "the fall-back after a full listing",
+                MixedRowsForge(issues={"ws/infra": full}),
+                None,
+                [("one", poll), ("claims", poll)] + escalation + [("filtered", poll)],
+            ),
+            (
+                "the fall-back after a refused listing",
+                MixedRowsForge(issues={"ws/infra": [issue(7)]}, unlisted={"ws/infra"}),
+                None,
+                [("one", poll), ("claims", poll), ("filtered", poll)],
+            ),
+            (
+                "kept as large",
+                MixedRowsForge(issues={"ws/infra": full}),
+                {"ws/infra": 0},
+                [("claims", poll)] + escalation + [("filtered", poll)],
+            ),
+            (
+                "a test listing that is not whole",
+                MixedRowsForge(issues={"ws/infra": full}),
+                {"ws/infra": resolver.POLL_LARGE_TEST_EVERY - 1},
+                [("one", poll), ("claims", poll)] + escalation + [("filtered", poll)],
+            ),
+            ("no tracker", NoIssueTrackerForge({"ws/infra"}), None, [("one", poll), ("capabilities", poll)]),
+            (
+                "no tracker, kept as large",
+                NoIssueTrackerForge({"ws/infra"}),
+                {"ws/infra": 0},
+                [("claims", poll), ("capabilities", poll), ("filtered", poll)],
+            ),
+        ):
+            with self.subTest(visit=name):
+                self._run(forge, large=large)
+                self.assertEqual(self._calls(forge), calls)
+                self.assertEqual(len(forge.calls), len(calls))
+
+    def test_a_repository_that_left_the_list_is_dropped_and_what_is_no_record_of_them_is_none(self):
+        forge = FakeForge()
+        payload = self._walk(forge, repos=("org/a", "org/b"), large=["gone/r", "org/b", 7, "org/b\n"])
+        self.assertEqual(self._kinds(forge, "org/a"), ["one"])
+        self.assertEqual(self._kinds(forge, "org/b"), ["claims", "filtered"])
+        self.assertNotIn("gone/r", [sent["repository"] for sent in forge.payloads("issue-list")])
+        # A bare list of names, as the first shape of the file was: each at no visits.
+        self.assertEqual(payload["walk"]["large"], {"org/b": 1})
+        forge = FakeForge()
+        payload = self._walk(forge, repos=("org/a", "org/b"), large={"gone/r": 2, "org/b": 2, "org/b\n": 1})
+        self.assertEqual(self._kinds(forge, "org/a"), ["one"])
+        self.assertEqual(payload["walk"]["large"], {"org/b": 3})
+        for text in ("{", "7", '"org/a"', "[[", "", "[7]", '{"": 1}', "null", "true"):
+            with self.subTest(text=text):
+                forge = FakeForge()
+                args = argparse.Namespace(walk=True, after="", run_seconds=480, large=text)
+                payload, _ = self.drive(resolver.handle_poll, args, forge=forge, repos=["org/a"])
+                self.assertEqual(self._kinds(forge, "org/a"), ["one"])
+                self.assertNotIn("large", payload["walk"])
+
+    def test_a_count_that_is_not_one_the_poll_reports_is_no_visits(self):
+        for visits in (-1, 6, 7, 10**30, 1.5, 2.0, "3", None, True, False, [2], {"n": 2}):
+            with self.subTest(visits=visits):
+                forge = FakeForge()
+                payload = self._walk(forge, large={"acme/toolkit": visits})
+                # Kept, the two calls alone, and counted from none: neither tested at once nor never.
+                self.assertEqual(self._kinds(forge), ["claims", "filtered"])
+                self.assertEqual(payload["walk"]["large"], {"acme/toolkit": 1})
+
+    def test_no_more_than_the_cap_are_handed_or_reported_and_the_rest_take_the_first_listing(self):
+        self.assertEqual(resolver.POLL_LARGE_MOST, 64)
+        repos = [f"org/r{index:02d}" for index in range(70)]
+        rows = {repo: [issue(number) for number in range(1, 101)] for repo in repos}
+        forge = FakeForge(issues=rows)
+        first = self._walk(forge, repos)
+        self.assertEqual(first["walk"]["large"], dict.fromkeys(repos[:64], 0))
+        for handed in (repos, dict.fromkeys(repos, 0)):
+            forge = FakeForge(issues=rows)
+            # Handed more than the cap, as a file written by hand could: the first 64 count.
+            second = self._walk(forge, repos, large=handed)
+            self.assertEqual({repo: len(self._kinds(forge, repo)) for repo in repos}, {repo: 2 if repo in repos[:64] else 3 for repo in repos})
+            # The ones past the cap were kept again in this run, and the report is cut to the first 64 by name.
+            self.assertEqual(second["walk"]["large"], dict.fromkeys(repos[:64], 1))
+            self.assertEqual((second["status"], second["repository"], second["issue_number"]), (first["status"], first["repository"], first["issue_number"]))
+
+    def test_a_plain_poll_reports_none_and_is_handed_none(self):
+        forge = FakeForge(issues={"acme/toolkit": [issue(number) for number in range(1, 131)]})
+        self._walk(forge)
+        payload, _ = self.poll(forge=forge)
+        self.assertNotIn("walk", payload)
+        self.assertEqual(self._kinds(forge)[-2:], ["claims", "filtered"])
+        self.assertEqual(resolver._large, {})
+
+    def test_the_scenarios_choose_an_issue_where_they_mean_to(self):
+        chosen = {
+            "pull requests are not issues": ("org/a", 6),
+            "skip labels and claims": ("org/a", 10),
+            "labels in another case": ("org/a", 5),
+            "the first call refused": ("org/a", 6),
+            "a stale claim is released and not chosen": ("org/a", 8),
+            "99 rows": ("org/a", 7),
+            "100 rows": ("org/a", 7),
+            "101 rows": ("org/a", 7),
+            "an issue and a stale claim behind a page of pull requests": ("org/a", 7),
+            "a large repository beside small ones": ("org/b", 7),
+        }
+        for name, (repo, number) in chosen.items():
+            with self.subTest(scenario=name):
+                _, _, walked, forge = self._both(name)
+                self.assertEqual((walked["status"], walked["repository"], walked["issue_number"]), ("FOUND", repo, number))
+        for name in ("quiet", "only pull requests", "nothing but claims", "the first call refused, nothing to choose"):
+            with self.subTest(scenario=name):
+                self.assertEqual(self._both(name)[2]["status"], "NO_ISSUES")
+        # The stale claim behind the page of pull requests was released by the fallback's sweep.
+        _, _, _, forge = self._both("an issue and a stale claim behind a page of pull requests")
+        self.assertEqual(forge._find("org/a", 4)["labels"], ["status:escalation-needed"])
+
+    def test_a_repository_takes_one_listing_and_a_truncated_one_takes_the_two_calls_after_it(self):
+        for name, (rows, listings) in self.SCENARIOS.items():
+            with self.subTest(scenario=name):
+                _, plain_forge, _, walking_forge = self._both(name)
+                for repo in rows:
+                    sent = [payload for payload in walking_forge.payloads("issue-list") if payload["repository"] == repo]
+                    self.assertEqual(len(sent), listings[repo])
+                    self.assertEqual(sent[0], {"state": "open", "limit": 100, "onePage": True, "repository": repo})
+                    # What follows a truncated listing is the plain poll's two calls, as it sends them.
+                    self.assertEqual(
+                        sent[1:] or None,
+                        [p for p in plain_forge.payloads("issue-list") if p["repository"] == repo] if listings[repo] > 1 else None,
+                    )
+                    self.assertEqual(len([p for p in plain_forge.payloads("issue-list") if p["repository"] == repo]), 2)
+
+    def test_an_answer_that_does_not_say_it_is_whole_takes_the_two_calls(self):
+        class Unsaid(FakeForge):
+            def _issue_list(self, repo, payload):
+                answer = super()._issue_list(repo, payload)
+                del answer["truncated"]
+                return answer
+
+        forge = Unsaid(issues={"acme/toolkit": [issue(7)]})
+        payload, _ = self.drive(resolver.handle_poll, argparse.Namespace(walk=True, after="", run_seconds=480), forge=forge)
+        self.assertEqual((payload["status"], payload["issue_number"]), ("FOUND", 7))
+        self.assertEqual(len(forge.payloads("issue-list")), 3)
+
+    def test_a_label_is_matched_whatever_its_case(self):
+        rows = [issue(1, labels=["Agent:Ignore"]), issue(2, labels=["Status:In-Progress"], updated="2020-01-01T00:00:00Z"), issue(3)]
+        forge = FakeForge(issues={"acme/toolkit": rows})
+        payload, _ = self.drive(resolver.handle_poll, argparse.Namespace(walk=True, after="", run_seconds=480), forge=forge)
+        self.assertEqual((payload["status"], payload["issue_number"]), ("FOUND", 3))
+        self.assertEqual(forge.verbs(), ["issue-list", "issue-comment", "issue-update"])
+
+    def test_a_rate_limited_listing_is_one_call_and_any_other_refusal_takes_the_two_calls(self):
+        for code, status, kinds in (
+            ("FORGE_RATE_LIMITED", "NO_ISSUES", ["one"]),
+            ("FORGE_NOT_FOUND", "ERROR", ["one", "claims", "filtered"]),
+            (None, "ERROR", ["one", "claims", "filtered"]),
+        ):
+            with self.subTest(code=code):
+                forge = FakeForge(refuse={"issue-list": code})
+                payload, _ = self.drive(
+                    resolver.handle_poll, argparse.Namespace(walk=True, after="", run_seconds=480), forge=forge
+                )
+                self.assertEqual(payload["status"], status)
+                self.assertEqual(forge.verbs(), ["issue-list"] * len(kinds))
+                self.assertEqual(self._kinds(forge), kinds)
+
+    def test_a_repository_whose_one_listing_is_refused_answers_as_the_two_calls_answer(self):
+        """The sweep's refusal is passed over in a plain poll, and the filtered listing is another endpoint."""
+        for repos in (["org/a"], ["org/a", "org/b"]):
+            for rows in ({}, {"org/a": [issue(6)], "org/b": [issue(2)]}):
+                with self.subTest(repos=repos, rows=rows):
+                    plain_forge = MixedRowsForge(issues=rows, unlisted={"org/a"})
+                    plain, plain_code = self.poll(forge=plain_forge, repos=repos)
+                    forge = MixedRowsForge(issues=rows, unlisted={"org/a"})
+                    walked, code = self.drive(
+                        resolver.handle_poll, argparse.Namespace(walk=True, after="", run_seconds=480), forge=forge, repos=repos
+                    )
+                    self.assertEqual((plain_code, code), (None, None))
+                    self.assertEqual(plain["unreachable_repos"], [])
+                    self.assertEqual(walked.pop("walk")["large"], {"org/a": 0})
+                    plain.pop("comments", None)
+                    plain.pop("comments_truncated", None)
+                    self.assertEqual(walked, plain)
+                    self.assertEqual(self._kinds(forge, "org/a"), ["one", "claims", "filtered"])
 
 
 class _Reading:

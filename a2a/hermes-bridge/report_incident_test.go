@@ -146,12 +146,15 @@ func TestAnIncidentIsStoredWhereItsThreadsReplyLooksForIt(t *testing.T) {
 }
 
 // TestAnIncidentKeepsTheSourceItNames: a request naming one of the
-// gateway's sources is stored under it; one naming none under the scheduled
-// reports'; one naming any other is refused and stores nothing.
+// gateway's sources, a thread delivery's or the alert runs' own, is stored
+// under it; one naming none under the scheduled reports'; one naming any
+// other is refused and stores nothing.
 func TestAnIncidentKeepsTheSourceItNames(t *testing.T) {
 	t.Parallel()
 	keep := lib.IncidentKeep{Platform: lib.NotifyPlatformSlack, ChatID: "C0HOME", ThreadID: "1763100000.000100", Report: "Triage report."}
-	for _, tc := range []struct{ source, want string }{{"a2a-triage", "a2a-triage"}, {"", incidentStoreSource}} {
+	for _, tc := range []struct{ source, want string }{
+		{"a2a-triage", "a2a-triage"}, {lib.IncidentSourceAlert, lib.IncidentSourceAlert}, {"", incidentStoreSource},
+	} {
 		kv := &incidentKV{}
 		b := incidentBridge(t, kv)
 		k := keep

@@ -617,6 +617,93 @@ GATEWAY_POD_LABEL = {"kubeagents.x-k8s.io/console-ingress": "true"}
 QUOTA_CHART_PODS_ANNOTATION = "kubeagents.x-k8s.io/a2a-quota-chart-pods"
 GATEWAY_DIGEST_ANNOTATION = "kubeagents.x-k8s.io/web-console-gateway-digest"
 GATEWAY_KINDS_NEVER_RENDERED = {"Gateway", "VirtualService", "HTTPRoute", "AuthorizationPolicy", "Ingress"}
+SIGN_OUT_ENV = "GATEWAY_SIGN_OUT_URL"
+SIGN_OUT_URL_MAX = 2048
+# The console's test (a2a/cmd/web-console/gateway_test.go) holds the same lists.
+SIGN_OUT_URLS_ACCEPTED = (
+    "/",
+    "/oauth2/sign_out",
+    "/oauth2/sign_out?rd=https%3A%2F%2Flogin.example.com%2Flogout",
+    "https://login.example.com",
+    "https://login.example.com/logout",
+    "https://login.example.com:8443/logout?client_id=console#done",
+    # The percent-encoded dollar sign holds no "$", so nothing expands it.
+    "/oauth2/sign_out?rd=%24(PORT)",
+    "https://login.example.com/logout?next=%24%24#%24",
+    # The host is DNS labels in either case: one label, an IPv4 address and a
+    # label of 63 characters pass.
+    "https://LOGIN.Example.COM/logout",
+    "https://login/logout",
+    "https://192.0.2.10/logout",
+    "https://a-b.example.com/logout",
+    "https://" + "a" * 63 + ".example.com/logout",
+    # The port is 1 to 65535.
+    "https://login.example.com:1/logout",
+    "https://login.example.com:443/logout",
+    "https://login.example.com:65535/logout",
+    "/" + "a" * (SIGN_OUT_URL_MAX - 1),
+)
+# Kubernetes expands $(NAME) and turns $$ into $ in a container's env value, so
+# no "$" is accepted anywhere.
+SIGN_OUT_URLS_WITH_A_DOLLAR_SIGN = (
+    "$",
+    "/$",
+    "/sign_out$",
+    "/$(PORT)",
+    "/oauth2/sign_out?rd=$(HERMES_URL)",
+    "/oauth2/sign_out#$(PORT)",
+    "/a$$b",
+    "/$$(PORT)",
+    "https://login.example.com$",
+    "https://$(PORT)/logout",
+    "https://login.example.com:$(PORT)/logout",
+    "https://login.example.com/$(PORT)",
+    "https://login.example.com/logout?rd=$(HERMES_URL)",
+    "https://login.example.com/logout#$(PORT)",
+    "https://login.example.com/logout?next=$$",
+)
+SIGN_OUT_URLS_REFUSED = (
+    "javascript:alert(1)",
+    "data:text/html,x",
+    "http://login.example.com/logout",
+    "//login.example.com/logout",
+    "/\\login.example.com",
+    "/a\\b",
+    "https://login.example.com\\@other.example",
+    "https://user:pw@login.example.com/",
+    "https:///logout",
+    "HTTPS://login.example.com/logout",
+    "sign_out",
+    "/sign out",
+    "/sign\tout",
+    "/sign\nout",
+    " /sign_out",
+    "/sign_out\x7f",
+    "/sign_out\x00",
+    "/caf\u00e9",
+    *SIGN_OUT_URLS_WITH_A_DOLLAR_SIGN,
+    # A host that is not DNS labels.
+    "https://./x",
+    "https://-/x",
+    "https://a..b/x",
+    "https://.example.com/x",
+    "https://-a.example.com/x",
+    "https://a-.example.com/x",
+    "https://login.example.com./x",
+    "https://login_1.example.com/x",
+    "https://[::1]/x",
+    "https://" + "a" * 64 + ".example.com/x",
+    # A port outside 1 to 65535, with a leading zero, or empty.
+    "https://login.example.com:0/x",
+    "https://login.example.com:65536/x",
+    "https://login.example.com:70000/x",
+    "https://login.example.com:99999/x",
+    "https://login.example.com:100000/x",
+    "https://login.example.com:0443/x",
+    "https://login.example.com:00443/x",
+    "https://login.example.com:/x",
+    "/" + "a" * SIGN_OUT_URL_MAX,
+)
 
 
 @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
@@ -726,6 +813,105 @@ class WebConsoleGatewayTest(unittest.TestCase):
         self.assertEqual(base, digest(self._block()), "the digest is not stable across renders")
         self.assertNotEqual(base, digest(self._block(hosts=["other.agents.internal.example"])))
         self.assertNotEqual(base, digest(self._block(ingressFrom=[{"namespace": "other-ingress"}])))
+
+    def test_sign_out_url_reaches_the_console_only_when_set(self) -> None:
+        self.assertNotIn(SIGN_OUT_ENV, self._env(self._block()))
+        self.assertNotIn(SIGN_OUT_ENV, self._env(self._block(signOutUrl="")))
+        for url in SIGN_OUT_URLS_ACCEPTED:
+            self.assertEqual(self._env(self._block(signOutUrl=url))[SIGN_OUT_ENV], url)
+        # The value lives in the gateway block, so without the block there is
+        # nowhere to set it and the Deployment carries none of it.
+        container = self._console(self._docs(), "Deployment")["spec"]["template"]["spec"]["containers"][0]
+        self.assertNotIn(SIGN_OUT_ENV, {e["name"] for e in container["env"]})
+        self.assertEqual(TEMPLATE.read_text().count("- name: " + SIGN_OUT_ENV), 1)
+
+    def test_a_sign_out_url_the_page_would_not_link_to_is_refused(self) -> None:
+        for url in SIGN_OUT_URLS_REFUSED:
+            self.assertIn("signOutUrl", self._refused(self._block(signOutUrl=url), f"signOutUrl {url!r}"))
+        self._refused(self._block(signOutUrl=7), "a signOutUrl that is not text")
+
+    def _sign_out_patterns(self) -> dict[str, str]:
+        console = REPO_ROOT / "a2a" / "cmd" / "web-console"
+        server = re.search(r"gatewaySignOutURLPattern = regexp\.MustCompile\(`([^`]+)`\)", (console / "gateway.go").read_text())
+        page = re.search(r"const SIGN_OUT_URL_PATTERN =\s*/(.+)/;\n", (console / "static" / "index.html").read_text())
+        gateway = json.loads(SCHEMA.read_text())["properties"]["webConsole"]["properties"]["gateway"]
+        return {
+            "server": server.group(1),
+            # A JavaScript regex literal writes "/" as "\/" outside a character class.
+            "page": page.group(1).replace("\\/", "/"),
+            "chart": gateway["properties"]["signOutUrl"]["pattern"],
+        }
+
+    def test_the_chart_the_server_and_the_page_hold_one_sign_out_pattern(self) -> None:
+        patterns = self._sign_out_patterns()
+        self.assertEqual(patterns["page"], patterns["server"])
+        # The schema also takes the empty string, which sets no link.
+        self.assertEqual(patterns["chart"], patterns["server"] + "|^$")
+
+    def test_no_sign_out_pattern_takes_a_dollar_sign_anywhere(self) -> None:
+        for name, pattern in self._sign_out_patterns().items():
+            for good in SIGN_OUT_URLS_ACCEPTED:
+                self.assertRegex(good, pattern, name)
+                for at in range(len(good) + 1):
+                    bad = good[:at] + "$" + good[at:]
+                    self.assertIsNone(re.search(pattern, bad), f"the {name} pattern takes {bad[:80]!r}")
+
+    def test_every_sign_out_pattern_takes_printable_ascii_without_dollar_and_backslash(self) -> None:
+        # The classes name each punctuation character; this holds the set they
+        # take, one code point at a time. fullmatch, because Python's "$" also
+        # matches before a last newline, which Go's and JavaScript's does not.
+        points = [*range(0x80), 0xA0, 0xE9, 0x2028, 0xFFFD, 0x1F600]
+        prefixes = {"/": True, "/a": False, "/a/": False, "https://login.example.com/": False, "https://login.example.com?": False, "https://login.example.com#": False}
+        for name, pattern in self._sign_out_patterns().items():
+            compiled = re.compile(pattern)
+            for point in points:
+                for prefix, first in prefixes.items():
+                    taken = 0x20 < point < 0x7F and chr(point) not in "$\\" and not (first and chr(point) == "/")
+                    for value in (prefix + chr(point), prefix + chr(point) + "z"):
+                        self.assertEqual(compiled.fullmatch(value) is not None, taken, f"the {name} pattern on {value!r}")
+
+    def test_every_sign_out_pattern_takes_ports_1_to_65535_only(self) -> None:
+        for name, pattern in self._sign_out_patterns().items():
+            compiled = re.compile(pattern)
+            for port in range(100002):
+                self.assertEqual(compiled.fullmatch(f"https://login.example.com:{port}/x") is not None, 1 <= port <= 65535, f"the {name} pattern on port {port}")
+            for port in ("", "00", "01", "0443", "00443", "065535", "+443", "44a"):
+                self.assertIsNone(compiled.fullmatch(f"https://login.example.com:{port}/x"), f"the {name} pattern on port {port!r}")
+
+    def test_a_sign_out_url_with_a_dollar_sign_never_reaches_the_env(self) -> None:
+        # Kubernetes rewrites $(NAME) in an env value with another variable's
+        # value, and $$ with $. The render fails on every such value, and a
+        # value that renders arrives as written with no "$" in it.
+        for url in SIGN_OUT_URLS_WITH_A_DOLLAR_SIGN:
+            self.assertIn("signOutUrl", self._refused(self._block(signOutUrl=url), f"signOutUrl {url!r}"))
+        # Every character the pattern takes after the first slash, in order.
+        every_character = "/" + "".join(chr(c) for c in range(0x21, 0x7F) if chr(c) not in "$\\")
+        for url in ("/oauth2/sign_out?rd=%24(PORT)", "https://login.example.com/logout?next=%24%24#%24", "/{{.Release.Name}}", every_character):
+            value = self._env(self._block(signOutUrl=url))[SIGN_OUT_ENV]
+            self.assertEqual(value, url)
+            self.assertNotIn("$", value)
+
+    def test_a_dollar_sign_is_refused_when_the_schema_is_skipped(self) -> None:
+        # Without the schema the template's own check is the only one before
+        # Kubernetes rewrites the value, which the console then cannot refuse.
+        skip = "--skip-schema-validation"
+        for url in SIGN_OUT_URLS_WITH_A_DOLLAR_SIGN:
+            out = self._render(self._block(signOutUrl=url), skip)
+            self.assertNotEqual(out.returncode, 0, f"rendered with signOutUrl {url!r}")
+            self.assertIn("webConsole.gateway.signOutUrl", out.stderr)
+            self.assertIn("%24", out.stderr)
+        self.assertIn("signOutUrl", self._render(self._block(signOutUrl=["/$(PORT)"]), skip).stderr)
+
+        def env(block: dict) -> dict:
+            container = self._console(self._docs(block, skip), "Deployment")["spec"]["template"]["spec"]["containers"][0]
+            return {e["name"]: e.get("value") for e in container["env"]}
+
+        for url in SIGN_OUT_URLS_ACCEPTED:
+            self.assertEqual(env(self._block(signOutUrl=url))[SIGN_OUT_ENV], url)
+        # The check reads a value of any kind: unset, empty or not text renders.
+        self.assertNotIn(SIGN_OUT_ENV, env(self._block()))
+        self.assertNotIn(SIGN_OUT_ENV, env(self._block(signOutUrl="")))
+        self.assertEqual(env(self._block(signOutUrl=7))[SIGN_OUT_ENV], "7")
 
     def _identity(self, **changes: object) -> dict:
         block = {

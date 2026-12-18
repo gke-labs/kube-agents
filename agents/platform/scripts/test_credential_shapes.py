@@ -55,6 +55,14 @@ BENIGN = (
     "https://example.com/path:8080/x",
     "AKIAI is not a key",
 )
+# Four copies of one unit so `scales_linearly` splits a quarter cleanly.
+SCALES_LINEARLY_SAMPLE = "aaaa"
+# Interleaved (full, quarter) readings over three repetitions with one slow reading.
+SCALES_LINEARLY_LINEAR_SPIKE_DURATIONS = (100.0, 1.0, 4.0, 1.0, 4.0, 1.0)
+SCALES_LINEARLY_QUADRATIC_SPIKE_DURATIONS = (16.0, 10.0, 16.0, 1.0, 16.0, 1.0)
+# Short deadline and long sleep so `finishes_within` always kills the child first.
+SCALES_LINEARLY_DEADLINE_SECONDS = 0.05
+SCALES_LINEARLY_SLEEP_SECONDS = 60.0
 
 
 class CredentialShapesTest(unittest.TestCase):
@@ -713,7 +721,7 @@ def finishes_within(seconds, call, *args):
     return child.exitcode == 0
 
 
-def scales_linearly(call, text, *args, deadline=30.0, max_ratio=8.0, repetitions=3):
+def scales_linearly(call, text, *args, deadline=30.0, max_ratio=8.0, repetitions=3, clock=time.perf_counter):
     """Whether `call(*args, text)` takes time linear in `text`: the full text against a
     quarter of it, in the same process, each timed best of `repetitions`.
 
@@ -732,9 +740,9 @@ def scales_linearly(call, text, *args, deadline=30.0, max_ratio=8.0, repetitions
         return False
 
     def timed(sample):
-        started = time.perf_counter()
+        started = clock()
         call(*args, sample)
-        return time.perf_counter() - started
+        return clock() - started
 
     full, part = [], []
     for _ in range(repetitions):
@@ -810,18 +818,73 @@ class ScalesLinearlyTest(unittest.TestCase):
     well inside its deadline (#9809)."""
 
     @staticmethod
-    def linear(text):
-        return sum(1 for _ in text)
-
-    @staticmethod
-    def quadratic(text):
-        return sum(text.count(text[i]) for i in range(len(text)))
+    def _clock_for_durations(durations):
+        elapsed = 0.0
+        readings = []
+        for duration in durations:
+            readings.append(elapsed)
+            elapsed += duration
+            readings.append(elapsed)
+        return iter(readings).__next__
 
     def test_a_linear_call_passes_and_a_quadratic_one_fails(self) -> None:
-        # Big enough that each timing is a tenth of a second or more, so
-        # scheduler noise on a loaded runner doesn't decide the ratio.
-        self.assertTrue(scales_linearly(self.linear, "ab" * 2_000_000))
-        self.assertFalse(scales_linearly(self.quadratic, "ab" * 2_000))
+        now = 0.0
+
+        def clock():
+            return now
+
+        def linear(text):
+            nonlocal now
+            now += len(text)
+
+        def quadratic(text):
+            nonlocal now
+            now += len(text) ** 2
+
+        self.assertTrue(scales_linearly(linear, SCALES_LINEARLY_SAMPLE, clock=clock))
+        self.assertFalse(scales_linearly(quadratic, SCALES_LINEARLY_SAMPLE, clock=clock))
+
+    def test_a_single_slow_reading_does_not_flip_the_verdict(self) -> None:
+        def noop(_text):
+            pass
+
+        self.assertTrue(
+            scales_linearly(
+                noop,
+                SCALES_LINEARLY_SAMPLE,
+                clock=self._clock_for_durations(SCALES_LINEARLY_LINEAR_SPIKE_DURATIONS),
+            )
+        )
+        self.assertFalse(
+            scales_linearly(
+                noop,
+                SCALES_LINEARLY_SAMPLE,
+                clock=self._clock_for_durations(SCALES_LINEARLY_QUADRATIC_SPIKE_DURATIONS),
+            )
+        )
+
+    def test_exceeding_the_deadline_returns_false(self) -> None:
+        if "fork" not in multiprocessing.get_all_start_methods():
+            self.skipTest("fork start method required to enforce deadline")
+        clock_called = False
+
+        def unexpected_clock():
+            nonlocal clock_called
+            clock_called = True
+            return 0.0
+
+        def slow(_text):
+            time.sleep(SCALES_LINEARLY_SLEEP_SECONDS)
+
+        self.assertFalse(
+            scales_linearly(
+                slow,
+                SCALES_LINEARLY_SAMPLE,
+                deadline=SCALES_LINEARLY_DEADLINE_SECONDS,
+                clock=unexpected_clock,
+            )
+        )
+        self.assertFalse(clock_called)
 
 
 class JwtOverlapTest(unittest.TestCase):

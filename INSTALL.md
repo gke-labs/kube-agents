@@ -1222,6 +1222,8 @@ kubectl apply -f config/admission/tier-permissions-policy.yaml
 # Without it the operator uses no entry of that list. Set an entry after the PlatformAgent has
 # status.unattendedWrites.settled: the operator does not use an entry that is set before.
 kubectl apply -f config/admission/unattended-writes-policy.yaml
+# Lets only the operator add, change or remove status.unattendedWrites, its record of that list.
+kubectl apply -f config/admission/unattended-writes-record-policy.yaml
 # Names no principal as shipped, so it refuses each create and each change of a TeamBinding.
 # First put the user names that may write one into the `principals` variable, as a CEL list in
 # the quoted YAML value: expression: "['ana@example.com']". A later apply of the unchanged file
