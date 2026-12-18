@@ -24,13 +24,17 @@ are the ones it was classified as. A new hook, parameter or setting changes the
 key until someone classifies it.
 
 One exception, by design: a GUARDED_FILES file is left out of the answer config
-whatever its bytes, so editing it moves no key. That holds only because tests
-pin what the file may do rather than its bytes (tests/test_litellm_call_log.py:
-the logger overrides exactly an allowlist of observe-only hooks, its stream hook
-yields each chunk object unchanged and in order, and the module never writes into
-the request, the response or the messages). Its callback's name and place among
-config.yaml's callbacks stay keyed, so wiring it in, out or elsewhere still
-moves the key. Anything this module cannot read with
+whatever its bytes, so editing it moves no key. Tests stand in for the pin
+(tests/test_litellm_call_log.py ObserveOnlyGuardTest): the registered logger
+overrides only an allowlist of observe-only hooks; every hook, run on
+LiteLLM-shaped requests, answers and stream chunks, leaves them as they were and
+yields the same chunks in order; and the module writes into no argument it is
+handed and sets no attribute of a module it imports.
+tests/test_litellm_replay_key.py fails if a keyed file imports a guarded one.
+These catch the edits likely to slip into a logger, not every way Python can
+reach the proxy, so a reviewer of a guarded file reads it as a key change
+anyway. Its callback's name and place among config.yaml's callbacks stay keyed,
+so wiring it in, out or elsewhere still moves the key. Anything this module cannot read with
 certainty (a YAML construct it does not follow, an anchor, alias, merge key or
 tag anywhere, a duplicate key, a missing directory, files that are not the ones the LiteLLM pods' checksum describes)
 falls back to the full key, and REPLAY_LITELLM_KEY=full selects that key
@@ -113,7 +117,7 @@ NEUTRAL_FILES = tuple(NEUTRAL_FILE_SHA256)
 GUARDED_FILES = (
     # Logs call IDs and timings; overrides only log_pre_api_call,
     # async_log_success_event, async_log_failure_event and
-    # async_post_call_streaming_iterator_hook, which yields each chunk unchanged.
+    # async_post_call_streaming_iterator_hook, which yields each chunk as it came.
     CALL_LOG_FILE,
 )
 # ConfigMap files known to be keyed, named only so the startup line can tell

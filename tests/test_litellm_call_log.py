@@ -24,6 +24,7 @@ import subprocess
 import sys
 import types
 import unittest
+from types import SimpleNamespace
 from contextlib import redirect_stderr
 
 import yaml
@@ -540,8 +541,16 @@ class ObserveOnlyGuardTest(unittest.TestCase):
     def test_the_logger_overrides_exactly_the_observe_only_hooks(self):
         # Any other hook (async_pre_call_hook, async_post_call_success_hook,
         # async_post_call_streaming_hook, ...) can edit a request or an answer.
-        defined = {name for name, value in vars(self.mod.CallLogger).items()
-                   if callable(value) and not (name.startswith("__") and name.endswith("__"))}
+        # Every class between the registered instance's type and CustomLogger,
+        # so a subclass registered in CallLogger's place is read too.
+        defined = set()
+        for cls in type(self.mod.proxy_handler_instance).__mro__:
+            if cls is self.mod.CustomLogger:
+                break
+            defined |= {name for name, value in vars(cls).items()
+                        if callable(value) and not (name.startswith("__") and name.endswith("__"))}
+        else:
+            self.fail("the registered instance is not a CustomLogger")
         self.assertEqual(_OBSERVE_ONLY_HOOKS, defined)
 
     def test_the_stream_hook_yields_the_same_chunk_objects_in_order(self):
@@ -619,6 +628,8 @@ class ObserveOnlyGuardTest(unittest.TestCase):
             elif isinstance(node, (ast.AugAssign, ast.AnnAssign)):
                 targets = [node.target]
             for target in targets:
+                if isinstance(node, ast.AugAssign) and isinstance(target, ast.Name) and target.id in _PROTECTED_NAMES:
+                    found.append(f"line {node.lineno}: in-place {target.id} op=")
                 if isinstance(target, (ast.Subscript, ast.Attribute)) and base_name(target) in _PROTECTED_NAMES:
                     found.append(f"line {node.lineno}: write into {base_name(target)}")
             if isinstance(node, ast.Call):
@@ -628,3 +639,100 @@ class ObserveOnlyGuardTest(unittest.TestCase):
                 if isinstance(func, ast.Name) and func.id in _ATTRIBUTE_SETTERS and node.args and base_name(node.args[0]) in _PROTECTED_NAMES:
                     found.append(f"line {node.lineno}: {func.id}({base_name(node.args[0])}, ...)")
         self.assertEqual([], found)
+
+    def test_the_module_never_sets_an_attribute_of_what_it_imports(self):
+        # A module-level `litellm.modify_params = True` would change every
+        # request the proxy sends without touching a hook.
+        tree = ast.parse(_FILE.read_text())
+        imported = set()
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                imported |= {(alias.asname or alias.name).split(".")[0] for alias in node.names}
+
+        def base_name(node):
+            while isinstance(node, (ast.Subscript, ast.Attribute)):
+                node = node.value
+            return node.id if isinstance(node, ast.Name) else None
+
+        found = []
+        for node in ast.walk(tree):
+            targets = node.targets if isinstance(node, (ast.Assign, ast.Delete)) else (
+                [node.target] if isinstance(node, (ast.AugAssign, ast.AnnAssign)) else [])
+            for target in targets:
+                if isinstance(target, (ast.Subscript, ast.Attribute)) and base_name(target) in imported:
+                    found.append(f"line {node.lineno}: write into {base_name(target)}")
+            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in _ATTRIBUTE_SETTERS
+                    and node.args and base_name(node.args[0]) in imported):
+                found.append(f"line {node.lineno}: {node.func.id}({base_name(node.args[0])}, ...)")
+        self.assertEqual([], found)
+
+    def test_no_hook_changes_what_it_is_handed(self):
+        # The AST checks read names; this one runs every hook on nested,
+        # LiteLLM-shaped objects and compares them before and after, so a write
+        # through an alias, a helper or a chunk's attributes is caught too.
+        def response():
+            return SimpleNamespace(
+                id="resp-1", model="gemini/gemini-4-argon",
+                choices=[SimpleNamespace(index=0, finish_reason="stop",
+                                         message=SimpleNamespace(role="assistant", content="answer"))],
+                usage=SimpleNamespace(prompt_tokens=3, completion_tokens=2, total_tokens=5),
+            )
+
+        def chunk(text, finish=None):
+            return SimpleNamespace(id="resp-1", choices=[SimpleNamespace(
+                index=0, finish_reason=finish, delta=SimpleNamespace(role="assistant", content=text))])
+
+        def call_kwargs():
+            return _kwargs(optional_params={"temperature": 1.0, "max_tokens": 64},
+                           original_response=json.dumps({"candidates": [{"finishReason": "STOP"}]}))
+
+        logger = self.mod.proxy_handler_instance
+        start = dt.datetime(2026, 12, 15, 9, 29, 46, tzinfo=dt.timezone.utc)
+        end = dt.datetime(2026, 12, 15, 9, 29, 48, tzinfo=dt.timezone.utc)
+
+        def check(name, run, *handed):
+            before = _snapshot(handed)
+            with redirect_stderr(io.StringIO()):
+                run()
+            self.assertEqual(before, _snapshot(handed), name)
+
+        kwargs, messages = call_kwargs(), [{"role": "user", "content": "q"}]
+        check("log_pre_api_call", lambda: logger.log_pre_api_call("model-default", messages, kwargs), kwargs, messages)
+        kwargs, answer = call_kwargs(), response()
+        check("async_log_success_event",
+              lambda: asyncio.run(logger.async_log_success_event(kwargs, answer, start, end)), kwargs, answer)
+        kwargs = call_kwargs()
+        failure = RuntimeError("upstream failed")
+        check("async_log_failure_event",
+              lambda: asyncio.run(logger.async_log_failure_event(kwargs, failure, start, end)), kwargs)
+
+        for cancel in (False, True):
+            request_data = call_kwargs()
+            chunks = [chunk("a"), chunk("b"), chunk("", finish="stop")]
+
+            async def stream():
+                for item in chunks:
+                    yield item
+
+            async def run():
+                gen = logger.async_post_call_streaming_iterator_hook(None, stream(), request_data)
+                if cancel:
+                    await gen.__anext__()
+                    await gen.aclose()
+                else:
+                    out = [item async for item in gen]
+                    self.assertEqual([id(c) for c in chunks], [id(o) for o in out])
+
+            check(f"async_post_call_streaming_iterator_hook (cancel={cancel})",
+                  lambda: asyncio.run(run()), request_data, chunks)
+
+
+def _snapshot(value):
+    """A comparable copy of a value's whole contents, objects' attributes included."""
+    if isinstance(value, dict):
+        return ("dict", tuple((repr(k), _snapshot(v)) for k, v in value.items()))
+    if isinstance(value, (list, tuple)):
+        return (type(value).__name__, tuple(_snapshot(v) for v in value))
+    if hasattr(value, "__dict__") and not isinstance(value, type):
+        return (type(value).__name__, _snapshot(vars(value)))
+    return ("value", type(value).__name__, repr(value))

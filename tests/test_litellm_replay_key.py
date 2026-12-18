@@ -14,6 +14,7 @@ The render tests need helm: without it they skip on a laptop and fail with CI
 set, the rule tests/test_rendered_workloads_rollout_quota.py follows.
 """
 
+import ast
 import hashlib
 import os
 import pathlib
@@ -297,6 +298,27 @@ class RenderedConfigMapTest(unittest.TestCase):
                 self.assertEqual(hashlib.sha256((_CHART_FILES / name).read_bytes()).hexdigest(), pin,
                                  f"{name} changed: re-classify before updating the pin in "
                                  "hack/replay-proxy/litellm_key.py (NEUTRAL_FILE_SHA256)")
+
+
+class GuardedFileTest(unittest.TestCase):
+    def test_no_other_hook_imports_a_guarded_file(self):
+        # A guarded file's bytes are outside the key, so code that is keyed
+        # must not run it: an import would make that code's behaviour depend
+        # on bytes no key covers.
+        guarded = {pathlib.Path(n).stem for n in litellm_key.GUARDED_FILES}
+        for path in sorted(_CHART_FILES.glob("*.py")):
+            if path.name in litellm_key.GUARDED_FILES:
+                continue
+            found = []
+            for node in ast.walk(ast.parse(path.read_text())):
+                if isinstance(node, ast.Import):
+                    found += [a.name for a in node.names if a.name.split(".")[0] in guarded]
+                elif isinstance(node, ast.ImportFrom) and (node.module or "").split(".")[0] in guarded:
+                    found.append(node.module)
+                elif isinstance(node, ast.Constant) and node.value in guarded:
+                    found.append(node.value)
+            with self.subTest(file=path.name):
+                self.assertEqual([], found)
 
 
 class TemplateTest(unittest.TestCase):
