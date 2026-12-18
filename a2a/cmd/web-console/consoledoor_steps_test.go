@@ -219,3 +219,60 @@ func TestADoorFrameOfAnUnknownKindIsIgnored(t *testing.T) {
 		t.Fatalf("reply = %q, steps = %+v, lines = %q", reply, steps, lines)
 	}
 }
+
+// pageStepsHarness is the page's live turn render with the DOM stubbed:
+// one pending row "p" for turn "s1", and the console door on.
+func pageStepsHarness(t *testing.T) string {
+	t.Helper()
+	return `const inflight = {}; let door = true; const gatewayDoor = () => door;
+const nowSeconds = () => 100; const renderMarkdown = (s) => s; const skillPillHtml = () => "";
+const el = () => ({ hidden: true, innerHTML: "", innerText: "", offsetWidth: 0, classList: { add() {}, remove() {} } });
+const p = { id: "s1", line: el(), stepsEl: el(), logEl: el(), streamEl: el(), lastStatus: "", lastStepsSig: "", lastLogSig: "", lastDelta: "" };
+const pending = { centre: p, side: null };
+` + pageJS(t, "escapeHtml", "renderStepsHtml", "formatStatusWithTimer", "statusChanged")
+}
+
+// Under the console door the page shows a turn's steps again, beside its
+// progress log, and a step's text is never markup.
+func TestPageDoorTurnShowsItsSteps(t *testing.T) {
+	script := pageStepsHarness(t) + `
+inflight.s1 = { status: "working", startedAt: 90, lastEventAt: 99, deltaText: "", log: ["⏳ checking"],
+  steps: [{ id: "door#1", kind: "tool", title: "kubectl_get", detail: "<img src=x onerror=alert(1)>", state: "done" }] };
+statusChanged("s1");
+console.log(JSON.stringify([p.stepsEl.hidden, p.logEl.hidden, p.stepsEl.innerHTML.includes("kubectl_get"),
+  p.stepsEl.innerHTML.includes("<img"), p.stepsEl.innerHTML.includes("&lt;img src=x")]));`
+	if got, want := runPageJS(t, script), "[false,false,true,false,true]"; got != want {
+		t.Fatalf("[steps hidden, log hidden, tool shown, raw markup, escaped] = %s, want %s", got, want)
+	}
+	// Off the door, the steps show as before and there is no log.
+	script = pageStepsHarness(t) + `door = false;
+inflight.s1 = { status: "working", startedAt: 90, lastEventAt: 99, deltaText: "", log: ["x"],
+  steps: [{ id: "kubectl_get#1", kind: "tool", title: "Running kubectl_get", state: "running" }] };
+statusChanged("s1");
+console.log(JSON.stringify([p.stepsEl.hidden, p.logEl.hidden]));`
+	if got, want := runPageJS(t, script), "[false,true]"; got != want {
+		t.Fatalf("off the door: [steps hidden, log hidden] = %s, want %s", got, want)
+	}
+	// The steps sit above the progress log in the working row.
+	if snip := pageSnippet(t, "bubble.appendChild(stepsEl);", "bubble.appendChild(logEl);"); strings.Count(snip, "appendChild") != 2 {
+		t.Fatalf("the steps block is not just above the log: %q", snip)
+	}
+}
+
+// The note counting the steps not shown is the last row, carries no done
+// mark, and is not counted as a step in the turn's summary.
+func TestPageDoorStepNoteIsLastAndNotAStep(t *testing.T) {
+	script := `const skillPillHtml = () => "";
+` + pageJS(t, "escapeHtml", "renderStepsHtml", "renderStepsSummaryHtml") + `
+const steps = [
+  { id: "door#1", kind: "tool", title: "a", state: "done" },
+  { id: "door#more", kind: "note", title: "3 more steps not shown", state: "done" },
+  { id: "door#2", kind: "tool", title: "b", state: "done" },
+];
+const html = renderStepsHtml(steps);
+console.log(JSON.stringify([html.indexOf("3 more") > html.indexOf(">b<"), /step-row[^>]*step-note/.test(html),
+  (html.match(/✓/g) || []).length, renderStepsSummaryHtml({ steps, elapsed: 4 }).includes("2 steps")]));`
+	if got, want := runPageJS(t, script), "[true,true,2,true]"; got != want {
+		t.Fatalf("[note last, note styled, done marks, summary counts steps] = %s, want %s", got, want)
+	}
+}
