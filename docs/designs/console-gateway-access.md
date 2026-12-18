@@ -1156,8 +1156,9 @@ What a reviewer should weigh, stated without softening:
    gateway reads the run's report record, applies the rule above to it (a run the asker may
    not read answers as one that isn't there), and reads the run's events from TASKS at the
    addressee the record names; the ask has no field to name one. The answer is the steps the
-   run's executor published, in order: its thinking, its progress prose, and each tool call's
-   tool and title. Nothing else of a call is passed on: an executor that also publishes a
+   run's executor published, in order: its progress prose and each tool call's tool and
+   title, never its thinking (#10231 keeps it out of the stored steps, and a run reads the same
+   while TASKS holds it). Nothing else of a call is passed on: an executor that also publishes a
    call's input shape or a result or error preview has them left out.
    Each step's text also passes the answer scrub's shape rules at the gateway, a second pass
    after the executor's that the report text doesn't get. A page holds at most 200 steps and
