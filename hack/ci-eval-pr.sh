@@ -6014,6 +6014,9 @@ unit_cost_hint() {
     # Not measured yet: the same stream and stack shape as the case above, so
     # it takes that case's hint until its nightly record says otherwise.
     fleet-audit-clean-close-reads-clean) echo 1450 ;;
+    # The AI security audit over the same prebuilt/ai-model-defects stack with
+    # its supply-chain plant on. Unmeasured: priced as the audit above.
+    ai-security-model-supply-chain) echo 1450 ;;
     autoops-crashloop-config-triage | autoops-missing-service-triage) echo 900 ;;
     # Nightly-only since 2026-10-21 (demoted on #3598).
     consistency-authorized-networks-probe) echo 300 ;;
