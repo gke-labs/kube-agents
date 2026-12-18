@@ -232,7 +232,8 @@ inject, whose answer and triage start are unchanged.
 
 The request is the inject body with `session_id` beside it, and `X-Watcher-Features` has to list
 `submit-triage`. The bearer is the same `SESSION_KV_API_KEY`, so the route gives a caller nothing
-the inject did not. It serves `k8s-event` and `gitops-drift` and answers `400` for every other kind.
+the inject did not. It serves `k8s-event` and `gitops-drift` and answers `400` for every other kind,
+and for a payload field its replay fingerprint reads (`TRIAGE_GATE_TEXT_FIELDS`) that is not a string.
 
 It runs the inject path's gates in the same order and writes the same ledger row. Then it posts the
 alert of an admitted event, and starts no triage. A `200` is a decision: `decision` (`allow`,

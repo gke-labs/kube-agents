@@ -9000,6 +9000,23 @@ class _GateInFlight(Exception):
     """A retry reached the gate while the call it repeats is still posting the alert."""
 
 
+# The payload fields the gate's fingerprint reads, by kind; each must be text
+# when present (_gate_field_refusal).
+TRIAGE_GATE_TEXT_FIELDS = {
+    INJECT_KIND_EVENT: ("cluster", "namespace", "name", "kind_of_object", "kindOfObject", "type", "reason"),
+    INJECT_KIND_DRIFT: ("cluster", "insert_id"),
+}
+
+
+def _gate_field_refusal(payload: Dict[str, Any]) -> Optional[str]:
+    """Why the gate does not serve this payload's fields, or None: a field its fingerprint reads that is not text."""
+    for field in TRIAGE_GATE_TEXT_FIELDS.get(payload.get("kind"), ()):
+        value = payload.get(field)
+        if value is not None and not isinstance(value, str):
+            return f"{field} must be a string"
+    return None
+
+
 def _gate_fingerprint(payload: Dict[str, Any]) -> str:
     """What a retry of the same event matches on, or "" when the payload has no identity to match.
 
@@ -9311,6 +9328,9 @@ def triage_gate(
     kind = payload.get("kind")
     if kind not in (INJECT_KIND_EVENT, INJECT_KIND_DRIFT):
         raise HTTPException(status_code=400, detail=f"kind {kind!r} is not one the gate serves")
+    refusal = _gate_field_refusal(payload)
+    if refusal is not None:
+        raise HTTPException(status_code=400, detail=refusal)
 
     fingerprint = _gate_fingerprint(payload)
     try:

@@ -17744,13 +17744,23 @@ class TestTriageGate(unittest.TestCase):
         self.assertEqual(len(self.pool.starts), 1)
 
     def test_a_failed_release_still_ends_in_a_triage(self):
+        payload = self._event(name="stuck-svc")
         with patch.object(session_kv_server, "_gate_post_alert", side_effect=RuntimeError("boom")), \
                 patch.object(session_kv_server, "abandon_gate_row"):
-            resp = self._gate(self._event(name="stuck-svc"))
+            resp = self._gate(payload)
         self.assertEqual(resp.status_code, 503)
         self.assertEqual(resp.json()["detail"], {"reason": "failed"})
         with closing_db() as conn:
             row = conn.execute("SELECT MAX(id) FROM intercepted_events WHERE workload = 'stuck-svc'").fetchone()[0]
+            record = json.loads(conn.execute("SELECT gate_record FROM intercepted_events WHERE id = ?", (row,)).fetchone()[0])
+        # The row stays allowed, with no answer and its alert: a retry is told
+        # to come back rather than folded, and the sweep posts and starts it.
+        route, state, _, fold_key, _ = self._row(row)
+        self.assertEqual((route, state, fold_key), ("watcher", session_kv_server.TRIAGE_STATE_GATE_ALLOWED, "stuck-svc"))
+        self.assertIsNone(record["answer"])
+        self.assertTrue(record["alert"][0])
+        retry = self._gate(payload)
+        self.assertEqual((retry.status_code, retry.json()["detail"]), (503, {"reason": "deciding"}))
         self._age(row, 16)
         session_kv_server._expire_waiting_gate_rows()
         self.assertEqual(len(self.pool.starts), 1)
@@ -17770,24 +17780,19 @@ class TestTriageGate(unittest.TestCase):
         route, state, _, fold_key, _ = self._row(row)
         self.assertEqual((state, fold_key), (session_kv_server.TRIAGE_STATE_ABORTED, ""))
 
-    def test_a_row_whose_release_fails_is_still_one_the_sweep_finds(self):
-        # The row is written allowed by the gate, so a failure after it, with the
-        # release failing too, leaves it gate-allowed: a retry is told to come
-        # back rather than folded, and the expiry sweep posts and starts it.
-        payload = self._event(name="release-fails-svc")
-        with patch.object(session_kv_server, "_gate_post_alert", side_effect=RuntimeError("boom")), \
-                patch.object(session_kv_server, "abandon_gate_row"):
-            resp = self._gate(payload)
-        self.assertEqual(resp.status_code, 503)
+    def test_a_field_the_fingerprint_reads_that_is_not_text_is_refused(self):
+        # A 400, the answer for a request the gate does not serve, not a 500
+        # from the fingerprint, and no row.
+        cases = [("event", self._event(name="typed-svc"), field) for field in
+                 ("cluster", "namespace", "name", "kind_of_object", "kindOfObject", "type", "reason")]
+        cases += [("drift", self._drift(), field) for field in ("cluster", "insert_id")]
+        for label, payload, field in cases:
+            with self.subTest(kind=label, field=field):
+                resp = self._gate({**payload, field: ["not", "text"]})
+                self.assertEqual(resp.status_code, 400, resp.text)
+                self.assertIn(field, resp.json()["detail"])
         with closing_db() as conn:
-            row = conn.execute("SELECT MAX(id) FROM intercepted_events WHERE workload = 'release-fails-svc'").fetchone()[0]
-            record = json.loads(conn.execute("SELECT gate_record FROM intercepted_events WHERE id = ?", (row,)).fetchone()[0])
-        route, state, _, fold_key, _ = self._row(row)
-        self.assertEqual((route, state, fold_key), ("watcher", session_kv_server.TRIAGE_STATE_GATE_ALLOWED, "release-fails-svc"))
-        self.assertIsNone(record["answer"])
-        self.assertTrue(record["alert"][0])
-        retry = self._gate(payload)
-        self.assertEqual((retry.status_code, retry.json()["detail"]), (503, {"reason": "deciding"}))
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM intercepted_events WHERE workload = 'typed-svc'").fetchone()[0], 0)
 
     def test_an_admitted_row_is_written_allowed_in_its_one_insert(self):
         # No write between the row and its gate state: the row's first write
