@@ -1231,6 +1231,46 @@ priority 4.
 **On-demand scans over every repository.** Unchanged in shape, priority 4, with a saved position.
 Named with a repository they are priority 1.
 
+**Post-merge follow-ups.** The `post-merge-check` job runs every 5 minutes. For a fix that merged on
+its own and is still broken it runs the step-down in the shell sandbox: a revert pull request and,
+with auto-merge on, a deny rule. A step-down that fails is run again on later runs, 5 attempts in
+all, and then the fix gets one comment that says the step-down stopped. Every failure used to count
+as an attempt. A forge that refused for rate limit for 20 minutes used all 5, and the revert was
+never opened.
+
+A rate-limit refusal no longer uses up an attempt. The step-down script answers
+`code: FORGE_RATE_LIMITED` when rate-limit refusals were the only failures of its run. The job reads
+the code, never the message text. It leaves the count of attempts as it was, keeps the answer in the
+record's `followup_detail` column, and runs the record again on the next run, 5 minutes later.
+Nothing is tried twice inside one run. The offer of auto-merge runs through the same code and follows
+the same rule.
+
+A refusal that carries a time to try again is honoured: the script answers it as `retryAt` (epoch
+seconds) and the job does not run the record before it. No refusal on this path carries a time
+today. Only the broker's hold names one (`retry_at`); the step-down's calls name no job, so they are
+priority 1 and the broker never holds them, and a refusal by the forge itself reaches the sandbox
+with the code and no time. Until the broker passes the forge's own wait on, the wait is the next
+run.
+
+Two rules keep the refused records from costing the others. A run acts on at most 20 records,
+newest first. Records whose last answer was a rate-limit refusal are run after all the others in the
+run, so they cannot fill the 20 ahead of an older record that would succeed. And after one
+follow-up is refused for rate limit, the other records of the same repository are not run in that
+run: they stay as they were, with no attempt counted, and the refusing forge gets one follow-up a
+repository a run. Each refusal by the forge makes the broker hold the background jobs for longer
+(section 5), so fewer refused calls also means a shorter hold. Two repositories that share one quota
+are still asked once each.
+
+The limits stay. A failure of any other kind, or a run with one rate-limit refusal and one other
+failure, counts as an attempt, and 5 of them end the step-down. An outcome more than 1 day old is
+given up with the comment whatever the count, so a forge that refuses all day costs at most 289
+runs for one fix. A time to try again that lies past that day does not move the day's end.
+
+No table changes and nothing is migrated. The agent image and the sandbox image can roll in either
+order. A sandbox script from before this change reports no code, so the job counts every failure
+as it did. A new sandbox script under an agent from before this change adds two keys the job does
+not read, and every failure counts as it did.
+
 **Preflight printout.** `gitops_preflight.py` prints the whole managed list in three places: the
 `REGISTERED:` line of its default form, the `(registered: ...)` part of the refusal that `--repo`
 gives for a name that is not registered, and the `MANAGED:` and `CONTEXT:` lines of `--list`. The
@@ -1263,6 +1303,87 @@ Ending that needs a new line and new instruction text, which the model reads, an
 The script runs from the sandbox image, so the change arrives with that image alone and needs no
 upgrade order. An install whose operator does not yet set the terminal's limit to 180 seconds runs
 its terminal at 60 seconds, and there a wait is cut by the terminal before the line prints.
+
+### Answers that print one row for each repository
+
+Some scripts print one row for each repository into text the model reads, the quiet repositories
+included. At 2,000 repositories that is tens to hundreds of kilobytes in one answer. It costs
+tokens, and the rows that matter are harder to find among the rest. One rule covers these answers:
+
+- A list of 50 repositories or fewer prints exactly what it printed before, byte for byte. The
+  number is a named constant in each script (`FULL_LIST_MOST`).
+- Over 50, every repository that needs attention is still printed, however many there are.
+  Nothing is capped, paged or dropped. Only the rows that say "nothing to do here" give way to one
+  count, with the totals beside it, for example "2,000 repositories checked, 120 need attention;
+  1,880 repositories checked and quiet".
+- `--all-repositories` prints every row as before, for when the agent or a person needs every name.
+- The script still checks every repository. Only the printed text changes.
+- A row counts as quiet only when it plainly says there is nothing to do. An error, a repository
+  that was skipped or not read, a warning and a partial read are all attention rows.
+- An answer a program parses is not changed unless every reader changes with it.
+
+The count is on the rows of the answer, not on the install's `managed_repos` length, so an answer
+that also covers context repositories counts those rows too.
+
+**Issue poll, the plain form.** `resolver.py poll` without `--walk` is what the
+`github-issue-resolver` skill has the model run. Its `NO_ISSUES` answer carried `managed_repos`,
+every name, and any answer carried `untracked_repos` when there were some: every repository on a
+forge with no issue tracker or no labels. Over 50 both are left out and `repository_summary` takes
+their place: `checked`, `need_attention`, `quiet`, `untracked`, and `line`, the same in words with
+the flag named. `unreachable_repos`, `refusals` and `errors` are attention rows and keep every entry, so an
+answer in which all 2,000 repositories refused is as long as before (about 310 KB). A quiet answer
+at 2,000 goes from about 60 KB to under 1 KB. The answer that found an issue never carried
+`managed_repos`; it gains the summary, about 400 bytes, and loses `untracked_repos`. That answer
+names one issue, and other repositories may hold more, so its summary does not call the others
+quiet: it has `not_named` where the other answers have `quiet`, and its line says they answered
+and may hold other open issues. The walking
+poll (`--walk`) is read by `github_scan_gate.py`, a program, which reads `status`,
+`unreachable_repos`, `walk` and the issue's fields; its answer is unchanged at any size. The skill
+text says what the summary is, that a count of quiet repositories is not a fault, and when to add
+the flag.
+
+Upgrade order for the poll: the model runs the script from the sandbox image and reads the skill
+text from the agent image. A newer sandbox with an older agent prints the summary to a model whose
+skill text does not describe it; `line` says what it is and names the flag. An older sandbox with
+a newer agent prints every name as before, and refuses `--all-repositories` as an unknown argument
+with exit 2, which the model reads as a usage error and can drop. Neither mix changes what the gate
+does.
+
+**Runbook lookup.** `runbook_lookup.py` prints, as JSON, one `searched_repos` row for each managed
+and context repository it searched: the name, the role, the pin, the revision read and the number
+of runbooks scanned, about 186 bytes a row. `decision_memory.py runbook` prints the same result.
+The model reads both; the instructions act on `status`, `matches`, `stale` and `warnings`, and a
+match carries its own repository and revision. Over 50 rows the printed `searched_repos` keeps
+only the rows that need attention, and `searched_repos_summary` (`searched`, `need_attention`,
+`quiet`, `line`) follows it. A row needs attention when it has no revision, which means the
+repository was not read, or when any warning contains its name, which covers a path that failed
+and a pin that was refused. The name is matched anywhere in the warning, so a repository whose
+name is part of another's is kept when in doubt. `matches`, `stale` and `warnings` are never
+shortened. A quiet answer at 2,000 goes from about 372 KB to under 1 KB; an answer in which every
+repository failed is as long as before (about 442 KB). The shortening is in the two command lines
+only: `lookup_runbooks()`, the function other code calls, returns every row, and `--markdown`
+never printed the rows. When the lookup moves to the kept folder of this section, a repository
+never yet downloaded is an attention row by the same rule, as long as it is listed without a
+revision or named in a warning.
+
+Upgrade order for the lookup: as for the poll, the model runs the sandbox image's copy of the
+script and reads the agent image's instruction text. A newer sandbox with an older agent prints
+the summary, and `line` explains it. An older sandbox with a newer agent prints every row and
+refuses `--all-repositories` as an unknown argument. The Cluster Agent runs the same script and
+its instructions do not mention `searched_repos`; `line` explains the count there too.
+
+**Left as they are.** `gitops_preflight.py` has its own step (the preflight printout above), and
+a program parses its `--list` lines. The fleet audit's `start` prints `context_repos`,
+`declared_intent_repos`, `declared_intent_searched`, `declared_intent_sources` and
+`declared_intent_unsearched`: these cover the GitOps repository and the context repositories, not
+the managed list, and the worker needs every row, because `finish` requires the document's
+`declared_intent_searched` to cover every repository `start` named that the harness did not read.
+The broker's answer to `identity` with no repository is the list of managed repositories itself,
+which is the question asked. The refusals that print the whole managed list when a named
+repository is not in it (`audit_report.py`, `pr_conversation.py`, `submit_suggestion.py`,
+`gitops_workspace.resolve_repo`, and `resolver.py`'s `claim` and `transition`) are not shortened here; they have no quiet rows to count and
+need the "first 50 names and the count" form the preflight step uses. The scan gate's chat
+warnings name only repositories with a fault.
 
 ## 8. The web console
 
