@@ -444,6 +444,35 @@ class RecordsTest(unittest.TestCase):
         self.assertIn(f"could not discard {tree} (OSError: read-only file system)", err)
         audit_report.check_assembled(str(out))
 
+    def test_a_run_end_discards_only_this_runs_workspace_checkout(self):
+        mine = self.cloned_checkout(audit_report.WORKSPACE_CLONE_KEY.format(audit=AUDIT, run="task-1"))
+        other_run = self.cloned_checkout(audit_report.WORKSPACE_CLONE_KEY.format(audit=AUDIT, run="task-2"))
+        branch = self.cloned_checkout("fix/privileged-api")
+        with mock.patch.object(audit_report, "log") as log:
+            audit_report.discard_run_workspace(AUDIT, "task-1", "finish")
+        self.assertFalse(mine.exists())
+        self.assertTrue((other_run / ".git").is_dir())
+        self.assertTrue((branch / ".git").is_dir())
+        self.assertEqual(sorted(vcs_client.key_of(s) for s in vcs_client.all_sessions()),
+                         sorted([audit_report.WORKSPACE_CLONE_KEY.format(audit=AUDIT, run="task-2"), "fix/privileged-api"]))
+        log.assert_called_once_with("finish: discarded the checkout `workspace` cloned for this run.")
+
+    def test_a_run_end_with_no_run_id_discards_nothing(self):
+        """A checkout keyed by process id is the TTL reaper's."""
+        tree = self.cloned_checkout(audit_report.WORKSPACE_CLONE_KEY.format(audit=AUDIT, run="pid42"))
+        with mock.patch.object(vcs_client, "discard") as discard:
+            audit_report.discard_run_workspace(AUDIT, None, "precheck")
+        discard.assert_not_called()
+        self.assertTrue((tree / ".git").is_dir())
+
+    def test_a_run_end_discard_that_fails_is_a_warning(self):
+        self.cloned_checkout(audit_report.WORKSPACE_CLONE_KEY.format(audit=AUDIT, run="task-1"))
+        with mock.patch.object(vcs_client, "discard", side_effect=OSError("read-only file system")), \
+                mock.patch.object(audit_report, "log") as log:
+            audit_report.discard_run_workspace(AUDIT, "task-1", "precheck")
+        self.assertIn("WARNING: precheck: could not discard this run's `workspace` checkout (OSError: read-only file system)",
+                      log.call_args[0][0])
+
     def test_a_cluster_scoped_finding_gets_the_cluster_wide_directory(self):
         name = "acme-prod/us-east1/prod-a"
         scoped = finding(name, "")

@@ -40531,6 +40531,33 @@ class TestPrecheck(BaseTestCase):
         self.assertEqual(self.stdout_json()[audit_report.PRECHECK_KEY], "unchanged")
         self.assertFalse(self.in_flight_note().exists())
 
+    def test_a_close_that_published_discards_this_runs_workspace_checkout(self):
+        """A collector-manifest route never calls `assemble`, so the close removes the clone."""
+        self.finish(make_doc(findings=[]), self.manifest_file("day1"))
+        self.claim_for_real()
+        self.start()
+        run_id = audit_report.this_run_id(AUDIT)
+        with patch.object(audit_report, "discard_run_workspace") as discard:
+            self.assertEqual(self.precheck(self.manifest_file("day2"), start=False), 0, self.err)
+        self.assertEqual(self.stdout_json()[audit_report.PRECHECK_KEY], "unchanged")
+        discard.assert_called_once_with(AUDIT, run_id, "precheck")
+
+    def test_a_close_that_dies_discards_nothing(self):
+        """The SOP goes on to its own `finish`, which still needs the clone."""
+        self.finish(make_doc(findings=[]), self.manifest_file("day1"))
+        self.claim_for_real()
+        self.start()
+        with patch.object(audit_report, "_finish", side_effect=RuntimeError("the adapter went away")), \
+                patch.object(audit_report, "discard_run_workspace") as discard:
+            self.assertEqual(self.precheck(self.manifest_file("day2"), start=False), 1)
+        discard.assert_not_called()
+
+    def test_a_finish_that_stored_discards_this_runs_workspace_checkout(self):
+        with patch.object(audit_report, "this_run_id", return_value="task-7"), \
+                patch.object(audit_report, "discard_run_workspace") as discard:
+            self.finish(make_doc(findings=[]), self.manifest_file("day1"))
+        discard.assert_called_once_with(AUDIT, "task-7", "finish")
+
     def test_a_close_that_dies_puts_the_draft_back_keeps_the_note_and_exits_1(self):
         """The SOP continues past an exit 1, so the run is still in flight."""
         self.finish(make_doc(findings=[]), self.manifest_file("day1"))

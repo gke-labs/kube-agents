@@ -25004,8 +25004,38 @@ def _workspace_run(audit_id: str) -> str:
         run = this_run_id(audit_id)
     except Exception:  # noqa: BLE001 -- an unknown run falls back to this process
         run = None
-    safe = WORKSPACE_RUN_UNSAFE.sub("-", str(run or ""))[:WORKSPACE_RUN_MAX_CHARS]
-    return safe or WORKSPACE_PID_RUN.format(pid=os.getpid())
+    return _workspace_run_part(run) or WORKSPACE_PID_RUN.format(pid=os.getpid())
+
+
+def _workspace_run_part(run: object) -> str:
+    """A run id made safe for the checkout's key; empty for no run id."""
+    return WORKSPACE_RUN_UNSAFE.sub("-", str(run or ""))[:WORKSPACE_RUN_MAX_CHARS]
+
+
+def discard_run_workspace(audit_id: str, run_id: object, step: str) -> None:
+    """Remove the checkout `workspace` cloned for this run, once the run has
+    ended: a `finish` that stored, or a `precheck` that closed the run as
+    unchanged. These are the ends of every route, including the ones that
+    never call `assemble` (a collector manifest's precheck and finish).
+
+    Only a copy the vcs client recorded under this run's exact `workspace`
+    key is discarded. A checkout keyed by process id (the run could not be
+    told) is left to the vcs client's TTL reaper. A failure is logged and
+    the run's outcome stands.
+    """
+    run = _workspace_run_part(run_id)
+    if not run:
+        return
+    try:
+        import vcs_client
+
+        key = WORKSPACE_CLONE_KEY.format(audit=audit_id, run=run)
+        for session in vcs_client.all_sessions():
+            if vcs_client.key_of(session) == key:
+                vcs_client.discard(str(session.get("spec") or session["repo"]), key=key)
+                log(f"{step}: discarded the checkout `workspace` cloned for this run.")
+    except Exception as exc:  # noqa: BLE001 -- the run has ended; the TTL reaper still removes the copy
+        log(f"WARNING: {step}: could not discard this run's `workspace` checkout ({type(exc).__name__}: {exc}); the vcs client's TTL reaper removes it later.")
 
 
 def declarations_workspace(audit_id: str) -> tuple[str, str]:
@@ -27715,6 +27745,7 @@ def handle_finish(args: argparse.Namespace) -> None:
     # record unfinished, and readers say the last run did not finish.
     _mark_finished(audit_id, run_id, stored)
     release_in_flight(audit_id)
+    discard_run_workspace(audit_id, run_id, "finish")
     if getattr(args, "store_only", False):
         # The gate's record is the live stream's; a shadow run leaves it alone.
         return
@@ -28260,6 +28291,7 @@ def _close_from_stored_document(
         _mark_finished(audit_id, run_id, stored)
         release_in_flight(audit_id)
         _record_scheduled_digest(close, audit_id, stored)
+        discard_run_workspace(audit_id, run_id, "precheck")
     finally:
         set_precheck_verdict(None)
     return None
