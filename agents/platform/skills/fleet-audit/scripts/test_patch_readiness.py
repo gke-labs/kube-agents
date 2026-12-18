@@ -5418,5 +5418,66 @@ class MergeRecordsTest(SplitCase):
         merged = pr.merge_records([("alpha/us-central1/lag", pr.seal_record(body))])
         self.assertEqual(merged[pr.kcc_health.READ_STAMP_FIELD], pr.kcc_health.READ_BY_FLAG)
 
+
+class DelegationOrderTest(SplitCase):
+    """`--delegation-order`: the parent delegates least recently served first,
+    so a deadline cut or a refused round falls on the most recently served."""
+
+    def stamps(self, project, stamps):
+        path = self.last_run_path(project)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(stamps), encoding="utf-8")
+
+    def test_a_never_served_cluster_goes_first_then_the_oldest(self):
+        self.stamps("alpha", {"us-central1/lag": "2026-12-01T00:00:00Z", "us-east1/quiet": "2026-12-03T00:00:00Z"})
+        self.stamps("beta", {"us-central1/edge": "2026-12-02T00:00:00Z"})
+        self.assertEqual(
+            pr.delegation_order(self.fleet.targets()),
+            ["beta/us-central1/fresh", "alpha/us-central1/lag", "beta/us-central1/edge", "alpha/us-east1/quiet"],
+        )
+
+    def test_within_one_stamp_the_less_recently_served_project_goes_first(self):
+        same = "2026-12-01T00:00:00Z"
+        self.stamps("alpha", {"us-central1/lag": same, "us-east1/quiet": "2026-12-10T00:00:00Z"})
+        self.stamps("beta", {"us-central1/edge": same, "us-central1/fresh": "2026-12-05T00:00:00Z"})
+        order = pr.delegation_order(self.fleet.targets())
+        self.assertLess(order.index("beta/us-central1/edge"), order.index("alpha/us-central1/lag"))
+        self.assertEqual(order, ["beta/us-central1/edge", "alpha/us-central1/lag", "beta/us-central1/fresh", "alpha/us-east1/quiet"])
+
+    def test_a_fleet_never_served_goes_in_name_order_whatever_the_argv_order(self):
+        targets = self.fleet.targets()
+        self.assertEqual(pr.delegation_order(list(reversed(targets))), sorted(targets, key=lambda t: t.split("/")))
+        # An unreadable file reads as never served, as the sweep reads it.
+        self.last_run_path("alpha").parent.mkdir(parents=True)
+        self.last_run_path("alpha").write_text("{not json", encoding="utf-8")
+        self.stamps("beta", {"us-central1/edge": "2026-12-02T00:00:00Z", "us-central1/fresh": "2026-12-02T00:00:00Z"})
+        self.assertEqual(pr.delegation_order(targets)[:2], ["alpha/us-central1/lag", "alpha/us-east1/quiet"])
+
+    def test_the_command_prints_the_order_one_target_a_line(self):
+        self.stamps("alpha", {"us-central1/lag": "2026-12-01T00:00:00Z"})
+        out = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(io.StringIO()):
+            rc = pr.main(["--delegation-order", "alpha/us-central1/lag", "beta/us-central1/edge"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(out.getvalue(), "beta/us-central1/edge\nalpha/us-central1/lag\n")
+
+    def test_the_modes_go_alone(self):
+        for argv in (
+            ["--delegation-order", "alpha/us-central1/lag", "--project", "alpha"],
+            ["--delegation-order", "not-a-target"],
+            ["--delegation-order", "alpha/us-central1/lag", "--merge-records", "alpha/us-central1/lag=f"],
+            ["--delegation-order", "alpha/us-central1/lag", "--cluster-record", "--project", "alpha", "--location", "l", "--cluster", "c"],
+            ["--cluster-record", "--merge-records", "a/b/c=f", "--project", "alpha", "--location", "l", "--cluster", "c"],
+            ["--merge-records", "not-a-target=f"],
+            ["--merge-records", "alpha/us-central1/lag"],
+            ["--merge-records", "alpha/us-central1/lag=f", "--config-connector"],
+            ["--delegation-order", "alpha/us-central1/lag", "--config-connector"],
+            ["--run-start", "2026-12-18T00:00:00Z"],
+            ["--merge-records", "alpha/us-central1/lag=f", "--run-start", "yesterday"],
+        ):
+            with self.subTest(argv=argv), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as raised:
+                pr.main(argv)
+            self.assertEqual(raised.exception.code, 2)
+
 if __name__ == "__main__":
     unittest.main()

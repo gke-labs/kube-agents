@@ -3809,6 +3809,30 @@ def merge_records(results: list[tuple[str, str]], *, project: str | None = None)
     return manifest
 
 
+
+def delegation_order(targets: list[str]) -> list[str]:
+    """`targets` (`<project>/<location>/<name>`) least recently served first,
+    from each project's `last-run.json` in this run's scratch (`start` restored
+    them from the carry). The key is the cluster's own stamp, "" when it has
+    none, so a cluster never served goes first; then its project's newest
+    stamp (`_last_turn`), so within one stamp the less recently served project
+    goes first, the two levels of the sweep's order; then the names. The
+    parent delegates in this order, and the merge recomputes it before it
+    stamps, so the stamps never depend on any argv's order."""
+    stamps: dict[str, dict[str, str]] = {}
+    turns: dict[str, str] = {}
+
+    def key(target: str) -> tuple[str, str, str, str]:
+        project, location, name = target.split(QUALIFIED_TARGET_SEPARATOR)
+        if project not in stamps:
+            stamps[project] = _read_last_run(_state_dir(project), project, log_errors=False)
+            turns[project] = max(stamps[project].values(), default="")
+        spec = CLUSTER_SPEC_FORMAT.format(location=location, name=name)
+        return (stamps[project].get(spec, ""), turns[project], project, spec)
+
+    return sorted(dict.fromkeys(targets), key=key)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--project", help="single project to audit (on an install with a declared scope, one the fleet_scope tool lists, passed with its collector_args); omit to sweep --scope-projects when given, else run §1's project discovery")
@@ -3816,16 +3840,61 @@ def main(argv: list[str] | None = None) -> int:
     kcc_health.add_flag(parser)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--cluster-record", action="store_true", help="profile work: read the one cluster --project, --location and --cluster name and print its record for the parent's merge, instead of a manifest")
+    mode.add_argument("--merge-records", nargs="+", metavar="PROJECT/LOCATION/CLUSTER=FILE", help="profile work: read nothing from the fleet; merge the children's results, each a cluster the parent delegated and the file holding that child's result, print the manifest, and stamp each cluster whose child started a reporter run in this scratch's last-run.json")
+    mode.add_argument("--delegation-order", nargs="+", metavar="PROJECT/LOCATION/CLUSTER", help="profile work: print these clusters least recently served first, one a line, from this scratch's last-run.json files: the order the parent delegates them in")
     parser.add_argument("--location", help="with --cluster-record: the cluster's location")
     parser.add_argument("--cluster", help="with --cluster-record: the cluster's name")
+    parser.add_argument("--run-start", help="with --merge-records: the parent's start, YYYY-MM-DDTHH:MM:SSZ in UTC, that the stamps it writes count from; default the merge's own start")
     args = parser.parse_args(argv)
     if args.cluster_record and not (args.project and args.location and args.cluster):
         parser.error("--cluster-record needs --project, --location and --cluster")
     if (args.location or args.cluster) and not args.cluster_record:
         parser.error("--location and --cluster go with --cluster-record")
+    if args.run_start is not None and not args.merge_records:
+        parser.error("--run-start goes with --merge-records")
+    run_start = None
+    if args.run_start is not None:
+        try:
+            run_start = datetime.strptime(args.run_start, TIMESTAMP_FORMAT).replace(tzinfo=timezone.utc)
+        except ValueError:
+            parser.error(f"--run-start takes YYYY-MM-DDTHH:MM:SSZ in UTC, not {args.run_start!r}")
+    if (args.merge_records or args.delegation_order) and args.config_connector:
+        parser.error(f"{kcc_health.FLAG} goes with the sweep or --cluster-record: each child makes its own cluster's read")
+    if args.delegation_order and args.project:
+        parser.error("--delegation-order reads no project: its targets name their clusters")
+    for target in args.delegation_order or ():
+        if not RECORD_TARGET.match(target):
+            parser.error(f"--delegation-order takes PROJECT/LOCATION/CLUSTER, not {target!r}")
+    merge_pairs = []
+    for pair in args.merge_records or ():
+        target, sep, path = pair.partition("=")
+        if not sep or not path or not RECORD_TARGET.match(target):
+            parser.error(f"--merge-records takes PROJECT/LOCATION/CLUSTER=FILE, not {pair!r}")
+        merge_pairs.append((target, path))
     declared_scope.set(args.scope_projects, args.scope_unread, args.scope_exclude_clusters)
     if args.cluster_record:
         return _print_cluster_record(args)
+    if args.delegation_order:
+        for target in delegation_order(args.delegation_order):
+            print(target)
+        return 0
+    if args.merge_records:
+        results = []
+        for target, path in merge_pairs:
+            try:
+                text = Path(path).read_text(errors="replace")
+            except OSError as exc:
+                log(f"WARNING: {path}: {exc}")
+                text = ""
+            results.append((target, text))
+        manifest = merge_records(results, project=args.project)
+        print(json.dumps(manifest, indent=2))
+        if manifest.get("error"):
+            log(f"WARNING: {manifest['error']}")
+            return 1
+        for line in candidate_summary(manifest):
+            log(line)
+        return 0
     # The Config Connector reads below end inside a budget measured from here.
     started = time.monotonic()
     manifest = collect_fleet(args.project)
