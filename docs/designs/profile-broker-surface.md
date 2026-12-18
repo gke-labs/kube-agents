@@ -219,6 +219,9 @@ of the `curator` rule. The hold added one mutation to the row of gap 3:
 `A3-profile-reads-unmanaged-repositories` of that row now removes the refusal of the two verbs in
 the MCP role's set.
 
+The row of the `snapshot` hold also reads the set of roles that the dispatch hands to the verb,
+with one more mutation: `A3-held-snapshot-runs-with-no-set-of-roles`.
+
 One limit stays in gap 2: the mutation for the exec route keeps the handler's call to
 `task_confinement.confine` and drops the command that the call gives back. No mutation removes
 the call.
