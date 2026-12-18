@@ -913,6 +913,24 @@ class ScalesLinearlyTest(unittest.TestCase):
         self.assertFalse(clock_called)
 
 
+    def test_a_wrapped_run_takes_its_own_quarter(self) -> None:
+        # The head and tail stay; only the run shrinks. Timed for real, at a
+        # size where each timing is a tenth of a second or more.
+        def linear(text):
+            return sum(1 for _ in text)
+
+        def quadratic(text):
+            return sum(text.count(text[i]) for i in range(len(text)))
+
+        text, quarter = wrapped("head=", "ab", 2_000_000, "=tail")
+        self.assertEqual((text[:5], text[-5:], quarter[:5], quarter[-5:]), ("head=", "=tail", "head=", "=tail"))
+        self.assertTrue(scales_linearly(linear, text, quarter=quarter))
+        text, quarter = wrapped("head=", "ab", 2_000, "=tail")
+        self.assertFalse(scales_linearly(quadratic, text, quarter=quarter))
+        with self.assertRaises(ValueError):
+            scales_linearly(linear, text)
+
+
 class UrlPasswordBeforeJwtTest(unittest.TestCase):
     """A password in a URL is read before a JWT, as the gateway reads them, and a cut
     text's earliest shape start wins."""
@@ -972,17 +990,6 @@ class UrlPasswordBeforeJwtTest(unittest.TestCase):
         # filing with it is still refused, and named as the URL.
         run = "eyJ" + "A" * 8 + "." + "B" * 8 + "." + "C" * 8
         self.assertEqual("a password in a URL", cs.find_credential_shape(run + "+https://user:pw@host"))
-
-    def test_a_wrapped_run_takes_its_own_quarter(self) -> None:
-        # The head and tail stay; only the run shrinks.
-        text, quarter = wrapped("head=", "ab", 2_000_000, "=tail")
-        self.assertEqual((text[:5], text[-5:], quarter[:5], quarter[-5:]), ("head=", "=tail", "head=", "=tail"))
-        self.assertTrue(scales_linearly(self.linear, text, quarter=quarter))
-        text, quarter = wrapped("head=", "ab", 2_000, "=tail")
-        self.assertFalse(scales_linearly(self.quadratic, text, quarter=quarter))
-        with self.assertRaises(ValueError):
-            scales_linearly(self.linear, text)
-
 
 class JwtOverlapTest(unittest.TestCase):
     """A JWT that starts inside an earlier match's last part and runs on past it is masked through to its end."""
