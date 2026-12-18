@@ -81,9 +81,11 @@ cd bench && uv sync
 export PROJECT_ID=<gcp project> CLUSTER_NAME=<cluster> AGENT_CLUSTER_CONTEXT=<kubectl context>
 export BENCH_TF_ROOT=./tf
 export GCP_PROJECT_ID="$PROJECT_ID"   # the judge: Vertex AI through your gcloud ADC, as in CI
-PLATFORM_AGENT_TOKEN=$(kubectl --context "$AGENT_CLUSTER_CONTEXT" get secret platform-agent-secrets \
-  -n kubeagents-system -o jsonpath='{.data.API_SERVER_KEY}' | base64 --decode) \
-  JUDGE_PROVIDER=google JUDGE_MODEL=<judge model> \
+export AGENT_INJECT_TOKEN=$(kubectl --context "$AGENT_CLUSTER_CONTEXT" get secret platform-agent-a2a-inject \
+  -n kubeagents-system -o jsonpath='{.data.token}' | base64 --decode)
+export PLATFORM_AGENT_TOKEN=$(kubectl --context "$AGENT_CLUSTER_CONTEXT" get secret platform-agent-secrets \
+  -n kubeagents-system -o jsonpath='{.data.API_SERVER_KEY}' | base64 --decode)
+JUDGE_PROVIDER=google JUDGE_MODEL=<judge model> \
   uv run devops-bench ./tasks/<id> --agent-type kubeagents
 ```
 
@@ -91,11 +93,16 @@ Without `GCP_PROJECT_ID` the judge fails to construct (`No API key was provided`
 still needs the judge even though only the deterministic checks decide.
 
 Every CI lane, the blocking presubmit and the nightlies, grades the install through the A2A
-gateway's inject door, so that is the lane a case goes red or green on. Add the two exports
-`hack/ci-eval-pr.sh` makes there: `AGENT_TRANSPORT=inject`, and `AGENT_INJECT_TOKEN` from the
-`token` key of the `platform-agent-a2a-inject` Secret in the same namespace. A case on
-`hack/eval/inject-lane-exclusions.txt` runs on no CI lane until it is moved off that list; run it
-over the agent API, without the two exports, and say so in the pull request. The card-wait stopped ask (`[bench:stop-in-card-wait]`) also needs `AGENT_A2A_DOOR_TOKEN`, from the
+gateway's inject door, so that is the lane a case goes red or green on, and it is the harness's
+default transport: with `AGENT_TRANSPORT` unset a local run takes the same door, and needs
+`AGENT_INJECT_TOKEN`, from the `token` key of the `platform-agent-a2a-inject` Secret in the same
+namespace (without it every run is recorded as infrastructure, and the error says so).
+`PLATFORM_AGENT_TOKEN` is still read by the card-wake replay, whose turns go to the agent API on
+every transport. A case on `hack/eval/inject-lane-exclusions.txt` runs on no CI lane until it is
+moved off that list; run it over the agent API with `AGENT_TRANSPORT=api`, and say so in the pull
+request. `bench/README.md`, "Running evals", lists what a run on the default measures differently
+from one on `api` (the answer is what the relay posted; tokens carry no cached split; one task
+budget, `AGENT_INJECT_TIMEOUT`; `AGENT_CONVERSATION_ID` is not honoured). The card-wait stopped ask (`[bench:stop-in-card-wait]`) also needs `AGENT_A2A_DOOR_TOKEN`, from the
 `token` key of the `platform-agent-a2a-door` Secret, which the lane turns on; without it the run is
 infrastructure. The lane also appends
 the GitHub-write safeguard in `hack/eval/inject-lane-safeguards.yaml` to every task, so a case that

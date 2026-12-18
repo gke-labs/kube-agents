@@ -301,6 +301,9 @@ def stub_agent(monkeypatch: pytest.MonkeyPatch) -> Generator[_StubAgentServer, N
     thread.start()
     monkeypatch.setenv("AGENT_URL", f"http://127.0.0.1:{server.server_address[1]}")
     monkeypatch.setenv("PLATFORM_AGENT_TOKEN", "test-token")
+    # This stub is the agent API door, which is no longer the default
+    # transport (#10235): name it, as a run on it now must.
+    monkeypatch.setenv("AGENT_TRANSPORT", harness.TRANSPORT_API)
     try:
         yield server
     finally:
@@ -1136,6 +1139,7 @@ def test_a_malformed_numeric_env_var_names_itself(
 ) -> None:
     """Known misconfiguration comes back as a named error, like AGENT_API_PATH --
     not as an opaque ValueError from the base class's safety net."""
+    monkeypatch.setenv("AGENT_TRANSPORT", harness.TRANSPORT_API)  # the agent API door's settings (#10235)
     monkeypatch.setenv(var, value)
 
     result = KubeAgentsHarness().run("prompt")
@@ -1151,6 +1155,7 @@ def test_a_relative_api_path_is_rejected(monkeypatch: pytest.MonkeyPatch) -> Non
     ``@host/...`` would turn ``127.0.0.1:<port>`` into userinfo and send the
     request -- with the bearer token -- to ``host`` instead.
     """
+    monkeypatch.setenv("AGENT_TRANSPORT", harness.TRANSPORT_API)  # the agent API door's settings (#10235)
     monkeypatch.setenv("AGENT_API_PATH", "@evil.example/v1/responses")
     monkeypatch.setenv("AGENT_LOCAL_PORT", "1")
 
@@ -1184,6 +1189,7 @@ def test_unreachable_endpoint_is_infra_not_an_answer(
 ) -> None:
     # A closed port with kubectl missing from PATH: the port-forward attempt
     # fails fast on every retry and gives up as a run class, not an answer.
+    monkeypatch.setenv("AGENT_TRANSPORT", harness.TRANSPORT_API)  # the agent API door's settings (#10235)
     monkeypatch.setenv("AGENT_LOCAL_PORT", "1")  # privileged port, never open
     monkeypatch.setenv("PATH", "/nonexistent")
 
@@ -1212,6 +1218,7 @@ def test_a_dead_gateway_on_the_opening_tunnel_is_infra_not_an_answer(
     builds 2094792115153276928 and 2094793470475505664 it took all three
     repetitions at once, which repetition voting cannot absorb.
     """
+    monkeypatch.setenv("AGENT_TRANSPORT", harness.TRANSPORT_API)  # the agent API door's settings (#10235)
     attempts: list[int] = []
 
     def _dead(port: int) -> None:
@@ -6497,6 +6504,88 @@ def test_a_card_wake_refuses_an_unknown_transport(
     assert stub_agent.requests == []
 
 
+# --- The default transport (#10235) -------------------------------------------
+
+
+def test_the_default_transport_is_inject(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("AGENT_TRANSPORT", raising=False)
+
+    assert harness.DEFAULT_TRANSPORT == harness.TRANSPORT_INJECT
+    assert harness._agent_transport() == harness.TRANSPORT_INJECT
+
+
+@pytest.mark.parametrize("named", sorted(harness._TRANSPORTS))
+def test_a_named_transport_is_taken_as_named(monkeypatch: pytest.MonkeyPatch, named: str) -> None:
+    monkeypatch.setenv("AGENT_TRANSPORT", named)
+    monkeypatch.delenv("AGENT_INJECT_TOKEN", raising=False)
+
+    assert harness._agent_transport() == named
+    # A named transport is left to its own checks, the inject door's token included.
+    assert harness._default_transport_refusal() is None
+
+
+def test_an_explicit_api_transport_still_reaches_the_agent_api(stub_agent: _StubAgentServer, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AGENT_TRANSPORT", "api")
+    monkeypatch.delenv("AGENT_INJECT_TOKEN", raising=False)
+    stub_agent.turns = [_turn(_text("pong"))]
+
+    result = KubeAgentsHarness()._execute("ping")
+
+    assert not result.has_errors()
+    assert result.output == "pong"
+    assert [r["input"] for r in stub_agent.requests] == ["ping"]
+    assert stub_agent.last_auth == "Bearer test-token"
+
+
+@pytest.mark.parametrize("value", ["carrier-pigeon", ""])
+def test_an_unknown_transport_is_refused(stub_agent: _StubAgentServer, monkeypatch: pytest.MonkeyPatch, value: str) -> None:
+    # Empty is not unset: a blanked variable is never read as the default.
+    monkeypatch.setenv("AGENT_TRANSPORT", value)
+
+    result = KubeAgentsHarness()._execute("ping")
+
+    assert result.errors == [f"AGENT_TRANSPORT must be one of ['api', 'inject', 'slack'], got {value!r}"]
+    assert stub_agent.requests == []
+
+
+@pytest.mark.parametrize("token", [None, "", "  "])
+def test_the_default_transport_without_the_inject_token_fails_fast(
+    monkeypatch: pytest.MonkeyPatch, stub_agent: _StubAgentServer, token: str | None
+) -> None:
+    """With AGENT_TRANSPORT unset and no AGENT_INJECT_TOKEN, a run is
+    infrastructure before it reaches the install, and the error names the
+    missing token, where to read it, and the explicit api choice."""
+    scripts: list[str] = []
+    monkeypatch.setattr(harness, "_agent_shell", _replay_shell(scripts))
+    monkeypatch.delenv("AGENT_TRANSPORT", raising=False)
+    if token is None:
+        monkeypatch.delenv("AGENT_INJECT_TOKEN", raising=False)
+    else:
+        monkeypatch.setenv("AGENT_INJECT_TOKEN", token)
+    monkeypatch.setenv("AGENT_SERVICE_NAME", "my-agent")
+    monkeypatch.setenv("AGENT_NAMESPACE", "my-ns")
+
+    result = KubeAgentsHarness().run("ping")
+
+    assert result.output == ""
+    [error] = result.errors
+    assert error.startswith(f"{harness.INFRA_FAILURE_MARKER}: AGENT_TRANSPORT is unset")
+    assert "AGENT_INJECT_TOKEN is unset" in error
+    assert "my-agent-a2a-inject Secret's `token` key in my-ns" in error
+    assert "A2A_INJECT_BACKEND=true" in error
+    assert "set AGENT_TRANSPORT=api" in error
+    # Nothing reached the install: not even the run-start clock read.
+    assert scripts == []
+    assert stub_agent.requests == []
+
+
+def test_the_default_transport_with_the_inject_token_is_not_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("AGENT_TRANSPORT", raising=False)
+    monkeypatch.setenv("AGENT_INJECT_TOKEN", "door-token")
+
+    assert harness._default_transport_refusal() is None
+
+
 # --- The fresh-session question replay (session: fresh) ----------------------
 
 _FRESH_PROMPT = _REPLAY_PROMPT + "session: fresh\n"
@@ -8282,6 +8371,7 @@ def test_the_placeholders_need_a_gke_context():
 def test_a_run_whose_prompt_names_the_agent_cluster_without_a_context_is_a_setup_failure(monkeypatch):
     # A setup error, not a model failure: the marker scoring reads, no output to
     # judge, and nothing sent (the transport would need a context to reach).
+    monkeypatch.setenv("AGENT_TRANSPORT", harness.TRANSPORT_INJECT)  # any named transport: the run must reach its setup check (#10235)
     monkeypatch.delenv("AGENT_CLUSTER_CONTEXT", raising=False)
     result = harness.KubeAgentsHarness().run("ask about {{AGENT_CLUSTER_NAME}}")
     assert result.output == ""
@@ -8324,6 +8414,7 @@ def test_an_unset_gitops_repo_is_a_setup_problem_not_the_models(monkeypatch):
 def test_a_run_whose_prompt_names_the_gitops_repo_without_one_is_a_setup_failure(monkeypatch, value):
     # Infrastructure naming the variable, and nothing sent: an empty repository
     # is never rendered into the prompt.
+    monkeypatch.setenv("AGENT_TRANSPORT", harness.TRANSPORT_INJECT)  # any named transport: the run must reach its setup check (#10235)
     if value is None:
         monkeypatch.delenv("BENCH_GITOPS_REPO", raising=False)
     else:
@@ -8496,6 +8587,8 @@ def test_a_seed_directive_fills_the_board_before_the_ask_and_leaves_it_for_the_g
         return AgentResult(output="241", trajectory=[])
 
     monkeypatch.setattr(KubeAgentsHarness, "_execute", fake_execute)
+    # The fake stands in for the transport; name one so the default's token check passes it (#10235).
+    monkeypatch.setenv("AGENT_TRANSPORT", harness.TRANSPORT_INJECT)
 
     result = KubeAgentsHarness().run("[bench:seed-done-cards count=241]\nHow many cards are done?")
 

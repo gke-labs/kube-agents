@@ -164,11 +164,13 @@ for _ in $(seq 1 12); do
 done
 curl -fsS -H "Authorization: Bearer ${API_SERVER_KEY}" http://127.0.0.1:28641/v1/models >/dev/null 2>&1 || die "the agent API did not answer"
 
+# The hint names the agent API door: this install does not arm the inject
+# door (A2A_INJECT_BACKEND), which is the harness's default transport (#10235).
 cat <<EOF
 
 kube-agents is up in kind cluster '${CLUSTER_NAME}' (context ${CONTEXT}). To run a bench case:
 
-  export AGENT_CLUSTER_CONTEXT=${CONTEXT} PLATFORM_AGENT_TOKEN=${API_SERVER_KEY}
+  export AGENT_TRANSPORT=api AGENT_CLUSTER_CONTEXT=${CONTEXT} PLATFORM_AGENT_TOKEN=${API_SERVER_KEY}
   export JUDGE_PROVIDER=gemini JUDGE_MODEL=gemini-3.7-flash AGENT_API_KEY="\${GEMINI_API_KEY}"
   export BENCH_TF_ROOT=./tf PROJECT_ID=kind CLUSTER_NAME=${CLUSTER_NAME}
   cd bench && uv sync && uv run devops-bench ./tasks/chat-routing-own-cluster-namespaces --agent-type kubeagents

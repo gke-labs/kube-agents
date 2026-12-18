@@ -447,6 +447,10 @@ def _harness_on(pod: Pod, monkeypatch: pytest.MonkeyPatch, behaviour: Any) -> li
         return behaviour(prompt)
 
     monkeypatch.setattr(harness.KubeAgentsHarness, "_execute", fake_execute)
+    # The fake stands in for the transport, so name one: with AGENT_TRANSPORT
+    # unset the run would be refused for the inject door's token before the
+    # seed (#10235).
+    monkeypatch.setenv("AGENT_TRANSPORT", harness.TRANSPORT_INJECT)
     monkeypatch.setattr(harness, "_pod_start", lambda: (None, False))
     monkeypatch.setattr(harness, "_agent_shell",
                         lambda script, timeout: pod.shell(script, timeout) if board_seed.SENTINEL in script else "")
