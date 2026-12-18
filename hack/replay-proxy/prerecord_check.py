@@ -34,8 +34,11 @@ and exits 1 when anything on it isn't what main declared or what GKE manages:
   finding id from the check's --report. A missing grant or a missing account, and
   any finding the verifier calls lease-silent (LEASE_SILENT_FINDINGS), take
   nothing from what a presubmit could reach and change no recorded answer, so
-  they are noted and written to the report under "ignored_iam", not counted; a
-  report this cannot read is a mismatch;
+  they are noted and written to the report under "ignored_iam", not counted. A
+  read the IAM check could not finish is a mismatch whatever sits beside it: a
+  policy it failed to read or parse, or a bound calendar-mode role it could not
+  read for any reason but NOT_FOUND. A refused or transient read is a note, as
+  the verifier's exit 2 is. A report this cannot read is a mismatch;
 - LiteLLM, the replay proxy, their ConfigMap and the two inference Services
   match the release's own manifest; each running pod of those Deployments runs
   the template's containers, and its image digest is the one pinned (LiteLLM)
@@ -133,10 +136,19 @@ IAM_REPORT_STATUS_FAIL = "fail"
 # extra or widened grant would show. Any such detail fails closed, whatever
 # the findings beside it are.
 IAM_UNFINISHED_DETAIL = re.compile(r"^Failed (?:reading|parsing)\b")
+# The calendar-mode role the GSA is bound to, read back with an error that is
+# neither a refusal nor transient: the verifier files it under the role's
+# missing finding (ignorable here) and quotes the error in this detail. Only a
+# NOT_FOUND is the role absent, a binding that grants nothing; any other error
+# left the role's permissions unread, so it fails closed like the others.
+IAM_UNREADABLE_ROLE_DETAIL = re.compile(r"^The platform agent GSA is bound to \S+ on \S+, but the role could not be read \(")
+IAM_ROLE_NOT_FOUND = re.compile(r"\bNOT_FOUND\b|\bwas not found\b|\b404\b")
 # How much of a verifier detail or unread entry a finding or note quotes.
 IAM_QUOTE_CHARS = 200
+# The who-segment is an account's slug: never `public` (an allUsers or
+# allAuthenticatedUsers grant), whatever follows it.
 IAM_IGNORED_FINDING = re.compile(
-    r"^iam/[^/]+/(?:missing(?:/.*)?|absent|workload-identity)$|^iam/fleet-reader/token-creator/[^/]+$"
+    r"^iam/(?!public/)[a-z0-9-]+/(?:missing(?:/.*)?|absent|workload-identity)$|^iam/fleet-reader/token-creator/[^/]+$"
 )
 
 
@@ -175,7 +187,8 @@ def iam_report_findings(
     if not ids or not all(isinstance(i, str) for i in ids):
         return None
     ignored = [i for i in ids if IAM_IGNORED_FINDING.match(i) or i in lease_silent]
-    unfinished = [d for d in details if IAM_UNFINISHED_DETAIL.match(d)]
+    unfinished = [d for d in details if IAM_UNFINISHED_DETAIL.match(d)
+                  or (IAM_UNREADABLE_ROLE_DETAIL.match(d) and not IAM_ROLE_NOT_FOUND.search(d))]
     return [i for i in ids if i not in ignored], ignored, unfinished, unread
 
 
