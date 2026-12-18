@@ -828,11 +828,13 @@ profile run, whose parent builds the document from its children's findings recor
 collector, `audit_report.py workspace` clones the GitOps repository and `assemble --workspace`
 indexes that checkout with the collector's own functions. It writes `declaration` and
 `namespace_directory` on each finding it resolves, before the document's digest, so
-`finish --assembled` takes them as a second source; a child's record cannot supply them. It writes
-no `release_declaration` or `reconciler`: both need what the cluster shows, which a record does not
-carry. Where a collector candidate names the same finding, the candidate wins. A store-only
-finish writes no route notes from either source, so a shadow run shows none; they appear on a run
-that finishes on a forge. There is one location note at most: the `declaration` file, or else the `release_declaration` file with
+`finish --assembled` takes them as a second source; a child's record cannot supply them. It reads
+only a checkout under the vcs client's scratch root, where `workspace` clones, and removes that
+checkout once the document is written. It writes no `release_declaration` or `reconciler`: both
+need what the cluster shows, which a record does not carry. Where a collector candidate names the
+same finding, the candidate wins. A store-only finish writes no route notes from either source, so
+a shadow run shows none; they appear on a run that finishes on a forge. There is one location note
+at most: the `declaration` file, or else the `release_declaration` file with
 the fact that the next sync or upgrade of the release can revert a patch to the live object, or else
 the `namespace_directory` where a new object belongs, with the `resources:` entry that an `overlay`
 source needs or the `metadata.namespace` that a `cluster` source needs. A `reconciler` adds a second
