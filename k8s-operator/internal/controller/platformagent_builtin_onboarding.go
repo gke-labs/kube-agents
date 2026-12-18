@@ -2,13 +2,13 @@ package controller
 
 import (
 	"context"
-	"fmt"
 	"time"
 
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
@@ -176,6 +176,10 @@ const (
 	onboardingPhaseRunning   = "Running"
 	onboardingPhaseSucceeded = "Succeeded"
 	onboardingPhaseFailed    = "Failed"
+
+	// onboardingReasonNotStarted is a first-boot run-now the schedule dropped without starting
+	// a task.
+	onboardingReasonNotStarted = "NotStarted"
 )
 
 // onboardingStatus is the status.onboarding this pass writes, from the operator's onboarding
@@ -195,7 +199,10 @@ func (r *PlatformAgentReconciler) onboardingStatus(ctx context.Context, agent *a
 		case apierrors.IsNotFound(err):
 			return nil, nil
 		case err != nil:
-			return nil, fmt.Errorf("read the onboarding schedule %s: %w", row.Name, err)
+			// The field is left as it is: a refused read is the BuiltinSchedules condition's
+			// to show, and it mustn't fail the A2A pass.
+			logf.FromContext(ctx).Error(err, "reading the onboarding schedule; status.onboarding is left as it is", "schedule", row.Name)
+			return nil, nil
 		case !ownedBuiltinSchedule(&sched, agent):
 			return nil, nil
 		}
@@ -207,11 +214,21 @@ func (r *PlatformAgentReconciler) onboardingStatus(ctx context.Context, agent *a
 // onboardingStatusFor is status.onboarding after reading sched, the operator's onboarding
 // schedule, given have, what the PlatformAgent carries. It follows the first-boot run only, and
 // an ended run's record never changes again. nil when no first-boot run-now has been set.
+//
+// Once the run has a task, it is followed by that task's id, not by the token: a run-now a
+// person sets later replaces the annotation and LastHandledRunNow, and must neither freeze this
+// record nor lend it its own run's outcome. A first-boot run-now the schedule dropped without
+// starting a task (a gateway refusal such as profile_unknown, or the gateway unreachable past
+// the starting deadline) ends Failed with onboardingReasonNotStarted: the row runs only by
+// run-now, so nothing tries it again.
 func onboardingStatusFor(have *agentv1alpha1.PlatformAgentOnboardingStatus, sched *agentv1alpha1.AgentSchedule, now time.Time) *agentv1alpha1.PlatformAgentOnboardingStatus {
 	if have != nil && (have.Phase == onboardingPhaseSucceeded || have.Phase == onboardingPhaseFailed) {
 		return have
 	}
 	st := sched.Status
+	if have != nil && have.TaskID != "" {
+		return onboardingStatusOfTask(have, st)
+	}
 	handled := st.LastHandledRunNow == onboardingFirstBootToken
 	if !handled && sched.Annotations[agentv1alpha1.AgentScheduleRunNowAnnotation] != onboardingFirstBootToken {
 		return have
@@ -225,10 +242,27 @@ func onboardingStatusFor(have *agentv1alpha1.PlatformAgentOnboardingStatus, sche
 		out.Phase = onboardingPhaseRequested
 	case st.ActiveTaskID != "":
 		out.Phase, out.TaskID = onboardingPhaseRunning, st.ActiveTaskID
-	case st.LastOutcome != "" && st.LastCompletionTime != nil && st.PendingSlot == nil:
+	case st.LastOutcome != "" && st.LastCompletionTime != nil && st.PendingSlot == nil && st.LastTaskID != "":
 		// The row never runs on its slot and the first-boot run-now is its first, so the last
 		// run is that one.
-		out.TaskID, out.CompletedAt = st.LastTaskID, st.LastCompletionTime.DeepCopy()
+		out.TaskID = st.LastTaskID
+		return onboardingStatusOfTask(out, st)
+	case st.PendingSlot == nil && st.LastTaskID == "":
+		// Handled with no task ever started: the schedule dropped the run-now.
+		out.Phase, out.Reason, out.CompletedAt = onboardingPhaseFailed, onboardingReasonNotStarted, ptrTime(now)
+	}
+	return out
+}
+
+// onboardingStatusOfTask is have, which names its task, after reading st: Running while that
+// task is the schedule's active one, ended once it is the schedule's last, else unchanged.
+func onboardingStatusOfTask(have *agentv1alpha1.PlatformAgentOnboardingStatus, st agentv1alpha1.AgentScheduleStatus) *agentv1alpha1.PlatformAgentOnboardingStatus {
+	out := have.DeepCopy()
+	switch {
+	case st.ActiveTaskID == out.TaskID:
+		out.Phase = onboardingPhaseRunning
+	case st.LastTaskID == out.TaskID && st.LastOutcome != "" && st.LastCompletionTime != nil:
+		out.CompletedAt = st.LastCompletionTime.DeepCopy()
 		if st.LastOutcome == agentv1alpha1.AgentScheduleOutcomeSucceeded {
 			out.Phase = onboardingPhaseSucceeded
 		} else {

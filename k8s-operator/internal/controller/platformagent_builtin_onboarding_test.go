@@ -2,12 +2,17 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
@@ -320,6 +325,67 @@ func TestOnboardingStatusFollowsTheFirstBootRun(t *testing.T) {
 		LastHandledRunNow: onboardingFirstBootToken, LastTaskID: "t1", LastOutcome: agentv1alpha1.AgentScheduleOutcomeSucceeded, LastCompletionTime: &later}), now)
 	if ok.Phase != onboardingPhaseSucceeded || ok.Reason != "" {
 		t.Fatalf("succeeded: %+v", ok)
+	}
+}
+
+// A first-boot run-now the schedule dropped without starting a task (a gateway refusal, or the
+// gateway unreachable past the starting deadline) ends Failed NotStarted rather than reading
+// Requested forever: the row runs only by run-now, so nothing tries it again.
+func TestADroppedFirstBootRunNowEndsNotStarted(t *testing.T) {
+	now := onboardingTestNow
+	req := onboardingStatusFor(nil, onboardingSchedule(onboardingFirstBootToken, agentv1alpha1.AgentScheduleStatus{}), now)
+	dropped := onboardingStatusFor(req, onboardingSchedule(onboardingFirstBootToken, agentv1alpha1.AgentScheduleStatus{
+		LastHandledRunNow: onboardingFirstBootToken}), now.Add(20*time.Minute))
+	if dropped.Phase != onboardingPhaseFailed || dropped.Reason != onboardingReasonNotStarted || dropped.CompletedAt == nil || dropped.TaskID != "" {
+		t.Fatalf("dropped: %+v", dropped)
+	}
+	if !dropped.RequestedAt.Time.Equal(now) {
+		t.Fatalf("dropped lost its request time: %+v", dropped)
+	}
+	// Still claimed (the gateway retried until the deadline) is still requested.
+	held := onboardingStatusFor(req, onboardingSchedule(onboardingFirstBootToken, agentv1alpha1.AgentScheduleStatus{
+		LastHandledRunNow: onboardingFirstBootToken, PendingSlot: &agentv1alpha1.AgentSchedulePendingSlot{RunNow: onboardingFirstBootToken}}), now)
+	if held.Phase != onboardingPhaseRequested {
+		t.Fatalf("held: %+v", held)
+	}
+}
+
+// Once the first-boot run has a task, a run-now set later by hand neither freezes the record
+// nor lends it that run's outcome.
+func TestALaterRunNowDoesNotTakeOverTheFirstBootRecord(t *testing.T) {
+	now := onboardingTestNow
+	later := metav1.NewTime(now.Add(10 * time.Minute))
+	running := &agentv1alpha1.PlatformAgentOnboardingStatus{Phase: onboardingPhaseRunning, RequestedAt: metav1.NewTime(now), TaskID: "t1"}
+	// The person's run-now replaced the token while t1 ran; t1 then succeeded.
+	ended := onboardingStatusFor(running, onboardingSchedule("by-hand", agentv1alpha1.AgentScheduleStatus{
+		LastHandledRunNow: "by-hand", LastTaskID: "t1", LastOutcome: agentv1alpha1.AgentScheduleOutcomeSucceeded, LastCompletionTime: &later}), now)
+	if ended.Phase != onboardingPhaseSucceeded || ended.TaskID != "t1" {
+		t.Fatalf("the first-boot run's end was missed after a later run-now: %+v", ended)
+	}
+	// The person's own run, t2, ending failed is not the first-boot run's outcome.
+	other := onboardingStatusFor(running, onboardingSchedule("by-hand", agentv1alpha1.AgentScheduleStatus{
+		LastHandledRunNow: "by-hand", LastTaskID: "t2", LastOutcome: agentv1alpha1.AgentScheduleOutcomeFailed, LastCompletionTime: &later}), now)
+	if other.Phase != onboardingPhaseRunning || other.TaskID != "t1" {
+		t.Fatalf("a later run's outcome was taken as the first-boot run's: %+v", other)
+	}
+}
+
+// A refused read of the onboarding schedule leaves status.onboarding as it is and doesn't fail
+// the pass: the BuiltinSchedules condition shows a refused read.
+func TestARefusedOnboardingScheduleReadLeavesTheStatus(t *testing.T) {
+	agent := onboardingTestAgent(time.Hour, agentv1alpha1.DefaultRouteSession)
+	g := newOnboardingRig(t, agent)
+	g.pass(t)
+	g.r.Client = interceptor.NewClient(g.c.(client.WithWatch), interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*agentv1alpha1.AgentSchedule); ok {
+				return apierrors.NewForbidden(schema.GroupResource{Resource: "agentschedules"}, key.Name, errors.New("denied"))
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+	})
+	if got, err := g.r.onboardingStatus(context.Background(), agent); err != nil || got != nil {
+		t.Fatalf("a refused read: %+v, %v", got, err)
 	}
 }
 
