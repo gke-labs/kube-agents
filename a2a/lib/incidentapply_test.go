@@ -106,6 +106,7 @@ func TestIncidentApplyOption(t *testing.T) {
 		// No apply.
 		{"apply the change", "buttons", "", false},
 		{"apply B: will it restart the pods?", "buttons", "", false},
+		{"apply B: text that the report does not have", "buttons", "", false},
 		{"what does Option B do?", "buttons", "", false},
 	} {
 		report, ok := reports[c.report]

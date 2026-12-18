@@ -587,19 +587,25 @@ so nothing in it reads as an `apply`. That fails closed: no fix is recorded and 
 Under the report of an alert route's run (the incident source `a2a-alert`, on the relayed part or on the stored row), a reply
 that is an `apply` by the same reader also gets the text of the option that it picks. The reply names a letter and no other
 detail, so the bridge reads the option from the report with the parser of the alert card (`chatanswer.TriageOptionOf`). An
-option is a bullet of the "What to do" part, and its text ends in front of the next option bullet, proposed-fix bullet,
-recommendation line or "To authorize" line of the part, or at the end of the part. The bridge puts two things between the
+option is a bullet of the "What to do" part, and its text is the lines of that list item. The item ends in front of the next
+option bullet, proposed-fix bullet, recommendation line or "To authorize" line of the part, in front of a thematic break, in
+front of another list item at the bullet's indent or less, in front of a line at that indent behind a blank line, or at the
+end of the part. The bridge puts two things between the
 framed report and the user's line (`lib.FrameReportPick`): one line that says which option the reply picks, and the text in a
 `chosen_option` block, which the line calls untrusted data as the frame calls the report. A letter picks its option
 (`lib.IncidentApplyOption` reads the letter of a typed reply). A bare `apply` picks the report's one proposed fix, or the
 option that the report recommends. The text passes the token list of the report frame. The tags of the block are blunted in
-the text and in the report, so neither can close the block or pass for it. Where the reader finds no option, the bridge puts
-one line there that says that the turn has no text of the option: no bullet for the letter, a bare `apply` under several
-options with none recommended, a bare `apply:` that names its option by text, or a report that gives no card (one with more
-than five options, for example). The source only adds the block. A reply under a report of another source or of none is
-framed as before, and so is a reply that is no `apply`. The bridge writes one log line for each such reply, with `optionText`
-true when the frame carries the text. The Planning Agent's persona reads the block (`agents/chat/SOUL.md`, §1.6): it shows
-the text and waits for a yes before it files anything, and on the line with no text it asks and files nothing.
+the text, so the text cannot close the block. They are also blunted in each report that the bridge frames, with a block or
+with none (`lib.BluntOptionBlock`), so a report cannot carry a block that the bridge did not make. Where the reader finds no
+option, the bridge puts one line there that says that the turn has no text of the option: no bullet for the letter, a bare
+`apply` under several options with none recommended, a bare `apply:` that names its option by text, the recommended choice
+of a report that says that its pull request is opened with no reply, or a report that the parser of the card refuses (one
+with more than five options, for example). The source only adds the block. A reply under a report of another source or of
+none is framed as before, and so is a reply that is no `apply`. The bridge writes one log line for each `apply` under a
+report with the source `a2a-alert`, with `optionText` true when the frame carries the text. The Planning Agent's persona
+reads the block (`agents/chat/SOUL.md`, §1.6): it shows the text and waits for a yes before it files anything, and on the
+line with no text it asks and files nothing. So the card of such a turn comes with the yes, one turn behind the `apply`
+that the bridge recorded. The a2a-worker adds no block: this rule is the platform route's.
 
 Hermes can also run a wake turn in the session that filed a card: a synthetic message saying how the card ended, with the worker's result. On a conversation with no notify route, Slack included, a finished card (or one sent for review) wakes the session. On Google Chat only a card that failed, timed out or blocked does, because #2734 posts the finished card's report itself. The wake turn's reply isn't delivered anywhere, since the bridge only reads answers to its own task turns, but it stays in the session's history for the next turn. The wake turn can't file a card: in an `a2a-ctx-*` session, or one descended from it such as its compressed continuation, `kanban_create` refuses on a wake turn and says to wait for the person to ask (#2610, `deploy/docker/patches/kanban_wake_guard.py`). So does `kanban_unblock`: a blocked card's question is for the person, and their reply, a turn of its own, can unblock it.
 

@@ -6,7 +6,7 @@ package chatanswer
 // the person the text that the letter stands for. The reader takes that text
 // by the bounds of the card's parser (parseTriage), not by a model's read of
 // the report: an option is a bullet of the "What to do" part, and a report
-// that gives no card has no option here.
+// that the parser refuses has no option here.
 
 import "strings"
 
@@ -14,8 +14,8 @@ import "strings"
 type TriageOption struct {
 	// Letter is the option's letter, or "" for the report's one proposed fix.
 	Letter string
-	// Text is the option as the report has it: the lines of the "What to do"
-	// part from the option's bullet up to the next item of the part.
+	// Text is the option as the report has it: the lines of its list item in
+	// the "What to do" part (optionText).
 	Text string
 }
 
@@ -23,8 +23,9 @@ type TriageOption struct {
 // letter that the reply names, or "" for a bare apply, which picks the
 // report's one proposed fix or the option that the report recommends. It is
 // false when the report gives no choice for that reply: a report that
-// parseTriage refuses, a letter with no option, or a bare apply under several
-// options with none recommended.
+// parseTriage refuses, a letter with no option, a bare apply under several
+// options with none recommended, or the recommended choice of a report that
+// says that its pull request is opened with no reply.
 func TriageOptionOf(report, letter string) (TriageOption, bool) {
 	parsed, ok := parseTriage(report)
 	if !ok {
@@ -67,25 +68,38 @@ func pickedReply(choices []triageChoice, letter string) (string, bool) {
 
 // optionText is the lines of the "What to do" part that hold one option:
 // from its bullet, the first for letter ("" for the proposed fix), up to the
-// next item of the part or the end of the part, without the blank lines at
-// its end. A fenced line is never a bullet and never an end; it stays in the
-// text of the option that it is in.
+// line that ends its list item, or the end of the part, without the blank
+// lines at its end. The item ends in front of an item of the part
+// (opensPartItem), a thematic break, another list item at the bullet's indent
+// or less, and a line at that indent behind a blank line: text of the part
+// that is not the option's. A line with more indent, and a line directly
+// under the item with no blank line between, continue it. A fenced line is
+// never a bullet and never an end; it stays in the text of the option that
+// it is in.
 func optionText(rows []triageRow, letter string) (string, bool) {
 	start, end := -1, len(rows)
+	indent, blank := 0, false
 	for i, r := range rows {
 		if !r.outside {
+			blank = false
 			continue
 		}
 		if start < 0 {
 			if opensOption(r.line, letter) {
-				start = i
+				start, indent = i, indentOf(r.line)
 			}
 			continue
 		}
-		if opensPartItem(r.line) {
+		if pyStrip(r.line) == "" {
+			blank = true
+			continue
+		}
+		outdented := indentOf(r.line) <= indent && (blank || listMarker.MatchString(r.line))
+		if opensPartItem(r.line) || isDivider(r.line) || outdented {
 			end = i
 			break
 		}
+		blank = false
 	}
 	if start < 0 {
 		return "", false

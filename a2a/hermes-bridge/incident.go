@@ -405,9 +405,11 @@ func (b *Bridge) getIncident(ctx context.Context, addr incidentAddress) (storedI
 
 // incidentReply is incident_context._reply_text (lib.FrameReport): the
 // report, blunted, fenced and labelled untrusted, then the user's words,
-// which have the last say.
+// which have the last say. The tags of the option block are blunted in the
+// report too (lib.BluntOptionBlock): the persona reads a block as the text of
+// a picked option, and only replyUnderReport makes one.
 func incidentReply(report, userText string) string {
-	return lib.FrameReport(report, userText)
+	return lib.FrameReport(lib.BluntOptionBlock(report), userText)
 }
 
 // neutralizeIncident blunts every token in incidentTokens, whatever case it

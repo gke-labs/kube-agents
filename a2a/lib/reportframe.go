@@ -7,7 +7,8 @@ import "regexp"
 // the report: the hermes-bridge frames a report it looked up or the gateway
 // relayed (a pushedReport part, PushedReportOf), and the a2a-worker the
 // relayed one. Both frame it here, the same way, so a report reads the same
-// to the model whichever executor runs the turn. The frame and the token
+// to the model whichever executor runs the turn; the hermes-bridge alone adds
+// the text of a picked option (FrameReportPick). The frame and the token
 // list are the Hermes incident_context hook's (_reply_text, _TOKENS); the
 // bridge's TestIncidentFrame_MatchesTheIncidentContextHook reads that hook's
 // source to keep them in step.
@@ -93,8 +94,9 @@ var reportTokens = []ReportToken{
 
 // optionBlockTokens are the two tags of the option block, matched in any
 // case. The option's text is third-party text like the report, and one of
-// these inside it could close the block above the user's line. The list is
-// FrameReportPick's own: reportTokens stays the hook's.
+// these inside it could close the block above the user's line, and one of
+// these inside a report could pass for the block. The list is apart from
+// reportTokens, which stays the hook's.
 var optionBlockTokens = []ReportToken{
 	{regexp.MustCompile(`(?i)</chosen_option`), "[/chosen_option_tag"},
 	{regexp.MustCompile(`(?i)<chosen_option`), "[chosen_option_tag"},
@@ -148,7 +150,14 @@ func FrameReportPick(report string, pick *OptionPick, userText string) string {
 
 // neutralizeOptionBlock is NeutralizeReport and the tags of the option block.
 func neutralizeOptionBlock(text string) string {
-	text = NeutralizeReport(text)
+	return BluntOptionBlock(NeutralizeReport(text))
+}
+
+// BluntOptionBlock blunts the two tags of the option block in text, whatever
+// case they arrived in. A reader whose agent gives the block a meaning (the
+// hermes-bridge) applies it to each report that it frames, with or without a
+// block of its own, so that a report cannot carry a block that no reader made.
+func BluntOptionBlock(text string) string {
 	for _, t := range optionBlockTokens {
 		text = t.Pattern.ReplaceAllString(text, t.Replacement)
 	}

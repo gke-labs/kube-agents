@@ -53,7 +53,10 @@ func IsIncidentApply(text, report string) bool {
 // letter and need not be the recommended option.
 func IncidentApplyOption(text, report string) (letter string, ok bool) {
 	letter, byText, ok := incidentApply(text, report)
-	return letter, ok && (letter != "" || !byText)
+	if !ok || (letter == "" && byText) {
+		return "", false
+	}
+	return letter, true
 }
 
 // incidentApply is IsIncidentApply with what the reply names: the letter of

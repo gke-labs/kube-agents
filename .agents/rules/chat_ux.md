@@ -130,7 +130,9 @@ options and next step into choices; `slackChatButtonsPerRow` in `a2a/gateway/sla
 `BUTTONS_PER_ROW` in `slack_presenter.py` cap a row at 5; `teamsChoiceActions` in
 `a2a/gateway/teams_chat.go` draws them on a Microsoft Teams card, which lays out its own rows. The agent's side is the `[next: …]` line
 in [`agents/chat/SOUL.md`](../../agents/chat/SOUL.md) §2 step 5 and, for sessions, the next-step and options
-rules in [`a2a/persona/session/persona.md`](../../a2a/persona/session/persona.md) ("How to answer").
+rules in [`a2a/persona/session/persona.md`](../../a2a/persona/session/persona.md) ("How to answer"). A
+yes-or-no question stays text: the layout makes no button for it (`asksChoice` in `a2a/lib/chatanswer/choices.go`). So a
+restate of `agents/chat/SOUL.md` §1.6 asks for a typed yes, and its first line can say so.
 
 ## A failure is one plain line
 
@@ -193,7 +195,8 @@ Today: [`agents/chat/SOUL.md`](../../agents/chat/SOUL.md) §1.6 ("state the reso
 them and wait for a yes") and §3's `/feedback` confirmation, which shows the exact submission and waits for a yes. §1.6
 also restates a reply that applies an option of the report of an alert route's run: the answer shows the text of the
 option, which the hermes-bridge reads from the report and puts in front of the turn (`replyUnderReport` in
-`a2a/hermes-bridge/incident.go`), and it waits for a yes. That yes is not held to the person who picked the option. In the
+`a2a/hermes-bridge/incident.go`), and it waits for a yes. That yes is not held to the person who picked the option: it
+opens a pull request for review, and nothing changes on a cluster. In the
 gateway, `mayStop` in `a2a/gateway/stopgate.go` lets only a requester of the thread press its Stop
 button, Slack's native one or the one drawn on Google Chat or on Microsoft Teams; a typed `stop` is not gated. A refused
 press on Google Chat tells the presser alone, in the thread, by a post only they see
