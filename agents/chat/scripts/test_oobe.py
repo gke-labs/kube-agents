@@ -287,7 +287,7 @@ class StageTest(unittest.TestCase):
         self.assertEqual(self._started_ids(), FIRST)
 
     def test_a_ranking_card_refused_for_capacity_fires(self):
-        # Kanban admission's refusal: nothing unblocks it, so waiting out the fallback gains nothing.
+        # Kanban admission's refusal: waiting out the fallback gains nothing unless a person retries it.
         self._file_scan()
         _board(self.board, [_ranking("blocked")], {RANKING_ID: CAPACITY})
         self._main()
