@@ -279,6 +279,7 @@ jobs:
       # argument is an int, is the analyzer being imprecise. G304 stays
       # enabled and still catches a file path that does come from outside.
       # The pin is k8s-operator/go.mod's; the module's tools.go imports it.
+      #
       # gosec hands golang.org/x/tools/go/packages one absolute path per
       # file, and go/packages loads a list over 16383 bytes in separate
       # chunks, so on the runner's long checkout path internal/controller
