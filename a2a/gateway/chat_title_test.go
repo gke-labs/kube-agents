@@ -2,7 +2,6 @@ package gateway
 
 import (
 	"context"
-	"strings"
 	"testing"
 	"time"
 )
@@ -157,26 +156,31 @@ func TestAGroupDMIsNeverTitled(t *testing.T) {
 	}
 }
 
-// A title is the ask with the credential shapes the answer scrubber knows
-// taken out, whatever the sanitizer does to them.
-func TestAChatTitleCarriesNoCredential(t *testing.T) {
-	for name, tc := range map[string]struct{ ask, secret string }{
-		"AWS access key": {"why does AKIAIOSFODNN7EXAMPLE fail to list buckets? it worked", "AKIAIOSFODNN7EXAMPLE"},
-		"GitHub token":   {"is ghp_abcdefghijklmnopqrstuvwxyz0123456789 still valid? asking for CI", "ghp_abcdefghijklmnopqrstuvwxyz0123456789"},
-		"bearer string":  {"curl with Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ4In0.c2lnbmF0dXJlc2lnbmF0dXJl returns 401?", "eyJhbGciOiJIUzI1NiJ9"},
+// An ask that may hold a credential gives no title at all, never a redacted
+// one; a clean ask after it titles the conversation.
+func TestAnAskThatMayHoldACredentialGivesNoTitle(t *testing.T) {
+	for name, ask := range map[string]string{
+		"AWS access key":         "why does AKIAIOSFODNN7EXAMPLE fail to list buckets? it worked",
+		"GitHub token":           "is ghp_abcdefghijklmnopqrstuvwxyz0123456789 still valid? asking for CI",
+		"bearer string":          "curl with Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ4In0.c2lnbmF0dXJlc2lnbmF0dXJl returns 401?",
+		"Azure-style secret":     "why does Q8s~Yk2Pz.Lm4Nn7Rr0Tt3Vv6Xx9Zz1Bb5Dd8Ff fail to authenticate?",
+		"api key after its name": "the api key is Zx81kQ.Pq09mN.Lt55vB.Rr02 and calls fail",
+		"password phrase":        "my password is hunter2-Correct-Horse why does login fail?",
+		"Basic auth header":      "curl -H 'Authorization: Basic dXNlcjpwYXNzd29yZA==' returns 401?",
+		"combining mark in key":  "why does AKIAIOSF\u0301ODNN7EXAMPLE fail to list buckets?",
+		// Full-width forms the scrubber doesn't read in the ask, which the
+		// sanitizer's NFKC turns into a key it does read in the title.
+		"full-width key": "why does ＡＫＩＡＩＯＳＦＯＤＮＮ７ＥＸＡＭＰＬＥ fail to list buckets?",
 	} {
 		rec := &SessionRecord{Key: "slack:C1/1", Kind: "group", Channel: true, Open: true}
-		titleChatConversation(rec, slackBackend, tc.ask)
-		if rec.Title == "" {
-			t.Errorf("%s: no title at all", name)
+		titleChatConversation(rec, slackBackend, ask)
+		if rec.Title != "" {
+			t.Errorf("%s: titled %q", name, rec.Title)
 		}
-		if strings.Contains(rec.Title, tc.secret) {
-			t.Errorf("%s: title %q holds the credential", name, rec.Title)
+		titleChatConversation(rec, slackBackend, "restart the canary in prod")
+		if rec.Title != "restart the canary in prod" {
+			t.Errorf("%s: the clean ask after it titled %q", name, rec.Title)
 		}
-	}
-	// A title with nothing to take out is the sanitizer's alone.
-	if got := chatTitleOf("restart the canary in prod"); got != "restart the canary in prod" {
-		t.Errorf("a plain ask became %q", got)
 	}
 }
 

@@ -188,7 +188,8 @@ type SessionRecord struct {
 	// read route lists to nobody.
 	Owner *TaskRequester `json:"owner,omitempty"`
 	// Title is a channel chat conversation's title (#10221): its first ask
-	// that started a task, through chatTitleOf, written once per record and
+	// that started a task, through chatTitleOf (an ask the answer scrubber
+	// touches gives none), written once per record and
 	// not changed by later asks (titleChatConversation). A record "/new" or
 	// the reap removes takes its title again from the next qualifying ask,
 	// as does a conversation from before the field. Empty on a DM or group
@@ -204,8 +205,13 @@ type SessionRecord struct {
 	// field. Open is the adapter's word, at the last turn that placed the
 	// conversation, that the channel is open (InboundMessage.Open). Which
 	// of them may be titled is chatTitled's.
-	Channel bool `json:"channel,omitempty"`
-	Open    bool `json:"open,omitempty"`
+	// OpenAt is when a placing turn last set Open: the chats op takes the
+	// newest of a channel's records as that channel's state
+	// (chatChannelStates), so a channel made private, seen on a turn in any
+	// of its threads, hides every thread's title.
+	Channel bool      `json:"channel,omitempty"`
+	Open    bool      `json:"open,omitempty"`
+	OpenAt  time.Time `json:"openAt,omitzero"`
 	// SessionAuthors is everyone whose text was published to the
 	// incarnation SessionAuthorsFor names: each turn's requester and each
 	// steer author, stored as TaskRequester (hashed, never the id),

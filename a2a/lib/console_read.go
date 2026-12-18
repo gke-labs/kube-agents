@@ -184,14 +184,15 @@ type ConsoleConversation struct {
 	Turns        int       `json:"turns"`
 }
 
-// ConsoleChat is one chat conversation in the chats op's list. ID is opaque,
-// derived from the conversation's key under the install's salt, so it names
-// no channel, thread, space or person and can't be turned back into the key;
-// no op takes it. A channel's ID is stable and its LastActivity exact. A
-// direct conversation's (a DM or a group DM) ID changes daily and its
-// LastActivity is cut to the hour. Title is set only for an open channel or
-// space conversation; a DM or group DM is listed with its backend, kind and
-// time only.
+// ConsoleChat is one row of the chats op's list. ID is opaque, derived
+// under the install's salt, so it names no channel, thread, space or person
+// and can't be turned back into a key; no op takes it. A channel
+// conversation's row has a stable ID, its exact LastActivity, and a Title
+// only for an open channel or space. Direct conversations (DMs and group
+// DMs) are listed by default as one row per backend: Kind dm, an ID fixed
+// per backend, Count of them, and the latest one's LastActivity to the hour.
+// Where the gateway lists them one by one instead, a row's ID changes daily
+// and its LastActivity is cut to the UTC day, and it has no Title.
 type ConsoleChat struct {
 	ID string `json:"id"`
 	// Backend is slack, gchat, discord or teams.
@@ -200,6 +201,9 @@ type ConsoleChat struct {
 	Kind         string    `json:"kind,omitempty"`
 	Title        string    `json:"title,omitempty"`
 	LastActivity time.Time `json:"lastActivity"`
+	// Count is how many direct conversations a backend's aggregate row
+	// stands for; zero on every other row.
+	Count int `json:"count,omitempty"`
 }
 
 // ConsoleTranscriptEntry is one turn: what was asked and what came back.

@@ -190,9 +190,11 @@ const (
 	// gchatSpaceTypeSpace is a named space's spaceType. The legacy type
 	// ROOM covers a space and a group chat alike, so it places nothing.
 	gchatSpaceTypeSpace = "SPACE"
-	// gchatAccessDiscoverable is the accessState of a space anyone in the
-	// organization can find and join.
+	// gchatAccessDiscoverable is the accessState of a space its audience
+	// can find and join, and gchatAudienceOrg the audience that is the
+	// whole organization; a narrower audience is a target audience.
 	gchatAccessDiscoverable = "DISCOVERABLE"
+	gchatAudienceOrg        = "audiences/default"
 )
 
 // verifiedByFor names the mechanism that checked the requester at ingress
@@ -312,11 +314,12 @@ type gchatSpace struct {
 	Type                string `json:"type"`
 	SpaceType           string `json:"spaceType"`
 	SpaceThreadingState string `json:"spaceThreadingState"`
-	// AccessSettings says whether a space is discoverable to the
-	// organization; an event that leaves it out says nothing, and the
-	// space is not taken as open (InboundMessage.Open).
+	// AccessSettings says whether a space is discoverable, and to which
+	// audience; an event that leaves either out says nothing, and the space
+	// is not taken as open (gchatOpenSpace).
 	AccessSettings struct {
 		AccessState string `json:"accessState"`
+		Audience    string `json:"audience"`
 	} `json:"accessSettings"`
 }
 
@@ -1524,7 +1527,7 @@ func (a *GoogleChatAdapter) classify(ev *gchatEvent) (InboundMessage, string) {
 		Conversation: gchatConversationID(ev.Space.Name, thread, kind),
 		Kind:         kind,
 		Channel:      ev.Space.SpaceType == gchatSpaceTypeSpace,
-		Open:         ev.Space.SpaceType == gchatSpaceTypeSpace && ev.Space.AccessSettings.AccessState == gchatAccessDiscoverable,
+		Open:         gchatOpenSpace(ev.Space),
 		AuthorID:     sender.Email,
 		MessageID:    ev.Message.Name,
 		TopLevel:     kind == sessionKindDM && thread != "" && !ev.Message.ThreadReply,
@@ -2039,3 +2042,11 @@ func gchatThreadName(s string) (space, thread string, ok bool) {
 // is held to as well, by this gateway and by the Hermes bridge: a bare space resource name
 // ("spaces/AAA", nothing nested under it).
 func gchatIsSpaceName(s string) bool { return lib.GchatIsSpaceName(s) }
+
+// gchatOpenSpace reports whether space is a named space anyone in the
+// organization can find: discoverable, to the organization-wide audience.
+func gchatOpenSpace(space gchatSpace) bool {
+	return space.SpaceType == gchatSpaceTypeSpace &&
+		space.AccessSettings.AccessState == gchatAccessDiscoverable &&
+		space.AccessSettings.Audience == gchatAudienceOrg
+}

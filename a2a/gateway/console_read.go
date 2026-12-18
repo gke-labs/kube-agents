@@ -43,13 +43,27 @@ const (
 	// pseudonymPrefix starts every Pseudonymizer.Hash value; a chat id is
 	// the hex after it.
 	pseudonymPrefix = "hmac:"
-	// consoleChatDayLayout is the UTC date a direct conversation's chats id
-	// is keyed on, so the id changes daily (consoleChatRowID).
+	// consoleChatDirectIDPrefix keys a backend's aggregate direct row's id
+	// (consoleChatsAt).
+	consoleChatDirectIDPrefix = "console-chat-direct:"
+	// consoleChatDayLayout is the UTC date a direct conversation's own chats
+	// id is keyed on, so the id changes daily (consoleChatRowID).
 	consoleChatDayLayout = "2006-01-02"
-	// consoleChatDirectPrecision is what a direct conversation's last
-	// activity is cut to in a chats row.
-	consoleChatDirectPrecision = time.Hour
+	// consoleChatAggregatePrecision is what an aggregate direct row's last
+	// activity is cut to, and consoleChatDirectPrecision a direct
+	// conversation's own row's.
+	consoleChatAggregatePrecision = time.Hour
+	consoleChatDirectPrecision    = 24 * time.Hour
 )
+
+// aggregateDirectChats is the switch on how the chats op lists direct
+// conversations (DMs and group DMs), until that is decided. On, the
+// default, they get no rows of their own: one row per backend that has any
+// says how many there are (Count) and when the latest was active, to the
+// hour, under an id fixed per backend. Off, each gets its own row with an id
+// that changes daily and its last activity to the UTC day; such rows can
+// still be followed from one day to the next by their times.
+const aggregateDirectChats = true
 
 var errConsoleReadRefused = errors.New("the server refused the console read subscription (permissions violation)")
 
@@ -254,24 +268,26 @@ func consoleRead(ctx context.Context, identity *identitytoken.Verifier, ps *Pseu
 	return lib.ConsoleReadAnswer{Code: lib.ConsoleReadMalformed, Message: "not a console read op"}
 }
 
-// consoleChats is the chats op's page at now, at the title switch's
-// position (consoleChatsAt).
+// consoleChats is the chats op's page at now, at the switches' positions
+// (consoleChatsAt).
 func consoleChats(ps *Pseudonymizer, recs []*SessionRecord, limit int, now time.Time) lib.ConsoleReadAnswer {
-	return consoleChatsAt(ps, recs, limit, now, titlePrivateChannels)
+	return consoleChatsAt(ps, recs, limit, now, titlePrivateChannels, aggregateDirectChats)
 }
 
 // consoleChatsAt is the chats op's page: the chat conversations among recs,
 // most recently active first, at most limit (ConsoleReadListMax when zero or
-// past it). A row carries an id, the backend, the kind, the last activity,
-// and a title only for a conversation that may show one (chatTitledAt), and
-// nothing else of the record: no key, no requester, no turn and no text but
-// the title. A direct conversation (a DM, or any conversation no adapter
-// placed in a channel, group DMs included) is listed with an id that changes
-// daily and its last activity to the hour, so its rows can't be followed
-// from day to day or timed to a message; a channel's id is stable and its
-// time exact.
-func consoleChatsAt(ps *Pseudonymizer, recs []*SessionRecord, limit int, now time.Time, privateChannels bool) lib.ConsoleReadAnswer {
+// past it). A channel conversation's row carries a stable id, the backend,
+// the kind, its exact last activity, and a title only when it may show one
+// (chatTitledAt) and its channel, as the newest placing turn in any of the
+// channel's threads saw it, is open too (chatChannelStates). Direct
+// conversations (a DM, or any conversation no adapter placed in a channel,
+// group DMs included) are listed as aggregateDirect says. No row carries
+// anything else of a record: no key, no requester, no turn and no text but
+// a title.
+func consoleChatsAt(ps *Pseudonymizer, recs []*SessionRecord, limit int, now time.Time, privateChannels, aggregateDirect bool) lib.ConsoleReadAnswer {
+	states := chatChannelStates(recs)
 	out := []lib.ConsoleChat{}
+	direct := map[string]*lib.ConsoleChat{}
 	for _, rec := range recs {
 		if rec == nil {
 			continue
@@ -280,14 +296,31 @@ func consoleChatsAt(ps *Pseudonymizer, recs []*SessionRecord, limit int, now tim
 		if backend == "" {
 			continue
 		}
-		c := lib.ConsoleChat{ID: consoleChatRowID(ps, rec, now), Backend: backend, Kind: rec.Kind, LastActivity: rec.LastActivity}
 		if consoleChatDirect(rec) {
-			c.LastActivity = rec.LastActivity.UTC().Truncate(consoleChatDirectPrecision)
+			if !aggregateDirect {
+				out = append(out, lib.ConsoleChat{ID: consoleChatRowID(ps, rec, now), Backend: backend, Kind: rec.Kind,
+					LastActivity: rec.LastActivity.UTC().Truncate(consoleChatDirectPrecision)})
+				continue
+			}
+			agg := direct[backend]
+			if agg == nil {
+				agg = &lib.ConsoleChat{ID: consoleChatHash(ps, consoleChatDirectIDPrefix+backend), Backend: backend, Kind: sessionKindDM}
+				direct[backend] = agg
+			}
+			agg.Count++
+			if t := rec.LastActivity.UTC().Truncate(consoleChatAggregatePrecision); t.After(agg.LastActivity) {
+				agg.LastActivity = t
+			}
+			continue
 		}
-		if chatTitledAt(rec, privateChannels) {
+		c := lib.ConsoleChat{ID: consoleChatRowID(ps, rec, now), Backend: backend, Kind: rec.Kind, LastActivity: rec.LastActivity}
+		if chatTitledAt(rec, privateChannels) && (privateChannels || chatChannelOpen(rec, states)) {
 			c.Title = rec.Title
 		}
 		out = append(out, c)
+	}
+	for _, agg := range direct {
+		out = append(out, *agg)
 	}
 	slices.SortFunc(out, func(a, b lib.ConsoleChat) int {
 		if c := b.LastActivity.Compare(a.LastActivity); c != 0 {
@@ -311,11 +344,12 @@ func consoleChatDirect(rec *SessionRecord) bool {
 	return rec.Kind == sessionKindDM || !rec.Channel
 }
 
-// consoleChatRowID is a chat conversation's id in the chats op: the hex of
-// an HMAC of its key under the install salt, the same keyed hash requester
+// consoleChatRowID is a conversation's own id in the chats op: the hex of an
+// HMAC of its key under the install salt, the same keyed hash requester
 // subjects use, behind its own prefix (consoleChatID). A direct
-// conversation's is keyed on the UTC date at now as well, so it changes
-// daily. No channel, thread or space id can be read back from either.
+// conversation's, listed only with aggregateDirectChats off, is keyed on
+// the UTC date at now as well, so it changes daily. No channel, thread or
+// space id can be read back from either.
 func consoleChatRowID(ps *Pseudonymizer, rec *SessionRecord, now time.Time) string {
 	if consoleChatDirect(rec) {
 		return consoleChatID(ps, rec.Key+":"+now.UTC().Format(consoleChatDayLayout))
@@ -326,7 +360,12 @@ func consoleChatRowID(ps *Pseudonymizer, rec *SessionRecord, now time.Time) stri
 // consoleChatID is the hex of the HMAC under the install salt of
 // "console-chat:" and what follows it.
 func consoleChatID(ps *Pseudonymizer, key string) string {
-	return strings.TrimPrefix(ps.Hash(consoleChatIDPrefix+key), pseudonymPrefix)
+	return consoleChatHash(ps, consoleChatIDPrefix+key)
+}
+
+// consoleChatHash is the hex of the HMAC of s under the install salt.
+func consoleChatHash(ps *Pseudonymizer, s string) string {
+	return strings.TrimPrefix(ps.Hash(s), pseudonymPrefix)
 }
 
 func consoleConversationOf(rec *SessionRecord) lib.ConsoleConversation {

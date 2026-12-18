@@ -38,10 +38,10 @@ type InboundMessage struct {
 	Channel bool
 	// Open, beside Channel, says the platform positively marks the channel
 	// open to anyone in the workspace: a Slack public channel
-	// (channel_type channel), a Teams channel whose membershipType is
-	// standard, a Google Chat space whose accessState is DISCOVERABLE.
-	// False for a private channel, on Discord, which says nothing of it,
-	// and wherever the activity doesn't say. Read by chatTitled.
+	// (channel_type channel), a Google Chat space discoverable to the whole
+	// organization (gchatOpenSpace). False for a private channel, on Teams
+	// and Discord, which give nothing to build it on, and wherever the event
+	// doesn't say. Read by chatTitled.
 	Open bool
 	// AuthorID is the sender id in the backend's own identity vocabulary.
 	AuthorID string

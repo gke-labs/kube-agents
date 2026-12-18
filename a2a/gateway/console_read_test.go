@@ -504,8 +504,9 @@ func TestTheConsoleReadRouteAnswersOnlyTheReplyNamespace(t *testing.T) {
 }
 
 // The chats op (#10221): any checked login lists the install's chat
-// conversations, newest first, by an opaque id, with a channel's title and
-// a DM's or group DM's none, and can open none of them.
+// conversations, newest first, a channel by an opaque stable id with an open
+// channel's title, direct conversations as one row per backend, and can open
+// none of them.
 func TestTheChatsOpListsChatConversationsAsMetadataAlone(t *testing.T) {
 	keys := newCRKeys(t)
 	now := time.Now().UTC()
@@ -518,9 +519,9 @@ func TestTheChatsOpListsChatConversationsAsMetadataAlone(t *testing.T) {
 	if ans.Code != "" || ans.More {
 		t.Fatalf("alice's chats = %+v, want a full page", ans)
 	}
-	checkChatsPage(t, ans, recs, now, false)
+	checkChatsPage(t, ans, recs, now, false, true)
 	raw, _ := json.Marshal(ans)
-	for _, leak := range []string{"SECRET", "C0", "thread9", "19:chan", "payroll", "salary", "gossip", "teams group chat", "private plans", "secret detail", "hmac:", crTokenA, "nightly", "run-1", "ctx-1", `"turns"`, `"key"`} {
+	for _, leak := range []string{"SECRET", "C0", "thread9", "19:chan", "payroll", "salary", "gossip", "teams group chat", "private plans", "teams ask", "secret detail", "hmac:", crTokenA, "nightly", "run-1", "ctx-1", `"turns"`, `"key"`} {
 		if strings.Contains(string(raw), leak) {
 			t.Errorf("the chats answer holds %q: %s", leak, raw)
 		}
@@ -531,17 +532,21 @@ func TestTheChatsOpListsChatConversationsAsMetadataAlone(t *testing.T) {
 	if len(again.Chats) != len(ans.Chats) || again.Chats[0].ID != ans.Chats[0].ID {
 		t.Errorf("bob's chats = %+v, want alice's list with the same ids", again.Chats)
 	}
-	// With private channels titled, a private channel's title shows too,
-	// and a DM's or group DM's still doesn't.
-	checkChatsPage(t, consoleChatsAt(crPS, slices.Collect(maps.Values(recs)), 0, now, true), recs, now, true)
+	// Every switch position: private channels' titles show with theirs on,
+	// a DM's or group DM's never; direct conversations get rows of their own
+	// with the aggregate switch off.
+	all := slices.Collect(maps.Values(recs))
+	for _, sw := range [][2]bool{{true, true}, {false, false}, {true, false}} {
+		checkChatsPage(t, consoleChatsAt(crPS, all, 0, now, sw[0], sw[1]), recs, now, sw[0], sw[1])
+	}
 
 	// limit and more.
 	ans = consoleRead(context.Background(), keys.v, crPS, reader, lib.ConsoleReadChats, crAsk(t, lib.ConsoleReadAsk{Token: alice, Limit: 2}))
 	if len(ans.Chats) != 2 || !ans.More || ans.Chats[0].Backend != "slack" || ans.Chats[1].Backend != "gchat" {
 		t.Errorf("a page of 2 = %+v, want the two newest and more", ans)
 	}
-	ans = consoleRead(context.Background(), keys.v, crPS, reader, lib.ConsoleReadChats, crAsk(t, lib.ConsoleReadAsk{Token: alice, Limit: chatsFixtureRows}))
-	if len(ans.Chats) != chatsFixtureRows || ans.More {
+	ans = consoleRead(context.Background(), keys.v, crPS, reader, lib.ConsoleReadChats, crAsk(t, lib.ConsoleReadAsk{Token: alice, Limit: chatsFixtureAggregateRows}))
+	if len(ans.Chats) != chatsFixtureAggregateRows || ans.More {
 		t.Errorf("a page exactly as long as the list = %d rows, more=%v, want all and no more", len(ans.Chats), ans.More)
 	}
 
@@ -563,7 +568,7 @@ func TestTheChatsOpRefusesWithoutAGoodToken(t *testing.T) {
 	keys := newCRKeys(t)
 	other := newCRKeys(t)
 	reader := fakeConsoleReader{recs: map[string]*SessionRecord{
-		"slack:C1/1": {Key: "slack:C1/1", Kind: "group", Title: "a title", LastActivity: time.Now()},
+		"slack:C1/1": {Key: "slack:C1/1", Kind: "group", Channel: true, Open: true, Title: "a title", LastActivity: time.Now()},
 	}}
 	for name, tc := range map[string]struct {
 		v   *identitytoken.Verifier
@@ -580,22 +585,24 @@ func TestTheChatsOpRefusesWithoutAGoodToken(t *testing.T) {
 	}
 }
 
-// chatsFixtureRows is how many of chatsFixture's records are chat
-// conversations.
-const chatsFixtureRows = 9
+// chatsFixtureAggregateRows is how many rows chatsFixture's records make by
+// default: five channel conversations and one direct row for each of
+// three backends.
+const chatsFixtureAggregateRows = 8
 
 // chatsFixture is an install's records for the chats tests, at the times at
 // gives.
 func chatsFixture(at func(int) time.Time) map[string]*SessionRecord {
 	return map[string]*SessionRecord{
-		"slack:C0SECRET/1700000000.000100": {Key: "slack:C0SECRET/1700000000.000100", Kind: "group", Channel: true, Open: true, Title: "why is checkout failing?", LastActivity: at(1),
+		"slack:C0SECRET/1700000000.000100": {Key: "slack:C0SECRET/1700000000.000100", Kind: "group", Channel: true, Open: true, OpenAt: at(1), Title: "why is checkout failing?", LastActivity: at(1),
 			Owner: crPerson("bob"), Roster: []string{"hmac:roster"}, Tasks: []TaskRef{{ID: "t1", Request: "why is checkout failing? secret detail", Requester: crPerson("bob")}}},
-		"gchat:space/SPACESECRET/threads/T1": {Key: "gchat:space/SPACESECRET/threads/T1", Kind: "group", Channel: true, Open: true, Title: "restart the canary", LastActivity: at(2)},
+		"gchat:space/SPACESECRET/threads/T1": {Key: "gchat:space/SPACESECRET/threads/T1", Kind: "group", Channel: true, Open: true, OpenAt: at(2), Title: "restart the canary", LastActivity: at(2)},
 		// A DM whose record somehow holds a title: still listed without one.
 		"slack:DSECRET/1700000000.000200": {Key: "slack:DSECRET/1700000000.000200", Kind: "dm", Channel: true, Open: true, Title: "my payroll question", LastActivity: at(3)},
 		"discord:g1/thread9":              {Key: "discord:g1/thread9", Kind: "group", Channel: true, LastActivity: at(4)},
-		"teams:19:chan/1":                 {Key: "teams:19:chan/1", Kind: "group", Channel: true, Open: true, Title: "teams ask", LastActivity: at(5)},
-		// A private channel titled while private channels were.
+		// A Teams channel and a private Slack channel titled while private
+		// channels were.
+		"teams:19:chan/1":                     {Key: "teams:19:chan/1", Kind: "group", Channel: true, Title: "teams ask", LastActivity: at(5)},
 		"slack:GPRIVSECRET/1700000000.000400": {Key: "slack:GPRIVSECRET/1700000000.000400", Kind: "group", Channel: true, Title: "private plans", LastActivity: at(9)},
 		// Group DMs (Kind group, no Channel mark) whose records somehow
 		// hold a title: listed without one too.
@@ -610,32 +617,39 @@ func chatsFixture(at func(int) time.Time) map[string]*SessionRecord {
 	}
 }
 
+// chatsDirect are chatsFixture's direct conversations by backend.
+var chatsDirect = map[string][]string{
+	"slack": {"slack:DSECRET/1700000000.000200", "slack:GMPIMSECRET/1700000000.000300"},
+	"gchat": {"gchat:space/GROUPCHATSECRET"},
+	"teams": {"teams:19:gcsecret@thread.v2"},
+}
+
 // checkChatsPage holds a full chats page of the chatsFixture records to what
-// each row may say, with private channels titled or not.
-func checkChatsPage(t *testing.T, ans lib.ConsoleReadAnswer, recs map[string]*SessionRecord, now time.Time, privateChannels bool) {
+// each row may say, at the switches' positions.
+func checkChatsPage(t *testing.T, ans lib.ConsoleReadAnswer, recs map[string]*SessionRecord, now time.Time, privateChannels, aggregateDirect bool) {
 	t.Helper()
 	day := now.UTC().Format("2006-01-02")
-	want := map[string]struct {
-		backend, title string
-		direct         bool
-	}{
-		"slack:C0SECRET/1700000000.000100":    {"slack", "why is checkout failing?", false},
-		"gchat:space/SPACESECRET/threads/T1":  {"gchat", "restart the canary", false},
-		"slack:DSECRET/1700000000.000200":     {"slack", "", true},
-		"discord:g1/thread9":                  {"discord", "", false},
-		"teams:19:chan/1":                     {"teams", "teams ask", false},
-		"slack:GPRIVSECRET/1700000000.000400": {"slack", "", false},
-		"slack:GMPIMSECRET/1700000000.000300": {"slack", "", true},
-		"gchat:space/GROUPCHATSECRET":         {"gchat", "", true},
-		"teams:19:gcsecret@thread.v2":         {"teams", "", true},
+	channels := map[string]struct{ backend, title string }{
+		"slack:C0SECRET/1700000000.000100":    {"slack", "why is checkout failing?"},
+		"gchat:space/SPACESECRET/threads/T1":  {"gchat", "restart the canary"},
+		"discord:g1/thread9":                  {"discord", ""},
+		"teams:19:chan/1":                     {"teams", ""},
+		"slack:GPRIVSECRET/1700000000.000400": {"slack", ""},
 	}
 	if privateChannels {
-		w := want["slack:GPRIVSECRET/1700000000.000400"]
-		w.title = "private plans"
-		want["slack:GPRIVSECRET/1700000000.000400"] = w
+		channels["teams:19:chan/1"] = struct{ backend, title string }{"teams", "teams ask"}
+		channels["slack:GPRIVSECRET/1700000000.000400"] = struct{ backend, title string }{"slack", "private plans"}
 	}
-	if len(ans.Chats) != len(want) {
-		t.Fatalf("chats = %+v, want the %d chat conversations alone", ans.Chats, len(want))
+	rows := len(channels)
+	if aggregateDirect {
+		rows += len(chatsDirect)
+	} else {
+		for _, keys := range chatsDirect {
+			rows += len(keys)
+		}
+	}
+	if len(ans.Chats) != rows {
+		t.Fatalf("chats (private %v, aggregate %v) = %+v, want %d rows", privateChannels, aggregateDirect, ans.Chats, rows)
 	}
 	byID := map[string]lib.ConsoleChat{}
 	for i, c := range ans.Chats {
@@ -647,35 +661,58 @@ func checkChatsPage(t *testing.T, ans lib.ConsoleReadAnswer, recs map[string]*Se
 		}
 		byID[c.ID] = c
 	}
-	for key, w := range want {
-		id, last := consoleChatID(crPS, key), recs[key].LastActivity
-		if w.direct {
-			id, last = consoleChatID(crPS, key+":"+day), last.UTC().Truncate(time.Hour)
-		}
-		c, ok := byID[id]
+	for key, w := range channels {
+		c, ok := byID[consoleChatID(crPS, key)]
 		if !ok {
-			t.Errorf("%s: no row with id %s (direct %v)", key, id, w.direct)
+			t.Errorf("%s: no row with its stable id", key)
 			continue
 		}
-		if c.Backend != w.backend || c.Kind != recs[key].Kind || c.Title != w.title || !c.LastActivity.Equal(last) {
-			t.Errorf("%s: row %+v, want %s %s %q at %v", key, c, w.backend, recs[key].Kind, w.title, last)
+		if c.Backend != w.backend || c.Kind != recs[key].Kind || c.Title != w.title || !c.LastActivity.Equal(recs[key].LastActivity) || c.Count != 0 {
+			t.Errorf("%s: row %+v, want %s %q at %v", key, c, w.backend, w.title, recs[key].LastActivity)
+		}
+	}
+	for backend, keys := range chatsDirect {
+		if aggregateDirect {
+			c, ok := byID[consoleChatHash(crPS, "console-chat-direct:"+backend)]
+			var latest time.Time
+			for _, key := range keys {
+				if l := recs[key].LastActivity.UTC().Truncate(time.Hour); l.After(latest) {
+					latest = l
+				}
+				for _, id := range []string{consoleChatID(crPS, key), consoleChatID(crPS, key+":"+day)} {
+					if _, leaked := byID[id]; leaked {
+						t.Errorf("%s: a row of its own in aggregate mode", key)
+					}
+				}
+			}
+			if !ok || c.Backend != backend || c.Kind != "dm" || c.Title != "" || c.Count != len(keys) || !c.LastActivity.Equal(latest) {
+				t.Errorf("%s direct row = %+v (found %v), want dm, count %d, at %v", backend, c, ok, len(keys), latest)
+			}
+			continue
+		}
+		for _, key := range keys {
+			c, ok := byID[consoleChatID(crPS, key+":"+day)]
+			want := recs[key].LastActivity.UTC().Truncate(24 * time.Hour)
+			if !ok || c.Backend != backend || c.Kind != recs[key].Kind || c.Title != "" || c.Count != 0 || !c.LastActivity.Equal(want) {
+				t.Errorf("%s: row %+v (found %v), want untitled at %v", key, c, ok, want)
+			}
 		}
 	}
 }
 
-// A direct conversation's row (a DM, a group DM) has an id that changes
-// with the UTC date and a time to the hour; a channel's id and time don't
-// move.
+// With the aggregate switch off, a direct conversation's row (a DM, a group
+// DM) has an id that changes with the UTC date and a time to the day; a
+// channel's id and time don't move.
 func TestADirectChatRowsIDChangesDaily(t *testing.T) {
 	day1 := time.Date(2026, 12, 18, 23, 59, 0, 0, time.UTC)
 	day2 := day1.Add(2 * time.Minute)
-	last := time.Date(2026, 12, 18, 23, 47, 31, 0, time.UTC)
+	last := time.Date(2026, 12, 18, 13, 47, 31, 0, time.UTC)
 	dm := &SessionRecord{Key: "slack:D1/1", Kind: "dm", LastActivity: last}
 	gdm := &SessionRecord{Key: "slack:G1/1", Kind: "group", LastActivity: last}
 	channel := &SessionRecord{Key: "slack:C1/1", Kind: "group", Channel: true, Open: true, Title: "t", LastActivity: last}
 	private := &SessionRecord{Key: "slack:G2/1", Kind: "group", Channel: true, LastActivity: last}
 	rowOf := func(now time.Time, rec *SessionRecord) lib.ConsoleChat {
-		for _, c := range consoleChats(crPS, []*SessionRecord{dm, gdm, channel, private}, 0, now).Chats {
+		for _, c := range consoleChatsAt(crPS, []*SessionRecord{dm, gdm, channel, private}, 0, now, false, false).Chats {
 			if c.ID == consoleChatRowID(crPS, rec, now) {
 				return c
 			}
@@ -694,8 +731,8 @@ func TestADirectChatRowsIDChangesDaily(t *testing.T) {
 		if a.ID == consoleChatID(crPS, rec.Key) {
 			t.Errorf("%s: a direct row has the stable id", rec.Key)
 		}
-		if !a.LastActivity.Equal(last.Truncate(time.Hour)) {
-			t.Errorf("%s: last activity %v, want it cut to the hour", rec.Key, a.LastActivity)
+		if !a.LastActivity.Equal(time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC)) {
+			t.Errorf("%s: last activity %v, want it cut to the day", rec.Key, a.LastActivity)
 		}
 	}
 	for _, rec := range []*SessionRecord{channel, private} {
@@ -706,5 +743,70 @@ func TestADirectChatRowsIDChangesDaily(t *testing.T) {
 		if !a.LastActivity.Equal(last) {
 			t.Errorf("%s: last activity %v, want it exact", rec.Key, a.LastActivity)
 		}
+	}
+}
+
+func TestTheDirectChatSwitchDefaultsToAggregate(t *testing.T) {
+	if !aggregateDirectChats {
+		t.Fatal("aggregateDirectChats is off: direct conversations' own rows wait on a decision")
+	}
+}
+
+// A Slack channel made private, seen on a new thread's turn (channel_type
+// group), hides the title of an older thread of it, whose record still says
+// open; a thread of another channel keeps its own.
+func TestAChannelMadePrivateHidesEveryThreadsTitle(t *testing.T) {
+	a := newTestSlackAdapter(&fakeSlackAPI{})
+	place := func(rec *SessionRecord, channelType, channel, ts string, at time.Time) {
+		msg, ok := a.inbound(context.Background(), slackMsg(channelType, channel, "U1", "<@UBOT> hello", ts, ""))
+		if !ok {
+			t.Fatalf("%s %s: not delivered", channelType, channel)
+		}
+		rec.Key, rec.Kind, rec.LastActivity = msg.Conversation, msg.Kind, at
+		noteChannelAt(rec, msg, at)
+	}
+	t0 := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
+	old := &SessionRecord{}
+	place(old, "channel", "C7", "100.1", t0)
+	titleChatConversationAt(old, slackBackend, "how is the canary doing?", false)
+	other := &SessionRecord{}
+	place(other, "channel", "C8", "100.2", t0)
+	titleChatConversationAt(other, slackBackend, "is the queue draining?", false)
+	if old.Title == "" || other.Title == "" {
+		t.Fatalf("open channels untitled: %q %q", old.Title, other.Title)
+	}
+	titleOf := func(recs []*SessionRecord, rec *SessionRecord) string {
+		for _, c := range consoleChats(crPS, recs, 0, t0.Add(time.Hour)).Chats {
+			if c.ID == consoleChatID(crPS, rec.Key) {
+				return c.Title
+			}
+		}
+		t.Fatalf("no row for %s", rec.Key)
+		return ""
+	}
+	if titleOf([]*SessionRecord{old, other}, old) != old.Title {
+		t.Fatal("an open channel's thread listed without its title")
+	}
+	fresh := &SessionRecord{}
+	place(fresh, "group", "C7", "200.1", t0.Add(time.Minute))
+	recs := []*SessionRecord{old, other, fresh}
+	if got := titleOf(recs, old); got != "" {
+		t.Errorf("after C7 went private, its old thread lists %q", got)
+	}
+	if got := titleOf(recs, other); got != other.Title {
+		t.Errorf("another channel's thread lists %q, want %q", got, other.Title)
+	}
+	// Two turns placing the channel at the same instant, one open and one
+	// not, read as not open.
+	tied := &SessionRecord{}
+	place(tied, "group", "C8", "250.1", t0)
+	if got := titleOf([]*SessionRecord{other, tied}, other); got != "" {
+		t.Errorf("a tie between open and private lists %q", got)
+	}
+	// Made public again on a later turn, the old title is back.
+	again := &SessionRecord{}
+	place(again, "channel", "C7", "300.1", t0.Add(2*time.Minute))
+	if got := titleOf(append(recs, again), old); got != old.Title {
+		t.Errorf("after C7 opened again, its old thread lists %q", got)
 	}
 }

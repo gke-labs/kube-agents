@@ -241,24 +241,7 @@ type teamsActivity struct {
 		Tenant struct {
 			ID string `json:"id"`
 		} `json:"tenant"`
-		// Channel's membershipType is standard for a channel every team
-		// member is in, and private or shared otherwise. An activity that
-		// leaves it out says nothing, and the channel is not taken as open
-		// (teamsOpenChannel).
-		Channel struct {
-			MembershipType string `json:"membershipType"`
-		} `json:"channel"`
 	} `json:"channelData"`
-}
-
-// teamsMembershipStandard is a standard channel's membershipType.
-const teamsMembershipStandard = "standard"
-
-// teamsOpenChannel reports whether act is in a channel the activity says
-// every member of the team is in.
-func (a *teamsActivity) teamsOpenChannel() bool {
-	return strings.EqualFold(a.Conversation.ConversationType, teamsConversationChannel) &&
-		strings.EqualFold(a.ChannelData.Channel.MembershipType, teamsMembershipStandard)
 }
 
 // tenant is the activity's tenant: channelData.tenant.id, else
@@ -578,9 +561,9 @@ func (a *TeamsAdapter) classify(act *teamsActivity) (InboundMessage, string) {
 		AuthorID:     author,
 		MessageID:    act.ID,
 		Text:         text,
-		// A team channel; a group chat is not one.
+		// A team channel; a group chat is not one. Never Open: the
+		// channel's kind (channelData.channel.type) is not one to build on.
 		Channel: strings.EqualFold(act.Conversation.ConversationType, teamsConversationChannel),
-		Open:    act.teamsOpenChannel(),
 	}, ""
 }
 
