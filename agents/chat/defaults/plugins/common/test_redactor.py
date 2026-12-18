@@ -1024,6 +1024,8 @@ class TestScalesLinearly(unittest.TestCase):
 
 
     def test_a_slow_full_text_caps_the_repeat_count(self):
+        if "fork" not in multiprocessing.get_all_start_methods():
+            self.skipTest("fork start method required: without it the deadline check calls once more in this process")
         # The quarter alone would ask for many calls per timing; the full
         # text's own time caps that, so a call far worse than quadratic still
         # ends in the parent within the deadline's budget, failing by ratio.
