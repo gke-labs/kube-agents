@@ -337,5 +337,38 @@ class RegistryWiringTest(unittest.TestCase):
         self.assertEqual(self.job["permissions"]["id-token"], "write")
 
 
+
+class ValidatedListSignInTest(unittest.TestCase):
+    """The carry's sign-in: a failure means a release without a list, never a failed release."""
+
+    AUTH = "Authenticate to Google Cloud for the Validated Capabilities list"
+    LOGIN = "Make the Validated Capabilities credential the active account"
+    PACKAGE = "Package Release Bundle, Generate SBOMs & OpenVEX"
+
+    def setUp(self):
+        self.steps = _load()["jobs"][_PUBLISH_JOB]["steps"]
+        self.names = [step.get("name") for step in self.steps]
+
+    def _step(self, name):
+        return self.steps[self.names.index(name)]
+
+    def test_both_steps_come_before_the_packaging_that_reads_the_bucket(self):
+        package = self.names.index(self.PACKAGE)
+        self.assertLess(self.names.index(self.AUTH), self.names.index(self.LOGIN))
+        self.assertLess(self.names.index(self.LOGIN), package)
+
+    def test_neither_step_can_fail_the_release(self):
+        for name in (self.AUTH, self.LOGIN):
+            self.assertIs(self._step(name).get("continue-on-error"), True, name)
+
+    def test_the_login_runs_only_after_a_sign_in_that_succeeded(self):
+        auth_id = self._step(self.AUTH)["id"]
+        self.assertIn(f"steps.{auth_id}.outcome == 'success'", self._step(self.LOGIN)["if"])
+
+    def test_the_login_refuses_an_empty_credential_path(self):
+        # gcloud auth login with an empty --cred-file falls back to the interactive browser flow.
+        self.assertIn("${GOOGLE_GHA_CREDS_PATH:?", self._step(self.LOGIN)["run"])
+
+
 if __name__ == "__main__":
     unittest.main()

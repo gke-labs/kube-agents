@@ -723,6 +723,15 @@ MUTATIONS: list[Mutation] = [
         "as the list with no branch does",
     ),
     Mutation(
+        "A3-github-branch-proposals-without-the-repository-read",
+        "agents/platform/scripts/providers/github/forge.py",
+        ("        if self.transport == TRANSPORT_THAT_FOLLOWS_A_REDIRECT:\n            self._require_the_named_repository(api, repo)\n",
+         "        if False:\n            self._require_the_named_repository(api, repo)\n"),
+        "test_A3_a_github_list_by_branch_reads_the_named_repository",
+        "list the proposals of a branch for the proposal rule with no read of "
+        "the repository first, as the read of the states of a proposal does",
+    ),
+    Mutation(
         "A3-github-branch-list-refusal-logged-at-a-publish",
         "agents/platform/scripts/vcs_broker.py",
         ("        except RepositoryNameDiffers:\n            raise\n", ""),
@@ -988,6 +997,15 @@ MUTATIONS: list[Mutation] = [
         "test_A3_a_batch_answer_never_carries_a_row_from_an_undeclared_repository",
         "take a combined answer's entries in the order the forge gave them, not by "
         "the name each was asked under, so an entry for another repository is handed to a caller",
+    ),
+    Mutation(
+        "A3-batch-missing-entry-carries-the-forges-answer",
+        "agents/platform/scripts/vcs_broker.py",
+        ('        if answer.get(BATCH_MISSING) is True:\n            return {BATCH_MISSING: True}\n',
+         '        if answer.get(BATCH_MISSING) is True:\n            return dict(answer)\n'),
+        "test_A3_a_batch_listing_says_missing_of_a_declared_repository_only",
+        "hand on what the forge sent for a repository it has no answer for, so "
+        "that a caller sees why -- and with it whatever else the forge put there",
     ),
     Mutation(
         "A3-proposal-listing-skips-the-managed-list-when-named",

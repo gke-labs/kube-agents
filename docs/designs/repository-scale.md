@@ -4,7 +4,7 @@
 6.4's shared listing and section 7's incident pull request count are built, each less the parts
 section 15 lists, and so are the issue poll's
 walk and its one listing on the per-repository path (sections 7 and 6.3), the batch verb of section
-6.1, which no job calls yet,
+6.1 with section 6.6's per-repository answers, which no job calls yet,
 and the lag and listing-age series of section 9; nothing else in this document is. It extends
 section 6 of [`version-control-support.md`](version-control-support.md), which
 owns the `forges` and `repositories` lists, and it changes five statements of
@@ -291,12 +291,12 @@ When the forge's quota runs short, the priority of a job decides whether it keep
 or waits. Priority 1 is the most important. Priority 4 waits first, then priority 3, then priority 2. A priority 1 call also goes through the broker, and the broker always sends it on to the forge at
 once.
 
-| Priority                              | Jobs                                                                                                                                                                                            | Why it sits there                                                                                                                            |
-| ------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
-| 1, a person or an incident is waiting | the API calls of an agent's own task (proposal create and update, views, comments); the first listing of each repository after a broker start, while the quota is above the reserve (section 7) | someone sees the delay                                                                                                                       |
-| 2, the agent's intake                 | the issue poll, the pull request conversation sweep's visits, the refresh of the shared proposal listing (section 6.4)                                                                          | lateness here is the agent not noticing work, or an incident's pull request being refused (the incident count reads this listing, section 7) |
-| 3, kept state                         | the background job's revision check, for the runbook lookup and the fleet audit's search                                                                                                        | lateness makes an answer older, not wrong                                                                                                    |
-| 4, numbers and scans                  | the readings sweep's listing and details, memory scans, on-demand scans over every repository                                                                                                   | nobody acts on these within minutes                                                                                                          |
+| Priority                              | Jobs                                                                                                                                                                                                                                                                                                                                                                                                                                                                       | Why it sits there                                                                                                                            |
+| ------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1, a person or an incident is waiting | the API calls of an agent's own task (proposal create and update, views, comments); the first listing of each repository after a broker start, while the quota is above the reserve (section 7); the readings sweep's calls for a repository it has not yet read whole since the broker started or whose listing disagreed with the shared listing's on the sweep before, and its read of one proposal a sweep for each quota whose read a hold cut part-way (section 6.4) | someone sees the delay                                                                                                                       |
+| 2, the agent's intake                 | the issue poll, the pull request conversation sweep's visits, the refresh of the shared proposal listing and the readings sweep's listing of a repository that listing shows changed (section 6.4)                                                                                                                                                                                                                                                                         | lateness here is the agent not noticing work, or an incident's pull request being refused (the incident count reads this listing, section 7) |
+| 3, kept state                         | the background job's revision check, for the runbook lookup and the fleet audit's search                                                                                                                                                                                                                                                                                                                                                                                   | lateness makes an answer older, not wrong                                                                                                    |
+| 4, numbers and scans                  | the readings sweep's details, memory scans, on-demand scans over every repository                                                                                                                                                                                                                                                                                                                                                                                          | nobody acts on these within minutes                                                                                                          |
 
 A piece of kept state is refreshed at the priority of its most important reader. The shared proposal
 listing is read by the incident count and the conversation sweep, so its refresh is priority 2 and
@@ -310,7 +310,9 @@ not priority 3.
   The rest is an allowance for priorities 2, 3 and 4 that refills evenly through the window and can
   save up to half a window's worth. An install whose jobs ask for less than the forge allows never
   empties it and sees no change. An install that asks for more is slowed to a steady pace, instead
-  of running freely for the first minutes of each window and then stopping until the reset.
+  of running freely for the first minutes of each window and then stopping until the reset. A job
+  whose work arrives all at once does not fit an even refill: the readings sweep's pass over every
+  repository after a broker start names no job for that reason (section 6.4).
 - **Quota that something else also spends.** Several installs can share one GitHub App
   installation (`vcs_readings.py` already allows for it), and another tool can spend the same
   credential's quota. The broker does not see those calls, but the count the forge reports as left
@@ -422,8 +424,9 @@ REST calls.
 declared repositories and what it wants from each, in one of the shapes below. The provider
 answers it with as few combined requests as the forge's scoring allows, in batches whose size is
 a constant per provider and per shape, set under the measured cut-off (a refused request still
-costs a call). A provider without a combined request answers the same verb with one call per
-repository, so callers have one code path.
+costs a call). For every shape but `issues-unlabelled` a provider without a combined request
+answers the same verb with one call per repository, so callers have one code path; section 6.6
+has that one.
 
 Three rules keep it within what the broker already enforces:
 
@@ -432,8 +435,9 @@ Three rules keep it within what the broker already enforces:
   carries rows for those repositories only;
 - the token must be able to read every repository in a batch, so on GitHub a batch is one
   repository;
-- a request asks for one shape out of four: issues updated since a time, open issues carrying a
-  label, open proposals the install authored, or the head revision. The first three return a
+- a request asks for one shape out of five: issues updated since a time, open issues carrying a
+  label, open issues carrying none of a list of labels, open proposals the install authored, or
+  the head revision. The first four return a
   small fixed number of rows per repository (5 by default), most recently updated first. A
   repository's answer is complete when it holds fewer rows than the number asked for. When it
   holds exactly that number there may be more, and that repository gets one ordinary paged
@@ -444,6 +448,12 @@ The verb is `batch-list`
 answer). It is a library verb, served to the shell role alone, and every repository it names must
 be a managed one: no single-repository read but `snapshot` and `clone` serves a context or a
 project repository, so the verb does not either.
+
+One repository does not fail a request. A repository the forge has no answer for, because it is
+gone or the token cannot read it, is answered `missing: true` in its own entry, and the others
+answer. A caller that wants the saving alone sends `combined: "only"`, and a repository on a forge
+with no combined request is then answered `combined: false` at no forge call. Section 6.6 has the
+reasons and the upgrade order.
 
 ### 6.2 Using the "not modified" answer (GitHub)
 
@@ -515,6 +525,10 @@ resolver chooses from the whole set as it does today, and the repository keeps g
 listing for as long as the resolver leaves eligible issues there untaken. Which repositories those
 are is kept in the poll's position file, with each repository's time T (section 5).
 
+The batch verb has since gained a shape for the poll's second question itself, "open issues that
+carry none of the skip labels" (`issues-unlabelled`). Section 6.6 describes it. The poll does not
+call it yet.
+
 ### 6.4 Jobs that ask the same question share one answer
 
 Today three jobs each ask every repository which pull requests the agent has open. The broker asks
@@ -537,13 +551,50 @@ install authored: number, branch, source repository, labels and update time. It 
 - a proposal the broker itself opens is added to the kept listing at once.
 
 **The readings sweep's step 1** keeps its own listing over every state and its own call (on GitHub
-the search call, on its own quota and pace), as priority 4. It stops asking every repository every
-240 seconds. It lists a repository when:
+the search call, on its own quota and pace). It stops asking every repository every 240 seconds. It
+lists a repository when:
 
 - that repository's shared listing changed: a proposal appeared in it, left it, or has a newer
-  update time. A proposal changes state only by entering or leaving the open set, so this catches
-  a merge, a close and a reopen, and the update time catches a review, a comment or a commit on
-  an open proposal, which step 2 reads;
+  update time, or the listing's count of changes to the repository moved. A proposal changes state
+  only by entering or leaving the open set, so this catches a merge, a close and a reopen that a
+  refresh sees, and the update time catches a review, a comment or a commit on an open proposal,
+  which step 2 reads. The
+  listing counts, for each repository, every refresh that stored a different set and every
+  proposal the broker added on opening it, so a proposal the broker opened that was merged or
+  closed before the next refresh, with no sweep in between, is caught though the open set is as it
+  was, when nothing else in that repository changed in the same interval; when something did, the
+  sweep keeps its first listing, and a listing that does not show the proposal yet is corrected at
+  the repository's next change or the daily pass. A change that leaves the open set as it was between two refreshes and that the broker did
+  not make is not caught: a closed proposal reopened and merged inside one refresh interval stays
+  counted as closed until the repository's next change or the daily pass. A merged or closed
+  proposal deleted on the forge while its step-2 read is still pending is not caught either: the
+  open set is as it was, the sweep's kept listing still names the proposal, and its read fails
+  every sweep, so the details reading is withheld until the repository's next change or the daily
+  pass, 24 hours at most. A forge that cannot delete a proposal is not affected;
+- the shared listing's signal named a proposal the sweep's last listing did not hold, as when the
+  forge's search does not yet show one the broker has just opened. A listing whose walk stopped at
+  its bound is not expected to show every open proposal: the signal names all of them, and the walk
+  reads the most recently updated proposals of every state. So a proposal that walk did not read,
+  whose update time is no later than that of every proposal it did read, is one the walk stopped
+  before, and does not count here. The update times are compared as instants, and with the oldest
+  the walk read, so the rule does not depend on the forge's order; a time that cannot be read as an
+  instant excuses nothing. When such a proposal is updated it moves into the walk, and when it is
+  closed or merged it leaves the signal; either changes the signal, and the sweep lists. If the
+  listing after a close does not show the proposal yet, the next sweep lists once more;
+- the open proposals the sweep's last listing held were not the ones the signal named: one more,
+  one fewer (the signal named a proposal the listing showed merged or closed, as after a reopen),
+  or one at another update time. On GitHub the sweep lists through the search index, which can lag the listing the
+  shared listing reads, so a listing taken just after a change can still show the proposal as it
+  was. The next sweep lists again. When that listing repeats the last one beside the same signal,
+  the difference is the forge's steady answer and the sweep stops: a forge whose two listings date
+  a proposal differently costs one more listing a change. A search index more than one sweep
+  behind is not caught until the next change or the daily pass;
+- the signal's count of changes moved while its rows stayed the same, which is a proposal the
+  broker opened that left the open set again before the next refresh. The rows cannot say whether
+  the sweep's listing showed that proposal yet, so the next sweep lists once more, and stops there
+  by the same rule of the repeated listing;
+- the shared listing has no signal for it (its last refresh did not store a list, or the list is
+  more than an hour old), so nothing says whether it changed;
 - the repository has not been read since the broker started;
 - its last reading is more than a day old, as a backstop. A comment on a proposal that is already
   merged or closed is seen only by this pass.
@@ -556,7 +607,7 @@ This changes five statements of [`proposal-outcome-readings.md`](proposal-outcom
    answers of section 6.2. All of it is in memory, is rebuilt from the forge after a restart, and is
    never the only record of anything.
 2. **Which repositories step 1 lists.** Every managed repository every sweep today; after this
-   change, the ones the three rules above name.
+   change, the ones the rules above name.
 3. **How old a reading is.** A reading is at most one 240-second interval old today, so a merge
    reaches `status.usage` within two operator polls. After this change it is up to 10 minutes until
    the shared listing shows the merge, then the sweep's interval, then the operator's poll: about 19
@@ -566,9 +617,13 @@ This changes five statements of [`proposal-outcome-readings.md`](proposal-outcom
    step 1, and is left out once it is an hour old, so that a forge outage shows as an absent number
    and not a frozen one. After this change an unchanged shared listing is what confirms a
    repository's reading. A repository whose shared-listing entry is more than an hour old, or whose
-   refresh failed, withholds its reading exactly as a failed step 1 does today. After a broker start
-   step 1 lists every repository once as priority 4, and the numbers are absent until that pass is
-   done: about two hours at 800 repositories on a per-repository forge with 5,000 calls an hour.
+   refresh failed, has nothing to confirm it: the sweep lists it itself that sweep, as it does today,
+   and publishes what that listing reads. After a broker start
+   step 1 lists every repository once, naming no job ("The sweep's priority" below), and once more
+   on the next sweep where it reached the repository before the shared listing's first refresh of
+   it had ended, and the numbers
+   are absent until that pass is done: on GitHub, where the sweep sends 25 searches a minute, 28
+   minutes at 700 repositories.
 5. **Step 2's cap.** `VCS_READINGS_DETAIL_CALLS_PER_HOUR` stays as a cap on step 2. Step 2's calls
    are also priority 4 calls of the one budget, so they are held when section 5 says so.
 
@@ -595,21 +650,154 @@ which is right for a dashboard and wrong to decide from. The shared listing has 
 - the readings sweep reads it only as the signal above and keeps its own rule for withholding a
   reading.
 
-**Switch.** `CREDENTIAL_PROXY_VCS_PROPOSAL_LISTING` in `spec.deployment.env` decides it: `off` (or
-`false`, `0`, `no`) keeps no listing and `on` (or `true`, `1`, `yes`) keeps one. Unset, the listing
-is on only when the install's incident count runs: `INCIDENT_TRIAGE_OPEN_PULL_REQUEST` is `true` and
-`INCIDENT_TRIAGE_MAX_OPEN_PULL_REQUESTS` is above 0, both of which the broker reads from the same
-`spec.deployment.env` literal entries the agent container gets; the operator drops both names from
-an `AgentPlugin`'s `spec.env`. Only the incident count counts from the listing, and the
-`listing_none` notice reports on that count, so an install without both lists nothing, and its
-watcher does not ask for the listing. Any other value of the switch follows the two too, with a
-warning.
-Off, the broker starts no refresh, makes no forge or identity call for it, and refuses
-`proposal-listing` with 503 `PROPOSAL_LISTING_UNAVAILABLE`, a message that names the switch and a
-`detail` that starts `the listing is off`, and counts the request `blocked`, not `error`. An
-incident count on an install that set it off while the count runs comes back unknown, and its
-watcher, which still asks, posts and logs nothing for that answer. The eval
-lanes set no limit, so the listing is off there with nothing set.
+**Switch.** The broker keeps the listing where a job reads it. Two jobs do: the readings sweep,
+whose step 1 reads the signal above, and the incident count, which runs when
+`INCIDENT_TRIAGE_OPEN_PULL_REQUEST` is `true` and `INCIDENT_TRIAGE_MAX_OPEN_PULL_REQUESTS` is above
+0, both of which the broker reads from the same `spec.deployment.env` literal entries the agent
+container gets; the operator drops both names from an `AgentPlugin`'s `spec.env`. So the listing is
+on wherever the readings sweep runs. Where the sweep is off (`CREDENTIAL_PROXY_VCS_READINGS=off`), as
+on installs that share one App installation, the eval lanes among them, the listing is on only
+when the incident count runs, because otherwise its refresh would spend forge quota for no reader.
+The eval lanes set no limit, so the listing is off there with nothing set.
+`CREDENTIAL_PROXY_VCS_PROPOSAL_LISTING` in `spec.deployment.env` says otherwise either way: `on`
+(or `true`, `1`, `yes`) keeps the listing with no reader, and `off` (or `false`, `0`, `no`) keeps
+none beside one. Any other value is read as unset, with a warning. Off, the broker starts no
+refresh, makes no forge or identity call for it, and refuses `proposal-listing` with 503
+`PROPOSAL_LISTING_UNAVAILABLE`, a message that names the switch and a `detail` that starts
+`the listing is off`, and counts the request `blocked`, not `error`. An incident count on an
+install that set it off while the count runs comes back unknown, and its watcher, which still asks,
+posts and logs nothing for that answer. Off beside a running sweep, the
+broker logs one warning at start, and the sweep lists every managed repository every pass and
+names no job to the budget. The `listing_none` notice reports on the
+incident count, so the watcher asks for the listing only on an install whose count runs.
+
+**The sweep's priority.** The sweep names a repository's calls once it has read the repository
+whole since the broker started, with the shared listing's signal kept beside its listing. Step 1's
+listing and tally are then priority 2 (`readings-listing`), and step 2's details are priority 4
+(`readings-sweep`). The pass after a start, and every pass with the listing off, names no job: that
+pass asks every repository at once, which a share that refills evenly cannot carry, and held at
+priority 4 it would withhold the readings for hours
+([`proposal-outcome-readings.md`](proposal-outcome-readings.md), section 5).
+
+Step 1 lists a repository after its first pass because the shared listing, refreshed at priority
+2, showed a change, and both readings are withheld for the sweep when one such listing is not made.
+With these listings at priority 4 instead, and the rest of this change the same, that happened
+often: in a simulation of 30 hours on GitHub's quotas, with the shared listing's refresh and an
+issue poll running beside the sweep, one repository changing every 10 minutes withheld a reading
+in 89 of 445 sweeps at 100 repositories and 95 of 417 at 700. So the listing is read at the
+priority of the refresh that saw the change.
+
+The priority alone changes nothing: what holds these listings is the budget's even spread of the
+search quota to its reset, which is the same for priorities 2 to 4. So the sweep also waits for a
+held listing or tally. When the budget says the call may go within 30 seconds
+(`VCS_READINGS_HOLD_WAIT_SECONDS`) the sweep waits and asks again; the waits measured averaged
+about 7 seconds. A longer hold ends the sweep's listings for that forge host and, on GitHub, that
+owner, and a refusal by the forge is not waited for. One sweep waits 20 minutes in all at most
+(`VCS_READINGS_SWEEP_HOLD_WAIT_SECONDS`, a third of the hour after which a reading is left out);
+past that a held listing ends the listings in the same way. A hold ends only the step it held: a
+held step-2 read ends the sweep's step-2 reads for that host and owner and leaves its listings
+going, and a held listing leaves step 2 going, since the two are different jobs at different
+priorities and, on GitHub, spend different quotas.
+
+A step-2 read of one proposal is several calls and is kept only whole. Where priority 4 earns
+fewer calls in a sweep than one proposal's read takes, a read named every time would be cut at the
+same call in every sweep and never finish, and it would stop every read behind it. So when a hold
+cuts a proposal's read after one of its calls has gone out, the next sweep reads that one proposal
+naming no job, and names the job again for the rest. The sweep remembers such proposals for each quota (the forge host and, on GitHub, the
+owner), since a hold ends one quota's reads and several quotas can each have a read cut in one
+sweep. For each quota it reads the one cut first, before the repository's other reads, and a
+proposal cut since waits behind it: a later cut does not take the place of one not read yet, and
+the sweep keeps two for a quota, the one cut first and the latest. That is at most one proposal's
+calls a sweep for each quota at priority 1 (a handful every 240 seconds, under step 2's own cap
+and quota floor). A proposal's read finishes in the sweep after priority 4 first admits one of
+its calls, or the sweep after that when another proposal of its quota was cut before it, so a
+backlog ends. While the repository that holds a quota's first cut proposal cannot reach step 2,
+because its listing fails or is held, that quota's cut reads wait, and the backlog is worked down
+again once it can. A sweep's length has no other bound of its own: it is the sweep's calls at their pace (on GitHub 25 searches a minute, so 28 minutes for a
+pass over 700 repositories, the longest sweep measured) plus these waits.
+
+`readings-listing` is a job of its own, not the refresh's name, so each job's calls are counted
+against its own part and the sweep's listings cannot spend the refresh's. Priority 2 then has four
+equal parts where it had three. An unused part passes on, so with the sweep's listings idle the
+other three jobs, each asking for more than the forge allows, got 1% fewer calls between them on a
+forge of 1,000 calls an hour. With all four asking for more than the forge allows each got a
+quarter less: about 174 calls an hour against about 231.
+The parts are kept for each quota, and on GitHub the sweep's listings spend the search quota
+alone.
+
+Three things still run without a job after the first pass, each at no more forge calls than before
+this change for that repository. In the sweep after one that kept no signal beside a repository's
+listing (the listing disagreed with the shared listing's, or the count of changes moved while the
+rows did not), all of that repository's calls name no job, the listing and its
+per-proposal reads alike, under step 2's own cap: the sweep names its job for a repository only
+while it holds a listing the shared listing confirms. A repository stays unnamed while the sweep has not read it whole:
+one with a proposal whose step-2 read keeps failing, one whose signal names a proposal the sweep's
+listing never returns, and one the shared listing gives no signal for. An open proposal the walk
+stopped before is not such a proposal (the rule above for a walk that stopped at its bound). It
+still is when a proposal the walk read has an older update time, or when one of the update times
+cannot be read as an instant. Every forge whose walk can stop at its bound lists the most recently
+updated first, so none gives the first. And unnamed listings spend the same search quota as named ones: on GitHub, 15 or more
+of them for one owner inside a minute take that quota under the budget's reserve, and a named
+listing is then held to the quota's reset, usually longer than the sweep waits, so that owner's
+changed repositories are read on the next sweep, which starts with them.
+
+The simulation runs the sweep and the budget on a stand-in forge for 30 hours, with the shared
+listing's refresh and an issue poll sending calls beside the sweep, and each change also moves a
+proposal's update time, so step 2 reads it again. "Before" is the sweep without this change, which
+lists every repository every pass and names no job. Forge calls of the sweep that named no job
+(priority 1) in the 30 hours:
+
+| Forge and repositories | Repositories changing every 10 minutes | Before (calls) | After (calls) |
+| ---------------------- | -------------------------------------- | -------------- | ------------- |
+| GitHub, 100            | 0                                      | 45,400         | 500           |
+| GitHub, 100            | 1                                      | 45,937         | 500           |
+| GitHub, 100            | 5                                      | 48,076         | 500           |
+| GitHub, 100            | 20                                     | 56,104         | 525           |
+| GitHub, 100            | 60                                     | 75,103         | 547           |
+| GitHub, 700            | 0                                      | 48,300         | 3,500         |
+| GitHub, 700            | 1                                      | 48,843         | 3,500         |
+| GitHub, 700            | 5                                      | 50,154         | 3,531         |
+| GitHub, 700            | 20                                     | 50,685         | 3,676         |
+| GitHub, 700            | 60                                     | 50,685         | 4,249         |
+| GitLab, 700            | 5                                      | 216,600        | 3,510         |
+| GitLab, 700            | 20                                     | 216,499        | 3,647         |
+
+The readings in the same runs. "First whole" is the time from the start to the first sweep that
+published both readings, "never" where none did. "Withheld" is the sweeps that withheld a reading,
+of the sweeps after that one. Before the change a sweep at 700 repositories on GitHub takes 28
+minutes every time, so the 30 hours hold 65 sweeps where they hold 450 after.
+
+| Forge and repositories | Repositories changing every 10 minutes | First whole, before | Withheld, before (sweeps) | First whole, after | Withheld, after (sweeps) |
+| ---------------------- | -------------------------------------- | ------------------- | ------------------------- | ------------------ | ------------------------ |
+| GitHub, 100            | 0                                      | 20 min              | 0 of 445                  | 16 min             | 0 of 445                 |
+| GitHub, 100            | 1                                      | 20 min              | 0 of 445                  | 16 min             | 0 of 445                 |
+| GitHub, 100            | 5                                      | 20 min              | 0 of 445                  | 16 min             | 0 of 445                 |
+| GitHub, 100            | 20                                     | 20 min              | 0 of 445                  | 48 min             | 1 of 437                 |
+| GitHub, 100            | 60                                     | never               | none whole                | 651 min            | 287 of 287               |
+| GitHub, 700            | 0                                      | 868 min             | 0 of 34                   | 148 min            | 0 of 418                 |
+| GitHub, 700            | 1                                      | 980 min             | 0 of 30                   | 152 min            | 3 of 417                 |
+| GitHub, 700            | 5                                      | 1,288 min           | 0 of 19                   | 156 min            | 3 of 416                 |
+| GitHub, 700            | 20                                     | never               | none whole                | 188 min            | 114 of 408               |
+| GitHub, 700            | 60                                     | never               | none whole                | 450 min            | 334 of 343               |
+| GitLab, 700            | 5                                      | 204 min             | 0 of 270                  | 144 min            | 0 of 415                 |
+| GitLab, 700            | 20                                     | 294 min             | 0 of 245                  | 164 min            | 0 of 410                 |
+
+The longest sweep was 28 minutes at 700 repositories on GitHub before and after. At 100 it was 242
+seconds before. After, it was 240 seconds with 1, 5 or 20 repositories changing and 264 with 60,
+and with none changing it was longer, 422 seconds: the sweep a day after the start, which lists
+every repository again. On GitHub the issue poll sent 3 calls in the 30 hours before the change
+and about 1,440 after: before, the sweep's unnamed searches kept the search quota under the
+budget's reserve, and the poll, a named job, was held. On GitLab it sent 27,000 before and after.
+The refresh of the shared listing sent as many calls as before at 100 repositories and within 10%
+at 700.
+
+The change has a cost at 100 repositories on GitHub: before it no sweep withheld a reading with up
+to 20 repositories changing, and after it 1 of 437 did with 20 changing, because the sweep's calls
+now wait their turn in the budget where they went ahead of every named job. What remains is step
+2, whose details are priority 4 on GitHub's hourly quota: every sweep counted as withheld after the
+change withheld the details reading, and the outcomes reading was withheld in 1 of the 408 sweeps
+at 700 repositories with 20 changing, in 2 of the 343 with 60 changing and in no other row. With
+60 changing nearly every sweep withheld the details.
 
 Where step 1 is an ordinary API call this removes the largest single spender of section 3. On GitHub
 it takes the same load off the search quota.
@@ -635,11 +823,107 @@ requests against 135, and at six runs an hour that is about 1.9 calls an hour fo
 Each shape is its own request: the issue shapes are sent by the poll in the agent, the proposal
 shape by the broker's refresh.
 
+### 6.6 What the batch verb needs before a job calls it
+
+The batch verb of section 6.1 was built with no caller. Four things stood between it and the
+first job. They are changed together, and no job is moved onto the verb in the same change.
+
+**One repository must not fail the request.** A combined request names up to 14 projects, and a
+job sends several in one broker request. Before, a project GitLab answered null for failed the
+whole request with a 404, after the earlier combined requests were spent. On an install with
+2,000 repositories one deleted project, or one the token lost access to, would have stopped every
+pass of every job that names it. Now that repository's entry is `missing: true` and the others
+answer. On the per-repository path the forge's not-found (404) and forbidden (403) answers become
+the same entry. A rate limit, a refused credential and a forge that does not answer still fail the
+whole request: the next repository would meet the same refusal, and the job has to wait, not skip.
+A job treats a missing entry as it treats a repository its per-repository call cannot read: it
+skips it in this pass and does not count it as a repository with nothing in it.
+
+The managed list still decides what may be named. The broker's HTTP layer refuses a name outside
+it before the verb is entered, with one answer for every such name, and asks no forge. `missing`
+is therefore never said of a repository outside the list, and it cannot be used to learn whether
+one exists.
+
+**The broker's own jobs could not send a combined request.** The readings sweep and the refresh
+of the shared listing reach a forge through a read transport of their own
+(`sweep_transport_for`), and it was built without the forge's GraphQL endpoint, so a combined
+request from a job would have been refused inside the broker. It is now built with the endpoint
+where the forge declares one: the same host, the same token, and the same CA and deadline
+settings as before. A forge that declares none (Gitea) is unchanged. GitHub's read transport is
+unchanged too: GitHub has no combined request.
+
+**A caller could not ask for the saving alone.** On a forge with no combined request the verb
+costs one call for each repository, which is what the job's own per-repository path costs. That
+path also pages, and is where the "not modified" answer of section 6.2 would save calls, so a job
+that calls the verb for every repository gains nothing there and can lose both. With `combined: "only"` in the request, a repository on such a
+forge is answered `combined: false` and the forge is not asked. The job then reads that
+repository as it does today.
+
+**The poll's second question had no shape.** The issue poll asks each repository for open issues
+that carry none of its skip labels: that is the new work (section 6.3). The four shapes could not
+ask it, so the poll would have needed one ordinary listing for every repository with activity.
+The new shape, `issues-unlabelled`, asks it: open issues carrying none of the labels in
+`excludeLabels` (1 to 10 names), most recently updated first, `rows` rows a repository. The poll
+learns for each repository whether such an issue exists, and gets the rows it ranks. On GitLab it
+is `issues(state: opened, not: {labelName: $labels})`, with the names sent as one variable.
+Measured on gitlab.com: an issue carrying any one of the names is left out, and a request scores
+as the other issue shapes do (3, plus 16 for each project, at 20 rows, with 1 to 10 names), so a
+combined request names 13 projects.
+
+Only a combined request answers this shape. GitHub's and Gitea's issue listings have no filter
+for "none of these labels", and a per-repository call that filtered in the broker could return a
+page with every row dropped, so the verb has no per-repository call for it. A forge with no
+combined request refuses the shape with 501 before any call; under `combined: "only"` its
+repositories are answered `combined: false`. The poll keeps its per-repository path there.
+
+A self-managed GitLab from before the negated label filter refuses the request when it checks
+it. The broker answers that with 501 `FORGE_FILTER_UNSUPPORTED`, a code of its own, so the poll
+can tell it from a rate limit or a refused credential, stop asking the shape of that forge, and
+list each repository as it does today.
+
+Limits:
+
+- A request that a forge refuses part of the way through returns none of the answers that came
+  before the refusal. A job that must not lose them names at most one combined request's worth of
+  repositories in a request (11 to 14 on GitLab, by shape).
+- `missing` does not say whether the repository is gone or unreadable. GitLab does not say, and a
+  forge's 404 for a private repository means either.
+- A request that names a GitLab too old for the new shape's filter is refused whole with its
+  own code (above), and the job reads those repositories one by one. The broker recognises that
+  refusal by the forge's wording, within the first five error strings the transport keeps of the
+  forge's answer (`_http_detail` in `providers/transport.py`). A filter error behind them is
+  answered as any refused combined request is, with 502 `FORGE_CALL_FAILED`: still the whole
+  request, and the job cannot tell it from another fault of the forge.
+- A combined request needs one token that reads every repository in it. Each provider that
+  declares a size holds one stored token for the whole forge, and the broker cuts requests within
+  one forge, so a request never spans two credentials.
+- `updated` in a batch row is to the second on GitLab, and to the millisecond in `issue-list` and
+  `proposal-list`. A job that compares a batch row with a kept row from the per-repository path
+  must compare times, not text. The place for that is the job's own comparison (the shared
+  listing's "changed since" check, the poll's `since`), in the change that moves the job.
+
+Upgrade order. The verb has no caller yet, so this change alone alters no job. For the changes
+that follow:
+
+- A new job on an older broker. The older broker ignores `combined` and has no `missing`. The job
+  tells by the answer: a broker that read `combined: "only"` sends it back at the top level of
+  the answer, and an older one does not. On the older broker every entry is still a correct
+  answer, each repository of a forge with no combined request cost one call, and a null project
+  fails the request with a 404 `REPOSITORY_NOT_FOUND`. The job falls back to its per-repository
+  path for that pass in both cases. The older broker does not know the new shape: it refuses an
+  `issues-unlabelled` request with a 400 that carries no code ("shape must be one of ..."), with
+  or without `combined: "only"`, and the job falls back to its per-repository path.
+- An older job on a new broker. No older job calls the verb.
+- The broker's own jobs run inside the broker image, so the read transport and the verb change
+  together there.
+- The operator, the console and the chart are not touched.
+
 ## 7. Each job after the change
 
 **Issue poll.** Every 10 minutes, priority 2, over the managed repositories, as section 6.3
 describes. On GitLab it is two batch shapes and a follow-up listing for each repository with new
-activity. Elsewhere it is one listing of open issues per repository, five repositories at a time,
+activity; section 6.6 adds a shape that asks the poll's second question directly, which the poll
+does not call yet. Elsewhere it is one listing of open issues per repository, five repositories at a time,
 with a saved position and a time limit of 8 minutes a run. At the measured 0.8 to 1.4 seconds a
 call that is 1,700 to 3,000 calls a run, so on such a forge the quota and not the clock sets the
 lag at 800. The walking run's timeout is a fixed 585 seconds (`RESOLVER_TIMEOUT_S`): that limit,
@@ -769,7 +1053,9 @@ is refreshed every 10 minutes and the sweep runs every 10 minutes, a new comment
 minutes after it is written, against 10 today.
 
 **Readings sweep.** Step 1 lists a repository only when section 6.4 says so. Step 2 keeps its cap
-of 1,000 calls an hour. Both are priority 4.
+of 1,000 calls an hour. Once the sweep has read a repository whole, step 1's listing is priority 2
+(`readings-listing`) and step 2's per-proposal reads are priority 4 (`readings-sweep`); before
+that its calls name no job (section 6.4).
 
 **Incident pull request count.** Reads the shared listing and makes no forge call of its own. The
 count is the incident branches in each managed repository's latest listing, when none is more
@@ -901,7 +1187,7 @@ it was first counted so. The list and the last known rows are in memory; after a
 built again and the rows are not. A
 repository that enters or leaves the list writes one warning to the log, with its name and the
 reason, and the size of the list is a metric, so an alert can fire before the bound is reached. When
-a repository has been on the list for a day, the agent posts one chat notice that names it and asks
+a repository has been on the list for a day, on an install whose incident count runs, the agent posts one chat notice that names it and asks
 for the list or the access to be corrected: one notice for a repository, not one for each refresh.
 One round of notices names at most five repositories and counts the rest in one line that points at
 the broker's log, and a round of more than one repository says what the broker does with them and
@@ -958,6 +1244,25 @@ state from a recorded `--list` call today, so in the same build pull request it 
 from the default and `--repo` forms as well. This is a change to text the model reads, so that
 pull request carries an eval case (section 12).
 
+**Preflight and a rate limit.** `gitops_preflight.py --repo <name>` sends one read through the
+broker to learn whether the repository answers. The read names no job, so it is priority 1: the
+broker never holds it, and only the forge can refuse it for rate limit. Such a refusal used to end
+the check at once with the `BROKER_UNAVAILABLE` line, which tells the agent to block the card for
+a person's input, though a rate limit needs a wait and no person. The script now waits 60 seconds
+and sends the same read once more, and prints the line for the second answer, whatever that answer
+is. The refusal carries no time to wait when it reaches the sandbox, so the wait is fixed: 60
+seconds is what GitHub asks for a refusal that names no time, and it is the broker's first hold
+after one. There is one more read and never a third, because each refused read lengthens the hold
+the broker puts on priorities 2 to 4. The terminal tool ends a command at 180 seconds, so the wait
+starts only when it and a second read that takes its full 60 seconds would still end within 170
+seconds of the script's start; otherwise the script answers at once as before. No printed line and
+no instruction text changes. What stays as it was: a rate limit that lasts longer than the wait,
+such as a used-up hourly quota, still prints `BROKER_UNAVAILABLE` and blocks the card for a person.
+Ending that needs a new line and new instruction text, which the model reads, and so an eval case.
+The script runs from the sandbox image, so the change arrives with that image alone and needs no
+upgrade order. An install whose operator does not yet set the terminal's limit to 180 seconds runs
+its terminal at 60 seconds, and there a wait is cut by the terminal before the line prints.
+
 ## 8. The web console
 
 - `maxGitOpsRepos` and the cap in `repositories.go` go to the CRD's limit, read from one constant.
@@ -984,7 +1289,7 @@ Metrics, on the broker's existing endpoint, with closed label sets:
 - `proposal-listing` answers that were unknown, by reason, one for each repository in each answer
   (`kubeagents_vcs_forge_proposal_listing_unknown_answers_total{reason}`): the incident count is
   unknown whenever its read holds one. The watcher's read of the listing every 10 minutes, for
-  the chat notice of section 7, adds to it too, so the series rises while a repository is unknown
+  the chat notice of section 7, on an install whose incident count runs, adds to it too, so the series rises while a repository is unknown
   with no incident held. A refused request adds none, the listing being off included. And the number of repositories
   the broker cannot list and would count at their last known rows for the incident count, by
   reason ("not found or not readable", or failed refreshes).
@@ -994,8 +1299,9 @@ remaining quota and the reset time; one line a pass when a walking job finishes 
 with how far behind; one line when a repository starts or stops being counted at its last known
 rows for the incident count.
 
-Chat: one notice for a repository the broker has not been able to list for a day, and one when the
-issue poll has been stopped by the rate limit for more than an hour (section 7).
+Chat: one notice for a repository the broker has not been able to list for a day, on an install
+whose incident count runs, and one when the issue poll has been stopped by the rate limit for more
+than an hour (section 7).
 
 Docs, on the site pages that describe the `repositories` list: the limit of 800; the statement that
 how quickly the agent notices work in a repository depends on the forge's rate limit; and the table
@@ -1215,7 +1521,7 @@ and the build pull request that depends on one settles it and reports the result
 ### What the shared listing does not do yet
 
 The shared listing of section 6.4 is built on its own (`agents/platform/scripts/proposal_listing.py`):
-the broker, where the listing is on, refreshes it every 10 minutes as `proposal-listing` and answers it through the
+the broker, where the listing is on (section 6.4, "Switch"), refreshes it every 10 minutes as `proposal-listing` and answers it through the
 `proposal-listing` verb, for one repository or for every repository it keeps a listing for (the
 managed list less the project repositories), with each repository's read time and the "unknown"
 answer.
@@ -1229,10 +1535,11 @@ wait, up to one hour.
 
 What is built so far, and the parts that come with later changes:
 
-- Only the incident count reads it (`_open_triage_pull_request_branches` in
+- Two jobs read it. The incident count (`_open_triage_pull_request_branches` in
   `session_kv_server.py`, through `forge.call_install`): one read for the install, of listings
-  at most a day old, and no forge call. The conversation sweep and the readings sweep's step 1
-  each move onto it in their own change.
+  at most a day old, and no forge call. And the readings sweep's step 1, as the signal of section
+  6.4 ([`proposal-outcome-readings.md`](proposal-outcome-readings.md), section 5). The
+  conversation sweep moves onto it in its own change.
 - The lag, listing-age, counted-at-last-known and unknown-answer series of section 9 are built:
   `kubeagents_vcs_forge_job_lag_seconds{job}`, so far for `proposal-listing` alone,
   `kubeagents_vcs_forge_proposal_listing_oldest_age_seconds`,
@@ -1269,9 +1576,11 @@ job. The request path on GitHub reports its reading: `gh api --include` prints t
 before the body, and the CLI transport reads the quota from them and hands on the body alone. These
 parts of section 5 come with the work that moves a job onto it:
 
-- Only the refresh of the shared listing (`proposal-listing`) and the scan gate's issue poll name
-  their jobs. Every other call is priority 1, the broker's readings sweep included, and is never
-  held. Each job names itself in the change that moves it.
+- The refresh of the shared listing (`proposal-listing`), the scan gate's issue poll and the
+  broker's readings sweep (`readings-listing` for step 1, `readings-sweep` for step 2) name their
+  jobs; the sweep names a repository's calls only after its first whole reading of it, and only
+  with the shared listing on (section 6.4). Every other call is priority 1 and is never held. Each
+  job names itself in the change that moves it.
 - The budget keeps one count and one window for each quota. A second limit on the same calls, as
   gitlab.com's minute beside its hour, is not kept. Every window is an hour except GitHub's search
   quota and GitLab's quota, which are a minute: the limit GitLab's answers report is the limit of
@@ -1289,12 +1598,16 @@ parts of section 5 come with the work that moves a job onto it:
   is not a whole number from 1 to 1,000,000 is logged once and the default of 1,000 is used.
 - A refusal by the forge holds until the reset only when the forge reported nothing left. With
   calls left, which is how GitHub's secondary limits refuse, it holds for the growing wait.
-- Nothing reads the marker of a broker hold. The issue poll does not need it: it leaves a quota
-  behind at a rate-limit answer from the broker or the forge alike, and posts only as section 7
-  says. The scan
-  gate's other sweeps and the readings sweep would treat a hold as the forge's refusal, with the
-  chat notice and the rate-limited connection state section 5 rules out, so each learns the marker
-  in the change that names its job.
+- The readings sweep takes a repository's connection state from the shared listing's last refresh
+  of it (`ProposalListing.connection`) in a sweep where it does not list the repository itself, so
+  the forge-connection report is no older than one refresh that ended. A refresh the forge
+  rate-limits or the budget holds reports nothing, and the report is then as old as the last one
+  that ended.
+- The readings sweep reads the marker of a broker hold: a held call leaves the connection state
+  as it was. The issue poll does not need it: it leaves a quota behind at a rate-limit answer from
+  the broker or the forge alike, and posts only as section 7 says. The scan gate's other sweeps do
+  not read it. They would treat a hold as the forge's refusal, with the chat notice section 5
+  rules out, so each learns the marker in the change that names its job.
 - A hold says when one call is earned. A request that makes several forge calls can be held again
   part of the way through, with its earlier calls sent.
 

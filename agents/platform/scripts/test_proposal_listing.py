@@ -18,6 +18,7 @@ from types import SimpleNamespace
 import forge_budget
 import proposal_listing
 import providers
+import vcs_readings
 from forge_budget import ForgeBudget
 from proposal_listing import ProposalListing
 from workspace_paths import WorkspaceError
@@ -573,6 +574,14 @@ class TooManyOpen(unittest.TestCase):
         self.assertEqual((old["state"], old["reason"], old["limit"]), ("unknown", "too_many_open", self.cap))
         self.assertNotIn("proposals", old)
 
+    def test_rows_no_refresh_replaces_give_the_readings_sweep_no_signal(self):
+        self.open_pulls(3)
+        self.listing.run_pass()
+        self.assertIsNotNone(self.listing.signal(GITEA_A, 3600.0))
+        self.open_pulls(self.past)
+        self.listing.run_pass()
+        self.assertIsNone(self.listing.signal(GITEA_A, 3600.0))
+
     def test_an_ordinary_failure_is_not_too_many_open(self):
         self.open_pulls(3)
         self.error = refusal("FORGE_UNAVAILABLE", 503)
@@ -617,6 +626,19 @@ class TooManyOpen(unittest.TestCase):
             self.listing.run_pass()
         self.assertEqual(self.listing.read()["countedNone"], [])
         self.assertEqual(self.answer()["reason"], "too_many_open")
+
+    def test_it_is_a_forge_that_answered_whatever_the_refresh_before_met(self):
+        self.open_pulls(self.past)
+        self.error = refusal("FORGE_UNAUTHENTICATED", 401)
+        with self.assertLogs(proposal_listing.LOGGER, level="WARNING"):
+            self.listing.run_pass()
+        self.assertEqual(self.listing.connection(GITEA_A)[0], "unauthorized")
+        self.error = None
+        self.clock.now += 600
+        with self.assertLogs(proposal_listing.LOGGER, level="WARNING"):
+            self.listing.run_pass()
+        self.assertEqual(self.answer()["reason"], "too_many_open")
+        self.assertEqual(self.listing.connection(GITEA_A), ("ok", self.clock.now))
 
 
 class WalkOwnCap(ListingCase):
@@ -786,6 +808,207 @@ class ReadInterface(ListingCase):
 
 # How long the simulated clock runs before a held pass is called stuck.
 HELD_WALK_LIMIT_SECONDS = 6 * 3600.0
+
+
+class ReadingsSignal(ListingCase):
+    """What the readings sweep compares between two sweeps (`ProposalListing.signal`)."""
+
+    MAX_AGE = 3600.0
+
+    def signal(self, key=A):
+        return self.listing.signal(key, self.MAX_AGE)
+
+    def test_it_is_the_number_and_update_time_of_every_kept_row(self):
+        self.forge.proposals["acme/a"] = [proposal(1), proposal(2, updated="2026-12-02T00:00:00Z"), proposal(3, author="alice")]
+        self.listing.run_pass()
+        self.assertEqual(self.signal().rows, frozenset({(1, "2026-12-01T00:00:00Z"), (2, "2026-12-02T00:00:00Z")}))
+        self.assertEqual(self.signal(B).rows, frozenset())
+
+    def test_it_moves_when_a_proposal_appears_leaves_or_has_a_newer_update_time(self):
+        self.forge.proposals["acme/a"] = [proposal(1)]
+        self.listing.run_pass()
+        before = self.signal()
+        self.listing.run_pass()
+        self.assertEqual(self.signal(), before, "an unchanged listing moved the signal")
+        for what, rows in (
+            ("appeared", [proposal(1), proposal(2)]),
+            ("left", []),
+            ("updated", [proposal(1, updated="2026-12-03T00:00:00Z")]),
+        ):
+            with self.subTest(what):
+                # Each from the one proposal as first listed, so an earlier
+                # case's change is not what moves this one.
+                self.forge.proposals["acme/a"] = [proposal(1)]
+                self.listing.run_pass()
+                before = self.signal()
+                self.forge.proposals["acme/a"] = rows
+                self.listing.run_pass()
+                after = self.signal()
+                self.assertNotEqual(after.rows, before.rows)
+                self.assertEqual(after.changes, before.changes + 1)
+
+    def test_a_label_alone_does_not_move_it(self):
+        self.forge.proposals["acme/a"] = [proposal(1)]
+        self.listing.run_pass()
+        before = self.signal()
+        self.forge.proposals["acme/a"] = [proposal(1, labels=("risk:high",))]
+        self.listing.run_pass()
+        self.assertEqual(self.signal(), before)
+
+    def test_a_proposal_the_broker_opened_moves_it_at_once(self):
+        self.listing.run_pass()
+        before = self.signal()
+        self.listing.opened(self.forge, "acme/a", proposal(7))
+        self.assertNotEqual(self.signal(), before)
+
+    def test_a_proposal_opened_and_gone_again_by_the_next_refresh_still_moves_it(self):
+        self.forge.proposals["acme/a"] = [proposal(1)]
+        self.listing.run_pass()
+        before = self.signal()
+        self.listing.opened(self.forge, "acme/a", proposal(7))
+        # Merged before the refresh: the forge's open list is as it was.
+        self.listing.run_pass()
+
+        after = self.signal()
+        self.assertEqual(after.rows, before.rows)
+        self.assertNotEqual(after, before, "a proposal that came and went between two reads left no trace")
+        self.listing.run_pass()
+        self.assertEqual(self.signal(), after, "an unchanged refresh moved the signal")
+
+    def test_a_proposal_opened_during_a_refresh_and_gone_by_the_next_still_moves_it(self):
+        self.forge.proposals["acme/a"] = [proposal(1)]
+        self.listing.run_pass()
+        before = self.signal()
+        self.forge.on_list = lambda repo: repo == "acme/a" and self.listing.opened(self.forge, "acme/a", proposal(7))
+        self.listing.run_pass()
+        self.forge.on_list = None
+        self.listing.run_pass()
+
+        self.assertEqual(self.signal().rows, before.rows)
+        self.assertNotEqual(self.signal(), before)
+
+    def test_a_repository_with_no_rows_gives_none(self):
+        self.assertIsNone(self.signal(), "not listed yet")
+        self.assertIsNone(self.signal("fake:forge.example/acme/unmanaged"))
+        self.forge.errors["acme/a"] = [refusal("FORGE_NOT_FOUND", 404)]
+        self.listing.run_pass()
+        self.assertIsNone(self.signal(), "refused by the forge")
+
+    def test_rows_older_than_the_age_asked_give_none(self):
+        self.listing.run_pass()
+        self.clock.now += self.MAX_AGE
+        self.assertIsNotNone(self.signal())
+        self.clock.now += 1
+        self.assertIsNone(self.signal())
+
+    def test_rows_kept_through_a_failed_refresh_give_none_until_one_stores_its_list(self):
+        self.forge.proposals["acme/a"] = [proposal(1)]
+        self.listing.run_pass()
+        before = self.signal()
+        self.forge.errors["acme/a"] = [refusal("FORGE_UNAVAILABLE", 503)]
+        self.clock.now += 600
+        self.listing.run_pass()
+        self.assertEqual(self.answers()[A]["state"], "listed")
+        self.assertIsNone(self.signal())
+        self.assertIsNotNone(self.signal(B), "one repository's failure took another's signal")
+        self.clock.now += 600
+        self.listing.run_pass()
+        self.assertEqual(self.signal(), before)
+
+    def test_a_held_refresh_leaves_the_signal_as_it_was(self):
+        self.forge.proposals["acme/a"] = [proposal(1)]
+        self.listing.run_pass()
+        before = self.signal()
+        self.forge.errors["acme/a"] = [forge_budget.held(self.clock.now + 60)]
+        self.clock.now += 600
+        self.assertIsNotNone(self.listing.run_pass())
+        self.assertEqual(self.signal(), before)
+
+
+class ReadingsConnection(ListingCase):
+    """What the readings sweep takes as a repository's connection to its forge (`ProposalListing.connection`)."""
+
+    def test_no_refresh_has_ended_for_a_repository_and_it_says_nothing(self):
+        self.assertIsNone(self.listing.connection(A))
+
+    def test_a_stored_listing_is_a_connection_that_works_as_of_the_refresh(self):
+        self.listing.run_pass()
+        self.assertEqual(self.listing.connection(A), ("ok", self.clock.now))
+
+    def test_a_refusal_is_the_state_the_sweep_would_give_the_same_error(self):
+        cases = (
+            ("FORGE_NOT_FOUND", 404, "not_found"),
+            ("FORGE_FORBIDDEN", 403, "unauthorized"),
+            ("FORGE_UNAUTHENTICATED", 401, "unauthorized"),
+            ("FORGE_CREDENTIAL_UNAVAILABLE", 503, "unauthorized"),
+            ("FORGE_UNAVAILABLE", 502, "unreachable"),
+        )
+        for code, status, state in cases:
+            with self.subTest(code=code):
+                self.listing = self.make()
+                self.listing.run_pass()
+                error = refusal(code, status)
+                self.assertEqual(vcs_readings.connection_state(error), state)
+                self.forge.errors["acme/a"] = [error]
+                self.clock.now += 600
+                self.listing.run_pass()
+                self.assertEqual(self.listing.connection(A), (state, self.clock.now))
+                self.assertEqual(self.listing.connection(B), ("ok", self.clock.now))
+
+    def test_the_next_refresh_that_stores_its_list_clears_it(self):
+        self.forge.errors["acme/a"] = [refusal("FORGE_UNAUTHENTICATED", 401)]
+        self.listing.run_pass()
+        self.assertEqual(self.listing.connection(A)[0], "unauthorized")
+        self.clock.now += 600
+        self.listing.run_pass()
+        self.assertEqual(self.listing.connection(A), ("ok", self.clock.now))
+
+    def test_a_rate_limit_refusal_and_a_hold_leave_it_as_it_was(self):
+        for error in (refusal("FORGE_RATE_LIMITED", 429), forge_budget.held(START + 5000)):
+            with self.subTest(held=forge_budget.held_by_broker(error)):
+                self.clock.now = START
+                self.listing = self.make()
+                self.assertIsNotNone(self._stopped(error))
+                self.assertIsNone(self.listing.connection(A), "never refreshed")
+                self.listing.run_pass()
+                before = self.listing.connection(A)
+                self.clock.now += 600
+                self.assertIsNotNone(self._stopped(error))
+                self.assertEqual(self.listing.connection(A), before)
+
+    def _stopped(self, error):
+        self.forge.errors["acme/a"] = [error]
+        return self.listing.run_pass()
+
+    def test_an_answer_that_cannot_be_read_is_a_forge_that_answered(self):
+        self.forge.errors["acme/a"] = [refusal("FORGE_UNAUTHENTICATED", 401)]
+        self.listing.run_pass()
+        self.forge.ignores_page = True
+        self.forge.proposals["acme/a"] = [proposal(n) for n in range(1, 101)]
+        self.clock.now += 600
+        self.listing.run_pass()
+        self.assertEqual(self.listing.connection(A), ("ok", self.clock.now))
+
+    def test_too_many_open_is_a_forge_that_answered(self):
+        self.forge.errors["acme/a"] = [refusal("FORGE_UNAUTHENTICATED", 401)]
+        self.listing.run_pass()
+        self.forge.page_size = 1
+        self.forge.proposals["acme/a"] = [proposal(n) for n in range(1, proposal_listing.LISTING_MAX_PAGES + 2)]
+        self.clock.now += 600
+        self.listing.run_pass()
+        self.assertEqual(self.answers()[A]["reason"], "too_many_open")
+        self.assertEqual(self.listing.connection(A), ("ok", self.clock.now))
+
+    def test_a_credential_that_cannot_name_itself_leaves_it_as_it_was(self):
+        self.forge.login = ""
+        self.listing.run_pass()
+        self.assertIsNone(self.listing.connection(A))
+
+    def test_a_repository_that_left_the_managed_list_says_nothing(self):
+        self.listing.run_pass()
+        self.managed.remove(A)
+        self.listing.run_pass()
+        self.assertIsNone(self.listing.connection(A))
 
 
 class PagingForge:
