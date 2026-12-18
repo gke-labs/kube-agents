@@ -5,7 +5,7 @@ sidebar:
   order: 6
 ---
 
-kube-agents proposes changes; it never applies them. The [declarative workflow](/kube-agents/concepts/declarative-workflow/) ends at a merged pull request, and something else has to turn that merge into live infrastructure. The [reference GitOps layout](https://github.com/gke-labs/kube-agents/tree/main/examples/gitops-repo) applies YAML from CI and, when you need Helm charts or workloads on a cluster created in the same pull request, recommends **Config Sync on every cluster, enrolled through Config Connector** ([Reconciler](https://github.com/gke-labs/kube-agents/tree/main/examples/gitops-repo#reconciler)).
+kube-agents proposes changes; it never applies them. The [declarative workflow](/concepts/declarative-workflow/) ends at a merged pull request, and something else has to turn that merge into live infrastructure. The [reference GitOps layout](https://github.com/gke-labs/kube-agents/tree/main/examples/gitops-repo) applies YAML from CI and, when you need Helm charts or workloads on a cluster created in the same pull request, recommends **Config Sync on every cluster, enrolled through Config Connector** ([Reconciler](https://github.com/gke-labs/kube-agents/tree/main/examples/gitops-repo#reconciler)).
 
 This page covers a different choice end to end: **ArgoCD** as the reconciler, with **Config Connector (KCC)** provisioning Google Cloud resources from the same repo. Flux fits the same contract too. The fleet audit currently traces chart workloads back to their declarations only through an Argo CD `Application` or a Flux `HelmRelease`, not yet through a Config Sync `RootSync`, which is a reason to pick one of those two today. The setup has enough sharp edges to be worth writing down.
 
@@ -55,7 +55,7 @@ kubectl -n argocd get secret argocd-initial-admin-secret -o jsonpath='{.data.pas
 
 ## Give ArgoCD read-only access to the repo
 
-**Do not reuse Minty's GitHub App for this.** [Minty](/kube-agents/deploy/token-minter/) brokers `contents: write`, `pull_requests: write`, and `issues: write` so the agent can open PRs and publish audit ledgers. ArgoCD only ever reads. Sharing one App would hand the reconciler write access it has no use for, and hand the agent's credential path a second consumer. Both changes run against a design whose whole point is that proposing and applying are separate privileges.
+**Do not reuse Minty's GitHub App for this.** [Minty](/deploy/token-minter/) brokers `contents: write`, `pull_requests: write`, and `issues: write` so the agent can open PRs and publish audit ledgers. ArgoCD only ever reads. Sharing one App would hand the reconciler write access it has no use for, and hand the agent's credential path a second consumer. Both changes run against a design whose whole point is that proposing and applying are separate privileges.
 
 Create a **second, org-owned GitHub App** with **Repository permissions → Contents: Read-only**, no webhook, installed on the GitOps repo only. Then:
 
@@ -186,7 +186,7 @@ The Platform Agent authors KCC manifests for this path through its [`gcp-config-
 
 - **The KCC CRDs are installed on a cluster the agent's kubeconfig reaches.** Its only pre-PR validation is `kubectl explain` against those CRDs; there is no bundled schema, and the agent cannot run `kubectl apply --dry-run=server` (write RBAC it does not hold, and a verb its command policy refuses). That dry-run is the reviewer's or CI's step, and the agent says so in every PR body.
 - **The namespace it writes into is bound to a project** — through `ConfigConnectorContext` or a `cnrm.cloud.google.com/project-id` annotation on the sibling manifests, which it copies rather than choosing.
-- **Read access to the `cnrm.cloud.google.com` API groups** decides create versus acquire. On the management cluster reached in-cluster, the Kubernetes ClusterRole bounds that read and grants none of those groups; on a separate hub reached through `gcloud container clusters get-credentials`, the Google service account's permission set decides instead. [Security &amp; IAM](/kube-agents/reference/security-and-iam/) is canonical for both. Where the read is refused, the agent reports the `Forbidden` and asks whether the resource exists instead of guessing.
+- **Read access to the `cnrm.cloud.google.com` API groups** decides create versus acquire. On the management cluster reached in-cluster, the Kubernetes ClusterRole bounds that read and grants none of those groups; on a separate hub reached through `gcloud container clusters get-credentials`, the Google service account's permission set decides instead. [Security &amp; IAM](/reference/security-and-iam/) is canonical for both. Where the read is refused, the agent reports the `Forbidden` and asks whether the resource exists instead of guessing.
 
 ## Make deletion hard on purpose
 
@@ -234,7 +234,7 @@ Keep `platformAgent.credentials.secretName` at its default (`platform-agent-secr
 | `platformAgent.integration.forges[].credentialsRef`                                   | `token` (plus optional `read-token` for `bitbucket`)                                 | Optional    | Per-forge Secret for `gitlab`, `gitea`, `bitbucket`, or `bitbucket-datacenter`, mounted only into `<name>-credential-proxy`.                                                                                         |
 | `litellm.envFromSecret`                                                               | Provider-specific env vars                                                           | Optional    | Extra Secret loaded via `envFrom` into `litellm` (required when `litellm.modelProvider` is `sap`, or for custom LiteLLM provider credentials).                                                                       |
 
-The chart also generates the inference gateway's master key into `litellm-master-key` (key `LITELLM_MASTER_KEY`) and keeps it across upgrades with `lookup`. Under Argo CD's offline render, `lookup` finds nothing, so the key would change on every sync. Set `litellm.masterKey.generate: false`: the chart then renders no `litellm-master-key`, and the gateway reads one only if you provision it. Without it, the gateway runs with no admin key, and its caller-authentication hook still checks every caller ([Caller authentication](/kube-agents/concepts/inference-gateway/#caller-authentication)). If you provision it, use a random value with the `sk-` prefix, and don't give it to any caller.
+The chart also generates the inference gateway's master key into `litellm-master-key` (key `LITELLM_MASTER_KEY`) and keeps it across upgrades with `lookup`. Under Argo CD's offline render, `lookup` finds nothing, so the key would change on every sync. Set `litellm.masterKey.generate: false`: the chart then renders no `litellm-master-key`, and the gateway reads one only if you provision it. Without it, the gateway runs with no admin key, and its caller-authentication hook still checks every caller ([Caller authentication](/concepts/inference-gateway/#caller-authentication)). If you provision it, use a random value with the `sk-` prefix, and don't give it to any caller.
 
 ### ExternalSecret and Argo CD Application manifests
 
@@ -346,7 +346,7 @@ spec:
       - ServerSideApply=true
 ```
 
-With the [preview](/kube-agents/reference/preview-features/) `platformAgent.security.tierIdentity: Enabled`, the built-in `Tier` resources carry read rules, and the `kube-agents-tier-permissions` admission policy checks every write or delete of them. The identity that applies the chart (the Argo CD application controller, or Config Sync's reconciler) then needs `escalate` on clusterroles. An offline render can't look up the installed `Tier` CRD, so apply `crds/` before turning the switch on.
+With the [preview](/reference/preview-features/) `platformAgent.security.tierIdentity: Enabled`, the built-in `Tier` resources carry read rules, and the `kube-agents-tier-permissions` admission policy checks every write or delete of them. The identity that applies the chart (the Argo CD application controller, or Config Sync's reconciler) then needs `escalate` on clusterroles. An offline render can't look up the installed `Tier` CRD, so apply `crds/` before turning the switch on.
 
 ### Rotating the sandbox SSH keypair
 
@@ -400,7 +400,7 @@ Rotate the keypair in order so `<name>-shell` accepts both the old and new publi
 
 ## Where to go next
 
-- [Concepts → Declarative workflow](/kube-agents/concepts/declarative-workflow/) — what the agent puts into the repo, and why it never applies it.
-- [Deploy → Token minter](/kube-agents/deploy/token-minter/) — the write-side credential path, and why it stays separate from the one above.
-- [Reference → Security &amp; IAM](/kube-agents/reference/security-and-iam/) — what the agent is and is not permitted to do.
+- [Concepts → Declarative workflow](/concepts/declarative-workflow/) — what the agent puts into the repo, and why it never applies it.
+- [Deploy → Token minter](/deploy/token-minter/) — the write-side credential path, and why it stays separate from the one above.
+- [Reference → Security &amp; IAM](/reference/security-and-iam/) — what the agent is and is not permitted to do.
 - [Reference GitOps layout](https://github.com/gke-labs/kube-agents/tree/main/examples/gitops-repo) — the repository structure this reconciler applies.

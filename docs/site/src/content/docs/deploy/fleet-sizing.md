@@ -42,7 +42,7 @@ The host-cluster row is the one that sizes the operator. The manager caches ever
 StatefulSet, Service, ConfigMap, ServiceAccount, PersistentVolumeClaim, NetworkPolicy,
 PodDisruptionBudget and RBAC object in the cluster it runs in. Those informers take about 3.7 MiB
 of live heap per 1,000 objects across a balanced mix, and 7.9 to 8.5 MiB per 1,000 StatefulSets or
-Deployments; see [Manager cache and memory sizing](/kube-agents/operator/#manager-cache-and-memory-sizing).
+Deployments; see [Manager cache and memory sizing](/operator/#manager-cache-and-memory-sizing).
 A shared host cluster with tens of thousands of them therefore needs the operator memory raise even
 at a small fleet. The other rows size the credential proxy, the event watcher and the data volumes,
 which grow with what the agent reads.
@@ -78,20 +78,20 @@ models it at 1 vCPU and 6 GiB requests and 3 vCPU and 12 GiB limits. That field 
 operator's defaults (1 vCPU and 4 GiB requests, 3 vCPU and 8 GiB limits) as a whole block, so
 set every key you want to keep. Set it on the CR with `kubectl edit`; a later `helm upgrade`
 leaves it alone, because Helm patches only the fields its render changes. The
-[CRD page](/kube-agents/operator/platformagent-crd/#specdeployment) describes the field.
+[CRD page](/operator/platformagent-crd/#specdeployment) describes the field.
 
 The memory request is also the dispatcher's admission budget, so the row's 6 GiB admits workers
 up to about 6 GiB of container memory
-([`tuning.admission`](/kube-agents/operator/platformagent-crd/#specharnesstuning)). Setting a
+([`tuning.admission`](/operator/platformagent-crd/#specharnesstuning)). Setting a
 request below `workerRssCapMiB` (`1536` MiB) without raising `admission.memoryBudgetMiB` or
 lowering `admission.workerRssCapMiB` puts one worker's cap above the pod's budget and is refused
 where the validating webhook is enabled or flagged `Degraded`.
 
 The shell sandbox's 2 vCPU and 2 GiB limits are the operator's defaults.
-[`shellSandbox.resources`](/kube-agents/operator/platformagent-crd/#shellsandbox) raises them one
+[`shellSandbox.resources`](/operator/platformagent-crd/#shellsandbox) raises them one
 key at a time. The shell sandbox, `AgentProfile` workers, and A2A session pods run under `gvisor`
 by default via
-[`spec.harness.experimental.shellSandbox.runtimeClassName`](/kube-agents/operator/platformagent-crd/#shellsandbox);
+[`spec.harness.experimental.shellSandbox.runtimeClassName`](/operator/platformagent-crd/#shellsandbox);
 the gateway pod stays on the standard runtime unless its separate `availability.runtimeClassName`
 is set.
 
@@ -112,7 +112,7 @@ sandbox's memory limit: at the default 2 GiB, 13 kubectl reads run at once and 1
 The shell's kubectl admission, and the credential broker's for the kubectl it runs for unrouted profile workers, refuses such a read before it starts, with a reason that names a
 narrower read, when its measured cost does not fit. A profile worker routed through `<name>-kube-proxy` runs the same admission in its own pod, at the default tier. Costs are measured per fleet size: on a fleet
 whose clusters hold tens of thousands of Pods, set `KUBEAGENTS_KUBECTL_COST_TIER=fleet` in
-the chart value `platformAgent.deployment.env`; [Applying it](#applying-it) shows the `install.env` line that carries such an entry. A hand edit of the CR's [`spec.deployment.env`](/kube-agents/operator/platformagent-crd/#specdeployment) can be lost at the next chart apply.
+the chart value `platformAgent.deployment.env`; [Applying it](#applying-it) shows the `install.env` line that carries such an entry. A hand edit of the CR's [`spec.deployment.env`](/operator/platformagent-crd/#specdeployment) can be lost at the next chart apply.
 
 The tier applies to every cluster the install reads, so on a fleet that mixes large and small clusters a small cluster's fleet-wide read is charged the large figure and refused. Unset, the `default` tier charges the small-fleet figures and lets the memory guard stop what does not fit.
 
@@ -133,7 +133,7 @@ about 14 GiB). The shell and the credential broker refuse those on the `fleet` t
 the cluster's real size: read them per namespace or with a selector. A session Pod never refuses
 a read for being busy; it waits, then runs.
 
-[`harness.tuning.sessionResources`](/kube-agents/operator/platformagent-fields/#spec) still
+[`harness.tuning.sessionResources`](/operator/platformagent-fields/#spec) still
 overrides the limit. The default follows the tier alone, with or without the session cluster
 view, and the quota preflight counts 6 GiB of limits for each session Pod at the cap, on Autopilot
 too. On GKE Autopilot without Pod bursting, a Pod's limit follows its request, so the 6 GiB limit
@@ -151,7 +151,7 @@ Two more stacks add to the total:
   requests, 1 vCPU and 1 GiB limits, 1.1 GiB ephemeral and an 8 GiB claim. Declared.
 - **The A2A stack**, on every install: its standing pods, a container in the agent pod and a
   JetStream claim per NATS server. Each delegation adds a session pod, up to `maxSessions` at
-  once. The prerequisites page's [Footprint](/kube-agents/install/prerequisites/#footprint)
+  once. The prerequisites page's [Footprint](/install/prerequisites/#footprint)
   gives the totals and each pod's requests and limits, generated from the chart. The totals
   include the session pods at the cap, and say how much of each is theirs; `maxSessions`
   scales that share, so a host or quota budget follows it.
@@ -170,7 +170,7 @@ edge. The node count alone is `medium`, and at about 500 pods a cluster the larg
 is `small`.
 
 Under `sizingProfile: auto`, the installer's default, the operator moves to its own `fleet`
-row at 25 clusters. The [`sizingProfile` table](/kube-agents/operator/platformagent-crd/#specdeployment)
+row at 25 clusters. The [`sizingProfile` table](/operator/platformagent-crd/#specdeployment)
 has that row. It is not the example values file's column in
 [the pod table](#what-each-pod-needs): the credential proxy is the same, the sidecar's memory
 limit is 8 GiB and the shell's is 4 GiB.
@@ -179,8 +179,8 @@ The row raises memory limits on the sidecar and the shell and leaves their reque
 GKE Autopilot without Pod bursting, where a limit follows its request, the sidecar therefore
 keeps its 384 MiB request and the shell its 512 MiB request at this fleet size. Set
 `requests.memory` on
-[`agentAPIAuth.resources`](/kube-agents/operator/platformagent-crd/#specdeployment) and
-[`shellSandbox.resources`](/kube-agents/operator/platformagent-crd/#shellsandbox) there; each
+[`agentAPIAuth.resources`](/operator/platformagent-crd/#specdeployment) and
+[`shellSandbox.resources`](/operator/platformagent-crd/#shellsandbox) there; each
 key merges over the row. The example file's `agentAPIAuth` block does that with a 2 GiB
 request, and its 4 GiB limit replaces the row's 8 GiB. On Standard, or with bursting, the row
 needs no override.
@@ -306,7 +306,7 @@ caveat beside it:
 
 - `operator.resources`: 1 GiB memory, request and limit alike, for a host cluster at or past
   50,000 watched objects (or 180 MiB of cached live heap under the per-kind formula in
-  [Manager cache and memory sizing](/kube-agents/operator/#manager-cache-and-memory-sizing)). The
+  [Manager cache and memory sizing](/operator/#manager-cache-and-memory-sizing)). The
   chart's floor on the limit is 512 MiB.
 - `platformAgent.storage.size: 100Gi`: both data claims. A claim cannot shrink, and each GiB
   counts twice against a namespace `requests.storage` quota. For a fleet of more than about 230
@@ -322,7 +322,7 @@ caveat beside it:
   memory limit, `limits.cpu` left at its default because the watcher's `GOMAXPROCS` follows it.
 - `platformAgent.deployment.env`: `KUBEAGENTS_AUDIT_AUTO_PROMOTE=false`, which keeps the fleet
   audits from opening remediation pull requests on their own. The window that folds a workload's
-  later events into [one incident](/kube-agents/concepts/chatops/#one-incident-per-workload) is
+  later events into [one incident](/concepts/chatops/#one-incident-per-workload) is
   an hour on every install and is not in the file: an `env` entry for it would override
   `platformAgent.deployment.incidentWorkloadDedupSeconds`, the key that turns it off.
 
@@ -331,7 +331,7 @@ its allowlist. It forwards `KUBEAGENTS_AUDIT_AUTO_PROMOTE` and `KUBEAGENTS_KUBEC
 the shell sandbox, where the audits run. `KUBEAGENTS_KUBECTL_COST_TIER` also goes to the A2A gateway
 for its session Pods and to the credential broker's stateful and exec tiers. Literal proxy entries (`HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`, and lowercase forms; `valueFrom`
 entries are ignored) also forward to `<name>-a2a-gateway` ([Guarantee and
-limitation](/kube-agents/reference/credential-isolation/#guarantee-and-limitation)). Every name the operator
+limitation](/reference/credential-isolation/#guarantee-and-limitation)). Every name the operator
 does not reserve passes to the credential proxy and `agent-api-auth` containers. The name in the example reaches the container
 that reads it.
 
@@ -349,7 +349,7 @@ has the chart-side detail.
 
 A hand-run `helm upgrade` applies no CRDs, and `spec.storage`, `spec.deployment.credentialProxy`
 and `spec.deployment.agentAPIAuth` need a CRD that declares them, so apply `crds/` first; the
-[upgrade modes](/kube-agents/install/upgrade/#upgrade-modes) say which `upgrade.sh` runs do that
+[upgrade modes](/install/upgrade/#upgrade-modes) say which `upgrade.sh` runs do that
 for you. On Standard, add a pool that fits the proxy's 4 vCPU request before this
 ([Option B](#option-b-gke-standard)).
 
@@ -372,9 +372,9 @@ large nodes deliberately
 because resizing a managed Standard pool replaces its nodes.
 
 A hand-edited value passed only by `helm upgrade` is overwritten on the next full run of
-[upgrade](/kube-agents/install/upgrade/), so keep explicit overrides in `install.env`. Put
+[upgrade](/install/upgrade/), so keep explicit overrides in `install.env`. Put
 the profile and volume size in `install.env` and the remaining overrides in `TF_VAR_extra_helm_values`,
-which the [quickstart](/kube-agents/install/quickstart-gke/#operator-settings) describes. (`sizingProfile: fleet` sets the `credentialProxy`, `agentAPIAuth`, and `shellSandbox` presets; leave those blocks out of `TF_VAR_extra_helm_values` unless intentionally pinning a different limit.) The file holds one
+which the [quickstart](/install/quickstart-gke/#operator-settings) describes. (`sizingProfile: fleet` sets the `credentialProxy`, `agentAPIAuth`, and `shellSandbox` presets; leave those blocks out of `TF_VAR_extra_helm_values` unless intentionally pinning a different limit.) The file holds one
 such line and a second `platformAgent` key replaces the first, so merge these keys into a line
 that already has one rather than pasting over it:
 

@@ -3354,7 +3354,7 @@ it, and the adapter reads nothing of the thread; a draft whose ask was no longer
 in its `prompt` rather than shipping an empty one. The answer is the rated message's text, which for a text answer longer than one chunk is
 its last chunk. Send writes the note into the kept 👎 and posts "Thanks. I kept this answer for
 your team to review." to the rater alone, followed by a link to the project's feedback form
-(`https://gke-labs.github.io/kube-agents/feedback`, nothing pre-filled) and a warning that it opens
+(`https://kubeagents.dev/feedback`, nothing pre-filled) and a warning that it opens
 a public issue, so the install's details stay out of it (`chat.postEphemeral`, in the thread); with no 👎 kept (its
 write failed, or a 👍 replaced it) it keeps nothing and posts nothing. Cancel keeps the 👎 without a note. A note and
 a re-rating merge under the record's revision (`mergeFeedback`), so neither loses the other's part,

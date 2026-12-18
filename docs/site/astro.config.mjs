@@ -3,17 +3,16 @@ import { defineConfig } from 'astro/config';
 import starlight from '@astrojs/starlight';
 import upgradePending from './plugins/upgrade-pending.mjs';
 
-const BASE = '/kube-agents';
+const BASE = '';
 const FEEDBACK_FORM_URL =
   'https://docs.google.com/forms/d/e/1FAIpQLSfw5eGttWOrii7bvSUmALmRbqpxDRWKmdHoImEZZNe6hOtVtQ/viewform';
 
-// Base URL matches the default GitHub Pages path
-// (https://<owner>.github.io/kube-agents/) so relative links resolve
-// identically in dev and in prod. Overridable via `--base` in a
-// future deploy workflow if the site is served from a custom domain.
+// Served from the root custom domain (https://kubeagents.dev/) via GitHub Pages.
+// Forks publishing from https://<owner>.github.io/kube-agents/ can override BASE
+// or pass `--base /kube-agents`.
 export default defineConfig({
-  site: 'https://gke-labs.github.io',
-  base: BASE,
+  site: 'https://kubeagents.dev',
+  base: BASE || '/',
   // Short link for people who cannot open an issue on GitHub (see the
   // contributing page's "Where to file issues"). Astro emits a static
   // meta-refresh page at <base>/feedback/ pointing at the form.

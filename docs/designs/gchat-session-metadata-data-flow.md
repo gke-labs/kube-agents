@@ -127,7 +127,7 @@ Two things start this resolver, and neither is a Kubernetes sidecar of its own:
   container: the operator sets `AGENT_SHARED_STATE_SETUP=owner` on the gateway and
   `skip` on every sidecar, and a container that does not own the shared state execs its
   own command before reaching this step. See
-  [Container entrypoint](/kube-agents/deploy/docker-images/#container-entrypoint).
+  [Container entrypoint](https://kubeagents.dev/deploy/docker-images/#container-entrypoint).
 
 ## Stored Data
 

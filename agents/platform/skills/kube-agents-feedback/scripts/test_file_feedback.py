@@ -35,7 +35,7 @@ PAYLOAD = {
 ISSUE_URL = "https://github.com/gke-labs/kube-agents/issues/9999"
 FALLBACK = {
     "tracker": "https://github.com/gke-labs/kube-agents/issues",
-    "form": "https://gke-labs.github.io/kube-agents/feedback",
+    "form": "https://kubeagents.dev/feedback",
 }
 SUBMITTED = {"status": "SUBMITTED", "issue_url": ISSUE_URL, "fallback": FALLBACK}
 ALREADY = {"status": "ALREADY_SUBMITTED", "issue_url": ISSUE_URL, "fallback": FALLBACK}
