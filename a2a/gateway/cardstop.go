@@ -432,17 +432,19 @@ func (g *Gateway) endCardStop(ctx context.Context, rec *SessionRecord) {
 // voice is the Slack Stop's when the button asked for the follow-up: it then
 // speaks with the button's replies, and a skip posts nothing.
 func (g *Gateway) followUpCardStop(ctx context.Context, rec *SessionRecord, authority Authority, voice CardStopRun) {
-	var why, notice string
+	// newer is the turn that runs when that is why: a task that is not the
+	// stop's, for the log line.
+	var why, notice, newer string
 	switch active := rec.ActiveTask; {
 	case !g.cfg.CardStop:
 		why, notice = "card stop off", cardStopOffNotice
 	case !g.cardStopRoute(rec):
 		why, notice = "route moved", cardStopMovedNotice
 	case active != nil && !active.Detached:
-		why, notice = "newer turn", cardStopSkippedNotice
+		why, notice, newer = "newer turn", cardStopSkippedNotice, active.TaskID
 	}
 	if notice != "" {
-		g.log.Info("card stop follow-up not sent", "conversation", rec.Key, "why", why)
+		g.log.Info("card stop follow-up not sent", "conversation", rec.Key, "why", why, otherTaskAttr(newer))
 		// A Slack Stop has no approved line for a skip, and "Press Stop
 		// again" would promise what a press cannot do here, so it posts
 		// nothing; the log line above says why.
