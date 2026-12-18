@@ -891,7 +891,9 @@ class TheTick(unittest.TestCase):
         self.env = mock.patch.dict(
             os.environ,
             # The agent home holds the review's log (`script_log`), here the test's own directory.
-            {watch.WATCH_HOME_ENV: str(self.home), watch.PROJECTS_ENV: PROJECT, "SESSION_KV_API_KEY": "k", watch.fleet_scope_targets.AGENT_HOME_ENV: self.tmp.name},
+            # The dry-run parameter is blanked: a script-run pod sets it, and a test runs
+            # as a live tick unless it sets the parameter itself.
+            {watch.WATCH_HOME_ENV: str(self.home), watch.PROJECTS_ENV: PROJECT, "SESSION_KV_API_KEY": "k", watch.fleet_scope_targets.AGENT_HOME_ENV: self.tmp.name, watch.DRY_RUN_PARAMETER: ""},
         )
         self.env.start()
         self.addCleanup(self.env.stop)

@@ -210,6 +210,9 @@ class Base(unittest.TestCase):
                 watch.SKILL_SCRIPTS_DIR_ENV: "",
                 fleet_scope_targets.AGENT_HOME_ENV: self.tmp.name,
                 fleet_scope_targets.SCOPE_FILE_ENV: "",
+                # A script-run pod sets the dry-run parameter; a test runs as a live tick
+                # unless it sets the parameter itself.
+                watch.DRY_RUN_PARAMETER: "",
             },
             clear=False,
         )
@@ -3117,7 +3120,7 @@ class PlainFailureLine(unittest.TestCase):
             home = mock.patch.object(watch, name, return_value=Path(self.tmp.name))
             home.start()
             self.addCleanup(home.stop)
-        env = mock.patch.dict(os.environ, {fleet_scope_targets.AGENT_HOME_ENV: self.tmp.name})
+        env = mock.patch.dict(os.environ, {fleet_scope_targets.AGENT_HOME_ENV: self.tmp.name, watch.DRY_RUN_PARAMETER: ""})
         env.start()
         self.addCleanup(env.stop)
 
@@ -3225,6 +3228,7 @@ class SaveFailure(unittest.TestCase):
                 watch.PROJECTS_ENV: "p1",
                 fleet_scope_targets.AGENT_HOME_ENV: self.tmp.name,
                 fleet_scope_targets.SCOPE_FILE_ENV: "",
+                watch.DRY_RUN_PARAMETER: "",
             },
         )
         env.start()

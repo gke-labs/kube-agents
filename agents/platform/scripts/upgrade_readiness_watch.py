@@ -133,7 +133,11 @@ and ``UPGRADE_READINESS_PROJECTS`` (comma-separated) the projects. These are
 for a run started by hand in the pod; the operator's ``spec.deployment.env``
 allowlist does not carry them. ``--dry-run`` runs the version table and the
 gate and prints what a real tick would do without running the readiness report
-or touching the ledger.
+or touching the ledger. The script-run parameter ``dry_run``
+(``KA_PARAM_DRY_RUN``) is the same dry run with its text on stderr and only
+``[SILENT]`` on stdout; it fails closed, so any value but ``0``, ``false``,
+``no``, ``off`` or empty is a dry run. A failed run still prints its line on
+stdout, led by ``dry run:``.
 """
 
 from __future__ import annotations
