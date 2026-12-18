@@ -280,6 +280,12 @@ func ValidateTriggerSubmit(source string, s TriggerSubmit) error {
 	if !ValidSubjectToken(source) {
 		return fmt.Errorf("trigger source %q is not a dot-free DNS-1123 label", source)
 	}
+	if s.Trigger.Origin == TriggerOriginMigrated {
+		// A migrated schedule's run (#9880): every holder of a trigger reads
+		// the origin (ValidateTrigger) before the gateway admits a
+		// submission of it, so a release's verifiers know it first.
+		return fmt.Errorf("a %s schedule's submission isn't admitted yet", TriggerOriginMigrated)
+	}
 	if s.Trigger.Origin == TriggerOriginUser {
 		// A user schedule's run (#5624): its tier is its creator's, so it
 		// binds no trigger to its grant and runs no script and writes no

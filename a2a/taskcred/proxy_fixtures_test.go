@@ -270,6 +270,29 @@ func buildProxyFixtures(t *testing.T) proxyFixtureFile {
 		report("nightly", `{"name":"schedule/compliance-audit","origin":"builtin","stream":"compliance-audit"}`)))
 	add(refused("no target, unattended, no trigger", report("unattended", "")))
 
+	// A migrated schedule's run (#9880): a schedule/<name> trigger with no
+	// stream and no script, at the unattended tier only, beside a target. It is
+	// no report credential and never carries the unattended write permit.
+	const migratedTrigger = `{"name":"schedule/nightly-digest","origin":"migrated"}`
+	migrated := Trigger{Name: "schedule/nightly-digest", Origin: TriggerOriginMigrated}
+	migratedClaims := *wantClaims
+	migratedClaims.Tier = "unattended"
+	migratedClaims.Trigger = &migrated
+	unattendedWith := func(trigger string) string {
+		return edited(`"tier":"read"`, `"tier":"unattended"`, trig, trig+`,"trigger":`+trigger)
+	}
+	add(proxyFixture{Name: "a migrated schedule trigger, unattended, a target", Token: unattendedWith(migratedTrigger),
+		Now: fixtureNow, GoOK: true, ProxyOK: true, Claims: &migratedClaims})
+	add(refused("a migrated schedule trigger at the read tier", withTrigger(migratedTrigger)))
+	add(refused("a migrated schedule trigger with a stream",
+		unattendedWith(`{"name":"schedule/nightly-digest","origin":"migrated","stream":"nightly-digest"}`)))
+	add(refused("a migrated schedule trigger with a script",
+		unattendedWith(`{"name":"schedule/nightly-digest","origin":"migrated","script":"feedback-prompt"}`)))
+	add(refused("a migrated trigger on a bare source", unattendedWith(`{"name":"stall-watch","origin":"migrated"}`)))
+	add(refused("no target, unattended, a migrated schedule trigger", report("unattended", migratedTrigger)))
+	add(refused("the unattended permit, a migrated schedule trigger",
+		edited(`"tier":"read"`, `"tier":"unattended"`, trig, trig+`,"permits":["vcs:unattended-write"],"trigger":`+migratedTrigger)))
+
 	// Go accepts, the proxy refuses: stricter by design.
 	add(proxyFixture{Name: "a null target, unattended, a trigger",
 		Token: edited(`"tier":"read"`, `"tier":"unattended"`, trig, `,"target":null,"trigger":{"name":"stall-watch","origin":"builtin"}`), Now: fixtureNow, GoOK: true})
