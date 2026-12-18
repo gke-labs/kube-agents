@@ -346,6 +346,12 @@ type fakeAdapter struct {
 	// privates records every PostPrivate (privatePosts), the posts one
 	// viewer alone sees; they are not in posts.
 	privates []fakePrivatePost
+	// drawsConfirm makes the fake a backend that draws a Confirm control
+	// (ConfirmPoster): PostConfirm records each control in confirms and
+	// answers an id of its own; without it the fake draws none, as Discord
+	// does.
+	drawsConfirm bool
+	confirms     []fakeConfirm
 }
 
 type fakePrivatePost struct {

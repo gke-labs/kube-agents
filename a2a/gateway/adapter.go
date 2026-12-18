@@ -194,7 +194,9 @@ type InboundMessage struct {
 	// the gateway minted when a task's reply offered a change
 	// (ConfirmOffer, confirm_offer.go). A confirm is admitted only when it
 	// names the conversation's live offer and its presser is a requester
-	// of the thread (admitConfirm). Set by the inject door's confirm today
+	// of the thread (admitConfirm). Set by a press of the Confirm control on
+	// Slack, Google Chat and Teams, by a typed "confirm" on Discord
+	// (confirm_control.go), and by the inject door's confirm
 	// (injectRequest.OfferID); empty on every other message, and on the
 	// console's confirm frame, which is not held to an offer.
 	OfferID string

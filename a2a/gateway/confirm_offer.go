@@ -19,10 +19,11 @@ package gateway
 // wake's and a steer's turn answer never make one: only a top-level task's
 // own final reply does.
 //
-// Inert on its own: no chat backend draws a Confirm button yet and no
-// persona writes the marker, so nothing a person uses changes. The console's
-// confirm frame (chat.console.<token>.confirm) keeps its path and is not
-// held to an offer (#8812 removes it); the inject door's confirm names its
+// Slack, Google Chat and Teams draw a Confirm control under the reply that
+// made the offer, and Discord reads a typed "confirm" (confirm_control.go);
+// no persona writes the marker yet, so nothing a person uses changes. The
+// console's confirm frame (chat.console.<token>.confirm) keeps its path and
+// is not held to an offer (#8812 removes it); the inject door's confirm names its
 // offer (injectRequest.OfferID), which its read route reports
 // (probeReport.OfferID).
 
@@ -87,6 +88,11 @@ type ConfirmOffer struct {
 	Expires    time.Time       `json:"expires"`
 	Used       bool            `json:"used,omitempty"`
 	UsedBy     string          `json:"usedBy,omitempty"`
+	// ControlMessageID is the message the backend drew the offer's Confirm
+	// control on (postOfferControl), edited when the offer is spent or
+	// replaced so the control stops inviting presses (closeOfferControl);
+	// empty where the backend draws none (Discord types its confirm).
+	ControlMessageID string `json:"controlMessageId,omitempty"`
 }
 
 // live reports whether the offer can still be confirmed at now: unused and
@@ -193,6 +199,9 @@ func (g *Gateway) takeOffer(rec *SessionRecord, ref TaskRef, taskID, result stri
 		if rec.Offer != nil {
 			g.log.Info("confirm offer cleared: a newer reply offered nothing", "conversation", rec.Key, lib.LogKeyTask, taskID,
 				correlationAttr(ref.CorrelationID), "offer", rec.Offer.ID)
+			if !rec.Offer.Used {
+				g.closeOfferControl(rec.Key, rec.Offer, confirmClosedCleared)
+			}
 			rec.Offer = nil
 		}
 		return result
@@ -201,6 +210,9 @@ func (g *Gateway) takeOffer(rec *SessionRecord, ref TaskRef, taskID, result stri
 	replaced := ""
 	if rec.Offer != nil {
 		replaced = rec.Offer.ID
+		if !rec.Offer.Used {
+			g.closeOfferControl(rec.Key, rec.Offer, confirmClosedReplaced)
+		}
 	}
 	// Who asked for the turn that offered: its requester and the steer
 	// authors whose text reached it. Nobody else in the thread confirms it.

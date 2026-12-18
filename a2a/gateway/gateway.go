@@ -2069,6 +2069,11 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 	// switch reads it as in flight.
 	g.expireCardStop(ctx, rec, authority)
 
+	// A typed "confirm" on Discord, which draws no Confirm control, is the
+	// confirm of the conversation's live offer, read before any other text
+	// rule (confirm_control.go); admitConfirm below holds it to the offer.
+	typedConfirm(rec, &msg, backend, time.Now().UTC())
+
 	active := rec.ActiveTask
 	// The status matcher's wide rule only where a stolen steer costs
 	// nothing: a running task whose executor refuses follow-ups
@@ -2513,6 +2518,11 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 		taskID := g.startTask(ctx, rec, msg, backend, principal, authority, route)
 		if taskID == "" && msg.confirmOffer != "" {
 			g.unspendOffer(ctx, rec, msg)
+		}
+		if taskID != "" && msg.confirmOffer != "" {
+			// The offer is spent and its task started: its control stops
+			// inviting presses (confirm_control.go).
+			g.closeOfferControl(rec.Key, rec.Offer, confirmClosedConfirmed)
 		}
 		if taskID != "" {
 			if ahead, busy := g.fixedRouteAhead(ctx, rec, backend, taskID); busy {

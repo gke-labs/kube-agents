@@ -330,6 +330,19 @@ func (s *sideDoorAdapter) PostPrivate(conversation, viewer, text string) error {
 	return poster.PostPrivate(conversation, viewer, text)
 }
 
+// PostConfirm goes to the primary for its own conversations
+// (ConfirmPoster); a door draws no Confirm control.
+func (s *sideDoorAdapter) PostConfirm(conversation string, c ConfirmControl) (string, error) {
+	if s.doorFor(conversation) != nil || s.primary == nil {
+		return "", errNoConfirmControl
+	}
+	poster, ok := s.primary.(ConfirmPoster)
+	if !ok {
+		return "", errNoConfirmControl
+	}
+	return poster.PostConfirm(conversation, c)
+}
+
 // AnswersOnLine answers for the primary's own conversations; a door keeps
 // the terminal edit, which its caller reads.
 func (s *sideDoorAdapter) AnswersOnLine(conversation string) bool {

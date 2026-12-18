@@ -46,6 +46,10 @@ const (
 	// action_id (chatmsg.Choice.Gateway): its press is the presser's
 	// message and nothing more.
 	slackGatewayChoiceActionPrefix = slackChatActionPrefix + "." + slackChatGatewayChoiceAction + "."
+	// slackConfirmActionPrefix begins a Confirm button's action_id, the
+	// offer's id after it (confirm_control.go): its press is IntentConfirm
+	// naming that offer, with no text.
+	slackConfirmActionPrefix = slackChatActionPrefix + ".confirm."
 
 	// answeredLine is the line an answer leaves on its question.
 	answeredLine = "✓ %s: %s"
@@ -534,7 +538,11 @@ func (s *SlackAdapter) interactive(raw json.RawMessage) (InboundMessage, bool) {
 		return InboundMessage{}, false
 	}
 	gatewayOwned := strings.HasPrefix(action.ActionID, slackGatewayChoiceActionPrefix)
-	if !gatewayOwned && !strings.HasPrefix(action.ActionID, slackChoiceActionPrefix) {
+	offer, confirm := strings.CutPrefix(action.ActionID, slackConfirmActionPrefix)
+	if confirm && strings.TrimSpace(offer) == "" {
+		return InboundMessage{}, false
+	}
+	if !gatewayOwned && !confirm && !strings.HasPrefix(action.ActionID, slackChoiceActionPrefix) {
 		// A link button (Slack opened the url) or a button not ours.
 		return InboundMessage{}, false
 	}
@@ -560,6 +568,22 @@ func (s *SlackAdapter) interactive(raw json.RawMessage) (InboundMessage, bool) {
 	}
 	if s.alreadySeen("click:" + p.Channel.ID + "/" + p.ActionTS) {
 		return InboundMessage{}, false
+	}
+	if confirm {
+		// A Confirm press names its offer and nothing else, and claims no
+		// question: the gateway holds it to the offer (admitConfirm), and
+		// closes the control itself once the offer is spent. Its id is the
+		// press's own action_ts, which a redelivery repeats (dropped just
+		// above) and another press does not.
+		return InboundMessage{
+			Conversation: conversation,
+			Kind:         kind,
+			AuthorID:     author,
+			MessageID:    p.ActionTS,
+			Intent:       IntentConfirm,
+			OfferID:      strings.TrimSpace(offer),
+			Click:        true,
+		}, true
 	}
 	text := action.Value
 	if text == "" {
@@ -935,3 +959,48 @@ func slackWithNote(blocks []map[string]any, note map[string]any) []map[string]an
 	}
 	return append(blocks, note)
 }
+
+// PostConfirm posts the Confirm control for c (ConfirmPoster): a message in
+// the conversation's thread, as Post writes one, whose text is the offer's
+// summary (confirmControlText, escaped again as mrkdwn for the
+// notification) and whose one button, labelled with the summary
+// (confirmLabel), carries the offer's id in its action_id.
+func (s *SlackAdapter) PostConfirm(conversation string, c ConfirmControl) (string, error) {
+	channel, threadTS, ok := slackChannelThread(conversation)
+	if !ok {
+		return "", fmt.Errorf("malformed conversation id %q", conversation)
+	}
+	text := confirmControlText(c.Summary)
+	blocks, err := slackRawBlocks(slackConfirmBlocks(c))
+	if err != nil {
+		return "", err
+	}
+	opts := []slack.MsgOption{
+		slack.MsgOptionText(slackEscaper.Replace(text), false),
+		slack.MsgOptionBlocks(blocks...),
+		slack.MsgOptionDisableLinkUnfurl(),
+		slack.MsgOptionDisableMediaUnfurl(),
+	}
+	if threadTS != "" {
+		opts = append(opts, slack.MsgOptionTS(threadTS))
+	}
+	_, ts, err := s.api.PostMessage(channel, opts...)
+	return ts, slackLayoutError(err)
+}
+
+// slackConfirmBlocks is a Confirm control's Block Kit: the summary as
+// plain text, which renders no mention, link or formatting, and the
+// button, whose action_id is slackConfirmActionPrefix and the offer's id.
+func slackConfirmBlocks(c ConfirmControl) []map[string]any {
+	return []map[string]any{
+		{"type": slackSectionBlock, "text": map[string]any{"type": slackPlainText, "text": confirmControlText(c.Summary), "emoji": true}},
+		{"type": slackChatActionsBlock, "elements": []map[string]any{{
+			"type":      "button",
+			"text":      map[string]any{"type": slackPlainText, "text": confirmLabel(c.Summary), "emoji": true},
+			"action_id": slackConfirmActionPrefix + c.Offer,
+			"style":     slackChatPrimaryStyle,
+		}}},
+	}
+}
+
+var _ ConfirmPoster = (*SlackAdapter)(nil)
