@@ -555,7 +555,9 @@ Eleven KV buckets ride the same JetStream deployment:
   pod, roster, and the active task's bounded ask echo - user content, deliberately; the
   gateway design owns the content-vs-identifier rule), and under `refused.<backend>.` the
   home posts the chat.notify route refused for want of a home channel (agent output, bounded
-  in count and age; the gateway design's "Proactive posts"). The gateway's user is the only
+  in count and age; the gateway design's "Proactive posts"), and under
+  `console.chats-direct.<platform>.<hour>` the console's hourly direct-chat aggregate (a count
+  and an hour, at most two hours kept per platform; the console access design). The gateway's user is the only
   writer by grant, and since the 8/31 narrowing the only reader too, the hourly compact's
   `kv-compact` principal below aside: no other user holds `$KV.session-state.>` on either side, and the web user's consumer-create route
   INTO the bucket - a push consumer bound to `KV_session-state` - is closed by the

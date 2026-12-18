@@ -27,8 +27,8 @@ import (
 // consumer the session scan opens. The bucket has no per-message TTL (the
 // provision Job's `kv add session-state` sets no marker TTL, so the server
 // refuses a Nats-TTL header), so the hour's winning writer deletes the
-// backend's keys older than the previous hour instead: at most two exist per
-// backend, the previous hour's kept for a replica whose clock is a little
+// backend's keys older than the previous hour instead: after a successful prune
+// at most two exist per backend, the previous hour's kept for a replica whose clock is a little
 // behind. The hourly session-state compact then purges the delete markers.
 const (
 	// directChatsFreezePrefix starts every frozen aggregate's key:
