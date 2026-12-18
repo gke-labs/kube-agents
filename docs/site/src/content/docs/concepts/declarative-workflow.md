@@ -31,7 +31,9 @@ A `project` repository holds project records. Of the profiles, only the one that
 
 The `gitops` and `managed` roles give the agent the same access. The `gitops` role also makes the repository a default target: the fleet audit goes there, and so does the issue of the [first-run report](/concepts/chatops/#first-run-onboarding) when the repository is on GitHub. If your team has several repositories that it calls GitOps repositories, give `role: gitops` to the one that gets the audit ledger and `role: managed` to the others. [Which repository gets the ledger](#which-repository-gets-the-ledger) has the details.
 
-For a pull request that you ask for outside the fleet audit, an install with one writable repository, `gitops` or `managed`, uses that repository. An install with more than one writable repository has no default. The agent then uses the repository that your request names. For an existing resource, it also reads the labels and annotations of the resource for the repository that controls it. If neither names a repository, the agent asks which one to use. When the forge refuses or fails for the chosen repository, the agent reports the failure and opens no pull request on another repository.
+For a pull request that you ask for outside the fleet audit, an install with one writable repository, `gitops` or `managed`, uses that repository. An install with more than one writable repository has no default. The agent then uses the repository that your request names. For an existing resource, it also reads the labels and annotations of the resource for the repository that controls it. If neither names a repository, the agent asks which one to use.
+
+When the agent's clone or inspection of a writable repository fails, the failure names the repository and tells the agent to stop. When the pull-request helper is told which workload a change is for, and Config Sync delivers that workload from one writable repository, the helper refuses to prepare the change on another one.
 
 This values file declares one `gitops` repository, three `managed` repositories and one `context` repository in one GitHub organization. The names are examples.
 

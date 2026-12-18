@@ -78,6 +78,24 @@ DECISION_MEMORY_SCRIPT_REL = vcs_client.DECISION_MEMORY_SCRIPT_REL
 DECISION_MEMORY_HEADING = vcs_client.DECISION_MEMORY_HEADING
 DECISION_MEMORY_VALID_EXIT_CODES = vcs_client.DECISION_MEMORY_VALID_EXIT_CODES
 
+# `prepare --workload`: the live object a change is for, and where it says it
+# is delivered from. Config Sync writes this annotation on every object it
+# applies; its value is JSON, and `repo` in it is the source repository's URL.
+# It is the one annotation on a workload that names a repository: Argo CD and
+# Flux keep the repository on their own objects, not on what they apply.
+SOURCE_ANNOTATION = "configsync.gke.io/git-context"
+SOURCE_ANNOTATION_REPO_KEY = "repo"
+WORKLOAD_FORM = "<Kind>/<namespace>/<name>"
+WORKLOAD_PARTS = 3
+# A kind, a namespace or an object name: no part can be read as a kubectl flag.
+WORKLOAD_PART = re.compile(r"[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?")
+KUBECTL = "kubectl"
+# kubectl's own bound on the read, and the bound on kubectl: a cluster that
+# does not answer must not hold `prepare`, which goes ahead without the check.
+WORKLOAD_READ_TIMEOUT_SECONDS = 30
+KUBECTL_TIMEOUT_SECONDS = 40
+NOT_THE_SOURCE_REPOSITORY = "NOT_THE_SOURCE_REPOSITORY"
+
 
 def _short_branch(branch: str) -> str:
     """The comparable form of a branch name.
@@ -169,6 +187,100 @@ def validate_repo(repo: str) -> str:
             f"Repository {repo!r} is not in the managed repositories list: {managed}"
         )
     return gitops_workspace.validate_repo_org(repo)
+
+
+def parse_workload(workload: str) -> tuple[str, str, str]:
+    """`--workload` as its kind, namespace and name, or a refusal that shows the form."""
+    parts = (workload or "").split("/")
+    if len(parts) != WORKLOAD_PARTS or not all(WORKLOAD_PART.fullmatch(part) for part in parts):
+        raise ValueError(
+            f"--workload {workload!r} is not {WORKLOAD_FORM}, for example "
+            "Deployment/payments/checkout-gateway."
+        )
+    return parts[0], parts[1], parts[2]
+
+
+def _run_kubectl(argv: list) -> subprocess.CompletedProcess:
+    return subprocess.run(argv, capture_output=True, text=True, check=False, timeout=KUBECTL_TIMEOUT_SECONDS)
+
+
+def workload_source(workload: str, kubeconfig: str | None, context: str | None) -> str | None:
+    """The repository URL the live workload says it is delivered from, or None.
+
+    One `kubectl get` of the object, with the caller's own cluster access.
+    None for an object that carries no `SOURCE_ANNOTATION`, or one whose value
+    names no repository. An object that cannot be read (kubectl missing, the
+    cluster refusing or not answering, the object gone) is None too, and the
+    log says that the target was not checked: this read is a check on the
+    target, and a cluster that is down must not stop a change.
+    """
+    kind, namespace, name = parse_workload(workload)
+    argv = [
+        KUBECTL, "get", kind, name, "-n", namespace, "-o", "json",
+        f"--request-timeout={WORKLOAD_READ_TIMEOUT_SECONDS}s",
+    ]
+    if kubeconfig:
+        argv += ["--kubeconfig", kubeconfig]
+    if context:
+        argv += ["--context", context]
+    try:
+        result = _run_kubectl(argv)
+        if result.returncode != 0:
+            raise RuntimeError((result.stderr or "").strip() or f"kubectl exited {result.returncode}")
+        annotations = (json.loads(result.stdout).get("metadata") or {}).get("annotations") or {}
+    except Exception as err:  # noqa: BLE001 - every failed read has the one answer
+        log(
+            f"{workload} could not be read ({' '.join(str(err).split())}), so whether --repo is "
+            "the repository it is delivered from was not checked."
+        )
+        return None
+    try:
+        source = json.loads(annotations[SOURCE_ANNOTATION])[SOURCE_ANNOTATION_REPO_KEY]
+    except (KeyError, TypeError, ValueError):
+        return None
+    return source if isinstance(source, str) and source else None
+
+
+def refuse_another_managed_repository(repo: str, args) -> None:
+    """Refuse `prepare` when `--workload` is delivered from a managed repository that `--repo` is not.
+
+    Only that: both are managed repositories of this install and they are not
+    the same one, as `gitops_workspace.managed_repo_key` reads them. A
+    workload that names no source, cannot be read, or names a repository this
+    install does not manage is prepared as before, and so is a call with no
+    `--workload`.
+    """
+    workload = getattr(args, "workload", None)
+    if not workload:
+        return
+    source = workload_source(workload, args.kubeconfig, args.context)
+    if not source:
+        return
+    try:
+        entries = gitops_workspace.get_managed_repo_entries()
+        source_key = gitops_workspace.managed_repo_key(source, entries)
+        target_key = gitops_workspace.managed_repo_key(repo, entries)
+        if not source_key or not target_key or source_key == target_key:
+            return
+        named = [
+            name for name in gitops_workspace.get_managed_repos()
+            if gitops_workspace.managed_repo_key(name, entries) == source_key
+        ]
+    except Exception as err:  # noqa: BLE001 - as an unreadable workload: not checked, not refused
+        log(
+            f"The managed list could not be read ({' '.join(str(err).split())}), so whether --repo "
+            f"is the repository {workload} is delivered from was not checked."
+        )
+        return
+    source_name = named[0] if named else source
+    raise vcs_client.VcsError(
+        f"{NOT_THE_SOURCE_REPOSITORY}: {workload} is delivered from {source_name} (its "
+        f"{SOURCE_ANNOTATION} annotation names {source}), and --repo names {repo}, another managed "
+        f"repository of this install. A change for it that merges in {repo} never reaches it, so "
+        f"nothing was prepared. The change belongs in {source_name}: do not open it on {repo} or "
+        f"on any other repository. {vcs_client.STOP}",
+        code=NOT_THE_SOURCE_REPOSITORY,
+    )
 
 
 #: How far back the branch-name history is read. What is wanted is the newest
@@ -541,6 +653,7 @@ def handle_prepare(args) -> int:
     # suggestion to whichever one `resolve_repo` happens to answer with.
     repo = args.repo or gitops_workspace.resolve_repo()
     repo = validate_repo(repo)
+    refuse_another_managed_repository(repo, args)
     refuse_an_explain_only_install(repo)
 
     proposal = open_proposal(repo, branch)
@@ -1248,6 +1361,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     prepare.add_argument("--branch", required=True, help="Branch to work on")
     prepare.add_argument("--repo", default=None, help="Target repository as owner/name")
+    prepare.add_argument(
+        "--workload", default=None,
+        help=f"The existing workload the change is for, as {WORKLOAD_FORM}; refused when it "
+             "is delivered from another managed repository than --repo",
+    )
+    prepare.add_argument("--kubeconfig", default=None, help="With --workload: the kubeconfig of its cluster")
+    prepare.add_argument("--context", default=None, help="With --workload: the kubeconfig context of its cluster")
     prepare.add_argument(
         "--force",
         action="store_true",

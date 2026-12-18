@@ -2247,6 +2247,180 @@ class SubmitSuggestionTestCase(unittest.TestCase):
                 submit_suggestion.build_parser().parse_args(["list", "--handle", "x"])
 
 
+class PrepareForAWorkloadOfAnotherManagedRepositoryTest(unittest.TestCase):
+    """`prepare --workload` reads where the workload is delivered from, and refuses another managed repository.
+
+    A worker whose target repository failed prepared the change on the install's
+    other managed repository, where a merge never reaches the workload.
+    """
+
+    WORKLOAD = "Deployment/order-intake/intake-gateway"
+    SOURCE = "https://github.com/acme/target"
+    ENTRIES = [
+        {"type": "github", "url": "https://github.com/acme/target"},
+        {"type": "gitlab", "url": "https://gitlab.com/acme/infra"},
+    ]
+    NAMES = ["acme/target", "gitlab.com/acme/infra"]
+
+    # The fixture of SubmitSuggestionTestCase without its tests: a subclass would run them all again.
+    run_subject = SubmitSuggestionTestCase.run_subject
+
+    def setUp(self):
+        SubmitSuggestionTestCase.setUp(self)
+        self.real_run_kubectl = submit_suggestion._run_kubectl
+        self.kubectl_calls: list[list[str]] = []
+        self.kubectl_answer = self.live_object({"repo": self.SOURCE, "branch": "main", "rev": "HEAD"})
+        for target, name, value in (
+            (gitops_workspace, "get_managed_repos", lambda: list(self.NAMES)),
+            (gitops_workspace, "get_managed_repo_entries", lambda: list(self.ENTRIES)),
+            (gitops_workspace, "validate_repo_org", lambda repo: repo),
+            (submit_suggestion, "_run_kubectl", self.kubectl),
+        ):
+            patch = mock.patch.object(target, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    @staticmethod
+    def live_object(git_context=None, annotations=None):
+        annotations = dict(annotations or {})
+        if git_context is not None:
+            annotations["configsync.gke.io/git-context"] = (
+                git_context if isinstance(git_context, str) else json.dumps(git_context)
+            )
+        document = {"kind": "Deployment", "metadata": {"name": "intake-gateway", "annotations": annotations}}
+        return subprocess.CompletedProcess([], 0, stdout=json.dumps(document), stderr="")
+
+    def kubectl(self, argv):
+        self.kubectl_calls.append(list(argv))
+        if isinstance(self.kubectl_answer, Exception):
+            raise self.kubectl_answer
+        return self.kubectl_answer
+
+    def prepare_for(self, repo: str, *extra: str):
+        return self.run_subject(
+            "prepare", "--branch", "platform-agent/add-pdb", "--repo", repo, "--workload", self.WORKLOAD, *extra
+        )
+
+    def assert_prepared(self, repo: str, *extra: str) -> None:
+        code, out = self.prepare_for(repo, *extra)
+        self.assertEqual(0, code)
+        self.assertEqual(repo, json.loads(out)["repo"])
+
+    def test_another_managed_repository_is_refused_and_both_are_named(self):
+        with self.assertRaises(vcs_client.VcsError) as caught:
+            self.prepare_for("gitlab.com/acme/infra")
+        refusal = caught.exception
+        self.assertEqual("NOT_THE_SOURCE_REPOSITORY", refusal.code)
+        text = str(refusal)
+        self.assertTrue(text.startswith(f"NOT_THE_SOURCE_REPOSITORY: {self.WORKLOAD} is delivered from acme/target "), text)
+        self.assertIn("--repo names gitlab.com/acme/infra, another managed repository", text)
+        self.assertIn("do not open it on gitlab.com/acme/infra or on any other repository", text)
+        self.assertTrue(text.endswith(vcs_client.STOP), text)
+        # Before the broker is asked anything: nothing was cloned or read there.
+        self.assertEqual([], self.broker.calls)
+
+    def test_the_refusal_stands_in_either_direction(self):
+        self.kubectl_answer = self.live_object({"repo": "https://gitlab.com/acme/infra.git"})
+        with self.assertRaises(vcs_client.VcsError) as caught:
+            self.prepare_for("acme/target")
+        self.assertIn("is delivered from gitlab.com/acme/infra ", str(caught.exception))
+
+    def test_the_same_repository_in_another_spelling_is_prepared(self):
+        for source in (
+            "https://github.com/acme/target", "https://github.com/Acme/Target.git",
+            "git@github.com:acme/target.git", "github.com/acme/target",
+        ):
+            with self.subTest(source=source):
+                self.kubectl_answer = self.live_object({"repo": source})
+                self.assert_prepared("acme/target", "--force")
+        self.kubectl_answer = self.live_object({"repo": "https://gitlab.com/acme/infra.git"})
+        self.assert_prepared("gitlab.com/acme/infra")
+
+    def test_a_workload_with_no_source_metadata_is_prepared(self):
+        for answer in (
+            self.live_object(),
+            self.live_object(annotations={"configmanagement.gke.io/managed": "enabled"}),
+            self.live_object("not json"),
+            self.live_object({"branch": "main"}),
+            self.live_object({"repo": 7}),
+            self.live_object('["https://github.com/acme/target"]'),
+            subprocess.CompletedProcess([], 0, stdout='{"kind": "Deployment"}', stderr=""),
+        ):
+            with self.subTest(answer=answer.stdout):
+                self.kubectl_answer = answer
+                self.assert_prepared("gitlab.com/acme/infra", "--force")
+
+    def test_a_workload_that_cannot_be_read_is_prepared_and_the_log_says_it_was_not_checked(self):
+        for answer in (
+            subprocess.CompletedProcess([], 1, stdout="", stderr='Error from server (NotFound): deployments "x" not found'),
+            subprocess.CompletedProcess([], 0, stdout="not json", stderr=""),
+            subprocess.CompletedProcess([], 0, stdout="[]", stderr=""),
+            OSError("kubectl: not found"),
+            subprocess.TimeoutExpired("kubectl", 30),
+        ):
+            with self.subTest(answer=repr(answer)):
+                self.kubectl_answer = answer
+                self.logged.clear()
+                self.assert_prepared("gitlab.com/acme/infra", "--force")
+                self.assertTrue(
+                    any(self.WORKLOAD in line and "was not checked" in line for line in self.logged), self.logged
+                )
+
+    def test_a_source_that_is_not_a_managed_repository_is_prepared(self):
+        for source in ("https://github.com/tenant/app", "https://gitlab.com/acme/elsewhere", "https://example.test/a/b"):
+            with self.subTest(source=source):
+                self.kubectl_answer = self.live_object({"repo": source})
+                self.assert_prepared("gitlab.com/acme/infra", "--force")
+
+    def test_a_managed_list_that_cannot_be_read_for_the_check_is_prepared(self):
+        with mock.patch.object(
+            gitops_workspace, "get_managed_repo_entries", mock.Mock(side_effect=RuntimeError("ConfigMap missing"))
+        ):
+            self.assert_prepared("gitlab.com/acme/infra")
+
+    def test_without_a_workload_nothing_is_read_from_the_cluster(self):
+        code, _ = self.run_subject("prepare", "--branch", "platform-agent/add-pdb", "--repo", "gitlab.com/acme/infra")
+        self.assertEqual(0, code)
+        self.assertEqual([], self.kubectl_calls)
+
+    def test_the_read_is_one_get_of_the_named_object(self):
+        self.assert_prepared("acme/target")
+        self.assertEqual(
+            [["kubectl", "get", "Deployment", "intake-gateway", "-n", "order-intake", "-o", "json", "--request-timeout=30s"]],
+            self.kubectl_calls,
+        )
+
+    def test_the_cluster_is_the_one_the_caller_names(self):
+        self.assert_prepared("acme/target", "--kubeconfig", "/opt/data/.kubeconfigs/a.yaml", "--context", "gke_p_l_c")
+        self.assertEqual(
+            ["--kubeconfig", "/opt/data/.kubeconfigs/a.yaml", "--context", "gke_p_l_c"], self.kubectl_calls[0][-4:]
+        )
+
+    def test_a_workload_that_is_not_kind_namespace_name_is_refused_before_anything_runs(self):
+        for workload in (
+            "intake-gateway", "order-intake/intake-gateway", "Deployment/order-intake/intake-gateway/extra",
+            "Deployment//intake-gateway", "Deployment/order-intake/--all", "-o/yaml/x", "Deployment/order intake/x",
+        ):
+            with self.subTest(workload=workload):
+                with self.assertRaises(ValueError) as caught:
+                    self.run_subject(
+                        "prepare", "--branch", "platform-agent/add-pdb", "--repo", "acme/target",
+                        f"--workload={workload}",
+                    )
+                self.assertIn("<Kind>/<namespace>/<name>", str(caught.exception))
+        self.assertEqual([], self.kubectl_calls)
+        self.assertEqual([], self.broker.calls)
+
+    def test_the_read_runs_kubectl_with_a_bound(self):
+        with mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "{}", "")) as run:
+            self.real_run_kubectl(["kubectl", "get", "x"])
+        (argv,), kwargs = run.call_args
+        self.assertEqual(["kubectl", "get", "x"], argv)
+        self.assertEqual(
+            {"capture_output": True, "text": True, "check": False, "timeout": 40}, kwargs
+        )
+
+
 class TestValidateRepo(unittest.TestCase):
     """The repository gate, asked directly rather than through a run.
 

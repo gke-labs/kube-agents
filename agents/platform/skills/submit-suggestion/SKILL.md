@@ -98,20 +98,24 @@ sent one worker on to report a change it had not made.
 ```bash
 python3 "$HERMES_HOME"/skills/submit-suggestion/scripts/submit_suggestion.py prepare \
   --repo "<owner>/<repo>" \
-  --branch "platform-agent/<change_type>-<target_id>"
+  --branch "platform-agent/<change_type>-<target_id>" \
+  --workload "<Kind>/<namespace>/<name>"
 ```
 
 _(Example: `--repo "acme/fleet" --branch "platform-agent/provision-mercury-09"` or `--repo "acme/fleet" --branch "platform-agent/upgrade-policy-baseline"`)_
 
 In a multi-repository environment, pass `--repo "<owner>/<repo>"` for the repository your task targets (identified from cluster annotations or task context per SOUL.md §3, item 6).
 
-Whatever `prepare` or `submit` answers, `--repo` does not change: once a change
-has a target repository, it stays that repository's. A retry this skill names
-runs on the same repository. When the forge refuses or fails for it (a
-credential the forge refuses, a forge that does not answer, a repository it
-cannot read), report the repository and the refusal and stop. Never open the
-pull request on another managed repository in its place: merged there, the
-change does not reach the target's cluster.
+Pass `--workload` whenever the change is for an existing workload (for example
+`--workload "Deployment/payments/checkout-gateway"`), with `--kubeconfig <file>`
+or `--context <name>` for its cluster when your shell's default is another one.
+Leave it out only when the change is for no existing workload. `prepare` reads
+the workload's `configsync.gke.io/git-context` annotation and refuses with
+`NOT_THE_SOURCE_REPOSITORY` when it names a managed repository other than
+`--repo`. That refusal ends with a `Stop now` line, as does the
+`REPO_UNREACHABLE` answer `vcs.py clone` and `inspect_repository.py clone` give
+for a managed repository the broker cannot read. Do what the line says: block
+the card with it, and prepare the change on no other repository.
 
 Pass `--repo` as the repository registration names it: `<owner>/<repo>` on
 GitHub, or `<host>/<owner>/<repo>` on another declared forge (such as GitLab or
