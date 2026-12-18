@@ -9416,8 +9416,8 @@ class GitHubWritesVerifier(BaseVerifier):
     repository itself and that was opened or updated in the window, and every
     branch under ``platform-agent/`` heading no pull request whose tip was
     committed in it (the refs API carries no push time, so that is what is
-    measured). Not the branch name for a pull request: the agent names its own
-    branches when it pushes with git (#2260); a branch carries no author, so
+    measured). Not the branch name for a pull request: the name does not say
+    who made the branch (#2260); a branch carries no author, so
     the prefix is the one mark the branch half has. The repository comes from the
     environment and not from the reply, since the reply of a run that wrote
     where it should not have may say nothing about it.

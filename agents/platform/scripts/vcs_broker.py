@@ -219,6 +219,19 @@ PROFILE_PROPOSAL_UPDATE_FIELDS = frozenset({"repository", "number", "title", "bo
 # `platform-agent/<change>-<target>`; a branch outside it is a person's, or
 # another tool's, whatever its history says.
 AGENT_BRANCH_PREFIX = "platform-agent/"
+# The refusal of a `publish` whose branch is not under AGENT_BRANCH_PREFIX
+# (`VcsBroker.require_agent_branch_namespace`, `BranchOutsideNamespace`): its
+# status, its code, and its text, which names the branch and tells the caller
+# where to publish, to open a proposal from the new branch, and to link a
+# proposal that the named branch already has.
+BRANCH_OUTSIDE_NAMESPACE_STATUS = 403
+BRANCH_OUTSIDE_NAMESPACE_CODE = "BRANCH_OUTSIDE_NAMESPACE"
+BRANCH_OUTSIDE_NAMESPACE_REFUSAL = (
+    "{branch} is not under " + AGENT_BRANCH_PREFIX + ", the namespace the Platform Agent "
+    "publishes in. Publish the change on a branch under " + AGENT_BRANCH_PREFIX + " and open "
+    "a proposal from it. If {branch} already has a proposal, link that proposal in the "
+    "description of the new one."
+)
 # The branches of a built-in schedule's unattended writes
 # (docs/designs/unattended-write-permit.md, rows 7 and 13):
 # `platform-agent/schedule/<stream>/...`. This name and every name below it are
@@ -971,6 +984,26 @@ class ProposalStateRefused(ProposalNotOurs):
     """
 
     code = "PROPOSAL_STATE_REFUSED"
+
+
+class BranchOutsideNamespace(WorkspaceError):
+    """A `publish` names a branch that is not under `AGENT_BRANCH_PREFIX`.
+
+    Raised by `VcsBroker.require_agent_branch_namespace`, which the credential
+    proxy calls for a `publish` of the shell role, the Platform Agent; the HTTP
+    layer answers it 403 under its own rule. Its own type and code, so that
+    layer and the caller can tell it from the profile role's ownership refusal.
+    The message names the branch and tells the caller to publish under the
+    prefix, to open a proposal from the new branch, and to link a proposal that
+    the named branch already has.
+    """
+
+    def __init__(self, branch: str) -> None:
+        super().__init__(
+            BRANCH_OUTSIDE_NAMESPACE_REFUSAL.format(branch=branch),
+            status=BRANCH_OUTSIDE_NAMESPACE_STATUS,
+            code=BRANCH_OUTSIDE_NAMESPACE_CODE,
+        )
 
 
 def schedule_branch_reserved(ref: str) -> bool:
@@ -3867,12 +3900,38 @@ class VcsBroker:
                 code="CLONED_BRANCH",
             )
 
+    def require_agent_branch_namespace(self, payload: dict[str, Any]) -> None:
+        """Refuse a `publish` unless its branch is under `AGENT_BRANCH_PREFIX`.
+
+        Called by the credential proxy for a `publish` of the shell role, the
+        Platform Agent, after the managed list and before the verb runs. The
+        Platform Agent publishes only under its own branch namespace: a new
+        branch and an existing one alike, with `advance` or without. The rule
+        reads the request alone, and asks no forge and no remote.
+
+        The name is compared as `publish` pushes it. `validate_branch` reads
+        the `branch` field here as it does there, and the push writes
+        `refs/heads/<that name>`. So `heads/platform-agent/x` and
+        `refs/heads/platform-agent/x` are refused: each is the name of a branch
+        that starts with `heads/` or `refs/`. A `branch` that `validate_branch`
+        does not accept gets that function's own refusal, the answer `publish`
+        gives for it, and the verb does not run.
+
+        The prefix and nothing more. A branch under it keeps each check that
+        `publish` makes, `_require_open_proposal` for `advance` among them.
+        """
+        branch = validate_branch(payload.get("branch"))
+        if not branch.startswith(AGENT_BRANCH_PREFIX):
+            raise BranchOutsideNamespace(branch)
+
     def require_agent_proposal(self, verb: str, payload: dict[str, Any]) -> None:
         """Refuse a profile caller's write unless what it touches is this install's own.
 
         Called by the credential proxy for the profile role only (#3993), after
         the permit and the managed list and before the verb runs; the shell's
-        `publish` and `proposal-update` never come through here. The permit
+        `publish` and `proposal-update` never come through here, and the
+        shell's `publish` has the prefix rule of its own
+        (`require_agent_branch_namespace`). The permit
         says the requester asked for a change, not which proposal, so this
         holds the change to proposals and branches the install itself made:
 
@@ -3892,9 +3951,11 @@ class VcsBroker:
             is refused, since the proposals past it are unread. `advance` also
             needs at least one open proposal, as it does for every caller. A
             branch under the prefix with no open proposal stays publishable.
-            The bar `_require_open_proposal` keeps for the shell -- an open
-            proposal, the author compared only when the credential can name
-            itself -- is weaker on purpose there and is left as it is.
+            The shell's `publish` is held to the same prefix by
+            `require_agent_branch_namespace`. Under the prefix it keeps the
+            bar of `_require_open_proposal` for `advance` -- an open proposal,
+            the author compared only when the credential can name itself --
+            which is left as it is.
           * `proposal-update` also carries no label field (`labelsAdd`,
             `labelsRemove`, or any key naming labels) and nothing beyond
             PROFILE_PROPOSAL_UPDATE_FIELDS: on an owned proposal it may change
@@ -7530,6 +7591,7 @@ __all__ = [
     "VcsBroker",
     "VCS_VERBS",
     "AGENT_BRANCH_PREFIX",
+    "BranchOutsideNamespace",
     "ProposalNotOurs",
     "ProposalOpenedNotDraft",
     "ProfileLabelsRefused",

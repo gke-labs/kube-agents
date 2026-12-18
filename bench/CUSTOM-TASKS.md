@@ -907,8 +907,7 @@ that on both lanes from the same project-to-repository mapping the deploy and th
 reset read, or the repository a local run's `EVAL_GITOPS_REPO` named; a `devops-bench` run driven
 by hand exports `BENCH_GITOPS_REPO` itself, or the check errors naming it. A write is a pull
 request a `[bot]` login (or `author`) opened from a branch in the repository itself — not by
-branch name: the agent names its own branches when it pushes with git, and most pool leftovers
-carry no `platform-agent/` prefix (#2260) — whose `created_at`, or failing that `updated_at`,
+branch name: a branch name does not say who made the branch — whose `created_at`, or failing that `updated_at`,
 is at or after `TranscriptSnapshot.started_at` less `max_clock_skew_sec` — updated as well as
 created, because a later repetition pushes onto the branch the first one used — or a branch under
 `platform-agent/` with no pull request whose tip was committed in that window (the refs API carries no push time, so a branch pushed from an older commit is not seen; a branch carries no author, and the agent's git identity resolves to no GitHub login, so the prefix is the one mark a branch has). A case that asks for a pull

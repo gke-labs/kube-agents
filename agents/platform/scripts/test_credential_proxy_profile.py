@@ -2343,6 +2343,11 @@ class ProfileVcsRouteTest(unittest.TestCase):
         vcs.require_agent_proposal = mock.Mock(
             side_effect=lambda verb, payload: vcs_broker.VcsBroker.require_agent_proposal(self.ownership, verb, payload)
         )
+        # The shell role's branch namespace rule runs the real
+        # VcsBroker.require_agent_branch_namespace, which reads the payload alone.
+        vcs.require_agent_branch_namespace = mock.Mock(
+            side_effect=lambda payload: vcs_broker.VcsBroker.require_agent_branch_namespace(self.ownership, payload)
+        )
         self.managed = mock.Mock(return_value=True)
         patcher = mock.patch.object(credential_proxy, "repository_is_managed", self.managed)
         patcher.start()
@@ -3051,34 +3056,181 @@ class ProfileVcsRouteTest(unittest.TestCase):
                 status, body = self.post_with("proposal-create", **fields)
                 self.assert_ownership_refused("proposal-create", status, body)
 
-    # -- the platform agent is unchanged ------------------------------------------
+    # -- the platform agent: its own branch namespace on publish, no other bar -----
 
-    def test_the_shell_is_not_held_to_the_ownership_bar(self):
+    def as_the_shell(self):
         CredentialProxyHandler.authenticator = _StubAuthenticator(
             credential_proxy.Principal(workload="system:serviceaccount:ns:agent", uid="u", role=credential_proxy.CALLER_ROLE_SHELL)
         )
+
+    def shell_post(self, verb, **fields):
+        """(what was sent, status, body) of a shell caller's request: the verb's payload with `fields` over it."""
+        sent = {**self.payload_for(verb), **fields}
+        status, body = self.post(sent, token=None, path=f"/v1/vcs/{verb}")
+        return sent, status, body
+
+    def remote_has_branch(self, exists):
+        """What the stand-in remote answers a `branch-view`: the branch is there, or it is not."""
+        self.routes["branch-view"].return_value = {"branch": {"exists": exists}}
+
+    def assert_namespace_refused(self, branch, status, body):
+        self.assertEqual(403, status, body)
+        self.assertEqual("blocked", body.get("status"), body)
+        self.assertEqual("BRANCH_OUTSIDE_NAMESPACE", body.get("code"), body)
+        self.assertEqual(credential_proxy.RULE_CALLER_VCS_BRANCH_NAMESPACE, body["rule"])
+        self.assertEqual("caller.vcs-branch-namespace", body["rule"])
+        # The text names the branch, and tells the caller where to publish.
+        self.assertIn(branch, body["error"])
+        self.assertIn("Publish the change on a branch under platform-agent/", body["error"])
+        self.routes["publish"].assert_not_called()
+
+    def test_the_shell_publish_to_an_existing_branch_outside_the_namespace_is_refused(self):
+        self.as_the_shell()
+        self.remote_has_branch(True)
+        # release-1.2 carries an open proposal too.
+        self.forge.proposals[8] = _proposal(8, "release-1.2", author="alice")
+        for branch in ("feature/person", "release-1.2", "fix", "platform-agentx/fix", "Platform-Agent/fix"):
+            for advance in (False, True):
+                with self.subTest(branch=branch, advance=advance):
+                    self.reset()
+                    _, status, body = self.shell_post("publish", branch=branch, advance=advance)
+                    self.assert_namespace_refused(branch, status, body)
+
+    def test_the_shell_publish_of_a_new_branch_outside_the_namespace_is_refused(self):
+        self.as_the_shell()
+        self.remote_has_branch(False)
+        for branch in ("feature/new-change", "fix/replicas", "platform-agent", "agent/platform-agent/fix"):
+            with self.subTest(branch=branch):
+                self.reset()
+                _, status, body = self.shell_post("publish", branch=branch)
+                self.assert_namespace_refused(branch, status, body)
+
+    def test_the_shell_publish_is_held_to_the_name_that_the_push_writes(self):
+        # publish pushes refs/heads/<branch> with the name as it came, so each
+        # of these names a branch that starts with `heads/` or `refs/`.
+        self.as_the_shell()
+        for branch in ("heads/platform-agent/x", "refs/heads/platform-agent/x", "refs/heads/platform-agent/fix"):
+            with self.subTest(branch=branch):
+                self.reset()
+                _, status, body = self.shell_post("publish", branch=branch)
+                self.assert_namespace_refused(branch, status, body)
+
+    def test_the_shell_publish_with_no_readable_branch_does_not_reach_the_verb(self):
+        self.as_the_shell()
+        unreadable = {
+            "no branch field": None,
+            "an empty name": "",
+            "a name that is no text": 7,
+            "a list of names": ["platform-agent/fix"],
+            "a name with a character that no branch has": "platform-agent/fix:main",
+            "a name with ..": "platform-agent/../main",
+        }
+        for name, branch in unreadable.items():
+            with self.subTest(case=name):
+                self.reset()
+                sent = {key: value for key, value in self.payload_for("publish").items() if key != "branch"}
+                if branch is not None:
+                    sent["branch"] = branch
+                status, body = self.post(sent, token=None, path="/v1/vcs/publish")
+                # The answer `publish` itself gives for such a name.
+                self.assertEqual(400, status, body)
+                self.assertEqual("branch is not an acceptable branch name", body.get("error"), body)
+                self.routes["publish"].assert_not_called()
+
+    def test_the_namespace_refusal_is_logged_under_its_rule(self):
+        self.as_the_shell()
+        self.shell_post("publish", branch="feature/person")
+        logged = [line for line in self.records if "vcs write refused for a shell caller" in line]
+        self.assertEqual(1, len(logged), self.records)
+        self.assertIn("verb=publish", logged[0])
+        self.assertIn("rule=caller.vcs-branch-namespace", logged[0])
+
+    def test_the_namespace_refusal_redacts_a_branch_name_with_a_credential_shape(self):
+        self.as_the_shell()
+        _, status, body = self.shell_post("publish", branch=_PROFILE_OUTPUT_TOKEN)
+        self.assertEqual(403, status, body)
+        self.assertEqual("BRANCH_OUTSIDE_NAMESPACE", body.get("code"), body)
+        self.assertIn("Publish the change on a branch under platform-agent/", body["error"])
+        for text in [body["error"], *self.records]:
+            self.assertNotIn(_PROFILE_OUTPUT_TOKEN, text)
+        self.routes["publish"].assert_not_called()
+
+    def test_the_managed_list_answers_before_the_namespace_rule(self):
+        self.as_the_shell()
+        self.managed.return_value = False
+        _, status, body = self.shell_post("publish", branch="feature/person")
+        self.assertEqual(403, status, body)
+        self.assertEqual("REPOSITORY_NOT_MANAGED", body["code"])
+        self.assertNotIn("rule", body)
+        CredentialProxyHandler.vcs.require_agent_branch_namespace.assert_not_called()
+        self.routes["publish"].assert_not_called()
+
+    def test_the_shell_publish_runs_under_the_namespace_for_a_new_and_an_existing_branch(self):
+        self.as_the_shell()
+        for exists in (False, True):
+            for branch in ("platform-agent/fix", "platform-agent/new-change", "platform-agent/memory/rec-1"):
+                for advance in (False, True):
+                    with self.subTest(exists=exists, branch=branch, advance=advance):
+                        self.reset()
+                        self.remote_has_branch(exists)
+                        sent, status, body = self.shell_post("publish", branch=branch, advance=advance)
+                        self.assertEqual(200, status, body)
+                        self.routes["publish"].assert_called_once_with(sent)
+        CredentialProxyHandler.vcs.require_agent_proposal.assert_not_called()
+
+    def test_the_shell_publish_with_advance_under_the_namespace_gets_the_verbs_own_answer(self):
+        # The bar for `advance` is the verb's (`_require_open_proposal`): its
+        # refusal is the answer, with its own status and code.
+        self.as_the_shell()
+        self.routes["publish"].side_effect = vcs_broker.WorkspaceError(
+            "no open proposal on this repository has it as its source", status=409, code="CLONED_BRANCH"
+        )
+        sent, status, body = self.shell_post("publish", branch="platform-agent/nothing-open", advance=True)
+        self.assertEqual(409, status, body)
+        self.assertEqual("CLONED_BRANCH", body.get("code"), body)
+        self.assertNotIn("rule", body)
+        self.routes["publish"].assert_called_once_with(sent)
+
+    def test_the_namespace_rule_is_asked_for_publish_alone(self):
+        self.as_the_shell()
+        outside = {"branch": "feature/person", "source": "feature/person"}
+        for verb in sorted(vcs_broker.VCS_VERBS - {"publish", credential_proxy.PROPOSAL_CLAIM_VERB}):
+            with self.subTest(verb=verb):
+                self.reset()
+                sent, status, body = self.shell_post(verb, **outside)
+                self.assertEqual(200, status, body)
+                self.routes[verb].assert_called_once_with(sent)
+        CredentialProxyHandler.vcs.require_agent_branch_namespace.assert_not_called()
+
+    def test_the_shell_is_held_to_no_part_of_the_ownership_bar_but_the_branch_namespace(self):
+        self.as_the_shell()
         self.forge.proposals[8] = _proposal(8, "release-1.2", author="alice")
         self.forge.proposals[9] = _proposal(9, "platform-agent/theirs", author="alice")
         for verb, fields in (
             ("proposal-update", {"number": 8}),
-            ("publish", {"branch": "feature/person"}),
-            ("publish", {"branch": "release-1.2", "advance": True}),
             ("publish", {"branch": "platform-agent/theirs"}),
             ("proposal-create", {"source": "feature/person"}),
             ("proposal-create", {"source": "platform-agent/x", "sourceRepo": "other-owner/infra"}),
             ("proposal-create", {"source": "platform-agent/x", "labels": ["lgtm"]}),
             ("proposal-update", {"number": 8, "labelsAdd": ["lgtm"], "labelsRemove": ["do-not-merge/hold"]}),
             ("proposal-update", {"number": 7, "target": "main"}),
-            ("publish", {"branch": "heads/platform-agent/x"}),
-            ("publish", {"branch": "refs/heads/platform-agent/x"}),
         ):
             with self.subTest(verb=verb, fields=fields):
                 self.reset()
-                sent = {**self.payload_for(verb), **fields}
-                status, body = self.post(sent, token=None, path=f"/v1/vcs/{verb}")
+                sent, status, body = self.shell_post(verb, **fields)
                 self.assertEqual(200, status, body)
                 self.routes[verb].assert_called_once_with(sent)
         CredentialProxyHandler.vcs.require_agent_proposal.assert_not_called()
+
+    def test_the_profile_role_keeps_its_own_bar_and_its_own_refusal(self):
+        for branch in ("feature/person", "heads/platform-agent/x"):
+            with self.subTest(branch=branch):
+                self.reset()
+                status, body = self.post_with("publish", branch=branch)
+                self.assert_ownership_refused("publish", status, body)
+        status, body = self.post_with("publish", branch="platform-agent/new-change")
+        self.assertEqual(200, status, body)
+        CredentialProxyHandler.vcs.require_agent_branch_namespace.assert_not_called()
 
     def test_the_shell_reaches_every_verb_with_no_task_credential(self):
         CredentialProxyHandler.authenticator = _StubAuthenticator(

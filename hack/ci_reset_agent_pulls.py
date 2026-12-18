@@ -19,10 +19,8 @@ clean, which is the guarantee: every repetition starts as the first did.
 What goes, and what stays:
 
 * every open pull request authored by a `[bot]` login from a branch in the
-  repository itself. Not by branch name: the agent names its own branches
-  when it pushes with git from its sandbox, and most leftovers carry no
-  `platform-agent/` prefix. A human's pull request stays open, and so does
-  its branch.
+  repository itself. Not by branch name: a branch name does not say who made
+  the branch. A human's pull request stays open, and so does its branch.
 * a pull request carrying `audit:remediation` is labelled `audit:stale-closed`
   before it is closed. The fleet audit reads an unlabelled close as a human's
   refusal and never re-proposes that fix in that repository (#2228); a label

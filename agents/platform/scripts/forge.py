@@ -107,13 +107,15 @@ MAX_PAGES = 10
 #: The most items one listing reads, in the words the operator warning uses.
 LISTING_CEILING = PAGE_SIZE * MAX_PAGES
 
-#: The branch prefix the agent's own pull requests carry. Only one place writes
-#: it in code — `audit_report.group_branch_for` — and `submit-suggestion`'s
+#: The branch prefix the agent's own pull requests carry. Code writes it in
+#: several places — `audit_report.group_branch_for` among them — and `submit-suggestion`'s
 #: SKILL.md instructs the model to use it, which `submit_suggestion.check_branch`
 #: does not enforce: that function rejects an empty or protected branch name and
-#: nothing else. So this is a convention held up by a prompt, which is exactly
-#: why a prefix alone is not enough to call a pull request the agent's — see
-#: `is_agent_pull_request` for the three checks that actually carry the weight.
+#: nothing else. The broker holds a `publish` of the Platform Agent to the prefix
+#: (`vcs_broker.VcsBroker.require_agent_branch_namespace`). The prefix is a mark
+#: on a branch name and does not say who made the branch, so a prefix alone is
+#: not enough to call a pull request the agent's — see `is_agent_pull_request`
+#: for the three checks that actually carry the weight.
 AGENT_BRANCH_PREFIX = "platform-agent/"
 
 #: A label that opts a pull request out of every sweep, matching the convention

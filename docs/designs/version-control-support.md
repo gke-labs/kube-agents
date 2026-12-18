@@ -588,6 +588,14 @@ protected branch policy is enforced under its own protocol: it refuses with
 HTTP 403 `SECURITY_POLICY_BLOCKED`. The content workspace door
 (`/v1/workspace/*`) was a third write door; it is retired (#4243).
 
+For the `shell` role, the Platform Agent, the broker also holds
+`/v1/vcs/publish` to the install's branch namespace. It refuses a branch whose
+name does not start with `platform-agent/`, a new branch and an existing one
+alike, with `advance` or without (`BRANCH_OUTSIDE_NAMESPACE`, status 403, rule
+`caller.vcs-branch-namespace`). It compares the name as the push writes it, so
+`heads/platform-agent/x` and `refs/heads/platform-agent/x` are refused too. A
+branch under the prefix keeps each check of `publish` above.
+
 The branch a proposal must target is configuration the agent cannot reach.
 A `gitops` or `managed` repository entry names it in `baseBranch`
 ([the declarative surface](#6-the-declarative-surface)). The operator renders
@@ -1156,7 +1164,7 @@ whose name is not UTF-8 and so cannot be asked for; past 4096 entries it carries
 way, with the install's `ceiling`),
 400 `PATH_NOT_FOUND` (a `snapshot` path that names nothing at the ref; the refusal
 carries the `revision` it read), 403 `FORBIDDEN_LABEL` (`decision-override:*` labels are
-reserved for human reviewers), 409 `NOT_FAST_FORWARD`, `BASE_MOVED`, `BRANCH_DIVERGED`,
+reserved for human reviewers) and `BRANCH_OUTSIDE_NAMESPACE`, 409 `NOT_FAST_FORWARD`, `BASE_MOVED`, `BRANCH_DIVERGED`,
 `TARGET_IS_BRANCH`, `CLONED_BRANCH`, `PROTECTED_BRANCH`, `TARGET_NOT_BASE`,
 `BASE_BRANCH_MISSING`, `BRANCH_NOT_OURS`, `OPEN_PROPOSAL`, `BRANCH_MOVED`,
 `NOT_SPENT`, `DELETE_REFUSED`, `DECISION_MEMORY_BLOCKED` and `DECISION_MEMORY_CHECK_FAILED`,
