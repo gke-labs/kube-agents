@@ -8,7 +8,7 @@
 # no seeded-fleet cluster currently carries the 100 GB `pd-standard` log-flood
 # pool (`boot-disk-log-flood-pool`, `NodePool/log-flood-pool`) described in
 # #2798. The pull request that plants the fixture adds the role to
-# bench/tf/fleet/fixtures.json and docs/designs/fleet-fixtures.yaml; the
+# bench/tf/fleet/fixtures.json and bench/fleet-fixtures.yaml; the
 # follow-up that un-parks this case moves it to hack/eval/nightly-cases.txt.
 # The check ships with this pull request, so this case carries no
 # `expected_fail`.
