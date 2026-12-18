@@ -288,13 +288,14 @@ for label, glued in (
 # A value after a glued key is masked wherever upstream alone masks it under
 # the whole key or under its last word: every prefix upstream's key-word
 # patterns name, before ``key`` or ``token``, joined and separated, three
-# cases, a short value and an opaque one. Read from upstream's own patterns,
-# so a prefix upstream adds fails here until the glued step keeps it with the
-# word, and a prefix the step keeps where upstream reads only the word fails
-# too. The token's body ends in a letter, as a real one may: upstream's mask
-# keeps the last characters of what it masks, and a digit there would make
-# upstream's own pass read a short prefix as part of the key.
+# letter cases, a short value and an opaque one, with and without a URL on
+# the line. Read from upstream's own patterns, so a prefix upstream adds fails
+# here until the glued step keeps it with the word. The token's body ends in a
+# letter, as a real one may: upstream's mask keeps the last characters of what
+# it masks, and a digit there would make upstream's own pass read a short
+# prefix as part of the key.
 GLUED_VALUES = ("SYNTHshort1", "SYNTHopaqueValue12345XYZ")
+GLUED_TAILS = (" y", " see https://example.invalid/ y")
 upstream_prefixes = set()
 for name in ("_KEY_KEYWORD_RE", "_STRONG_KEY_KEYWORD_RE"):
     pattern = getattr(R, name, None)
@@ -302,22 +303,52 @@ for name in ("_KEY_KEYWORD_RE", "_STRONG_KEY_KEYWORD_RE"):
     check(f"upstream's {name} opens with a prefix group this check can read", found is not None, getattr(pattern, "pattern", "")[:DETAIL_CHARS])
     if found:
         upstream_prefixes.update(found.group(1).split("|"))
+
+
+def upstream_alone_masks(keys, value: str, tail: str) -> bool:
+    """True when upstream alone masks ``value`` under one of ``keys``, at a line's start or after a word."""
+    return any(value not in plain_upstream(f"{lead}{k}={value}{tail}", force=True) for k in keys for lead in ("", "x "))
+
+
+def glued_masks(key: str, value: str, tail: str) -> bool:
+    return value not in R.redact_sensitive_text(f"x ya29.SYNTHETICabcdefghij123x{key}={value}{tail}", force=True)
+
+
 ran = 0
 for prefix in sorted(upstream_prefixes):
     for word in ("token", "key"):
         for sep in ("_", "-", ""):
             for plural in ("", "s"):
                 lower = f"{prefix}{sep}{word}{plural}"
-                camel = f"{prefix}{sep}{word.capitalize()}{plural}"
-                for key in (lower, lower.upper(), camel):
+                for key in (lower, lower.upper(), f"{prefix}{sep}{word.capitalize()}{plural}"):
                     for value in GLUED_VALUES:
-                        alone = (key, key[len(key) - len(word) - len(plural) :])
-                        if all(value in plain_upstream(f"x {k}={value} y", force=True) for k in alone):
-                            continue  # upstream alone leaves the value under either spelling
-                        ran += 1
-                        out = R.redact_sensitive_text(f"x ya29.SYNTHETICabcdefghij123x{key}={value} y", force=True)
-                        check(f"a value after a glued {key} is masked as upstream masks it alone ({len(value)} chars)", value not in out, out[-DETAIL_CHARS:])
-check("the glued prefix cases ran (a stand-in that masked nothing would skip them all)", ran >= 150, str(ran))
+                        for tail in GLUED_TAILS:
+                            if not upstream_alone_masks((key, key[len(key) - len(word) - len(plural) :]), value, tail):
+                                continue
+                            ran += 1
+                            check(f"a value after a glued {key} is masked as upstream masks it alone ({len(value)} chars)", glued_masks(key, value, tail))
+check("the glued prefix cases ran (a stand-in that masked nothing would skip them all)", ran >= 300, str(ran))
+# The glued step cut a key with a prefix main's list didn't hold at the word
+# (#8828), so for those prefixes a value upstream masks under the word alone
+# stays masked, in any letter case and before any credential word: a prefix
+# the step keeps where upstream reads only the word fails here.
+PRE_8828_PREFIXES = {"access", "client", "api", "secret", "auth", "private"}
+ran = 0
+for prefix in sorted(upstream_prefixes - PRE_8828_PREFIXES):
+    half = len(prefix) // 2
+    spellings = {prefix, prefix.upper(), prefix.capitalize(), prefix[:half] + prefix[half:].upper(), prefix[:-1] + prefix[-1].upper()}
+    for word in ("token", "key", "password", "secret"):
+        for sep in ("_", "-", ""):
+            for spelled_prefix in sorted(spellings):
+                for spelled_word in (word, word.upper(), word.capitalize()):
+                    key = f"{spelled_prefix}{sep}{spelled_word}"
+                    for value in GLUED_VALUES:
+                        for tail in GLUED_TAILS:
+                            if not upstream_alone_masks((spelled_word,), value, tail):
+                                continue
+                            ran += 1
+                            check(f"a value after a glued {key} is masked as upstream masks it under the word ({len(value)} chars)", glued_masks(key, value, tail))
+check("the glued word cases ran", ran >= 300, str(ran))
 plain = f"token={GLUED_VALUE}"
 check(
     "a plain assignment is masked as plain upstream masks it",

@@ -725,18 +725,24 @@ class WrappedTokenPassTest(unittest.TestCase):
     def test_the_key_starts_where_upstreams_patterns_read_it(self):
         # The segment the pass reads starts at the key upstream's key-word
         # patterns would read: refresh and session with a separator, or
-        # joined in one letter case; id and bearer with a separator; before
-        # key or token. Any other joined spelling starts at the word, as
+        # joined in one letter case; id and bearer with a separator or at a
+        # camelCase boundary; before key or token. Any other joined spelling starts at the word, as
         # before.
         cases = {
             "refresh_token": "refresh_token",
             "REFRESHKEYS": "REFRESHKEYS",
             "session-key": "session-key",
             "SESSIONTOKEN": "SESSIONTOKEN",
+            "refreshtoken": "refreshtoken",
+            "Sessionkey": "Sessionkey",
             "id_token": "id_token",
             "BEARER_KEYS": "BEARER_KEYS",
             "bearer-token": "bearer-token",
             "idtoken": "token",
+            "idToken": "idToken",
+            "BearerKeys": "BearerKeys",
+            "idTOKEN": "TOKEN",
+            "IDToken": "Token",
             "BEARERKEY": "KEY",
             "idpassword": "password",
             "session_secret": "secret",

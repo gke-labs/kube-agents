@@ -100,12 +100,14 @@ _SIGN_AFTER_RE = re.compile(r"\s*[=:]")
 #: ``session`` join ``key`` or ``token`` with ``_`` or ``-``, or with no
 #: separator when the prefix's letters are all lower case, all capitals, or
 #: capitalized (upstream's case-sensitive pass reads only a key's trailing
-#: capitals); ``id`` and ``bearer`` join them with ``_`` or ``-``. Any other
-#: spelling keeps the cut at the word. ``verify_credential_redaction.py``
+#: capitals); ``id`` and ``bearer`` join them with ``_`` or ``-``, or with no
+#: separator as a lower-case or capitalized prefix before a capitalized word
+#: (a camelCase boundary upstream reads). Any other spelling keeps the cut at
+#: the word. ``verify_credential_redaction.py``
 #: checks at image build that every prefix upstream's patterns name is kept
 #: wherever upstream masks the whole key.
 _GLUED_KEY_NAME_RE = re.compile(
-    r"(?i)(?:(?:access|client|api|secret|auth|private)[_-]?|(?:refresh|session)[_-](?=(?:token|key)s?$)|(?-i:[Rr]efresh|[Ss]ession|REFRESH|SESSION)(?=(?:token|key)s?$)|(?:id|bearer)[_-](?=(?:token|key)s?$))?"
+    r"(?i)(?:(?:access|client|api|secret|auth|private)[_-]?|(?:refresh|session)[_-](?=(?:token|key)s?$)|(?-i:[Rr]efresh|[Ss]ession|REFRESH|SESSION)(?=(?:token|key)s?$)|(?:id|bearer)[_-](?=(?:token|key)s?$)|(?-i:id|Id|bearer|Bearer)(?=(?-i:Token|Key)s?$))?"
     r"(?:password|passwd|pass|pw|secret|token|key|credential|auth)s?$"
 )
 
