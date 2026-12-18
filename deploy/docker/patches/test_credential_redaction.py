@@ -722,6 +722,33 @@ class WrappedTokenPassTest(unittest.TestCase):
         out = cr.mask_glued_line(f"ya29.{'A' * 200}tokens=v1", lambda t: t, lambda token: "<mask>")
         self.assertEqual("<mask>tokens=v1", out)
 
+    def test_the_key_starts_where_upstreams_patterns_read_it(self):
+        # The segment the pass reads starts at the key upstream's key-word
+        # patterns would read: refresh and session with or without a
+        # separator, id and bearer with one, before key or token; any other
+        # joined spelling starts at the word, as before.
+        cases = {
+            "refresh_token": "refresh_token",
+            "REFRESHKEYS": "REFRESHKEYS",
+            "session-key": "session-key",
+            "SESSIONTOKEN": "SESSIONTOKEN",
+            "id_token": "id_token",
+            "BEARER_KEYS": "BEARER_KEYS",
+            "bearer-token": "bearer-token",
+            "idtoken": "token",
+            "BEARERKEY": "KEY",
+            "idpassword": "password",
+            "session_secret": "secret",
+            "refreshcredential": "credential",
+            "bearer_password": "password",
+            "access_token": "access_token",
+        }
+        for glued, key in cases.items():
+            with self.subTest(glued=glued):
+                seen = []
+                cr.mask_glued_line(f"ya29.{'A' * 40}{glued}=v1", lambda t: seen.append(t) or t, lambda token: "<mask>")
+                self.assertEqual([f"{key}=v1"], seen[1:])
+
     def test_the_wrapper_masks_up_to_the_key_only_on_a_glued_line(self):
         redact = cr.install_wrapped_token_pass(
             lambda text, **_kw: text, lambda: True, no_vault_values, None, self.fake_assignments, lambda token: "<mask>"

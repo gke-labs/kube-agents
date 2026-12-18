@@ -95,9 +95,16 @@ _GCP_TOKEN_AT_START_RE = re.compile(r"(?<![A-Za-z0-9_-])" + GCP_OAUTH_TOKEN_PATT
 #: patterns allow before it (``\s``, Unicode included).
 _SIGN_AFTER_RE = re.compile(r"\s*[=:]")
 #: The credential name word a glued token's match ends with: the words
-#: upstream's assignment patterns key on, plural too, as upstream takes them.
+#: upstream's assignment patterns key on, plural too, as upstream takes them,
+#: with the prefix upstream reads as part of the key. ``refresh`` and
+#: ``session`` join ``key`` or ``token`` with or without a separator, and
+#: ``id`` and ``bearer`` with one, as upstream's patterns accept them; any
+#: other spelling keeps the cut at the word. ``verify_credential_redaction.py``
+#: checks at image build that every prefix upstream's patterns name is kept
+#: wherever upstream masks the whole key.
 _GLUED_KEY_NAME_RE = re.compile(
-    r"(?i)(?:(?:access|client|api|secret|auth|private)[_-]?)?(?:password|passwd|pass|pw|secret|token|key|credential|auth)s?$"
+    r"(?i)(?:(?:access|client|api|secret|auth|private)[_-]?|(?:refresh|session)[_-]?(?=(?:token|key)s?$)|(?:id|bearer)[_-](?=(?:token|key)s?$))?"
+    r"(?:password|passwd|pass|pw|secret|token|key|credential|auth)s?$"
 )
 
 

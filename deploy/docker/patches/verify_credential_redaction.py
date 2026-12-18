@@ -285,6 +285,31 @@ for label, glued in (
 ):
     out = R.redact_sensitive_text(glued, force=True)
     check(f"a value after a key glued to a real-length ya29. token is masked: {label}", GLUED_VALUE not in out, out[-DETAIL_CHARS:])
+# A short value after a glued key is masked wherever upstream alone masks it
+# under that key: every prefix upstream's key-word patterns name, before
+# ``key`` or ``token``, joined and separated, both cases. Read from upstream's
+# own patterns, so a prefix upstream adds fails here until the glued step
+# keeps it with the word.
+SHORT_VALUE = "SYNTHshort1"
+upstream_prefixes = set()
+for name in ("_KEY_KEYWORD_RE", "_STRONG_KEY_KEYWORD_RE"):
+    pattern = getattr(R, name, None)
+    found = re.match(r"\(\?:([a-z|]+)\)", pattern.pattern) if pattern is not None else None
+    check(f"upstream's {name} opens with a prefix group this check can read", found is not None, getattr(pattern, "pattern", "")[:DETAIL_CHARS])
+    if found:
+        upstream_prefixes.update(found.group(1).split("|"))
+ran = 0
+for prefix in sorted(upstream_prefixes):
+    for word in ("token", "key"):
+        for sep in ("_", "-", ""):
+            for plural in ("", "s"):
+                for key in (f"{prefix}{sep}{word}{plural}", f"{prefix}{sep}{word}{plural}".upper()):
+                    if SHORT_VALUE in plain_upstream(f"x {key}={SHORT_VALUE} y", force=True):
+                        continue  # upstream alone leaves this key's short value
+                    ran += 1
+                    out = R.redact_sensitive_text(f"x ya29.SYNTHETICabcdefghij1234{key}={SHORT_VALUE} y", force=True)
+                    check(f"a short value after a glued {key} is masked as upstream masks it alone", SHORT_VALUE not in out, out[-DETAIL_CHARS:])
+check("the glued prefix cases ran (a stand-in that masked nothing would skip them all)", ran >= 60, str(ran))
 plain = f"token={GLUED_VALUE}"
 check(
     "a plain assignment is masked as plain upstream masks it",
