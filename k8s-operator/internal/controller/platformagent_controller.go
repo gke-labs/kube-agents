@@ -6721,7 +6721,7 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 	}
 	r.noteProvisionRetrying(agent, retryingRose, a2a.provisionRetrying)
 	r.noteUsageStatusEcho(ctx, agent, newActiveInterfaces)
-	if !usageEnvScalePruned {
+	if !usageEnvScalePruned && !r.usageStatusPruned(agent) {
 		r.noteUsageEnvScaleEcho(ctx, agent, newRepositoriesCount, newSizingTier, newSizingCappedByQuota)
 	}
 	r.noteBusReplicasEcho(agent, writtenBusReplicas)
