@@ -3448,6 +3448,9 @@ VCS_PROPOSAL_CREATE_PERMIT = "vcs:proposal-create"
 # task credential carries it is also held to a pod read made for that request
 # (PodAddressBinding.check_live).
 VCS_UNATTENDED_WRITE_PERMIT = "vcs:unattended-write"
+# The write permits whose credential is re-checked against a live pod on
+# every request (_require_live_pod_for_write_permit).
+WRITE_PERMITS_NEEDING_A_LIVE_POD = (VCS_UNATTENDED_WRITE_PERMIT, VCS_PROPOSAL_CREATE_PERMIT)
 
 # The profile role's write verbs, each admitted only when the caller's verified
 # task credential carries VCS_PROPOSAL_CREATE_PERMIT. The dispatcher mints that
@@ -21255,28 +21258,30 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             return None
         return self.principal
 
-    def _require_live_pod_for_unattended_write(self, principal: Principal) -> None:
-        """Refuse, with TaskCredentialRefused, an unattended write permit whose pod is not live now.
+    def _require_live_pod_for_write_permit(self, principal: Principal) -> None:
+        """Refuse, with TaskCredentialRefused, a write permit whose pod is not live now.
 
-        Only for a task credential carrying VCS_UNATTENDED_WRITE_PERMIT: its
+        Only for a task credential carrying a write permit
+        (VCS_UNATTENDED_WRITE_PERMIT or VCS_PROPOSAL_CREATE_PERMIT): its
         caller's pod is read again for this request (PodAddressBinding.check_live),
         and a pod that is gone, stopped, terminating, another pod, or unreadable
         refuses the request. With no pod binding to read through, the permit is
         refused. Every other credential is untouched.
         """
         task = self.principal.task if self.principal is not None else None
-        if task is None or VCS_UNATTENDED_WRITE_PERMIT not in (getattr(task, "permits", None) or ()):
+        permits = getattr(task, "permits", None) or ()
+        if task is None or not any(p in permits for p in WRITE_PERMITS_NEEDING_A_LIVE_POD):
             return
         jti = getattr(task, "jti", "")
         binding = getattr(self.authenticator, "pod_binding", None)
         if binding is None:
             raise TaskCredentialRefused(
-                f"the unattended write permit needs the caller's pod read, and this broker binds no pod (jti {jti})"
+                f"a write permit needs the caller's pod read, and this broker binds no pod (jti {jti})"
             )
         try:
             binding.check_live(principal, self._peer_address())
         except AuthenticationError as exc:
-            raise TaskCredentialRefused(f"the unattended write permit needs a live pod: {exc} (jti {jti})") from exc
+            raise TaskCredentialRefused(f"a write permit needs a live pod: {exc} (jti {jti})") from exc
 
     def _peer_address(self) -> str | None:
         """The address of the connection's peer, for PodAddressBinding; None when unknown.
@@ -21337,7 +21342,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 self.principal = gate.admit(principal, token, carry_schedule_claims=True)
             else:
                 self.principal = gate.admit(principal, token)
-            self._require_live_pod_for_unattended_write(principal)
+            self._require_live_pod_for_write_permit(principal)
         except TaskCredentialRefused as exc:
             LOGGER.warning(
                 "refused a task credential path=%s principal=%s pod=%s reason=%s",

@@ -32,6 +32,9 @@ POD_READ_FAILS = HTTPStatus.INTERNAL_SERVER_ERROR.value
 REQUEST_TIMEOUT_SECONDS = 10
 CACHE_SECONDS = credential_proxy.POD_ADDRESS_CACHE_SECONDS
 PERMIT = profile_tests.CASES["the unattended permit, a builtin schedule trigger with a stream"]
+# The confirmed-change permit (vcs:proposal-create) is held to a live pod the
+# same way.
+PROPOSAL_PERMIT = profile_tests.CASES["a permit"]
 NO_PERMIT = profile_tests.VALID
 
 
@@ -121,6 +124,32 @@ class UnattendedPermitLivePodTest(unittest.TestCase):
 
     def test_the_spelling_is_task_credentials(self):
         self.assertEqual(task_credential.PERMIT_VCS_UNATTENDED_WRITE, credential_proxy.VCS_UNATTENDED_WRITE_PERMIT)
+        self.assertEqual(task_credential.PERMIT_VCS_PROPOSAL_CREATE, credential_proxy.VCS_PROPOSAL_CREATE_PERMIT)
+        self.assertEqual(
+            {task_credential.PERMIT_VCS_UNATTENDED_WRITE, task_credential.PERMIT_VCS_PROPOSAL_CREATE},
+            set(credential_proxy.WRITE_PERMITS_NEEDING_A_LIVE_POD),
+        )
+
+    def test_the_proposal_permit_is_held_to_a_live_pod_too(self):
+        self.assertIn(task_credential.PERMIT_VCS_PROPOSAL_CREATE, PROPOSAL_PERMIT["claims"]["permits"])
+        reads = self.warm(PROPOSAL_PERMIT)
+        self.assertEqual(2, reads, "the binding's read, then the permit's own")
+        for pod_read, reason in (
+            (self.pod(terminating=True), "is terminating"),
+            (self.pod("Succeeded"), "has stopped"),
+            (POD_GONE, "does not exist"),
+        ):
+            with self.subTest(reason=reason):
+                calls = len(self.executor.calls)
+                status, log = self.call(pod_read, PROPOSAL_PERMIT)
+                self.assertEqual(HTTPStatus.FORBIDDEN, status, log)
+                self.assertIn("a write permit needs a live pod", log)
+                self.assertIn(reason, log)
+                self.assertEqual(calls, len(self.executor.calls), "a refused call reached the executor")
+        self.authenticator.pod_binding = None
+        status, log = self.call(self.pod(), PROPOSAL_PERMIT)
+        self.assertEqual(HTTPStatus.FORBIDDEN, status, log)
+        self.assertIn("this broker binds no pod", log)
 
     def test_a_running_pod_admits_the_permit_with_a_read_of_its_own(self):
         reads = self.warm()
@@ -145,7 +174,7 @@ class UnattendedPermitLivePodTest(unittest.TestCase):
                 calls = len(self.executor.calls)
                 status, log = self.call(pod_read)
                 self.assertEqual(HTTPStatus.FORBIDDEN, status, log)
-                self.assertIn("the unattended write permit needs a live pod", log)
+                self.assertIn("a write permit needs a live pod", log)
                 self.assertIn(reason, log)
                 self.assertEqual(reads + 1, len(self.api.requests), "the permit's own read, the binding's cached")
                 self.assertEqual(calls, len(self.executor.calls), "a refused call reached the executor")
