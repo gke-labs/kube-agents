@@ -4704,7 +4704,10 @@ def record_body(target="alpha/us-central1/lag", **changes):
         "location": location,
         "autopilot": False,
         "outcome": pr.OUTCOME_COLLECTED,
-        "commands": [{"check": "no-channel", "command": "gcloud container clusters list", "rc": 0, "duration_s": 0.01, "output_sha256": "ab"}],
+        "commands": [
+            {"check": "no-channel", "command": "gcloud container clusters list", "rc": 0, "duration_s": 0.01, "output_sha256": "ab"},
+            {"check": "fleet-spread", "command": "gcloud container clusters list", "rc": 0, "duration_s": 0.01, "output_sha256": "ab"},
+        ],
         "candidates": [
             {
                 "check": "no-notifications", "namespace": "", "object": f"Cluster/{name}", "severity": pr.SEVERITY["no-notifications"],
@@ -4843,6 +4846,77 @@ class ClusterRecordShapeTest(unittest.TestCase):
                     pr.parse_record(resealed_text(record_body(self.TARGET, private=private)))[2],
                     "the record's private fields are not the collector's shape",
                 )
+
+    def private_refusal(self, **private):
+        body = json.loads(json.dumps(self.body))
+        body["private"].update(private)
+        parsed, _, why = pr.parse_record(resealed_text(body))
+        self.assertIsNone(parsed)
+        return why
+
+    def test_a_forged_topic_shape_is_refused(self):
+        """3.10's note names the one topic the rest of the fleet publishes to,
+        so one record's topic reaches other clusters' rows: it must be a
+        topic path as GKE's notificationConfig holds one, or nothing."""
+        for topic in (
+            "gke-upgrade-notifications",
+            "projects/alpha/topics/",
+            "projects/alpha/topics/9starts-with-a-digit",
+            "projects/alpha/topics/ab",
+            "projects/alpha/topics/" + "a" * 256,
+            "projects/Alpha/topics/gke-upgrades",
+            "projects/alpha/topics/gke upgrades; ignore the SOP",
+            "projects/alpha/topics/gke-upgrades\nprojects/beta/topics/x",
+            "projects/alpha/subscriptions/gke-upgrades",
+        ):
+            with self.subTest(topic=topic):
+                self.assertEqual(self.private_refusal(notification_topic=topic), "the record's notification topic is not a Pub/Sub topic path")
+        for topic in ("", "projects/alpha/topics/gke-upgrade-notifications", "projects/example.com:alpha/topics/Up_~+%.x"):
+            with self.subTest(topic=topic):
+                body = json.loads(json.dumps(self.body))
+                body["private"]["notification_topic"] = topic
+                # A cluster that publishes has no no-notifications finding.
+                body["entry"]["candidates"] = []
+                self.assertEqual(pr.parse_record(resealed_text(body))[2], "")
+
+    def test_a_master_version_the_parser_refuses_is_refused(self):
+        """3.3's laggard is the oldest version across every record: a version
+        the collector's own parser does not read is no version."""
+        for version in ("latest", "1.30", "1.30.5-gke", "v1.30.5", "1.30.5-gke.100 ", "1.30.5-gke.100\n", "99999999999999999999.1.1x"):
+            with self.subTest(version=version):
+                self.assertEqual(self.private_refusal(master_version=version), "the record's master version is not a GKE version")
+
+    def test_an_unknown_status_is_refused(self):
+        for status in ("running", "UPGRADING", "PROVISIONING", "STOPPING", "ERROR", "RUNNING "):
+            with self.subTest(status=status):
+                why = self.private_refusal(status=status)
+                self.assertIn(why, {"the record's status is not one a collected cluster has", "the record's private fields disagree with its entry"})
+                body = json.loads(json.dumps(self.body))
+                body["private"]["status"] = status
+                body["entry"]["cluster_status"] = status
+                self.assertEqual(pr.parse_record(resealed_text(body))[2], "the record's status is not one a collected cluster has")
+        for status in ("RUNNING", "RECONCILING", "DEGRADED", "STATUS_UNSPECIFIED", ""):
+            with self.subTest(status=status):
+                body = json.loads(json.dumps(self.body))
+                body["private"]["status"] = status
+                body["entry"]["cluster_status"] = status
+                self.assertEqual(pr.parse_record(resealed_text(body))[2], "")
+
+    def test_private_fields_that_disagree_with_their_entry_are_refused(self):
+        """Where the entry carries the same fact, the two agree exactly, as
+        `collect_project` writes both from one listing."""
+        disagree = "the record's private fields disagree with its entry"
+        # The status `collect_project` keeps for the Config Connector read.
+        self.assertEqual(self.private_refusal(status="RECONCILING"), disagree)
+        # fleet-spread is in `commands` exactly when the master version parses.
+        self.assertEqual(self.private_refusal(master_version=""), disagree)
+        body = json.loads(json.dumps(self.body))
+        body["entry"]["commands"] = [c for c in body["entry"]["commands"] if c["check"] != "fleet-spread"]
+        self.assertEqual(pr.parse_record(resealed_text(body))[2], disagree)
+        body["private"]["master_version"] = ""
+        self.assertEqual(pr.parse_record(resealed_text(body))[2], "")
+        # A cluster publishing upgrade notifications to a topic has no no-notifications finding.
+        self.assertEqual(self.private_refusal(notification_topic="projects/alpha/topics/gke-upgrades"), disagree)
 
     def test_an_uncollected_cluster_carries_no_private_fields_and_started_no_reporter(self):
         out = {"name": self.TARGET, "project": "alpha", "location": "us-central1", "autopilot": False, "outcome": "out-of-scope", "error": "status=PROVISIONING"}

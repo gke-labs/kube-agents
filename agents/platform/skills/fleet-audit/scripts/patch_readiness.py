@@ -3328,6 +3328,16 @@ RECORD_ENTRY_KEYS = frozenset({
     "checks_unevaluated", DIAGNOSIS_INSIGHT_NOTES_KEY, kcc_health.CLUSTER_STATUS_FIELD, kcc_health.ADDON_FIELD, *RECORD_KCC_FIELDS,
 })
 RECORD_NOT_COLLECTED_ENTRY_KEYS = frozenset({"name", "project", "location", "autopilot", "outcome", "error"})
+# One record's private fields reach other clusters' rows (3.3's laggard,
+# 3.10's fleet topic), so each is held to the shape `collect_project` writes
+# it in, not only to its type. The statuses a collected cluster can carry:
+# GKE's enum less the ones `out_of_scope_reason` rules out.
+RECORD_PRIVATE_STATUSES = frozenset({"", "STATUS_UNSPECIFIED", "RUNNING", "RECONCILING", "DEGRADED"})
+# `notification_topic` is `notificationConfig.pubsub.topic` as GKE returns it:
+# `projects/<project>/topics/<topic>`, the project as RECORD_TARGET holds one,
+# the topic id as Pub/Sub's naming rules allow it (a letter, then 2 to 254 of
+# letters, digits and `-_.~+%`).
+RECORD_TOPIC = re.compile(rf"\Aprojects/(?:[a-z0-9.-]+:)?{_RECORD_LABEL}/topics/[A-Za-z][A-Za-z0-9\-_.~+%]{{2,254}}\Z")
 RECORD_KCC_REASONS = (kcc_health.READ_BY_FLAG, kcc_health.READ_IN_FLIGHT)
 
 
@@ -3483,6 +3493,31 @@ def _private_problem(private: object, collected: bool, name: str) -> str:
         return "the record's private fields are not text"
     if private["bare_name"] != name:
         return "the record's private fields are not its cluster's"
+    version = private["master_version"]
+    if version and (parse_version(version) is None or not VERSION_RE.fullmatch(version)):
+        return "the record's master version is not a GKE version"
+    if private["status"] not in RECORD_PRIVATE_STATUSES:
+        return "the record's status is not one a collected cluster has"
+    topic = private["notification_topic"]
+    if topic and not RECORD_TOPIC.match(topic):
+        return "the record's notification topic is not a Pub/Sub topic path"
+    return ""
+
+
+def _private_disagreement(private: dict, entry: dict) -> str:
+    """Why a collected record's private fields contradict its own entry, or "".
+    `collect_project` writes both from one listing, so where the entry holds
+    the same fact they agree exactly: the status it keeps for the Config
+    Connector read, `fleet-spread` in `commands` exactly when the master
+    version parses, and no `no-notifications` finding on a cluster that
+    publishes upgrade notifications to a topic."""
+    disagree = "the record's private fields disagree with its entry"
+    if entry.get(kcc_health.CLUSTER_STATUS_FIELD, "") != private["status"]:
+        return disagree
+    if any(c.get("check") == "fleet-spread" for c in entry["commands"]) != bool(private["master_version"]):
+        return disagree
+    if private["notification_topic"] and any(c.get("check") == "no-notifications" for c in entry["candidates"]):
+        return disagree
     return ""
 
 
@@ -3509,6 +3544,8 @@ def _record_shape_problem(body: dict, claimed: str) -> str:
         return problem
     collected = isinstance(entry, dict) and entry.get("outcome") == OUTCOME_COLLECTED
     if problem := _private_problem(body["private"], collected, name):
+        return problem
+    if collected and (problem := _private_disagreement(body["private"], entry)):
         return problem
     if body["reporter_started"] and not collected:
         return "the record says a reporter started for a cluster it did not collect"
