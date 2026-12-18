@@ -164,8 +164,9 @@ TELEMETRY_PROMETHEUS = "prometheus-scrape"
 TELEMETRY_NONE = "none"
 OTLP_ENV_PREFIX = "OTEL_EXPORTER_OTLP"
 PROMETHEUS_SCRAPE_ANNOTATION = "prometheus.io/scrape"
-# The environment variable a static service-account key file is handed in by.
-STATIC_KEY_ENV = "GOOGLE_APPLICATION_CREDENTIALS"
+# The variable a workload's container hands a static service-account key file
+# in by: a name this collector looks for in pod specs, never one it reads.
+STATIC_KEY_VARIABLE = "GOOGLE_APPLICATION_CREDENTIALS"
 AUTOSCALING_OFF = "off"
 AUTOSCALING_FORMAT = "{min}-{max}"
 # The SOP step each read answers, named in its gap.
@@ -281,7 +282,7 @@ def _added_capabilities(workload: dict) -> list[str]:
 
 def _uses_static_key(workload: dict) -> bool:
     return any(
-        isinstance(env, dict) and env.get("name") == STATIC_KEY_ENV
+        isinstance(env, dict) and env.get("name") == STATIC_KEY_VARIABLE
         for c in _containers(workload)
         for env in c.get("env") or []
     )
@@ -354,7 +355,7 @@ def static_key_findings(workloads: list[dict]) -> list[dict]:
             continue
         out.append(dict(_finding(
             CHECK_STATIC_SA_KEY, SEVERITY_HIGH, AREA_SECURITY, ns, meta.get("name", ""),
-            f"{w.get('kind')} {ns}/{meta.get('name', '')} reaches Google Cloud APIs with a static key file ({STATIC_KEY_ENV})",
+            f"{w.get('kind')} {ns}/{meta.get('name', '')} reaches Google Cloud APIs with a static key file ({STATIC_KEY_VARIABLE})",
             "Use Workload Identity: annotate the Kubernetes ServiceAccount with iam.gke.io/gcp-service-account",
         ), kind=w.get("kind", "")))
     return out
