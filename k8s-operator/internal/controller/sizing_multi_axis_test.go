@@ -12,6 +12,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -814,4 +815,158 @@ func TestSameTierAutopilotUpgradePreflightWhenDesiredDiffers(t *testing.T) {
 		t.Fatalf("get shell after release: %v", err)
 	}
 	assertQuantity(t, sizedContainer(gotSH.Spec.Template, shellSandboxContainerName).Resources.Requests, corev1.ResourceMemory, shellSandboxMediumAutopilotMemoryRequest)
+}
+
+// TestSameTierAutopilotUpgradePreflightOnRollback reaches the two rollback
+// branches of resolveSizingTier (a refused step and a stalled surge) on an
+// Autopilot install whose gateway and shell still carry the requests the
+// previous operator rendered. The latch rolls back from fleet to medium, and
+// the namespace quota has no room for medium's Autopilot rows, so each branch
+// has to run the same-tier upgrade preflight and hold the two workloads at the
+// requests they run at.
+func TestSameTierAutopilotUpgradePreflightOnRollback(t *testing.T) {
+	t.Parallel()
+	const quotaName = "platform-baseline-quota"
+	now := time.Date(2026, 12, 17, 18, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name string
+		// arrange drives the pass into the row's rollback and returns the
+		// objects that do it; proxy is the credential proxy Deployment at the
+		// fleet tier's Autopilot render.
+		arrange    func(agent *agentv1alpha1.PlatformAgent, proxy *appsv1.Deployment) []client.Object
+		wantReason string
+		// wantInMessage is part of the rollback's own message, which the
+		// condition carries on this pass.
+		wantInMessage string
+	}{
+		{
+			name: "refused step",
+			arrange: func(agent *agentv1alpha1.PlatformAgent, proxy *appsv1.Deployment) []client.Object {
+				asked := renderedCredentialProxyResourcesAt(agent.Spec.Deployment, true, sizingTierFleet).Requests[corev1.ResourceMemory]
+				refusedByQuota(proxy, credentialProxyName(agent)+"-7d9f8b6c4", quotaName, asked.String())
+				return nil
+			},
+			wantReason:    sizingCappedByQuotaReason,
+			wantInMessage: "exceeded quota: " + quotaName,
+		},
+		{
+			name: "stalled surge",
+			arrange: func(agent *agentv1alpha1.PlatformAgent, _ *appsv1.Deployment) []client.Object {
+				agent.Status.Sizing = &agentv1alpha1.SizingStatus{
+					ActiveTier:  sizingProfileFleet,
+					DesiredTier: sizingProfileFleet,
+					Trigger:     sizingTriggerClusterCount,
+				}
+				since := metav1.NewTime(now.Add(-sizingSurgePendingTimeout - time.Second))
+				brokerPod := func(suffix, latched string) *corev1.Pod {
+					at := sizingAgent(sizingProfileAuto, latched, nil, nil)
+					return &corev1.Pod{
+						ObjectMeta: metav1.ObjectMeta{
+							Name:      credentialProxyName(agent) + suffix,
+							Namespace: agent.Namespace,
+							Labels:    credentialProxySelector(agent),
+						},
+						Spec: *buildCredentialProxyDeploymentForPlugins(at, "pol", nil, allBrokerCallersOwned, credentialProxyProfileConfig{}, true).Spec.Template.Spec.DeepCopy(),
+					}
+				}
+				active := brokerPod("-medium-active", sizingProfileMedium)
+				active.CreationTimestamp = metav1.NewTime(now.Add(-time.Hour))
+				active.Status = corev1.PodStatus{Phase: corev1.PodRunning}
+				pending := brokerPod("-fleet-surge", sizingProfileFleet)
+				pending.CreationTimestamp = since
+				pending.Status = corev1.PodStatus{
+					Phase: corev1.PodPending,
+					Conditions: []corev1.PodCondition{{
+						Type:               corev1.PodScheduled,
+						Status:             corev1.ConditionFalse,
+						Reason:             string(corev1.PodReasonUnschedulable),
+						Message:            "0/3 nodes are available: Insufficient memory",
+						LastTransitionTime: since,
+					}},
+				}
+				return []client.Object{active, pending}
+			},
+			wantReason:    sizingCappedByCapacityReason,
+			wantInMessage: "-fleet-surge",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			agent := sizingAgent(sizingProfileAuto, sizingProfileFleet, ptr.To[int64](25), nil)
+			agent.UID = "uid-upgrade-rollback"
+			agent.Spec.Harness.Experimental = &agentv1alpha1.ExperimentalSpec{
+				ShellSandbox: &agentv1alpha1.ShellSandboxSpec{Enabled: ptr.To(true)},
+			}
+
+			// The gateway and shell as the previous operator rendered them on
+			// Autopilot: the small row's requests (150m/384Mi, 200m/512Mi).
+			gw := buildDeployment(agent, "cfg", "fb", "set", "pol", nil, renderOptions{autopilot: false})
+			sh := buildShellSandboxStatefulSetFor(agent, shellSandboxAuthorizedKeysSecretName(agent), credentialProxySandboxURL(agent), "set", false)
+			proxy := sizedWorkloadsOn(agent, sizingTierFleet, true)[0].(*appsv1.Deployment)
+			// 1Gi free; medium's Autopilot rows add 3200Mi to the two workloads.
+			quota := sizingQuota(quotaName, "10Gi", "9Gi")
+			objs := append([]client.Object{agent, gw, sh, proxy, quota}, tc.arrange(agent, proxy)...)
+
+			scheme := setupScheme()
+			cl := fake.NewClientBuilder().
+				WithScheme(scheme).
+				WithObjects(objs...).
+				WithStatusSubresource(agent).
+				WithInterceptorFuncs(fakeServerSideApplyInterceptors()).
+				Build()
+			r := &PlatformAgentReconciler{
+				Client:            cl,
+				APIReader:         cl,
+				Scheme:            scheme,
+				Recorder:          record.NewFakeRecorder(8),
+				OperatorNamespace: agent.Namespace,
+				autopilot:         true,
+				autopilotResolved: true,
+				nowFn:             func() time.Time { return now },
+			}
+
+			if err := r.resolveSizingTier(context.Background(), agent); err != nil {
+				t.Fatalf("resolveSizingTier: %v", err)
+			}
+			if agent.Status.EffectiveSizingTier != sizingProfileMedium {
+				t.Fatalf("EffectiveSizingTier = %q, want %q: the pass did not roll back", agent.Status.EffectiveSizingTier, sizingProfileMedium)
+			}
+			cond := meta.FindStatusCondition(agent.Status.Conditions, sizingCappedByQuotaConditionType)
+			if cond == nil || cond.Status != metav1.ConditionTrue || cond.Reason != tc.wantReason || !strings.Contains(cond.Message, tc.wantInMessage) {
+				t.Fatalf("SizingCappedByQuota = %+v, want True (%s) naming %q: the pass did not take this row's rollback branch", cond, tc.wantReason, tc.wantInMessage)
+			}
+			// Errorf, so the renders below are checked whatever the flag says.
+			if !r.isSizingUpgradeHeld(agent) {
+				t.Errorf("isSizingUpgradeHeld = false after the rollback to medium, want true while the quota is short")
+			}
+
+			if err := r.reconcileWorkload(context.Background(), agent, "cfg", "fb", "set", "pol", nil, "", true); err != nil {
+				t.Fatalf("reconcileWorkload: %v", err)
+			}
+			if err := r.reconcileShellSandbox(context.Background(), agent, "set"); err != nil {
+				t.Fatalf("reconcileShellSandbox: %v", err)
+			}
+			gotGW := &appsv1.Deployment{}
+			if err := cl.Get(context.Background(), client.ObjectKeyFromObject(gw), gotGW); err != nil {
+				t.Fatalf("get gateway: %v", err)
+			}
+			aa := sizedContainer(gotGW.Spec.Template, agentAPIAuthContainerName)
+			if aa == nil {
+				t.Fatalf("agent-api-auth container missing")
+			}
+			assertQuantity(t, aa.Resources.Requests, corev1.ResourceCPU, agentAPIAuthCPURequest)
+			assertQuantity(t, aa.Resources.Requests, corev1.ResourceMemory, agentAPIAuthMemoryRequest)
+			gotSH := &appsv1.StatefulSet{}
+			if err := cl.Get(context.Background(), client.ObjectKeyFromObject(sh), gotSH); err != nil {
+				t.Fatalf("get shell: %v", err)
+			}
+			sc := sizedContainer(gotSH.Spec.Template, shellSandboxContainerName)
+			if sc == nil {
+				t.Fatalf("shell container missing")
+			}
+			assertQuantity(t, sc.Resources.Requests, corev1.ResourceCPU, shellSandboxCPURequest)
+			assertQuantity(t, sc.Resources.Requests, corev1.ResourceMemory, shellSandboxMemoryRequest)
+		})
+	}
 }
