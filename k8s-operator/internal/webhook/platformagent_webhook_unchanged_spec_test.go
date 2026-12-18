@@ -5,8 +5,10 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/utils/ptr"
@@ -244,9 +246,11 @@ func TestTheOperatorsFinalizerAddPassesAdmissionOverARefusedEntry(t *testing.T) 
 	}
 }
 
-// The one-PlatformAgent-per-cluster rule reads cluster state, which the render
-// does not hold, so a second agent's unchanged-spec update is still refused.
-func TestASecondAgentsUnchangedSpecUpdateIsStillRefused(t *testing.T) {
+// A second agent's update that leaves the spec as stored is admitted, with
+// a warning: the operator names the other agents on the SinglePlatformAgent
+// condition, and refusing the update would stop the agent's reconcile before
+// it writes it. A change to the spec, and a create, are still refused.
+func TestASecondAgentsUnchangedSpecUpdateIsAdmitted(t *testing.T) {
 	ctx := context.Background()
 	scheme := runtime.NewScheme()
 	if err := agentv1alpha1.AddToScheme(scheme); err != nil {
@@ -259,7 +263,97 @@ func TestASecondAgentsUnchangedSpecUpdateIsStillRefused(t *testing.T) {
 	val := &PlatformAgentCustomValidator{Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(first, second).Build()}
 	incoming := defaulted(t, second)
 	incoming.Finalizers = []string{"kubeagents.x-k8s.io/finalizer"}
-	if _, err := val.ValidateUpdate(ctx, second, incoming); err == nil || !strings.Contains(err.Error(), "only one PlatformAgent") {
-		t.Fatalf("a second agent's unchanged-spec update: err = %v, want the one-per-cluster refusal", err)
+	warnings, err := val.ValidateUpdate(ctx, second, incoming)
+	if err != nil {
+		t.Fatalf("a second agent's unchanged-spec update: %v, want admitted", err)
+	}
+	if !slices.ContainsFunc(warnings, func(w string) bool {
+		return strings.Contains(w, "only one PlatformAgent is allowed per cluster") && strings.Contains(w, "SinglePlatformAgent")
+	}) {
+		t.Fatalf("admitted without the warning naming the rule and the condition: %q", warnings)
+	}
+
+	changed := defaulted(t, second)
+	changed.Spec.Deployment.Image = "example.com/other"
+	if _, err := val.ValidateUpdate(ctx, second, changed); err == nil || !strings.Contains(err.Error(), "only one PlatformAgent") {
+		t.Fatalf("a second agent's spec change: err = %v, want the one-per-cluster refusal", err)
+	}
+	third := gatewayVolumesTestAgent(&agentv1alpha1.DeploymentSpec{})
+	third.Name = "third"
+	if _, err := val.ValidateCreate(ctx, defaulted(t, third)); err == nil || !strings.Contains(err.Error(), "only one PlatformAgent") {
+		t.Fatalf("a third agent's create: err = %v, want the one-per-cluster refusal", err)
+	}
+}
+
+// Only the rule's own refusal is admitted: another refusal with an empty
+// field path, or the same words on a field, still refuses.
+func TestOnlyTheOnePerClusterRefusalIsRecognised(t *testing.T) {
+	e := onePlatformAgentPerCluster()
+	if !isOnePlatformAgentPerCluster(metav1.StatusCause{Type: metav1.CauseType(e.Type), Field: e.Field, Message: e.ErrorBody()}) {
+		t.Fatal("the rule's own refusal is not recognised")
+	}
+	for name, c := range map[string]metav1.StatusCause{
+		"another refusal at the root": {Type: metav1.CauseType(e.Type), Field: e.Field, Message: "Forbidden: something else"},
+		"the same words on a field":   {Type: metav1.CauseType(e.Type), Field: "spec", Message: e.ErrorBody()},
+		"another type":                {Type: metav1.CauseTypeFieldValueInvalid, Field: e.Field, Message: e.ErrorBody()},
+	} {
+		if isOnePlatformAgentPerCluster(c) {
+			t.Errorf("%s is recognised as the one-per-cluster refusal", name)
+		}
+	}
+}
+
+// A second agent stored while admission didn't run takes the operator's
+// finalizer add once it runs. Before, that update was refused and every pass
+// ended there. The fake client runs this webhook on each Update, defaulter
+// first, as the API server does; the envtest beside it
+// (TestASecondStoredAgentReconcilesAndNamesTheFirstEnvtest) also
+// reads the condition the next pass writes, which needs a real API server.
+func TestASecondAgentStoredPastAdmissionTakesItsFinalizer(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	if err := clientgoscheme.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := agentv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	first := gatewayVolumesTestAgent(&agentv1alpha1.DeploymentSpec{})
+	first.Name, first.Namespace = "first", "ns-first"
+	first.CreationTimestamp = metav1.NewTime(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+	second := gatewayVolumesTestAgent(&agentv1alpha1.DeploymentSpec{})
+	second.Name, second.Namespace = "second", "ns-second"
+	second.CreationTimestamp = metav1.NewTime(time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC))
+	second.Spec.Harness = &agentv1alpha1.HarnessSpec{ProjectID: "p", Location: "l", ClusterName: "c"}
+	var refused []error
+	val := &PlatformAgentCustomValidator{}
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(first, second).WithStatusSubresource(&agentv1alpha1.PlatformAgent{}).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+				if incoming, ok := obj.(*agentv1alpha1.PlatformAgent); ok {
+					current := &agentv1alpha1.PlatformAgent{}
+					if err := c.Get(ctx, client.ObjectKeyFromObject(incoming), current); err != nil {
+						return err
+					}
+					val.Client = c
+					if _, err := val.ValidateUpdate(ctx, current, defaulted(t, incoming)); err != nil {
+						refused = append(refused, err)
+						return err
+					}
+				}
+				return c.Update(ctx, obj, opts...)
+			},
+		}).Build()
+	r := &controller.PlatformAgentReconciler{Client: cl, APIReader: cl, Scheme: scheme}
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(second)}
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatalf("the pass that adds the finalizer: %v (admission refusals: %v)", err, refused)
+	}
+	got := &agentv1alpha1.PlatformAgent{}
+	if err := cl.Get(ctx, req.NamespacedName, got); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(got.Finalizers, "kubeagents.x-k8s.io/finalizer") {
+		t.Fatalf("finalizers %v: the operator's finalizer is missing", got.Finalizers)
 	}
 }

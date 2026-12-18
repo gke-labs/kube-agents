@@ -235,6 +235,17 @@ type AgentScheduleSpec struct {
 	// +optional
 	Skills []string `json:"skills,omitempty"`
 
+	// Writes are the write families the PlatformAgent's
+	// spec.schedules.unattendedWrites opts this schedule into, cut to the
+	// families its built-in takes. The operator copies them here so that the
+	// schedule shows them; nothing reads them to give a permit. Only a
+	// built-in schedule, one the PlatformAgent renders, may carry them: any
+	// other schedule that does is not accepted, and never runs.
+	// +kubebuilder:validation:MaxItems=4
+	// +listType=set
+	// +optional
+	Writes []AgentScheduleWriteFamily `json:"writes,omitempty"`
+
 	// Delivery is where each run's report goes. Omitted, it is the home
 	// channel (chat).
 	// +kubebuilder:default={}
