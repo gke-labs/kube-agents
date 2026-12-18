@@ -286,6 +286,45 @@ _DENIED_MARKERS = ("PERMISSION_DENIED", "403", "does not have permission", "Perm
 _CREATE_DENIED_MARKERS = ("PERMISSION_DENIED", "code=403", "does not have permission")
 _API_DISABLED_MARKERS = ("SERVICE_DISABLED", "accessNotConfigured", "API has not been used",
                          "is not enabled", "has not been enabled")
+# gcloud's words for a `clusters list` some locations did not answer (#10388): it still exits
+# 0 and lists the clusters it reached, and warns on stderr, "The following zones did not
+# respond: us-central1-b, us-east1. List results may be incomplete." (regions are named in
+# the same list). The fleet-audit collectors read the same marker (fleet_drift.py's
+# ZONE_TIMEOUT_MARKER). The relay's answer carries the API's own `missingZones` instead.
+ZONE_TIMEOUT_MARKER = "did not respond"
+# A GKE location in that warning: a region (us-east1) or a zone (us-central1-b).
+_LOCATION_IN_WARNING = re.compile(r"\b[a-z][a-z0-9]*(?:-[a-z0-9]+)+\b")
+
+
+class ClusterListing(tuple):
+    """One project's `clusters list` answer. It unpacks as (clusters, outcome), the shape every
+    caller reads, and says whether the listing is complete beside that (#10388).
+
+    `missing_locations` is None for a listing every location answered, and otherwise the
+    locations that did not, sorted: empty when gcloud said some did not respond but named none
+    this could read. The clusters of an incomplete listing are real, so it stays `ok`; only a
+    cluster absent from it is unknown, not absent.
+    """
+
+    def __new__(cls, clusters, outcome, missing_locations=None):
+        listing = super().__new__(cls, (clusters, outcome))
+        listing.missing_locations = None if missing_locations is None else tuple(sorted(set(missing_locations)))
+        return listing
+
+    def __getnewargs__(self):
+        return (self[0], self[1], self.missing_locations)
+
+
+def _missing_locations(stderr: str | None) -> tuple[str, ...] | None:
+    """The locations gcloud's stderr says did not answer, or None when it says none failed."""
+    lines = [line for line in (stderr or "").splitlines() if ZONE_TIMEOUT_MARKER in line]
+    if not lines:
+        return None
+    named: set[str] = set()
+    for line in lines:
+        _, _, after = line.partition(ZONE_TIMEOUT_MARKER)
+        named.update(_LOCATION_IN_WARNING.findall(after.split("List results")[0]))
+    return tuple(sorted(named))
 # The runner the scope lookups' gcloud goes through (`_run`). None is `sandbox_exec.run`, the
 # reconcile's own route through the shell sandbox. The scope publisher (scope_publisher.py), a
 # Job with no sandbox, sets its broker runner here before its first lookup. Read at call time,
@@ -626,10 +665,13 @@ def _check_relay_batch(rows: list) -> None:
 
 
 def _read_list(project: str, row) -> tuple[list | None, str]:
-    """A relayed `clusters.list` answer in `_list_project`'s shape."""
+    """A relayed `clusters.list` answer in `_list_project`'s shape; the API's `missingZones`
+    says which locations did not answer."""
     row = _check_relay_answer(row)
     if row.get("status") == 200 and isinstance(row.get("clusters"), list):
-        return [(project, name, location) for name, location in row["clusters"]], OUTCOME_OK
+        missing = [z for z in row.get("missingZones") or [] if isinstance(z, str)]
+        return ClusterListing([(project, name, location) for name, location in row["clusters"]], OUTCOME_OK,
+                              missing or None)
     if not row.get("status"):
         log(f"listing clusters in {project} got no HTTP answer ({OUTCOME_UNREACHABLE}; skipping create for it "
             f"this run): {json.dumps(row.get('error') or {})[:LOG_ROW_PREVIEW_CHARS]}")
@@ -726,7 +768,9 @@ def _list_project(project: str, timeout: float = LIST_TIMEOUT_SECONDS) -> tuple[
     an empty list and is indistinguishable from "this project has no clusters".
 
     (None, outcome) means the list could not be read; ([], "ok") means the project
-    genuinely has no clusters. The caller degrades identically either way — PRUNE
+    genuinely has no clusters. A read answers a `ClusterListing`, whose `missing_locations`
+    names the locations gcloud's stderr said did not respond on an exit 0 (#10388): the
+    clusters it lists are real, and a cluster in a silent location is simply not on it. The caller degrades identically either way — PRUNE
     reads this list only as proof that a cluster exists, and deletes only on a
     NotFound from the cluster's own lookup (`_read_get` through the relay,
     `_cluster_exists` on the gcloud fallback), so a bad list can never delete anything — but
@@ -755,7 +799,7 @@ def _list_project(project: str, timeout: float = LIST_TIMEOUT_SECONDS) -> tuple[
         parts = line.split()
         if len(parts) >= 2:
             out.append((project, parts[0], parts[1]))
-    return out, OUTCOME_OK
+    return ClusterListing(out, OUTCOME_OK, _missing_locations(r.stderr))
 
 
 def _empty_scope() -> dict:
@@ -1918,6 +1962,13 @@ def reconcile(dry_run: bool = False) -> dict:
             cluster_counts[project] = None
             continue
         cluster_counts[project] = len(listed)
+        # An incomplete listing (#10388) still creates for the clusters that came back; a
+        # cluster in a location that did not answer gets its profile on a later run that lists it.
+        missing = getattr(listings[project], "missing_locations", None)
+        if missing is not None:
+            log(f"listing clusters in {project} is incomplete: "
+                f"{', '.join(missing) or 'some locations'} did not respond; creating for the "
+                f"{len(listed)} cluster(s) it returned, none for clusters there this run.")
         # The roster is reconciled only once the management project itself has listed:
         # a run that could not name it, or could not read it, hands the gate a roster
         # missing the one cluster every install has, which is what exit 3 exists to

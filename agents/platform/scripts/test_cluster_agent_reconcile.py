@@ -424,6 +424,74 @@ class AllClustersTest(unittest.TestCase):
         self.assertTrue(logged.called)
 
 
+class IncompleteListingTest(unittest.TestCase):
+    """gcloud exits 0 on a `clusters list` some locations did not answer, lists the clusters
+    it reached, and says which locations were silent on stderr (#10388). The warning text is
+    the one the fleet-audit collectors' fixtures carry (fleet_drift's ZONE_TIMEOUT_MARKER)."""
+
+    ONE_ZONE = "WARNING: The following zones did not respond: us-central1-b. List results may be incomplete.\n"
+    SEVERAL = ("WARNING: The following zones did not respond: "
+               "[us-central1-a, us-central1-b]. List results may be incomplete.\n")
+    REGION = "WARNING: The following zones did not respond: us-east1, europe-west1-c. List results may be incomplete.\n"
+
+    def _listed(self, stderr, stdout="a us-central1-a\nb europe-west1\n"):
+        done = subprocess.CompletedProcess([], 0, stdout=stdout, stderr=stderr)
+        with mock.patch.object(rec.subprocess, "run", return_value=done):
+            return rec._list_project("p")
+
+    def test_the_zone_warning_on_exit_zero_is_an_incomplete_listing_with_its_locations(self):
+        for stderr, missing in ((self.ONE_ZONE, ("us-central1-b",)),
+                                (self.SEVERAL, ("us-central1-a", "us-central1-b")),
+                                (self.REGION, ("europe-west1-c", "us-east1"))):
+            with self.subTest(stderr=stderr):
+                listing = self._listed(stderr)
+                clusters, outcome = listing
+                # The clusters that did answer are kept, and the project still listed.
+                self.assertEqual([("p", "a", "us-central1-a"), ("p", "b", "europe-west1")], clusters)
+                self.assertEqual(rec.OUTCOME_OK, outcome)
+                self.assertEqual(missing, listing.missing_locations)
+
+    def test_a_warning_that_names_no_location_is_still_incomplete(self):
+        listing = self._listed("WARNING: zone did not respond\n")
+        self.assertEqual((), listing.missing_locations)
+
+    def test_an_unrelated_warning_or_none_is_a_complete_listing(self):
+        for stderr in ("", None, "WARNING: Accessing a Kubernetes Engine cluster requires the kubernetes "
+                       "commandline client [kubectl].\n"):
+            with self.subTest(stderr=stderr):
+                self.assertIsNone(self._listed(stderr).missing_locations)
+
+    def test_the_relays_missing_zones_is_an_incomplete_listing(self):
+        row = {"status": 200, "clusters": [["a", "us-central1-a"]], "missingZones": ["us-central1-f", "us-central1-b"]}
+        listing = rec._read_list("p", row)
+        self.assertEqual(([("p", "a", "us-central1-a")], rec.OUTCOME_OK), listing)
+        self.assertEqual(("us-central1-b", "us-central1-f"), listing.missing_locations)
+        for row in ({"status": 200, "clusters": [], "missingZones": []}, {"status": 200, "clusters": []}):
+            with self.subTest(row=row):
+                self.assertIsNone(rec._read_list("p", row).missing_locations)
+
+    def test_the_create_pass_creates_what_came_back_and_logs_the_silent_locations(self):
+        created: list = []
+        logged: list = []
+        listing = rec.ClusterListing([("p", "alpha", "us-central1-a")], rec.OUTCOME_OK, ["us-central1-b"])
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        with mock.patch.dict(os.environ, {"HERMES_HOME": tmp}), \
+             mock.patch.object(rec, "list_profiles", return_value=[]), \
+             mock.patch.object(rec, "_project_source", return_value=("p", True)), \
+             mock.patch.object(rec, "_list_project", return_value=listing), \
+             mock.patch.object(rec, "create_profile",
+                               side_effect=lambda pr, c, l: created.append((pr, c, l)) or f"cluster-{c}"), \
+             mock.patch.object(rec, "log", side_effect=logged.append):
+            report = rec.reconcile(dry_run=False)
+        self.assertEqual([("p", "alpha", "us-central1-a")], created)
+        self.assertTrue(report["create_pass_ran"])
+        self.assertEqual(rec.OUTCOME_OK, report["projects"]["p"])
+        silent = [line for line in logged if "us-central1-b" in line]
+        self.assertEqual(1, len(silent), logged)
+        self.assertIn("did not respond", silent[0])
+
+
 class CreatePassSignalTest(unittest.TestCase):
     """`create_pass_ran` is the only honest answer to "is the roster reconciled?".
 
