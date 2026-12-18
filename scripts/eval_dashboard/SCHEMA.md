@@ -226,7 +226,8 @@ from the report: […]`, `… absent from <surface>: […]`), with the quoted
       quoted by a verifier, still counts. Other verifiers' expectation wording
       is not covered by that parsing. When a producer marks what a case wrote,
       the storm read first replaces the rep's `case_spans` (below) with a word no
-      storm pattern matches; the label parsing still applies to the rest.
+      storm pattern matches or overlaps at either end, so wording never runs across
+      it; the label parsing still applies to the rest.
     - `reason` — the free text after the first space-padded `--` separator
       (later separators belong to the reason — fail reasons contain the
       delimiter themselves), with the trailing `[OutcomeScore=…]` metrics
