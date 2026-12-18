@@ -609,6 +609,19 @@ class TaskEndCheckTest(unittest.TestCase):
         self.executor.calls.clear()
         self.assert_ended(*self.kubectl(PERMIT))
 
+    def test_a_refusal_while_the_process_catches_up_is_for_that_request_only(self):
+        # During start-up the process refuses (not caught up yet). Nothing is
+        # remembered: the same credential is admitted on retry once the process
+        # answers ok.
+        self.revocations.answer = (403, b'{"ok":false,"reason":"the dispatcher has not been heard for long enough"}')
+        self.assert_ended(*self.kubectl(PERMIT))
+        self.revocations.answer = (200, b'{"ok":true}')
+        self.executor.calls.clear()
+        status, body = self.kubectl(PERMIT)
+        self.assertEqual(200, status, body)
+        self.assertEqual(1, len(self.executor.calls))
+        self.assertEqual(2, len(self.revocations.requests))
+
     def test_a_credential_without_a_permit_is_never_checked(self):
         # The same answer and executor call with the check off and on, and
         # with nothing listening: no permit, no socket call.
