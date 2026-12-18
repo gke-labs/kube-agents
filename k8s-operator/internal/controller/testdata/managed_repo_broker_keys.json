@@ -261,6 +261,13 @@
       "key": ""
     },
     {
+      "name": "github digit before the scheme",
+      "githubHost": "",
+      "type": "github",
+      "url": "1http://github.com/test-org/infra",
+      "key": ""
+    },
+    {
       "name": "github bracketed host",
       "githubHost": "",
       "type": "github",
@@ -377,6 +384,13 @@
       "githubHost": "ghe.example.com",
       "type": "github",
       "url": "https://ghe.example.com/github.com/infra",
+      "key": ""
+    },
+    {
+      "name": "github enterprise owner named www.github.com is skipped",
+      "githubHost": "ghe.example.com",
+      "type": "github",
+      "url": "https://ghe.example.com/www.github.com/infra",
       "key": ""
     },
     {
@@ -604,6 +618,20 @@
       "type": "github",
       "url": "https://github.com/test-org/infra\u0001",
       "key": ""
+    },
+    {
+      "name": "github separator control characters around the url",
+      "githubHost": "",
+      "type": "github",
+      "url": "\u001ehttps://github.com/test-org/infra\u001f",
+      "key": "github:github.com/test-org/infra"
+    },
+    {
+      "name": "github separator control characters around the bare owner/name",
+      "githubHost": "",
+      "type": "github",
+      "url": "\u001ctest-org/infra\u001d",
+      "key": "github:github.com/test-org/infra"
     },
     {
       "name": "github enterprise control character before the url",

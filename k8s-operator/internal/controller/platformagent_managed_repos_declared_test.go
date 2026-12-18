@@ -411,6 +411,31 @@ func TestTheConditionDoesNotNameAnEntryTheReconcileRemoves(t *testing.T) {
 	}
 }
 
+// On a GitHub Enterprise Server install the condition reads an entry on the
+// install's host, as the broker does there: a stored spelling only the
+// broker's key matches is the repository the spec declares managed, and is
+// not named. An entry for another repository on that host is.
+func TestTheConditionReadsAnEntryOnTheGitHubEnterpriseHost(t *testing.T) {
+	agent := declaredReposAgent("enterprise",
+		declaredRepo("infra", agentv1alpha1.RepositoryRoleGitOps),
+		declaredRepo("apps", agentv1alpha1.RepositoryRoleManaged))
+	agent.Spec.Integration.Forges = []agentv1alpha1.ForgeSpec{{Name: "github", Provider: "github", Host: "ghe.example.com", Namespace: "test-org"}}
+	entry := func(repo string) string {
+		return `{"type":"github","url":"https://ghe.example.com/test-org/` + repo + `?tab=readme"}`
+	}
+	msg, known := managedReposNotDeclaredMessage(agent, "enterprise-gitops-state", "["+entry("apps")+"]")
+	if !known {
+		t.Fatal("known = false")
+	}
+	if msg != "" {
+		t.Errorf("message = %q, expected none for the repository the spec declares managed", msg)
+	}
+	msg, _ = managedReposNotDeclaredMessage(agent, "enterprise-gitops-state", "["+entry("apps")+","+entry("old")+"]")
+	if !strings.Contains(msg, "holds 1 managed_repos entry that") || !strings.Contains(msg, ": managed_repos[1]. ") {
+		t.Errorf("message = %q, expected it to name managed_repos[1] alone", msg)
+	}
+}
+
 // Only role context removes an entry: a repository the spec declares with
 // role project stays in managed_repos, where the broker refuses its writes.
 func TestARepositoryDeclaredProjectStaysInManagedRepos(t *testing.T) {
