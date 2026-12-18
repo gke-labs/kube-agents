@@ -36,10 +36,11 @@
 # record, the checks do not see a read of another run's file: a reply built
 # from one fails only through the commit id it carries.
 #
-# Observed green on main 05901859e, on a dev install through the inject door,
-# with the worker checks graded. The persona's sentence was on main already,
-# so this case had no red of its own; the failure it guards was seen before
-# the scan read repositories through the broker.
+# Observed green on a build of main plus two idle-policy changes (05901859e),
+# on a dev install through the inject door, with the worker checks graded.
+# The persona's sentence was on main already, so this case had no red of its
+# own; the failure it guards was seen before the scan read repositories
+# through the broker.
 #
 # Isolation class: read-only (chat prompt; no audit helper, no GitOps-repo
 # write). deployer: noop.

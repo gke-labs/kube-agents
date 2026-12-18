@@ -2569,8 +2569,7 @@
 # on demand and the case plants nothing. The reply must report the repository
 # as not read and give no commit for it. The worker checks (the scan ran on
 # that repository, no local copy) grade on a record that carries the workers'
-# entries. Green on main from its first run: the persona's sentence was there
-# already.
+# entries. Expected green on main: the persona's sentence is there already.
 ./tasks/upgrades-api-deprecation-unreadable-repo/task.yaml
 
 # Catalogue entry 23 through the readiness report's control-plane-upgrade-history
