@@ -1155,7 +1155,8 @@ Terraform apply itself, so a full upgrade it stops has already applied the new r
   stops when an image is missing and those workloads cannot be read.
 
   Copy the images to the registry first (`make mirror-images` copies a release to a mirror), or
-  point `REGISTRY_PREFIX` at the registry that holds them.
+  point `REGISTRY_PREFIX` at the registry that holds them. The operator and harness modes keep the
+  install's registry, so there that takes a full upgrade.
   `--plan` warns instead, and says so again after the plan. A missing image that the install does
   not name is a warning. So is a registry the run cannot ask: it reads GHCR without a login,
   Artifact Registry with your `gcloud` login, and no other registry. `--skip-image-check` turns

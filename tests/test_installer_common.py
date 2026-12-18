@@ -7687,6 +7687,11 @@ class TargetImageCheckTest(unittest.TestCase):
             {"spec": {"image": f"{_PREFIX}/platform-agent:1.2.2"}},
             {"spec": {"image": f"{_PREFIX}/k8s-operator:1.2.2"}},
             {"spec": {"image": f"{_PREFIX}/a2a-worker@sha256:abc"}},
+            # Not references, though each carries an image's name after a parent
+            # segment and before a colon: a URL, a path list and a status message.
+            {"spec": {"env": [{"value": "https://example.com/github-token-minter:8080"},
+                              {"value": "/opt/github-token-minter:/usr/bin"}]},
+             "status": {"message": "dial unix /run/github-token-minter: connect: no such file"}},
         ]
     }
 
@@ -7749,6 +7754,16 @@ class TargetImageCheckTest(unittest.TestCase):
         self.assertIn("--skip-image-check", proc.stdout)
         self.assertNotIn("platform-agent:", proc.stdout)
 
+    def test_the_refusal_names_the_registry_setting_the_mode_reads(self):
+        statuses = self._all("present", **{"k8s-operator": "absent"})
+        proc = self._run(statuses)
+        self.assertIn("or set REGISTRY_PREFIX to the registry that holds them.", proc.stdout, proc.stderr)
+        # A retag keeps the registry the install serves from: REGISTRY_PREFIX alone changes nothing there.
+        proc = self._run(statuses, mode="refuse served")
+        self.assertIn("rc=1", proc.stdout, proc.stderr)
+        self.assertNotIn("or set REGISTRY_PREFIX", proc.stdout)
+        self.assertIn("upgrade with --upgrade-mode=full and REGISTRY_PREFIX set to it.", proc.stdout)
+
     def test_a_partial_set_the_install_does_not_name_warns_and_goes_on(self):
         proc = self._run(self._all("present", **{"github-token-minter": "absent"}))
         self.assertIn("rc=0", proc.stdout, proc.stderr)
@@ -7766,9 +7781,17 @@ class TargetImageCheckTest(unittest.TestCase):
 
     def test_a_url_or_a_path_that_carries_the_name_is_not_a_reference(self):
         cases = {
-            'x/web-console:1': True, 'x/web-console@sha256:ab': True, 'host:5000/web-console:1': True,
+            '"image": "x/web-console:1"': True, '"x/web-console@sha256:ab"': True, '"host:5000/web-console:1"': True,
+            '"ghcr.io/gke-labs/kube-agents/web-console:1.2.3@sha256:ab"': True,
             '"http://web-console:8080"': False, '"/web-console"': False, '"/var/lib/web-console"': False,
-            'x/web-console-next:1': False, 'x/my-web-console:1': False,
+            '"x/web-console-next:1"': False, '"x/my-web-console:1"': False,
+            # A parent segment before the name and a colon after it, in a value that is not a reference.
+            '"https://example.com/web-console:8080"': False, '"value": "/opt/web-console:/usr/bin"': False,
+            '"/var/lib/web-console:ro"': False, '"message": "dial unix /run/web-console: connect: no such file"': False,
+            '"pulling x/web-console:1 failed"': False, '"--from=x/web-console:1/bin"': False,
+            # What is left: a value that is not an image but has a reference's whole shape counts as one.
+            # The error goes one way: the check refuses or warns for it, and never passes a missing image.
+            '"value": "example.com/web-console:8080"': True,
         }
         for text, referenced in cases.items():
             with self.subTest(text=text):

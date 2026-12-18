@@ -592,12 +592,14 @@ readonly IMAGE_CHECK_CUSTOM_KINDS="platformagents.kubeagents.x-k8s.io agentprofi
 readonly IMAGE_CHECK_KUBECTL_TIMEOUT="30s"
 # upgrade.sh's flag that turns the check off, named in the refusal.
 readonly IMAGE_CHECK_SKIP_FLAG="--skip-image-check"
-# What surrounds an image name inside a reference. Before its slash comes the
-# registry or repository path, so not another slash or a colon (a URL's host)
-# and not the opening quote (a file path). After the name comes a tag or a
-# digest.
-readonly IMAGE_CHECK_NAME_START='[^/:"]/'
-readonly IMAGE_CHECK_NAME_END='[:@]'
+# What surrounds an image name in a reference, which is one whole quoted
+# value in kubectl's JSON. Before the name: a registry host, an optional port
+# and any repository path. After it: a tag, a digest, or both. A URL (a
+# scheme), a file path (a leading slash), a path list or a message (a slash
+# or a space after the colon) does not fit, though it carries the name.
+readonly IMAGE_CHECK_REFERENCE_START='"[A-Za-z0-9][A-Za-z0-9.-]*(:[0-9]+)?(/[A-Za-z0-9._-]+)*/'
+readonly IMAGE_CHECK_DIGEST='@[A-Za-z0-9]+:[a-f0-9]+'
+readonly IMAGE_CHECK_REFERENCE_END="(:[A-Za-z0-9_][A-Za-z0-9_.-]*(${IMAGE_CHECK_DIGEST})?|${IMAGE_CHECK_DIGEST})\""
 # The indent of a reference in the lists the check prints.
 readonly IMAGE_CHECK_LIST_INDENT="    "
 # Bounds on each registry request, in seconds, so a registry that does not
@@ -611,6 +613,9 @@ readonly RUNNING_IMAGE_JSONPATH_FORMAT='{.spec.template.spec.containers[?(@.name
 readonly KUBE_AGENTS_OPERATOR_CONTAINER="manager"
 # The upgrade mode that moves the operator image and leaves the agent's.
 readonly IMAGE_CHECK_OPERATOR_MODE="operator"
+# Says the registry asked is the one the running install pulls from, which an
+# operator or harness upgrade keeps whatever REGISTRY_PREFIX holds.
+readonly IMAGE_CHECK_REGISTRY_SERVED="served"
 
 # Suffix appended when deriving Google Chat Pub/Sub subscription name from a custom topic (#1397).
 readonly CHAT_SUBSCRIPTION_SUFFIX="-sub"
@@ -4991,9 +4996,14 @@ TARGET_IMAGE_CHECK_SUMMARY=""
 # move only some images: which ones follow which tag is the operator's rule,
 # and a copy of it here could pass an image the run does move.
 # Arguments: $1 = target tree, $2 = registry prefix, $3 = tag,
-#            $4 = the install's namespace, $5 = mode (refuse, the default, or warn)
+#            $4 = the install's namespace, $5 = mode (refuse, the default, or warn),
+#            $6 = "served" when $2 was read off the running install
 check_target_images_exist() {
   local repo_dir="$1" prefix="${2%/}" tag="$3" namespace="$4" mode="${5:-$IMAGE_CHECK_MODE_REFUSE}"
+  local other_registry_advice="set REGISTRY_PREFIX to the registry that holds them"
+  if [ "${6:-}" = "$IMAGE_CHECK_REGISTRY_SERVED" ]; then
+    other_registry_advice="to move the install to a registry that holds them, upgrade with --upgrade-mode=full and REGISTRY_PREFIX set to it"
+  fi
   local names="" statuses="" references="" name status
   local absent="" absent_used="" absent_unused="" no_reply="" no_reply_used="" asked="false" references_read="true"
   TARGET_IMAGE_CHECK_SUMMARY=""
@@ -5084,17 +5094,17 @@ check_target_images_exist() {
   fi
   print_error "Refusing to upgrade: ${TARGET_IMAGE_CHECK_SUMMARY%:*}:"
   target_image_lines "$prefix" "$tag" "$absent"
-  print_info "Nothing was changed. Build or copy the images to ${prefix} at ${tag} (make mirror-images copies a release), or set REGISTRY_PREFIX to the registry that holds them. To upgrade without this check, pass ${IMAGE_CHECK_SKIP_FLAG}."
+  print_info "Nothing was changed. Build or copy the images to ${prefix} at ${tag} (make mirror-images copies a release), or ${other_registry_advice}. To upgrade without this check, pass ${IMAGE_CHECK_SKIP_FLAG}."
   return 1
 }
 
 # Whether the install's references ($2, live_image_references) name the image
-# $1: the name as the last path segment of a reference, closed by a tag or a
-# digest, so a2a-worker is not read into a2a-worker-next, nor proxy into
-# kube-proxy, and a URL or a mount path that carries the name is not a
-# reference.
+# $1: a quoted value that is an image reference and nothing else, with the
+# name as its last path segment, so a2a-worker is not read into
+# a2a-worker-next, nor proxy into kube-proxy, and a URL, a file path or a
+# message that carries the name is not a reference.
 target_image_is_referenced() {
-  grep -Eq "${IMAGE_CHECK_NAME_START}${1}${IMAGE_CHECK_NAME_END}" <<<"$2"
+  grep -Eq "${IMAGE_CHECK_REFERENCE_START}${1}${IMAGE_CHECK_REFERENCE_END}" <<<"$2"
 }
 
 # One full image reference per line, for a reader to copy.

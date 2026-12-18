@@ -2448,15 +2448,20 @@ main() {
   if [ "$PARAM_SKIP_IMAGE_CHECK" = "true" ]; then
     print_warning "--skip-image-check: not asking the registry whether it holds the images at ${PARAM_IMAGE_TAG}."
   elif declare -F check_target_images_exist >/dev/null; then
-    local image_check_registry="${REGISTRY_PREFIX:-$DEFAULT_REGISTRY_PREFIX}" image_check_mode="$IMAGE_CHECK_MODE_REFUSE"
+    local image_check_registry="${REGISTRY_PREFIX:-$DEFAULT_REGISTRY_PREFIX}" image_check_mode="$IMAGE_CHECK_MODE_REFUSE" image_check_source=""
     if [ "$PARAM_PLAN" = "true" ]; then
       image_check_mode="$IMAGE_CHECK_MODE_WARN"
     elif [ "$PARAM_UPGRADE_MODE" != "full" ]; then
       local served_registry=""
       served_registry="$(running_image_registry "$target_namespace" "$PARAM_UPGRADE_MODE")"
-      image_check_registry="${served_registry:-$image_check_registry}"
+      # A retag keeps the install's registry, so the refusal must not point at
+      # REGISTRY_PREFIX: the check is told whose registry it asks.
+      if [ -n "$served_registry" ]; then
+        image_check_registry="$served_registry"
+        image_check_source="${IMAGE_CHECK_REGISTRY_SERVED:-}"
+      fi
     fi
-    check_target_images_exist "$repo_dir" "$image_check_registry" "$PARAM_IMAGE_TAG" "$target_namespace" "$image_check_mode" || exit 1
+    check_target_images_exist "$repo_dir" "$image_check_registry" "$PARAM_IMAGE_TAG" "$target_namespace" "$image_check_mode" ${image_check_source:+"$image_check_source"} || exit 1
   fi
 
   if [ "$PARAM_PLAN" = "true" ]; then

@@ -4950,7 +4950,8 @@ class TargetImageCheckWiringTest(unittest.TestCase):
         for mode in ("operator", "harness"):
             with self.subTest(mode=mode):
                 proc = self._run(mode=mode, check="passes", registry_prefix="mirror.example.com/x")
-                self.assertIn("CHECK /tree served.example.com/kube-agents 1.2.3 kube-agents refuse\n", proc.stdout, proc.stderr)
+                # "served": the refusal then does not send the reader to REGISTRY_PREFIX, which a retag ignores.
+                self.assertIn("CHECK /tree served.example.com/kube-agents 1.2.3 kube-agents refuse served\n", proc.stdout, proc.stderr)
                 # The mode goes with the question: operator mode reads the operator Deployment.
                 self.assertIn(f"ASKED_SERVED kube-agents {mode}\n", proc.stderr)
         # An install whose registry cannot be read falls back to the configuration's.
