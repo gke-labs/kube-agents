@@ -21,3 +21,7 @@
 # The drift canary's case (#8845): green on a held twin on main's build with
 # the lane on.
 ./tasks/fleet-drift-canary-votes-over-child-records/task.yaml
+# The onboarding canary's case (#5623, #10424): its children's sealed records
+# merged, a child's finding stored, nothing delivered. Not run on the lane yet:
+# #10424's leased-lane runs record its red on main and its greens.
+./tasks/onboarding-canary-merges-sealed-child-records/task.yaml

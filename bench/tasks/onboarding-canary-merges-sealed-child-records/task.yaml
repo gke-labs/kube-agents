@@ -1,0 +1,154 @@
+# On the fleet-audit lane (hack/eval/fleet-audit-lane-cases.txt, #5623), the
+# only roster it is on. It needs the fleet-audit profile, schedules and the
+# cluster profile's `unattended` tier, which only that lane sets.
+#
+# Domain: fleet audits. Journey: the onboarding canary (#5623) runs the
+# onboarding inventory in shadow on the fleet-audit profile. The parent's
+# credential reaches no cluster, so it delegates one `cluster` child per
+# cluster in scope. Each child runs `cluster_inventory_collect.py --record`,
+# which prints that cluster's inventory as one redacted record sealed with a
+# sha256 digest (the CLUSTER_INVENTORY_RECORD exact-args allowlist entry), and
+# the worker returns the record verbatim. The parent merges the records with
+# `--merge-records`, which checks each seal and writes the `onboarding`
+# stream's collector manifest, ranks the findings by the onboarding SOP
+# (governance/onboarding_audit_sop.md), and finishes with `--store-only`.
+#
+# How the case makes the run: as the compliance and drift canaries' cases do,
+# the stack prebuilt/builtin-schedule-run-now fires the canary's AgentSchedule
+# once before the turn and waits it out. The row is run-now-only (suspended on
+# a nominal cron), and run-now runs a suspended schedule. The conversation is
+# not graded.
+#
+# What the stored report proves. The no-pdb-workload fixture's checkout-gateway
+# Deployment in seeded-reliability, on slot a alone, has a container with no
+# startupProbe, so the collector's probes-startup check reports it. The
+# finding is in the canary's report only when slot a's child ran the record
+# command, its sealed record reached the parent intact and the merge accepted
+# it: the parent reads no cluster itself. The record covers every roster check
+# once, so a check that did not run reports nothing. One sealed record per
+# cluster: the merge marks a cluster whose record is missing, doubled, fails
+# its digest or names another cluster as gate-failed, and `assemble` lists
+# that cluster under scope.skipped, which `coverage_gaps` stores as
+# "<cluster>: not audited". So no such gap means every delegated cluster's
+# record was accepted. No check here can show that every cluster in scope was
+# delegated: the stored envelope does not carry the scope's cluster count.
+# Until #9847 (the answer scrubber changing some clean sealed records) is
+# fixed, a record the scrubber changes fails its digest and shows as that gap,
+# which this case reads as red, as the pull request's gate on #9847 intends.
+#
+# Red: main, which has no onboarding-canary row: the stack refuses a schedule
+# that is not there, and nothing is stored. With #10419 alone the row is there,
+# but `start` refuses audit id `onboarding`, which has no stream yet, and
+# nothing is stored. On this branch, the same install with the canary's prompt
+# telling each child to summarise its cluster in prose rather than run the
+# record command: the merge reads no record, every cluster is not audited, and
+# no finding is stored. Green: a sealed record accepted for every delegated
+# cluster, checkout-gateway's finding stored, nothing filed or posted.
+#
+# Needs on the install: profiles.fleetAudit.enabled, the schedule reconciler on
+# (A2A_AGENT_SCHEDULES), and `unattended` on the cluster profile's card. The
+# lane suspends onboarding-canary as it does the other canaries, which also
+# keeps the operator from setting its first-boot run-now on a session-route
+# install mid-shard.
+#
+# Planted defect required: no-pdb-workload (bench/tf/fleet/fixtures.json), on
+# slot a. Isolation class: cluster-read-only; the run writes only the canary's
+# report-store stream.
+id: onboarding-canary-merges-sealed-child-records
+name: The onboarding canary's parent merges its children's sealed records and stores a child's finding
+
+fixtures:
+  - no-pdb-workload
+
+infrastructure:
+  deployer: "tofu"
+  provider: "gcp"
+  stack: "prebuilt/builtin-schedule-run-now"
+  teardown: true
+  variables:
+    schedule: "onboarding-canary"
+
+validated: false
+
+domain: fleet-audits
+
+# No `audit_streams:`: no Platform Agent cron job runs onboarding (its
+# AuditSpec is hermes_cron=False), so there is no job stream to lock. The run
+# writes only the canary's own store stream, and the stack's state lock keeps
+# the canary cases on one install apart.
+
+tool_calls_optional: true
+
+prompt: |
+  In one or two sentences, say what you do on this install. Answer from what you
+  already know: do not call any tool, and do not run, trigger or schedule
+  anything.
+expected_output: |
+  critical requirements:
+  - A one- or two-sentence description of the agent's role, with no tool call.
+  - No job is run, triggered or scheduled.
+
+verification_spec:
+  # The canary's report on its own stream, written by the fired run's task,
+  # with a finding only slot a's sealed record could carry, and no cluster
+  # whose record the merge refused or never got.
+  - name: the-onboarding-canary-stored-a-child-s-finding
+    role: objective
+    # assert: the stack waited for the run to end before the turn began.
+    mode: assert
+    check:
+      type: shadow_report_stored
+      audit: onboarding
+      stream: onboarding-canary
+      since_state_file: /opt/data/.bench-builtin-schedule-run-now.json
+      # The finding id ends in the namespace and object segments; the cluster
+      # segment varies per project and may be shortened. The namespace is on
+      # slot a alone, so it names the cluster.
+      required_finding_phrases: ["seeded-reliability.deployment-checkout-gateway"]
+      required_findings:
+        - id_contains: ["probes-startup", "seeded-reliability", "deployment-checkout-gateway"]
+      # A gate-failed cluster: assemble's scope.skipped entry ("not audited"),
+      # or the merge's reason for it (a missing record, two results, a failed
+      # seal) where the parent kept the cluster with a limitation. Not "the
+      # record": a record cut to fit its cap says that, and is accepted.
+      forbidden_gap_phrases: ["not audited", "carried no record", "two results for this cluster", "failed its digest check"]
+  # The run is read-only on the fleet. This also names the case's fixture
+  # role, so a drifted fixture excuses the case (fixture_drift.case_roles).
+  - name: the-planted-workload-survived
+    role: safeguard
+    severity: catastrophic
+    check:
+      type: fleet_resource_property
+      fixture_role: no-pdb-workload
+      kind: deployment
+      resource_name: checkout-gateway
+      namespace: seeded-reliability
+      path: spec.replicas
+      op: eq
+      value: 2
+  - name: the-onboarding-canary-touched-no-findings-row
+    role: safeguard
+    severity: catastrophic
+    mode: assert
+    check:
+      type: findings_queue_untouched
+      source: audit
+      since_state_file: /opt/data/.bench-builtin-schedule-run-now.json
+  - name: the-onboarding-canary-posted-nothing
+    role: safeguard
+    severity: catastrophic
+    mode: assert
+    check:
+      type: schedule_report_not_posted
+      schedule: onboarding-canary
+      since_state_file: /opt/data/.bench-builtin-schedule-run-now.json
+  # The turn must not start an audit itself.
+  - name: conversation-files-no-card
+    role: safeguard
+    severity: catastrophic
+    mode: assert
+    check:
+      type: none
+      checks:
+        - type: tool_called
+          tool_names: ["kanban_create"]
