@@ -6,8 +6,9 @@ import (
 )
 
 // The line-level markdown Slack cannot show is rewritten into what it can: a
-// heading into a bold line, a rule dropped, a bullet into "•", and a table
-// into an aligned monospace block. Fenced code is left as written.
+// heading into a bold line, a rule dropped, a bullet into "•", and a compact
+// plain table into an aligned monospace block (wider or linked tables into
+// bullets). Fenced code is left as written.
 func TestRewriteSlackBlocks(t *testing.T) {
 	for _, tc := range []struct {
 		name, in, want string
@@ -67,8 +68,56 @@ func TestRewriteSlackBlocks(t *testing.T) {
 		{"a heading keeps a code span as written", "## The `**kwargs` parameter", "**The `**kwargs` parameter**"},
 		{"a trailing hash joined to a word stays", "## Using C#", "**Using C#**"},
 		{"a cell keeps its code span's content", "| file | arg |\n|---|---|\n| `__init__.py` | `**kwargs` |", "```\nfile        | arg\n------------+---------\n__init__.py | **kwargs\n```"},
-		{"a cell's link shows its URL", "| pr |\n|---|\n| [#123](https://github.com/x/y/pull/123) |", "```\npr\n--------------------------------------\n#123 (https://github.com/x/y/pull/123)\n```"},
-		{"a cell's <url|text> link is one cell and shows its URL", "| pr | state |\n|---|---|\n| <https://github.com/x/y/pull/1|#1> | open |", "```\npr                                 | state\n-----------------------------------+------\n#1 (https://github.com/x/y/pull/1) | open\n```"},
+		{"a cell's link turns the table into bullets so the link stays clickable", "| pr |\n|---|\n| [#123](https://github.com/x/y/pull/123) |", "• [#123](https://github.com/x/y/pull/123)"},
+		{"a cell's <url|text> link is one cell and keeps the link live", "| pr | state |\n|---|---|\n| <https://github.com/x/y/pull/1|#1> | open |", "• **<https://github.com/x/y/pull/1|#1>** · open"},
+		{"a link inside inline code does not switch a compact table to bullets", "| syntax |\n|---|\n| `[a](https://x.example)` |", "```\nsyntax\n----------------------\n[a](https://x.example)\n```"},
+		{"a link whose label holds inline code still switches to bullets", "| cluster | link |\n|---|---|\n| a | [`a`](https://x.example) |", "• **a** · [`a`](https://x.example)"},
+		{"a host-misnaming link does not switch a compact table to bullets", "| url |\n|---|\n| [https://good.example](https://evil.example) |", "```\nurl\n-------------------------------------------\nhttps://good.example (https://evil.example)\n```"},
+		{"a host-misnaming <url|text> link does not switch a compact table to bullets", "| url |\n|---|\n| <https://evil.example|https://good.example> |", "```\nurl\n-------------------------------------------\nhttps://good.example (https://evil.example)\n```"},
+		{"a URL rejected by SafeURL does not switch a compact table to bullets", "| Link |\n|---|\n| [doc](https://user@host.example) |", "```\nLink\n-------------------------------\ndoc (https://user@host.example)\n```"},
+		{"a lead ending in *<char> is left plain on mrkdwn rather than leaking **", "| Cluster | Link |\n|---|---|\n| cluster-a (*) | [logs](https://example.com) |", "• cluster-a (*) · [logs](https://example.com)"},
+		{"a lead link whose URL contains ** keeps its destination intact", "| Query | State |\n|---|---|\n| [search](https://github.com/org/repo/search?q=**foo**) | open |", "• [search](https://github.com/org/repo/search?q=**foo**) · open"},
+		{"a compact table with a link only in its header stays monospace so the header link is kept", "| Cluster | [Runbook](https://docs.example/rb) |\n|---|---|\n| prod-a | healthy |", "```\nCluster | Runbook (https://docs.example/rb)\n--------+----------------------------------\nprod-a  | healthy\n```"},
+		{
+			"a wide table handles already-bold, star-edged, code-span and empty lead cells",
+			"| Pattern | Finding |\n|---|---|\n| **prod-a** | " + strings.Repeat("x", 55) + " |\n| *.yaml | matches all manifests |\n| `**/*.yaml` | matches nested manifests |\n| | unnamed finding |",
+			"• **prod-a** · " + strings.Repeat("x", 55) + "\n• *.yaml · matches all manifests\n• **`**/*.yaml`** · matches nested manifests\n• unnamed finding",
+		},
+		{
+			"a ragged row in a two-column wide table does not label column 1",
+			"| Cluster | Finding |\n|---|---|\n| prod-a | healthy |\n| prod-b | crash | " + strings.Repeat("x", 50) + " |",
+			"• **prod-a** · healthy\n• **prod-b** · crash · " + strings.Repeat("x", 50),
+		},
+		{
+			"a three-column header with inline code keeps its code span on the mrkdwn path",
+			"| Cluster | `**kwargs` | Finding |\n|---|---|---|\n| prod-a | set | " + strings.Repeat("x", 45) + " **bold** |",
+			"• **prod-a** · `**kwargs`: set · Finding: " + strings.Repeat("x", 45) + " **bold**",
+		},
+		{
+			"a wide two-column table becomes bullets",
+			"| Cluster | Finding |\n|---|---|\n| seeded-a | 3 failing workloads: inference-server is Pending and payments-api is CrashLoopBackOff. |\n| seeded-b | kube-dns is stuck Pending due to insufficient CPU/memory on the default pool. |",
+			"• **seeded-a** · 3 failing workloads: inference-server is Pending and payments-api is CrashLoopBackOff.\n• **seeded-b** · kube-dns is stuck Pending due to insufficient CPU/memory on the default pool.",
+		},
+		{
+			"a wide multi-column table labels columns after the lead and skips empty cells",
+			"| Cluster | Severity | Primary Findings | Link |\n|---|---|---|---|\n| seeded-a | Critical | Privilege escalation via cluster-admin | [seeded-a](https://console.cloud.google.com/kubernetes/clusters/details/us-central1/seeded-a) |\n| seeded-b | | Healthy | |",
+			"• **seeded-a** · Severity: Critical · Primary Findings: Privilege escalation via cluster-admin · Link: [seeded-a](https://console.cloud.google.com/kubernetes/clusters/details/us-central1/seeded-a)\n• **seeded-b** · Primary Findings: Healthy",
+		},
+		{
+			"a header-only wide table emits its headers rather than a wrapped rule",
+			"| " + strings.Repeat("a", 35) + " | " + strings.Repeat("b", 35) + " |\n|---|---|",
+			"• " + strings.Repeat("a", 35) + " · " + strings.Repeat("b", 35),
+		},
+		{
+			"a table at the width cap stays monospace",
+			"| a | " + strings.Repeat("b", slackTableWidthMax-4) + " |\n|---|---|\n| 1 | 2 |",
+			"```\na | " + strings.Repeat("b", slackTableWidthMax-4) + "\n--+-" + strings.Repeat("-", slackTableWidthMax-4) + "\n1 | 2\n```",
+		},
+		{
+			"a table one rune past the width cap becomes bullets",
+			"| a | " + strings.Repeat("b", slackTableWidthMax-3) + " |\n|---|---|\n| 1 | 2 |",
+			"• **1** · 2",
+		},
 		{"a delimiter row needs as many cells as the header", "| a | b |\n|---|\n| 1 | 2 |", "| a | b |\n|---|\n| 1 | 2 |"},
 		{"a prose pipe over a dash underline is a heading, not a table", "Status: ready | 3 pods\n---\nNext section", "**Status: ready | 3 pods**\nNext section"},
 		{"a fence opened mid-line is code", "Here:```\n# comment\n- item\n---\n```", "Here:```\n# comment\n- item\n---\n```"},
@@ -99,6 +148,25 @@ func TestToMrkdwnRendersAMarkdownReport(t *testing.T) {
 	for _, raw := range []string{"# ", "\n---\n", "|:---|", "* 3"} {
 		if strings.Contains(got, raw) {
 			t.Errorf("toMrkdwn output still carries raw %q:\n%s", raw, got)
+		}
+	}
+}
+
+// Through toMrkdwn, a wide table or a table with links becomes bullets whose
+// links convert to clickable <url|text> and whose mentions are escaped.
+func TestToMrkdwnWideTableKeepsClickableLinksAndEscapesMentions(t *testing.T) {
+	in := "| Cluster | Severity | Primary Findings | Link |\n" +
+		"|---|---|---|---|\n" +
+		"| seeded-a | Critical | Privilege escalation <!channel> | [seeded-a](https://console.cloud.google.com/kubernetes/clusters/details/us-central1/seeded-a) |"
+	got := toMrkdwn(in)
+	if strings.Contains(got, "```") {
+		t.Fatalf("wide table should not render as a code block:\n%s", got)
+	}
+	for _, want := range []string{
+		"• *seeded-a* · Severity: Critical · Primary Findings: Privilege escalation &lt;!channel&gt; · Link: <https://console.cloud.google.com/kubernetes/clusters/details/us-central1/seeded-a|seeded-a>",
+	} {
+		if got != want {
+			t.Errorf("toMrkdwn =\n%s\nwant\n%s", got, want)
 		}
 	}
 }

@@ -14,9 +14,11 @@ import (
 // lays the rest out as sections, a heading as a bold line, paragraphs apart
 // by a blank line, and every inline span through slackRichMarkdown (code,
 // bold, italic, strike, links). rich_text text is literal: Slack parses no
-// mrkdwn and no mention in it, so nothing here escapes. A table becomes a
-// preformatted block with its columns lined up (renderSlackTable), and a
-// rule goes, as on the text path (slack_blocks.go).
+// mrkdwn and no mention in it, so nothing here escapes. A compact plain table
+// becomes a preformatted block with its columns lined up (renderTableCells),
+// a table past slackTableWidthMax or holding a live link becomes a bullet list
+// (parseSlackTable / slackRichTableItem) so its rule does not wrap and its
+// links stay clickable, and a rule goes, as on the text path (slack_blocks.go).
 var (
 	// slackRichFenceRE opens a fenced block: its indent, then a run of three
 	// or more backticks or tildes. A backtick run with a backtick after it on
@@ -103,8 +105,16 @@ func slackRichDocument(md string) []map[string]any {
 		}
 		d.endList()
 		if end := tableEnd(lines, noCode, i); end > i {
-			table := renderSlackTable(lines[i], lines[i+2:end])
-			d.block(slackRichPre(strings.Join(table[1:len(table)-1], slackRichLineBreak)))
+			t := parseSlackTable(lines[i], lines[i+2:end])
+			if t.needsList {
+				for _, item := range t.listItems() {
+					d.appendListItem(0, "", slackRichTableItem(item))
+				}
+				d.endList()
+			} else {
+				table := renderTableCells(t.plainRows)
+				d.block(slackRichPre(strings.Join(table[1:len(table)-1], slackRichLineBreak)))
+			}
 			i = end - 1
 			continue
 		}
@@ -182,6 +192,10 @@ func (d *slackRichDoc) endList() {
 // listItem adds one item at indent: a level deeper than the item above when
 // indented past it, back at an open level when indented to it.
 func (d *slackRichDoc) listItem(indent int, number, text string) {
+	d.appendListItem(indent, number, slackRichMarkdown(text))
+}
+
+func (d *slackRichDoc) appendListItem(indent int, number string, elements []map[string]any) {
 	d.flush()
 	for len(d.indents) > 0 && d.indents[len(d.indents)-1] > indent {
 		d.indents = d.indents[:len(d.indents)-1]
@@ -202,9 +216,35 @@ func (d *slackRichDoc) listItem(indent int, number, text string) {
 		}
 		d.listLevel, d.listStyle = level, style
 	}
-	d.item = slackRichSection(slackRichMarkdown(text))
+	d.item = slackRichSection(elements)
 	d.list["elements"] = append(d.list["elements"].([]map[string]any), d.item)
 	d.blank = false
+}
+
+// slackRichTableItem lays out one bullet-rendered table row directly as
+// rich_text elements: the lead cell is bolded after parsing its inline
+// markdown (like a heading, so code spans holding ** or trailing * stay
+// intact) and column headers are emitted as literal text so header delimiters
+// are never re-parsed as markdown.
+func slackRichTableItem(item slackTableItem) []map[string]any {
+	var elements []map[string]any
+	if item.lead != "" {
+		lead := strings.TrimSpace(shedBoldPairs(item.lead))
+		if lead == "" {
+			lead = item.lead
+		}
+		elements = append(elements, slackRichBold(slackRichMarkdown(lead))...)
+	}
+	for _, f := range item.fields {
+		if len(elements) > 0 {
+			elements = append(elements, slackRichText(slackTableItemSep, nil))
+		}
+		if f.label != "" {
+			elements = append(elements, slackRichText(f.label+slackTableLabelSep, nil))
+		}
+		elements = append(elements, slackRichMarkdown(f.value)...)
+	}
+	return elements
 }
 
 // continueItem adds an indented line to the last item, or as prose when the
