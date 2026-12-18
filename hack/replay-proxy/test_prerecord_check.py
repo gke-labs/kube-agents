@@ -307,10 +307,25 @@ class LeftoverTest(_MismatchBase):
     def test_the_verifiers_unfinished_read_details_match(self):
         # The fail-closed rule reads the verifier's own wording; this holds the two in step.
         source = (pathlib.Path(__file__).resolve().parents[2] / "scripts" / "verify_ci_pool_project.py").read_text()
-        for phrase in ('f"Failed reading the IAM policy for', 'f"Failed parsing the IAM policy for', 'f"Failed parsing policy for'):
+        for phrase in ('f"Failed reading the IAM policy for', 'f"Failed parsing the IAM policy for', 'f"Failed parsing policy for',
+                       'f"Failed parsing {calendar_mode_role} on'):
             with self.subTest(phrase=phrase):
                 self.assertIn(phrase, source)
                 self.assertTrue(pc.IAM_UNFINISHED_DETAIL.match(phrase[2:]))
+
+    def test_a_timeout_during_the_verifier_import_stops_the_run(self):
+        # The deadline or SIGTERM raises TimedOut wherever it lands; the import must not swallow it.
+        original = pc.importlib.util.spec_from_file_location
+
+        def interrupted(*args, **kwargs):
+            raise pc.TimedOut("signal 15")
+
+        pc.importlib.util.spec_from_file_location = interrupted
+        try:
+            with self.assertRaises(pc.TimedOut):
+                pc.lease_silent_findings("v.py")
+        finally:
+            pc.importlib.util.spec_from_file_location = original
 
     def test_the_verifiers_lease_silent_set_loads(self):
         verifier = pathlib.Path(__file__).resolve().parents[2] / "scripts" / "verify_ci_pool_project.py"

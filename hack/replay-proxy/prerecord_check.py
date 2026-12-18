@@ -133,6 +133,8 @@ IAM_REPORT_STATUS_FAIL = "fail"
 # extra or widened grant would show. Any such detail fails closed, whatever
 # the findings beside it are.
 IAM_UNFINISHED_DETAIL = re.compile(r"^Failed (?:reading|parsing)\b")
+# How much of a verifier detail or unread entry a finding or note quotes.
+IAM_QUOTE_CHARS = 200
 IAM_IGNORED_FINDING = re.compile(
     r"^iam/[^/]+/(?:missing(?:/.*)?|absent|workload-identity)$|^iam/fleet-reader/token-creator/[^/]+$"
 )
@@ -146,6 +148,10 @@ def lease_silent_findings(verifier: str) -> frozenset:
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         return frozenset(getattr(module, "LEASE_SILENT_FINDINGS", frozenset()))
+    except TimedOut:
+        # The deadline or the caller's SIGTERM landed during the import: it must stop the run, not read as a
+        # verifier this cannot load.
+        raise
     except Exception:  # noqa: BLE001 -- a verifier this cannot import ignores nothing extra
         return frozenset()
 
@@ -496,9 +502,9 @@ class Check:
             for finding in counted:
                 self.findings.append(f"project IAM: {finding} ({self.args.verifier} --checks iam)")
             for detail in unfinished:
-                self.findings.append(f"project IAM not fully read, so extra grants went unchecked: {detail[:200]}")
+                self.findings.append(f"project IAM not fully read, so extra grants went unchecked: {detail[:IAM_QUOTE_CHARS]}")
             for entry in unread:
-                self.notes.append(f"{self.args.verifier} --checks iam left unread: {entry[:200]}; IAM left to the pool-state scan")
+                self.notes.append(f"{self.args.verifier} --checks iam left unread: {entry[:IAM_QUOTE_CHARS]}; IAM left to the pool-state scan")
             if ignored:
                 self.notes.append(
                     f"{self.args.verifier} --checks iam: {len(ignored)} missing-grant or lease-silent finding(s) "
