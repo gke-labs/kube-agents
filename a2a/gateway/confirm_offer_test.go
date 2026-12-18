@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -15,8 +17,9 @@ import (
 )
 
 // armOfferOn gives conv on g a record whose history holds a task author
-// asked for on backend, and a live offer from that task, and returns the
-// offer's id: what a confirm from author needs to be admitted.
+// asked for on backend, and a live offer from that task with author as its
+// one requester, and returns the offer's id: what a confirm from author
+// needs to be admitted.
 func armOfferOn(t *testing.T, g *Gateway, conv, kind, backend, author string) string {
 	t.Helper()
 	ctx := context.Background()
@@ -35,7 +38,8 @@ func armOfferOn(t *testing.T, g *Gateway, conv, kind, backend, author string) st
 		Requester: &TaskRequester{Backend: backend, Subject: requesterSubject(g.ps, backend, author)}})
 	now := time.Now().UTC()
 	rec.Offer = &ConfirmOffer{ID: randHex(confirmOfferIDBytes), TaskID: seed, Summary: "open the PR",
-		Created: now, Expires: now.Add(confirmOfferTTL)}
+		Requesters: []TaskRequester{*rec.Tasks[len(rec.Tasks)-1].Requester},
+		Created:    now, Expires: now.Add(confirmOfferTTL)}
 	if err := g.reg.Put(ctx, rec); err != nil {
 		t.Fatal(err)
 	}
@@ -182,22 +186,6 @@ func TestConfirmOffer_ANonRequestersPressIsRefused(t *testing.T) {
 	nextTask(t, r, "platform", 1)
 }
 
-// A record that cannot tell who asked refuses every confirm, a requester's
-// too: a confirm grants a write permit, so it fails closed where Stop opens.
-func TestConfirmOffer_CannotTellWhoAskedRefuses(t *testing.T) {
-	t.Parallel()
-	r := startRig(t)
-	conv := "discord:offer-unknown"
-	turn := armOffer(t, r, InboundMessage{Conversation: conv, Kind: "group", AuthorID: "1001", MessageID: "m-1",
-		Text: "open the PR", Intent: IntentConfirm})
-	putRecord(t, r, conv, func(rec *SessionRecord) { rec.SessionAuthorsUnknown = true })
-	rec, _ := r.g.reg.Get(context.Background(), conv)
-	if !cannotTellWhoAsked(rec) || !mayStop(rec, slackBackend, TaskRequester{Backend: "discord", Subject: "someone"}) {
-		t.Fatal("the record should open Stop to anyone")
-	}
-	refusedConfirm(t, r, turn, 1, 0)
-}
-
 // A `[next: …]` line is a suggestion and makes no offer, and its reply is
 // posted as it was.
 func TestConfirmOffer_ANextLineMakesNoOffer(t *testing.T) {
@@ -318,13 +306,13 @@ func TestConfirmOffer_AnOldRecordDecodes(t *testing.T) {
 		t.Fatalf("old record = %+v, want no offer", old)
 	}
 	now := time.Now().UTC().Truncate(time.Second)
-	in := SessionRecord{Key: "k", Offer: &ConfirmOffer{ID: "ab", TaskID: "task-1", Summary: "s", Created: now, Expires: now.Add(time.Hour), Used: true, UsedBy: "m"}}
+	in := SessionRecord{Key: "k", Offer: &ConfirmOffer{ID: "ab", TaskID: "task-1", Summary: "s", Requesters: []TaskRequester{{Backend: "discord", Subject: "h"}}, Created: now, Expires: now.Add(time.Hour), Used: true, UsedBy: "m"}}
 	raw, err := json.Marshal(in)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var back SessionRecord
-	if err := json.Unmarshal(raw, &back); err != nil || back.Offer == nil || *back.Offer != *in.Offer {
+	if err := json.Unmarshal(raw, &back); err != nil || back.Offer == nil || !reflect.DeepEqual(*back.Offer, *in.Offer) {
 		t.Fatalf("round trip = %+v (%v), want %+v", back.Offer, err, in.Offer)
 	}
 	if bare, _ := json.Marshal(SessionRecord{Key: "k"}); strings.Contains(string(bare), "offer") {
@@ -449,26 +437,6 @@ func TestConfirmOffer_AFailedMarkLeavesTheOfferUnspent(t *testing.T) {
 	nextTask(t, r, "platform", 1)
 }
 
-// Only the parked turn itself, carrying the session cap's retry ticket, passes
-// as the press that already spent the offer; a second press queued behind it
-// carries capReplay but no ticket, and is held to the offer like any press.
-func TestConfirmOffer_OnlyTheParkedTurnPassesAsItsOwnRedelivery(t *testing.T) {
-	t.Parallel()
-	rec := &SessionRecord{Offer: &ConfirmOffer{ID: "abc", Used: true, UsedBy: "m-1", Summary: "open the PR"}}
-	msg := InboundMessage{OfferID: "abc", MessageID: "m-1", capReplay: true}
-	if offerRedelivery(rec, msg) {
-		t.Fatal("a queued follow-up with no retry ticket passed as the parked press")
-	}
-	msg.capRetry = 1
-	if !offerRedelivery(rec, msg) {
-		t.Fatal("the parked press with its retry ticket did not pass")
-	}
-	msg.MessageID = "m-2"
-	if offerRedelivery(rec, msg) {
-		t.Fatal("another press passed as the parked one")
-	}
-}
-
 // The inject door's confirm without an offer takes its old path only while
 // the door may confirm at all (A2A_INJECT_CONFIRM).
 func TestConfirmOffer_TheLegacyInjectConfirmNeedsTheDoorArmed(t *testing.T) {
@@ -489,4 +457,167 @@ func TestConfirmOffer_TheLegacyInjectConfirmNeedsTheDoorArmed(t *testing.T) {
 	if g.legacyInjectConfirm(msg, injectBackend) {
 		t.Fatal("a confirm naming an offer took the legacy path")
 	}
+}
+
+// Only the people who asked for the offer's own turn may confirm it: an
+// author of the thread who is not among them (a session author here, whom
+// Stop would admit) is refused while the offer is live, and the offer's
+// requester is then admitted. An offer that holds nobody admits nobody.
+func TestConfirmOffer_AThreadAuthorNotAmongTheOffersRequestersIsRefused(t *testing.T) {
+	t.Parallel()
+	r := startRig(t)
+	conv := "discord:offer-shared"
+	rec := offerFrom(t, r, conv, "m-a", "Bump the replicas.\n[confirm: raise replicas to 3]", 1)
+	offer := rec.Offer
+	if offer == nil || len(offer.Requesters) != 1 {
+		t.Fatalf("offer = %+v, want one requester, the asker", offer)
+	}
+	b := TaskRequester{Backend: r.g.backend, Subject: requesterSubject(r.g.ps, r.g.backend, "1002")}
+	putRecord(t, r, conv, func(rec *SessionRecord) {
+		rec.SessionAuthors = append(rec.SessionAuthors, b)
+		rec.SessionAuthorsFor = rec.BusSession
+	})
+	rec, _ = r.g.reg.Get(context.Background(), conv)
+	if !isRequester(rec, b) {
+		t.Fatal("B should be a requester of the thread, as Stop reads it")
+	}
+	refusedConfirm(t, r, InboundMessage{Conversation: conv, Kind: "group", AuthorID: "1002", MessageID: "m-b", Intent: IntentConfirm, OfferID: offer.ID}, 1, 1)
+	if rec, _ := r.g.reg.Get(context.Background(), conv); !rec.Offer.live(time.Now()) {
+		t.Fatalf("B's refused press touched the offer: %+v", rec.Offer)
+	}
+	r.adapter.inbox <- InboundMessage{Conversation: conv, Kind: "group", AuthorID: "1001", MessageID: "m-a2", Intent: IntentConfirm, OfferID: offer.ID}
+	nextTask(t, r, "platform", 2)
+
+	if mayConfirm(&ConfirmOffer{}, b) {
+		t.Fatal("an offer that holds nobody admitted a press")
+	}
+}
+
+// A turn refused after its confirm was admitted (here the session cap's
+// count of the session workers fails) spends nothing: the offer stays live,
+// and the next press, once the count works, is admitted as the confirmed
+// write.
+func TestConfirmOffer_ATurnRefusedAfterAdmissionLeavesTheOfferLiveAndASecondPressIsAdmitted(t *testing.T) {
+	t.Parallel()
+	r, spawn, _ := queueRig(t, 1)
+	conv := "discord:g1/offer-cap-refused"
+	turn := armOffer(t, r, InboundMessage{Conversation: conv, Kind: "group", AuthorID: "1001", MessageID: "m-1", Intent: IntentConfirm})
+	spawn.setLiveErr(errors.New("the list of session pods failed"))
+	r.adapter.inbox <- turn
+	waitFor(t, "the cap's refusal", postedContaining(r, "can't count the running session workers"))
+	if rec, _ := r.g.reg.Get(context.Background(), conv); !rec.Offer.live(time.Now()) {
+		t.Fatalf("a turn refused after admission spent its offer: %+v", rec.Offer)
+	}
+	if postsContaining(r, noticeConfirmRefused) != 0 {
+		t.Fatal("the presser was told the confirm itself was refused")
+	}
+	spawn.setLiveErr(nil)
+	spawn.setLive(0)
+	again := turn
+	again.MessageID = "m-2"
+	r.adapter.inbox <- again
+	rec := waitForRecord(t, r, conv, "the confirmed entry", func(rec *SessionRecord) bool {
+		for _, ref := range rec.Tasks {
+			if ref.ChangeRequested {
+				return true
+			}
+		}
+		return false
+	})
+	if rec.Offer == nil || !rec.Offer.Used || rec.Offer.UsedBy != "m-2" {
+		t.Fatalf("offer after the second press = %+v, want used by m-2", rec.Offer)
+	}
+}
+
+// A confirm parked at the session cap has spent nothing, and is held to its
+// offer again when the line delivers it: admitted, as the confirmed write.
+func TestConfirmOffer_AParkedConfirmIsAdmittedOnRedelivery(t *testing.T) {
+	t.Parallel()
+	r, _, free := queueRig(t, 1)
+	conv := "discord:g1/offer-parked"
+	r.adapter.inbox <- armOffer(t, r, InboundMessage{Conversation: conv, Kind: "group", AuthorID: "1001", MessageID: "m-1", Intent: IntentConfirm})
+	waitFor(t, "the queued notice", func() bool { return queuedNoticeOf(r, conv) != "" })
+	if rec, _ := r.g.reg.Get(context.Background(), conv); !rec.Offer.live(time.Now()) {
+		t.Fatalf("a parked confirm spent its offer: %+v", rec.Offer)
+	}
+	free()
+	waitForRecord(t, r, conv, "the confirmed entry", func(rec *SessionRecord) bool {
+		for _, ref := range rec.Tasks {
+			if ref.ChangeRequested {
+				return rec.Offer != nil && rec.Offer.Used && rec.Offer.UsedBy == "m-1"
+			}
+		}
+		return false
+	})
+}
+
+// A confirm whose task does not start (startTask returns no task: here the
+// profile submission's publish fails) puts its spend back: the offer is live
+// again, and nothing was submitted.
+func TestConfirmOffer_ATaskThatDoesNotStartLeavesTheOfferUnspent(t *testing.T) {
+	t.Parallel()
+	r := startProfileRig(t)
+	conv := "discord:offer-nostart"
+	turn := armOffer(t, r, confirmTurn(conv, "cluster", targetParams("p1", "us-east1", "prod")))
+	closeProfileSubmissions(t, r.url)
+	var spent atomic.Bool
+	r.g.reg.beforePut = func(rec *SessionRecord) error {
+		if rec.Key == conv && rec.Offer != nil && rec.Offer.Used {
+			spent.Store(true)
+		}
+		return nil
+	}
+	r.adapter.inbox <- turn
+	waitFor(t, "the spend", spent.Load)
+	waitForRecord(t, r, conv, "the offer put back", func(rec *SessionRecord) bool {
+		return rec.Offer.live(time.Now()) && rec.ActiveTask == nil
+	})
+	if got := streamEnvelopes(t, r.url, lib.SubmitSubjectPrefix+">"); len(got) != 0 {
+		t.Fatalf("%d submission(s), want none", len(got))
+	}
+}
+
+// An admitted confirm's kind is its offer's, never its summary's words: a
+// summary that opens with the Delegate wording, and one that reads as stop,
+// each run as the confirmed write on the conversation's own route: one
+// task, ChangeRequested, the whole summary its ask, and no delegate spawned.
+func TestConfirmOffer_ADelegateWordedSummaryTakesTheNormalRouteAsTheConfirmedWrite(t *testing.T) {
+	t.Parallel()
+	for i, summary := range []string{"delegate: open a PR raising replicas", "stop the old rollout by opening a PR"} {
+		r, spawn := startRigWithSpawner(t)
+		conv := fmt.Sprintf("discord:offer-words/%d", i)
+		turn := armOffer(t, r, InboundMessage{Conversation: conv, Kind: "dm", AuthorID: "1001", MessageID: "m-1", Intent: IntentConfirm})
+		putRecord(t, r, conv, func(rec *SessionRecord) { rec.Offer.Summary = summary })
+		r.adapter.inbox <- turn
+		confirmed := nextTask(t, r, "platform", 1)
+		if !strings.Contains(string(confirmed.Payload), summary) {
+			t.Fatalf("%q: the confirmed task's ask = %s, want the whole summary", summary, confirmed.Payload)
+		}
+		waitForRecord(t, r, conv, "the confirmed entry", func(rec *SessionRecord) bool {
+			ref, ok := rec.TaskRefFor(confirmed.TaskID)
+			return ok && ref.ChangeRequested
+		})
+		if n := len(spawn.calls()); n != 0 {
+			t.Fatalf("%q: %d delegate spawn(s), want none", summary, n)
+		}
+		if got := taskEnvelopes(t, r, "platform"); len(got) != 1 {
+			t.Fatalf("%q: %d tasks, want one", summary, len(got))
+		}
+	}
+}
+
+// A newer top-level reply with no marker clears the older offer, and a
+// press of the old id is then refused.
+func TestConfirmOffer_ANoMarkerCompletionClearsTheOlderOffer(t *testing.T) {
+	t.Parallel()
+	r := startRig(t)
+	conv := "discord:offer-cleared"
+	older := offerFrom(t, r, conv, "m-1", "Option one.\n[confirm: first change]", 1).Offer
+	if older == nil {
+		t.Fatal("no offer from the marked reply")
+	}
+	if rec := offerFrom(t, r, conv, "m-2", "Never mind, it's fine as it is.", 2); rec.Offer != nil {
+		t.Fatalf("a newer reply with no marker kept the older offer: %+v", rec.Offer)
+	}
+	refusedConfirm(t, r, InboundMessage{Conversation: conv, Kind: "dm", AuthorID: "1001", MessageID: "m-3", Intent: IntentConfirm, OfferID: older.ID}, 1, 2)
 }

@@ -207,6 +207,12 @@ type InboundMessage struct {
 	// inbound when they first arrived.
 	capRetry  uint64
 	capReplay bool
+	// confirmOffer is set by the gateway, never an adapter: the id of the
+	// offer admitConfirm admitted this confirm against, for routeTurn to
+	// spend just before the turn's task is submitted (spendOffer). Its
+	// turn's kind comes from the offer, never from its words: a text
+	// command read after admission (the Delegate wording) is skipped.
+	confirmOffer string
 }
 
 // IntentCancel stops the conversation's running

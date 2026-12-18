@@ -28,6 +28,7 @@ package gateway
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -69,19 +70,23 @@ const noticeConfirmNotRecorded = "the confirm could not be recorded; press it ag
 // random and unguessable, and the only thing a press names. TaskID is the
 // top-level task whose final reply carried the marker; Summary the
 // marker's text, bounded and free of control characters
-// (parseConfirmMarker). Expires is Created plus confirmOfferTTL, capped at
-// the session's end (offerExpiry). Used is set, and the record written,
-// before the confirm's turn is submitted; UsedBy is the message that spent
-// it, so the same turn re-delivered from the session cap's line is not
-// refused by its own press (offerRedelivery).
+// (parseConfirmMarker). Requesters are the people who asked for that
+// task: its requester and its steer authors, copied when the offer is made,
+// and the only people who may confirm it (mayConfirm). Expires is Created
+// plus confirmOfferTTL, capped at the session's end (offerExpiry). Used is
+// set, and the record written, once every check the confirmed turn meets
+// has passed and just before its task is submitted (spendOffer); UsedBy is
+// the message that spent it, so a submission that fails puts back only its
+// own spend (unspendOffer).
 type ConfirmOffer struct {
-	ID      string    `json:"id"`
-	TaskID  string    `json:"taskId"`
-	Summary string    `json:"summary"`
-	Created time.Time `json:"created"`
-	Expires time.Time `json:"expires"`
-	Used    bool      `json:"used,omitempty"`
-	UsedBy  string    `json:"usedBy,omitempty"`
+	ID         string          `json:"id"`
+	TaskID     string          `json:"taskId"`
+	Summary    string          `json:"summary"`
+	Requesters []TaskRequester `json:"requesters,omitempty"`
+	Created    time.Time       `json:"created"`
+	Expires    time.Time       `json:"expires"`
+	Used       bool            `json:"used,omitempty"`
+	UsedBy     string          `json:"usedBy,omitempty"`
 }
 
 // live reports whether the offer can still be confirmed at now: unused and
@@ -175,7 +180,9 @@ func (g *Gateway) offerExpiry(created time.Time) time.Time {
 // not a reply laid out as a chat message (the layout, not the text, is
 // what is shown), not the console's (it renders replies off TASKS, so
 // there is no post to take the line out of), and not a schedule's or a
-// trigger's run. A newer offer replaces the conversation's older one.
+// trigger's run. A newer offer replaces the conversation's older one, and
+// a newer such reply with no offer clears it: the conversation has moved
+// on, and what was offered before it is no longer the agent's last word.
 func (g *Gateway) takeOffer(rec *SessionRecord, ref TaskRef, taskID, result string, laidOut bool) string {
 	if ref.ID == "" || ref.Role != "" || ref.ParentTaskID != "" || laidOut ||
 		isConsoleConversation(rec.Key) || deliversRunReport(rec, ref) {
@@ -183,6 +190,11 @@ func (g *Gateway) takeOffer(rec *SessionRecord, ref TaskRef, taskID, result stri
 	}
 	summary, rest, ok := parseConfirmMarker(result)
 	if !ok {
+		if rec.Offer != nil {
+			g.log.Info("confirm offer cleared: a newer reply offered nothing", "conversation", rec.Key, lib.LogKeyTask, taskID,
+				correlationAttr(ref.CorrelationID), "offer", rec.Offer.ID)
+			rec.Offer = nil
+		}
 		return result
 	}
 	now := time.Now().UTC()
@@ -190,28 +202,35 @@ func (g *Gateway) takeOffer(rec *SessionRecord, ref TaskRef, taskID, result stri
 	if rec.Offer != nil {
 		replaced = rec.Offer.ID
 	}
+	// Who asked for the turn that offered: its requester and the steer
+	// authors whose text reached it. Nobody else in the thread confirms it.
+	var requesters []TaskRequester
+	if ref.Requester != nil {
+		requesters = append(requesters, *ref.Requester)
+	}
+	requesters = append(requesters, ref.SteerAuthors...)
 	rec.Offer = &ConfirmOffer{
-		ID:      randHex(confirmOfferIDBytes),
-		TaskID:  taskID,
-		Summary: summary,
-		Created: now,
-		Expires: g.offerExpiry(now),
+		ID:         randHex(confirmOfferIDBytes),
+		TaskID:     taskID,
+		Summary:    summary,
+		Requesters: requesters,
+		Created:    now,
+		Expires:    g.offerExpiry(now),
 	}
 	g.log.Info("confirm offer recorded", "conversation", rec.Key, lib.LogKeyTask, taskID, correlationAttr(ref.CorrelationID),
 		"offer", rec.Offer.ID, "expires", rec.Offer.Expires, "replaced", replaced)
 	return rest
 }
 
-// mayConfirm reports whether author may confirm an offer on rec's thread:
-// a requester the record holds, as for Stop (mayStop, isRequester), on
-// every backend. Unlike Stop it fails closed: when the record cannot tell
-// who asked (cannotTellWhoAsked), nobody may, since a confirm grants a
-// write permit where a Stop only cancels.
-func mayConfirm(rec *SessionRecord, author TaskRequester) bool {
-	if cannotTellWhoAsked(rec) {
-		return false
-	}
-	return isRequester(rec, author)
+// mayConfirm reports whether author may confirm offer: one of the people
+// who asked for the turn that made it (ConfirmOffer.Requesters), on every
+// backend. Not the thread's requesters at large, as for Stop (mayStop): a
+// confirm grants a write permit for that turn's change, so another author
+// in the thread, a later asker or a session author, may not grant it. An
+// offer that holds nobody (its task's requester was cleared) is confirmed
+// by nobody.
+func mayConfirm(offer *ConfirmOffer, author TaskRequester) bool {
+	return author.Subject != "" && slices.Contains(offer.Requesters, author)
 }
 
 // confirmRefusal says why msg, a confirm from presser, may not spend rec's
@@ -232,49 +251,54 @@ func confirmRefusal(rec *SessionRecord, msg InboundMessage, presser TaskRequeste
 		return "offer already used"
 	case !now.Before(offer.Expires):
 		return "offer expired"
-	case !mayConfirm(rec, presser) && cannotTellWhoAsked(rec):
-		return "cannot tell who asked"
-	case !mayConfirm(rec, presser):
-		return "not a requester in this conversation"
+	case !mayConfirm(offer, presser):
+		return "not a requester of the offer's turn"
 	}
 	return ""
 }
 
-// offerRedelivery reports whether msg is the confirm that already spent
-// rec's offer, delivered again by the session cap's line
-// (session_cap_queue.go): the turn was parked after its press was
-// recorded, and its retry is that turn, not a second press. Only the
-// gateway sets capReplay and capRetry, never an adapter; capRetry, set on
-// the parked turn alone, keeps a second press queued behind it (which
-// carries capReplay but no retry ticket) from passing as the first.
-func offerRedelivery(rec *SessionRecord, msg InboundMessage) bool {
-	o := rec.Offer
-	return msg.capReplay && msg.capRetry != 0 && o != nil && o.Used && msg.OfferID == o.ID && msg.MessageID != "" && o.UsedBy == msg.MessageID
-}
-
 // admitConfirm holds a confirm (IntentConfirm, from any backend but the
-// console's frame) to its offer, and reports whether its turn may go on.
-// Admitted, the offer is marked used and the record written before the
-// turn is submitted, so a double press can't confirm twice; a record that
-// does not take the write admits nothing, and leaves the offer unspent. The
-// confirm asks for the offer's summary, whatever text it carried
-// (askForOffer). Refused,
-// nothing is submitted and nothing steered: the presser is told
-// noticeConfirmRefused, privately where the backend can (tellsRefusedPresser,
-// as a refused Stop press is on Google Chat), and in a plain post
-// otherwise.
-func (g *Gateway) admitConfirm(ctx context.Context, rec *SessionRecord, msg *InboundMessage, backend string) bool {
-	if offerRedelivery(rec, *msg) {
-		askForOffer(msg, rec.Offer)
-		return true
-	}
+// console's frame) to its offer, and reports whether its turn may go on: the
+// press names rec's offer, which is unused and unexpired, and the presser is
+// one of the people who asked for the turn that made it (confirmRefusal).
+// It only checks: admitted, the turn carries the offer's id
+// (InboundMessage.confirmOffer) and asks for the offer's summary, whatever
+// text it carried (askForOffer), and the offer is spent only once every
+// other check the turn meets has passed, just before its task is submitted
+// (spendOffer). A turn refused after this (its route, its tier, the session
+// cap, a pod that would not start) leaves the offer live, and a turn parked
+// at the session cap is held to it again when it is delivered again.
+// Refused here, nothing is submitted and nothing steered: the presser is
+// told noticeConfirmRefused, privately where the backend can
+// (tellsRefusedPresser, as a refused Stop press is on Google Chat), and in a
+// plain post otherwise.
+func (g *Gateway) admitConfirm(rec *SessionRecord, msg *InboundMessage, backend string) bool {
 	presser := TaskRequester{Backend: backend, Subject: requesterSubject(g.ps, backend, msg.AuthorID)}
 	if why := confirmRefusal(rec, *msg, presser, time.Now().UTC()); why != "" {
 		g.log.Info("confirm refused", "backend", backend, "conversation", rec.Key, "reason", why)
 		g.tellConfirmRefused(rec.Key, *msg, backend, noticeTurnNotStarted+noticeConfirmRefused)
 		return false
 	}
+	msg.confirmOffer = rec.Offer.ID
+	askForOffer(msg, rec.Offer)
+	g.log.Info("confirm admitted", "backend", backend, "conversation", rec.Key, "offer", rec.Offer.ID)
+	return true
+}
+
+// spendOffer marks the offer an admitted confirm named used, and writes the
+// record, before the confirm's task is submitted: so a double press can't
+// confirm twice. It is called once every check the turn meets has passed,
+// just before startTask. It reports false, with the offer left unspent and
+// the presser told noticeConfirmNotRecorded, when the offer is no longer the
+// one admitted or is no longer live, or the record does not take the write;
+// the turn then starts nothing.
+func (g *Gateway) spendOffer(ctx context.Context, rec *SessionRecord, msg InboundMessage, backend string) bool {
 	offer := rec.Offer
+	if offer == nil || offer.ID != msg.confirmOffer || !offer.live(time.Now().UTC()) {
+		g.log.Info("confirm refused: its offer is no longer live", "backend", backend, "conversation", rec.Key)
+		g.tellConfirmRefused(rec.Key, msg, backend, noticeTurnNotStarted+noticeConfirmRefused)
+		return false
+	}
 	offer.Used, offer.UsedBy = true, msg.MessageID
 	if err := withRetry(kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
 		// Not spent: the press is refused and the presser told to press
@@ -282,14 +306,31 @@ func (g *Gateway) admitConfirm(ctx context.Context, rec *SessionRecord, msg *Inb
 		// the offer as used.
 		offer.Used, offer.UsedBy = false, ""
 		g.log.Error("confirm refused: the offer could not be marked used", "conversation", rec.Key, "offer", offer.ID, "err", err)
-		g.tellConfirmRefused(rec.Key, *msg, backend, noticeTurnNotStarted+noticeConfirmNotRecorded)
+		g.tellConfirmRefused(rec.Key, msg, backend, noticeTurnNotStarted+noticeConfirmNotRecorded)
 		return false
 	}
-	askForOffer(msg, offer)
-	// The offer's task is on the "confirm offer recorded" line, beside the
-	// offer id; the turn this admits logs its own task at ingress.
-	g.log.Info("confirm admitted", "backend", backend, "conversation", rec.Key, "offer", offer.ID)
+	g.log.Info("confirm offer spent", "backend", backend, "conversation", rec.Key, "offer", offer.ID)
 	return true
+}
+
+// unspendOffer puts back the spend of a confirm whose task did not start
+// (startTask returned no task), and writes the record: only the spend this
+// message made (UsedBy), never another press's. The offer stays live for a
+// press that may start, as a turn refused before the spend leaves it. A
+// write that fails leaves it spent, in memory as on the bucket, which fails
+// closed.
+func (g *Gateway) unspendOffer(ctx context.Context, rec *SessionRecord, msg InboundMessage) {
+	offer := rec.Offer
+	if offer == nil || offer.ID != msg.confirmOffer || !offer.Used || offer.UsedBy != msg.MessageID {
+		return
+	}
+	offer.Used, offer.UsedBy = false, ""
+	if err := withRetry(kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
+		offer.Used, offer.UsedBy = true, msg.MessageID
+		g.log.Error("confirm offer left spent: its task did not start and the record did not take the put-back", "conversation", rec.Key, "offer", offer.ID, "err", err)
+		return
+	}
+	g.log.Info("confirm offer put back: its task did not start", "conversation", rec.Key, "offer", offer.ID)
 }
 
 // tellConfirmRefused tells a refused confirm's presser text: privately
