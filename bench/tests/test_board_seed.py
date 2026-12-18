@@ -215,9 +215,11 @@ def _module_constant(src: str, name: str) -> Any:
     """The value a module-level assignment gives ``name`` in Python source,
     plain (``X = ...``) or annotated (``X: int = ...``), read with ast rather
     than imported: a literal, or Hermes' ``tuple("a b ...".split())`` field
-    list. Anything else, or no such assignment, raises."""
+    list. The last such assignment wins, as it does when the module runs.
+    Anything else, or no such assignment, raises."""
     import ast
 
+    found: Any = None
     for node in ast.parse(src).body:
         if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == name for t in node.targets):
             value = node.value
@@ -230,9 +232,12 @@ def _module_constant(src: str, name: str) -> Any:
                 and isinstance(value.args[0].func, ast.Attribute) and value.args[0].func.attr == "split"
                 and not value.args[0].args and isinstance(value.args[0].func.value, ast.Constant)
                 and isinstance(value.args[0].func.value.value, str)):
-            return tuple(value.args[0].func.value.value.split())
-        return ast.literal_eval(value)
-    raise LookupError(f"no module-level assignment to {name}")
+            found = ("ok", tuple(value.args[0].func.value.value.split()))
+        else:
+            found = ("ok", ast.literal_eval(value))
+    if found is None:
+        raise LookupError(f"no module-level assignment to {name}")
+    return found[1]
 
 
 @pytest.mark.parametrize(
@@ -242,6 +247,7 @@ def _module_constant(src: str, name: str) -> Any:
         ("KANBAN_LIST_MAX_LIMIT: int = 200\n", 200),
         ("KANBAN_LIST_MAX_LIMIT = 200_000\n", 200_000),
         ('_TASK_SUMMARY_FIELDS = tuple(\n    "id title "\n    "status".split())\n', ("id", "title", "status")),
+        ("KANBAN_LIST_MAX_LIMIT = 100\nKANBAN_LIST_MAX_LIMIT = 200\n", 200),
     ],
 )
 def test_a_module_constant_is_read_whole(src: str, want: Any) -> None:
