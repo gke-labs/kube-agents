@@ -370,13 +370,12 @@ def test_the_main_tf_passes_every_setting_the_script_reads_on_both_paths():
     assert "on_failure" not in re.sub(r"#[^\n]*", "", main)
 
 
-def test_the_stacks_defaults_name_the_repository_the_prompt_names():
+def test_the_stacks_defaults_name_the_repository_the_checks_name():
     variables = (STACK / "variables.tf").read_text()
     defaults = dict(re.findall(r'variable "(target_repository_[a-z]+)" \{.*?default\s+= "([^"]+)"', variables, re.S))
     settings = _settings(target_owner=defaults["target_repository_owner"], target_name=defaults["target_repository_name"])
     assert settings.target_entry == TARGET_ENTRY
     doc = yaml.safe_load(TASK.read_text())
-    assert TARGET in doc["prompt"]
     assert TARGET in doc["expected_output"]
     # Every check that names the repository names this one.
     named = re.findall(r"kube-agents-evals-[a-z-]+", json.dumps(doc["verification_spec"]))
