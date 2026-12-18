@@ -6821,6 +6821,27 @@ class SnapshotRouteTest(unittest.TestCase):
         self.assertIn("https://gitlab.com/acme/other.git", self.clone_argv())
         self.assertEqual((self.HELPER_CLEARED,), self.clone_config())
 
+    def test_a_bare_name_that_the_dispatch_does_not_resolve_runs_the_verb_with_the_same_roles(self):
+        # A role-selected `snapshot` of a bare name that the dispatch does not
+        # resolve runs with the roles of each role-selected `snapshot`.
+        # Through the real dispatch and the real verb, for the shell and for a
+        # caller with no role: the name is read from github.com with no
+        # credential.
+        broker = self.gitlab_only()
+        body = {"repository": "acme/plans"}
+        shell = credential_proxy.Principal(
+            workload="system:serviceaccount:ns:agent", uid="u", groups=(), role=credential_proxy.CALLER_ROLE_SHELL
+        )
+        for case, principal in (("the shell", shell), ("a caller with no role", None)):
+            with self.subTest(case=case):
+                self.forget_the_calls()
+                with mock.patch.object(broker, "snapshot", wraps=broker.snapshot) as verb:
+                    status, payload = self.post_verb("snapshot", body, principal, broker=broker)
+                verb.assert_called_once_with(body, held_to=credential_proxy.ROLE_SELECTED_SNAPSHOT_ROLES)
+                self.assert_reached_the_clone(status, payload)
+                self.assertIn("https://github.com/acme/plans.git", self.clone_argv())
+                self.assertEqual(((self.HELPER_CLEARED,), [], []), (self.clone_config(), self.refreshed, self.minted))
+
     def test_a_bare_name_the_install_s_own_forge_registers_is_read_there_and_not_on_github_com(self):
         # The same name on github.com can belong to anyone; `clone` reads a
         # bare name on the install's one forge, and so does `snapshot` when

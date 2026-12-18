@@ -25623,11 +25623,10 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 named, outside = payload.get("repository"), None
                 if role_selected:
                     named, outside = self.vcs.snapshot_source(named)
-                    if outside is None:
-                        # The verb reads the role again to choose its credential: it
-                        # holds that read to the roles a role-selected caller is
-                        # admitted for.
-                        route = functools.partial(route, held_to=ROLE_SELECTED_SNAPSHOT_ROLES)
+                    # The verb reads the role again to choose its credential: it
+                    # holds that read to the roles a role-selected caller is
+                    # admitted for.
+                    route = functools.partial(route, held_to=ROLE_SELECTED_SNAPSHOT_ROLES)
                 elif managed_only:
                     named, outside = self.vcs.snapshot_source(named)
                     if outside is not None:

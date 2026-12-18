@@ -2649,7 +2649,10 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             status, answer = ask(shell, bare_name)
             self.assertEqual(200, status, answer)
             self.assertEqual(([bare_name], [], []), (ran, resolved, asked))
-            self.assertEqual([None], holds, "the shell's snapshot must run as before")
+            # A role-selected `snapshot` runs with its set of roles.
+            self.assertEqual(
+                [cp.ROLE_SELECTED_SNAPSHOT_ROLES], holds, "the shell's snapshot ran with no set of roles, or another one"
+            )
             reset()
             status, answer = ask(curator, url(managed))
             self.assertEqual(200, status, answer)

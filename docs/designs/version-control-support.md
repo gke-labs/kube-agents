@@ -3898,8 +3898,8 @@ unreadable list is a 503, and a repository on no list is refused. For the
 curator's `snapshot` the route asks the lists first, as for `clone`. The route
 hands each of the two verbs the roles that it admits the caller for. For `clone`
 and for the curator's `snapshot` they are managed, and project where the project
-gate admits the caller. For each other `snapshot` that the route resolves they
-are managed, context and unregistered. The verb then holds the role that it
+gate admits the caller. For each other `snapshot` they are managed, context and
+unregistered. The verb then holds the role that it
 reads to that set: a role outside the set is refused as a repository on no list
 (`REPOSITORY_NOT_MANAGED`). At the read of the verb, an unreadable list is a
 503 (`REPOSITORY_LISTS_UNAVAILABLE`) for a set with no unregistered role, and

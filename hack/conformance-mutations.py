@@ -1119,11 +1119,22 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-role-selected-snapshot-runs-with-no-set-of-roles",
         "agents/platform/scripts/credential_proxy.py",
-        ('                        route = functools.partial(route, held_to=ROLE_SELECTED_SNAPSHOT_ROLES)\n',
-         '                        route = functools.partial(route)\n'),
+        ('                    route = functools.partial(route, held_to=ROLE_SELECTED_SNAPSHOT_ROLES)\n',
+         '                    route = functools.partial(route)\n'),
         "test_A3_clone_and_snapshot_hold_the_role_they_read_to_the_roles_of_the_caller",
         "call a role-selected `snapshot` with the payload alone, since the "
         "dispatch has asked the project gate before the verb -- the verb then "
+        "chooses its credential by the role that it reads, with no set to hold it to. "
+        "NOISY by construction against the row of the `snapshot` hold, which "
+        "reads the same set",
+    ),
+    Mutation(
+        "A3-snapshot-outside-the-host-table-runs-with-no-set-of-roles",
+        "agents/platform/scripts/credential_proxy.py",
+        ('                    route = functools.partial(route, held_to=ROLE_SELECTED_SNAPSHOT_ROLES)\n',
+         '                    route = functools.partial(route, held_to=ROLE_SELECTED_SNAPSHOT_ROLES) if outside is None else route\n'),
+        "test_A3_a_profile_callers_snapshot_is_held_to_a_managed_repository",
+        "hand the set only for a name that the dispatch resolves -- the verb then "
         "chooses its credential by the role that it reads, with no set to hold it to",
     ),
     Mutation(
