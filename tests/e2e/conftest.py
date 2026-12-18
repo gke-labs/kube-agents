@@ -443,15 +443,18 @@ _DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 def _mcp_token(namespace: str) -> "_Secret":
     """The MCP server's bearer token, read the way the reference page says a
     client reads it. Fails naming the Secret, never printing a value."""
-    secret = f"{_AGENT_NAME}-a2a-mcp-token"
+    secret_name = f"{_AGENT_NAME}-a2a-mcp-token"
     res = subprocess.run(
-        ["kubectl", "get", "secret", secret, "-n", namespace, "-o", f"jsonpath={{.data.{_MCP_TOKEN_KEY}}}"],
+        ["kubectl", "get", "secret", secret_name, "-n", namespace, "-o", f"jsonpath={{.data.{_MCP_TOKEN_KEY}}}"],
         capture_output=True, text=True, check=False,
     )
     if res.returncode != 0 or not res.stdout.strip():
-        pytest.fail(f"could not read secret/{secret} key {_MCP_TOKEN_KEY} in {namespace} "
+        pytest.fail(f"could not read secret/{secret_name} key {_MCP_TOKEN_KEY} in {namespace} "
                     f"(rc={res.returncode}): {res.stderr.strip()[:300]}")
-    return _Secret(base64.b64decode(res.stdout.strip()).decode("utf-8").strip())
+    token = base64.b64decode(res.stdout.strip()).decode("utf-8").strip()
+    if not token:
+        pytest.fail(f"secret/{secret_name} key {_MCP_TOKEN_KEY} in {namespace} is empty")
+    return _Secret(token)
 
 
 @pytest.fixture(scope="session")

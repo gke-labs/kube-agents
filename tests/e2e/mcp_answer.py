@@ -35,6 +35,10 @@ _TRAILERS = (
 
 def completed_answer(text: str) -> Tuple[Optional[str], str]:
     """(answer, "") for a completed turn with an answer, else (None, reason)."""
+    # Everything from the first trailer on is the server's own paragraphs,
+    # card reports among them: an agent writes those, and a report line can
+    # read like a head line at column 0. Only text before it is the turn's.
+    text = text[:min((i for i in (text.find(t) for t in _TRAILERS) if i >= 0), default=len(text))]
     head = _HEAD.search(text)
     if head is None:
         return None, "no task in the answer (the gateway answered with notices only, or refused)"
@@ -50,9 +54,7 @@ def completed_answer(text: str) -> Tuple[Optional[str], str]:
         if cstate != "completed" or _STILL_RUNNING in crest:
             return None, f"the delegated task that answered ended {cstate}{crest}"
         start = child.end()
-    body = text[start:]
-    cut = min((i for i in (body.find(t) for t in _TRAILERS) if i >= 0), default=len(body))
-    answer = body[:cut].strip()
+    answer = text[start:].strip()
     if not answer:
         return None, "the turn completed with no answer"
     return answer, ""
