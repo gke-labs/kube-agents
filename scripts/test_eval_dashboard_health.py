@@ -338,6 +338,21 @@ class RepKinds(unittest.TestCase):
         )
         self.assertEqual(health.FIXTURE_DRIFT_MARKER, f"({label}:")
 
+    def test_the_fixture_age_marker_is_the_bench_modules(self):
+        module = SCORER.parent / "fixture_age.py"
+        label = next(
+            line.split("=", 1)[1].strip().strip('"')
+            for line in module.read_text(encoding="utf-8").splitlines()
+            if line.startswith("FIXTURE_AGE_LABEL = ")
+        )
+        self.assertEqual(health.FIXTURE_AGE_MARKER, f"({label}:")
+
+    def test_reps_under_an_age_gate_are_neither_graded_nor_storms(self):
+        aged = {"result": "infra", "reason": "KUBE_AGENTS_INFRA_FAILURE: the record holds no scored run, so there is nothing to grade (fixture-age:idle-nodepool: available from day 7 (the seeded fleet on kube-agents-evals-7 is 3 day(s) old))"}
+        self.assertEqual(health.rep_kind(aged), "fixture")
+        r = health.Run({"build_id": "1", "pr": 1, "result": "SUCCESS", "tasks": [{"name": "x", "result": "infra", "reps": [dict(aged, n=i + 1) for i in range(3)]}]})
+        self.assertEqual((r.storm_reps, r.total_reps), (0, 3))
+
     def test_drifted_fixture_reps_are_neither_graded_nor_storms(self):
         drifted = {"result": "infra", "reason": "KUBE_AGENTS_INFRA_FAILURE: the record holds no scored run, so there is nothing to grade (fixture-drift:crashloop-workload: pod crashloop status.containerStatuses[*].lastState.terminated.reason any_eq OOMKilled: observed none)"}
         self.assertEqual(health.rep_kind(drifted), "fixture")
@@ -3989,6 +4004,40 @@ class StormFromHarnessTextTest(unittest.TestCase):
     def test_an_ungraded_reason_is_read_whole(self):
         harness = "the agent's model call hit 'rate limit' (HTTP 429) before it answered"
         self.assertEqual(self.kind(harness), "storm")
+
+
+
+class CaseSpanTest(unittest.TestCase):
+    """The adjudicator reads the case spans the collector recorded, as the run page does (#9885)."""
+
+    GRADED = "VerificationCorrectness=0.5 (floor 1.0) -- "
+
+    def test_a_marked_storm_worded_expectation_is_a_fail_and_the_agents_storm_still_a_storm(self):
+        case = f"{self.GRADED}cap: required phrases absent from the report: ['http 429 seen']"
+        spans = [[len(self.GRADED), len(self.GRADED) + 3], [len(case) - len("['http 429 seen']"), len(case)]]
+        self.assertEqual(health.rep_kind({"result": "fail", "reason": case, "case_spans": spans}), "fail")
+        agent = f"{self.GRADED}reply: the gateway would post the reply: 'http 429'"
+        self.assertEqual(health.rep_kind({"result": "fail", "reason": agent, "case_spans": [[len(self.GRADED), len(self.GRADED) + 5]]}), "storm")
+
+    def test_only_the_spans_keep_a_marked_storm_phrase_out_of_the_storm_read(self):
+        # Wording no label parsing knows: only the span hides the case's phrase, so a
+        # health that ignored the spans would read a storm where the run page reads a fail.
+        reason = f"{self.GRADED}cap: the reply did not name the expected cause: 'http 429 from the node pool'"
+        start = reason.index("'http")
+        rep = {"result": "fail", "reason": reason, "case_spans": [[start, len(reason)]]}
+        self.assertEqual(health.rep_kind(rep), "fail")
+        self.assertEqual(classify.rep_kind(rep), "fail")
+        self.assertEqual(health.rep_kind({"result": "fail", "reason": reason}), "storm", "without the span it is the storm wording it reads as")
+
+    def test_a_trimmed_fixture_keeps_the_spans_inside_its_cut(self):
+        reason = "x" * 120 + "['rate-limit']"
+        rep = health._trimmed_rep({"result": "fail", "reason": reason, "case_spans": [[0, 3], [120, len(reason)], [200, 210]]})
+        self.assertEqual(rep["reason"], reason[: health.TRIM_REASON_CHARS])
+        self.assertEqual(rep["case_spans"], [[0, 3], [120, health.TRIM_REASON_CHARS]])
+        self.assertNotIn("case_spans", health._trimmed_rep({"result": "fail", "reason": "plain"}))
+        for junk in (["x"], [[1]], [[1, 2, 3]], [None], 5, "ab", None):
+            self.assertNotIn("case_spans", health._trimmed_rep({"result": "fail", "reason": "plain text", "case_spans": junk}), junk)
+            self.assertEqual(health.rep_kind({"result": "fail", "reason": "plain text", "case_spans": junk}), "fail", junk)
 
 
 if __name__ == "__main__":

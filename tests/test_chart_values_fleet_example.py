@@ -50,7 +50,7 @@ _REQUIRED = [
 _CR_TEMPLATE = "templates/platform-agent-cr.yaml"
 _OPERATOR_TEMPLATE = "templates/operator-deployment.yaml"
 _OPERATOR_CONTAINER = "manager"
-_SITE_ROUTE = "/kube-agents/deploy/fleet-sizing/"
+_SITE_ROUTE = "/deploy/fleet-sizing/"
 _EXAMPLE_NAME = "values-fleet.yaml"
 
 # The operator's allowlist for spec.deployment.env onto the agent container

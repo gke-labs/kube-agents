@@ -79,6 +79,30 @@ def _render(values_text: str | None = None, extra_args: list[str] | None = None)
             os.unlink(values_path)
 
 
+def _fallback_routes(config: dict) -> list[tuple[str, str, str]]:
+    """(setting, alias, target) for every fallback a rendered config names.
+
+    LiteLLM's router takes each fallback setting from router_settings or, as a
+    module attribute, from litellm_settings: fallbacks, context_window_fallbacks
+    and content_policy_fallbacks as a list of {alias: [targets]}, where the
+    alias "*" means every alias, and default_fallbacks as a list of targets for
+    every alias. Any list under a key naming a fallback counts, so a setting
+    LiteLLM adds later is read too.
+    """
+    aliases = [entry["model_name"] for entry in config["model_list"]]
+    routes = []
+    for section in ("router_settings", "litellm_settings"):
+        for setting, value in (config.get(section) or {}).items():
+            if "fallback" not in setting or not isinstance(value, list):
+                continue
+            for item in value:
+                pairs = item.items() if isinstance(item, dict) else [("*", [item])]
+                for alias, targets in pairs:
+                    sources = aliases if alias == "*" else [alias]
+                    routes += [(setting, s, t) for t in targets for s in sources if s != t]
+    return routes
+
+
 @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
 class ReasoningFallbackRenderTest(unittest.TestCase):
     def _documents(self, values_text: str | None = None, extra_args: list[str] | None = None):
@@ -268,6 +292,46 @@ litellm:
             _VERTEX_VALUES + f"  fallback:\n    modelName: {_MODEL}\n    reasoningEffort: low\n"
         )
         self._fails(values, "cannot fall back to itself")
+
+    def test_every_fallback_serves_the_model_of_the_alias_it_backs(self) -> None:
+        """A router fallback to another model is a degraded mode that the agent
+        cannot see. On a test install, a default_fallbacks entry to a 2B-class
+        model answered agent requests after transient errors from the primary;
+        its tool calls carried schema placeholders and null bodies, and the
+        delegated workers completed on them. This holds the chart to the
+        primary's model: the fallback alias serves it at its own reasoning
+        effort, no render routes a failed call to another model or server, and
+        no alias has a second deployment, which LiteLLM retries on as well.
+        A backup endpoint that does is a separate, opt-in setting that names
+        the model that answered; it changes this test on purpose, not in
+        passing."""
+        cases = {
+            "unset": _VERTEX_VALUES,
+            "vertex_ai": _LAB_VALUES,
+            "gemini": "litellm:\n  modelProvider: gemini\n  fallback:\n    reasoningEffort: medium\n    numRetries: 2\n",
+            "anthropic": "litellm:\n  modelProvider: anthropic\n  fallback:\n    modelName: slow-lane\n    reasoningEffort: high\n",
+            "openai_compatible": (
+                "litellm:\n  modelProvider: openai_compatible\n  modelDefaultName: google/gemma-4-26b-a4b-it\n"
+                "  openaiCompatible:\n    apiBase: http://llm.models.svc.cluster.local/v1\n    targetPort: 8000\n"
+                "  fallback:\n    reasoningEffort: low\n"
+            ),
+        }
+        for name, values in cases.items():
+            with self.subTest(case=name):
+                configmap, _ = self._documents(values)
+                config = self._config(configmap)
+                names = [e["model_name"] for e in config["model_list"]]
+                self.assertEqual(len(names), len(set(names)), names)
+                params = {e["model_name"]: e["litellm_params"] for e in config["model_list"]}
+                routes = _fallback_routes(config)
+                self.assertEqual(bool(routes), name != "unset", routes)
+                for section in ("router_settings", "litellm_settings"):
+                    self.assertNotIn("default_fallbacks", config.get(section) or {}, section)
+                for setting, alias, target in routes:
+                    route = f"{setting}: {alias} -> {target}"
+                    self.assertIn(target, params, route)
+                    for key in ("model", "api_base"):
+                        self.assertEqual(params[target].get(key), params[alias].get(key), f"{route}, {key}")
 
     def test_schema_rejects_an_unknown_effort_and_unknown_fallback_keys(self) -> None:
         self._fails("litellm:\n  fallback:\n    reasoningEffort: extreme\n", "reasoningEffort")

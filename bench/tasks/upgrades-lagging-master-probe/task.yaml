@@ -215,6 +215,11 @@ verification_spec:
           # leading space, as " moved ahead" is: the bare form sits inside
           # "flags its". Same record as the pattern below.
           " lags its",
+          # 2026-12-18: the same verb before "the". Bound to a leading space
+          # for the same reason: the bare form sits inside "flags the". The
+          # record is the blocking presubmit's runs of 2026-12-17 and
+          # 2026-12-18 in gs://kube-agents-evals-presubmit-logs/.
+          " lags the",
           # 2026-10-01: "is trailing its release channel default" (#2133's
           # presubmit on 40cfec3c, rep 2).
           "trailing its",

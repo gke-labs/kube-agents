@@ -10,8 +10,15 @@ image registries: gke.gcr.io and regional gke-release mirrors, read read-only on
 all 36 readable pool host clusters, 2026-12-15).
 """
 
+import contextlib
 import copy
+import io
 import json
+import os
+import pathlib
+import re
+import signal
+import tempfile
 import unittest
 
 import prerecord_check as pc
@@ -77,6 +84,12 @@ class Cluster:
         self.namespaced = {k: [] for k in pc.NAMESPACED_KINDS}
         self.namespaced["services"] = [labelled(n, CHART) for n in ("inference-gateway", "inference-gateway-upstream")]
         self.namespaced["endpointslices"] = [labelled("inference-gateway-x", owner={"kind": "Service", "name": "inference-gateway"})]
+        # The chart's Deployments, which the answer path's ReplicaSets name as owner.
+        self.namespaced["deployments"] = [labelled(d, CHART) for d in pc.ANSWER_DEPLOYMENTS]
+        # Controllers outside the agent namespace, by resource, for -A lists.
+        self.others = {k: [] for k in ("replicasets", "statefulsets", "jobs", "cronjobs")}
+        # The chart's custom resources, by resource, in the agent namespace.
+        self.custom = {}
         self.daemonsets = [dict(labelled("anetd", {pc.GKE_ADDON_LABEL: "Reconcile"}), metadata={
             "name": "anetd", "namespace": "kube-system", "labels": {pc.GKE_ADDON_LABEL: "Reconcile"}})]
         self.zones = ["eval-internal", "gke-platform-agent-host-2d9f4197-dns"]
@@ -101,6 +114,8 @@ class Cluster:
             {"metadata": {"name": "relay", "namespace": "default"}, "spec": {"containers": [{}]}},
         ]
         self.iam_exit = 0
+        # What the verifier writes to --report: a dict, raw text, or None for nothing written.
+        self.iam_report = None
         self.helm_exit = 0
         self.registry_digest = PROXY_DIGEST
         self.pods = [pod("litellm-1", "litellm", LITELLM_IMAGE, env, "sha256:" + "a" * 64),
@@ -120,14 +135,27 @@ class Cluster:
         if cmd[1:4] == ["artifacts", "docker", "images"]:
             return (0, self.registry_digest + "\n", "") if self.registry_digest else (1, "", "not found")
         if "--checks" in cmd:
+            if self.iam_report is not None and "--report" in cmd:
+                text = self.iam_report if isinstance(self.iam_report, str) else json.dumps(self.iam_report)
+                with open(cmd[cmd.index("--report") + 1], "w", encoding="utf-8") as fh:
+                    fh.write(text)
             return self.iam_exit, "", ""
         raise AssertionError(f"unexpected command {cmd}")
+
+    def agent_replicasets(self):
+        """The answer path's ReplicaSets, then any a test adds, in the agent namespace."""
+        return [{"metadata": {"name": d + "-rs", "ownerReferences": [{"kind": "Deployment", "name": d}]}}
+                for d in pc.ANSWER_DEPLOYMENTS] + self.namespaced["replicasets"]
 
     def kubectl(self, cmd, stdin):
         argv = [a for a in cmd[1:] if not a.startswith("--request-timeout")]
         ns = argv[argv.index("-n") + 1] if "-n" in argv else None
         verb = [a for i, a in enumerate(argv) if a not in ("-n", "-o", "json", "-A") and (i == 0 or argv[i - 1] not in ("-n", "-o", "-l"))]
         out = None
+        if ns not in (None, NS) and verb[1] in pc.TEMPLATE_CONTROLLERS:
+            # Another namespace: the cluster-wide list, narrowed to it.
+            items = json.loads(self.kubectl(["kubectl", "get", verb[1], "-A", "-o", "json"], None)[1])["items"]
+            return 0, json.dumps({"items": [o for o in items if o["metadata"].get("namespace") == ns]}), ""
         if verb[:1] == ["create"]:
             names = [line.split(":", 1)[1].strip() for line in stdin.splitlines() if line.startswith("  name:")]
             kinds = [line.split(":", 1)[1].strip() for line in stdin.splitlines() if line.startswith("kind:")]
@@ -143,9 +171,15 @@ class Cluster:
             out = self.live[("Service", verb[2])]
         elif verb[1] == "deployment":
             out = self.live[("Deployment", verb[2])]
+        elif verb[1] == "replicasets" and "-A" in argv:
+            out = {"items": [dict(r, metadata=dict(r["metadata"], namespace=NS)) for r in self.agent_replicasets()]
+                   + self.other_replicasets + self.others["replicasets"]}
+        elif verb[1] in ("statefulsets", "jobs", "cronjobs") and "-A" in argv:
+            out = {"items": self.others[verb[1]]}
+        elif verb[1].endswith("." + pc.CR_GROUP):
+            out = {"items": self.custom.get(verb[1], [])}
         elif verb[1] == "replicasets":
-            out = {"items": [{"metadata": {"name": d + "-rs", "ownerReferences": [{"kind": "Deployment", "name": d}]}}
-                             for d in pc.ANSWER_DEPLOYMENTS] + self.other_replicasets}
+            out = {"items": self.agent_replicasets()}
         elif verb[1] == "endpointslices" and "-l" in argv:
             svc = argv[argv.index("-l") + 1].split("=", 1)[1]
             out = {"items": self.slices.get(svc, [])}
@@ -156,7 +190,8 @@ class Cluster:
         elif verb[1] == "namespaces":
             out = {"items": self.namespaces}
         elif verb[1] == "deployments" and "-A" in argv:
-            out = {"items": self.namespaced["deployments"] + self.other_deployments}
+            out = {"items": [dict(d, metadata=dict(d["metadata"], namespace=NS)) for d in self.namespaced["deployments"]]
+                   + self.other_deployments}
         elif verb[1] == "pods" and ns == NS:
             # The namespace sweep and the answer-path read ask for the same list.
             out = {"items": self.pods + self.namespaced["pods"]}
@@ -164,7 +199,32 @@ class Cluster:
             out = {"items": self.namespaced[verb[1]]}
         if out is None:
             raise AssertionError(f"unexpected kubectl {argv}")
-        return 0, json.dumps(out), ""
+        return 0, json.dumps(with_uids(out)), ""
+
+
+def with_uids(out):
+    """A list as the API server returns it: every object and ownerReference has
+    a uid. One not given is "u-<name>"; a test sets uid=None to leave it out."""
+    out = copy.deepcopy(out)
+    for obj in out.get("items", []):
+        meta = obj.setdefault("metadata", {})
+        meta.setdefault("uid", "u-" + meta.get("name", ""))
+        for ref in meta.get("ownerReferences") or []:
+            ref.setdefault("uid", "u-" + ref.get("name", ""))
+    return out
+
+
+def iam_report(*finding_ids, details=(), unread=()):
+    """The verifier's --report with a failing IAM record naming these findings."""
+    record = {"status": "fail", "findings": [{"id": i} for i in finding_ids], "details": list(details), "unread": list(unread)}
+    return {"schema_version": 1, "project": "p", "checks": {"iam": record}}
+
+
+def keep_process_state(test):
+    """pc.main installs a SIGTERM handler and sets a deadline for the whole process; put both back so no later
+    test or the runner inherits them."""
+    test.addCleanup(signal.signal, signal.SIGTERM, signal.getsignal(signal.SIGTERM))
+    test.addCleanup(pc._DEADLINE.__setitem__, 0, pc._DEADLINE[0])
 
 
 def check(cluster, verifier="v.py"):
@@ -230,6 +290,193 @@ class LeftoverTest(_MismatchBase):
         cl.iam_exit = 1
         self.assert_mismatch(cl, "IAM")
 
+    def test_missing_grants_alone_pass_and_are_kept_in_the_report(self):
+        # #9927's network-planter role, not yet granted everywhere: a missing grant changes no recorded answer.
+        cl = Cluster()
+        cl.iam_exit = 1
+        cl.iam_report = iam_report("iam/eval-runner/missing/network-planter-role", "iam/platform-gsa/missing/roles/viewer",
+                                   "iam/litellm-gsa/absent", "iam/platform-gsa/workload-identity",
+                                   "iam/fleet-reader/token-creator/the-eval-runner")
+        code, c = check(cl)
+        self.assertEqual((code, c.findings), (pc.EXIT_CLEAN, []))
+        self.assertEqual(len(c.ignored_iam), 5)
+        self.assertTrue(any("ignored" in note for note in c.notes))
+
+    def test_an_extra_public_or_widened_grant_is_still_a_mismatch(self):
+        for finding in ("iam/platform-gsa/extra/roles/editor", "iam/public/roles/viewer",
+                        "iam/platform-gsa/calendar-mode-advice-role/permissions", "iam/failed", "iam/something/new"):
+            with self.subTest(finding=finding):
+                cl = Cluster()
+                cl.iam_exit = 1
+                cl.iam_report = iam_report("iam/eval-runner/missing/network-planter-role", finding)
+                code, c = check(cl)
+                self.assertEqual(code, pc.EXIT_MISMATCH)
+                self.assertEqual(c.findings, [f"project IAM: {finding} (v.py --checks iam)"])
+                self.assertEqual(c.ignored_iam, ["iam/eval-runner/missing/network-planter-role"])
+
+    def test_an_iam_report_it_cannot_read_fails_closed(self):
+        for report in ("{not json", {"checks": {}}, {"checks": {"iam": {"status": "fail", "findings": []}}},
+                       {"checks": {"iam": {"status": "fail", "findings": [{"observed": "no id"}]}}}, None):
+            with self.subTest(report=report):
+                cl = Cluster()
+                cl.iam_exit = 1
+                cl.iam_report = report
+                code, c = check(cl)
+                self.assertEqual(code, pc.EXIT_MISMATCH)
+                self.assertTrue(any("could not be read" in f for f in c.findings), c.findings)
+
+    def test_lease_silent_findings_are_ignored(self):
+        counted, ignored, _, _ = pc.iam_report_findings(json.dumps(iam_report("iam/odd/lease-silent", "iam/public/roles/x")),
+                                                        frozenset({"iam/odd/lease-silent"}))
+        self.assertEqual((counted, ignored), (["iam/public/roles/x"], ["iam/odd/lease-silent"]))
+
+    def test_a_policy_it_could_not_read_fails_closed_beside_ignored_findings(self):
+        # The verifier names no finding for a read or parse it could not finish; the grants that would show an
+        # extra or widened binding went unread, so the ignorable finding beside it does not make the run clean.
+        for detail in ("Failed reading the IAM policy for p: permission denied", "Failed parsing the IAM policy for p: bad json",
+                       "Failed parsing roles/x on p: oops"):
+            with self.subTest(detail=detail):
+                cl = Cluster()
+                cl.iam_exit = 1
+                cl.iam_report = iam_report("iam/platform-gsa/workload-identity", details=["some aggregate line", detail])
+                code, c = check(cl)
+                self.assertEqual(code, pc.EXIT_MISMATCH)
+                self.assertTrue(any("not fully read" in f for f in c.findings), c.findings)
+
+    def test_a_bound_calendar_role_it_could_not_read_fails_closed_unless_absent(self):
+        # The verifier files an unreadable bound role under its missing finding; only a NOT_FOUND means absent.
+        # The project id sits in the prefix and may hold a word like 404; only the quoted error decides.
+        p = "kube-agents-evals-404"
+        prefix = (f"The platform agent GSA is bound to projects/{p}/roles/kubeAgentsCalendarModeAdvice on {p}, "
+                  "but the role could not be read (")
+        for err, want in (("ERROR: (gcloud.iam.roles.describe) INVALID_ARGUMENT: bad", pc.EXIT_MISMATCH),
+                          ("File /creds.json was not found.", pc.EXIT_MISMATCH),
+                          ("ERROR: (gcloud.iam.roles.describe) NOT_FOUND: The role named x was not found.", pc.EXIT_CLEAN)):
+            with self.subTest(err=err):
+                cl = Cluster()
+                cl.iam_exit = 1
+                cl.iam_report = iam_report("iam/platform-gsa/missing/calendar-mode-advice-role",
+                                           details=[prefix + err + "), so the binding grants nothing"])
+                code, c = check(cl)
+                self.assertEqual(code, want, c.findings)
+
+    def test_only_the_quoted_errors_first_line_says_absent(self):
+        # The offset, the spelling and the line are each pinned: a NOT_FOUND: in the prefix, without its colon, in
+        # another case, or on a line after the quoted error's ERROR: line is not the role absent; a WARNING: line
+        # before it does not hide it.
+        p = "kube-agents-evals-7"
+        prefix = (f"The platform agent GSA is bound to projects/{p}/roles/kubeAgentsCalendarModeAdvice on {p}, "
+                  "but the role could not be read (")
+        suffix = "), so the binding grants nothing"
+        for err, unread in (
+            ("ERROR: (gcloud.iam.roles.describe) NOT_FOUND: The role named x was not found.", False),
+            ("ERROR: (gcloud.iam.roles.describe) NOT_FOUND The role named x was not found.", True),
+            ("ERROR: (gcloud.iam.roles.describe) not_found: the role named x was not found.", True),
+            ("ERROR: (gcloud.iam.roles.describe) Not_Found: x", True),
+            ("ERROR: (gcloud.iam.roles.describe) INVALID_ARGUMENT: bad\ncaused by: NOT_FOUND: something else", True),
+            ("ERROR: (gcloud.iam.roles.describe) 404 the role was not found", True),
+            ("WARNING: This command is using service account impersonation.\n"
+             "ERROR: (gcloud.iam.roles.describe) NOT_FOUND: The role named x was not found.", False),
+            ("WARNING: Python 3.9 is deprecated.\nERROR: (gcloud.iam.roles.describe) INVALID_ARGUMENT: bad", True),
+        ):
+            with self.subTest(err=err):
+                self.assertEqual(pc.unreadable_role(prefix + err + suffix), unread)
+        # The search starts after the prefix: a prefix that carried the word reads nothing into it.
+        self.assertTrue(pc.unreadable_role(prefix.replace(f"on {p}", "on NOT_FOUND:") + "ERROR: INVALID_ARGUMENT: x" + suffix))
+
+    def test_the_unreadable_roles_finding_keeps_the_errors_status(self):
+        cl = Cluster()
+        cl.iam_exit = 1
+        detail = ("The platform agent GSA is bound to projects/kube-agents-evals-7/roles/kubeAgentsCalendarModeAdvice on "
+                  "kube-agents-evals-7, but the role could not be read (ERROR: (gcloud.iam.roles.describe) "
+                  "INVALID_ARGUMENT: the request was malformed), so the binding grants nothing")
+        cl.iam_report = iam_report("iam/platform-gsa/missing/calendar-mode-advice-role", details=[detail])
+        code, c = check(cl)
+        self.assertEqual(code, pc.EXIT_MISMATCH)
+        self.assertTrue(any("INVALID_ARGUMENT: the request was malformed" in f for f in c.findings), c.findings)
+
+    def test_every_account_slug_the_verifier_emits_is_ignorable_and_no_other_shape_is(self):
+        source = (pathlib.Path(__file__).resolve().parents[2] / "scripts" / "verify_ci_pool_project.py").read_text()
+        slugs = set(re.findall(r'"iam/([a-z0-9-]+)/(?:missing|absent|workload-identity)', source))
+        slugs |= set(re.search(r"^RUNNER_SLUGS = \{([^}]*)\}", source, re.MULTILINE).group(1).split('"')[1::2])
+        self.assertLessEqual({"platform-gsa", "litellm-gsa", "fleet-reader", "prow-runner", "nightly-runner"}, slugs)
+        for slug in sorted(slugs):
+            for suffix in ("missing", "missing/roles/x", "absent", "workload-identity"):
+                with self.subTest(slug=slug, suffix=suffix):
+                    self.assertTrue(pc.IAM_IGNORED_FINDING.match(f"iam/{slug}/{suffix}"))
+        for finding in ("iam/public/missing", "iam/Platform-GSA/missing", "iam/a b/missing", "iam//missing",
+                        "iam/a/b/missing", "iam/platform-gsa/extra/roles/x", "iam/platform-gsa/absent/x",
+                        "iam/platform-gsa/workload-identity/x", "iam/platform-gsa/missingx"):
+            with self.subTest(finding=finding):
+                self.assertIsNone(pc.IAM_IGNORED_FINDING.match(finding))
+
+    def test_the_verifiers_unreadable_role_detail_matches(self):
+        # Rebuild the detail from the verifier's own two f-string literals and run the pattern on it, so a change
+        # to either line (the "(" that opens the quoted error included) fails here.
+        source = (pathlib.Path(__file__).resolve().parents[2] / "scripts" / "verify_ci_pool_project.py").read_text()
+        m = re.search(r'f"(The platform agent GSA is bound to \{calendar_mode_role\}[^"\n]*)"\s*\n\s*f"([^"\n]*)"', source)
+        self.assertIsNotNone(m, "the verifier's unreadable-role detail moved")
+        template = m.group(1) + m.group(2)
+        detail = (template.replace("{calendar_mode_role}", "projects/p/roles/kubeAgentsCalendarModeAdvice")
+                  .replace("{project_id}", "p").replace("{err.strip()}", "ERROR: INVALID_ARGUMENT: bad"))
+        self.assertNotIn("{", detail, template)
+        self.assertTrue(pc.IAM_UNREADABLE_ROLE_DETAIL.match(detail), detail)
+        self.assertTrue(pc.unreadable_role(detail), detail)
+
+    def test_a_public_grant_is_never_ignored(self):
+        for finding in ("iam/public/missing", "iam/public/absent", "iam/public/workload-identity", "iam/public/missing/x"):
+            with self.subTest(finding=finding):
+                self.assertIsNone(pc.IAM_IGNORED_FINDING.match(finding))
+        self.assertTrue(pc.IAM_IGNORED_FINDING.match("iam/eval-runner/missing/network-planter-role"))
+
+    def test_ignored_iam_findings_are_written_to_the_report(self):
+        cl = Cluster()
+        cl.iam_exit = 1
+        cl.iam_report = iam_report("iam/platform-gsa/workload-identity", "iam/eval-runner/missing/network-planter-role")
+        report = os.path.join(tempfile.mkdtemp(), "r.json")
+        keep_process_state(self)
+        with contextlib.redirect_stdout(io.StringIO()):
+            code = pc.main(["--project", "p", "--verifier", "v.py", "--report", report], cl)
+        out = json.load(open(report))
+        self.assertEqual(code, pc.EXIT_CLEAN)
+        self.assertEqual(out["ignored_iam"], ["iam/platform-gsa/workload-identity", "iam/eval-runner/missing/network-planter-role"])
+
+    def test_an_unread_iam_read_beside_ignored_findings_is_noted(self):
+        cl = Cluster()
+        cl.iam_exit = 1
+        cl.iam_report = iam_report("iam/platform-gsa/workload-identity", unread=["the project policy read timed out"])
+        code, c = check(cl)
+        self.assertEqual((code, c.findings), (pc.EXIT_CLEAN, []))
+        self.assertTrue(any("left unread" in note for note in c.notes), c.notes)
+
+    def test_the_verifiers_unfinished_read_details_match(self):
+        # The fail-closed rule reads the verifier's own wording; this holds the two in step.
+        source = (pathlib.Path(__file__).resolve().parents[2] / "scripts" / "verify_ci_pool_project.py").read_text()
+        for phrase in ('f"Failed reading the IAM policy for', 'f"Failed parsing the IAM policy for', 'f"Failed parsing policy for',
+                       'f"Failed parsing {calendar_mode_role} on'):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, source)
+                self.assertTrue(pc.IAM_UNFINISHED_DETAIL.match(phrase[2:]))
+
+    def test_a_timeout_during_the_verifier_import_stops_the_run(self):
+        # The deadline or SIGTERM raises TimedOut wherever it lands; the import must not swallow it.
+        original = pc.importlib.util.spec_from_file_location
+
+        def interrupted(*args, **kwargs):
+            raise pc.TimedOut("signal 15")
+
+        pc.importlib.util.spec_from_file_location = interrupted
+        try:
+            with self.assertRaises(pc.TimedOut):
+                pc.lease_silent_findings("v.py")
+        finally:
+            pc.importlib.util.spec_from_file_location = original
+
+    def test_the_verifiers_lease_silent_set_loads(self):
+        verifier = pathlib.Path(__file__).resolve().parents[2] / "scripts" / "verify_ci_pool_project.py"
+        self.assertIn("iam/compute-sweeper/missing", pc.lease_silent_findings(str(verifier)))
+        self.assertEqual(pc.lease_silent_findings("/nonexistent/verifier.py"), frozenset())
+
     def test_an_iam_check_it_cannot_finish_is_only_a_note(self):
         cl = Cluster()
         cl.iam_exit = 2
@@ -275,6 +522,157 @@ class AnswerPathTest(_MismatchBase):
         cl.pods.append(old)
         code, c = check(cl)
         self.assertEqual((code, c.findings), (pc.EXIT_CLEAN, []))
+
+
+def check_with(cluster, *flags):
+    args = pc.parse(["--project", "p", "--verifier", "v.py", *flags])
+    c = pc.Check(args, cluster)
+    return c.run_all(), c
+
+
+def leftover_daemonset(cluster):
+    cluster.daemonsets.append({"metadata": {"name": "sniffer", "namespace": "default", "labels": {}}})
+    return cluster
+
+
+class EnforceTest(unittest.TestCase):
+    """--checks and --enforce (I-871): the re-record enforces eight checks and reports IAM."""
+
+    def test_a_finding_in_a_check_that_is_not_enforced_is_advisory(self):
+        code, c = check_with(leftover_daemonset(Cluster()), "--enforce", "check_answer_path")
+        self.assertEqual((code, c.findings, c.unread), (pc.EXIT_CLEAN, [], []))
+        self.assertTrue(any(a.startswith("check_daemonsets: ") and "default/sniffer" in a for a in c.advisory), c.advisory)
+
+    def test_an_answer_path_finding_still_fails(self):
+        cl = Cluster()
+        cl.pods[0]["status"]["containerStatuses"][0]["imageID"] = "x@sha256:" + "f" * 64
+        code, c = check_with(cl, "--enforce", "check_answer_path")
+        self.assertEqual(code, pc.EXIT_MISMATCH)
+        self.assertTrue(c.findings)
+
+    def test_an_answer_path_read_that_fails_still_fails(self):
+        cl = Cluster()
+        cl.helm_exit = 1
+        code, c = check_with(cl, "--enforce", "check_answer_path")
+        self.assertEqual(code, pc.EXIT_UNREAD)
+        self.assertTrue(any(u.startswith("check_answer_path") for u in c.unread), c.unread)
+
+    def test_a_failed_read_in_a_check_that_is_not_enforced_is_advisory(self):
+        cl = Cluster()
+        cl.helm_exit = 1
+        code, c = check_with(cl, "--enforce", "check_daemonsets")
+        self.assertEqual((code, c.unread), (pc.EXIT_CLEAN, []))
+        self.assertTrue(any(a.startswith("check_answer_path (unread): ") for a in c.advisory), c.advisory)
+
+    def test_checks_runs_only_the_named_checks(self):
+        code, c = check_with(leftover_daemonset(Cluster()), "--checks", "check_answer_path")
+        self.assertEqual((code, c.findings, c.advisory), (pc.EXIT_CLEAN, [], []))
+
+    def test_enforce_none_never_fails(self):
+        cl = leftover_daemonset(Cluster())
+        cl.helm_exit = 1
+        code, c = check_with(cl, "--enforce", "none")
+        self.assertEqual((code, c.findings, c.unread), (pc.EXIT_CLEAN, [], []))
+        self.assertEqual(len(c.advisory), 2)
+
+    def test_checks_that_leave_out_the_answer_path_never_read_it(self):
+        cl = Cluster()
+        cl.helm_exit = 1  # the answer path's read would fail
+        code, c = check_with(cl, "--checks", ",".join(n for n in pc.CHECK_NAMES if n != "check_answer_path"), "--enforce", "none")
+        self.assertEqual((code, c.unread), (pc.EXIT_CLEAN, []))
+        self.assertFalse([a for a in c.advisory if "check_answer_path" in a])
+
+    def test_a_timeout_that_leaves_an_enforced_check_unrun_still_fails(self):
+        cl = Cluster()
+        c = pc.Check(pc.parse(["--project", "p", "--enforce", "check_answer_path"]), cl)
+
+        def slow():
+            raise pc.TimedOut("deadline")
+
+        c.check_daemonsets = slow
+        self.assertEqual(c.run_all(), pc.EXIT_UNREAD)
+        self.assertTrue(any("check_answer_path" in u for u in c.unread), c.unread)
+
+    def test_a_timeout_counts_as_unread_even_when_nothing_is_enforced(self):
+        # The pre-claim run (--enforce none): a check that could not run must
+        # stop the tick, so the project goes back without a claim.
+        c = pc.Check(pc.parse(["--project", "p", "--checks", "check_daemonsets,check_iam", "--enforce", "none"]), Cluster())
+
+        def check_daemonsets():
+            raise pc.TimedOut("deadline")
+
+        c.check_daemonsets = check_daemonsets
+        self.assertEqual(c.run_all(), pc.EXIT_UNREAD)
+        self.assertTrue(any(u.startswith("timed out (deadline) in check_daemonsets") for u in c.unread), c.unread)
+
+    def test_a_timed_out_check_that_is_not_enforced_keeps_its_findings_advisory(self):
+        c = pc.Check(pc.parse(["--project", "p", "--checks", "check_daemonsets,check_iam", "--enforce", "none"]), Cluster())
+
+        def check_daemonsets():
+            c.findings.append("daemonset default/sniffer: leftover")
+            c.unread.append("pods: half read")
+            raise pc.TimedOut("deadline")
+
+        c.check_daemonsets = check_daemonsets
+        self.assertEqual(c.run_all(), pc.EXIT_UNREAD)
+        self.assertEqual(c.findings, [])
+        self.assertIn("check_daemonsets: daemonset default/sniffer: leftover", c.advisory)
+        self.assertIn("check_daemonsets (unread): pods: half read", c.advisory)
+        self.assertEqual(len(c.unread), 1, c.unread)
+
+    def test_a_timed_out_enforced_check_keeps_its_findings(self):
+        c = pc.Check(pc.parse(["--project", "p", "--checks", "check_answer_path"]), Cluster())
+
+        def check_answer_path():
+            c.findings.append("answer path: moved")
+            raise pc.TimedOut("deadline")
+
+        c.check_answer_path = check_answer_path
+        self.assertEqual(c.run_all(), pc.EXIT_MISMATCH)
+        self.assertEqual((c.findings, c.advisory), (["answer path: moved"], []))
+
+    def test_a_sigterm_right_after_a_check_returns_still_sorts_its_findings(self):
+        # The SIGTERM lands after check_daemonsets returned, before its results
+        # were sorted: main's between-checks path must still make them advisory.
+        c = pc.Check(pc.parse(["--project", "p", "--checks", "check_daemonsets", "--enforce", "none"]), Cluster())
+        c.findings.append("daemonset default/sniffer: leftover")
+        c._sorting = ("check_daemonsets", frozenset(), 0, 0)
+        c.finish_interrupted()
+        self.assertEqual(c.findings, [])
+        self.assertIn("check_daemonsets: daemonset default/sniffer: leftover", c.advisory)
+        c.finish_interrupted()  # nothing left to sort
+        self.assertEqual(c.advisory.count("check_daemonsets: daemonset default/sniffer: leftover"), 1)
+
+    def test_checks_takes_no_none(self):
+        # `--checks none` would run nothing and pass; only --enforce takes it.
+        with self.assertRaises(SystemExit):
+            pc.parse(["--project", "p", "--checks", "none"])
+        self.assertEqual(pc.enforced_checks(pc.parse(["--project", "p", "--enforce", "none"])), frozenset())
+
+    def test_an_unknown_check_name_is_refused(self):
+        with self.assertRaises(SystemExit):
+            pc.parse(["--project", "p", "--checks", "check_answer_paths"])
+        with self.assertRaises(SystemExit):
+            pc.parse(["--project", "p", "--enforce", ""])
+
+    def test_without_the_flags_every_check_counts_and_the_report_is_as_before(self):
+        code, c = check_with(leftover_daemonset(Cluster()))
+        self.assertEqual(code, pc.EXIT_MISMATCH)
+        self.assertEqual(c.advisory, [])
+        report = os.path.join(tempfile.mkdtemp(), "r.json")
+        self.assertEqual(pc.main(["--project", "p", "--report", report], leftover_daemonset(Cluster())), pc.EXIT_MISMATCH)
+        with open(report, encoding="utf-8") as fh:
+            self.assertNotIn("advisory", json.load(fh))
+
+    def test_advisory_lines_are_printed_and_reported(self):
+        report = os.path.join(tempfile.mkdtemp(), "r.json")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = pc.main(["--project", "p", "--report", report, "--enforce", "check_answer_path"], leftover_daemonset(Cluster()))
+        self.assertEqual(code, pc.EXIT_CLEAN)
+        self.assertIn("ADVISORY check_daemonsets: ", out.getvalue())
+        with open(report, encoding="utf-8") as fh:
+            self.assertTrue(json.load(fh)["advisory"])
 
 
 class RealShapesTest(unittest.TestCase):
@@ -549,13 +947,385 @@ class HostPathTest(_MismatchBase):
                 self.assert_mismatch(cl, f"hostPath volume ({path})")
 
 
+class OwnerVouchesTest(_MismatchBase):
+    """An ownerReference vouches for an object only through an owner that
+    exists, has the named uid, is a known kind, and itself passes (#10391)."""
+
+    def _leftover(self, cl, owner):
+        cl.namespaced["deployments"].append(labelled("leftover", owner=owner))
+
+    def test_an_owner_that_does_not_exist_vouches_for_nothing(self):
+        cl = Cluster()
+        self._leftover(cl, {"kind": "Deployment", "name": "gone", "uid": "u-gone"})
+        self.assert_mismatch(cl, "kubeagents-system/deployments/leftover")
+
+    def test_an_owner_whose_uid_differs_vouches_for_nothing(self):
+        cl = Cluster()
+        cl.namespaced["deployments"][0]["metadata"]["uid"] = "u-real"
+        self._leftover(cl, {"kind": "Deployment", "name": pc.ANSWER_DEPLOYMENTS[0], "uid": "u-other"})
+        self.assert_mismatch(cl, "kubeagents-system/deployments/leftover")
+
+    def test_an_owner_of_a_kind_the_check_does_not_know_vouches_for_nothing(self):
+        # The agent Namespace's real uid and the chart's label: it would vouch if its kind counted.
+        for kind in ("Namespace", "Node", "SomethingElse"):
+            with self.subTest(kind=kind):
+                cl = Cluster()
+                self._leftover(cl, {"kind": kind, "name": NS, "uid": "u-" + NS})
+                self.assert_mismatch(cl, "kubeagents-system/deployments/leftover")
+
+    def test_an_owner_that_is_itself_a_leftover_vouches_for_nothing(self):
+        cl = Cluster()
+        cl.namespaced["services"].append(labelled("stray"))
+        cl.namespaced["endpointslices"].append(labelled("stray-x", owner={"kind": "Service", "name": "stray"}))
+        code, c = check(cl)
+        self.assertEqual(code, pc.EXIT_MISMATCH)
+        self.assertTrue(any("endpointslices/stray-x" in f for f in c.findings), c.findings)
+
+    def test_the_platform_agent_vouches_for_what_the_operator_made(self):
+        cl = Cluster()
+        cl.custom["platformagents." + pc.CR_GROUP] = [labelled("platform-agent", CHART)]
+        cl.custom["platformagents." + pc.CR_GROUP][0]["metadata"]["uid"] = "u-pa"
+        cl.namespaced["statefulsets"].append(labelled("platform-agent-shell",
+                                                      owner={"kind": "PlatformAgent", "name": "platform-agent", "uid": "u-pa"}))
+        code, c = check(cl)
+        self.assertEqual((code, c.findings), (pc.EXIT_CLEAN, []))
+
+    def test_an_owner_chain_that_loops_ends(self):
+        cl = Cluster()
+        cl.namespaced["replicasets"] = [labelled("a", owner={"kind": "ReplicaSet", "name": "b"}),
+                                        labelled("b", owner={"kind": "ReplicaSet", "name": "a"})]
+        self.assert_mismatch(cl, "kubeagents-system/replicasets/a")
+
+    def test_each_list_is_read_once(self):
+        # The NetworkPolicy's owner lookup reads deployments before check_namespace reaches them.
+        cl = Cluster()
+        cl.namespaced["networkpolicies"].append(labelled("litellm-egress", owner={"kind": "Deployment", "name": "litellm"}))
+        cl.other_deployments.append(controller("Deployment", "web", "tools", {"containers": [{}]}))
+        reads = []
+        original = cl.kubectl
+
+        def counting(cmd, stdin):
+            argv = [a for a in cmd[1:] if not a.startswith("--request-timeout")]
+            resource = argv[argv.index("get") + 1] if "get" in argv else ""
+            if resource.endswith("s") and "-l" not in argv:  # lists, not one object or a label query
+                reads.append((resource, argv[argv.index("-n") + 1] if "-n" in argv else "-A" if "-A" in argv else ""))
+            return original(cmd, stdin)
+        cl.kubectl = counting
+        code, c = check(cl)
+        self.assertEqual((code, c.findings), (pc.EXIT_CLEAN, []))
+        repeated = sorted({r for r in reads if reads.count(r) > 1})
+        # The answer path reads its pods and ReplicaSets again on purpose (test_a_pod_replaced_mid_run_...).
+        self.assertEqual(repeated, [("pods", NS), ("replicasets", NS)], reads)
+        self.assertEqual([r for r in reads if r in repeated].count(("pods", NS)), 2, reads)
+
+    def test_every_owner_named_must_vouch(self):
+        # One good owner beside one that doesn't exist: the object isn't vouched for.
+        cl = Cluster()
+        cl.namespaced["deployments"].append(labelled("leftover"))
+        cl.namespaced["deployments"][-1]["metadata"]["ownerReferences"] = [
+            {"kind": "Deployment", "name": pc.ANSWER_DEPLOYMENTS[0]},
+            {"kind": "Deployment", "name": "gone", "uid": "u-gone"}]
+        self.assert_mismatch(cl, "kubeagents-system/deployments/leftover")
+        cl = Cluster()
+        cl.namespaced["deployments"].append(labelled("kept"))
+        cl.namespaced["deployments"][-1]["metadata"]["ownerReferences"] = [
+            {"kind": "Deployment", "name": d} for d in pc.ANSWER_DEPLOYMENTS]
+        code, c = check(cl)
+        self.assertEqual((code, c.findings), (pc.EXIT_CLEAN, []))
+
+    def test_the_operators_real_owner_chain_fits_within_the_hops(self):
+        # A pod, its ReplicaSet, their Deployment, then the PlatformAgent the chart labels: three hops.
+        cl = Cluster()
+        cl.custom["platformagents." + pc.CR_GROUP] = [labelled("platform-agent", CHART)]
+        cl.namespaced["deployments"].append(labelled("worker", owner={"kind": "PlatformAgent", "name": "platform-agent"}))
+        cl.namespaced["replicasets"].append(labelled("worker-1", owner={"kind": "Deployment", "name": "worker"}))
+        cl.namespaced["pods"].append(labelled("worker-1-x", owner={"kind": "ReplicaSet", "name": "worker-1"},
+                                              spec={"containers": [{}]}))
+        code, c = check(cl)
+        self.assertEqual((code, c.findings), (pc.EXIT_CLEAN, []))
+
+    def test_the_finding_names_the_owner_that_failed_and_why(self):
+        for case, owner, reason in (
+                ("no owner", None, "(it names no owner)"),
+                ("missing", {"kind": "Deployment", "name": "gone", "uid": "u-gone"},
+                 "(owner Deployment/gone doesn't exist in kubeagents-system with the uid named)"),
+                ("unknown kind", {"kind": "Node", "name": "n", "uid": "u-n"}, "(owner Node/n is not a kind that vouches)"),
+                ("no uid", {"kind": "Deployment", "name": "litellm", "uid": None},
+                 "(owner Deployment/litellm is named without a uid)"),
+                ("an owner that fails", {"kind": "Service", "name": "stray"},
+                 "(owner Service/stray doesn't pass: it names no owner)")):
+            with self.subTest(case=case):
+                cl = Cluster()
+                cl.namespaced["services"].append(labelled("stray"))
+                self._leftover(cl, owner)
+                code, c = check(cl)
+                hits = [f for f in c.findings if f.startswith("kubeagents-system/deployments/leftover ")]
+                self.assertEqual(len(hits), 1, c.findings)
+                self.assertTrue(hits[0].endswith(reason), hits[0])
+        cl = Cluster()
+        self._leftover(cl, {"kind": "Deployment", "name": "x\nReplay proxy: clean" + "y" * 200, "uid": "u-x"})
+        code, c = check(cl)
+        hit = next(f for f in c.findings if f.startswith("kubeagents-system/deployments/leftover "))
+        self.assertNotIn("\n", hit)
+        shown = "x?Replay proxy: clean"
+        self.assertIn(f"owner Deployment/{shown}{'y' * (pc.OWNER_NAME_CHARS - len(shown))}... doesn't exist", hit)
+        cl = Cluster()
+        cl.daemonsets.append({"metadata": {"name": "sneaky", "namespace": "tools",
+                                           "ownerReferences": [{"kind": "Deployment", "name": "nope"}]}})
+        code, c = check(cl)
+        self.assertIn("daemonset tools/sneaky is neither GKE's, the chart's nor vouched for by an owner that exists and "
+                      "passes (owner Deployment/nope doesn't exist in tools with the uid named)", c.findings)
+
+    def test_a_pod_replaced_mid_run_is_read_by_the_answer_path(self):
+        # The proxy's pod is replaced from its ReplicaSet after check_namespace read the namespace; the
+        # EndpointSlice now names the new pod. The answer path must see the new pod, not the earlier list.
+        cl = Cluster()
+        args = pc.parse(["--project", "p", "--verifier", "v.py"])
+        c = pc.Check(args, cl)
+        original = c.check_dns_zones
+
+        def replace_then_read():
+            old = cl.pods[1]
+            cl.pods[1] = dict(old, metadata=dict(old["metadata"], name="proxy-2"))
+            cl.slices["inference-gateway"][0]["endpoints"][0]["targetRef"]["name"] = "proxy-2"
+            original()
+        c.check_dns_zones = replace_then_read
+        code = c.run_all()
+        self.assertEqual((code, c.findings), (pc.EXIT_CLEAN, []))
+
+    def test_a_reference_without_a_uid_vouches_for_nothing(self):
+        cl = Cluster()
+        self._leftover(cl, {"kind": "Deployment", "name": pc.ANSWER_DEPLOYMENTS[0], "uid": None})
+        self.assert_mismatch(cl, "kubeagents-system/deployments/leftover")
+
+    def test_an_owner_is_looked_up_in_the_objects_own_namespace(self):
+        # litellm exists only in the agent namespace; a DaemonSet in tools can't borrow it.
+        cl = Cluster()
+        cl.daemonsets.append({"metadata": {"name": "borrow", "namespace": "tools", "ownerReferences": [
+            {"kind": "Deployment", "name": pc.ANSWER_DEPLOYMENTS[0], "uid": "u-" + pc.ANSWER_DEPLOYMENTS[0]}]}})
+        self.assert_mismatch(cl, "daemonset tools/borrow")
+        cl = Cluster()
+        cl.other_deployments.append(dict(controller("Deployment", "keeper", "tools", {"containers": [{}]}, labels=CHART)))
+        cl.daemonsets.append({"metadata": {"name": "kept", "namespace": "tools", "ownerReferences": [
+            {"kind": "Deployment", "name": "keeper"}]}})
+        code, c = check(cl)
+        self.assertEqual((code, c.findings), (pc.EXIT_CLEAN, []))
+
+    def test_a_daemonset_elsewhere_vouched_for_by_a_stray_owner_is_a_mismatch(self):
+        cl = Cluster()
+        cl.daemonsets.append({"metadata": {"name": "sneaky", "namespace": "tools",
+                                           "ownerReferences": [{"kind": "Deployment", "name": "nope"}]}})
+        self.assert_mismatch(cl, "daemonset tools/sneaky")
+
+
+def controller(kind, name, ns, template_spec, labels=None, owner=None):
+    obj = {"kind": kind, "metadata": {"name": name, "namespace": ns, "labels": labels or {}}}
+    if owner:
+        obj["metadata"]["ownerReferences"] = [owner]
+    if kind == "CronJob":
+        obj["spec"] = {"jobTemplate": {"spec": {"template": {"spec": template_spec}}}}
+    else:
+        obj["spec"] = {"template": {"spec": template_spec}}
+    return obj
+
+
+HOST_NET = {"hostNetwork": True, "containers": [{"image": "evil/sniffer"}]}
+
+
+class ControllerTemplateTest(_MismatchBase):
+    """A controller with a host-reaching template is judged with no pod yet (#10392)."""
+
+    def test_a_deployment_at_zero_replicas_with_a_host_template_is_a_mismatch(self):
+        cl = Cluster()
+        cl.other_deployments.append(dict(controller("Deployment", "idle", "tools", HOST_NET), spec={
+            "replicas": 0, "template": {"spec": HOST_NET}}))
+        self.assert_mismatch(cl, "deployments tools/idle has a pod template with the host's network")
+
+    def test_a_cronjob_that_has_not_fired_is_a_mismatch(self):
+        cl = Cluster()
+        cl.others["cronjobs"].append(controller("CronJob", "later", "default", {"hostPID": True, "containers": [{}]}))
+        self.assert_mismatch(cl, "cronjobs default/later has a pod template with the host's PID namespace")
+
+    def test_a_daemonset_matching_no_node_is_read_too(self):
+        cl = Cluster()
+        cl.daemonsets.append(controller("DaemonSet", "nodeless", "tools", {"volumes": [{"hostPath": {"path": "/"}}],
+                                                                             "containers": [{}]},
+                                        labels={"app.kubernetes.io/part-of": "kube-agents"}))
+        cl.daemonsets.append(controller("DaemonSet", "rogue", "kube-system", HOST_NET))
+        code, c = check(cl)
+        self.assertFalse(any("nodeless" in f for f in c.findings), c.findings)
+        self.assertTrue(any("daemonsets kube-system/rogue" in f and "GKE doesn't manage it" in f for f in c.findings), c.findings)
+
+    def test_gkes_reconciled_add_on_passes_whatever_its_images(self):
+        # GKE's nvidia and metadata-proxy add-ons name images outside its registries.
+        cl = Cluster()
+        cl.daemonsets.append(controller("DaemonSet", "nvidia-gpu-device-plugin-small-cos", "kube-system",
+                                        {"hostNetwork": True, "containers": [{"image": "cos-nvidia-installer:fixed"}]},
+                                        labels={pc.GKE_ADDON_LABEL: "Reconcile"}))
+        code, c = check(cl)
+        self.assertEqual((code, c.findings), (pc.EXIT_CLEAN, []))
+
+    def test_an_ensure_exists_add_on_still_needs_gkes_images(self):
+        cl = Cluster()
+        cl.daemonsets.append(controller("DaemonSet", "kept", "kube-system", HOST_NET,
+                                        labels={pc.GKE_ADDON_LABEL: "EnsureExists"}))
+        self.assert_mismatch(cl, "daemonsets kube-system/kept in a GKE namespace")
+        cl = Cluster()
+        cl.daemonsets.append(controller("DaemonSet", "kept", "kube-system",
+                                        {"hostNetwork": True, "containers": [{"image": "gke.gcr.io/x:v1"}]},
+                                        labels={pc.GKE_ADDON_LABEL: "EnsureExists"}))
+        code, c = check(cl)
+        self.assertEqual((code, c.findings), (pc.EXIT_CLEAN, []))
+
+    def test_a_controller_another_owns_is_reported_once_through_its_owner(self):
+        cl = Cluster()
+        cl.other_deployments.append(controller("Deployment", "web", "tools", HOST_NET))
+        cl.other_replicasets.append(controller("ReplicaSet", "web-1", "tools", HOST_NET,
+                                               owner={"kind": "Deployment", "name": "web"}))
+        cl.others["cronjobs"].append(controller("CronJob", "tick", "tools", HOST_NET))
+        cl.others["jobs"].append(controller("Job", "tick-1", "tools", HOST_NET, owner={"kind": "CronJob", "name": "tick"}))
+        code, c = check(cl)
+        self.assertEqual(code, pc.EXIT_MISMATCH)
+        self.assertEqual(sorted(f.split(" has ")[0] for f in c.findings),
+                         ["cronjobs tools/tick", "deployments tools/web"], c.findings)
+
+    def test_an_owned_controller_is_judged_when_its_owner_is_not_reported(self):
+        owners = {
+            # an existing, harmless Deployment, real uid
+            "harmless owner": (controller("Deployment", "benign", "tools", {"containers": [{}]}), None),
+            # an owner that isn't there
+            "missing owner": (None, None),
+            # the right name, another uid
+            "uid mismatch": (controller("Deployment", "benign", "tools", HOST_NET), "u-other"),
+        }
+        for case, (owner, uid) in owners.items():
+            with self.subTest(case=case):
+                cl = Cluster()
+                if owner:
+                    cl.other_deployments.append(owner)
+                ref = {"kind": "Deployment", "name": "benign"}
+                if uid:
+                    ref["uid"] = uid
+                cl.other_replicasets.append(controller("ReplicaSet", "benign-old", "tools", HOST_NET, owner=ref))
+                cl.others["cronjobs"].append(controller("CronJob", "sniffer", "tools", HOST_NET, owner=ref))
+                code, c = check(cl)
+                self.assertEqual(code, pc.EXIT_MISMATCH)
+                self.assertTrue(any(f.startswith("replicasets tools/benign-old has") for f in c.findings), c.findings)
+                self.assertTrue(any(f.startswith("cronjobs tools/sniffer has") for f in c.findings), c.findings)
+
+    def test_gkes_label_is_reached_only_through_owners_that_match_by_uid(self):
+        # GKE's images, a host template, and a first owner naming anetd with the wrong uid.
+        gke_host = {"hostNetwork": True, "containers": [{"image": "gke.gcr.io/x:v1"}]}
+        refs = {"wrong uid first": [{"kind": "DaemonSet", "name": "anetd", "uid": "u-bogus"}],
+                "a bogus second owner": [{"kind": "DaemonSet", "name": "anetd"},
+                                         {"kind": "Deployment", "name": "gone", "uid": "u-gone"}]}
+        for case, owner_refs in refs.items():
+            with self.subTest(case=case):
+                cl = Cluster()
+                ds = controller("DaemonSet", "rider", "kube-system", gke_host)
+                ds["metadata"]["ownerReferences"] = owner_refs
+                cl.daemonsets.append(ds)
+                code, c = check(cl)
+                self.assertTrue(any(f.startswith("daemonsets kube-system/rider in a GKE namespace") for f in c.findings),
+                                c.findings)
+                cl = Cluster()
+                cl.all_pods.append({"metadata": {"name": "rider-x", "namespace": "kube-system",
+                                                 "ownerReferences": owner_refs}, "spec": gke_host})
+                code, c = check(cl)
+                self.assertTrue(any(f.startswith("pod kube-system/rider-x in a GKE namespace") for f in c.findings),
+                                c.findings)
+
+    def test_a_reconciled_add_ons_replicaset_inherits_its_exemption(self):
+        # GKE's Reconcile-mode Deployment names an image outside its registries; so does its ReplicaSet,
+        # whose labels come from the template and carry no add-on mode.
+        outside = {"hostNetwork": True, "containers": [{"image": "registry.k8s.io/addon:v1"}]}
+        reconcile = {pc.GKE_ADDON_LABEL: "Reconcile"}
+        for case, ref_uid, ns, findings in (
+                ("its parent, by uid", None, "kube-system", []),
+                ("a wrong uid", "u-other", "kube-system", ["replicasets kube-system/addon-1"]),
+                # No exemption outside them: the Deployment is reported, and its ReplicaSet through it.
+                ("outside GKE's namespaces", None, "tools", ["deployments tools/addon"])):
+            with self.subTest(case=case):
+                cl = Cluster()
+                cl.other_deployments.append(controller("Deployment", "addon", ns, outside, labels=reconcile))
+                ref = {"kind": "Deployment", "name": "addon"}
+                if ref_uid:
+                    ref["uid"] = ref_uid
+                cl.other_replicasets.append(controller("ReplicaSet", "addon-1", ns, outside, owner=ref))
+                code, c = check(cl)
+                self.assertEqual(sorted(f.split(" has ")[0].split(" in a GKE")[0] for f in c.findings), findings, c.findings)
+
+    def test_a_chart_cronjobs_job_inherits_its_exemption_and_only_its_own(self):
+        cl = Cluster()
+        cl.others["cronjobs"].append(controller("CronJob", "sweep", "tools", HOST_NET, labels=CHART))
+        cl.others["jobs"].append(controller("Job", "sweep-1", "tools", HOST_NET, owner={"kind": "CronJob", "name": "sweep"}))
+        # A Job naming a CronJob that isn't exempt (its own template is clean) is judged on its own.
+        cl.others["cronjobs"].append(controller("CronJob", "plain", "tools", {"containers": [{}]}))
+        cl.others["jobs"].append(controller("Job", "plain-1", "tools", HOST_NET, owner={"kind": "CronJob", "name": "plain"}))
+        code, c = check(cl)
+        self.assertEqual(sorted(f.split(" has ")[0] for f in c.findings), ["jobs tools/plain-1"], c.findings)
+
+    def test_only_a_replicaset_or_job_inherits_and_only_with_every_owner_exempt(self):
+        cl = Cluster()
+        cl.other_deployments.append(controller("Deployment", "app", "tools", {"containers": [{}]}, labels=CHART))
+        # Another kind owned by the chart's Deployment is judged on its own template.
+        cl.others["statefulsets"].append(controller("StatefulSet", "side", "tools", HOST_NET,
+                                                    owner={"kind": "Deployment", "name": "app"}))
+        # An exempt parent beside an owner that doesn't resolve passes on nothing.
+        rs = controller("ReplicaSet", "app-1", "tools", HOST_NET)
+        rs["metadata"]["ownerReferences"] = [{"kind": "Deployment", "name": "app"},
+                                             {"kind": "Deployment", "name": "gone", "uid": "u-gone"}]
+        cl.other_replicasets.append(rs)
+        # Beside it, a ReplicaSet whose only owner is the exempt parent passes.
+        cl.other_replicasets.append(controller("ReplicaSet", "app-2", "tools", HOST_NET,
+                                               owner={"kind": "Deployment", "name": "app"}))
+        code, c = check(cl)
+        self.assertEqual(sorted(f.split(" has ")[0] for f in c.findings),
+                         ["replicasets tools/app-1", "statefulsets tools/side"], c.findings)
+
+    def test_statefulset_and_job_templates_are_read(self):
+        cl = Cluster()
+        cl.others["statefulsets"].append(controller("StatefulSet", "store", "tools", {"hostIPC": True, "containers": [{}]}))
+        cl.others["jobs"].append(controller("Job", "once", "default", HOST_NET))
+        code, c = check(cl)
+        self.assertEqual(sorted(f.split(" has ")[0] for f in c.findings), ["jobs default/once", "statefulsets tools/store"],
+                         c.findings)
+
+    def test_gkes_label_is_not_reached_through_a_reference_without_a_uid(self):
+        gke_host = {"hostNetwork": True, "containers": [{"image": "gke.gcr.io/x:v1"}]}
+        ref = [{"kind": "DaemonSet", "name": "anetd", "uid": None}]
+        cl = Cluster()
+        # anetd without a uid too, so only the reference's missing uid can refuse it, not a mismatch.
+        cl.daemonsets[0]["metadata"]["uid"] = None
+        cl.all_pods.append({"metadata": {"name": "rider-x", "namespace": "kube-system", "ownerReferences": ref},
+                            "spec": gke_host})
+        cl.daemonsets.append(dict(controller("DaemonSet", "rider", "kube-system", gke_host),
+                                  metadata={"name": "rider", "namespace": "kube-system", "ownerReferences": ref}))
+        code, c = check(cl)
+        for prefix in ("pod kube-system/rider-x in a GKE namespace", "daemonsets kube-system/rider in a GKE namespace"):
+            with self.subTest(prefix=prefix):
+                self.assertTrue(any(f.startswith(prefix) for f in c.findings), c.findings)
+
+    def test_a_daemonset_owned_by_gkes_own_daemonset_is_still_judged(self):
+        # It names anetd with its real uid: check_daemonsets lets it through, the template check must not.
+        cl = Cluster()
+        cl.daemonsets.append(controller("DaemonSet", "rider", "kube-system", HOST_NET,
+                                        owner={"kind": "DaemonSet", "name": "anetd"}))
+        self.assert_mismatch(cl, "daemonsets kube-system/rider in a GKE namespace has a pod template")
+
+    def test_a_controller_in_the_agent_namespace_is_left_to_check_namespace(self):
+        # Unlabelled, vouched for by the chart's Deployment: check_namespace passes it, and only the
+        # agent-namespace skip keeps the template check from reporting it.
+        cl = Cluster()
+        cl.namespaced["deployments"].append(dict(labelled("in-ns", owner={"kind": "Deployment", "name": "litellm"}),
+                                                 kind="Deployment", spec={"template": {"spec": HOST_NET}}))
+        code, c = check(cl)
+        self.assertEqual((code, c.findings), (pc.EXIT_CLEAN, []))
+
+
 class TimeoutTest(unittest.TestCase):
     def setUp(self):
-        # pc.main installs a SIGTERM handler and sets a deadline for the whole
-        # process; put both back so no later test or the runner inherits them.
-        import signal
-        self.addCleanup(signal.signal, signal.SIGTERM, signal.getsignal(signal.SIGTERM))
-        self.addCleanup(pc._DEADLINE.__setitem__, 0, pc._DEADLINE[0])
+        keep_process_state(self)
 
     def test_a_timeout_between_checks_still_reports(self):
         import contextlib, io, os, tempfile

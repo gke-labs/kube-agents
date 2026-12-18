@@ -16,6 +16,7 @@ scripts tree, so each caller imports the same module wherever it runs.
 
 from __future__ import annotations
 
+import bisect
 import re
 from typing import Any
 
@@ -134,6 +135,72 @@ class _JwtShape:
         return self.subn(replacement, text)[0]
 
 
+class _UrlShape:
+    """The URL-password shape, whose mask never opens inside a JWT-shaped run.
+
+    The URL is read before the JWT (see CREDENTIAL_SHAPES), and its scheme may
+    hold `.` and `-` and run to 32 characters, so a match could open inside a
+    JWT's middle or last part that runs straight on into the scheme. Its mask
+    would then take the JWT's tail and leave the rest, its first two parts,
+    too short to read as a JWT. So a match whose start falls inside a run
+    `jwt` matches (`end_through_overlap` included) is masked from the run's
+    start instead: the run goes with the URL. `search` and `match` answer as
+    the compiled pattern does, since where a match opens doesn't change
+    whether a text holds one; `subn` and `sub` mask as above. Linear: one
+    pass of each shape and a bisection per match.
+    """
+
+    def __init__(self, regex: re.Pattern[str], jwt: _JwtShape) -> None:
+        self.regex = regex
+        self.pattern = regex.pattern
+        self._jwt = jwt
+
+    def search(self, text: str, pos: int = 0) -> re.Match[str] | None:
+        return self.regex.search(text, pos)
+
+    def match(self, text: str, pos: int = 0) -> re.Match[str] | None:
+        return self.regex.match(text, pos)
+
+    def _runs(self, text: str) -> tuple[list[int], list[int]]:
+        starts: list[int] = []
+        ends: list[int] = []
+        match = self._jwt.search(text)
+        while match is not None:
+            end = self._jwt.end_through_overlap(text, match)
+            starts.append(match.start())
+            ends.append(end)
+            match = self._jwt.search(text, max(end, match.start() + 1))
+        return starts, ends
+
+    def subn(self, replacement: Any, text: str) -> tuple[str, int]:
+        pieces: list[str] = []
+        kept_from = count = 0
+        runs: tuple[list[int], list[int]] | None = None
+        for match in self.regex.finditer(text):
+            if runs is None:
+                runs = self._runs(text)
+            start = match.start()
+            at = bisect.bisect_left(runs[0], start) - 1
+            if at >= 0 and runs[1][at] > start:
+                start = max(runs[0][at], kept_from)
+            pieces.append(text[kept_from:start])
+            pieces.append(replacement(match) if callable(replacement) else match.expand(replacement))
+            count += 1
+            kept_from = match.end()
+        if not count:
+            return text, 0
+        pieces.append(text[kept_from:])
+        return "".join(pieces), count
+
+    def sub(self, replacement: Any, text: str) -> str:
+        return self.subn(replacement, text)[0]
+
+
+# The proxy's grammar (8+ per segment) rather than the chart's (10+): the
+# looser one matches everything the stricter one does.
+_SIGNED_JWT = _JwtShape(re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"))
+
+
 # (what the shape is, the pattern). The name is what a refusal says; it never
 # echoes the match. Patterns apply to raw text: a caller that lowercases first
 # loses the case-sensitive shapes (AKIA, the prefixed sk- tokens), so none does.
@@ -156,13 +223,17 @@ CREDENTIAL_SHAPES: tuple[tuple[str, Any], ...] = (
     ),
     ("a Slack token", re.compile(r"\bxox[abprs]-[A-Za-z0-9-]{10,}")),
     ("an authorization header value", HEADER_VALUE_REDACT),
-    # The proxy's grammar (8+ per segment) rather than the chart's (10+): the
-    # looser one matches everything the stricter one does.
-    ("a signed JWT", _JwtShape(re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"))),
+    # Before the JWT, as in the gateway's redactor (`_redact_credentials`): a
+    # password that holds a JWT-shaped run goes whole with its scheme and user,
+    # where the JWT's mask first would leave the URL grammar nothing to match.
     (
         "a password in a URL",
-        re.compile(r"\b[a-zA-Z][a-zA-Z0-9+.-]{0,31}://" + URL_USER_GRAMMAR + ":" + URL_PASSWORD_GRAMMAR + "@"),
+        _UrlShape(
+            re.compile(r"\b[a-zA-Z][a-zA-Z0-9+.-]{0,31}://" + URL_USER_GRAMMAR + ":" + URL_PASSWORD_GRAMMAR + "@"),
+            _SIGNED_JWT,
+        ),
     ),
+    ("a signed JWT", _SIGNED_JWT),
 )
 
 
@@ -371,7 +442,7 @@ def _tool_output_form(pattern: Any) -> Any:
 _TOOL_OUTPUT_OWN_FORMS: dict[str, Any] = {
     PRIVATE_KEY_SHAPE_NAME: PRIVATE_KEY_BLOCK,
     HEADER_VALUE_SHAPE_NAME: HEADER_VALUE_TOOL_FORM,
-    URL_PASSWORD_SHAPE_NAME: URL_PASSWORD_TOOL_FORM,
+    URL_PASSWORD_SHAPE_NAME: _UrlShape(URL_PASSWORD_TOOL_FORM, _tool_output_form(_SIGNED_JWT)),
 }
 TOOL_OUTPUT_SHAPES: tuple[Any, ...] = tuple(
     _TOOL_OUTPUT_OWN_FORMS.get(name) or _tool_output_form(pattern) for name, pattern in CREDENTIAL_SHAPES
@@ -748,8 +819,11 @@ def redact_cut_tail(text: str) -> tuple[str, int]:
         return text[: after_mask.start()] + REDACTED, 1
     offset = max(0, len(text) - CUT_TAIL_WINDOW_CHARS)
     window = text[offset:]
-    for pattern in CUT_PREFIX_SHAPES:
-        match = pattern.search(window)
-        if match is not None:
-            return text[: offset + match.start()] + _kept_lead(match) + REDACTED, 1
+    # The match that starts first, whichever shape it is (list order breaks a
+    # tie): a later shape's start inside an earlier one's span (a JWT's lead in
+    # a URL's password) would otherwise leave the earlier one's start in place.
+    matches = [match for match in (pattern.search(window) for pattern in CUT_PREFIX_SHAPES) if match is not None]
+    if matches:
+        match = min(matches, key=lambda m: m.start())
+        return text[: offset + match.start()] + _kept_lead(match) + REDACTED, 1
     return text, 0

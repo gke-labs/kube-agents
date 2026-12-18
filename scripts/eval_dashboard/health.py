@@ -69,6 +69,7 @@ from zoneinfo import ZoneInfo
 
 try:
     from .storm_text import (
+        clip_spans,
         STORED_IDS_NOTE_RE,
         GRADED_REASON_RE,
         CHECK_NAME_RE,
@@ -85,6 +86,7 @@ try:
 except ImportError:  # run as a script: imported by path
     sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
     from storm_text import (
+        clip_spans,
         STORED_IDS_NOTE_RE,
         GRADED_REASON_RE,
         CHECK_NAME_RE,
@@ -185,7 +187,11 @@ DELEGATION_CEILING_MARKER = "KUBE_AGENTS_DELEGATION_CEILING"
 REP_FIXTURE = "fixture"
 # Matched with the opening parenthesis the scorer words it with
 # ("... nothing to grade (fixture-drift:<role>: ...)"), as classify.py does.
+# A case on a fixture the leased fleet is still too young to show is the same
+# kind, under `fixture-age:<role>` (bench/kube_agents_bench/fixture_age.py).
 FIXTURE_DRIFT_MARKER = "(fixture-drift:"
+FIXTURE_AGE_MARKER = "(fixture-age:"
+FIXTURE_MARKERS = (FIXTURE_DRIFT_MARKER, FIXTURE_AGE_MARKER)
 # The sixth kind: an `infra` repetition whose checks errored on a forge read
 # that failed for a while during grading; the scorer leads its reason with
 # this marker (bench/kube_agents_bench/forges.py). Not a storm rep: nothing
@@ -890,6 +896,19 @@ GZIP_SUFFIX = ".gz"
 # A graded reason's expectation list that this trim cuts off is dropped to the end
 # by storm_text, so a cut list still reads as what the case wrote.
 TRIM_REASON_CHARS = 128
+
+
+def _trimmed_rep(rep: dict) -> dict:
+    """A rep as a replay fixture keeps it: its result, the first TRIM_REASON_CHARS of
+    its reason, and the case spans (#9885) that fall inside them."""
+    reason = (rep.get("reason") or None) and rep["reason"][:TRIM_REASON_CHARS]
+    out = {"result": rep.get("result"), "reason": reason}
+    spans = clip_spans(rep.get("case_spans"), len(reason or ""))
+    if spans:
+        out["case_spans"] = spans
+    return out
+
+
 # The optional run fields (SCHEMA.md) the trimmer carries when the source has
 # them; absent stays absent: how the build ended, and the eval's own verdict,
 # which is what tells a deadline kill from a long red.
@@ -952,7 +971,7 @@ def rep_kind(rep: dict) -> str:
     before #1184, classified `infra` after it -- the text is the same).
     The other kinds are the markers above, read before the storm's
     fallthrough, as classify.py reads them.
-    A harness-declared replay error (#2328) is a graded fail, not a storm. The storm wording is read in storm_text(reason), without a graded reason's expectation literals (#9554).
+    A harness-declared replay error (#2328) is a graded fail, not a storm. The storm wording is read in storm_text(reason, case_spans), without the spans a producer marked as the case's and, in a graded reason, without the expectation literals the label parsing finds (#9554, #9885).
     """
     result = rep.get("result")
     if result == REP_RESULT_PASS:
@@ -963,7 +982,7 @@ def rep_kind(rep: dict) -> str:
         return REP_DEPENDENT
     if DELEGATION_CEILING_MARKER in reason:
         return REP_CEILING
-    if result == REP_RESULT_INFRA and FIXTURE_DRIFT_MARKER in reason:
+    if result == REP_RESULT_INFRA and any(m in reason for m in FIXTURE_MARKERS):
         return REP_FIXTURE
     if result == REP_RESULT_INFRA and reason.startswith(FORGE_UNAVAILABLE_MARKER):
         return REP_FORGE
@@ -975,7 +994,7 @@ def rep_kind(rep: dict) -> str:
         return REP_STORM
     if RUNG_2_ERRORED_PHRASE in reason:
         return REP_FAIL
-    if STORM_REASON_RE.search(storm_text(reason)):
+    if STORM_REASON_RE.search(storm_text(reason, rep.get("case_spans"))):
         return REP_STORM
     return REP_FAIL
 
@@ -3484,8 +3503,9 @@ def trim(data: dict, start: datetime, end: datetime, source: str) -> dict:
     finished, result, duration_s and tasks, plus how the build ended
     (has_build_log, the pod_* trio, merge_conflict) and eval_verdict when the
     source recorded them; per task
-    name, result and reps; per rep result and the first TRIM_REASON_CHARS of
-    the reason (null for passing reps, as the collector writes them).
+    name, result and reps; per rep result, the first TRIM_REASON_CHARS of
+    the reason (null for passing reps, as the collector writes them), and the
+    case spans that fall inside them.
     """
     runs = []
     for run in data.get("runs") or []:
@@ -3496,13 +3516,7 @@ def trim(data: dict, start: datetime, end: datetime, source: str) -> dict:
         for task in run.get("tasks") or []:
             trimmed = {"name": task.get("name"), "result": task.get("result")}
             if task.get("reps") is not None:
-                trimmed["reps"] = [
-                    {
-                        "result": rep.get("result"),
-                        "reason": (rep.get("reason") or None) and rep["reason"][:TRIM_REASON_CHARS],
-                    }
-                    for rep in task["reps"]
-                ]
+                trimmed["reps"] = [_trimmed_rep(rep) for rep in task["reps"]]
             tasks.append(trimmed)
         entry = {
             "build_id": run.get("build_id"),
