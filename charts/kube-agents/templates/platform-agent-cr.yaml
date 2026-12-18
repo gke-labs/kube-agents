@@ -792,7 +792,7 @@ spec:
     {{- end }}
     {{- /*
       CREDENTIAL_PROXY_UPGRADE_READINESS_WATCH_ROUTES=1 turns on the broker's
-      upgrade-readiness watch routes (I-757) the same way and under the same
+      upgrade-readiness watch routes (#5622) the same way and under the same
       guard: they trust the helpers profile's upgrade-readiness-watch entry,
       which the same admission policy pins.
     */}}

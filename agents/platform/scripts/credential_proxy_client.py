@@ -840,7 +840,7 @@ SA_ROLE_WATCH_ROUTES = frozenset({
     SA_ROLE_WATCH_IAM_POLICY_ROUTE,
 })
 # The two reads the helpers profile's upgrade-readiness watch makes in script
-# mode (#5622, I-757), each a GET the broker runs itself with a fixed argv:
+# mode (#5622), each a GET the broker runs itself with a fixed argv:
 # the projects the broker derives for the watch, and one of those projects'
 # version table (its clusters' versions and its locations' release channels,
 # with `?project=<id>`, its only query). Sent and admitted as the sa-role-watch

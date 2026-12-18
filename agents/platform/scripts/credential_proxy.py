@@ -3108,6 +3108,9 @@ CALLER_ROLE_CURATOR = "curator"
 # (#7066)) drop the install's excluded clusters and their nodes. The
 # platform agent's own shell keeps the full list: its upgrade-readiness watch
 # grades an excluded cluster's versions from it, as the exclusion's docs say.
+# The watch's own broker route (upgrade_readiness_watch_answer) gives a
+# helpers-profile run of that script the same unfiltered list, cut to names,
+# locations and versions, by the broker's fixed argv rather than this relay.
 # The scope role is left out too: its lookups are the reconcile's own, matched
 # token for token (scope_policy.SHAPES), and the reconcile leaves excluded
 # clusters out by itself.
@@ -4406,7 +4409,7 @@ ROUTE_ROLES: tuple[tuple[str, tuple[str, ...]], ...] = (
     # credential of that script on the helpers profile alone
     # (report_sa_role_watch_permits, _handle_sa_role_watch).
     (credential_proxy_client.SA_ROLE_WATCH_ROUTE_PREFIX, (CALLER_ROLE_PROFILE,)),
-    # The upgrade-readiness watch's two reads (I-757), the same way: the
+    # The upgrade-readiness watch's two reads (#5622), the same way: the
     # profile role's alone, and within it a report credential of that script
     # on the helpers profile alone (report_upgrade_readiness_watch_permits,
     # _handle_upgrade_readiness_watch).
@@ -5269,7 +5272,7 @@ def sa_role_watch_answer(route: str, project: str | None, ns: str, read: Callabl
         return sa_role_watch_policy_view(policy, emails)
     raise SaRoleWatchReadFailed(SA_ROLE_WATCH_READ_FAILED)
 
-# The upgrade-readiness watch's reads (#5622, I-757): the helpers profile runs
+# The upgrade-readiness watch's reads (#5622): the helpers profile runs
 # upgrade_readiness_watch.py as a script, on a report credential, which names
 # no target and so can't use /v1/exec. Two GETs: the projects the broker
 # derives for the watch, and one of those projects' version table, each run by
@@ -5308,6 +5311,10 @@ UPGRADE_READINESS_WATCH_RESOLVED_SCOPE_KEY = "resolved-scope.json"
 UPGRADE_READINESS_WATCH_RESOLVED_SCOPE_VERSION = 1
 UPGRADE_READINESS_WATCH_RESOLVED_SCOPE_OK = "ok"
 UPGRADE_READINESS_WATCH_NUMBER_NOT_CHECKED = "a project number: the route reads projects by id"
+UPGRADE_READINESS_WATCH_ID_NOT_CHECKED = "not a project id the route reads"
+# A location's server config the versions route could not read, or a listed
+# location it does not read: that location alone, with its clusters still listed.
+UPGRADE_READINESS_WATCH_LOCATION_NOT_READ = "a location the route does not read"
 UPGRADE_READINESS_WATCH_PROJECT_REFUSED = "the project is not one the broker derives for the watch"
 RULE_UPGRADE_READINESS_WATCH_ROUTE = "caller.upgrade-readiness-watch-route"
 RULE_UPGRADE_READINESS_WATCH_PROJECT = "upgrade-readiness-watch.project"
@@ -5418,8 +5425,9 @@ def upgrade_readiness_watch_projects(ns: str, read: Callable[..., Any]) -> tuple
     scope the scope publisher wrote. Declared and member projects that an
     exclude.projects entry matches are left out; the management project never
     is. A member the resolved document itself excludes is left out only while
-    the document is ok. A project given by number is not read: it is listed as
-    not checked, with UPGRADE_READINESS_WATCH_NUMBER_NOT_CHECKED.
+    the document is ok. A project given by number, or by a value that is not a
+    project id, is not read: it is listed as not checked, with
+    UPGRADE_READINESS_WATCH_NUMBER_NOT_CHECKED or UPGRADE_READINESS_WATCH_ID_NOT_CHECKED.
     """
     policy = scope_policy
     agent = read_one_platform_agent(ns, read)
@@ -5462,6 +5470,10 @@ def upgrade_readiness_watch_projects(ns: str, read: Callable[..., Any]) -> tuple
             not_checked.append({"project": project, "reason": UPGRADE_READINESS_WATCH_NUMBER_NOT_CHECKED})
         elif UPGRADE_READINESS_WATCH_PROJECT_RE.fullmatch(project):
             projects.append(project)
+        else:
+            # Listed, never dropped: a script on this route must not show full
+            # coverage while a declared project goes ungraded.
+            not_checked.append({"project": project, "reason": UPGRADE_READINESS_WATCH_ID_NOT_CHECKED})
     return projects, not_checked
 
 
@@ -5497,9 +5509,16 @@ def upgrade_readiness_watch_answer(route: str, project: str | None, ns: str, rea
             location = cluster.get("location") if isinstance(cluster, dict) else None
             if not isinstance(location, str) or location in locations:
                 continue
+            # One location's failure is that location's, as the report the
+            # watch runs has it: the other locations and every cluster stay.
             if not UPGRADE_READINESS_WATCH_LOCATION_RE.fullmatch(location):
-                raise HelperReadFailed(SA_ROLE_WATCH_READ_FAILED)
-            config = read(["gcloud", "container", "get-server-config", f"--location={location}", f"--project={project}", "--format=json"])
+                locations[location] = {"error": UPGRADE_READINESS_WATCH_LOCATION_NOT_READ}
+                continue
+            try:
+                config = read(["gcloud", "container", "get-server-config", f"--location={location}", f"--project={project}", "--format=json"])
+            except HelperReadFailed as exc:
+                locations[location] = {"error": str(exc)}
+                continue
             locations[location] = sa_role_watch_cut(config, UPGRADE_READINESS_WATCH_SERVER_CONFIG_FIELDS)
         return {"project": project, "clusters": clusters, "locations": locations}
     raise HelperReadFailed(SA_ROLE_WATCH_READ_FAILED)
@@ -22185,7 +22204,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         self._json(HTTPStatus.OK, body)
 
     def _handle_upgrade_readiness_watch(self) -> None:
-        """Answer one of the upgrade-readiness watch's reads (I-757), run by the broker itself.
+        """Answer one of the upgrade-readiness watch's reads (#5622), run by the broker itself.
 
         As _handle_sa_role_watch: after authentication, the role table (the
         profile role alone), the task gate, the drain and the exec pod, the

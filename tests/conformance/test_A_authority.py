@@ -1816,7 +1816,7 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         # (schedule_tool, scheduling-on-profiles.md §6). The Cloud API relay
         # holds a profile caller to PROFILE_API_RELAY_RULES on the project of
         # its task (the relay rows below). The sa-role-watch reads (#5622)
-        # and the upgrade-readiness watch's (I-757) each answer only a report
+        # and the upgrade-readiness watch's (#5622) each answer only a report
         # credential their own gate admits (the sa_role_watch and
         # upgrade_readiness_watch rows).
         profile = h.credential_proxy.CALLER_ROLE_PROFILE
@@ -3850,7 +3850,7 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         self.assertEqual({"bindings": [{"role": "roles/owner", "members": [f"serviceAccount:{agent_gsa}"]}]}, body)
 
     def test_A3_the_upgrade_readiness_watch_reads_admit_that_scripts_report_credential_alone(self) -> None:
-        # I-757: a report credential also reaches the broker's two
+        # #5622: a report credential also reaches the broker's two
         # upgrade-readiness watch reads, but only for a built-in run whose
         # script claim is upgrade-readiness-watch, on the helpers profile, by
         # GET on a route matched whole, while the broker's switch is on. The

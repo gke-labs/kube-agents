@@ -1704,8 +1704,8 @@ Another, `kube-agents-helpers-script-paths`, is written in the chart itself
 (`templates/helpers-script-paths-admission-policy.yaml`), since what it pins
 comes from the chart's values; it has no copy under `k8s-operator/config`. On a
 create or update of an `AgentProfile` named `helpers`, it refuses a
-`spec.scripts` entry named `sa-role-watch` whose path isn't the one the worker
-image puts that script at, a `spec.scriptsOnly` that isn't `true`, any
+`spec.scripts` entry named `sa-role-watch` or `upgrade-readiness-watch` whose
+path isn't the one reserved for that script in the worker image, a `spec.scriptsOnly` that isn't `true`, any
 `spec.tools` entry (a tools image's `bin/` goes ahead on the script's `PATH`), and a
 `spec.harness.image` or `spec.persona.image` outside the repository the chart
 renders for the profile (`profiles.helpers.harness.image.repository` and
@@ -1746,7 +1746,7 @@ operator does not get `A2A_GATEWAY_POD_POLICY`, so features gated on it stay off
 there. The first release's `kube-agents-operator-rbac` names the first release's
 operator only, so the second release's operator's RBAC writes go unchecked.
 The second release ships no `kube-agents-helpers-script-paths`, so its broker
-does not serve the sa-role-watch routes.
+does not serve the sa-role-watch or upgrade-readiness watch routes.
 
 ### Quota preflight
 

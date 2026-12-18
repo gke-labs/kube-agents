@@ -52,7 +52,7 @@ var helpersScriptPathsPolicyFiles = []string{
 const (
 	helpersScriptPathsNamespace = "kubeagents-system"
 	// Parts of the policy's messages that no other refusal of the API server has.
-	helpersScriptPathRefusal     = "must have the path the worker image puts it at"
+	helpersScriptPathRefusal     = "must have its reserved path in the worker image"
 	helpersScriptsOnlyRefusal    = "must keep spec.scriptsOnly true"
 	helpersToolsRefusal          = "must have no spec.tools"
 	helpersHarnessImageRefusal   = "harness image must be in the worker image repository"
@@ -123,7 +123,7 @@ func saRoleWatchAt(path string) agentv1alpha1.AgentProfileScript {
 	return agentv1alpha1.AgentProfileScript{Name: "sa-role-watch", Path: path, TimeoutSeconds: 600}
 }
 
-// upgradeReadinessWatchAt is the upgrade-readiness watch's entry (I-757),
+// upgradeReadinessWatchAt is the upgrade-readiness watch's entry (#5622),
 // whose broker routes the same policy pins.
 func upgradeReadinessWatchAt(path string) agentv1alpha1.AgentProfileScript {
 	return agentv1alpha1.AgentProfileScript{Name: "upgrade-readiness-watch", Path: path, TimeoutSeconds: 600}

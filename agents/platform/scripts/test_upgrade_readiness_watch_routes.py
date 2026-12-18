@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The broker's upgrade-readiness watch routes (I-757): who reaches them, what they run, and what they answer.
+"""The broker's upgrade-readiness watch routes (#5622): who reaches them, what they run, and what they answer.
 
 The broker's commands are faked at CommandExecutor.execute_helper_read with
 an argv table, so each test names the exact reads the broker may run.
@@ -401,9 +401,14 @@ class TheProjects(unittest.TestCase):
             body["notChecked"],
         )
 
-    def test_a_value_that_is_no_project_id_is_dropped(self):
-        body = self.projects(resolved_scope=resolved(["Bad Project", "x" * 80, "--project=evil"]))
-        self.assertEqual({"projects": [MANAGEMENT], "notChecked": []}, body)
+    def test_a_value_that_is_no_project_id_is_listed_as_not_checked(self):
+        bad = ["Bad Project", "x" * 80, "--project=evil"]
+        body = self.projects(resolved_scope=resolved(bad))
+        self.assertEqual([MANAGEMENT], body["projects"])
+        self.assertEqual(
+            sorted(bad), [row["project"] for row in body["notChecked"]],
+        )
+        self.assertEqual({cp.UPGRADE_READINESS_WATCH_ID_NOT_CHECKED}, {row["reason"] for row in body["notChecked"]})
 
     def test_a_broken_scope_or_resolved_scope_is_a_plain_error(self):
         with scope_file("{not json"):
@@ -470,17 +475,33 @@ class TheVersions(unittest.TestCase):
         self.assertEqual(["m1"], [c["name"] for c in body["clusters"]])
         self.assertEqual(["europe-west1"], list(body["locations"]))
 
-    def test_a_cluster_with_no_location_reads_no_config_and_a_bad_one_fails(self):
+    def test_a_cluster_with_no_location_reads_no_config_and_a_bad_one_is_that_locations_alone(self):
         executor = FakeExecutor(table(clusters={MANAGEMENT: [{"name": "c0"}]}))
         status, body = serve(tick(), "GET", versions(MANAGEMENT), executor)
         self.assertEqual((200, {}), (status, body["locations"]))
-        listed = [cluster(location="us-east4 --project=evil")]
-        rows = table(clusters={MANAGEMENT: [cluster()]})
+        listed = [cluster("c1", location="us-east4 --project=evil"), cluster("c2", "us-east4")]
+        rows = table(clusters={MANAGEMENT: [cluster("c2", "us-east4")]})
         rows[("gcloud", "container", "clusters", "list", f"--project={MANAGEMENT}", "--format=json")] = listed
         executor = FakeExecutor(rows)
         status, body = serve(tick(), "GET", versions(MANAGEMENT), executor)
-        self.assertEqual((502, {"error": cp.SA_ROLE_WATCH_READ_FAILED}), (status, body))
-        self.assertEqual([], [argv for argv, _ in executor.calls if argv[2] == "get-server-config"])
+        self.assertEqual(200, status, body)
+        self.assertEqual(["c1", "c2"], [c["name"] for c in body["clusters"]])
+        self.assertEqual({"error": cp.UPGRADE_READINESS_WATCH_LOCATION_NOT_READ}, body["locations"]["us-east4 --project=evil"])
+        self.assertEqual(SERVER_CONFIG, body["locations"]["us-east4"])
+        self.assertEqual(
+            [["gcloud", "container", "get-server-config", "--location=us-east4", f"--project={MANAGEMENT}", "--format=json"]],
+            [argv for argv, _ in executor.calls if argv[2] == "get-server-config"],
+        )
+
+    def test_a_failed_server_config_is_that_locations_alone(self):
+        rows = table(clusters={MANAGEMENT: [cluster("c1", "us-east4"), cluster("c2", "europe-west1")]})
+        del rows[("gcloud", "container", "get-server-config", "--location=europe-west1", f"--project={MANAGEMENT}", "--format=json")]
+        status, body = serve(tick(), "GET", versions(MANAGEMENT), FakeExecutor(rows, stderr="token ya29.leak"))
+        self.assertEqual(200, status, body)
+        self.assertEqual(["c1", "c2"], [c["name"] for c in body["clusters"]])
+        self.assertEqual(SERVER_CONFIG, body["locations"]["us-east4"])
+        self.assertEqual({"error": cp.SA_ROLE_WATCH_READ_FAILED}, body["locations"]["europe-west1"])
+        self.assertNotIn("ya29", json.dumps(body))
 
     def test_a_failed_read_is_a_plain_error(self):
         leak = "token ya29.leaked-from-stderr"

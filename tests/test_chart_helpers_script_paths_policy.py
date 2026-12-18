@@ -39,7 +39,7 @@ NO_HELM_ON_CI = "helm is not on PATH but CI is set: the policy would pass unread
 UPDATE_ENV = "UPDATE_HELPERS_POLICY_TESTDATA"
 POLICY = "kube-agents-helpers-script-paths"
 SWITCH = "CREDENTIAL_PROXY_SA_ROLE_WATCH_ROUTES"
-# The upgrade-readiness watch's switch (I-757), set under the same guard.
+# The upgrade-readiness watch's switch (#5622), set under the same guard.
 UR_SWITCH = "CREDENTIAL_PROXY_UPGRADE_READINESS_WATCH_ROUTES"
 SWITCHES = (SWITCH, UR_SWITCH)
 TEMPLATE = "templates/helpers-script-paths-admission-policy.yaml"

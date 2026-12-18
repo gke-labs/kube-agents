@@ -42,7 +42,9 @@ none. Both verifiers hold that rule (`agents/platform/scripts/task_credential.py
   `credential_proxy.py`, plus the seven version-control read verbs for a schedule the broker's
   `REPORT_VCS_READ_SCHEDULES` table lists on the task's profile (it ships empty), plus, for a
   built-in run of the `sa-role-watch` script on the `helpers` profile, the broker's three
-  sa-role-watch reads (`report_sa_role_watch_permits`, #5622), and no other route. Each other task with no cluster gets no broker
+  sa-role-watch reads (`report_sa_role_watch_permits`, #5622), plus, for a built-in run of the
+  `upgrade-readiness-watch` script on the same profile, its two version reads
+  (`report_upgrade_readiness_watch_permits`, #5622), and no other route. Each other task with no cluster gets no broker
   credential and runs local commands only.
 
 The platform's fleet-wide work reads many projects in one run, and part of it reads no cluster
