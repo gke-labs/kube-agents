@@ -393,7 +393,7 @@ that reading admits, never less than the last decision. The band covers the two 
 decisions, from no worker to one and from one to the headroom cap; past them, the cap of one worker
 per 512 MiB of headroom follows each reading with no band. At the default 4,096 MiB budget the
 dispatcher stops admitting below 512 MiB of headroom and admits again from 768 MiB. It turns
-`elevated` below 15% free, 614.4 MiB, and returns to `ok` from 871 MiB. From just under one
+`elevated` below 15% free, 614.4 MiB, and returns to `ok` from 870.4 MiB. From just under one
 reserve, the exit of one idle worker, about 430 MiB, clears the band.
 
 A hold lasts at most 30 s from its first tick (`HYSTERESIS_HOLD_SECONDS`, six ticks at the 5 s
