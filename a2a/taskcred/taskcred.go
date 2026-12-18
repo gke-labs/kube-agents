@@ -911,6 +911,9 @@ func (c Claims) validateRunClaims() error {
 		return fmt.Errorf("task credential is interactive and names a scheduled run")
 	case c.ScheduledRun != nil && c.Trigger != nil:
 		return fmt.Errorf("task credential names both a scheduled run and a trigger")
+	case c.Requester != nil && c.Trigger != nil && c.Trigger.Origin == TriggerOriginMigrated:
+		// A migrated schedule's run carries no run claims (#9880).
+		return fmt.Errorf("task credential names a requester beside a %q trigger", TriggerOriginMigrated)
 	case (c.Interactive || c.ScheduledRun != nil) && c.Tier == ReportTier:
 		return fmt.Errorf("task credential is interactive or names a scheduled run at tier %q", ReportTier)
 	}

@@ -120,6 +120,7 @@ class GoldenFixtureTest(unittest.TestCase):
             "a migrated trigger on a bare source",
             "no target, unattended, a migrated schedule trigger",
             "the unattended permit, a migrated schedule trigger",
+            "a requester beside a migrated schedule trigger",
             "a null target, unattended, a trigger",
             "a non-canonical base64url signature",
             "expired a minute ago",

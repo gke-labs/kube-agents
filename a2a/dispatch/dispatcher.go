@@ -1615,8 +1615,9 @@ func (d *Dispatcher) taskCredentials(log *slog.Logger, h *holding, pod, uid stri
 		if err != nil {
 			return "", "", err
 		}
-	} else if h.trigger != nil && h.tier == taskcred.ReportTier {
-		// A report credential (#5619): an unattended task a trigger started,
+	} else if h.trigger != nil && h.trigger.Origin == taskcred.TriggerOriginBuiltin && h.tier == taskcred.ReportTier {
+		// A report credential (#5619): an unattended task a built-in trigger
+		// started (admission refuses a migrated one with no cluster, #9880),
 		// naming no cluster, so there is nothing to confine it to. The
 		// broker takes it on the audit-report routes alone. The tier is the
 		// literal one taskcred and the broker require, not any

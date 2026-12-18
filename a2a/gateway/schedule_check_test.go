@@ -519,3 +519,13 @@ func TestTheOperatorsSubmissionsPassTheScheduleCheck(t *testing.T) {
 		}
 	}
 }
+
+// An origin the schedule check has no provenance rule for fails closed.
+func TestTheScheduleCheckRefusesAnOriginItHasNoRuleFor(t *testing.T) {
+	src := settledSource(complianceSchedule())
+	s := goodScheduleSubmit()
+	s.Trigger.Origin = "migrated"
+	if reason, detail := scheduleCheck(src, s, time.Now()); reason != lib.TriggerRefusedInvalid || !strings.Contains(detail, "no rule") {
+		t.Fatalf("an origin with no rule: %q %q; want invalid", reason, detail)
+	}
+}

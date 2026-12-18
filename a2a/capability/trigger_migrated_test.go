@@ -25,6 +25,10 @@ func TestAMigratedTriggerIsForTheUnattendedTierAloneWithNoStream(t *testing.T) {
 	scheduled := triggeredGrant(&ok)
 	scheduled.ScheduledRun = &ScheduledRun{Origin: "user", Schedule: "kubeagents-system/nightly-digest"}
 	mustRefuse(t, scheduled.Validate(), "both a scheduled run and a trigger")
+	requested := triggeredGrant(&ok)
+	r := testRequester
+	requested.Requester = &r
+	mustRefuse(t, requested.Validate(), "requester beside a migrated trigger")
 }
 
 // The verifier holds the request's trigger to the grant's whole: a built-in

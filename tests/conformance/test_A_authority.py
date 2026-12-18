@@ -2902,7 +2902,7 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             ("a user origin", write(grant=trigger(origin="user"))),
             # A migrated schedule's run (#9880) binds no stream, but its origin
             # alone keeps it off the store, even named for an audit's stream.
-            ("a migrated origin", write(grant=trigger(origin="migrated"))),
+            ("a migrated origin", write(grant=trigger(stream="", origin="migrated"))),
             # Outside the allowlist, a profile writes only with its own
             # stream's trigger (#5622, the next test): never without one, or
             # with another stream's.
@@ -2921,6 +2921,7 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         # trigger of the wrong origin.
         self.assertEqual(cp.RULE_REPORT_NO_TRIGGER, write(grant=None))
         self.assertEqual(cp.RULE_REPORT_TRIGGER_ORIGIN, write(grant=trigger(origin="migrated")))
+        self.assertIsNotNone(write(grant=trigger(stream="", origin="migrated")))
         # The shell writes any audit, to the install's publish key or a key of a
         # repository the broker's own managed_repos registers; never another.
         shell = cp.CALLER_ROLE_SHELL

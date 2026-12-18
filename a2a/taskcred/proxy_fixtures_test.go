@@ -290,6 +290,8 @@ func buildProxyFixtures(t *testing.T) proxyFixtureFile {
 		unattendedWith(`{"name":"schedule/nightly-digest","origin":"migrated","script":"feedback-prompt"}`)))
 	add(refused("a migrated trigger on a bare source", unattendedWith(`{"name":"stall-watch","origin":"migrated"}`)))
 	add(refused("no target, unattended, a migrated schedule trigger", report("unattended", migratedTrigger)))
+	add(refused("a requester beside a migrated schedule trigger",
+		edited(`"tier":"read"`, `"tier":"unattended"`, trig, trig+`,"trigger":`+migratedTrigger+`,"requester":{"backend":"slack","subject":"hmac:0123456789abcdef0123456789abcdef"}`)))
 	add(refused("the unattended permit, a migrated schedule trigger",
 		edited(`"tier":"read"`, `"tier":"unattended"`, trig, trig+`,"permits":["vcs:unattended-write"],"trigger":`+migratedTrigger)))
 
