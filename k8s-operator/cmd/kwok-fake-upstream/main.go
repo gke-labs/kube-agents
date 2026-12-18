@@ -15,7 +15,9 @@
 // Command kwok-fake-upstream serves one fake cluster
 // (pkg/fakeapiserver) on a loopback address until it is
 // signalled: core Nodes, Pods and Events at the counts of a scale-lane
-// profile, the Pods padded as the profile's pod_payload_bytes asks. It is
+// profile, the Pods padded as the profile's pod_payload_bytes asks, and the
+// Secrets of a profile that sets secrets, padded in their annotations as its
+// secret_payload_bytes asks. It is
 // the upstream the scale lane's saturation sweep (tests/scale/kwok) puts
 // behind k8s-api-proxy when the sweep is to load the proxy and not an API
 // server: plain HTTP, no authentication and no authorization. The cluster
@@ -58,9 +60,14 @@ const (
 	flagPageCacheBytes = "page-cache-bytes"
 	// flagPrefix is how a message names a flag.
 	flagPrefix = "--"
-	// podPayloadKey is the one profile key that is not a count, and has no
-	// flag: bytes of padding on every Pod, as kwok-seed adds them.
+	// podPayloadKey is a profile key that is not a count, and has no flag:
+	// bytes of padding on every Pod, as kwok-seed adds them.
 	podPayloadKey = "pod_payload_bytes"
+	// secretsKey and secretPayloadKey are the two profile keys kwok-seed
+	// refuses: how many Secrets the fake serves, and the bytes of annotation
+	// values on each. No flag sets either.
+	secretsKey       = "secrets"
+	secretPayloadKey = "secret_payload_bytes"
 
 	// defaultSeed is kwok-seed's, so with one profile the fake serves the
 	// generator's objects the seeder starts from, before the seeder moves
@@ -121,15 +128,19 @@ type config struct {
 // kwok-seed reads it: the same keys, so an unknown one fails here as it does
 // there. The fake serves three of the five counts, and pads its Pods with
 // PodPayloadBytes as the seeder pads the ones it creates; Namespaces and
-// Services are read and not served. tests/test_scale_lane_wiring.py holds
-// the keys to kwok-seed's.
+// Services are read and not served. Secrets and SecretPayloadBytes are the
+// fake's alone: it serves that many Secrets, each padded in its annotations,
+// and kwok-seed refuses a profile that sets either.
+// tests/test_scale_lane_wiring.py holds the keys to kwok-seed's.
 type profile struct {
-	Nodes           int `json:"nodes"`
-	Pods            int `json:"pods"`
-	Namespaces      int `json:"namespaces"`
-	Services        int `json:"services"`
-	Events          int `json:"events"`
-	PodPayloadBytes int `json:"pod_payload_bytes,omitempty"`
+	Nodes              int `json:"nodes"`
+	Pods               int `json:"pods"`
+	Namespaces         int `json:"namespaces"`
+	Services           int `json:"services"`
+	Events             int `json:"events"`
+	PodPayloadBytes    int `json:"pod_payload_bytes,omitempty"`
+	Secrets            int `json:"secrets,omitempty"`
+	SecretPayloadBytes int `json:"secret_payload_bytes,omitempty"`
 }
 
 func main() {
@@ -176,7 +187,7 @@ func parseFlags(args []string, output io.Writer) (config, error) {
 	fs := flag.NewFlagSet(programName, flag.ContinueOnError)
 	fs.SetOutput(output)
 	fs.StringVar(&cfg.listenAddr, flagListenAddr, "", "loopback address and port to serve on, e.g. 127.0.0.1:18445; port 0 picks a free one, which the serving line names (required)")
-	fs.StringVar(&cfg.profilePath, flagProfile, "", "scale-lane profile JSON whose nodes, pods and events counts the fake serves, as kwok-seed reads it, its Pods padded by the profile's pod_payload_bytes")
+	fs.StringVar(&cfg.profilePath, flagProfile, "", "scale-lane profile JSON whose nodes, pods and events counts the fake serves, as kwok-seed reads it, its Pods padded by the profile's pod_payload_bytes; a profile may also set secrets and secret_payload_bytes, the Secrets the fake serves and the bytes of annotation values on each, which kwok-seed refuses")
 	fs.IntVar(&cfg.nodes, flagNodes, unsetCount, "nodes count; overrides the profile's")
 	fs.IntVar(&cfg.pods, flagPods, unsetCount, "pods count; overrides the profile's")
 	fs.IntVar(&cfg.events, flagEvents, unsetCount, "events count; overrides the profile's")
@@ -260,7 +271,8 @@ func loadProfile(path string) (profile, error) {
 // kwok-seed's for the same values: each count greater than zero, since Pods
 // run on a Node and Events concern a Pod by index modulo the counts, at
 // least as many Pods as Nodes, and a payload from zero to the seeder's
-// limit, so a profile the seeder refuses is refused here.
+// limit, so a profile the seeder refuses is refused here, but for one that
+// sets the profile's Secrets or their payload, which only the fake serves.
 func (c config) sizes() (fakeapiserver.Sizes, error) {
 	var p profile
 	if c.profilePath != "" {
@@ -274,6 +286,7 @@ func (c config) sizes() (fakeapiserver.Sizes, error) {
 	}
 	sizes := fakeapiserver.Sizes{Nodes: p.Nodes, Pods: p.Pods, Events: p.Events}
 	sizes.PodPayloadBytes = p.PodPayloadBytes
+	sizes.Secrets, sizes.SecretPayloadBytes = p.Secrets, p.SecretPayloadBytes
 	if c.nodes != unsetCount {
 		sizes.Nodes = c.nodes
 	}
@@ -294,6 +307,12 @@ func (c config) sizes() (fakeapiserver.Sizes, error) {
 	if sizes.PodPayloadBytes < 0 || sizes.PodPayloadBytes > fakeapiserver.MaxPodPayloadBytes {
 		return fakeapiserver.Sizes{}, fmt.Errorf("%s must be between 0 and %d, got %d, as kwok-seed requires", podPayloadKey, fakeapiserver.MaxPodPayloadBytes, sizes.PodPayloadBytes)
 	}
+	if sizes.Secrets < 0 {
+		return fakeapiserver.Sizes{}, fmt.Errorf("%s must not be negative, got %d", secretsKey, sizes.Secrets)
+	}
+	if sizes.SecretPayloadBytes < 0 || sizes.SecretPayloadBytes > fakeapiserver.MaxSecretPayloadBytes {
+		return fakeapiserver.Sizes{}, fmt.Errorf("%s must be between 0 and %d, got %d", secretPayloadKey, fakeapiserver.MaxSecretPayloadBytes, sizes.SecretPayloadBytes)
+	}
 	return sizes, nil
 }
 
@@ -303,8 +322,9 @@ func (c config) sizes() (fakeapiserver.Sizes, error) {
 // until Serve accepts it. The fake's handler is served here, on the
 // listener the caller chose, behind a page cache of pageCacheBytes unless
 // that is zero: fakeapiserver.NewHandler opens no listener of its own, and
-// the sizes it is not given stay zero, so beside the three resources it
-// serves discovery and its default Namespaces and nothing else. Ending is
+// the sizes it is not given stay zero, so beside the three resources, and
+// the Secrets of a profile that has them, it serves discovery and its
+// default Namespaces and nothing else. Ending is
 // abrupt on purpose: a request in flight when the signal arrives is cut,
 // and nothing is kept that it could lose.
 func serve(ctx context.Context, listener net.Listener, opts fakeapiserver.Options, pageCacheBytes int64, stdout io.Writer) error {

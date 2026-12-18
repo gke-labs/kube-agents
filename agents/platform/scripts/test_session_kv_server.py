@@ -109,6 +109,7 @@ class ParkedTriagePool:
 def park_triage_starts():
     pool = ParkedTriagePool()
     session_kv_server._TRIAGE_START_POOL = pool
+    session_kv_server.UNFILED_TRIAGE_RETRY_SECONDS = 0
     return pool
 
 
@@ -6492,6 +6493,83 @@ class TestAuditChatReport(unittest.TestCase):
         self.assertEqual(response.json()["status"], session_kv_server.CRON_REPORT_SUPPRESSED)
         self.assertEqual(sent, [])
         self.assertEqual(session_kv_server._last_posted_run("platform", "compliance-audit"), "20261015T062000.000000Z")
+
+    def relay_row(self):
+        import sqlite3
+
+        with sqlite3.connect(temp_db_path) as conn:
+            return conn.execute(
+                "SELECT run, posted_at, report_run, report_posted_at FROM audit_report_runs "
+                "WHERE profile = 'platform' AND job_id = 'compliance-audit'"
+            ).fetchone()
+
+    def test_a_failure_notice_keeps_the_last_report_post(self):
+        # The report post's run and time survive a later run's failure notice,
+        # posted or suppressed as a repeat, so a reader can still tell that it posted.
+        import sqlite3
+
+        self.leave([self.REPORT])
+        self.post()
+        with sqlite3.connect(temp_db_path) as conn, conn:
+            conn.execute("UPDATE audit_report_runs SET posted_at = '2026-10-15 06:21:00', "
+                         "report_posted_at = '2026-10-15 06:21:00'")
+        self.leave([self.REPORT], run="20261016T062000.000000Z")
+        self.post(report=self.FAILURE, failure=True)
+        run, posted_at, report_run, report_posted_at = self.relay_row()
+        self.assertEqual(run, "20261016T062000.000000Z")
+        self.assertNotEqual(posted_at, "2026-10-15 06:21:00")
+        self.assertEqual((report_run, report_posted_at), ("20261015T062000.000000Z", "2026-10-15 06:21:00"))
+        self.leave([self.REPORT], run="20261017T062000.000000Z")
+        with patch.object(session_kv_server, "_run_completed_since", return_value=False):
+            response, _ = self.post(report=self.FAILURE, failure=True)
+        self.assertEqual(response.json()["status"], session_kv_server.CRON_REPORT_SUPPRESSED)
+        self.assertEqual(self.relay_row()[0], "20261017T062000.000000Z")
+        self.assertEqual(self.relay_row()[2:], ("20261015T062000.000000Z", "2026-10-15 06:21:00"))
+
+    def test_a_report_post_after_a_failure_notice_records_both_times(self):
+        self.leave([self.REPORT])
+        self.post(report=self.FAILURE, failure=True)
+        # '' marks a row with no report post, apart from a row from before the columns (NULL).
+        self.assertEqual(self.relay_row()[2:], ("", None))
+        self.leave([self.REPORT], run="20261016T062000.000000Z")
+        self.post()
+        run, posted_at, report_run, report_posted_at = self.relay_row()
+        self.assertEqual((run, report_run), ("20261016T062000.000000Z", "20261016T062000.000000Z"))
+        self.assertEqual(report_posted_at, posted_at)
+
+    def test_a_failure_notice_on_a_row_from_before_the_report_columns_marks_no_report_post(self):
+        # The notice replaces the row's last post, so NULL (that post may be a report) no longer holds.
+        import sqlite3
+
+        self.leave([self.REPORT])
+        self.post()
+        with sqlite3.connect(temp_db_path) as conn, conn:
+            conn.execute("UPDATE audit_report_runs SET report_run = NULL, report_posted_at = NULL")
+        self.leave([self.REPORT], run="20261016T062000.000000Z")
+        self.post(report=self.FAILURE, failure=True)
+        self.assertEqual(self.relay_row()[2:], ("", None))
+
+    def test_init_db_adds_the_report_post_columns_to_an_existing_relay_table(self):
+        # A database from before the columns: init_db adds them and keeps the
+        # row, whose post it cannot tell a report from a failure notice, so
+        # both stay NULL; it runs again cleanly.
+        import sqlite3
+        from pathlib import Path
+
+        legacy_db = Path(tempfile.mkdtemp()) / "legacy.db"
+        self.addCleanup(shutil.rmtree, legacy_db.parent, True)
+        with sqlite3.connect(legacy_db) as conn:
+            conn.execute(
+                "CREATE TABLE audit_report_runs (profile TEXT NOT NULL, job_id TEXT NOT NULL, run TEXT NOT NULL, "
+                "posted_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY (profile, job_id))"
+            )
+            conn.execute("INSERT INTO audit_report_runs (profile, job_id, run) VALUES ('platform', 'compliance-audit', 'r0')")
+        with patch.object(session_kv_server, "SESSION_KV_DB_PATH", str(legacy_db)):
+            session_kv_server.init_db()
+            session_kv_server.init_db()
+            with sqlite3.connect(legacy_db) as conn:
+                rows = conn.execute("SELECT run, report_run, report_posted_at FROM audit_report_runs").fetchall()
+        self.assertEqual(rows, [("r0", None, None)])
 
     def test_a_finished_record_is_checked_under_the_rosters_copy_of_the_job_id(self):
         # The failure branch asks whether this run wrote the record using the
@@ -14114,6 +14192,15 @@ class TestDriftBacklog(unittest.TestCase):
             self.assertTrue(session_kv_server._post_drift_backlog_digest())
         return run.call_args.args[0][-1] if run.called else None
 
+    def _card(self):
+        """File the pending rows' digest as the board card an install with no chat route gets, and return its body."""
+        with patch.object(session_kv_server.subprocess, "run", return_value=self._card_created()) as run:
+            self.assertTrue(session_kv_server._post_drift_backlog_digest())
+        if not run.called:
+            return None
+        argv = run.call_args.args[0]
+        return argv[argv.index("--body") + 1]
+
     def _marks(self):
         return {r["object_uid"]: r["backlog"] for r in self._rows()}
 
@@ -14128,26 +14215,26 @@ class TestDriftBacklog(unittest.TestCase):
 
     def test_an_upgrade_window_digests_its_principals_own_release_rows(self):
         """A principal that started a Helm upgrade has its own-release rows in
-        one digest that names the upgrade and spends nothing. A second
+        one digest that names the upgrade and spends nothing. Read from the
+        board card, which keeps every row a chat digest leaves out. A second
         principal's own-release row in the same burst has no upgrade behind it
         and is carded."""
-        self._chat()
+        self._headless()
         self._upgrade_start()
         for i in range(4):
             self._own(f"own-{i}")
         self._own("ada-own", principal="ada@example.com")
-        message = self._digest()
+        message = self._card()
         self.assertIn(
             "5 changes touched only kube-agents' own objects while a Helm upgrade by the same principal was under way", message
         )
-        self.assertIn(", so they are listed here instead of triaged one card each.\n", message)
         self.assertIn(self.UPGRADE_LINE.format(revision="12", started="2026-09-20 11:04:07"), message)
         self.assertNotIn("late", message)
         self.assertIn("installer@example.com (5)", message)
         self.assertNotIn("ada@example.com", message)
         marks = self._marks()
         self.assertEqual(marks.pop("ada-own"), session_kv_server.DRIFT_BACKLOG_CARDED)
-        self.assertEqual(set(marks.values()), {session_kv_server.DRIFT_BACKLOG_DIGESTED})
+        self.assertEqual(set(marks.values()), {session_kv_server.DRIFT_BACKLOG_HEADLESS})
         self._wait_for_triggers(1)
         self.assertEqual(self._drift_sent(), 1)
 
@@ -14175,19 +14262,18 @@ class TestDriftBacklog(unittest.TestCase):
         self.assertEqual(self._drift_sent(), 5)
 
     def test_a_window_covers_only_the_principal_that_opened_it(self):
-        self._chat()
+        self._headless()
         self._upgrade_start()
         for i in range(3):
             self._own(f"ada-{i}", principal="ada@example.com")
-        message = self._digest()
+        message = self._card()
         self.assertIn(
-            "1 change touched only kube-agents' own objects while a Helm upgrade by the same principal was under way, "
-            "so it is listed here instead of triaged on a card of its own.",
+            "1 change touched only kube-agents' own objects while a Helm upgrade by the same principal was under way.",
             message,
         )
         self.assertNotIn("ada@example.com", message)
         marks = self._marks()
-        self.assertEqual(marks.pop("start-installer@example.com-12"), session_kv_server.DRIFT_BACKLOG_DIGESTED)
+        self.assertEqual(marks.pop("start-installer@example.com-12"), session_kv_server.DRIFT_BACKLOG_HEADLESS)
         self.assertEqual(set(marks.values()), {session_kv_server.DRIFT_BACKLOG_CARDED})
         self._wait_for_triggers(3)
 
@@ -14198,10 +14284,10 @@ class TestDriftBacklog(unittest.TestCase):
         hand fix after a failed upgrade is what a drift alert is for. The
         start and the end are read from the ledger, so they need not be in the
         same digest as the row."""
-        self._chat()
+        self._headless()
         self._own("before", timestamp="2026-09-20T10:59:00Z")
         self._upgrade_start(timestamp="2026-09-20T11:00:00Z")
-        self.assertIn(self.UPGRADE_LINE.format(revision="12", started="2026-09-20 11:00:00"), self._digest())
+        self.assertIn(self.UPGRADE_LINE.format(revision="12", started="2026-09-20 11:00:00"), self._card())
         self.assertEqual(self._marks()["before"], session_kv_server.DRIFT_BACKLOG_CARDED)
         self._wait_for_triggers(1)
 
@@ -14210,28 +14296,28 @@ class TestDriftBacklog(unittest.TestCase):
         self._upgrade_end(timestamp="2026-09-20T11:05:00Z")
         self._own("same-second-as-the-end", timestamp="2026-09-20T11:05:01Z")
         self._own("after-the-end", timestamp="2026-09-20T11:05:30Z")
-        message = self._digest()
+        message = self._card()
         self.assertIn("4 changes touched only kube-agents' own objects", message)
         marks = self._marks()
         self.assertEqual(marks.pop("after-the-end"), session_kv_server.DRIFT_BACKLOG_CARDED)
         self.assertEqual(marks.pop("before"), session_kv_server.DRIFT_BACKLOG_CARDED)
-        self.assertEqual(set(marks.values()), {session_kv_server.DRIFT_BACKLOG_DIGESTED})
+        self.assertEqual(set(marks.values()), {session_kv_server.DRIFT_BACKLOG_HEADLESS})
         self._wait_for_triggers(2)
 
     def test_a_window_with_no_end_seen_closes_after_its_longest_time(self):
         """A failed or killed upgrade may never update its record. The window
         then closes on its own, and an end of another revision does not close
         it early."""
-        self._chat()
+        self._headless()
         self._upgrade_start(timestamp="2026-09-20T11:00:00Z")
         self._upgrade_end(revision="11", timestamp="2026-09-20T11:00:02Z")
         self._own("inside", timestamp="2026-09-20T11:14:00Z")
         self._own("past-the-window", timestamp="2026-09-20T11:15:30Z")
         self._own("no-time", timestamp="")
-        message = self._digest()
+        message = self._card()
         self.assertIn("3 changes touched only kube-agents' own objects", message)
         marks = self._marks()
-        self.assertEqual(marks["inside"], session_kv_server.DRIFT_BACKLOG_DIGESTED)
+        self.assertEqual(marks["inside"], session_kv_server.DRIFT_BACKLOG_HEADLESS)
         self.assertEqual(marks["past-the-window"], session_kv_server.DRIFT_BACKLOG_CARDED)
         self.assertEqual(marks["no-time"], session_kv_server.DRIFT_BACKLOG_CARDED)
         self._wait_for_triggers(2)
@@ -14241,7 +14327,7 @@ class TestDriftBacklog(unittest.TestCase):
         again when the next upgrade supersedes it. The first one is the end.
         A change by hand between two upgrades is then outside both, and is
         carded, and each row names the upgrade it was made in."""
-        self._chat()
+        self._headless()
         self._upgrade_start(revision="9", timestamp="2026-09-20T11:00:00Z")
         self._upgrade_end(revision="9", timestamp="2026-09-20T11:01:00Z")
         self._own("by-hand-between", timestamp="2026-09-20T11:05:00Z")
@@ -14249,7 +14335,7 @@ class TestDriftBacklog(unittest.TestCase):
         self._own("in-the-second", timestamp="2026-09-20T11:10:30Z")
         self._upgrade_end(revision="9", insert_id="superseded", timestamp="2026-09-20T11:11:00Z")
         self._upgrade_end(revision="10", timestamp="2026-09-20T11:12:00Z")
-        message = self._digest()
+        message = self._card()
         self.assertIn("6 changes touched only kube-agents' own objects", message)
         # In the order they ran, which the revisions' text order is not.
         self.assertEqual(
@@ -14261,58 +14347,165 @@ class TestDriftBacklog(unittest.TestCase):
         )
         marks = self._marks()
         self.assertEqual(marks.pop("by-hand-between"), session_kv_server.DRIFT_BACKLOG_CARDED)
-        self.assertEqual(set(marks.values()), {session_kv_server.DRIFT_BACKLOG_DIGESTED})
+        self.assertEqual(set(marks.values()), {session_kv_server.DRIFT_BACKLOG_HEADLESS})
         self._wait_for_triggers(1)
 
     def test_an_update_from_before_the_create_does_not_end_the_upgrade(self):
         """A revision's record can be made again after it was removed, as the
         eval fixture does on each repetition. The update that ended the
         earlier one is before this create, so it is not this upgrade's end."""
-        self._chat()
+        self._headless()
         self._upgrade_start(timestamp="2026-09-20T11:00:00Z")
         self._upgrade_end(timestamp="2026-09-20T11:01:00Z")
         self._upgrade_start(insert_id="made-again", timestamp="2026-09-20T11:10:00Z")
         self._own("in-the-second", timestamp="2026-09-20T11:10:30Z")
-        self.assertIn("4 changes touched only kube-agents' own objects", self._digest())
-        self.assertEqual(set(self._marks().values()), {session_kv_server.DRIFT_BACKLOG_DIGESTED})
+        self.assertIn("4 changes touched only kube-agents' own objects", self._card())
+        self.assertEqual(set(self._marks().values()), {session_kv_server.DRIFT_BACKLOG_HEADLESS})
         time.sleep(0.05)
         self.trigger.assert_not_called()
 
     def test_a_row_inside_two_upgrades_names_the_newer(self):
         """An upgrade with no end seen stays open for its longest time, so a
         second one can start inside it. A row made in both is the second's."""
-        self._chat()
+        self._headless()
         self._upgrade_start(timestamp="2026-09-20T11:00:00Z")
-        self._digest()
+        self._card()
         self._upgrade_start(revision="13", timestamp="2026-09-20T11:10:00Z")
-        self._digest()
+        self._card()
         self._own("in-both", timestamp="2026-09-20T11:11:00Z")
-        message = self._digest()
+        message = self._card()
         self.assertIn(self.UPGRADE_LINE.format(revision="13", started="2026-09-20 11:10:00"), message)
         self.assertNotIn("revision 12", message)
 
     def test_crd_rows_need_no_upgrade_and_keep_the_count_rule(self):
         """The installer applies the CRDs before Helm starts, so no upgrade is
         asked of them; one principal's lone CRD write is still carded."""
-        self._chat()
+        self._headless()
         for i in range(3):
             self._own(f"crd-{i}", kind="crd")
         self._own("ada-crd", principal="ada@example.com", kind="crd")
-        message = self._digest()
+        message = self._card()
         self.assertIn(
-            "3 changes were made to kube-agents' own CRDs, as its installer makes them before an upgrade, so they are",
+            "3 changes were made to kube-agents' own CRDs, as its installer makes them before an upgrade.",
             message,
         )
         self.assertNotIn("Helm upgrade:", message)
         marks = self._marks()
         self.assertEqual(marks.pop("ada-crd"), session_kv_server.DRIFT_BACKLOG_CARDED)
-        self.assertEqual(set(marks.values()), {session_kv_server.DRIFT_BACKLOG_DIGESTED})
+        self.assertEqual(set(marks.values()), {session_kv_server.DRIFT_BACKLOG_HEADLESS})
         self._wait_for_triggers(1)
 
-    def test_a_digest_of_several_causes_says_the_point_first_and_one_cause_a_line(self):
-        """The first line alone says what the message is. Each cause then has
-        its own line, the one a person has to act on first, and each agrees in
-        number with its own count."""
+    def _assert_kept_off_chat(self):
+        """The digest posts nothing, and every claimed row is still marked as digested in the ledger."""
+        self.assertIsNone(self._digest())
+        self.assertEqual(set(self._marks().values()), {session_kv_server.DRIFT_BACKLOG_DIGESTED})
+        time.sleep(0.05)
+        self.trigger.assert_not_called()
+
+    def test_a_digest_of_upgrade_rows_alone_stays_out_of_chat(self):
+        """An upgrade's own writes ask nothing of anyone, so they post no message."""
+        self._chat()
+        self._upgrade_start()
+        for i in range(3):
+            self._own(f"own-{i}")
+        self._assert_kept_off_chat()
+
+    def test_a_crd_burst_before_its_principals_upgrade_stays_out_of_chat(self):
+        """The installer applies the CRDs, then Helm starts: the upgrade explains the CRD rows before it."""
+        self._chat()
+        for i in range(3):
+            self._own(f"crd-{i}", kind="crd", timestamp="2026-09-20T11:20:00Z")
+        self._upgrade_start(timestamp="2026-09-20T11:30:00Z")
+        self._assert_kept_off_chat()
+
+    def _late_crd(self, insert_id, timestamp, principal="installer@example.com"):
+        """A CRD write of kube-agents' own that reached the detector late."""
+        return self._post(insert_id=insert_id, principal=principal, own_release="crd", timestamp=timestamp)
+
+    def test_late_hand_crd_rows_a_day_before_their_principals_upgrade_are_posted_to_chat(self):
+        """An upgrade explains only the CRD writes shortly before it, not a hand edit the day before."""
+        self._chat()
+        for i in range(3):
+            self._late_crd(f"crd-{i}", "2026-09-19T11:00:00Z")
+        self._upgrade_start(timestamp="2026-09-20T11:00:00Z")
+        message = self._digest()
+        self.assertIsNotNone(message)
+        self.assertIn("3 changes were made to kube-agents' own CRDs", message)
+        self.assertIn("By principal: installer@example.com (3)\n", message)
+        self.assertEqual(set(self._marks().values()), {session_kv_server.DRIFT_BACKLOG_DIGESTED})
+
+    def test_late_crd_rows_just_before_their_principals_upgrade_stay_out_of_chat(self):
+        """The detector restarted during the upgrade, so the installer's CRD writes arrived late; the upgrade still explains them."""
+        self._chat()
+        for i in range(3):
+            self._late_crd(f"crd-{i}", "2026-09-20T10:46:00Z")
+        self._upgrade_start(timestamp="2026-09-20T11:00:00Z")
+        self._assert_kept_off_chat()
+
+    def test_a_crd_burst_inside_an_upgrade_seen_earlier_stays_out_of_chat(self):
+        """The upgrade's start was digested before the CRD rows came; it is read from the ledger."""
+        self._chat()
+        self._upgrade_start()
+        self.assertIsNone(self._digest())
+        for i in range(3):
+            self._own(f"crd-{i}", kind="crd")
+        self._assert_kept_off_chat()
+
+    def test_a_hand_crd_burst_with_no_upgrade_seen_is_posted_to_chat(self):
+        """Three CRD writes by a person with no kube-agents upgrade behind them are drift, and post as before."""
+        self._chat()
+        for i in range(3):
+            self._own(f"crd-{i}", principal="ada@example.com", kind="crd")
+        message = self._digest()
+        self.assertIsNotNone(message)
+        self.assertIn(
+            "3 changes were made to kube-agents' own CRDs, as its installer makes them before an upgrade, so they are",
+            message,
+        )
+        self.assertIn("By principal: ada@example.com (3)\n", message)
+        self.assertEqual(set(self._marks().values()), {session_kv_server.DRIFT_BACKLOG_DIGESTED})
+
+    def test_a_crd_burst_beside_another_principals_upgrade_is_posted_to_chat(self):
+        self._chat()
+        self._upgrade_start()
+        for i in range(3):
+            self._own(f"crd-{i}", principal="ada@example.com", kind="crd")
+        message = self._digest()
+        self.assertIn("3 changes were made to kube-agents' own CRDs", message)
+        self.assertIn("By principal: ada@example.com (3)\n", message)
+        self.assertNotIn("installer@example.com", message)
+
+    def test_a_crd_burst_after_its_principals_upgrade_ended_is_posted_to_chat(self):
+        """A CRD written by hand once the upgrade is over is not the upgrade's."""
+        self._chat()
+        self._upgrade_start(timestamp="2026-09-20T11:00:00Z")
+        self._upgrade_end(timestamp="2026-09-20T11:05:00Z")
+        for i in range(3):
+            self._own(f"crd-{i}", kind="crd", timestamp="2026-09-20T11:20:00Z")
+        self.assertIn("3 changes were made to kube-agents' own CRDs", self._digest())
+
+    def test_a_refused_minority_hand_crd_row_is_posted_to_chat(self):
+        """A lone CRD write the drift ceiling will not card falls back to the digest, and the digest names it."""
+        self._chat()
+        self._own("ada-crd", principal="ada@example.com", kind="crd")
+        with patch.object(session_kv_server, "_claim_alert_quota", return_value=(False, 1)):
+            message = self._digest()
+        self.assertIsNotNone(message)
+        self.assertIn("1 change was made to kube-agents' own CRDs", message)
+        self.assertIn("By principal: ada@example.com (1)\n", message)
+        self.assertEqual(self._marks(), {"ada-crd": session_kv_server.DRIFT_BACKLOG_DIGESTED})
+
+    def test_a_digest_of_upgrade_and_crd_rows_stays_out_of_chat(self):
+        """The installer's CRD writes and the Helm upgrade that follows them post no message between them."""
+        self._chat()
+        for i in range(3):
+            self._own(f"crd-{i}", kind="crd")
+        self._upgrade_start()
+        self._own("own-0")
+        self._assert_kept_off_chat()
+
+    def test_a_mixed_digest_posts_only_its_other_rows(self):
+        """Late rows and a row to review are still posted; the upgrade and CRD rows beside them are not."""
         self._chat()
         self._burst()
         self._upgrade_start()
@@ -14325,9 +14518,77 @@ class TestDriftBacklog(unittest.TestCase):
         wait = session_kv_server.DRIFT_BACKLOG_MAX_WAIT_TEXT
         lines = message.split("\n")
         self.assertEqual(
+            lines[:4],
+            [
+                "🗂️ **Drift backlog:** 4 changes: they are listed here instead of triaged one card each; 1 needs review.",
+                "1 touched kube-agents' own objects with no Helm upgrade by the same principal seen under way and "
+                "got no drift alert (today's limit is spent, or the alert could not be recorded).",
+                "Review: ada@example.com changed payments/deployments/ledger on prod-us-east1",
+                f"3 reached drift detection late (they queued before it started pulling, or waited over {wait}).",
+            ],
+        )
+        self.assertNotIn("CRDs", message)
+        self.assertNotIn("Helm upgrade:", message)
+        self.assertIn("By principal: installer@example.com (3), ada@example.com (1)\n", message)
+        # The row to review is named once, on its own line, and not among the rest.
+        [including] = [line for line in lines if line.startswith("Including: ")]
+        self.assertNotIn("payments/deployments/ledger", including)
+        self.assertEqual(set(self._marks().values()), {session_kv_server.DRIFT_BACKLOG_DIGESTED})
+
+    def test_a_digest_with_no_upgrade_or_crd_rows_is_posted_whole(self):
+        self._chat()
+        self._burst()
+        claimed = []
+        real_text = session_kv_server._drift_backlog_digest_text
+        with patch.object(
+            session_kv_server,
+            "_drift_backlog_digest_text",
+            side_effect=lambda rows: claimed.append(list(rows)) or real_text(rows),
+        ):
+            message = self._digest()
+        self.assertEqual(len(claimed[0]), session_kv_server.DRIFT_BACKLOG_CARD_BELOW)
+        self.assertIn("🗂️ **Drift backlog:** 3 changes reached drift detection late", message)
+        self.assertEqual(set(self._marks().values()), {session_kv_server.DRIFT_BACKLOG_DIGESTED})
+
+    def test_a_digest_of_upgrade_and_crd_rows_with_no_chat_route_is_still_one_card(self):
+        """The board card is where an install with chat off reads the digest, so it keeps every row."""
+        self._headless()
+        for i in range(3):
+            self._own(f"crd-{i}", kind="crd")
+        self._upgrade_start()
+        self._own("own-0")
+        with patch.object(session_kv_server.subprocess, "run", return_value=self._card_created()) as run:
+            self.assertTrue(session_kv_server._post_drift_backlog_digest())
+        run.assert_called_once()
+        argv = run.call_args.args[0]
+        body = argv[argv.index("--body") + 1].split("\n")
+        self.assertEqual(body[0], "5 changes:")
+        self.assertEqual(body[1], "3 were made to kube-agents' own CRDs, as its installer makes them before an upgrade.")
+        self.assertEqual(
+            body[2], "2 touched only kube-agents' own objects while a Helm upgrade by the same principal was under way."
+        )
+        self.assertEqual(set(self._marks().values()), {session_kv_server.DRIFT_BACKLOG_HEADLESS})
+
+    def test_a_digest_of_several_causes_says_the_point_first_and_one_cause_a_line(self):
+        """The first line alone says what the message is. Each cause then has
+        its own line, the one a person has to act on first, and each agrees in
+        number with its own count. Read from the board card, which keeps the
+        upgrade and CRD rows a chat digest leaves out."""
+        self._headless()
+        self._burst()
+        self._upgrade_start()
+        self._own("own-0")
+        for i in range(3):
+            self._own(f"crd-{i}", kind="crd")
+        self._own("ada-own", principal="ada@example.com", resource=self.REVIEWED)
+        with patch.object(session_kv_server, "_claim_alert_quota", return_value=(False, 1)):
+            body = self._card()
+        wait = session_kv_server.DRIFT_BACKLOG_MAX_WAIT_TEXT
+        lines = body.split("\n")
+        self.assertEqual(
             lines[:6],
             [
-                "🗂️ **Drift backlog:** 9 changes: they are listed here instead of triaged one card each; 1 needs review.",
+                "9 changes; 1 needs review:",
                 "1 touched kube-agents' own objects with no Helm upgrade by the same principal seen under way and "
                 "got no drift alert (today's limit is spent, or the alert could not be recorded).",
                 "Review: ada@example.com changed payments/deployments/ledger on prod-us-east1",
@@ -14337,9 +14598,6 @@ class TestDriftBacklog(unittest.TestCase):
             ],
         )
         self.assertTrue(lines[6].startswith("Helm upgrade: "))
-        # The row to review is named once, on its own line, and not among the rest.
-        [including] = [line for line in lines if line.startswith("Including: ")]
-        self.assertNotIn("payments/deployments/ledger", including)
         time.sleep(0.05)
         self.trigger.assert_not_called()
 
@@ -14437,7 +14695,7 @@ class TestDriftBacklog(unittest.TestCase):
         self.assertNotIn("Review:", message)
 
     def test_an_oversize_own_release_payload_keeps_its_marks(self):
-        self._chat()
+        self._headless()
         padding = "x" * session_kv_server.DRIFT_BACKLOG_PAYLOAD_MAX_CHARS
         self._upgrade_start(summary=padding)
         self._own("own-0", summary=padding)
@@ -14448,7 +14706,7 @@ class TestDriftBacklog(unittest.TestCase):
                 '{"own_release": "release", "timestamp": "2026-09-20T11:04:07Z"}',
             ],
         )
-        message = self._digest()
+        message = self._card()
         self.assertIn("2 changes touched only kube-agents' own objects while a Helm upgrade", message)
         self.assertIn(self.UPGRADE_LINE.format(revision="12", started="2026-09-20 11:04:07"), message)
 
@@ -17063,6 +17321,138 @@ class TestCleanMergesRoute(unittest.TestCase):
         resp = self.client.get("/v1/post-merge/clean-merges")
         self.assertEqual(resp.status_code, 503, resp.text)
         self.assertIn("human_edited", resp.json()["detail"])
+
+
+class TestUnfiledTriageAutoRetry(unittest.TestCase):
+    def _start(self, session_id="k8s-evt-deadbeef", notice=None, attempt=0):
+        return session_kv_server._TriageStart(
+            session_id,
+            {"kind": "k8s-event", "cluster": "demo", "namespace": "default", "name": "api-0", "reason": "BackOff"},
+            42,
+            notice,
+            time.monotonic(),
+            attempt,
+        )
+
+    def test_no_retry_when_card_exists_or_board_unreadable(self):
+        for card_val in ("t_abc123", session_kv_server.BOARD_UNREADABLE):
+            with self.subTest(card_val=card_val), patch.object(
+                session_kv_server, "_card_for_alert_session", return_value=card_val
+            ), patch.object(session_kv_server, "_triage_start_pool") as pool_fn:
+                session_kv_server._check_unfiled_triage(self._start())
+                pool_fn.assert_not_called()
+
+    def test_requeues_headless_unfiled_session_up_to_limit(self):
+        pool = MagicMock()
+        with patch.object(session_kv_server, "_card_for_alert_session", return_value=None), patch.object(
+            session_kv_server, "_triage_start_pool", return_value=pool
+        ), patch.object(session_kv_server, "UNFILED_TRIAGE_MAX_RETRIES", 2):
+            session_kv_server._check_unfiled_triage(self._start(attempt=0))
+        pool.submit.assert_called_once()
+        fn, retry_start = pool.submit.call_args.args
+        self.assertIs(fn, session_kv_server._run_triage_start)
+        self.assertEqual(retry_start.session_id, "k8s-evt-deadbeef")
+        self.assertEqual(retry_start.unfiled_attempt, 1)
+
+    def test_exhausted_retries_abort_and_release_reservation(self):
+        with patch.object(session_kv_server, "_card_for_alert_session", return_value=None), patch.object(
+            session_kv_server, "_triage_start_pool"
+        ) as pool_fn, patch.object(
+            session_kv_server, "mark_triage_state"
+        ) as mark_state, patch.object(
+            session_kv_server, "mark_triage_not_started"
+        ) as mark_not_started, patch.object(
+            session_kv_server, "_release_triage_pull_request"
+        ) as release_pr, patch.object(
+            session_kv_server, "UNFILED_TRIAGE_MAX_RETRIES", 2
+        ):
+            session_kv_server._check_unfiled_triage(self._start(attempt=2))
+        pool_fn.assert_not_called()
+        mark_state.assert_called_once_with(42, session_kv_server.TRIAGE_STATE_ABORTED)
+        mark_not_started.assert_called_once_with(42)
+        release_pr.assert_called_once_with("k8s-evt-deadbeef")
+
+    def test_no_retry_when_chat_thread_already_has_report(self):
+        notice = session_kv_server._TriageNotice("slack", "1700000000.000100", "")
+        with patch.object(session_kv_server, "_card_for_alert_session", return_value=None), patch.object(
+            session_kv_server, "_thread_chat_id", return_value="C12345"
+        ), patch.object(
+            session_kv_server, "_thread_has_report", return_value=True
+        ) as has_report, patch.object(session_kv_server, "_triage_start_pool") as pool_fn:
+            session_kv_server._check_unfiled_triage(self._start(notice=notice))
+        has_report.assert_called_once_with("C12345", "1700000000.000100")
+        pool_fn.assert_not_called()
+
+    def test_schedule_arms_singleton_thread_and_respects_disabled_guards(self):
+        start = self._start()
+        fake_thread = MagicMock()
+        fake_thread.is_alive.return_value = True
+        with patch.object(session_kv_server, "_unfiled_triage_heap", []), patch.object(
+            session_kv_server, "_unfiled_triage_thread", None
+        ), patch.object(session_kv_server.threading, "Thread", return_value=fake_thread) as thread_cls:
+            with patch.object(session_kv_server, "UNFILED_TRIAGE_RETRY_SECONDS", 0), patch.object(
+                session_kv_server, "UNFILED_TRIAGE_MAX_RETRIES", 2
+            ):
+                session_kv_server._schedule_unfiled_triage_check(start)
+            with patch.object(session_kv_server, "UNFILED_TRIAGE_RETRY_SECONDS", 300), patch.object(
+                session_kv_server, "UNFILED_TRIAGE_MAX_RETRIES", 0
+            ):
+                session_kv_server._schedule_unfiled_triage_check(start)
+            thread_cls.assert_not_called()
+
+            with patch.object(session_kv_server, "UNFILED_TRIAGE_RETRY_SECONDS", 300), patch.object(
+                session_kv_server, "UNFILED_TRIAGE_MAX_RETRIES", 2
+            ):
+                session_kv_server._schedule_unfiled_triage_check(start)
+                session_kv_server._schedule_unfiled_triage_check(self._start(session_id="k8s-evt-cafebabe"))
+            thread_cls.assert_called_once_with(
+                target=session_kv_server._unfiled_triage_loop,
+                name=session_kv_server.UNFILED_TRIAGE_THREAD_NAME,
+                daemon=True,
+            )
+            fake_thread.start.assert_called_once()
+            self.assertEqual(len(session_kv_server._unfiled_triage_heap), 2)
+
+    def test_attempt_triage_start_preserves_pr_decision_across_retries_and_arms_check(self):
+        start0 = self._start(attempt=0)
+        with patch.object(
+            session_kv_server, "_triage_pull_request_decision", return_value=(False, "limit reached")
+        ) as decide, patch.object(
+            session_kv_server, "_create_gateway_session", return_value=STARTED
+        ), patch.object(
+            session_kv_server, "_start_agent_turn", return_value=STARTED
+        ), patch.object(
+            session_kv_server, "_post_triage_pull_request_note"
+        ) as post_note, patch.object(
+            session_kv_server, "_schedule_unfiled_triage_check"
+        ) as arm_check, patch.object(session_kv_server, "mark_dispatched"), patch.object(
+            session_kv_server, "mark_triage_state"
+        ):
+            session_kv_server._attempt_triage_start(start0)
+        decide.assert_called_once()
+        post_note.assert_called_once()
+        armed_start = arm_check.call_args.args[0]
+        self.assertIs(armed_start.open_pull_request, False)
+
+        start1 = armed_start._replace(unfiled_attempt=1)
+        with patch.object(session_kv_server, "_triage_pull_request_decision") as decide_retry, patch.object(
+            session_kv_server, "_build_agent_query", return_value="q"
+        ) as build_q, patch.object(
+            session_kv_server, "_create_gateway_session", return_value=STARTED
+        ), patch.object(
+            session_kv_server, "_start_agent_turn", return_value=session_kv_server._GatewayAttempt(session_kv_server.START_UNKNOWN)
+        ), patch.object(
+            session_kv_server, "_post_triage_pull_request_note"
+        ) as post_note_retry, patch.object(
+            session_kv_server, "_schedule_unfiled_triage_check"
+        ) as arm_check_retry, patch.object(session_kv_server, "mark_dispatched"), patch.object(
+            session_kv_server, "mark_triage_state"
+        ):
+            session_kv_server._attempt_triage_start(start1)
+        decide_retry.assert_not_called()
+        post_note_retry.assert_not_called()
+        self.assertIs(build_q.call_args.kwargs["open_pull_request"], False)
+        arm_check_retry.assert_called_once_with(start1)
 
 
 if __name__ == "__main__":

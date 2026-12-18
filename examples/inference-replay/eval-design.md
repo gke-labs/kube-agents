@@ -904,6 +904,15 @@ counts of the nights in its window, except that a night that ran most of the anc
 but lacks a conversation root the anchor night's runs of the same shards have (a prompt changed between them) gives, at a key the anchor produced, only the answers the
 anchor produced too, unless none of those arrives ([`hack/replay-proxy/README.md`](../../hack/replay-proxy/README.md#record-and-replay-the-replay-lane)).
 
+Each publish call also uploads one compressed archive of the served objects it wrote to the bucket, and
+the record names it with its checksum and members. A fetch takes what it planned from those
+archives and downloads on its own only what none holds, so its time grows with the bytes it
+fetches rather than with the tens of thousands of small objects a window holds. It takes an
+object from an archive only when the archive matches its record's checksum, the object's record
+gives the size and slot target the fetch planned it at, and every member is a plain file the record
+lists, at the size the record gives; an archive that fails its checksum is set aside and its objects
+downloaded one by one.
+
 ### Prompts change often
 
 On weekdays, 1 to 9 commits a day change something that goes into the agents' system prompt
