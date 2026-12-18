@@ -355,6 +355,11 @@
           "type": "array",
           "items": { "type": "string", "pattern": "^[A-Z0-9]+$" }
         },
+        "findingsReadProfiles": {
+          "description": "AgentProfile names whose tasks may read the findings queue through the credential broker. Empty: no profile task reads findings.",
+          "type": "array",
+          "items": { "type": "string", "maxLength": 63, "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" }
+        },
         "delegation": {
           "type": "object",
           "additionalProperties": false,
