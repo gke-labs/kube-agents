@@ -3861,14 +3861,18 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             dict(cp.REPORT_VCS_READ_SCHEDULES),
             "the table names the compliance audit and the cost analysis, on the fleet-audit profile, and nothing else",
         )
-        # Each key is its Hermes job's name, which the operator's gate row
-        # (hermesCronGates) and the built-in row that replaces the job carry:
-        # a key the flip's row doesn't carry would leave that run's reads
-        # refused, and one that names another job would admit that job.
+        # Each fleet-audit entry is a fleet audit's flip, keyed on its Hermes
+        # job's name, which the operator's gate row (hermesCronGates) and the
+        # built-in row that replaces the job carry: a key the flip's row
+        # doesn't carry would leave that run's reads refused, and one that
+        # names another job would admit that job. Other profiles' entries
+        # aren't Hermes jobs and are held by their own tests.
         gates = (h.REPO_ROOT / "k8s-operator/internal/controller/platformagent_hermes_cron.go").read_text()
         replaced = set(re.findall(r'^\t"([a-z0-9-]+)":\s*\{replaced: true\},', gates, re.MULTILINE))
         self.assertIn("compliance-audit", replaced, "the gate table's shape changed; re-read it")
-        for stream in cp.REPORT_VCS_READ_SCHEDULES:
+        for stream, profile in cp.REPORT_VCS_READ_SCHEDULES.items():
+            if profile != "fleet-audit":
+                continue
             with self.subTest(gate=stream):
                 self.assertIn(stream, replaced)
         principal = cp.Principal(workload="w", uid="u", role=cp.CALLER_ROLE_PROFILE, pod="p", pod_uid="u")
