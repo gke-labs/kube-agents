@@ -97,6 +97,7 @@ func TestAgentUsageStatusSerialisesOnlyWhatIsSet(t *testing.T) {
 		RemediationsOpen: ptr.To(int64(18)), ProposalsAuthored: ptr.To(int64(19)), ProposalHumanTouches: ptr.To(int64(20)), ProposalsMergedUntouched: ptr.To(int64(0)),
 		StockoutProposalsAuthored: ptr.To(int64(5)), StockoutProposalsOpen: ptr.To(int64(1)), StockoutProposalsMerged: ptr.To(int64(4)), StockoutProposalsClosed: ptr.To(int64(0)),
 		ClustersRegistered: ptr.To(int64(8)), ClustersMonitored: ptr.To(int64(9)),
+		PRsScannedForMemoryTotal: 27, RepositoriesCount: ptr.To(int64(3)), SizingTier: "medium", SizingCappedByQuota: ptr.To(false),
 		ActiveInterfaces: []string{"googlechat"}, LastActiveTime: &now, LastHumanActiveTime: &now,
 	}
 	got, err = json.Marshal(full)
@@ -110,14 +111,14 @@ func TestAgentUsageStatusSerialisesOnlyWhatIsSet(t *testing.T) {
 	for _, key := range []string{
 		"sessionsTotal", "eventsIngestedTotal", "toolExecutionsTotal",
 		"remediationsProposedTotal", "remediationsMergedTotal", "chatMessagesInboundTotal",
-		"toolExecutionsBlockedTotal", "brokerFailuresTotal", "chatTurnsErroredTotal", "backgroundTasksGaveUpTotal", "negativeFeedbackTotal", "positiveFeedbackTotal", "autonomousNegativeFeedbackTotal", "autonomousPositiveFeedbackTotal", "inputTokensTotal", "outputTokensTotal", "spendMicrosUSDTotal", "remediationsClosedUnmergedTotal", "remediationsOpen", "proposalsAuthored", "proposalHumanTouches", "proposalsMergedUntouched", "stockoutProposalsAuthored", "stockoutProposalsOpen", "stockoutProposalsMerged", "stockoutProposalsClosed", "clustersRegistered", "clustersMonitored", "activeInterfaces", "lastActiveTime", "lastHumanActiveTime",
+		"toolExecutionsBlockedTotal", "brokerFailuresTotal", "chatTurnsErroredTotal", "backgroundTasksGaveUpTotal", "negativeFeedbackTotal", "positiveFeedbackTotal", "autonomousNegativeFeedbackTotal", "autonomousPositiveFeedbackTotal", "inputTokensTotal", "outputTokensTotal", "spendMicrosUSDTotal", "remediationsClosedUnmergedTotal", "remediationsOpen", "proposalsAuthored", "proposalHumanTouches", "proposalsMergedUntouched", "stockoutProposalsAuthored", "stockoutProposalsOpen", "stockoutProposalsMerged", "stockoutProposalsClosed", "clustersRegistered", "clustersMonitored", "prsScannedForMemoryTotal", "repositoriesCount", "sizingTier", "sizingCappedByQuota", "activeInterfaces", "lastActiveTime", "lastHumanActiveTime",
 	} {
 		if _, ok := decoded[key]; !ok {
 			t.Errorf("serialised form lacks %q: %s", key, got)
 		}
 	}
-	if len(decoded) != 31 {
-		t.Errorf("serialised form has %d keys, want 31: %s", len(decoded), got)
+	if len(decoded) != 35 {
+		t.Errorf("serialised form has %d keys, want 35: %s", len(decoded), got)
 	}
 }
 
@@ -399,5 +400,306 @@ func TestReconcileRequeuesAtTheIntervalWhileAUsageRecordIsHeld(t *testing.T) {
 	}
 	if released.RequeueAfter != secretEnvReprobeInterval {
 		t.Errorf("RequeueAfter = %v with no record, want the ceiling %v", released.RequeueAfter, secretEnvReprobeInterval)
+	}
+}
+
+func TestResolveRepositoriesCount(t *testing.T) {
+	tests := []struct {
+		name  string
+		agent *agentv1alpha1.PlatformAgent
+		want  int64
+	}{
+		{name: "nil agent", agent: nil, want: 0},
+		{name: "nil integration", agent: &agentv1alpha1.PlatformAgent{}, want: 0},
+		{
+			name: "empty repositories list",
+			agent: &agentv1alpha1.PlatformAgent{
+				Spec: agentv1alpha1.PlatformAgentSpec{
+					Integration: &agentv1alpha1.PlatformAgentIntegrationSpec{
+						IntegrationSpec: agentv1alpha1.IntegrationSpec{
+							Forges:       []agentv1alpha1.ForgeSpec{{Name: "github"}},
+							Repositories: []agentv1alpha1.RepositorySpec{},
+						},
+					},
+				},
+			},
+			want: 0,
+		},
+		{
+			name: "legacy github repo set",
+			agent: &agentv1alpha1.PlatformAgent{
+				Spec: agentv1alpha1.PlatformAgentSpec{
+					Integration: &agentv1alpha1.PlatformAgentIntegrationSpec{
+						IntegrationSpec: agentv1alpha1.IntegrationSpec{
+							GitHub: &agentv1alpha1.GitHubSpec{Org: "acme", GitRepo: "acme/infra"},
+						},
+					},
+				},
+			},
+			want: 1,
+		},
+		{
+			name: "legacy github repo sentinel none",
+			agent: &agentv1alpha1.PlatformAgent{
+				Spec: agentv1alpha1.PlatformAgentSpec{
+					Integration: &agentv1alpha1.PlatformAgentIntegrationSpec{
+						IntegrationSpec: agentv1alpha1.IntegrationSpec{
+							GitHub: &agentv1alpha1.GitHubSpec{Org: "acme", GitRepo: agentv1alpha1.NoRepositorySentinel},
+						},
+					},
+				},
+			},
+			want: 0,
+		},
+		{
+			name: "multi-repo with deduplication across URL, case, and .git",
+			agent: &agentv1alpha1.PlatformAgent{
+				Spec: agentv1alpha1.PlatformAgentSpec{
+					Integration: &agentv1alpha1.PlatformAgentIntegrationSpec{
+						IntegrationSpec: agentv1alpha1.IntegrationSpec{
+							Forges: []agentv1alpha1.ForgeSpec{{Name: "github", Namespace: "acme"}},
+							Repositories: []agentv1alpha1.RepositorySpec{
+								{Forge: "github", Repository: "infra", Role: agentv1alpha1.RepositoryRoleGitOps},
+								{Forge: "github", Repository: "https://github.com/Acme/infra.git", Role: agentv1alpha1.RepositoryRoleManaged},
+								{Forge: "github", Repository: "apps", Role: agentv1alpha1.RepositoryRoleManaged},
+								{Forge: "github", Repository: "runbooks", Role: agentv1alpha1.RepositoryRoleContext},
+							},
+						},
+					},
+				},
+			},
+			want: 3,
+		},
+		{
+			name: "unresolved forge fallback deduplicates by forge, namespace, and normalized name",
+			agent: &agentv1alpha1.PlatformAgent{
+				Spec: agentv1alpha1.PlatformAgentSpec{
+					Integration: &agentv1alpha1.PlatformAgentIntegrationSpec{
+						IntegrationSpec: agentv1alpha1.IntegrationSpec{
+							Repositories: []agentv1alpha1.RepositorySpec{
+								{Forge: "gh", Repository: "acme/infra.git", Role: agentv1alpha1.RepositoryRoleGitOps},
+								{Forge: "gh", Repository: "ACME/infra", Role: agentv1alpha1.RepositoryRoleManaged},
+								{Forge: "gh", Repository: "acme/apps", Role: agentv1alpha1.RepositoryRoleManaged},
+							},
+						},
+					},
+				},
+			},
+			want: 2,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := resolveRepositoriesCount(tc.agent); got != tc.want {
+				t.Errorf("resolveRepositoriesCount() = %d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestResolveUsageSizing(t *testing.T) {
+	tests := []struct {
+		name       string
+		agent      *agentv1alpha1.PlatformAgent
+		wantTier   string
+		wantCapped *bool
+	}{
+		{name: "unset before sizing resolution", agent: &agentv1alpha1.PlatformAgent{}, wantTier: "", wantCapped: nil},
+		{
+			name: "small tier uncapped",
+			agent: &agentv1alpha1.PlatformAgent{
+				Status: agentv1alpha1.AgentStatus{EffectiveSizingTier: sizingProfileSmall},
+			},
+			wantTier:   sizingProfileSmall,
+			wantCapped: ptr.To(false),
+		},
+		{
+			name: "medium tier uncapped",
+			agent: &agentv1alpha1.PlatformAgent{
+				Status: agentv1alpha1.AgentStatus{EffectiveSizingTier: sizingProfileMedium},
+			},
+			wantTier:   sizingProfileMedium,
+			wantCapped: ptr.To(false),
+		},
+		{
+			name: "fleet tier capped by quota",
+			agent: &agentv1alpha1.PlatformAgent{
+				Status: agentv1alpha1.AgentStatus{
+					EffectiveSizingTier: sizingProfileFleet,
+					Conditions: []metav1.Condition{{
+						Type:   sizingCappedByQuotaConditionType,
+						Status: metav1.ConditionTrue,
+						Reason: "QuotaRefused",
+					}},
+				},
+			},
+			wantTier:   sizingProfileFleet,
+			wantCapped: ptr.To(true),
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			gotTier, gotCapped := resolveUsageSizing(tc.agent)
+			if gotTier != tc.wantTier || !usageBoolPtrEqual(gotCapped, tc.wantCapped) {
+				t.Errorf("resolveUsageSizing() = (%q, %v), want (%q, %v)", gotTier, gotCapped, tc.wantTier, tc.wantCapped)
+			}
+		})
+	}
+}
+
+func TestUpdateStatusReadyWritesEnvScaleUsageAndHandlesPruning(t *testing.T) {
+	agent := observedGenerationAgent(1)
+	agent.Spec.Integration = &agentv1alpha1.PlatformAgentIntegrationSpec{
+		IntegrationSpec: agentv1alpha1.IntegrationSpec{
+			Forges: []agentv1alpha1.ForgeSpec{{Name: "github", Namespace: "acme"}},
+			Repositories: []agentv1alpha1.RepositorySpec{
+				{Forge: "github", Repository: "infra", Role: agentv1alpha1.RepositoryRoleGitOps},
+				{Forge: "github", Repository: "apps", Role: agentv1alpha1.RepositoryRoleManaged},
+			},
+		},
+	}
+	agent.Status.EffectiveSizingTier = sizingProfileMedium
+	counter := &statusWriteCounter{}
+	r := observedGenerationReconciler(agent, counter)
+
+	settleReady(t, r, agent)
+	if counter.writes != 1 {
+		t.Fatalf("first pass writes = %d, want 1", counter.writes)
+	}
+	if agent.Status.Usage.RepositoriesCount == nil || *agent.Status.Usage.RepositoriesCount != 2 {
+		t.Fatalf("repositoriesCount = %v, want 2", agent.Status.Usage.RepositoriesCount)
+	}
+	if agent.Status.Usage.SizingTier != sizingProfileMedium {
+		t.Fatalf("sizingTier = %q, want %q", agent.Status.Usage.SizingTier, sizingProfileMedium)
+	}
+	if agent.Status.Usage.SizingCappedByQuota == nil || *agent.Status.Usage.SizingCappedByQuota {
+		t.Fatalf("sizingCappedByQuota = %v, want false", agent.Status.Usage.SizingCappedByQuota)
+	}
+
+	// Second pass with unchanged state makes no status write.
+	settleReady(t, r, agent)
+	if counter.writes != 1 {
+		t.Fatalf("unchanged pass writes = %d, want 1", counter.writes)
+	}
+
+	// Simulate an older served CRD that serves status.usage.activeInterfaces
+	// but prunes repositoriesCount, sizingTier, and sizingCappedByQuota.
+	prunedAgent := observedGenerationAgent(1)
+	prunedAgent.Name = "pruned-env-scale"
+	prunedAgent.Spec.Integration = agent.Spec.Integration.DeepCopy()
+	prunedAgent.Status.EffectiveSizingTier = sizingProfileFleet
+	prunedCounter := &statusWriteCounter{}
+	funcs := prunedCounter.interceptors()
+	persist := funcs.SubResourceUpdate
+	pruningEnvScale := true
+	funcs.SubResourceUpdate = func(ctx context.Context, cl client.Client, subResourceName string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+		if pa, ok := obj.(*agentv1alpha1.PlatformAgent); ok && pruningEnvScale {
+			pa.Status.Usage.RepositoriesCount = nil
+			pa.Status.Usage.SizingTier = ""
+			pa.Status.Usage.SizingCappedByQuota = nil
+		}
+		return persist(ctx, cl, subResourceName, obj, opts...)
+	}
+	scheme := setupScheme()
+	cl := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(prunedAgent, readyGateway(prunedAgent), shellSandbox(prunedAgent, 1), credentialBroker(prunedAgent, 1)).
+		WithStatusSubresource(prunedAgent).
+		WithInterceptorFuncs(funcs).
+		Build()
+	pr := &PlatformAgentReconciler{Client: cl, APIReader: cl, Scheme: scheme}
+
+	settleReady(t, pr, prunedAgent)
+	if !pr.usageEnvScalePruned(prunedAgent) {
+		t.Fatal("expected usageEnvScalePruned to be recorded when the served CRD pruned env-scale fields")
+	}
+	if pr.usageStatusPruned(prunedAgent) {
+		t.Fatal("expected usageStatusPruned to stay false while activeInterfaces echoed")
+	}
+	if got := pr.usageStatusRequeue(prunedAgent); got != usageStatusReprobeInterval {
+		t.Fatalf("usageStatusRequeue = %v, want %v while env-scale pruning record is held", got, usageStatusReprobeInterval)
+	}
+	if held := pr.heldUsageFields(prunedAgent); !held[usageExportRepositoriesCount] {
+		t.Fatalf("heldUsageFields = %v, want %q held while pruned", held, usageExportRepositoriesCount)
+	}
+	// Repeat passes must not write-loop while the pruning record is fresh.
+	settleReady(t, pr, prunedAgent)
+	settleReady(t, pr, prunedAgent)
+	if prunedCounter.writes != 1 {
+		t.Fatalf("writes under pruning CRD = %d, want 1 (no write loop)", prunedCounter.writes)
+	}
+	// Once the CRD is upgraded and the reprobe interval expires, the fields land and clear the hold.
+	pruningEnvScale = false
+	pr.prunedNewerFieldsMu.Lock()
+	pr.prunedNewerFields[usagePollKey(prunedAgent)][usageNewerFieldEnvScale] = time.Now().Add(-2 * usageStatusReprobeInterval)
+	pr.prunedNewerFieldsMu.Unlock()
+	settleReady(t, pr, prunedAgent)
+	if pr.usageEnvScalePruned(prunedAgent) {
+		t.Fatal("expected usageEnvScalePruned to clear after CRD upgrade echo")
+	}
+	if prunedAgent.Status.Usage.RepositoriesCount == nil || *prunedAgent.Status.Usage.RepositoriesCount != 2 || prunedAgent.Status.Usage.SizingTier != sizingProfileFleet {
+		t.Fatalf("after CRD upgrade: repos=%v tier=%q, want 2 and %q", prunedAgent.Status.Usage.RepositoriesCount, prunedAgent.Status.Usage.SizingTier, sizingProfileFleet)
+	}
+}
+
+func TestUpdateStatusReadyWholeBlockUsagePruningDoesNotRecordEnvScale(t *testing.T) {
+	agent := observedGenerationAgent(1)
+	agent.Name = "pruned-whole-usage"
+	agent.Spec.Integration = &agentv1alpha1.PlatformAgentIntegrationSpec{
+		IntegrationSpec: agentv1alpha1.IntegrationSpec{
+			Forges: []agentv1alpha1.ForgeSpec{{Name: "github", Namespace: "acme"}},
+			Repositories: []agentv1alpha1.RepositorySpec{
+				{Forge: "github", Repository: "infra", Role: agentv1alpha1.RepositoryRoleGitOps},
+			},
+		},
+	}
+	agent.Status.EffectiveSizingTier = sizingProfileMedium
+	counter := &statusWriteCounter{}
+	funcs := counter.interceptors()
+	persist := funcs.SubResourceUpdate
+	pruningWholeUsage := true
+	funcs.SubResourceUpdate = func(ctx context.Context, cl client.Client, subResourceName string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+		if pa, ok := obj.(*agentv1alpha1.PlatformAgent); ok && pruningWholeUsage {
+			pa.Status.Usage = agentv1alpha1.AgentUsageStatus{}
+		}
+		return persist(ctx, cl, subResourceName, obj, opts...)
+	}
+	scheme := setupScheme()
+	cl := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(agent, readyGateway(agent), shellSandbox(agent, 1), credentialBroker(agent, 1)).
+		WithStatusSubresource(agent).
+		WithInterceptorFuncs(funcs).
+		Build()
+	r := &PlatformAgentReconciler{Client: cl, APIReader: cl, Scheme: scheme}
+
+	// Whole-block status.usage pruning must record prunedUsageStatus only, not usageNewerFieldEnvScale.
+	settleReady(t, r, agent)
+	if !r.usageStatusPruned(agent) {
+		t.Fatal("expected usageStatusPruned to be recorded when served CRD pruned all of status.usage")
+	}
+	if r.usageEnvScalePruned(agent) {
+		t.Fatal("whole-block status.usage pruning must not also record usageNewerFieldEnvScale")
+	}
+	r.prunedNewerFieldsMu.Lock()
+	_, hasEnvScaleRecord := r.prunedNewerFields[usagePollKey(agent)][usageNewerFieldEnvScale]
+	r.prunedNewerFieldsMu.Unlock()
+	if hasEnvScaleRecord {
+		t.Fatal("expected no prunedNewerFields entry for usageNewerFieldEnvScale after whole-block status.usage pruning")
+	}
+
+	// Once the CRD is applied and prunedUsageStatus clears (e.g. via another echo),
+	// the env-scale fields land immediately on the next pass without waiting for an env-scale reprobe window.
+	pruningWholeUsage = false
+	r.prunedUsageStatus.Delete(client.ObjectKeyFromObject(agent))
+	settleReady(t, r, agent)
+	if agent.Status.Usage.RepositoriesCount == nil || *agent.Status.Usage.RepositoriesCount != 1 {
+		t.Fatalf("repositoriesCount after whole-block pruning cleared = %v, want 1", agent.Status.Usage.RepositoriesCount)
+	}
+	if agent.Status.Usage.SizingTier != sizingProfileMedium {
+		t.Fatalf("sizingTier after whole-block pruning cleared = %q, want %q", agent.Status.Usage.SizingTier, sizingProfileMedium)
+	}
+	if agent.Status.Usage.SizingCappedByQuota == nil || *agent.Status.Usage.SizingCappedByQuota {
+		t.Fatalf("sizingCappedByQuota after whole-block pruning cleared = %v, want false", agent.Status.Usage.SizingCappedByQuota)
 	}
 }

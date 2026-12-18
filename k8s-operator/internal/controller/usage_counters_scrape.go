@@ -91,6 +91,10 @@ const (
 	// kind and tool labels into brokerFailuresTotal; the kinds, and the tool a
 	// timed-out command ran, stay in Prometheus.
 	brokerFailuresSeries = "kubeagents_broker_execution_failures_total"
+	// decisionMemoryPRsScannedSeries is the broker's counter of pull requests
+	// fetched from a forge for decision-memory scanning, folded into
+	// status.usage.prsScannedForMemoryTotal.
+	decisionMemoryPRsScannedSeries = "kubeagents_decision_memory_prs_scanned_total"
 	// chatTurnsErroredSeries is the chat plugin's count of synchronous turns
 	// the Hermes gateway failed to complete, summed over its platform label
 	// into chatTurnsErroredTotal; on a next-mode install the A2A gateway's
@@ -476,6 +480,8 @@ func usageSeriesFor(counter string) (family string, filter usageLabelFilter) {
 		return toolInvocationsSeries, usageLabelFilter{toolInvocationsStatusLabel: toolInvocationsRefusedStatuses}
 	case usageCounterBrokerFailures:
 		return brokerFailuresSeries, nil
+	case usageCounterPRsScannedForMemory:
+		return decisionMemoryPRsScannedSeries, nil
 	case usageCounterChatTurnsErrored:
 		return chatTurnsErroredSeries, nil
 	case usageCounterBackgroundTasksGaveUp:

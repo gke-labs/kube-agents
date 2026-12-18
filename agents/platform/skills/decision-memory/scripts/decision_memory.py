@@ -142,6 +142,14 @@ MAX_COMMIT_BODY_SNIPPET = 600
 MAX_SLUG_LENGTH = 60
 COMMIT_SHORT_SHA_LENGTH = 12
 DEFAULT_VCS_ROOT = "/opt/data/scratch/vcs"
+# Forge-budget job name and VCS verb/state constants for bootstrap PR scans
+# (MEMORY_SCAN_FORGE_JOB matches forge_budget.JOB_MEMORY_SCAN).
+MEMORY_SCAN_FORGE_JOB = "memory-scan"
+VCS_VERB_PROPOSAL_LIST = "proposal-list"
+VCS_VERB_ISSUE_LIST = "issue-list"
+VCS_VERB_IDENTITY = "identity"
+VCS_VERB_PROPOSAL_VIEW = "proposal-view"
+VCS_STATE_ALL = "all"
 DEFAULT_SCRIPTS_DIRS = ("/opt/defaults/scripts", "/opt/data/scripts")
 WITHDRAWN_EVAL_PROBE_TITLE = "[withdrawn-eval-probe]"
 DEFAULT_QUOTA_PATH = "spec.hard.requests\\.memory"
@@ -3422,7 +3430,12 @@ def _vcs_fetch_all(repo: Path, repo_spec: str) -> Tuple[List[Dict[str, Any]], Li
     seen_nums = set()
     page = 1
     while page <= 20:
-        resp = vc.forge("proposal-list", {"state": "all", "limit": 100, "page": page}, repository=repo_spec)
+        resp = vc.forge(
+            VCS_VERB_PROPOSAL_LIST,
+            {"state": VCS_STATE_ALL, "limit": DEFAULT_PAGE_SIZE, "page": page},
+            repository=repo_spec,
+            job=MEMORY_SCAN_FORGE_JOB,
+        )
         batch = resp.get("proposals") or []
         new_items = [b for b in batch if b.get("number") not in seen_nums]
         if not new_items:
@@ -3434,7 +3447,12 @@ def _vcs_fetch_all(repo: Path, repo_spec: str) -> Tuple[List[Dict[str, Any]], Li
             break
         page += 1
 
-    issues_resp = vc.forge("issue-list", {"state": "all", "limit": 100}, repository=repo_spec)
+    issues_resp = vc.forge(
+        VCS_VERB_ISSUE_LIST,
+        {"state": VCS_STATE_ALL, "limit": DEFAULT_PAGE_SIZE},
+        repository=repo_spec,
+        job=MEMORY_SCAN_FORGE_JOB,
+    )
     issues = [_normalize_issue(i) for i in (issues_resp.get("issues") or [])]
 
     re_rejected = re.compile(r"rejection of\s+(?:PR|MR|pull request|merge request)?\s*[#!]\s*(\d+)", re.I)
@@ -3458,7 +3476,7 @@ def _vcs_fetch_all(repo: Path, repo_spec: str) -> Tuple[List[Dict[str, Any]], Li
                 payload: Dict[str, Any] = {"login": clean_author}
                 if is_bot:
                     payload["bot"] = True
-                id_resp = vc.forge("identity", payload, repository=repo_spec)
+                id_resp = vc.forge(VCS_VERB_IDENTITY, payload, repository=repo_spec, job=MEMORY_SCAN_FORGE_JOB)
                 ident = (id_resp.get("identity") or {}) if isinstance(id_resp, dict) else {}
                 author_can_write[cache_key] = ident.get("canWrite") is True
             except Exception:
@@ -3473,9 +3491,10 @@ def _vcs_fetch_all(repo: Path, repo_spec: str) -> Tuple[List[Dict[str, Any]], Li
         if is_closed_unmerged and (int(pr["number"]) in referenced_rejected or not is_eval_noise):
             try:
                 view = vc.forge(
-                    "proposal-view",
-                    {"number": int(pr["number"]), "comments": True, "diff": True, "limit": 100},
+                    VCS_VERB_PROPOSAL_VIEW,
+                    {"number": int(pr["number"]), "comments": True, "diff": True, "limit": DEFAULT_PAGE_SIZE},
                     repository=repo_spec,
+                    job=MEMORY_SCAN_FORGE_JOB,
                 )
                 raw_comments = view.get("comments") or []
                 verified_comments: List[Dict[str, Any]] = []

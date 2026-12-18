@@ -75,6 +75,11 @@ const (
 	// spendMicrosUSDTotal): they arrived in one release and a CRD serves all
 	// three or none.
 	usageNewerFieldInference = "the three inference totals"
+	// usageNewerFieldEnvScale names the spec- and sizing-derived environment
+	// scale fields' shared pruning record (repositoriesCount, sizingTier and
+	// sizingCappedByQuota): they arrived in one release and a CRD serves all
+	// three or none.
+	usageNewerFieldEnvScale = "repositoriesCount, sizingTier and sizingCappedByQuota"
 	// gatewayLeaderLabel is the label leader_elect.py stamps on the gateway pod
 	// that holds the lease and runs Hermes, the one the gateway Service selects
 	// (platformagent_manifests.go); the chat listener lives in that process.
@@ -1337,6 +1342,7 @@ func usageStatusSeed(agent *agentv1alpha1.PlatformAgent, now time.Time) usageSee
 		usageCounterRemediationsProposed:  usageStatusFloor(agent.Status.Usage.RemediationsProposedTotal),
 		usageCounterChatMessagesInbound:   usageStatusFloor(agent.Status.Usage.ChatMessagesInboundTotal),
 		usageCounterBrokerFailures:        usageStatusFloor(agent.Status.Usage.BrokerFailuresTotal),
+		usageCounterPRsScannedForMemory:   usageStatusFloor(agent.Status.Usage.PRsScannedForMemoryTotal),
 		usageCounterChatTurnsErrored:      usageStatusFloor(agent.Status.Usage.ChatTurnsErroredTotal),
 		usageCounterBackgroundTasksGaveUp: usageStatusFloor(agent.Status.Usage.BackgroundTasksGaveUpTotal),
 		usageCounterNegativeFeedback:      usageStatusFloor(agent.Status.Usage.NegativeFeedbackTotal),
@@ -1525,6 +1531,7 @@ func (p *UsageCounterPoller) projectStatus(ctx context.Context, agent *agentv1al
 	proposed := doc.Totals[usageCounterRemediationsProposed]
 	chat := doc.Totals[usageCounterChatMessagesInbound]
 	failures := doc.Totals[usageCounterBrokerFailures]
+	prsScanned := doc.Totals[usageCounterPRsScannedForMemory]
 	errored := doc.Totals[usageCounterChatTurnsErrored]
 	background := doc.Totals[usageCounterBackgroundTasksGaveUp]
 	negative := doc.Totals[usageCounterNegativeFeedback]
@@ -1557,6 +1564,7 @@ func (p *UsageCounterPoller) projectStatus(ctx context.Context, agent *agentv1al
 	chatPruned := p.newerFieldPruned(agent, usageCounterChatMessagesInbound)
 	blockedPruned := p.newerFieldPruned(agent, usageCounterToolExecutionsBlocked)
 	failuresPruned := p.newerFieldPruned(agent, usageCounterBrokerFailures)
+	prsScannedPruned := p.newerFieldPruned(agent, usageCounterPRsScannedForMemory)
 	erroredPruned := p.newerFieldPruned(agent, usageCounterChatTurnsErrored)
 	backgroundPruned := p.newerFieldPruned(agent, usageCounterBackgroundTasksGaveUp)
 	feedbackPruned := p.newerFieldPruned(agent, usageCounterNegativeFeedback)
@@ -1579,6 +1587,7 @@ func (p *UsageCounterPoller) projectStatus(ctx context.Context, agent *agentv1al
 	}
 	newerBehind := (!chatPruned && usage.ChatMessagesInboundTotal < chat) ||
 		(!blockedPruned && usage.ToolExecutionsBlockedTotal < blocked) || (!failuresPruned && usage.BrokerFailuresTotal < failures) ||
+		(!prsScannedPruned && usage.PRsScannedForMemoryTotal < prsScanned) ||
 		(!erroredPruned && usage.ChatTurnsErroredTotal < errored) || (!backgroundPruned && usage.BackgroundTasksGaveUpTotal < background) ||
 		(!feedbackPruned && usage.NegativeFeedbackTotal < negative) || (!positivePruned && usage.PositiveFeedbackTotal < positive) ||
 		(!postNegativePruned && usage.AutonomousNegativeFeedbackTotal < postNegative) || (!postPositivePruned && usage.AutonomousPositiveFeedbackTotal < postPositive) ||
@@ -1598,6 +1607,9 @@ func (p *UsageCounterPoller) projectStatus(ctx context.Context, agent *agentv1al
 	usage.RemediationsProposedTotal = proposed
 	usage.ChatMessagesInboundTotal = chat
 	usage.BrokerFailuresTotal = failures
+	if !prsScannedPruned {
+		usage.PRsScannedForMemoryTotal = prsScanned
+	}
 	usage.ChatTurnsErroredTotal = errored
 	usage.BackgroundTasksGaveUpTotal = background
 	usage.NegativeFeedbackTotal = negative
@@ -1688,6 +1700,9 @@ func (p *UsageCounterPoller) projectStatus(ctx context.Context, agent *agentv1al
 	}
 	if failures > 0 {
 		p.noteNewerFieldEcho(ctx, agent, usageCounterBrokerFailures, agent.Status.Usage.BrokerFailuresTotal == failures)
+	}
+	if prsScanned > 0 && !prsScannedPruned {
+		p.noteNewerFieldEcho(ctx, agent, usageCounterPRsScannedForMemory, agent.Status.Usage.PRsScannedForMemoryTotal == prsScanned)
 	}
 	if doc.LastHumanMoved != nil {
 		p.noteNewerFieldEcho(ctx, agent, usageNewerFieldLastHumanActive, agent.Status.Usage.LastHumanActiveTime != nil && agent.Status.Usage.LastHumanActiveTime.Equal(doc.LastHumanMoved))

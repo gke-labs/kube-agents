@@ -2554,3 +2554,46 @@ class TestPlanRecordsMatchTheSharedRows(unittest.TestCase):
             (Path(tmp) / ".kube-agents").mkdir()
             (Path(tmp) / ".kube-agents" / "intent.yaml").write_text("paths: [docs/memory/decisions]\n", encoding="utf-8")
             self.assertEqual(dm._plan_record_dirs(Path(tmp)), ["docs/memory/plan", "docs/memory/plans"])
+
+
+class DecisionMemoryForgeJobTagTest(unittest.TestCase):
+    def test_vcs_fetch_all_tags_calls_with_memory_scan_job(self):
+        calls = []
+
+        class _FakeVcsClient:
+            def forge(self, verb, payload, repository=None, target=None, job=""):
+                calls.append((verb, repository, job))
+                if verb == "proposal-list":
+                    return {
+                        "proposals": [
+                            {
+                                "number": 7,
+                                "title": "fix: memory limit",
+                                "body": "",
+                                "state": "merged",
+                                "merged_at": "2026-06-01T00:00:00Z",
+                            }
+                        ],
+                        "truncated": False,
+                    }
+                if verb == "issue-list":
+                    return {"issues": []}
+                return {}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            with (
+                mock.patch.object(dm, "_load_vcs_client", return_value=_FakeVcsClient()),
+                mock.patch.object(dm, "_git_commit_index", return_value=({}, {})),
+            ):
+                prs, issues = dm._vcs_fetch_all(repo, "acme/infra")
+
+        self.assertEqual(len(prs), 1)
+        self.assertEqual(issues, [])
+        self.assertEqual(
+            calls,
+            [
+                ("proposal-list", "acme/infra", dm.MEMORY_SCAN_FORGE_JOB),
+                ("issue-list", "acme/infra", dm.MEMORY_SCAN_FORGE_JOB),
+            ],
+        )
