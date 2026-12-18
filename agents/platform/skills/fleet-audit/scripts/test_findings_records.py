@@ -9,6 +9,7 @@ Run:
 import argparse
 import contextlib
 import io
+import hashlib
 import json
 import sys
 import tempfile
@@ -914,7 +915,7 @@ class RecordsTest(unittest.TestCase):
         manifest = self.child_manifest(candidates=self.candidates(3))
         rc, out, err = self.seal_from_manifest(rec, manifest)
         self.assertEqual(rc, 0, err)
-        self.assertEqual(out.count("\n"), 1)
+        out = self.record_and_digest(out, rec)
         self.assertTrue(out.startswith(audit_report.RECORD_PREFIX))
         # The same record the two-step route seals.
         two = self.dir / "two.json"
@@ -1261,7 +1262,7 @@ class RecordsTest(unittest.TestCase):
         self.assertTrue(out_path.parent.name.startswith("fleet-audit-collect-"))
         self.assertFalse(out_path.parent.exists())
         # stdout is the one record line; the collector's summary went to stderr.
-        self.assertEqual(out.count("\n"), 1)
+        out = self.record_and_digest(out, rec)
         self.assertTrue(out.startswith(audit_report.RECORD_PREFIX))
         self.assertIn("1 cluster collected", err)
         # The record --from-manifest seals over the same collection, stamped.
@@ -1356,12 +1357,21 @@ class RecordsTest(unittest.TestCase):
     # The record artifact (#9795): the seal's file carries the whole record,
     # which the parent's worker saves beside the child's result.
 
+    def record_and_digest(self, out, rec):
+        """The seal's stdout: the record line, then the --file's digest line. The record line, returned."""
+        lines = out.split("\n")
+        self.assertEqual(len(lines), 3, out[:200])
+        self.assertEqual(lines[2], "")
+        digest = hashlib.sha256(Path(rec).read_bytes()).hexdigest()
+        self.assertEqual(lines[1], audit_report.RECORD_FILE_DIGEST_PREFIX + digest)
+        return lines[0] + "\n"
+
     def artifact_seal(self, n, tag):
         """Seal a cluster with n candidates; (stdout line, file line)."""
         rec = self.dir / f"rec-{tag}.json"
         rc, out, err = self.seal_from_manifest(rec, self.child_manifest(candidates=self.candidates(n)))
         self.assertEqual(rc, 0, err)
-        return out, rec.read_text()
+        return self.record_and_digest(out, rec), rec.read_text()
 
     def saved_pair(self, tag, text_line, artifact=None, refused=None):
         """The parent's saved files for one child: <id>.txt, and maybe <id>.record or <id>.record-refused."""
@@ -1429,9 +1439,21 @@ class RecordsTest(unittest.TestCase):
         other = self.child_result(b)
         rc, doc, err = self.assemble([(a, txt), (b, other)])
         self.assertEqual(rc, 0, err)
-        self.assertIn("digest", err)
+        self.assertIn("refused on the way", err)
         document = json.loads(doc.read_text())
         self.assertEqual([s["cluster"] for s in document["scope"]["skipped"]], [a])
+
+    def test_an_artifact_another_seal_wrote_is_not_used_the_printed_record_is(self):
+        # A whole, valid record, but not the one this child's seal printed.
+        name = "acme-prod/us-east1/prod-a"
+        out, _ = self.artifact_seal(3, "printed")
+        _, other = self.artifact_seal(5, "other")
+        txt = self.saved_pair("unbound", out, artifact=other)
+        rc, doc, err = self.assemble([(name, txt)])
+        self.assertEqual(rc, 0, err)
+        document = json.loads(doc.read_text())
+        self.assertEqual(len(document["findings"]), 3)
+        self.assertIn("not the record the collector printed", json.dumps(document))
 
 if __name__ == "__main__":
     unittest.main()

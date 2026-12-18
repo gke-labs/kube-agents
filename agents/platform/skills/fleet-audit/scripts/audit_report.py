@@ -23785,6 +23785,8 @@ def _draft_would_erase(path: Path, fresh: str) -> bool:
 RECORD_KIND = "fleet-audit-findings-record"
 RECORD_VERSION = 1
 RECORD_PREFIX = "FLEET_AUDIT_RECORD "
+# The seal's second stdout line: the sha256 of the --file it wrote (#9795).
+RECORD_FILE_DIGEST_PREFIX = "FLEET_AUDIT_RECORD_FILE sha256:"
 # One item per call: past this the call is the shape the commands exist to
 # end, so it is refused with how to split it, never cut.
 RECORD_ITEM_MAX_BYTES = 8 * 1024
@@ -24152,6 +24154,7 @@ def parse_record_file_pairs(pairs: list[str]) -> list[tuple[str, str]]:
 # gateway or parent worker leaves as the only one.
 RECORD_ARTIFACT_SUFFIX = ".record"
 RECORD_ARTIFACT_REFUSED_SUFFIX = ".record-refused"
+RECORD_ARTIFACT_UNBOUND_TEXT = "its record artifact was not used ({reason}), so this is the text-route record"
 RECORD_ARTIFACT_REFUSED_TEXT = "its record artifact was refused on the way: {reason}"
 
 
@@ -24163,6 +24166,7 @@ class SavedResult(NamedTuple):
     text: str
     cap: int = RECORD_MAX_BYTES
     refused: str = ""  # why the parent's worker refused the record artifact, or ""
+    text_route: str = ""  # with an artifact, the result it was saved beside
 
 
 def _saved_result(target: str, path: str) -> SavedResult:
@@ -24179,13 +24183,57 @@ def _saved_result(target: str, path: str) -> SavedResult:
                 reason = refused.read_text(encoding="utf-8", errors="replace").strip() or "no reason given"
                 return SavedResult(target, str(refused), "", refused=reason)
             if artifact.is_file():
-                return SavedResult(target, str(artifact), artifact.read_text(encoding="utf-8"), RECORD_ARTIFACT_MAX_BYTES)
+                return SavedResult(
+                    target, str(artifact), artifact.read_text(encoding="utf-8"), RECORD_ARTIFACT_MAX_BYTES,
+                    text_route=saved.read_text(encoding="utf-8"),
+                )
         except (OSError, UnicodeDecodeError) as exc:
             return SavedResult(target, str(artifact), "", refused=f"it could not be read ({type(exc).__name__})")
     try:
         return SavedResult(target, path, saved.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError) as exc:
         return SavedResult(target, path, f"(unreadable: {exc})")
+
+
+def _bound_artifact(artifact: dict | None, reason: str, text_route: str, audit_id: str) -> tuple[dict | None, str]:
+    """The record to use of a cluster whose child attached its record
+    artifact: the artifact when it is the whole of the record the collector
+    printed (the text route's, which the worker took from the seal's own
+    stdout), else the text route's record, saying why (#9795). The worker
+    attaches the file only when its digest is the one that seal printed; this
+    is the parent's own check that the two are one seal's."""
+    if artifact is None:
+        # Changed on the way (the digest no longer holds) or unreadable:
+        # never the text route instead, so its cluster is not inspected.
+        return None, RECORD_ARTIFACT_REFUSED_TEXT.format(reason=reason)
+    printed, printed_reason = parse_record(text_route, audit_id)
+    if printed is None:
+        return None, printed_reason
+    if _artifact_matches(artifact, printed):
+        return artifact, ""
+    _add_record_limitation(printed, RECORD_ARTIFACT_UNBOUND_TEXT.format(reason="it is not the record the collector printed"))
+    return printed, ""
+
+
+def _artifact_matches(artifact: dict, printed: dict) -> bool:
+    """Whether `artifact` is `printed` whole: the same record when `printed`
+    left nothing out, else one holding everything `printed` does under the
+    same audit, cluster and collection stamp."""
+    if _record_clusters(artifact) != _record_clusters(printed):
+        return False
+    if not _record_left_out(printed):
+        # The printed record left nothing out, so the artifact is the same one.
+        return _record_canonical(artifact) == _record_canonical(printed)
+    for key in ("kind", "version", "audit", *sorted(RECORD_PROVENANCE_KEYS)):
+        if artifact.get(key) != printed.get(key):
+            return False
+    for part in RECORD_PARTS:
+        have = {_record_canonical(e) for e in artifact.get(part) or [] if isinstance(e, dict)}
+        if part == "clusters":
+            continue
+        if any(_record_canonical(e) not in have for e in printed.get(part) or [] if isinstance(e, dict)):
+            return False
+    return True
 
 
 def assemble_document(
@@ -24212,7 +24260,7 @@ def assemble_document(
     for r in results:
         claims[r.cluster] = claims.get(r.cluster, 0) + 1
     contested = {target for target, n in claims.items() if n > 1}
-    for target, path, text, cap, artifact_refused in results:
+    for target, path, text, cap, artifact_refused, text_route in results:
         if target in contested:
             refused.append(f"{path}: {RECORD_CONTESTED_TEXT.format(cluster=target[:80])}")
             continue
@@ -24222,6 +24270,8 @@ def assemble_document(
             record, reason = None, RECORD_ARTIFACT_REFUSED_TEXT.format(reason=artifact_refused)
         else:
             record, reason = parse_record(text, audit_id, cap)
+            if cap == RECORD_ARTIFACT_MAX_BYTES:
+                record, reason = _bound_artifact(record, reason, text_route, audit_id)
         if record is not None:
             try:
                 validate_record(record, audit_id)
@@ -24797,7 +24847,12 @@ def _seal_from_manifest(args: argparse.Namespace, audit_id: str, manifest: dict,
         raise ValidationError(f"--file: {args.file} already exists; the sealed record is created by this command alone") from exc
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
         fh.write(file_line + "\n")
-    sys.stdout.write(line + "\n")
+    # The file's digest, on the seal's own stdout: the child's worker attaches
+    # the file only when it hashes to this, so the artifact is this run's file
+    # and no other (#9795). The prefix is not RECORD_PREFIX, so no collector
+    # reads the line as a record.
+    digest = hashlib.sha256((file_line + "\n").encode("utf-8")).hexdigest()
+    sys.stdout.write(line + "\n" + RECORD_FILE_DIGEST_PREFIX + digest + "\n")
 
 
 def _record_left_out(record: dict) -> bool:
