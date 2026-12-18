@@ -161,13 +161,13 @@ const (
 	// was refused, the admitted candidate when a lower step was taken, so
 	// the figures the event and the log carry beside it (the refused step's
 	// free and need) belong to the step the message names.
-	sizingCappedByQuotaMessageFormat = "spec.deployment.sizingProfile is auto and the cluster count earns the %s tier, " +
+	sizingCappedByQuotaMessageFormat = "spec.deployment.sizingProfile is auto and the fleet shape earns the %s tier, " +
 		"but ResourceQuota %s has no room on %s for the step up from %s; the %s tier stays until the quota is raised " +
 		"or sizingProfile names the tier, which the operator applies without this check"
 	sizingCappedByUtilizationQuotaMessageFormat = "spec.deployment.sizingProfile is auto and sustained utilization requires the %s tier, " +
 		"but ResourceQuota %s has no room on %s for the step from %s; the %s tier stays until the quota is raised " +
 		"or sizingProfile names the tier, which the operator applies without this check"
-	sizingCappedByLimitRangeMessageFormat = "spec.deployment.sizingProfile is auto and the cluster count earns the %s tier, " +
+	sizingCappedByLimitRangeMessageFormat = "spec.deployment.sizingProfile is auto and the fleet shape earns the %s tier, " +
 		"but LimitRange %s sets a per-%s %s on %s that the %s crosses at the step up from %s; " +
 		"the %s tier stays until the LimitRange admits the row or sizingProfile names the tier, " +
 		"which the operator applies without this check"
@@ -1320,6 +1320,11 @@ func (r *PlatformAgentReconciler) sizingAutopilot(ctx context.Context, agent *ag
 // check, since it has no cluster reading to earn a step with.
 func (r *PlatformAgentReconciler) sizingTierUnsettledWorkload(ctx context.Context, agent *agentv1alpha1.PlatformAgent, tier sizingTier) string {
 	autopilot := r.sizingAutopilot(ctx, agent)
+	// The gateway and the shell are rendered at the Standard rows while a
+	// same-tier Autopilot upgrade is held (sizingUpgradeHeld), so that is the
+	// render they settle at; compared with the Autopilot rows they would never
+	// read as settled and the hold would stop every later tier step.
+	gatewayShellAutopilot := autopilot && !r.isSizingUpgradeHeld(agent)
 	// The proxy Deployment and the shell StatefulSet are rendered with one
 	// replica (credential_proxy_manifests.go, shell_sandbox_manifests.go);
 	// the gateway's count is the spec's, zero under scaleToZero.
@@ -1334,11 +1339,11 @@ func (r *PlatformAgentReconciler) sizingTierUnsettledWorkload(ctx context.Contex
 	shell := &appsv1.StatefulSet{}
 	shellKey := client.ObjectKey{Namespace: agent.Namespace, Name: shellSandboxName(agent)}
 	if err := r.Get(ctx, shellKey, shell); err != nil ||
-		!sizingStatefulSetSettled(shell, shellSandboxContainerName, renderedShellSandboxResourcesAt(agent, autopilot, tier), singleReplica) {
+		!sizingStatefulSetSettled(shell, shellSandboxContainerName, renderedShellSandboxResourcesAt(agent, gatewayShellAutopilot, tier), singleReplica) {
 		return fmt.Sprintf(sizingUnsettledStatefulSetFormat, shellKey.Name)
 	}
 	gatewayKey := client.ObjectKey{Namespace: agent.Namespace, Name: agent.Name + gatewayWorkloadNameSuffix}
-	sidecar := renderedAgentAPIAuthResourcesAt(agent.Spec.Deployment, autopilot, tier)
+	sidecar := renderedAgentAPIAuthResourcesAt(agent.Spec.Deployment, gatewayShellAutopilot, tier)
 	if useStatefulSet(agent) {
 		gateway := &appsv1.StatefulSet{}
 		if err := r.Get(ctx, gatewayKey, gateway); err != nil ||
@@ -2479,7 +2484,13 @@ func (r *PlatformAgentReconciler) resolveSizingTier(ctx context.Context, agent *
 						r.sizingUpgradeHeld.Delete(client.ObjectKeyFromObject(agent))
 					}
 				} else {
-					if _, heldBack := r.sizingStepBackHeld(agent); heldBack {
+					// A watcher outage clears the cluster count and the fleet-shape
+					// fields but not remediationsOpen, which the broker reports, so
+					// the floor can still be known while the reading that earned a
+					// standing cap is gone. With no cluster count and no utilization
+					// sample the pass has nothing to judge the cap by: keep it.
+					watcherReadingGone := eventWatcherEnabled(agent) && !countKnown && !sample.HasAnyData()
+					if _, heldBack := r.sizingStepBackHeld(agent); heldBack || watcherReadingGone {
 						capped = sizingCappedCondition(agent)
 					}
 					if err := r.checkSameTierAutopilotUpgrade(ctx, agent, autopilot, clamped, running, &capped, &short, &bound); err != nil {

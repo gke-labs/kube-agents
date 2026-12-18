@@ -236,7 +236,7 @@ func (s *stubUsageSource) Scrape(ctx context.Context, addr, path string, counter
 		return usageReading{}, &usageScrapeError{Kind: usageScrapeKindConnect}
 	}
 	// set's sample is the pod group's first counter; setSample names the rest.
-	out := usageReading{Samples: map[string]int64{}, StartTime: reading.StartTime, Clusters: reading.Clusters, DataVolume: reading.DataVolume, Dispatcher: reading.Dispatcher, SlackConnected: reading.SlackConnected, Forges: reading.Forges}
+	out := usageReading{Samples: map[string]int64{}, StartTime: reading.StartTime, Clusters: reading.Clusters, FleetShape: reading.FleetShape, DataVolume: reading.DataVolume, Dispatcher: reading.Dispatcher, SlackConnected: reading.SlackConnected, Forges: reading.Forges}
 	out.Readings, out.ReadingsPresent = stubReadingsOf(reading, kinds)
 	if slices.Contains(kinds, usageReadingTopTools) {
 		out.ToolPairs = reading.ToolPairs
@@ -378,6 +378,16 @@ func (s *stubUsageSource) setClusters(addr string, registered, monitored int64) 
 	defer s.mu.Unlock()
 	reading := s.readings[addr]
 	reading.Clusters = &usageClusterGauges{Registered: registered, Monitored: monitored}
+	s.readings[addr] = reading
+}
+
+// setFleetShape gives addr's reading the watcher's fleet-shape totals, which
+// set leaves in place; nil is a body whose probe counted no cluster.
+func (s *stubUsageSource) setFleetShape(addr string, shape *usageFleetShape) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	reading := s.readings[addr]
+	reading.FleetShape = shape
 	s.readings[addr] = reading
 }
 
