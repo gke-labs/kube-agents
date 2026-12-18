@@ -580,7 +580,7 @@ func (r *AgentScheduleReconciler) accept(ctx context.Context, sched *agentv1alph
 	if agent == nil {
 		r.forgetNamespace(sched.Namespace)
 		cond.Status, cond.Reason = metav1.ConditionFalse, agentScheduleReasonNoPlatformAgent
-		cond.Message = "no PlatformAgent in this namespace: schedules run only in an install's namespace"
+		cond.Message = "no active PlatformAgent in this namespace: there is none, or the one there is parked behind the cluster's active agent; schedules run only in the active install's namespace"
 		meta.SetStatusCondition(&sched.Status.Conditions, cond)
 		return nil, nil, false, nil
 	}

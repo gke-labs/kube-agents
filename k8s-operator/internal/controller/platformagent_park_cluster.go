@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -81,23 +82,27 @@ const parkedInClusterHolds = "this one renders nothing new and scales what it al
 // own profile namespace, controlled by it, or a cluster-scoped name carrying
 // its namespace and name: none is the active agent's.
 func (r *PlatformAgentReconciler) holdParkedInCluster(ctx context.Context, agent *agentv1alpha1.PlatformAgent, others []agentv1alpha1.PlatformAgent) (ctrl.Result, int, error) {
+	// A guardrail error doesn't hold the wind-down back: it is returned with
+	// the pass's result, so a guardrail write that keeps failing never leaves
+	// the parked agent's workloads and RBAC in place.
+	var guardErr error
 	if err := r.reconcileAgentNetworkGuardrails(ctx, agent); err != nil {
-		return ctrl.Result{}, 0, fmt.Errorf("reconcile the network guardrails of parked PlatformAgent %s/%s: %w", agent.Namespace, agent.Name, err)
+		guardErr = fmt.Errorf("reconcile the network guardrails of parked PlatformAgent %s/%s: %w", agent.Namespace, agent.Name, err)
 	}
 	if r.clockNow().Sub(r.markParked(agent.UID)) < parkSettle {
-		return ctrl.Result{RequeueAfter: parkWindDownRequeue}, 0, nil
+		return ctrl.Result{RequeueAfter: parkWindDownRequeue}, 0, guardErr
 	}
 	podsLeft, err := r.windDownParkedAgent(ctx, agent, others)
 	if err != nil {
-		return ctrl.Result{}, 0, err
+		return ctrl.Result{}, 0, errors.Join(err, guardErr)
 	}
 	if podsLeft > 0 {
-		return ctrl.Result{RequeueAfter: parkWindDownRequeue}, podsLeft, nil
+		return ctrl.Result{RequeueAfter: parkWindDownRequeue}, podsLeft, guardErr
 	}
 	if err := r.removeParkedAgentRBAC(ctx, agent, others); err != nil {
-		return ctrl.Result{}, 0, err
+		return ctrl.Result{}, 0, errors.Join(err, guardErr)
 	}
-	return ctrl.Result{RequeueAfter: parkRequeue}, 0, nil
+	return ctrl.Result{RequeueAfter: parkRequeue}, 0, guardErr
 }
 
 // parkedInClusterMessage says which agent is active and what this one does,

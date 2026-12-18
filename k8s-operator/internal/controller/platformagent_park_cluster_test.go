@@ -34,6 +34,7 @@ import (
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
@@ -518,5 +519,83 @@ func TestAClusterParkKeepsTheSharedNameGuardForItsNamespace(t *testing.T) {
 	}
 	if n, _ := deploymentReplicas(t, cl, newer.Namespace, shared.Name); n != 1 {
 		t.Errorf("the shared-name Deployment %s is at %d replicas: the guard must leave it alone", shared.Name, n)
+	}
+}
+
+// A guardrail write that keeps failing doesn't hold the wind-down back: the
+// parked agent still scales to zero and, once its pods are gone, loses its
+// RBAC, and each pass returns the guardrail error.
+func TestAClusterParkWindsDownThroughAFailingGuardrailWrite(t *testing.T) {
+	older, newer := clusterParkPair("team-b")
+	mine := clusterParkObjectsOf(newer, 2)
+	scheme := setupScheme()
+	ssa := ssaApplyInterceptor()
+	refused := func(obj client.Object) error {
+		if _, ok := obj.(*networkingv1.NetworkPolicy); ok && obj.GetNamespace() == newer.Namespace {
+			return fmt.Errorf("admission refused NetworkPolicy %s", obj.GetName())
+		}
+		return nil
+	}
+	all := append([]client.Object{newer, older, shellSandboxKeysSecret(newer)}, mine.all()...)
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(all...).
+		WithStatusSubresource(&agentv1alpha1.PlatformAgent{}).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				if err := refused(obj); err != nil {
+					return err
+				}
+				return c.Create(ctx, obj, opts...)
+			},
+			Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+				if err := refused(obj); err != nil {
+					return err
+				}
+				return c.Update(ctx, obj, opts...)
+			},
+			Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+				if err := refused(obj); err != nil {
+					return err
+				}
+				return ssa.Patch(ctx, c, obj, patch, opts...)
+			},
+		}).Build()
+	r := &PlatformAgentReconciler{Client: cl, Scheme: scheme}
+	if err := cl.Delete(context.Background(), mine.pod); err != nil {
+		t.Fatal(err)
+	}
+	now := parkT0.Add(24 * time.Hour)
+	r.nowFn = func() time.Time { return now }
+	var lastErr error
+	for pass := 0; pass < 3; pass++ {
+		_, lastErr = reconcileAgent(t, r, newer)
+		now = now.Add(parkSettle + time.Second)
+	}
+	if lastErr == nil || !strings.Contains(lastErr.Error(), "admission refused") {
+		t.Errorf("the pass returned %v, want the guardrail error", lastErr)
+	}
+	if n, _ := deploymentReplicas(t, cl, newer.Namespace, mine.gateway.Name); n != 0 {
+		t.Errorf("the parked agent's gateway is at %d replicas behind a failing guardrail write, want 0", n)
+	}
+	for _, obj := range mine.rbac() {
+		if objectExists(t, cl, obj) {
+			t.Errorf("the parked agent's %T %s is still there behind a failing guardrail write", obj, obj.GetName())
+		}
+	}
+}
+
+// The namespace park's message says so when the namespace's oldest agent is
+// itself parked in the cluster: deleting it leaves this one parked, not
+// active.
+func TestTheNamespaceParkMessageNamesAClusterPark(t *testing.T) {
+	older, nsOldest := clusterParkPair("team-b")
+	newest := nsOldest.DeepCopy()
+	newest.Name, newest.UID = "later", "uid-later"
+	newest.CreationTimestamp = metav1.NewTime(parkT0.Add(time.Hour))
+	if msg := parkedMessage(newest, nsOldest, nsOldest); !strings.Contains(msg, "It becomes the active agent when "+nsOldest.Name+" is deleted.") {
+		t.Errorf("with the namespace's oldest the cluster's active agent: %q", msg)
+	}
+	msg := parkedMessage(newest, nsOldest, older)
+	if strings.Contains(msg, "It becomes the active agent") || !strings.Contains(msg, "is itself parked behind the cluster's active agent "+platformAgentKey(older)) {
+		t.Errorf("with the namespace's oldest parked in the cluster: %q", msg)
 	}
 }

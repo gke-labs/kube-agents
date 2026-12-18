@@ -407,7 +407,7 @@ func (r *AgentProfileReconciler) boundAgent(ctx context.Context, namespace strin
 		return nil, "", "", err
 	}
 	if active == nil {
-		return nil, reasonAgentProfileNoAgent, "no PlatformAgent in namespace " + namespace + "; an AgentProfile binds to the one in its namespace", nil
+		return nil, reasonAgentProfileNoAgent, "no active PlatformAgent in namespace " + namespace + ": there is none, or the one there is parked behind the cluster's active agent; an AgentProfile binds to the active one in its namespace", nil
 	}
 	return active, "", "", nil
 }

@@ -118,7 +118,7 @@ func (r *PlatformAgentReconciler) parkIfNotActive(ctx context.Context, agent *ag
 			others = append(others, agents.Items[i])
 		}
 	}
-	msg := parkedMessage(agent, active)
+	msg := parkedMessage(agent, active, clusterActiveAgentOf(all.Items))
 	logf.FromContext(ctx).Info(msg)
 
 	// The wind-down waits parkSettle from the first pass that found this
@@ -158,9 +158,18 @@ func (r *PlatformAgentReconciler) parkIfNotActive(ctx context.Context, agent *ag
 // parkedMessage says which agent is active and what this one does, and names
 // a terminating active agent's finalizers: until they clear, this one stays
 // parked and the namespace's profiles and schedules stall with the active one.
-func parkedMessage(agent, active *agentv1alpha1.PlatformAgent) string {
-	msg := fmt.Sprintf("PlatformAgent %s is the active agent in namespace %s, created before this one; the operator runs one PlatformAgent per namespace, so this one renders nothing and scales what it already runs to zero. It becomes the active agent when %s is deleted. Deleting this one is also safe unless the two agents' namespace-and-name strings share their first 63 characters (#9512).",
-		active.Name, agent.Namespace, active.Name)
+//
+// When the namespace's oldest agent is itself parked by the cluster's active
+// agent, clusterActive, in another namespace, it says so: deleting the
+// namespace's oldest then leaves this one parked in the cluster, not active.
+func parkedMessage(agent, active, clusterActive *agentv1alpha1.PlatformAgent) string {
+	becomes := fmt.Sprintf("It becomes the active agent when %s is deleted.", active.Name)
+	if clusterActive != nil && !sameAgent(clusterActive, active) {
+		becomes = fmt.Sprintf("%s is itself parked behind the cluster's active agent %s, so this one stays parked when %s is deleted, unless no older agent remains.",
+			active.Name, platformAgentKey(clusterActive), active.Name)
+	}
+	msg := fmt.Sprintf("PlatformAgent %s is the oldest agent in namespace %s, created before this one; the operator runs one PlatformAgent per namespace, so this one renders nothing and scales what it already runs to zero. %s Deleting this one is also safe unless the two agents' namespace-and-name strings share their first 63 characters (#9512).",
+		active.Name, agent.Namespace, becomes)
 	if !active.DeletionTimestamp.IsZero() {
 		msg += fmt.Sprintf(" %s is being deleted and is waiting on finalizers %s.", active.Name, strings.Join(active.Finalizers, ", "))
 	}
