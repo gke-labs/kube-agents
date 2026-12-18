@@ -1098,8 +1098,10 @@ type PushedReport struct {
 	// and for a report that the gateway reads back from a row stored before
 	// the field. It is the word that the stored incident row of a new alert
 	// thread has (IncidentKeep.Source), but the two can differ: a reply in a
-	// thread recorded with no source, and a thread delivery, are stored
-	// under another source and still relayed with this one.
+	// thread recorded with no source, a thread delivery, and a post that the
+	// gateway keeps once more as a scheduled report's because another source
+	// wrote the row of its thread, are stored under another source and still
+	// relayed with this one.
 	IncidentSource string `json:"incidentSource,omitempty"`
 }
 
