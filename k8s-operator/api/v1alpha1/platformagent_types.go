@@ -255,9 +255,15 @@ type AgentScheduleUnattendedWrite struct {
 	// reach. An entry with no list reaches no repository, and the list gives
 	// no permit in this release. The list is one value: a change of an item
 	// or of the order of the items is a change of the entry, which the
-	// admission policy holds to the account in setBy.
+	// admission policy holds to the account in setBy. A repository is in
+	// the list one time: a second item with the same forge, the same host
+	// and the same path is refused. The items are compared as written. Two
+	// items stay two repositories where they differ only in the case of a
+	// letter of the path, in a .git at the end of the path, or in the
+	// spelling of a host (github.com and www.github.com).
 	// +listType=atomic
 	// +kubebuilder:validation:MaxItems=32
+	// +kubebuilder:validation:XValidation:rule="self.all(r, self.exists_one(s, s == r))",message="a repository is in the list one time"
 	// +optional
 	Repositories []AgentScheduleUnattendedRepository `json:"repositories,omitempty"`
 }
@@ -272,11 +278,11 @@ type AgentScheduleUnattendedRepository struct {
 	// +kubebuilder:validation:MaxLength=63
 	// +kubebuilder:validation:Pattern=`^[a-z0-9]([a-z0-9-]*[a-z0-9])?$`
 	Forge string `json:"forge"`
-	// Host is the hostname of that forge, written out also where the forge
-	// leaves its host to the provider's default.
+	// Host is the hostname of that forge, in lower case only, written out also
+	// where the forge leaves its host to the provider's default.
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=253
-	// +kubebuilder:validation:Pattern=`^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*$`
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$`
 	Host string `json:"host"`
 	// Path is the repository's path on that host: two or more segments with
 	// a slash between them, such as an organisation and a name. Not a URL,
