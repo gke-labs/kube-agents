@@ -11608,6 +11608,17 @@ class GoogleApiRelay:
                 self._tls_context = _public_roots_ssl_context()
         else:
             self._tls_context = _public_roots_ssl_context()
+        # The context for an external MCP entry (`external_connection`). It is
+        # its own context because its decision is not the one above: row 21 of
+        # docs/designs/external-mcp-servers.md accepted that an external entry
+        # trusts spec.proxy.caBundleRef when the admin set it, and this default
+        # context reads that bundle from SSL_CERT_FILE. A call on it carries
+        # the vendor's key and never the Google token, so
+        # spec.proxy.trustCABundleForCloudAPIRelay does not reach it. Do not
+        # pass `_tls_context` to an external entry: behind a proxy that
+        # re-signs TLS the entry would then need the Cloud API opt-in, which
+        # also gives the proxy the Google token.
+        self._external_tls_context = ssl.create_default_context()
 
     def authorization_header(self) -> str:
         """`Bearer <token>` for the broker's identity, refreshed if it has lapsed."""
@@ -11658,7 +11669,8 @@ class GoogleApiRelay:
         It goes through the proxy that the broker's environment names, or
         direct with the address check of `mcp_external_transport`. It is the
         seam a test replaces for an external host, as `connection` is for a
-        Google host.
+        Google host. TLS is made with `_external_tls_context`, not with the
+        context of the Google hosts: `__init__` says why.
 
         This call raises `mcp_external_transport.ProxyRefused` (an `OSError`)
         for a proxy value that the module does not use, and
@@ -11668,7 +11680,7 @@ class GoogleApiRelay:
         `AddressRefused` comes later, from the connect inside `fetch`.
         """
         return mcp_external_transport.connection_for(
-            entry, os.environ, context=self._tls_context, timeout=API_RELAY_CONNECT_TIMEOUT_S
+            entry, os.environ, context=self._external_tls_context, timeout=API_RELAY_CONNECT_TIMEOUT_S
         )
 
     @staticmethod
