@@ -3841,7 +3841,9 @@ class ReportCredentialTest(unittest.TestCase):
     def setUp(self):
         # The profile route server, with the identity at the report tier.
         ProfileRouteTest.setUp(self)
-        self.identities = {PROFILE_SA: task_credential.ProfileIdentity("auditor", self.report_tier)}
+        # A class that borrows this setUp (RoutePolicyRefusalRecordTest) has no report_tier of its own.
+        tier = getattr(self, "report_tier", ReportCredentialTest.report_tier)
+        self.identities = {PROFILE_SA: task_credential.ProfileIdentity("auditor", tier)}
         self.set_gate()
 
     def request(self, method, path, token=_REPORT_TOKEN):
@@ -3981,7 +3983,7 @@ class ReportCredentialTest(unittest.TestCase):
         (message, audit), = audits.of(credential_proxy.AUDIT_REPORT_AUDIT_TOOL)
         self.assertEqual(
             {
-                "task": "task-1", "jti": _token_jti(REPORT["token"]), "profile": "auditor", "tier": "unattended",
+                "task": "task-1", "jti": _token_jti(self.report_token), "profile": "auditor", "tier": self.report_tier,
                 "trigger": "schedule/compliance-audit", "triggerOrigin": "builtin",
             },
             task_keys_of(audit),
