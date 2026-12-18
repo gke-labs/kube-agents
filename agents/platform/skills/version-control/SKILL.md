@@ -260,7 +260,7 @@ python3 $V proposal comment 17 --body 'Rebased on main.'
   default target: `publish` with no `--target` is refused before anything is
   sent, because the copy was cut from that branch while proposals go onto the
   base. Clone again with no `--branch` to start from the base — unless the
-  copy is of an open proposal's branch, cloned to add a round to it: publish
+  copy is of an open proposal's branch under `platform-agent/`, cloned to add a round to it: publish
   that with `--advance` and the proposal's base as `--target`.
 - **A forge refusal names the code and the next move; do what it says.**
   `FORGE_RATE_LIMITED` means wait and then use fewer, wider calls.

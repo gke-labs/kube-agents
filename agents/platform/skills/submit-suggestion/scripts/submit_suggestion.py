@@ -269,7 +269,7 @@ def refuse_a_proposal_that_is_not_ours(branch: str, proposal: dict, viewer: str)
         f"{author}'s rather than this install's ({viewer}). Adding to it would "
         "move a branch whose proposal we do not own, and publishing is refused "
         "for exactly that -- so this refuses now, before the change is written. "
-        "Use a branch name of your own."
+        f"Use a branch name of your own under {vcs_client.AGENT_BRANCH_PREFIX}."
     )
 
 

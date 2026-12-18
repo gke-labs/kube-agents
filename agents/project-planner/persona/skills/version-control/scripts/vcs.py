@@ -517,7 +517,7 @@ def build_parser() -> argparse.ArgumentParser:
     publish.add_argument(
         "--advance",
         action="store_true",
-        help="this copy was cloned of a proposal branch to add to it; needs --target",
+        help="this copy was cloned of a proposal branch under platform-agent/ to add to it; needs --target",
     )
     repo_option(publish).set_defaults(run=verb_publish)
 

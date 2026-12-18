@@ -622,6 +622,7 @@ class SubmitSuggestionTestCase(unittest.TestCase):
         self.assertIn("a-colleague", str(caught.exception))
         self.assertIn("kube-agents", str(caught.exception))
         self.assertIn("branch name of your own", str(caught.exception))
+        self.assertIn("Use a branch name of your own under platform-agent/.", str(caught.exception))
         # And it stopped before the copy: nothing was cloned for this call.
         self.assertEqual(len(self.broker.payloads("clone")), cloned)
 

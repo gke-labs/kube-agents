@@ -125,7 +125,7 @@ python3 "$V" proposal create --title 'Raise the payments memory limit to 1Gi' \
   this run; never on another existing `platform-agent/` branch or pull request,
   even one this install opened earlier.
 - **`PROPOSAL_NOT_OURS`**: on `publish`, the branch name is taken; pick a new
-  name and publish again. On `proposal update`, the pull request isn't this
+  name under `platform-agent/` and publish again. On `proposal update`, the pull request isn't this
   task's to edit; report it and stop.
 - **`commit` names its paths.** It records only the paths you name and changes
   to tracked files, so scratch output stays out of a public pull request.
