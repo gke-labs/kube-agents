@@ -3,15 +3,15 @@ title: Manual install
 description: Install the Platform Agent workspace into an existing Hermes-compatible harness by hand.
 ---
 
-If you're not using GKE or the shipping automated installation flow, you can install the Platform Agent workspace into an existing Hermes-compatible harness by hand. This page covers the harness-side setup only; you still need to arrange cluster access, chat ingress, an inference gateway, and (for GitOps flows) a token minter separately. To deploy the official operator and Helm chart on GKE through Flux or Argo CD without running `install.sh`, see [Enterprise Helm & GitOps](/kube-agents/install/enterprise-gitops/).
+If you're not using GKE or the shipping automated installation flow, you can install the Platform Agent workspace into an existing Hermes-compatible harness by hand. This page covers the harness-side setup only; you still need to arrange cluster access, chat ingress, an inference gateway, and (for GitOps flows) a token minter separately. To deploy the official operator and Helm chart on GKE through Flux or Argo CD without running `install.sh`, see [Enterprise Helm & GitOps](/install/enterprise-gitops/).
 
-For a token minter on a GitHub Enterprise Server, see [GitHub Enterprise Server](/kube-agents/deploy/token-minter/#github-enterprise-server) in the token minter guide, and the install steps in [INSTALL.md](https://github.com/gke-labs/kube-agents/blob/main/INSTALL.md#github-enterprise-server).
+For a token minter on a GitHub Enterprise Server, see [GitHub Enterprise Server](/deploy/token-minter/#github-enterprise-server) in the token minter guide, and the install steps in [INSTALL.md](https://github.com/gke-labs/kube-agents/blob/main/INSTALL.md#github-enterprise-server).
 
 ## Prerequisites
 
 - A harness or platform that runs the Hermes agent runtime (`nousresearch/hermes-agent`) with workspace file access and tool execution.
 - `kubectl` configured with access to the target Kubernetes cluster(s).
-- [cert-manager](/kube-agents/install/prerequisites/#cert-manager-on-the-target-cluster) v1.13.0+ on any cluster where you plan to install the operator's webhook.
+- [cert-manager](/install/prerequisites/#cert-manager-on-the-target-cluster) v1.13.0+ on any cluster where you plan to install the operator's webhook.
 
 ## Step 1: Copy the workspace
 
@@ -61,21 +61,21 @@ Configure your harness to register a new agent named `platform`:
 
 ## Step 3: Enable the scheduled watchdogs
 
-The Platform Agent runs its routine maintenance and drift detection as autonomous governance jobs on cron schedules. They live in the workspace you just copied, at `agents/platform/cron/jobs.json`, and each carries a pre-authored `prompt` that points at a [governance SOP](/kube-agents/concepts/governance-sops/) under the Platform Agent's `governance/`.
+The Platform Agent runs its routine maintenance and drift detection as autonomous governance jobs on cron schedules. They live in the workspace you just copied, at `agents/platform/cron/jobs.json`, and each carries a pre-authored `prompt` that points at a [governance SOP](/concepts/governance-sops/) under the Platform Agent's `governance/`.
 
 - If your harness has native cron support (Hermes does), the jobs register automatically once the workspace is loaded — no extra configuration is needed. Ticking is a property of the profile that owns the running gateway, so a second job, `profile-cron-tick` on the Planning Agent's roster (`agents/chat/defaults/cron/jobs.json`), is what advances this profile's schedule; it ships with that workspace.
 - Otherwise, wire each job into your scheduler by hand: for every entry in `agents/platform/cron/jobs.json`, create a recurring task on the job's `schedule.expr` (a standard 5-field cron expression) that sends the job's `prompt` verbatim to the `platform` agent.
 
-See [Autonomous watchdogs](/kube-agents/concepts/autonomous-watchdogs/) and [Reference → Cron jobs](/kube-agents/reference/cron-jobs/) for the full, annotated job list.
+See [Autonomous watchdogs](/concepts/autonomous-watchdogs/) and [Reference → Cron jobs](/reference/cron-jobs/) for the full, annotated job list.
 
 ## Step 4: Wire the surrounding infrastructure
 
 The manual install covers only the agent workspace. To reach parity with an automated `install.sh` installation, you still need:
 
 - **Cluster access**: a Kubernetes context the agent can call. The shipping config reaches the [GKE MCP server](https://container.googleapis.com/mcp) through the credential proxy's MCP relay, which the operator wires up (`KUBE_AGENTS_MCP_RELAY_URL`). A manual install has no relay, so point the `gke` entry at your own Kubernetes MCP server or add `kubectl` to the toolset.
-- **Chat ingress**: Google Chat Pub/Sub, Slack Socket Mode, or Microsoft Teams through Bot Framework ([Microsoft Teams app setup](/kube-agents/install/teams-app/)). See [ChatOps](/kube-agents/concepts/chatops/).
-- **Inference gateway**: any Completions-API-compatible endpoint (LiteLLM is the default recommendation). See [Inference gateway](/kube-agents/concepts/inference-gateway/).
-- **GitHub token minter**: for the `submit-suggestion` and `github-issue-resolver` skills. See [Deploy → Token minter](/kube-agents/deploy/token-minter/). A GitOps repository on GitLab or Bitbucket needs no minter: the credential broker holds the forge's access token. See [GitLab as the GitOps forge](/kube-agents/install/gitlab/) and [Bitbucket as the GitOps forge](/kube-agents/install/bitbucket/).
+- **Chat ingress**: Google Chat Pub/Sub, Slack Socket Mode, or Microsoft Teams through Bot Framework ([Microsoft Teams app setup](/install/teams-app/)). See [ChatOps](/concepts/chatops/).
+- **Inference gateway**: any Completions-API-compatible endpoint (LiteLLM is the default recommendation). See [Inference gateway](/concepts/inference-gateway/).
+- **GitHub token minter**: for the `submit-suggestion` and `github-issue-resolver` skills. See [Deploy → Token minter](/deploy/token-minter/). A GitOps repository on GitLab or Bitbucket needs no minter: the credential broker holds the forge's access token. See [GitLab as the GitOps forge](/install/gitlab/) and [Bitbucket as the GitOps forge](/install/bitbucket/).
 
 ## Verify
 
@@ -84,5 +84,5 @@ Interact with the agent through your harness's chat surface. It should respond w
 ## Post-install
 
 - Read [SOUL.md](https://github.com/gke-labs/kube-agents/blob/main/agents/platform/SOUL.md) to understand the persona's guardrails.
-- Review the [skill catalog](/kube-agents/skills/) to see what the agent can do on request.
-- Review [Autonomous watchdogs](/kube-agents/concepts/autonomous-watchdogs/) to understand what runs on its own.
+- Review the [skill catalog](/skills/) to see what the agent can do on request.
+- Review [Autonomous watchdogs](/concepts/autonomous-watchdogs/) to understand what runs on its own.
