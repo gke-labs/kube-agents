@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Before a nightly records into the replay cache: is the answer path as main declared it?
 
-Run by hack/ci-env.sh (start_replay_shadow_collector) on a trusted nightly whose
-proxy records, after the deploy and before any case. A presubmit leased into
+Run by hack/ci-env.sh (start_replay_shadow_collector) on a trusted nightly or
+re-record whose proxy records, after the deploy and before any case, and on a
+re-record also by hack/ci-replay-preclaim-check.sh, before its deploy. A presubmit leased into
 the same pool project earlier holds cluster admin there, and anything it left
 behind that the chart doesn't own survives the next lease's teardown
 (hack/ci-teardown.sh sweeps by the chart's labels). The replay key covers every
@@ -69,7 +70,19 @@ caller's `timeout` sends SIGTERM (the first one; any later one is ignored),
 still prints and writes what it found and names the checks it did not run, or
 says it stopped between two checks.
 
-Exit 0 when every check passes, 1 when any finds a mismatch, 2 when something
+`--checks` runs a subset of the checks, by name (CHECK_NAMES), and `--enforce`
+names the ones whose findings and failed reads count; the others' are written
+under "advisory" and printed as ADVISORY, and do not change the exit code. A
+timeout, inside a check or between two, counts as unread whatever `--enforce`
+says: a check that could not run is not a pass. With
+neither, every check runs and counts, as on the nightly. The re-record
+enforces eight after its deploy and runs check_iam, report-only, before it
+claims: a grant is reach during the run, the live tampering this never
+defended against, not state on the answer path. REPLAY_PRECLAIM_CHECKS in
+hack/ci-env.sh says why for each
+(hack/replay-proxy/README.md, "Re-recording after main's prompts move").
+
+Exit 0 when every enforced check passes, 1 when any finds a mismatch, 2 when something
 could not be read (the caller treats it as 1: an answer path it can't vouch for
 is not recorded). Prints one line per finding and writes them to --report.
 Insurance against leftovers, not a defence against a presubmit tampering live
@@ -94,6 +107,14 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 EXIT_CLEAN = 0
 EXIT_MISMATCH = 1
 EXIT_UNREAD = 2
+
+# The checks by name, in the order they run: the names `--checks` and `--enforce` take.
+CHECK_NAMES = (
+    "check_webhooks", "check_kube_dns", "check_namespace", "check_daemonsets",
+    "check_host_pods", "check_controller_templates", "check_dns_zones", "check_iam", "check_answer_path",
+)
+CHECK_ALL = "all"
+CHECK_NONE = "none"
 
 CHART_PART_OF = "app.kubernetes.io/part-of"
 CHART_PART_OF_VALUE = "kube-agents"
@@ -350,6 +371,7 @@ class Check:
         self.unread: List[str] = []
         self.notes: List[str] = []
         self.ignored_iam: List[str] = []
+        self.advisory: List[str] = []
         self._labelled_namespaces: Optional[set] = None
         # (resource, namespace) -> the items there, read once each (owner lookups).
         self._listed: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
@@ -865,23 +887,77 @@ class Check:
         if not running or running.group(1) != want:
             self.findings.append(f"pod {pod} container {status.get('name')} runs a digest other than {image}'s")
 
+    def _demote(self, name: str, enforced: frozenset, findings_before: int, unread_before: int) -> None:
+        """Move what a check that does not count found or could not read to advisory."""
+        if name in enforced:
+            return
+        self.advisory += [f"{name}: {f}" for f in self.findings[findings_before:]]
+        self.advisory += [f"{name} (unread): {u}" for u in self.unread[unread_before:]]
+        del self.findings[findings_before:]
+        del self.unread[unread_before:]
+
+    def finish_interrupted(self) -> None:
+        """Sort the results of a check a between-checks timeout cut short of it."""
+        sorting, self._sorting = getattr(self, "_sorting", None), None
+        if sorting:
+            self._demote(*sorting)
+
     def run_all(self) -> int:
-        checks = (self.check_webhooks, self.check_kube_dns, self.check_namespace, self.check_daemonsets,
-                  self.check_host_pods, self.check_controller_templates, self.check_dns_zones, self.check_iam,
-                  self.check_answer_path)
+        selected = selected_checks(self.args)
+        enforced = enforced_checks(self.args)
+        checks = [getattr(self, name) for name in CHECK_NAMES if name in selected]
         for i, check in enumerate(checks):
+            findings_before, unread_before = len(self.findings), len(self.unread)
+            # Kept until the check's results are sorted, so a SIGTERM that lands
+            # after check() returns still has them sorted (finish_interrupted).
+            self._sorting = (check.__name__, enforced, findings_before, unread_before)
             try:
                 check()
             except (Unread, ValueError, KeyError) as exc:
                 self.unread.append(f"{check.__name__}: {exc}")
             except TimedOut as exc:
-                # What ran so far stays on record; what didn't is named.
-                left = ", ".join(c.__name__ for c in checks[i:])
-                self.unread.append(f"timed out ({exc}) in {check.__name__}; not run: {left}")
+                # What ran so far stays on record; what didn't is named. A
+                # timeout is a check that could not run, so it counts as unread
+                # whatever --enforce says: the pre-claim run then exits non-zero
+                # and the re-record gives its project back without a claim.
+                left = [c.__name__ for c in checks[i:]]
+                self._demote(check.__name__, enforced, findings_before, unread_before)
+                self._sorting = None
+                self.unread.append(f"timed out ({exc}) in {check.__name__}; not run: {', '.join(left)}")
                 break
+            self._demote(check.__name__, enforced, findings_before, unread_before)
+            self._sorting = None
         if self.findings:
             return EXIT_MISMATCH
         return EXIT_UNREAD if self.unread else EXIT_CLEAN
+
+
+def _check_list(value: str) -> frozenset:
+    """A comma-separated list of check names, or `all`."""
+    if value == CHECK_ALL:
+        return frozenset(CHECK_NAMES)
+    names = frozenset(n.strip() for n in value.split(",") if n.strip())
+    unknown = sorted(names - set(CHECK_NAMES))
+    if unknown or not names:
+        raise argparse.ArgumentTypeError(f"not check names: {', '.join(unknown) or value!r} (one of {', '.join(CHECK_NAMES)})")
+    return names
+
+
+def _enforce_list(value: str) -> frozenset:
+    """What `--enforce` takes: `_check_list`'s values, or `none`."""
+    if value == CHECK_NONE:
+        return frozenset()
+    return _check_list(value)
+
+
+def selected_checks(args: argparse.Namespace) -> frozenset:
+    checks = getattr(args, "checks", None)
+    return frozenset(CHECK_NAMES) if checks is None else checks
+
+
+def enforced_checks(args: argparse.Namespace) -> frozenset:
+    enforce = getattr(args, "enforce", None)
+    return frozenset(CHECK_NAMES) if enforce is None else enforce
 
 
 def parse(argv: Sequence[str]) -> argparse.Namespace:
@@ -895,6 +971,11 @@ def parse(argv: Sequence[str]) -> argparse.Namespace:
     p.add_argument("--allowed-zones", default="eval-internal", help="comma-separated expected Cloud DNS zones")
     p.add_argument("--verifier", default="", help="scripts/verify_ci_pool_project.py, for the IAM check")
     p.add_argument("--report", default="")
+    p.add_argument("--checks", type=_check_list, default=None,
+                   help=f"comma-separated checks to run, or {CHECK_ALL} (default)")
+    p.add_argument("--enforce", type=_enforce_list, default=None,
+                   help=f"comma-separated checks whose findings and failed reads count toward the exit code, "
+                        f"{CHECK_ALL} (default) or {CHECK_NONE}; the rest are written as advisory")
     p.add_argument("--kubectl", default="kubectl")
     p.add_argument("--helm", default="helm")
     p.add_argument("--gcloud", default="gcloud")
@@ -924,6 +1005,7 @@ def main(argv: Sequence[str] = tuple(sys.argv[1:]), runner: Runner = run) -> int
     try:
         code = check.run_all()
     except TimedOut as exc:  # between two checks
+        check.finish_interrupted()
         check.unread.append(f"timed out ({exc}) between checks")
         code = EXIT_MISMATCH if check.findings else EXIT_UNREAD
     # From here on a second SIGTERM must not cut the report short.
@@ -932,12 +1014,15 @@ def main(argv: Sequence[str] = tuple(sys.argv[1:]), runner: Runner = run) -> int
         print(f"MISMATCH {line}")
     for line in check.unread:
         print(f"UNREAD {line}")
+    for line in check.advisory:
+        print(f"ADVISORY {line}")
     for line in check.notes:
         print(f"NOTE {line}")
     if args.report:
         with open(args.report, "w", encoding="utf-8") as fh:
             json.dump({"project": args.project, "exit": code, "findings": check.findings, "unread": check.unread,
-                   "notes": check.notes, "ignored_iam": check.ignored_iam},
+                   "notes": check.notes, "ignored_iam": check.ignored_iam,
+                   **({"advisory": check.advisory} if check.advisory else {})},
                       fh, indent=2)
     return code
 

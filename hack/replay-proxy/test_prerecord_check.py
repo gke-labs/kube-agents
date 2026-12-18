@@ -524,6 +524,157 @@ class AnswerPathTest(_MismatchBase):
         self.assertEqual((code, c.findings), (pc.EXIT_CLEAN, []))
 
 
+def check_with(cluster, *flags):
+    args = pc.parse(["--project", "p", "--verifier", "v.py", *flags])
+    c = pc.Check(args, cluster)
+    return c.run_all(), c
+
+
+def leftover_daemonset(cluster):
+    cluster.daemonsets.append({"metadata": {"name": "sniffer", "namespace": "default", "labels": {}}})
+    return cluster
+
+
+class EnforceTest(unittest.TestCase):
+    """--checks and --enforce (I-871): the re-record enforces eight checks and reports IAM."""
+
+    def test_a_finding_in_a_check_that_is_not_enforced_is_advisory(self):
+        code, c = check_with(leftover_daemonset(Cluster()), "--enforce", "check_answer_path")
+        self.assertEqual((code, c.findings, c.unread), (pc.EXIT_CLEAN, [], []))
+        self.assertTrue(any(a.startswith("check_daemonsets: ") and "default/sniffer" in a for a in c.advisory), c.advisory)
+
+    def test_an_answer_path_finding_still_fails(self):
+        cl = Cluster()
+        cl.pods[0]["status"]["containerStatuses"][0]["imageID"] = "x@sha256:" + "f" * 64
+        code, c = check_with(cl, "--enforce", "check_answer_path")
+        self.assertEqual(code, pc.EXIT_MISMATCH)
+        self.assertTrue(c.findings)
+
+    def test_an_answer_path_read_that_fails_still_fails(self):
+        cl = Cluster()
+        cl.helm_exit = 1
+        code, c = check_with(cl, "--enforce", "check_answer_path")
+        self.assertEqual(code, pc.EXIT_UNREAD)
+        self.assertTrue(any(u.startswith("check_answer_path") for u in c.unread), c.unread)
+
+    def test_a_failed_read_in_a_check_that_is_not_enforced_is_advisory(self):
+        cl = Cluster()
+        cl.helm_exit = 1
+        code, c = check_with(cl, "--enforce", "check_daemonsets")
+        self.assertEqual((code, c.unread), (pc.EXIT_CLEAN, []))
+        self.assertTrue(any(a.startswith("check_answer_path (unread): ") for a in c.advisory), c.advisory)
+
+    def test_checks_runs_only_the_named_checks(self):
+        code, c = check_with(leftover_daemonset(Cluster()), "--checks", "check_answer_path")
+        self.assertEqual((code, c.findings, c.advisory), (pc.EXIT_CLEAN, [], []))
+
+    def test_enforce_none_never_fails(self):
+        cl = leftover_daemonset(Cluster())
+        cl.helm_exit = 1
+        code, c = check_with(cl, "--enforce", "none")
+        self.assertEqual((code, c.findings, c.unread), (pc.EXIT_CLEAN, [], []))
+        self.assertEqual(len(c.advisory), 2)
+
+    def test_checks_that_leave_out_the_answer_path_never_read_it(self):
+        cl = Cluster()
+        cl.helm_exit = 1  # the answer path's read would fail
+        code, c = check_with(cl, "--checks", ",".join(n for n in pc.CHECK_NAMES if n != "check_answer_path"), "--enforce", "none")
+        self.assertEqual((code, c.unread), (pc.EXIT_CLEAN, []))
+        self.assertFalse([a for a in c.advisory if "check_answer_path" in a])
+
+    def test_a_timeout_that_leaves_an_enforced_check_unrun_still_fails(self):
+        cl = Cluster()
+        c = pc.Check(pc.parse(["--project", "p", "--enforce", "check_answer_path"]), cl)
+
+        def slow():
+            raise pc.TimedOut("deadline")
+
+        c.check_daemonsets = slow
+        self.assertEqual(c.run_all(), pc.EXIT_UNREAD)
+        self.assertTrue(any("check_answer_path" in u for u in c.unread), c.unread)
+
+    def test_a_timeout_counts_as_unread_even_when_nothing_is_enforced(self):
+        # The pre-claim run (--enforce none): a check that could not run must
+        # stop the tick, so the project goes back without a claim.
+        c = pc.Check(pc.parse(["--project", "p", "--checks", "check_daemonsets,check_iam", "--enforce", "none"]), Cluster())
+
+        def check_daemonsets():
+            raise pc.TimedOut("deadline")
+
+        c.check_daemonsets = check_daemonsets
+        self.assertEqual(c.run_all(), pc.EXIT_UNREAD)
+        self.assertTrue(any(u.startswith("timed out (deadline) in check_daemonsets") for u in c.unread), c.unread)
+
+    def test_a_timed_out_check_that_is_not_enforced_keeps_its_findings_advisory(self):
+        c = pc.Check(pc.parse(["--project", "p", "--checks", "check_daemonsets,check_iam", "--enforce", "none"]), Cluster())
+
+        def check_daemonsets():
+            c.findings.append("daemonset default/sniffer: leftover")
+            c.unread.append("pods: half read")
+            raise pc.TimedOut("deadline")
+
+        c.check_daemonsets = check_daemonsets
+        self.assertEqual(c.run_all(), pc.EXIT_UNREAD)
+        self.assertEqual(c.findings, [])
+        self.assertIn("check_daemonsets: daemonset default/sniffer: leftover", c.advisory)
+        self.assertIn("check_daemonsets (unread): pods: half read", c.advisory)
+        self.assertEqual(len(c.unread), 1, c.unread)
+
+    def test_a_timed_out_enforced_check_keeps_its_findings(self):
+        c = pc.Check(pc.parse(["--project", "p", "--checks", "check_answer_path"]), Cluster())
+
+        def check_answer_path():
+            c.findings.append("answer path: moved")
+            raise pc.TimedOut("deadline")
+
+        c.check_answer_path = check_answer_path
+        self.assertEqual(c.run_all(), pc.EXIT_MISMATCH)
+        self.assertEqual((c.findings, c.advisory), (["answer path: moved"], []))
+
+    def test_a_sigterm_right_after_a_check_returns_still_sorts_its_findings(self):
+        # The SIGTERM lands after check_daemonsets returned, before its results
+        # were sorted: main's between-checks path must still make them advisory.
+        c = pc.Check(pc.parse(["--project", "p", "--checks", "check_daemonsets", "--enforce", "none"]), Cluster())
+        c.findings.append("daemonset default/sniffer: leftover")
+        c._sorting = ("check_daemonsets", frozenset(), 0, 0)
+        c.finish_interrupted()
+        self.assertEqual(c.findings, [])
+        self.assertIn("check_daemonsets: daemonset default/sniffer: leftover", c.advisory)
+        c.finish_interrupted()  # nothing left to sort
+        self.assertEqual(c.advisory.count("check_daemonsets: daemonset default/sniffer: leftover"), 1)
+
+    def test_checks_takes_no_none(self):
+        # `--checks none` would run nothing and pass; only --enforce takes it.
+        with self.assertRaises(SystemExit):
+            pc.parse(["--project", "p", "--checks", "none"])
+        self.assertEqual(pc.enforced_checks(pc.parse(["--project", "p", "--enforce", "none"])), frozenset())
+
+    def test_an_unknown_check_name_is_refused(self):
+        with self.assertRaises(SystemExit):
+            pc.parse(["--project", "p", "--checks", "check_answer_paths"])
+        with self.assertRaises(SystemExit):
+            pc.parse(["--project", "p", "--enforce", ""])
+
+    def test_without_the_flags_every_check_counts_and_the_report_is_as_before(self):
+        code, c = check_with(leftover_daemonset(Cluster()))
+        self.assertEqual(code, pc.EXIT_MISMATCH)
+        self.assertEqual(c.advisory, [])
+        report = os.path.join(tempfile.mkdtemp(), "r.json")
+        self.assertEqual(pc.main(["--project", "p", "--report", report], leftover_daemonset(Cluster())), pc.EXIT_MISMATCH)
+        with open(report, encoding="utf-8") as fh:
+            self.assertNotIn("advisory", json.load(fh))
+
+    def test_advisory_lines_are_printed_and_reported(self):
+        report = os.path.join(tempfile.mkdtemp(), "r.json")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = pc.main(["--project", "p", "--report", report, "--enforce", "check_answer_path"], leftover_daemonset(Cluster()))
+        self.assertEqual(code, pc.EXIT_CLEAN)
+        self.assertIn("ADVISORY check_daemonsets: ", out.getvalue())
+        with open(report, encoding="utf-8") as fh:
+            self.assertTrue(json.load(fh)["advisory"])
+
+
 class RealShapesTest(unittest.TestCase):
     def test_an_empty_env_value_the_api_server_drops_is_no_mismatch(self):
         # The manifest keeps value: "" (REPLAY_JOB_PR on a nightly); the API
