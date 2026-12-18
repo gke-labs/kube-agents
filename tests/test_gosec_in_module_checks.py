@@ -57,8 +57,18 @@ _MODULE_CHECKS = {
     "hack/chart-release-size": ("chart-release-size-test.yml", "Test", None),
     "mocks/fleet": ("mock-fleet-test.yml", "Test", None),
 }
-#: How the pin module's own step runs the scanner, with no build step.
-_PIN_MODULE_RUN = re.compile(r"^go run github\.com/securego/gosec/v2/cmd/gosec ")
+#: How the pin module's own step runs the scanner, with no build step: a line
+#: of its script.
+_PIN_MODULE_RUN = re.compile(r"^go run github\.com/securego/gosec/v2/cmd/gosec ", re.MULTILINE)
+#: The pin module's step runs gosec from a short symlink to the module, not the
+#: checkout's own path: go/packages type-checks a file list over 16383 bytes in
+#: separate chunks, and internal/controller's absolute paths on the runner's
+#: long checkout path come to that (#10485). The link points at the module, and
+#: the step runs from it.
+_PIN_MODULE_LINK = re.compile(r'^ln -s "\$GITHUB_WORKSPACE/k8s-operator" "\$link"$', re.MULTILINE)
+_PIN_MODULE_CD = re.compile(r'^cd "\$link"$', re.MULTILINE)
+#: Its output goes through sed, so pipefail keeps gosec's exit status as the step's.
+_PIN_MODULE_PIPEFAIL = re.compile(r"^set -o pipefail$", re.MULTILINE)
 #: The glob a module's own workflow lists, which covers the pin inputs for it.
 _PIN_MODULE_GLOB = f"{_PIN_MODULE}/**"
 _CONTINUE_ON_ERROR = "continue-on-error"
@@ -140,11 +150,9 @@ class GosecInModuleChecksTest(unittest.TestCase):
                 run = str(gosec[0].get("run", ""))
                 if module == _PIN_MODULE:
                     self.assertRegex(run, _PIN_MODULE_RUN, f"{name}: the pin module's step does not `go run` its own gosec")
-                    self.assertEqual(
-                        _PIN_MODULE,
-                        gosec[0].get("working-directory"),
-                        f"{name}: the pin module's step does not run inside {_PIN_MODULE}/",
-                    )
+                    self.assertRegex(run, _PIN_MODULE_LINK, f"{name}: the pin module's step does not link {_PIN_MODULE}/ to a short path (#10485)")
+                    self.assertRegex(run, _PIN_MODULE_CD, f"{name}: the pin module's step does not run from its short link to {_PIN_MODULE}/")
+                    self.assertRegex(run, _PIN_MODULE_PIPEFAIL, f"{name}: the pin module's step pipes gosec without pipefail, so its exit status is lost")
                 else:
                     self.assertRegex(
                         run,
