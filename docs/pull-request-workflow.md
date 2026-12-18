@@ -219,6 +219,21 @@ check runs once, because its failure is a test verdict. A new `docker/setup-buil
 `_EXEMPT_STEPS` with a reason; a retry that changes an input is named in `_RETRY_INPUT_OVERRIDES`. `python3 -m unittest tests.test_docker_build_retry` checks the
 shape.
 
+The agent sandbox, kube-proxy and operator Dockerfiles run their Go module fetches through
+`hack/go_fetch_retry.sh` (`/usr/local/bin/go-fetch-retry` in the image). It runs a fetch again, up
+to three times with a growing pause, when the Go module proxy or checksum database answers with a
+transient `stream error: ... INTERNAL_ERROR`, because Cloud Build and the GHCR publish have no step
+retry (#9932). It changes no verification setting. The sandbox's `yq-builder` stage goes without
+it, because that stage may take no file but its pins (`tests/test_sandbox_yq_from_source.py`), so its
+module proxy fetches stay exposed. `python3 -m unittest tests.test_go_fetch_retry` holds the helper's
+behaviour and checks that every other module fetch in those builds goes through it.
+
+`deploy/docker/Dockerfile` uses the same helper in `watcher-builder` and `a2a-builder`, because a
+failed `RUN` keeps no module and the step retry starts the download again. Each stage downloads its
+modules ahead of the sources and then sets `GOPROXY=off`, so the build and the notices read the
+module cache only; `tests.test_go_fetch_retry` holds the helper and that order in both stages. Its
+`gh-notices` stage goes without the helper, so its module proxy fetches stay exposed.
+
 `docs-deploy.yml` retries its `actions/deploy-pages` step with the same pause and retry steps,
 because the Pages service now and then refuses or times out a deployment that a later attempt
 completes. `python3 -m unittest tests.test_docs_deploy_retry` checks the shape.

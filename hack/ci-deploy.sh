@@ -926,8 +926,9 @@ readonly BUILD_ID_RE='^[0-9a-fA-F-]+$'
 # BUILD_FLIGHTCONTROL_BACKOFF_SECONDS, so the builder has time to recover. A
 # flake dies partway into the build, so three of them add about two builds'
 # time and six minutes of waiting to the smoke.
-# .github/scripts/cloud_build_submit.sh does the flightcontrol half for main's
-# publish, with its own bare-phrase match and one resubmit, and says why.
+# .github/scripts/cloud_build_submit.sh does the same for main's publish: the
+# same pattern, three resubmits and backoff, with the 429's one resubmit kept
+# on a budget of its own.
 readonly BUILD_FLIGHTCONTROL_ERROR="flightcontrol: exceeded retry timeout"
 readonly BUILD_FLIGHTCONTROL_PATTERN="ERROR:.*${BUILD_FLIGHTCONTROL_ERROR}"
 readonly BUILD_FLIGHTCONTROL_MAX_RESUBMITS=3
@@ -3929,6 +3930,10 @@ readonly AGENT_API_CALLS_PER_TURN=4          # Hermes' default api_max_retries (
 readonly AGENT_RATE_LIMIT_FLOOR_MAX_SECONDS=60 # FLOOR_MAX_SECONDS in deploy/docker/patches/rate_limit_backoff_floor.py
 readonly PING_MODEL_LATENCY_ALLOWANCE_SECONDS=60
 readonly CONNECTIVITY_PING_MAX_TIME_SECONDS=$((AGENT_API_CALLS_PER_TURN * (EVAL_LITELLM_NUM_RETRIES + 1) * EVAL_LITELLM_RETRY_AFTER_SECONDS + (AGENT_API_CALLS_PER_TURN - 1) * AGENT_RATE_LIMIT_FLOOR_MAX_SECONDS + PING_MODEL_LATENCY_ALLOWANCE_SECONDS))
+# The connectivity ping is the deploy's own turn, not a person's: the relay
+# mark keeps it out of chatMessagesInboundTotal, so it does not move
+# lastHumanActiveTime (deploy/docker/patches/apply_api_inbound_count.py).
+readonly CONNECTIVITY_PING_RELAY_HEADER="X-Kube-Agents-Relay: ci-deploy"
 CONNECTIVITY_OK="false"
 CONNECTIVITY_GATEWAY_UIDS="$(gateway_pod_uids)"
 CONNECTIVITY_REPLACEMENT_SEEN="false"
@@ -3955,6 +3960,7 @@ for ((attempt = 1; attempt <= CONNECTIVITY_ATTEMPTS; attempt++)); do
   HEALTH_RESP="$(curl -s --max-time "${CONNECTIVITY_PING_MAX_TIME_SECONDS}" -X POST http://localhost:8642/v1/responses \
     -H "Authorization: Bearer ${API_KEY}" \
     -H "Content-Type: application/json" \
+    -H "${CONNECTIVITY_PING_RELAY_HEADER}" \
     -d '{"model": "model-default", "input": "ping"}' || true)"
 
   if [[ "$HEALTH_RESP" == *"output"* || "$HEALTH_RESP" == *"assistant"* || "$HEALTH_RESP" == *"pong"* ]]; then

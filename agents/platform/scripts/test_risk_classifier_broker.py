@@ -418,7 +418,7 @@ class RiskBrokerIntegrationTests(unittest.TestCase):
             broker._git_with(lambda: (), False),
         )
         broker._bind = lambda payload: bound  # type: ignore[method-assign]
-        broker._snapshot_git = lambda b: (vcs_broker.ROLE_MANAGED, b.git)  # type: ignore[method-assign]
+        broker._snapshot_git = lambda b, held_to=None: (vcs_broker.ROLE_MANAGED, b.git)  # type: ignore[method-assign]
         return broker
 
     def test_verb_registration_and_read_only_boundary(self) -> None:

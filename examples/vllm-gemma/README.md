@@ -61,21 +61,21 @@ A working server answers with `"finish_reason": "tool_calls"` and a `kubectl_get
 
 ## Connect kube-agents
 
-Install or upgrade with the `openai_compatible` provider ([Inference gateway: OpenAI-compatible endpoints](https://gke-labs.github.io/kube-agents/concepts/inference-gateway/#openai-compatible-endpoints-self-hosted-or-private)):
+Install or upgrade with the `openai_compatible` provider ([Inference gateway: OpenAI-compatible endpoints](https://kubeagents.dev/concepts/inference-gateway/#openai-compatible-endpoints-self-hosted-or-private)):
 
-| `install.env` key               | Value                                            |
-| ------------------------------- | ------------------------------------------------ |
-| `MODEL_PROVIDER`                | `openai_compatible`                              |
-| `MODEL_DEFAULT_NAME`            | `gemma-4-26b-a4b-it` (the `--served-model-name`) |
-| `OPENAI_COMPATIBLE_API_BASE`    | `http://llm-service.kubeagents-system.svc/v1`    |
-| `OPENAI_COMPATIBLE_TARGET_PORT` | `8000` (the pod port, not the Service port)      |
-| `MODEL_MAX_TOKENS`              | `4096` (the output budget of each request)       |
+| `install.env` key               | Value                                                                        |
+| ------------------------------- | ---------------------------------------------------------------------------- |
+| `MODEL_PROVIDER`                | `openai_compatible`                                                          |
+| `MODEL_DEFAULT_NAME`            | `gemma-4-26b-a4b-it` (the `--served-model-name`)                             |
+| `OPENAI_COMPATIBLE_API_BASE`    | `http://llm-service.kubeagents-system.svc/v1`                                |
+| `OPENAI_COMPATIBLE_TARGET_PORT` | `8000` (the pod port, not the Service port)                                  |
+| `MODEL_MAX_TOKENS`              | `4096` (the output budget of each agent request; worker requests carry none) |
 
 The example runs in the release namespace, so the gateway's egress rule admits every pod in `kubeagents-system` on port 8000. No other pod there listens on that port.
 
 ## Why a 128k context
 
-The agent sends its whole context on every request. On one agent turn through the gateway against this server, the agent made 19 requests that averaged about 25,900 prompt tokens, and 15 of them were between 20,000 and 50,000. A scheduled audit's request can reach about 83,000 tokens. Each request also asks for `MODEL_MAX_TOKENS` of output, and the prompt and the output must fit the window together. A 32k window refuses most agent requests.
+The agent sends its whole context on every request. On one agent turn through the gateway against this server, the agent made 19 requests that averaged about 25,900 prompt tokens, and 15 of them were between 20,000 and 50,000. A scheduled audit's request can reach about 83,000 tokens. Each of the agent's own requests also asks for `MODEL_MAX_TOKENS` of output, and the prompt and the output must fit the window together. A 32k window refuses most agent requests.
 
 ## Choose a size
 

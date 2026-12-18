@@ -39,6 +39,9 @@
 # PlatformAgent's spec.schedules.unattendedWrites carries the requester's user name in
 # setBy, and the web console changes no entry. The operator uses an entry of that list
 # only when it saw the entry arrive while this policy was in the cluster as it ships.
+# And templates/unattended-writes-record-admission-policy.yaml: only the operator's
+# ServiceAccount adds, changes or removes the PlatformAgent's status.unattendedWrites, the
+# operator's record of that list.
 #
 # What the policies do and do not enforce is in the header of
 # templates/agent-rbac-admission-policy.yaml. Read it before relying on them:
@@ -548,8 +551,10 @@ litellm:
   # router_settings.fallbacks entry for every primary alias. A fallback is
   # visible in the x-litellm-attempted-fallbacks response header. The fallback
   # alias carries this reasoning_effort and never the Gemini thinking key, which
-  # the primary aliases keep. Chart-only; the kustomize dev base carries no such
-  # key.
+  # the primary aliases keep. It always serves the primary's model: no value
+  # here renders a fallback to another model, which the agent cannot see, or
+  # to a smaller one, a degraded mode (site: inference-gateway page, "Fallback
+  # alias and parameter dropping"). Chart-only; the kustomize dev base carries no such key.
   fallback:
     modelName: ""
     reasoningEffort: ""
@@ -1809,8 +1814,9 @@ platformAgent:
     # while this key is above 0. Above 0, with
     # INCIDENT_TRIAGE_OPEN_PULL_REQUEST "true", it also has the credential
     # broker keep its listing of the install's open pull requests, which the
-    # count reads, unless CREDENTIAL_PROXY_VCS_PROPOSAL_LISTING in env above
-    # says off. The site's chatops page, "Limiting the open triage pull
+    # count reads and which the broker keeps anyway where its readings sweep
+    # runs (the default), unless CREDENTIAL_PROXY_VCS_PROPOSAL_LISTING in env
+    # above says off. The site's chatops page, "Limiting the open triage pull
     # requests", has the rules.
     incidentMaxOpenPullRequests: 0
     # Eval installs only: true renders KUBEAGENTS_EVAL_RUN_TAGS=1 into
@@ -2379,13 +2385,25 @@ platformAgent:
   # later). An entry set here at a first install is in the list before the
   # operator's first pass, so the operator does not use it: remove it, wait
   # until the BuiltinSchedules condition does not name it and
-  # status.unattendedWrites.settled is true, and set it again.
+  # status.unattendedWrites.settled is true, and set it again. repositories
+  # lists the repositories the schedule's unattended runs reach, each with the
+  # name of its forge, its host and its path. The name is the one in the
+  # rendered PlatformAgent: the name of an entry of integration.forges, or
+  # github where the chart renders the one forge as the github alias (one
+  # plain GitHub forge at github.com; see integration below), whatever name
+  # the values give that forge. An entry with no list reaches no repository.
+  # The list is one value: a
+  # change of an item or of the order of the items is a change of the entry.
   #
   #   schedules:
   #     unattendedWrites:
   #       - name: <built-in AgentSchedule>
   #         families: [proposal]
   #         setBy: admin@example.com
+  #         repositories:
+  #           - forge: github
+  #             host: github.com
+  #             path: <organisation>/<repository>
   #
   # hermesCron: Disabled turns the agent image's Hermes cron off job by job: each
   # job a live built-in AgentSchedule replaces yields to it, and every other
@@ -2504,7 +2522,13 @@ platformAgent:
     # -a2a-session-signing-key, -a2a-cap-signing-key, -a2a-mcp-token, -a2a-inject, -a2a-door,
     # -kube-proxy-tls, -credential-proxy-control or -profile-identities, a
     # name of the form <name>-inference-key-<class> or <name>-bus-run-<run>,
-    # and litellm-caller-keys. Empty, the default,
+    # and litellm-caller-keys. It may name the shared credentials Secret
+    # platform-agent-secrets, but none of these keys of it: API_SERVER_KEY,
+    # SESSION_KV_API_KEY, SESSION_KV_SALT, SANDBOX_SSH_PRIVATE_KEY,
+    # SANDBOX_SSH_PUBLIC_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY,
+    # OPENAI_API_KEY, OPENAI_COMPATIBLE_API_KEY, SLACK_BOT_TOKEN,
+    # SLACK_APP_TOKEN, TEAMS_APP_ID and TEAMS_APP_PASSWORD. The rule reads that
+    # Secret by this name only. Empty, the default,
     # turns on none. An item turns a server on only on a broker image that
     # serves the server it names; the operator mounts the key on each image. In this
     # tree, no code outside the operator, the chart, the tests and the docs
@@ -2724,7 +2748,10 @@ webConsole:
   # creates. The console discards the counted list items; the only names
   # GET /api/environment returns are the install's AgentProfile entries and
   # the kube-agents Helm release, its namespace and the owning Argo CD
-  # Application.
+  # Application. The console also reads its repository list from the
+  # PlatformAgent. With false it cannot, so the chart passes it the list under
+  # platformAgent.integration in one environment variable, and refuses to
+  # render a list over 131000 bytes of JSON, which that variable cannot hold.
   environment:
     enabled: true
   # "Polish with Gemini" in the feedback form: POST /api/assist sends the
@@ -2766,6 +2793,12 @@ webConsole:
   #     - namespace: istio-ingress
   #   # States that the ingress gateway signs every person in. Required.
   #   gatewayAuthenticates: true
+  #   # Optional. Where the page's "Sign out" link goes to end the ingress
+  #   # gateway's session: a path that starts with one slash, or an https URL.
+  #   # A dollar sign is refused, because Kubernetes expands $(NAME) in a
+  #   # container's environment; write it as %24.
+  #   # Unset, the page shows no link; on a port-forward it never does.
+  #   signOutUrl: /oauth2/sign_out
   #   # Optional. The console checks the ingress gateway's signed login token
   #   # on each request to a listed host itself, and refuses a request without
   #   # a valid one. The ingress gateway must pass the token on in the named

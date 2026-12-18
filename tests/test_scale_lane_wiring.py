@@ -17,20 +17,29 @@ way: the metric names, the cap flag and the cap's default, the wording of a
 429, and the memory limit and its GOMEMLIMIT share are each compared with the
 Go source they were copied from; the setup it repeats from baseline.sh is
 compared with baseline.sh, so both start the proxy as the same identity; and
-the workflow must run it in a job of its own, on the smoke profile only, with
-its own artifact, and start on a change to the proxy's code or to the load
+the workflow must run it in a job of its own, on each leg's profile, which
+holds the smoke counts, with its own artifact, and start on a change to the proxy's code or to the load
 generator's (k8s-operator/cmd/kwok-load), which is the sweep's caller unless
 `SATURATION_CALLER` says `kubectl`, or to the fake upstream's
 (k8s-operator/cmd/kwok-fake-upstream), which is behind the proxy when
-`SATURATION_UPSTREAM` says `fake`. That job is a matrix of one leg per
-upstream, on every event, and the workflow is held to it: the legs are the
-script's two upstreams; the one place the upstream is set, from the matrix;
-each leg's artifact, that the names differ, the `kwok` leg's time limit, and
-each limit against the full sweep's estimate; the job's keys; the steps that
-may run on both legs, by name, with every other step, whatever it does, on
-the `kwok` leg alone, and those found by what marks a cluster step among
-them; every mention of the matrix, in any spelling, counted against its
+`SATURATION_UPSTREAM` says `fake`. That job is a matrix of three legs, on
+every event, and the workflow is held to it: the legs in order, each with
+its upstream, one of the script's two, its profile and its reads, the
+third the Secret read behind the fake; the one place each of the three is
+set, from the matrix; each leg's artifact, that the names differ, the `kwok`
+leg's time limit, and each limit against the full sweep's estimate; the
+job's keys; the steps that may run on every leg, by name, with every other
+step, whatever it does, on the `kwok` leg alone, and those found by what
+marks a cluster step among them; every mention of the matrix, in any spelling, counted against its
 dotted references and the one `matrix:` key, and no reference to `strategy`;
+each leg's check name; every step of both jobs, in order: its keys, its
+`if`, `run`, `with` and `env` whole, and its action without the pin; the
+workflow's and each job's `env`, whole; the keys of the
+workflow and of each job, and the baseline job's name; and no
+`continue-on-error` at any depth. Not held there: what GitHub does with
+those keys; a script that itself swallows a failure; the triggers and their
+`paths:` beyond what the tests below name; the values of `permissions` and
+`concurrency`;
 the fork guard on every job; and every action pinned to a commit with its
 version beside it. Not checked: that GitHub evaluates those conditions as
 written, which only a run shows.
@@ -100,6 +109,29 @@ answers are gzip and the listed reads identity; the heading, the passage of the 
 note and the naming of the reads that follow the record's upstream, and what
 the `fake` passage says, with the static transport's idle connections against
 static.go; and that the workflow sets the upstream once, from its matrix.
+For the memory axis, a `fake` sweep on a profile with padded pods: every use
+of the padding function, of the function that makes its text and of the
+profile's payload in the operator's Go sources, counted per file; that the
+fake upstream hands the payload to the generator and holds it to the seeder's
+limit; that the script passes the profile file whole and reads no payload
+itself; that the calibration read behind the fake sends no Accept header, as
+the generator sends none, where the fake keeps a page per Accept header; that
+a `smoke-heavy` pods page is over the proxy's cache entry size even in gzip;
+and that the workflow's sweep does not run it.
+For the Secret read, the one the proxy buffers whole to redact: the reads a
+sweep makes by default and the one place another list comes in, with every
+mention of that setting, of the list and of the read's name in the script's
+code counted; the check of each name, whole, before anything else reads the
+list; every mention, in the operator's Go sources, of the Secrets' payload
+field, of the function that pads a Secret and of a call that generates one,
+counted per file; that the fake upstream hands both profile keys to the
+generator and the seeder refuses both; the path and the resource against the
+fake's and the proxy's; that the proxy redacts unless told not to, that the
+script passes it no flag and refuses the read where the proxy's variable says
+off; the note's sentence on what the cells' answers are, by the reads; the
+fake's profile, whose page stays under what the
+proxy buffers; this page's command; and that the workflow names the reads
+and that profile once each, in its matrix.
 For an interrupted sweep those are: the order the record is owed and settled in; the
 signal traps, and that they are the script's only traps; the `--max-time` on
 every `curl`; the `timeout`, with its length, on every `kubectl` in the
@@ -157,6 +189,176 @@ _GENERATOR_RESULT_FILES = (_LOAD_GENERATOR, _GENERATOR_DIR / "histogram.go")
 _FAKE_UPSTREAM_DIR = _REPO_ROOT / "k8s-operator" / "cmd" / "kwok-fake-upstream"
 _FAKE_UPSTREAM_MAIN = _FAKE_UPSTREAM_DIR / "main.go"
 _SEEDER_DIR = _REPO_ROOT / "k8s-operator" / "cmd" / "kwok-seed"
+#: The memory axis. The operator's module, whose Go sources are searched whole, and the generator's
+#: package, which pads a Pod for the seeder and for the fake upstream.
+_OPERATOR_MODULE = _REPO_ROOT / "k8s-operator"
+_FAKEAPISERVER_DIR = _OPERATOR_MODULE / "pkg" / "fakeapiserver"
+_GO_TEST_SUFFIX = "_test.go"
+#: Every mention of the padding function outside tests, a call or not, per file: defined once, called
+#: by the generator for a fake cluster and by the seeder for the Pods it creates.
+_PADDING_CALL = re.compile(r"\bAddPodPayload\b")
+_PADDING_USES = {
+    "pkg/fakeapiserver/payload.go": 1,
+    "pkg/fakeapiserver/generator.go": 1,
+    "cmd/kwok-seed/main.go": 1,
+}
+#: Every mention of the function that makes the padding's text, a call or not, per file: the one way
+#: a padding value is made, reached from the padding function and from the one that pads a Secret.
+_PADDING_TEXT_CALL = re.compile(r"\bpayloadText\b")
+_PADDING_TEXT_USES = {"pkg/fakeapiserver/payload.go": 4}
+#: The calibration read behind the fake names the header and gives it no value, which is how curl is
+#: told to send none; the generator sets these headers and no other; the fake's page key reads the
+#: header as sent.
+_CALIBRATION_ACCEPT_HEADER = "Accept:"
+_CALIBRATION_ACCEPT_USE = '-H "$FAKE_CALIBRATION_ACCEPT_HEADER"'
+_GENERATOR_HEADER_SET = re.compile(r"req\.Header\.(?:Set|Add)\((?P<name>\w+),")
+_GENERATOR_HEADERS = ["headerUserAgent", "headerAuthorization", "headerAcceptEncoding"]
+#: Every mention of the request's headers in the generator, in any spelling (a name as a string, an
+#: index, an assignment): as many as the headers above, so a write the pattern cannot read fails.
+_GENERATOR_HEADER_MENTION = "req.Header"
+_FAKE_PAGE_KEY_ACCEPT = "r.Header.Get(headerAccept)}, keySeparator)"
+#: Every mention of the payload's field outside tests, per file: the generator's field, test and
+#: argument; the fake upstream's profile field, hand-over and range check; the seeder's profile field
+#: and range check; the seeder's test and argument.
+_PAYLOAD_FIELD = re.compile(r"(?<![A-Za-z])PodPayloadBytes\b")
+_PAYLOAD_FIELD_USES = {
+    "pkg/fakeapiserver/generator.go": 3,
+    "cmd/kwok-fake-upstream/main.go": 6,
+    "cmd/kwok-seed/profile.go": 4,
+    "cmd/kwok-seed/main.go": 2,
+}
+_FAKE_PAYLOAD_HANDOVER = "\tsizes.PodPayloadBytes = p.PodPayloadBytes\n"
+_FAKE_PAYLOAD_BOUND = "sizes.PodPayloadBytes < 0 || sizes.PodPayloadBytes > fakeapiserver.MaxPodPayloadBytes"
+_SEEDER_PAYLOAD_BOUND = "\tmaxPodPayloadBytes = fakeapiserver.MaxPodPayloadBytes\n"
+#: A Go constant written as a shift, `name [type] = 2 << 20`.
+_GO_SHIFT_CONSTANT = r"^\s*{name}(?:\s+\w+)?\s*=\s*(?P<base>\d+)\s*<<\s*(?P<shift>\d+)\s*$"
+_PAYLOAD_KEY = "pod_payload_bytes"
+_HEAVY_PROFILE = "smoke-heavy"
+#: What gzip keeps of the padding at the least: base64 text of hash output carries six bits a byte.
+_GZIP_KEEPS_NUMERATOR, _GZIP_KEEPS_DENOMINATOR = 3, 4
+_RECORD_PROFILE = """jq --arg name "$PROFILE_NAME" '{name: $name} + .' "$PROFILE_FILE\""""
+_MEMORY_AXIS_RUN = "SATURATION_UPSTREAM=fake SATURATION_SWEEP=small tests/scale/kwok/saturation.sh fake-run smoke-heavy\n"
+#: The Secret read. Every mention outside tests, per file, of the Secrets' payload field (the generator's
+#: field and its argument; the fake upstream's profile field, hand-over and range check; the seeder's
+#: profile field and refusal), of the function that pads a Secret, and of the generator's Secret
+#: method, a call or not (declared, served as a kind, named for the fake upstream's page cache). The
+#: last is counted in the generator's package and the kwok commands, the sources that hold a generator:
+#: elsewhere in the module `.Secret` is a field of another type.
+_SECRET_FIELD = re.compile(r"(?<![A-Za-z])SecretPayloadBytes\b")
+_SECRET_FIELD_USES = {
+    "pkg/fakeapiserver/generator.go": 1,
+    "pkg/fakeapiserver/workloads.go": 1,
+    "cmd/kwok-fake-upstream/main.go": 6,
+    "cmd/kwok-seed/profile.go": 3,
+}
+_SECRET_PADDING = re.compile(r"\bsecretPayload\b")
+_SECRET_PADDING_USES = {"pkg/fakeapiserver/payload.go": 1, "pkg/fakeapiserver/workloads.go": 1}
+_SECRET_GENERATED = re.compile(r"(?<!corev1)\.Secret\b|\bSecret\(")
+_SECRET_GENERATED_SOURCES = ("pkg/fakeapiserver/", "cmd/kwok-")
+_SECRET_GENERATED_USES = {
+    "pkg/fakeapiserver/workloads.go": 1,
+    "pkg/fakeapiserver/discovery.go": 1,
+    "cmd/kwok-fake-upstream/pagecache.go": 1,
+}
+_FAKE_SECRET_HANDOVER = "\tsizes.Secrets, sizes.SecretPayloadBytes = p.Secrets, p.SecretPayloadBytes\n"
+_FAKE_SECRET_BOUND = "sizes.SecretPayloadBytes < 0 || sizes.SecretPayloadBytes > fakeapiserver.MaxSecretPayloadBytes"
+#: The seeder's refusals, one per key, and every mention of the message they share: its declaration and the two.
+_SEEDER_SECRET_REFUSALS = (
+    "\tif p.Secrets != 0 {\n\t\treturn fmt.Errorf(fakeOnlyKeyErrFormat, secretsKey, p.Secrets)\n\t}\n",
+    "\tif p.SecretPayloadBytes != 0 {\n\t\treturn fmt.Errorf(fakeOnlyKeyErrFormat, secretPayloadKey, p.SecretPayloadBytes)\n\t}\n",
+)
+_SEEDER_SECRET_MESSAGE = "fakeOnlyKeyErrFormat"
+_SECRET_READ = "secrets"
+_SECRET_PAYLOAD_KEY = "secret_payload_bytes"
+_SECRET_PROFILE = _LANE / "profiles" / "fake" / "smoke-secrets.json"
+_DEFAULT_READS = "pods events nodes"
+_READS_SETTING = "SATURATION_READS"
+_READS_DEFAULTED = "${SATURATION_READS:-$DEFAULT_READ_NAMES}"
+#: The check of the reads, whole: the value as one string first, then each name one of the paths', and
+#: the Secret read behind the fake upstream, with a proxy that redacts, on a profile that has Secrets.
+_READS_CHECK = (
+    '\n[[ "$READ_NAMES" =~ $READ_NAMES_PATTERN ]] || die "SATURATION_READS must be read names separated by spaces,'
+    ' of: $DEFAULT_READ_NAMES $FAKE_ONLY_READ"\n'
+    'read -ra READ_LIST <<<"$READ_NAMES"\n'
+    '[ "${#READ_LIST[@]}" -gt 0 ] || die "SATURATION_READS names no read"\n'
+    'REDACT_SETTING="${!PROXY_REDACT_ENV:-}"\n'
+    'for value in "${READ_LIST[@]}"; do\n'
+    '  [ -n "${READ_PATHS[$value]:-}" ] || die "read \'$value\' in SATURATION_READS is not one of:'
+    ' $DEFAULT_READ_NAMES $FAKE_ONLY_READ"\n'
+    '  [ "$value" = "$FAKE_ONLY_READ" ] || continue\n'
+    '  if [[ "${REDACT_SETTING,,}" =~ $PROXY_REDACT_OFF_PATTERN ]]; then\n'
+    '    die "the $FAKE_ONLY_READ read measures the proxy\'s Secret redaction, and $PROXY_REDACT_ENV=$REDACT_SETTING in this'
+    ' environment turns it off in the proxy started here; unset it"\n'
+    "  fi\n"
+    '  [ "$SATURATION_UPSTREAM" = "$UPSTREAM_FAKE" ] || die "the $FAKE_ONLY_READ read needs the $UPSTREAM_FAKE upstream: '
+    'the seeder creates no Secrets in a kwok cluster"\n'
+    """  jq -e --arg key "$FAKE_ONLY_READ" '.[$key] | type == "number" and . > 0 and . == floor' "$PROFILE_FILE" >/dev/null \\\n"""
+    """    || die "the $FAKE_ONLY_READ read needs a profile that sets '$FAKE_ONLY_READ' above zero, and $PROFILE_FILE does not;"""
+    ' $PROFILES_DIR/fake/ has one"\n'
+    "done\n"
+)
+#: Every mention of each name in the script's code: the setting (its default and three messages), the
+#: value (its definition, its check and the split), the split's array (made, counted, checked, and the
+#: four readers of the reads), the Secret read's name, the pattern the value must match, the proxy's
+#: redaction variable with its off values and what this environment holds, and the word itself.
+_READS_MENTIONS = {
+    r"SATURATION_READS": 4,
+    r"(?<![A-Z_])READ_NAMES\b": 3,
+    r"\bREAD_LIST\b": 7,
+    r"\bFAKE_ONLY_READ\b": 10,
+    r"\bREAD_NAMES_PATTERN\b": 2,
+    r"\bPROXY_REDACT_ENV\b": 3,
+    r"\bPROXY_REDACT_OFF_PATTERN\b": 2,
+    r"\bREDACT_SETTING\b": 3,
+    r"(?i)redact": 13,
+    _SECRET_READ: 3,
+}
+#: The four readers of the reads, each over the checked array, quoted: the calibration, a CLI caller,
+#: the generator's paths and the line that logs them.
+_READS_READERS = (
+    '  for name in "${READ_LIST[@]}"; do\n',
+    '    for read_name in "${READ_LIST[@]}"; do\n',
+    '  for read_name in "${READ_LIST[@]}"; do arguments+=(--path "$(page_path "$read_name")"); done\n',
+    '$(for read_name in "${READ_LIST[@]}"; do read_path "$read_name" "<caller>"; done',
+)
+#: A value the check must refuse whole, before the split: a second line, a tab, a glob, a subscript.
+_READS_REFUSED = ("pods\nsecrets", "pods\tevents", "*", "pods]", "Pods", "x1", "")
+_READS_ACCEPTED = ("pods", "pods events nodes", " pods  secrets ")
+#: How the proxy reads its redaction variable: the values of each branch of envBoolOrDefault.
+#: A pattern of the script ends at the end of the value; every `case` line of a Go switch, read or not.
+_BASH_END_ANCHOR = "$"
+_GO_CASE_LINE = re.compile(r"^\s*case\b", re.MULTILINE)
+_GO_ENV_BOOL = re.compile(r'\tcase (?P<values>"[^"\\\n]*"(?:, "[^"\\\n]*")*):\n\t\treturn (?P<result>true|false)\n')
+_ENV_BOOL_FUNCTION = re.compile(r"^func envBoolOrDefault\(.*?^\}\n", re.MULTILINE | re.DOTALL)
+#: The note's sentence on what the cells' answers are, one per kind of sweep: no Secret read (the
+#: sentence the table always had), Secret reads alone, both.
+_ANSWERS_DEFAULT = (
+    "The answers in the cells are gzip, since the generator asks for it and reads the bytes without inflating them,"
+    " which `MiB on the wire per 2xx` shows; the sizes of the reads listed below this note are of identity bytes."
+)
+_ANSWERS = (
+    "    def secret_reads: [.sweep.reads[] | select(.name == $secret_read)] | length;\n"
+    "    def answers: if secret_reads == 0\n"
+    '      then "' + _ANSWERS_DEFAULT + '"\n'
+    "      elif secret_reads == (.sweep.reads | length)\n"
+    '      then "The answers in the cells are identity bytes: the proxy re-encodes a Secret answer after redacting it and'
+    " sends it uncompressed, whatever the generator asks for, so `MiB on the wire per 2xx` is the size of the redacted"
+    ' page; the sizes of the reads listed below this note are of identity bytes too."\n'
+    '      else "The answers in the cells are gzip, since the generator asks for it and reads the bytes without inflating'
+    " them, except those of the `\\($secret_read)` read, which are identity bytes: the proxy re-encodes a Secret answer"
+    " after redacting it and sends it uncompressed. `MiB on the wire per 2xx` averages both kinds; the sizes of the reads"
+    ' listed below this note are of identity bytes." end;\n'
+)
+_ANSWERS_USE = "say which of them used the machine. \\(answers) The `upstream 429` column should be 0"
+_ANSWERS_ARGUMENT = '    --arg secret_read "$FAKE_ONLY_READ" \\\n'
+_SECRET_RUN = (
+    "SATURATION_UPSTREAM=fake SATURATION_SWEEP=small SATURATION_READS=secrets \\\n"
+    "  tests/scale/kwok/saturation.sh fake-run fake/smoke-secrets\n"
+)
+#: The proxy redacts unless its flag or its variable says otherwise: the script passes no flag, and
+#: refuses the Secret read where the variable is set to off.
+_PROXY_REDACTION_DEFAULT = 'fs.BoolVar(&cfg.redactSecrets, "redact-secrets", envBoolOrDefault(redactSecretsEnv, true),'
+_PROXY_REDACTION_WORD = "redact"
 _KUBE_PROXY_MANIFESTS = _REPO_ROOT / "k8s-operator" / "internal" / "controller" / "kube_proxy_manifests.go"
 
 #: `readonly NAME="value"` lines of the script, the only form its constants take.
@@ -177,33 +379,97 @@ _PROXY_CODE_PATHS = ("k8s-api-proxy/pkg/**", "k8s-api-proxy/cmd/**", "k8s-api-pr
 _GENERATOR_CODE_PATH = "k8s-operator/cmd/kwok-load/**"
 #: The fake upstream's code: behind the proxy in a `fake` sweep, so a change to it starts the lane too.
 _FAKE_UPSTREAM_CODE_PATH = "k8s-operator/cmd/kwok-fake-upstream/**"
-#: The sweep job's matrix: one leg per upstream, each with the keys below, and
-#: the expressions that read them. A leg's budget is at least this many times
+#: The sweep job's matrix: three legs, each with the keys below, and the
+#: expressions that read them. A leg's budget is at least this many times
 #: the estimate the script prints for the full sweep.
-_LEG_KEYS = ("upstream", "name", "timeout_minutes", "artifact")
+_LEG_KEYS = ("upstream", "name", "timeout_minutes", "artifact", "profile", "reads")
 _LEG_NAME = "${{ matrix.name }}"
 _LEG_TIMEOUT = "${{ matrix.timeout_minutes }}"
 _LEG_UPSTREAM = "${{ matrix.upstream }}"
+_LEG_PROFILE = "${{ matrix.profile }}"
+_LEG_READS = "${{ matrix.reads }}"
 _LEG_ARTIFACT_NAME = "${{ matrix.artifact }}-${{ steps.sweep.outputs.sweep || 'unresolved' }}-${{ github.run_id }}"
 _KWOK_LEG_TIMEOUT_MINUTES = 60
 _KWOK_LEG_ARTIFACT = "scale-saturation"
 _FAKE_LEG_ARTIFACT = "scale-saturation-fake"
+_REDACTION_LEG_ARTIFACT = "scale-saturation-secrets"
+#: The legs in the matrix's order, by artifact: the check's name, the upstream, the profile as the
+#: script is handed it, and the reads. The first two are what they were before the matrix chose
+#: either; the third is the Secret read, behind the fake upstream on the fake's profile. The name is
+#: the leg's check on a pull request, which other tooling may key on.
+_LEGS = {
+    _KWOK_LEG_ARTIFACT: (
+        "Seed a smoke KWOK cluster and sweep the proxy's in-flight cap",
+        "kwok",
+        _SWEEP_PROFILE,
+        _DEFAULT_READS,
+    ),
+    _FAKE_LEG_ARTIFACT: (
+        "Sweep the proxy's in-flight cap behind a fake upstream",
+        "fake",
+        _SWEEP_PROFILE,
+        _DEFAULT_READS,
+    ),
+    _REDACTION_LEG_ARTIFACT: (
+        "Sweep the proxy's in-flight cap with Secret lists behind a fake upstream",
+        "fake",
+        _SECRET_PROFILE.relative_to(_LANE / "profiles").with_suffix("").as_posix(),
+        _SECRET_READ,
+    ),
+}
+#: The step that resolves the event's sweep, whole: its variables and its script, which branch on the
+#: event alone and read the leg's profile only to check that its file exists and to print it.
+_RESOLVE_SWEEP_ENV = (
+    "EVENT_NAME",
+    "PULL_REQUEST_SWEEP",
+    "PULL_REQUEST_LIMIT_MODE",
+    "FULL_SWEEP",
+    "FULL_LIMIT_MODE",
+    "PULL_REQUEST_CALLER",
+    "FULL_CALLER",
+)
+_RESOLVE_SWEEP_RUN = (
+    'case "$EVENT_NAME" in\n'
+    '  pull_request) sweep="$PULL_REQUEST_SWEEP"; limit_mode="$PULL_REQUEST_LIMIT_MODE"; caller="$PULL_REQUEST_CALLER" ;;\n'
+    '  *) sweep="$FULL_SWEEP"; limit_mode="$FULL_LIMIT_MODE"; caller="$FULL_CALLER" ;;\n'
+    "esac\n"
+    'if [ ! -f "${PROFILE_DIR}/${PROFILE}.json" ]; then\n'
+    '  echo "::error::No profile file ${PROFILE_DIR}/${PROFILE}.json."\n'
+    "  exit 1\n"
+    "fi\n"
+    'echo "Sweep: ${sweep}; memory limit mode: ${limit_mode}; caller: ${caller}; profile: ${PROFILE}"\n'
+    "{\n"
+    '  echo "sweep=${sweep}"\n'
+    '  echo "limit_mode=${limit_mode}"\n'
+    '  echo "caller=${caller}"\n'
+    '} >> "$GITHUB_OUTPUT"\n'
+)
+#: The job's profile variable by name in a step, in any of its shell spellings, and how often each
+#: step of the sweep job may hold it: the check and the print above, the seeder's file, the script's
+#: argument. The `env` context, which GitHub reads without regard to case, reads it nowhere.
+_PROFILE_VARIABLE = re.compile(r"(?<![A-Za-z0-9_])PROFILE(?![A-Za-z0-9_])")
+_PROFILE_VARIABLE_USES = {"Resolve the sweep": 3, "Seed the cluster": 1, "Sweep the proxy's in-flight cap": 1}
+_PROFILE_CONTEXT_READ = re.compile(r"\benv\s*(?:\.\s*|\[\s*['\"])profile\b", re.IGNORECASE)
+#: Every mention of the Secret read's name in the workflow's code, in any case: the third leg's reads,
+#: its profile and its artifact. A `secrets.` context would be one more.
+_WORKFLOW_READ_NAME_MENTIONS = 3
 _LEG_BUDGET_FACTOR = 2
 _SECONDS_PER_MINUTE = 60
-_MATRIX_REFERENCE = re.compile(r"\bmatrix\.(?P<key>\w+)")
+#: Without regard to case, as GitHub reads a context and its properties: `Matrix.Upstream` is a reference.
+_MATRIX_REFERENCE = re.compile(r"\bmatrix\.(?P<key>\w+)", re.IGNORECASE)
 #: The word in any spelling (`matrix['upstream']`, `toJSON(matrix)`): the dotted references and the one `matrix:` key.
-_MATRIX_WORD = re.compile(r"\bmatrix\b")
+_MATRIX_WORD = re.compile(r"\bmatrix\b", re.IGNORECASE)
 _MATRIX_KEYS = 1
 #: The word in any spelling (`strategy['job-index']`, `toJSON(strategy)`): the one `strategy:` key,
 #: and no read of the context.
-_STRATEGY_WORD = re.compile(r"\bstrategy\b")
+_STRATEGY_WORD = re.compile(r"\bstrategy\b", re.IGNORECASE)
 _STRATEGY_KEYS = 1
 _SWEEP_JOB_KEYS = ("env", "if", "name", "runs-on", "steps", "strategy", "timeout-minutes")
 _UPSTREAM_ENV = "SATURATION_UPSTREAM"
-#: The steps of the sweep job that may run on both legs, by name. Every other
+#: The steps of the sweep job that may run on every leg, by name. Every other
 #: step, whatever it does, runs on the `kwok` leg alone: a new step is a
 #: cluster step until it is listed here.
-_BOTH_LEG_STEPS = (
+_ALL_LEG_STEPS = (
     "Checkout code",
     "Resolve the sweep",
     "Set up Go",
@@ -229,6 +495,168 @@ _ALWAYS = "always()"
 _FORK_GUARD = "github.repository == 'gke-labs/kube-agents'"
 _USES_LINE = re.compile(r"^\s*(?:- )?uses:.*$", re.MULTILINE)
 _PINNED_USES = re.compile(r"^\s*(?:- )?uses: [\w./-]+@[0-9a-f]{40} # v\d+\.\d+\.\d+$")
+#: The workflow's keys (PyYAML reads the bare `on:` as the boolean True) and the baseline job's, as
+#: the sweep job's are held above: a `defaults:` or a `container:` at either level fails.
+_WORKFLOW_KEYS = {"name", True, "concurrency", "permissions", "env", "jobs"}
+_BASELINE_JOB_KEYS = ("env", "if", "name", "runs-on", "steps", "timeout-minutes")
+_BASELINE_JOB_NAME = "Seed a KWOK cluster and measure the watcher and the proxy"
+#: Every `env` outside a step, whole: a variable added there reaches the scripts, which read their
+#: settings from the environment (`SATURATION_CAPS`, `SATURATION_CELL_SECONDS`), and a value changed
+#: moves the cluster's name, the profiles' directory or the directory the artifact is uploaded from.
+_WORKFLOW_ENV = {"SEGMENT_DOWNLOAD_TIMEOUT_MINS": "1"}
+_JOB_ENV = {
+    _BASELINE_JOB: {
+        "CLUSTER_NAME": "scale",
+        "PROFILE_DIR": "tests/scale/kwok/profiles",
+        "BASELINE_OUT_DIR": "tests/scale/kwok/results",
+    },
+    _SWEEP_JOB: {
+        "CLUSTER_NAME": "saturation",
+        "PROFILE_DIR": "tests/scale/kwok/profiles",
+        "PROFILE": _LEG_PROFILE,
+        "SATURATION_OUT_DIR": "tests/scale/kwok/results",
+    },
+}
+#: The `env` of the steps, whole: the event each resolving step branches on and what each branch
+#: yields, the profile the baseline's steps are handed, and the sweep's settings.
+_EVENT_NAME = "${{ github.event_name }}"
+_RESOLVE_PROFILE_ENV = {
+    "EVENT_NAME": _EVENT_NAME,
+    "INPUT_PROFILE": "${{ inputs.profile }}",
+    "SCHEDULE_PROFILE": "large-cluster",
+    "PULL_REQUEST_PROFILE": "smoke",
+}
+_BASELINE_PROFILE_ENV = {"PROFILE": "${{ steps.profile.outputs.profile }}"}
+_RESOLVE_SWEEP_ENV_HELD = {
+    "EVENT_NAME": _EVENT_NAME,
+    "PULL_REQUEST_SWEEP": "small",
+    "PULL_REQUEST_LIMIT_MODE": "cgroup",
+    "FULL_SWEEP": "full",
+    "FULL_LIMIT_MODE": "auto",
+    "PULL_REQUEST_CALLER": "generator",
+    "FULL_CALLER": "generator",
+}
+_SWEEP_STEP_ENV = {
+    "SATURATION_SWEEP": "${{ steps.sweep.outputs.sweep }}",
+    "SATURATION_MEMORY_LIMIT_MODE": "${{ steps.sweep.outputs.limit_mode }}",
+    "SATURATION_CALLER": "${{ steps.sweep.outputs.caller }}",
+    _UPSTREAM_ENV: _LEG_UPSTREAM,
+    _READS_SETTING: _LEG_READS,
+}
+#: What the steps run, whole: a `|| true`, a `set +e` or another command in any of them fails.
+_RUN_PINS = 'echo "key=${RUNNER_OS}-$(./tests/scale/kwok/kwok-cluster.sh pins)" >> "$GITHUB_OUTPUT"'
+_RUN_INSTALL = "./tests/scale/kwok/kwok-cluster.sh install-tools"
+_RUN_UP = './tests/scale/kwok/kwok-cluster.sh up "$CLUSTER_NAME"'
+_RUN_DOWN = './tests/scale/kwok/kwok-cluster.sh down "$CLUSTER_NAME"'
+_RUN_SEED = """\
+kubeconfig="$(./tests/scale/kwok/kwok-cluster.sh kubeconfig "$CLUSTER_NAME")"
+cd k8s-operator
+go run ./cmd/kwok-seed \\
+  --profile "${GITHUB_WORKSPACE}/${PROFILE_DIR}/${PROFILE}.json" \\
+  --kubeconfig "$kubeconfig" \\
+  --summary-out "${RUNNER_TEMP}/seed.json"
+"""
+_RUN_BASELINE = """\
+BASELINE_SEED_SUMMARY="${RUNNER_TEMP}/seed.json" \\
+  ./tests/scale/kwok/baseline.sh "$CLUSTER_NAME" "$PROFILE"
+"""
+_RUN_SWEEP = 'exec ./tests/scale/kwok/saturation.sh "$CLUSTER_NAME" "$PROFILE"'
+_RESOLVE_PROFILE_RUN = """\
+case "$EVENT_NAME" in
+  schedule) profile="$SCHEDULE_PROFILE" ;;
+  workflow_dispatch) profile="$INPUT_PROFILE" ;;
+  *) profile="$PULL_REQUEST_PROFILE" ;;
+esac
+if [ ! -f "${PROFILE_DIR}/${profile}.json" ]; then
+  echo "::error::No profile file ${PROFILE_DIR}/${profile}.json for event ${EVENT_NAME}."
+  exit 1
+fi
+echo "Profile: ${profile}"
+echo "profile=${profile}" >> "$GITHUB_OUTPUT"
+"""
+#: What the actions are handed, whole. An upload that finds no file is an error: the record is the
+#: lane's one product.
+_WITH_GO = {
+    "go-version-file": "k8s-operator/go.mod",
+    "cache": True,
+    "cache-dependency-path": "k8s-operator/go.sum\nk8s-api-proxy/go.sum\n",
+}
+_WITH_KWOK_CACHE = {"path": "~/.kwok/cache", "key": "${{ steps.pins.outputs.key }}"}
+_WITH_BASELINE_UPLOAD = {
+    "name": "scale-baseline-${{ steps.profile.outputs.profile || 'unresolved' }}-${{ github.run_id }}",
+    "path": "${{ env.BASELINE_OUT_DIR }}",
+    "if-no-files-found": "error",
+    "retention-days": 30,
+}
+_WITH_SWEEP_UPLOAD = {
+    "name": _LEG_ARTIFACT_NAME,
+    "path": "${{ env.SATURATION_OUT_DIR }}",
+    "if-no-files-found": "error",
+    "retention-days": 30,
+}
+_ON_KWOK_LEG = _KWOK_LEG_ONLY.format(kwok="kwok")
+_SAVE_CACHE_IF = "github.event_name == 'schedule' && steps.kwok-cache.outputs.cache-hit != 'true'"
+#: The separator of an action and its pin, and the key `_held_step` reads in part.
+_PIN_SEPARATOR = "@"
+_STEP_USES = "uses"
+#: Every step of both jobs, in order, as `_held_step` reads it: every key it has and no other, with
+#: `if`, `run`, `with`, `env`, `id` and `name` whole, and `uses` without its pin (which a version
+#: bump moves and another test holds). So a variable given another value, a
+#: key nobody listed (`shell`, `working-directory`, `timeout-minutes`, `continue-on-error`), an `if`
+#: added or reworded (any status function drops the implicit `success()`), a command that swallows
+#: its exit code and an upload that tolerates an empty directory each fail.
+_STEPS = {
+    _BASELINE_JOB: [
+        {"name": "Checkout code", "uses": "actions/checkout"},
+        {
+            "name": "Resolve the profile",
+            "id": "profile",
+            "env": _RESOLVE_PROFILE_ENV,
+            "run": _RESOLVE_PROFILE_RUN,
+        },
+        {"name": "Set up Go", "uses": "actions/setup-go", "with": _WITH_GO},
+        {"name": "Read the kwok pins for the cache key", "id": "pins", "run": _RUN_PINS},
+        {
+            "name": "Restore the kwokctl download cache",
+            "id": "kwok-cache",
+            "uses": "actions/cache/restore",
+            "with": _WITH_KWOK_CACHE,
+        },
+        {"name": "Install kwokctl and kwok", "run": _RUN_INSTALL},
+        {"name": "Create the cluster", "run": _RUN_UP},
+        {
+            "name": "Save the kwokctl download cache",
+            "if": _SAVE_CACHE_IF,
+            "uses": "actions/cache/save",
+            "with": _WITH_KWOK_CACHE,
+        },
+        {"name": "Seed the cluster", "env": _BASELINE_PROFILE_ENV, "run": _RUN_SEED},
+        {"name": "Measure the watcher and the proxy", "env": _BASELINE_PROFILE_ENV, "run": _RUN_BASELINE},
+        {"name": "Upload the baseline", "if": _ALWAYS, "uses": "actions/upload-artifact", "with": _WITH_BASELINE_UPLOAD},
+        {"name": "Delete the cluster", "if": _ALWAYS, "run": _RUN_DOWN},
+    ],
+    _SWEEP_JOB: [
+        {"name": "Checkout code", "uses": "actions/checkout"},
+        {"name": "Resolve the sweep", "id": "sweep", "env": _RESOLVE_SWEEP_ENV_HELD, "run": _RESOLVE_SWEEP_RUN},
+        {"name": "Set up Go", "uses": "actions/setup-go", "with": _WITH_GO},
+        {"name": "Read the kwok pins for the cache key", "id": "pins", "if": _ON_KWOK_LEG, "run": _RUN_PINS},
+        {
+            "name": "Restore the kwokctl download cache",
+            "if": _ON_KWOK_LEG,
+            "uses": "actions/cache/restore",
+            "with": _WITH_KWOK_CACHE,
+        },
+        {"name": "Install kwokctl and kwok", "if": _ON_KWOK_LEG, "run": _RUN_INSTALL},
+        {"name": "Create the cluster", "if": _ON_KWOK_LEG, "run": _RUN_UP},
+        {"name": "Seed the cluster", "if": _ON_KWOK_LEG, "run": _RUN_SEED},
+        {"name": "Sweep the proxy's in-flight cap", "env": _SWEEP_STEP_ENV, "run": _RUN_SWEEP},
+        {"name": "Upload the sweep", "if": _ALWAYS, "uses": "actions/upload-artifact", "with": _WITH_SWEEP_UPLOAD},
+        {"name": "Delete the cluster", "if": _KWOK_LEG_ONLY_ALWAYS.format(kwok="kwok"), "run": _RUN_DOWN},
+    ],
+}
+#: The key that turns a failed step or job green, which nothing in the lane may carry at any depth,
+#: whatever its value.
+_CONTINUE_ON_ERROR = "continue-on-error"
 #: What saturation.sh repeats from baseline.sh: the proxy's identity and RBAC,
 #: its certificate, the caller's kubeconfig and the paths it probes.
 _SHARED_WITH_BASELINE = (
@@ -417,7 +845,7 @@ _GENERATOR_BIN_NAMED = (
 _GENERATOR_ARGUMENTS = (
     '  local -a arguments=(--base-url "$PROXY_BASE_URL" --ca-file "$PROXY_CERT" --workers "$workers"'
     ' --duration "${SATURATION_CELL_SECONDS}s")\n'
-    '  for read_name in $READ_NAMES; do arguments+=(--path "$(page_path "$read_name")"); done\n'
+    '  for read_name in "${READ_LIST[@]}"; do arguments+=(--path "$(page_path "$read_name")"); done\n'
     '  if [ "$SATURATION_DISTINCT_REQUESTS" -eq 1 ]; then arguments+=(--distinct-query "$DISTINCT_SELECTOR_PREFIX"); fi\n'
 )
 _GENERATOR_CALL = (
@@ -608,7 +1036,7 @@ _WARMUP_CALLS = (
 _CALIBRATION_READ_FUNCTION = "calibration_read"
 _CALIBRATION_READ_BODY = (
     "  " + _UPSTREAM_IS_FAKE
-    + '    curl -fsS --max-time "$FAKE_READ_TIMEOUT_SECONDS" --cacert "$PROXY_CERT" "$PROXY_BASE_URL$1" 2>"$2"\n'
+    + '    curl -fsS --max-time "$FAKE_READ_TIMEOUT_SECONDS" --cacert "$PROXY_CERT" -H "$FAKE_CALIBRATION_ACCEPT_HEADER" "$PROXY_BASE_URL$1" 2>"$2"\n'
     "  else\n"
     '    timeout -k "$CALLER_KILL_AFTER_SECONDS" "$SATURATION_CELL_SECONDS" \\\n'
     '      kubectl --kubeconfig "$CALLER_KUBECONFIG" --context "$PROXY_CONTEXT" get --raw "$1" 2>"$2"\n'
@@ -685,14 +1113,17 @@ _UPSTREAM_REFUSAL_END = '"\nfi\n'
 _UPSTREAM_TOP_LEVEL_SITES = (_UPSTREAM_SITE_REFUSAL, _UPSTREAM_SITE_COORDINATES, _UPSTREAM_SITE_START, _UPSTREAM_SITE_IDENTITY)
 _UPSTREAM_FUNCTION_SITES = (_WARMUP_FUNCTION, _CALIBRATION_READ_FUNCTION)
 #: The setting's other uses, with how often each stands in the code: its default, its check, two
-#: messages, and the value handed to the jq that builds a row and to the one that builds the record.
+#: messages, what the Secret read asks of it, and the value handed to the jq that builds a row and to the one that builds the record.
 _UPSTREAM_OTHER_USES = {
     'readonly SATURATION_UPSTREAM="${SATURATION_UPSTREAM:-$UPSTREAM_KWOK}"\n': 1,
     'case "$SATURATION_UPSTREAM" in\n  "$UPSTREAM_KWOK"|"$UPSTREAM_FAKE") ;;\n': 1,
     '  *) die "SATURATION_UPSTREAM=$SATURATION_UPSTREAM must be $UPSTREAM_KWOK or $UPSTREAM_FAKE" ;;\n': 1,
     'log "upstream: $SATURATION_UPSTREAM"\n': 1,
+    '  [ "$SATURATION_UPSTREAM" = "$UPSTREAM_FAKE" ] || die "the $FAKE_ONLY_READ read needs': 1,
     '--arg upstream "$SATURATION_UPSTREAM" --arg fake_upstream "$UPSTREAM_FAKE" ': 2,
 }
+#: The check of the upstream's value, which the check of the reads follows: the Secret read asks for one.
+_UPSTREAM_OTHER_USES_CHECK = 'case "$SATURATION_UPSTREAM" in\n  "$UPSTREAM_KWOK"|"$UPSTREAM_FAKE") ;;\n'
 #: What only a `kwok` sweep sets. Under `set -u` a `fake` sweep that read one would end there, so every
 #: place the code holds one is in a branch a `fake` sweep does not take, or in `kc_admin`, which it never calls.
 _KWOK_ONLY_VARIABLES = ("KC", "CA", "SERVER", "CTX", "PROXY_TOKEN_FILE")
@@ -868,8 +1299,7 @@ _FAKE_PASSAGE_SAYS = (
     " `errors and non-2xx` is 0",
     "where the host was busy the machine was the limit",
     "The three CPU columns, of the proxy, the fake and the generator, say which of them used the machine",
-    "The answers in the cells are gzip, since the generator asks for it and reads the bytes without inflating them",
-    "the sizes of the reads listed below this note are of identity bytes",
+    "\\(answers)",
     "Do not compare a row here with a row of a sweep against a kwok cluster",
     "the pages are synthetic",
     "no credentials, token refresh or RBAC",
@@ -1021,6 +1451,31 @@ def _go_int_constant(path: pathlib.Path, name: str) -> int:
     if match is None:
         raise AssertionError(f"{path.relative_to(_REPO_ROOT)} no longer declares {name} as an integer")
     return int(match.group(1))
+
+
+def _go_shift_constant(path: pathlib.Path, name: str) -> int:
+    """The value of `name = 2 << 20`, with or without a type, in a Go const block."""
+    match = re.search(_GO_SHIFT_CONSTANT.format(name=re.escape(name)), path.read_text(), re.MULTILINE)
+    if match is None:
+        raise AssertionError(f"{path.relative_to(_REPO_ROOT)} no longer declares {name} as a shift")
+    return int(match.group("base")) << int(match.group("shift"))
+
+
+def _go_code(path: pathlib.Path) -> str:
+    """A Go source without its comment lines; a comment after code on a line stays."""
+    return "".join(line for line in path.read_text().splitlines(keepends=True) if not line.lstrip().startswith("//"))
+
+
+def _go_uses(pattern: re.Pattern) -> dict:
+    """How often `pattern` matches in each Go source of the operator's module, tests and comment lines left out."""
+    uses = {}
+    for path in sorted(_OPERATOR_MODULE.rglob("*.go")):
+        if path.name.endswith(_GO_TEST_SUFFIX):
+            continue
+        count = len(pattern.findall(_go_code(path)))
+        if count:
+            uses[path.relative_to(_OPERATOR_MODULE).as_posix()] = count
+    return uses
 
 
 def _classifier_branches(text: str) -> list:
@@ -1300,6 +1755,24 @@ def _workflow() -> dict:
     return yaml.safe_load(_WORKFLOW.read_text())
 
 
+def _count_key(node, key: str) -> int:
+    """How many mappings under `node` carry `key`, at any depth, without regard to the key's case."""
+    if isinstance(node, dict):
+        own = sum(1 for name in node if isinstance(name, str) and name.lower() == key)
+        return own + sum(_count_key(value, key) for value in node.values())
+    if isinstance(node, list):
+        return sum(_count_key(value, key) for value in node)
+    return 0
+
+
+def _held_step(step: dict) -> dict:
+    """A step as `_STEPS` holds it: whole, but for the action's pin."""
+    held = dict(step)
+    if isinstance(held.get(_STEP_USES), str):
+        held[_STEP_USES] = held[_STEP_USES].split(_PIN_SEPARATOR)[0]
+    return held
+
+
 def _runs(job: dict) -> list:
     return [step.get("run", "") for step in job["steps"]]
 
@@ -1394,7 +1867,7 @@ class SaturationWiringTest(unittest.TestCase):
         """One invocation is one request: a core collection path, at the page size the CLI reads at."""
         text = _SATURATION.read_text()
         paths = {m.group("name"): m.group("path") for m in _READ_PATH.finditer(text)}
-        self.assertEqual(sorted(paths), sorted(self.script["READ_NAMES"].split()))
+        self.assertEqual(sorted(paths), sorted(self.script["DEFAULT_READ_NAMES"].split() + [self.script["FAKE_ONLY_READ"]]))
         for name, path in paths.items():
             with self.subTest(name=name):
                 self.assertEqual(path, f"/api/v1/{name}")
@@ -1943,7 +2416,7 @@ class SaturationWiringTest(unittest.TestCase):
         prefix = self.script["DISTINCT_SELECTOR_PREFIX"]
         paths = {m.group("name"): m.group("path") for m in _READ_PATH.finditer(text)}
         index = 7
-        for name in self.script["READ_NAMES"].split():
+        for name in sorted(paths):
             with self.subTest(read=name):
                 page = f'{paths[name]}?limit={self.script["PAGE_LIMIT"]}'
                 cli = f"{page}&{prefix}{index}"
@@ -2202,6 +2675,192 @@ class SaturationWiringTest(unittest.TestCase):
         ports = [_DEFAULT_PORT.search(self.script[name]).group("port") for name in _DEFAULT_PORTS]
         self.assertEqual(len(set(ports)), len(_DEFAULT_PORTS), f"two of the default ports are one: {ports}")
 
+    def test_memory_axis_pads_pods_in_one_place_and_the_sweep_takes_the_profile_whole(self):
+        """A `fake` sweep on a profile with padded pods is the memory axis; nothing here runs it.
+
+        Counted, across the operator's Go sources outside tests: every
+        mention, a call or not, of the padding function and of the function
+        that makes its text, and every mention of the payload's field, per file,
+        so a second padding or a reader of the payload that is not listed
+        fails here. Also a pin: the calibration read behind the fake sends
+        no Accept header, as the generator sends none, since the fake keeps
+        a page per Accept header and would hold the pods page twice. A wiring pin for the rest:
+        the fake upstream hands the profile's payload to the generator and
+        holds it to the limit the seeder holds it to, one constant; the
+        script passes the profile file whole, once, records it whole, and
+        names no payload in its code, so it has no second place that says
+        how heavy a page is; `smoke-heavy` is the smoke counts with a
+        payload under that limit whose page of pods stays over the proxy's
+        cache entry size at the least gzip leaves of it; the README carries
+        the run; and the workflow's sweep job does not name the profile.
+        """
+        self.assertEqual(_go_uses(_PADDING_CALL), _PADDING_USES)
+        self.assertEqual(_go_uses(_PADDING_TEXT_CALL), _PADDING_TEXT_USES)
+        self.assertEqual(_go_uses(_PAYLOAD_FIELD), _PAYLOAD_FIELD_USES)
+        fake_main = _FAKE_UPSTREAM_MAIN.read_text()
+        self.assertEqual(fake_main.count(_FAKE_PAYLOAD_HANDOVER), 1)
+        self.assertEqual(fake_main.count(_FAKE_PAYLOAD_BOUND), 1)
+        self.assertEqual((_SEEDER_DIR / "profile.go").read_text().count(_SEEDER_PAYLOAD_BOUND), 1)
+        limit = _go_shift_constant(_FAKEAPISERVER_DIR / "payload.go", "MaxPodPayloadBytes")
+
+        text = _code(_SATURATION.read_text())
+        self.assertEqual(text.count(_FAKE_START_COMMAND), 1)
+        self.assertEqual(text.count(_RECORD_PROFILE), 1)
+        self.assertNotIn("payload", text.lower())
+        # One page per read in the fake's cache, not two: its key holds the Accept header as sent, the
+        # generator sends none, and the calibration's curl is told to send none, behind the fake only.
+        self.assertEqual(self.script["FAKE_CALIBRATION_ACCEPT_HEADER"], _CALIBRATION_ACCEPT_HEADER)
+        self.assertEqual(text.count(_CALIBRATION_ACCEPT_USE), 1)
+        self.assertIn(_CALIBRATION_ACCEPT_USE, _CALIBRATION_READ_BODY.split("  else\n")[0])
+        self.assertEqual(len(re.findall(r"FAKE_CALIBRATION_ACCEPT_HEADER\b", text)), 2)
+        generator = _go_code(_LOAD_GENERATOR)
+        self.assertEqual([use.group("name") for use in _GENERATOR_HEADER_SET.finditer(generator)], _GENERATOR_HEADERS)
+        self.assertEqual(generator.count(_GENERATOR_HEADER_MENTION), len(_GENERATOR_HEADERS))
+        self.assertEqual((_FAKE_UPSTREAM_DIR / "pagecache.go").read_text().count(_FAKE_PAGE_KEY_ACCEPT), 1)
+
+        profiles = _LANE / "profiles"
+        heavy = json.loads((profiles / f"{_HEAVY_PROFILE}.json").read_text())
+        payload = heavy.pop(_PAYLOAD_KEY)
+        self.assertEqual(heavy, json.loads((profiles / f"{_SWEEP_PROFILE}.json").read_text()))
+        self.assertGreater(payload, 0)
+        self.assertLessEqual(payload, limit)
+        entry_cap = _go_shift_constant(_PROXY_DIR / "cache.go", "DefaultCacheMaxEntryBytes")
+        page_padding = int(self.script["PAGE_LIMIT"]) * payload
+        self.assertGreater(page_padding * _GZIP_KEEPS_NUMERATOR // _GZIP_KEEPS_DENOMINATOR, entry_cap)
+
+        self.assertEqual((_LANE / "README.md").read_text().count(_MEMORY_AXIS_RUN), 1)
+        for run in _runs(_workflow()["jobs"][_SWEEP_JOB]):
+            self.assertNotIn(_HEAVY_PROFILE, run)
+
+    def test_secret_read_is_chosen_in_one_place_and_served_by_the_fake_alone(self):
+        """The Secret read loads the proxy's redaction buffer behind the fake upstream; nothing here runs it.
+
+        Counted: every mention in the script's code of the setting that
+        picks the reads, of the list, of its split, of the Secret read's
+        name and of the pattern a name must match; and, across the
+        operator's Go sources outside tests, every mention of the Secrets'
+        payload field, of the function that pads a Secret and of a call or
+        declaration of the generator's Secret, per file. A wiring pin for
+        the rest: without the setting the reads are the three they were;
+        the check of the value and of its names stands whole, once, before
+        the cluster is asked or anything is built, and every reader of the
+        reads iterates the checked array, quoted; the Secret read is refused
+        where the proxy's redaction variable holds a value the proxy reads
+        as off, the values read from its parser; the table's note says what
+        the cells' answers are by the record's reads, and without a Secret
+        read is the sentence it was; no fake profile shares a name with a
+        lane profile; the fake upstream hands both profile
+        keys to the generator and bounds the payload, and the seeder
+        refuses each key by name; the read's path is the fake's and its
+        resource the proxy's; the proxy redacts by default and the script
+        passes it no redaction flag; the fake's profile is the smoke counts with
+        Secrets for more than a page, whose page of annotation values is
+        under what the proxy buffers and over three quarters of it; the
+        README carries the run; and the workflow names the reads and the
+        fake's profile once each, in its matrix, and the setting once.
+        """
+        text = _code(_SATURATION.read_text())
+        self.assertEqual(self.script["DEFAULT_READ_NAMES"], _DEFAULT_READS)
+        self.assertEqual(self.script["READ_NAMES"], _READS_DEFAULTED)
+        self.assertEqual(self.script["FAKE_ONLY_READ"], _SECRET_READ)
+        for mention, times in _READS_MENTIONS.items():
+            with self.subTest(mention=mention):
+                self.assertEqual(len(re.findall(mention, text)), times)
+        self.assertEqual(text.count(_READS_CHECK), 1)
+        self.assertLess(text.index(_READS_CHECK), text.index(_UPSTREAM_SITE_COORDINATES))
+        self.assertLess(text.index(_UPSTREAM_OTHER_USES_CHECK), text.index(_READS_CHECK))
+        for reader in _READS_READERS:
+            with self.subTest(reader=reader.strip()[:40]):
+                self.assertEqual(text.count(reader), 1)
+        self.assertEqual(len(re.findall(r"\bREAD_LIST\b", text)), _READS_CHECK.count("READ_LIST") + len(_READS_READERS))
+        # Bash matches the pattern against the whole value, where `$` is the end of the string and not of a line.
+        self.assertTrue(self.script["READ_NAMES_PATTERN"].endswith(_BASH_END_ANCHOR))
+        whole = re.compile(self.script["READ_NAMES_PATTERN"].removesuffix(_BASH_END_ANCHOR) + r"\Z")
+        for value in _READS_ACCEPTED:
+            self.assertRegex(value, whole)
+        for value in _READS_REFUSED:
+            self.assertNotRegex(value, whole)
+        # The Secret read is refused where the proxy would inherit a value it reads as redaction off:
+        # the values are envBoolOrDefault's, compared as it compares them, trimmed and lowercased.
+        server = _PROXY_SERVER.read_text()
+        self.assertEqual(self.script["PROXY_REDACT_ENV"], _go_string_constant(_PROXY_SERVER, "redactSecretsEnv"))
+        parser = _ENV_BOOL_FUNCTION.search(server)
+        self.assertIsNotNone(parser)
+        self.assertIn("strings.TrimSpace(strings.ToLower(os.Getenv(key)))", parser.group(0))
+        # Every case of the switch is read, one per result: a case this pattern cannot read, or a second
+        # case for one result, fails here and is not dropped.
+        cases = list(_GO_ENV_BOOL.finditer(parser.group(0)))
+        self.assertEqual(len(cases), len(_GO_CASE_LINE.findall(parser.group(0))))
+        self.assertEqual(sorted(m.group("result") for m in cases), ["false", "true"])
+        branches = {m.group("result"): re.findall(r'"([^"]*)"', m.group("values")) for m in cases}
+        self.assertTrue(self.script["PROXY_REDACT_OFF_PATTERN"].endswith(_BASH_END_ANCHOR))
+        off = re.compile(
+            self.script["PROXY_REDACT_OFF_PATTERN"].replace("[[:space:]]", r"\s").removesuffix(_BASH_END_ANCHOR) + r"\Z"
+        )
+        for value in branches["false"]:
+            for spelling in (value, f" {value}\t", value.upper().lower()):
+                self.assertRegex(spelling, off)
+        for value in branches["true"] + ["", "off", "falsey", "00"]:
+            self.assertNotRegex(value, off)
+        self.assertIn('if [[ "${REDACT_SETTING,,}" =~ $PROXY_REDACT_OFF_PATTERN ]]; then\n', text)
+        # The note under the table says what the cells' answers are by the record's reads; without a
+        # Secret read it is the sentence it always was, whole.
+        summary = _function_body(text, "write_summary")
+        self.assertEqual(summary.count(_ANSWERS), 1)
+        self.assertEqual(text.count(_ANSWERS_DEFAULT), 1)
+        self.assertEqual(summary.count(_ANSWERS_USE), 1)
+        self.assertEqual(summary.count(_ANSWERS_ARGUMENT), 1)
+        self.assertEqual(len(re.findall(r"\banswers\b", text)), 5)
+        self.assertEqual(len(re.findall(r"\bsecret_reads?\b", text)), 6)
+        self.assertNotIn("'", _ANSWERS)
+
+        self.assertEqual(_go_uses(_SECRET_FIELD), _SECRET_FIELD_USES)
+        self.assertEqual(_go_uses(_SECRET_PADDING), _SECRET_PADDING_USES)
+        generated = {
+            source: count for source, count in _go_uses(_SECRET_GENERATED).items() if source.startswith(_SECRET_GENERATED_SOURCES)
+        }
+        self.assertEqual(generated, _SECRET_GENERATED_USES)
+        fake_main = _FAKE_UPSTREAM_MAIN.read_text()
+        self.assertEqual(fake_main.count(_FAKE_SECRET_HANDOVER), 1)
+        self.assertEqual(fake_main.count(_FAKE_SECRET_BOUND), 1)
+        seeder = _go_code(_SEEDER_DIR / "profile.go")
+        for refusal in _SEEDER_SECRET_REFUSALS:
+            self.assertEqual(seeder.count(refusal), 1)
+        self.assertEqual(seeder.count(_SEEDER_SECRET_MESSAGE), 1 + len(_SEEDER_SECRET_REFUSALS))
+        for source in (_FAKE_UPSTREAM_MAIN, _SEEDER_DIR / "profile.go"):
+            self.assertEqual(_go_string_constant(source, "secretsKey"), _SECRET_READ)
+            self.assertEqual(_go_string_constant(source, "secretPayloadKey"), _SECRET_PAYLOAD_KEY)
+
+        path = dict((m.group("name"), m.group("path")) for m in _READ_PATH.finditer(text))[_SECRET_READ]
+        for source in (_FAKEAPISERVER_DIR / "discovery.go", _FAKE_UPSTREAM_DIR / "pagecache.go"):
+            self.assertEqual(_go_string_constant(source, "redactedKindPath"), path)
+        self.assertEqual(_go_string_constant(_PROXY_DIR / "policy.go", "secretsResource"), _SECRET_READ)
+        self.assertIn(_PROXY_REDACTION_DEFAULT, server)
+        self.assertNotIn(_PROXY_REDACTION_WORD, _function_body(text, _PROXY_START_FUNCTION).lower())
+
+        profile = json.loads(_SECRET_PROFILE.read_text())
+        secrets, payload = profile.pop(_SECRET_READ), profile.pop(_SECRET_PAYLOAD_KEY)
+        self.assertEqual(profile, json.loads((_LANE / "profiles" / f"{_SWEEP_PROFILE}.json").read_text()))
+        page_limit = int(self.script["PAGE_LIMIT"])
+        self.assertGreater(secrets, page_limit)
+        self.assertLessEqual(payload, _go_shift_constant(_FAKEAPISERVER_DIR / "payload.go", "MaxSecretPayloadBytes"))
+        buffered = _go_shift_constant(_PROXY_DIR / "secrets.go", "maxSecretResponseBytes")
+        self.assertLess(page_limit * payload, buffered)
+        self.assertGreater(page_limit * payload * _GZIP_KEEPS_DENOMINATOR, buffered * _GZIP_KEEPS_NUMERATOR)
+
+        # A record and its files are named by the profile's basename, so no two profiles share one.
+        fake_stems = {path.stem for path in _SECRET_PROFILE.parent.glob("*.json")}
+        self.assertIn(_SECRET_PROFILE.stem, fake_stems)
+        self.assertEqual(fake_stems & {path.stem for path in (_LANE / "profiles").glob("*.json")}, set())
+
+        self.assertEqual((_LANE / "README.md").read_text().count(_SECRET_RUN), 1)
+        # The workflow's code, its comments left out: the setting once, on the step that runs the script,
+        # the fake's profile once, in the matrix, and the read's name nowhere but in that leg's values.
+        workflow = _code(_WORKFLOW.read_text())
+        self.assertEqual(workflow.count(_READS_SETTING), 1)
+        self.assertEqual(workflow.count(_SECRET_PROFILE.stem), 1)
+        self.assertEqual(len(re.findall(_SECRET_READ, workflow, re.IGNORECASE)), _WORKFLOW_READ_NAME_MENTIONS)
+
     def test_fake_upstream_starts_under_a_bound_and_every_use_of_its_binary_is_counted(self):
         """The wait for the fake upstream's serving line is timed here; where its binary is run is a wiring pin.
 
@@ -2374,18 +3033,21 @@ class SaturationWiringTest(unittest.TestCase):
         self.assertEqual(self.script["PROXY_AUTH_MODE"], _go_string_constant(_PROXY_SERVER, "authModeNone"))
         self.assertEqual(self.script["UPSTREAM_KWOK"], "kwok")
 
-    def test_workflow_sweeps_once_per_upstream_and_only_the_kwok_leg_has_a_cluster(self):
-        """A wiring pin: the sweep job is one leg per upstream on every event, and the fake's leg makes no cluster.
+    def test_workflow_sweeps_in_three_legs_and_only_the_kwok_leg_has_a_cluster(self):
+        """A wiring pin: the sweep job is three legs on every event, and a fake leg makes no cluster.
 
-        The matrix is the one place the upstream is chosen: the sweep step's
-        `SATURATION_UPSTREAM` reads it, and nothing else in the workflow
-        sets that variable. Behind the fake the script asks no cluster for
-        anything, so each step that creates, seeds, reads or deletes one is
-        conditioned on the `kwok` leg, and no other step is conditioned on
-        a leg at all: the event's sweep, limit mode and caller are resolved
-        the same for both. Each leg has a budget of its own, at least twice
-        the script's estimate for the full sweep, and the fake's is no
-        longer than the cluster's. No workflow runs here.
+        The matrix is the one place the upstream, the profile and the reads
+        are chosen: the sweep step's `SATURATION_UPSTREAM` and
+        `SATURATION_READS` and the job's `PROFILE` read it, and nothing else
+        in the workflow sets them. The first two legs are the script's two
+        upstreams on the smoke profile with its default reads; the third is
+        the Secret read, behind the fake. Behind the fake the script asks no
+        cluster for anything, so each step that creates, seeds, reads or
+        deletes one is conditioned on the `kwok` leg, and no other step is
+        conditioned on a leg at all: the event's sweep, limit mode and
+        caller are resolved the same for all. Each leg has a budget of its
+        own, at least twice the script's estimate for the full sweep, and a
+        fake leg's is no longer than the cluster's. No workflow runs here.
         """
         workflow = _workflow()
         sweep = workflow["jobs"][_SWEEP_JOB]
@@ -2394,36 +3056,48 @@ class SaturationWiringTest(unittest.TestCase):
         # `include` alone: no axis to multiply and no `exclude`, so the legs are the ones listed, on every event.
         self.assertEqual(list(sweep["strategy"]["matrix"]), ["include"])
         include = sweep["strategy"]["matrix"]["include"]
-        legs = {leg["upstream"]: leg for leg in include}
         kwok, fake = self.script["UPSTREAM_KWOK"], self.script["UPSTREAM_FAKE"]
-        self.assertEqual(sorted(leg["upstream"] for leg in include), sorted((kwok, fake)))
         for leg in include:
-            with self.subTest(leg=leg["upstream"]):
+            with self.subTest(leg=leg.get("artifact")):
                 self.assertEqual(sorted(leg), sorted(_LEG_KEYS))
+                for key in _LEG_KEYS:
+                    self.assertIs(type(leg[key]), int if key == "timeout_minutes" else str)
+        # The legs, in order, each with its upstream, profile and reads; a list, so a leg listed twice fails.
+        self.assertEqual([leg["artifact"] for leg in include], list(_LEGS))
+        legs = {leg["artifact"]: leg for leg in include}
+        self.assertEqual(
+            {artifact: (leg["name"], leg["upstream"], leg["profile"], leg["reads"]) for artifact, leg in legs.items()}, _LEGS
+        )
+        # The upstreams are the script's two, the cluster behind one leg alone; the default reads are the script's.
+        upstreams = [leg["upstream"] for leg in include]
+        self.assertEqual(set(upstreams), {kwok, fake})
+        self.assertEqual(upstreams.count(kwok), 1)
+        self.assertEqual(legs[_KWOK_LEG_ARTIFACT]["upstream"], kwok)
+        self.assertEqual(self.script["DEFAULT_READ_NAMES"], _DEFAULT_READS)
         self.assertEqual(sweep["name"], _LEG_NAME)
         self.assertEqual(sweep["timeout-minutes"], _LEG_TIMEOUT)
-        self.assertNotEqual(legs[kwok]["name"], legs[fake]["name"])
-        self.assertEqual(legs[kwok]["artifact"], _KWOK_LEG_ARTIFACT)
-        self.assertEqual(legs[fake]["artifact"], _FAKE_LEG_ARTIFACT)
+        self.assertEqual(len({leg["name"] for leg in include}), len(include))
         # The budgets: the cluster's is what it was, the fake's its own and no longer, and each holds
         # the full sweep's estimate (the generator's cells, as the script adds them up) twice over.
         cells = len(self.script["FULL_CAPS"].split()) * len(self.script["FULL_CALLERS"].split())
         cell_seconds = int(_DEFAULT_PORT.search(self.script["SATURATION_CELL_SECONDS"]).group("port"))
         estimate_seconds = cells * (cell_seconds + int(self.script["CELL_OVERHEAD_SECONDS"]))
-        self.assertEqual(legs[kwok]["timeout_minutes"], _KWOK_LEG_TIMEOUT_MINUTES)
-        for leg in include:
-            with self.subTest(budget=leg["upstream"]):
-                self.assertIs(type(leg["timeout_minutes"]), int)
+        self.assertEqual(legs[_KWOK_LEG_ARTIFACT]["timeout_minutes"], _KWOK_LEG_TIMEOUT_MINUTES)
+        for artifact, leg in legs.items():
+            with self.subTest(budget=artifact):
                 self.assertGreaterEqual(leg["timeout_minutes"] * _SECONDS_PER_MINUTE, _LEG_BUDGET_FACTOR * estimate_seconds)
-                self.assertLessEqual(leg["timeout_minutes"], legs[kwok]["timeout_minutes"])
-        # The upstream is set once in the whole workflow, on the step that runs the script, from the matrix.
+                self.assertLessEqual(leg["timeout_minutes"], legs[_KWOK_LEG_ARTIFACT]["timeout_minutes"])
+        # The upstream and the reads are each set once in the whole workflow, on the step that runs the
+        # script, from the matrix.
         code = _code(_WORKFLOW.read_text())
-        self.assertEqual(code.count(_UPSTREAM_ENV), 1)
         run = [step for step in sweep["steps"] if _SATURATION.name in step.get("run", "")]
         self.assertEqual(len(run), 1)
-        self.assertEqual(run[0]["env"][_UPSTREAM_ENV], _LEG_UPSTREAM)
+        for setting, reference in ((_UPSTREAM_ENV, _LEG_UPSTREAM), (_READS_SETTING, _LEG_READS)):
+            with self.subTest(setting=setting):
+                self.assertEqual(code.count(setting), 1)
+                self.assertEqual(run[0]["env"][setting], reference)
         self.assertNotIn("if", run[0])
-        # The steps that need a cluster, every one, on the `kwok` leg alone; the rest on both legs.
+        # The steps that need a cluster, every one, on the `kwok` leg alone; the rest on every leg.
         kwok_only = _KWOK_LEG_ONLY.format(kwok=kwok)
         kwok_only_always = _KWOK_LEG_ONLY_ALWAYS.format(kwok=kwok)
         marked = [
@@ -2433,23 +3107,23 @@ class SaturationWiringTest(unittest.TestCase):
         ]
         self.assertEqual(marked, list(_CLUSTER_STEPS))
         # The other way round, so a step that needs the cluster under a spelling the marks miss is
-        # still held: only a listed step may run on both legs, and every other one is the `kwok` leg's.
+        # still held: only a listed step may run on every leg, and every other one is the `kwok` leg's.
         names = [step["name"] for step in sweep["steps"]]
         self.assertEqual(len(set(names)), len(names))
-        self.assertEqual([name for name in names if name in _BOTH_LEG_STEPS], list(_BOTH_LEG_STEPS))
-        self.assertEqual([name for name in names if name not in _BOTH_LEG_STEPS], list(_CLUSTER_STEPS))
+        self.assertEqual([name for name in names if name in _ALL_LEG_STEPS], list(_ALL_LEG_STEPS))
+        self.assertEqual([name for name in names if name not in _ALL_LEG_STEPS], list(_CLUSTER_STEPS))
         for step in sweep["steps"]:
             with self.subTest(step=step["name"]):
-                if step["name"] in _BOTH_LEG_STEPS:
+                if step["name"] in _ALL_LEG_STEPS:
                     self.assertEqual(step.get("if", _ALWAYS), _ALWAYS)
                 elif step["name"] == _CLUSTER_STEPS[-1]:
                     self.assertEqual(step["if"], kwok_only_always)
                 else:
                     self.assertEqual(step["if"], kwok_only)
-        # Every reference to the matrix, counted: the four keys once each, and the upstream once more per
+        # Every reference to the matrix, counted: the six keys once each, and the upstream once more per
         # cluster step. The word itself is counted too, so a reference in another spelling is not missed,
         # and so is `strategy`, whose one use is the job's key: nothing reads that context, in any spelling.
-        references = [reference.group("key") for reference in _MATRIX_REFERENCE.finditer(code)]
+        references = [reference.group("key").lower() for reference in _MATRIX_REFERENCE.finditer(code)]
         expected = {key: 1 for key in _LEG_KEYS}
         expected["upstream"] += len(_CLUSTER_STEPS)
         self.assertEqual({key: references.count(key) for key in set(references)}, expected)
@@ -2459,7 +3133,7 @@ class SaturationWiringTest(unittest.TestCase):
         # The baseline job has no legs and reads none.
         baseline = workflow["jobs"][_BASELINE_JOB]
         self.assertNotIn("strategy", baseline)
-        self.assertNotIn("matrix.", json.dumps(baseline))
+        self.assertNotIn("matrix", json.dumps(baseline).lower())
 
     def test_every_job_keeps_the_fork_guard_and_every_action_its_pin(self):
         """The schedule reaches a fork, and a tag can be moved: each job is guarded and each action pinned to a commit."""
@@ -2474,6 +3148,36 @@ class SaturationWiringTest(unittest.TestCase):
         for line in uses:
             with self.subTest(uses=line.strip()):
                 self.assertRegex(line, _PINNED_USES)
+
+    def test_no_job_or_step_continues_on_an_error_and_every_step_is_held(self):
+        """A wiring pin: nothing continues on an error, and no step, job or `env` gains a key or changes a value unseen.
+
+        `continue-on-error` is counted as a key of the parsed workflow, at
+        any depth and in any case, so the count does not depend on how the
+        key or its value is written. Each step of both jobs is compared, in
+        order, with the table: its keys, its `if`, `run`, `with` and `env`
+        whole, and its action. The workflow's keys, each job's, and the
+        `env` of both, names and values, are held too. Not held: what
+        GitHub does with any of it, a script that itself swallows a
+        failure, the triggers, and the values of `permissions` and
+        `concurrency`. No workflow runs here.
+        """
+        workflow = _workflow()
+        self.assertEqual(_count_key(workflow, _CONTINUE_ON_ERROR), 0)
+        self.assertEqual(set(workflow), _WORKFLOW_KEYS)
+        self.assertEqual(workflow["env"], _WORKFLOW_ENV)
+        jobs = workflow["jobs"]
+        self.assertEqual(sorted(jobs), sorted(_STEPS))
+        self.assertEqual(sorted(jobs[_BASELINE_JOB]), sorted(_BASELINE_JOB_KEYS))
+        self.assertEqual(jobs[_BASELINE_JOB]["name"], _BASELINE_JOB_NAME)
+        self.assertEqual(_ON_KWOK_LEG, _KWOK_LEG_ONLY.format(kwok=self.script["UPSTREAM_KWOK"]))
+        for name, job in jobs.items():
+            with self.subTest(job=name):
+                self.assertEqual(job["env"], _JOB_ENV[name])
+                self.assertEqual([step.get("name") for step in job["steps"]], [step["name"] for step in _STEPS[name]])
+            for step, held in zip(job["steps"], _STEPS[name]):
+                with self.subTest(job=name, step=held["name"]):
+                    self.assertEqual(_held_step(step), held)
 
     def test_record_heading_and_note_follow_the_upstream(self):
         """A wiring pin: the record names the upstream for a `fake` sweep only, and the table reads it in three places.
@@ -2553,24 +3257,56 @@ class SaturationWiringTest(unittest.TestCase):
         self.assertIn('idle_rss="$(proc_mem "$PROXY_PID" VmRSS)"', cell.group(1))
         self.assertIn('\nrun_calibration "${CAP_LIST[0]}"\n', text)
 
-    def test_sweep_runs_in_its_own_job_on_the_smoke_profile_only(self):
-        """On a larger profile no read finishes inside a cell; the baseline job must not run the sweep."""
+    def test_sweep_runs_in_its_own_job_on_each_legs_profile_of_the_smoke_counts(self):
+        """On a larger profile no read finishes inside a cell; the baseline job must not run the sweep.
+
+        The profile is the leg's, from the matrix, once: `smoke` itself, or
+        for a leg that reads Secrets a profile that adds them to the smoke
+        counts, behind the upstream that serves them. A leg's reads are the
+        script's, and its profile holds what the script asks of it.
+        """
         jobs = _workflow()["jobs"]
         self.assertEqual(sorted(jobs), sorted((_BASELINE_JOB, _SWEEP_JOB)))
         self.assertFalse(any(_SATURATION.name in run for run in _runs(jobs[_BASELINE_JOB])))
         sweep = jobs[_SWEEP_JOB]
-        self.assertEqual(sweep["env"]["PROFILE"], _SWEEP_PROFILE)
-        self.assertTrue((_LANE / "profiles" / f"{_SWEEP_PROFILE}.json").is_file())
+        self.assertEqual(sweep["env"]["PROFILE"], _LEG_PROFILE)
         self.assertEqual(self.script["SMALL_SWEEP_PROFILE"], _SWEEP_PROFILE)
+        smoke = json.loads((_LANE / "profiles" / f"{_SWEEP_PROFILE}.json").read_text())
+        fake_only, known = self.script["FAKE_ONLY_READ"], self.script["DEFAULT_READ_NAMES"].split()
+        include = sweep["strategy"]["matrix"]["include"]
+        self.assertEqual(
+            [leg["profile"] for leg in include if fake_only not in leg["reads"].split()],
+            [_SWEEP_PROFILE] * (len(include) - 1),
+        )
+        for leg in include:
+            with self.subTest(leg=leg["artifact"]):
+                profile = json.loads((_LANE / "profiles" / f"{leg['profile']}.json").read_text())
+                reads = leg["reads"].split()
+                self.assertGreater(len(reads), 0)
+                self.assertLessEqual(set(reads), set(known) | {fake_only})
+                if fake_only in reads:
+                    self.assertEqual(leg["upstream"], self.script["UPSTREAM_FAKE"])
+                    self.assertGreater(profile.pop(fake_only), 0)
+                    profile.pop(_SECRET_PAYLOAD_KEY)
+                self.assertEqual(profile, smoke)
         runs = _runs(sweep)
         seed = next(i for i, run in enumerate(runs) if "kwok-seed" in run)
         run_at = next(i for i, run in enumerate(runs) if _SATURATION.name in run)
         self.assertGreater(run_at, seed)
         self.assertIn("${PROFILE}.json", runs[seed])
         self.assertIn(f'{_SATURATION.name} "$CLUSTER_NAME" "$PROFILE"', runs[run_at])
-        # No step may point the sweep at another profile.
+        # No step may point the sweep at another profile, and none may branch on it: the step that
+        # resolves the event's sweep is held whole, and every mention of the variable is counted, by step.
         for step in sweep["steps"]:
             self.assertNotIn("PROFILE", step.get("env", {}))
+        resolve = next(step for step in sweep["steps"] if step.get("id") == "sweep")
+        self.assertEqual(sorted(resolve), ["env", "id", "name", "run"])
+        self.assertEqual(list(resolve["env"]), list(_RESOLVE_SWEEP_ENV))
+        self.assertEqual(resolve["run"], _RESOLVE_SWEEP_RUN)
+        uses = {step["name"]: len(_PROFILE_VARIABLE.findall(json.dumps(step))) for step in sweep["steps"]}
+        self.assertEqual({name: count for name, count in uses.items() if count}, _PROFILE_VARIABLE_USES)
+        self.assertEqual([key for key in sweep["env"] if _PROFILE_VARIABLE.search(key)], ["PROFILE"])
+        self.assertIsNone(_PROFILE_CONTEXT_READ.search(_code(_WORKFLOW.read_text())))
 
     def test_sweep_job_keeps_the_fork_guard_and_the_runner(self):
         jobs = _workflow()["jobs"]
@@ -2621,7 +3357,7 @@ class SaturationWiringTest(unittest.TestCase):
                 self.assertEqual(uploads[name][0]["if"], "always()")
                 self.assertNotIn("overwrite", uploads[name][0]["with"])
         self.assertTrue(uploads[_BASELINE_JOB][0]["with"]["name"].startswith("scale-baseline-"))
-        # One upload step for both legs: the matrix gives each its prefix, held with the legs.
+        # One upload step for every leg: the matrix gives each its prefix, held with the legs.
         sweep_upload = uploads[_SWEEP_JOB][0]["with"]
         self.assertEqual(sweep_upload["name"], _LEG_ARTIFACT_NAME)
         self.assertEqual(sweep_upload["path"], "${{ env.SATURATION_OUT_DIR }}")

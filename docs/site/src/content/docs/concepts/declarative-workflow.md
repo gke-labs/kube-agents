@@ -12,11 +12,11 @@ The Platform Agent's `SOUL.md` forbids direct infrastructure mutations. When the
 - **Human review.** Every infrastructure change gets seen before it hits prod. The PR is the audit trail.
 - **Rollback via revert.** A bad remediation is one revert away from undone.
 - **Compatibility with your existing GitOps.** ArgoCD, Flux, RootSync — whichever reconciler you already run applies the merged change. The agent doesn't compete with your reconciler.
-- **Least privilege on the cluster.** The agent's Kubernetes identity cannot mutate workloads or cluster state — its only write grant is a leader-election housekeeping Role confined to its own namespace — so even a misled persona cannot change a cluster through the Kubernetes API. Its GCP identity is a separate question, governed by the install-time permission set (`read-only` by default; `custom`, where you name every role, is the only way to widen it). See [Security &amp; IAM](/kube-agents/reference/security-and-iam/#what-the-agent-can-and-cannot-do).
+- **Least privilege on the cluster.** The agent's Kubernetes identity cannot mutate workloads or cluster state — its only write grant is a leader-election housekeeping Role confined to its own namespace — so even a misled persona cannot change a cluster through the Kubernetes API. Its GCP identity is a separate question, governed by the install-time permission set (`read-only` by default; `custom`, where you name every role, is the only way to widen it). See [Security &amp; IAM](/reference/security-and-iam/#what-the-agent-can-and-cannot-do).
 
 ## Repository roles
 
-Each entry in [`spec.integration.repositories`](/kube-agents/operator/platformagent-crd/#specintegrationrepositories) has a `role`. The role says what the agent does with that repository.
+Each entry in [`spec.integration.repositories`](/operator/platformagent-crd/#specintegrationrepositories) has a `role`. The role says what the agent does with that repository.
 
 |                                 | `gitops`                                                                              | `managed`                                                                                  | `context`                                                          | `project`                               |
 | ------------------------------- | ------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ | ------------------------------------------------------------------ | --------------------------------------- |
@@ -27,9 +27,9 @@ Each entry in [`spec.integration.repositories`](/kube-agents/operator/platformag
 
 The list holds up to 64 entries across the four roles.
 
-A `project` repository holds project records. Of the profiles, only the one that [`spec.projectPlanner`](/kube-agents/operator/platformagent-crd/#specprojectplanner) names reads it, through the credential broker; every other profile is answered as if the repository were not registered, and nothing writes there.
+A `project` repository holds project records. Of the profiles, only the one that [`spec.projectPlanner`](/operator/platformagent-crd/#specprojectplanner) names reads it, through the credential broker; every other profile is answered as if the repository were not registered, and nothing writes there.
 
-The `gitops` and `managed` roles give the agent the same access. The `gitops` role also makes the repository a default target: the fleet audit goes there, and so does the issue of the [first-run report](/kube-agents/concepts/chatops/#first-run-onboarding) when the repository is on GitHub. If your team has several repositories that it calls GitOps repositories, give `role: gitops` to the one that gets the audit ledger and `role: managed` to the others. [Which repository gets the ledger](#which-repository-gets-the-ledger) has the details.
+The `gitops` and `managed` roles give the agent the same access. The `gitops` role also makes the repository a default target: the fleet audit goes there, and so does the issue of the [first-run report](/concepts/chatops/#first-run-onboarding) when the repository is on GitHub. If your team has several repositories that it calls GitOps repositories, give `role: gitops` to the one that gets the audit ledger and `role: managed` to the others. [Which repository gets the ledger](#which-repository-gets-the-ledger) has the details.
 
 For a pull request that you ask for outside the fleet audit, an install with one writable repository, `gitops` or `managed`, uses that repository. An install with more than one writable repository has no default. The agent then uses the repository that your request names. For an existing resource, it also reads the labels and annotations of the resource for the repository that controls it. If neither names a repository, the agent asks which one to use.
 
@@ -65,11 +65,11 @@ platformAgent:
         role: context
 ```
 
-An install that `install.sh` made for github.com also needs its `github` block cleared. [Adding repositories to a github.com install](/kube-agents/operator/platformagent-crd/#adding-repositories-to-a-githubcom-install) has that step, the one-organization rule of the GitHub App, and the steps to remove a repository.
+An install that `install.sh` made for github.com also needs its `github` block cleared. [Adding repositories to a github.com install](/operator/platformagent-crd/#adding-repositories-to-a-githubcom-install) has that step, the one-organization rule of the GitHub App, and the steps to remove a repository.
 
 ## Write scope shapes a diagnosis
 
-The repositories in [`spec.integration.repositories`](/kube-agents/operator/platformagent-crd/#specintegration) set two boundaries, and they are not the same. A `gitops` or `managed` repository is where a pull request can go. A `context` repository is where the agent may read to find out where a value comes from. So is a public repository that a managed declaration points at: a Flux `GitRepository`, an Argo CD `source.repoURL`, a Terraform module `source`. The agent reads such a repository with the `inspect-repository` skill, through the credential broker, with a context repository's read-only credential or none. Nothing writes there: the broker [refuses a context repository every write](/kube-agents/operator/platformagent-crd/#specintegrationrepositories).
+The repositories in [`spec.integration.repositories`](/operator/platformagent-crd/#specintegration) set two boundaries, and they are not the same. A `gitops` or `managed` repository is where a pull request can go. A `context` repository is where the agent may read to find out where a value comes from. So is a public repository that a managed declaration points at: a Flux `GitRepository`, an Argo CD `source.repoURL`, a Terraform module `source`. The agent reads such a repository with the `inspect-repository` skill, through the credential broker, with a context repository's read-only credential or none. Nothing writes there: the broker [refuses a context repository every write](/operator/platformagent-crd/#specintegrationrepositories).
 
 What you declare therefore decides which faults the agent can fix and which it can only locate. A tenant workload is often declared in a repository the install does not manage. A Helm release's values and templates live in the chart's repository. A shared default lives in a module. The agent traces the value to the file that defines it. When that file is outside its write scope, it reports the repository, file, line and change, and opens no pull request.
 
@@ -83,12 +83,12 @@ Source: [`agents/platform/skills/submit-suggestion/`](https://github.com/gke-lab
 
 The agent invokes this skill when an SOP or a request asks for a change to be submitted. A question answered with a recommendation ("investigate and report", "what would you change") keeps the manifest in the reply; the pull request is opened only when someone asks for it. A scheduled audit's pull requests come from `fleet-audit`'s own promotion, never from this skill (`SOUL.md` §3). The pod holds no checkout of its own; the skill's helper makes one, from the repository URL the agent resolves on startup out of the `$GITOPS_STATE_CONFIGMAP` ConfigMap (per `SOUL.md` §1). The flow:
 
-1. Runs `python3 "$HERMES_HOME"/skills/submit-suggestion/scripts/submit_suggestion.py prepare --branch platform-agent/<change_type>-<target_id>` (e.g. `platform-agent/upgrade-policy-baseline`). That brings the repository down into a private copy, cuts the topic branch off the repository's default branch — or off the [`baseBranch`](/kube-agents/operator/platformagent-crd/#specintegration) its `spec.integration.repositories` entry sets, when it sets one — and prints the workspace path as JSON. The path is spelled from `$HERMES_HOME` because the skill is reached from a kanban card as well as from a cron turn, and neither starts in the profile directory. A card starts in its own workspace, and a cron turn in a directory of its own under `cron/runs/`.
+1. Runs `python3 "$HERMES_HOME"/skills/submit-suggestion/scripts/submit_suggestion.py prepare --branch platform-agent/<change_type>-<target_id>` (e.g. `platform-agent/upgrade-policy-baseline`). That brings the repository down into a private copy, cuts the topic branch off the repository's default branch — or off the [`baseBranch`](/operator/platformagent-crd/#specintegration) its `spec.integration.repositories` entry sets, when it sets one — and prints the workspace path as JSON. The path is spelled from `$HERMES_HOME` because the skill is reached from a kanban card as well as from a cron turn, and neither starts in the profile directory. A card starts in its own workspace, and a cron turn in a directory of its own under `cron/runs/`.
 2. Applies the change **inside the printed workspace** (file writes, YAML patches), then stages **only** the specific files it edited — `git add .` / `git add -A` are explicitly forbidden — and commits using Conventional Commit messages.
 3. Runs the same helper with `submit --branch … --title … --body-file … --evidence-file …`, which records the change, sends the branch up, and opens or refreshes the pull request. The description travels over a file under `/opt/data/scratch` rather than argv: a pull request body is full of backticks, and inside the double quotes the agent would write around it bash expands them. The evidence file is JSON naming the finding, the read-only commands that showed it with an output excerpt, what the change does, and how to verify it after merge. The helper refuses a body without it and appends it to the description as an `## Evidence` section.
 4. The script prints the PR URL to stdout; the agent posts it to Chat.
 
-Every one of those steps is a **version-control verb** the credential broker performs on the agent's behalf. There is no `gh` in the helper, no token in the container, and no directory shared with the process that holds the credential — see [Credential isolation](/kube-agents/reference/credential-isolation/).
+Every one of those steps is a **version-control verb** the credential broker performs on the agent's behalf. There is no `gh` in the helper, no token in the container, and no directory shared with the process that holds the credential — see [Credential isolation](/reference/credential-isolation/).
 
 Keeping concurrent agents apart is step 1's other job: a Pod runs ten audit crons alongside every kanban worker. They share one scratch root, and what separates them is the copy's name, which is keyed on the repository _and_ the branch. Ten audit streams and a suggestion card can hold copies of the same GitOps repository at once, as long as each is on a branch of its own. Two cards that derive the same branch name for the same repository do land on the same copy, and there `prepare` refuses to replace one that holds work which was never sent up. `--force` is the way past that refusal, and taking it discards the unpublished work.
 
@@ -96,7 +96,7 @@ Safety red lines enforced by the skill: direct/manual cluster mutations are forb
 
 Nothing the helper runs stages a file the agent did not name. `commit` records tracked files only, and an untracked one is refused by name rather than swept into the change, because the working copy is also where scratch output lands. The SKILL tells the agent never to run `git add .` in that copy itself; that one is an instruction to the model, not a guard in the code, and the copy's `git` holds no credential in any case.
 
-Sending a branch up is **fast-forward only**: a second round on the same branch extends it, and a branch somebody else has moved since you read it is refused by name rather than overwritten. The one thing the helper removes from the forge is a spent branch, the agent's own branch left behind by a closed or squash-merged pull request, so the name can be used again. The broker refuses the delete for anything else, under the rule in [Security and IAM](/kube-agents/reference/security-and-iam/#secure-write-path-gitops).
+Sending a branch up is **fast-forward only**: a second round on the same branch extends it, and a branch somebody else has moved since you read it is refused by name rather than overwritten. The one thing the helper removes from the forge is a spent branch, the agent's own branch left behind by a closed or squash-merged pull request, so the name can be used again. The broker refuses the delete for anything else, under the rule in [Security and IAM](/reference/security-and-iam/#secure-write-path-gitops).
 
 ### Size ceilings on the working copy
 
@@ -119,9 +119,9 @@ platformAgent:
         value: "134217728" # 128 MiB
 ```
 
-On an `install.sh` install, the chart value goes in the `TF_VAR_extra_helm_values` line of `install.env`. [Breaking changes in recent releases](/kube-agents/install/upgrade/#breaking-changes-in-recent-releases) shows the form of that line. A value that is not a whole number above 0 keeps the default, and the broker's log has a warning that names the variable.
+On an `install.sh` install, the chart value goes in the `TF_VAR_extra_helm_values` line of `install.env`. [Breaking changes in recent releases](/install/upgrade/#breaking-changes-in-recent-releases) shows the form of that line. A value that is not a whole number above 0 keeps the default, and the broker's log has a warning that names the variable.
 
-A higher ceiling takes more memory and disk. The broker holds a bundle in memory while it builds the answer, and it writes a clone to its scratch disk until the step ends. [`spec.deployment.credentialProxy.resources`](/kube-agents/operator/platformagent-crd/#specdeploymentcredentialproxyresources) sets its memory limit and the limit on the scratch disk. The agent's shell holds the same bundle in memory when the helper reads the answer, and [`shellSandbox.resources`](/kube-agents/operator/platformagent-crd/#shellsandbox) sets its memory limit. No figure is measured for the memory that a larger bundle takes on either side. The broker's size limit for a request to these routes follows the bundle ceiling, so there is no second variable to set.
+A higher ceiling takes more memory and disk. The broker holds a bundle in memory while it builds the answer, and it writes a clone to its scratch disk until the step ends. [`spec.deployment.credentialProxy.resources`](/operator/platformagent-crd/#specdeploymentcredentialproxyresources) sets its memory limit and the limit on the scratch disk. The agent's shell holds the same bundle in memory when the helper reads the answer, and [`shellSandbox.resources`](/operator/platformagent-crd/#shellsandbox) sets its memory limit. No figure is measured for the memory that a larger bundle takes on either side. The broker's size limit for a request to these routes follows the bundle ceiling, so there is no second variable to set.
 
 The bundle ceiling also bounds a change that the agent sends up in step 3. The agent's side refuses a change over 64 MiB before it sends it, and no setting moves that limit.
 
@@ -129,7 +129,7 @@ The same ceilings bound the working copies that `fleet-audit` takes. The clone c
 
 ## Answering a reviewer on the PR
 
-Opening the PR does not end the conversation. The [`github-repo-watcher` poller](/kube-agents/concepts/autonomous-watchdogs/#pollers-file-cards-watchdogs-deliver-reports) sweeps for review comments alongside issues, every 10 minutes, and hands anything it finds to the [`pr-conversation`](https://github.com/gke-labs/kube-agents/tree/main/agents/platform/skills/pr-conversation) skill, so a reviewer's question in the thread reaches the agent without anyone going back to chat to relay it.
+Opening the PR does not end the conversation. The [`github-repo-watcher` poller](/concepts/autonomous-watchdogs/#pollers-file-cards-watchdogs-deliver-reports) sweeps for review comments alongside issues, every 10 minutes, and hands anything it finds to the [`pr-conversation`](https://github.com/gke-labs/kube-agents/tree/main/agents/platform/skills/pr-conversation) skill, so a reviewer's question in the thread reaches the agent without anyone going back to chat to relay it.
 
 **What addresses the agent.** A comment that _begins_ with `/agent <request>`, or with an `@`-mention of the account that opened the PR — nothing else. Not a line of the comment: the start of it. Review threads are mostly humans talking to each other, and a watcher that woke on every comment would spend a model turn on "looks good to me".
 
@@ -141,7 +141,7 @@ The rest of the line gets the same treatment, for the same reason. `/agent fix t
 
 **Who may.** Accounts with write access to the repository. Anyone else is refused — usually with a reply saying so, posted by the poller itself without waking a model, since refusing needs no reasoning. "Usually", because the reply is rate-limited and the refusal is not: past three refusals in a tick, or ten on one pull request, the comment is passed over in silence instead.
 
-Being refused quietly is still being refused, but a reviewer who was never told is the failure mode worth knowing about. Comments from other bots are passed over rather than refused, since answering one is a loop. [Security and IAM](/kube-agents/reference/security-and-iam/) is canonical for this boundary: it names the environment variables behind both bounds, the third case this summary elides, and what an untrusted comment can still put in front of the model.
+Being refused quietly is still being refused, but a reviewer who was never told is the failure mode worth knowing about. Comments from other bots are passed over rather than refused, since answering one is a loop. [Security and IAM](/reference/security-and-iam/) is canonical for this boundary: it names the environment variables behind both bounds, the third case this summary elides, and what an untrusted comment can still put in front of the model.
 
 **What it can do.** Answer a question, or amend the PR's own branch through `submit-suggestion` Step 5 — the same fast-forward-only publish and protected-branch blocks as any other change. Never merge, approve, or close. Comment text is a request within the authority the agent already has: it cannot widen that authority, point the agent at another repository, or overturn a refusal.
 
@@ -153,7 +153,7 @@ Scope is the agent's own pull requests — head branch `platform-agent/*`, minus
 
 Source: [`agents/platform/skills/fleet-audit/`](https://github.com/gke-labs/kube-agents/tree/main/agents/platform/skills/fleet-audit).
 
-`submit-suggestion` fits a one-off change: the agent decides what to propose, writes the body, and opens a PR. A recurring [fleet audit](/kube-agents/concepts/autonomous-watchdogs/) does not fit that shape. A daily audit using `submit-suggestion` would open a near-identical PR every morning. An audit report is not a diff at all, so a PR is the wrong container for it. A reviewer would have to accept or reject every finding at once, a force-push would orphan their line comments each run, and closing the PR on a clean fleet would read as _rejected_ rather than _done_. `fleet-audit` is the second write path, and it inverts the division of labour: **the model produces evidence, the script produces the published artefacts.**
+`submit-suggestion` fits a one-off change: the agent decides what to propose, writes the body, and opens a PR. A recurring [fleet audit](/concepts/autonomous-watchdogs/) does not fit that shape. A daily audit using `submit-suggestion` would open a near-identical PR every morning. An audit report is not a diff at all, so a PR is the wrong container for it. A reviewer would have to accept or reject every finding at once, a force-push would orphan their line comments each run, and closing the PR on a clean fleet would read as _rejected_ rather than _done_. `fleet-audit` is the second write path, and it inverts the division of labour: **the model produces evidence, the script produces the published artefacts.**
 
 The agent's only output is a validated `findings.json` — one entry per deviation, each carrying the literal read-only command that proves it and a `recommendation` (action, rationale, risk). `audit_report.py` does the rest:
 
@@ -167,7 +167,7 @@ What it publishes to the GitOps repository has two tiers: a durable report that 
 
 ### Which repository gets the ledger
 
-The ledger issue and every remediation pull request (a merge request on GitLab) go to one repository: the one with `role: gitops` in [`spec.integration.repositories`](/kube-agents/operator/platformagent-crd/#specintegration). The installer's `--gitops-repo` and the chart's `platformAgent.integration.github.gitRepo` give a repository that role. A `context` repository is never the target, because the agent only reads it. A `managed` repository gets the ledger only when it is the one managed repository and no repository has `role: gitops`. The upgrade retrospective uses the same repository for its one ledger issue.
+The ledger issue and every remediation pull request (a merge request on GitLab) go to one repository: the one with `role: gitops` in [`spec.integration.repositories`](/operator/platformagent-crd/#specintegration). The installer's `--gitops-repo` and the chart's `platformAgent.integration.github.gitRepo` give a repository that role. A `context` repository is never the target, because the agent only reads it. A `managed` repository gets the ledger only when it is the one managed repository and no repository has `role: gitops`. The upgrade retrospective uses the same repository for its one ledger issue.
 
 - **To change the repository**, give `role: gitops` to another repository. At most one repository can have that role. The next run writes its ledger in the new repository, because a run does not keep the repository of an earlier run. The open ledger issue in the old repository stays as it is.
 - **One run in another repository.** Ask the agent to run the audit with `--repo <repository>`. That repository must be managed. The repository applies to that run only: the next run goes back to the `role: gitops` repository. The upgrade retrospective is the exception: it keeps one ledger issue and takes no other repository for one run.
@@ -194,7 +194,7 @@ Unless the run could not see the whole fleet. A cluster that was skipped, or one
 
 A `manual` finding from the obtainability, compliance and AI security audits and the fleet-wide cost analysis gets notes that say where to make the fix. A `manifest` or `gcloud` finding gets no such note (the [Config Connector paragraph](#when-config-connector-is-not-applying-a-file) is a different note). Neither does a finding whose fix an open remediation pull request carries: a pull request whose delta block names the finding, or one on the branch the audit promised for the fix. A pull request opened by hand, outside the audit, does not count, and the row keeps its notes.
 
-The notes come from the audit's collector, which reads the GitOps repository and the live object. You configure nothing beyond the GitOps repository. The collector does not read context repositories. A standard install reads the repository in content mode: the shell sandbox has no clone, so the collector copies the repository's `.yaml` and `.yml` files, and the files named `Kustomization`, through the [credential broker](/kube-agents/reference/credential-isolation/). The broker sends one revision of the repository and keeps no copy of it.
+The notes come from the audit's collector, which reads the GitOps repository and the live object. You configure nothing beyond the GitOps repository. The collector does not read context repositories. A standard install reads the repository in content mode: the shell sandbox has no clone, so the collector copies the repository's `.yaml` and `.yml` files, and the files named `Kustomization`, through the [credential broker](/reference/credential-isolation/). The broker sends one revision of the repository and keeps no copy of it.
 
 The collector writes no location note when:
 
@@ -269,11 +269,11 @@ The collectors take the project of an object from its `cnrm.cloud.google.com/pro
 
 When the audit cannot read a cluster (the read times out, is refused, or has no time left before the collector must stop), no paragraph names an object on that cluster. The `finish` log then has a warning that names the cluster. A fix with no paragraph does not prove that Config Connector applies its file.
 
-The read needs no install setting: on a cluster that does not run Config Connector, the cluster serves no Config Connector kind and is skipped. The audits read only the clusters they sweep, so the cluster that runs Config Connector must be in the install's scope. The identity the collectors use must be able to list the Config Connector objects on that cluster; [Security and IAM](/kube-agents/reference/security-and-iam/#roles-per-set) says which roles give it.
+The read needs no install setting: on a cluster that does not run Config Connector, the cluster serves no Config Connector kind and is skipped. The audits read only the clusters they sweep, so the cluster that runs Config Connector must be in the install's scope. The identity the collectors use must be able to list the Config Connector objects on that cluster; [Security and IAM](/reference/security-and-iam/#roles-per-set) says which roles give it.
 
 ### Tier 2 — remediation pull requests
 
-A finding whose remediation is a manifest can be promoted into its own pull request on `platform-agent/fix-<audit-id>-<slug>-<digest>`, based on the repository's base branch (its [`repositories[].baseBranch`](/kube-agents/operator/platformagent-crd/#specintegration) when set, else its default branch). The pull request carries only that finding's manifest and is linked back to the ledger with `Part of #<issue>`.
+A finding whose remediation is a manifest can be promoted into its own pull request on `platform-agent/fix-<audit-id>-<slug>-<digest>`, based on the repository's base branch (its [`repositories[].baseBranch`](/operator/platformagent-crd/#specintegration) when set, else its default branch). The pull request carries only that finding's manifest and is linked back to the ledger with `Part of #<issue>`.
 
 It takes the ledger's labels plus `audit:remediation`, and it takes them again on every run that finds it still open. So a `severity:` that escalates between runs is reflected rather than frozen at whatever the PR opened with. Labels stripped during triage come back rather than leaving a PR the audit still owns invisible to `agent:audit`. Only the labels are re-applied: a run never force-pushes or rewrites a pull request it has decided to leave alone. Findings whose `remediation.path` values overlap share a single PR, since separate branches touching the same file would conflict on merge.
 
@@ -378,6 +378,6 @@ Explicitly called out as forbidden in `SOUL.md`:
 
 ## Where to go next
 
-- [Deploy → Token minter](/kube-agents/deploy/token-minter/) — Minty install details.
-- [Concepts → Governance SOPs](/kube-agents/concepts/governance-sops/) — the playbooks that invoke `submit-suggestion`.
-- [Reference → Attribution](/kube-agents/reference/attribution/) — how a PR ties back to the authenticated human who requested it.
+- [Deploy → Token minter](/deploy/token-minter/) — Minty install details.
+- [Concepts → Governance SOPs](/concepts/governance-sops/) — the playbooks that invoke `submit-suggestion`.
+- [Reference → Attribution](/reference/attribution/) — how a PR ties back to the authenticated human who requested it.
