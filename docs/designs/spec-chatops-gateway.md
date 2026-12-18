@@ -81,13 +81,18 @@ which nobody wants from a busy channel.
 
 Session state lives in a NATS KV bucket, keyed by session key (the bucket also holds the
 gateway's kept refused home posts under `refused.<backend>.`, bounded in count and age,
-"Proactive posts" below): `contextId`, current pod
+"Proactive posts" below, and the console's hourly direct-chat aggregate under
+`console.chats-direct.<platform>.<hour>`, a count and an hour per platform, the console access
+design's): `contextId`, current pod
 name, bus session name, last-activity timestamp, roster, the task history with each
 task's own addressee (session addressees rotate per incarnation, so a straggler's
 replay must use the addressee its subjects carried, not the record's current one), and
 the active task's serialization record - `taskId`, `correlationId`, the echoed `ask`
 (truncated) and its `submittedAt`, which feed the status card below; the `ask` copy is
-user content, governed by the content rule in the identity section. Runtime state is
+user content, governed by the content rule in the identity section. A chat conversation's
+record also stores its `title`, a prefix of the first ask that started a task: user content
+too, kept for the record's life and shown to checked console logins (the console access
+design's `chats` op). Runtime state is
 not git and not pod annotations; KV is the house answer. A gateway restart rediscovers its sessions
 from KV plus pod labels, so a gateway crash strands nothing - the pods keep running and
 the transcript is on the stream.

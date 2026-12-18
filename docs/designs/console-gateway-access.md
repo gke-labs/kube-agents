@@ -1163,8 +1163,9 @@ What a reviewer should weigh, stated without softening:
    their `count`, and the latest one's activity to the hour. Both are frozen once per UTC hour.
    The first read of the hour computes them: the count is of direct conversations whose record
    was created before the hour, and the time is the latest activity any of them had before it.
-   The record keeps when it was created and, once a turn moves its last activity into a later
-   hour, the activity before that, so a DM active again this hour still gives its earlier time.
+   The record keeps when it was created and, once any activity update (a turn, an executor's
+   terminal relayed or healed, a trigger run) moves its last activity into a later hour, the
+   activity before that, so a DM active again this hour still gives its earlier time.
    The gateway stores the result in the session-state bucket, keyed by platform and hour
    (`console.chats-direct.<platform>.<YYYYMMDDHH>`, outside the `sessions.` keys every session
    scan, watch and reap reads), with a create only the first writer wins. Every later read that
@@ -1205,11 +1206,14 @@ What a reviewer should weigh, stated without softening:
    channel clears its group DM mark. A Slack private channel,
    any other Google Chat space, and every Teams and Discord channel (neither platform gives a
    signal to build on) are untitled while the gateway's `titlePrivateChannels` switch is off, its
-   default until that is decided. A channel's state is the newest any of its threads' turns
+   default until that is decided. A channel made private after a thread was titled keeps the
+   title on that thread's record, but it is not listed. A channel's state is the newest any of its threads' turns
    reported, by when the platform says the turn was sent (a Slack `ts`, a Google Chat
    `createTime`; the gateway's clock where there is none): a turn in a new thread of a channel
    made private hides every older thread's title, and a turn delivered late reopens nothing.
-   `/new` keeps a thread's last word on its channel and when it was given, and a thread that says
+   `/new` on a thread whose last turn saw its channel private keeps that word and its time on a
+   fresh record, with no title and the route the next message would get; one that saw it open is
+   dropped as before, which can only close the channel. A thread that says
    private with no time keeps the channel closed. So does a thread of the channel with no channel
    mark that was active after the newest thread that saw it open: a gateway rolled back past this
    change rewrites a record without its marks, and that thread's turn may have seen the channel
