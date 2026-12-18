@@ -219,8 +219,8 @@ ones that a read of the gateway's lines about a task found.
 The source test of the gateway also reads each function of the package that names a task id: its
 source has an identifier `taskID`, or a field or a method `TaskID`. Each log line of such a
 function carries the task id, but for a closed list by reason, and a new line with no task id
-fails the test. The list has 56 lines: the 2 lines and 8 of the 12 lines of the paragraph above
-(the refusal of a profile task and the 7 lines of the relay), and 46 lines in four classes. 16
+fails the test. The list has 57 lines: the 2 lines and 8 of the 12 lines of the paragraph above
+(the refusal of a profile task and the 7 lines of the relay), and 47 lines in four classes. 17
 lines are for an inbound message for which the function holds no task id at that place: the
 gateway or a door drops, refuses, queues or fails the turn, answers it with no task, or has not
 minted its task yet. The wait of a door gives it no id for a message that started nothing; when

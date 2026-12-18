@@ -1057,6 +1057,7 @@ func TestTheTaskKeysOfTheGatewaysLinesAreNamedAndTheLinesWithNoCorrelationIDAreA
 		"gateway.go: routeTurn: dropping a press on a gateway prompt that is no longer open",
 		"gateway.go: routeTurn: feedback notice",
 		"gateway.go: routeTurn: option click refused: it would join another turn",
+		"gateway.go: routeTurn: option click refused: its card is not the post of the thread's newest report",
 		"gateway.go: routeTurn: option click refused: no report is kept for its message on the session route",
 		"gateway.go: routeTurn: roster read failed; snapshotting requester only",
 		"gateway.go: routeTurn: session lookup failed",
