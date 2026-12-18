@@ -1531,31 +1531,50 @@ class CaseSpanTest(unittest.TestCase):
             out.extend(variants)
         return out
 
-    def test_no_storm_pattern_overlaps_either_end_of_the_dropped_span_word(self):
-        # The word a dropped span becomes must not let wording run across its ends:
-        # no storm pattern may end in a prefix of it, start with a suffix of it, or
-        # hold it whole. A new storm pattern that would overlap it fails here.
+    @classmethod
+    def _storm_overlaps(cls, word):
+        """Every way a storm pattern (classify's or health's) overlaps `word`: one that
+        starts with a suffix of it, ends with a prefix of it, sits inside it, or holds
+        it whole. Each is (the pattern's literal, how)."""
         from eval_dashboard import health
 
-        token = list(self.st.DROPPED_SPAN.lower())
+        token = list(word.lower())
 
         def same(a, b):
             return len(a) == len(b) and all(x is None or y is None or x == y for x, y in zip(a, b))
 
+        found = []
         for regex in (classify.STORM_REASON_RE, health.STORM_REASON_RE):
-            for literal in self._storm_literals(regex.pattern):
-                for k in range(1, len(token) + 1):
-                    self.assertFalse(same(literal[:k], token[-k:]), (literal, "starts with the end of", token))
-                    self.assertFalse(same(literal[-k:], token[:k]), (literal, "ends with the start of", token))
+            for literal in cls._storm_literals(regex.pattern):
+                for k in range(1, min(len(token), len(literal)) + 1):
+                    if same(literal[:k], token[-k:]):
+                        found.append((literal, "starts with the end of the word"))
+                    if same(literal[-k:], token[:k]):
+                        found.append((literal, "ends with the start of the word"))
                 for at in range(len(token) - len(literal) + 1):
-                    self.assertFalse(same(literal, token[at : at + len(literal)]), (literal, "is inside", token))
+                    if same(literal, token[at : at + len(literal)]):
+                        found.append((literal, "is inside the word"))
+                for at in range(len(literal) - len(token) + 1):
+                    if same(token, literal[at : at + len(token)]):
+                        found.append((literal, "holds the word"))
+        return found
+
+    def test_no_storm_pattern_overlaps_either_end_of_the_dropped_span_word(self):
+        # The word a dropped span becomes must not let wording run across it: no storm
+        # pattern may start with its end, end with its start, sit inside it or hold it
+        # whole. A new storm pattern that would overlap it fails here.
+        self.assertEqual(self._storm_overlaps(self.st.DROPPED_SPAN), [])
         self.assertRegex(self.st.DROPPED_SPAN, r"^[a-z0-9][a-z0-9._@\[\]-]*$", "it must still read as a check name")
 
-    def test_the_overlap_guard_catches_the_old_word(self):
-        # The guard above, run on the word that joined "rajectory is empty", fails.
-        literals = self._storm_literals(classify.STORM_REASON_RE.pattern)
-        token = list("case-text")
-        self.assertTrue(any(lit[:1] == token[-1:] for lit in literals))
+    def test_the_overlap_guard_catches_the_old_word_and_a_pattern_that_holds_the_word(self):
+        # The guard itself, run on the word that joined "rajectory is empty", finds the
+        # overlap; and a pattern holding the word in its middle would be found too.
+        self.assertIn((list("trajectory is empty"), "starts with the end of the word"), self._storm_overlaps("case-text"))
+        from unittest import mock
+
+        holder = self._storm_literals("rate " + self.st.DROPPED_SPAN + " limit")
+        with mock.patch.object(classify, "STORM_REASON_RE", re.compile("rate " + self.st.DROPPED_SPAN + " limit")):
+            self.assertIn((holder[0], "holds the word"), self._storm_overlaps(self.st.DROPPED_SPAN))
 
     def test_an_id_closing_the_note_early_does_not_join_the_dropped_span_into_storm_wording(self):
         # The reviewer's case: an id with ")" ends the stored-report note early, and the

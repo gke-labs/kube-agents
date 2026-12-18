@@ -62,8 +62,9 @@ CASE_SPAN_CLOSE = "\u27e7"
 # pattern can overlap either of its ends: no pattern ends in a prefix of it or
 # starts with a suffix of it, so it can't finish wording text before it began or
 # start wording text after it ends (`case-text` once joined a following
-# `rajectory is empty`). test_eval_dashboard_classify holds this for every storm
-# pattern, so a new pattern that would overlap it fails there.
+# `rajectory is empty`), and none holds it whole. test_eval_dashboard_classify
+# holds this for every storm pattern, so a new pattern that would overlap it
+# fails there.
 DROPPED_SPAN = "case-words"
 
 
@@ -267,7 +268,7 @@ def storm_text(reason: str, case_spans: list[list[int]] | None = None) -> str:
     without the note, so neither a mark an agent forged nor the note's ids can move a clause
     or literal boundary out of the parsing's sight. What it finds, mapped back onto the
     reason, the note and every span are then replaced together by DROPPED_SPAN, a word no
-    storm pattern matches. The spans only add to what the no-spans path takes out, so a
+    storm pattern matches, holds or overlaps at either end. The spans only add to what the no-spans path takes out, so a
     reason that reads as a storm without them can stop reading as one, and never the
     reverse."""
     spans = _valid_spans(case_spans, len(reason))
