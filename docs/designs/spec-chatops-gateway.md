@@ -68,8 +68,9 @@ pod at a time.** Concretely:
 - In a group thread, everyone in the room shares the one session. Attribution is per
   turn, in the envelope, not per pod.
 - Each adapter also says where a conversation is: in a channel or space, or a DM or group DM,
-  and whether the channel is open. The record keeps both, and they decide whether the
-  conversation keeps a title for the web console's chat list
+  and whether the channel is open (only Slack and Google Chat ever say so; a Teams or Discord
+  channel never is). The record keeps both, and they decide whether the conversation keeps a
+  title for the web console's chat list
   ([console-gateway-access.md](console-gateway-access.md#security-review), item 8).
 
 This settles the payload spec's open `contextId` scope question: **per conversation

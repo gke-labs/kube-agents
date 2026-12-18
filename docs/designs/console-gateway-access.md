@@ -1155,27 +1155,34 @@ What a reviewer should weigh, stated without softening:
    conversations, the report channels they may read (`scheduled`, `alerts`), and `chats`, an
    install-wide metadata list of chat conversations. Anyone whose login token the gateway checks
    gets the install's Slack, Google Chat, Discord and Teams conversations, whoever's, most
-   recently active first, at most 100 a page with `more`. A row has an id (an HMAC of the
-   conversation key under the install salt, so no channel, thread or space id), the platform,
-   `dm` or `group` and the last activity, and a title only for an open channel or space
-   conversation. A DM's or group DM's row has an id keyed on the UTC date as well, so it changes
-   daily, and its time to the hour; a channel's id is stable and its time exact. No row carries a
-   key, a requester, a turn count or text other than that title, and none can be opened:
-   `conversation` and `transcript` still take only a console conversation the asker owns.
+   recently active first, at most 100 a page with `more`. A channel conversation's row has a
+   stable id (an HMAC of the conversation key under the install salt, so no channel, thread or
+   space id), the platform, the kind and its exact last activity, and a title only for an open
+   channel or space. Direct conversations (DMs and group DMs) get no rows of their own by
+   default: each platform with any gets one `dm` row with an id fixed per platform, their
+   `count`, and the latest one's activity to the hour. The gateway's `aggregateDirectChats`
+   switch, on until that is decided, can list them one by one instead, each with an id that
+   changes daily and its time to the UTC day; such rows can still be followed from day to day by
+   their times. No row carries a key, a requester, a turn count or text other than a title, and
+   none can be opened: `conversation` and `transcript` still take only a console conversation the
+   asker owns.
 
    The title is stored on the conversation's record from its first ask that started a task
-   (not a click or a message action), through the Slack thread title's sanitizer and the answer
-   scrubber's credential rules. Later asks don't change it; a record `/new` or the idle prune
-   removes is titled again by its next qualifying ask, and a conversation from before this change
-   by its next qualifying ask after the upgrade. Each adapter reads the conversation's place off
-   the platform. A Slack public channel, a Teams channel whose `membershipType` is `standard` and
-   a Google Chat `SPACE` whose `accessState` is `DISCOVERABLE` are open, and titled. A Slack
-   private channel, any other Teams channel, a Google Chat space that doesn't say it is
-   discoverable, and every Discord guild channel are private and untitled while the gateway's
-   private-channel switch (`titlePrivateChannels`) is off, its default until that is decided. A
-   Slack `im` or `mpim`, a Google Chat `DIRECT_MESSAGE` or `GROUP_CHAT`, a Teams personal or group
-   chat, a Discord DM, and anything an adapter can't place (a legacy Google Chat `ROOM`) never get
-   one.
+   (not a click or a message action), through the Slack thread title's sanitizer. An ask that the
+   answer scrubber touches gives no title, nor does one holding a long token of mixed case and
+   digits, combining marks taken out first; a later clean ask can title the conversation. Later
+   asks don't change a title; a record `/new` or the idle prune removes is titled again by its
+   next qualifying ask, and a conversation from before this change by its next qualifying ask
+   after the upgrade. Each adapter reads the conversation's place off the platform. A Slack
+   public channel and a Google Chat `SPACE` discoverable to the whole organization (`accessState`
+   `DISCOVERABLE`, `audience` `audiences/default`) are open, and titled. A Slack private channel,
+   any other Google Chat space, and every Teams and Discord channel (neither platform gives a
+   signal to build on) are untitled while the gateway's `titlePrivateChannels` switch is off, its
+   default until that is decided. A channel's state is the newest any of its threads' turns
+   reported: a turn in a new thread of a channel made private hides every older thread's title.
+   A channel with no turns since keeps its last known state until its records are reaped. A Slack
+   `im` or `mpim`, a Google Chat `DIRECT_MESSAGE` or `GROUP_CHAT`, a Teams personal or group chat,
+   a Discord DM, and anything an adapter can't place (a legacy Google Chat `ROOM`) never get one.
 
 9. **The agent's own tools and credentials do not change**, with one consequence to weigh. On an
    install whose role set lets the agent create pods on its own cluster, the agent could be
