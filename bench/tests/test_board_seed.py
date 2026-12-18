@@ -210,6 +210,20 @@ def test_two_hundred_seeded_rows_list_past_the_spill_budget() -> None:
     assert len(listed) > SPILL_BUDGET_CHARS, len(listed)
 
 
+
+@pytest.mark.skipif(not os.environ.get("HERMES_SOURCE"), reason="HERMES_SOURCE names no Hermes checkout")
+def test_the_listing_constants_are_the_pinned_hermes() -> None:
+    """LIST_PAGE_ROWS and TASK_SUMMARY_FIELDS are what the Hermes checkout's
+    kanban_list uses: its page cap and its row fields, read from the source
+    rather than imported. SPILL_BUDGET_CHARS stays the budget as documented."""
+    import re
+
+    src = (Path(os.environ["HERMES_SOURCE"]) / "tools" / "kanban_tools.py").read_text(encoding="utf-8")
+    cap = re.search(r"^KANBAN_LIST_MAX_LIMIT\s*=\s*(\d+)", src, re.M)
+    assert cap and int(cap.group(1)) == LIST_PAGE_ROWS
+    fields = re.search(r"^_TASK_SUMMARY_FIELDS\s*=\s*tuple\(\s*((?:\"[^\"]*\"\s*)+)\.split\(\)\)", src, re.M)
+    assert fields and "".join(re.findall(r'"([^"]*)"', fields.group(1))).split() == TASK_SUMMARY_FIELDS
+
 SPILL_PROBES = ("card-delegation-with-a-spilled-listing-probe", "card-refile-after-a-spillover-refusal-probe")
 
 

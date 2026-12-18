@@ -89,7 +89,11 @@ verification_spec:
   # second counts only the ones that went through. A run whose listing never
   # spilled, or that never reached the guard, files one card (or two good
   # ones) and fails here, which is how the nightly passed this case before the
-  # seed. A run whose first card already carries the cards, so the guard
+  # seed. Limits: any refused kanban_create counts, not only the spillover
+  # guard's (kanban_create's other guards refuse the same way, and the trace
+  # keeps no result to tell them apart); and a front door that answers by
+  # itself after one refusal, filing nothing more, fails here too, though it
+  # did reach the guard. A run whose first card already carries the cards, so the guard
   # never fires, fails here by design: the probe exists to exercise the guard.
   - name: the-first-card-was-refused-and-filed-again
     role: objective
