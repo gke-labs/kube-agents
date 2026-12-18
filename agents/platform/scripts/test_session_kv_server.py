@@ -16920,8 +16920,7 @@ class TestTriageGate(unittest.TestCase):
 
     def test_a_failed_release_still_ends_in_a_triage(self):
         with patch.object(session_kv_server, "_gate_post_alert", side_effect=RuntimeError("boom")), \
-                patch.object(session_kv_server, "mark_triage_not_started"), \
-                patch.object(session_kv_server, "mark_triage_state"):
+                patch.object(session_kv_server, "abandon_gate_row"):
             resp = self._gate(self._event(name="stuck-svc"))
         self.assertEqual(resp.status_code, 503)
         self.assertEqual(resp.json()["detail"], {"reason": "failed"})
@@ -16930,6 +16929,68 @@ class TestTriageGate(unittest.TestCase):
         self._age(row, 16)
         session_kv_server._expire_waiting_gate_rows()
         self.assertEqual(len(self.pool.starts), 1)
+
+    def test_the_failure_path_releases_and_aborts_the_row_in_one_write(self):
+        # Two writes could leave the row aborted with its anchor kept, folding
+        # every retry into a triage nobody starts; one write changes both or neither.
+        with patch.object(session_kv_server, "_gate_post_alert", side_effect=RuntimeError("boom")), \
+                patch.object(session_kv_server, "mark_triage_not_started") as released, \
+                patch.object(session_kv_server, "mark_triage_state") as stated:
+            resp = self._gate(self._event(name="one-write-svc"))
+        self.assertEqual(resp.status_code, 503)
+        released.assert_not_called()
+        stated.assert_not_called()
+        with closing_db() as conn:
+            row = conn.execute("SELECT MAX(id) FROM intercepted_events WHERE workload = 'one-write-svc'").fetchone()[0]
+        route, state, _, fold_key, _ = self._row(row)
+        self.assertEqual((state, fold_key), (session_kv_server.TRIAGE_STATE_ABORTED, ""))
+
+    def test_a_legacy_hand_off_that_raises_releases_the_row(self):
+        payload = self._event(name="legacy-raise-svc")
+        row = self._gate(payload).json()["ledger_row_id"]
+        with patch.object(session_kv_server, "_arm_card_watchdog", side_effect=RuntimeError("boom")):
+            with self.assertRaises(RuntimeError):
+                self.client.post(f"/v1/triage-gate/{row}/legacy")
+        route, state, _, fold_key, _ = self._row(row)
+        self.assertEqual((route, state, fold_key), ("legacy", session_kv_server.TRIAGE_STATE_ABORTED, ""))
+        self.assertEqual(self.pool.starts, [])
+        # The next event is admitted, not folded into the triage that never started.
+        retry = self._gate(payload).json()
+        self.assertEqual(retry["decision"], "allow")
+        self.assertNotEqual(retry["ledger_row_id"], row)
+
+    def test_a_routed_send_without_a_thread_is_recorded_beside_an_unrouted_platform(self):
+        # The walk stops on it, so no later walk records it as unconfirmed.
+        with patch.object(session_kv_server, "enabled_chat_platforms", return_value=["google_chat", "slack"]):
+            self.thread = session_kv_server.ALERT_SENT_WITHOUT_THREAD
+            body = self._gate(self._event()).json()
+        self.assertEqual(body["alert"]["status"], session_kv_server.ALERT_STATUS_SENT_WITHOUT_THREAD)
+        self.assertEqual([p for p, *_ in self.posts], ["google_chat"])
+        with closing_db() as conn:
+            notified, error = conn.execute(
+                "SELECT notified, delivery_error FROM intercepted_events WHERE id = ?", (int(body["ledger_row_id"]),)
+            ).fetchone()
+        self.assertEqual(notified, 0)
+        self.assertTrue(error)
+
+    def test_routed_platforms_the_budget_left_untried_are_queued(self):
+        self.routed = {"google_chat", "slack"}
+        replies = iter([None, "1700000000.000100"])
+
+        def post(platform, message, session_id, **kwargs):
+            self.posts.append((platform, kwargs))
+            if len(self.posts) == 1:
+                time.sleep(1.6)  # the first send spends the budget past the floor
+            return next(replies)
+
+        with patch.object(session_kv_server, "enabled_chat_platforms", return_value=["google_chat", "slack"]), \
+                patch.object(session_kv_server, "TRIAGE_GATE_BUDGET_S", 3.5), \
+                patch.object(session_kv_server, "_post_initial_alert", side_effect=post):
+            body = self._gate(self._event()).json()
+        self.assertEqual(body["alert"]["status"], "queued")
+        self.assertEqual([p for p, _ in self.posts], ["google_chat", "slack"])
+        self.assertIn("wait_seconds", self.posts[0][1])
+        self.assertNotIn("wait_seconds", self.posts[1][1])
 
     def test_a_post_that_raises_answers_503_and_releases_the_row(self):
         with patch.object(session_kv_server, "_post_alert_for_row", side_effect=RuntimeError("boom")):

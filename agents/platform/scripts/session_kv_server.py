@@ -2954,6 +2954,27 @@ def mark_triage_not_started(event_row_id: Optional[int]) -> None:
         logger.error(f"Failed to release the fold anchor on ledger row {event_row_id}: {exc}")
 
 
+def abandon_gate_row(event_row_id: Optional[int]) -> None:
+    """Release a gate row's fold anchor and mark its triage aborted, in one write.
+
+    One statement, so the row never ends up aborted with its anchor still set,
+    which would fold every retry into a triage nobody starts: either both
+    columns change, or neither does and the row stays where the expiry sweep
+    finds it. Best-effort, as the other ledger corrections.
+    """
+    if not event_row_id:
+        return
+    try:
+        with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=LEDGER_WRITE_TIMEOUT_S)) as conn:
+            with conn:
+                conn.execute(
+                    "UPDATE intercepted_events SET fold_key = '', triage_state = ? WHERE id = ?",
+                    (TRIAGE_STATE_ABORTED, int(event_row_id)),
+                )
+    except Exception as exc:
+        logger.error(f"Failed to abandon the triage of gate row {event_row_id}: {exc}")
+
+
 def _payload_controller_ref(payload: Dict[str, Any]) -> str:
     """The event's `context.controller_ref` when it has the expected shape and a
     kind in FOLDABLE_CONTROLLER_KINDS, else ""."""
@@ -5629,14 +5650,16 @@ def _post_alert_for_row(
     candidates: Optional[list[str]] = None,
     deadline: Optional[float] = None,
     record_failure: bool = True,
+    left_out: Optional[list[str]] = None,
 ) -> _AlertOutcome:
     """Post a ledger row's alert and register its thread: steps 1 and 2 of `_trigger_agent_troubleshooter`.
 
     The triage gate (`_gate_post_alert`) narrows the walk: ``candidates`` is the
     platforms to try, in order, after it has ruled out a headless install;
     ``deadline`` (``time.monotonic()``) bounds each send and ends the walk once
-    it passes; and ``record_failure=False`` leaves the row's delivery to a
-    later walk over the platforms it left out.
+    it passes; ``record_failure=False`` leaves the row's delivery to a later
+    walk over the platforms it left out; and ``left_out``, when given, gets the
+    candidates the deadline left untried, whose walk records the delivery then.
     """
     # 1. Post initial warning notification to Google Chat or Slack.
     #
@@ -5677,11 +5700,13 @@ def _post_alert_for_row(
             active_platform = walk[0]
         thread_id = None
         kept = False
-        for candidate in walk:
+        untried: list[str] = []
+        for index, candidate in enumerate(walk):
             wait_seconds = None
             if deadline is not None:
                 wait_seconds = deadline - time.monotonic()
                 if wait_seconds < TRIAGE_GATE_MIN_SEND_S:
+                    untried = list(walk[index:])
                     break
             message = _alert_for(candidate, alert_msg, slack_alert_msg)
             thread_id = (
@@ -5739,7 +5764,10 @@ def _post_alert_for_row(
             # mode is false reassurance.
             # A kept alert is final; a failure the gate will hand to a walk
             # over the platforms it left out is that walk's to record.
-            if record_failure or kept:
+            # A send without a thread ends the walk, so no later walk records it.
+            if left_out is not None:
+                left_out.extend(untried)
+            if (record_failure and not untried) or kept or notice is not None:
                 mark_delivery_failed(
                     event_row_id,
                     f"kept by the gateway for its digest: no home channel on {active_platform!r}"
@@ -8819,13 +8847,15 @@ def _gate_post_alert(
         # quota already claimed.
         background_tasks.add_task(_post_alert_queued, session_id, alert, None)
         return queued
+    left_out: list[str] = []
     outcome = _post_alert_for_row(
         session_id, alert.alert_msg, alert.event_row_id, slack_alert_msg=alert.slack_alert_msg,
         alert_title=alert.alert_title, alert_kind=alert.alert_kind, candidates=routed, deadline=deadline,
-        record_failure=not unrouted,
+        record_failure=not unrouted, left_out=left_out,
     )
-    if outcome.status == ALERT_STATUS_FAILED and unrouted:
-        background_tasks.add_task(_post_alert_queued, session_id, alert, unrouted)
+    if outcome.status == ALERT_STATUS_FAILED and (left_out or unrouted):
+        # The routed platforms the budget left untried, then the unrouted ones.
+        background_tasks.add_task(_post_alert_queued, session_id, alert, left_out + unrouted)
         return queued
     return outcome
 
@@ -8947,6 +8977,18 @@ def _hand_gate_row_to_legacy(row_id: int) -> str:
     claimed = _claim_gate_row(row_id, None)
     if claimed != "ok":
         return claimed
+    try:
+        return _start_claimed_gate_row(row_id)
+    except Exception:
+        # The claim moved the row out of the sweep's reach and a retry gets 409:
+        # release it, as trigger_agent_troubleshooter does, so the next sibling
+        # is admitted rather than folded into a triage that never started.
+        abandon_gate_row(row_id)
+        raise
+
+
+def _start_claimed_gate_row(row_id: int) -> str:
+    """The hand-off's steps after its claim: post the alert if the gate never answered, arm the watchdog, queue the start."""
     with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=LEDGER_WRITE_TIMEOUT_S)) as conn:
         session_id, raw = conn.execute(
             "SELECT session_id, gate_record FROM intercepted_events WHERE id = ?", (int(row_id),)
@@ -9087,8 +9129,7 @@ def triage_gate(
     except Exception as exc:
         # Released before the 503, so the watcher's retry is gated again
         # rather than folded into a row whose triage nobody will start.
-        mark_triage_not_started(row_id)
-        mark_triage_state(row_id, TRIAGE_STATE_ABORTED)
+        abandon_gate_row(row_id)
         logger.error(f"Triage gate could not finish allowing ledger row {row_id} for session {session_id}: {exc}")
         raise HTTPException(status_code=503, detail={"reason": TRIAGE_GATE_FAILED})
     _stamp_watcher_session_origin(session_id, kind)
