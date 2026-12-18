@@ -912,6 +912,24 @@ class WatcherRelayOverTheSocketTest(unittest.TestCase):
         self.assertEqual(status, 504, body)
         self.assertEqual(json.loads(body)["code"], "UPSTREAM_TIMEOUT")
 
+    def test_a_watch_whose_connect_used_up_the_deadline_is_refused_504(self):
+        # The connect holds the tunnel request to the proxy. A watch arms no
+        # total deadline on its reads, so the time is checked after the connect.
+        # The endpoint is cached, so no describe runs: the describe has a
+        # deadline of its own, and this test is for the connect to the cluster.
+        key = ("kagents-dev", "us-east4", "fleet-a")
+        CredentialProxyHandler.watcher_endpoints[key] = (time.monotonic() + 300, "fleet-a.example.internal", "")
+        with mock.patch.object(credential_proxy, "API_RELAY_DEADLINE_S", 0):
+            status, body = self._request(
+                "GET", "/v1/k8s/kagents-dev/us-east4/fleet-a/api/v1/events?watch=true"
+            )
+        self.assertEqual(status, 504, body)
+        self.assertEqual(json.loads(body)["code"], "UPSTREAM_TIMEOUT")
+        # The connect was made, and no request followed it.
+        self.assertEqual(self.k8s_hosts, [("fleet-a.example.internal", "")])
+        self.assertEqual(self.google_requests, [])
+        self.assertEqual(self.k8s_requests, [])
+
     def test_a_truncated_content_length_k8s_response_is_refused_502(self):
         self.truncate_content_length = True
         for path, headers in (
@@ -1062,21 +1080,35 @@ class HttpsProxyTunnelTest(unittest.TestCase):
         self.assertFalse(any(k.lower() == "authorization" for k in conn._tunnel_headers))
         self.assertLessEqual({k.lower() for k in conn._tunnel_headers}, {"host"})
 
-    def test_lowercase_https_proxy_and_bare_host_port_work(self):
+    def test_the_proxy_variables_are_read_as_for_an_external_entry(self):
+        # One reader for the broker (`mcp_external_transport.proxy_for`): the
+        # upper-case form wins when the two differ, the lower-case form is read
+        # when it is the only one, and a value with no scheme is refused.
         relay = credential_proxy.GoogleApiRelay()
-        with mock.patch.dict(
-            os.environ,
-            {"HTTPS_PROXY": "http://upper.example:3128", "https_proxy": "lower.example:8080"},
-            clear=True,
-        ):
+        both = {"HTTPS_PROXY": "http://upper.example:3128", "https_proxy": "http://lower.example:8080"}
+        with mock.patch.dict(os.environ, both, clear=True):
             conn = relay.connection("pubsub.googleapis.com")
-        self.assertEqual(conn.host, "lower.example")
-        self.assertEqual(conn.port, 8080)
+        self.assertEqual((conn.host, conn.port), ("upper.example", 3128))
         self.assertEqual(conn._tunnel_host, "pubsub.googleapis.com")
         self.assertEqual(conn._tunnel_port, 443)
         self.assertIs(conn._context, relay._tls_context)
+        with mock.patch.dict(os.environ, {"https_proxy": "http://lower.example:8080"}, clear=True):
+            conn = relay.connection("pubsub.googleapis.com")
+        self.assertEqual((conn.host, conn.port), ("lower.example", 8080))
+        with mock.patch.dict(os.environ, {"HTTPS_PROXY": "lower.example:8080"}, clear=True):
+            with self.assertRaises(mcp_external_transport.ProxyRefused):
+                relay.connection("pubsub.googleapis.com")
+        # The same answer as the module gives an external entry, for each case.
+        for env in (both, {"https_proxy": "http://lower.example:8080"}, {"NO_PROXY": "*", **both}):
+            with self.subTest(env=env), mock.patch.dict(os.environ, env, clear=True):
+                conn = relay.connection("pubsub.googleapis.com")
+                expected = mcp_external_transport.proxy_for("pubsub.googleapis.com", 443, os.environ)
+                self.assertEqual(
+                    (conn.host, conn.port) if getattr(conn, credential_proxy.API_RELAY_PROXIED_ATTR) else None,
+                    expected,
+                )
 
-    def test_default_proxy_ports_and_empty_lowercase_override(self):
+    def test_default_proxy_port_and_an_empty_lowercase_form_does_not_turn_the_proxy_off(self):
         relay = credential_proxy.GoogleApiRelay()
         with mock.patch.dict(os.environ, {"HTTPS_PROXY": "http://proxy.corp.example"}, clear=True):
             conn = relay.connection("container.googleapis.com")
@@ -1091,9 +1123,9 @@ class HttpsProxyTunnelTest(unittest.TestCase):
             clear=True,
         ):
             conn = relay.connection("container.googleapis.com")
-        self.assertEqual(conn.host, "container.googleapis.com")
-        self.assertEqual(conn.port, 443)
-        self.assertIsNone(conn._tunnel_host)
+        # The first form with a value wins: an empty one is not a value.
+        self.assertEqual((conn.host, conn.port), ("proxy.corp.example", 3128))
+        self.assertEqual(conn._tunnel_host, "container.googleapis.com")
 
     def test_direct_connection_when_https_proxy_is_unset(self):
         relay = credential_proxy.GoogleApiRelay()
@@ -1113,7 +1145,7 @@ class HttpsProxyTunnelTest(unittest.TestCase):
         for var_name in ("NO_PROXY", "no_proxy"):
             env = {
                 "HTTPS_PROXY": "http://proxy.corp.example:3128",
-                var_name: ".googleapis.com,10.0.0.0/8,*.example.internal,[fd00::1],fd00:0:0:0::2,::1,fd01::/16",
+                var_name: ".googleapis.com,10.0.0.0/8,*.example.internal,fd00::1,fd00:0:0:0::2,::1,fd01::/16",
             }
             with mock.patch.dict(os.environ, env, clear=True):
                 api_conn = relay.connection("container.googleapis.com")
@@ -1139,6 +1171,16 @@ class HttpsProxyTunnelTest(unittest.TestCase):
                     self.assertIsNone(conn._tunnel_host)
             self.assertEqual(non_matching_conn.host, "proxy.corp.example")
             self.assertEqual(non_matching_conn._tunnel_host, "notgoogleapis.com")
+            # As in Go's httpproxy, which the gateway and kube-proxy use: an
+            # entry with a dot in front names the subdomains and not the apex,
+            # and brackets with no port are no address form.
+            with mock.patch.dict(os.environ, env, clear=True):
+                apex_conn = relay.connection("googleapis.com")
+            self.assertEqual(apex_conn._tunnel_host, "googleapis.com")
+            bracket_env = {"HTTPS_PROXY": "http://proxy.corp.example:3128", var_name: "[fd00::1]"}
+            with mock.patch.dict(os.environ, bracket_env, clear=True):
+                bracket_conn = _real_k8s_connection("fd00::1", "")
+            self.assertEqual(bracket_conn.host, "proxy.corp.example")
 
         # "*" inside a comma-separated NO_PROXY list bypasses every host.
         with mock.patch.dict(
@@ -1240,7 +1282,7 @@ class HttpsProxyTunnelTest(unittest.TestCase):
                 self.assertEqual(headers.get("host"), "[fd00::1]:443")
                 self.assertNotIn("authorization", headers)
 
-    def test_malformed_https_proxy_raises_non_invalid_url_http_exception_without_logging_url(self):
+    def test_a_proxy_url_in_a_form_the_broker_does_not_use_is_refused_without_the_url(self):
         relay = credential_proxy.GoogleApiRelay()
         for bad_proxy in (
             "http://",
@@ -1249,13 +1291,21 @@ class HttpsProxyTunnelTest(unittest.TestCase):
             "http://[::1::2]:3128",
             "https://proxy-url-must-not-log.example:443",
             "socks5://proxy-url-must-not-log.example:1080",
+            # A user, a path, no scheme and port 0: no form of spec.proxy.httpsProxy.
+            "http://user:pw-must-not-log@proxy-url-must-not-log.example:3128",
+            "http://proxy-url-must-not-log.example:3128/path",
+            "proxy-url-must-not-log.example:3128",
+            "http://proxy-url-must-not-log.example:0",
         ):
             with self.subTest(proxy=bad_proxy):
                 with mock.patch.dict(os.environ, {"HTTPS_PROXY": bad_proxy}, clear=True):
-                    with self.assertRaises(http.client.HTTPException) as ctx:
+                    with self.assertRaises(mcp_external_transport.ProxyRefused) as ctx:
                         relay.connection("container.googleapis.com")
-                    self.assertNotIsInstance(ctx.exception, http.client.InvalidURL)
+                    with self.assertRaises(mcp_external_transport.ProxyRefused):
+                        _real_k8s_connection("fleet-a.example.internal", "", relay)
+                    self.assertIsInstance(ctx.exception, OSError)
                     self.assertNotIn("proxy-url-must-not-log.example", str(ctx.exception))
+                    self.assertNotIn("pw-must-not-log", str(ctx.exception))
                     self.assertNotIn("deadbeef", str(ctx.exception))
 
     def test_tls_inspection_exempt_pattern_tracks_host_universe_domain(self):
@@ -1270,6 +1320,15 @@ class HttpsProxyTunnelTest(unittest.TestCase):
         self.assertEqual(
             credential_proxy._tls_inspection_exempt_pattern("monitoring.apis-tpczero.goog."),
             "*.apis-tpczero.goog",
+        )
+        # A GKE DNS endpoint has two labels in front of the suffix: the text
+        # names the wildcard that the field text and the upgrade table name.
+        for host in (DNS_ENDPOINT_HOST, "GKE-0123abcd-1.europe-west1.gke.goog.", "gke.goog"):
+            with self.subTest(host=host):
+                self.assertEqual(credential_proxy._tls_inspection_exempt_pattern(host), "*.gke.goog")
+        # A look-alike suffix is not the known one.
+        self.assertEqual(
+            credential_proxy._tls_inspection_exempt_pattern("a.b.notgke.goog"), "*.b.notgke.goog"
         )
 
 
@@ -1677,7 +1736,7 @@ class GoogleApiRelayProxyTLSTest(unittest.TestCase):
         self.assertTrue(
             body["error"].startswith(f"TLS certificate verification for {DNS_ENDPOINT_HOST} "), body["error"]
         )
-        self.assertIn("*.us-east4.gke.goog", body["error"])
+        self.assertIn("Exempt *.gke.goog from TLS inspection", body["error"])
         self.assertIn(credential_proxy.API_RELAY_OPT_IN_FIELD, body["error"])
         self.assertNotIn(str(dns_proxy.port), body["error"])
         self.assertEqual(len(dns_proxy.connect_requests), 1)

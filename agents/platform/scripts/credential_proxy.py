@@ -1020,29 +1020,19 @@ API_RELAY_FIELDS_QUERY_SAFE_CHARS = ",/()"
 API_RELAY_ACCEPT = "application/json"
 API_RELAY_UPSTREAM_PORT = 443
 # Outbound HTTPS relay connections (Cloud API and watcher K8s) honor the
-# standard HTTPS_PROXY / https_proxy and NO_PROXY / no_proxy variables that
-# spec.proxy sets on the broker container.
-HTTPS_PROXY_ENV = "HTTPS_PROXY"
-HTTPS_PROXY_ENV_LOWER = "https_proxy"
-NO_PROXY_ENV = "NO_PROXY"
-NO_PROXY_ENV_LOWER = "no_proxy"
-NO_PROXY_SEPARATOR = ","
-NO_PROXY_CIDR_SEPARATOR = "/"
-NO_PROXY_ALL_WILDCARD = "*"
-NO_PROXY_WILDCARD_PREFIX = "*."
-NO_PROXY_DOT_PREFIX = "."
-NO_PROXY_PORT_SEPARATOR = ":"
-MAX_TCP_PORT = 65535
+# HTTPS_PROXY and NO_PROXY variables that spec.proxy sets on the broker
+# container. `mcp_external_transport.proxy_for` reads them: the broker has one
+# reader of the proxy URL and of NO_PROXY, with the rule of Go's `httpproxy`
+# that the gateway and kube-proxy use. What is here is the form of the tunnel
+# request for an IPv6 target, and the parts of the wildcard the 502 names.
+RELAY_HOST_LABEL_SEPARATOR = "."
+RELAY_EXEMPT_WILDCARD_PREFIX = "*."
 IPV6_HOST_BRACKETS = "[]"
 IPV6_HOST_OPEN = "["
 IPV6_HOST_CLOSE = "]"
-HTTPS_PROXY_SCHEME_SEPARATOR = "://"
-HTTPS_PROXY_DEFAULT_SCHEME = "http"
-HTTPS_PROXY_TLS_SCHEME = "https"
+IPV6_HOST_MARK = ":"
+HTTPS_PROXY_TUNNEL_PORT_SEPARATOR = ":"
 HTTPS_PROXY_TUNNEL_HOST_HEADER = "Host"
-HTTPS_PROXY_DEFAULT_PORT_BY_SCHEME: dict[str, int] = {
-    "http": 80,
-}
 API_RELAY_PROXIED_ATTR = "_kube_agents_via_proxy"
 # The Cloud API relay verifies upstream Google API certificates against the
 # image's public roots only, never against SSL_CERT_FILE (spec.proxy.caBundleRef),
@@ -1053,6 +1043,11 @@ CLOUD_API_RELAY_CA_BUNDLE_ENV = "CREDENTIAL_PROXY_CLOUD_API_RELAY_CA_BUNDLE"
 API_RELAY_TLS_VERIFY_FAILED_CODE = "UPSTREAM_TLS_VERIFY_FAILED"
 API_RELAY_OPT_IN_FIELD = "spec.proxy.trustCABundleForCloudAPIRelay"
 API_RELAY_EXEMPT_WILDCARD = "*.googleapis.com"
+# Suffixes whose hosts have more than one label in front, so the 502 names the
+# wildcard of the suffix and not of the parent of the host: a GKE DNS endpoint
+# is `gke-<id>.<location>.gke.goog`, and the field text, values.yaml and the
+# upgrade table tell the admin to exempt `*.gke.goog`.
+API_RELAY_EXEMPT_KNOWN_SUFFIXES = ("gke.goog",)
 # The text of the 502 UPSTREAM_TLS_VERIFY_FAILED: `{host}` is the upstream,
 # `{exempt}` the wildcard to exempt at the proxy, `{field}` the opt-in. It
 # names no proxy address. The first is for an install with the opt-in unset.
@@ -11422,103 +11417,20 @@ def _public_roots_ssl_context() -> ssl.SSLContext:
     return context
 
 
-def _https_proxy_url() -> str:
-    """Return the configured HTTPS proxy URL, or '' when none is set."""
-    if HTTPS_PROXY_ENV_LOWER in os.environ:
-        return os.environ[HTTPS_PROXY_ENV_LOWER].strip()
-    return os.environ.get(HTTPS_PROXY_ENV, "").strip()
-
-
 def _tls_inspection_exempt_pattern(host: str) -> str:
-    """Return the wildcard domain to exempt from TLS inspection for `host`."""
-    cleaned = host.strip().rstrip(NO_PROXY_DOT_PREFIX).lower()
-    if NO_PROXY_DOT_PREFIX in cleaned:
-        _, _, parent = cleaned.partition(NO_PROXY_DOT_PREFIX)
-        if parent:
-            return f"{NO_PROXY_WILDCARD_PREFIX}{parent}"
+    """Return the wildcard domain to exempt from TLS inspection for `host`.
+
+    A host under a suffix of API_RELAY_EXEMPT_KNOWN_SUFFIXES gets the wildcard
+    of that suffix. Any other host loses its first label.
+    """
+    cleaned = host.strip().rstrip(RELAY_HOST_LABEL_SEPARATOR).lower()
+    for suffix in API_RELAY_EXEMPT_KNOWN_SUFFIXES:
+        if cleaned == suffix or cleaned.endswith(f"{RELAY_HOST_LABEL_SEPARATOR}{suffix}"):
+            return f"{RELAY_EXEMPT_WILDCARD_PREFIX}{suffix}"
+    _, separator, parent = cleaned.partition(RELAY_HOST_LABEL_SEPARATOR)
+    if separator and parent:
+        return f"{RELAY_EXEMPT_WILDCARD_PREFIX}{parent}"
     return cleaned or API_RELAY_EXEMPT_WILDCARD
-
-
-def _parse_no_proxy_entry(entry: str) -> tuple[str, int | None] | None:
-    """Split a NO_PROXY entry into `(host_pattern, port)`, or `None` if malformed."""
-    if entry.startswith(IPV6_HOST_OPEN):
-        end = entry.find(IPV6_HOST_CLOSE)
-        if end <= 1:
-            return None
-        host_part = entry[1:end]
-        rest = entry[end + 1 :]
-        if not rest:
-            return host_part, None
-        if not rest.startswith(NO_PROXY_PORT_SEPARATOR):
-            return None
-        port_text = rest[len(NO_PROXY_PORT_SEPARATOR) :]
-        if not (port_text.isascii() and port_text.isdigit()):
-            return None
-        parsed_port = int(port_text)
-        if parsed_port < 1 or parsed_port > MAX_TCP_PORT:
-            return None
-        return host_part, parsed_port
-    if entry.count(NO_PROXY_PORT_SEPARATOR) == 1:
-        host_part, port_text = entry.split(NO_PROXY_PORT_SEPARATOR, 1)
-        if not host_part or not (port_text.isascii() and port_text.isdigit()):
-            return None
-        parsed_port = int(port_text)
-        if parsed_port < 1 or parsed_port > MAX_TCP_PORT:
-            return None
-        return host_part, parsed_port
-    return entry, None
-
-
-def _proxy_bypass(host: str, port: int | None = None) -> bool:
-    """Return True when `(host, port)` matches NO_PROXY / no_proxy (wildcard, DNS, IP, or CIDR)."""
-    raw = os.environ.get(NO_PROXY_ENV_LOWER)
-    if raw is None:
-        raw = os.environ.get(NO_PROXY_ENV, "")
-    if not raw:
-        return False
-    stripped_host = host.strip(IPV6_HOST_BRACKETS).rstrip(NO_PROXY_DOT_PREFIX).lower()
-    if not stripped_host:
-        return False
-    try:
-        address: ipaddress.IPv4Address | ipaddress.IPv6Address | None = ipaddress.ip_address(stripped_host)
-    except ValueError:
-        address = None
-    for entry in raw.split(NO_PROXY_SEPARATOR):
-        candidate = entry.strip()
-        if not candidate:
-            continue
-        if candidate == NO_PROXY_ALL_WILDCARD:
-            return True
-        if NO_PROXY_CIDR_SEPARATOR in candidate:
-            if address is not None:
-                try:
-                    if address in ipaddress.ip_network(candidate, strict=False):
-                        return True
-                except ValueError:
-                    continue
-            continue
-        parsed_entry = _parse_no_proxy_entry(candidate)
-        if parsed_entry is None:
-            continue
-        entry_host, entry_port = parsed_entry
-        if entry_port is not None and (port is None or entry_port != port):
-            continue
-        if address is not None:
-            try:
-                if address == ipaddress.ip_address(entry_host):
-                    return True
-            except ValueError:
-                continue
-            continue
-        dns_candidate = entry_host.strip().lower()
-        if dns_candidate.startswith(NO_PROXY_WILDCARD_PREFIX):
-            dns_candidate = dns_candidate[len(NO_PROXY_WILDCARD_PREFIX) - 1 :]
-        bare = dns_candidate.strip(NO_PROXY_DOT_PREFIX)
-        if not bare:
-            continue
-        if stripped_host == bare or stripped_host.endswith(f"{NO_PROXY_DOT_PREFIX}{bare}"):
-            return True
-    return False
 
 
 def _https_connection_via_proxy(
@@ -11528,34 +11440,21 @@ def _https_connection_via_proxy(
     timeout: float,
     context: ssl.SSLContext,
 ) -> http.client.HTTPSConnection:
-    """Open an HTTPSConnection to `host:port`, tunneling via HTTPS_PROXY when configured."""
-    proxy_url = _https_proxy_url()
-    if proxy_url and not _proxy_bypass(host, port):
-        candidate = (
-            proxy_url
-            if HTTPS_PROXY_SCHEME_SEPARATOR in proxy_url
-            else f"{HTTPS_PROXY_DEFAULT_SCHEME}{HTTPS_PROXY_SCHEME_SEPARATOR}{proxy_url}"
-        )
-        try:
-            parsed = urllib.parse.urlsplit(candidate)
-        except ValueError as exc:
-            raise http.client.HTTPException("HTTPS_PROXY is not a valid URL") from exc
-        scheme = parsed.scheme.lower()
-        if scheme == HTTPS_PROXY_TLS_SCHEME:
-            raise http.client.HTTPException(
-                "HTTPS_PROXY with https scheme is not supported for HTTP CONNECT tunneling"
-            )
-        if scheme not in HTTPS_PROXY_DEFAULT_PORT_BY_SCHEME:
-            raise http.client.HTTPException("HTTPS_PROXY has an unsupported scheme")
-        proxy_host = parsed.hostname
-        if not proxy_host:
-            raise http.client.HTTPException("HTTPS_PROXY has no host")
-        try:
-            proxy_port = parsed.port
-        except ValueError as exc:
-            raise http.client.HTTPException("HTTPS_PROXY has an invalid port") from exc
-        if proxy_port is None:
-            proxy_port = HTTPS_PROXY_DEFAULT_PORT_BY_SCHEME[scheme]
+    """Open an HTTPSConnection to `host:port`, tunneling via HTTPS_PROXY when configured.
+
+    `mcp_external_transport.proxy_for` decides: it reads the proxy URL and
+    NO_PROXY of the broker's environment, as for an external MCP entry.
+    Raises `mcp_external_transport.ProxyRefused` (an `OSError`, with one word
+    and never the URL) for a proxy value in a form that module does not use:
+    an `https` URL, a URL with a user or a path, no scheme, a port out of
+    range. A direct connection never takes the place of such a proxy.
+    """
+    bare_host = host.strip(IPV6_HOST_BRACKETS)
+    proxy = mcp_external_transport.proxy_for(
+        bare_host.rstrip(RELAY_HOST_LABEL_SEPARATOR), port, os.environ
+    )
+    if proxy is not None:
+        proxy_host, proxy_port = proxy
         conn = http.client.HTTPSConnection(
             proxy_host,
             proxy_port,
@@ -11563,11 +11462,10 @@ def _https_connection_via_proxy(
             context=context,
         )
         tunnel_headers: dict[str, str] | None = None
-        bare_host = host.strip(IPV6_HOST_BRACKETS)
-        if NO_PROXY_PORT_SEPARATOR in bare_host:
+        if IPV6_HOST_MARK in bare_host:
             tunnel_headers = {
                 HTTPS_PROXY_TUNNEL_HOST_HEADER: (
-                    f"{IPV6_HOST_OPEN}{bare_host}{IPV6_HOST_CLOSE}{NO_PROXY_PORT_SEPARATOR}{port}"
+                    f"{IPV6_HOST_OPEN}{bare_host}{IPV6_HOST_CLOSE}{HTTPS_PROXY_TUNNEL_PORT_SEPARATOR}{port}"
                 )
             }
         conn.set_tunnel(host, port, headers=tunnel_headers)
@@ -25764,6 +25662,10 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 if inspection is not None:
                     raise inspection from exc
                 raise
+            # The connect holds the tunnel request to the proxy, whose reads are
+            # bounded one by one and not as a whole. A watch arms no deadline
+            # below, so the time the connect took is checked here for each read.
+            GoogleApiRelay._remaining(deadline)
             sock = connection.sock
             sock.settimeout(
                 WATCHER_WATCH_READ_TIMEOUT_S if watching else GoogleApiRelay._remaining(deadline)
