@@ -37,21 +37,26 @@ NOW_PAST_FALLBACK = FILED_AT + FALLBACK_SECONDS
 RANKING_ID = "t_rank"
 FIRST = [oobe.FIRST_RUN_AUDITS[0]]
 MINUTE = 60
+# The kind kanban admission blocks a refused card with (deploy/docker/patches/kanban_admission.py).
+CAPACITY = "capacity"
 
 
-def _board(path: Path, cards: list[tuple[str, str, str, int]]) -> None:
-    """A board with the sweep card plus `cards` as (id, status, idempotency_key, created_at).
+def _board(path: Path, cards: list[tuple[str, str, str, int]], block_kinds: dict[str, str] | None = None) -> None:
+    """A board with the sweep card plus `cards` as (id, status, idempotency_key, created_at), and
+    `block_kinds` as id -> tasks.block_kind.
 
     The tables the hand-off's board read takes, in the board's own names (test_bootstrap_handoff._board).
     """
     conn = sqlite3.connect(path)
     conn.executescript(
-        "CREATE TABLE tasks (id TEXT, status TEXT, idempotency_key TEXT, title TEXT, created_at INTEGER, body TEXT);"
+        "CREATE TABLE tasks (id TEXT, status TEXT, idempotency_key TEXT, title TEXT, created_at INTEGER, body TEXT,"
+        " block_kind TEXT);"
         "CREATE TABLE task_runs (id INTEGER PRIMARY KEY, task_id TEXT, outcome TEXT, metadata TEXT);"
         "CREATE TABLE task_events (id INTEGER PRIMARY KEY, task_id TEXT, kind TEXT, payload TEXT);"
     )
     rows = [(SWEEP_ID, "done", "bootstrap-inventory-scan", SWEEP_CREATED_AT)] + cards
     conn.executemany("INSERT INTO tasks (id, status, idempotency_key, created_at) VALUES (?, ?, ?, ?)", rows)
+    conn.executemany("UPDATE tasks SET block_kind = ? WHERE id = ?", [(k, t) for t, k in (block_kinds or {}).items()])
     conn.commit()
     conn.close()
 
@@ -280,6 +285,65 @@ class StageTest(unittest.TestCase):
         self.assertEqual(self.started, [])
         self._main(now=NOW_PAST_FALLBACK)
         self.assertEqual(self._started_ids(), FIRST)
+
+    def test_a_ranking_card_refused_for_capacity_fires(self):
+        # Kanban admission's refusal: nothing unblocks it, so waiting out the fallback gains nothing.
+        self._file_scan()
+        _board(self.board, [_ranking("blocked")], {RANKING_ID: CAPACITY})
+        self._main()
+        self.assertEqual(self._started_ids(), FIRST)
+
+    def test_a_ranking_card_blocked_for_another_reason_waits_for_the_fallback(self):
+        # Every other kind, an untyped block included, is one a person may still answer.
+        for kind in ("needs_input", "capability", "transient", None):
+            with self.subTest(kind=kind):
+                self.started.clear()
+                (self.d / oobe.AUDITS_MARKER).unlink(missing_ok=True)
+                self.board.unlink(missing_ok=True)
+                self._file_scan()
+                _board(self.board, [_ranking("blocked")], {RANKING_ID: kind})
+                self._main()
+                self.assertEqual(self.started, [])
+
+    def test_the_capacity_kind_counts_only_on_a_blocked_card(self):
+        # Hermes keeps block_kind across an unblock: a card back in the queue, or in triage, still waits.
+        for status in ("ready", "running", "triage"):
+            with self.subTest(status=status):
+                self.board.unlink(missing_ok=True)
+                self._file_scan()
+                _board(self.board, [_ranking(status)], {RANKING_ID: CAPACITY})
+                self._main()
+                self.assertEqual(self.started, [])
+
+    def test_a_finished_card_with_a_stale_capacity_kind_still_fires(self):
+        self._file_scan()
+        _board(self.board, [_ranking("done")], {RANKING_ID: CAPACITY})
+        self._main()
+        self.assertEqual(self._started_ids(), FIRST)
+
+    def test_a_board_without_the_block_kind_column_reads_the_status(self):
+        # An older board: a blocked card waits as before, a finished one fires.
+        for status, fires in (("blocked", False), ("done", True)):
+            with self.subTest(status=status):
+                self.started.clear()
+                (self.d / oobe.AUDITS_MARKER).unlink(missing_ok=True)
+                self.board.unlink(missing_ok=True)
+                self._file_scan()
+                conn = sqlite3.connect(self.board)
+                conn.execute("CREATE TABLE tasks (id TEXT, status TEXT)")
+                conn.execute("INSERT INTO tasks VALUES (?, ?)", (RANKING_ID, status))
+                conn.commit()
+                conn.close()
+                self._main()
+                self.assertEqual(self._started_ids() if fires else self.started, FIRST if fires else [])
+
+    def test_the_capacity_kind_matches_kanban_admission(self):
+        sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "deploy" / "docker" / "patches"))
+        try:
+            import kanban_admission
+        finally:
+            sys.path.pop(0)
+        self.assertEqual(oobe.CAPACITY_BLOCK_KIND, kanban_admission.CAPACITY_KIND)
 
     def test_an_archived_recorded_card_counts(self):
         # How the eval stack presents a settled scan (bench/tf/prebuilt/oobe-first-run-audits).
