@@ -8,8 +8,9 @@ const FEEDBACK_FORM_URL =
   'https://docs.google.com/forms/d/e/1FAIpQLSfw5eGttWOrii7bvSUmALmRbqpxDRWKmdHoImEZZNe6hOtVtQ/viewform';
 
 // Served from the root custom domain (https://kubeagents.dev/) via GitHub Pages.
-// Forks publishing from https://<owner>.github.io/kube-agents/ can override BASE
-// or pass `--base /kube-agents`.
+// Site content uses root-absolute paths, so publishing a fork under a subpath
+// (such as https://<owner>.github.io/kube-agents/) requires both setting BASE
+// and rewriting root-absolute links and assets (or serving from a root custom domain).
 export default defineConfig({
   site: 'https://kubeagents.dev',
   base: BASE || '/',

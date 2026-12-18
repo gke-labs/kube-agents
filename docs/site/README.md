@@ -94,7 +94,7 @@ The deploy workflow will happily run on your fork, once you tell GitHub to accep
 2. **Trigger the workflow.** Go to the **Actions** tab, pick **Docs Deploy**, click **Run workflow** on the `main` branch. Or just push a commit that touches `docs/site/**` — the workflow watches that path.
 3. **Visit the site** at `https://<your-github-username>.github.io/kube-agents/` after the deploy completes (usually under 2 minutes).
 
-The `astro.config.mjs` serves from the root custom domain (`https://kubeagents.dev/`, `base: '/'`). On a fork published under a GitHub Pages subpath (`https://<your-github-username>.github.io/kube-agents/`), set `BASE = '/kube-agents'` (or the renamed repo's path segment) in `astro.config.mjs`.
+The `astro.config.mjs` serves from the root custom domain (`https://kubeagents.dev/`, `base: '/'`), and site pages and assets use root-absolute paths (`/...`). Publishing a fork under a GitHub Pages project subpath (`https://<your-github-username>.github.io/kube-agents/`) requires both setting `BASE` in `astro.config.mjs` and rewriting root-absolute links and asset paths in `docs/site/src/content/docs/` (or configuring a root custom domain on the fork).
 
 ## Published site
 
