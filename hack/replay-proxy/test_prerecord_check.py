@@ -302,9 +302,12 @@ class LeftoverTest(_MismatchBase):
 
     def test_a_bound_calendar_role_it_could_not_read_fails_closed_unless_absent(self):
         # The verifier files an unreadable bound role under its missing finding; only a NOT_FOUND means absent.
-        prefix = ("The platform agent GSA is bound to projects/p/roles/kubeAgentsCalendarModeAdvice on p, "
+        # The project id sits in the prefix and may hold a word like 404; only the quoted error decides.
+        p = "kube-agents-evals-404"
+        prefix = (f"The platform agent GSA is bound to projects/{p}/roles/kubeAgentsCalendarModeAdvice on {p}, "
                   "but the role could not be read (")
         for err, want in (("ERROR: (gcloud.iam.roles.describe) INVALID_ARGUMENT: bad", pc.EXIT_MISMATCH),
+                          ("File /creds.json was not found.", pc.EXIT_MISMATCH),
                           ("ERROR: (gcloud.iam.roles.describe) NOT_FOUND: The role named x was not found.", pc.EXIT_CLEAN)):
             with self.subTest(err=err):
                 cl = Cluster()

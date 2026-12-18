@@ -132,8 +132,9 @@ IAM_REPORT_STATUS_FAIL = "fail"
 # A read or parse the IAM check could not finish: the verifier writes it as a
 # detail and names no finding for it (verify_ci_pool_project.py's IAM check,
 # "Failed reading ..." / "Failed parsing ..."), and what it could not read --
-# the project policy, a GSA's policy, the calendar-mode role -- is where an
-# extra or widened grant would show. Any such detail fails closed, whatever
+# the project policy, a GSA's policy, the calendar-mode role (a failed parse;
+# a failed read is IAM_UNREADABLE_ROLE_DETAIL's) -- is where an extra or
+# widened grant would show. Any such detail fails closed, whatever
 # the findings beside it are.
 IAM_UNFINISHED_DETAIL = re.compile(r"^Failed (?:reading|parsing)\b")
 # The calendar-mode role the GSA is bound to, read back with an error that is
@@ -142,7 +143,9 @@ IAM_UNFINISHED_DETAIL = re.compile(r"^Failed (?:reading|parsing)\b")
 # NOT_FOUND is the role absent, a binding that grants nothing; any other error
 # left the role's permissions unread, so it fails closed like the others.
 IAM_UNREADABLE_ROLE_DETAIL = re.compile(r"^The platform agent GSA is bound to \S+ on \S+, but the role could not be read \(")
-IAM_ROLE_NOT_FOUND = re.compile(r"\bNOT_FOUND\b|\bwas not found\b|\b404\b")
+# Searched only in the quoted error, after the prefix: the prefix carries the
+# project id, which can itself hold a word like 404.
+IAM_ROLE_NOT_FOUND = re.compile(r"\bNOT_FOUND:")
 # How much of a verifier detail or unread entry a finding or note quotes.
 IAM_QUOTE_CHARS = 200
 # The who-segment is an account's slug: never `public` (an allUsers or
@@ -168,6 +171,12 @@ def lease_silent_findings(verifier: str) -> frozenset:
         return frozenset()
 
 
+def unreadable_role(detail: str) -> bool:
+    """A bound calendar-mode role the verifier could not read, for any reason but the role being absent."""
+    m = IAM_UNREADABLE_ROLE_DETAIL.match(detail)
+    return bool(m) and not IAM_ROLE_NOT_FOUND.search(detail, m.end())
+
+
 def iam_report_findings(
     report_text: Optional[str], lease_silent: frozenset
 ) -> Optional[Tuple[List[str], List[str], List[str], List[str]]]:
@@ -187,8 +196,7 @@ def iam_report_findings(
     if not ids or not all(isinstance(i, str) for i in ids):
         return None
     ignored = [i for i in ids if IAM_IGNORED_FINDING.match(i) or i in lease_silent]
-    unfinished = [d for d in details if IAM_UNFINISHED_DETAIL.match(d)
-                  or (IAM_UNREADABLE_ROLE_DETAIL.match(d) and not IAM_ROLE_NOT_FOUND.search(d))]
+    unfinished = [d for d in details if IAM_UNFINISHED_DETAIL.match(d) or unreadable_role(d)]
     return [i for i in ids if i not in ignored], ignored, unfinished, unread
 
 
