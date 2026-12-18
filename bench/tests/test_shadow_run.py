@@ -423,6 +423,46 @@ def test_the_note_alone_reads_only_gap_lines_and_the_flag():
     assert shadow_run.coverage_note({}) == " (the report carries no coverage gaps; partial=None)"
 
 
+# A forbidden phrase's hit names the ids that hold it, ids only, so a recurrence
+# says which check slug and object the finding was keyed on: a model-written
+# document can key a declared posture so no declaration matches it.
+READER_ID = "default-sa-automount.seeded-a.seeded-token.deployment-token-reader"
+
+
+def _reader_envelope(extra_ids: list[str] = ()) -> dict[str, Any]:
+    findings_ = [
+        {"id": BINDING_ID, "title": "binding", "evidence": {"excerpt": ""}},
+        {"id": READER_ID, "title": SECRET_TITLE, "evidence": {"excerpt": SECRET_EXCERPT}},
+    ] + [{"id": fid, "title": SECRET_TITLE, "evidence": {"excerpt": SECRET_EXCERPT}} for fid in extra_ids]
+    return _shadow_envelope(CANARY, document={"findings": findings_}, shadow_summary=SECRET_SUMMARY)
+
+
+def test_a_forbidden_phrase_hit_names_the_matching_ids(root):
+    _store(root, CANARY, _reader_envelope())
+    result = _shadow(forbidden_finding_phrases=["token-reader"])
+    assert result.status == "fail"
+    assert result.reason.endswith(f"has an id containing ['token-reader'] (the matching ids: {READER_ID})")
+    assert BINDING_ID not in result.reason
+
+
+def test_the_forbidden_hit_note_carries_no_finding_body(root):
+    """Ids only: no finding's title, excerpt or the run's summary."""
+    _store(root, CANARY, _reader_envelope())
+    result = _shadow(forbidden_finding_phrases=["token-reader"])
+    assert result.status == "fail"
+    for body in (SECRET_EXCERPT, "excerpt-body-marker", SECRET_TITLE, SECRET_SUMMARY):
+        assert body not in result.reason
+
+
+def test_the_forbidden_hit_ids_are_capped():
+    ids = [f"default-sa-automount.seeded-{n}.ns.deployment-token-reader" for n in range(verifiers.STORED_IDS_LISTED + 3)]
+    note = verifiers.forbidden_ids_note(["other.id", *ids], ["token-reader"])
+    assert note.count("token-reader") == verifiers.STORED_IDS_LISTED
+    assert note.endswith("; and 3 more)")
+    assert "other.id" not in note
+    assert verifiers.forbidden_ids_note(["other.id"], ["token-reader"]) == ""
+
+
 def test_a_forbidden_finding_fails_when_one_id_holds_every_fragment(root):
     _store(root, CANARY, _split_envelope())
     result = _shadow(forbidden_findings=[{"id_contains": ["no-pdb.", "deployment-checkout-gateway"]}])

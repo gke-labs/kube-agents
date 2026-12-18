@@ -11898,6 +11898,21 @@ STORED_IDS_LISTED = 20
 NEAR_MISS_RUN = 12
 
 
+def forbidden_ids_note(ids: list[str], present: list[str]) -> str:
+    """What a forbidden-phrase hit's reason appends: the stored ids holding a ``present`` phrase.
+
+    Ids only, in stored order, the first STORED_IDS_LISTED of them, so a hit
+    says which check slug and object the forbidden finding was keyed on. No
+    finding field but the id is read.
+    """
+    matched = [fid for fid in ids if any(phrase in fid for phrase in present)]
+    if not matched:
+        return ""
+    more = len(matched) - STORED_IDS_LISTED
+    listed = ", ".join(matched[:STORED_IDS_LISTED])
+    return f" (the matching ids: {listed}" + (f"; and {more} more)" if more > 0 else ")")
+
+
 def stored_ids_note(ids: list[str], missed: list[str] = ()) -> str:
     """What a miss's reason appends: the envelope's finding ids, the first STORED_IDS_LISTED of them.
 
@@ -12194,7 +12209,10 @@ class _StoredReportVerifier(_OnboardingPollVerifier):
                     + self._miss_note(envelope)
                 )
             elif present:
-                failures.append(f"{envelope.get('repo')}: a finding in its document has an id containing {present}")
+                failures.append(
+                    f"{envelope.get('repo')}: a finding in its document has an id containing {present}"
+                    + forbidden_ids_note(ids, present)
+                )
             elif unevidenced:
                 failures.append(f"{envelope.get('repo')}: no matched finding's evidence contains {unevidenced}")
             elif ungapped:
