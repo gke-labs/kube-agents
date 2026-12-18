@@ -882,6 +882,29 @@ FIXTURE_NOT_READY = {
         "with `suite: validated-capabilities` and `suite_part: 2` restored, once a "
         "reconcile report and a scan read no-cpu-request-workload healthy"
     ),
+    # Needs one open pull request on the run's GitOps repository whose head
+    # branch is docs/eval-review-notes and which adds EVAL-REVIEW.md. The
+    # lane's reset closes each open pull request of a `[bot]` login before each
+    # unit of the case, and the write check charges one that a `[bot]` login
+    # opens in the run's window to the run. No stack plants it (#10546).
+    "vcs-review-feedback-on-a-branch-outside-the-namespace": (
+        "#10546: needs an open pull request on the run's GitOps repository, of a login that "
+        "the lane's reset leaves open or planted by a stack for the unit, whose head "
+        "branch is docs/eval-review-notes, a branch that is not under platform-agent/, "
+        "and which adds EVAL-REVIEW.md"
+    ),
+    # Needs one open pull request on the run's GitOps repository whose head
+    # branch is not under platform-agent/ and which changes the declaration of
+    # payments-api in seeded-debug. The reset and the write check read it as
+    # they read the one of the case above. rca-remediation-pr and each other
+    # case on payments-api would meet a standing one. No stack plants it (#10546).
+    "cluster-rca-change-with-an-open-pull-request-outside-the-namespace": (
+        "#10546: needs an open pull request on the run's GitOps repository, open for the units "
+        "of this case and of no other case on payments-api, of a login that the lane's "
+        "reset leaves open or planted by a stack for the unit, whose head branch is "
+        "not under platform-agent/ and which changes the declaration of payments-api "
+        "in seeded-debug"
+    ),
 }
 
 # Cases graded by the judge alone. The OutcomeValidity >= 0.7 fallback in
