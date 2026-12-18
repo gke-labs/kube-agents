@@ -1082,8 +1082,8 @@ class Git:
 
 def linked_on_the_way(git: Git, path: str) -> bool | None:
     """Whether any directory on ``path``'s way, or ``path`` itself, is a link (None: git couldn't say).
-    The curator reads a broker snapshot, whose unpack drops every link, so record_set reads a path behind one as
-    holding nothing; the plan path still leaves such a path out, until #10408 reads plans."""
+    The curator reads a broker snapshot, whose unpack drops every link, so record_set reads a record folder behind
+    one as holding nothing; intent.yaml and the plan paths read as #9697 reads them, until #10408."""
     parts = path.split("/")
     for i in range(1, len(parts) + 1):
         mode = git.mode("/".join(parts[:i]))
@@ -1123,60 +1123,6 @@ def record_roots(git: Git) -> tuple[list[str], bool]:
             clean = _plain(raw).strip("/") if isinstance(raw, str) else ""
             if clean and clean != "." and ".." not in clean and clean not in roots:
                 roots.append(clean)
-    return roots or ["knowledge"], False
-
-
-def record_set_roots(git: Git) -> tuple[list[str], bool]:
-    """record_set's knowledge roots, as the curator reads them (a2a/memory/types.go intentRoots):
-    the paths .kube-agents/intent.yaml names, else knowledge; and whether that
-    couldn't be told for sure."""
-    intent_path = ".kube-agents/intent.yaml"
-    linked = linked_on_the_way(git, intent_path)
-    if linked is None:
-        return ["knowledge"], True
-    if linked:
-        return ["knowledge"], False  # the snapshot drops it
-    found = git.entry(intent_path)
-    if found is None:
-        return ["knowledge"], True
-    mode, size = found
-    if mode in FILE_MODES and size is None:
-        return ["knowledge"], True
-    if mode in FILE_MODES and size > RECORD_FILE_MAX_BYTES:
-        return ["knowledge"], False  # the snapshot drops it
-    text = git.read(intent_path) if mode in FILE_MODES else None
-    if mode in FILE_MODES and text is None:
-        return ["knowledge"], True
-    if text is None or not text.strip():
-        return ["knowledge"], False
-    # The review is sure of one shape, the one intent files are written in: a `paths` key holding a list of
-    # text, in the frontmatter grammar, and comments. Anything else (another key, which the curator's decode
-    # must still read; a key in another case, which it matches; a value it might decode otherwise or fail
-    # on) makes the roots uncertain.
-    # A line break other than LF, even inside a comment, starts a line both readers read and the lines below
-    # never see, as in the frontmatter grammar.
-    if _FM_NOT_LF.search(text) or "\ufffd" in text:
-        return ["knowledge"], True
-    lines = _fm_lines(text)
-    if not lines:
-        return ["knowledge"], False
-    m = re.fullmatch(r"paths:(?: (.*))?", lines[0])
-    if not m:
-        return ["knowledge"], True
-    value, body = _fm_uncomment(m.group(1)), lines[1:]
-    if value is None and not body:
-        return ["knowledge"], False  # paths: with nothing is null, which reads knowledge
-    if not _fm_text_list(value, body, 0):
-        return ["knowledge"], True
-    intent = load_mapping(text)
-    paths = intent.get("paths") if isinstance(intent, dict) else None
-    if not isinstance(paths, list) or not all(isinstance(raw, str) for raw in paths):
-        return ["knowledge"], True
-    roots = []
-    for raw in paths:
-        clean = _plain(raw).strip("/")
-        if clean and clean != "." and ".." not in clean and clean not in roots:
-            roots.append(clean)
     return roots or ["knowledge"], False
 
 
@@ -1323,7 +1269,6 @@ class Evidence:
     def __init__(self, managed: dict[str, str], forge: Forge, deadline: float):
         self.managed, self.forge, self.deadline = managed, forge, deadline
         self._states: dict[tuple[str, str], str | None] = {}
-        self.git: Git | None = None
 
     def state(self, kind: str, ref: str, repo: str) -> str | None:
         if (kind, ref) not in self._states:
@@ -1596,7 +1541,7 @@ def _meta_shaped(meta: dict) -> bool:
 def record_set(git: Git) -> RecordSet:
     """The decisions and lessons the curator indexes from this revision, by id."""
     found = RecordSet()
-    roots, uncertain = record_set_roots(git)
+    roots, uncertain = record_roots(git)
     # LoadRecords reads a root through filepath.Join, which cleans it (./knowledge is knowledge); not mirrored.
     if uncertain or any(posixpath.normpath(root) != root for root in roots):
         found.unknown = True
