@@ -524,7 +524,7 @@ func TestTheOperatorsSubmissionsPassTheScheduleCheck(t *testing.T) {
 func TestTheScheduleCheckRefusesAnOriginItHasNoRuleFor(t *testing.T) {
 	src := settledSource(complianceSchedule())
 	s := goodScheduleSubmit()
-	s.Trigger.Origin = "migrated"
+	s.Trigger.Origin = "imported"
 	if reason, detail := scheduleCheck(src, s, time.Now()); reason != lib.TriggerRefusedInvalid || !strings.Contains(detail, "no rule") {
 		t.Fatalf("an origin with no rule: %q %q; want invalid", reason, detail)
 	}
