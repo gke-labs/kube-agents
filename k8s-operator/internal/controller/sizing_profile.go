@@ -82,6 +82,16 @@ const (
 	sizingMediumRemediationsOpenThreshold int64 = 25
 	sizingFleetRemediationsOpenThreshold  int64 = 100
 
+	// sizingFloorRetainPct is the retain band of the fleet-shape floor: once
+	// the install runs at a tier, a reading keeps that tier in the floor until
+	// it falls below this percentage of the tier's threshold. The floor steps
+	// the tier up on one reading at the threshold, and the step down waits for
+	// the idle soak and the cooldown, so without the band a reading that
+	// hovers at a threshold would move the tier, and restart the proxy, the
+	// gateway and the shell, each way. 80 leaves a fifth of the threshold
+	// between the step up and the release.
+	sizingFloorRetainPct int64 = 80
+
 	// Autopilot request rows for agent-api-auth and shell-sandbox on medium and
 	// fleet tiers (4 GiB/vCPU, inside Autopilot's 1..6.5 GiB/vCPU band and
 	// <= the tier's limits). Without bursting, Autopilot clamps limits down to
@@ -512,13 +522,42 @@ func sizingTierForMetric(value, mediumThreshold, fleetThreshold int64) sizingTie
 	}
 }
 
+// sizingRetainThreshold is the smallest reading that keeps a tier whose
+// threshold is threshold in the floor: sizingFloorRetainPct of it, rounded up.
+func sizingRetainThreshold(threshold int64) int64 {
+	return (threshold*sizingFloorRetainPct + sizingPercentScale - 1) / sizingPercentScale
+}
+
+// sizingTierRetainedForMetric returns the highest tier, no higher than
+// running, that a single metric value keeps in the floor through the retain
+// band (sizingFloorRetainPct). It never returns a tier above running, so the
+// band holds a tier the install already runs at and earns none.
+func sizingTierRetainedForMetric(value, mediumThreshold, fleetThreshold int64, running sizingTier) sizingTier {
+	switch {
+	case running >= sizingTierFleet && value >= sizingRetainThreshold(fleetThreshold):
+		return sizingTierFleet
+	case running >= sizingTierMedium && value >= sizingRetainThreshold(mediumThreshold):
+		return sizingTierMedium
+	default:
+		return sizingTierSmall
+	}
+}
+
 // observedSizingFloor returns the highest proactive tier earned across all
 // live fleet dimensions in status.usage (clusters, nodes, node pools,
 // controllers, pods, largest single-cluster pods, and currently open
 // remediation PRs), and whether at least one dimension has a reading.
 // Lifetime cumulative counters (such as proposalsAuthored) are intentionally
 // excluded so quiet installs can step back down.
-func observedSizingFloor(agent *agentv1alpha1.PlatformAgent) (sizingTier, bool) {
+//
+// running is the tier the install runs at. Each dimension but the cluster
+// count also keeps, through the retain band, the tiers up to running that its
+// reading is still inside (sizingTierRetainedForMetric). The band reads the
+// running tier, which is in status.effectiveSizingTier, so it holds across an
+// operator restart; it does not record which dimension earned the tier, so any
+// dimension inside the band holds it. The cluster count keeps its thresholds
+// as they are.
+func observedSizingFloor(agent *agentv1alpha1.PlatformAgent, running sizingTier) (sizingTier, bool) {
 	floor := sizingTierSmall
 	known := false
 	if count, ok := observedClusterCount(agent); ok {
@@ -531,7 +570,7 @@ func observedSizingFloor(agent *agentv1alpha1.PlatformAgent) (sizingTier, bool) 
 			return
 		}
 		known = true
-		floor = max(floor, sizingTierForMetric(*p, med, flt))
+		floor = max(floor, sizingTierForMetric(*p, med, flt), sizingTierRetainedForMetric(*p, med, flt, running))
 	}
 	check(usage.FleetNodes, sizingMediumFleetNodesThreshold, sizingFleetFleetNodesThreshold)
 	check(usage.FleetNodePools, sizingMediumFleetNodePoolsThreshold, sizingFleetFleetNodePoolsThreshold)
@@ -2321,7 +2360,7 @@ func (r *PlatformAgentReconciler) resolveSizingTier(ctx context.Context, agent *
 				if countKnown {
 					count = observed
 				}
-				floor, floorKnown := observedSizingFloor(agent)
+				floor, floorKnown := observedSizingFloor(agent, running)
 				autopilot := r.sizingAutopilot(ctx, agent)
 				clamped := r.sizingRunningLimitsClamped(ctx, agent)
 				brokerMismatched := r.hasActiveBrokerAtOtherTier(ctx, agent, autopilot, clamped, running)

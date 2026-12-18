@@ -243,7 +243,7 @@ Resize or add them before applying the example. An `e2-standard-4` node has unde
 the system DaemonSets take theirs, so the example's 4 vCPU proxy request fits on none of them.
 On default and fixed profiles (`""`, `small`, `medium`, `fleet`), the proxy Deployment recreates its pod (`Recreate`) and leaves the new proxy pod `Pending` until a node fits.
 
-Under `spec.deployment.sizingProfile: auto`, the proactive floor is the largest tier any row of [the table](#tiers) earns, the host cluster's objects excepted: the operator does not read that row. It also promotes or steps down from live pod and broker metrics with no human in the loop.
+Under `spec.deployment.sizingProfile: auto`, the proactive floor is the largest tier any row of [the table](#tiers) earns, the host cluster's objects excepted: the operator does not read that row. Once the install runs at a tier, a row other than the cluster count keeps that tier until its reading falls below 80% of the tier's threshold. A fleet that hovers at a threshold therefore does not restart the three workloads each way. It also promotes or steps down from live pod and broker metrics with no human in the loop.
 
 On GKE Autopilot, `medium` and `fleet` raise requests on `agent-api-auth` and the shell sandbox (`500m / 2Gi` on `medium`, `1 / 4Gi` on `fleet`) so non-bursting clusters do not clamp them to their `small` rows. Under `auto` in-cluster, the proxy Deployment rolls with active-standby `RollingUpdate` (`maxSurge: 1, maxUnavailable: 0`): if the new surge pod stays `Pending`, the existing active broker pod keeps serving. Only a fresh install with no running pod stays unavailable until a node fits.
 
