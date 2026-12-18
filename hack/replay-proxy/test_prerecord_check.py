@@ -996,8 +996,9 @@ class OwnerVouchesTest(_MismatchBase):
                                         labelled("b", owner={"kind": "ReplicaSet", "name": "a"})]
         self.assert_mismatch(cl, "kubeagents-system/replicasets/a")
 
-    def test_each_list_is_read_once(self):
-        # The NetworkPolicy's owner lookup reads deployments before check_namespace reaches them.
+    def test_each_list_is_read_once_but_the_answer_paths_two(self):
+        # The NetworkPolicy's owner lookup reads deployments before check_namespace reaches them, and that read is
+        # the one check_namespace uses. Only the answer path's pods and ReplicaSets are read a second time.
         cl = Cluster()
         cl.namespaced["networkpolicies"].append(labelled("litellm-egress", owner={"kind": "Deployment", "name": "litellm"}))
         cl.other_deployments.append(controller("Deployment", "web", "tools", {"containers": [{}]}))
@@ -1016,7 +1017,8 @@ class OwnerVouchesTest(_MismatchBase):
         repeated = sorted({r for r in reads if reads.count(r) > 1})
         # The answer path reads its pods and ReplicaSets again on purpose (test_a_pod_replaced_mid_run_...).
         self.assertEqual(repeated, [("pods", NS), ("replicasets", NS)], reads)
-        self.assertEqual([r for r in reads if r in repeated].count(("pods", NS)), 2, reads)
+        self.assertEqual(reads.count(("pods", NS)), 2, reads)
+        self.assertEqual(reads.count(("replicasets", NS)), 2, reads)
 
     def test_every_owner_named_must_vouch(self):
         # One good owner beside one that doesn't exist: the object isn't vouched for.
@@ -1032,6 +1034,53 @@ class OwnerVouchesTest(_MismatchBase):
             {"kind": "Deployment", "name": d} for d in pc.ANSWER_DEPLOYMENTS]
         code, c = check(cl)
         self.assertEqual((code, c.findings), (pc.EXIT_CLEAN, []))
+
+    def test_every_owner_must_vouch_whatever_its_place(self):
+        # The bad owner last, then first: reading only the first or only the last owner fails one of them.
+        for refs in ([{"kind": "Deployment", "name": pc.ANSWER_DEPLOYMENTS[0]},
+                      {"kind": "Deployment", "name": "gone", "uid": "u-gone"}],
+                     [{"kind": "Deployment", "name": "gone", "uid": "u-gone"},
+                      {"kind": "Deployment", "name": pc.ANSWER_DEPLOYMENTS[0]}]):
+            with self.subTest(first=refs[0]["name"]):
+                cl = Cluster()
+                cl.namespaced["deployments"].append(labelled("leftover"))
+                cl.namespaced["deployments"][-1]["metadata"]["ownerReferences"] = refs
+                self.assert_mismatch(cl, "kubeagents-system/deployments/leftover")
+
+    def test_an_owner_vouched_for_through_its_own_chain_does_not_end_the_check(self):
+        # The first owner passes only through its own owner (a chart PlatformAgent); the second must still be read.
+        for second, clean in (({"kind": "Deployment", "name": "gone", "uid": "u-gone"}, False),
+                              ({"kind": "Deployment", "name": pc.ANSWER_DEPLOYMENTS[0]}, True)):
+            with self.subTest(second=second["name"]):
+                cl = Cluster()
+                cl.custom["platformagents." + pc.CR_GROUP] = [labelled("platform-agent", CHART)]
+                cl.namespaced["deployments"].append(labelled("chained", owner={"kind": "PlatformAgent",
+                                                                               "name": "platform-agent"}))
+                cl.namespaced["deployments"].append(labelled("leftover"))
+                cl.namespaced["deployments"][-1]["metadata"]["ownerReferences"] = [
+                    {"kind": "Deployment", "name": "chained"}, second]
+                code, c = check(cl)
+                hits = [f for f in c.findings if f.startswith("kubeagents-system/deployments/leftover ")]
+                self.assertEqual(hits == [], clean, c.findings)
+
+    def test_a_pod_or_any_operator_kind_can_vouch(self):
+        # Every kind OWNER_RESOURCES lists beyond the controllers: dropping one makes its owned object a mismatch.
+        # Named here, not read from OWNER_RESOURCES, so a kind dropped or misspelled there fails.
+        kinds = [("Pod", None)] + [(k, f"{r}.{pc.CR_GROUP}") for k, r in (
+            ("PlatformAgent", "platformagents"), ("AgentProfile", "agentprofiles"),
+            ("AgentSchedule", "agentschedules"), ("AgentPlugin", "agentplugins"),
+            ("DispatchJobTemplate", "dispatchjobtemplates"), ("ScheduleRunners", "schedulerunners"),
+            ("TeamBinding", "teambindings"), ("Tier", "tiers"))]
+        for kind, resource in kinds:
+            with self.subTest(kind=kind):
+                cl = Cluster()
+                if resource is None:
+                    cl.namespaced["pods"].append(labelled("keeper", CHART, spec={"containers": [{}]}))
+                else:
+                    cl.custom[resource] = [labelled("keeper", CHART)]
+                cl.namespaced["services"].append(labelled("owned", owner={"kind": kind, "name": "keeper"}))
+                code, c = check(cl)
+                self.assertEqual([f for f in c.findings if "services/owned" in f], [], c.findings)
 
     def test_the_operators_real_owner_chain_fits_within_the_hops(self):
         # A pod, its ReplicaSet, their Deployment, then the PlatformAgent the chart labels: three hops.
@@ -1052,6 +1101,10 @@ class OwnerVouchesTest(_MismatchBase):
                 ("unknown kind", {"kind": "Node", "name": "n", "uid": "u-n"}, "(owner Node/n is not a kind that vouches)"),
                 ("no uid", {"kind": "Deployment", "name": "litellm", "uid": None},
                  "(owner Deployment/litellm is named without a uid)"),
+                ("no name", {"kind": "Deployment", "name": "", "uid": "u-x"},
+                 "(owner Deployment/ is named without a name)"),
+                ("a kind with control characters", {"kind": "Deploy\x1bment\nX", "name": "n", "uid": "u-n"},
+                 "(owner Deploy?ment?X/n is not a kind that vouches)"),
                 ("an owner that fails", {"kind": "Service", "name": "stray"},
                  "(owner Service/stray doesn't pass: it names no owner)")):
             with self.subTest(case=case):
@@ -1282,6 +1335,17 @@ class ControllerTemplateTest(_MismatchBase):
         code, c = check(cl)
         self.assertEqual(sorted(f.split(" has ")[0] for f in c.findings),
                          ["replicasets tools/app-1", "statefulsets tools/side"], c.findings)
+
+    def test_an_exempt_parent_beside_a_parent_that_is_not_exempt_passes_on_nothing(self):
+        # Both owners are the template parent's kind and both resolve; only one is exempt. Every one must be.
+        cl = Cluster()
+        cl.other_deployments.append(controller("Deployment", "app", "tools", {"containers": [{}]}, labels=CHART))
+        cl.other_deployments.append(controller("Deployment", "plain", "tools", {"containers": [{}]}))
+        rs = controller("ReplicaSet", "app-1", "tools", HOST_NET)
+        rs["metadata"]["ownerReferences"] = [{"kind": "Deployment", "name": "app"}, {"kind": "Deployment", "name": "plain"}]
+        cl.other_replicasets.append(rs)
+        code, c = check(cl)
+        self.assertEqual(sorted(f.split(" has ")[0] for f in c.findings), ["replicasets tools/app-1"], c.findings)
 
     def test_statefulset_and_job_templates_are_read(self):
         cl = Cluster()

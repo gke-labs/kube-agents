@@ -479,6 +479,8 @@ class Check:
             if owner is None:
                 if ref.get("kind", "") not in OWNER_RESOURCES:
                     return f"owner {named} is not a kind that vouches"
+                if not ref.get("name"):
+                    return f"owner {named} is named without a name"
                 if not ref.get("uid"):
                     return f"owner {named} is named without a uid"
                 return f"owner {named} doesn't exist in {namespace} with the uid named"
@@ -690,12 +692,13 @@ class Check:
         (GKE ships a few add-ons whose templates name images outside its
         registries, which the add-on manager would put back if changed). Every
         controller's own template is judged, owned or not. A ReplicaSet or Job
-        whose every owner is its Deployment or CronJob (TEMPLATE_PARENT, matched
-        by name and uid) and exempt itself, chart-labelled or a Reconcile-mode
-        add-on, inherits that exemption (inherits_exemption): its template is
-        its parent's at some revision. One is
-        left out too when that parent is reported, so one leftover is one
-        finding."""
+        inherits its parent's exemption (inherits_exemption) when every owner
+        reference it carries is its template parent's kind, a Deployment or a
+        CronJob (TEMPLATE_PARENT), each resolves by name and uid, and each is
+        exempt itself, chart-labelled or a Reconcile-mode add-on. That is all it
+        checks: the owner references and the parents' exemption, not that the
+        template matches any revision of the parent's. One is also left out
+        when that parent is reported, so one leftover is one finding."""
         owners = {(kind, o["metadata"].get("namespace", ""), o["metadata"]["name"]): o["metadata"]
                   for kind in set(OWNER_KINDS.values()) for o in self.listed_all(kind)}
         reported: Dict[Tuple[str, str, str], Tuple[Dict[str, Any], str]] = {}
