@@ -13,7 +13,7 @@ Tiers apply only to work that runs on an [AgentProfile](/kube-agents/operator/ag
 
 ## The pieces
 
-- **The A2A gateway** is the front door for chat on the platforms it serves (all of them, except Microsoft Teams on an install that keeps Teams on the agent pod's own adapter), and for every schedule. It checks who the sender is, decides the tier, and starts each profile task.
+- **The A2A gateway** is the front door for chat, the web console, MCP clients and every schedule. The one exception is Microsoft Teams on an install that keeps Teams on the agent pod's own adapter. It checks who the sender is, decides the tier, and starts each profile task.
 - **The bus** is the install's NATS server. It carries tasks and their events. Each connection may publish and subscribe only on the subjects the auth callout granted it when it connected, and the callout derives a pod's identity from what the Kubernetes API server attests about that pod. The bus also holds the capability store, the `cap` key-value bucket.
 - **The capability verifier** is its own Deployment and the only workload that may read the capability store.
 - **The profile dispatcher** admits each profile task, hands it to one worker, and signs that task's credentials.
@@ -61,9 +61,9 @@ sequenceDiagram
 
 5. **The task rides the bus.** The gateway publishes it on `a2a.submit.<profile>.<tier>.top.<task>`, so the profile and tier are part of the address. The bus's subject permissions decide who may publish there.
 
-6. **The dispatcher admits the task.** It asks the verifier to check the grant. The verifier refuses unless the grant names this profile and tier, and the dispatcher refuses a tier the profile doesn't list or a missing required parameter. It then hands the task to one pod for that (profile, tier), and signs two short-lived credentials for that task and that pod.
+6. **The dispatcher admits the task.** It asks the verifier to check the grant. The verifier refuses unless the grant names this profile and tier, and the dispatcher refuses a tier the profile doesn't list or a missing required parameter. It then hands the task to one pod for that (profile, tier), and signs that task's short-lived credentials for that pod.
 
-   One lets the worker's second bus connection publish that task's events and read its input, and nothing else. The other is for the broker. It names the task's target cluster, or no target for a task that names none, which the broker then admits only to narrow routes such as repository reads. A task that carries a write permit always runs in a Job pod of its own, never a warm pool pod that serves other tasks.
+   One lets the worker's second bus connection publish that task's events and read its input, and nothing else. A task with a target cluster also gets a credential for the broker that names that cluster. A task with no target gets a broker credential only for a few narrow routes, such as repository reads or its own report, and otherwise none. A task that carries a write permit always runs in a Job pod of its own, never a warm pool pod that serves other tasks.
 
 7. **The worker runs as its tier's ServiceAccount.** Its token authenticates the pod to the bus and the broker and never authorizes a call to a cluster, and a task credential is accepted only from the pod it names. [What the operator renders](/kube-agents/operator/agentprofile-crd/#what-the-operator-renders) covers the ServiceAccounts and the profiles namespace's NetworkPolicy.
 
