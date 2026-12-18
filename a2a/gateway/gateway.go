@@ -4015,6 +4015,27 @@ func otherTaskAttr(id string) slog.Attr {
 	return slog.String(logKeyOtherTask, id)
 }
 
+// taskAttr is the log attribute of the task of the line (lib.LogKeyTask),
+// for a place that holds the id only on a condition. As with
+// correlationAttr, an empty id gives the empty attribute, which leaves the
+// key off the line.
+func taskAttr(id string) slog.Attr {
+	if id == "" {
+		return slog.Attr{}
+	}
+	return slog.String(lib.LogKeyTask, id)
+}
+
+// ratedAttr is taskAttr for the id that a rating names. Its key is
+// ratedLogKey's: lib.LogKeyTask for a task, logKeyPost for a post the agent
+// made on its own.
+func ratedAttr(id string) slog.Attr {
+	if id == "" {
+		return slog.Attr{}
+	}
+	return slog.String(ratedLogKey(id), id)
+}
+
 // childLineTask is the task of a log line on a child's event: the child,
 // or its parent when the line has no child task to name. A caller that
 // has no child passes the empty entry, and a batch entry that never became

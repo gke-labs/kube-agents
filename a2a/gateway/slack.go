@@ -1143,7 +1143,7 @@ func (s *SlackAdapter) EditMessage(conversation, messageID string, m OutMessage)
 	if m.Feedback != "" && errors.Is(err, ErrLayoutRefused) {
 		// The rating controls must not cost the edit its layout, or the
 		// keyed edit its message: the same edit once more without them.
-		s.log.Warn("slack: a rated edit was refused; editing without the rating controls", "channel", channel, "err", err)
+		s.log.Warn("slack: a rated edit was refused; editing without the rating controls", "channel", channel, ratedLogKey(m.Feedback), m.Feedback, "err", err)
 		m.Feedback = ""
 		err = s.editMessage(channel, conversation, messageID, m)
 	}
