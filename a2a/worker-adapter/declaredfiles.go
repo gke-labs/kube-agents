@@ -33,9 +33,11 @@ import (
 //
 // Threat scope: the model runs in the same pod, likely as the same user. So
 // this guards against relay mix-ups and model-typed lists, not a hostile
-// agent in the pod that rewrites the file in place. The file is chmod'ed to
-// 0400 once written, so a careless write fails; an agent running as the
-// same user can still chmod it back.
+// agent in the pod. The file is made 0400 once written, and the run's
+// directory 0500 once its files are, so a careless write, an in-place
+// rewrite (sed -i) or a rename over the file fails while the run lasts. A
+// process of the same uid can still chmod the directory back, and the model
+// can set the variable itself when it runs the merge.
 
 const (
 	// EnvScopeClusterSetFile names the file holding the submission's
@@ -57,6 +59,12 @@ const (
 	// declaredFileMode once it is closed.
 	declaredFileCreateMode = 0o600
 	declaredFileMode       = 0o400
+	// declaredDirSealedMode is a run's directory once its files are
+	// written: nothing can be created in it or renamed into it, so a file
+	// can't be replaced while the run lasts. declaredDirMode is restored
+	// at the run's end so the directory can be removed.
+	declaredDirSealedMode = 0o500
+	declaredDirMode       = 0o700
 )
 
 // declaredScope is where an entry's variable is exported. There is no
@@ -157,8 +165,9 @@ var onDeclaredFileWritten func() error
 // opened without following a symlink at any component and must be the
 // worker's own, granting nothing to group or others (openPrivateDir). The
 // file is created O_EXCL|O_NOFOLLOW, mode 0600, so an existing name or a
-// symlink is refused; once written and closed it is made 0400. On any error
-// the file it created is removed.
+// symlink is refused; once written it is made 0400 through the descriptor
+// it was written through, so the mode lands on that inode, and then
+// closed. On any error the file it created is removed.
 func writeDeclaredFile(dir, name string, data []byte) (path string, err error) {
 	if !plainFileName(name) {
 		return "", fmt.Errorf("declared file name %q is not a plain file name", name)
@@ -182,21 +191,24 @@ func writeDeclaredFile(dir, name string, data []byte) (path string, err error) {
 	if werr == nil && onDeclaredFileWritten != nil {
 		werr = onDeclaredFileWritten()
 	}
+	if werr == nil {
+		werr = f.Chmod(declaredFileMode)
+	}
 	if err := errors.Join(werr, f.Close()); err != nil {
 		return "", fmt.Errorf("%s: %w", name, err)
 	}
-	// Made read-only through a descriptor reopened without following a
-	// symlink, so the chmod lands on the file just written.
-	rfd, err := unix.Openat(dirfd, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
-	if err != nil {
-		return "", fmt.Errorf("%s: %w", name, err)
-	}
-	err = unix.Fchmod(rfd, declaredFileMode)
-	_ = unix.Close(rfd)
-	if err != nil {
-		return "", fmt.Errorf("%s: %w", name, err)
-	}
 	return filepath.Join(dir, name), nil
+}
+
+// sealDeclaredDir makes dir, opened as writeDeclaredFile opens it,
+// read-only to the worker (declaredDirSealedMode) through its descriptor.
+func sealDeclaredDir(dir string) error {
+	fd, err := openPrivateDir(dir, false)
+	if err != nil {
+		return err
+	}
+	err = unix.Fchmod(fd, declaredDirSealedMode)
+	return errors.Join(err, unix.Close(fd))
 }
 
 // declaredFileRoot is where a run's directory is made.
@@ -237,8 +249,9 @@ func openDeclaredFiles(entries []declaredFile, origin *lib.Envelope, scope decla
 		return nil, func() {}
 	}
 	closeDir := func() {
-		if err := os.RemoveAll(dir); err != nil {
-			log.Warn("could not remove the run's declared-file directory", "dir", dir, "err", err)
+		err := os.Chmod(dir, declaredDirMode)
+		if rerr := os.RemoveAll(dir); rerr != nil || err != nil {
+			log.Warn("could not remove the run's declared-file directory", "dir", dir, "err", errors.Join(err, rerr))
 		}
 	}
 	var env []string
@@ -249,6 +262,13 @@ func openDeclaredFiles(entries []declaredFile, origin *lib.Envelope, scope decla
 			continue
 		}
 		env = append(env, b.e.env+"="+path)
+	}
+	// Sealed through the directory's own descriptor. A directory that can't
+	// be sealed exports nothing.
+	if err := sealDeclaredDir(dir); err != nil {
+		log.Warn("could not seal the run's declared-file directory; its declared files are left unset", "err", err)
+		closeDir()
+		return nil, func() {}
 	}
 	return env, closeDir
 }
@@ -274,7 +294,12 @@ func withDeclaredEnv(entries []declaredFile, base, files []string) []string {
 // operator renders it into the pod (PROFILE), not anything a task or the
 // model says. A user can still make an AgentProfile of the same name, so a
 // turn must also run only shipped MCP servers (declaredFileShippedMCPServers).
-var declaredFileProfiles = map[string]bool{"fleet-audit": true, "fleet-audit-project": true}
+//
+// Only fleet-audit, the one whose name the chart reserves
+// (charts/kube-agents/templates/profiles.yaml's reserved list), so a
+// profiles.custom entry can't take it. #10297 adds fleet-audit-project
+// together with reserving that name.
+var declaredFileProfiles = map[string]bool{"fleet-audit": true}
 
 // declaredFileShippedMCPServers are the MCP servers, by name, that the image
 // ships and a turn may run while its tool children get a declared file: the

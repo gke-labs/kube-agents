@@ -238,8 +238,8 @@ func TestDeclaredFilesForARunAndTheirLifetime(t *testing.T) {
 	if filepath.Dir(dir) != root || !strings.HasPrefix(filepath.Base(dir), "declared-") || filepath.Base(path) != "scope-cluster-set.json" {
 		t.Errorf("path %q, want <root>/declared-*/scope-cluster-set.json", path)
 	}
-	if fi, err := os.Stat(dir); err != nil || fi.Mode().Perm() != 0o700 {
-		t.Errorf("dir %v %v, want 0700", fi, err)
+	if fi, err := os.Stat(dir); err != nil || fi.Mode().Perm() != 0o500 {
+		t.Errorf("dir %v %v, want 0500, sealed", fi, err)
 	}
 	if b, err := os.ReadFile(path); err != nil || !bytes.Equal(b, want) {
 		t.Errorf("file %s %v, want %s", b, err, want)
@@ -329,14 +329,16 @@ func TestTheHarnessEnvCarriesOnlyTheRunsDeclaredFiles(t *testing.T) {
 }
 
 // The profiles whose delegating turns may hand tool children a declared
-// file are named, and are exactly these: the shipped fleet-audit profiles.
+// file are named, and are exactly these: the shipped fleet-audit profile,
+// the only one whose name the chart reserves. fleet-audit-project is not
+// shipped or reserved, so a profiles.custom entry could take its name.
 func TestDeclaredFileProfilesArePinned(t *testing.T) {
 	var got []string
 	for p := range declaredFileProfiles {
 		got = append(got, p)
 	}
 	slices.Sort(got)
-	if want := []string{"fleet-audit", "fleet-audit-project"}; !slices.Equal(got, want) {
+	if want := []string{"fleet-audit"}; !slices.Equal(got, want) {
 		t.Fatalf("declaredFileProfiles = %q, want %q", got, want)
 	}
 }
@@ -372,7 +374,7 @@ func TestToolChildrenDeclaredFilesNeedADelegatingShippedTurn(t *testing.T) {
 		ok      bool
 	}{
 		"delegating, shipped":     {"fleet-audit", withTargets, nil, true},
-		"the project profile":     {"fleet-audit-project", withTargets, nil, true},
+		"an unreserved name":      {"fleet-audit-project", withTargets, nil, false},
 		"not delegating":          {"fleet-audit", nil, nil, false},
 		"delegating, no targets":  {"fleet-audit", noTargets, nil, false},
 		"another profile":         {"auditor", withTargets, nil, false},
@@ -383,5 +385,66 @@ func TestToolChildrenDeclaredFilesNeedADelegatingShippedTurn(t *testing.T) {
 		if (reason == "") != c.ok {
 			t.Errorf("%s: refusal %q, want ok=%v", name, reason, c.ok)
 		}
+	}
+}
+
+// The file is made 0400 on the descriptor it was written through, so the
+// mode lands on the inode written: a file swapped in at the name between the
+// write and the chmod is left as it was, and the one written is read-only.
+func TestWriteDeclaredFileChmodsTheInodeItWrote(t *testing.T) {
+	dir := privateDir(t)
+	moved := filepath.Join(t.TempDir(), "moved")
+	onDeclaredFileWritten = func() error {
+		if err := os.Rename(filepath.Join(dir, "set.json"), moved); err != nil {
+			return err
+		}
+		return os.WriteFile(filepath.Join(dir, "set.json"), []byte("swapped"), 0o600)
+	}
+	t.Cleanup(func() { onDeclaredFileWritten = nil })
+	if _, err := writeDeclaredFile(dir, "set.json", []byte("real")); err != nil {
+		t.Fatal(err)
+	}
+	if fi, err := os.Stat(moved); err != nil || fi.Mode().Perm() != 0o400 {
+		t.Errorf("the inode written: %v %v, want 0400", fi, err)
+	}
+	if fi, err := os.Stat(filepath.Join(dir, "set.json")); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Errorf("the file swapped in: %v %v, want it left 0600", fi, err)
+	}
+}
+
+// While the run lasts, its directory is read-only: nothing can be renamed
+// into it, created in it or written to its files, so a file can't be
+// replaced; and the run's end still removes it all.
+func TestTheRunsDirectoryIsReadOnlyUntilItEnds(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses file modes")
+	}
+	t.Setenv(EnvDeclaredFileRoot, t.TempDir())
+	_, part := declaredTestSet(t)
+	env, closeFiles := openDeclaredFiles(declaredFiles, originWith(t, part), declaredScript, discardLog)
+	path, _ := envValue(env, EnvScopeClusterSetFile)
+	if path == "" {
+		t.Fatal("no file")
+	}
+	dir := filepath.Dir(path)
+	if fi, err := os.Stat(dir); err != nil || fi.Mode().Perm() != 0o500 {
+		t.Errorf("directory %v %v, want 0500", fi, err)
+	}
+	other := filepath.Join(t.TempDir(), "other")
+	if err := os.WriteFile(other, []byte("forged"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(other, path); !errors.Is(err, os.ErrPermission) {
+		t.Errorf("a rename over the file: %v, want EACCES", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "new.json"), []byte("x"), 0o600); !errors.Is(err, os.ErrPermission) {
+		t.Errorf("a new file in the directory: %v, want EACCES", err)
+	}
+	if err := os.WriteFile(path, []byte("forged"), 0o600); !errors.Is(err, os.ErrPermission) {
+		t.Errorf("a write to the file: %v, want EACCES", err)
+	}
+	closeFiles()
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Errorf("the run's end left its directory: %v", err)
 	}
 }
