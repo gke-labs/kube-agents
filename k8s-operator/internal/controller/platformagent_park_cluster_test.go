@@ -656,3 +656,27 @@ func TestAClusterParkScalesItsWarmPoolsAndWaitsForTheirPods(t *testing.T) {
 	}
 	assertUntouched(t, cl, append(theirs.all(), activePool, activePoolPod), activeBefore)
 }
+
+// A sibling parked behind a cluster-parked agent in its namespace, whose
+// namespace-and-name string shares its first 63 characters, carries the same
+// instance label: the cluster-parked agent leaves a pool either could own.
+func TestAClusterParkLeavesAPoolASiblingsLabelsAlsoMatch(t *testing.T) {
+	older, newer := clusterParkPair("team-b")
+	long := strings.Repeat("a", 60)
+	newer.Name = long + "-x"
+	sibling := newer.DeepCopy()
+	sibling.Name, sibling.UID = long+"-y", "uid-team-b-sibling"
+	sibling.CreationTimestamp = metav1.NewTime(parkT0.Add(20 * time.Minute))
+	if instanceLabel(newer.Namespace, newer.Name) != instanceLabel(sibling.Namespace, sibling.Name) {
+		t.Fatal("test setup: the two agents' instance labels differ")
+	}
+	pool, poolPod := warmPool(sibling, "agentprofile-helpers-standard", 2)
+	r, cl := newSplitReconciler(t, newer, older, sibling, pool, poolPod)
+	windDownPasses(t, r, newer, 2)
+	if c := readyOf(t, cl, newer); c == nil || c.Reason != reasonAnotherPlatformAgentInCluster {
+		t.Fatalf("Ready = %+v, want the cluster park", c)
+	}
+	if n, _ := deploymentReplicas(t, cl, pool.Namespace, pool.Name); n != 2 {
+		t.Errorf("the cluster-parked agent scaled a pool its labels can't tell from its sibling's to %d", n)
+	}
+}

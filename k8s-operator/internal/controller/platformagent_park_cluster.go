@@ -99,7 +99,7 @@ func (r *PlatformAgentReconciler) holdParkedInCluster(ctx context.Context, agent
 	if err != nil {
 		return ctrl.Result{}, 0, errors.Join(err, guardErr)
 	}
-	poolPods, err := r.windDownParkedProfilePools(ctx, agent)
+	poolPods, err := r.windDownParkedProfilePools(ctx, agent, others)
 	if err != nil {
 		return ctrl.Result{}, 0, errors.Join(err, guardErr)
 	}
@@ -117,11 +117,14 @@ func (r *PlatformAgentReconciler) holdParkedInCluster(ctx context.Context, agent
 // zero and returns how many of their pods are left. The pools are Deployments
 // in its profile namespace with no owner reference (another namespace from the
 // agent's), so each is matched by this agent's labels and the worker
-// component (agentLabelsMarkComponent), as deleteProfilePoolsExcept does.
+// component (agentLabelsMarkComponent), as deleteProfilePoolsExcept does. A
+// pool whose labels an agent parked behind it in its namespace also matches
+// (their namespace-and-name strings sharing their first 63 characters, #9512)
+// is left alone: those agents share its profile namespace.
 // The workers hold bus and broker credentials, so their pods count toward
 // the wind-down: the agent's RBAC stays until they are gone. Read uncached:
 // the profile namespace's Deployments aren't in the manager's cache.
-func (r *PlatformAgentReconciler) windDownParkedProfilePools(ctx context.Context, agent *agentv1alpha1.PlatformAgent) (int, error) {
+func (r *PlatformAgentReconciler) windDownParkedProfilePools(ctx context.Context, agent *agentv1alpha1.PlatformAgent, others []agentv1alpha1.PlatformAgent) (int, error) {
 	profileNS := profileNamespaceName(agent)
 	var pools appsv1.DeploymentList
 	if err := r.a2aReader().List(ctx, &pools, client.InNamespace(profileNS),
@@ -131,7 +134,7 @@ func (r *PlatformAgentReconciler) windDownParkedProfilePools(ctx context.Context
 	pods := 0
 	for i := range pools.Items {
 		pool := &pools.Items[i]
-		if !agentLabelsMarkComponent(pool, agent, agentProfileWorkerComponent) {
+		if !agentLabelsMarkComponent(pool, agent, agentProfileWorkerComponent) || anotherAgentMarksPool(pool, others) {
 			continue
 		}
 		if err := r.scaleToZero(ctx, pool, pool.Spec.Replicas); err != nil {
@@ -144,6 +147,17 @@ func (r *PlatformAgentReconciler) windDownParkedProfilePools(ctx context.Context
 		pods += n
 	}
 	return pods, nil
+}
+
+// anotherAgentMarksPool reports whether any of others carries the labels
+// pool carries, so a label match alone can't tell whose pool it is.
+func anotherAgentMarksPool(pool client.Object, others []agentv1alpha1.PlatformAgent) bool {
+	for i := range others {
+		if agentLabelsMarkComponent(pool, &others[i], agentProfileWorkerComponent) {
+			return true
+		}
+	}
+	return false
 }
 
 // parkedInClusterMessage says which agent is active and what this one does,
