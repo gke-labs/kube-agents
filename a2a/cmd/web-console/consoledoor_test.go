@@ -88,7 +88,7 @@ func TestADoorTurnTakesTheResultThatAnswersItsFrame(t *testing.T) {
 	})
 	d := testDoor(t, s.ClientURL())
 	var lines []string
-	reply, err := d.turn(context.Background(), "0123456789abcdef0123456789abcdef", "how is the fleet", "Bearer tok", func(l string) { lines = append(lines, l) }, nil)
+	reply, err := d.turn(context.Background(), "0123456789abcdef0123456789abcdef", "how is the fleet", "Bearer tok", func(l string) { lines = append(lines, l) }, nil, nil)
 	if err != nil || reply != "the fleet is green" {
 		t.Fatalf("turn = %q, %v", reply, err)
 	}
@@ -103,7 +103,7 @@ func TestADoorTurnTakesTheResultThatAnswersItsFrame(t *testing.T) {
 		t.Fatalf("status lines = %q", lines)
 	}
 	// Each turn names a new reply subject.
-	if _, err := d.turn(context.Background(), "0123456789abcdef0123456789abcdef", "again", "", func(string) {}, nil); err != nil {
+	if _, err := d.turn(context.Background(), "0123456789abcdef0123456789abcdef", "again", "", func(string) {}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if (*got)[1].ReplySubject == in.ReplySubject || (*got)[1].MessageID == in.MessageID {
@@ -123,7 +123,7 @@ func TestADoorTurnThatFiledCardsWaitsForTheReport(t *testing.T) {
 		}
 	})
 	d := testDoor(t, s.ClientURL())
-	reply, err := d.turn(context.Background(), "0123456789abcdef0123456789abcdef", "audit the fleet", "", func(string) {}, nil)
+	reply, err := d.turn(context.Background(), "0123456789abcdef0123456789abcdef", "audit the fleet", "", func(string) {}, nil, nil)
 	if err != nil || reply != "the cards' report" {
 		t.Fatalf("turn = %q, %v", reply, err)
 	}
@@ -135,7 +135,7 @@ func TestADoorTurnToASilentGatewayEndsWithAClearError(t *testing.T) {
 	s := startDoorServer(t)
 	d := testDoor(t, s.ClientURL())
 	start := time.Now()
-	_, err := d.turn(context.Background(), "0123456789abcdef0123456789abcdef", "hello", "", func(string) {}, nil)
+	_, err := d.turn(context.Background(), "0123456789abcdef0123456789abcdef", "hello", "", func(string) {}, nil, nil)
 	if !errors.Is(err, errConsoleDoorSilent) {
 		t.Fatalf("err = %v, want errConsoleDoorSilent", err)
 	}
@@ -238,7 +238,7 @@ func TestADoorTurnEndsOnItsRefusalOrNotice(t *testing.T) {
 	})
 	d := testDoor(t, s.ClientURL())
 	var lines []string
-	_, err := d.turn(context.Background(), "0123456789abcdef0123456789abcdef", "refuse me", "", func(l string) { lines = append(lines, l) }, nil)
+	_, err := d.turn(context.Background(), "0123456789abcdef0123456789abcdef", "refuse me", "", func(l string) { lines = append(lines, l) }, nil, nil)
 	var refused *consoleDoorRefused
 	if !errors.As(err, &refused) || refused.notice != "This conversation belongs to someone else." || doorErrorCode(err) != "turn_refused" {
 		t.Fatalf("err = %v, want the refusal with its notice", err)
@@ -246,11 +246,11 @@ func TestADoorTurnEndsOnItsRefusalOrNotice(t *testing.T) {
 	if len(lines) != 0 {
 		t.Fatalf("another turn's line was shown as progress: %q", lines)
 	}
-	reply, err := d.turn(context.Background(), "0123456789abcdef0123456789abcdef", "stop", "", func(string) {}, nil)
+	reply, err := d.turn(context.Background(), "0123456789abcdef0123456789abcdef", "stop", "", func(string) {}, nil, nil)
 	if err != nil || reply != "Stopped." {
 		t.Fatalf("turn = %q, %v", reply, err)
 	}
-	reply, err = d.turn(context.Background(), "0123456789abcdef0123456789abcdef", "any update?", "", func(string) {}, nil)
+	reply, err = d.turn(context.Background(), "0123456789abcdef0123456789abcdef", "any update?", "", func(string) {}, nil, nil)
 	if err != nil || reply != "🤷 nothing is running" {
 		t.Fatalf("a text-less turn end: turn = %q, %v; want the notice before it", reply, err)
 	}
@@ -282,7 +282,7 @@ func TestAQuietDoorTurnTicks(t *testing.T) {
 	d := testDoor(t, s.ClientURL())
 	d.keepaliveEvery = 50 * time.Millisecond
 	var ticks int
-	reply, err := d.turn(context.Background(), "0123456789abcdef0123456789abcdef", "audit", "", func(string) {}, func() { ticks++ })
+	reply, err := d.turn(context.Background(), "0123456789abcdef0123456789abcdef", "audit", "", func(string) {}, nil, func() { ticks++ })
 	if err != nil || reply != "done" {
 		t.Fatalf("turn = %q, %v", reply, err)
 	}
@@ -300,7 +300,7 @@ func TestADoorTurnWithTheBusDownIsNotSent(t *testing.T) {
 	}
 	t.Cleanup(nc.Close)
 	d := &consoleDoor{nc: nc, firstFrame: time.Second}
-	_, err = d.turn(context.Background(), "0123456789abcdef0123456789abcdef", "hello", "", func(string) {}, nil)
+	_, err = d.turn(context.Background(), "0123456789abcdef0123456789abcdef", "hello", "", func(string) {}, nil, nil)
 	if !errors.Is(err, errConsoleDoorDown) || doorErrorCode(err) != "bus_not_connected" {
 		t.Fatalf("err = %v, want errConsoleDoorDown", err)
 	}

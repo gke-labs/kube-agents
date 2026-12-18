@@ -62,6 +62,9 @@ const (
 
 	stepKindTool     = "tool"
 	stepKindThinking = "thinking"
+	// stepKindNote is a row that is not a step: the console door's count of
+	// the steps it did not show.
+	stepKindNote     = "note"
 	stepStateRunning = "running"
 	stepStateDone    = "done"
 	stepStateFailed  = "failed"
