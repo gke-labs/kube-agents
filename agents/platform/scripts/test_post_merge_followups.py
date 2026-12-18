@@ -17,6 +17,7 @@ from test_post_merge_check import schema
 
 NOW = datetime(2026, 11, 12, 9, 0, tzinfo=timezone.utc)
 REPO = "https://github.com/acme/fleet"
+RATE_LIMITED = {"action": "retry", "code": "FORGE_RATE_LIMITED", "errors": ["revert: the forge is rate-limiting"]}
 
 
 def add_record(conn, number, outcome="still_broken", environment="dev", outcome_at=NOW, **extra):
@@ -295,6 +296,201 @@ class FollowupsTest(unittest.TestCase):
         script = Script(**{pmf.STEPDOWN_SCRIPT: {"action": "stepped-down"}})
         self.follow(script, limit=2)
         self.assertEqual([args[3] for _, args in script.calls], ["1", "2"])
+
+    # A rate-limit refusal uses up no attempt, waits for the time it names, and ends with the 1-day window.
+
+    def test_the_code_and_keys_match_the_script_the_broker_and_the_providers(self):
+        import forge_budget
+        import vcs_client
+        from providers import errors
+
+        self.assertEqual(pmf.RATE_LIMITED_CODE, post_merge_stepdown.RATE_LIMITED_CODE)
+        self.assertEqual(pmf.RATE_LIMITED_CODE, forge_budget.RATE_LIMITED_CODE)
+        self.assertEqual(pmf.RATE_LIMITED_CODE, errors.GUIDANCE[forge_budget.RATE_LIMITED_STATUS].code)
+        self.assertEqual(pmf.CODE_KEY, post_merge_stepdown.CODE_KEY)
+        self.assertEqual(pmf.RETRY_AT_KEY, post_merge_stepdown.RETRY_AT_KEY)
+        self.assertEqual(vcs_client.RETRY_AT_FIELD, forge_budget.RETRY_AT_FIELD)
+
+    def test_rate_limit_refusals_use_up_no_attempt_and_the_revert_opens_after_them(self):
+        add_record(self.conn, 1)
+        refused = Script(**{pmf.STEPDOWN_SCRIPT: RATE_LIMITED})
+        runs = pmf.FOLLOWUP_ATTEMPTS + 3  # every 5 minutes: more refused runs than the cap has attempts
+        for run in range(runs):
+            self.assertEqual(self.follow(refused, minutes=5 * run)["retry"], [f"{REPO}/pull/1"])
+        row = self.row()
+        self.assertEqual((row["followup_state"], row["followup_attempts"]), ("retry", 0))
+        self.assertEqual((len(refused.calls), self.comments), (runs, []))
+        opened = Script(**{pmf.STEPDOWN_SCRIPT: {"action": "stepped-down", "revert": "https://x/pull/9"}})
+        self.assertEqual(self.follow(opened, minutes=5 * runs)["stepped-down"], [f"{REPO}/pull/1"])
+        self.assertEqual((self.row()["followup_state"], self.comments), ("stepped-down", []))
+
+    def test_the_five_attempts_stay_for_other_failures(self):
+        add_record(self.conn, 1)
+        failed = Script(**{pmf.STEPDOWN_SCRIPT: {"action": "retry", "errors": ["revert: 502"]}})
+        refused = Script(**{pmf.STEPDOWN_SCRIPT: RATE_LIMITED})
+        for attempt in range(1, pmf.FOLLOWUP_ATTEMPTS):
+            self.follow(failed, minutes=10 * attempt)
+            self.follow(refused, minutes=10 * attempt + 5)
+            self.assertEqual((self.row()["followup_state"], self.row()["followup_attempts"]), ("retry", attempt))
+        seen = self.follow(failed, minutes=10 * pmf.FOLLOWUP_ATTEMPTS)
+        self.assertEqual(seen["failed"], [f"{REPO}/pull/1"])
+        self.assertEqual((self.row()["followup_state"], self.row()["followup_attempts"]), ("failed", pmf.FOLLOWUP_ATTEMPTS))
+        self.assertEqual(len(self.comments), 1)
+
+    def test_the_next_attempt_waits_for_the_time_the_refusal_names(self):
+        add_record(self.conn, 1)
+        add_record(self.conn, 2, outcome_at=NOW - timedelta(minutes=1))
+        until = NOW + timedelta(minutes=12)
+        script = Script(**{pmf.STEPDOWN_SCRIPT: {**RATE_LIMITED, "retryAt": int(until.timestamp())}})
+        self.follow(script, limit=1)
+        self.assertEqual(json.loads(self.row()["followup_detail"])["retryAt"], int(until.timestamp()))
+        # Waiting takes no place in the run's limit: the record behind it, refused before with no time, is run.
+        self.conn.execute("UPDATE post_merge_records SET followup_state = 'retry', followup_detail = ? WHERE number = 2",
+                          (json.dumps(RATE_LIMITED),))
+        seen = self.follow(script, minutes=5, limit=1)
+        self.assertEqual((seen["waiting"], seen["retry"]), ([f"{REPO}/pull/1"], [f"{REPO}/pull/2"]))
+        self.conn.execute("DELETE FROM post_merge_records WHERE number = 2")
+        self.assertEqual(self.follow(script, minutes=11)["waiting"], [f"{REPO}/pull/1"])
+        self.assertEqual([args[3] for _, args in script.calls], ["1", "2"])
+        self.assertEqual(self.follow(script, minutes=12)["retry"], [f"{REPO}/pull/1"])
+        self.assertEqual([args[3] for _, args in script.calls], ["1", "2", "1"])
+        self.assertEqual(self.row()["followup_attempts"], 0)
+
+    def test_refused_records_do_not_use_up_the_limit_ahead_of_one_that_would_succeed(self):
+        # Two newer fixes in repositories whose forge keeps refusing, and an older one elsewhere, at 2 a run.
+        for number in (1, 2):
+            add_record(self.conn, number, outcome_at=NOW - timedelta(minutes=number), repo=f"{REPO}-{number}")
+        add_record(self.conn, 3, outcome_at=NOW - timedelta(minutes=3), repo=f"{REPO}-3")
+
+        def script(name, args):
+            calls.append(str(args[3]))
+            return dict(RATE_LIMITED) if calls[-1] in ("1", "2") else {"action": "stepped-down", "revert": "r"}
+
+        calls = []
+        self.follow(script, limit=2)
+        self.assertEqual((calls, self.row(3)["followup_state"]), (["1", "2"], None))
+        calls.clear()
+        seen = self.follow(script, minutes=5, limit=2)
+        self.assertEqual((calls, seen["stepped-down"]), (["3", "1"], [f"{REPO}/pull/3"]))
+        self.assertEqual([self.row(n)["followup_attempts"] for n in (1, 2)], [0, 0])
+
+    def test_a_refusing_forge_is_asked_once_a_repository_a_run(self):
+        for number in (1, 2, 3):
+            add_record(self.conn, number, outcome_at=NOW - timedelta(minutes=number))
+        add_record(self.conn, 4, outcome_at=NOW - timedelta(minutes=4), repo=f"{REPO}-other")
+        add_record(self.conn, 5, outcome_at=NOW - timedelta(days=1, minutes=1), followup_state="retry",
+                   followup_attempts=1, followup_detail=json.dumps(RATE_LIMITED))
+        script = Script(**{pmf.STEPDOWN_SCRIPT: RATE_LIMITED})
+        seen = self.follow(script)
+        # One call for each repository; the others of the first wait as they were, uncounted.
+        self.assertEqual([args[3] for _, args in script.calls], ["1", "4"])
+        self.assertEqual(seen["waiting"], [f"{REPO}/pull/2", f"{REPO}/pull/3"])
+        self.assertEqual([(self.row(n)["followup_state"], self.row(n)["followup_attempts"]) for n in (2, 3)],
+                         [(None, None), (None, None)])
+        # The day's end is not held back: the old record of the refusing repository is given up, with its comment.
+        self.assertEqual((seen["failed"], [n for n, _ in self.comments]), ([f"{REPO}/pull/5"], [5]))
+        # Another failure does not stop the repository's other records.
+        self.conn.execute("DELETE FROM post_merge_records")
+        for number in (6, 7):
+            add_record(self.conn, number, outcome_at=NOW - timedelta(minutes=number))
+        failed = Script(**{pmf.STEPDOWN_SCRIPT: {"action": "retry", "errors": ["revert: 502"]}})
+        self.follow(failed)
+        self.assertEqual([args[3] for _, args in failed.calls], ["6", "7"])
+
+    def test_a_refusal_that_names_no_time_is_tried_on_the_next_run(self):
+        add_record(self.conn, 1)
+        script = Script(**{pmf.STEPDOWN_SCRIPT: RATE_LIMITED})
+        self.follow(script)
+        self.assertEqual(self.follow(script, minutes=5)["waiting"], [])
+        self.assertEqual(len(script.calls), 2)
+
+    def test_a_time_that_cannot_be_read_is_no_time(self):
+        for number, stamp in enumerate(("2026-11-12T09:12:00Z", True, 1.5e9, None, 10 ** 30), start=1):
+            with self.subTest(stamp=stamp):
+                add_record(self.conn, number)
+                script = Script(**{pmf.STEPDOWN_SCRIPT: {**RATE_LIMITED, "retryAt": stamp}})
+                self.follow(script)
+                seen = self.follow(script, minutes=5)
+                self.assertEqual((seen["waiting"], len(script.calls)), ([], 2))
+                self.assertEqual(self.row(number)["followup_attempts"], 0)
+                self.conn.execute("DELETE FROM post_merge_records")
+
+    def test_a_time_without_the_code_is_not_waited_for(self):
+        # Only a rate-limit refusal sets a wait: another failure that names a time is run on the next run.
+        add_record(self.conn, 1)
+        script = Script(**{pmf.STEPDOWN_SCRIPT: {"action": "retry", "errors": ["revert: 502"],
+                                                 "retryAt": int((NOW + timedelta(hours=1)).timestamp())}})
+        self.follow(script)
+        self.follow(script, minutes=5)
+        self.assertEqual((len(script.calls), self.row()["followup_attempts"]), (2, 2))
+
+    def test_an_answer_without_the_code_counts_whatever_its_text_says(self):
+        # A sandbox image older than the agent's: its script reports no code, and is counted as before.
+        add_record(self.conn, 1)
+        old = {"action": "retry", "errors": ["revert: FORGE_RATE_LIMITED: the forge is rate-limiting this install"],
+               "reason": "rate limit exceeded"}
+        script = Script(**{pmf.STEPDOWN_SCRIPT: old})
+        for attempt in range(1, pmf.FOLLOWUP_ATTEMPTS + 1):
+            self.follow(script, minutes=5 * attempt)
+            self.assertEqual(self.row()["followup_attempts"], attempt)
+        self.assertEqual((self.row()["followup_state"], len(self.comments)), ("failed", 1))
+        for code in ("forge_rate_limited", "FORGE_UNAVAILABLE", ["FORGE_RATE_LIMITED"], True):
+            with self.subTest(code=code):
+                self.conn.execute("DELETE FROM post_merge_records")
+                add_record(self.conn, 1)
+                self.follow(Script(**{pmf.STEPDOWN_SCRIPT: {"action": "retry", "code": code}}))
+                self.assertEqual(self.row()["followup_attempts"], 1)
+
+    def test_a_script_that_does_not_answer_after_a_refusal_counts_and_drops_the_wait(self):
+        add_record(self.conn, 1)
+        until = int((NOW + timedelta(minutes=7)).timestamp())
+        self.follow(Script(**{pmf.STEPDOWN_SCRIPT: {**RATE_LIMITED, "retryAt": until}}))
+        script = Script(**{pmf.STEPDOWN_SCRIPT: RuntimeError("exited 1 without an answer")})
+        self.follow(script, minutes=10)
+        self.assertEqual((self.row()["followup_state"], self.row()["followup_attempts"]), ("retry", 1))
+        self.assertNotIn("retryAt", json.loads(self.row()["followup_detail"]))
+        self.follow(script, minutes=15)
+        self.assertEqual(self.row()["followup_attempts"], 2)
+
+    def test_the_day_still_ends_a_follow_up_that_is_only_ever_refused(self):
+        add_record(self.conn, 1)
+        far = int((NOW + timedelta(days=3)).timestamp())  # a time past the window does not outlast it
+        script = Script(**{pmf.STEPDOWN_SCRIPT: {**RATE_LIMITED, "retryAt": far}})
+        self.follow(script)
+        minutes = int(pmf.FOLLOWUP_WINDOW.total_seconds() // 60)
+        self.assertEqual(self.follow(script, minutes=minutes)["waiting"], [f"{REPO}/pull/1"])
+        seen = self.follow(script, minutes=minutes + 1)
+        self.assertEqual(seen["failed"], [f"{REPO}/pull/1"])
+        self.assertEqual((len(script.calls), self.row()["followup_state"], self.row()["followup_attempts"]),
+                         (1, "failed", 0))
+        self.assertEqual(len(self.comments), 1)
+        self.assertIn("Still broken after merge. I could not open a revert", self.comments[0][1])
+        self.assertIn("stopped trying", self.comments[0][1])
+
+    def test_a_long_refused_answer_keeps_the_code_and_the_time(self):
+        add_record(self.conn, 1)
+        until = int((NOW + timedelta(minutes=12)).timestamp())
+        long_answer = {**RATE_LIMITED, "retryAt": until, "revert": "https://x/pull/9",
+                       "errors": ["step-down: " + "x" * 400, "comment: " + "y" * 400]}
+        script = Script(**{pmf.STEPDOWN_SCRIPT: long_answer})
+        self.follow(script)
+        detail = json.loads(self.row()["followup_detail"])
+        self.assertLessEqual(len(self.row()["followup_detail"]), pmf.DETAIL_CHARS)
+        self.assertEqual((detail["code"], detail["retryAt"], detail["revert"]),
+                         ("FORGE_RATE_LIMITED", until, "https://x/pull/9"))
+        self.assertEqual(self.follow(script, minutes=5)["waiting"], [f"{REPO}/pull/1"])
+
+    def test_the_offer_follows_the_same_rule(self):
+        add_record(self.conn, 1, outcome="verified_fixed")
+        until = int((NOW + timedelta(minutes=12)).timestamp())
+        script = Script(**{pmf.OFFER_SCRIPT: {"action": "retry", "code": "FORGE_RATE_LIMITED", "retryAt": until,
+                                              "reason": "VcsError: the forge is rate-limiting"}})
+        self.follow(script)
+        self.assertEqual(self.follow(script, minutes=5)["waiting"], [f"{REPO}/pull/1"])
+        for run in range(pmf.FOLLOWUP_ATTEMPTS + 1):
+            self.follow(script, minutes=12 + run)
+        self.assertEqual((self.row()["followup_state"], self.row()["followup_attempts"]), ("retry", 0))
+        self.assertEqual((len(script.calls), self.comments), (pmf.FOLLOWUP_ATTEMPTS + 2, []))
 
 
 class ForgeHelpersTest(unittest.TestCase):

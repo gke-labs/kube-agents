@@ -71,7 +71,7 @@ const (
 	// renders already do.
 	inClusterAPIServer = "https://kubernetes.default.svc.cluster.local"
 
-	defaultPlatformAgentSecrets = "platform-agent-secrets"
+	defaultPlatformAgentSecrets = agentv1alpha1.SharedCredentialsSecretName
 	sessionKVDBPath             = "/var/lib/kube-agents/session/session_kv.db"
 	defaultAgentHome            = "/opt/data"
 	defaultStorageSize          = "5Gi"
@@ -242,10 +242,12 @@ const (
 	// refusal of a metrics port equal to it compares against the number the
 	// operator renders rather than the runtime's own default.
 	credentialProxyPortEnv = "CREDENTIAL_PROXY_PORT" // #nosec G101 -- Environment variable name, not hardcoded credentials
-	// credentialProxyPinnedBasesEnv carries every repositories[].baseBranch to
+	// credentialProxyPinnedBasesEnv carried every repositories[].baseBranch to
 	// the broker: a JSON array of {"repository": URL, "branch": base}. The
 	// broker refuses a pull request onto a listed repository targeting any
-	// other branch.
+	// other branch. The list is a mounted file now, and this is the copy a
+	// broker image from before the file reads
+	// (credential_proxy_pinned_bases.go).
 	credentialProxyPinnedBasesEnv = "CREDENTIAL_PROXY_PINNED_BASES" // #nosec G101 -- Environment variable name, not hardcoded credentials
 	// dashboardPort is the port `hermes dashboard` listens on. It is loopback-only
 	// (see the readiness probe in buildBaseContainers), so the container port, the
@@ -1007,6 +1009,23 @@ func renderManagedEnvForPlugins(agent *agentv1alpha1.PlatformAgent, agentPlugins
 	add(stallWatchExcludeNamespacesEnvKey, strings.Join(stallWatch.ExcludeNamespaces, stallWatchListSeparator))
 	add(stallWatchMinAgeEnvKey, stallWatchMinAge)
 	add(stallWatchKindsEnvKey, strings.Join(stallWatch.Kinds, stallWatchListSeparator))
+
+	// The incident count's two settings, pinned on every install to the values the
+	// platform-agent container and the broker get (incidentCountEnv), and empty when
+	// spec.deployment.env does not set them; every reader takes an empty value as unset.
+	// The repository watcher is a cron script that inherits the gateway's environment
+	// after the PVC .env is applied, and its listing_none sweep runs only where the two
+	// say the count runs (_listing_is_counted_from in github_scan_gate.py). Unpinned, one
+	// line in the PVC .env would turn that sweep off, or on, in the watcher alone, while
+	// the session server and the broker keep the CR's answer; pinned, save_env_value
+	// refuses the keys.
+	incidentCount := map[string]string{}
+	for _, env := range incidentCountEnv(agent) {
+		// The last entry of a name is the one the container gets.
+		incidentCount[env.Name] = env.Value
+	}
+	add(envIncidentTriageOpenPullRequest, incidentCount[envIncidentTriageOpenPullRequest])
+	add(envIncidentTriageMaxOpenPullRequests, incidentCount[envIncidentTriageMaxOpenPullRequests])
 
 	// The Pub/Sub platform adapter's relay URL, on the same terms as the chat
 	// relays below: pinned so the agent cannot write its own and pull from
@@ -3607,6 +3626,11 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 		// KUBE_AGENTS_ENABLED_PROFILES would scaffold or archive optional
 		// specialist profiles outside the operator's AgentProfile
 		// reconciliation. The operator renders them after this merge.
+		// The incident count's two settings are dropped as well
+		// (isIncidentCountEnv): the broker reads them too and gets no plugin
+		// env, so a plugin's value would have the session server and the
+		// broker disagree on whether the count runs. Only spec.deployment.env
+		// sets them, merged above.
 		// Drop any plugin env entry that references a forge credentialsRef
 		// Secret, matching the reconcile-time refusal in
 		// validateExtraVolumeMounts so buildPodTemplateSpec never renders a
@@ -3620,7 +3644,8 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 		for _, e := range extEnvs {
 			if e.Name == a2aNotifyPlatformEnvVar || e.Name == a2aNotifyConversationsEnvVar || e.Name == enabledProfilesEnvVar ||
 				e.Name == agentv1alpha1.GoogleCloudUniverseDomainEnv || e.Name == agentv1alpha1.CloudSDKUniverseDomainEnv ||
-				e.Name == agentv1alpha1.KubeProxyUniverseDomainEnv || strings.HasPrefix(e.Name, agentv1alpha1.CloudSDKEndpointOverridesEnvPrefix) {
+				e.Name == agentv1alpha1.KubeProxyUniverseDomainEnv || strings.HasPrefix(e.Name, agentv1alpha1.CloudSDKEndpointOverridesEnvPrefix) ||
+				isIncidentCountEnv(e.Name) {
 				continue
 			}
 			if e.ValueFrom != nil && e.ValueFrom.SecretKeyRef != nil && slices.Contains(brokerSecrets, e.ValueFrom.SecretKeyRef.Name) {
@@ -5453,7 +5478,7 @@ kubectl config set-context "$KUBE_CONTEXT_NAME" --namespace="$KUBE_DEFAULT_NAMES
 	// Rendered here, in the broker's managed env and nowhere else: the broker
 	// is what enforces the base, and the agent and the shell sandbox get no
 	// copy they could be mistaken for the authority over.
-	envVars = append(envVars, credentialProxyBaseEnv(agent)...)
+	envVars = append(envVars, credentialProxyBaseEnv(pinnedBasesDocumentFor(agent, profiles))...)
 	// The install's tier table (#6091), for the report-credential rule to key
 	// on a tier's mode rather than its name. Declared in the managed set, so
 	// mergeCredentialProxyEnv reserves the name: a CR must not point the
@@ -5472,6 +5497,10 @@ kubectl config set-context "$KUBE_CONTEXT_NAME" --namespace="$KUBE_DEFAULT_NAMES
 	// The proxy's CA bundle (spec.proxy.caBundleRef): the one file that holds
 	// the public roots and the bundle, which an init container writes.
 	envVars = append(envVars, outboundCABrokerEnv(agent)...)
+	// The incident count's two settings, the entries the platform-agent
+	// container gets (incidentCountEnv). In the managed set, and reserved by
+	// name in mergeCredentialProxyEnv, so the merge below adds no second copy.
+	envVars = append(envVars, incidentCountEnv(agent)...)
 	if agent.Spec.Deployment != nil {
 		custom := agent.Spec.Deployment.Env
 		if proxyConfigured(agent) {
@@ -5494,48 +5523,6 @@ func brokerGitHubOrg(agent *agentv1alpha1.PlatformAgent, held string) string {
 		return held
 	}
 	return org
-}
-
-// pinnedBase is one entry of CREDENTIAL_PROXY_PINNED_BASES.
-type pinnedBase struct {
-	Repository string `json:"repository"`
-	Branch     string `json:"branch"`
-}
-
-// credentialProxyBaseEnv is CREDENTIAL_PROXY_PINNED_BASES, naming each gitops
-// or managed repository that sets baseBranch by its URL, host included, sorted
-// by it so the pod template only changes when a base does. It is nothing when
-// no repository sets a base. Only an accepted repository counts, as for the
-// gitops-state seed: with the webhook off, a refused one would otherwise name
-// a repository the agent was never given.
-func credentialProxyBaseEnv(agent *agentv1alpha1.PlatformAgent) []corev1.EnvVar {
-	if agent.Spec.Integration == nil {
-		return nil
-	}
-	resolved, err := agent.Spec.Integration.ResolveGit()
-	if err != nil || resolved == nil {
-		return nil
-	}
-	var pins []pinnedBase
-	for _, role := range []string{agentv1alpha1.RepositoryRoleGitOps, agentv1alpha1.RepositoryRoleManaged} {
-		for _, repo := range resolved.Accepted(role) {
-			if repo.BaseBranch == "" {
-				continue
-			}
-			ref, err := repo.Resolve()
-			if err != nil {
-				continue
-			}
-			pins = append(pins, pinnedBase{Repository: ref.URL(), Branch: repo.BaseBranch})
-		}
-	}
-	if len(pins) == 0 {
-		return nil
-	}
-	sort.Slice(pins, func(i, j int) bool { return pins[i].Repository < pins[j].Repository })
-	// A slice of string pairs, which json.Marshal cannot fail on.
-	document, _ := json.Marshal(pins)
-	return []corev1.EnvVar{{Name: credentialProxyPinnedBasesEnv, Value: string(document)}}
 }
 
 func mergeCredentialProxyEnv(managed, custom []corev1.EnvVar) []corev1.EnvVar {
@@ -5729,6 +5716,12 @@ func mergeCredentialProxyEnv(managed, custom []corev1.EnvVar) []corev1.EnvVar {
 		// normalisation keeps (kubectlCostTier); reserved by name so a
 		// valueFrom or an unnormalised literal never reaches the broker.
 		envKubectlCostTier,
+		// The incident count's two settings. In `managed` only when
+		// spec.deployment.env gives a literal (incidentCountEnv); reserved by
+		// name so a valueFrom never reaches the broker, which must not keep
+		// a listing for a count the agent container never runs.
+		envIncidentTriageOpenPullRequest,
+		envIncidentTriageMaxOpenPullRequests,
 		"CREDENTIAL_PROXY_MAX_REQUEST_BYTES",
 		"CREDENTIAL_PROXY_POLICY",
 		// Both port variables are in the broker's `managed` (buildCredentialProxyEnv)
@@ -5756,6 +5749,13 @@ func mergeCredentialProxyEnv(managed, custom []corev1.EnvVar) []corev1.EnvVar {
 		// when a repository sets baseBranch, so on an install without one this
 		// line is the only thing reserving it.
 		credentialProxyPinnedBasesEnv,
+		// The file the broker reads them from: one that could set it would
+		// point the broker at a list of its own.
+		credentialProxyPinnedBasesFileEnv,
+		// The digest the broker holds that file to: one that could set it
+		// would make the broker refuse the operator's list, or accept
+		// another.
+		credentialProxyPinnedBasesDigestEnv,
 		"CREDENTIAL_PROXY_STATE_DIR",
 		"CREDENTIAL_PROXY_TIMEOUT_SECONDS",
 		"CREDENTIAL_PROXY_UNIX_SOCKET",

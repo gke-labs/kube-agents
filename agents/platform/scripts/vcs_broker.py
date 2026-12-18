@@ -93,6 +93,12 @@ from providers import (
     BATCH_HEAD_REVISION,
     BATCH_ISSUE_SHAPES,
     BATCH_ISSUES_LABELLED,
+    BATCH_COMBINED,
+    BATCH_COMBINED_ONLY,
+    BATCH_COMBINED_SHAPES,
+    BATCH_EXCLUDE_LABELS_FIELD,
+    BATCH_ISSUES_UNLABELLED,
+    BATCH_MISSING,
     BATCH_PROPOSALS_OPEN,
     BATCH_ROW_FIELDS,
     BATCH_ROWS_KEY,
@@ -108,9 +114,12 @@ from providers import (
     NoCredential,
     ProposalStateUnread,
     Registry,
+    RepositoryNameDiffers,
     STATUS_PENDING,
     STATUS_SUCCESS,
     Transport,
+    batch_combined_only,
+    batch_missing,
     batch_query,
     pinned_base,
     short_branch,
@@ -359,12 +368,18 @@ PROPOSAL_LISTING_MAX_AGE_SECONDS = 7 * 24 * 3600
 PROPOSAL_LISTING_UNAVAILABLE_CODE = "PROPOSAL_LISTING_UNAVAILABLE"
 PROPOSAL_LISTING_UNAVAILABLE_STATUS = 503
 # What the refusal says: the broker's role keeps no listing, or the install
-# has it off (`switch` is the environment variable that turns it on).
+# has it off (`switch` is the environment variable that turns it on or off).
 PROPOSAL_LISTING_NOT_KEPT_MESSAGE = "the listing of open proposals is not kept on this broker"
 PROPOSAL_LISTING_OFF_MESSAGE = (
-    "the listing of open proposals is off on this install (set {switch}=on to turn it on), "
+    "the listing of open proposals is off on this install "
+    "({switch} is off, or unset on an install where neither the readings sweep nor the incident count runs), "
     "so no open proposals are listed and nothing is refreshed"
 )
+# The `detail` of the off refusal alone, and what it starts with. A broker
+# that keeps no listing for another reason (one not active yet) sends none, so
+# a reader can tell the install's choice from a broker that cannot answer.
+PROPOSAL_LISTING_OFF_DETAIL_PREFIX = "the listing is off"
+PROPOSAL_LISTING_OFF_DETAIL = PROPOSAL_LISTING_OFF_DETAIL_PREFIX + " ({switch})"
 
 # `proposal-claim`'s forge check: the proposal the claim names must have been
 # created at most CLAIM_WINDOW_SECONDS ago, the life of the claim token the
@@ -612,6 +627,22 @@ def _base_branch_missing(repo: str, base: str) -> WorkspaceError:
         "branch, so it has to exist on the remote first.",
         status=409,
         code="BASE_BRANCH_MISSING",
+    )
+
+
+def _repository_lists_unavailable() -> WorkspaceError:
+    return WorkspaceError(
+        "the repository lists could not be read",
+        status=503,
+        code="REPOSITORY_LISTS_UNAVAILABLE",
+    )
+
+
+def _repository_not_managed() -> WorkspaceError:
+    return WorkspaceError(
+        "this repository is not one the agent manages; register it in the gitops-state ConfigMap first",
+        status=403,
+        code="REPOSITORY_NOT_MANAGED",
     )
 
 
@@ -2087,7 +2118,7 @@ class VcsBroker:
             }
         )
 
-    def snapshot(self, payload: dict[str, Any]) -> dict[str, Any]:
+    def snapshot(self, payload: dict[str, Any], held_to: frozenset[str] | None = None) -> dict[str, Any]:
         """One revision's files, as a tar, for a repository of any role.
 
         The read for a repository this install does not manage: a context
@@ -2105,6 +2136,13 @@ class VcsBroker:
         and then the remote's default branch. `paths` narrows the tar to
         literal repository-relative paths. `maxBytes` is the caller's own
         unpack bound (`_snapshot_max_bytes`).
+
+        `held_to` is for a caller whose role the dispatcher holds the verb
+        for. For that caller the dispatcher asks the lists first, and
+        `held_to` is the set of roles that it admits the caller for. The
+        role that is read here is then held to that set too
+        (`_snapshot_git`), and a read outside the host table is refused as a
+        repository that is not managed.
         """
         ref = payload.get("ref")
         if ref is not None:
@@ -2117,6 +2155,8 @@ class VcsBroker:
         max_unpacked = _snapshot_max_bytes(payload.get("maxBytes"))
         repository, fallback = self.snapshot_source(payload.get("repository"))
         if fallback is not None:
+            if held_to is not None:
+                raise _repository_not_managed()
             forge_name, repo, url = fallback
             base = None
             role = ROLE_UNREGISTERED
@@ -2128,7 +2168,7 @@ class VcsBroker:
             # but serves no credential for refuses here, by name.
             url = bound.forge.clone_url(repo)
             base = self._pinned_base(bound.forge, repo)
-            role, git = self._snapshot_git(bound)
+            role, git = self._snapshot_git(bound, held_to)
 
         try:
             return self._snapshot_read(git, forge_name, repo, url, base, role, ref, paths, max_unpacked)
@@ -2382,7 +2422,8 @@ class VcsBroker:
         resolved in its place, or `(forge label, repository, clone URL)` for a
         read with no credential that is not resolved at all. Asked by
         `snapshot` and by the HTTP layer, which resolves the first answer and
-        skips its resolve for the second.
+        skips its resolve for the second. With `held_to`, `snapshot` refuses
+        the second.
         """
         if self._bare_name_fallback is None:
             return repository, None
@@ -2391,7 +2432,9 @@ class VcsBroker:
             return answer, None
         return repository, answer
 
-    def _snapshot_git(self, bound: Binding) -> tuple[str, Callable[..., Any]]:
+    def _snapshot_git(
+        self, bound: Binding, held_to: frozenset[str] | None = None
+    ) -> tuple[str, Callable[..., Any]]:
         """The repository's role, and a git runner that presents its credential.
 
         - managed: the forge's managed credential, made current, as `clone`
@@ -2406,6 +2449,12 @@ class VcsBroker:
 
         The clear is added here because `NoCredential` presents an empty
         config, which leaves the ambient helper in place.
+
+        With `held_to` (see `snapshot`) the role read here is one of that
+        set, or the answer is one of the two refusals of `_clone_role`: a 503
+        for lists that cannot be read, and the refusal of an unregistered
+        repository for each other role. With no role reader wired the role
+        stays unregistered, which no set admits.
         """
         forge, repo = bound.forge, bound.repo
         allow_http = forge.scheme == "http"
@@ -2413,7 +2462,9 @@ class VcsBroker:
         if self._repository_role is not None:
             try:
                 role = self._repository_role(forge, repo)
-            except Exception as exc:  # noqa: BLE001 - read as unregistered
+            except Exception as exc:  # noqa: BLE001 - read as unregistered, or a 503 with `held_to`
+                if held_to is not None:
+                    raise _repository_lists_unavailable() from exc
                 LOGGER.warning(
                     "snapshot repo=%s: the repository lists could not be read "
                     "type=%s; cloning without a credential",
@@ -2421,6 +2472,8 @@ class VcsBroker:
                     type(exc).__name__,
                 )
                 role = ROLE_UNREGISTERED
+        if held_to is not None and role not in held_to:
+            raise _repository_not_managed()
         LOGGER.info("snapshot credential forge=%s repo=%s role=%s", forge.name, repo, role)
         if role == ROLE_MANAGED:
             bound.ensure()
@@ -2458,17 +2511,9 @@ class VcsBroker:
         try:
             role = self._repository_role(bound.forge, bound.repo)
         except Exception as exc:  # noqa: BLE001 - any failure to read the lists fails closed
-            raise WorkspaceError(
-                "the repository lists could not be read",
-                status=503,
-                code="REPOSITORY_LISTS_UNAVAILABLE",
-            ) from exc
+            raise _repository_lists_unavailable() from exc
         if role not in (ROLE_PROJECT, ROLE_MANAGED):
-            raise WorkspaceError(
-                "this repository is not one the agent manages; register it in the gitops-state ConfigMap first",
-                status=403,
-                code="REPOSITORY_NOT_MANAGED",
-            )
+            raise _repository_not_managed()
         return role
 
     @staticmethod
@@ -3741,7 +3786,7 @@ class VcsBroker:
     def _require_open_proposal(self, bound: Binding, branch: str) -> None:
         """Refuse unless `branch` already carries an open proposal.
 
-        One extra read on the `advance` path only, which is the second and
+        One extra list on the `advance` path only, which is the second and
         later rounds of a proposal the caller already opened -- not the first
         publish of anything. What it establishes is that such a proposal is
         open on the forge and that this install is the one who opened it, the
@@ -4003,7 +4048,10 @@ class VcsBroker:
         answer that the adapter could not read), for an answer of another form
         than the contract's, and for a verb that is not one of
         `UNATTENDED_WRITE_PROPOSAL_VERBS`. A forge call that failed is no such
-        refusal: its error goes up with the forge's own status. A request of
+        refusal: its error goes up with the forge's own status. The errors of
+        an adapter's read of the repository before the list of a branch go up
+        as they are too: `RepositoryNameDiffers`, and the error of a read that
+        did not answer. A request of
         another form is refused before a read, as the ownership bar refuses
         it: a branch name that is no bare branch name with `ProposalNotOurs`,
         and no number with the error of `validate_number`. Each of these ends
@@ -4276,11 +4324,16 @@ class VcsBroker:
         repository read longer ago, or never since the broker started, is
         answered `unknown` with no rows (`proposal_listing.ProposalListing.read`).
         """
+        if self.proposal_listings is None and self.proposal_listings_off:
+            raise WorkspaceError(
+                PROPOSAL_LISTING_OFF_MESSAGE.format(switch=self.proposal_listings_off),
+                status=PROPOSAL_LISTING_UNAVAILABLE_STATUS,
+                code=PROPOSAL_LISTING_UNAVAILABLE_CODE,
+                detail=PROPOSAL_LISTING_OFF_DETAIL.format(switch=self.proposal_listings_off),
+            )
         if self.proposal_listings is None:
             raise WorkspaceError(
-                PROPOSAL_LISTING_OFF_MESSAGE.format(switch=self.proposal_listings_off)
-                if self.proposal_listings_off
-                else PROPOSAL_LISTING_NOT_KEPT_MESSAGE,
+                PROPOSAL_LISTING_NOT_KEPT_MESSAGE,
                 status=PROPOSAL_LISTING_UNAVAILABLE_STATUS,
                 code=PROPOSAL_LISTING_UNAVAILABLE_CODE,
             )
@@ -4296,6 +4349,16 @@ class VcsBroker:
             forge, repo = self.registry.resolve(payload.get(PROPOSAL_LISTING_REPOSITORY_FIELD))
             scope = self.proposal_listings.scope(forge, repo)
         return self.proposal_listings.read(max_age=max_age, scope=scope)
+
+    @staticmethod
+    def proposal_listing_is_off(refusal: WorkspaceError) -> bool:
+        """Whether `refusal` is `proposal_listing`'s answer on an install that has the listing off."""
+        detail = refusal.fields.get("detail")
+        return (
+            refusal.fields.get("code") == PROPOSAL_LISTING_UNAVAILABLE_CODE
+            and isinstance(detail, str)
+            and detail.startswith(PROPOSAL_LISTING_OFF_DETAIL_PREFIX)
+        )
 
     def proposal_claim(self, payload: dict[str, Any]) -> dict[str, Any]:
         """`{url, number, title, state, draft}` when the forge says this install just opened the proposal.
@@ -4469,31 +4532,55 @@ class VcsBroker:
 
         `repositories` names them, and `shape` is the one question
         (`providers.batch_query`): issues updated since a time, open issues
-        carrying a label, the open proposals this install authored, or the
-        head revision. The HTTP layer has held every name to the managed list
+        carrying a label, open issues carrying none of a list of labels, the
+        open proposals this install authored, or the head revision. The HTTP layer has held every name to the managed list
         before this is entered (`batch_repositories`); nothing here widens
         what it checked, and the answer has one entry for each name asked, in
         the order asked, and nothing else.
 
         A forge that declares a size for the shape (`Forge.batch_sizes`)
         answers with combined requests of at most that many repositories.
-        Any other forge is asked once for each repository. Either way a
+        Any other forge is asked once for each repository, except for a shape
+        only a combined request answers (`BATCH_COMBINED_SHAPES`), which such
+        a forge refuses before any call. Either way a
         listing shape answers at most `rows` rows a repository, most recently
         updated first, and `complete: false` when the forge sent exactly
         `rows`: it may hold more, and the caller lists that repository with
         the ordinary paged verb.
 
-        A library verb: no `vcs.py` command runs it. A refusal by a forge
-        fails the whole request, with the calls before it spent.
+        A repository the forge has no answer for, because it is gone or the
+        credential cannot read it, is answered `missing: true` in its own
+        entry, and the others still answer: a combined request's null
+        project, and a per-repository call's not-found or forbidden
+        (`providers.batch_missing`). Every name passed the managed list
+        before this was entered, so `missing` says nothing of a repository
+        outside it.
+
+        `combined: "only"` asks for combined requests alone. A repository
+        whose forge declares no size for the shape is then answered
+        `combined: false` and nothing is asked of that forge, not its login
+        either; the answer carries `combined: "only"` at its top level, which
+        a broker that does not read the field never sends.
+
+        A library verb: no `vcs.py` command runs it. Any other refusal by a
+        forge (rate limit, a refused credential, a forge that did not answer)
+        fails the whole request, with the calls before it spent and their
+        answers not returned.
         """
         named = batch_repositories(payload)
         query = batch_query(payload)
+        combined_only = batch_combined_only(payload)
         shape = query["shape"]
         # Resolved and checked against what each forge serves before any call.
         bound = [self._bind({"repository": name}) for name in named]
+        answers: list[dict[str, Any]] = [{} for _ in named]
         groups: dict[int, list[int]] = {}
         for index, binding in enumerate(bound):
             forge = binding.forge
+            if combined_only and not self._batch_size(forge, shape):
+                # Not asked, so not held to what the forge serves either.
+                answers[index] = {BATCH_COMBINED: False}
+                continue
             if shape in BATCH_ISSUE_SHAPES and not set(ISSUE_VERBS) & set(forge.verbs):
                 raise ForgeUnsupported(
                     f"{forge.name} has no issue tracker in this install, so `{BATCH_VERB}` cannot "
@@ -4501,8 +4588,14 @@ class VcsBroker:
                 )
             if shape == BATCH_ISSUES_LABELLED:
                 forge.refuse_labels("issue-list", {"labels": [query["label"]]})
+            if shape == BATCH_ISSUES_UNLABELLED:
+                forge.refuse_labels("issue-list", {BATCH_EXCLUDE_LABELS_FIELD: query[BATCH_EXCLUDE_LABELS_FIELD]})
+            if shape in BATCH_COMBINED_SHAPES and not self._batch_size(forge, shape):
+                raise ForgeUnsupported(
+                    f"{forge.name} has no combined request, so `{BATCH_VERB}` cannot ask it the {shape} "
+                    f"shape. List each repository with the single-repository verb."
+                )
             groups.setdefault(id(forge), []).append(index)
-        answers: list[dict[str, Any]] = [{} for _ in named]
         for members in groups.values():
             first = bound[members[0]]
             asked = dict(query)
@@ -4513,9 +4606,8 @@ class VcsBroker:
                 if not viewer:
                     raise IdentityUnknown(first.forge.name)
                 asked["author"] = viewer
-            sizes = getattr(first.forge, "batch_sizes", None) or {}
-            size = sizes.get(shape) if isinstance(sizes, Mapping) else None
-            if isinstance(size, int) and not isinstance(size, bool) and size > 0:
+            size = self._batch_size(first.forge, shape)
+            if size:
                 for start in range(0, len(members), size):
                     chunk = members[start : start + size]
                     lead = bound[chunk[0]]
@@ -4525,24 +4617,38 @@ class VcsBroker:
             else:
                 for index in members:
                     binding = bound[index]
-                    answers[index] = self._batch_entry(
-                        shape, binding.forge.batch_rows(binding.api, binding.repo, asked), viewer
-                    )
-        return {
+                    try:
+                        rows = binding.forge.batch_rows(binding.api, binding.repo, asked)
+                    except WorkspaceError as refused:
+                        if not batch_missing(refused):
+                            raise
+                        rows = {BATCH_MISSING: True}
+                    answers[index] = self._batch_entry(shape, rows, viewer)
+        answer: dict[str, Any] = {
             "shape": shape,
             "repositories": [
-                {"repository": name, "forge": binding.forge.name, "repo": binding.repo, **answer}
-                for name, binding, answer in zip(named, bound, answers)
+                {"repository": name, "forge": binding.forge.name, "repo": binding.repo, **entry}
+                for name, binding, entry in zip(named, bound, answers)
             ],
         }
+        if combined_only:
+            answer[BATCH_COMBINED] = BATCH_COMBINED_ONLY
+        return answer
+
+    @staticmethod
+    def _batch_size(forge: Forge, shape: str) -> int:
+        """How many repositories one combined request of `forge` names for `shape`; 0 when it has none."""
+        sizes = getattr(forge, "batch_sizes", None) or {}
+        size = sizes.get(shape) if isinstance(sizes, Mapping) else None
+        return size if isinstance(size, int) and not isinstance(size, bool) and size > 0 else 0
 
     @staticmethod
     def _batch_entry(shape: str, answer: Any, viewer: str) -> dict[str, Any]:
         """One repository's part of a batch answer, cut to the fields the verb promises.
 
         A forge's answer that is not the promised shape is a fault, not an
-        empty repository. A `proposals-open` row is kept only when its author
-        is `viewer`.
+        empty repository. One the forge marked `missing` is that and nothing
+        else. A `proposals-open` row is kept only when its author is `viewer`.
         """
         if not isinstance(answer, dict):
             raise WorkspaceError(
@@ -4550,6 +4656,8 @@ class VcsBroker:
                 status=502,
                 code="FORGE_CALL_FAILED",
             )
+        if answer.get(BATCH_MISSING) is True:
+            return {BATCH_MISSING: True}
         if shape == BATCH_HEAD_REVISION:
             return {"revision": str(answer.get("revision") or "")}
         key = BATCH_ROWS_KEY[shape]
@@ -5203,7 +5311,9 @@ class VcsBroker:
         `branch`, after a push to it: the broker judged the diff before the
         push, not this one. Returns the open proposal numbers found. Logged and
         left on a forge that cannot be asked, rather than failing a publish
-        that has already landed."""
+        that has already landed. One refusal is passed on: the adapter's
+        `RepositoryNameDiffers`, for a forge that answers for a repository
+        with another name."""
         has_labels = bool(getattr(bound.forge, "labels", False))
         can_strip_labels = has_labels and not type(bound.forge).text_sets_labels
         wants_open_for_status = (
@@ -5238,6 +5348,8 @@ class VcsBroker:
                             "practice label not dropped after a push repo=%s branch=%s number=%s: %s",
                             bound.repo, branch, num, exc,
                         )
+        except RepositoryNameDiffers:
+            raise
         except Exception as exc:  # noqa: BLE001 -- the push stands either way
             LOGGER.warning("practice label not dropped after a push repo=%s branch=%s: %s", bound.repo, branch, exc)
         return open_numbers
@@ -7322,6 +7434,9 @@ def batch_repositories(payload: Mapping[str, Any]) -> list[str]:
 # host allowlist holds, but does not ask the managed list. `snapshot` presents
 # the managed credential for a managed repository, the forge's read-only one
 # for a context repository, and none for any other (`VcsBroker._snapshot_git`).
+# For a caller that the HTTP layer holds the verb for, the layer asks the lists
+# and hands the verb the roles that it admits (`held_to`); the verb refuses
+# each other role.
 # Never a write: a write is what the managed list exists for.
 ROLE_SELECTED_VERBS = frozenset({"snapshot"})
 

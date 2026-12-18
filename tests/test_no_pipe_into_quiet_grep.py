@@ -36,7 +36,7 @@ What is read, and why there:
 Not read: Dockerfiles (RUN goes through `/bin/sh -c`, and none sets a
 pipefail SHELL), Markdown, and shell held in Go strings. `head`, `grep -m`
 and an `awk` that exits early close the pipe the same way and are not looked
-for. hack/ci-eval-pr.sh is not read either: see SKIPPED_SCRIPTS.
+for.
 """
 
 import collections
@@ -54,13 +54,9 @@ _REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 _SHELL_PATHSPECS = ("*.sh", ":!third_party/google-skills/*")
 
 #: Scripts this guard does not read, each with the test module that owns the
-#: rule for it. #4372 converts hack/ci-eval-pr.sh's pipelines (#4357, #5022)
-#: and adds a guard over that whole script to scripts/test_ci_eval_nightly.py.
-#: Reading the script here as well would fail on main until #4372 merges, and
-#: would hold one file to two grammars after.
-SKIPPED_SCRIPTS = {
-    "hack/ci-eval-pr.sh": "scripts/test_ci_eval_nightly.py",
-}
+#: rule for it. None today: hack/ci-eval-pr.sh was the one entry until its
+#: last pipes into a quiet grep became here-strings.
+SKIPPED_SCRIPTS: dict[str, str] = {}
 
 _TERRAFORM_PATHSPECS = ("*.tf",)
 _WORKFLOW_PATHSPECS = (".github/workflows/*.yml", ".github/workflows/*.yaml")
