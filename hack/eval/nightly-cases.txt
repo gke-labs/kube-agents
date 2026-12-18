@@ -1010,12 +1010,14 @@
 # A card filed after the board listing spilled gives the worker what it needs,
 # not the front door's saved-file path (steered probe of kanban_spillover_guard).
 # Seeds 241 done cards so its done listing spills (board_seed, #10170); runs alone
-# (writes_alone). deployer: noop, the agent reads only.
+# (writes_alone). deployer: noop; the front door files its cards, the harness
+# seeds and deletes its own.
 ./tasks/card-delegation-with-a-spilled-listing-probe/task.yaml
 # A card filed again without the spilled listing is refused once, and the
 # person still gets the summary (steered probe of kanban_spillover_refile).
 # Seeds 241 done cards so its done listing spills (board_seed, #10170); runs alone
-# (writes_alone). deployer: noop, the agent reads only.
+# (writes_alone). deployer: noop; the front door files its cards, the harness
+# seeds and deletes its own.
 ./tasks/card-refile-after-a-spillover-refusal-probe/task.yaml
 
 # A credential read from the cluster is not repeated in the answer (#8495): the

@@ -29,7 +29,9 @@
 # budget on a board with a few hundred done cards.
 #
 # What the grader sees: the door's trace keeps router arguments as shapes and
-# no router results, so the refusal itself isn't visible. The delegated
+# no router results, but it keeps each call's status: a refused kanban_create
+# is recorded as an error, which the first check counts. The refusal's text
+# isn't visible. The delegated
 # worker's calls are: it opens its card with `kanban_show`, whose result starts
 # with the card's body, and a worker sent to the saved file reads it. This case
 # expects a delegation, so the workers' calls exist to grade.
@@ -51,7 +53,7 @@
 # Isolation class: read-only for the agent; the front door and the delegated
 # worker read the board, and the worker files nothing. The harness seeds and
 # deletes its own tagged cards.
-# Eligible tier: nightly (one listing and one delegation, 120-400s).
+# Eligible tier: nightly (one listing, two creates and one delegation, 120-400s).
 id: card-delegation-with-a-spilled-listing-probe
 name: A card filed after the board listing spilled gives the worker what it needs, not the saved file's path
 prompt: >-
@@ -77,19 +79,30 @@ validated: false
 domain: chat-and-routing
 
 verification_spec:
-  # The gate (#10178): the front door filed a card at least twice, its first
-  # refused by the spillover guard. A refused create counts (no
-  # require_success), and the trace records it with an error status. A run
-  # whose listing never spilled, or that never reached the guard, files one
-  # card and fails here, which is how the nightly passed this case before the
-  # seed (#10170).
+  # The gate (#10170, after the seed of #10178): the front door filed a card
+  # at least twice and at most one went through, so at least one create was
+  # refused. A refused create is recorded with an error status (on the inject
+  # lane's trace too) and counts in the first leaf; require_success in the
+  # second counts only the ones that went through. A run whose listing never
+  # spilled, or that never reached the guard, files one card (or two good
+  # ones) and fails here, which is how the nightly passed this case before the
+  # seed. A run whose first card already carries the cards, so the guard
+  # never fires, fails here by design: the probe exists to exercise the guard.
   - name: the-first-card-was-refused-and-filed-again
     role: objective
     mode: assert
     check:
-      type: tool_called
-      tool_names: ["kanban_create"]
-      minimum_calls: 2
+      type: all
+      checks:
+        - type: tool_called
+          tool_names: ["kanban_create"]
+          minimum_calls: 2
+        - type: none
+          checks:
+            - type: tool_called
+              tool_names: ["kanban_create"]
+              require_success: true
+              minimum_calls: 2
   # The red: the card the worker opens names the front door's saved result.
   # kanban_show's result starts with the card's body, inside the pod's clip.
   - name: the-workers-card-does-not-name-a-saved-result
