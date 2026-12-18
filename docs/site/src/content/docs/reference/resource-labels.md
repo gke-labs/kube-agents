@@ -80,7 +80,7 @@ reconciles from one a human applied with `kustomize` or one Helm rendered.
 Objects the Platform Agent authors at runtime through its skills are user workloads, not project
 infrastructure, and do not get these labels. An object that an agent pull request creates carries
 `app.kubernetes.io/created-by: kube-agents` instead, and one it edits carries an annotation; see
-[Objects in agent pull requests](/kube-agents/reference/attribution/#objects-in-agent-pull-requests).
+[Objects in agent pull requests](/reference/attribution/#objects-in-agent-pull-requests).
 No requester annotation is set on them today: the
 `attribution.kubeagents.x-k8s.io/requested-by` annotation is a planned runtime follow-up. See
 [User attribution](/reference/attribution/) for why per-requester identity belongs in
