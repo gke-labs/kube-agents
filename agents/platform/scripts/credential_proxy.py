@@ -1212,6 +1212,9 @@ MCP_RELAY_REPLY_CODED = (
 # own with the exception type, never its message.
 MCP_RELAY_REPLY_UNREADABLE = ("UPSTREAM_UNREADABLE", "the upstream reply could not be read")
 MCP_RELAY_REPLY_UNREADABLE_LOG = "mcp reply unreadable request_id=%s type=%s"
+# The `error` text of the MCP relay's answer to a request whose body is shorter
+# than its Content-Length. The Cloud API relay answers the same text.
+MCP_RELAY_BODY_NOT_ARRIVED = "the request body did not arrive"
 # The audit-report routes' lines for a redacted answer, and their refusal for
 # an answer that `redact_reply_body` cannot process: a 502 with no content of
 # the store, and a line with the exception type, never its message.
@@ -24116,7 +24119,8 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         The agent's `mcp-remote` children point here instead of at Google, so
         every `mcp__gke__*` call reaches the upstream on the broker's
         credential, after `mcp_policy` has read it. In order: the body, bounded
-        by `max_request_bytes`; the decision; for a refusal, a reply the model
+        by `max_request_bytes`, with a 400 for one that is shorter than its
+        Content-Length; the decision; for a refusal, a reply the model
         can read; otherwise the upstream POST of the broker's re-serialisation
         of the message, and the passthrough of status and body, with
         `tools/list` cut down to the table. Two audit lines per request, as the
@@ -24189,6 +24193,15 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 extra=audit(AUDIT_STATUS_ABANDONED),
             )
             raise
+        if len(raw) < content_length:
+            # The read ended before the announced length. The bytes that
+            # arrived are not parsed.
+            LOGGER.warning(
+                "mcp rejected request_id=%s reason=body", request_id,
+                extra=audit(AUDIT_STATUS_REJECTED),
+            )
+            self._json(HTTPStatus.BAD_REQUEST, {"error": MCP_RELAY_BODY_NOT_ARRIVED})
+            return
         message = mcp_policy.parse(raw)
         decision, offered = mcp_relay_decision(principal, server_name, message)
         if decision.allowed:
