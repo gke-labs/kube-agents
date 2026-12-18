@@ -122,16 +122,18 @@ func TestPermitHeld(t *testing.T) {
 	if d.permitHeld(true, now.Add(permitHoldAfterFirstBeat)) {
 		t.Fatal("held at the end of the hold")
 	}
-	if permitHoldAfterFirstBeat < taskcred.Skew {
-		t.Fatalf("the hold %s is shorter than the skew %s", permitHoldAfterFirstBeat, taskcred.Skew)
+	if permitHoldAfterFirstBeat < taskcred.Skew+5*time.Second {
+		t.Fatalf("the hold %s is shorter than the skew %s and a 5s margin", permitHoldAfterFirstBeat, taskcred.Skew)
 	}
 }
 
-// After a start, a permit task waits out the hold from the first heartbeat
-// before it is confirmed; a task with no permit is not held.
+// After a start, a permit task waits out the default hold from the first
+// heartbeat before it is confirmed; a task with no permit is not held. The
+// anchor is moved back once the first heartbeat lands, so the hold ends two
+// seconds later rather than after the full skew and margin.
 func TestAPermitTaskWaitsOutTheStartHold(t *testing.T) {
 	t.Parallel()
-	const hold = 2 * time.Second
+	const left = 2 * time.Second
 	b := newBus(t, "tse-0", "job-task-1")
 	b.ensure("tse", 2, 0, "read")
 	pool := b.worker("tse", "read", "tse-0", answerAccept, time.Second)
@@ -146,22 +148,24 @@ func TestAPermitTaskWaitsOutTheStartHold(t *testing.T) {
 	start := time.Now()
 	d, _, _ := b.runKeyedWith(ti, kp, 0, &fakeVerifier{}, func(d *Dispatcher) {
 		d.UseJobs(newFakeJobs(0))
-		d.permitHold = hold
+		d.permitHold = 0
 	})
+	waitFor(t, 5*time.Second, "the first heartbeat", func() bool { return d.firstBeat.Load() != 0 })
+	anchor := time.Now().Add(left - permitHoldAfterFirstBeat)
+	d.firstBeat.Store(anchor.UnixNano())
 	waitFor(t, 10*time.Second, "the plain task confirmed", func() bool { return len(confirmsOf(pool)) > 0 })
-	if took := time.Since(start); took > hold {
+	if took := time.Since(start); took > left {
 		t.Errorf("the task with no permit took %s, past the hold", took)
 	}
 	waitFor(t, 15*time.Second, "the permit task confirmed", func() bool { return len(confirmsOf(job)) > 0 })
-	first := time.Unix(0, d.firstBeat.Load())
 	proxy := verifyAs(t, confirmsOf(job)[0].ProxyToken, pub, taskcred.AudienceCredentialProxy)
 	if !carriesAnyPermit(proxy.Permits) {
 		t.Fatal("the permit task's credential carries no permit")
 	}
-	// iat is whole seconds: it is at least the hold past the first
-	// heartbeat, rounded down.
-	if proxy.IssuedAt.Before(first.Add(hold).Truncate(time.Second)) {
-		t.Errorf("minted at %s, before the hold ended at %s", proxy.IssuedAt, first.Add(hold))
+	// iat is whole seconds: it is at least the skew and the full margin past
+	// the anchor, rounded down.
+	if want := anchor.Add(taskcred.Skew + 5*time.Second).Truncate(time.Second); proxy.IssuedAt.Before(want) {
+		t.Errorf("minted at %s, before the skew and margin ended at %s", proxy.IssuedAt, want)
 	}
 	for _, id := range []string{"task-1", "task-2"} {
 		if ts := b.waitTerminal(id, 10*time.Second); ts.state != lib.StateCompleted {
@@ -235,8 +239,13 @@ func TestAPermitCredentialAfterARestartPassesTheTaskCheck(t *testing.T) {
 	waitFor(t, permitHoldAfterFirstBeat+20*time.Second, "the permit task confirmed", func() bool { return len(confirmsOf(job)) > 0 })
 	first := time.Unix(0, d2.firstBeat.Load())
 	proxy := verifyAs(t, confirmsOf(job)[0].ProxyToken, pub, taskcred.AudienceCredentialProxy)
-	if proxy.IssuedAt.Before(first.Add(taskcred.Skew)) {
-		t.Fatalf("minted at %s, under the skew after the first heartbeat at %s", proxy.IssuedAt, first)
+	if want := first.Add(taskcred.Skew + 5*time.Second).Truncate(time.Second); proxy.IssuedAt.Before(want) {
+		t.Fatalf("minted at %s, under the skew and margin after the first heartbeat at %s", proxy.IssuedAt, first)
+	}
+	// The broker's mark is at or after the first heartbeat, so an iat a
+	// second under the skew past it is refused whatever the delivery took.
+	if code := check(proxy.ID, first.Add(taskcred.Skew-time.Second).Unix()); code != http.StatusForbidden {
+		t.Fatalf("the task check of an iat under the skew past the first heartbeat: %d", code)
 	}
 	if code := check(proxy.ID, proxy.IssuedAt.Unix()); code != http.StatusOK {
 		t.Fatalf("the task check of the held credential: %d", code)

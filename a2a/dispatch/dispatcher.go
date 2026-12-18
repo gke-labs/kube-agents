@@ -381,6 +381,13 @@ type Dispatcher struct {
 	// permitHoldAfterFirstBeat; tests shorten it).
 	firstBeat  atomic.Int64
 	permitHold time.Duration
+	// lastBeat is when the latest heartbeat reached the server (Unix
+	// nanoseconds), for noteBeat's silence. permitHeldTasks are the permit
+	// tasks held lately, by task id, and permitHeldWarned when they were
+	// last logged at Warn (notePermitHeld); guarded by mu.
+	lastBeat         atomic.Int64
+	permitHeldTasks  map[string]time.Time
+	permitHeldWarned time.Time
 }
 
 // regrantSlot is one connection's regrant state.
@@ -977,6 +984,7 @@ func (d *Dispatcher) handle(ctx context.Context, del lib.Delivery) {
 	// this dispatcher's term (permitHeld), as a held-back one does: queued,
 	// asked about again after the retry delay.
 	if d.permitHeld(carriesPermit(adm.changeRequested, adm.cluster), d.now()) {
+		d.notePermitHeld(taskID, d.now())
 		d.noteWaiting(hk, del.Received(), waitPermitHold)
 		log.Debug("held at this dispatcher's start; the submission stays queued", "reason", waitPermitHold)
 		_ = del.Nak(d.cfg.RetryDelay)

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"os"
+	"slices"
 	"sync"
 	"time"
 
@@ -174,7 +175,7 @@ func (d *Dispatcher) taskEndHeartbeatLoop(ctx context.Context) {
 		} else {
 			err = d.sendTaskEndHeartbeat(source, d.taskEndTerm, d.now())
 			if err == nil {
-				d.firstBeat.CompareAndSwap(0, d.now().UnixNano())
+				d.noteBeat(d.now())
 			}
 		}
 		switch {
@@ -201,19 +202,46 @@ var errTaskEndsPending = errors.New("task credential ends are waiting to be publ
 // waitPermitHold is why a submission held by permitHeld is shown waiting.
 const waitPermitHold = "permit-hold"
 
-// permitHoldAfterFirstBeat is how long after this term's first heartbeat
-// reached the server a permit-carrying credential may be minted:
-// taskcred.Skew, the bar the revocation process holds a credential's iat to
-// past the mark a new term sets, and a second more, since iat is whole
-// seconds and the mark is set when the heartbeat arrives, after the server
-// confirms it.
-const permitHoldAfterFirstBeat = taskcred.Skew + time.Second
+// permitHoldMargin is the hold beyond taskcred.Skew. The revocation process
+// sets its mark on its own clock when a new term's (or a resumed) heartbeat
+// arrives, and refuses an iat before the mark plus the skew. The margin
+// covers iat's whole seconds (rounded down), the heartbeat's delivery after
+// the server confirms it, and a few seconds of the broker's clock running
+// ahead of this one. A larger offset is refused by the broker, not passed,
+// and shows as task credentials refused after the hold.
+const permitHoldMargin = 5 * time.Second
+
+// permitHoldAfterFirstBeat is how long after the hold's anchor (this term's
+// first confirmed heartbeat, or the first after a silence longer than
+// lib.SessionTurnEndHeartbeatStale) a permit-carrying credential may be
+// minted.
+const permitHoldAfterFirstBeat = taskcred.Skew + permitHoldMargin
+
+// permitHoldWarnAfter is how long permit tasks may wait with no confirmed
+// heartbeat at all before each refusal to offer them is logged at Warn, and
+// permitHoldWarnEvery how often, at most.
+const (
+	permitHoldWarnAfter = time.Minute
+	permitHoldWarnEvery = time.Minute
+)
+
+// noteBeat records a heartbeat the server confirmed at now. The first one,
+// and the first after a silence longer than lib.SessionTurnEndHeartbeatStale
+// (the revocation process takes either as a gap and moves its mark), anchors
+// the hold again.
+func (d *Dispatcher) noteBeat(now time.Time) {
+	last := d.lastBeat.Swap(now.UnixNano())
+	if last == 0 || now.Sub(time.Unix(0, last)) > lib.SessionTurnEndHeartbeatStale {
+		d.firstBeat.Store(now.UnixNano())
+	}
+}
 
 // permitHeld reports whether a task whose credential would carry a permit
-// waits before it is offered: from this process's start until
-// permitHoldAfterFirstBeat past its first heartbeat, so the credential's iat
-// clears the revocation process's mark for this term. Without a signing key
-// nothing is minted and nothing waits; a task with no permit never waits.
+// waits before it is offered: from this process's start, and again after a
+// heartbeat silence, until permitHoldAfterFirstBeat past the anchor
+// (noteBeat), so the credential's iat clears the revocation process's mark.
+// Without a signing key nothing is minted and nothing waits; a task with no
+// permit never waits.
 func (d *Dispatcher) permitHeld(permit bool, now time.Time) bool {
 	if !permit || d.mint == nil {
 		return false
@@ -227,4 +255,35 @@ func (d *Dispatcher) permitHeld(permit bool, now time.Time) bool {
 		hold = permitHoldAfterFirstBeat
 	}
 	return now.Before(time.Unix(0, first).Add(hold))
+}
+
+// notePermitHeld remembers a permit task held now, forgets those held
+// longer ago than a few retry delays, and, while no heartbeat has been
+// confirmed for permitHoldWarnAfter since Run started, logs the held tasks
+// at Warn, at most every permitHoldWarnEvery.
+func (d *Dispatcher) notePermitHeld(taskID string, now time.Time) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.permitHeldTasks == nil {
+		d.permitHeldTasks = map[string]time.Time{}
+	}
+	d.permitHeldTasks[taskID] = now
+	forget := time.Duration(waitingForgetAfter) * d.cfg.RetryDelay
+	for id, at := range d.permitHeldTasks {
+		if now.Sub(at) > forget {
+			delete(d.permitHeldTasks, id)
+		}
+	}
+	if d.firstBeat.Load() != 0 || now.Sub(d.started) < permitHoldWarnAfter ||
+		(!d.permitHeldWarned.IsZero() && now.Sub(d.permitHeldWarned) < permitHoldWarnEvery) {
+		return
+	}
+	d.permitHeldWarned = now
+	ids := make([]string, 0, len(d.permitHeldTasks))
+	for id := range d.permitHeldTasks {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	d.log.Warn("permit-carrying tasks are held: waiting for the first confirmed task-end heartbeat since "+d.started.UTC().Format(time.RFC3339),
+		"tasks", ids, "since", d.started)
 }

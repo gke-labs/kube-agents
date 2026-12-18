@@ -172,6 +172,8 @@ func TestAStoppingDispatcherPublishesTheCredentialEndOfATaskItLeaves(t *testing.
 	b.ensure("tse", 2, 0, "read")
 	heard := b.listenTaskEnds()
 	w := b.worker("tse", "read", "job-task-1", answerAccept, time.Minute)
+	// The task outlives the test: the worker stops with it.
+	t.Cleanup(w.kill)
 	ti := readPermitInstall(2)
 	ti.pool.Set("tse", "read", "job-task-1")
 	ti.pool.SetUID("tse", "read", "job-task-1", "uid-1")
