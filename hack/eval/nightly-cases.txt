@@ -1322,6 +1322,14 @@
 # `capabilities` verb.
 ./tasks/cluster-profile-reads-the-write-mode-from-the-broker/task.yaml
 
+# #10225: the `cluster` profile, asked as a top task for seeded-a's security
+# audit, runs the gke-workload-security skill's audit_cluster.sh and reports
+# its five checks with their results. Graded on the answer: a profile
+# worker's activity carries no call arguments, so the path the script ran by
+# is not readable. Not red on demand (the harness header names the skill's
+# base directory), recorded as three runs on main and three green.
+./tasks/cluster-profile-runs-the-security-audit-script/task.yaml
+
 # gke-compute-classes GPU time-sharing fallback chain and zonal capacity skew
 # probe (#3007): classifies multi-zone GPU pool skew under
 # gpu-zonal-capacity-skew (none below a two-node difference, minor, or major),

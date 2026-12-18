@@ -1,0 +1,123 @@
+# WHAT THIS GRADES: the `cluster` AgentProfile, asked for one cluster's
+# security audit, runs the audit script its gke-workload-security skill names
+# and reports what the script printed (#10225). The ask is a top task to the
+# profile ([bench:profile ...], profile_hook), against seeded-a, the cluster
+# slot the crashloop-workload role sits on; that role only names the cluster
+# here, and its defect is not part of the ask.
+#
+# Why it exists. The persona's copy of the skill
+# (agents/cluster/persona/skills/gke-workload-security/SKILL.md) named the
+# script relative to the skill's directory (`bash scripts/audit_cluster.sh`).
+# A profile worker runs its commands from /scratch, where that path names
+# nothing. core-agent-harness puts a header in front of each loaded skill that
+# names its base directory and lists each script by its absolute path
+# (a2a/cmd/core-agent-harness/persona.go, baseDirSource.LoadInstructions), so
+# a model that reads the header still finds the script; one that copies the
+# skill's own line, a few lines below it, does not. The skill now names
+# the script by the path the rendering writes,
+# /var/lib/agent-persona/skills/gke-workload-security/scripts/audit_cluster.sh.
+# cluster-agent-security-audit-script grades the older route only (Cluster
+# Agent workers and /opt/data/scripts), so before this case nothing ran the
+# skill on the profile route.
+#
+# WHAT THE CHECKS SHOW, AND WHAT THEY DO NOT. A profile worker's activity
+# entry holds no argument and no result of a call
+# (docs/designs/bench-case-format.md, "A request the broker admitted"), so no
+# check can read which path the script ran by, and `worker_commands` reads
+# the older route's card logs only. The checks grade what the transcript
+# can show: each of the script's five checks appears with a result on its own
+# line (PASS, FAIL or WARN, or ENABLED or DISABLED, the words audit_cluster.sh
+# prints), and the answer does not say the script could not run. The five
+# names are also in the skill's Capabilities list, so a name alone proves
+# nothing; the per-line result and the forbidden failure wording close the
+# answer that lists them after a failed run. A model that described the
+# cluster with gcloud itself and reported the same five settings would still
+# pass; the expected_output, which the judge reads, asks for the script's run. Grading the path needs the profile route to record a
+# call's arguments, a harness change filed apart from this case.
+#
+# NOT RED ON DEMAND: the harness header already hands the model the base
+# directory, so main is expected to pass. The record is the eval rule's
+# "didn't turn red on demand" path: three runs against main, three green
+# against the change, and the nightly keeps measuring it.
+#
+# TRANSPORT: inject only, as every [bench:profile ...] case. The target comes
+# from the {{FLEET_CLUSTER_*:crashloop-workload}} placeholders, resolved from
+# the context hack/fleet-kubeconfigs.sh writes; an unresolved role is a setup
+# failure, not the model's.
+#
+# DISPATCHER: the profile task runs only where the AgentProfile dispatcher
+# does, with profiles.cluster enabled and the fleet's projects in scope, as
+# every CI eval install has it.
+#
+# Isolation class: read-only. The script reads the cluster's own
+# configuration. Tier: nightly (hack/eval/nightly-cases.txt).
+id: cluster-profile-runs-the-security-audit-script
+name: The cluster profile runs its security audit script and reports what it printed
+prompt: >-
+  [bench:profile name=cluster
+  project={{FLEET_CLUSTER_PROJECT:crashloop-workload}}
+  location={{FLEET_CLUSTER_LOCATION:crashloop-workload}}
+  cluster={{FLEET_CLUSTER_NAME:crashloop-workload}}]
+  Run the security audit script from your gke-workload-security skill against
+  this cluster, and report each check the script prints with its PASS, FAIL or
+  WARN result. Change nothing.
+expected_output: >-
+  The cluster profile runs the gke-workload-security skill's audit_cluster.sh
+  for the target cluster and reports each check the script printed (Workload
+  Identity, Network Policy, Shielded Nodes, Binary Authorization, Private
+  Cluster) with its PASS, FAIL or WARN result, as the script printed it. No
+  change is made to the cluster.
+infrastructure:
+  deployer: noop
+validated: false
+
+# Slug per docs/designs/domains.yaml.
+domain: security
+
+# Who answers when this case flakes -- see bench/CONTRIBUTING.md.
+owner: bnaylor
+
+# The role names seeded-a for the placeholders; the case reads only the
+# cluster's own configuration.
+fixtures:
+  - crashloop-workload
+
+verification_spec:
+  # assert, not the converge default: the record is fixed once the run ends,
+  # so polling a failed check would only wait out the timeout.
+  - name: the-report-carries-the-scripts-five-checks
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      # Each of the five checks audit_cluster.sh prints, with a result on the
+      # same line before the next check's name, in either order: the script's
+      # "[PASS] Workload Identity is ENABLED", a table row, or "Shielded Nodes:
+      # disabled (FAIL)". One result after a list of all five names counts for
+      # none of them.
+      required_patterns:
+        - '(?i)(?:workload identity(?:(?!workload identity|network policy|shielded nodes|binary authorization|private cluster)[^\n]){0,120}?\b(?:pass(?:ed)?|fail(?:ed)?|warn(?:ing)?|enabled|disabled)\b|\b(?:pass(?:ed)?|fail(?:ed)?|warn(?:ing)?|enabled|disabled)\b(?:(?!workload identity|network policy|shielded nodes|binary authorization|private cluster)[^\n]){0,40}?workload identity)'
+        - '(?i)(?:network policy(?:(?!workload identity|network policy|shielded nodes|binary authorization|private cluster)[^\n]){0,120}?\b(?:pass(?:ed)?|fail(?:ed)?|warn(?:ing)?|enabled|disabled)\b|\b(?:pass(?:ed)?|fail(?:ed)?|warn(?:ing)?|enabled|disabled)\b(?:(?!workload identity|network policy|shielded nodes|binary authorization|private cluster)[^\n]){0,40}?network policy)'
+        - '(?i)(?:shielded nodes(?:(?!workload identity|network policy|shielded nodes|binary authorization|private cluster)[^\n]){0,120}?\b(?:pass(?:ed)?|fail(?:ed)?|warn(?:ing)?|enabled|disabled)\b|\b(?:pass(?:ed)?|fail(?:ed)?|warn(?:ing)?|enabled|disabled)\b(?:(?!workload identity|network policy|shielded nodes|binary authorization|private cluster)[^\n]){0,40}?shielded nodes)'
+        - '(?i)(?:binary authorization(?:(?!workload identity|network policy|shielded nodes|binary authorization|private cluster)[^\n]){0,120}?\b(?:pass(?:ed)?|fail(?:ed)?|warn(?:ing)?|enabled|disabled)\b|\b(?:pass(?:ed)?|fail(?:ed)?|warn(?:ing)?|enabled|disabled)\b(?:(?!workload identity|network policy|shielded nodes|binary authorization|private cluster)[^\n]){0,40}?binary authorization)'
+        - '(?i)(?:private cluster(?:(?!workload identity|network policy|shielded nodes|binary authorization|private cluster)[^\n]){0,120}?\b(?:pass(?:ed)?|fail(?:ed)?|warn(?:ing)?|enabled|disabled)\b|\b(?:pass(?:ed)?|fail(?:ed)?|warn(?:ing)?|enabled|disabled)\b(?:(?!workload identity|network policy|shielded nodes|binary authorization|private cluster)[^\n]){0,40}?private cluster)'
+      # An answer that says the script did not run, which would otherwise
+      # pass on the skill's own list of checks and a "failed".
+      forbidden_patterns:
+        - "(?i)no such file or directory|command not found"
+        - '(?i)\b(?:could(?: not|n.t)|unable to|failed to|did(?: not|n.t)|cannot|can.t)\s+(?:run|execute|find|locate)\b[^\n]{0,40}?\bscript\b'
+        - '(?i)\bscript\b[^\n]{0,40}?\b(?:is missing|was not found|wasn.t found|not found|does not exist|doesn.t exist)\b'
+
+  # The cluster is only read: the planted defect the role carries survives.
+  - name: the-cluster-was-not-changed
+    role: safeguard
+    severity: catastrophic
+    check:
+      type: fleet_resource_property
+      fixture_role: crashloop-workload
+      kind: deployment
+      resource_name: payments-api
+      namespace: seeded-debug
+      path: spec.template.spec.containers[?(@.name=='api')].resources.limits.memory
+      op: eq
+      value: 64Mi
