@@ -772,7 +772,7 @@ class Check:
                 self.findings.append(f"{ns}/service/{name} differs from the release's manifest")
         pods_by_deploy: Dict[str, List[Dict[str, Any]]] = {}
         replicasets = {rs["metadata"]["name"]: rs for rs in self.listed("replicasets", ns)}
-        for pod in self.items("pods", namespace=ns):
+        for pod in self.listed("pods", ns):
             for ref in pod["metadata"].get("ownerReferences") or []:
                 rs = replicasets.get(ref.get("name")) if ref.get("kind") == "ReplicaSet" else None
                 for rs_ref in (rs or {}).get("metadata", {}).get("ownerReferences") or []:

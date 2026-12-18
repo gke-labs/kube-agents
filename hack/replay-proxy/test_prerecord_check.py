@@ -811,7 +811,7 @@ class OwnerVouchesTest(_MismatchBase):
         cl.kubectl = counting
         code, c = check(cl)
         self.assertEqual((code, c.findings), (pc.EXIT_CLEAN, []))
-        repeated = sorted({r for r in reads if reads.count(r) > 1 and r[0] != "pods"})
+        repeated = sorted({r for r in reads if reads.count(r) > 1})
         self.assertEqual(repeated, [], reads)
 
     def test_every_owner_named_must_vouch(self):
