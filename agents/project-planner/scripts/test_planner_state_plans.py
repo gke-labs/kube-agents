@@ -1100,6 +1100,20 @@ class TheCommandLine(PlanCase):
         self.assertNotIn("plans", store.saved[0])
         self.assertEqual(forge.calls, [])
 
+    def test_an_incomplete_read_keeps_the_plans_through_the_command_line(self):
+        # The run's completeness has to reach save and plans: a --repo that isn't a directory keeps the last plans.
+        tmp = Path(self._tmp.name)
+        gone = ["--repo", str(tmp / "no-clone")]
+        (tmp / "state.json").write_text(json.dumps(given(plans=MET)))
+        (tmp / "digest.md").write_text(digest())
+        store = FakeStore(given(plans=MET))
+        code, out = self.run_cmd("save", "--file", str(tmp / "state.json"), "--digest", str(tmp / "digest.md"), *gone, store=store)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(store.saved[0]["plans"], MET)
+        last = tmp / "last.json"
+        last.write_text(json.dumps({"v": 1, "plans": MET}))
+        self.assertEqual(self.run_cmd("plans", *gone, "--last", str(last)), (0, {"plans": MET, "changed": [], "lines": []}))
+
 
 class AnUnreadPlanIsNotReportedAgain(PlanCase):
     def test_a_run_that_cant_read_a_plan_keeps_it_and_the_next_full_run_reports_nothing(self):
