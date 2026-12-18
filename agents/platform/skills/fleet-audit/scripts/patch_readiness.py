@@ -3681,6 +3681,134 @@ def _print_cluster_record(args: argparse.Namespace) -> int:
     return 0
 
 
+
+# Without --scope-projects the merge does not know the run's projects: it read
+# only the ones its records name, as a sweep run with --project does, and the
+# run's own row says so (fleet_stockout.NO_DECLARED_SCOPE_ERROR's rule).
+NO_DECLARED_SCOPE_ERROR = (
+    "no declared scope (--scope-projects): the merge read only the projects its cluster records name, "
+    "so a project with no delegated cluster was not enumerated"
+)
+
+
+def _target_sort_key(target: str) -> tuple[str, ...]:
+    return tuple(target.split(QUALIFIED_TARGET_SEPARATOR))
+
+
+def _merge_scope(project: str | None) -> tuple[str | None, str | None]:
+    """`(error, partial)` for a merge, as `discover_fleet` answers them for a
+    sweep, reading nothing: `--project`'s note or refusal, the declared
+    scope's unread note or empty error, else NO_DECLARED_SCOPE_ERROR."""
+    if project:
+        refused = declared_scope.override_error(project)
+        if refused:
+            return refused, None
+        return None, SCOPED_RUN_NOTE.format(project=project)
+    if declared_scope.declared:
+        if not declared_scope.projects:
+            return declared_scope.empty_error(), None
+        return None, declared_scope.note()
+    return None, NO_DECLARED_SCOPE_ERROR
+
+
+def _read_results(results: list[tuple[str, str]]) -> tuple[dict[str, dict], dict[str, str], list[str]]:
+    """The records that count, by target; why each other target's did not;
+    and every target, in the order the parent gave them. A child's result
+    counts only when it holds exactly one record, readable and naming the
+    cluster the child was delegated."""
+    good: dict[str, dict] = {}
+    refused: dict[str, str] = {}
+    seen: dict[str, None] = {}
+    for target, text in results:
+        if target in seen:
+            refused[target] = "the parent holds two results for this cluster"
+            continue
+        seen[target] = None
+        lines = record_lines(text)
+        if not lines:
+            refused[target] = "the child's result carried no record"
+            continue
+        if len(lines) > 1:
+            refused[target] = f"the child's result carried {len(lines)} records, not one"
+            continue
+        try:
+            body, claimed, reason = parse_record(lines[0])
+        except RecursionError:
+            body, claimed, reason = None, "", "the record nests deeper than the merge reads"
+        if body is None:
+            refused[target] = reason
+        elif claimed != target:
+            refused[target] = "the child's record names another cluster than the one it was delegated"
+        else:
+            good[target] = body
+    for target in refused:
+        good.pop(target, None)
+    return good, refused, list(seen)
+
+
+def merge_records(results: list[tuple[str, str]], *, project: str | None = None) -> dict:
+    """The manifest a parent writes from its children's records.
+
+    `results` pairs each cluster the parent delegated with that child's result
+    text. It reads nothing from the fleet. Anything but one good record for a
+    cluster (no record, a refused or cut one, a record for another cluster,
+    two records, a second result for the same cluster, one over the size a
+    result carries, a record that holds no cluster) makes that cluster a
+    `gate-failed` row and touches no other cluster's own checks. Each
+    collected entry gets its private fields back, and the sweep's own
+    `attach_fleet_spread` and `attach_incumbent_topic` run over them, as
+    `collect_fleet` runs them after its sweep. The clusters are ordered by
+    project, location and name, so two merges of the same records are the
+    same in any order; the scope row is the sweep's (`_merge_scope`)."""
+    started_at = time.strftime(TIMESTAMP_FORMAT, time.gmtime())
+    good, refused, targets = _read_results(results)
+    entries: list[dict] = []
+    for target in sorted(targets, key=_target_sort_key):
+        body = good.get(target)
+        if body is None:
+            entries.append(_gate_failed_cluster(target, refused[target]))
+        elif body["entry"] is None:
+            entries.append(_gate_failed_cluster(target, body["error"]))
+        else:
+            entry = json.loads(json.dumps(body["entry"]))
+            for key in RECORD_PRIVATE_KEYS if body["private"] is not None else ():
+                entry[f"_{key}"] = body["private"][key]
+            entries.append(entry)
+    attach_fleet_spread(entries)
+    attach_incumbent_topic(entries)
+    error, partial = _merge_scope(project)
+    if partial:
+        entries.append(
+            {
+                "name": UNENUMERATED_PROJECTS_TARGET,
+                "project": "",
+                "location": GLOBAL_LOCATION,
+                "outcome": OUTCOME_GATE_FAILED,
+                "error": partial[:ERROR_EXCERPT_CHARS],
+            }
+        )
+    manifest: dict = {
+        "version": MANIFEST_VERSION,
+        "checks_revision": CHECKS_REVISION,
+        "audit": AUDIT_ID,
+        "started_at": started_at,
+        "finished_at": time.strftime(TIMESTAMP_FORMAT, time.gmtime()),
+        "clusters": entries,
+    }
+    collected = [e for e in entries if e.get("outcome") == OUTCOME_COLLECTED]
+    failed = [e for e in entries if e.get("outcome") == OUTCOME_GATE_FAILED and e["name"] != UNENUMERATED_PROJECTS_TARGET]
+    if error:
+        manifest["error"] = error
+    elif failed and not collected:
+        manifest["error"] = (
+            f"no cluster could be read: {len(failed)} of {len(targets)} delegated cluster(s) had no usable record; "
+            f"{failed[0]['name']}: {failed[0]['error']}"
+        )[:ERROR_EXCERPT_CHARS]
+    reasons = sorted({body["config_connector_read"] for body in good.values() if body["config_connector_read"]})
+    manifest[kcc_health.READ_STAMP_FIELD] = reasons[0] if reasons else False
+    return manifest
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--project", help="single project to audit (on an install with a declared scope, one the fleet_scope tool lists, passed with its collector_args); omit to sweep --scope-projects when given, else run §1's project discovery")

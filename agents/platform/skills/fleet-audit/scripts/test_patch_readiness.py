@@ -18,6 +18,7 @@ from datetime import datetime, timedelta, timezone
 
 sys.path.insert(0, os.path.dirname(__file__))
 import audit_report  # noqa: E402
+import manifest_delta  # noqa: E402
 import patch_readiness as pr  # noqa: E402
 
 # Every resolver asks the operator's answer when a run passes neither scope flag:
@@ -5242,6 +5243,180 @@ class ClusterRecordChildTest(SplitCase):
         ):
             with self.subTest(argv=argv), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 pr.main(argv)
+
+
+def by_target(manifest):
+    return {e["name"]: e for e in manifest["clusters"]}
+
+
+def undated(manifest):
+    return {k: v for k, v in manifest.items() if k not in ("started_at", "finished_at")}
+
+
+class MergeRecordsTest(SplitCase):
+    """The parent's merge: the sweep's manifest from its children's records,
+    with both fleet passes rebuilt over them."""
+
+    def scoped(self):
+        pr.declared_scope.set(",".join(SplitFleet.PROJECTS), None)
+
+    def test_the_merge_equals_the_sweep(self):
+        self.scoped()
+        sweep = self.fleet.sweep()
+        # What `main` prints: the sweep's manifest and its Config Connector stamp.
+        sweep[pr.kcc_health.READ_STAMP_FIELD] = False
+        merged = pr.merge_records(self.fleet.results())
+        self.assertEqual(self.fleet.unmodelled, [])
+        self.assertNotIn("error", merged)
+        self.assertEqual(set(merged), set(sweep))
+        self.assertEqual(by_target(merged), by_target(sweep))
+        self.assertEqual(manifest_delta.manifest_digest(merged), manifest_delta.manifest_digest(sweep))
+        self.assertEqual(
+            {k: v for k, v in undated(merged).items() if k != "clusters"},
+            {k: v for k, v in undated(sweep).items() if k != "clusters"},
+        )
+        # The fixture exercises what it says, on the rows the merge wrote.
+        got = by_target(merged)
+        filed = {(name, c["check"], c["object"]) for name, e in got.items() for c in e.get("candidates", [])}
+        self.assertIn(("alpha/us-central1/lag", "fleet-spread", "Cluster/lag"), filed)
+        self.assertIn(("alpha/us-central1/lag", "master-behind", "Cluster/lag"), filed)
+        self.assertIn(("alpha/us-central1/lag", pr.UPGRADE_BLOCKED_CHECK, "Cluster/lag"), filed)
+        self.assertIn(("alpha/us-east1/quiet", "no-notifications", "Cluster/quiet"), filed)
+        self.assertIn(("alpha/us-east1/quiet", pr.SURGE_QUOTA_CHECK, "NodePool/surge-pool"), filed)
+        self.assertIn(("beta/us-central1/edge", pr.SYSTEM_CRD_WEBHOOK_CHECK, "ValidatingWebhookConfiguration/seeded-crd-gate"), filed)
+        notified = next(c for c in got["alpha/us-east1/quiet"]["candidates"] if c["check"] == "no-notifications")
+        self.assertIn(SplitFleet.TOPIC, notified["excerpt"])
+        self.assertEqual(got["beta/us-central1/fresh"]["outcome"], pr.OUTCOME_OUT_OF_SCOPE)
+        self.assertNotIn('"_', json.dumps(merged))
+
+    def test_the_digest_is_the_same_over_shuffled_record_orders(self):
+        self.scoped()
+        results = self.fleet.results()
+        first = pr.merge_records(results)
+        self.assertEqual(
+            [e["name"] for e in first["clusters"]],
+            ["alpha/us-central1/lag", "alpha/us-east1/quiet", "beta/us-central1/edge", "beta/us-central1/fresh"],
+        )
+        import random
+
+        for seed in range(5):
+            shuffled = list(results)
+            random.Random(seed).shuffle(shuffled)
+            with self.subTest(seed=seed):
+                again = pr.merge_records(shuffled)
+                self.assertEqual(undated(again), undated(first))
+                self.assertEqual(manifest_delta.manifest_digest(again), manifest_delta.manifest_digest(first))
+
+    def test_the_spread_is_found_when_its_laggard_and_newest_are_in_different_records(self):
+        """lag (1.33) is in alpha's record, edge (1.35) in beta's: only a merge
+        that runs attach_fleet_spread over both finds the two-minor spread."""
+        merged = by_target(pr.merge_records(self.fleet.results(["alpha/us-central1/lag", "beta/us-central1/edge"])))
+        spread = [c for c in merged["alpha/us-central1/lag"]["candidates"] if c["check"] == "fleet-spread"]
+        self.assertEqual(len(spread), 1)
+        self.assertIn("1.33–1.35", spread[0]["excerpt"])
+        self.assertFalse([c for c in merged["beta/us-central1/edge"]["candidates"] if c["check"] == "fleet-spread"])
+        # With the newest cluster's record missing, there is no spread to find.
+        alone = by_target(pr.merge_records(self.fleet.results(["alpha/us-central1/lag"])))
+        self.assertFalse([c for c in alone["alpha/us-central1/lag"]["candidates"] if c["check"] == "fleet-spread"])
+
+    def test_the_topic_note_is_found_when_the_incumbent_is_another_record(self):
+        merged = by_target(pr.merge_records(self.fleet.results(["alpha/us-east1/quiet", "beta/us-central1/edge"])))
+        [note] = [c for c in merged["alpha/us-east1/quiet"]["candidates"] if c["check"] == "no-notifications"]
+        self.assertIn(f"publish upgrade notifications to {SplitFleet.TOPIC}", note["excerpt"])
+        alone = by_target(pr.merge_records(self.fleet.results(["alpha/us-east1/quiet"])))
+        [bare] = [c for c in alone["alpha/us-east1/quiet"]["candidates"] if c["check"] == "no-notifications"]
+        self.assertNotIn("publish upgrade notifications", bare["excerpt"])
+
+    def test_one_bad_child_touches_only_its_own_row(self):
+        self.scoped()
+        results = self.fleet.results()
+        good = by_target(pr.merge_records(results))
+        bad = [(t, "the child gave up" if t == "beta/us-central1/edge" else text) for t, text in results]
+        merged = by_target(pr.merge_records(bad))
+        self.assertEqual(merged["beta/us-central1/edge"], {
+            "name": "beta/us-central1/edge", "project": "beta", "location": "us-central1",
+            "outcome": "gate-failed", "error": "the child's result carried no record",
+        })
+        for name in set(good) - {"beta/us-central1/edge"}:
+            with self.subTest(name=name):
+                if name == "alpha/us-east1/quiet":
+                    # edge was the incumbent: without it no topic is named.
+                    self.assertEqual(
+                        [c for c in merged[name]["candidates"] if c["check"] != "no-notifications"],
+                        [c for c in good[name]["candidates"] if c["check"] != "no-notifications"],
+                    )
+                else:
+                    self.assertEqual(merged[name], good[name])
+
+    def test_one_bad_child_off_the_fleet_passes_touches_only_its_own_row(self):
+        """A child whose cluster feeds neither fleet pass: every other row is
+        byte for byte the merge with it."""
+        self.scoped()
+        results = self.fleet.results()
+        good = by_target(pr.merge_records(results))
+        bad = [(t, "" if t == "beta/us-central1/fresh" else text) for t, text in results]
+        merged = by_target(pr.merge_records(bad))
+        self.assertEqual(merged["beta/us-central1/fresh"]["outcome"], "gate-failed")
+        for name in set(good) - {"beta/us-central1/fresh"}:
+            with self.subTest(name=name):
+                self.assertEqual(merged[name], good[name])
+
+    def test_each_kind_of_bad_result_is_its_cluster_s_gap(self):
+        results = dict(self.fleet.results())
+        lag, edge = results["alpha/us-central1/lag"], results["beta/us-central1/edge"]
+        cases = {
+            "missing": ("", "the child's result carried no record"),
+            "two records": (lag + lag, "the child's result carried 2 records, not one"),
+            "another cluster's": (edge, "the child's record names another cluster than the one it was delegated"),
+            "changed": (lag.replace("1.33.5-gke.100", "1.29.5-gke.100"), "the record failed its digest check (changed or cut short on the way)"),
+            "too large": (pr.CLUSTER_RECORD_PREFIX + "x" * (pr.RECORD_MAX_CHARS + 1), "the record is longer than a child's result can carry"),
+        }
+        for name, (text, reason) in cases.items():
+            with self.subTest(name):
+                merged = by_target(pr.merge_records([("alpha/us-central1/lag", text), ("beta/us-central1/edge", edge)]))
+                self.assertEqual(merged["alpha/us-central1/lag"], pr._gate_failed_cluster("alpha/us-central1/lag", reason))
+                self.assertEqual(merged["beta/us-central1/edge"]["outcome"], "collected")
+        merged = by_target(pr.merge_records([("alpha/us-central1/lag", lag), ("alpha/us-central1/lag", lag)]))
+        self.assertEqual(merged["alpha/us-central1/lag"]["error"], "the parent holds two results for this cluster")
+        # A record that says it holds no cluster is the cluster's gap, with its reason.
+        gone = pr.seal_record(self.fleet.record("alpha/us-central1/gone"))
+        merged = by_target(pr.merge_records([("alpha/us-central1/gone", gone)]))
+        self.assertIn("did not return us-central1/gone", merged["alpha/us-central1/gone"]["error"])
+        # Nothing at all read: the manifest's top-level error.
+        self.assertIn("no cluster could be read", pr.merge_records([("alpha/us-central1/lag", "")])["error"])
+
+    def test_the_merge_reads_nothing(self):
+        results = self.fleet.results()
+        self.fleet.issued.clear()
+        with mock.patch.object(pr, "default_run", side_effect=AssertionError("the merge ran a command")):
+            pr.merge_records(results)
+        self.assertEqual(self.fleet.issued, [])
+
+    def test_the_scope_rows_match_the_sweep_s(self):
+        results = self.fleet.results()
+        # No declared scope: the merge read only the projects its records name.
+        row = by_target(pr.merge_records(results))[pr.UNENUMERATED_PROJECTS_TARGET]
+        self.assertEqual((row["outcome"], row["error"]), ("gate-failed", pr.NO_DECLARED_SCOPE_ERROR))
+        # A declared scope: no row, as in the sweep; with unread projects, the sweep's note.
+        self.scoped()
+        self.assertNotIn(pr.UNENUMERATED_PROJECTS_TARGET, by_target(pr.merge_records(results)))
+        pr.declared_scope.set("alpha,beta", "gamma=denied")
+        row = by_target(pr.merge_records(results))[pr.UNENUMERATED_PROJECTS_TARGET]
+        self.assertEqual(row["error"], pr.declared_scope.note()[: pr.ERROR_EXCERPT_CHARS])
+        # --project: the sweep's scoped-run note.
+        pr.declared_scope.set(None, None)
+        row = by_target(pr.merge_records(results, project="alpha"))[pr.UNENUMERATED_PROJECTS_TARGET]
+        self.assertEqual(row["error"], pr.SCOPED_RUN_NOTE.format(project="alpha")[: pr.ERROR_EXCERPT_CHARS])
+        # And a --project outside a declared scope is refused, as the sweep refuses it.
+        pr.declared_scope.set("alpha,beta", None)
+        self.assertIn("error", pr.merge_records(results, project="gamma"))
+
+    def test_the_config_connector_stamp_reaches_the_merge(self):
+        self.assertIs(pr.merge_records(self.fleet.results())[pr.kcc_health.READ_STAMP_FIELD], False)
+        body = self.fleet.record("alpha/us-central1/lag")
+        body["config_connector_read"] = pr.kcc_health.READ_BY_FLAG
+        merged = pr.merge_records([("alpha/us-central1/lag", pr.seal_record(body))])
+        self.assertEqual(merged[pr.kcc_health.READ_STAMP_FIELD], pr.kcc_health.READ_BY_FLAG)
 
 if __name__ == "__main__":
     unittest.main()
