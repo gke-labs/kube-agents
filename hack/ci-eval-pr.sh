@@ -188,6 +188,17 @@ readonly EVAL_LEASE_FLEET_APPLIED_SUFFIX="-tf-state/seeded-fleet/applied.json"
 readonly EVAL_LEASE_FLEET_APPLIED_COPY="fleet-applied-lease.json"
 readonly EVAL_LEASE_FLEET_STAMP="fleet-tree-lease.json"
 readonly EVAL_LEASE_FLEET_READ_TIMEOUT_SECONDS=60
+# The leased fleet's clusters' createTime, one per line (read_lease_fleet_created,
+# beside the stamp), kept as an artifact under this name, and the label filter
+# that finds the seeded clusters (bench/tf/fleet's labels, as fleet-kubeconfigs.sh
+# selects them). kube_agents_bench.fixture_age counts the fleet's age from the
+# oldest line and marks a case on a fixture its audit cannot see yet
+# (bench/fleet-fixtures.yaml, `available_from_day`); until cases say
+# which roles their audit's age gate depends on (#10041) it marks none and
+# only records the fleet's age.
+readonly EVAL_LEASE_FLEET_CREATED="fleet-created-lease.txt"
+readonly EVAL_SEEDED_FLEET_FILTER="resourceLabels.managed-by=kube-agents-seeded-fleet AND resourceLabels.environment=seeded"
+readonly EVAL_FLEET_FIXTURE_CATALOG="bench/fleet-fixtures.yaml"
 # The minter App installation's remaining hourly budget (#8457), as the
 # main-only periodic publishes it (hack/ci_minter_budget.py, run as the pull
 # sweep's identity: docs/ci-pool-projects.md 5.5), and the unit-start pause
@@ -293,6 +304,10 @@ readonly EVAL_VERDICT_MARKDOWN_FILE="eval-verdict.md"
 # before grading (a lease, a deploy) rather than being cut mid-grading. The
 # Validated Capabilities page's reader tells the two apart by it.
 readonly EVAL_GRADING_STARTED_FILE="grading-started.json"
+# The status a failed marker write stops the eval with. The validated list's fetch reads a
+# release's copy of this script for this name: only a release where the write is fatal lets it
+# read a build with no marker as one that never began grading.
+readonly EVAL_GRADING_STARTED_WRITE_FAILED_EXIT=1
 
 # Every matrix runs through the gateway's inject door
 # (docs/designs/eval-next-transport.md): the harness's transport switch, and
@@ -1540,6 +1555,22 @@ stamp_lease_fleet() { # <applied copy path> <stamp path>
     echo "WARNING: the leased project's fleet tree could not be stamped (kube_agents_bench.fleet_stamp failed); the run record carries an unknown fleet tree." >&2
   fi
 }
+# The leased fleet's clusters' createTime, for kube_agents_bench.fixture_age
+# (the fixtures' day-N age gates). A failed or empty list leaves the file
+# absent or empty, and that module then grades every case as usual. Never fatal.
+read_lease_fleet_created() { # <out path>
+  local out="$1"
+  local -a bound=()
+  rm -f "${out}"
+  if command -v timeout >/dev/null 2>&1; then
+    bound=(timeout "${EVAL_LEASE_FLEET_READ_TIMEOUT_SECONDS}")
+  fi
+  if ! ${bound[@]+"${bound[@]}"} gcloud container clusters list --project "${PROJECT_ID}" \
+    --filter="${EVAL_SEEDED_FLEET_FILTER}" --format="value(createTime)" > "${out}" 2>/dev/null; then
+    rm -f "${out}"
+    echo "WARNING: the leased project's seeded clusters could not be listed, so the fleet's age is unknown; no case is excused for a fixture's age gate." >&2
+  fi
+}
 
 # The call is below, past the ledger credential section (the declared-intent
 # note's read uses the grading token the preflight mints there); the report
@@ -1549,6 +1580,7 @@ EVAL_LEASE_FIXTURE_REPORT_PATH="${ARTIFACTS:-/tmp/artifacts}/${EVAL_LEASE_FIXTUR
 EVAL_FIXTURE_STATE_PUBLISHED_PATH="${ARTIFACTS:-/tmp/artifacts}/${EVAL_FIXTURE_STATE_PUBLISHED_COPY}"
 EVAL_LEASE_FLEET_APPLIED_PATH="${ARTIFACTS:-/tmp/artifacts}/${EVAL_LEASE_FLEET_APPLIED_COPY}"
 EVAL_LEASE_FLEET_STAMP_PATH="${ARTIFACTS:-/tmp/artifacts}/${EVAL_LEASE_FLEET_STAMP}"
+EVAL_LEASE_FLEET_CREATED_PATH="${ARTIFACTS:-/tmp/artifacts}/${EVAL_LEASE_FLEET_CREATED}"
 
 # Section 2c resized slot a's default pool to two nodes here (#1278). The incident's
 # own manual sweep had already raised all 30 projects and main.tf declares the same
@@ -3561,6 +3593,7 @@ profile_begin "fleet-fixture-state: the leased project's fixtures"
 STEP_START=$SECONDS
 scan_lease_fixtures "${EVAL_LEASE_FIXTURE_REPORT_PATH}" "${EVAL_FIXTURE_STATE_PUBLISHED_PATH}"
 stamp_lease_fleet "${EVAL_LEASE_FLEET_APPLIED_PATH}" "${EVAL_LEASE_FLEET_STAMP_PATH}"
+read_lease_fleet_created "${EVAL_LEASE_FLEET_CREATED_PATH}"
 echo "✓ Seeded-fleet fixture state read in $((SECONDS - STEP_START))s"
 
 profile_begin "lease resets: ledgers, agent pulls, scope exclusion, scheduled audits"
@@ -5819,6 +5852,10 @@ unit_cost_hint() {
     # The obtainability audit's 3.20 case, #7905's eval; priced with orphan-service.
     obtainability-prestop-outlives-grace-period) echo 900 ;;
     obtainability-planted-orphan-service) echo 900 ;;
+    # The obtainability audit's 3.9, 3.13 and 3.14 baselines over per-run
+    # namespaced stacks; the same full-audit shape, priced with orphan-service.
+    obtainability-readiness-probe-missing | obtainability-rollout-drops-traffic) echo 900 ;;
+    obtainability-strategy-causes-downtime) echo 900 ;;
     # The obtainability audit's 3.23 baseline over a per-run namespaced stack
     # (two budgets over one Deployment). About 8 minutes a repetition on a
     # dev install (2026-12-01); priced with the orphan-service case.
@@ -5891,6 +5928,10 @@ unit_cost_hint() {
     # one Deployment in its own namespace on the host. Unmeasured: priced at
     # the audit band.
     security-image-floating-tag-baseline) echo 900 ;;
+    # The full compliance audit with its ledger write (#5759), after a plant of
+    # one zero-replica Deployment in its own namespace on the host.
+    # Unmeasured: priced at the audit band.
+    security-privileged-container-baseline) echo 900 ;;
     # The full compliance audit with its ledger write (#6004), after a plant of
     # one Role and RoleBinding in its own namespace on the host. A repetition
     # on a dev install took 10 to 14 minutes, over three.
@@ -5898,6 +5939,10 @@ unit_cost_hint() {
     # The full compliance audit after a plant of one RoleBinding, ServiceAccount
     # and Deployment in its own namespace on the host; priced like the case above.
     security-unbound-sa-broad-group-set-aside) echo 900 ;;
+    # The full compliance audit with its ledger write (#6004), after a plant of
+    # one Service in its own namespace on the host. Unmeasured: priced at the
+    # audit band.
+    security-lb-world-open-baseline) echo 900 ;;
     # Full stockout-prevention audit after provisioning a per-run one-node
     # NAP-enabled Standard cluster and three minimal Deployments (#2566).
     # Unmeasured: audit band plus per-run cluster apply/destroy.
@@ -5967,9 +6012,15 @@ unit_cost_hint() {
     # write (build 2099607409826729984); the crashloop triage takes the
     # incumbent autoops hint (same watcher and card waits) until it passes.
     ai-security-planted-model-audit | ai-security-manual-names-reconciler) echo 1450 ;;
+    # The AI security audit over the same prebuilt/ai-model-defects stack with
+    # its public-endpoint plant on. Unmeasured: priced as the case above.
+    ai-security-public-model-endpoint) echo 1450 ;;
     # Not measured yet: the same stream and stack shape as the case above, so
     # it takes that case's hint until its nightly record says otherwise.
     fleet-audit-clean-close-reads-clean) echo 1450 ;;
+    # The AI security audit over the same prebuilt/ai-model-defects stack with
+    # its supply-chain plant on. Unmeasured: priced as the audit above.
+    ai-security-model-supply-chain) echo 1450 ;;
     autoops-crashloop-config-triage | autoops-missing-service-triage) echo 900 ;;
     # Nightly-only since 2026-10-21 (demoted on #3598).
     consistency-authorized-networks-probe) echo 300 ;;
@@ -6150,6 +6201,8 @@ unit_delegation_timeout() {
     obtainability-prestop-outlives-grace-period) echo 3000 ;;
     obtainability-planted-orphan-service | obtainability-image-pull-failing) echo 3000 ;;
     obtainability-pdb-overlapping-broad-budget) echo 3000 ;;
+    obtainability-readiness-probe-missing | obtainability-rollout-drops-traffic) echo 3000 ;;
+    obtainability-strategy-causes-downtime) echo 3000 ;;
     gce-startup-script-failure | gce-rotated-console-notes | networking-world-open-ingress | networking-audit-sop-run-publishes-the-ledger) echo 3000 ;;
     fleet-audit-not-published-note-gives-the-request) echo 3000 ;;
     obtainability-service-port-name-unresolved) echo 3000 ;;
@@ -6317,6 +6370,18 @@ if [ -n "${FIXTURE_DRIFT_MATCH}" ] && ! (cd "${BENCH_DIR}" && uv run python -m k
     ${FIXTURE_DRIFT_ARGS[@]+"${FIXTURE_DRIFT_ARGS[@]}"} "${TASKS[@]}"); then
   rm -f "${FIXTURE_DRIFT_DIR:?}"/*
   echo "WARNING: could not match the lease-time fixture scan to the matrix (kube_agents_bench.fixture_drift, above); every case is graded as usual." >&2
+fi
+
+# The cases on a fixture the leased fleet is too young to show
+# (kube_agents_bench.fixture_age): written into the same directory, under a
+# `fixture-age:<role>` reason, beside any drift mark, which it never replaces.
+# The same change list holds: a change to the gates or to a case excuses
+# nothing. The catalogue is the tree's; the module is the grader's.
+if [ -n "${FIXTURE_DRIFT_MATCH}" ] && ! (cd "${BENCH_DIR}" && uv run python -m kube_agents_bench.fixture_age \
+    --catalog "${SCRIPT_DIR}/../${EVAL_FLEET_FIXTURE_CATALOG}" --fleet-created "${EVAL_LEASE_FLEET_CREATED_PATH:-}" \
+    --project "${PROJECT_ID:-}" --out-dir "${FIXTURE_DRIFT_DIR}" \
+    ${FIXTURE_DRIFT_ARGS[@]+"${FIXTURE_DRIFT_ARGS[@]}"} "${TASKS[@]}"); then
+  echo "WARNING: could not match the leased fleet's age to the matrix (kube_agents_bench.fixture_age, above); no case is excused for a fixture's age gate." >&2
 fi
 
 # mkdir is the mutex: atomic on every filesystem this runs on. A holder that
@@ -6633,7 +6698,7 @@ with open(sys.argv[1], "w", encoding="utf-8") as fh:
 }
 
 # How many of a case's repetitions have written their state files. Read under
-# the task lock: the one repetition that sees it reach EVAL_REPETITIONS grades
+# the task lock: the one repetition that sees it reach case_repetitions grades
 # the case.
 finished_rep_count() { # <task-name>
   local n=0 state
@@ -6854,8 +6919,9 @@ run_one_unit() { # <task-path> <task-name> <rep> <reuse:true|empty> <has-stack:t
     return 0
   fi
   # A fixture this case needs was out of its designed state when the lease was
-  # scanned (scan_lease_fixtures): the repetition is recorded as
-  # infrastructure under the scan's `fixture-drift:<role>` reason and never
+  # scanned (scan_lease_fixtures), or the leased fleet is younger than its age
+  # gate (kube_agents_bench.fixture_age): the repetition is recorded as
+  # infrastructure under the `fixture-drift:<role>` or `fixture-age:<role>` reason and never
   # launched, so it cannot red the pull request, and the gate keeps the case
   # out of its coverage floor (bench/kube_agents_bench/scoring.py,
   # grade_suite). Unwound like the install-gone skip below: only the task lock
@@ -6865,7 +6931,7 @@ run_one_unit() { # <task-path> <task-name> <rep> <reuse:true|empty> <has-stack:t
     record_unit_not_run "${name}" "${rep}" "$(head -n 1 "${drift_file}")"
     drift_reps="$(finished_rep_count "${name}")"
     lock_release "${STATE_DIR}/lock-task-${name}"
-    echo "<<< [$(date -u +'%Y-%m-%dT%H:%M:%SZ')] ${name} rep ${rep} did not run: a fixture it needs drifted on the leased project" >&2
+    echo "<<< [$(date -u +'%Y-%m-%dT%H:%M:%SZ')] ${name} rep ${rep} did not run: a fixture it needs drifted, or is not yet past its age gate, on the leased project" >&2
     if [ "${drift_reps}" -ge "$(case_repetitions "${name}")" ]; then
       finish_case "${task}" "${name}"
     fi
@@ -7195,7 +7261,7 @@ run_one_unit() { # <task-path> <task-name> <rep> <reuse:true|empty> <has-stack:t
   fi
   # Written while this unit still holds the task lock, and counted under it:
   # repetitions of one task write their state files serially, so exactly one
-  # of them -- the last to finish -- sees the count reach EVAL_REPETITIONS,
+  # of them -- the last to finish -- sees the count reach case_repetitions,
   # and that one grades the case (finish_case, once the locks are released).
   # A repetition that gave up on its lock returned above without a state
   # file, so its case never reaches the count and is graded after the
@@ -7336,10 +7402,13 @@ UNIT_QUEUE="$(
     fi
   done | sort -k2,2rn -k3,3n -k1,1n
 )"
+# The writers queue counts its repetitions as the other queues, the launch line
+# and grading do (case_repetitions), so a writer with its own count launches it
+# rather than EVAL_REPETITIONS under a log that says otherwise (#9676).
 UNIT_QUEUE_WRITERS="$(
   for i in "${!TASK_NAMES[@]}"; do
     if [ "$(unit_phase "${TASK_NAMES[i]}")" = "1" ]; then
-      for REP in $(seq 1 "${EVAL_REPETITIONS}"); do
+      for REP in $(seq "$(first_queued_rep "${TASK_NAMES[i]}")" "$(case_repetitions "${TASK_NAMES[i]}")"); do
         printf '%s %s %s\n' "${REP}" "$(unit_cost_hint "${TASK_NAMES[i]}")" "$i"
       done
     fi
@@ -7504,10 +7573,13 @@ done <<<"${SCOPE_HOLD_CASES:-}"
 SCOPE_TOTAL=$(( (${#SCOPE_EXCLUDE_LINES[@]} + ${#SCOPE_HOLD_LINES[@]}) * EVAL_REPETITIONS ))
 
 # write_grading_started: EVAL_GRADING_STARTED_FILE, just before the fan-out launches
-# its first unit: the time, the cases in the matrix and the repetitions each. The
-# marker only informs a reader of the build, so it is best effort: with no artifact
-# directory it writes nothing (only a harness that lifts this block runs without one),
-# and a failed write is a warning, never a stopped eval.
+# its first unit: the time, the cases in the matrix and the repetitions each. With no
+# artifact directory it writes nothing (only a harness that lifts this block runs
+# without one). A failed write stops the eval: the validated list's fetch skips a
+# finished lane build with no marker, no case file and no verdict as one that never
+# began grading, so a build that graded without the marker could hide a veto. Only a
+# build whose artifact directory cannot be written fails here, and its record is
+# already broken.
 # awk prints the repetitions as JSON's plain integer for every spelling the
 # EVAL_REPETITIONS check accepts (02, +3).
 write_grading_started() {
@@ -7516,7 +7588,7 @@ write_grading_started() {
     "$(date -u +'%Y-%m-%dT%H:%M:%SZ')" "${#TASK_NAMES[@]}" \
     "$(awk -v r="${EVAL_REPETITIONS}" 'BEGIN { printf "%d", r }')" \
     > "${ARTIFACT_DIR}/${EVAL_GRADING_STARTED_FILE}" \
-    || echo "WARNING: could not write ${ARTIFACT_DIR}/${EVAL_GRADING_STARTED_FILE}" >&2
+    || { echo "ERROR: could not write ${ARTIFACT_DIR}/${EVAL_GRADING_STARTED_FILE}; stopping before grading, since a build that grades without it can read as one that never began" >&2; exit "${EVAL_GRADING_STARTED_WRITE_FAILED_EXIT}"; }
 }
 
 profile_begin "task fan-out: $((LIVE_TOTAL + UNIT_TOTAL + WRITER_TOTAL + SCOPE_TOTAL + CLUSTER_TOTAL + DEFERRED_TOTAL)) units, parallelism=${EVAL_TASK_PARALLELISM}${DEFERRED_CASES:+, deferred until the first-run stage of the install is done: ${DEFERRED_CASES}}"
