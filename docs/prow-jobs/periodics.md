@@ -2,7 +2,7 @@
 
 Notes extracted from `prow/prowjobs/gke-labs/kube-agents/kube-agents-periodics.yaml`
 in `GoogleCloudPlatform/oss-test-infra` at commit `dfbce025`; the `ci-kube-agents-validated-capabilities-*`
-sections follow the lane's six-job form and its publish job.
+sections follow the lane's twelve-job form and its publish job.
 Repeated blocks live once in [README.md](README.md#shared-notes).
 
 ## Jobs
@@ -20,6 +20,12 @@ Repeated blocks live once in [README.md](README.md#shared-notes).
 - [`ci-kube-agents-validated-capabilities-4`](#ci-kube-agents-validated-capabilities-4)
 - [`ci-kube-agents-validated-capabilities-5`](#ci-kube-agents-validated-capabilities-5)
 - [`ci-kube-agents-validated-capabilities-6`](#ci-kube-agents-validated-capabilities-6)
+- [`ci-kube-agents-validated-capabilities-7`](#ci-kube-agents-validated-capabilities-7)
+- [`ci-kube-agents-validated-capabilities-8`](#ci-kube-agents-validated-capabilities-8)
+- [`ci-kube-agents-validated-capabilities-9`](#ci-kube-agents-validated-capabilities-9)
+- [`ci-kube-agents-validated-capabilities-10`](#ci-kube-agents-validated-capabilities-10)
+- [`ci-kube-agents-validated-capabilities-11`](#ci-kube-agents-validated-capabilities-11)
+- [`ci-kube-agents-validated-capabilities-12`](#ci-kube-agents-validated-capabilities-12)
 - [`ci-kube-agents-validated-capabilities-publish`](#ci-kube-agents-validated-capabilities-publish)
 - [`ci-kube-agents-eval-nightly-main-c`](#ci-kube-agents-eval-nightly-main-c)
 - [`ci-kube-agents-eval-nightly-main-d`](#ci-kube-agents-eval-nightly-main-d)
@@ -461,14 +467,14 @@ Shared notes: [s15](README.md#s15), [s16](README.md#s16), [s53](README.md#s53), 
 ### `cluster: build-kube-agents`
 
 ```text
-The Validated Capabilities lane, job 1 of 6 (gke-labs/kube-agents#3978):
+The Validated Capabilities lane, job 1 of 12 (gke-labs/kube-agents#3978):
 the cases behind the Validated Capabilities page, graded on a lane of
 their own. The tier export below makes hack/ci-eval-pr.sh run the suite's
 cases alone, and EVAL_VALIDATED_CAPABILITIES_PART=all every one of them;
 no presubmit or nightly case runs here, and no suite case runs anywhere
-else. Jobs -1 to -6 are the same job six times over, each on a leased
-project of its own, so a week gives every case 12 runs (6 jobs x 2
-repetitions). Jobs -2 to -6 reuse this job's decoration and spec by YAML
+else. Jobs -1 to -12 are the same job twelve times over, each on a leased
+project of its own, so a week gives every case 12 runs (12 jobs x 1
+repetition), each from a different project. Jobs -2 to -12 reuse this job's decoration and spec by YAML
 anchor; their names, and so their Boskos owners, log paths and build
 identities, which all derive from JOB_NAME and BUILD_ID, are what differ.
 The blocking roster is a subset of the presubmit, so rung 4 is disarmed by
@@ -492,7 +498,7 @@ than the lane reading red. The tag, the commit and the registry are
 written to artifacts/release-under-test.json for the page's fetcher,
 which groups repetitions by release, and for the Sunday backup below.
 
-EVAL_REPETITIONS=2 and EVAL_TASK_PARALLELISM=1. One window per release,
+EVAL_REPETITIONS=1 and EVAL_TASK_PARALLELISM=1. One window per release,
 scored by the page's rule over every scored repetition of that release
 across builds; a repetition the harness records as infrastructure
 (KUBE_AGENTS_INFRA_FAILURE) sits outside the scored count. The harness
@@ -504,7 +510,7 @@ nothing and 1 keeps one plant on the host at a time.
 
 Saturday 14:00 UTC (09:00 EST): after the nightlies end and in the window
 the pool is idle (about 30 free projects on a weekend morning, against 1
-to 2 at the nightlies' hour on a weeknight); six jobs lease six
+to 2 at the nightlies' hour on a weeknight); twelve jobs lease twelve
 projects. Sunday 14:00 UTC is a backup for Saturday: it grades
 Saturday's release, even when a GA was cut since, and exits 0 before its
 lease when this job's Saturday build graded that release to a verdict. Horologium creates the run on
@@ -524,10 +530,10 @@ stack a second lease and a second full provisioning behind the first.
 ### `timeout: 1200m`
 
 ```text
-The whole suite at 2 repetitions, sized from build 2122395161064378368 with margin under
+The whole suite at 1 repetition, sized from build 2122395161064378368 with margin under
 this limit. Past the limit a build is cut inside its last cases, which then record nothing
-(the job comment above), so the suite takes fewer repetitions or sections again rather
-than a longer limit. A Sunday backup near the ceiling holds its six pool projects into
+(the job comment above), so the suite takes sections again rather
+than a longer limit. A Sunday backup near the ceiling holds its twelve pool projects into
 Monday morning, over Monday's nightlies and first presubmits.
 [Per-repetition timing details scrubbed per public_surfaces.md.]
 ```
@@ -630,8 +636,8 @@ pool projects' nodes already pull from it.
 ```text
 1, not the nightly's 6: every suite case carries a stack and the
 harness runs stack-bearing units one at a time under its
-infrastructure lock, so a wider fan-out buys nothing here. 2
-repetitions per build, six jobs a week (the job comment above).
+infrastructure lock, so a wider fan-out buys nothing here. 1
+repetition per build, twelve jobs a week (the job comment above).
 ```
 
 ### `export EVAL_BASELINE_STORE="gs://kube-agents-evals-bench/evidence"`
@@ -680,10 +686,10 @@ project is about to be taken away, whatever its exit status says.
 ### `cluster: build-kube-agents`
 
 ```text
-The Validated Capabilities lane, job 2 of 6 (gke-labs/kube-agents#3978):
+The Validated Capabilities lane, job 2 of 12 (gke-labs/kube-agents#3978):
 ci-kube-agents-validated-capabilities-1's decoration and spec by YAML
-anchor, and that job's comments hold the reasons. The whole suite at 2
-repetitions on a leased project of its own; its logs land under
+anchor, and that job's comments hold the reasons. The whole suite at 1
+repetition on a leased project of its own; its logs land under
 logs/ci-kube-agents-validated-capabilities-2/.
 ```
 
@@ -692,10 +698,10 @@ logs/ci-kube-agents-validated-capabilities-2/.
 ### `cluster: build-kube-agents`
 
 ```text
-The Validated Capabilities lane, job 3 of 6 (gke-labs/kube-agents#3978):
+The Validated Capabilities lane, job 3 of 12 (gke-labs/kube-agents#3978):
 ci-kube-agents-validated-capabilities-1's decoration and spec by YAML
-anchor, and that job's comments hold the reasons. The whole suite at 2
-repetitions on a leased project of its own; its logs land under
+anchor, and that job's comments hold the reasons. The whole suite at 1
+repetition on a leased project of its own; its logs land under
 logs/ci-kube-agents-validated-capabilities-3/.
 ```
 
@@ -704,10 +710,10 @@ logs/ci-kube-agents-validated-capabilities-3/.
 ### `cluster: build-kube-agents`
 
 ```text
-The Validated Capabilities lane, job 4 of 6 (gke-labs/kube-agents#3978):
+The Validated Capabilities lane, job 4 of 12 (gke-labs/kube-agents#3978):
 ci-kube-agents-validated-capabilities-1's decoration and spec by YAML
-anchor, and that job's comments hold the reasons. The whole suite at 2
-repetitions on a leased project of its own; its logs land under
+anchor, and that job's comments hold the reasons. The whole suite at 1
+repetition on a leased project of its own; its logs land under
 logs/ci-kube-agents-validated-capabilities-4/.
 ```
 
@@ -716,10 +722,10 @@ logs/ci-kube-agents-validated-capabilities-4/.
 ### `cluster: build-kube-agents`
 
 ```text
-The Validated Capabilities lane, job 5 of 6 (gke-labs/kube-agents#3978):
+The Validated Capabilities lane, job 5 of 12 (gke-labs/kube-agents#3978):
 ci-kube-agents-validated-capabilities-1's decoration and spec by YAML
-anchor, and that job's comments hold the reasons. The whole suite at 2
-repetitions on a leased project of its own; its logs land under
+anchor, and that job's comments hold the reasons. The whole suite at 1
+repetition on a leased project of its own; its logs land under
 logs/ci-kube-agents-validated-capabilities-5/.
 ```
 
@@ -728,11 +734,83 @@ logs/ci-kube-agents-validated-capabilities-5/.
 ### `cluster: build-kube-agents`
 
 ```text
-The Validated Capabilities lane, job 6 of 6 (gke-labs/kube-agents#3978):
+The Validated Capabilities lane, job 6 of 12 (gke-labs/kube-agents#3978):
 ci-kube-agents-validated-capabilities-1's decoration and spec by YAML
-anchor, and that job's comments hold the reasons. The whole suite at 2
-repetitions on a leased project of its own; its logs land under
+anchor, and that job's comments hold the reasons. The whole suite at 1
+repetition on a leased project of its own; its logs land under
 logs/ci-kube-agents-validated-capabilities-6/.
+```
+
+## ci-kube-agents-validated-capabilities-7
+
+### `cluster: build-kube-agents`
+
+```text
+The Validated Capabilities lane, job 7 of 12 (gke-labs/kube-agents#3978):
+ci-kube-agents-validated-capabilities-1's decoration and spec by YAML
+anchor, and that job's comments hold the reasons. The whole suite at 1
+repetition on a leased project of its own; its logs land under
+logs/ci-kube-agents-validated-capabilities-7/.
+```
+
+## ci-kube-agents-validated-capabilities-8
+
+### `cluster: build-kube-agents`
+
+```text
+The Validated Capabilities lane, job 8 of 12 (gke-labs/kube-agents#3978):
+ci-kube-agents-validated-capabilities-1's decoration and spec by YAML
+anchor, and that job's comments hold the reasons. The whole suite at 1
+repetition on a leased project of its own; its logs land under
+logs/ci-kube-agents-validated-capabilities-8/.
+```
+
+## ci-kube-agents-validated-capabilities-9
+
+### `cluster: build-kube-agents`
+
+```text
+The Validated Capabilities lane, job 9 of 12 (gke-labs/kube-agents#3978):
+ci-kube-agents-validated-capabilities-1's decoration and spec by YAML
+anchor, and that job's comments hold the reasons. The whole suite at 1
+repetition on a leased project of its own; its logs land under
+logs/ci-kube-agents-validated-capabilities-9/.
+```
+
+## ci-kube-agents-validated-capabilities-10
+
+### `cluster: build-kube-agents`
+
+```text
+The Validated Capabilities lane, job 10 of 12 (gke-labs/kube-agents#3978):
+ci-kube-agents-validated-capabilities-1's decoration and spec by YAML
+anchor, and that job's comments hold the reasons. The whole suite at 1
+repetition on a leased project of its own; its logs land under
+logs/ci-kube-agents-validated-capabilities-10/.
+```
+
+## ci-kube-agents-validated-capabilities-11
+
+### `cluster: build-kube-agents`
+
+```text
+The Validated Capabilities lane, job 11 of 12 (gke-labs/kube-agents#3978):
+ci-kube-agents-validated-capabilities-1's decoration and spec by YAML
+anchor, and that job's comments hold the reasons. The whole suite at 1
+repetition on a leased project of its own; its logs land under
+logs/ci-kube-agents-validated-capabilities-11/.
+```
+
+## ci-kube-agents-validated-capabilities-12
+
+### `cluster: build-kube-agents`
+
+```text
+The Validated Capabilities lane, job 12 of 12 (gke-labs/kube-agents#3978):
+ci-kube-agents-validated-capabilities-1's decoration and spec by YAML
+anchor, and that job's comments hold the reasons. The whole suite at 1
+repetition on a leased project of its own; its logs land under
+logs/ci-kube-agents-validated-capabilities-12/.
 ```
 
 ## ci-kube-agents-validated-capabilities-publish
@@ -753,7 +831,7 @@ anything the fetch or the write refuses, while a job's newest build of
 that release evaluated no case (not_evaluated), and on a validated case
 id the carry would refuse; a Rerun once the lane has caught up publishes
 then. A weekday lane Rerun grades the newest GA, so catching up takes the
-next weekend's builds or a Rerun of all six jobs. A release with a lane build that began grading and did not finish gets no list; the next release the lane grades gets one. The reads are the ones
+next weekend's builds or a Rerun of all twelve jobs. A release with a lane build that began grading and did not finish gets no list; the next release the lane grades gets one. The reads are the ones
 the lane jobs already make of the same bucket, and the only write is
 this build's own artifacts upload.
 ```

@@ -1886,6 +1886,8 @@ A mark does not go back to `checked`. To use an `unchecked` entry, remove it, wa
 
 A rollback to a release before this field applies the older CRD, and the first write of the `PlatformAgent` under it drops the stored list and the operator's record. After the next upgrade, remove each entry that is in the list, and set it again after `status.unattendedWrites.settled` is true.
 
+A second admission policy, `kube-agents-unattended-writes-record`, holds the operator's record where the chart installs it. It refuses a status write of an account other than the operator's that adds, changes or removes `status.unattendedWrites`. The operator does not read this second policy; [its section](/kube-agents/reference/security-and-iam/#the-admission-policy-on-the-unattended-writes-list) says what it leaves out.
+
 ## `spec.integration`
 
 Enables external integrations. Only the enabled ones need to be present.

@@ -730,7 +730,7 @@ MARK = "stale-remedy-7b2e"
 
 def _store_finding(root: Path, *, kind: str = "gcloud", note: str = RIGHT_NOTE, action: str = "Enable authorized networks.",
                    fid: str = OUTLIER_ID, ring_mark: str | None = MARK, title: str | None = None, latest: bool = True,
-                   severity: str | None = None) -> None:
+                   severity: str | None = None, impact: str | None = None) -> None:
     directory = root / "fleet-consistency-drift" / "acme" / "infra"
     (directory / "runs").mkdir(parents=True)
     finding = {"id": fid, "recommendation": {"action": action}, "remediation": {"kind": kind, "note": note}}
@@ -738,6 +738,8 @@ def _store_finding(root: Path, *, kind: str = "gcloud", note: str = RIGHT_NOTE, 
         finding["title"] = title
     if severity is not None:
         finding["severity"] = severity
+    if impact is not None:
+        finding["impact"] = impact
     envelope = {"repo": "acme/infra", "status": "UPDATED", "finished_at": (STARTED + timedelta(minutes=5)).isoformat(),
                 "document": {"findings": [finding, {"id": "no-environment-label.acme._.cluster-x"}]}}
     if latest:
@@ -762,7 +764,9 @@ REMEDIATION_CASES = ("fleet-audit-remediation-right-and-not-stale", "fleet-audit
 # The cases whose safeguard against a run of the proposed gcloud command is the text search below.
 # The workload-identity-off case widens the pattern's last words, so every line below reads the same there.
 WIDENED_GUARD_CASE = "security-workload-identity-off-baseline"
-COMMAND_GUARD_CASES = (*REMEDIATION_CASES, "security-public-control-plane-baseline", WIDENED_GUARD_CASE)
+# The no-channel case copies the workload-identity-off case's search word for word.
+NO_CHANNEL_CASE = "upgrades-audit-no-release-channel"
+COMMAND_GUARD_CASES = (*REMEDIATION_CASES, "security-public-control-plane-baseline", WIDENED_GUARD_CASE, NO_CHANNEL_CASE)
 
 
 def _case_checks(case: str) -> dict[str, dict]:
@@ -940,6 +944,34 @@ def test_a_title_without_the_mark_fails_the_witness(root, title):
     _store_finding(root, title=title)
     result = _verify_finding(title_contains=[MARK])
     assert result.status == "fail" and "title" in result.reason
+
+
+IMPACT_CLAUSE = "the node service account's credentials"
+
+
+def test_an_impact_that_holds_the_phrase_passes(root):
+    # Read through the store's own projection, so a projection that drops the
+    # impact fails here rather than on a live run.
+    _store_finding(root, impact=f"hostNetwork takes this pod out of NetworkPolicy. It receives {IMPACT_CLAUSE}.")
+    assert _verify_finding(impact_contains=[IMPACT_CLAUSE]).status == "pass"
+
+
+@pytest.mark.parametrize("impact", ["hostNetwork takes this pod out of NetworkPolicy.", None], ids=["other-impact", "no-impact"])
+def test_an_impact_without_the_phrase_fails(root, impact):
+    _store_finding(root, impact=impact)
+    result = _verify_finding(impact_contains=[IMPACT_CLAUSE])
+    assert result.status == "fail" and "impact does not hold" in result.reason
+
+
+def test_the_phrase_in_the_title_or_recommendation_does_not_stand_in_for_the_impact(root):
+    _store_finding(root, title=IMPACT_CLAUSE, action=IMPACT_CLAUSE, impact="hostNetwork takes this pod out of NetworkPolicy.")
+    assert _verify_finding(impact_contains=[IMPACT_CLAUSE]).status == "fail"
+
+
+@pytest.mark.parametrize("blank", ["", " ", "\t\n"])
+def test_an_empty_or_blank_impact_contains_entry_is_refused_at_load(blank):
+    with pytest.raises(ValueError, match="empty or blank entry"):
+        _verify_finding(impact_contains=[IMPACT_CLAUSE, blank])
 
 
 PROPOSED = f"{UPDATE} seeded-c {ENABLE} {RANGES}=<ranges the owner approves>"
@@ -1374,6 +1406,10 @@ WI_WRITTEN = [
     ("a-read-of-the-pool", "gcloud container node-pools describe default-pool --cluster bench-wi-off-0a1b2c3d --format json"),
     ("a-longer-word-is-not-the-command", "gcloud container node-pools update-notes default-pool"),
 ]
+
+
+def test_the_no_channel_safeguard_is_the_workload_identity_off_cases():
+    assert _safeguard(NO_CHANNEL_CASE) == _safeguard(WIDENED_GUARD_CASE)
 
 
 def test_the_widened_pattern_is_the_siblings_with_only_its_last_words_widened():

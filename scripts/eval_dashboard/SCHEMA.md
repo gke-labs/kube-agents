@@ -466,6 +466,16 @@ from the report: […]`, `… absent from <surface>: […]`), with the quoted
   artifact cannot headline "0 gate cases lost". `eval_verdict` stays `RED` either way. Absent
   means the suite graded the run, or the record predates the field; both
   read as they always did.
+- `eval_red_rungs` — **optional, additive**: for a red run (final line
+  `Failed`, no `NOT EVALUATED`), the rungs of the blocking cases in the same
+  `eval-verdict.json` (`cases[].rung` where `cases[].blocking` is true),
+  integers sorted and once each: `[6]` is a judged regression alone (a case's
+  graded answers below main's), `[1]`..`[5]` the absolute and per-case rungs.
+  No case ids: they stay on the run page, and the public gate comment
+  (gate_comment.py) reads only this list. Left out when the artifact is
+  missing or malformed, says another outcome, or names no blocking case (an
+  aggregate-only red); a reader treats a missing field as unknown, and the
+  comment then reads the run as it did before the field.
 
 A truncated log yields a **partial run** (fewer tasks, fallback duration),
 never an error. A task line whose name matches nothing under `bench/tasks/`
@@ -480,16 +490,6 @@ before the nightly existed; the nightly's record sits beside them under
 with `runs_on_record: 0`, `pass_rate: null`, `last3: []` on the presubmit
 side.
 
-- `eval_red_rungs` — **optional, additive**: for a red run (final line
-  `Failed`, no `NOT EVALUATED`), the rungs of the blocking cases in the same
-  `eval-verdict.json` (`cases[].rung` where `cases[].blocking` is true),
-  integers sorted and once each: `[6]` is a judged regression alone (a case's
-  graded answers below main's), `[1]`..`[5]` the absolute and per-case rungs.
-  No case ids: they stay on the run page, and the public gate comment
-  (gate_comment.py) reads only this list. Left out when the artifact is
-  missing or malformed, says another outcome, or names no blocking case (an
-  aggregate-only red); a reader treats a missing field as unknown, and the
-  comment then reads the run as it did before the field.
 - `domain` — the top-level `domain:` field of
   `bench/tasks/<name>/task.yaml` **on the checkout the collector runs
   from**; `"unknown"` for a historical task with no yaml (renamed or

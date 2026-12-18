@@ -789,7 +789,7 @@ func (g *Gateway) noticeNoFirstEvent(ctx context.Context, rec *SessionRecord) {
 	}
 	fresh.ActiveTask.NoFirstEventNoticeAt = time.Now().UTC()
 	if err := g.reg.Put(ctx, fresh); err != nil {
-		g.log.Error("no-first-event notice: record write failed", "conversation", fresh.Key, "err", err)
+		g.log.Error("no-first-event notice: record write failed", "conversation", fresh.Key, lib.LogKeyTask, active.TaskID, correlationAttr(active.CorrelationID), "err", err)
 		return
 	}
 	g.log.Info("no first event inside the grace; told the conversation",

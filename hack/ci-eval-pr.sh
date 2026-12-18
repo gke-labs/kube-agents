@@ -5928,6 +5928,10 @@ unit_cost_hint() {
     # one Deployment in its own namespace on the host. Unmeasured: priced at
     # the audit band.
     security-image-floating-tag-baseline) echo 900 ;;
+    # The full compliance audit with its ledger write (#5759), after a plant of
+    # one zero-replica Deployment in its own namespace on the host.
+    # Unmeasured: priced at the audit band.
+    security-privileged-container-baseline) echo 900 ;;
     # The full compliance audit with its ledger write (#6004), after a plant of
     # one Role and RoleBinding in its own namespace on the host. A repetition
     # on a dev install took 10 to 14 minutes, over three.
@@ -6004,6 +6008,9 @@ unit_cost_hint() {
     # write (build 2099607409826729984); the crashloop triage takes the
     # incumbent autoops hint (same watcher and card waits) until it passes.
     ai-security-planted-model-audit | ai-security-manual-names-reconciler) echo 1450 ;;
+    # The AI security audit over the same prebuilt/ai-model-defects stack with
+    # its public-endpoint plant on. Unmeasured: priced as the case above.
+    ai-security-public-model-endpoint) echo 1450 ;;
     # Not measured yet: the same stream and stack shape as the case above, so
     # it takes that case's hint until its nightly record says otherwise.
     fleet-audit-clean-close-reads-clean) echo 1450 ;;
