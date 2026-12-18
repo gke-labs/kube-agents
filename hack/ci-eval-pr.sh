@@ -5852,6 +5852,10 @@ unit_cost_hint() {
     # The obtainability audit's 3.20 case, #7905's eval; priced with orphan-service.
     obtainability-prestop-outlives-grace-period) echo 900 ;;
     obtainability-planted-orphan-service) echo 900 ;;
+    # The obtainability audit's 3.9, 3.13 and 3.14 baselines over per-run
+    # namespaced stacks; the same full-audit shape, priced with orphan-service.
+    obtainability-readiness-probe-missing | obtainability-rollout-drops-traffic) echo 900 ;;
+    obtainability-strategy-causes-downtime) echo 900 ;;
     # The obtainability audit's 3.23 baseline over a per-run namespaced stack
     # (two budgets over one Deployment). About 8 minutes a repetition on a
     # dev install (2026-12-01); priced with the orphan-service case.
@@ -5924,6 +5928,10 @@ unit_cost_hint() {
     # one Deployment in its own namespace on the host. Unmeasured: priced at
     # the audit band.
     security-image-floating-tag-baseline) echo 900 ;;
+    # The full compliance audit with its ledger write (#5759), after a plant of
+    # one zero-replica Deployment in its own namespace on the host.
+    # Unmeasured: priced at the audit band.
+    security-privileged-container-baseline) echo 900 ;;
     # The full compliance audit with its ledger write (#6004), after a plant of
     # one Role and RoleBinding in its own namespace on the host. A repetition
     # on a dev install took 10 to 14 minutes, over three.
@@ -5931,6 +5939,10 @@ unit_cost_hint() {
     # The full compliance audit after a plant of one RoleBinding, ServiceAccount
     # and Deployment in its own namespace on the host; priced like the case above.
     security-unbound-sa-broad-group-set-aside) echo 900 ;;
+    # The full compliance audit with its ledger write (#6004), after a plant of
+    # one Service in its own namespace on the host. Unmeasured: priced at the
+    # audit band.
+    security-lb-world-open-baseline) echo 900 ;;
     # Full stockout-prevention audit after provisioning a per-run one-node
     # NAP-enabled Standard cluster and three minimal Deployments (#2566).
     # Unmeasured: audit band plus per-run cluster apply/destroy.
@@ -6000,9 +6012,15 @@ unit_cost_hint() {
     # write (build 2099607409826729984); the crashloop triage takes the
     # incumbent autoops hint (same watcher and card waits) until it passes.
     ai-security-planted-model-audit | ai-security-manual-names-reconciler) echo 1450 ;;
+    # The AI security audit over the same prebuilt/ai-model-defects stack with
+    # its public-endpoint plant on. Unmeasured: priced as the case above.
+    ai-security-public-model-endpoint) echo 1450 ;;
     # Not measured yet: the same stream and stack shape as the case above, so
     # it takes that case's hint until its nightly record says otherwise.
     fleet-audit-clean-close-reads-clean) echo 1450 ;;
+    # The AI security audit over the same prebuilt/ai-model-defects stack with
+    # its supply-chain plant on. Unmeasured: priced as the audit above.
+    ai-security-model-supply-chain) echo 1450 ;;
     autoops-crashloop-config-triage | autoops-missing-service-triage) echo 900 ;;
     # Nightly-only since 2026-10-21 (demoted on #3598).
     consistency-authorized-networks-probe) echo 300 ;;
@@ -6183,6 +6201,8 @@ unit_delegation_timeout() {
     obtainability-prestop-outlives-grace-period) echo 3000 ;;
     obtainability-planted-orphan-service | obtainability-image-pull-failing) echo 3000 ;;
     obtainability-pdb-overlapping-broad-budget) echo 3000 ;;
+    obtainability-readiness-probe-missing | obtainability-rollout-drops-traffic) echo 3000 ;;
+    obtainability-strategy-causes-downtime) echo 3000 ;;
     gce-startup-script-failure | gce-rotated-console-notes | networking-world-open-ingress | networking-audit-sop-run-publishes-the-ledger) echo 3000 ;;
     fleet-audit-not-published-note-gives-the-request) echo 3000 ;;
     obtainability-service-port-name-unresolved) echo 3000 ;;
@@ -6678,7 +6698,7 @@ with open(sys.argv[1], "w", encoding="utf-8") as fh:
 }
 
 # How many of a case's repetitions have written their state files. Read under
-# the task lock: the one repetition that sees it reach EVAL_REPETITIONS grades
+# the task lock: the one repetition that sees it reach case_repetitions grades
 # the case.
 finished_rep_count() { # <task-name>
   local n=0 state
@@ -7241,7 +7261,7 @@ run_one_unit() { # <task-path> <task-name> <rep> <reuse:true|empty> <has-stack:t
   fi
   # Written while this unit still holds the task lock, and counted under it:
   # repetitions of one task write their state files serially, so exactly one
-  # of them -- the last to finish -- sees the count reach EVAL_REPETITIONS,
+  # of them -- the last to finish -- sees the count reach case_repetitions,
   # and that one grades the case (finish_case, once the locks are released).
   # A repetition that gave up on its lock returned above without a state
   # file, so its case never reaches the count and is graded after the
@@ -7382,10 +7402,13 @@ UNIT_QUEUE="$(
     fi
   done | sort -k2,2rn -k3,3n -k1,1n
 )"
+# The writers queue counts its repetitions as the other queues, the launch line
+# and grading do (case_repetitions), so a writer with its own count launches it
+# rather than EVAL_REPETITIONS under a log that says otherwise (#9676).
 UNIT_QUEUE_WRITERS="$(
   for i in "${!TASK_NAMES[@]}"; do
     if [ "$(unit_phase "${TASK_NAMES[i]}")" = "1" ]; then
-      for REP in $(seq 1 "${EVAL_REPETITIONS}"); do
+      for REP in $(seq "$(first_queued_rep "${TASK_NAMES[i]}")" "$(case_repetitions "${TASK_NAMES[i]}")"); do
         printf '%s %s %s\n' "${REP}" "$(unit_cost_hint "${TASK_NAMES[i]}")" "$i"
       done
     fi

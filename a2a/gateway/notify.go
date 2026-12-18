@@ -152,9 +152,11 @@ type notifyFeedbackTarget interface {
 // on for a console post, under the key alone (root "") for a post into a
 // chat thread, so a reply under it can carry the report to the executor.
 // message is the id of the post the report landed as, which a click on one
-// of that post's buttons names.
+// of that post's buttons names. incidentSource is the incident source of
+// the run that posted the report (lib.PushedReport.IncidentSource), "" for
+// each report that is not the post of an alert route's run.
 type notifyReportKeeper interface {
-	KeepReport(conversation, root, message, text string)
+	KeepReport(conversation, root, message, text, incidentSource string)
 }
 
 // notifyMemoryReportKeeper is the optional extension a notifyReportKeeper
@@ -552,7 +554,7 @@ func (n *Notifier) keepReport(conversation, root, message, text string) func() {
 		return store
 	}
 	if keeper, ok := n.conv.(notifyReportKeeper); ok {
-		keeper.KeepReport(conversation, root, message, text)
+		keeper.KeepReport(conversation, root, message, text, "")
 	}
 	return nil
 }
@@ -1784,9 +1786,10 @@ func (c gatewayConversations) ReplyToRoot(ctx context.Context, conversation, tas
 
 // KeepReport keeps a report the route posted into a conversation as
 // message, under the root of the task it reported on, or under the
-// conversation alone when root is "" (notifyReportKeeper).
-func (c gatewayConversations) KeepReport(conversation, root, message, text string) {
-	c.g.reports.put(conversation, root, message, text)
+// conversation alone when root is "" (notifyReportKeeper), with the incident
+// source of the run that posted it.
+func (c gatewayConversations) KeepReport(conversation, root, message, text, incidentSource string) {
+	c.g.reports.putAs(conversation, root, message, text, incidentSource)
 }
 
 // KeepReportMemory records a report in memory at once and returns the

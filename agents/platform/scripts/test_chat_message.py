@@ -383,6 +383,20 @@ class ChoicesTest(unittest.TestCase):
         single = {"headline": "Down.", "fold_title": "why", "links": [], "choices": [("Roll back", "apply", True)]}
         self.assertEqual(cm.triage_message(single, "report")["choices"], [{"text": "Roll back", "reply": "apply", "primary": True}])
 
+    def test_a_triage_fallback_names_an_option_by_the_text_of_its_button(self):
+        # A zero-width space between two spaces and a right-to-left override in the title, by their code points.
+        title = "Roll " + chr(0x200B) + " back" + chr(0x202E)
+        triage = {"headline": "Down.", "fold_title": "why", "links": [],
+                  "choices": [(title, "apply Option A", True), ("Scale", "apply Option B", False)]}
+        chat = cm.triage_message(triage, "report")
+        self.assertEqual(chat["choices"][0], {"text": "Roll back", "reply": "apply Option A", "primary": True})
+        head = cm.triage_text(triage, "report").split("\n\n", 1)[0]
+        self.assertEqual(head, "\n".join([
+            "Down.",
+            cm.TRIAGE_OFFER.format(label="Roll back", reply="apply Option A"),
+            cm.TRIAGE_OFFER.format(label="Scale", reply="apply Option B"),
+        ]))
+
     def test_a_triage_reply_that_is_not_a_fixed_option_reply_makes_no_message(self):
         # A triage choice whose reply is not a fixed option reply makes no message: the alert keeps the threaded reply.
         for reply in (

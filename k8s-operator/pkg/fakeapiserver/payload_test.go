@@ -25,6 +25,7 @@ import (
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 func TestShares(t *testing.T) {
@@ -147,4 +148,111 @@ func TestHandlerServesPaddedPodsThatGzipKeepsHeavy(t *testing.T) {
 		t.Errorf("gzip shrinks the padded page from %d to %d bytes, under two thirds: the padding compresses", len(heavy), compressed.Len())
 	}
 	t.Logf("a page of %d padded Pods: %d bytes of JSON, %d in gzip (%.0f%%)", pods, len(heavy), compressed.Len(), 100*float64(compressed.Len())/float64(len(heavy)))
+}
+
+// A Secret's padding is annotation values of the payload's size, the same
+// for one seed, and none for a payload of zero or less; its data stays one
+// small value whatever the payload.
+func TestGeneratorPadsSecretsInTheirAnnotations(t *testing.T) {
+	const payloadBytes = 1027
+	sizes := Sizes{Nodes: 1, Pods: 1, Events: 1, Secrets: 9, SecretPayloadBytes: payloadBytes}
+	heavy := NewGenerator(7, sizes)
+	seen := map[string]bool{}
+	for i := 0; i < sizes.Secrets; i++ {
+		secret := heavy.Secret(i)
+		total := 0
+		for _, value := range secret.Annotations {
+			total += len(value)
+			if seen[value] {
+				t.Errorf("secret %d repeats a value of another annotation", i)
+			}
+			seen[value] = true
+		}
+		if total != payloadBytes || len(secret.Annotations) != secretPayloadAnnotations {
+			t.Errorf("secret %d carries %d bytes over %d annotations, want %d over %d", i, total, len(secret.Annotations), payloadBytes, secretPayloadAnnotations)
+		}
+		if len(secret.Data) != 1 || len(secret.Data[secretDataKey]) > len(secret.Name) {
+			t.Errorf("secret %d carries data %v, want the one small value", i, secret.Data)
+		}
+		if again := NewGenerator(7, sizes).Secret(i); !reflect.DeepEqual(again, secret) {
+			t.Errorf("secret %d differs between two generators of one seed", i)
+		}
+	}
+	for _, payload := range []int{0, -1} {
+		sizes.SecretPayloadBytes = payload
+		if got := NewGenerator(7, sizes).Secret(0).Annotations; got != nil {
+			t.Errorf("a payload of %d adds annotations %v", payload, got)
+		}
+	}
+}
+
+// A fake cluster lists its Secrets at the cluster-wide and the namespaced
+// path and gets one by name, and answers the Accept header k8s-api-proxy
+// sends for a Secret list with the metadata alone, padding included and no
+// data: the page the proxy buffers to redact. At the payload and the page
+// size of the scale lane's Secret read that page stays under the 16 MiB the
+// proxy buffers (maxSecretResponseBytes in k8s-api-proxy's secrets.go), and
+// over three quarters of it, so a run loads the buffer near its bound.
+func TestHandlerServesPaddedSecretsAsTheMetadataTheProxyBuffers(t *testing.T) {
+	const (
+		secrets = 600
+		// tests/scale/kwok/profiles/fake/smoke-secrets.json and saturation.sh's PAGE_LIMIT.
+		payloadBytes     = 28 << 10
+		pageLimit        = 500
+		proxyBufferBytes = 16 << 20
+		proxyAccept      = "application/json;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1"
+	)
+	h := NewHandler(Options{Seed: 7, Sizes: Sizes{Nodes: 1, Pods: 1, Events: 1, Secrets: secrets, SecretPayloadBytes: payloadBytes}})
+	ask := func(path, accept string) []byte {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		if accept != "" {
+			req.Header.Set(acceptHeader, accept)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s: status %d: %.200s", path, rec.Code, rec.Body.String())
+		}
+		return rec.Body.Bytes()
+	}
+
+	page := ask("/api/v1/secrets?limit=500", proxyAccept)
+	if len(page) >= proxyBufferBytes || len(page)*4 < proxyBufferBytes*3 {
+		t.Errorf("the page the proxy is sent is %d bytes, want under %d and at least three quarters of it", len(page), proxyBufferBytes)
+	}
+	var partial metav1.PartialObjectMetadataList
+	if err := json.Unmarshal(page, &partial); err != nil || partial.Kind != partialMetadataListKind || len(partial.Items) != pageLimit || partial.Continue == "" {
+		t.Fatalf("the page decodes to kind %q, %d items, continue %q, %v; want %d items of a list that goes on", partial.Kind, len(partial.Items), partial.Continue, err, pageLimit)
+	}
+	if bytes.Contains(page, []byte(`"data"`)) {
+		t.Error("the metadata page carries a data field")
+	}
+	padding := 0
+	for _, value := range partial.Items[0].Annotations {
+		padding += len(value)
+	}
+	if padding != payloadBytes {
+		t.Errorf("the first item carries %d bytes of annotation values, want %d", padding, payloadBytes)
+	}
+	t.Logf("a page of %d padded Secrets as metadata: %d bytes", pageLimit, len(page))
+
+	var full corev1.SecretList
+	if err := json.Unmarshal(ask("/api/v1/secrets?limit=3", ""), &full); err != nil || len(full.Items) != 3 || len(full.Items[0].Data) != 1 {
+		t.Fatalf("the full list decodes to %d Secrets, %v; want 3 with their data", len(full.Items), err)
+	}
+	first := full.Items[0]
+	var inNamespace corev1.SecretList
+	if err := json.Unmarshal(ask("/api/v1/namespaces/"+first.Namespace+"/secrets", ""), &inNamespace); err != nil || len(inNamespace.Items) == 0 || len(inNamespace.Items) >= secrets {
+		t.Fatalf("the namespaced list holds %d Secrets, %v; want some and not all %d", len(inNamespace.Items), err, secrets)
+	}
+	for _, item := range inNamespace.Items {
+		if item.Namespace != first.Namespace {
+			t.Errorf("the list of %s holds a Secret of %s", first.Namespace, item.Namespace)
+		}
+	}
+	var one corev1.Secret
+	if err := json.Unmarshal(ask("/api/v1/namespaces/"+first.Namespace+"/secrets/"+first.Name, ""), &one); err != nil || one.Name != first.Name || one.UID != first.UID {
+		t.Errorf("the get by name returned %s (%s), %v; want %s (%s)", one.Name, one.UID, err, first.Name, first.UID)
+	}
 }

@@ -6092,6 +6092,15 @@ class VcsRouteTest(unittest.TestCase):
         self.assertEqual({"shape": "head-revision", "repositories": []}, payload)
         self.assertEqual([{"shape": "head-revision", "repositories": named}], reached)
 
+    def test_a_batch_listing_that_asks_for_combined_requests_alone_is_held_to_the_same_lists(self):
+        named = ["acme/managed", "acme/also-managed"]
+        (status, _), reached = self._batch(named, combined="only")
+        self.assertEqual(200, status)
+        self.assertEqual("only", reached[0]["combined"])
+        (status, payload), reached = self._batch(["acme/managed", "https://github.com/acme/not-ours"], combined="only")
+        self.assertEqual((403, "REPOSITORY_NOT_MANAGED"), (status, payload["code"]))
+        self.assertEqual([], reached)
+
     def test_a_batch_listing_refuses_a_repository_this_install_does_not_manage(self):
         (status, payload), reached = self._batch(["https://github.com/acme/not-ours"])
         self.assertEqual(HTTPStatus.FORBIDDEN, status)
@@ -6536,8 +6545,10 @@ class SnapshotRouteTest(unittest.TestCase):
                 os.environ.pop("VCS_FORGES_CONFIG", None)
             return credential_proxy.build_vcs_broker(self.executor)
 
-    def post(self, body, broker=None):
+    def post(self, body, broker=None, principal=None):
         handler = CredentialProxyHandler.__new__(CredentialProxyHandler)
+        if principal is not None:
+            handler.principal = principal
         handler.vcs = broker or self.broker()
         handler.executor = self.executor
         handler.max_request_bytes = 1 << 20
@@ -6613,6 +6624,40 @@ class SnapshotRouteTest(unittest.TestCase):
         status, payload = self.post({"repository": "https://git.example.invalid/acme/infra"})
         self.assertEqual((HTTPStatus.NOT_IMPLEMENTED, "FORGE_UNSUPPORTED"), (status, payload.get("code")))
         self.assertEqual([], self.git)
+
+    def test_the_curators_snapshot_runs_the_verb_with_the_roles_it_is_admitted_for(self):
+        # The dispatch holds the curator's `snapshot` (vcs_snapshot_is_managed_only)
+        # and hands the verb the roles that it admits. Through the real
+        # dispatch and the real verb: a managed repository reaches the clone on
+        # the managed credential, so a keyword that the verb does not take, or
+        # a set without `managed`, fails here.
+        curator = credential_proxy.Principal(
+            workload="system:serviceaccount:ns:curator", uid="u", groups=(), role=credential_proxy.CALLER_ROLE_CURATOR
+        )
+        body = {"repository": "https://github.com/acme/infra"}
+        self.managed = {"github:github.com/acme/infra"}
+        status, payload = self.post(body, principal=curator)
+        self.assert_reached_the_clone(status, payload)
+        self.assertEqual((), self.clone_config())
+        self.assertEqual([("github", "acme/infra")], self.refreshed)
+
+        # The verb holds the role that it reads to that set. A role outside
+        # it, or lists that the verb cannot read, get the refusals of `clone`,
+        # and no credential is made current and no git command runs.
+        def unreadable(repository, forge=None):
+            raise RuntimeError("kubectl exited 1")
+
+        for role_of, refusal in (
+            (lambda repository, forge=None: credential_proxy.ROLE_CONTEXT, (HTTPStatus.FORBIDDEN, "REPOSITORY_NOT_MANAGED")),
+            (unreadable, (HTTPStatus.SERVICE_UNAVAILABLE, "REPOSITORY_LISTS_UNAVAILABLE")),
+        ):
+            with self.subTest(code=refusal[1]):
+                self.git.clear()
+                self.refreshed.clear()
+                with mock.patch.object(credential_proxy, "repository_role", side_effect=role_of):
+                    status, payload = self.post(body, principal=curator)
+                self.assertEqual(refusal, (status, payload.get("code")))
+                self.assertEqual(([], [], []), (self.git, self.refreshed, self.minted))
 
     def gitlab_only(self):
         token = self.base / "token"
@@ -13012,7 +13057,7 @@ class ReadCredentialMintTest(unittest.TestCase):
             self.assertEqual(token, executor.mint_read_credential("github", "acme/tf-live"))
         (argv,) = executor.calls
         self.assertTrue(argv[0].endswith("/github_token_refresh.py"), argv)
-        self.assertEqual(["--read-only", "acme/tf-live"], argv[1:])
+        self.assertEqual(["--class-exit-codes", "--read-only", "acme/tf-live"], argv[1:])
 
     def test_the_flag_is_the_one_the_helper_parses(self):
         # Two copies of one string, kept in step here because the broker
@@ -13020,6 +13065,23 @@ class ReadCredentialMintTest(unittest.TestCase):
         import github_token_refresh
 
         self.assertEqual(github_token_refresh.READ_ONLY_FLAG, credential_proxy.FORGE_READ_ONLY_FLAG)
+
+    def test_the_failure_exit_codes_are_the_ones_the_helper_ends_with(self):
+        # Two copies of three numbers and of the flag that asks for them, kept
+        # in step here for the flag's reason. Out of step, the broker reads a
+        # failure of one step as another, or as unknown; with another flag,
+        # argparse ends each run of the helper with 2.
+        import github_token_refresh
+
+        self.assertEqual(github_token_refresh.CLASS_EXIT_CODES_FLAG, credential_proxy.FORGE_CLASS_EXIT_CODES_FLAG)
+        self.assertEqual(
+            {
+                github_token_refresh.EXIT_NO_IDENTITY: "no-identity",
+                github_token_refresh.EXIT_MINTER_UNREACHABLE: "minter-unreachable",
+                github_token_refresh.EXIT_MINTER_REFUSED: "minter-refused",
+            },
+            credential_proxy.FORGE_HELPER_FAILURE_CLASSES,
+        )
 
     def test_a_failed_mint_logs_the_detail_redacted_and_raises_without_it(self):
         token = "ghs_" + "B" * 36
@@ -13157,7 +13219,7 @@ class SweepCredentialMintTest(unittest.TestCase):
             executor.mint_sweep_credential("github", "acme/gitops")
         (argv,) = executor.calls
         self.assertTrue(argv[0].endswith("/github_token_refresh.py"), argv)
-        self.assertEqual(["--sweep", "acme/gitops"], argv[1:])
+        self.assertEqual(["--class-exit-codes", "--sweep", "acme/gitops"], argv[1:])
         # Two copies of one string, kept in step here for FORGE_READ_ONLY_FLAG's reason.
         self.assertEqual(github_token_refresh.SWEEP_FLAG, credential_proxy.FORGE_SWEEP_FLAG)
 
@@ -13413,6 +13475,44 @@ class SweepTransportTest(unittest.TestCase):
                     self.assertEqual(url, request.full_url)
                     self.assertIn("static", request.get_header(header))
                     self.assertEqual([], executor.minted)
+
+    def test_a_forge_with_a_graphql_endpoint_is_asked_combined_requests_through_the_read_transport(self):
+        with tempfile.TemporaryDirectory() as temp:
+            token = Path(temp) / "token"
+            token.write_text("glpat-static\n")
+            ca = Path(temp) / "ca.pem"
+            ca.write_text("not read: the opener stands in for the connection\n")
+            gitlab = _forge_class("gitlab")("gitlab.example.test", str(token), ca_file=str(ca), ca_source="the Secret forge-ca")
+            head = {"repository": {"tree": {"lastCommit": {"sha": "a" * 40}}}}
+            opener = self._opener({"data": {"r0": head, "r1": None}})
+            budget = forge_budget.ForgeBudget()
+            transport = credential_proxy.sweep_transport_for(
+                _SweepExecutor(), gitlab, "acme/gitops", opener=opener, budget=budget
+            )
+            # The forge's own combined request, as the broker's verb sends it.
+            answers = gitlab.batch_list(
+                transport.graphql, ["acme/gitops", "acme/gone"], providers.batch_query({"shape": "head-revision"})
+            )
+            self.assertEqual({"acme/gitops": {"revision": "a" * 40}, "acme/gone": {"missing": True}}, answers)
+            (request,) = opener.requests
+            self.assertEqual(
+                ("POST", "https://gitlab.example.test/api/graphql"), (request.get_method(), request.full_url)
+            )
+            self.assertIn("static", request.get_header("Private-token"))
+            self.assertEqual({"r0": "acme/gitops", "r1": "acme/gone"}, json.loads(request.data)["variables"])
+
+    def test_a_forge_with_no_graphql_endpoint_keeps_a_read_transport_that_has_none(self):
+        with tempfile.TemporaryDirectory() as temp:
+            token = Path(temp) / "token"
+            token.write_text("static-token\n")
+            gitea = _forge_class("gitea")("gitea.example.test", str(token), label="gitea")
+            self.assertEqual("", getattr(gitea, "graphql_url", ""))
+            opener = self._opener({"data": {}})
+            transport = credential_proxy.sweep_transport_for(_SweepExecutor(), gitea, "acme/gitops", opener=opener)
+            with self.assertRaises(providers.WorkspaceError) as raised:
+                transport.graphql("query { x }", {})
+            self.assertIn("declares no GraphQL endpoint", str(raised.exception))
+            self.assertEqual([], opener.requests)
 
     def test_the_sweep_transport_keeps_the_quota_the_forge_reports(self):
         # #4615: the sweep paces step 2 on this reading, on either kind of forge.
