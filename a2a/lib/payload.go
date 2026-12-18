@@ -79,7 +79,10 @@ const (
 	// renders it and reads it as a delegated child's cards-pending signal
 	// beside the terminal's chat mark, which the bridge sets only on Slack
 	// with KAGE_SLACK_UX on (#3258; spec-a2a-payloads.md, "Reserved artifact
-	// names").
+	// names"). A session's delegated child whose in-turn card wait answered
+	// with its completed cards' reports, joined, publishes
+	// HandoffCardsReported instead, on the same recorded routes but the
+	// console's.
 	ArtifactHandoff = "handoff"
 	// ArtifactUsage is what a task's turns cost: one data part per finished
 	// turn, a Usage object, published by the executor before the turn's
@@ -94,6 +97,14 @@ const (
 // HandoffCards is the ArtifactHandoff text part: the work went to kanban
 // cards.
 const HandoffCards = "cards"
+
+// HandoffCardsReported is the ArtifactHandoff text part of a session's
+// delegated child (via.waitCards) whose answer is literally its completed
+// cards' reports, joined (no synthesis, no text of the turn's own), which the
+// kanban notifier also posts, card by card, into the task's conversation.
+// The gateway does not post that answer to the conversation a second time;
+// the session's wake still reads it. It is not a cards-pending signal.
+const HandoffCardsReported = "cards-reported"
 
 // Usage is one finished turn's cost, the ArtifactUsage data part. Model is
 // the model the executor asked for or was told it ran; InputTokens is every
