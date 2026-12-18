@@ -667,6 +667,9 @@ _FM_DQ_ESC = (r'\\["\\t]|\\u(?:00[a-fA-F][0-9a-fA-F]|0[1-9a-fA-F][0-9a-fA-F]{2}|
               r'|20[013-9a-fA-F][0-9a-fA-F]|202[0-7a-fA-F]|2[1-9a-fA-F][0-9a-fA-F]{2}|[3-9a-cA-C][0-9a-fA-F]{3}'
               r'|[eE][0-9a-fA-F]{3}|[fF][0-9a-dA-D][0-9a-fA-F]{2}|[fF][eE][0-9a-eA-E][0-9a-fA-F]|[fF][eE][fF][0-9a-eA-E]'
               r'|[fF][fF][0-9a-eA-E][0-9a-fA-F]|[fF][fF][fF][0-9a-dA-D])')
+# Every odd character but LF, anywhere in the frontmatter: CR, tab, NEL, U+2028 and U+2029 are line breaks or
+# white space to YAML, so one inside a comment would start a line the grammar never reads.
+_FM_NOT_LF = re.compile("[\\x00-\\x09\\x0b-\\x1f\\x7f-\\x9f\\u2028\\u2029\\ufeff\\ufffe\\uffff\\ud800-\\udfff]")
 _FM_DQ = re.compile(rf'"(?:[^"\\{_FM_ODD}]|{_FM_DQ_ESC})*"')
 _FM_SQ = re.compile(rf"'(?:[^'{_FM_ODD}]|'')*'")
 _FM_PLAIN = re.compile(rf"[A-Za-z0-9/.(][^{_FM_ODD}]*")
@@ -763,8 +766,8 @@ def _fm_lines(head: str) -> list[str]:
 
 def frontmatter_outside_grammar(head: str) -> str:
     """"" when every line of the frontmatter fits the grammar, else the first reason it doesn't."""
-    if "\r" in head or "\t" in head:
-        return "CR or tab"
+    if _FM_NOT_LF.search(head):
+        return "a control character or a line break other than LF"
     lines = _fm_lines(head)
     seen, i = set(), 0
     while i < len(lines):
