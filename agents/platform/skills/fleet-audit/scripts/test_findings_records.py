@@ -365,8 +365,7 @@ class RecordsTest(unittest.TestCase):
                 self.assertEqual(self.located(out)[f"Namespace/web@{name}"], expected)
                 self.assertNotIn("forged.yaml", out.read_text())
                 # Once per record, as a drop, never as a refusal: the cluster was inspected.
-                self.assertEqual(err.count(f"carried {audit_report.LOCATION_KEY}, which was dropped"), 1)
-                self.assertIn("assemble: dropped ", err)
+                self.assertEqual(err.count(f"assemble: {a}: dropped `{audit_report.LOCATION_KEY}` from 1 finding(s): "), 1)
                 self.assertNotIn("assemble: refused", err)
 
     def test_an_unusable_workspace_prints_a_gap_line_and_annotates_nothing(self):

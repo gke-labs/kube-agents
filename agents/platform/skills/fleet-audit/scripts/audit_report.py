@@ -23939,7 +23939,7 @@ WORKSPACE_MAX_BYTES = 128 << 20
 # vouches for.
 LOCATION_KEY = "gitops_location"
 LOCATION_DROPPED_TEXT = (
-    "{count} finding(s) carried {key}, which was dropped: only the parent's own checkout "
+    "dropped `{key}` from {count} finding(s): only the parent's own checkout "
     "(`assemble --workspace`) writes it"
 )
 WORKSPACE_NOT_A_CHECKOUT_WHY = "--workspace {path} is not a git checkout"
@@ -24261,7 +24261,7 @@ def assemble_document(
         # Not a refusal: the record and its cluster stand, without the key.
         carried = sum(1 for f in record["findings"] if isinstance(f, dict) and f.pop(LOCATION_KEY, None) is not None)
         if carried:
-            log(f"assemble: dropped {path}: {LOCATION_DROPPED_TEXT.format(count=carried, key=LOCATION_KEY)}")
+            log(f"assemble: {path}: {LOCATION_DROPPED_TEXT.format(count=carried, key=LOCATION_KEY)}")
         accepted.append((path, names[0], record))
     for _, _, record in accepted:
         for part in RECORD_PARTS:
@@ -24804,8 +24804,11 @@ def annotate_locations(document: dict, workspace: str) -> tuple[int, list[str]]:
     `declaration` and `namespace_directory` are computed as collect.py's
     `emit()` computes them, keyed by the cluster's GKE name (the last segment
     of `<project>/<location>/<cluster>`), which is what the repository's
-    `clusters/<name>/` tree is named for; a finding with no namespace looks up
-    the cluster-wide directory, as `emit()` does. `release_declaration` and
+    `clusters/<name>/` tree is named for. `namespace_directory` is looked up
+    under the finding's namespace and, when that has none, under the cluster's
+    own entry (NAMESPACE_KEY_ANY), as `emit()` does: a namespaced finding can
+    fall back to it, and a cluster-scoped one (no namespace) reaches it on the
+    first lookup. `release_declaration` and
     `reconciler` are left out: each needs a fact only the cluster shows (the
     release that installed the workload, the controller holding its spec),
     and a finding in a record carries neither.
@@ -30726,7 +30729,8 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="PATH",
         help="The checkout `workspace` printed: each finding whose object it declares gets "
         f"`{LOCATION_KEY}`, which `finish` turns into the manual remediation's location note. Pass "
-        "nothing when `workspace` printed a gap line.",
+        "nothing when `workspace` printed a gap line. Once the document is written the checkout is "
+        "removed; run `workspace` again to assemble again.",
     )
     assemble_parser.add_argument("--out", default=None, help="Write here rather than to the run's findings path.")
     assemble_parser.add_argument("--overwrite", action="store_true", help="Replace an assembled document whose recommendations `fill` already wrote.")
