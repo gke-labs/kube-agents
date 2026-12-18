@@ -190,7 +190,12 @@ type ConsoleConversation struct {
 // conversation's row has a stable ID, its exact LastActivity, and a Title
 // only for an open channel or space. Direct conversations (DMs and group
 // DMs) are listed by default as one row per backend: Kind dm, an ID fixed
-// per backend, Count of them, and the latest one's LastActivity to the hour.
+// per backend, Count of them, and the latest one's LastActivity to the hour,
+// both frozen for the UTC hour: the first read of the hour computes them and
+// the gateway stores them in its session-state bucket, and every read until
+// the hour turns, on any replica, serves the stored values, whatever happens
+// to the records. A backend whose stored values can't be read or written has
+// no row that hour's read, rather than an unfrozen one.
 // A record without activity times (written before them, or rewritten by an
 // older gateway) counts but gives no time, so the row's LastActivity is the
 // zero time (0001-01-01T00:00:00Z) when no counted record has activity

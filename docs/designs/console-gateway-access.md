@@ -1160,13 +1160,21 @@ What a reviewer should weigh, stated without softening:
    space id), the platform, the kind and its exact last activity, and a title only for an open
    channel or space. Direct conversations (DMs, and group DMs an adapter placed as one) get no
    rows of their own by default: each platform gets one `dm` row with an id fixed per platform,
-   their `count`, and the latest one's activity to the hour. Both are a snapshot at the start of
-   the current UTC hour, so neither changes between hour boundaries: the count is of direct
-   conversations whose record was created before it, and the time is the latest activity any of
-   them had before it. The record keeps when it was created and, once a turn moves its last
-   activity into a later hour, the activity before that, so a DM active again this hour still
-   gives its earlier time. A new DM, or a new turn in an old one, shows only once the hour turns,
-   and a poller learns of it nothing finer than the hour. A record without those times (from
+   their `count`, and the latest one's activity to the hour. Both are frozen once per UTC hour.
+   The first read of the hour computes them: the count is of direct conversations whose record
+   was created before the hour, and the time is the latest activity any of them had before it.
+   The record keeps when it was created and, once a turn moves its last activity into a later
+   hour, the activity before that, so a DM active again this hour still gives its earlier time.
+   The gateway stores the result in the session-state bucket, keyed by platform and hour
+   (`console.chats-direct.<platform>.<YYYYMMDDHH>`, outside the `sessions.` keys every session
+   scan, watch and reap reads), with a create only the first writer wins. Every later read that
+   hour, on any replica and after a restart, serves the stored values, whatever happens to the
+   records: a DM deleted by `/new` or the idle prune, or a conversation a turn marks as a group
+   DM, changes the row only once the hour turns. The bucket has no per-message expiry, so the
+   hour's first write deletes that platform's keys older than the previous hour. A read that
+   cannot read or store the hour's values omits that platform's row, logs it, and answers the
+   rest; it never serves an unfrozen count. A poller learns nothing finer than the hour. A
+   record without those times (from
    before this change, or rewritten by a gateway rolled back past it) counts, and gives no time;
    when no counted record has activity before the hour, the row's `lastActivity` is the zero time
    (`0001-01-01T00:00:00Z`). A conversation no adapter has placed, neither a channel nor known to be direct (one from before
