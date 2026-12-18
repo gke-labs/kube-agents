@@ -256,7 +256,8 @@ gates before it leave too little of the budget, the post is queued instead. A ga
 answers `503` with `{"detail": {"reason": "failed"}}` and releases the row's fold anchor, so the
 watcher's retry is gated again rather than folded.
 
-The gate records an admitted row as allowed before it posts the alert. A retry of the same event
+The gate writes an admitted row already allowed: its route, state and pending record go in the
+row's own insert, so no row is left with a fold anchor and no gate state. A retry of the same event
 then gets one of two answers:
 
 - while that call is still posting: `503` with `{"detail": {"reason": "deciding"}}` and a

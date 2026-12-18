@@ -2108,8 +2108,8 @@ def init_db() -> None:
                 "ON intercepted_events (session_id)"
             )
             # The triage gate's rows (`triage_gate`): its replay looks for an
-            # allowed row on every gate call, and the start-up re-arm walks
-            # them all. Partial, so it holds only the rows the gate allowed;
+            # allowed row on every gate call, and the expiry sweep walks
+            # the waiting ones. Partial, so it holds only the rows the gate allowed;
             # the queries spell `triage_route != ''` beside their parameters
             # for the reason given for the fold's indexes below.
             conn.execute(
@@ -2480,6 +2480,7 @@ def record_intercepted_event(
     fold_key: str = "",
     workload_key: str = "",
     pull_request: str = "",
+    gate: Optional["_GateColumns"] = None,
 ) -> Optional[int]:
     """Append one forwarded event to the ledger the daily recap reads.
 
@@ -2514,19 +2515,31 @@ def record_intercepted_event(
     rows that look alike. Only the UID separates those two cases, and it is the
     watcher's own dedup key.
 
+    `gate` is the triage gate's, for a row it admits (`_GateColumns`): the row
+    is written already allowed by the gate, its route, state, fingerprint and
+    pending record in the same INSERT as its fold anchor. So the row is either
+    never written or written where the gate's replay and expiry sweep find it;
+    no later write can fail and leave an anchor neither reaches. Every other
+    caller leaves it None and writes the row as before.
+
     `message` is truncated to `LEDGER_MESSAGE_MAX_CHARS` on the way in rather
     than on the way out. The reader's 120-character cut is a display choice and
     leaves the row itself unbounded, and the row is what the shared session PVC
     has to hold once a storm is writing one per sighting.
     """
+    columns = (
+        "cluster, namespace, workload, object_uid, object_kind, reason, message, severity, "
+        "occurrences, notified, session_id, duplicate_of, fold_key, workload_key, pull_request"
+    )
+    gate_values: tuple = ()
+    if gate is not None:
+        columns += ", triage_route, triage_state, gate_fingerprint, gate_record"
+        gate_values = (TRIAGE_ROUTE_WATCHER, TRIAGE_STATE_GATE_ALLOWED, gate.fingerprint, gate.record)
     try:
         with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=5.0)) as conn:
             with conn:
                 cursor = conn.execute(
-                    "INSERT INTO intercepted_events "
-                    "(cluster, namespace, workload, object_uid, object_kind, reason, message, severity, "
-                    "occurrences, notified, session_id, duplicate_of, fold_key, workload_key, pull_request) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    f"INSERT INTO intercepted_events ({columns}) VALUES ({', '.join('?' * (15 + len(gate_values)))})",
                     (
                         cluster,
                         namespace,
@@ -2543,6 +2556,7 @@ def record_intercepted_event(
                         fold_key,
                         workload_key,
                         pull_request,
+                        *gate_values,
                     ),
                 )
                 return cursor.lastrowid
@@ -7648,6 +7662,7 @@ def _inject_drift(
     payload: Dict[str, Any],
     background_tasks: BackgroundTasks,
     on_admit: Optional[Callable[["_AlertArgs"], Dict[str, Any]]] = None,
+    gate: Optional["_GateAdmission"] = None,
 ) -> Dict[str, Any]:
     """The `gitops-drift` half of `inject_message`.
 
@@ -7686,6 +7701,7 @@ def _inject_drift(
     cluster = payload.get("cluster") or os.environ.get("GKE_CLUSTER_NAME", "")
 
     allowed, suppressed_today = _claim_alert_quota(DRIFT_QUOTA_KEY)
+    alert_fields = (_drift_alert_message(summary), None, _drift_session_title(payload), _drift_alert_kind())
 
     event_row_id = record_intercepted_event(
         cluster=cluster,
@@ -7708,6 +7724,7 @@ def _inject_drift(
         occurrences=1,
         notified=allowed,
         session_id=session_id,
+        gate=gate.columns(alert_fields) if gate is not None and allowed else None,
     )
 
     if not allowed:
@@ -7725,7 +7742,7 @@ def _inject_drift(
             "suppressed_today": str(suppressed_today),
         }
 
-    alert = _AlertArgs(_drift_alert_message(summary), None, _drift_session_title(payload), _drift_alert_kind(), event_row_id)
+    alert = _AlertArgs(*alert_fields, event_row_id)
     if on_admit is not None:
         # The triage gate's; see _dispatch_inject.
         return on_admit(alert)
@@ -9074,23 +9091,30 @@ def _gate_post_alert(
     return outcome
 
 
-def _record_gate_pending(row_id: int, fingerprint: str, payload: Dict[str, Any], alert: "_AlertArgs") -> None:
-    """Mark a row allowed by the gate before its alert is posted. Raises on failure.
+class _GateColumns(NamedTuple):
+    """The triage gate's columns on a row it admits, written with the row (`record_intercepted_event`)."""
 
-    From here a retry is told to come back (_GateInFlight) rather than folded,
-    and the expiry sweep hands the row on even if the call dies before it
-    answers: a row whose release failed still gets a triage. The alert is kept
-    beside it, so a hand-off of a row with no answer can post it: no answer
-    means the call never finished the post (`_hand_gate_row_to_legacy`).
-    """
-    record = {"answer": None, "payload": payload, "notice": None, "alert": list(alert[:4])}
-    with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=LEDGER_WRITE_TIMEOUT_S)) as conn:
-        with conn:
-            conn.execute(
-                "UPDATE intercepted_events SET triage_route = ?, triage_state = ?, gate_fingerprint = ?, gate_record = ? "
-                "WHERE id = ?",
-                (TRIAGE_ROUTE_WATCHER, TRIAGE_STATE_GATE_ALLOWED, fingerprint, json.dumps(record), int(row_id)),
-            )
+    fingerprint: str
+    record: str
+
+
+class _GateAdmission(NamedTuple):
+    """What the triage gate hands the inject path, so the row it admits is written allowed."""
+
+    fingerprint: str
+    payload: Dict[str, Any]
+
+    def columns(self, alert: tuple) -> _GateColumns:
+        """The row's gate columns, with its alert (`_AlertArgs` fields, no row id) as the pending record.
+
+        From the row's first write a retry is told to come back (_GateInFlight)
+        rather than folded, and the expiry sweep hands the row on even if the
+        call dies before it answers. The alert is kept beside it, so a hand-off
+        of a row with no answer can post it: no answer means the call never
+        finished the post (`_hand_gate_row_to_legacy`).
+        """
+        record = {"answer": None, "payload": self.payload, "notice": None, "alert": list(alert[:4])}
+        return _GateColumns(self.fingerprint, json.dumps(record))
 
 
 def _record_gate_allow(
@@ -9295,6 +9319,7 @@ def triage_gate(
         return replayed
 
     admitted: list["_AlertArgs"] = []
+    admission = _GateAdmission(fingerprint, payload)
 
     def on_admit(alert: "_AlertArgs") -> Dict[str, Any]:
         admitted.append(alert)
@@ -9302,12 +9327,13 @@ def triage_gate(
 
     try:
         if kind == INJECT_KIND_DRIFT:
-            gated = _inject_drift(session_id, payload, background_tasks, on_admit=on_admit)
+            gated = _inject_drift(session_id, payload, background_tasks, on_admit=on_admit, gate=admission)
         else:
             # The gate's caller reads "filtered" (TRIAGE_GATE_DECISIONS), so the
             # event path answers it as it would a watcher that claimed it.
             gated = _dispatch_inject(
                 session_id, payload, background_tasks, x_watcher_features + ",policy-filtered", on_admit=on_admit,
+                gate=admission,
             )
     except HTTPException:
         raise
@@ -9335,7 +9361,6 @@ def triage_gate(
     try:
         if not row_id:
             raise RuntimeError("the admitted event has no ledger row")
-        _record_gate_pending(row_id, fingerprint, payload, alert)
         outcome = _gate_post_alert(session_id, alert, deadline, background_tasks)
         answer["ledger_row_id"] = str(row_id)
         answer["alert"] = {"status": outcome.status, "gateway_held": outcome.gateway_held, "thread_id": outcome.thread_id}
@@ -9417,12 +9442,14 @@ def _dispatch_inject(
     background_tasks: BackgroundTasks,
     x_watcher_features: str,
     on_admit: Optional[Callable[["_AlertArgs"], Dict[str, Any]]] = None,
+    gate: Optional["_GateAdmission"] = None,
 ) -> Dict[str, Any]:
     """The kind dispatch and the event path of `inject_message`, on its parsed payload.
 
     ``on_admit`` is the triage gate's (`triage_gate`): given, an admitted event's
     alert is handed to it, and its answer returned, in place of the background
-    post and triage start. Every other answer is the same either way.
+    post and triage start. Every other answer is the same either way. ``gate``
+    is the gate's too: an admitted event's row is written allowed by it.
     """
     if payload.get("kind") == INJECT_KIND_DRIFT:
         return _inject_drift(session_id, payload, background_tasks)
@@ -9521,6 +9548,7 @@ def _dispatch_inject(
         # recap report a suppressed event as a number rather than lose it. A
         # cap-dropped alert is written here too: it is the case the recap most
         # needs to show, since nothing about it reaches chat at all.
+        notified = not (suppressed or quota_denied or anchor_id is not None)
         event_row_id = record_intercepted_event(
             cluster=event_cluster,
             namespace=namespace,
@@ -9531,12 +9559,18 @@ def _dispatch_inject(
             message=clean_msg,
             severity=severity_label,
             occurrences=count,
-            notified=not (suppressed or quota_denied or anchor_id is not None),
+            notified=notified,
             session_id=session_id,
             duplicate_of=anchor_id,
             fold_key=fold_key,
             workload_key=workload_key,
             pull_request=held_for.url if held_for is not None else "",
+            # A notified row is the one admitted: every other answer below is
+            # for a row written with notified 0.
+            gate=gate.columns(
+                _event_alert_fields(severity_emoji, severity_label, clean_reason, namespace, clean_name, clean_msg,
+                                    event_cluster, event_reason, message)
+            ) if gate is not None and notified else None,
         )
 
     if held_for is not None:
@@ -9617,22 +9651,12 @@ def _dispatch_inject(
         )
         return {"status": "suppressed", "severity": severity_label, "suppressed_today": str(suppressed_today)}
 
-    # Construct a pretty notification alert. Standard markdown, not Slack
-    # mrkdwn: SlackAdapter.format_message runs over everything on its way out,
-    # and it reads a single `*...*` as ITALIC. A label written `*Critical:*`
-    # therefore arrives italic, which is the opposite of the emphasis intended.
-    # `**Critical:**` is what becomes bold. (`_..._` is italic in both, so the
-    # second line needs no change.)
-    alert_msg = (
-        f"{severity_emoji} **{severity_label}:** {clean_reason} `{namespace}/{clean_name}` — {clean_msg}\n"
-        f"🌱 _Digging down to the root cause..._"
-    )
-
+    # Construct a pretty notification alert (_event_alert_fields).
     alert = _AlertArgs(
-        alert_msg,
-        _slack_alert_message(clean_name, event_cluster, event_reason, message),
-        _alert_session_title(clean_name, event_cluster, event_reason, message),
-        "",
+        *_event_alert_fields(
+            severity_emoji, severity_label, clean_reason, namespace, clean_name, clean_msg,
+            event_cluster, event_reason, message,
+        ),
         event_row_id,
     )
     if on_admit is not None:
@@ -9650,6 +9674,30 @@ def _dispatch_inject(
     )
 
     return {"status": "injected", "features": INJECT_RESPONSE_FEATURES}
+
+
+def _event_alert_fields(
+    severity_emoji: str, severity_label: str, clean_reason: str, namespace: str, clean_name: str, clean_msg: str,
+    event_cluster: str, event_reason: str, message: str,
+) -> tuple[str, Optional[str], str, str]:
+    """An event's alert, the `_AlertArgs` fields but its row id.
+
+    Standard markdown, not Slack mrkdwn: SlackAdapter.format_message runs over
+    everything on its way out, and it reads a single `*...*` as ITALIC. A
+    label written `*Critical:*` therefore arrives italic, which is the opposite
+    of the emphasis intended. `**Critical:**` is what becomes bold. (`_..._` is
+    italic in both, so the second line needs no change.)
+    """
+    alert_msg = (
+        f"{severity_emoji} **{severity_label}:** {clean_reason} `{namespace}/{clean_name}` — {clean_msg}\n"
+        f"🌱 _Digging down to the root cause..._"
+    )
+    return (
+        alert_msg,
+        _slack_alert_message(clean_name, event_cluster, event_reason, message),
+        _alert_session_title(clean_name, event_cluster, event_reason, message),
+        "",
+    )
 
 
 def _hhmm_utc(stamp: Any) -> str:

@@ -17463,15 +17463,6 @@ class TestUnfiledTriageAutoRetry(unittest.TestCase):
         arm_check_retry.assert_called_once_with(start1)
 
 
-if __name__ == "__main__":
-    # Clean up temp database file on exit
-    try:
-        unittest.main()
-    finally:
-        if os.path.exists(temp_db_path):
-            os.remove(temp_db_path)
-
-
 class TestTriageGate(unittest.TestCase):
     """`POST /v1/triage-gate` and its row routes (#6572).
 
@@ -17718,14 +17709,13 @@ class TestTriageGate(unittest.TestCase):
 
     def _pending_row(self, payload):
         session_id = f"k8s-evt-{uuid.uuid4().hex[:8]}"
-        row = session_kv_server.record_intercepted_event(
+        admission = session_kv_server._GateAdmission(session_kv_server._gate_fingerprint(payload), payload)
+        return session_kv_server.record_intercepted_event(
             cluster="c1", namespace="prod", workload=payload["name"], object_uid=payload["uid"],
             object_kind="Deployment", reason=payload["reason"], message="m", severity="Warning",
             occurrences=1, notified=True, session_id=session_id, fold_key=payload["name"],
+            gate=admission.columns(("the alert", None, "title", "")),
         )
-        alert = session_kv_server._AlertArgs("the alert", None, "title", "", row)
-        session_kv_server._record_gate_pending(row, session_kv_server._gate_fingerprint(payload), payload, alert)
-        return row
 
     def test_a_retry_while_the_call_is_still_posting_is_told_to_come_back(self):
         payload = self._event()
@@ -17779,6 +17769,79 @@ class TestTriageGate(unittest.TestCase):
             row = conn.execute("SELECT MAX(id) FROM intercepted_events WHERE workload = 'one-write-svc'").fetchone()[0]
         route, state, _, fold_key, _ = self._row(row)
         self.assertEqual((state, fold_key), (session_kv_server.TRIAGE_STATE_ABORTED, ""))
+
+    def test_a_row_whose_release_fails_is_still_one_the_sweep_finds(self):
+        # The row is written allowed by the gate, so a failure after it, with the
+        # release failing too, leaves it gate-allowed: a retry is told to come
+        # back rather than folded, and the expiry sweep posts and starts it.
+        payload = self._event(name="release-fails-svc")
+        with patch.object(session_kv_server, "_gate_post_alert", side_effect=RuntimeError("boom")), \
+                patch.object(session_kv_server, "abandon_gate_row"):
+            resp = self._gate(payload)
+        self.assertEqual(resp.status_code, 503)
+        with closing_db() as conn:
+            row = conn.execute("SELECT MAX(id) FROM intercepted_events WHERE workload = 'release-fails-svc'").fetchone()[0]
+            record = json.loads(conn.execute("SELECT gate_record FROM intercepted_events WHERE id = ?", (row,)).fetchone()[0])
+        route, state, _, fold_key, _ = self._row(row)
+        self.assertEqual((route, state, fold_key), ("watcher", session_kv_server.TRIAGE_STATE_GATE_ALLOWED, "release-fails-svc"))
+        self.assertIsNone(record["answer"])
+        self.assertTrue(record["alert"][0])
+        retry = self._gate(payload)
+        self.assertEqual((retry.status_code, retry.json()["detail"]), (503, {"reason": "deciding"}))
+
+    def test_an_admitted_row_is_written_allowed_in_its_one_insert(self):
+        # No write between the row and its gate state: the row's first write
+        # already carries the route, state, fingerprint and pending record.
+        statements = []
+        real_connect = sqlite3.connect
+
+        def connect(*args, **kwargs):
+            conn = real_connect(*args, **kwargs)
+            conn.set_trace_callback(statements.append)
+            return conn
+
+        payload = self._event(name="one-insert-svc")
+        with patch.object(session_kv_server, "_gate_post_alert", side_effect=RuntimeError("boom")), \
+                patch.object(session_kv_server.sqlite3, "connect", side_effect=connect):
+            self._gate(payload)
+        inserts = [q for q in statements if q.lstrip().upper().startswith("INSERT INTO INTERCEPTED_EVENTS")]
+        self.assertEqual(len(inserts), 1, inserts)
+        self.assertIn("triage_state", inserts[0])
+        self.assertIn(session_kv_server.TRIAGE_STATE_GATE_ALLOWED, inserts[0])
+        updates = [q for q in statements if q.lstrip().upper().startswith("UPDATE INTERCEPTED_EVENTS") and "gate_fingerprint" in q]
+        self.assertEqual(updates, [])
+
+    def test_the_inject_routes_row_is_written_as_before(self):
+        # The gate's columns ride only on the gate's own rows: /inject's INSERT
+        # names main's fifteen columns, and its row keeps the gate columns'
+        # defaults, for an event and for a drift record.
+        before_columns = (
+            "INSERT INTO intercepted_events (cluster, namespace, workload, object_uid, object_kind, reason, message, "
+            "severity, occurrences, notified, session_id, duplicate_of, fold_key, workload_key, pull_request) VALUES ("
+        )
+        real_connect = sqlite3.connect
+        for label, payload in (("event", self._event(name="inject-as-before")), ("drift", self._drift(insert_id="inject-as-before"))):
+            statements = []
+
+            def connect(*args, **kwargs):
+                conn = real_connect(*args, **kwargs)
+                conn.set_trace_callback(statements.append)
+                return conn
+
+            with self.subTest(path=label), \
+                    patch.object(session_kv_server, "trigger_agent_troubleshooter"), \
+                    patch.object(session_kv_server.sqlite3, "connect", side_effect=connect):
+                resp = self.client.post(f"/sessions/k8s-evt-{uuid.uuid4().hex[:8]}/inject", json={"message": json.dumps(payload)})
+                self.assertEqual(resp.status_code, 200)
+                inserts = [q for q in statements if q.lstrip().upper().startswith("INSERT INTO INTERCEPTED_EVENTS")]
+                self.assertEqual(len(inserts), 1, inserts)
+                self.assertTrue(inserts[0].startswith(before_columns), inserts[0])
+                with closing_db() as conn:
+                    gate_columns = conn.execute(
+                        "SELECT triage_route, triage_state, gate_fingerprint, gate_record, notified FROM intercepted_events "
+                        "WHERE id = (SELECT MAX(id) FROM intercepted_events)"
+                    ).fetchone()
+                self.assertEqual(gate_columns, ("", "", "", "", 1))
 
     def test_a_legacy_hand_off_that_raises_releases_the_row(self):
         payload = self._event(name="legacy-raise-svc")
@@ -17988,3 +18051,22 @@ class TestTheGatesBoundedSend(unittest.TestCase):
         sleep.assert_not_called()
         self.assertEqual(run.call_args.kwargs["timeout"], 5.0)
         self.assertIn("--timeout", run.call_args.args[0])
+
+
+class TestTheModuleRunsWhole(unittest.TestCase):
+    """A direct `python3 test_session_kv_server.py` run reaches every test class."""
+
+    def test_the_main_block_is_the_last_statement(self) -> None:
+        import ast
+        tree = ast.parse(Path(__file__).read_text())
+        mains = [i for i, node in enumerate(tree.body) if isinstance(node, ast.If) and "__main__" in ast.unparse(node.test)]
+        self.assertEqual([len(tree.body) - 1], mains, "a class below the __main__ block never runs when the file is run directly")
+
+
+if __name__ == "__main__":
+    # Clean up temp database file on exit
+    try:
+        unittest.main()
+    finally:
+        if os.path.exists(temp_db_path):
+            os.remove(temp_db_path)
