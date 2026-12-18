@@ -226,7 +226,7 @@ own lane and no roster file: a validated-capabilities case is an ordinary case u
 whose `task.yaml` carries the bare line `suite: validated-capabilities`, and that line is its registration.
 `EVAL_TIER=validated-capabilities` in `hack/ci-eval-pr.sh` runs every such case and nothing else, in case-id
 order (a section other than 1 is the bare line `suite_part: N`, and `EVAL_VALIDATED_CAPABILITIES_PART=N`
-runs one section; the lane's six Prow periodics each run every section, on a Saturday cron with a
+runs one section; the lane's twelve Prow periodics each run every section, on a Saturday cron with a
 Sunday backup and on Rerun from Deck),
 and no pull request and no nightly runs a case carrying the line. The lane greps for the two lines,
 so `scripts/validate_bench_cases.py` refuses any other spelling of them (a quoted value, a trailing

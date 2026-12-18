@@ -6004,6 +6004,9 @@ unit_cost_hint() {
     # write (build 2099607409826729984); the crashloop triage takes the
     # incumbent autoops hint (same watcher and card waits) until it passes.
     ai-security-planted-model-audit | ai-security-manual-names-reconciler) echo 1450 ;;
+    # The AI security audit over the same prebuilt/ai-model-defects stack with
+    # its public-endpoint plant on. Unmeasured: priced as the case above.
+    ai-security-public-model-endpoint) echo 1450 ;;
     # Not measured yet: the same stream and stack shape as the case above, so
     # it takes that case's hint until its nightly record says otherwise.
     fleet-audit-clean-close-reads-clean) echo 1450 ;;

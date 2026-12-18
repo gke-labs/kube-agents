@@ -202,6 +202,19 @@ Not each line carries the `correlationId`. The places in the code that write `ta
 The source test of each part (`taskkeys_test.go` in `a2a/worker-adapter`, `a2a/dispatch` and
 `a2a/gateway`) holds these lines as closed lists, and it is the home of the single lines.
 
+The source test of the gateway also names functions that work on one task: they delegate for it,
+start, steer, cancel, stop, heal or wake it, or write a notice on its line in the chat. Each line
+of a named function carries the task id, but for 2 lines, which are a closed list: the refusal of
+a session turn before the gateway records or publishes its task, and the record write after the
+heal of the tasks that a stop cancelled, which is for each of them. The test holds 12 lines of
+other functions by name, each with no `task` and its reason. 2 lines refuse a turn before a task
+exists for it. 3 lines are a board press of a chat adapter, which is for each task of its row;
+the ids are under `tasks`. 7 lines of the relay are for a batch of events of one conversation,
+which can hold events of more than one task; they carry `session`. The counts are of `main` at
+`270229406` and the change that added these lists. The named functions and the 12 lines are the
+ones that a read of the gateway's lines about a task found; the test does not hold a line of
+another function.
+
 A line of the adapter for a dispatch message that it cannot decode or refuses as malformed, and a
 line of the dispatcher for a delivery off a non-submission subject, or for an accept, a renewal or
 a stop record that it cannot parse, is not for a task and has no `task`. The adapter's model
