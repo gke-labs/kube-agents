@@ -531,8 +531,10 @@ type Gateway struct {
 	// the server stored it: time.Now, unless a test skews it.
 	claimClock func() time.Time
 	// scheduledKVHook, when a test sets it, runs before each scheduled
-	// record or thread operation, with the bucket's name: a slow store.
-	scheduledKVHook func(bucket string)
+	// record or thread operation, with the context the store works in and
+	// the bucket's name: a slow store, a read held until the store's time
+	// ends, or a look at the time a store has.
+	scheduledKVHook func(ctx context.Context, bucket string)
 	// reportIncidents keeps each posted report against the thread it
 	// landed in, for a reply there to be answered with it
 	// (schedule_threads.go); nil keeps nothing.
