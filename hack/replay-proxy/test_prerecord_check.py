@@ -395,7 +395,7 @@ def leftover_daemonset(cluster):
 
 
 class EnforceTest(unittest.TestCase):
-    """--checks and --enforce (I-871): the re-record enforces six checks and reports two."""
+    """--checks and --enforce (I-871): the re-record enforces seven checks and reports IAM."""
 
     def test_a_finding_in_a_check_that_is_not_enforced_is_advisory(self):
         code, c = check_with(leftover_daemonset(Cluster()), "--enforce", "check_answer_path")

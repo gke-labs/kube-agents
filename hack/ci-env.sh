@@ -594,14 +594,15 @@ readonly REPLAY_PRERECORD_REPORT="replay-prerecord-check.json"
 # mutating webhook (rewrites LiteLLM's or the proxy's pods in fields the
 # answer-path check doesn't compare), kube-dns and the Cloud DNS zones (can
 # redirect the in-cluster name the proxy reaches LiteLLM by, over plain HTTP),
-# the agent namespace and host-reaching pods (sit beside or under the proxy's
-# traffic and process), and the answer path itself. Before it claims it runs
-# the two that can't, report-only (replay_preclaim_check,
-# hack/ci-replay-preclaim-check.sh): a DaemonSet reaches the node only through
-# what check_host_pods reads, and an IAM grant is reach during the run, the live
-# tampering the check never defended against, not state on the answer path.
-readonly REPLAY_PRECLAIM_CHECKS="check_daemonsets,check_iam"
-readonly REPLAY_RERECORD_POSTDEPLOY_CHECKS="check_webhooks,check_kube_dns,check_namespace,check_host_pods,check_dns_zones,check_answer_path"
+# the agent namespace, host-reaching pods and DaemonSets (sit beside or under
+# the proxy's traffic and process; a DaemonSet that matches no node yet has no
+# pod for check_host_pods to read, but gets one on the next node), and the
+# answer path itself. Before it claims it runs the one that can't, report-only
+# (replay_preclaim_check, hack/ci-replay-preclaim-check.sh): an IAM grant is
+# reach during the run, the live tampering the check never defended against,
+# not state on the answer path.
+readonly REPLAY_PRECLAIM_CHECKS="check_iam"
+readonly REPLAY_RERECORD_POSTDEPLOY_CHECKS="check_webhooks,check_kube_dns,check_namespace,check_daemonsets,check_host_pods,check_dns_zones,check_answer_path"
 readonly REPLAY_PRECLAIM_REPORT="replay-preclaim-check.json"
 # A pool project's check takes about half a minute; the cap keeps a hung read
 # off the shard's critical path.
@@ -1865,7 +1866,7 @@ _replay_lane_commit_source() {
 # fails the run.
 _replay_prerecord_check() {
   local namespace="$1" artifact_dir="$2" code=0 out bound=() scope=()
-  # The re-record ran the other two before it claimed (replay_preclaim_check).
+  # The re-record ran the IAM check before it claimed (replay_preclaim_check).
   [ "${EVAL_REPLAY_RERECORD:-false}" != "true" ] || scope=(--checks "${REPLAY_RERECORD_POSTDEPLOY_CHECKS}")
   # The answer-path check reads the release with helm, and the script that runs
   # this (hack/ci-eval-pr.sh) puts no helm on PATH: ci-deploy.sh's ensure_helm

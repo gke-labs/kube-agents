@@ -2697,7 +2697,7 @@ class JobKindsAgreeTest(unittest.TestCase):
 
 
 class PrerecordScopeTest(_LifecycleBase):
-    """I-871: the re-record enforces six checks after its deploy, and runs the other two before it claims."""
+    """I-871: the re-record enforces seven checks after its deploy, and runs IAM before it claims."""
 
     def _call(self, body, **overrides):
         self.artifacts.mkdir(parents=True, exist_ok=True)
@@ -2706,13 +2706,13 @@ class PrerecordScopeTest(_LifecycleBase):
         argv = calls.read_text().split() if calls.exists() else []
         return proc, dict(zip(argv[::2], argv[1::2])), argv
 
-    def test_the_re_record_enforces_the_six_that_reach_the_answer_path_after_its_deploy(self):
+    def test_the_re_record_enforces_the_seven_that_reach_the_answer_path_after_its_deploy(self):
         proc, flags, _ = self._call('rc=0; _replay_prerecord_check kubeagents-system "$ARTIFACTS" || rc=$?',
                                     EVAL_REPLAY_RERECORD="true")
         self.assertIn("rc=0", proc.stdout, proc.stderr)
         self.assertEqual(flags["--checks"].split(","), [
-            "check_webhooks", "check_kube_dns", "check_namespace", "check_host_pods", "check_dns_zones",
-            "check_answer_path"])
+            "check_webhooks", "check_kube_dns", "check_namespace", "check_daemonsets", "check_host_pods",
+            "check_dns_zones", "check_answer_path"])
         self.assertNotIn("--enforce", flags, "every check it runs counts")
 
     def test_the_nightly_runs_every_check_as_before(self):
@@ -2721,11 +2721,11 @@ class PrerecordScopeTest(_LifecycleBase):
         self.assertNotIn("--checks", argv)
         self.assertNotIn("--enforce", argv)
 
-    def test_the_pre_claim_check_runs_the_other_two_report_only(self):
+    def test_the_pre_claim_check_runs_iam_report_only(self):
         proc, flags, _ = self._call('rc=0; replay_preclaim_check kubeagents-system "$ARTIFACTS" || rc=$?',
                                     EVAL_REPLAY_RERECORD="true")
         self.assertIn("rc=0", proc.stdout, proc.stderr)
-        self.assertEqual(flags["--checks"].split(","), ["check_daemonsets", "check_iam"])
+        self.assertEqual(flags["--checks"].split(","), ["check_iam"])
         self.assertEqual(flags["--enforce"], "none")
         self.assertTrue(flags["--report"].endswith("/replay-preclaim-check.json"))
         self.assertEqual(flags["--context"], "gke_p_us-central1_platform-agent-host")
@@ -2747,8 +2747,8 @@ class PrerecordScopeTest(_LifecycleBase):
         before = re.search(r'^readonly REPLAY_PRECLAIM_CHECKS="([^"]+)"', text, re.MULTILINE).group(1).split(",")
         after = re.search(r'^readonly REPLAY_RERECORD_POSTDEPLOY_CHECKS="([^"]+)"', text, re.MULTILINE).group(1).split(",")
         self.assertEqual(sorted(before + after), sorted(prerecord_check.CHECK_NAMES), "each check runs once")
-        # Every check that can reach the proxy's traffic or process is enforced after the deploy.
-        self.assertLessEqual({"check_webhooks", "check_namespace", "check_host_pods", "check_answer_path"}, set(after))
+        # Only IAM, reach during the run rather than state on the answer path, is report-only.
+        self.assertEqual(before, ["check_iam"])
 
 if __name__ == "__main__":
     unittest.main()
