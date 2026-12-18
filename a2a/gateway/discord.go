@@ -14,6 +14,9 @@ const (
 	// discordBackend names the backend in authority blocks and config, the
 	// way gchatBackend does for Google Chat.
 	discordBackend = "discord"
+	// discordKeyPrefix starts every Discord conversation key
+	// (conversationID).
+	discordKeyPrefix = "discord:"
 
 	// threadAutoArchiveMinutes is Discord's 24h auto-archive tier; an
 	// archived thread reopens on the next message, so sessions survive it.

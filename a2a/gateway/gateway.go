@@ -4679,6 +4679,13 @@ func (g *Gateway) startTask(ctx context.Context, rec *SessionRecord, msg Inbound
 		// A structured confirm action only: free text never sets it.
 		ChangeRequested: msg.Intent == IntentConfirm,
 	})
+	// A group chat conversation takes its title from the first ask that
+	// started a task, once the submission is on the bus: a turn refused on
+	// the way (by the router, a tier, the cap or a failed mint) titles
+	// nothing. A click's text is a button's, not an ask.
+	if taskID != "" && !msg.Click {
+		titleChatConversation(rec, backend, msg.Text)
+	}
 	return taskID
 }
 

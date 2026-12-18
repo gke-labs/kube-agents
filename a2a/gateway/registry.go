@@ -187,6 +187,13 @@ type SessionRecord struct {
 	// on a console conversation opened without a verified login, which the
 	// read route lists to nobody.
 	Owner *TaskRequester `json:"owner,omitempty"`
+	// Title is a group chat conversation's title (#10221): its first ask that
+	// started a task, through conversationTitle, written once and never
+	// changed (titleChatConversation). Empty on a DM, on a console, trigger
+	// or door conversation, and on one whose asks so far sanitized to
+	// nothing. The console read route's chats op lists it; the record
+	// already keeps the ask itself (TaskRef.Request) for longer.
+	Title string `json:"title,omitempty"`
 	// SessionAuthors is everyone whose text was published to the
 	// incarnation SessionAuthorsFor names: each turn's requester and each
 	// steer author, stored as TaskRequester (hashed, never the id),
