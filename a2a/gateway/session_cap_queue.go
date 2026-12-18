@@ -401,14 +401,25 @@ func (g *Gateway) capKeepOrGiveUp(w *capWaiter, after *[]func()) bool {
 	// waiter behind it that expires (expireCapWaiters); the give-up post
 	// tells the person to send again and names what was dropped.
 	dropped := len(w.followUps)
+	droppedMsgs := w.followUps
 	w.followUps = nil
 	g.log.Warn("session cap: queued turn waited out its bound", "conversation", w.key, "waited", time.Since(w.parkedAt).Round(time.Second), "droppedFollowUps", dropped)
 	*after = append(*after, func() {
 		g.post(w.key, sessionQueueGaveUp(dropped))
 		g.closeCapNotice(w, sessionQueuedGaveUp)
+		// The retry in flight is the waiter's own frame, ended as its
+		// turn returns; its follow-ups are dropped here.
+		g.endHeldConsoleTurns(droppedMsgs...)
 		g.kickCapQueue()
 	})
 	return false
+}
+
+// capStoppedNow reports whether the stop has refused the line.
+func (g *Gateway) capStoppedNow() bool {
+	g.capMu.Lock()
+	defer g.capMu.Unlock()
+	return g.capStopped
 }
 
 // capPark parks msg for key at the back of the line, or reports false with
@@ -539,7 +550,12 @@ func (g *Gateway) replayFollowUps(msg InboundMessage) {
 	followUps := g.capAdmitted[msg.capRetry]
 	delete(g.capAdmitted, msg.capRetry)
 	g.capMu.Unlock()
-	if len(followUps) == 0 || g.runCtx.Err() != nil {
+	if len(followUps) == 0 {
+		return
+	}
+	if g.runCtx.Err() != nil {
+		// The gateway is stopping: they won't run, and their turns end.
+		g.endHeldConsoleTurns(followUps...)
 		return
 	}
 	g.log.Info("session cap: replaying a started turn's follow-ups", "conversation", msg.Conversation, "followUps", len(followUps))
@@ -609,7 +625,7 @@ func (g *Gateway) capRetryDone(msg InboundMessage) {
 // line since it was put on the inbox (a stop ahead of it on the inbox) is
 // dropped here: the turn it carries was taken out of the line, and must not
 // start, or park again, as a fresh one.
-func (g *Gateway) routeParked(rec *SessionRecord, msg InboundMessage, backend string, stopping bool) bool {
+func (g *Gateway) routeParked(rec *SessionRecord, msg InboundMessage, backend string, stopping bool, turn *consoleTurnEnd) bool {
 	if g.spawner == nil {
 		return false
 	}
@@ -618,6 +634,10 @@ func (g *Gateway) routeParked(rec *SessionRecord, msg InboundMessage, backend st
 	if msg.capRetry != 0 && (w == nil || msg.capRetry != w.retry) {
 		g.capMu.Unlock()
 		g.log.Info("session cap: dropped a queued turn's retry: it has left the line", "conversation", rec.Key, "try", msg.capRetry)
+		// Its turn was ended where it left the line.
+		if turn != nil {
+			turn.parked = true
+		}
 		return true
 	}
 	if w == nil || msg.capRetry != 0 || (stopping && msg.TaskID != "") {
@@ -640,6 +660,7 @@ func (g *Gateway) routeParked(rec *SessionRecord, msg InboundMessage, backend st
 		if !g.closeCapNotice(w, sessionQueuedStopped) {
 			g.post(rec.Key, sessionQueueStoppedNotice)
 		}
+		g.endHeldConsoleTurns(append([]InboundMessage{w.msg}, w.followUps...)...)
 		g.kickCapQueue()
 	case msg.Intent == "" && chattext.IsStatusQuery(msg.Text, false):
 		g.capMu.Unlock()
@@ -652,6 +673,9 @@ func (g *Gateway) routeParked(rec *SessionRecord, msg InboundMessage, backend st
 		w.followUps = append(w.followUps, msg)
 		g.capMu.Unlock()
 		g.observeTurnQueued(rec.Key)
+		if turn != nil {
+			turn.parked = true
+		}
 	}
 	return true
 }
@@ -687,6 +711,7 @@ func (g *Gateway) expireCapWaiters(ctx context.Context) {
 		g.log.Warn("session cap: queued turn waited out its bound", "conversation", w.key, "waited", time.Since(w.parkedAt).Round(time.Second))
 		g.post(w.key, sessionQueueGaveUp(len(w.followUps)))
 		g.closeCapNotice(w, sessionQueuedGaveUp)
+		g.endHeldConsoleTurns(append([]InboundMessage{w.msg}, w.followUps...)...)
 	}
 }
 
@@ -722,8 +747,10 @@ func (g *Gateway) refuseParkedAtStop() {
 	g.capStopped = true
 	line := g.capQueue
 	g.capQueue = nil
-	for _, w := range line {
+	held := make([][]InboundMessage, len(line))
+	for i, w := range line {
 		w.closed.Store(true)
+		held[i] = append([]InboundMessage{w.msg}, w.followUps...)
 	}
 	g.capMu.Unlock()
 	if len(line) == 0 {
@@ -733,9 +760,10 @@ func (g *Gateway) refuseParkedAtStop() {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		for _, w := range line {
+		for i, w := range line {
 			g.closeCapNotice(w, sessionQueuedRestart)
 			g.post(w.key, sessionQueueRestartNotice)
+			g.endHeldConsoleTurns(held[i]...)
 		}
 	}()
 	select {

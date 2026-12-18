@@ -1210,7 +1210,9 @@ func (g *Gateway) refuseAtSessionCap(ctx context.Context, rec *SessionRecord, re
 		// A waiter is answered by capKeepOrGiveUp either way: kept, or
 		// out of the line with its own give-up post.
 		if own, _ := g.capDecision(rec.Key, false); own != nil {
-			g.capKeepOrGiveUp(own, &after)
+			if g.capKeepOrGiveUp(own, &after) {
+				markConsoleTurnParked(ctx)
+			}
 			return true
 		}
 		notices = append(notices, capNotice{rec.Key, "⚠️ not started: other conversations were starting session workers and this one waited too long — try again in a moment"})
@@ -1231,7 +1233,9 @@ func (g *Gateway) refuseAtSessionCap(ctx context.Context, rec *SessionRecord, re
 		// is misbehaving; say so instead of dropping the turn silently.
 		g.log.Error("session cap: live count failed", "conversation", rec.Key, "err", err)
 		if own != nil {
-			g.capKeepOrGiveUp(own, &after)
+			if g.capKeepOrGiveUp(own, &after) {
+				markConsoleTurnParked(ctx)
+			}
 			return true
 		}
 		notices = append(notices, capNotice{rec.Key, "⚠️ not started: can't count the running session workers right now — try again in a moment"})
@@ -1275,12 +1279,20 @@ func (g *Gateway) refuseAtSessionCap(ctx context.Context, rec *SessionRecord, re
 		return false
 	}
 	live -= evicted
+	// A retry whose waiter the stop already took out of the line was ended
+	// there (refuseParkedAtStop); its own turn isn't ended again.
+	if parkable && parked.capRetry != 0 && own == nil && g.capStoppedNow() {
+		markConsoleTurnParked(ctx)
+	}
 	switch {
 	case own != nil:
 		// Kept, or out of the line with its own give-up post.
-		g.capKeepOrGiveUp(own, &after)
+		if g.capKeepOrGiveUp(own, &after) {
+			markConsoleTurnParked(ctx)
+		}
 		return true
 	case parkable && g.capPark(rec.Key, parked, &after):
+		markConsoleTurnParked(ctx)
 		// An option click that waits in the line goes on as a turn once a
 		// slot frees, so the adapter hears it now. Each refusal of this
 		// check leaves the word to the turn's end, which says that the

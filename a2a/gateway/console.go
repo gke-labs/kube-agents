@@ -113,9 +113,18 @@ const (
 
 	// consoleFrameKindResult marks a frame carrying a task's terminal: its
 	// answer, or the failed, canceled or rejected notice. A notice about a
-	// turn (the placeholder, a refusal, a status answer) carries no kind, so
-	// a client waiting on a turn can tell the two apart.
+	// turn (the placeholder, a status answer) carries no kind, so a client
+	// waiting on a turn can tell the two apart.
 	consoleFrameKindResult = "result"
+	// consoleFrameKindRefused marks the notice for a frame the gateway
+	// refused, naming that frame (InReplyTo, #9982): the frame's turn ends
+	// there, with no task and no result frame to wait for.
+	consoleFrameKindRefused = "refused"
+	// consoleFrameKindNotice marks the end of a frame's turn that started no
+	// task (a stop, a status ask, a command, a steer), naming that frame
+	// (InReplyTo, #9982). It carries no text: the turn's answer is the
+	// notice the gateway posted before it.
+	consoleFrameKindNotice = "notice"
 	// consoleFrameKindNotify marks a frame carrying a chat.notify post aimed
 	// at the conversation (a kanban card's report), as distinct from a
 	// notice about a turn and from a task's terminal.
@@ -545,7 +554,7 @@ func (a *ConsoleAdapter) Run(ctx context.Context, handler func(InboundMessage)) 
 			// Best effort; the frame was already refused. Its notice goes to
 			// .out and to the refused frame's own reply subject, not the
 			// conversation's current one, which is another turn's.
-			_, _ = a.PostRefusal(msg.Conversation, notice, msg.ConsoleReplySubject)
+			_, _ = a.PostRefusal(msg.Conversation, notice, msg.ConsoleReplySubject, msg.MessageID)
 		}
 		if ok {
 			handler(msg)
@@ -861,13 +870,18 @@ func (a *ConsoleAdapter) mintID() string {
 // reply subject, which belongs to another turn (its owner's, on an owned
 // conversation). So the sender sees why, and the owner's stream doesn't
 // carry someone else's refusals.
-func (a *ConsoleAdapter) PostRefusal(conversation, text, replySubject string) (string, error) {
+func (a *ConsoleAdapter) PostRefusal(conversation, text, replySubject, inReplyTo string) (string, error) {
 	token, ok := consoleConversationToken(conversation)
 	if !ok {
 		return "", fmt.Errorf("console adapter: malformed conversation id %q", conversation)
 	}
 	id := a.mintID()
-	data, err := json.Marshal(ConsoleOutFrame{MessageID: id, Text: text})
+	// .out's copy names no frame: anyone with the conversation's token can
+	// send a frame with any id, the owner's included, and have it refused,
+	// so a frame there naming an id would let them end the owner's turn for
+	// a client reading .out. The frame's own reply subject, which only its
+	// sender reads, gets the id.
+	data, err := json.Marshal(ConsoleOutFrame{MessageID: id, Text: text, Kind: consoleFrameKindRefused})
 	if err != nil {
 		return "", err
 	}
@@ -875,11 +889,39 @@ func (a *ConsoleAdapter) PostRefusal(conversation, text, replySubject string) (s
 		return "", err
 	}
 	if lib.ValidConsoleTurnReplySubject(replySubject) {
-		if err := a.nc.Publish(replySubject, data); err != nil {
+		named, err := json.Marshal(ConsoleOutFrame{MessageID: id, Text: text, Kind: consoleFrameKindRefused, InReplyTo: inReplyTo})
+		if err != nil {
+			return "", err
+		}
+		if err := a.nc.Publish(replySubject, named); err != nil {
 			a.log.Warn("console refusal notice to the frame's reply subject failed", "err", err)
 		}
 	}
 	return id, nil
+}
+
+// PostTurnEnd publishes the end of inReplyTo's turn (ConsoleTurnEnder): a
+// notice frame with no text, after whatever the turn posted, on .out and on
+// that frame's own reply subject, never the conversation's current one, as
+// a refusal's notice is.
+func (a *ConsoleAdapter) PostTurnEnd(conversation, inReplyTo, replySubject string) error {
+	token, ok := consoleConversationToken(conversation)
+	if !ok {
+		return fmt.Errorf("console adapter: malformed conversation id %q", conversation)
+	}
+	data, err := json.Marshal(ConsoleOutFrame{MessageID: a.mintID(), Kind: consoleFrameKindNotice, InReplyTo: inReplyTo})
+	if err != nil {
+		return err
+	}
+	if err := a.nc.Publish(consoleOutSubject(token), data); err != nil {
+		return err
+	}
+	if lib.ValidConsoleTurnReplySubject(replySubject) {
+		if err := a.nc.Publish(replySubject, data); err != nil {
+			a.log.Warn("console turn end to the frame's reply subject failed", "err", err)
+		}
+	}
+	return nil
 }
 
 // Post publishes a new notice frame and returns its id.
