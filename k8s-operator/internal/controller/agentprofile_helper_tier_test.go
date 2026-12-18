@@ -49,6 +49,9 @@ func TestAHelperProfileWithACustomUnattendedModeTierNeedsScriptsOnly(t *testing.
 		// The CRD and its ratchet hold the built-in name: a helper profile an
 		// earlier chart rendered with unattended and no scriptsOnly stays served.
 		{"an older chart's helpers profile: the built-in name, no scriptsOnly", "helpers", false, []string{"read", "unattended"}, ""},
+		// Before scriptsOnly, the chart rendered the helper profile with
+		// unattended alone.
+		{"an older chart's helpers profile: unattended alone, no scriptsOnly", "helpers", false, []string{"unattended"}, ""},
 		{"a Tier of the interactive mode", "helpers", false, []string{"read", "oncall"}, ""},
 		{"control: another profile with that Tier", "cluster", false, []string{"read", "nightly"}, ""},
 	} {
