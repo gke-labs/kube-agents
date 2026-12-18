@@ -3,7 +3,7 @@
 Reference notes extracted from the kube-agents Prow job configs in
 `GoogleCloudPlatform/oss-test-infra` under `prow/prowjobs/gke-labs/kube-agents/`
 (snapshot at commit `dfbce025`; the `ci-kube-agents-validated-capabilities-*` sections
-follow the lane's six-job form and its publish job, while the shared notes' occurrence counts
+follow the lane's twelve-job form and its publish job, while the shared notes' occurrence counts
 stay those of `dfbce025`).
 
 OSS Prow loads every file under `prow/prowjobs/` into a single `job-config`
