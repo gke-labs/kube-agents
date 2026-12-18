@@ -5,7 +5,8 @@
 section 15 lists, and so are the issue poll's
 walk and its one listing on the per-repository path (sections 7 and 6.3), the batch verb of section
 6.1 with section 6.6's per-repository answers, which no job calls yet,
-and the lag and listing-age series of section 9; nothing else in this document is. It extends
+the lag and listing-age series of section 9, and the web console of section 8, as section 8.1
+describes it; nothing else in this document is. It extends
 section 6 of [`version-control-support.md`](version-control-support.md), which
 owns the `forges` and `repositories` lists, and it changes five statements of
 [`proposal-outcome-readings.md`](proposal-outcome-readings.md), listed in section 6.4.
@@ -214,14 +215,14 @@ console would then fail to start. The chart renders that variable
 
 A console that has a Kubernetes client, which is the default
 (`webConsole.environment.enabled: true`), already reads the list from the PlatformAgent while it
-runs. This design has it read the list from there at start as well, and the chart stops rendering
-the variable for it. A console without a client (`webConsole.environment.enabled: false`) has no
+runs, on each request for the list. This design has it take the list from there only, and the chart
+stops rendering the variable for it. A console without a client (`webConsole.environment.enabled: false`) has no
 other source, so the chart keeps the variable for that setup only, and refuses to render a list
 too large for it with a message that names the setting.
 
-The web console also has two caps of 50 entries of its own, `maxGitOpsRepos` in
-`a2a/cmd/web-console/main.go` and `maxRepositoriesCount` in `repositories.go`. Section 8 raises
-both with the list.
+The web console had two caps of 50 entries of its own, one on the list read from the variable and
+one on a save. One constant of 2,000, `maxRepositoriesCount` in
+`a2a/cmd/web-console/repositories.go`, has replaced both (section 8.1).
 
 ## 5. One forge-call budget
 
@@ -1265,7 +1266,8 @@ its terminal at 60 seconds, and there a wait is cut by the terminal before the l
 
 ## 8. The web console
 
-- `maxGitOpsRepos` and the cap in `repositories.go` go to the CRD's limit, read from one constant.
+- The console's two caps of 50, on the list read from `GITOPS_REPOS` and on a save, go to the CRD's
+  limit, read from one constant.
 - A console with a Kubernetes client reads its list from the PlatformAgent at start instead of
   from `GITOPS_REPOS`. The chart renders that variable only for a console without a client, and
   refuses a list too large for it (section 4).
@@ -1274,6 +1276,125 @@ its terminal at 60 seconds, and there a wait is cut by the terminal before the l
 - The repository page gets a search box that filters by name as the user types, and pages of 25
   with a selector for 25, 50 or 100. Both live in the page; there is no install setting.
 - A save still sends the whole list, so admission still sees the whole list.
+
+### 8.1 The web console as built
+
+The console is built for a list of 2,000 repositories: its constant is 2,000. The CRD's limit is 64
+today and section 4 names 800. Another open pull request (gke-labs/kube-agents#10181) proposes
+raising the CRD's limit to 2,000; that is not decided here. Whatever the CRD's limit becomes, up to
+2,000 the console is not the reason to stop lower.
+
+**Where the list comes from.** A console with a Kubernetes client
+(`webConsole.environment.enabled: true`, the default) reads the list from the PlatformAgent on each
+request, as it did before, and the chart no longer gives it `GITOPS_REPOS`. Its pod's environment
+is a few kilobytes at any list length. The console's ServiceAccount already had `get` and `patch`
+on the one PlatformAgent, so no RBAC rule changes. A console without a client still gets
+`GITOPS_REPOS`. The chart refuses to render a list whose JSON is over 131,000 bytes for it, because
+Linux does not start a process with one environment string over 131,072 bytes. The message names
+`webConsole.environment.enabled`.
+
+When the PlatformAgent cannot be read (it is missing, the answer is not JSON, the API server is
+down), the console keeps the last list it read, or the environment's list, or an empty one, and
+every list answer carries a `notice` that says the list could not be read, and `unread: true`.
+The notice is a fixed sentence; the error of the failed read, which names the API server's
+address, goes to the console's log only.
+The page shows the notice above the list. A change that starts from such a list would write it
+back and drop what it lacks, so none is made: connect and disconnect answer 503 `list_unread`, and
+the Configure dialog turns Save off. An entry of `GITOPS_REPOS` past the limit is not read, and the console logs the
+count. On a console without a client, where that variable is the list, the notice names the count
+too; a console with a client shows the PlatformAgent's list and no such notice.
+
+**The limit.** `maxRepositoriesCount` in `a2a/cmd/web-console/repositories.go` is the one number,
+2,000, and replaces both caps of 50. The console's role cannot read the CRD, so the console cannot
+learn the limit at run time. A test reads the chart's copy of the CRD and fails when the CRD's
+`maxItems` is higher than the constant. The list answer carries the limit as `max_repositories`, so
+the page holds no second copy. While the CRD's limit is lower than 2,000, the API server refuses a
+longer list and the console shows that refusal.
+
+**A save.** A save is one merge patch of the whole list, which the API server applies whole or not
+at all. The console never saves part of a list:
+
+| Case                                                                 | Answer                      | What the user reads                                                                                         |
+| -------------------------------------------------------------------- | --------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| More than 2,000 repositories, in the page                            | No request is sent          | "The list has 2001 repositories and at most 2000 can be saved. Remove 1 and save again. Nothing was saved." |
+| More than 2,000 repositories, at the API (save or connect)           | 400 `too_many_repositories` | The same count and limit, and "Nothing was saved."                                                          |
+| More than 16 forges in the body of a save, at the API                | 400 `too_many_forges`       | The count and the limit, and "Nothing was saved."                                                           |
+| A body over 3 MiB (3,145,728 bytes)                                  | 413 `request_too_large`     | The size limit, and "Nothing was saved."                                                                    |
+| The API server refuses the patch (CRD limit, admission, object size) | 422 `save_refused`          | "The cluster refused the repository list, so nothing was saved:" and the API server's own message           |
+| The PlatformAgent cannot be read for a connect or disconnect         | 503 `list_unread`           | "The repository list could not be read from the PlatformAgent, so it was not changed. Try again."           |
+
+The body limit of a save is 3 MiB, the most the API server takes as the body of one patch. A list
+that fills it could not be stored anyway, because an object is held to about 1.5 MiB, and the
+console reads the body whole before it counts the entries, so more room would only cost memory.
+2,000 entries with names of 1,000 characters fit. Other routes keep the 64 KiB limit. The entries
+are decoded one at a time and none past the limit is kept, so a body of a million empty entries
+is counted without the entries being held in memory. The forges a save names are read the same way, up to
+16, the CRD's limit on `spec.integration.forges`; the page sends back the forges the cluster declares, so it names no more. The API server's answers 400, 403, 413 and 422 are refusals; any other failure of the
+patch, a conflict or a throttled call among them, is answered 500 `patch_failed` with the error's
+text, which the page shows after "Failed to update repositories:". The console keeps the first 4 KiB of a
+failed call's answer, so of a longer refusal the user reads the start of the API server's message,
+followed by a note that it is shortened.
+
+A save used to write every repository's category into one annotation. It now writes only a
+category the user chose that the name does not already give. A reader infers the rest, as it
+already did for a repository with no entry, so an older console reads the new annotation
+correctly. At 2,000 repositories with names of 40 characters the old form took about 110 KiB of
+the 256 KiB an object's annotations may hold together, and more with longer names.
+
+**The list API.** `GET /api/repositories` with no parameter answers the whole list, which the
+Configure dialog needs for a save. With `page` (from 1), `page_size` (1 to 100, default 25) or `q`
+(at most 200 characters) it answers one page: the entries whose name contains `q`, compared without
+case, in the list's own order, with `total`, and under `page` the page number, the page size, the
+number of pages and the number of matches. A page number past the end gives the last page. A paged
+answer leaves out the Helm values text. `GET /api/insights`, which the page reads every 30 seconds,
+carries the first 50 entries and `repositories_total`. When the gitops repository is further down
+than 50, it is put first, because the page names it as the pull request target. A list of 50 or
+fewer is carried whole and in order.
+
+**The page.** The Repositories panel asks the server for one page at a time: a labelled search box,
+Previous and Next buttons, a status line ("Page 2 of 80 · 2000 repositories") and a selector for
+25, 50 or 100 a page. The Configure dialog reads the whole list once and keeps it in memory. It
+shows one page of rows with the same controls, writes each edit to the kept list at once, and a
+save sends the kept list, so a row that is not on screen is saved as it was read. When the whole
+list cannot be read, or the server could not read the PlatformAgent for it, the dialog says so
+and turns Save off, because a save from part of the list would remove the rest. The dialog takes "whole" from the list
+answer only: a short insights answer does not show it, because that answer is as short when the
+server could not read the PlatformAgent.
+
+This differs from the bullets at the top of section 8 in four points:
+
+- "The CRD's limit, read from one constant": the constant is the console's own number, 2,000, not
+  the CRD's limit, which the console cannot read (see "The limit" above).
+
+- "At start": the console reads the PlatformAgent on each list request, as it already did while
+  running, not once at start.
+- "800 entries": the body limit of a save is 3 MiB, as above, not a figure sized for 800 entries.
+- "Both live in the page": the panel's search and pages are done by the server, so the page never
+  holds 2,000 rendered rows. The dialog's are done in the page, because the dialog must hold the
+  whole list for the save.
+
+**What the console does not do.**
+
+- The search palette, the upgrade dialog and the target list of the Submit PR dialog read the 50
+  entries of the insights answer, where they read the whole list before. The palette does not find
+  a repository past those 50. The Submit PR dialog says how many more there are, and a repository
+  picked in the Repositories panel is added to it. The upgrade dialog offers the pull request
+  path only when one of those 50 is a gitops or managed repository.
+- Each list request reads the PlatformAgent from the API server; no read is skipped because of a
+  cached copy. The console keeps the last list it read only to serve it, with the notice, when a
+  read fails.
+- Saving from the split or monorepo layout replaces the list with that layout's one to three
+  repositories, as before.
+
+**Upgrade order.** The console's image and the chart ship together, and each mix works:
+
+| Console | Chart | What happens                                                                                                                                             |
+| ------- | ----- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| new     | old   | The chart still renders `GITOPS_REPOS`. The console prefers the PlatformAgent's list and uses the variable only while the PlatformAgent cannot be read.  |
+| old     | new   | With a client, the old console gets no variable and reads the PlatformAgent on each request, as it already did. It still refuses a save of more than 50. |
+| old     | old   | A list near 1,000 entries would make the variable too large for the pod to start. The CRD's limit keeps a list far below that until the limit rises.     |
+
+A console without a client behaves the same under both charts, up to the size the variable holds.
 
 ## 9. What an operator sees
 

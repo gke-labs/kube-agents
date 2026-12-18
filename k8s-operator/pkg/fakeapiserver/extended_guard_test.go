@@ -34,7 +34,7 @@ import (
 var extended = Sizes{
 	Nodes: 12, NodePools: 6, Namespaces: 4, Pods: 20, Events: 15,
 	Services: 10, Deployments: 8, ReplicaSets: 9, StatefulSets: 3, DaemonSets: 2,
-	Jobs: 5, CronJobs: 6, HPAs: 7, PDBs: 11, ResourceQuotas: 13,
+	Jobs: 5, CronJobs: 6, HPAs: 7, PDBs: 11, ResourceQuotas: 13, Secrets: 14,
 }
 
 // getDeadline bounds one direct request. A path the fake wrongly serves as a
@@ -74,6 +74,7 @@ func TestHandler_EveryKindListsItsCount(t *testing.T) {
 		namespacesPath:     extended.Namespaces,
 		servicesPath:       extended.Services,
 		resourceQuotasPath: extended.ResourceQuotas,
+		redactedKindPath:   extended.Secrets,
 		deploymentsPath:    extended.Deployments,
 		replicaSetsPath:    extended.ReplicaSets,
 		statefulSetsPath:   extended.StatefulSets,
@@ -275,6 +276,7 @@ func TestDiscovery_NamesEveryServedKind(t *testing.T) {
 		"events":                   {"v1", true},
 		"services":                 {"v1", true},
 		"resourcequotas":           {"v1", true},
+		"secrets":                  {"v1", true},
 		"deployments":              {"apps/v1", true},
 		"replicasets":              {"apps/v1", true},
 		"statefulsets":             {"apps/v1", true},

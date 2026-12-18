@@ -2939,6 +2939,16 @@ class TestNotEvaluatedRun(unittest.TestCase):
         # A plain Failed line reads the artifact once, for its red rungs (#10278); this build has none.
         self.assertEqual(asked.count("artifacts/eval-verdict.json"), 1, "a plain Failed line costs one read")
         self.assertFalse({"eval_outcome", "not_evaluated", "eval_red_rungs"} & set(run))
+        asked.clear()
+        green = collect._dir_reader(REPS_TESTDATA / BUILD_103_PARALLEL)
+
+        def green_reader(name):
+            asked.append(name)
+            return green(name)
+
+        run = collect.build_run(BUILD_103_PARALLEL, green_reader)
+        self.assertEqual(run["eval_verdict"], "GREEN")
+        self.assertNotIn("artifacts/eval-verdict.json", asked, "a green build costs no extra read")
 
     def test_a_line_without_an_agreeing_file_is_a_plain_red_with_a_warning(self):
         inner = collect._dir_reader(NOTEVAL_TESTDATA / BUILD_108_NOT_EVALUATED)

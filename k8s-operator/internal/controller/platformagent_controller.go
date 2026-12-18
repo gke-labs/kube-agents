@@ -6402,6 +6402,11 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 	// A pass that cannot read the minter policy ConfigMap leaves it as it is.
 	minterNearLimitMsg, minterNearLimitKnown := r.minterPolicyNearLimitStatus(ctx, agent, minterPlan, minterPlanOK)
 	minterNearLimitUnchanged := !minterNearLimitKnown || minterPolicyNearLimitConditionCurrent(agent, minterNearLimitMsg)
+	// WriteTokenUnavailable, the same class: present while a github.com
+	// repository that the agent writes to gets no write token for a setup
+	// cause. A pass that cannot tell leaves it as it is.
+	writeToken := r.writeTokenUnavailableStatus(ctx, agent)
+	writeTokenUnchanged := writeTokenUnavailableConditionCurrent(agent, writeToken)
 	execReady := r.readCredentialProxyExecReady(ctx, agent)
 	execReadyUnchanged := credentialProxyExecReadyCurrent(agent, execReady)
 
@@ -6546,6 +6551,7 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 		handoffHeldUnchanged &&
 		replicasLimitedUnchanged &&
 		minterNearLimitUnchanged &&
+		writeTokenUnchanged &&
 		execReadyUnchanged &&
 		a2aGatewayUnchanged &&
 		busProvisionedUnchanged && profileSupervisorFormUnchanged &&
@@ -6641,6 +6647,7 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 	if minterNearLimitKnown {
 		setMinterPolicyNearLimitCondition(agent, minterNearLimitMsg, now)
 	}
+	setWriteTokenUnavailableCondition(agent, writeToken, now)
 	setCredentialProxyExecReadyCondition(agent, execReady, now)
 
 	setA2AGatewayCondition(agent, a2aGatewayMsg, now)
@@ -8048,6 +8055,10 @@ func (r *PlatformAgentReconciler) updateStatusDegraded(ctx context.Context, agen
 	// pass's, which still describes the claims. An unknown state (no claim
 	// read by this process yet) leaves the condition as it stands.
 	dataVolumeMsg, dataVolumeKnown := r.dataVolumeExpansionMessage(agent)
+	// WriteTokenUnavailable rides along on every park too: it comes from the
+	// repository lists and the minter policy ConfigMap, which no refusal
+	// changes. A park that cannot read them leaves the condition as it stands.
+	writeToken := r.writeTokenUnavailableStatus(ctx, agent)
 	// CredentialProxyExecReady on every park that reconciled the broker,
 	// rendered or not: the tier is applied before the egress allowlist refusal
 	// parks unrendered, and a park can last days (ShellSandboxKeysMissing). A
@@ -8072,6 +8083,7 @@ func (r *PlatformAgentReconciler) updateStatusDegraded(ctx context.Context, agen
 	// A held broker handoff, the same: a park writes it and never clears.
 	handoffHeldMsg := credentialProxyHandoffHeldFrom(ctx).message()
 	if degradedStatusCurrent(agent, reason, message, rendered, hostPathDroppedMsg, attachedPluginVols, containersDroppedMsg, attachedStaging, replicasLimitedMsg, dataVolumeMsg, dataVolumeKnown, execReady) &&
+		writeTokenUnavailableConditionCurrent(agent, writeToken) &&
 		profileNamespaceConditionCurrent(agent, profileNamespaceMsg, false) &&
 		foreignTemplateFieldsConditionCurrent(agent, foreignFieldsMsg, false) &&
 		credentialProxyHandoffHeldConditionCurrent(agent, handoffHeldMsg, false) &&
@@ -8083,6 +8095,7 @@ func (r *PlatformAgentReconciler) updateStatusDegraded(ctx context.Context, agen
 	// check the live object before attempting an Update that would conflict (409).
 	if r.liveAgentSatisfies(ctx, agent, func(live *agentv1alpha1.PlatformAgent) bool {
 		return degradedStatusCurrent(live, reason, message, rendered, hostPathDroppedMsg, attachedPluginVols, containersDroppedMsg, attachedStaging, replicasLimitedMsg, dataVolumeMsg, dataVolumeKnown, execReady) &&
+			writeTokenUnavailableConditionCurrent(live, writeToken) &&
 			profileNamespaceConditionCurrent(live, profileNamespaceMsg, false) &&
 			foreignTemplateFieldsConditionCurrent(live, foreignFieldsMsg, false) &&
 			credentialProxyHandoffHeldConditionCurrent(live, handoffHeldMsg, false) &&
@@ -8112,6 +8125,7 @@ func (r *PlatformAgentReconciler) updateStatusDegraded(ctx context.Context, agen
 	}
 	setCredentialProxyExecReadyCondition(agent, execReady, now)
 	setDataVolumeExpansionCondition(agent, dataVolumeMsg, dataVolumeKnown, now)
+	setWriteTokenUnavailableCondition(agent, writeToken, now)
 	setProfileNamespaceCondition(agent, profileNamespaceMsg, false, now)
 	setForeignTemplateFieldsCondition(agent, foreignFieldsMsg, false, now)
 	setCredentialProxyHandoffHeldCondition(agent, handoffHeldMsg, false, now)
