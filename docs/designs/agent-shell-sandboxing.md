@@ -1290,7 +1290,7 @@ Scheduled runs and kanban wake turns do not read this block. Hermes builds their
 `tools/terminal_scope.build_profile_terminal_scope`, from the profile's own `.env` and
 `config.yaml` only, so `deploy/shared/terminal_env_pin.py` copies the block's
 Hermes keys into each profile's `.env` and asks Hermes to confirm they resolve: at
-start-up (entrypoint step 4b; [Container entrypoint](/kube-agents/deploy/docker-images/#container-entrypoint)
+start-up (entrypoint step 4b; [Container entrypoint](https://kubeagents.dev/deploy/docker-images/#container-entrypoint)
 says which failures stop the container) and when `cluster_agent_profile.py` scaffolds a profile. The image build's
 `--build-check` fails when a Hermes bump breaks the copy, and warns once Hermes
 resolves the managed backend without it. The same check reads the terminal tool's
@@ -3110,8 +3110,8 @@ Three things are kept because something outside the image depends on them. Uid 1
 keeps the name, group and home the Hermes image gave it, since the operator runs
 every container of this image as that uid. `/opt/hermes/.venv/bin/python3` stays as
 a symlink to the interpreter, for the tests and tools that `kubectl exec` that path
-in a running container. `curl` and `procps` stay for the feedback summary's metrics
-read and for `start-services`.
+in a running container. `procps` stays for `start-services`. `curl` does not stay: the
+build downloads with it and then removes it.
 
 Three consequences. `/opt/defaults/scripts` is filled by two separate lists that have
 to agree rather than by one image being the other, which

@@ -46,8 +46,8 @@ import (
 //     routes through kube-proxy runs the client's write-attempt record after
 //     a failed kubectl (the wrapper's rule, below), and gcloud is the shim
 //     itself (a2a/Dockerfile.worker; the operator's profile PATH puts
-//     /opt/credential-proxy/bin first). A persona script that runs either
-//     goes the same way.
+//     /opt/credential-proxy/bin first, and a profile's tools directories
+//     last). A persona script that runs either goes the same way.
 //
 // The paths that do not go through it carry no definitive write refusal:
 //   - The version-control skill's vcs.py goes through the client

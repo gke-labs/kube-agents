@@ -54,7 +54,7 @@ writes seven pages and two data files into ``out/``:
   can support, and the nights where the version key changed marked; under
   each, the latency row from the nightly runs in ``data.json``
   (``trend.py``). Without ``--store`` the page says the store was not read.
-* ``validated.html`` -- **the Validated page**: the newest GA release the
+* ``validated.html`` -- **the Validated page**: the newest release (GA or release candidate) the
   validated-capabilities lane graded, its validated cases and each suite
   case's tallies on it, from data.json's ``validated_capabilities``
   (``validated_capabilities.py``); without it, "no graded release yet".

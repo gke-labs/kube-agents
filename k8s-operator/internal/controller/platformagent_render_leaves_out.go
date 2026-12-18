@@ -16,11 +16,27 @@ var renderLeftOutField = regexp.MustCompile(`^spec\.deployment\.(extraVolumes|si
 // source: its index.
 var projectedSecretSourceField = regexp.MustCompile(`^\.projected\.sources\[(\d+)\]\.secret\.name$`)
 
+// externalMCPLeftOutField matches the field that a refusal of an external MCP
+// server's credentialsRef names: the item's index, and the field of the
+// reference.
+var externalMCPLeftOutField = regexp.MustCompile(`^spec\.integration\.mcpServers\[(\d+)\]\.credentialsRef\.(` + externalMCPCredentialsRefKeyField + `)$`)
+
+// externalMCPCredentialsRefKeyField is the field of a credentialsRef that the
+// refusal of a key of the shared credentials Secret names.
+const externalMCPCredentialsRefKeyField = "key"
+
 // RenderLeavesOut says whether field, a webhook refusal's field path, is the
 // refusal of a drop rule that leaves its spec entry out of the agent Pod,
 // whatever admission did. The field must be the one that rule's refusal names,
 // so another refusal on the same entry is not excused by it. The only ones:
 //
+//   - spec.integration.mcpServers[i].credentialsRef.key, on an item that
+//     names a key of the shared credentials Secret
+//     (agentv1alpha1.IsSharedCredentialsSecretKey). This entry is not one
+//     of the agent Pod: the operator does not give the item to the
+//     credential broker and mounts nothing for it, and an Event names it, no
+//     condition. TestRenderLeavesOutAnExternalMCPServerItemWithASharedCredentialsKey
+//     holds it against the items that the broker gets;
 //   - extraVolumes[i].hostPath or sidecarVolumes[i].hostPath, on an entry
 //     with a hostPath source (stripHostPathVolumes);
 //   - extraVolumes[i].name or sidecarVolumes[i].name, on an entry under one of
@@ -44,6 +60,9 @@ var projectedSecretSourceField = regexp.MustCompile(`^\.projected\.sources\[(\d+
 // added later until its entry joins this list.
 // TestEveryEntryRenderLeavesOutIsLeftOutOfThePod holds the list to the render.
 func RenderLeavesOut(agent *agentv1alpha1.PlatformAgent, field string) bool {
+	if externalMCPServerLeftOut(agent, field) {
+		return true
+	}
 	m := renderLeftOutField.FindStringSubmatch(field)
 	if m == nil || agent.Spec.Deployment == nil {
 		return false
@@ -98,6 +117,31 @@ func RenderLeavesOut(agent *agentv1alpha1.PlatformAgent, field string) bool {
 		return sub == ".name" && i < len(dep.Storages) && StorageDropped(agent, dep.Storages[i].Name)
 	case "env":
 		return sub == ".name" && i < len(dep.Env) && agentv1alpha1.IsSensitiveEnvVar(dep.Env[i].Name)
+	}
+	return false
+}
+
+// externalMCPServerLeftOut says whether field is the refusal of a
+// credentialsRef rule on an external MCP server item that the operator does
+// not give to the credential broker
+// (PlatformAgentIntegrationSpec.ValidExternalMCPServers leaves it out, so the
+// broker gets no entry, no mount and no volume for it). Only the rule of a key
+// of the shared credentials Secret is here: its refusal names the key field,
+// and no other refusal of the webhook names that field of an item with such a
+// key.
+func externalMCPServerLeftOut(agent *agentv1alpha1.PlatformAgent, field string) bool {
+	m := externalMCPLeftOutField.FindStringSubmatch(field)
+	if m == nil || agent.Spec.Integration == nil {
+		return false
+	}
+	i, err := strconv.Atoi(m[1])
+	if err != nil || i >= len(agent.Spec.Integration.MCPServers) {
+		return false
+	}
+	ref := agent.Spec.Integration.MCPServers[i].CredentialsRef
+	switch m[2] {
+	case externalMCPCredentialsRefKeyField:
+		return agentv1alpha1.IsSharedCredentialsSecretKey(ref.Name, ref.Key)
 	}
 	return false
 }

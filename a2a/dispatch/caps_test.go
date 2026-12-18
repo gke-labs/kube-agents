@@ -62,6 +62,7 @@ func refusedDepth(d *Dispatcher, snap lib.DispatchConfig, profile, tier, kind st
 }
 
 func TestTheTestReservesMatchTheOperatorsExamples(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct{ ceiling, child, interactive int }{{1, 0, 0}, {2, 1, 0}, {3, 1, 1}, {6, 2, 2}, {7, 3, 2}, {10, 4, 3}} {
 		c := capsSnapshot(tc.ceiling)
 		if c.ChildReserve != tc.child || c.InteractiveReserve != tc.interactive {
@@ -77,6 +78,7 @@ func TestTheTestReservesMatchTheOperatorsExamples(t *testing.T) {
 // shared slots and no more; interactive work still gets its 2 reserved, and
 // children their 2.
 func TestCeilingSixKeepsEachReserve(t *testing.T) {
+	t.Parallel()
 	d := bareDispatcher()
 	snap := capsSnapshot(6)
 	fill(t, d, snap, "chat", "unattended", lib.SubmitKindTop, 2)
@@ -97,6 +99,7 @@ func TestCeilingSixKeepsEachReserve(t *testing.T) {
 // reserve, then the shared slots but the last (#9355), and never the
 // interactive reserve. The last shared slot stays for a top-level run.
 func TestUnattendedChainChildrenOverflowIntoSharedNotInteractive(t *testing.T) {
+	t.Parallel()
 	d := bareDispatcher()
 	snap := capsSnapshot(6)
 	fillChain(t, d, snap, "chat", "read", lib.SubmitKindChild, true, 3)
@@ -199,6 +202,7 @@ func TestOnlyAGrandchildTakesTheLastSharedSlot(t *testing.T) {
 // slot (#9355); a person's session then delegates a child, which takes the
 // interactive reserve rather than waiting for them.
 func TestAnInteractiveChainsChildIsNotStarvedByAScheduledChain(t *testing.T) {
+	t.Parallel()
 	d := bareDispatcher()
 	snap := capsSnapshot(6)
 	fillChain(t, d, snap, "chat", "read", lib.SubmitKindChild, true, 3)
@@ -216,6 +220,7 @@ func TestAnInteractiveChainsChildIsNotStarvedByAScheduledChain(t *testing.T) {
 // does; unattended work never takes what they leave in the interactive
 // reserve.
 func TestInteractiveChainChildrenUseTheInteractiveReserve(t *testing.T) {
+	t.Parallel()
 	d := bareDispatcher()
 	snap := capsSnapshot(6)
 	fill(t, d, snap, "chat", "read", lib.SubmitKindChild, 3)
@@ -234,6 +239,7 @@ func TestInteractiveChainChildrenUseTheInteractiveReserve(t *testing.T) {
 // the interactive reserve, not to the shared slots an unattended child
 // would otherwise have had to take.
 func TestUnattendedChainChildrenAreCountedInTheChildReserveFirst(t *testing.T) {
+	t.Parallel()
 	d := bareDispatcher()
 	snap := capsSnapshot(6)
 	fill(t, d, snap, "chat", "read", lib.SubmitKindChild, 2)
@@ -248,6 +254,7 @@ func TestUnattendedChainChildrenAreCountedInTheChildReserveFirst(t *testing.T) {
 // Ceiling 2 (child 1, interactive 0, shared 1): one top-level task of
 // either side, and its child still runs.
 func TestCeilingTwoLeavesAChildSlot(t *testing.T) {
+	t.Parallel()
 	for _, tier := range []string{"read", "unattended"} {
 		d := bareDispatcher()
 		snap := capsSnapshot(2)
@@ -262,6 +269,7 @@ func TestCeilingTwoLeavesAChildSlot(t *testing.T) {
 // Ceiling 1 (no reserves, one shared slot): one task of any kind, so a
 // parent there can't start a child.
 func TestCeilingOneRunsOneTaskOfAnyKind(t *testing.T) {
+	t.Parallel()
 	for _, tier := range []string{"read", "unattended"} {
 		d := bareDispatcher()
 		snap := capsSnapshot(1)
@@ -277,6 +285,7 @@ func TestCeilingOneRunsOneTaskOfAnyKind(t *testing.T) {
 // A profile's concurrency caps its top-level tasks and, separately, its
 // children.
 func TestProfileConcurrencyCapsEachKind(t *testing.T) {
+	t.Parallel()
 	d := bareDispatcher()
 	snap := capsSnapshot(20)
 	fill(t, d, snap, "tse", "read", lib.SubmitKindTop, 2)
@@ -291,6 +300,7 @@ func TestProfileConcurrencyCapsEachKind(t *testing.T) {
 
 // Caps follow the config per decision: raising the ceiling admits at once.
 func TestCapsFollowTheConfig(t *testing.T) {
+	t.Parallel()
 	d := bareDispatcher()
 	snap := capsSnapshot(3)
 	fill(t, d, snap, "chat", "read", lib.SubmitKindTop, 2)
@@ -305,6 +315,7 @@ func TestCapsFollowTheConfig(t *testing.T) {
 // Over a cap the task waits: no terminal, not offered, still queued; it runs
 // when a slot frees. Never failed for the cap.
 func TestOverCapStaysQueuedAndRunsLater(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0", "tse-1")
 	b.ensure("tse", 4, 0, "read")
 	w0 := b.worker("tse", "read", "tse-0", answerAccept, 3*time.Second)
@@ -336,6 +347,7 @@ func TestOverCapStaysQueuedAndRunsLater(t *testing.T) {
 // the same task id are two entries, each under its own durable with its own
 // reason, and clearing or offering one leaves the other.
 func TestWaitingIsKeptPerDurableForASharedTaskID(t *testing.T) {
+	t.Parallel()
 	d := bareDispatcher()
 	a := holdKey{"tse", "read", lib.SubmitKindTop, "task-1"}
 	b := holdKey{"tse2", "read", lib.SubmitKindTop, "task-1"}

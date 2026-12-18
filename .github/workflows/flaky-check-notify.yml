@@ -151,7 +151,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.12"
+          python-version-file: ".python-version"
 
       # The key never matches: every entry is saved under its own run and
       # attempt. `restore-keys` then takes the most recently created entry

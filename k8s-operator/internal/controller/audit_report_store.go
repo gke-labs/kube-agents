@@ -74,6 +74,11 @@ const (
 	auditReportStorePort     = int32(8700)
 	auditReportStorePortName = "report-store"
 	auditReportStoreSuffix   = "-report-store"
+	// auditReportStoreURLFormat takes the Service's name, its namespace and
+	// the port. Fully qualified, in the form kubeProxyURL and
+	// credentialProxyURL use, so the broker's pod resolves it as written
+	// (publicAPICallerPodNdots).
+	auditReportStoreURLFormat = "http://%s.%s.svc.cluster.local:%d"
 	// auditReportStoreAudience is the one audience the listener accepts
 	// (audit_report_store.AUDIENCE). Its own, so the broker's token for the
 	// store passes nowhere else, and no other token passes at the store.
@@ -148,7 +153,7 @@ func auditReportStoreName(agent *agentv1alpha1.PlatformAgent) string {
 
 // auditReportStoreURL is the address the broker dials.
 func auditReportStoreURL(agent *agentv1alpha1.PlatformAgent) string {
-	return fmt.Sprintf("http://%s.%s.svc:%d", auditReportStoreName(agent), agent.Namespace, auditReportStorePort)
+	return fmt.Sprintf(auditReportStoreURLFormat, auditReportStoreName(agent), agent.Namespace, auditReportStorePort)
 }
 
 // auditReportStoreAllowedSubject is the broker's ServiceAccount as a token
