@@ -163,6 +163,26 @@ func (w *runStepsWrites) stop(timeout time.Duration) {
 	}
 }
 
+// abandon counts no write after it and waits for none.
+func (w *runStepsWrites) abandon() {
+	w.mu.Lock()
+	w.stopping = true
+	w.mu.Unlock()
+}
+
+// stopRunSteps is a stop's wait on the run steps writes, for a run that
+// ended with cause: up to drain, or none on a lost lease (a gave-up bus
+// included), whose step-down has one drain's time and whose writes the
+// next holder doesn't need. Each is a create on its own budget, so one
+// still running past the stop lands or fails alone.
+func (g *Gateway) stopRunSteps(cause error, drain time.Duration) {
+	if errors.Is(cause, ErrLeadershipLost) {
+		g.runSteps.abandon()
+		return
+	}
+	g.runSteps.stop(drain)
+}
+
 // wait waits for the writes counted, for a test.
 func (w *runStepsWrites) wait() { w.wg.Wait() }
 
@@ -185,6 +205,7 @@ func (g *Gateway) writeRunSteps(ctx context.Context, job runStepsJob) {
 		fail(reason, err)
 		return
 	}
+	// The task's result only: a failed run's reason stays on its report.
 	result := job.result
 	if result == "" && task != nil {
 		if art := task.Artifact(lib.ArtifactResult); art != nil {
@@ -217,6 +238,9 @@ func runStepsFailReason(ctx context.Context, err error) string {
 	switch {
 	case errors.Is(err, jetstream.ErrBucketNotFound) || errors.Is(err, jetstream.ErrStreamNotFound):
 		return runStepsFailBucket
+	// Classified by its text: a refused grant has no typed error here. A
+	// publish the server denies may get no answer at all, and so surface
+	// as a timeout below.
 	case errors.Is(err, nats.ErrPermissionViolation) || strings.Contains(msg, "permissions violation") || strings.Contains(msg, "authorization violation"):
 		return runStepsFailRefused
 	case strings.Contains(msg, "maximum bytes") || strings.Contains(msg, "maximum messages") || strings.Contains(msg, "resource limits exceeded"):
@@ -235,7 +259,7 @@ func runStepsFailReason(ctx context.Context, err error) string {
 // runStepsResultMax. full is the scrubbed result before its cut.
 func buildRunSteps(taskID string, state lib.TaskState, events []*lib.Envelope, result string) (rec lib.ConsoleRunRecord, full string) {
 	rec = lib.ConsoleRunRecord{V: lib.ConsoleRunRecordVersion, TaskID: taskID, State: string(state)}
-	rec.Steps, rec.Cut = boundRunSteps(withoutThinking(consoleRunSteps(events)), runStepsBytesMax)
+	rec.Steps, rec.Cut, rec.CutAt = boundRunSteps(withoutThinking(consoleRunSteps(events)), runStepsBytesMax)
 	full = scrubRunResult(result)
 	rec.Result = cutRunResult(full, runStepsResultMax)
 	return rec, full
@@ -265,8 +289,9 @@ func runStepSize(s lib.ConsoleStep) int {
 
 // boundRunSteps keeps the steps that fit limit bytes: all of them when they
 // fit, else the first ones up to half of it and the last ones in the rest,
-// with the count dropped between them.
-func boundRunSteps(steps []lib.ConsoleStep, limit int) ([]lib.ConsoleStep, int) {
+// with the count dropped between them and the index in the kept steps where
+// they were (0 when none was dropped).
+func boundRunSteps(steps []lib.ConsoleStep, limit int) (kept []lib.ConsoleStep, cut, cutAt int) {
 	sizes := make([]int, len(steps))
 	total := 0
 	for i, s := range steps {
@@ -274,7 +299,7 @@ func boundRunSteps(steps []lib.ConsoleStep, limit int) ([]lib.ConsoleStep, int) 
 		total += sizes[i]
 	}
 	if total <= limit {
-		return steps, 0
+		return steps, 0, 0
 	}
 	head, used := 0, 0
 	for head < len(steps) && used+sizes[head] <= limit/2 {
@@ -286,8 +311,8 @@ func boundRunSteps(steps []lib.ConsoleStep, limit int) ([]lib.ConsoleStep, int) 
 		tail--
 		used += sizes[tail]
 	}
-	kept := append(append(make([]lib.ConsoleStep, 0, head+len(steps)-tail), steps[:head]...), steps[tail:]...)
-	return kept, tail - head
+	kept = append(append(make([]lib.ConsoleStep, 0, head+len(steps)-tail), steps[:head]...), steps[tail:]...)
+	return kept, tail - head, head
 }
 
 // scrubRunResult is result by the answer scrub's shape rules, as a step's
@@ -325,7 +350,7 @@ func cutRunResult(text string, limit int) string {
 
 // encodeRunSteps is rec's stored JSON, below runStepsValueMax: when the
 // escaping took it over, the result (full, before any cut) is cut further
-// first, then steps are dropped from the middle, counted in Cut.
+// first, then steps are dropped at the gap, counted in Cut from CutAt.
 func encodeRunSteps(rec lib.ConsoleRunRecord, full string) ([]byte, error) {
 	for {
 		var buf bytes.Buffer
@@ -355,10 +380,19 @@ func encodeRunSteps(rec lib.ConsoleRunRecord, full string) ([]byte, error) {
 			keep := min(len(rec.Result)*budget/len(enc), len(rec.Result)-1)
 			rec.Result = cutRunResult(full, keep)
 		case len(rec.Steps) > 0:
-			// From the middle, where boundRunSteps cut: the first and the
-			// last steps stay.
-			mid := len(rec.Steps) / 2
-			rec.Steps = append(rec.Steps[:mid:mid], rec.Steps[mid+1:]...)
+			// At the gap boundRunSteps left (the middle when it left none),
+			// from the longer side, so the cut stays one run at CutAt and
+			// the first and the last steps stay. One step encodes far
+			// below the max, so the first part never empties here.
+			if rec.Cut == 0 {
+				rec.CutAt = len(rec.Steps) / 2
+			}
+			drop := rec.CutAt
+			if drop == len(rec.Steps) || (rec.CutAt > len(rec.Steps)-rec.CutAt && rec.CutAt > 1) {
+				drop = rec.CutAt - 1
+				rec.CutAt--
+			}
+			rec.Steps = append(rec.Steps[:drop:drop], rec.Steps[drop+1:]...)
 			rec.Cut++
 		default:
 			return nil, fmt.Errorf("run steps record is %d bytes with no steps or result", len(data))

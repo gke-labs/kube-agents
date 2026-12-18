@@ -1436,8 +1436,9 @@ func (g *Gateway) RunWith(ctx context.Context, o RunOptions) error {
 		g.refuseParkedAtStop()
 		g.relayInFlight.drain(drain)
 		// The run steps writes the rendered terminals started, each on its
-		// own budget, waited for as long as the batches were.
-		g.runSteps.stop(drain)
+		// own budget: waited for as long as the batches were, except on a
+		// lost lease (stopRunSteps).
+		g.stopRunSteps(context.Cause(ctx), drain)
 		if sub != nil {
 			sub.Stop()
 		}

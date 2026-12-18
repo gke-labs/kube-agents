@@ -497,3 +497,112 @@ func TestAStopWaitsForTheRunStepsWritesItCounted(t *testing.T) {
 		t.Fatal("the stop's bound was not kept")
 	}
 }
+
+// A normal stop waits for a write in flight, up to its bound; a lost lease's
+// stop, a bus given up on included, waits for none, so its step-down stays
+// one drain.
+func TestALostLeaseStopDoesNotWaitForRunStepsWrites(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		name  string
+		cause error
+		waits bool
+	}{
+		{"sigterm", context.Canceled, true},
+		{"lost lease", ErrLeadershipLost, false},
+		{"bus lost", ErrTermBusLost, false},
+	} {
+		g := &Gateway{}
+		done := g.runSteps.start()
+		stopped := make(chan struct{})
+		go func() {
+			g.stopRunSteps(c.cause, time.Minute)
+			close(stopped)
+		}()
+		select {
+		case <-stopped:
+			if c.waits {
+				t.Fatalf("%s: the stop did not wait for the write", c.name)
+			}
+		case <-time.After(200 * time.Millisecond):
+			if !c.waits {
+				t.Fatalf("%s: the stop waited for the write", c.name)
+			}
+		}
+		done()
+		select {
+		case <-stopped:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("%s: the stop never ended", c.name)
+		}
+		// Nothing is counted after the stop, whichever it was.
+		g.runSteps.start()()
+	}
+}
+
+// A run cut by the steps bound says where the dropped steps were: CutAt is
+// the first part's length, and the steps on each side of it are a run from
+// each end. A run that fits has neither.
+func TestARunsCutSaysWhereItIs(t *testing.T) {
+	t.Parallel()
+	var items []runItem
+	for i := range 200 {
+		items = append(items, runItem{artifact: lib.ArtifactProgress, text: fmt.Sprintf("step %03d %s", i, strings.Repeat("x", 2<<10))})
+	}
+	rec, full := buildRunSteps("t-1", lib.StateCompleted, runEvents(t, "t-1", items...), "")
+	if rec.Cut == 0 || rec.CutAt <= 0 || rec.CutAt >= len(rec.Steps) {
+		t.Fatalf("cut %d at %d of %d kept", rec.Cut, rec.CutAt, len(rec.Steps))
+	}
+	stepNo := func(s lib.ConsoleStep) int {
+		var n int
+		fmt.Sscanf(s.Text, "step %d", &n)
+		return n
+	}
+	if stepNo(rec.Steps[rec.CutAt-1]) != rec.CutAt-1 || stepNo(rec.Steps[rec.CutAt]) != rec.CutAt+rec.Cut {
+		t.Fatalf("steps around the cut: %d, %d (cut %d at %d)", stepNo(rec.Steps[rec.CutAt-1]), stepNo(rec.Steps[rec.CutAt]), rec.Cut, rec.CutAt)
+	}
+	data, err := encodeRunSteps(rec, full)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]json.RawMessage
+	if err := json.Unmarshal(data, &got); err != nil {
+		t.Fatal(err)
+	}
+	if string(got["cutAt"]) != fmt.Sprint(rec.CutAt) {
+		t.Fatalf("cutAt = %s, want %d", got["cutAt"], rec.CutAt)
+	}
+
+	short, full := buildRunSteps("t-1", lib.StateCompleted, runEvents(t, "t-1", runItem{artifact: lib.ArtifactProgress, text: "one"}), "")
+	if data, err = encodeRunSteps(short, full); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), "cutAt") || strings.Contains(string(data), `"cut"`) {
+		t.Fatalf("a run that fits says it was cut: %s", data)
+	}
+
+	// The size guard's drops keep the cut one run at CutAt.
+	over := lib.ConsoleRunRecord{V: 1, TaskID: "t-1"}
+	for i := range 100 {
+		over.Steps = append(over.Steps, lib.ConsoleStep{Kind: lib.ConsoleStepProgress, Text: fmt.Sprintf("step %03d %s", i, strings.Repeat("\x02", 1<<10))})
+	}
+	if data, err = encodeRunSteps(over, ""); err != nil {
+		t.Fatal(err)
+	}
+	var guarded lib.ConsoleRunRecord
+	if err := json.Unmarshal(data, &guarded); err != nil {
+		t.Fatal(err)
+	}
+	for i, s := range guarded.Steps {
+		want := i
+		if i >= guarded.CutAt {
+			want = i + guarded.Cut
+		}
+		if stepNo(s) != want {
+			t.Fatalf("step %d is %d, want %d (cut %d at %d)", i, stepNo(s), want, guarded.Cut, guarded.CutAt)
+		}
+	}
+	if guarded.Cut == 0 || guarded.CutAt == 0 {
+		t.Fatalf("guarded cut %d at %d", guarded.Cut, guarded.CutAt)
+	}
+}

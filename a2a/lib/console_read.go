@@ -207,15 +207,17 @@ const ConsoleRunRecordVersion = 1
 // report key, so the console can show a run after TASKS has aged its events
 // out. Steps are the run op's (ConsoleStep: progress prose, a tool call's
 // tool and title; never thinking), scrubbed and cut alike. A long run keeps
-// its first and last steps; Cut counts the ones dropped between them, after
-// the first part. Result is the task's result text, scrubbed by the same
-// shape rules and cut with a note.
+// its first and last steps; Cut counts the ones dropped between them, and
+// CutAt is the index in Steps where that dropped run would begin (the first
+// part's length), set only when Cut is. Result is the task's result text,
+// scrubbed by the same shape rules and cut with a note.
 type ConsoleRunRecord struct {
 	V      int           `json:"v"`
 	TaskID string        `json:"taskId"`
 	State  string        `json:"state,omitempty"`
 	Steps  []ConsoleStep `json:"steps,omitempty"`
 	Cut    int           `json:"cut,omitempty"`
+	CutAt  int           `json:"cutAt,omitempty"`
 	Result string        `json:"result,omitempty"`
 }
 
