@@ -11839,9 +11839,9 @@ class A3AKeptRunsStepsAndResultPassTheShapeScrub(unittest.TestCase):
     def test_A3_a_kept_runs_result_passes_the_shape_scrub(self) -> None:
         src = (h.REPO_ROOT / self._WRITER).read_text()
         scrub = h.go_function_body(src, "scrubRunResult")
-        self.assertIn("return answerscrub.ScrubInline(result)\n", scrub)
-        self.assertIn("answerscrub.ScrubInline(result[:", scrub)
-        self.assertNotIn("return result\n", scrub)
+        self.assertIn("return runResult{text: answerscrub.ScrubInline(result)}\n", scrub)
+        self.assertIn("answerscrub.ScrubInline(result[:read])", scrub)
+        self.assertNotIn("text: result}", scrub)
         build = h.go_function_body(src, "buildRunSteps")
         self.assertIn("full = scrubRunResult(result)", build)
         self.assertIn("rec.Result = cutRunResult(full, ", build)

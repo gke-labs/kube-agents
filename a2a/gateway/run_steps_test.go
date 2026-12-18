@@ -5,10 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"testing"
 	"time"
 
+	natsserver "github.com/nats-io/nats-server/v2/server"
+	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
@@ -419,7 +422,7 @@ func TestTheEncodedRunStepsRecordFitsTheBucket(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(data) >= runStepsValueMax {
+	if len(data) > runStepsEncodedMax {
 		t.Fatalf("record is %d bytes", len(data))
 	}
 	var got lib.ConsoleRunRecord
@@ -435,14 +438,14 @@ func TestTheEncodedRunStepsRecordFitsTheBucket(t *testing.T) {
 	for i := range 100 {
 		over.Steps = append(over.Steps, lib.ConsoleStep{Kind: lib.ConsoleStepProgress, Text: fmt.Sprintf("%03d%s", i, strings.Repeat("\x02", 1<<10))})
 	}
-	data, err = encodeRunSteps(over, "")
+	data, err = encodeRunSteps(over, runResult{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := json.Unmarshal(data, &got); err != nil {
 		t.Fatal(err)
 	}
-	if len(data) >= runStepsValueMax || got.Cut == 0 || len(got.Steps)+got.Cut != 100 ||
+	if len(data) > runStepsEncodedMax || got.Cut == 0 || len(got.Steps)+got.Cut != 100 ||
 		!strings.HasPrefix(got.Steps[0].Text, "000") || !strings.HasPrefix(got.Steps[len(got.Steps)-1].Text, "099") {
 		t.Fatalf("record %d bytes, kept %d cut %d", len(data), len(got.Steps), got.Cut)
 	}
@@ -457,12 +460,28 @@ func TestAHugeResultIsCutBeforeTheScrub(t *testing.T) {
 	// A credential split by the scrub's cut: its first half is inside it.
 	result := strings.Repeat("r", runStepsScrubMax-len(token)/2) + token + strings.Repeat("s", 1<<20)
 	full := scrubRunResult(result)
-	if len(full) > runStepsScrubMax-runStepsScrubTail || strings.Contains(full, token[:len(token)/2]) {
-		t.Fatalf("scrubbed %d bytes; holds the split credential: %v", len(full), strings.Contains(full, token[:len(token)/2]))
+	if len(full.text) > runStepsScrubMax-runStepsScrubTail || strings.Contains(full.text, token[:len(token)/2]) {
+		t.Fatalf("scrubbed %d bytes; holds the split credential: %v", len(full.text), strings.Contains(full.text, token[:len(token)/2]))
+	}
+	if full.dropped < len(result)-runStepsScrubMax+runStepsScrubTail {
+		t.Fatalf("scrubbed %d and dropped %d of %d bytes", len(full.text), full.dropped, len(result))
 	}
 	rec, _ := buildRunSteps("t-1", lib.StateCompleted, nil, result)
 	if len(rec.Result) > runStepsResultMax || !strings.Contains(rec.Result, "[result cut: ") {
 		t.Fatalf("result is %d bytes", len(rec.Result))
+	}
+	// The note counts what was cut of the whole (scrubbed) result, the
+	// bytes past the scrub's read included.
+	kept := strings.Index(rec.Result, "\n\n[result cut: ")
+	if want := fmt.Sprintf(runStepsResultCutNote, len(full.text)+full.dropped-kept); rec.Result[kept:] != want || len(full.text)+full.dropped-kept < len(result)-runStepsResultMax {
+		t.Fatalf("note %q, want %q", rec.Result[kept:], want)
+	}
+
+	// A credential inside what the record keeps of a result past the
+	// scrub's read is scrubbed.
+	inside := strings.Repeat("r", 10<<10) + " the token is " + token + " " + strings.Repeat("s", 1<<20)
+	if rec, _ := buildRunSteps("t-1", lib.StateCompleted, nil, inside); strings.Contains(rec.Result, token) || !strings.Contains(rec.Result, "[redacted]") {
+		t.Fatalf("a kept credential was not scrubbed: %t", strings.Contains(rec.Result, token))
 	}
 }
 
@@ -586,7 +605,7 @@ func TestARunsCutSaysWhereItIs(t *testing.T) {
 	for i := range 100 {
 		over.Steps = append(over.Steps, lib.ConsoleStep{Kind: lib.ConsoleStepProgress, Text: fmt.Sprintf("step %03d %s", i, strings.Repeat("\x02", 1<<10))})
 	}
-	if data, err = encodeRunSteps(over, ""); err != nil {
+	if data, err = encodeRunSteps(over, runResult{}); err != nil {
 		t.Fatal(err)
 	}
 	var guarded lib.ConsoleRunRecord
@@ -604,5 +623,124 @@ func TestARunsCutSaysWhereItIs(t *testing.T) {
 	}
 	if guarded.Cut == 0 || guarded.CutAt == 0 {
 		t.Fatalf("guarded cut %d at %d", guarded.Cut, guarded.CutAt)
+	}
+}
+
+// A record the size guard took under the limit is one the bucket accepts:
+// the create's header takes room the value can't have.
+func TestAGuardedRunStepsRecordIsAcceptedByTheBucket(t *testing.T) {
+	r := startRig(t)
+	var items []runItem
+	for i := range 64 {
+		items = append(items, runItem{artifact: lib.ArtifactProgress, text: fmt.Sprintf("step %03d %s", i, strings.Repeat("y", 2<<10))})
+	}
+	// '"' escapes two-fold: the result alone is over the limit encoded.
+	rec, full := buildRunSteps("t-1", lib.StateCompleted, runEvents(t, "t-1", items...), strings.Repeat(`"`, 200<<10))
+	data, err := encodeRunSteps(rec, full)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(data) > runStepsEncodedMax || len(data) < runStepsEncodedMax-4<<10 {
+		t.Fatalf("record is %d bytes; want it cut to just under %d", len(data), runStepsEncodedMax)
+	}
+	kv, err := r.client.KV(context.Background(), lib.ScheduledRunStepsBucket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := kv.Create(context.Background(), scheduledReportKey("compliance-audit", "t-1"), data); err != nil {
+		t.Fatalf("the bucket refused a %d-byte record: %v", len(data), err)
+	}
+}
+
+// With no result on the terminal, the record takes the task's result from
+// the fold.
+func TestRunStepsTakeTheResultFromTheFoldWhenTheTerminalHadNone(t *testing.T) {
+	r := startRig(t)
+	r.g.runStepsEvents = func(_ context.Context, _, taskID string) (*lib.Task, []*lib.Envelope, error) {
+		events := runEvents(t, taskID, runItem{artifact: lib.ArtifactProgress, text: "looking"}, runItem{artifact: lib.ArtifactResult, text: "From the fold."})
+		task, err := lib.FoldTask(taskID, events)
+		return task, events, err
+	}
+	r.g.writeRunSteps(context.Background(), runStepsJob{bucket: lib.ScheduledRunStepsBucket, key: scheduledReportKey("compliance-audit", "t-fold"),
+		addressee: "fleet-audit", taskID: "t-fold", state: lib.StateCompleted})
+	rec := readRunSteps(t, r, lib.ScheduledRunStepsBucket, "compliance-audit", "t-fold")
+	if rec == nil || rec.Result != "From the fold." || len(rec.Steps) != 1 {
+		t.Fatalf("record = %+v", rec)
+	}
+}
+
+// A write started once the stop has begun is not counted: the tracker's
+// wait never waits on it.
+func TestARunStepsWriteStartedAfterTheStopIsNotCounted(t *testing.T) {
+	t.Parallel()
+	var w runStepsWrites
+	w.abandon()
+	_ = w.start() // never ended
+	var after runStepsWrites
+	after.stop(time.Millisecond)
+	_ = after.start()
+	for _, tr := range []*runStepsWrites{&w, &after} {
+		waited := make(chan struct{})
+		go func() {
+			tr.wait()
+			close(waited)
+		}()
+		select {
+		case <-waited:
+		case <-time.After(5 * time.Second):
+			t.Fatal("a write started after the stop was counted")
+		}
+	}
+}
+
+// A bus whose nats.conf lacks the gateway's grant on the bucket refuses the
+// write asynchronously: it is counted refused, at once, not as a timeout
+// after the whole budget.
+func TestARefusedRunStepsGrantIsCountedRefusedAtOnce(t *testing.T) {
+	for _, denied := range []string{
+		"$KV." + lib.ScheduledRunStepsBucket + ".>",
+		"$JS.API.STREAM.INFO.KV_" + lib.ScheduledRunStepsBucket,
+	} {
+		t.Run(denied, func(t *testing.T) {
+			s, err := natsserver.NewServer(&natsserver.Options{
+				Host: "127.0.0.1", Port: -1, JetStream: true, StoreDir: t.TempDir(), NoLog: true, NoSigs: true,
+				Users: []*natsserver.User{{Username: "gateway", Password: "pw", Permissions: &natsserver.Permissions{
+					Publish:   &natsserver.SubjectPermission{Allow: []string{">"}, Deny: []string{denied}},
+					Subscribe: &natsserver.SubjectPermission{Allow: []string{">"}},
+				}}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			go s.Start()
+			if !s.ReadyForConnections(serverReadyTimeout) {
+				t.Fatal("nats-server not ready")
+			}
+			t.Cleanup(s.Shutdown)
+			ctx := context.Background()
+			client, err := connectClientTest(ctx, s.ClientURL(), lib.WithNATSOptions(nats.UserInfo("gateway", "pw")))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(client.Close)
+			// The provision identity makes the bucket; the gateway's user
+			// here can make it too, only not write it.
+			if _, err := client.JetStream().CreateKeyValue(ctx, jetstream.KeyValueConfig{Bucket: lib.ScheduledRunStepsBucket, History: 1}); err != nil {
+				t.Fatal(err)
+			}
+			g := &Gateway{client: client, log: slog.Default(), metrics: NewMetrics()}
+			g.runStepsEvents = func(_ context.Context, _, taskID string) (*lib.Task, []*lib.Envelope, error) {
+				return nil, runEvents(t, taskID, runItem{artifact: lib.ArtifactProgress, text: "looking"}), nil
+			}
+			start := time.Now()
+			g.writeRunSteps(ctx, runStepsJob{bucket: lib.ScheduledRunStepsBucket, key: scheduledReportKey("compliance-audit", "t-1"),
+				addressee: "fleet-audit", taskID: "t-1", state: lib.StateCompleted})
+			if took := time.Since(start); took > runStepsBudget/2 {
+				t.Errorf("the refused write took %v", took)
+			}
+			if v := counterValue(t, g.metrics.runStepsFailures.WithLabelValues(runStepsFailRefused)); v != 1 {
+				t.Fatalf("refused = %v, timeout = %v", v, counterValue(t, g.metrics.runStepsFailures.WithLabelValues(runStepsFailTimeout)))
+			}
+		})
 	}
 }

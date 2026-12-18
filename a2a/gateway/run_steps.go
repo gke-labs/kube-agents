@@ -55,6 +55,12 @@ const (
 	// provision script makes them (kv add --max-value-size=262144); a
 	// record's encoded size stays below it.
 	runStepsValueMax = 262144
+	// runStepsEncodedMax is the most a record's encoded JSON may be. The
+	// server refuses a message whose payload is over the max value less
+	// its headers, and the create carries a Nats-Expected-Last-Subject-
+	// Sequence header (about 50 bytes; a 262084-byte value lands, 262104
+	// is refused), so a record keeps 1 KiB of room for them.
+	runStepsEncodedMax = runStepsValueMax - 1<<10
 	// runStepsScrubMax bounds the result text the scrub reads, so a huge
 	// result can't spend the write's budget in the scrub, which takes no
 	// context; runStepsScrubTail is what is dropped off the end of a result
@@ -218,9 +224,24 @@ func (g *Gateway) writeRunSteps(ctx context.Context, job runStepsJob) {
 		fail(runStepsFailTooLarge, err)
 		return
 	}
+	// A grant the bus's nats.conf lacks (a gateway rolled ahead of its
+	// operator) is refused asynchronously: the request gets no answer and
+	// would wait out the budget. The connection's async error says which
+	// subject was denied, so a denial of this write's ends it at once.
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	remove := g.client.OnAsyncError(func(err error) {
+		if runStepsDenied(err, job.bucket, job.key) {
+			cancel(errRunStepsRefused)
+		}
+	})
+	defer remove()
 	kv, err := g.client.KV(ctx, job.bucket)
 	if err == nil {
 		_, err = kv.Create(ctx, job.key, data)
+	}
+	if err != nil && errors.Is(context.Cause(ctx), errRunStepsRefused) {
+		err = fmt.Errorf("%w: %w", errRunStepsRefused, err)
 	}
 	switch {
 	case err == nil:
@@ -232,15 +253,38 @@ func (g *Gateway) writeRunSteps(ctx context.Context, job runStepsJob) {
 	}
 }
 
+// errRunStepsRefused is a write the server refused the gateway's grant for.
+var errRunStepsRefused = errors.New("the bus refused the gateway's grant on the run steps bucket")
+
+// runStepsDenied reports whether err, an async connection error, is the
+// server denying a publish this write makes: the bucket's stream info, or
+// the create on its key. nats.go hands it with the server's text alone,
+// Permissions Violation for Publish to "<subject>".
+func runStepsDenied(err error, bucket, key string) bool {
+	if err == nil {
+		return false
+	}
+	text := strings.ToLower(err.Error())
+	if !errors.Is(err, nats.ErrPermissionViolation) && !strings.Contains(text, "permissions violation") {
+		return false
+	}
+	for _, subject := range []string{"$JS.API.STREAM.INFO.KV_" + bucket, "$KV." + bucket + "." + key} {
+		if strings.Contains(text, strings.ToLower("publish to \""+subject+"\"")) {
+			return true
+		}
+	}
+	return false
+}
+
 // runStepsFailReason is a failed bucket bind or create's metric reason.
 func runStepsFailReason(ctx context.Context, err error) string {
 	msg := err.Error()
 	switch {
+	case errors.Is(err, errRunStepsRefused):
+		return runStepsFailRefused
 	case errors.Is(err, jetstream.ErrBucketNotFound) || errors.Is(err, jetstream.ErrStreamNotFound):
 		return runStepsFailBucket
-	// Classified by its text: a refused grant has no typed error here. A
-	// publish the server denies may get no answer at all, and so surface
-	// as a timeout below.
+	// A refusal that comes back on the request itself, by its text.
 	case errors.Is(err, nats.ErrPermissionViolation) || strings.Contains(msg, "permissions violation") || strings.Contains(msg, "authorization violation"):
 		return runStepsFailRefused
 	case strings.Contains(msg, "maximum bytes") || strings.Contains(msg, "maximum messages") || strings.Contains(msg, "resource limits exceeded"):
@@ -257,7 +301,7 @@ func runStepsFailReason(ctx context.Context, err error) string {
 // thinking left out, bounded to runStepsBytesMax by keeping the first and
 // the last ones; and its result, scrubbed by the same shape rules and cut at
 // runStepsResultMax. full is the scrubbed result before its cut.
-func buildRunSteps(taskID string, state lib.TaskState, events []*lib.Envelope, result string) (rec lib.ConsoleRunRecord, full string) {
+func buildRunSteps(taskID string, state lib.TaskState, events []*lib.Envelope, result string) (rec lib.ConsoleRunRecord, full runResult) {
 	rec = lib.ConsoleRunRecord{V: lib.ConsoleRunRecordVersion, TaskID: taskID, State: string(state)}
 	rec.Steps, rec.Cut, rec.CutAt = boundRunSteps(withoutThinking(consoleRunSteps(events)), runStepsBytesMax)
 	full = scrubRunResult(result)
@@ -319,12 +363,21 @@ func boundRunSteps(steps []lib.ConsoleStep, limit int) (kept []lib.ConsoleStep, 
 // text is (consoleStepText). A result longer than runStepsScrubMax is cut
 // there first, and runStepsScrubTail more is dropped from the scrubbed end.
 // Either way far more is left than the record keeps.
-func scrubRunResult(result string) string {
+func scrubRunResult(result string) runResult {
 	if len(result) <= runStepsScrubMax {
-		return answerscrub.ScrubInline(result)
+		return runResult{text: answerscrub.ScrubInline(result)}
 	}
-	scrubbed := answerscrub.ScrubInline(result[:runeStart(result, runStepsScrubMax)])
-	return scrubbed[:runeStart(scrubbed, max(len(scrubbed)-runStepsScrubTail, 0))]
+	read := runeStart(result, runStepsScrubMax)
+	scrubbed := answerscrub.ScrubInline(result[:read])
+	end := runeStart(scrubbed, max(len(scrubbed)-runStepsScrubTail, 0))
+	return runResult{text: scrubbed[:end], dropped: len(result) - read + len(scrubbed) - end}
+}
+
+// runResult is a result as scrubbed, and the bytes dropped from its end
+// before and after the scrub (scrubRunResult), which a cut note counts.
+type runResult struct {
+	text    string
+	dropped int
 }
 
 // runeStart is the largest index at most n that starts a rune in s.
@@ -338,20 +391,23 @@ func runeStart(s string, n int) int {
 	return n
 }
 
-// cutRunResult cuts text to limit bytes at a rune boundary, the note included,
-// and says how much was cut.
-func cutRunResult(text string, limit int) string {
-	if len(text) <= limit {
+// cutRunResult cuts r's text to limit bytes at a rune boundary, the note
+// included, and says how much of the result was cut, what the scrub's read
+// dropped included.
+func cutRunResult(r runResult, limit int) string {
+	text := r.text
+	if len(text) <= limit && r.dropped == 0 {
 		return text
 	}
-	end := runeStart(text, max(limit-len(fmt.Sprintf(runStepsResultCutNote, len(text))), 0))
-	return text[:end] + fmt.Sprintf(runStepsResultCutNote, len(text)-end)
+	total := len(text) + r.dropped
+	end := runeStart(text, max(min(limit-len(fmt.Sprintf(runStepsResultCutNote, total)), len(text)), 0))
+	return text[:end] + fmt.Sprintf(runStepsResultCutNote, total-end)
 }
 
-// encodeRunSteps is rec's stored JSON, below runStepsValueMax: when the
+// encodeRunSteps is rec's stored JSON, at most runStepsEncodedMax: when the
 // escaping took it over, the result (full, before any cut) is cut further
 // first, then steps are dropped at the gap, counted in Cut from CutAt.
-func encodeRunSteps(rec lib.ConsoleRunRecord, full string) ([]byte, error) {
+func encodeRunSteps(rec lib.ConsoleRunRecord, full runResult) ([]byte, error) {
 	for {
 		var buf bytes.Buffer
 		enc := json.NewEncoder(&buf)
@@ -361,7 +417,7 @@ func encodeRunSteps(rec lib.ConsoleRunRecord, full string) ([]byte, error) {
 			return nil, err
 		}
 		data := bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
-		over := len(data) - (runStepsValueMax - 1)
+		over := len(data) - runStepsEncodedMax
 		if over <= 0 {
 			return data, nil
 		}

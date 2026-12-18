@@ -585,7 +585,7 @@ func NewMetrics() *Metrics {
 			Namespace: metricsNamespace,
 			Subsystem: metricsSubsystem,
 			Name:      runStepsWriteFailuresName,
-			Help:      "Finished unattended runs whose steps record (SCHEDULED_RUN_STEPS or EVENT_RUN_STEPS) the gateway could not write, by reason: tasks_read (TASKS did not give the run's events), missing_bucket, refused (the bus refused the gateway's grant), full (the bucket is full), timeout, too_large, other. The run's report is written either way.",
+			Help:      "Finished unattended runs whose steps record (SCHEDULED_RUN_STEPS or EVENT_RUN_STEPS) the gateway could not write, by reason: tasks_read (TASKS did not give the run's events), missing_bucket, refused (the bus's nats.conf lacks the gateway's grant on the bucket, as when the gateway rolled ahead of the operator), full (the bucket is full), timeout, too_large, other. missing_bucket and refused both mean the operator that provisions the buckets and their grants has not rolled out yet. The run's report is written either way.",
 		}, []string{labelReason}),
 		messagesInbound: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Namespace: metricsNamespace,

@@ -1435,13 +1435,14 @@ func (g *Gateway) RunWith(ctx context.Context, o RunOptions) error {
 		// was not started while the adapter can still post.
 		g.refuseParkedAtStop()
 		g.relayInFlight.drain(drain)
-		// The run steps writes the rendered terminals started, each on its
-		// own budget: waited for as long as the batches were, except on a
-		// lost lease (stopRunSteps).
-		g.stopRunSteps(context.Cause(ctx), drain)
 		if sub != nil {
 			sub.Stop()
 		}
+		// The run steps writes the rendered terminals started, each on its
+		// own budget: waited for as long as the batches were, except on a
+		// lost lease (stopRunSteps), and after the give-back above, which
+		// they must not hold up.
+		g.stopRunSteps(context.Cause(ctx), drain)
 		closeAdapter(g.adapter)
 	}()
 
