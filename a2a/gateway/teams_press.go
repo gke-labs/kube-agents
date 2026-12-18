@@ -146,9 +146,12 @@ func teamsConfirmActions(c ConfirmControl) []map[string]any {
 
 // PostConfirm posts the Confirm control for c (ConfirmPoster): the offer's
 // summary (confirmControlText) on a card of its own, with the button. With
-// cards off the post is plain text and has no button, as a line's Stop
-// has none there.
+// cards off nothing is posted (errNoConfirmControl): the post would be
+// plain text with no button, and Teams has no typed confirm.
 func (a *TeamsAdapter) PostConfirm(conversation string, c ConfirmControl) (string, error) {
+	if !a.adaptiveCards {
+		return "", errNoConfirmControl
+	}
 	return a.post(conversation, confirmControlText(c.Summary), teamsConfirmActions(c))
 }
 

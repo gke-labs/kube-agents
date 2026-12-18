@@ -964,11 +964,18 @@ func slackWithNote(blocks []map[string]any, note map[string]any) []map[string]an
 // the conversation's thread, as Post writes one, whose text is the offer's
 // summary (confirmControlText, escaped again as mrkdwn for the
 // notification) and whose one button, labelled with the summary
-// (confirmLabel), carries the offer's id in its action_id.
+// (confirmLabel), carries the offer's id in its action_id. A thread-less
+// DM (slack:dm/<channel>) draws none, errNoConfirmControl: the control
+// would post at the top level, and a press there binds to the thread the
+// control roots (slackClickConversation), a conversation with no offer,
+// so every press would be refused.
 func (s *SlackAdapter) PostConfirm(conversation string, c ConfirmControl) (string, error) {
 	channel, threadTS, ok := slackChannelThread(conversation)
 	if !ok {
 		return "", fmt.Errorf("malformed conversation id %q", conversation)
+	}
+	if threadTS == "" {
+		return "", errNoConfirmControl
 	}
 	text := confirmControlText(c.Summary)
 	blocks, err := slackRawBlocks(slackConfirmBlocks(c))

@@ -60,13 +60,18 @@ type ConfirmControl struct {
 }
 
 // confirmSummaryText is an offer's summary as a control shows it: one line
-// that mentions nobody and links nowhere. Every line or paragraph
-// separator (U+2028, U+2029, and any other space but the plain one) is a
-// space; an angle bracket, which opens a Slack mention (<!channel>,
-// <@U…>), a Slack link or a Google Chat mention (<users/…>), becomes its
-// single-quote lookalike; and an at sign, which opens @everyone and @here,
-// becomes the full-width one. A markdown link needs a square bracket,
-// which an offer's summary never holds (offerSummaryWellFormed).
+// that mentions nobody, formats nothing and links nowhere, the same on
+// every backend that draws a control. Every line or paragraph separator
+// (U+2028, U+2029, and any other space but the plain one) is a space; an
+// angle bracket, which opens a Slack mention (<!channel>, <@U…>), a Slack
+// link or a Google Chat mention (<users/…>), becomes its single-quote
+// lookalike; an at sign, which opens @everyone and @here, becomes the
+// full-width one; and each emphasis or code mark (* _ ~ `) becomes a
+// lookalike that no markdown reads (∗ ˍ ∼ ˋ). A markdown link needs a
+// square bracket, which an offer's summary never holds
+// (offerSummaryWellFormed), and a bare URL's "://" has its slashes swapped
+// for division slashes, so no backend auto-links it. A bare domain with no
+// scheme (example.com) is left as written.
 func confirmSummaryText(s string) string {
 	var b strings.Builder
 	for _, r := range s {
@@ -77,6 +82,14 @@ func confirmSummaryText(s string) string {
 			b.WriteRune('›')
 		case r == '@':
 			b.WriteRune('＠')
+		case r == '*':
+			b.WriteRune('∗')
+		case r == '_':
+			b.WriteRune('ˍ')
+		case r == '~':
+			b.WriteRune('∼')
+		case r == '`':
+			b.WriteRune('ˋ')
 		case r == '[':
 			b.WriteRune('(')
 		case r == ']':
@@ -87,8 +100,13 @@ func confirmSummaryText(s string) string {
 			b.WriteRune(r)
 		}
 	}
-	return strings.TrimSpace(b.String())
+	return strings.TrimSpace(strings.ReplaceAll(b.String(), "://", confirmSchemeBreak))
 }
+
+// confirmSchemeBreak stands in for a URL's "://" in a summary
+// (confirmSummaryText): division slashes, which no auto-linker reads as a
+// scheme's.
+const confirmSchemeBreak = ":∕∕"
 
 // confirmLabel is a Confirm button's label: confirmLabelPrefix and the
 // summary (confirmSummaryText), cut to confirmLabelMax runes with an

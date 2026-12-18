@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -53,13 +54,14 @@ func (a *fakeAdapter) editedTo(message, needle string) bool {
 
 // hostileSummary is a summary that passes offerSummaryWellFormed and that
 // would ping, break a line or format if rendered raw.
-const hostileSummary = "ping <!channel> <@U123> @everyone @here then more *bold* <https://evil.example|click>"
+const hostileSummary = "ping <!channel> <@U123> @everyone @here then more *bold* _italic_ ~strike~ `code` https://evil.example/x <https://evil.example|click>"
 
 // assertConfirmEscaped fails when s carries any of hostileSummary's
-// mentions, separators or link syntax, or runs past max runes.
+// mentions, separators, emphasis or code marks, link syntax or bare URL
+// scheme, or runs past max runes.
 func assertConfirmEscaped(t *testing.T, what, s string, max int) {
 	t.Helper()
-	for _, bad := range []string{"<!channel>", "<@U", "@everyone", "@here", " ", " ", "\n", "<https:", "<", ">"} {
+	for _, bad := range []string{"<!channel>", "<@U", "@everyone", "@here", " ", " ", "\n", "<https:", "<", ">", "*", "_", "~", "`", "://"} {
 		if strings.Contains(s, bad) {
 			t.Errorf("%s %q holds %q", what, s, bad)
 		}
@@ -69,8 +71,8 @@ func assertConfirmEscaped(t *testing.T, what, s string, max int) {
 	}
 }
 
-// The summary is one line that mentions nobody and links nowhere, and the
-// label is cut to the backends' limit.
+// The summary is one line that mentions nobody, formats nothing and links
+// nowhere, and the label is cut to the backends' limit.
 func TestConfirmControl_TheSummaryIsEscaped(t *testing.T) {
 	if !offerSummaryWellFormed(hostileSummary) {
 		t.Fatal("the hostile summary would make no offer; the test is moot")
@@ -93,7 +95,10 @@ func TestConfirmControl_TheSummaryIsEscaped(t *testing.T) {
 // confirmBackend is a backend that draws the control, as its rig needs it.
 type confirmBackend struct {
 	name, backend, conv, kind string
-	requester, other          string
+	// convB is another conversation on the backend, where conv's offer is
+	// foreign.
+	convB            string
+	requester, other string
 	// msgID names a typed message on the backend.
 	msgID func(n int) string
 	// viewer is a click's user name, on Google Chat alone.
@@ -104,7 +109,7 @@ type confirmBackend struct {
 func confirmBackends() []confirmBackend {
 	return []confirmBackend{
 		{
-			name: "slack", backend: slackBackend, conv: "slack:C1/40.0", kind: sessionKindGroup, requester: "U1", other: "U2",
+			name: "slack", backend: slackBackend, conv: "slack:C1/40.0", convB: "slack:C1/41.0", kind: sessionKindGroup, requester: "U1", other: "U2",
 			msgID: func(n int) string { return fmt.Sprintf("%d.0", 100+n) },
 			cfg: func(t *testing.T) func(*Config) {
 				mapFile := filepath.Join(t.TempDir(), "principal-map")
@@ -115,7 +120,7 @@ func confirmBackends() []confirmBackend {
 			},
 		},
 		{
-			name: "gchat", backend: gchatBackend, conv: "gchat:spaces/S1/threads/T-confirm", kind: sessionKindGroup,
+			name: "gchat", backend: gchatBackend, conv: "gchat:spaces/S1/threads/T-confirm", convB: "gchat:spaces/S1/threads/T-confirm-b", kind: sessionKindGroup,
 			requester: gateRequester, other: gateOther, viewer: gateViewers,
 			msgID: func(n int) string { return fmt.Sprintf("spaces/S1/messages/M%d", n) },
 			cfg: func(*testing.T) func(*Config) {
@@ -123,7 +128,7 @@ func confirmBackends() []confirmBackend {
 			},
 		},
 		{
-			name: "teams", backend: teamsBackend, conv: teamsGateChannel, kind: sessionKindGroup,
+			name: "teams", backend: teamsBackend, conv: teamsGateChannel, convB: "teams:19:gate@thread.tacv2;messageid=1794603936999", kind: sessionKindGroup,
 			requester: teamsGateRequester, other: teamsGateOther,
 			msgID: func(n int) string { return fmt.Sprintf("17946039361%02d", n) },
 			cfg: func(*testing.T) func(*Config) {
@@ -233,6 +238,12 @@ func TestConfirmControl_APressConfirmsOnceOnEachBackend(t *testing.T) {
 				}
 			}
 
+			// The live offer's id pressed from another conversation is
+			// refused: an offer is its own conversation's alone.
+			elsewhere := b
+			elsewhere.conv = b.convB
+			refusedPress(t, r, elsewhere, b.requester, b.msgID(14), second.ID, 3, 2)
+
 			pressConfirm(r, b, b.requester, b.msgID(12), second.ID)
 			confirmed := nextTask(t, r, "platform", 3)
 			waitForRecord(t, r, b.conv, "the confirmed task", func(rec *SessionRecord) bool {
@@ -243,7 +254,7 @@ func TestConfirmControl_APressConfirmsOnceOnEachBackend(t *testing.T) {
 			completeTask(t, r.execFor(t, confirmed, "platform"), "opened it")
 			waitForRecord(t, r, b.conv, "the confirmed task's end", func(rec *SessionRecord) bool { return rec.ActiveTask == nil })
 
-			refusedPress(t, r, b, b.requester, b.msgID(13), second.ID, 3, 3)
+			refusedPress(t, r, b, b.requester, b.msgID(13), second.ID, 4, 3)
 			if got := len(r.adapter.confirmsCopy()); got != 2 {
 				t.Errorf("controls drawn = %d, want 2: a reply with no offer draws none", got)
 			}
@@ -370,11 +381,15 @@ func TestConfirmControl_SlackDrawsAButtonNamingTheOffer(t *testing.T) {
 	if posted.channel != "C1" || posted.thread != "40.0" {
 		t.Errorf("posted in %s/%s, want the conversation's thread", posted.channel, posted.thread)
 	}
-	for _, bad := range []string{"<!channel>", "<@U", "@everyone", "@here", " "} {
-		if strings.Contains(posted.text, bad) {
-			t.Errorf("notification text %q holds %q", posted.text, bad)
-		}
+	assertConfirmEscaped(t, "notification text", posted.text, 0)
+	// The closing edit's line goes through Edit's mrkdwn as any line does.
+	if err := a.Edit("slack:C1/40.0", ts, confirmClosedConfirmed+confirmSummaryText(hostileSummary)); err != nil {
+		t.Fatal(err)
 	}
+	api.mu.Lock()
+	closed := api.updated[0].text
+	api.mu.Unlock()
+	assertConfirmEscaped(t, "closed line", closed, 0)
 	blocks := slackConfirmBlocks(ConfirmControl{Offer: "abc123", Summary: hostileSummary})
 	raw, _ := json.Marshal(blocks)
 	var decoded []struct {
@@ -615,5 +630,96 @@ func TestConfirmControl_TeamsPressIsAConfirm(t *testing.T) {
 		if msg, reason := a.classify(decodeTeamsActivity(t, act)); reason == "" {
 			t.Errorf("%s was a turn: %+v", name, msg)
 		}
+	}
+}
+
+// A thread-less Slack DM draws no control: a press there would bind to the
+// thread the control roots, which holds no offer. A threaded DM draws one.
+func TestConfirmControl_SlackThreadlessDMDrawsNone(t *testing.T) {
+	api := &fakeSlackAPI{}
+	a := newTestSlackAdapter(api)
+	if _, err := a.PostConfirm("slack:dm/D1", ConfirmControl{Offer: "abc123", Summary: "x"}); !errors.Is(err, errNoConfirmControl) {
+		t.Fatalf("err = %v, want errNoConfirmControl", err)
+	}
+	api.mu.Lock()
+	posted := len(api.posted)
+	api.mu.Unlock()
+	if posted != 0 {
+		t.Fatalf("posted %d, want nothing", posted)
+	}
+	if _, err := a.PostConfirm("slack:dm/D1/40.0", ConfirmControl{Offer: "abc123", Summary: "x"}); err != nil {
+		t.Fatalf("a threaded DM: %v", err)
+	}
+}
+
+// Teams with cards off draws no control: the post would carry no button.
+func TestConfirmControl_TeamsWithCardsOffDrawsNone(t *testing.T) {
+	relay := newFakeTeamsRelay(t, nil)
+	a := newTestTeamsAdapter(t, relay.srv.URL, testTeamsTenant)
+	a.adaptiveCards = false
+	if _, err := a.PostConfirm("teams:"+testTeamsChannel, ConfirmControl{Offer: "abc123", Summary: "x"}); !errors.Is(err, errNoConfirmControl) {
+		t.Fatalf("err = %v, want errNoConfirmControl", err)
+	}
+	relay.mu.Lock()
+	defer relay.mu.Unlock()
+	if len(relay.apiCall) != 0 {
+		t.Fatalf("api calls %v, want none", relay.apiCall)
+	}
+}
+
+// The closing edit (closeOfferControl's, a text edit through EditMessage)
+// takes Google Chat's Confirm button off, and its line is escaped.
+func TestConfirmControl_GchatClosingEditRemovesTheButton(t *testing.T) {
+	f := newFakeChatRelay(t)
+	f.responses["spaces.messages/create"] = map[string]any{"name": "spaces/S1/messages/C1"}
+	f.responses["spaces.messages/patch"] = map[string]any{"name": "spaces/S1/messages/C1"}
+	a := newTestGchatAdapterWithRelay(t, f)
+	conv := "gchat:spaces/S1/threads/T1"
+	id, err := a.PostConfirm(conv, ConfirmControl{Offer: "abc123", Summary: hostileSummary})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.EditMessage(conv, id, OutMessage{Text: confirmClosedConfirmed + confirmSummaryText(hostileSummary)}); err != nil {
+		t.Fatal(err)
+	}
+	c := f.call(1)
+	if labels, _, _, _ := stopButtons(t, c); c.method != "patch" || len(labels) != 0 {
+		t.Fatalf("closing edit %s kept buttons %v", c.method, labels)
+	}
+	text, _ := c.arguments["body"].(map[string]any)["text"].(string)
+	assertConfirmEscaped(t, "closed line", text, 0)
+}
+
+// The closing edit takes Teams's Confirm button off, and its line is
+// escaped.
+func TestConfirmControl_TeamsClosingEditRemovesTheButton(t *testing.T) {
+	relay := newFakeTeamsRelay(t, nil)
+	a := newTestTeamsAdapter(t, relay.srv.URL, testTeamsTenant)
+	conv := "teams:" + testTeamsChannel
+	id, err := a.PostConfirm(conv, ConfirmControl{Offer: "abc123", Summary: hostileSummary})
+	if err != nil || id == "" {
+		t.Fatalf("post: %q %v", id, err)
+	}
+	if len(teamsLineActions(t, relay, 0)) != 1 {
+		t.Fatal("the control has no button")
+	}
+	if err := a.EditMessage(conv, id, OutMessage{Text: confirmClosedConfirmed + confirmSummaryText(hostileSummary)}); err != nil {
+		t.Fatal(err)
+	}
+	if actions := teamsLineActions(t, relay, 1); len(actions) != 0 {
+		t.Fatalf("closing edit kept actions %v", actions)
+	}
+	relay.mu.Lock()
+	texts := jsonStrings(relay.apiCall[1]["payload"])
+	relay.mu.Unlock()
+	shown := false
+	for _, text := range texts {
+		if strings.Contains(text, "then more") {
+			shown = true
+			assertConfirmEscaped(t, "closed line", text, 0)
+		}
+	}
+	if !shown {
+		t.Errorf("the closed line shows no summary: %q", texts)
 	}
 }
