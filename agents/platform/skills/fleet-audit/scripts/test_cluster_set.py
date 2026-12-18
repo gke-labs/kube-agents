@@ -3,7 +3,9 @@
 import argparse
 import copy
 import json
+import os
 import sys
+import threading
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -86,7 +88,6 @@ class LoadTest(ClusterSetTestCase):
                 "unknown": None,
             },
             "an empty at with no clusters": {"projects": [{"project": "p", "at": "", "complete": False, "clusters": []}]},
-            "fields Go doesn't know": {"projects": [], "extra": 1},
             "exactly the cluster cap": {
                 "projects": [{"project": "p", "at": AT, "complete": True, "clusters": [["l", f"c-{i}"] for i in range(cluster_set.MAX_CLUSTERS)]}]
             },
@@ -184,6 +185,92 @@ class LoadTest(ClusterSetTestCase):
         self.assertIsNotNone(self.load(at_cap))
         self.assertIsNone(self.load(at_cap + " "))
 
+    def test_refuses_any_key_but_the_known_ones(self):
+        # Go's json matches keys case-insensitively (Unicode folding, last
+        # match wins), so a variant spelling would read differently there;
+        # the gateway writes only the known keys, so refuse every other.
+        def entry(i, key, value):
+            doc = a_set()
+            doc["projects"][i][key] = value
+            return doc
+
+        def top(key, value):
+            doc = a_set()
+            doc[key] = value
+            return doc
+
+        cases = {
+            "Unknown": json.dumps(top("Unknown", True)),
+            "the Kelvin-sign unknown": json.dumps(top("un\u212anown", True), ensure_ascii=False),
+            "COMPLETE": json.dumps(entry(0, "COMPLETE", False)),
+            "a second Clusters": json.dumps(entry(0, "Clusters", [["us-central1-a", "prod"]])),
+            "notcarried": json.dumps(top("notcarried", ["team-a"])),
+            "an unknown top-level field": json.dumps(top("extra", 1)),
+            "an unknown entry field": json.dumps(entry(2, "note", "x")),
+        }
+        for name, content in cases.items():
+            with self.subTest(name):
+                self.assertIsNone(self.load(content))
+
+    def test_refuses_a_set_go_would_marshal_past_256_kib(self):
+        # Go re-marshals the set and refuses it past the byte bound, writing
+        # "complete":false on every entry that omitted it: bare entries fit the
+        # raw cap here and not the canonical one.
+        doc = {"projects": [{"project": f"p{i:05d}", "clusters": []} for i in range(7000)]}
+        doc["projects"].append({"project": "zz-complete", "at": AT, "complete": True, "clusters": [["us-east1", "prod"]]})
+        raw = json.dumps(doc, separators=(",", ":"))
+        self.assertLess(len(raw), cluster_set.MAX_BYTES)
+        for e in doc["projects"]:
+            e.setdefault("complete", False)
+        self.assertGreater(len(json.dumps(doc, separators=(",", ":"))), cluster_set.MAX_BYTES)
+        self.assertIsNone(self.load(raw))
+
+    def finishes_promptly(self, path):
+        """load(path) as the env's own path, in a thread: (finished in 2s, result)."""
+        out = []
+        t = threading.Thread(target=lambda: out.append(cluster_set.load(path, environ={cluster_set.ENV_VAR: path})), daemon=True)
+        t.start()
+        t.join(2)
+        if t.is_alive():  # unblock a reader stuck opening a FIFO
+            os.close(os.open(path, os.O_WRONLY | os.O_NONBLOCK))
+            t.join(2)
+            return False, out
+        return True, out
+
+    def test_refuses_a_fifo_promptly(self):
+        fifo = str(self.dir / "set.fifo")
+        os.mkfifo(fifo)
+        finished, out = self.finishes_promptly(fifo)
+        self.assertTrue(finished, "load blocked on a FIFO")
+        self.assertEqual(out, [None])
+
+    def test_refuses_a_fifo_holding_a_valid_set(self):
+        fifo = str(self.dir / "full.fifo")
+        os.mkfifo(fifo)
+        reader = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+        self.addCleanup(os.close, reader)
+        writer = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+        self.addCleanup(os.close, writer)
+        os.write(writer, json.dumps(a_set()).encode())
+        finished, out = self.finishes_promptly(fifo)
+        self.assertTrue(finished)
+        self.assertEqual(out, [None], "only a regular file is read")
+
+    def test_refuses_a_symlink(self):
+        target = self.write(a_set())
+        link = str(self.dir / "link.json")
+        os.symlink(target, link)
+        finished, out = self.finishes_promptly(link)
+        self.assertTrue(finished)
+        self.assertEqual(out, [None], "a symlink to a valid set")
+
+    def test_refuses_non_ascii_digits_in_at(self):
+        for at in ("２０２６-12-18T10:00:00Z", "٢٠٢٦-12-18T10:00:00Z", "2026-12-18T10:00:0٠Z"):
+            with self.subTest(at=at):
+                doc = a_set()
+                doc["projects"][0]["at"] = at
+                self.assertIsNone(self.load(json.dumps(doc, ensure_ascii=False)))
+
     def test_refuses_a_missing_or_unreadable_file(self):
         missing = str(self.dir / "absent.json")
         self.assertIsNone(cluster_set.load(missing, environ={cluster_set.ENV_VAR: missing}))
@@ -273,10 +360,15 @@ class StatusTest(ClusterSetTestCase):
             (True, ""),
         )
 
-    def test_a_naive_now_reads_as_utc(self):
+    def test_a_naive_now_is_a_caller_bug(self):
         cs = self.loaded(a_set())
         naive = datetime(2026, 12, 18, 10, 40, 1)
-        self.assertEqual(cs.status("team-a", now=naive, max_age=timedelta(minutes=40)).reason, cluster_set.REASON_STALE)
+        with self.assertRaises(TypeError):
+            cs.status("team-a", now=naive, max_age=timedelta(minutes=40))
+        with self.assertRaises(TypeError):
+            cs.covers("team-a", [], now=naive, max_age=timedelta(minutes=40))
+        with self.assertRaises(TypeError, msg="even with no max_age to compare it to"):
+            cs.status("team-a", now=naive)
 
 
 class CoversTest(ClusterSetTestCase):
@@ -292,6 +384,12 @@ class CoversTest(ClusterSetTestCase):
         self.assertTrue(why.startswith(cluster_set.REASON_NOT_DELEGATED), why)
         self.assertIn("1 of 2", why)
         self.assertEqual(cs.covers("team-a", [])[1], cluster_set.REASON_NOT_DELEGATED + " (2 of 2 missing)")
+
+    def test_a_complete_project_of_no_clusters_is_covered_by_nothing(self):
+        # By design: a complete listing of no clusters needs no record.
+        doc = a_set()
+        doc["projects"].append({"project": "team-e", "at": AT, "complete": True, "clusters": []})
+        self.assertEqual(self.loaded(doc).covers("team-e", []), (True, ""))
 
     def test_extra_collected_clusters_are_allowed(self):
         cs = self.loaded(a_set())
@@ -314,19 +412,26 @@ class CoversTest(ClusterSetTestCase):
         self.assertEqual(cs.covers("team-a", [("us-east1", "prod"), ("us-central1-a", "prod")]), (False, cluster_set.REASON_NO_SET))
 
 
+def a_carried_set():
+    """a_set with every project carried: what a fleet-wide check can judge over."""
+    doc = a_set()
+    del doc["notCarried"]
+    return doc
+
+
 class CoversAllTest(ClusterSetTestCase):
     def test_true_only_when_every_project_is_covered(self):
-        doc = a_set()
+        doc = a_carried_set()
         doc["projects"][1]["complete"] = True
         cs = self.loaded(doc)
         collected = {"team-a": [("us-east1", "prod"), ("us-central1-a", "prod")], "team-b": [("europe-west1", "edge")]}
         self.assertEqual(cs.covers_all(collected, projects=["team-b", "team-a"]), (True, ""))
 
     def test_names_the_first_failing_project_in_sorted_order(self):
-        cs = self.loaded(a_set())
+        cs = self.loaded(a_carried_set())
         collected = {"team-a": [("us-east1", "prod"), ("us-central1-a", "prod")]}
         self.assertEqual(
-            cs.covers_all(collected, projects=["team-z", "team-q", "team-b", "team-a"]),
+            cs.covers_all(collected, projects=["team-q", "team-b", "team-a"]),
             (False, f"team-b: {cluster_set.REASON_INCOMPLETE}"),
         )
         self.assertEqual(
@@ -335,8 +440,27 @@ class CoversAllTest(ClusterSetTestCase):
             "a project missing from the mapping has nothing collected",
         )
 
+    def test_an_unknown_set_covers_no_fleet(self):
+        doc = a_carried_set()
+        doc["unknown"] = True
+        self.assertEqual(self.loaded(doc).covers_all({}, projects=[]), (False, cluster_set.REASON_NO_SET))
+
+    def test_no_projects_is_no_fleet_to_judge(self):
+        cs = self.loaded(a_carried_set())
+        self.assertEqual(cs.covers_all({}, projects=[]), (False, cluster_set.REASON_NO_PROJECTS))
+
+    def test_a_project_left_out_of_the_set_fails_the_fleet(self):
+        doc = a_carried_set()
+        doc["projects"][1]["complete"] = True
+        doc["notCarried"] = ["team-z", "team-y"]
+        collected = {"team-a": [("us-east1", "prod"), ("us-central1-a", "prod")], "team-b": [("europe-west1", "edge")]}
+        self.assertEqual(
+            self.loaded(doc).covers_all(collected, projects=["team-a", "team-b"]),
+            (False, f"team-y: {cluster_set.REASON_NOT_CARRIED}"),
+        )
+
     def test_passes_max_age_through(self):
-        cs = self.loaded(a_set())
+        cs = self.loaded(a_carried_set())
         collected = {"team-a": [("us-east1", "prod"), ("us-central1-a", "prod")]}
         self.assertEqual(
             cs.covers_all(collected, projects=["team-a"], now=AT_TIME + timedelta(hours=1), max_age=timedelta(minutes=40)),
@@ -392,6 +516,19 @@ class JudgeableTest(ClusterSetTestCase):
                         "2026-12-18T9:59:59Z", "2026-02-30T09:59:59Z", "2026-12-18T09:59:59.Z", "1766052000", None, 1766052000):
             with self.subTest(created=created):
                 self.assertIs(cs.judgeable("team-a", created), False)
+
+    def test_non_ascii_digits_are_unparsable(self):
+        cs = self.loaded(a_set())
+        for created in ("２０２６-12-18T09:59:59Z", "٢٠٢٦-12-18T09:59:59Z", "2026-12-18T09:59:59.٥Z", "2026-12-18T01:59:59-0٨:00"):
+            with self.subTest(created=created):
+                self.assertIs(cs.judgeable("team-a", created), False)
+
+    def test_needs_a_known_set_and_a_complete_project(self):
+        cs = self.loaded(a_set())
+        self.assertIs(cs.judgeable("team-b", "2020-01-01T00:00:00Z"), False, "incomplete, with an at")
+        doc = a_set()
+        doc["unknown"] = True
+        self.assertIs(self.loaded(doc).judgeable("team-a", "2020-01-01T00:00:00Z"), False, "an unknown set")
 
     def test_needs_the_projects_at(self):
         cs = self.loaded(a_set())

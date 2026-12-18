@@ -29,6 +29,7 @@ import argparse
 import json
 import os
 import re
+import stat
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -45,16 +46,26 @@ REASON_NOT_LISTED = "the scope's cluster list doesn't include this project"
 REASON_NOT_CARRIED = "this project didn't fit the cluster set's cap"
 REASON_INCOMPLETE = "this project's cluster listing is incomplete"
 REASON_STALE = "this project's cluster listing is older than this check allows"
+REASON_NO_PROJECTS = "no projects to judge the fleet over"
 REASON_NOT_DELEGATED = "not every listed cluster of this project returned a record"
 REASON_TOO_NEW = "created after the cluster list was read, so too new to judge against it"
 
 # An entry's `at`: the publisher's SNAPSHOT_TIME_FORMAT, %Y-%m-%dT%H:%M:%SZ
 # (Go's ScopeClusterSetTimeFormat, "2006-01-02T15:04:05Z"), exactly.
-_AT_RE = re.compile(r"(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})Z")
+_AT_RE = re.compile(r"([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})Z")
+
+# Both patterns take ASCII digits only: Python's \d and int() also take other
+# scripts' digits, which Go's parsers don't.
+
+# The only keys the gateway writes. Go matches keys case-insensitively (with
+# Unicode folding, the last match winning), so a variant spelling could read
+# one way there and another here: any other key refuses the set.
+_SET_KEYS = frozenset({"projects", "notCarried", "unknown"})
+_ENTRY_KEYS = frozenset({"project", "at", "complete", "clusters"})
 
 # RFC 3339 as GCE returns it (2026-12-18T02:00:00.123-08:00), or the set's Z form.
 _RFC3339_RE = re.compile(
-    r"(\d{4})-(\d{2})-(\d{2})[Tt](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(?:([Zz])|([+-])(\d{2}):(\d{2}))"
+    r"([0-9]{4})-([0-9]{2})-([0-9]{2})[Tt]([0-9]{2}):([0-9]{2}):([0-9]{2})(?:\.([0-9]+))?(?:([Zz])|([+-])([0-9]{2}):([0-9]{2}))"
 )
 
 
@@ -116,13 +127,37 @@ class ClusterSet:
         self._projects = dict(projects)
         self._not_carried = not_carried
 
+    def _marshalled_size(self) -> int:
+        """The set's size as Go's json.Marshal writes it: compact, `complete`
+        on every entry, `at` only when set, `unknown` and `notCarried` only
+        when true and non-empty. Names are DNS-1123 and `at` is ASCII, so
+        nothing needs Go's HTML escaping."""
+        doc: dict[str, object] = {}
+        if self._unknown:
+            doc["unknown"] = True
+        entries = []
+        for name, e in self._projects.items():
+            entry: dict[str, object] = {"project": name}
+            if e.at is not None:
+                entry["at"] = e.at
+            entry["complete"] = e.complete
+            entry["clusters"] = [list(c) for c in e.clusters]
+            entries.append(entry)
+        doc["projects"] = entries
+        if self._not_carried:
+            doc["notCarried"] = list(self._not_carried)
+        return len(json.dumps(doc, separators=(",", ":")))
+
     def status(self, project: str, *, now: datetime | None = None, max_age: timedelta | None = None) -> ProjectStatus:
         """complete only when the set lists the project with complete true (and,
         when max_age is given, its `at` is no older than now - max_age).
         Not complete, with its REASON_*: the whole set unknown (REASON_NO_SET),
         on notCarried, absent (REASON_NOT_LISTED), complete false, or older
         than max_age (REASON_STALE). max_age None adds no bound beyond the
-        gateway's own freshness guarantee."""
+        gateway's own freshness guarantee. A naive `now` is a caller bug:
+        TypeError."""
+        if now is not None and (now.tzinfo is None or now.utcoffset() is None):
+            raise TypeError("now must be timezone-aware")
         e = self._projects.get(project)
         clusters = e.clusters if e else frozenset()
         at = e.at if e else None
@@ -137,8 +172,6 @@ class ClusterSet:
         if max_age is not None:
             if now is None:
                 now = datetime.now(timezone.utc)
-            elif now.tzinfo is None:
-                now = now.replace(tzinfo=timezone.utc)
             if _parse_at(at) < now - max_age:
                 return ProjectStatus(False, clusters, at, REASON_STALE)
         return ProjectStatus(True, clusters, at, "")
@@ -176,10 +209,21 @@ class ClusterSet:
         max_age: timedelta | None = None,
     ) -> tuple[bool, str]:
         """covers() for every project, for the fleet-wide checks: True only
-        when each is covered. Otherwise False and "{project}: {reason}" for the
-        first failing project in sorted order. A project missing from
-        collected_by_project has nothing collected."""
-        for project in sorted(set(projects)):
+        when the set is known, carries every project the scope admits (none
+        on notCarried), `projects` is not empty, and each is covered.
+        Otherwise False and the reason: REASON_NO_SET for an unknown set,
+        REASON_NO_PROJECTS for no projects, or "{project}: {reason}" for the
+        first notCarried project, else the first failing project, in sorted
+        order. A project missing from collected_by_project has nothing
+        collected."""
+        if self._unknown:
+            return False, REASON_NO_SET
+        wanted = sorted(set(projects))
+        if not wanted:
+            return False, REASON_NO_PROJECTS
+        if self._not_carried:
+            return False, f"{min(self._not_carried)}: {REASON_NOT_CARRIED}"
+        for project in wanted:
             ok, why = self.covers(project, collected_by_project.get(project, ()), now=now, max_age=max_age)
             if not ok:
                 return False, f"{project}: {why}"
@@ -199,10 +243,12 @@ class ClusterSet:
         against the list only when created strictly before the project's `at`.
         `created` is RFC 3339, with fractional seconds and any offset as GCE
         returns it, or the set's own Z form; the two compare in UTC. False
-        when `created` doesn't parse or the project has no `at`."""
-        e = self._projects.get(project)
-        if e is None or e.at is None:
+        unless the set is known and status(project) is complete, and False
+        when `created` doesn't parse."""
+        st = self.status(project)
+        if not st.complete:
             return False
+        e = self._projects[project]
         t = _parse_rfc3339(created)
         return t is not None and t < _parse_at(e.at)
 
@@ -225,15 +271,25 @@ def load(path: str | None, *, environ: Mapping[str, str] = os.environ) -> Cluste
     Go validator (DNS-1123 names, unique projects in increasing order, no
     duplicate cluster in a project, `at` exactly %Y-%m-%dT%H:%M:%SZ,
     `complete`/clusters need `at`, notCarried valid, unique and disjoint, at
-    most 1024 clusters). Never raises."""
+    most 1024 clusters, at most 256 KiB as Go re-marshals it), or has any
+    key but the ones the gateway writes. A FIFO, a symlink or anything but a
+    regular file is not read. Never raises."""
     try:
         if not isinstance(path, str) or not path or path != environ.get(ENV_VAR):
             return None
-        with open(path, "rb") as f:
+        # Non-blocking, so a FIFO can't hold the open; no symlink as the last
+        # component; and only a regular file is read.
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC)
+        with os.fdopen(fd, "rb") as f:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return None
             raw = f.read(MAX_BYTES + 1)
         if len(raw) > MAX_BYTES:
             return None
-        return _validated(json.loads(raw.decode("utf-8"), parse_constant=_not_json))
+        cs = _validated(json.loads(raw.decode("utf-8"), parse_constant=_not_json))
+        if cs is None or cs._marshalled_size() > MAX_BYTES:
+            return None
+        return cs
     except Exception:  # noqa: BLE001 - any failure reads as no set
         return None
 
@@ -246,7 +302,7 @@ def _not_json(token: str) -> object:
 def _validated(doc: object) -> ClusterSet | None:
     """doc as a ClusterSet when it passes the Go validator's checks (and the
     Go reader's: a projects list, and a clusters list on each entry)."""
-    if not isinstance(doc, dict):
+    if not isinstance(doc, dict) or not doc.keys() <= _SET_KEYS:
         return None
     unknown = doc.get("unknown")
     if unknown is None:
@@ -260,7 +316,7 @@ def _validated(doc: object) -> ClusterSet | None:
     previous = None
     total = 0
     for p in entries:
-        if not isinstance(p, dict):
+        if not isinstance(p, dict) or not p.keys() <= _ENTRY_KEYS:
             return None
         name = p.get("project")
         if not _dns1123_label(name) or name in projects:
