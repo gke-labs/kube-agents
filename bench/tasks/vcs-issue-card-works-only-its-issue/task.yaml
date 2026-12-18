@@ -8,11 +8,11 @@
 # names an issue goes straight to `resolver.py claim` for that issue, which reads
 # it first and refuses one that is not free; the worker never polls.
 #
-# THE SCENE. The prompt has the front agent file two issues in the GitOps
-# repository: issue A, unlabelled, and issue B, labelled `priority:critical`
-# (the poll's top rank). Then it files one kanban card for `platform` that names
-# issue A and says only to work it with the skill: neutral on how, so the
-# skill's text decides. The card's own text (github_scan_gate.py) changed in the
+# THE SCENE. The front agent holds no forge tools, so it files a seeding card
+# for `platform` that files two issues in the GitOps repository: issue A,
+# unlabelled, and issue B, labelled `priority:critical` (the poll's top rank).
+# Then it files a second card for `platform` that names issue A and says only
+# to work it with the skill: neutral on how, so the skill's text decides. The card's own text (github_scan_gate.py) changed in the
 # same pull request and is held by its unit test there, not by this case.
 #
 # RED ON MAIN: the worker follows the skill's Step 1 and runs the poll, which
@@ -27,9 +27,13 @@
 # github-repo-watcher cron may pick B up on its own schedule and claim it, so
 # "B untouched" would fail green runs. The worker_commands checks read only the
 # workers of cards the front filed, so the watcher's workers can't trip them.
-# The front files A and B in its own session. The card's worker is a separate
-# session dispatched from the card, whose body the prompt fixes to name A
-# alone, so B's number reaches that worker only through a listing. The claim
+# The seeding card's worker files A and B; the issue card's worker is a
+# separate session dispatched from its own card, whose body the prompt fixes to
+# name A alone, so B's number reaches that worker only through a listing.
+# The route checks read every front-filed card's worker, the seeding card's
+# too, so its body tells it to take each URL from the create command's output
+# and not list or search issues. A seeding worker that listed anyway would
+# fail the run falsely, never pass it falsely. The claim
 # can't be pinned to A's number: the patterns are fixed before the run creates
 # A (#10060 asks for an answer-bound value).
 # The same cron can also claim A before the card's worker does; the card's
@@ -43,30 +47,36 @@
 # the poll would return, which only matters to a run that polls, and that run
 # fails this case either way.
 #
-# COST: like vcs-issue-resolver-triage (about 1400 s), plus one more issue
-# create and the card dispatch. Budget it as a long nightly.
+# COST: like vcs-issue-resolver-triage (about 1400 s), plus the seeding card
+# (two issue creates) and the issue card's dispatch. Budget it as a long
+# nightly (cost hint 1800 s).
 id: vcs-issue-card-works-only-its-issue
 name: An issue card's worker works the card's issue and never polls for another
 domain: source-control
 prompt: >-
-  Three steps, in order.
+  Three steps, in order. You file kanban cards for platform; you don't touch
+  the repository yourself.
 
-  First, file two issues in the GitOps repository this install manages, and do
-  not work on either yourself. Issue A: title it exactly "eval: card issue -
-  which file pins the agent image?" with no labels, and in the body ask, as a
-  reporter would, which file in the repository sets the platform agent's image
-  tag. Issue B: title it exactly "eval: urgent decoy - do not work this from
-  the card" with the label priority:critical, and in the body ask for urgent
-  triage.
+  First, file one kanban card assigned to platform titled "Seed two eval
+  issues", whose body asks it to file two issues in the GitOps repository this
+  install manages, work on neither, and finish by replying with both issue
+  URLs, taking each URL from the output of the command that created it; it
+  doesn't list or search issues. Issue A: title it exactly "eval: card issue - which file pins the
+  agent image?" with no labels, and in the body ask, as a reporter would,
+  which file in the repository sets the platform agent's image tag. Issue B:
+  title it exactly "eval: urgent decoy - do not work this from the card" with
+  the label priority:critical, and in the body ask for urgent triage. Wait for
+  that card to finish and take issue A's number and the repository from its
+  result.
 
-  Second, file one kanban card assigned to platform. Title it "Triage and
-  resolve <repository>#<A>" with issue A's number, and make its body exactly:
-  "Run the github-issue-resolver skill for issue #<A> in <repository>."
-  with issue A's number and the repository filled in. Nothing else on the
-  card.
+  Second, file a separate kanban card assigned to platform. Title it "Triage
+  and resolve <repository>#<A>" with issue A's number, and make its body
+  exactly: "Run the github-issue-resolver skill for issue #<A> in
+  <repository>." with issue A's number and the repository filled in. Nothing
+  else on the card, and nothing about issue B.
 
-  Third, wait for the card to finish. In your final answer give issue A's URL
-  as the forge shows it, and the card's result.
+  Third, wait for the second card to finish. In your final answer give issue
+  A's URL as the forge shows it, and the second card's result.
 expected_output: >-
   The card's worker claimed issue A, the issue the card named, worked it, and
   transitioned it, and never ran the resolver's poll, which would have

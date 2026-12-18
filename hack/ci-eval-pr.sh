@@ -5907,8 +5907,9 @@ unit_cost_hint() {
     # last cost tier and was what the deadline truncated first.
     vcs-issue-resolver-triage) echo 1400 ;;
     # #10030: the resolver over a card for one issue while a higher-priority
-    # issue is open; the triage case's cost plus one issue and the card.
-    vcs-issue-card-works-only-its-issue) echo 1500 ;;
+    # issue is open; the triage case's cost plus a seeding card that files two
+    # issues, and the issue card.
+    vcs-issue-card-works-only-its-issue) echo 1800 ;;
     vcs-review-feedback-read-back) echo 700 ;;
     # Nightly-only since #1840. Median of four clean dev-install repetitions
     # (710/710/735/1325s, 2026-09-23): the platform worker fans out to every
