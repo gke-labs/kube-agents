@@ -1047,12 +1047,17 @@ def drive(h: Harness) -> None:
           h.status(conn, first) == "ready" and h.status(conn, second) == "ready")
     # A4 and A4b hold because A1 admitted no worker, and A5 clears the band; the
     # ticks of one section share the last decision, so they run in this order.
+    # The first card waits past a short bound from here on: a held tick refuses
+    # no card, so it is still ready for A4b to spawn.
+    h.configure(memory_budget_mib=BUDGET_MIB, queue_bound_seconds=QUEUE_BOUND_SECONDS)
+    h.backdate(conn, first, OLD_AGE_SECONDS)
     h.use_sample(_sample(USAGE_ELEVATED_MIB))
     asked, res = h.tick(conn)
     record = getattr(res, KA.RESULT_ATTR, {})
-    check("A4. after it, an elevated sample inside the hysteresis band spawns nothing and is limited",
+    check("A4. after it, an elevated sample inside the hysteresis band spawns nothing and refuses nothing",
           asked == [] and res.memory_pressure == "elevated" and record.get("held") is True
-          and record.get("spawn_cap") == 0 and record.get("limited") is True,
+          and record.get("spawn_cap") == 0 and record.get("limited") is True
+          and h.status(conn, first) == "ready" and res.auto_blocked == [],
           h.why(conn, res, first, second))
     h.use_sample(_sample(USAGE_NEAR_OK_MIB))
     asked, res = h.tick(conn)

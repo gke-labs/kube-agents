@@ -42,7 +42,8 @@ Three admission decisions, each a function the dispatcher patch
   per-profile capped, or held back by the per-class slot reservation; a row
   the ready loop never reached is asked the first four. Nor a child of a
   request already running: its wait belongs to the coordinator the thread is
-  subscribed to.
+  subscribed to. Nor on a tick the hysteresis held: the refusal waits for a
+  tick that decides on its reading.
 
 A ``capacity`` block carries one sentence of cause and the options, so the
 front door can answer with the alternatives instead of retrying. Every log
@@ -691,10 +692,10 @@ def container_memory_sample(
 #: What the last tick that read the container decided, as ``(admission,
 #: held_since)``: an ``ADMIT_*`` value, where the next tick's hysteresis starts,
 #: and the :func:`time.monotonic` reading of the first tick of the hold that
-#: decision is part of, or None when the decision was its own reading. One per
-#: process: the gateway ticks every board, and every tick reads the same
-#: container. None before the first such tick, and after a tick decided on
-#: upstream's reading, which has no headroom to hold against.
+#: runs past that tick, or None when none does. One per process: the gateway
+#: ticks every board, and every tick reads the same container. None before the
+#: first such tick, and after a tick decided on upstream's reading, which has no
+#: headroom to hold against.
 _last_decision: Optional[tuple[int, Optional[float]]] = None
 
 
@@ -709,7 +710,7 @@ def admission_with_hysteresis(previous: Optional[int], held_since: Optional[floa
                               available_kib: int, total_kib: int, headroom_mib: int,
                               classify: Callable[[Any, Any], str]) -> tuple[int, int, Optional[float]]:
     """``(reading, decided, held_since)``: what this tick's reading admits, what the tick admits,
-    and when the hold the tick is part of began, None when it decides on its reading.
+    and when the hold that runs past this tick began, None when none does.
 
     A reading that admits less than ``previous``, or the same, decides at once.
     One that admits more is read again with :data:`HYSTERESIS_BAND_MIB` taken
@@ -717,13 +718,23 @@ def admission_with_hysteresis(previous: Optional[int], held_since: Optional[floa
     than ``previous``. So readings that straddle a threshold by less than the
     band keep the last decision, and no tick admits more than its own reading.
     A hold lasts until :data:`HYSTERESIS_HOLD_SECONDS` after its first tick
-    (``held_since``, None when the last tick held nothing): a tick at or past
-    that decides on its reading alone.
+    (``held_since``): a tick at or past that whose reading admits more decides
+    on that reading alone. A reading that admits the same as ``previous`` keeps
+    the hold's start while the band added to its headroom would admit more, a
+    dip of less than the band under the line; noise across the line would
+    otherwise restart the hold at every dip. A deeper reading ends the hold.
     """
     reading = admission_for(classify(available_kib, total_kib), headroom_mib)
-    if previous is None or reading >= previous:
+    if previous is None or reading > previous:
         return reading, reading, None
     band_kib = HYSTERESIS_BAND_MIB * KIB_PER_MIB
+    if reading == previous:
+        if held_since is None:
+            return reading, reading, None
+        raised = admission_for(
+            classify(available_kib + band_kib, total_kib), headroom_mib + HYSTERESIS_BAND_MIB,
+        )
+        return reading, reading, held_since if raised < previous else None
     banded = admission_for(
         classify(max(0, available_kib - band_kib), total_kib), headroom_mib - HYSTERESIS_BAND_MIB,
     )
@@ -799,7 +810,7 @@ def pressure_level_for_tick(result: Any, *, settings: Optional[AdmissionSettings
     budget_mib = None
     usage_mib = None
     source = None
-    reading = admission = hold_start = None
+    reading = admission = hold_start = held_seconds = None
     held = False
     try:
         settings = settings or load_settings(engine=engine)
@@ -826,13 +837,14 @@ def pressure_level_for_tick(result: Any, *, settings: Optional[AdmissionSettings
                         total_kib=sample.get(TOTAL_KEY), headroom_mib=budget_mib - usage_mib,
                         classify=engine.classify,
                     )
-                    held = hold_start is not None
+                    held = admission > reading
+                    held_seconds = moment - hold_start if held else None
                     if held and level == LEVEL_OK:
                         level = LEVEL_ELEVATED
     except Exception as exc:  # noqa: BLE001 - the tick decides anyway
         level = LEVEL_UNKNOWN
         cause = f"the pressure check raised {exc!r}"
-        reading = admission = hold_start = None
+        reading = admission = hold_start = held_seconds = None
         held = False
     # The fail-open fallback sits outside the try so that a sampler that
     # raised reaches it as a sampler that read nothing does.
@@ -853,7 +865,6 @@ def pressure_level_for_tick(result: Any, *, settings: Optional[AdmissionSettings
             LOG_PREFIX, cause,
         )
     _last_decision = None if admission is None else (admission, hold_start)
-    held_seconds = moment - hold_start if held else None
     limited = level in LIMITING_LEVELS
     if limited and not failed_closed:
         logger.warning(
@@ -883,8 +894,9 @@ def cap_spawn_budget(result: Any, spawn_budget: Optional[int]) -> Optional[int]:
     cap is ``(budget - usage) // WORKER_RESERVE_MIB``, or zero on a tick
     :func:`pressure_level_for_tick` held at no worker. A cap of zero is recorded
     as capacity-limiting so an overdue card is refused rather than left
-    waiting; a smaller cap the loop can still spend is left to
-    :func:`tick_was_limited`. Without a reading the budget is unchanged.
+    waiting, unless the tick was held (:func:`tick_was_limited`); a smaller cap
+    the loop can still spend is left to :func:`tick_was_limited`. Without a
+    reading the budget is unchanged.
     """
     record = getattr(result, RESULT_ATTR, None)
     if not isinstance(record, Mapping):
@@ -926,9 +938,15 @@ def tick_was_limited(result: Any, *, spawn_budget: Optional[int], spawned: int) 
     True when memory limited it (recorded by :func:`pressure_level_for_tick`)
     or when its slot budget ran out. A row the sibling kanban_priority patch's
     per-class reservation held back is a quota case, excluded from the
-    refusal rather than a cause of it.
+    refusal rather than a cause of it. A tick the hysteresis held is never
+    limited: its reading would have spawned a card the tick cannot name, so
+    the refusal waits for the first tick that decides on its reading, at most
+    ``HYSTERESIS_HOLD_SECONDS`` later. A hold delays a refusal; it never
+    causes one.
     """
     record = getattr(result, RESULT_ATTR, None)
+    if isinstance(record, Mapping) and record.get(RECORD_HELD):
+        return False
     if isinstance(record, Mapping) and record.get(RECORD_LIMITED):
         return True
     return spawn_budget is not None and spawned >= spawn_budget
