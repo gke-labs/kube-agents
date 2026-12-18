@@ -1151,20 +1151,32 @@ What a reviewer should weigh, stated without softening:
    from before the origin field is shown to no one. No answer names a creator or a tier. A page
    holds at most 20 reports, each cut to 6KiB, read newest first by when the record was last
    written, from at most 500 records; `more` says records were left unread.
-   **Amended 12/18 (#10221):** `chats` is the route's one install-wide list. Anyone whose login
-   token the gateway checks gets the install's Slack, Google Chat, Discord and Teams
-   conversations, whoever's, as metadata alone, most recently active first, at most 100 a page
-   with `more`. A row has an opaque id (an HMAC of the conversation key under the install salt,
-   so no channel, thread or space id), the backend, `dm` or `group`, a channel conversation's
-   title and the last activity. A DM or group DM is listed with its backend and time only. No row
-   carries a key, a requester, a turn count or text other than that title, and none can be
-   opened: `conversation` and `transcript` still take only a console conversation the asker owns.
-   The title is stored on a channel conversation's record from its first ask that started a task,
-   through the Slack thread title's sanitizer, and never changes. A channel is what the adapter
-   reads off the platform: a Slack public or private channel, a Google Chat space (`SPACE`), a
-   Teams channel, a Discord guild channel or thread. A Slack `im` or `mpim`, a Google Chat
-   `DIRECT_MESSAGE` or `GROUP_CHAT`, a Teams personal or group chat, a Discord DM, and anything an
-   adapter can't place (a legacy Google Chat `ROOM`) never get one.
+   **Amended 12/18 (#10221):** the route answers three things: the asker's own console
+   conversations, the report channels they may read (`scheduled`, `alerts`), and `chats`, an
+   install-wide metadata list of chat conversations. Anyone whose login token the gateway checks
+   gets the install's Slack, Google Chat, Discord and Teams conversations, whoever's, most
+   recently active first, at most 100 a page with `more`. A row has an id (an HMAC of the
+   conversation key under the install salt, so no channel, thread or space id), the platform,
+   `dm` or `group` and the last activity, and a title only for an open channel or space
+   conversation. A DM's or group DM's row has an id keyed on the UTC date as well, so it changes
+   daily, and its time to the hour; a channel's id is stable and its time exact. No row carries a
+   key, a requester, a turn count or text other than that title, and none can be opened:
+   `conversation` and `transcript` still take only a console conversation the asker owns.
+
+   The title is stored on the conversation's record from its first ask that started a task
+   (not a click or a message action), through the Slack thread title's sanitizer and the answer
+   scrubber's credential rules. Later asks don't change it; a record `/new` or the idle prune
+   removes is titled again by its next qualifying ask, and a conversation from before this change
+   by its next qualifying ask after the upgrade. Each adapter reads the conversation's place off
+   the platform. A Slack public channel, a Teams channel whose `membershipType` is `standard` and
+   a Google Chat `SPACE` whose `accessState` is `DISCOVERABLE` are open, and titled. A Slack
+   private channel, any other Teams channel, a Google Chat space that doesn't say it is
+   discoverable, and every Discord guild channel are private and untitled while the gateway's
+   private-channel switch (`titlePrivateChannels`) is off, its default until that is decided. A
+   Slack `im` or `mpim`, a Google Chat `DIRECT_MESSAGE` or `GROUP_CHAT`, a Teams personal or group
+   chat, a Discord DM, and anything an adapter can't place (a legacy Google Chat `ROOM`) never get
+   one.
+
 9. **The agent's own tools and credentials do not change**, with one consequence to weigh. On an
    install whose role set lets the agent create pods on its own cluster, the agent could be
    steered into creating a pod with the product's label in the ingress gateway's namespace. That pod

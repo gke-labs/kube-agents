@@ -1185,7 +1185,8 @@ Layout:
   answers to CONSOLE, where only the web console reads them: no principal names another's
   inbox. The callout now mints into `CONSOLE` for non-narrowed entries. Every principal that
   reads `a2a.>` is denied `a2a.console.>`, because an ask carries the asking person's login
-  token and an answer that person's conversations.
+  token and an answer that person's conversations or the install-wide metadata of its chat
+  conversations.
 
 - **The notify route.** The agent's proactive posts to the chat home channel, and a
   kanban card's report back to the gateway conversation it was filed in
