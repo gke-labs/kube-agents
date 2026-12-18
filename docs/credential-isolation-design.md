@@ -1490,7 +1490,9 @@ request that the broker refuses before the route writes its refusal line and no 
 rule above. The version-control route also has one record with a mapping of its own, the
 `profile_vcs_write` line for a profile task's write that succeeds (`profile_write_record`): the
 verb, the task, the credential's id, the repository, and the branch or the proposal's number and
-url, each cleaned for a log line.
+url, each cleaned for a log line. The line of a forge helper that failed (`_run_forge_helper`) has
+one field of its own, `failure_class`: the step of the mint that failed, as one value of a closed
+list that the broker takes from the helper's exit code and never from its text.
 
 The exposure to watch when changing this code is **wrapped errors**, not deliberate logging. A
 failure from parsing a profile's `kubeconfig.yaml`, minting a token, or an API server rejecting a
