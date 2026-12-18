@@ -23,9 +23,9 @@ that chat, and a failed run with its stderr. So the other three stages write to
 rather than raised: neither may post, or change delivery's exit.
 
 The first-run audits stage fires when the ranking card the hand-off recorded for the scan has
-finished, read through the hand-off's own reads (``bootstrap_handoff``). It
-does not wait for delivery, which needs a human message, and it does not look for
-the report file, which is on the sandbox's volume when the sandbox is on. A scan
+finished, or kanban admission blocked it with kind ``capacity``, read through the hand-off's own
+reads (``bootstrap_handoff``). It does not wait for delivery, which needs a human message, and it
+does not look for the report file, which is on the sandbox's volume when the sandbox is on. A scan
 that has not settled by the hand-off's own deadline plus ``RANKING_ALLOWANCE_SECONDS``
 after its sweep was filed fires anyway.
 
@@ -116,6 +116,14 @@ PAUSED_STATE = "paused"
 # The statuses the hand-off itself counts as settled, less blocked and triage: a person may still
 # unblock a card, and the fallback covers one nobody does.
 FINISHED_STATUSES = bootstrap_handoff.SWEEP_FINISHED + (bootstrap_handoff.ARCHIVED,)
+# Except a card kanban admission refused (deploy/docker/patches/kanban_admission.py, CAPACITY_KIND):
+# the install could not take it, and waiting gains nothing unless a person retries it; one retried
+# after the audits start runs beside them, as after the fallback. Hermes keeps tasks.block_kind
+# across an unblock and block_task overwrites it, so it is read only on a blocked card; the circuit
+# breaker's block leaves it as it was, so a retried capacity card that then trips the breaker
+# also counts.
+CAPACITY_BLOCK_KIND = "capacity"
+BLOCK_KIND_COLUMN = "block_kind"
 
 # The fallback waits out the hand-off's own deadline for this sweep's cluster cards
 # (bootstrap_handoff.deadline), after which it files the ranking card, plus this long for the
@@ -223,7 +231,8 @@ def handoff_ranking(data_dir: Path, sweep_id: str) -> str | None:
 
 
 def ranking_finished(board: Path, task_id: str) -> bool | None:
-    """Whether the hand-off's ranking card has finished; None when the board cannot say."""
+    """Whether the hand-off's ranking card has finished or was refused for capacity; None when the
+    board cannot say."""
     try:
         conn = sqlite3.connect(
             f"file:{board}?mode=ro", uri=True, timeout=bootstrap_handoff.SQLITE_BUSY_TIMEOUT_SECONDS
@@ -231,19 +240,29 @@ def ranking_finished(board: Path, task_id: str) -> bool | None:
     except sqlite3.Error as e:
         _log(f"cannot open the board: {e}")
         return None
+    conn.row_factory = sqlite3.Row
     try:
-        row = conn.execute("SELECT status FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        # Every column: a board without block_kind reads as before.
+        row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
     except sqlite3.Error as e:
         _log(f"cannot read the board: {e}")
         return None
     finally:
         conn.close()
-    return row is not None and row[0] in FINISHED_STATUSES
+    if row is None:
+        return False
+    if row["status"] in FINISHED_STATUSES:
+        return True
+    return (
+        row["status"] == bootstrap_handoff.BLOCKED
+        and BLOCK_KIND_COLUMN in row.keys()
+        and row[BLOCK_KIND_COLUMN] == CAPACITY_BLOCK_KIND
+    )
 
 
 def scan_finished(data_dir: Path, sweep_id: str) -> bool:
     """Whether the scan really finished: the hand-off recorded no cluster audited, or its recorded
-    ranking card has finished. Not the fallback, which by a day has always passed."""
+    ranking card has finished or was refused for capacity. Not the fallback, which by a day has always passed."""
     ranking = handoff_ranking(data_dir, sweep_id)
     if ranking == bootstrap_handoff.NO_RANKING:
         return True

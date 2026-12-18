@@ -2864,7 +2864,7 @@ their token is minted for `kubeagents-credential-proxy-profile`, `/v1/exec` admi
 `ROLE_EXECUTABLES` holds it to `kubectl` and `gcloud` with the session's `kubectl` flag
 allowlist. `/v1/vcs/` admits it too, and every verb there needs a valid task credential:
 `ROLE_VCS_VERBS` gives it the reads (`clone`, `proposal-view`, `proposal-list`,
-`proposal-commits`, `branch-view`, `identity`, `issue-list`, `issue-view`) and three writes,
+`proposal-commits`, `branch-view`, `identity`, `issue-list`, `issue-view`, `capabilities`) and three writes,
 `publish`, `proposal-create` and `proposal-update`. Those three also need the
 `vcs:proposal-create` permit in the credential, which the dispatcher mints only for a
 submission that asked for a change. Both checks run before the body is read, and the managed
@@ -3110,8 +3110,8 @@ Three things are kept because something outside the image depends on them. Uid 1
 keeps the name, group and home the Hermes image gave it, since the operator runs
 every container of this image as that uid. `/opt/hermes/.venv/bin/python3` stays as
 a symlink to the interpreter, for the tests and tools that `kubectl exec` that path
-in a running container. `curl` and `procps` stay for the feedback summary's metrics
-read and for `start-services`.
+in a running container. `procps` stays for `start-services`. `curl` does not stay: the
+build downloads with it and then removes it.
 
 Three consequences. `/opt/defaults/scripts` is filled by two separate lists that have
 to agree rather than by one image being the other, which

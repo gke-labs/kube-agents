@@ -64,7 +64,10 @@ func newBuiltinRig(t *testing.T, agent *agentv1alpha1.PlatformAgent, rows []buil
 			base = append(base, &agentv1alpha1.AgentProfile{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: agent.Namespace}})
 		}
 	}
-	c := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(append(base, objs...)...).Build()
+	// The status subresource: the pass stores the operator's record of the unattended writes
+	// list with a status update (unattendedWritesOfThisPass).
+	c := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(append(base, objs...)...).
+		WithStatusSubresource(&agentv1alpha1.PlatformAgent{}).Build()
 	rec := record.NewFakeRecorder(16)
 	r := &PlatformAgentReconciler{Client: c, Scheme: c.Scheme(), Recorder: rec,
 		BuiltinSchedules: func(*agentv1alpha1.PlatformAgent) []builtinSchedule { return rows }}

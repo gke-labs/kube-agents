@@ -591,3 +591,21 @@ func TestAnUnstoppedRunWithNoRecordIsStillHeld(t *testing.T) {
 		t.Fatalf("status of an unstopped run with no record = %+v, want held", got)
 	}
 }
+
+// TestTheRunCausesAreTheSharedList: the causes a no-report run is failed
+// with are the ones in a2a/lib/testdata/schedule-run-causes.json, which the
+// operator's TestTheRunCausesAreTheGatewaysCauses holds its event constants
+// to, since the modules can't import each other (#9934).
+func TestTheRunCausesAreTheSharedList(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "lib", "testdata", "schedule-run-causes.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var want []string
+	if err := json.Unmarshal(raw, &want); err != nil {
+		t.Fatal(err)
+	}
+	if got := []string{scheduledCauseNoStoredReport, scheduledCauseNoClusterInScope}; strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("the gateway's no-report causes = %v, want the shared list %v", got, want)
+	}
+}

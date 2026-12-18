@@ -327,6 +327,12 @@ SOURCES: dict[str, Source] = {
         "k8s-operator/config/rbac/leader_election_role.yaml",
         ("kind: Role", "leader-election-role"),
     ),
+    # The AgentSchedule creator admission policy and its binding, the source
+    # the chart's copy is generated from (make chart-sync).
+    "agentschedule_creator_policy": Source(
+        "k8s-operator/config/admission/agentschedule-creator-policy.yaml",
+        ("kind: ValidatingAdmissionPolicyBinding", "parameterNotFoundAction", "kind: ScheduleRunners"),
+    ),
     "operator_schedule_runners": Source(
         "k8s-operator/internal/controller/schedule_runners.go",
         ("func scheduleRunnersUsername", "func a2aGatewayRendered"),

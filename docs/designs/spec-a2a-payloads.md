@@ -806,6 +806,8 @@ A fixed option reply is exactly `apply` or `apply Option <letter>`, with one cap
 
 A choice may also carry `next: true`, which marks a finished answer's optional next step: a click arrives as the `choices` rule says, but nothing waits on it, so a renderer never reads a typed reply as its answer. A choice's `gateway` mark, which hands its press to the gateway unclaimed (#8959), is set by the gateway alone: a message that carries it is refused. A choice whose `text` or `reply` reads as a gateway confirm card's answer (`confirm proposal` or `cancel proposal`, case aside, alone or followed by more) is refused too: only the gateway's own card offers one ([scheduling section 6](scheduling-on-profiles.md#6-user-created-schedules)).
 
+A choice's `newestOnly` mark, which holds a click on it whose reply is a fixed option reply to the newest report of its thread ([spec-chatops-gateway.md](spec-chatops-gateway.md), "Proactive posts"), is set by the gateway alone as well: a message that carries it is refused.
+
 Block order is fixed so every renderer agrees: headline and note, detail, rows, after, fold,
 then the buttons, choices before links. In `progress` the `plan` follows the headline and
 takes the place of the rows. The caps on headline, row text and row detail, button
@@ -1192,13 +1194,20 @@ pod, where every opening typed turn carries the newest; a report the gateway sto
 bucket outlives a gateway restart
 (`taskId` absent; `spec-chatops-gateway.md`, "Proactive posts"). A click on a choice button that
 opens a turn in a chat thread carries the report kept as the message the click was made on, or no
-part, whatever the thread's newest is, on either route; the gateway reads its memory alone for a
-click, since a stored report names no message. With no report kept as that message, a click whose
-text is a fixed option reply opens a turn on the platform route alone: the turn carries no part, and
+part, whatever the thread's newest is, on either route; the gateway reads its memory alone for
+the report of such a click. A stored report names the message of its post, and the gateway reads
+that name only for the check of a click with the `newestOnly` mark (`spec-chatops-gateway.md`,
+"Proactive posts"). A click through the inject door names a
+root (`replyTo`, which the door sets from the clicked planted report) and carries the report
+kept on that root. With no report kept as that message, a click whose
+text is a fixed option reply opens a turn, after that check, on the platform route alone: the turn carries no part, and
 the bridge looks the report up; with none stored for the thread the turn carries the fixed option
 reply alone. On the session route the gateway opens no turn for that click and says so in the thread
 (`spec-chatops-gateway.md`, "Proactive posts"): it opens the turn of an option click there only
-when it finds the report of the clicked message kept as the click arrives. The hermes-bridge (the platform route, the install's default) frames
+when it finds the report of the clicked message kept as the click arrives. A click through the
+inject door on a plant that the plant route no longer keeps has a fixed option reply as its text
+and no report kept on its root: its turn opens on the platform route with no part, and on the
+session route the gateway opens no turn for it. The hermes-bridge (the platform route, the install's default) frames
 the text as it frames a report it looked up, untrusted and ahead of the words, and skips the lookup
 (`a2a/docs/hermes-bridge.md`); the a2a-worker (the session route) frames it the same way
 (`lib.FrameReport`) on the task's opening prompt. `text` is at most 64 KiB
@@ -1277,9 +1286,10 @@ the prompt's `mark.ask` on each `progress` heartbeat (the gateway draws the same
 when it accepts a human turn on any route, from the same keyword match, `a2a/lib/askkind`, so
 the reaction stands before the first heartbeat and a turn that ends sooner still shows it; a
 click or an answer continues an earlier ask and draws nothing new), and, when the turn filed a card (a
-`kanban_create` call that did not fail) in a Slack conversation with `KAGE_SLACK_UX` on and its conversation route recorded,
+`kanban_create` call that did not fail), or still has one running that an earlier turn filed (#9132), in a Slack conversation with `KAGE_SLACK_UX` on and its conversation route recorded,
 the terminal's mark-only message; anywhere else nothing settles the ask later, so the
-terminal keeps its default. The worker adapter lays out a completed turn's `result` the
+terminal keeps its default. A session's delegated child waits on its cards in the turn, so
+once that wait settles them nothing is left running and its terminal keeps the default too. The worker adapter lays out a completed turn's `result` the
 same way (`a2a/lib/chatanswer`, `publishResult`), from the scrubbed answer, with the step line
 left out of its text; a script run's output carries none, since it is tool output and not a model
 answer. It puts the prompt's `mark.ask` on each `progress` heartbeat as the bridge does and sends

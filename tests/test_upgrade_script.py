@@ -4317,22 +4317,28 @@ class FullUpgradeEndsOnTheChatChecklistTest(unittest.TestCase):
         install_env_file="/x/install.env",
         env=None,
         gcloud_body="echo 123456",
+        repo_dir=_REPO_ROOT,
+        temp_repo_dir="",
     ):
-        """Runs the tail; returns the process and the gcloud calls it made."""
+        """Runs the tail; returns the process and the gcloud calls it made.
+        repo_dir is the engine main() sourced installer_common.sh from, and
+        temp_repo_dir the TEMP_REPO_DIR the EXIT trap removes."""
         exports = "".join(f"export {k}={shlex.quote(v)}\n" for k, v in keys.items())
         with tempfile.TemporaryDirectory() as tmp:
             gcloud_log = pathlib.Path(tmp) / "gcloud.log"
             script = (
                 f'KUBE_AGENTS_SOURCE_ONLY=true source "{_UPGRADE_SH}"\n'
-                f'source "{_REPO_ROOT}/scripts/installer/installer_common.sh"\n'
+                f'source "{repo_dir}/scripts/installer/installer_common.sh"\n'
                 f"{helper}"
                 f'gcloud() {{ echo "$*" >>{shlex.quote(str(gcloud_log))}; {gcloud_body}; }}\n'
                 "print_step() { :; }\n"
                 'print_gateway_home_channel_unset_summary() { echo "SUMMARY"; }\n'
                 "set -Eeuo pipefail\n"
                 f"{exports}"
-                f"PARAM_UPGRADE_MODE={mode}; PROJECT_ID=proj\n"
-                f"_tail() {{\nlocal install_env_file={shlex.quote(install_env_file)}\n{self._tail()}\n}}\n"
+                f"PARAM_UPGRADE_MODE={mode}; PROJECT_ID=proj; PARAM_IMAGE_TAG=9.8.7\n"
+                f"TEMP_REPO_DIR={shlex.quote(str(temp_repo_dir))}\n"
+                f"_tail() {{\nlocal install_env_file={shlex.quote(install_env_file)}\n"
+                f"local repo_dir={shlex.quote(str(repo_dir))}\n{self._tail()}\n}}\n"
                 "_tail\n"
             )
             proc = subprocess.run(
@@ -4389,6 +4395,50 @@ class FullUpgradeEndsOnTheChatChecklistTest(unittest.TestCase):
         self.assertIn("https://chat.google.com/dm/123456", out)
         self.assertLess(out.index("Pub/Sub Topic Name:"), out.index("SUMMARY"))
         self.assertEqual(calls, "projects describe proj --format=value(projectNumber)\n")
+
+    def _engine_with_failing_printers(self, root):
+        """An engine at root/kube-agents: the real installer_common.sh beside
+        chat printers that exit 1, so the re-run remedy prints."""
+        engine = root / "kube-agents"
+        installer = engine / "scripts" / "installer"
+        installer.mkdir(parents=True)
+        for name in ("installer_common.sh", "gke_dns_endpoint.sh"):
+            shutil.copy(_REPO_ROOT / "scripts" / "installer" / name, installer / name)
+        shutil.copy(_REPO_ROOT / "install.defaults.env", engine / "install.defaults.env")
+        for name in ("print_instructions_gchat.sh", "print_instructions_slack.sh"):
+            (installer / name).write_text("#!/usr/bin/env bash\nexit 1\n")
+        return engine
+
+    def test_the_remedy_on_a_temporary_engine_names_no_path_under_it(self):
+        """#5133. With no install checkout the engine is a clone under
+        TEMP_REPO_DIR, which the EXIT trap removes: the remedy sends the reader
+        to scripts/installer/ of a checkout at the release instead."""
+        keys = {"GOOGLE_CHAT_ENABLED": "true", "SLACK_ENABLED": "true", "CHAT_TOPIC_NAME": "t"}
+        with tempfile.TemporaryDirectory() as tmp:
+            temp_repo_dir = pathlib.Path(tmp) / "temp-engine"
+            engine = self._engine_with_failing_printers(temp_repo_dir)
+            proc, _ = self._run("full", keys, helper="", env={"HOME": tmp, "TERM": "dumb"},
+                                repo_dir=engine, temp_repo_dir=temp_repo_dir)
+        out = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 0, out)
+        remedy = out[out.index("did not print in full"):]
+        self.assertNotIn(str(temp_repo_dir), remedy)
+        self.assertIn("kube-agents checkout at 9.8.7", remedy)
+        for printer in ("print_instructions_gchat.sh", "print_instructions_slack.sh"):
+            with self.subTest(printer=printer):
+                self.assertIn(f"KUBE_AGENTS_INSTALL_ENV=/x/install.env bash scripts/installer/{printer}", remedy)
+
+    def test_the_remedy_on_a_lasting_engine_names_its_printers(self):
+        """The engine is the install checkout: the remedy names its printers."""
+        with tempfile.TemporaryDirectory() as tmp:
+            engine = self._engine_with_failing_printers(pathlib.Path(tmp))
+            proc, _ = self._run("full", {"GOOGLE_CHAT_ENABLED": "true", "CHAT_TOPIC_NAME": "t"}, helper="",
+                                env={"HOME": tmp, "TERM": "dumb"}, repo_dir=engine)
+        out = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 0, out)
+        remedy = out[out.index("did not print in full"):]
+        self.assertIn(f"bash {engine}/scripts/installer/print_instructions_gchat.sh", remedy)
+        self.assertNotIn("checkout at", remedy)
 
     def test_reuses_exported_project_number_without_second_gcloud_call(self):
         proc, calls = self._run(
