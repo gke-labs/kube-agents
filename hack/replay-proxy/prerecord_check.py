@@ -38,8 +38,9 @@ and exits 1 when anything on it isn't what main declared or what GKE manages:
   read the verifier reports as failed is a mismatch whatever sits beside it: a
   policy it failed to read or parse ("Failed reading/parsing ..."), or a bound
   calendar-mode role it could not read for any reason but NOT_FOUND. A failed
-  read of a GSA's own policy, which checks only its Workload Identity binding,
-  is filed under the account's absent finding and ignored with it. A refused
+  read of a service account's own policy, which checks only bindings this
+  ignores (its Workload Identity or token-creator ones), is filed under the
+  account's absent finding and ignored with it. A refused
   or transient read is a note, as the verifier's exit 2 is. A report this
   cannot read is a mismatch;
 - LiteLLM, the replay proxy, their ConfigMap and the two inference Services
@@ -135,7 +136,8 @@ IAM_REPORT_STATUS_FAIL = "fail"
 # A read or parse the IAM check could not finish: the verifier writes it as a
 # detail and names no finding for it (verify_ci_pool_project.py's IAM check,
 # "Failed reading ..." / "Failed parsing ..."), and what it could not read --
-# the project policy, a GSA's policy, the calendar-mode role (a failed parse;
+# the project policy, a service account's policy (a failed parse; a failed
+# read files under its absent finding), the calendar-mode role (a failed parse;
 # a failed read is IAM_UNREADABLE_ROLE_DETAIL's) -- is where an extra or
 # widened grant would show. Any such detail fails closed, whatever
 # the findings beside it are.
@@ -146,10 +148,11 @@ IAM_UNFINISHED_DETAIL = re.compile(r"^Failed (?:reading|parsing)\b")
 # NOT_FOUND is the role absent, a binding that grants nothing; any other error
 # left the role's permissions unread, so it fails closed like the others.
 IAM_UNREADABLE_ROLE_DETAIL = re.compile(r"^The platform agent GSA is bound to \S+ on \S+, but the role could not be read \(")
-# Searched only in the quoted error's first line, after the prefix: the prefix
-# carries the project id, which can itself hold a word like 404, and gcloud
-# puts the status on the error's first line, so a NOT_FOUND: later in a
-# multi-line error (a cause it quotes) is not the role's.
+# Searched only in the quoted error's first ERROR: line (its first line when
+# none starts so), after the prefix: the prefix carries the project id, which
+# can itself hold a word like 404; gcloud may write WARNING: lines first, and
+# puts the status on its ERROR: line, so a NOT_FOUND: on a later line (a cause
+# it quotes) is not the role's.
 IAM_ROLE_NOT_FOUND = re.compile(r"\bNOT_FOUND:")
 # How much of a verifier detail or unread entry a finding or note quotes:
 # enough for the calendar role's detail, whose prefix alone runs to about 150
@@ -181,7 +184,11 @@ def lease_silent_findings(verifier: str) -> frozenset:
 def unreadable_role(detail: str) -> bool:
     """A bound calendar-mode role the verifier could not read, for any reason but the role being absent."""
     m = IAM_UNREADABLE_ROLE_DETAIL.match(detail)
-    return bool(m) and not IAM_ROLE_NOT_FOUND.search(detail[m.end():].split("\n", 1)[0])
+    if not m:
+        return False
+    lines = detail[m.end():].split("\n")
+    status = next((line for line in lines if line.lstrip().startswith("ERROR:")), lines[0])
+    return not IAM_ROLE_NOT_FOUND.search(status)
 
 
 def iam_report_findings(

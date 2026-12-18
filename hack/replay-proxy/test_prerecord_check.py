@@ -328,7 +328,8 @@ class LeftoverTest(_MismatchBase):
 
     def test_only_the_quoted_errors_first_line_says_absent(self):
         # The offset, the spelling and the line are each pinned: a NOT_FOUND: in the prefix, without its colon, in
-        # another case, or on a later line of the quoted error is not the role absent.
+        # another case, or on a line after the quoted error's ERROR: line is not the role absent; a WARNING: line
+        # before it does not hide it.
         p = "kube-agents-evals-7"
         prefix = (f"The platform agent GSA is bound to projects/{p}/roles/kubeAgentsCalendarModeAdvice on {p}, "
                   "but the role could not be read (")
@@ -340,6 +341,9 @@ class LeftoverTest(_MismatchBase):
             ("ERROR: (gcloud.iam.roles.describe) Not_Found: x", True),
             ("ERROR: (gcloud.iam.roles.describe) INVALID_ARGUMENT: bad\ncaused by: NOT_FOUND: something else", True),
             ("ERROR: (gcloud.iam.roles.describe) 404 the role was not found", True),
+            ("WARNING: This command is using service account impersonation.\n"
+             "ERROR: (gcloud.iam.roles.describe) NOT_FOUND: The role named x was not found.", False),
+            ("WARNING: Python 3.9 is deprecated.\nERROR: (gcloud.iam.roles.describe) INVALID_ARGUMENT: bad", True),
         ):
             with self.subTest(err=err):
                 self.assertEqual(pc.unreadable_role(prefix + err + suffix), unread)
