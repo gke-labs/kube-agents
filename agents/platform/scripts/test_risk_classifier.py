@@ -2514,6 +2514,15 @@ class AttributionMetadata(unittest.TestCase):
         self.assertEqual(result.risk_level, RISK_MEDIUM)
         self.assertIn("UNALLOWLISTED_METADATA_EDIT", self.codes(result))
 
+    def test_rewriting_another_value_to_kube_agents_is_still_an_unallowlisted_edit(self):
+        """The submit step adds the key and never rewrites one."""
+        base = BASE_DEPLOY.replace("    app: web\nspec:", f"    app: web\n  annotations:\n    {self.ANNOTATION}: someone-else\nspec:", 1)
+        rewritten = base.replace("replicas: 4", "replicas: 5").replace("someone-else", "kube-agents")
+        result = classify_changes([_mod("clusters/dev/web.yaml", base, rewritten)])
+        self.assertEqual(result.risk_level, RISK_MEDIUM)
+        self.assertIn("UNALLOWLISTED_METADATA_EDIT", self.codes(result))
+        self.assertNotIn("ALLOWLISTED_METADATA_EDIT", self.codes(result))
+
     def test_the_annotation_in_a_pod_template_is_still_flagged(self):
         in_template = self.REPLICAS.replace(
             "      labels:\n        app: web\n    spec:",

@@ -2672,7 +2672,7 @@ def _check_metadata_edits(
                     field_path=d.dotted,
                     security=True,
                 )
-            elif (sub, key, d.after) == ("annotations", *ATTRIBUTION_ANNOTATION) and len(d.tokens) == 3:
+            elif (sub, key, d.after) == ("annotations", *ATTRIBUTION_ANNOTATION) and len(d.tokens) == 3 and d.op == "add":
                 ev.add(
                     "ALLOWLISTED_METADATA_EDIT",
                     DIM_BLAST_RADIUS,
