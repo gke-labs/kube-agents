@@ -11,8 +11,12 @@ all 36 readable pool host clusters, 2026-12-15).
 """
 
 import copy
+import contextlib
+import io
 import json
+import os
 import pathlib
+import tempfile
 import unittest
 
 import prerecord_check as pc
@@ -377,6 +381,101 @@ class AnswerPathTest(_MismatchBase):
         cl.pods.append(old)
         code, c = check(cl)
         self.assertEqual((code, c.findings), (pc.EXIT_CLEAN, []))
+
+
+def check_with(cluster, *flags):
+    args = pc.parse(["--project", "p", "--verifier", "v.py", *flags])
+    c = pc.Check(args, cluster)
+    return c.run_all(), c
+
+
+def leftover_daemonset(cluster):
+    cluster.daemonsets.append({"metadata": {"name": "sniffer", "namespace": "default", "labels": {}}})
+    return cluster
+
+
+class EnforceTest(unittest.TestCase):
+    """--checks and --enforce (I-871): the re-record enforces the answer path alone."""
+
+    def test_a_finding_in_a_check_that_is_not_enforced_is_advisory(self):
+        code, c = check_with(leftover_daemonset(Cluster()), "--enforce", "check_answer_path")
+        self.assertEqual((code, c.findings, c.unread), (pc.EXIT_CLEAN, [], []))
+        self.assertTrue(any(a.startswith("check_daemonsets: ") and "default/sniffer" in a for a in c.advisory), c.advisory)
+
+    def test_an_answer_path_finding_still_fails(self):
+        cl = Cluster()
+        cl.pods[0]["status"]["containerStatuses"][0]["imageID"] = "x@sha256:" + "f" * 64
+        code, c = check_with(cl, "--enforce", "check_answer_path")
+        self.assertEqual(code, pc.EXIT_MISMATCH)
+        self.assertTrue(c.findings)
+
+    def test_an_answer_path_read_that_fails_still_fails(self):
+        cl = Cluster()
+        cl.helm_exit = 1
+        code, c = check_with(cl, "--enforce", "check_answer_path")
+        self.assertEqual(code, pc.EXIT_UNREAD)
+        self.assertTrue(any(u.startswith("check_answer_path") for u in c.unread), c.unread)
+
+    def test_a_failed_read_in_a_check_that_is_not_enforced_is_advisory(self):
+        cl = Cluster()
+        cl.helm_exit = 1
+        code, c = check_with(cl, "--enforce", "check_daemonsets")
+        self.assertEqual((code, c.unread), (pc.EXIT_CLEAN, []))
+        self.assertTrue(any(a.startswith("check_answer_path (unread): ") for a in c.advisory), c.advisory)
+
+    def test_checks_runs_only_the_named_checks(self):
+        code, c = check_with(leftover_daemonset(Cluster()), "--checks", "check_answer_path")
+        self.assertEqual((code, c.findings, c.advisory), (pc.EXIT_CLEAN, [], []))
+
+    def test_enforce_none_never_fails(self):
+        cl = leftover_daemonset(Cluster())
+        cl.helm_exit = 1
+        code, c = check_with(cl, "--enforce", "none")
+        self.assertEqual((code, c.findings, c.unread), (pc.EXIT_CLEAN, [], []))
+        self.assertEqual(len(c.advisory), 2)
+
+    def test_the_pre_claim_seven_never_read_the_answer_path(self):
+        cl = Cluster()
+        cl.helm_exit = 1  # the answer path's read would fail
+        code, c = check_with(cl, "--checks", ",".join(n for n in pc.CHECK_NAMES if n != "check_answer_path"), "--enforce", "none")
+        self.assertEqual((code, c.unread), (pc.EXIT_CLEAN, []))
+        self.assertFalse([a for a in c.advisory if "check_answer_path" in a])
+
+    def test_a_timeout_that_leaves_an_enforced_check_unrun_still_fails(self):
+        cl = Cluster()
+        c = pc.Check(pc.parse(["--project", "p", "--enforce", "check_answer_path"]), cl)
+
+        def slow():
+            raise pc.TimedOut("deadline")
+
+        c.check_daemonsets = slow
+        self.assertEqual(c.run_all(), pc.EXIT_UNREAD)
+        self.assertTrue(any("check_answer_path" in u for u in c.unread), c.unread)
+
+    def test_an_unknown_check_name_is_refused(self):
+        with self.assertRaises(SystemExit):
+            pc.parse(["--project", "p", "--checks", "check_answer_paths"])
+        with self.assertRaises(SystemExit):
+            pc.parse(["--project", "p", "--enforce", ""])
+
+    def test_without_the_flags_every_check_counts_and_the_report_is_as_before(self):
+        code, c = check_with(leftover_daemonset(Cluster()))
+        self.assertEqual(code, pc.EXIT_MISMATCH)
+        self.assertEqual(c.advisory, [])
+        report = os.path.join(tempfile.mkdtemp(), "r.json")
+        self.assertEqual(pc.main(["--project", "p", "--report", report], leftover_daemonset(Cluster())), pc.EXIT_MISMATCH)
+        with open(report, encoding="utf-8") as fh:
+            self.assertNotIn("advisory", json.load(fh))
+
+    def test_advisory_lines_are_printed_and_reported(self):
+        report = os.path.join(tempfile.mkdtemp(), "r.json")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = pc.main(["--project", "p", "--report", report, "--enforce", "check_answer_path"], leftover_daemonset(Cluster()))
+        self.assertEqual(code, pc.EXIT_CLEAN)
+        self.assertIn("ADVISORY check_daemonsets: ", out.getvalue())
+        with open(report, encoding="utf-8") as fh:
+            self.assertTrue(json.load(fh)["advisory"])
 
 
 class RealShapesTest(unittest.TestCase):

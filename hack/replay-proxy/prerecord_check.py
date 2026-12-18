@@ -47,7 +47,15 @@ caller's `timeout` sends SIGTERM (the first one; any later one is ignored),
 still prints and writes what it found and names the checks it did not run, or
 says it stopped between two checks.
 
-Exit 0 when every check passes, 1 when any finds a mismatch, 2 when something
+`--checks` runs a subset of the checks, by name (CHECK_NAMES), and `--enforce`
+names the ones whose findings and failed reads count; the others' are written
+under "advisory" and printed as ADVISORY, and do not change the exit code. With
+neither, every check runs and counts, as on the nightly. The re-record runs
+the seven that read leftovers before it claims and the answer path, enforced,
+after its deploy (hack/replay-proxy/README.md, "Re-recording after main's
+prompts move").
+
+Exit 0 when every enforced check passes, 1 when any finds a mismatch, 2 when something
 could not be read (the caller treats it as 1: an answer path it can't vouch for
 is not recorded). Prints one line per finding and writes them to --report.
 Insurance against leftovers, not a defence against a presubmit tampering live
@@ -264,6 +272,7 @@ class Check:
         self.unread: List[str] = []
         self.notes: List[str] = []
         self.ignored_iam: List[str] = []
+        self.advisory: List[str] = []
         self._labelled_namespaces: Optional[set] = None
 
     # --- reads -------------------------------------------------------------
@@ -620,21 +629,62 @@ class Check:
             self.findings.append(f"pod {pod} container {status.get('name')} runs a digest other than {image}'s")
 
     def run_all(self) -> int:
-        checks = (self.check_webhooks, self.check_kube_dns, self.check_namespace, self.check_daemonsets,
-                  self.check_host_pods, self.check_dns_zones, self.check_iam, self.check_answer_path)
+        selected = selected_checks(self.args)
+        enforced = enforced_checks(self.args)
+        checks = [getattr(self, name) for name in CHECK_NAMES if name in selected]
         for i, check in enumerate(checks):
+            findings_before, unread_before = len(self.findings), len(self.unread)
             try:
                 check()
             except (Unread, ValueError, KeyError) as exc:
                 self.unread.append(f"{check.__name__}: {exc}")
             except TimedOut as exc:
-                # What ran so far stays on record; what didn't is named.
-                left = ", ".join(c.__name__ for c in checks[i:])
-                self.unread.append(f"timed out ({exc}) in {check.__name__}; not run: {left}")
+                # What ran so far stays on record; what didn't is named. An
+                # enforced check left unrun is unread: it counts.
+                left = [c.__name__ for c in checks[i:]]
+                line = f"timed out ({exc}) in {check.__name__}; not run: {', '.join(left)}"
+                (self.unread if enforced & set(left) else self.advisory).append(line)
                 break
+            if check.__name__ not in enforced:
+                # A check that does not count: what it found goes on record as advisory.
+                self.advisory += [f"{check.__name__}: {f}" for f in self.findings[findings_before:]]
+                self.advisory += [f"{check.__name__} (unread): {u}" for u in self.unread[unread_before:]]
+                del self.findings[findings_before:]
+                del self.unread[unread_before:]
         if self.findings:
             return EXIT_MISMATCH
         return EXIT_UNREAD if self.unread else EXIT_CLEAN
+
+
+# The checks by name, in the order they run: the names `--checks` and `--enforce` take.
+CHECK_NAMES = (
+    "check_webhooks", "check_kube_dns", "check_namespace", "check_daemonsets",
+    "check_host_pods", "check_dns_zones", "check_iam", "check_answer_path",
+)
+CHECK_ALL = "all"
+CHECK_NONE = "none"
+
+
+def _check_list(value: str) -> frozenset:
+    """A comma-separated list of check names, `all` or `none`."""
+    if value == CHECK_ALL:
+        return frozenset(CHECK_NAMES)
+    if value == CHECK_NONE:
+        return frozenset()
+    names = frozenset(n.strip() for n in value.split(",") if n.strip())
+    unknown = sorted(names - set(CHECK_NAMES))
+    if unknown or not names:
+        raise argparse.ArgumentTypeError(f"not check names: {', '.join(unknown) or value!r} (one of {', '.join(CHECK_NAMES)})")
+    return names
+
+
+def selected_checks(args: argparse.Namespace) -> frozenset:
+    return getattr(args, "checks", None) or frozenset(CHECK_NAMES)
+
+
+def enforced_checks(args: argparse.Namespace) -> frozenset:
+    enforce = getattr(args, "enforce", None)
+    return frozenset(CHECK_NAMES) if enforce is None else enforce
 
 
 def parse(argv: Sequence[str]) -> argparse.Namespace:
@@ -648,6 +698,11 @@ def parse(argv: Sequence[str]) -> argparse.Namespace:
     p.add_argument("--allowed-zones", default="eval-internal", help="comma-separated expected Cloud DNS zones")
     p.add_argument("--verifier", default="", help="scripts/verify_ci_pool_project.py, for the IAM check")
     p.add_argument("--report", default="")
+    p.add_argument("--checks", type=_check_list, default=None,
+                   help=f"comma-separated checks to run, or {CHECK_ALL} (default)")
+    p.add_argument("--enforce", type=_check_list, default=None,
+                   help=f"comma-separated checks whose findings and failed reads count toward the exit code, "
+                        f"{CHECK_ALL} (default) or {CHECK_NONE}; the rest are written as advisory")
     p.add_argument("--kubectl", default="kubectl")
     p.add_argument("--helm", default="helm")
     p.add_argument("--gcloud", default="gcloud")
@@ -685,12 +740,15 @@ def main(argv: Sequence[str] = tuple(sys.argv[1:]), runner: Runner = run) -> int
         print(f"MISMATCH {line}")
     for line in check.unread:
         print(f"UNREAD {line}")
+    for line in check.advisory:
+        print(f"ADVISORY {line}")
     for line in check.notes:
         print(f"NOTE {line}")
     if args.report:
         with open(args.report, "w", encoding="utf-8") as fh:
             json.dump({"project": args.project, "exit": code, "findings": check.findings, "unread": check.unread,
-                   "notes": check.notes, "ignored_iam": check.ignored_iam},
+                   "notes": check.notes, "ignored_iam": check.ignored_iam,
+                   **({"advisory": check.advisory} if check.advisory else {})},
                       fh, indent=2)
     return code
 

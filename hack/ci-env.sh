@@ -589,6 +589,14 @@ REPLAY_SHADOW_COLLECTOR_SCRIPT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/re
 REPLAY_PRERECORD_CHECK_SCRIPT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/replay-proxy/prerecord_check.py"
 REPLAY_PRERECORD_VERIFIER="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/scripts/verify_ci_pool_project.py"
 readonly REPLAY_PRERECORD_REPORT="replay-prerecord-check.json"
+# The re-record splits the check (I-871): before it claims, the seven checks
+# that read what a presubmit could leave behind, report-only (replay_preclaim_check,
+# hack/ci-replay-preclaim-check.sh); after its deploy, the answer path alone,
+# enforced. Only answer-path drift can record a servable wrong answer: the
+# proxy stores only 200s over https, and the re-record's triggerers are trusted.
+readonly REPLAY_PRECLAIM_CHECKS="check_webhooks,check_kube_dns,check_namespace,check_daemonsets,check_host_pods,check_dns_zones,check_iam"
+readonly REPLAY_RERECORD_POSTDEPLOY_CHECKS="check_answer_path"
+readonly REPLAY_PRECLAIM_REPORT="replay-preclaim-check.json"
 # A pool project's check takes about half a minute; the cap keeps a hung read
 # off the shard's critical path.
 readonly REPLAY_PRERECORD_TIMEOUT_SECONDS=180
@@ -1850,7 +1858,9 @@ _replay_lane_commit_source() {
 # so a check that misreads a healthy night can't silently stop the cache. Never
 # fails the run.
 _replay_prerecord_check() {
-  local namespace="$1" artifact_dir="$2" code=0 out bound=()
+  local namespace="$1" artifact_dir="$2" code=0 out bound=() scope=()
+  # The re-record ran the other seven before it claimed (replay_preclaim_check).
+  [ "${EVAL_REPLAY_RERECORD:-false}" != "true" ] || scope=(--checks "${REPLAY_RERECORD_POSTDEPLOY_CHECKS}")
   # The answer-path check reads the release with helm, and the script that runs
   # this (hack/ci-eval-pr.sh) puts no helm on PATH: ci-deploy.sh's ensure_helm
   # ran in its own process. Without it, every report-only night read the check
@@ -1861,6 +1871,7 @@ _replay_prerecord_check() {
   out="$(${bound[@]+"${bound[@]}"} python3 "${REPLAY_PRERECORD_CHECK_SCRIPT}" \
     --project "${PROJECT_ID:-}" --namespace "${namespace}" --context "${AGENT_CLUSTER_CONTEXT:-}" \
     --verifier "${REPLAY_PRERECORD_VERIFIER}" --report "${artifact_dir}/${REPLAY_PRERECORD_REPORT}" \
+    ${scope[@]+"${scope[@]}"} \
     --deadline-seconds "$((REPLAY_PRERECORD_TIMEOUT_SECONDS - REPLAY_PRERECORD_REPORT_MARGIN_SECONDS))" 2>&1)" || code=$?
   # In the job log and in the collector's own log, where the night's replay
   # counts are read, so a report-only finding is seen.
@@ -1875,6 +1886,27 @@ _replay_prerecord_check() {
   fi
   echo "WARNING: replay proxy: the pre-record check did not pass (exit ${code}; ${REPLAY_PRERECORD_REPORT}); this night records nothing into the shared replay cache, and the collector runs in shadow mode (#9151)." >&2
   return 1
+}
+
+# replay_preclaim_check <namespace> <artifact dir>: the re-record's checks
+# before it claims (REPLAY_PRECLAIM_CHECKS), report-only: their findings and
+# failed reads are written as advisory and never stop the tick. Returns non-zero
+# only when the check could not run (an error, or the outer timeout), so the job
+# releases its lease without spending a claim.
+replay_preclaim_check() {
+  local namespace="$1" artifact_dir="$2" code=0 out bound=()
+  ! command -v timeout >/dev/null 2>&1 || bound=(timeout "${REPLAY_PRERECORD_TIMEOUT_SECONDS}")
+  out="$(${bound[@]+"${bound[@]}"} python3 "${REPLAY_PRERECORD_CHECK_SCRIPT}" \
+    --project "${PROJECT_ID:-}" --namespace "${namespace}" --context "${AGENT_CLUSTER_CONTEXT:-}" \
+    --verifier "${REPLAY_PRERECORD_VERIFIER}" --report "${artifact_dir}/${REPLAY_PRECLAIM_REPORT}" \
+    --checks "${REPLAY_PRECLAIM_CHECKS}" --enforce none \
+    --deadline-seconds "$((REPLAY_PRERECORD_TIMEOUT_SECONDS - REPLAY_PRERECORD_REPORT_MARGIN_SECONDS))" 2>&1)" || code=$?
+  [ -z "${out}" ] || printf '%s\n' "${out}" >&2
+  if [ "${code}" -ne 0 ]; then
+    echo "ERROR: replay re-record: the pre-claim check could not run (exit ${code}; ${REPLAY_PRECLAIM_REPORT}); the project goes back without a claim." >&2
+    return 1
+  fi
+  echo "Replay re-record: pre-claim check ran; its findings, if any, are advisory (${REPLAY_PRECLAIM_REPORT})." >&2
 }
 
 start_replay_shadow_collector() {
