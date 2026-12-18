@@ -2002,15 +2002,17 @@ class ProfileRouteTableTest(unittest.TestCase):
         # its handler (#3658), the version-control routes to the reads and the
         # permit-gated writes (#3993), the audit-report routes to the report
         # rules (#5619), the schedule tool's route to its fail-closed answer
-        # (schedule_tool), and the Cloud API relay to PROFILE_API_RELAY_RULES
-        # on the project of the task; every other route stays closed to the
-        # role.
+        # (schedule_tool), the Cloud API relay to PROFILE_API_RELAY_RULES
+        # on the project of the task, and the findings read routes to the
+        # findings read rule (findings_read_permitted); every other route
+        # stays closed to the role.
         reached = {
             "/v1/exec",
             credential_proxy.schedule_tool.SCHEDULE_ROUTE,
             credential_proxy.mcp_policy.MCP_RELAY_PREFIX,
             "/v1/vcs/",
             credential_proxy.AUDIT_REPORTS_PREFIX,
+            credential_proxy.FINDINGS_PREFIX,
             credential_proxy.API_RELAY_PREFIX,
         }
         for prefix, roles in credential_proxy.ROUTE_ROLES:
@@ -3947,9 +3949,15 @@ class ReportCredentialTest(unittest.TestCase):
         paths = broker_route_paths()
         self.assertIn("/v1/exec", paths)
         self.assertIn(credential_proxy.mcp_policy.MCP_RELAY_PREFIX + "x", paths)
+        self.assertIn(credential_proxy.FINDINGS_PREFIX, paths)
         for path in paths:
             for method in ("GET", "POST"):
                 if credential_proxy.report_credential_permits(method, path):
+                    continue
+                # The gate also lets a report credential pass on a findings
+                # read route, where the findings rule decides
+                # (test_findings_read_routes).
+                if credential_proxy.findings_read_permits(method, path):
                     continue
                 with self.subTest(method=method, path=path):
                     status, body = self.request(method, path)
@@ -3968,7 +3976,7 @@ class ReportCredentialTest(unittest.TestCase):
         # The mutant: a route added to the broker later, with no allowlist
         # entry, is refused to a report credential without any change here.
         for method, path in (
-            ("GET", "/v1/findings"),
+            ("GET", "/v1/findings/a-route-added-later"),
             ("POST", "/v1/findings"),
             ("GET", "/v1/a-route-added-later"),
             ("POST", "/v1/audit-reports"),
@@ -4628,7 +4636,9 @@ class TaskKeysOnTheAuditRecordTest(unittest.TestCase):
     schedule tool is off, so those two routes answer a fault and a refusal;
     ProfileVcsRouteTest and test_schedule_tool.py hold their other answers.
     The Cloud API relay is off too, so a read that passes its checks answers a
-    fault; test_credential_proxy_profile_relay.py holds a forwarded read.
+    fault; test_credential_proxy_profile_relay.py holds a forwarded read. The
+    rule of the findings read refuses each credential of this test;
+    test_findings_read_routes.py holds a relayed read.
     """
 
     _restore = staticmethod(ProfileRouteTest._restore)
@@ -4656,6 +4666,7 @@ class TaskKeysOnTheAuditRecordTest(unittest.TestCase):
             f"{credential_proxy.API_RELAY_PREFIX}monitoring.googleapis.com/v3/projects/{TARGET.project}/timeSeries",
             {}, "gcp-api",
         ),
+        "findings": ("GET", f"{credential_proxy.FINDINGS_PREFIX}/ranked", {}, "findings"),
     }
 
     def setUp(self):
@@ -4709,7 +4720,7 @@ class TaskKeysOnTheAuditRecordTest(unittest.TestCase):
         # its one line.
         expected = {
             "exec": ["started", "completed"], "vcs": ["failed"], "mcp": ["started", "failed"], "store": 1,
-            "schedule": ["blocked"], "relay": ["started", "failed"],
+            "schedule": ["blocked"], "relay": ["started", "failed"], "findings": ["blocked"],
         }
         self.assertEqual(set(self.ROUTES), set(expected))
         for route, statuses in expected.items():
