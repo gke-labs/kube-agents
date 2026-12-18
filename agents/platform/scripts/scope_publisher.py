@@ -102,9 +102,14 @@ DOC_CARRIED = "carried"
 # alone: the broker's `scope` role runs `clusters list` for those directly
 # (scope_policy.MANAGEMENT_PROJECT_ENV, scope.json `projects` minus `exclude.projects`), and they
 # get no row. With no management project named to the Job, it has no entry. Keyed by project ID:
-# {"at": <when the listing was read>, "clusters": [[location, name], ...]}. A probe that fails
-# keeps the previous entry, `at` included, so a reader can tell its age; it never writes an
-# empty list for a project it could not read, and a project with no entry is unread.
+# {"at": <when the listing was read>, "clusters": [[location, name], ...], "complete": <bool>,
+# "missingLocations": [<location>, ...]} (#10388). `complete` is false when `clusters list`
+# exited 0 but said some locations did not respond: the clusters listed are real, and the
+# sorted `missingLocations` (empty when the warning named none) are the ones that did not
+# answer, written only beside `complete: false`. An entry without `complete`, which a publisher
+# from before #10388 wrote, is not known complete. A probe that fails keeps the previous entry,
+# `at` and completeness included, so a reader can tell its age; it never writes an empty list
+# for a project it could not read, and a project with no entry is unread.
 DOC_CLUSTERS = "clusters"
 # Set only on a document published without its clusters map for size (encode_document): how
 # many projects' listings were dropped. The operator's ScopeClustersListed condition reads it
@@ -127,7 +132,8 @@ CLUSTERS_DATA_KEY = "scope-clusters.json.gz"
 # it, so 700 KiB of gzip is conservative on purpose: room for the object's metadata and a
 # margin under the limit. Measured on synthetic listings: about 22 bytes of gzip per cluster
 # at one cluster per project, about 13 at three, so about 30,000 or 55,000 clusters (#9662).
-# Don't raise it to 1 MiB.
+# Each entry's `complete: true` (#10388) adds 16 bytes uncompressed, and about 0.1 byte of gzip
+# a project, measured the same way; the budget stands. Don't raise it to 1 MiB.
 LISTING_BUDGET = 700 * 1024
 # The most uncompressed JSON a listing may carry: the A2A gateway inflates no more than this
 # (scopeClustersMaxBytes in a2a/gateway/resolved_scope.go), so a listing past it would read
@@ -135,6 +141,8 @@ LISTING_BUDGET = 700 * 1024
 LISTING_MAX_JSON_BYTES = 16 * 1024 * 1024
 CLUSTERS_AT = "at"
 CLUSTERS_LIST = "clusters"
+CLUSTERS_COMPLETE = "complete"
+CLUSTERS_MISSING_LOCATIONS = "missingLocations"
 ROW_NUMBER = rec.NUMBER_KEY
 STATE_OK = "ok"
 STATE_TOO_LARGE = "too-large"
@@ -440,7 +448,8 @@ def _clean_row(row) -> dict | None:
 
 
 def _clean_clusters(value) -> dict:
-    """A previous document's `clusters` map with only its well-formed entries."""
+    """A previous document's `clusters` map with only its well-formed entries, each with its
+    completeness when that is well formed too (`_clean_completeness`)."""
     if not isinstance(value, dict):
         return {}
     clean = {}
@@ -455,26 +464,60 @@ def _clean_clusters(value) -> dict:
         pairs = entry[CLUSTERS_LIST]
         if not all(isinstance(p, list) and len(p) == 2 and all(isinstance(v, str) for v in p) for p in pairs):
             continue
-        clean[project] = {CLUSTERS_AT: entry[CLUSTERS_AT], CLUSTERS_LIST: [list(p) for p in pairs]}
+        clean[project] = {CLUSTERS_AT: entry[CLUSTERS_AT], CLUSTERS_LIST: [list(p) for p in pairs],
+                          **_clean_completeness(entry)}
     return clean
+
+
+def _clean_completeness(entry: dict) -> dict:
+    """An entry's `complete` and `missingLocations` when they are well formed together: `complete:
+    true` alone, or `complete: false` beside a list of strings. Anything else, an entry an older
+    publisher wrote with neither included, gives neither, which reads as not known complete."""
+    complete = entry.get(CLUSTERS_COMPLETE)
+    missing = entry.get(CLUSTERS_MISSING_LOCATIONS)
+    if complete is True and CLUSTERS_MISSING_LOCATIONS not in entry:
+        return {CLUSTERS_COMPLETE: True}
+    if complete is False and isinstance(missing, list) and all(isinstance(m, str) for m in missing):
+        return {CLUSTERS_COMPLETE: False, CLUSTERS_MISSING_LOCATIONS: sorted(set(missing))}
+    return {}
+
+
+def _completeness(listing) -> dict:
+    """The entry fields for one probe's answer: `complete: true`, or `complete: false` with the
+    locations that did not respond. Only a `ClusterListing` says; any other answer gives
+    neither field, so nothing reads as complete that no listing said was."""
+    if not isinstance(listing, rec.ClusterListing):
+        return {}
+    if listing.missing_locations is None:
+        return {CLUSTERS_COMPLETE: True}
+    return {CLUSTERS_COMPLETE: False, CLUSTERS_MISSING_LOCATIONS: list(listing.missing_locations)}
 
 
 def _clusters_map(projects: list, probes: dict, previous: dict | None, resolved_at: str) -> dict:
     """The `clusters` map for this run's member rows and directly listed projects, by ID.
 
     A project this run listed (a member row's, or one listed directly) gets its clusters as
-    (location, name) pairs, sorted. One it did not list (its probe failed, or its source failed
+    (location, name) pairs, sorted, and whether the listing was complete (`complete`, and
+    `missingLocations` when it was not: some locations did not respond, #10388). An incomplete
+    listing still publishes the clusters it got. One it did not list (its probe failed, or its source failed
     and it was carried unprobed) keeps the previous document's entry when there is one, and
     otherwise has none: never an empty list standing in for a listing that did not happen. A
-    project in neither list any more drops out.
+    kept entry keeps its completeness as it was (see `_clean_clusters`). A project in neither
+    list any more drops out.
     """
     before = (previous or {}).get(DOC_CLUSTERS) or {}
     out = {}
     for project in sorted(set(projects)):
-        found, outcome = probes.get(project, (None, None))
+        listing = probes.get(project, (None, None))
+        found, outcome = listing
         if found is not None and outcome == rec.OUTCOME_OK:
             out[project] = {CLUSTERS_AT: resolved_at,
-                            CLUSTERS_LIST: sorted([location, name] for _, name, location in found)}
+                            CLUSTERS_LIST: sorted([location, name] for _, name, location in found),
+                            **_completeness(listing)}
+            if out[project].get(CLUSTERS_COMPLETE) is False:
+                log(f"listing clusters in {project} is incomplete: "
+                    f"{', '.join(out[project][CLUSTERS_MISSING_LOCATIONS]) or 'some locations'} did not "
+                    f"respond; publishing its {len(found)} cluster(s) as not complete.")
         elif project in before:
             out[project] = before[project]
     return out
