@@ -159,13 +159,13 @@ CRD_KINDS: dict[str, Path] = {
 }
 # The narrative guide each field page points its reader at, as a site route.
 CRD_GUIDES = {
-    "PlatformAgent": "/kube-agents/operator/platformagent-crd/",
-    "AgentProfile": "/kube-agents/operator/agentprofile-crd/",
-    "AgentPlugin": "/kube-agents/operator/agentplugin-crd/",
-    "Tier": "/kube-agents/operator/tier-crd/",
-    "AgentSchedule": "/kube-agents/operator/agentschedule-crd/",
-    "TeamBinding": "/kube-agents/operator/teambinding-crd/",
-    "ScheduleRunners": "/kube-agents/operator/schedulerunners-crd/",
+    "PlatformAgent": "/operator/platformagent-crd/",
+    "AgentProfile": "/operator/agentprofile-crd/",
+    "AgentPlugin": "/operator/agentplugin-crd/",
+    "Tier": "/operator/tier-crd/",
+    "AgentSchedule": "/operator/agentschedule-crd/",
+    "TeamBinding": "/operator/teambinding-crd/",
+    "ScheduleRunners": "/operator/schedulerunners-crd/",
 }
 CRD_BLOCK_PREFIX = "crd-fields-"
 # Every block read from the operator's Go source, the field pages above and the

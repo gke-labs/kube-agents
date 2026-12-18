@@ -51,7 +51,7 @@ One more source stamps labels at runtime rather than at install: the a2a chatops
 load-bearing the same way Hindsight's are, and for more consumers: the gateway's
 session cap counts pods and its sweeper lists them by exactly this pair, the operator's bus fence
 admits them to NATS by it, the operator's session egress policy selects them by it, and under the
-session pods' [cluster view](/kube-agents/operator/platformagent-crd/#the-session-pods-cluster-view) the credential broker's and `<name>-kube-proxy`'s ingress policies admit them by it — and a
+session pods' [cluster view](/operator/platformagent-crd/#the-session-pods-cluster-view) the credential broker's and `<name>-kube-proxy`'s ingress policies admit them by it — and a
 NetworkPolicy that selects nothing looks exactly like one that is
 working. `part-of` is deliberately not `kube-agents`: a session pod is spawned per conversation at
 runtime rather than installed, so the `kube-agents` half of the footprint query above does not
@@ -59,7 +59,7 @@ list it. It is reaped by its ownerReference to the gateway Deployment, not by un
 
 `version` is set only by the Helm chart, which fills it from `Chart.AppVersion` — a chart release
 is pinned to exactly one application release, so there is a correct value to write. See
-[Release versioning](/kube-agents/deploy/release-versioning/). No other path sets it. The
+[Release versioning](/deploy/release-versioning/). No other path sets it. The
 controller writes objects whose version is whatever image the CR asked for, and an image reference
 may carry a digest, whose `@` and `:` are not legal in a label value; the kustomizations have no
 build identity to report at all. A `version` label that is present on some of
@@ -80,7 +80,7 @@ reconciles from one a human applied with `kustomize` or one Helm rendered.
 Objects the Platform Agent authors at runtime through its skills are user workloads, not project
 infrastructure, and do not get these labels. No requester annotation is set on them today: the
 `attribution.kubeagents.x-k8s.io/requested-by` annotation is a planned runtime follow-up. See
-[User attribution](/kube-agents/reference/attribution/) for why per-requester identity belongs in
+[User attribution](/reference/attribution/) for why per-requester identity belongs in
 an annotation rather than a label.
 
 CRDs installed by the Helm chart are also unlabelled. Helm applies everything in a chart's `crds/`
@@ -160,7 +160,7 @@ kubectl get clusterrole,clusterrolebinding -l 'app.kubernetes.io/part-of in (kub
 
 ## Where to go next
 
-- [User attribution](/kube-agents/reference/attribution/) — annotations that connect an object to
+- [User attribution](/reference/attribution/) — annotations that connect an object to
   the human who asked for it.
-- [Security & IAM](/kube-agents/reference/security-and-iam/) — what the agent is and is not
+- [Security & IAM](/reference/security-and-iam/) — what the agent is and is not
   permitted to do.
