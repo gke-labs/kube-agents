@@ -1597,7 +1597,12 @@ and it holds only while every one of them does. The operator reserves `a2a-bus-a
 container, in the same two layers as `a2a-bus`. The operator projects it into
 `agent-api-auth`, sets it as the callout's extra audience and maps it to `triage-watchers`
 (the event watcher's and the drift detector's triage submissions, and nothing else) only
-with `spec.harness.tuning.triage.watcherSubmit` on.
+with `spec.harness.tuning.triage.watcherSubmit` on. `triage-watchers` is in APP and the
+gateway serves the trigger ingress in TRUSTED, so the switch also adds a stream export and
+import for each of its two submit subjects from APP to TRUSTED and each of its two reply
+namespaces back, the verifier's `a2a.cap.verify.*` / `a2a.cap.reply.>` pattern, and denies
+all four to `web`, whose `a2a.>` would otherwise read them in APP. No other trigger subject
+crosses accounts.
 
 The callout service runs in its own `AUTH` account - not `$SYS`, despite subscribing to
 a `$SYS.REQ.*` subject - with 2 replicas, joined in a queue group. The queue group is
