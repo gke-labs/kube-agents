@@ -398,8 +398,8 @@ func TestTheLinesOfAChildTaskCarryTheTaskKeysOneTime(t *testing.T) {
 	// A result that could not be sent: of a child, of an entry with no task,
 	// and the end of a withdrawn batch after its retries.
 	r.g.childResultFails = func() bool { return true }
-	r.g.sendChildResult(ctx, rec, parent, child, lib.StateCompleted, "done", "", nil)
-	r.g.sendChildResult(ctx, rec, parent, entry, lib.StateFailed, "", "withdrawn", nil)
+	r.g.sendChildResult(ctx, rec, parent, child, lib.StateCompleted, "done", "", relayedRecord{})
+	r.g.sendChildResult(ctx, rec, parent, entry, lib.StateFailed, "", "withdrawn", relayedRecord{})
 	r.g.sendWithdrawnEnd(ctx, rec, parent, withdrawn, lib.StateFailed, "", "withdrawn")
 	// An ended profile task whose attribution is unreadable.
 	orphaned := parent

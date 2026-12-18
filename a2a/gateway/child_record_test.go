@@ -129,3 +129,29 @@ func TestAnEndRefusedWithItsRecordIsSentAgainWithout(t *testing.T) {
 		t.Fatalf("parent read record %.40q refused %q text %q, want the text alone", got.Record, got.RecordRefused, got.Text)
 	}
 }
+
+// A child's worker that refused its record has the parent told so, with the
+// gateway's fixed reason and no record.
+func TestAWorkersRecordRefusalReachesItsProfileParent(t *testing.T) {
+	t.Parallel()
+	r := startProfileRig(t)
+	_, origin, kids := profileBatchParent(t, r, "console:tab-child-record-worker-refused", "a")
+	ctx := context.Background()
+	child := r.execFor(t, kids[0], "cluster")
+	if err := child.PublishArtifact(ctx, lib.Artifact{ArtifactID: "r-" + kids[0].TaskID, Name: lib.ArtifactRecord, Parts: []lib.Part{lib.RecordRefusedPart()}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := child.PublishArtifact(ctx, lib.Artifact{ArtifactID: "a-" + kids[0].TaskID, Name: lib.ArtifactResult, Parts: []lib.Part{{Kind: "text", Text: "capped"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := child.PublishStatus(ctx, lib.StateCompleted, true); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the child's end on the parent's .in", func() bool {
+		return len(childResultsOn(t, r, "chat", origin.TaskID)) == 1
+	})
+	got := childResultsOn(t, r, "chat", origin.TaskID)[0]
+	if got.Record != nil || got.RecordRefused != childRecordWorkerScrubbed || got.Text != "capped" {
+		t.Fatalf("parent read record %.40q refused %q text %q, want the worker's refusal", got.Record, got.RecordRefused, got.Text)
+	}
+}

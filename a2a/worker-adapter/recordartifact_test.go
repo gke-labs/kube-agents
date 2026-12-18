@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
-	"github.com/gke-labs/kube-agents/a2a/lib/answerscrub"
 )
 
 // The record artifact (#9795): after the seal, the worker attaches the whole
@@ -312,18 +311,24 @@ func TestAChildWhoseSealPrintedNoDigestPublishesNoRecordArtifact(t *testing.T) {
 	}
 }
 
-// A credential in the file arrives masked, so the parent's seal check
-// refuses the record rather than read the text's copy.
-func TestACredentialInTheRecordArtifactIsScrubbed(t *testing.T) {
+// A record the scrub would change is not published: the worker sends the
+// part saying it refused it, naming nothing of what the scrub found, and the
+// parent reads the result's capped record.
+func TestARecordTheScrubWouldChangeIsRefusedNotPublished(t *testing.T) {
 	const token = "ghp_SYNTHETIC0000000000000000"
 	file := testAuditPrefix + `{"audit":"compliance-audit","findings":[{"evidence":{"excerpt":"env TOKEN=` + token + `"}}],"digest":"0456"}` + "\n"
 	task := adapterRecordRun(t, "task-record-3", testTextRecord, file, true)
-	got, ok := recordArtifactOf(t, task)
-	if !ok {
-		t.Fatal("no record artifact")
+	art := task.Artifact(lib.ArtifactRecord)
+	if art == nil || !lib.RecordRefusedOf(art.Parts) {
+		t.Fatalf("record artifact = %+v, want the refusal", art)
 	}
-	if strings.Contains(string(got), token) || !strings.Contains(string(got), answerscrub.Redacted) {
-		t.Errorf("record artifact = %q, want the token redacted", got)
+	if got, ok := lib.RecordArtifactOf(art.Parts); ok {
+		t.Errorf("a record was published beside the refusal: %q", got)
+	}
+	for _, p := range art.Parts {
+		if strings.Contains(string(p.Data), token) || strings.Contains(string(p.Data), "TOKEN") {
+			t.Errorf("the refusal carries what the scrub found: %s", p.Data)
+		}
 	}
 }
 

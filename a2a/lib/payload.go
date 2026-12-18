@@ -123,6 +123,28 @@ func RecordArtifactPart(record []byte) (Part, error) {
 	return Part{Kind: "data", Data: data}, nil
 }
 
+// recordRefusedKey is the ArtifactRecord part a worker sends in place of the
+// record when its scrub would change it: {"recordRefused": true}, no text.
+const recordRefusedKey = "recordRefused"
+
+// RecordRefusedPart is ArtifactRecord's part saying the worker refused its
+// record (its scrub would change it), naming nothing of what it found.
+func RecordRefusedPart() Part {
+	return Part{Kind: "data", Data: json.RawMessage(`{"` + recordRefusedKey + `":true}`)}
+}
+
+// RecordRefusedOf is whether parts carry RecordRefusedPart.
+func RecordRefusedOf(parts []Part) bool {
+	for _, p := range parts {
+		raw, ok := wrappedData(p, recordRefusedKey)
+		var refused bool
+		if ok && json.Unmarshal(raw, &refused) == nil && refused {
+			return true
+		}
+	}
+	return false
+}
+
 // RecordArtifactOf is the record in parts' RecordArtifactPart, or false
 // when none decodes to 1 to ChildRecordCap bytes.
 func RecordArtifactOf(parts []Part) ([]byte, bool) {

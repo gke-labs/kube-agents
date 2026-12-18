@@ -2593,15 +2593,20 @@ func (a *adapter) publishResult(text string, layout bool) error {
 }
 
 // publishRecord publishes a child's record artifact (lib.ArtifactRecord,
-// #9795), scrubbed as the result is. A record the scrub changed goes as
-// changed, so the parent refuses it (its seal no longer holds) rather than
-// read the result's capped copy. Best-effort: the result carries the record
-// capped, which a parent reads when no artifact came.
+// #9795) when the scrub leaves it as it is, and in its place the part saying
+// it was refused when the scrub would change it: the parent then reads the
+// result's capped record, scrubbed on its own, saying so. Best-effort: the
+// result carries the record capped, which a parent reads when no artifact
+// came.
 func (a *adapter) publishRecord(record []byte) {
 	if len(record) == 0 || a.failClosed() {
 		return
 	}
-	part, err := lib.RecordArtifactPart([]byte(a.scrub(string(record))))
+	part, err := lib.RecordArtifactPart(record)
+	if a.scrub(string(record)) != string(record) {
+		a.log.Warn("record artifact refused: the scrub would change it; the result carries the record capped")
+		part, err = lib.RecordRefusedPart(), nil
+	}
 	if err != nil {
 		a.log.Warn("record artifact not published; the result carries the record capped", "err", err)
 		return

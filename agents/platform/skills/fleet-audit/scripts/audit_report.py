@@ -24156,6 +24156,13 @@ RECORD_ARTIFACT_SUFFIX = ".record"
 RECORD_ARTIFACT_REFUSED_SUFFIX = ".record-refused"
 RECORD_ARTIFACT_UNBOUND_TEXT = "its record artifact was not used ({reason}), so this is the text-route record"
 RECORD_ARTIFACT_REFUSED_TEXT = "its record artifact was refused on the way: {reason}"
+# The limitation a cluster assembled from its text-route record carries when
+# its whole record was refused on the way (#9795): fixed text, naming nothing
+# of what the refusal found.
+RECORD_ARTIFACT_SCRUBBED_TEXT = (
+    "its whole record was refused on the way, because a secret scrub would have changed it, "
+    "so this is the text-route record"
+)
 
 
 class SavedResult(NamedTuple):
@@ -24181,14 +24188,15 @@ def _saved_result(target: str, path: str) -> SavedResult:
         try:
             if refused.is_file():
                 reason = refused.read_text(encoding="utf-8", errors="replace").strip() or "no reason given"
-                return SavedResult(target, str(refused), "", refused=reason)
+                return SavedResult(target, str(refused), "", refused=reason, text_route=saved.read_text(encoding="utf-8"))
             if artifact.is_file():
                 return SavedResult(
                     target, str(artifact), artifact.read_text(encoding="utf-8"), RECORD_ARTIFACT_MAX_BYTES,
                     text_route=saved.read_text(encoding="utf-8"),
                 )
         except (OSError, UnicodeDecodeError) as exc:
-            return SavedResult(target, str(artifact), "", refused=f"it could not be read ({type(exc).__name__})")
+            # Not read whole, so not inspected: never the text route instead.
+            return SavedResult(target, str(artifact), f"(unreadable: {type(exc).__name__})", RECORD_ARTIFACT_MAX_BYTES)
     try:
         return SavedResult(target, path, saved.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError) as exc:
@@ -24265,9 +24273,12 @@ def assemble_document(
             refused.append(f"{path}: {RECORD_CONTESTED_TEXT.format(cluster=target[:80])}")
             continue
         if artifact_refused:
-            # Never the text route instead: the record that reached the
-            # parent was changed on the way, so its cluster is not inspected.
-            record, reason = None, RECORD_ARTIFACT_REFUSED_TEXT.format(reason=artifact_refused)
+            # The whole record was refused on the way and never saved: the
+            # cluster is the text-route record, sealed and scrubbed on its
+            # own, saying so. One the scrub changed fails its seal, as ever.
+            record, reason = parse_record(text_route, audit_id)
+            if record is not None:
+                _add_record_limitation(record, RECORD_ARTIFACT_SCRUBBED_TEXT)
         else:
             record, reason = parse_record(text, audit_id, cap)
             if cap == RECORD_ARTIFACT_MAX_BYTES:

@@ -1422,13 +1422,46 @@ class RecordsTest(unittest.TestCase):
         self.assertIn("artifact cap", limitation)
         self.assertIn("left out", limitation)
 
-    def test_a_refused_artifact_leaves_its_cluster_not_inspected_never_the_text_record(self):
+    def test_a_refused_artifact_assembles_from_the_text_record_and_says_so(self):
+        # Over the text cap, the whole record refused on the way (a scrub
+        # changed it in a finding only the whole record carries): the cluster
+        # is its text-route record, with the refusal in the document, and
+        # nothing of the whole record reaches it.
         name = "acme-prod/us-east1/prod-a"
-        out, filed = self.artifact_seal(3, "ref")
-        txt = self.saved_pair("ref", out, refused="the secret scrub replaced part of it")
+        out, filed = self.artifact_seal(200, "ref")
+        printed, _ = audit_report.parse_record(out, AUDIT)
+        whole, _ = audit_report.parse_record(filed, AUDIT, audit_report.RECORD_ARTIFACT_MAX_BYTES)
+        shown = {f["object"] for f in printed["findings"]}
+        left_out = [f["object"] for f in whole["findings"] if f["object"] not in shown]
+        self.assertTrue(left_out)
+        marker = "Namespace/marker-only-in-the-whole-record"
+        planted = filed.replace(left_out[-1], marker)
+        self.assertNotIn(marker, out)
+        # A stray .record beside the refusal is not read either.
+        txt = self.saved_pair("ref", out, artifact=planted, refused="the gateway's secret scrub changed it")
         rc, doc, err = self.assemble([(name, txt)])
-        self.assertNotEqual(rc, 0)  # its only cluster went: no document
-        self.assertIn("refused on the way: the secret scrub replaced part of it", err)
+        self.assertEqual(rc, 0, err)
+        body = doc.read_text()
+        document = json.loads(body)
+        self.assertEqual(len(document["findings"]), len(printed["findings"]))
+        self.assertNotIn(marker, body)
+        self.assertNotIn(left_out[-1], body)
+        self.assertIn(audit_report.RECORD_ARTIFACT_SCRUBBED_TEXT, body)
+        self.assertNotIn("gateway", audit_report.RECORD_ARTIFACT_SCRUBBED_TEXT)
+
+    def test_a_refused_artifact_whose_text_record_was_changed_too_leaves_its_cluster_not_inspected(self):
+        # The scrub changed the capped part as well: the text-route record
+        # fails its seal, so the cluster is not inspected, as today.
+        a, b = "acme-prod/us-east1/prod-a", "acme-prod/us-east1/prod-b"
+        out, _ = self.artifact_seal(200, "ref2")
+        printed, _ = audit_report.parse_record(out, AUDIT)
+        masked = out.replace(printed["findings"][0]["object"], "Namespace/[redacted]")
+        self.assertNotEqual(masked, out)
+        txt = self.saved_pair("ref2", masked, refused="the worker's secret scrub changed it")
+        rc, doc, err = self.assemble([(a, txt), (b, self.child_result(b))])
+        self.assertEqual(rc, 0, err)
+        document = json.loads(doc.read_text())
+        self.assertEqual([s["cluster"] for s in document["scope"]["skipped"]], [a])
 
     def test_an_artifact_changed_on_the_way_is_refused_never_the_text_record(self):
         a, b = "acme-prod/us-east1/prod-a", "acme-prod/us-east1/prod-b"

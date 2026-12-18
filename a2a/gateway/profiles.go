@@ -884,7 +884,7 @@ func declaredParameters(card lib.AgentCard) string {
 // profile task, which is woken instead. A delivery that fails is logged and
 // the parent still holds the conversation again, so a stop reaches it.
 func (g *Gateway) deliverChildResult(ctx context.Context, rec *SessionRecord, child TaskRef, state lib.TaskState, result, reason string) bool {
-	handled, _ := g.handChildResult(ctx, rec, child, state, result, reason, nil)
+	handled, _ := g.handChildResult(ctx, rec, child, state, result, reason, relayedRecord{})
 	return handled
 }
 
@@ -895,7 +895,7 @@ func (g *Gateway) deliverChildResult(ctx context.Context, rec *SessionRecord, ch
 //
 // record is the child's record artifact, relayed beside a completed result
 // (publishChildResult); nil when none came.
-func (g *Gateway) handChildResult(ctx context.Context, rec *SessionRecord, child TaskRef, state lib.TaskState, result, reason string, record []byte) (handled, sent bool) {
+func (g *Gateway) handChildResult(ctx context.Context, rec *SessionRecord, child TaskRef, state lib.TaskState, result, reason string, record relayedRecord) (handled, sent bool) {
 	parent, ok := rec.TaskRefFor(child.ParentTaskID)
 	if !ok || parent.Tier == "" {
 		return false, false
@@ -966,7 +966,7 @@ func (g *Gateway) profileParentWaitsOn(ctx context.Context, rec *SessionRecord, 
 
 // sendChildResult publishes a child's end to its profile parent, logs how
 // that went, and reports whether it was published.
-func (g *Gateway) sendChildResult(ctx context.Context, rec *SessionRecord, parent, child TaskRef, state lib.TaskState, result, reason string, record []byte) bool {
+func (g *Gateway) sendChildResult(ctx context.Context, rec *SessionRecord, parent, child TaskRef, state lib.TaskState, result, reason string, record relayedRecord) bool {
 	ref := childLineTask(child, parent)
 	if err := g.publishChildResult(ctx, rec, parent, child, state, result, reason, record); err != nil {
 		g.log.Error("child result not delivered", lib.LogKeyTask, ref.ID, correlationAttr(ref.CorrelationID), "child", child.ID, "entry", child.BatchIndex, "parent", parent.ID, "err", err)
@@ -1059,7 +1059,7 @@ func (g *Gateway) endWithdrawnProfileBatch(ctx context.Context, rec *SessionReco
 // deadline bounds its wait, as for an end a restart drops.
 func (g *Gateway) sendWithdrawnEnd(ctx context.Context, rec *SessionRecord, parent, child TaskRef, state lib.TaskState, result, reason string) {
 	err := withRetry(kvRetryAttempts, func() error {
-		if g.sendChildResult(ctx, rec, parent, child, state, result, reason, nil) {
+		if g.sendChildResult(ctx, rec, parent, child, state, result, reason, relayedRecord{}) {
 			return nil
 		}
 		return errWithdrawnEndUnsent
@@ -1103,7 +1103,7 @@ const childResultScrubMargin = 16 << 10
 // nothing of sealed records: a sealed line it changes fails its digest at
 // the parent, which refuses the record (fail-closed). A changed text is
 // logged at Warn, naming the child and its profile, never the text.
-func (g *Gateway) publishChildResult(ctx context.Context, rec *SessionRecord, parent, child TaskRef, state lib.TaskState, result, reason string, record []byte) error {
+func (g *Gateway) publishChildResult(ctx context.Context, rec *SessionRecord, parent, child TaskRef, state lib.TaskState, result, reason string, record relayedRecord) error {
 	text := reason
 	if state == lib.StateCompleted {
 		text = result
@@ -1119,8 +1119,12 @@ func (g *Gateway) publishChildResult(ctx context.Context, rec *SessionRecord, pa
 	}
 	end := lib.ChildResult{ChildTaskID: child.ID, Addressee: child.Addressee, State: state, Text: text,
 		Entry: child.BatchIndex, Round: wireRound(child.BatchRound)}
-	if state == lib.StateCompleted && len(record) > 0 {
-		end.Record, end.RecordRefused = childRecord(record)
+	switch {
+	case state != lib.StateCompleted:
+	case record.refused:
+		end.RecordRefused = childRecordWorkerScrubbed
+	case len(record.data) > 0:
+		end.Record, end.RecordRefused = childRecord(record.data)
 		if end.RecordRefused != "" {
 			g.log.Warn("child record artifact not relayed: the gateway's scrub changed it", lib.LogKeyTask, child.ID, correlationAttr(child.CorrelationID),
 				"child", child.ID, "profile", child.Addressee, "parent", parent.ID)
@@ -1189,6 +1193,17 @@ func (g *Gateway) publishChildEnd(ctx context.Context, rec *SessionRecord, paren
 // envelope: a record at lib.ChildRecordCap is about 683 KiB of base64, and
 // the text's escaping can add more.
 const childResultRecordBudget = 896 * 1024
+
+// relayedRecord is what a child's record artifact carried: the record, or
+// the worker's word that it refused it (lib.RecordRefusedPart).
+type relayedRecord struct {
+	data    []byte
+	refused bool
+}
+
+// childRecordWorkerScrubbed is ChildResult.RecordRefused when the child's
+// worker refused its record: its scrub would change it.
+const childRecordWorkerScrubbed = "the worker's secret scrub changed it"
 
 // childRecordScrubbed is ChildResult.RecordRefused when the gateway's
 // scrub changed a child's record artifact.

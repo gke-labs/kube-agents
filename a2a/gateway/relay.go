@@ -217,7 +217,7 @@ type relayState struct {
 	// record is a delegated child's record artifact (lib.ArtifactRecord,
 	// #9795), relayed to a profile parent beside its result and never
 	// rendered; nil when none came, or after a restart lost it.
-	record []byte
+	record relayedRecord
 	// lastLine is the rolling line as last rendered, so a display mode that
 	// drops the narration does not burn a backend edit per progress artifact
 	// re-rendering an unchanged line.
@@ -1192,7 +1192,10 @@ func (g *Gateway) applyArtifact(ctx context.Context, rec *SessionRecord, rs *rel
 	case lib.ArtifactRecord:
 		// A delegated child's whole record, for its profile parent only
 		// (relayTerminal); never rendered. One that doesn't decode is none.
-		rs.record, _ = lib.RecordArtifactOf(a.Artifact.Parts)
+		rs.record = relayedRecord{refused: lib.RecordRefusedOf(a.Artifact.Parts)}
+		if !rs.record.refused {
+			rs.record.data, _ = lib.RecordArtifactOf(a.Artifact.Parts)
+		}
 	case lib.ArtifactThinking, lib.ArtifactActivity:
 		// Debug/audit views only; never rendered to chat.
 	}
