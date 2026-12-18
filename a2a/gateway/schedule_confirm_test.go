@@ -295,12 +295,35 @@ func TestScheduleContent_NormalizesAndRefuses(t *testing.T) {
 		"empty param":     func(c *scheduleContent) { c.Parameters = map[string]string{"a": ""} },
 		"duplicate skill": func(c *scheduleContent) { c.Skills = []string{"s", "s"} },
 		"stream param":    func(c *scheduleContent) { c.Parameters = map[string]string{"stream": "AUDIT"} },
+		// What the operator or the CRD would refuse after the confirm.
+		"cron out of range":  func(c *scheduleContent) { c.Schedule = "99 99 99 99 99" },
+		"cron words":         func(c *scheduleContent) { c.Schedule = "every monday at nine am" },
+		"no date matches":    func(c *scheduleContent) { c.Schedule = "0 0 30 2 *" },
+		"time zone prefix":   func(c *scheduleContent) { c.Schedule = "TZ=UTC 0 * * *" },
+		"schedule too long":  func(c *scheduleContent) { c.Schedule = "0 9 * * " + strings.Repeat("1,", 60) + "1" },
+		"prompt too long":    func(c *scheduleContent) { c.Prompt = strings.Repeat("é", scheduleMaxPromptLen+1) },
+		"profile too long":   func(c *scheduleContent) { c.Profile = strings.Repeat("a", 64) },
+		"too many params":    func(c *scheduleContent) { c.Parameters = manyParameters(scheduleMaxParameters + 1) },
+		"too many skills":    func(c *scheduleContent) { c.Skills = manySkills(scheduleMaxSkills + 1) },
 	} {
 		c := ok
 		change(&c)
 		if scheduleContentRefusal(c) == "" {
 			t.Errorf("%s: accepted", name)
 		}
+	}
+	// At the CRD's limits, not past them.
+	edge := ok
+	edge.Schedule = "0 9 * * " + strings.Repeat("1,", 58) + "1"
+	edge.Prompt = strings.Repeat("é", scheduleMaxPromptLen)
+	edge.Profile = strings.Repeat("a", 63)
+	edge.Parameters = manyParameters(scheduleMaxParameters)
+	edge.Skills = manySkills(scheduleMaxSkills)
+	if len(edge.Schedule) != scheduleMaxScheduleLen-3 {
+		t.Fatalf("the edge schedule is %d bytes", len(edge.Schedule))
+	}
+	if r := scheduleContentRefusal(edge); r != "" {
+		t.Fatalf("a schedule at the limits refused: %s", r)
 	}
 	a, _ := canonicalSchedule(scheduleActionCreate, scheduleContent{Name: "n", Schedule: "0 9 * * *", Prompt: "p", Profile: "x",
 		Parameters: map[string]string{"b": "2", "a": "1"}}, 0, "")
@@ -572,5 +595,43 @@ func TestScheduleCommit_WritesNoMetadataOfTheCallers(t *testing.T) {
 	}
 	if !equality.Semantic.DeepEqual(existing.GetAnnotations(), beforeAnn) {
 		t.Fatalf("update changed annotations: %v, was %v", existing.GetAnnotations(), beforeAnn)
+	}
+}
+
+func manyParameters(n int) map[string]string {
+	p := make(map[string]string, n)
+	for i := 0; i < n; i++ {
+		p[fmt.Sprintf("p%d", i)] = "v"
+	}
+	return p
+}
+
+func manySkills(n int) []string {
+	s := make([]string, n)
+	for i := range s {
+		s[i] = fmt.Sprintf("skill-%d", i)
+	}
+	return s
+}
+
+// Two parameter names that are one once normalized refuse the call: which
+// value the merge would keep is random, so neither is dropped silently.
+func TestScheduleCreate_ParameterNamesThatNormalizeAlikeAreRefused(t *testing.T) {
+	t.Parallel()
+	r := startConfirmScheduleRig(t, "discord:g1/t-confirm-paramdup", "chat-otter-0320")
+	for _, other := range []string{"cluster ", "cluster\u00ad", "cluster\u00a0"} {
+		ans := r.callWith(t, "create", map[string]any{
+			"name": "dup", "schedule": "0 9 * * *", "prompt": "p", "profileRef": map[string]any{"name": "fleet-audit"},
+			"parameters": map[string]any{"cluster": "a", other: "b"},
+		})
+		if ans.Code != lib.ScheduleCodeInvalid || !strings.Contains(ans.Text, "same name") {
+			t.Errorf("parameters cluster and %q = %+v, want invalid", other, ans)
+		}
+	}
+	if ans := r.callWith(t, "create", map[string]any{
+		"name": "one", "schedule": "0 9 * * *", "prompt": "p", "profileRef": map[string]any{"name": "fleet-audit"},
+		"parameters": map[string]any{"cluster ": "a"},
+	}); ans.Code != lib.ScheduleCodeOK {
+		t.Fatalf("one parameter with trailing space = %+v, want proposed", ans)
 	}
 }

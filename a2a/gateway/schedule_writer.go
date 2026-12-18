@@ -81,9 +81,11 @@ const (
 	scheduleActionRun     = "run"
 )
 
-// scheduleConfirmNotAvailableText is create's and update's answer until the
-// confirm control lands.
-const scheduleConfirmNotAvailableText = "creating or changing a schedule needs your explicit confirm of the exact schedule, and that confirm control isn't available yet; nothing was written. Listing, pausing, resuming and deleting your own schedules work now."
+// scheduleConfirmNotAvailableText is create's and update's answer while this
+// gateway can't put a change to the person to confirm: the schedule kind
+// isn't registered on it (it isn't the replica serving the asks) or it
+// doesn't know the creator policy's uid.
+const scheduleConfirmNotAvailableText = "creating or changing a schedule needs your explicit confirm of the exact schedule, and this gateway can't ask for that confirm right now; nothing was written. Listing, running, pausing, resuming and deleting your own schedules still work."
 
 // scheduleRunNowAnnotation asks the operator for one run now: a token the
 // schedule's status hasn't handled yet starts a run, or joins the one in
@@ -103,10 +105,18 @@ func scheduleRunToken() string {
 	return fmt.Sprintf("chat-%d-%s", scheduleNow().UTC().Unix(), hex.EncodeToString(b[:]))
 }
 
-// scheduleActiveRun is the run in flight on u, if one is inside its deadline:
-// the status's activeTaskID, accepted at activeTaskStartedAt, with
-// activeTaskDeadlineSeconds after that. The bound the operator and gateway
-// hold a run to.
+// scheduleRunLostGrace mirrors the operator's agentScheduleLostGrace
+// (k8s-operator/internal/controller/agentschedule_controller.go): how long
+// past its deadline a run stays in status.activeTaskID before the operator
+// settles it Lost. Until then the operator joins a run-now to that run, so
+// no new run starts. The a2a module can't import the operator's package, so
+// the two must move together.
+const scheduleRunLostGrace = 5 * time.Minute
+
+// scheduleActiveRun is the run in flight on u, as the operator still holds
+// it: the status's activeTaskID, accepted at activeTaskStartedAt, until
+// activeTaskDeadlineSeconds plus scheduleRunLostGrace after that, which is
+// when the operator settles it Lost and a run-now can start a new run.
 func scheduleActiveRun(u *unstructured.Unstructured, now time.Time) (taskID string, started time.Time, ok bool) {
 	taskID, _, _ = unstructured.NestedString(u.Object, "status", "activeTaskID")
 	if taskID == "" {
@@ -120,10 +130,65 @@ func scheduleActiveRun(u *unstructured.Unstructured, now time.Time) (taskID stri
 		return taskID, time.Time{}, true
 	}
 	deadline, found, _ := unstructured.NestedInt64(u.Object, "status", "activeTaskDeadlineSeconds")
-	if found && deadline > 0 && !now.Before(started.Add(time.Duration(deadline)*time.Second)) {
+	if found && deadline > 0 && !now.Before(started.Add(time.Duration(deadline)*time.Second+scheduleRunLostGrace)) {
 		return "", time.Time{}, false
 	}
 	return taskID, started, true
+}
+
+// The operator's Accepted condition and the reasons the run check reads
+// (k8s-operator/internal/controller/agentschedule_controller.go). An
+// admitted user schedule reads UserSchedulesDeferred, with status False:
+// the gateway, not the operator, submits its runs.
+const (
+	scheduleConditionAccepted       = "Accepted"
+	scheduleReasonUserAdmitted      = "UserSchedulesDeferred"
+	scheduleReasonNeedsAdoption     = "NeedsAdoption"
+	scheduleReasonProfileNotFound   = "ProfileNotFound"
+	scheduleReasonUserLimitExceeded = "UserLimitExceeded"
+	scheduleReasonPolicyMissing     = "CreatorPolicyMissing"
+)
+
+// scheduleRunAdmissionRefusal is why a run-now on u, the person's own
+// schedule, would be ignored by the operator, or "". Its creator must have
+// been stamped under the live creator policy, and the operator's Accepted
+// condition, once it has read u's current spec, must say it's admitted. A
+// schedule the operator hasn't read yet (no condition, or one from an
+// earlier generation) is let through: the operator decides admission and
+// the run-now in the same pass.
+func scheduleRunAdmissionRefusal(u *unstructured.Unstructured, policyUID string) string {
+	if u.GetAnnotations()[agentScheduleCreatedUnderPolicyAnnotation] != policyUID {
+		return "this schedule's creator predates the creator policy now in force, so it doesn't run; delete it and create it again, then ask for a run"
+	}
+	conditions, _, _ := unstructured.NestedSlice(u.Object, "status", "conditions")
+	for _, raw := range conditions {
+		c, ok := raw.(map[string]any)
+		if !ok || c["type"] != scheduleConditionAccepted {
+			continue
+		}
+		if g, ok := c["observedGeneration"].(int64); ok && g != 0 && g != u.GetGeneration() {
+			return ""
+		}
+		reason, _ := c["reason"].(string)
+		switch reason {
+		case scheduleReasonUserAdmitted:
+			return ""
+		case scheduleReasonNeedsAdoption:
+			return "this schedule isn't admitted: its creator wasn't stamped under the creator policy in force, so it doesn't run; delete it and create it again, then ask for a run"
+		case scheduleReasonProfileNotFound:
+			return "this schedule isn't admitted: the AgentProfile it names doesn't exist, so it doesn't run; update it to name a profile that does, then ask for a run"
+		case scheduleReasonUserLimitExceeded:
+			return "this schedule isn't admitted: it's past a limit on user schedules (it fires more often than every 5 minutes, or the install already has its most), so it doesn't run; look at its history for which, change or delete it, then ask for a run"
+		case scheduleReasonPolicyMissing:
+			return "no user schedule runs on this install right now: the creator admission policy isn't in place; an administrator needs to restore it, and nothing was asked for"
+		default:
+			if reason == "" {
+				return ""
+			}
+			return fmt.Sprintf("this schedule isn't admitted (%s), so a run asked for now wouldn't start; look at its history for why, fix it, then ask for a run", reason)
+		}
+	}
+	return ""
 }
 
 // scheduleRunActiveText is run's answer while a run is still in flight,
@@ -401,8 +466,16 @@ func (g *Gateway) scheduleTaskRefusal(ctx context.Context, c taskcred.Claims, se
 // task-signing public keys it was given (a dispatcher's claims-only
 // credential). session says which. No key that verifies it is an error.
 func (g *Gateway) verifyScheduleCredential(token string, now time.Time) (taskcred.Claims, bool, error) {
+	// An unusable lifetime ceiling refuses every credential, as the session
+	// credential mint and the auth callout do: never the default in its place.
+	if g.cfg.TaskCredentialMaxLifetimeInvalid != nil {
+		return taskcred.Claims{}, false, fmt.Errorf("%s is unusable: %w", EnvTaskCredentialMaxLifetime, g.cfg.TaskCredentialMaxLifetimeInvalid)
+	}
 	maxLifetime := g.cfg.TaskCredentialMaxLifetime
-	if maxLifetime <= 0 {
+	if maxLifetime < 0 {
+		return taskcred.Claims{}, false, fmt.Errorf("%s is negative", EnvTaskCredentialMaxLifetime)
+	}
+	if maxLifetime == 0 {
 		maxLifetime = taskcred.DefaultMaxLifetime
 	}
 	var errs []error
@@ -552,6 +625,7 @@ func (g *Gateway) scheduleAction(ctx context.Context, requester TaskRequester, a
 	case scheduleActionList:
 		items, err := g.scheduleStore.List(ctx)
 		if err != nil {
+			g.log.Warn("schedule list failed", "action", action, "err", err)
 			return scheduleRefused(lib.ScheduleCodeNotAvailable, "your schedules could not be read")
 		}
 		out := []scheduleSummary{}
@@ -582,6 +656,7 @@ func (g *Gateway) scheduleAction(ctx context.Context, requester TaskRequester, a
 		return scheduleOK("your schedule's run history", summarize(u, false, true))
 	case scheduleActionDelete:
 		if err := g.scheduleStore.Delete(ctx, u.GetName(), u.GetUID(), u.GetResourceVersion()); err != nil {
+			g.log.Warn("schedule delete failed", "action", action, "name", u.GetName(), "err", err)
 			return scheduleRefused(lib.ScheduleCodeNotAvailable, "the schedule could not be deleted; it may have changed, so look again")
 		}
 		return scheduleOK("deleted", map[string]string{"name": u.GetName()})
@@ -590,6 +665,15 @@ func (g *Gateway) scheduleAction(ctx context.Context, requester TaskRequester, a
 		// schedule, over the resourceVersion it was read at. The creator
 		// policy admits exactly that change from the listed gateway. A run
 		// still in flight is answered here, with nothing written.
+		// A schedule the operator doesn't admit has its run-now recorded as
+		// handled and ignored (ignoreUserRunNow), so run would promise a
+		// run that never starts: refused here, with nothing written.
+		if g.cfg.CreatorPolicyUID == "" {
+			return scheduleRefused(lib.ScheduleCodeNotAvailable, "this gateway doesn't know the creator policy in force, so it can't tell whether your schedule would run; nothing was asked for")
+		}
+		if reason := scheduleRunAdmissionRefusal(u, g.cfg.CreatorPolicyUID); reason != "" {
+			return scheduleRefused(lib.ScheduleCodeRefused, reason)
+		}
 		if taskID, started, active := scheduleActiveRun(u, scheduleNow()); active {
 			return scheduleRefused(lib.ScheduleCodeRefused, scheduleRunActiveText(u.GetName(), taskID, started))
 		}
@@ -600,6 +684,7 @@ func (g *Gateway) scheduleAction(ctx context.Context, requester TaskRequester, a
 		annotations[scheduleRunNowAnnotation] = scheduleRunToken()
 		u.SetAnnotations(annotations)
 		if err := g.scheduleStore.Update(ctx, u); err != nil {
+			g.log.Warn("schedule run-now write failed", "action", action, "name", u.GetName(), "err", err)
 			return scheduleRefused(lib.ScheduleCodeNotAvailable, "the run could not be asked for; the schedule may have changed, so look again")
 		}
 		return scheduleOK("a run was asked for; it starts shortly", map[string]string{"name": u.GetName()})
@@ -609,6 +694,7 @@ func (g *Gateway) scheduleAction(ctx context.Context, requester TaskRequester, a
 			return scheduleRefused(lib.ScheduleCodeNotAvailable, "the schedule could not be changed")
 		}
 		if err := g.scheduleStore.Update(ctx, u); err != nil {
+			g.log.Warn("schedule suspend write failed", "action", action, "name", u.GetName(), "err", err)
 			return scheduleRefused(lib.ScheduleCodeNotAvailable, "the schedule could not be changed; it may have changed, so look again")
 		}
 		return scheduleOK(map[bool]string{true: "paused", false: "resumed"}[suspend], summarize(u, false, false))

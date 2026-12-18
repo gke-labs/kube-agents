@@ -36,6 +36,8 @@ type fakeScheduleStore struct {
 	nreads    int
 	failGet   bool
 	updateErr error
+	listErr   error
+	deleteErr error
 	// listDelay slows List, as a real read is slow, so a race between two
 	// commits' count and write shows.
 	listDelay time.Duration
@@ -55,8 +57,11 @@ func (s *fakeScheduleStore) List(context.Context) ([]unstructured.Unstructured, 
 	for _, u := range s.items {
 		out = append(out, *u.DeepCopy())
 	}
-	delay := s.listDelay
+	delay, err := s.listDelay, s.listErr
 	s.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
 	// The answer is read, then delivered late: what it counts may be stale
 	// by the time the caller acts on it.
 	time.Sleep(delay)
@@ -126,6 +131,9 @@ func (s *fakeScheduleStore) Create(_ context.Context, u *unstructured.Unstructur
 func (s *fakeScheduleStore) Delete(_ context.Context, name string, uid types.UID, resourceVersion string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.deleteErr != nil {
+		return s.deleteErr
+	}
 	cur, ok := s.items[name]
 	if !ok || uid == "" || resourceVersion == "" || uid != cur.GetUID() || resourceVersion != cur.GetResourceVersion() {
 		return errConflict
@@ -249,7 +257,9 @@ func TestScheduleAsk_ActsOnTheRequestersOwnScheduleAlone(t *testing.T) {
 	}
 }
 
-// Create and update are refused until the confirm lands, and write nothing.
+// Create and update are refused, and write nothing, while this gateway
+// can't put a change to the person to confirm (the rig registers no
+// schedule proposals and knows no creator policy uid).
 func TestScheduleAsk_CreateAndUpdateAreRefusedAndWriteNothing(t *testing.T) {
 	t.Parallel()
 	mine := TaskRequester{Backend: rigRequester.Backend, Subject: rigRequester.Subject}
@@ -466,12 +476,13 @@ func TestScheduleAsk_RunWritesTheRunNowAnnotationAlone(t *testing.T) {
 	t.Parallel()
 	mine := TaskRequester{Backend: rigRequester.Backend, Subject: rigRequester.Subject}
 	theirs := TaskRequester{Backend: "discord", Subject: "hmac:" + strings.Repeat("e", 32)}
-	own := schedule("mine", &mine, false)
+	own := liveOwnSchedule("mine", mine)
 	own.SetLabels(map[string]string{"keep": "label"})
 	ann := own.GetAnnotations()
 	ann["keep"] = "annotation"
 	own.SetAnnotations(ann)
 	r := startScheduleRig(t, "discord:g1/t-sched-run", "chat-otter-0208", own, schedule("theirs", &theirs, false), schedule("builtin", &mine, true))
+	r.g.cfg.CreatorPolicyUID = testCreatorPolicyUID
 	before := r.store.items["mine"].DeepCopy()
 
 	ans := r.call(t, r.pod, "run", "mine")
@@ -513,9 +524,9 @@ func TestScheduleAsk_RunWritesTheRunNowAnnotationAlone(t *testing.T) {
 	}
 }
 
-// A run still in flight, inside its deadline, is answered with the run's
-// start and task, and nothing is written; once past its deadline, run asks
-// for a new one.
+// A run still in flight, inside its deadline plus the operator's grace
+// before it settles the run Lost, is answered with the run's start and task,
+// and nothing is written; once past both, run asks for a new one.
 func TestScheduleAsk_RunWhileARunIsInFlightWritesNothing(t *testing.T) {
 	now := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
 	prev := scheduleNow
@@ -523,19 +534,28 @@ func TestScheduleAsk_RunWhileARunIsInFlightWritesNothing(t *testing.T) {
 	t.Cleanup(func() { scheduleNow = prev })
 
 	mine := TaskRequester{Backend: rigRequester.Backend, Subject: rigRequester.Subject}
-	busy := schedule("busy", &mine, false)
+	busy := liveOwnSchedule("busy", mine)
 	busy.Object["status"] = map[string]any{
 		"activeTaskID":              "task-123",
 		"activeTaskStartedAt":       now.Add(-10 * time.Minute).Format(time.RFC3339),
 		"activeTaskDeadlineSeconds": int64(3600),
 	}
-	stale := schedule("stale", &mine, false)
-	stale.Object["status"] = map[string]any{
-		"activeTaskID":              "task-old",
-		"activeTaskStartedAt":       now.Add(-2 * time.Hour).Format(time.RFC3339),
+	// Past its deadline, inside the grace: the operator still holds it in
+	// activeTaskID and would swallow a run-now.
+	graced := liveOwnSchedule("graced", mine)
+	graced.Object["status"] = map[string]any{
+		"activeTaskID":              "task-graced",
+		"activeTaskStartedAt":       now.Add(-time.Hour - scheduleRunLostGrace + time.Minute).Format(time.RFC3339),
 		"activeTaskDeadlineSeconds": int64(3600),
 	}
-	r := startScheduleRig(t, "discord:g1/t-sched-run-busy", "chat-otter-0209", busy, stale)
+	stale := liveOwnSchedule("stale", mine)
+	stale.Object["status"] = map[string]any{
+		"activeTaskID":              "task-old",
+		"activeTaskStartedAt":       now.Add(-time.Hour - scheduleRunLostGrace - time.Minute).Format(time.RFC3339),
+		"activeTaskDeadlineSeconds": int64(3600),
+	}
+	r := startScheduleRig(t, "discord:g1/t-sched-run-busy", "chat-otter-0209", busy, graced, stale)
+	r.g.cfg.CreatorPolicyUID = testCreatorPolicyUID
 
 	ans := r.call(t, r.pod, "run", "busy")
 	want := scheduleRunActiveText("busy", "task-123", now.Add(-10*time.Minute))
@@ -548,8 +568,123 @@ func TestScheduleAsk_RunWhileARunIsInFlightWritesNothing(t *testing.T) {
 	if w := r.store.written(); len(w) != 0 {
 		t.Fatalf("run while a run is in flight wrote %v", w)
 	}
+	if ans := r.call(t, r.pod, "run", "graced"); ans.Code != lib.ScheduleCodeRefused || !strings.Contains(ans.Text, "task-graced") {
+		t.Fatalf("run past the deadline but inside the operator's grace = %+v, want the run in flight", ans)
+	}
+	if w := r.store.written(); len(w) != 0 {
+		t.Fatalf("run inside the grace wrote %v", w)
+	}
 	if ans := r.call(t, r.pod, "run", "stale"); ans.Code != lib.ScheduleCodeOK {
-		t.Fatalf("run past the deadline = %+v, want ok", ans)
+		t.Fatalf("run past the deadline and the grace = %+v, want ok", ans)
+	}
+}
+
+// acceptedCondition sets u's Accepted condition as the operator writes it.
+func acceptedCondition(u *unstructured.Unstructured, reason string, observedGeneration int64) {
+	u.Object["status"] = map[string]any{"conditions": []any{map[string]any{
+		"type": scheduleConditionAccepted, "status": "False", "reason": reason, "observedGeneration": observedGeneration,
+	}}}
+}
+
+// Run on a schedule the operator doesn't admit is refused with why and
+// what to do, and writes nothing: the operator would record the run-now as
+// handled and start no run. A schedule the operator admits, or hasn't read
+// at its current spec yet, is asked for.
+func TestScheduleAsk_RunOnAScheduleTheOperatorDoesNotAdmitWritesNothing(t *testing.T) {
+	t.Parallel()
+	mine := TaskRequester{Backend: rigRequester.Backend, Subject: rigRequester.Subject}
+	unstamped := schedule("unstamped", &mine, false) // no created-under-policy
+	refused := map[string]string{
+		"adopt":   scheduleReasonNeedsAdoption,
+		"noprof":  scheduleReasonProfileNotFound,
+		"limit":   scheduleReasonUserLimitExceeded,
+		"nopol":   scheduleReasonPolicyMissing,
+		"badcron": "InvalidSchedule",
+	}
+	items := []*unstructured.Unstructured{unstamped}
+	for name, reason := range refused {
+		u := liveOwnSchedule(name, mine)
+		acceptedCondition(u, reason, 1)
+		items = append(items, u)
+	}
+	admitted := liveOwnSchedule("admitted", mine)
+	acceptedCondition(admitted, scheduleReasonUserAdmitted, 1)
+	unread := liveOwnSchedule("unread", mine) // no status yet
+	earlier := liveOwnSchedule("earlier", mine)
+	earlier.SetGeneration(2)
+	acceptedCondition(earlier, scheduleReasonProfileNotFound, 1) // read at an earlier spec
+	items = append(items, admitted, unread, earlier)
+	r := startScheduleRig(t, "discord:g1/t-sched-run-admit", "chat-otter-0212", items...)
+
+	// Without the creator policy's uid nothing can be judged.
+	if ans := r.call(t, r.pod, "run", "admitted"); ans.Code != lib.ScheduleCodeNotAvailable {
+		t.Fatalf("run with no creator policy uid = %+v, want not available", ans)
+	}
+	r.g.cfg.CreatorPolicyUID = testCreatorPolicyUID
+	if ans := r.call(t, r.pod, "run", "unstamped"); ans.Code != lib.ScheduleCodeRefused || !strings.Contains(ans.Text, "delete it and create it again") {
+		t.Fatalf("run on a schedule stamped under no live policy = %+v, want refused", ans)
+	}
+	for name, reason := range refused {
+		ans := r.call(t, r.pod, "run", name)
+		if ans.Code != lib.ScheduleCodeRefused || !strings.Contains(ans.Text, "ask for a run") && !strings.Contains(ans.Text, "administrator") {
+			t.Errorf("run on a schedule reading %s = %+v, want refused with what to do", reason, ans)
+		}
+	}
+	if w := r.store.written(); len(w) != 0 {
+		t.Fatalf("run on a schedule the operator doesn't admit wrote %v", w)
+	}
+	for _, name := range []string{"admitted", "unread", "earlier"} {
+		if ans := r.call(t, r.pod, "run", name); ans.Code != lib.ScheduleCodeOK {
+			t.Errorf("run %s = %+v, want ok", name, ans)
+		}
+	}
+}
+
+// A failed store call is logged with the action, the schedule and the
+// error, so an RBAC refusal, an admission refusal and a conflict can be
+// told apart; the person still gets the one not-available line.
+func TestScheduleAsk_StoreErrorsAreLogged(t *testing.T) {
+	t.Parallel()
+	mine := TaskRequester{Backend: rigRequester.Backend, Subject: rigRequester.Subject}
+	r := startScheduleRig(t, "discord:g1/t-sched-errlog", "chat-otter-0213", liveOwnSchedule("mine", mine))
+	r.g.cfg.CreatorPolicyUID = testCreatorPolicyUID
+	r.store.listErr = errors.New("list-denied-403")
+	r.store.deleteErr = errors.New("delete-denied-vap")
+	r.store.updateErr = errors.New("update-conflict-409")
+	cases := []struct{ action, line, err string }{
+		{"list", "schedule list failed", "list-denied-403"},
+		{"delete", "schedule delete failed", "delete-denied-vap"},
+		{"run", "schedule run-now write failed", "update-conflict-409"},
+		{"pause", "schedule suspend write failed", "update-conflict-409"},
+		{"resume", "schedule suspend write failed", "update-conflict-409"},
+	}
+	for _, c := range cases {
+		if ans := r.call(t, r.pod, c.action, "mine"); ans.Code != lib.ScheduleCodeNotAvailable {
+			t.Fatalf("%s with a failing store = %+v, want not available", c.action, ans)
+		}
+		waitFor(t, c.action+"'s log line", loggedContaining(r.rig, c.line, "action="+c.action, c.err))
+	}
+}
+
+// An unusable credential lifetime ceiling refuses every schedule ask, as
+// the session credential mint does, rather than verifying against the
+// default.
+func TestScheduleAsk_AnUnusableLifetimeCeilingRefusesEveryCredential(t *testing.T) {
+	t.Parallel()
+	mine := TaskRequester{Backend: rigRequester.Backend, Subject: rigRequester.Subject}
+	r := startScheduleRig(t, "discord:g1/t-sched-ceiling", "chat-otter-0214", liveOwnSchedule("mine", mine))
+	if ans := r.call(t, r.pod, "list", ""); ans.Code != lib.ScheduleCodeOK {
+		t.Fatalf("list with a usable ceiling = %+v", ans)
+	}
+	r.g.cfg.TaskCredentialMaxLifetimeInvalid = errors.New("bad ceiling")
+	if ans := r.call(t, r.pod, "list", ""); ans.Code != lib.ScheduleCodeRefused {
+		t.Fatalf("list with an unusable ceiling = %+v, want refused", ans)
+	}
+	waitFor(t, "the log line", loggedContaining(r.rig, "credential doesn't verify", "bad ceiling"))
+	r.g.cfg.TaskCredentialMaxLifetimeInvalid = nil
+	r.g.cfg.TaskCredentialMaxLifetime = -time.Hour
+	if ans := r.call(t, r.pod, "list", ""); ans.Code != lib.ScheduleCodeRefused {
+		t.Fatalf("list with a negative ceiling = %+v, want refused", ans)
 	}
 }
 

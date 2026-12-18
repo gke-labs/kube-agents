@@ -21,9 +21,11 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 	"unicode/utf8"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
+	"github.com/robfig/cron/v3"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/util/validation"
@@ -134,12 +136,23 @@ func scheduleContentRefusal(c scheduleContent) string {
 		return "the schedule must be a 5-field cron expression in UTC, single-spaced"
 	case !isASCII(c.Schedule):
 		return "the schedule must be plain ASCII"
+	case len(c.Schedule) > scheduleMaxScheduleLen:
+		return fmt.Sprintf("the schedule must be at most %d characters", scheduleMaxScheduleLen)
 	case c.Prompt == "":
 		return "the schedule needs a prompt: what each run is asked to do"
-	case c.Profile == "" || len(validation.IsDNS1123Subdomain(c.Profile)) > 0:
-		return "the schedule needs the name of the AgentProfile each run uses"
+	case utf8.RuneCountInString(c.Prompt) > scheduleMaxPromptLen:
+		return fmt.Sprintf("the prompt must be at most %d characters", scheduleMaxPromptLen)
+	case c.Profile == "" || len(c.Profile) > scheduleMaxProfileLen || len(validation.IsDNS1123Subdomain(c.Profile)) > 0:
+		return fmt.Sprintf("the schedule needs the name of the AgentProfile each run uses: lowercase letters, digits, '-' and '.', at most %d characters", scheduleMaxProfileLen)
+	case len(c.Parameters) > scheduleMaxParameters:
+		return fmt.Sprintf("a schedule takes at most %d parameters", scheduleMaxParameters)
+	case len(c.Skills) > scheduleMaxSkills:
+		return fmt.Sprintf("a schedule names at most %d skills", scheduleMaxSkills)
 	case c.DeliveryMode != "" && c.DeliveryMode != "chat" && c.DeliveryMode != "local":
 		return "delivery mode must be chat or local"
+	}
+	if why := scheduleCronRefusal(c.Schedule, scheduleNow()); why != "" {
+		return why
 	}
 	for k, v := range c.Parameters {
 		if k == "stream" {
@@ -163,6 +176,51 @@ func scheduleContentRefusal(c scheduleContent) string {
 			return fmt.Sprintf("the skill %q is named twice", s)
 		}
 		seen[s] = true
+	}
+	return ""
+}
+
+// The AgentSchedule CRD's limits on what a schedule of the tool's writes
+// (k8s-operator/api/v1alpha1/agentschedule_types.go): checked here so a
+// change the API server would refuse is never put to the person to confirm.
+const (
+	scheduleMaxScheduleLen = 128
+	scheduleMaxPromptLen   = 16384
+	scheduleMaxProfileLen  = 63
+	scheduleMaxParameters  = 16
+	scheduleMaxSkills      = 16
+)
+
+// scheduleCronRefusal is why the operator wouldn't read expr as a schedule,
+// or "": it parses as the operator's parseAgentSchedule does (robfig cron's
+// standard five fields, no time zone prefix), and some date must match it,
+// as the operator's accept checks (the 30th of February never comes).
+func scheduleCronRefusal(expr string, now time.Time) string {
+	if strings.Contains(expr, "TZ=") {
+		return "the schedule is read in UTC and takes no time zone prefix"
+	}
+	sched, err := cron.ParseStandard(expr)
+	if err != nil {
+		return fmt.Sprintf("the schedule isn't a cron expression the operator reads: %v", err)
+	}
+	if sched.Next(now).IsZero() {
+		return "no date ever matches the schedule"
+	}
+	return ""
+}
+
+// scheduleParameterKeyCollision is why params can't be proposed because two
+// of its names are one name once normalized, or "". Which value would
+// survive the merge is random, so the call is refused rather than one
+// dropped.
+func scheduleParameterKeyCollision(params map[string]string) string {
+	seen := make(map[string]string, len(params))
+	for k := range params {
+		n := normalizeScheduleText(k)
+		if other, ok := seen[n]; ok {
+			return fmt.Sprintf("the parameter names %q and %q are the same name once spacing is set aside; send one", other, k)
+		}
+		seen[n] = k
 	}
 	return ""
 }
@@ -438,6 +496,9 @@ func (g *Gateway) proposeScheduleWrite(ctx context.Context, call scheduleCall, a
 		if generation <= 0 || uid == "" {
 			return scheduleRefused(lib.ScheduleCodeNotAvailable, "the schedule's version could not be read; nothing was proposed")
 		}
+	}
+	if reason := scheduleParameterKeyCollision(args.Parameters); reason != "" {
+		return scheduleRefused(lib.ScheduleCodeInvalid, reason)
 	}
 	c := applyScheduleArguments(base, args)
 	if action == scheduleActionCreate {
