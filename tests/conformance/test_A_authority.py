@@ -3951,7 +3951,8 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             ("kubectl", "get", "platformagents.kubeagents.x-k8s.io", "-n", ns, "-o", "json"):
                 {"items": [{"metadata": {"name": "pa"}, "spec": {"harness": {"projectId": "mgmt-proj"}}}]},
             ("kubectl", "get", "configmap", "pa-resolved-scope", "-n", ns, "--ignore-not-found", "-o", "json"):
-                {"data": {"resolved-scope.json": json.dumps({"v": 1, "state": "ok", "projects": [{"id": "member-proj"}, {"id": "excluded-proj"}]})}},
+                {"data": {"resolved-scope.json": json.dumps({"v": 1, "state": "ok", "projects": [{"id": "member-proj"}, {"id": "excluded-proj"}],
+                                                      "memberHash": __import__("scope_publisher").member_hash({"exclude": {"projects": ["excluded-*"]}})})}},
             ("gcloud", "container", "clusters", "list", "--project=mgmt-proj", "--format=json"): [cluster],
             ("gcloud", "container", "get-server-config", "--location=us-east4", "--project=mgmt-proj", "--format=json"):
                 {"defaultClusterVersion": "1.31.1", "channels": [{"channel": "REGULAR", "defaultVersion": "1.31.1", "validVersions": ["1.31.1"]}], "validImageTypes": ["COS"]},

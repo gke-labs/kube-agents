@@ -21,6 +21,7 @@ from unittest import mock
 
 import credential_proxy as cp
 import credential_proxy_client as client
+import scope_publisher
 
 NAMESPACE = "kubeagents-system"
 AGENT_NAME = "platform-agent"
@@ -53,8 +54,11 @@ def platform_agent(project=MANAGEMENT, name=AGENT_NAME) -> dict:
     return {"metadata": {"name": name}, "spec": {"harness": {"projectId": project, "location": "us-central1", "clusterName": "mgmt"}}}
 
 
-def resolved(rows, *, state="ok", excluded=(), v=1) -> dict:
+def resolved(rows, *, state="ok", excluded=(), v=1, declared=None) -> dict:
+    """A resolved-scope ConfigMap; ``declared`` is the scope.json it was built for (its memberHash)."""
     document = {"v": v, "state": state, "projects": [{"id": p} for p in rows], "excludedProjects": list(excluded)}
+    if declared is not None:
+        document["memberHash"] = scope_publisher.member_hash(declared)
     return {"data": {"resolved-scope.json": json.dumps(document)}}
 
 
@@ -369,8 +373,9 @@ class TheProjects(unittest.TestCase):
         self.assertIn(list(RESOLVED_ARGV), [argv for argv, _ in executor.calls])
 
     def test_declared_and_member_projects_join_minus_the_exclusions(self):
-        with scope_file({"projects": ["dec-a", "dec-x"], "exclude": {"projects": ["dec-x", "mem-x*", MANAGEMENT]}}):
-            body = self.projects(resolved_scope=resolved(["mem-a", "mem-x1", "dec-a"]))
+        declared = {"projects": ["dec-a", "dec-x"], "exclude": {"projects": ["dec-x", "mem-x*", MANAGEMENT]}}
+        with scope_file(declared):
+            body = self.projects(resolved_scope=resolved(["mem-a", "mem-x1", "dec-a"], declared=declared))
         # The management project is never excluded, even where a pattern matches it.
         self.assertEqual({"projects": ["dec-a", "mem-a", MANAGEMENT], "notChecked": [], "membersNotRead": None}, body)
 
@@ -397,6 +402,25 @@ class TheProjects(unittest.TestCase):
                 body = self.projects(resolved_scope=cm)
                 self.assertEqual(([MANAGEMENT], gap), (body["projects"], body["membersNotRead"]))
 
+    def test_a_document_built_for_another_declaration_says_so(self):
+        declared = {"folders": ["123"], "projects": ["dec-a"]}
+        with scope_file(declared):
+            fresh = self.projects(resolved_scope=resolved(["mem-a"], declared=declared))
+            self.assertEqual((["dec-a", "mem-a", MANAGEMENT], None), (fresh["projects"], fresh["membersNotRead"]))
+            for name, cm in (
+                ("another declaration", resolved(["mem-a"], declared={"folders": ["999"], "projects": ["dec-a"]})),
+                ("no memberHash", resolved(["mem-a"])),
+            ):
+                with self.subTest(document=name):
+                    body = self.projects(resolved_scope=cm)
+                    # The rows stand, as the watch keeps them; the gap is named.
+                    self.assertEqual(["dec-a", "mem-a", MANAGEMENT], body["projects"])
+                    self.assertEqual(cp.UPGRADE_READINESS_WATCH_MEMBERS_STALE, body["membersNotRead"])
+        # A state that is not ok is named first: it is the larger gap.
+        with scope_file(declared):
+            body = self.projects(resolved_scope=resolved(["mem-a"], state="partial"))
+            self.assertEqual(cp.UPGRADE_READINESS_WATCH_MEMBERS_NOT_OK, body["membersNotRead"])
+
     def test_no_resolved_scope_where_the_scope_names_more_than_projects_says_so(self):
         for key, value in (("folders", ["123"]), ("organizations", ["456"])):
             with self.subTest(source=key), scope_file({key: value, "projects": ["dec-a"]}):
@@ -413,6 +437,13 @@ class TheProjects(unittest.TestCase):
             [{"project": p, "reason": cp.UPGRADE_READINESS_WATCH_NUMBER_NOT_CHECKED} for p in ("123456789012", "987654321")],
             body["notChecked"],
         )
+
+    def test_only_ascii_digits_are_a_project_number_and_a_number_is_bounded(self):
+        body = self.projects(resolved_scope=resolved(["\u0661" * 5000, "\u00b2\u00b3", "9" * 200]))
+        rows = {row["project"]: row["reason"] for row in body["notChecked"]}
+        self.assertEqual("9" * cp.UPGRADE_READINESS_WATCH_ECHO_LENGTH in rows and rows["9" * cp.UPGRADE_READINESS_WATCH_ECHO_LENGTH], cp.UPGRADE_READINESS_WATCH_NUMBER_NOT_CHECKED)
+        self.assertEqual({"?" * cp.UPGRADE_READINESS_WATCH_ECHO_LENGTH, "??"}, {p for p, r in rows.items() if r == cp.UPGRADE_READINESS_WATCH_ID_NOT_CHECKED})
+        self.assertTrue(all(len(p) <= cp.UPGRADE_READINESS_WATCH_ECHO_LENGTH and p.isascii() for p in rows))
 
     def test_a_value_that_is_no_project_id_is_listed_as_not_checked_and_bounded(self):
         with scope_file({"projects": ["Declared Typo"]}):
@@ -507,24 +538,37 @@ class TheVersions(unittest.TestCase):
             [argv for argv, _ in executor.calls if argv[2] == "get-server-config"],
         )
 
-    def test_a_timed_out_location_stops_the_rest_from_running(self):
+    def test_a_timed_out_location_is_that_locations_alone(self):
         listed = [cluster("c1", "us-east4"), cluster("c2", "europe-west1"), cluster("c3", "asia-east1")]
         rows = table(clusters={MANAGEMENT: listed})
 
-        class TimesOutOnConfigs(FakeExecutor):
+        class TimesOutInEurope(FakeExecutor):
+            def execute_helper_read(self, argv, bound, caller=None):
+                result = super().execute_helper_read(argv, bound, caller)
+                return dataclasses.replace(result, timed_out=True) if "--location=europe-west1" in argv else result
+
+        executor = TimesOutInEurope(rows)
+        status, body = serve(tick(), "GET", versions(MANAGEMENT), executor)
+        self.assertEqual(200, status, body)
+        self.assertEqual(3, len([argv for argv, _ in executor.calls if argv[2] == "get-server-config"]))
+        self.assertEqual({"error": cp.SA_ROLE_WATCH_READ_TIMED_OUT}, body["locations"]["europe-west1"])
+        self.assertEqual(SERVER_CONFIG, body["locations"]["asia-east1"])
+
+    def test_a_caller_that_hung_up_stops_the_reads(self):
+        listed = [cluster("c1", "us-east4"), cluster("c2", "europe-west1"), cluster("c3", "asia-east1")]
+        rows = table(clusters={MANAGEMENT: listed})
+
+        class HangsUpOnConfigs(FakeExecutor):
             def execute_helper_read(self, argv, bound, caller=None):
                 result = super().execute_helper_read(argv, bound, caller)
                 if argv[2] == "get-server-config":
-                    return dataclasses.replace(result, timed_out=True)
+                    return cp.ExecutionResult(exit_code=-9, stdout="", stderr="", duration_ms=1, truncated=False, timed_out=False, abandoned=True)
                 return result
 
-        executor = TimesOutOnConfigs(rows)
+        executor = HangsUpOnConfigs(rows)
         status, body = serve(tick(), "GET", versions(MANAGEMENT), executor)
-        self.assertEqual(200, status, body)
-        self.assertEqual(["c1", "c2", "c3"], [c["name"] for c in body["clusters"]])
+        self.assertEqual((502, {"error": cp.SA_ROLE_WATCH_READ_FAILED}), (status, body))
         self.assertEqual(1, len([argv for argv, _ in executor.calls if argv[2] == "get-server-config"]))
-        errors = sorted(location["error"] for location in body["locations"].values())
-        self.assertEqual(sorted([cp.SA_ROLE_WATCH_READ_TIMED_OUT, cp.UPGRADE_READINESS_WATCH_LOCATION_SKIPPED, cp.UPGRADE_READINESS_WATCH_LOCATION_SKIPPED]), errors)
 
     def test_a_config_that_is_no_table_is_a_failed_read(self):
         for config in (None, [], {"validImageTypes": ["COS"]}):
