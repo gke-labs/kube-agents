@@ -516,14 +516,18 @@ including `/v1`) are required, and the render fails without them. Set
 - **Private CA.** `litellm.openaiCompatible.caBundleSecretRef` (`name`, and `key`,
   default `ca.crt`) names a Secret in the release namespace holding the PEM
   bundle that signs the server's certificate. It is mounted read-only at
-  `/etc/litellm/openai-compatible-ca/` and trusted two ways. It is set as
-  `ssl_verify` on this provider's model entries, where it replaces the public
-  roots for the chat route. It is also appended to the gateway's combined
-  trust file (the `outbound-ca-trust` init container, named by
-  `SSL_CERT_FILE` and `REQUESTS_CA_BUNDLE`), after the image's public roots and
-  the proxy's bundle when one is set. LiteLLM's Gemini-native routes
-  (`generateContent`, which core-agent calls) forward no `ssl_verify` and
-  verify against that file alone. So the bundle is trusted for every upstream
+  `/etc/litellm/openai-compatible-ca/` and set as `ssl_verify` on this
+  provider's model entries only, so it replaces the public roots for this
+  endpoint and no other. LiteLLM's Gemini-native routes (`generateContent`,
+  which core-agent calls) forward no `ssl_verify`, so with this alone
+  core-agent can't reach the server.
+- **Trusting the CA process-wide.** `litellm.openaiCompatible.trustCAProcessWide`
+  (default `false`; needs `caBundleSecretRef.name`) also appends the bundle to
+  the gateway's combined trust file (the `outbound-ca-trust` init container,
+  named by `SSL_CERT_FILE` and `REQUESTS_CA_BUNDLE`), after the image's public
+  roots and the proxy's bundle when one is set. The Gemini-native routes
+  verify against that file alone, so core-agent's route to a server behind a
+  private CA needs it on. Turned on, the bundle is trusted for every upstream
   the gateway calls, not only this endpoint. The gateway's egress rule for
   HTTPS to public addresses is not narrowed for this provider, and with
   `litellm.networkPolicy: false` there is no egress limit, so the CA can vouch
@@ -531,6 +535,8 @@ including `/v1`) are required, and the render fails without them. Set
   certificate carries X.509 `nameConstraints` limited to the server's names,
   which OpenSSL enforces, rather than a broad corporate root. The file is
   written when the pod starts: restart the gateway after changing the Secret.
+  The installer has no flag for it; Terraform sets it through
+  `extra_helm_values`.
 - **core-agent on this provider.** core-agent's Gemini-native requests reach
   the server through LiteLLM's translation to chat completions. That
   translation silently drops a streamed tool call whose arguments are not

@@ -59,13 +59,15 @@
 {{- /*
   openai_compatible: any server speaking the OpenAI chat-completions API. Nothing
   about it has a default: the model is whatever the server serves, and the address
-  is the user's. The CA bundle, when named, is mounted below and trusted two ways:
-  as ssl_verify on its model entries, which the chat route reads and which
-  replaces the public roots for this endpoint, and appended to the gateway's
-  combined trust file (outbound-ca-trust, SSL_CERT_FILE) beside the public roots.
-  The second is for LiteLLM's Gemini-native routes (generateContent, which
-  core-agent calls): their adapter forwards no ssl_verify, so they verify against
-  the process-wide file alone (#8637). The bundle is then trusted for every
+  is the user's. The CA bundle, when named, is mounted below and set as
+  ssl_verify on its model entries, which the chat route reads and which replaces
+  the public roots for this endpoint only.
+  With openaiCompatible.trustCAProcessWide (off by default) it is also appended
+  to the gateway's combined trust file (outbound-ca-trust, SSL_CERT_FILE) beside
+  the public roots. That is for LiteLLM's Gemini-native routes (generateContent,
+  which core-agent calls): their adapter forwards no ssl_verify, so they verify
+  against the process-wide file alone (#8637), and core-agent can't reach a
+  private-CA server with it off. Turned on, the bundle is trusted for every
   upstream the gateway calls, not only this endpoint.
 */}}
 {{- $openaiCompatible := .Values.litellm.openaiCompatible | default dict }}
@@ -80,6 +82,9 @@
 {{- /* Resolved here so a URL the egress rule cannot be derived from fails with the rest. */}}
 {{- with include "kube-agents.openaiCompatibleEgress" . }}
 {{- $openaiCompatibleEgress = fromJson . }}
+{{- end }}
+{{- if and $openaiCompatible.trustCAProcessWide (empty $openaiCompatibleCA.name) }}
+{{- fail "litellm.openaiCompatible.trustCAProcessWide is true but caBundleSecretRef.name is empty: there is no CA bundle to trust. Name the Secret, or leave trustCAProcessWide false." }}
 {{- end }}
 {{- if and $openaiCompatibleCA.name (empty $openaiCompatibleCA.key) }}
 {{- fail (printf "litellm.openaiCompatible.caBundleSecretRef.name is %q but caBundleSecretRef.key is empty: name the Secret key that holds the PEM bundle (ca.crt by convention)." $openaiCompatibleCA.name) }}
@@ -101,10 +106,11 @@
 {{- /*
   The gateway's combined trust file: the image's public roots, then the proxy's
   bundle (platformAgent.proxy.caBundleRef) and the openai_compatible server's
-  (above), whichever are set. Empty when neither is, and nothing about it renders.
+  (above, only with trustCAProcessWide), whichever are set. Empty when neither
+  is, and nothing about it renders.
 */}}
 {{- $openaiCompatibleCAFile := "" }}
-{{- if and (eq $provider "openai_compatible") $openaiCompatibleCA.name }}
+{{- if and (eq $provider "openai_compatible") $openaiCompatibleCA.name $openaiCompatible.trustCAProcessWide }}
 {{- $openaiCompatibleCAFile = printf "%s/%s" $openaiCompatibleCADir $openaiCompatibleCA.key }}
 {{- end }}
 {{- $outboundCARef := include "kube-agents.outboundCABundle" . }}

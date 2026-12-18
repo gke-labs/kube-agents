@@ -4,8 +4,9 @@ The provider points the LiteLLM gateway at any server speaking the OpenAI
 chat-completions API. These tests drive `helm template` and assert on the rendered
 objects: the gateway config (LiteLLM's hosted_vllm handler, the server's api_base,
 and an ssl_verify path only with a CA), the gateway's environment (an optional
-HOSTED_VLLM_API_KEY and no SaaS key), the CA mount and the combined trust file a CA
-also joins (SSL_CERT_FILE, for LiteLLM's generateContent routes), every render-time refusal, the
+HOSTED_VLLM_API_KEY and no SaaS key), the CA mount, the combined trust file a CA
+joins only with trustCAProcessWide (SSL_CERT_FILE, for LiteLLM's generateContent routes),
+every render-time refusal, the
 egress rule in the static litellm-policy, and the annotation that carries the same
 rule to the operator's copy. The last class proves the existing providers render
 exactly what they rendered before the provider existed.
@@ -82,6 +83,8 @@ CA_KEY = "bundle.pem"
 CA_VOLUME = "openai-compatible-ca"
 CA_DIR = "/etc/litellm/openai-compatible-ca"
 CA_DEFAULT_MODE = 0o444
+# The opt-in that also puts the server's bundle in the gateway's combined trust file.
+PROCESS_WIDE = {"trustCAProcessWide": True}
 
 UPSTREAM_EGRESS_ANNOTATION = "kubeagents.x-k8s.io/litellm-upstream-egress"
 ANNOTATION_CONFLICT_FRAGMENT = "contradicts"
@@ -226,10 +229,23 @@ class GatewayEnvironmentTest(unittest.TestCase):
             with self.subTest(name):
                 self.assertNotIn(name, env)
 
+    def test_a_ca_stays_per_endpoint_unless_trusted_process_wide(self) -> None:
+        # The default: ssl_verify on the entries only, as before #8637.
+        rendered = _render({**SERVICE_VALUES, "caBundleSecretRef": {"name": CA_OBJECT, "key": CA_KEY}}).stdout
+        env = _gateway_env(rendered)
+        for name in GLOBAL_TLS_ENVS:
+            with self.subTest(name):
+                self.assertNotIn(name, env)
+        pod = _gateway_pod_spec(rendered)
+        self.assertNotIn("initContainers", pod)
+        self.assertNotIn(TRUST_VOLUME, {volume["name"] for volume in pod["volumes"]})
+        self.assertIn(CA_VOLUME, {mount["name"] for mount in pod["containers"][0]["volumeMounts"]})
+        self.assertEqual({entry["litellm_params"]["ssl_verify"] for entry in _model_list(rendered)}, {f"{CA_DIR}/{CA_KEY}"})
+
     def test_a_ca_is_trusted_process_wide_through_the_combined_file(self) -> None:
         # LiteLLM's generateContent routes, which core-agent calls, forward no
         # ssl_verify, so they verify against the process-wide file alone (#8637).
-        env = _gateway_env(_render({**SERVICE_VALUES, "caBundleSecretRef": {"name": CA_OBJECT}}).stdout)
+        env = _gateway_env(_render({**SERVICE_VALUES, **PROCESS_WIDE, "caBundleSecretRef": {"name": CA_OBJECT}}).stdout)
         for name in SAAS_KEY_ENVS:
             with self.subTest(name):
                 self.assertNotIn(name, env)
@@ -292,10 +308,18 @@ def _run_trust_script(init: dict, root: pathlib.Path) -> tuple[subprocess.Comple
 class CombinedTrustFileTest(unittest.TestCase):
     """The server's bundle joins the gateway's one trust file, beside the public roots."""
 
-    def _pod(self, values: dict | None = None) -> dict:
-        return _gateway_pod_spec(
-            _render({**SERVICE_VALUES, "caBundleSecretRef": {"name": CA_OBJECT, "key": CA_KEY}}, values=values).stdout
-        )
+    def _pod(self, values: dict | None = None, process_wide: bool = True) -> dict:
+        openai_compatible = {**SERVICE_VALUES, "caBundleSecretRef": {"name": CA_OBJECT, "key": CA_KEY}}
+        if process_wide:
+            openai_compatible.update(PROCESS_WIDE)
+        return _gateway_pod_spec(_render(openai_compatible, values=values).stdout)
+
+    def test_with_the_opt_in_off_the_proxy_bundle_alone_is_trusted(self) -> None:
+        # The proxy's own init container, unchanged: the server's bundle is not in the file.
+        init = self._pod(PROXY_VALUES, process_wide=False)["initContainers"][0]
+        self.assertEqual(init["command"][-3:], [SYSTEM_BUNDLE, PROXY_BUNDLE, TRUST_FILE])
+        self.assertNotIn(f"{CA_DIR}/{CA_KEY}", init["command"])
+        self.assertEqual({mount["name"] for mount in init["volumeMounts"]}, {"outbound-ca", TRUST_VOLUME})
 
     def test_the_init_container_appends_the_server_bundle_to_the_public_roots(self) -> None:
         pod = self._pod()
@@ -525,6 +549,9 @@ class RenderRefusalTest(unittest.TestCase):
             {**SERVICE_VALUES, "caBundleSecretRef": {"name": CA_OBJECT, "key": ""}}, "caBundleSecretRef.key is empty"
         )
 
+    def test_trusting_process_wide_needs_a_ca(self) -> None:
+        self._assert_fails({**SERVICE_VALUES, **PROCESS_WIDE}, "trustCAProcessWide is true but caBundleSecretRef.name is empty")
+
     def test_an_unknown_provider_names_this_one(self) -> None:
         # A hyphen is outside the LiteLLM provider-slug shape, so this is a
         # typo, not a provider the env Secret could serve.
@@ -538,6 +565,7 @@ class RenderRefusalTest(unittest.TestCase):
             ({**SERVICE_VALUES, "targetPort": 70000}, "targetPort"),
             ({**SERVICE_VALUES, "apiKey": "x"}, "apiKey"),
             ({**SERVICE_VALUES, "caBundleSecretRef": {"name": CA_OBJECT, "namespace": "x"}}, "namespace"),
+            ({**SERVICE_VALUES, "caBundleSecretRef": {"name": CA_OBJECT}, "trustCAProcessWide": "yes"}, "trustCAProcessWide"),
         ):
             with self.subTest(openai_compatible):
                 self._assert_fails(openai_compatible, fragment)

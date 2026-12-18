@@ -3,7 +3,9 @@
 behind a private CA, and check what core-agent's Gemini-native routes get.
 
 This is the openai_compatible check for #8637. It renders the chart with
-``litellm.modelProvider=openai_compatible`` and a CA Secret, then runs the
+``litellm.modelProvider=openai_compatible``, a CA Secret and
+``litellm.openaiCompatible.trustCAProcessWide=true`` (left out for a chart
+that predates the value, whose schema would refuse it), then runs the
 rendered gateway pod as the kubelet would: the init containers first, then the
 gateway, from the rendered image (the chart's pinned digest), command, args,
 environment and mounts. The ConfigMap, the CA Secret and the emptyDirs become
@@ -20,8 +22,8 @@ made for this run, and the pod shares the host's network. Two gateway runs:
   check asserts that it still is, so a LiteLLM bump that fixes it fails here
   and the caveat gets removed with it.
 - **control**: the same pod without SSL_CERT_FILE and REQUESTS_CA_BUNDLE, which
-  is the gateway's environment before the chart appended the server's CA to
-  the combined file. The chat route still works; the Gemini route fails TLS
+  is the gateway's environment with trustCAProcessWide off (the default), and
+  before the chart could append the server's CA to the combined file. The chat route still works; the Gemini route fails TLS
   and never reaches the server. That is the defect, shown on every run.
 
 ``--chart`` points at another chart directory, such as one extracted from an
@@ -132,6 +134,11 @@ def make_certificates(directory: pathlib.Path) -> dict[str, pathlib.Path]:
 # --- the rendered pod -------------------------------------------------------
 
 
+# The opt-in that puts the server's CA in the combined trust file. A chart from
+# before it has no such value, and its schema refuses an unknown one.
+PROCESS_WIDE_VALUE = "trustCAProcessWide"
+
+
 def render(chart: pathlib.Path) -> list[dict]:
     cmd = [
         "helm", "template", RELEASE, str(chart), "--namespace", NAMESPACE,
@@ -144,6 +151,8 @@ def render(chart: pathlib.Path) -> list[dict]:
         "--set", f"litellm.openaiCompatible.egressCIDRs={{{SERVER_HOST}/32}}",
         "--set", f"litellm.openaiCompatible.caBundleSecretRef.name={CA_SECRET}",
     ]
+    if PROCESS_WIDE_VALUE in (chart / "values.yaml").read_text(encoding="utf-8"):
+        cmd += ["--set", f"litellm.openaiCompatible.{PROCESS_WIDE_VALUE}=true"]
     result = run(cmd)
     if result.returncode != 0:
         raise SystemExit(f"helm template failed: {result.stderr.strip()}")
