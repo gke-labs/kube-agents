@@ -2330,12 +2330,31 @@ platformAgent:
   # caBundleRef is for a proxy that re-signs HTTPS with a private CA: it names
   # a Secret key, in the release namespace, holding that CA's certificates in
   # PEM (key defaults to ca.crt). The same pods trust them beside the
-  # public CAs for every request they make out of the cluster, so whoever
-  # holds that CA's private key can read and change those requests. It needs
-  # httpsProxy. A pod reads the bundle when it starts: restart the credential
-  # broker and its exec tier, the A2A gateway, the Teams inbound receiver,
-  # kube-proxy, LiteLLM and the token minter after creating or changing the
-  # Secret.
+  # public CAs for every request they make out of the cluster except the
+  # credential broker's Google API relays (Cloud API /v1/gcp/, remote MCP
+  # /v1/mcp/, watcher GCP /v1/watcher/gcp/, Pub/Sub platform /v1/pubsub/gcp/,
+  # and /v1/k8s/ endpoint discovery), which verify against the public roots
+  # only by default: exempt *.googleapis.com (or your custom universe domain)
+  # from TLS inspection at the proxy, or set trustCABundleForCloudAPIRelay:
+  # true (which lets the proxy terminate TLS for those relays and read the
+  # relay's Google access token). The fleet-Kubernetes watcher relay to a
+  # cluster reached by its DNS endpoint carries the same token and follows the
+  # same rule: public roots only (exempt *.gke.goog at the proxy) unless
+  # trustCABundleForCloudAPIRelay is true. Those broker relays and the
+  # fleet-Kubernetes watcher relay also require an http:// CONNECT proxy URL
+  # (not https://). trustCABundleForCloudAPIRelay governs those relays' own
+  # connections only: the broker's token refresh uses the Google auth library,
+  # which trusts caBundleRef and follows the proxy (with
+  # security.workloadIdentityFederation set; with Workload Identity alone the
+  # token comes from the metadata server, which never goes to the proxy), and
+  # gcloud and kubectl that the broker runs for the agent trust caBundleRef by
+  # design.
+  # Whoever holds the CA's private key can read and change requests from pods
+  # that trust it. caBundleRef needs httpsProxy, and
+  # trustCABundleForCloudAPIRelay needs caBundleRef. A pod reads the bundle
+  # when it starts: restart the credential broker and its exec tier, the A2A
+  # gateway, the Teams inbound receiver, kube-proxy, LiteLLM and the token
+  # minter after creating or changing the Secret.
   #
   #   proxy:
   #     httpsProxy: http://proxy.corp.example:3128
@@ -2346,6 +2365,7 @@ platformAgent:
   #         ports: [{ protocol: TCP, port: 3128 }]
   #     caBundleRef:
   #       name: corp-proxy-ca
+  #     trustCABundleForCloudAPIRelay: false
   proxy: {}
   # PlatformAgent.spec.schedules, passed through as written: which built-in
   # scheduled jobs run. Unset, every built-in follows its shipped default.
