@@ -29,10 +29,10 @@ firecrawl-anydoc==0.2.4 texts/firecrawl-anydoc/LICENSE
 # sha256 01fde0bedf83bdc185065d7af524a61690efe576a67f922eaff3a1280c17b63a
 hindsight-client==0.6.1 texts/hindsight-client/LICENSE
 
-# https://github.com/deedy5/primp/blob/v2.0.1/LICENSE (MIT), the same file as
-# crates/primp/LICENSE in the 2.0.1 source distribution on PyPI
+# https://github.com/deedy5/primp/blob/v2.0.2/LICENSE (MIT), the same file as
+# crates/primp/LICENSE in the 2.0.2 source distribution on PyPI
 # sha256 64f0fdb426abd21f75b48e2ff93b9976b8c374bab3538af33d3c6d3f7c7efae7
-primp==2.0.1 texts/primp/LICENSE
+primp==2.0.2 texts/primp/LICENSE
 
 # https://gitlab.matrix.org/matrix-org/olm/-/blob/3.2.16/LICENSE (Apache-2.0)
 # sha256 0d542e0c8804e39aa7f37eb00da5a762149dc682d7829451287e11b938e94594

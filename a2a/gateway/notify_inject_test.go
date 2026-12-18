@@ -80,7 +80,7 @@ type stagedTestConversations struct {
 }
 
 func (s *stagedTestConversations) KeepReportMemory(conversation, root, message, text string) (func(), func()) {
-	s.fakeConversations.KeepReport(conversation, root, message, text)
+	s.fakeConversations.KeepReport(conversation, root, message, text, "")
 	store, rollback := s.reports.keepMemory(conversation, root, message, text)
 	return store, func() {
 		s.fakeConversations.mu.Lock()
@@ -125,7 +125,7 @@ func TestTheInjectNotifierKeepsTheReportBeforeAnswering(t *testing.T) {
 	store := &fakeReports{}
 	conv := &stagedTestConversations{
 		fakeConversations: &fakeConversations{contexts: map[string]string{
-			testInjectConversation: testInjectContext,
+			testInjectConversation:  testInjectContext,
 			testConsoleConversation: testConsoleContext,
 			"slack:C1/1699.1":       "ctx-slack-1",
 		}},
@@ -263,8 +263,10 @@ func TestTheInjectNotifierKeepsTheReportBeforeAnswering(t *testing.T) {
 		},
 		answer: func(r lib.NotifyReply) {
 			answered = r
-			threadKeptAtAnswer, _, _ = conv.reports.latest("slack:C1/1699.1")
-			threadKeptByMessageAtAnswer, _, _ = conv.reports.byMessage("slack:C1/1699.1", r.MessageID)
+			newest, _, _ := conv.reports.latest("slack:C1/1699.1")
+			threadKeptAtAnswer = newest.text
+			posted, _, _ := conv.reports.byMessage("slack:C1/1699.1", r.MessageID)
+			threadKeptByMessageAtAnswer = posted.text
 			threadStoredAtAnswer = len(store.rows)
 		},
 	})

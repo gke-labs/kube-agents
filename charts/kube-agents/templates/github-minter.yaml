@@ -268,6 +268,19 @@ spec:
             # ConfigMap has no policy for is refused.
             - name: REF
               value: "no-repository-policy.."
+            # minty keeps each policy it has read for this many seconds, 900 by
+            # default, and reads the file again only after that. The operator
+            # rewrites a repository's policy when its role changes and deletes
+            # it when the repository is unregistered, so at the default a
+            # granted scope was refused, and a revoked one honoured, for up to
+            # 15 minutes. minty v2.7.1 reads the seconds from
+            # CONFIG_CACHE_MINUTES (pkg/server/config.go, pkg/server/runner.go);
+            # upstream's main names the variable CONFIG_CACHE_SECONDS, so both
+            # are set, and a move to a later minty keeps the value.
+            - name: CONFIG_CACHE_MINUTES
+              value: "30"
+            - name: CONFIG_CACHE_SECONDS
+              value: "30"
             - name: ISSUER_ALLOWLIST
               value: "https://container.{{ $universeDomain }}/v1/projects/{{ $projectId }}/locations/{{ $location }}/clusters/{{ $clusterName }},https://accounts.google.com"
             {{- if ne $universeDomain "googleapis.com" }}

@@ -1,0 +1,13 @@
+# pool-reconcile-targets.json lists what hack/pool_install_reconcile.py applies
+# to every registered evaluation pool project, and pool-reconcile-allow.json
+# what it may update in place there (docs/ci-pool-projects.md section 6.4), so
+# a change to either needs an eval-crew approver and a root approver does not
+# count (no_parent_owners). hack/OWNERS does the same for the script. Everything
+# else in this directory matches no filter and falls through to the root
+# OWNERS.
+filters:
+  '^pool-reconcile-(targets|allow)\.json$':
+    approvers:
+    - eval-crew
+options:
+  no_parent_owners: true

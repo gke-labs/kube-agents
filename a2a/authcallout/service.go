@@ -562,11 +562,14 @@ func (s *Service) authorize(ctx context.Context, req *jwt.AuthorizationRequestCl
 		return decision{}, fmt.Errorf("token rejected: %w", err)
 	}
 
-	id, ok := m.Lookup(att.ServiceAccount)
+	id, ok := m.Lookup(att.ServiceAccount, att.Audience)
 	if !ok {
 		// The cluster vouches for this identity and this deployment has no
 		// entry for it. Named in the log because it is the single most
 		// likely thing to be wrong after a rename.
+		if att.Audience != "" {
+			return decision{}, fmt.Errorf("%s has no identity map entry for audience %q (version %s)", att.ServiceAccount, att.Audience, m.Version)
+		}
 		return decision{}, fmt.Errorf("%s is not in the identity map (version %s)", att.ServiceAccount, m.Version)
 	}
 

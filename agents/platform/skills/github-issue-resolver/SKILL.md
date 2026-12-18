@@ -67,6 +67,17 @@ managed repository, with no time limit:
 python3 "$HERMES_HOME"/skills/github-issue-resolver/scripts/resolver.py poll
 ```
 
+With more than 50 managed repositories the answer names only the repositories
+that need attention: every one in `unreachable_repos`, and the repository of
+the issue it found. The others are counted in `repository_summary`
+(`checked`, `need_attention`, `quiet`, `untracked`, and `line`, which says the
+same in words), and `managed_repos` and `untracked_repos` are left out. With
+`FOUND` the count is `not_named` in place of `quiet`: those repositories
+answered, and some may hold other open issues, which a later poll picks up, so
+do not report them as quiet. The poll still checked every repository. A count
+is not a fault: do not alert on it. Add `--all-repositories` to the command
+only when you or the person asking needs every name.
+
 - If the script outputs `{"status": "NO_ISSUES", ...}`:
   - If `unreachable_repos` is non-empty (contains one or more failed repositories), do NOT respond `[SILENT]`. Alert the chat room:
     `⚠️ **GitHub issue resolver warning:** Could not check repository: <unreachable_repos>` and end the turn per [Ending the turn](#ending-the-turn).

@@ -115,8 +115,14 @@ CODE_GLOBS = ("*.py", "*.go", "*.sh", "*Dockerfile*", "*.yaml", "*.yml", "*.tf",
 # The docs site's dependency tree carries its own Markdown and scripts.
 VENDORED_DIR = "node_modules"
 # Markdown that is not a document: each append.md is the tail scripts/skill_overlay.py appends to
-# a shipped SKILL.md, so its links resolve from that skill's directory, and they are checked there.
-MARKDOWN_FRAGMENTS = (":(exclude)agents/platform/skill-overlays/*/append.md",)
+# a shipped SKILL.md, so its links resolve from that skill's directory, and they are checked there;
+# hack/licenses/envoy/ and hack/licenses/texts/ hold verbatim upstream third-party license and
+# notice texts shipped into container images whose relative links belong to upstream repositories.
+MARKDOWN_FRAGMENTS = (
+    ":(exclude)agents/platform/skill-overlays/*/append.md",
+    ":(exclude)hack/licenses/envoy/**",
+    ":(exclude)hack/licenses/texts/**",
+)
 
 # `[text](target)` and `![alt](target)` alike; both are checked. A title after
 # the target, in each spelling CommonMark admits. An image wrapped in a link,

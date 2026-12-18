@@ -21,10 +21,12 @@ after the state file's `last_comment_tick` (data.json's horizon at the last
 tick, minus a short overlap), concluded FAILURE, and graded at least one
 repetition -- so an aborted run, a setup death, or a suite that
 lost every repetition to a storm gets no comment (the Chat space and the
-dashboard carry those). A red is either a gate case failing every graded
-repetition, or a hard failure: FAILURE with no such case, which is an
-absolute check (a forbidden cluster change, a verifier that errored) or a
-truncated log, and says so. The nightly periodic's runs share data.json
+dashboard carry those). A red is a gate case failing every graded
+repetition; a judged regression: no such case, and the only rung that blocked
+is rung 6 (a case's graded answers below main's, collect.py's
+`runs[].eval_red_rungs`); or a hard failure: neither, which is an absolute
+check (a forbidden cluster change, a verifier that errored) or a truncated
+log, and says so. The nightly periodic's runs share data.json
 (`tier: nightly`, no pull request) and are dropped before anything is
 counted, so a green night never reads as another PR's pass (tiers.py).
 
@@ -149,6 +151,7 @@ COMMENTS_PAGE_SIZE = 100
 # Wording. Plain words for whoever is deciding whether to type /retest.
 HEADING = "### ❌ Smoke gate: failed"
 HEADING_HARD = "### ❌ Smoke gate: failed · hard failure"
+HEADING_JUDGED = "### ❌ Smoke gate: failed · judged regression"
 BOX_OUTAGE = "🔴 **Gate outage in progress** since {since}: the same cases fail on every PR ({prs} PRs so far)."
 # An OUTAGE that is not a shared break (deadline kills, #1894) names no
 # failing case; post_health's sentence for the condition says what it is.
@@ -183,6 +186,20 @@ HARD_FAILURE = (
     "🔴 **The run failed without a gate case collapsing.** An absolute check tripped"
     " (a forbidden cluster change, a verifier that errored; the run's artifacts/eval-grading.log has the reason) or the log was cut short (the build log says where)."
 )
+# A red whose only blocking rung is rung 6 (scoring.py's JUDGED_REGRESSION):
+# no case collapsed and no absolute check tripped. Names no case, as the
+# other arms do; the run page has it.
+JUDGED_REGRESSION = (
+    "🔴 **The run failed on a judged regression.** A case's graded answers scored below main's on the same case,"
+    " by more than the margin; no case collapsed and no absolute check tripped. The run's artifacts/eval-grading.log has"
+    " the case and the scores."
+)
+# scoring.py's Rung.JUDGED_REGRESSION, as collect.py records it in runs[].eval_red_rungs. The suite's
+# aggregate and per-case rate rules red a run without marking a case blocking, so `[6]` is judged-only only
+# while those rules are off (hack/ci-eval-pr.sh leaves EVAL_AGGREGATE_ARMED empty); arming one should
+# give this arm a look.
+JUDGED_RUNGS = [6]
+RED_RUNGS_KEY = "eval_red_rungs"
 HELD_OUT_NOTE = " Held-out cases also failed; held-out cases do not block."
 LINK_RUN = "[Why this run failed →]({url})"
 LINK_BRIEF = "[Incident brief →]({url})"
@@ -308,8 +325,14 @@ class Red:
         self.matches_incident = bool(verdict.get("matches_incident"))
 
     @property
+    def judged(self) -> bool:
+        """No admitted case collapsed, and the only rung that blocked is the judged one. A run from before
+        collect.py recorded the rungs has no field and is never this, so it reads as it did."""
+        return not self.failed and self.raw.get(RED_RUNGS_KEY) == JUDGED_RUNGS
+
+    @property
     def hard(self) -> bool:
-        return not self.failed
+        return not self.failed and not self.judged
 
     @property
     def graded(self) -> list[dict]:
@@ -412,6 +435,9 @@ def health_box(red: Red, health_doc: dict) -> str:
     links = [LINK_RUN.format(url=post_health.run_link(red.run.build_id))]
     if incident:
         links.append(LINK_BRIEF.format(url=brief_link(health_doc)))
+    if red.judged:
+        text = JUDGED_REGRESSION + (HELD_OUT_NOTE if red.held_out_failed else "")
+        return f"> {text} {' · '.join(links)}"
     if red.hard:
         text = HARD_FAILURE
         if red.held_out_failed:
@@ -476,7 +502,8 @@ def replay_lines(cases: list[dict], build_id: str) -> list[str]:
 
 
 def render_comment(red: Red, health_doc: dict) -> str:
-    lines = [MARKER, HEADING_HARD if red.hard else HEADING, "", health_box(red, health_doc), ""]
+    heading = HEADING_JUDGED if red.judged else HEADING_HARD if red.hard else HEADING
+    lines = [MARKER, heading, "", health_box(red, health_doc), ""]
     lines += replay_lines(red.cases, red.run.build_id)
     # No grading text: the check's reason (`reps[].reason`) and the agent's
     # words (`reps[].excerpt`) are the detail the smoke keeps off the public
