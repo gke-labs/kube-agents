@@ -10591,10 +10591,20 @@ class MergeRecordsTest(unittest.TestCase):
         self.assertNotIn(fs.RESERVED_POOLS_KEY, json.dumps(merged))
         self.assertNotIn(fs.RESERVATION_ZONES_KEY, json.dumps(merged))
         # The project entries differ only in the regional quota, which the
-        # merge records unevaluated (#10272) where the sweep read it.
+        # merge records unevaluated (#10272) where the sweep read it, and in the
+        # reservation comparison, unevaluated because the merge can't confirm
+        # its records are every cluster of the project (#10284); its findings
+        # are kept, as the sweep files them.
         for project in ("project/acme", "project/beta"):
             with self.subTest(project=project):
-                self.assertEqual(without_check(got[project], "quota-exhaustion-risk"), without_check(sweep[project], "quota-exhaustion-risk"))
+                strip = lambda e: without_check(without_check(e, "quota-exhaustion-risk"), self.SLUG)
+                self.assertEqual(strip(got[project]), strip(sweep[project]))
+                pick = lambda e: [c for c in e.get("candidates", []) if c["check"] == self.SLUG]
+                self.assertEqual(pick(got[project]), pick(sweep[project]))
+                self.assertIn(
+                    {"check": self.SLUG, "reason": fs.CLUSTER_SET_UNCONFIRMED_REASON.format(project=project.split("/", 1)[1])},
+                    got[project]["checks_unevaluated"],
+                )
                 self.assertIn({"check": "quota-exhaustion-risk", "reason": fs.REGION_READ_UNDECIDED_REASON}, got[project]["checks_unevaluated"])
                 self.assertNotIn(fs.NOTES_KEY, got[project])
 
@@ -10804,7 +10814,8 @@ class MergeScopeAndReaderTest(unittest.TestCase):
         self.assertNotIn("NodePool/p", {c["object"] for c in cluster["candidates"] if c["check"] == self.SLUG})
         self.assertIn(self.SLUG, {e["check"] for e in cluster["checks_unevaluated"]})
         self.assertIn("p (project resv)", next(e["reason"] for e in cluster["checks_unevaluated"] if e["check"] == self.SLUG))
-        self.assertIn({"check": self.SLUG, "reason": fs.NO_DECLARED_SCOPE_REASON}, merged["project/acme"]["checks_unevaluated"])
+        [reason] = [e["reason"] for e in merged["project/acme"]["checks_unevaluated"] if e["check"] == self.SLUG]
+        self.assertEqual(reason, f"{fs.NO_DECLARED_SCOPE_REASON}; {fs.CLUSTER_SET_UNCONFIRMED_REASON.format(project='acme')}")
         self.assertNotIn(self.SLUG, {c["check"] for c in merged["project/acme"]["commands"]})
         # The run's own row says the projects were not enumerated, as a sweep run with --project would.
         row = merged[fs.UNENUMERATED_PROJECTS_TARGET]
@@ -10819,7 +10830,13 @@ class MergeScopeAndReaderTest(unittest.TestCase):
         cluster = merged["acme/us-central1/c1"]
         self.assertIn(self.SLUG, {e["check"] for e in cluster["checks_unevaluated"]})
         self.assertEqual(merged["project/resv"]["checks_unevaluated"], [{"check": self.SLUG, "reason": fs.NO_CLUSTER_TARGET_REASON.format(project="resv")}])
-        self.assertIn(self.SLUG, {c["check"] for c in merged["project/acme"]["commands"]})
+        # Even with the scope declared, the merge can't confirm it has every
+        # cluster of acme, so the project's comparison stays unevaluated (#10284).
+        self.assertNotIn(self.SLUG, {c["check"] for c in merged["project/acme"]["commands"]})
+        self.assertIn(
+            {"check": self.SLUG, "reason": fs.CLUSTER_SET_UNCONFIRMED_REASON.format(project="acme")},
+            merged["project/acme"]["checks_unevaluated"],
+        )
         # Without resv in the scope the owner is outside the run: a limitation, as the sweep files it.
         with patch.object(fs.declared_scope, "projects", ["acme"]):
             outside_manifest = by_name(fs.merge_records(results))

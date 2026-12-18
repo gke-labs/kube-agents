@@ -7016,6 +7016,15 @@ NO_DECLARED_SCOPE_ERROR = (
     "no declared scope (--scope-projects): the merge read only the projects its cluster records name, "
     "so a project with no delegated cluster was not enumerated"
 )
+# The merge sees only the clusters it delegated: nothing tells it they are
+# all of the project's, so a reservation a cluster it was not given consumes
+# would read as unused. Until the parent hands it the project's cluster list
+# (--cluster-set, #10284), the project's reservation comparison is
+# unevaluated rather than filed over a set that may be short.
+CLUSTER_SET_UNCONFIRMED_REASON = (
+    "the merge cannot confirm its records cover every cluster of project {project} (no cluster list "
+    "is given to it yet, #10284), so a reservation a cluster outside them consumes would read as unused"
+)
 NO_CLUSTER_TARGET_REASON = (
     "project {project} has no cluster, so no cluster child read its reservations; a project with no "
     "cluster has no target on profile work (#6667)"
@@ -7608,8 +7617,10 @@ def merge_records(
             entry = _merged_project_entry(project, regions, reader["project_reads"])
         except Exception as exc:  # noqa: BLE001 -- see crashed_project_error
             entry = _gate_failed_project(project, crashed_project_error(project, exc))
-        if entry and not scoped and entry.get("outcome") == COLLECTED_OUTCOME:
-            _unevaluate_reservations(entry, NO_DECLARED_SCOPE_REASON)
+        if entry and entry.get("outcome") == COLLECTED_OUTCOME:
+            if not scoped:
+                _unevaluate_reservations(entry, NO_DECLARED_SCOPE_REASON)
+            _unevaluate_reservations(entry, CLUSTER_SET_UNCONFIRMED_REASON.format(project=project))
         if entry:
             project_entries.append(entry)
     for project in sorted(frozenset(declared_scope.projects or ()) - frozenset(targets_by_project)):
