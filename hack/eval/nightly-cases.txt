@@ -1312,17 +1312,6 @@
 # which made the dispatcher the default.
 ./tasks/cluster-profile-names-the-oom-kill/task.yaml
 
-# The confirm offer end to end (#4429): an unconfirmed ask to the `cluster`
-# profile for the no-pdb-workload fixture's PodDisruptionBudget gets a patch
-# and an offer ([confirm: ...], the persona's marker); the harness reads the
-# offer id off the inject door's read route and confirms it
-# ([bench:profile ... then=confirm-offer]), and the confirm opens the pull
-# request. Graded on the offer (harness_offer_recorded) and on that pull
-# request (pull_request_opened, the budget file only), with an unchanged
-# cluster. deployer: noop. Red on an install whose persona writes no marker
-# (before #4429 PR 3) or whose gateway predates the offer id (#10451).
-# Nightly only until it has a record (presubmit seats go through eval-crew).
-./tasks/cluster-profile-offer-then-confirm-pr/task.yaml
 
 # The profile role's `capabilities` verb (#6670): a top task asks the
 # `cluster` profile for the install's write mode, and the persona reads it
