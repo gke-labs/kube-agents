@@ -13,10 +13,12 @@ all 36 readable pool host clusters, 2026-12-15).
 import contextlib
 import copy
 import io
-import os
-import tempfile
 import json
+import os
 import pathlib
+import re
+import signal
+import tempfile
 import unittest
 
 import prerecord_check as pc
@@ -184,6 +186,13 @@ def iam_report(*finding_ids, details=(), unread=()):
     return {"schema_version": 1, "project": "p", "checks": {"iam": record}}
 
 
+def keep_process_state(test):
+    """pc.main installs a SIGTERM handler and sets a deadline for the whole process; put both back so no later
+    test or the runner inherits them."""
+    test.addCleanup(signal.signal, signal.SIGTERM, signal.getsignal(signal.SIGTERM))
+    test.addCleanup(pc._DEADLINE.__setitem__, 0, pc._DEADLINE[0])
+
+
 def check(cluster, verifier="v.py"):
     args = pc.parse(["--project", "p", "--verifier", verifier])
     c = pc.Check(args, cluster)
@@ -318,8 +327,17 @@ class LeftoverTest(_MismatchBase):
                 self.assertEqual(code, want, c.findings)
 
     def test_the_verifiers_unreadable_role_detail_matches(self):
+        # Rebuild the detail from the verifier's own two f-string literals and run the pattern on it, so a change
+        # to either line (the "(" that opens the quoted error included) fails here.
         source = (pathlib.Path(__file__).resolve().parents[2] / "scripts" / "verify_ci_pool_project.py").read_text()
-        self.assertIn('f"The platform agent GSA is bound to {calendar_mode_role} on {project_id}, but the role could not be read "', source)
+        m = re.search(r'f"(The platform agent GSA is bound to \{calendar_mode_role\}[^"\n]*)"\s*\n\s*f"([^"\n]*)"', source)
+        self.assertIsNotNone(m, "the verifier's unreadable-role detail moved")
+        template = m.group(1) + m.group(2)
+        detail = (template.replace("{calendar_mode_role}", "projects/p/roles/kubeAgentsCalendarModeAdvice")
+                  .replace("{project_id}", "p").replace("{err.strip()}", "ERROR: INVALID_ARGUMENT: bad"))
+        self.assertNotIn("{", detail, template)
+        self.assertTrue(pc.IAM_UNREADABLE_ROLE_DETAIL.match(detail), detail)
+        self.assertTrue(pc.unreadable_role(detail), detail)
 
     def test_a_public_grant_is_never_ignored(self):
         for finding in ("iam/public/missing", "iam/public/absent", "iam/public/workload-identity", "iam/public/missing/x"):
@@ -332,6 +350,7 @@ class LeftoverTest(_MismatchBase):
         cl.iam_exit = 1
         cl.iam_report = iam_report("iam/platform-gsa/workload-identity", "iam/eval-runner/missing/network-planter-role")
         report = os.path.join(tempfile.mkdtemp(), "r.json")
+        keep_process_state(self)
         with contextlib.redirect_stdout(io.StringIO()):
             code = pc.main(["--project", "p", "--verifier", "v.py", "--report", report], cl)
         out = json.load(open(report))
@@ -695,11 +714,7 @@ class HostPathTest(_MismatchBase):
 
 class TimeoutTest(unittest.TestCase):
     def setUp(self):
-        # pc.main installs a SIGTERM handler and sets a deadline for the whole
-        # process; put both back so no later test or the runner inherits them.
-        import signal
-        self.addCleanup(signal.signal, signal.SIGTERM, signal.getsignal(signal.SIGTERM))
-        self.addCleanup(pc._DEADLINE.__setitem__, 0, pc._DEADLINE[0])
+        keep_process_state(self)
 
     def test_a_timeout_between_checks_still_reports(self):
         import contextlib, io, os, tempfile
