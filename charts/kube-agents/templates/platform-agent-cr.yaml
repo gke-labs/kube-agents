@@ -433,7 +433,8 @@ spec:
         The watchers' own triage submissions (spec.harness.tuning.triage.watcherSubmit).
         The same value renders the triage AgentProfile (templates/profiles.yaml), so
         the profile and the principal that submits to it come and go together. A CRD
-        that predates the field prunes it on write, as for the idle times above.
+        that predates the field fails the render (crdFieldGuard) when the chart can read it, and
+        prunes the field on write when it can't (helm template with no cluster).
       */}}
       {{- if $triageOn }}
       {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.harness.tuning.triage.watcherSubmit" "path" (list "harness" "tuning" "triage") "field" "watcherSubmit") }}
