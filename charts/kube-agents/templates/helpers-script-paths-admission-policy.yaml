@@ -39,8 +39,9 @@ tests/test_chart_helpers_script_paths_policy.py holds those copies equal to the 
 the policy to the chart's helpers profile.
 
 Rendered under kube-agents.helpersScriptPinShips, the one guard platform-agent-cr.yaml also
-sets the broker's CREDENTIAL_PROXY_SA_ROLE_WATCH_ROUTES under: the broker serves the
-sa-role-watch routes only where this policy ships.
+sets the broker's CREDENTIAL_PROXY_SA_ROLE_WATCH_ROUTES under, and operator-deployment.yaml
+the operator's HELPERS_PROFILE_IMAGE_REPOSITORIES: the broker serves the sa-role-watch
+routes, and the operator renders sa-role-watch-canary, only where this policy ships.
 
 Requires Kubernetes >= 1.30, where ValidatingAdmissionPolicy reached v1.
 */}}
