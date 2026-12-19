@@ -2005,8 +2005,10 @@ class ProfileRouteTableTest(unittest.TestCase):
         # (schedule_tool), the Cloud API relay to PROFILE_API_RELAY_RULES
         # on the project of the task, the sa-role-watch reads to that
         # script's report credential (report_sa_role_watch_permits), and the
-        # findings read routes to the findings read rule
-        # (findings_read_permitted); every other route stays closed to the role.
+        # upgrade-readiness watch's reads to its own
+        # (report_upgrade_readiness_watch_permits), and the findings read routes
+        # to the findings read rule (findings_read_permitted); every other route
+        # stays closed to the role.
         reached = {
             "/v1/exec",
             credential_proxy.schedule_tool.SCHEDULE_ROUTE,
@@ -2016,6 +2018,7 @@ class ProfileRouteTableTest(unittest.TestCase):
             credential_proxy.FINDINGS_PREFIX,
             credential_proxy.API_RELAY_PREFIX,
             credential_proxy.SA_ROLE_WATCH_PREFIX,
+            credential_proxy.UPGRADE_READINESS_WATCH_PREFIX,
         }
         for prefix, roles in credential_proxy.ROUTE_ROLES:
             with self.subTest(prefix=prefix):

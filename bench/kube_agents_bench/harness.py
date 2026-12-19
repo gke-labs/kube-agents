@@ -245,7 +245,7 @@ from devops_bench.agents.result import empty_tokens
 
 from kube_agents_bench import inject_transport as inject
 from kube_agents_bench import slack_transport as slack
-from kube_agents_bench import a2a_door, board, board_seed, burst_reads, card_wake, chat_shape, delegating_profile, fleet, gateway_restart, github_writes, gitops, idle_reply, model_time, option_click, planted_report, prior_prs, profile_hook, pushed_report, scratch_reads, session_cap, session_trajectory, stop_hook, transcript, worker_memory, worker_trajectory
+from kube_agents_bench import a2a_door, board, board_seed, burst_reads, card_wake, chat_shape, delegating_profile, fleet, gateway_restart, github_writes, gitops, idle_reply, model_time, multi_conversation, option_click, planted_report, prior_prs, profile_hook, pushed_report, scratch_reads, session_cap, session_trajectory, stop_hook, transcript, worker_memory, worker_trajectory
 from kube_agents_bench.gateway_silence import is_intentional_silence_response
 from kube_agents_bench.parsing import (
     DELEGATION_TOOL,
@@ -3761,6 +3761,7 @@ _KNOWN_DIRECTIVES = (
     a2a_door.DIRECTIVE,
     pushed_report.DIRECTIVE,
     idle_reply.DIRECTIVE,
+    multi_conversation.DIRECTIVE,
     profile_hook.PROFILE_DIRECTIVE,
     slack.HOME_POST_DIRECTIVE,
     session_cap.DIRECTIVE,
@@ -5313,6 +5314,10 @@ class KubeAgentsHarness(AgentHarness):
         if idle_reply.is_reply_after_idle(prompt):
             return AgentResult.errored(
                 f"{idle_reply.DIRECTIVE} needs AGENT_TRANSPORT={TRANSPORT_INJECT}, got {transport!r}"
+            )
+        if multi_conversation.is_multi_conversation(prompt):
+            return AgentResult.errored(
+                f"{multi_conversation.DIRECTIVE} needs AGENT_TRANSPORT={TRANSPORT_INJECT}, got {transport!r}"
             )
         if profile_hook.is_profile_ask(prompt):
             return AgentResult.errored(
@@ -7225,6 +7230,43 @@ class KubeAgentsHarness(AgentHarness):
         )
         return idle_reply.merge(opening, reply, entry, middles=middles, hops=hops)
 
+    def _reply_in_new_conversation(
+        self,
+        opening: AgentResult,
+        exchange: inject.Exchange,
+        replay: multi_conversation.Replay,
+    ) -> AgentResult:
+        """Send ``replay.reply`` in a distinct conversation after ``opening`` completes."""
+        if exchange.fold.terminal != inject.STATE_COMPLETED:
+            opening.errors.append(
+                f"{multi_conversation.DIRECTIVE}: the opening turn ended "
+                f"{exchange.fold.terminal or exchange.outcome}, so no second conversation was started"
+            )
+            return opening
+        if exchange.outcome != inject.OUTCOME_TERMINAL:
+            return _infra_failure(
+                f"{multi_conversation.DIRECTIVE}: the opening turn on {exchange.conversation} completed but its "
+                f"exchange ended {exchange.outcome}, so the second conversation was not started"
+            )
+        reply_conv = exchange.conversation + multi_conversation.CONVERSATION_SUFFIX
+        reply = self._execute_inject(
+            replay.reply,
+            follow_up=_InjectFollowUp(
+                conversation=reply_conv,
+                run_id=str(opening.metadata.get("run_id") or ""),
+                case_id=str(opening.metadata.get("case_id") or ""),
+                repetition=str(opening.metadata.get("repetition") or ""),
+                suffix=multi_conversation.REPLY_SUFFIX,
+                opening=True,
+            ),
+        )
+        if reply.metadata.get("infra_failure") is not None:
+            return reply
+        if reply.metadata.get("outcome") == inject.OUTCOME_NOT_ACCEPTED:
+            return reply
+        traj_entry = multi_conversation.entry(exchange.conversation, reply_conv)
+        return multi_conversation.merge(opening, reply, traj_entry)
+
     def _execute_card_wake(self, replay: card_wake.Replay, workspace_path: Path | None) -> AgentResult:
         """Send a planted card's wake and the user's answer, or only the wake for a block replay.
 
@@ -7414,6 +7456,7 @@ class KubeAgentsHarness(AgentHarness):
             stop = None if follow_up else stop_hook.parse(prompt)
             pushed = None if follow_up else pushed_report.parse(prompt)
             idle = None if follow_up else idle_reply.parse(prompt)
+            multi = None if follow_up else multi_conversation.parse(prompt)
         except ValueError as exc:
             return AgentResult.errored(str(exc))
         if stop is not None:
@@ -7422,6 +7465,8 @@ class KubeAgentsHarness(AgentHarness):
             prompt = pushed.opening
         if idle is not None:
             prompt = idle.opening
+        if multi is not None:
+            prompt = multi.opening
 
         agent_service = os.environ.get("AGENT_SERVICE_NAME", _DEFAULT_AGENT_SERVICE_NAME)
         service = os.environ.get("AGENT_INJECT_SERVICE") or (agent_service + _INJECT_SERVICE_SUFFIX)
@@ -7880,6 +7925,8 @@ class KubeAgentsHarness(AgentHarness):
             )
         if idle is not None:
             return self._reply_after_idle(result, exchange, idle)
+        if multi is not None:
+            return self._reply_in_new_conversation(result, exchange, multi)
 
         if delegation_timeout > 0:
             # The seam for delegated work, and it is the case runner's rather

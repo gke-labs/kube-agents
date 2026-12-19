@@ -1733,8 +1733,8 @@ Another, `kube-agents-helpers-script-paths`, is written in the chart itself
 (`templates/helpers-script-paths-admission-policy.yaml`), since what it pins
 comes from the chart's values; it has no copy under `k8s-operator/config`. On a
 create or update of an `AgentProfile` named `helpers`, it refuses a
-`spec.scripts` entry named `sa-role-watch` whose path isn't the one the worker
-image puts that script at, a `spec.scriptsOnly` that isn't `true`, any
+`spec.scripts` entry named `sa-role-watch` or `upgrade-readiness-watch` whose
+path isn't the one reserved for that script in the worker image, a `spec.scriptsOnly` that isn't `true`, any
 `spec.tools` entry (a tools image's `bin/` would add commands to the script's `PATH`), and a
 `spec.harness.image` or `spec.persona.image` outside the repository the chart
 renders for the profile (`profiles.helpers.harness.image.repository` and
@@ -1796,7 +1796,7 @@ release's operator only: it refuses a change of `status.unattendedWrites` by the
 second release's operator, which then uses no entry of
 `spec.schedules.unattendedWrites`. The second release ships no
 `kube-agents-helpers-script-paths`, so its broker does not serve the
-sa-role-watch routes.
+sa-role-watch or upgrade-readiness watch routes.
 
 ### Quota preflight
 
@@ -2082,14 +2082,18 @@ Its allowlist is the chart's, not a value: each entry is a ported Hermes job's
 script, which a built-in schedule runs. The first is `feedback-prompt`, run by
 the `feedback-prompt-canary` built-in at 13:00 UTC daily, a shadow run of the
 feedback request that records its decision in the report store and posts
-nothing. `sa-role-watch` is at the path the worker image puts that script (the
+nothing. The second is `memory-dream`, run hourly by the `memory-dream-canary`
+built-in, a shadow run of the decision-memory dream pass that records which
+managed repository a live run would dream for, and runs no curator command.
+`sa-role-watch` is at the path the worker image puts that script (the
 `kube-agents-helpers-script-paths` admission policy pins it); no schedule runs
 it yet. Its persona is the `persona-helpers`
 image, built from `agents/helpers/persona`, which grants no tools and has no
 skills. It takes no target cluster; its parameters are the persona's fixed
 set of non-target inputs helper schedules pass (`dry_run`, `namespace`,
 `management_project`, `min_age_minutes`, leeway-watch's thresholds, and
-feedback-prompt's `installed_at`, `enabled` and `delay`), all optional. `profiles.helpers.{description,persona.image,harness,allowedTiers,lifecycle,concurrency,resources}`
+feedback-prompt's `installed_at`, `enabled` and `delay`, and memory-dream's
+`interval_hours`), all optional. `profiles.helpers.{description,persona.image,harness,allowedTiers,lifecycle,concurrency,resources}`
 control its spec. Its one tier is `unattended`, the tier a helper schedule runs
 at. It always sets `scriptsOnly`, which isn't a value: the gateway refuses a
 prompt task on it (a chat turn, a model child, a schedule's prompt run).
