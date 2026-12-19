@@ -881,10 +881,13 @@ func scrubMarkerTails(s string) string {
 // nothing changes, at most markerBracketRounds times. A caller that passes
 // Scrub's output gets ScrubInline, with no seen set, on the later rounds;
 // the seen values are masked by then.
-// Its output is then a fixed point of the whole chain after a last scrub
-// (ScrubInline, ScrubKeySeparatorForms, this step), which both executors and
-// the gateway's pass over a child's result (#9807) run, so a record sealed
-// over an executor's output survives that pass (#9847).
+// When it settles within the bound, its output is a fixed point of the whole
+// chain after a last scrub (ScrubInline, ScrubKeySeparatorForms, this step),
+// which both executors and the gateway's pass over a child's result (#9807)
+// run, so a record sealed over an executor's output survives that pass
+// (#9847). A text that needs more rounds stops at the bound, having masked
+// no less than any earlier round; a caller that needs a settled text runs
+// the chain once more and refuses a text it changes.
 //
 // It is a step for a text that is not scrubbed again: a caller that scrubs
 // a text, changes it and scrubs it again calls the step after its last
