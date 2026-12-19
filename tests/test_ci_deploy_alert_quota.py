@@ -217,9 +217,14 @@ class HelmRendersTheOverrideTest(unittest.TestCase):
         # The third pair is the one that has to win: the chart renders the
         # window's default (platformAgent.deployment.incidentWorkloadDedupSeconds)
         # into the same list, and the eval install's shorter window replaces it.
+        # The chart's own entries render beside them: the helpers profile's broker
+        # switch, while admission policies are on (the default).
         self.assertEqual(
             {entry["name"]: entry["value"] for entry in env},
-            {"ALERT_DAILY_LIMIT_WARNING": "0", "ALERT_DAILY_LIMIT_DRIFT": "0", "INCIDENT_WORKLOAD_DEDUP_SECONDS": "150"},
+            {
+                "ALERT_DAILY_LIMIT_WARNING": "0", "ALERT_DAILY_LIMIT_DRIFT": "0", "INCIDENT_WORKLOAD_DEDUP_SECONDS": "150",
+                "CREDENTIAL_PROXY_SA_ROLE_WATCH_ROUTES": "1",
+            },
         )
 
 
