@@ -8270,6 +8270,15 @@ Mutation(
         "-- it then reads any stream, KV_session-state included, past the tier",
     ),
     Mutation(
+        "A3-project-profile-may-delegate",
+        "charts/kube-agents/templates/fleet-audit-project-admission-policy.yaml",
+        ("        (!has(object.spec.delegates) || object.spec.delegates == false) &&\n", ""),
+        "test_A3_the_project_profiles_policy_pins_each_widening_field",
+        "let a hand-edit turn on delegation for the project-shaped profile, "
+        "since the dispatcher refuses a project task's child -- its card then "
+        "offers delegation the design never gives it",
+    ),
+    Mutation(
         "A3-console-read-route-visible-to-a2a-readers",
         "k8s-operator/internal/controller/platformagent_a2a_identities.go",
         ('a2aDispatchStopPrefix + ">", a2aConsoleSubjects}', 'a2aDispatchStopPrefix + ">"}'),

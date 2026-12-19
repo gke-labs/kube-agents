@@ -378,6 +378,20 @@ jobs:
           tags: |
             ${{ env.CANDIDATE_REGISTRY_PREFIX }}/persona-fleet-audit:${{ github.sha }}
 
+      # The fleet-audit-project AgentProfile's persona image (#6667), the same
+      # shape: text only, since its report scripts and collectors are in the
+      # worker image.
+      - name: Build and Push Fleet Audit Project Persona
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        id: build-persona-fleet-audit-project
+        with:
+          context: agents/fleet-audit-project/persona
+          file: a2a/Dockerfile.persona-fleet-audit-project
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ${{ env.CANDIDATE_REGISTRY_PREFIX }}/persona-fleet-audit-project:${{ github.sha }}
+
       # The helpers profile's persona (#5622): a manifest that grants no tools,
       # since the profile runs allowlisted scripts with no model turn.
       - name: Build and Push Helpers Persona
@@ -512,6 +526,7 @@ jobs:
           PERSONA_CLUSTER_DIGEST: ${{ steps.build-persona-cluster.outputs.digest }}
           PERSONA_TSE_DIGEST: ${{ steps.build-persona-tse.outputs.digest }}
           PERSONA_FLEET_AUDIT_DIGEST: ${{ steps.build-persona-fleet-audit.outputs.digest }}
+          PERSONA_FLEET_AUDIT_PROJECT_DIGEST: ${{ steps.build-persona-fleet-audit-project.outputs.digest }}
           PERSONA_HELPERS_DIGEST: ${{ steps.build-persona-helpers.outputs.digest }}
           PERSONA_HELPERS_CLUSTER_DIGEST: ${{ steps.build-persona-helpers-cluster.outputs.digest }}
           PERSONA_PROJECT_PLANNER_DIGEST: ${{ steps.build-persona-project-planner.outputs.digest }}
@@ -537,6 +552,7 @@ jobs:
           .github/scripts/cosign_retry.sh cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/persona-cluster@$PERSONA_CLUSTER_DIGEST"
           .github/scripts/cosign_retry.sh cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/persona-tse@$PERSONA_TSE_DIGEST"
           .github/scripts/cosign_retry.sh cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/persona-fleet-audit@$PERSONA_FLEET_AUDIT_DIGEST"
+          .github/scripts/cosign_retry.sh cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/persona-fleet-audit-project@$PERSONA_FLEET_AUDIT_PROJECT_DIGEST"
           .github/scripts/cosign_retry.sh cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/persona-helpers@$PERSONA_HELPERS_DIGEST"
           .github/scripts/cosign_retry.sh cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/persona-helpers-cluster@$PERSONA_HELPERS_CLUSTER_DIGEST"
           .github/scripts/cosign_retry.sh cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/persona-project-planner@$PERSONA_PROJECT_PLANNER_DIGEST"

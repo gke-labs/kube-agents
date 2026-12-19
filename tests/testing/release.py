@@ -30,6 +30,7 @@ MOCK_REQUIRED_RELEASE_IMAGES = [
     "persona-cluster",
     "persona-tse",
     "persona-fleet-audit",
+    "persona-fleet-audit-project",
     "persona-helpers",
     "persona-helpers-cluster",
     "persona-project-planner",

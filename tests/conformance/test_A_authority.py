@@ -1468,6 +1468,38 @@ class A3AProjectTaskReachesNoCluster(unittest.TestCase):
         )
 
 
+
+class A3TheProjectShapedProfileIsPinnedToItsShape(unittest.TestCase):
+    """A3: the chart's fleet-audit-project profile (#6667, P6) keeps its shape.
+
+    A task for it gets a project target. The chart's admission policy pins the
+    profile so that credential stays read-only and bounded: project-shaped
+    parameters, no pin, no delegation, no repository reads, no tools or
+    scripts, the tiers of row 10, and the chart's images.
+    """
+
+    def test_A3_the_project_profiles_policy_pins_each_widening_field(self) -> None:
+        text = " ".join(h.text("chart_fleet_audit_project_policy").split())
+        for clause in (
+            "object.metadata.name == 'fleet-audit-project'",
+            "size(variables.parameters) == 2 && variables.parameters.all(p, p.name in ['project', 'dry_run'])",
+            "variables.parameters.exists(p, p.name == 'project' && has(p.required) && p.required == true)",
+            '"!has(object.spec.clusterRef)"',
+            "(!has(object.spec.delegates) || object.spec.delegates == false)",
+            "(!has(object.spec.repositoryReads) || object.spec.repositoryReads == false)",
+            "(!has(object.spec.tools) || size(object.spec.tools) == 0)",
+            "(!has(object.spec.scripts) || size(object.spec.scripts) == 0)",
+            "(!has(object.spec.bus.publishTopics) || size(object.spec.bus.publishTopics) == 0)",
+            "(!has(object.spec.identity) || !has(object.spec.identity.serviceAccountName) || object.spec.identity.serviceAccountName == '')",
+            "object.spec.allowedTiers.all(t, t in ['read', 'unattended'])",
+            "variables.harnessImage.startsWith(variables.harnessRepository)",
+            "variables.personaImage.startsWith(variables.personaRepository)",
+            "failurePolicy: Fail",
+        ):
+            with self.subTest(clause=clause):
+                self.assertIn(clause, text, f"the fleet-audit-project policy no longer pins: {clause}")
+
+
 class A3ANamespaceAskRunsOnlyUnderItsOwnGrant(unittest.TestCase):
     """A3: an ask that names a namespace runs only under a grant with that scope (#3009).
 

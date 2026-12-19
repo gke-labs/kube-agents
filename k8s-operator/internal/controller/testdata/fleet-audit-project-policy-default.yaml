@@ -1,0 +1,94 @@
+---
+# Source: kube-agents/templates/fleet-audit-project-admission-policy.yaml
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: kube-agents-fleet-audit-project-shape
+  labels:
+    app.kubernetes.io/name: kube-agents
+    app.kubernetes.io/part-of: kube-agents
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["kubeagents.x-k8s.io"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["agentprofiles"]
+  matchConditions:
+    - name: is-the-fleet-audit-project-profile
+      expression: "object.metadata.name == 'fleet-audit-project'"
+    - name: is-this-releases-namespace
+      expression: "object.metadata.namespace == 'kubeagents-system'"
+    - name: is-not-a-finalizer-removal
+      expression: >-
+        request.operation != 'UPDATE' || !has(object.metadata.deletionTimestamp) ||
+        has(object.spec) != has(oldObject.spec) || (has(object.spec) && object.spec != oldObject.spec)
+  variables:
+    - name: harnessRepository
+      expression: "\"ghcr.io/gke-labs/kube-agents/a2a-worker\""
+    - name: personaRepository
+      expression: "\"ghcr.io/gke-labs/kube-agents/persona-fleet-audit-project\""
+    # What may follow the repository: a tag, a sha256 digest, or a tag and then a digest.
+    - name: imageSuffix
+      expression: >-
+        '^(:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?(@sha256:[a-f0-9]{64})?$'
+    - name: harnessImage
+      expression: "has(object.spec.harness) && has(object.spec.harness.image) ? object.spec.harness.image : ''"
+    - name: personaImage
+      expression: "has(object.spec.persona) && has(object.spec.persona.image) ? object.spec.persona.image : ''"
+    - name: parameters
+      expression: "has(object.spec.parameters) ? object.spec.parameters : []"
+  validations:
+    - expression: >-
+        size(variables.parameters) == 2 &&
+        variables.parameters.all(p, p.name in ['project', 'dry_run']) &&
+        variables.parameters.exists(p, p.name == 'project' && has(p.required) && p.required == true) &&
+        variables.parameters.exists(p, p.name == 'dry_run' && (!has(p.required) || p.required == false))
+      message: "the fleet-audit-project AgentProfile's parameters must be project (required) and dry_run, with neither location nor cluster"
+      reason: Forbidden
+    - expression: "!has(object.spec.clusterRef)"
+      message: "the fleet-audit-project AgentProfile must not be pinned to a cluster"
+      reason: Forbidden
+    - expression: >-
+        (!has(object.spec.delegates) || object.spec.delegates == false) &&
+        (!has(object.spec.repositoryReads) || object.spec.repositoryReads == false) &&
+        (!has(object.spec.scriptsOnly) || object.spec.scriptsOnly == false) &&
+        (!has(object.spec.tools) || size(object.spec.tools) == 0) &&
+        (!has(object.spec.scripts) || size(object.spec.scripts) == 0)
+      message: "the fleet-audit-project AgentProfile must not delegate, read repositories, or carry tools or scripts"
+      reason: Forbidden
+    - expression: >-
+        (!has(object.spec.bus) ||
+          ((!has(object.spec.bus.publishTopics) || size(object.spec.bus.publishTopics) == 0) &&
+           (!has(object.spec.bus.subscribeTopics) || size(object.spec.bus.subscribeTopics) == 0))) &&
+        (!has(object.spec.identity) || !has(object.spec.identity.serviceAccountName) || object.spec.identity.serviceAccountName == '')
+      message: "the fleet-audit-project AgentProfile must have no bus topics and no ServiceAccount of its own"
+      reason: Forbidden
+    - expression: "!has(object.spec.allowedTiers) || object.spec.allowedTiers.all(t, t in ['read', 'unattended'])"
+      message: "the fleet-audit-project AgentProfile's tiers must be read or unattended"
+      reason: Forbidden
+    - expression: >-
+        size(variables.harnessImage) > size(variables.harnessRepository) &&
+        variables.harnessImage.startsWith(variables.harnessRepository) &&
+        variables.harnessImage.substring(size(variables.harnessRepository)).matches(variables.imageSuffix)
+      message: "the fleet-audit-project AgentProfile's harness image must be in the worker image repository the chart renders for it"
+      reason: Forbidden
+    - expression: >-
+        size(variables.personaImage) > size(variables.personaRepository) &&
+        variables.personaImage.startsWith(variables.personaRepository) &&
+        variables.personaImage.substring(size(variables.personaRepository)).matches(variables.imageSuffix)
+      message: "the fleet-audit-project AgentProfile's persona image must be in the persona image repository the chart renders for it"
+      reason: Forbidden
+---
+# Source: kube-agents/templates/fleet-audit-project-admission-policy.yaml
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: kube-agents-fleet-audit-project-shape
+  labels:
+    app.kubernetes.io/name: kube-agents
+    app.kubernetes.io/part-of: kube-agents
+spec:
+  policyName: kube-agents-fleet-audit-project-shape
+  validationActions: ["Deny"]

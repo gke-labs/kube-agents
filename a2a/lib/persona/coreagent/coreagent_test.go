@@ -16,6 +16,9 @@ import (
 const (
 	// fleetAuditPersonaDir is the fleet-audit persona (fleet_audit_persona_test.go).
 	fleetAuditPersonaDir = "../../../../agents/fleet-audit/persona"
+	// fleetAuditProjectPersonaDir is the fleet-audit-project persona (#6667):
+	// one project's audit, read-only, no delegation.
+	fleetAuditProjectPersonaDir = "../../../../agents/fleet-audit-project/persona"
 	// clusterPersonaDir is the cluster agent's persona, the example #3656 ships.
 	clusterPersonaDir = "../../../../agents/cluster/persona"
 )

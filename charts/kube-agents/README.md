@@ -2133,8 +2133,25 @@ as `{repository, tag}`, and follows the mirror and the chart's tag.
 `parameters` repeats the list the persona image declares, in its order.
 Nothing compares the profile's list with the persona's, so keep them the same.
 
+`profiles.fleetAuditProject.enabled` (default `false`) renders
+`AgentProfile/fleet-audit-project`, a built-in schedule's run of one Google Cloud
+project's audit (the GCE compute and networking fabric audits). Its parameters are
+`project` (required) and `dry_run`, and neither `location` nor `cluster`, so a task
+for it takes a project target: a credential that reaches that one project,
+read-only. Only a built-in schedule's own run is given one; every other source is
+refused. Its persona is the `persona-fleet-audit-project` image, built from
+`agents/fleet-audit-project/persona`, and its report scripts (and, with #10255, the two audits' collectors) are in
+the `a2a-worker` image under `/opt/kube-agents/scripts/fleet-audit`. Its tiers are
+`read` and `unattended`. It never delegates and reads no repository: neither is a
+value. `profiles.fleetAuditProject.{description,persona.image,harness,allowedTiers,lifecycle,concurrency,resources}`
+control its spec. With admission policies on (Kubernetes 1.30 or later), the chart's
+`kube-agents-fleet-audit-project-shape` policy pins an `AgentProfile/fleet-audit-project`
+in the release's namespace to that shape and to the chart's persona and worker image
+repositories, whether or not the profile is enabled, so a hand edit can't widen it.
+No built-in schedule runs it yet.
+
 The list takes up to 32 entries. A name is a lowercase DNS label of at most 44 characters, listed once, and not
-`tse`, `cluster`, `fleet-audit`, `helpers`, `helpers-cluster`, `project-planner`, `platform` or `session`. An entry takes no
+`tse`, `cluster`, `fleet-audit`, `fleet-audit-project`, `helpers`, `helpers-cluster`, `project-planner`, `platform` or `session`. An entry takes no
 other field of the spec, such as a ServiceAccount of its own, topic grants,
 tools, scripts, a `clusterRef`, a worker `type` or a tier that is a `Tier`
 resource; a profile that needs one is an `AgentProfile` manifest applied
