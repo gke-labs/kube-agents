@@ -1175,11 +1175,29 @@ the whole cluster set of each project the scope admits for that parent, for a sp
 to judge the checks that need every cluster of a project (#10284). It reads nothing the page doesn't.
 
 ```json
-{"scopeClusterSet": {"projects": [
-  {"project": "team-a", "at": "2026-12-18T10:00:00Z", "complete": true, "clusters": [["us-central1-a", "prod"], ["us-east1", "web"]]},
-  {"project": "team-b", "at": "2026-12-18T09:45:00Z", "complete": false, "clusters": [["europe-west1", "edge"]]},
-  {"project": "team-d", "complete": false, "clusters": []}
-], "notCarried": ["team-z"]}}
+{
+  "scopeClusterSet": {
+    "projects": [
+      {
+        "project": "team-a",
+        "at": "2026-12-18T10:00:00Z",
+        "complete": true,
+        "clusters": [
+          ["us-central1-a", "prod"],
+          ["us-east1", "web"]
+        ]
+      },
+      {
+        "project": "team-b",
+        "at": "2026-12-18T09:45:00Z",
+        "complete": false,
+        "clusters": [["europe-west1", "edge"]]
+      },
+      { "project": "team-d", "complete": false, "clusters": [] }
+    ],
+    "notCarried": ["team-z"]
+  }
+}
 ```
 
 - `projects` is in strictly increasing project order. Each entry's `clusters` are the ones the page would offer from
