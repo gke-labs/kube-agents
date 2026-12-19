@@ -1,0 +1,2 @@
+change: "the agent reads no entry from a managed_repos list that holds NaN, Infinity or -Infinity"
+meets: "Installs where managed_repos in the gitops-state ConfigMap holds NaN, Infinity or -Infinity, which only a hand edit writes. These values are not JSON. The operator already reported such a list as CorruptManagedRepos, and the agent read its entries all the same. Now the agent reads no entry from it: it opens no pull request and holds no write access on any repository of the list until the list is repaired. Remove the value from the list."

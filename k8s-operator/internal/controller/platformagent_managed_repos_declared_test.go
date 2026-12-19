@@ -780,6 +780,7 @@ func TestTheRemovalReadsAListElementByElement(t *testing.T) {
 			Stored  string `json:"stored"`
 			After   string `json:"after"`
 			Removed []int  `json:"removed"`
+			Refused bool   `json:"refused"`
 		} `json:"cases"`
 	}
 	if err := json.Unmarshal(raw, &table); err != nil {
@@ -798,6 +799,16 @@ func TestTheRemovalReadsAListElementByElement(t *testing.T) {
 			got, removed := managedReposWithoutDeclaredContext(c.Stored, seed)
 			if got != c.After || !slices.Equal(removed, c.Removed) {
 				t.Fatalf("got %q, removed %v; expected %q, removed %v", got, removed, c.After, c.Removed)
+			}
+			// A list that is not JSON is one the status reports as
+			// CorruptManagedRepos, and the broker reads no entry from it.
+			if c.Refused {
+				if _, err := parseManagedRepos(c.Stored); err == nil {
+					t.Errorf("parseManagedRepos(%q) read the list; expected it refused", c.Stored)
+				}
+				if got != c.Stored {
+					t.Errorf("got %q; expected the list left as it is", got)
+				}
 			}
 			// What it wrote holds nothing more to remove, and is not rewritten.
 			if again, removed := managedReposWithoutDeclaredContext(got, seed); again != got || len(removed) != 0 {
