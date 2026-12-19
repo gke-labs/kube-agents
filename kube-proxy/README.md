@@ -163,8 +163,9 @@ The gate reads four environment variables, the ones the broker reads, in the sam
 | `A2A_TASK_CREDENTIAL_MAX_LIFETIME`    | The longest lifetime a credential may have, as a Go duration (`6h` when unset, at most `168h`).                                                                   |
 
 The operator renders the map as a file instead, so on `<agent>-kube-proxy` in an install with
-`AgentProfile` identities it renders the audience, the signing keys, the lifetime and
-`CREDENTIAL_PROXY_PROFILE_IDENTITIES_FILE`, with the values it gives the broker
+`AgentProfile` identities it renders the audience, the signing keys, the lifetime,
+`CREDENTIAL_PROXY_PROFILE_IDENTITIES_FILE` and `KUBE_PROXY_TIER_PERMISSIONS_FILE` (mounting the optional
+tier permissions ConfigMap), with the values it gives the broker
 ([`docs/designs/kube-proxy.md`](../docs/designs/kube-proxy.md#11-deployment-topology-in-kube-agents)).
 It renders `CREDENTIAL_PROXY_PROFILE_IDENTITIES_SHA256` as well only on a proxy in rollout
 fallback, one whose replicas can't report the map they loaded.
@@ -198,7 +199,7 @@ it: valid UTF-8, the operator's keys spelled exactly and none repeated, each val
 none null, nothing after the object.
 
 The gate is off by default: with `CREDENTIAL_PROXY_PROFILE_IDENTITIES` unset, blank or `{}` (and no
-identity file, below), the binary behaves as `k8s-api-proxy` does and reads none of the other eight, so a profile audience set
+identity file, below), the binary behaves as `k8s-api-proxy` does and reads none of the other nine, so a profile audience set
 on its own adds no audience and a worker limit set on its own limits nobody. A malformed identity
 map, key list, lifetime or worker limit stops the binary at startup, and so does an identity map that names a worker with the profile audience unset or blank:
 the proxy would admit none of the workers it is asked to gate. The broker starts in that state,
@@ -212,8 +213,8 @@ above. It lets the map change without restarting the proxy. When it is set:
 
 - The file is the only source of the map. `CREDENTIAL_PROXY_PROFILE_IDENTITIES` is not read, even if
   it is set.
-- The gate is on, whatever the file holds. The keys, the lifetime, the worker limits and the platform
-  namespace are read as above. `CREDENTIAL_PROXY_PROFILE_AUDIENCE` is required, but its absence does not stop the binary,
+- The gate is on, whatever the file holds. The keys, the lifetime, the worker limits, the platform
+  namespace and the tier permissions file are read as above. `CREDENTIAL_PROXY_PROFILE_AUDIENCE` is required, but its absence does not stop the binary,
   since that would take every agent's `kubectl` down over a configuration slip. The proxy starts and
   serves every other caller. It admits no worker, since there is no profile audience to present,
   and doesn't read the file. It logs an error, and reports the generation below as

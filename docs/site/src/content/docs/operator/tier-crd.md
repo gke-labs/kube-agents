@@ -67,7 +67,7 @@ A tier's rules don't cover Cloud Logging. A task can still read container logs t
 
 If `<agent>-a2a-tier-permissions` is deleted, every tier goes back to the default read policy until the operator renders it again. That's never wider than what tasks could already read, and kube-proxy and the broker each log it once. While the file is there but can't be read, both refuse every profile task's Kubernetes reads. A file read earlier stays in effect instead, if there is one.
 
-**Large permission sets.** A ConfigMap holds 1 MiB. Tiers are taken in name order until about 700 KiB of each ConfigMap is used. Any tier past that renders with no rules and an error, and its ClusterRole has no rules. kube-proxy refuses such a tier's tasks every request. The PlatformAgent's `TierPermissionsRendered` condition is `False` with reason `OverBudget` and names those tiers.
+**Large permission sets.** A ConfigMap holds 1 MiB. Tiers are taken in name order until about 700 KiB of each ConfigMap is used. Any tier past that renders with no rules and an error, and its ClusterRole has no rules. kube-proxy refuses such a tier's tasks every request, and the broker every `kubectl`. The PlatformAgent's `TierPermissionsRendered` condition is `False` with reason `OverBudget` and names those tiers.
 
 If `tier-permissions.json` would still pass 960 KiB, nothing is rendered and the condition is `False` with reason `RenderFailed`, naming the number of tiers: reduce how many set permissions. A refused ConfigMap write does the same. Either way the last rendered files stay in place, and the rest of the reconcile goes on.
 
@@ -75,7 +75,7 @@ If `tier-permissions.json` would still pass 960 KiB, nothing is rendered and the
 
 The chart's built-in `read` and `unattended` tiers carry no `permissions` by default. The [preview](/kube-agents/reference/preview-features/) switch `platformAgent.security.tierIdentity: Enabled` gives them the rules in `charts/kube-agents/files/builtin-tier-read-rules.yaml`. It isn't for production yet, and it's only partly wired.
 
-Those rules allow get, list and watch on every built-in Kubernetes resource but Secrets. They also cover metrics, kube-agents' own resources, and the Argo CD, Flux and Config Sync resources it reads. Other CustomResourceDefinitions aren't listed. Once tier identity is wired, a task at a built-in tier can't read them until you add their groups in `platformAgent.security.builtinTierExtraReadRules`.
+Those rules allow get, list and watch on every built-in Kubernetes resource but Secrets. They also cover metrics, kube-agents' own resources, and the Argo CD, Flux and Config Sync resources it reads. Other CustomResourceDefinitions aren't listed. With `platformAgent.security.tierIdentity: Enabled`, the chart writes these rules into the built-in Tiers, and kube-proxy holds each of a task's requests to them, so a task at a built-in tier can't read another CRD until you add its group in `platformAgent.security.builtinTierExtraReadRules`.
 
 With the switch on, installing, upgrading, rolling back or uninstalling the chart writes or deletes tiers that have permissions. So does any upgrade that changes the rules list. Whatever applies the chart (helm, Config Sync, Argo CD) needs `escalate` on clusterroles for those, as a cluster administrator has.
 

@@ -30,10 +30,12 @@ const (
 	// flagValueSeparator joins a flag to a value given in the same argument.
 	flagValueSeparator = "="
 
+	// tierStreamsClosedMessage is logged when a tier file reload closes the
+	// open streams of workers whose tier's permissions changed.
+	tierStreamsClosedMessage = "closed the open streams of workers whose tier's permissions changed"
 	// gateUnconfiguredMessage is logged when the identity file is set without the profile
 	// audience: the proxy serves, and admits no worker.
-	tierStreamsClosedMessage = "closed the open streams of workers whose tier's permissions changed"
-	gateUnconfiguredMessage  = "the task credential gate is unconfigured: the profile identity map file is set without the profile audience, so no profile worker is admitted until both are set"
+	gateUnconfiguredMessage = "the task credential gate is unconfigured: the profile identity map file is set without the profile audience, so no profile worker is admitted until both are set"
 
 	// workersNotAdmittedFormat is the startup error of a gate whose workers the server
 	// cannot admit for the profile audience. Its arguments are the profile audience's
