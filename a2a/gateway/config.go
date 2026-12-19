@@ -134,6 +134,11 @@ const (
 // envSlackHomeChannel carries the Slack home channel's id the chat.notify
 // route posts to; the operator renders it from slack.homeChannel.
 const envSlackHomeChannel = "A2A_SLACK_HOME_CHANNEL"
+// envRoomPVCSize enables opt-in per-room ReadWriteOnce PVCs mounted at
+// /room on multi-thread room surfaces (Slack, Google Chat, Teams). ReadWriteOnce
+// assumes at most one active session pod per room; concurrent live threads in
+// the same room on multi-node clusters can stall on Multi-Attach until
+// single-pod-per-room routing or RWX storage lands.
 const envRoomPVCSize = "A2A_ROOM_PVC_SIZE"
 
 // envSessionRuntimeClass names the RuntimeClass every spawned session pod runs

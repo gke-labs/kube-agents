@@ -458,8 +458,10 @@ func (s *podSpawner) resolveOwner(ctx context.Context) error {
 // from a session pod.
 func (s *podSpawner) Spawn(ctx context.Context, rec *SessionRecord, taskID, primer string, originSeq uint64) (string, error) {
 	if s.cfg.RoomPVCSize != "" && rec != nil && rec.Key != "" {
-		if _, err := s.ensureRoomPVC(ctx, roomKeyForConversation(rec.Key)); err != nil {
-			return "", err
+		if roomKey, ok := roomKeyForConversation(rec.Key); ok {
+			if _, err := s.ensureRoomPVC(ctx, roomKey); err != nil {
+				return "", err
+			}
 		}
 	}
 	created, err := s.client.CoreV1().Pods(s.cfg.Namespace).Create(ctx, s.sessionPodSpec(rec, taskID, primer, originSeq, false), metav1.CreateOptions{})

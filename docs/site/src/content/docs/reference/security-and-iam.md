@@ -245,11 +245,11 @@ What they do **not** cover, stated plainly because a backstop misread as complet
 
 ### The admission policy on the A2A gateway's pods
 
-The A2A gateway creates session pods (one per delegated task, or one per conversation on the session route), so its Role allows `create` on pods in its namespace. When `A2A_ROOM_PVC_SIZE` is set, its Role also allows `create` on `persistentvolumeclaims` in its namespace for per-room `/room` storage. RBAC cannot limit what such a pod runs as. A third `ValidatingAdmissionPolicy`, `kube-agents-a2a-gateway-pod`, holds every pod the gateway's ServiceAccount creates to the session pod shape:
+The A2A gateway creates session pods (one per delegated task, or one per conversation on the session route), so its Role allows `create` on pods in its namespace. When `A2A_ROOM_PVC_SIZE` is set, its Role also allows `create` on `persistentvolumeclaims` in its namespace for per-room `/room` storage on multi-thread room surfaces (Slack, Google Chat, Teams). Those `ReadWriteOnce` claims assume one active pod per room; concurrent threads in the same room on multi-node clusters can hit `Multi-Attach`. RBAC cannot limit what such a pod runs as. A third `ValidatingAdmissionPolicy`, `kube-agents-a2a-gateway-pod`, holds every pod the gateway's ServiceAccount creates to the session pod shape:
 
 - It runs as the session ServiceAccount, `<name>-a2a-session`, which holds no RBAC.
 - `automountServiceAccountToken` is `false`, and its projected tokens are only for the bus and the credential broker's session audience.
-- It mounts no Secret and no host path, uses no host namespace, host port or fixed node, and runs no init container; the only `persistentVolumeClaim` it may mount is a `room` volume backed by an `<agent>-room-*` claim.
+- It mounts no Secret and no host path, uses no host namespace, host port or fixed node, and runs no init container; the only `persistentVolumeClaim` it may mount is a `room` volume backed by an `<agent>-room-<12 hex>` claim.
 - It may read one Secret into its environment and no other: `ANTHROPIC_API_KEY` from key `api-key` of `<name>-inference-key-a2a-session`, the session's inference key, not marked optional. No `envFrom` from a Secret. The name follows the gateway's own, so one agent's gateway can't hand its session pods another agent's key.
 - It meets Pod Security "restricted": non-root, seccomp `RuntimeDefault`, no added capabilities, no privilege escalation, and no `Unconfined` AppArmor.
 - It carries exactly the session labels, so the session network policies select it and no other workload's policies or Services do.

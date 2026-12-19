@@ -118,6 +118,9 @@ holds under either shape below: `buildA2AGatewayRole` (`pods` create and delete,
 `buildA2ADispatcherJobsRole` (`jobs` create and delete) is in the profile namespace;
 `buildScopePublisherRole` (`configmaps` patch) is in the agent namespace. The API server checks the
 grantor's permissions in the Role's own namespace, and the write grant is bound in both.
+The `A2A_ROOM_PVC_SIZE` grant covers multi-thread room surfaces only (Slack, Google Chat, Teams)
+with `<agent>-room-<12 hex>` `ReadWriteOnce` PVCs; concurrent live threads in the same room on
+multi-node clusters can stall on `Multi-Attach` until single-pod-per-room routing or RWX storage lands.
 
 ## 3. Shape (a): a Role per namespace
 

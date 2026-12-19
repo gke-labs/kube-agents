@@ -1186,7 +1186,7 @@
         "a2a.kubeagents.dev/correlation-id": "",
         "a2a.kubeagents.dev/rehydration-primer": "",
         "a2a.kubeagents.dev/session-harness": "core-agent",
-        "a2a.kubeagents.dev/session-key": "fixture:room-pvc",
+        "a2a.kubeagents.dev/session-key": "slack:C01OPS001/1700000000.000100",
         "a2a.kubeagents.dev/task-id": "task-1"
       }
     },
@@ -1228,7 +1228,7 @@
         {
           "name": "room",
           "persistentVolumeClaim": {
-            "claimName": "pa-room-044660e205ff"
+            "claimName": "pa-room-71e4de84afd3"
           }
         }
       ],

@@ -431,8 +431,26 @@ func TestTheGatewayPodPolicyHoldsGatewayPodsToTheSessionShape(t *testing.T) {
 			},
 		})
 	})
-	if err := other.Create(ctx, otherRoomPVC); err == nil || !strings.Contains(err.Error(), "other-room-*") {
-		t.Errorf("another gateway mounting %s-room PVC: %v, want refused for other-room-*", gatewayPodPolicyAgent, err)
+	if err := other.Create(ctx, otherRoomPVC); err == nil || !strings.Contains(err.Error(), "other-room-<12 hex>") {
+		t.Errorf("another gateway mounting %s-room PVC: %v, want refused for other-room-<12 hex>", gatewayPodPolicyAgent, err)
+	}
+	// Exact <agent>-room-<12 hex> shape: agent `pa` cannot mount another
+	// install `pa-room-prod`'s PVCs (`pa-room-prod-data` or
+	// `pa-room-prod-room-<12 hex>`).
+	for _, badClaim := range []string{gatewayPodPolicyAgent + "-room-prod-data", gatewayPodPolicyAgent + "-room-prod-room-0123456789ab"} {
+		badPod := sessionPod("bad-room-"+badClaim, func(p *corev1.Pod) {
+			p.Spec.Volumes = append(p.Spec.Volumes, corev1.Volume{
+				Name: "room",
+				VolumeSource: corev1.VolumeSource{
+					PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{
+						ClaimName: badClaim,
+					},
+				},
+			})
+		})
+		if err := gateway.Create(ctx, badPod); err == nil || !strings.Contains(err.Error(), gatewayPodPolicyAgent+"-room-<12 hex>") {
+			t.Errorf("gateway mounting %s: %v, want refused for %s-room-<12 hex>", badClaim, err, gatewayPodPolicyAgent)
+		}
 	}
 
 	// Not selected: the same out-of-shape pod from an identity that is not a gateway.

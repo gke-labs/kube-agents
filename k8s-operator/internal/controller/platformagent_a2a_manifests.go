@@ -323,6 +323,12 @@ const (
 	// without it would mean an install that flips next pulls an image no
 	// operator input can redirect.
 	a2aWorkerImageEnvVar = "A2A_WORKER_IMAGE"
+	// a2aRoomPVCSizeEnvVar enables opt-in per-room ReadWriteOnce PVCs mounted
+	// at /room on multi-thread room surfaces (Slack, Google Chat, Teams).
+	// ReadWriteOnce assumes at most one active session pod per room;
+	// concurrent live threads in the same room on multi-node clusters can
+	// stall on Multi-Attach until single-pod-per-room routing or RWX storage
+	// lands.
 	a2aRoomPVCSizeEnvVar = "A2A_ROOM_PVC_SIZE"
 	// a2aSessionHarnessEnvVar carries spec.harness.sessionWorker.type to
 	// the gateway (a2a/gateway/config.go reads it).
@@ -7861,15 +7867,6 @@ func a2aGatewayProxyEnv(agent *agentv1alpha1.PlatformAgent) []corev1.EnvVar {
 	return out
 }
 
-// buildA2AGatewayDeployment renders the A2A gateway (the chatops gateway of
-// docs/designs/spec-chatops-gateway.md). Which chat backends it starts are
-// the install's: the Google Chat env and relay token when a2aChatArmed, the
-// Slack token pair from the CR's refs when a2aSlackArmed, both together when
-// both are armed, the optional discord-bot Secret reference when neither is,
-// and the inject door under its own flag beside any of them. The console door
-// is always armed (a2aConsoleDoorEnvVar), so a gateway with none of those
-// configured starts on the console door alone: every install renders it
-// at one replica.
 // a2aRoomPVCSize returns the configured A2A_ROOM_PVC_SIZE when it is a
 // positive Kubernetes quantity, or "" (logging the reason on an invalid value)
 // so a typo on the operator never forwards a crash-looping value to gateways.
@@ -7886,6 +7883,15 @@ func a2aRoomPVCSize() string {
 	return raw
 }
 
+// buildA2AGatewayDeployment renders the A2A gateway (the chatops gateway of
+// docs/designs/spec-chatops-gateway.md). Which chat backends it starts are
+// the install's: the Google Chat env and relay token when a2aChatArmed, the
+// Slack token pair from the CR's refs when a2aSlackArmed, both together when
+// both are armed, the optional discord-bot Secret reference when neither is,
+// and the inject door under its own flag beside any of them. The console door
+// is always armed (a2aConsoleDoorEnvVar), so a gateway with none of those
+// configured starts on the console door alone: every install renders it
+// at one replica.
 func buildA2AGatewayDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deployment {
 	name := a2aGatewayName(agent)
 	leaseEnv := a2aGatewayLeaseEnv(agent)

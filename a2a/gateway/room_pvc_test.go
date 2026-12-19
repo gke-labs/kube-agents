@@ -15,20 +15,26 @@ import (
 
 func TestRoomKeyForConversation(t *testing.T) {
 	cases := []struct {
-		conv string
-		want string
+		conv   string
+		want   string
+		wantOK bool
 	}{
-		{"slack:C01OPS001/1700000000.000100", "slack:C01OPS001"},
-		{"slack:C01OPS001/1700000000.000200", "slack:C01OPS001"},
-		{"slack:dm/D01JUSTIN/1700000000.000100", "slack:dm/D01JUSTIN"},
-		{"slack:dm/D01JUSTIN", "slack:dm/D01JUSTIN"},
-		{"gchat:spaces/AAA/threads/BBB", "gchat:spaces/AAA"},
-		{"teams:19:abc@thread.tacv2;messageid=123", "teams:19:abc@thread.tacv2"},
-		{"discord:g1/c1", "discord:g1/c1"},
+		{"slack:C01OPS001/1700000000.000100", "slack:C01OPS001", true},
+		{"slack:C01OPS001/1700000000.000200", "slack:C01OPS001", true},
+		{"slack:dm/D01JUSTIN/1700000000.000100", "slack:dm/D01JUSTIN", true},
+		{"slack:dm/D01JUSTIN", "slack:dm/D01JUSTIN", true},
+		{"gchat:spaces/AAA/threads/BBB", "gchat:spaces/AAA", true},
+		{"teams:19:abc@thread.tacv2;messageid=123", "teams:19:abc@thread.tacv2", true},
+		{"discord:g1/c1", "", false},
+		{"a2a:caller:ctx", "", false},
+		{"console:tok", "", false},
+		{"trigger:id", "", false},
+		{"inject:k", "", false},
 	}
 	for _, tc := range cases {
-		if got := roomKeyForConversation(tc.conv); got != tc.want {
-			t.Errorf("roomKeyForConversation(%q) = %q, want %q", tc.conv, got, tc.want)
+		got, ok := roomKeyForConversation(tc.conv)
+		if got != tc.want || ok != tc.wantOK {
+			t.Errorf("roomKeyForConversation(%q) = (%q, %v), want (%q, %v)", tc.conv, got, ok, tc.want, tc.wantOK)
 		}
 	}
 }
@@ -185,5 +191,47 @@ func TestAgentNameForConfigAndRoomPVCName(t *testing.T) {
 	}
 	if got := roomPVCName("alpha", "slack:C01OPS001"); !strings.HasPrefix(got, "alpha-room-") {
 		t.Fatalf("roomPVCName(alpha, ...) = %q, want prefix alpha-room-", got)
+	}
+}
+
+func TestSpawnSkipsRoomPVCForNonRoomSurfaces(t *testing.T) {
+	cs := k8sfake.NewSimpleClientset()
+	cfg := &Config{
+		Namespace:             "test-ns",
+		WorkerImage:           "img",
+		SessionServiceAccount: "agent-a2a-session",
+		TaskDeadline:          15 * time.Minute,
+		NATSURL:               "nats://bus:4222",
+		RoomPVCSize:           "1Gi",
+	}
+	s := &podSpawner{cfg: cfg, client: cs, log: slog.Default()}
+
+	for i, key := range []string{"a2a:caller:ctx", "console:tok", "trigger:id", "inject:k"} {
+		podName := "non-room-" + string(rune('a'+i))
+		rec := &SessionRecord{Key: key, ContextID: "ctx", BusSession: podName, Addressee: podName}
+		if _, err := s.Spawn(context.Background(), rec, "task-1", "", 1); err != nil {
+			t.Fatalf("Spawn(%q): %v", key, err)
+		}
+		pod, err := cs.CoreV1().Pods("test-ns").Get(context.Background(), podName, metav1.GetOptions{})
+		if err != nil {
+			t.Fatalf("get pod %q: %v", podName, err)
+		}
+		for _, v := range pod.Spec.Volumes {
+			if v.Name == roomVolumeName {
+				t.Fatalf("pod for %q unexpectedly mounted room volume", key)
+			}
+		}
+		for _, e := range pod.Spec.Containers[0].Env {
+			if e.Name == envRoomDir {
+				t.Fatalf("pod for %q unexpectedly set %s", key, envRoomDir)
+			}
+		}
+	}
+	pvcs, err := cs.CoreV1().PersistentVolumeClaims("test-ns").List(context.Background(), metav1.ListOptions{})
+	if err != nil {
+		t.Fatalf("list PVCs: %v", err)
+	}
+	if len(pvcs.Items) != 0 {
+		t.Fatalf("got %d PVCs for non-room surfaces, want 0", len(pvcs.Items))
 	}
 }

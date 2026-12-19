@@ -29,32 +29,34 @@ const (
 	teamsMsgInfix           = ";messageid="
 )
 
-// roomKeyForConversation maps a thread-level conversation key (e.g.
-// "slack:C01OPS001/1700000000.000100") to its room key ("slack:C01OPS001") so
-// every thread in the same room shares one PersistentVolumeClaim.
-func roomKeyForConversation(conv string) string {
+// roomKeyForConversation maps a thread-level conversation key on a multi-thread
+// room surface (Slack, Google Chat, Teams) to its room key so every thread in
+// the same room shares one PersistentVolumeClaim. Single-use surfaces (a2a:,
+// console:, trigger:, inject:, etc.) return ("", false) so they never create
+// un-GC'd per-room PVCs.
+func roomKeyForConversation(conv string) (string, bool) {
 	for _, prefix := range []string{slackDMPrefix, slackKeyPrefix} {
 		if strings.HasPrefix(conv, prefix) {
 			rest := strings.TrimPrefix(conv, prefix)
 			if ch, _, ok := strings.Cut(rest, threadSeparator); ok {
-				return prefix + ch
+				return prefix + ch, true
 			}
-			return conv
+			return conv, true
 		}
 	}
 	switch {
 	case strings.HasPrefix(conv, gchatKeyPrefix):
 		if space, _, ok := strings.Cut(conv, gchatThreadInfix); ok {
-			return space
+			return space, true
 		}
-		return conv
+		return conv, true
 	case strings.HasPrefix(conv, teamsKeyPrefix):
 		if base, _, ok := strings.Cut(conv, teamsMsgInfix); ok {
-			return base
+			return base, true
 		}
-		return conv
+		return conv, true
 	default:
-		return conv
+		return "", false
 	}
 }
 
@@ -126,7 +128,11 @@ func (s *podSpawner) attachRoomPVC(pod *corev1.Pod, rec *SessionRecord, warm boo
 	if s.cfg.RoomPVCSize == "" || warm || rec == nil || rec.Key == "" {
 		return
 	}
-	claimName := roomPVCName(agentNameForConfig(s.cfg), roomKeyForConversation(rec.Key))
+	roomKey, ok := roomKeyForConversation(rec.Key)
+	if !ok {
+		return
+	}
+	claimName := roomPVCName(agentNameForConfig(s.cfg), roomKey)
 	if pod.Spec.SecurityContext == nil {
 		pod.Spec.SecurityContext = &corev1.PodSecurityContext{}
 	}

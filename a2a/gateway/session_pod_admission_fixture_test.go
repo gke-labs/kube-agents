@@ -57,7 +57,10 @@ func TestSpawnedSessionPodsMatchTheAdmissionFixture(t *testing.T) {
 		}},
 		{"harness", func(c *Config, _ *SessionRecord) { c.SessionHarness = "core-agent" }},
 		{"gvisor", func(c *Config, _ *SessionRecord) { c.SessionRuntimeClass = gvisorRuntimeClass }},
-		{"room-pvc", func(c *Config, _ *SessionRecord) { c.RoomPVCSize = "1Gi" }},
+		{"room-pvc", func(c *Config, rec *SessionRecord) {
+			c.RoomPVCSize = "1Gi"
+			rec.Key = "slack:C01OPS001/1700000000.000100"
+		}},
 	}
 	var pods []corev1.Pod
 	for _, shape := range shapes {
