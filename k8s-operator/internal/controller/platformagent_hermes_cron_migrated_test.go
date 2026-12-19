@@ -400,7 +400,9 @@ func TestReconcileHermesCronKeepsVersionOneUntilTheReaderShips(t *testing.T) {
 	t.Cleanup(func() { hermesCronRoster, hermesCronMigrationInRelease = savedRoster, savedMig })
 	hermesCronRoster, hermesCronMigrationInRelease = []string{"compliance-audit"}, true
 	runClaimsTestEnv(t, runClaimsTestOperator)
-	withProfileReleases(t, hermesCronThisRelease(), "", "", "")
+	// The fire path settled, so only the reader's release keeps the list at
+	// version 1 here.
+	withProfileReleases(t, hermesCronThisRelease(), "", "", "0.1.0")
 
 	policy, binding := shippedProvenancePolicy(t)
 	policy.UID = types.UID("the-policy-uid")
@@ -783,6 +785,35 @@ func TestNoMigratedJobYieldsInTheReleaseThatFirstFiresThem(t *testing.T) {
 			}
 			if !tc.yields && (cur.Status.HermesCron.Remaining == nil || *cur.Status.HermesCron.Remaining != 1) {
 				t.Fatalf("remaining %v, want the migrated job counted", cur.Status.HermesCron.Remaining)
+			}
+			// The built-in yields either way; the migrated job only once settled.
+			if want := map[bool]int32{false: 1, true: 2}[tc.yields]; cur.Status.HermesCron.Yielded != want {
+				t.Fatalf("yielded %d, want %d", cur.Status.HermesCron.Yielded, want)
+			}
+		})
+	}
+}
+
+// The release comparison behind the fire-path gate: settled only when the
+// fire release is a known X.Y.0 strictly before this one; everything else
+// keeps migrated jobs on Hermes cron.
+func TestTheFirePathSettlesOnlyAReleaseLater(t *testing.T) {
+	for _, tc := range []struct {
+		this, since string
+		want        bool
+	}{
+		{"0.70.0", "", false},
+		{"latest", "0.60.0", false},
+		{"", "0.60.0", false},
+		{"0.70.3", "0.70.0", false},
+		{"0.70.0", "0.69.0", true},
+		{"1.0.0", "0.99.0", true},
+		{"0.70.0", "0.69.1", false},
+	} {
+		t.Run(tc.this+"/"+tc.since, func(t *testing.T) {
+			withProfileReleases(t, tc.this, "", "", tc.since)
+			if got := hermesCronMigratedFiringSettled(); got != tc.want {
+				t.Fatalf("settled = %v, want %v", got, tc.want)
 			}
 		})
 	}
