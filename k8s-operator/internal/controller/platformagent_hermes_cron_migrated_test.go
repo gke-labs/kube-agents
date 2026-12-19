@@ -227,7 +227,8 @@ func TestTheProfilesMapAndItsMarksWaitForTheirReleases(t *testing.T) {
 	}{
 		{name: "nothing known", this: "0.70.0"},
 		{name: "a dev build", this: "latest", marker: "0.60.0", profiles: "0.60.0", migrated: "0.60.0"},
-		{name: "the reader ships in this release", this: "0.70.0", marker: "0.60.0", profiles: "0.70.0", migrated: "0.60.0", writable: true},
+		{name: "the reader ships in this release (an older pod may still be running)", this: "0.70.0", marker: "0.60.0", profiles: "0.70.0", migrated: "0.60.0"},
+		{name: "the reader shipped in the release before", this: "0.70.0", marker: "0.60.0", profiles: "0.69.0", migrated: "0.60.0", writable: true, marked: true},
 		{name: "the reader ships later", this: "0.70.0", marker: "0.60.0", profiles: "0.71.0", migrated: "0.60.0"},
 		{name: "all three in the release before", this: "0.70.0", marker: "0.69.0", profiles: "0.69.0", migrated: "0.69.0", writable: true, marked: true},
 		{name: "the fire path new in this release", this: "0.70.0", marker: "0.60.0", profiles: "0.60.0", migrated: "0.70.0", writable: true},
@@ -375,7 +376,8 @@ func TestReconcileHermesCronYieldsMigratedJobs(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, doc = pass()
-	if !reflect.DeepEqual(doc["profiles"], map[string]any{}) || !reflect.DeepEqual(doc["yield"], []any{"compliance-audit"}) {
+	// With no migrated entry the list is version 1 again, which any reader takes.
+	if _, has := doc["profiles"]; has || doc["version"] != float64(1) || !reflect.DeepEqual(doc["yield"], []any{"compliance-audit"}) {
 		t.Fatalf("policy gone: list %v", doc)
 	}
 	st = got.Status.HermesCron
@@ -383,7 +385,7 @@ func TestReconcileHermesCronYieldsMigratedJobs(t *testing.T) {
 		t.Fatalf("policy gone: status %+v remaining %d", st, *st.Remaining)
 	}
 	c = apimeta.FindStatusCondition(got.Status.Conditions, hermesCronConditionType)
-	if c == nil || !strings.Contains(c.Message, "ProvenancePolicy condition isn't True") {
+	if c == nil || !strings.Contains(c.Message, "provenance policy isn't in place") {
 		t.Fatalf("policy gone: condition %+v", c)
 	}
 }
@@ -551,6 +553,26 @@ func TestReconcileHermesCronSaysWhenTheListWouldPassItsBounds(t *testing.T) {
 	default:
 		t.Error("no Warning event")
 	}
+	// A lost replacement outranks the bound: the condition stays
+	// ReplacementLost, and the bounds clause is still in the message.
+	sched := &agentv1alpha1.AgentSchedule{}
+	if err := cl.Get(ctx, client.ObjectKey{Namespace: agent.Namespace, Name: "compliance-audit"}, sched); err != nil {
+		t.Fatal(err)
+	}
+	sched.Spec.Suspend = true
+	if err := cl.Update(ctx, sched); err != nil {
+		t.Fatal(err)
+	}
+	again := &agentv1alpha1.PlatformAgent{}
+	if err := cl.Get(ctx, client.ObjectKeyFromObject(agent), again); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.reconcileHermesCron(ctx, again, hermesCronTestImage()); err != nil {
+		t.Fatal(err)
+	}
+	if c := apimeta.FindStatusCondition(again.Status.Conditions, hermesCronConditionType); c == nil || c.Reason != reasonHermesCronReplacementLost || !strings.Contains(c.Message, "bounds") {
+		t.Fatalf("lost and over the bound: condition %+v", c)
+	}
 }
 
 // A yielded job whose schedule fires only through spec.timeZone (it keeps
@@ -576,5 +598,111 @@ func TestATimeZonedMigratedJobIsMarkedOnlyAfterItsRelease(t *testing.T) {
 				t.Errorf("marks = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+// The watch requeues the agents for a migrated schedule's create, delete,
+// spec change or Accepted change, and ignores the rest.
+func TestTheMigratedScheduleWatchFollowsWhatChangesTheYield(t *testing.T) {
+	base := migratedSched("s1", "alice", "j1", nil)
+	other := base.DeepCopy()
+	delete(other.Labels, MigratedFromLabel)
+	suspended := base.DeepCopy()
+	suspended.Generation = 3
+	lost := base.DeepCopy()
+	lost.Status.Conditions[0].Status, lost.Status.Conditions[0].Reason = metav1.ConditionFalse, agentScheduleReasonUserDeferred
+	slot := base.DeepCopy()
+	slot.Status.LastScheduleTime = &metav1.Time{Time: hermesCronTestPolicySince.Add(2 * time.Hour)}
+	deleting := base.DeepCopy()
+	now := metav1.NewTime(hermesCronTestPolicySince.Add(3 * time.Hour))
+	deleting.DeletionTimestamp = &now
+	for _, tc := range []struct {
+		name     string
+		old, new client.Object
+		want     bool
+	}{
+		{"created", nil, base, true},
+		{"a schedule that isn't migrated", nil, other, false},
+		{"its spec changed (suspended)", base, suspended, true},
+		{"it lost Accepted", base, lost, true},
+		{"being deleted", base, deleting, true},
+		{"a slot's status, nothing else", base, slot, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := migratedScheduleEventMatters(tc.old, tc.new); got != tc.want {
+				t.Fatalf("got %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// The profiles map stays inside the reader's whole-file cap however long the
+// ids are: past the byte budget, jobs aren't listed and count as over.
+func TestTheProfilesMapStaysWithinItsByteBudget(t *testing.T) {
+	inForce := provenancePolicyInForce{uid: "u", since: hermesCronTestPolicySince}
+	scheds := map[string]*agentv1alpha1.AgentSchedule{}
+	for i := 0; i < hermesCronMaxProfileIDs; i++ {
+		id := strings.Repeat("j", 200) + strconv.Itoa(i)
+		s := migratedSched("s"+strconv.Itoa(i), "p"+strconv.Itoa(i%200), id, nil)
+		scheds[s.Name] = s
+	}
+	got := hermesCronMigratedJobs(scheds, true, inForce)
+	withProfileReleases(t, hermesCronThisRelease(), "0.1.0", "0.1.0", "0.1.0")
+	cm, err := hermesCronYieldConfigMap(hermesCronAgent(hermesCronOff, 3), nil, got.yield, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := len(cm.Data[hermesCronYieldKey]); n > 256<<10 || got.overBound == 0 || got.yielded+got.overBound != hermesCronMaxProfileIDs {
+		t.Fatalf("rendered %d bytes, %d yielded, %d over", n, got.yielded, got.overBound)
+	}
+}
+
+// Run claims off once Off is in effect: every user schedule's run is refused,
+// so nothing migrated yields and the condition says why.
+func TestNoMigratedJobYieldsWhileRunClaimsAreOff(t *testing.T) {
+	ctx := context.Background()
+	savedRoster, savedMig := hermesCronRoster, hermesCronMigrationInRelease
+	t.Cleanup(func() { hermesCronRoster, hermesCronMigrationInRelease = savedRoster, savedMig })
+	hermesCronRoster, hermesCronMigrationInRelease = []string{"compliance-audit"}, true
+	runClaimsTestEnv(t, runClaimsTestOperator)
+	withProfileReleases(t, hermesCronThisRelease(), "", "0.1.0", "")
+	policy, binding := shippedProvenancePolicy(t)
+	policy.UID = types.UID("the-policy-uid")
+	agent := hermesCronAgent(hermesCronOff, 2) // in effect, run claims not requested
+	agent.Status.Conditions = []metav1.Condition{{Type: platformAgentConditionProvenancePolicy, Status: metav1.ConditionTrue, Reason: provenancePolicyReasonInPlace}}
+	scheme := setupScheme()
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(agent, policy, binding,
+		ownedBuiltin(agent, "compliance-audit", "fleet-audit", false), migratedSched("alice-report", "alice", "j1", nil)).
+		WithStatusSubresource(&agentv1alpha1.PlatformAgent{}).WithInterceptorFuncs(fakeServerSideApplyInterceptors()).Build()
+	r := &PlatformAgentReconciler{Client: cl, APIReader: cl, Scheme: scheme, Recorder: record.NewFakeRecorder(16),
+		BuiltinSchedules: func(*agentv1alpha1.PlatformAgent) []builtinSchedule {
+			return []builtinSchedule{liveRow("compliance-audit")}
+		}}
+	r.self.name = testOperatorUsername
+	cur := agent.DeepCopy()
+	if err := r.reconcileHermesCron(ctx, cur, hermesCronTestImage()); err != nil {
+		t.Fatal(err)
+	}
+	cm := &corev1.ConfigMap{}
+	if err := cl.Get(ctx, client.ObjectKey{Namespace: agent.Namespace, Name: hermesCronYieldConfigMapName(agent)}, cm); err != nil {
+		t.Fatal(err)
+	}
+	c := apimeta.FindStatusCondition(cur.Status.Conditions, hermesCronConditionType)
+	if strings.Contains(cm.Data[hermesCronYieldKey], "j1") || c == nil || !strings.Contains(c.Message, "run claims are off") || *cur.Status.HermesCron.Remaining != 1 {
+		t.Fatalf("list %s, condition %+v, remaining %v", cm.Data[hermesCronYieldKey], c, cur.Status.HermesCron.Remaining)
+	}
+}
+
+// A CRD that stores the block but prunes both newer fields gets a record for
+// each, not the whole-block record, so the rest is still written.
+func TestACRDWithoutBothNewerFieldsRecordsEach(t *testing.T) {
+	ctx := context.Background()
+	r := &PlatformAgentReconciler{}
+	agent := hermesCronAgent(hermesCronOff, 2)
+	wrote := &agentv1alpha1.HermesCronStatus{LastImage: "img", OffSinceGeneration: 2, Yielded: 3, Remaining: ptr.To(int32(4)), SuspendedMigrated: 1}
+	agent.Status.HermesCron = &agentv1alpha1.HermesCronStatus{LastImage: "img", OffSinceGeneration: 2, Yielded: 3}
+	r.noteHermesCronEcho(ctx, agent, wrote)
+	if r.hermesCronPruned(agent) || !r.hermesCronRemainingPruned(agent) || !r.hermesCronSuspendedMigratedPruned(agent) {
+		t.Fatalf("records: block %v remaining %v suspended %v", r.hermesCronPruned(agent), r.hermesCronRemainingPruned(agent), r.hermesCronSuspendedMigratedPruned(agent))
 	}
 }

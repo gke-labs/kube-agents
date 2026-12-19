@@ -489,7 +489,9 @@ func hermesCronYieldConfigMap(agent *agentv1alpha1.PlatformAgent, yield []string
 	// version 1 with yield and mark, and version 2 adds profiles; every mark
 	// is a list, never null, and within its yield list.
 	doc := map[string]any{"version": 1, "yield": yield, "mark": hermesCronMarked(yield)}
-	if hermesCronProfilesWritable() {
+	// With no migrated entry the list stays version 1, which every reader
+	// takes, so a rollout never hands an older agent a list it can't read.
+	if hermesCronProfilesWritable() && len(profiles) > 0 {
 		entries := map[string]any{}
 		marks := hermesCronMarkedProfiles(profiles, zoned)
 		for p, ids := range profiles {
@@ -557,13 +559,21 @@ func (r *PlatformAgentReconciler) reconcileHermesCron(ctx context.Context, agent
 		migrated = hermesCronMigratedJobs(schedules, policyTrue, policy)
 		profilesWritable := hermesCronProfilesWritable()
 		if !profilesWritable {
-			migrated.yield, migrated.zoned, migrated.yielded, migrated.running = nil, nil, 0, migrated.total
+			migrated.clear()
+		}
+		runClaimsOn := runClaimsDecide(agent).on
+		if !runClaimsOn {
+			// Every run of a user schedule is refused at the gateway while
+			// run claims are off, whatever its Accepted status says, so no
+			// migrated job stands down: its Hermes copy keeps running.
+			migrated.clear()
+			migrated.runClaimsOff = true
 		}
 		imageVerified, imageWhy := hermesCronAgentImageVerified(lastImage)
 		if !imageVerified {
 			installMissing = append(installMissing, imageWhy)
 		}
-		if !runClaimsDecide(agent).on {
+		if !runClaimsOn {
 			installMissing = append(installMissing, "run claims (spec.harness.tuning.runClaims true, and the RunClaims condition Enabled), so migrated user schedules can run")
 		}
 		for _, name := range lost {
@@ -579,14 +589,14 @@ func (r *PlatformAgentReconciler) reconcileHermesCron(ctx context.Context, agent
 			// is the visible way to fail. The switch stays on, degraded,
 			// until the image is the operator's again.
 			v.status, v.reason, v.yield = metav1.ConditionFalse, reasonHermesCronImagesOverridden, nil
-			migrated.yield, migrated.zoned, migrated.yielded, migrated.running = nil, nil, 0, migrated.total
+			migrated.clear()
 			v.message = imageWhy + ", so no job yields: every job runs on Hermes cron, and each that yielded also runs as its built-in AgentSchedule, until the agent image is the one this operator ships"
 		}
 		if v.inEffect && st.OffSinceGeneration == 0 {
 			st.OffSinceGeneration = agent.Generation
 		}
 		if !v.inEffect {
-			migrated.yield, migrated.zoned, migrated.yielded, migrated.running = nil, nil, 0, migrated.total
+			migrated.clear()
 		}
 		st.Yielded = int32(min(len(v.yield)+migrated.yielded, math.MaxInt32))  // #nosec G115 -- clamped to int32's range
 		st.SuspendedMigrated = int32(min(len(migrated.nonUTC), math.MaxInt32)) // #nosec G115 -- clamped to int32's range
@@ -650,6 +660,9 @@ func (r *PlatformAgentReconciler) reconcileHermesCron(ctx context.Context, agent
 		should := "no job"
 		if len(yield) > 0 {
 			should = namedList(yield)
+		}
+		if n := hermesCronProfileIDs(profiles); n > 0 {
+			should += fmt.Sprintf(", and %d migrated jobs under their profiles", n)
 		}
 		reason := reasonHermesCronYieldNotApplied
 		msg := fmt.Sprintf("the yield list can't be updated (%v); the agent may still skip a job whose built-in AgentSchedule was lost; it should yield exactly: %s", err, should)
@@ -717,33 +730,32 @@ func (r *PlatformAgentReconciler) hermesCronFieldPruned(agent *agentv1alpha1.Pla
 func (r *PlatformAgentReconciler) noteHermesCronEcho(ctx context.Context, agent *agentv1alpha1.PlatformAgent, wrote *agentv1alpha1.HermesCronStatus) {
 	key := usagePollKey(agent)
 	stored := agent.Status.HermesCron
-	field := ""
+	// The fields to record: none when what was sent is what was stored; the
+	// whole block when the CRD dropped it, or something besides the newer
+	// fields differs; otherwise each newer field the stored copy lacks (a
+	// CRD from #9843's release lacks both remaining and suspendedMigrated).
+	var fields []string
 	switch {
 	case wrote == nil || hermesCronStatusValuesEqual(stored, wrote):
 	case stored == nil:
-		field = hermesCronNewerField
-	case stored.Remaining == nil && wrote.Remaining != nil:
-		withoutRemaining := *wrote
-		withoutRemaining.Remaining = nil
-		if hermesCronStatusValuesEqual(stored, &withoutRemaining) {
-			field = hermesCronRemainingNewerField
-		} else {
-			field = hermesCronNewerField
-		}
-	case stored.SuspendedMigrated == 0 && wrote.SuspendedMigrated != 0:
-		withoutSuspended := *wrote
-		withoutSuspended.SuspendedMigrated = 0
-		if hermesCronStatusValuesEqual(stored, &withoutSuspended) {
-			field = hermesCronSuspendedNewerField
-		} else {
-			field = hermesCronNewerField
-		}
+		fields = []string{hermesCronNewerField}
 	default:
-		field = hermesCronNewerField
+		without := *wrote
+		if stored.Remaining == nil && wrote.Remaining != nil {
+			without.Remaining = nil
+			fields = append(fields, hermesCronRemainingNewerField)
+		}
+		if stored.SuspendedMigrated == 0 && wrote.SuspendedMigrated != 0 {
+			without.SuspendedMigrated = 0
+			fields = append(fields, hermesCronSuspendedNewerField)
+		}
+		if len(fields) == 0 || !hermesCronStatusValuesEqual(stored, &without) {
+			fields = []string{hermesCronNewerField}
+		}
 	}
 	r.prunedNewerFieldsMu.Lock()
 	defer r.prunedNewerFieldsMu.Unlock()
-	if field == "" {
+	if len(fields) == 0 {
 		// Only a write that sent a field and saw it stored clears its record:
 		// one that left remaining (or suspendedMigrated) out, its record
 		// fresh, says nothing about it.
@@ -764,12 +776,14 @@ func (r *PlatformAgentReconciler) noteHermesCronEcho(ctx context.Context, agent 
 	if r.prunedNewerFields[key] == nil {
 		r.prunedNewerFields[key] = map[string]time.Time{}
 	}
-	recorded, held := r.prunedNewerFields[key][field]
-	fresh := held && time.Since(recorded) < usageStatusReprobeInterval
-	r.prunedNewerFields[key][field] = time.Now()
-	if !fresh {
-		logf.FromContext(ctx).Info("the served CRD does not serve a status field this operator writes; apply this release's CRD to get it, which is probed again after the interval",
-			"platformagent", key, "field", field, "reprobeAfter", usageStatusReprobeInterval.String())
+	for _, field := range fields {
+		recorded, held := r.prunedNewerFields[key][field]
+		fresh := held && time.Since(recorded) < usageStatusReprobeInterval
+		r.prunedNewerFields[key][field] = time.Now()
+		if !fresh {
+			logf.FromContext(ctx).Info("the served CRD does not serve a status field this operator writes; apply this release's CRD to get it, which is probed again after the interval",
+				"platformagent", key, "field", field, "reprobeAfter", usageStatusReprobeInterval.String())
+		}
 	}
 }
 

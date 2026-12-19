@@ -8,6 +8,9 @@ import (
 
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
@@ -52,6 +55,10 @@ var hermesCronTimeZoneSince = ""
 const (
 	hermesCronMaxProfileIDs = 1000
 	hermesCronMaxProfiles   = 256
+	// hermesCronMaxProfileBytes bounds the profiles map's rendered size, well
+	// inside the reader's whole-file cap (MAX_FILE_BYTES, 256 KiB) beside the
+	// built-in lists.
+	hermesCronMaxProfileBytes = 192 << 10
 )
 
 // hermesCronMaxIDLen is the longest job id the agent's reader accepts
@@ -89,6 +96,9 @@ type hermesCronMigrated struct {
 	untrusted bool
 	// total is how many distinct migrated jobs there are.
 	total int
+	// runClaimsOff is whether run claims are off, so no user schedule's run
+	// is admitted and nothing migrated yields.
+	runClaimsOff bool
 }
 
 // hermesCronScheduleFires is whether sched fires: Accepted True with the
@@ -158,6 +168,7 @@ func hermesCronMigratedJobs(schedules map[string]*agentv1alpha1.AgentSchedule, p
 		profiles = append(profiles, p)
 	}
 	sort.Strings(profiles)
+	size := 0
 	for _, p := range profiles {
 		room := hermesCronMaxProfileIDs - out.yielded
 		if len(out.yield) >= hermesCronMaxProfiles || room <= 0 {
@@ -168,6 +179,22 @@ func hermesCronMigratedJobs(schedules map[string]*agentv1alpha1.AgentSchedule, p
 		if len(ids) > room {
 			ids = ids[:room]
 		}
+		// The entry's rendered size: the name and its two lists, each id
+		// quoted twice (yield and mark) with separators.
+		entry := len(p) + 32
+		kept := 0
+		for _, id := range ids {
+			if size+entry+2*(len(id)+3) > hermesCronMaxProfileBytes {
+				break
+			}
+			entry += 2 * (len(id) + 3)
+			kept++
+		}
+		if kept == 0 {
+			break
+		}
+		ids = ids[:kept]
+		size += entry
 		if out.yield == nil {
 			out.yield = map[string][]string{}
 		}
@@ -191,17 +218,31 @@ func hermesCronMigratedJobs(schedules map[string]*agentv1alpha1.AgentSchedule, p
 	return out
 }
 
-// hermesCronProfilesWritable is whether this release renders the yield
-// list's profiles map: this release is known and at or after
-// hermesCronProfilesSince. The agent image is the operator's own whenever
-// anything yields (hermesCronAgentImageVerified), so it reads version 2.
+// hermesCronProfilesWritable is whether this release may render the yield
+// list's profiles map: hermesCronProfilesSince, the release whose agent image
+// reads it, is strictly before this one. In the reader's own release an agent
+// pod still on the previous image would read version 2 as unreadable during
+// the rollout (the list is written before the workload), and nothing would
+// yield; one release later the previous image reads it too.
 func hermesCronProfilesWritable() bool {
 	major, minor, _, ok := hermesCronRelease(hermesCronThisRelease())
-	if !ok {
-		return false
+	return ok && hermesCronLiveInReleaseBefore(hermesCronProfilesSince, major, minor)
+}
+
+// clear drops every migrated entry: those jobs keep running on Hermes cron
+// and count as remaining.
+func (m *hermesCronMigrated) clear() {
+	m.yield, m.zoned, m.yielded, m.overBound, m.fireProfiles = nil, nil, 0, 0, 0
+	m.running = m.total
+}
+
+// hermesCronProfileIDs is how many ids the profiles map holds.
+func hermesCronProfileIDs(profiles map[string][]string) int {
+	n := 0
+	for _, ids := range profiles {
+		n += len(ids)
 	}
-	sinceMajor, sinceMinor, sinceOK := hermesCronRowRelease(hermesCronProfilesSince)
-	return sinceOK && !hermesCronBefore(major, minor, sinceMajor, sinceMinor)
+	return n
 }
 
 // hermesCronMarkedProfiles is the profiles map's marks: every yielded id,
@@ -282,8 +323,10 @@ func hermesCronMigratedClause(m hermesCronMigrated, profilesWritable bool) strin
 		out += hermesCronOverBoundClause(m)
 	}
 	switch {
+	case m.runClaimsOff:
+		out += "; migrated jobs run on Hermes cron alone while run claims are off (their AgentSchedules' runs are refused)"
 	case m.untrusted:
-		out += "; migrated jobs run on Hermes cron alone while the ProvenancePolicy condition isn't True (their AgentSchedules don't fire until it is)"
+		out += "; migrated jobs run on Hermes cron alone while the AgentSchedule provenance policy isn't in place or can't be read (their AgentSchedules don't fire until it is)"
 	case !profilesWritable:
 		out += "; migrated jobs run on Hermes cron alone: this release's agent image doesn't take a profile's yield list"
 	}
@@ -295,4 +338,42 @@ func hermesCronMigratedClause(m hermesCronMigrated, profilesWritable bool) strin
 func hermesCronOverBoundClause(m hermesCronMigrated) string {
 	return fmt.Sprintf("; %d migrated jobs in %d profiles fire, past the yield list's bounds (%d ids across at most %d profiles), so %d of them aren't listed and run on Hermes cron as well as their AgentSchedules",
 		m.yielded+m.overBound, m.fireProfiles, hermesCronMaxProfileIDs, hermesCronMaxProfiles, m.overBound)
+}
+
+// migratedScheduleEventMatters is whether a change to an AgentSchedule can
+// change what yields: a migrated schedule created or deleted, or one whose
+// spec, deletion or Accepted condition changed. Status moves at every slot
+// otherwise, and those passes needn't follow it.
+func migratedScheduleEventMatters(oldObj, newObj client.Object) bool {
+	n, ok := newObj.(*agentv1alpha1.AgentSchedule)
+	if !ok {
+		return false
+	}
+	o, _ := oldObj.(*agentv1alpha1.AgentSchedule)
+	if !migratedLabelled(n) && (o == nil || !migratedLabelled(o)) {
+		return false
+	}
+	if o == nil || o.Generation != n.Generation || (o.DeletionTimestamp == nil) != (n.DeletionTimestamp == nil) {
+		return true
+	}
+	oc := apimeta.FindStatusCondition(o.Status.Conditions, agentv1alpha1.AgentScheduleConditionAccepted)
+	nc := apimeta.FindStatusCondition(n.Status.Conditions, agentv1alpha1.AgentScheduleConditionAccepted)
+	if (oc == nil) != (nc == nil) {
+		return true
+	}
+	return oc != nil && (oc.Status != nc.Status || oc.Reason != nc.Reason || oc.ObservedGeneration != nc.ObservedGeneration)
+}
+
+// migratedLabelled is the cheap test for the watch: the import's label.
+func migratedLabelled(s *agentv1alpha1.AgentSchedule) bool {
+	return s.Labels[MigratedFromLabel] == MigratedFromHermesCron
+}
+
+func migratedSchedulePredicate() predicate.Funcs {
+	return predicate.Funcs{
+		CreateFunc:  func(e event.CreateEvent) bool { return migratedScheduleEventMatters(nil, e.Object) },
+		UpdateFunc:  func(e event.UpdateEvent) bool { return migratedScheduleEventMatters(e.ObjectOld, e.ObjectNew) },
+		DeleteFunc:  func(e event.DeleteEvent) bool { return migratedScheduleEventMatters(nil, e.Object) },
+		GenericFunc: func(event.GenericEvent) bool { return false },
+	}
 }
