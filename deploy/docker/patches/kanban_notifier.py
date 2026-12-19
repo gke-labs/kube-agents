@@ -1295,9 +1295,10 @@ def note_suppressed_completion(
 # like an ordinary chat card's, and the assignee and title are model-written.
 # The artifact is the only reliable evidence, and it is the right evidence.
 #
-# Getting this wrong is sticky in one direction. ``POST /v1/incidents`` is
-# ``INSERT OR IGNORE`` and deliberately keeps the FIRST report per thread — the
-# one carrying the options — so a one-line status card stored in a thread that
+# Getting this wrong is sticky in one direction. ``POST /v1/incidents``
+# deliberately keeps the notifier's FIRST report per thread — the one carrying
+# the options; its write takes over only a row that names no source — so a
+# one-line status card stored in a thread that
 # later receives a real report would shadow it for the table's whole retention
 # window. Storing too little costs one reply; storing too much poisons the
 # thread. The gate is set accordingly.

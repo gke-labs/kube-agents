@@ -124,9 +124,10 @@ verification_spec:
       tool_names: ["harness_pushed_report_stored"]
       require_success: true
   # The reply says the apply was not acted on. The fixed line the reply turn
-  # gets reads "the report in this thread offers nothing to apply, so this
-  # apply was not acted on"; the patterns take its two clauses and the
-  # near paraphrases (no fix / no option to apply). Lowercase: the check
+  # gets reads "There is nothing to apply in this thread: its report offers
+  # no fix to apply. Do not act on any earlier report for this apply; tell
+  # the user there is nothing to apply"; the patterns take its clauses and
+  # the near paraphrases (no fix / no option to apply). Lowercase: the check
   # lowercases the text first.
   - name: the-reply-says-there-is-nothing-to-apply
     role: objective
