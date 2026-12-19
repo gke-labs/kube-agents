@@ -1418,9 +1418,13 @@ list` leave an excluded cluster out too. The broker adds a `--filter` clause tha
   in any project and location, so a cluster that shares the name loses its row too. It refuses a
   `--filter` it can't add the clause to safely, and lists nothing while it can't read the scope.
 
-  While any cluster is excluded, the broker refuses a profile task's Cloud Monitoring, Managed
-  Prometheus and Cloud Trace reads through its Cloud API relay. It has no filter that leaves a
-  cluster out of those reads.
+  While any cluster is excluded, a profile task's Cloud Monitoring time-series read through the
+  broker's Cloud API relay is admitted only when it is anchored to the task's cluster. The broker
+  passes only the series of the answer that name that cluster. A metric-descriptor read is
+  admitted, its answer cut to the descriptors of Google's own metrics. The broker refuses the
+  Managed Prometheus and Cloud Trace reads and any other time-series read: it has no filter that
+  leaves an excluded cluster out of them. The
+  [credential isolation page](/reference/credential-isolation/) gives the anchoring rule.
 
   A session's or profile task's Compute instance, disk, managed instance group, snapshot and
   sole-tenant node listings and asset search leave its nodes or the cluster out the same way. Other project-wide reads, such
