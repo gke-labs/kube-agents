@@ -3943,6 +3943,11 @@ readonly AGENT_API_CALLS_PER_TURN=4          # Hermes' default api_max_retries (
 readonly AGENT_RATE_LIMIT_FLOOR_MAX_SECONDS=60 # FLOOR_MAX_SECONDS in deploy/docker/patches/rate_limit_backoff_floor.py
 readonly PING_MODEL_LATENCY_ALLOWANCE_SECONDS=60
 readonly CONNECTIVITY_PING_MAX_TIME_SECONDS=$((AGENT_API_CALLS_PER_TURN * (EVAL_LITELLM_NUM_RETRIES + 1) * EVAL_LITELLM_RETRY_AFTER_SECONDS + (AGENT_API_CALLS_PER_TURN - 1) * AGENT_RATE_LIMIT_FLOOR_MAX_SECONDS + PING_MODEL_LATENCY_ALLOWANCE_SECONDS))
+# The connectivity ping is the deploy's own turn, not a person's. It goes
+# through the inject door, which the gateway deliberately leaves out of the
+# chat-message count, and the bridge marks the turn it relays as a relay, so it
+# stays out of chatMessagesInboundTotal and does not move lastHumanActiveTime
+# (deploy/docker/patches/apply_api_inbound_count.py).
 CONNECTIVITY_OK="false"
 CONNECTIVITY_GATEWAY_UIDS="$(gateway_pod_uids)"
 CONNECTIVITY_REPLACEMENT_SEEN="false"

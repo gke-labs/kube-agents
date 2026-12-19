@@ -1287,6 +1287,17 @@ class ProcessTest(unittest.TestCase):
         self.assertEqual((write.call_args.kwargs["commit"], write.call_args.kwargs["commit_source"]),
                          ("cd" * 20, "recording"))
 
+    def test_the_publisher_sees_the_time_left_before_the_last_pass_deadline(self):
+        base = ["--namespace", NAMESPACE, "--selector", SELECTOR, "--container", CONTAINER, "--bucket", BUCKET,
+                "--build", "1790000000000000000"]
+        record = [*base, "--kind", "nightly", "--mode", "record", "--keep-dir", self.root, "--verdicts-dir",
+                  self.root, "--publish-bucket", BUCKET]
+        collector = mock.Mock(deadline=None, clock=lambda: 100.0)
+        publisher = C.make_publisher(C.parse_args(record), collector)
+        self.assertIsNone(publisher.time_left(), "no deadline before the last pass")
+        collector.deadline = 145.0
+        self.assertEqual(publisher.time_left(), 45.0)
+
     def test_bad_arguments_still_exit_0(self):
         proc = subprocess.run([sys.executable, os.path.join(HERE, "collect_shadow.py"), "--kind", "weekly"],
                               capture_output=True, timeout=PROCESS_WAIT_SECONDS)

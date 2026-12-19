@@ -155,7 +155,7 @@ const (
 // a Google Forms URL, so a recreated form needs no release.
 const (
 	FeedbackTrackerURL = "https://github.com/gke-labs/kube-agents/issues"
-	FeedbackFormURL    = "https://gke-labs.github.io/kube-agents/feedback"
+	FeedbackFormURL    = "https://kubeagents.dev/feedback"
 )
 
 // IsSessionCommand reports whether the turn is "/session": a leading "/"

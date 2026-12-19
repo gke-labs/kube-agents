@@ -1,11 +1,13 @@
 """The broker's shared listing of the install's open proposals.
 
-`docs/designs/repository-scale.md`, sections 6.4 and 7. For each managed
+`docs/designs/repository-scale.md`, sections 6.4, 6.7 and 7. For each managed
 repository the broker keeps the open proposals this install authored: number,
 branch, source repository, labels and update time. One job refreshes them
 every `LISTING_INTERVAL_SECONDS` through the forge-call budget
 (`forge_budget`), and jobs that all ask "which proposals does the install have
-open" read the kept answer in place of calling the forge.
+open" read the kept answer in place of calling the forge. The readings sweep
+reads it as a signal only (`ProposalListing.signal`): whether a repository's
+open proposals changed since its step 1 last listed it.
 
 The contract of an answer (`ProposalListing.read`):
 
@@ -25,6 +27,15 @@ no listing; a rate-limit refusal or a broker hold changes nothing and stops
 the pass until the call may be tried again. A walk stopped that way keeps the
 pages it has read (`_Progress`) and goes on from the next one, so a hold in
 the middle of a long listing never sends it back to the first page.
+
+A forge that declares a combined request for open proposals
+(`Forge.batch_sizes`, GitLab) is asked that way first (`_combined`): one
+request for several repositories, each ended as its own listing would be. The
+request asks at most `COMBINED_ROWS` rows a repository, so a repository that
+answers as many, one the forge has no answer for, and every repository of a
+request the forge refused take the listing above in the same pass. A
+rate-limit refusal or a broker hold of a combined request stops the pass as
+it does for a listing: nothing more is asked in that run.
 
 One failure has its own reason (`REASON_TOO_MANY_OPEN`): the repository holds
 more open pull requests than the walk reads to their end, because the forge's
@@ -66,15 +77,26 @@ import threading
 import time
 from collections import deque
 from dataclasses import dataclass, field
-from typing import Any, Callable, Iterable, Iterator
+from typing import Any, Callable, Iterable, Iterator, Mapping, NamedTuple
 
 import forge_budget
-from providers import ForgeUnsupported, IdentityUnknown, LIST_CAP_FIELD, MAX_PAGE_SIZE, WorkspaceError
+from providers import (
+    BATCH_MISSING,
+    BATCH_PROPOSALS_OPEN,
+    BATCH_ROWS_KEY,
+    BATCH_ROWS_MAX,
+    ForgeUnsupported,
+    IdentityUnknown,
+    LIST_CAP_FIELD,
+    MAX_PAGE_SIZE,
+    WorkspaceError,
+    batch_query,
+)
 from vcs_broker import OPEN_PROPOSAL_STATE, _login_key
 
 # The managed key's `provider:` separator and a forge's host, as the readings
 # sweep spells them: the two walk the same list.
-from vcs_readings import MANAGED_KEY_SEPARATOR, _host
+from vcs_readings import CONNECTION_OK, MANAGED_KEY_SEPARATOR, _host, connection_state, mark_time
 
 LOGGER = logging.getLogger(__name__)
 
@@ -92,6 +114,24 @@ HELD_RETRY_MIN_SECONDS = 1.0
 # Each rate-limit refusal in a row that named no time waits this many times
 # the one before, up to the budget's longest hold.
 UNTIMED_REFUSAL_GROWTH = 2.0
+
+# The combined request (design section 6.7): the batch shape the refresh
+# asks, and the rows it asks of each repository, the most a request may. A
+# repository that answers that many may hold more and is listed on its own.
+COMBINED_SHAPE = BATCH_PROPOSALS_OPEN
+COMBINED_ROWS = BATCH_ROWS_MAX
+# The adapter attribute that says how many repositories one combined request
+# names, by shape (`Forge.batch_sizes`), and the transport's call that sends one.
+BATCH_SIZES_ATTR = "batch_sizes"
+GRAPHQL_ATTR = "graphql"
+# The fields of a combined answer the refresh reads.
+COMBINED_ROWS_FIELD = BATCH_ROWS_KEY[COMBINED_SHAPE]
+COMBINED_COMPLETE_FIELD = "complete"
+# The fields of the question a combined request asks (`providers.batch_query`).
+QUERY_SHAPE_FIELD = "shape"
+QUERY_ROWS_FIELD = "rows"
+# What the log says of a combined request that failed before the forge was asked.
+COMBINED_NOT_SENT = "the read transport sends no combined request"
 
 # The forge's own refusal codes (`providers.errors`), never an HTTP status: a
 # forge may answer a rate-limit refusal with the status of a forbidden one.
@@ -183,6 +223,7 @@ ROW_FIELDS = ("number", "source", "sourceRepo", "labels", "updated")
 NUMBER_FIELD = "number"
 AUTHOR_FIELD = "author"
 LABELS_FIELD = "labels"
+UPDATED_FIELD = "updated"
 TRUNCATED_FIELD = "truncated"
 # What the walk asks `proposal_list` for: a state, a page size and a page.
 LIST_STATE_FIELD = "state"
@@ -202,8 +243,26 @@ MANAGED_UNAVAILABLE_STATUS = 503
 _STAMP_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 
 
+class Signal(NamedTuple):
+    """What `ProposalListing.signal` gives the readings sweep for one repository.
+
+    Two of them are equal while nothing is known to have changed. `rows` is
+    the number and update time of every kept row. `changes` counts the times
+    the kept rows changed since the broker started, so a proposal the broker
+    opened and a refresh then found gone again, which leaves the same rows,
+    still shows.
+    """
+
+    changes: int
+    rows: frozenset[tuple[int, str]]
+
+
 class _Unreadable(Exception):
     """A listing answer that cannot be read whole."""
+
+
+class _CombinedUnreadable(_Unreadable):
+    """A combined answer that is not the promised shape for a repository."""
 
 
 class _StillNameless(IdentityUnknown):
@@ -244,21 +303,33 @@ class _Entry:
     # A refresh of this repository ended, in any way but a rate-limit refusal
     # or a hold, since the broker started.
     attempted: bool = False
+    # The last refresh that ended stored its list: the rows are the forge's
+    # answer and not ones kept through a failure.
+    refreshed: bool = False
     login: str = ""
+    # How the last refresh that ended left the repository's connection to its
+    # forge (a `vcs_readings` connection state) and when, in epoch seconds;
+    # None until one ends. A rate-limit refusal, a hold and a credential that
+    # cannot name itself leave it as it was.
+    connection: tuple[str, float] | None = None
     # (forge host, casefolded path), to find the entry of a proposal the broker opened.
     scope: tuple[str, str] | None = None
     # While a refresh of this repository is in flight: the rows of the
     # proposals the broker opened since it began, which its list may have
     # been read too early to hold. None when no refresh is in flight.
     opened: list[dict[str, Any]] | None = None
+    # How many times the kept rows changed since the broker started: a
+    # refresh that stored other rows than it found, and a proposal the broker
+    # added on opening it (`Signal.changes`).
+    changes: int = 0
 
 
 @dataclass
 class _Progress:
     """How far one repository's listing walk has got.
 
-    Kept across a rate-limit refusal or a broker hold, for the repository at
-    the head of the pass only, so the walk goes on from `page` when the call
+    Kept across a rate-limit refusal or a broker hold, for the one repository
+    whose walk was stopped, so the walk goes on from `page` when the call
     may be tried again. Dropped when the walk ends in any other way, when the
     repository leaves the managed list, and when the pass is abandoned.
     """
@@ -292,6 +363,15 @@ def _row(proposal: dict[str, Any]) -> dict[str, Any]:
 def none_bound(managed: int) -> int:
     """The most of `managed` repositories that may answer `none`."""
     return min(max(NONE_BOUND_FLOOR, managed // NONE_BOUND_DIVISOR), max(0, managed - 1) // NONE_BOUND_HALF)
+
+
+def _marks(rows: Iterable[dict[str, Any]]) -> frozenset[tuple[int, str]]:
+    """The number and update time of each row: what tells two sets of rows apart.
+
+    The time is compared as an instant to the second (`vcs_readings.mark_time`),
+    so a row read by a combined request equals the same row read by a listing.
+    """
+    return frozenset((row[NUMBER_FIELD], mark_time(str(row.get(UPDATED_FIELD) or ""))) for row in rows)
 
 
 def _valid_number(value: Any) -> bool:
@@ -362,14 +442,15 @@ class ProposalListing:
         # since the start.
         self._unknown_answers = dict.fromkeys(UNKNOWN_REASONS, 0)
         # The pass in progress: the repositories still to refresh, in order.
-        # The head is the saved position: a held pass goes on from it.
+        # A held pass goes on from them: the walk a hold stopped first
+        # (`_progress`), then the rest in this order.
         self._pending: deque[str] | None = None
         self._pass_started: float | None = None
         # The retry time of a held pass when the forge itself asked for the
         # wait; None when the budget holds the pass, or nothing does.
         self._forge_asked_until: float | None = None
-        # The walk of the repository at the head of a held pass; None when the
-        # pass is not held or the head's walk has not begun.
+        # The listing walk a hold stopped, of one pending repository; None when
+        # the pass is not held or the hold stopped no walk.
         self._progress: _Progress | None = None
         # How long the next rate-limit refusal that names no time waits: it
         # grows while such refusals come in a row and starts again once a
@@ -388,6 +469,10 @@ class ProposalListing:
         # The login each read credential acts as, by the quota it spends: the
         # forge's host and scope, which is one credential. Asked once.
         self._logins: dict[forge_budget.QuotaKey, str] = {}
+        # The forge hosts whose combined request failed in the pass being
+        # walked, for another reason than a rate limit: their repositories
+        # are listed one by one until the next pass asks again.
+        self._uncombined: set[str] = set()
 
     # ---- the timer -----------------------------------------------------
 
@@ -447,6 +532,7 @@ class ProposalListing:
         if self._pending is None:
             self._pass_started = self._monotonic()
             self._nameless.clear()
+            self._uncombined.clear()
             try:
                 managed = sorted(self._managed())
             except Exception as exc:  # noqa: BLE001 -- an unreadable list is no pass
@@ -471,21 +557,198 @@ class ProposalListing:
                 self._drop_progress()
             self._evict(managed)
             self._pending = deque(key for key in self._pending if key in keep)
-        # SEAM (design sections 6.1 and 6.4): the batch path goes here. A forge
-        # that serves the batch listing verb takes its repositories out of
-        # `self._pending`, several a request, and ends each one through
-        # `_store`, `_refused`, `_failed` or a returned retry time, exactly as
-        # `_refresh` does. Until that verb exists every repository takes the
-        # per-repository path below.
-        while self._pending:
-            retry_at = self._refresh(self._pending[0])
+        # The walk a hold stopped goes on first, from the page it stopped at:
+        # a combined request sent before it would put another walk in its place.
+        held = self._progress.key if self._progress is not None else None
+        if held is not None and held in self._pending:
+            retry_at = self._refresh_pending(held)
             if retry_at is not None:
                 return retry_at
-            self._untimed_wait = HELD_RETRY_SECONDS
-            self._pending.popleft()
+        retry_at = self._combined()
+        if retry_at is not None:
+            return retry_at
+        while self._pending:
+            retry_at = self._refresh_pending(self._pending[0])
+            if retry_at is not None:
+                return retry_at
         self._pending = None
         self._finish_pass()
         return None
+
+    def _refresh_pending(self, key: str) -> float | None:
+        """Refresh one pending repository on its own, and take it off the pass unless the call was held."""
+        retry_at = self._refresh(key)
+        if retry_at is None:
+            self._untimed_wait = HELD_RETRY_SECONDS
+            self._pending.remove(key)
+        return retry_at
+
+    # ---- the combined request ------------------------------------------
+
+    @staticmethod
+    def _combined_size(forge: Any) -> int:
+        """How many repositories one combined request of `forge` names for open proposals; 0 when it has none."""
+        sizes = getattr(forge, BATCH_SIZES_ATTR, None)
+        size = sizes.get(COMBINED_SHAPE) if isinstance(sizes, Mapping) else None
+        return size if isinstance(size, int) and not isinstance(size, bool) and size > 0 else 0
+
+    def _combined(self) -> float | None:
+        """Refresh the pending repositories of every forge that has a combined request for open proposals.
+
+        Each forge's repositories are asked in requests of at most its
+        declared size, in the pass's order. A repository a request answers
+        whole is stored and leaves the pass. One it does not (it may hold
+        more rows than were asked, or the forge has no answer for it) is
+        listed on its own at once, so its missing or forbidden answer, its
+        paging and its failure are the listing's. A request that fails for
+        another reason than a rate limit leaves its repositories pending and
+        ends the forge's combined requests for this pass: the walk lists them
+        one by one. A retry time when a request or a listing was rate-limited
+        or held: nothing more is asked in this run.
+        """
+        # One group a credential: a request is sent on its first repository's.
+        groups: dict[tuple[int, forge_budget.QuotaKey], tuple[Any, list[tuple[str, str]]]] = {}
+        for key in self._pending or ():
+            try:
+                forge, path = self._resolve(key)
+            except Exception:  # noqa: BLE001 -- the repository's own refresh says why
+                continue
+            if not self._combined_size(forge) or _host(forge) in self._uncombined:
+                continue
+            credential = (id(forge), forge_budget.quota_key(forge, path))
+            groups.setdefault(credential, (forge, []))[1].append((key, path))
+        for forge, members in groups.values():
+            size = self._combined_size(forge)
+            for start in range(0, len(members), size):
+                if _host(forge) in self._uncombined:
+                    break
+                retry_at, alone = self._refresh_combined(forge, members[start : start + size])
+                if retry_at is not None:
+                    return retry_at
+                for key in alone:
+                    retry_at = self._refresh_pending(key)
+                    if retry_at is not None:
+                        return retry_at
+        return None
+
+    def _refresh_combined(self, forge: Any, members: list[tuple[str, str]]) -> tuple[float | None, list[str]]:
+        """Ask one combined request for `members` (`(key, path)`), and store every repository it answers whole.
+
+        A retry time when the request was rate-limited or held, with every
+        repository left as it was. Else the repositories to list on their own
+        now; one the request stored has left the pass, and after a request
+        that failed all of them stay pending.
+        """
+        host = _host(forge)
+        lead_key, lead_path = members[0]
+        walks: list[tuple[str, str, _Entry, _Progress]] = []
+        with self._lock:
+            for key, path in members:
+                entry = self._entries.setdefault(key, _Entry())
+                # As in `_refresh`: a proposal the broker opens from here is
+                # kept beside the request, whatever its answer holds.
+                entry.scope = self.scope(forge, path)
+                entry.opened = []
+                walks.append((key, path, entry, _Progress(key, self._clock(), self._monotonic())))
+            first = all(entry.rows is None and not entry.attempted for _, _, entry, _ in walks)
+        transport = None
+        try:
+            with self._named(self._job(first, forge, lead_path)):
+                transport = self._transport_for(forge, lead_path)
+                ask = getattr(transport, GRAPHQL_ATTR, None)
+                if not callable(ask):
+                    raise ForgeUnsupported(COMBINED_NOT_SENT)
+                login = self._login(lead_key, forge, lead_path, transport)
+                query = batch_query({QUERY_SHAPE_FIELD: COMBINED_SHAPE, QUERY_ROWS_FIELD: COMBINED_ROWS})
+                query[AUTHOR_FIELD] = login
+                found = forge.batch_list(ask, [path for _, path in members], query)
+        except Exception as exc:  # noqa: BLE001 -- a combined request never ends the pass
+            self._end_combined(walks)
+            if isinstance(exc, WorkspaceError) and exc.fields.get(CODE_FIELD) == RATE_LIMITED_CODE:
+                return self._retry_at(exc, transport), []
+            self._uncombine(host, exc)
+            if isinstance(exc, IdentityUnknown):
+                # The credential was asked here, so the request's first
+                # repository ends as its own listing would have: one failure,
+                # with the one warning a pass (`_failed` writes none for a
+                # credential already said nameless). The rest fail without a line.
+                self._failed(lead_key, walks[0][2], exc)
+                self._pending.remove(lead_key)
+            return None, []
+        self._untimed_wait = HELD_RETRY_SECONDS
+        alone: list[str] = []
+        unreadable = False
+        for key, path, entry, progress in walks:
+            try:
+                rows = self._combined_rows(found.get(path) if isinstance(found, dict) else None, login)
+            except _CombinedUnreadable:
+                unreadable, rows = True, None
+            if rows is None:
+                with self._lock:
+                    entry.opened = None
+                alone.append(key)
+                continue
+            self._store(key, entry, rows, login, self.scope(forge, path), progress)
+            self._pending.remove(key)
+        if unreadable:
+            self._uncombine(host, _CombinedUnreadable())
+        return None, alone
+
+    def _end_combined(self, walks: list[tuple[str, str, _Entry, _Progress]]) -> None:
+        """A combined request ended with no answer: no refresh of its repositories is in flight."""
+        with self._lock:
+            for _, _, entry, _ in walks:
+                entry.opened = None
+
+    def _uncombine(self, host: str, exc: Exception) -> None:
+        """The combined request of the forge at `host` failed: its repositories are listed one by one for the rest of the pass.
+
+        A credential that cannot name itself is not logged here: the caller
+        ends the request's first repository as a failed refresh, which writes
+        the pass's one warning for it.
+        """
+        self._uncombined.add(host)
+        if isinstance(exc, IdentityUnknown):
+            return
+        LOGGER.warning(
+            "proposal listing: the combined request to %s failed type=%s code=%s, so its repositories are listed "
+            "one by one until the next pass",
+            host,
+            type(exc).__name__,
+            exc.fields.get(CODE_FIELD) if isinstance(exc, WorkspaceError) else "",
+        )
+
+    @staticmethod
+    def _combined_rows(answer: Any, login: str) -> list[dict[str, Any]] | None:
+        """The install's own rows of one repository's combined answer; None when its own listing must be read.
+
+        None for a repository the forge has no answer for (`BATCH_MISSING`:
+        its listing says whether it is missing or forbidden) and for one that
+        answered as many rows as were asked, which may hold more. An answer
+        that is not the promised shape raises. The author is compared here
+        as in `_list`, whatever the forge filtered on.
+        """
+        if not isinstance(answer, dict):
+            raise _CombinedUnreadable()
+        if answer.get(BATCH_MISSING) is True:
+            return None
+        items = answer.get(COMBINED_ROWS_FIELD)
+        if not isinstance(items, list):
+            raise _CombinedUnreadable()
+        if answer.get(COMBINED_COMPLETE_FIELD) is not True:
+            return None
+        install = _login_key(login)
+        rows: list[dict[str, Any]] = []
+        seen: set[int] = set()
+        for item in items:
+            if not isinstance(item, dict) or not _valid_number(item.get(NUMBER_FIELD)):
+                raise _CombinedUnreadable()
+            if item[NUMBER_FIELD] in seen:
+                continue
+            seen.add(item[NUMBER_FIELD])
+            if _login_key(str(item.get(AUTHOR_FIELD) or "")) == install:
+                rows.append(_row(item))
+        return rows
 
     def _finish_pass(self) -> None:
         took = self._monotonic() - (self._pass_started or 0.0)
@@ -595,7 +858,7 @@ class ProposalListing:
                     rows = self._list(forge, transport.api, path, login, progress)
                 except WorkspaceError as exc:
                     if exc.fields.get(CODE_FIELD) in REFUSED_CODES:
-                        self._refused(key, entry)
+                        self._refused(key, entry, connection_state(exc))
                         return None
                     raise
         except Exception as exc:  # noqa: BLE001 -- one repository never ends the pass
@@ -603,17 +866,25 @@ class ProposalListing:
                 # Not a failure: the repository stays as it was and its walk
                 # goes on from the page it stopped at.
                 self._progress = progress
-                retry_at = exc.fields.get(RETRY_AT_FIELD)
-                if isinstance(retry_at, (int, float)) and not isinstance(retry_at, bool):
-                    return float(retry_at)
-                self._forge_asked_until = self._clock() + self._forge_wait(transport)
-                return self._forge_asked_until
+                return self._retry_at(exc, transport)
             with self._lock:
                 entry.opened = None
             self._failed(key, entry, exc)
             return None
         self._store(key, entry, rows, login, self.scope(forge, path), progress)
         return None
+
+    def _retry_at(self, exc: WorkspaceError, transport: Any) -> float:
+        """The epoch second a rate-limited or held call may be tried again.
+
+        The broker's hold names it. A refusal by the forge itself waits what
+        the forge asked (`_forge_wait`), and the pass keeps that wait whole.
+        """
+        retry_at = exc.fields.get(RETRY_AT_FIELD)
+        if isinstance(retry_at, (int, float)) and not isinstance(retry_at, bool):
+            return float(retry_at)
+        self._forge_asked_until = self._clock() + self._forge_wait(transport)
+        return self._forge_asked_until
 
     @staticmethod
     def _asked_wait(transport: Any) -> float | None:
@@ -669,30 +940,37 @@ class ProposalListing:
             listed = {row[NUMBER_FIELD] for row in rows}
             rows = [*rows, *(row for row in entry.opened or () if row[NUMBER_FIELD] not in listed)]
             entry.opened = None
+            if entry.rows is None or _marks(entry.rows) != _marks(rows):
+                entry.changes += 1
             entry.rows = tuple(rows)
             entry.last_known = ()
             entry.read_at, entry.read_tick = progress.started_at, progress.started_tick
             entry.failures = 0
             entry.refused = False
             entry.attempted = True
+            entry.refreshed = True
             entry.login = login
             entry.scope = scope
+            entry.connection = (CONNECTION_OK, self._clock())
             was_too_many, entry.too_many = entry.too_many, 0
             self._note_none(key, entry)
         if was_too_many:
             self._log_readable_again(key)
 
-    def _refused(self, key: str, entry: _Entry) -> None:
+    def _refused(self, key: str, entry: _Entry, connection: str) -> None:
         """The forge refused the repository as missing or not readable: not a failure, and no listing.
 
         The rows of the listing it had stay as its last known ones.
+        `connection` is the connection state the refusal stands for.
         """
         with self._lock:
+            entry.connection = (connection, self._clock())
             entry.opened = None
             self._end_listing(entry)
             entry.failures = 0
             entry.refused = True
             entry.attempted = True
+            entry.refreshed = False
             was_too_many, entry.too_many = entry.too_many, 0
             self._note_none(key, entry)
         if was_too_many:
@@ -713,6 +991,7 @@ class ProposalListing:
             return
         with self._lock:
             entry.attempted = True
+            entry.refreshed = False
             entry.failures += 1
             failures = entry.failures
             if entry.rows is None:
@@ -720,6 +999,11 @@ class ProposalListing:
             else:
                 self._end_if_too_old(key, entry, self._monotonic())
             self._note_none(key, entry)
+            if isinstance(exc, _Unreadable):
+                # The forge answered with a credential it accepted; the answer's shape is no connection fault.
+                entry.connection = (CONNECTION_OK, self._clock())
+            elif not isinstance(exc, IdentityUnknown):
+                entry.connection = (connection_state(exc), self._clock())
         if isinstance(exc, _StillNameless):
             # Said once this pass, for the first repository on the credential.
             return
@@ -739,8 +1023,10 @@ class ProposalListing:
         """
         with self._lock:
             entry.attempted = True
+            entry.refreshed = False
             entry.refused = False
             entry.failures = 0
+            entry.connection = (CONNECTION_OK, self._clock())
             was_too_many, entry.too_many = entry.too_many, limit
             self._note_none(key, entry)
         if not was_too_many:
@@ -1001,6 +1287,7 @@ class ProposalListing:
                 entry.last_known = (*entry.last_known, dict(row))
         elif all(kept[NUMBER_FIELD] != row[NUMBER_FIELD] for kept in entry.rows):
             entry.rows = (*entry.rows, row)
+            entry.changes += 1
 
     # ---- the read interface --------------------------------------------
 
@@ -1152,6 +1439,40 @@ class ProposalListing:
         answer[REASON_FIELD] = REASON_TOO_MANY_OPEN
         answer[LIMIT_FIELD] = entry.too_many
         answer[DETAIL_FIELD] = detail % entry.too_many
+
+    def signal(self, key: str, max_age: float) -> Signal | None:
+        """What the readings sweep compares to tell whether `key`'s open proposals changed.
+
+        The number and update time of every kept row, and the count of the
+        times the kept rows changed: it differs from an earlier one when a
+        proposal entered or left the install's open set or has a newer update
+        time, and when one entered and left between the two, as a proposal
+        the broker opened and the forge merged before the next refresh does.
+        None when the listing confirms nothing: the
+        managed key has no rows, they were read more than `max_age` seconds
+        ago, or the last refresh that ended did not store its list.
+        """
+        tick = self._monotonic()
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None or entry.rows is None or not entry.refreshed or tick - entry.read_tick > max_age:
+                return None
+            return Signal(entry.changes, _marks(entry.rows))
+
+    def connection(self, key: str) -> tuple[str, float] | None:
+        """How `key`'s last refresh that ended left its connection to the forge, and when.
+
+        A `vcs_readings` connection state and epoch seconds, for the readings
+        sweep, which with this listing on asks the forge about a repository far
+        less often than the listing does. None for a repository no refresh has
+        ended for. A refresh the forge refused for rate limit, one the budget
+        held and one whose credential cannot name itself leave the last answer
+        in place. The sweep reports those states only from calls of its own,
+        so a repository it does not list keeps the state it had.
+        """
+        with self._lock:
+            entry = self._entries.get(key)
+            return entry.connection if entry is not None else None
 
     # ---- what an operator reads ----------------------------------------
 
