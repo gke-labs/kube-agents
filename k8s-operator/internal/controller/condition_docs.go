@@ -306,6 +306,11 @@ var platformAgentConditionDocs = []conditionDoc{
 		Meaning: "`status: True`, `Reason: HighAvailabilityNotSupported`. The operator runs the gateway as a single replica, whatever the field asks for; the message names the requested count and why a second replica does not start. Not `Degraded`: the single replica runs. Written on whichever status the pass ends on, on the same terms as `VolumesDropped`: a refusal that returns before the render neither writes nor clears it. Set the field to 1, or remove it, to clear it.",
 	},
 	{
+		Type:    managedReposNotDeclaredConditionType,
+		Written: "Only while `managed_repos` in the `<agent>-gitops-state` ConfigMap holds an entry that `spec.integration.repositories` does not declare with role `gitops`, `managed` or `project`, after a pass that reaches the ready status",
+		Meaning: "`status: True`, `Reason: EntryNotInSpec`. The agent can open pull requests on such a repository and holds write access to it. The message gives the count and names up to three entries by position, such as `managed_repos[1]`, never by value. Not `Degraded`. The operator keeps the entry: declare the repository, or remove the entry from the ConfigMap. A spec that declares no repository carries no condition. A pass that cannot tell (a refused git integration, a list that does not parse, a failed read) leaves the condition as it was.",
+	},
+	{
 		Type:    minterPolicyNearLimitConditionType,
 		Written: "Only while ConfigMap `github-token-minter-config`, with a token minter policy for every active same-organisation repository, is past 75% of an API server limit (1 MiB of data, 256 KiB of annotations), after a pass that reaches the ready status",
 		Meaning: "`status: True`, `Reason: ConfigMapSize`. The message gives both sizes, both limits and the repository count. Not `Degraded` while every repository still has its policy. It stays present past a limit, where `Degraded` reads `MinterPolicyOverLimit`. A refusal that returns before the status pass neither writes nor clears it. A pass that cannot plan the sync (the git integration or a repository list can't be read) measures the ConfigMap as it stands, and one that cannot read the ConfigMap leaves the condition as it was. Removing repositories from the lists clears it.",

@@ -23,7 +23,10 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
@@ -277,5 +280,110 @@ func TestIntegrationSchemaRulesEnvtest(t *testing.T) {
 		if err := cl.Create(ctx, newAgent(name, integration)); err != nil {
 			t.Errorf("creating a PlatformAgent (%s) = %v, want it admitted", name, err)
 		}
+	}
+}
+
+// TestARoleMoveLeavesManagedReposEnvtest moves the gitops role to another
+// repository against a real API server, with the former one declared as
+// context: the former one leaves managed_repos with no edit of the ConfigMap,
+// an entry added by hand stays, and the ManagedRepositoriesNotDeclared
+// condition names that one.
+func TestARoleMoveLeavesManagedReposEnvtest(t *testing.T) {
+	cl, scheme := startEnvtest(t)
+	ctx := context.Background()
+
+	const namespace = "role-move"
+	if err := cl.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}}); err != nil {
+		t.Fatalf("creating namespace: %v", err)
+	}
+	forges := []agentv1alpha1.ForgeSpec{{Name: "github", Namespace: "gke-labs"}}
+	agent := &agentv1alpha1.PlatformAgent{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-agent", Namespace: namespace},
+		Spec: agentv1alpha1.PlatformAgentSpec{
+			Harness: &agentv1alpha1.HarnessSpec{
+				ProjectID:   envtestHarnessProject,
+				Location:    envtestHarnessLocation,
+				ClusterName: envtestHarnessCluster,
+			},
+			Integration: &agentv1alpha1.PlatformAgentIntegrationSpec{IntegrationSpec: agentv1alpha1.IntegrationSpec{
+				Forges: forges,
+				Repositories: []agentv1alpha1.RepositorySpec{
+					{Forge: "github", Repository: "infra", Role: agentv1alpha1.RepositoryRoleGitOps}},
+			}},
+		},
+	}
+	if err := cl.Create(ctx, agent); err != nil {
+		t.Fatalf("creating PlatformAgent: %v", err)
+	}
+	if err := cl.Create(ctx, shellSandboxKeysSecret(agent)); err != nil {
+		t.Fatalf("creating sandbox keys Secret: %v", err)
+	}
+	r := &PlatformAgentReconciler{Client: cl, APIReader: cl, Scheme: scheme}
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(agent)}
+	reconcile := func() *agentv1alpha1.PlatformAgent {
+		t.Helper()
+		// The first pass of a new CR adds the finalizer and returns.
+		for range 2 {
+			if _, err := r.Reconcile(ctx, req); err != nil {
+				t.Fatalf("Reconcile failed: %v", err)
+			}
+		}
+		got := &agentv1alpha1.PlatformAgent{}
+		if err := cl.Get(ctx, req.NamespacedName, got); err != nil {
+			t.Fatalf("reading the PlatformAgent back: %v", err)
+		}
+		return got
+	}
+	state := &corev1.ConfigMap{}
+	stateKey := client.ObjectKey{Name: "test-agent-gitops-state", Namespace: namespace}
+
+	seeded := reconcile()
+	if err := cl.Get(ctx, stateKey, state); err != nil {
+		t.Fatalf("reading the gitops-state ConfigMap: %v", err)
+	}
+	const former = `{"type":"github","url":"https://github.com/gke-labs/infra"}`
+	if state.Data["managed_repos"] != "["+former+"]" {
+		t.Fatalf("managed_repos = %s after the first reconcile, expected the gitops repository", state.Data["managed_repos"])
+	}
+	if cond := meta.FindStatusCondition(seeded.Status.Conditions, managedReposNotDeclaredConditionType); cond != nil {
+		t.Errorf("%s = %v on a seeded list, expected it absent", managedReposNotDeclaredConditionType, cond)
+	}
+
+	// An administrator adds a repository by hand, and the spec moves the role.
+	const handAdded = `{"type":"github","url":"https://github.com/gke-labs/by-hand"}`
+	state.Data["managed_repos"] = "[" + former + "," + handAdded + "]"
+	if err := cl.Update(ctx, state); err != nil {
+		t.Fatalf("adding an entry by hand: %v", err)
+	}
+	seeded.Spec.Integration.Repositories = []agentv1alpha1.RepositorySpec{
+		{Forge: "github", Repository: "infra-v2", Role: agentv1alpha1.RepositoryRoleGitOps},
+		{Forge: "github", Repository: "infra", Role: agentv1alpha1.RepositoryRoleContext},
+	}
+	if err := cl.Update(ctx, seeded); err != nil {
+		t.Fatalf("moving the gitops role: %v", err)
+	}
+
+	moved := reconcile()
+	if err := cl.Get(ctx, stateKey, state); err != nil {
+		t.Fatalf("reading the gitops-state ConfigMap: %v", err)
+	}
+	const current = `{"type":"github","url":"https://github.com/gke-labs/infra-v2"}`
+	if declaredContextLeavesManagedRepos {
+		if want := "[" + current + "," + handAdded + "]"; state.Data["managed_repos"] != want {
+			t.Errorf("managed_repos = %s after the role move, expected %s", state.Data["managed_repos"], want)
+		}
+	}
+	if state.Data["context_repos"] != "["+former+"]" {
+		t.Errorf("context_repos = %s after the role move, expected the former gitops repository", state.Data["context_repos"])
+	}
+	if state.Data["gitops_repo"] != current {
+		t.Errorf("gitops_repo = %s after the role move, expected %s", state.Data["gitops_repo"], current)
+	}
+	cond := meta.FindStatusCondition(moved.Status.Conditions, managedReposNotDeclaredConditionType)
+	if cond == nil || cond.Status != metav1.ConditionTrue || cond.Reason != managedReposNotDeclaredReason {
+		t.Fatalf("%s = %v after the role move, expected True/%s", managedReposNotDeclaredConditionType, cond, managedReposNotDeclaredReason)
+	}
+	if !strings.Contains(cond.Message, "managed_repos[") || strings.Contains(cond.Message, "by-hand") {
+		t.Errorf("message %q: expected the kept entry named by its position alone", cond.Message)
 	}
 }

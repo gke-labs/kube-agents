@@ -2723,9 +2723,11 @@ func parseManagedRepos(raw string) ([]string, error) {
 //
 // Repository lifecycle and removal:
 // The reconciler adds each declared repository to its list if it is not already present in
-// the ConfigMap, preserving all existing entries. A missing GitOps repository goes to the front
+// the ConfigMap. A missing GitOps repository goes to the front
 // of managed_repos, because agent-side consumers read the first entry as the GitOps repository;
-// the rest are appended. An entry already present is never moved. Repository removal/unregistration is
+// the rest are appended. An entry already present is never moved. The one removal is a
+// managed_repos entry whose repository the CR declares with role context
+// (managedReposWithoutDeclaredContext). Any other removal/unregistration is
 // administrator-driven via the ConfigMap: to unregister a repository, remove its entry directly
 // from the list in the <agent-name>-gitops-state ConfigMap. If the repository to be removed is
 // declared on the CR, remove it there as well so the reconciler does not re-append it on
@@ -2749,6 +2751,7 @@ func (r *PlatformAgentReconciler) reconcileGitopsStateConfigMap(ctx context.Cont
 		}
 		return err
 	}
+	managedAsRead := found.Data[gitopsStateManagedReposKey]
 
 	// For each list the CR seeds, ensure its repositories are recorded without
 	// overwriting other dynamically added repositories. A list that cannot be
@@ -2816,6 +2819,13 @@ func (r *PlatformAgentReconciler) reconcileGitopsStateConfigMap(ctx context.Cont
 			updated = true
 		}
 	}
+	// The spec's role decides for a repository it declares: one it declares
+	// with role context leaves managed_repos.
+	pruned, removedManaged := managedReposPruned(logger, managedAsRead, found.Data[gitopsStateManagedReposKey], cm.Data)
+	if len(removedManaged) > 0 {
+		found.Data[gitopsStateManagedReposKey] = pruned
+		updated = true
+	}
 	// The GitHub host key is the operator's alone: written from the
 	// declaration, and removed when the declaration names github.com. A
 	// declaration that does not resolve leaves it as it is, as it leaves the
@@ -2868,6 +2878,7 @@ func (r *PlatformAgentReconciler) reconcileGitopsStateConfigMap(ctx context.Cont
 		if err := r.Update(ctx, found); err != nil {
 			return err
 		}
+		r.recordManagedReposRemoved(agent, removedManaged)
 	}
 
 	return r.syncGithubTokenMinterConfigMap(ctx, agent, found.Data[gitopsStateManagedReposKey], found.Data[gitopsStateContextReposKey], found.Data[gitopsStateProjectReposKey])
@@ -3001,7 +3012,7 @@ func mergeRepoEntries(existing string, front, back []agentv1alpha1.ManagedRepoEn
 // seeds canonically as "https://github.com/o/r" with a ".git" suffix or as a
 // remote. Comparing the strings would append a second entry for the same
 // repository: the agent would sweep it twice, and the old spelling would
-// stay, since removal is administrator-driven by design. An entry in another
+// stay, since the operator removes no entry for its spelling. An entry in another
 // case is another spelling to the agent, which compares managed slugs exactly,
 // so it is seeded beside it, as a string comparison always did.
 //
@@ -6439,6 +6450,11 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 	// its message so a changed count is one write.
 	replicasLimitedMsg := replicasLimitedMessage(agent)
 	replicasLimitedUnchanged := replicasLimitedConditionCurrent(agent, replicasLimitedMsg)
+	// ManagedRepositoriesNotDeclared, the same class: present while
+	// managed_repos holds an entry the spec does not declare as gitops,
+	// managed or project. A pass that cannot tell leaves it as it is.
+	managedNotDeclaredMsg, managedNotDeclaredKnown := r.managedReposNotDeclaredStatus(ctx, agent)
+	managedNotDeclaredUnchanged := !managedNotDeclaredKnown || managedReposNotDeclaredConditionCurrent(agent, managedNotDeclaredMsg)
 	// MinterPolicyNearLimit, the same class: present while the minter policy
 	// ConfigMap is near a size limit, compared on its message.
 	// A pass that cannot read the minter policy ConfigMap leaves it as it is.
@@ -6592,6 +6608,7 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 		singlePlatformAgentUnchanged &&
 		handoffHeldUnchanged &&
 		replicasLimitedUnchanged &&
+		managedNotDeclaredUnchanged &&
 		minterNearLimitUnchanged &&
 		writeTokenUnchanged &&
 		execReadyUnchanged &&
@@ -6686,6 +6703,9 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 	setForeignTemplateFieldsCondition(agent, foreignFieldsMsg, true, now)
 	setCredentialProxyHandoffHeldCondition(agent, handoffHeldMsg, true, now)
 	setReplicasLimitedCondition(agent, replicasLimitedMsg, now)
+	if managedNotDeclaredKnown {
+		setManagedReposNotDeclaredCondition(agent, managedNotDeclaredMsg, now)
+	}
 	if minterNearLimitKnown {
 		setMinterPolicyNearLimitCondition(agent, minterNearLimitMsg, now)
 	}
