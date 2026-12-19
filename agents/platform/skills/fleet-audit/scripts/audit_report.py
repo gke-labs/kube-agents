@@ -71,6 +71,7 @@ import re
 import secrets
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -23775,13 +23776,17 @@ def _draft_would_erase(path: Path, fresh: str) -> bool:
 # compose the whole findings document in its own model calls, and a long
 # enough call outlasts the gateway proxy's idle bound and is cut (#9058).
 # These commands take that job away from the model: each `cluster` child
-# builds its part one small item per call (`record`) and prints it sealed
-# (`record --seal`) as its result; the parent merges the results the worker
-# saved verbatim, by path (`assemble`), writes one finding's recommendation
-# per call (`fill`), and `finish --assembled` refuses a document they did not
-# produce. This generalises the upgrade retrospective's sealed reviews
-# (`upgrade_retrospective.py --cluster-review`, `--merge-reviews`) to the
-# findings document itself. Nothing uses these until the persona does.
+# seals its part with one command (`record --from-manifest ... --cluster ...
+# --seal`), whose record the worker returns from its stdout verbatim
+# (verbatim-results.json), with one small item per call (`record`, then
+# `record --seal`) as the fallback; the parent merges the results its worker
+# saved, from `--record-file <project>/<location>/<cluster>=<path>` pairs each
+# bound to the cluster it delegated (`assemble`), writes one finding's
+# recommendation per call (`fill`), and `finish --assembled` refuses a
+# document they did not produce. This generalises the upgrade retrospective's
+# sealed reviews (`upgrade_retrospective.py --cluster-review`,
+# `--merge-reviews`) to the findings document itself. The fleet-audit persona
+# and the compliance, ai-security, drift and upgrade canaries use them.
 RECORD_KIND = "fleet-audit-findings-record"
 RECORD_VERSION = 1
 RECORD_PREFIX = "FLEET_AUDIT_RECORD "
@@ -23856,7 +23861,11 @@ _PROJECT_ID = re.compile(r"\A(?:[a-z0-9][a-z0-9.-]*[a-z0-9]:)?[a-z][a-z0-9-]{4,2
 # fleet_drift.py's --vote-records and upgrade_retrospective.py's
 # --merge-reviews take theirs.
 _RECORD_FILE_LABEL = r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?"
-RECORD_FILE_TARGET = re.compile(rf"\A{_RECORD_FILE_LABEL}/{_RECORD_FILE_LABEL}/{_RECORD_FILE_LABEL}\Z")
+# The project may be domain-scoped (`example.com:proj`), as _PROJECT_ID and
+# the seal's allowlisted --cluster take it.
+RECORD_FILE_TARGET = re.compile(
+    rf"\A(?:[a-z0-9][a-z0-9.-]*[a-z0-9]:)?{_RECORD_FILE_LABEL}/{_RECORD_FILE_LABEL}/{_RECORD_FILE_LABEL}\Z"
+)
 # A busy cluster's candidates past the sealed record's cap: `record
 # --from-manifest` leaves the least severe out and names how many, by check,
 # in the cluster's limitations; the reserve keeps room for that line.
@@ -24504,7 +24513,7 @@ def check_assembled(path: str) -> None:
     side = Path(path + ASSEMBLED_SUFFIX)
     how = (
         "On the fleet-audit profile the document is built only by `audit_report.py assemble` over the "
-        "children's saved results, then `fill` once per finding; write nothing into it by hand."
+        "children's saved records or a collector manifest, then `fill` once per finding; write nothing into it by hand."
     )
     try:
         recorded = json.loads(side.read_text(encoding="utf-8")).get("sha256")
@@ -24723,12 +24732,21 @@ def _seal_from_manifest(args: argparse.Namespace, audit_id: str, manifest: dict,
         record[RECORD_COLLECTED_BY_KEY] = RECORD_COLLECTED_BY
         record[RECORD_COLLECTED_AT_KEY] = collected_at
     line = seal_record(record)
+    body = json.dumps(record, indent=2) + "\n"
     try:
         fd = os.open(args.file, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     except FileExistsError as exc:
+        # The same command run again (a model re-running it to see its
+        # output) finds the file it wrote, holding the record this call drafts
+        # from the same manifest, and prints it again, so the worker's last
+        # run still returns the record. Any other file, or a symlink, is
+        # refused as before.
+        if _existing_record_file(args.file) == body:
+            sys.stdout.write(line + "\n")
+            return
         raise ValidationError(f"--file: {args.file} already exists; the sealed record is created by this command alone") from exc
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        fh.write(json.dumps(record, indent=2) + "\n")
+        fh.write(body)
     sys.stdout.write(line + "\n")
 
 
@@ -24787,6 +24805,21 @@ def _record_and_seal_collected(args: argparse.Namespace, audit_id: str) -> None:
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
     _seal_from_manifest(args, audit_id, manifest, collected_at)
+def _existing_record_file(path: str) -> str | None:
+    """The text of the regular file at path, opened without following a
+    symlink, or None."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    with os.fdopen(fd, "rb") as fh:
+        if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+            return None
+        data = fh.read(RECORD_MAX_BYTES * 4 + 1)
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
 
 
 def handle_assemble(args: argparse.Namespace) -> None:
@@ -24807,7 +24840,11 @@ def handle_assemble(args: argparse.Namespace) -> None:
     if more is not None and more != "unknown" and not (more.isdigit() and int(more) > 0):
         raise ValidationError(f"--listing-unavailable-more takes a positive count or `unknown`, not {more[:40]!r}")
     if not (pairs or args.manifest_file or unlisted):
-        raise ValidationError("assemble: give --record-file pairs, --manifest-file, or --listing-unavailable")
+        raise ValidationError(
+            "assemble: give --record-file pairs, --manifest-file, or --listing-unavailable. With no cluster in scope "
+            "and no project listed elsewhere there is no document to build: an audit that enumerated no clusters is a "
+            "failure, not a clean run, so end the run saying no cluster was in scope, and write no document by hand."
+        )
     if args.manifest_out is not None and not args.manifest_out.strip():
         raise ValidationError("--manifest-out: give the path to create")
     if args.manifest_out and args.manifest_file:
@@ -30377,7 +30414,8 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help=(
             "The document was built by `assemble` and `fill` (#9572): refuse it if it changed "
-            "after they wrote it. For the fleet-audit profile's record path."
+            "after they wrote it. For the fleet-audit profile's routes, over the children's saved records or a "
+            "collector manifest."
         ),
     )
     # One or the other, never both: a waiver says the collector produced no
@@ -30474,7 +30512,8 @@ def build_parser() -> argparse.ArgumentParser:
     record_parser = subparsers.add_parser(
         "record",
         help="A cluster child's findings record (#9572): add one item, read as JSON on stdin, to the "
-        "working record --file, or print the record sealed with --seal as the task's result.",
+        "working record --file, draft it from a collector manifest with --from-manifest and --cluster (with "
+        "--seal, the child's one command), or print the record sealed with --seal as the task's result.",
     )
     record_parser.add_argument("--audit", required=True, help="Audit id.")
     record_parser.add_argument("--file", required=True, help="The working record, created on the first item.")
