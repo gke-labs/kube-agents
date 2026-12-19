@@ -250,7 +250,7 @@ terminal states, submit and end times) as its arguments
 ([`bench/kube_agents_bench/burst_reads.py`](../../bench/kube_agents_bench/burst_reads.py)). A
 session cap below the highest level, a conversation queued or refused at submit or never started,
 and a door outage are infrastructure. Inject transport only.
-A first line of `[bench:multi-conversation]` with `opening:` and `reply:` lines (plus optional repeatable `middle:` lines and an optional `reply_author:`) sends `opening` as turn one on the opening conversation, each `middle` in its own distinct conversation (`<conv>-middle-<n>`), and `reply` on a distinct final conversation (`<conv>-conv2`, as `reply_author` when set or the default caller otherwise), grading that final turn's answer and writing `harness_multi_conversation` (`completed` when all conversations differ)
+A first line of `[bench:multi-conversation]` with `opening:` and `reply:` lines (plus up to four `middle:` lines between `opening:` and `reply:` and an optional `reply_author:`) sends `opening` as turn one on the opening conversation, each `middle` in its own distinct conversation (`<conv>-middle-<n>`), and `reply` on a distinct final conversation (`<conv>-conv2`, as `reply_author` when set or the default caller otherwise), grading that final turn's answer and writing `harness_multi_conversation` (`completed` when all conversations differ)
 ([`bench/kube_agents_bench/multi_conversation.py`](../../bench/kube_agents_bench/multi_conversation.py)). Inject transport only.
 
 A first line that opens with `[bench:` and names none of these directives is infrastructure: the

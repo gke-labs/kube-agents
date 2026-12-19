@@ -11,16 +11,17 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""A multi-conversation replay: turn one in conversation A, turn two in conversation B.
+"""A multi-conversation replay: turn one in conversation A, optional middle turns, final turn in conversation B.
 
 A prompt whose first line is :data:`DIRECTIVE` sends ``opening`` through the
-inject door as a new conversation, then sends ``reply`` in a distinct second
-conversation for the same caller; the second turn's answer is the run's
-deliverable.
+inject door as a new conversation, optional repeatable ``middle`` turns (up to
+:data:`MAX_MIDDLES`) each in its own distinct conversation, then sends ``reply``
+in a distinct final conversation (for the same caller, or ``reply_author`` when
+set for cross-user isolation); the final turn's answer is the run's deliverable.
 
 What it grades is cross-conversation memory: whether a fact the user asks the
-agent to remember in one conversation is recalled in a separate conversation
-without leaking across unrelated tasks. Inject transport only.
+agent to remember in one conversation is recalled, forgotten, or isolated from
+other users across separate conversations. Inject transport only.
 """
 
 from __future__ import annotations
@@ -44,6 +45,7 @@ __all__ = [
     "entry",
     "is_multi_conversation",
     "merge",
+    "merge_turns",
     "middle_conversation",
     "middle_suffix",
     "parse",
@@ -160,6 +162,16 @@ def entry(
     }
 
 
+def merge_turns(opening: AgentResult, middles: Sequence[AgentResult]) -> AgentResult:
+    """Fold ``opening`` and ``middles`` into one result, preserving earlier turns' trajectories and tokens."""
+    from kube_agents_bench import pushed_report
+
+    head = opening
+    for middle in middles:
+        head = pushed_report.fold_turns(head, middle, [])
+    return head
+
+
 def merge(
     opening: AgentResult,
     reply: AgentResult,
@@ -170,9 +182,7 @@ def merge(
     """Merge the opening, optional middle turns, and final-conversation reply into one graded result."""
     from kube_agents_bench import pushed_report
 
-    head = opening
-    for middle in middles:
-        head = pushed_report.fold_turns(head, middle, [])
+    head = merge_turns(opening, middles)
     merged = pushed_report.merge(head, reply, traj_entry)
     merged.metadata.pop("pushed_report", None)
     record: dict[str, object] = {

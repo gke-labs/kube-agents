@@ -163,7 +163,8 @@ it reads):
 
     AGENT_INJECT_AUTHOR: The author id the message is sent as, resolved
         through the door's own principal map (default ``devops-bench``, the
-        entry the operator renders).
+        entry the operator renders). ``[bench:multi-conversation]``'s
+        ``reply_author:`` overrides it for the final turn.
     AGENT_INJECT_TIMEOUT: Seconds one task may run before the harness reads
         the conversation's record and classifies it (default ``1800``). This
         is the whole task's budget, not a request's: on the api transport
@@ -7269,16 +7270,15 @@ class KubeAgentsHarness(AgentHarness):
             )
             if middle.metadata.get("infra_failure") is not None:
                 return middle
-            if middle.metadata.get("outcome") == inject.OUTCOME_NOT_ACCEPTED:
-                return middle
             middle_terminal = middle.metadata.get("terminal_state")
             if middle_terminal != inject.STATE_COMPLETED:
-                middle.errors.append(
+                partial = multi_conversation.merge_turns(opening, [*middles, middle])
+                partial.errors.append(
                     f"{multi_conversation.DIRECTIVE}: middle turn {n} ended "
-                    f"{middle_terminal or middle.metadata.get('outcome') or 'without a terminal'}, "
+                    f"{middle_terminal or middle.metadata.get('outcome') or _NO_TERMINAL}, "
                     "so the final conversation was not started"
                 )
-                return middle
+                return partial
             if middle.metadata.get("outcome") != inject.OUTCOME_TERMINAL:
                 return _infra_failure(
                     f"{multi_conversation.DIRECTIVE}: middle turn {n} on {middle_conv} completed but its "
@@ -7301,8 +7301,6 @@ class KubeAgentsHarness(AgentHarness):
             ),
         )
         if reply.metadata.get("infra_failure") is not None:
-            return reply
-        if reply.metadata.get("outcome") == inject.OUTCOME_NOT_ACCEPTED:
             return reply
         traj_entry = multi_conversation.entry(
             exchange.conversation,

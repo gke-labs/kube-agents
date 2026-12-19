@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import sys
 import unittest
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-import sys
+from unittest import mock
 
 _BENCH_ROOT = Path(__file__).resolve().parents[1]
 if str(_BENCH_ROOT) not in sys.path:
@@ -305,10 +306,10 @@ class ReplyInNewConversationTest(unittest.TestCase):
         h = harness.KubeAgentsHarness.__new__(harness.KubeAgentsHarness)
         calls: list[str] = []
         failed_middle = AgentResult(
-            output="",
-            trajectory=[],
+            output="partial middle",
+            trajectory=[{"name": "middle_tool", "status": "error"}],
             errors=[],
-            tokens={"total": 0, "prompt": 0, "completion": 0},
+            tokens={"total": 4, "prompt": 3, "completion": 1},
             metadata={"terminal_state": "failed", "outcome": inject_transport.OUTCOME_TERMINAL},
         )
 
@@ -324,6 +325,92 @@ class ReplyInNewConversationTest(unittest.TestCase):
         )
         self.assertEqual(calls, ["forget"])
         self.assertTrue(any("final conversation was not started" in e for e in res.errors))
+        self.assertEqual(res.tokens["total"], 9)
+        names = [e.get("name") for e in res.trajectory]
+        self.assertIn("a2a_post", names)
+        self.assertIn("middle_tool", names)
+
+    def test_middle_infra_failure_returns_clean_failure(self) -> None:
+        h = harness.KubeAgentsHarness.__new__(harness.KubeAgentsHarness)
+        infra = AgentResult(
+            output="",
+            trajectory=[],
+            errors=["infra"],
+            tokens={"total": 0, "prompt": 0, "completion": 0},
+            metadata={"infra_failure": "tunnel down"},
+        )
+        h._execute_inject = lambda *args, **kwargs: infra  # type: ignore[method-assign]
+        res = h._reply_in_new_conversation(
+            self._opening(),
+            self._exchange(),
+            multi_conversation.Replay(opening="a", middles=("forget",), reply="b"),
+        )
+        self.assertEqual(res.metadata.get("infra_failure"), "tunnel down")
+        self.assertEqual(res.trajectory, [])
+
+    def test_middle_non_terminal_outcome_returns_infra_failure(self) -> None:
+        h = harness.KubeAgentsHarness.__new__(harness.KubeAgentsHarness)
+        non_terminal = AgentResult(
+            output="",
+            trajectory=[],
+            errors=[],
+            tokens={"total": 0, "prompt": 0, "completion": 0},
+            metadata={"terminal_state": inject_transport.STATE_COMPLETED, "outcome": "stream-ended"},
+        )
+        h._execute_inject = lambda *args, **kwargs: non_terminal  # type: ignore[method-assign]
+        res = h._reply_in_new_conversation(
+            self._opening(),
+            self._exchange(),
+            multi_conversation.Replay(opening="a", middles=("forget",), reply="b"),
+        )
+        self.assertIn("stream-ended", str(res.metadata.get("infra_failure") or ""))
+
+
+class ExecuteInjectAuthorTest(unittest.TestCase):
+    def _run_inject_turn_capturing_author(self, follow_up: harness._InjectFollowUp) -> str:
+        h = harness.KubeAgentsHarness.__new__(harness.KubeAgentsHarness)
+        tasks: list[inject_transport.InjectTask] = []
+        env = {
+            "AGENT_INJECT_URL": "http://127.0.0.1:1",
+            "AGENT_INJECT_TOKEN": "tok",
+            "AGENT_INJECT_AUTHOR": "eval-user-a",
+        }
+        with (
+            mock.patch.dict("os.environ", env),
+            mock.patch.object(harness, "_write_eval_run"),
+            mock.patch.object(
+                inject_transport.InjectTask,
+                "submit",
+                side_effect=inject_transport.InjectUnavailable("stop", retryable=False),
+            ),
+        ):
+            h._execute_inject_turn("hello", follow_up=follow_up, tasks=tasks)
+        self.assertEqual(len(tasks), 1)
+        return tasks[0].author
+
+    def test_follow_up_author_overrides_env_author(self) -> None:
+        fu = harness._InjectFollowUp(
+            conversation="inject:r1/c1/1-conv2",
+            run_id="r1",
+            case_id="c1",
+            repetition="1",
+            suffix="/conv-2",
+            opening=True,
+            author="eval-user-b",
+        )
+        self.assertEqual(self._run_inject_turn_capturing_author(fu), "eval-user-b")
+
+    def test_empty_follow_up_author_falls_back_to_env_author(self) -> None:
+        fu = harness._InjectFollowUp(
+            conversation="inject:r1/c1/1-conv2",
+            run_id="r1",
+            case_id="c1",
+            repetition="1",
+            suffix="/conv-2",
+            opening=True,
+            author="",
+        )
+        self.assertEqual(self._run_inject_turn_capturing_author(fu), "eval-user-a")
 
 
 if __name__ == "__main__":
