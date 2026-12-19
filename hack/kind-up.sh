@@ -41,9 +41,7 @@ log() { echo "==> $*"; }
 die() { echo "ERROR: $*" >&2; exit 1; }
 
 KEY_DIR=""
-PF_PID=""
 cleanup() {
-  [ -n "${PF_PID}" ] && { kill "${PF_PID}" && wait "${PF_PID}"; } 2>/dev/null || true
   [ -n "${KEY_DIR}" ] && rm -rf "${KEY_DIR}"
   return 0
 }
@@ -54,7 +52,7 @@ if [ "${DELETE}" = 1 ]; then
   exit 0
 fi
 
-for tool in docker kind helm kubectl ssh-keygen openssl curl; do
+for tool in docker kind helm kubectl ssh-keygen openssl; do
   command -v "${tool}" >/dev/null 2>&1 || die "${tool} is not on PATH"
 done
 docker info >/dev/null 2>&1 || die "the Docker daemon is not reachable"
