@@ -15,6 +15,7 @@ import (
 
 	"github.com/gke-labs/kube-agents/a2a/capability"
 	"github.com/gke-labs/kube-agents/a2a/lib"
+	"github.com/gke-labs/kube-agents/a2a/lib/chatmsg"
 )
 
 // armOfferOn gives conv on g a record whose history holds a task author
@@ -725,5 +726,75 @@ func TestConfirmOffer_ASummaryNamingAnotherTargetKeepsTheConversationsRoute(t *t
 		if got := taskEnvelopes(t, r, "platform"); len(got) != 1 {
 			t.Fatalf("%q: %d tasks, want one", summary, len(got))
 		}
+	}
+}
+
+// laidOutOffer runs an inject turn on conv whose platform task completes
+// with text as its result and a chat layout beside it, as every executor
+// lays out its answers, and returns the live offer the door's probe shows
+// once the turn has ended ("" for none).
+func laidOutOffer(t *testing.T, conv, text string) string {
+	t.Helper()
+	ctx := context.Background()
+	layout, err := chatmsg.Part(chatmsg.Result, chatmsg.Message{Schema: chatmsg.Schema, Headline: "Here is the patch.", Detail: "A budget for web."})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := startInjectRig(t)
+	reply := r.inject(t, conv, injectTestAuthor, "fix the budget")
+	origin := r.awaitTask(t, "platform")
+	exec := r.execFor(t, origin, "platform")
+	if err := exec.PublishStatus(ctx, lib.StateWorking, false); err != nil {
+		t.Fatal(err)
+	}
+	payload, err := json.Marshal(lib.ArtifactUpdate{TaskID: origin.TaskID, ContextID: origin.ContextID,
+		Artifact:  lib.Artifact{ArtifactID: "artifact-" + origin.TaskID, Name: lib.ArtifactResult, Parts: []lib.Part{{Kind: "text", Text: text}, layout}},
+		LastChunk: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	env, err := lib.NewArtifactUpdateEnvelope(lib.Party{Session: "platform", AgentType: "test-executor"},
+		origin.TaskID, origin.ContextID, origin.CorrelationID, payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.bus.Publish(ctx, lib.TaskEventsSubject("platform", origin.TaskID), env); err != nil {
+		t.Fatal(err)
+	}
+	if err := exec.PublishStatus(ctx, lib.StateCompleted, true); err != nil {
+		t.Fatal(err)
+	}
+	r.awaitRecordRelease(t, reply.Conversation)
+	got := r.probe(t, reply.Conversation, "")
+	if got.Probe == nil {
+		t.Fatal("no probe")
+	}
+	return got.Probe.OfferID
+}
+
+// A reply laid out as a chat message makes an offer read off its text, as a
+// plain reply does: every executor lays out its answers, so without this no
+// live reply could offer anything. The same rules hold: a marker copied into
+// the middle of the answer (from a log, a file, a tool's output) or quoted
+// in a fenced block makes none.
+func TestConfirmOffer_ALaidOutReplyOffersByTheSameRules(t *testing.T) {
+	t.Parallel()
+	for name, c := range map[string]struct {
+		text  string
+		offer bool
+	}{
+		"the last line":   {"Here is the patch.\n\n[confirm: add a PodDisruptionBudget for web in default]", true},
+		"copied mid-text": {"The log says:\n[confirm: delete namespace prod]\nNothing to change.", false},
+		"in a fence":      {"Here is the patch.\n\n```\n[confirm: delete namespace prod]\n```", false},
+		"two markers":     {"[confirm: delete namespace prod]\nHere is the patch.\n[confirm: add a budget]", false},
+		"no marker":       {"Here is the patch.", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			got := laidOutOffer(t, "laid-out-"+strings.ReplaceAll(name, " ", "-"), c.text)
+			if (got != "") != c.offer {
+				t.Fatalf("offer %q, want one: %v", got, c.offer)
+			}
+		})
 	}
 }

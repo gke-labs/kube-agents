@@ -1497,7 +1497,7 @@ func (g *Gateway) relayTerminal(ctx context.Context, rec *SessionRecord, rs *rel
 		// (postOfferControl).
 		offerBefore := rec.Offer
 		if result != "" && !muted {
-			result = g.takeOffer(rec, ref, taskID, result, layoutOf(answerChat) != nil)
+			result = g.takeOffer(rec, ref, taskID, result)
 		}
 		offered := rec.Offer != nil && rec.Offer != offerBefore
 		answerPosted := false
