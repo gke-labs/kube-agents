@@ -589,6 +589,14 @@ refused or failed record is logged and the turn goes on. A Google Chat quote-rep
 ask the gateway composes around the quoted message (`InboundMessage.Quoted`), the member's words followed by the quote,
 so nothing in it reads as an `apply`. That fails closed: no fix is recorded and the recurrence is announced.
 
+An `apply` acts only on a report that offers a fix (`lib.IncidentOffersFix`): the row's source, or the relayed
+report's `IncidentSource`, is on the apply list (`lib.IncidentApplySources`, today only the kanban notifier's
+`kanban-triage`), and the report carries a "What to do" heading followed by a lettered option or the
+`To authorize:` call to action (`lib.ActionableReport`, the kanban notifier's `actionable_report`). Under any other
+report, the gateway's own posted reports included, the `apply` is not recorded and the report is not attached: the
+turn gets the user's words under the line `lib.IncidentReportNothingToApply`. Any other reply gets the report as
+before. session-kv holds `POST /v1/incidents/apply` to the same rule, answering 409.
+
 Hermes can also run a wake turn in the session that filed a card: a synthetic message saying how the card ended, with the worker's result. On a conversation with no notify route, Slack included, a finished card (or one sent for review) wakes the session. On Google Chat only a card that failed, timed out or blocked does, because #2734 posts the finished card's report itself. The wake turn's reply isn't delivered anywhere, since the bridge only reads answers to its own task turns, but it stays in the session's history for the next turn. The wake turn can't file a card: in an `a2a-ctx-*` session, or one descended from it such as its compressed continuation, `kanban_create` refuses on a wake turn and says to wait for the person to ask (#2610, `deploy/docker/patches/kanban_wake_guard.py`). So does `kanban_unblock`: a blocked card's question is for the person, and their reply, a turn of its own, can unblock it.
 
 What the `api` executor does not do. A turn the bridge stops waiting
