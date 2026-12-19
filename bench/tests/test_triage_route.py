@@ -32,7 +32,7 @@ import pytest
 import yaml
 from devops_bench.verification.base import VERIFIERS
 from devops_bench.verification.spec import parse_node
-from kube_agents_bench import triage_route
+from kube_agents_bench import triage_route, triage_starts
 from kube_agents_bench.triage_route import TriageRouteVerifier, read_routes, verdict
 
 REPO = Path(__file__).resolve().parents[2]
@@ -237,7 +237,7 @@ def test_read_switch_reads_the_watchers_container(
         seen.append(cmd)
         return subprocess.CompletedProcess(cmd, 0, stdout="true\n", stderr="")
 
-    monkeypatch.setattr(triage_route.subprocess, "run", fake_run)
+    monkeypatch.setattr(triage_starts.subprocess, "run", fake_run)
     monkeypatch.setenv("AGENT_CLUSTER_CONTEXT", "ctx")
     assert triage_route.read_switch(5) == "true"
     cmd = seen[0]
@@ -252,7 +252,7 @@ def test_read_switch_reports_an_indirect_setting(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(
-        triage_route.subprocess,
+        triage_starts.subprocess,
         "run",
         lambda cmd, **kw: subprocess.CompletedProcess(
             cmd, 0, stdout='\n{"configMapKeyRef":{}}', stderr=""

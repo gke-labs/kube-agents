@@ -21,7 +21,8 @@ submits the triage run to the A2A gateway's trigger ingress itself, and reports 
 id back with ``/v1/triage-gate/{row}/started``. The store records that on the alert's
 ``intercepted_events`` row: ``triage_route`` is ``watcher`` and ``triage_task_id`` the task id
 (``TRIAGE_ROUTE_WATCHER`` in ``agents/platform/scripts/session_kv_server.py``). A row the
-watcher handed back with ``/legacy`` reads ``legacy``, and a row ``/inject`` wrote has no route.
+watcher handed back with ``/legacy``, or that the store's 15-minute expiry took back from a watcher
+that never reported a start, reads ``legacy``, and a row ``/inject`` wrote has no route.
 
 This passes when every admitted row for the namespace's pods reads ``watcher`` with a task id.
 A row with no route or ``legacy`` is a fail naming it: the alert was triaged the old way.
@@ -38,7 +39,6 @@ repetition's pods have UIDs of their own.
 import json
 import os
 import shlex
-import subprocess
 from collections.abc import Callable
 from typing import Any, Literal
 
@@ -48,6 +48,7 @@ from pydantic import Field
 from kube_agents_bench.onboarding import DEFAULT_AGENT_NAMESPACE
 from kube_agents_bench.oobe import DEFAULT_AGENT_DEPLOYMENT, agent_shell
 from kube_agents_bench.triage_starts import (
+    _kubectl,
     MAX_NAMED_SESSIONS,
     SESSION_KV_DB,
     admitted,
@@ -109,28 +110,19 @@ def read_switch(timeout: float) -> str | None:
     container = f'.spec.template.spec.containers[?(@.name=="{WATCHER_CONTAINER}")]'
     entry = f'{container}.env[?(@.name=="{SWITCH_ENV}")]'
     jsonpath = f'{{{entry}.value}}{{"\\n"}}{{{entry}.valueFrom}}{{{container}.envFrom}}'
-    cmd = [
-        "kubectl",
-        "get",
-        f"deployment/{deployment}",
-        "-n",
-        os.environ.get("AGENT_NAMESPACE", DEFAULT_AGENT_NAMESPACE),
-        "-o",
-        f"jsonpath={jsonpath}",
-    ]
-    context = os.environ.get("AGENT_CLUSTER_CONTEXT")
-    if context:
-        cmd.extend(["--context", context])
-    try:
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            errors="replace",
-            timeout=timeout,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
+    proc = _kubectl(
+        [
+            "kubectl",
+            "get",
+            f"deployment/{deployment}",
+            "-n",
+            os.environ.get("AGENT_NAMESPACE", DEFAULT_AGENT_NAMESPACE),
+            "-o",
+            f"jsonpath={jsonpath}",
+        ],
+        timeout,
+    )
+    if proc is None:
         return None
     if proc.returncode != 0:
         return None
@@ -247,7 +239,10 @@ def describe_route(row: dict[str, Any]) -> str:
     """What a row that the watcher did not start says about why, in a fail's words."""
     route = row.get("triage_route") or ""
     if route == ROUTE_LEGACY:
-        return "handed back with /legacy, so the store started its own triage"
+        return (
+            "legacy: the watcher handed it back with /legacy, or never reported a start and the store's "
+            "15-minute expiry took it; either way the store started its own triage"
+        )
     if route == ROUTE_WATCHER:
         return "route watcher but no task id"
     if not route:
