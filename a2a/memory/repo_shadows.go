@@ -70,10 +70,11 @@ func ConfiguredRepoShadows() ([]RepoShadow, error) {
 // broker might key: a URL of any scheme (userinfo, port, query and fragment
 // ignored), an scp remote (user@host:path), a schemeless path whose first
 // segment is a known host, or a bare path, which a github entry keys under
-// the install's GitHub host. Anything it can't read is {"", ""}, a shadow of
+// the install's GitHub host. The entry is trimmed as the broker's str.strip()
+// trims it (pythonStrip). Anything it can't read is {"", ""}, a shadow of
 // every repository.
 func repoShadow(repoType, rawURL, installHost string) RepoShadow {
-	text := strings.TrimSpace(rawURL)
+	text := pythonStrip(rawURL)
 	if text == "" || !isASCII(text) {
 		return RepoShadow{}
 	}
@@ -95,7 +96,7 @@ func repoShadow(repoType, rawURL, installHost string) RepoShadow {
 		path = text
 		if first, rest, ok := strings.Cut(strings.Trim(text, "/"), "/"); ok && brokerKnownHosts[strings.ToLower(first)] {
 			host, path = first, rest
-		} else if strings.EqualFold(strings.TrimSpace(repoType), githubRepoType) {
+		} else if strings.EqualFold(pythonStrip(repoType), githubRepoType) {
 			host = installHost
 		}
 	}
