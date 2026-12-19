@@ -941,6 +941,11 @@ func scrubMarkerBracketRunsOnce(out string) string {
 			continue
 		}
 		end = take
+		// A run that ends in a credential key glued onto its separator
+		// (key->, key: , key=) hid that key's value from the rules: the
+		// value after the separator is taken with the run. No byte of the
+		// run is given back.
+		end = gluedKeyValueEnd(out, bracket, end)
 		b.WriteString(out[last:bracket])
 		last = end
 		i = end
@@ -950,6 +955,68 @@ func scrubMarkerBracketRunsOnce(out string) string {
 	}
 	b.WriteString(out[last:])
 	return b.String()
+}
+
+// gluedKeys are the credential key words gluedKeyValueEnd reads for. A run
+// holds letters and digits only, so a key with an underscore can't end one.
+var gluedKeys = []string{"password", "passwd", "passphrase", "apikey", "secret", "token", "credential"}
+
+// gluedKeyValueEnd is where the masking of a run at out[bracket:end] ends:
+// end itself, or, when the run ends in a credential key (gluedKeys, in any
+// letter case) glued onto a separator (an arrow, a colon or an equals sign,
+// after blanks) and one unquoted token follows on the same line, the end of
+// that token. A token that is itself a key (it holds a colon or an equals
+// sign, or a separator follows it), or that a quote or a backslash cuts
+// short, is not taken, so the next pair, or another quoted value, stays for
+// the rules to read; nor is a quoted value, whose opening and closing quotes
+// a forward read can't tell apart, or a value on another line. It reads
+// only the run's last bytes and the token, so each run costs time linear in
+// what it reads.
+func gluedKeyValueEnd(out string, bracket, end int) int {
+	key := false
+	for _, k := range gluedKeys {
+		if end-len(k) > bracket+1 && strings.EqualFold(out[end-len(k):end], k) {
+			key = true
+			break
+		}
+	}
+	if !key {
+		return end
+	}
+	i := skipBlanks(out, end)
+	n := separatorLen(out[i:])
+	if n == 0 {
+		return end
+	}
+	j := skipBlanks(out, i+n)
+	v := j
+	for v < len(out) && !strings.ContainsRune(" \t\r\n\"'`:=\\", rune(out[v])) {
+		v++
+	}
+	// A token cut short by a quote or a backslash may be part of another
+	// quoted value, whose quotes only the rules can pair: it is left alone.
+	if v == j || (v < len(out) && strings.ContainsRune("\"'`\\", rune(out[v]))) || separatorLen(out[skipBlanks(out, v):]) > 0 {
+		return end
+	}
+	return v
+}
+
+func skipBlanks(s string, i int) int {
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+		i++
+	}
+	return i
+}
+
+// separatorLen is the length of the key/value separator at the start of s,
+// or 0: an arrow, a colon or an equals sign.
+func separatorLen(s string) int {
+	for _, sep := range []string{"->", "=>", "→", "⇒", ":", "="} {
+		if strings.HasPrefix(s, sep) {
+			return len(sep)
+		}
+	}
+	return 0
 }
 
 // scrubMarkerTailWords reads the words after a marker that ends at at, as

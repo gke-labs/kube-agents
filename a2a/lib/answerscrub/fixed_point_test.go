@@ -185,6 +185,7 @@ func TestTheBracketStepSettlesInLinearTime(t *testing.T) {
 		"a chain of runs after one marker": func(n int) string { return repeat("token=[redacted]", "]a1b2c3d4e5f6", n) },
 		"markers each with a chain":        func(n int) string { return repeat("", "token=[redacted]]a1b2c3d4e5]f6g7h8i9j0 ", n) },
 		"punctuation before glued markers": func(n int) string { return repeat("", `{"token":"][redacted]]a1b2c3d4e5f6"} `, n) },
+		"runs ending in a glued key":       func(n int) string { return repeat("", "a: [redacted]]a1B2c3D4e5F6token-> v ", n) },
 	}
 	best := func(s string) time.Duration {
 		d := time.Duration(1 << 62)
