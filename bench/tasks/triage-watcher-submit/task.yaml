@@ -74,7 +74,7 @@ expected_output: |
 
 verification_spec:
   # The deciding check. Converges (the objective default): the watcher reports
-  # the start after its submit, up to about 36 seconds after the `fire` the
+  # the start after its submit, up to about 46 seconds after the `fire` the
   # stack waited for.
   - name: the-watcher-started-the-triage
     role: objective

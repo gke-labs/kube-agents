@@ -90,7 +90,7 @@ With `TRIAGE_SUBMIT=true`, which the operator renders with `spec.harness.tuning.
 - `503` "still deciding" (an earlier call for the same event still posting its alert) rolls the entry back, so the next sighting asks again, and doesn't count against the daemon;
 - any other failure rolls the entry back, and a `429` or `5xx` feeds the session breaker.
 
-A replayed `allow` names the pending row's session, which the entry is bound to from then on. A run the watcher could not finish reporting is started by the daemon's 15-minute expiry.
+A replayed `allow` names the pending row's session, which the entry is bound to from then on. The replay is keyed to the workload, not the pod, so `k8s_event_watcher_triage_sessions_total` counts each ledger row once. A run the watcher could not finish reporting is started by the daemon's 15-minute expiry.
 
 ### The quiet follow-up
 

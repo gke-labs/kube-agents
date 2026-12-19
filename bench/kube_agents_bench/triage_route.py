@@ -260,7 +260,7 @@ class TriageRouteVerifier(_OnboardingPollVerifier):
     """Passes when at least ``min_alerts`` pods in ``namespace`` have an admitted alert and every
     admitted alert row for them records the watcher's own start: route ``watcher`` and a task id.
 
-    Converges: the watcher reports the start after its submit, up to about 36 seconds after the
+    Converges: the watcher reports the start after its submit, up to about 46 seconds after the
     alert. An admitted row with any other route is a fail naming it. The switch off or set
     indirectly on the install, the Deployment's spec, the pods or the Session KV store
     unreadable, a store without the route columns, or fewer than ``min_alerts`` pods or admitted
