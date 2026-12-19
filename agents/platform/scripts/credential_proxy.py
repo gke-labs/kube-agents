@@ -4875,8 +4875,9 @@ REPORT_STORE_KEY_REFUSED_PARTS = frozenset({"", ".", ".."})
 REPORT_STORE_KEY_SEGMENT = 4
 
 # Every (method, path) a report credential reaches, and nothing else, except the
-# version-control read verbs (report_vcs_read_permits) and the sa-role-watch
-# reads (report_sa_role_watch_permits): a default-deny allowlist. A report credential (task_credential.REPORT_TIER) names no
+# version-control read verbs (report_vcs_read_permits), the sa-role-watch reads
+# (report_sa_role_watch_permits) and the upgrade-readiness watch's
+# (report_upgrade_readiness_watch_permits): a default-deny allowlist. A report credential (task_credential.REPORT_TIER) names no
 # target, so it confines nothing, and on any route that confines by target
 # (/v1/exec, the relays) it would read as a task with no cluster. So it is
 # refused on every route not listed here, by ``report_credential_permits``,
@@ -22477,7 +22478,8 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             # target never reaches a route that confines by one. A schedule
             # REPORT_VCS_READ_SCHEDULES lists also reaches the version-control
             # read verbs (I-145), and a built-in run of the helpers profile's
-            # sa-role-watch script its three reads (#5622). A report credential
+            # sa-role-watch script its three reads, and of its
+            # upgrade-readiness-watch script its two (#5622). A report credential
             # also passes on a findings read route (FINDINGS_READ_ROUTES), where
             # findings_read_permitted decides the read.
             LOGGER.warning(
@@ -22493,7 +22495,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                     "status": "blocked",
                     "code": "SECURITY_POLICY_BLOCKED",
                     "rule": RULE_REPORT_CREDENTIAL_ROUTE,
-                    "message": "A report credential names no cluster and reaches only the audit-report routes, the version-control read verbs for a schedule the broker lists, and the sa-role-watch reads for a built-in run of that helper script on the helpers profile.",
+                    "message": "A report credential names no cluster and reaches only the audit-report routes, the version-control read verbs for a schedule the broker lists, the findings read routes, and the sa-role-watch and upgrade-readiness-watch reads for a built-in run of that helper script on the helpers profile.",
                 },
             )
             return False
@@ -23085,7 +23087,9 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 },
             )
             return
-        except CallerHungUp:
+        except (CallerHungUp, HelperReadAbandoned):
+            # The caller hung up mid-read: no one reads an answer, and a 502
+            # here would count a broker failure that didn't happen.
             return
         except CommandSlotUnavailable as exc:
             LOGGER.warning("an sa-role-watch read %s: %s", _busy_phrase(exc), exc)
@@ -23157,7 +23161,9 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 },
             )
             return
-        except CallerHungUp:
+        except (CallerHungUp, HelperReadAbandoned):
+            # The caller hung up mid-read: no one reads an answer, and a 502
+            # here would count a broker failure that didn't happen.
             return
         except CommandSlotUnavailable as exc:
             LOGGER.warning("an upgrade-readiness watch read %s: %s", _busy_phrase(exc), exc)

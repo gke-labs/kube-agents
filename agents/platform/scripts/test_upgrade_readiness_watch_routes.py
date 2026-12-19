@@ -607,8 +607,13 @@ class TheVersions(unittest.TestCase):
                 return result
 
         executor = HangsUpOnConfigs(rows)
-        status, body = serve(tick(), "GET", versions(MANAGEMENT), executor)
-        self.assertEqual((502, {"error": cp.SA_ROLE_WATCH_READ_FAILED}), (status, body))
+        handler, replies = handler_for(tick(), "GET", versions(MANAGEMENT), executor)
+        failures = []
+        handler.metrics = types.SimpleNamespace(record_failure=lambda *a, **k: failures.append(a))
+        with mock.patch.dict(os.environ, {cp.PLATFORM_NAMESPACE_ENV: NAMESPACE}):
+            handler._handle_upgrade_readiness_watch()
+        # No answer to a caller that's gone, and no broker failure counted.
+        self.assertEqual(([], []), (replies, failures))
         self.assertEqual(1, len([argv for argv, _ in executor.calls if argv[2] == "get-server-config"]))
 
     def test_a_config_that_is_no_table_is_a_failed_read(self):
