@@ -1,0 +1,5 @@
+{
+  "variables": {
+    "drift_namespace": "eval-drift-privilege"
+  }
+}
