@@ -14486,6 +14486,19 @@ class TestAutoPromotionInFinish(HarnessTestCase):
         self.assertEqual(self.run_finish(doc), 0, self.err)
         self.assertEqual(self.stdout_json()["prs_still_open"], [])
 
+    def test_a_respelled_object_is_refused_before_publishing_and_the_corrected_rerun_publishes(self):
+        # #10602: the refusal is a field rule like a duplicate identity. finish
+        # exits 2 with nothing published, and the same run finishes once the
+        # object is spelled as the collector does.
+        self.touch("clusters/prod-us-east/payments-netpol.yaml")
+        bad = make_doc(findings=[make_finding(check="public-control-plane", namespace="", obj="ContainerCluster/prod-us-east")])
+        self.assertEqual(self.run_finish(bad), 2, self.err)
+        self.assertIn("findings[0].object", self.err)
+        self.assertEqual(self.harness.bodies_for("issue-create"), [])
+        good = make_doc(findings=[make_finding(check="public-control-plane", namespace="", obj="Cluster/prod-us-east")])
+        self.assertEqual(self.run_finish(good), 0, self.err)
+        self.assertEqual(len(self.harness.bodies_for("issue-create")), 1)
+
     def settled_mixed_group(self, state, merged_at=None, labels=()):
         """A settled pull request that names `a`, and a new `b` on the same file.
 
