@@ -649,10 +649,14 @@ func envTokenOwner(saved map[string]DeploymentProfile) (string, bool) {
 }
 
 // deploymentBaseName is the name a profile saved as name had before a cross-context collision
-// renamed it to "<kubeContext>/<name>" (resolveDeploymentKeyLocked), or name itself.
+// renamed it to "<projectId>/<name>" or "<kubeContext>/<name>" (resolveDeploymentKeyLocked),
+// or name itself.
 func deploymentBaseName(name string, p DeploymentProfile) string {
-	if ctx := strings.TrimSpace(p.KubeContext); ctx != "" {
+	if ctx := strings.TrimSpace(p.KubeContext); ctx != "" && strings.HasPrefix(name, ctx+"/") {
 		return strings.TrimPrefix(name, ctx+"/")
+	}
+	if proj := strings.TrimSpace(p.ProjectID); proj != "" && strings.HasPrefix(name, proj+"/") {
+		return strings.TrimPrefix(name, proj+"/")
 	}
 	return name
 }

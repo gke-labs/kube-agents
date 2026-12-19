@@ -43,3 +43,8 @@ func (Access) StartGatewayPortForward(ctx context.Context, prof mcpbridge.Deploy
 func (Access) KubeContexts() ([]string, error) {
 	return listKubeContextsClientGo("")
 }
+
+// CurrentContext implements mcpbridge.CurrentContextProvider: the active current-context name.
+func (Access) CurrentContext() (string, error) {
+	return currentKubeContext()
+}

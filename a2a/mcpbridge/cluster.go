@@ -45,6 +45,13 @@ type KubeContextLister interface {
 	KubeContexts() ([]string, error)
 }
 
+// CurrentContextProvider is implemented by a ClusterAccess that can report the
+// kubeconfig's active current-context name. ensureConnected probes that context
+// first before falling back to scanning every kubeconfig context.
+type CurrentContextProvider interface {
+	CurrentContext() (string, error)
+}
+
 // MatchKubeContexts is the kubeconfig contexts a kube_context filter selects, sorted: every
 // name that contains it, case-insensitively, or all of them for an empty filter. Discovery's
 // filter and connect_deployment's override both select with it.
@@ -148,28 +155,83 @@ func ProbeFailures(profiles []DeploymentProfile) []DeploymentProfile {
 }
 
 // NewDiscoveryError is the error DiscoverDeployments returns when no kubeconfig
-// context could be scanned, naming each context and its failure.
+// context could be scanned, grouping repeated failure reasons cleanly when many
+// contexts fail with the same cause.
 func NewDiscoveryError(failures []DeploymentProfile) error {
 	if len(failures) == 0 {
 		return nil
 	}
-	parts := make([]string, 0, len(failures))
-	for _, f := range failures {
-		parts = append(parts, fmt.Sprintf("%s: %s", f.KubeContext, f.StatusMessage))
+	if len(failures) == 1 {
+		return fmt.Errorf("could not scan any kubeconfig context: %s: %s", failures[0].KubeContext, failures[0].StatusMessage)
 	}
-	return fmt.Errorf("could not scan any kubeconfig context: %s", strings.Join(parts, "; "))
+	return fmt.Errorf("could not scan any kubeconfig context (%d failed):\n%s", len(failures), formatGroupedProbeFailures(failures))
 }
 
 // NewPartialDiscoveryError is the error for a scan in which some kubeconfig contexts were
 // scanned cleanly and held no kube-agents deployment, and the others (failures) could not be
-// scanned, naming each of those and its failure.
+// scanned.
 func NewPartialDiscoveryError(failures []DeploymentProfile) error {
 	if len(failures) == 0 {
 		return nil
 	}
-	parts := make([]string, 0, len(failures))
-	for _, f := range failures {
-		parts = append(parts, fmt.Sprintf("%s: %s", f.KubeContext, f.StatusMessage))
+	if len(failures) == 1 {
+		return fmt.Errorf("no kube-agents deployment found in the kubeconfig contexts that were scanned; could not scan %s: %s", failures[0].KubeContext, failures[0].StatusMessage)
 	}
-	return fmt.Errorf("no kube-agents deployment found in the kubeconfig contexts that were scanned; could not scan %s", strings.Join(parts, "; "))
+	return fmt.Errorf("no kube-agents deployment found in the kubeconfig contexts that were scanned; could not scan %d context(s):\n%s", len(failures), formatGroupedProbeFailures(failures))
+}
+
+const maxGroupedFailureLines = 6
+
+func formatGroupedProbeFailures(failures []DeploymentProfile) string {
+	type group struct {
+		reason   string
+		contexts []string
+	}
+	byReason := make(map[string]*group, len(failures))
+	var order []*group
+	for _, f := range failures {
+		reason := strings.TrimSpace(f.StatusMessage)
+		if reason == "" {
+			reason = "unknown error"
+		}
+		g, ok := byReason[reason]
+		if !ok {
+			g = &group{reason: reason}
+			byReason[reason] = g
+			order = append(order, g)
+		}
+		g.contexts = append(g.contexts, strings.TrimSpace(f.KubeContext))
+	}
+	sort.Slice(order, func(i, j int) bool {
+		if len(order[i].contexts) != len(order[j].contexts) {
+			return len(order[i].contexts) > len(order[j].contexts)
+		}
+		return order[i].contexts[0] < order[j].contexts[0]
+	})
+	var lines []string
+	shownContexts := 0
+	for i, g := range order {
+		if i >= maxGroupedFailureLines {
+			remaining := len(failures) - shownContexts
+			lines = append(lines, fmt.Sprintf("- ... and %d more context(s) across %d additional error group(s)", remaining, len(order)-i))
+			break
+		}
+		shownContexts += len(g.contexts)
+		if len(g.contexts) == 1 {
+			lines = append(lines, fmt.Sprintf("- %s: %s", g.contexts[0], g.reason))
+			continue
+		}
+		sample := g.contexts
+		more := 0
+		if len(sample) > 3 {
+			more = len(sample) - 3
+			sample = sample[:3]
+		}
+		ctxSummary := strings.Join(sample, ", ")
+		if more > 0 {
+			ctxSummary += fmt.Sprintf(", +%d more", more)
+		}
+		lines = append(lines, fmt.Sprintf("- %d contexts (%s): %s", len(g.contexts), ctxSummary, g.reason))
+	}
+	return strings.Join(lines, "\n")
 }

@@ -463,18 +463,43 @@ func (s *ConfigStore) resolveDeploymentKeyLocked(p DeploymentProfile, batch []De
 		}
 	}
 	if collides {
-		// Always qualify: a name that merely looks qualified (a "<namespace>/<alias>" whose
-		// namespace matches a kube context's name) must not be read as already qualified, or it
-		// keeps a bare key another install's selector names.
+		// Always qualify: prefer shorter "<projectId>/<name>" when unique across
+		// colliding deployments, falling back to "<kubeContext>/<name>".
 		disambiguated := p.KubeContext + "/" + baseName
-		// If this deployment was previously stored under bare baseName before the collision
+		if proj := strings.TrimSpace(p.ProjectID); proj != "" {
+			projCollides := false
+			for _, other := range batch {
+				if other.Name == "" || other.IsContextProbeFailure() || sameKubeDeploymentIdentity(other, p) {
+					continue
+				}
+				if strings.TrimSpace(other.ProjectID) == proj && strings.TrimSpace(other.Name) == baseName {
+					projCollides = true
+					break
+				}
+			}
+			if !projCollides {
+				for k, existing := range s.cfg.Deployments {
+					if sameKubeDeploymentIdentity(existing, p) {
+						continue
+					}
+					if strings.TrimSpace(existing.ProjectID) == proj && deploymentBaseName(k, existing) == baseName {
+						projCollides = true
+						break
+					}
+				}
+			}
+			if !projCollides {
+				disambiguated = proj + "/" + baseName
+			}
+		}
+		// If this deployment was previously stored under another key before the collision
 		// appeared, migrate its key to the disambiguated name.
-		if existingKey == baseName && disambiguated != baseName {
-			if prev, ok := s.cfg.Deployments[baseName]; ok && sameKubeDeploymentIdentity(prev, p) {
+		if existingKey != "" && existingKey != disambiguated {
+			if prev, ok := s.cfg.Deployments[existingKey]; ok && sameKubeDeploymentIdentity(prev, p) {
 				prev.Name = disambiguated
 				s.cfg.Deployments[disambiguated] = prev
-				delete(s.cfg.Deployments, baseName)
-				if s.cfg.ActiveDeployment == baseName {
+				delete(s.cfg.Deployments, existingKey)
+				if s.cfg.ActiveDeployment == existingKey {
 					s.cfg.ActiveDeployment = disambiguated
 				}
 			}
@@ -1246,6 +1271,12 @@ func (s *ConfigStore) MergeRemoteConversations(convs map[string]ConversationEntr
 			if ok {
 				if entry.SessionWorkerID == "" && existing.SessionWorkerID != "" {
 					entry.SessionWorkerID = existing.SessionWorkerID
+				}
+				if strings.TrimSpace(entry.Description) == "" && strings.TrimSpace(existing.Description) != "" {
+					entry.Description = existing.Description
+				}
+				if entry.CreatedAt.IsZero() && !existing.CreatedAt.IsZero() {
+					entry.CreatedAt = existing.CreatedAt
 				}
 				entry.Disconnected = existing.Disconnected
 			}
