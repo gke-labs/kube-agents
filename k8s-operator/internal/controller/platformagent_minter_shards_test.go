@@ -314,8 +314,8 @@ func TestTheMinterPolicySyncNeverCreatesAHashedShard(t *testing.T) {
 		}
 	}
 	s := plan.summary()
-	if want == 0 || s.withheld != want || s.missing != want || s.missingShard != minterPolicyShardName(gone) {
-		t.Fatalf("with hashed shard %d absent, %d withheld, %d missing on %q, want %d on %s", gone, s.withheld, s.missing, s.missingShard, want, minterPolicyShardName(gone))
+	if want == 0 || s.withheld != want || s.missing != want || len(s.missingShards) != 1 || s.missingShards[0] != minterPolicyShardName(gone) {
+		t.Fatalf("with hashed shard %d absent, %d withheld, %d missing on %q, want %d on %s", gone, s.withheld, s.missing, s.missingShards, want, minterPolicyShardName(gone))
 	}
 	// The status names the missing ConfigMap, not a size limit no shard is past.
 	if msg := minterPolicyShardMissingMessage(s); !strings.Contains(msg, minterPolicyShardName(gone)+",") || !strings.Contains(msg, fmt.Sprintf("%d of the %d", want, len(held)+len(added))) {
@@ -697,12 +697,15 @@ func TestTheMinterDegradedReasonNamesTheRealCause(t *testing.T) {
 		has    []string
 	}{
 		{minterPolicyPlan{repositories: 100}, "", nil},
-		{minterPolicyPlan{repositories: 100, withheld: 5, missing: 5, missingShard: missing}, conditionReasonMinterPolicyShardMissing,
-			[]string{missing + ",", "5 of the 100"}},
-		{minterPolicyPlan{repositories: 100, withheld: 7, missing: 5, missingShard: missing, name: minterPolicyShardName(2)}, conditionReasonMinterPolicyOverLimit,
+		{minterPolicyPlan{repositories: 100, withheld: 5, missing: 5, missingShards: []string{missing}}, conditionReasonMinterPolicyShardMissing,
+			[]string{"ConfigMap " + missing + ", a hashed minter policy shard the minter reads, does not exist", "5 of the 100"}},
+		// More than one shard gone: each is named, and the count is theirs together.
+		{minterPolicyPlan{repositories: 100, withheld: 9, missing: 9, missingShards: []string{minterPolicyShardName(1), missing}}, conditionReasonMinterPolicyShardMissing,
+			[]string{"ConfigMaps " + minterPolicyShardName(1) + ", " + missing + ", hashed minter policy shards the minter reads, do not exist", "9 of the 100"}},
+		{minterPolicyPlan{repositories: 100, withheld: 7, missing: 5, missingShards: []string{missing}, name: minterPolicyShardName(2)}, conditionReasonMinterPolicyOverLimit,
 			[]string{minterPolicyShardName(2) + " would hold", "; 2 of them have no minter policy", "; 5 more have none because ConfigMap " + missing + " does not exist"}},
-		{minterPolicyPlan{repositories: 100, withheld: 3, missing: 3, missingShard: missing, rewritesHeld: true}, conditionReasonMinterPolicyOverLimit,
-			[]string{"; 0 of them", "keep their current content", "3 more have none"}},
+		{minterPolicyPlan{repositories: 100, withheld: 3, missing: 3, missingShards: []string{missing, minterPolicyShardName(6)}, rewritesHeld: true}, conditionReasonMinterPolicyOverLimit,
+			[]string{"; 0 of them", "keep their current content", "3 more have none because ConfigMaps " + missing + ", " + minterPolicyShardName(6) + " do not exist"}},
 		{minterPolicyPlan{repositories: 100, withheld: 2}, conditionReasonMinterPolicyOverLimit, []string{"; 2 of them"}},
 	}
 	for i, c := range cases {

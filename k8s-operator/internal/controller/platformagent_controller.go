@@ -3453,7 +3453,8 @@ func minterPolicyOverLimitMessage(plan minterPolicyPlan) string {
 	}
 	missing := ""
 	if plan.missing > 0 {
-		missing = fmt.Sprintf("; %d more have none because ConfigMap %s does not exist", plan.missing, plan.missingShard)
+		names, verb := missingShardsPhrase(plan.missingShards)
+		missing = fmt.Sprintf("; %d more have none because %s %s not exist", plan.missing, names, verb)
 	}
 	return fmt.Sprintf("ConfigMap %s would hold %d bytes of data and %d bytes of annotations with its share of the policies for the %d active GitHub repositories, past the API server's limits (%d and %d); "+
 		"%d of them have no minter policy and cannot be minted for until repositories are removed from the lists%s%s",
@@ -3477,8 +3478,22 @@ func minterPolicyDegraded(plan minterPolicyPlan) (string, string) {
 // minterPolicyShardMissingMessage is the Degraded message for
 // MinterPolicyShardMissing: counts and the ConfigMap name only.
 func minterPolicyShardMissingMessage(plan minterPolicyPlan) string {
-	return fmt.Sprintf("ConfigMap %s, a hashed minter policy shard the minter reads, does not exist; %d of the %d active GitHub repositories have no minter policy and cannot be minted for until the chart or the Kustomize manifests (policy-shards.yaml) are applied again",
-		plan.missingShard, plan.missing, plan.repositories)
+	names, verb := missingShardsPhrase(plan.missingShards)
+	what := "a hashed minter policy shard"
+	if len(plan.missingShards) > 1 {
+		what = "hashed minter policy shards"
+	}
+	return fmt.Sprintf("%s, %s the minter reads, %s not exist; %d of the %d active GitHub repositories have no minter policy and cannot be minted for until the chart or the Kustomize manifests (policy-shards.yaml) are applied again",
+		names, what, verb, plan.missing, plan.repositories)
+}
+
+// missingShardsPhrase names the missing hashed shard ConfigMaps, with the
+// verb that agrees: "ConfigMap X", "does", or "ConfigMaps X, Y", "do".
+func missingShardsPhrase(names []string) (string, string) {
+	if len(names) == 1 {
+		return "ConfigMap " + names[0], "does"
+	}
+	return "ConfigMaps " + strings.Join(names, ", "), "do"
 }
 
 // minterPolicyNearLimitMessage is the MinterPolicyNearLimit condition's
@@ -3643,9 +3658,9 @@ type minterPolicyPlan struct {
 	name string
 	// missing is how many of the withheld get no policy because their hashed
 	// shard's ConfigMap does not exist (the chart renders it; the operator
-	// never creates one), and missingShard names the first such ConfigMap.
-	missing      int
-	missingShard string
+	// never creates one), and missingShards names each such ConfigMap, in order.
+	missing       int
+	missingShards []string
 }
 
 // configMapName is the ConfigMap the plan's sizes are for.

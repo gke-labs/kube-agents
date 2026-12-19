@@ -273,9 +273,7 @@ func (p minterShardsPlan) summary() minterPolicyPlan {
 	for n := 1; n <= minterPolicyShardCount; n++ {
 		if p.absent[n] > 0 {
 			out.missing += p.absent[n]
-			if out.missingShard == "" {
-				out.missingShard = minterPolicyShardName(n)
-			}
+			out.missingShards = append(out.missingShards, minterPolicyShardName(n))
 		}
 	}
 	return out
@@ -388,7 +386,7 @@ func logMinterShardsWithheld(ctx context.Context, plan minterShardsPlan) {
 	s := plan.summary()
 	if s.missing > 0 {
 		logf.FromContext(ctx).Info("withholding minter policies: a hashed policy ConfigMap the minter reads does not exist, and the operator never creates one",
-			"configMap", s.missingShard, "repositories", s.repositories, "withheld", s.missing)
+			"configMaps", s.missingShards, "repositories", s.repositories, "withheld", s.missing)
 	}
 	if s.withheld == s.missing && !s.rewritesHeld {
 		return
