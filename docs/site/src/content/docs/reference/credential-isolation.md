@@ -139,7 +139,9 @@ With `spec.integration.teams.inbound` enabled, it names the Teams inbound receiv
 
 The profile role also reaches the version-control routes, and every verb there needs that credential. It may read the managed repository: clone it, and view and list its pull requests and issues. It may also ask what the install can do with a managed repository: its forge, its pinned base branch and the install's write mode. For this role, the broker refuses that question for a repository the install doesn't manage.
 
-It may push a branch and open or update a pull request only when the credential carries the `vcs:proposal-create` permit. The dispatcher grants that permit only to a request that asked for a change through a structured confirm. Even then it opens or updates only a pull request from the install's own branch in that repository, and pushes only to the install's own branch namespace, never onto a branch that carries somebody else's pull request. It may change a pull request's title and description, but never its labels. The managed-repository list bounds both, and no other write is open to it.
+It may push a branch and open or update a pull request only when the credential carries the `vcs:proposal-create` permit. The dispatcher grants that permit only to a request that asked for a change through a structured confirm. A confirm of an agent's offer is one such request: it submits the offer's summary as the request, at the conversation's own target.
+
+Even with that permit, it opens or updates only a pull request from the install's own branch in that repository, and pushes only to the install's own branch namespace, never onto a branch that carries somebody else's pull request. It may change a pull request's title and description, but never its labels. The managed-repository list bounds both, and no other write is open to it.
 
 Within that, a task writes only on what it made itself: a branch it pushed while the name was free, and a pull request it opened. A later task can't continue an earlier task's branch or pull request.
 
