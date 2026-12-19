@@ -3211,6 +3211,107 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
                     self.assertEqual(403, replies[0][0], replies)
         self.assertEqual([], ran, "a write on a schedule's branch reached the forge")
 
+    def test_A3_the_shell_role_publishes_only_under_the_installs_branch_namespace(self) -> None:
+        # The Platform Agent, the shell role, publishes only under the
+        # install's branch namespace. A `publish` whose branch name does not
+        # start with `platform-agent/` is refused under a rule of its own, for
+        # a new branch and for an existing one, with `advance` or without.
+        # Driven through the handler's own dispatch, with the real
+        # VcsBroker.require_agent_branch_namespace, so a dispatch that stops
+        # asking it is red, not only the method. The rule reads the request
+        # alone: the stand-in remote holds some of the names and not the
+        # others, and the answer is the same.
+        cp = h.credential_proxy
+        vb = cp.vcs_broker
+        repo = "acme/infra"
+        on_the_remote = {"release-1.2", "feature/person", "platform-agent/fix"}
+        code = "BRANCH_OUTSIDE_NAMESPACE"
+        self.assertEqual("caller.vcs-branch-namespace", cp.RULE_CALLER_VCS_BRANCH_NAMESPACE)
+        self.assertEqual("platform-agent/", vb.AGENT_BRANCH_PREFIX)
+
+        class Forge:
+            name = "github"
+
+        ran: list = []
+
+        class Vcs(types.SimpleNamespace):
+            # Every other route the table names: none of them is reached.
+            def __getattr__(self, name):
+                return lambda payload: {}
+
+        vcs = Vcs(
+            registry=types.SimpleNamespace(resolve=lambda named: (Forge(), repo)),
+            snapshot_source=lambda named: (named, None),
+            require_agent_branch_namespace=lambda payload: vb.VcsBroker.require_agent_branch_namespace(
+                types.SimpleNamespace(), payload
+            ),
+            # The verb, with what the remote holds for the branch it was given.
+            publish=lambda payload: ran.append((payload["branch"], payload["branch"] in on_the_remote))
+            or {"branch": payload["branch"]},
+        )
+        shell = cp.Principal(workload="w", uid="u", role=cp.CALLER_ROLE_SHELL)
+
+        def publish(branch: object, **more) -> list:
+            body = json.dumps({"repository": f"https://github.com/{repo}", "branch": branch, "target": "main", **more}).encode()
+            handler = cp.CredentialProxyHandler.__new__(cp.CredentialProxyHandler)
+            handler.principal, handler.vcs = shell, vcs
+            handler.headers = email.message.Message()
+            handler.headers["Content-Length"] = str(len(body))
+            handler.rfile = io.BytesIO(body)
+            handler.max_request_bytes = 1 << 20
+            handler._request_slot = lambda klass=None: contextlib.nullcontext()
+            handler._repository_is_permitted = lambda repository, forge: True
+            replies: list = []
+            handler._json = lambda status, payload: replies.append((int(status), payload))
+            handler._dispatch_vcs_post("publish")
+            return replies
+
+        def assert_outside(replies: list, branch: str) -> None:
+            self.assertEqual(403, replies[0][0], replies)
+            self.assertEqual("blocked", replies[0][1]["status"], replies)
+            self.assertEqual(code, replies[0][1]["code"], replies)
+            self.assertEqual(cp.RULE_CALLER_VCS_BRANCH_NAMESPACE, replies[0][1]["rule"], replies)
+            # The text names the branch and tells the caller where to publish.
+            self.assertIn(branch, replies[0][1]["error"])
+            self.assertIn("Publish the change on a branch under platform-agent/", replies[0][1]["error"])
+
+        # The control: under the namespace the verb runs, for a branch that the
+        # remote holds and for a new one, with `advance` and without.
+        self.assertEqual(200, publish("platform-agent/fix")[0][0], "a branch under the namespace must stay publishable")
+        self.assertEqual(200, publish("platform-agent/new-change")[0][0], "a new branch under the namespace must stay publishable")
+        self.assertEqual(200, publish("platform-agent/fix", advance=True)[0][0], "`advance` under the namespace must reach the verb")
+        self.assertEqual(
+            [("platform-agent/fix", True), ("platform-agent/new-change", False), ("platform-agent/fix", True)], ran
+        )
+        del ran[:]
+
+        # A branch that the remote holds, and a new one.
+        existing, new = ("release-1.2", "feature/person"), ("fix/replicas", "feature/new-change")
+        for branch in existing:
+            self.assertIn(branch, on_the_remote)
+        for branch in new:
+            self.assertNotIn(branch, on_the_remote)
+        for branch in existing + new:
+            for advance in (False, True):
+                with self.subTest(branch=branch, on_the_remote=branch in on_the_remote, advance=advance):
+                    assert_outside(publish(branch, advance=advance), branch)
+        # The prefix whole and in its own letter case, at the start of the name.
+        for branch in ("platform-agent", "platform-agentx/fix", "Platform-Agent/fix", "team/platform-agent/fix"):
+            with self.subTest(branch=branch):
+                assert_outside(publish(branch), branch)
+        # The name as the push writes it: `publish` pushes refs/heads/<branch>
+        # with the name as it came.
+        for branch in ("heads/platform-agent/fix", "refs/heads/platform-agent/fix"):
+            with self.subTest(branch=branch):
+                assert_outside(publish(branch), branch)
+        # A branch that the rule cannot read does not reach the verb: the
+        # request error of `publish` itself.
+        for branch in (None, "", 7, "platform-agent/../main"):
+            with self.subTest(unreadable=branch):
+                replies = publish(branch)
+                self.assertEqual(400, replies[0][0], replies)
+        self.assertEqual([], ran, "a publish outside the namespace reached the verb")
+
     def test_A3_the_branch_rule_admits_an_unattended_write_only_under_its_own_streams_prefix(self) -> None:
         # docs/designs/unattended-write-permit.md, row 7: an unattended write
         # reaches a branch under `platform-agent/schedule/<stream>/` and no

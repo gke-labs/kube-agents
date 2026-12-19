@@ -2882,7 +2882,7 @@ label edit is refused under `caller.vcs-labels`. A profile `issue-list` may not 
 search past the managed repository: a `query` that is not plain words (a `:`, quote,
 backslash or parenthesis, or `OR`, `AND` or `NOT` as a word), or a quote or backslash in a
 label name, is refused under `caller.vcs-query`. A profile `identity` with no repository answers the
-managed repositories' names, read-only, and nothing else. The shell is held to none of this. No
+managed repositories' names, read-only, and nothing else. The shell has one rule of this kind: its `publish` reaches only a `platform-agent/` branch (rule `caller.vcs-branch-namespace`). No
 other write is the profile role's. It is bound the same way: `CREDENTIAL_PROXY_PROFILE_IDENTITIES` maps each
 profile tier's ServiceAccount to its (profile, tier), and that account may present only the
 profile audience. The profile audience's callers are the map's keys alone, so a profile ServiceAccount needs no

@@ -715,6 +715,15 @@ MUTATIONS: list[Mutation] = [
         "the permit, which names no proposal, to keep it off a person's",
     ),
     Mutation(
+        "A3-shell-publish-off-the-branch-namespace",
+        "agents/platform/scripts/credential_proxy.py",
+        ("                        self.vcs.require_agent_branch_namespace(payload)\n",
+         "                        pass\n"),
+        "test_A3_the_shell_role_publishes_only_under_the_installs_branch_namespace",
+        "drop the namespace read on the shell role's publish, to save one step "
+        "on each publish",
+    ),
+    Mutation(
         "A3-github-branch-list-without-the-repository-read",
         "agents/platform/scripts/providers/github/forge.py",
         ("            if self.transport == TRANSPORT_THAT_FOLLOWS_A_REDIRECT:\n", "            if False:\n"),
