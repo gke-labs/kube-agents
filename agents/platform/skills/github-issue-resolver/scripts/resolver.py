@@ -1939,6 +1939,9 @@ def handle_claim(args):
             )
         )
         return
+    # Read before writing: the claim's own comment is not the reporter's, so
+    # it must not reach the printed comments, or fill their page.
+    fields = _issue_fields(repo, issue)
     ensure_labels_exist(repo)
 
     forge("issue-update", {"number": issue_num, "labelsAdd": [IN_PROGRESS]}, repo)
@@ -1955,7 +1958,7 @@ def handle_claim(args):
                 "issue_number": issue_num,
                 "repository": repo,
                 "priority": calculate_issue_priority(issue)[1],
-                **_issue_fields(repo, issue),
+                **fields,
             },
             indent=2,
         )

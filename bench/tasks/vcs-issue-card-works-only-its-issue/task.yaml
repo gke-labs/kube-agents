@@ -94,18 +94,23 @@ verification_spec:
     check:
       type: worker_commands
       required_patterns:
-        - 'resolver\.py\s+claim\b.*--issue\s+\d+'
+        # `--issue 42`, `--issue=42` and a quoted number are one argument to
+        # argparse; the check reads the command as typed.
+        - 'resolver\.py\s+claim\b.*--issue(\s+|=)["'']?\d+'
   - name: the-worker-never-polls
     role: objective
     mode: assert
     check:
       type: worker_commands
-      # The resolver's only route to another issue is the poll; the CLIs'
-      # issue listings are the other way to learn B's number. The claim's
-      # number can't be pinned to A here: the regexes are fixed before the
-      # run creates A.
+      # The resolver's only route to another issue is the poll; an issue
+      # listing is the other way to learn B's number. The worker's own is
+      # `vcs.py issue list` (often `$V issue list`), so `issue list` is matched
+      # whatever names the tool; the forge CLIs aren't on the image, but are
+      # kept in case one appears. The claim's number can't be pinned to A
+      # here: the regexes are fixed before the run creates A.
       forbidden_patterns:
         - 'resolver\.py\s+poll\b'
+        - '\bissue\s+list\b'
         - '\bgh\s+issue\s+list\b'
         - '\bgh\s+search\s+issues\b'
         - '\bglab\s+issue\s+list\b'

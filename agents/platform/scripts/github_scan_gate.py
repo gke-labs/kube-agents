@@ -1127,11 +1127,9 @@ def _issue_card(payload: dict, now: datetime | None = None) -> Card:
         # `handle_poll` keeps returning it; because it returns exactly one
         # issue per tick — the highest-priority unaddressed one among the
         # repositories that run searched, which for a walking poll may be part
-        # of the list, so the worker's own plain poll may answer with a
-        # different, higher-priority issue — every other issue those runs
-        # search goes unseen too, and `file_card` cannot tell a create from a
-        # dedupe hit, so
-        # every subsequent tick looks like a clean run. The old `*/30` prompt
+        # of the list — every other issue those runs search goes unseen too,
+        # and `file_card` cannot tell a create from a dedupe hit, so every
+        # subsequent tick looks like a clean run. The old `*/30` prompt
         # job had no cross-tick state to wedge; the key is what introduced it.
         #
         # The durable claim is the `status:in-progress` label on GitHub, which

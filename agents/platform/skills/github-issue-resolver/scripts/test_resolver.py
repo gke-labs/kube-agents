@@ -1257,14 +1257,13 @@ class HandleClaimTest(ResolverTest):
         self.assertEqual(payload["status"], "CLAIMED")
         self.assertEqual(payload["issue_number"], 42)
         self.assertEqual(payload["repository"], "acme/toolkit")
-        # The issue is read before anything is written (#10030); the labels
-        # have to exist before one of them is applied; the claimed issue's
-        # comments are read last, for what is printed.
+        # The issue and its comments are read before anything is written
+        # (#10030); the labels have to exist before one of them is applied.
         self.assertEqual(
             forge.verbs(),
-            ["issue-view"]
+            ["issue-view", "issue-view"]
             + ["label-ensure"] * len(resolver.STATUS_LABELS)
-            + ["issue-update", "issue-comment", "issue-view"],
+            + ["issue-update", "issue-comment"],
         )
         self.assertEqual(
             [p["name"] for p in forge.payloads("label-ensure")],
@@ -1274,6 +1273,22 @@ class HandleClaimTest(ResolverTest):
             forge.one("issue-update")["labelsAdd"], [resolver.IN_PROGRESS]
         )
         self.assertEqual(forge.issues["acme/toolkit"][0]["labels"], [resolver.IN_PROGRESS])
+
+    def test_the_claims_own_comment_is_not_printed_as_the_reporters(self):
+        """Comments are read before the claim's comment is posted, so it neither
+        appears among them nor fills their page."""
+        for name, count in (("one comment", 1), ("one short of a page", resolver.POLL_WINDOW - 1)):
+            with self.subTest(name):
+                forge = FakeForge(issues={"acme/toolkit": [issue(42)]})
+                forge.comments[("acme/toolkit", 42)] = [
+                    {"author": "alice", "created": "2026-07-30T00:00:00Z", "body": f"note {k}"} for k in range(count)
+                ]
+                payload, code = self.claim(forge=forge)
+                self.assertIsNone(code)
+                self.assertEqual(payload["status"], "CLAIMED")
+                self.assertEqual(len(payload["comments"]), count)
+                self.assertFalse(payload["comments_truncated"])
+                self.assertNotIn("Platform Agent Triaging", json.dumps(payload["comments"]))
 
     def test_an_issue_that_is_not_free_is_not_claimed(self):
         """#10030: closed, already claimed, or skip-labelled issues are refused, with nothing written."""
