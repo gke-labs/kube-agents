@@ -827,6 +827,9 @@ type usageClusterRef struct {
 	Name     string
 	Project  string
 	Location string
+	// Up is the series at clusterUpMonitored: the cluster's informer is
+	// delivering events. The ones not up are status.usage.clustersUnmonitored.
+	Up bool
 }
 
 // usageScrapeError is a scrape that produced no body to count, with a kind the
@@ -1212,6 +1215,7 @@ func foldUsageBody(body io.Reader, counters []string, kinds []usageReadingKind) 
 							Name:     usageLabelValue(metric, clusterUpClusterLabel),
 							Project:  usageLabelValue(metric, clusterUpProjectLabel),
 							Location: usageLabelValue(metric, clusterUpLocationLabel),
+							Up:       value == clusterUpMonitored,
 						})
 						continue
 					}

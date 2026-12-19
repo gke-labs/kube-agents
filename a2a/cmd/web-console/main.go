@@ -519,7 +519,10 @@ type server struct {
 	cfg config
 	// identity checks the ingress gateway's login token on a listed host;
 	// nil without webConsole.gateway.identityToken. See identitytoken.go.
-	identity      *tokenVerifier
+	identity *tokenVerifier
+	// door sends turns on the console door (consoledoor.go); nil keeps them
+	// on the agent API door.
+	door          *consoleDoor
 	client        *http.Client
 	createTimeout time.Duration
 
@@ -542,6 +545,9 @@ type server struct {
 	// service account token. environment caches the last read.
 	kube        *kubeClient
 	environment environmentCache
+	// watcher caches the event watcher's reading off the PlatformAgent for
+	// the scope page on the A2A gateway (watcher_reading.go, #10224).
+	watcher watcherCache
 
 	// githubClient reads the GitHub releases API for /api/release with its
 	// own deadline; releaseInfo caches the last answer for an hour.
@@ -718,20 +724,34 @@ type statusResponse struct {
 	ChatPlatform string         `json:"chat_platform,omitempty"`
 	SignOutURL   string         `json:"sign_out_url,omitempty"`
 	Agent        upstreamStatus `json:"agent"`
+	// Door is where this console sends its turns: "gateway" with
+	// webConsole.gatewayTurns on (the A2A gateway's console door), else
+	// "agent-api". The page reads it to say what it is talking to.
+	Door string `json:"door"`
 }
+
+const (
+	doorGateway  = "gateway"
+	doorAgentAPI = "agent-api"
+)
 
 func (s *server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), probeTimeout)
 	defer cancel()
 	agent := upstreamStatus{}
-	resp, err := s.hermes(ctx, http.MethodGet, "/health", nil)
-	switch {
-	case err != nil:
-		agent.Detail = "agent gateway unreachable: " + err.Error()
-	default:
-		drainAndClose(resp)
-		agent.Healthy = resp.StatusCode == http.StatusOK
-		agent.Detail = fmt.Sprintf("agent gateway answered HTTP %d", resp.StatusCode)
+	if s.door != nil {
+		// On the A2A gateway: the bus connection and a ping (#9348).
+		agent = s.gatewayHealth(ctx)
+	} else {
+		resp, err := s.hermes(ctx, http.MethodGet, "/health", nil)
+		switch {
+		case err != nil:
+			agent.Detail = "agent gateway unreachable: " + err.Error()
+		default:
+			drainAndClose(resp)
+			agent.Healthy = resp.StatusCode == http.StatusOK
+			agent.Detail = fmt.Sprintf("agent gateway answered HTTP %d", resp.StatusCode)
+		}
 	}
 	writeJSON(w, http.StatusOK, statusResponse{
 		Cluster:      s.cfg.ClusterName,
@@ -740,7 +760,16 @@ func (s *server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		ChatPlatform: s.cfg.ChatPlatform,
 		SignOutURL:   s.cfg.SignOutURL,
 		Agent:        agent,
+		Door:         s.doorName(),
 	})
+}
+
+// doorName is the status's door: the gateway's when the console door is on.
+func (s *server) doorName() string {
+	if s.door != nil {
+		return doorGateway
+	}
+	return doorAgentAPI
 }
 
 // recentSession is the subset of a Hermes session row the page shows.
@@ -1006,6 +1035,10 @@ func (s *server) handleChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer s.release(sid)
+	if s.door != nil && !agentSession {
+		s.doorTurn(w, r, sid, msg)
+		return
+	}
 
 	created := false
 	beforeID, exists := s.latestMessageID(r.Context(), sid)
@@ -1627,6 +1660,10 @@ func main() {
 		}
 		go s.identity.warm(context.Background())
 	}
+	if s.door, err = newConsoleDoorFromEnv(); err != nil {
+		log.Fatalf(logPrefix+"refusing to start: %v", err)
+	}
+	defer s.door.close()
 
 	srv := &http.Server{
 		Addr:              ":" + cfg.ListenPort,

@@ -190,11 +190,11 @@ func TestDataVolume_SmallMovesDoNotWrite(t *testing.T) {
 	h := dataVolumeHarness(t, usageTestAgent(usageClock(0).Add(-time.Hour)))
 	h.stub.setDataVolume(gatewayAddr(), testVolume, testVolume/2)
 	h.poll(5)
-	before := h.patches
+	before := h.writes()
 	h.stub.setDataVolume(gatewayAddr(), testVolume, testVolume/2-testPercent/2)
 	h.poll(10)
-	if h.patches != before {
-		t.Fatalf("half a percent wrote the status: %d patches, want %d", h.patches, before)
+	if h.writes() != before {
+		t.Fatalf("half a percent wrote the status: %d writes, want %d", h.writes(), before)
 	}
 	if got := *h.agent().Status.StorageStatus.FreeBytes; got != testVolume/2 {
 		t.Fatalf("freeBytes = %d, want the earlier %d", got, testVolume/2)
@@ -287,7 +287,7 @@ func TestDataVolume_APruningCRDIsProbedNotRewrittenEveryPoll(t *testing.T) {
 	h.pruningStorage = true
 	h.stub.setDataVolume(gatewayAddr(), testVolume, freeAt(50))
 	h.poll(5)
-	after := h.patches
+	after := h.writes()
 	if c := meta.FindStatusCondition(h.agent().Status.Conditions, dataVolumeNearlyFullCondition); c == nil || c.Status != metav1.ConditionFalse {
 		t.Fatalf("the condition did not land under a pruning CRD: %+v", c)
 	} else if !strings.Contains(c.Message, dataVolumeSeries) || !strings.Contains(c.Message, "where the installed CRD has them") {
@@ -297,16 +297,16 @@ func TestDataVolume_APruningCRDIsProbedNotRewrittenEveryPoll(t *testing.T) {
 	// Inside the reprobe interval an unchanged reading does not rewrite the
 	// pruned byte fields.
 	h.poll(6)
-	if h.patches != after {
-		t.Fatalf("rewritten inside the reprobe interval: %d patches, want %d", h.patches, after)
+	if h.writes() != after {
+		t.Fatalf("rewritten inside the reprobe interval: %d writes, want %d", h.writes(), after)
 	}
 	// Still inside the interval the volume crosses 95%: one patch carries the
 	// condition.
 	h.stub.setDataVolume(gatewayAddr(), testVolume, freeAt(95))
 	h.poll(7)
 	got := h.agent()
-	if h.patches != after+1 {
-		t.Fatalf("%d patches after crossing 95%% inside the reprobe interval, want %d", h.patches, after+1)
+	if h.writes() != after+1 {
+		t.Fatalf("%d writes after crossing 95%% inside the reprobe interval, want %d", h.writes(), after+1)
 	}
 	if !meta.IsStatusConditionTrue(got.Status.Conditions, dataVolumeNearlyFullCondition) {
 		t.Fatal("the condition stopped landing while the byte fields were pruned")

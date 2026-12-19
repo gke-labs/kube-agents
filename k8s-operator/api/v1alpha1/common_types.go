@@ -4245,6 +4245,41 @@ type AgentUsageStatus struct {
 	// +optional
 	ClustersMonitored *int64 `json:"clustersMonitored,omitempty"`
 
+	// ClustersUnmonitored names the clusters ClustersRegistered counts and
+	// ClustersMonitored doesn't: the k8s_event_watcher_cluster_up series below
+	// 1, by the labels the watcher gives them. Sorted by project, location and
+	// name, at most MaxClustersUnmonitoredListed; ClustersUnmonitoredMore
+	// counts the rest, so the list and More always add up to
+	// ClustersRegistered minus ClustersMonitored from the same reading. A
+	// series whose labels don't fit UsageClusterRef is counted in More, never
+	// written. Derived on every poll from the same gateway replica as the two
+	// gauges and absent on the same terms, and also absent when none are
+	// down (an empty list is omitted). Read it only with a current
+	// ClustersUnmonitoredObservedAt: an operator from before these fields
+	// leaves them as they stood (its status patch doesn't name them), and only
+	// the stamp going stale says so.
+	// +optional
+	// +listType=atomic
+	// +kubebuilder:validation:MaxItems=20
+	ClustersUnmonitored []UsageClusterRef `json:"clustersUnmonitored,omitempty"`
+
+	// ClustersUnmonitoredMore counts the unmonitored clusters past
+	// ClustersUnmonitored's bound, and those whose labels it couldn't hold;
+	// absent when there are none.
+	// +optional
+	// +kubebuilder:validation:Minimum=0
+	ClustersUnmonitoredMore *int64 `json:"clustersUnmonitoredMore,omitempty"`
+
+	// ClustersUnmonitoredObservedAt is the poll that wrote ClustersUnmonitored
+	// and ClustersUnmonitoredMore, rewritten on every poll with a current
+	// reading even when the list is unchanged. A reader treats the list as
+	// current only while this is recent (a few poll intervals); an older
+	// operator never rewrites it, so after a rollback the list reads as stale
+	// rather than as the clusters down now. A write that changes nothing but
+	// this stamp doesn't enqueue a reconcile.
+	// +optional
+	ClustersUnmonitoredObservedAt *metav1.Time `json:"clustersUnmonitoredObservedAt,omitempty"`
+
 	// ActiveInterfaces lists the communication channels the spec enables, sorted:
 	// "dashboard" unless spec.harness.hermes.dashboardEnabled is false, and
 	// "googlechat", "slack" and "teams" for each spec.integration entry whose
@@ -4580,4 +4615,32 @@ type TierIdentityStatus struct {
 	// it reports it.
 	// +optional
 	LastProbeTime *metav1.Time `json:"lastProbeTime,omitempty"`
+}
+
+// MaxClustersUnmonitoredListed bounds AgentUsageStatus.ClustersUnmonitored.
+// Twenty names is what a person reads in one line of the console's watcher
+// block and acts on; a larger fleet with more clusters down at once has a
+// wider problem than which ones, and ClustersUnmonitoredMore counts the
+// rest. It also keeps the status small: at the field limits below, twenty
+// entries are under 4 KiB. The list's MaxItems marker carries the same value
+// (a test ties the two).
+const MaxClustersUnmonitoredListed = 20
+
+// UsageClusterRef is one cluster as the event watcher's cluster_up series
+// labels it: its project, location and name as its profile's identity names
+// them. The watcher's directly reached cluster carries an empty project and
+// location until its profile is absorbed.
+type UsageClusterRef struct {
+	// +optional
+	// +kubebuilder:validation:MaxLength=30
+	// +kubebuilder:validation:Pattern=`^([a-z][-a-z0-9]{4,28}[a-z0-9])?$`
+	Project string `json:"project,omitempty"`
+	// +optional
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^[a-z0-9-]*$`
+	Location string `json:"location,omitempty"`
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
+	Cluster string `json:"cluster"`
 }

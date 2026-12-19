@@ -304,12 +304,13 @@ func TestForgeConnection_ConditionFollowsTheBroker(t *testing.T) {
 		t.Fatalf("observedGeneration %d, want the CR's %d", cond.ObservedGeneration, h.agent().Generation)
 	}
 	// A state that holds is written once: the next poll, with nothing else
-	// moving, patches nothing.
-	version, patches := h.agent().ResourceVersion, h.patches
+	// moving, writes nothing but the unmonitored list's per-poll stamp
+	// (#10285), and the condition is untouched.
+	written, patches := *cond, h.writes()
 	h.poll(15)
-	if h.patches != patches || h.agent().ResourceVersion != version {
-		t.Fatalf("a state that holds was written again: %d patches after %d, resourceVersion %s after %s",
-			h.patches, patches, h.agent().ResourceVersion, version)
+	if again := forgeConditionOf(h); h.writes() != patches || again == nil || *again != written {
+		t.Fatalf("a state that holds was written again: %d writes after %d, condition %+v after %+v",
+			h.writes(), patches, again, written)
 	}
 	h.stub.setForges(brokerAddr(), failingForge("github", map[string]int64{vcsConnectionOk: 1, vcsConnectionUnauthorized: 1}))
 	h.poll(20)

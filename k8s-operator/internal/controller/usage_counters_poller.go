@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"math"
 	"net"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -45,6 +46,10 @@ const (
 	// usageNewerFieldGauges names the two cluster gauges' shared pruning
 	// record: they arrived in one release and a CRD serves both or neither.
 	usageNewerFieldGauges = "clustersRegistered and clustersMonitored"
+	// usageNewerFieldUnmonitored names the unmonitored-clusters list's
+	// pruning record: the list, its More count and its stamp arrived in one
+	// release (#10285), and a CRD serves all three or none.
+	usageNewerFieldUnmonitored = "clustersUnmonitored, clustersUnmonitoredMore and clustersUnmonitoredObservedAt"
 	// usageNewerFieldReadings names the six proposal readings' shared pruning
 	// record: they arrived in one release, the two kept fields changing from
 	// counters to readings, and a CRD serves all six or none of the four new.
@@ -721,22 +726,29 @@ func (p *UsageCounterPoller) pollAgent(ctx context.Context, cached *agentv1alpha
 // and an absent field says so where a held one would read as current; the
 // watcher may be down, its pod not running, or merely unreachable, and the
 // CR's events and the pod's state say which. known true with a reading is the
-// largest of each gauge across the gateway replicas read, because every
-// replica's watcher builds the same fleet and one mid-startup reports fewer; a
-// zero is a reading, and is written as one.
+// one replica's reading, the one with the most clusters registered (ties to
+// the most monitored, then to the pod name that sorts first), because every replica's watcher builds the same fleet
+// and one mid-startup reports fewer. One replica's, whole, rather than the
+// largest of each gauge across replicas: the unmonitored list comes from the
+// same reading, so the list and the gauges always add up (#10285). A zero is a
+// reading, and is written as one.
 func usageClusterGaugesForPoll(agent *agentv1alpha1.PlatformAgent, scraped []usageScrapedPod, watcherDown bool) (reading *usageClusterGauges, known bool) {
 	if !eventWatcherEnabled(agent) || watcherDown {
 		return nil, true
 	}
+	var readingFrom string
 	for _, s := range scraped {
 		if s.Clusters == nil {
 			continue
 		}
-		if reading == nil {
-			reading = &usageClusterGauges{}
+		// A full tie goes to the replica whose pod name sorts first, so two
+		// replicas that disagree on which cluster is down don't swap the list
+		// on every poll.
+		if reading == nil || s.Clusters.Registered > reading.Registered ||
+			(s.Clusters.Registered == reading.Registered && (s.Clusters.Monitored > reading.Monitored ||
+				(s.Clusters.Monitored == reading.Monitored && s.Name < readingFrom))) {
+			reading, readingFrom = s.Clusters, s.Name
 		}
-		reading.Registered = max(reading.Registered, s.Clusters.Registered)
-		reading.Monitored = max(reading.Monitored, s.Clusters.Monitored)
 	}
 	return reading, reading != nil
 }
@@ -941,6 +953,67 @@ func usageGaugeFields(reading *usageClusterGauges) (registered, monitored *int64
 		return nil, nil
 	}
 	return ptr.To(reading.Registered), ptr.To(reading.Monitored)
+}
+
+// usageUnmonitoredFields is the reading's unmonitored clusters as
+// status.usage writes them: the refs not up, sorted by project, location and
+// name, the first MaxClustersUnmonitoredListed that fit UsageClusterRef, and a
+// count of the rest (past the bound, or with labels the type can't hold), so
+// the two add up to Registered minus Monitored. Nil, nil with no reading; an
+// empty list and no count with none down.
+func usageUnmonitoredFields(reading *usageClusterGauges) ([]agentv1alpha1.UsageClusterRef, *int64) {
+	if reading == nil {
+		return nil, nil
+	}
+	var down []agentv1alpha1.UsageClusterRef
+	var more int64
+	for _, r := range reading.Refs {
+		if r.Up {
+			continue
+		}
+		ref := agentv1alpha1.UsageClusterRef{Project: r.Project, Location: r.Location, Cluster: r.Name}
+		if !usageClusterRefFits(ref) {
+			more++
+			continue
+		}
+		down = append(down, ref)
+	}
+	sort.Slice(down, func(i, j int) bool {
+		a, b := down[i], down[j]
+		if a.Project != b.Project {
+			return a.Project < b.Project
+		}
+		if a.Location != b.Location {
+			return a.Location < b.Location
+		}
+		return a.Cluster < b.Cluster
+	})
+	if len(down) > agentv1alpha1.MaxClustersUnmonitoredListed {
+		more += int64(len(down) - agentv1alpha1.MaxClustersUnmonitoredListed)
+		down = down[:agentv1alpha1.MaxClustersUnmonitoredListed]
+	}
+	if down == nil {
+		down = []agentv1alpha1.UsageClusterRef{}
+	}
+	if more == 0 {
+		return down, nil
+	}
+	return down, ptr.To(more)
+}
+
+// The UsageClusterRef field rules the CRD enforces, checked before writing so
+// one peer label that doesn't fit is counted rather than failing the whole
+// status patch.
+var (
+	usageRefProjectPattern  = regexp.MustCompile(`^([a-z][-a-z0-9]{4,28}[a-z0-9])?$`)
+	usageRefLocationPattern = regexp.MustCompile(`^[a-z0-9-]*$`)
+	usageRefClusterPattern  = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`)
+)
+
+func usageClusterRefFits(r agentv1alpha1.UsageClusterRef) bool {
+	return len(r.Project) <= 30 && usageRefProjectPattern.MatchString(r.Project) &&
+		len(r.Location) <= 63 && usageRefLocationPattern.MatchString(r.Location) &&
+		len(r.Cluster) >= 1 && len(r.Cluster) <= 63 && usageRefClusterPattern.MatchString(r.Cluster)
 }
 
 func usageGaugeEqual(a, b *int64) bool {
@@ -1539,6 +1612,7 @@ func (p *UsageCounterPoller) projectStatus(ctx context.Context, agent *agentv1al
 	blocked := doc.Totals[usageCounterToolExecutionsBlocked]
 	usage := &agent.Status.Usage
 	wantRegistered, wantMonitored := usageGaugeFields(gauges)
+	wantUnmonitored, wantUnmonitoredMore := usageUnmonitoredFields(gauges)
 	// The first-schema counters are in every served CRD that has status.usage;
 	// the gauges, the chat counter, the blocked counter, the failures
 	// counter, the errored counter, the background-tasks counter, the four
@@ -1548,6 +1622,7 @@ func (p *UsageCounterPoller) projectStatus(ctx context.Context, agent *agentv1al
 	// a difference in one of them alone waits while that field's record is
 	// fresh rather than re-patching every poll, and the others keep landing.
 	gaugesPruned := p.newerFieldPruned(agent, usageNewerFieldGauges)
+	unmonitoredPruned := p.newerFieldPruned(agent, usageNewerFieldUnmonitored)
 	readingRecordPruned := map[string]bool{
 		usageNewerFieldReadings:          p.newerFieldPruned(agent, usageNewerFieldReadings),
 		usageNewerFieldPeople:            p.newerFieldPruned(agent, usageNewerFieldPeople),
@@ -1571,6 +1646,13 @@ func (p *UsageCounterPoller) projectStatus(ctx context.Context, agent *agentv1al
 	humanBehind := !humanPruned && doc.LastHumanMoved != nil && (usage.LastHumanActiveTime == nil || !usage.LastHumanActiveTime.Equal(doc.LastHumanMoved))
 	gaugesMoved := gaugesKnown && !gaugesPruned &&
 		(!usageGaugeEqual(usage.ClustersRegistered, wantRegistered) || !usageGaugeEqual(usage.ClustersMonitored, wantMonitored))
+	// The unmonitored list is written on every poll with a current reading:
+	// its stamp is how a reader tells it from the list an older operator left
+	// behind, so a poll with nothing else to write still writes the stamp
+	// (ignoreUsageStampOnlyUpdates keeps that write from costing a
+	// reconcile). With no current reading it's cleared, once.
+	unmonitoredMoved := gaugesKnown && !unmonitoredPruned &&
+		(gauges != nil || usage.ClustersUnmonitored != nil || usage.ClustersUnmonitoredMore != nil || usage.ClustersUnmonitoredObservedAt != nil)
 	readingsMoved := false
 	for _, spec := range usageReadingSpecs {
 		if field := usageReadingStatusField(usage, spec.field); field != nil && readingsKnown[spec.reading] && !readingRecordPruned[usageReadingRecord(spec.reading)] && !usageGaugeEqual(*field, readings[spec.field]) {
@@ -1587,7 +1669,7 @@ func (p *UsageCounterPoller) projectStatus(ctx context.Context, agent *agentv1al
 	// sessionsTotal is in the first schema beside the first three counters
 	// (every CRD with status.usage has carried it), so it has no record of
 	// its own: a served CRD prunes it only with status.usage whole.
-	behind := usage.ToolExecutionsTotal < tool || usage.EventsIngestedTotal < events || usage.RemediationsProposedTotal < proposed || usage.SessionsTotal < sessions || newerBehind || gaugesMoved || humanBehind ||
+	behind := usage.ToolExecutionsTotal < tool || usage.EventsIngestedTotal < events || usage.RemediationsProposedTotal < proposed || usage.SessionsTotal < sessions || newerBehind || gaugesMoved || unmonitoredMoved || humanBehind ||
 		(doc.LastMoved != nil && (usage.LastActiveTime == nil || !usage.LastActiveTime.Equal(doc.LastMoved)))
 	if !behind || p.r.usageStatusPruned(agent) {
 		return nil
@@ -1628,6 +1710,14 @@ func (p *UsageCounterPoller) projectStatus(ctx context.Context, agent *agentv1al
 		usage.ClustersRegistered = wantRegistered
 		usage.ClustersMonitored = wantMonitored
 	}
+	// Written only while unpruned, so a patch for another field doesn't carry
+	// them and refresh a fresh record.
+	if gaugesKnown && !unmonitoredPruned {
+		usage.ClustersUnmonitored, usage.ClustersUnmonitoredMore, usage.ClustersUnmonitoredObservedAt = wantUnmonitored, wantUnmonitoredMore, nil
+		if gauges != nil {
+			usage.ClustersUnmonitoredObservedAt = &metav1.Time{Time: p.now().Truncate(time.Second)}
+		}
+	}
 	// Written only while unpruned, as chatSessionsTotal is, so a patch for
 	// another field does not carry it and refresh a fresh record.
 	if topToolsKnown && !topToolsPruned {
@@ -1667,6 +1757,9 @@ func (p *UsageCounterPoller) projectStatus(ctx context.Context, agent *agentv1al
 	}
 	if gauges != nil {
 		p.noteNewerFieldEcho(ctx, agent, usageNewerFieldGauges, usageGaugeEqual(agent.Status.Usage.ClustersRegistered, wantRegistered) && usageGaugeEqual(agent.Status.Usage.ClustersMonitored, wantMonitored))
+		if !unmonitoredPruned {
+			p.noteNewerFieldEcho(ctx, agent, usageNewerFieldUnmonitored, agent.Status.Usage.ClustersUnmonitoredObservedAt != nil)
+		}
 	}
 	for _, record := range []string{usageNewerFieldReadings, usageNewerFieldPeople, usageNewerFieldOrigins, usageNewerFieldStockoutProposals} {
 		if len(written[record]) == 0 {

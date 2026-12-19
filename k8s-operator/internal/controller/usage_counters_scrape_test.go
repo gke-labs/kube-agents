@@ -224,8 +224,9 @@ func TestPodUsageSource_CountsTheWatchersClusterGauge(t *testing.T) {
 		t.Fatalf("clusters = %+v, want 3 registered and 2 monitored", reading.Clusters)
 	}
 	// The series' labels ride along as the triples, in body order, for the
-	// ScopeUndeclared condition.
-	wantRefs := []usageClusterRef{{Name: "a", Project: "p", Location: "l"}, {Name: "b", Project: "p", Location: "l"}, {Name: "c", Project: "p", Location: "l2"}}
+	// ScopeUndeclared condition, each with whether it's up, for the
+	// unmonitored list (#10285).
+	wantRefs := []usageClusterRef{{Name: "a", Project: "p", Location: "l", Up: true}, {Name: "b", Project: "p", Location: "l"}, {Name: "c", Project: "p", Location: "l2", Up: true}}
 	if !slices.Equal(reading.Clusters.Refs, wantRefs) {
 		t.Fatalf("cluster refs = %+v, want %+v", reading.Clusters.Refs, wantRefs)
 	}

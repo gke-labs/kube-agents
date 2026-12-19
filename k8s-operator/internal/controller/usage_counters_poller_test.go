@@ -513,6 +513,24 @@ const usageTestStockoutNulls = `"stockoutProposalsAuthored":null,"stockoutPropos
 // deletions.
 const usageTestInferenceNulls = `"inputTokensTotal":null,"outputTokensTotal":null,"spendMicrosUSDTotal":null`
 
+// usageTestStampOnlyPatch reports whether a status merge patch carries only
+// status.usage.clustersUnmonitoredObservedAt: the per-poll stamp (#10285).
+func usageTestStampOnlyPatch(patch []byte) bool {
+	var p map[string]any
+	if json.Unmarshal(patch, &p) != nil || len(p) != 1 {
+		return false
+	}
+	status, _ := p["status"].(map[string]any)
+	usage, _ := status["usage"].(map[string]any)
+	_, stamped := usage["clustersUnmonitoredObservedAt"]
+	return len(status) == 1 && len(usage) == 1 && stamped
+}
+
+// usageTestUnmonitoredNulls strips the unmonitored-clusters fields (#10285),
+// the newest in status.usage: a CRD at any previous schema, whichever field
+// it lacks, lacks these too, so every pruning flag strips them.
+const usageTestUnmonitoredNulls = `"clustersUnmonitored":null,"clustersUnmonitoredMore":null,"clustersUnmonitoredObservedAt":null`
+
 // usageHarness is a poller over a fake client, with the writes it makes
 // counted.
 type usageHarness struct {
@@ -572,6 +590,13 @@ type usageHarness struct {
 	pruningStockout bool
 	// pruningInference is a CRD serving all but the three inference totals.
 	pruningInference bool
+	// pruningUnmonitored serves a CRD with every status.usage field but the
+	// unmonitored-clusters list (#10285), the one just before it.
+	pruningUnmonitored bool
+	// stampOnlyPatches counts the status patches that carried only the
+	// unmonitored list's per-poll stamp (#10285), so a test about another
+	// write can count h.patches less these.
+	stampOnlyPatches int
 	// pruningStorage makes the fake behave like a served CRD from before
 	// status.storageStatus carried its byte fields.
 	pruningStorage bool
@@ -589,13 +614,16 @@ func newUsageHarness(t *testing.T, agent *agentv1alpha1.PlatformAgent, objs ...c
 					h.t.Fatalf("serializing status patch: %v", dataErr)
 				}
 				h.lastPatch = data
+				if usageTestStampOnlyPatch(data) {
+					h.stampOnlyPatches++
+				}
 			}
 			err := c.SubResource(subResourceName).Patch(ctx, obj, patch, opts...)
 			// A pruning CRD drops the fields from what is stored as well as from
 			// the echo, so the store is stripped with a second patch the poller
 			// never sees, and the echo the poller reads is stripped the same way.
 			pa, isAgent := obj.(*agentv1alpha1.PlatformAgent)
-			if err == nil && isAgent && (h.pruning || h.pruningGauges || h.pruningReadings || h.pruningChat || h.pruningBlocked || h.pruningFailures || h.pruningHuman || h.pruningErrored || h.pruningBackground || h.pruningFeedback || h.pruningPositive || h.pruningAutonomous || h.pruningChatSessions || h.pruningPeople || h.pruningTopTools || h.pruningOrigins || h.pruningStockout || h.pruningInference) {
+			if err == nil && isAgent && (h.pruning || h.pruningGauges || h.pruningReadings || h.pruningChat || h.pruningBlocked || h.pruningFailures || h.pruningHuman || h.pruningErrored || h.pruningBackground || h.pruningFeedback || h.pruningPositive || h.pruningAutonomous || h.pruningChatSessions || h.pruningPeople || h.pruningTopTools || h.pruningOrigins || h.pruningStockout || h.pruningInference || h.pruningUnmonitored) {
 				strip := `{"status":{"usage":{"clustersRegistered":null,"clustersMonitored":null,` + usageTestReadingsNulls + `,"chatMessagesInboundTotal":null,"toolExecutionsBlockedTotal":null,"brokerFailuresTotal":null,"lastHumanActiveTime":null,"chatTurnsErroredTotal":null,"backgroundTasksGaveUpTotal":null,"negativeFeedbackTotal":null,"positiveFeedbackTotal":null,"autonomousNegativeFeedbackTotal":null,"autonomousPositiveFeedbackTotal":null,"chatSessionsTotal":null,"topTools":null,` + usageTestPeopleNulls + `,` + usageTestOriginsNulls + `,` + usageTestStockoutNulls + `,` + usageTestInferenceNulls + `}}}`
 				if h.pruningReadings {
 					strip = `{"status":{"usage":{` + usageTestReadingsNulls + `}}}`
@@ -645,6 +673,10 @@ func newUsageHarness(t *testing.T, agent *agentv1alpha1.PlatformAgent, objs ...c
 				if h.pruningInference {
 					strip = `{"status":{"usage":{` + usageTestInferenceNulls + `}}}`
 				}
+				strip = strings.Replace(strip, "}}}", ","+usageTestUnmonitoredNulls+"}}}", 1)
+				if h.pruningUnmonitored {
+					strip = `{"status":{"usage":{` + usageTestUnmonitoredNulls + `}}}`
+				}
 				if h.pruning {
 					strip = `{"status":{"usage":null}}`
 				}
@@ -657,6 +689,11 @@ func newUsageHarness(t *testing.T, agent *agentv1alpha1.PlatformAgent, objs ...c
 			if isAgent && h.pruningGauges {
 				pa.Status.Usage.ClustersRegistered = nil
 				pa.Status.Usage.ClustersMonitored = nil
+			}
+			if isAgent && (h.pruningGauges || h.pruningReadings || h.pruningChat || h.pruningBlocked || h.pruningFailures || h.pruningHuman || h.pruningErrored || h.pruningBackground || h.pruningFeedback || h.pruningPositive || h.pruningAutonomous || h.pruningChatSessions || h.pruningPeople || h.pruningTopTools || h.pruningOrigins || h.pruningStockout || h.pruningInference || h.pruningUnmonitored) {
+				pa.Status.Usage.ClustersUnmonitored = nil
+				pa.Status.Usage.ClustersUnmonitoredMore = nil
+				pa.Status.Usage.ClustersUnmonitoredObservedAt = nil
 			}
 			if isAgent && (h.pruningGauges || h.pruningReadings) {
 				pa.Status.Usage.RemediationsMergedTotal = nil
@@ -2320,7 +2357,7 @@ func TestUsagePoller_AChatServingCRDWithoutTheBlockedCounterKeepsTheOthersFlowin
 	defer mu.Unlock()
 	named := 0
 	for _, l := range lines {
-		if strings.Contains(l, "does not serve a status field") {
+		if strings.Contains(l, "does not serve a status field") && !strings.Contains(l, usageNewerFieldUnmonitored) {
 			named++
 			if !strings.Contains(l, `"field"="toolExecutionsBlockedTotal"`) {
 				t.Fatalf("the log named the wrong field: %s", l)
@@ -3203,23 +3240,24 @@ func TestUsagePoller_ClusterGaugesFollowTheWatchersReading(t *testing.T) {
 		t.Fatalf("a gauge change moved lastActiveTime: %v", status.LastActiveTime)
 	}
 
-	// Unchanged: no write.
+	// Unchanged: nothing but the unmonitored list's stamp, which every poll
+	// with a current reading rewrites (#10285).
 	h.poll(15)
-	if h.patches != 3 {
-		t.Fatalf("an unchanged reading wrote the status: %d patches", h.patches)
+	if h.patches != 4 || !usageTestStampOnlyPatch(h.lastPatch) {
+		t.Fatalf("an unchanged reading wrote the status: %d patches, the last %s; want one carrying only the stamp", h.patches, h.lastPatch)
 	}
 
 	// The listener cannot be read once: the fields keep their last reading.
 	h.stub.fail(gatewayAddr(), usageScrapeKindRefused)
 	h.poll(20)
-	if status := h.status(); h.patches != 3 || gaugeValue(status.ClustersRegistered) != 3 || gaugeValue(status.ClustersMonitored) != 2 {
+	if status := h.status(); h.patches != 4 || gaugeValue(status.ClustersRegistered) != 3 || gaugeValue(status.ClustersMonitored) != 2 {
 		t.Fatalf("a failed scrape changed the gauges: %d patches, status %+v", h.patches, status)
 	}
 	// A second poll in a row with no gateway reading: the operator has no
 	// current reading, so both are cleared rather than held.
 	h.poll(25)
-	if status := h.status(); h.patches != 4 || status.ClustersRegistered != nil || status.ClustersMonitored != nil {
-		t.Fatalf("a standing watcher failure left the gauges: %d patches, status %+v", h.patches, status)
+	if status := h.status(); h.patches != 5 || status.ClustersRegistered != nil || status.ClustersMonitored != nil || status.ClustersUnmonitoredObservedAt != nil {
+		t.Fatalf("a standing watcher failure left the gauges or the list's stamp: %d patches, status %+v", h.patches, status)
 	}
 
 	// The watcher is back, with a cluster gone from its fleet.
@@ -3417,7 +3455,7 @@ func TestUsagePoller_AGaugeServingCRDWithoutTheReadingsKeepsTheGaugesFlowing(t *
 	defer mu.Unlock()
 	named := 0
 	for _, l := range lines {
-		if strings.Contains(l, "does not serve a status field") {
+		if strings.Contains(l, "does not serve a status field") && !strings.Contains(l, usageNewerFieldUnmonitored) {
 			named++
 			if !strings.Contains(l, `"field"="`+usageNewerFieldReadings+`"`) || strings.Contains(l, "clustersRegistered") {
 				t.Fatalf("the log named the wrong field: %s", l)
@@ -3485,7 +3523,7 @@ func TestUsagePoller_AReadingsServingCRDWithoutTheChatCounterKeepsTheOthersFlowi
 	defer mu.Unlock()
 	named := 0
 	for _, l := range lines {
-		if strings.Contains(l, "does not serve a status field") {
+		if strings.Contains(l, "does not serve a status field") && !strings.Contains(l, usageNewerFieldUnmonitored) {
 			named++
 			if !strings.Contains(l, `"field"="chatMessagesInboundTotal"`) {
 				t.Fatalf("the log named the wrong field: %s", l)
@@ -5293,8 +5331,8 @@ func TestUsagePoller_WatcherRestartDuringStartupHoldsThenRecoversOrClearsAtStrea
 	h.stub.setClusterRefs(gatewayAddr(), scopeTestHost, scopeTestNeighbourA)
 	h.stub.setDataVolume(gatewayAddr(), totalBytes, freeBytes)
 	h.poll(15)
-	if h.patches != patchesBeforeRestart {
-		t.Fatalf("recovery poll wrote %d unexpected status patch(es)", h.patches-patchesBeforeRestart)
+	if h.patches != patchesBeforeRestart+1 || !usageTestStampOnlyPatch(h.lastPatch) {
+		t.Fatalf("recovery poll wrote %d status patch(es), the last %s; want one carrying only the unmonitored list's stamp (#10285)", h.patches-patchesBeforeRestart, h.lastPatch)
 	}
 
 	// Polls 4 & 5: watcher stuck before buildWatchSet across 2 consecutive polls
@@ -5718,3 +5756,6 @@ func TestUsagePoller_PrunedReadingRecordIsNotCarriedOrRefreshedByUnrelatedCounte
 		})
 	}
 }
+
+// writes is the status patches other than the per-poll stamp alone (#10285).
+func (h *usageHarness) writes() int { return h.patches - h.stampOnlyPatches }

@@ -4951,7 +4951,8 @@
       // properties, so it doesn't depend on the reader's browser's Unicode
       // tables and parses in every browser (#9316). A test pins it to the Go set
       // over every code point.
-      const LABEL_IGNORABLE = /[*_`\u{AD}\u{34F}\u{600}-\u{605}\u{61C}\u{6DD}\u{70F}\u{890}-\u{891}\u{8E2}\u{17B4}-\u{17B5}\u{180B}-\u{180F}\u{200B}-\u{200F}\u{202A}-\u{202E}\u{2060}-\u{206F}\u{FE00}-\u{FE0F}\u{FEFF}\u{FFF0}-\u{FFFB}\u{110BD}\u{110CD}\u{13430}-\u{1343F}\u{1BCA0}-\u{1BCA3}\u{1D173}-\u{1D17A}\u{E0000}-\u{E0FFF}]/gu;
+      const LABEL_IGNORABLE =
+        /[*_`\u{AD}\u{34F}\u{600}-\u{605}\u{61C}\u{6DD}\u{70F}\u{890}-\u{891}\u{8E2}\u{17B4}-\u{17B5}\u{180B}-\u{180F}\u{200B}-\u{200F}\u{202A}-\u{202E}\u{2060}-\u{206F}\u{FE00}-\u{FE0F}\u{FEFF}\u{FFF0}-\u{FFFB}\u{110BD}\u{110CD}\u{13430}-\u{1343F}\u{1BCA0}-\u{1BCA3}\u{1D173}-\u{1D17A}\u{E0000}-\u{E0FFF}]/gu;
 
       // linkLabelMisnamesHost: whether a link's label (escaped text) names an
       // http(s) URL whose host isn't the target's (escaped href), the check the
@@ -4967,7 +4968,11 @@
         // "//"): text the check can't read safely either way
         // (chattext.unsafeClaim).
         if (/[\u202A-\u202E\u2066-\u2069]/u.test(label)) return true;
-        if (/[\u115F\u1160\u3164\uFFA0\u061C\u200E\u200F]/u.test(label) && /http|ptth|\/\//i.test(shown)) return true;
+        if (
+          /[\u115F\u1160\u3164\uFFA0\u061C\u200E\u200F]/u.test(label) &&
+          /http|ptth|\/\//i.test(shown)
+        )
+          return true;
         const claims = shown.match(/https?:\/\/[^\s/?#&<>|'")]*/gi);
         if (!claims) return false;
         let dest;
@@ -5017,9 +5022,15 @@
           (m0, label, href) => {
             // The check reads the label as written: a code span in it is put
             // back first, so a URL in backticks is a claim like any other.
-            const written = label.replace(/\u0000(\d+)\u0000/g, (m1, i) => codeSpans[Number(i)]);
+            const written = label.replace(
+              /\u0000(\d+)\u0000/g,
+              (m1, i) => codeSpans[Number(i)],
+            );
             if (linkLabelMisnamesHost(written, href)) return m0;
-            const shown = label.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
+            const shown = label.replace(
+              /\*\*([^*\n]+)\*\*/g,
+              "<strong>$1</strong>",
+            );
             anchors.push(
               `<a href="${href}" target="_blank" rel="noopener noreferrer">${shown}</a>`,
             );
@@ -5041,7 +5052,10 @@
               ? `${pre}<button type="button" class="skill-pill cat-${escapeHtml(skillInfo(name).cat)}" data-skill="${escapeHtml(name)}">&#9889; ${escapeHtml(name)}</button>`
               : m0,
         );
-        html = html.replace(/\u0001(\d+)\u0001/g, (m0, i) => anchors[Number(i)]);
+        html = html.replace(
+          /\u0001(\d+)\u0001/g,
+          (m0, i) => anchors[Number(i)],
+        );
         html = html.replace(
           /\u0000(\d+)\u0000/g,
           (m0, i) => `<code>${codeSpans[Number(i)]}</code>`,
@@ -6266,8 +6280,14 @@
           const loc = [fallbackCluster.location, fallbackCluster.project]
             .filter(Boolean)
             .join(" · ");
+          // On the A2A gateway the watcher is healthy with any cluster
+          // watched (#10224), so the install cluster reads ok only when every
+          // cluster is.
+          const ew = scopeData.event_watcher;
           const fallbackOutcome =
-            scopeData.event_watcher && scopeData.event_watcher.healthy
+            ew &&
+            ew.healthy &&
+            (!gatewayDoor() || ew.clusters_up === ew.clusters_total)
               ? "ok"
               : "unknown";
           return `<div class="roster-card">
@@ -6300,9 +6320,14 @@
                       .filter(Boolean)
                       .join(" / ");
                     const profName = c.profile || "none yet";
-                    const watchLabel = c.watching
-                      ? " · Event watcher active"
-                      : "";
+                    // false is a cluster the event watcher isn't watching
+                    // (#10285); absent is unknown.
+                    const watchLabel =
+                      c.watching === true
+                        ? " · Event watcher active"
+                        : c.watching === false
+                          ? " · Not watched by the event watcher"
+                          : "";
                     const rem =
                       c.outcome !== "ok" && c.remediation
                         ? `<div class="roster-status" style="margin-top:4px;color:var(--warn-fg, #b45309);">Onboarding hint: ${escapeHtml(c.remediation)}</div>`
@@ -6353,7 +6378,12 @@
       }
 
       function renderScopeSection() {
-        const html = renderScopeRosterHtml(lastScope);
+        // Why the A2A gateway showed no scope: no login, or its refusal (#9348).
+        const notice =
+          lastScope && lastScope.notice
+            ? `<div class="roster-card"><div class="roster-status">${escapeHtml(lastScope.notice)}</div></div>`
+            : "";
+        const html = notice + renderScopeRosterHtml(lastScope);
         const rosterEl = $("roster-scope");
         if (rosterEl) rosterEl.innerHTML = html;
         const aboutEl = $("about-scope");
@@ -6376,39 +6406,47 @@
           !isWatching &&
           Boolean(ew.enabled) &&
           ew.status === "degraded";
-        const ewBadgeCls = !hasWatcher
-          ? "badge-grey"
-          : isWatching
-            ? "badge-green"
-            : ew.enabled
-              ? "badge-amber"
-              : "badge-grey";
+        // No current reading of the watcher: the operator has none yet, or
+        // the console couldn't read the PlatformAgent (#10224).
+        const isUnknown = hasWatcher && ew.status === "unknown";
+        const ewBadgeCls =
+          !hasWatcher || isUnknown
+            ? "badge-grey"
+            : isWatching
+              ? "badge-green"
+              : ew.enabled
+                ? "badge-amber"
+                : "badge-grey";
         const ewBadgeLabel = !hasWatcher
           ? "Loading"
-          : isWatching
-            ? "Watching"
-            : ew.enabled
-              ? isStarting
-                ? "Starting"
-                : isDegraded
-                  ? "Degraded"
-                  : "Unreachable"
-              : "Disabled";
+          : isUnknown
+            ? "No reading"
+            : isWatching
+              ? "Watching"
+              : ew.enabled
+                ? isStarting
+                  ? "Starting"
+                  : isDegraded
+                    ? "Degraded"
+                    : "Unreachable"
+                : "Disabled";
         const ewDetail = !hasWatcher
           ? "Loading Kubernetes Event Watcher status…"
           : ew.detail ||
             "Kubernetes Event Watcher streams Warning events into # alerts as they occur.";
         const alertsLeadText = !hasWatcher
           ? "Checking Kubernetes Event Watcher status. Scheduled daily fleet audits run on their UTC schedule below."
-          : isWatching
-            ? "Proactive fleet monitoring is active. New Kubernetes warning incidents appear here automatically, and scheduled daily fleet audits run on their UTC schedule below."
-            : !ew.enabled
-              ? "Kubernetes Event Watcher is disabled for this install, so live warning incidents are not streamed here. Scheduled daily fleet audits still run on their UTC schedule below."
-              : isStarting
-                ? "Kubernetes Event Watcher is starting up and assembling its cluster watch set. Scheduled daily fleet audits still run on their UTC schedule below."
-                : isDegraded
-                  ? "Kubernetes Event Watcher is degraded and watching no clusters right now. Scheduled daily fleet audits still run on their UTC schedule below."
-                  : "Kubernetes Event Watcher is unreachable, so live warning incidents may not appear until it recovers. Scheduled daily fleet audits still run on their UTC schedule below.";
+          : isUnknown
+            ? "There's no current reading of the Kubernetes Event Watcher's status. Scheduled daily fleet audits run on their UTC schedule below."
+            : isWatching
+              ? "Proactive fleet monitoring is active. New Kubernetes warning incidents appear here automatically, and scheduled daily fleet audits run on their UTC schedule below."
+              : !ew.enabled
+                ? "Kubernetes Event Watcher is disabled for this install, so live warning incidents are not streamed here. Scheduled daily fleet audits still run on their UTC schedule below."
+                : isStarting
+                  ? "Kubernetes Event Watcher is starting up and assembling its cluster watch set. Scheduled daily fleet audits still run on their UTC schedule below."
+                  : isDegraded
+                    ? "Kubernetes Event Watcher is degraded and watching no clusters right now. Scheduled daily fleet audits still run on their UTC schedule below."
+                    : "Kubernetes Event Watcher is unreachable, so live warning incidents may not appear until it recovers. Scheduled daily fleet audits still run on their UTC schedule below.";
         const nextName = sch.next_audit_name || "Daily fleet audit";
         const nextAt = sch.next_audit_at || "";
         const windowUtc = sch.window_utc || "";
@@ -6510,7 +6548,9 @@
             busy: platformBusy,
             statusText: platformBusy
               ? formatStatusWithTimer(activeTurn)
-              : "Ready · Listening on Hermes gateway",
+              : gatewayDoor()
+                ? "Ready · Listening on the A2A gateway"
+                : "Ready · Listening on Hermes gateway",
             prompt:
               "@platform Summarise current cluster health and open incidents",
           },
@@ -6686,9 +6726,9 @@
                   if (shortenClusterProfileHandle(h) === handle) return true;
                   return Boolean(
                     !hostProj &&
-                      a.cluster &&
-                      targetCluster.startsWith(`${a.cluster.toLowerCase()}-`) &&
-                      h.endsWith(`-${targetCluster}`),
+                    a.cluster &&
+                    targetCluster.startsWith(`${a.cluster.toLowerCase()}-`) &&
+                    h.endsWith(`-${targetCluster}`),
                   );
                 });
                 if (byShortened.length === 1) {
@@ -7317,6 +7357,27 @@
         }
       }
 
+      // Where this console's turns go, from /api/status's door: "gateway"
+      // with webConsole.gatewayTurns on, else "agent-api". Parts of the page
+      // that change with it push a hook onto consoleDoorHooks; the first
+      // status can arrive after the first draw, so each hook redraws.
+      let consoleDoor = "agent-api";
+      const consoleDoorHooks = [];
+
+      function gatewayDoor() {
+        return consoleDoor === "gateway";
+      }
+
+      function setConsoleDoor(name) {
+        const next = name === "gateway" ? "gateway" : "agent-api";
+        if (next === consoleDoor) return;
+        consoleDoor = next;
+        for (const hook of consoleDoorHooks) hook();
+      }
+
+      // The roster's idle line names the door (#9348).
+      consoleDoorHooks.push(() => renderRoster());
+
       // "Sign out" ends the ingress gateway's session at the address the
       // install set (webConsole.gateway.signOutUrl): a path that starts with
       // one slash, or an https URL, with no dollar sign. The https URL's host
@@ -7357,6 +7418,7 @@
           const resp = await fetch("/api/status");
           const data = await readBody(resp);
           if (!resp.ok) throw new Error(data.detail || `HTTP ${resp.status}`);
+          setConsoleDoor(data.door);
           showSignOut(data.sign_out_url);
           badge.title = data.agent ? data.agent.detail : "";
           if (data.agent && data.agent.healthy) {
@@ -8244,7 +8306,10 @@
           c = env.counts || {};
         const rows = [
           ["kube-agents", releaseHtml()],
-          ["Agent runtime", `Hermes ${escapeHtml(v.hermes || "?")}`],
+          // No Hermes on the A2A gateway (#9348): the row is left out there.
+          ...(gatewayDoor() && !v.hermes
+            ? []
+            : [["Agent runtime", `Hermes ${escapeHtml(v.hermes || "?")}`]]),
           ["Installed", escapeHtml(fmtDate(inst.installed_at))],
           [
             "Last upgrade / rollout",
@@ -10340,7 +10405,8 @@
           ["latest", "behind", "ahead"].includes(lastRelease.status)
         )
           lines.push(`- Release check: ${lastRelease.detail}`);
-        lines.push(`- Agent runtime: Hermes ${v.hermes || "?"}`);
+        if (!gatewayDoor() || v.hermes)
+          lines.push(`- Agent runtime: Hermes ${v.hermes || "?"}`);
         lines.push(`- Installed: ${fmtDate(inst.installed_at)}`);
         lines.push(
           `- Last upgrade / rollout: ${fmtDate(inst.last_rollout_at)}${inst.phase ? ` · PlatformAgent ${inst.phase}, generation ${inst.generation}` : ""}`,
