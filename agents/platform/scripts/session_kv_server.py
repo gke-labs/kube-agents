@@ -3713,12 +3713,14 @@ def _post_initial_alert(
     """Send the initial warning alert and return the thread/message ID.
 
     Posts with `hermes send`, or with `a2a notify` for the platform the A2A
-    gateway holds (chat_notify.py). Four outcomes, not two: a thread
+    gateway holds (chat_notify.py). Five outcomes, not two: a thread
     id, `None` when the send failed, :data:`ALERT_SENT_WITHOUT_THREAD` when
     it succeeded (or may have) and the id could not be read, and
     :data:`ALERT_KEPT_FOR_DIGEST` when the gateway kept it for want of a home
     channel (the caller records it as kept and does not re-send). The route's own docstring names that third case as one that has
     happened here, and it is the one where a retry does damage rather than good.
+    On a bounded send (``wait_seconds``) alone, :data:`ALERT_ROUTE_UNAVAILABLE`
+    when the gateway's route was not there: nothing posted, and untried.
     """
     try:
         res = _run_alert_send(active_platform, alert_msg, session_id, wait_seconds=wait_seconds)
@@ -5849,7 +5851,8 @@ def _post_alert_for_row(
     ``deadline`` (``time.monotonic()``) bounds each send and ends the walk once
     it passes; ``record_failure=False`` leaves the row's delivery to a later
     walk over the platforms it left out; and ``left_out``, when given, gets the
-    candidates the deadline left untried, whose walk records the delivery then.
+    candidates left untried, by the deadline or by a route that was not there
+    (`ALERT_ROUTE_UNAVAILABLE`), whose walk records the delivery then.
     """
     # 1. Post initial warning notification to Google Chat or Slack.
     #

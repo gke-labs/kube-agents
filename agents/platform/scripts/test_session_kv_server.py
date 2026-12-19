@@ -17612,6 +17612,27 @@ class TestTriageGate(unittest.TestCase):
         self.assertEqual(body["alert"], {"status": "posted", "gateway_held": True, "thread_id": "1700000000.000100"})
         # Posted once: the platform left untried is not posted again after the answer.
         self.assertEqual([p for p, _ in self.posts], ["google_chat", "slack"])
+        self.assertEqual(self._row(body["ledger_row_id"])[4], 1)
+
+    def test_a_route_not_there_then_a_failure_queues_the_untried_platform_alone(self):
+        """The platform whose route was not there is retried after the answer; the
+        one that failed is not. The row is marked undelivered once, by the queued
+        walk, when that retry fails too."""
+        self.routed = {"google_chat", "slack"}
+        bounded = iter([session_kv_server.ALERT_ROUTE_UNAVAILABLE, None])
+
+        def post(platform, message, session_id, **kwargs):
+            self.posts.append((platform, "wait_seconds" in kwargs))
+            return next(bounded) if "wait_seconds" in kwargs else None
+
+        with patch.object(session_kv_server, "enabled_chat_platforms", return_value=["google_chat", "slack"]), \
+                patch.object(session_kv_server, "_post_initial_alert", side_effect=post), \
+                patch.object(session_kv_server, "mark_delivery_failed", wraps=session_kv_server.mark_delivery_failed) as failed:
+            body = self._gate(self._event()).json()
+        self.assertEqual(body["alert"]["status"], "queued")
+        self.assertEqual(self.posts, [("google_chat", True), ("slack", True), ("google_chat", False)])
+        self.assertEqual(failed.call_count, 1)
+        self.assertEqual(self._row(body["ledger_row_id"])[4], 0)
 
     def test_a_route_not_there_stays_untried_when_the_budget_then_runs_out(self):
         """The platform whose route was not there heads the queued walk even when
