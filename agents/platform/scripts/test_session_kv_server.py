@@ -17203,6 +17203,21 @@ class TestKeptRefusals(unittest.TestCase):
         with patch.object(session_kv_server, "_run_alert_send", side_effect=exc):
             self.assertEqual(session_kv_server._post_initial_alert("slack", "an alert"), session_kv_server.ALERT_KEPT_FOR_DIGEST)
 
+    def test_a_bounded_initial_alert_whose_route_is_not_there_is_left_untried(self):
+        """#10571: under the gate's bound the route is not retried, and the send
+        says the alert is unposted and untried rather than failed."""
+        exc = session_kv_server.subprocess.CalledProcessError(chat_notify.NOTIFY_ROUTE_UNAVAILABLE, ["a2a"], stderr="no route")
+        with patch.object(session_kv_server.subprocess, "run", side_effect=exc) as run, \
+                patch.object(session_kv_server.chat_notify, "routes", return_value=True):
+            got = session_kv_server._post_initial_alert("slack", "an alert", wait_seconds=5.0)
+        self.assertEqual(got, session_kv_server.ALERT_ROUTE_UNAVAILABLE)
+        self.assertEqual(run.call_count, 1)
+
+    def test_an_unbounded_initial_alert_whose_route_stays_away_fails_as_before(self):
+        exc = session_kv_server.subprocess.CalledProcessError(chat_notify.NOTIFY_ROUTE_UNAVAILABLE, ["a2a"], stderr="no route")
+        with patch.object(session_kv_server, "_run_alert_send", side_effect=exc):
+            self.assertIsNone(session_kv_server._post_initial_alert("slack", "an alert"))
+
     def test_initial_alert_keeps_the_chat_the_gateway_named(self):
         """#10587: the gateway's answer names the chat; hermes's names none."""
         for reply, chat in (
@@ -17721,6 +17736,77 @@ class TestTriageGate(unittest.TestCase):
         self.assertEqual(session_kv_server._gate_payload_depth(event), 3)
         self.assertEqual(session_kv_server._gate_payload_depth(drift), 4)
         self.assertEqual(session_kv_server._gate_payload_depth("x"), 0)
+
+    def test_a_route_not_there_within_the_bound_is_queued_and_posted_unbounded(self):
+        """#10571: a bounded send that finds the gateway's route unavailable (a
+        rollout) posted nothing; the gate queues it, and the unbounded walk posts
+        it, as /inject's send waits the route out."""
+        def post(platform, message, session_id, **kwargs):
+            self.posts.append((platform, message, session_id, kwargs))
+            return session_kv_server.ALERT_ROUTE_UNAVAILABLE if "wait_seconds" in kwargs else self.thread
+
+        with patch.object(session_kv_server, "_post_initial_alert", side_effect=post):
+            body = self._gate(self._event()).json()
+        self.assertEqual(body["decision"], "allow")
+        self.assertEqual(body["alert"], {"status": "queued", "gateway_held": False, "thread_id": ""})
+        # TestClient runs the queued walk after the answer: the bounded try, then one unbounded post.
+        self.assertEqual([p for p, *_ in self.posts], ["google_chat", "google_chat"])
+        self.assertIn("wait_seconds", self.posts[0][3])
+        self.assertNotIn("wait_seconds", self.posts[1][3])
+        self.assertEqual(self._row(body["ledger_row_id"])[4], 1)
+
+    def test_a_route_not_there_on_one_platform_lets_the_next_take_the_alert(self):
+        replies = iter([session_kv_server.ALERT_ROUTE_UNAVAILABLE, "1700000000.000100"])
+        self.routed = {"google_chat", "slack"}
+        with patch.object(session_kv_server, "enabled_chat_platforms", return_value=["google_chat", "slack"]), \
+                patch.object(session_kv_server, "_post_initial_alert",
+                             side_effect=lambda p, m, s, **k: (self.posts.append((p, k)), next(replies))[1]):
+            body = self._gate(self._event()).json()
+        self.assertEqual(body["alert"], {"status": "posted", "gateway_held": True, "thread_id": "1700000000.000100"})
+        # Posted once: the platform left untried is not posted again after the answer.
+        self.assertEqual([p for p, _ in self.posts], ["google_chat", "slack"])
+        self.assertEqual(self._row(body["ledger_row_id"])[4], 1)
+
+    def test_a_route_not_there_then_a_failure_queues_the_untried_platform_alone(self):
+        """The platform whose route was not there is retried after the answer; the
+        one that failed is not. The row is marked undelivered once, by the queued
+        walk, when that retry fails too."""
+        self.routed = {"google_chat", "slack"}
+        bounded = iter([session_kv_server.ALERT_ROUTE_UNAVAILABLE, None])
+
+        def post(platform, message, session_id, **kwargs):
+            self.posts.append((platform, "wait_seconds" in kwargs))
+            return next(bounded) if "wait_seconds" in kwargs else None
+
+        with patch.object(session_kv_server, "enabled_chat_platforms", return_value=["google_chat", "slack"]), \
+                patch.object(session_kv_server, "_post_initial_alert", side_effect=post), \
+                patch.object(session_kv_server, "mark_delivery_failed", wraps=session_kv_server.mark_delivery_failed) as failed:
+            body = self._gate(self._event()).json()
+        self.assertEqual(body["alert"]["status"], "queued")
+        self.assertEqual(self.posts, [("google_chat", True), ("slack", True), ("google_chat", False)])
+        self.assertEqual(failed.call_count, 1)
+        self.assertEqual(self._row(body["ledger_row_id"])[4], 0)
+
+    def test_a_route_not_there_stays_untried_when_the_budget_then_runs_out(self):
+        """The platform whose route was not there heads the queued walk even when
+        the budget ends the routed walk before the next platform."""
+        self.routed = {"google_chat", "slack"}
+
+        def post(platform, message, session_id, **kwargs):
+            self.posts.append((platform, kwargs))
+            if "wait_seconds" not in kwargs:
+                return self.thread
+            # The first bounded send spends what is left of the budget.
+            spent = patch.object(session_kv_server, "TRIAGE_GATE_MIN_SEND_S", 10 ** 6)
+            spent.start()
+            self.addCleanup(spent.stop)
+            return session_kv_server.ALERT_ROUTE_UNAVAILABLE
+
+        with patch.object(session_kv_server, "enabled_chat_platforms", return_value=["google_chat", "slack"]), \
+                patch.object(session_kv_server, "_post_initial_alert", side_effect=post):
+            body = self._gate(self._event()).json()
+        self.assertEqual(body["alert"]["status"], "queued")
+        self.assertEqual([(p, "wait_seconds" in k) for p, k in self.posts], [("google_chat", True), ("google_chat", False)])
 
     def test_an_info_event_is_filtered(self):
         body = self._gate(self._event(type="Normal", reason="BackOff")).json()
