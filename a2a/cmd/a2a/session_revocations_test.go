@@ -56,3 +56,14 @@ func TestSessionRevocationsDialsWithTheOperatorsInboxOwner(t *testing.T) {
 		t.Fatalf("the bus dial's inbox owners are %q, want one, sessionrevoke.InboxOwner()", owners)
 	}
 }
+
+// Both subjects off is refused before anything else is read.
+func TestSessionRevocationsRefusesNoSubject(t *testing.T) {
+	t.Setenv("NATS_URL", "nats://127.0.0.1:1")
+	if err := run([]string{"session-revocations", "-session=false"}); err == nil || !strings.Contains(err.Error(), "both off") {
+		t.Fatalf("neither subject: %v", err)
+	}
+	if err := run([]string{"session-revocations", "-session=false", "-task", "-socket"}); err == nil {
+		t.Fatal("a flag missing its value was accepted")
+	}
+}

@@ -1414,15 +1414,32 @@ start_findings_listener() {
 # credential stops working when its turn ends. On only where the operator
 # arms it, A2A_SESSION_REVOCATIONS=1 beside the session-signing key; without
 # the key the broker verifies no session credential and the process has
-# nothing to answer. Supervised and restarted in place like the audit-report
-# store, and not on the credential path: while it is down the gate refuses
-# every session credential, and nothing else stops.
+# nothing to answer. A2A_TASK_REVOCATIONS=1 beside the task-signing key arms
+# its task credential ends the same way (-task), with or without the session
+# half; with the session half off (-session=false) its session check refuses,
+# as no process at all does. Supervised and restarted in place like the
+# audit-report store, and not on the credential path: while it is down the
+# gates refuse every credential they check, and nothing else stops.
 start_session_revocations() {
-  [[ "${A2A_SESSION_REVOCATIONS:-}" == "1" ]] || return 0
-  if [ -z "${A2A_SESSION_SIGNING_PUBLIC_KEYS:-}" ]; then
-    echo "start-services: A2A_SESSION_REVOCATIONS=1 but A2A_SESSION_SIGNING_PUBLIC_KEYS is empty; the session revocation process is not started" >&2
-    return 0
+  local session=false task=false
+  if [[ "${A2A_SESSION_REVOCATIONS:-}" == "1" ]]; then
+    if [ -z "${A2A_SESSION_SIGNING_PUBLIC_KEYS:-}" ]; then
+      echo "start-services: A2A_SESSION_REVOCATIONS=1 but A2A_SESSION_SIGNING_PUBLIC_KEYS is empty; session turn ends are not subscribed" >&2
+    else
+      session=true
+    fi
   fi
+  if [[ "${A2A_TASK_REVOCATIONS:-}" == "1" ]]; then
+    if [ -z "${A2A_TASK_SIGNING_PUBLIC_KEYS:-}" ]; then
+      echo "start-services: A2A_TASK_REVOCATIONS=1 but A2A_TASK_SIGNING_PUBLIC_KEYS is empty; task credential ends are not subscribed" >&2
+    else
+      task=true
+    fi
+  fi
+  [[ "${session}" == "true" || "${task}" == "true" ]] || return 0
+  local refused="session and task credentials are"
+  [[ "${task}" == "true" ]] || refused="every session credential is"
+  [[ "${session}" == "true" ]] || refused="every task credential is"
 
   (
     # The watcher supervisor's trap, for the same reason: see drain_supervised.
@@ -1430,12 +1447,12 @@ start_session_revocations() {
     delay="${SESSION_REVOCATIONS_RETRY_MIN_SECONDS}"
     while true; do
       started=$SECONDS
-      /usr/local/bin/a2a session-revocations || true
+      /usr/local/bin/a2a session-revocations "-session=${session}" "-task=${task}" || true
       ran=$((SECONDS - started))
       if [[ "${ran}" -ge "${SESSION_REVOCATIONS_HEALTHY_RUN_SECONDS}" ]]; then
         delay="${SESSION_REVOCATIONS_RETRY_MIN_SECONDS}"
       fi
-      echo "start-services: ALERT the session revocation process exited after ${ran}s; every session credential is refused until it is back; retrying in ${delay}s" >&2
+      echo "start-services: ALERT the revocation process exited after ${ran}s; ${refused} refused until it is back; retrying in ${delay}s" >&2
       sleep "${delay}"
       delay=$((delay * 2))
       [[ "${delay}" -le "${SESSION_REVOCATIONS_RETRY_MAX_SECONDS}" ]] || delay="${SESSION_REVOCATIONS_RETRY_MAX_SECONDS}"

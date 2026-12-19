@@ -17,6 +17,8 @@ limitations under the License.
 package controller
 
 import (
+	"slices"
+
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/utils/ptr"
 
@@ -28,12 +30,23 @@ import (
 // the broker's revocation process (`a2a session-revocations`, which
 // start-services.sh runs inside the credential-proxy container) subscribes
 // and answers the broker's session gate on a unix socket in that container.
+// The same process tracks the end of a task credential that carries a
+// permit, which the dispatcher publishes on a2aTaskCredentialEndSubject,
+// wherever the broker verifies task credentials, and answers its task check.
 const (
 	// a2aSessionTurnEndSubject is lib.SessionTurnEndSubject: a top-level
 	// prefix of its own, outside a2a.*, so no a2a.> grant reaches it. The
 	// gateway alone publishes it, and brokerBusIdentity alone
 	// subscribes.
 	a2aSessionTurnEndSubject = "credential.session.turnend"
+
+	// a2aTaskCredentialEndSubject is lib.TaskCredentialEndSubject: the end
+	// of a task whose credential-proxy credential carries a write permit,
+	// and the dispatcher's heartbeat. Outside a2a.* as the session subject
+	// is. The dispatcher alone publishes it (dispatcherIdentity). The broker
+	// subscribes as brokerBusIdentity with the session view on, and as
+	// brokerTaskEndsIdentity, which grants nothing else, without it.
+	a2aTaskCredentialEndSubject = "credential.task.end"
 
 	// lib.SessionTurnCredentialAskWildcard and
 	// lib.SessionTurnCredentialReplyWildcard (#7878): a session pod asks
@@ -45,13 +58,26 @@ const (
 	a2aSessionTurnCredentialAskWildcard   = "credential.session.turn.*"      // #nosec G101 -- a subject, not a credential
 	a2aSessionTurnCredentialReplyWildcard = "credential.session.turnreply.>" // #nosec G101 -- a subject, not a credential
 
-	// a2aBrokerBusUser is the broker's one bus identity's user, and its
+	// a2aBrokerBusUser is the broker's main bus identity's user, and its
 	// inbox prefix. The broker container carries it in A2A_BUS_USER
 	// (credentialProxySessionRevocationsEnv), which the revocation process
 	// reads as its inbox owner (sessionrevoke.InboxOwner). It was
 	// "session-revocations" until the identity also relayed schedule asks
 	// (gke-labs/kube-agents#9149).
 	a2aBrokerBusUser = "broker"
+
+	// a2aBrokerTaskEndsBusUser is the user of the broker's task credential
+	// end reader (brokerTaskEndsIdentity), and its inbox prefix: the
+	// revocation process's identity on an install without the session view.
+	a2aBrokerTaskEndsBusUser = "broker-taskends"
+
+	// a2aBrokerTaskEndsTokenAudience is that identity's token audience,
+	// which keys its entry beside the broker's ServiceAccount, and
+	// a2aBrokerTaskEndsTokenVolume and a2aBrokerTaskEndsTokenPath where the
+	// broker container mounts the token.
+	a2aBrokerTaskEndsTokenAudience = agentv1alpha1.A2ABrokerTaskEndsBusTokenAudience
+	a2aBrokerTaskEndsTokenVolume   = "a2a-bus-token-broker-taskends"            // #nosec G101 -- Volume name, not a credential
+	a2aBrokerTaskEndsTokenPath     = "/var/run/secrets/a2a-bus-broker-taskends" // #nosec G101 -- Mount path, not a credential
 
 	// a2aScheduleAskWildcard and a2aScheduleReplyWildcard are
 	// lib.ScheduleAskWildcard and lib.ScheduleReplyWildcard (cron epic #4685,
@@ -65,29 +91,38 @@ const (
 	a2aScheduleReplyWildcard = "credential.schedule.reply.>"
 
 	// credentialProxySessionRevocationsEnvVar tells start-services.sh to run
-	// the revocation process: "1" on a broker that verifies session
-	// credentials, absent everywhere else.
+	// the revocation process's session half: "1" on a broker that verifies
+	// session credentials, absent everywhere else. Its task half has a
+	// switch of its own (A2A_TASK_REVOCATIONS).
 	credentialProxySessionRevocationsEnvVar = "A2A_SESSION_REVOCATIONS" // #nosec G101 -- Environment variable name, not hardcoded credentials
+
+	// credentialProxyTaskRevocationsEnvVar tells start-services.sh to run the
+	// revocation process's task half: "1" on a broker that verifies task
+	// credentials, absent everywhere else.
+	credentialProxyTaskRevocationsEnvVar = "A2A_TASK_REVOCATIONS" // #nosec G101 -- Environment variable name, not hardcoded credentials
 
 	// credentialProxyNATSURLEnvVar is the bus address the revocation process
 	// dials (NATS_URL, as every bus client reads it).
 	credentialProxyNATSURLEnvVar = "NATS_URL" // #nosec G101 -- Environment variable name, not hardcoded credentials
 )
 
-// brokerBusIdentity is the broker's one bus identity, keyed on the
+// brokerBusIdentity is the broker's main bus identity, keyed on the
 // broker's own ServiceAccount (agentServiceAccountName, the credential-proxy
-// Deployment's). The callout allows one identity per ServiceAccount, so two
-// processes in the broker's container share it, each on a connection of its
-// own:
+// Deployment's) and the bus audience. The callout keys an identity on its
+// ServiceAccount and token audience, so two processes in the broker's
+// container share this one, each on a connection of its own (the other
+// identity on the same account, brokerTaskEndsIdentity, has its own
+// audience and is rendered only without the session view):
 //   - the revocation process (a2a session-revocations), which subscribes to
-//     the session turn-end subject;
+//     the session turn-end subject, and, where the broker verifies task
+//     credentials, the task credential end subject (withBrokerTaskEnds);
 //   - the schedule relay (cron epic #4685, piece 4), which publishes a
 //     schedule tool call on credential.schedule.ask.<pod> and reads the
 //     gateway's answer under credential.schedule.reply.>.
 //
 // So it publishes exactly the schedule asks and its own inbox, which nothing
 // reads, and subscribes to exactly the turn-end subject and the schedule
-// answers. No other identity reads the answers, and it subscribes to no inbox,
+// answers, and the task credential end subject where it is rendered. No other identity reads the answers, and it subscribes to no inbox,
 // so it waits on no reply in one. Core NATS
 // only: no JetStream subject on either side.
 //
@@ -116,6 +151,42 @@ func brokerBusIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentit
 			a2aScheduleReplyWildcard,
 		},
 	}
+}
+
+// brokerTaskEndsIdentity is the broker's task credential end reader: the
+// revocation process's identity on an install where the broker verifies task
+// credentials without the session view (credentialProxyTaskReaderOnly). Keyed
+// on the broker's ServiceAccount and its own token audience, so the callout
+// resolves the token the broker container mounts there to this entry and not
+// to brokerBusIdentity. It subscribes to the task credential end subject and
+// its own inbox, and publishes on its own inbox alone.
+func brokerTaskEndsIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity {
+	return a2aIdentity{
+		user:    a2aBrokerTaskEndsBusUser,
+		account: a2aAccountControl,
+		comment: "the broker's task credential end reader, on an install without the session view: " +
+			"its revocation process subscribes to the task credential end subject and nothing else.",
+		auth:           a2aAuthCallout,
+		serviceAccount: a2aServiceAccountName(ns, agentServiceAccountName(agent)),
+		audience:       a2aBrokerTaskEndsTokenAudience,
+		publish: []string{
+			// Its own inbox, the one every principal's publish list names.
+			"_INBOX.broker-taskends.>",
+		},
+		subscribe: []string{
+			a2aTaskCredentialEndSubject,
+			"_INBOX.broker-taskends.>",
+		},
+	}
+}
+
+// brokerTaskEndsIdentityFor is brokerTaskEndsIdentity, or false where
+// brokerBusIdentityFor leaves the broker's entry out, for its reason.
+func brokerTaskEndsIdentityFor(agent *agentv1alpha1.PlatformAgent, ns string) (a2aIdentity, bool) {
+	if _, ok := brokerBusIdentityFor(agent, ns); !ok {
+		return a2aIdentity{}, false
+	}
+	return brokerTaskEndsIdentity(agent, ns), true
 }
 
 // brokerBusIdentityFor is brokerBusIdentity, or false when
@@ -162,6 +233,66 @@ func credentialProxySessionRevocationsEnabled(agent *agentv1alpha1.PlatformAgent
 	return a2aSessionClusterViewEnabled(agent) && profiles.SessionSigningPublic != ""
 }
 
+// credentialProxyTaskRevocationsEnabled says the broker runs the revocation
+// process's task half: exactly when it verifies task credentials, its profile
+// role with the task-signing public key (profileRoleEnv). The profile role's
+// callers are the callout map's profile entries (brokerProfileIdentities), so
+// the map grants the broker the task credential end subject on the same
+// condition (withBrokerTaskEnds).
+func credentialProxyTaskRevocationsEnabled(profiles credentialProxyProfileConfig) bool {
+	return profiles.enabled() && profiles.TaskSigningPublic != ""
+}
+
+// credentialProxyTaskReaderOnly says the revocation process runs its task
+// half alone under brokerTaskEndsIdentity: the broker verifies task
+// credentials and the install has no session view, so the broker carries no
+// session role and mounts no token for its full identity. The map renders
+// the task reader's entry on the same condition (renderA2AAuthMapHeld).
+func credentialProxyTaskReaderOnly(agent *agentv1alpha1.PlatformAgent, profiles credentialProxyProfileConfig) bool {
+	return credentialProxyTaskRevocationsEnabled(profiles) && !a2aSessionClusterViewEnabled(agent)
+}
+
+// credentialProxyRevocationsProcessEnabled says the broker runs the
+// revocation process at all: for session credentials, task credentials, or
+// both.
+func credentialProxyRevocationsProcessEnabled(agent *agentv1alpha1.PlatformAgent, profiles credentialProxyProfileConfig) bool {
+	return credentialProxySessionRevocationsEnabled(agent, profiles) || credentialProxyTaskRevocationsEnabled(profiles)
+}
+
+// credentialProxyTaskRevocationsEnv is the task half's switch, and, on a
+// broker without the session half, the bus environment the session half
+// renders (credentialProxySessionRevocationsEnv) less its switch.
+func credentialProxyTaskRevocationsEnv(agent *agentv1alpha1.PlatformAgent, profiles credentialProxyProfileConfig) []corev1.EnvVar {
+	if !credentialProxyTaskRevocationsEnabled(profiles) {
+		return nil
+	}
+	env := []corev1.EnvVar{{Name: credentialProxyTaskRevocationsEnvVar, Value: "1"}}
+	switch {
+	case credentialProxyTaskReaderOnly(agent, profiles):
+		// The task reader's identity: its user, and its token.
+		env = append(env,
+			corev1.EnvVar{Name: credentialProxyNATSURLEnvVar, Value: a2aNATSClientURL(agent)},
+			a2aNATSCAFileEnvVar(),
+			corev1.EnvVar{Name: a2aBusUserEnv, Value: a2aBrokerTaskEndsBusUser},
+			corev1.EnvVar{Name: a2aBusTokenFileEnv, Value: a2aBrokerTaskEndsTokenPath + "/" + a2aBusTokenFile},
+		)
+	case !credentialProxySessionRevocationsEnabled(agent, profiles):
+		env = append(env, credentialProxySessionRevocationsEnv(agent)[1:]...)
+	}
+	return env
+}
+
+// withBrokerTaskEnds grants the broker identity the task credential end
+// subject when the map carries a profile entry, the broker's profile callers
+// (credentialProxyTaskRevocationsEnabled).
+func withBrokerTaskEnds(id a2aIdentity, profileEntries bool) a2aIdentity {
+	if id.user != a2aBrokerBusUser || !profileEntries {
+		return id
+	}
+	id.subscribe = append(slices.Clone(id.subscribe), a2aTaskCredentialEndSubject)
+	return id
+}
+
 // credentialProxySessionRevocationsEnv is what the revocation process reads
 // beyond the broker's own environment: the switch, the bus, its CA, and the
 // identity's user, which the process takes as its inbox owner. The
@@ -176,23 +307,33 @@ func credentialProxySessionRevocationsEnv(agent *agentv1alpha1.PlatformAgent) []
 	}
 }
 
-// withCredentialProxySessionRevocations mounts the projected bus token and
-// the bus CA into the broker container. The check socket needs no volume: it
+// withCredentialProxySessionRevocations mounts the projected bus token (the
+// task reader's alone when taskReaderOnly) and the bus CA into the broker
+// container. The check socket needs no volume: it
 // is in the container's own credential-proxy-runtime emptyDir.
-func withCredentialProxySessionRevocations(agent *agentv1alpha1.PlatformAgent, spec *corev1.PodSpec) {
+func withCredentialProxySessionRevocations(agent *agentv1alpha1.PlatformAgent, spec *corev1.PodSpec, taskReaderOnly bool) {
 	// The CA bundle is created later in the pass than this Deployment
 	// (ensureA2ANATSTLS, in reconcileA2A), so its volume is optional, as the
 	// platform-agent pod's is: on a pass that stops before the bus exists
 	// the broker still starts, and the revocation process can't verify the
-	// bus, so it stays unsubscribed and every session credential is refused.
+	// bus, so it stays unsubscribed and every credential its gates check is
+	// refused.
 	ca := a2aNATSCABundleVolume(agent)
 	ca.ConfigMap.Optional = ptr.To(true)
-	spec.Volumes = append(spec.Volumes, a2aBusTokenVolumeSource(), ca)
+	// The task reader alone mounts its own token, and not the broker
+	// identity's (credentialProxyTaskReaderOnly).
+	token, mount := a2aBusTokenVolumeSource(), a2aBusTokenVolumeMount()
+	if taskReaderOnly {
+		token.Name = a2aBrokerTaskEndsTokenVolume
+		token.Projected.Sources[0].ServiceAccountToken.Audience = a2aBrokerTaskEndsTokenAudience
+		mount = corev1.VolumeMount{Name: a2aBrokerTaskEndsTokenVolume, MountPath: a2aBrokerTaskEndsTokenPath, ReadOnly: true}
+	}
+	spec.Volumes = append(spec.Volumes, token, ca)
 	for i := range spec.Containers {
 		c := &spec.Containers[i]
 		if c.Name != credentialProxyContainerName {
 			continue
 		}
-		c.VolumeMounts = append(c.VolumeMounts, a2aBusTokenVolumeMount(), a2aNATSCABundleMount())
+		c.VolumeMounts = append(c.VolumeMounts, mount, a2aNATSCABundleMount())
 	}
 }

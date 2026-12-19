@@ -171,10 +171,14 @@ type a2aAuthMapGrants struct {
 }
 
 type a2aAuthMapIdentity struct {
-	ServiceAccount string           `json:"serviceAccount"`
-	User           string           `json:"user"`
-	Account        string           `json:"account"`
-	Grants         a2aAuthMapGrants `json:"grants"`
+	ServiceAccount string `json:"serviceAccount"`
+	// Audience is set only on an entry keyed on an extra token audience
+	// beside its ServiceAccount (brokerTaskEndsIdentity); omitted elsewhere,
+	// so adding it changed no other entry's bytes.
+	Audience string           `json:"audience,omitempty"`
+	User     string           `json:"user"`
+	Account  string           `json:"account"`
+	Grants   a2aAuthMapGrants `json:"grants"`
 
 	// Narrowing is omitted for the ordinary principals, so adding it changed
 	// no existing entry's bytes and therefore no existing version. Where it
@@ -278,7 +282,17 @@ func renderA2AAuthMapHeld(agent *agentv1alpha1.PlatformAgent, profiles, dispatch
 		ids, profiles = busMigrationFrozenIdentities(agent), nil
 	}
 	gatewayDenyProfiles, _ := dispatcherGrantNames(agent, profiles, draining)
+	profileEntries := len(agentProfileMapEntries(agent, profiles)) > 0
+	sessionView := a2aSessionClusterViewEnabled(agent)
+	if profileEntries && !sessionView {
+		// The task credential end reader's own entry, beside the broker's,
+		// on the broker's ServiceAccount and its own audience.
+		if id, ok := brokerTaskEndsIdentityFor(agent, agent.Namespace); ok {
+			ids = append(ids, id)
+		}
+	}
 	for _, id := range ids {
+		id = withBrokerTaskEnds(id, profileEntries && sessionView)
 		if id.user == a2aGatewayUser {
 			// nats.conf's per-profile supervisor deny, from the same
 			// names (gatewayCalloutEntry).
@@ -296,6 +310,7 @@ func renderA2AAuthMapHeld(agent *agentv1alpha1.PlatformAgent, profiles, dispatch
 			},
 			Narrowing: id.narrowing,
 			NotAfter:  id.notAfter,
+			Audience:  id.audience,
 		})
 	}
 	identities = append(identities, agentProfileMapEntries(agent, profiles)...)
@@ -552,7 +567,9 @@ func validateA2AAuthMapIdentities(identities []a2aAuthMapIdentity, principals ..
 	if len(identities) == 0 {
 		return fmt.Errorf("the rendered identity map serves no identities; the callout would refuse it and every bus connection with it")
 	}
-	seenSA := make(map[string]bool, len(identities))
+	// Keyed on (ServiceAccount, audience), as the callout keys the map: one
+	// ServiceAccount may hold an entry per token audience.
+	seenSA := make(map[[2]string]bool, len(identities))
 	seenUser := make(map[string]bool, len(identities))
 	for i, id := range identities {
 		if !strings.HasPrefix(id.ServiceAccount, a2aServiceAccountPrefix) ||
@@ -669,13 +686,16 @@ func validateA2AAuthMapIdentities(identities []a2aAuthMapIdentity, principals ..
 		default:
 			return fmt.Errorf("identity %d: user %q names narrowing %q, which the callout does not implement", i, id.User, id.Narrowing)
 		}
-		if seenSA[id.ServiceAccount] {
+		if id.Audience != "" && id.Narrowing != "" {
+			return fmt.Errorf("identity %d: user %q names audience %q and narrowing %q; an extra audience's entry narrows on nothing", i, id.User, id.Audience, id.Narrowing)
+		}
+		if seenSA[[2]string{id.ServiceAccount, id.Audience}] {
 			return fmt.Errorf("identity %d: duplicate serviceAccount %q", i, id.ServiceAccount)
 		}
 		if seenUser[id.User] {
 			return fmt.Errorf("identity %d: duplicate user %q", i, id.User)
 		}
-		seenSA[id.ServiceAccount] = true
+		seenSA[[2]string{id.ServiceAccount, id.Audience}] = true
 		seenUser[id.User] = true
 	}
 	// The callout's set rules for the dispatcher's entry: one per map, and

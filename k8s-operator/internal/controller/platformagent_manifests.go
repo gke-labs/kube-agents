@@ -5357,6 +5357,9 @@ func buildCredentialProxyEnvForPlugins(agent *agentv1alpha1.PlatformAgent, agent
 	// The profile workers' audience, identity map and the task-signing public
 	// key, with a profile caller only (credential_proxy_profiles.go).
 	envVars = append(envVars, credentialProxyProfileEnv(profiles)...)
+	// The revocation process's task half, where the broker verifies task
+	// credentials (credential_proxy_session_revocations.go).
+	envVars = append(envVars, credentialProxyTaskRevocationsEnv(agent, profiles)...)
 	envVars = append(envVars,
 		corev1.EnvVar{Name: "CREDENTIAL_PROXY_KUBE_CA_FILE", Value: kubeAPIAccessMountPath + "/ca.crt"},
 		corev1.EnvVar{Name: "CREDENTIAL_PROXY_KUBE_TOKEN_FILE", Value: kubeAPIAccessMountPath + "/token"},
@@ -5644,6 +5647,7 @@ func mergeCredentialProxyEnv(managed, custom []corev1.EnvVar) []corev1.EnvVar {
 		// One that could set the revocation switch would start the
 		// revocation process on a broker the operator did not arm for it.
 		credentialProxySessionRevocationsEnvVar,
+		credentialProxyTaskRevocationsEnvVar,
 		// The revocation process's bus client reads these too: one that
 		// could set the TLS server name would point its certificate check at
 		// a name the bus does not carry, and one that could set the token

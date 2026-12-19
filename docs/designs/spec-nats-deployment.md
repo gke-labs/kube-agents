@@ -1594,8 +1594,15 @@ render, and that the policy carries its pin. RBAC an install adds outside the op
 such as a GitOps overlay, is outside that check. On those terms it is a boundary between
 the containers of one pod, which the paragraph above says a bus-audience token cannot be,
 and it holds only while every one of them does. The operator reserves `a2a-bus-agent-api-auth`, for the gateway's `agent-api-auth`
-container, in the same two layers as `a2a-bus`. Nothing projects it or maps it yet, and no
-install sets the extra-audience list.
+container, in the same two layers as `a2a-bus`. Nothing projects it or maps it yet.
+
+Every install's callout now sets the extra-audience list to `a2a-bus-broker-taskends`. Where the
+broker verifies task credentials without the session view, the operator projects a token for that
+audience into the broker container alone, and the map's `broker-taskends` entry, keyed on the
+broker's ServiceAccount and that audience, grants only a subscribe on `credential.task.end` and
+its own inbox. With the session view, the broker's own `a2a-bus` identity carries that subscribe
+instead, and nothing is projected for the extra audience. The webhook reserves it as it does
+`a2a-bus`.
 
 The callout service runs in its own `AUTH` account - not `$SYS`, despite subscribing to
 a `$SYS.REQ.*` subject - with 2 replicas, joined in a queue group. The queue group is

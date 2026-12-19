@@ -461,6 +461,7 @@ var a2aIdentityMapSchemaKeys = map[string][]string{
 	"8":  {"account", "denyPublish", "denySubscribe", "draining", "grants", "identities", "narrowing", "notAfter", "profile", "publish", "serviceAccount", "shard", "shards", "subscribe", "tier", "topics", "user", "version"},
 	"9":  {"account", "denyPublish", "denySubscribe", "draining", "grants", "held", "identities", "narrowing", "notAfter", "profile", "publish", "serviceAccount", "shard", "shards", "subscribe", "tier", "topics", "user", "version"},
 	"10": {"account", "denyPublish", "denySubscribe", "draining", "grants", "held", "identities", "narrowing", "notAfter", "profile", "publish", "serviceAccount", "shard", "shards", "subscribe", "tier", "topics", "user", "version"},
+	"11": {"account", "audience", "denyPublish", "denySubscribe", "draining", "grants", "held", "identities", "narrowing", "notAfter", "profile", "publish", "serviceAccount", "shard", "shards", "subscribe", "tier", "topics", "user", "version"},
 }
 
 // The schema constant is the newest version the table records, and each

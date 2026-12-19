@@ -120,7 +120,11 @@ const a2aIdentityMapSchemaAnnotation = "a2a.kubeagents.x-k8s.io/identity-map-sch
 //	     console server's principal, #9208): no new key, but a callout from
 //	     before it refuses the whole map, so the callout must roll with it
 //	     even where its image reference doesn't change
-const a2aIdentityMapSchema = "10"
+//	11 -> adds audience (an entry keyed on an extra token audience beside its
+//	     ServiceAccount: the broker's task credential end reader); a callout
+//	     must be started with that audience (A2A_TOKEN_EXTRA_AUDIENCES), so
+//	     it rolls with the map
+const a2aIdentityMapSchema = "11"
 
 const (
 	// Release surface, resolved by a2aReleaseImage like the gateway and the
@@ -154,6 +158,11 @@ const (
 	// construction and a change in the count rolls the callout once.
 	a2aCalloutAuthMapNameEnvVar   = "A2A_AUTHMAP_NAME"
 	a2aCalloutAuthMapShardsEnvVar = "A2A_AUTHMAP_SHARDS"
+
+	// a2aCalloutExtraAudiencesEnvVar names the token audiences besides the
+	// bus's that key map entries of their own (envExtraAudiences in
+	// a2a/cmd/authcallout).
+	a2aCalloutExtraAudiencesEnvVar = "A2A_TOKEN_EXTRA_AUDIENCES"
 
 	// a2aReservedAddresseesSeparator joins the list. The callout's
 	// authcallout.ParseReservedAddressees splits on a bare comma.
@@ -829,6 +838,12 @@ func buildA2ACalloutDeployment(agent *agentv1alpha1.PlatformAgent, taskSigningPu
 							{Name: a2aCalloutAuthMapShardsEnvVar, Value: strconv.Itoa(authMapShards)},
 							{Name: "A2A_AUTHMAP_KEY", Value: a2aAuthMapKey},
 							{Name: "A2A_TOKEN_AUDIENCE", Value: a2aBusTokenAudience},
+							// The audiences besides it that key map entries of
+							// their own (authcallout.NewTokenValidator): the
+							// broker's task credential end reader
+							// (brokerTaskEndsIdentity). A token for one that no
+							// entry names resolves to nothing.
+							{Name: a2aCalloutExtraAudiencesEnvVar, Value: a2aBrokerTaskEndsTokenAudience},
 							// The longest a profile task's credential may live
 							// (#3889): the same resolver the dispatch config
 							// clamps task deadlines with, so the dispatcher never

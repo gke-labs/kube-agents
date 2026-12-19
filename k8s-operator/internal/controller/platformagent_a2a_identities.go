@@ -113,6 +113,12 @@ type a2aIdentity struct {
 	// sessionIdentity for why that is fail-closed rather than fussy.
 	narrowing string
 
+	// audience, when set, is the extra token audience this principal's entry
+	// is keyed on beside its ServiceAccount (authcallout.Identity.Audience):
+	// a container that alone mounts a token for it is a principal of its
+	// own. Only for a2aAuthCallout, and never with narrowing.
+	audience string
+
 	// notAfter, when set, is the instant the callout stops authenticating
 	// this principal and the latest any JWT minted for it expires. Set on
 	// the bus migration's per-run principals at the run's deadline. Only
@@ -392,9 +398,10 @@ const (
 	// against plugin env both.
 	a2aBusUserEnv = "A2A_BUS_USER"
 
-	// a2aBusTokenFileEnv is NOT rendered by the operator: the client falls
-	// back to a2aBusTokenPath/a2aBusTokenFile, which is where the projection
-	// lands. It is named here only so the reservation can name it. Setting it
+	// a2aBusTokenFileEnv is rendered by the operator only on the broker
+	// container, for the task-end reader's token on an install without the
+	// session view; everywhere else the client falls back to
+	// a2aBusTokenPath/a2aBusTokenFile, which is where the projection lands. It is named here only so the reservation can name it. Setting it
 	// points the client at a different file to present as its bearer token,
 	// and a2a/cmd/a2a/main.go prefers it unconditionally with no fallback --
 	// deliberately, because a caller who names a token file and is quietly

@@ -3394,7 +3394,7 @@ apiVersion: v1
 data:
   identities.json: |
     {
-      "version": "de35b880e8718bd9",
+      "version": "037d3d81fbef961d",
       "shard": 0,
       "shards": 1,
       "identities": [
@@ -3686,6 +3686,7 @@ data:
               "$JS.FC.KV_PROFILE_LEASES.>",
               "a2a.dispatch.*.*.*",
               "a2a.cap.verify.dispatcher",
+              "credential.task.end",
               "_INBOX.dispatcher.>"
             ],
             "subscribe": [
@@ -3704,7 +3705,7 @@ metadata:
   annotations:
     kubeagents.x-k8s.io/a2a-authmap-shard: "0"
     kubeagents.x-k8s.io/a2a-authmap-shards: "1"
-    kubeagents.x-k8s.io/a2a-authmap-version: de35b880e8718bd9
+    kubeagents.x-k8s.io/a2a-authmap-version: 037d3d81fbef961d
   labels:
     app.kubernetes.io/instance: kubeagents-system-platformagent
     app.kubernetes.io/managed-by: platformagent-controller
@@ -3885,7 +3886,7 @@ spec:
   template:
     metadata:
       annotations:
-        a2a.kubeagents.x-k8s.io/identity-map-schema: "10"
+        a2a.kubeagents.x-k8s.io/identity-map-schema: "11"
       labels:
         app: platformagent-a2a-callout
         app.kubernetes.io/instance: kubeagents-system-platformagent
@@ -3920,6 +3921,8 @@ spec:
               value: identities.json
             - name: A2A_TOKEN_AUDIENCE
               value: a2a-bus
+            - name: A2A_TOKEN_EXTRA_AUDIENCES
+              value: a2a-bus-broker-taskends
             - name: A2A_TASK_CREDENTIAL_MAX_LIFETIME
               value: 6h0m0s
             - name: A2A_RESERVED_PRINCIPALS

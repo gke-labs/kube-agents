@@ -12408,5 +12408,145 @@ class A3TheConsoleReportChannelsShowOnlyWhatTheAskerMayRead(unittest.TestCase):
         self.assertNotIn("Tier", body)
 
 
+class A3TheTaskEndReaderRendersWithTaskSigning(unittest.TestCase):
+    """The broker's task credential end reader renders whenever task signing is on.
+
+    A task credential that carries a permit stops being honoured once its task
+    ends only if the broker's revocation process hears the dispatcher's end on
+    `credential.task.end`. So the process, and the broker identity's subscribe
+    grant on that subject, render whenever the broker verifies task
+    credentials (its profile role with the task-signing key), whatever the
+    session view, and not otherwise. The grant follows the callout map's
+    profile entries, which are the broker's profile callers.
+    """
+
+    _DIR = "k8s-operator/internal/controller/"
+    _FIXTURES = "a2a/authcallout/testdata/"
+
+    def _src(self, name: str) -> str:
+        return (h.REPO_ROOT / (self._DIR + name)).read_text()
+
+    def test_A3_the_task_end_reader_and_grant_render_whenever_task_signing_is_on(self) -> None:
+        revocations = self._src("credential_proxy_session_revocations.go")
+        enabled = h.go_function_body(revocations, "credentialProxyTaskRevocationsEnabled")
+        self.assertIn('return profiles.enabled() && profiles.TaskSigningPublic != ""', enabled,
+                      "the task half is not gated on the broker verifying task credentials")
+        self.assertNotIn("Session", enabled, "the task half is gated on the session view")
+        process = h.go_function_body(revocations, "credentialProxyRevocationsProcessEnabled")
+        self.assertIn(
+            "return credentialProxySessionRevocationsEnabled(agent, profiles) || credentialProxyTaskRevocationsEnabled(profiles)",
+            process,
+            "the process does not run for task credentials alone",
+        )
+        broker = self._src("credential_proxy_manifests.go")
+        self.assertIn(
+            "if credentialProxyRevocationsProcessEnabled(agent, profiles) {\n\t\twithCredentialProxySessionRevocations(",
+            broker,
+            "the bus token and CA are not mounted whenever the process runs",
+        )
+        manifests = self._src("platformagent_manifests.go")
+        self.assertIn("envVars = append(envVars, credentialProxyTaskRevocationsEnv(agent, profiles)...)", manifests,
+                      "the broker does not carry the task half's environment")
+        task_env = h.go_function_body(revocations, "credentialProxyTaskRevocationsEnv")
+        self.assertIn("if !credentialProxyTaskRevocationsEnabled(profiles) {\n\t\treturn nil", task_env)
+        self.assertIn("{Name: credentialProxyTaskRevocationsEnvVar, Value: \"1\"}", task_env)
+        # The grant: the map adds it to the broker exactly when it carries a
+        # profile entry, the entries the broker's profile callers come from.
+        authmap = h.go_function_body(self._src("platformagent_a2a_authmap.go"), "renderA2AAuthMapHeld")
+        self.assertIn("profileEntries := len(agentProfileMapEntries(agent, profiles)) > 0", authmap)
+        self.assertIn("id = withBrokerTaskEnds(id, profileEntries && sessionView)", authmap)
+        self.assertIn("if id, ok := brokerTaskEndsIdentityFor(agent, agent.Namespace); ok {", authmap)
+        callers = h.go_function_body(self._src("credential_proxy_profiles.go"), "brokerProfileIdentities")
+        self.assertIn("agentProfileMapEntries(agent, profiles)", callers,
+                      "the broker's profile callers no longer come from the map's profile entries")
+        grant = h.go_function_body(revocations, "withBrokerTaskEnds")
+        self.assertIn("if id.user != a2aBrokerBusUser || !profileEntries {\n\t\treturn id", grant)
+        self.assertIn("append(slices.Clone(id.subscribe), a2aTaskCredentialEndSubject)", grant)
+        self.assertIn('a2aTaskCredentialEndSubject = "credential.task.end"', revocations)
+
+    def test_A3_the_rendered_maps_grant_the_task_end_read_with_profiles_alone(self) -> None:
+        """One reader per map with profile entries: the task reader's own entry, else the broker."""
+        seen = {True: 0, False: 0}
+        reader_seen = 0
+        for path in sorted((h.REPO_ROOT / self._FIXTURES).glob("rendered-identity-map*.json")):
+            identities = json.loads(path.read_text())["identities"]
+            profiles = any(i.get("narrowing") == "profile" for i in identities)
+            reader = any(i["user"] == "broker-taskends" for i in identities)
+            if reader:
+                reader_seen += 1
+                self.assertTrue(profiles, f"{path.name}: the task reader is rendered with no profile entry")
+            for entry in identities:
+                subscribe = (entry.get("grants") or {}).get("subscribe") or []
+                if entry["user"] == "broker":
+                    seen[profiles] += 1
+                    want = ["credential.session.turnend", "credential.schedule.reply.>"]
+                    if profiles and not reader:
+                        want.append("credential.task.end")
+                    self.assertEqual(want, subscribe, f"{path.name}: the broker's subscribe grants")
+                elif entry["user"] == "broker-taskends":
+                    self.assertIn("credential.task.end", subscribe, f"{path.name}: the task reader's subscribe grants")
+                else:
+                    self.assertNotIn("credential.task.end", subscribe, f"{path.name}: {entry['user']} may read credential.task.end")
+        self.assertTrue(seen[True] and seen[False], f"the fixtures lack a map with or without profile entries: {seen}")
+        self.assertTrue(reader_seen, "no fixture carries the task reader's entry")
+
+    def test_A3_the_task_reader_holds_the_task_end_read_and_its_inbox_alone(self) -> None:
+        """(a) The task reader's grants are exactly the task end read and its own inbox."""
+        revocations = self._src("credential_proxy_session_revocations.go")
+        body = h.go_function_body(revocations, "brokerTaskEndsIdentity")
+        publish = re.search(r"\n\t\tpublish:\s*\[\]string\{(.*?)\n\t\t\}", body, re.DOTALL)
+        subscribe = re.search(r"\n\t\tsubscribe:\s*\[\]string\{(.*?)\n\t\t\}", body, re.DOTALL)
+        self.assertIsNotNone(publish, "brokerTaskEndsIdentity sets publish in a shape this test cannot read")
+        self.assertIsNotNone(subscribe, "brokerTaskEndsIdentity sets subscribe in a shape this test cannot read")
+        entries = lambda block: re.findall(r'^\t\t\t(\S+),$', block, re.MULTILINE)
+        self.assertEqual(['"_INBOX.broker-taskends.>"'], entries(publish.group(1)), "the task reader's publish grants")
+        self.assertEqual(["a2aTaskCredentialEndSubject", '"_INBOX.broker-taskends.>"'], entries(subscribe.group(1)),
+                         "the task reader's subscribe grants")
+        self.assertNotRegex(body, r"denyPublish|denySubscribe|narrowing|\$JS", "the task reader grows a deny, a narrowing or a JetStream subject")
+        self.assertIn("audience:       a2aBrokerTaskEndsTokenAudience,", body)
+        self.assertIn('a2aBrokerTaskEndsBusUser = "broker-taskends"', revocations)
+        for path in sorted((h.REPO_ROOT / self._FIXTURES).glob("rendered-identity-map*.json")):
+            for entry in json.loads(path.read_text())["identities"]:
+                if entry["user"] != "broker-taskends":
+                    continue
+                self.assertEqual(
+                    {"publish": ["_INBOX.broker-taskends.>"], "subscribe": ["credential.task.end", "_INBOX.broker-taskends.>"]},
+                    entry["grants"],
+                    f"{path.name}: the task reader's grants",
+                )
+                self.assertEqual("a2a-bus-broker-taskends", entry.get("audience"), f"{path.name}: the task reader's audience")
+
+    def test_A3_without_the_session_view_the_broker_pod_mounts_the_task_readers_token_alone(self) -> None:
+        """(b) No session view: the broker pod mounts the task reader's token, not the broker identity's."""
+        revocations = self._src("credential_proxy_session_revocations.go")
+        only = h.go_function_body(revocations, "credentialProxyTaskReaderOnly")
+        self.assertIn("return credentialProxyTaskRevocationsEnabled(profiles) && !a2aSessionClusterViewEnabled(agent)", only)
+        mount = h.go_function_body(revocations, "withCredentialProxySessionRevocations")
+        self.assertIn(
+            "if taskReaderOnly {\n\t\ttoken.Name = a2aBrokerTaskEndsTokenVolume\n"
+            "\t\ttoken.Projected.Sources[0].ServiceAccountToken.Audience = a2aBrokerTaskEndsTokenAudience\n",
+            mount,
+            "the task reader's install mounts the broker identity's token",
+        )
+        self.assertIn(
+            "withCredentialProxySessionRevocations(agent, &dep.Spec.Template.Spec, credentialProxyTaskReaderOnly(agent, profiles))",
+            self._src("credential_proxy_manifests.go"),
+        )
+        env = h.go_function_body(revocations, "credentialProxyTaskRevocationsEnv")
+        self.assertIn("case credentialProxyTaskReaderOnly(agent, profiles):", env)
+        self.assertIn("corev1.EnvVar{Name: a2aBusUserEnv, Value: a2aBrokerTaskEndsBusUser},", env)
+        self.assertIn('corev1.EnvVar{Name: a2aBusTokenFileEnv, Value: a2aBrokerTaskEndsTokenPath + "/" + a2aBusTokenFile},', env)
+
+    def test_A3_with_the_session_view_the_broker_gains_the_task_end_read_alone(self) -> None:
+        """(c) Session view: the broker identity as before plus the task subscribe, and no task reader."""
+        authmap = h.go_function_body(self._src("platformagent_a2a_authmap.go"), "renderA2AAuthMapHeld")
+        self.assertIn("if profileEntries && !sessionView {", authmap, "the task reader renders beside the session view")
+        self.assertIn("id = withBrokerTaskEnds(id, profileEntries && sessionView)", authmap,
+                      "the broker gains the task subscribe without the session view")
+        body = h.go_function_body(self._src("credential_proxy_session_revocations.go"), "brokerBusIdentity")
+        subscribe = re.search(r"\n\t\tsubscribe:\s*\[\]string\{(.*?)\n\t\t\}", body, re.DOTALL)
+        self.assertEqual(["a2aSessionTurnEndSubject", "a2aScheduleReplyWildcard"], re.findall(r"\b(a2a\w+),", subscribe.group(1)))
+
+
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()

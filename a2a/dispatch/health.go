@@ -35,6 +35,11 @@ type Health struct {
 	// couldn't be launched or read), retried each delay.
 	Breaker       map[string]int
 	HandOffFailed map[string]int
+	// PermitHeld is the part of Waiting held at this dispatcher's start, or
+	// after a silence of its task-end heartbeat, until a permit-carrying
+	// credential minted now would clear the revocation process's mark
+	// (permitHeld), by durable.
+	PermitHeld map[string]int
 	// OldestWait is the longest a waiting submission has been queued, by
 	// durable.
 	OldestWait map[string]time.Duration
@@ -104,7 +109,7 @@ func (d *Dispatcher) overCapReport(durables []string) (map[string]string, map[st
 	caps := map[string]string{}
 	oldest := map[string]time.Time{}
 	for _, w := range d.waiting {
-		if !stalled[w.durable] || w.why == "" || w.why == ReasonNoWorker || w.why == waitHandOffFailed || w.why == waitBreaker {
+		if !stalled[w.durable] || w.why == "" || w.why == ReasonNoWorker || w.why == waitHandOffFailed || w.why == waitBreaker || w.why == waitPermitHold {
 			continue
 		}
 		if at, seen := oldest[w.durable]; !seen || w.queued.Before(at) {
@@ -155,7 +160,7 @@ func (d *Dispatcher) Health() Health {
 	now := d.now()
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	h := Health{Running: map[string]int{}, Offering: map[string]int{}, Waiting: map[string]int{}, NoWorker: map[string]int{}, Breaker: map[string]int{}, HandOffFailed: map[string]int{},
+	h := Health{Running: map[string]int{}, Offering: map[string]int{}, Waiting: map[string]int{}, NoWorker: map[string]int{}, Breaker: map[string]int{}, HandOffFailed: map[string]int{}, PermitHeld: map[string]int{},
 		OldestWait: map[string]time.Duration{}, DroppedAnswers: d.droppedAnswers.Load(), SupervisorGiveUps: d.supervisorGiveUps.Load()}
 	// offering is the tasks out on offer: a waiting entry for one is not
 	// forgotten while its offer round runs, however long the accept
@@ -183,6 +188,8 @@ func (d *Dispatcher) Health() Health {
 			h.Breaker[w.durable]++
 		case waitHandOffFailed:
 			h.HandOffFailed[w.durable]++
+		case waitPermitHold:
+			h.PermitHeld[w.durable]++
 		}
 		if age := now.Sub(w.queued); age > h.OldestWait[w.durable] {
 			h.OldestWait[w.durable] = age
@@ -209,7 +216,7 @@ func (d *Dispatcher) Health() Health {
 
 func (d *Dispatcher) logHealth() {
 	h := d.Health()
-	d.log.Info("dispatcher health", "running", h.Running, "offering", h.Offering, "waiting", h.Waiting, "noWorker", h.NoWorker,
+	d.log.Info("dispatcher health", "running", h.Running, "offering", h.Offering, "waiting", h.Waiting, "noWorker", h.NoWorker, "permitHeld", h.PermitHeld,
 		"oldestWait", h.OldestWait, "droppedAnswers", h.DroppedAnswers, "supervisorGiveUps", h.SupervisorGiveUps)
 	if h.JobAdmission != "" {
 		d.log.Warn(jobRefusedHint, "err", h.JobAdmission)
@@ -217,7 +224,7 @@ func (d *Dispatcher) logHealth() {
 	if h.StopStream != "" {
 		d.log.Warn("the stop stream can't be read; a stop counts only if heard live", "err", h.StopStream)
 	}
-	var overCap, noWorker, held, failing []string
+	var overCap, noWorker, held, failing, permit []string
 	for _, durable := range h.Stalled {
 		switch h.Waiting[durable] {
 		case h.NoWorker[durable]:
@@ -226,6 +233,8 @@ func (d *Dispatcher) logHealth() {
 			held = append(held, durable)
 		case h.HandOffFailed[durable]:
 			failing = append(failing, durable)
+		case h.PermitHeld[durable]:
+			permit = append(permit, durable)
 		default:
 			overCap = append(overCap, durable)
 		}
@@ -245,6 +254,10 @@ func (d *Dispatcher) logHealth() {
 	if len(failing) > 0 {
 		d.log.Warn("admission stalled: every waiting submission's hand-off keeps failing (the lease can't be written, or an unattended task's Job can't be launched or read); check the bus and the lease bucket, or the Job (quota, RBAC, admission policy)",
 			"durables", failing, "stallAfter", d.cfg.StallAfter)
+	}
+	if len(permit) > 0 {
+		d.log.Warn("admission stalled: every waiting submission carries a permit and waits for a confirmed task-end heartbeat",
+			"durables", permit, "stallAfter", d.cfg.StallAfter)
 	}
 	if len(held) > 0 {
 		d.log.Warn("admission stalled: a breaker holds every waiting submission", "durables", held, "stallAfter", d.cfg.StallAfter)

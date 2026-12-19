@@ -515,6 +515,9 @@ func (b *bus) runPrepared(c *lib.Client, cfg Config, ti *testInstall, v Verifier
 	if err != nil {
 		b.t.Fatal(err)
 	}
+	// A permit-carrying task waits only for the first heartbeat here, not
+	// the skew after it (permitHeld); a test of the hold sets its own.
+	d.permitHold = time.Nanosecond
 	if prepare != nil {
 		prepare(d)
 	}
