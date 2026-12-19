@@ -41,7 +41,9 @@ none. Both verifiers hold that rule (`agents/platform/scripts/task_credential.py
   the built-in `unattended` tier, or a tier the tiers file defines in that mode.
   That credential reaches the audit-report routes of `REPORT_CREDENTIAL_ROUTES` in
   `credential_proxy.py`, plus the seven version-control read verbs for a schedule the broker's
-  `REPORT_VCS_READ_SCHEDULES` table lists on the task's profile (it ships empty), and no other route. Each other task with no cluster gets no broker
+  `REPORT_VCS_READ_SCHEDULES` table lists on the task's profile (it ships empty), plus, for a
+  built-in run of the `sa-role-watch` script on the `helpers` profile, the broker's three
+  sa-role-watch reads (`report_sa_role_watch_permits`, #5622), and no other route. Each other task with no cluster gets no broker
   credential and runs local commands only.
 
 The platform's fleet-wide work reads many projects in one run, and part of it reads no cluster
