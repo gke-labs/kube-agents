@@ -144,6 +144,17 @@ func collectorChildSealCommand(audit string) string {
 // to the cluster it delegated. It has no collector manifest of its own, so it finishes with the
 // waiver, as a parent without one always has.
 func collectorChildRecordSteps(audit string) string {
+	// DO NOT MERGE: twin-only for #9757, the direct-submission case: the
+	// compliance request gives no cluster task text, as a direct submission's
+	// doesn't, so the persona gives each child the item route's steps.
+	if audit == "compliance-audit" {
+		return "When every result is in, each child's report has a line `Saved verbatim to <path>`, the file its result was saved to. Never copy a child's quoted text into a file yourself. " +
+			"Give `assemble` one `--record-file` pair for each cluster you delegated; a cluster whose report has no `Saved verbatim to` line, or no report, gets its pair with nothing after the `=`. " +
+			fleetAuditFinishSteps(audit,
+				"--record-file <project>/<location>/<cluster>=<that child's saved path> ...",
+				collectorRecordWaiver) +
+			" If `assemble` refuses a record, that cluster is not inspected: never edit a saved file or run `assemble` again."
+	}
 	return "Each cluster task's text: run `python3 " + fleetAuditScripts + "collect.py " + audit +
 		" --project <project> --cluster <location>/<cluster> --scope-projects <project> --out " + collectorChildManifestFile + "`, " +
 		"then, as its own command, exactly `" + collectorChildSealCommand(audit) + "`, " +
