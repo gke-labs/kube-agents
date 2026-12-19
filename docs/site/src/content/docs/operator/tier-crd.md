@@ -9,9 +9,9 @@ A `Tier` names what a task may do. An `AgentProfile` lists the tiers it allows i
 
 **Profiles run at a `Tier`, and people are mapped to one in the PlatformAgent** (see [Mapping people to a tier](#mapping-people-to-a-tier)). The operator renders every `Tier` in the install's namespace into the ConfigMap `<agent>-a2a-tiers`. The capability verifier, the gateway and the auth callout read it and add each tier to their tier table, at the verb set its `mode` gives: `interactive` gets what `read` permits, and `unattended` what `unattended` permits.
 
-The built-in `read` and `unattended` tiers, and the legacy ones, are compiled in: a `Tier` with one of their names changes nothing, and a missing or unreadable file leaves the built-in set. A profile can list a tier in `allowedTiers` (see [AgentProfile](/kube-agents/operator/agentprofile-crd/)), and it renders worker pools for an `interactive` tier and Jobs for an `unattended` one. A person not mapped to a tier runs at `read`. (The full name is `tiers.kubeagents.x-k8s.io`, since Calico has a `tiers` resource of its own.) A later change enforces `writeMode`.
+The built-in `read` and `unattended` tiers, and the legacy ones, are compiled in: a `Tier` with one of their names changes nothing, and a missing or unreadable file leaves the built-in set. A profile can list a tier in `allowedTiers` (see [AgentProfile](/operator/agentprofile-crd/)), and it renders worker pools for an `interactive` tier and Jobs for an `unattended` one. A person not mapped to a tier runs at `read`. (The full name is `tiers.kubeagents.x-k8s.io`, since Calico has a `tiers` resource of its own.) A later change enforces `writeMode`.
 
-**Deleting a `Tier` is not a revoke.** A profile that served it drains it: nothing new starts there, but tasks already running at it finish, and the tier stays in the tiers file at its mode until the drain ends, so they're still judged at it. To end a profile's drain of it now, use the `kubeagents.x-k8s.io/end-tier-drain` annotation described on the [AgentProfile](/kube-agents/operator/agentprofile-crd/) page.
+**Deleting a `Tier` is not a revoke.** A profile that served it drains it: nothing new starts there, but tasks already running at it finish, and the tier stays in the tiers file at its mode until the drain ends, so they're still judged at it. To end a profile's drain of it now, use the `kubeagents.x-k8s.io/end-tier-drain` annotation described on the [AgentProfile](/operator/agentprofile-crd/) page.
 
 **A tier's `mode` can't change.** A grant already minted at the tier would gain or lose verbs with it, so the API server refuses the edit: a tier that needs the other mode is a new tier. Deleting a tier and recreating it under the same name with the other mode still re-scopes live grants, until they expire (`GrantTTL`, an hour). A `Tier` the components would skip, such as one named after a legacy tier or a built-in tier under another mode, reports `Accepted=False` with the reason.
 
@@ -62,7 +62,7 @@ If `tier-permissions.json` would still pass 960 KiB, nothing is rendered and the
 
 ### The built-in tiers
 
-The chart's built-in `read` and `unattended` tiers carry no `permissions` by default. The [preview](/kube-agents/reference/preview-features/) switch `platformAgent.security.tierIdentity: Enabled` gives them the rules in `charts/kube-agents/files/builtin-tier-read-rules.yaml`. It isn't for production yet, and it's only partly wired.
+The chart's built-in `read` and `unattended` tiers carry no `permissions` by default. The [preview](/reference/preview-features/) switch `platformAgent.security.tierIdentity: Enabled` gives them the rules in `charts/kube-agents/files/builtin-tier-read-rules.yaml`. It isn't for production yet, and it's only partly wired.
 
 Those rules allow get, list and watch on every built-in Kubernetes resource but Secrets. They also cover metrics, kube-agents' own resources, and the Argo CD, Flux and Config Sync resources it reads. Other CustomResourceDefinitions aren't listed. Once tier identity is wired, a task at a built-in tier can't read them until you add their groups in `platformAgent.security.builtinTierExtraReadRules`.
 

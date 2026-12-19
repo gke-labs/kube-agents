@@ -82,7 +82,7 @@ ARG KUBE_AGENTS_VERSION=dev
 # you do. The form is fixed (YYYYMMDDTHHMMSSZ), and both Hermes stages that
 # read it fail the build on any other: hermes-pruned also reads it as the time
 # it gives every file the upgrade wrote.
-ARG DEBIAN_SNAPSHOT=20261209T120000Z
+ARG DEBIAN_SNAPSHOT=20261217T120000Z
 # Where that day is read from: the root that holds the `debian` and
 # `debian-security` archives by day, over https with the CA bundle the Hermes
 # image ships. A build that cannot reach snapshot.debian.org passes a mirror
@@ -113,14 +113,24 @@ FROM --platform=$BUILDPLATFORM ${GOLANG_IMAGE}:${GOLANG_VERSION} AS watcher-buil
 ENV GOTOOLCHAIN=local
 ARG TARGETOS
 ARG TARGETARCH
+# go-fetch-retry runs a module fetch again on a transient Go module service
+# error (hack/go_fetch_retry.sh); verification is unchanged. The workflow's
+# step retry does not help here: a failed RUN keeps no module, so the retry
+# starts the download again from nothing and can meet the same outage (#9952).
+COPY --chmod=0755 hack/go_fetch_retry.sh /usr/local/bin/go-fetch-retry
 # go-licenses and identify_license at the versions hack/licenses/go.mod pins,
 # ahead of the sources so the layer caches.
 COPY hack/licenses/go.mod hack/licenses/go.sum /licenses/
-RUN go -C /licenses build -o /usr/local/bin/go-licenses github.com/google/go-licenses/v2 && \
-    go -C /licenses build -o /usr/local/bin/identify_license github.com/google/licenseclassifier/v2/tools/identify_license
-WORKDIR /workspace
-COPY k8s-operator/ /workspace/k8s-operator/
+RUN go-fetch-retry go -C /licenses build -o /usr/local/bin/go-licenses github.com/google/go-licenses/v2 && \
+    go-fetch-retry go -C /licenses build -o /usr/local/bin/identify_license github.com/google/licenseclassifier/v2/tools/identify_license
 WORKDIR /workspace/k8s-operator
+# The modules, ahead of the sources: the layer caches across source edits, and
+# the fetch is the last step here that reaches the network. GOPROXY=off after it
+# makes a module the download missed fail the build, not fetch with no retry.
+COPY k8s-operator/go.mod k8s-operator/go.sum ./
+RUN go-fetch-retry go mod download
+ENV GOPROXY=off
+COPY k8s-operator/ /workspace/k8s-operator/
 # Two binaries, one stage and one RUN: both are peer processes that
 # start-services.sh launches inside the credential-proxy sidecar, both come out
 # of the k8s-operator module already copied above, and a second RUN would buy a
@@ -149,13 +159,18 @@ FROM --platform=$BUILDPLATFORM ${GOLANG_IMAGE}:${GOLANG_VERSION} AS a2a-builder
 ENV GOTOOLCHAIN=local
 ARG TARGETOS
 ARG TARGETARCH
+# The same module fetch retry as watcher-builder above, for the same reason.
+COPY --chmod=0755 hack/go_fetch_retry.sh /usr/local/bin/go-fetch-retry
 # go-licenses at the version hack/licenses/go.mod pins, ahead of the sources
 # so its layer caches.
 COPY hack/licenses/go.mod hack/licenses/go.sum /licenses/
-RUN go -C /licenses build -o /usr/local/bin/go-licenses github.com/google/go-licenses/v2
-WORKDIR /workspace
-COPY a2a/ /workspace/a2a/
+RUN go-fetch-retry go -C /licenses build -o /usr/local/bin/go-licenses github.com/google/go-licenses/v2
 WORKDIR /workspace/a2a
+# The modules ahead of the sources, then GOPROXY=off, as in watcher-builder.
+COPY a2a/go.mod a2a/go.sum ./
+RUN go-fetch-retry go mod download
+ENV GOPROXY=off
+COPY a2a/ /workspace/a2a/
 RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} \
     go build -ldflags="-w -s" -o /workspace/bin/a2a ./cmd/a2a/ && \
     CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} \
@@ -504,9 +519,9 @@ ARG TARGETARCH
 ARG UV_VERSION=0.13.13
 ARG UV_SHA256_AMD64=926d1122d4033fc7ff0d710d65430d98fdb2fad1fd527ee7fb78ad244910a271
 ARG UV_SHA256_ARM64=f6eab0649a3544e687ef5ecacac27130054fbbb53251f9bc97302bd10cd95fbe
-ARG NODE_VERSION=26.15.0
-ARG NODE_SHA256_AMD64=8cca2e7a67e8e7d21ba7929638b18c5ad1c77a3229c1105b687dd1522b7c3fc6
-ARG NODE_SHA256_ARM64=9e5b85bcf94d014fa1790a3215f9d72974ad5832fa9f9b9459fa01d415fd30af
+ARG NODE_VERSION=26.15.1
+ARG NODE_SHA256_AMD64=382e7f8a496c242fcfa2063d23d7904cb5b0629a6cb059e26548f047511e41ae
+ARG NODE_SHA256_ARM64=47740c479c839dec174bfffccda8207540211c4d33031759fa168472f2fa6420
 ARG NPM_VERSION=11.21.3
 RUN --mount=type=bind,source=deploy/docker/python-security-overrides.txt,target=/tmp/python-security-overrides.txt \
     --mount=type=bind,source=deploy/docker/patches/apply_python_overrides.py,target=/tmp/apply_python_overrides.py \
@@ -2055,6 +2070,15 @@ RUN install -m 0644 /tmp/kanban-scheduling/kanban_priority.py /opt/hermes/hermes
 # the fix. See the module docstring in
 # deploy/docker/patches/apply_api_error_header_ctrl.py.
 #
+# api_inbound_count rides it too (#10207): the API server's turns never reach
+# pre_gateway_dispatch, where chat_metrics counts inbound messages, so an
+# install driven only through the agent API read as idle and the idle policy
+# hibernated its scheduled audits. One insertion in connect() wraps the
+# /v1/chat/completions, /v1/responses and /v1/runs handlers to count an
+# answered turn on the chat_metrics registry unless a relay, wake or eval-run
+# marker header rides it. See the module docstring in
+# deploy/docker/patches/apply_api_inbound_count.py.
+#
 # permission_refusal_stop rides it too (#1946, #1943): a worker refused a write
 # by the command policy kept trying the change another way until its step
 # budget ran out; the stock loop guardrails count identical retries and reset on
@@ -2166,6 +2190,8 @@ COPY deploy/docker/patches/apply_kanban_guardrail_exit.py \
      deploy/docker/patches/verify_api_failure_reason_header.py \
      deploy/docker/patches/apply_api_error_header_ctrl.py \
      deploy/docker/patches/verify_api_error_header_ctrl.py \
+     deploy/docker/patches/apply_api_inbound_count.py \
+     deploy/docker/patches/verify_api_inbound_count.py \
      deploy/docker/patches/apply_ssh_shared_master.py \
      deploy/docker/patches/verify_ssh_shared_master.py \
      deploy/docker/patches/apply_cluster_dns_not_local.py \
@@ -2191,6 +2217,7 @@ RUN /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/apply_state_db_sync
     /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/apply_quiet_rate_limit_exit.py /opt/hermes && \
     /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/apply_api_failure_reason_header.py /opt/hermes && \
     /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/apply_api_error_header_ctrl.py /opt/hermes && \
+    /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/apply_api_inbound_count.py /opt/hermes && \
     /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/apply_ssh_shared_master.py /opt/hermes && \
     /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/apply_cluster_dns_not_local.py /opt/hermes && \
     /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/apply_shutdown_diag_names.py /opt/hermes && \
@@ -2214,6 +2241,7 @@ RUN /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/apply_state_db_sync
     grep -q 'kube-agents patch: quiet_rate_limit_exit' /opt/hermes/cli.py && \
     grep -q 'kube-agents patch: api_failure_reason_header' /opt/hermes/gateway/platforms/api_server_openai_routes.py && \
     grep -q 'kube-agents patch: api_error_header_ctrl' /opt/hermes/gateway/platforms/api_server_openai_routes.py && \
+    grep -q 'kube-agents patch: api_inbound_count' /opt/hermes/gateway/platforms/api_server.py && \
     grep -q 'def close_master(self):' /opt/hermes/tools/environments/ssh.py && \
     grep -q '"ServerAliveInterval=15", "-o", "ServerAliveCountMax=3"' /opt/hermes/tools/environments/ssh.py && \
     grep -q 'kube-agents patch: cluster-dns-not-local' /opt/hermes/agent/model_metadata.py && \
@@ -2229,6 +2257,7 @@ RUN /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/apply_state_db_sync
     /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/verify_quiet_rate_limit_exit.py && \
     /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/verify_api_failure_reason_header.py && \
     /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/verify_api_error_header_ctrl.py && \
+    /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/verify_api_inbound_count.py && \
     /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/verify_ssh_shared_master.py && \
     /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/verify_cluster_dns_not_local.py && \
     /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/verify_shutdown_diag_names.py && \

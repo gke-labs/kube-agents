@@ -28,6 +28,9 @@ const (
 type alertPost struct {
 	thread, text string
 	chat         json.RawMessage
+	// incidentSource is the incident source the route posted the report
+	// with, which the post is kept with for the relay.
+	incidentSource string
 }
 
 // alertReporter is a Slack home channel that opens a thread for each new
@@ -44,10 +47,10 @@ func (f *alertReporter) homeChannel() string { return "C0HOME" }
 
 func (f *alertReporter) Backend() string { return lib.NotifyPlatformSlack }
 
-func (f *alertReporter) postHomeReport(_ context.Context, home, thread, text string, chat json.RawMessage) (homePost, error) {
+func (f *alertReporter) postHomeReport(_ context.Context, home, thread, text string, chat json.RawMessage, incidentSource string) (homePost, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.posts = append(f.posts, alertPost{thread, text, chat})
+	f.posts = append(f.posts, alertPost{thread, text, chat, incidentSource})
 	if thread != "" && thread == f.refuse {
 		return homePost{}, errors.New("slack answered thread_not_found")
 	}
