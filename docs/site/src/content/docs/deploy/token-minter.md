@@ -6,7 +6,7 @@ sidebar:
 ---
 
 :::note
-Only an install whose GitOps repository is on GitHub uses Minty. A GitLab, Gitea or Bitbucket install has no GitHub App, no token minter and no Cloud KMS key: the credential broker holds the forge's access token in a Kubernetes Secret. See [GitLab as the GitOps forge](/kube-agents/install/gitlab/), [Gitea as the GitOps forge](/kube-agents/install/gitea/) and [Bitbucket as the GitOps forge](/kube-agents/install/bitbucket/).
+Only an install whose GitOps repository is on GitHub uses Minty. A GitLab, Gitea or Bitbucket install has no GitHub App, no token minter and no Cloud KMS key: the credential broker holds the forge's access token in a Kubernetes Secret. See [GitLab as the GitOps forge](/install/gitlab/), [Gitea as the GitOps forge](/install/gitea/) and [Bitbucket as the GitOps forge](/install/bitbucket/).
 :::
 
 Minty is the GitHub Token Minter — an in-cluster service that mints short-lived (1-hour) repository-scoped GitHub App installation tokens on demand for the Platform Agent's `submit-suggestion`, `fleet-audit`, and `github-issue-resolver` skills, and read-only tokens for the credential broker's own clones of the repositories registered as context. The GitHub App's private key never leaves GCP KMS.
@@ -79,7 +79,7 @@ When the install's GitHub forge is at a GitHub Enterprise Server host, Minty min
 
 ## Behind an outbound proxy
 
-With [`platformAgent.proxy`](/kube-agents/operator/platformagent-crd/#specproxy) set, the chart gives Minty the proxy variables, adds the rules in `platformAgent.proxy.egress` to its NetworkPolicy, and, with `caBundleRef`, mounts the proxy's CA at `/etc/kube-agents/outbound-ca/ca.crt` and adds that directory to `SSL_CERT_DIR`. Minty's outside calls then go through the proxy, and the proxy must admit these hosts: `api.github.com` (or the GitHub Enterprise Server host), `cloudkms.googleapis.com`, and `accounts.google.com` and `www.googleapis.com`, which it reads to verify the caller's Google token.
+With [`platformAgent.proxy`](/operator/platformagent-crd/#specproxy) set, the chart gives Minty the proxy variables, adds the rules in `platformAgent.proxy.egress` to its NetworkPolicy, and, with `caBundleRef`, mounts the proxy's CA at `/etc/kube-agents/outbound-ca/ca.crt` and adds that directory to `SSL_CERT_DIR`. Minty's outside calls then go through the proxy, and the proxy must admit these hosts: `api.github.com` (or the GitHub Enterprise Server host), `cloudkms.googleapis.com`, and `accounts.google.com` and `www.googleapis.com`, which it reads to verify the caller's Google token.
 
 Minty reads its key from Cloud KMS when it starts. If it cannot reach the proxy, or refuses its certificate, the new pods do not become ready and the rollout stops. At the default two replicas, one earlier pod keeps serving; with one replica, none does. The pod log names the cause.
 
@@ -180,7 +180,7 @@ On the other paths, Terraform owns these objects: the [`github-minter`](https://
 
    If you used other names in items 2 to 4, set `githubMinter.ksaName`, `githubMinter.gsaName` and the `githubMinter.kms` values to match. When `appId` is empty, the chart renders no `github-app-credentials` Secret, and one with the key `app-id` must exist in the release namespace.
 
-   The `githubMinter` values configure the minter only. Declare the repositories for the agent in `platformAgent.integration.forges` and `repositories` ([`spec.integration`](/kube-agents/operator/platformagent-crd/#specintegration)). Without that declaration, the minter works and the agent has no GitOps repository.
+   The `githubMinter` values configure the minter only. Declare the repositories for the agent in `platformAgent.integration.forges` and `repositories` ([`spec.integration`](/operator/platformagent-crd/#specintegration)). Without that declaration, the minter works and the agent has no GitOps repository.
 
 7. A check. Wait for the minter with `kubectl rollout status deployment/github-token-minter -n kubeagents-system`. Then ask it for a token as [Manual testing](#manual-testing) shows, with your release namespace and the broker's ServiceAccount name in the commands. A 200 answer with a token shows that each item is in place for that repository.
 
@@ -215,7 +215,7 @@ That is why the install pre-provisions GSAs and Workload Identity bindings (the 
 
 An estate that grants cloud access to in-cluster workloads as `principal://` members can keep that model for everything except the GSA itself. The token the credential broker presents to Minty must be issued by `accounts.google.com` and carry a GSA's `email`, so the broker needs a GSA it can obtain an ID token for.
 
-Two routes reach one. The default is the GKE Workload Identity binding on the broker's ServiceAccount (`kubeagents-platform-agent` by default), which `kube-agents-iam` creates, with the `iam.gke.io/gcp-service-account` annotation the operator applies ([Security and IAM](/kube-agents/reference/security-and-iam/)). The other is `spec.security.workloadIdentityFederation`, under which the broker exchanges its projected token through a Workload Identity pool and impersonates the same GSA. That route adds a second `roles/iam.workloadIdentityUser` binding on the GSA, for the `principal://` member of the broker's ServiceAccount; the default binding and the annotation stay ([Credential isolation](/kube-agents/reference/credential-isolation/#running-the-shell-in-its-own-pod)). On either route the GSA needs no project role for minting: the rule checks its email, and Minty signs with its own identity.
+Two routes reach one. The default is the GKE Workload Identity binding on the broker's ServiceAccount (`kubeagents-platform-agent` by default), which `kube-agents-iam` creates, with the `iam.gke.io/gcp-service-account` annotation the operator applies ([Security and IAM](/reference/security-and-iam/)). The other is `spec.security.workloadIdentityFederation`, under which the broker exchanges its projected token through a Workload Identity pool and impersonates the same GSA. That route adds a second `roles/iam.workloadIdentityUser` binding on the GSA, for the `principal://` member of the broker's ServiceAccount; the default binding and the annotation stay ([Credential isolation](/reference/credential-isolation/#running-the-shell-in-its-own-pod)). On either route the GSA needs no project role for minting: the rule checks its email, and Minty signs with its own identity.
 
 ## The minter image
 
@@ -272,5 +272,5 @@ A 200 response whose body is the short-lived, repository-scoped GitHub installat
 
 ## Where to go next
 
-- [Declarative workflow](/kube-agents/concepts/declarative-workflow/) — the `submit-suggestion` skill that uses Minty.
+- [Declarative workflow](/concepts/declarative-workflow/) — the `submit-suggestion` skill that uses Minty.
 - [`k8s-operator/config/integrations/github/README.md`](https://github.com/gke-labs/kube-agents/blob/main/k8s-operator/config/integrations/github/README.md) — the kustomize overlay's reference notes.
