@@ -65,7 +65,7 @@ func (d *Dispatcher) tierEndedOn(h *holding) bool {
 // for an abandoned task says failed, and whichever lands first is the
 // task's end), then the settlement.
 func (d *Dispatcher) endTierHeld(ctx context.Context, log *slog.Logger, del lib.Delivery, h *holding, key string, rec lib.LeaseRecord) {
-	log.Info("an administrator ended this tier's drain; ending the task", "pod", rec.Pod, "tier", h.tier)
+	log.Info("an administrator ended this tier's drain; ending the task", "pod", rec.Pod)
 	if !d.publishTerminalRetry(ctx, log, del, h, lib.StateCanceled, ReasonTierEnded,
 		fmt.Sprintf("an administrator ended tier %s's drain on profile %s", h.tier, h.profile)) {
 		return

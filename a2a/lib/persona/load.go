@@ -434,6 +434,18 @@ func (l *loader) optional(raw map[string]json.RawMessage) (Optional, []string) {
 			l.add(ManifestFile, field, "is not an optional field: a persona field that grants or limits authority, and every field a worker checks at the top level, is set at the top level, never under optional")
 			continue
 		}
+		// The block doesn't nest. Validating says so by name; a worker
+		// ignores it as it ignores any key it doesn't know, as workers before
+		// this check did, so a persona that loaded on the release before
+		// still loads (#9721). Nothing reads an inner block either way.
+		if strings.EqualFold(key, "optional") {
+			if l.opts.StrictOptional {
+				l.add(ManifestFile, field, "can't hold another optional block: the optional fields go directly under optional")
+			} else {
+				ignored = append(ignored, key)
+			}
+			continue
+		}
 		if !slices.Contains(OptionalKeys, key) {
 			if l.opts.StrictOptional {
 				l.add(ManifestFile, field, "is not a known optional field (%s); adding one is a deliberate change to persona.OptionalKeys",

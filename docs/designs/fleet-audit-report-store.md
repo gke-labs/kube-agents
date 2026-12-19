@@ -127,7 +127,7 @@ in the run record, read as `finish` begins, else the in-flight note's, else null
 `silent_floor` when set, `ledger_held_open`), the ids that this and earlier runs reported as
 dropped under a gap, or with no forge the ids that left under a gap, until a run with full coverage clears them (`reported_under_gap`, when not empty), whether the run was scheduled (`scheduled`) and the gaps of the last scheduled
 run (`scheduled_coverage_gaps`), the ids the last scheduled run published (`scheduled_published_ids`), the ids of
-its noted objects (`scheduled_noted_ids`), and the
+its noted objects and set-aside keys (`scheduled_noted_ids`), and the
 ids a scheduled run reported under a gap (`scheduled_reported_under_gap`) ([ledger design §7.5](fleet-audit-issue-ledger.md)).
 The `scheduled_*` keys are the record of the last scheduled run, not this run's own answer: an
 on-demand run copies them from the record before it. A run that `precheck` closed from the stored
@@ -474,11 +474,14 @@ Whether a run is in flight comes from the lease `start` takes — the in-flight 
 `/opt/data/scratch/inflight_<audit-id>.json` — not from a file in the store. `report_status.py`
 reads it with the lease's own TTL (`INFLIGHT_TTL_SECONDS`, copied into `report_status.py` as
 `INFLIGHT_TTL_S` and pinned equal by a test) and reports each stream, across all its repositories,
-as `never` (no lease and no stored run), `completed`, `running`, `died` (a lease older than the TTL
-that never finished), or `error` (a store file that would not parse, a scratch directory or note
+as `never` (no lease and no stored run), `completed`, `failed` (a stored run whose top-level
+`outcome` is `failed`: a helper that stored a failure instead of a report, whose counts project as
+null; an envelope with no `outcome`, as every fleet-audit run writes, is a report), `running`,
+`died` (a lease older than the TTL that never finished), or `error` (a store file that would not parse, a scratch directory or note
 that could not be read, or a repository directory spelled in a case no reader opens). The lease is
 read first, so an unreadable store file does not hide a run that holds, or died on, the stream; the
-error rides beside it. A ring whose `latest.json` was deleted is `completed`, projected from its
+error rides beside it. One repository's failed run fails the stream unless a good run in another
+repository is newer. A ring whose `latest.json` was deleted is `completed` (or `failed`), projected from its
 newest entry with `latest_missing`. A note that exists but cannot be parsed is a `start` that has
 claimed the lease and not yet written it, and counts from its mtime. A first run in flight is
 `running` before its store directory exists.

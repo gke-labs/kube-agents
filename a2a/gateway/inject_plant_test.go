@@ -114,7 +114,7 @@ func TestPlantedReportsAreKeptApartFromRelayedOnes(t *testing.T) {
 			t.Fatalf("plant %d: status %d", i, status)
 		}
 	}
-	if got, _, ok := r.g.reports.latest(thread); !ok || got != "a real thread's report" {
+	if got, _, ok := r.g.reports.latest(thread); !ok || got.text != "a real thread's report" {
 		t.Fatalf("the thread's kept report = %q (%v) after the plants, want it kept", got, ok)
 	}
 	if _, _, ok := r.g.reports.latest(injectKeyPrefix + "eval-flood-1"); ok {

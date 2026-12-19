@@ -188,6 +188,27 @@ Selected by `AGENT_TRANSPORT=inject`; unset, or `api`, is the agent API transpor
    `shows_a_run`, held together by a test. The inject transport brings the scorer rule; the
    diagnostic transport reuses it.
 
+**A click on an option is the same exchange with two more requests.** The directive
+`[bench:click-on-planted-report]` ([bench-case-format.md](bench-case-format.md)) sends a click in
+place of a typed message ([inject-door-click.md](inject-door-click.md)). Before step 2 the harness
+plants a triage report on the fresh key (`POST /conversations/<key>/plant-report`). The door keeps
+the report under a root that it mints. The harness then reads the conversation and takes the
+`messageId` of the entry that carries that root. The `POST /inject` of step 2 has a fixed option
+reply as its text (`apply`, or `apply Option <letter>`) and that id as `clicked`. Its backend
+message id is `<run>/<case>/<rep>/click`. It has no
+`replyTo`, `intent`, `profile` or `parameters`. The door answers each of them, and any other text,
+with a 400, and the harness refuses such a request before it sends anything. Steps 3 and 4 follow
+the task that the click opened.
+
+For a click while a task runs, the harness first sends an ask on the key and reads the read route
+until the probe shows that task `working`. The budget of that task is the one limit of this wait.
+Then the harness sends the click. The gateway starts nothing for it: the door answers with the code
+`no-task`, no task id, and the gateway's refusal notice in `entries`. The harness then awaits the
+terminal of the first task and reads the transcript one more time. If the first task ended before
+the click arrived, the click opens a task, and the transcript shows the `terminal` entry of the
+first task before the `task` entry of the click. The harness then cancels the task of the click
+through the cancel route, and the run is infrastructure.
+
 The adapter binds the gateway pod's loopback, with a ClusterIP Service that gives the harness's
 port-forward a name and routes nothing. A NetworkPolicy edge fences it from every in-cluster pod
 as a second control; neither governs the port-forward the harness uses, which the kubelet serves
@@ -327,7 +348,8 @@ once the bridge's retry runs out, or any other 429 the API server answered) and
 `hermes-api-unreachable` (the bridge never got a response from the pod's API server),
 `hermes-api-refused` (the API server refused the request before any turn ran: a 4xx other than
 429, or the 503 the API server answers while the Hermes gateway drains, still answered once the
-bridge's retry runs out) and
+bridge's retry runs out), `hermes-provider-error` (the API server's `X-Hermes-Failure-Reason`
+header named the model provider's own server error, `server_error` or `overloaded`) and
 `session-busy` (the task's deadline passed while it waited for its session's previous turn, so
 no request was sent) and `internal-panic` (the bridge or the worker adapter recovered a panic
 while handling the task and ended it with no answer), and the worker adapter's `worker-evicted`

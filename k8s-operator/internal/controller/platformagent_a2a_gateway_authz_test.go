@@ -355,6 +355,39 @@ func TestGatewayJetStreamGrantOnARealServer(t *testing.T) {
 	_, err = proposals.Update(ctx, proposalKey, []byte(`{"state":"used"}`), prev)
 	allowed("$KV.SCHEDULE_PROPOSALS compare-and-set update", err)
 
+	// An event trigger's finished run: bound, created, and read back after
+	// a create that met its own record, the verbs the gateway's best-effort
+	// writer uses.
+	events, err := js.KeyValue(ctx, a2aEventReportsBucket)
+	allowed("STREAM.INFO KV_EVENT_REPORTS (bind)", err)
+	const eventKey = "k8s-event.task-0123456789abcdef"
+	_, err = events.Create(ctx, eventKey, []byte(`{"status":"local"}`))
+	allowed("$KV.EVENT_REPORTS create", err)
+	_, err = events.Create(ctx, eventKey, []byte(`{"status":"local"}`))
+	if errors.Is(err, jetstream.ErrKeyExists) {
+		err = nil
+	}
+	allowed("$KV.EVENT_REPORTS create over its own record", err)
+	_, err = events.Get(ctx, eventKey)
+	allowed("DIRECT.GET KV_EVENT_REPORTS (read back)", err)
+
+	// The console's report channels: a headers-only watch over each report
+	// bucket's keys, run to its end-of-records marker and stopped.
+	for _, bucket := range []string{a2aScheduledReportsBucket, a2aEventReportsBucket} {
+		kv, err := js.KeyValue(ctx, bucket)
+		allowed("STREAM.INFO KV_"+bucket+" (bind for the report list)", err)
+		w, err := kv.WatchAll(ctx, jetstream.IgnoreDeletes(), jetstream.MetaOnly())
+		allowed("CONSUMER.CREATE KV_"+bucket+" (headers-only watch)", err)
+		if err == nil {
+			for e := range w.Updates() {
+				if e == nil {
+					break
+				}
+			}
+			allowed("CONSUMER.DELETE KV_"+bucket+" (watch stop)", w.Stop())
+		}
+	}
+
 	if v := log.publishViolations("gateway"); len(v) != 0 {
 		t.Errorf("the gateway's own operations tripped %d publish violations; each is a grant a2aGatewayJetStreamGrants is missing:\n%s",
 			len(v), strings.Join(v, "\n"))

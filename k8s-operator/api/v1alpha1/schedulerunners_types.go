@@ -25,16 +25,17 @@ import (
 // its param by this name in the schedule's own namespace (#9233).
 const ScheduleRunnersName = "kube-agents-schedule-runners"
 
-// ScheduleRunnersSpec names who, beside the operator and system:masters, may
-// run a creator's AgentSchedule now in this namespace: the A2A gateway of
-// each PlatformAgent here whose gateway is rendered, which relays a person's
-// own run from chat (#9233).
+// ScheduleRunnersSpec names who, beside the operator, may run a creator's
+// AgentSchedule now, stamp a creator on create, or change a creator's
+// schedule's spec with its creator unchanged, in this namespace (#9233): the
+// A2A gateway of the namespace's active PlatformAgent (the oldest), the
+// schedule tool's writer, which acts for a person whose credential it verified.
 type ScheduleRunnersSpec struct {
-	// Usernames are the A2A gateway ServiceAccounts' usernames as the API
-	// server reports them, system:serviceaccount:<namespace>:<agent>-a2a-gateway,
-	// sorted: one for each PlatformAgent here whose A2A gateway Deployment and
-	// ServiceAccount the agent controls, none when no gateway is rendered. The
-	// operator writes them; nothing else writes this object (no aggregated
+	// Usernames are A2A gateway ServiceAccount usernames as the API server
+	// reports them, system:serviceaccount:<namespace>:<agent>-a2a-gateway: the
+	// active (oldest) PlatformAgent's here, while its A2A gateway Deployment and
+	// ServiceAccount are the agent's own and it isn't being deleted, else none.
+	// The operator writes them; nothing else writes this object (no aggregated
 	// role grants it).
 	// +listType=set
 	// +kubebuilder:validation:MaxItems=32
@@ -51,8 +52,9 @@ type ScheduleRunnersSpec struct {
 // +kubebuilder:validation:XValidation:rule="self.metadata.name == 'kube-agents-schedule-runners'",message="a ScheduleRunners object is named kube-agents-schedule-runners"
 
 // ScheduleRunners is the AgentSchedule creator admission policy's param in
-// one namespace: the identities that may set a creator's schedule's run-now
-// there. The operator owns it; it has no status.
+// one namespace: the identity that may run a creator's schedule now, stamp a
+// creator on create, or change a creator's schedule's spec with its creator
+// kept, there. The operator owns it; it has no status.
 type ScheduleRunners struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`

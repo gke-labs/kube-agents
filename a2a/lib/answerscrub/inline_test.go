@@ -663,16 +663,17 @@ func TestScrubInlineSecretsKeepsACodeSpansClosingBacktick(t *testing.T) {
 // from the line's start, 256 KiB took about two minutes.
 //
 // Two bounds, both on CPU time, because a wall-clock budget cannot tell a
-// slow scrub from a starved runner (under -race this scrub takes 13s to 20s
-// of CPU for 256 KiB, and a 30s wall-clock budget failed on a loaded host):
+// slow scrub from a starved runner (a 30s wall-clock budget failed on a
+// loaded host):
 //
 //   - how the cost grows: a line four times as long costs four times as
 //     much when the scrub is linear and sixteen times when it is quadratic,
-//     on any machine and under -race alike. It is read on a short pair of
+//     on any machine. It is read on a short pair of
 //     lines, so that a quadratic scrub fails in seconds;
 //   - what 256 KiB costs: no more than the hook's timeout. A scrub that is
 //     linear and many times slower passes the first bound and fails this one.
 func TestALongLineOfSchemeWordsScrubsInLinearTime(t *testing.T) {
+	largeInput(t)
 	const (
 		// The pair the growth is read on. The longer line is sizeRatio
 		// times the shorter: linear growth is sizeRatio, quadratic is its
@@ -696,9 +697,6 @@ func TestALongLineOfSchemeWordsScrubsInLinearTime(t *testing.T) {
 		minReading = 200 * time.Millisecond
 		// The line the ceiling is read on.
 		ceilingSize = 256 * 1024
-		// What -race multiplies this scrub's CPU time by, at most: 17x to
-		// 20x measured.
-		raceSlowdown = 20
 		// hookTimeoutSeconds is the hermes-bridge hook's timeout
 		// (a2a/hermes-bridge/activity.go), the call the scrub runs inside;
 		// this package can't import it.
@@ -709,9 +707,6 @@ func TestALongLineOfSchemeWordsScrubsInLinearTime(t *testing.T) {
 	// worst on a contended core, so the ceiling is four times clear of a
 	// correct scrub and fails one many times slower.
 	ceiling := hookTimeoutSeconds * time.Second
-	if raceEnabled {
-		ceiling *= raceSlowdown
-	}
 	line := func(size int) string {
 		var b strings.Builder
 		for b.Len() < size {
@@ -754,7 +749,7 @@ func TestALongLineOfSchemeWordsScrubsInLinearTime(t *testing.T) {
 	ceilingCost := scrubCPUTime(t, ceilingLine, minReading)
 	t.Logf("scrub CPU time %s for %d KiB, the ceiling %s", ceilingCost, len(ceilingLine)/1024, ceiling)
 	if ceilingCost > ceiling {
-		t.Errorf("a %d KiB line took %s of CPU to scrub, over the %s ceiling: the hook's %ds timeout, times %d when the build is -race", len(ceilingLine)/1024, ceilingCost, ceiling, hookTimeoutSeconds, raceSlowdown)
+		t.Errorf("a %d KiB line took %s of CPU to scrub, over the %s ceiling: the hook's %ds timeout", len(ceilingLine)/1024, ceilingCost, ceiling, hookTimeoutSeconds)
 	}
 	// The lead is still honoured inside the window.
 	if got := ScrubInline(`"authorization": "Bearer abcdEFGH1234ijkl5678"`); strings.Contains(got, "abcdEFGH1234ijkl5678") {
@@ -978,19 +973,21 @@ func TestScrubEnvNameValuePairsReadsTheValueAsYAMLDoes(t *testing.T) {
 		{"- name: API_TOKEN\n  value: synthtoken0001abcd, password: synthpass0002wxyz\n", "- name: API_TOKEN\n  value: [redacted]\n", []string{"synthtoken0001abcd, password: synthpass0002wxyz", "synthtoken0001abcd", "synthpass0002wxyz"}},
 		{"- name: SMTP_PASS\n  value: hunterpass, password: synthpass0002wxyz\n", "- name: SMTP_PASS\n  value: [redacted]\n", []string{"synthpass0002wxyz"}},
 	}
-	var long strings.Builder
-	long.WriteString("env: [")
-	for i := 0; i < 20000; i++ {
-		fmt.Fprintf(&long, "{name: FLAG_%d, value: %d}, ", i, i)
-	}
-	long.WriteString("]")
-	start := time.Now()
-	scrubEnvNameValuePairs(long.String(), nil)
-	// Linear: about 3s under -race with the whole suite running; the
-	// quadratic scan this guards against took minutes on this input.
-	if d := time.Since(start); d > 30*time.Second {
-		t.Errorf("a %d-byte one-line flow list took %v", long.Len(), d)
-	}
+	t.Run("a long flow list scrubs in linear time", func(t *testing.T) {
+		largeInput(t)
+		var long strings.Builder
+		long.WriteString("env: [")
+		for i := 0; i < 20000; i++ {
+			fmt.Fprintf(&long, "{name: FLAG_%d, value: %d}, ", i, i)
+		}
+		long.WriteString("]")
+		start := time.Now()
+		scrubEnvNameValuePairs(long.String(), nil)
+		// The quadratic scan this guards against took minutes on this input.
+		if d := time.Since(start); d > 30*time.Second {
+			t.Errorf("a %d-byte one-line flow list took %v", long.Len(), d)
+		}
+	})
 	for _, tc := range cases {
 		var got []string
 		if out := scrubEnvNameValuePairs(tc.in, func(v string) { got = append(got, v) }); out != tc.want {

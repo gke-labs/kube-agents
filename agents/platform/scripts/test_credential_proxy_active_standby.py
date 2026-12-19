@@ -104,6 +104,7 @@ class ActiveStandbyLifecycleTest(unittest.TestCase):
             "broker_role",
             "slack_relay",
             "readings_sweep",
+            "proposal_listings",
             "policy",
             "enforce_read_only",
             "profile_task_writes",
@@ -121,6 +122,7 @@ class ActiveStandbyLifecycleTest(unittest.TestCase):
         CredentialProxyHandler.shutting_down.clear()
         CredentialProxyHandler.slack_relay = None
         CredentialProxyHandler.readings_sweep = None
+        CredentialProxyHandler.proposal_listings = None
         CredentialProxyHandler.metrics = ProxyMetrics()
         CredentialProxyHandler.profile_task_writes = credential_proxy.ProfileTaskWrites()
         CredentialProxyHandler.broker_role = credential_proxy.ROLE_BROKER
@@ -161,6 +163,7 @@ class ActiveStandbyLifecycleTest(unittest.TestCase):
         fake_slack = mock.Mock()
         fake_slack.undelivered.return_value = 0
         fake_sweep = mock.Mock()
+        fake_listing = mock.Mock()
         fake_relay = _FakeRelay(unsettled=0)
 
         lifecycle = BrokerLifecycle(
@@ -174,6 +177,7 @@ class ActiveStandbyLifecycleTest(unittest.TestCase):
                 activated.append(True),
                 setattr(CredentialProxyHandler, "slack_relay", fake_slack),
                 setattr(CredentialProxyHandler, "readings_sweep", fake_sweep),
+                setattr(CredentialProxyHandler, "proposal_listings", fake_listing),
             )
         )
 
@@ -229,6 +233,7 @@ class ActiveStandbyLifecycleTest(unittest.TestCase):
         self.assertEqual(BROKER_STATE_DRAINED, drain_resp["state"])
         fake_slack.stop_intake.assert_called_once_with()
         fake_sweep.stop.assert_called_once_with()
+        fake_listing.stop.assert_called_once_with()
         self.assertEqual((200, credential_proxy.HEALTHZ_PAYLOAD), _request(proxy_port, "GET", "/healthz"))
         self.assertEqual((200, credential_proxy.HEALTHZ_PAYLOAD), _request(health_port, "GET", "/healthz"))
         conflict_status, _ = _request(metrics_port, "POST", "/control/activate", auth)
@@ -237,6 +242,24 @@ class ActiveStandbyLifecycleTest(unittest.TestCase):
         CredentialProxyHandler.shutting_down.set()
         self.assertEqual((503, credential_proxy.HEALTHZ_DRAINING_PAYLOAD), _request(proxy_port, "GET", "/healthz"))
         self.assertEqual((503, credential_proxy.HEALTHZ_DRAINING_PAYLOAD), _request(health_port, "GET", "/healthz"))
+
+    def test_without_standby_the_control_credential_opens_no_handoff_route(self) -> None:
+        # With tier identity set and standby off, the control file is mounted for
+        # the operator's tier-identity reads (#9522); activating or draining the
+        # only broker stays refused, with or without the bearer.
+        lifecycle = BrokerLifecycle(enabled=False, control_file=self.token_path)
+        CredentialProxyHandler.lifecycle = lifecycle
+        metrics_server = MetricsServer(("127.0.0.1", 0), MetricsHandler)
+        threading.Thread(target=metrics_server.serve_forever, daemon=True).start()
+        self.addCleanup(metrics_server.shutdown)
+        self.addCleanup(metrics_server.server_close)
+        port = metrics_server.server_address[1]
+        auth = {"Authorization": f"Bearer {self.token_value}"}
+        for method, path in (("GET", "/control/status"), ("POST", "/control/activate"), ("POST", "/control/drain")):
+            for headers in (auth, {}):
+                status, _ = _request(port, method, path, headers)
+                self.assertEqual(HTTPStatus.NOT_FOUND, status, (method, path, bool(headers)))
+        self.assertEqual(BROKER_STATE_ACTIVE, lifecycle.snapshot()["state"])
 
     def test_handoff_draining_and_drained_refusals_set_expected_retry_after_headers(self) -> None:
         self.assertEqual(30.0, credential_proxy.HANDOFF_DRAIN_SECONDS)

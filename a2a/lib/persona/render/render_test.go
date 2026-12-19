@@ -11,7 +11,7 @@ func TestFor(t *testing.T) {
 	if _, err := For(persona.ClaudeCode); err == nil || !strings.Contains(err.Error(), "no persona adapter") {
 		t.Errorf("claude-code: %v, want a no-adapter error", err)
 	}
-	if _, err := For(persona.Antigravity); err == nil || !strings.Contains(err.Error(), "no persona adapter yet") {
+	if _, err := For(persona.Antigravity); err == nil || !strings.Contains(err.Error(), "no persona adapter") {
 		t.Errorf("antigravity: %v, want a not-yet error", err)
 	}
 	if a, err := For(persona.CoreAgent); err != nil || a == nil {

@@ -36,8 +36,9 @@ import (
 // page is that cluster when it is in scope and nothing otherwise, with no map
 // read, marked ParentScoped. A parent the delegation refuses outright, or an
 // install whose scope file can't be read (every target refused), gets an
-// empty page with a known count of zero.
-func (g *Gateway) profileScopeClusters(parent TaskRef) lib.ScopeClusters {
+// empty page with a known count of zero. taskID is the task of the
+// submission, for the log line: a parent ref of a turn holds no id.
+func (g *Gateway) profileScopeClusters(parent TaskRef, taskID string) lib.ScopeClusters {
 	out := lib.ScopeClusters{Clusters: []lib.ScopeCluster{}}
 	if parent.Requester == nil || parent.Depth >= g.cfg.DelegationDepthMax {
 		return out
@@ -53,16 +54,43 @@ func (g *Gateway) profileScopeClusters(parent TaskRef) lib.ScopeClusters {
 	}
 	doc, lerr := g.loadResolvedScope()
 	if lerr != nil {
-		g.log.Warn("resolved scope unreadable; the scope clusters page lists none", "err", lerr)
+		g.log.Warn("resolved scope unreadable; the scope clusters page lists none", lib.LogKeyTask, taskID, correlationAttr(parent.CorrelationID), "err", lerr)
 	}
 	return g.buildScopeClustersFor(decl, doc, capability.Scope(parent.Scope), time.Now())
+}
+
+// warnClustersOmitted logs, once per published document (its resolvedAt) and
+// gateway replica, on the first scopeClusters page built from it,
+// that the document came without its clusters map for size, so every
+// scopeClusters page lists no cluster until a run fits (#9649). The
+// operator's ScopeClustersListed condition says the same on the
+// PlatformAgent; this puts it in the gateway's log beside the canary runs
+// it explains. listed is whether the listings' own ConfigMap (#9662) served
+// this page: then the document isn't short of them. Any other way the page
+// fell back to the document's own map (no listing ConfigMap named, a pointer
+// for another object or run, an unreadable listing) still warns.
+func (g *Gateway) warnClustersOmitted(doc *resolvedScope, listed bool) {
+	n, ok := clustersOmittedCount(doc)
+	if !ok || listed || doc.V != resolvedScopeVersion || doc.State != resolvedScopeStateOK {
+		return
+	}
+	g.clustersOmittedMu.Lock()
+	seen := g.clustersOmittedWarned == doc.ResolvedAt
+	g.clustersOmittedWarned = doc.ResolvedAt
+	g.clustersOmittedMu.Unlock()
+	if seen {
+		return
+	}
+	g.log.Warn("resolved scope has no clusters map (omitted for size); scope clusters pages list none",
+		"resolvedAt", doc.ResolvedAt, "projectsOmitted", n)
 }
 
 // buildScopeClustersFor is the page for decl and doc under a parent at
 // parentScope: the document indexed once, its listing from the source's
 // cache, and the gateway's own verdict.
 func (g *Gateway) buildScopeClustersFor(decl *scopeDeclaration, doc *resolvedScope, parentScope capability.Scope, now time.Time) lib.ScopeClusters {
-	listing, known := g.resolvedClusters(doc)
+	listing, known, listed := g.resolvedClusters(doc)
+	g.warnClustersOmitted(doc, listed)
 	return buildScopeClusters(scopeClustersInput{
 		decl: decl, doc: doc, listing: listing, known: known, now: now,
 		parentScope: parentScope, pageMax: g.scopeClustersPageMax(),
@@ -237,9 +265,9 @@ func validClusterTarget(t clusterTarget) bool {
 // scopeClustersParts is the scopeClusters part for a delegating profile
 // parent (profileTargetsParts), or none when it can't be built, logged.
 func (g *Gateway) scopeClustersParts(parent TaskRef, taskID string) []lib.Part {
-	part, err := lib.ScopeClustersPart(g.profileScopeClusters(parent))
+	part, err := lib.ScopeClustersPart(g.profileScopeClusters(parent, taskID))
 	if err != nil {
-		g.log.Warn("scope clusters not attached to a profile task", "taskId", taskID, "err", err)
+		g.log.Warn("scope clusters not attached to a profile task", lib.LogKeyTask, taskID, correlationAttr(parent.CorrelationID), "err", err)
 		return nil
 	}
 	return []lib.Part{part}

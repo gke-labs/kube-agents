@@ -67,6 +67,7 @@ class JobNames(unittest.TestCase):
         self.assertEqual(2, forge_budget.job_priority("issue-poll"))
         self.assertEqual(3, forge_budget.job_priority("revision-check"))
         self.assertEqual(4, forge_budget.job_priority("readings-sweep"))
+        self.assertEqual(2, forge_budget.job_priority("readings-listing"))
         self.assertEqual(4, forge_budget.job_priority("made-up"))
 
     def test_a_header_names_a_listed_job_or_other(self):
@@ -118,6 +119,24 @@ class Priorities(BudgetCase):
         self.assertEqual({(1, PROVIDER): 10_000}, self.budget.calls())
         self.assertEqual({}, self.budget.held_calls())
 
+    def test_above_reserve_is_what_the_forge_reported_and_nothing_else(self):
+        # No reading: the forge has reported nothing.
+        self.assertFalse(self.budget.above_reserve(KEY))
+        self.budget.observe(KEY, PROVIDER, reading(5000, 501, self.clock.now + 600))
+        self.assertTrue(self.budget.above_reserve(KEY))
+        self.assertFalse(self.budget.above_reserve(QuotaKey("github.com", "other")))
+        self.budget.observe(KEY, PROVIDER, reading(5000, 500, self.clock.now + 600))
+        self.assertFalse(self.budget.above_reserve(KEY))
+        # A count whose window is over is no longer a report.
+        self.budget.observe(KEY, PROVIDER, reading(5000, 4000, self.clock.now + 600))
+        self.clock.now += 601
+        self.assertFalse(self.budget.above_reserve(KEY))
+
+    def test_the_quota_key_is_the_forge_s_host_and_scope(self):
+        scoped = SimpleNamespace(name=PROVIDER, hosts=("github.com",), quota_scope=lambda repo: repo.split("/")[0])
+        self.assertEqual(KEY, forge_budget.quota_key(scoped, "acme/infra"))
+        self.assertEqual(QuotaKey("bare"), forge_budget.quota_key(SimpleNamespace(name="bare", hosts=()), "acme/infra"))
+
     def test_a_named_job_is_held_at_the_reserve_until_the_reset(self):
         self.budget.observe(KEY, PROVIDER, reading(5000, 500, START + 600))
         refusal = self.held("issue-poll")
@@ -138,8 +157,9 @@ class Allowance(BudgetCase):
         self.assertEqual(2250, self.admitted("issue-poll", 5000) + self.admitted("revision-check", 5000)
                          + self.admitted("readings-sweep", 5000))
         self.clock.now += 3600 / 4500 * 30  # thirty calls' worth of time
-        # Priority 2 earns 24 of them, a third to each of its jobs; priority 3 earns 3.
-        self.assertEqual(8, self.admitted("issue-poll", 100))
+        # Priority 2 earns 24 of them, a quarter to each of its four jobs (the
+        # readings sweep's step-1 listings are the fourth); priority 3 earns 3.
+        self.assertEqual(6, self.admitted("issue-poll", 100))
         self.assertEqual(3, self.admitted("revision-check", 100))
 
     def test_priority_two_cannot_take_the_share_of_three_or_four(self):
@@ -152,9 +172,9 @@ class Allowance(BudgetCase):
         self.admitted("issue-poll", 5000)
         self.admitted("revision-check", 5000)
         self.admitted("readings-sweep", 5000)
-        self.clock.now += 3600 / 4500 * 300  # 300 calls earned: 240 to priority 2, 80 a job
-        self.assertEqual(80, self.admitted("issue-poll", 81) + 0)
-        self.assertEqual(80, self.admitted("conversation-sweep", 5000))
+        self.clock.now += 3600 / 4500 * 300  # 300 calls earned: 240 to priority 2, 60 a job
+        self.assertEqual(60, self.admitted("issue-poll", 61) + 0)
+        self.assertEqual(60, self.admitted("conversation-sweep", 5000))
         # A part nobody draws fills, then spills to its priority, then to all.
         self.clock.now += 3600
         self.assertGreater(self.admitted("issue-poll", 5000), 600)

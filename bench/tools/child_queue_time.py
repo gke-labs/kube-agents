@@ -68,6 +68,10 @@ DISPATCHER_PREFIX = "a2a-dispatcher-"
 RESULTS_PATTERN = re.compile(r"\Aresults_.+_rep\d+\.json\Z")
 
 MSG_INGRESS = "ingress"
+# The key of the task id on the gateway's ingress line, and the key that a
+# gateway from before the rename wrote, so its recordings stay readable.
+KEY_TASK = "task"
+KEY_TASK_BEFORE_RENAME = "taskId"
 MSG_CONFIRMED = "task confirmed to a worker"
 MSG_HEALTH = "dispatcher health"
 KIND_CHILD = "child"
@@ -153,8 +157,9 @@ class Gateway:
     def read(self, records: Iterable[Mapping[str, Any]]) -> None:
         for record in records:
             conversation = record.get("conversation")
-            if record.get("msg") == MSG_INGRESS and record.get("taskId"):
-                task = str(record["taskId"])
+            ingress_task = record.get(KEY_TASK) or record.get(KEY_TASK_BEFORE_RENAME)
+            if record.get("msg") == MSG_INGRESS and ingress_task:
+                task = str(ingress_task)
                 when = _when(record)
                 if when is not None:
                     self.ingress.setdefault(task, when)

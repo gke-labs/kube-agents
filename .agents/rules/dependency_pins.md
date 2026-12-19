@@ -63,8 +63,9 @@ release candidate do not count. Five exceptions:
 - **Compatibility.** A pin held below the latest for a reason carries the reason in a comment beside
   the pin: what breaks above it, and what lifts the hold. Where the manifest takes no comment
   (`package.json`, `images.json`), the reason goes in the nearest file that does: the Dockerfile,
-  the test that holds the pin, or the `ignore` entry in `.github/dependabot.yml`. A hold that
-  Dependabot would undo also needs that `ignore` entry.
+  the test that holds the pin, or the `ignore` entry in `.github/dependabot.yml`. An `images.json`
+  entry that stays on its release line states the reason in its `lineHeld` field, which the weekly
+  pin report reads. A hold that Dependabot would undo also needs that `ignore` entry.
 - **Versions a resolver selected.** In a manifest that exists at the base, leave the indirect
   versions the resolver adds for your new requirement; the weekly grouped update moves them. The
   module of a `tool` directive you add is your pin, although Go marks it `// indirect`. Do not copy

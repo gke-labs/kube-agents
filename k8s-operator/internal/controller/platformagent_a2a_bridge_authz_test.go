@@ -324,6 +324,12 @@ func a2aProvisionLikeTheScript(t *testing.T, url, seedPassword string) {
 	}); err != nil {
 		t.Fatalf("provision bucket SCHEDULE_PROPOSALS as seed: %v", err)
 	}
+	// `nats kv add EVENT_REPORTS --max-value-size=262144 --ttl=336h`: an event trigger's runs.
+	if _, err := js.CreateKeyValue(ctx, jetstream.KeyValueConfig{
+		Bucket: "EVENT_REPORTS", History: 1, Replicas: 1, Storage: jetstream.FileStorage, MaxBytes: 67108864, MaxValueSize: 262144, TTL: 14 * 24 * time.Hour,
+	}); err != nil {
+		t.Fatalf("provision bucket EVENT_REPORTS as seed: %v", err)
+	}
 }
 
 // TestBridgeJetStreamGrantOnARealServer is the refusal proof for the bridge's
