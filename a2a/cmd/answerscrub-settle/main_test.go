@@ -2,8 +2,10 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"go/parser"
 	"go/token"
+	"math/rand/v2"
 	"os"
 	"slices"
 	"strconv"
@@ -74,5 +76,85 @@ func TestTheCommandReadsOnlyStandardInput(t *testing.T) {
 		if strings.Contains(body, call) {
 			t.Errorf("main.go calls %s", call)
 		}
+	}
+}
+
+// A seal-shaped corpus: findings-record lines whose string fields carry
+// synthetic text of the shapes the scrub reads (key-value pairs, header
+// lines, JSON in a string, markers with a run glued onto a "]"). The command
+// settles each within its bound, and its output is one the chain leaves
+// unchanged: the CI guard for the seal (#9847). A settled line that is no
+// longer JSON is one the seal refuses (the cluster is sealed as skipped);
+// those stay rare. A change to the scrub's rules that breaks either fails
+// here.
+func TestTheCommandSettlesSealShapedRecords(t *testing.T) {
+	r := rand.New(rand.NewPCG(9847, 24))
+	const alnum = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+	tok := func() string {
+		b := make([]byte, 10+r.IntN(18))
+		for i := range b {
+			b[i] = alnum[r.IntN(len(alnum))]
+		}
+		return string(b)
+	}
+	pick := func(xs ...string) string { return xs[r.IntN(len(xs))] }
+	text := func() string {
+		var b strings.Builder
+		for k := 1 + r.IntN(4); k > 0; k-- {
+			b.WriteString(pick(
+				"kubectl get pods -n payments -o json",
+				pick("token", "password", "secret", "name", "mode")+"="+tok(),
+				"Authorization: Bearer "+tok(),
+				`{"`+pick("token", "path")+`":"`+tok()+`"}`,
+				"[redacted]]"+tok(),
+				"`"+pick("auth", "secret", "name")+"`: "+tok(),
+				pick("auth", "path")+" -> "+tok(),
+				"the deployment has 3 replicas",
+			))
+			b.WriteString(pick(" ", "\n", ", ", "&"))
+		}
+		return b.String()
+	}
+	unsettled, changed, notJSON := 0, 0, 0
+	for i := range 1500 {
+		rec := map[string]any{
+			"kind": "fleet-audit-findings-record", "version": 1, "audit": "compliance-audit",
+			"clusters": []any{map[string]any{"name": "acme/us-east1/c" + strconv.Itoa(i), "checks_run": []any{map[string]any{"check": "c", "command": text()}}}},
+			"findings": []any{map[string]any{"excerpt": text(), "impact": text(), "title": text()}},
+			"skipped":  []any{}, "declared": []any{}, "resolved_because": []any{}, "declared_intent_searched": []any{},
+		}
+		raw, err := json.Marshal(rec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		line := "FLEET_AUDIT_RECORD " + string(raw)
+		var out, errOut bytes.Buffer
+		code := run(strings.NewReader(line), &out, &errOut)
+		if code == 3 {
+			unsettled++
+			continue
+		}
+		if code != 0 {
+			t.Fatalf("record %d: exit %d, %s", i, code, errOut.String())
+		}
+		if out.String() != line {
+			changed++
+		}
+		if chain(out.String()) != out.String() {
+			t.Errorf("record %d: the chain changes the command's output", i)
+		}
+		if !json.Valid([]byte(strings.TrimPrefix(out.String(), "FLEET_AUDIT_RECORD "))) {
+			notJSON++
+		}
+	}
+	t.Logf("%d of 1500 records changed; %d did not settle; %d settled to a line that is not JSON", changed, unsettled, notJSON)
+	if notJSON > 15 {
+		t.Errorf("%d of 1500 settled lines are not JSON, more than 1%%: the seal would refuse them", notJSON)
+	}
+	if unsettled != 0 {
+		t.Errorf("%d records did not settle within the bound", unsettled)
+	}
+	if changed < 500 {
+		t.Errorf("only %d of 1500 records changed: the corpus no longer reaches the scrub", changed)
 	}
 }
