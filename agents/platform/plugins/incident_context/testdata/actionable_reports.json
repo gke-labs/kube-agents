@@ -39,6 +39,16 @@
       "actionable": true
     },
     {
+      "name": "an option after a rejected candidate it overlaps",
+      "report": "## What to do\nOption Option A\n",
+      "actionable": true
+    },
+    {
+      "name": "a word before Option, then a real option",
+      "report": "## What to do\nXOption Option A\n",
+      "actionable": true
+    },
+    {
       "name": "a heading with neither half",
       "report": "## What to do\n- Restore the secret from the backup.\n",
       "actionable": false

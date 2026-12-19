@@ -98,8 +98,17 @@ func actionableHeadingEnd(body string) (int, bool) {
 // Python's search from a position, the character before may lie before
 // from.
 func actionableReportAfter(body string, from int, re *regexp.Regexp, before func(rune) bool, wordEnd bool) bool {
-	for _, m := range re.FindAllStringIndex(body[from:], -1) {
-		start, end := from+m[0], from+m[1]
+	// One match at a time, the next search starting just past a rejected
+	// match's start: a rejected match can overlap an accepted one, as in
+	// "XOption Option A", where "Option O" is no match but "Option A" is.
+	for pos := from; pos <= len(body); {
+		m := re.FindStringIndex(body[pos:])
+		if m == nil {
+			return false
+		}
+		start, end := pos+m[0], pos+m[1]
+		_, size := utf8.DecodeRuneInString(body[start:])
+		pos = start + max(size, 1)
 		if start > 0 {
 			if prev, _ := utf8.DecodeLastRuneInString(body[:start]); !before(prev) {
 				continue
