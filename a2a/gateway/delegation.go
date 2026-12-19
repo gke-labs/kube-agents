@@ -596,10 +596,12 @@ func (g *Gateway) delegateEntryCheck(rec *SessionRecord, parent TaskRef, profile
 	}
 	if addressee != targetPlatform {
 		tier := capability.Tier(parent.Tier)
-		if profileParent && !capability.IsInteractiveProfileTier(tier) {
-			// A child of an unattended task (#6744), at the built-in tier or
-			// a Tier resource of its mode (#9769), or at a tier the table
-			// doesn't hold, is minted at the read tier, as a fresh root on the parent's scope (the chain checks
+		if profileParent && parent.belowSchedule() {
+			// A child of a scheduled run (#6744), at the built-in tier or a
+			// Tier resource of its mode (#9769), at a tier the table doesn't
+			// hold, or started by a built-in trigger whatever its Tier
+			// resource became since (belowSchedule), is minted at the read
+			// tier, as a fresh root on the parent's scope (the chain checks
 			// below hold it there), and carries no trigger: an unattended
 			// grant is bound to its trigger, and only the parent writes
 			// under it. A child can read for its parent, never write.
