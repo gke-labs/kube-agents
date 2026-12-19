@@ -85,23 +85,17 @@ class MultiConversationEntryAndMergeTest(unittest.TestCase):
     def test_merge_keeps_reply_output_and_records_opening(self) -> None:
         opening = AgentResult(
             output="OK",
-            trajectory=[{"tool": "a2a_post", "status": "completed"}],
+            trajectory=[{"name": "a2a_post", "status": "completed"}],
             errors=[],
             tokens={"total": 10, "prompt": 6, "completion": 4},
             metadata={"final_message": "OK", "task_id": "t-1"},
-            success=True,
-            duration_seconds=1.0,
-            tool_calls=[],
         )
         reply = AgentResult(
             output="prod-obsidian-419",
-            trajectory=[{"tool": "a2a_post", "status": "completed"}],
+            trajectory=[{"name": "a2a_post", "status": "completed"}],
             errors=[],
             tokens={"total": 12, "prompt": 7, "completion": 5},
             metadata={"final_message": "prod-obsidian-419", "task_id": "t-2"},
-            success=True,
-            duration_seconds=1.5,
-            tool_calls=[],
         )
         traj = multi_conversation.entry("conv-1", "conv-1-conv2")
         merged = multi_conversation.merge(opening, reply, traj)
@@ -126,9 +120,6 @@ class ReplyInNewConversationTest(unittest.TestCase):
             errors=[],
             tokens={"total": 5, "prompt": 3, "completion": 2},
             metadata={"final_message": "OK", "task_id": "t-1", "run_id": "r1", "case_id": "c1", "repetition": "1"},
-            success=True,
-            duration_seconds=1.0,
-            tool_calls=[],
         )
 
     def test_opening_non_completed_skips_second_conversation(self) -> None:
@@ -157,9 +148,6 @@ class ReplyInNewConversationTest(unittest.TestCase):
             errors=["infra"],
             tokens={"total": 0, "prompt": 0, "completion": 0},
             metadata={"infra_failure": "tunnel down"},
-            success=False,
-            duration_seconds=0.1,
-            tool_calls=[],
         )
         h._execute_inject = lambda *args, **kwargs: infra  # type: ignore[method-assign]
         res = h._reply_in_new_conversation(
@@ -179,9 +167,6 @@ class ReplyInNewConversationTest(unittest.TestCase):
             errors=[],
             tokens={"total": 7, "prompt": 4, "completion": 3},
             metadata={"final_message": "prod-obsidian-419", "task_id": "t-2"},
-            success=True,
-            duration_seconds=1.2,
-            tool_calls=[],
         )
 
         def fake_exec(prompt, *, follow_up=None):
