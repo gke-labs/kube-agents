@@ -99,9 +99,10 @@ const (
 var (
 	paramName  = regexp.MustCompile(`^[a-z][a-z0-9_]{0,62}$`)
 	paramValue = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`)
-	// sessionToken is the idempotency token's charset: the gateway takes
-	// letters, digits, '.', '_' and '-' after <source>/<kind>/.
-	sessionToken = regexp.MustCompile(`^[A-Za-z0-9._-]{1,200}$`)
+	// sessionToken is a session id the store issues and its gate takes
+	// (the watcher's sessionIDPattern), within the idempotency token's
+	// charset the gateway takes after <source>/<kind>/.
+	sessionToken = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
 )
 
 // Submission is one triage the watcher submits after an allow. Everything in
@@ -156,7 +157,7 @@ func plainTarget(v string) bool {
 // Validate holds the submission to what the gateway accepts, so a malformed
 // one is caught here and handed to /legacy rather than refused at ingress.
 func (s Submission) Validate() error {
-	if !sessionToken.MatchString(s.SessionID) {
+	if !sessionToken.MatchString(s.SessionID) || strings.Trim(s.SessionID, ".") == "" {
 		return fmt.Errorf("triagesubmit: session id %q is not an idempotency token", s.SessionID)
 	}
 	if strings.TrimSpace(s.Prompt) == "" || !utf8.ValidString(s.Prompt) || utf8.RuneCountInString(s.Prompt) > promptMaxChars {

@@ -229,7 +229,9 @@ A watcher that submits the triage task itself, under its own bus principal, asks
 instead of `/sessions/{id}/inject`. The event watcher and the drift detector use it only when
 `TRIAGE_SUBMIT` is `true` in their environment (the operator renders it with
 `spec.harness.tuning.triage.watcherSubmit`) and `/healthz` lists `triage-gate` under `features`;
-otherwise they keep the inject, whose answer and triage start are unchanged. The event watcher reads
+otherwise they keep the inject, whose answer and triage start are unchanged. So does `TRIAGE_SUBMIT`
+without the bus settings beside it (`A2A_BUS_TOKEN_FILE`, `NATS_URL`, `NATS_CA_FILE`). The drift
+detector gates live records only; its backlog records keep their own route. The event watcher reads
 `/healthz` before each gate call. The drift detector reads it at start, and again if the route
 answers `404`; it sends that record by the inject only when the fresh read no longer lists the gate.
 
@@ -247,7 +249,8 @@ answer carries nothing the task is built from: no prompt, profile, parameters or
 The alert's `status`:
 
 - `posted`: the alert reached a thread. `gateway_held` is true when the gateway's chat route posted
-  it and recorded the thread, so the watcher may deliver the result there.
+  it and recorded the thread. The watcher delivers into that thread only when the answer also names
+  the thread's platform and chat, which this store doesn't send yet.
 - `queued`: the alert goes to a platform the gateway does not route. `hermes send` there can take
   minutes, so the post runs after the answer, as the inject path's does. A post that later fails is
   this store's to log.
@@ -276,9 +279,10 @@ On an `allow` the watcher builds the task from the event it observed: a prompt o
 facts, the `triage` profile, the event's project, cluster and location as parameters, and the key
 `<source>/<kind>/<session_id>` under the answer's session, so a replayed allow is the same run. The
 result goes into the alert's thread only when the answer names the thread's platform and chat as
-well as its `thread_id`, and the gateway holds it. Otherwise it goes to the home channel, or stays
-local on a headless install. It submits on the gateway's trigger ingress, retrying an `unavailable`
-refusal or a lost reply up to three times under the same key.
+well as its `thread_id`, and the gateway holds it. The answer above names no platform or chat, so
+today every result goes to the home channel, or stays local on a headless install. It submits on
+the gateway's trigger ingress, making up to three tries under the same key when the gateway refuses
+`unavailable` or doesn't reply.
 
 The watcher then reports one of two things:
 

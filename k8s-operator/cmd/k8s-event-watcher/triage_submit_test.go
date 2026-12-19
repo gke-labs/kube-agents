@@ -388,3 +388,15 @@ func TestAReplayedAllowAfterDecidingRunsUnderThePendingRowsSession(t *testing.T)
 		t.Errorf("key %q, want the pending row's session", sub.IdempotencyKey)
 	}
 }
+
+func TestSharedModeKeepsInject(t *testing.T) {
+	store := &gateStore{features: []string{triagesubmit.GateFeature}, gate: allowReply("42")}
+	bus := &replyBus{reply: `{"taskId":"t-1"}`}
+	d := newGateDispatcher(t, store, bus, "")
+	d.mode, d.targetSid = "shared", "shared-session"
+	d.Dispatch(context.Background(), crashEvent("u1"))
+	d.Dispatch(context.Background(), crashEvent("u2"))
+	if store.count(isGate) != 0 || store.count(isInject) != 2 || bus.n() != 0 {
+		t.Errorf("calls %v, %d submits; shared mode must keep /inject", store.calls, bus.n())
+	}
+}

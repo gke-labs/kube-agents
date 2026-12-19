@@ -203,6 +203,8 @@ func TestSubmitRefusesWhatTheGatewayWouldBeforeSending(t *testing.T) {
 		{"blank prompt", func(s *Submission) { s.Prompt = "  \n" }, false},
 		{"session with a slash", func(s *Submission) { s.SessionID = "a/b" }, false},
 		{"empty session", func(s *Submission) { s.SessionID = "" }, false},
+		{"session of dots", func(s *Submission) { s.SessionID = ".." }, false},
+		{"session over 128", func(s *Submission) { s.SessionID = strings.Repeat("a", 129) }, false},
 		{"parameter value with a slash", func(s *Submission) { s.Parameters = map[string]string{"cluster": "a/b"} }, false},
 		{"parameter value over 128", func(s *Submission) { s.Parameters = map[string]string{"cluster": strings.Repeat("a", 129)} }, false},
 		{"upper-case parameter name", func(s *Submission) { s.Parameters = map[string]string{"Cluster": "a"} }, false},

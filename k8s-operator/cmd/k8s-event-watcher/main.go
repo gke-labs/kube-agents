@@ -1319,7 +1319,10 @@ func (d *dispatcher) Dispatch(ctx context.Context, ev TriageEvent) {
 			ev.Key.Reason, ev.Namespace, ev.Name, sid, d.mode)
 		return
 	}
-	if features, ok := d.triage.active(ctx); ok {
+	// Per-incident only: a shared session would give every incident one
+	// idempotency key, and the gateway would answer each later alert with the
+	// first alert's run.
+	if features, ok := d.triage.active(ctx); ok && opened {
 		ans, err := d.triage.gate.Gate(ctx, sid, payload)
 		if err != nil {
 			d.gateFailed(ev, sid, err)
