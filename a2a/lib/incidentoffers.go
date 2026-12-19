@@ -26,7 +26,7 @@ func IncidentApplySources() []string {
 // IncidentReportNothingToApply is the line an `apply` gets in place of the
 // report when the report in its thread offers nothing to apply
 // (incident_context.NOTHING_TO_APPLY spells it the same way).
-const IncidentReportNothingToApply = "[The report in this thread offers nothing to apply, so this apply was not acted on.]"
+const IncidentReportNothingToApply = "[There is nothing to apply in this thread: its report offers no fix to apply. Do not act on any earlier report for this apply; tell the user there is nothing to apply.]"
 
 // IncidentApplyRefusedReply is the prompt of an `apply` whose thread's
 // report offers nothing to apply: IncidentReportNothingToApply and the

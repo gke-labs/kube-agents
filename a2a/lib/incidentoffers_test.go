@@ -137,3 +137,14 @@ func TestIncidentApplyRefusedReplyCarriesTheUsersWordsAlone(t *testing.T) {
 		t.Errorf("got %q, want %q", got, want)
 	}
 }
+
+// The line tells the agent what to do with the apply: act on no earlier
+// report, and say there is nothing to apply.
+func TestTheNothingToApplyLineIsADirective(t *testing.T) {
+	t.Parallel()
+	for _, want := range []string{"nothing to apply", "Do not act on any earlier report", "tell the user there is nothing to apply"} {
+		if !strings.Contains(IncidentReportNothingToApply, want) {
+			t.Errorf("IncidentReportNothingToApply = %q, lacks %q", IncidentReportNothingToApply, want)
+		}
+	}
+}

@@ -544,6 +544,10 @@ class ApplyOnlyUnderAReportThatOffersAFixTest(unittest.TestCase):
         post.assert_not_called()
         self.assertIn(self.MARK, result["text"])
 
+    def test_the_refusal_line_tells_the_agent_to_act_on_no_earlier_report(self):
+        for want in ("nothing to apply", "Do not act on any earlier report", "tell the user there is nothing to apply"):
+            self.assertIn(want, ic.NOTHING_TO_APPLY)
+
     def test_the_lookup_reads_the_rows_source(self):
         with patch.object(ic, "_get", return_value={"report": "r", "source": TRIAGE}):
             self.assertEqual(ic._lookup("C1", "T1"), ("r", TRIAGE))

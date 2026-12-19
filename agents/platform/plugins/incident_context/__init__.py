@@ -69,7 +69,7 @@ POST_TIMEOUT_S = 2
 # options (_offers_options), is not recorded and gets NOTHING_TO_APPLY in place
 # of the report.
 APPLY_SOURCES = frozenset({"kanban-triage"})
-NOTHING_TO_APPLY = "[The report in this thread offers nothing to apply, so this apply was not acted on.]"
+NOTHING_TO_APPLY = "[There is nothing to apply in this thread: its report offers no fix to apply. Do not act on any earlier report for this apply; tell the user there is nothing to apply.]"
 # kanban_notifier.actionable_report's patterns, copied for the same reason; the
 # table every copy is tested on is testdata/actionable_reports.json.
 _OFFER_WHAT_TO_DO_RE = re.compile(r"^ {0,3}#{1,6} +what to do\b", re.IGNORECASE | re.MULTILINE)
