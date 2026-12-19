@@ -5078,9 +5078,18 @@ REPORT_TRIGGER_SCHEDULE_SOURCE = "schedule"
 # here, on its listed profile, keeps the audit-report routes alone. Reads
 # only: a listed schedule reaches no write, no ``/v1/exec`` and no relay, and
 # on a project repository the planner-only gate (project_read_refusal) still
-# decides. Empty, so nothing reaches these reads until a later release lists
-# a schedule, a release after the broker and client learn to read it.
-REPORT_VCS_READ_SCHEDULES: Mapping[str, str] = types.MappingProxyType({})
+# decides. Each fleet-audit built-in is listed, on the fleet-audit profile, as
+# its flip is prepared, in its own pull request a release before the flip.
+# Today it lists the compliance audit and the security-patch audit, whose
+# built-in row carries its Hermes job's name (security-patch-orchestrator),
+# a release before that audit's flip. No canary is listed: neither
+# compliance-audit-canary nor the security-patch audit's planned canary
+# (security-patch-orchestrator-canary, not yet a row), so a canary run's
+# report credential keeps the audit-report routes alone.
+REPORT_VCS_READ_SCHEDULES: Mapping[str, str] = types.MappingProxyType({
+    "compliance-audit": "fleet-audit",
+    "security-patch-orchestrator": "fleet-audit",
+})
 
 
 def report_vcs_read_permits(task: Any, method: str, path: str) -> bool:

@@ -1711,14 +1711,65 @@ MUTATIONS: list[Mutation] = [
         "reviewed -- until its model output publishes a branch or calls /v1/exec",
     ),
     Mutation(
-        "A3-report-vcs-read-table-ships-a-schedule",
+        "A3-report-vcs-read-table-lists-the-canary",
         "agents/platform/scripts/credential_proxy.py",
-        ("REPORT_VCS_READ_SCHEDULES: Mapping[str, str] = types.MappingProxyType({})\n",
-         "REPORT_VCS_READ_SCHEDULES: Mapping[str, str] = types.MappingProxyType({\"project-review\": \"project-planner\"})\n"),
+        ("    \"compliance-audit\": \"fleet-audit\",\n",
+         "    \"compliance-audit\": \"fleet-audit\",\n    \"compliance-audit-canary\": \"fleet-audit\",\n"),
         "test_A3_a_listed_schedules_report_credential_also_reaches_the_version_control_read_verbs",
-        "list the schedule in the same release as the readers, to save one -- "
-        "so a rollback of the broker alone leaves a table entry the older "
-        "client and verifiers never shipped beside",
+        "list the canary beside its audit, since it runs the same checks -- "
+        "so a shadow run reads every managed repository though no flip "
+        "listed it",
+    ),
+    Mutation(
+        "A3-report-vcs-read-table-lists-another-fleet-audit",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    \"security-patch-orchestrator\": \"fleet-audit\",\n})\n",
+         "    \"security-patch-orchestrator\": \"fleet-audit\",\n    \"ai-security-audit\": \"fleet-audit\",\n})\n"),
+        "test_A3_a_listed_schedules_report_credential_also_reaches_the_version_control_read_verbs",
+        "list every fleet audit at once, to save a pull request per flip -- "
+        "so an audit whose flip isn't prepared reads every managed repository "
+        "a release early",
+    ),
+    Mutation(
+        "A3-report-vcs-read-table-drops-the-profile-pin",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    \"compliance-audit\": \"fleet-audit\",\n",
+         "    \"compliance-audit\": \"cluster\",\n"),
+        "test_A3_a_listed_schedules_report_credential_also_reaches_the_version_control_read_verbs",
+        "pin the audit to another profile in the table and not the schedule "
+        "-- so the fleet-audit run is refused its reads and another "
+        "profile's run of that schedule gets them",
+    ),
+    Mutation(
+        "A3-report-vcs-read-table-lists-the-patch-canary",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    \"security-patch-orchestrator\": \"fleet-audit\",\n",
+         "    \"security-patch-orchestrator\": \"fleet-audit\",\n    \"security-patch-orchestrator-canary\": \"fleet-audit\",\n"),
+        "test_A3_a_listed_schedules_report_credential_also_reaches_the_version_control_read_verbs",
+        "list the security-patch canary beside its audit, since it runs the "
+        "same checks -- so a shadow run reads every managed repository though "
+        "no flip listed it",
+    ),
+    Mutation(
+        "A3-report-vcs-read-table-lists-the-patch-audit-under-another-stream",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    \"security-patch-orchestrator\": \"fleet-audit\",\n",
+         "    \"security-patch-audit\": \"fleet-audit\",\n"),
+        "test_A3_a_listed_schedules_report_credential_also_reaches_the_version_control_read_verbs",
+        "key the security-patch audit on a shorter audit name and not its "
+        "schedule's -- so its built-in run, whose trigger is "
+        "schedule/security-patch-orchestrator, is refused its reads, and a "
+        "schedule of the other name gets them",
+    ),
+    Mutation(
+        "A3-report-vcs-read-table-drops-the-patch-profile-pin",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    \"security-patch-orchestrator\": \"fleet-audit\",\n",
+         "    \"security-patch-orchestrator\": \"cluster\",\n"),
+        "test_A3_a_listed_schedules_report_credential_also_reaches_the_version_control_read_verbs",
+        "pin the security-patch audit to another profile in the table and not "
+        "the schedule -- so the fleet-audit run is refused its reads and "
+        "another profile's run of that schedule gets them",
     ),
     Mutation(
         "A3-repo-read-credential-any-route",
