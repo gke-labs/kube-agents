@@ -23,9 +23,11 @@ import (
 	"github.com/gke-labs/kube-agents/a2a/lib/answerscrub"
 )
 
-// maxInputBytes bounds what one call reads: past a sealed record's cap
-// (audit_report.RECORD_MAX_BYTES, 24 KiB) with room to spare.
-const maxInputBytes = 256 << 10
+// maxInputBytes bounds what one call reads: a child's result's cap
+// (lib.ChildResultTextCap, 64 KiB), well past a sealed record's
+// (audit_report.RECORD_MAX_BYTES, 24 KiB). Each call runs the chain twice,
+// and a text that takes every round costs about ten scrub passes.
+const maxInputBytes = 64 << 10
 
 func main() {
 	os.Exit(run(os.Stdin, os.Stdout, os.Stderr))

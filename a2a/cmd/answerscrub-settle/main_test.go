@@ -41,6 +41,21 @@ func TestTheCommandPrintsTheSettledText(t *testing.T) {
 	}
 }
 
+// A text that takes more rounds than the step's bound is one the chain still
+// changes: the command exits 3 and prints nothing, so no seal covers it.
+func TestTheCommandRefusesATextThatDoesNotSettle(t *testing.T) {
+	keys := []string{"token", "secret", "auth", "password", "api_key"}
+	var b strings.Builder
+	b.WriteString("password: [redacted]]Zq11aaBB7x")
+	for i := range 12 {
+		b.WriteString("`" + keys[i%len(keys)] + "`: Zq" + strconv.Itoa(10+i) + "aB7x]Zq" + strconv.Itoa(10+i) + "cD7x")
+	}
+	var out, errOut bytes.Buffer
+	if code := run(strings.NewReader(b.String()), &out, &errOut); code != 3 || out.Len() != 0 {
+		t.Fatalf("exit %d, %d bytes out; want 3 and nothing", code, out.Len())
+	}
+}
+
 // Over the cap, the command refuses and prints nothing on standard output.
 func TestTheCommandRefusesAnInputOverItsCap(t *testing.T) {
 	var out, errOut bytes.Buffer
