@@ -3465,6 +3465,15 @@ ROLE_VCS_VERBS: dict[str, frozenset[str]] = {
 # profile role is configured; a test holds the two equal.
 VCS_PROPOSAL_CREATE_PERMIT = "vcs:proposal-create"
 
+# The unattended write permit (task_credential.PERMIT_VCS_UNATTENDED_WRITE),
+# spelled here for the same reason; a test holds the two equal. A request whose
+# task credential carries it is also held to a pod read made for that request
+# (PodAddressBinding.check_live).
+VCS_UNATTENDED_WRITE_PERMIT = "vcs:unattended-write"
+# The write permits whose credential is re-checked against a live pod on
+# every request (_require_live_pod_for_write_permit).
+WRITE_PERMITS_NEEDING_A_LIVE_POD = (VCS_UNATTENDED_WRITE_PERMIT, VCS_PROPOSAL_CREATE_PERMIT)
+
 # The profile role's write verbs, each admitted only when the caller's verified
 # task credential carries VCS_PROPOSAL_CREATE_PERMIT. The dispatcher mints that
 # permit only for a task whose submission asked for a change, which only a
@@ -9504,17 +9513,7 @@ class PodAddressBinding:
 
     def check(self, principal: Principal, peer: str | None) -> None:
         """Return if ``peer`` is one of the addresses of ``principal``'s pod; raise AuthenticationError otherwise."""
-        if not principal.pod or not principal.pod_uid:
-            raise AuthenticationError("the token names no pod to hold the request to")
-        match = _SERVICE_ACCOUNT_USERNAME.match(principal.workload or "")
-        if match is None:
-            raise AuthenticationError("the token's caller is not a ServiceAccount, so it names no pod namespace")
-        namespace = match.group(1)
-        if not _POD_NAME_SHAPE.match(principal.pod):
-            raise AuthenticationError("the token's pod name is not a pod name")
-        peer_address = _normalised_address(peer)
-        if peer_address is None:
-            raise AuthenticationError("the request's peer address is unknown")
+        namespace, peer_address = self._namespace_and_peer(principal, peer)
         addresses = self.addresses(namespace, principal.pod, principal.pod_uid)
         if peer_address not in addresses:
             raise AuthenticationError(
@@ -9567,6 +9566,49 @@ class PodAddressBinding:
                 if self._inflight.get(key) is flight:
                     del self._inflight[key]
             flight.done.set()
+
+    @staticmethod
+    def _namespace_and_peer(principal: Principal, peer: str | None) -> tuple[str, str]:
+        """The pod's namespace and the normalised peer, for ``check`` and ``check_live``; raises AuthenticationError."""
+        if not principal.pod or not principal.pod_uid:
+            raise AuthenticationError("the token names no pod to hold the request to")
+        match = _SERVICE_ACCOUNT_USERNAME.match(principal.workload or "")
+        if match is None:
+            raise AuthenticationError("the token's caller is not a ServiceAccount, so it names no pod namespace")
+        namespace = match.group(1)
+        if not _POD_NAME_SHAPE.match(principal.pod):
+            raise AuthenticationError("the token's pod name is not a pod name")
+        peer_address = _normalised_address(peer)
+        if peer_address is None:
+            raise AuthenticationError("the request's peer address is unknown")
+        return namespace, peer_address
+
+    def check_live(self, principal: Principal, peer: str | None) -> None:
+        """``check``, against a pod read made now, that also refuses a terminating pod.
+
+        For a request whose task credential carries VCS_UNATTENDED_WRITE_PERMIT.
+        It neither reads nor fills the cache, and shares no read with another
+        request, so a pod that stopped or began terminating since the last
+        read is refused at once. Raises AuthenticationError on any failure,
+        the read's included. A request it admits runs to its end: a pod that
+        begins terminating during it is refused from the next request on.
+        """
+        namespace, peer_address = self._namespace_and_peer(principal, peer)
+        try:
+            pod = self._read_pod(namespace, principal.pod)
+        except AuthenticationError:
+            raise
+        except Exception as exc:
+            raise AuthenticationError(f"the token's pod could not be read: {type(exc).__name__}") from exc
+        addresses = self._addresses_from(pod, namespace, principal.pod, principal.pod_uid)
+        # _addresses_from has checked pod is an object with a metadata object.
+        if pod["metadata"].get("deletionTimestamp") is not None:
+            raise AuthenticationError(f"the token's pod {namespace}/{principal.pod} is terminating")
+        if peer_address not in addresses:
+            raise AuthenticationError(
+                f"the request did not come from the token's pod {namespace}/{principal.pod} "
+                f"(peer {peer_address})"
+            )
 
     def _own_token(self) -> str:
         try:
@@ -22055,6 +22097,31 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             return None
         return self.principal
 
+    def _require_live_pod_for_write_permit(self, principal: Principal) -> None:
+        """Refuse, with TaskCredentialRefused, a write permit whose pod is not live now.
+
+        Only for a task credential carrying a write permit
+        (VCS_UNATTENDED_WRITE_PERMIT or VCS_PROPOSAL_CREATE_PERMIT): its
+        caller's pod is read again for this request (PodAddressBinding.check_live),
+        and a pod that is gone, stopped, terminating, another pod, or unreadable
+        refuses the request. With no pod binding to read through, the permit is
+        refused. Every other credential is untouched.
+        """
+        task = self.principal.task if self.principal is not None else None
+        permits = getattr(task, "permits", None) or ()
+        if task is None or not any(p in permits for p in WRITE_PERMITS_NEEDING_A_LIVE_POD):
+            return
+        jti = getattr(task, "jti", "")
+        binding = getattr(self.authenticator, "pod_binding", None)
+        if binding is None:
+            raise TaskCredentialRefused(
+                f"a write permit needs the caller's pod read, and this broker binds no pod (jti {jti})"
+            )
+        try:
+            binding.check_live(principal, self._peer_address())
+        except AuthenticationError as exc:
+            raise TaskCredentialRefused(f"a write permit needs a live pod: {exc} (jti {jti})") from exc
+
     def _peer_address(self) -> str | None:
         """The address of the connection's peer, for PodAddressBinding; None when unknown.
 
@@ -22117,6 +22184,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 self.principal = gate.admit(principal, token, carry_schedule_claims=True)
             else:
                 self.principal = gate.admit(principal, token)
+            self._require_live_pod_for_write_permit(principal)
         except TaskCredentialRefused as exc:
             LOGGER.warning(
                 "refused a task credential path=%s principal=%s pod=%s reason=%s",

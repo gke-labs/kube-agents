@@ -3814,6 +3814,11 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             handler.headers[cp.TASK_CREDENTIAL_HEADER] = "a-repo-read-credential"
             handler.command, handler.path = method, path
             handler.profile_gate = AdmitsARepoReadCredential()
+            # A live pod: the stand-in's write permit re-reads its pod on each
+            # request (#10094); this test is about the route rule after it.
+            handler.authenticator = types.SimpleNamespace(
+                pod_binding=types.SimpleNamespace(check_live=lambda principal, peer: None))
+            handler.client_address = ("10.0.0.9", 1234)
             replies: list = []
             handler._json = lambda status, body: replies.append((status, body))
             return handler._admit_task(principal), replies
@@ -3909,6 +3914,11 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             handler.headers[cp.TASK_CREDENTIAL_HEADER] = "a-report-credential"
             handler.command, handler.path = "POST", path
             handler.profile_gate = Admits()
+            # A live pod: a write permit re-reads its pod on each request, and
+            # this test is about the route rule after that read.
+            handler.authenticator = types.SimpleNamespace(
+                pod_binding=types.SimpleNamespace(check_live=lambda principal, peer: None))
+            handler.client_address = ("10.0.0.9", 1234)
             replies: list = []
             handler._json = lambda status, body: replies.append((status, body))
             return handler._admit_task(principal), replies
@@ -3972,6 +3982,10 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             handler.headers[cp.TASK_CREDENTIAL_HEADER] = "a-report-credential"
             handler.command, handler.path = method, path
             handler.profile_gate = Admits()
+            # A live pod: a write permit re-reads its pod on each request (#10094).
+            handler.authenticator = types.SimpleNamespace(
+                pod_binding=types.SimpleNamespace(check_live=lambda principal, peer: None))
+            handler.client_address = ("10.0.0.9", 1234)
             replies: list = []
             handler._json = lambda status, body: replies.append((status, body))
             return handler._admit_task(principal), replies

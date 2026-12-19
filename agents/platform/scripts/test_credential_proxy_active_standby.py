@@ -471,6 +471,9 @@ class ActiveStandbyLifecycleTest(unittest.TestCase):
 
         class _StaticAuth:
             authenticates = True
+            # A live pod: the proposal permit re-reads its pod on each request.
+            pod_binding = SimpleNamespace(check=lambda principal, peer: None, check_live=lambda principal, peer: None)
+
             def authenticate(self, headers):
                 role = headers.get("X-Test-Role", credential_proxy.CALLER_ROLE_PROFILE)
                 return credential_proxy.Principal(workload="w", uid="u", role=role, pod="p", pod_uid="u")
