@@ -813,7 +813,7 @@ def frontmatter_outside_grammar(head: str, plan: bool = False) -> str:
     return ""
 
 
-_FM_PLAN_ID = r"PLN-[0-9]{4}-[0-9]{3,6}"
+_FM_PLAN_ID = r"PLN-[0-9]{4}-[0-9]+"  # plan_problems refuses a malformed one, as the curator does
 _FM_PLAN_SCALARS = {"type": lambda v: v == "plan",
                     "id": lambda v: bool(re.fullmatch(rf"{_FM_PLAN_ID}|'{_FM_PLAN_ID}'|\"{_FM_PLAN_ID}\"", v)),
                     "intent": _fm_text}
@@ -848,7 +848,7 @@ def _fm_phases(val, body):
         while i < len(body) and body[i].startswith(item_pre + "- "):
             m = re.fullmatch(re.escape(item_pre) + r"- kind: (.*)", body[i])
             kind = _fm_uncomment(m.group(1)) if m else None
-            if kind is None or not _fm_text(kind) or _fm_unquoted(kind) not in GATE_READS:
+            if kind is None or not _fm_text(kind):  # an unknown kind is plan_problems' to refuse
                 return f"gate item at {body[i][:50]!r}"
             i += 1
             seen = set()
@@ -1263,6 +1263,9 @@ def plan_files(git: Git) -> tuple[list[str], int]:
         for path, size in files:
             name = path.rsplit("/", 1)[-1]
             # Lowered as the curator's strings.ToLower lowers it; a path the snapshot doesn't carry holds nothing.
+            if "\ufffd" in path:
+                left_out += 1  # a name that isn't UTF-8 (git's listing read with replacement): it may be any file
+                continue
             if not name.endswith(".md") or go_lower(name) in SKIP_RECORD_FILES or path in found:
                 continue
             if not snapshot_admits(path, plan_dirs):
@@ -1740,9 +1743,11 @@ def plan_results(repo: Path | None, managed: list[str], forge: Forge, rev: str =
 
 
 def plan_read(repo: Path | None, managed: list[str], forge: Forge, rev: str = "HEAD", git_for=Git) -> tuple[dict, bool]:
-    """plan_results, and whether every plan file was read: a file left out, unreadable or outside the plan form,
-    a bound or the deadline reached, a tree that may not fit one broker snapshot or whose size git can't read
-    (no plan is read then), or a --repo that isn't a directory; a plan missing here may only be unread."""
+    """plan_results, and whether every plan file was read. No plan is read when a file is left out (past the
+    bound, unlistable, a name that isn't UTF-8), unreadable or outside the plan form, since it may be a twin the
+    curator keeps in place of one read here; when intent.yaml leaves the roots uncertain; when the tree may not
+    fit one broker snapshot or its size can't be read; or when --repo isn't a directory. The deadline or the git
+    budget reached mid-read stops the reads, and the plans already read stand. A plan missing here may only be unread."""
     if repo is None or not repo.is_dir():
         return {}, False
     deadline = time.monotonic() + RUN_SECONDS_MAX
@@ -1759,6 +1764,12 @@ def plan_read(repo: Path | None, managed: list[str], forge: Forge, rev: str = "H
     except TooMany as exc:
         _log(f"{exc}; no plan was read")
         return {}, False
+    if left_out:
+        # A file left out may be a twin of a plan read here that the curator keeps instead, and uncertain roots
+        # may be other folders entirely: no plan is read, and each keeps its last result.
+        _log(f"{left_out} plan files or folders past the bound of {PLAN_FILES_MAX} files, unreadable, or roots "
+             "intent.yaml leaves uncertain; no plan was read")
+        return {}, False
     seen: dict[str, int] = {}
     found = {}
     complete = True
@@ -1772,9 +1783,13 @@ def plan_read(repo: Path | None, managed: list[str], forge: Forge, rev: str = "H
             break
         if isinstance(meta, dict) and "\ufffd" in _frontmatter_head(text):
             meta = UNREADABLE  # git's bytes weren't UTF-8 (read with replacement), which the curator's decode refuses
+        if meta == MERGED and isinstance(record_meta(text, strict=True), dict):
+            continue  # a decision or lesson in the record form: surely no plan
         if meta in (UNREADABLE, MERGED):
-            left_out += 1  # outside the plan form: the review isn't sure how the curator reads it
-            continue
+            # Outside the plan form: the review isn't sure how the curator reads it, and it may be a twin the
+            # curator keeps in place of one read here, so no plan is read.
+            _log(f"{path} is unreadable or outside the plan form; no plan was read")
+            return {}, False
         if not isinstance(meta, dict) or meta.get("type") != "plan" or plan_problems(meta):
             continue
         plan_id = record_id(meta)
@@ -1797,10 +1812,8 @@ def plan_read(repo: Path | None, managed: list[str], forge: Forge, rev: str = "H
             "of": len(results),
             "unknown": sorted({ref for result, ref in items if result == GATE_UNKNOWN}),
         }
-    if left_out:
-        _log(f"{left_out} plan files or folders past the bound of {PLAN_FILES_MAX} files, unreadable, or outside the plan form, were not read")
     # Two files claiming one id: the review can't tell which the curator kept, so it reports neither.
-    return {plan_id: result for plan_id, result in found.items() if seen[plan_id] == 1}, complete and not left_out
+    return {plan_id: result for plan_id, result in found.items() if seen[plan_id] == 1}, complete
 
 
 def changed_plans(previous: dict, current: dict) -> list[str]:

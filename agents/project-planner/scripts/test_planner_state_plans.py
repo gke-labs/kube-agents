@@ -318,7 +318,7 @@ class TheOpenPhaseAndItsGate(PlanCase):
             "knowledge/plan/PLN-2026-004.md": plan_text(bad_gate, plan_id="PLN-2026-004"),
             "knowledge/plan/PLN-2026-005.md": plan_text(plan_id="PLN-2026-005"),
             "knowledge/plan/PLN-2026-005-copy.md": plan_text(plan_id="PLN-2026-005"),
-            "knowledge/plan/PLN-2026-006.md": plan_text(plan_id="PLN-2026-006").replace("type: plan", "type: lesson"),
+            "knowledge/plan/PLN-2026-006.md": lesson_text(lesson_id="LES-2026-006"),  # a lesson in the record form: no plan
             "knowledge/plan/README.md": plan_text(plan_id="PLN-2026-007"),
             "knowledge/plan/PLN-2026-008.md": "no frontmatter\n",
             "knowledge/plans/PLN-2026-009.md": plan_text(plan_id="PLN-2026-009"),
@@ -409,9 +409,9 @@ class PlansReadThroughTheStrictForm(PlanCase):
             "a float days": lambda t: t.replace("days: 7", "days: 7.0"),
             "a gate item key twice": lambda t: t.replace("    ref: acme/gitops#310", "    ref: acme/gitops#310\n    ref: acme/gitops#311", 1),
             "a gate flow list": lambda t: t.replace("  gate:\n  - kind: pr-merged\n    ref: acme/gitops#311\n", "  gate: [{kind: pr-merged, ref: acme/gitops#311}]\n"),
-            "an unknown gate kind": lambda t: t.replace("kind: quiet-for", "kind: quiet_for"),
             "approved as yes": lambda t: t.replace("approved: true", "approved: yes", 1),
             "a decision id": lambda t: t.replace("id: PLN-2026-014", "id: DEC-2026-014"),
+            "an unknown top-level key in another case": lambda t: t.replace("title:", "Note: x\ntitle:"),
             "declares": lambda t: t.replace("status: active", "status: active\ndeclares: [x]"),
         }
         for name, edit in edits.items():
@@ -422,6 +422,40 @@ class PlansReadThroughTheStrictForm(PlanCase):
                 (found, complete), err = self.read(text)
                 self.assertEqual((found, complete), ({}, False))
                 self.assertIn("outside the plan form", err)
+
+    def test_a_twin_outside_the_form_reads_no_plans(self):
+        # The curator indexes the first file by path of two with one id; Go ignores the unknown key, so it keeps
+        # the twin, which the review can't read: reporting the other file's gate would be reporting the wrong plan.
+        twin = plan_text().replace("acme/gitops#310", "acme/gitops#999").replace("title:", "Note: x\ntitle:")
+        self.repo.commit({PLAN_PATH: plan_text(), "knowledge/plan/A-twin.md": twin}, NOW - timedelta(days=8))
+        err = io.StringIO()
+        with redirect_stderr(err):
+            self.assertEqual(ps.plan_read(self.repo.root, MANAGED, FakeForge(BOTH_DONE)), ({}, False))
+        self.assertIn("A-twin.md is unreadable or outside the plan form", err.getvalue())
+
+    def test_a_file_name_that_isnt_utf8_reads_no_plans(self):
+        # git's listing reads it with replacement, so it may collide with, or be, any file: here a twin the curator
+        # keeps under the raw name, beside a file whose name is the replacement spelling.
+        self.repo.commit({"knowledge/plan/a\ufffd.md": plan_text()}, NOW - timedelta(days=8))
+        raw = Path(os.fsdecode(bytes(self.repo.root / "knowledge/plan") + b"/a\xc0.md"))
+        raw.write_text(plan_text().replace("acme/gitops#310", "acme/gitops#999"), encoding="utf-8")
+        self.repo.git("add", "-A")
+        self.repo.git("commit", "-q", "-m", "raw", when=NOW - timedelta(days=7))
+        err = io.StringIO()
+        with redirect_stderr(err):
+            self.assertEqual(ps.plan_read(self.repo.root, MANAGED, FakeForge(BOTH_DONE)), ({}, False))
+        self.assertIn("no plan was read", err.getvalue())
+
+    def test_roots_intent_yaml_leaves_uncertain_read_no_plans(self):
+        # The curator's decode ignores the extra key and matches Paths in any case, so it reads docs/plan only.
+        for intent in ("paths: [docs]\nnote: x\n", "Paths: [docs]\n"):
+            with self.subTest(intent=intent), tempfile.TemporaryDirectory() as tmp:
+                self.repo = Repo(Path(tmp))
+                self.repo.commit({".kube-agents/intent.yaml": intent, PLAN_PATH: plan_text()}, NOW - timedelta(days=8))
+                err = io.StringIO()
+                with redirect_stderr(err):
+                    self.assertEqual(ps.plan_read(self.repo.root, MANAGED, FakeForge(BOTH_DONE)), ({}, False))
+                self.assertIn("roots intent.yaml leaves uncertain; no plan was read", err.getvalue())
 
     def test_bytes_that_arent_utf8_are_left_out(self):
         self.repo.commit({PLAN_PATH: plan_text()}, NOW - timedelta(days=8))
@@ -497,8 +531,9 @@ class WhatTheCloneHolds(PlanCase):
         err = io.StringIO()
         with redirect_stderr(err):
             found, complete = ps.plan_read(self.repo.root, MANAGED, FakeForge(BOTH_DONE))
-        self.assertEqual((list(found), complete), (["PLN-2026-014"], False))
-        self.assertIn("1 plan files or folders", err.getvalue())
+        # The curator may read other folders entirely, so no plan is read.
+        self.assertEqual((found, complete), ({}, False))
+        self.assertIn("roots intent.yaml leaves uncertain; no plan was read", err.getvalue())
 
     def test_an_oversized_intent_file_is_never_read(self):
         self.repo.commit({".kube-agents/intent.yaml": "paths:\n- knowledge\n" + "#" * 600, PLAN_PATH: plan_text(PR_ONLY)},
@@ -550,7 +585,8 @@ class WhatTheCloneHolds(PlanCase):
         self.assertEqual(self.results(), {})
         self.assertFalse(marker.exists())
 
-    def test_a_plan_that_wont_load_is_skipped_and_logged(self):
+    def test_a_plan_that_wont_load_reads_no_plans_and_is_logged(self):
+        # It may be a twin of a plan read here that the curator keeps instead.
         for bad in (plan_text().replace("title: Roll the liveness fix to prod", "title: 'unterminated"),
                     plan_text().replace("title: Roll the liveness fix to prod", "title: " + "[" * 20000)):
             with self.subTest(bad=bad[:60]), tempfile.TemporaryDirectory() as tmp:
@@ -559,8 +595,8 @@ class WhatTheCloneHolds(PlanCase):
                                  NOW - timedelta(days=8))
                 err = io.StringIO()
                 with redirect_stderr(err):
-                    self.assertEqual(sorted(self.results()), ["PLN-2026-015"])
-                self.assertIn("1 plan files or folders", err.getvalue())
+                    self.assertEqual(ps.plan_read(self.repo.root, MANAGED, FakeForge()), ({}, False))
+                self.assertIn("unreadable or outside the plan form; no plan was read", err.getvalue())
 
     def test_an_alias_bomb_is_refused_at_once(self):
         bomb = "a: &a [x, x, x, x, x, x, x, x, x]\n" + "".join(
@@ -577,14 +613,16 @@ class WhatTheCloneHolds(PlanCase):
         self.assertIsNone(ps.load_mapping("a: " + "x" * ps.FRONTMATTER_MAX_BYTES))
         self.assertEqual(ps.load_mapping("a: x"), {"a": "x"})
 
-    def test_plan_files_past_the_bounds_are_skipped_and_logged(self):
+    def test_plan_files_past_the_bounds_read_no_plans_and_are_logged(self):
+        # A file past the bound may be a twin the curator keeps; one over 4 MiB the snapshot drops, uncounted.
         self.repo.commit({"knowledge/plan/PLN-2026-001.md": plan_text(plan_id="PLN-2026-001"),
                           "knowledge/plan/PLN-2026-002.md": plan_text(plan_id="PLN-2026-002"),
                           "knowledge/plan/PLN-2026-003.md": plan_text(plan_id="PLN-2026-003") + "x" * 400}, NOW - timedelta(days=8))
         err = io.StringIO()
         with mock.patch.object(ps, "PLAN_FILES_MAX", 1), mock.patch.object(ps, "RECORD_FILE_MAX_BYTES", 700), redirect_stderr(err):
-            self.assertEqual(sorted(self.results()), ["PLN-2026-001"])
+            self.assertEqual(self.results(), {})
         self.assertIn("1 plan files or folders past the bound of 1 files", err.getvalue())
+        self.assertIn("no plan was read", err.getvalue())
 
     def test_a_listing_or_read_git_couldnt_make_is_logged(self):
         self.repo.commit({PLAN_PATH: plan_text()}, NOW - timedelta(days=8))
@@ -602,7 +640,7 @@ class WhatTheCloneHolds(PlanCase):
                 err = io.StringIO()
                 with redirect_stderr(err):
                     self.assertEqual(ps.plan_results(self.repo.root, MANAGED, FakeForge(), git_for=git), {})
-                self.assertIn("1 plan files or folders", err.getvalue())
+                self.assertIn("no plan was read", err.getvalue())
 
     def test_the_run_has_a_budget_of_git_reads(self):
         self.repo.commit({PLAN_PATH: plan_text()}, NOW - timedelta(days=8))
