@@ -35,6 +35,12 @@ determined to fabricate can forge one. The claim is that the failure the ledger 
 recounts — a ten-word attestation line becoming a published all-clear — now requires forging a
 multi-field document whose per-command record is mechanically checkable against a re-collection.
 
+One manifest is not written by a collector that ran the commands: `assemble --record-file ...
+--manifest-out <path>` (#10252) builds one from the children's sealed records it accepted
+(`"collector": "assemble --record-file"`, no `version` key), with a gate-failed entry for each
+delegated cluster no record covered. No route passes it yet. It counts as collector output only
+when each record's input was collected by the process that sealed it, which is open (I-838).
+
 ## 2. Shape
 
 One JSON object per run. `finish` reads only the keys marked **read**; the rest are carried for the
