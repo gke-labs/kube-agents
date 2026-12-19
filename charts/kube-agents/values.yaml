@@ -42,7 +42,7 @@
 # or digest).
 # And templates/fleet-audit-admission-policy.yaml, written in the chart: the fleet-audit
 # AgentProfile must keep dry_run (and may add report_only) as its only parameters, neither
-# required, no clusterRef, no repositoryReads, scriptsOnly, tools, scripts, bus topics or
+# required, no clusterRef, targetShape or yieldToPinned, no repositoryReads, scriptsOnly, tools, scripts, bus topics or
 # ServiceAccount of its own, tiers within read and unattended, and its harness and persona images
 # in the repositories this chart renders for it from profiles.fleetAudit and global.imageRegistry
 # (any tag or digest). The profile still renders where this policy doesn't ship.

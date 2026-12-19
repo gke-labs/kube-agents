@@ -1753,7 +1753,8 @@ Another, `kube-agents-fleet-audit-shape`, is also written in the chart
 `k8s-operator/config`. On a create or update of an `AgentProfile` named
 `fleet-audit` in the release's namespace, it refuses `spec.parameters` other
 than `dry_run` and, optionally, `report_only` (neither required), a
-`spec.clusterRef`, `spec.repositoryReads` or `spec.scriptsOnly` set true, any
+`spec.clusterRef` or `spec.targetShape`, `spec.yieldToPinned`,
+`spec.repositoryReads` or `spec.scriptsOnly` set true, any
 `spec.tools` or `spec.scripts` entry, a bus topic, a
 `spec.identity.serviceAccountName`, a tier other than `read` or `unattended`,
 and a `spec.harness.image` or `spec.persona.image` outside the repository the
