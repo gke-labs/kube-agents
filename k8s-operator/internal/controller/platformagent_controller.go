@@ -618,6 +618,8 @@ var (
 // PlatformAgentReconciler reconciles a PlatformAgent object
 type PlatformAgentReconciler struct {
 	client.Client
+	// self is the operator's own username, asked once (operatorUsername).
+	self            platformAgentSelf
 	Scheme          *runtime.Scheme
 	DiscoveryClient discovery.DiscoveryInterface
 
@@ -1491,6 +1493,14 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		return res, err
 	}
 
+	// Whether the provenance admission policy holds
+	// (platformagent_provenance_policy.go), before the Hermes cron step, which
+	// trusts the migration's marks only while it does. Here, ahead of every
+	// refusal and of steps 3-9, any of which may end the pass: the condition
+	// is documented as read fresh on every reconcile, and it depends on none
+	// of them, so a refused or failing pass must not leave it stale or unset.
+	r.reconcileProvenancePolicy(ctx, instance)
+
 	// 2z. Refuse an override that names one of the operator's own
 	// ServiceAccounts, before step 3 writes it with the broker's Workload
 	// Identity annotation. The webhook refuses it at admission, but the chart
@@ -1688,7 +1698,6 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	if err := r.resolveSizingTier(ctx, instance); err != nil {
 		return ctrl.Result{}, err
 	}
-
 	// The agent image's Hermes cron off-switch, before the render copy: the
 	// agent container's builder reads what it records
 	// (platformagent_hermes_cron.go).
