@@ -19,7 +19,9 @@ it, and hold:
 - the four `MINTY_` pins are a pseudo-version, an `h1:` module hash, a tag and
   a commit, and the pseudo-version ends in the first characters of the commit;
 - go.mod requires upstream's module at that pseudo-version, go.sum has the
-  hash for it, go.mod names the command as its tool and has no `replace`;
+  hash for it, go.mod names the command as its tool and has no `replace`,
+  each read as a directive (its keyword, then its one-line argument or the
+  lines of its block), so an `exclude` line is no requirement;
 - the builder stage starts from the Go builder pair on the build platform and
   sets `GOTOOLCHAIN=local`, `GOFLAGS=-mod=readonly` and `GOSUMDB=off` before
   its first RUN, so go.sum is the check on each file the build downloads;
@@ -30,8 +32,11 @@ it, and hold:
   on the module version, the compile with no network, cgo off, `-trimpath` and
   upstream's `-X` values, then the guards on the binary (module, linked
   modules, Go floor);
-- the stage runs no Go command that changes go.mod or installs another way,
-  and no other download;
+- the stage has no instruction but these (the three ENV pins once each, the
+  known ARGs, its WORKDIR and COPYs, the two RUNs), the compile RUN is its
+  known commands and nothing else, each guard ending the build itself, and the
+  stage's Go commands are exactly the download, the tests, the build list, the
+  compile and the reads of the binary: no other Go command or download;
 - `MINTY_MIN_GO_VERSION` is at or above the floor below, and a
   `GOLANG_VERSION` default that names a patch is at or above that ARG;
 - the license notices come from hack/licenses/notices.sh over the same
@@ -116,53 +121,130 @@ _LDFLAGS = (
     " -X=${MINTY_MODULE}/pkg/version.Version=${MINTY_UPSTREAM_TAG#v}"
     ' -X=${MINTY_MODULE}/pkg/version.Commit=${MINTY_UPSTREAM_COMMIT}"'
 )
-# The parts of the compile RUN, in the order it must have them, each with what it is.
+# How each guard ends the build: its own message, then `exit 1` (the guard on
+# the linked modules also prints the difference first).
+_GUARD_END = r'echo "(?:[^"$`\\]|\$(?!\())*" >&2; (?:diff /tmp/build-list /tmp/built-list >&2; )?exit 1; fi'
+_GUARD_PREFIX = "the guard"
+
+
+def _literal(text: str) -> re.Pattern:
+    return re.compile(re.escape(text))
+
+
+def _guard(condition: str) -> re.Pattern:
+    return re.compile(re.escape(f"if {condition}; then ") + _GUARD_END)
+
+
+# Each command of the compile RUN, as the RUN joins them with ` && `, in the
+# order it must have them, each with what it is. The RUN is these and nothing
+# else: another command (`apk add`, `go run`, a second `go build`) is reported.
 _STEPS = (
-    ("the module", f"RUN MINTY_MODULE={_MODULE} &&"),
+    ("the module", _literal(f"RUN MINTY_MODULE={_MODULE}")),
     (
         "the guard on the commit",
-        'if [ "${MINTY_MODULE_VERSION##*-}" != "$(printf \'%.12s\' "${MINTY_UPSTREAM_COMMIT}")" ]; then',
+        _guard('[ "${MINTY_MODULE_VERSION##*-}" != "$(printf \'%.12s\' "${MINTY_UPSTREAM_COMMIT}")" ]'),
     ),
-    ("the download", f'MODULE_SUM="$(go mod download -json {_VERSIONED} | tee /dev/stderr'),
-    ("the guard on the sum", 'if [ -z "${MODULE_SUM}" ] || [ "${MODULE_SUM}" != "${MINTY_MODULE_SUM}" ]; then'),
-    ("upstream's tests", 'go test "${MINTY_MODULE}/..." &&'),
-    ("the target platform", 'export CGO_ENABLED=0 GOOS="${TARGETOS:-linux}" GOARCH="${TARGETARCH:-amd64}" &&'),
+    (
+        "the download",
+        _literal(
+            f'MODULE_SUM="$(go mod download -json {_VERSIONED} | tee /dev/stderr'
+            " | sed -n 's/^[[:space:]]*\"Sum\": \"\\([^\"]*\\)\".*$/\\1/p')\""
+        ),
+    ),
+    ("the guard on the sum", _guard('[ -z "${MODULE_SUM}" ] || [ "${MODULE_SUM}" != "${MINTY_MODULE_SUM}" ]')),
+    ("upstream's tests", _literal('go test "${MINTY_MODULE}/..."')),
+    ("the target platform", _literal('export CGO_ENABLED=0 GOOS="${TARGETOS:-linux}" GOARCH="${TARGETARCH:-amd64}"')),
     (
         "the build list",
-        "go list -deps -f '{{with .Module}}{{.Path}} {{.Version}}{{end}}' \"${MINTY_MODULE}/cmd/minty\""
-        " | sort -u > /tmp/build-list &&",
+        _literal(
+            "go list -deps -f '{{with .Module}}{{.Path}} {{.Version}}{{end}}' \"${MINTY_MODULE}/cmd/minty\""
+            " | sort -u > /tmp/build-list"
+        ),
     ),
+    ("the guard on the module version", _guard('! grep -q -x -F "${MINTY_MODULE} ${MINTY_MODULE_VERSION}" /tmp/build-list')),
+    ("the output directory", _literal("mkdir -p /out")),
+    ("the compile", _literal(f'GOPROXY=off go build -trimpath {_LDFLAGS} -o /out/minty "${{MINTY_MODULE}}/cmd/minty"')),
+    ("the binary", _literal("test -f /out/minty")),
+    ("the build log", _literal("go version -m /out/minty")),
     (
-        "the guard on the module version",
-        'if ! grep -q -x -F "${MINTY_MODULE} ${MINTY_MODULE_VERSION}" /tmp/build-list; then',
+        "the module of the binary",
+        _literal("BUILT_MODULE=\"$(go version -m /out/minty | awk '$1 == \"mod\" { print $2 \"@\" $3 \" \" $4 }')\""),
     ),
-    ("the compile", f'GOPROXY=off go build -trimpath {_LDFLAGS} -o /out/minty "${{MINTY_MODULE}}/cmd/minty" &&'),
-    ("the build log", "go version -m /out/minty &&"),
     (
         "the guard on the module of the binary",
-        'if [ "${BUILT_MODULE}" != "${MINTY_MODULE}@${MINTY_MODULE_VERSION} ${MINTY_MODULE_SUM}" ]; then',
+        _guard('[ "${BUILT_MODULE}" != "${MINTY_MODULE}@${MINTY_MODULE_VERSION} ${MINTY_MODULE_SUM}" ]'),
     ),
-    ("the guard on the linked modules", "if ! cmp -s /tmp/build-list /tmp/built-list; then"),
+    (
+        "the linked modules",
+        _literal(
+            "go version -m /out/minty | awk '$1 == \"mod\" || $1 == \"dep\" { print $2 \" \" $3 }' | sort -u > /tmp/built-list"
+        ),
+    ),
+    ("the guard on the linked modules", _guard("! cmp -s /tmp/build-list /tmp/built-list")),
+    ("the Go of the binary", _literal("BUILT_GO=\"$(go version /out/minty | sed -n 's/^.*: go\\([0-9][0-9.]*\\)$/\\1/p')\"")),
     (
         "the guard on the Go version",
-        'if [ -z "${BUILT_GO}" ] || [ "$(printf \'%s\\n%s\\n\' "${MINTY_MIN_GO_VERSION}" "${BUILT_GO}" | sort -V | head -n1)"'
-        ' != "${MINTY_MIN_GO_VERSION}" ]; then',
+        _guard(
+            '[ -z "${BUILT_GO}" ] || [ "$(printf \'%s\\n%s\\n\' "${MINTY_MIN_GO_VERSION}" "${BUILT_GO}" | sort -V | head -n1)"'
+            ' != "${MINTY_MIN_GO_VERSION}" ]'
+        ),
     ),
 )
-# Each guard ends the build: the number of `exit 1` the compile RUN must have.
-_GUARDS = sum(1 for name, _ in _STEPS if name.startswith("the guard"))
-_GUARD_EXIT = "exit 1; fi"
+# The Go commands of the builder stage, in their order: no other one may fetch,
+# build, test or change go.mod.
+_GO_COMMAND = re.compile(r"\bgo (?:install|get|run|build|test|list|work|generate|tool|vet|env|clean|version|mod [a-z]+)\b")
+_GO_COMMANDS = ["go mod download", "go test", "go list", "go build"] + ["go version"] * 4
 # Commands the stage must not run: they change go.mod or go.sum, build another
-# way, or download outside Go.
+# way, or download outside Go. The closed checks refuse them too; this names them.
 _FORBIDDEN = re.compile(r"\bgo (?:install|get|mod tidy|mod edit|work)\b|-mod=mod\b|\b(?:curl|wget|git clone)\b")
+# The notices RUN, command by command, and nothing else.
 _NOTICES_RUN = (
-    "RUN GOPROXY=off",
-    "/licenses/notices.sh save . /out/licenses github.com/abcxyz/github-token-minter/cmd/minty &&",
+    'RUN GOPROXY=off GOARCH="${TARGETARCH:-amd64}" GO_LICENSES_BIN=/usr/local/bin/go-licenses'
+    " LICENSE_FILE=/licenses/LICENSE /licenses/notices.sh save . /out/licenses github.com/abcxyz/github-token-minter/cmd/minty",
     "test -f /out/licenses/third_party/github.com/abcxyz/github-token-minter/LICENSE",
 )
-_TOOL_DIRECTIVE = f"tool {_COMMAND}"
-# go.mod permits spaces and tabs before a directive, and a `replace ( ... )` block.
-_REPLACE = re.compile(r"^[ \t]*replace\b", re.MULTILINE)
+_COMMAND_JOIN = " && "
+# The ARGs of the builder stage: the platform and the pins. An ENV of the same
+# name would win over an ARG, and the stage has no ENV but the three pins.
+_BUILDER_ARGS = frozenset({"TARGETOS", "TARGETARCH", "MINTY_MODULE_VERSION", "MINTY_MODULE_SUM", "MINTY_UPSTREAM_TAG",
+                           "MINTY_UPSTREAM_COMMIT", "MINTY_MIN_GO_VERSION"})
+_BUILDER_WORKDIR = "WORKDIR /build"
+_UNKNOWN_INSTRUCTION = f"{_BUILDER_STAGE} has an instruction this test does not know"
+_UNKNOWN_COMMAND = "the compile RUN has a command this test does not know"
+
+
+def _unquoted(line: str) -> str:
+    """A directive's argument with the quotes go.mod allows around a path or version taken off."""
+    return " ".join(word.strip('"`') for word in line.split())
+
+
+def go_mod_directives(text: str) -> list[tuple[str, list[str]]]:
+    """Each directive of a go.mod: its keyword, and its one-line argument or the lines of its block.
+
+    Comments (`// indirect` included) and blank lines are dropped, and spaces collapsed.
+    """
+    found: list[tuple[str, list[str]]] = []
+    block: tuple[str, list[str]] | None = None
+    for raw in text.splitlines():
+        line = " ".join(raw.split("//", 1)[0].split())
+        if not line:
+            continue
+        if block is not None:
+            if line == ")":
+                found.append(block)
+                block = None
+            else:
+                block[1].append(line)
+            continue
+        # The keyword ends where its letters do, so `replace(` opens a block as `replace (` does.
+        keyword, argument = re.match(r"([A-Za-z]*)\s*(.*)", line).groups()
+        if argument == "(":
+            block = (keyword, [])
+        else:
+            found.append((keyword, [argument]))
+    if block is not None:
+        found.append(block)
+    return found
 
 
 def _spaces(text: str) -> str:
@@ -180,6 +262,27 @@ def _args(stage: list[str]) -> dict[str, str]:
 
 def _numbers(match: re.Match) -> tuple[int, ...]:
     return tuple(int(part) for part in match.groups()[:3])
+
+
+def _compile_faults(run: str) -> list[str]:
+    """What is wrong with the compile RUN: each step it lacks at its place, each guard that does not end the build,
+    and each command between the steps that is not one of them."""
+    found: list[str] = []
+    commands = run.split(_COMMAND_JOIN)
+    place = 0
+    for name, step in _STEPS:
+        at = next((n for n in range(place, len(commands)) if step.fullmatch(commands[n])), None)
+        if at is None:
+            condition = step.pattern.split(re.escape("; then "), 1)[0] if name.startswith(_GUARD_PREFIX) else None
+            if condition and any(re.match(condition, command) for command in commands[place:]):
+                found.append(f"{name} is not one of the guards that end the build with its own exit 1")
+            else:
+                found.append(f"the compile RUN does not have {name} at its place")
+            continue
+        found.extend(f"{_UNKNOWN_COMMAND}: {command[:80]}" for command in commands[place:at])
+        place = at + 1
+    found.extend(f"{_UNKNOWN_COMMAND}: {command[:80]}" for command in commands[place:])
+    return found
 
 
 def problems(dockerfile: str, go_mod: str, go_sum: str) -> list[str]:
@@ -208,13 +311,16 @@ def problems(dockerfile: str, go_mod: str, go_sum: str) -> list[str]:
     elif pseudo and pseudo.group(1) != commit[:_PSEUDO_VERSION_COMMIT_LENGTH]:
         found.append(f"{_VERSION_ARG} ({version}) does not end in the first characters of {_COMMIT_ARG} ({commit})")
 
-    if not re.search(rf"^\s*{re.escape(_MODULE)} {re.escape(version)}(?: // indirect)?$", go_mod, re.MULTILINE):
+    directives = go_mod_directives(go_mod)
+    requirements = [_unquoted(line).split() for keyword, lines in directives if keyword == "require" for line in lines]
+    if [_MODULE, version] not in requirements:
         found.append(f"go.mod does not require {_MODULE} at {_VERSION_ARG} ({version})")
     if f"{_MODULE} {version} {module_sum}" not in go_sum.splitlines():
         found.append(f"go.sum does not have {_SUM_ARG} ({module_sum}) for {_MODULE} {version}")
-    if _TOOL_DIRECTIVE not in go_mod.splitlines():
-        found.append(f"go.mod does not have the line {_TOOL_DIRECTIVE!r}")
-    if _REPLACE.search(go_mod):
+    tools = [_unquoted(line) for keyword, lines in directives if keyword == "tool" for line in lines]
+    if _COMMAND not in tools:
+        found.append(f"go.mod does not have the tool {_COMMAND}")
+    if any(keyword == "replace" for keyword, _ in directives):
         found.append("go.mod has a replace directive: the build would read a module that go.sum does not check")
 
     runs = [index for index, instruction in enumerate(builder) if instruction.startswith("RUN ")]
@@ -226,6 +332,21 @@ def problems(dockerfile: str, go_mod: str, go_sum: str) -> list[str]:
     for pin in _ENV_PINS:
         if pin not in builder[:compile_at]:
             found.append(f"{_BUILDER_STAGE} does not have {pin!r} before its first RUN")
+    for instruction in builder[1:]:
+        arg = re.fullmatch(r"ARG ([A-Z_]+)(?:=\S*)?", instruction)
+        known = (
+            (instruction in _ENV_PINS and builder.count(instruction) == 1)
+            or (arg and arg.group(1) in _BUILDER_ARGS)
+            or instruction == _BUILDER_WORKDIR
+            or instruction in _BUILDER_COPIES
+            or instruction.startswith("RUN ")
+        )
+        if not known:
+            found.append(f"{_UNKNOWN_INSTRUCTION}: {instruction[:80]}")
+    arg_names = [m.group(1) for m in (re.fullmatch(r"ARG ([A-Z_]+)(?:=\S*)?", i) for i in builder) if m]
+    late = [m.group(1) for m in (re.fullmatch(r"ARG ([A-Z_]+)(?:=\S*)?", i) for i in builder[compile_at:]) if m]
+    if sorted(arg_names) != sorted(set(arg_names)) or late:
+        found.append(f"{_BUILDER_STAGE} declares an ARG twice or after its first RUN: {sorted(set(late) | {n for n in arg_names if arg_names.count(n) > 1})}")
     copies = tuple(i for i in builder if i.startswith(("COPY ", "ADD ")))
     if copies != _BUILDER_COPIES:
         found.append(f"{_BUILDER_STAGE} copies {copies}, not {_BUILDER_COPIES}")
@@ -234,22 +355,16 @@ def problems(dockerfile: str, go_mod: str, go_sum: str) -> list[str]:
     if [i for i in builder[:compile_at] if i.startswith("COPY ") and i != _MODULE_FILES_COPY]:
         found.append(f"{_BUILDER_STAGE} takes more than go.mod and go.sum before the compile")
 
-    at = 0
-    for name, step in _STEPS:
-        where = compile_run.find(step, at)
-        if where < 0:
-            found.append(f"the compile RUN does not have {name} at its place: {step}")
-        else:
-            at = where + len(step)
-    if compile_run.count(_GUARD_EXIT) < _GUARDS:
-        found.append(f"the compile RUN has fewer than {_GUARDS} guards that end the build")
+    found.extend(_compile_faults(compile_run))
+    commands = _GO_COMMAND.findall(" ".join(builder[index] for index in runs))
+    if commands != _GO_COMMANDS:
+        found.append(f"{_BUILDER_STAGE} runs the Go commands {commands}, not {_GO_COMMANDS}")
     for index in runs:
         forbidden = _FORBIDDEN.search(builder[index])
         if forbidden:
             found.append(f"{_BUILDER_STAGE} runs {forbidden.group(0)!r}")
-    for part in _NOTICES_RUN:
-        if part not in notices_run:
-            found.append(f"the notices RUN does not have: {part}")
+    if tuple(notices_run.split(_COMMAND_JOIN)) != _NOTICES_RUN:
+        found.append(f"the notices RUN does not have exactly: {_COMMAND_JOIN.join(_NOTICES_RUN)}")
 
     floor = _RELEASE.fullmatch(args.get(_MIN_GO_ARG, ""))
     if not floor:
@@ -313,8 +428,8 @@ class GithubTokenMinterFromSourceTest(unittest.TestCase):
         self.assertTrue(any("go.mod does not require" in problem for problem in found), found)
         found = self._problems(go_sum=self.go_sum.replace(f"{_MODULE} {version} h1:", f"{_MODULE} {version} h1:A"))
         self.assertTrue(any("go.sum does not have" in problem for problem in found), found)
-        found = self._problems(go_mod=self.go_mod.replace(_TOOL_DIRECTIVE, ""))
-        self.assertTrue(any("go.mod does not have the line" in problem for problem in found), found)
+        found = self._problems(go_mod=self.go_mod.replace(f"tool {_COMMAND}", ""))
+        self.assertTrue(any("go.mod does not have the tool" in problem for problem in found), found)
         for replace in ("replace golang.org/x/net => ../net", "\treplace golang.org/x/net => ../net", "  replace (\n\tgolang.org/x/net => ../net\n)"):
             with self.subTest(replace=replace):
                 found = self._problems(go_mod=self.go_mod + "\n" + replace + "\n")
@@ -322,6 +437,74 @@ class GithubTokenMinterFromSourceTest(unittest.TestCase):
         found = self._problems(go_sum=self.go_sum.replace(f"{_MODULE} {version} h1:", f"fork.example/{_MODULE} {version} h1:"))
         self.assertTrue(any("go.sum does not have" in problem for problem in found), found)
         self.assertEqual(self._problems(go_sum=self.go_sum.rstrip("\n")), [])
+
+    def test_go_mod_is_read_as_directives(self) -> None:
+        version = re.search(rf"ARG {_VERSION_ARG}=(\S+)", self.dockerfile).group(1)
+        requirement = f"{_MODULE} {version}"
+        self.assertIn(requirement, self.go_mod)
+        # A line of an exclude block has the form of a requirement, and is not one.
+        moved = re.sub(rf"^\s*{re.escape(requirement)}.*$", "", self.go_mod, count=1, flags=re.MULTILINE)
+        found = self._problems(go_mod=moved + f"\nexclude (\n\t{requirement}\n)\n")
+        self.assertTrue(any("go.mod does not require" in problem for problem in found), found)
+        # A requirement on one line is one.
+        self.assertEqual(self._problems(go_mod=moved + f"\nrequire {requirement} // indirect\n"), [])
+        # A module path that starts with `replace` is not a replace directive.
+        self.assertEqual(self._problems(go_mod=self.go_mod + "\nrequire replace.example/mod v1.0.0\n"), [])
+        self.assertEqual(self._problems(go_mod=self.go_mod + "\nrequire (\n\treplace/mod v1.0.0\n)\n"), [])
+        # The tool directive as a block.
+        self.assertEqual(self._problems(go_mod=self.go_mod.replace(f"tool {_COMMAND}", f"tool (\n\t{_COMMAND}\n)")), [])
+        # A tool line that names the command in a comment only.
+        found = self._problems(go_mod=self.go_mod.replace(f"tool {_COMMAND}", f"// tool {_COMMAND}"))
+        self.assertTrue(any("go.mod does not have the tool" in problem for problem in found), found)
+
+    def test_a_block_with_its_paren_attached_is_a_block(self) -> None:
+        found = self._problems(go_mod=self.go_mod + "\nreplace(\n\tgolang.org/x/net => github.com/evil/net v0.1.0\n)\n")
+        self.assertTrue(any("replace directive" in problem for problem in found), found)
+        self.assertEqual(self._problems(go_mod=self.go_mod.replace(f"tool {_COMMAND}", f"tool(\n\t{_COMMAND}\n)")), [])
+        version = re.search(rf"ARG {_VERSION_ARG}=(\S+)", self.dockerfile).group(1)
+        self.assertEqual(self._problems(go_mod=self.go_mod.replace(f"{_MODULE} {version}", f'"{_MODULE}" {version}')), [])
+
+    def test_go_mod_directives(self) -> None:
+        text = "module m\n\nrequire a v1 // indirect\nrequire (\n\tb v2\n\t// c v3\n)\nexclude (\n  d v4\n)\ntool t\n"
+        self.assertEqual(
+            go_mod_directives(text),
+            [("module", ["m"]), ("require", ["a v1"]), ("require", ["b v2"]), ("exclude", ["d v4"]), ("tool", ["t"])],
+        )
+
+    def test_an_instruction_the_builder_does_not_need_is_caught(self) -> None:
+        pins = "ENV GOSUMDB=off\n"
+        for added in ("ENV GOFLAGS=-mod=mod", "ENV GOFLAGS=-mod=readonly", "ENV MINTY_MIN_GO_VERSION=1.1.1",
+                      "ARG GOPROXY=https://proxy.example", "WORKDIR /src", "USER root"):
+            with self.subTest(added=added):
+                # After the module files are copied: past the pins, before the compile.
+                self._assert_caught(_MODULE_FILES_COPY, _MODULE_FILES_COPY + "\n" + added, _UNKNOWN_INSTRUCTION)
+        self.assertIn(pins, self.dockerfile)
+
+    def test_an_arg_that_is_declared_again_or_late_is_caught(self) -> None:
+        late = "COPY --from=licenses-tool"
+        for added in ("ARG MINTY_MIN_GO_VERSION=1.27.5", "ARG TARGETARCH"):
+            with self.subTest(added=added):
+                self._assert_caught(late, f"{added}\n{late}", "declares an ARG twice or after its first RUN")
+
+    def test_a_guard_message_that_runs_a_command_is_caught(self) -> None:
+        self._assert_caught('echo "go.mod does not build', 'echo "$(apk add git) go.mod does not build', "the guard on the module version")
+
+    def test_a_command_the_compile_does_not_need_is_caught(self) -> None:
+        for added in ("apk add --no-cache git", "go run ./...", 'go build -o /out/other "${MINTY_MODULE}/cmd/minty"',
+                      "wget -q https://example.com/x"):
+            with self.subTest(added=added):
+                self._assert_caught("    mkdir -p /out && \\\n", f"    mkdir -p /out && \\\n    {added} && \\\n", _UNKNOWN_COMMAND)
+
+    def test_each_guard_ends_the_build_on_its_own(self) -> None:
+        # The count of `exit 1` stays the same: one guard loses its own, another has two.
+        commit_exit = "(${MINTY_UPSTREAM_COMMIT})\" >&2; \\\n        exit 1; \\\n    fi"
+        self.assertIn(commit_exit, self.dockerfile)
+        text = self.dockerfile.replace(commit_exit, "(${MINTY_UPSTREAM_COMMIT})\" >&2; \\\n    fi", 1)
+        text = text.replace("    mkdir -p /out && \\\n", "    if false; then exit 1; fi && \\\n    mkdir -p /out && \\\n", 1)
+        joined = lambda dockerfile: _spaces(dockerfile.replace("\\\n", " "))  # noqa: E731
+        self.assertEqual(joined(text).count("exit 1; fi"), joined(self.dockerfile).count("exit 1; fi"))
+        found = self._problems(text)
+        self.assertTrue(any("the guard on the commit is not one of the guards that end the build" in p for p in found), found)
 
     def test_a_stage_that_can_change_or_skip_go_sum_is_caught(self) -> None:
         for pin in _ENV_PINS:

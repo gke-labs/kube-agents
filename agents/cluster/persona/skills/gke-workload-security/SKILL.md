@@ -26,10 +26,10 @@ script.
 - Checks if Binary Authorization is enabled.
 - Checks for Private Cluster configuration.
 
-**Command** (run from this skill's directory, the base directory the harness gives when it loads the skill):
+**Command** (the script's path where the skill is installed, so it runs from any working directory):
 
 ```bash
-bash scripts/audit_cluster.sh <cluster-name> <region> <project-id>
+bash /var/lib/agent-persona/skills/gke-workload-security/scripts/audit_cluster.sh <cluster-name> <region> <project-id>
 ```
 
 ### 2. Configure Workload Identity

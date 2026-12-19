@@ -107,6 +107,8 @@ class ListTest(GateFixture):
                     json.dumps({"version": 3, "yield": ["a"]}),
                     json.dumps({"version": 1, "yield": ["a"], "profiles": {}}),
                     json.dumps({"yield": ["a"], "profiles": {"alice": {"yield": ["x"]}}}),
+                    json.dumps({"version": True, "yield": ["a"]}), json.dumps({"version": 1.0, "yield": ["a"]}),
+                    json.dumps({"version": 2.0, "yield": ["a"], "profiles": {}}),
                     json.dumps({"yield": ["a"], "yield_by_profile": {"alice": ["x"]}})):
             with self.subTest(bad=bad[:50]):
                 gate._reset_for_tests()

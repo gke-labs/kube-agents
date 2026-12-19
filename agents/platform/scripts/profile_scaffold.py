@@ -512,16 +512,19 @@ def yield_mark_holds(job_id: str, profile: str | None = None) -> bool:
 
 def yield_mark_lift_pending(job_id: str, profile: str | None = None) -> bool:
     """Whether a job carrying the mark in ``profile``'s store is due to have it
-    lifted in the running pod: the operator's list can be read and no longer
-    marks it for that store. Exactly when the due scan's lift
-    (cron_off_gate._reenable_unmarked) acts, so a tick spawned for it has work
-    to do; an unreadable or absent list never lifts."""
+    lifted in the running pod: the operator's list can be read and, for that
+    store, neither yields nor marks it. Exactly when the due scan's lift
+    (cron_off_gate._reenable_unmarked) acts, which only a job the list doesn't
+    yield reaches, so a tick spawned for it has work to do; an unreadable or
+    absent list never lifts, and a job still yielded keeps its mark until the
+    entrypoint's lift at the next start."""
     gate = load_yield_gate()
     if gate is None:
         return False
     try:
         listed = gate.read_yield_list()
-        return listed.active and job_id not in listed.ids_for(profile).mark_ids
+        ids = listed.ids_for(profile)
+        return listed.active and job_id not in ids.yield_ids and job_id not in ids.mark_ids
     except Exception:  # noqa: BLE001 - the reader never raises; a spawn filter must not either
         return False
 
@@ -753,18 +756,21 @@ def parse_cron_suspend(text: str) -> dict | None:
 def suspend_cron_jobs(
     store: object, image: object, setting: dict | None, profile: str | None = None
 ) -> object:
-    """Hold off the image's jobs the operator's setting suspends.
+    """Apply the operator's schedule setting to the image's cron jobs.
 
     The image decides `enabled` (`merge_cron_store`); this is the one thing an
-    install may say on top of it. A job the image ships runs only when the
+    install may say on top of it. For ordinary jobs, a job runs only when the
     image enables it and the setting doesn't suspend it: an override naming its
-    id decides, and with none, `suspendAll` does. So the setting can only hold a
-    job off, never start one the image ships disabled, and lifting it returns
-    the job to the image's value on the next start. Jobs the image doesn't ship
-    (an operator's own) are left alone, as is every key but `enabled`. A job
-    carrying the Hermes cron off-switch's mark (YIELD_MARK_FIELD) that the
-    operator's list still marks for this store (`profile`, as merge_cron_store
-    takes it) stays off.
+    id decides, and with none, `suspendAll` does. A retired tombstone (`enabled:
+    false` without `opt_in: true`) can never be started by an override. An opt-in
+    job (`enabled: false`, `opt_in: true`) stays disabled by default (including
+    under `suspendAll: false`) and runs only when an override explicitly sets
+    `suspend: false` for its id. Lifting an override returns the job to the
+    image's value on the next start. Jobs the image doesn't ship (an operator's
+    own) are left alone, as is every key but `enabled`. A job carrying the
+    Hermes cron off-switch's mark (YIELD_MARK_FIELD) that the operator's list
+    still marks for this store (`profile`, as merge_cron_store takes it) stays
+    off.
     """
     if setting is None or not isinstance(store, dict) or not isinstance(image, dict):
         return store
@@ -779,8 +785,13 @@ def suspend_cron_jobs(
         if image_job is None:
             out.append(job)
             continue
-        suspended = overrides.get(str(job["id"]), setting[CRON_SUSPEND_ALL_KEY])
-        out.append({**job, "enabled": bool(image_job.get("enabled", True)) and not suspended and not _yield_marked(job, profile)})
+        job_id = str(job["id"])
+        if image_job.get("opt_in") is True:
+            enabled = job_id in overrides and overrides[job_id] is False
+        else:
+            suspended = overrides.get(job_id, setting[CRON_SUSPEND_ALL_KEY])
+            enabled = bool(image_job.get("enabled", True)) and not suspended
+        out.append({**job, "enabled": enabled and not _yield_marked(job, profile)})
     return {**store, "jobs": out}
 
 

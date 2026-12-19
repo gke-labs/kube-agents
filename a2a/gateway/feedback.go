@@ -548,7 +548,7 @@ func (g *Gateway) ratedAsk(ctx context.Context, r FeedbackRating) (contextID, as
 	answer = metricsLabelOther
 	session, err := g.reg.Get(ctx, r.Conversation)
 	if err != nil {
-		g.log.Warn("answer feedback: the session record could not be read; the rating is kept without its ask", "conversation", r.Conversation, "err", err)
+		g.log.Warn("answer feedback: the session record could not be read; the rating is kept without its ask", "conversation", r.Conversation, ratedLogKey(r.TaskID), r.TaskID, "err", err)
 		return "", "", answer, ""
 	}
 	if session == nil {

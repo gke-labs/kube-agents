@@ -224,7 +224,10 @@ checks. A profile worker refuses `antigravity`, which has no persona adapter.
   - Each `mcp.yaml` server the manifest grants runs as the worker's relay to
     the credential broker, with its granted tools listed (`Output.MCPServers`); a whole-server
     grant takes the server's `include` list. The worker sends them in each
-    turn's stdin envelope.
+    turn's stdin envelope. A profile worker first takes out the grants of a
+    server whose `broker` the operator lists as off for the profile
+    (`A2A_PROFILE_MCP_SERVERS_OFF`), so such a server does not run;
+    `persona render` still shows it.
   - Tools pass through as the manifest names them, for the harness's tool
     grant to map. `coreagent.ScriptPaths` lists the scripts' absolute paths;
     a persona's shell runs any command, so the list tells the model where the

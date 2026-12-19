@@ -249,11 +249,13 @@ class SpecToolRegistryTest(unittest.TestCase):
         ("gke", "list_k8s_api_resources"),
         ("gke", "list_node_pools"),
         ("gke", "list_operations"),
+        ("gke", "run_preflight_check"),
     }
     REMOTE_TOOL_EVIDENCE = (
         "agents/platform/SOUL.md",
         "agents/cluster/SOUL.md",
         "agents/platform/skills/gke-basics/references/mcp-usage.md",
+        "agents/platform/skills/upgrade-preflight-check/SKILL.md",
     )
 
     # Claude Code harness tools the session worker runs under, by the name its
@@ -1237,7 +1239,7 @@ class PoolPressureJobOwnersContractTest(unittest.TestCase):
                 if hasattr(script, name):
                     owners.add(getattr(script, name))
         self.assertEqual(
-            {"fleet-reconcile", "ci-kube-agents-compute-sweep", "ci-kube-agents-pull-sweep"},
+            {"fleet-reconcile", "ci-kube-agents-compute-sweep", "ci-kube-agents-pull-sweep", "pool-install-reconcile"},
             owners,
             "the scripts this test expects to find; a new one is added to both sets",
         )

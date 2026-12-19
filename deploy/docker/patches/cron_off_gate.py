@@ -366,11 +366,8 @@ def parse_yield_document(raw: bytes) -> YieldList:
         if not isinstance(doc, dict):
             raise ValueError("the document is not an object")
         version = doc.get("version", SUPPORTED_VERSION)
-        try:
-            # Compared by equality, as version 1 always was.
-            known = KNOWN_KEYS_BY_VERSION.get(version)
-        except TypeError:  # unhashable: a list or an object
-            known = None
+        # Exactly an integer: JSON true and 1.0 compare equal to 1 in Python.
+        known = KNOWN_KEYS_BY_VERSION.get(version) if type(version) is int else None
         if known is None:
             raise ValueError(f"version {str(version)[:20]} is not one of {', '.join(map(str, KNOWN_KEYS_BY_VERSION))}")
         unknown = sorted(set(doc) - known)

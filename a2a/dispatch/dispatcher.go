@@ -110,9 +110,11 @@ type holdKey struct{ profile, tier, kind, taskID string }
 // the moment it is reserved until it is settled.
 type holding struct {
 	profile, tier, kind, taskID string
-	// spanParent is the span of the delivery that took the task (its
+	// spanParent is the span context of the delivery that took the task (its
 	// handle's, or its adoption's), which the task's own span is recorded
-	// under once it settles (recordTaskSpan).
+	// under once it settles (recordTaskSpan): the first delivery's span, or,
+	// for a later delivery, which starts none, the gateway's submit span, or
+	// none at all when the envelope had no traceparent.
 	spanParent trace.SpanContext
 	// proxyJTI is the id of the credential-proxy credential its confirm
 	// carried, the task credential the broker records under jti, for the

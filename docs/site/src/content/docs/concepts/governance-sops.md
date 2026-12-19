@@ -11,7 +11,7 @@ The SOPs live in [`agents/platform/governance/`](https://github.com/gke-labs/kub
 
 ## The ten audit SOPs
 
-Ten SOPs back the enabled [fleet audits](/kube-agents/concepts/autonomous-watchdogs/). They share one shape: enumerate the fleet, run read-only checks, write a validated findings file, and hand it to the [`fleet-audit`](/kube-agents/skills/) skill, which owns the stream's ledger issue and any remediation pull requests it spawns. Each check in each SOP states how it is read (its exact command, or the collector script that runs it), its flag-when predicate, an explicit **do NOT flag** list, a severity, an impact sentence, a recommendation, and a remediation kind, so a finding is either reproducible or it is dropped.
+Ten SOPs back the enabled [fleet audits](/concepts/autonomous-watchdogs/). They share one shape: enumerate the fleet, run read-only checks, write a validated findings file, and hand it to the [`fleet-audit`](/skills/) skill, which owns the stream's ledger issue and any remediation pull requests it spawns. Each check in each SOP states how it is read (its exact command, or the collector script that runs it), its flag-when predicate, an explicit **do NOT flag** list, a severity, an impact sentence, a recommendation, and a remediation kind, so a finding is either reproducible or it is dropped.
 
 <!-- BEGIN GENERATED: governance-audits -->
 <!-- Regenerate with: make docs-generate -- do not edit by hand. -->
@@ -33,7 +33,7 @@ Ten SOPs back the enabled [fleet audits](/kube-agents/concepts/autonomous-watchd
 <!-- prettier-ignore-end -->
 <!-- END GENERATED: governance-audits -->
 
-The exact cron expressions are on [Reference → Cron jobs](/kube-agents/reference/cron-jobs/). `upgrade-retrospective` also runs once at onboarding, through `oobe`. Each bullet below names what the SOP audits, how many checks it carries, and what they are.
+The exact cron expressions are on [Reference → Cron jobs](/reference/cron-jobs/). `upgrade-retrospective` also runs once at onboarding, through `oobe`. Each bullet below names what the SOP audits, how many checks it carries, and what they are.
 
 ### What each SOP checks
 
@@ -91,11 +91,11 @@ The exact cron expressions are on [Reference → Cron jobs](/kube-agents/referen
 
 ## The retired SOPs
 
-The SOPs behind the five watchdogs [retired from the roster](/kube-agents/concepts/autonomous-watchdogs/#the-retired-jobs) — blueprint sync, policy propagation, global capacity orchestration, standardization validation, and lifecycle deprecation — are no longer in the tree or the image; git history has them. As written, each depended on an input a stock install does not provide — a master blueprint, a `/opt/defaults/templates/` directory, a corporate patterns document — or duplicated an audit above, so reviving one means writing a new SOP against what an install actually has, not restoring the old file.
+The SOPs behind the five watchdogs [retired from the roster](/concepts/autonomous-watchdogs/#the-retired-jobs) — blueprint sync, policy propagation, global capacity orchestration, standardization validation, and lifecycle deprecation — are no longer in the tree or the image; git history has them. As written, each depended on an input a stock install does not provide — a master blueprint, a `/opt/defaults/templates/` directory, a corporate patterns document — or duplicated an audit above, so reviving one means writing a new SOP against what an install actually has, not restoring the old file.
 
 ## SOPs that are not fleet audits
 
-`inventory.md` is not a fleet audit. It is the first-boot environment discovery procedure behind [first-run onboarding](/kube-agents/concepts/chatops/#first-run-onboarding), which lists the fleet once and audits the clusters no Cluster Agent card covers; the onboarding gate files the per-cluster audits itself, up to a first-run cap. Its companions run as separate cards on the same one-shot path: `cluster_inventory_audit_sop.md` is what each Cluster Agent follows on the one cluster it is pinned to, returning structured `metadata` that the onboarding gate's hand-off script merges into the raw file, and `inventory_prioritize_sop.md` scores the merged findings against a fixed rubric, registers all of them in the findings queue, and renders the short `/opt/data/INVENTORY.md` that reaches the user from the top of that order.
+`inventory.md` is not a fleet audit. It is the first-boot environment discovery procedure behind [first-run onboarding](/concepts/chatops/#first-run-onboarding), which lists the fleet once and audits the clusters no Cluster Agent card covers; the onboarding gate files the per-cluster audits itself, up to a first-run cap. Its companions run as separate cards on the same one-shot path: `cluster_inventory_audit_sop.md` is what each Cluster Agent follows on the one cluster it is pinned to, returning structured `metadata` that the onboarding gate's hand-off script merges into the raw file, and `inventory_prioritize_sop.md` scores the merged findings against a fixed rubric, registers all of them in the findings queue, and renders the short `/opt/data/INVENTORY.md` that reaches the user from the top of that order.
 
 `upgrade_readiness_brief_sop.md` is not a fleet audit either. It is the procedure behind `upgrade-readiness-weekly-brief`, the Saturday model turn that composes the week's upgrade readiness brief from the weekly review's summary and the findings queue: what needs a decision, what else the week found, and where the full report is. It registers nothing and opens no ledger; the queue the review writes to is the durable record, and the review itself is a `no_agent` script with no SOP.
 
@@ -120,7 +120,7 @@ The audit jobs preload the skill through their cron entry (`"skills": ["fleet-au
 
 ## Where to go next
 
-- [Autonomous watchdogs](/kube-agents/concepts/autonomous-watchdogs/) — the schedules that invoke SOPs.
-- [Skill catalog](/kube-agents/skills/) — the capabilities SOPs compose.
-- [Declarative workflow](/kube-agents/concepts/declarative-workflow/) — how SOP-generated remediations become PRs.
-- [Team runbooks](/kube-agents/concepts/runbooks/) — how to lay out, version, and review your team's own OKF runbooks in Git.
+- [Autonomous watchdogs](/concepts/autonomous-watchdogs/) — the schedules that invoke SOPs.
+- [Skill catalog](/skills/) — the capabilities SOPs compose.
+- [Declarative workflow](/concepts/declarative-workflow/) — how SOP-generated remediations become PRs.
+- [Team runbooks](/concepts/runbooks/) — how to lay out, version, and review your team's own OKF runbooks in Git.
