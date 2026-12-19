@@ -54,7 +54,12 @@ func notifyThreadKey(platform, chatID, threadID string) string {
 // notifyThreadID is thread in the one form the record keeps and compares,
 // and whether it is a thread of chat on platform at all: on Slack the bare
 // ts (a channel-qualified thread must name chat), on Google Chat the full
-// thread name inside chat (a bare id is put inside it).
+// thread name inside chat (a bare id is put inside it), on Teams the full
+// channel thread id, chat + ";messageid=" + the root post's id, as the home
+// post answers it (teamsNotifyLanded). A Teams thread is held to the rule
+// the notify route already applies to one (teamsThreadInHome), less the
+// home itself, which is no thread: a personal or group chat home, which
+// Teams does not thread, has none.
 func notifyThreadID(platform, chatID, thread string) (string, bool) {
 	switch platform {
 	case lib.NotifyPlatformSlack:
@@ -70,15 +75,20 @@ func notifyThreadID(platform, chatID, thread string) (string, bool) {
 			return "", false
 		}
 		return thread, true
+	case lib.NotifyPlatformTeams:
+		if thread == chatID || !teamsThreadInHome(thread, chatID) {
+			return "", false
+		}
+		return thread, true
 	}
 	return "", false
 }
 
 // notifyThreadPlatform reports whether a thread delivery can name a thread
-// on platform: Slack and Google Chat, whose thread ids notifyThreadID reads.
-// Teams has no thread form here yet.
+// on platform: Slack, Google Chat and Teams, whose thread ids
+// notifyThreadID reads.
 func notifyThreadPlatform(platform string) bool {
-	return platform == lib.NotifyPlatformSlack || platform == lib.NotifyPlatformGchat
+	return platform == lib.NotifyPlatformSlack || platform == lib.NotifyPlatformGchat || platform == lib.NotifyPlatformTeams
 }
 
 // notifyThreadStore is the NOTIFY_THREADS store, every operation inside ctx.
@@ -92,6 +102,11 @@ func (g *Gateway) notifyThreadStore(ctx context.Context) scheduledStore {
 func (g *Gateway) recordNotifyThread(platform, chatID, landed string) {
 	if !notifyThreadPlatform(platform) {
 		// No thread delivery can name it, so there is nothing to record.
+		return
+	}
+	if landed == chatID {
+		// The post opened no thread: a Teams personal or group chat, which
+		// Teams does not thread, answers the chat itself.
 		return
 	}
 	thread, ok := notifyThreadID(platform, chatID, landed)
