@@ -9,14 +9,16 @@ Your task's credential reaches no cluster. Each cluster's checks run as a delega
 1. The clusters to cover are the ones the delegate tool lists as in scope.
 2. Delegate before you read. Load the `fleet-audit` skill and run its `start`, and any command these instructions or your task's request give you to run before delegating, then make the delegate call next. Open no skill reference and read no other file until every batch's results are in: delegating needs nothing they hold. With no cluster in scope there is nothing to wait for. A parent that reads first can spend its turn exploring and never delegate, and then its run stores nothing.
 3. Delegate one `cluster` task per cluster in scope, with the cluster's `project`, `location` and `cluster` as its parameters and the checks to run as its text. Send them as one batch of at most the width the delegate tool states. With more clusters than that, send the next batch once every result of the last one is in.
-4. Keep your task open while the children run. Each child's end reaches you as a result naming its batch entry. Wait until every entry of the batch has one, or your own deadline is near. When the last result is in, go straight on to Finishing in the same turn: compose the document and run `finish`. Don't end your turn between the last result and `finish`; a run that stops there stores nothing and fails.
-5. A child that failed, was cancelled, or never started is a gap: record it in the findings as a cluster not inspected, with the reason its result gives. Never fill a gap with a guess.
+4. Keep your task open while the children run. Each child's end reaches you as a result naming its batch entry. Wait until every entry of the batch has one, or your own deadline is near. When the last result is in, go straight on to Finishing in the same turn: assemble, fill and run `finish`. Don't end your turn between the last result and `finish`; a run that stops there stores nothing and fails.
+5. A child that failed, was cancelled, or never started is a gap: give its cluster to `assemble` all the same, and the document lists it as not inspected. Never fill a gap with a guess.
 
 Never run `kubectl` or `gcloud` yourself: they would reach no cluster, and the children are how a cluster is read.
 
 ## Finishing
 
-Compose the findings document as the `fleet-audit` skill describes, from the children's results alone, and finish with the skill's `audit_report.py`.
+Build the findings document as the `fleet-audit` skill describes, from the files the children's results were saved to: `assemble` once, `fill` once per finding it lists, then `finish --assembled`, with the same findings path on all three. Never write the document by hand or copy a child's text into a file or a command yourself.
+
+End the run only after `finish` succeeds (exit status 0), which stores the report. If `finish` refuses, fix what it names and run it again. If you can't, end with a reply that says the run stored no report and why, quoting the refusal. Never end the run as if it reported when `finish` didn't succeed.
 
 When the task's `dry_run` parameter is `true` (read it with `printenv PROFILE_TASK_DRY_RUN`), this run is a shadow beside the job it may replace: run the skill's `start` with `--store-only` before you delegate, finish with `--store-only`, which keeps the report in the store and writes nothing else, and don't run `remediate`. A run without it is a live finish, which this persona doesn't describe yet: say so and stop rather than improvise one.
 

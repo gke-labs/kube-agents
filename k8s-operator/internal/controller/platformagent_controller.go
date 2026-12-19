@@ -702,6 +702,11 @@ type PlatformAgentReconciler struct {
 	// Cleared by an echo that carries the field, and when the CR is deleted;
 	// a restart of the operator after the CRD is applied clears it too.
 	prunedBusMigrationStatus sync.Map
+	// prunedOnboardingStatus records, per CR, when a status write carrying
+	// status.onboarding came back without it: the served CRD predates the
+	// field. Reprobed on the status.usage cadence, as prunedBusReplicasStatus
+	// is, so a CRD applied later takes the record.
+	prunedOnboardingStatus sync.Map
 	// singleServerBusWarned holds, per CR, the UID of the one-server bus pod
 	// the A2ABusSingleServer Event last named (noteA2ABusSingleServer), so
 	// the Event is written once per pod, not on every pass. Cleared when the
@@ -914,6 +919,9 @@ type PlatformAgentReconciler struct {
 	// reconciler renders (builtinSchedules), whatever A2A_AGENT_SCHEDULES
 	// says. Tests set it.
 	BuiltinSchedules func(*agentv1alpha1.PlatformAgent) []builtinSchedule
+	// builtinClock is the clock the built-in renderer reads (the onboarding first-boot
+	// window); nil is time.Now. Tests only.
+	builtinClock func() time.Time
 
 	// BrokerControlClient overrides the HTTP client used to query
 	// credential-proxy /control/* and /metrics listeners in tests.
@@ -5884,6 +5892,7 @@ func (r *PlatformAgentReconciler) syncA2AConditions(ctx context.Context, agent *
 		scopeClustersListedConditionCurrent(agent, a2a.scopeClustersCondition) &&
 		tierPermissionsConditionCurrent(agent, a2a.tierPermissions) &&
 		builtinSchedulesConditionCurrent(agent, a2a.builtinSchedulesCondition) &&
+		r.onboardingStatusCurrent(agent, a2a.onboarding) &&
 		r.busReplicasStatusCurrent(agent, a2a.busReplicasPersisted) &&
 		gatewayElectedConditionCurrent(agent, gatewayElectedImage(agent, a2a.gatewayElected)) {
 		return nil
@@ -5908,6 +5917,7 @@ func (r *PlatformAgentReconciler) syncA2AConditions(ctx context.Context, agent *
 			scopeClustersListedConditionCurrent(live, a2a.scopeClustersCondition) &&
 			tierPermissionsConditionCurrent(live, a2a.tierPermissions) &&
 			builtinSchedulesConditionCurrent(live, a2a.builtinSchedulesCondition) &&
+			r.onboardingStatusCurrent(live, a2a.onboarding) &&
 			(r.busReplicasStatusPruned(agent) || live.Status.BusReplicas == agent.Status.BusReplicas) &&
 			gatewayElectedConditionCurrent(live, gatewayElectedImage(live, a2a.gatewayElected))
 	}) {
@@ -5934,6 +5944,7 @@ func (r *PlatformAgentReconciler) syncA2AConditions(ctx context.Context, agent *
 	setScopeClustersListedCondition(agent, a2a.scopeClustersCondition, now)
 	setTierPermissionsCondition(agent, a2a.tierPermissions, now)
 	setBuiltinSchedulesCondition(agent, a2a.builtinSchedulesCondition, now)
+	wroteOnboarding := setOnboardingStatus(agent, a2a.onboarding)
 	setGatewayElectedCondition(agent, gatewayElectedImage(agent, a2a.gatewayElected), now)
 	writtenBusReplicas, wroteBusMigration := agent.Status.BusReplicas, agent.Status.BusMigration != nil
 	if err := r.Status().Update(ctx, agent); err != nil {
@@ -5942,6 +5953,7 @@ func (r *PlatformAgentReconciler) syncA2AConditions(ctx context.Context, agent *
 	r.noteProvisionRetrying(agent, retryingRose, a2a.provisionRetrying)
 	r.noteBusReplicasEcho(agent, writtenBusReplicas)
 	r.noteBusMigrationEcho(agent, wroteBusMigration)
+	r.noteOnboardingEcho(agent, wroteOnboarding)
 	return nil
 }
 
@@ -6503,7 +6515,8 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 	scopeResolvedUnchanged := scopeResolvedConditionCurrent(agent, a2a.scopeCondition) &&
 		scopeClustersListedConditionCurrent(agent, a2a.scopeClustersCondition)
 	tierPermissionsUnchanged := tierPermissionsConditionCurrent(agent, a2a.tierPermissions)
-	builtinSchedulesUnchanged := builtinSchedulesConditionCurrent(agent, a2a.builtinSchedulesCondition)
+	builtinSchedulesUnchanged := builtinSchedulesConditionCurrent(agent, a2a.builtinSchedulesCondition) &&
+		r.onboardingStatusCurrent(agent, a2a.onboarding)
 	gatewayElected := gatewayElectedImage(agent, a2a.gatewayElected)
 	gatewayElectedUnchanged := gatewayElectedConditionCurrent(agent, gatewayElected)
 
@@ -6707,6 +6720,7 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 	setScopeClustersListedCondition(agent, a2a.scopeClustersCondition, now)
 	setTierPermissionsCondition(agent, a2a.tierPermissions, now)
 	setBuiltinSchedulesCondition(agent, a2a.builtinSchedulesCondition, now)
+	wroteOnboarding := setOnboardingStatus(agent, a2a.onboarding)
 	setGatewayElectedCondition(agent, gatewayElected, now)
 	setDataVolumeExpansionCondition(agent, dataVolumeMsg, dataVolumeKnown, now)
 	setExternalModelEgressCondition(agent, externalEgressMsg, now)
@@ -6724,6 +6738,7 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 	r.noteUsageStatusEcho(ctx, agent, newActiveInterfaces)
 	r.noteBusReplicasEcho(agent, writtenBusReplicas)
 	r.noteBusMigrationEcho(agent, wroteBusMigration)
+	r.noteOnboardingEcho(agent, wroteOnboarding)
 	r.noteInferenceEcho(ctx, agent, wroteInference)
 	r.noteUniverseDomainEcho(ctx, agent, resolvedUniverseDomain, universeDomainSource)
 	r.noteObservedVersionEcho(ctx, agent, newObservedVersion)
@@ -6855,6 +6870,7 @@ func (r *PlatformAgentReconciler) forgetUsageStatus(agent *agentv1alpha1.Platfor
 	r.prunedUsageStatus.Delete(client.ObjectKeyFromObject(agent))
 	r.prunedBusReplicasStatus.Delete(client.ObjectKeyFromObject(agent))
 	r.prunedBusMigrationStatus.Delete(client.ObjectKeyFromObject(agent))
+	r.prunedOnboardingStatus.Delete(client.ObjectKeyFromObject(agent))
 	r.singleServerBusWarned.Delete(client.ObjectKeyFromObject(agent))
 	r.prunedObservedVersion.Delete(client.ObjectKeyFromObject(agent))
 	r.driftDetectorNotHonouredRecorded.Delete(client.ObjectKeyFromObject(agent))
