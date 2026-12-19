@@ -125,7 +125,11 @@ in `ledger.json` rather than retiring as resolved. `LEEWAY_WATCH_MIN_SEVERITY`,
 `LEEWAY_WATCH_MIN_DRIFT`, `LEEWAY_WATCH_MIN_MAX_DOMAIN_SHARE` (topology
 findings), `LEEWAY_WATCH_MIN_EXCESS_OVER_FLOOR`, and
 `LEEWAY_WATCH_REFRESH_DAYS` reach the scheduled run from the `PlatformAgent`
-CR's `spec.deployment.env`, which the operator's allowlist carries.
+CR's `spec.deployment.env`, which the operator's allowlist carries. A script
+run on the helpers profile (#5622), whose environment is cleared, reads each
+from its task parameter first (`KA_PARAM_` and the name without
+`LEEWAY_WATCH_`, as `KA_PARAM_MIN_SEVERITY`), and the management project from
+`KA_PARAM_MANAGEMENT_PROJECT`.
 `LEEWAY_WATCH_CLUSTERS`, `LEEWAY_WATCH_PROJECTS`, and `LEEWAY_WATCH_HOME` are
 not carried; they are overrides for runs started by hand in the pod. Pass
 `--dry-run` when probing narrower or wider thresholds by hand: it previews the
@@ -189,7 +193,10 @@ project's cluster list no longer names retires once that list was read.
 Clusters whose scan failed (`status == "error"`), that were not reached, or
 whose project could not be scanned retain their existing ledger entries so a
 transient outage does not erase state and re-page as new tomorrow. A quiet
-tick prints nothing.
+tick prints nothing. Run as a profile's script task (#5622), a quiet tick
+prints the silence marker, `[SILENT]`, since the gateway posts an empty
+result, and `KA_PARAM_DRY_RUN` set to anything but an explicit false makes it
+a dry run that prints only the marker, its preview going to stderr.
 """
 
 from __future__ import annotations
@@ -197,8 +204,11 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import contextlib
+import io
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -264,6 +274,31 @@ CLUSTERS_ENV = "LEEWAY_WATCH_CLUSTERS"
 PROJECTS_ENV = "LEEWAY_WATCH_PROJECTS"
 CSV_SEPARATOR = ","
 MANAGEMENT_PROJECT_ENV = "GCP_PROJECT_ID"
+# A script run on the helpers profile (#5622) gets a cleared environment: the
+# worker's hand-off variables and its schedule's parameters as KA_PARAM_<NAME>
+# (a2a/worker-adapter/script.go). So each setting above is read from its
+# parameter first, KA_PARAM_ plus the name without LEEWAY_WATCH_
+# (KA_PARAM_MIN_SEVERITY), and the management project from KA_PARAM_MANAGEMENT_PROJECT,
+# then from the container's environment as the roster's run reads it.
+PARAM_ENV_PREFIX = "KA_PARAM_"
+# What a quiet script-run tick prints: the scheduled-report silence marker.
+SILENT_MARKER = "[SILENT]"
+# Set only on a profile worker, for a script task: where a quiet tick must say
+# the marker (the gateway posts an empty result) and KA_PARAM_DRY_RUN counts.
+SCRIPT_MODE_ENV = "CREDENTIAL_PROXY_TASK_TOKEN_FILE"
+DRY_RUN_PARAM_ENV = "KA_PARAM_DRY_RUN"
+# Only an explicit false (or no value) makes a script run live: a misspelled
+# true is a dry run, not one that writes.
+DRY_RUN_PARAM_FALSE = frozenset({"", "0", "false", "no", "off"})
+WATCH_ENV_PREFIX = "LEEWAY_WATCH_"
+# Not KA_PARAM_PROJECT: dispatch admission reads a `project` parameter as part
+# of a cluster target and refuses one without location and cluster
+# (a2a/dispatch/admission.go, taskTarget).
+MANAGEMENT_PROJECT_PARAM_ENV = "KA_PARAM_MANAGEMENT_PROJECT"
+# What a management project must look like before it reaches an argv: plain,
+# numeric, domain-scoped (example.com:proj) or partitioned, as the CRD's
+# projectId patterns admit. One starting with "-" would read as a flag.
+PROJECT_PATTERN = re.compile(r"^([a-z0-9][a-z0-9.-]*:)?[a-z0-9][a-z0-9-]*$")
 CONFIG_PROJECT_ARGV = ("gcloud", "config", "get-value", "project")
 PROJECT_LOOKUP_TIMEOUT_SECONDS = 30
 NO_PROJECT_DETAIL = (
@@ -766,8 +801,27 @@ def parse_iso(value: object) -> datetime | None:
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
 
 
+def setting(env: str) -> str:
+    """A LEEWAY_WATCH_* setting: its script-run parameter, else the container's variable."""
+    param = PARAM_ENV_PREFIX + env.removeprefix(WATCH_ENV_PREFIX)
+    return os.environ.get(param, "").strip() or os.environ.get(env, "").strip()
+
+
+def management_project() -> str:
+    """The management project, from KA_PARAM_MANAGEMENT_PROJECT or GCP_PROJECT_ID, "" when
+    neither is set. Raises NoProject, naming the variable and not the value,
+    for one that isn't a project id."""
+    for name in (MANAGEMENT_PROJECT_PARAM_ENV, MANAGEMENT_PROJECT_ENV):
+        value = os.environ.get(name, "").strip()
+        if value:
+            if not PROJECT_PATTERN.match(value):
+                raise NoProject(f"{name} is not a GCP project id")
+            return value
+    return ""
+
+
 def refresh_days() -> int:
-    raw = os.environ.get(REFRESH_DAYS_ENV, "").strip()
+    raw = setting(REFRESH_DAYS_ENV)
     try:
         value = int(raw)
     except ValueError:
@@ -776,12 +830,12 @@ def refresh_days() -> int:
 
 
 def min_severity_rank() -> int:
-    raw = os.environ.get(MIN_SEVERITY_ENV, "").strip().lower()
+    raw = setting(MIN_SEVERITY_ENV).lower()
     return SEVERITY_RANKS.get(raw, SEVERITY_RANKS[MIN_SEVERITY_DEFAULT])
 
 
 def min_drift() -> float:
-    raw = os.environ.get(MIN_DRIFT_ENV, "").strip()
+    raw = setting(MIN_DRIFT_ENV)
     if not raw:
         return MIN_DRIFT_DEFAULT
     try:
@@ -792,7 +846,7 @@ def min_drift() -> float:
 
 
 def min_max_domain_share() -> float:
-    raw = os.environ.get(MIN_MAX_DOMAIN_SHARE_ENV, "").strip()
+    raw = setting(MIN_MAX_DOMAIN_SHARE_ENV)
     if not raw:
         return MIN_MAX_DOMAIN_SHARE_DEFAULT
     try:
@@ -807,7 +861,7 @@ def min_max_domain_share() -> float:
 
 
 def min_excess_over_floor() -> int:
-    raw = os.environ.get(MIN_EXCESS_OVER_FLOOR_ENV, "").strip()
+    raw = setting(MIN_EXCESS_OVER_FLOOR_ENV)
     if not raw:
         return MIN_EXCESS_OVER_FLOOR_DEFAULT
     try:
@@ -886,7 +940,7 @@ def projects(scope: fleet_scope_targets.ScopeTargets | None = None) -> list[str]
     if explicit:
         return sorted(set(explicit))
     found = roster_projects()
-    management = os.environ.get(MANAGEMENT_PROJECT_ENV, "").strip()
+    management = management_project()
     if management:
         found.add(management)
     if found:
@@ -2946,6 +3000,16 @@ def tick(*, dry_run: bool = False, now: datetime | None = None) -> int:
     return 0
 
 
+def script_mode() -> bool:
+    """Whether this run is a profile's script task rather than the roster's job."""
+    return bool((os.environ.get(SCRIPT_MODE_ENV) or "").strip())
+
+
+def dry_run_param() -> bool:
+    """Whether a script task was asked to change nothing (KA_PARAM_DRY_RUN)."""
+    return script_mode() and (os.environ.get(DRY_RUN_PARAM_ENV) or "").strip().lower() not in DRY_RUN_PARAM_FALSE
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run the daily fleet topology skew & leeway watch.")
     parser.add_argument(
@@ -2954,12 +3018,36 @@ def main(argv: list[str] | None = None) -> int:
         help="Run the fleet scan and gate without writing reports or modifying the ledger.",
     )
     args = parser.parse_args(argv)
-    try:
-        return tick(dry_run=args.dry_run)
-    except Exception as exc:  # noqa: BLE001
-        for line in record_tick_failure(watch_home(), exc, dry_run=args.dry_run):
-            print(line)
-        return 0
+    if not script_mode():
+        # The roster's job: what the tick says goes straight out, and a quiet
+        # tick says nothing, as before.
+        try:
+            return tick(dry_run=args.dry_run)
+        except Exception as exc:  # noqa: BLE001
+            for line in record_tick_failure(watch_home(), exc, dry_run=args.dry_run):
+                print(line)
+            return 0
+    # A script task (#5622): its result is the post. What the tick says is held
+    # back until it ends, so a quiet tick says the silence marker instead: the
+    # gateway posts an empty result, and only the exact marker is silent
+    # (a2a/gateway/scheduled_reports.go). A dry run (KA_PARAM_DRY_RUN; a script
+    # task gets no arguments) changes nothing and posts nothing: its preview
+    # goes to stderr, which the worker keeps only by size.
+    dry = args.dry_run or dry_run_param()
+    said = io.StringIO()
+    with contextlib.redirect_stdout(said):
+        try:
+            code = tick(dry_run=dry)
+        except Exception as exc:  # noqa: BLE001
+            for line in record_tick_failure(watch_home(), exc, dry_run=dry):
+                print(line)
+            code = 0
+    text = said.getvalue()
+    if dry:
+        sys.stderr.write(text)
+        text = ""
+    sys.stdout.write(text if text.strip() else SILENT_MARKER + "\n")
+    return code
 
 
 if __name__ == "__main__":
