@@ -9345,12 +9345,25 @@ def _row_route_answer(claimed: str, row_id: int) -> Dict[str, str]:
     return {"status": "ok"}
 
 
+# The platforms whose alert threads the gateway records and takes a thread
+# delivery into (a2a/gateway/notify_threads.go, notifyThreadPlatform). Teams
+# has no thread form there, so a Teams alert names no thread target.
+GATEWAY_THREAD_PLATFORMS = frozenset({"slack", "google_chat"})
+
+
 def _gate_alert_answer(outcome: _AlertOutcome) -> Dict[str, Any]:
     """The triage gate's ``alert``: status, gateway_held and thread_id always;
-    platform and chat_id together, and only when the gateway holds the thread
-    and all three name something, since a thread delivery needs all three."""
+    platform and chat_id together, and only when the gateway holds the thread,
+    all three name something, and the platform is one whose threads the gateway
+    records (GATEWAY_THREAD_PLATFORMS), since a thread delivery needs all three
+    and the gateway refuses one on any other platform."""
     alert: Dict[str, Any] = {"status": outcome.status, "gateway_held": outcome.gateway_held, "thread_id": outcome.thread_id}
-    if outcome.gateway_held and outcome.thread_id and outcome.platform and outcome.chat_id:
+    if (
+        outcome.gateway_held
+        and outcome.thread_id
+        and outcome.platform in GATEWAY_THREAD_PLATFORMS
+        and outcome.chat_id
+    ):
         alert["platform"] = outcome.platform
         alert["chat_id"] = outcome.chat_id
     return alert
