@@ -197,11 +197,12 @@ field, and publishes nothing:
   four. Name the durable object the check judged — the owning controller, never the pod, whose name
   carries a random suffix — and never put a timestamp, counter, version, or run id in it. Two
   findings agreeing on all four are the same finding, and the document is refused rather than
-  silently collapsed. Spell the object as the collector does: on compliance-audit a cluster or node
-  pool is `Cluster/<name>` or `NodePool/<name>`, never its Config Connector kind
-  (`ContainerCluster/`, `ContainerNodePool/`), and a check that judges a workload names the
-  workload, never a `Namespace/` or `ServiceAccount/`. `finish` refuses either, because the other
-  spelling derives a second id for the same problem.
+  silently collapsed. Spell the object as the collector does. On compliance-audit, the checks on a
+  cluster or node pool name it `Cluster/<name>` or `NodePool/<name>`, never by its Config
+  Connector kind (`ContainerCluster/`, `ContainerNodePool/`), and the checks that judge a workload
+  name the workload, never a `Namespace/`, `ServiceAccount/`, `Cluster/` or `NodePool/` (the
+  stream's SOP lists both sets). Every command that validates the document refuses the other
+  spelling, because it derives a second id for the same problem.
 
   The derived id still has to satisfy `^[a-z0-9]([a-z0-9._-]{0,98}[a-z0-9])?$` with no `..` run and
   no `.lock` suffix, and is shortened to fit: the id is the join key of the ledger's hidden delta

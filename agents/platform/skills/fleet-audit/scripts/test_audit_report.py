@@ -2257,6 +2257,51 @@ class TestValidation(unittest.TestCase):
         # 2.6 judges the namespace, so `Namespace/<ns>` is its collector's spelling.
         audit_report.validate_findings(make_doc(findings=[make_finding(check="netpol-missing", obj="Namespace/payments")]), AUDIT)
 
+    def test_a_respelled_object_is_refused_in_any_letter_case(self):
+        # The id lowercases the kind, so `containercluster/x` is the same second id.
+        for check, obj in (("public-control-plane", "containercluster/prod-us-east"),
+                           ("podsecurity-gaps", " namespace/payments"),
+                           ("podsecurity-gaps", "SERVICEACCOUNT/default")):
+            with self.subTest(obj=obj):
+                doc = make_doc(findings=[make_finding(check=check, namespace="" if check == "public-control-plane" else "payments", obj=obj)])
+                with self.assertRaises(audit_report.ValidationError):
+                    audit_report.validate_findings(doc, AUDIT)
+
+    def test_a_per_workload_check_on_the_cluster_or_a_node_pool_is_refused(self):
+        for obj in ("Cluster/prod-us-east", "NodePool/default-pool"):
+            with self.subTest(obj=obj):
+                doc = make_doc(findings=[make_finding(check="privileged-container", obj=obj)])
+                with self.assertRaisesRegex(audit_report.ValidationError, "is not a workload"):
+                    audit_report.validate_findings(doc, AUDIT)
+
+    def test_workload_identity_off_on_the_cluster_passes(self):
+        audit_report.validate_findings(make_doc(findings=[make_finding(check="workload-identity-off", namespace="", obj="Cluster/prod-us-east")]), AUDIT)
+
+    def test_a_respelled_object_under_resolved_because_is_refused(self):
+        # Same four-field identity as a finding, so the same spelling rule.
+        doc = make_doc(findings=[])
+        doc["resolved_because"] = [resolved_entry(check="public-control-plane", object="ContainerCluster/prod-us-east")]
+        with self.assertRaises(audit_report.ValidationError) as exc:
+            audit_report.validate_findings(doc, AUDIT)
+        self.assertIn("resolved_because[0].object", str(exc.exception))
+
+    def test_a_respelled_object_under_declared_is_refused(self):
+        doc = make_doc(findings=[])
+        # 2.7 is compliance's one declarable per-workload check, and its own
+        # declaration rule already names the workload kinds; the shared rule
+        # sits behind it for any check made declarable later.
+        doc["declared"] = [make_declared(check="default-sa-automount", obj="ServiceAccount/default")]
+        with self.assertRaises(audit_report.ValidationError) as exc:
+            audit_report.validate_findings(doc, AUDIT)
+        self.assertIn("declared[0].object", str(exc.exception))
+        self.assertIsNotNone(audit_report.object_respelling_error(AUDIT, "default-sa-automount", "ServiceAccount/default"))
+
+    def test_another_streams_document_is_not_held_to_the_compliance_spellings(self):
+        # The gate is wired through the validator, not only the helper: an
+        # obtainability document with a Namespace object passes it.
+        doc = declaring_doc(findings=[make_finding(check="no-pdb", obj="Namespace/payments")])
+        audit_report.validate_findings(doc, DECLARING_AUDIT)
+
     def test_the_respelling_rules_are_the_compliance_streams_alone(self):
         self.assertIsNone(audit_report.object_respelling_error("obtainability-audit", "public-control-plane", "ContainerCluster/x"))
         self.assertIsNone(audit_report.object_respelling_error("obtainability-audit", "podsecurity-gaps", "Namespace/x"))

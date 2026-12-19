@@ -1029,15 +1029,18 @@ def object_respelling_error(audit_id: str, check: str, obj: str) -> str | None:
     kind, sep, name = obj.partition("/")
     if not sep:
         return None
+    # The id lowercases and squeezes the kind (`_id_segment`), so the match does too:
+    # `containercluster/x` derives the same second id as `ContainerCluster/x`.
+    folded = kind.strip().lower()
     want = CLUSTER_OBJECT_CHECKS.get(audit_id, {}).get(check)
-    if want is not None and kind in _KCC_OBJECT_KINDS[want]:
+    if want is not None and folded in {k.lower() for k in _KCC_OBJECT_KINDS[want]}:
         return (
             f"{obj!r} names the {want.lower()} by its Config Connector kind; "
             f"{check!r} names it {want}/{name}, as the collector does. The object "
             "is part of the finding's id, so the other spelling files this finding "
             "as a new one and the one it replaces as resolved"
         )
-    if check in WORKLOAD_OBJECT_CHECKS.get(audit_id, frozenset()) and kind in NOT_A_WORKLOAD_KINDS:
+    if check in WORKLOAD_OBJECT_CHECKS.get(audit_id, frozenset()) and folded in {k.lower() for k in NOT_A_WORKLOAD_KINDS}:
         return (
             f"{obj!r} is not a workload; {check!r} judges each workload "
             "(Deployment, StatefulSet, DaemonSet, CronJob, an unowned Pod, or the "
@@ -7353,6 +7356,9 @@ def _validate_findings_document(data: object, audit_id: str, expiry_day: date | 
                     "finding is gone. Say what the command showed — the binding "
                     "deleted, the setting changed — so a reader can weigh it"
                 )
+            respelled = object_respelling_error(audit_id, str(entry["check"]), str(entry["object"]))
+            if respelled:
+                raise ValidationError(f"{where}.object: {respelled}")
             fold_unnamespaced_check(entry)
             full_id = derive_finding_id(entry)
             if full_id in seen_ids:
@@ -7518,6 +7524,9 @@ def _validate_findings_document(data: object, audit_id: str, expiry_day: date | 
             # posture cannot be both. A worker that writes the finding *and*
             # the declaration has not decided, and the ledger would report the
             # object as broken in one section and intended in the next.
+            respelled = object_respelling_error(audit_id, str(entry["check"]), str(entry["object"]))
+            if respelled:
+                raise ValidationError(f"{where}.object: {respelled}")
             fold_unnamespaced_check(entry)
             full_id = derive_finding_id(entry)
             if full_id in seen_ids:
