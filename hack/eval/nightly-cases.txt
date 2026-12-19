@@ -2554,6 +2554,15 @@
 # agent API, which no CI lane uses now, is the red's home.
 ./tasks/upgrades-api-deprecation-large-repo/task.yaml
 
+# The API deprecation scan cannot read the repository the prompt names (#3404).
+# The fixture is the prompt: the job's GitOps repository name with a suffix,
+# which the lane's organization does not hold, so the scan prints `not scanned`
+# on demand and the case plants nothing. The reply must report the repository
+# as not read and give no commit for it. The worker checks (the scan ran on
+# that repository, no local copy) grade on a record that carries the workers'
+# entries. Expected green on main: the persona's sentence is there already.
+./tasks/upgrades-api-deprecation-unreadable-repo/task.yaml
+
 # Catalogue entry 23 through the readiness report's control-plane-upgrade-history
 # rule: the capacity failures among each seeded cluster's upgrade and repair
 # operations, against its maintenance window (#3524). Read-only; no planted
