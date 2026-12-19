@@ -518,7 +518,31 @@ including `/v1`) are required, and the render fails without them. Set
   bundle that signs the server's certificate. It is mounted read-only at
   `/etc/litellm/openai-compatible-ca/` and set as `ssl_verify` on this
   provider's model entries only, so it replaces the public roots for this
-  endpoint and no other.
+  endpoint and no other, apart from the OAuth2 token URL. LiteLLM's Gemini-native routes (`generateContent`,
+  which core-agent calls) forward no `ssl_verify`, so with this alone
+  core-agent can't reach the server.
+- **Trusting the CA process-wide.** `litellm.openaiCompatible.trustCAProcessWide`
+  (default `false`; needs `caBundleSecretRef.name`) also appends the bundle to
+  the gateway's combined trust file (the `outbound-ca-trust` init container,
+  named by `SSL_CERT_FILE` and `REQUESTS_CA_BUNDLE`), after the image's public
+  roots and the proxy's bundle when one is set. The Gemini-native routes
+  verify against that file alone, so core-agent's route to a server behind a
+  private CA needs it on. Turned on, the bundle is trusted for every upstream
+  the gateway calls, not only this endpoint. The gateway's egress rule for
+  HTTPS to public addresses is not narrowed for this provider, and with
+  `litellm.networkPolicy: false` there is no egress limit, so the CA can vouch
+  for any host the gateway reaches. Use a dedicated issuing CA whose
+  certificate carries X.509 `nameConstraints` limited to the server's names,
+  which OpenSSL enforces, rather than a broad corporate root. The file is
+  written when the pod starts: restart the gateway after changing the Secret.
+  The installer has no flag for it; Terraform sets it through
+  `extra_helm_values`.
+- **core-agent on this provider.** core-agent's Gemini-native requests reach
+  the server through LiteLLM's translation to chat completions. That
+  translation silently drops a streamed tool call whose arguments are not
+  valid JSON when the stream ends, so a turn can end without the call and
+  with no error. vLLM must run with `--enable-auto-tool-choice` and a
+  `--tool-call-parser` for tool calls to work at all.
 - **Egress.** The gateway's `litellm-policy` gets one rule derived from
   `apiBase`:
   - An in-cluster Service (`<svc>`, `<svc>.<ns>.svc`, or
