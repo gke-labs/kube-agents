@@ -373,6 +373,13 @@ func TestKVStoreForgetAndForgetAll(t *testing.T) {
 	if _, err := kv.Get(ctx, userKeyPrefix+SanitizeUserID("alice@corp.example")); !errors.Is(err, jetstream.ErrKeyNotFound) {
 		t.Fatalf("expected ErrKeyNotFound after empty ForgetAll, got %v", err)
 	}
+	status, err := kv.Status(ctx)
+	if err != nil {
+		t.Fatalf("kv.Status: %v", err)
+	}
+	if status.Values() != 0 {
+		t.Fatalf("kv.Status().Values() = %d after empty ForgetAll, want 0 (tombstone written)", status.Values())
+	}
 
 	// Blank query is refused so it never matches every note.
 	if _, err := store.Forget(ctx, alice, "   "); !errors.Is(err, ErrEmptyQuery) {
@@ -447,13 +454,32 @@ func TestKVStoreBoundsAndValidation(t *testing.T) {
 	ctx := context.Background()
 	alice := attributedScope("bounds@corp.example")
 
-	t.Run("nil bucket fails closed", func(t *testing.T) {
-		nilStore := NewKVStore(nil)
-		if _, err := nilStore.Remember(ctx, alice, NoteScopePersonal, "hi"); !errors.Is(err, ErrNilBucket) {
-			t.Fatalf("Remember on nil bucket = %v, want ErrNilBucket", err)
-		}
-		if _, err := nilStore.Recall(ctx, alice, ""); !errors.Is(err, ErrNilBucket) {
-			t.Fatalf("Recall on nil bucket = %v, want ErrNilBucket", err)
+	t.Run("nil receiver, zero value, and nil bucket fail closed", func(t *testing.T) {
+		for _, tc := range []struct {
+			name  string
+			store *KVStore
+		}{
+			{"nil receiver", (*KVStore)(nil)},
+			{"zero value", &KVStore{}},
+			{"NewKVStore(nil)", NewKVStore(nil)},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if _, err := tc.store.Remember(ctx, alice, NoteScopePersonal, "hi"); !errors.Is(err, ErrNilBucket) {
+					t.Fatalf("Remember = %v, want ErrNilBucket", err)
+				}
+				if _, err := tc.store.Recall(ctx, alice, ""); !errors.Is(err, ErrNilBucket) {
+					t.Fatalf("Recall = %v, want ErrNilBucket", err)
+				}
+				if _, err := tc.store.Forget(ctx, alice, "hi"); !errors.Is(err, ErrNilBucket) {
+					t.Fatalf("Forget = %v, want ErrNilBucket", err)
+				}
+				if err := tc.store.ForgetAll(ctx, alice); !errors.Is(err, ErrNilBucket) {
+					t.Fatalf("ForgetAll = %v, want ErrNilBucket", err)
+				}
+				if _, err := tc.store.List(ctx, alice); !errors.Is(err, ErrNilBucket) {
+					t.Fatalf("List = %v, want ErrNilBucket", err)
+				}
+			})
 		}
 	})
 
@@ -557,4 +583,223 @@ func TestKVStoreConcurrentWritesDoNotClobberNotes(t *testing.T) {
 			t.Errorf("missing %q after concurrent writes", want)
 		}
 	}
+}
+
+type beforePurgeKV struct {
+	jetstream.KeyValue
+	mu     sync.Mutex
+	fired  bool
+	onHook func()
+}
+
+func (w *beforePurgeKV) Purge(ctx context.Context, key string, opts ...jetstream.KVDeleteOpt) error {
+	w.mu.Lock()
+	run := !w.fired && w.onHook != nil
+	w.fired = true
+	w.mu.Unlock()
+	if run {
+		w.onHook()
+	}
+	return w.KeyValue.Purge(ctx, key, opts...)
+}
+
+type alwaysConflictKV struct {
+	jetstream.KeyValue
+	attempts int
+}
+
+func (w *alwaysConflictKV) Create(context.Context, string, []byte, ...jetstream.KVCreateOpt) (uint64, error) {
+	w.attempts++
+	return 0, jetstream.ErrKeyExists
+}
+
+func (w *alwaysConflictKV) Update(context.Context, string, []byte, uint64) (uint64, error) {
+	w.attempts++
+	return 0, jetstream.ErrKeyRevisionMismatch
+}
+
+func (w *alwaysConflictKV) Purge(context.Context, string, ...jetstream.KVDeleteOpt) error {
+	w.attempts++
+	return jetstream.ErrKeyRevisionMismatch
+}
+
+func TestKVStoreForgetLastNoteCASConflictRetriesAndPreservesConcurrentRemember(t *testing.T) {
+	kv := testKV(t)
+	ctx := context.Background()
+	alice := attributedScope("cas-forget@corp.example")
+
+	baseStore := NewKVStore(kv)
+	first, err := baseStore.Remember(ctx, alice, NoteScopePersonal, "old note to forget")
+	if err != nil {
+		t.Fatalf("Remember first: %v", err)
+	}
+
+	var concurrentErr error
+	wrapped := &beforePurgeKV{
+		KeyValue: kv,
+		onHook: func() {
+			_, concurrentErr = baseStore.Remember(ctx, alice, NoteScopePersonal, "concurrently remembered note")
+		},
+	}
+	racedStore := NewKVStore(wrapped)
+
+	// Forget initially sees only first and tries kv.Purge(..., LastRevision(rev)).
+	// The hook inserts a second note before Purge executes, so NATS returns
+	// ErrKeyRevisionMismatch; Forget retries, removes only first, and keeps the
+	// concurrently added note.
+	removed, err := racedStore.Forget(ctx, alice, first.ID)
+	if concurrentErr != nil {
+		t.Fatalf("concurrent Remember failed: %v", concurrentErr)
+	}
+	if err != nil || removed != 1 {
+		t.Fatalf("Forget under Purge CAS conflict = (%d, %v), want (1, nil)", removed, err)
+	}
+	list, err := baseStore.List(ctx, alice)
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if len(list) != 1 || list[0].Text != "concurrently remembered note" {
+		t.Fatalf("List after CAS retry = %+v, want only concurrently remembered note", list)
+	}
+}
+
+func TestKVStoreConcurrentRememberAndForget(t *testing.T) {
+	kv := testKV(t)
+	store := NewKVStore(kv)
+	ctx := context.Background()
+	alice := attributedScope("concurrent-mix@corp.example")
+
+	const n = 8
+	for i := range n {
+		if _, err := store.Remember(ctx, alice, NoteScopePersonal, fmt.Sprintf("drop-me-%02d", i)); err != nil {
+			t.Fatalf("seed Remember %d: %v", i, err)
+		}
+	}
+
+	start := make(chan struct{})
+	errs := make(chan error, n*2)
+	var wg sync.WaitGroup
+	for i := range n {
+		wg.Add(2)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			if _, err := store.Remember(ctx, alice, NoteScopePersonal, fmt.Sprintf("keep-me-%02d", idx)); err != nil {
+				errs <- err
+			}
+		}(i)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			if _, err := store.Forget(ctx, alice, fmt.Sprintf("drop-me-%02d", idx)); err != nil {
+				errs <- err
+			}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent Remember/Forget failed: %v", err)
+	}
+
+	list, err := store.List(ctx, alice)
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if len(list) != n {
+		t.Fatalf("List has %d notes, want %d: %+v", len(list), n, list)
+	}
+	for _, note := range list {
+		if !strings.HasPrefix(note.Text, "keep-me-") {
+			t.Errorf("unexpected surviving note: %+v", note)
+		}
+	}
+}
+
+func TestKVStoreContendedExhaustsRetries(t *testing.T) {
+	kv := testKV(t)
+	ctx := context.Background()
+	alice := attributedScope("contended@corp.example")
+
+	t.Run("Remember returns ErrContended", func(t *testing.T) {
+		ckv := &alwaysConflictKV{KeyValue: kv}
+		store := NewKVStore(ckv)
+		if _, err := store.Remember(ctx, alice, NoteScopePersonal, "always conflicts"); !errors.Is(err, ErrContended) {
+			t.Fatalf("Remember = %v, want ErrContended", err)
+		}
+		if ckv.attempts != maxCASAttempts {
+			t.Fatalf("attempts = %d, want %d", ckv.attempts, maxCASAttempts)
+		}
+	})
+
+	t.Run("Forget returns ErrContended", func(t *testing.T) {
+		baseStore := NewKVStore(kv)
+		if _, err := baseStore.Remember(ctx, alice, NoteScopePersonal, "seeded note"); err != nil {
+			t.Fatalf("seed Remember: %v", err)
+		}
+		ckv := &alwaysConflictKV{KeyValue: kv}
+		store := NewKVStore(ckv)
+		if _, err := store.Forget(ctx, alice, "seeded"); !errors.Is(err, ErrContended) {
+			t.Fatalf("Forget = %v, want ErrContended", err)
+		}
+		if ckv.attempts != maxCASAttempts {
+			t.Fatalf("attempts = %d, want %d", ckv.attempts, maxCASAttempts)
+		}
+	})
+}
+
+func TestKVStoreFromOpener(t *testing.T) {
+	kv := testKV(t)
+	ctx := context.Background()
+	alice := attributedScope("opener@corp.example")
+
+	t.Run("opens fresh handle per operation", func(t *testing.T) {
+		calls := 0
+		store := NewKVStoreFromOpener(func(context.Context) (jetstream.KeyValue, error) {
+			calls++
+			return kv, nil
+		})
+		if _, err := store.Remember(ctx, alice, NoteScopePersonal, "via opener"); err != nil {
+			t.Fatalf("Remember: %v", err)
+		}
+		list, err := store.List(ctx, alice)
+		if err != nil || len(list) != 1 || list[0].Text != "via opener" {
+			t.Fatalf("List = (%+v, %v), want 1 note", list, err)
+		}
+		if calls != 2 {
+			t.Fatalf("opener calls = %d, want 2", calls)
+		}
+	})
+
+	t.Run("propagates opener error", func(t *testing.T) {
+		wantErr := errors.New("bucket unreachable")
+		store := NewKVStoreFromOpener(func(context.Context) (jetstream.KeyValue, error) {
+			return nil, wantErr
+		})
+		if _, err := store.Remember(ctx, alice, NoteScopePersonal, "hi"); !errors.Is(err, wantErr) {
+			t.Fatalf("Remember = %v, want %v", err, wantErr)
+		}
+		if _, err := store.Recall(ctx, alice, ""); !errors.Is(err, wantErr) {
+			t.Fatalf("Recall = %v, want %v", err, wantErr)
+		}
+		if _, err := store.Forget(ctx, alice, "hi"); !errors.Is(err, wantErr) {
+			t.Fatalf("Forget = %v, want %v", err, wantErr)
+		}
+		if err := store.ForgetAll(ctx, alice); !errors.Is(err, wantErr) {
+			t.Fatalf("ForgetAll = %v, want %v", err, wantErr)
+		}
+		if _, err := store.List(ctx, alice); !errors.Is(err, wantErr) {
+			t.Fatalf("List = %v, want %v", err, wantErr)
+		}
+	})
+
+	t.Run("opener returning nil handle fails closed with ErrNilBucket", func(t *testing.T) {
+		store := NewKVStoreFromOpener(func(context.Context) (jetstream.KeyValue, error) {
+			return nil, nil
+		})
+		if _, err := store.Remember(ctx, alice, NoteScopePersonal, "hi"); !errors.Is(err, ErrNilBucket) {
+			t.Fatalf("Remember = %v, want ErrNilBucket", err)
+		}
+	})
 }

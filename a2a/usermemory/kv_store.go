@@ -284,13 +284,13 @@ func (s *KVStore) Remember(ctx context.Context, scope Scope, target NoteScope, t
 	if cleaned == "" {
 		return Note{}, ErrEmptyNote
 	}
-	if len(cleaned) > s.maxNoteBytes {
-		return Note{}, fmt.Errorf("%w (%d > %d)", ErrNoteTooLarge, len(cleaned), s.maxNoteBytes)
-	}
 
 	kv, err := s.bucket(ctx)
 	if err != nil {
 		return Note{}, err
+	}
+	if len(cleaned) > s.maxNoteBytes {
+		return Note{}, fmt.Errorf("%w (%d > %d)", ErrNoteTooLarge, len(cleaned), s.maxNoteBytes)
 	}
 
 	baseID := noteID(target, cleaned)
@@ -513,8 +513,13 @@ func prioritizeByQuery(notes []Note, query string) []Note {
 	}
 	lowerQuery := strings.ToLower(trimmed)
 	terms := strings.Fields(lowerQuery)
-	score := func(text string) int {
-		lower := strings.ToLower(text)
+	type scoredNote struct {
+		note  Note
+		score int
+	}
+	scored := make([]scoredNote, len(notes))
+	for i, n := range notes {
+		lower := strings.ToLower(n.Text)
 		hits := 0
 		if strings.Contains(lower, lowerQuery) {
 			hits += len(terms) + 1
@@ -524,17 +529,19 @@ func prioritizeByQuery(notes []Note, query string) []Note {
 				hits++
 			}
 		}
-		return hits
+		scored[i] = scoredNote{note: n, score: hits}
 	}
-	slices.SortStableFunc(notes, func(a, b Note) int {
-		sa, sb := score(a.Text), score(b.Text)
-		if sa == sb {
+	slices.SortStableFunc(scored, func(a, b scoredNote) int {
+		if a.score == b.score {
 			return 0
 		}
-		if sa > sb {
+		if a.score > b.score {
 			return -1
 		}
 		return 1
 	})
+	for i, s := range scored {
+		notes[i] = s.note
+	}
 	return notes
 }

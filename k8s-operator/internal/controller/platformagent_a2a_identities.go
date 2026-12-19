@@ -226,13 +226,13 @@ func withTasksFixedDurableDeny(base []string) []string {
 func a2aCapBucketReadDeny() (publish, subscribe []string) {
 	stream := "KV_" + a2aCapBucket
 	return []string{
-			"$JS.API.*.*." + stream,
-			"$JS.API.*.*." + stream + ".>",
-			"$JS.API.*.*.*." + stream,
-			"$JS.API.*.*.*." + stream + ".>",
-		}, []string{
-			"$KV." + a2aCapBucket + ".>",
-		}
+		"$JS.API.*.*." + stream,
+		"$JS.API.*.*." + stream + ".>",
+		"$JS.API.*.*.*." + stream,
+		"$JS.API.*.*.*." + stream + ".>",
+	}, []string{
+		"$KV." + a2aCapBucket + ".>",
+	}
 }
 
 // a2aCapBucket is the KV bucket the capability chain lives in, created by the
