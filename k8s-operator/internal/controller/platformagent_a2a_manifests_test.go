@@ -3901,6 +3901,8 @@ func TestGatewayHoldsNoWholesaleJetStreamAPI(t *testing.T) {
 		"$KV.SCHEDULE_PROPOSALS.>",
 		// An event trigger's finished runs.
 		"$KV.EVENT_REPORTS.>",
+		// Per-user and shared conversational memory notes.
+		"$KV.user-memory.>",
 		"chat.console.*.out",
 		"chat.notify.reply.agent.>",
 		// The mint, and the whole of it: one token under `root`, which is
@@ -4088,6 +4090,9 @@ func TestGatewayHoldsNoWholesaleJetStreamAPI(t *testing.T) {
 		"$JS.API.DIRECT.GET." + a2aKVStreamPrefix + a2aEventReportsBucket + ".>":      true,
 		"$JS.API.CONSUMER.CREATE." + a2aKVStreamPrefix + a2aEventReportsBucket + ".>": true,
 		"$JS.API.CONSUMER.DELETE." + a2aKVStreamPrefix + a2aEventReportsBucket + ".*": true,
+		// Per-user and shared conversational memory notes: bind and read by key.
+		"$JS.API.STREAM.INFO." + a2aKVStreamPrefix + a2aUserMemoryBucket:       true,
+		"$JS.API.DIRECT.GET." + a2aKVStreamPrefix + a2aUserMemoryBucket + ".>": true,
 		// The bind on its own pre-created relay (#4173), by exact name.
 		"$JS.API.CONSUMER.INFO." + a2aTasksStream + ".gateway-relay": true,
 	}
@@ -4179,6 +4184,9 @@ func TestGatewayGrantCoversEveryJetStreamSubjectItsCallersEmit(t *testing.T) {
 		// an event run's record in EVENT_REPORTS, bound and read back by key.
 		{"event reports js.KeyValue", "$JS.API.STREAM.INFO." + a2aKVStreamPrefix + a2aEventReportsBucket},
 		{"event reports kv.Get", "$JS.API.DIRECT.GET." + a2aKVStreamPrefix + a2aEventReportsBucket + ".$KV." + a2aEventReportsBucket + ".k8s-event.task-0123456789abcdef"},
+		// a user's conversational memory record in user-memory, bound and read by key.
+		{"user memory js.KeyValue", "$JS.API.STREAM.INFO." + a2aKVStreamPrefix + a2aUserMemoryBucket},
+		{"user memory kv.Get", "$JS.API.DIRECT.GET." + a2aKVStreamPrefix + a2aUserMemoryBucket + ".$KV." + a2aUserMemoryBucket + ".u.alice_0123456789ab"},
 		// The ack the relay's explicit-ack durable publishes, granted
 		// beside the API list rather than in it.
 		{"relay msg.Ack", "$JS.ACK." + a2aTasksStream + ".gateway-relay.1.1.1.1.1"},
@@ -4219,7 +4227,7 @@ func TestGatewayGrantNamesTheBucketItsDataPlaneWritesTo(t *testing.T) {
 	grants := a2aGrantSubjects(t, conf, "gateway", "publish")
 
 	known := []string{a2aTasksStream}
-	for _, bucket := range []string{a2aSessionStateBucket, a2aFeedbackBucket, a2aPeopleBucket, a2aScheduledReportsBucket, a2aScheduleThreadsBucket, a2aNotifyThreadsBucket, a2aScheduleProposalsBucket, a2aEventReportsBucket} {
+	for _, bucket := range []string{a2aSessionStateBucket, a2aFeedbackBucket, a2aPeopleBucket, a2aScheduledReportsBucket, a2aScheduleThreadsBucket, a2aNotifyThreadsBucket, a2aScheduleProposalsBucket, a2aEventReportsBucket, a2aUserMemoryBucket} {
 		dataPlane := "$KV." + bucket + ".>"
 		if !slices.Contains(grants, dataPlane) {
 			t.Errorf("the gateway's publish list has no %q; its JetStream grants name bucket %q, so the two no longer describe one bucket",
@@ -4741,6 +4749,8 @@ func TestEveryNATSUserGrantIsEnumeratedAndStreamScoped(t *testing.T) {
 				a2aKVStreamPrefix + a2aScheduleProposalsBucket: {"KV", "STREAM.INFO", "DIRECT.GET"},
 				// An event trigger's finished runs: the same five.
 				a2aKVStreamPrefix + a2aEventReportsBucket: {"KV", "STREAM.INFO", "DIRECT.GET", "CONSUMER.CREATE", "CONSUMER.DELETE"},
+				// Per-user and shared conversational memory notes: bind, direct get, and writes.
+				a2aKVStreamPrefix + a2aUserMemoryBucket: {"KV", "STREAM.INFO", "DIRECT.GET"},
 				// Minting, and only minting. The grant is
 				// `$KV.cap.root.*` -- the root namespace, one token
 				// deep, so one request id and no reach into the hop
