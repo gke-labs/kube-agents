@@ -140,7 +140,9 @@ Sources:
   `harness.py:1826,1879-1890,1977` (turns, and status polls with `conversation` = the run id).
 - **ops:** `ci-deploy.sh` (the `HEALTH_RESP` connectivity ping), `kind-up.sh:161`,
   `tests/e2e/conftest.py:475,526` (an `/api/sessions?limit=1` liveness probe) and
-  `tests/e2e/test_agent_api_health.py:20`.
+  `tests/e2e/test_agent_api_health.py:20`. (Each moves off the door in #10236: the
+  connectivity ping to the inject door, kind-up to its rollouts, and the e2e check to the MCP
+  server.)
 
 **Nobody uses, through the door:**
 
