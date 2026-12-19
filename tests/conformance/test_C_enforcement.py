@@ -747,6 +747,7 @@ class C1IsolationIsStructural(unittest.TestCase):
             handler = proxy.CredentialProxyHandler.__new__(proxy.CredentialProxyHandler)
             handler.command, handler.path, handler.headers = method, target, {"Content-Length": str(len(body))}
             handler.rfile, handler.max_request_bytes = io.BytesIO(body), len(body)
+            handler._body_length = len(body)
             handler.principal = proxy.Principal(workload="system:serviceaccount:ns:caller", role=role)
             handler.universe_domain = proxy.credential_proxy_client.DEFAULT_UNIVERSE_DOMAIN
             handler.watcher_subscription = subscription

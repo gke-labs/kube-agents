@@ -15,16 +15,24 @@ name: Scale Lane
 # `Resolve the profile` step is the one place that mapping lives.
 #
 # A second job, `saturation`, sweeps the proxy's in-flight cap against a
-# number of concurrent callers (saturation.sh), once per upstream: its matrix
-# is the one place that says what is behind the proxy. The `kwok` leg always
+# number of concurrent callers (saturation.sh), in three legs: its matrix is
+# the one place that says what is behind the proxy, which profile it serves
+# and which reads a caller makes. The `kwok` leg always
 # seeds a cluster of its own from the `smoke` profile, whatever the baseline
 # job measures: a caller's read has to finish inside a cell, and on
-# `large-cluster` none does. The `fake` leg puts
-# k8s-operator/cmd/kwok-fake-upstream behind the proxy, serving the same
-# profile's counts, and creates no cluster: on the runner the KWOK API server
-# is busy before the proxy is, and the fake limits nothing. Each leg is a job
-# of its own, with its own time budget and artifact, and neither cancels the
-# other. A pull request runs the small sweep on both, the schedule and a
+# `large-cluster` none does. The other two legs put
+# k8s-operator/cmd/kwok-fake-upstream behind the proxy and create no cluster:
+# on the runner the KWOK API server is busy before the proxy is, and the fake
+# limits nothing. The second serves the same profile's counts to the same
+# reads. The third is on `fake/smoke-secrets`, and every read is a page of
+# Secrets, the answer the proxy holds whole to redact: under the memory limit
+# its proxy may be OOM-killed, which is a row with that outcome and not a
+# failed step. What fails the step, on any leg, is a cell that could not be
+# measured, which ends the sweep with the rows it has; under memory pressure
+# the likely one is a proxy alive after the callers that does not answer its
+# metrics port. Each leg is a job of its own, with its own time budget and
+# artifact, and none cancels another. A pull request runs the small sweep on
+# all three, the schedule and a
 # dispatch the full one; tests/scale/kwok/README.md has the cells and the
 # estimated durations. In all of them a cell's callers are the workers of one
 # load generator (k8s-operator/cmd/kwok-load, which saturation.sh builds), not
@@ -46,19 +54,21 @@ on:
       # The sweep's callers by default: a change to what the generator sends
       # or counts changes the sweep's rows.
       - "k8s-operator/cmd/kwok-load/**"
-      # The sweep's other upstream: the `saturation` job's `fake` leg builds
-      # and runs it on every event, so a change to what it serves changes
-      # that leg's rows. Its own tests run with the operator's.
+      # The sweep's other upstream: the `saturation` job's two legs behind
+      # the fake build and run it on every event, so a change to what it
+      # serves changes those legs' rows. Its own tests run with the operator's.
       - "k8s-operator/cmd/kwok-fake-upstream/**"
       # The seeder reuses this package's object generator, so a change to the
       # shapes it emits changes what the lane measures.
       - "k8s-operator/pkg/fakeapiserver/**"
       # The proxy is what both jobs measure, so a change to its code runs
-      # them, on the smoke profile: about five minutes of runner time for the
+      # them, on the smoke profile: about ten minutes of runner time for the
       # baseline, an estimated six for the small sweep behind the KWOK
       # cluster (three of set-up, then four cells of about 40 seconds) and
-      # an estimated five for the one behind the fake upstream (two of
-      # build with no cluster to create, then the same cells). Its README,
+      # an estimated five for each of the two behind the fake upstream (two
+      # of build with no cluster to create, then the same cells; the figure
+      # is the `smoke` reads' and was not measured for Secret reads, whose
+      # leg took three minutes in its first run). Its README,
       # examples and tests' fixtures outside these paths do not.
       - "k8s-api-proxy/pkg/**"
       - "k8s-api-proxy/cmd/**"
@@ -250,11 +260,13 @@ jobs:
     # The same guard as the baseline job, for the same reason: a fork
     # inherits the schedule, and nobody there reads the table.
     if: github.repository == 'gke-labs/kube-agents'
-    # One leg per upstream, on every event. `upstream` is saturation.sh's
+    # Three legs, on every event. `upstream` is saturation.sh's
     # SATURATION_UPSTREAM, and the steps that create, seed and delete a
     # cluster run for `kwok` alone: behind the fake the script asks no
-    # cluster for anything and takes its name argument as a label.
-    # `fail-fast: false`: a leg that fails must not cancel the other's sweep.
+    # cluster for anything and takes its name argument as a label. `profile`
+    # is the script's profile argument and `reads` its SATURATION_READS: the
+    # first two legs make the script's default reads on `smoke`.
+    # `fail-fast: false`: a leg that fails must not cancel the others' sweeps.
     strategy:
       fail-fast: false
       matrix:
@@ -268,6 +280,8 @@ jobs:
             name: Seed a smoke KWOK cluster and sweep the proxy's in-flight cap
             timeout_minutes: 60
             artifact: scale-saturation
+            profile: smoke
+            reads: pods events nodes
           # No cluster: about two minutes to build the proxy, the load
           # generator and the fake upstream, then the same cells, an
           # estimated 20 minutes for the full sweep. Twice the sum again,
@@ -276,20 +290,35 @@ jobs:
             name: Sweep the proxy's in-flight cap behind a fake upstream
             timeout_minutes: 45
             artifact: scale-saturation-fake
+            profile: smoke
+            reads: pods events nodes
+          # The same build and the same cells as the leg above, so that
+          # leg's estimate and budget, which were not measured for these
+          # reads. Every read is one page of 500 padded Secrets, about
+          # 14 MiB, which the proxy buffers whole to redact: the leg that
+          # runs the read under the memory limit. A cell whose proxy is
+          # OOM-killed is a row.
+          - upstream: fake
+            name: Sweep the proxy's in-flight cap with Secret lists behind a fake upstream
+            timeout_minutes: 45
+            artifact: scale-saturation-secrets
+            profile: fake/smoke-secrets
+            reads: secrets
     # The baseline job's runner class, so the two tables come from the same
     # kind of machine.
     runs-on: ubuntu-latest
     timeout-minutes: ${{ matrix.timeout_minutes }}
     env:
-      # The cluster's name on the `kwok` leg; on the `fake` leg only the
+      # The cluster's name on the `kwok` leg; on a `fake` leg only the
       # label saturation.sh puts in the record and the table's heading.
       CLUSTER_NAME: saturation
       PROFILE_DIR: tests/scale/kwok/profiles
-      # Always smoke, on both legs: the fake serves this profile's counts.
-      # On a larger cluster one page read outlasts a cell, and
-      # saturation.sh's calibration step stops the sweep rather than print
-      # rows of zeros; tests/test_scale_lane_wiring.py holds this value.
-      PROFILE: smoke
+      # The leg's profile, always the smoke counts: `smoke` itself, or for
+      # the Secret reads the fake's profile that adds Secrets to them. On a
+      # larger cluster one page read outlasts a cell, and saturation.sh's
+      # calibration step stops the sweep rather than print rows of zeros;
+      # tests/test_scale_lane_wiring.py holds each leg's value.
+      PROFILE: ${{ matrix.profile }}
       # saturation.sh reads this variable for where it writes, so the
       # artifact step uploads the directory the script wrote into. Gitignored;
       # it holds the JSON, the table, one proxy log and one generator log per
@@ -305,9 +334,9 @@ jobs:
       # seconds, on the run somebody is watching. schedule and dispatch -> the
       # full sweep with `auto`: a night on a runner that refuses the cgroup
       # still yields rows, each marked with the mode it ran in. The mapping is
-      # the same on both legs: the limit is on the proxy, which the script
+      # the same on every leg: the limit is on the proxy, which the script
       # puts in its group whatever is behind it. The caller is the load
-      # generator on every event, and has to be on the `fake` leg, where
+      # generator on every event, and has to be on a `fake` leg, where
       # saturation.sh refuses the other; `kubectl` is for a run by hand
       # against a cluster that needs the CLI's own retries or a comparison
       # with a sweep from before the generator.
@@ -352,7 +381,7 @@ jobs:
       # The baseline job's cache, restored and never saved from here: that
       # job's scheduled run is the one writer. From here to `Seed the
       # cluster`, and `Delete the cluster` at the end: the `kwok` leg only.
-      # kubectl, which saturation.sh requires on both legs, is the runner
+      # kubectl, which saturation.sh requires on every leg, is the runner
       # image's; `install-tools` adds kwokctl and kwok alone.
       - name: Read the kwok pins for the cache key
         id: pins
@@ -396,6 +425,7 @@ jobs:
           SATURATION_MEMORY_LIMIT_MODE: ${{ steps.sweep.outputs.limit_mode }}
           SATURATION_CALLER: ${{ steps.sweep.outputs.caller }}
           SATURATION_UPSTREAM: ${{ matrix.upstream }}
+          SATURATION_READS: ${{ matrix.reads }}
         run: exec ./tests/scale/kwok/saturation.sh "$CLUSTER_NAME" "$PROFILE"
 
       # always(): a sweep that stopped half way still leaves the proxy logs
@@ -404,7 +434,7 @@ jobs:
       # signal, or a cell that could not be measured), else, for a run killed
       # outright or a record that did not build, in the rows file it appends
       # to after every cell. An artifact of its own, not the baseline's and
-      # not the other leg's: no two jobs share a directory, and the matrix
+      # not another leg's: no two jobs share a directory, and the matrix
       # gives each leg its name.
       - name: Upload the sweep
         if: always()
@@ -416,7 +446,7 @@ jobs:
           retention-days: 30
 
       # always(), as in the baseline job: `down` exits 0 when there is
-      # nothing to delete. Not on the `fake` leg, which has no kwokctl.
+      # nothing to delete. Not on a `fake` leg, which has no kwokctl.
       - name: Delete the cluster
         if: always() && matrix.upstream == 'kwok'
         run: ./tests/scale/kwok/kwok-cluster.sh down "$CLUSTER_NAME"

@@ -32,6 +32,14 @@ updates:
 
   # Every go.mod in the tree is listed here by path. A new one is added to this
   # list by hand rather than picked up by a glob (see #763 above).
+  #
+  # Up to 2026-12-16 this entry has not moved the `toolchain` line of a go.mod:
+  # no Go pull request of Dependabot changed that line. From 2026-11-10 to
+  # 2026-12-05 the lines named Go 1.27.3 while Go 1.27.4 was out, and the
+  # Dependabot pull requests of those 25 days left the lines unchanged.
+  # dependabot/dependabot-core#13520, open on 2026-12-16, asks Dependabot to
+  # move the line. A person moves the `toolchain` lines on each Go patch
+  # release: docs/pull-request-workflow.md (Tool pins).
   - package-ecosystem: "gomod"
     directories:
       - "/k8s-operator"
@@ -42,6 +50,7 @@ updates:
       - "/hack/ghes-proxy"
       - "/hack/chart-release-size"
       - "/deploy/github-token-minter"
+      - "/mocks/fleet"
     schedule:
       interval: "weekly"
     cooldown:

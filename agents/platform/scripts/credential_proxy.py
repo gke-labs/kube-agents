@@ -60,6 +60,7 @@ import command_policy
 import credential_shapes
 import feedback_broker
 import forge_budget
+import mcp_external_transport
 import mcp_policy
 import proposal_listing
 import providers
@@ -941,6 +942,19 @@ MAX_REPOSITORY_LENGTH = repo_ref.MAX_REPO_LENGTH
 # by some door. The operator's CRD rule refuses the same values.
 PINNED_BASE_REF_PREFIX = "refs/heads/"
 PINNED_BASE_REFUSED_PREFIXES = ("refs/heads/", "heads/")
+# The file the operator mounts the pinned bases as (a ConfigMap, read-only),
+# in the grammar of --pinned-bases. Set, it is the only source: the variable
+# cannot hold a long list, since Linux starts no process with a variable over
+# 128 KiB. Unset, on an operator from before the file, the variable is read.
+ENV_PINNED_BASES_FILE = "CREDENTIAL_PROXY_PINNED_BASES_FILE"
+# The SHA-256, in lowercase hex, of the bytes the operator wrote to that file.
+# The operator renders it beside the file's name, so a pod that is given a
+# copy of the file from before the last change does not start on it. Unset, on
+# an operator from before the check, the file is read as it is.
+ENV_PINNED_BASES_DIGEST = "CREDENTIAL_PROXY_PINNED_BASES_SHA256"
+PINNED_BASES_DIGEST_RE = re.compile(r"[0-9a-f]{64}")
+# How much of each digest a refusal prints: enough to tell two apart.
+PINNED_BASES_DIGEST_SHOWN = 12
 
 # The read-only Cloud API relay, `GET /v1/gcp/<host>/<path>?<query>` (and `POST`
 # for a read the policy names with a body check). The route
@@ -1008,6 +1022,9 @@ API_RELAY_UPSTREAM_PORT = 443
 # The method the MCP relay forwards with, and the Cloud API relay for a route
 # with a body check (api_policy.API_BODY_METHOD).
 API_RELAY_POST = "POST"
+# The text of the ValueError for a `fetch` over an external connection that
+# has an `Authorization` value: the broker's Google token does not go there.
+API_RELAY_EXTERNAL_AUTHORIZATION_REFUSED = "a request over an external connection takes no Authorization value"
 # The body of a relayed POST read (api_policy.API_BODY_METHOD routes). The cap is
 # the broker's own: a Logging `entries:list` body is a resource name, a filter
 # and a page token, a few kilobytes as `gcloud` sends it. The broker forwards its
@@ -1104,6 +1121,14 @@ WATCHER_K8S_ACCEPT_SHAPE = re.compile(r"^[\x20-\x7e]{1,256}\Z")
 # rather than relayed in part.
 WATCHER_POD_METADATA_MAX_BYTES = 1 << 20
 WATCHER_GCP_CONTENT_TYPE = "application/json"
+# The `error` text of the answer of the watcher relay and of the platform
+# Pub/Sub relay to a POST whose body is shorter than its Content-Length. The
+# Cloud API relay answers the same text.
+WATCHER_GCP_BODY_NOT_ARRIVED = "the request body did not arrive"
+# The `error` text of the same two relays' answer to a POST that has a
+# Transfer-Encoding, or whose Content-Length values are not one number. The
+# Cloud API relay answers the same text.
+WATCHER_GCP_BODY_NO_USABLE_LENGTH = "the request body has no usable Content-Length"
 WATCHER_K8S_TIMEOUT_CODE = "UPSTREAM_TIMEOUT"
 WATCHER_K8S_TIMEOUT_ERROR = "the API server did not answer within the relay deadline"
 WATCHER_K8S_UNRELAYABLE_CODE = "UPSTREAM_UNRELAYABLE"
@@ -1687,6 +1712,17 @@ VCS_RESOURCE_LABEL = "resource"
 VCS_FORGE_JOB_LAG_METRIC = "kubeagents_vcs_forge_job_lag_seconds"
 VCS_FORGE_PROPOSAL_LISTING_AGE_METRIC = "kubeagents_vcs_forge_proposal_listing_oldest_age_seconds"
 VCS_JOB_LABEL = "job"
+# The managed repositories that have no listing and would be counted at the
+# open proposals the broker last knew there, by reason
+# (`proposal_listing.NONE_REASONS`, a closed set), whatever the bound: past it
+# each answers unknown and is still in the series.
+VCS_FORGE_PROPOSAL_LISTING_NONE_METRIC = "kubeagents_vcs_forge_proposal_listing_counted_none"
+VCS_NONE_REASON_LABEL = "reason"
+# How many times `proposal-listing` answered a repository unknown, by reason
+# (`proposal_listing.UNKNOWN_REASONS`, a closed set): one for each repository
+# in each answer, so a request for the whole list adds one per unknown
+# repository. A refused request, the listing being off included, adds none.
+VCS_FORGE_PROPOSAL_LISTING_UNKNOWN_METRIC = "kubeagents_vcs_forge_proposal_listing_unknown_answers_total"
 DECISION_MEMORY_CHECKS_METRIC = "kubeagents_credential_proxy_decision_memory_checks_total"
 DECISION_MEMORY_VERDICT_LABEL = "verdict"
 DECISION_MEMORY_VERDICT_ALLOW = "allow"
@@ -1749,6 +1785,7 @@ VCS_READINGS_FAILURE_REASONS = frozenset({
     vcs_readings.REASON_RATE_LIMITED,
     vcs_readings.REASON_WARMING,
     vcs_readings.REASON_QUOTA_FLOOR,
+    vcs_readings.REASON_HELD,
 })
 # The broker's own failures, by kind and, for a timeout, by the tool it ran:
 # work it took on and could not carry out
@@ -1844,7 +1881,8 @@ LABEL_OTHER = "other"
 # The outcomes the version-control counter distinguishes, in the exec route's
 # words: success (the forge answered), error (the forge or git failed, or the
 # request could not be read), blocked (refused at the route: an unknown verb,
-# a repository this install does not manage), busy (no command slot for the
+# a repository this install does not manage, a `proposal-listing` on an
+# install that has the listing off), busy (no command slot for the
 # wait) and abandoned (the caller hung up before the answer).
 VCS_STATUSES = frozenset({TOOL_STATUS_SUCCESS, TOOL_STATUS_ERROR, TOOL_STATUS_BLOCKED, TOOL_STATUS_BUSY, TOOL_STATUS_ABANDONED})
 # `subcommand` when the argv names the tool and nothing after it.
@@ -1903,7 +1941,9 @@ TOOL_EXECUTION_AUDIT_EVENT = "tool_execution_audit"
 # says the read was forwarded, and the upstream's HTTP status is beside it.
 # The version-control route, the MCP relay, the audit-report store and the
 # schedule tool's route use them too, each for its own outcomes
-# (VCS_AUDIT_STATUSES, `audit_report_audit_status`, SCHEDULE_AUDIT_REFUSAL_RULES).
+# (VCS_AUDIT_STATUSES, `audit_report_audit_status`, SCHEDULE_AUDIT_REFUSAL_RULES),
+# and the refusal line of a task credential's route list is `blocked`
+# (ROUTE_POLICY_AUDIT_TOOL).
 AUDIT_STATUS_STARTED = "started"
 AUDIT_STATUS_COMPLETED = "completed"
 AUDIT_STATUS_BLOCKED = "blocked"
@@ -1932,15 +1972,22 @@ AUDIT_STATUS_BUSY = "busy"
 # started, the trigger's name and its origin. Each value is a claim of the
 # caller's verified task credential, never a value of the request. The exec
 # route, the Cloud API relay, the version-control route, the MCP relay, the
-# audit-report store and the schedule tool's route write them. A caller with
-# no task gets none: one with no credential, and one whose credential is
-# claims-only, which ProfileTaskGate.admit admits as no task.
+# audit-report store, the schedule tool's route and the findings read routes
+# write them, and so does the refusal line of a task credential's route list.
+# A caller with no task gets none: one with no credential, and one whose
+# credential is claims-only, which ProfileTaskGate.admit admits as no task.
 TASK_AUDIT_TASK_KEY = "task"
 TASK_AUDIT_CREDENTIAL_ID_KEY = "jti"
 TASK_AUDIT_PROFILE_KEY = "profile"
 TASK_AUDIT_TIER_KEY = "tier"
 TASK_AUDIT_TRIGGER_KEY = "trigger"
 TASK_AUDIT_TRIGGER_ORIGIN_KEY = "triggerOrigin"
+# The end of the line of a request that stalled before its response
+# (`_log_socket_timeout`), for a caller with a verified task: the
+# task, under the name it has in an audit record. A log line, and no record.
+# The task is the last word of the line; the request line before it is caller
+# text.
+STALLED_REQUEST_TASK_SUFFIX = f" {TASK_AUDIT_TASK_KEY}=%s"
 # The version-control route's audit vocabulary: one record for each request,
 # written after the dispatch answered. The tool is one fixed word, the
 # subcommand is the verb's label (`_vcs_verb_label`), and the status is the
@@ -1974,6 +2021,11 @@ SCHEDULE_AUDIT_TOOL = "schedule"
 SCHEDULE_AUDIT_REFUSAL_RULES = frozenset(
     {schedule_tool.RULE_NOT_AVAILABLE, schedule_tool.RULE_TOOL, schedule_tool.RULE_METHOD, schedule_tool.RULE_UNREADABLE}
 )
+# The audit vocabulary of a request that the route list of a verified task
+# credential refuses (`_admit_task`): the tool is one fixed word, and the
+# subcommand is LABEL_OTHER, since the request reaches no route. The record is
+# `blocked` and names the rule of the list.
+ROUTE_POLICY_AUDIT_TOOL = "route-policy"
 # The broker's record of a profile task's version-control write: one log line
 # for each write verb of PROFILE_PERMIT_GATED_VCS_VERBS that succeeds, with these
 # fields in its `audit` mapping (`profile_write_record`). It is a log line and
@@ -3475,7 +3527,9 @@ def vcs_snapshot_is_managed_only(role: str, verb: str) -> bool:
     for two roles: it refuses a ``snapshot`` whose source is outside the host
     table, and it sends the rest on the resolve path, where the project gate
     answers for a project repository (``project_read_refusal``) and the
-    managed list for each other one. The two roles are the curator, whose
+    managed list for each other one. It also hands the verb the roles that
+    it admits the caller for (``_held_snapshot_roles``), and the verb holds
+    its own role read to them. The two roles are the curator, whose
     rule this is, and the profile role. The answer is no for each other role,
     and for each other verb whatever the role, so a role-selected verb that is
     added later is not held by this answer. ``_validate_role_vcs_verbs`` asks
@@ -3953,8 +4007,8 @@ def findings_queue_write_canary_refusal(trigger: Any) -> str | None:
     passes a trigger that binds none); and a row for the stream in the table
     of streams that names the verb.
 
-    Nothing calls this yet. The broker has no route to the findings queue; the
-    change that adds the write route asks this ahead of the table of streams.
+    Nothing calls this yet. The broker has no write route to the findings queue;
+    the change that adds the write route asks this ahead of the table of streams.
     """
     name = getattr(trigger, "name", None)
     bound = getattr(trigger, "stream", "")
@@ -4370,13 +4424,26 @@ def session_kubectl_flag_refusal(role: str, argv: list[str]) -> str | None:
 # other names because ROUTE_ROLES spells it.
 AUDIT_REPORTS_PREFIX = "/v1/audit-reports"
 
+# The findings read routes (docs/designs/platform-as-profile-state-homes.md,
+# "How the broker holds a read"): the list route is this path exactly, and the
+# three other read routes are below it. Here because ROUTE_ROLES spells it.
+FINDINGS_PREFIX = "/v1/findings"
+
+
+def is_findings_path(path: str) -> bool:
+    """Whether the path part of ``path`` (the text in front of a query) is FINDINGS_PREFIX or below it."""
+    part = path.split("?", 1)[0]
+    return part == FINDINGS_PREFIX or part.startswith(FINDINGS_PREFIX + "/")
+
 
 # Which role each route demands. Checked by prefix, so the trailing slash on
 # the three families is load-bearing: without it "/v1/chatter" would match
-# "/v1/chat" and inherit its rule. AUDIT_REPORTS_PREFIX is the one entry with
-# neither a trailing slash nor an exact path: it names the stream list itself
-# and every path below it, so it matches on equality or on the prefix plus "/"
-# (_route_matches), and "/v1/audit-reportsx" is not one of its routes.
+# "/v1/chat" and inherit its rule. AUDIT_REPORTS_PREFIX is one of the two
+# entries with neither a trailing slash nor an exact path: it names the stream
+# list itself and every path below it, so it matches on equality or on the
+# prefix plus "/" (_route_matches), and "/v1/audit-reportsx" is not one of its
+# routes. FINDINGS_PREFIX is the other, matched the same way on the path part
+# of a request.
 #
 # A route absent from this table is reachable by any authenticated caller.
 # That is the right default for the two that are: /healthz, which the readiness
@@ -4441,8 +4508,9 @@ ROUTE_ROLES: tuple[tuple[str, tuple[str, ...]], ...] = (
     # here and falls back to four (broker_admission.sweep_width).
     (ADMISSION_PATH, (CALLER_ROLE_SHELL,)),
     # The profile role reaches this route, the MCP relay's profile set, the
-    # version-control routes (#4458), the audit-report store and the Cloud API
-    # relay's profile set: the watcher and Pub/Sub routes stay closed to it.
+    # version-control routes (#4458), the audit-report store, the findings
+    # read routes and the Cloud API relay's profile set: the watcher and
+    # Pub/Sub routes stay closed to it.
     # The scope role reaches it alone too (scope_policy).
     ("/v1/exec", (CALLER_ROLE_SHELL, CALLER_ROLE_SESSION, CALLER_ROLE_PROFILE, CALLER_ROLE_SCOPE)),
     # The feedback form verb: the sandbox's one way to file a report about
@@ -4483,6 +4551,12 @@ ROUTE_ROLES: tuple[tuple[str, tuple[str, ...]], ...] = (
     # itself, matched whole or with "/" after it (_route_matches), and the
     # handler answers 404 to anything REPORT_CREDENTIAL_ROUTES does not match.
     (AUDIT_REPORTS_PREFIX, (CALLER_ROLE_SHELL, CALLER_ROLE_PROFILE, CALLER_ROLE_A2A_REPORTS)),
+    # The findings read routes, relayed to the findings listener on the
+    # gateway pod. The profile role alone, and findings_read_permitted decides
+    # each read. No trailing slash: the list route is the prefix itself. The
+    # entry matches the path part of a request (_route_matches), so the list
+    # route with a query is under it too.
+    (FINDINGS_PREFIX, (CALLER_ROLE_PROFILE,)),
     # The watchers' Google calls: theirs alone. The Hermes container beside
     # them holds the chat token and cannot present this one.
     (watcher_policy.WATCHER_GCP_PREFIX, (CALLER_ROLE_WATCHER,)),
@@ -4640,12 +4714,16 @@ _validate_route_roles(ROUTE_ROLES)
 def _route_matches(path: str, prefix: str) -> bool:
     """Whether ``path`` is under the ROUTE_ROLES entry ``prefix``: a prefix match,
     except AUDIT_REPORTS_PREFIX, which matches itself and the paths below it,
-    and the schedule tool's route, which matches itself alone.
+    FINDINGS_PREFIX, which matches the same on the path part of a request (a
+    query is not read), and the schedule tool's route, which matches itself
+    alone.
 
     _validate_route_roles' shadowing check stays a plain prefix test: it is the
     stricter of the two, so an entry it passes is reachable under either."""
     if prefix == AUDIT_REPORTS_PREFIX:
         return path == prefix or path.startswith(prefix + "/")
+    if prefix == FINDINGS_PREFIX:
+        return is_findings_path(path)
     if prefix == schedule_tool.SCHEDULE_ROUTE:
         return schedule_tool.is_route(path)
     return path.startswith(prefix)
@@ -4788,7 +4866,9 @@ REPORT_STORE_KEY_SEGMENT = 4
 # refused on every route not listed here, by ``report_credential_permits``,
 # before any route runs; a route added to the broker later is refused to it
 # until it is added here by name. Matched whole against the raw request path:
-# no query string, no trailing slash, no extra segment.
+# no query string, no trailing slash, no extra segment. The findings read
+# routes are the one other list at the same gate (FINDINGS_READ_ROUTES, with
+# their own permit function).
 REPORT_CREDENTIAL_ROUTES: tuple[tuple[str, re.Pattern[str]], ...] = (
     # The streams the store holds, for report_status and report_query.
     ("GET", re.compile(AUDIT_REPORTS_PREFIX)),
@@ -5341,6 +5421,151 @@ def report_own_stream_read_refusal(
     return None
 
 
+# -- Who may read the findings queue ------------------------------------------
+#
+# docs/designs/platform-as-profile-state-homes.md, "How the broker holds a
+# read". The four read routes of the findings queue on FINDINGS_PREFIX, relayed
+# to the findings listener (findings_listener.py). They are a list of their
+# own with a permit function of their own, at the gate of a report credential
+# (_admit_task). No write route of the queue is here.
+
+# A publisher name, in the listener's segment form
+# (findings_listener.SEGMENT_RE): it has no "%" and no "/".
+_FINDINGS_PUBLISHER = r"[a-z0-9](?:[a-z0-9._-]{0,98}[a-z0-9])?"
+FINDINGS_LIST_ROUTE = FINDINGS_PREFIX
+FINDINGS_RANKED_ROUTE = f"{FINDINGS_PREFIX}/ranked"
+FINDINGS_ADDITIONS_ROUTE = f"{FINDINGS_PREFIX}/additions"
+FINDINGS_PUBLICATION_ROUTE = f"{FINDINGS_PREFIX}/publication"
+# Every (method, path) of a findings read, and nothing else. Matched whole
+# against the path part of a request: no trailing slash, no extra segment.
+FINDINGS_READ_ROUTES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("GET", re.compile(re.escape(FINDINGS_RANKED_ROUTE))),
+    ("GET", re.compile(re.escape(FINDINGS_LIST_ROUTE))),
+    ("GET", re.compile(re.escape(FINDINGS_ADDITIONS_ROUTE))),
+    ("GET", re.compile(f"{re.escape(FINDINGS_PUBLICATION_ROUTE)}/{_FINDINGS_PUBLISHER}")),
+)
+# The audit vocabulary of a findings read: the tool is one fixed word, and the
+# subcommand is the word of the read route, in the order of
+# FINDINGS_READ_ROUTES, else LABEL_OTHER (`findings_read_audit_subcommand`).
+# The status comes from the HTTP status of the answer, as for the audit-report
+# store (`audit_report_audit_status`).
+FINDINGS_AUDIT_TOOL = "findings"
+FINDINGS_AUDIT_SUBCOMMANDS = ("ranked", "list", "additions", "publication")
+# The query parameters that a read route takes, each at most one time: those
+# of the listener for the same route (findings_listener.ROUTES; a test holds
+# them equal). A route with no entry takes none.
+FINDINGS_READ_QUERY: Mapping[str, tuple[str, ...]] = types.MappingProxyType({
+    FINDINGS_LIST_ROUTE: ("cluster", "state", "severity", "limit", "project", "check_prefix"),
+    FINDINGS_ADDITIONS_ROUTE: ("day",),
+})
+# The listener's cap on a query (findings_listener.QUERY_MAX_BYTES).
+FINDINGS_QUERY_MAX_BYTES = 2048
+
+# Each condition of the full read has a rule of its own for the case that it
+# does not hold, so a 403 says which one.
+RULE_FINDINGS_ROLE = "findings.role"
+RULE_FINDINGS_NO_TASK = "findings.no-task-credential"
+# A task with a target has no full read, and nor has a task that holds no
+# report credential.
+RULE_FINDINGS_TASK_TARGET = "findings.task-target"
+RULE_FINDINGS_TRIGGER_ORIGIN = "findings.trigger-origin"
+# No stream, or a name that is not ``schedule/<stream>``.
+RULE_FINDINGS_TRIGGER_STREAM = "findings.trigger-stream"
+# A profile that the read allowlist does not name.
+RULE_FINDINGS_PROFILE = "findings.profile"
+# The read allowlist: the AgentProfiles whose built-in scheduled runs read the
+# findings queue, comma-separated. A setting of the install: in the design the
+# operator renders it and reserves the name; the operator's part is a separate
+# change. Unset or empty: no profile task reads findings.
+FINDINGS_READ_PROFILES_ENV = "CREDENTIAL_PROXY_FINDINGS_READ_PROFILES"
+# The longest DNS-1123 label, which a profile name is.
+FINDINGS_PROFILE_NAME_MAX = 63
+
+
+def findings_read_permits(method: str, path: str) -> bool:
+    """Whether this request is one of FINDINGS_READ_ROUTES. The path part is matched whole; the query is not read."""
+    part = path.split("?", 1)[0]
+    return any(method == allowed and pattern.fullmatch(part) for allowed, pattern in FINDINGS_READ_ROUTES)
+
+
+def findings_read_audit_subcommand(method: str, path: str) -> str:
+    """The subcommand label of a findings request's audit record: the word of its read route, else LABEL_OTHER.
+
+    A word of FINDINGS_AUDIT_SUBCOMMANDS, never a text of the path.
+    """
+    part = path.split("?", 1)[0]
+    for (allowed, pattern), word in zip(FINDINGS_READ_ROUTES, FINDINGS_AUDIT_SUBCOMMANDS):
+        if method == allowed and pattern.fullmatch(part):
+            return word
+    return LABEL_OTHER
+
+
+def findings_read_permitted(role: Any, task: Any, allowlist: frozenset[str]) -> str | None:
+    """The rule a findings read breaks, or None for the full read.
+
+    The full read, and no smaller read, when each of these holds:
+
+    - the caller has the profile role;
+    - its task holds a report credential (``task`` is the claims of the
+      credential, None for a caller with no task);
+    - the trigger has the origin builtin, a stream, and the name
+      ``schedule/<stream>``;
+    - the profile of the task is in ``allowlist`` (FINDINGS_READ_PROFILES_ENV).
+
+    A task with a target has no full read. An event trigger with a report
+    credential gets no read. A claim that cannot be read is refused, never
+    defaulted. No I/O.
+    """
+    if role != CALLER_ROLE_PROFILE:
+        return RULE_FINDINGS_ROLE
+    if task is None:
+        return RULE_FINDINGS_NO_TASK
+    # Claims with no ``target`` field are not claims with no target.
+    if getattr(task, "report_only", False) is not True or getattr(task, "target", True) is not None:
+        return RULE_FINDINGS_TASK_TARGET
+    trigger = getattr(task, "trigger", None)
+    if trigger is None or getattr(trigger, "origin", None) != REPORT_TRIGGER_ORIGIN:
+        return RULE_FINDINGS_TRIGGER_ORIGIN
+    stream = getattr(trigger, "stream", None)
+    if (
+        not isinstance(stream, str)
+        or not stream
+        or getattr(trigger, "name", None) != f"{REPORT_TRIGGER_SCHEDULE_SOURCE}/{stream}"
+    ):
+        return RULE_FINDINGS_TRIGGER_STREAM
+    if not _report_profile_permitted(getattr(task, "profile", None), allowlist):
+        return RULE_FINDINGS_PROFILE
+    return None
+
+
+def findings_read_target(path: str) -> str | None:
+    """The path and query to relay for a request that findings_read_permits admits, or None.
+
+    None for a query that holds a parameter that the route does not take, or
+    a parameter two times, and for a query over the listener's cap, as it
+    came or as it is built again. The query is built again from the
+    parameters of the route, as the listener does
+    (findings_listener.admitted_query).
+    """
+    part, _, raw_query = path.partition("?")
+    if not raw_query:
+        return part
+    if len(raw_query) > FINDINGS_QUERY_MAX_BYTES or not raw_query.isascii():
+        return None
+    try:
+        pairs = urllib.parse.parse_qsl(raw_query, keep_blank_values=True, strict_parsing=True)
+    except ValueError:
+        return None
+    names = [name for name, _ in pairs]
+    if len(set(names)) != len(names) or not set(names) <= set(FINDINGS_READ_QUERY.get(part, ())):
+        return None
+    query = urllib.parse.urlencode(pairs)
+    # The listener measures its cap on the query that it gets.
+    if len(query) > FINDINGS_QUERY_MAX_BYTES:
+        return None
+    return part + "?" + query
+
+
 def report_write_permitted(
     role: Any,
     profile: Any,
@@ -5794,6 +6019,296 @@ def report_store_from_env(role: str) -> ReportStoreRelay | None:
     return relay
 
 
+def findings_read_profiles_from_env() -> frozenset[str]:
+    """FINDINGS_READ_PROFILES_ENV's profiles, parsed as the report list is: a name that is not a DNS-1123 label is dropped."""
+    names = set()
+    for raw in os.environ.get(FINDINGS_READ_PROFILES_ENV, "").split(","):
+        name = raw.strip()
+        if not name:
+            continue
+        if not re.fullmatch(_REPORT_AUDIT_ID, name) or len(name) > FINDINGS_PROFILE_NAME_MAX:
+            LOGGER.warning(
+                "ignoring a findings read profile that is not a DNS-1123 label env=%s", FINDINGS_READ_PROFILES_ENV
+            )
+            continue
+        names.add(name)
+    return frozenset(names)
+
+
+# -- The findings relay --------------------------------------------------------
+#
+# The broker's client for the findings listener, with three rules
+# (docs/designs/platform-as-profile-state-homes.md, "How the broker holds a
+# read"). When one of the three does not hold, the relay is not configured and
+# sends nothing.
+#
+# 1. The path of the token file is this constant. No environment name gives it.
+FINDINGS_LISTENER_TOKEN_FILE = "/var/run/secrets/kubeagents/findings-listener/token"  # noqa: S105 - a path
+# 2. The relay sends only a token of this audience (findings_listener.AUDIENCE).
+FINDINGS_LISTENER_AUDIENCE = "kubeagents-findings-listener"
+# 3. The address has one form: a Service in the namespace of the install, on
+#    the listener's port (findings_listener.LISTEN_PORT). In the design the
+#    operator renders the address of the listener's Service under this name
+#    and reserves the name; the operator's part is a separate change.
+FINDINGS_LISTENER_URL_ENV = "FINDINGS_LISTENER_URL"
+FINDINGS_LISTENER_PORT = 8701
+_FINDINGS_DNS_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+FINDINGS_LISTENER_URL_RE = re.compile(
+    rf"http://(?P<host>{_FINDINGS_DNS_LABEL}\.(?P<namespace>{_FINDINGS_DNS_LABEL})\.svc):{FINDINGS_LISTENER_PORT}"
+)
+# The namespace of the broker's own pod, which is the namespace of the
+# install: the file of the pod's ServiceAccount volume.
+BROKER_NAMESPACE_FILE = "/var/run/secrets/kubernetes.io/serviceaccount/namespace"
+# The three parts of a JSON Web Token; the claims are the second.
+JWT_PART_COUNT = 3
+JWT_CLAIMS_PART = 1
+JWT_AUDIENCE_CLAIM = "aud"
+BASE64_QUANTUM = 4
+# The lowest and the highest character of a token: printable ASCII, no space.
+TOKEN_CHAR_MIN = 0x21
+TOKEN_CHAR_MAX = 0x7E
+# More than a projected ServiceAccount token has; a longer file holds no token.
+FINDINGS_LISTENER_TOKEN_MAX_CHARS = 16384
+# One list answer is at most the listener's cap (findings_listener.ANSWER_MAX_BYTES).
+FINDINGS_ANSWER_MAX_BYTES = 8 << 20
+FINDINGS_RELAY_READ_CHUNK_BYTES = 65536
+# Longer than the listener's own forward (findings_listener.FORWARD_TIMEOUT_SECONDS),
+# so that its answer for a Session KV that does not answer comes back.
+FINDINGS_RELAY_TIMEOUT_SECONDS = 20.0
+# The whole relay, connect to last byte.
+FINDINGS_RELAY_DEADLINE_SECONDS = 25.0
+# The first number above the HTTP status codes.
+FINDINGS_RELAY_STATUS_END = 600
+# What the broker answers for a findings read that is not relayed, or whose
+# relay failed. Nothing of the listener's answer is in them.
+FINDINGS_READ_REFUSED_MESSAGE = "This caller may not read the findings queue."
+FINDINGS_QUERY_REFUSED_CODE = "FINDINGS_QUERY_REFUSED"
+FINDINGS_QUERY_REFUSED_MESSAGE = "a query parameter that this findings route does not take, or one twice"
+FINDINGS_LISTENER_UNCONFIGURED_CODE = "FINDINGS_LISTENER_UNCONFIGURED"
+FINDINGS_LISTENER_UNCONFIGURED_MESSAGE = "the findings listener is not configured on this broker"
+FINDINGS_LISTENER_TIMEOUT_CODE = "FINDINGS_LISTENER_TIMEOUT"
+FINDINGS_LISTENER_TIMEOUT_MESSAGE = "the findings listener did not answer in time"
+FINDINGS_LISTENER_FAILED_CODE = "FINDINGS_LISTENER_FAILED"
+FINDINGS_LISTENER_FAILED_MESSAGE = "the findings listener failed"
+# The lines of a findings read: the outcome on the route's line, and the count
+# of redacted shapes. Never the token or a body.
+FINDINGS_READ_LOG = "findings-read %s path=%s principal=%s status=%d outcome=%s"
+FINDINGS_READ_REDACTED_LOG = "findings read redacted shapes=%d"
+FINDINGS_READ_UNREADABLE_LOG = "findings answer unreadable type=%s"
+FINDINGS_RELAY_NOT_CONFIGURED_LOG = "the findings relay is not configured: %s"
+FINDINGS_LISTENER_TIMED_OUT_LOG = "the findings listener timed out: %s"
+FINDINGS_LISTENER_FAILED_LOG = "the findings listener failed: %s"
+# The outcome word on the route's line, for each answer that is not a refusal
+# of the rule (that line carries the rule id).
+FINDINGS_OUTCOME_NO_ROUTE = "no-such-route"
+FINDINGS_OUTCOME_QUERY_REFUSED = "query-refused"
+FINDINGS_OUTCOME_NOT_CONFIGURED = "relay-not-configured"
+FINDINGS_OUTCOME_TIMED_OUT = "listener-timed-out"
+FINDINGS_OUTCOME_FAILED = "listener-failed"
+FINDINGS_OUTCOME_UNREADABLE = "unreadable"
+FINDINGS_OUTCOME_RELAYED = "relayed"
+# The one request of the relay: its method, and the two headers that it sends.
+FINDINGS_RELAY_METHOD = "GET"
+FINDINGS_RELAY_AUTHORIZATION_HEADER = "Authorization"
+FINDINGS_RELAY_AUTHORIZATION_VALUE = "Bearer {token}"
+FINDINGS_RELAY_ACCEPT_HEADER = "Accept"
+
+
+class FindingsRelayNotConfigured(Exception):
+    """One of the three rules of the relay does not hold; nothing was sent."""
+
+
+class FindingsRelayTimeout(Exception):
+    """The listener did not answer in time."""
+
+
+class FindingsRelayFault(Exception):
+    """The listener did not answer, refused the broker's token, answered a redirect or no HTTP status, or answered over the size cap."""
+
+
+def token_audiences(token: str) -> tuple[str, ...] | None:
+    """The audiences that a JSON Web Token names, or None for a token that cannot be read.
+
+    Read from the claims with no check of the signature: this tells the relay
+    which service a token is for, and it authenticates nothing.
+    """
+    parts = token.split(".")
+    if len(parts) != JWT_PART_COUNT:
+        return None
+    encoded = parts[JWT_CLAIMS_PART]
+    try:
+        claims = json.loads(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % BASE64_QUANTUM)))
+    except (ValueError, RecursionError):
+        return None
+    audience = claims.get(JWT_AUDIENCE_CLAIM) if isinstance(claims, dict) else None
+    if isinstance(audience, str):
+        return (audience,)
+    if isinstance(audience, list) and all(isinstance(name, str) for name in audience):
+        return tuple(audience)
+    return None
+
+
+def findings_listener_address(url: str, namespace: str) -> tuple[str, int] | None:
+    """The (host, port) of ``url`` when it has the one form of the listener's address, else None.
+
+    The form is ``http://<service>.<namespace>.svc:8701`` and nothing else: no
+    path, no query, no user. ``namespace`` is the namespace of the broker's
+    own pod; a URL in another namespace does not have the form.
+    """
+    match = FINDINGS_LISTENER_URL_RE.fullmatch(url)
+    if match is None or not namespace or match.group("namespace") != namespace:
+        return None
+    return match.group("host"), FINDINGS_LISTENER_PORT
+
+
+def broker_namespace() -> str:
+    """The namespace of the broker's own pod (BROKER_NAMESPACE_FILE), or "" when the file cannot be read."""
+    try:
+        with open(BROKER_NAMESPACE_FILE, encoding="utf-8") as handle:
+            return handle.read().strip()
+    except (OSError, UnicodeDecodeError):
+        return ""
+
+
+@dataclass(frozen=True)
+class FindingsRelay:
+    """The broker's client for the findings listener (findings_listener.py).
+
+    It presents the broker's projected token for the listener, read from
+    ``token_file`` on every call and never kept. The token and the answers are
+    never logged. ``token_file`` is a field for the tests: the broker builds
+    the relay with its default (findings_relay_from_env).
+    """
+
+    host: str
+    port: int
+    token_file: str = FINDINGS_LISTENER_TOKEN_FILE
+    timeout: float = FINDINGS_RELAY_TIMEOUT_SECONDS
+    deadline: float = FINDINGS_RELAY_DEADLINE_SECONDS
+
+    def _token(self) -> str:
+        """The token to send: a token of the listener's audience and no other, or FindingsRelayNotConfigured."""
+        try:
+            with open(self.token_file, encoding="utf-8") as handle:
+                text = handle.read(FINDINGS_LISTENER_TOKEN_MAX_CHARS + 1)
+        except (OSError, UnicodeDecodeError) as exc:
+            raise FindingsRelayNotConfigured(f"the token for the listener could not be read ({type(exc).__name__})") from None
+        # One token of printable characters and nothing else: a file with a
+        # second line, a space or a control character holds no token to send.
+        # The cap is on what the file holds, before the blanks at its ends go:
+        # under the cap the whole file is read, so no line stays unseen.
+        token = text.strip()
+        if (
+            not token
+            or len(text) > FINDINGS_LISTENER_TOKEN_MAX_CHARS
+            or any(ord(ch) < TOKEN_CHAR_MIN or ord(ch) > TOKEN_CHAR_MAX for ch in token)
+        ):
+            raise FindingsRelayNotConfigured("the token file for the listener holds no token")
+        if token_audiences(token) != (FINDINGS_LISTENER_AUDIENCE,):
+            raise FindingsRelayNotConfigured("the token at the listener's token path is not a token of the listener's audience")
+        return token
+
+    def read(self, target: str) -> tuple[int, bytes]:
+        """Send one GET on and return the listener's (status, body).
+
+        The headers are built here, so nothing of the caller's request reaches
+        the listener but ``target`` (findings_read_target).
+
+        Raises FindingsRelayNotConfigured when the token is not one to send;
+        FindingsRelayTimeout when a read times out or the whole exchange
+        outlasts ``deadline``; and FindingsRelayFault on a connection error,
+        an answer over FINDINGS_ANSWER_MAX_BYTES, an answer that ends before
+        its length, a redirect, a status outside 200 to 599, or a 401 or 403:
+        the last two are the listener refusing the broker, not the caller.
+        """
+        token = self._token()
+        headers = {
+            FINDINGS_RELAY_AUTHORIZATION_HEADER: FINDINGS_RELAY_AUTHORIZATION_VALUE.format(token=token),
+            FINDINGS_RELAY_ACCEPT_HEADER: API_RELAY_ACCEPT,
+        }
+        connection = http.client.HTTPConnection(self.host, self.port, timeout=min(self.timeout, self.deadline))
+        expired = threading.Event()
+        # The socket of the request. For an answer that ends with the
+        # connection, the connection object gives its socket to the response
+        # and holds none, so the timer keeps the socket here.
+        sent_on: list[socket.socket] = []
+
+        def expire() -> None:
+            expired.set()
+            sock = connection.sock or (sent_on[0] if sent_on else None)
+            if sock is not None:
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+        timer = threading.Timer(self.deadline, expire)
+        timer.daemon = True
+        timer.start()
+        payload = bytearray()
+        try:
+            connection.request(FINDINGS_RELAY_METHOD, target, headers=headers)
+            if connection.sock is not None:
+                sent_on.append(connection.sock)
+            response = connection.getresponse()
+            status = response.status
+            while len(payload) <= FINDINGS_ANSWER_MAX_BYTES:
+                chunk = response.read1(FINDINGS_RELAY_READ_CHUNK_BYTES)
+                if not chunk:
+                    break
+                payload += chunk
+            # The bytes that the listener's Content-Length still owes.
+            owed = response.length
+        except TimeoutError:
+            raise FindingsRelayTimeout("a read from the listener timed out") from None
+        except (OSError, http.client.HTTPException) as exc:
+            if expired.is_set():
+                raise FindingsRelayTimeout(f"the listener did not answer within {self.deadline:g}s") from None
+            raise FindingsRelayFault(f"the listener did not answer ({type(exc).__name__})") from None
+        finally:
+            timer.cancel()
+            connection.close()
+        if expired.is_set():
+            # The shutdown can end a read as a clean end of file: never pass a
+            # body cut short by the deadline on as the listener's answer.
+            raise FindingsRelayTimeout(f"the listener did not answer within {self.deadline:g}s")
+        if len(payload) > FINDINGS_ANSWER_MAX_BYTES:
+            raise FindingsRelayFault("the listener's answer is over the size cap")
+        if owed:
+            # A body that ends before its length is no answer to pass on.
+            raise FindingsRelayFault("the listener's answer ended before its length")
+        if status in (HTTPStatus.UNAUTHORIZED, HTTPStatus.FORBIDDEN):
+            raise FindingsRelayFault(f"the listener refused the broker's token (status {status})")
+        if not HTTPStatus.OK <= status < FINDINGS_RELAY_STATUS_END or (
+            HTTPStatus.MULTIPLE_CHOICES <= status < HTTPStatus.BAD_REQUEST
+        ):
+            # The listener answers no redirect and no status outside 200 to 599.
+            raise FindingsRelayFault(f"the listener answered status {status}")
+        return status, bytes(payload)
+
+
+def findings_relay_from_env(role: str) -> FindingsRelay | None:
+    """The findings relay that the environment configures, or None.
+
+    None on an exec pod, with no address, and with an address that does not
+    have the one form (findings_listener_address). The environment gives the
+    address and nothing else: the token path is FINDINGS_LISTENER_TOKEN_FILE.
+    """
+    if role == EXEC_ROLE:
+        return None
+    url = os.environ.get(FINDINGS_LISTENER_URL_ENV, "").strip()
+    if not url:
+        return None
+    address = findings_listener_address(url, broker_namespace())
+    if address is None:
+        LOGGER.warning(
+            "the findings relay is not configured: %s does not have the one form of the listener's address",
+            FINDINGS_LISTENER_URL_ENV,
+        )
+        return None
+    return FindingsRelay(*address)
+
+
 def is_audit_report_path(path: str) -> bool:
     """Whether ``path`` is the store's: the stream list, or anything below it."""
     return path == AUDIT_REPORTS_PREFIX or path.startswith(AUDIT_REPORTS_PREFIX + "/")
@@ -6104,7 +6619,8 @@ def repository_role(repository: str, forge: providers.Forge | None = None) -> st
     project_read_refusal, whatever else lists it. Then managed wins. A repository in both lists is one the install writes to, and
     the write path must see it exactly as it would without the second entry.
     Consulted by the vcs `snapshot` verb to decide what credential a clone
-    gets, and by nothing that gates a write:
+    gets (and, for a caller that the dispatch holds the verb for, whether
+    the verb serves the repository), and by nothing that gates a write:
     `repository_is_managed` stays the only question `commit`, `push`, the API
     routes and the refresh route ask, and `ROLE_CONTEXT` is not an answer any
     of them accepts.
@@ -8923,7 +9439,8 @@ TASK_CREDENTIAL_MAX_LIFETIME_ENV = "A2A_TASK_CREDENTIAL_MAX_LIFETIME"
 # the log read rule (withhold_own_logs), except a local-only-shaped
 # command the read-only policy refuses, which carries a denylist or policy rule.
 RULE_TASK_CREDENTIAL = "caller.task-credential"
-# A report credential on a route outside REPORT_CREDENTIAL_ROUTES.
+# A report credential on a route outside REPORT_CREDENTIAL_ROUTES and
+# FINDINGS_READ_ROUTES.
 RULE_REPORT_CREDENTIAL_ROUTE = "caller.report-credential-route"
 # A repository-read credential on a route outside REPO_READ_CREDENTIAL_ROUTES.
 RULE_REPO_READ_CREDENTIAL_ROUTE = "caller.repo-read-credential-route"
@@ -8998,7 +9515,8 @@ class ProfileTaskGate:
         GKE context could name. A project target (#6667) is admitted with a
         ``task_confinement.ProjectTarget``. A report
         credential (no target, ``report_only``) is admitted with no
-        ``task_target``; the handler holds it to REPORT_CREDENTIAL_ROUTES. A
+        ``task_target``; the handler holds it to REPORT_CREDENTIAL_ROUTES and,
+        for a findings read, to FINDINGS_READ_ROUTES. A
         repository-read credential (no target, ``repo_read_only``, #8290) is
         admitted the same way, and the handler holds it to
         REPO_READ_CREDENTIAL_ROUTES. A credential whose target names a cluster
@@ -9981,7 +10499,7 @@ class AgentAPIProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             self._drain_request_body()
             self.send_error(HTTPStatus.FORBIDDEN)
             return
-        # The three refusals below cannot drain -- see _drain_request_body -- so a
+        # The four refusals below cannot drain -- see _drain_request_body -- so a
         # caller that sent a body may read the close before the response. They are
         # answers to a malformed or oversized request, where the framing is already
         # in doubt; the 401 above is the one a working client hits by holding the
@@ -9997,7 +10515,22 @@ class AgentAPIProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         if content_length < 0 or content_length > self.max_request_bytes:
             self.send_error(HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
             return
+        # The rule of the Cloud API relay's request parser for the length
+        # headers: each Content-Length value is a number, and the values are
+        # one number. No body is read for a request that has more than one.
+        try:
+            lengths = {int(value) for value in self.headers.get_all("Content-Length") or ["0"]}
+        except ValueError:
+            lengths = set()
+        if len(lengths) != 1:
+            self.send_error(HTTPStatus.BAD_REQUEST)
+            return
         body = self.rfile.read(content_length) if content_length else None
+        if body is not None and len(body) < content_length:
+            # The read ended before the announced length. The bytes that
+            # arrived are not parsed and not forwarded.
+            self.send_error(HTTPStatus.BAD_REQUEST)
+            return
         if body:
             refused, body_candidates = self._bridge_session_body_candidates(body)
             if refused:
@@ -10866,6 +11399,25 @@ class GoogleApiRelay:
             context=self._tls_context,
         )
 
+    def external_connection(self, entry: mcp_policy.McpServer) -> http.client.HTTPConnection:
+        """A fresh connection for an external entry of `mcp_policy`, with the connect bounded.
+
+        It goes through the proxy that the broker's environment names, or
+        direct with the address check of `mcp_external_transport`. It is the
+        seam a test replaces for an external host, as `connection` is for a
+        Google host.
+
+        This call raises `mcp_external_transport.ProxyRefused` (an `OSError`)
+        for a proxy value that the module does not use, and
+        `mcp_external_transport.NotExternalEntry` (a `ValueError`) for an
+        entry that is not external or has no host. A caller makes this call
+        before `fetch`, so it catches the two classes at this call.
+        `AddressRefused` comes later, from the connect inside `fetch`.
+        """
+        return mcp_external_transport.connection_for(
+            entry, os.environ, context=self._tls_context, timeout=API_RELAY_CONNECT_TIMEOUT_S
+        )
+
     @staticmethod
     def _remaining(deadline: float) -> float:
         remaining = deadline - time.monotonic()
@@ -10883,6 +11435,7 @@ class GoogleApiRelay:
         headers: tuple[tuple[str, str], ...] = (),
         max_bytes: int | None = None,
         deadline_s: float | None = None,
+        external_connection: http.client.HTTPConnection | None = None,
     ) -> ApiRelayResponse:
         """One `GET https://{host}{target}` on the broker's credential, or a POST with `body`.
 
@@ -10903,9 +11456,17 @@ class GoogleApiRelay:
         itself, with the extra headers it chose: the MCP relay's message, and
         the Cloud API relay's read with a body. A Cloud API `GET` passes
         neither, and its request is byte-for-byte what it was.
+
+        `external_connection` is the connection for an external entry of
+        `mcp_policy`, from the method of that name. The request then goes over
+        it and has no `Authorization` line: the caller passes "" for
+        `authorization`, and a value there raises `ValueError` before a
+        connect. The header with the key of the entry comes in `headers`.
         """
+        if external_connection is not None and authorization:
+            raise ValueError(API_RELAY_EXTERNAL_AUTHORIZATION_REFUSED)
         deadline = time.monotonic() + (API_RELAY_DEADLINE_S if deadline_s is None else deadline_s)
-        connection = self.connection(host)
+        connection = self.connection(host) if external_connection is None else external_connection
         try:
             try:
                 connection.connect()
@@ -10927,7 +11488,8 @@ class GoogleApiRelay:
             # header of its own. `Host` is added, because HTTP/1.1 requires it.
             method = API_RELAY_POST if body is not None else api_policy.API_READ_METHOD
             connection.putrequest(method, target, skip_accept_encoding=True)
-            connection.putheader("Authorization", authorization)
+            if external_connection is None:
+                connection.putheader("Authorization", authorization)
             connection.putheader("Accept", API_RELAY_ACCEPT)
             for name, value in headers:
                 connection.putheader(name, value)
@@ -13619,6 +14181,33 @@ FORGE_WRITE_TOKEN_REUSE_SECONDS = 30 * 60
 # so a long run-up (a wide managed-repository list, a Minty retry) would
 # otherwise push the one line that says what happened out of the log.
 FORGE_HELPER_LOG_DETAIL_CHARS = 1000
+
+# Which step of a mint failed, by the helper's exit code: no Google identity
+# token, no HTTP answer from the token minter, a 4xx answer from it. Read from
+# the exit code and never from the helper's text, which carries the minter's
+# answer. A timeout, a 5xx answer after the helper's retries and every other
+# exit code are FORGE_HELPER_FAILURE_UNKNOWN. The numbers are
+# `github_token_refresh.EXIT_NO_IDENTITY`, `EXIT_MINTER_UNREACHABLE` and
+# `EXIT_MINTER_REFUSED`, kept in step by test for FORGE_READ_ONLY_FLAG's
+# reason; the helper of another forge that ends with one of them gets its
+# class. The class is the field FORGE_HELPER_FAILURE_CLASS_KEY of the broker's
+# log line, whose message stays as its readers match it, and the attribute
+# `failure_class` of the exception; no response carries it.
+FORGE_HELPER_FAILURE_CLASSES = {
+    3: "no-identity",
+    4: "minter-unreachable",
+    5: "minter-refused",
+}
+FORGE_HELPER_FAILURE_UNKNOWN = "unknown"
+FORGE_HELPER_FAILURE_CLASS_KEY = "failure_class"
+
+# The flag with which the broker asks a helper for those exit codes, the first
+# argument of each run. A helper ends with them only when asked, so the status
+# of a run that the broker did not start (the shell sandbox, the gateway's
+# forward) stays as it was. `github_token_refresh.CLASS_EXIT_CODES_FLAG` is the
+# same string, kept in step by test for FORGE_READ_ONLY_FLAG's reason; the
+# helper of another forge takes the flag too.
+FORGE_CLASS_EXIT_CODES_FLAG = "--class-exit-codes"
 
 # What may be spliced into that filename. Closed, anchored and lowercase: a
 # provider name reaching a path is the one place a forge's own string could
@@ -17432,22 +18021,38 @@ class CommandExecutor:
         mint, one per clone, asks for no such line. Redacted before it is
         bounded, so a token cut in half by the slice is not what survives.
         `action` names the operation in the log line and the exception.
+
+        The helper is asked for its class exit codes
+        (FORGE_CLASS_EXIT_CODES_FLAG). A failure's class
+        (FORGE_HELPER_FAILURE_CLASSES) is a field of the log
+        line, beside a message that reads as before, and is on the exception
+        as `failure_class`, so the failure memo of `_refresh_under_lock` hands
+        it on with the failure. The exception's type and text are the same
+        for every class: both reach responses.
         """
         if not helper.is_file():
             raise RuntimeError(f"no credential refresh helper for {provider}")
-        result = self.execute_internal([str(helper), *arguments])
+        result = self.execute_internal([str(helper), FORGE_CLASS_EXIT_CODES_FLAG, *arguments])
         detail = redact_credentials(result.stderr.strip())[-FORGE_HELPER_LOG_DETAIL_CHARS:]
         if result.exit_code != 0:
+            failure_class = FORGE_HELPER_FAILURE_CLASSES.get(
+                result.exit_code, FORGE_HELPER_FAILURE_UNKNOWN
+            )
             LOGGER.warning(
                 "%s %s exited %d%s",
                 provider,
                 action,
                 result.exit_code,
                 f": {detail}" if detail else "",
+                extra={AUDIT_EXTRA_KEY: {FORGE_HELPER_FAILURE_CLASS_KEY: failure_class}},
             )
-            if result.timed_out:
-                raise TimeoutError(f"{action} timed out")
-            raise RuntimeError(f"{action} failed")
+            failure = (
+                TimeoutError(f"{action} timed out")
+                if result.timed_out
+                else RuntimeError(f"{action} failed")
+            )
+            failure.failure_class = failure_class
+            raise failure
         if log_success and detail:
             LOGGER.info("%s %s: %s", provider, action, detail)
         return result
@@ -18748,6 +19353,7 @@ def sweep_transport_for(
             max_bytes=executor.max_output_bytes,
             whoami_route=forge.whoami_route,
             whoami_graphql=forge.whoami_graphql,
+            graphql_url=getattr(forge, "graphql_url", ""),
             opener=opener,
             outer_deadline=executor.request_deadline,
             ca_file=forge.ca_file,
@@ -18789,16 +19395,16 @@ VCS_READINGS_ON_VALUES = frozenset({"", "on", "true", "1", "yes"})
 VCS_READINGS_JOB = "proposal readings sweep"
 VCS_READINGS_DEFAULT_ON = True
 VCS_PROPOSAL_LISTING_JOB = "shared proposal listing"
-VCS_PROPOSAL_LISTING_DEFAULT_ON = False
 VCS_JOB_STATE_ON = "on"
 VCS_JOB_STATE_OFF = "off"
 
 
-def _job_switch_on(env: str, job: str, default_on: bool) -> bool:
+def _job_switch_on(env: str, job: str, default_on: bool, quiet: bool = False) -> bool:
     """Whether the switch `env` has the background job `job` on.
 
     Off for a spelling in VCS_READINGS_OFF_VALUES and on for an "on" spelling.
-    Unset is `default_on`, and so is anything else, with a warning.
+    Unset is `default_on`, and so is anything else, with a warning unless
+    `quiet`, for a second reader of a switch its own job already warned on.
     """
     value = os.environ.get(env, "").strip().lower()
     if not value:
@@ -18807,6 +19413,8 @@ def _job_switch_on(env: str, job: str, default_on: bool) -> bool:
         return False
     if value in VCS_READINGS_ON_VALUES:
         return True
+    if quiet:
+        return default_on
     LOGGER.warning(
         "%s=%r is neither on nor off; the %s stays %s",
         env,
@@ -18817,9 +19425,9 @@ def _job_switch_on(env: str, job: str, default_on: bool) -> bool:
     return default_on
 
 
-def readings_sweep_enabled() -> bool:
+def readings_sweep_enabled(quiet: bool = False) -> bool:
     """Whether VCS_READINGS_ENV leaves the readings sweep on (the default)."""
-    return _job_switch_on(VCS_READINGS_ENV, VCS_READINGS_JOB, VCS_READINGS_DEFAULT_ON)
+    return _job_switch_on(VCS_READINGS_ENV, VCS_READINGS_JOB, VCS_READINGS_DEFAULT_ON, quiet)
 
 
 def start_readings_sweep(executor: CommandExecutor, broker) -> None:
@@ -18842,33 +19450,72 @@ def start_readings_sweep(executor: CommandExecutor, broker) -> None:
         metrics=CredentialProxyHandler.metrics,
         managed_repositories=sweep_repositories,
         app_credential=sweep_app_credential,
+        budget=getattr(broker, "forge_budget", None),
+        # Asked each sweep: None while the listing is off.
+        proposal_listing=lambda: getattr(broker, "proposal_listings", None),
     )
     CredentialProxyHandler.readings_sweep = sweep
     sweep.start()
     LOGGER.info("proposal readings sweep started")
 
 
-# "on" in the broker's environment (or "true", "1", "yes": the spellings
-# VCS_READINGS_ENV takes) to keep the shared proposal listing
-# (spec.deployment.env). It is off unless set: its refresh lists every managed
-# repository each interval, and no job reads the listing yet, so an install
-# would spend forge quota on it for nothing. Off, the broker starts no refresh,
-# makes no forge or identity call for the listing, and refuses
-# `proposal-listing` saying so. Unset or an "off" spelling leaves it off, and
-# so does anything else, with a warning.
+# Whether the broker keeps the shared proposal listing (spec.deployment.env).
+# "off" (or "false", "0", "no": the spellings VCS_READINGS_ENV takes) keeps
+# none and an "on" spelling keeps one. Unset, and for anything else with a
+# warning, it follows its readers (`proposal_listing_default_on`): on where one
+# runs, off otherwise, so an install where nothing reads it lists nothing. The
+# readers are the readings sweep, whose step 1 takes its signal from the
+# listing, and the incident count (session_kv_server.py; the watcher's notice
+# reports on that count), which runs with the opt-in
+# VCS_PROPOSAL_LISTING_OPT_IN_ENV and a pull request limit in
+# VCS_PROPOSAL_LISTING_LIMIT_ENV. Off, the broker starts no refresh, makes no
+# forge or identity call for the listing, and refuses `proposal-listing` saying
+# so; an incident count then comes back unknown, and the readings sweep lists
+# every managed repository each pass and names no job.
 VCS_PROPOSAL_LISTING_ENV = "CREDENTIAL_PROXY_VCS_PROPOSAL_LISTING"
+# The incident count's two variables (INCIDENT_TRIAGE_OPEN_PR_ENV, whose on
+# value is INCIDENT_TRIAGE_OPEN_PR_ON, and INCIDENT_TRIAGE_MAX_OPEN_PR_ENV in
+# session_kv_server.py). They are set in spec.deployment.env, which the
+# operator also hands the broker, a literal value only, as it hands the
+# agent. The opt-in is on for "true" and nothing
+# else; a whole number above 0 is a limit, and unset, 0, negative or not a
+# number is none, as the session server reads them.
+VCS_PROPOSAL_LISTING_OPT_IN_ENV = "INCIDENT_TRIAGE_OPEN_PULL_REQUEST"
+VCS_PROPOSAL_LISTING_OPT_IN_ON = "true"
+VCS_PROPOSAL_LISTING_LIMIT_ENV = "INCIDENT_TRIAGE_MAX_OPEN_PULL_REQUESTS"
+# What the broker logs once at start when the switch keeps no listing while the
+# readings sweep, which reads it, runs.
+VCS_PROPOSAL_LISTING_OFF_BESIDE_SWEEP = (
+    "%s keeps no shared proposal listing while the proposal readings sweep runs: the sweep lists every "
+    "managed repository each pass and names no job to the forge-call budget"
+)
+
+
+def incident_count_runs() -> bool:
+    """Whether the incident count, which counts from the listing, runs: the opt-in on and a limit above 0."""
+    if os.environ.get(VCS_PROPOSAL_LISTING_OPT_IN_ENV, "").strip().lower() != VCS_PROPOSAL_LISTING_OPT_IN_ON:
+        return False
+    try:
+        return int(os.environ.get(VCS_PROPOSAL_LISTING_LIMIT_ENV, "").strip() or 0) > 0
+    except ValueError:
+        return False
+
+
+def proposal_listing_default_on() -> bool:
+    """Whether a job that reads the shared listing runs: the readings sweep, whose step 1 takes its signal from it, or the incident count."""
+    return readings_sweep_enabled(quiet=True) or incident_count_runs()
 
 
 def proposal_listing_enabled() -> bool:
-    """Whether VCS_PROPOSAL_LISTING_ENV turns the shared proposal listing on (off is the default)."""
-    return _job_switch_on(VCS_PROPOSAL_LISTING_ENV, VCS_PROPOSAL_LISTING_JOB, VCS_PROPOSAL_LISTING_DEFAULT_ON)
+    """Whether the broker keeps the shared proposal listing: VCS_PROPOSAL_LISTING_ENV, or its readers when unset."""
+    return _job_switch_on(VCS_PROPOSAL_LISTING_ENV, VCS_PROPOSAL_LISTING_JOB, proposal_listing_default_on())
 
 
 def start_proposal_listing(executor: CommandExecutor, broker) -> None:
     """Start the refresh of the shared proposal listing beside the listeners.
 
-    In the roles that build the broker, when VCS_PROPOSAL_LISTING_ENV turns
-    it on. It reads what the readings sweep reads, through the same read
+    In the roles that build the broker, when `proposal_listing_enabled` says
+    so. It reads what the readings sweep reads, through the same read
     credential and the broker's forge-call budget: the managed list less
     `project_repos`, read again on each pass. The broker answers
     `proposal-listing` from it, and with it off refuses the verb by the
@@ -18876,7 +19523,11 @@ def start_proposal_listing(executor: CommandExecutor, broker) -> None:
     """
     if not proposal_listing_enabled():
         broker.proposal_listings_off = VCS_PROPOSAL_LISTING_ENV
-        LOGGER.info("proposal listing refresh off (set %s=%s to turn it on)", VCS_PROPOSAL_LISTING_ENV, VCS_JOB_STATE_ON)
+        if readings_sweep_enabled(quiet=True):
+            # Only the switch gets here: unset, the listing follows the sweep.
+            LOGGER.warning(VCS_PROPOSAL_LISTING_OFF_BESIDE_SWEEP, VCS_PROPOSAL_LISTING_ENV)
+        else:
+            LOGGER.info("proposal listing refresh off (%s)", VCS_PROPOSAL_LISTING_ENV)
         return
     listing = proposal_listing.ProposalListing(
         registry=broker.registry,
@@ -18891,6 +19542,17 @@ def start_proposal_listing(executor: CommandExecutor, broker) -> None:
     CredentialProxyHandler.proposal_listings = listing
     listing.start()
     LOGGER.info("proposal listing refresh started")
+
+
+def start_listing_then_sweep(executor: CommandExecutor, broker) -> None:
+    """Start the shared listing, then the readings sweep.
+
+    The listing first: the sweep reads it once at the start of each pass, and a
+    first pass that found none would keep no listing and list every repository
+    a second time.
+    """
+    start_proposal_listing(executor, broker)
+    start_readings_sweep(executor, broker)
 
 
 def warn_on_credential_reach(broker) -> None:
@@ -19080,7 +19742,9 @@ def _log_socket_timeout(handler: BaseHTTPRequestHandler, message: str, args: tup
     the response is cut, and the warning says so and names the request.
     Otherwise a request, or part of one, arrived and stalled
     before its response was on the wire; it went unanswered, and is a warning
-    naming it, with the bytes of it that arrived. requestline is the stdlib's
+    naming it, with the bytes of it that arrived, and with the task of a
+    caller with a verified task (task_audit_keys;
+    STALLED_REQUEST_TASK_SUFFIX). requestline is the stdlib's
     copy of the request line, caller text, sanitised as log_message sanitises
     it, and empty when the stall came inside the line: the credentialed
     handler clears it before each request line is read, since the stdlib
@@ -19100,11 +19764,13 @@ def _log_socket_timeout(handler: BaseHTTPRequestHandler, message: str, args: tup
             kind,
         )
     elif getattr(handler, "raw_requestline", b"") or received:
+        task = task_audit_keys(getattr(handler, "principal", None)).get(TASK_AUDIT_TASK_KEY, "")
         LOGGER.warning(
-            "request stalled before its response requestline=%s received_bytes=%d type=%s",
+            "request stalled before its response requestline=%s received_bytes=%d type=%s%s",
             *_sanitized_log_args((getattr(handler, "requestline", ""),)),
             received,
             kind,
+            STALLED_REQUEST_TASK_SUFFIX % task if task else "",
         )
     else:
         LOGGER.debug("connection closed idle type=%s", kind)
@@ -19748,14 +20414,14 @@ class ProxyMetrics:
         fresh = health if now - reported_at <= vcs_readings.VCS_READINGS_STALE_SECONDS else ()
         if fresh:
             lines += [
-                f"# HELP {vcs_readings.VCS_FORGE_CONNECTED_METRIC} Whether every managed repository on the provider's forges answered the last readings sweep (1) or one did not (0).",
+                f"# HELP {vcs_readings.VCS_FORGE_CONNECTED_METRIC} Whether the last check of every managed repository on the provider's forges got an answer (1) or one did not (0).",
                 f"# TYPE {vcs_readings.VCS_FORGE_CONNECTED_METRIC} gauge",
             ]
             for forge in fresh:
                 value = VCS_FORGE_CONNECTED if forge.connected else VCS_FORGE_NOT_CONNECTED
                 lines.append(f"{vcs_readings.VCS_FORGE_CONNECTED_METRIC}{{{labels(forge)}}} {value}")
             lines += [
-                f"# HELP {vcs_readings.VCS_FORGE_REPOSITORIES_METRIC} Managed repositories on the provider's forges by how the last readings sweep left each one's connection.",
+                f"# HELP {vcs_readings.VCS_FORGE_REPOSITORIES_METRIC} Managed repositories on the provider's forges by how the last check of each one left its connection: the readings sweep's own attempt, or the shared listing's refresh when that is the newer.",
                 f"# TYPE {vcs_readings.VCS_FORGE_REPOSITORIES_METRIC} gauge",
             ]
             for forge in fresh:
@@ -19766,7 +20432,7 @@ class ProxyMetrics:
                         f"{counts.get(state, 0)}"
                     )
         lines += [
-            f"# HELP {vcs_readings.VCS_FORGE_CHECKED_AGE_METRIC} Seconds since the readings sweep last attempted a managed repository of the provider; present from the first sweep on, however old.",
+            f"# HELP {vcs_readings.VCS_FORGE_CHECKED_AGE_METRIC} Seconds since a managed repository of the provider was last checked, by the readings sweep or by the shared listing's refresh; present from the first sweep on, however old.",
             f"# TYPE {vcs_readings.VCS_FORGE_CHECKED_AGE_METRIC} gauge",
         ]
         for forge in health:
@@ -19947,6 +20613,24 @@ class ProxyMetrics:
         oldest = listing.oldest_age()
         if oldest is not None:
             lines.append(f"{VCS_FORGE_PROPOSAL_LISTING_AGE_METRIC} {oldest:.3f}")
+        lines += [
+            f"# HELP {VCS_FORGE_PROPOSAL_LISTING_NONE_METRIC} Managed repositories that have no listing and that the broker would count at the open proposals it last knew there, by reason: the forge refused the repository as missing or not readable (not_found), or its refreshes keep failing and it was never listed or was last listed more than a day ago (failed_refreshes). Past the broker's bound each is unknown instead and is still counted here.",
+            f"# TYPE {VCS_FORGE_PROPOSAL_LISTING_NONE_METRIC} gauge",
+        ]
+        counted = listing.counted_none()
+        for reason in proposal_listing.NONE_REASONS:
+            lines.append(
+                f'{VCS_FORGE_PROPOSAL_LISTING_NONE_METRIC}{{{VCS_NONE_REASON_LABEL}="{reason}"}} {counted.get(reason, 0)}'
+            )
+        lines += [
+            f"# HELP {VCS_FORGE_PROPOSAL_LISTING_UNKNOWN_METRIC} Times proposal-listing answered a managed repository unknown, by reason: one for each repository in each answer, so a request for the whole list adds one per unknown repository. An incident whose count reads such an answer is posted with its count unknown. A refused request adds none.",
+            f"# TYPE {VCS_FORGE_PROPOSAL_LISTING_UNKNOWN_METRIC} counter",
+        ]
+        unknown = listing.unknown_answers()
+        for reason in proposal_listing.UNKNOWN_REASONS:
+            lines.append(
+                f'{VCS_FORGE_PROPOSAL_LISTING_UNKNOWN_METRIC}{{{VCS_NONE_REASON_LABEL}="{reason}"}} {unknown.get(reason, 0)}'
+            )
         return lines
 
     def render(self) -> str:
@@ -20976,6 +21660,14 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
     # stream; with it set, any other profile's builtin-scheduled task reaches
     # its own schedule's stream alone. Empty: no profile task reads or writes it.
     report_profiles: frozenset[str] = frozenset()
+    # The findings relay, set by serve() from FINDINGS_LISTENER_URL; None (no
+    # address, an address of another form, a test that has not set it) answers
+    # a permitted findings read 503. An exec pod has none either, and answers
+    # each findings path 404 ahead of this (exec_pod_serves).
+    findings_relay: FindingsRelay | None = None
+    # FINDINGS_READ_PROFILES_ENV, set by serve(): the profiles whose built-in
+    # scheduled runs read the findings queue. Empty: no profile task reads it.
+    findings_read_profiles: frozenset[str] = frozenset()
     # PLANNER_PROFILE_ENV, set by serve(): the one profile whose tasks read a
     # `project_repos` repository. Empty: none does.
     planner_profile: str = ""
@@ -21065,12 +21757,15 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         commands; one with a credential that fails is refused whole, so a
         stale or foreign credential is loud rather than quietly downgraded.
         The token is never logged; a bound one is, by jti, in ``caller``. A
-        report credential is admitted and then held to REPORT_CREDENTIAL_ROUTES:
+        report credential is admitted and then held to REPORT_CREDENTIAL_ROUTES
+        and, for a findings read, to FINDINGS_READ_ROUTES:
         anything else is answered 403 with ``caller.report-credential-route``.
         A repository-read credential likewise to REPO_READ_CREDENTIAL_ROUTES,
         with ``caller.repo-read-credential-route``, and a credential with a
         namespace target to NAMESPACE_CREDENTIAL_ROUTES, with
-        ``caller.namespace-credential-route``.
+        ``caller.namespace-credential-route``. The line of each of these three
+        refusals carries the tool-execution audit mapping with the rule and
+        the task keys of the credential (`_route_policy_audit`).
         """
         values = self.headers.get_all(TASK_CREDENTIAL_HEADER) or []
         try:
@@ -21107,16 +21802,19 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             )
             return False
         task = self.principal.task
-        if task is not None and getattr(task, "report_only", False) and not report_credential_permits(self.command, self.path) and not report_vcs_read_permits(task, self.command, self.path):
+        if task is not None and getattr(task, "report_only", False) and not report_credential_permits(self.command, self.path) and not report_vcs_read_permits(task, self.command, self.path) and not findings_read_permits(self.command, self.path):
             # Default deny (REPORT_CREDENTIAL_ROUTES): a credential with no
             # target never reaches a route that confines by one. A schedule
             # REPORT_VCS_READ_SCHEDULES lists also reaches the version-control
-            # read verbs (I-145).
+            # read verbs (I-145). A report credential also passes on a findings
+            # read route (FINDINGS_READ_ROUTES), where findings_read_permitted
+            # decides the read.
             LOGGER.warning(
                 "refused a report credential outside the audit-report routes method=%s path=%s principal=%s",
                 _sanitize_for_logging(self.command),
                 _sanitize_for_logging(self.path),
                 _sanitize_for_logging(self.principal.describe(), max_length=PRINCIPAL_LOG_LENGTH),
+                extra=self._route_policy_audit(RULE_REPORT_CREDENTIAL_ROUTE),
             )
             self._json(
                 HTTPStatus.FORBIDDEN,
@@ -21136,6 +21834,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 _sanitize_for_logging(self.command),
                 _sanitize_for_logging(self.path),
                 _sanitize_for_logging(self.principal.describe(), max_length=PRINCIPAL_LOG_LENGTH),
+                extra=self._route_policy_audit(RULE_REPO_READ_CREDENTIAL_ROUTE),
             )
             self._json(
                 HTTPStatus.FORBIDDEN,
@@ -21156,6 +21855,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 _sanitize_for_logging(self.command),
                 _sanitize_for_logging(self.path),
                 _sanitize_for_logging(self.principal.describe(), max_length=PRINCIPAL_LOG_LENGTH),
+                extra=self._route_policy_audit(RULE_NAMESPACE_CREDENTIAL_ROUTE),
             )
             self._json(
                 HTTPStatus.FORBIDDEN,
@@ -21304,6 +22004,24 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         self._json(HTTPStatus.OK, {PROFILE_IDENTITY_MANAGED_KEY: names})
         return TOOL_STATUS_SUCCESS
 
+    def _project_read_rule(self, verb: str, role: Any) -> str | None:
+        """project_read_refusal for this request's caller: the rule it breaks, or None."""
+        task = getattr(self.principal, "task", None) if role == CALLER_ROLE_PROFILE else None
+        profile = getattr(task, "profile", None) if task is not None else None
+        return project_read_refusal(role, profile, self.planner_profile, verb)
+
+    def _held_snapshot_roles(self, verb: str, role: Any) -> frozenset[str]:
+        """The repository roles that the dispatch admits a held `snapshot` for.
+
+        For a role that vcs_snapshot_is_managed_only names: managed, and
+        project when project_read_refusal admits the caller. The verb reads
+        the role again to choose its credential, and it is held there to this
+        set (`VcsBroker.snapshot`).
+        """
+        if self._project_read_rule(verb, role) is None:
+            return frozenset({ROLE_MANAGED, ROLE_PROJECT})
+        return frozenset({ROLE_MANAGED})
+
     def _project_repository_answer(
         self, verb: str, role: Any, repository: str, forge: Any, role_selected: bool = False
     ) -> str | None:
@@ -21337,10 +22055,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 {"error": "the repository lists could not be read", "code": "REPOSITORY_LISTS_UNAVAILABLE"},
             )
             return TOOL_STATUS_ERROR
-        principal = self.principal
-        task = getattr(principal, "task", None) if role == CALLER_ROLE_PROFILE else None
-        profile = getattr(task, "profile", None) if task is not None else None
-        rule = project_read_refusal(role, profile, self.planner_profile, verb)
+        rule = self._project_read_rule(verb, role)
         if rule is None:
             return PROJECT_ADMITTED
         LOGGER.info("vcs %s refused on a project repository rule=%s", verb, rule)
@@ -21526,6 +22241,9 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         if is_audit_report_path(self.path):
             self._handle_audit_reports()
             return
+        if is_findings_path(self.path):
+            self._handle_findings_read()
+            return
         if self.path == ADMISSION_PATH:
             self._json(HTTPStatus.OK, self._admission_report())
             return
@@ -21681,6 +22399,10 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         )
         record.update(task_audit_keys(principal))
         return {AUDIT_EXTRA_KEY: record}
+
+    def _route_policy_audit(self, rule: str) -> dict[str, Any]:
+        """The `extra` of the record of a request that a credential's route list refuses: blocked, with ``rule`` and the task keys."""
+        return self._task_audit(AUDIT_STATUS_BLOCKED, str(uuid.uuid4()), ROUTE_POLICY_AUDIT_TOOL, LABEL_OTHER, rule=rule)
 
     def _audit_report_audit(self, status_word: str) -> dict[str, Any]:
         """The `extra` of a store request's audit record: its own request id and closed labels alone."""
@@ -22106,6 +22828,112 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         except OSError as exc:
             LOGGER.warning("response not delivered status=%d bytes=%d type=%s", int(status), len(payload), type(exc).__name__)
             self.close_connection = True
+
+    def _log_findings_read(self, status: int, outcome: str, rule: str | None = None) -> None:
+        # The method, the path, the caller and the status: never the token or a body.
+        # The line is the route's tool-execution audit record: its own request
+        # id, closed labels, the rule of a refusal, and the task keys of the
+        # caller's verified credential (`_task_audit`).
+        LOGGER.info(
+            FINDINGS_READ_LOG,
+            _sanitize_for_logging(self.command),
+            _sanitize_for_logging(self.path),
+            _sanitize_for_logging(self.principal.describe() if self.principal else "", max_length=PRINCIPAL_LOG_LENGTH),
+            int(status),
+            outcome,
+            extra=self._task_audit(
+                audit_report_audit_status(int(status)), str(uuid.uuid4()), FINDINGS_AUDIT_TOOL,
+                findings_read_audit_subcommand(self.command, self.path), rule=rule,
+            ),
+        )
+
+    def _handle_findings_read(self) -> None:
+        """Decide one findings read and relay it to the listener.
+
+        After authentication, the role table, the gate of the task
+        credential, the drain and the exec pod. In order: the path part must
+        be one of FINDINGS_READ_ROUTES whole (else 404); the caller must pass
+        findings_read_permitted (else 403 with the rule); the query must hold
+        only the parameters of the route, each one time (else 400); the relay
+        must be configured (else 503). Only then is anything sent to the
+        listener, whose status and body come back. Nothing is relayed on a
+        refusal. The body goes back redacted, as a report read does; one that
+        `redact_reply_body` cannot process is the broker's own 502.
+        """
+        if not findings_read_permits(self.command, self.path):
+            self._log_findings_read(HTTPStatus.NOT_FOUND, FINDINGS_OUTCOME_NO_ROUTE)
+            self._json(HTTPStatus.NOT_FOUND, {"status": "not_found"})
+            return
+        principal = self.principal
+        role = getattr(principal, "role", None)
+        task = getattr(principal, "task", None) if role == CALLER_ROLE_PROFILE else None
+        rule = findings_read_permitted(role, task, self.findings_read_profiles)
+        if rule is not None:
+            self._log_findings_read(HTTPStatus.FORBIDDEN, rule, rule=rule)
+            self._json(
+                HTTPStatus.FORBIDDEN,
+                {
+                    "status": API_RELAY_REFUSED_STATUS,
+                    "code": credential_proxy_client.SECURITY_POLICY_BLOCKED_CODE,
+                    "rule": rule,
+                    "message": FINDINGS_READ_REFUSED_MESSAGE,
+                },
+            )
+            return
+        target = findings_read_target(self.path)
+        if target is None:
+            self._log_findings_read(HTTPStatus.BAD_REQUEST, FINDINGS_OUTCOME_QUERY_REFUSED)
+            self._json(
+                HTTPStatus.BAD_REQUEST,
+                {"error": FINDINGS_QUERY_REFUSED_MESSAGE, "code": FINDINGS_QUERY_REFUSED_CODE},
+            )
+            return
+        relay = self.findings_relay
+        try:
+            if relay is None:
+                raise FindingsRelayNotConfigured("no address of the listener")
+            status, payload = relay.read(target)
+        except FindingsRelayNotConfigured as exc:
+            LOGGER.warning(FINDINGS_RELAY_NOT_CONFIGURED_LOG, exc)
+            self._log_findings_read(HTTPStatus.SERVICE_UNAVAILABLE, FINDINGS_OUTCOME_NOT_CONFIGURED)
+            self._json(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                {"error": FINDINGS_LISTENER_UNCONFIGURED_MESSAGE, "code": FINDINGS_LISTENER_UNCONFIGURED_CODE},
+            )
+            return
+        except FindingsRelayTimeout as exc:
+            LOGGER.warning(FINDINGS_LISTENER_TIMED_OUT_LOG, exc)
+            self._log_findings_read(HTTPStatus.GATEWAY_TIMEOUT, FINDINGS_OUTCOME_TIMED_OUT)
+            self._json(
+                HTTPStatus.GATEWAY_TIMEOUT,
+                {"error": FINDINGS_LISTENER_TIMEOUT_MESSAGE, "code": FINDINGS_LISTENER_TIMEOUT_CODE},
+            )
+            return
+        except FindingsRelayFault as exc:
+            LOGGER.warning(FINDINGS_LISTENER_FAILED_LOG, exc)
+            self._log_findings_read(HTTPStatus.BAD_GATEWAY, FINDINGS_OUTCOME_FAILED)
+            self._json(
+                HTTPStatus.BAD_GATEWAY,
+                {"error": FINDINGS_LISTENER_FAILED_MESSAGE, "code": FINDINGS_LISTENER_FAILED_CODE},
+            )
+            return
+        try:
+            # A finding holds text that a profile caller reads back as tool
+            # output: the same redaction as a report read.
+            payload, redacted = redact_reply_body(payload, role, REDACTED_REPORT_READ_ROLES)
+        except Exception as exc:  # noqa: BLE001 - every failure is the one answer
+            # The type alone: the message can carry text of a finding.
+            LOGGER.warning(FINDINGS_READ_UNREADABLE_LOG, type(exc).__name__)
+            self._log_findings_read(HTTPStatus.BAD_GATEWAY, FINDINGS_OUTCOME_UNREADABLE)
+            self._json(
+                HTTPStatus.BAD_GATEWAY,
+                {"error": FINDINGS_LISTENER_FAILED_MESSAGE, "code": FINDINGS_LISTENER_FAILED_CODE},
+            )
+            return
+        if redacted:
+            LOGGER.info(FINDINGS_READ_REDACTED_LOG, redacted)
+        self._log_findings_read(status, FINDINGS_OUTCOME_RELAYED)
+        self._write_audit_report_answer(status, payload)
 
     def do_POST(self) -> None:  # noqa: N802
         principal = self._authenticated()
@@ -23912,7 +24740,9 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         of the message, and the passthrough of status and body, with
         `tools/list` cut down to the table. Two audit lines per request, as the
         Cloud API relay writes them: one before the decision and one verdict
-        (rejected, blocked, completed for a forwarded answer, or failed). Each
+        (rejected, blocked, completed for a forwarded answer, failed, or
+        abandoned for a body that stalls past the read deadline or a
+        connection that resets). Each
         carries the tool-execution audit mapping with the caller's task keys
         (`_task_audit`), under MCP_RELAY_AUDIT_TOOL and the server's name when
         the table has it, else LABEL_OTHER. The lines that count a redacted or
@@ -23967,7 +24797,18 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 {"error": "MCP request is empty or exceeds the configured size limit"},
             )
             return
-        message = mcp_policy.parse(self.rfile.read(content_length))
+        try:
+            raw = self.rfile.read(content_length)
+        except OSError:
+            # The body stalled past the request's read deadline, or the peer
+            # reset. The connection is the server's to close; the request
+            # gets its verdict record.
+            LOGGER.warning(
+                "mcp abandoned request_id=%s reason=body", request_id,
+                extra=audit(AUDIT_STATUS_ABANDONED),
+            )
+            raise
+        message = mcp_policy.parse(raw)
         decision, offered = mcp_relay_decision(principal, server_name, message)
         if decision.allowed:
             decision = self._mcp_exclusion_decision(server_name, message) or decision
@@ -24271,7 +25112,20 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 LOGGER.warning("%s rejected request_id=%s reason=content-length", label, request_id)
                 self._json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": "request body too large"})
                 return
+            if getattr(self, "_body_length", None) is None:
+                # The length `parse_request` framed the request with: None for
+                # a Transfer-Encoding, and for Content-Length values that are
+                # not one number. No body is read.
+                LOGGER.warning("%s rejected request_id=%s reason=content-length", label, request_id)
+                self._json(HTTPStatus.BAD_REQUEST, {"error": WATCHER_GCP_BODY_NO_USABLE_LENGTH})
+                return
             body = self.rfile.read(length)
+            if len(body) < length:
+                # The read ended before the announced length. The bytes that
+                # arrived go to no check and to no upstream.
+                LOGGER.warning("%s rejected request_id=%s reason=body", label, request_id)
+                self._json(HTTPStatus.BAD_REQUEST, {"error": WATCHER_GCP_BODY_NOT_ARRIVED})
+                return
         # The Cloud API relay's own checks on the query too: its shape and its
         # length cap, before the key check below narrows it to two keys.
         problem = api_relay_target_problem(host, path, parts.query)
@@ -25392,6 +26246,9 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                             },
                         )
                         return TOOL_STATUS_BLOCKED
+                    # The verb reads the role again to choose its credential:
+                    # it holds that read to the roles this caller is admitted for.
+                    route = functools.partial(route, held_to=self._held_snapshot_roles(verb, role))
                 # `proposal-listing` with no repository answers every managed
                 # repository's kept listing from memory: the names are the
                 # broker's own managed list, no repository is resolved and no
@@ -25530,6 +26387,9 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             return TOOL_STATUS_BLOCKED
         except providers.WorkspaceError as exc:
             self._json(HTTPStatus(exc.status), _redacted_fields(exc))
+            if vcs_broker.VcsBroker.proposal_listing_is_off(exc):
+                # The install's own setting, not a failure of the broker's.
+                return TOOL_STATUS_BLOCKED
             return TOOL_STATUS_ERROR
         except subprocess.CalledProcessError as exc:
             # git's stderr can carry the remote URL with a credential in it, so
@@ -26427,6 +27287,77 @@ def reachable_off_pod(args: argparse.Namespace) -> bool:
     return bool(envoy_address) and envoy_address not in {"127.0.0.1", "::1", "localhost"}
 
 
+def load_pinned_bases(
+    file_path: str, inline: str, expected_sha256: str = ""
+) -> dict[tuple[str, str], str]:
+    """The pinned bases, from --pinned-bases-file when it is set.
+
+    The operator mounts the list as a file and names it in
+    CREDENTIAL_PROXY_PINNED_BASES_FILE. A file that is named is the only
+    source, whatever --pinned-bases holds beside it: the operator names one
+    only while a repository sets a base, so a file that is missing, unreadable,
+    empty or a list of nothing is a list that did not arrive, and falling back
+    to the variable, or to no pin, would turn the bases off without a word.
+    That is refused at boot, as a value that does not parse is. With no file
+    named, the list is --pinned-bases, which is all an operator from before
+    the file renders, and there an empty value is no pin.
+
+    expected_sha256 (--pinned-bases-sha256) is the digest of the file's bytes
+    as the operator wrote them. A pod can be handed the file as it was before
+    the last change, and its template already names the new list, so nothing
+    would restart it: a file whose bytes hash to anything else is refused, and
+    the container restarts until the file it is given is the one named. The
+    digest covers the file and never --pinned-bases, so one with no file
+    named is refused too. Unset, on an operator from before the check, the
+    file is read as it is.
+    """
+    path = (file_path or "").strip()
+    expected = (expected_sha256 or "").strip()
+    if expected and not PINNED_BASES_DIGEST_RE.fullmatch(expected):
+        raise RuntimeError(
+            f"invalid --pinned-bases-sha256 / {ENV_PINNED_BASES_DIGEST}: "
+            "not 64 lowercase hexadecimal characters"
+        )
+    if not path:
+        if expected:
+            raise RuntimeError(
+                f"invalid --pinned-bases-sha256 / {ENV_PINNED_BASES_DIGEST}: it is "
+                f"the digest of the file {ENV_PINNED_BASES_FILE} names, and no file is named"
+            )
+        return parse_pinned_bases(inline)
+
+    def refuse(detail: str) -> RuntimeError:
+        return RuntimeError(
+            f"invalid --pinned-bases-file / {ENV_PINNED_BASES_FILE} {path}: {detail}"
+        )
+
+    try:
+        data = Path(path).read_bytes()
+    except (OSError, ValueError) as exc:
+        raise refuse(f"cannot read it ({exc})") from exc
+    if expected:
+        found = hashlib.sha256(data).hexdigest()
+        if not hmac.compare_digest(found, expected):
+            raise refuse(
+                f"its SHA-256 is {found[:PINNED_BASES_DIGEST_SHOWN]}... and "
+                f"{ENV_PINNED_BASES_DIGEST} names {expected[:PINNED_BASES_DIGEST_SHOWN]}...; "
+                "this is not the list the pod was rendered for"
+            )
+    try:
+        text = data.decode("utf-8")
+    except ValueError as exc:
+        raise refuse(f"cannot read it ({exc})") from exc
+    if not text.strip():
+        raise refuse("the file is empty")
+    try:
+        pins = parse_pinned_bases(text)
+    except RuntimeError as exc:
+        raise refuse(str(exc)) from exc
+    if not pins:
+        raise refuse("the list pins no base; a file is named only while a repository sets one")
+    return pins
+
+
 def parse_pinned_bases(raw: str) -> dict[tuple[str, str], str]:
     """(forge host, path) -> pinned base, from --pinned-bases.
 
@@ -26751,6 +27682,10 @@ def serve(args: argparse.Namespace) -> None:
     # that predates it.
     CredentialProxyHandler.report_store = report_store_from_env(role)
     CredentialProxyHandler.report_profiles = report_profiles_from_env()
+    # The findings read: no relay on an exec pod, with no address, or with an
+    # address of another form; an unset or empty allowlist admits no read.
+    CredentialProxyHandler.findings_relay = findings_relay_from_env(role)
+    CredentialProxyHandler.findings_read_profiles = findings_read_profiles_from_env()
     CredentialProxyHandler.planner_profile = planner_profile_from_env()
     if reachable_off_pod(args) and not CredentialProxyHandler.authenticator.authenticates:
         # A listener the cluster can reach, with no authentication, hands the
@@ -26838,8 +27773,10 @@ def serve(args: argparse.Namespace) -> None:
         or os.getenv("CREDENTIAL_PROXY_BASE_BRANCH", "")
         or os.getenv("GITOPS_BASE_BRANCH", "")
     ).strip()
-    CredentialProxyHandler.pinned_bases = parse_pinned_bases(
-        getattr(args, "pinned_bases", "") or ""
+    CredentialProxyHandler.pinned_bases = load_pinned_bases(
+        getattr(args, "pinned_bases_file", "") or "",
+        getattr(args, "pinned_bases", "") or "",
+        getattr(args, "pinned_bases_sha256", "") or "",
     )
     for (host, path), branch in CredentialProxyHandler.pinned_bases.items():
         LOGGER.info("pinned base repository=https://%s/%s branch=%s", host, path, branch)
@@ -26989,8 +27926,7 @@ def serve(args: argparse.Namespace) -> None:
 
     def _activate_background() -> None:
         if role in BROKER_ROLES:
-            start_readings_sweep(executor, CredentialProxyHandler.vcs)
-            start_proposal_listing(executor, CredentialProxyHandler.vcs)
+            start_listing_then_sweep(executor, CredentialProxyHandler.vcs)
         if start_slack_callback is not None:
             start_slack_callback()
 
@@ -27260,6 +28196,24 @@ def parse_args() -> argparse.Namespace:
             '"<name>"}: every proposal onto that repository must target that '
             "branch, and no agent may push to it directly; unset leaves every "
             "repository's own default in charge"
+        ),
+    )
+    parser.add_argument(
+        "--pinned-bases-file",
+        default=os.getenv(ENV_PINNED_BASES_FILE, ""),
+        help=(
+            "File holding the --pinned-bases JSON array; when set it is the "
+            "only source of the pinned bases, and the broker refuses to start "
+            "if it is missing, empty or does not parse"
+        ),
+    )
+    parser.add_argument(
+        "--pinned-bases-sha256",
+        default=os.getenv(ENV_PINNED_BASES_DIGEST, ""),
+        help=(
+            "SHA-256 (lowercase hex) of the bytes of --pinned-bases-file; when "
+            "set, the broker refuses to start on a file that hashes to "
+            "anything else"
         ),
     )
     return parser.parse_args()

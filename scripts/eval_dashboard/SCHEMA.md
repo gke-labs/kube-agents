@@ -185,7 +185,10 @@ layout and are collected from the moment they start running.
       An `infra` rep whose `reason` carries `fixture-drift:<role>` is a
       **fixture** rep: `hack/ci-eval-pr.sh` recorded it without running it
       because the lease-time seeded-fleet scan saw a fixture the case needs
-      out of its designed state (`bench/kube_agents_bench/fixture_drift.py`).
+      out of its designed state (`bench/kube_agents_bench/fixture_drift.py`),
+      or one whose `reason` carries `fixture-age:<role>`, not run because the
+      leased fleet is younger than that fixture's age gate
+      (`bench/kube_agents_bench/fixture_age.py`).
       The same readers count it apart from the storm and the ceiling, and
       `classify.py` classes a case whose ungraded reps are all of this kind
       `fixture-drift`.
@@ -223,12 +226,26 @@ layout and are collected from the moment they start running.
 from the report: […]`, `… absent from <surface>: […]`), with the quoted
       check slugs in a ledger surface. A case can expect storm wording, which
       is not a storm. Everything else stays, so a reply relaying a model's 429,
-      quoted by a verifier, still counts. Other verifiers' expectation wording is not covered.
+      quoted by a verifier, still counts. Other verifiers' expectation wording
+      is not covered by that parsing. When a producer marks what a case wrote,
+      the storm read first replaces the rep's `case_spans` (below) with a word no
+      storm pattern matches or overlaps at either end, so wording never runs across
+      it; the label parsing still applies to the rest.
     - `reason` — the free text after the first space-padded `--` separator
       (later separators belong to the reason — fail reasons contain the
       delimiter themselves), with the trailing `[OutcomeScore=…]` metrics
-      dump stripped, truncated to 300 chars. `null` for passing reps and
-      when nothing remains.
+      dump stripped and the case-span marks (`⟦` … `⟧`) taken out, truncated
+      to 300 chars. `null` for passing reps and when nothing remains.
+    - `case_spans` — **optional, additive**: `[[start, end], …]`, half-open
+      character offsets into `reason` of the parts a producer marked between
+      `⟦` and `⟧` in the build-log line as what the case wrote. Only a mark
+      that encloses text is taken out of `reason`: one with no close (a trim cut
+      it) runs to the end, while a close with no open, and an open closed at
+      once, stay in `reason` as they are; spans past the 300-char cut are
+      clipped or dropped.
+      Absent when no span remains: every rep recorded before the marks, a pass,
+      and a reason whose marks enclose nothing or fall past the cut. Readers
+      that only show the reason ignore it.
     - `excerpt` — **optional, additive**: the agent's own words — the text
       of the `rep N report: <text>` line `bench-gate case` prints under the
       grading line of a repetition that did not pass, after its timing,
@@ -438,8 +455,9 @@ from the report: […]`, `… absent from <surface>: […]`), with the quoted
   `outcome` is `not_evaluated` when an admitted case, or every case, lost
   every repetition to infrastructure — the job then exits `2` and its final
   line carries `NOT EVALUATED` between the anchors above. For a build whose
-  final line carries that marker, and only for one, the collector reads that
-  one artifact; when its `outcome` agrees, the run carries
+  final line carries that marker, the collector reads that one artifact for
+  this (a plain red build reads it for `eval_red_rungs` only, below); when its
+  `outcome` agrees, the run carries
   `eval_outcome: "not_evaluated"` and `not_evaluated: [<case id>, ...]`, the
   case ids the suite named. The same outcome and marker also end an
   inject-lane run whose every case was set aside as not graded on its
@@ -462,6 +480,16 @@ from the report: […]`, `… absent from <surface>: […]`), with the quoted
   artifact cannot headline "0 gate cases lost". `eval_verdict` stays `RED` either way. Absent
   means the suite graded the run, or the record predates the field; both
   read as they always did.
+- `eval_red_rungs` — **optional, additive**: for a red run (final line
+  `Failed`, no `NOT EVALUATED`), the rungs of the blocking cases in the same
+  `eval-verdict.json` (`cases[].rung` where `cases[].blocking` is true),
+  integers sorted and once each: `[6]` is a judged regression alone (a case's
+  graded answers below main's), `[1]`..`[5]` the absolute and per-case rungs.
+  No case ids: they stay on the run page, and the public gate comment
+  (gate_comment.py) reads only this list. Left out when the artifact is
+  missing or malformed, says another outcome, or names no blocking case (an
+  aggregate-only red); a reader treats a missing field as unknown, and the
+  comment then reads the run as it did before the field.
 
 A truncated log yields a **partial run** (fewer tasks, fallback duration),
 never an error. A task line whose name matches nothing under `bench/tasks/`
@@ -527,8 +555,8 @@ side.
 
 Additive, optional, and safe to omit — consumers must default them.
 
-- `validated_capabilities` — the newest GA release the validated-capabilities
-  lane graded, read with `--validated-capabilities`
+- `validated_capabilities` — the newest release the validated-capabilities
+  lane graded (a release candidate, `1.0.0-rc.1`, orders before its GA), read with `--validated-capabilities`
   (`validated_capabilities.py`) and carried forward from `--merge-with`
   without it:
   `{release, commit, builds[], newest_builds{}|null, parts{}, read_at, bar{runs_required, pass_fraction[n, d]}, validated[], cases[], error, error_at}`.
@@ -937,7 +965,7 @@ America/Toronto ("ET"), formatted in the browser with
 | `cases.html`     | **The Cases page** ("How reliable is each test?"): one row per case by domain — its last `STRIP_RUNS` presubmit outcomes, pass rate over reps at 7 and 30 days for the presubmit and the nightly apart (`—` when a tier has no graded run), its roster status (blocking / held out / demoted with its date / nightly only / not in any matrix), its last failure with the grader's reason, its presubmit timing, and its issues from `case-notes.yaml`. Its second view, `cases.html#view=scenarios[&domain=<slug>]` ("What kube-agents can do"): one card per case the checkout has a task for, grouped by domain in `docs/designs/domains.yaml` order under the domain's `meaning` sentence and folded to its title line — the task's `name`, `prompt` ("the situation") and `expected_output` ("what a good answer does"), a confidence level read from the store's last week at the current version key (Proven / Proving / In development, the record in words behind it), the first-reply and task-finished medians over that window's nightly repetitions, a roster pill from the customer's side (guards every pull request / nightly / in development) and the newest passing transcript; a one-line summary per domain and a domain filter. The rule and the decisions behind it: [`docs/designs/eval-dashboard-scenarios.md`](../../docs/designs/eval-dashboard-scenarios.md). |
 | `nightly.html`   | **The Nightly report**: last night's run of the nightly tier (or the night `#build=` names) — its wall clock and whether it ran to the end, the counts (passed all reps / partial / failed / infra), what is newly failing against the night before and what passes again, every case by domain with its state, reps, timing medians and p90s, the grader's reason and a transcript link, a turn-1 latency tile, the timing night over night (the night's turn-1 p50 and p95, and each case `#cases=` names), and the other nights on record. The Brief's "Last night's run" block and the 11 AM Chat digest link here. `nightly.py` derives it.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 | `trend.html`     | **The Trend page** ("Scores over time on main"): the store's nightly records per case and domain — pass rate by night with the trailing admission window and the bar, judged quality by night with the spread the store supports (a case: the range of its nightly means over seven nights at one key; a domain: the range across its cases), a marker on each night the version key changed, a table under each chart, a banner when the store was not read. Under each card and for all cases: turn 1 p50/p95, agent p50/p90 by night, advisory. `#cases=`, `#domain=`, `#since=` (incident). `trend.py`, from `store.json` and `data.json`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
-| `validated.html` | **The Validated page**: the newest GA release the validated-capabilities lane graded (`brief.json` `validated`) — its commit, lane builds and read time, the bar, the counts of suite cases, validated cases and cases with a safety violation, the lane's schedule (Saturday and Sunday) and its next scheduled run, and one row per suite case with its label (vetoed, declared gap, validated, needs more runs, below bar) and its scored runs, passes, fails, safety violations, partial passes and unscored runs. Without the field: "No graded release yet"; after a failed read, the last good read with the error above it.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| `validated.html` | **The Validated page**: the newest release (GA or release candidate) the validated-capabilities lane graded (`brief.json` `validated`) — its commit, lane builds and read time, the bar, the counts of suite cases, validated cases and cases with a safety violation, the lane's schedule (Saturday and Sunday) and its next scheduled run, and one row per suite case with its label (vetoed, declared gap, validated, needs more runs, below bar) and its scored runs, passes, fails, safety violations, partial passes and unscored runs. Without the field: "No graded release yet"; after a failed read, the last good read with the error above it.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 
 The pages render in the browser from `brief.json` (below),
 which `render.py` inlines into each page as
@@ -1793,7 +1821,8 @@ text; `checks errored rather than ran: […]` for a rung-2 block), cut at the
 (`build_id`, `pr`, `started`, `finished`, `result`, `duration_s`, `tier`
 when the run carries one, the how-it-ended fields — `has_build_log`, the
 `pod_*` trio, `merge_conflict`, `eval_verdict` — when the source had them,
-and per task `name`, `result`, `reps[].result` and `reps[].reason`); its
+and per task `name`, `result`, `reps[].result`, `reps[].reason` and
+`reps[].case_spans` when present); its
 `trimmed.source` says the file is synthetic. Six of its zero-task runs carry
 `result: "failure"` in lowercase, as Prow wrote them on 2026-09-05 — the one
 departure from the `result` vocabulary above seen in the wild, so consumers

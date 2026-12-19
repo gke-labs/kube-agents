@@ -62,7 +62,7 @@ The composition writes the chart value `platformAgent.integration.billingExport`
 | `viewSources`             | Beside a `table` that is a view: the tables the view reads, up to 16, each as `project.dataset.table`.                                           |
 | `partitionColumn`         | Beside a `table` that is a view: the column name under which the view exposes the export's partition time.                                       |
 
-The Terraform input spells each key in snake case. The [PlatformAgent field reference](/kube-agents/operator/platformagent-fields/) has the full schema.
+The Terraform input spells each key in snake case. The [PlatformAgent field reference](/operator/platformagent-fields/) has the full schema.
 
 Changing the setting restarts the credential broker. Nothing running inside the install can change it.
 

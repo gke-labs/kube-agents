@@ -1292,10 +1292,12 @@ form of such an entry, and the operator part is built: `spec.integration.mcpServ
 of a Secret into this runtime and gives it the list of the servers that are on. The gate for a
 persona is built too: the operator gives each profile worker the names of the code entries that
 are off for its profile (`A2A_PROFILE_MCP_SERVERS_OFF`), and the worker leaves a persona's server
-with such a `broker` out of its turns. The table holds no such entry. In this tree, no code outside
-the operator, the chart, the tests and the docs names the variable `EXTERNAL_MCP_SERVERS_CONFIG`,
-the list key `external-mcp-servers.json` or the mount folder
-`/var/run/kube-agents/external-mcp-credentials`.
+with such a `broker` out of its turns.
+`mcp_external_transport.py` has the transport pieces for such a host: the address check, the proxy
+choice, the read of the key and the headers; no request path calls it yet. The table holds no
+such entry. In this tree, no code outside the operator, the chart, the tests and the docs names the
+variable `EXTERNAL_MCP_SERVERS_CONFIG` or the list key `external-mcp-servers.json`, and no code
+that a request reaches reads the mount folder `/var/run/kube-agents/external-mcp-credentials`.
 
 ### Chat
 
@@ -1473,6 +1475,7 @@ reason, profile directory — and never a token, a kubeconfig body, or a request
 The broker's log is one JSON object per line (`JsonLineFormatter` in `credential_proxy.py`):
 the envelope keys and, on the records of the exec route, the Cloud API relay, the feedback route,
 the version-control route, the MCP relay, the audit-report store and the schedule tool's route,
+and on the refusal line of a task credential's route list,
 the `tool_execution_audit` fields the site's
 [observability page](site/src/content/docs/concepts/observability.md#cloud-logging) lists, passed
 as an `audit` mapping in `extra` and merged in at the top level. A new audit site passes the same
@@ -1480,15 +1483,20 @@ mapping; it never adds argv, a path, stdin or output to it, which is what keeps 
 command line out of the record by construction rather than by scrubbing. The exec route, the
 Cloud API relay, the version-control route, the MCP relay, the audit-report store and the
 schedule tool's route add
-the task keys to it (`task_audit_keys`): each value is a claim of the caller's verified task
+the task keys to it (`task_audit_keys`), and so does that refusal line (`_route_policy_audit`):
+each value is a claim of the caller's verified task
 credential, never a value of the request. A caller with no task gets none: one with no
 credential, and one whose credential is claims-only, which the broker admits as no task. A
-request that the broker refuses before the route writes its refusal line and no record. The
+request that the broker refuses before the route for another cause writes its refusal line and
+no record. The
 `message` beside the mapping is the ordinary log text, and keeps to the identifier-over-value
-rule above. The version-control route also has one record with a mapping of its own, the
+rule above; the `message` of the route list's refusal line also holds the method and the start
+of the request target as the caller sent them. The version-control route also has one record with a mapping of its own, the
 `profile_vcs_write` line for a profile task's write that succeeds (`profile_write_record`): the
 verb, the task, the credential's id, the repository, and the branch or the proposal's number and
-url, each cleaned for a log line.
+url, each cleaned for a log line. The line of a forge helper that failed (`_run_forge_helper`) has
+one field of its own, `failure_class`: the step of the mint that failed, as one value of a closed
+list that the broker takes from the helper's exit code and never from its text.
 
 The exposure to watch when changing this code is **wrapped errors**, not deliberate logging. A
 failure from parsing a profile's `kubeconfig.yaml`, minting a token, or an API server rejecting a
@@ -1498,12 +1506,16 @@ the cluster rather than the token, the status code rather than the response body
 
 Two places deliberately log a body. `bootstrap` in `credential_proxy.py` logs the stdout and
 stderr of the start-up shell bootstrap when that command fails, truncated but not redacted, so
-that the exception it raises can stay output-free. `_handle_github_refresh` records the GitHub
+that the exception it raises can stay output-free. `_run_forge_helper` records the GitHub
 refresh helper's stderr, because a broker that refuses a mint is otherwise recorded nowhere — the
 caller gets a reason code with no detail, and the reason code is all a chat room ever sees. It
 passes the text through `redact_credentials` before bounding it, which blanks GitHub token and
 JWT shapes. Extend that function rather than the exception if another credentialed subprocess
 needs the same treatment.
+
+A proposal for a reason from a closed list beside that reason code, and for a `PlatformAgent`
+condition for two setup causes of a failed token request, is
+[`designs/token-request-failure-reason.md`](designs/token-request-failure-reason.md).
 
 ## Verification
 
