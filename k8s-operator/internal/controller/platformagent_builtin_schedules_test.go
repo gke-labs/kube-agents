@@ -1251,9 +1251,17 @@ func TestNoShippedBuiltinRendersWithoutItsProfile(t *testing.T) {
 // (TestTheFleetAuditPersonaGivesChildrenTheRecordStepsOnlyWhenTheRequestDoesNot in
 // a2a/lib/persona/coreagent), sends a canary's child one route, never two.
 func TestEveryFleetAuditCanaryGivesEachClusterTasksText(t *testing.T) {
+	seen := 0
 	for _, row := range builtinSchedules(builtinTestAgent()) {
+		if row.Spec.ProfileRef.Name != fleetAuditProfileName {
+			continue
+		}
+		seen++
 		if !strings.Contains(row.Spec.Prompt, "cluster task's text: ") {
 			t.Errorf("%s's prompt doesn't say what each cluster task's text is, so the persona would add its own record steps", row.Name)
 		}
+	}
+	if seen == 0 {
+		t.Fatal("no built-in schedule runs on the fleet-audit profile")
 	}
 }
