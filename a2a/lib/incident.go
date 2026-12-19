@@ -46,4 +46,8 @@ type IncidentKeep struct {
 type IncidentKeepResult struct {
 	OK    bool   `json:"ok"`
 	Error string `json:"error,omitempty"`
+	// RowKept says why the report was not kept: the thread holds a row
+	// another source wrote, which session-kv left as it was. A bridge from
+	// before the field says so in Error alone.
+	RowKept bool `json:"rowKept,omitempty"`
 }

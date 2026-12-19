@@ -1204,8 +1204,10 @@ alert route's run, and absent on each other report, from a gateway from before t
 report that the gateway reads back from a row stored before the field (a row lives 14 days). The
 gateway keeps it with the report, in memory and on the stored row, so each turn that carries the
 report carries it. It is the word that the stored incident row of a new alert thread has, and the two
-can differ: a reply of an alert run in a thread recorded with no source, and a thread delivery of an
-alert run, are stored under another source and relayed with `a2a-alert`. So an absent field does
+can differ: a reply of an alert run in a thread recorded with no source, a thread delivery of an
+alert run, and a post of an alert run that the gateway keeps once more as a scheduled report's
+because another source wrote the row of its thread, are stored under another source and relayed
+with `a2a-alert`. So an absent field does
 not say that the report is no alert run's. A reader frames the text the same
 way with or without it; the hermes-bridge writes it on the log line of the attach. A click on a choice button that
 opens a turn in a chat thread carries the report kept as the message the click was made on, or no

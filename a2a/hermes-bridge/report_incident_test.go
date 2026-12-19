@@ -3,6 +3,7 @@ package hermesbridge
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -307,8 +308,16 @@ func TestTheIncidentRouteAnswersOverTheBus(t *testing.T) {
 	kv.mu.Lock()
 	kv.status = http.StatusServiceUnavailable
 	kv.mu.Unlock()
-	if r, err := ask(lib.IncidentReplyPrefix + "r2"); err != nil || r.OK || r.Error == "" {
-		t.Fatalf("answer = %+v (%v), want session-kv's refusal", r, err)
+	if r, err := ask(lib.IncidentReplyPrefix + "r2"); err != nil || r.OK || r.Error == "" || r.RowKept {
+		t.Fatalf("answer = %+v (%v), want session-kv's refusal, not marked as a kept row", r, err)
+	}
+	// A thread whose row another source wrote: the answer marks it.
+	kv.mu.Lock()
+	kv.status = 0
+	kv.sources["C0HOME|1763100000.000100"] = ""
+	kv.mu.Unlock()
+	if r, err := ask(lib.IncidentReplyPrefix + "r3"); err != nil || r.OK || !r.RowKept || !strings.Contains(r.Error, "another writer") {
+		t.Fatalf("answer = %+v (%v), want the other writer's row said kept, and marked", r, err)
 	}
 	if _, err := ask("_INBOX.elsewhere"); err == nil {
 		t.Fatal("a request with a reply outside the gateway's namespace was answered")
@@ -392,7 +401,7 @@ func TestAnotherWritersReportInAThreadIsLeftAndSaidSo(t *testing.T) {
 		sources: map[string]string{"C0HOME|1763100000.000100": ""}}
 	b := incidentBridge(t, kv)
 	keep := lib.IncidentKeep{Platform: lib.NotifyPlatformSlack, ChatID: "C0HOME", ThreadID: "1763100000.000100", Report: "Scheduled."}
-	if err := b.keepIncident(keepRequest(t, keep)); err == nil || !strings.Contains(err.Error(), "another writer") {
+	if err := b.keepIncident(keepRequest(t, keep)); !errors.Is(err, errIncidentRowKept) || !strings.Contains(err.Error(), "another writer") {
 		t.Fatalf("err = %v, want the other writer's report named as kept", err)
 	}
 	kv.mu.Lock()
