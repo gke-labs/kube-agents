@@ -850,7 +850,7 @@ func TestCredentialProxyFixtures(t *testing.T) {
 				got.ChildScript != w.ChildScript ||
 				!slices.Equal(got.Permits, w.Permits) ||
 				got.RepoRead != w.RepoRead ||
-				got.ReportOnly() != w.ReportOnly || got.ClaimsOnly() != w.ClaimsOnly || got.RepoReadOnly() != w.RepoReadOnly {
+				got.ReportOnly(nil) != w.ReportOnly || got.ClaimsOnly(nil) != w.ClaimsOnly || got.RepoReadOnly(nil) != w.RepoReadOnly {
 				t.Errorf("%s: claims = %+v (target %+v), fixture says %+v", c.Name, got, got.Target, w)
 			}
 		}

@@ -22,6 +22,7 @@ import re
 import select
 import socket
 import struct
+import tempfile
 import threading
 import time
 import unittest
@@ -41,6 +42,7 @@ import vcs_broker
 from credential_proxy import CredentialProxyHandler, Policy
 from credential_proxy_client import ClusterTarget
 from task_confinement import ConfinementRefusal, confine
+from test_task_credential import resigned
 
 
 def setUpModule():
@@ -3826,19 +3828,31 @@ def broker_route_paths() -> list[str]:
     return sorted(path + "x" if path.endswith("/") else path for path in paths)
 
 
+# request's default: the test class's report credential, where None sends none.
+_REPORT_TOKEN = object()
+
+
 class ReportCredentialTest(unittest.TestCase):
     """A report credential (#5619): no target, admitted to the audit-report routes alone."""
 
     _restore = staticmethod(ProfileRouteTest._restore)
     set_gate = ProfileRouteTest.set_gate
 
+    # The report credential under test, and the tier its identity runs at.
+    report_token = REPORT["token"]
+    report_tier = "unattended"
+
     def setUp(self):
-        # The profile route server, with the identity at the unattended tier.
+        # The profile route server, with the identity at the report tier.
         ProfileRouteTest.setUp(self)
-        self.identities = {PROFILE_SA: task_credential.ProfileIdentity("auditor", "unattended")}
+        # A class that borrows this setUp (RoutePolicyRefusalRecordTest) has no report_tier of its own.
+        tier = getattr(self, "report_tier", ReportCredentialTest.report_tier)
+        self.identities = {PROFILE_SA: task_credential.ProfileIdentity("auditor", tier)}
         self.set_gate()
 
-    def request(self, method, path, token=REPORT["token"]):
+    def request(self, method, path, token=_REPORT_TOKEN):
+        # token=None sends no credential; by default, the class's report credential.
+        token = getattr(self, "report_token", REPORT["token"]) if token is _REPORT_TOKEN else token
         connection = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=10)
         self.addCleanup(connection.close)
         headers = {"Content-Type": "application/json"}
@@ -3861,7 +3875,7 @@ class ReportCredentialTest(unittest.TestCase):
     # -- the gate ------------------------------------------------------------
 
     def test_the_gate_admits_a_report_credential_with_no_target(self):
-        principal = CredentialProxyHandler.profile_gate.admit(self.principal, REPORT["token"])
+        principal = CredentialProxyHandler.profile_gate.admit(self.principal, self.report_token)
         self.assertTrue(principal.task.report_only)
         self.assertIsNone(principal.task.target)
         self.assertIsNone(principal.task_target)
@@ -3876,11 +3890,11 @@ class ReportCredentialTest(unittest.TestCase):
             with self.subTest(identities=identities):
                 self.set_gate(identities=identities)
                 with self.assertRaises(credential_proxy.TaskCredentialRefused):
-                    CredentialProxyHandler.profile_gate.admit(self.principal, REPORT["token"])
+                    CredentialProxyHandler.profile_gate.admit(self.principal, self.report_token)
         self.set_gate()
         other_pod = dataclasses.replace(self.principal, pod="auditor-unattended-zzzzz")
         with self.assertRaises(credential_proxy.TaskCredentialRefused):
-            CredentialProxyHandler.profile_gate.admit(other_pod, REPORT["token"])
+            CredentialProxyHandler.profile_gate.admit(other_pod, self.report_token)
 
     # -- default deny ----------------------------------------------------------
 
@@ -3891,7 +3905,7 @@ class ReportCredentialTest(unittest.TestCase):
                 self.addCleanup(connection.close)
                 connection.request(
                     "POST", "/v1/exec", body=json.dumps({"argv": argv}).encode("utf-8"),
-                    headers={"Content-Type": "application/json", credential_proxy.TASK_CREDENTIAL_HEADER: REPORT["token"]},
+                    headers={"Content-Type": "application/json", credential_proxy.TASK_CREDENTIAL_HEADER: self.report_token},
                 )
                 response = connection.getresponse()
                 self.assert_report_refused(response.status, json.loads(response.read()))
@@ -3965,7 +3979,7 @@ class ReportCredentialTest(unittest.TestCase):
     def test_the_mcp_relay_treats_a_report_credential_as_no_task(self):
         # Unreachable past the route gate; held here so the relay's own check
         # never reads "has a task" as "is confined".
-        principal = CredentialProxyHandler.profile_gate.admit(self.principal, REPORT["token"])
+        principal = CredentialProxyHandler.profile_gate.admit(self.principal, self.report_token)
         decision, offered = credential_proxy.mcp_relay_decision(principal, "developer_knowledge", {
             "jsonrpc": "2.0", "id": 1, "method": "tools/call",
             "params": {"name": "search_documents", "arguments": {"query": "x"}},
@@ -3979,7 +3993,7 @@ class ReportCredentialTest(unittest.TestCase):
         (message, audit), = audits.of(credential_proxy.AUDIT_REPORT_AUDIT_TOOL)
         self.assertEqual(
             {
-                "task": "task-1", "jti": _token_jti(REPORT["token"]), "profile": "auditor", "tier": "unattended",
+                "task": "task-1", "jti": _token_jti(self.report_token), "profile": "auditor", "tier": self.report_tier,
                 "trigger": "schedule/compliance-audit", "triggerOrigin": "builtin",
             },
             task_keys_of(audit),
@@ -3992,6 +4006,47 @@ class ReportCredentialTest(unittest.TestCase):
         self.set_gate()
         status, body = self.request("GET", "/v1/a-route-added-later", token=VALID["token"])
         self.assertNotEqual(credential_proxy.RULE_REPORT_CREDENTIAL_ROUTE, body.get("rule"), body)
+
+
+class CustomTierReportCredentialTest(ReportCredentialTest):
+    """A report credential at a custom unattended-mode tier (#6091).
+
+    The tiers file the broker mounts (A2A_TIERS_FILE) defines nightly in
+    unattended mode, so a credential with no target and a trigger at nightly
+    is a report credential: admitted on the audit-report routes and refused
+    on every other, by every test of ReportCredentialTest. The same credential
+    at an interactive-mode tier, or at a tier the file doesn't define, is
+    refused at the gate.
+    """
+
+    report_token = resigned(REPORT["token"], tier="nightly")
+    report_tier = "nightly"
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.tiers_file = os.path.join(directory.name, "tiers.json")
+        self.define_nightly("unattended")
+        env = mock.patch.dict(os.environ, {"A2A_TIERS_FILE": self.tiers_file})
+        env.start()
+        self.addCleanup(env.stop)
+        super().setUp()
+
+    def define_nightly(self, mode):
+        tmp = self.tiers_file + ".new"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"tiers": [{"name": "nightly", "mode": mode}]}, f)
+        os.replace(tmp, self.tiers_file)
+
+    def test_the_gate_refuses_it_at_a_tier_not_known_to_be_unattended(self):
+        for name, mode in (("an interactive-mode tier", "interactive"), ("a bad mode", "batch")):
+            with self.subTest(tier=name):
+                self.define_nightly(mode)
+                with self.assertRaises(credential_proxy.TaskCredentialRefused):
+                    CredentialProxyHandler.profile_gate.admit(self.principal, self.report_token)
+        os.remove(self.tiers_file)
+        with self.assertRaises(credential_proxy.TaskCredentialRefused):
+            CredentialProxyHandler.profile_gate.admit(self.principal, self.report_token)
 
 
 REPO_READ = CASES["a repository-read credential: repo_read, no target"]

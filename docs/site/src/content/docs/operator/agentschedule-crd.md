@@ -20,7 +20,7 @@ metadata:
 spec:
   schedule: "20 6 * * *" # 5 fields, UTC
   profileRef:
-    name: fleet-audit # must allow the unattended tier
+    name: fleet-audit # must allow a tier of the unattended mode
   prompt: Run the daily compliance audit.
   delivery:
     mode: chat # or local
@@ -43,7 +43,7 @@ spec:
   A prompt schedule on a profile that sets [`scriptsOnly`](/operator/agentprofile-crd/) reads `Accepted=False` (`ProfileScriptsOnly`) and never fires. A user schedule always asks a prompt, so it can't run on such a profile.
 
 - `schedule` is a standard 5-field cron expression, read in UTC, as a Kubernetes `CronJob` reads it. It takes no time zone prefix.
-- `profileRef` names an `AgentProfile` in the same namespace. A built-in schedule's profile must list `unattended` in `allowedTiers`; a user schedule's profile must exist and not set `scriptsOnly`, and a migrated schedule's must also list `unattended`. A schedule whose profile is missing, a built-in or migrated schedule whose profile doesn't allow `unattended`, or a user schedule on a scriptsOnly profile reads `Accepted=False` and never fires.
+- `profileRef` names an `AgentProfile` in the same namespace. A built-in schedule's profile must list a tier of the unattended mode in `allowedTiers`: `unattended`, or a [`Tier`](/operator/tier-crd/) whose mode is unattended; a user schedule's profile must exist and not set `scriptsOnly`, and a migrated schedule's must also list `unattended`. A schedule whose profile is missing, a built-in schedule whose profile lists no unattended-mode tier, a migrated one whose profile doesn't list `unattended`, or a user schedule on a scriptsOnly profile reads `Accepted=False` and never fires.
 - `concurrencyPolicy` is `Forbid`, the only value: a slot that comes due while the last run is still going is skipped and counted in `status.skipCounts.alreadyRunning`.
 - The operator renders the built-in schedules while schedules are on. Five ship, each a shadow run that posts nothing:
   - `compliance-audit-canary`, `fleet-consistency-drift-canary`, `ai-security-audit-canary` and `upgrade-retrospective-canary` run the compliance, fleet drift, AI workload security and upgrade retrospective audits. They keep their reports in the report store, and render only while the chart's `profiles.fleetAudit` is enabled (off by default).

@@ -4867,7 +4867,7 @@ REPORT_STORE_KEY_SEGMENT = 4
 
 # Every (method, path) a report credential reaches, and nothing else, except the
 # version-control read verbs (report_vcs_read_permits) and the sa-role-watch
-# reads (report_sa_role_watch_permits): a default-deny allowlist. A report credential (task_credential.REPORT_TIER) names no
+# reads (report_sa_role_watch_permits): a default-deny allowlist. A report credential (task_credential.TaskClaims.report_only) names no
 # target, so it confines nothing, and on any route that confines by target
 # (/v1/exec, the relays) it would read as a task with no cluster. So it is
 # refused on every route not listed here, by ``report_credential_permits``,
