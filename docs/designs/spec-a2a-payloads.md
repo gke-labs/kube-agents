@@ -1133,8 +1133,8 @@ can't be read, gets an empty page with a known `count` of 0.
   listing, and `truncated` is `count` past the page.
 - `cursor` is reserved for a later paging contract and is always empty; a reader ignores it.
 - `unknown` is set when the document has no `clusters` map to count from: no document, one that
-  isn't `ok`, or one the publisher wrote without the map (it drops the map first when the document
-  would pass its 900 KiB budget, and writes none when it has nothing listed). `count` is then only
+  isn't `ok`, or one the publisher wrote without the map (it drops the map, after the display-only
+  `retiring` list, when the document would pass its 900 KiB budget, and writes none when it has nothing listed). `count` is then only
   the clusters the gateway knows of, and `truncated` is always set. A dropped map is marked in the
   document as `clustersOmitted`, the number of projects whose listings went (#9649). The operator
   reports it as `ScopeClustersListed=False/TooLarge`, and the gateway logs it once per document. The

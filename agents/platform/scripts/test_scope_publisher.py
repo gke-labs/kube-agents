@@ -1411,6 +1411,148 @@ class BuildDocumentTest(unittest.TestCase):
         self.assertEqual(broker.calls, [[*SHAPE_PROBE[:5], MANAGEMENT, SHAPE_PROBE[6]]])
 
 
+class ConsoleFieldsTest(unittest.TestCase):
+    """The console scope page's optional keys (#10228): containers, boundary and retiring."""
+    setUp = BuildDocumentTest.setUp
+    _build = BuildDocumentTest._build
+
+    def _previous(self, rows, retiring=None):
+        document = {"v": 1, "resolvedAt": PREVIOUS_TIME, "memberHash": "sha256:x", "state": "ok",
+                    "excludedProjects": [], "projects": [
+                        {"id": p, "via": [FOLDER_A], "outcome": "ok", "confirmedAt": PREVIOUS_TIME} for p in rows]}
+        if retiring:
+            document["retiring"] = retiring
+        return pub.parse_document(json.dumps(document))
+
+    def test_containers_and_boundary_are_the_reconciles(self):
+        document = self._build(FakeBroker(assets={FOLDER_A: ["team-a", "team-b"]}), _scope(folders=["111111111111"]))
+        self.assertIs(document["boundary"], True)
+        self.assertEqual(document["containers"], [{"id": FOLDER_A, "outcome": "ok", "projects": 2}])
+
+    def test_a_declaration_with_no_scope_block_reads_as_no_boundary(self):
+        document = self._build(FakeBroker(), {"present": False})
+        self.assertIs(document["boundary"], False)
+        self.assertNotIn("containers", document)
+
+    def test_a_project_that_left_starts_retiring_then_goes_on_the_next_clean_run(self):
+        broker = lambda: FakeBroker(assets={FOLDER_A: ["team-a"]})
+        first = self._build(broker(), _scope(folders=["111111111111"]), self._previous(["team-a", "team-gone"]))
+        self.assertEqual(first["retiring"], [{"id": "team-gone", "via": [FOLDER_A], "absentSince": first["resolvedAt"]}])
+        self.assertEqual([r["id"] for r in first["projects"]], ["team-a"], "a retiring project is never a row")
+        second = self._build(broker(), _scope(folders=["111111111111"]), pub.parse_document(json.dumps(first)))
+        self.assertNotIn("retiring", second, "the next clean run drops it, as the reconcile prunes it")
+
+    def test_a_run_with_a_failed_source_starts_nothing_retiring_and_drops_nothing(self):
+        previous = self._previous(["team-a", "team-b"],
+                                  retiring=[{"id": "team-old", "via": [FOLDER_A], "absentSince": PREVIOUS_TIME}])
+        document = self._build(FakeBroker(assets={FOLDER_B: ["team-z"]}, fail={FOLDER_A: "connection reset by peer"}),
+                               _scope(folders=["111111111111", "222222222222"]), previous)
+        self.assertEqual(document["retiring"], [{"id": "team-old", "via": [FOLDER_A], "absentSince": PREVIOUS_TIME}],
+                         "a member a failed source could not list is not known to have left")
+
+    def test_a_project_present_again_leaves_retiring(self):
+        previous = self._previous(["team-a"], retiring=[{"id": "team-b", "via": [FOLDER_A], "absentSince": PREVIOUS_TIME}])
+        document = self._build(FakeBroker(assets={FOLDER_A: ["team-a", "team-b"]}), _scope(folders=["111111111111"]),
+                               previous)
+        self.assertNotIn("retiring", document)
+        self.assertIn("team-b", [r["id"] for r in document["projects"]])
+
+    def test_a_project_present_again_leaves_retiring_even_on_a_run_with_a_failed_source(self):
+        previous = self._previous(["team-a"], retiring=[{"id": "team-b", "via": [FOLDER_B], "absentSince": PREVIOUS_TIME}])
+        document = self._build(FakeBroker(assets={FOLDER_B: ["team-b"]}, fail={FOLDER_A: "connection reset by peer"}),
+                               _scope(folders=["111111111111", "222222222222"]), previous)
+        self.assertNotIn("team-b", {e["id"] for e in document.get("retiring", [])})
+        self.assertIn("team-b", [r["id"] for r in document["projects"]])
+
+    def test_an_edited_document_with_an_id_in_both_still_prunes_it(self):
+        # Never written by this program, but a hand edit could leave a previous row that is
+        # also retiring: the run treats it as already retiring, so it goes, not restarts.
+        previous = self._previous(["team-a", "team-gone"],
+                                  retiring=[{"id": "team-gone", "via": [FOLDER_A], "absentSince": PREVIOUS_TIME}])
+        document = self._build(FakeBroker(assets={FOLDER_A: ["team-a"]}), _scope(folders=["111111111111"]), previous)
+        self.assertNotIn("retiring", document)
+
+    def test_removing_the_scope_block_retires_nothing(self):
+        # As in the reconcile: with no block, nothing is known to have left.
+        previous = self._previous(["team-a", "team-b"],
+                                  retiring=[{"id": "team-old", "via": [FOLDER_A], "absentSince": PREVIOUS_TIME}])
+        document = self._build(FakeBroker(), {"present": False}, previous)
+        self.assertEqual(document["retiring"], [{"id": "team-old", "via": [FOLDER_A], "absentSince": PREVIOUS_TIME}])
+
+    def test_a_member_left_unnamed_makes_the_run_unclean(self):
+        # Every source answered, but a Metrics Scope number could not be named: the run did not
+        # place every member, so a project missing from the rows is not known to have left.
+        previous = self._previous(["team-a", "team-gone"])
+        broker = FakeBroker(assets={FOLDER_A: ["team-a"]}, scopes={"scope-project": ["111"]},
+                            fail={"111": "ERROR: PERMISSION_DENIED"})
+        document = self._build(broker, _scope(folders=["111111111111"], metricsScopes=["scope-project"]), previous)
+        self.assertNotIn("retiring", document)
+
+    def test_an_over_cap_member_has_not_left(self):
+        # Over the cap it gets no row, but the declaration still resolves it: not retiring.
+        previous = self._previous(["team-a", "team-b", "team-c"])
+        document = self._build(FakeBroker(assets={FOLDER_A: ["team-a", "team-b", "team-c"]}),
+                               _scope(folders=["111111111111"], maxProjects=2), previous)
+        row_ids = {r["id"] for r in document["projects"]}
+        retiring_ids = {e["id"] for e in document.get("retiring", [])}
+        self.assertLess(len(row_ids), 3, "the cap left a member without a row")
+        self.assertEqual(retiring_ids, set(), "an over-cap member is still in the resolved set")
+
+    def test_no_id_is_ever_both_a_row_and_retiring(self):
+        for previous_rows, listed in ((["a", "b", "c"], ["a"]), (["a"], ["a", "b"]), (["x"], ["y"])):
+            with self.subTest(previous_rows=previous_rows, listed=listed):
+                document = self._build(FakeBroker(assets={FOLDER_A: [f"team-{p}" for p in listed]}),
+                                       _scope(folders=["111111111111"]),
+                                       self._previous([f"team-{p}" for p in previous_rows]))
+                self.assertFalse({r["id"] for r in document["projects"]} & {e["id"] for e in document.get("retiring", [])})
+
+
+class ConsoleFieldsDocumentTest(unittest.TestCase):
+    def setUp(self):
+        p = mock.patch.object(pub, "log")
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_parse_document_keeps_well_formed_retiring_entries_only(self):
+        good = {"id": "team-gone", "via": [FOLDER_A], "absentSince": PREVIOUS_TIME}
+        raw = {"v": 1, "resolvedAt": PREVIOUS_TIME, "state": "ok", "projects": [],
+               "retiring": [good, {"id": "", "via": [], "absentSince": "x"}, {"id": "bad", "via": "x", "absentSince": "x"},
+                            "not an object"]}
+        self.assertEqual(pub.parse_document(json.dumps(raw))["retiring"], [good])
+        raw["retiring"] = "nonsense"
+        self.assertNotIn("retiring", pub.parse_document(json.dumps(raw)))
+
+    def test_an_error_document_carries_retiring_and_no_boundary(self):
+        previous = {"projects": [], "retiring": [{"id": "team-gone", "via": [FOLDER_A], "absentSince": PREVIOUS_TIME}]}
+        document = pub.error_document(None, previous)
+        self.assertEqual(document["retiring"], previous["retiring"])
+        self.assertNotIn("boundary", document, "an error document's boundary is unknown")
+
+    def test_retiring_goes_before_the_clusters_map_and_long_before_a_row(self):
+        rows = [{"id": f"p{i:029d}", "via": [FOLDER_A], "outcome": "ok", "confirmedAt": PREVIOUS_TIME} for i in range(50)]
+        retiring = [{"id": f"r{i:029d}", "via": [FOLDER_A], "absentSince": PREVIOUS_TIME} for i in range(400)]
+        clusters = {r["id"]: {"at": PREVIOUS_TIME, "clusters": [["us-central1", "web"]]} for r in rows}
+        doc = {"v": 1, "resolvedAt": PREVIOUS_TIME, "memberHash": MEMBER_HASH_VECTOR_HASH, "state": pub.STATE_OK,
+               "excludedProjects": [], "projects": rows, "clusters": clusters, "retiring": retiring, "boundary": True}
+        size = lambda d: len(json.dumps(d, separators=(",", ":")).encode())
+        without_retiring = {k: v for k, v in doc.items() if k != "retiring"}
+        without_retiring["retiringOmitted"] = 400
+        # A budget the document misses only by its retiring list: the clusters map stays.
+        with mock.patch.object(pub, "MAX_DOCUMENT_BYTES", size(without_retiring)):
+            published = json.loads(pub.encode_document(doc))
+        self.assertNotIn("retiring", published)
+        self.assertEqual(published["retiringOmitted"], 400)
+        self.assertIn("clusters", published, "the clusters map outlives the retiring list")
+        self.assertEqual(len(published["projects"]), 50)
+        # Smaller still: retiring, then the map, go; the rows still publish.
+        with mock.patch.object(pub, "MAX_DOCUMENT_BYTES", size(without_retiring) - 200):
+            published = json.loads(pub.encode_document(doc))
+        self.assertNotIn("retiring", published)
+        self.assertNotIn("clusters", published)
+        self.assertEqual(published["state"], pub.STATE_OK)
+        self.assertEqual(len(published["projects"]), 50)
+
+
 class MainTest(unittest.TestCase):
     PREVIOUS = {"v": 1, "resolvedAt": PREVIOUS_TIME, "state": "ok", "excludedProjects": ["legacy-1"], "projects": [
         {"id": "team-a", "via": [FOLDER_A], "outcome": "ok", "confirmedAt": PREVIOUS_TIME}]}

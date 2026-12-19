@@ -672,7 +672,21 @@ type DispatchScript struct {
 	Name           string `json:"name"`
 	Path           string `json:"path"`
 	TimeoutSeconds int    `json:"timeoutSeconds"`
+	// Bus is the AgentProfile's spec.scripts[].bus (#9951): the worker hands
+	// the script its own bus connection settings (ScriptBusProfile only).
+	// Omitted when false. A dispatcher or worker from before it drops the
+	// field, so the script gets no bus settings: it fails closed.
+	Bus bool `json:"bus,omitempty"`
 }
+
+// ScriptBusProfile and ScriptBusTier are the one profile and tier whose
+// scripts may be handed the bus (#9951): the auth callout grants the
+// decision-memory curator's subjects to those pods alone
+// (authcallout.helpersCuratorProfile and helpersCuratorTier).
+const (
+	ScriptBusProfile = "helpers"
+	ScriptBusTier    = "unattended"
+)
 
 // DrainingTier is one tier a live profile drains, until Until.
 type DrainingTier struct {

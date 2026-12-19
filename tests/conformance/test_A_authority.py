@@ -9268,10 +9268,12 @@ class A3TheTaskPlaneSubjectSaysWhoWroteIt(unittest.TestCase):
         The check is a closed list, not a search for task-plane spellings: a
         grant can be spelled in more ways than a search names (another lib
         helper, a new helper, a formatted string, a wildcard, a second
-        assignment). So each of the two functions must be the lines below and
-        no other line, and the pod branch of `Service.authorize` must pass the
-        grant set on unchanged. A change of one of the three changes this row
-        with it. This reads the source text. The refusals on a real server
+        assignment). So each of the four functions (`profileGrants`,
+        `profileWorkerGrants`, `helpersCuratorGrants`, `mapServesCurator`) must
+        be the lines below and no other line, and the pod branch of
+        `Service.authorize` must pass the grant set on with nothing added but
+        the helpers profile's curator subjects (#9951), from one call site. A
+        change of any of them changes this row with it. This reads the source text. The refusals on a real server
         are the Go tests of `a2a/authcallout`
         (`TestOnARealServerThePodConnectionReachesNoTaskSubject`).
         """
@@ -9357,12 +9359,74 @@ class A3TheTaskPlaneSubjectSaysWhoWroteIt(unittest.TestCase):
                 "iferr!=nil{",
                 'returndecision{},fmt.Errorf("%snarrowsonprofile%q,but%w",att.ServiceAccount,id.Profile,err)',
                 "}",
+                "ifc,ok:=helpersCuratorGrants(m,id.Profile,id.Tier,att.PodName);ok{",
+                "g.Publish=append(g.Publish,c.Publish...)",
+                "g.Subscribe=append(g.Subscribe,c.Subscribe...)",
+                "}",
                 "grants,user=g,att.PodName",
                 "break",
             ],
             [squeeze(line) for line in branch.group(1).splitlines() if line.strip()],
-            "the pod-connection branch of authorize does more than pass on what profileGrants derived",
+            "the pod-connection branch of authorize does more than pass on what profileGrants derived, and the "
+            "helpers profile's curator subjects",
         )
+        # The one addition, closed too (#9951, Brian's I-879 decision): the helpers
+        # profile only, a single-token pod only, only while the map holds the
+        # curator's plain identity; the curator's two publish subjects and the
+        # pod's own reply prefix, and nothing else.
+        curator_src = h.text("a2a_helpers_curator")
+
+        def curator_lines(name: str) -> list[str]:
+            body = re.sub(r"//[^\n]*", "", h.go_function_body(curator_src, name))
+            return [squeeze(line) for line in body.splitlines() if line.strip()]
+
+        self.assertEqual(
+            [
+                "funchelpersCuratorGrants(m*IdentityMap,profile,tier,podstring)(Grants,bool){",
+                "ifprofile!=helpersCuratorProfile||tier!=helpersCuratorTier||!lib.ValidSubjectToken(pod)||!mapServesCurator(m){",
+                "returnGrants{},false",
+                "}",
+                "returnGrants{",
+                "Publish:[]string{curatorQuerySubject,curatorOutcomesSubject},",
+                'Subscribe:[]string{curatorReplyPrefix+pod+".>"},',
+                "},true",
+                "}",
+            ],
+            curator_lines("helpersCuratorGrants"),
+            "helpersCuratorGrants is not the decided grant: the helpers profile, a single-token pod, the curator "
+            "rendered; two publish subjects and the pod's own reply prefix",
+        )
+        self.assertEqual(
+            [
+                "funcmapServesCurator(m*IdentityMap)bool{",
+                "ifm==nil{",
+                "returnfalse",
+                "}",
+                "for_,id:=rangem.Identities{",
+                'ifid.User==curatorIdentityUser&&id.Narrowing==""{',
+                "returntrue",
+                "}",
+                "}",
+                "returnfalse",
+                "}",
+            ],
+            curator_lines("mapServesCurator"),
+            "mapServesCurator no longer reads only the curator's plain identity",
+        )
+        # One call site, the pod-connection branch above: not a session pod's,
+        # the dispatcher's or a task connection's.
+        callers = [(path.name, line) for path in sorted((h.REPO_ROOT / "a2a" / "authcallout").glob("*.go"))
+                   if not path.name.endswith("_test.go")
+                   for line in path.read_text(encoding="utf-8").splitlines()
+                   if "helpersCuratorGrants(" in line and "func helpersCuratorGrants" not in line]
+        self.assertEqual(1, len(callers), f"helpersCuratorGrants must have one call site, the pod branch; found {callers}")
+        for constant, value in (("helpersCuratorProfile", '"helpers"'), ("helpersCuratorTier", '"unattended"'),
+                                ("curatorIdentityUser", '"curator"'),
+                                ("curatorQuerySubject", '"a2a.memory.query"'),
+                                ("curatorOutcomesSubject", '"a2a.topics.agent.platform.curator-outcomes"'),
+                                ("curatorReplyPrefix", '"a2a.memory.reply."')):
+            self.assertRegex(curator_src, rf"(?m)^\s*{constant}\s*=\s*{re.escape(value)}\s*$",
+                             f"{constant} is not {value}")
         self.assertIn(
             "executorTaskGrants(profile, task, stem)", h.go_function_body(src, "profileTaskGrants"),
             "the task connection no longer derives one task's grants; a task then has no connection for its events",
