@@ -478,9 +478,10 @@ func hermesCronMounts(agent *agentv1alpha1.PlatformAgent) []corev1.VolumeMount {
 }
 
 // hermesCronYieldConfigMap is the yield list the agent mounts read-only.
-// profiles (migrated jobs, profile to ids) is rendered only from the release
-// whose agent reads it (hermesCronProfilesWritable), as version 2; before
-// that the list is version 1, which the older reader takes.
+// profiles (migrated jobs, profile to ids) is rendered as version 2 only from
+// the release after the one whose agent reads it (hermesCronProfilesWritable),
+// and only with an entry; otherwise the list is version 1, which any reader
+// takes.
 func hermesCronYieldConfigMap(agent *agentv1alpha1.PlatformAgent, yield []string, profiles map[string][]string, zoned map[string]map[string]bool) (*corev1.ConfigMap, error) {
 	if yield == nil {
 		yield = []string{}
@@ -631,7 +632,7 @@ func (r *PlatformAgentReconciler) reconcileHermesCron(ctx context.Context, agent
 			// the jobs left off run on Hermes cron beside their schedules.
 			v.status, v.reason = metav1.ConditionFalse, reasonHermesCronOverBound
 		}
-		v.message += hermesCronMigratedClause(migrated, profilesWritable)
+		v.message += hermesCronMigratedClause(migrated, profilesWritable, v.reason != reasonHermesCronYieldUnreadable)
 		apimeta.SetStatusCondition(&agent.Status.Conditions, metav1.Condition{
 			Type: hermesCronConditionType, Status: v.status, Reason: v.reason,
 			Message: truncateForCondition(v.message, hermesCronMessageMaxChars), ObservedGeneration: agent.Generation,

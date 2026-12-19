@@ -22,12 +22,12 @@ import (
 // profile's store alone.
 
 // hermesCronProfilesSince is the first release whose agent image reads a
-// yield list's profiles map (version 2; cron_off_gate.py, piece 3a). Until
-// this release is at or after it, the operator renders version 1 with no
-// profile entries, so an agent with the version 1 reader never reads the
-// list as unreadable mid-rollout, and every migrated job runs on Hermes
-// cron alone (its schedule doesn't fire before #9880's fire path either).
-// "" until known: nothing migrated yields.
+// yield list's profiles map (version 2; cron_off_gate.py, piece 3a). The
+// operator renders version 2 only from the release after it
+// (hermesCronProfilesWritable), so an agent pod still on the previous image
+// never reads the list as unreadable mid-rollout; until then the list is
+// version 1 and every migrated job runs on Hermes cron alone. "" until known:
+// nothing migrated yields.
 var hermesCronProfilesSince = ""
 
 // hermesCronMigratedSince is the first release whose operator fires a
@@ -59,6 +59,16 @@ const (
 	// inside the reader's whole-file cap (MAX_FILE_BYTES, 256 KiB) beside the
 	// built-in lists.
 	hermesCronMaxProfileBytes = 192 << 10
+	// hermesCronProfileEntryOverhead is a profile entry's rendered bytes
+	// besides its ids: its quoted name, the two list keys, brackets and
+	// separators, rounded up.
+	hermesCronProfileEntryOverhead = 32
+	// hermesCronProfileIDOverhead is an id's rendered bytes besides itself:
+	// its quotes and a separator.
+	hermesCronProfileIDOverhead = 3
+	// hermesCronProfileIDCopies is how many times each id is rendered: once
+	// under yield and once under mark (the most marks can hold).
+	hermesCronProfileIDCopies = 2
 )
 
 // hermesCronMaxIDLen is the longest job id the agent's reader accepts
@@ -183,13 +193,14 @@ func hermesCronMigratedJobs(schedules map[string]*agentv1alpha1.AgentSchedule, p
 		}
 		// The entry's rendered size: the name and its two lists, each id
 		// quoted twice (yield and mark) with separators.
-		entry := len(p) + 32
+		entry := len(p) + hermesCronProfileEntryOverhead
 		kept := 0
 		for _, id := range ids {
-			if size+entry+2*(len(id)+3) > hermesCronMaxProfileBytes {
+			idBytes := hermesCronProfileIDCopies * (len(id) + hermesCronProfileIDOverhead)
+			if size+entry+idBytes > hermesCronMaxProfileBytes {
 				break
 			}
-			entry += 2 * (len(id) + 3)
+			entry += idBytes
 			kept++
 		}
 		if kept == 0 {
@@ -310,13 +321,18 @@ func (r *PlatformAgentReconciler) hermesCronProvenancePolicy(ctx context.Context
 // adoption because their Hermes time zone isn't UTC (the import's own reason
 // text), and why none yield when that is the provenance policy or the agent
 // image's reader.
-func hermesCronMigratedClause(m hermesCronMigrated, profilesWritable bool) string {
+func hermesCronMigratedClause(m hermesCronMigrated, profilesWritable, listRead bool) string {
 	if m.total == 0 {
 		return ""
 	}
 	out := ""
-	if m.yielded > 0 {
+	switch {
+	case m.yielded > 0 && listRead:
 		out += fmt.Sprintf("; %d migrated jobs yield to their AgentSchedules", m.yielded)
+	case m.yielded > 0:
+		// The agent can't read the list, so these don't yield there: their
+		// Hermes copies run beside their schedules.
+		out += fmt.Sprintf("; %d migrated jobs should yield under their profiles", m.yielded)
 	}
 	if len(m.nonUTC) > 0 {
 		out += fmt.Sprintf("; %d migrated AgentSchedules wait, so their jobs keep running on Hermes cron: %s (%s)", len(m.nonUTC), namedList(m.nonUTC), MigratedNonUTCReason)

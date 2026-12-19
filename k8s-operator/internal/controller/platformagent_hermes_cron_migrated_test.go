@@ -161,8 +161,8 @@ func TestTheProfilesMapAtTheReadersBoundsListsEverything(t *testing.T) {
 	if got.yielded != hermesCronMaxProfileIDs || len(got.yield) != hermesCronMaxProfiles || got.overBound != 0 || got.running != 0 {
 		t.Fatalf("at the bounds: %d yielded in %d profiles, %d over, %d running", got.yielded, len(got.yield), got.overBound, got.running)
 	}
-	if strings.Contains(hermesCronMigratedClause(got, true), "bounds") {
-		t.Fatalf("at the bounds the condition says over: %s", hermesCronMigratedClause(got, true))
+	if strings.Contains(hermesCronMigratedClause(got, true, true), "bounds") {
+		t.Fatalf("at the bounds the condition says over: %s", hermesCronMigratedClause(got, true, true))
 	}
 }
 
@@ -648,12 +648,16 @@ func TestTheProfilesMapStaysWithinItsByteBudget(t *testing.T) {
 		scheds[s.Name] = s
 	}
 	got := hermesCronMigratedJobs(scheds, true, inForce)
-	withProfileReleases(t, hermesCronThisRelease(), "0.1.0", "0.1.0", "0.1.0")
+	withProfileReleases(t, "0.70.0", "0.1.0", "0.1.0", "0.1.0")
 	cm, err := hermesCronYieldConfigMap(hermesCronAgent(hermesCronOff, 3), nil, got.yield, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n := len(cm.Data[hermesCronYieldKey]); n > 256<<10 || got.overBound == 0 || got.yielded+got.overBound != hermesCronMaxProfileIDs {
+	data := cm.Data[hermesCronYieldKey]
+	if !strings.Contains(data, `"version":2`) || !strings.Contains(data, `"profiles"`) {
+		t.Fatalf("no version 2 profiles map rendered: %.200s", data)
+	}
+	if n := len(data); n > 256<<10 || got.overBound == 0 || got.yielded+got.overBound != hermesCronMaxProfileIDs {
 		t.Fatalf("rendered %d bytes, %d yielded, %d over", n, got.yielded, got.overBound)
 	}
 }
@@ -705,5 +709,17 @@ func TestACRDWithoutBothNewerFieldsRecordsEach(t *testing.T) {
 	r.noteHermesCronEcho(ctx, agent, wrote)
 	if r.hermesCronPruned(agent) || !r.hermesCronRemainingPruned(agent) || !r.hermesCronSuspendedMigratedPruned(agent) {
 		t.Fatalf("records: block %v remaining %v suspended %v", r.hermesCronPruned(agent), r.hermesCronRemainingPruned(agent), r.hermesCronSuspendedMigratedPruned(agent))
+	}
+}
+
+// With the list unreadable, the migrated clause says those jobs should
+// yield, not that they do.
+func TestTheMigratedClauseDoesNotClaimAYieldTheAgentCantRead(t *testing.T) {
+	m := hermesCronMigrated{yielded: 2, total: 2}
+	if c := hermesCronMigratedClause(m, true, true); !strings.Contains(c, "2 migrated jobs yield") {
+		t.Fatalf("read: %q", c)
+	}
+	if c := hermesCronMigratedClause(m, true, false); strings.Contains(c, "migrated jobs yield to") || !strings.Contains(c, "should yield") {
+		t.Fatalf("unreadable: %q", c)
 	}
 }
