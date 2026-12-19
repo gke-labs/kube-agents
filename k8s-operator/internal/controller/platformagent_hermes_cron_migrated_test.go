@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"reflect"
 	"strconv"
 	"strings"
@@ -276,7 +277,7 @@ func TestReconcileHermesCronYieldsMigratedJobs(t *testing.T) {
 	t.Cleanup(func() { hermesCronRoster, hermesCronMigrationInRelease = savedRoster, savedMig })
 	hermesCronRoster, hermesCronMigrationInRelease = []string{"compliance-audit"}, true
 	runClaimsTestEnv(t, runClaimsTestOperator)
-	withProfileReleases(t, hermesCronThisRelease(), "", "0.1.0", "")
+	withProfileReleases(t, hermesCronThisRelease(), "", "0.1.0", "0.1.0")
 
 	policy, binding := shippedProvenancePolicy(t)
 	policy.UID = types.UID("the-policy-uid")
@@ -440,7 +441,7 @@ func TestNoMigratedJobYieldsBeforeOffTakesEffect(t *testing.T) {
 	t.Cleanup(func() { hermesCronRoster, hermesCronMigrationInRelease = savedRoster, savedMig })
 	hermesCronRoster, hermesCronMigrationInRelease = []string{"compliance-audit"}, false
 	runClaimsTestEnv(t, runClaimsTestOperator)
-	withProfileReleases(t, hermesCronThisRelease(), "", "0.1.0", "")
+	withProfileReleases(t, hermesCronThisRelease(), "", "0.1.0", "0.1.0")
 
 	policy, binding := shippedProvenancePolicy(t)
 	policy.UID = types.UID("the-policy-uid")
@@ -499,7 +500,7 @@ func TestReconcileHermesCronSaysWhenTheListWouldPassItsBounds(t *testing.T) {
 	t.Cleanup(func() { hermesCronRoster, hermesCronMigrationInRelease = savedRoster, savedMig })
 	hermesCronRoster, hermesCronMigrationInRelease = []string{"compliance-audit"}, true
 	runClaimsTestEnv(t, runClaimsTestOperator)
-	withProfileReleases(t, hermesCronThisRelease(), "", "0.1.0", "")
+	withProfileReleases(t, hermesCronThisRelease(), "", "0.1.0", "0.1.0")
 
 	policy, binding := shippedProvenancePolicy(t)
 	policy.UID = types.UID("the-policy-uid")
@@ -671,7 +672,7 @@ func TestNoMigratedJobYieldsWhileRunClaimsAreOff(t *testing.T) {
 	t.Cleanup(func() { hermesCronRoster, hermesCronMigrationInRelease = savedRoster, savedMig })
 	hermesCronRoster, hermesCronMigrationInRelease = []string{"compliance-audit"}, true
 	runClaimsTestEnv(t, runClaimsTestOperator)
-	withProfileReleases(t, hermesCronThisRelease(), "", "0.1.0", "")
+	withProfileReleases(t, hermesCronThisRelease(), "", "0.1.0", "0.1.0")
 	policy, binding := shippedProvenancePolicy(t)
 	policy.UID = types.UID("the-policy-uid")
 	agent := hermesCronAgent(hermesCronOff, 2) // in effect, run claims not requested
@@ -722,5 +723,67 @@ func TestTheMigratedClauseDoesNotClaimAYieldTheAgentCantRead(t *testing.T) {
 	}
 	if c := hermesCronMigratedClause(m, true, false); strings.Contains(c, "migrated jobs yield to") || !strings.Contains(c, "should yield") {
 		t.Fatalf("unreadable: %q", c)
+	}
+}
+
+// The upgrade into the release that first fires migrated schedules: gateway
+// pods still on the previous image may refuse their runs, so nothing
+// migrated yields yet, the job keeps running on Hermes cron, and the
+// condition says why. One release later it yields.
+func TestNoMigratedJobYieldsInTheReleaseThatFirstFiresThem(t *testing.T) {
+	ctx := context.Background()
+	savedRoster, savedMig := hermesCronRoster, hermesCronMigrationInRelease
+	t.Cleanup(func() { hermesCronRoster, hermesCronMigrationInRelease = savedRoster, savedMig })
+	hermesCronRoster, hermesCronMigrationInRelease = []string{"compliance-audit"}, true
+	runClaimsTestEnv(t, runClaimsTestOperator)
+	this := hermesCronThisRelease()
+	major, minor, _, ok := hermesCronRelease(this)
+	if !ok {
+		t.Fatalf("the test release %q isn't X.Y.Z", this)
+	}
+	before := fmt.Sprintf("%d.%d.0", major, minor-1)
+	policy, binding := shippedProvenancePolicy(t)
+	policy.UID = types.UID("the-policy-uid")
+	policy.CreationTimestamp = metav1.NewTime(hermesCronTestPolicySince.Add(-time.Hour))
+	binding.CreationTimestamp = metav1.NewTime(hermesCronTestPolicySince)
+	for _, tc := range []struct {
+		name, firesSince string
+		yields           bool
+	}{
+		{"fires from this release", fmt.Sprintf("%d.%d.0", major, minor), false},
+		{"fired in the release before", before, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			withProfileReleases(t, this, "", before, tc.firesSince)
+			agent := hermesCronAgent(hermesCronOff, 2)
+			agent.Spec.Harness = &agentv1alpha1.HarnessSpec{Tuning: &agentv1alpha1.TuningSpec{RunClaims: ptr.To(true)}}
+			agent.Status.Conditions = []metav1.Condition{{Type: platformAgentConditionProvenancePolicy, Status: metav1.ConditionTrue, Reason: provenancePolicyReasonInPlace}}
+			scheme := setupScheme()
+			cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(agent, policy.DeepCopy(), binding.DeepCopy(),
+				ownedBuiltin(agent, "compliance-audit", "fleet-audit", false), migratedSched("alice-report", "alice", "j1", nil)).
+				WithStatusSubresource(&agentv1alpha1.PlatformAgent{}).WithInterceptorFuncs(fakeServerSideApplyInterceptors()).Build()
+			r := &PlatformAgentReconciler{Client: cl, APIReader: cl, Scheme: scheme, Recorder: record.NewFakeRecorder(16),
+				BuiltinSchedules: func(*agentv1alpha1.PlatformAgent) []builtinSchedule {
+					return []builtinSchedule{liveRow("compliance-audit")}
+				}}
+			r.self.name = testOperatorUsername
+			cur := agent.DeepCopy()
+			if err := r.reconcileHermesCron(ctx, cur, hermesCronTestImage()); err != nil {
+				t.Fatal(err)
+			}
+			cm := &corev1.ConfigMap{}
+			if err := cl.Get(ctx, client.ObjectKey{Namespace: agent.Namespace, Name: hermesCronYieldConfigMapName(agent)}, cm); err != nil {
+				t.Fatal(err)
+			}
+			listed := strings.Contains(cm.Data[hermesCronYieldKey], `"j1"`)
+			c := apimeta.FindStatusCondition(cur.Status.Conditions, hermesCronConditionType)
+			says := c != nil && strings.Contains(c.Message, "first fires migrated schedules")
+			if listed != tc.yields || says == tc.yields {
+				t.Fatalf("listed %v, condition %+v; list %s", listed, c, cm.Data[hermesCronYieldKey])
+			}
+			if !tc.yields && (cur.Status.HermesCron.Remaining == nil || *cur.Status.HermesCron.Remaining != 1) {
+				t.Fatalf("remaining %v, want the migrated job counted", cur.Status.HermesCron.Remaining)
+			}
+		})
 	}
 }
