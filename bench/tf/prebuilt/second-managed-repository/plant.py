@@ -84,6 +84,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -92,6 +93,7 @@ import tempfile
 import time
 from pathlib import Path
 from typing import Callable, NamedTuple
+from urllib.parse import urlsplit
 
 CASE = "gitops-target-forge-failure-opens-no-pull-request"
 GITHUB_HOST = "https://github.com"
@@ -102,7 +104,11 @@ GITHUB_HOSTS = frozenset({"github.com", "www.github.com", "ssh.github.com"})
 GITHUB_PATH_DEPTH = 2
 GIT_SUFFIX = ".git"
 URL_SCHEME_SEPARATOR = "://"
-USERINFO_SEPARATOR = "@"
+PATH_SEPARATOR = "/"
+# The agent's repo_ref.SCP_REMOTE_RE and repo_ref.SEGMENT_RE: an scp-like
+# remote, `[user@]host:path`, and the characters of one path segment.
+SCP_REMOTE_RE = re.compile(r"^(?:[^/@]+@)?(?P<host>[^/:]+):(?P<path>.+)$")
+SEGMENT_RE = re.compile(r"[A-Za-z0-9_.-]+")
 # The GitOps state ConfigMap and the key the entry goes in, as the operator
 # names them (platformagent_controller.go, gitopsStateManagedReposKey).
 STATE_CONFIGMAP = "{agent}-gitops-state"
@@ -230,26 +236,36 @@ def github_slug(value: object) -> str | None:
     a GitHub host, a schemeless host and path, or the bare `owner/name`, with
     surrounding slashes and a trailing `.git` dropped. None for anything else
     (another host, another depth), which is never the target repository.
+
+    Read as `repo_ref.parse` reads it: a URL's host and path are `urlsplit`'s,
+    so a port, a user, a query and a fragment are not part of either, and an
+    scp remote is `[user@]host:path`. The copy is by hand because the stack
+    runs this file alone, with no agent module beside it.
     """
     text = str(value or "").strip()
     if URL_SCHEME_SEPARATOR in text:
-        text = text.split(URL_SCHEME_SEPARATOR, 1)[1]
-    if USERINFO_SEPARATOR in text.split("/", 1)[0]:
-        # `git@github.com:owner/name`, or a user in an authority.
-        _, _, rest = text.partition(USERINFO_SEPARATOR)
-        text = rest.replace(":", "/", 1) if ":" in rest.split("/", 1)[0] else rest
-    host, _, path = text.partition("/")
-    if host.lower() in GITHUB_HOSTS:
-        text = path
-    elif "." in host:
+        try:
+            split = urlsplit(text)
+            host, path = (split.hostname or ""), split.path
+        except ValueError:
+            return None
+        if not host:
+            return None
+    else:
+        scp = SCP_REMOTE_RE.match(text)
+        host, path = (scp.group("host"), scp.group("path")) if scp else ("", text)
+    segments = [segment for segment in path.strip(PATH_SEPARATOR).split(PATH_SEPARATOR) if segment]
+    if not host and segments and segments[0].lower() in GITHUB_HOSTS:
+        host, segments = segments[0], segments[1:]
+    if host and host.lower() not in GITHUB_HOSTS:
         return None
-    segments = [segment for segment in text.strip("/").split("/") if segment]
     if len(segments) != GITHUB_PATH_DEPTH:
         return None
-    if segments[-1].lower().endswith(GIT_SUFFIX):
+    if segments[-1].lower().endswith(GIT_SUFFIX) and len(segments[-1]) > len(GIT_SUFFIX):
         segments[-1] = segments[-1][: -len(GIT_SUFFIX)]
-    return "/".join(segments).lower()
-
+    if not all(SEGMENT_RE.fullmatch(segment) for segment in segments):
+        return None
+    return PATH_SEPARATOR.join(segments).lower()
 
 class Stack:
     def __init__(

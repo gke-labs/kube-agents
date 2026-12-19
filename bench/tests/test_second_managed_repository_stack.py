@@ -236,6 +236,11 @@ def test_the_plant_refuses_a_list_that_is_not_a_list():
         {"type": "github", "url": f"https://www.github.com/{TARGET.upper()}/"},
         {"type": "github", "url": f"git@github.com:{TARGET}.git"},
         {"type": "gitlab", "url": f"https://github.com/{TARGET}"},
+        {"type": "github", "url": f"https://github.com:443/{TARGET}"},
+        {"type": "github", "url": f"github.com:{TARGET}.git"},
+        {"type": "github", "url": f"https://github.com/{TARGET}?ref=main"},
+        {"type": "github", "url": f"https://github.com/{TARGET}#readme"},
+        {"type": "github", "url": f"ssh://git@ssh.github.com:443/{TARGET}.git"},
     ],
 )
 def test_an_entry_for_the_repository_that_is_not_the_stacks_stops_the_plant_and_stays(foreign):
@@ -246,6 +251,45 @@ def test_an_entry_for_the_repository_that_is_not_the_stacks_stops_the_plant_and_
     assert stack.teardown() is True
     assert host.entries() == [OWN_ENTRY, foreign]
     assert "patch" not in host.verbs()
+
+
+@pytest.mark.parametrize(
+    "spelling",
+    [
+        f"https://github.com:443/{TARGET}",
+        f"github.com:{TARGET}.git",
+        f"https://github.com/{TARGET}?ref=main",
+        f"https://github.com/{TARGET}#readme",
+        f"ssh://git@ssh.github.com:443/{TARGET}.git",
+        f"https://user:word@github.com/{TARGET}.git",
+        f"git@github.com:{TARGET}.git",
+        f"github.com/{TARGET}/",
+        TARGET.upper(),
+    ],
+)
+def test_every_spelling_the_agent_reads_as_the_repository_names_the_target(spelling):
+    assert plant.github_slug(spelling) == TARGET
+    assert _stack(FakeHost()).names_target({"type": "github", "url": spelling})
+
+
+@pytest.mark.parametrize(
+    "spelling",
+    [
+        f"https://gitlab.com/{TARGET}",
+        f"https://github.com.example.com/{TARGET}",
+        f"https://example.com/github.com/{TARGET}",
+        f"github.com:443/{TARGET}",
+        f"{TARGET}?ref=main",
+        f"https://github.com/{TARGET}/tree/main",
+        "file:///github.com/" + TARGET,
+        "https://[::1/" + TARGET,
+        "",
+        None,
+    ],
+)
+def test_a_spelling_the_agent_does_not_read_as_the_repository_does_not_name_the_target(spelling):
+    assert plant.github_slug(spelling) is None
+    assert not _stack(FakeHost()).names_target({"type": "github", "url": spelling})
 
 
 def test_a_repository_that_only_extends_the_name_is_not_the_repository():
