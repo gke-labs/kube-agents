@@ -1911,6 +1911,7 @@ all.
 broker's managed-repository check means, the minter's one-policy-per-repository model, and every
 job in section 3, each of which assumes a finite list it can walk. It is a design of its own, and
 nothing here blocks it: the budget and the batch verb are what such a list would need first.
+[`repository-group-selection.md`](repository-group-selection.md) is the draft of that design.
 
 ## 15. Open items for the build
 
