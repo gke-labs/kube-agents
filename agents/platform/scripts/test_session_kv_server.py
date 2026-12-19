@@ -18037,7 +18037,7 @@ class TestTriageGate(unittest.TestCase):
     def test_the_inject_route_refuses_a_session_id_outside_the_accepted_characters(self):
         over_length = "k" * (session_kv_server.TRIAGE_GATE_SESSION_ID_MAX_CHARS + 1)
         body = {"message": json.dumps(self._event())}
-        for segment in ("%2E%2E", "k8s-evt-1%3Fx%3D1", "k8s-evt-1%23x", ".hidden", over_length):
+        for segment in ("%2E%2E", "k8s-evt-1%3Fx%3D1", "k8s-evt-1%23x", ".hidden", "_ops", "-ops", over_length):
             with self.subTest(segment=segment[:40]), \
                     patch.object(session_kv_server, "_dispatch_inject") as dispatch, \
                     patch.object(session_kv_server, "_stamp_watcher_session_origin") as stamp:
