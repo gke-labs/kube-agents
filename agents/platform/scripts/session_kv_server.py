@@ -23,6 +23,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -3635,6 +3636,12 @@ ALERT_SENT_WITHOUT_THREAD = "\x00alert-sent-without-thread"
 # of a home channel and kept it for the digest it posts once one is set
 # (chat_notify.kept). Nothing posted now; the caller must not re-send.
 ALERT_KEPT_FOR_DIGEST = "\x00alert-kept-for-digest"
+# `_post_initial_alert`'s fifth outcome, on a bounded send alone (the triage
+# gate's): the gateway's chat route was not there (chat_notify.route_unavailable,
+# a gateway rollout or its bind retry). Nothing was posted, and the bound left no
+# time to wait the route out, so the caller counts the platform as untried and
+# the gate's unbounded walk posts it, retrying the route as `/inject` does.
+ALERT_ROUTE_UNAVAILABLE = "\x00alert-route-unavailable"
 # What became of a row's alert, as `_post_alert_for_row` reports it and the
 # triage gate answers it (`alert.status`).
 ALERT_STATUS_POSTED = "posted"
@@ -3670,8 +3677,10 @@ def _run_alert_send(
     ``wait_seconds`` is the triage gate's deadline for a routed send
     (`_gate_post_alert`): `a2a notify` waits that long for the gateway, the
     child is killed at it, and the route is not retried, since the retries are
-    longer than the gate's whole budget. A kill reads as sent, unconfirmed, as
-    any timed-out send does (`_post_initial_alert`).
+    longer than the gate's whole budget: `_post_initial_alert` answers
+    `ALERT_ROUTE_UNAVAILABLE` and the gate's unbounded walk retries it. A kill
+    reads as sent, unconfirmed, as any timed-out send does
+    (`_post_initial_alert`).
     """
     bounded = wait_seconds is not None and chat_notify.routes(active_platform)
     delays = chat_notify.NOTIFY_ROUTE_RETRY_DELAYS_SECONDS if chat_notify.routes(active_platform) and not bounded else ()
@@ -3726,12 +3735,14 @@ def _post_initial_alert(
     """Send the initial warning alert and return the thread/message ID.
 
     Posts with `hermes send`, or with `a2a notify` for the platform the A2A
-    gateway holds (chat_notify.py). Four outcomes, not two: a thread
+    gateway holds (chat_notify.py). Five outcomes, not two: a thread
     id, `None` when the send failed, :data:`ALERT_SENT_WITHOUT_THREAD` when
     it succeeded (or may have) and the id could not be read, and
     :data:`ALERT_KEPT_FOR_DIGEST` when the gateway kept it for want of a home
     channel (the caller records it as kept and does not re-send). The route's own docstring names that third case as one that has
     happened here, and it is the one where a retry does damage rather than good.
+    On a bounded send (``wait_seconds``) alone, :data:`ALERT_ROUTE_UNAVAILABLE`
+    when the gateway's route was not there: nothing posted, and untried.
     A thread id the gateway answered with carries the chat it named
     (`_AlertThread`, read with `_alert_chat`).
     """
@@ -3758,6 +3769,12 @@ def _post_initial_alert(
         if chat_notify.kept(exc.returncode):
             logger.warning(f"Alert to '{active_platform}' was refused for want of a home channel and kept by the gateway for its digest")
             return ALERT_KEPT_FOR_DIGEST
+        if wait_seconds is not None and chat_notify.route_unavailable(exc.returncode):
+            logger.warning(
+                f"Alert to '{active_platform}': the gateway's route is not there within the gate's bound; "
+                "leaving it to the unbounded send"
+            )
+            return ALERT_ROUTE_UNAVAILABLE
         logger.error(f"Failed to post warning alert. Stdout: {exc.stdout}. Stderr: {exc.stderr}. Exc: {exc}")
     except subprocess.TimeoutExpired as exc:
         # Killed mid-send: the post may have landed before the hang, so like
@@ -5551,10 +5568,14 @@ def _stall_agent_query(payload: Dict[str, Any]) -> str:
 
 
 def _start_agent_turn(api_url: str, session_id: str, query: str, headers: Dict[str, str]) -> _GatewayAttempt:
-    """Post the agent query request to execute the diagnostic reasoning loop."""
+    """Post the agent query request to execute the diagnostic reasoning loop.
+
+    The session id is quoted as one path segment; an id of the shape the store
+    issues has no character the quoting changes.
+    """
     try:
         req = urllib.request.Request(
-            f"{api_url}/api/sessions/{session_id}/chat",
+            f"{api_url}/api/sessions/{urllib.parse.quote(session_id, safe='')}/chat",
             data=json.dumps({"message": query}).encode("utf-8"),
             headers=headers,
             method="POST"
@@ -5862,7 +5883,8 @@ def _post_alert_for_row(
     ``deadline`` (``time.monotonic()``) bounds each send and ends the walk once
     it passes; ``record_failure=False`` leaves the row's delivery to a later
     walk over the platforms it left out; and ``left_out``, when given, gets the
-    candidates the deadline left untried, whose walk records the delivery then.
+    candidates left untried, by the deadline or by a route that was not there
+    (`ALERT_ROUTE_UNAVAILABLE`), whose walk records the delivery then.
     """
     # 1. Post initial warning notification to Google Chat or Slack.
     #
@@ -5909,7 +5931,7 @@ def _post_alert_for_row(
             if deadline is not None:
                 wait_seconds = deadline - time.monotonic()
                 if wait_seconds < TRIAGE_GATE_MIN_SEND_S:
-                    untried = list(walk[index:])
+                    untried.extend(walk[index:])
                     break
             message = _alert_for(candidate, alert_msg, slack_alert_msg)
             thread_id = (
@@ -5931,6 +5953,14 @@ def _post_alert_for_row(
                 active_platform, thread_id = candidate, None
                 notice = _TriageNotice(candidate, "", _alert_for(candidate, alert_msg, slack_alert_msg))
                 break
+            if thread_id == ALERT_ROUTE_UNAVAILABLE:
+                # A bounded send found the gateway's route not there: nothing
+                # posted, and no time to wait it out. Untried, like a platform
+                # the budget never reached, so the gate's unbounded walk posts
+                # it; the next platform may still take it now.
+                untried.append(candidate)
+                thread_id = None
+                continue
             if thread_id:
                 active_platform = candidate
                 break
@@ -9001,6 +9031,24 @@ TRIAGE_GATE_SWEEP_SECONDS = 30
 # A task id is the gateway's run id; this bounds what is stored for it.
 TRIAGE_TASK_ID_MAX_CHARS = 200
 TRIAGE_GATE_SESSION_ID_MAX_CHARS = 200
+# The shape of a session id the gate and the inject route accept: what
+# `create_session` issues (`k8s-evt-<hex>`) and what the event watcher sends,
+# including an operator-set shared-mode id (its `sessionIDPattern`, which
+# matches this one): letters, digits, dot, underscore and hyphen, starting
+# with a letter or digit.
+INJECT_SESSION_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+
+
+def _refuse_unshaped_session_id(session_id: str) -> None:
+    """Refuse, with a 400, a session id outside `INJECT_SESSION_ID_RE` or over the length bound."""
+    if len(session_id) > TRIAGE_GATE_SESSION_ID_MAX_CHARS or not INJECT_SESSION_ID_RE.fullmatch(session_id):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "session_id must be letters, digits, '.', '_' or '-', "
+                f"starting with a letter or digit, and at most {TRIAGE_GATE_SESSION_ID_MAX_CHARS} characters"
+            ),
+        )
 
 
 def _parse_inject_body(request_data: Dict[str, Any]) -> Dict[str, Any]:
@@ -9127,7 +9175,8 @@ def _gate_post_alert(
     and the walk stops there, as the inject path's does. A walk that starts on
     a platform the gateway does not route is queued whole, since its sends can
     take minutes, and so is one the budget no longer has time for; so are the
-    platforms a failed routed walk left out.
+    platforms a failed routed walk left out, including one whose route was not
+    there (`ALERT_ROUTE_UNAVAILABLE`), which the queued walk waits out.
     """
     platforms = enabled_chat_platforms()
     if platforms == [DEFAULT_CHAT_PLATFORM] and _chat_platforms_disabled():
@@ -9390,8 +9439,9 @@ def triage_gate(
     if WATCHER_FEATURE_SUBMIT_TRIAGE not in features:
         raise HTTPException(status_code=400, detail=f"X-Watcher-Features must list {WATCHER_FEATURE_SUBMIT_TRIAGE}")
     session_id = request_data.get("session_id")
-    if not isinstance(session_id, str) or not session_id or len(session_id) > TRIAGE_GATE_SESSION_ID_MAX_CHARS:
+    if not isinstance(session_id, str) or not session_id:
         raise HTTPException(status_code=400, detail="session_id is required")
+    _refuse_unshaped_session_id(session_id)
     payload = _parse_inject_body(request_data)
     kind = payload.get("kind")
     if kind not in (INJECT_KIND_EVENT, INJECT_KIND_DRIFT):
@@ -9516,6 +9566,7 @@ def inject_message(
     would render a drifted ConfigMap as a Pod alert that names an object nobody
     touched.
     """
+    _refuse_unshaped_session_id(session_id)
     raw_message = request_data.get("message", "")
     if not raw_message:
         raise HTTPException(status_code=400, detail="message field is required")

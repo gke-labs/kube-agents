@@ -153,6 +153,23 @@ def _budget_seconds() -> int:
     return value if value > 0 else DEFAULT_BUDGET_SECONDS
 
 
+# The Hermes cron off-switch's persistent mark (MARK_FIELD/MARK_VALUE in
+# deploy/docker/patches/cron_off_gate.py; profile_scaffold holds the copies).
+YIELD_MARK_FIELD = "disabled_by"
+YIELD_MARK_VALUE = "kube-agents-hermes-cron"
+
+
+def _yield_mark_lift_pending(job: dict) -> bool:
+    """A record our mark turned off whose mark the next tick would lift."""
+    if job.get(YIELD_MARK_FIELD) != YIELD_MARK_VALUE:
+        return False
+    try:
+        from profile_scaffold import yield_mark_lift_pending
+    except Exception:  # noqa: BLE001 - no scaffold beside this script: nothing to lift
+        return False
+    return yield_mark_lift_pending(str(job.get("id", "")))
+
+
 def due_job_ids(store: Path, now: datetime) -> list[str]:
     """Ids of the jobs in ``store`` that look due — the spawn filter.
 
@@ -162,9 +179,13 @@ def due_job_ids(store: Path, now: datetime) -> list[str]:
     them on the next tick and the one failure this script must never have is a
     profile it quietly stops visiting.
 
-    ``enabled`` is the only gate. It covers pausing too — ``cron.pause_job``
+    ``enabled`` is the gate. It covers pausing too — ``cron.pause_job``
     sets ``enabled: False`` alongside ``state: "paused"`` — and it is the same
-    key the real scheduler tests first.
+    key the real scheduler tests first. The one disabled record that counts is
+    one the Hermes cron off-switch's mark turned off and the operator's list no
+    longer marks (``_yield_mark_lift_pending``): only a tick lifts that mark in
+    the running pod, so the spawn filter must not wait for another job to come
+    due, or the job would run nowhere until a restart.
     """
     try:
         data = json.loads(store.read_text(encoding="utf-8"))
@@ -181,9 +202,13 @@ def due_job_ids(store: Path, now: datetime) -> list[str]:
 
     due: list[str] = []
     for job in jobs:
-        if not isinstance(job, dict) or not job.get("enabled", True):
+        if not isinstance(job, dict):
             continue
         job_id = str(job.get("id") or job.get("name") or "?")
+        if not job.get("enabled", True):
+            if _yield_mark_lift_pending(job):
+                due.append(job_id)
+            continue
         next_run = job.get("next_run_at")
         if not isinstance(next_run, str) or not next_run:
             # Never scheduled — a job the image has just added, or one whose

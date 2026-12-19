@@ -96,9 +96,10 @@ DOC_CARRIED = "carried"
 # project** a probe listed. Its readers are the agent's helper scripts
 # (`fleet_scope_targets.list_scope_clusters`) and the A2A gateway's scopeClusters page for a
 # delegating profile task (spec-a2a-payloads.md, "Scope clusters"); the gateway admits targets on
-# the rows alone, never on this map. It counts toward the document's budget, and goes
-# first when the document is over it (encode_document). It also holds the management project and
-# the explicit projects the reconcile keeps (not excluded, not over the cap), probed for this map
+# the rows alone, never on this map. It counts toward the document's budget, and goes when
+# the document is over it, after the display-only `retiring` list (encode_document). It also
+# holds the management project and the explicit projects the reconcile keeps (not excluded,
+# not over the cap), probed for this map
 # alone: the broker's `scope` role runs `clusters list` for those directly
 # (scope_policy.MANAGEMENT_PROJECT_ENV, scope.json `projects` minus `exclude.projects`), and they
 # get no row. With no management project named to the Job, it has no entry. Keyed by project ID:
@@ -124,6 +125,28 @@ DOC_CLUSTERS_OMITTED = "clustersOmitted"
 # the gzip listing would pass LISTING_BUDGET: no object is written, and the rows still are.
 DOC_CLUSTERS_REF = "clustersRef"
 DOC_CLUSTERS_OVERFLOW = "clustersListingOverflow"
+# For the web console's scope page on the gateway path (#10228), all optional, so every
+# reader that predates them ignores them and admits exactly as before:
+# - `containers`: each folder, organization, Shared VPC host or selector the declaration
+#   names, with this run's outcome and member count, in the reconcile's own shape
+#   ({"id", "outcome", "projects"}).
+# - `boundary`: whether a scope block was declared (true) or the declaration was read with
+#   none (false). An error document carries none: unknown.
+# - `retiring`: member projects that lost their row because the declaration no longer resolves
+#   them, [{"id", "via", "absentSince"}], kept for display until the next clean run. Only
+#   members with a row can retire: an explicit or management project, or a carried member,
+#   never had one. Never rows: a reader admits from `projects` rows alone, and a row reads as
+#   admissible to every reader that predates a state on rows, so a retiring project is listed
+#   only here, and an id is never in both.
+# - `retiringOmitted`: how many retiring entries encode_document dropped for size.
+DOC_CONTAINERS = "containers"
+DOC_BOUNDARY = "boundary"
+DOC_RETIRING = "retiring"
+DOC_RETIRING_OMITTED = "retiringOmitted"
+RETIRING_ABSENT_SINCE = "absentSince"
+CONTAINER_ID = "id"
+CONTAINER_OUTCOME = "outcome"
+CONTAINER_PROJECTS = "projects"
 REF_NAME = "name"
 REF_RESOLVED_AT = "resolvedAt"
 REF_SHA256 = "sha256"
@@ -276,23 +299,8 @@ _scope_argument_wait = _ScopeArgumentWait()
 
 
 def member_hash(declared: dict) -> str:
-    """The hash of a rendered `scope.json`'s membership fields.
-
-    The canonical object holds the five member lists and `exclude.projects`, each sorted
-    with duplicates removed (a missing or malformed list is `[]`), and `maxProjects` as the
-    reconcile reads it (100 when absent). Keys are sorted, separators carry no spaces, and
-    the bytes are UTF-8. `exclude.clusters` is left out on purpose: the gateway applies it
-    from `scope.json` directly, so an edit to it does not make the document stale.
-    """
-    def strings(value) -> list[str]:
-        return sorted({v for v in value if isinstance(v, str)}) if isinstance(value, list) else []
-
-    exclude = declared.get(EXCLUDE_KEY) if isinstance(declared.get(EXCLUDE_KEY), dict) else {}
-    canonical = {key: strings(declared.get(key)) for key in MEMBER_HASH_LIST_KEYS}
-    canonical[EXCLUDE_KEY] = {EXCLUDE_PROJECTS_KEY: strings(exclude.get(EXCLUDE_PROJECTS_KEY))}
-    canonical[rec.SCOPE_MAX_PROJECTS_KEY] = rec._cap_of(declared)
-    body = json.dumps(canonical, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-    return MEMBER_HASH_PREFIX + hashlib.sha256(body.encode("utf-8")).hexdigest()
+    """The hash of a rendered `scope.json`'s membership fields (scope_policy.member_hash)."""
+    return scope_policy.member_hash(declared)
 
 
 def broker_run(argv: list[str], *, check: bool, timeout: float) -> subprocess.CompletedProcess:
@@ -430,8 +438,11 @@ def parse_document(raw) -> dict | None:
     clean[DOC_NUMBERS] = ({n: p for n, p in numbers.items() if isinstance(n, str) and isinstance(p, str)}
                           if isinstance(numbers, dict) else {})
     clean[DOC_CLUSTERS] = _clean_clusters(document.get(DOC_CLUSTERS))
+    clean[DOC_RETIRING] = [_clean_retiring(entry) for entry in (document.get(DOC_RETIRING)
+                                                                if isinstance(document.get(DOC_RETIRING), list) else [])
+                           if _clean_retiring(entry)]
     # The optional keys stay out when empty, as in the documents this program writes.
-    for key in (DOC_CARRIED, DOC_NUMBERS, DOC_CLUSTERS):
+    for key in (DOC_CARRIED, DOC_NUMBERS, DOC_CLUSTERS, DOC_RETIRING):
         if not clean[key]:
             del clean[key]
     return clean
@@ -445,6 +456,47 @@ def _clean_row(row) -> dict | None:
     clean = {key: row[key] for key in (ROW_ID, ROW_VIA, ROW_OUTCOME)}
     clean.update({key: row[key] for key in (ROW_CONFIRMED_AT, ROW_NUMBER) if isinstance(row.get(key), str)})
     return clean
+
+
+def _clean_retiring(entry) -> dict | None:
+    """A retiring entry with its known fields, or None when its id, via or absentSince is malformed."""
+    if not (isinstance(entry, dict) and isinstance(entry.get(ROW_ID), str) and entry[ROW_ID]
+            and isinstance(entry.get(ROW_VIA), list) and all(isinstance(v, str) for v in entry[ROW_VIA])
+            and isinstance(entry.get(RETIRING_ABSENT_SINCE), str)):
+        return None
+    return {ROW_ID: entry[ROW_ID], ROW_VIA: list(entry[ROW_VIA]), RETIRING_ABSENT_SINCE: entry[RETIRING_ABSENT_SINCE]}
+
+
+def retiring_entries(previous: dict | None, present: set, rows: list, clean: bool, now: str) -> list:
+    """This run's `retiring` list (#10228), sorted by id.
+
+    `present` is every project the declaration resolved this run, whatever its outcome (an
+    over-cap or unnamed member is still in the set); `rows` are this run's member rows. On a
+    clean run (a scope block declared, every source answered, every member placed), a
+    previous member row's project that is no longer present starts retiring, with this run's
+    time as `absentSince`, and a project the previous run already listed as retiring is
+    dropped. `absentSince` is the first clean run that found it gone, which can be later than
+    when it left. Unlike the reconcile, there is no hold for a lagging folder index: a project
+    moving between two declared folders can show as retiring for a run.
+    On a run that is not clean nothing new starts retiring and nothing is dropped, because a
+    member a failed source could not list is not known to have left. A project present again
+    leaves the list, whatever the run, so an id is never both a row and retiring.
+    """
+    row_ids = {row[ROW_ID] for row in rows}
+    before = [e for e in ((previous or {}).get(DOC_RETIRING) or []) if isinstance(e, dict)]
+    out = {}
+    if not clean:
+        for entry in before:
+            if entry[ROW_ID] not in present and entry[ROW_ID] not in row_ids:
+                out[entry[ROW_ID]] = entry
+        return [out[k] for k in sorted(out)]
+    already = {e[ROW_ID] for e in before}
+    for row in (previous or {}).get(DOC_PROJECTS) or []:
+        project = row.get(ROW_ID) if isinstance(row, dict) else None
+        if not isinstance(project, str) or project in present or project in row_ids or project in already:
+            continue
+        out[project] = {ROW_ID: project, ROW_VIA: list(row.get(ROW_VIA) or []), RETIRING_ABSENT_SINCE: now}
+    return [out[k] for k in sorted(out)]
 
 
 def _clean_clusters(value) -> dict:
@@ -628,7 +680,8 @@ def attach_listing(document: dict, namespace: str, name: str | None) -> None:
     """Write the document's clusters map to its own object and point to it (#9662).
 
     Before the document is written, so a pointer never names bytes not yet stored. The map
-    stays in the document too (encode_document drops it first if it doesn't fit), so a reader
+    stays in the document too (encode_document drops it, after the `retiring` list, if it doesn't
+    fit), so a reader
     from before the listing object still finds it. Over LISTING_BUDGET, or with the write
     refused, no pointer is set and the rows publish all the same.
     """
@@ -656,9 +709,10 @@ def attach_listing(document: dict, namespace: str, name: str | None) -> None:
 def encode_document(document: dict) -> str:
     """The document as compact JSON, or the `too-large` document when it is over the budget.
 
-    The `clusters` map goes first: it is for cluster listings (the helper scripts and the A2A
-    gateway's scopeClusters page), and the rows are what the gateway admits on, so a document
-    whose rows fit is published without the map rather than as `too-large` with no rows. With
+    The `retiring` list goes first (display only, #10228), then the `clusters` map: it is for
+    cluster listings (the helper scripts and the A2A gateway's scopeClusters page), and the
+    rows are what the gateway admits on, so a document whose rows fit is published without
+    them rather than as `too-large` with no rows. With
     a `clustersRef` (attach_listing wrote the listing object), readers still list from there.
     Without one, a helper-script reader finds every member unread until a run fits, and the
     gateway's page reads its cluster count as unknown.
@@ -666,6 +720,18 @@ def encode_document(document: dict) -> str:
     text = json.dumps(document, separators=(",", ":"), ensure_ascii=False)
     if len(text.encode("utf-8")) <= MAX_DOCUMENT_BYTES:
         return text
+    if DOC_RETIRING in document:
+        # Display only (#10228): it goes before the clusters map, and long before a row. The
+        # next run then has no retiring list to carry, so those projects leave the page a run
+        # early, which is all a drop costs.
+        omitted = len(document[DOC_RETIRING])
+        log(f"the resolved scope is over the {MAX_DOCUMENT_BYTES}-byte budget; leaving out its "
+            f"{omitted} retiring project(s).")
+        document = {key: value for key, value in document.items() if key != DOC_RETIRING}
+        document[DOC_RETIRING_OMITTED] = omitted
+        text = json.dumps(document, separators=(",", ":"), ensure_ascii=False)
+        if len(text.encode("utf-8")) <= MAX_DOCUMENT_BYTES:
+            return text
     if DOC_CLUSTERS in document:
         rows_only = {key: value for key, value in document.items() if key != DOC_CLUSTERS}
         # The mark counts toward the budget too: a rows-only document within its few bytes of
@@ -813,7 +879,7 @@ def build_document(declared: dict, management: str | None, previous: dict | None
     patterns = scope[EXCLUDE_KEY][EXCLUDE_PROJECTS_KEY]
     sources = rec._container_ids(scope) + rec._selector_ids(scope)
 
-    def place(groups: dict, earlier: dict | None = None) -> tuple[dict, dict, dict, list, list, list]:
+    def place(groups: dict, earlier: dict | None = None) -> tuple[dict, dict, dict, list, list, list, list, set, bool]:
         searches = {g: r for g, r in groups.items() if rec._is_container(g)}
         selector_reports = {g: r for g, r in groups.items() if rec._is_selector(g)}
         selections = rec._selector_members(selector_reports, looked_up, deadline, patterns, SCOPE_WORKERS, budget)
@@ -821,8 +887,8 @@ def build_document(declared: dict, management: str | None, previous: dict | None
             selections = _merge_selections(earlier, selections)
         # With no management project named, its slot is still reserved: the cap passed on is
         # one smaller, which is what `_resolve_projects` makes of a management project it counts.
-        entries, _, _, _ = rec._resolve_projects(management, scope, searches, looked_up, selections,
-                                                 cap if management else cap - 1)
+        entries, _, containers, _ = rec._resolve_projects(management, scope, searches, looked_up, selections,
+                                                          cap if management else cap - 1)
         counted = [e for e in entries if e[ROW_OUTCOME] != rec.OUTCOME_OVER_CAP]
         members = [e for e in counted
                    if not e[ROW_ID].isdigit() and not any(via in ROW_EXCLUDED_VIAS for via in e[ROW_VIA])]
@@ -839,7 +905,15 @@ def build_document(declared: dict, management: str | None, previous: dict | None
                     **({ROW_NUMBER: e[ROW_NUMBER]} if e.get(ROW_NUMBER) else {})}
                    for e in counted if e[ROW_ID] not in member_ids
                    and any(rec._is_container(via) or rec._is_selector(via) for via in e[ROW_VIA])]
-        return searches, selector_reports, selections, members, carried, direct
+        # Every project the declaration resolved this run, whatever its outcome: one over the
+        # cap or carried from a failed source has not left the scope (retiring_entries).
+        present = {e[ROW_ID] for e in entries}
+        # Whether this pass placed every member it could: no source short of `ok` (over the cap
+        # is an answer), no member left unnamed or unreachable. Only then does a project the
+        # rows lost count as gone (retiring_entries).
+        settled = (all(c["outcome"] in (rec.OUTCOME_OK, rec.OUTCOME_OVER_CAP) for c in containers)
+                   and not any(e.get("unnamed") or e.get(ROW_OUTCOME) == rec.OUTCOME_UNREACHABLE for e in entries))
+        return searches, selector_reports, selections, members, carried, direct, containers, present, settled
 
     def probe(members: list) -> dict:
         return rec._bounded_map(rec._list_project, [e[ROW_ID] for e in members if e[ROW_OUTCOME] in LISTED_OUTCOMES],
@@ -854,7 +928,7 @@ def build_document(declared: dict, management: str | None, previous: dict | None
         # source that answers again are recorded under the new one.
         log("the broker's scope.json changed during the run; resolving every source again")
         groups = _merge_pass(groups, rec._resolve_groups(sources, deadline, SCOPE_WORKERS, budget))
-    searches, selector_reports, selections, members, carried, direct = place(groups)
+    searches, selector_reports, selections, members, carried, direct, containers, present_ids, settled = place(groups)
     probes = probe(members)
     if ((_scope_argument_wait.probe_refused or _scope_argument_wait.gave_up)
             and deadline - time.monotonic() >= SCOPE_RECOVERY_MIN_SECONDS):
@@ -868,7 +942,7 @@ def build_document(declared: dict, management: str | None, previous: dict | None
         log(f"{reason}; resolving every source again and probing again")
         _scope_argument_wait.until = time.monotonic()
         groups = _merge_pass(groups, rec._resolve_groups(sources, deadline, SCOPE_WORKERS, budget))
-        searches, selector_reports, selections, members, carried, direct = place(groups, selections)
+        searches, selector_reports, selections, members, carried, direct, containers, present_ids, settled = place(groups, selections)
         probes.update(probe([e for e in members if probes.get(e[ROW_ID], (None, rec.OUTCOME_UNREACHABLE))[1]
                              == rec.OUTCOME_UNREACHABLE]))
     rows_before = {row[ROW_ID]: row for row in (previous or {}).get(DOC_PROJECTS, [])
@@ -925,6 +999,17 @@ def build_document(declared: dict, management: str | None, previous: dict | None
         document[DOC_NUMBERS] = numbers
     if carried:
         document[DOC_CARRIED] = carried
+    # For the console's scope page (#10228); see DOC_CONTAINERS.
+    document[DOC_BOUNDARY] = present
+    if containers:
+        document[DOC_CONTAINERS] = [{CONTAINER_ID: c["id"], CONTAINER_OUTCOME: c["outcome"],
+                                     CONTAINER_PROJECTS: c["projects"]} for c in containers]
+    # A clean run: a scope block is declared (removing the block retires nothing, as in the
+    # reconcile), every source lookup answered, and every member was placed.
+    clean_run = present and not failed_sources and settled
+    retiring = retiring_entries(previous, present_ids | {e[ROW_ID] for e in carried}, rows, clean_run, resolved_at)
+    if retiring:
+        document[DOC_RETIRING] = retiring
     # Last, after every member row is decided: these listings decide no row, so neither their
     # budget nor a refusal of one (a broker without the management project's variable, or a
     # scope.json mount behind the Job's) may cost a member its probe or start a recovery pass.
@@ -959,7 +1044,7 @@ def error_document(declared: dict | None, previous: dict | None) -> dict:
                 DOC_MEMBER_HASH: member_hash(declared) if declared is not None else "",
                 DOC_STATE: STATE_ERROR, DOC_EXCLUDED: (previous or {}).get(DOC_EXCLUDED, []),
                 DOC_PROJECTS: (previous or {}).get(DOC_PROJECTS, [])}
-    for key in (DOC_NUMBERS, DOC_CARRIED):
+    for key in (DOC_NUMBERS, DOC_CARRIED, DOC_RETIRING):
         if (previous or {}).get(key):
             document[key] = previous[key]
     return document
