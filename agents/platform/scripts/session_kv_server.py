@@ -3700,6 +3700,27 @@ def _run_alert_send(
     raise AssertionError("unreachable: the last attempt returns or raises")
 
 
+class _AlertThread(str):
+    """A thread id with the chat it is in, when the poster named one.
+
+    The gateway's answer names the chat a home post landed in (``chat_id``),
+    the chat its thread record keeps; `hermes send` names none. A plain
+    ``str`` thread reads as one with no chat (`_alert_chat`).
+    """
+
+    chat_id: str = ""
+
+    def __new__(cls, thread: str, chat_id: str = "") -> "_AlertThread":
+        made = super().__new__(cls, thread)
+        made.chat_id = chat_id
+        return made
+
+
+def _alert_chat(thread: Optional[str]) -> str:
+    """The chat a `_post_initial_alert` thread is in, or "" when unnamed."""
+    return getattr(thread, "chat_id", "") or ""
+
+
 def _post_initial_alert(
     active_platform: str, alert_msg: str, session_id: str = "", wait_seconds: Optional[float] = None,
 ) -> str | None:
@@ -3712,13 +3733,17 @@ def _post_initial_alert(
     :data:`ALERT_KEPT_FOR_DIGEST` when the gateway kept it for want of a home
     channel (the caller records it as kept and does not re-send). The route's own docstring names that third case as one that has
     happened here, and it is the one where a retry does damage rather than good.
+    A thread id the gateway answered with carries the chat it named
+    (`_AlertThread`, read with `_alert_chat`).
     """
     try:
         res = _run_alert_send(active_platform, alert_msg, session_id, wait_seconds=wait_seconds)
         resp = json.loads(res.stdout)
         msg_id = resp.get("message_id", "")
         if msg_id:
-            return chat_notify.thread_from_response(active_platform, resp)
+            thread = chat_notify.thread_from_response(active_platform, resp)
+            chat_id = resp.get("chat_id") or ""
+            return _AlertThread(thread, chat_id if isinstance(chat_id, str) else "") if thread else thread
         # Sent, but unaddressable. Say which, so the caller does not re-send.
         logger.error(
             f"Alert posted to '{active_platform}' but its response carried no message id; "
@@ -5526,20 +5551,12 @@ def _stall_agent_query(payload: Dict[str, Any]) -> str:
     )
 
 
-def _path_safe_session_id(session_id: str) -> bool:
-    """False for an id that cannot be one path segment: empty, or dots alone."""
-    return bool(session_id) and session_id.strip(".") != ""
-
-
 def _start_agent_turn(api_url: str, session_id: str, query: str, headers: Dict[str, str]) -> _GatewayAttempt:
     """Post the agent query request to execute the diagnostic reasoning loop.
 
-    The session id is one path segment, percent-encoded; an id that cannot be
-    one (`_path_safe_session_id`) is refused before the turn's request is made.
+    The session id is quoted as one path segment; an id of the shape the store
+    issues has no character the quoting changes.
     """
-    if not _path_safe_session_id(session_id):
-        logger.error(f"Gateway API chat execution refused: session id {session_id!r} is not one path segment")
-        return _GatewayAttempt(START_FATAL, "session-id")
     try:
         req = urllib.request.Request(
             f"{api_url}/api/sessions/{urllib.parse.quote(session_id, safe='')}/chat",
@@ -5818,7 +5835,8 @@ class _AlertOutcome(NamedTuple):
     ``status`` is one of the ``ALERT_STATUS_*`` values the triage gate answers.
     ``thread_id`` is set on ``posted`` alone. ``gateway_held`` says the post went
     through the gateway's chat.notify route, which records the thread, so the
-    gateway will deliver into it. ``notice`` is where a "triage did not start"
+    gateway will deliver into it. ``chat_id`` is the chat the gateway named for
+    that thread, the one its record keeps; "" when it named none. ``notice`` is where a "triage did not start"
     line goes, as `_queue_triage_start` takes it.
     """
 
@@ -5827,6 +5845,7 @@ class _AlertOutcome(NamedTuple):
     thread_id: str
     gateway_held: bool
     notice: Optional["_TriageNotice"]
+    chat_id: str = ""
 
 
 def _post_alert_for_row(
@@ -5971,7 +5990,9 @@ def _post_alert_for_row(
     if headless:
         return _AlertOutcome(ALERT_STATUS_HEADLESS, "", "", False, None)
     if thread_id:
-        return _AlertOutcome(ALERT_STATUS_POSTED, active_platform, thread_id, chat_notify.routes(active_platform), notice)
+        return _AlertOutcome(
+            ALERT_STATUS_POSTED, active_platform, thread_id, chat_notify.routes(active_platform), notice, _alert_chat(thread_id)
+        )
     if kept:
         return _AlertOutcome(ALERT_STATUS_KEPT_FOR_DIGEST, active_platform, "", False, None)
     if notice is not None:
@@ -8984,11 +9005,27 @@ TRIAGE_GATE_EXPIRY_SECONDS = 15 * SECONDS_PER_MINUTE
 TRIAGE_GATE_SWEEP_SECONDS = 30
 # A task id is the gateway's run id; this bounds what is stored for it.
 TRIAGE_TASK_ID_MAX_CHARS = 200
-# The session ids the gate takes: the event watcher's own rule for the ids the
-# daemon issues (k8s-event-watcher, sessionIDPattern), fullmatched. An id made
-# only of dots matches it and is refused besides (`_path_safe_session_id`): the
-# id is a path segment when the triage turn starts (`_start_agent_turn`).
-TRIAGE_GATE_SESSION_ID_RE = re.compile(r"[A-Za-z0-9._-]{1,128}")
+TRIAGE_GATE_SESSION_ID_MAX_CHARS = 200
+# The shape of a session id the gate and the inject route accept: what
+# `create_session` issues (`k8s-evt-<hex>`) and what the event watcher sends,
+# including an operator-set shared-mode id (its `sessionIDPattern`, which
+# matches this one): letters, digits, dot, underscore and hyphen, starting
+# with a letter or digit.
+INJECT_SESSION_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+
+
+def _refuse_unshaped_session_id(session_id: str) -> None:
+    """Refuse, with a 400, a session id outside `INJECT_SESSION_ID_RE` or over the length bound."""
+    if len(session_id) > TRIAGE_GATE_SESSION_ID_MAX_CHARS or not INJECT_SESSION_ID_RE.fullmatch(session_id):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "session_id must be letters, digits, '.', '_' or '-', "
+                f"starting with a letter or digit, and at most {TRIAGE_GATE_SESSION_ID_MAX_CHARS} characters"
+            ),
+        )
+
+
 # The largest event payload the gate takes, in UTF-8 bytes of its JSON as the
 # row's gate record keeps it. The record also keeps the alert built from the
 # payload, which repeats its message, so a record stays within about twice this.
@@ -9369,6 +9406,30 @@ def _row_route_answer(claimed: str, row_id: int) -> Dict[str, str]:
     return {"status": "ok"}
 
 
+# The platforms whose alert threads the gateway records and takes a thread
+# delivery into (a2a/gateway/notify_threads.go, notifyThreadPlatform). Teams
+# has no thread form there, so a Teams alert names no thread target.
+GATEWAY_THREAD_PLATFORMS = frozenset({"slack", "google_chat"})
+
+
+def _gate_alert_answer(outcome: _AlertOutcome) -> Dict[str, Any]:
+    """The triage gate's ``alert``: status, gateway_held and thread_id always;
+    platform and chat_id together, and only when the gateway holds the thread,
+    all three name something, and the platform is one whose threads the gateway
+    records (GATEWAY_THREAD_PLATFORMS), since a thread delivery needs all three
+    and the gateway refuses one on any other platform."""
+    alert: Dict[str, Any] = {"status": outcome.status, "gateway_held": outcome.gateway_held, "thread_id": outcome.thread_id}
+    if (
+        outcome.gateway_held
+        and outcome.thread_id
+        and outcome.platform in GATEWAY_THREAD_PLATFORMS
+        and outcome.chat_id
+    ):
+        alert["platform"] = outcome.platform
+        alert["chat_id"] = outcome.chat_id
+    return alert
+
+
 @app.post("/v1/triage-gate", dependencies=[Depends(verify_api_key)])
 def triage_gate(
     request_data: Dict[str, Any],
@@ -9379,7 +9440,9 @@ def triage_gate(
 
     The answer: ``decision`` (allow, folded, filtered or suppressed), ``reason``,
     ``duplicate_of``, ``pull_request``, ``ledger_row_id`` and ``session_id``; on
-    allow, ``alert`` with its ``status``, ``gateway_held`` and ``thread_id``.
+    allow, ``alert`` with its ``status``, ``gateway_held`` and ``thread_id``, and
+    its ``platform`` and ``chat_id`` too when the gateway holds the thread and
+    named its chat (`_gate_alert_answer`): what a thread delivery into it names.
     A 200 is a decision. Anything else means the gate could not decide: 400 for
     a request it does not serve, 503 for a gate that failed or ran out of time.
     """
@@ -9390,8 +9453,7 @@ def triage_gate(
     session_id = request_data.get("session_id")
     if not isinstance(session_id, str) or not session_id:
         raise HTTPException(status_code=400, detail="session_id is required")
-    if not TRIAGE_GATE_SESSION_ID_RE.fullmatch(session_id) or not _path_safe_session_id(session_id):
-        raise HTTPException(status_code=400, detail="session_id is not a watcher session id")
+    _refuse_unshaped_session_id(session_id)
     payload = _parse_inject_body(request_data)
     if _gate_payload_depth(payload) > GATE_PAYLOAD_MAX_DEPTH:
         raise HTTPException(status_code=400, detail=f"the event is nested deeper than {GATE_PAYLOAD_MAX_DEPTH}")
@@ -9466,7 +9528,7 @@ def triage_gate(
             raise RuntimeError("the admitted event has no ledger row")
         outcome = _gate_post_alert(session_id, alert, deadline, background_tasks)
         answer["ledger_row_id"] = str(row_id)
-        answer["alert"] = {"status": outcome.status, "gateway_held": outcome.gateway_held, "thread_id": outcome.thread_id}
+        answer["alert"] = _gate_alert_answer(outcome)
         _record_gate_allow(row_id, answer, payload, outcome.notice, alert)
     except Exception as exc:
         # Released before the 503, so the watcher's retry is gated again
@@ -9520,6 +9582,7 @@ def inject_message(
     would render a drifted ConfigMap as a Pod alert that names an object nobody
     touched.
     """
+    _refuse_unshaped_session_id(session_id)
     raw_message = request_data.get("message", "")
     if not raw_message:
         raise HTTPException(status_code=400, detail="message field is required")
