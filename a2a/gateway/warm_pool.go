@@ -91,10 +91,12 @@ const (
 // the session route (on the platform route nothing new runs, whatever
 // A2A_WARM_SESSIONS says; the operator renders it 0 there too), pods to
 // create, a warm count asked for, reuse on (a claimed pod serves its
-// conversation as a reused pod does), and a cap with a slot to spare.
+// conversation as a reused pod does), a cap with a slot to spare, and
+// per-room PVCs off (warm pods have no room at spawn time, so A2A_ROOM_PVC_SIZE
+// disables the warm pool).
 func (g *Gateway) warmPoolOn() bool {
 	return g.cfg.DefaultAddressee == RouteSession && g.spawner != nil && g.cfg.SessionReuse &&
-		g.cfg.WarmSessions > 0 && g.cfg.MaxSessions >= warmMinCap
+		g.cfg.WarmSessions > 0 && g.cfg.MaxSessions >= warmMinCap && g.cfg.RoomPVCSize == ""
 }
 
 // warmPoolSize is how many warm pods the pool keeps: the configured count,
@@ -116,9 +118,10 @@ func warmClaimable(p warmPod, claimed bool, now time.Time) bool {
 // rehydration primer empty, and a warm pod has none: a primer is read once at
 // start from the pod's own annotation, which a warm pod can't be given. A
 // turn on a conversation with history (a rehydration, a wake) spawns cold, as
-// does a one-shot Delegate, which never calls this.
+// does a one-shot Delegate, which never calls this, and any room when
+// A2A_ROOM_PVC_SIZE is set so the pod always mounts its /room PVC.
 func warmClaimEligible(cfg *Config, rec *SessionRecord) bool {
-	return cfg.reusePod(rec) && rec.Profile == sessionProfile && len(rec.Tasks) == 0
+	return cfg.reusePod(rec) && rec.Profile == sessionProfile && len(rec.Tasks) == 0 && cfg.RoomPVCSize == ""
 }
 
 // claimOrMint names rec's next incarnation: a claimed warm pod when one is

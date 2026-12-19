@@ -245,11 +245,11 @@ What they do **not** cover, stated plainly because a backstop misread as complet
 
 ### The admission policy on the A2A gateway's pods
 
-The A2A gateway creates session pods (one per delegated task, or one per conversation on the session route), so its Role allows `create` on pods in its namespace. RBAC cannot limit what such a pod runs as. A third `ValidatingAdmissionPolicy`, `kube-agents-a2a-gateway-pod`, holds every pod the gateway's ServiceAccount creates to the session pod shape:
+The A2A gateway creates session pods (one per delegated task, or one per conversation on the session route), so its Role allows `create` on pods in its namespace; when `A2A_ROOM_PVC_SIZE` is set, its Role also allows `create`, `get`, and `list` on `persistentvolumeclaims` in its namespace for per-room `/room` storage. RBAC cannot limit what such a pod runs as. A third `ValidatingAdmissionPolicy`, `kube-agents-a2a-gateway-pod`, holds every pod the gateway's ServiceAccount creates to the session pod shape:
 
 - It runs as the session ServiceAccount, `<name>-a2a-session`, which holds no RBAC.
 - `automountServiceAccountToken` is `false`, and its projected tokens are only for the bus and the credential broker's session audience.
-- It mounts no Secret and no host path, uses no host namespace, host port or fixed node, and runs no init container.
+- It mounts no Secret and no host path, uses no host namespace, host port or fixed node, and runs no init container; the only `persistentVolumeClaim` it may mount is a `room` volume backed by a `room-*` claim.
 - It may read one Secret into its environment and no other: `ANTHROPIC_API_KEY` from key `api-key` of `<name>-inference-key-a2a-session`, the session's inference key, not marked optional. No `envFrom` from a Secret. The name follows the gateway's own, so one agent's gateway can't hand its session pods another agent's key.
 - It meets Pod Security "restricted": non-root, seccomp `RuntimeDefault`, no added capabilities, no privilege escalation, and no `Unconfined` AppArmor.
 - It carries exactly the session labels, so the session network policies select it and no other workload's policies or Services do.

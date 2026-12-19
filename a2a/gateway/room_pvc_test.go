@@ -138,3 +138,36 @@ func TestSpawnCreatesAndMountsPerRoomPVC(t *testing.T) {
 		}
 	}
 }
+
+func TestWarmPoolDisabledWithRoomPVC(t *testing.T) {
+	cs := k8sfake.NewSimpleClientset()
+	cfg := Config{
+		Namespace:             "test-ns",
+		WorkerImage:           "img",
+		SessionServiceAccount: "agent-a2a-session",
+		TaskDeadline:          15 * time.Minute,
+		DefaultAddressee:      RouteSession,
+		SessionReuse:          true,
+		WarmSessions:          1,
+		MaxSessions:           4,
+	}
+	spawner := &podSpawner{cfg: &cfg, client: cs, log: slog.Default()}
+	gw := &Gateway{cfg: &cfg, spawner: spawner}
+	rec := &SessionRecord{Key: "slack:C01OPS001/1700.1", Profile: sessionProfile, SessionRouted: true}
+
+	if !gw.warmPoolOn() {
+		t.Fatalf("warmPoolOn() = false without RoomPVCSize, want true")
+	}
+	if !warmClaimEligible(&cfg, rec) {
+		t.Fatalf("warmClaimEligible() = false without RoomPVCSize, want true")
+	}
+
+	cfg.RoomPVCSize = "1Gi"
+	gw.cfg = &cfg
+	if gw.warmPoolOn() {
+		t.Fatalf("warmPoolOn() = true with RoomPVCSize set, want false")
+	}
+	if warmClaimEligible(&cfg, rec) {
+		t.Fatalf("warmClaimEligible() = true with RoomPVCSize set, want false")
+	}
+}
