@@ -375,7 +375,20 @@ SECONDS_PER_HOUR = 3600
 # does not. vCPU to a tenth of a millicore, memory to a tenth of a MiB.
 USAGE_DIGEST_CPU_DIGITS = 4
 USAGE_DIGEST_MEM_DIGITS = 1
-POD_GROUP_BY_FIELDS = ["resource.labels.namespace_name", "resource.labels.pod_name"]
+# The pod's two labels, and the three that name its cluster. Within one
+# cluster's read the last three are constant, so they split no group and change
+# no sum; they are there because the credential broker admits a reducer read
+# while a cluster is excluded only if every series it returns still carries the
+# target's project, location and cluster name (#10271).
+POD_GROUP_BY_FIELDS = [
+    "resource.labels.namespace_name",
+    "resource.labels.pod_name",
+    "resource.labels.project_id",
+    "resource.labels.location",
+    "resource.labels.cluster_name",
+]
+# The monitored resource both pod-usage metrics are written under.
+POD_RESOURCE_TYPE = "k8s_container"
 # `--oauth2-bearer`, not an `Authorization: Bearer` header: `finish` redacts
 # whatever follows `Bearer`, which cut the published command in half.
 MONITORING_CURL_PREFIX = 'curl -sG --oauth2-bearer "$(gcloud auth print-access-token)"'
@@ -1463,15 +1476,37 @@ def _point_value(point: dict) -> float | None:
     return None
 
 
-def _cluster_filter(cluster: str, location: str | None) -> str:
-    """The resource-label clause naming one cluster. A name is unique only per
-    location, so without `location` two same-named clusters in one project have
-    their pods' series summed together by the caller's `REDUCE_SUM`."""
-    clause = f'resource.labels.cluster_name="{cluster}"'
-    return f'{clause} AND resource.labels.location="{location}"' if location else clause
+def _cluster_filter(project: str, cluster: str, location: str) -> str:
+    """The clause naming one cluster's containers: the resource type and all
+    three labels that identify the cluster.
+
+    A name is unique only per location, so without `location` two same-named
+    clusters in one project have their pods' series summed together by the
+    caller's `REDUCE_SUM`. All three labels and the resource type are also what
+    the credential broker needs to see before it admits the read while a
+    cluster is excluded (#10271), so none is optional: a caller without a
+    location refuses the read (`_missing_location`) rather than reach here.
+    """
+    if not location:
+        raise ValueError(f"no location for cluster {cluster!r}: the filter needs resource.labels.location")
+    return (
+        f'resource.type="{POD_RESOURCE_TYPE}" AND resource.labels.project_id="{project}" '
+        f'AND resource.labels.location="{location}" AND resource.labels.cluster_name="{cluster}"'
+    )
 
 
-def _monitoring_command(project: str, requests: list[dict]) -> str:
+def _missing_location(project: str, cluster: str, started: float) -> Run:
+    """The `Run` of a pod-usage read refused because the cluster's location is
+    unknown. Nothing was sent, so the label is the bare URL, not a query."""
+    url = MONITORING_TIMESERIES_URL.format(project=project)
+    return Run(
+        [f"{MONITORING_CURL_PREFIX} {url}"], -1, "",
+        f"no location is known for cluster {cluster}, and the read is refused rather than sent without resource.labels.location",
+        time.monotonic() - started,
+    )
+
+
+def _monitoring_command(project: str, requests: list[dict], *, bind_shared: bool = False) -> str:
     """The manifest's stand-in for the argv of a Cloud Monitoring read.
 
     The read is an HTTPS GET with no argv of its own, and `finish` accepts a
@@ -1482,32 +1517,54 @@ def _monitoring_command(project: str, requests: list[dict]) -> str:
     encodes it. The URL is the commercial one the collector holds: when the
     environment names a custom universe domain, the relay client sends the
     read to that domain's host, and the label does not.
+
+    `bind_shared` binds the `-d` pairs every request carries once, as the
+    positional parameters of a subshell, and each `curl` passes them as
+    `"$@"`: `( set -- -d a=b …; curl … <own pairs> "$@" && curl … "$@" )`. It
+    is what keeps the pod-usage label, two requests each grouping on five
+    labels, under `finish`'s per-command limit at the longest names GCP allows
+    (`collector_run.paged_command_text` binds its kubeconfig once for the same
+    reason). `set --` rather than a variable because zsh does not word-split
+    an unquoted one. Only a URL-safe pair is shared, so nothing in `"$@"`
+    needs quoting.
     """
     url = MONITORING_TIMESERIES_URL.format(project=project)
-    curls = []
-    for params in requests:
+
+    def pairs_of(params: dict) -> list[str]:
+        return [
+            f"{key}={item}"
+            for key, value in params.items()
+            for item in (value if isinstance(value, list) else [value])
+        ]
+
+    def arg(pair: str) -> str:
         # A pair with nothing to encode goes as the short `-d`, which `-G`
         # appends unchanged: the label has to fit `finish`'s per-command
         # limit, and the load-balancer read's three queries at the longest
         # project name did not.
-        args = [
-            f"-d {pair}" if URL_SAFE_PAIR_RE.match(pair) else f"--data-urlencode {shlex.quote(pair)}"
-            for key, value in params.items()
-            for item in (value if isinstance(value, list) else [value])
-            for pair in [f"{key}={item}"]
-        ]
-        curls.append(" ".join([MONITORING_CURL_PREFIX, url, *args]))
-    return " && ".join(curls)
+        return f"-d {pair}" if URL_SAFE_PAIR_RE.match(pair) else f"--data-urlencode {shlex.quote(pair)}"
+
+    every = [pairs_of(params) for params in requests]
+    shared: list[str] = []
+    if bind_shared and len(every) > 1:
+        shared = [pair for pair in every[0] if URL_SAFE_PAIR_RE.match(pair) and all(pair in other for other in every[1:])]
+    curls = []
+    for pairs in every:
+        own = [arg(pair) for pair in pairs if pair not in shared]
+        curls.append(" ".join([MONITORING_CURL_PREFIX, url, *own, *(['"$@"'] if shared else [])]))
+    if not shared:
+        return " && ".join(curls)
+    return f"( set -- {' '.join(arg(pair) for pair in shared)}; {' && '.join(curls)} )"
 
 
 def _pod_series_params(
-    metric: str, cluster: str, location: str | None, *, start: datetime, now: datetime,
+    metric: str, project: str, cluster: str, location: str, *, start: datetime, now: datetime,
     primary: str, secondary: str, window_hours: int,
 ) -> dict:
     """The query `_read_pod_series` sends, less paging; its label renders the same dict."""
     alignment_s = CPU_USAGE_ALIGNMENT_S if metric == CPU_METRIC else USAGE_ALIGNMENT_S
     return {
-        "filter": f'metric.type="{metric}" AND {_cluster_filter(cluster, location)}' + (MEM_NON_EVICTABLE_FILTER if metric == MEM_METRIC else ""),
+        "filter": f'metric.type="{metric}" AND {_cluster_filter(project, cluster, location)}' + (MEM_NON_EVICTABLE_FILTER if metric == MEM_METRIC else ""),
         "interval.startTime": start.strftime(MONITORING_TIME_FORMAT),
         "interval.endTime": now.strftime(MONITORING_TIME_FORMAT),
         "aggregation.alignmentPeriod": f"{alignment_s}s",
@@ -1552,8 +1609,9 @@ def _read_pod_series(
     url: str,
     *,
     metric: str,
+    project: str,
     cluster: str,
-    location: str | None,
+    location: str,
     start: datetime,
     now: datetime,
     primary: str,
@@ -1577,7 +1635,7 @@ def _read_pod_series(
     while True:
         params = {
             **_pod_series_params(
-                metric, cluster, location, start=start, now=now,
+                metric, project, cluster, location, start=start, now=now,
                 primary=primary, secondary=secondary, window_hours=window_hours,
             ),
             "pageSize": MONITORING_PAGE_SIZE,
@@ -1614,7 +1672,7 @@ def fetch_usage_peaks(
     project: str,
     cluster: str,
     *,
-    location: str | None = None,
+    location: str | None,
     session: SessionFn,
     now: datetime,
     window_hours: int = USAGE_WINDOW_HOURS,
@@ -1637,19 +1695,26 @@ def fetch_usage_peaks(
     `(namespace_name, pod_name)` adds a pod's containers back together, so the
     figure is comparable to the pod's summed requests. Memory is read for
     `memory_type="non-evictable"` only: page cache is not what a request has
-    to hold.
+    to hold. The cluster's project, location and name are grouped on too; they
+    are constant within the read and split nothing.
+
+    A falsy `location` refuses both reads with `available=False` and nothing
+    sent: a filter without it would sum two same-named clusters together, and
+    the broker refuses it while a cluster is excluded (#10271).
     """
     started = time.monotonic()
+    if not location:
+        return {}, False, _missing_location(project, cluster, started)
     start = now - timedelta(hours=window_hours)
     url = MONITORING_TIMESERIES_URL.format(project=project)
     reads = ((CPU_METRIC, ALIGN_RATE, CPU_USAGE_KEY), (MEM_METRIC, ALIGN_MAX, MEM_USAGE_KEY))
     label = _monitoring_command(project, [
         _pod_series_params(
-            metric, cluster, location, start=start, now=now,
+            metric, project, cluster, location, start=start, now=now,
             primary=aligner, secondary=ALIGN_MAX, window_hours=window_hours,
         )
         for metric, aligner, _ in reads
-    ])
+    ], bind_shared=True)
 
     def fail(rc: int, message: str) -> tuple[dict, bool, Run]:
         return {}, False, Run([label], rc, "", message[:ERROR_EXCERPT_CHARS], time.monotonic() - started)
@@ -1660,7 +1725,7 @@ def fetch_usage_peaks(
     peaks: dict[str, dict[tuple[str, str], float]] = {CPU_USAGE_KEY: {}, MEM_USAGE_KEY: {}}
     for metric, aligner, key in reads:
         sink, err = _read_pod_series(
-            session, url, metric=metric, cluster=cluster, location=location, start=start, now=now,
+            session, url, metric=metric, project=project, cluster=cluster, location=location, start=start, now=now,
             primary=aligner, secondary=ALIGN_MAX, window_hours=window_hours,
         )
         if err is not None:
@@ -1696,7 +1761,7 @@ def fetch_memory_means(
     project: str,
     cluster: str,
     *,
-    location: str | None = None,
+    location: str | None,
     session: SessionFn,
     now: datetime,
     window_hours: int = USAGE_WINDOW_HOURS,
@@ -1716,13 +1781,16 @@ def fetch_memory_means(
 
     `available=False` reads the same way as `fetch_usage_peaks`': a failed or
     empty answer means the check could not run, never that usage was zero.
+    A falsy `location` refuses the read the same way.
     """
     started = time.monotonic()
+    if not location:
+        return {}, False, _missing_location(project, cluster, started)
     start = now - timedelta(hours=window_hours)
     url = MONITORING_TIMESERIES_URL.format(project=project)
     label = _monitoring_command(project, [
         _pod_series_params(
-            MEM_METRIC, cluster, location, start=start, now=now,
+            MEM_METRIC, project, cluster, location, start=start, now=now,
             primary=ALIGN_MAX, secondary=ALIGN_MEAN, window_hours=window_hours,
         )
     ])
@@ -1734,7 +1802,7 @@ def fetch_memory_means(
         return fail(-1, NO_SESSION_MESSAGE)
 
     sink, err = _read_pod_series(
-        session, url, metric=MEM_METRIC, cluster=cluster, location=location, start=start, now=now,
+        session, url, metric=MEM_METRIC, project=project, cluster=cluster, location=location, start=start, now=now,
         primary=ALIGN_MAX, secondary=ALIGN_MEAN, window_hours=window_hours,
     )
     if err is not None:
