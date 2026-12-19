@@ -2,7 +2,7 @@
   "_comment": [
     "Which managed repositories the credential broker's gate admits on an install, and which the gateway's project recall counts.",
     "forges is the broker's forge configuration (vcs-forges.json, null for none). served is the gitops-state served_forges value the operator writes for it, or null for an operator that predates the key, which leaves it absent. entries is managed_repos.",
-    "broker is the keys the gate matches: agents/platform/scripts/test_gitops_workspace.py builds the forges with providers.registry and keeps the keys whose <type>:<host> is a built forge's name and hosts[0]. gateway is the keys a2a/memory ConfiguredManagedRepos returns (a2a/memory/served_forges_test.go). k8s-operator/internal/controller holds servedForgesJSON to served.",
+    "broker is the keys the gate matches: agents/platform/scripts/test_credential_proxy.py builds the forges with providers.registry and keeps the keys whose <type>:<host> is a built forge's name and hosts[0]. gateway is the keys a2a/memory ConfiguredManagedRepos returns (a2a/memory/served_forges_test.go). k8s-operator/internal/controller holds servedForgesJSON to served.",
     "With served present the two columns are equal. Without it the gateway counts GitHub at the install's GitHub host alone, a subset."
   ],
   "cases": [

@@ -213,8 +213,8 @@ func (a projectAsker) repoMatches(path string) int {
 }
 
 // projectRecallAsker reads what a task at taskScope could already see: the
-// managed and project lists (a repository on neither readable list is
-// refused while either can't be read) and the clusters
+// managed and project lists (while either can't be read, every pr and issue
+// source is refused, listed or not) and the clusters
 // the gateway's scope check accepts for a target, held to the task's grant
 // scope, as the scope-clusters page decides them (a declaration or a
 // published resolved scope that can't be read refuses every incident; none
