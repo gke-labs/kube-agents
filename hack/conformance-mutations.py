@@ -8363,6 +8363,35 @@ Mutation(
         "transcript",
     ),
     Mutation(
+        "A3-web-console-bus-peer-always",
+        "k8s-operator/internal/controller/platformagent_a2a_manifests.go",
+        ("\tif in == nil || in.Console == nil || in.Console.WebConsoleBus == nil || in.Console.WebConsoleBus.Instance == \"\" {\n\t\treturn networkingv1.NetworkPolicyPeer{}, false",
+         "\tif in == nil || in.Console == nil || in.Console.WebConsoleBus == nil {\n\t\treturn networkingv1.NetworkPolicyPeer{PodSelector: &metav1.LabelSelector{MatchLabels: map[string]string{\"app.kubernetes.io/name\": webConsolePodName}}}, true"),
+        "test_A3_the_web_console_peer_exists_only_with_the_switch_and_only_on_the_client_port",
+        "admit the web console always, since its identity's grants bound it "
+        "anyway -- every install then opens a network path into the bus for "
+        "any pod labelled web-console",
+    ),
+    Mutation(
+        "A3-web-console-door-takes-any-result",
+        "a2a/cmd/web-console/consoledoor.go",
+        ("\t\tcase f.Kind == consoleFrameKindResult && f.InReplyTo == messageID:\n",
+         "\t\tcase f.Kind == consoleFrameKindResult:\n"),
+        "test_A3_a_door_turn_ends_only_on_a_frame_that_names_its_own",
+        "take the first result frame on the reply subject, since the subject "
+        "is this turn's -- the gateway mirrors the conversation's output to "
+        "it, so an earlier turn's answer is shown as this one's",
+    ),
+    Mutation(
+        "A3-web-console-bus-peer-any-instance",
+        "k8s-operator/internal/controller/platformagent_a2a_manifests.go",
+        ("\t\t\"app.kubernetes.io/instance\": in.Console.WebConsoleBus.Instance,\n", ""),
+        "test_A3_the_web_console_peer_exists_only_with_the_switch_and_only_on_the_client_port",
+        "select the web console by name alone, since the release is the only "
+        "one -- another workload labelled web-console in the namespace then "
+        "reaches the bus",
+    ),
+    Mutation(
         "A3-console-reply-subject-any-segment",
         "a2a/lib/console_read.go",
         ("\t\tif (c < '0' || c > '9') && (c < 'a' || c > 'f') {", "\t\tif c == ' ' {"),
@@ -8431,6 +8460,56 @@ Mutation(
         "test_A3_a_report_page_never_names_a_creator_or_a_tier",
         "say who made a report, since it helps the reader -- the creator's "
         "pseudonym and tier then leave the gateway",
+    ),
+    Mutation(
+        "A3-console-run-before-the-token-check",
+        "a2a/gateway/console_read.go",
+        ("\tsubject, err := identity.Verify(ctx, ask.Token)\n",
+         "\tif op == lib.ConsoleReadRun {\n\t\treturn consoleRun(ctx, r, r, TaskRequester{}, ask)\n\t}\n\tsubject, err := identity.Verify(ctx, ask.Token)\n"),
+        "test_A3_the_run_read_takes_the_routes_token_check",
+        "answer a run's steps before checking the login, since the report's "
+        "rule decides anyway -- anyone on the bus then reads every built-in run's steps",
+    ),
+    Mutation(
+        "A3-console-run-skips-the-reports-rule",
+        "a2a/gateway/console_run.go",
+        (" || !visible(rec, person, src.ExplicitTier(person)) {", " {"),
+        "test_A3_a_run_is_read_only_when_its_report_may_be",
+        "read the run once its record is found, since the page already "
+        "filtered it -- anyone who guesses a task id reads a private schedule's steps",
+    ),
+    Mutation(
+        "A3-console-run-read-where-the-ask-says",
+        "a2a/gateway/console_run.go",
+        ("runs.RunEvents(ctx, rec.Profile, rec.TaskID)", "runs.RunEvents(ctx, ask.JobKey, rec.TaskID)"),
+        "test_A3_the_run_is_read_where_its_record_says_never_where_the_ask_says",
+        "read the events at a name the ask carries, to save a record read "
+        "-- the asker then chooses whose TASKS subject is read",
+    ),
+    Mutation(
+        "A3-console-run-steps-unscrubbed",
+        "a2a/gateway/console_steps.go",
+        ("\ttext = answerscrub.ScrubInline(text)\n", "\t_ = answerscrub.ScrubInline\n"),
+        "test_A3_every_step_passes_the_shape_scrub",
+        "drop the second scrub, since the executor scrubbed already -- a "
+        "credential the executor's rules missed in prose reaches the console",
+    ),
+    Mutation(
+        "A3-console-run-shows-thinking",
+        "a2a/gateway/console_steps.go",
+        ("\tcase lib.ArtifactProgress:\n", "\tcase lib.ArtifactThinking, lib.ArtifactProgress:\n"),
+        "test_A3_a_runs_thinking_is_never_a_step",
+        "show the model's thinking while TASKS still holds the run, since it "
+        "explains the steps -- the console then shows for 72 hours what the "
+        "stored record leaves out on purpose",
+    ),
+    Mutation(
+        "A3-console-run-names-the-tier",
+        "a2a/lib/console_read.go",
+        ("\tExpired bool          `json:\"expired,omitempty\"`\n}", "\tExpired bool          `json:\"expired,omitempty\"`\n\tTier    string        `json:\"tier,omitempty\"`\n}"),
+        "test_A3_a_run_answer_never_names_a_creator_or_a_tier",
+        "say what tier a run ran at, since it helps the reader -- the run's "
+        "tier then leaves the gateway",
     ),
     Mutation(
         "A3-console-owner-claimed-behind-a-parked-turn",

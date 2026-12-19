@@ -12342,6 +12342,44 @@ class A3TheConsoleReadsOnlyItsOwnersConversations(unittest.TestCase):
         self.assertLess(check, route.index("rec.LastActivity = time.Now().UTC()"), "the owner check must run before the record is touched")
 
 
+class A3TheWebConsoleReachesTheBusOnlyWithItsSwitchOn(unittest.TestCase):
+    """The web console's network path to the bus (#9346), read as source.
+
+    The bus NetworkPolicy admits the chart's web console pod only while
+    spec.integration.console.webConsoleBus is set, by its name and release
+    labels, in the agent's namespace, on the client port alone.
+    """
+
+    _MANIFESTS = "k8s-operator/internal/controller/platformagent_a2a_manifests.go"
+
+    def test_A3_the_web_console_peer_exists_only_with_the_switch_and_only_on_the_client_port(self) -> None:
+        src = (h.REPO_ROOT / self._MANIFESTS).read_text()
+        peer = h.go_function_body(src, "webConsoleBusPeer")
+        self.assertIn("if in == nil || in.Console == nil || in.Console.WebConsoleBus == nil || in.Console.WebConsoleBus.Instance == \"\" {\n\t\treturn networkingv1.NetworkPolicyPeer{}, false", peer)
+        self.assertIn("\"app.kubernetes.io/name\":     webConsolePodName,", peer)
+        self.assertIn("\"app.kubernetes.io/instance\": in.Console.WebConsoleBus.Instance,", peer)
+        self.assertNotIn("NamespaceSelector", peer)
+        policy = h.go_function_body(src, "buildA2ANATSNetworkPolicy")
+        self.assertIn("if peer, ok := webConsoleBusPeer(agent); ok {", policy)
+        rule = policy[policy.index("if peer, ok := webConsoleBusPeer(agent); ok {"):]
+        self.assertIn("{Protocol: &tcp, Port: ptr.To(intstr.FromInt32(a2aNATSClientPort))},\n\t\t\t},\n\t\t\tFrom: []networkingv1.NetworkPolicyPeer{peer},", rule)
+        self.assertEqual(policy.count("webConsoleBusPeer("), 1)
+
+    _DOOR = "a2a/cmd/web-console/consoledoor.go"
+
+    def test_A3_a_door_turn_ends_only_on_a_frame_that_names_its_own(self) -> None:
+        # The conversation's output is mirrored to the newest turn's reply
+        # subject, so a result, refusal or notice ends this turn only when it
+        # names this turn's frame: another turn's answer is never shown as
+        # this person's.
+        turn = h.go_function_body((h.REPO_ROOT / self._DOOR).read_text(), "turn")
+        self.assertIn("case f.Kind == consoleFrameKindResult && f.InReplyTo == messageID:", turn)
+        self.assertIn("case f.Kind == consoleFrameKindRefused && f.InReplyTo == messageID:", turn)
+        self.assertIn("case f.Kind == consoleFrameKindNotice && f.InReplyTo == messageID:", turn)
+        self.assertIn("case f.Kind == consoleFrameKindNotify && f.Report && cardsTask != \"\" && f.ReplyTo == cardsTask:", turn)
+        self.assertEqual(turn.count("return f.Text, nil"), 3)
+
+
 class A3AConsoleTurnsReplySubjectIsOnlyTheConsoleReplyNamespace(unittest.TestCase):
     """A console turn's caller-named reply subject (#9346), read as source.
 
@@ -12406,6 +12444,71 @@ class A3TheConsoleReportChannelsShowOnlyWhatTheAskerMayRead(unittest.TestCase):
         body = h.go_function_body((h.REPO_ROOT / self._REPORTS).read_text(), "consoleReportOf")
         self.assertNotIn("Creator", body)
         self.assertNotIn("Tier", body)
+
+
+class A3AConsoleRunIsReadOnlyUnderItsReportsRule(unittest.TestCase):
+    """The console's run op (#10222), read as source.
+
+    It sits behind the read route's token check, reads the run's report
+    record and applies the rule the report page applies to it before it reads
+    anything from TASKS, takes the addressee from that record (the ask has no
+    field to name one), passes every step's text through the answer scrub's
+    shape rules, and never names a creator or a tier.
+    """
+
+    _READ = "a2a/gateway/console_read.go"
+    _RUN = "a2a/gateway/console_run.go"
+    _STEPS = "a2a/gateway/console_steps.go"
+    _LIB = "a2a/lib/console_read.go"
+
+    def test_A3_the_run_read_takes_the_routes_token_check(self) -> None:
+        body = h.go_function_body((h.REPO_ROOT / self._READ).read_text(), "consoleRead")
+        verify = body.index("subject, err := identity.Verify(ctx, ask.Token)")
+        run = body.index("return consoleRun(ctx, r, r, person, ask)")
+        self.assertLess(verify, run, "the run read must come after the token check")
+        self.assertEqual(body.count("consoleRun("), 1, "one run read, after the token check")
+
+    def test_A3_a_run_is_read_only_when_its_report_may_be(self) -> None:
+        body = h.go_function_body((h.REPO_ROOT / self._RUN).read_text(), "consoleRun")
+        self.assertIn("bucket, visible = lib.ScheduledReportsBucket, scheduledReportVisible", body)
+        self.assertIn("bucket, visible = lib.EventReportsBucket, eventReportVisible", body)
+        check = body.index("!visible(rec, person, src.ExplicitTier(person))")
+        read = body.index("runs.RunEvents(")
+        self.assertLess(check, read, "the report's rule must be applied before TASKS is read")
+
+    def test_A3_the_run_is_read_where_its_record_says_never_where_the_ask_says(self) -> None:
+        body = h.go_function_body((h.REPO_ROOT / self._RUN).read_text(), "consoleRun")
+        self.assertIn("runs.RunEvents(ctx, rec.Profile, rec.TaskID)", body)
+        self.assertEqual(body.count("RunEvents("), 1)
+        lib = (h.REPO_ROOT / self._LIB).read_text()
+        ask = lib[lib.index("type ConsoleReadAsk struct {"):]
+        ask = ask[: ask.index("\n}\n")]
+        for field in ("Addressee", "Subject", "Profile"):
+            self.assertNotIn(field, ask, f"the ask must not carry a {field}")
+
+    def test_A3_every_step_passes_the_shape_scrub(self) -> None:
+        src = (h.REPO_ROOT / self._STEPS).read_text()
+        self.assertIn("text = answerscrub.ScrubInline(text)", h.go_function_body(src, "consoleStepText"))
+        step = h.go_function_body(src, "consoleStepOf")
+        self.assertEqual(step.count("consoleStepText("), 3, "the prose, the tool, and the title")
+
+    def test_A3_a_runs_thinking_is_never_a_step(self) -> None:
+        # #10231: the model's thinking is not shown or kept. The step builder
+        # every reader and writer of steps shares has no case for it, so it
+        # never reaches the run op's answer while TASKS holds the run, as it
+        # never reaches the stored record after.
+        step = h.go_function_body((h.REPO_ROOT / self._STEPS).read_text(), "consoleStepOf")
+        self.assertNotIn("ArtifactThinking", step)
+        self.assertNotIn("ConsoleStepThinking", step)
+        self.assertIn("case lib.ArtifactProgress:", step)
+
+    def test_A3_a_run_answer_never_names_a_creator_or_a_tier(self) -> None:
+        lib = (h.REPO_ROOT / self._LIB).read_text()
+        for name in ("type ConsoleRun struct {", "type ConsoleStep struct {"):
+            body = lib[lib.index(name):]
+            body = body[: body.index("\n}\n")]
+            self.assertNotIn("Creator", body)
+            self.assertNotIn("Tier", body)
 
 
 if __name__ == "__main__":  # pragma: no cover
