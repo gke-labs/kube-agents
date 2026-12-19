@@ -226,6 +226,7 @@ Each profile and tier has a series for every `end` and `kind` from the dispatche
 | `kubeagents_skill_invocations_total`           | `skill`               | The skills the agent's profiles loaded on demand since the listener started, by skill name. [Skill loads](#skill-loads) says what counts.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | `kubeagents_cron_runs_total`                   | `cron_job`, `outcome` | The cron runs that ended since the listener started, by job and by `succeeded`, `failed` or `lost`. [Cron runs](#cron-runs) says what counts.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | `kubeagents_cron_skips_total`                  | `cron_job`, `reason`  | The cron slots that did not run since the listener started, by job and reason.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| `kubeagents_hermes_cron_jobs`                  | `state`               | A gauge of the Hermes cron jobs by `state`: `running`, `yielded`, `paused`, and `yield_unreadable`. [Hermes cron jobs](#hermes-cron-jobs) says what each counts.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 | `process_start_time_seconds`                   |                       | Captured once at process start.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 
 #### Skill loads
@@ -255,6 +256,17 @@ Some skill use is not counted:
 
 A user-defined [log-based metric](https://cloud.google.com/logging/docs/logs-based-metrics) is chargeable. To install without it, add `TF_VAR_enable_profile_skill_metric=false` to `install.env`. On an install that already created the metric, the next full upgrade with that line deletes it. The install does not adopt a metric of that name that is already in the project. Delete that one first with `gcloud logging metrics delete <cluster>-profile-worker-reported-skill-calls --project=<PROJECT_ID>`, or set the switch to `false`.
 
+#### Hermes cron jobs
+
+`kubeagents_hermes_cron_jobs` counts the jobs still on Hermes cron, read at scrape time from the job store of the front door, the Platform Agent and every profile. It carries no job names.
+
+- `running`: enabled jobs that the operator's yield list doesn't name. `profile-cron-tick` isn't counted, since it carries no work of its own.
+- `yielded`: jobs the yield list names. Their built-in AgentSchedule runs them.
+- `paused`: jobs a person turned off. Jobs the image ships turned off, and finished one-off jobs, aren't counted.
+- `yield_unreadable`: `1` while the operator's yield list is mounted but can't be read, so no job yields. Otherwise `0`.
+
+When a job store can't be read, `running`, `yielded` and `paused` are left out of the scrape rather than reported as `0`.
+
 #### Cron runs
 
 `kubeagents_cron_runs_total` and `kubeagents_cron_skips_total` count the jobs on the cron rosters. Hermes keeps a ledger of every run in each profile's `cron/executions.db`. The plugin reads those ledgers at scrape time.
@@ -262,6 +274,7 @@ A user-defined [log-based metric](https://cloud.google.com/logging/docs/logs-bas
 - `cron_job` is the job's id on its roster, such as `compliance-audit`. Both rosters are listed on [Reference → Cron jobs](/reference/cron-jobs/).
 - A run counts when it ends. `outcome` is `succeeded`, `failed`, or `lost` for a run whose process went away before it recorded an end.
 - A slot that did not run counts as a skip. `reason` is the ledger's reason, such as `missed_window` or `already_running`.
+- `yielded` is a skip the Hermes cron off-switch chose: the job's built-in AgentSchedule ran it instead. An alert on skips can leave that reason out.
 - A job id or a reason that is not shaped like one counts under `other`. So does a new job once 200 are held.
 - A job's three outcomes are served from `0` as soon as the job has a run in its ledger, so a rate sees the first failure after a restart. A skip reason has a series once the job has been skipped for it.
 - A run that is lost because the gateway itself restarts is counted only when the ledger records the loss after the listener has started.

@@ -963,13 +963,24 @@ SOURCES: dict[str, Source] = {
         ),
     ),
     # Where the callout picks the grant set of a profile pod's connection: the
-    # pod connection gets what profileGrants derived, and nothing is added.
+    # pod connection gets what profileGrants derived, plus, on the helpers
+    # profile while the curator is rendered, helpersCuratorGrants (#9951).
     "a2a_callout_service": Source(
         "a2a/authcallout/service.go",
         (
             ") authorize(",
             'if taskToken == "" {',
             "profileGrants(id.Profile, id.Tier, att.PodName, topics)",
+            "helpersCuratorGrants(m, id.Profile, id.Tier, att.PodName)",
+        ),
+    ),
+    # The helpers profile's curator subjects (#9951, Brian's I-879 decision):
+    # the one addition the pod connection may carry, under its conditions.
+    "a2a_helpers_curator": Source(
+        "a2a/authcallout/helpers_curator.go",
+        (
+            "func helpersCuratorGrants",
+            "func mapServesCurator",
         ),
     ),
     # What the server actually loads, as opposed to what the Go builders say.
