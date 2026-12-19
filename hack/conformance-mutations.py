@@ -8433,6 +8433,56 @@ Mutation(
         "pseudonym and tier then leave the gateway",
     ),
     Mutation(
+        "A3-console-run-before-the-token-check",
+        "a2a/gateway/console_read.go",
+        ("\tsubject, err := identity.Verify(ctx, ask.Token)\n",
+         "\tif op == lib.ConsoleReadRun {\n\t\treturn consoleRun(ctx, r, r, TaskRequester{}, ask)\n\t}\n\tsubject, err := identity.Verify(ctx, ask.Token)\n"),
+        "test_A3_the_run_read_takes_the_routes_token_check",
+        "answer a run's steps before checking the login, since the report's "
+        "rule decides anyway -- anyone on the bus then reads every built-in run's steps",
+    ),
+    Mutation(
+        "A3-console-run-skips-the-reports-rule",
+        "a2a/gateway/console_run.go",
+        (" || !visible(rec, person, src.ExplicitTier(person)) {", " {"),
+        "test_A3_a_run_is_read_only_when_its_report_may_be",
+        "read the run once its record is found, since the page already "
+        "filtered it -- anyone who guesses a task id reads a private schedule's steps",
+    ),
+    Mutation(
+        "A3-console-run-read-where-the-ask-says",
+        "a2a/gateway/console_run.go",
+        ("runs.RunEvents(ctx, rec.Profile, rec.TaskID)", "runs.RunEvents(ctx, ask.JobKey, rec.TaskID)"),
+        "test_A3_the_run_is_read_where_its_record_says_never_where_the_ask_says",
+        "read the events at a name the ask carries, to save a record read "
+        "-- the asker then chooses whose TASKS subject is read",
+    ),
+    Mutation(
+        "A3-console-run-steps-unscrubbed",
+        "a2a/gateway/console_steps.go",
+        ("\ttext = answerscrub.ScrubInline(text)\n", "\t_ = answerscrub.ScrubInline\n"),
+        "test_A3_every_step_passes_the_shape_scrub",
+        "drop the second scrub, since the executor scrubbed already -- a "
+        "credential the executor's rules missed in prose reaches the console",
+    ),
+    Mutation(
+        "A3-console-run-shows-thinking",
+        "a2a/gateway/console_steps.go",
+        ("\tcase lib.ArtifactProgress:\n", "\tcase lib.ArtifactThinking, lib.ArtifactProgress:\n"),
+        "test_A3_a_runs_thinking_is_never_a_step",
+        "show the model's thinking while TASKS still holds the run, since it "
+        "explains the steps -- the console then shows for 72 hours what the "
+        "stored record leaves out on purpose",
+    ),
+    Mutation(
+        "A3-console-run-names-the-tier",
+        "a2a/lib/console_read.go",
+        ("\tExpired bool          `json:\"expired,omitempty\"`\n}", "\tExpired bool          `json:\"expired,omitempty\"`\n\tTier    string        `json:\"tier,omitempty\"`\n}"),
+        "test_A3_a_run_answer_never_names_a_creator_or_a_tier",
+        "say what tier a run ran at, since it helps the reader -- the run's "
+        "tier then leaves the gateway",
+    ),
+    Mutation(
         "A3-console-owner-claimed-behind-a-parked-turn",
         "a2a/gateway/gateway.go",
         (" && (msg.capRetry != 0 || !g.parkedAtCap(rec.Key)) {", " {"),
