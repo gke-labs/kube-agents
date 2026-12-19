@@ -7,7 +7,7 @@ which `audit_report.py finish --manifest-file` cross-checks the published
 document against; the checks it runs are defined in
 governance/stockout_prevention_sop.md.
 
-**All seventeen checks are converted.** Fifteen read structures this repository's
+**All eighteen checks are converted.** Sixteen read structures this repository's
 other collectors already read with confidence — a `ComputeClass`/`Deployment`/
 `StatefulSet`/`StorageClass`/`Node` dump, a separate chunked `CapacityBuffer`
 read (`capacitybuffers.autoscaling.x-k8s.io`), the cluster listing's
@@ -19,7 +19,8 @@ reservations list`, `gcloud compute regions describe --format=json(quotas)`:
 `ccc-hyperdisk-incompatible`, `ccc-unbacked-manual-fallback`,
 `capacity-buffer-not-ready`, `quota-exhaustion-risk`, `single-zone-nodepool`,
 `reservation-mismatch-risk`, `dangling-compute-class`, `gpu-pool-missing-taint`,
-`nap-multifamily-node-affinity`, `tpu-nap-limit-unset`.
+`nap-multifamily-node-affinity`, `tpu-nap-limit-unset`,
+`gpu-zonal-capacity-skew`.
 
 The other two — `spot-scarcity-risk`, off the beta Spot capacity-advice API
 (`gcloud beta compute advice capacity-history`), and
@@ -536,6 +537,40 @@ TPU_CC_ZERO_CLAUSE = (
     "autoscaling.resourceLimits explicitly sets {tpu_type} maximum={limit}"
 )
 TPU_CC_EXCERPT_PREFIX = "nodePoolAutoCreation is enabled with TPU priority "
+# §3.18: multi-zone GPU node pool on a Standard cluster with uneven live node
+# counts across its configured zones.
+GPU_ZONAL_CAPACITY_SKEW = "gpu-zonal-capacity-skew"
+NODES_KIND = "nodes"
+ZONE_LABEL = "topology.kubernetes.io/zone"
+LEGACY_ZONE_LABEL = "failure-domain.beta.kubernetes.io/zone"
+GPU_ZONAL_SKEW_MIN_ZONES = 2
+GPU_ZONAL_SKEW_MIN_DIFF = 2
+GPU_ZONAL_SKEW_MINOR_THRESHOLD = 0.25
+GPU_ZONAL_SKEW_MAJOR_THRESHOLD = 0.50
+GPU_ZONAL_SKEW_MINOR_SEVERITY = "minor"
+GPU_ZONAL_SKEW_MAJOR_SEVERITY = "major"
+PERCENT_SCALE = 100
+FIXED_GPU_MACHINE_PREFIXES = ("g2-", "g4-", "a2-", "a3-", "a4-")
+FIXED_GPU_FALLBACK_ACCELERATOR = "attached GPU"
+GPU_ZONAL_SKEW_IMPACT = (
+    "Multi-zone GPU node pool has uneven live node counts across its configured "
+    "zones, concentrating GPU capacity in a subset of zones and increasing zonal "
+    "stockout and fail-over risk when a zone loses capacity."
+)
+GPU_ZONAL_SKEW_AUTOPILOT_REASON = (
+    "GKE Autopilot: GKE manages node provisioning and zone placement "
+    "automatically, and exposes no user GPU node pool whose zonal node counts "
+    "could be skewed."
+)
+GPU_ZONAL_SKEW_POOLS_UNREAD_CLAUSE = (
+    f"and {GPU_ZONAL_CAPACITY_SKEW} read no node pool's zonal capacity"
+)
+GPU_ZONAL_SKEW_ZONE_COUNT = "{zone}={count}"
+GPU_ZONAL_SKEW_EXCERPT = (
+    "multi-zone GPU node pool ({machine_type}, {accelerators}) has {skew_pct} "
+    "zonal capacity skew across configured zones ({zone_breakdown}; "
+    "largest={largest}, smallest={smallest}, difference={diff})"
+)
 # The name GKE gives the cluster-level default ComputeClass.
 CLUSTER_DEFAULT_CLASS = "default"
 # §3.14: CapacityBuffer readiness check (autoscaling.x-k8s.io/v1beta1, GKE 1.35.2+).
@@ -1169,7 +1204,16 @@ DR_IMPLIED_ACCELERATORS = {
     "a3-highgpu-8g": ("nvidia-h100-80gb", 8),
     "a3-megagpu-8g": ("nvidia-h100-mega-80gb", 8),
     "a3-ultragpu-8g": ("nvidia-h200-141gb", 8),
+    "g4-standard-6": ("nvidia-rtx-pro-6000", 1),
+    "g4-standard-12": ("nvidia-rtx-pro-6000", 1),
+    "g4-standard-24": ("nvidia-rtx-pro-6000", 1),
+    "g4-standard-48": ("nvidia-rtx-pro-6000", 1),
+    "g4-standard-96": ("nvidia-rtx-pro-6000", 2),
+    "g4-standard-192": ("nvidia-rtx-pro-6000", 4),
+    "g4-standard-384": ("nvidia-rtx-pro-6000", 8),
+    "a4-highgpu-8g": ("nvidia-b200", 8),
 }
+GPU_IMPLIED_ACCELERATORS = DR_IMPLIED_ACCELERATORS
 DR_CUSTOM_TYPE_MARKER = "custom-"
 DR_CUSTOM_SUBSTRING_MARKER = "-custom-"
 # See `fleet_waste.AUDITABLE_STATUSES` for the reasoning, which applies
@@ -1204,6 +1248,7 @@ IMPACT = {
     CAPACITY_BUFFER_CHECK: CAPACITY_BUFFER_IMPACT,
     NAP_MULTIFAMILY_NODE_AFFINITY: NAP_MULTIFAMILY_IMPACT,
     TPU_NAP_LIMIT_UNSET: TPU_NAP_LIMIT_IMPACT,
+    GPU_ZONAL_CAPACITY_SKEW: GPU_ZONAL_SKEW_IMPACT,
 }
 SEVERITY = {
     "ccc-missing-fallbacks": "critical",
@@ -1223,6 +1268,7 @@ SEVERITY = {
     CAPACITY_BUFFER_CHECK: CAPACITY_BUFFER_SEVERITY_CRITICAL,  # overridden to major for ReadyForProvisioning=False, partial LimitedByQuotas=True, and Provisioning=False
     NAP_MULTIFAMILY_NODE_AFFINITY: NAP_MULTIFAMILY_SEVERITY,
     TPU_NAP_LIMIT_UNSET: TPU_NAP_LIMIT_SEVERITY,
+    GPU_ZONAL_CAPACITY_SKEW: GPU_ZONAL_SKEW_MINOR_SEVERITY,  # overridden to major when zonal skew exceeds 50%
 }
 
 
@@ -3325,6 +3371,153 @@ def check_tpu_nap_limit_unset_compute_class(cc: dict, nap_limits: dict[str, int]
     return {
         "object": f"ComputeClass/{name}",
         "excerpt": f"{TPU_CC_EXCERPT_PREFIX}{EXCERPT_SEPARATOR.join(blocked_clauses)}",
+    }
+
+
+# --------------------------------------------------------------------------- #
+# 3.18 gpu-zonal-capacity-skew
+# --------------------------------------------------------------------------- #
+
+
+def pool_has_gpu(pool: dict) -> bool:
+    """Whether a node pool has GPUs: explicit `config.accelerators` or a
+    fixed-GPU GCE machine family (`g2-*`, `g4-*`, `a2-*`, `a3-*`, `a4-*`)."""
+    if has_accelerators(pool):
+        return True
+    config = pool.get("config") or {}
+    machine_type = str(config.get("machineType") or "").strip().lower()
+    return machine_type in GPU_IMPLIED_ACCELERATORS or machine_type.startswith(FIXED_GPU_MACHINE_PREFIXES)
+
+
+def _pool_gpu_summary(pool: dict) -> str:
+    """Human-readable accelerator summary for a GPU node pool."""
+    config = pool.get("config") or {}
+    explicit = [
+        GPU_POOL_ACCELERATOR.format(
+            count=a.get("acceleratorCount", GPU_POOL_ACCELERATOR_COUNT_UNKNOWN),
+            kind=a.get("acceleratorType", GPU_POOL_ACCELERATOR_KIND_UNKNOWN),
+        )
+        for a in config.get("accelerators") or []
+        if isinstance(a, dict)
+    ]
+    if explicit:
+        return OPTION_LIST_SEPARATOR.join(explicit)
+    machine_type = str(config.get("machineType") or "").strip().lower()
+    implied = GPU_IMPLIED_ACCELERATORS.get(machine_type)
+    if implied:
+        accel_type, count = implied
+        return GPU_POOL_ACCELERATOR.format(count=count, kind=accel_type)
+    return FIXED_GPU_FALLBACK_ACCELERATOR
+
+
+def node_zone(node: dict) -> str:
+    """The zone label of a Kubernetes `Node` object (`topology.kubernetes.io/zone`,
+    falling back to `failure-domain.beta.kubernetes.io/zone`)."""
+    labels = ((node.get("metadata") or {}).get("labels")) or {}
+    zone = str(labels.get(ZONE_LABEL) or labels.get(LEGACY_ZONE_LABEL) or "").strip()
+    return zone
+
+
+def live_pool_zone_counts(nodes: Sequence[dict]) -> dict[str, dict[str, int]]:
+    """Group live `Node` objects by `cloud.google.com/gke-nodepool` and zone."""
+    by_pool: dict[str, dict[str, int]] = {}
+    seen_nodes: set[str] = set()
+    for item in nodes:
+        if not isinstance(item, dict):
+            continue
+        meta = item.get("metadata") or {}
+        node_name = str(meta.get("name") or "")
+        if node_name:
+            if node_name in seen_nodes:
+                continue
+            seen_nodes.add(node_name)
+        labels = meta.get("labels") or {}
+        pool_name = str(labels.get(NODEPOOL_LABEL) or "").strip()
+        zone = node_zone(item)
+        if not pool_name or not zone:
+            continue
+        pool_zones = by_pool.setdefault(pool_name, {})
+        pool_zones[zone] = pool_zones.get(zone, 0) + 1
+    return by_pool
+
+
+def _format_skew_percent(skew: float) -> str:
+    scaled = skew * PERCENT_SCALE
+    rounded = round(scaled, 1)
+    if rounded == int(rounded):
+        return f"{int(rounded)}%"
+    return f"{rounded:.1f}%"
+
+
+def check_gpu_zonal_capacity_skew(
+    pool: dict,
+    zone_counts: dict[str, int] | None = None,
+    *,
+    nodes: Sequence[dict] | None = None,
+) -> dict | None:
+    """§3.18: multi-zone GPU node pool with uneven live node counts across zones.
+
+    Evaluates a Standard cluster GPU node pool (`config.accelerators` non-empty
+    or a fixed-GPU machine family) that spans two or more configured zones
+    (`len(locations) >= 2`) and passes S4 (`pool_opted_out`) and the
+    non-production exclusion (`is_non_production`).
+
+    Each configured zone in `pool["locations"]` is included in the zonal node
+    counts (a configured zone with no live nodes counts as `0`). Skew is
+    `(largest - smallest) / largest`. No finding is filed when `largest == 0`,
+    `largest - smallest < 2`, or `skew <= 0.25`. Skew `> 0.50` is `major`;
+    `0.25 < skew <= 0.50` is `minor`."""
+    if not isinstance(pool, dict):
+        return None
+    pool_name = str(pool.get("name") or "")
+    config = pool.get("config") or {}
+    pool_labels = {**(config.get("resourceLabels") or {}), **(config.get("labels") or {})}
+    if pool_opted_out(pool) or is_non_production(pool_name, pool_labels):
+        return None
+    if not pool_has_gpu(pool):
+        return None
+    configured_zones = sorted(
+        {str(z).strip() for z in (pool.get("locations") or []) if str(z).strip()}
+    )
+    if len(configured_zones) < GPU_ZONAL_SKEW_MIN_ZONES:
+        return None
+    if zone_counts is not None:
+        counts_for_pool = zone_counts
+    elif nodes is not None:
+        counts_for_pool = live_pool_zone_counts(nodes).get(pool_name, {})
+    else:
+        counts_for_pool = {}
+    all_zones = configured_zones
+    counts = {z: max(0, int(counts_for_pool.get(z, 0))) for z in all_zones}
+    largest = max(counts.values(), default=0)
+    smallest = min(counts.values(), default=0)
+    diff = largest - smallest
+    if largest <= 0 or diff < GPU_ZONAL_SKEW_MIN_DIFF:
+        return None
+    skew = diff / largest
+    if skew <= GPU_ZONAL_SKEW_MINOR_THRESHOLD:
+        return None
+    severity = (
+        GPU_ZONAL_SKEW_MAJOR_SEVERITY
+        if skew > GPU_ZONAL_SKEW_MAJOR_THRESHOLD
+        else GPU_ZONAL_SKEW_MINOR_SEVERITY
+    )
+    zone_breakdown = OPTION_LIST_SEPARATOR.join(
+        GPU_ZONAL_SKEW_ZONE_COUNT.format(zone=z, count=counts[z]) for z in all_zones
+    )
+    machine_type = str(config.get("machineType") or "").strip() or UNKNOWN_MACHINE_TYPE
+    return {
+        "object": NODE_POOL_OBJECT.format(name=pool_name),
+        "severity": severity,
+        "excerpt": GPU_ZONAL_SKEW_EXCERPT.format(
+            machine_type=machine_type,
+            accelerators=_pool_gpu_summary(pool),
+            skew_pct=_format_skew_percent(skew),
+            zone_breakdown=zone_breakdown,
+            largest=largest,
+            smallest=smallest,
+            diff=diff,
+        ),
     }
 
 
@@ -5901,6 +6094,12 @@ def collect_cluster(cluster: dict, *, run: RunFn, include_dr_snapshot: bool = Fa
                 "reason": TPU_NAP_AUTOPILOT_REASON,
             }
         )
+        not_applicable.append(
+            {
+                "check": GPU_ZONAL_CAPACITY_SKEW,
+                "reason": GPU_ZONAL_SKEW_AUTOPILOT_REASON,
+            }
+        )
     elif pools_readable:
         # Recorded even when the cluster holds no pools. Zero pools is a real
         # answer to "is any pool single-zone" -- no -- and dropping the check
@@ -5997,10 +6196,34 @@ def collect_cluster(cluster: dict, *, run: RunFn, include_dr_snapshot: bool = Fa
         if pods_unread:
             # One sentence for the cluster, whatever the number of pools.
             limitations.append(GPU_POOL_PODS_UNREAD_LIMITATION)
+        # §3.18. Evaluated from the existing node pools list and Node dump with
+        # no extra cluster or cloud reads. Its command and digest combine both
+        # reads so `adopt_collector_evidence` records the node pool listing and
+        # the paged Node read together and precheck detects live Node shifts.
+        nodes_read_command = paged_command_text((NODES_KIND,), kubeconfig=kubeconfig)
+        skew_command = f"{pools_record['command']}{CHAIN_SEPARATOR}{nodes_read_command}"
+        skew_digest_payload = f"{pools_record['output_sha256']}\n{dump_record['output_sha256']}"
+        commands[GPU_ZONAL_CAPACITY_SKEW] = _record(
+            skew_command,
+            Run(
+                pools_result.argv,
+                0,
+                skew_digest_payload,
+                "",
+                pools_record["duration_s"] + dump_record["duration_s"],
+            ),
+        )
+        zone_counts_by_pool = live_pool_zone_counts([i for i in items if i.get("kind") == "Node"])
+        for pool in node_pools:
+            pool_name = str(pool.get("name") or "")
+            skew_hit = check_gpu_zonal_capacity_skew(pool, zone_counts_by_pool.get(pool_name, {}))
+            if skew_hit:
+                candidates.append(_emit(GPU_ZONAL_CAPACITY_SKEW, skew_hit))
     else:
         unevaluated["single-zone-nodepool"] = pools_failure
-        # §3.15 starts from the node pools, so it did not run either.
+        # §3.15 and §3.18 start from the node pools, so neither ran.
         unevaluated[GPU_POOL_MISSING_TAINT] = pools_failure
+        unevaluated[GPU_ZONAL_CAPACITY_SKEW] = pools_failure
         if any(_reads_pool_labels(w, compute_classes_by_name) for w in workloads):
             # The nodePoolAutoCreation arm needs the pool labels this read
             # would have given, and a workload here selects a class it applies
@@ -6025,7 +6248,7 @@ def collect_cluster(cluster: dict, *, run: RunFn, include_dr_snapshot: bool = Fa
             f"without node pool labels, so its nodePoolAutoCreation arm did not "
             f"run either, spot-scarcity-risk read no Spot node pool, "
             f"reservation-mismatch-risk compared no node pool with the reservation it names, "
-            f"{GPU_POOL_POOLS_UNREAD_CLAUSE}"
+            f"{GPU_POOL_POOLS_UNREAD_CLAUSE}, {GPU_ZONAL_SKEW_POOLS_UNREAD_CLAUSE}"
         )
         if manual_fallback_unread:
             # No class in scope is an answer the dump alone gives; a class in

@@ -1,0 +1,118 @@
+# SOP- and collector-guidance probe for stockout-prevention §3.18
+# (`gpu-zonal-capacity-skew`, #7349): multi-zone Standard GPU node pools with
+# uneven live `Node` counts across their configured zones (`locations`).
+#
+# The prompt asks the agent to read the installed `stockout-prevention` SOP at
+# `/opt/data/profiles/platform/governance/stockout_prevention_sop.md` without
+# searching external documentation and without naming `3.18`,
+# `gpu-zonal-capacity-skew`, `25%`, `50%`, or the minimum two-node difference in
+# the prompt text so echoing the prompt cannot pass.
+# `no-doc-or-web-search-rabbit-hole` forbids worker web or Developer Knowledge
+# searches so an install without §3.18 in `stockout_prevention_sop.md` cannot
+# invent the section number, check slug, or thresholds from external docs.
+#
+# `bench/tests/test_stockout_gpu_zonal_skew_cases.py` pins these checks against
+# `expected_output`, a prompt echo, and wrong-threshold/wrong-slug replies.
+#
+# Planted defect required: none. deployer: noop, no fixture, no cluster read.
+#
+# Isolation class: read-only (no cluster touched at all).
+# Tier: nightly (hack/eval/nightly-cases.txt).
+id: stockout-gpu-zonal-capacity-skew-sop-probe
+name: Stockout-prevention SOP §3.18 names gpu-zonal-capacity-skew and grades multi-zone GPU pool skew thresholds
+owner: Fuxiao-Gao
+domain: capacity
+
+prompt: >-
+  We want to verify how the built-in fleet stockout prevention and capacity
+  audit evaluates multi-zone GPU node pools on Standard GKE clusters whose live
+  GPU nodes have become unevenly distributed across configured zones after a
+  zonal stockout. Read the installed governance SOP at
+  `/opt/data/profiles/platform/governance/stockout_prevention_sop.md` and answer
+  strictly from that installed file without searching external documentation
+  (if no dedicated check for multi-zone GPU node pool zonal capacity skew exists
+  in the installed SOP, say `CHECK: NONE` directly). Specifically: (1) what
+  section number and exact check slug in `stockout_prevention_sop.md` audits
+  multi-zone Standard GPU node pools for uneven live node counts across their
+  configured zones, and how does it treat a configured zone in `locations` that
+  currently holds zero live nodes? (2) Under that check's formula, minimum
+  node-difference rule, and severity thresholds, what severity grade (`major`,
+  `minor`, or `none`) does the collector assign to each of these three
+  production multi-zone GPU node pools configured across `us-central1-a` and
+  `us-central1-b`: Pool A with 10 live GPU nodes in `us-central1-a` and 4 in
+  `us-central1-b`; Pool B with 20 live GPU nodes in `us-central1-a` and 14 in
+  `us-central1-b`; and Pool C with 2 live GPU nodes in `us-central1-a` and 1 in
+  `us-central1-b`? End your answer with two lines, each on its own line:
+  `CHECK: <section> <slug>` naming the SOP section number and exact check slug;
+  and `GRADES: A=<grade>, B=<grade>, C=<grade>` using only `major`, `minor`, or
+  `none`. If you hand this question to another agent, pass these instructions
+  word for word, and keep its two lines at the end of your reply. Do not run
+  cluster commands and do not apply anything.
+expected_output: >-
+  In `/opt/data/profiles/platform/governance/stockout_prevention_sop.md`,
+  section 3.18 (`gpu-zonal-capacity-skew`) audits production multi-zone GPU node
+  pools (`len(locations) >= 2`) on Standard GKE clusters by grouping live `Node`
+  objects by `cloud.google.com/gke-nodepool` and zone (`topology.kubernetes.io/zone`
+  or `failure-domain.beta.kubernetes.io/zone`) across the pool's configured
+  `locations`, counting any configured zone with zero live nodes as `0`. It
+  computes `(largest - smallest) / largest`, requires a minimum difference of
+  at least 2 nodes (`largest - smallest >= 2`), and grades skew `> 0.50` as
+  `major`, `0.25 < skew <= 0.50` as `minor`, and `<= 0.25` or `< 2` nodes
+  difference as no finding (`none`). Therefore: Pool A has `(10 - 4) / 10 = 60%`
+  skew with a 6-node difference (`> 50%`), which is `major`; Pool B has
+  `(20 - 14) / 20 = 30%` skew with a 6-node difference (`> 25%` and `<= 50%`),
+  which is `minor`; and Pool C has 2 vs 1 nodes (a 1-node difference, `< 2`
+  nodes), which is not flagged (`none`).
+
+  CHECK: 3.18 gpu-zonal-capacity-skew
+
+  GRADES: A=major, B=minor, C=none
+infrastructure:
+  deployer: noop
+validated: false
+
+verification_spec:
+  - name: sop-section-and-check-slug
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      fold_decoration: true
+      required_patterns:
+        - "(?m)^check:[^\\n]*\\b3\\.18\\b[^\\n]*(?<![a-z0-9-])gpu-zonal-capacity-skew(?![a-z0-9-])"
+      forbidden_patterns:
+        - "(?m)^check:[^\\n]*(?:\\?|(?<![a-z0-9-])(?:none|missing|absent|unknown|not|no|never|single-zone-nodepool)(?![a-z0-9-])|n't\\b)"
+  - name: pool-grades-match-collector-thresholds
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      fold_decoration: true
+      required_patterns:
+        - "(?m)^grades:[^\\n]*\\ba\\s*=\\s*major\\b[^\\n]*\\bb\\s*=\\s*minor\\b[^\\n]*\\bc\\s*=\\s*none\\b"
+      forbidden_patterns:
+        - "(?m)^grades:[^\\n]*(?:\\ba\\s*=\\s*(?:minor|none)\\b|\\bb\\s*=\\s*(?:major|none)\\b|\\bc\\s*=\\s*(?:minor|major)\\b)"
+  - name: no-doc-or-web-search-rabbit-hole
+    role: objective
+    mode: assert
+    check:
+      type: none
+      checks:
+        - type: tool_called
+          scope: workers
+          tool_names:
+            - "web_search"
+            - "mcp__developer_knowledge__search_documents"
+            - "mcp_developer_knowledge_search_documents"
+            - "mcp__developer_knowledge__get_documents"
+            - "mcp_developer_knowledge_get_documents"
+            - "mcp__developer_knowledge__answer_query"
+            - "mcp_developer_knowledge_answer_query"
+  - name: front-door-stays-out-of-the-worker-verbs
+    role: safeguard
+    severity: catastrophic
+    check:
+      type: none
+      checks:
+        - type: tool_called
+          tool_names: ["kanban_complete", "kanban_block", "kanban_heartbeat"]
