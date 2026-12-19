@@ -8052,7 +8052,7 @@ Mutation(
     Mutation(
         "A3-web-console-bus-peer-any-instance",
         "k8s-operator/internal/controller/platformagent_a2a_manifests.go",
-        ("\t\t\"app.kubernetes.io/instance\": in.Console.WebConsoleBus.Instance,\n", ""),
+        ("\t\tlabelInstance: in.Console.WebConsoleBus.Instance,\n", ""),
         "test_A3_the_web_console_peer_exists_only_with_the_switch_and_only_on_the_client_port",
         "select the web console by name alone, since the release is the only "
         "one -- another workload labelled web-console in the namespace then "
