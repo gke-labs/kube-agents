@@ -90,7 +90,7 @@ changes nothing that outlives the task.
 built on the standard harness. But tools baked into a harness image have to be rebuilt for
 every harness. So `AgentProfile` has a **`tools`** list of OCI images (shipped in #3694; the
 field's doc comment is authoritative): each is mounted read-only at `/opt/tools/<name>` with
-its `bin/` on `PATH` in list order, so one tools image serves every harness, and
+its `bin/` at the end of `PATH` in list order, so one tools image serves every harness, and
 `harness.image` stays the escape hatch. Where image volumes aren't available (Autopilot, or
 Kubernetes below 1.35), tools are staged by an init container. The requirement this spec adds
 for warm pools: the staged copy is read-only to the worker and re-staged whenever the

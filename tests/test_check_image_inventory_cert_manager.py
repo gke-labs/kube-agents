@@ -43,7 +43,7 @@ _LIFTED_CONSTANTS = (
 # gate green.
 _CALL_SITE_PATTERN = r"^check_cert_manager_version$"
 
-_VERSION = "v1.21.3"
+_VERSION = "v1.21.4"
 _OTHER_VERSION = "v1.21.2"
 _DIGEST = "sha256:" + "a" * 64
 _CERT_MANAGER_NAMES = ("cert-manager-controller", "cert-manager-webhook")
