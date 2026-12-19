@@ -17783,12 +17783,13 @@ class TestTriageGate(unittest.TestCase):
     def test_a_field_the_fingerprint_reads_that_is_not_text_is_refused(self):
         # A 400, the answer for a request the gate does not serve, not a 500
         # from the fingerprint, and no row.
-        cases = [("event", self._event(name="typed-svc"), field) for field in
-                 ("cluster", "namespace", "name", "kind_of_object", "kindOfObject", "type", "reason")]
-        cases += [("drift", self._drift(), field) for field in ("cluster", "insert_id")]
-        for label, payload, field in cases:
-            with self.subTest(kind=label, field=field):
-                resp = self._gate({**payload, field: ["not", "text"]})
+        cases = [("event", self._event(name="typed-svc"), field, ["not", "text"]) for field in
+                 ("cluster", "namespace", "name", "kind_of_object", "kindOfObject", "type", "reason", "uid")]
+        cases += [("event", self._event(name="typed-svc"), "count", value) for value in ("abc", ["4"], 1.5, True)]
+        cases += [("drift", self._drift(), field, ["not", "text"]) for field in ("cluster", "insert_id")]
+        for label, payload, field, value in cases:
+            with self.subTest(kind=label, field=field, value=value):
+                resp = self._gate({**payload, field: value})
                 self.assertEqual(resp.status_code, 400, resp.text)
                 self.assertIn(field, resp.json()["detail"])
         with closing_db() as conn:
@@ -17823,6 +17824,18 @@ class TestTriageGate(unittest.TestCase):
         self._age(row, 16)
         session_kv_server._expire_waiting_gate_rows()
         self.assertEqual(len(self.pool.starts), 1)
+
+    def test_an_inject_with_a_count_the_ledger_cannot_read_still_posts_its_alert(self):
+        # The ledger write is best-effort: a count it can't store loses the row,
+        # not the alert, as on main.
+        with patch.object(session_kv_server, "trigger_agent_troubleshooter") as triage:
+            resp = self.client.post(
+                f"/sessions/k8s-evt-{uuid.uuid4().hex[:8]}/inject",
+                json={"message": json.dumps(self._event(name="bad-count-svc", count="abc"))},
+            )
+        self.assertEqual(resp.status_code, 200, resp.text)
+        self.assertEqual(resp.json()["status"], "injected")
+        triage.assert_called_once()
 
     def test_an_admitted_row_is_written_allowed_in_its_one_insert(self):
         # No write between the row and its gate state: the row's first write

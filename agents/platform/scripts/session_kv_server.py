@@ -2543,24 +2543,24 @@ def record_intercepted_event(
     leaves the row itself unbounded, and the row is what the shared session PVC
     has to hold once a storm is writing one per sighting.
     """
-    values = (
-        cluster,
-        namespace,
-        workload,
-        object_uid,
-        object_kind,
-        reason,
-        message[:LEDGER_MESSAGE_MAX_CHARS],
-        severity,
-        int(occurrences),
-        1 if notified else 0,
-        session_id,
-        duplicate_of,
-        fold_key,
-        workload_key,
-        pull_request,
-    )
     try:
+        values = (
+            cluster,
+            namespace,
+            workload,
+            object_uid,
+            object_kind,
+            reason,
+            message[:LEDGER_MESSAGE_MAX_CHARS],
+            severity,
+            int(occurrences),
+            1 if notified else 0,
+            session_id,
+            duplicate_of,
+            fold_key,
+            workload_key,
+            pull_request,
+        )
         with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=5.0)) as conn:
             with conn:
                 if gate is None:
@@ -9000,20 +9000,33 @@ class _GateInFlight(Exception):
     """A retry reached the gate while the call it repeats is still posting the alert."""
 
 
-# The payload fields the gate's fingerprint reads, by kind; each must be text
-# when present (_gate_field_refusal).
+# The payload fields the gate's fingerprint and its ledger row read, by kind;
+# each must be text when present (_gate_field_refusal).
 TRIAGE_GATE_TEXT_FIELDS = {
-    INJECT_KIND_EVENT: ("cluster", "namespace", "name", "kind_of_object", "kindOfObject", "type", "reason"),
+    INJECT_KIND_EVENT: ("cluster", "namespace", "name", "kind_of_object", "kindOfObject", "type", "reason", "uid"),
     INJECT_KIND_DRIFT: ("cluster", "insert_id"),
 }
 
 
 def _gate_field_refusal(payload: Dict[str, Any]) -> Optional[str]:
-    """Why the gate does not serve this payload's fields, or None: a field its fingerprint reads that is not text."""
+    """Why the gate does not serve this payload's fields, or None.
+
+    A field its fingerprint or ledger row reads that is not text, or an event's
+    `count` that is not a whole number: refused before the quota is claimed, so
+    a retry of the same payload claims nothing.
+    """
     for field in TRIAGE_GATE_TEXT_FIELDS.get(payload.get("kind"), ()):
         value = payload.get(field)
         if value is not None and not isinstance(value, str):
             return f"{field} must be a string"
+    count = payload.get("count")
+    if payload.get("kind") == INJECT_KIND_EVENT and count is not None:
+        try:
+            int(count)
+        except (TypeError, ValueError):
+            return "count must be a whole number"
+        if isinstance(count, (bool, float)):
+            return "count must be a whole number"
     return None
 
 
