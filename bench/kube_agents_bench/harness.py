@@ -3789,11 +3789,23 @@ def _inject_door_access() -> tuple[str, str, Callable[..., None]]:
 
 
 def _plant_on_inject_door(
-    base_url: str, token: str, conversation: str, text: str, respawn: Callable[..., None] | None = None
+    base_url: str,
+    token: str,
+    conversation: str,
+    text: str,
+    respawn: Callable[..., None] | None = None,
+    *,
+    alert_run: bool = False,
 ) -> str:
     """Plant ``text`` as a kept report on ``conversation`` through the inject
     door's eval-only route (``inject.PLANT_REPORT_SUFFIX``) and return the root
     the gateway kept it under.
+
+    With ``alert_run``, the body asks the door to plant the report as the post
+    of an alert route's run (``inject.PLANT_ALERT_RUN_FIELD``), and the answer
+    must have the same mark. A door from before the mark plants the report
+    without it; a run on that plant would grade a turn under a report with no
+    mark, so the plant is unavailable.
 
     With ``respawn``, a plant a gateway standby refused (a 503 naming a
     Retry-After, with two replicas) is sent again through a respawned tunnel,
@@ -3806,13 +3818,17 @@ def _plant_on_inject_door(
     Raises:
         planted_report.PlantUnavailable: The door refused the shape (an older
             gateway, or an install without the eval route), could not be
-            reached, stayed standby past the transport ceiling, or answered
-            with no root.
+            reached, stayed standby past the transport ceiling, answered
+            with no root, or answered a plant that asked for the alert-run
+            mark without that mark.
     """
     url = base_url + inject.CONVERSATIONS_PATH + urllib.parse.quote(conversation, safe="") + inject.PLANT_REPORT_SUFFIX
+    payload: dict[str, Any] = {"text": text}
+    if alert_run:
+        payload[inject.PLANT_ALERT_RUN_FIELD] = True
 
     def _post() -> Any:
-        return inject._request(url, inject.SUBMIT_TIMEOUT_SECONDS, token, {"text": text})
+        return inject._request(url, inject.SUBMIT_TIMEOUT_SECONDS, token, payload)
 
     def _only_a_standby_is_retried(exc: inject.InjectUnavailable) -> None:
         if not exc.answered or exc.retry_after is None:
@@ -3829,6 +3845,11 @@ def _plant_on_inject_door(
     root = body.get("root")
     if not isinstance(root, str) or not root:
         raise planted_report.PlantUnavailable(f"the inject door answered the plant without a root: {sorted(body)}")
+    if alert_run and body.get(inject.PLANT_ALERT_RUN_FIELD) is not True:
+        raise planted_report.PlantUnavailable(
+            f"the inject door planted the report under {root} without the alert-run mark "
+            f"({inject.PLANT_ALERT_RUN_FIELD}): its gateway is from before the mark"
+        )
     return root
 
 
@@ -4030,7 +4051,7 @@ class _InjectPlantTransport:
         # The reply's own line: the worker logs the task it framed the report for.
         return any(_REPORT_ATTACHED_LOG in line and turn.task_id in line for line in logs.splitlines())
 
-    def plant_report(self, conversation: str, text: str) -> str:
+    def plant_report(self, conversation: str, text: str, alert_run: bool = False) -> str:
         base_url, token, respawn = _inject_door_access()
         # The plant is the run's first request to the door, ahead of the
         # reply that would open the tunnel in _execute_inject, so it opens the
@@ -4039,7 +4060,7 @@ class _InjectPlantTransport:
             respawn(reset=False)
         except RuntimeError as exc:
             raise planted_report.PlantUnavailable(f"the inject door's tunnel did not open: {exc}") from exc
-        return _plant_on_inject_door(base_url, token, conversation, text, respawn)
+        return _plant_on_inject_door(base_url, token, conversation, text, respawn, alert_run=alert_run)
 
     def reply(self, conversation: str, text: str, reply_to: str) -> planted_report.PlantedTurn:
         result = self._harness._execute_inject(text, follow_up=self._follow_up(conversation, reply_to))
@@ -5316,7 +5337,9 @@ class KubeAgentsHarness(AgentHarness):
         _write_eval_run(_eval_run_record(run_id, case_id, repetition))
         conversation = inject.conversation_key(run_id, case_id, repetition)
         try:
-            root = _InjectPlantTransport(self, run_id, case_id, repetition).plant_report(conversation, click.report)
+            root = _InjectPlantTransport(self, run_id, case_id, repetition).plant_report(
+                conversation, click.report, alert_run=click.alert_run
+            )
             base_url, token, respawn = _inject_door_access()
             clicked = option_click.planted_message_id(
                 _read_conversation(base_url, token, conversation, respawn).get("entries"), root
@@ -5327,7 +5350,7 @@ class KubeAgentsHarness(AgentHarness):
             return _infra_failure(
                 f"{directive}: the transcript of {conversation} has no entry of the report planted under {root}"
             )
-        planted = option_click.planted_entry(TRANSPORT_INJECT, conversation, root, clicked)
+        planted = option_click.planted_entry(TRANSPORT_INJECT, conversation, root, clicked, click.incident_source)
 
         if not click.running:
             result = self._execute_inject(

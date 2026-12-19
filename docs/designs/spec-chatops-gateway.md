@@ -1758,7 +1758,14 @@ not be silent about it.
   to a `pushedReport` part's cap. The door appends one relayed entry marked `report` and `kept`,
   keeps the text, in a cache of its own apart from the notify route's kept reports so a plant can never evict a real conversation's, under a root it mints (`planted-<hex>`, a task id's shape that names no task),
   and answers `{"conversation", "root", "messageId"}`; a turn whose `replyTo` names that root
-  carries the report as its `pushedReport` part, as a turn under a card's report does. The key
+  carries the report as its `pushedReport` part, as a turn under a card's report does. The body
+  may also carry `"alertRun": true`, which plants the report as the post of an alert route's run:
+  the part of a turn or a click under that root then names the incident source `a2a-alert`
+  (`incidentSource`, `spec-a2a-payloads.md`), and the answer has `"alertRun": true` too. The
+  gateway sets that one word and takes no source from the body. Only the value `true` sets the
+  mark: each other value reads as no mark, as an absent key does, so the route refuses no body
+  that it took before. The door reads the key with no regard to letter case, as it reads each key
+  of a body. A door from before the mark drops the key and answers without it. The key
   check is the other routes', so only an `inject:` conversation can be planted on. The route
   answers 404 unless the gateway handed the door its report keeper, which `realMain` does
   beside the inject notify route, for an armed door alone. No other door or route can produce

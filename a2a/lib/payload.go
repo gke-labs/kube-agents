@@ -1104,8 +1104,9 @@ type PushedReport struct {
 	TaskID string `json:"taskId,omitempty"`
 	Text   string `json:"text"`
 	// IncidentSource is the incident source of the run that posted the
-	// report: IncidentSourceAlert for the post of an alert route's run.
-	// Empty for each other report, from a gateway from before the field,
+	// report: IncidentSourceAlert for the post of an alert route's run, and
+	// for a report that the inject door planted with the mark of such a
+	// post. Empty for each other report, from a gateway from before the field,
 	// and for a report that the gateway reads back from a row stored before
 	// the field. It is the word that the stored incident row of a new alert
 	// thread has (IncidentKeep.Source), but the two can differ: a reply in a
