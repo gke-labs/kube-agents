@@ -41,24 +41,62 @@ const (
 
 var backtickRun = regexp.MustCompile("`{4,}")
 
-// controlToken is the chat-template control tokens the store removes from
-// what it quotes (session_kv_server.py _CONTROL_TOKEN_RE).
-var controlToken = regexp.MustCompile(`(?i)<\|(?:im_start|im_end|endoftext|system|user|assistant)\|>`)
+// pySpace is Python's \s for a str pattern, which Go's \s (ASCII only) is not.
+const pySpace = `[\t\n\v\f\r \x{1c}-\x{1f}\x{85}\p{Z}]`
 
-// The field defang, as the store's _defang_drift_field: control tokens
-// become [token], and a character that would let a value leave its line or
-// its span becomes U+FFFD; past fieldMaxChars it is cut, with an ellipsis.
+// promptTokens are untrusted_text.LLM_PROMPT_DELIMITER_TOKENS
+// (agents/platform/scripts/untrusted_text.py), in order, matched in any case:
+// chat-template and role markers of the model families the install can run,
+// each replaced with a bracketed name. A parity test holds the two lists equal.
+var promptTokens = []struct {
+	re   *regexp.Regexp
+	with string
+}{
+	{regexp.MustCompile(`(?i)<\|im_start\|>`), "[token_start]"},
+	{regexp.MustCompile(`(?i)<\|im_end\|>`), "[token_end]"},
+	{regexp.MustCompile(`(?i)<\|endoftext\|>`), "[token_endoftext]"},
+	{regexp.MustCompile(`(?i)<\|system\|>`), "[token_system]"},
+	{regexp.MustCompile(`(?i)<\|user\|>`), "[token_user]"},
+	{regexp.MustCompile(`(?i)<\|assistant\|>`), "[token_assistant]"},
+	{regexp.MustCompile(`(?i)<\|start_header_id\|>`), "[token_start_header_id]"},
+	{regexp.MustCompile(`(?i)<\|end_header_id\|>`), "[token_end_header_id]"},
+	{regexp.MustCompile(`(?i)<\|eot_id\|>`), "[token_eot_id]"},
+	{regexp.MustCompile(`(?i)<start_of_turn>`), "[token_start_of_turn]"},
+	{regexp.MustCompile(`(?i)<end_of_turn>`), "[token_end_of_turn]"},
+	{regexp.MustCompile(`(?i)<<SYS>>`), "[SYS_TEXT]"},
+	{regexp.MustCompile(`(?i)<</SYS>>`), "[/SYS_TEXT]"},
+	{regexp.MustCompile(`(?i)###` + pySpace + `*System:`), "[SYSTEM_TEXT]:"},
+	{regexp.MustCompile(`(?i)###` + pySpace + `*Instruction:`), "[INSTRUCTION_TEXT]:"},
+	{regexp.MustCompile(`(?i)\[INST\]`), "[INST_TEXT]"},
+	{regexp.MustCompile(`(?i)\[/INST\]`), "[/INST_TEXT]"},
+	{regexp.MustCompile(`(?i)\[` + pySpace + `*SECURITY` + pySpace + `+NOTICE` + pySpace + `*:`), "[SECURITY_NOTICE_TEXT:"},
+}
+
+// blunt replaces every prompt token in s.
+func blunt(s string) string {
+	for _, t := range promptTokens {
+		s = t.re.ReplaceAllString(s, t.with)
+	}
+	return s
+}
+
+// The field defang, after the store's _defang_drift_field: prompt tokens are
+// blunted, and a character that would let a value leave its line or its span
+// becomes U+FFFD. Past fieldMaxChars a value is cut, with an ellipsis: room
+// for an object path at Kubernetes' own limits (a 63-character namespace, a
+// 253-character group and name, a kind and a subresource), so a real name is
+// never cut.
 const (
-	fieldMaxChars    = 200
+	fieldMaxChars    = 1024
 	fieldPlaceholder = "\ufffd"
 )
 
 // Defang makes one value the observed system chose safe to put on a line of
-// its own inside a quoted block: no chat-template control token, no line
+// its own inside a quoted block: no prompt token, no line
 // break, control character or backtick, at most fieldMaxChars characters.
 func Defang(s string) string {
 	s = strings.ToValidUTF8(s, fieldPlaceholder)
-	s = controlToken.ReplaceAllString(s, "[token]")
+	s = blunt(s)
 	s = strings.Map(func(r rune) rune {
 		if r == '`' || unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
 			return '\ufffd'
@@ -146,7 +184,7 @@ func Quote(b *strings.Builder, s string, max int) {
 		s = strings.ToValidUTF8(s[:max], "") + quoteTruncated
 	}
 	b.WriteString(quoteFence + "\n")
-	b.WriteString(breakFences(controlToken.ReplaceAllString(s, "[token]")))
+	b.WriteString(breakFences(blunt(s)))
 	b.WriteString("\n" + quoteFence + "\n")
 }
 

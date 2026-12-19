@@ -731,8 +731,10 @@ headless install; an alert with no thread the gateway holds is handed back unsub
 gateway posts an event trigger's run only into a thread (`deliversRunReport` in
 `a2a/gateway/scheduled_reports.go`).
 The prompt is built from this binary's payload alone, and every value in it the change's author
-chose (the object, verb, audit entry, field managers, principal, user agent) is quoted as data, with
-line breaks, backticks and chat-template tokens removed from the one-line fields.
+chose is quoted as data. The one-line fields (object, verb, method, time, audit entry, reconciler)
+share one fenced block, each with line breaks, control characters and backticks replaced and cut at
+1,024 characters; the field managers, principal and user agent each have a fence of their own. Every
+value has the shared prompt-token list (`untrusted_text.py`) blunted.
 
 The gate call has a 10-second bound of its own rather than `perRecordInjectBudget`, because the
 store may spend 8 seconds posting the alert. A `5xx` or a transport fault is retried once with the
