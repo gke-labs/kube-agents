@@ -11909,6 +11909,21 @@ STORED_IDS_LISTED = 20
 NEAR_MISS_RUN = 12
 
 
+def forbidden_ids_note(ids: list[str], present: list[str]) -> str:
+    """What a forbidden-phrase hit's reason appends: the stored ids holding a ``present`` phrase.
+
+    Ids only, in stored order, the first STORED_IDS_LISTED of them, so a hit
+    says which check slug and object the forbidden finding was keyed on. No
+    finding field but the id is read.
+    """
+    matched = [fid for fid in ids if any(phrase in fid for phrase in present)]
+    if not matched:
+        return ""
+    more = len(matched) - STORED_IDS_LISTED
+    listed = ", ".join(matched[:STORED_IDS_LISTED])
+    return f" (the matching ids: {listed}" + (f"; and {more} more)" if more > 0 else ")")
+
+
 def stored_ids_note(ids: list[str], missed: list[str] = ()) -> str:
     """What a miss's reason appends: the envelope's finding ids, the first STORED_IDS_LISTED of them.
 
@@ -12057,6 +12072,14 @@ class _StoredReportVerifier(_OnboardingPollVerifier):
         """Why the store as it was read cannot be graded at all, or "": an error, not a fail."""
         return ""
 
+    def _extra_keys(self) -> tuple[str, ...]:
+        """Envelope keys read beside the graded ones, for a reason only; none here."""
+        return ()
+
+    def _miss_note(self, envelope: dict[str, Any]) -> str:
+        """What a reason for a missing finding adds about the envelope, or ""."""
+        return ""
+
     def _envelope_problem(self, envelope: dict[str, Any]) -> str:
         """What a fresh envelope that passed every rule above still lacks, or ""."""
         return ""
@@ -12098,7 +12121,7 @@ class _StoredReportVerifier(_OnboardingPollVerifier):
         expected = {**self.required_envelope, **self._forced_envelope()}
         # The keys each reader keeps: the ones graded by value, and the gaps when phrases are asked of them.
         gaps_read = self.required_gap_phrases or self.forbidden_gap_phrases
-        keys = tuple(dict.fromkeys((*expected, *((_COVERAGE_GAPS_KEY,) if gaps_read else ()))))
+        keys = tuple(dict.fromkeys((*expected, *((_COVERAGE_GAPS_KEY,) if gaps_read else ()), *self._extra_keys())))
         envelopes: list[dict[str, Any]] = []
         read_any = False
         unread: list[str] = []
@@ -12194,9 +12217,13 @@ class _StoredReportVerifier(_OnboardingPollVerifier):
                 failures.append(
                     f"{envelope.get('repo')}: no finding in its document has an id containing {missing}"
                     + stored_ids_note(ids, missing)
+                    + self._miss_note(envelope)
                 )
             elif present:
-                failures.append(f"{envelope.get('repo')}: a finding in its document has an id containing {present}")
+                failures.append(
+                    f"{envelope.get('repo')}: a finding in its document has an id containing {present}"
+                    + forbidden_ids_note(ids, present)
+                )
             elif unevidenced:
                 failures.append(f"{envelope.get('repo')}: no matched finding's evidence contains {unevidenced}")
             elif ungapped:

@@ -390,6 +390,32 @@ class FindingIdMatch(BaseModel):
         return all(fragment in finding_id for fragment in self.id_contains)
 
 
+# On a missing finding, what the envelope says about the clusters it did not
+# fully review: whether the run was partial and each coverage gap, which is a
+# target and a reason (audit_report.coverage_gaps). A cluster held back by a
+# collector's own rule (the upgrade retrospective's settle floor or an upgrade
+# in flight) or a child record its merge refused leaves one, so a miss names
+# its cause without a cluster read. Gap lines only: no finding id, title,
+# evidence or excerpt is read for it. Each line is cut and the list capped, so
+# a long limitation can't swamp the reason.
+MISS_PARTIAL_KEY = "partial"
+MISS_GAP_LINES = 8
+MISS_GAP_CHARS = 200
+
+
+def coverage_note(envelope: dict[str, Any]) -> str:
+    """The partial flag and coverage gaps of a stored envelope, as a reason's tail."""
+    gaps = envelope.get(verifiers._COVERAGE_GAPS_KEY)
+    lines = [str(gap) for gap in gaps if isinstance(gap, str) and gap.strip()] if isinstance(gaps, list) else []
+    partial = envelope.get(MISS_PARTIAL_KEY)
+    if not lines:
+        said = "lists no coverage gap" if isinstance(gaps, list) else "carries no coverage gaps"
+        return f" (the report {said}; partial={partial!r})"
+    shown = [line if len(line) <= MISS_GAP_CHARS else line[: MISS_GAP_CHARS - 3] + "..." for line in lines[:MISS_GAP_LINES]]
+    more = f"; and {len(lines) - MISS_GAP_LINES} more" if len(lines) > MISS_GAP_LINES else ""
+    return f" (the report is partial={partial!r}; its coverage gaps: " + " | ".join(shown) + more + ")"
+
+
 @VERIFIERS.register("shadow_report_stored")
 class ShadowReportStoredVerifier(_StoredReportVerifier):
     """Checks that a shadow run of ``audit`` kept its report on its shadow stream.
@@ -481,15 +507,23 @@ class ShadowReportStoredVerifier(_StoredReportVerifier):
         missing = [m.id_contains for m in self.required_findings if not any(m.matches(fid) for fid in ids)]
         if missing:
             # The stored ids follow, near misses first (verifiers.stored_ids_note), as on a phrase miss.
-            return "; ".join(
-                f"no finding in its document has an id containing every one of {m}" for m in missing
-            ) + verifiers.stored_ids_note(ids, [fragment for m in missing for fragment in m])
+            return (
+                "; ".join(f"no finding in its document has an id containing every one of {m}" for m in missing)
+                + verifiers.stored_ids_note(ids, [fragment for m in missing for fragment in m])
+                + self._miss_note(envelope)
+            )
         present = [
             f"{fid} (every one of {m.id_contains})" for m in self.forbidden_findings for fid in ids if m.matches(fid)
         ]
         if present:
             return "a finding in its document has an id containing a forbidden set: " + "; ".join(present)
         return ""
+
+    def _extra_keys(self) -> tuple[str, ...]:
+        return (MISS_PARTIAL_KEY, verifiers._COVERAGE_GAPS_KEY)
+
+    def _miss_note(self, envelope: dict[str, Any]) -> str:
+        return coverage_note(envelope)
 
     def _read_listing(
         self,
