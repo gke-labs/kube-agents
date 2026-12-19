@@ -96,9 +96,10 @@ DOC_CARRIED = "carried"
 # project** a probe listed. Its readers are the agent's helper scripts
 # (`fleet_scope_targets.list_scope_clusters`) and the A2A gateway's scopeClusters page for a
 # delegating profile task (spec-a2a-payloads.md, "Scope clusters"); the gateway admits targets on
-# the rows alone, never on this map. It counts toward the document's budget, and goes
-# first when the document is over it (encode_document). It also holds the management project and
-# the explicit projects the reconcile keeps (not excluded, not over the cap), probed for this map
+# the rows alone, never on this map. It counts toward the document's budget, and goes when
+# the document is over it, after the display-only `retiring` list (encode_document). It also
+# holds the management project and the explicit projects the reconcile keeps (not excluded,
+# not over the cap), probed for this map
 # alone: the broker's `scope` role runs `clusters list` for those directly
 # (scope_policy.MANAGEMENT_PROJECT_ENV, scope.json `projects` minus `exclude.projects`), and they
 # get no row. With no management project named to the Job, it has no entry. Keyed by project ID:
