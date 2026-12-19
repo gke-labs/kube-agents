@@ -853,6 +853,16 @@ func TestNoMigratedJobYieldsWhileAGatewayPodRunsAnotherImage(t *testing.T) {
 		{"an old gateway pod beside a new one", []client.Object{gatewayPod("gw-old", "registry.example/gateway:0.58.0"), gatewayPod("gw-new", current)}, false},
 		{"a same-image rollout", []client.Object{gatewayPod("gw-a", current), gatewayPod("gw-b", current)}, true},
 		{"the old pods gone", []client.Object{gatewayPod("gw-new", current)}, true},
+		{"a finished old pod left behind", []client.Object{func() client.Object {
+			p := gatewayPod("gw-old", "registry.example/gateway:0.58.0")
+			p.Status.Phase = corev1.PodFailed
+			return p
+		}(), gatewayPod("gw-new", current)}, true},
+		{"a sidecar on another image", []client.Object{func() client.Object {
+			p := gatewayPod("gw-new", current)
+			p.Spec.Containers = append(p.Spec.Containers, corev1.Container{Name: "sidecar", Image: "registry.example/sidecar:1"})
+			return p
+		}()}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			scheme := setupScheme()

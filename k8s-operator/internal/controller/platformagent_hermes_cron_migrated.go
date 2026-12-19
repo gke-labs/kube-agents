@@ -342,7 +342,8 @@ func (r *PlatformAgentReconciler) hermesCronProvenancePolicy(ctx context.Context
 // migrated jobs, "" when there are none: how many yield, which wait for
 // adoption because their Hermes time zone isn't UTC (the import's own reason
 // text), and why none yield when that is run claims, the provenance policy,
-// the agent image's reader or the fire path's release.
+// the agent image's reader, an A2A gateway pod on another image, or the fire
+// path's release.
 func hermesCronMigratedClause(m hermesCronMigrated, profilesWritable, listRead bool) string {
 	if m.total == 0 {
 		return ""
@@ -436,6 +437,11 @@ func (r *PlatformAgentReconciler) hermesCronGatewayImagesSettled(ctx context.Con
 	}
 	want := a2aGatewayImage()
 	for i := range pods.Items {
+		// A pod that has finished (Failed, or Succeeded) runs nothing and
+		// takes no run, so a leftover one doesn't hold yields back forever.
+		if phase := pods.Items[i].Status.Phase; phase == corev1.PodFailed || phase == corev1.PodSucceeded {
+			continue
+		}
 		for _, c := range pods.Items[i].Spec.Containers {
 			if c.Name == a2aGatewayContainerName && c.Image != want {
 				return false, "A2A gateway pod " + pods.Items[i].Name + " runs " + c.Image + ", not " + want
