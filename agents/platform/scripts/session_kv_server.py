@@ -368,9 +368,15 @@ TRIAGE_STATE_ABORTED = "aborted"
 # A row the triage gate (`triage_gate`) allowed, waiting for the watcher's
 # /started or /legacy, or for the expiry that hands it to legacy.
 TRIAGE_STATE_GATE_ALLOWED = "gate-allowed"
-# A row /legacy claimed while its queued alert post was still running: its
-# triage starts when the post ends, or from the sweep (`_take_gate_post_wait`).
-TRIAGE_STATE_GATE_POST_WAIT = "gate-post-wait"
+# A gate-allowed row /legacy handed back while its queued alert post was still
+# running carries this key in its gate_record: its triage starts when the post
+# ends, or from the sweep (`_take_gate_post_wait`). A flag beside the state, not
+# a state, so a release without it still reads the row as gate-allowed and its
+# expiry starts it.
+# Spelled `json_extract(gate_record, '$.handed_back')` in the queries, as
+# literals for check_sqlite_query_plans.py: every claim of a gate-allowed row,
+# the replay and the expiry skip a row that has it.
+GATE_HANDED_BACK_KEY = "handed_back"
 # Who started a row's triage (`triage_route`): '' for the inject path's own
 # start, `watcher` for a row the gate allowed, `legacy` for one the gate
 # allowed and the watcher (or the expiry) handed back to that start.
@@ -9035,7 +9041,8 @@ def _parse_inject_body(request_data: Dict[str, Any]) -> Dict[str, Any]:
 # with `triage_route != ''` for the gate's partial index.
 _GATE_REPLAY_SQL = (
     "SELECT gate_record FROM intercepted_events WHERE triage_route != '' AND triage_route = ? "
-    "AND triage_state = ? AND gate_fingerprint = ? ORDER BY id DESC LIMIT 1"
+    "AND triage_state = ? AND gate_fingerprint = ? AND json_extract(gate_record, '$.handed_back') IS NULL "
+    "ORDER BY id DESC LIMIT 1"
 )
 
 
@@ -9121,8 +9128,8 @@ def _gate_replay(fingerprint: str) -> Optional[Dict[str, Any]]:
 # triage start then waits for the post, as /inject's start follows its post, so
 # the start has the post's notice and the card watchdog its thread.
 #
-# The waiting start is in the ledger: /legacy claims such a row into
-# TRIAGE_STATE_GATE_POST_WAIT, and one conditional UPDATE out of it
+# The waiting start is in the ledger: /legacy marks such a row handed back
+# (GATE_HANDED_BACK_KEY), and one conditional UPDATE out of the wait
 # (`_GATE_POST_WAIT_START_SQL`) decides who starts the row: the post's end, the
 # sweep's safety net, or the sweep after a restart. Whoever moves it starts it;
 # the others find nothing. What is kept in memory is only which posts are
@@ -9179,26 +9186,27 @@ def _end_queued_gate_post(row_id: int) -> None:
         _QUEUED_GATE_POSTS.pop(int(row_id), None)
 
 
-# The one way out of TRIAGE_STATE_GATE_POST_WAIT, a literal for
-# check_sqlite_query_plans.py.
+# The one way out of the wait, a literal for check_sqlite_query_plans.py.
 _GATE_POST_WAIT_START_SQL = (
-    "UPDATE intercepted_events SET triage_state = ? WHERE id = ? AND triage_route = ? AND triage_state = ?"
+    "UPDATE intercepted_events SET triage_route = ?, triage_state = ? WHERE id = ? AND triage_route = ? "
+    "AND triage_state = ? AND json_extract(gate_record, '$.handed_back') = 1"
 )
 # The rows waiting on their post, for the sweep, with `triage_route != ''` for
 # the gate's partial index.
 _GATE_POST_WAIT_SQL = (
-    "SELECT id FROM intercepted_events WHERE triage_route != '' AND triage_route = ? AND triage_state = ? ORDER BY id"
+    "SELECT id FROM intercepted_events WHERE triage_route != '' AND triage_route = ? AND triage_state = ? "
+    "AND json_extract(gate_record, '$.handed_back') = 1 ORDER BY id"
 )
 
 
 def _take_gate_post_wait(row_id: int) -> bool:
-    """Move a row out of TRIAGE_STATE_GATE_POST_WAIT, once: True for the one caller that starts it."""
+    """Move a handed-back row to legacy, once: True for the one caller that starts it."""
     try:
         with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=LEDGER_WRITE_TIMEOUT_S)) as conn:
             with conn:
                 cur = conn.execute(
                     _GATE_POST_WAIT_START_SQL,
-                    (TRIAGE_STATE_PENDING, int(row_id), TRIAGE_ROUTE_LEGACY, TRIAGE_STATE_GATE_POST_WAIT),
+                    (TRIAGE_ROUTE_LEGACY, TRIAGE_STATE_PENDING, int(row_id), TRIAGE_ROUTE_WATCHER, TRIAGE_STATE_GATE_ALLOWED),
                 )
                 return cur.rowcount == 1
     except Exception as exc:
@@ -9235,7 +9243,7 @@ def _start_gate_post_wait_rows() -> None:
     try:
         with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=LEDGER_WRITE_TIMEOUT_S)) as conn:
             rows = [int(r) for (r,) in conn.execute(
-                _GATE_POST_WAIT_SQL, (TRIAGE_ROUTE_LEGACY, TRIAGE_STATE_GATE_POST_WAIT),
+                _GATE_POST_WAIT_SQL, (TRIAGE_ROUTE_WATCHER, TRIAGE_STATE_GATE_ALLOWED),
             ).fetchall()]
     except Exception as exc:
         logger.error(f"Could not read the gate rows waiting on their alert post: {exc}")
@@ -9381,7 +9389,7 @@ def _expire_gate_row(row_id: int) -> None:
 # `triage_route != ''` for the gate's partial index.
 _GATE_EXPIRED_SQL = (
     "SELECT id FROM intercepted_events WHERE triage_route != '' AND triage_route = ? AND triage_state = ? "
-    "AND created_at <= datetime('now', ?) ORDER BY id"
+    "AND created_at <= datetime('now', ?) AND json_extract(gate_record, '$.handed_back') IS NULL ORDER BY id"
 )
 
 
@@ -9421,23 +9429,32 @@ def _gate_expiry_loop() -> None:
 # to this store's own start.
 _GATE_CLAIM_STARTED_SQL = (
     "UPDATE intercepted_events SET triage_state = ?, triage_task_id = ? "
-    "WHERE id = ? AND triage_route = ? AND triage_state = ?"
+    "WHERE id = ? AND triage_route = ? AND triage_state = ? AND json_extract(gate_record, '$.handed_back') IS NULL"
 )
 _GATE_CLAIM_LEGACY_SQL = (
-    "UPDATE intercepted_events SET triage_route = ?, triage_state = ? WHERE id = ? AND triage_route = ? AND triage_state = ?"
+    "UPDATE intercepted_events SET triage_route = ?, triage_state = ? WHERE id = ? AND triage_route = ? AND triage_state = ? "
+    "AND json_extract(gate_record, '$.handed_back') IS NULL"
+)
+# /legacy on a row whose queued post is still running: marked handed back, left
+# gate-allowed (GATE_HANDED_BACK_KEY).
+_GATE_CLAIM_WAIT_SQL = (
+    "UPDATE intercepted_events SET gate_record = json_set(gate_record, '$.handed_back', json('true')) "
+    "WHERE id = ? AND triage_route = ? AND triage_state = ? AND json_extract(gate_record, '$.handed_back') IS NULL"
 )
 
 
-def _claim_gate_row(row_id: int, task_id: Optional[str], legacy_state: str = TRIAGE_STATE_PENDING) -> str:
-    """Move an allowed row on, once: to started with ``task_id``, or to legacy in ``legacy_state`` when it is None.
+def _claim_gate_row(row_id: int, task_id: Optional[str], *, wait: bool = False) -> str:
+    """Move an allowed row on, once: to started with ``task_id``, to legacy when it is None, or, with ``wait``, into the wait for its post.
 
     "ok", "missing" (no such row) or "conflict" (not an allowed row waiting to start).
     """
     waiting = (int(row_id), TRIAGE_ROUTE_WATCHER, TRIAGE_STATE_GATE_ALLOWED)
     with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=LEDGER_WRITE_TIMEOUT_S)) as conn:
         with conn:
-            if task_id is None:
-                cur = conn.execute(_GATE_CLAIM_LEGACY_SQL, (TRIAGE_ROUTE_LEGACY, legacy_state, *waiting))
+            if wait:
+                cur = conn.execute(_GATE_CLAIM_WAIT_SQL, waiting)
+            elif task_id is None:
+                cur = conn.execute(_GATE_CLAIM_LEGACY_SQL, (TRIAGE_ROUTE_LEGACY, TRIAGE_STATE_PENDING, *waiting))
             else:
                 cur = conn.execute(_GATE_CLAIM_STARTED_SQL, (TRIAGE_STATE_STARTED, task_id, *waiting))
             if cur.rowcount == 1:
@@ -9453,12 +9470,13 @@ def _hand_gate_row_to_legacy(row_id: int) -> str:
     queued, then. The card watchdog is armed as the inject path arms it.
     """
     if _queued_gate_post_running(row_id):
-        # Its queued post is still running (only an answer of `queued` has one;
-        # a call that fails after queueing drops it with its 503): claim the row into the wait, and the
-        # post starts it when it ends, with its notice and thread, as /inject's
-        # start follows its post (#10634). A post that ended between the check
-        # and the claim has found nothing to start, so the row is taken here.
-        claimed = _claim_gate_row(row_id, None, TRIAGE_STATE_GATE_POST_WAIT)
+        # Its queued post is still running (only an answer of `queued` has
+        # one; a call that fails after queueing drops it with its 503): mark the
+        # row handed back, and the post starts it when it ends, with its notice
+        # and thread, as /inject's start follows its post (#10634). A post that
+        # ended between the check and the claim found nothing to start, so the
+        # row is taken here.
+        claimed = _claim_gate_row(row_id, None, wait=True)
         if claimed == "ok" and not _queued_gate_post_running(row_id) and _take_gate_post_wait(row_id):
             _start_gate_row_now(row_id, None)
         return claimed

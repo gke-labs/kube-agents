@@ -12,7 +12,7 @@ import subprocess
 import uuid
 from datetime import datetime, timedelta, timezone
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 from pathlib import Path
 
 # Create a temporary SQLite database for testing and set it in the environment
@@ -18108,6 +18108,10 @@ class TestTriageGate(unittest.TestCase):
         p.start()
         self.addCleanup(p.stop)
 
+    def _handed_back(self, row):
+        with closing_db() as conn:
+            return json.loads(conn.execute("SELECT gate_record FROM intercepted_events WHERE id = ?", (row,)).fetchone()[0]).get("handed_back")
+
     def _restart(self):
         """What a restart leaves of the running posts: nothing."""
         session_kv_server._QUEUED_GATE_POSTS.clear()
@@ -18116,8 +18120,9 @@ class TestTriageGate(unittest.TestCase):
         self._no_thread_yet()
         row, post = self._queued_row()
         self.assertEqual(self.client.post(f"/v1/triage-gate/{row}/legacy").json(), {"status": "ok"})
-        # Claimed into the wait, in the ledger, and nothing started before the post ends.
-        self.assertEqual(self._row(row)[:2], ("legacy", "gate-post-wait"))
+        # Marked handed back in the ledger, still gate-allowed, and nothing started before the post ends.
+        self.assertEqual(self._row(row)[:3], ("watcher", "gate-allowed", ""))
+        self.assertTrue(self._handed_back(row))
         self.assertEqual((self.pool.starts, self.watchdogs), ([], []))
         self.assertEqual(self.client.post(f"/v1/triage-gate/{row}/legacy").status_code, 409)
         self.assertEqual(self.client.post(f"/v1/triage-gate/{row}/started", json={"task_id": "x"}).status_code, 409)
@@ -18128,6 +18133,7 @@ class TestTriageGate(unittest.TestCase):
         self.assertEqual(self.pool.starts[0][1][0].notice.thread_id, self.thread)
         self.assertEqual(len(self.watchdogs), 1)
         self.assertEqual(self._row(row)[:2], ("legacy", "pending"))
+        self.assertTrue(self._handed_back(row))  # kept: the record says how the row got there
         self.assertNotIn(row, session_kv_server._QUEUED_GATE_POSTS)
         session_kv_server._start_gate_post_wait_rows()
         self.assertEqual(len(self.pool.starts), 1)
@@ -18147,9 +18153,9 @@ class TestTriageGate(unittest.TestCase):
         row, post = self._queued_row()
         claim = session_kv_server._claim_gate_row
 
-        def post_then_claim(*args):
+        def post_then_claim(*args, **kwargs):
             post()
-            return claim(*args)
+            return claim(*args, **kwargs)
 
         with patch.object(session_kv_server, "_claim_gate_row", side_effect=post_then_claim):
             self.assertEqual(self.client.post(f"/v1/triage-gate/{row}/legacy").status_code, 200)
@@ -18259,17 +18265,75 @@ class TestTriageGate(unittest.TestCase):
                 session_kv_server._gate_expiry_loop()
         self.assertEqual(len(self.pool.starts), 1)
 
-    def test_an_older_store_does_not_see_a_waiting_row(self):
-        # Rollback: an older store's only ways in read watcher rows that are
-        # gate-allowed, so a row left waiting stays as it is (a known limit).
+    # The release's queries, verbatim from rc_2612191123_4b5376d_validated
+    # (session_kv_server.py), the store a rollback brings back.
+    _RELEASE_GATE_EXPIRED_SQL = (
+        "SELECT id FROM intercepted_events WHERE triage_route != '' AND triage_route = ? AND triage_state = ? "
+        "AND created_at <= datetime('now', ?) ORDER BY id"
+    )
+    _RELEASE_GATE_CLAIM_LEGACY_SQL = (
+        "UPDATE intercepted_events SET triage_route = ?, triage_state = ? WHERE id = ? AND triage_route = ? AND triage_state = ?"
+    )
+
+    def test_an_older_store_starts_a_waiting_row_from_its_expiry(self):
+        # Rollback: the flag is beside the state, so the release's expiry still
+        # reads a handed-back row as gate-allowed, claims it and starts it.
+        self._no_thread_yet()
         row, _post = self._queued_row()
         self.client.post(f"/v1/triage-gate/{row}/legacy")
+        self._restart()
+        S = session_kv_server
         with closing_db() as conn:
             expired = conn.execute(
-                session_kv_server._GATE_EXPIRED_SQL,
-                (session_kv_server.TRIAGE_ROUTE_WATCHER, session_kv_server.TRIAGE_STATE_GATE_ALLOWED, "+1 days"),
+                self._RELEASE_GATE_EXPIRED_SQL, (S.TRIAGE_ROUTE_WATCHER, S.TRIAGE_STATE_GATE_ALLOWED, "+1 days"),
             ).fetchall()
-        self.assertNotIn((row,), expired)
+            self.assertIn((row,), expired)
+            claimed = conn.execute(
+                self._RELEASE_GATE_CLAIM_LEGACY_SQL,
+                (S.TRIAGE_ROUTE_LEGACY, S.TRIAGE_STATE_PENDING, row, S.TRIAGE_ROUTE_WATCHER, S.TRIAGE_STATE_GATE_ALLOWED),
+            ).rowcount
+            conn.commit()
+        self.assertEqual(claimed, 1)
+        self.assertEqual(S._start_claimed_gate_row(row), "ok")
+        self.assertEqual(len(self.pool.starts), 1)
+        # The new store, rolled forward again, finds nothing left to start.
+        S._start_gate_post_wait_rows()
+        self.assertEqual(len(self.pool.starts), 1)
+
+    def test_the_expiry_leaves_a_waiting_row_until_its_post_ends(self):
+        row, post = self._queued_row()
+        self.client.post(f"/v1/triage-gate/{row}/legacy")
+        with closing_db() as conn:
+            conn.execute("UPDATE intercepted_events SET created_at = datetime('now', '-1 days') WHERE id = ?", (row,))
+            conn.commit()
+        with patch.object(session_kv_server, "_expire_gate_row", wraps=session_kv_server._expire_gate_row) as expire:
+            session_kv_server._expire_waiting_gate_rows()
+        self.assertNotIn(call(row), expire.call_args_list)  # not even read as expired
+        self.assertEqual(self.pool.starts, [])
+        self.assertEqual(self._row(row)[:2], ("watcher", "gate-allowed"))
+        post()
+        self.assertEqual(len(self.pool.starts), 1)
+
+    def test_a_late_legacy_or_started_on_a_waiting_row_is_refused(self):
+        # Even with no post running here (a restart), the flag keeps every
+        # claim but the wait's own way out from taking the row.
+        row, _post = self._queued_row()
+        self.client.post(f"/v1/triage-gate/{row}/legacy")
+        self._restart()
+        self.assertEqual(self.client.post(f"/v1/triage-gate/{row}/legacy").status_code, 409)
+        self.assertEqual(self.client.post(f"/v1/triage-gate/{row}/started", json={"task_id": "x"}).status_code, 409)
+        self.assertEqual(self.pool.starts, [])
+
+    def test_a_gate_retry_while_a_row_waits_is_folded(self):
+        payload = self._event()
+        self.routed = set()
+        with patch.object(session_kv_server, "_post_alert_queued"):
+            row = int(self._gate(payload).json()["ledger_row_id"])
+        self.addCleanup(session_kv_server._QUEUED_GATE_POSTS.pop, row, None)
+        self.addCleanup(session_kv_server._take_gate_post_wait, row)
+        self.client.post(f"/v1/triage-gate/{row}/legacy")
+        self.assertTrue(self._handed_back(row))
+        self.assertEqual(self._gate(payload).json()["decision"], "folded")
 
     def test_the_sweep_drops_a_queued_post_nobody_claimed(self):
         row, _post = self._queued_row()
