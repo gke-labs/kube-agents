@@ -5,9 +5,11 @@ Run: python3 -m unittest test_credential_shapes   (from agents/platform/scripts)
 
 from __future__ import annotations
 
+import inspect
 import json
 import math
 import multiprocessing
+import re
 import time
 import tracemalloc
 import unittest
@@ -725,7 +727,7 @@ def finishes_within(seconds, call, *args):
     return child.exitcode == 0
 
 
-def scales_linearly(call, text, *args, quarter=None, deadline=30.0, max_ratio=8.0, repetitions=3, clock=time.perf_counter):
+def scales_linearly(call, text, *args, quarter=None, deadline=30.0, max_ratio=8.0, repetitions=3, clock=time.thread_time):
     """Whether `call(*args, text)` takes time linear in `text`: the full text against a
     quarter of it, in the same process, each timed best of `repetitions`.
 
@@ -736,6 +738,13 @@ def scales_linearly(call, text, *args, quarter=None, deadline=30.0, max_ratio=8.
     finish within `deadline` fails first, in a child process
     (`finishes_within`), so a quadratic regression on the full text fails by
     name rather than running on.
+
+    It times with `time.thread_time`, the calling thread's CPU time, not the
+    wall clock: a thread preempted by a busy neighbour on a shared runner
+    accrues none while it waits, so a burst of load that lands on one timing
+    and not the other doesn't skew the ratio (#10582). The work it guards, a
+    regex's backtracking in CPython's engine, runs in this thread and counts
+    in full, so a super-linear pattern still reads about 16.
 
     The quarter must be the same text, shorter. By default `text` must be
     four copies of its quarter, a run of one repeated unit. A text that wraps
@@ -877,6 +886,20 @@ class ScalesLinearlyTest(unittest.TestCase):
 
         self.assertTrue(scales_linearly(linear, SCALES_LINEARLY_SAMPLE, clock=clock))
         self.assertFalse(scales_linearly(quadratic, SCALES_LINEARLY_SAMPLE, clock=clock))
+
+    def test_a_real_regex_rescan_fails_and_a_real_linear_scan_passes(self) -> None:
+        # On the default clock, the real thing: `a*b` over a run of `a`s
+        # rescans the rest of the run from every start, quadratic in CPython's
+        # engine, and must read as not linear; one scan for `ab` must not.
+        rescan, scan = re.compile(r"a*b"), re.compile(r"ab")
+        run = "a" * 16000
+        self.assertFalse(scales_linearly(rescan.findall, run), "a quadratic regex read as linear")
+        self.assertTrue(scales_linearly(scan.findall, run), "a linear regex read as not linear")
+
+    def test_it_times_cpu_not_the_wall_clock(self) -> None:
+        # A wall-clock default lets a burst of load on a shared runner flip the
+        # verdict (#10582); the thread's CPU time doesn't count time preempted.
+        self.assertIs(inspect.signature(scales_linearly).parameters["clock"].default, time.thread_time)
 
 
     def test_a_slow_full_text_caps_the_repeat_count(self) -> None:
