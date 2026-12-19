@@ -5635,6 +5635,21 @@ func TestA2AInjectBackendRendersUnderTheFlag(t *testing.T) {
 			len(secret.Data[a2aInjectTokenKey]), 2*a2aInjectTokenNumBytes, a2aInjectTokenNumBytes)
 	}
 
+	gotHash := dep.Spec.Template.Annotations[a2aInjectPrincipalMapHashAnnotation]
+	wantHash := a2aInjectPrincipalMapHash(agent)
+	if gotHash == "" || gotHash != wantHash {
+		t.Errorf("gateway pod annotation %s = %q, want %q", a2aInjectPrincipalMapHashAnnotation, gotHash, wantHash)
+	}
+	otherSum := sha256.Sum256([]byte(fixture + "inject:extra eval:extra\n"))
+	if hex.EncodeToString(otherSum[:]) == gotHash {
+		t.Errorf("principal map hash %q did not change when map content changed", gotHash)
+	}
+	t.Setenv(a2aInjectBackendEnvVar, "")
+	offDep := buildA2AGatewayDeployment(agent)
+	if _, ok := offDep.Spec.Template.Annotations[a2aInjectPrincipalMapHashAnnotation]; ok {
+		t.Errorf("off-flag gateway render unexpectedly carries %s", a2aInjectPrincipalMapHashAnnotation)
+	}
+
 	svc := &corev1.Service{}
 	if err := cl.Get(ctx, types.NamespacedName{Name: a2aInjectName(agent), Namespace: agent.Namespace}, svc); err != nil {
 		t.Fatalf("inject Service: %v", err)

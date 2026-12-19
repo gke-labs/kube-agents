@@ -426,7 +426,7 @@ const (
 	// with the door armed by hand and without this refuses the intent.
 	a2aInjectConfirmEnvVar = "A2A_INJECT_CONFIRM"
 
-	// The one identity the inject door admits, and the principal it stands
+	// The identities the inject door admits, and the principals they stand
 	// for. The gateway resolves an injected author through a principal map
 	// like any other non-gchat backend, so the eval runner needs an entry in
 	// one -- and the map the gateway mounts by default is a hand-made
@@ -459,10 +459,11 @@ const (
 	// A2A_PRINCIPAL_MAP: the door can now be armed beside a real backend,
 	// and repointing the one variable would have taken that backend's
 	// identities away with it.
-	a2aInjectPrincipalMapDir  = "/etc/a2a/inject-principal-map"
-	a2aInjectPrincipalMapKey  = "principals"
-	a2aInjectPrincipalMapPath = a2aInjectPrincipalMapDir + "/" + a2aInjectPrincipalMapKey
-	a2aInjectPrincipalMapEnv  = "A2A_INJECT_PRINCIPAL_MAP"
+	a2aInjectPrincipalMapDir            = "/etc/a2a/inject-principal-map"
+	a2aInjectPrincipalMapKey            = "principals"
+	a2aInjectPrincipalMapPath           = a2aInjectPrincipalMapDir + "/" + a2aInjectPrincipalMapKey
+	a2aInjectPrincipalMapEnv            = "A2A_INJECT_PRINCIPAL_MAP"
+	a2aInjectPrincipalMapHashAnnotation = "kubeagents.x-k8s.io/a2a-inject-principal-map-hash"
 
 	// The door's bearer token: the Secret key it lives under, the env the
 	// gateway reads it from, and how many random bytes it carries.
@@ -7465,6 +7466,12 @@ func buildA2AInjectService(agent *agentv1alpha1.PlatformAgent) *corev1.Service {
 	}
 }
 
+func a2aInjectPrincipalMapHash(agent *agentv1alpha1.PlatformAgent) string {
+	cm := buildA2AInjectPrincipalMap(agent)
+	sum := sha256.Sum256([]byte(cm.Data[a2aInjectPrincipalMapKey]))
+	return hex.EncodeToString(sum[:])
+}
+
 // buildA2AInjectPrincipalMap is the map that admits the eval runner and
 // secondary eval caller (for cross-user isolation cases). See a2aInjectAuthor
 // for why the operator renders its own rather than reusing the hand-made
@@ -7880,7 +7887,11 @@ func buildA2AGatewayDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deplo
 	var injectPorts []corev1.ContainerPort
 	var injectMounts []corev1.VolumeMount
 	var injectVolumes []corev1.Volume
+	var podAnnotations map[string]string
 	if a2aInjectBackendEnabled() {
+		podAnnotations = map[string]string{
+			a2aInjectPrincipalMapHashAnnotation: a2aInjectPrincipalMapHash(agent),
+		}
 		injectEnv = []corev1.EnvVar{
 			{Name: a2aInjectListenEnvVar, Value: fmt.Sprintf("%s:%d", a2aInjectListenHost, a2aInjectPort)},
 			// The door's own map, beside the chat one rather than over it:
@@ -8396,7 +8407,7 @@ func buildA2AGatewayDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deplo
 			ProgressDeadlineSeconds: ptr.To(a2aGatewayProgressDeadlineSeconds),
 			Selector:                &metav1.LabelSelector{MatchLabels: selector},
 			Template: corev1.PodTemplateSpec{
-				ObjectMeta: metav1.ObjectMeta{Labels: podLabels},
+				ObjectMeta: metav1.ObjectMeta{Labels: podLabels, Annotations: podAnnotations},
 				Spec: corev1.PodSpec{
 					ImagePullSecrets: pullRefs,
 					// ndots:3, see brokerCallerPodDNSConfig.

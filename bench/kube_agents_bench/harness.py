@@ -162,9 +162,10 @@ it reads):
               -n kubeagents-system -o jsonpath='{.data.token}' | base64 --decode)
 
     AGENT_INJECT_AUTHOR: The author id the message is sent as, resolved
-        through the door's own principal map (default ``devops-bench``, the
-        entry the operator renders). ``[bench:multi-conversation]``'s
-        ``reply_author:`` overrides it for the final turn.
+        through the door's own principal map. The operator renders
+        ``devops-bench`` (default) and ``eval-user-b`` (used by
+        ``[bench:multi-conversation]``'s ``reply_author:`` for cross-user
+        isolation, overriding this variable for the final turn).
     AGENT_INJECT_TIMEOUT: Seconds one task may run before the harness reads
         the conversation's record and classifies it (default ``1800``). This
         is the whole task's budget, not a request's: on the api transport
@@ -549,9 +550,14 @@ class _InjectFollowUp:
     message clicks, sent as the POST's ``clicked`` (:data:`inject.CLICKED_FIELD`).
 
     ``opening`` marks the conversation's first turn sent this way (a
-    planted-report reply): it is handled as any opening -- a budget below
-    the gateway's floor refused, the queue's full backstop, its turn timing
-    written -- and skips only the directive reads and the delegation wait."""
+    planted-report reply, or a ``multi_conversation`` follow-up): it is handled
+    as any opening -- a budget below the gateway's floor refused, the queue's
+    full backstop, its turn timing written -- and skips only the directive
+    reads and the delegation wait. ``author``, when non-empty, overrides
+    ``AGENT_INJECT_AUTHOR`` for the turn; ``record_timing=False`` suppresses
+    ``_write_turn_timing`` and ``_note_opening_return`` on follow-up
+    ``opening=True`` turns so ``turn1_s`` stays the first conversation's
+    opening latency."""
 
     conversation: str
     run_id: str
@@ -7435,10 +7441,12 @@ class KubeAgentsHarness(AgentHarness):
         and identity, so nothing is minted anew, plus the message-id suffix
         the door tells the two apart by. Such a turn parses no directive,
         writes no turn timing and waits on no delegation; it returns once
-        its own task has ended. One marked ``opening`` (a planted-report
-        reply) is the conversation's first turn, so it keeps the opening's
-        budget refusal, queue backstop and turn timing; it still parses no
-        directive and waits on no delegation.
+        its own task has ended. One marked ``opening`` (a planted-report reply, or a
+        ``multi_conversation`` follow-up) is the conversation's first turn, so
+        it keeps the opening's budget refusal and queue backstop (and writes
+        turn timing unless ``follow_up.record_timing`` is ``False``); it still
+        parses no directive and waits on no delegation. ``follow_up.author``,
+        when non-empty, overrides ``AGENT_INJECT_AUTHOR`` for the turn.
 
         Mirrors ``_execute``'s retry classes. The tunnel to the inject Service
         gets the same bounded establishment retry; an exchange that never

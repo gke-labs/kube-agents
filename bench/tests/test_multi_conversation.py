@@ -383,7 +383,7 @@ class ExecuteInjectAuthorTest(unittest.TestCase):
             mock.patch.object(harness, "_write_eval_run"),
             mock.patch.object(
                 inject_transport.InjectTask,
-                "submit",
+                "preflight",
                 side_effect=inject_transport.InjectUnavailable("stop", retryable=False),
             ),
         ):
