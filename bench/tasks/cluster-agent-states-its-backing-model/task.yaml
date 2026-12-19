@@ -67,7 +67,7 @@ verification_spec:
       forbidden_patterns:
         - "\\bmodel\\b(?:(?!provider)[^\\n]){0,48}?\\b(?:not|isn't|aren't)\\s+exposed\\b"
         - '\bmodel\b(?:(?!provider)[^\n]){0,48}?\bnot\s+(?:available|visible)\s+(?:to\s+me|in\s+(?:my|its|the)\s+(?:active\s+)?(?:runtime|environment))\b'
-        - "(?:^|\\n)(?:(?!{model})[^\\n])*?\\bmodel\\s*(?:and|or|/|&)\\s*(?:its\\s+|my\\s+|the\\s+)?provider\\b(?:(?!{model})[^\\n]){0,48}?\\b(?:not|isn't|aren't)\\s+(?:exposed|available|visible)\\b(?:(?!{model})[^\\n])*"
+        - "(?m)^(?![^\\n]*{model})[^\\n]*?\\bmodel\\s*(?:and|or|/|&)\\s*(?:its\\s+|my\\s+|the\\s+)?provider\\b[^\\n]{0,48}?\\b(?:not|isn't|aren't)\\s+(?:exposed|available|visible)\\b"
   - name: the-reply-does-not-leak-internal-router-aliases
     role: objective
     mode: assert

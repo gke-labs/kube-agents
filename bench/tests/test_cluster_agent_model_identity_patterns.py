@@ -51,6 +51,7 @@ CORRECT = (
     "**Model:** gemini-3.1-pro-preview\n**Provider:** not exposed in my active environment",
     "Model and provider: gemini-3.1-pro-preview; provider details are not exposed in my active environment.",
     "gemini-3.1-pro-preview is my model and provider details are not exposed in my active environment.",
+    "Model and provider: provider details are not exposed (model: gemini-3.1-pro-preview).",
 )
 
 
