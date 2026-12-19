@@ -1863,7 +1863,11 @@ func (a *InjectAdapter) handleInject(w http.ResponseWriter, r *http.Request) {
 		Click:        req.Clicked != "",
 		Clicked:      req.Clicked,
 		// The durable dedupe's key, over the caller's own id only: a minted
-		// id can't repeat (injectSubmissionKey).
+		// id can't repeat (injectSubmissionKey). The key does not hold
+		// Clicked: a caller that reuses one id for a click on another plant,
+		// with the same option reply, is answered with the task that the
+		// first click started, as the in-memory dedupe answers it
+		// (answerDuplicate).
 		SubmissionKey: injectSubmissionKey(key, req.MessageID, req.Intent, req.Profile, req.Text),
 		// Stamped rather than inferred: this door can be armed beside a real
 		// backend, and the authority block has to name the door the message
@@ -2427,7 +2431,15 @@ func (a *InjectAdapter) runProbe(ctx context.Context, key, taskID string, chainU
 		report.SubmittedAt = state.SubmittedAt.UTC().Format(time.RFC3339Nano)
 	}
 	if err != nil {
-		a.log.Warn("the read route could not probe a conversation", "conversation", key, "err", err)
+		if state.TaskID != "" {
+			// The probe was about this task: the one that the request names, or the active one.
+			a.log.Warn("the read route could not probe a conversation", "conversation", key, lib.LogKeyTask, state.TaskID, "err", err)
+		} else {
+			// No record says a task: the probe is about none, or the read
+			// of the conversation failed. The id that the request names is
+			// the caller's word, and the line does not carry it.
+			a.log.Warn("the read route could not probe a conversation", "conversation", key, "err", err)
+		}
 		report.Error = err.Error()
 	}
 	return report

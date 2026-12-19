@@ -86,7 +86,7 @@ readonly BREAKING_CHANGE_SUBJECT_REGEX='^[a-z]+(\([^)]+\))?!:'
 readonly BREAKING_CHANGE_FOOTER_REGEX='^[[:space:]]*BREAKING[ -]CHANGE:[[:space:]]+'
 # The site's rollback page, which a refused downgrade names: it has the steps a
 # breaking change asks for.
-readonly ROLLBACK_DOC="https://gke-labs.github.io/kube-agents/deploy/rollback/"
+readonly ROLLBACK_DOC="https://kubeagents.dev/deploy/rollback/"
 # The downgrade check reads commit messages and ancestry only, so a history it
 # has to fetch carries commits and no trees or file contents.
 readonly DOWNGRADE_HISTORY_FETCH_FILTER="--filter=tree:0"
@@ -279,6 +279,9 @@ cleanup() {
   fi
   if [ -n "$DOWNGRADE_HISTORY_DIR" ] && [ -d "$DOWNGRADE_HISTORY_DIR" ]; then
     rm -rf -- "$DOWNGRADE_HISTORY_DIR"
+  fi
+  if declare -F remove_run_kubeconfig >/dev/null; then
+    remove_run_kubeconfig
   fi
 }
 trap cleanup EXIT
@@ -2359,6 +2362,14 @@ main() {
   # Unquoted on purpose: empty must contribute no argument at all.
   # shellcheck disable=SC2086
   gcloud container clusters get-credentials "$target_cluster" --location="$target_region" --project="$target_project" $GKE_DNS_ENDPOINT_FLAG
+  # An older target tree's helpers have no isolate_kubeconfig: that run follows
+  # the kubeconfig's current context, as every run did before.
+  if ! declare -F isolate_kubeconfig >/dev/null; then
+    print_warning "The target revision's installer cannot pin this run to its cluster; it follows the kubeconfig's current context. Do not switch contexts until it finishes."
+  elif ! isolate_kubeconfig; then
+    print_error "Could not pin this run to context '$(gke_context_name)': kubectl is missing, has no such context, or could not copy it to a private kubeconfig under ${TMPDIR:-/tmp}; refusing to run against whichever cluster is current."
+    exit 1
+  fi
 
   # --agent-namespace beats the loaded configuration for this run, the way the
   # three coordinates above do. Empty falls through to install.env's NAMESPACE

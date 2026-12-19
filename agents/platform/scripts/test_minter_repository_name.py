@@ -165,7 +165,10 @@ class MintDoorRegisteredNameTest(unittest.TestCase):
     def test_the_read_mint_names_the_context_repository_as_registered(self):
         with mock.patch.object(credential_proxy, "repository_role", return_value="context"):
             self.executor.mint_read_credential("github", "acme/docs")
-        self.assertEqual([credential_proxy.FORGE_READ_ONLY_FLAG, "Acme/Docs"], self.executor.calls[0][1:])
+        self.assertEqual(
+            [credential_proxy.FORGE_CLASS_EXIT_CODES_FLAG, credential_proxy.FORGE_READ_ONLY_FLAG, "Acme/Docs"],
+            self.executor.calls[0][1:],
+        )
 
     def test_the_read_mint_names_the_project_repository_as_registered(self):
         with mock.patch.object(credential_proxy, "repository_role", return_value="project"):
@@ -175,7 +178,10 @@ class MintDoorRegisteredNameTest(unittest.TestCase):
     def test_the_sweep_mint_names_the_managed_repository_as_registered(self):
         with mock.patch.object(credential_proxy, "repository_role", return_value="managed"):
             self.executor.mint_sweep_credential("github", "acme/infra")
-        self.assertEqual([credential_proxy.FORGE_SWEEP_FLAG, "Acme/Infra"], self.executor.calls[0][1:])
+        self.assertEqual(
+            [credential_proxy.FORGE_CLASS_EXIT_CODES_FLAG, credential_proxy.FORGE_SWEEP_FLAG, "Acme/Infra"],
+            self.executor.calls[0][1:],
+        )
 
     def test_a_repository_no_github_entry_names_is_passed_as_it_came(self):
         # Paired with the tests above: with no entry for it the name is

@@ -23,7 +23,7 @@ of `N-1`. Roll back from the `N-1` checkout, which is what this page
 describes.
 
 The forward move, the three upgrade modes, and how a run resolves the version it targets are in
-[Upgrade](/kube-agents/install/upgrade/); this page covers going backwards only.
+[Upgrade](/install/upgrade/); this page covers going backwards only.
 
 ## Before you start
 
@@ -117,7 +117,7 @@ kubectl delete pod platform-agent-a2a-nats-0 -n kubeagents-system
 ```
 
 Then roll back as this page says, and move the bus's store back as the bus-accounts entry under
-[Upgrade → Breaking changes](/kube-agents/install/upgrade/#breaking-changes-in-recent-releases)
+[Upgrade → Breaking changes](/install/upgrade/#breaking-changes-in-recent-releases)
 says. The flip through `today` that entry names exists only on a release before the one that
 retired it: roll back to such a release first, and make the flip and the move there.
 
@@ -260,7 +260,7 @@ on every start the entrypoint replaces the platform profile's `skills/` whole fr
 a cluster profile's whenever its boot stamp does not match the image, which a start on a
 different image always is. A skill `N` added is therefore gone at the first start after the
 harness step rather than staying and failing on use
-([Skills](/kube-agents/concepts/skills/#importing-external-skills) says the same of an injected
+([Skills](/concepts/skills/#importing-external-skills) says the same of an injected
 skill).
 
 The platform profile's persona files, governance, hindsight configuration and plugin directories
@@ -401,7 +401,7 @@ revision.
   This lands after `kubectl` has been pointed at the cluster and, on a real run, after the Secret
   backfills, but before `N-1`'s CRDs are applied. Record `MEMORY=hindsight|file|off` in
   `install.env`, or restore access to the cluster and re-run. See
-  [Upgrade](/kube-agents/install/upgrade/#when-an-upgrade-is-refused).
+  [Upgrade](/install/upgrade/#when-an-upgrade-is-refused).
 - **`N-1`'s chart carries a values schema and `N` added a chart value.** Every release after
   `0.5.0` ships a `values.schema.json` that closes each level of the chart's values. Through
   `0.7.0` the re-tag reuses the values the release recorded with no way to drop one, so a key

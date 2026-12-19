@@ -7,10 +7,15 @@ import (
 	"github.com/gke-labs/kube-agents/a2a/lib"
 )
 
-// A click reads memory alone. A new process has the thread's stored row and
+// The report of a click is read from memory alone, and a click with no mark
+// reads no stored row at all. A new process has the thread's stored row and
 // no report kept as a message, so a click there carries none and reads no
-// row; the next typed turn carries the stored row once, and that row, read
-// back, is kept under no message, so a later click is not under it either.
+// row, in the report read (relayedReport) and in the check of a click held
+// to its thread's newest report (heldClickRefusal), which passes a click
+// with no mark through unread; the next typed turn carries the stored row
+// once, and that row, read back, is kept under no message, so a later click
+// is not under it either. Catches: a stored row read as the report of a
+// click; a bucket read for a click with no mark.
 func TestAClickReadsNoStoredReport(t *testing.T) {
 	store := &fakeReports{}
 	clock := time.Date(2026, 12, 9, 9, 0, 0, 0, time.UTC)
@@ -25,6 +30,10 @@ func TestAClickReadsNoStoredReport(t *testing.T) {
 	for _, clicked := range []string{"m-first", "m-second"} {
 		if got, n, ok := restarted.relayedReport(rec, "", true, clicked); ok || n != 0 {
 			t.Fatalf("a click on %s in a new process: %+v %d %v, want none", clicked, got, n, ok)
+		}
+		click := InboundMessage{Conversation: thread, Text: clickTestReply, Click: true, Clicked: clicked}
+		if line := restarted.heldClickRefusal(rec, click); line != "" {
+			t.Fatalf("a click with no mark on %s was refused with %q, want it passed through", clicked, line)
 		}
 	}
 	if n := store.reads.Load(); n != 0 {

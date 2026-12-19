@@ -306,6 +306,8 @@ func run() int {
 			TaskTokenFile: os.Getenv("CREDENTIAL_PROXY_TASK_TOKEN_FILE"),
 			// The persona's MCP servers through the broker's relay (#5495).
 			Relay: workeradapter.ProfileRelay(selfPath(), os.Getenv),
+			// The broker MCP servers that are off for this profile.
+			MCPServersOff: mcpServersOff(os.Getenv(lib.EnvProfileMCPServersOff)),
 			// The emptyDirs reset after each task.
 			ResetPaths: resetPaths(os.Getenv(lib.EnvProfileResetPaths)),
 			// The warm pool of a profile with the mark: the worker ends
@@ -386,6 +388,17 @@ func resetPaths(v string) []string {
 	for _, p := range strings.Split(v, ":") {
 		if p != "" && filepath.IsAbs(p) && filepath.Clean(p) != "/" {
 			out = append(out, filepath.Clean(p))
+		}
+	}
+	return out
+}
+
+// mcpServersOff splits lib.EnvProfileMCPServersOff, dropping empty entries.
+func mcpServersOff(v string) []string {
+	var out []string
+	for _, name := range strings.Split(v, ",") {
+		if name = strings.TrimSpace(name); name != "" {
+			out = append(out, name)
 		}
 	}
 	return out

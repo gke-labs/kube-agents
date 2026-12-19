@@ -44,6 +44,7 @@ import re
 import sqlite3
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 from fix_recipes import probes
 
@@ -129,11 +130,14 @@ def _resolve_cluster_coordinates(cluster: str) -> tuple[str, str]:
     if not cluster:
         return "", ""
     try:
-        import board_snapshot
         import cluster_agent_profile
+        import gitops_workspace
+        import profile_scaffold
     except ImportError:
         return "", ""
-    profiles = board_snapshot.PROFILES_DIR
+    # The data root's profiles, not HERMES_HOME's: the cron ticker runs this
+    # job with HERMES_HOME set to its own profile's home.
+    profiles = profile_scaffold.profiles_base(Path(gitops_workspace.agent_home()))
     if not profiles.is_dir():
         return "", ""
     parts = cluster.split("/")

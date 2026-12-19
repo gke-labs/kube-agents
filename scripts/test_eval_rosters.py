@@ -229,6 +229,14 @@ ADDED_AFTER_THE_MOVE = [
 # Taken back out of the nightly file after registering there, each with a
 # KNOWN_UNREGISTERED entry in scripts/validate_bench_cases.py that says why.
 PARKED_AFTER_THE_MOVE: list[str] = []
+# Taken out of the nightly file's frozen part to join the Validated Capabilities suite, whose
+# registration is the task file's `suite: validated-capabilities` line (bench/README.md); a suite
+# case is in no roster file.
+LEFT_FOR_THE_SUITE = [
+    "ai-security-planted-model-audit",  # #6005, AI security audit 3.5
+    "upgrade-readiness-lagging-cluster",  # #6005, upgrade audit 3.1
+    "upgrades-audit-reports-upgrade-blocked",  # #6005, upgrade audit 3.11
+]
 
 # Admitted after the split, each by a pull request that cited the record
 # (docs/eval-gate-roster.md, "Admitted on the record since the split"), as
@@ -685,6 +693,7 @@ class SplitLostNothingTest(unittest.TestCase):
                 c
                 for c in expected + HELD_OUT_TO_NIGHTLY + ADDED_AT_THE_TAIL + ADDED_AFTER_THE_MOVE
                 if c not in seated and c not in RESEATED and c not in PARKED_AFTER_THE_MOVE
+                and c not in LEFT_FOR_THE_SUITE
                 # A case promoted from the frozen part's later lists leaves it as well.
                 and c not in promoted
             ],
@@ -1137,7 +1146,7 @@ SEAT_BAR_EXEMPT = [
 ]
 FLEET_FIXTURE_STATE_SCRIPT = REPO_ROOT / "hack" / "fleet-fixture-state.py"
 FLEET_CATALOG = REPO_ROOT / "bench" / "tf" / "fleet" / "fixtures.json"
-FLEET_OVERLAY = REPO_ROOT / "docs" / "designs" / "fleet-fixtures.yaml"
+FLEET_OVERLAY = REPO_ROOT / "bench" / "fleet-fixtures.yaml"
 # A seeded cluster named in a check's text, `seeded-a`, or by placeholder,
 # `{cluster:a}`: a read of that slot whatever the case's `fixtures:` says.
 # Bounded so seeded-a-canary and the seeded-debug namespace are not slot a or
@@ -1190,7 +1199,7 @@ def repository_asserted_roles(assertions: dict[str, list], repository_subject: s
 
 
 def overlay_role_slots() -> dict[str, str | None]:
-    """{role: slot} from docs/designs/fleet-fixtures.yaml: every seeded-fleet
+    """{role: slot} from bench/fleet-fixtures.yaml: every seeded-fleet
     role, the project-scoped ones (slot None) included."""
     import yaml
 

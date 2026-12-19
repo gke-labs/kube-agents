@@ -1404,16 +1404,48 @@ class RouterNatTest(unittest.TestCase):
         base.update(overrides)
         return base
 
-    def test_flags_missing_auto_allocated_ip(self):
-        status = {"result": {"natStatus": [{"name": "nat-gw", "autoAllocatedNatIps": []}]}}
+    def test_flags_vms_behind_a_gateway_with_no_auto_allocated_ip(self):
+        status = {"result": {"natStatus": [{"name": "nat-gw", "numVmEndpointsWithNatMappings": 3}]}}
         hit = na.check_router_nat(self.router(), status, {})
         self.assertEqual(hit["object"], "Router/us-central1/nat-router")
-        self.assertIn("no auto-allocated external IP", hit["excerpt"])
+        self.assertIn("no auto-allocated external IP for the 3 VM interface(s)", hit["excerpt"])
+
+    def test_does_not_flag_an_idle_gateway(self):
+        """The status of a gateway with no VM behind it, as `get-status` returns
+        it: the count is 0 and the IP list is absent. Cloud NAT allocates an
+        automatic IP only when a VM needs ports."""
+        status = {"result": {"natStatus": [{"name": "nat-gw", "minExtraNatIpsNeeded": 0, "numVmEndpointsWithNatMappings": 0}]}}
+        self.assertIsNone(na.check_router_nat(self.router(), status, {}))
+
+    def test_does_not_flag_a_gateway_whose_status_carries_no_vm_count(self):
+        for entry in ({"name": "nat-gw"}, {"name": "nat-gw", "autoAllocatedNatIps": []}, {"name": "nat-gw", "numVmEndpointsWithNatMappings": None}):
+            with self.subTest(entry=entry):
+                self.assertIsNone(na.check_router_nat(self.router(), {"result": {"natStatus": [entry]}}, {}))
+
+    def test_an_idle_gateway_does_not_hide_a_port_finding_on_its_neighbour(self):
+        router = self.router(
+            nats=[
+                {"name": "idle", "natIpAllocateOption": "AUTO_ONLY"},
+                {"name": "busy", "natIpAllocateOption": "AUTO_ONLY", "enableDynamicPortAllocation": True, "maxPortsPerVm": 1024},
+            ]
+        )
+        status = {
+            "result": {
+                "natStatus": [
+                    {"name": "idle", "numVmEndpointsWithNatMappings": 0},
+                    {"name": "busy", "numVmEndpointsWithNatMappings": 1, "autoAllocatedNatIps": ["34.1.2.3"]},
+                ]
+            }
+        }
+        mappings = {"busy": [{"instanceName": "vm-1", "interfaceNatMappings": [{"numTotalNatPorts": 1024}]}]}
+        hit = na.check_router_nat(router, status, mappings)
+        self.assertIn("busy: vm-1", hit["excerpt"])
+        self.assertNotIn("idle", hit["excerpt"])
 
     def test_two_same_named_routers_in_two_regions_are_two_objects(self):
         """Both land in the one `project/<p>` target, so a bare name would give
         them one finding identity and `finish` would refuse the document."""
-        status = {"result": {"natStatus": [{"name": "nat-gw", "autoAllocatedNatIps": []}]}}
+        status = {"result": {"natStatus": [{"name": "nat-gw", "numVmEndpointsWithNatMappings": 1}]}}
         east = self.router(region="https://www.googleapis.com/compute/v1/projects/p/regions/us-east4")
         objects = {
             na.check_router_nat(self.router(), status, {})["object"],
