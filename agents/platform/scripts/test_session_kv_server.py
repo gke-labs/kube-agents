@@ -17203,6 +17203,21 @@ class TestKeptRefusals(unittest.TestCase):
         with patch.object(session_kv_server, "_run_alert_send", side_effect=exc):
             self.assertEqual(session_kv_server._post_initial_alert("slack", "an alert"), session_kv_server.ALERT_KEPT_FOR_DIGEST)
 
+    def test_initial_alert_keeps_the_chat_the_gateway_named(self):
+        """#10587: the gateway's answer names the chat; hermes's names none."""
+        for reply, chat in (
+            ({"message_id": "spaces/G/messages/m1", "thread_id": "spaces/G/threads/T1", "chat_id": "spaces/G"}, "spaces/G"),
+            ({"message_id": "spaces/G/messages/m1", "thread_id": "spaces/G/threads/T1"}, ""),
+            ({"message_id": "spaces/G/messages/m1", "thread_id": "spaces/G/threads/T1", "chat_id": 7}, ""),
+        ):
+            with self.subTest(reply=reply), \
+                    patch.object(session_kv_server, "_run_alert_send", return_value=MagicMock(stdout=json.dumps(reply))):
+                thread = session_kv_server._post_initial_alert("google_chat", "an alert")
+            self.assertEqual(thread, "spaces/G/threads/T1")
+            self.assertEqual(session_kv_server._alert_chat(thread), chat)
+        self.assertEqual(session_kv_server._alert_chat("spaces/G/threads/T1"), "")
+        self.assertEqual(session_kv_server._alert_chat(None), "")
+
     def test_initial_alert_send_runs_under_a_timeout(self):
         """#2460: the send was untimed, so a hung `hermes send` logged nothing."""
         res = MagicMock(stdout=json.dumps({"message_id": "m1"}))
@@ -17555,6 +17570,51 @@ class TestTriageGate(unittest.TestCase):
         route, state, task_id, fold_key, notified = self._row(body["ledger_row_id"])
         self.assertEqual((route, state, task_id, notified), ("watcher", "gate-allowed", "", 1))
         self.assertTrue(fold_key)
+
+    def test_a_gateway_held_thread_is_answered_with_its_platform_and_chat(self):
+        """#10587: a thread delivery names platform, chat and thread, so the
+        answer carries the chat the gateway named for the alert's thread."""
+        self.thread = session_kv_server._AlertThread("spaces/G/threads/T1", "spaces/G")
+        payload = self._event()
+        body = self._gate(payload).json()
+        self.assertEqual(body["alert"], {
+            "status": "posted", "gateway_held": True, "thread_id": "spaces/G/threads/T1",
+            "platform": "google_chat", "chat_id": "spaces/G",
+        })
+        # A retry replays the same answer, chat included.
+        self.assertEqual(self._gate(payload, session_id="k8s-evt-other").json(), body)
+        self.assertEqual(len(self.posts), 1)
+
+    def test_a_thread_whose_chat_was_not_named_is_answered_without_platform_or_chat(self):
+        """An older gateway names no chat: the answer stays the three keys."""
+        for thread in ("spaces/G/threads/T1", session_kv_server._AlertThread("spaces/G/threads/T1", "")):
+            self.thread = thread
+            body = self._gate(self._event()).json()
+            self.assertEqual(body["alert"], {"status": "posted", "gateway_held": True, "thread_id": "spaces/G/threads/T1"})
+
+    def test_platform_and_chat_are_answered_only_for_a_held_thread_with_all_three(self):
+        outcome = session_kv_server._AlertOutcome
+        full = {"status": "posted", "gateway_held": True, "thread_id": "T1", "platform": "slack", "chat_id": "C1"}
+        self.assertEqual(session_kv_server._gate_alert_answer(outcome("posted", "slack", "T1", True, None, "C1")), full)
+        self.assertEqual(
+            session_kv_server._gate_alert_answer(outcome("posted", "google_chat", "T1", True, None, "C1")),
+            {**full, "platform": "google_chat"},
+        )
+        for status, platform, thread, held, chat in (
+            ("posted", "slack", "T1", False, "C1"),  # posted outside the gateway: nothing records the thread
+            ("posted", "", "T1", True, "C1"),
+            ("posted", "slack", "", True, "C1"),
+            ("posted", "slack", "T1", True, ""),
+            ("posted", "teams", "T1", True, "C1"),  # the gateway records no Teams thread and refuses a delivery there
+            ("sent_without_thread", "slack", "", False, "C1"),
+            ("kept_for_digest", "slack", "", False, "C1"),
+            ("failed", "slack", "", False, "C1"),
+            ("headless", "", "", False, "C1"),
+            ("queued", "", "", False, "C1"),
+        ):
+            with self.subTest(status=status, platform=platform, thread=thread, held=held, chat=chat):
+                answer = session_kv_server._gate_alert_answer(outcome(status, platform, thread, held, None, chat))
+                self.assertEqual(answer, {"status": status, "gateway_held": held, "thread_id": thread})
 
     def test_the_answer_carries_nothing_the_task_is_built_from(self):
         body = self._gate(self._event()).json()

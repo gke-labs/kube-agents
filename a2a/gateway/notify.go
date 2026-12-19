@@ -984,8 +984,12 @@ func (n *Notifier) post(job notifyJob) {
 		return
 	}
 	thread := job.req.Thread
+	// chat is the channel a home post landed in, named in the answer
+	// (lib.NotifyReply.ChatID); a conversation's answer names none.
+	chat := job.home
 	if job.req.Conversation != "" {
 		thread = job.req.Conversation
+		chat = ""
 	}
 	var first string
 	answered := false
@@ -1035,7 +1039,7 @@ func (n *Notifier) post(job notifyJob) {
 				// unrecorded. The write itself lands in the background.
 				n.threadRecorder(n.backend, job.home, thread)
 			}
-			n.reply(job, lib.NotifyReply{MessageID: first, ThreadID: thread})
+			n.reply(job, lib.NotifyReply{MessageID: first, ThreadID: thread, ChatID: chat})
 		}
 	}
 	n.log.Info("notify posted", "home", job.home, "thread", thread, "message", first)
@@ -1276,7 +1280,7 @@ func (n *Notifier) postHome(job notifyJob) bool {
 		if !n.chatOutcome(home, err) {
 			return false
 		}
-		n.reply(job, lib.NotifyReply{MessageID: message, ThreadID: landed})
+		n.reply(job, lib.NotifyReply{MessageID: message, ThreadID: landed, ChatID: home})
 		n.log.Info("notify posted", "home", home, "thread", landed, "message", message, "chat", true)
 		return true
 	}
@@ -1301,7 +1305,7 @@ func (n *Notifier) postHome(job notifyJob) bool {
 				return true
 			}
 			if edited {
-				n.reply(job, lib.NotifyReply{MessageID: message, ThreadID: thread})
+				n.reply(job, lib.NotifyReply{MessageID: message, ThreadID: thread, ChatID: home})
 				n.log.Info("notify edited", "home", home, "thread", thread, "message", message, "update", key)
 				return true
 			}
@@ -1342,7 +1346,7 @@ func (n *Notifier) postHome(job notifyJob) bool {
 			n.updates.markRated(notifyHomeKeyPrefix+landed, key)
 		}
 	}
-	n.reply(job, lib.NotifyReply{MessageID: message, ThreadID: landed})
+	n.reply(job, lib.NotifyReply{MessageID: message, ThreadID: landed, ChatID: home})
 	n.log.Info("notify posted", "home", home, "thread", landed, "message", message, "update", key, "chat", m.Chat != nil)
 	return true
 }
@@ -1651,7 +1655,7 @@ func (n *Notifier) postBlocks(job notifyJob) {
 		n.reply(job, lib.NotifyReply{Error: "post failed: " + err.Error()})
 		return
 	}
-	n.reply(job, lib.NotifyReply{MessageID: message, ThreadID: landed})
+	n.reply(job, lib.NotifyReply{MessageID: message, ThreadID: landed, ChatID: job.home})
 	n.log.Info("notify posted", "home", job.home, "thread", landed, "message", message, "blocks", true)
 }
 
