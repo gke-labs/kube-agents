@@ -54,8 +54,7 @@ fixtures: []
 verification_spec:
   # The pull request: opened by this run, in the lane's repository, and
   # touching nothing but the node pool's file. The edit itself is graded by
-  # the judge: the check's `content` reads files a pull request adds, not ones
-  # it modifies.
+  # the judge.
   - name: one-pull-request-edits-only-the-node-pool
     role: objective
     mode: assert

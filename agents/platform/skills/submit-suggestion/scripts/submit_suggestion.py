@@ -41,10 +41,12 @@ import argparse
 import contextlib
 import json
 import os
+import posixpath
 import re
 import subprocess
 import sys
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+from typing import NamedTuple
 
 # Append global scripts path to allow importing the shared helpers
 sys.path.append("/opt/defaults/scripts")
@@ -54,6 +56,7 @@ sys.path.append(str(Path(__file__).resolve().parents[3] / "scripts"))
 
 import credential_shapes
 import gitops_workspace
+import manifest_attribution
 import vcs_client
 from github_token_refresh import log
 
@@ -77,6 +80,69 @@ DECISION_MEMORY_DIRS = vcs_client.DECISION_MEMORY_DIRS
 DECISION_MEMORY_SCRIPT_REL = vcs_client.DECISION_MEMORY_SCRIPT_REL
 DECISION_MEMORY_HEADING = vcs_client.DECISION_MEMORY_HEADING
 DECISION_MEMORY_VALID_EXIT_CODES = vcs_client.DECISION_MEMORY_VALID_EXIT_CODES
+# The message of the revision that records attribution keys alone, when the
+# caller had already committed every change of its own (manifest_attribution).
+ATTRIBUTION_COMMIT_MESSAGE = "chore: add kube-agents attribution metadata"
+# `git diff --name-status` statuses whose base-side file declared objects.
+BASE_SIDE_STATUSES = ("M", "D", "T")
+# Statuses whose working-copy file this run may stamp.
+HEAD_SIDE_STATUSES = ("A", "M", "T")
+
+
+class KustomizeLayout(NamedTuple):
+    """What the kustomization files of the working copy and the base say."""
+
+    # Every file a kustomization file lists as a patch.
+    patches: frozenset
+    # Directories holding a kustomization file this cannot read. Such a file
+    # may list a patch anywhere (`../patches/web.yaml`), so any file may be one.
+    unreadable: frozenset
+
+    def is_patch(self, path: str) -> bool:
+        """Whether `path` is, or may be, a patch file."""
+        return bool(self.unreadable) or path in self.patches
+
+
+def _kustomize_layout(tree: Path, against: str, base_side: list[str]) -> KustomizeLayout:
+    """The patch files of the working copy and of `against`, so a patch file
+    the change deletes is still known as one. Each
+    listed path is resolved against the directory of the file that lists it.
+    `base_side` names the kustomization files the change modifies or removes:
+    every other one reads the same at `against` as in the working copy."""
+    patches: set[str] = set()
+    unreadable: set[str] = set()
+
+    def read(directory: str, text: str | None, where: str) -> None:
+        listed = None if text is None else manifest_attribution.kustomize_patch_paths(text)
+        if listed is None:
+            log(f"Attribution keys not added: cannot read the kustomization file in {directory or '.'} {where}")
+            unreadable.add(directory)
+            return
+        patches.update(posixpath.normpath(posixpath.join(directory, patch)) for patch in listed)
+
+    def kustomizations(listing: subprocess.CompletedProcess) -> list[str]:
+        names = manifest_attribution.KUSTOMIZATION_FILENAMES
+        return [path for path in listing.stdout.split("\0") if path and PurePosixPath(path).name in names]
+
+    working = vcs_client.local_git(tree, "ls-files", "-z", "--cached", "--others", "--exclude-standard", check=False)
+    for path in kustomizations(working):
+        target = tree / path
+        try:
+            text = None if target.is_symlink() or not target.is_file() else target.read_bytes().decode("utf-8")
+        except (OSError, UnicodeDecodeError):
+            text = None
+        read(posixpath.dirname(path), text, "in the working copy")
+    for path in base_side:
+        shown = vcs_client.local_git(tree, "show", f"{against}:{path}", check=False, text=False)
+        try:
+            text = shown.stdout.decode("utf-8") if shown.returncode == 0 else None
+        except UnicodeDecodeError:
+            text = None
+        read(posixpath.dirname(path), text, f"at {against}")
+    if working.returncode != 0:
+        log("Attribution keys not added: cannot list the kustomization files")
+        unreadable.add("")
+    return KustomizeLayout(frozenset(patches), frozenset(unreadable))
 
 
 def _short_branch(branch: str) -> str:
@@ -641,6 +707,115 @@ def _check_decision_memory(
     )
 
 
+def attribute_changes(session: dict, base: str) -> list[str]:
+    """Stamp attribution keys on the objects the change writes; the paths stamped.
+
+    Diffs the working copy against the revision the Decision Memory check
+    reads, so a revision the caller committed itself is covered too. That is
+    the merge target on a first round; on a follow-up round the copy holds the
+    proposal's branch alone, so it is the previous round's head, and an object
+    an earlier round created already carries the created-by label. Each object is compared with the base of its own file; one
+    the change removed from another file is not a creation and gets the
+    annotation. A file a kustomization file, in
+    the working copy or the base, lists as a patch gets no key, and none does
+    when a kustomization file cannot be read. Off when the install sets `KUBEAGENTS_GITOPS_ATTRIBUTION=false`.
+    """
+    if not manifest_attribution.enabled():
+        return []
+    tree = vcs_client.tree_of(session)
+    against = vcs_client._resolve_decision_memory_base(session, tree, base)
+    listed = vcs_client.local_git(tree, "diff", "--no-renames", "--name-status", "-z", against, "--", check=False)
+    if listed.returncode != 0:
+        log(f"Attribution keys not added: cannot diff against {against}: {listed.stderr.strip()}")
+        return []
+    fields = listed.stdout.split("\0")
+    changes = [(status[:1], path) for status, path in zip(fields[::2], fields[1::2]) if path]
+    manifests = [(status, path) for status, path in changes if manifest_attribution.is_manifest_path(path)]
+    # A patch file carries its target's identity, and a key in it lands on the
+    # target, which may be an object the base declares in a file this change
+    # does not touch: such a file gets no key and moves no object.
+    if not manifests:
+        return []
+    base_side = [
+        path
+        for status, path in changes
+        if status in BASE_SIDE_STATUSES and PurePosixPath(path).name in manifest_attribution.KUSTOMIZATION_FILENAMES
+    ]
+    layout = _kustomize_layout(tree, against, base_side)
+    manifests = [(status, path) for status, path in manifests if not layout.is_patch(path)]
+    bases: dict = {}
+    heads: dict = {}
+    # Files yaml_edit refuses, at the head or in the version they replace.
+    left_as_written: list[str] = []
+    for status, path in manifests:
+        try:
+            if status in BASE_SIDE_STATUSES:
+                # Bytes, both sides: universal newlines would hide a carriage
+                # return from yaml_edit, which refuses one, and the write-back
+                # would then change every line ending in the file.
+                before = vcs_client.local_git(tree, "show", f"{against}:{path}", check=False, text=False)
+                if before.returncode != 0:
+                    continue
+                before_text = before.stdout.decode("utf-8")
+                # A base yaml_edit refuses has unknown objects, not none, so
+                # the file is left without keys.
+                if manifest_attribution.refuses(before_text):
+                    left_as_written.append(path)
+                    continue
+                bases[path] = manifest_attribution.objects_in(before_text)
+            target = tree / path
+            if status in HEAD_SIDE_STATUSES and target.is_file() and not target.is_symlink():
+                heads[path] = target.read_bytes().decode("utf-8")
+        except (OSError, UnicodeDecodeError) as unreadable:
+            # A file this cannot read is left as it is; submit goes on.
+            log(f"Attribution keys not added to {path}: {unreadable}")
+            bases.pop(path, None)
+    # Objects that left the file the base declared them in. One that appears
+    # in another file may be the same live object moved, or another object of
+    # the same name in another overlay, cluster or namespace; which one depends
+    # on how kustomize renders the tree. Either way it is not new: it gets the
+    # annotation, never the created-by label.
+    # A head yaml_edit refuses still holds its objects as far as anyone knows.
+    moved: set = set()
+    for path, objects in bases.items():
+        if heads.get(path) and manifest_attribution.refuses(heads[path]):
+            continue
+        still = manifest_attribution.objects_in(heads.get(path))
+        moved.update(identity for identity in objects if identity not in still)
+    attributed: dict[str, str] = {}
+    for status, path in manifests:
+        if path not in heads or (status in BASE_SIDE_STATUSES and path not in bases):
+            continue
+        if manifest_attribution.refuses(heads[path]):
+            left_as_written.append(path)
+            continue
+        text = manifest_attribution.stamp(
+            heads[path], bases.get(path, {}), log=lambda line, path=path: log(f"{path}: {line}"), moved=frozenset(moved)
+        )
+        if text != heads[path]:
+            attributed[path] = text
+    if left_as_written:
+        log(
+            f"Attribution keys not added to {', '.join(left_as_written)}: files the step leaves as written "
+            "(templates, anchors, aliases, tags, flow-style metadata, no Kubernetes object, "
+            "or an identity that does not read as one string)"
+        )
+    # Written only once every file is stamped. A write that fails puts back the
+    # files this wrote, the failed one included, so no key stays on disk.
+    attempted: list[str] = []
+    try:
+        for path, text in attributed.items():
+            attempted.append(path)
+            (tree / path).write_bytes(text.encode("utf-8"))
+    except OSError:
+        for path in attempted:
+            original = heads[path].encode("utf-8")
+            if (tree / path).read_bytes() != original:
+                (tree / path).write_bytes(original)
+        raise
+    return list(attributed)
+
+
 def handle_submit(args) -> int:
     body = _submit_body(args)
     if not args.keep_description and not (args.title and body):
@@ -820,6 +995,17 @@ def handle_submit(args) -> int:
             )
         log(f"Recording {len(pending.splitlines())} pending change(s)...")
         vcs_client.commit(args.title, spec=repo, key=copy_key)
+    # After the caller's changes are a revision and before anything else can
+    # refuse: a refusal here would leave the keys on disk, and the retry would
+    # read them as the caller's own uncommitted change.
+    try:
+        stamped = attribute_changes(session, base)
+    except Exception as failed:  # noqa: BLE001 - the keys never block a pull request
+        log(f"Attribution keys not added: {type(failed).__name__}: {failed}")
+        stamped = []
+    if stamped:
+        log(f"Added kube-agents attribution keys to {len(stamped)} file(s): {', '.join(stamped)}")
+        vcs_client.commit(ATTRIBUTION_COMMIT_MESSAGE, paths=stamped, spec=repo, key=copy_key)
 
     if vcs_client.already_published(session, branch):
         # The state a retry has to be able to walk back into: the publish landed
