@@ -777,7 +777,7 @@ def new_file(fix_type: str, environment: str) -> str:
     """A rules file that allows exactly `fix_type` in `environment`."""
     text = (
         "# Which kube-agents fixes your pipeline may merge without a human review\n"
-        "# https://gke-labs.github.io/kube-agents/reference/automation-rules/\n"
+        "# https://kubeagents.dev/reference/automation-rules/\n"
         "# Nothing else merges unattended.\n"
         "version: 1\n"
     )
