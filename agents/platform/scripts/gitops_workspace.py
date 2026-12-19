@@ -1506,6 +1506,16 @@ def get_managed_repo_keys() -> list[str]:
     return _repository_keys(get_managed_repo_entries(), MANAGED_REPOS_KEY)
 
 
+#: What `managed_repo_key` writes before a `host/path` name to read its host:
+#: `repo_ref` reads a host only after a scheme, or when the host is one it
+#: knows, and a self-managed instance's host is neither.
+HOST_PATH_NAME_SCHEME = "https://"
+
+#: The marks of a spelling that already states its host: a URL's scheme, an
+#: scp-style remote's `user@host:path`.
+SPELLINGS_THAT_STATE_A_HOST = (repo_ref.SCHEME_SEPARATOR, "@", ":")
+
+
 def managed_repo_key(repo: str, entries: list[dict[str, str]] | None = None) -> str | None:
     """The `get_managed_repo_keys` key of the managed repository `repo` names, else None.
 
@@ -1524,12 +1534,19 @@ def managed_repo_key(repo: str, entries: list[dict[str, str]] | None = None) -> 
     # `_repository_keys` warns about an entry it skips. Here the entry is the
     # caller's spelling tried as a type, not a registration, so a skip is
     # only "not this type" and the warning would name a registration fault.
+    # The list's own name of a repository on a self-managed host is
+    # `host/path` (`get_managed_repos`), which names a host only when read as
+    # a URL, so a spelling with no scheme is tried as one too.
+    spellings = [repo]
+    if isinstance(repo, str) and repo and not any(mark in repo for mark in SPELLINGS_THAT_STATE_A_HOST):
+        spellings.append(HOST_PATH_NAME_SCHEME + repo)
     was_disabled, LOGGER.disabled = LOGGER.disabled, True
     try:
         for kind in kinds:
             if not kind:
                 continue
-            for key in _repository_keys([{"url": repo, "type": kind}], MANAGED_REPOS_KEY):
+            candidates = [{"url": spelling, "type": kind} for spelling in spellings]
+            for key in _repository_keys(candidates, MANAGED_REPOS_KEY):
                 if key in managed:
                     return key
     finally:

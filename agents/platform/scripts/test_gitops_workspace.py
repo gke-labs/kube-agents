@@ -1276,6 +1276,31 @@ class TestManagedRepoKey(unittest.TestCase):
             with self.subTest(spelling=spelling):
                 self.assertEqual("gitlab:gitlab.com/acme/platform/infra", self.key(spelling))
 
+    def test_the_lists_own_name_on_a_self_managed_host_has_its_key(self):
+        # `get_managed_repos` names these `host/path`, and `repo_ref` reads no host from that without a scheme.
+        entries = [
+            {"type": "gitlab", "url": "https://gitlab.example.com/grp/sub/infra"},
+            {"type": "gitlab", "url": "https://gitlab.example.com/grp/apps"},
+            {"type": "gitea", "url": "https://git.example.com/acme/fleet"},
+        ]
+        for spelling, key in (
+            ("gitlab.example.com/grp/apps", "gitlab:gitlab.example.com/grp/apps"),
+            ("GitLab.example.com/grp/sub/infra.git", "gitlab:gitlab.example.com/grp/sub/infra"),
+            ("https://gitlab.example.com/grp/apps", "gitlab:gitlab.example.com/grp/apps"),
+            ("git.example.com/acme/fleet", "gitea:git.example.com/acme/fleet"),
+        ):
+            with self.subTest(spelling=spelling):
+                self.assertEqual(key, gitops_workspace.managed_repo_key(spelling, entries))
+        for spelling in ("gitlab.example.com/grp/other", "grp/apps", "example.com/gitlab.example.com/grp/apps"):
+            with self.subTest(spelling=spelling):
+                self.assertIsNone(gitops_workspace.managed_repo_key(spelling, entries))
+
+    def test_a_github_enterprise_name_has_its_key(self):
+        entries = [{"type": "github", "url": "https://ghe.example.com/acme/fleet"}, {"type": "github", "url": "https://ghe.example.com/acme/apps"}]
+        with patch.object(gitops_workspace, "github_host", return_value="ghe.example.com"):
+            self.assertEqual("github:ghe.example.com/acme/apps", gitops_workspace.managed_repo_key("ghe.example.com/acme/apps", entries))
+            self.assertIsNone(gitops_workspace.managed_repo_key("ghe.example.com/acme/other", entries))
+
     def test_a_repository_the_list_does_not_hold_has_none(self):
         for spelling in ("acme/other", "https://github.com/elsewhere/fleet", "gitlab.com/acme/fleet", "", "nonsense"):
             with self.subTest(spelling=spelling):
