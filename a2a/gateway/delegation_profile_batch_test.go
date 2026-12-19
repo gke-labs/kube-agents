@@ -649,6 +649,7 @@ func TestABatchChildUnderAConfirmedParentCarriesItsChangeRequest(t *testing.T) {
 		turn := profileTurn(conv, "chat", nil)
 		if confirm {
 			turn.Intent = IntentConfirm
+			turn = armOffer(t, r, turn)
 		}
 		r.adapter.inbox <- turn
 		origin := submissionOn(t, r, "chat")
