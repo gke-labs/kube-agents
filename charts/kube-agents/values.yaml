@@ -3111,19 +3111,17 @@ profiles:
       limits:
         cpu: 500m
         memory: 512Mi
-  # Project planner (`agents/project-planner/persona`): answers questions about
-  # the install's own history (is anyone already on this, what happened last
-  # time, who owns it) from the managed repositories' issues and pull requests
-  # and the reviewed records in the GitOps repository. Reads no cluster and
-  # never writes. The AgentProfile is named `project-planner`.
+  # Project planner (`agents/project-planner/persona`): reads the managed
+  # repositories' issues, PRs, and reviewed decision/lesson records (owners,
+  # active work, decisions). Read-only; not for clusters, alert history,
+  # onboarding, or fleet-audit reports. The AgentProfile is named
+  # `project-planner`.
   projectPlanner:
     enabled: false
     description: >-
-      Answers questions about the install's own history, read-only: is anyone
-      already working on this, what happened last time, who owns it, what did
-      we decide. Reads the managed repositories' issues and pull requests and
-      the reviewed decision and lesson records, cites every finding, and never
-      reads a cluster or writes.
+      Reads managed repositories' issues, PRs, and reviewed decision/lesson
+      records (owners, active work, decisions). Read-only; not for clusters,
+      alert history, onboarding, or fleet-audit reports.
     persona:
       image:
         repository: ghcr.io/gke-labs/kube-agents/persona-project-planner
