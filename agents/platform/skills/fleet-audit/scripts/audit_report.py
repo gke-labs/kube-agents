@@ -1021,14 +1021,42 @@ WORKLOAD_OBJECT_CHECKS: dict[str, frozenset[str]] = {
         "unbound-sa-automount",
     }),
 }
-NOT_A_WORKLOAD_KINDS = frozenset({"Namespace", "ServiceAccount", "Cluster", "NodePool"})
+# Folded as the id folds the kind (`_object_kind_segment`): lower case, every
+# separator one `-`. The namespace spellings are the join's own
+# (`NAMESPACE_KIND_SPELLINGS`), and the cluster and node pool take their plurals.
+NOT_A_WORKLOAD_KINDS = frozenset(
+    {*NAMESPACE_KIND_SPELLINGS, "serviceaccount", "serviceaccounts", "sa", "cluster", "clusters", "nodepool", "nodepools"}
+)
 
 
 def object_respelling_error(audit_id: str, check: str, obj: str) -> str | None:
-    """Why `obj` is a spelling of `check`'s object that changes the finding's id, or None."""
-    kind, sep, name = obj.partition("/")
-    if not sep:
+    """Why `obj` is a spelling of `check`'s object that changes the finding's id, or None.
+
+    The kind is read as the id reads it (`_object_kind_segment`), so
+    `ContainerCluster prod`, `containercluster-prod` and `/ContainerCluster/prod`
+    are the one second id `ContainerCluster/prod` is.
+    """
+    kind = _object_kind_segment(obj)
+    if not kind:
         return None
+    folded = _id_segment(obj)
+    name = folded[len(kind) + 1:] if folded.startswith(kind + "-") else ""
+    want = CLUSTER_OBJECT_CHECKS.get(audit_id, {}).get(check)
+    if want is not None and kind in {k.lower() for k in _KCC_OBJECT_KINDS[want]}:
+        return (
+            f"{obj!r} names the {want.lower()} by its Config Connector kind; "
+            f"{check!r} names it {want}/{name or '<name>'}, as the collector does. The object "
+            "is part of the finding's id, so the other spelling files this finding "
+            "as a new one and the one it replaces as resolved"
+        )
+    if check in WORKLOAD_OBJECT_CHECKS.get(audit_id, frozenset()) and kind in NOT_A_WORKLOAD_KINDS:
+        return (
+            f"{obj!r} is not a workload; {check!r} judges each workload "
+            "(Deployment, StatefulSet, DaemonSet, CronJob, an unowned Pod, or the "
+            "controller that owns one) and names it, as the collector does. "
+            "Report the workload, once per workload"
+        )
+    return None
     # The id lowercases and squeezes the kind (`_id_segment`), so the match does too:
     # `containercluster/x` derives the same second id as `ContainerCluster/x`.
     folded = kind.strip().lower()

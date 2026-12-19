@@ -2259,8 +2259,19 @@ class TestValidation(unittest.TestCase):
 
     def test_a_respelled_object_is_refused_in_any_letter_case(self):
         # The id lowercases the kind, so `containercluster/x` is the same second id.
+        # ...and with any separator, as the id folds every one to `-`.
         for check, obj in (("public-control-plane", "containercluster/prod-us-east"),
+                           ("public-control-plane", "ContainerCluster prod-us-east"),
+                           ("public-control-plane", "ContainerCluster:prod-us-east"),
+                           ("public-control-plane", "containercluster-prod-us-east"),
+                           ("public-control-plane", "/ContainerCluster/prod-us-east"),
+                           ("public-control-plane", "`ContainerCluster/prod-us-east`"),
+                           ("public-control-plane", "ContainerCluster"),
                            ("podsecurity-gaps", " namespace/payments"),
+                           ("podsecurity-gaps", "Namespace payments"),
+                           ("podsecurity-gaps", "ns/payments"),
+                           ("podsecurity-gaps", "namespaces/payments"),
+                           ("podsecurity-gaps", "ServiceAccount:default"),
                            ("podsecurity-gaps", "SERVICEACCOUNT/default")):
             with self.subTest(obj=obj):
                 doc = make_doc(findings=[make_finding(check=check, namespace="" if check == "public-control-plane" else "payments", obj=obj)])
@@ -2287,14 +2298,17 @@ class TestValidation(unittest.TestCase):
 
     def test_a_respelled_object_under_declared_is_refused(self):
         doc = make_doc(findings=[])
-        # 2.7 is compliance's one declarable per-workload check, and its own
-        # declaration rule already names the workload kinds; the shared rule
-        # sits behind it for any check made declarable later.
-        doc["declared"] = [make_declared(check="default-sa-automount", obj="ServiceAccount/default")]
-        with self.assertRaises(audit_report.ValidationError) as exc:
-            audit_report.validate_findings(doc, AUDIT)
+        # 2.7 is compliance's one declarable per-workload check today, and its
+        # own declaration rule already names the workload kinds. So the shared
+        # rule is tested on a check made declarable here, where nothing else
+        # would refuse the object.
+        doc["declared"] = [make_declared(check="podsecurity-gaps", obj="Namespace/payments")]
+        declarable = audit_report.audit_declarable_checks(AUDIT) | {"podsecurity-gaps"}
+        with patch.object(audit_report, "audit_declarable_checks", return_value=declarable):
+            with self.assertRaises(audit_report.ValidationError) as exc:
+                audit_report.validate_findings(doc, AUDIT)
         self.assertIn("declared[0].object", str(exc.exception))
-        self.assertIsNotNone(audit_report.object_respelling_error(AUDIT, "default-sa-automount", "ServiceAccount/default"))
+        self.assertIn("is not a workload", str(exc.exception))
 
     def test_another_streams_document_is_not_held_to_the_compliance_spellings(self):
         # The gate is wired through the validator, not only the helper: an
