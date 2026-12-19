@@ -58,7 +58,7 @@ import subprocess
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Callable, Iterable, Iterator
+from typing import Callable, Iterable, Iterator, NoReturn
 
 import repo_ref
 
@@ -1093,6 +1093,15 @@ DEFAULT_GITOPS_STATE_PATH = GITOPS_STATE_DIR + "/managed_repos"
 GITOPS_STATE_READ_TIMEOUT_SECONDS = 30
 
 
+def _refuse_json_constant(name: str) -> NoReturn:
+    """`json.loads`'s `parse_constant` for a list that must be JSON: refuse `NaN`, `Infinity` and `-Infinity`.
+
+    Python reads the three, and JSON has none of them: the operator's parser
+    refuses a list that holds one, and reports it as `CorruptManagedRepos`.
+    """
+    raise json.JSONDecodeError(f"{name} is not a JSON value", name, 0)
+
+
 def _parse_repos_json(repos_str: str, key: str = MANAGED_REPOS_KEY) -> list[dict[str, str]]:
     """Parse a JSON list of `{type, url}` repository entries under ConfigMap key `key`.
 
@@ -1107,7 +1116,14 @@ def _parse_repos_json(repos_str: str, key: str = MANAGED_REPOS_KEY) -> list[dict
     entries: list[dict[str, str]] = []
     if repos_str.startswith("["):
         try:
-            parsed = json.loads(repos_str)
+            # `managed_repos` alone: it is the list that grants a write, and the
+            # operator takes a declared-context entry out of it only when its
+            # own parser reads the list. Refused here, the list grants nothing,
+            # as the operator's status says. `project_repos` is not refused: it
+            # is the list that withholds a write, and read as empty it would
+            # withhold none.
+            refuse = _refuse_json_constant if key == MANAGED_REPOS_KEY else None
+            parsed = json.loads(repos_str, parse_constant=refuse)
             if isinstance(parsed, list):
                 for item in parsed:
                     if isinstance(item, dict):

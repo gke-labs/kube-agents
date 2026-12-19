@@ -1302,10 +1302,76 @@ class TestTheOperatorsRemovalLeavesNoWriteToADeclaredContextRepository(Workspace
         self.assertTrue(table["cases"])
         for case in table["cases"]:
             with self.subTest(case=case["name"]):
+                if case.get("refused"):
+                    # Not JSON to either side: the operator leaves the list,
+                    # and the gate reads no entry from it.
+                    self.assertEqual(case["stored"], case["after"])
+                    self.assertEqual([], self.keys(case["stored"]))
+                    continue
                 self.assertIn(declared, self.keys(case["stored"]))
                 after = self.keys(case["after"])
                 self.assertEqual(case["keysAfter"], after)
                 self.assertNotIn(declared, after)
+
+
+class TestAListThatIsNotJSONGrantsNothing(WorkspaceTestCase):
+    """`NaN`, `Infinity` and `-Infinity` are not JSON: a `managed_repos` list that holds one is read as no entries.
+
+    The operator's parser refuses such a list and removes nothing from it, so
+    the reader must not grant a write from it either.
+    """
+
+    ENTRY = '{"type": "github", "url": "https://github.com/acme/fleet"}'
+    TOKENS = ("NaN", "Infinity", "-Infinity")
+
+    def lists(self):
+        for token in self.TOKENS:
+            yield f"[{token}, {self.ENTRY}]"
+            yield '[{"type": "github", "url": "https://github.com/acme/fleet", "weight": %s}]' % token
+
+    def test_the_managed_list_reads_as_no_entries_and_logs_no_value(self):
+        for text in self.lists():
+            with self.subTest(text=text):
+                with self.assertLogs(gitops_workspace.LOGGER, level="WARNING") as logs:
+                    self.assertEqual([], gitops_workspace._parse_repos_json(text))
+                self.assertIn("Failed to decode managed_repos JSON", logs.output[0])
+                self.assertNotIn("acme", "\n".join(logs.output))
+
+    def test_the_mounted_readers_read_no_entry_and_the_list_still_counts_as_registered(self):
+        state = self.tmp_path / "managed_repos"
+        for text in self.lists():
+            with self.subTest(text=text):
+                state.write_text(text, encoding="utf-8")
+                with patch.dict(os.environ, {"GITOPS_STATE_PATH": str(state)}), self.assertLogs(
+                    gitops_workspace.LOGGER, level="WARNING"
+                ):
+                    self.assertEqual([], gitops_workspace.get_managed_repo_entries())
+                    self.assertEqual([], gitops_workspace.mounted_repo_entries("managed_repos"))
+                    self.assertEqual([], gitops_workspace.get_managed_repo_keys())
+                    self.assertEqual([], gitops_workspace.get_managed_repos())
+                    # Not an install with nothing registered: the callers say
+                    # the value cannot be used.
+                    self.assertTrue(gitops_workspace.managed_repos_registered())
+
+    def test_a_number_json_has_is_still_read(self):
+        for text in (
+            f"[1e999, {self.ENTRY}]",
+            f"[-0, 1E+2, {self.ENTRY}]",
+            '[{"type": "github", "url": "https://github.com/acme/fleet", "weight": 1e999}]',
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(
+                    [{"type": "github", "url": "https://github.com/acme/fleet"}],
+                    gitops_workspace._parse_repos_json(text),
+                )
+
+    def test_the_other_lists_are_read_as_before(self):
+        # `project_repos` withholds a write: read as empty it would withhold none.
+        for key in ("context_repos", "project_repos"):
+            for text in self.lists():
+                with self.subTest(key=key, text=text):
+                    entries = gitops_workspace._parse_repos_json(text, key)
+                    self.assertEqual(["https://github.com/acme/fleet"], [entry["url"] for entry in entries])
 
 
 class TestContextRepos(WorkspaceTestCase):

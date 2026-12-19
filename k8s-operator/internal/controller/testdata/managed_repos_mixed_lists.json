@@ -1,5 +1,5 @@
 {
-  "comment": "managed_repos lists that hold an element the operator's entry parser refuses, or padding or spacing it must keep, beside an entry for github https://github.com/test-org/ctx, which the spec declares with role context on a github.com install. stored is the list as the reconcile reads it, after is what the removal writes back, removed holds the positions the removed entries had in stored, and keysAfter is what the credential broker's write gate reads from after. Read by k8s-operator/internal/controller/platformagent_managed_repos_declared_test.go against managedReposWithoutDeclaredContext and by agents/platform/scripts/test_gitops_workspace.py against _parse_repos_json and _repository_keys: the broker reads the declared repository as managed in stored, and no longer in after.",
+  "comment": "managed_repos lists that hold an element the operator's entry parser refuses, or padding or spacing it must keep, beside an entry for github https://github.com/test-org/ctx, which the spec declares with role context on a github.com install. stored is the list as the reconcile reads it, after is what the removal writes back, removed holds the positions the removed entries had in stored, and keysAfter is what the credential broker's write gate reads from after. Read by k8s-operator/internal/controller/platformagent_managed_repos_declared_test.go against managedReposWithoutDeclaredContext and by agents/platform/scripts/test_gitops_workspace.py against _parse_repos_json and _repository_keys: the broker reads the declared repository as managed in stored, and no longer in after. A row with refused holds NaN, Infinity or -Infinity, which is not JSON: the operator leaves the list as it is, and the broker reads no entry from it, so it grants no write there.",
   "declared": {
     "type": "github",
     "url": "https://github.com/test-org/ctx"
@@ -194,6 +194,75 @@
       "after": "[{\"type\":\"github\",\"url\":\"https://github.com/test-org/apps\"}]",
       "removed": [1],
       "keysAfter": ["github:github.com/test-org/apps"]
+    },
+    {
+      "name": "a number past the largest float as an element, which both sides read",
+      "stored": "[1e999,{\"type\":\"github\",\"url\":\"https://github.com/test-org/ctx\"}]",
+      "after": "[1e999]",
+      "removed": [1],
+      "keysAfter": []
+    },
+    {
+      "name": "a number past the largest float in an extra field, which both sides read",
+      "stored": "[{\"type\":\"github\",\"url\":\"https://github.com/test-org/ctx\",\"n\":1e999},{\"type\":\"github\",\"url\":\"https://github.com/test-org/apps\"}]",
+      "after": "[{\"type\":\"github\",\"url\":\"https://github.com/test-org/apps\"}]",
+      "removed": [0],
+      "keysAfter": ["github:github.com/test-org/apps"]
+    },
+    {
+      "name": "a negative zero and an exponent in capitals as elements, which both sides read",
+      "stored": "[-0,1E+2,{\"type\":\"github\",\"url\":\"https://github.com/test-org/ctx\"}]",
+      "after": "[-0,1E+2]",
+      "removed": [2],
+      "keysAfter": []
+    },
+    {
+      "name": "NaN as an element, which neither side reads as JSON",
+      "stored": "[NaN,{\"type\":\"github\",\"url\":\"https://github.com/test-org/ctx\"},{\"type\":\"github\",\"url\":\"https://github.com/test-org/apps\"}]",
+      "after": "[NaN,{\"type\":\"github\",\"url\":\"https://github.com/test-org/ctx\"},{\"type\":\"github\",\"url\":\"https://github.com/test-org/apps\"}]",
+      "removed": [],
+      "keysAfter": [],
+      "refused": true
+    },
+    {
+      "name": "NaN in an extra field of the declared entry, which neither side reads as JSON",
+      "stored": "[{\"type\":\"github\",\"url\":\"https://github.com/test-org/ctx\",\"n\":NaN},{\"type\":\"github\",\"url\":\"https://github.com/test-org/apps\"}]",
+      "after": "[{\"type\":\"github\",\"url\":\"https://github.com/test-org/ctx\",\"n\":NaN},{\"type\":\"github\",\"url\":\"https://github.com/test-org/apps\"}]",
+      "removed": [],
+      "keysAfter": [],
+      "refused": true
+    },
+    {
+      "name": "Infinity as an element, which neither side reads as JSON",
+      "stored": "[Infinity,{\"type\":\"github\",\"url\":\"https://github.com/test-org/ctx\"},{\"type\":\"github\",\"url\":\"https://github.com/test-org/apps\"}]",
+      "after": "[Infinity,{\"type\":\"github\",\"url\":\"https://github.com/test-org/ctx\"},{\"type\":\"github\",\"url\":\"https://github.com/test-org/apps\"}]",
+      "removed": [],
+      "keysAfter": [],
+      "refused": true
+    },
+    {
+      "name": "Infinity in an extra field of the declared entry, which neither side reads as JSON",
+      "stored": "[{\"type\":\"github\",\"url\":\"https://github.com/test-org/ctx\",\"n\":Infinity},{\"type\":\"github\",\"url\":\"https://github.com/test-org/apps\"}]",
+      "after": "[{\"type\":\"github\",\"url\":\"https://github.com/test-org/ctx\",\"n\":Infinity},{\"type\":\"github\",\"url\":\"https://github.com/test-org/apps\"}]",
+      "removed": [],
+      "keysAfter": [],
+      "refused": true
+    },
+    {
+      "name": "-Infinity as an element, which neither side reads as JSON",
+      "stored": "[-Infinity,{\"type\":\"github\",\"url\":\"https://github.com/test-org/ctx\"},{\"type\":\"github\",\"url\":\"https://github.com/test-org/apps\"}]",
+      "after": "[-Infinity,{\"type\":\"github\",\"url\":\"https://github.com/test-org/ctx\"},{\"type\":\"github\",\"url\":\"https://github.com/test-org/apps\"}]",
+      "removed": [],
+      "keysAfter": [],
+      "refused": true
+    },
+    {
+      "name": "-Infinity in an extra field of the declared entry, which neither side reads as JSON",
+      "stored": "[{\"type\":\"github\",\"url\":\"https://github.com/test-org/ctx\",\"n\":-Infinity},{\"type\":\"github\",\"url\":\"https://github.com/test-org/apps\"}]",
+      "after": "[{\"type\":\"github\",\"url\":\"https://github.com/test-org/ctx\",\"n\":-Infinity},{\"type\":\"github\",\"url\":\"https://github.com/test-org/apps\"}]",
+      "removed": [],
+      "keysAfter": [],
+      "refused": true
     }
   ]
 }
