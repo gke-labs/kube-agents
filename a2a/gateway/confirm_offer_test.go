@@ -24,6 +24,13 @@ import (
 // needs to be admitted.
 func armOfferOn(t *testing.T, g *Gateway, conv, kind, backend, author string) string {
 	t.Helper()
+	return armOfferShown(t, g, conv, kind, backend, author, true)
+}
+
+// armOfferShown is armOfferOn with the offer's summary posted (shown) or
+// not (ConfirmOffer.SummaryPosted).
+func armOfferShown(t *testing.T, g *Gateway, conv, kind, backend, author string, shown bool) string {
+	t.Helper()
 	ctx := context.Background()
 	if _, err := g.mintSession(ctx, InboundMessage{Conversation: conv, Kind: kind, Backend: backend}); err != nil {
 		t.Fatal(err)
@@ -41,7 +48,7 @@ func armOfferOn(t *testing.T, g *Gateway, conv, kind, backend, author string) st
 	now := time.Now().UTC()
 	rec.Offer = &ConfirmOffer{ID: randHex(confirmOfferIDBytes), TaskID: seed, Summary: "open the PR",
 		Requesters: []TaskRequester{*rec.Tasks[len(rec.Tasks)-1].Requester},
-		Created:    now, Expires: now.Add(confirmOfferTTL)}
+		Created:    now, Expires: now.Add(confirmOfferTTL), SummaryPosted: shown}
 	if err := g.reg.Put(ctx, rec); err != nil {
 		t.Fatal(err)
 	}
@@ -308,7 +315,7 @@ func TestConfirmOffer_AnOldRecordDecodes(t *testing.T) {
 		t.Fatalf("old record = %+v, want no offer", old)
 	}
 	now := time.Now().UTC().Truncate(time.Second)
-	in := SessionRecord{Key: "k", Offer: &ConfirmOffer{ID: "ab", TaskID: "task-1", Summary: "s", Requesters: []TaskRequester{{Backend: "discord", Subject: "h"}}, Created: now, Expires: now.Add(time.Hour), Used: true, UsedBy: "m"}}
+	in := SessionRecord{Key: "k", Offer: &ConfirmOffer{ID: "ab", TaskID: "task-1", Summary: "s", Requesters: []TaskRequester{{Backend: "discord", Subject: "h"}}, Created: now, Expires: now.Add(time.Hour), Used: true, UsedBy: "m", SummaryPosted: true, ControlMessageID: "c1"}}
 	raw, err := json.Marshal(in)
 	if err != nil {
 		t.Fatal(err)
@@ -796,5 +803,100 @@ func TestConfirmOffer_ALaidOutReplyOffersByTheSameRules(t *testing.T) {
 				t.Fatalf("offer %q, want one: %v", got, c.offer)
 			}
 		})
+	}
+}
+
+// No confirm is admitted before the offer's summary was posted in its
+// conversation (ConfirmOffer.SummaryPosted), on any backend: a press on
+// Slack, Google Chat or Teams, and a typed or pressed confirm on Discord,
+// naming a live offer whose summary was never posted, by the person who
+// asked, are refused and start nothing (admitConfirm).
+func TestConfirmOffer_NoConfirmBeforeTheSummaryIsPosted(t *testing.T) {
+	t.Parallel()
+	for _, b := range confirmBackends() {
+		t.Run(b.name, func(t *testing.T) {
+			t.Parallel()
+			r := controlRig(t, b)
+			offer := armOfferShown(t, r.g, b.conv, b.kind, b.backend, b.requester, false)
+			refusedPress(t, r, b, b.requester, b.msgID(1), offer, 1, 0)
+		})
+	}
+	t.Run("discord", func(t *testing.T) {
+		t.Parallel()
+		r := startRig(t)
+		conv := "discord:g1/unposted"
+		offer := armOfferShown(t, r.g, conv, "group", discordBackend, "1001", false)
+		refusedConfirm(t, r, InboundMessage{Conversation: conv, Kind: "group", AuthorID: "1001", MessageID: "m-1", Text: "confirm"}, 1, 0)
+		refusedConfirm(t, r, InboundMessage{Conversation: conv, Kind: "group", AuthorID: "1001", MessageID: "m-2", Intent: IntentConfirm, OfferID: offer}, 2, 0)
+	})
+}
+
+// The inject door holds its confirm to the same rule: an offer whose
+// summary entry was never written is not reported on the read route, and a
+// confirm naming it is refused with no task. An offer a reply makes on the
+// door writes its summary entry (InjectEntryOffer), whole, after the reply,
+// which stays the last post before the terminal; the read route then
+// reports the offer, and the eval's confirm naming it is admitted.
+func TestConfirmOffer_TheInjectDoorShowsTheSummaryBeforeItsConfirm(t *testing.T) {
+	r := startInjectRigWith(t, func(c *Config) { c.InjectConfirm = true })
+	confirm := func(conv, offer, id string) injectResponse {
+		t.Helper()
+		body, _ := json.Marshal(injectRequest{Conversation: conv, Author: injectTestAuthor, Text: "open the PR", Intent: IntentConfirm, OfferID: offer, MessageID: id})
+		resp, err := r.do(t, http.MethodPost, r.base+injectPath, body, injectTestToken)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var out injectResponse
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil || resp.StatusCode != http.StatusOK {
+			t.Fatalf("confirm = %d (%v)", resp.StatusCode, err)
+		}
+		return out
+	}
+
+	unposted, _ := injectConversationKey("c-unposted")
+	offer := armOfferShown(t, r.g, unposted, injectConversationKind, injectBackend, injectTestAuthor, false)
+	if got := r.probe(t, unposted, ""); got.Probe == nil || got.Probe.OfferID != "" {
+		t.Fatalf("probe = %+v, want no offer reported before its summary", got.Probe)
+	}
+	if out := confirm("c-unposted", offer, "m-unposted"); out.TaskID != "" || out.Refusal != injectRefusalNoTask {
+		t.Fatalf("confirm before the summary = %+v, want no task", out)
+	}
+
+	reply := r.inject(t, "c-offered", injectTestAuthor, "what would you change?")
+	origin := r.awaitTask(t, "platform")
+	completeTask(t, r.execFor(t, origin, "platform"), "Here is the change.\n\n[confirm: "+hostileSummary+"]")
+	var entries []InjectEntry
+	after, terminal := 0, ""
+	for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline) && terminal == ""; {
+		page := r.conversation(t, reply.Conversation, after, reply.TaskID, injectTestWait)
+		entries = append(entries, page.Entries...)
+		after, terminal = page.LastSeq, page.Terminal
+	}
+	if terminal != string(lib.StateCompleted) {
+		t.Fatalf("terminal = %q", terminal)
+	}
+	var shown *InjectEntry
+	for i := range entries {
+		if entries[i].Kind == InjectEntryOffer {
+			shown = &entries[i]
+		}
+	}
+	if shown == nil || shown.Text != confirmInjectText(hostileSummary) {
+		t.Fatalf("entries %+v, want the offer entry with the whole summary", entries)
+	}
+	if posts := entryTexts(entries, InjectEntryPost); len(posts) == 0 || posts[len(posts)-1] != "Here is the change." {
+		t.Fatalf("posts %q: the reply should stay the last post", posts)
+	}
+	if got := r.probe(t, reply.Conversation, ""); got.Probe == nil || got.Probe.OfferID != shown.OfferID || shown.OfferID == "" {
+		t.Fatalf("probe = %+v, want the offer entry's id %q", got.Probe, shown.OfferID)
+	}
+	out := confirm("c-offered", shown.OfferID, "m-offered")
+	if out.TaskID == "" {
+		t.Fatalf("confirm after the summary = %+v, want a task", out)
+	}
+	rec, _ := r.g.reg.Get(context.Background(), reply.Conversation)
+	if ref, ok := rec.TaskRefFor(out.TaskID); !ok || !ref.ChangeRequested {
+		t.Fatalf("the confirmed entry = %+v, want changeRequested", ref)
 	}
 }

@@ -259,6 +259,14 @@ const (
 	// whole. It is a record for a reader that grades the layout, not a
 	// message: the posts after it are the reply, as they always were.
 	InjectEntryChat = "chat"
+	// InjectEntryOffer is a confirm offer's summary as the door shows it
+	// (PostConfirm): the whole summary, escaped, with the line that says the
+	// offer is confirmed by its id (confirmInjectText), and the offer's id.
+	// It is what a chat backend's summary message is, and the offer can be
+	// confirmed only once it is written (ConfirmOffer.SummaryPosted). It is
+	// not a post, so the posts after a task entry are still the reply, and
+	// the reply still the last post before the terminal.
+	InjectEntryOffer = "offer"
 )
 
 // Why a POST was answered with no task id. The note beside it is prose for a
@@ -357,6 +365,9 @@ type InjectEntry struct {
 	// and the task's stream, for a conversation it didn't hold (#7456),
 	// rather than one it saw happen.
 	Recovered bool `json:"recovered,omitempty"`
+	// OfferID is set on an offer entry only (InjectEntryOffer): the id a
+	// confirm of it names (injectRequest.OfferID).
+	OfferID string `json:"offerId,omitempty"`
 	// Chat is set on a chat entry only (InjectEntryChat): the
 	// kube-agents.chat/v1 message the gateway would have drawn, already read
 	// and validated for its carrier. Text holds its whole text fallback.
@@ -572,8 +583,9 @@ type probeReport struct {
 	Result         string `json:"result,omitempty"`
 	Reason         string `json:"reason,omitempty"`
 	// OfferID is the conversation's live confirm offer, the id a confirm
-	// names (injectRequest.OfferID): absent when there is none, or the
-	// newest has been used or has expired (ConversationState.OfferID).
+	// names (injectRequest.OfferID): absent when there is none, the
+	// newest has been used or has expired, or its summary entry was never
+	// written (ConversationState.OfferID).
 	OfferID string `json:"offerId,omitempty"`
 	// Activity is the task's tool-call trace as its stream holds it, final
 	// or not: the data part of every part of the activity artifact, in
@@ -1080,6 +1092,21 @@ func (a *InjectAdapter) postEntry(conversation, text string, continues bool) (st
 	a.appendLocked(conv, InjectEntry{Kind: InjectEntryPost, Text: text, MessageID: messageID, Continues: continues})
 	return messageID, nil
 }
+
+// PostConfirm records an offer's summary as an offer entry
+// (InjectEntryOffer, ConfirmPoster): the door's caller confirms by the
+// offer's id, so this entry is the summary it is shown before any confirm
+// of the offer is admitted. It returns no message id: the entry is a record,
+// not a message, and the closing edit would add an entry to a later task's
+// reply.
+func (a *InjectAdapter) PostConfirm(conversation string, c ConfirmControl) (string, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.appendLocked(a.conversationLocked(conversation), InjectEntry{Kind: InjectEntryOffer, Text: confirmInjectText(c.Summary), OfferID: c.Offer})
+	return "", nil
+}
+
+var _ ConfirmPoster = (*InjectAdapter)(nil)
 
 // Edit rewrites a previously posted message -- the rolling progress line. The
 // edit is appended as its own entry rather than mutating the post: a reader
