@@ -121,7 +121,7 @@ func TestAHeldClickOnAnOlderCardStartsNothingAndOnTheNewestCardOpensItsTurn(t *t
 		t.Fatalf("the thread got %q, want the one line %q", got, want)
 	}
 	for post, report := range map[string]string{heldFirstPost: clickTestFirstReport, heldSecondPost: clickTestSecondReport} {
-		if got, _, ok := r.g.reports.byMessage(heldThread, post); !ok || got != report {
+		if got, _, ok := r.g.reports.byMessage(heldThread, post); !ok || got.text != report {
 			t.Fatalf("the report kept as %s after the refusal = %q %v, want it kept", post, got, ok)
 		}
 	}

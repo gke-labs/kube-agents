@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Before a nightly records into the replay cache: is the answer path as main declared it?
 
-Run by hack/ci-env.sh (start_replay_shadow_collector) on a trusted nightly whose
-proxy records, after the deploy and before any case. A presubmit leased into
+Run by hack/ci-env.sh (start_replay_shadow_collector) on a trusted nightly or
+re-record whose proxy records, after the deploy and before any case, and on a
+re-record also by hack/ci-replay-preclaim-check.sh, before its deploy. A presubmit leased into
 the same pool project earlier holds cluster admin there, and anything it left
 behind that the chart doesn't own survives the next lease's teardown
 (hack/ci-teardown.sh sweeps by the chart's labels). The replay key covers every
@@ -16,8 +17,23 @@ and exits 1 when anything on it isn't what main declared or what GKE manages:
   GKE add-on manager's label with its Service in a GKE namespace);
 - kube-dns carries no stubDomains or upstreamNameservers;
 - the agent namespace holds no Service, EndpointSlice, NetworkPolicy, workload
-  or bare Pod the chart doesn't label or something else doesn't own;
-- every DaemonSet outside it is GKE's or owned;
+  or bare Pod the chart doesn't label or that no owner vouches for. An owner
+  vouches only when it exists, is of a kind this check knows (OWNER_RESOURCES),
+  has the uid the reference names, and itself passes: the chart labels it, or
+  an owner of its own vouches for it, within MAX_OWNER_HOPS (#10391);
+- every DaemonSet outside it is GKE's, the chart's, or vouched for the same way;
+- no controller outside it (Deployment, ReplicaSet, StatefulSet, DaemonSet, Job
+  or CronJob) has a pod template that reaches the host, by the rule for pods
+  below, unless the chart labels it or, in GKE's namespaces, GKE manages it: it
+  carries the add-on manager's label in Reconcile mode (the add-on manager puts
+  a changed template back), or it runs only GKE's images and its owner chain
+  reaches a controller with GKE's label. A controller with no pod yet (scaled to
+  zero, a CronJob that hasn't fired, a DaemonSet that matches no node) can start
+  one during the run (#10392). Every controller's own template is read. A
+  ReplicaSet or Job whose every owner is its Deployment or CronJob (matched by
+  name and uid) and exempt itself, chart-labelled or a Reconcile-mode add-on in
+  GKE's namespaces, takes that exemption; one whose parent is reported is left
+  to it, so one leftover is one finding;
 - no pod outside it, whatever controls it, runs with the host's network, PID
   or IPC namespace, a hostPath volume, privileged, or with a capability that
   reaches other pods' traffic (ephemeral containers included), unless the
@@ -34,8 +50,15 @@ and exits 1 when anything on it isn't what main declared or what GKE manages:
   finding id from the check's --report. A missing grant or a missing account, and
   any finding the verifier calls lease-silent (LEASE_SILENT_FINDINGS), take
   nothing from what a presubmit could reach and change no recorded answer, so
-  they are noted and written to the report under "ignored_iam", not counted; a
-  report this cannot read is a mismatch;
+  they are noted and written to the report under "ignored_iam", not counted. A
+  read the verifier reports as failed is a mismatch whatever sits beside it: a
+  policy it failed to read or parse ("Failed reading/parsing ..."), or a bound
+  calendar-mode role it could not read for any reason but NOT_FOUND. A failed
+  read of a service account's own policy, which checks only bindings this
+  ignores (its Workload Identity or token-creator ones), is filed under the
+  account's absent finding and ignored with it. A refused
+  or transient read is a note, as the verifier's exit 2 is. A report this
+  cannot read is a mismatch;
 - LiteLLM, the replay proxy, their ConfigMap and the two inference Services
   match the release's own manifest; each running pod of those Deployments runs
   the template's containers, and its image digest is the one pinned (LiteLLM)
@@ -47,7 +70,19 @@ caller's `timeout` sends SIGTERM (the first one; any later one is ignored),
 still prints and writes what it found and names the checks it did not run, or
 says it stopped between two checks.
 
-Exit 0 when every check passes, 1 when any finds a mismatch, 2 when something
+`--checks` runs a subset of the checks, by name (CHECK_NAMES), and `--enforce`
+names the ones whose findings and failed reads count; the others' are written
+under "advisory" and printed as ADVISORY, and do not change the exit code. A
+timeout, inside a check or between two, counts as unread whatever `--enforce`
+says: a check that could not run is not a pass. With
+neither, every check runs and counts, as on the nightly. The re-record
+enforces eight after its deploy and runs check_iam, report-only, before it
+claims: a grant is reach during the run, the live tampering this never
+defended against, not state on the answer path. REPLAY_PRECLAIM_CHECKS in
+hack/ci-env.sh says why for each
+(hack/replay-proxy/README.md, "Re-recording after main's prompts move").
+
+Exit 0 when every enforced check passes, 1 when any finds a mismatch, 2 when something
 could not be read (the caller treats it as 1: an answer path it can't vouch for
 is not recorded). Prints one line per finding and writes them to --report.
 Insurance against leftovers, not a defence against a presubmit tampering live
@@ -72,6 +107,14 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 EXIT_CLEAN = 0
 EXIT_MISMATCH = 1
 EXIT_UNREAD = 2
+
+# The checks by name, in the order they run: the names `--checks` and `--enforce` take.
+CHECK_NAMES = (
+    "check_webhooks", "check_kube_dns", "check_namespace", "check_daemonsets",
+    "check_host_pods", "check_controller_templates", "check_dns_zones", "check_iam", "check_answer_path",
+)
+CHECK_ALL = "all"
+CHECK_NONE = "none"
 
 CHART_PART_OF = "app.kubernetes.io/part-of"
 CHART_PART_OF_VALUE = "kube-agents"
@@ -113,6 +156,35 @@ MAX_OWNER_HOPS = 8
 # The controllers a pod's owner chain is followed through, by kind.
 OWNER_KINDS = {"ReplicaSet": "replicasets", "Deployment": "deployments", "DaemonSet": "daemonsets",
                "StatefulSet": "statefulsets", "Job": "jobs", "CronJob": "cronjobs"}
+# Every owner kind an ownerReference may name and still vouch for an object
+# (#10391), by kind: the resource kubectl lists it as. All are namespaced, so an
+# owner is looked up in the object's own namespace. The operator stamps its
+# objects with the PlatformAgent as owner (and the litellm Deployment for its
+# NetworkPolicy); its other custom resources are listed in case it starts owning
+# objects through them. A kind not here, a cluster scoped one such as a
+# Namespace or a Node included, vouches for nothing.
+CR_GROUP = "kubeagents.x-k8s.io"
+OWNER_RESOURCES = {
+    **OWNER_KINDS, "Service": "services", "Pod": "pods",
+    **{k: f"{r}.{CR_GROUP}" for k, r in (
+        ("PlatformAgent", "platformagents"), ("AgentProfile", "agentprofiles"),
+        ("AgentSchedule", "agentschedules"), ("AgentPlugin", "agentplugins"),
+        ("DispatchJobTemplate", "dispatchjobtemplates"), ("ScheduleRunners", "schedulerunners"),
+        ("TeamBinding", "teambindings"), ("Tier", "tiers"))},
+}
+# The controllers whose pod templates check_controller_templates reads, and
+# where each keeps its template.
+TEMPLATE_CONTROLLERS = ("deployments", "replicasets", "statefulsets", "daemonsets", "jobs", "cronjobs")
+# The owner whose template a controller's comes from, by resource: the owner
+# whose exemption it inherits, and when both are reported the owned one is left
+# out (check_controller_templates).
+TEMPLATE_PARENT = {"replicasets": "Deployment", "jobs": "CronJob"}
+# The add-on manager's mode in which it reconciles the object back to GKE's
+# manifest, template included; EnsureExists only creates it.
+GKE_ADDON_RECONCILE = "Reconcile"
+# How much of a name from an ownerReference a finding quotes. The API server
+# checks only that the field is set, so a name can be long or hold a newline.
+OWNER_NAME_CHARS = 80
 # Capabilities that let a pod reach other pods' traffic or processes.
 HOST_REACHING_CAPABILITIES = frozenset({"NET_ADMIN", "NET_RAW", "SYS_ADMIN", "SYS_PTRACE", "ALL"})
 
@@ -129,14 +201,32 @@ IAM_REPORT_STATUS_FAIL = "fail"
 # A read or parse the IAM check could not finish: the verifier writes it as a
 # detail and names no finding for it (verify_ci_pool_project.py's IAM check,
 # "Failed reading ..." / "Failed parsing ..."), and what it could not read --
-# the project policy, a GSA's policy, the calendar-mode role -- is where an
-# extra or widened grant would show. Any such detail fails closed, whatever
+# the project policy, a service account's policy (a failed parse; a failed
+# read files under its absent finding), the calendar-mode role (a failed parse;
+# a failed read is IAM_UNREADABLE_ROLE_DETAIL's) -- is where an extra or
+# widened grant would show. Any such detail fails closed, whatever
 # the findings beside it are.
 IAM_UNFINISHED_DETAIL = re.compile(r"^Failed (?:reading|parsing)\b")
-# How much of a verifier detail or unread entry a finding or note quotes.
-IAM_QUOTE_CHARS = 200
+# The calendar-mode role the GSA is bound to, read back with an error that is
+# neither a refusal nor transient: the verifier files it under the role's
+# missing finding (ignorable here) and quotes the error in this detail. Only a
+# NOT_FOUND is the role absent, a binding that grants nothing; any other error
+# left the role's permissions unread, so it fails closed like the others.
+IAM_UNREADABLE_ROLE_DETAIL = re.compile(r"^The platform agent GSA is bound to \S+ on \S+, but the role could not be read \(")
+# Searched only in the quoted error's first ERROR: line (its first line when
+# none starts so), after the prefix: the prefix carries the project id, which
+# can itself hold a word like 404; gcloud may write WARNING: lines first, and
+# puts the status on its ERROR: line, so a NOT_FOUND: on a later line (a cause
+# it quotes) is not the role's.
+IAM_ROLE_NOT_FOUND = re.compile(r"\bNOT_FOUND:")
+# How much of a verifier detail or unread entry a finding or note quotes:
+# enough for the calendar role's detail, whose prefix alone runs to about 150
+# characters, to keep the status of the error it quotes.
+IAM_QUOTE_CHARS = 600
+# The who-segment is an account's slug: never `public` (an allUsers or
+# allAuthenticatedUsers grant), whatever follows it.
 IAM_IGNORED_FINDING = re.compile(
-    r"^iam/[^/]+/(?:missing(?:/.*)?|absent|workload-identity)$|^iam/fleet-reader/token-creator/[^/]+$"
+    r"^iam/(?!public/)[a-z0-9-]+/(?:missing(?:/.*)?|absent|workload-identity)$|^iam/fleet-reader/token-creator/[^/]+$"
 )
 
 
@@ -154,6 +244,16 @@ def lease_silent_findings(verifier: str) -> frozenset:
         raise
     except Exception:  # noqa: BLE001 -- a verifier this cannot import ignores nothing extra
         return frozenset()
+
+
+def unreadable_role(detail: str) -> bool:
+    """A bound calendar-mode role the verifier could not read, for any reason but the role being absent."""
+    m = IAM_UNREADABLE_ROLE_DETAIL.match(detail)
+    if not m:
+        return False
+    lines = detail[m.end():].split("\n")
+    status = next((line for line in lines if line.lstrip().startswith("ERROR:")), lines[0])
+    return not IAM_ROLE_NOT_FOUND.search(status)
 
 
 def iam_report_findings(
@@ -175,7 +275,7 @@ def iam_report_findings(
     if not ids or not all(isinstance(i, str) for i in ids):
         return None
     ignored = [i for i in ids if IAM_IGNORED_FINDING.match(i) or i in lease_silent]
-    unfinished = [d for d in details if IAM_UNFINISHED_DETAIL.match(d)]
+    unfinished = [d for d in details if IAM_UNFINISHED_DETAIL.match(d) or unreadable_role(d)]
     return [i for i in ids if i not in ignored], ignored, unfinished, unread
 
 
@@ -191,6 +291,13 @@ class TimedOut(Exception):
 
 
 _DEADLINE = [float("inf")]
+
+
+def printable(value: Any) -> str:
+    """A name from an object, safe for a one-line finding: control characters
+    become "?", and it is cut at OWNER_NAME_CHARS."""
+    text = "".join(ch if ch.isprintable() else "?" for ch in str(value))
+    return text if len(text) <= OWNER_NAME_CHARS else text[:OWNER_NAME_CHARS] + "..."
 
 
 def run(cmd: Sequence[str], stdin: Optional[str] = None) -> Tuple[int, str, str]:
@@ -264,7 +371,10 @@ class Check:
         self.unread: List[str] = []
         self.notes: List[str] = []
         self.ignored_iam: List[str] = []
+        self.advisory: List[str] = []
         self._labelled_namespaces: Optional[set] = None
+        # (resource, namespace) -> the items there, read once each (owner lookups).
+        self._listed: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
 
     # --- reads -------------------------------------------------------------
     def kubectl_raw(self, *argv: str, namespace: Optional[str] = None, stdin: Optional[str] = None) -> str:
@@ -317,9 +427,72 @@ class Check:
         return GKE_ADDON_LABEL in labels and all(
             self.gke_namespace((c.get("service") or {}).get("namespace") or "") for c in configs)
 
-    @staticmethod
-    def owned(obj: Dict[str, Any]) -> bool:
-        return bool(obj.get("metadata", {}).get("ownerReferences"))
+    def listed_all(self, resource: str) -> List[Dict[str, Any]]:
+        """A resource across all namespaces, read once."""
+        key = (resource, "*")
+        if key not in self._listed:
+            self._listed[key] = self.items(resource, all_namespaces=True)
+        return self._listed[key]
+
+    def listed(self, resource: str, namespace: str, fresh: bool = False) -> List[Dict[str, Any]]:
+        """A resource in one namespace, read once (or taken from listed_all's
+        read). fresh reads it again and keeps that read."""
+        key = (resource, namespace)
+        if fresh:
+            self._listed[key] = self.items(resource, namespace=namespace)
+        elif key not in self._listed:
+            if (resource, "*") in self._listed:
+                self._listed[key] = [o for o in self._listed[(resource, "*")]
+                                     if o.get("metadata", {}).get("namespace") == namespace]
+            else:
+                self._listed[key] = self.items(resource, namespace=namespace)
+        return self._listed[key]
+
+    def resolve_owner(self, ref: Dict[str, Any], namespace: str) -> Optional[Dict[str, Any]]:
+        """The object an ownerReference names, if it exists in this namespace,
+        is of a kind in OWNER_RESOURCES, and has the uid the reference names (a
+        reference without one names nothing; the API server requires it)."""
+        resource = OWNER_RESOURCES.get(ref.get("kind", ""))
+        if not resource or not ref.get("name") or not ref.get("uid"):
+            return None
+        for obj in self.listed(resource, namespace):
+            meta = obj.get("metadata", {})
+            if meta.get("name") == ref["name"] and meta.get("uid") == ref["uid"]:
+                return obj
+        return None
+
+    def not_vouched(self, obj: Dict[str, Any], passes: Callable[[Dict[str, Any]], bool],
+                    hops: int = MAX_OWNER_HOPS) -> Optional[str]:
+        """Why obj's owners don't vouch for it (#10391), for the finding; None
+        when they do: it names at least one owner, and every owner it names
+        resolves (resolve_owner) and either passes on its own (passes) or is
+        vouched for in turn, within hops."""
+        refs = obj.get("metadata", {}).get("ownerReferences") or []
+        if not refs:
+            return "it names no owner"
+        if hops <= 0:
+            return f"its owner chain is longer than {MAX_OWNER_HOPS}"
+        namespace = obj.get("metadata", {}).get("namespace") or self.args.namespace
+        for ref in refs:
+            named = f"{printable(ref.get('kind', ''))}/{printable(ref.get('name', ''))}"
+            owner = self.resolve_owner(ref, namespace)
+            if owner is None:
+                if ref.get("kind", "") not in OWNER_RESOURCES:
+                    return f"owner {named} is not a kind that vouches"
+                if not ref.get("uid"):
+                    return f"owner {named} is named without a uid"
+                return f"owner {named} doesn't exist in {namespace} with the uid named"
+            owner.setdefault("metadata", {}).setdefault("namespace", namespace)
+            if passes(owner):
+                continue
+            why = self.not_vouched(owner, passes, hops - 1)
+            if why is not None:
+                return f"owner {named} doesn't pass: {why}"
+        return None
+
+    def gke_controller_labelled(self, obj: Dict[str, Any]) -> bool:
+        meta = obj.get("metadata", {})
+        return GKE_ADDON_LABEL in (meta.get("labels") or {}) and self.gke_namespace(meta.get("namespace", ""))
 
     # --- checks ------------------------------------------------------------
     def check_webhooks(self) -> None:
@@ -343,19 +516,24 @@ class Check:
     def check_namespace(self) -> None:
         ns = self.args.namespace
         for kind in NAMESPACED_KINDS:
-            for obj in self.items(kind, namespace=ns):
-                if not (self.chart_owned(obj) or self.owned(obj)):
-                    self.findings.append(f"{ns}/{kind}/{obj['metadata']['name']} is neither the chart's nor owned")
+            for obj in self.listed(kind, ns):  # the list owner lookups read too
+                obj.setdefault("metadata", {}).setdefault("namespace", ns)
+                why = None if self.chart_owned(obj) else self.not_vouched(obj, self.chart_owned)
+                if why is not None:
+                    self.findings.append(f"{ns}/{kind}/{obj['metadata']['name']} is neither the chart's nor vouched for "
+                                         f"by an owner that exists and passes ({why})")
 
     def check_daemonsets(self) -> None:
-        for ds in self.items("daemonsets", all_namespaces=True):
+        for ds in self.listed_all("daemonsets"):
             meta = ds["metadata"]
             if meta["namespace"] == self.args.namespace:
                 continue  # check_namespace's
-            gke = GKE_ADDON_LABEL in (meta.get("labels") or {}) and self.gke_namespace(meta["namespace"])
-            if gke or self.chart_owned(ds) or self.owned(ds):
+            passes = lambda o: self.gke_controller_labelled(o) or self.chart_owned(o)  # noqa: E731
+            why = None if passes(ds) else self.not_vouched(ds, passes)
+            if why is None:
                 continue
-            self.findings.append(f"daemonset {meta['namespace']}/{meta['name']} is neither GKE's, the chart's nor owned")
+            self.findings.append(f"daemonset {meta['namespace']}/{meta['name']} is neither GKE's, the chart's nor "
+                                 f"vouched for by an owner that exists and passes ({why})")
 
     @staticmethod
     def reaches_host(pod: Dict[str, Any]) -> Optional[str]:
@@ -426,10 +604,13 @@ class Check:
         for _ in range(MAX_OWNER_HOPS):  # bounded, so a looping chain ends
             if not refs:
                 return False
-            ref = refs[0]
-            owner = owners.get((OWNER_KINDS.get(ref.get("kind", ""), ""), meta["namespace"], ref.get("name", "")))
-            if owner is None:
+            # Every owner named must exist with the uid the reference names;
+            # the chain is followed through the first.
+            found = [owners.get((OWNER_KINDS.get(r.get("kind", ""), ""), meta["namespace"], r.get("name", "")))
+                     for r in refs]
+            if any(o is None or not r.get("uid") or o.get("uid") != r["uid"] for o, r in zip(found, refs)):
                 return False
+            owner = found[0]
             if GKE_ADDON_LABEL in (owner.get("labels") or {}):
                 # A controller with GKE's label still runs only GKE's images;
                 # a container added to its template is not GKE's.
@@ -456,12 +637,96 @@ class Check:
                 if owners is None:  # read once, only when a GKE pod reaches the host
                     owners = {(kind, o["metadata"].get("namespace", ""), o["metadata"]["name"]): o["metadata"]
                               for kind in set(OWNER_KINDS.values())
-                              for o in self.items(kind, all_namespaces=True)}
+                              for o in self.listed_all(kind)}
                 if not self.gke_managed(pod, owners):
                     self.findings.append(f"pod {meta['namespace']}/{meta['name']} in a GKE namespace runs with {how} "
                                          "and GKE doesn't manage it")
             elif not self.chart_owned(pod):
                 self.findings.append(f"pod {meta['namespace']}/{meta['name']} runs with {how}")
+
+    @staticmethod
+    def pod_template(obj: Dict[str, Any]) -> Dict[str, Any]:
+        """A controller's pod template, as a pod (metadata and spec)."""
+        spec = obj.get("spec") or {}
+        if "jobTemplate" in spec:
+            spec = ((spec.get("jobTemplate") or {}).get("spec")) or {}
+        return spec.get("template") or {}
+
+    def template_exempt(self, obj: Dict[str, Any], ns: str) -> bool:
+        """A controller whose template passes whatever it holds: the chart's, or,
+        in GKE's namespaces, an add-on the add-on manager reconciles."""
+        if self.chart_owned(obj):
+            return True
+        labels = obj.get("metadata", {}).get("labels") or {}
+        return labels.get(GKE_ADDON_LABEL) == GKE_ADDON_RECONCILE and self.gke_namespace(ns)
+
+    def template_parents(self, kind: str, obj: Dict[str, Any], ns: str) -> List[Dict[str, Any]]:
+        """The Deployment or CronJob a ReplicaSet or Job names, resolved by name
+        and uid (TEMPLATE_PARENT); none for another kind or an unresolved one."""
+        parent_kind = TEMPLATE_PARENT.get(kind)
+        if not parent_kind:
+            return []
+        found = (self.resolve_owner(r, ns) for r in obj.get("metadata", {}).get("ownerReferences") or []
+                 if r.get("kind") == parent_kind)
+        return [p for p in found if p is not None]
+
+    def inherits_exemption(self, kind: str, obj: Dict[str, Any], ns: str) -> bool:
+        """Whether a ReplicaSet or Job takes its parent's exemption: every owner it
+        names is its template parent kind (TEMPLATE_PARENT), resolves by name and
+        uid, and is exempt itself (template_exempt), as not_vouched asks of
+        every owner."""
+        parent_kind = TEMPLATE_PARENT.get(kind)
+        refs = obj.get("metadata", {}).get("ownerReferences") or []
+        if not parent_kind or not refs or any(r.get("kind") != parent_kind for r in refs):
+            return False
+        parents = self.template_parents(kind, obj, ns)
+        return len(parents) == len(refs) and all(self.template_exempt(p, ns) for p in parents)
+
+    def check_controller_templates(self) -> None:
+        """Controllers outside the agent namespace whose pod template reaches the
+        host, with a pod or not yet (#10392). Judged as check_host_pods judges a
+        pod, with one difference in GKE's namespaces: a controller carrying the
+        add-on manager's label in Reconcile mode is GKE's whatever its images
+        (GKE ships a few add-ons whose templates name images outside its
+        registries, which the add-on manager would put back if changed). Every
+        controller's own template is judged, owned or not. A ReplicaSet or Job
+        whose every owner is its Deployment or CronJob (TEMPLATE_PARENT, matched
+        by name and uid) and exempt itself, chart-labelled or a Reconcile-mode
+        add-on, inherits that exemption (inherits_exemption): its template is
+        its parent's at some revision. One is
+        left out too when that parent is reported, so one leftover is one
+        finding."""
+        owners = {(kind, o["metadata"].get("namespace", ""), o["metadata"]["name"]): o["metadata"]
+                  for kind in set(OWNER_KINDS.values()) for o in self.listed_all(kind)}
+        reported: Dict[Tuple[str, str, str], Tuple[Dict[str, Any], str]] = {}
+        for kind in TEMPLATE_CONTROLLERS:
+            for obj in self.listed_all(kind):
+                meta = obj["metadata"]
+                ns = meta.get("namespace", "")
+                if ns == self.args.namespace:
+                    continue  # check_namespace's
+                template = self.pod_template(obj)
+                how = self.reaches_host(template)
+                if not how or self.template_exempt(obj, ns):
+                    continue
+                if self.inherits_exemption(kind, obj, ns):
+                    continue  # its parent's exemption: the template is the parent's
+                if not self.gke_namespace(ns):
+                    reported[(kind, ns, meta["name"])] = (obj, f"{kind} {ns}/{meta['name']} has a pod template with {how}")
+                    continue
+                owner_kind = next(k for k, r in OWNER_KINDS.items() if r == kind)
+                as_pod = {"metadata": {"namespace": ns, "ownerReferences": [
+                    {"kind": owner_kind, "name": meta["name"], "uid": meta.get("uid")}]},
+                          "spec": template.get("spec") or {}}
+                if not self.gke_managed(as_pod, owners):
+                    reported[(kind, ns, meta["name"])] = (
+                        obj, f"{kind} {ns}/{meta['name']} in a GKE namespace has a pod template with {how} "
+                             "and GKE doesn't manage it")
+        for (kind, ns, _), (obj, finding) in reported.items():
+            parents = self.template_parents(kind, obj, ns)
+            if any((OWNER_KINDS[TEMPLATE_PARENT[kind]], ns, p["metadata"]["name"]) in reported for p in parents):
+                continue  # one leftover, one finding: its owner's
+            self.findings.append(finding)
 
     def check_dns_zones(self) -> None:
         cmd = [self.args.gcloud, "dns", "managed-zones", "list", "--project", self.args.project, "--format=value(name)"]
@@ -569,8 +834,11 @@ class Check:
             if decl is None or live["spec"].get("selector") != decl["spec"].get("selector") or ports(live) != ports(decl):
                 self.findings.append(f"{ns}/service/{name} differs from the release's manifest")
         pods_by_deploy: Dict[str, List[Dict[str, Any]]] = {}
-        replicasets = {rs["metadata"]["name"]: rs for rs in self.items("replicasets", namespace=ns)}
-        for pod in self.items("pods", namespace=ns):
+        # Read again, not taken from check_namespace's read several checks back:
+        # a pod replaced since (an eviction, a rollout settling) would otherwise
+        # be missing here while its EndpointSlice, read below, names it.
+        replicasets = {rs["metadata"]["name"]: rs for rs in self.listed("replicasets", ns, fresh=True)}
+        for pod in self.listed("pods", ns, fresh=True):
             for ref in pod["metadata"].get("ownerReferences") or []:
                 rs = replicasets.get(ref.get("name")) if ref.get("kind") == "ReplicaSet" else None
                 for rs_ref in (rs or {}).get("metadata", {}).get("ownerReferences") or []:
@@ -619,22 +887,77 @@ class Check:
         if not running or running.group(1) != want:
             self.findings.append(f"pod {pod} container {status.get('name')} runs a digest other than {image}'s")
 
+    def _demote(self, name: str, enforced: frozenset, findings_before: int, unread_before: int) -> None:
+        """Move what a check that does not count found or could not read to advisory."""
+        if name in enforced:
+            return
+        self.advisory += [f"{name}: {f}" for f in self.findings[findings_before:]]
+        self.advisory += [f"{name} (unread): {u}" for u in self.unread[unread_before:]]
+        del self.findings[findings_before:]
+        del self.unread[unread_before:]
+
+    def finish_interrupted(self) -> None:
+        """Sort the results of a check a between-checks timeout cut short of it."""
+        sorting, self._sorting = getattr(self, "_sorting", None), None
+        if sorting:
+            self._demote(*sorting)
+
     def run_all(self) -> int:
-        checks = (self.check_webhooks, self.check_kube_dns, self.check_namespace, self.check_daemonsets,
-                  self.check_host_pods, self.check_dns_zones, self.check_iam, self.check_answer_path)
+        selected = selected_checks(self.args)
+        enforced = enforced_checks(self.args)
+        checks = [getattr(self, name) for name in CHECK_NAMES if name in selected]
         for i, check in enumerate(checks):
+            findings_before, unread_before = len(self.findings), len(self.unread)
+            # Kept until the check's results are sorted, so a SIGTERM that lands
+            # after check() returns still has them sorted (finish_interrupted).
+            self._sorting = (check.__name__, enforced, findings_before, unread_before)
             try:
                 check()
             except (Unread, ValueError, KeyError) as exc:
                 self.unread.append(f"{check.__name__}: {exc}")
             except TimedOut as exc:
-                # What ran so far stays on record; what didn't is named.
-                left = ", ".join(c.__name__ for c in checks[i:])
-                self.unread.append(f"timed out ({exc}) in {check.__name__}; not run: {left}")
+                # What ran so far stays on record; what didn't is named. A
+                # timeout is a check that could not run, so it counts as unread
+                # whatever --enforce says: the pre-claim run then exits non-zero
+                # and the re-record gives its project back without a claim.
+                left = [c.__name__ for c in checks[i:]]
+                self._demote(check.__name__, enforced, findings_before, unread_before)
+                self._sorting = None
+                self.unread.append(f"timed out ({exc}) in {check.__name__}; not run: {', '.join(left)}")
                 break
+            self._demote(check.__name__, enforced, findings_before, unread_before)
+            self._sorting = None
         if self.findings:
             return EXIT_MISMATCH
         return EXIT_UNREAD if self.unread else EXIT_CLEAN
+
+
+def _check_list(value: str) -> frozenset:
+    """A comma-separated list of check names, or `all`."""
+    if value == CHECK_ALL:
+        return frozenset(CHECK_NAMES)
+    names = frozenset(n.strip() for n in value.split(",") if n.strip())
+    unknown = sorted(names - set(CHECK_NAMES))
+    if unknown or not names:
+        raise argparse.ArgumentTypeError(f"not check names: {', '.join(unknown) or value!r} (one of {', '.join(CHECK_NAMES)})")
+    return names
+
+
+def _enforce_list(value: str) -> frozenset:
+    """What `--enforce` takes: `_check_list`'s values, or `none`."""
+    if value == CHECK_NONE:
+        return frozenset()
+    return _check_list(value)
+
+
+def selected_checks(args: argparse.Namespace) -> frozenset:
+    checks = getattr(args, "checks", None)
+    return frozenset(CHECK_NAMES) if checks is None else checks
+
+
+def enforced_checks(args: argparse.Namespace) -> frozenset:
+    enforce = getattr(args, "enforce", None)
+    return frozenset(CHECK_NAMES) if enforce is None else enforce
 
 
 def parse(argv: Sequence[str]) -> argparse.Namespace:
@@ -648,6 +971,11 @@ def parse(argv: Sequence[str]) -> argparse.Namespace:
     p.add_argument("--allowed-zones", default="eval-internal", help="comma-separated expected Cloud DNS zones")
     p.add_argument("--verifier", default="", help="scripts/verify_ci_pool_project.py, for the IAM check")
     p.add_argument("--report", default="")
+    p.add_argument("--checks", type=_check_list, default=None,
+                   help=f"comma-separated checks to run, or {CHECK_ALL} (default)")
+    p.add_argument("--enforce", type=_enforce_list, default=None,
+                   help=f"comma-separated checks whose findings and failed reads count toward the exit code, "
+                        f"{CHECK_ALL} (default) or {CHECK_NONE}; the rest are written as advisory")
     p.add_argument("--kubectl", default="kubectl")
     p.add_argument("--helm", default="helm")
     p.add_argument("--gcloud", default="gcloud")
@@ -677,6 +1005,7 @@ def main(argv: Sequence[str] = tuple(sys.argv[1:]), runner: Runner = run) -> int
     try:
         code = check.run_all()
     except TimedOut as exc:  # between two checks
+        check.finish_interrupted()
         check.unread.append(f"timed out ({exc}) between checks")
         code = EXIT_MISMATCH if check.findings else EXIT_UNREAD
     # From here on a second SIGTERM must not cut the report short.
@@ -685,12 +1014,15 @@ def main(argv: Sequence[str] = tuple(sys.argv[1:]), runner: Runner = run) -> int
         print(f"MISMATCH {line}")
     for line in check.unread:
         print(f"UNREAD {line}")
+    for line in check.advisory:
+        print(f"ADVISORY {line}")
     for line in check.notes:
         print(f"NOTE {line}")
     if args.report:
         with open(args.report, "w", encoding="utf-8") as fh:
             json.dump({"project": args.project, "exit": code, "findings": check.findings, "unread": check.unread,
-                   "notes": check.notes, "ignored_iam": check.ignored_iam},
+                   "notes": check.notes, "ignored_iam": check.ignored_iam,
+                   **({"advisory": check.advisory} if check.advisory else {})},
                       fh, indent=2)
     return code
 

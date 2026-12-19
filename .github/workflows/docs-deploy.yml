@@ -8,7 +8,7 @@ name: Docs Deploy
 # tab. After that, every push to main republishes.
 #
 # On the upstream `gke-labs/kube-agents` repo, Pages is enabled and the
-# site is live at https://gke-labs.github.io/kube-agents/.
+# site is live at https://kubeagents.dev/.
 #
 # Published installer scripts (`install.sh`, `uninstall.sh`, `upgrade.sh`) are
 # extracted from the numerically highest published pure-numeric GA GitHub
