@@ -1657,12 +1657,60 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-report-credential-any-route",
         "agents/platform/scripts/credential_proxy.py",
-        ("        if task is not None and getattr(task, \"report_only\", False) and not report_credential_permits(self.command, self.path) and not report_vcs_read_permits(task, self.command, self.path) and not findings_read_permits(self.command, self.path):\n",
+        ("        if task is not None and getattr(task, \"report_only\", False) and not report_credential_permits(self.command, self.path) and not report_vcs_read_permits(task, self.command, self.path) and not report_sa_role_watch_permits(task, self.command, self.path) and not findings_read_permits(self.command, self.path):\n",
          "        if False:\n"),
         "test_A3_a_report_credential_reaches_the_audit_report_routes_alone",
         "let a report credential reach every route, since a fleet audit only "
         "ever calls the store -- until its model output calls /v1/exec with "
         "no target to confine it",
+    ),
+    Mutation(
+        "A3-sa-role-watch-switch-ignored",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if not sa_role_watch_routes_on():\n        return False\n    trigger = getattr(task, \"trigger\", None)\n",
+         "    if False:\n        return False\n    trigger = getattr(task, \"trigger\", None)\n"),
+        "test_A3_the_sa_role_watch_reads_admit_that_scripts_report_credential_alone",
+        "serve the reads whatever the switch says, since the claim is checked "
+        "anyway -- until an install with no admission pin on the helpers "
+        "profile lets a repointed entry carry the grant",
+    ),
+    Mutation(
+        "A3-sa-role-watch-any-script",
+        "agents/platform/scripts/credential_proxy.py",
+        ('    if getattr(trigger, "script", "") != SA_ROLE_WATCH_SCRIPT:\n',
+         '    if False:\n'),
+        "test_A3_the_sa_role_watch_reads_admit_that_scripts_report_credential_alone",
+        "let any built-in helper run on the profile use the reads, since every "
+        "helper there is the install's own -- until another script entry on "
+        "the profile reads every IAM policy with the broker's credential",
+    ),
+    Mutation(
+        "A3-sa-role-watch-any-profile",
+        "agents/platform/scripts/credential_proxy.py",
+        ('    if (getattr(task, "profile", None) or "") != SA_ROLE_WATCH_PROFILE:\n        return False\n    return method == "GET"',
+         '    if False:\n        return False\n    return method == "GET"'),
+        "test_A3_the_sa_role_watch_reads_admit_that_scripts_report_credential_alone",
+        "key the reads on the script name alone, since names are unique -- "
+        "until a profile an admin wrote carries a script of that name",
+    ),
+    Mutation(
+        "A3-sa-role-watch-any-project",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        if project not in projects:\n            raise SaRoleWatchProjectRefused(project)\n",
+         "        if False:\n            raise SaRoleWatchProjectRefused(project)\n"),
+        "test_A3_the_sa_role_watch_reads_admit_that_scripts_report_credential_alone",
+        "serve any project the script names, since it only reads -- until the "
+        "route reads the policy of every project the broker's identity can see",
+    ),
+    Mutation(
+        "A3-sa-role-watch-uncut-policy",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        return sa_role_watch_policy_view(policy, emails)\n",
+         "        return policy\n"),
+        "test_A3_the_sa_role_watch_reads_admit_that_scripts_report_credential_alone",
+        "hand the script the whole policy, since it filters by account itself "
+        "-- until every member and condition title of the project reaches a "
+        "task that only needed the install's own accounts",
     ),
     Mutation(
         "A3-report-vcs-read-any-schedule",
@@ -2404,13 +2452,43 @@ MUTATIONS: list[Mutation] = [
         "let a source through when a list can't be read, since the other list "
         "was checked -- the unread list might not have named it",
     ),
+    # No mutation drops `a.projectOK &&` from the source check: the asker
+    # fills the project list only on a successful read, so removing the guard
+    # changes no behaviour and only the source-text assertion would notice.
     Mutation(
-        "A3-project-source-unreadable-project-list-trusted",
-        "a2a/gateway/project_recall.go",
-        ("a.projectOK && slices.Contains(a.project, key)", "slices.Contains(a.project, key)"),
+        "A3-project-list-read-leniently",
+        "a2a/memory/project_query_client.go",
+        ("\treturn parseProjectReposStrict(raw, configuredGitHubHost())\n}", "\tentries, _ := parseRepoStateEntries(raw)\n\treturn entries, nil\n}"),
         "test_A3_project_records_need_a_source_the_asker_can_see",
-        "check the project list's entries without asking whether it was read "
-        "-- the asker's list then speaks for a list that failed to load",
+        "read project_repos with the curator's parser, as the managed list is "
+        "read -- bare names and untyped entries then count as visible, though "
+        "the broker lets the planner read none of them",
+    ),
+    Mutation(
+        "A3-project-list-ignores-type",
+        "a2a/memory/project_query_client.go",
+        ("if repoType != githubRepoType || installHost != githubCanonicalHost {", "if installHost != githubCanonicalHost {"),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "count a project_repos entry whatever its type -- a github.com url "
+        "typed gitlab then counts, though the broker keys it where the "
+        "planner's GitHub read never asks",
+    ),
+    Mutation(
+        "A3-project-list-ignores-install-host",
+        "a2a/memory/project_query_client.go",
+        ("if repoType != githubRepoType || installHost != githubCanonicalHost {", "if repoType != githubRepoType {"),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "count github.com entries on a GitHub Enterprise install, where the "
+        "broker skips every one",
+    ),
+    Mutation(
+        "A3-project-list-github-host-not-mounted",
+        "k8s-operator/internal/controller/project_planner.go",
+        ("\t\t\t\t{Key: gitopsStateGitHubHostKey, Path: gitopsStateGitHubHostKey},\n", ""),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "leave github_host out of the gateway's mount -- the gateway then "
+        "reads every install as github.com and counts github.com entries an "
+        "enterprise install's broker skips",
     ),
     Mutation(
         "A3-project-source-project-list-not-mounted",
@@ -2584,8 +2662,8 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-findings-full-read-stopped-at-the-gate",
         "agents/platform/scripts/credential_proxy.py",
-        (" and not report_vcs_read_permits(task, self.command, self.path) and not findings_read_permits(self.command, self.path):\n",
-         " and not report_vcs_read_permits(task, self.command, self.path):\n"),
+        (" and not report_sa_role_watch_permits(task, self.command, self.path) and not findings_read_permits(self.command, self.path):\n",
+         " and not report_sa_role_watch_permits(task, self.command, self.path):\n"),
         "test_A3_a_builtin_scheduled_run_on_a_listed_profile_reads_the_whole_findings_queue",
         "hold a report credential to the audit-report routes and the listed "
         "version-control reads again -- a built-in scheduled run on a listed "

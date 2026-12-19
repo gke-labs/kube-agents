@@ -90,7 +90,7 @@ changes nothing that outlives the task.
 built on the standard harness. But tools baked into a harness image have to be rebuilt for
 every harness. So `AgentProfile` has a **`tools`** list of OCI images (shipped in #3694; the
 field's doc comment is authoritative): each is mounted read-only at `/opt/tools/<name>` with
-its `bin/` on `PATH` in list order, so one tools image serves every harness, and
+its `bin/` at the end of `PATH` in list order, so one tools image serves every harness, and
 `harness.image` stays the escape hatch. Where image volumes aren't available (Autopilot, or
 Kubernetes below 1.35), tools are staged by an init container. The requirement this spec adds
 for warm pools: the staged copy is read-only to the worker and re-staged whenever the
@@ -441,9 +441,10 @@ leave open:
   no `proxyToken`, except an `unattended` task a trigger started (and a claims-only or
   repository-read one, below): it gets a report credential, a
   `proxyToken` with no cluster that carries the trigger. The broker admits a report credential to
-  the audit-report routes and refuses it on every other route, `/v1/exec` included (#5619). One exception is the seven
-  version-control read verbs, for a schedule the broker's table (`REPORT_VCS_READ_SCHEDULES`) lists on its profile; the table
-  ships empty. The other is the four read routes of the findings queue, for a run of a built-in schedule whose profile is on the broker's read allowlist, which is empty by default ([`platform-as-profile-state-homes.md`](platform-as-profile-state-homes.md), "How the broker holds a read"). The worker sends a report credential only on the audit-report routes, on those read verbs, on those findings routes and on the three proposal write verbs (`publish`, `proposal-create`, `proposal-update`), which the broker refuses for it today, so its other calls
+  the audit-report routes and refuses it on every other route, `/v1/exec` included (#5619). There are three exceptions. The
+  first is the seven version-control read verbs, for a schedule the broker's table (`REPORT_VCS_READ_SCHEDULES`) lists on its
+  profile; the table ships empty. The second is the three `sa-role-watch` reads under `/v1/helpers/sa-role-watch/`, for a
+  built-in run of that script on the `helpers` profile while `CREDENTIAL_PROXY_SA_ROLE_WATCH_ROUTES` is on (#5622). The third is the four read routes of the findings queue, for a run of a built-in schedule whose profile is on the broker's read allowlist, which is empty by default ([`platform-as-profile-state-homes.md`](platform-as-profile-state-homes.md), "How the broker holds a read"). The worker sends a report credential only on the audit-report routes, on those read verbs, on those findings routes and on the three proposal write verbs (`publish`, `proposal-create`, `proposal-update`), which the broker refuses for it today, so its other calls
   go as a task with no `proxyToken`'s do.
   Both verifiers, the broker and the kube-proxy gate also read one more `proxyToken` with no
   cluster, a claims-only credential: `requester` and `interactive`, no permit, trigger or
