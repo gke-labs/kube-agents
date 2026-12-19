@@ -982,13 +982,9 @@ func recordDelivery(st *agentv1alpha1.AgentScheduleStatus, taskID, delivery, rea
 	return made
 }
 
-// agentScheduleDeliveryFailingStreak is how many failed posts in a row, with
-// no post between them, set DeliveryFailing.
-const agentScheduleDeliveryFailingStreak = 2
-
 // trackDeliveryFailing updates DeliveryFailing for a run whose delivery just
 // became final: a post clears it; a failed post sets it once the newest
-// agentScheduleDeliveryFailingStreak pieces of evidence (posted or
+// chatDeliveryFailureStreak pieces of evidence (posted or
 // post_failed, newest first) are all failures, and refreshes its reason.
 // Every other delivery is no evidence and leaves it as it was, so it
 // outlives the runs RecentRuns keeps.
@@ -1007,7 +1003,7 @@ func trackDeliveryFailing(st *agentv1alpha1.AgentScheduleStatus, run *agentv1alp
 					streak++
 				}
 			}
-			st.DeliveryFailing = streak >= agentScheduleDeliveryFailingStreak
+			st.DeliveryFailing = streak >= chatDeliveryFailureStreak
 		}
 		if st.DeliveryFailing {
 			st.DeliveryFailingReason = run.DeliveryReason

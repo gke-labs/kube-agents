@@ -168,7 +168,9 @@ func newChatDeliveryHarness(t *testing.T, schedules ...agentv1alpha1.AgentSchedu
 	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).WithStatusSubresource(agent).Build()
 	recorder := record.NewFakeRecorder(16)
 	r := &PlatformAgentReconciler{Client: cl, APIReader: cl, Scheme: scheme, Recorder: recorder}
-	return &chatDeliveryHarness{t: t, cl: cl, recorder: recorder, p: NewChatDeliveryPoller(r), agent: agent}
+	p := NewChatDeliveryPoller(r)
+	p.ScheduleReconcilerRegistered()
+	return &chatDeliveryHarness{t: t, cl: cl, recorder: recorder, p: p, agent: agent}
 }
 
 func (h *chatDeliveryHarness) condition() *metav1.Condition {
@@ -346,14 +348,15 @@ func TestChatDeliveryAFailureThatAgesOutIsNotARecovery(t *testing.T) {
 	}
 }
 
-// A new poller (an operator restart or a leader change) picks up which
-// schedules were failing from the condition it finds.
+// A new poller (an operator restart or a leader change) reads which schedules
+// are failing from each schedule's status.deliveryFailing, as every poll does.
 func TestChatDeliveryAFreshPollerKeepsAFailingScheduleFailing(t *testing.T) {
 	h := newChatDeliveryHarness(t, chatSchedule("ns", "audit", "", failed, failed))
 	ctx := context.Background()
 	h.p.pollOnce(ctx)
 	h.events()
 	h.p = NewChatDeliveryPoller(h.p.r)
+	h.p.ScheduleReconcilerRegistered()
 	h.setStatus("audit", true, silent, silent, silent, silent, silent, silent, silent, silent, silent, silent)
 	h.p.pollOnce(ctx)
 	if c := h.condition(); c == nil || c.Status != metav1.ConditionFalse {
@@ -464,5 +467,24 @@ func TestChatDeliveryPollerRemovesTheConditionWithSchedulesOff(t *testing.T) {
 	h.p.pollOnce(ctx)
 	if c := h.condition(); c != nil {
 		t.Fatalf("a condition was left with schedules off: %+v", c)
+	}
+}
+
+// main.go skips the AgentSchedule reconciler for reasons the poller can't see
+// itself (the AgentProfile CRD missing, say). Unless main.go says it
+// registered the reconciler, nothing records a delivery, so the condition is
+// removed rather than read from schedules that no longer move.
+func TestChatDeliveryPollerRemovesTheConditionWithoutTheScheduleReconciler(t *testing.T) {
+	h := newChatDeliveryHarness(t, chatSchedule("ns", "audit", "", failed, failed))
+	ctx := context.Background()
+	h.p.pollOnce(ctx)
+	if h.condition() == nil {
+		t.Fatal("no condition with the reconciler registered")
+	}
+	h.events()
+	h.p = NewChatDeliveryPoller(h.p.r)
+	h.p.pollOnce(ctx)
+	if c := h.condition(); c != nil {
+		t.Fatalf("a condition was left with no AgentSchedule reconciler: %+v", c)
 	}
 }

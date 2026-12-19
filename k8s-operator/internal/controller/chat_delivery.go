@@ -209,6 +209,9 @@ type ChatDeliveryPoller struct {
 	r              *PlatformAgentReconciler
 	firstPollDelay time.Duration
 	pollInterval   time.Duration
+	// scheduleReconciler is set by cmd/main.go when it registers the
+	// AgentSchedule reconciler, the only writer of the deliveries this reads.
+	scheduleReconciler bool
 }
 
 // NewChatDeliveryPoller is the poller main.go adds to the manager.
@@ -267,10 +270,17 @@ func (p *ChatDeliveryPoller) pollOnce(ctx context.Context) {
 	}
 }
 
+// ScheduleReconcilerRegistered tells the poller that cmd/main.go registered
+// the AgentSchedule reconciler. Call it before the manager starts. Until it
+// is called the poller removes the condition, since main.go skips that
+// reconciler on gates the poller can't all see (a missing AgentProfile CRD).
+func (p *ChatDeliveryPoller) ScheduleReconcilerRegistered() { p.scheduleReconciler = true }
+
 // schedulesRun reports whether an AgentSchedule reconciler runs to record
-// deliveries: the gates cmd/main.go registers it on.
+// deliveries: main.go registered it, schedules weren't switched off since,
+// and the operator can still read schedules and profiles.
 func (p *ChatDeliveryPoller) schedulesRun() bool {
-	return AgentSchedulesEnabled() && !p.r.schedulesUnreadable && !p.r.agentProfilesUnreadable
+	return p.scheduleReconciler && AgentSchedulesEnabled() && !p.r.schedulesUnreadable && !p.r.agentProfilesUnreadable
 }
 
 func (p *ChatDeliveryPoller) pollAgent(ctx context.Context, agent *agentv1alpha1.PlatformAgent) error {

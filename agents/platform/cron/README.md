@@ -1023,7 +1023,7 @@ design is in
 [`docs/designs/cron-report-relay.md`](../../../docs/designs/cron-report-relay.md)
 under "Detecting a broken leg". It reads the reports Hermes schedules; for an
 `AgentSchedule`, the PlatformAgent's `ChatDeliveryHealthy` condition does the
-same (#5622).
+same.
 
 `test_every_watchdog_declares_all_delivery` in
 `../skills/fleet-audit/scripts/test_audit_report.py` enforces this, and carries

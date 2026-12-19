@@ -449,7 +449,10 @@ func main() {
 	// The ChatDeliveryHealthy condition, from each agent's AgentSchedules'
 	// report deliveries, on the leader; see
 	// internal/controller/chat_delivery.go.
-	if err := mgr.Add(controller.NewChatDeliveryPoller(reconciler)); err != nil {
+	// main.go tells it below whether the AgentSchedule reconciler, the
+	// writer of the deliveries it reads, was registered.
+	chatDeliveryPoller := controller.NewChatDeliveryPoller(reconciler)
+	if err := mgr.Add(chatDeliveryPoller); err != nil {
 		setupLog.Error(err, "Failed to add the chat delivery poller to the manager")
 		os.Exit(1)
 	}
@@ -539,6 +542,7 @@ func main() {
 				setupLog.Error(err, "Failed to create controller", "controller", "agentschedule")
 				os.Exit(1)
 			}
+			chatDeliveryPoller.ScheduleReconcilerRegistered()
 		case meta.IsNoMatchError(schedMapErr):
 			setupLog.Info("AgentSchedule CRD is not installed on cluster; skipping the AgentSchedule controller. Restart the operator after installing the CRD to enable it.")
 		default:
