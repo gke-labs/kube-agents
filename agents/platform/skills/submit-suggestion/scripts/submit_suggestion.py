@@ -95,6 +95,10 @@ KUBECTL = "kubectl"
 WORKLOAD_READ_TIMEOUT_SECONDS = 30
 KUBECTL_TIMEOUT_SECONDS = 40
 NOT_THE_SOURCE_REPOSITORY = "NOT_THE_SOURCE_REPOSITORY"
+# `prepare --no-workload`: the change is for no existing workload (a new file,
+# a new application), so there is no live object to read a source from.
+NO_WORKLOAD_FLAG = "--no-workload"
+WORKLOAD_NOT_NAMED = "WORKLOAD_NOT_NAMED"
 
 
 def _short_branch(branch: str) -> str:
@@ -294,6 +298,36 @@ def refuse_another_managed_repository(repo: str, args) -> None:
         f"nothing was prepared. The change belongs in {source_name}: do not open it on {repo} or "
         f"on any other repository. {vcs_client.STOP}",
         code=NOT_THE_SOURCE_REPOSITORY,
+    )
+
+
+def refuse_an_unnamed_workload(args) -> None:
+    """Refuse `prepare` on an install with more than one managed repository when it names no workload.
+
+    With one managed repository there is no other one to prepare on, and the
+    call is prepared as before. With more, the call says what the change is
+    for: `--workload`, which `refuse_another_managed_repository` checks, or
+    `--no-workload`. A managed list that cannot be read is handled as that
+    check handles it: logged as not checked, not refused.
+    """
+    if getattr(args, "workload", None) is not None or getattr(args, "no_workload", False):
+        return
+    try:
+        managed = gitops_workspace.get_managed_repos()
+    except Exception as err:  # noqa: BLE001 - as the --workload check: not checked, not refused
+        log(
+            f"The managed list could not be read ({' '.join(str(err).split())}), so whether this "
+            f"call needs --workload or {NO_WORKLOAD_FLAG} was not checked."
+        )
+        return
+    if len(managed) <= 1:
+        return
+    raise vcs_client.VcsError(
+        f"{WORKLOAD_NOT_NAMED}: this install manages more than one repository, so prepare needs "
+        f"to know what the change is for. Nothing was prepared. Run it again with --workload "
+        f"{WORKLOAD_FORM} when the change is for an existing workload, or with {NO_WORKLOAD_FLAG} "
+        "when it is not (a new file, a new application).",
+        code=WORKLOAD_NOT_NAMED,
     )
 
 
@@ -667,6 +701,7 @@ def handle_prepare(args) -> int:
     # suggestion to whichever one `resolve_repo` happens to answer with.
     repo = args.repo or gitops_workspace.resolve_repo()
     repo = validate_repo(repo)
+    refuse_an_unnamed_workload(args)
     refuse_another_managed_repository(repo, args)
     refuse_an_explain_only_install(repo)
 
@@ -1375,10 +1410,17 @@ def build_parser() -> argparse.ArgumentParser:
     )
     prepare.add_argument("--branch", required=True, help="Branch to work on")
     prepare.add_argument("--repo", default=None, help="Target repository as owner/name")
-    prepare.add_argument(
+    # One of the two on an install with more than one managed repository
+    # (`refuse_an_unnamed_workload`), and never both.
+    change_is_for = prepare.add_mutually_exclusive_group()
+    change_is_for.add_argument(
         "--workload", default=None,
         help=f"The existing workload the change is for, as {WORKLOAD_FORM}; refused when it "
              "is delivered from another managed repository than --repo",
+    )
+    change_is_for.add_argument(
+        NO_WORKLOAD_FLAG, action="store_true",
+        help="The change is for no existing workload (a new file, a new application)",
     )
     prepare.add_argument("--kubeconfig", default=None, help="With --workload: the kubeconfig of its cluster")
     prepare.add_argument("--context", default=None, help="With --workload: the kubeconfig context of its cluster")

@@ -86,7 +86,7 @@ for declarations of the four forms:
 
 ```bash
 python3 "$HERMES_HOME"/skills/submit-suggestion/scripts/submit_suggestion.py prepare \
-  --repo "<owner>/<repo>" --branch "platform-agent/helm-<chart>-<cluster>"
+  --repo "<owner>/<repo>" --branch "platform-agent/helm-<chart>-<cluster>" --no-workload
 grep -rlE "^kind: (Application|ApplicationSet)$" <workspace>
 grep -rlE "^apiVersion: (helm|source|kustomize)\.toolkit\.fluxcd\.io/" <workspace>
 grep -rlE "^kind: (RootSync|RepoSync)$" <workspace>

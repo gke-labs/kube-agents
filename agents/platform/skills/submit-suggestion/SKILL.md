@@ -109,7 +109,10 @@ In a multi-repository environment, pass `--repo "<owner>/<repo>"` for the reposi
 Pass `--workload` whenever the change is for an existing workload (for example
 `--workload "Deployment/payments/checkout-gateway"`), with `--kubeconfig <file>`
 or `--context <name>` for its cluster when your shell's default is another one.
-Leave it out only when the change is for no existing workload. `prepare` reads
+When the change is for no existing workload (a new file, a new application),
+pass `--no-workload` instead. With more than one managed repository, `prepare`
+refuses a call with neither (`WORKLOAD_NOT_NAMED`): run it again with the one
+that applies. `prepare` reads
 the workload's `configsync.gke.io/git-context` annotation and refuses with
 `NOT_THE_SOURCE_REPOSITORY` when it names a managed repository other than
 `--repo`. That refusal ends with a `Stop now` line, as does the
