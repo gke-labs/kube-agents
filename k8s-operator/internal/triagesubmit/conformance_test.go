@@ -20,6 +20,7 @@ import (
 	"go/token"
 	"reflect"
 	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -62,6 +63,30 @@ func libJSONTags(t *testing.T, f *ast.File, name string) map[string]string {
 		t.Fatalf("lib has no struct %s", name)
 	}
 	return tags
+}
+
+// libIntConst returns integer constant name in f.
+func libIntConst(t *testing.T, f *ast.File, name string) int {
+	t.Helper()
+	v := -1
+	ast.Inspect(f, func(n ast.Node) bool {
+		vs, ok := n.(*ast.ValueSpec)
+		if !ok {
+			return true
+		}
+		for i, id := range vs.Names {
+			if id.Name == name && i < len(vs.Values) {
+				if bl, ok := vs.Values[i].(*ast.BasicLit); ok && bl.Kind == token.INT {
+					v, _ = strconv.Atoi(bl.Value)
+				}
+			}
+		}
+		return true
+	})
+	if v < 0 {
+		t.Fatalf("lib has no integer constant %s", name)
+	}
+	return v
 }
 
 func libConst(t *testing.T, f *ast.File, name string) string {
@@ -139,5 +164,29 @@ func TestTheSubjectsAreTheGatewaysSubjects(t *testing.T) {
 	rp := libConst(t, f, "TriggerReplySubjectPrefix")
 	if got, want := replySubject("event-watcher", "x1"), rp+"event-watcher.x1"; got != want {
 		t.Errorf("reply subject %q, lib's %q", got, want)
+	}
+}
+
+func TestTheCopiedLimitsAreTheGatewaysLimits(t *testing.T) {
+	ts := parseLib(t, "trigger_submit.go")
+	pl := parseLib(t, "payload.go")
+	for _, c := range []struct {
+		name string
+		lib  int
+		here int
+	}{
+		{"TriggerSubmitPromptMaxLen", libIntConst(t, ts, "TriggerSubmitPromptMaxLen"), promptMaxChars},
+		{"scheduleDeliveryTargetMaxLen", libIntConst(t, ts, "scheduleDeliveryTargetMaxLen"), threadTargetMaxLen},
+		{"TaskParametersMax", libIntConst(t, pl, "TaskParametersMax"), paramsMax},
+	} {
+		if c.lib != c.here {
+			t.Errorf("%s: lib %d, here %d", c.name, c.lib, c.here)
+		}
+	}
+	// The value pattern's length bound: one leading character plus {0,N-1}.
+	max := libIntConst(t, pl, "TaskParameterValueMaxLen")
+	long := "a" + strings.Repeat("b", max-1)
+	if !paramValue.MatchString(long) || paramValue.MatchString(long+"b") {
+		t.Errorf("paramValue does not bound values at lib's %d characters", max)
 	}
 }

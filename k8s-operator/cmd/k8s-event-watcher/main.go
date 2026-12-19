@@ -1333,6 +1333,9 @@ func (d *dispatcher) Dispatch(ctx context.Context, ev TriageEvent) {
 		if ans.Decision == triagesubmit.DecisionAllow && ans.SessionID != sid && opened {
 			d.dedup.BindSession(ev.Key, ev.Message, ans.SessionID)
 			sid = ans.SessionID
+			// The pending row's triage is already counted; this session
+			// started none.
+			opened = false
 		}
 		// The gate's folded, filtered and suppressed are /inject's statuses
 		// and take their branches below; an allow takes the delivered tail,
