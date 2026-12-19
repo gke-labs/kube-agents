@@ -201,7 +201,8 @@ by construction. Three interceptors run on each turn, ahead of the routing above
   **Stopping the cards (gke-labs#3263).** The front door's turn often ends
   seconds after it files a kanban card, and the card is not a task the gateway holds. With
   `A2A_CARD_STOP=true` (off by default; the operator renders it from its own environment), a
-  `stop` that names no task also sends the default addressee a card-stop control: a task of
+  `stop` that names no task also sends the platform bridge (`platform`, or the default addressee
+  when not on the session route) a card-stop control: a task of
   its own whose message is the `cardStop` data part alone (spec-a2a-payloads, "Card work
   after the task ends"). The bridge has session-kv archive every open card in the
   conversation and the cards they spawned, and answers with what it stopped. The gateway
@@ -222,9 +223,9 @@ by construction. Three interceptors run on each turn, ahead of the routing above
   too, so it is not sent, and the room gets "⚠️ cards filed since the last stop weren't
   stopped, because a newer question is running; say stop again to stop them". It is not sent
   either when the card stop was turned off meanwhile (a restart with `A2A_CARD_STOP` off:
-  "… because stopping cards from chat has been turned off") or the conversation moved to a
-  session worker (`/session`, or a `delegate` re-home: "… because this conversation now goes
-  to a session worker"). The control
+  "… because stopping cards from chat has been turned off") or the conversation moved off a
+  route that reaches the platform bridge ("… because this conversation now goes to a session
+  worker"). The control
   posts "🛑 stopping this conversation's cards…" and
   edits it into the answer: "🛑 stopped N cards: <title>, …" naming at most five, then
   "and K more", and clauses for what the stop could not promise (cards already finished,
@@ -241,7 +242,7 @@ by construction. Three interceptors run on each turn, ahead of the routing above
   no terminal inside `A2A_CARD_STOP_TIMEOUT` (75s, above the bridge's worst case of about
   60s) gets "⚠️ couldn't confirm that this conversation's cards stopped; if the agent filed a card for it, it may still be working", never a success. On an armed install the card notice ("stopping a card
   from chat isn't supported yet") is used only where no control is sent: a conversation whose
-  tasks go to a session worker (the session route, or after `delegate`). Past the timeout the gateway also cancels the
+  tasks go to a non-default addressee that is not session-routed. Past the timeout the gateway also cancels the
   control. Each control's end is one log line, `card stop ended`, with the terminal's
   `state`, its `reason` token and an `outcome`: `answered`, `no-result` (completed with no
   part), `not-stopped` (rejected, failed or canceled; `rejected` with `no-text-parts` is a
@@ -255,8 +256,10 @@ by construction. Three interceptors run on each turn, ahead of the routing above
   this door doesn't report how it went". The console renders answers off TASKS, so the
   page may show the bridge's own text for the control beside the gateway's reply. The control is never the conversation's active task
   and never in its task history: the next message is an ordinary turn, and a status ask
-  does not report on it. It is not sent on the session route, to a `delegate` session, for
-  a top-level DM `stop`, or for a program's cancel that names a task.
+  does not report on it. It is sent on session-routed conversations as well (to the platform
+  bridge, for any cards filed under the conversation's context), and is not sent for
+  a top-level DM `stop`, for a program's cancel that names a task, or on a non-session-routed
+  non-default addressee.
 
 - **Delegate.** A prefix, not a phrase, and recognized only when no live task
   serializes the conversation; its own section below.
