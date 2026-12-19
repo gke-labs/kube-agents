@@ -1323,6 +1323,7 @@
 # which made the dispatcher the default.
 ./tasks/cluster-profile-names-the-oom-kill/task.yaml
 
+
 # The profile role's `capabilities` verb (#6670): a top task asks the
 # `cluster` profile for the install's write mode, and the persona reads it
 # from the broker with `capabilities`. Graded on the broker's request counter,

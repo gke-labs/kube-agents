@@ -109,6 +109,13 @@ func TestTheTsePersonaStatesItsRedLines(t *testing.T) {
 			t.Errorf("instructions.md no longer says %s (%q)", what, phrase)
 		}
 	}
+	// tse publishes nothing, so it offers nothing to confirm: the confirm
+	// marker (#4429) is the cluster persona's, whose fix a confirm publishes.
+	for _, marker := range []string{"[confirm:", "Offer the change you did not publish"} {
+		if strings.Contains(text, marker) {
+			t.Errorf("instructions.md carries the confirm offer (%q), but tse opens no pull request to confirm", marker)
+		}
+	}
 	norm := tseNormalizeMarkdown(text)
 	for what, pinned := range map[string]string{
 		"the confirm-the-target block":  tseConfirmTargetBlock,

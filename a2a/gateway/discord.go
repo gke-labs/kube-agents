@@ -250,6 +250,17 @@ func (d *DiscordAdapter) Post(conversation, text string) (string, error) {
 	return msg.ID, nil
 }
 
+// PostConfirm posts the summary message for c (ConfirmPoster): Discord
+// draws no button, so it is a plain post of the whole summary, escaped,
+// with the line that says to type "confirm" (confirmTypedText), the one
+// confirm Discord reads (typedConfirm). Its id is kept for the edit that
+// closes it.
+func (d *DiscordAdapter) PostConfirm(conversation string, c ConfirmControl) (string, error) {
+	return d.Post(conversation, confirmTypedText(c.Summary))
+}
+
+var _ ConfirmPoster = (*DiscordAdapter)(nil)
+
 func (d *DiscordAdapter) Edit(conversation, messageID, text string) error {
 	channel := channelFromConversation(conversation)
 	if channel == "" {

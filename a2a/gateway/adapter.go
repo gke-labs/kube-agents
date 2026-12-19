@@ -190,6 +190,16 @@ type InboundMessage struct {
 	// name, so nothing is addressed to a name that is not a user's; empty
 	// on a typed message, and on every backend but Google Chat.
 	Viewer string
+	// OfferID names the offer a confirm (IntentConfirm) approves: the id
+	// the gateway minted when a task's reply offered a change
+	// (ConfirmOffer, confirm_offer.go). A confirm is admitted only when it
+	// names the conversation's live offer and its presser is a requester
+	// of the thread (admitConfirm). Set by a press of the Confirm control on
+	// Slack, Google Chat and Teams, by a typed "confirm" on Discord
+	// (confirm_control.go), and by the inject door's confirm
+	// (injectRequest.OfferID); empty on every other message, and on the
+	// console's confirm frame, which is not held to an offer.
+	OfferID string
 
 	// capRetry is set by the gateway, never an adapter: the id of one try
 	// of a session-cap waiter (session_cap_queue.go), the parked turn
@@ -199,6 +209,12 @@ type InboundMessage struct {
 	// inbound when they first arrived.
 	capRetry  uint64
 	capReplay bool
+	// confirmOffer is set by the gateway, never an adapter: the id of the
+	// offer admitConfirm admitted this confirm against, for routeTurn to
+	// spend just before the turn's task is submitted (spendOffer). Its
+	// turn's kind comes from the offer, never from its words: a text
+	// command read after admission (the Delegate wording) is skipped.
+	confirmOffer string
 }
 
 // IntentCancel stops the conversation's running
@@ -217,7 +233,10 @@ const IntentCancel = "cancel"
 // so a reply that merely says "yes, do it" gets an answer, not a change.
 // The console sends it as a frame on chat.console.<token>.confirm, a
 // subject only the human console user may publish on, and the inject door as
-// intent "confirm"; no chat backend has a confirm button yet. A confirm
+// intent "confirm"; no chat backend has a confirm button yet. Every confirm
+// but the console's frame must name the offer it approves
+// (InboundMessage.OfferID): the conversation's live offer, pressed by a
+// requester of the thread, once (admitConfirm, confirm_offer.go). A confirm
 // while a task runs is refused rather than steered, since a steer cannot
 // change what the running task was granted.
 const IntentConfirm = "confirm"
@@ -872,6 +891,13 @@ type ConversationState struct {
 	// bridge's api executor names its Hermes session after it), so a caller
 	// can find that state without a turn.
 	ContextID string
+	// OfferID is the id of the conversation's live confirm offer
+	// (SessionRecord.Offer): "" when there is none, the newest has been
+	// used or has expired, or its summary was never posted
+	// (ConfirmOffer.SummaryPosted), so no confirm of it would be
+	// admitted. Only the inject door's read route carries it, for an eval's
+	// confirm to name (injectRequest.OfferID).
+	OfferID string
 	// TaskID is the task this read describes: the one the caller named,
 	// else the record's active task. Active is whether the record holds
 	// that task as its active one; SubmittedAt and the active-task fields

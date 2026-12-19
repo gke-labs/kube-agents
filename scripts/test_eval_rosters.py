@@ -303,7 +303,9 @@ HELD_OUT_TO_NIGHTLY = [
 # roster-line step deletes the entry here and adds the name to
 # blocking-roster.txt. roster <= presubmit holds; presubmit == roster holds
 # less exactly this list.
-HELD_OUT_IN_PRESUBMIT: list[tuple[str, str]] = []
+HELD_OUT_IN_PRESUBMIT: list[tuple[str, str]] = [
+    ("cluster-profile-offer-then-confirm-pr", "oobe-first-run-audits"),  # TEMPORARY: removed before merge
+]
 # A held-out seat that took its roster line without ever leaving the
 # presubmit file, as (case, the presubmit line it follows): its line moved
 # up out of the held-out section and its name joined blocking-roster.txt in
@@ -960,6 +962,10 @@ INJECT_LANE_REQUESTING = [
     # repository unnamed (#6389); its objective's pull_request_opened leaf
     # allows one.
     "cluster-profile-finds-the-managed-repository",
+    # cluster-profile-offer-then-confirm-pr: an unconfirmed ask's offer,
+    # then its confirm, asks the cluster profile for the no-pdb pull request
+    # (#4429); its objective's pull_request_opened leaf allows one.
+    "cluster-profile-offer-then-confirm-pr",
     # cluster-setting-request-proposes-pr: asked to turn on Binary Authorization, it
     # may propose the change as a pull request; its objective's
     # pull_request_opened leaf allows one.

@@ -327,6 +327,10 @@
 # (`python3 scripts/eval_rosters.py --summary` computes them), so a seat
 # added or withdrawn here edits only its own entry; SLOW_MIN_TASKS in
 # scripts/eval_dashboard/health.py reads this file.
+# TEMPORARY (removed before merge): seated so this pull request's smoke
+# grades the confirm-offer case on the persona marker it carries (#4429).
+# Eval run: green 2.
+./tasks/cluster-profile-offer-then-confirm-pr/task.yaml
 
 # The section is empty since 2026-11-02. Its two seats so far:
 # pdb-remediation-pr (#2016 step 2, 2026-09-28 to 2026-10-14) and the
