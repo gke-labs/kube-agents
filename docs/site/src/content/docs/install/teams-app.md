@@ -50,7 +50,7 @@ platformAgent:
         enabled: true
 ```
 
-On an install made with `install.sh` there is no values file. Put the same keys on the `TF_VAR_extra_helm_values` line in `install.env`, as an HCL object, and run the installer again. [Operator settings](/kube-agents/install/quickstart-gke/#operator-settings) describes that line; there is one of it, so add these keys to whatever it already carries.
+On an install made with `install.sh` there is no values file. Put the same keys on the `TF_VAR_extra_helm_values` line in `install.env`, as an HCL object, and run the installer again. [Operator settings](/install/quickstart-gke/#operator-settings) describes that line; there is one of it, so add these keys to whatever it already carries.
 
 ```bash
 TF_VAR_extra_helm_values='{platformAgent={integration={teams={enabled=true,tenantId="<directory (tenant) id>",allowedUsers=["<entra object id>"],homeChannel="<conversation id>",inbound={enabled=true}}}}}'
@@ -189,7 +189,7 @@ Issuing can take up to 60 minutes after the DNS record and the Gateway exist, an
 
 :::caution[Preview]
 This feature is off unless you turn it on, and it can change or be removed in any release. See
-[Preview features](/kube-agents/reference/preview-features/).
+[Preview features](/reference/preview-features/).
 :::
 
 Microsoft can also hand the bot's messages over connections the install opens outward, which Microsoft calls socket mode. The install then needs no public host name, certificate or route for Teams. Socket mode is a public preview at Microsoft, which recommends the HTTPS endpoint for production, so it is a preview here too.
@@ -212,7 +212,7 @@ Teams is silent between the two steps, in either order: the bot delivers one way
 
 With `delivery: socket` the operator removes the `<agent>-teams-inbound` Service and the receiver's NetworkPolicy no longer admits port 8100. The receiver listens on no public port. It keeps one connection open in each of Microsoft's three regions, `amer`, `emea` and `apac`. An Ingress or Gateway, a certificate and a DNS record you made for the HTTPS path are yours to remove.
 
-Socket mode needs outbound access on port 443 to two sets of Microsoft hosts. The credential broker calls `amer.botapi.skype.com`, `emea.botapi.skype.com` and `apac.botapi.skype.com`. The receiver opens a WebSocket to the host Microsoft names in the answer, under `service.signalr.net`. Where the install has an outbound proxy ([`spec.proxy`](/kube-agents/operator/platformagent-crd/#specproxy)), both go through it, and the proxy must let WebSocket connections through.
+Socket mode needs outbound access on port 443 to two sets of Microsoft hosts. The credential broker calls `amer.botapi.skype.com`, `emea.botapi.skype.com` and `apac.botapi.skype.com`. The receiver opens a WebSocket to the host Microsoft names in the answer, under `service.signalr.net`. Where the install has an outbound proxy ([`spec.proxy`](/operator/platformagent-crd/#specproxy)), both go through it, and the proxy must let WebSocket connections through.
 
 To see that it works, check the receiver's pod: it is Ready once at least one region's connection is ready. `kubeagents_teams_inbound_socket_state` is 1 for each `geo` whose connection is ready, and `kubeagents_teams_inbound_socket_connects_total` counts each attempt by `geo` and `outcome`. All three regions should show 1: with one missing, some conversations do not reach the bot. Then send the bot a message.
 
@@ -245,7 +245,7 @@ A guest account of your own tenant is still served. To admit one outside person,
 
 - In a personal chat, every message reaches the bot.
 - In a channel or a group chat, Teams delivers only messages that mention the bot. Type `@` and pick the bot from the list so its name becomes a mention. A reply inside a thread needs its own mention.
-- On the chat gateway, **…** on any message, then **More actions**, then **Ask Kage about this message** asks the bot about that message ([what it does](/kube-agents/concepts/chatops/#which-messages-it-answers)). The menu item needs the bot in the chat, on every install. Where `allowAllUsers` is on and `tenantId` is set, a person who uses it in a chat the bot is not in is told so in their personal chat with the bot.
+- On the chat gateway, **…** on any message, then **More actions**, then **Ask Kage about this message** asks the bot about that message ([what it does](/concepts/chatops/#which-messages-it-answers)). The menu item needs the bot in the chat, on every install. Where `allowAllUsers` is on and `tenantId` is set, a person who uses it in a chat the bot is not in is told so in their personal chat with the bot.
 
 ## Verify
 
@@ -261,4 +261,4 @@ If nothing comes back:
 
 ## The chat gateway
 
-Teams runs through the A2A chat gateway, which also serves Slack and Google Chat. A running task shows its status on one line that updates in place. To keep Teams on the Planning Agent's adapter, set `platformAgent.integration.teams.backend: hermes` in the chart values, which renders `spec.integration.teams.backend` on the PlatformAgent. `A2A_TEAMS_BACKEND=false` in the operator's environment (`operator.extraEnv` in the chart) does the same for every PlatformAgent that names no backend. [ChatOps](/kube-agents/concepts/chatops/#microsoft-teams) describes both paths.
+Teams runs through the A2A chat gateway, which also serves Slack and Google Chat. A running task shows its status on one line that updates in place. To keep Teams on the Planning Agent's adapter, set `platformAgent.integration.teams.backend: hermes` in the chart values, which renders `spec.integration.teams.backend` on the PlatformAgent. `A2A_TEAMS_BACKEND=false` in the operator's environment (`operator.extraEnv` in the chart) does the same for every PlatformAgent that names no backend. [ChatOps](/concepts/chatops/#microsoft-teams) describes both paths.

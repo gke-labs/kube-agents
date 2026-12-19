@@ -11,7 +11,7 @@ In accordance with our platform invariants, Kube-Agents proposes GitOps changes 
 
 ## Architecture & Credential Isolation
 
-Gitea uses access tokens stored in a Kubernetes Secret rather than the GitHub App installation token minter. To enforce [credential isolation](/kube-agents/reference/credential-isolation/), the Secret is mounted exclusively into the `envoy-credential-proxy` container of the `<agent-name>-credential-proxy` Deployment at `/var/run/kube-agents/forge-credentials/<forge-name>/token`, and the operator renders the forge configuration (`VCS_FORGES_CONFIG`) at `/etc/credential-proxy/vcs-forges.json`:
+Gitea uses access tokens stored in a Kubernetes Secret rather than the GitHub App installation token minter. To enforce [credential isolation](/reference/credential-isolation/), the Secret is mounted exclusively into the `envoy-credential-proxy` container of the `<agent-name>-credential-proxy` Deployment at `/var/run/kube-agents/forge-credentials/<forge-name>/token`, and the operator renders the forge configuration (`VCS_FORGES_CONFIG`) at `/etc/credential-proxy/vcs-forges.json`:
 
 ```text
 Platform Agent Sandbox (No Tokens)

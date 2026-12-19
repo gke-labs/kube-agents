@@ -5,9 +5,9 @@ description: How chat messages, cron ticks, and cluster state flow through kube-
 
 import { Aside } from "@astrojs/starlight/components";
 
-Ingress paths converge on the agent pod: user chat, scheduled cron, and the operator itself. Chat enters through the **A2A gateway** and a message bus ([the quick start](/kube-agents/install/quickstart-gke/#verify-the-a2a-stack)), and a `hermes-bridge` container in the agent pod turns each bus task into an agent turn.
+Ingress paths converge on the agent pod: user chat, scheduled cron, and the operator itself. Chat enters through the **A2A gateway** and a message bus ([the quick start](/install/quickstart-gke/#verify-the-a2a-stack)), and a `hermes-bridge` container in the agent pod turns each bus task into an agent turn.
 
-Inside the pod, one Hermes gateway hosts co-located profiles: the **Planning Agent** (the `default` profile — the conversational front door and the only chat ingress), the **Platform Agent** (the `platform` profile — the privileged specialist that does the infrastructure work), and read-only per-cluster **[Cluster Agents](/kube-agents/concepts/cluster-agents/)** (`cluster-*` profiles the Platform Agent scaffolds, one per managed GKE cluster). They coordinate through a shared kanban board: the Planning Agent files a card, the gateway's dispatcher spawns the assigned specialist as a worker, and the completion is relayed back into the originating chat thread.
+Inside the pod, one Hermes gateway hosts co-located profiles: the **Planning Agent** (the `default` profile — the conversational front door and the only chat ingress), the **Platform Agent** (the `platform` profile — the privileged specialist that does the infrastructure work), and read-only per-cluster **[Cluster Agents](/concepts/cluster-agents/)** (`cluster-*` profiles the Platform Agent scaffolds, one per managed GKE cluster). They coordinate through a shared kanban board: the Planning Agent files a card, the gateway's dispatcher spawns the assigned specialist as a worker, and the completion is relayed back into the originating chat thread.
 
 ## Component map
 
@@ -51,6 +51,7 @@ flowchart TB
     subgraph Ingress
         GC[Google Chat]
         SL[Slack]
+        TM[Microsoft Teams]
         CR[cron jobs.json<br/>gateway ticker]
     end
 
@@ -84,6 +85,7 @@ flowchart TB
 
     GC -->|Pub/Sub subscription| GW
     SL -->|Socket Mode / bot token| GW
+    TM -->|inbound receiver / broker queue| GW
     GW -->|task| BUS
     AC -.->|authenticates clients| BUS
     VF -.->|checks each task| BUS
@@ -115,11 +117,12 @@ flowchart TB
     Pod -.->|OTel spans| OTEL
     GW -.->|reply / relayed progress| GC
     GW -.->|reply / relayed progress| SL
+    GW -.->|reply / relayed progress| TM
 ```
 
 </details>
 
-The gateway holds Google Chat and Slack, either or both. [Deployment topology](#deployment-topology) lists the pods.
+The gateway holds each chat interface you enable: Google Chat, Slack and Microsoft Teams. Teams moves off the gateway if you set `spec.integration.teams.backend` to `hermes`. [Deployment topology](#deployment-topology) lists the pods.
 
 ## The request flows
 
@@ -127,24 +130,29 @@ The gateway holds Google Chat and Slack, either or both. [Deployment topology](#
 
 <Aside type="note">
   Google Chat is fully wired and end-to-end tested. Slack is opt-in via the
-  installer's chat menu; see [ChatOps](/kube-agents/concepts/chatops/).
+  installer's chat menu; see [ChatOps](/concepts/chatops/).
+  Microsoft Teams follows this flow while the A2A gateway serves it; see
+  [ChatOps → Microsoft Teams](/concepts/chatops/#microsoft-teams). A
+  message typed in Teams arrives only with
+  `spec.integration.teams.inbound.enabled`; see [Microsoft Teams app
+  setup](/install/teams-app/).
 </Aside>
 
-1. A user posts in a Google Chat space (or DMs the Slack app).
-2. Google Chat publishes the event to a Pub/Sub topic; Slack routes via Socket Mode. The install's [`chat-pubsub` module](https://github.com/gke-labs/kube-agents/tree/main/terraform/modules/chat-pubsub) sets up the topic and subscription.
-3. The **A2A gateway** consumes the event, posts a status line in the thread (on Google Chat; on Slack the Working… status and the reaction stand in for it), and publishes the message as a task on the bus. The `hermes-bridge` container in the agent pod takes the task and runs it as a turn on the agent's API server, under the **Planning Agent** (the pod's `default` Hermes profile). [How a chat question is answered](/kube-agents/concepts/chatops/#how-a-chat-question-is-answered) walks through each hop.
+1. A user posts in a Google Chat space, DMs the Slack app, or writes to the app in Microsoft Teams.
+2. Google Chat publishes the event to a Pub/Sub topic; Slack routes via Socket Mode. The install's [`chat-pubsub` module](https://github.com/gke-labs/kube-agents/tree/main/terraform/modules/chat-pubsub) sets up the topic and subscription. A Microsoft Teams message goes to the install's inbound receiver, the `<name>-teams-inbound` pod. The receiver checks it and puts it on the credential broker's Teams queue.
+3. The **A2A gateway** consumes the event; a Microsoft Teams event it reads from the broker's queue. It posts a status line in the thread (on Google Chat and Microsoft Teams; on Slack the Working… status and the reaction stand in for it), and publishes the message as a task on the bus. The `hermes-bridge` container in the agent pod takes the task and runs it as a turn on the agent's API server, under the **Planning Agent** (the pod's `default` Hermes profile). [How a chat question is answered](/concepts/chatops/#how-a-chat-question-is-answered) walks through each hop.
 4. The Planning Agent holds no infrastructure tools. It reads available specialists from its injected roster (`CAPABILITIES.md`) and files a kanban card (`kanban_create`) auto-subscribed to the originating chat session. Scope questions (which GCP projects are watched, where the host cluster runs) get a direct reply without a card.
-5. The kanban dispatcher spawns the **Platform Agent** (`hermes -p platform chat -q "work kanban task <id>"`) with its prompt (`SOUL.md`), card body, and tools. Cluster reads go through the `gke` MCP server; infra changes route through `submit-suggestion` (flow 3) rather than `kubectl`. Single-cluster runtime work delegates via a nested card to that cluster's read-only [Cluster Agent](/kube-agents/concepts/cluster-agents/).
-6. The worker's `kanban_complete` posts its `result` directly into the Chat thread via the A2A gateway, along with staged progress notes, keeping answers verbatim. Console links follow `agents/platform/docs/gcp-console-links.md`.
+5. The kanban dispatcher spawns the **Platform Agent** (`hermes -p platform chat -q "work kanban task <id>"`) with its prompt (`SOUL.md`), card body, and tools. Cluster reads go through the `gke` MCP server; infra changes route through `submit-suggestion` (flow 3) rather than `kubectl`. Single-cluster runtime work delegates via a nested card to that cluster's read-only [Cluster Agent](/concepts/cluster-agents/).
+6. The worker's `kanban_complete` posts its `result` directly into the Chat thread via the A2A gateway, along with staged progress notes, keeping answers verbatim. On Microsoft Teams the gateway sends each post through the credential broker, which holds the bot's credentials. Console links follow `agents/platform/docs/gcp-console-links.md`.
 
 ### 2. Cron tick → autonomous run
 
-1. The Planning Agent profile's gateway — the only ticking one, since cron ticking belongs to a running gateway — evaluates its own `jobs.json` on schedule. Its `profile-cron-tick` job runs `hermes cron tick` against every named profile with work due, once a minute, which is what makes the Platform Agent's own roster live (see [What fires the schedule](/kube-agents/concepts/autonomous-watchdogs/#what-fires-the-schedule)).
+1. The Planning Agent profile's gateway — the only ticking one, since cron ticking belongs to a running gateway — evaluates its own `jobs.json` on schedule. Its `profile-cron-tick` job runs `hermes cron tick` against every named profile with work due, once a minute, which is what makes the Platform Agent's own roster live (see [What fires the schedule](/concepts/autonomous-watchdogs/#what-fires-the-schedule)).
 2. The governance watchdogs live on that roster, `agents/platform/cron/jobs.json`. A due one runs in its own process with the Platform Agent's persona and toolsets and its own `skills` and `max_turns` — no kanban card involved. The prompt is usually "read `governance/<sop>.md` in your profile home and execute"; the path is relative to the profile home, where `profile_scaffold.py` overlays the baked `/opt/platform-template/governance/` directory.
 3. The agent reads the SOP, executes the diagnostic queries, produces findings.
 4. The ten fleet audits hand their findings to the `fleet-audit` skill, which renders and maintains one GitHub **issue** per audit stream — the ledger; the upgrade retrospective also keeps its report on the shell sandbox's volume, its record where no repository is linked — and promotes findings with a mergeable manifest into narrow per-finding remediation PRs linked back to it. A scheduled run with no findings closes the ledger as completed and returns `[SILENT]`. It speaks when it could not read the whole fleet and the gaps are new or changed (the ledger then stays open), when it resolved findings, or when an on-demand run changed the findings since the last scheduled run.
 
-The Planning Agent profile's own job file — [`agents/chat/defaults/cron/jobs.json`](https://github.com/gke-labs/kube-agents/blob/main/agents/chat/defaults/cron/jobs.json) — holds nothing but `no_agent` script jobs: plain subprocesses, no LLM turn, since that profile's toolsets are stripped to `mcp-router`, `kanban` and `memory`. Five ship: `profile-cron-tick` above; the hourly `cluster-agent-reconcile` sweep that keeps Cluster Agent profiles aligned with the live GKE fleet; `oobe`, which runs [first-run onboarding](/kube-agents/concepts/chatops/#first-run-onboarding): it delivers the inventory report, runs the inventory scan, and runs four of the fleet audits and then the upgrade retrospective once, one after another, when the scan settles; and the old `bootstrap-inventory-scan` and `bootstrap-inventory-delivery` entries, which ship disabled.
+The Planning Agent profile's own job file — [`agents/chat/defaults/cron/jobs.json`](https://github.com/gke-labs/kube-agents/blob/main/agents/chat/defaults/cron/jobs.json) — holds nothing but `no_agent` script jobs: plain subprocesses, no LLM turn, since that profile's toolsets are stripped to `mcp-router`, `kanban` and `memory`. Five ship: `profile-cron-tick` above; the hourly `cluster-agent-reconcile` sweep that keeps Cluster Agent profiles aligned with the live GKE fleet; `oobe`, which runs [first-run onboarding](/concepts/chatops/#first-run-onboarding): it delivers the inventory report, runs the inventory scan, and runs four of the fleet audits and then the upgrade retrospective once, one after another, when the scan settles; and the old `bootstrap-inventory-scan` and `bootstrap-inventory-delivery` entries, which ship disabled.
 
 ### 3. Remediation → GitHub PR
 
@@ -159,15 +167,15 @@ The Planning Agent profile's own job file — [`agents/chat/defaults/cron/jobs.j
 Everything except the LLM (and, for hosted providers, the LLM API endpoint) runs inside your Kubernetes cluster:
 
 - **Namespace**: `kubeagents-system`.
-- **The agent**: three pods, the gateway (`<name>-gateway`, running Hermes), the shell sandbox and the credential broker ([Credential isolation](/kube-agents/reference/credential-isolation/#pod-anatomy)).
-- **The A2A stack**: the bus StatefulSet (`<name>-a2a-nats`), two auth callout and two verifier replicas, the A2A gateway, the MCP server, the profile dispatcher, a provisioning Job, and a session pod per `/session` conversation. `hermes-bridge` is a container of the gateway pod rather than a pod. [Verify the A2A stack](/kube-agents/install/quickstart-gke/#verify-the-a2a-stack) lists each pod with its expected state.
+- **The agent**: three pods, the gateway (`<name>-gateway`, running Hermes), the shell sandbox and the credential broker ([Credential isolation](/reference/credential-isolation/#pod-anatomy)).
+- **The A2A stack**: the bus StatefulSet (`<name>-a2a-nats`), two auth callout and two verifier replicas, the A2A gateway, the MCP server, the profile dispatcher, a provisioning Job, and a session pod per `/session` conversation. `hermes-bridge` is a container of the gateway pod rather than a pod. [Verify the A2A stack](/install/quickstart-gke/#verify-the-a2a-stack) lists each pod with its expected state.
 - **Node pools**: Autopilot, the shape a fresh install creates, has none to size — Google schedules the operator, gateway, execution pods, LiteLLM, and Minty, and the sandbox costs no extra nodes. On Standard the default node pool runs the gateway and control plane, while the shell sandbox, `AgentProfile` workers, and A2A session pods run on the gVisor pool below; `--enable-gvisor=false` puts them back with the others. If you use vLLM, provision a GPU node pool separately.
 - **gVisor node pool** for sandboxed model execution, Standard only (the `gke-cluster` module's `enable_gvisor_node_pool`). The sandbox is on unless the installer's `--enable-gvisor=false` turns it off, so a Standard install gets this pool; Autopilot ships the `gvisor` RuntimeClass and needs no pool.
-- **Workload Identity** bindings are pre-provisioned by the [`kube-agents-iam` module](https://github.com/gke-labs/kube-agents/tree/main/terraform/modules/kube-agents-iam) — the Platform Agent gets a configurable permission set (`read-only` or `custom`). See [Security & IAM](/kube-agents/reference/security-and-iam/).
+- **Workload Identity** bindings are pre-provisioned by the [`kube-agents-iam` module](https://github.com/gke-labs/kube-agents/tree/main/terraform/modules/kube-agents-iam) — the Platform Agent gets a configurable permission set (`read-only` or `custom`). See [Security & IAM](/reference/security-and-iam/).
 
 ### Capacity and isolation
 
-The operator, LiteLLM and Minty stay small across fleet sizes. The Platform Agent starts at `small` and promotes runtime pods under `sizingProfile: auto` at 10 (`medium`) and 25 (`fleet`) managed clusters (see [Fleet sizing](/kube-agents/deploy/fleet-sizing/)). What drives node capacity:
+The operator, LiteLLM and Minty stay small across fleet sizes. The Platform Agent starts at `small` and promotes runtime pods under `sizingProfile: auto` at 10 (`medium`) and 25 (`fleet`) managed clusters (see [Fleet sizing](/deploy/fleet-sizing/)). What drives node capacity:
 
 - **vLLM.** Local inference needs a GPU node pool; hosted LiteLLM does not.
 - **gVisor and fleet sizing.** Sandboxed model execution puts the shell sandbox, `AgentProfile` workers, and A2A session pods under the `gvisor` RuntimeClass by default (`--enable-gvisor=false` turns it off), while the gateway pod stays on the standard runtime. On Autopilot, the default cluster shape, it costs no extra capacity. On Standard it adds a `gvisor-pool` (`e2-standard-4` per zone by default, autoscaling to two) and a default pool. Fresh installs using `auto` or `fleet` at 25 or more clusters set or offer `TF_VAR_sizing_profile=fleet` (`n2-standard-8`, 8 vCPU) so the 4 vCPU fleet broker schedules. The module's [sizing inputs](https://github.com/gke-labs/kube-agents/blob/main/terraform/modules/gke-cluster/README.md#sizing-the-node-pools) change machine types, disks and bounds.
@@ -176,16 +184,16 @@ For production, prefer a **dedicated cluster** for the harness. The agent GSA ca
 
 ## Failure modes worth knowing
 
-- **LLM outage.** LiteLLM retries a failed call and, with `litellm.fallback` set, retries it on a fallback alias of the same model ([fallback alias](/kube-agents/concepts/inference-gateway/#fallback-alias-and-parameter-dropping)). `SOUL.md §4` retries via the recovery ladder and reports failures in Chat rather than hanging.
-- **Silent kanban workers.** Delegated cards post progress notes via `kanban_heartbeat` and report results on `kanban_complete` or `kanban_block`. A worker that stalls or hits a turn limit is retried once and then blocked; run `hermes kanban show <id>` to inspect attempt errors. See [`spec.harness.tuning`](/kube-agents/operator/platformagent-crd/#specharnesstuning) and [ChatOps](/kube-agents/concepts/chatops/).
-- **Cron overlap.** Each scheduled job holds a per-job lock so it never overlaps itself, while different jobs can run concurrently without blocking the 10-minute `github-repo-watcher` script. See [Autonomous watchdogs](/kube-agents/concepts/autonomous-watchdogs/#what-fires-the-schedule).
-- **Forge token refresh failures.** GitHub App installation tokens are 1-hour scoped and re-minted by Minty on demand. If the credential broker cannot reach or authenticate with the forge, it surfaces a detail-free reason code in chat and logs redacted diagnostics in `envoy-credential-proxy` and Minty. See [Credential isolation](/kube-agents/reference/credential-isolation/).
+- **LLM outage.** LiteLLM retries a failed call and, with `litellm.fallback` set, retries it on a fallback alias of the same model ([fallback alias](/concepts/inference-gateway/#fallback-alias-and-parameter-dropping)). `SOUL.md §4` retries via the recovery ladder and reports failures in Chat rather than hanging.
+- **Silent kanban workers.** Delegated cards post progress notes via `kanban_heartbeat` and report results on `kanban_complete` or `kanban_block`. A worker that stalls or hits a turn limit is retried once and then blocked; run `hermes kanban show <id>` to inspect attempt errors. See [`spec.harness.tuning`](/operator/platformagent-crd/#specharnesstuning) and [ChatOps](/concepts/chatops/).
+- **Cron overlap.** Each scheduled job holds a per-job lock so it never overlaps itself, while different jobs can run concurrently without blocking the 10-minute `github-repo-watcher` script. See [Autonomous watchdogs](/concepts/autonomous-watchdogs/#what-fires-the-schedule).
+- **Forge token refresh failures.** GitHub App installation tokens are 1-hour scoped and re-minted by Minty on demand. If the credential broker cannot reach or authenticate with the forge, it surfaces a detail-free reason code in chat and logs redacted diagnostics in `envoy-credential-proxy` and Minty. See [Credential isolation](/reference/credential-isolation/).
 - **Pub/Sub subscription drift.** If the Google Chat Pub/Sub subscription is deleted out of band, chat messages stop arriving while cron watchdogs continue running. Use the `kube-agents-observability` skill to diagnose.
 
 ## Where to go next
 
-- [Platform Agent](/kube-agents/concepts/platform-agent/) — the persona, safety rails, and MCP wiring.
-- [ChatOps](/kube-agents/concepts/chatops/) — Google Chat and Slack ingress details.
-- [Declarative workflow](/kube-agents/concepts/declarative-workflow/) — how PR-based remediation is enforced.
+- [Platform Agent](/concepts/platform-agent/) — the persona, safety rails, and MCP wiring.
+- [ChatOps](/concepts/chatops/) — Google Chat, Slack and Microsoft Teams ingress details.
+- [Declarative workflow](/concepts/declarative-workflow/) — how PR-based remediation is enforced.
 - [`docs/designs/agent-communication.md`](https://github.com/gke-labs/kube-agents/blob/main/docs/designs/agent-communication.md) — the design of record for inter-agent coordination: a file-based handover channel as its primary topic, still a proposal, and the kanban delegation the profiles use today.
 - [`docs/designs/spec-mode-switch.md`](https://github.com/gke-labs/kube-agents/blob/main/docs/designs/spec-mode-switch.md) — the design that introduced the A2A stack behind the now-deprecated `spec.mode` switch; [Deployment topology](#deployment-topology) above is the inventory of what runs.

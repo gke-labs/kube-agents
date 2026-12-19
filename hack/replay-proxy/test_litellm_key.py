@@ -54,6 +54,7 @@ REDACTION_CONFIG = 'ip:\n  action: "off"\n  allowCidrs: []\nrules: []\n'
 PINNED = frozenset(K.NEUTRAL_FILE_SHA256)
 NO_REDACTION = CONFIG.replace(', "litellm_redaction_callback.proxy_handler_instance"', "")
 PLANTED = "sk-PLANTEDreplaykeycanary0123456789abcdef"
+CALL_LOG_CALLBACK = "litellm_call_log_callback.proxy_handler_instance"
 
 
 def files(config=CONFIG, **overrides):
@@ -183,6 +184,17 @@ class MissTest(unittest.TestCase):
         self.assertMisses(files(my_hook__py="# a hook nobody classified\n"))
         self.assertNotEqual(key(files(my_hook__py="# v2\n")), key(files(my_hook__py="# v1\n")),
                             "an unclassified file is keyed by its content")
+
+    def test_the_call_log_callback_wiring(self):
+        hook = (CHART_FILES / "litellm_call_log_callback.py").read_bytes()
+        logged = CONFIG.replace('callbacks: ["otel", ', f'callbacks: ["otel", "{CALL_LOG_CALLBACK}", ')
+        base = files(logged, litellm_call_log_callback__py=hook)
+        moved = logged.replace(f'"{CALL_LOG_CALLBACK}", ', "").replace(
+            '"litellm_redaction_callback.proxy_handler_instance"]',
+            f'"litellm_redaction_callback.proxy_handler_instance", "{CALL_LOG_CALLBACK}"]')
+        for name, config in (("removed", CONFIG), ("moved", moved)):
+            with self.subTest(name=name):
+                self.assertMisses(files(config, litellm_call_log_callback__py=hook), base=base)
 
     def test_a_request_rewriting_hook_source(self):
         for name in ("litellm_thinking_replay_callback__py", "litellm_cache_control_strip_callback__py"):
@@ -319,6 +331,15 @@ class NeutralTest(unittest.TestCase):
         self.assertKeeps(files(edited("  custom_auth: litellm_caller_auth.caller_auth\n", ""),
                                litellm_caller_auth__py=None))
         self.assertKeeps(files(llm_trace_logger__py=(CHART_FILES / "llm_trace_logger.py").read_bytes()))
+
+    def test_an_edit_to_the_call_log_hook_keeps_the_key(self):
+        self.assertEqual(K.GUARDED_FILES, (K.CALL_LOG_FILE,))
+        logged = CONFIG.replace('callbacks: ["otel", ', f'callbacks: ["otel", "{CALL_LOG_CALLBACK}", ')
+        base = files(logged, litellm_call_log_callback__py=(CHART_FILES / K.CALL_LOG_FILE).read_bytes())
+        edited_hook = files(logged, litellm_call_log_callback__py=b"# any other bytes\n")
+        self.assertKeeps(edited_hook, base=base)
+        self.assertIn(K.CALL_LOG_FILE, classify(edited_hook).neutral)
+        self.assertNotIn(K.CALL_LOG_FILE, classify(edited_hook).unpinned)
 
 
 class ImageTest(unittest.TestCase):

@@ -12,6 +12,7 @@ need `helm` and skip without it.
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import datetime as dt
 import importlib.util
@@ -23,6 +24,7 @@ import subprocess
 import sys
 import types
 import unittest
+from types import SimpleNamespace
 from contextlib import redirect_stderr
 
 import yaml
@@ -511,3 +513,271 @@ class CallLogRenderTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# The replay key leaves litellm_call_log_callback.py out of the answer config
+# whatever its bytes (hack/replay-proxy/litellm_key.py, GUARDED_FILES). These
+# tests are what makes that safe: they pin what the logger may do, so a change
+# that lets it touch a request or an answer fails here instead of silently
+# changing answers the cache serves.
+_OBSERVE_ONLY_HOOKS = {
+    "log_pre_api_call",
+    "async_log_success_event",
+    "async_log_failure_event",
+    "async_post_call_streaming_iterator_hook",
+}
+# The arguments LiteLLM hands a callback that a write into would reach the
+# request, the answer or the messages.
+_PROTECTED_NAMES = {"kwargs", "request_data", "response_obj", "messages"}
+_MUTATING_METHODS = {"update", "pop", "popitem", "setdefault", "clear", "append", "extend", "insert", "remove",
+                     "sort", "reverse", "__setitem__", "__delitem__"}
+_ATTRIBUTE_SETTERS = {"setattr", "delattr"}
+
+
+class ObserveOnlyGuardTest(unittest.TestCase):
+    def setUp(self):
+        self.mod = _load()
+
+    def test_the_logger_overrides_exactly_the_observe_only_hooks(self):
+        # Any other hook (async_pre_call_hook, async_post_call_success_hook,
+        # async_post_call_streaming_hook, ...) can edit a request or an answer.
+        # Every class between the registered instance's type and CustomLogger,
+        # so a subclass registered in CallLogger's place is read too.
+        defined = set()
+        for cls in type(self.mod.proxy_handler_instance).__mro__:
+            if cls is self.mod.CustomLogger:
+                break
+            defined |= {name for name, value in vars(cls).items()
+                        if callable(value) and not (name.startswith("__") and name.endswith("__"))}
+        else:
+            self.fail("the registered instance is not a CustomLogger")
+        self.assertEqual(_OBSERVE_ONLY_HOOKS, defined)
+
+    def test_the_stream_hook_yields_the_same_chunk_objects_in_order(self):
+        chunks = [{"choices": [{"delta": {"content": "a"}}]}, object(), ["third"]]
+
+        async def stream():
+            for chunk in chunks:
+                yield chunk
+
+        async def run():
+            gen = self.mod.proxy_handler_instance.async_post_call_streaming_iterator_hook(None, stream(), _kwargs())
+            return [item async for item in gen]
+
+        with redirect_stderr(io.StringIO()):
+            out = asyncio.run(run())
+        self.assertEqual(len(chunks), len(out))
+        for sent, got in zip(chunks, out):
+            self.assertIs(sent, got)
+
+    def test_the_stream_hook_passes_a_non_cancel_exception_through_unchanged(self):
+        boom = ValueError("upstream failed mid-stream")
+        first = {"choices": [{"delta": {"content": "a"}}]}
+
+        async def stream():
+            yield first
+            raise boom
+
+        async def run():
+            gen = self.mod.proxy_handler_instance.async_post_call_streaming_iterator_hook(None, stream(), _kwargs())
+            seen = []
+            with self.assertRaises(ValueError) as caught:
+                async for item in gen:
+                    seen.append(item)
+            return seen, caught.exception
+
+        buf = io.StringIO()
+        with redirect_stderr(buf):
+            seen, raised = asyncio.run(run())
+        self.assertEqual(1, len(seen))
+        self.assertIs(first, seen[0])
+        self.assertIs(boom, raised)
+        # Not a cancellation: no cancelled line from the stream hook.
+        self.assertEqual("", buf.getvalue())
+
+    def test_a_failure_building_the_cancel_line_does_not_replace_the_cancellation(self):
+        def broken(*args, **kwargs):
+            raise RuntimeError("cannot build the line")
+
+        async def stream():
+            yield {"choices": [{"delta": {"content": "a"}}]}
+            yield {"choices": [{"delta": {"content": "b"}}]}
+
+        async def run():
+            gen = self.mod.proxy_handler_instance.async_post_call_streaming_iterator_hook(None, stream(), _kwargs())
+            await gen.__anext__()
+            await gen.aclose()  # GeneratorExit must complete it, not a RuntimeError
+
+        self.mod.build_line = broken
+        with redirect_stderr(io.StringIO()):
+            asyncio.run(run())
+
+    def test_no_hook_changes_what_it_is_handed(self):
+        # The AST checks read names; this one runs every hook on nested,
+        # LiteLLM-shaped objects and compares them before and after, so a write
+        # through an alias, a helper or a chunk's attributes is caught too.
+        def response():
+            return SimpleNamespace(
+                id="resp-1", model="gemini/gemini-4-argon",
+                choices=[SimpleNamespace(index=0, finish_reason="stop",
+                                         message=SimpleNamespace(role="assistant", content="answer"))],
+                usage=SimpleNamespace(prompt_tokens=3, completion_tokens=2, total_tokens=5),
+            )
+
+        def filtered():
+            # A content_filter answer carrying every field _provider_reasons reads.
+            return SimpleNamespace(
+                id="resp-2", model="gemini/gemini-4-argon",
+                choices=[SimpleNamespace(
+                    index=0, finish_reason="content_filter",
+                    provider_specific_fields={"native_finish_reason": "SAFETY"},
+                    message=SimpleNamespace(role="assistant", content="",
+                                            provider_specific_fields={"stop_reason": "refusal"}))],
+                # Not in sorted order, so a sort in place shows.
+                vertex_ai_safety_results=[[dict(_QUIET_RATING), dict(_BLOCKED_RATING)]],
+                _hidden_params={"vertex_ai_safety_results": [[dict(_BLOCKED_RATING)]]},
+            )
+
+        def filtered_dict():
+            return {"choices": [{"finish_reason": "content_filter", "message": {"content": ""},
+                                 "provider_specific_fields": {"native_finish_reason": "SAFETY"}}],
+                    "vertex_ai_safety_results": [[dict(_BLOCKED_RATING)]]}
+
+        def chunk(text, finish=None):
+            return SimpleNamespace(id="resp-1", choices=[SimpleNamespace(
+                index=0, finish_reason=finish, delta=SimpleNamespace(role="assistant", content=text))])
+
+        def call_kwargs():
+            return _kwargs(optional_params={"temperature": 1.0, "max_tokens": 64},
+                           original_response=_gemini_body(
+                               candidates=[{"finishReason": "SAFETY", "safetyRatings": [_QUIET_RATING, _BLOCKED_RATING]}],
+                               promptFeedback={"blockReason": "SAFETY", "safetyRatings": [_BLOCKED_RATING]}))
+
+        logger = self.mod.proxy_handler_instance
+        start = dt.datetime(2026, 12, 15, 9, 29, 46, tzinfo=dt.timezone.utc)
+        end = dt.datetime(2026, 12, 15, 9, 29, 48, tzinfo=dt.timezone.utc)
+
+        def check(name, run, *handed):
+            before = _snapshot(handed)
+            buf = io.StringIO()
+            with redirect_stderr(buf):
+                run()
+            self.assertEqual(before, _snapshot(handed), name)
+            return [json.loads(raw) for raw in buf.getvalue().splitlines()]
+
+        kwargs, messages = call_kwargs(), [{"role": "user", "content": "q"}]
+        check("log_pre_api_call", lambda: logger.log_pre_api_call("model-default", messages, kwargs), kwargs, messages)
+        for label, make in (("stop", response), ("content_filter", filtered), ("content_filter dict", filtered_dict)):
+            kwargs, answer = call_kwargs(), make()
+            (line,) = check(f"async_log_success_event ({label})",
+                            lambda: asyncio.run(logger.async_log_success_event(kwargs, answer, start, end)),
+                            kwargs, answer)
+            if label != "stop":
+                # The provider-reason path ran, so its reads were the ones compared.
+                self.assertEqual("SAFETY", line.get("nativeFinishReason"), label)
+                self.assertTrue(line.get("safetyRatings"), label)
+        kwargs = call_kwargs()
+        failure = RuntimeError("upstream failed")
+        check("async_log_failure_event",
+              lambda: asyncio.run(logger.async_log_failure_event(kwargs, failure, start, end)), kwargs)
+
+        for cancel, logged in ((False, False), (True, False), (False, True), (True, True)):
+            request_data = call_kwargs()
+            if logged:
+                # LiteLLM's logging object: the stream hook reads its start and first-chunk times.
+                request_data["litellm_logging_obj"] = SimpleNamespace(
+                    start_time=start, completion_start_time=None, model_call_details={"model": "model-default"})
+            chunks = [chunk("a"), chunk("b"), chunk("", finish="stop")]
+
+            async def stream():
+                for item in chunks:
+                    yield item
+
+            async def run():
+                gen = logger.async_post_call_streaming_iterator_hook(None, stream(), request_data)
+                if cancel:
+                    await gen.__anext__()
+                    await gen.aclose()
+                else:
+                    out = [item async for item in gen]
+                    self.assertEqual([id(c) for c in chunks], [id(o) for o in out])
+
+            check(f"async_post_call_streaming_iterator_hook (cancel={cancel}, logging object={logged})",
+                  lambda: asyncio.run(run()), request_data, chunks)
+
+
+class ObserveOnlySourceTest(unittest.TestCase):
+    """The guard's static half: it reads the hook's source and never loads it, so
+    an edit fails here on the rule it breaks rather than on an import error."""
+
+    def setUp(self):
+        self.tree = ast.parse(_FILE.read_text())
+
+    def writes_into(self, names):
+        found = []
+        for node in ast.walk(self.tree):
+            for target in _flat_targets(node):
+                if isinstance(node, ast.AugAssign) and isinstance(target, ast.Name) and target.id in names:
+                    found.append(f"line {node.lineno}: in-place {target.id} op=")
+                if isinstance(target, (ast.Subscript, ast.Attribute)) and _base_name(target) in names:
+                    found.append(f"line {node.lineno}: write into {_base_name(target)}")
+            if isinstance(node, ast.Call):
+                func = node.func
+                if isinstance(func, ast.Attribute) and func.attr in _MUTATING_METHODS and _base_name(func.value) in names:
+                    found.append(f"line {node.lineno}: {_base_name(func.value)}...{func.attr}()")
+                if isinstance(func, ast.Name) and func.id in _ATTRIBUTE_SETTERS and node.args and _base_name(node.args[0]) in names:
+                    found.append(f"line {node.lineno}: {func.id}({_base_name(node.args[0])}, ...)")
+        return found
+
+    def test_the_module_never_writes_into_the_request_the_answer_or_the_messages(self):
+        self.assertEqual([], self.writes_into(_PROTECTED_NAMES))
+
+    def test_the_module_never_changes_what_it_imports(self):
+        # A module-level `litellm.modify_params = True` or
+        # `litellm.callbacks.append(...)` would change every request the proxy
+        # sends without touching a hook.
+        imported = set()
+        for node in ast.walk(self.tree):
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                imported |= {(alias.asname or alias.name).split(".")[0] for alias in node.names}
+        self.assertEqual([], self.writes_into(imported))
+
+
+def _base_name(node):
+    """The variable a subscript, attribute or call chain starts from: `kwargs` in `kwargs.get("p")["t"]`."""
+    while isinstance(node, (ast.Subscript, ast.Attribute, ast.Call)):
+        node = node.func if isinstance(node, ast.Call) else node.value
+    return node.id if isinstance(node, ast.Name) else None
+
+
+def _flat_targets(node):
+    """Every target a statement assigns, binds or deletes, tuple and list unpacking flattened."""
+    if isinstance(node, (ast.Assign, ast.Delete)):
+        pending = list(node.targets)
+    elif isinstance(node, (ast.AugAssign, ast.AnnAssign, ast.For, ast.AsyncFor, ast.NamedExpr)):
+        pending = [node.target]
+    elif isinstance(node, (ast.With, ast.AsyncWith)):
+        pending = [item.optional_vars for item in node.items if item.optional_vars is not None]
+    else:
+        return []
+    out = []
+    while pending:
+        target = pending.pop()
+        if isinstance(target, (ast.Tuple, ast.List)):
+            pending.extend(target.elts)
+        elif isinstance(target, ast.Starred):
+            pending.append(target.value)
+        else:
+            out.append(target)
+    return out
+
+
+def _snapshot(value):
+    """A comparable copy of a value's whole contents, objects' attributes included."""
+    if isinstance(value, dict):
+        return ("dict", tuple((repr(k), _snapshot(v)) for k, v in value.items()))
+    if isinstance(value, (list, tuple)):
+        return (type(value).__name__, tuple(_snapshot(v) for v in value))
+    if hasattr(value, "__dict__") and not isinstance(value, type):
+        return (type(value).__name__, _snapshot(vars(value)))
+    return ("value", type(value).__name__, repr(value))

@@ -1216,8 +1216,8 @@ RUNNER_SLUGS = {PROW_RUNNER_MEMBER: "prow-runner", NIGHTLY_RUNNER_MEMBER: "night
 
 # What a stack case needs to plant its own VPC network, subnetwork and internal
 # address in the leased project (bench/tf/prebuilt/subnet-range-exhaustion), and
-# the Cloud Router the planned Cloud NAT stack adds; that stack brings
-# routers.update. Both runners hold it as one project-level custom role. It is
+# the Cloud Router and NAT of bench/tf/prebuilt/networking-cloud-nat-no-ip.
+# Both runners hold it as one project-level custom role. It is
 # custom because roles/compute.networkAdmin holds almost a thousand
 # permissions. What it creates the plant sweep deletes (COMPUTE_SWEEP_PERMISSIONS,
 # below), by the plant description prefix; a project gets this role only
@@ -1246,6 +1246,9 @@ RUNNER_NETWORK_PERMISSIONS = frozenset({
     "compute.routers.create",
     "compute.routers.delete",
     "compute.routers.get",
+    # A NAT is a field of its router: creating, changing or deleting one is a
+    # router update.
+    "compute.routers.update",
     "compute.routers.use",
     # The plant's addresses are INTERNAL: GCP checks createInternal to create
     # one, and addresses.delete accepts delete or deleteInternal, which is what

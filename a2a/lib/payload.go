@@ -79,7 +79,10 @@ const (
 	// renders it and reads it as a delegated child's cards-pending signal
 	// beside the terminal's chat mark, which the bridge sets only on Slack
 	// with KAGE_SLACK_UX on (#3258; spec-a2a-payloads.md, "Reserved artifact
-	// names").
+	// names"). A session's delegated child whose in-turn card wait answered
+	// with its completed cards' reports, joined, publishes
+	// HandoffCardsReported instead, on the same recorded routes but the
+	// console's.
 	ArtifactHandoff = "handoff"
 	// ArtifactUsage is what a task's turns cost: one data part per finished
 	// turn, a Usage object, published by the executor before the turn's
@@ -94,6 +97,14 @@ const (
 // HandoffCards is the ArtifactHandoff text part: the work went to kanban
 // cards.
 const HandoffCards = "cards"
+
+// HandoffCardsReported is the ArtifactHandoff text part of a session's
+// delegated child (via.waitCards) whose answer is literally its completed
+// cards' reports, joined (no synthesis, no text of the turn's own), which the
+// kanban notifier also posts, card by card, into the task's conversation.
+// The gateway does not post that answer to the conversation a second time;
+// the session's wake still reads it. It is not a cards-pending signal.
+const HandoffCardsReported = "cards-reported"
 
 // Usage is one finished turn's cost, the ArtifactUsage data part. Model is
 // the model the executor asked for or was told it ran; InputTokens is every
@@ -1349,6 +1360,15 @@ func ReplyToOf(parts []Part) (ReplyTo, bool, error) {
 type PushedReport struct {
 	TaskID string `json:"taskId,omitempty"`
 	Text   string `json:"text"`
+	// IncidentSource is the incident source of the run that posted the
+	// report: IncidentSourceAlert for the post of an alert route's run.
+	// Empty for each other report, from a gateway from before the field,
+	// and for a report that the gateway reads back from a row stored before
+	// the field. It is the word that the stored incident row of a new alert
+	// thread has (IncidentKeep.Source), but the two can differ: a reply in a
+	// thread recorded with no source, and a thread delivery, are stored
+	// under another source and still relayed with this one.
+	IncidentSource string `json:"incidentSource,omitempty"`
 }
 
 // PushedReportTextCap bounds PushedReport.Text in bytes; the gateway cuts a
@@ -1358,7 +1378,9 @@ const PushedReportTextCap = 64 * 1024
 const pushedReportKey = "pushedReport"
 
 // PushedReportPart is r as a data part, refused with no text, text past
-// PushedReportTextCap, or a task id that is not a subject token.
+// PushedReportTextCap, a task id that is not a subject token, or an
+// incident source that is not one a keep of the gateway may name
+// (ValidKeptIncidentSource).
 func PushedReportPart(r PushedReport) (Part, error) {
 	if err := validatePushedReport(r); err != nil {
 		return Part{}, err
@@ -1379,6 +1401,9 @@ func validatePushedReport(r PushedReport) error {
 	}
 	if r.TaskID != "" && !ValidSubjectToken(r.TaskID) {
 		return fmt.Errorf("pushed report: %q is not a task id", r.TaskID)
+	}
+	if r.IncidentSource != "" && !ValidKeptIncidentSource(r.IncidentSource) {
+		return fmt.Errorf("pushed report: %q is not an incident source of the gateway", r.IncidentSource)
 	}
 	return nil
 }

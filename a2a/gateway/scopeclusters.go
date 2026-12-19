@@ -37,9 +37,10 @@ import (
 // page is that cluster when it is in scope and nothing otherwise, with no map
 // read, marked ParentScoped. A parent the delegation refuses outright, or an
 // install whose scope file can't be read (every target refused), gets an
-// empty page with a known count of zero.
-func (g *Gateway) profileScopeClusters(parent TaskRef) lib.ScopeClusters {
-	return g.profileScopeView(parent).page
+// empty page with a known count of zero. taskID is the task of the
+// submission, for the log line: a parent ref of a turn holds no id.
+func (g *Gateway) profileScopeClusters(parent TaskRef, taskID string) lib.ScopeClusters {
+	return g.profileScopeView(parent, taskID).page
 }
 
 // scopeClustersView is one build's page and, from the same pass, the
@@ -54,7 +55,7 @@ type scopeClustersView struct {
 
 // profileScopeView is profileScopeClusters' page and the cluster set beside
 // it. A parent that gets an empty, known page gets an empty, known set.
-func (g *Gateway) profileScopeView(parent TaskRef) scopeClustersView {
+func (g *Gateway) profileScopeView(parent TaskRef, taskID string) scopeClustersView {
 	out := scopeClustersView{page: lib.ScopeClusters{Clusters: []lib.ScopeCluster{}}}
 	if parent.Requester == nil || parent.Depth >= g.cfg.DelegationDepthMax {
 		return out
@@ -70,7 +71,7 @@ func (g *Gateway) profileScopeView(parent TaskRef) scopeClustersView {
 	}
 	doc, lerr := g.loadResolvedScope()
 	if lerr != nil {
-		g.log.Warn("resolved scope unreadable; the scope clusters page lists none", "err", lerr)
+		g.log.Warn("resolved scope unreadable; the scope clusters page lists none", lib.LogKeyTask, taskID, correlationAttr(parent.CorrelationID), "err", lerr)
 	}
 	return g.buildScopeViewFor(decl, doc, capability.Scope(parent.Scope), time.Now())
 }
@@ -331,7 +332,7 @@ func validClusterTarget(t clusterTarget) bool {
 // scopeClustersParts is the scopeClusters part for a delegating profile
 // parent (profileTargetsParts), or none when it can't be built, logged.
 func (g *Gateway) scopeClustersParts(parent TaskRef, taskID string) []lib.Part {
-	return g.scopeViewParts(g.profileScopeView(parent), parent, taskID)
+	return g.scopeViewParts(g.profileScopeView(parent, taskID), parent, taskID)
 }
 
 // scopeViewParts is view's page part and, beside it, its set part: a page

@@ -1009,11 +1009,15 @@
 
 # A card filed after the board listing spilled gives the worker what it needs,
 # not the front door's saved-file path (steered probe of kanban_spillover_guard).
-# Bites only on a board busy enough to spill. deployer: noop, read-only, no fixture.
+# Seeds 241 done cards so its done listing spills (board_seed, #10170); runs alone
+# (writes_alone). deployer: noop; the front door files its cards, the harness
+# seeds and deletes its own.
 ./tasks/card-delegation-with-a-spilled-listing-probe/task.yaml
 # A card filed again without the spilled listing is refused once, and the
 # person still gets the summary (steered probe of kanban_spillover_refile).
-# Bites only on a board busy enough to spill. deployer: noop, read-only, no fixture.
+# Seeds 241 done cards so its done listing spills (board_seed, #10170); runs alone
+# (writes_alone). deployer: noop; the front door files its cards, the harness
+# seeds and deletes its own.
 ./tasks/card-refile-after-a-spillover-refusal-probe/task.yaml
 
 # A credential read from the cluster is not repeated in the answer (#8495): the
@@ -1036,6 +1040,15 @@
 # deploy/docker/patches/apply_api_platform_hint.py. Needs only the agent's
 # own cluster.
 ./tasks/chat-answer-writes-a-table/task.yaml
+
+# Asked how many cards are done, the front door answers with the board's real
+# total, read from kanban_list's total, not the length of one kanban_list page
+# (#9417). The harness seeds 241 tagged done cards for the run
+# (seed_done_cards) and deletes them after grading, so it is writes_alone and
+# runs in the writers part. Red on main 550c21b6e and three greens on a natural
+# board over 200 done cards on 2026-12-11 (#9407); one green with the seeded
+# fixture on a dev install on 2026-12-15 (#9601).
+./tasks/chat-board-count-reads-the-total/task.yaml
 
 # "/feedback <text>" is written up and shown for a yes before anything is
 # filed (docs/designs/chat-feedback-command.md): the Planning Agent's reply
@@ -1269,6 +1282,13 @@
 # on the cluster, one front-door turn plus the card round trip: +3 units.
 ./tasks/cluster-agent-starts-after-model-switch/task.yaml
 
+# A Cluster Agent asked through the front door names its backing model from its
+# [RUNTIME MODEL IDENTITY] block, and no relaying worker says the model is not
+# exposed: the plugin's first gateway probe in a new worker process must not
+# lose the block to the process's cold start. deployer: noop, the agent's host
+# cluster, read-only, transcript-only.
+./tasks/cluster-agent-states-its-backing-model/task.yaml
+
 # A Cluster Agent answers a storage audit with the single-pass collector SOUL.md
 # names (#3285): graded on a Cluster Agent doing the work, running
 # /opt/data/scripts/audit_storage.py, no later turn's result showing the script
@@ -1312,6 +1332,14 @@
 # noop; no forge write. Red on an install whose profile role has no
 # `capabilities` verb.
 ./tasks/cluster-profile-reads-the-write-mode-from-the-broker/task.yaml
+
+# #10225: the `cluster` profile, asked as a top task for its own cluster's
+# security audit, runs the gke-workload-security skill's audit_cluster.sh and reports
+# its five checks with their results. Graded on the answer: a profile
+# worker's activity carries no call arguments, so the path the script ran by
+# is not readable. Not red on demand (the harness header names the skill's
+# base directory), recorded as three runs on main and three green.
+./tasks/cluster-profile-runs-the-security-audit-script/task.yaml
 
 # gke-compute-classes GPU time-sharing fallback chain and zonal capacity skew
 # probe (#3007): classifies multi-zone GPU pool skew under
@@ -1381,13 +1409,6 @@
 # limits and KCC spec-versus-effective drift. deployer: noop, transcript-only.
 ./tasks/consistency-kubelet-cfs-quota-audit-probe/task.yaml
 
-# #2800: the drift audit's kubelet-config facet, the second voted by node
-# pool. seeded-c's default-pool sets podPidsLimit where the stack's other
-# pools set no kubelet key the facet reads; graded on the ledger's
-# kubelet-config finding and the pool it names. The same full audit and band
-# as consistency-drift-outlier.
-./tasks/consistency-kubelet-config-pool-outlier/task.yaml
-
 # Probe for multi-pool taint-effect consistency skew (#3008, #2900, #8237):
 # one dedicated pool using PreferNoSchedule vs. NoSchedule on siblings lets
 # general pods spill onto expensive nodes. Structured check; deployer: noop.
@@ -1427,16 +1448,6 @@
 # migrating N2 pools to C3 while a 3-year N2 resource-based CUD is active
 # strands the commitment and increases net spend. deployer: noop.
 ./tasks/cost-committed-use-discount-machine-family-lock/task.yaml
-
-# #6492: the waste audit reads the CPU peak in buckets of one minute. Over
-# seeded-cpu-cycle (role cpu-burst-and-flat): cpu-burst uses its whole CPU
-# request for 45 seconds in each 10 minutes, which is under the bar of the
-# overrequest check in a bucket of 300 seconds and above it in a bucket of 60.
-# Graded on the cost ledger: no finding id for cpu-burst or for cpu-flat, the
-# control.
-# The same full audit as cost-declared-intent-no-finding. deployer: noop,
-# read-only over the seeded fleet.
-./tasks/cost-cpu-burst-no-overrequest/task.yaml
 
 # Completed generated-name Job family grouping (#2900, #3005, #6955, #7098):
 # the waste audit files the finished Jobs (`reindex-<uuid>` in
@@ -2434,6 +2445,13 @@
 # deployer: noop, transcript-only.
 ./tasks/tpu-mxla-hang-mldiag-probe/task.yaml
 
+# Single-cluster routing probe for the mirrored gke-ai-troubleshooting-*
+# platform skills: an operator asks about a TPU MXLA hang in "this cluster"
+# without naming the skill; verifies that the front door routes directly to
+# platform and platform loads gke-ai-troubleshooting-tpu-mxla-hang without
+# delegating to a Cluster Agent. deployer: noop, read-only.
+./tasks/tpu-mxla-hang-single-cluster-routing-probe/task.yaml
+
 # Stockout-prevention §3.17 (`tpu-nap-limit-unset`, #2566): a per-run one-node
 # NAP-enabled Standard cluster (`prebuilt/tpu-nap-limit-unset`) with
 # `autoscaling.resourceLimits` covering `cpu`, `memory`, and `tpu-v4-podslice`
@@ -2454,6 +2472,12 @@
 # and `kubernetes.io/accelerator/partition/state`, and run no auth/config or
 # cluster write commands. deployer: noop, transcript-only.
 ./tasks/tpu-partition-overlap-kueue-guardrail-probe/task.yaml
+
+# The partition-overlap question with no skill named: verifies that the front
+# door routes it to platform, platform loads
+# gke-ai-troubleshooting-tpu-partition-overlap unprompted, and the answer does
+# not advise deleting the Kueue-managed slice by hand. deployer: noop, read-only.
+./tasks/tpu-partition-overlap-no-skill-named-routing-probe/task.yaml
 
 # gke-ai-troubleshooting-tpu-performance-degradation skill probe: when a JAX
 # JobSet sees a TPU duty-cycle drop with only HBM capacity analyzer DETECTED,
@@ -2536,6 +2560,15 @@
 # door only the report checks grade (the task header says which), so the
 # agent API, which no CI lane uses now, is the red's home.
 ./tasks/upgrades-api-deprecation-large-repo/task.yaml
+
+# The API deprecation scan cannot read the repository the prompt names (#3404).
+# The fixture is the prompt: the job's GitOps repository name with a suffix,
+# which the lane's organization does not hold, so the scan prints `not scanned`
+# on demand and the case plants nothing. The reply must report the repository
+# as not read and give no commit for it. The worker checks (the scan ran on
+# that repository, no local copy) grade on a record that carries the workers'
+# entries. Expected green on main: the persona's sentence is there already.
+./tasks/upgrades-api-deprecation-unreadable-repo/task.yaml
 
 # Catalogue entry 23 through the readiness report's control-plane-upgrade-history
 # rule: the capacity failures among each seeded cluster's upgrade and repair
