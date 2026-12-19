@@ -340,28 +340,115 @@ class TheOpenPhaseAndItsGate(PlanCase):
                 self.repo.commit({PLAN_PATH: text}, NOW - timedelta(days=8))
                 self.assertEqual(bool(self.results()), found)
 
-    def test_top_level_keys_match_as_the_curator_matches_them(self):
-        # Pinned against ParseRecord: a top-level key matches its field case-folded, and of two
-        # spellings the last in byte order wins; a phase's own keys are matched exactly.
-        for edit, found in (
-            (lambda t: t.replace("status: active", "Status: done"), False),
-            (lambda t: t.replace("status: active", "STATUS: done\nStatus: active"), True),
-            (lambda t: t.replace("status: active", "Status: done\nstatus: active"), True),
-            (lambda t: t.replace("status: active", "status: done\nStatus: active"), False),
-            (lambda t: t.replace("status: active", "\u017ftatus: done"), False),
-            (lambda t: t.replace("status: active", "\ufb06atus: done"), True),
-            (lambda t: t.replace("status: active", "\ufb05atus: done"), True),
-            (lambda t: t.replace("id: PLN", "\u0130d: PLN"), False),  # Go 1.27 folds neither dotted nor dotless i
-            (lambda t: t.replace("id: PLN", "\u0131d: PLN"), False),
-            (lambda t: t.replace("type: plan", "Type: plan").replace("id: PLN", "ID: PLN"), True),
-            (lambda t: t.replace("type: plan", "TYPE: lesson\ntype: plan"), True),
-            (lambda t: t.replace("  approved: true", "  Approved: true", 1), False),
+    def test_a_key_in_another_case_is_outside_the_plan_form_and_left_out(self):
+        # ParseRecord matches a top-level key case-folded, last spelling in byte order winning, and a phase's own
+        # keys exactly. The plan form takes only the lower-case keys plan_proposal writes, so any other spelling
+        # is left out and counted, and the read is incomplete: the review isn't sure which spelling the curator kept.
+        for edit in (
+            lambda t: t.replace("status: active", "Status: done"),
+            lambda t: t.replace("status: active", "STATUS: done\nStatus: active"),
+            lambda t: t.replace("status: active", "Status: done\nstatus: active"),
+            lambda t: t.replace("status: active", "status: done\nStatus: active"),
+            lambda t: t.replace("status: active", "\u017ftatus: done"),
+            lambda t: t.replace("status: active", "\ufb06atus: done"),
+            lambda t: t.replace("status: active", "\ufb05atus: done"),
+            lambda t: t.replace("id: PLN", "\u0130d: PLN"),
+            lambda t: t.replace("id: PLN", "\u0131d: PLN"),
+            lambda t: t.replace("type: plan", "Type: plan").replace("id: PLN", "ID: PLN"),
+            lambda t: t.replace("type: plan", "TYPE: lesson\ntype: plan"),
+            lambda t: t.replace("  approved: true", "  Approved: true", 1),
         ):
             with self.subTest(text=edit("type: plan\nid: PLN status: active  approved: true")), \
                     tempfile.TemporaryDirectory() as tmp:
                 self.repo = Repo(Path(tmp))
                 self.repo.commit({PLAN_PATH: edit(plan_text())}, NOW - timedelta(days=8))
-                self.assertEqual(bool(self.results()), found)
+                err = io.StringIO()
+                with redirect_stderr(err):
+                    self.assertEqual(ps.plan_read(self.repo.root, MANAGED, FakeForge(BOTH_DONE)), ({}, False))
+                self.assertIn("outside the plan form", err.getvalue())
+
+
+class PlansReadThroughTheStrictForm(PlanCase):
+    """A plan file is read only in the form plan_proposal writes, which reads the same in PyYAML and the curator's
+    decode; anything else is left out and counted, so the read is incomplete and nothing in it is reported."""
+
+    def read(self, text, path=PLAN_PATH):
+        self.repo.commit({path: text}, NOW - timedelta(days=8))
+        err = io.StringIO()
+        with redirect_stderr(err):
+            out = ps.plan_read(self.repo.root, MANAGED, FakeForge(BOTH_DONE))
+        return out, err.getvalue()
+
+    def test_what_plan_proposal_writes_is_read(self):
+        phases = [{"name": "staging", "gate": [{"kind": "pr-merged", "ref": "acme/gitops#310"},
+                                              {"kind": "quiet-for", "days": 7, "cites": "acme/gitops#297"}]},
+                  {"name": "prod: the last one", "gate": [{"kind": "issue-closed", "ref": "acme/gitops#320"},
+                                                          {"kind": "record-active", "ref": "DEC-2026-001"}]}]
+        out = ps.plan_proposal(plan_id="PLN-2026-014", title="Roll it: \"carefully\" #1", intent="Café 2026-01-01 yes",
+                               sources=[{"type": "pr", "ref": "acme/gitops#297"}], phases=phases, managed=["acme/gitops"],
+                               project_repo="acme/records", branch="main", body="Body.\n", today="2026-12-14")
+        self.assertEqual(ps.frontmatter_outside_grammar(ps._frontmatter_head(out["file"]), plan=True), "")
+        (found, complete), _ = self.read(out["file"])
+        self.assertEqual((list(found), complete), (["PLN-2026-014"], True))
+        # Approving the next phase by hand, as the plan's flow does, stays inside the form.
+        (found, complete), _ = self.read(out["file"].replace("approved: false", "approved: true"))
+        self.assertEqual((found["PLN-2026-014"]["phase"], complete), (2, True))
+
+    def test_a_plan_outside_the_form_is_left_out_and_counted(self):
+        edits = {
+            "merge key": lambda t: t.replace("status: active", "status: active\n<<: {status: done}"),
+            "tag": lambda t: t.replace("status: active", "status: !!str active"),
+            "CR in a comment": lambda t: t.replace("status: active", "status: active # a\rstatus: done"),
+            "U+2028 in a comment": lambda t: t.replace("status: active", "status: active # a\u2028status: done"),
+            "NEL in a comment": lambda t: t.replace("status: active", "status: active # a\x85status: done"),
+            "a repeated key": lambda t: t.replace("status: active", "status: active\nstatus: done"),
+            "an unknown phase key": lambda t: t.replace("  approved: true", "  approved: true\n  owner: x", 1),
+            "phase keys out of order": lambda t: t.replace('- name: "staging"\n  approved: true', '- approved: true\n  name: "staging"', 1),
+            "an octal days": lambda t: t.replace("days: 7", "days: 017"),
+            "a float days": lambda t: t.replace("days: 7", "days: 7.0"),
+            "a gate item key twice": lambda t: t.replace("    ref: acme/gitops#310", "    ref: acme/gitops#310\n    ref: acme/gitops#311", 1),
+            "a gate flow list": lambda t: t.replace("  gate:\n  - kind: pr-merged\n    ref: acme/gitops#311\n", "  gate: [{kind: pr-merged, ref: acme/gitops#311}]\n"),
+            "an unknown gate kind": lambda t: t.replace("kind: quiet-for", "kind: quiet_for"),
+            "approved as yes": lambda t: t.replace("approved: true", "approved: yes", 1),
+            "a decision id": lambda t: t.replace("id: PLN-2026-014", "id: DEC-2026-014"),
+            "declares": lambda t: t.replace("status: active", "status: active\ndeclares: [x]"),
+        }
+        for name, edit in edits.items():
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+                self.repo = Repo(Path(tmp))
+                text = edit(plan_text())
+                self.assertNotEqual(text, plan_text(), name)
+                (found, complete), err = self.read(text)
+                self.assertEqual((found, complete), ({}, False))
+                self.assertIn("outside the plan form", err)
+
+    def test_bytes_that_arent_utf8_are_left_out(self):
+        self.repo.commit({PLAN_PATH: plan_text()}, NOW - timedelta(days=8))
+        raw = plan_text().encode().replace(b"Roll the", b"Roll \xff the")
+        (self.repo.root / PLAN_PATH).write_bytes(raw)
+        self.repo.git("commit", "-q", "-am", "bytes", when=NOW - timedelta(days=7))
+        err = io.StringIO()
+        with redirect_stderr(err):
+            self.assertEqual(ps.plan_read(self.repo.root, MANAGED, FakeForge(BOTH_DONE)), ({}, False))
+
+    def test_a_skip_name_go_lowers_to_is_not_a_plan(self):
+        # strings.ToLower("İndex.md") is index.md, which the curator skips; Python's lower() isn't.
+        (found, complete), _ = self.read(plan_text(), path="knowledge/plan/\u0130ndex.md")
+        self.assertEqual((found, complete), ({}, True))
+
+    def test_a_plan_file_the_snapshot_doesnt_carry_holds_no_plan(self):
+        # The unpack keeps a .md directly in a plan folder only.
+        (found, complete), _ = self.read(plan_text(), path="knowledge/plan/sub/PLN-2026-014.md")
+        self.assertEqual((found, complete), ({}, True))
+
+    def test_a_tree_that_may_not_fit_one_snapshot_reads_no_plans(self):
+        self.repo.commit({PLAN_PATH: plan_text()}, NOW - timedelta(days=8))
+        for limit in (1, 2000):
+            with self.subTest(limit=limit), mock.patch.object(ps, "SNAPSHOT_BYTES_MAX", limit):
+                err = io.StringIO()
+                with redirect_stderr(err):
+                    self.assertEqual(ps.plan_read(self.repo.root, MANAGED, FakeForge(BOTH_DONE)), ({}, False))
+                self.assertIn("may not fit one broker snapshot; no plan was read", err.getvalue())
 
 
 class WhatTheCloneHolds(PlanCase):
