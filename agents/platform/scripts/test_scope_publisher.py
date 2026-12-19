@@ -105,12 +105,14 @@ class FakeBroker:
     holds the arguments whose call times out. `direct` holds the projects the broker admits
     to the probe without a lookup (the management project, and the declared `projects` no
     exclude entry matches): the management project unless a test says otherwise. Every call
-    is recorded in `calls`.
+    is recorded in `calls`. `warnings` maps a project to the stderr its `clusters list` warns
+    with while still exiting 0, as gcloud does when some locations did not respond.
     """
 
     def __init__(self, assets=None, xpn=None, scopes=None, names=None, probes=None, fail=None, timeouts=(),
-                 listings=None, direct=None):
+                 listings=None, direct=None, warnings=None):
         self.listings = listings or {}
+        self.warnings = warnings or {}
         self.direct = set(direct) if direct is not None else {MANAGEMENT}
         self.assets, self.xpn, self.scopes = assets or {}, xpn or {}, scopes or {}
         self.names, self.probes, self.fail = names or {}, probes or {}, fail or {}
@@ -133,7 +135,8 @@ class FakeBroker:
         if shape == SHAPE_PROBE:
             if argument in self.probes:
                 return self._answer(argv, check, "", self.probes[argument], 1)
-            return self._answer(argv, check, self.listings.get(argument, "prod us-central1\n"), "", 0)
+            return self._answer(argv, check, self.listings.get(argument, "prod us-central1\n"),
+                                self.warnings.get(argument, ""), 0)
         if shape == SHAPE_ASSET_SEARCH:
             projects = self.assets.get(argument, [])
             self.window.update(projects)
@@ -1048,6 +1051,26 @@ class BuildDocumentTest(unittest.TestCase):
         self.assertEqual({p: r["outcome"] for p, r in self._rows(document).items()},
                          {"a-denied": "denied", "b-ok": "ok", "c-lost": "ok"})
 
+    def test_the_recovery_pass_carries_completeness_as_the_first_pass_does(self):
+        # c-lost's first probe is refused and probed again in the recovery pass; its entry says
+        # what that second listing said about completeness, as b-ok's says what its first did.
+        warning = "WARNING: The following zones did not respond: us-east1-b. List results may be incomplete.\n"
+        broker = FakeBroker(assets={FOLDER_A: ["b-ok", "c-lost", "d-whole"]},
+                            warnings={"b-ok": warning, "c-lost": warning})
+        with mock.patch.object(pub, "log") as logged:
+            document, _ = self._build_through_client(
+                broker, {}, _scope(folders=["111111111111"]),
+                flip_on=lambda argv: self._is_probe(argv) and "c-lost" in argv)
+        self.assertEqual(1, self._recoveries(logged))
+        # Its first probe was refused before the broker answered it, so its entry is the recovery pass's listing.
+        self.assertEqual(1, sum(1 for argv in broker.calls if self._is_probe(argv) and "c-lost" in argv))
+        incomplete = {"at": document["resolvedAt"], "clusters": [["us-central1", "prod"]], "complete": False,
+                      "missingLocations": ["us-east1-b"]}
+        self.assertEqual(document["clusters"]["b-ok"], incomplete)
+        self.assertEqual(document["clusters"]["c-lost"], incomplete)
+        self.assertEqual(document["clusters"]["d-whole"],
+                         {"at": document["resolvedAt"], "clusters": [["us-central1", "prod"]], "complete": True})
+
     def test_the_recovery_pass_starts_no_wait_of_its_own(self):
         # A source the broker no longer declares (the edit removed it) is refused in the
         # recovery pass: it is answered at once, not waited for.
@@ -1484,9 +1507,9 @@ class ClustersMapTest(unittest.TestCase):
         broker = FakeBroker(assets={FOLDER_A: ["team-a", "team-b"]})
         document = self._build(broker, _scope(folders=[FOLDER_A.split("/")[1]]))
         self.assertEqual(document["clusters"], {
-            MANAGEMENT: {"at": document["resolvedAt"], "clusters": [["us-central1", "prod"]]},
-            "team-a": {"at": document["resolvedAt"], "clusters": [["us-central1", "prod"]]},
-            "team-b": {"at": document["resolvedAt"], "clusters": [["us-central1", "prod"]]},
+            MANAGEMENT: {"at": document["resolvedAt"], "clusters": [["us-central1", "prod"]], "complete": True},
+            "team-a": {"at": document["resolvedAt"], "clusters": [["us-central1", "prod"]], "complete": True},
+            "team-b": {"at": document["resolvedAt"], "clusters": [["us-central1", "prod"]], "complete": True},
         })
 
     def test_management_and_explicit_projects_are_in_the_map_with_no_row(self):
@@ -1494,9 +1517,9 @@ class ClustersMapTest(unittest.TestCase):
                             listings={MANAGEMENT: "hub us-east1\n", "explicit-2": "edge europe-west1\n"})
         document = self._build(broker, _scope(projects=["explicit-1", "explicit-2"], folders=[FOLDER_A.split("/")[1]]))
         self.assertEqual(sorted(document["clusters"]), sorted(["team-a", "explicit-1", "explicit-2", MANAGEMENT]))
-        self.assertEqual(document["clusters"][MANAGEMENT], {"at": document["resolvedAt"], "clusters": [["us-east1", "hub"]]})
+        self.assertEqual(document["clusters"][MANAGEMENT], {"at": document["resolvedAt"], "clusters": [["us-east1", "hub"]], "complete": True})
         self.assertEqual(document["clusters"]["explicit-2"],
-                         {"at": document["resolvedAt"], "clusters": [["europe-west1", "edge"]]})
+                         {"at": document["resolvedAt"], "clusters": [["europe-west1", "edge"]], "complete": True})
         self.assertEqual([row["id"] for row in document["projects"]], ["team-a"])
         self.assertNotIn("explicit-2", [row["id"] for row in document.get("carried", [])])
 
@@ -1515,7 +1538,7 @@ class ClustersMapTest(unittest.TestCase):
                 self.assertEqual(document["state"], "ok")
                 self.assertEqual(document["projects"], [])
                 self.assertEqual(sorted(document["clusters"]), sorted(mapped))
-                self.assertEqual(document["clusters"][MANAGEMENT], {"at": document["resolvedAt"], "clusters": [["us-east1", "hub"]]})
+                self.assertEqual(document["clusters"][MANAGEMENT], {"at": document["resolvedAt"], "clusters": [["us-east1", "hub"]], "complete": True})
                 # Only `clusters list` reached the broker: no asset search, Shared VPC or Metrics Scope lookup.
                 self.assertEqual({tuple(argv[:4]) for argv in broker.calls}, {tuple(SHAPE_PROBE[:4])})
 
@@ -1657,7 +1680,7 @@ class ClustersMapTest(unittest.TestCase):
             "clusters": {"team-a": {"at": PREVIOUS_TIME, "clusters": [["us-east1", "gone"]]}}}
         broker = FakeBroker(assets={FOLDER_A: ["team-a"]}, listings={"team-a": ""})
         document = self._build(broker, _scope(folders=[FOLDER_A.split("/")[1]]), previous)
-        self.assertEqual(document["clusters"]["team-a"], {"at": document["resolvedAt"], "clusters": []})
+        self.assertEqual(document["clusters"]["team-a"], {"at": document["resolvedAt"], "clusters": [], "complete": True})
 
     def test_the_listing_is_sorted(self):
         broker = FakeBroker(assets={FOLDER_A: ["team-a"]},
@@ -1880,3 +1903,108 @@ class ListingFixtureTest(unittest.TestCase):
         # digest of the bytes the publisher stored rather than recomputing them.
         self.assertEqual(gzip.decompress(fixture.read_bytes()), pub.listing_json(clusters))
         self.assertEqual(gzip.decompress(pub.encode_listing(clusters)), pub.listing_json(clusters))
+
+
+class ClustersCompletenessTest(unittest.TestCase):
+    """Each `clusters` entry says whether its listing is complete (#10388): gcloud exits 0 on a
+    `clusters list` some locations did not answer and names them on stderr. The warning is the
+    text the fleet-audit collectors' fixtures carry."""
+
+    setUp = BuildDocumentTest.setUp
+    _build = BuildDocumentTest._build
+    SILENT = ("WARNING: The following zones did not respond: "
+              "[us-central1-b, us-east1]. List results may be incomplete.\n")
+
+    def test_an_incomplete_listing_publishes_its_clusters_as_not_complete(self):
+        broker = FakeBroker(assets={FOLDER_A: ["team-a"]}, listings={"team-a": "prod us-central1-a\n"},
+                            warnings={"team-a": self.SILENT})
+        document = self._build(broker, _scope(folders=[FOLDER_A.split("/")[1]]))
+        self.assertEqual(document["clusters"]["team-a"],
+                         {"at": document["resolvedAt"], "clusters": [["us-central1-a", "prod"]],
+                          "complete": False, "missingLocations": ["us-central1-b", "us-east1"]})
+        # The listing answered, so the row is confirmed as before: completeness is the map's.
+        self.assertEqual(BuildDocumentTest._rows(document)["team-a"]["outcome"], rec.OUTCOME_OK)
+
+    def test_a_complete_listing_publishes_complete_true_and_no_missing_locations(self):
+        broker = FakeBroker(assets={FOLDER_A: ["team-a"]},
+                            warnings={"team-a": "WARNING: Accessing a Kubernetes Engine cluster requires kubectl.\n"})
+        document = self._build(broker, _scope(folders=[FOLDER_A.split("/")[1]]))
+        for project in ("team-a", MANAGEMENT):
+            with self.subTest(project):
+                self.assertEqual(document["clusters"][project],
+                                 {"at": document["resolvedAt"], "clusters": [["us-central1", "prod"]], "complete": True})
+
+    def test_a_carried_entry_keeps_its_completeness_and_an_older_ones_lack_of_it(self):
+        entries = {
+            "team-a": {"at": PREVIOUS_TIME, "clusters": [["us-east1", "a"]], "complete": False,
+                       "missingLocations": ["us-east1-b"]},
+            "team-b": {"at": PREVIOUS_TIME, "clusters": [["us-east1", "b"]], "complete": True},
+            # Written by a publisher from before #10388: not known complete, and it stays so.
+            "team-c": {"at": PREVIOUS_TIME, "clusters": [["us-east1", "c"]]},
+        }
+        raw = json.dumps({"v": 1, "resolvedAt": PREVIOUS_TIME, "state": "ok", "projects": [
+            {"id": p, "via": [FOLDER_A], "outcome": "ok", "confirmedAt": PREVIOUS_TIME} for p in entries],
+            "clusters": entries})
+        previous = pub.parse_document(raw)
+        self.assertEqual(previous["clusters"], entries)
+        broker = FakeBroker(assets={FOLDER_A: list(entries)}, probes={p: DENIED_STDERR for p in entries})
+        document = self._build(broker, _scope(folders=[FOLDER_A.split("/")[1]]), previous)
+        for project, entry in entries.items():
+            with self.subTest(project):
+                self.assertEqual(document["clusters"][project], entry)
+        self.assertNotIn("complete", document["clusters"]["team-c"])
+
+    def test_malformed_completeness_is_dropped_and_reads_not_known_complete(self):
+        base = {"at": PREVIOUS_TIME, "clusters": [["us-east1", "a"]]}
+        for name, extra in {
+            "complete not a bool": {"complete": "true"},
+            "complete as a number": {"complete": 1},
+            "complete with missing locations": {"complete": True, "missingLocations": ["us-east1-b"]},
+            "incomplete with no locations key": {"complete": False},
+            "locations not a list": {"complete": False, "missingLocations": "us-east1-b"},
+            "a location not a string": {"complete": False, "missingLocations": ["us-east1-b", 7]},
+            "locations with no complete": {"missingLocations": ["us-east1-b"]},
+        }.items():
+            with self.subTest(name):
+                self.assertEqual(pub._clean_clusters({"p": {**base, **extra}}), {"p": base})
+        self.assertEqual(pub._clean_clusters({"p": {**base, "complete": False, "missingLocations": []}}),
+                         {"p": {**base, "complete": False, "missingLocations": []}},
+                         "incomplete with no location named is still incomplete")
+
+    def test_a_probe_answer_that_does_not_say_is_not_known_complete(self):
+        # Only a ClusterListing carries completeness; any other answer writes no `complete`.
+        out = pub._clusters_map(["p"], {"p": ([("p", "c", "us-east1")], rec.OUTCOME_OK)}, None, PREVIOUS_TIME)
+        self.assertEqual(out, {"p": {"at": PREVIOUS_TIME, "clusters": [["us-east1", "c"]]}})
+
+    CLUSTERS = {"team-a": {"at": PREVIOUS_TIME, "clusters": [["us-east1", "a"]], "complete": False,
+                           "missingLocations": ["us-east1-b"]},
+                "team-b": {"at": PREVIOUS_TIME, "clusters": [], "complete": True}}
+
+    def test_the_listing_object_round_trips_the_new_keys_under_its_digest(self):
+        document = {"v": 1, "resolvedAt": "2026-12-15T10:00:00Z", "memberHash": MEMBER_HASH_VECTOR_HASH,
+                    "state": pub.STATE_OK, "excludedProjects": [], "projects": [], "clusters": dict(self.CLUSTERS)}
+        with mock.patch.object(pub, "write_listing") as write:
+            pub.attach_listing(document, "kube-agents", "pa-scope-clusters")
+        data = write.call_args[0][2]
+        self.assertEqual(data, pub.encode_listing(self.CLUSTERS))
+        self.assertEqual(document[pub.DOC_CLUSTERS_REF]["sha256"], hashlib.sha256(data).hexdigest())
+        self.assertEqual(pub.decode_listing(data, document[pub.DOC_CLUSTERS_REF]), self.CLUSTERS)
+        self.assertEqual(pub._clean_clusters(pub.decode_listing(data, document[pub.DOC_CLUSTERS_REF])), self.CLUSTERS,
+                         "main() carries a dropped map from the listing object with its completeness")
+
+    def test_the_size_bounds_count_the_new_keys(self):
+        document = {"v": 1, "resolvedAt": "2026-12-15T10:00:00Z", "memberHash": MEMBER_HASH_VECTOR_HASH,
+                    "state": pub.STATE_OK, "excludedProjects": [], "projects": [], "clusters": dict(self.CLUSTERS)}
+        bare = {p: {k: e[k] for k in ("at", "clusters")} for p, e in self.CLUSTERS.items()}
+        # A bound the bare entries fit and the full ones do not: the full ones are what is measured.
+        bound = (len(pub.listing_json(bare)) + len(pub.listing_json(self.CLUSTERS))) // 2
+        with mock.patch.object(pub, "LISTING_MAX_JSON_BYTES", bound), mock.patch.object(pub, "write_listing") as write, \
+                mock.patch.object(pub, "log"):
+            pub.attach_listing(document, "kube-agents", "pa-scope-clusters")
+        write.assert_not_called()
+        self.assertEqual(document[pub.DOC_CLUSTERS_OVERFLOW], 2)
+        rows_only = len(json.dumps({k: v for k, v in document.items() if k != "clusters"}, separators=(",", ":")))
+        with mock.patch.object(pub, "MAX_DOCUMENT_BYTES", rows_only + 40), mock.patch.object(pub, "log"):
+            published = json.loads(pub.encode_document(document))
+        self.assertNotIn("clusters", published)
+        self.assertEqual(published[pub.DOC_CLUSTERS_OMITTED], 2)
