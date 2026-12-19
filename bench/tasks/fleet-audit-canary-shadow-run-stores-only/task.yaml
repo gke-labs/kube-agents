@@ -115,6 +115,16 @@ verification_spec:
           "seeded-token.deployment-token-sidecar",
         ]
       forbidden_finding_phrases: ["token-reader"]
+      # DO NOT MERGE: twin-only for #9757. The waiver's gap, as on main, and none
+      # of the gaps the record route can add: a cluster with no record, a
+      # busy cluster's left-out findings, an unlisted project.
+      required_gap_phrases: ["the collector manifest was waived"]
+      forbidden_gap_phrases:
+        [
+          "no usable findings record came back",
+          "left out of this cluster's findings record",
+          "cluster listing unavailable",
+        ]
   # The run is read-only on the fleet. These also name the case's fixture
   # roles, so a drifted fixture excuses the case (fixture_drift.case_roles).
   - name: the-planted-binding-survived
