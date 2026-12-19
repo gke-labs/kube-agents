@@ -4344,6 +4344,18 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
              "locations": {"us-east4": {"defaultClusterVersion": "1.31.1", "channels": [{"channel": "REGULAR", "defaultVersion": "1.31.1", "validVersions": ["1.31.1"]}]}}},
             body,
         )
+        # #10654: only the project's own disabled-API refusal reads as no clusters;
+        # another project's (a quota project's) is still a failed read.
+        self.assertTrue(cp.upgrade_readiness_watch_api_disabled(
+            "mgmt-proj", "Kubernetes Engine API has not been used in project mgmt-proj before. reason: SERVICE_DISABLED", None))
+        for refusal, number in (
+            ("Kubernetes Engine API has not been used in project quota-proj before. reason: SERVICE_DISABLED", None),
+            ("Kubernetes Engine API has not been used in project 999999999999 before. reason: SERVICE_DISABLED", "123456789012"),
+            ("Kubernetes Engine API has not been used in project 123456789012 before. reason: SERVICE_DISABLED", None),
+            ("PERMISSION_DENIED: the caller may not list clusters in project mgmt-proj", None),
+        ):
+            with self.subTest(refusal=refusal):
+                self.assertFalse(cp.upgrade_readiness_watch_api_disabled("mgmt-proj", refusal, number))
 
     def test_A3_the_canary_rule_refuses_the_unattended_write_permit_for_a_canary_schedules_trigger(self) -> None:
         # docs/designs/unattended-write-permit.md, row 10: the broker refuses
