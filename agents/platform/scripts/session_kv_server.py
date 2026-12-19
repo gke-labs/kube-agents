@@ -4121,6 +4121,8 @@ def _create_gateway_session(api_url: str, session_id: str, headers: Dict[str, st
 # stripped (untrusted_text.strip_unsafe), the shared prompt tokens blunted
 # (untrusted_text.LLM_PROMPT_DELIMITER_TOKENS), and a backtick, tab or line
 # break replaced with DRIFT_DEFANG_PLACEHOLDER, as _defang_drift_field does,
+# and a run of three or more hyphens shortened to two, so no value can spell
+# the copy-verbatim markers (--- BEGIN/END ... ---) that bound the card body;
 # then cut. The field cap is room for a Kubernetes name (253 characters).
 EVENT_FIELD_MAX_CHARS = 256
 EVENT_MESSAGE_MAX_CHARS = 2048
@@ -4129,6 +4131,7 @@ _EVENT_PROMPT_TOKENS = tuple(
     for pattern, replacement in untrusted_text.LLM_PROMPT_DELIMITER_TOKENS
 )
 _EVENT_UNSAFE_CHARS_RE = re.compile(r"[`\r\n\t]")
+_EVENT_MARKER_DASHES_RE = re.compile(r"-{3,}")
 
 
 def _defang_event_field(value: Any, max_chars: int = EVENT_FIELD_MAX_CHARS) -> str:
@@ -4138,6 +4141,7 @@ def _defang_event_field(value: Any, max_chars: int = EVENT_FIELD_MAX_CHARS) -> s
     for pattern, replacement in _EVENT_PROMPT_TOKENS:
         text = pattern.sub(replacement, text)
     text = _EVENT_UNSAFE_CHARS_RE.sub(DRIFT_DEFANG_PLACEHOLDER, text)
+    text = _EVENT_MARKER_DASHES_RE.sub("--", text)
     if len(text) > max_chars:
         text = text[:max_chars] + "…"
     return text
@@ -5019,8 +5023,8 @@ def _defang_drift_field(value: Any) -> str:
 
     This is the drift path's own defence and touches nothing the event path
     executes -- `inject_message` dispatches on `kind` before either renderer
-    runs. The event path has the same exposure with a different threat model
-    and is not changed here.
+    runs. The event prompts have their own, wider helper,
+    `_defang_event_field`.
 
     The blast radius if it is bypassed is bounded by what the two agents can
     do: the front door's only tool is `kanban_create` and the Cluster Agent is
