@@ -271,6 +271,35 @@ FEED_EVENTS_DEFAULT_LIMIT = 50
 FEED_EVENTS_MAX_LIMIT = 500
 # `since` on the feed: the ledger's own `created_at` form, UTC, no zone.
 FEED_EVENTS_SINCE_FORMAT = "%Y-%m-%d %H:%M:%S"
+# `GET /v1/events`: the ledger read the weekday recap makes through the
+# findings listener, with the events key (findings_key.derive_events) alone.
+# `since` is required and no older than the recap's longest window, Monday's
+# (eod_report_generator.WEEKEND_WINDOW_HOURS), so one request reads the last
+# three days of the ledger and no more; a holder of the key that asks again
+# every few days reads more over time. The skew is allowed at both ends: the recap
+# computes its `since` on another pod's clock, a moment before this server
+# reads its own.
+EVENTS_READ_MAX_AGE_HOURS = 72
+EVENTS_READ_CLOCK_SKEW_SECONDS = 300
+EVENTS_READ_MAX_LIMIT = FEED_EVENTS_MAX_LIMIT
+# The 503 of a ledger the read cannot open or query (no file, no table, no
+# index, a column the statement names). The SQLite message goes to the log.
+EVENTS_READ_UNREADABLE_DETAIL = "the events ledger cannot be read"
+# What a row of `GET /v1/events` carries when an older ledger lacks the column:
+# the recap's own readings (eod_report_generator.load_intercepted_events).
+# `delivery_error` was never migrated, and a table without it records no
+# failure; a ledger without `duplicate_of` or `excluded` folded and excluded
+# nothing.
+EVENTS_READ_TOLERATED_COLUMNS = (("delivery_error", ""), ("duplicate_of", None), ("excluded", 0))
+# The columns the recap reads with no fallback. A ledger without `cluster` or
+# `object_uid` is one record_intercepted_event cannot write to, so it stays
+# empty; it is refused with 503 rather than answered as a quiet day, as the
+# recap reports it as a failure. Without `id`, `created_at` or `reason`, which
+# the statement names, the read itself fails, and that is a 503 too.
+EVENTS_READ_REQUIRED_COLUMNS = (
+    "id", "cluster", "namespace", "workload", "object_uid", "object_kind", "reason", "message",
+    "severity", "occurrences", "notified", "created_at",
+)
 FEED_TASKS_DEFAULT_LIMIT = 50
 FEED_TASKS_MAX_LIMIT = 200
 # Per-task child rows `GET /v1/tasks/{id}` returns, the same ceilings the admin
@@ -940,6 +969,31 @@ def verify_findings_key(
     except HTTPException as refused:
         if refused.status_code != HTTPStatus.UNAUTHORIZED or not _is_findings_key(authorization, x_api_key):
             raise
+
+
+def verify_events_key(
+    authorization: str = Header(default=""),
+    x_api_key: str = Header(default=""),
+) -> None:
+    """Admit the events key alone, on `GET /v1/events`.
+
+    The events key (``findings_key.derive_events``) is the second key the
+    findings listener forwards with, and this route is the only one that takes
+    it. Neither the session-KV key nor the findings key passes here: the
+    listener holds no session-KV key, and the findings key opens the findings
+    routes alone. Fails closed as :func:`verify_api_key` does: with the
+    session-KV key unset there is no events key, and every request is refused.
+    """
+    expected = _expected_api_key()
+    if not expected:
+        logger.error(
+            "%s is not set — refusing every authenticated request. "
+            "Re-run provisioning so the pod secret carries a session KV key.",
+            SESSION_KV_AUTH_ENV,
+        )
+        raise HTTPException(status_code=503, detail="session KV authentication is not configured")
+    if not findings_key.matches_events(_presented_api_key(authorization, x_api_key), expected):
+        raise HTTPException(status_code=401, detail="invalid or missing API key")
 
 
 # Identity fields that predate pseudonymisation. `user_id` is only plaintext on
@@ -11065,6 +11119,100 @@ def list_intercepted_events(
         "events": events,
         "truncated": len(rows) > limit,
         "next_since_id": max([cursor_floor] + [event["id"] for event in events]),
+    }
+
+
+# The window read of `GET /v1/events`. `SELECT *` so that a column an older
+# ledger lacks is a missing key of the row, read as the recap reads it
+# (EVENTS_READ_TOLERATED_COLUMNS), with one statement; the route returns the
+# columns it names and no other. The drift and stall rows are left out here,
+# as the recap leaves them out (eod_report_generator.load_intercepted_events):
+# it never reads them, and a drift row's message names the person whose
+# change it records. INDEXED BY: with `id > ?` beside the window,
+# the planner would otherwise walk the rowid from the cursor, which with
+# `since_id=0` is the whole ledger; the index bounds the read to the window's
+# rows, which the 72-hour floor on `since` bounds in turn.
+_EVENTS_READ_SQL = (
+    "SELECT * FROM intercepted_events INDEXED BY idx_intercepted_events_created_at "
+    "WHERE created_at >= ? AND id > ? AND reason NOT IN (?, ?) ORDER BY id ASC LIMIT ?"
+)
+
+
+def _events_read_since(since: Optional[str], now: datetime) -> str:
+    """`since` re-rendered in the ledger's form, or HTTPException(400).
+
+    Missing, malformed, more than the skew ahead of `now`, or older than
+    EVENTS_READ_MAX_AGE_HOURS (and the skew) before it: each is refused.
+    `now` is naive UTC, as `created_at` is.
+    """
+    if since is None:
+        raise HTTPException(status_code=400, detail="since is required")
+    try:
+        parsed = datetime.strptime(since, FEED_EVENTS_SINCE_FORMAT)
+    except ValueError:
+        raise HTTPException(
+            status_code=400,
+            detail="since must be a UTC time of the form YYYY-MM-DD HH:MM:SS",
+        )
+    skew = timedelta(seconds=EVENTS_READ_CLOCK_SKEW_SECONDS)
+    if parsed > now + skew:
+        raise HTTPException(status_code=400, detail="since is in the future")
+    if parsed < now - timedelta(hours=EVENTS_READ_MAX_AGE_HOURS) - skew:
+        raise HTTPException(
+            status_code=400,
+            detail=f"since must be no more than {EVENTS_READ_MAX_AGE_HOURS} hours ago",
+        )
+    # Re-rendered, so an unpadded field cannot reach the string compare.
+    return parsed.strftime(FEED_EVENTS_SINCE_FORMAT)
+
+
+@app.get("/v1/events", dependencies=[Depends(verify_events_key)])
+def list_events(
+    since: Optional[str] = None,
+    since_id: int = 0,
+    limit: int = EVENTS_READ_MAX_LIMIT,
+) -> Dict[str, Any]:
+    """The event ledger from `since` on, oldest first, for the weekday recap.
+
+    Every row but the drift and stall rows, which the recap leaves out and
+    never reads. `since` (required, the ledger's `created_at` form, UTC, at most
+    EVENTS_READ_MAX_AGE_HOURS old) bounds the window; `since_id` pages it,
+    so a reader passes back `next_since_id` while `truncated` is true and sees
+    each row once. Read-only, like `GET /v1/intercepted-events`.
+    """
+    since = _events_read_since(since, datetime.now(timezone.utc).replace(tzinfo=None))
+    since_id = _validate_non_negative_int64(since_id, "since_id")
+    limit = _clamp_limit(limit, EVENTS_READ_MAX_LIMIT)
+    try:
+        with closing(_read_only(SESSION_KV_DB_PATH)) as conn:
+            cursor = conn.execute(
+                _EVENTS_READ_SQL, (since, since_id, DRIFT_LEDGER_REASON, STALL_LEDGER_REASON, limit + 1)
+            )
+            present = {column[0] for column in cursor.description}
+            rows = cursor.fetchall()
+    except sqlite3.OperationalError as exc:
+        logger.warning("GET /v1/events could not read the ledger: %s", exc)
+        raise HTTPException(status_code=503, detail=EVENTS_READ_UNREADABLE_DETAIL)
+    missing = [column for column in EVENTS_READ_REQUIRED_COLUMNS if column not in present]
+    if missing:
+        raise HTTPException(
+            status_code=503,
+            detail=f"intercepted_events is missing {', '.join(missing)}, so nothing can write to it",
+        )
+    events = [
+        {
+            **{column: row[column] for column in EVENTS_READ_REQUIRED_COLUMNS},
+            **{
+                column: row[column] if column in present else absent
+                for column, absent in EVENTS_READ_TOLERATED_COLUMNS
+            },
+        }
+        for row in rows[:limit]
+    ]
+    return {
+        "events": events,
+        "truncated": len(rows) > limit,
+        "next_since_id": max([since_id] + [event["id"] for event in events]),
     }
 
 
