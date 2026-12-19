@@ -818,3 +818,73 @@ func TestTheFirePathSettlesOnlyAReleaseLater(t *testing.T) {
 		})
 	}
 }
+
+// An upgrade that skipped a release: the fire release is before this one,
+// but A2A gateway pods from before the fire path are still running. While any
+// gateway pod runs another image nothing migrated yields, with the reason; a
+// rollout of the same image keeps yields; once the old pods are gone the job
+// yields.
+func TestNoMigratedJobYieldsWhileAGatewayPodRunsAnotherImage(t *testing.T) {
+	ctx := context.Background()
+	savedRoster, savedMig := hermesCronRoster, hermesCronMigrationInRelease
+	t.Cleanup(func() { hermesCronRoster, hermesCronMigrationInRelease = savedRoster, savedMig })
+	hermesCronRoster, hermesCronMigrationInRelease = []string{"compliance-audit"}, true
+	runClaimsTestEnv(t, runClaimsTestOperator)
+	withProfileReleases(t, hermesCronThisRelease(), "", "0.1.0", "0.1.0")
+	policy, binding := shippedProvenancePolicy(t)
+	policy.UID = types.UID("the-policy-uid")
+	policy.CreationTimestamp = metav1.NewTime(hermesCronTestPolicySince.Add(-time.Hour))
+	binding.CreationTimestamp = metav1.NewTime(hermesCronTestPolicySince)
+	agent := hermesCronAgent(hermesCronOff, 2)
+	agent.Spec.Harness = &agentv1alpha1.HarnessSpec{Tuning: &agentv1alpha1.TuningSpec{RunClaims: ptr.To(true)}}
+	agent.Status.Conditions = []metav1.Condition{{Type: platformAgentConditionProvenancePolicy, Status: metav1.ConditionTrue, Reason: provenancePolicyReasonInPlace}}
+	gatewayPod := func(name, image string) *corev1.Pod {
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: agent.Namespace, Labels: map[string]string{"app": a2aGatewayName(agent)}},
+			Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: a2aGatewayContainerName, Image: image}}},
+		}
+	}
+	current := a2aGatewayImage()
+	for _, tc := range []struct {
+		name   string
+		pods   []client.Object
+		yields bool
+	}{
+		{"an old gateway pod beside a new one", []client.Object{gatewayPod("gw-old", "registry.example/gateway:0.58.0"), gatewayPod("gw-new", current)}, false},
+		{"a same-image rollout", []client.Object{gatewayPod("gw-a", current), gatewayPod("gw-b", current)}, true},
+		{"the old pods gone", []client.Object{gatewayPod("gw-new", current)}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			scheme := setupScheme()
+			objs := append([]client.Object{agent.DeepCopy(), policy.DeepCopy(), binding.DeepCopy(),
+				ownedBuiltin(agent, "compliance-audit", "fleet-audit", false), migratedSched("alice-report", "alice", "j1", nil)}, tc.pods...)
+			cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).
+				WithStatusSubresource(&agentv1alpha1.PlatformAgent{}).WithInterceptorFuncs(fakeServerSideApplyInterceptors()).Build()
+			r := &PlatformAgentReconciler{Client: cl, APIReader: cl, Scheme: scheme, Recorder: record.NewFakeRecorder(16),
+				BuiltinSchedules: func(*agentv1alpha1.PlatformAgent) []builtinSchedule {
+					return []builtinSchedule{liveRow("compliance-audit")}
+				}}
+			r.self.name = testOperatorUsername
+			cur := &agentv1alpha1.PlatformAgent{}
+			if err := cl.Get(ctx, client.ObjectKeyFromObject(agent), cur); err != nil {
+				t.Fatal(err)
+			}
+			if err := r.reconcileHermesCron(ctx, cur, hermesCronTestImage()); err != nil {
+				t.Fatal(err)
+			}
+			cm := &corev1.ConfigMap{}
+			if err := cl.Get(ctx, client.ObjectKey{Namespace: agent.Namespace, Name: hermesCronYieldConfigMapName(agent)}, cm); err != nil {
+				t.Fatal(err)
+			}
+			listed := strings.Contains(cm.Data[hermesCronYieldKey], `"j1"`)
+			c := apimeta.FindStatusCondition(cur.Status.Conditions, hermesCronConditionType)
+			if c == nil {
+				t.Fatalf("no HermesCron condition: %+v", cur.Status)
+			}
+			says := c != nil && strings.Contains(c.Message, "gw-old")
+			if listed != tc.yields || says == tc.yields {
+				t.Fatalf("listed %v, condition %+v, status %+v, conds %+v", listed, c, cur.Status.HermesCron, cur.Status.Conditions)
+			}
+		})
+	}
+}
