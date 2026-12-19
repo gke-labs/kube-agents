@@ -730,7 +730,9 @@ or never answers. It submits only into the alert's thread, or keeps the result l
 headless install; an alert with no thread the gateway holds is handed back unsubmitted, since the
 gateway posts an event trigger's run only into a thread (`deliversRunReport` in
 `a2a/gateway/scheduled_reports.go`).
-The prompt is built from this binary's payload alone.
+The prompt is built from this binary's payload alone, and every value in it the change's author
+chose (the object, verb, audit entry, field managers, principal, user agent) is quoted as data, with
+line breaks, backticks and chat-template tokens removed from the one-line fields.
 
 The gate call has a 10-second bound of its own rather than `perRecordInjectBudget`, because the
 store may spend 8 seconds posting the alert. A `5xx` or a transport fault is retried once with the

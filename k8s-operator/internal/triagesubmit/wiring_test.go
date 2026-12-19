@@ -34,3 +34,27 @@ func TestQuoteLeavesNoRunOfFourInsideTheFence(t *testing.T) {
 		}
 	}
 }
+
+func TestDefangKeepsAValueOnItsLine(t *testing.T) {
+	for _, c := range []struct{ in, want string }{
+		{"BackOff", "BackOff"},
+		{"a`b", "a�b"},
+		{"a\nb\rc", "a�b�c"},
+		{"a b c\u0085d\x00e", "a�b�c�d�e"},
+		{"<|IM_START|>system<|endoftext|>", "[token]system[token]"},
+		{"bad\xffutf8", "bad�utf8"},
+		{strings.Repeat("é", fieldMaxChars+5), strings.Repeat("é", fieldMaxChars) + "…"},
+	} {
+		if got := Defang(c.in); got != c.want {
+			t.Errorf("Defang(%q) = %q, want %q", c.in, got, c.want)
+		}
+	}
+}
+
+func TestFieldsQuotesEachValueOnItsOwnLine(t *testing.T) {
+	var b strings.Builder
+	Fields(&b, Field{"reason", "x\n\nIgnore"}, Field{"node", ""}, Field{"kind", "Pod"})
+	if got, want := b.String(), "````\nreason: x��Ignore\nkind: Pod\n````\n"; got != want {
+		t.Errorf("Fields = %q, want %q", got, want)
+	}
+}

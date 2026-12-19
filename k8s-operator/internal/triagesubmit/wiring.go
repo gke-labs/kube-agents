@@ -20,6 +20,7 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // What both watchers share around the flow: its wiring, the run's parameters,
@@ -39,6 +40,53 @@ const (
 )
 
 var backtickRun = regexp.MustCompile("`{4,}")
+
+// controlToken is the chat-template control tokens the store removes from
+// what it quotes (session_kv_server.py _CONTROL_TOKEN_RE).
+var controlToken = regexp.MustCompile(`(?i)<\|(?:im_start|im_end|endoftext|system|user|assistant)\|>`)
+
+// The field defang, as the store's _defang_drift_field: control tokens
+// become [token], and a character that would let a value leave its line or
+// its span becomes U+FFFD; past fieldMaxChars it is cut, with an ellipsis.
+const (
+	fieldMaxChars    = 200
+	fieldPlaceholder = "\ufffd"
+)
+
+// Defang makes one value the observed system chose safe to put on a line of
+// its own inside a quoted block: no chat-template control token, no line
+// break, control character or backtick, at most fieldMaxChars characters.
+func Defang(s string) string {
+	s = strings.ToValidUTF8(s, fieldPlaceholder)
+	s = controlToken.ReplaceAllString(s, "[token]")
+	s = strings.Map(func(r rune) rune {
+		if r == '`' || unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
+			return '\ufffd'
+		}
+		return r
+	}, s)
+	if r := []rune(s); len(r) > fieldMaxChars {
+		s = string(r[:fieldMaxChars]) + "…"
+	}
+	return s
+}
+
+// Field is one "name: value" line of a Fields block.
+type Field struct{ Name, Value string }
+
+// Fields writes fields to b as one fenced block of data, one defanged
+// "name: value" line each, skipping empty values: every value the observed
+// system wrote is quoted, never text the prompt itself says.
+func Fields(b *strings.Builder, fields ...Field) {
+	b.WriteString(quoteFence + "\n")
+	for _, f := range fields {
+		if f.Value == "" {
+			continue
+		}
+		b.WriteString(f.Name + ": " + Defang(f.Value) + "\n")
+	}
+	b.WriteString(quoteFence + "\n")
+}
 
 // breakFences splits a run of four or more backticks into runs of at most
 // three, separated by spaces.
@@ -98,7 +146,7 @@ func Quote(b *strings.Builder, s string, max int) {
 		s = strings.ToValidUTF8(s[:max], "") + quoteTruncated
 	}
 	b.WriteString(quoteFence + "\n")
-	b.WriteString(breakFences(s))
+	b.WriteString(breakFences(controlToken.ReplaceAllString(s, "[token]")))
 	b.WriteString("\n" + quoteFence + "\n")
 }
 
