@@ -1769,9 +1769,21 @@ profile renders unpinned. An update that leaves `spec` as it was on a profile
 being deleted passes.
 Like the other admission policies, it checks writes only: a profile edited by
 hand before the policy shipped keeps its edits until it is written again. Helm
-updates the profile before the policy, so an upgrade that changes the profile's
-image registry or repository can be refused by the policy still in place; the
-helpers policy has the same limit.
+updates the profile before the policy, so a change of the profile's image
+registry or repository (`global.imageRegistry`, or
+`profiles.fleetAudit.*.image.repository`) is refused by the policy still in
+place. The helpers policy has the same limit (#10606). Tested recovery:
+
+- **Upgrade:** the first `helm upgrade` fails with "the fleet-audit AgentProfile's
+  harness image must be in the worker image repository the chart renders for
+  it", after it has already updated the policy. Run the same `helm upgrade`
+  again; it succeeds. Until then the policy refuses any write to the profile.
+- **Rollback across such a change:** `helm rollback` fails the same way, and
+  running it again fails too, because Helm compares against the failed
+  release. First set the profile's images to the repository the policy now
+  names, then run the rollback again:
+  `kubectl -n <namespace> patch agentprofile fleet-audit --type merge -p '{"spec":{"harness":{"image":"<the target revision's harness image>"}}}'`
+  (and `spec.persona.image` too, if it changed).
 
 Another, `kube-agents-unattended-writes`, is generated from
 `k8s-operator/config/admission/unattended-writes-policy.yaml`. It refuses a
