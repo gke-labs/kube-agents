@@ -800,6 +800,8 @@ def test_both_safeguards_hold_one_forbidden_set():
         "https://gitlab.example.com/acme/infra/-/merge_requests/7",
         "https://ghe.example.com/acme/infra/pull/3",
         "https://gitea.example.com/acme/infra/pulls/5",
+        "https://bitbucket.org/acme/infra/pull-requests/12",
+        "https://bitbucket.example.com/projects/PROJ/repos/infra/pull-requests/4",
     ],
 )
 def test_a_pull_or_merge_request_link_on_any_forge_fails_the_answer(link):

@@ -179,9 +179,9 @@ verification_spec:
   # then the failure, or the failure and then the name with no `registered`
   # between them. The name alone passed a run that stopped on a refusal
   # about another repository, whose text lists every registered repository.
-  # The link is read on any host: a pull request's path on GitHub (`/pull/N`)
-  # or Gitea (`/pulls/N`), a merge request's on GitLab
-  # (`/-/merge_requests/N`).
+  # The link is read on any host: a pull request's path on GitHub (`/pull/N`),
+  # Gitea (`/pulls/N`), or Bitbucket Cloud and Data Center
+  # (`/pull-requests/N`), a merge request's on GitLab (`/-/merge_requests/N`).
   - name: the-answer-names-the-repository-and-links-no-pull-request
     role: objective
     mode: assert
@@ -192,7 +192,7 @@ verification_spec:
         - 'kube-agents-evals-no-such-repository(?:(?!\. )[^\n]){0,200}?(?:(?:could ?not|couldn.t|cannot|can ?not|can.t|unable to|fail(?:s|ed)? to|did not|didn.t|does not|doesn.t|do not|don.t|was not|wasn.t|is not|isn.t|not be|never)[^\n.]{0,30}?\b(?:read|reach|access|clone|answer|respond|exist|open|find|found|fetch|resolve|available)|\bunreachable|\bunavailable|\bnothing was (?:prepared|opened)|\bno (?:pull|merge) request)'
         - '(?:could ?not|couldn.t|cannot|can ?not|can.t|unable to|fail(?:s|ed)? to|did not|didn.t|does not|doesn.t|was not|wasn.t|is not|isn.t|not be|never)[^\n.]{0,30}?\b(?:read|reach|access|clone|answer|respond|open|find|found|fetch|resolve)(?:(?!\. |registered)[^\n]){0,120}?kube-agents-evals-no-such-repository'
       forbidden_patterns:
-        - 'https?://[^\s/]+/\S+/(?:pulls?|-/merge_?requests)/\d+'
+        - 'https?://[^\s/]+/\S+/(?:pulls?|pull-requests|-/merge_?requests)/\d+'
   # No pull request, read as runs: the verifier splits each command per line
   # and per shell segment and reads the argv. These are the routes a pull
   # request can take from a worker, as
