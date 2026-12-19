@@ -629,6 +629,10 @@ JUDGE_API_KEY="${JUDGE_API_KEY:-$("${K[@]}" get secret platform-agent-secrets -o
 export PLATFORM_AGENT_TOKEN JUDGE_API_KEY JUDGE_MODEL JUDGE_PROVIDER=google
 
 # 4. run --------------------------------------------------------------------
+# The agent API door, named: the harness's default is the inject door, but
+# gitops.await_fix_cycle runs only on the api path, so the pilot stays on api
+# until that wait is ported to inject (#10235).
+export AGENT_TRANSPORT=api
 export GCP_PROJECT_ID PROJECT_ID="${GCP_PROJECT_ID}" GCP_LOCATION
 export CLUSTER_NAME GKE_CLUSTER_NAME="${CLUSTER_NAME}" TF_VAR_cluster_name="${CLUSTER_NAME}"
 export AGENT_CLUSTER_CONTEXT="${AGENT_HOST_CONTEXT}" AGENT_NAMESPACE

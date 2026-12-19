@@ -1,0 +1,408 @@
+"""Tests for the Hermes cron off-switch's persistent mark.
+
+Covers the entrypoint step (hermes_cron_yield_mark.py), the cron syncs that
+honour the mark while the operator's list still marks the job
+(cron_jobs_sync.merge_job, profile_scaffold.merge_cron_store and
+suspend_cron_jobs, through profile_scaffold.yield_mark_holds), and what a
+rollback does: the release before the mark (testdata/hermes_cron_yield_mark/,
+see its README) gives ``enabled`` back to the image, and this one keeps a
+marked job off.
+"""
+
+from __future__ import annotations
+
+import importlib.machinery
+import importlib.util
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[2]
+sys.path.insert(1, str(HERE.parents[1] / "platform" / "scripts"))
+
+import cron_jobs_sync  # noqa: E402
+import hermes_cron_yield_mark as mark_step  # noqa: E402
+import profile_scaffold  # noqa: E402
+
+GATE = REPO / "deploy" / "docker" / "patches" / "cron_off_gate.py"
+FIXTURES = HERE / "testdata" / "hermes_cron_yield_mark"
+MARK = {"enabled": False, "disabled_by": "kube-agents-hermes-cron"}
+NO_SUSPEND = {"suspendAll": False, "overrides": {}}
+
+
+def _load(name: str, path: Path):
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    spec = importlib.util.spec_from_loader(name, loader)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    loader.exec_module(module)
+    return module
+
+
+gate = profile_scaffold.load_yield_gate(str(GATE))
+# The release before the mark. Its cron_jobs_sync imports cron_jobs_lock from
+# profile_scaffold, which resolves to this release's: the lock is not under test.
+n_sync = _load("n_cron_jobs_sync", FIXTURES / "cron_jobs_sync.py.fixture")
+n_scaffold = _load("n_profile_scaffold", FIXTURES / "profile_scaffold.py.fixture")
+
+
+class ListFixture(unittest.TestCase):
+    """Points the syncs and the step at the gate in this tree and a yield list in a temp dir."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.home = Path(self.tmp.name)
+        self.listing = self.home / "yield.json"
+        keys = (gate.SWITCH_ENV, gate.YIELD_FILE_ENV, profile_scaffold.YIELD_GATE_ENV)
+        saved = {k: os.environ.get(k) for k in keys}
+
+        def restore():
+            for key, value in saved.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+            gate._reset_for_tests()
+
+        self.addCleanup(restore)
+        os.environ[profile_scaffold.YIELD_GATE_ENV] = str(GATE)
+        self.no_list()
+
+    def no_list(self):
+        gate._reset_for_tests()
+        os.environ.pop(gate.SWITCH_ENV, None)
+        os.environ.pop(gate.YIELD_FILE_ENV, None)
+
+    def list(self, document):
+        """Mount a list (None: named but not there)."""
+        gate._reset_for_tests()
+        os.environ[gate.SWITCH_ENV] = gate.SWITCH_OFF
+        os.environ[gate.YIELD_FILE_ENV] = str(self.listing)
+        if document is None:
+            self.listing.unlink(missing_ok=True)
+        else:
+            self.listing.write_text(document if isinstance(document, str) else json.dumps(document), encoding="utf-8")
+            st = self.listing.stat()
+            os.utime(self.listing, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
+
+
+class TheMarkIsOneValueTest(unittest.TestCase):
+    def test_every_copy_of_the_mark_is_the_gates(self):
+        self.assertEqual(cron_jobs_sync.YIELD_MARK_PRIOR_FIELD, gate.MARK_PRIOR_FIELD)
+        for module in (cron_jobs_sync, profile_scaffold):
+            with self.subTest(module=module.__name__):
+                self.assertEqual((module.YIELD_MARK_FIELD, module.YIELD_MARK_VALUE), (gate.MARK_FIELD, gate.MARK_VALUE))
+        self.assertEqual(profile_scaffold.DEFAULT_YIELD_GATE, "/opt/hermes/tools/cron_off_gate.py")
+
+
+class HonourTest(ListFixture):
+    """This release's syncs keep a marked job off while the list marks it; the image's enabled: false still wins."""
+
+    def setUp(self):
+        super().setUp()
+        self.list({"yield": ["oobe", "compliance-audit", "x"], "mark": ["oobe", "compliance-audit", "x"]})
+
+    def test_merge_job_keeps_a_marked_job_off(self):
+        self.assertIs(cron_jobs_sync.merge_job({"id": "oobe", "enabled": True}, {"id": "oobe", **MARK})["enabled"], False)
+        self.assertIs(cron_jobs_sync.merge_job({"id": "oobe", "enabled": True}, {"id": "oobe", "enabled": False})["enabled"], True)
+        self.assertIs(cron_jobs_sync.merge_job({"id": "oobe", "enabled": False}, {"id": "oobe"})["enabled"], False)
+
+    def test_merge_cron_store_and_suspend_keep_a_marked_job_off(self):
+        image = {"jobs": [{"id": "compliance-audit", "enabled": True}, {"id": "stall-watch", "enabled": True}]}
+        live = {"jobs": [{"id": "compliance-audit", **MARK, "last_run_at": "t"}, {"id": "stall-watch", "enabled": False}]}
+        held = profile_scaffold.suspend_cron_jobs(profile_scaffold.merge_cron_store(image, live), image, NO_SUSPEND)
+        by_id = {j["id"]: j for j in held["jobs"]}
+        self.assertIs(by_id["compliance-audit"]["enabled"], False)
+        self.assertEqual(by_id["compliance-audit"]["last_run_at"], "t")
+        self.assertIs(by_id["stall-watch"]["enabled"], True)
+
+    def test_the_mark_never_turns_a_job_on(self):
+        image = {"jobs": [{"id": "x", "enabled": False}]}
+        live = {"jobs": [{"id": "x", "disabled_by": "kube-agents-hermes-cron", "enabled": True}]}
+        merged = profile_scaffold.merge_cron_store(image, live)
+        self.assertIs(profile_scaffold.suspend_cron_jobs(merged, image, NO_SUSPEND)["jobs"][0]["enabled"], False)
+
+    def test_another_disabled_by_value_is_not_the_mark(self):
+        self.assertIs(cron_jobs_sync.merge_job({"id": "oobe", "enabled": True},
+                                               {"id": "oobe", "enabled": False, "disabled_by": "someone"})["enabled"], True)
+
+    def test_a_planted_mark_for_an_id_outside_the_list_is_ignored(self):
+        self.assertIs(cron_jobs_sync.merge_job({"id": "stall-watch", "enabled": True}, {"id": "stall-watch", **MARK})["enabled"], True)
+        image = {"jobs": [{"id": "stall-watch", "enabled": True}]}
+        merged = profile_scaffold.merge_cron_store(image, {"jobs": [{"id": "stall-watch", **MARK}]})
+        self.assertIs(profile_scaffold.suspend_cron_jobs(merged, image, NO_SUSPEND)["jobs"][0]["enabled"], True)
+
+    def test_an_unreadable_list_keeps_a_marked_job_off(self):
+        self.list("{not json")
+        self.assertIs(cron_jobs_sync.merge_job({"id": "stall-watch", "enabled": True}, {"id": "stall-watch", **MARK})["enabled"], False)
+
+    def test_no_list_honours_no_mark(self):
+        for setup in (self.no_list, lambda: self.list(None)):
+            setup()
+            self.assertIs(cron_jobs_sync.merge_job({"id": "oobe", "enabled": True}, {"id": "oobe", **MARK})["enabled"], True)
+
+    def test_no_gate_honours_no_mark(self):
+        os.environ[profile_scaffold.YIELD_GATE_ENV] = str(self.home / "no-gate.py")
+        self.assertIs(cron_jobs_sync.merge_job({"id": "oobe", "enabled": True}, {"id": "oobe", **MARK})["enabled"], True)
+
+
+class StepTest(ListFixture):
+    def store(self, relative: str, jobs) -> Path:
+        path = self.home / relative / "cron" / "jobs.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"jobs": jobs}), encoding="utf-8")
+        return path
+
+    def jobs(self, path: Path) -> dict:
+        return {j["id"]: j for j in json.loads(path.read_text(encoding="utf-8"))["jobs"]}
+
+    def run_step(self) -> int:
+        gate._reset_for_tests()
+        return mark_step.run(self.home, GATE)
+
+    def test_marks_the_listed_jobs_and_leaves_the_rest(self):
+        front = self.store(".", [{"id": "oobe", "enabled": True}, {"id": "profile-cron-tick", "enabled": True}])
+        platform = self.store("profiles/platform", [{"id": "compliance-audit", "enabled": True, "last_run_at": "t"},
+                                                    {"id": "stall-watch", "enabled": True}])
+        self.list({"yield": ["oobe", "compliance-audit", "stall-watch"], "mark": ["oobe", "compliance-audit"]})
+        self.assertEqual(self.run_step(), 0)
+        self.assertEqual({k: self.jobs(front)["oobe"][k] for k in MARK}, MARK)
+        self.assertNotIn("disabled_by", self.jobs(front)["profile-cron-tick"])
+        self.assertEqual({k: self.jobs(platform)["compliance-audit"][k] for k in MARK}, MARK)
+        self.assertEqual(self.jobs(platform)["compliance-audit"]["last_run_at"], "t")
+        self.assertNotIn("disabled_by", self.jobs(platform)["stall-watch"])  # yielded, not marked: in-process only
+        self.assertIs(self.jobs(platform)["stall-watch"]["enabled"], True)
+
+    def test_marking_records_what_the_mark_replaces_and_unmarking_gives_it_back(self):
+        platform = self.store("profiles/platform", [{"id": "was-off", "enabled": False}, {"id": "was-on", "enabled": True},
+                                                    {"id": "alice-job"}])
+        self.list({"yield": ["was-off", "was-on", "alice-job"], "mark": ["was-off", "was-on", "alice-job"]})
+        self.run_step()
+        jobs = self.jobs(platform)
+        self.assertEqual([jobs[i][cron_jobs_sync.YIELD_MARK_PRIOR_FIELD] for i in ("was-off", "was-on", "alice-job")], [False, True, True])
+        self.run_step()  # a second start doesn't overwrite the record with the mark's own false
+        self.assertIs(self.jobs(platform)["was-on"][cron_jobs_sync.YIELD_MARK_PRIOR_FIELD], True)
+        self.no_list()
+        self.run_step()
+        jobs = self.jobs(platform)
+        self.assertEqual([jobs[i]["enabled"] for i in ("was-off", "was-on", "alice-job")], [False, True, True])
+        for job in jobs.values():
+            self.assertNotIn(cron_jobs_sync.YIELD_MARK_PRIOR_FIELD, job)
+
+    def test_a_job_leaving_the_list_loses_its_mark_and_the_sync_restores_it(self):
+        platform = self.store("profiles/platform", [{"id": "compliance-audit", **MARK}])
+        self.list({"yield": ["compliance-audit"], "mark": []})
+        self.run_step()
+        job = self.jobs(platform)["compliance-audit"]
+        self.assertNotIn("disabled_by", job)
+        image = {"jobs": [{"id": "compliance-audit", "enabled": True}]}
+        merged = profile_scaffold.merge_cron_store(image, {"jobs": [job]})
+        self.assertIs(profile_scaffold.suspend_cron_jobs(merged, image, NO_SUSPEND)["jobs"][0]["enabled"], True)
+
+    def test_a_job_the_image_ships_off_stays_off_after_the_mark_clears(self):
+        platform = self.store("profiles/platform", [{"id": "retired", **MARK}])
+        self.run_step()
+        image = {"jobs": [{"id": "retired", "enabled": False}]}
+        merged = profile_scaffold.merge_cron_store(image, {"jobs": list(self.jobs(platform).values())})
+        self.assertIs(merged["jobs"][0]["enabled"], False)
+
+    def test_a_planted_mark_with_no_list_is_cleared_and_the_job_runs(self):
+        for setup in (self.no_list, lambda: self.list(None)):
+            with self.subTest(setup=setup):
+                front = self.store(".", [{"id": "oobe", **MARK}])
+                setup()
+                self.assertEqual(self.run_step(), 0)
+                job = self.jobs(front)["oobe"]
+                self.assertNotIn("disabled_by", job)
+                self.assertIs(cron_jobs_sync.merge_job({"id": "oobe", "enabled": True}, job)["enabled"], True)
+
+    def test_a_planted_mark_on_an_unlisted_job_is_cleared_at_the_next_start(self):
+        alice = self.store("profiles/alice", [{"id": "my-report", **MARK}])
+        self.store("profiles/platform", [{"id": "compliance-audit", "enabled": True}])
+        self.list({"yield": ["compliance-audit"], "mark": ["compliance-audit"]})
+        self.run_step()
+        self.assertNotIn("disabled_by", self.jobs(alice)["my-report"])
+
+    def test_an_unreadable_list_leaves_every_mark(self):
+        platform = self.store("profiles/platform", [{"id": "compliance-audit", **MARK}, {"id": "stall-watch", "enabled": True}])
+        before = platform.read_text(encoding="utf-8")
+        self.list("{not json")
+        self.assertEqual(self.run_step(), 0)
+        self.assertEqual(platform.read_text(encoding="utf-8"), before)
+
+    def test_a_mark_outside_the_yield_list_is_not_honoured(self):
+        platform = self.store("profiles/platform", [{"id": "stall-watch", "enabled": True}])
+        self.list({"yield": [], "mark": ["stall-watch"]})
+        self.run_step()
+        self.assertNotIn("disabled_by", self.jobs(platform)["stall-watch"])
+
+    def test_nothing_to_do_writes_nothing(self):
+        platform = self.store("profiles/platform", [{"id": "compliance-audit", **MARK}])
+        self.list({"yield": ["compliance-audit"], "mark": ["compliance-audit"]})
+        self.run_step()
+        mtime = platform.stat().st_mtime_ns
+        self.run_step()
+        self.assertEqual(platform.stat().st_mtime_ns, mtime)
+
+    def test_an_unreadable_store_is_a_warning_and_the_others_still_go(self):
+        bad = self.home / "profiles" / "alice" / "cron" / "jobs.json"
+        bad.parent.mkdir(parents=True)
+        bad.write_text("{not json", encoding="utf-8")
+        platform = self.store("profiles/platform", [{"id": "compliance-audit", "enabled": True}])
+        self.list({"yield": ["compliance-audit"], "mark": ["compliance-audit"]})
+        self.assertEqual(self.run_step(), 1)
+        self.assertEqual(self.jobs(platform)["compliance-audit"]["disabled_by"], "kube-agents-hermes-cron")
+
+    def test_no_gate_installed_clears_every_mark(self):
+        platform = self.store("profiles/platform", [{"id": "compliance-audit", **MARK}])
+        self.list({"yield": ["compliance-audit"], "mark": ["compliance-audit"]})
+        self.assertEqual(mark_step.run(self.home, self.home / "no-gate.py"), 0)
+        self.assertNotIn("disabled_by", self.jobs(platform)["compliance-audit"])
+
+
+class RollbackTest(ListFixture):
+    """A marked job through R, the release before it (N) and back, with each release's real syncs."""
+
+    IMAGE_PLATFORM = {"jobs": [{"id": "compliance-audit", "enabled": True, "schedule": "20 6 * * *"}]}
+    IMAGE_FRONT = [{"id": "oobe", "enabled": True}]
+
+    def setUp(self):
+        super().setUp()
+        self.list({"yield": ["compliance-audit", "oobe"], "mark": ["compliance-audit", "oobe"]})
+
+    def platform_start(self, scaffold, store):
+        merged = scaffold.merge_cron_store(self.IMAGE_PLATFORM, store)
+        return scaffold.suspend_cron_jobs(merged, self.IMAGE_PLATFORM, NO_SUSPEND)
+
+    def front_start(self, sync, jobs):
+        return [sync.merge_job(self.IMAGE_FRONT[0], j) for j in jobs]
+
+    def test_this_release_keeps_a_marked_job_off_and_the_one_before_turns_it_back_on(self):
+        marked_platform = {"jobs": [{"id": "compliance-audit", **MARK, "last_run_at": "t"}]}
+        marked_front = [{"id": "oobe", **MARK}]
+
+        on_r = self.platform_start(profile_scaffold, marked_platform)
+        self.assertIs(on_r["jobs"][0]["enabled"], False)
+        self.assertIs(self.front_start(cron_jobs_sync, marked_front)[0]["enabled"], False)
+
+        # The release before the mark gives `enabled` back to the image: why the
+        # operator marks a job only once the previous release honours the mark
+        # (and runs its replacement row).
+        on_n = self.platform_start(n_scaffold, on_r)
+        self.assertIs(on_n["jobs"][0]["enabled"], True)
+        self.assertIs(self.front_start(n_sync, marked_front)[0]["enabled"], True)
+        # It leaves the mark itself on the volume (a key the image doesn't ship),
+        self.assertEqual(on_n["jobs"][0]["disabled_by"], "kube-agents-hermes-cron")
+
+        # so a roll forward again keeps the job off from its first start.
+        self.assertIs(self.platform_start(profile_scaffold, on_n)["jobs"][0]["enabled"], False)
+
+    def test_an_unmarked_yielded_job_runs_on_the_release_before(self):
+        # Yielded in-process only (its row is new in this release): the release
+        # before deletes the row, so Hermes runs the job, and there is one runner.
+        plain = {"jobs": [{"id": "compliance-audit", "enabled": True}]}
+        self.assertIs(self.platform_start(n_scaffold, plain)["jobs"][0]["enabled"], True)
+
+
+class EntrypointTest(unittest.TestCase):
+    def test_marks_are_lifted_before_the_syncs_and_set_after_every_store_exists(self):
+        text = (REPO / "deploy" / "shared" / "docker-entrypoint.sh").read_text(encoding="utf-8")
+        lift = text.index('"$YIELD_MARK" --home "$TARGET_DIR" --phase lift')
+        mark = text.index('"$YIELD_MARK" --home "$TARGET_DIR" --phase mark')
+        self.assertLess(lift, text.index('"$CRON_SYNC" \\\n'))
+        self.assertLess(lift, text.index('--items "$(platform_sync_items)"'))
+        # After 2c-bis, the platform scaffold (2.5), its force-sync (2.6) and the
+        # optional profiles (2.6c).
+        for later_than in ('"$CRON_SYNC" \\\n', "# 2.5 Scaffold the Platform Agent", '--items "$(platform_sync_items)"', "# 2.6c Reconcile optional"):
+            self.assertLess(text.index(later_than), mark, later_than)
+        self.assertIn('|| echo "WARN: Hermes cron yield mark', text[lift:lift + 400])
+        self.assertIn('|| echo "WARN: Hermes cron yield mark failed', text[mark:mark + 400])
+
+
+class PhaseTest(ListFixture):
+    def store(self, relative: str, jobs) -> Path:
+        path = self.home / relative / "cron" / "jobs.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"jobs": jobs}), encoding="utf-8")
+        return path
+
+    def jobs(self, path: Path) -> dict:
+        return {j["id"]: j for j in json.loads(path.read_text(encoding="utf-8"))["jobs"]}
+
+    def test_lift_only_removes_and_mark_only_sets(self):
+        platform = self.store("profiles/platform", [{"id": "stale", **MARK}, {"id": "new", "enabled": True}])
+        self.list({"yield": ["new"], "mark": ["new"]})
+        mark_step.run(self.home, GATE, mark_step.PHASE_LIFT)
+        jobs = self.jobs(platform)
+        self.assertNotIn("disabled_by", jobs["stale"])
+        self.assertNotIn("disabled_by", jobs["new"])  # lift sets nothing
+        gate._reset_for_tests()
+        planted = self.store("profiles/alice", [{"id": "planted", **MARK}])
+        mark_step.run(self.home, GATE, mark_step.PHASE_MARK)
+        self.assertEqual(self.jobs(platform)["new"]["disabled_by"], "kube-agents-hermes-cron")
+        self.assertEqual(self.jobs(planted)["planted"]["disabled_by"], "kube-agents-hermes-cron")  # mark lifts nothing
+
+    def test_a_store_made_after_the_lift_is_marked_with_the_synced_value(self):
+        # A fresh volume: no platform store at 2c-pre; 2.5 scaffolds it with a
+        # suspended job off; 2.6d marks it and records that.
+        self.list({"yield": ["compliance-audit", "stall-watch"], "mark": ["compliance-audit", "stall-watch"]})
+        mark_step.run(self.home, GATE, mark_step.PHASE_LIFT)
+        platform = self.store("profiles/platform", [{"id": "compliance-audit", "enabled": True}, {"id": "stall-watch", "enabled": False}])
+        gate._reset_for_tests()
+        mark_step.run(self.home, GATE, mark_step.PHASE_MARK)
+        jobs = self.jobs(platform)
+        self.assertEqual([jobs[i]["disabled_by"] for i in ("compliance-audit", "stall-watch")], ["kube-agents-hermes-cron"] * 2)
+        self.assertEqual([jobs[i][cron_jobs_sync.YIELD_MARK_PRIOR_FIELD] for i in ("compliance-audit", "stall-watch")], [True, False])
+
+    def test_the_phase_flag_is_parsed(self):
+        self.assertEqual(mark_step.main(["--home", str(self.home), "--gate", str(GATE), "--phase", "lift"]), 0)
+        with self.assertRaises(SystemExit):
+            mark_step.main(["--home", str(self.home), "--phase", "everything"])
+
+
+class SpawnTest(ListFixture):
+    """A named profile whose only work is a mark to lift still gets a tick."""
+
+    def setUp(self):
+        super().setUp()
+        import profile_cron_tick
+
+        self.pct = profile_cron_tick
+        self.path = self.home / "jobs.json"
+
+    def due(self, jobs):
+        from datetime import datetime, timezone
+
+        self.path.write_text(json.dumps({"jobs": jobs}), encoding="utf-8")
+        gate._reset_for_tests()
+        return self.pct.due_job_ids(self.path, datetime(2026, 12, 16, tzinfo=timezone.utc))
+
+    def test_a_mark_the_list_no_longer_holds_is_due(self):
+        self.list({"yield": ["other"]})
+        self.assertEqual(self.due([{"id": "stall-watch", **MARK, "next_run_at": "2099-01-01T00:00:00+00:00"}]), ["stall-watch"])
+
+    def test_a_mark_still_held_an_unreadable_or_absent_list_or_another_off_job_is_not(self):
+        held = {"id": "stall-watch", **MARK, "next_run_at": "2099-01-01T00:00:00+00:00"}
+        self.list({"yield": ["stall-watch"], "mark": ["stall-watch"]})
+        self.assertEqual(self.due([held]), [])
+        self.list("{not json")
+        self.assertEqual(self.due([held]), [])
+        self.no_list()
+        self.assertEqual(self.due([held]), [])
+        self.list({"yield": []})
+        self.assertEqual(self.due([{"id": "paused", "enabled": False}, {"id": "x", "enabled": False, "disabled_by": "someone"}]), [])
+
+    def test_a_mark_on_a_job_still_yielded_but_no_longer_marked_is_not_due(self):
+        # The scan takes the yield branch for it and leaves the mark alone, so
+        # a tick would have nothing to do; the mark lifts at the next start.
+        self.list({"yield": ["stall-watch"], "mark": []})
+        self.assertEqual(self.due([{"id": "stall-watch", **MARK, "next_run_at": "2099-01-01T00:00:00+00:00"}]), [])
+
+
+if __name__ == "__main__":
+    unittest.main()
