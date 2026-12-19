@@ -647,6 +647,14 @@ _INJECT_DEFAULT_TIMEOUT = "1800"
 # the marker above; ``test_scoring.py`` asserts the two strings agree.
 DELEGATION_CEILING_MARKER = "KUBE_AGENTS_DELEGATION_CEILING"
 
+# The marker the harness leads an errors line with when a templated reply
+# (``[bench:templated-reply]``) sent nothing: no match, an empty capture, or an
+# opening that didn't complete. ``scoring.py`` matches it and fails the
+# repetition whatever the case's checks say, so a run with no reply can't pass
+# on its other objectives. Duplicated in ``scoring.py`` for the same reason as
+# the markers above; ``test_scoring.py`` asserts the two strings agree.
+TEMPLATED_REPLY_FAILED_MARKER = "KUBE_AGENTS_TEMPLATED_REPLY_FAILED"
+
 # The note on a record's errors when the session store could not be read and the
 # delegation wait fell back to the trajectory's cards, so the record may hold the
 # acknowledgement in place of the delegated answer. ``scoring.py`` matches it to
@@ -7067,9 +7075,12 @@ class KubeAgentsHarness(AgentHarness):
     def _templated_reply_failed(
         opening: AgentResult, exchange: inject.Exchange, replay: templated_reply.Replay, reason: str
     ) -> AgentResult:
-        """The opening as the run, failed: :data:`templated_reply.ENTRY` in ``error``, and the reason on ``errors``."""
+        """The opening as the run, failed: :data:`templated_reply.ENTRY` in ``error``, and the reason on
+        ``errors`` led by :data:`TEMPLATED_REPLY_FAILED_MARKER`, which ``scoring.classify_rep`` fails."""
         opening.trajectory.append(templated_reply.failure_entry(exchange.conversation, replay, reason))
-        opening.errors.append(f"{templated_reply.DIRECTIVE}: {reason}, so no reply was sent")
+        opening.errors.append(
+            f"{TEMPLATED_REPLY_FAILED_MARKER}: {templated_reply.DIRECTIVE}: {reason}, so no reply was sent"
+        )
         return opening
 
     def _execute_card_wake(self, replay: card_wake.Replay, workspace_path: Path | None) -> AgentResult:
