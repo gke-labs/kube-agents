@@ -34,6 +34,9 @@ LEASE = "compliance-audit"
 BROKER_KEY_CASES = (
     Path(__file__).resolve().parents[3] / "k8s-operator" / "internal" / "controller" / "testdata" / "managed_repo_broker_keys.json"
 )
+# Lists with an element that is not an entry and what the operator's removal
+# writes for each, shared with its TestTheRemovalReadsAListElementByElement.
+MIXED_LIST_CASES = BROKER_KEY_CASES.with_name("managed_repos_mixed_lists.json")
 
 
 def setUpModule():
@@ -1278,6 +1281,31 @@ class TestRepositoryKeysMatchTheOperator(WorkspaceTestCase):
                 with patch.dict(os.environ, {"GITOPS_STATE_PATH": str(state / "managed_repos")}):
                     keys = gitops_workspace._repository_keys(entries, "managed_repos")
                 self.assertEqual([case["key"]] if case["key"] else [], keys)
+
+
+class TestTheOperatorsRemovalLeavesNoWriteToADeclaredContextRepository(WorkspaceTestCase):
+    """The operator removes a `managed_repos` entry the spec declares `context` from a list read element by element.
+
+    The shared table holds, for each list, what the operator writes back. The
+    operator's test holds it to that; this one holds that the write gate reads
+    the declared repository as managed before the removal and not after it.
+    """
+
+    def keys(self, text):
+        with patch.dict(os.environ, {"GITOPS_STATE_PATH": str(self.tmp_path / "managed_repos")}):
+            return gitops_workspace._repository_keys(gitops_workspace._parse_repos_json(text), "managed_repos")
+
+    def test_every_shared_list_loses_the_declared_repository(self):
+        table = json.loads(MIXED_LIST_CASES.read_text(encoding="utf-8"))
+        declared = table["declaredKey"]
+        self.assertEqual([declared], self.keys(json.dumps([table["declared"]])))
+        self.assertTrue(table["cases"])
+        for case in table["cases"]:
+            with self.subTest(case=case["name"]):
+                self.assertIn(declared, self.keys(case["stored"]))
+                after = self.keys(case["after"])
+                self.assertEqual(case["keysAfter"], after)
+                self.assertNotIn(declared, after)
 
 
 class TestContextRepos(WorkspaceTestCase):
