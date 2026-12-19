@@ -40,6 +40,12 @@
 # script at, spec.scriptsOnly true, no spec.tools, and its harness and persona images in the
 # repositories this chart renders for it from profiles.helpers and global.imageRegistry (any tag
 # or digest).
+# And templates/fleet-audit-admission-policy.yaml, written in the chart: the fleet-audit
+# AgentProfile must keep dry_run (and may add report_only) as its only parameters, neither
+# required, no clusterRef, targetShape or yieldToPinned, no repositoryReads, scriptsOnly, tools,
+# scripts, bus topics or ServiceAccount of its own, tiers within read and unattended, and its harness and persona images
+# in the repositories this chart renders for it from profiles.fleetAudit and global.imageRegistry
+# (any tag or digest). The profile still renders where this policy doesn't ship.
 # And templates/unattended-writes-admission-policy.yaml: a new or changed entry of the
 # PlatformAgent's spec.schedules.unattendedWrites carries the requester's user name in
 # setBy, and the web console changes no entry. The operator uses an entry of that list

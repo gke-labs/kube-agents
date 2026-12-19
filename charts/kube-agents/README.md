@@ -1749,6 +1749,43 @@ leaves `spec` as it was on a profile being deleted passes too, so the
 operator's finalizer removal completes the delete of a profile that no longer
 matches.
 
+Another, `kube-agents-fleet-audit-shape`, is also written in the chart
+(`templates/fleet-audit-admission-policy.yaml`), with no copy under
+`k8s-operator/config`. On a create or update of an `AgentProfile` named
+`fleet-audit` in the release's namespace, it refuses `spec.parameters` other
+than `dry_run` and, optionally, `report_only` (neither required), a
+`spec.clusterRef` or `spec.targetShape`, `spec.yieldToPinned`,
+`spec.repositoryReads` or `spec.scriptsOnly` set true, any
+`spec.tools` or `spec.scripts` entry, a bus topic, a
+`spec.identity.serviceAccountName`, a tier other than `read` or `unattended`,
+and a `spec.harness.image` or `spec.persona.image` outside the repository the
+chart renders for the profile (`profiles.fleetAudit.harness.image.repository`
+and `profiles.fleetAudit.persona.image.repository`, through
+`global.imageRegistry`), followed by anything but a tag, a digest, or both.
+`spec.delegates` may be either value. The operator runs the fleet-audit
+built-ins on whatever profile holds that name, so the policy checks the content,
+as the helpers one does. It renders whether or not `profiles.fleetAudit.enabled`,
+and the profile doesn't depend on it: where admission policies are off, the
+profile renders unpinned. An update that leaves `spec` as it was on a profile
+being deleted passes.
+Like the other admission policies, it checks writes only: a profile edited by
+hand before the policy shipped keeps its edits until it is written again. Helm
+updates the profile before the policy, so a change of the profile's image
+registry or repository (`global.imageRegistry`, or
+`profiles.fleetAudit.*.image.repository`) is refused by the policy still in
+place. The helpers policy has the same limit (#10606). Tested recovery:
+
+- **Upgrade:** the first `helm upgrade` fails with "the fleet-audit AgentProfile's
+  harness image must be in the worker image repository the chart renders for
+  it", after it has already updated the policy. Run the same `helm upgrade`
+  again; it succeeds. Until then the policy refuses any write to the profile.
+- **Rollback across such a change:** `helm rollback` fails the same way, and
+  running it again fails too, because Helm compares against the failed
+  release. First set the profile's images to the repository the policy now
+  names, then run the rollback again:
+  `kubectl -n <namespace> patch agentprofile fleet-audit --type merge -p '{"spec":{"harness":{"image":"<the target revision's harness image>"}}}'`
+  (and `spec.persona.image` too, if it changed).
+
 Another, `kube-agents-unattended-writes`, is generated from
 `k8s-operator/config/admission/unattended-writes-policy.yaml`. It refuses a
 create or update of a `PlatformAgent` that adds or changes an entry of
@@ -2073,7 +2110,11 @@ enabled and the operator's schedules on, the operator runs the
 `fleet-consistency-drift-canary` and `upgrade-retrospective-canary` built-ins
 weekly, shadow runs that keep their reports in the report store (and the
 retrospective its ledger and guards) and post nothing. Its children go to the `cluster` profile,
-which must list `unattended` for a scheduled run's children.
+which must list `unattended` for a scheduled run's children. With admission
+policies on (Kubernetes 1.30 or later), the `kube-agents-fleet-audit-shape`
+admission policy holds an `AgentProfile/fleet-audit` in the release's namespace
+to that shape, whether or not the profile is enabled; with them off the profile
+still renders, unpinned.
 
 `profiles.helpers.enabled` (default `false`) renders `AgentProfile/helpers`, which
 runs the install's deterministic helper scripts as script-run tasks: each task
