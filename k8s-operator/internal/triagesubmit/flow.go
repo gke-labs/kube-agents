@@ -63,8 +63,9 @@ func (f *Flow) now() time.Time {
 }
 
 // Run submits s for the allowed answer ans and reports the outcome to the
-// store: /started with the task id, or /legacy on a refusal or when no try got
-// an answer, so the store's own start triages the row instead. The answer
+// store: /started with the task id, or /legacy on a refusal, when no try got
+// an answer, or when the alert has no thread to deliver into (not submitted at
+// all), so the store's own start triages the row instead. The answer
 // supplies the row, the session and the alert; s supplies everything the run
 // is built from. A row the Record already holds a task for is not submitted
 // again: a replayed allow is one run.
@@ -89,9 +90,14 @@ func (f *Flow) Run(ctx context.Context, ans Answer, s Submission, gatedAt time.T
 
 	s.SessionID = ans.SessionID
 	s.Alert = ans.Alert
-	res := f.Submitter.Submit(ctx, s)
 	e := Entry{At: f.now(), GatedAt: gatedAt}
+	var res Result
+	if s.Deliverable() {
+		res = f.Submitter.Submit(ctx, s)
+	}
 	switch {
+	case !s.Deliverable():
+		e.Reply = ReplyNoDelivery
 	case res.Submitted():
 		e.Reply, e.TaskID = ReplySubmitted, res.TaskID
 	case res.Err == nil:

@@ -142,8 +142,8 @@ type Alert struct {
 	GatewayHeld bool   `json:"gateway_held"`
 	ThreadID    string `json:"thread_id"`
 	// Platform and ChatID name the thread's chat. The store answers them
-	// only with ThreadID (the #9970 follow-up under #6572); until it does,
-	// a result goes to the home channel rather than the alert's thread.
+	// only with ThreadID; a store that doesn't (before #10589) leaves the
+	// watcher no thread, and the row goes back to it with /legacy.
 	Platform string `json:"platform,omitempty"`
 	ChatID   string `json:"chat_id,omitempty"`
 }

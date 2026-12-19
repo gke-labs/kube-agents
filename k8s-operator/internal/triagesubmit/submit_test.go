@@ -78,6 +78,7 @@ func sampleSubmission() Submission {
 		SessionID:  "evt-abc123",
 		Prompt:     "Triage the CrashLoopBackOff of pod web-1 in namespace shop.",
 		Parameters: map[string]string{"cluster": "prod-1"},
+		Alert:      &Alert{Status: "posted", GatewayHeld: true, Platform: "slack", ChatID: "C1", ThreadID: "1700.1"},
 	}
 }
 
@@ -107,42 +108,63 @@ func TestSubmitSendsTheWatchersOwnTaskUnderTheSessionKey(t *testing.T) {
 	if got.IdempotencyKey != "event-watcher/k8s-event/evt-abc123" || got.Profile != Profile {
 		t.Errorf("key %q profile %q", got.IdempotencyKey, got.Profile)
 	}
-	if got.Delivery != (delivery{Mode: "chat", JobKey: "event-watcher-triage"}) {
-		t.Errorf("delivery %+v, want the home channel", got.Delivery)
+	if got.Delivery != (delivery{Mode: "thread", JobKey: "event-watcher-triage", Platform: "slack", ChatID: "C1", ThreadID: "1700.1"}) {
+		t.Errorf("delivery %+v, want the alert's thread", got.Delivery)
 	}
 	if bus.dls[0] > submitTryTimeout || bus.dls[0] <= 0 {
 		t.Errorf("try deadline %v, want at most %v", bus.dls[0], submitTryTimeout)
 	}
 }
 
-func TestDeliveryGoesToTheAlertsThreadOnlyWhenTheGateNamedAllOfIt(t *testing.T) {
+// TestDeliveryIsTheAlertsThreadOrNone: a thread only when the gate named all
+// of it, local on a headless install, and otherwise no delivery at all. Never
+// chat: the gateway posts an event trigger's chat run nowhere
+// (deliversRunReport), so it would be a run whose result nobody sees.
+func TestDeliveryIsTheAlertsThreadOrNone(t *testing.T) {
 	held := func(p, c, th string) *Alert {
 		return &Alert{Status: "posted", GatewayHeld: true, Platform: p, ChatID: c, ThreadID: th}
 	}
-	chat := delivery{Mode: modeChat, JobKey: "event-watcher-triage"}
+	none := delivery{}
 	for _, c := range []struct {
 		name  string
 		alert *Alert
-		want  delivery
+		want  delivery // zero: no delivery
 	}{
-		{"no alert", nil, chat},
+		{"no alert", nil, none},
 		{"headless", &Alert{Status: AlertStatusHeadless}, delivery{Mode: modeLocal, JobKey: "event-watcher-triage"}},
 		{"slack thread", held("slack", "C1", "1700.1"), delivery{Mode: modeThread, JobKey: "event-watcher-triage", Platform: "slack", ChatID: "C1", ThreadID: "1700.1"}},
 		{"google chat thread", held("google_chat", "spaces/A", "spaces/A/threads/B"), delivery{Mode: modeThread, JobKey: "event-watcher-triage", Platform: "google_chat", ChatID: "spaces/A", ThreadID: "spaces/A/threads/B"}},
-		{"not gateway held (queued)", &Alert{Status: "queued", Platform: "slack", ChatID: "C1", ThreadID: "1700.1"}, chat},
-		{"thread but no platform (store before the platform field)", &Alert{Status: "posted", GatewayHeld: true, ThreadID: "1700.1"}, chat},
-		{"teams has no thread delivery", held("teams", "19:x", "t1"), chat},
-		{"padded chat id", held("slack", " C1", "1700.1"), chat},
-		{"control character in thread", held("slack", "C1", "17\n00"), chat},
-		{"over-long thread", held("slack", "C1", strings.Repeat("x", threadTargetMaxLen+1)), chat},
+		{"not gateway held (queued)", &Alert{Status: "queued", Platform: "slack", ChatID: "C1", ThreadID: "1700.1"}, none},
+		{"thread but no platform (store before the platform field)", &Alert{Status: "posted", GatewayHeld: true, ThreadID: "1700.1"}, none},
+		{"thread but no chat id", &Alert{Status: "posted", GatewayHeld: true, Platform: "slack", ThreadID: "1700.1"}, none},
+		{"teams has no thread delivery", held("teams", "19:x", "t1"), none},
+		{"padded chat id", held("slack", " C1", "1700.1"), none},
+		{"control character in thread", held("slack", "C1", "17\n00"), none},
+		{"over-long thread", held("slack", "C1", strings.Repeat("x", threadTargetMaxLen+1)), none},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			s := sampleSubmission()
 			s.Alert = c.alert
-			if got := s.delivery(); got != c.want {
+			got, ok := s.delivery()
+			if ok != (c.want != none) || s.Deliverable() != ok {
+				t.Fatalf("delivery ok=%v Deliverable=%v, want %v", ok, s.Deliverable(), c.want != none)
+			}
+			if ok && got != c.want {
 				t.Errorf("delivery %+v, want %+v", got, c.want)
 			}
 		})
+	}
+}
+
+// TestASubmissionWithNoDeliveryIsNeverSent: Submit itself refuses to send one,
+// whatever its caller checked.
+func TestASubmissionWithNoDeliveryIsNeverSent(t *testing.T) {
+	bus := &fakeBus{steps: []busStep{{reply: `{"taskId":"t-1"}`}}}
+	s := sampleSubmission()
+	s.Alert = &Alert{Status: "posted", GatewayHeld: true, Platform: "teams", ChatID: "19:x", ThreadID: "t1"}
+	res := (&Submitter{Bus: bus}).Submit(context.Background(), s)
+	if !errors.Is(res.Err, ErrNoDelivery) || res.Submitted() || bus.count() != 0 {
+		t.Fatalf("result %+v after %d sends, want ErrNoDelivery and nothing sent", res, bus.count())
 	}
 }
 

@@ -162,8 +162,19 @@ func TestFlowHandsTheRowBackOnARefusalOrNoAnswer(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			store := &fakeStore{}
-			f, clk := newFlow(t, &fakeBus{steps: c.steps}, store)
+			bus := &fakeBus{steps: c.steps}
+			f, clk := newFlow(t, bus, store)
 			out, err := f.Run(context.Background(), allow("7"), sampleSubmission(), clk.t)
+			// Every try is the thread delivery: a refusal is never resent
+			// as chat, a run the gateway would post nowhere.
+			if bus.count() != len(c.steps) {
+				t.Errorf("%d sends, want %d", bus.count(), len(c.steps))
+			}
+			for i, raw := range bus.sent {
+				if d := decodeSubmit(t, raw).Delivery; d.Mode != modeThread {
+					t.Errorf("send %d delivery %+v, want the thread on every try", i+1, d)
+				}
+			}
 			if (err != nil) != c.wantErr {
 				t.Errorf("err %v", err)
 			}
@@ -174,6 +185,59 @@ func TestFlowHandsTheRowBackOnARefusalOrNoAnswer(t *testing.T) {
 				t.Errorf("store calls %q", got)
 			}
 		})
+	}
+}
+
+// TestAnAlertThatCannotThreadIsHandedBackUnsubmitted: with no thread to
+// deliver into, nothing is submitted (a chat run would post nowhere) and the
+// row goes back with /legacy, so the store's own start triages it.
+func TestAnAlertThatCannotThreadIsHandedBackUnsubmitted(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		alert *Alert
+	}{
+		{"no alert", nil},
+		{"no chat id (a store before the gate named it)", &Alert{Status: "posted", GatewayHeld: true, Platform: "slack", ThreadID: "1700.1"}},
+		{"not gateway held", &Alert{Status: "posted", Platform: "slack", ChatID: "C1", ThreadID: "1700.1"}},
+		{"teams", &Alert{Status: "posted", GatewayHeld: true, Platform: "teams", ChatID: "19:x", ThreadID: "t1"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			store := &fakeStore{}
+			bus := &fakeBus{steps: []busStep{{reply: `{"taskId":"t-1"}`}}}
+			f, clk := newFlow(t, bus, store)
+			ans := allow("8")
+			ans.Alert = c.alert
+			out, err := f.Run(context.Background(), ans, sampleSubmission(), clk.t)
+			if err != nil || out.Route != RouteLegacy || out.Entry.Reply != ReplyNoDelivery {
+				t.Fatalf("outcome %+v err %v", out, err)
+			}
+			if bus.count() != 0 {
+				t.Errorf("%d submissions, want none", bus.count())
+			}
+			if got := store.routeCalls(); len(got) != 1 || got[0] != "/v1/triage-gate/8/legacy {}" {
+				t.Errorf("store calls %q", got)
+			}
+			if e, ok := f.Record.Lookup(8); !ok || e.Reply != ReplyNoDelivery || e.TaskID != "" {
+				t.Errorf("record %+v %v", e, ok)
+			}
+		})
+	}
+}
+
+// TestAHeadlessAlertIsSubmittedLocal: an install with no chat surface keeps
+// the result local; that is a delivery, so the run is submitted.
+func TestAHeadlessAlertIsSubmittedLocal(t *testing.T) {
+	store := &fakeStore{}
+	bus := &fakeBus{steps: []busStep{{reply: `{"taskId":"t-1"}`}}}
+	f, clk := newFlow(t, bus, store)
+	ans := allow("5")
+	ans.Alert = &Alert{Status: AlertStatusHeadless}
+	out, err := f.Run(context.Background(), ans, sampleSubmission(), clk.t)
+	if err != nil || out.Route != RouteStarted || bus.count() != 1 {
+		t.Fatalf("outcome %+v err %v after %d sends", out, err, bus.count())
+	}
+	if d := decodeSubmit(t, bus.sent[0]).Delivery; d.Mode != modeLocal {
+		t.Errorf("delivery %+v, want local", d)
 	}
 }
 

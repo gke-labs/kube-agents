@@ -28,6 +28,10 @@ const (
 	// ReplyNone: the watcher submitted and no try got an answer, or the
 	// submission never left the watcher (it failed validation).
 	ReplyNone = "none"
+	// ReplyNoDelivery: the alert has no thread the gateway would post the
+	// result into, and the install is not headless, so nothing was
+	// submitted (Submission.Deliverable).
+	ReplyNoDelivery = "no_delivery"
 )
 
 // Entry is what the watcher knows about one gated row.

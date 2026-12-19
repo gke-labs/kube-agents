@@ -132,7 +132,7 @@ func gateHandler(t *testing.T, daemon *gateDaemon, env map[string]string, bus tr
 }
 
 func driftAllow(n int) (int, string) {
-	return 200, `{"decision":"allow","ledger_row_id":"11","session_id":"sid-1","alert":{"status":"posted","gateway_held":true,"thread_id":"1700.1"}}`
+	return 200, `{"decision":"allow","ledger_row_id":"11","session_id":"sid-1","alert":{"status":"posted","gateway_held":true,"platform":"slack","chat_id":"C1","thread_id":"1700.1"}}`
 }
 
 func TestDriftAllowSubmitsTheDetectorsOwnRun(t *testing.T) {
@@ -253,7 +253,7 @@ func TestDriftGateErrorsThatARetryCannotClear(t *testing.T) {
 
 func TestDriftPromptIsTheChangesFactsAlone(t *testing.T) {
 	daemon := &gateDaemon{features: []string{triagesubmit.GateFeature}, gate: func(int) (int, string) {
-		return 200, `{"decision":"allow","reason":"STORE-REASON","duplicate_of":"STORE-DUP","pull_request":"STORE-PR","ledger_row_id":"3","session_id":"sid-1","alert":{"status":"posted","thread_id":"STORE-THREAD"}}`
+		return 200, `{"decision":"allow","reason":"STORE-REASON","duplicate_of":"STORE-DUP","pull_request":"STORE-PR","ledger_row_id":"3","session_id":"sid-1","alert":{"status":"posted","gateway_held":true,"platform":"slack","chat_id":"C1","thread_id":"STORE-THREAD"}}`
 	}}
 	bus := &driftBus{reply: `{"taskId":"t"}`}
 	h := gateHandler(t, daemon, driftSubmitEnv, bus)

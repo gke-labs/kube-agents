@@ -157,7 +157,7 @@ func crashEvent(uid string) TriageEvent {
 
 func allowReply(row string) func() (int, string) {
 	return func() (int, string) {
-		return 200, `{"decision":"allow","ledger_row_id":"` + row + `","session_id":"k8s-evt-b","alert":{"status":"posted","gateway_held":true,"thread_id":"1700.1"}}`
+		return 200, `{"decision":"allow","ledger_row_id":"` + row + `","session_id":"k8s-evt-b","alert":{"status":"posted","gateway_held":true,"platform":"slack","chat_id":"C1","thread_id":"1700.1"}}`
 	}
 }
 
@@ -223,9 +223,9 @@ func TestAnAllowSubmitsTheWatchersOwnRun(t *testing.T) {
 	if sub.Parameters["project"] != "proj-1" || sub.Parameters["cluster"] != "prod-1" || sub.Parameters["location"] != "us-east4" {
 		t.Errorf("parameters %v", sub.Parameters)
 	}
-	// No platform in the answer (a store before #10587): the home channel.
-	if sub.Delivery.Mode != "chat" {
-		t.Errorf("delivery %q, want chat until the gate names the platform", sub.Delivery.Mode)
+	// The gate named the alert's platform, chat and thread: the thread.
+	if sub.Delivery.Mode != "thread" {
+		t.Errorf("delivery %q, want the alert's thread", sub.Delivery.Mode)
 	}
 	// Delivered: the incident holds, and a second sighting goes nowhere.
 	d.Dispatch(context.Background(), ev)
@@ -241,6 +241,27 @@ func TestARefusalHandsTheRowBack(t *testing.T) {
 	d.Dispatch(context.Background(), crashEvent("u1"))
 	if bus.n() != 1 || store.count(isRoute("/legacy")) != 1 || store.count(isRoute("/started")) != 0 {
 		t.Errorf("calls %v, want /legacy", store.calls)
+	}
+}
+
+// TestAnAllowWithNoThreadHandsTheRowBackUnsubmitted: a store that names no
+// chat for the alert (before #10589), or a Teams alert, leaves no thread to
+// deliver into. The gateway posts a watcher's chat run nowhere, so nothing is
+// submitted and the row goes back with /legacy.
+func TestAnAllowWithNoThreadHandsTheRowBackUnsubmitted(t *testing.T) {
+	for _, alert := range []string{
+		`{"status":"posted","gateway_held":true,"thread_id":"1700.1"}`,
+		`{"status":"posted","gateway_held":true,"platform":"teams","chat_id":"19:x","thread_id":"t1"}`,
+	} {
+		store := &gateStore{features: []string{triagesubmit.GateFeature}, gate: func() (int, string) {
+			return 200, `{"decision":"allow","ledger_row_id":"6","session_id":"k8s-evt-b","alert":` + alert + `}`
+		}}
+		bus := &replyBus{reply: `{"taskId":"t"}`}
+		d := newGateDispatcher(t, store, bus, "")
+		d.Dispatch(context.Background(), crashEvent("u1"))
+		if bus.n() != 0 || store.count(isRoute("/legacy")) != 1 || store.count(isRoute("/started")) != 0 || store.count(isInject) != 0 {
+			t.Errorf("alert %s: %d submits, calls %v, want /legacy alone", alert, bus.n(), store.calls)
+		}
 	}
 }
 
@@ -340,7 +361,7 @@ func TestThePromptIsTheEventsFactsAlone(t *testing.T) {
 	// The store's answer reaches the run only as delivery: none of its text
 	// is in the prompt, whatever it says.
 	store := &gateStore{features: []string{triagesubmit.GateFeature}, gate: func() (int, string) {
-		return 200, `{"decision":"allow","reason":"STORE-REASON","duplicate_of":"STORE-DUP","pull_request":"STORE-PR","ledger_row_id":"9","session_id":"k8s-evt-b","alert":{"status":"posted","gateway_held":true,"thread_id":"STORE-THREAD"}}`
+		return 200, `{"decision":"allow","reason":"STORE-REASON","duplicate_of":"STORE-DUP","pull_request":"STORE-PR","ledger_row_id":"9","session_id":"k8s-evt-b","alert":{"status":"posted","gateway_held":true,"platform":"slack","chat_id":"C1","thread_id":"STORE-THREAD"}}`
 	}}
 	bus := &replyBus{reply: `{"taskId":"t"}`}
 	d := newGateDispatcher(t, store, bus, "")
@@ -371,7 +392,7 @@ func TestAReplayedAllowAfterDecidingRunsUnderThePendingRowsSession(t *testing.T)
 			return 503, `{"detail":{"reason":"deciding"}}`
 		}
 		// The first call's row, under the first call's session.
-		return 200, `{"decision":"allow","ledger_row_id":"5","session_id":"k8s-evt-b","alert":{"status":"posted"}}`
+		return 200, `{"decision":"allow","ledger_row_id":"5","session_id":"k8s-evt-b","alert":{"status":"posted","gateway_held":true,"platform":"slack","chat_id":"C1","thread_id":"1700.1"}}`
 	}
 	bus := &replyBus{reply: `{"taskId":"t-5"}`}
 	d := newGateDispatcher(t, store, bus, "")
@@ -414,7 +435,7 @@ func TestASiblingPodsReplayIsNotCountedTwice(t *testing.T) {
 	// workload, so the second pod's gate call gets the first pod's pending row.
 	store := &gateStore{features: []string{triagesubmit.GateFeature}}
 	store.gate = func() (int, string) {
-		return 200, `{"decision":"allow","ledger_row_id":"5","session_id":"k8s-evt-b","alert":{"status":"posted"}}`
+		return 200, `{"decision":"allow","ledger_row_id":"5","session_id":"k8s-evt-b","alert":{"status":"posted","gateway_held":true,"platform":"slack","chat_id":"C1","thread_id":"1700.1"}}`
 	}
 	bus := &replyBus{reply: `{"taskId":"t-5"}`}
 	d := newGateDispatcher(t, store, bus, "")

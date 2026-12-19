@@ -83,7 +83,6 @@ const (
 
 const (
 	originBuiltin  = "builtin"
-	modeChat       = "chat"
 	modeLocal      = "local"
 	modeThread     = "thread"
 	promptMaxChars = 16384 // lib.TriggerSubmitPromptMaxLen, in characters
@@ -125,27 +124,39 @@ func (s Submission) Key() string { return s.Source + "/" + s.Kind + "/" + s.Sess
 // JobKey is the delivery's record key, one per source.
 func (s Submission) JobKey() string { return s.Source + "-triage" }
 
-// Delivery picks where the result goes: the alert's thread only when the gate
-// named its platform, chat and thread and the gateway holds it; local on an
-// install with no chat surface; else the home channel. Never a thread the gate
-// did not name, and never a platform or target the gateway refuses as
-// invalid: those fall back to the home channel.
-func (s Submission) delivery() delivery {
-	d := delivery{Mode: modeChat, JobKey: s.JobKey()}
+// delivery picks where the result goes: the alert's thread when the gate
+// named its platform, chat and thread and the gateway holds it, or local on an
+// install with no chat surface. Anything else has no delivery (ok false), and
+// the row goes back to the store with /legacy rather than being submitted: the
+// gateway posts an event trigger's run only into a thread (deliversRunReport in
+// a2a/gateway/scheduled_reports.go), so a chat delivery would start a run whose
+// result nobody sees. Never a thread the gate did not name.
+func (s Submission) delivery() (d delivery, ok bool) {
+	d = delivery{JobKey: s.JobKey()}
 	a := s.Alert
 	switch {
 	case a == nil:
+		return d, false
 	case a.Status == AlertStatusHeadless:
 		d.Mode = modeLocal
 	case a.GatewayHeld && threadPlatforms[a.Platform] && plainTarget(a.ChatID) && plainTarget(a.ThreadID):
 		d.Mode, d.Platform, d.ChatID, d.ThreadID = modeThread, a.Platform, a.ChatID, a.ThreadID
+	default:
+		return d, false
 	}
-	return d
+	return d, true
+}
+
+// Deliverable reports whether s has a delivery the gateway posts (a thread)
+// or keeps (local). A submission without one is not sent.
+func (s Submission) Deliverable() bool {
+	_, ok := s.delivery()
+	return ok
 }
 
 // threadPlatforms are the platforms the gateway delivers into a thread on
 // (a2a/gateway notify_threads.go). Teams has no thread delivery yet, so a
-// Teams alert's result goes to the home channel rather than to a refusal.
+// Teams alert goes back to the store with /legacy rather than to a refusal.
 var threadPlatforms = map[string]bool{"slack": true, "google_chat": true}
 
 // plainTarget is lib's thread target rule (ValidateScheduleDelivery): non-empty,
@@ -174,14 +185,14 @@ func (s Submission) Validate() error {
 	return nil
 }
 
-func (s Submission) wire() triggerSubmit {
+func (s Submission) wire(d delivery) triggerSubmit {
 	return triggerSubmit{
 		Trigger:        triggerClaim{Name: s.Source + "/" + s.Kind, Origin: originBuiltin},
 		IdempotencyKey: s.Key(),
 		Profile:        Profile,
 		Prompt:         s.Prompt,
 		Parameters:     s.Parameters,
-		Delivery:       s.delivery(),
+		Delivery:       d,
 	}
 }
 
@@ -224,6 +235,10 @@ type Result struct {
 // Submitted reports a task id.
 func (r Result) Submitted() bool { return r.TaskID != "" }
 
+// ErrNoDelivery: the submission has no delivery the gateway posts or keeps
+// (Deliverable), so it was not sent.
+var ErrNoDelivery = errors.New("triagesubmit: the alert has no thread to deliver into and the install is not headless")
+
 // Submitter submits triage runs.
 type Submitter struct {
 	Bus Requester
@@ -250,7 +265,11 @@ func (sub *Submitter) Submit(ctx context.Context, s Submission) Result {
 	if err := s.Validate(); err != nil {
 		return Result{Err: err}
 	}
-	data, err := json.Marshal(s.wire())
+	d, ok := s.delivery()
+	if !ok {
+		return Result{Err: ErrNoDelivery}
+	}
+	data, err := json.Marshal(s.wire(d))
 	if err != nil {
 		return Result{Err: fmt.Errorf("triagesubmit: marshal: %w", err)}
 	}
