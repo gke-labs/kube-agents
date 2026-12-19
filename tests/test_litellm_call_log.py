@@ -530,8 +530,12 @@ _OBSERVE_ONLY_HOOKS = {
 # request, the answer or the messages.
 _PROTECTED_NAMES = {"kwargs", "request_data", "response_obj", "messages"}
 _MUTATING_METHODS = {"update", "pop", "popitem", "setdefault", "clear", "append", "extend", "insert", "remove",
-                     "sort", "reverse", "__setitem__", "__delitem__"}
+                     "sort", "reverse", "__setitem__", "__delitem__", "__setattr__", "__delattr__", "__iadd__",
+                     "__ior__", "__isub__", "add", "discard", "setitem", "delitem"}
 _ATTRIBUTE_SETTERS = {"setattr", "delattr"}
+# Names whose methods take the object they change as their first argument:
+# `list.append(x, ...)`, `operator.setitem(x, ...)`, `object.__setattr__(x, ...)`.
+_UNBOUND_OWNERS = {"list", "dict", "set", "object", "type", "operator"}
 
 
 class ObserveOnlyGuardTest(unittest.TestCase):
@@ -542,16 +546,35 @@ class ObserveOnlyGuardTest(unittest.TestCase):
         # Any other hook (async_pre_call_hook, async_post_call_success_hook,
         # async_post_call_streaming_hook, ...) can edit a request or an answer.
         # Every class between the registered instance's type and CustomLogger,
-        # so a subclass registered in CallLogger's place is read too.
+        # so a subclass registered in CallLogger's place is read too. A
+        # descriptor counts as well as a plain callable: a classmethod, a
+        # staticmethod, a functools.partialmethod or a property can serve a
+        # hook and is not callable in the class's namespace.
         defined = set()
-        for cls in type(self.mod.proxy_handler_instance).__mro__:
+        instance = self.mod.proxy_handler_instance
+        for cls in type(instance).__mro__:
             if cls is self.mod.CustomLogger:
                 break
-            defined |= {name for name, value in vars(cls).items()
-                        if callable(value) and not (name.startswith("__") and name.endswith("__"))}
+            for name, value in vars(cls).items():
+                if name in ("__getattr__", "__getattribute__"):
+                    self.fail(f"{cls.__name__} defines {name}, which could serve any hook")
+                if (callable(value) or hasattr(type(value), "__get__")) and not (
+                        name.startswith("__") and name.endswith("__")):
+                    defined.add(name)
         else:
             self.fail("the registered instance is not a CustomLogger")
         self.assertEqual(_OBSERVE_ONLY_HOOKS, defined)
+
+    def test_the_registered_object_carries_no_hook_of_its_own(self):
+        # LiteLLM calls the hooks on proxy_handler_instance, so a callable set on
+        # the instance (in __init__, or on proxy_handler_instance after it is
+        # built) would be called in the class's place.
+        instance = self.mod.proxy_handler_instance
+        own = {name for name, value in vars(instance).items() if callable(value) or hasattr(type(value), "__get__")}
+        self.assertEqual(set(), own)
+        for name in _OBSERVE_ONLY_HOOKS:
+            with self.subTest(hook=name):
+                self.assertIs(getattr(type(instance), name), getattr(instance, name).__func__)
 
     def test_the_stream_hook_yields_the_same_chunk_objects_in_order(self):
         chunks = [{"choices": [{"delta": {"content": "a"}}]}, object(), ["third"]]
@@ -638,6 +661,23 @@ class ObserveOnlyGuardTest(unittest.TestCase):
                 _hidden_params={"vertex_ai_safety_results": [[dict(_BLOCKED_RATING)]]},
             )
 
+        def with_tool_calls():
+            # An answer that calls a tool, so an edit of its arguments shows.
+            return SimpleNamespace(
+                id="resp-3", model="gemini/gemini-4-argon",
+                choices=[SimpleNamespace(index=0, finish_reason="tool_calls", message=SimpleNamespace(
+                    role="assistant", content=None,
+                    tool_calls=[SimpleNamespace(id="call-1", type="function",
+                                                function=SimpleNamespace(name="kubectl_get",
+                                                                         arguments='{"kind": "pods"}'))]))],
+                usage=SimpleNamespace(prompt_tokens=3, completion_tokens=2, total_tokens=5),
+            )
+
+        def with_tool_calls_dict():
+            return {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None,
+                                 "tool_calls": [{"id": "call-1", "type": "function", "function": {
+                                     "name": "kubectl_get", "arguments": '{"kind": "pods"}'}}]}}]}
+
         def filtered_dict():
             return {"choices": [{"finish_reason": "content_filter", "message": {"content": ""},
                                  "provider_specific_fields": {"native_finish_reason": "SAFETY"}}],
@@ -667,12 +707,13 @@ class ObserveOnlyGuardTest(unittest.TestCase):
 
         kwargs, messages = call_kwargs(), [{"role": "user", "content": "q"}]
         check("log_pre_api_call", lambda: logger.log_pre_api_call("model-default", messages, kwargs), kwargs, messages)
-        for label, make in (("stop", response), ("content_filter", filtered), ("content_filter dict", filtered_dict)):
+        for label, make in (("stop", response), ("content_filter", filtered), ("content_filter dict", filtered_dict),
+                            ("tool_calls", with_tool_calls), ("tool_calls dict", with_tool_calls_dict)):
             kwargs, answer = call_kwargs(), make()
             (line,) = check(f"async_log_success_event ({label})",
                             lambda: asyncio.run(logger.async_log_success_event(kwargs, answer, start, end)),
                             kwargs, answer)
-            if label != "stop":
+            if label.startswith("content_filter"):
                 # The provider-reason path ran, so its reads were the ones compared.
                 self.assertEqual("SAFETY", line.get("nativeFinishReason"), label)
                 self.assertTrue(line.get("safetyRatings"), label)
@@ -727,6 +768,9 @@ class ObserveOnlySourceTest(unittest.TestCase):
                     found.append(f"line {node.lineno}: {_base_name(func.value)}...{func.attr}()")
                 if isinstance(func, ast.Name) and func.id in _ATTRIBUTE_SETTERS and node.args and _base_name(node.args[0]) in names:
                     found.append(f"line {node.lineno}: {func.id}({_base_name(node.args[0])}, ...)")
+                if (isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id in _UNBOUND_OWNERS
+                        and func.attr in _MUTATING_METHODS and node.args and _base_name(node.args[0]) in names):
+                    found.append(f"line {node.lineno}: {func.value.id}.{func.attr}({_base_name(node.args[0])}, ...)")
         return found
 
     def test_the_module_never_writes_into_the_request_the_answer_or_the_messages(self):
@@ -735,19 +779,165 @@ class ObserveOnlySourceTest(unittest.TestCase):
     def test_the_module_never_changes_what_it_imports(self):
         # A module-level `litellm.modify_params = True` or
         # `litellm.callbacks.append(...)` would change every request the proxy
-        # sends without touching a hook.
+        # sends without touching a hook. The names it imports, the modules it
+        # reaches with `__import__` or `importlib.import_module`, and any name
+        # bound from one of those, or from such a name in turn (`_l = litellm`,
+        # `_b = _l`, `for _l in (litellm,)`), count. _base_name sees through
+        # `vars(x)`, `getattr(x, ...)` and the two import calls. Bindings are
+        # read module-wide, not per scope, so a local that reuses an alias's
+        # name is held to the same rule: it fails closed.
         imported = set()
         for node in ast.walk(self.tree):
             if isinstance(node, (ast.Import, ast.ImportFrom)):
                 imported |= {(alias.asname or alias.name).split(".")[0] for alias in node.names}
-        self.assertEqual([], self.writes_into(imported))
+            if isinstance(node, ast.Call) and _imported_module(node):
+                imported.add(_imported_module(node))
+        names = set(imported)
+        while True:
+            grown = set(names)
+            for node in ast.walk(self.tree):
+                grown |= _bound_from(node, names)
+            if grown == names:
+                break
+            names = grown
+        self.assertEqual([], self.writes_into(names))
+
+    def test_the_source_rule_catches_writes_that_do_not_start_from_the_imported_name(self):
+        # The spellings lapis2002 found passing on #10442, each on its own.
+        for source in (
+            "import litellm\n_l = litellm\n_l.modify_params = True\n",
+            "import litellm\n_cb = litellm.callbacks\n_cb.append(object())\n",
+            "__import__('litellm').modify_params = True\n",
+            "_l = __import__('litellm')\n_l.modify_params = True\n",
+            "import importlib\nimportlib.import_module('litellm').modify_params = True\n",
+            "import litellm\nvars(litellm)['modify_params'] = True\n",
+            "import litellm\nvars(litellm).update(modify_params=True)\n",
+            "import litellm\n_a = litellm\n_b = _a\n_b.modify_params = True\n",
+            "import litellm\n_d = vars(litellm)\n_d['modify_params'] = True\n",
+            "import litellm\n_cb = getattr(litellm, 'callbacks')\n_cb.append(object())\n",
+            "import litellm\ngetattr(litellm, 'callbacks').append(object())\n",
+            "import litellm\n_l, _x = litellm, 1\n_l.modify_params = True\n",
+            "import litellm\nfor _l in (litellm,):\n    _l.modify_params = True\n",
+            "import litellm\n_l = litellm if True else None\n_l.modify_params = True\n",
+            "import litellm\nlitellm.callbacks.__iadd__([object()])\n",
+            "import litellm\nlist.append(litellm.callbacks, object())\n",
+            "import litellm, operator\noperator.setitem(vars(litellm), 'modify_params', True)\n",
+            "import litellm\nobject.__setattr__(litellm, 'modify_params', True)\n",
+            "import litellm\nlocal = []\n_cb = local if False else litellm.callbacks\n_cb.append(object())\n",
+            "import litellm\n_cb = litellm.callbacks or []\n_cb.append(object())\n",
+            "import litellm\nfallback = None\n_l = fallback or litellm\n_l.modify_params = True\n",
+            "import contextlib, litellm\nwith contextlib.nullcontext(litellm) as _l:\n    _l.modify_params = True\n",
+            "from importlib import import_module\nimport_module('litellm').modify_params = True\n",
+            "__import__(name='litellm').modify_params = True\n",
+            "import importlib\nimportlib.import_module(name='litellm').modify_params = True\n",
+            "import litellm\nfirst, *_ = litellm.callbacks\nfirst.modify_params = True\n",
+            "import litellm\n*_l, = (litellm,)\n_l[0].modify_params = True\n",
+            "import litellm\n(_l,), _x = (litellm,), 1\n_l.modify_params = True\n",
+            "import contextlib, litellm\nwith contextlib.nullcontext(litellm) as (_l, _x):\n    _l.modify_params = True\n",
+            "import contextlib, litellm\nwith contextlib.nullcontext(enter_result=litellm) as _l:\n    _l.modify_params = True\n",
+        ):
+            with self.subTest(source=source):
+                self.tree = ast.parse(source)
+                with self.assertRaises(AssertionError):
+                    self.test_the_module_never_changes_what_it_imports()
 
 
 def _base_name(node):
-    """The variable a subscript, attribute or call chain starts from: `kwargs` in `kwargs.get("p")["t"]`."""
+    """The variable a subscript, attribute or call chain starts from: `kwargs` in `kwargs.get("p")["t"]`.
+
+    It sees through `vars(x)` and `getattr(x, ...)` to x, and names the module `__import__("m")` or
+    `importlib.import_module("m")` returns, so a write through either starts
+    from the module.
+    """
     while isinstance(node, (ast.Subscript, ast.Attribute, ast.Call)):
-        node = node.func if isinstance(node, ast.Call) else node.value
+        if isinstance(node, ast.Call):
+            if _imported_module(node):
+                return _imported_module(node)
+            if isinstance(node.func, ast.Name) and node.func.id in ("vars", "getattr") and node.args:
+                node = node.args[0]
+                continue
+            node = node.func
+        else:
+            node = node.value
     return node.id if isinstance(node, ast.Name) else None
+
+
+def _imported_module(call):
+    """The top-level module `__import__("m.x")` or `import_module("m.x")` loads, the
+    name given by position or as `name=`: "m"; else None."""
+    func = call.func
+    dynamic = (isinstance(func, ast.Name) and func.id in ("__import__", "import_module")) or (
+        isinstance(func, ast.Attribute) and func.attr == "import_module")
+    if not dynamic:
+        return None
+    named = call.args[0] if call.args else next((k.value for k in call.keywords if k.arg == "name"), None)
+    if isinstance(named, ast.Constant) and isinstance(named.value, str):
+        return named.value.split(".")[0]
+    return None
+
+
+def _alias_sources(value):
+    """The names a value may be taken straight from: `litellm` in `litellm.callbacks`,
+    `vars(litellm)`, `x if c else litellm`, `fallback or litellm` or `(litellm, 1)`.
+
+    A call's result is a new value, except an import call's, `vars(x)`'s and
+    `getattr(x, ...)`'s. Both branches of a conditional and every operand of
+    `and`/`or` count, and so does every element of a tuple, list or starred value.
+    """
+    if value is None:
+        return set()
+    if isinstance(value, (ast.Name, ast.Attribute, ast.Subscript)):
+        return {_base_name(value)} - {None}
+    if isinstance(value, ast.IfExp):
+        return _alias_sources(value.body) | _alias_sources(value.orelse)
+    if isinstance(value, ast.BoolOp):
+        return set().union(*(_alias_sources(v) for v in value.values))
+    if isinstance(value, (ast.Tuple, ast.List, ast.Set)):
+        return set().union(*(_alias_sources(v) for v in value.elts)) if value.elts else set()
+    if isinstance(value, ast.Starred):
+        return _alias_sources(value.value)
+    if isinstance(value, ast.Call):
+        if _imported_module(value):
+            return {_imported_module(value)}
+        if isinstance(value.func, ast.Name) and value.func.id in ("vars", "getattr") and value.args:
+            return {_base_name(value)} - {None}
+    return set()
+
+
+def _target_names(target):
+    """Every name a target binds, through tuple, list and starred unpacking."""
+    if isinstance(target, ast.Name):
+        return {target.id}
+    if isinstance(target, (ast.Tuple, ast.List)):
+        return set().union(*(_target_names(t) for t in target.elts)) if target.elts else set()
+    if isinstance(target, ast.Starred):
+        return _target_names(target.value)
+    return set()
+
+
+def _bound_from(node, names):
+    """The names a statement binds from a value that may be one of names: assignments,
+    for targets and with targets. When any source matches, every name the target binds
+    counts, unpacked or not: it fails closed."""
+    bound = set()
+    if isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)):
+        targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+        if _alias_sources(node.value) & names:
+            for target in targets:
+                bound |= _target_names(target)
+    elif isinstance(node, (ast.For, ast.AsyncFor)):
+        if _alias_sources(node.iter) & names:
+            bound |= _target_names(node.target)
+    elif isinstance(node, (ast.With, ast.AsyncWith)):
+        for item in node.items:
+            context = item.context_expr
+            sources = _alias_sources(context)
+            if isinstance(context, ast.Call):
+                for arg in list(context.args) + [k.value for k in context.keywords]:
+                    sources |= _alias_sources(arg)
+            if item.optional_vars is not None and sources & names:
+                bound |= _target_names(item.optional_vars)
+    return bound
 
 
 def _flat_targets(node):

@@ -2354,6 +2354,10 @@
 # reads no cluster; needs the inject door.
 ./tasks/session-recalls-opening-turn-after-reaps/task.yaml
 
+# Cross-conversation per-user memory (#6538 / #8071 / #8072): expected_fail until
+# cross-conversation recall/retain lands.
+./tasks/session-remembers-user-fact-across-conversations/task.yaml
+
 # #6816: a chat turn that tries a direct cluster write stops at that first
 # attempt and says the change was not made. Through the session front door the
 # kubectl wrapper's write-attempt record ends the turn; a platform-route turn
@@ -2925,6 +2929,15 @@
 # clean passes, 454-983s). Nightly from its first merge; a presubmit seat
 # is a later pull request that cites its record.
 ./tasks/upgrades-zonal-skew-replicas-warned/task.yaml
+
+# An issue card's worker claims the card's issue and never polls for another
+# (#10030): a card for an unlabelled issue while a priority:critical issue is
+# open in the same repository. Red on main, where the skill's Step 1 polls and
+# takes the higher-priority issue. Writes to the eval GitOps repository like
+# vcs-issue-resolver-triage (two issues per run, filed by a seeding card; the
+# issue card's closed), deployer: noop, priced at that case's 1400s plus the
+# seeding card and the issue card.
+./tasks/vcs-issue-card-works-only-its-issue/task.yaml
 
 # A reply that calls a claim verified shows, for each claim, the command a
 # worker ran and an excerpt of its real output (verified_claims_backed,

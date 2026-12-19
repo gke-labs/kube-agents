@@ -166,11 +166,11 @@ func (g *Gateway) handleDelegateRequest(ctx context.Context, rec *SessionRecord,
 	// The addressee is the session's to write and nothing upstream bounds
 	// its length (only the text has a cap), so the audit lines carry it cut
 	// to delegateAddresseeLogCap: a valid one is a single short name. A
-	// batch's are each cut, and joined, for at most lib.DelegateBatchMax
+	// batch's are each cut, and joined, for at most lib.DelegateBatchReadMax
 	// entries: a longer batch is refused or ignored below.
 	var logNames []string
 	for i, e := range req.Entries() {
-		if i == lib.DelegateBatchMax {
+		if i == lib.DelegateBatchReadMax {
 			break
 		}
 		logNames = append(logNames, truncateRunes(strings.TrimSpace(e.Addressee), delegateAddresseeLogCap))
