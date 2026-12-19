@@ -28,7 +28,3 @@ nap-multifamily-node-affinity
 # tied for the shortest chain, and main-c keeps it off the install that runs
 # its sibling gitops-drift-client-side-replicas-triage (main-d).
 gitops-drift-client-side-replicas-revert-cost
-# Added with the case (#6572): autoops-incident's plant plus a fire wait, and
-# off the install that runs its stack sibling autoops-warning-event-triage
-# (main-b).
-triage-watcher-submit

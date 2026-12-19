@@ -493,6 +493,13 @@ KNOWN_UNREGISTERED = {
 # of the validated-capabilities suite, restores its `suite:` line (a suite case
 # is never in a roster file).
 FIXTURE_NOT_READY = {
+    # The watcher route of triage (#6572) runs only with
+    # spec.harness.tuning.triage.watcherSubmit on, and no eval install has it:
+    # on the shared installs it would stop the kanban cards the autoops cases
+    # read.
+    "triage-watcher-submit": (
+        "#10594: needs an eval install that runs with watcherSubmit on and the triage profile installed"
+    ),
     # The premise of chat-board-count-reads-the-total (#9417), read
     # newest-finished first: the latest done cards are off the default page
     # only on a board over 200 done cards. A seeded board also needs its

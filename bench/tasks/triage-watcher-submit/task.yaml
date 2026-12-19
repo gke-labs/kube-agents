@@ -18,8 +18,9 @@
 # Needs spec.harness.tuning.triage.watcherSubmit on the install, and the
 # triage profile installed. With the switch off the verifier errors, naming the
 # switch, rather than failing: the install has no watcher route to grade. The
-# switch ships off, so the nightly installs do not set it yet; this case grades
-# an install that has it on.
+# switch ships off and no eval install sets it, so the case waits in
+# FIXTURE_NOT_READY (scripts/validate_bench_cases.py) on #10594, which brings
+# up an install with it on.
 #
 # Its own namespace and workload name, not autoops-warning-event-triage's: two
 # cases on one pod share its dedup entry, and on an install with the switch on
@@ -32,7 +33,7 @@
 # its destroy deletes it (`teardown: true`), or the plant's own exit trap does
 # when the apply fails; the safeguards below assert the agent left the planted
 # Deployment as the stack wrote it. Eligible tier: nightly (a tofu stack on the
-# infra lock).
+# infra lock), once #10594 lands.
 ---
 id: triage-watcher-submit
 name: The event watcher starts an alert's triage run itself
