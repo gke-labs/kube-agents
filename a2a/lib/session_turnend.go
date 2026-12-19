@@ -42,9 +42,15 @@ const (
 	// one late or lost heartbeat does not refuse anything.
 	SessionTurnEndHeartbeatStale = 3 * SessionTurnEndHeartbeatInterval
 
-	// sessionTurnEndFlushTimeout bounds the round trip that confirms a
-	// record reached the server.
+	// sessionTurnEndFlushTimeout bounds the round trip sent behind each
+	// publish of a record.
 	sessionTurnEndFlushTimeout = 2 * time.Second
+
+	// sessionTurnEndPublishAttempts bounds how often one record is
+	// published while other errors on the connection keep its outcome
+	// unknown: at the flush timeout each, under
+	// SessionTurnEndHeartbeatStale in all.
+	sessionTurnEndPublishAttempts = 3
 )
 
 // SessionTurnEnd is the record: the credential's jti and its expiry in Unix
@@ -114,10 +120,13 @@ func ParseSessionTurnEnd(data []byte) (SessionTurnEnd, error) {
 }
 
 // PublishSessionTurnEnd publishes a session turn's end on core NATS and
-// returns only once the server has it: not connected, or no answer to the
-// round trip within a short bound, is an error, so the caller keeps the
-// turn's mark and a later path tries again. A record that reached the
-// server is not lost to a later disconnect of this client.
+// returns nil once the server has taken it, within the limit
+// publishConfirmed states: not connected, no answer to the round trip
+// within a short bound, the server refusing the publish, or other errors on
+// the connection leaving the outcome unknown after
+// sessionTurnEndPublishAttempts publishes, is an error, so the caller keeps
+// the turn's mark and a later path tries again. A record the server took is
+// not lost to a later disconnect of this client.
 func (c *Client) PublishSessionTurnEnd(jti string, exp time.Time) error {
 	rec := SessionTurnEnd{JTI: jti, Exp: exp.Unix()}
 	if err := rec.Validate(); err != nil {

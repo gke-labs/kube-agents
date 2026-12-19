@@ -2,6 +2,8 @@ package lib
 
 import (
 	"encoding/json"
+	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -151,5 +153,45 @@ func TestPublishTaskCredentialEndConfirmsDelivery(t *testing.T) {
 	}
 	if err := c.PublishTaskCredentialEnd("jti-2", time.Unix(1700000000, 0)); err == nil {
 		t.Fatal("a publish with the server gone returned nil")
+	}
+}
+
+// A task credential's end goes through the same confirmed publish as a
+// session turn's (#10450): a publish the bus refuses is an error naming the
+// task subject, and a refusal of the other subject is not this one's.
+func TestPublishTaskCredentialEndRefusedByTheBusIsAnError(t *testing.T) {
+	t.Parallel()
+	c, _, grant := turnEndBus(t, TaskCredentialEndSubject)
+
+	for name, err := range map[string]error{
+		"end":       c.PublishTaskCredentialEnd("jti-refused", time.Unix(1700000000, 0)),
+		"heartbeat": c.PublishTaskCredentialEndHeartbeat("dispatcher-0", 1, time.Unix(1700000001, 0)),
+	} {
+		if !errors.Is(err, nats.ErrPermissionViolation) {
+			t.Fatalf("%s: a refused publish returned %v", name, err)
+		}
+		if msg := err.Error(); !strings.Contains(msg, "the bus refused the publish on "+TaskCredentialEndSubject) {
+			t.Fatalf("%s: %q does not say the bus refused the task subject", name, msg)
+		}
+	}
+	// The session subject is granted, so its publish is not taken for the
+	// task subject's refusal.
+	if err := c.PublishSessionTurnEnd("jti-session", time.Unix(1700000000, 0)); err != nil {
+		t.Fatalf("a session turn end beside a refused task subject: %v", err)
+	}
+	grant()
+	if err := c.PublishTaskCredentialEnd("jti-granted", time.Unix(1700000000, 0)); err != nil {
+		t.Fatalf("after the grant: %v", err)
+	}
+}
+
+func TestPublishTaskCredentialEndIgnoresARefusedSessionSubject(t *testing.T) {
+	t.Parallel()
+	c, _, _ := turnEndBus(t, SessionTurnEndSubject)
+	if err := c.PublishSessionTurnEnd("jti-refused", time.Unix(1700000000, 0)); !errors.Is(err, nats.ErrPermissionViolation) {
+		t.Fatalf("the session subject was not refused: %v", err)
+	}
+	if err := c.PublishTaskCredentialEnd("jti-1", time.Unix(1700000000, 0)); err != nil {
+		t.Fatalf("with an older refusal on the session subject: %v", err)
 	}
 }

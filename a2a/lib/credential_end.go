@@ -3,8 +3,10 @@ package lib
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/nats-io/nats.go"
 )
@@ -91,8 +93,21 @@ func decodeStrict(data []byte, v any) error {
 }
 
 // publishConfirmed publishes rec on subject and waits for the server to
-// answer a round trip sent behind it, which it answers only after it has
-// processed the publish.
+// answer a round trip sent behind it. The server answers the round trip
+// whether it took the publish or refused it, and sends a refusal first, so
+// the connection's last error is read once the answer is in (#10450).
+//
+// The connection holds one last error, and it stays set until the
+// connection reconnects. One unchanged since before the publish says
+// nothing of it: an older refusal does not outlive a grant the server has
+// since reloaded. A new one that names this subject is the refusal (each
+// is a new error value). Any other new one may have replaced a refusal of
+// this publish, so the record is published again, up to
+// sessionTurnEndPublishAttempts times; a record the subscriber hears twice
+// is taken as it took the first. An error nats.go records as one shared
+// value (a slow consumer, maximum subscriptions exceeded, a bad header on a
+// received message) reads as unchanged when it recurs, so a refusal it
+// replaced is not seen.
 func (c *Client) publishConfirmed(subject string, rec any) error {
 	body, err := json.Marshal(rec)
 	if err != nil {
@@ -104,11 +119,30 @@ func (c *Client) publishConfirmed(subject string, rec any) error {
 		// would take it for sent.
 		return fmt.Errorf("not connected to the bus")
 	}
-	if err := nc.Publish(subject, body); err != nil {
-		return err
+	refusal := publishRefusal(subject)
+	var last error
+	for attempt := 0; attempt < sessionTurnEndPublishAttempts; attempt++ {
+		before := nc.LastError()
+		if err := nc.Publish(subject, body); err != nil {
+			return err
+		}
+		if err := nc.FlushTimeout(sessionTurnEndFlushTimeout); err != nil {
+			return fmt.Errorf("not confirmed by the server: %w", err)
+		}
+		last = nc.LastError()
+		if last == nil || last == before {
+			return nil
+		}
+		if errors.Is(last, nats.ErrPermissionViolation) && strings.Contains(last.Error(), refusal) {
+			return fmt.Errorf("the bus refused the publish on %s: %w", subject, last)
+		}
 	}
-	if err := nc.FlushTimeout(sessionTurnEndFlushTimeout); err != nil {
-		return fmt.Errorf("not confirmed by the server: %w", err)
-	}
-	return nil
+	return fmt.Errorf("the publish on %s could not be confirmed in %d attempts: another error reached the connection behind each, last: %v",
+		subject, sessionTurnEndPublishAttempts, last)
+}
+
+// publishRefusal is how the server's permissions violation names a refused
+// publish on subject.
+func publishRefusal(subject string) string {
+	return `Publish to "` + subject + `"`
 }
