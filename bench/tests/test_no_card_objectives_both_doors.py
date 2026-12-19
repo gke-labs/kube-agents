@@ -221,6 +221,7 @@ SET_ASIDE_FOR_CARDS = {
     "tse-node-notready-pleg-probe",
     "upgrades-api-deprecation-clean-repo",
     "upgrades-api-deprecation-large-repo",
+    "upgrades-api-deprecation-unreadable-repo",
 }
 
 

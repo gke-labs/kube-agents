@@ -582,12 +582,12 @@ GCLOUD_READ_COMMANDS: frozenset[tuple[str, ...]] = frozenset(
         ("compute", "project-info", "describe"),
         ("compute", "routers", "describe"),
         ("compute", "routers", "get-nat-mapping-info"),
-        # `routers get-status` carries result.natStatus[].autoAllocatedNatIps,
-        # which neither `routers list` nor `get-nat-mapping-info` -- the two
-        # reads the networking SOP's 2.2 (cloud-nat-exhaustion) spells today --
-        # returns, so a NAT-IP exhaustion read has no other source. A pure
-        # read; `routers create`/`update`/`delete`/`add-interface` stay refused,
-        # and the tests assert it.
+        # `routers get-status` carries result.natStatus[].autoAllocatedNatIps
+        # and numVmEndpointsWithNatMappings, which neither `routers list` nor
+        # `get-nat-mapping-info`, the other two reads of the networking SOP's
+        # 2.2 (cloud-nat-exhaustion), returns, so a NAT-IP exhaustion read has
+        # no other source. A pure read; `routers create`/`update`/`delete`/
+        # `add-interface` stay refused, and the tests assert it.
         ("compute", "routers", "get-status"),
         ("compute", "routers", "list"),
         ("compute", "security-policies", "list"),

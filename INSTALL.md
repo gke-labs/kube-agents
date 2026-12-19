@@ -1025,7 +1025,7 @@ The Kubernetes Operator requires `cert-manager` (version `1.13.0+`) to generate 
   ```bash
   helm repo add jetstack https://charts.jetstack.io
   helm repo update
-  helm install cert-manager jetstack/cert-manager --version v1.21.3 \
+  helm install cert-manager jetstack/cert-manager --version v1.21.4 \
     --namespace cert-manager \
     --create-namespace \
     --set crds.enabled=true
@@ -1038,7 +1038,7 @@ The Kubernetes Operator requires `cert-manager` (version `1.13.0+`) to generate 
   ```bash
   helm repo add jetstack https://charts.jetstack.io
   helm repo update
-  helm install cert-manager jetstack/cert-manager --version v1.21.3 \
+  helm install cert-manager jetstack/cert-manager --version v1.21.4 \
     --namespace cert-manager \
     --create-namespace \
     --set crds.enabled=true \
@@ -1255,7 +1255,7 @@ injects into every agent pod — so nothing else sets them:
 ```bash
 kubectl set env deployment/kubeagents-controller-manager -n kubeagents-system \
   PLATFORM_AGENT_IMAGE=registry.example.com/kube-agents/platform-agent:latest \
-  FLUENT_BIT_IMAGE=registry.example.com/kube-agents/fluent-bit:5.2.1
+  FLUENT_BIT_IMAGE=registry.example.com/kube-agents/fluent-bit:5.2.2
 ```
 
 The Helm chart does this for you when a registry prefix
