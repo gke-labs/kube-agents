@@ -319,6 +319,30 @@ func TestAScheduleCappedByMigratedNeighboursIsRetried(t *testing.T) {
 	})
 }
 
+// The same from the other side: a migrated schedule kept out by stamped
+// neighbours counted under the creator policy, which it doesn't need itself,
+// is retried, so it is admitted within the retry once that policy goes.
+func TestAMigratedScheduleCappedByStampedNeighboursIsRetried(t *testing.T) {
+	f, mk := capFixture(t)
+	for i := range 32 {
+		mk(fmt.Sprintf("u%02d", i), "kubeagents-system", scheduleCreated.Add(time.Duration(i)*time.Minute), nil)
+	}
+	mk("m-new", "kubeagents-system", scheduleCreated.Add(2*time.Hour), migratedMut)
+	f.key.Name = "m-new"
+	res := f.at(t, hourAt(1, 45))
+	if cond := acceptedOf(t, f); cond == nil || cond.Reason != agentScheduleReasonUserLimitExceeded {
+		t.Fatalf("with 32 stamped ahead: Accepted = %+v, want %s", cond, agentScheduleReasonUserLimitExceeded)
+	}
+	if res.RequeueAfter <= 0 || res.RequeueAfter > creatorPolicyRetry {
+		t.Fatalf("kept out by stamped neighbours: RequeueAfter = %s, want within %s", res.RequeueAfter, creatorPolicyRetry)
+	}
+	f.r.CreatorPolicySignalled = func() bool { return false }
+	f.at(t, hourAt(1, 47))
+	if cond := acceptedOf(t, f); cond == nil || cond.Reason != agentScheduleReasonUserDeferred {
+		t.Fatalf("creator policy gone: Accepted = %+v, want admitted", cond)
+	}
+}
+
 // A migrated schedule that isn't admitted takes no place: not while the
 // provenance policy is missing, and not one marked before it.
 func TestTheCapDoesNotCountMigratedSchedulesNotAdmitted(t *testing.T) {

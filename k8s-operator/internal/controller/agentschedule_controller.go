@@ -324,10 +324,14 @@ type schedulePass struct {
 	// stored is the status as last read or written, so an unchanged status
 	// isn't written again.
 	stored agentv1alpha1.AgentScheduleStatus
-	// capReadProvenance is whether the user schedule cap's verdict read the
-	// provenance policy: a migrated schedule ahead counted only while it
-	// holds. Nothing watches the policy, so such a schedule is retried.
-	capReadProvenance bool
+	// capReadPolicy is whether the user schedule cap's verdict rested on an
+	// admission policy this schedule doesn't itself need: the provenance
+	// policy (a migrated schedule ahead counted only while it holds), or, for
+	// a migrated schedule, the creator policy (a stamped one ahead counted
+	// only while it holds). Nothing watches either policy, and the
+	// neighbours' own status moves don't requeue it, so such a schedule is
+	// retried.
+	capReadPolicy bool
 }
 
 func (p *schedulePass) count(c prometheus.Counter) { p.metrics = append(p.metrics, c) }
@@ -520,15 +524,15 @@ func (r *AgentScheduleReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		// retried. So is an admitted migrated schedule, whose admission holds
 		// only while the provenance policy does: a policy deleted or
 		// loosened is seen within the retry, not at the next unrelated event.
-		// And so is any user schedule whose place under the cap counted a
-		// migrated schedule ahead by that policy: the neighbour's own move
-		// to ProvenancePolicyMissing is a status write, which the sibling
-		// watch doesn't follow, so without the retry a schedule kept out by
-		// neighbours that no longer count (or let in while they didn't)
-		// would keep its verdict until an unrelated event.
+		// And so is any user schedule whose place under the cap counted
+		// neighbours by a policy it doesn't itself need (capReadPolicy): a
+		// policy change, or a neighbour's own status move, requeues nothing,
+		// so without the retry a schedule kept out by neighbours that no
+		// longer count (or let in while they didn't) would keep its verdict
+		// until an unrelated event.
 		if c := meta.FindStatusCondition(sched.Status.Conditions, agentv1alpha1.AgentScheduleConditionAccepted); c != nil &&
 			(c.Reason == agentScheduleReasonCreatorPolicyMissing || c.Reason == agentScheduleReasonProvenancePolicyMissing ||
-				(c.Reason == agentScheduleReasonUserDeferred && migratedSchedule(&sched)) || pass.capReadProvenance) {
+				(c.Reason == agentScheduleReasonUserDeferred && migratedSchedule(&sched)) || pass.capReadPolicy) {
 			return ctrl.Result{RequeueAfter: creatorPolicyRetry}, r.writeStatus(ctx, &sched, pass)
 		}
 		return ctrl.Result{}, r.writeStatus(ctx, &sched, pass)
@@ -1504,8 +1508,17 @@ func (r *AgentScheduleReconciler) userScheduleProblem(ctx context.Context, sched
 		creatorPolicy = func() (types.UID, error) { return policyUID, nil }
 		msg = userScheduleAdmittedMessage
 	}
-	over, err := r.beyondUserScheduleCap(ctx, sched, agent, creatorPolicy, func() (provenancePolicyInForce, error) {
-		pass.capReadProvenance = true
+	// A stamped schedule needs the creator policy itself (checked above), so
+	// a change to it re-decides the schedule anyway; a migrated one doesn't.
+	capCreatorPolicy := creatorPolicy
+	if migrated {
+		capCreatorPolicy = func() (types.UID, error) {
+			pass.capReadPolicy = true
+			return creatorPolicy()
+		}
+	}
+	over, err := r.beyondUserScheduleCap(ctx, sched, agent, capCreatorPolicy, func() (provenancePolicyInForce, error) {
+		pass.capReadPolicy = true
 		return provenancePolicy()
 	})
 	if err != nil {

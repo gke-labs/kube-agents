@@ -331,9 +331,10 @@ func planJob(profile string, index int, raw json.RawMessage, in Inputs, profiles
 
 	var notes []string
 	// A job is created suspended, and the reconciler admits it only once
-	// adopted, if it was paused, or if its schedule was read in another time
-	// zone: a schedule is read in UTC, so it would fire at another hour, and
-	// only adopting it can change its schedule.
+	// adopted, if it was paused, if its delivery target can't be carried
+	// over, or if its schedule was read in another time zone: a schedule is
+	// read in UTC, so it would fire at another hour, and only adopting it can
+	// change its schedule.
 	suspend := false
 	annotations := map[string]string{JobIDAnnotation: id}
 	if name := strings.TrimSpace(j.Name); name != "" {
