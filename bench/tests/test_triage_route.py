@@ -1,0 +1,292 @@
+# Copyright 2026 The Kubernetes Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""The ``triage_route`` verifier: its switch read, its in-pod read against a local SQLite file,
+and its grading.
+
+The read command runs here through a local shell against a temporary Session KV store with the
+route columns the store adds (``session_kv_server.py``), so the SQL is what the pod runs.
+``verdict`` is pure and is driven directly.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+import subprocess
+import tomllib
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+from devops_bench.verification.base import VERIFIERS
+from devops_bench.verification.spec import parse_node
+from kube_agents_bench import triage_route
+from kube_agents_bench.triage_route import TriageRouteVerifier, read_routes, verdict
+
+REPO = Path(__file__).resolve().parents[2]
+TASK = REPO / "bench" / "tasks" / "triage-watcher-submit" / "task.yaml"
+NAMESPACE = "eval-triage-watcher"
+PODS = {"uid-1": "eval-watcher-workload-abc"}
+STORE_SCRIPT = REPO / "agents" / "platform" / "scripts" / "session_kv_server.py"
+
+
+def _local_shell(command: str, timeout: float) -> str:
+    return subprocess.run(
+        ["sh", "-c", command],
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+    ).stdout
+
+
+def _store(path: Path, *, routes: bool = True) -> Path:
+    route_cols = (
+        ", triage_route TEXT NOT NULL DEFAULT '', triage_task_id TEXT NOT NULL DEFAULT ''"
+        if routes
+        else ""
+    )
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "CREATE TABLE intercepted_events (id INTEGER PRIMARY KEY, namespace TEXT, workload TEXT, "
+            "object_uid TEXT, reason TEXT, severity TEXT, notified INTEGER, delivery_error TEXT DEFAULT '', "
+            f"session_id TEXT, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP{route_cols})"
+        )
+    return path
+
+
+def _row(
+    path: Path,
+    uid: str,
+    route: str = "",
+    task: str = "",
+    notified: int = 1,
+    namespace: str = NAMESPACE,
+) -> None:
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "INSERT INTO intercepted_events (namespace, workload, object_uid, reason, severity, notified, "
+            "session_id, triage_route, triage_task_id) VALUES (?, 'w', ?, 'BackOff', 'warning', ?, 'k8s-evt-1', ?, ?)",
+            (namespace, uid, notified, route, task),
+        )
+
+
+@pytest.fixture
+def kv(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    path = _store(tmp_path / "session_kv.db")
+    monkeypatch.setattr(triage_route, "SESSION_KV_DB", str(path))
+    return path
+
+
+def _grade(kv: Path) -> tuple[str, str, dict[str, Any]]:
+    read = read_routes(_local_shell, NAMESPACE, sorted(PODS), 30)
+    assert read is not None and read["error"] is None, read
+    return verdict(PODS, read, NAMESPACE, 1)
+
+
+def test_the_watchers_own_start_passes(kv: Path) -> None:
+    _row(kv, "uid-1", "watcher", "task-7")
+    status, reason, raw = _grade(kv)
+    assert status == "pass", reason
+    assert raw["task_ids"] == ["task-7"]
+
+
+def test_the_inject_path_is_the_red(kv: Path) -> None:
+    # What main does: the store starts the triage from /inject and records no route.
+    _row(kv, "uid-1")
+    status, reason, _ = _grade(kv)
+    assert status == "fail"
+    assert "/inject" in reason
+
+
+def test_a_row_handed_back_with_legacy_fails(kv: Path) -> None:
+    _row(kv, "uid-1", "legacy")
+    status, reason, _ = _grade(kv)
+    assert status == "fail"
+    assert "/legacy" in reason
+
+
+def test_a_watcher_route_without_a_task_id_fails(kv: Path) -> None:
+    # Gate-allowed, start not reported yet; the verifier converges, so a late /started still passes.
+    _row(kv, "uid-1", "watcher", "")
+    assert _grade(kv)[0] == "fail"
+
+
+def test_one_old_route_beside_a_watcher_start_fails(kv: Path) -> None:
+    _row(kv, "uid-1", "watcher", "task-7")
+    _row(kv, "uid-1")
+    assert _grade(kv)[0] == "fail"
+
+
+def test_rows_of_other_pods_and_namespaces_are_not_graded(kv: Path) -> None:
+    _row(kv, "uid-1", "watcher", "task-7")
+    _row(kv, "uid-old")
+    _row(kv, "uid-1", namespace="elsewhere")
+    assert _grade(kv)[0] == "pass"
+
+
+def test_no_admitted_alert_is_an_error(kv: Path) -> None:
+    _row(kv, "uid-1", notified=0)
+    status, reason, _ = _grade(kv)
+    assert status == "error"
+    assert "admitted" in reason
+
+
+def test_no_pods_is_an_error() -> None:
+    assert verdict({}, {"rows": []}, NAMESPACE, 1)[0] == "error"
+
+
+def test_a_store_without_the_route_columns_is_reported_not_graded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = _store(tmp_path / "old.db", routes=False)
+    monkeypatch.setattr(triage_route, "SESSION_KV_DB", str(path))
+    read = read_routes(_local_shell, NAMESPACE, sorted(PODS), 30)
+    assert read is not None and "triage_route" in (read["error"] or "")
+
+
+def test_a_missing_store_is_reported_not_raised(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(triage_route, "SESSION_KV_DB", str(tmp_path / "absent.db"))
+    read = read_routes(_local_shell, NAMESPACE, sorted(PODS), 30)
+    assert read is not None and "no such store" in (read["error"] or "")
+
+
+def test_the_route_names_are_the_stores() -> None:
+    # The store's own constants, read from its source rather than imported (it is a server script).
+    text = STORE_SCRIPT.read_text()
+    assert f'TRIAGE_ROUTE_WATCHER = "{triage_route.ROUTE_WATCHER}"' in text
+    assert f'TRIAGE_ROUTE_LEGACY = "{triage_route.ROUTE_LEGACY}"' in text
+    assert '("triage_route", ' in text and '("triage_task_id", ' in text
+
+
+def test_the_switch_name_is_the_operators() -> None:
+    src = (
+        REPO
+        / "k8s-operator"
+        / "internal"
+        / "controller"
+        / "platformagent_triage_watchers.go"
+    ).read_text()
+    assert f'triageSubmitEnvVar = "{triage_route.SWITCH_ENV}"' in src
+
+
+def _verifier() -> TriageRouteVerifier:
+    return TriageRouteVerifier(name="t", type="triage_route", namespace=NAMESPACE)
+
+
+@pytest.mark.parametrize(
+    ("switch", "words"),
+    [
+        ("", "unset"),
+        ("false", "watcherSubmit off"),
+        (triage_route.SWITCH_INDIRECT, "indirectly"),
+        (None, "could not be read"),
+    ],
+)
+def test_the_switch_off_is_an_error_not_a_fail(
+    monkeypatch: pytest.MonkeyPatch, switch: str | None, words: str
+) -> None:
+    monkeypatch.setattr(triage_route, "read_switch", lambda t: switch)
+
+    def boom(*a: Any) -> Any:
+        raise AssertionError("read past an off switch")
+
+    monkeypatch.setattr(triage_route, "read_planted_pods", boom)
+    status, reason, _ = _verifier()._check(5)
+    assert status == "error"
+    assert words in reason
+
+
+def test_the_check_reads_the_pods_and_the_store(
+    kv: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _row(kv, "uid-1", "watcher", "task-7")
+    monkeypatch.setattr(triage_route, "read_switch", lambda t: "true")
+    monkeypatch.setattr(triage_route, "read_planted_pods", lambda ns, t: PODS)
+    monkeypatch.setattr(triage_route, "agent_shell", _local_shell)
+    assert _verifier()._check(30)[0] == "pass"
+
+
+def test_an_unreadable_pod_is_an_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(triage_route, "read_switch", lambda t: "true")
+    monkeypatch.setattr(triage_route, "read_planted_pods", lambda ns, t: PODS)
+    monkeypatch.setattr(triage_route, "agent_shell", lambda c, t: "")
+    assert _verifier()._check(5)[0] == "error"
+
+
+def test_read_switch_reads_the_watchers_container(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+        seen.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout="true\n", stderr="")
+
+    monkeypatch.setattr(triage_route.subprocess, "run", fake_run)
+    monkeypatch.setenv("AGENT_CLUSTER_CONTEXT", "ctx")
+    assert triage_route.read_switch(5) == "true"
+    cmd = seen[0]
+    assert cmd[:3] == ["kubectl", "get", "deployment/platform-agent-gateway"]
+    assert 'name=="agent-api-auth"' in " ".join(
+        cmd
+    ) and 'name=="TRIAGE_SUBMIT"' in " ".join(cmd)
+    assert cmd[-2:] == ["--context", "ctx"]
+
+
+def test_read_switch_reports_an_indirect_setting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        triage_route.subprocess,
+        "run",
+        lambda cmd, **kw: subprocess.CompletedProcess(
+            cmd, 0, stdout='\n{"configMapKeyRef":{}}', stderr=""
+        ),
+    )
+    assert triage_route.read_switch(5) == triage_route.SWITCH_INDIRECT
+
+
+def test_the_verifier_is_published_as_an_entry_point() -> None:
+    with (REPO / "bench" / "pyproject.toml").open("rb") as fh:
+        eps = tomllib.load(fh)["project"]["entry-points"]["devops_bench.verifiers"]
+    assert eps["triage_route"] == "kube_agents_bench.triage_route:TriageRouteVerifier"
+    assert VERIFIERS.get("triage_route") is TriageRouteVerifier
+
+
+def test_parse_node_builds_the_case_check() -> None:
+    spec = yaml.safe_load(TASK.read_text())["verification_spec"]
+    check = next(n["check"] for n in spec if n["check"]["type"] == "triage_route")
+    assert isinstance(parse_node(check), TriageRouteVerifier)
+    assert (
+        check["namespace"]
+        == yaml.safe_load(TASK.read_text())["infrastructure"]["variables"][
+            "incident_namespace"
+        ]
+    )
+
+
+@pytest.mark.parametrize(
+    "check",
+    [
+        {"type": "triage_route"},
+        {"type": "triage_route", "namespace": NAMESPACE, "min_alerts": 0},
+    ],
+)
+def test_a_malformed_check_is_rejected_at_load(check: dict[str, Any]) -> None:
+    with pytest.raises(ValueError):
+        parse_node(check)

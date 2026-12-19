@@ -2524,6 +2524,14 @@
 # three other cases came back green on a dev install (2026-10-22).
 ./tasks/triage-start-burst/task.yaml
 
+# The event watcher starts an alert's triage run itself, on the triage profile,
+# when spec.harness.tuning.triage.watcherSubmit is on: graded by the
+# triage_route check on the alert's ledger row (route `watcher` and the run's
+# task id, #6572). A tofu stack on the infra lock (autoops-incident, in its own
+# namespace). The switch ships off, and on an install with it off the check
+# errors naming the switch rather than failing.
+./tasks/triage-watcher-submit/task.yaml
+
 # Optional GKE Support Agent (tse) specialist delegation and 5-section Google
 # Cloud Support Escalation Bundle contract (#3492): the Planning Agent delegates
 # a node NotReady (PLEG is not healthy) escalation request via
