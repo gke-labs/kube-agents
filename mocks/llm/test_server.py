@@ -231,6 +231,11 @@ class TestProcess(unittest.TestCase):
             if proc.stderr is not None:
                 proc.stderr.close()
 
+    def _read_stderr(self, proc: subprocess.Popen[bytes]) -> str:
+        if proc.stderr is None:
+            return ""
+        return proc.stderr.read().decode(ENCODING_UTF8, errors="replace")
+
     def _fail_startup(
         self, proc: subprocess.Popen[bytes], reason: str, *, expect_exit: bool = False
     ) -> NoReturn:
@@ -247,11 +252,7 @@ class TestProcess(unittest.TestCase):
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait(timeout=STOP_DEADLINE_S)
-        stderr = (
-            proc.stderr.read().decode(ENCODING_UTF8, errors="replace")
-            if proc.stderr is not None
-            else ""
-        )
+        stderr = self._read_stderr(proc)
         self.fail(f"{reason}; returncode={returncode}; stderr={stderr!r}")
 
     def _read_ready_port(self, proc: subprocess.Popen[bytes], deadline: float) -> int:
@@ -313,12 +314,16 @@ class TestProcess(unittest.TestCase):
                 self._fail_startup(proc, f"server on port {port} did not answer {HEALTH_PATH}")
             time.sleep(POLL_INTERVAL_S)
         proc.send_signal(signal.SIGTERM)
-        returncode = proc.wait(timeout=STOP_DEADLINE_S)
-        stderr = (
-            proc.stderr.read().decode(ENCODING_UTF8, errors="replace")
-            if proc.stderr is not None
-            else ""
-        )
+        try:
+            returncode = proc.wait(timeout=STOP_DEADLINE_S)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=STOP_DEADLINE_S)
+            stderr = self._read_stderr(proc)
+            self.fail(
+                f"server did not exit within {STOP_DEADLINE_S}s of SIGTERM; stderr={stderr!r}"
+            )
+        stderr = self._read_stderr(proc)
         self.assertEqual(returncode, 0, f"expected exit 0 on SIGTERM; stderr={stderr!r}")
 
 
