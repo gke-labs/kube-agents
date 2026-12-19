@@ -1145,7 +1145,7 @@ func (n *Notifier) postConversation(job notifyJob) bool {
 			return false
 		}
 		n.reply(job, lib.NotifyReply{MessageID: message, ThreadID: conversation})
-		n.log.Info("notify posted", "conversation", conversation, "message", message, "chat", true)
+		n.log.Info("notify posted", "conversation", conversation, "message", message, ratedAttr(m.Feedback), "chat", true)
 		return true
 	}
 	text := OutMessage{Text: truncateRunes(m.Text, n.pieceSize(conversation))}
@@ -1205,14 +1205,14 @@ func (n *Notifier) postRatedText(job notifyJob, m OutMessage) bool {
 			if err == nil {
 				rated = true
 			} else {
-				n.log.Warn("notify: the rated post failed; posting it without rating controls", "conversation", conversation, "err", err)
+				n.log.Warn("notify: the rated post failed; posting it without rating controls", "conversation", conversation, ratedAttr(m.Feedback), "err", err)
 				message, err = n.conv.Post(conversation, chunk)
 			}
 		} else {
 			message, err = n.conv.Post(conversation, chunk)
 		}
 		if err != nil {
-			n.log.Error("notify post failed", "conversation", conversation, "err", err)
+			n.log.Error("notify post failed", "conversation", conversation, ratedAttr(m.Feedback), "err", err)
 			if i == 0 {
 				n.reply(job, lib.NotifyReply{Error: "post failed: " + err.Error()})
 			}
@@ -1223,7 +1223,7 @@ func (n *Notifier) postRatedText(job notifyJob, m OutMessage) bool {
 			n.reply(job, lib.NotifyReply{MessageID: message, ThreadID: conversation})
 		}
 	}
-	n.log.Info("notify posted", "conversation", conversation, "message", first, "rated", rated)
+	n.log.Info("notify posted", "conversation", conversation, "message", first, ratedAttr(m.Feedback), "rated", rated)
 	return true
 }
 

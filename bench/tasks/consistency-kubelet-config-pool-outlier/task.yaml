@@ -1,3 +1,5 @@
+# Tier: validated-capabilities (the `suite:` line below; no roster file),
+# moved from the nightly; the capability row is the fleet consistency drift audit.
 # The drift audit's `kubelet-config` facet (fleet_consistency_drift_sop.md
 # §4.16): node pools vote on five kubelet settings, and the pool that differs
 # from the cohort's pools is filed. The same full audit as
@@ -28,6 +30,8 @@ validated: false
 
 # Slug per docs/designs/domains.yaml.
 domain: consistency
+suite: validated-capabilities
+suite_part: 2
 
 # One role, by name, as bench-fleet-catalog.md requires. The role also asserts
 # the pool's boot disk, which the `boot-disk` facet reads
