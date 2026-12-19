@@ -121,7 +121,11 @@ The broker replaces credential-shaped strings with `[REDACTED]` in this role's M
 
 With that credential the profile role also reaches six of the Cloud API reads in [Request paths](#request-paths): Cloud Monitoring time series and metric descriptors, Managed Prometheus queries, the two Cloud Trace reads, and Cloud Logging's `entries:list`. The broker holds each read to the project of the task, named by its ID. It refuses another project, a project number, and a query key that can name another project.
 
-A task whose target is a project with no cluster gets none of these reads. A task whose cluster is excluded or held gets none of them either. While the install excludes any cluster, the Monitoring, Managed Prometheus and Trace reads are refused for every profile: the broker has no filter that leaves an excluded cluster out of them. The Logging read stays, with the exclusion added to its filter, and it leaves out the container logs of the profile namespace and of the agent's namespace.
+A task whose target is a project with no cluster gets none of these reads. A task whose cluster is excluded or held gets none of them either.
+
+While the install excludes any cluster, a Monitoring time-series read is admitted only when it is anchored to the task's cluster. Its filter pins that cluster's project, location and cluster name, names a Kubernetes resource type (container, pod, node or cluster) and a Google metric, not a user-defined log metric. A read that merges series with a cross-series reducer groups by the three cluster labels. The broker forwards the query it rebuilt, and passes only the series of the answer that name the task's cluster. A metric-descriptor read is admitted, its answer cut to the descriptors of Google's own metrics.
+
+The Managed Prometheus queries, the Trace reads and any other time-series read are refused: the broker has no filter that leaves an excluded cluster out of them. The Logging read stays, with the exclusion added to its filter, and it leaves out the container logs of the profile namespace and of the agent's namespace.
 
 The hold is the project of the task, not its cluster. Two reads can return more than that project holds. A Monitoring read on the scoping project of a metrics scope can return the series of its monitored projects. A Trace read on the project that receives the agent's own traces can return those traces. Each other read of the relay stays closed to this role.
 
