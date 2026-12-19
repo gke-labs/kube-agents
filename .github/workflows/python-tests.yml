@@ -141,13 +141,24 @@ jobs:
       # skips these steps (runner.environment). The cache is saved from main
       # only, as this repository's other caches are, and a pull request reads
       # main's.
+      # The key carries the image's OS release, since Python's builds are made
+      # per Ubuntu release and the image can move to a new one, and the month,
+      # so a newer patch release replaces the cached one within a month, as a
+      # hosted runner's toolcache moves.
+      - name: Key the pool's Python toolcache
+        id: python-toolcache-key
+        if: runner.environment == 'self-hosted'
+        run: |
+          . /etc/os-release
+          echo "key=python-toolcache-${RUNNER_OS}-${RUNNER_ARCH}-${ID}${VERSION_ID}-$(date -u +%Y%m)-${{ hashFiles('.python-version') }}" >> "$GITHUB_OUTPUT"
+
       - name: Restore the pool's Python toolcache
         id: python-toolcache
         if: runner.environment == 'self-hosted'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.tool_cache }}/Python
-          key: python-toolcache-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.python-version') }}
+          key: ${{ steps.python-toolcache-key.outputs.key }}
 
       - name: Set up Python
         id: setup-python
@@ -171,7 +182,9 @@ jobs:
 
       - name: Wait before retrying the Python download
         if: steps.setup-python.outcome == 'failure'
-        run: sleep 60
+        run: |
+          echo "::warning::setup-python failed on the pool; retrying in 60s (#10568)."
+          sleep 60
 
       - name: Set up Python, second try
         if: steps.setup-python.outcome == 'failure'
@@ -192,7 +205,7 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.tool_cache }}/Python
-          key: python-toolcache-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.python-version') }}
+          key: ${{ steps.python-toolcache-key.outputs.key }}
 
       # Not for a Go suite -- k8s-operator-test.yml owns those. This job's
       # sweep includes tests/integration, and its injector seam
