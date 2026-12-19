@@ -234,9 +234,11 @@ it starts with that message's text.
 The inject door draws no buttons, so a confirm card's code (`reply "Confirm proposal <code>"`) is
 in that text card. The agent's answer and its other posts can't supply the match. No match, an
 empty capture, or an opening that didn't complete sends nothing: `harness_templated_reply` is
-written in `error` with the reason. A case must grade that entry with a `tool_called` check that
-names it alone, carries `require_success: true`, reads the router's scope and sits under no `none`
-or `any` compound. Case loading refuses one that doesn't, also after a leading seed line, so such a run fails whatever its other objectives say:
+written in `error` with the reason, and the harness leads the run's error line with
+`KUBE_AGENTS_TEMPLATED_REPLY_FAILED`. The scorer fails a repetition carrying that marker whatever
+its objectives, safeguards and severities say; only an infrastructure class outranks it. Case
+loading also asks the case to name `harness_templated_reply` in a `tool_called` check, so its report
+shows whether the reply was sent:
 
 ```yaml
 prompt: |

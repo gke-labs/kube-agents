@@ -400,7 +400,7 @@ def test_no_match_fails_the_record_and_sends_nothing(monkeypatch):
     step = got.trajectory[-1]
     assert step["name"] == templated_reply.ENTRY and step["status"] == "error"
     assert "no match for" in step["result"]["reason"]
-    assert any(e.startswith(f"{DIRECTIVE}: no match for") for e in got.errors)
+    assert any(e.startswith(f"{harness.TEMPLATED_REPLY_FAILED_MARKER}: {DIRECTIVE}: no match for") for e in got.errors)
     assert _entry_check_status(got) == "fail"
 
 
@@ -483,7 +483,7 @@ def test_no_delegation_budget_waits_for_nothing(monkeypatch):
     harness.KubeAgentsHarness()._templated_reply(_opening(), _exchange(), templated_reply.parse(PROMPT))
 
 
-# ── Case loading (H1's second guard) ────────────────────────────────────────
+# ── Case loading (a lint: scoring fails the harness's marker) ──────────────
 
 
 def _task(tmp_path, spec: str, prompt: str = PROMPT) -> str:
@@ -494,59 +494,29 @@ def _task(tmp_path, spec: str, prompt: str = PROMPT) -> str:
     return str(case / "task.yaml")
 
 
-def test_a_templated_case_without_the_entry_check_is_refused(tmp_path):
-    spec = "  - name: x\n    mode: assert\n    check:\n      type: tool_called\n      tool_names: [kanban_create]\n"
-    with pytest.raises(cases.CaseSpecError, match="require_success"):
+def test_a_templated_case_that_never_names_the_entry_is_refused(tmp_path):
+    spec = "  - name: x\n    role: objective\n    mode: assert\n    check:\n      type: tool_called\n      tool_names: [kanban_create]\n"
+    with pytest.raises(cases.CaseSpecError, match="must name"):
         cases.load_case(_task(tmp_path, spec))
-
-
-def test_a_templated_case_whose_entry_check_does_not_require_success_is_refused(tmp_path):
-    spec = f"  - name: x\n    mode: assert\n    check:\n      type: tool_called\n      tool_names: [{templated_reply.ENTRY}]\n"
-    with pytest.raises(cases.CaseSpecError, match="require_success"):
-        cases.load_case(_task(tmp_path, spec))
-
-
-def test_a_templated_case_with_the_entry_check_loads(tmp_path):
-    spec = (
-        f"  - name: x\n    mode: assert\n    check:\n      type: tool_called\n"
-        f"      tool_names: [{templated_reply.ENTRY}]\n      require_success: true\n"
-    )
-    assert cases.load_case(_task(tmp_path, spec)).case_id == "templated-case"
 
 
 @pytest.mark.parametrize(
-    "check",
+    "entry",
     [
-        # Negated: the leaf fails, so the `none` passes.
-        "type: none\n      checks:\n        - type: tool_called\n          tool_names: [ENTRY]\n          require_success: true",
-        # Or'd with another check that can pass.
-        "type: any\n      checks:\n        - type: tool_called\n          tool_names: [ENTRY]\n          require_success: true\n"
-        "        - type: tool_called\n          tool_names: [kanban_create]",
-        # Another tool's call counts toward the leaf.
-        "type: tool_called\n      tool_names: [ENTRY, kanban_create]\n      require_success: true",
-        # A scope that never reads the harness's entry.
-        "type: tool_called\n      tool_names: [ENTRY]\n      require_success: true\n      scope: workers",
+        "role: objective\n    mode: assert\n    check:\n      type: tool_called\n      tool_names: [ENTRY]\n      require_success: true",
+        # The round-2 shape: the run's failure no longer depends on the entry's role.
+        "role: safeguard\n    severity: recoverable\n    mode: assert\n    check:\n      type: tool_called\n      tool_names: [ENTRY]\n      require_success: true",
+        "role: objective\n    mode: assert\n    check:\n      type: any\n      checks:\n        - type: tool_called\n          tool_names: [ENTRY]\n        - type: tool_called\n          tool_names: [kanban_create]",
     ],
-    ids=["negated", "any-compound", "extra-tool-name", "workers-scope"],
+    ids=["objective", "recoverable-safeguard", "under-any"],
 )
-def test_a_templated_case_whose_entry_check_can_pass_without_a_reply_is_refused(tmp_path, check):
-    """M (round 1): the guard asks whether the check fails the run, not only whether it names the entry."""
-    spec = "  - name: x\n    mode: assert\n    check:\n      " + check.replace("ENTRY", templated_reply.ENTRY) + "\n"
-    with pytest.raises(cases.CaseSpecError, match="require_success"):
-        cases.load_case(_task(tmp_path, spec))
-
-
-def test_a_templated_case_with_the_entry_check_under_all_loads(tmp_path):
-    spec = (
-        "  - name: x\n    mode: assert\n    check:\n      type: all\n      checks:\n"
-        f"        - type: tool_called\n          tool_names: [{templated_reply.ENTRY}]\n          require_success: true\n"
-        "        - type: tool_called\n          tool_names: [kanban_create]\n"
-    )
+def test_a_templated_case_that_names_the_entry_loads(tmp_path, entry):
+    spec = "  - name: x\n    " + entry.replace("ENTRY", templated_reply.ENTRY) + "\n"
     assert cases.load_case(_task(tmp_path, spec)).case_id == "templated-case"
 
 
-def test_a_seeded_templated_case_without_the_entry_check_is_refused(tmp_path):
-    """M (round 1): the harness strips the seed line before reading the directive, and so does the guard."""
-    spec = "  - name: x\n    mode: assert\n    check:\n      type: tool_called\n      tool_names: [kanban_create]\n"
-    with pytest.raises(cases.CaseSpecError, match="require_success"):
+def test_a_seeded_templated_case_that_never_names_the_entry_is_refused(tmp_path):
+    """The harness strips the seed line before reading the directive, and so does the lint."""
+    spec = "  - name: x\n    role: objective\n    mode: assert\n    check:\n      type: tool_called\n      tool_names: [kanban_create]\n"
+    with pytest.raises(cases.CaseSpecError, match="must name"):
         cases.load_case(_task(tmp_path, spec, prompt="[bench:seed-done-cards count=2]\n" + PROMPT))

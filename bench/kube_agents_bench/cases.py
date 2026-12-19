@@ -214,17 +214,11 @@ ARGUMENTS_MIXED = "mixed"
 # The keys a check subtree nests children under: compound nodes carry
 # ``checks``; a single wrapped child would be ``check``.
 _CHECK_CHILD_KEYS = ("checks", "check")
-# The compound type that passes only when every child passes: the one compound
-# a required check may sit under and still fail the entry when it fails.
-_CONJUNCTION_COMPOUND_TYPE = "all"
-# A check's type key, a verification_spec entry's check key, and
-# ``tool_called``'s success key.
+# A check's type key, and the type of the check that names harness entries.
 _CHECK_TYPE_KEY = "type"
-_ENTRY_CHECK_KEY = "check"
+_TOOL_CALLED_TYPE = "tool_called"
 # The task keys a prompt is read from, in order.
 _PROMPT_KEYS = ("prompt", "goal", "input")
-_TOOL_CALLED_REQUIRE_SUCCESS_KEY = "require_success"
-_TOOL_CALLED_TYPE = "tool_called"
 
 
 class CaseSpecError(ValueError):
@@ -671,45 +665,18 @@ def _coerce_bool(value: Any, *, field: str, path: Path) -> bool:
     )
 
 
-def _requires_entry_success(node: Any, entry: str) -> bool:
-    """Whether ``node`` fails whenever ``entry`` is absent or in ``error``.
-
-    True for a ``tool_called`` leaf whose ``tool_names`` is exactly
-    ``[entry]``, with ``require_success: true`` and a scope that reads the
-    router's trajectory (where the harness writes ``entry``), and for an
-    ``all`` compound with such a child. A ``none`` or ``any`` compound, or a
-    leaf that also counts another tool's call, can pass without ``entry``
-    succeeding, so it does not count.
-    """
-    if not isinstance(node, dict):
-        return False
-    kind = node.get(_CHECK_TYPE_KEY)
-    if kind == _TOOL_CALLED_TYPE:
-        return (
-            node.get(_TOOL_CALLED_NAMES_KEY) == [entry]
-            and node.get(_TOOL_CALLED_REQUIRE_SUCCESS_KEY) is True
-            and node.get(_TOOL_CALLED_SCOPE_KEY) in (None, _TOOL_CALLED_ROUTER_SCOPE, _TOOL_CALLED_ALL_SCOPE)
-        )
-    if kind != _CONJUNCTION_COMPOUND_TYPE:
-        return False
-    children = [child for key in _CHECK_CHILD_KEYS for child in _as_list(node.get(key))]
-    return any(_requires_entry_success(child, entry) for child in children)
-
-
-def _as_list(value: Any) -> list[Any]:
-    if value is None:
-        return []
-    return value if isinstance(value, list) else [value]
-
-
-def _checks_entry_success(spec: Any, entry: str) -> bool:
-    """Whether some entry of ``spec`` (a verification_spec list) fails the run
-    whenever ``entry`` is absent or in ``error``: its check is, or holds
-    through ``all`` compounds only, a ``tool_called`` leaf naming ``entry``
-    alone with ``require_success: true`` (:func:`_requires_entry_success`)."""
-    if not isinstance(spec, list):
-        return False
-    return any(isinstance(item, dict) and _requires_entry_success(item.get(_ENTRY_CHECK_KEY), entry) for item in spec)
+def _names_entry(spec: Any, entry: str) -> bool:
+    """Whether some ``tool_called`` check in ``spec``, at any depth, names
+    ``entry``. A lint only: what fails a run that sent no reply is the
+    harness's marker, which ``scoring.classify_rep`` fails whatever the
+    case's checks say."""
+    if isinstance(spec, dict):
+        if spec.get(_CHECK_TYPE_KEY) == _TOOL_CALLED_TYPE and entry in (spec.get(_TOOL_CALLED_NAMES_KEY) or []):
+            return True
+        return any(_names_entry(value, entry) for value in spec.values())
+    if isinstance(spec, list):
+        return any(_names_entry(value, entry) for value in spec)
+    return False
 
 
 def _as_run(prompt: str) -> str:
@@ -780,14 +747,13 @@ def load_case(task_yaml: str | Path) -> CaseSpec:
 
     spec = doc.get("verification_spec")
     prompt_text = next((doc.get(key) for key in _PROMPT_KEYS if isinstance(doc.get(key), str)), "")
-    if templated_reply.is_templated_reply(_as_run(prompt_text)) and not _checks_entry_success(spec, templated_reply.ENTRY):
-        # Without it a run whose opening gave nothing to reply with would be
-        # graded on the opening's answer: the entry's error is what fails it.
+    if templated_reply.is_templated_reply(_as_run(prompt_text)) and not _names_entry(spec, templated_reply.ENTRY):
+        # A lint: the run's failure doesn't depend on it (scoring fails the
+        # harness's marker), but a case that never names the entry shows no
+        # line saying whether the reply was sent.
         raise CaseSpecError(
-            f"{path}: a {templated_reply.DIRECTIVE} case must grade `{templated_reply.ENTRY}` with a "
-            f"tool_called check naming it alone (`tool_names: [{templated_reply.ENTRY}]`), carrying "
-            "`require_success: true`, in the router's scope, and not under a `none` or `any` compound, "
-            "so a run that sent no reply fails"
+            f"{path}: a {templated_reply.DIRECTIVE} case must name `{templated_reply.ENTRY}` in a "
+            "tool_called check, so its report shows whether the reply was sent"
         )
     # An empty list is not a declaration. `verification_spec: []` produces no
     # checks, so treating it as "declares a spec" would trip rung 2 on every

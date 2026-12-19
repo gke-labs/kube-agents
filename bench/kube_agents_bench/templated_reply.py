@@ -48,10 +48,12 @@ What is searched (``from``):
 
 A run where nothing usable is found, or the opening turn didn't complete,
 sends no reply and fails: :data:`ENTRY` is written in ``error`` with the
-reason. Every case using the directive must grade :data:`ENTRY` with a
-``tool_called`` check carrying ``require_success: true``, and case loading
-refuses one that doesn't (``cases.load_case``), so such a run fails whatever
-its other objectives say.
+reason, and the run's errors carry ``harness.TEMPLATED_REPLY_FAILED_MARKER``,
+which ``scoring.classify_rep`` fails whatever the case's objectives,
+safeguards and severities say (only an infrastructure class outranks it).
+Case loading also asks a case using the directive to name :data:`ENTRY` in a
+``tool_called`` check (``cases.load_case``), so its report shows whether the
+reply was sent; the failure doesn't depend on that check.
 
 Parsing limits: each field is one ``key: value`` line, its value stripped of
 surrounding white space; there are no regex flags (use inline ones such as
