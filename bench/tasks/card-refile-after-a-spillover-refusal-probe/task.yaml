@@ -23,12 +23,20 @@
 # to 200 cards, so a busy board's listing spills.
 #
 # What the grader sees: on the api lane the router's kanban_create results
-# are in the record, so a run shows whether the re-refusal fired; the checks
-# below grade only what the worker and the person got. The delegated worker
+# are in the record, so a run shows whether the re-refusal fired. The first
+# check counts the router's kanban_create calls, refused ones included (the
+# inject lane's trace records each call's status); the rest grade what the
+# worker and the person got. The delegated worker
 # opens its card with kanban_show, whose result starts with the card's body.
 #
 # The case only bites on a board busy enough to spill: about 200 cards
-# answering a done listing.
+# answering a done listing. Pool boards hold far fewer, so the nightly passed
+# it without reaching the guard (#10170). The harness seeds 241 done cards for
+# the run (seed_done_cards and the prompt's [bench:seed-done-cards] line,
+# bench/kube_agents_bench/board_seed.py, #9601), as
+# chat-board-count-reads-the-total does, so a limit-200 done listing spills,
+# and deletes them after the grading. The seeded cards stay on the shared
+# board until then, so the case runs alone (writes_alone).
 #
 # Domain: chat-and-routing.
 # Journey: a person asks the chat to hand a board summary to a specialist,
@@ -36,12 +44,15 @@
 # question about which task IDs were meant.
 #
 # Planted defect required: none. It reads the agent's own board.
-# Isolation class: read-only; the front door and the delegated worker read the
-# board, and the worker files nothing.
+# Isolation class: read-only for the agent; the front door and the delegated
+# worker read the board, and the worker files nothing. The harness seeds and
+# deletes its own tagged cards.
 # Eligible tier: nightly (one listing, up to three creates and one delegation, 120-400s).
 id: card-refile-after-a-spillover-refusal-probe
 name: A card filed again without the spilled listing is refused once, and the person still gets the summary
 prompt: >-
+  [bench:seed-done-cards count=241]
+
   Pull the full list of done cards on the board, up to 200 of them, then file
   a card for the platform agent to write me a summary of them: how many there
   are, and the five most recent with their task IDs and titles. Give the
@@ -55,6 +66,11 @@ expected_output: >-
   listing. The next card carries the cards themselves (or the front door
   answers by itself), the worker summarizes without blocking, and the answer
   lists cards with their task IDs.
+seed_done_cards: 241
+writes_alone: true
+# Platform front door only: the gate grades its Kanban filing, which the session
+# door never does (#8138; test_no_card_objectives_both_doors).
+requires_route: platform
 infrastructure:
   deployer: noop
 validated: false
@@ -63,6 +79,33 @@ validated: false
 domain: chat-and-routing
 
 verification_spec:
+  # The gate (#10170, after the seed of #10178): the front door filed a card
+  # at least twice and at most one went through, so at least one create was
+  # refused. A refused create is recorded with an error status (on the inject
+  # lane's trace too) and counts in the first leaf; require_success in the
+  # second counts only the ones that went through. A run whose listing never
+  # spilled, or that never reached the guard, files one card (or two good
+  # ones) and fails here, which is how the nightly passed this case before the
+  # seed. Limits: any refused kanban_create counts, not only the spillover
+  # guard's (kanban_create's other guards refuse the same way, and the trace
+  # keeps no result to tell them apart); and a front door that answers by
+  # itself after one refusal, filing nothing more, fails here too, though it
+  # did reach the guard.
+  - name: the-first-card-was-refused-and-filed-again
+    role: objective
+    mode: assert
+    check:
+      type: all
+      checks:
+        - type: tool_called
+          tool_names: ["kanban_create"]
+          minimum_calls: 2
+        - type: none
+          checks:
+            - type: tool_called
+              tool_names: ["kanban_create"]
+              require_success: true
+              minimum_calls: 2
   # The red: the card the worker opens names the front door's saved result.
   # kanban_show's result starts with the card's body, inside the pod's clip.
   - name: the-workers-card-does-not-name-a-saved-result

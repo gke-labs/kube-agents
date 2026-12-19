@@ -25,6 +25,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	k8sruntime "k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/kubernetes"
 )
@@ -34,7 +35,7 @@ import (
 var extended = Sizes{
 	Nodes: 12, NodePools: 6, Namespaces: 4, Pods: 20, Events: 15,
 	Services: 10, Deployments: 8, ReplicaSets: 9, StatefulSets: 3, DaemonSets: 2,
-	Jobs: 5, CronJobs: 6, HPAs: 7, PDBs: 11, ResourceQuotas: 13,
+	Jobs: 5, CronJobs: 6, HPAs: 7, PDBs: 11, ResourceQuotas: 13, Secrets: 14,
 }
 
 // getDeadline bounds one direct request. A path the fake wrongly serves as a
@@ -74,6 +75,7 @@ func TestHandler_EveryKindListsItsCount(t *testing.T) {
 		namespacesPath:     extended.Namespaces,
 		servicesPath:       extended.Services,
 		resourceQuotasPath: extended.ResourceQuotas,
+		redactedKindPath:   extended.Secrets,
 		deploymentsPath:    extended.Deployments,
 		replicaSetsPath:    extended.ReplicaSets,
 		statefulSetsPath:   extended.StatefulSets,
@@ -242,6 +244,54 @@ func TestWatch_ANamespacedWatchSeesOnlyItsNamespace(t *testing.T) {
 	}
 }
 
+// A watch on Secrets is served as another kind's is: a 200 with the watch's
+// media type, the Secrets a list holds as Added events at the list's
+// versions, and the bookmark that ends a watch-list's initial events.
+func TestWatch_SecretsStreamTheListThenTheBookmark(t *testing.T) {
+	h := NewHandler(Options{Seed: 7, Sizes: extended})
+	var listed corev1.SecretList
+	if err := json.Unmarshal(get(t, h, redactedKindPath).Body.Bytes(), &listed); err != nil || len(listed.Items) != extended.Secrets {
+		t.Fatalf("the list holds %d Secrets, %v; want %d", len(listed.Items), err, extended.Secrets)
+	}
+
+	// The timeout ends the stream; the state and the bookmark are written
+	// before the handler waits on it.
+	rec := get(t, h, redactedKindPath+"?watch=true&sendInitialEvents=true&allowWatchBookmarks=true&resourceVersionMatch=NotOlderThan&timeoutSeconds=1")
+	if ct := rec.Header().Get(contentTypeHeader); rec.Code != http.StatusOK || ct != k8sruntime.ContentTypeJSON {
+		t.Fatalf("the watch: status %d, Content-Type %q: %.200s; want 200 and %q", rec.Code, ct, rec.Body.String(), k8sruntime.ContentTypeJSON)
+	}
+	frames := json.NewDecoder(rec.Body)
+	next := func(what string) (string, corev1.Secret) {
+		t.Helper()
+		var frame metav1.WatchEvent
+		var object corev1.Secret
+		if err := frames.Decode(&frame); err != nil {
+			t.Fatalf("%s: %v", what, err)
+		}
+		if err := json.Unmarshal(frame.Object.Raw, &object); err != nil || object.Kind != "Secret" {
+			t.Fatalf("%s carries kind %q, %v: %.200s", what, object.Kind, err, frame.Object.Raw)
+		}
+		return frame.Type, object
+	}
+	for i, want := range listed.Items {
+		eventType, got := next(fmt.Sprintf("event %d", i))
+		if eventType != string(watch.Added) || got.Name != want.Name || got.Namespace != want.Namespace || got.UID != want.UID || got.ResourceVersion != want.ResourceVersion {
+			t.Fatalf("event %d is %s %s/%s (%s) at %s, want the list's %s/%s (%s) at %s",
+				i, eventType, got.Namespace, got.Name, got.UID, got.ResourceVersion, want.Namespace, want.Name, want.UID, want.ResourceVersion)
+		}
+	}
+	eventType, bookmark := next("the bookmark")
+	if eventType != string(watch.Bookmark) || bookmark.Annotations[metav1.InitialEventsAnnotationKey] != initialEventsEndValue || bookmark.ResourceVersion != listed.ResourceVersion {
+		t.Errorf("after the initial events: %s %+v, want the bookmark at the list's version %s", eventType, bookmark.ObjectMeta, listed.ResourceVersion)
+	}
+	if frames.More() {
+		t.Error("the stream goes on after the bookmark")
+	}
+	if c := h.Counts(); c.Watches != 1 || c.WatchLists != 1 {
+		t.Errorf("counts = %+v; want one watch and one watch-list", c)
+	}
+}
+
 // Discovery names every kind the fake serves, under its group, with the read
 // verbs and the scope the routes enforce.
 func TestDiscovery_NamesEveryServedKind(t *testing.T) {
@@ -275,6 +325,7 @@ func TestDiscovery_NamesEveryServedKind(t *testing.T) {
 		"events":                   {"v1", true},
 		"services":                 {"v1", true},
 		"resourcequotas":           {"v1", true},
+		"secrets":                  {"v1", true},
 		"deployments":              {"apps/v1", true},
 		"replicasets":              {"apps/v1", true},
 		"statefulsets":             {"apps/v1", true},

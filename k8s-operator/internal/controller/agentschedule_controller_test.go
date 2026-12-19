@@ -182,7 +182,10 @@ func newScheduleFixtureWith(t *testing.T, mutate func(*agentv1alpha1.AgentSchedu
 		CreatorPolicySignalled: func() bool { return true },
 		OperatorUsername:       func(context.Context) (string, error) { return testOperatorUsername, nil }}
 	policy, binding := shippedCreatorPolicy(t)
-	f.r.APIReader = fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(policy, binding).Build()
+	// The policy takes the namespace's ScheduleRunners as its param (#9233),
+	// so that list is in place too: this reader holds no PlatformAgent, so the
+	// list it expects is empty.
+	f.r.APIReader = fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(policy, binding, testRunners(sched.Namespace)).Build()
 	return f
 }
 

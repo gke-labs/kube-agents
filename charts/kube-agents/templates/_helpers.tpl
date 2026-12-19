@@ -91,6 +91,7 @@ imagePullSecrets:
 {{- $out := dict "ref" (printf "%s:%s" $repo $tag) "pinned" false "reason" "" -}}
 {{- $digests := ($r.Files.Get "release-digests.yaml" | fromYaml) | default dict -}}
 {{- $images := $digests.images | default dict -}}
+{{- if not (kindIs "map" $images) -}}{{- $images = dict -}}{{- end -}}
 {{- $digest := (index $images $name | default "") | toString -}}
 {{- $g := $r.Values.global | default dict -}}
 {{- $keep := true -}}
@@ -492,14 +493,14 @@ true
 
 {{/* doc: docs/helpers.md#kube-agentsotlpendpoint */}}
 {{- define "kube-agents.otlpEndpoint" -}}
-{{- .Values.telemetry.otlpEndpoint | default "http://opentelemetry-collector.gke-managed-otel.svc.cluster.local:4318" -}}
+{{- (.Values.telemetry | default dict).otlpEndpoint | default "http://opentelemetry-collector.gke-managed-otel.svc.cluster.local:4318" -}}
 {{- end }}
 
 {{/* doc: docs/helpers.md#kube-agentsotlpcollectornamespace */}}
 {{- define "kube-agents.otlpCollectorNamespace" -}}
-{{- if .Values.telemetry.collectorNamespace -}}
-{{- .Values.telemetry.collectorNamespace -}}
-{{- else if not .Values.telemetry.otlpEndpoint -}}
+{{- if (.Values.telemetry | default dict).collectorNamespace -}}
+{{- (.Values.telemetry | default dict).collectorNamespace -}}
+{{- else if not (.Values.telemetry | default dict).otlpEndpoint -}}
 gke-managed-otel
 {{- else if include "kube-agents.otlpEndpointIsClusterLocal" . -}}
 {{- index (splitList "." (include "kube-agents.otlpEndpointHost" .)) 1 -}}
@@ -510,7 +511,7 @@ gke-managed-otel
 
 {{/* doc: docs/helpers.md#kube-agentsotlpendpointhostport */}}
 {{- define "kube-agents.otlpEndpointHostPort" -}}
-{{- $hostport := .Values.telemetry.otlpEndpoint | trimPrefix "https://" | trimPrefix "http://" -}}
+{{- $hostport := (.Values.telemetry | default dict).otlpEndpoint | trimPrefix "https://" | trimPrefix "http://" -}}
 {{- splitList "/" $hostport | first -}}
 {{- end }}
 
@@ -545,13 +546,13 @@ true
 {{- fail (printf "platformAgent.annotations[\"kubeagents.x-k8s.io/otlp-collector-namespace\"]=%q is not a valid namespace name (a lowercase RFC 1123 label), so the operator would either ignore it or open OTLP egress to a namespace that cannot exist, and the LiteLLM OTLP exporter (litellm.otel=true) would be blocked. Give the collector's namespace name." $namespaceAnnotation) -}}
 {{- end -}}
 {{- /* */ -}}
-{{- $collectorNamespaceValue := .Values.telemetry.collectorNamespace | toString | trim -}}
+{{- $collectorNamespaceValue := (.Values.telemetry | default dict).collectorNamespace | default "" | toString | trim -}}
 {{- if and $checkApplies $collectorNamespaceValue (not (regexMatch $namespaceNamePattern $collectorNamespaceValue)) -}}
 {{- fail (printf "telemetry.collectorNamespace=%q is not a valid namespace name (a lowercase RFC 1123 label), so the NetworkPolicy would select nothing and the LiteLLM OTLP exporter (litellm.otel=true) would be blocked. Give the collector's namespace name." $collectorNamespaceValue) -}}
 {{- end -}}
 {{- $collectorNamespace := or $collectorNamespaceValue (and $operatorOwned $namespaceAnnotation) -}}
-{{- if and $checkApplies .Values.telemetry.otlpEndpoint (not $collectorNamespace) (not (include "kube-agents.otlpEndpointIsClusterLocal" .)) -}}
-{{- $endpoint := .Values.telemetry.otlpEndpoint -}}
+{{- if and $checkApplies (.Values.telemetry | default dict).otlpEndpoint (not $collectorNamespace) (not (include "kube-agents.otlpEndpointIsClusterLocal" .)) -}}
+{{- $endpoint := (.Values.telemetry | default dict).otlpEndpoint -}}
 {{- /* */ -}}
 {{- if and (contains "://" $endpoint) (not (or (hasPrefix "http://" $endpoint) (hasPrefix "https://" $endpoint))) -}}
 {{- fail (printf "telemetry.otlpEndpoint %q must start with http:// or https:// (lowercase): the LiteLLM OTLP exporter (litellm.otel=true) speaks OTLP/HTTP, and the NetworkPolicy render cannot read the port off any other scheme." $endpoint) -}}

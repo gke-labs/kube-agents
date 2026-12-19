@@ -81,3 +81,9 @@ k8s-operator/internal/controller/testdata/helpers-script-paths-policy-*.yaml
 # The operator writes this fixture (TestTheTiersFileIsUnchangedByPermissions, -update) and
 # compares it byte for byte with its render, so it keeps Go's json.MarshalIndent layout.
 agents/platform/scripts/testdata/operator-tier-permissions.json
+
+# Verbatim upstream license and notice files pinned by SHA-256 in
+# hack/licenses/envoy/MANIFEST.json and hack/licenses/*-notice-exceptions.txt.
+# Reformatting changes their bytes and fails the SHA-256 checks.
+hack/licenses/envoy/**
+hack/licenses/texts/**
