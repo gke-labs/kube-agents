@@ -280,7 +280,14 @@ func ValidateTriggerSubmit(source string, s TriggerSubmit) error {
 	if !ValidSubjectToken(source) {
 		return fmt.Errorf("trigger source %q is not a dot-free DNS-1123 label", source)
 	}
-	if s.Trigger.Origin == TriggerOriginUser {
+	if s.Trigger.Origin == TriggerOriginMigrated {
+		// A migrated schedule's run (#9880): a schedule's trigger with no
+		// stream and no script, from the schedule source alone, naming no
+		// creator. Which schedules may submit it is the gateway's to check.
+		if err := validateMigratedScheduleSubmit(source, s); err != nil {
+			return err
+		}
+	} else if s.Trigger.Origin == TriggerOriginUser {
 		// A user schedule's run (#5624): its tier is its creator's, so it
 		// binds no trigger to its grant and runs no script and writes no
 		// report stream; ValidateTrigger, which every holder of a trigger
@@ -348,6 +355,27 @@ func validateScheduleSubmit(source string, s TriggerSubmit) error {
 	}
 	if s.Schedule.Name != name {
 		return fmt.Errorf("trigger %q does not name schedule %q", s.Trigger.Name, s.Schedule.Name)
+	}
+	return validateIdempotencyKey(s.IdempotencyKey, s.Schedule)
+}
+
+// validateMigratedScheduleSubmit checks a migrated schedule's submission: the
+// schedule source only; a trigger ValidateTrigger admits for the migrated
+// origin (schedule/<name>, no stream, no script); the schedule it names and a
+// key for a run of it; and no creator.
+func validateMigratedScheduleSubmit(source string, s TriggerSubmit) error {
+	if source != TriggerSourceSchedule {
+		return fmt.Errorf("an origin %s submission comes from the %s source only, not %q", TriggerOriginMigrated, TriggerSourceSchedule, source)
+	}
+	if err := ValidateTrigger(s.Trigger.Name, s.Trigger.Origin, s.Trigger.Stream, s.Trigger.Script); err != nil {
+		return err
+	}
+	_, name, _ := strings.Cut(s.Trigger.Name, "/")
+	if !validDNS1123Label(s.Schedule.Namespace) || s.Schedule.Name != name {
+		return fmt.Errorf("trigger %q does not name schedule %s/%s", s.Trigger.Name, s.Schedule.Namespace, s.Schedule.Name)
+	}
+	if s.Creator != nil {
+		return fmt.Errorf("a %s schedule's submission names no creator", TriggerOriginMigrated)
 	}
 	return validateIdempotencyKey(s.IdempotencyKey, s.Schedule)
 }
